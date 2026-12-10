@@ -73,6 +73,7 @@ const REQ_FIELDS: usize = 2;
 const READ_REQ_DEFAULT: i32 = 0;
 const READ_REQ_TEE: i32 = 1;
 const READ_REQ_ASYNC_ITER: i32 = 2;
+pub(crate) const READ_REQ_PIPE: i32 = 3;
 
 // --- ReadableStreamDefaultTee shared state record ---
 const TEE_STREAM: usize = 0;
@@ -146,6 +147,8 @@ pub(crate) fn populate_readable_stream(
     define_getter(scope, proto, "locked", rs_get_locked);
     let _ = define_method(scope, proto, "cancel", 0, rs_cancel);
     let _ = define_method(scope, proto, "getReader", 0, rs_get_reader);
+    let _ = define_method(scope, proto, "pipeThrough", 1, super::pipe::rs_pipe_through);
+    let _ = define_method(scope, proto, "pipeTo", 1, super::pipe::rs_pipe_to);
     let _ = define_method(scope, proto, "tee", 0, rs_tee);
     if let Some(values_fn) = define_method(scope, proto, "values", 0, rs_values) {
         let sym = v8::Symbol::get_async_iterator(scope);
@@ -415,7 +418,7 @@ fn add_read_request(
     }
 }
 
-fn make_read_request<'s>(
+pub(crate) fn make_read_request<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     kind: i32,
     data: v8::Local<'s, v8::Value>,
@@ -459,6 +462,11 @@ fn run_read_request_chunk(
                 set_bool(scope, payload, ITER_REQ_DONE, false);
                 let undef = v8::undefined(scope).into();
                 resolve_stored(scope, payload, ITER_REQ_RESOLVER, undef);
+            }
+        }
+        READ_REQ_PIPE => {
+            if let Ok(pipe_state) = v8::Local::<v8::Object>::try_from(data) {
+                super::pipe::pipe_on_chunk(scope, pipe_state, chunk);
             }
         }
         _ => {}
@@ -614,7 +622,7 @@ fn readable_stream_error(
     error_read_requests(scope, reader, error);
 }
 
-fn readable_stream_cancel<'s>(
+pub(crate) fn readable_stream_cancel<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     stream: v8::Local<'_, v8::Object>,
     reason: v8::Local<'_, v8::Value>,
@@ -701,7 +709,7 @@ fn set_up_default_reader(
     Some(())
 }
 
-fn acquire_default_reader<'s>(
+pub(crate) fn acquire_default_reader<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     stream: v8::Local<'_, v8::Object>,
 ) -> Option<v8::Local<'s, v8::Object>> {
@@ -730,7 +738,10 @@ fn reader_generic_cancel<'s>(
     readable_stream_cancel(scope, stream, reason)
 }
 
-fn reader_generic_release(scope: &mut v8::PinScope<'_, '_>, reader: v8::Local<'_, v8::Object>) {
+pub(crate) fn reader_generic_release(
+    scope: &mut v8::PinScope<'_, '_>,
+    reader: v8::Local<'_, v8::Object>,
+) {
     let Some(stream) = get_opt_obj(scope, reader, READER_STREAM) else {
         return;
     };
@@ -750,7 +761,7 @@ fn reader_generic_release(scope: &mut v8::PinScope<'_, '_>, reader: v8::Local<'_
     clear_field(scope, reader, READER_STREAM);
 }
 
-fn default_reader_read(
+pub(crate) fn default_reader_read(
     scope: &mut v8::PinScope<'_, '_>,
     reader: v8::Local<'_, v8::Object>,
     request: v8::Local<'_, v8::Object>,
@@ -782,6 +793,35 @@ pub(crate) fn rs_controller<'s>(
     stream: v8::Local<'_, v8::Object>,
 ) -> Option<v8::Local<'s, v8::Object>> {
     get_opt_obj(scope, stream, RS_CONTROLLER)
+}
+
+pub(crate) fn rs_set_disturbed(
+    scope: &mut v8::PinScope<'_, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) {
+    set_bool(scope, stream, RS_DISTURBED, true);
+}
+
+pub(crate) fn rs_is_readable(
+    scope: &mut v8::PinScope<'_, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> bool {
+    get_i32(scope, stream, RS_STATE) == STATE_READABLE
+}
+
+pub(crate) fn rs_is_closed(
+    scope: &mut v8::PinScope<'_, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> bool {
+    get_i32(scope, stream, RS_STATE) == STATE_CLOSED
+}
+
+pub(crate) fn reader_closed_promise<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    reader: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let val = get_opt_field(scope, reader, READER_CLOSED_PROMISE)?;
+    v8::Local::<v8::Promise>::try_from(val).ok()
 }
 
 pub(crate) fn rs_stored_error_if_errored<'s>(

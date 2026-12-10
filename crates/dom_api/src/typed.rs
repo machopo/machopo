@@ -613,6 +613,18 @@ pub trait ScriptFront: Front {
         unreachable!("a front end binding `abort()` rejects an aborted fetch's promise")
     }
 
+    /// Runs an engine-owned abort callback registered via
+    /// `dom::Cx::add_callback_abort_algorithm`, strictly before the `abort`
+    /// event is dispatched at `signal`.
+    fn run_abort_callback(
+        &mut self,
+        algorithm: &Persistent<dom::AbortAlgorithm>,
+        signal: &Persistent<EventTargetImpl>,
+    ) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (algorithm, signal);
+    }
+
     /// `ScriptHost::pending_input`, for `isInputPending()`.
     fn pending_input(&mut self, include_continuous: bool) -> Vec<crate::PendingInput> {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
@@ -2878,6 +2890,15 @@ pub trait ScriptHost {
         unreachable!("a host aborting a fetch rejects its promise")
     }
 
+    /// Runs an engine-owned internal abort callback before firing `abort`.
+    fn run_abort_callback(
+        &mut self,
+        algorithm: &Persistent<dom::AbortAlgorithm>,
+        signal: &Persistent<EventTargetImpl>,
+    ) {
+        let _ = (algorithm, signal);
+    }
+
     /// `signal`'s abort reason a new `DOMException` of `name` and
     /// `message`, of its realm (an `AbortSignal.timeout()`'s, as it fires).
     fn set_abort_reason(
@@ -3278,6 +3299,14 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
 
     fn reject_promise_with_reason(&mut self, promise: u64, signal: &Persistent<EventTargetImpl>) {
         self.0.reject_promise_with_reason(promise, signal);
+    }
+
+    fn run_abort_callback(
+        &mut self,
+        algorithm: &Persistent<dom::AbortAlgorithm>,
+        signal: &Persistent<EventTargetImpl>,
+    ) {
+        self.0.run_abort_callback(algorithm, signal);
     }
 }
 

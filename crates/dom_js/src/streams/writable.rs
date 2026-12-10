@@ -157,6 +157,53 @@ pub(crate) fn ws_stored_error_if_erroring<'s>(
         .then(|| get_field(scope, stream, WS_STORED_ERROR))
 }
 
+pub(crate) fn ws_is_writable(
+    scope: &mut v8::PinScope<'_, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> bool {
+    get_i32(scope, stream, WS_STATE) == STATE_WRITABLE
+}
+
+pub(crate) fn ws_is_closed(
+    scope: &mut v8::PinScope<'_, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> bool {
+    get_i32(scope, stream, WS_STATE) == STATE_CLOSED
+}
+
+pub(crate) fn writer_closed_promise<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    writer: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let val = get_opt_field(scope, writer, WRITER_CLOSED_PROMISE)?;
+    v8::Local::<v8::Promise>::try_from(val).ok()
+}
+
+pub(crate) fn writer_ready_promise<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    writer: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let val = get_opt_field(scope, writer, WRITER_READY_PROMISE)?;
+    v8::Local::<v8::Promise>::try_from(val).ok()
+}
+
+/// WHATWG Streams §5.4.4 `WritableStreamDefaultWriterCloseWithErrorPropagation`.
+pub(crate) fn writer_close_with_error_propagation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    writer: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let stream = get_opt_obj(scope, writer, WRITER_STREAM)?;
+    let state = get_i32(scope, stream, WS_STATE);
+    if close_queued_or_in_flight(scope, stream) || state == STATE_CLOSED {
+        return promise_resolved_undefined(scope);
+    }
+    if state == STATE_ERRORED {
+        let stored = get_field(scope, stream, WS_STORED_ERROR);
+        return promise_rejected_with(scope, stored);
+    }
+    writable_stream_close(scope, stream)
+}
+
 pub(crate) fn ws_stored_error_if_errored<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     stream: v8::Local<'_, v8::Object>,
@@ -343,14 +390,14 @@ fn initialize_writable_stream(
     Some(())
 }
 
-fn is_writable_stream_locked(
+pub(crate) fn is_writable_stream_locked(
     scope: &mut v8::PinScope<'_, '_>,
     stream: v8::Local<'_, v8::Object>,
 ) -> bool {
     get_opt_obj(scope, stream, WS_WRITER).is_some()
 }
 
-fn close_queued_or_in_flight(
+pub(crate) fn close_queued_or_in_flight(
     scope: &mut v8::PinScope<'_, '_>,
     stream: v8::Local<'_, v8::Object>,
 ) -> bool {
@@ -386,7 +433,7 @@ fn mark_first_write_request_in_flight(
     }
 }
 
-fn writable_stream_abort<'s>(
+pub(crate) fn writable_stream_abort<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     stream: v8::Local<'_, v8::Object>,
     reason: v8::Local<'_, v8::Value>,
@@ -765,7 +812,7 @@ fn set_up_default_writer(
     Some(())
 }
 
-fn acquire_default_writer<'s>(
+pub(crate) fn acquire_default_writer<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     stream: v8::Local<'_, v8::Object>,
 ) -> Option<v8::Local<'s, v8::Object>> {
@@ -779,7 +826,7 @@ fn acquire_default_writer<'s>(
     Some(writer)
 }
 
-fn writer_release(scope: &mut v8::PinScope<'_, '_>, writer: v8::Local<'_, v8::Object>) {
+pub(crate) fn writer_release(scope: &mut v8::PinScope<'_, '_>, writer: v8::Local<'_, v8::Object>) {
     let Some(stream) = get_opt_obj(scope, writer, WRITER_STREAM) else {
         return;
     };
@@ -793,7 +840,7 @@ fn writer_release(scope: &mut v8::PinScope<'_, '_>, writer: v8::Local<'_, v8::Ob
     clear_field(scope, writer, WRITER_STREAM);
 }
 
-fn writer_write_impl<'s>(
+pub(crate) fn writer_write_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     writer: v8::Local<'_, v8::Object>,
     chunk: v8::Local<'_, v8::Value>,

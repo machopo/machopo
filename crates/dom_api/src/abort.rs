@@ -90,15 +90,31 @@ pub fn signal_abort<H: ScriptHost>(host: &mut H, signal: &Persistent<EventTarget
             .map(|signal| Persistent::new(cx.gc, signal))
             .collect()
     });
+    enum RootedAbortAction {
+        Fetch(Persistent<dom::FetchRecord>),
+        Callback(Persistent<dom::AbortAlgorithm>),
+    }
     for signal in aborted {
-        let fetches: Vec<Persistent<dom::FetchRecord>> = host.mutate(|cx| {
+        let actions: Vec<RootedAbortAction> = host.mutate(|cx| {
             cx.run_abort_algorithms(signal.get(cx.gc))
                 .into_iter()
-                .map(|fetch| Persistent::new(cx.gc, fetch))
+                .map(|action| match action {
+                    dom::AbortAction::Fetch(fetch) => {
+                        RootedAbortAction::Fetch(Persistent::new(cx.gc, fetch))
+                    }
+                    dom::AbortAction::Callback(algorithm) => {
+                        RootedAbortAction::Callback(Persistent::new(cx.gc, algorithm))
+                    }
+                })
                 .collect()
         });
-        for fetch in &fetches {
-            crate::fetch::abort_fetch(host, fetch, &signal);
+        for action in &actions {
+            match action {
+                RootedAbortAction::Fetch(fetch) => crate::fetch::abort_fetch(host, fetch, &signal),
+                RootedAbortAction::Callback(algorithm) => {
+                    host.run_abort_callback(algorithm, &signal);
+                }
+            }
         }
         crate::event_target::fire_event(
             host,

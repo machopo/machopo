@@ -9,6 +9,7 @@
 //! templates reside in [`StreamsCache`].
 
 pub(crate) mod common;
+mod pipe;
 mod queuing;
 mod readable;
 mod transform;

@@ -1,0 +1,101 @@
+# Temporary Stage 3 mutation test spec for RFC 0190 (deleted in Stage 4).
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "streams::"]
+timeout = 420
+
+[[mutant]]
+name = "dom_abort_skip_callback_action"
+file = "crates/dom/src/abort.rs"
+from = '''            if algorithm.callback_id != 0 {'''
+to = '''            if false && algorithm.callback_id != 0 {'''
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "abort::tests"]
+
+[[mutant]]
+name = "dom_abort_skip_remove_callback"
+file = "crates/dom/src/abort.rs"
+from = '''                .is_some_and(|algorithm| algorithm.callback_id == callback_id)'''
+to = '''                .is_some_and(|algorithm| false && algorithm.callback_id == callback_id)'''
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "abort::tests"]
+
+[[mutant]]
+name = "dom_abort_skip_update_kept_on_remove"
+file = "crates/dom/src/abort.rs"
+from = '''                .is_some_and(|algorithm| algorithm.callback_id == callback_id)
+        }) {
+            algorithms.remove(self.gc, index);
+        }
+        self.update_kept(signal);'''
+to = '''                .is_some_and(|algorithm| algorithm.callback_id == callback_id)
+        }) {
+            algorithms.remove(self.gc, index);
+        }
+        let _ = signal;'''
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "abort::tests"]
+
+[[mutant]]
+name = "dom_api_abort_skip_callback_dispatch"
+file = "crates/dom_api/src/abort.rs"
+from = '''                    host.run_abort_callback(algorithm, &signal);'''
+to = '''                    let _ = (algorithm, &signal);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "streams::pipe_to_abort_signal_ordering_and_dependent", "--", "--exact"]
+
+[[mutant]]
+name = "pipe_ignore_prevent_abort"
+file = "crates/dom_js/src/streams/pipe.rs"
+from = '''    let action = if get_bool(scope, state, PIPE_PREVENT_ABORT) {'''
+to = '''    let action = if false && get_bool(scope, state, PIPE_PREVENT_ABORT) {'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "streams::pipe_to_basic_backpressure_and_options", "--", "--exact"]
+
+[[mutant]]
+name = "pipe_ignore_prevent_cancel"
+file = "crates/dom_js/src/streams/pipe.rs"
+from = '''    let action = if get_bool(scope, state, PIPE_PREVENT_CANCEL) {'''
+to = '''    let action = if false && get_bool(scope, state, PIPE_PREVENT_CANCEL) {'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "streams::pipe_to_basic_backpressure_and_options", "--", "--exact"]
+
+[[mutant]]
+name = "pipe_ignore_prevent_close"
+file = "crates/dom_js/src/streams/pipe.rs"
+from = '''    let action = if get_bool(scope, state, PIPE_PREVENT_CLOSE) {'''
+to = '''    let action = if false && get_bool(scope, state, PIPE_PREVENT_CLOSE) {'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "streams::pipe_to_basic_backpressure_and_options", "--", "--exact"]
+
+[[mutant]]
+name = "pipe_skip_wait_for_writes"
+file = "crates/dom_js/src/streams/pipe.rs"
+from = '''    if dest_needs_wait {'''
+to = '''    if false && dest_needs_wait {'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "streams::pipe_to_basic_backpressure_and_options", "--", "--exact"]
+
+[[mutant]]
+name = "pipe_write_chunk_synchronously"
+file = "crates/dom_js/src/streams/pipe.rs"
+from = '''        scope.enqueue_microtask(task);'''
+to = '''        let undef = v8::undefined(scope).into(); let _ = task.call(scope, undef, &[]);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "streams::pipe_to_basic_backpressure_and_options", "--", "--exact"]
+
+[[mutant]]
+name = "pipe_skip_pre_aborted_signal"
+file = "crates/dom_js/src/streams/pipe.rs"
+from = '''        if let Some(reason) = abort_signal_reason_if_aborted(scope, signal) {'''
+to = '''        if false && let Some(reason) = abort_signal_reason_if_aborted(scope, signal) {'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "streams::pipe_to_abort_signal_ordering_and_dependent", "--", "--exact"]
+
+[[mutant]]
+name = "pipe_skip_shutting_down_guard"
+file = "crates/dom_js/src/streams/pipe.rs"
+from = '''    if get_bool(scope, state, PIPE_SHUTTING_DOWN) {
+        return;
+    }
+    set_bool(scope, state, PIPE_SHUTTING_DOWN, true);'''
+to = '''    if false && get_bool(scope, state, PIPE_SHUTTING_DOWN) {
+        return;
+    }
+    set_bool(scope, state, PIPE_SHUTTING_DOWN, true);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "streams::pipe_to_abort_signal_ordering_and_dependent", "--", "--exact"]
+
+[[mutant]]
+name = "pipe_through_skip_mark_handled"
+file = "crates/dom_js/src/streams/pipe.rs"
+from = '''        promise.mark_as_handled();'''
+to = '''        let _ = promise;'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "streams::pipe_through_behavior", "--", "--exact"]

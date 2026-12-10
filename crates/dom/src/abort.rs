@@ -53,13 +53,23 @@ pub struct DependentRef {
 }
 
 /// An abort algorithm (Blink's `AbortSignal::Algorithm`):
-/// `addEventListener`'s, removing a listener from its target; or a
-/// `fetch()`'s (`fetch`), aborting it.
+/// `addEventListener`'s, removing a listener from its target; a `fetch()`'s
+/// (`fetch`), aborting it; or an engine-owned internal callback
+/// (`callback_id != 0` with `callback` holding the closure edge).
 #[derive(GcObject)]
 pub struct AbortAlgorithm {
     target: Member<Erased>,
     listener: Member<Listener>,
     fetch: Member<crate::FetchRecord>,
+    callback_id: u64,
+    callback: JsEdge,
+}
+
+/// An external action produced by [`Cx::run_abort_algorithms`] in the exact
+/// order the algorithms were registered on the signal.
+pub enum AbortAction<'gc> {
+    Fetch(Gc<'gc, crate::FetchRecord>),
+    Callback(Gc<'gc, AbortAlgorithm>),
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -278,6 +288,8 @@ impl<'gc> Cx<'_, 'gc> {
                 target: Some(target.erase()),
                 listener: Some(listener),
                 fetch: None,
+                callback_id: 0,
+                callback: (),
             },
         );
         vector(self, &self.signal_data(signal).into_ref().algorithms).push(self.gc, algorithm);
@@ -296,6 +308,8 @@ impl<'gc> Cx<'_, 'gc> {
                 target: None,
                 listener: None,
                 fetch: Some(fetch),
+                callback_id: 0,
+                callback: (),
             },
         );
         vector(self, &self.signal_data(signal).into_ref().algorithms).push(self.gc, algorithm);
@@ -323,22 +337,76 @@ impl<'gc> Cx<'_, 'gc> {
         self.update_kept(signal);
     }
 
-    /// `signal`'s abort algorithms run, in the order added, and emptied:
-    /// each listener removed from its target; the `fetch()`s they abort,
-    /// in that order, for `dom_api` to abort.
-    pub fn run_abort_algorithms(
+    /// Registers an engine-owned internal abort callback algorithm identified
+    /// by a non-zero `callback_id` on `signal` (which must not yet be aborted).
+    /// Returns the allocated record so the front end can populate its
+    /// [`Self::abort_algorithm_callback_edge`].
+    pub fn add_callback_abort_algorithm(
         &self,
         signal: Gc<'gc, EventTargetImpl>,
-    ) -> Vec<Gc<'gc, crate::FetchRecord>> {
+        callback_id: u64,
+    ) -> Gc<'gc, AbortAlgorithm> {
+        debug_assert!(
+            callback_id != 0,
+            "callback abort algorithm id must be non-zero"
+        );
+        let algorithm = self.gc.alloc_in(
+            &sites::OTHER,
+            AbortAlgorithmInit {
+                target: None,
+                listener: None,
+                fetch: None,
+                callback_id,
+                callback: (),
+            },
+        );
+        vector(self, &self.signal_data(signal).into_ref().algorithms).push(self.gc, algorithm);
+        self.update_kept(signal);
+        algorithm
+    }
+
+    pub fn abort_algorithm_callback_edge(&self, algorithm: Gc<'gc, AbortAlgorithm>) -> &'gc JsEdge {
+        &algorithm.into_ref().callback
+    }
+
+    /// Removes the internal callback abort algorithm matching `callback_id`
+    /// from `signal` and refreshes dependent keep-alive links.
+    pub fn remove_callback_abort_algorithm(
+        &self,
+        signal: Gc<'gc, EventTargetImpl>,
+        callback_id: u64,
+    ) {
+        let Some(algorithms) = self.signal_data(signal).algorithms.get(self.gc) else {
+            return;
+        };
+        if let Some(index) = (0..algorithms.len()).find(|&index| {
+            algorithms
+                .get(self.gc, index)
+                .is_some_and(|algorithm| algorithm.callback_id == callback_id)
+        }) {
+            algorithms.remove(self.gc, index);
+        }
+        self.update_kept(signal);
+    }
+
+    /// `signal`'s abort algorithms run, in the order added, and emptied:
+    /// each listener removed from its target; the `fetch()` aborts and
+    /// engine-owned callbacks returned in registration order for `dom_api` to
+    /// dispatch strictly before firing the `abort` event.
+    pub fn run_abort_algorithms(&self, signal: Gc<'gc, EventTargetImpl>) -> Vec<AbortAction<'gc>> {
         let data = self.signal_data(signal);
         let Some(algorithms) = data.algorithms.get(self.gc) else {
             return Vec::new();
         };
         data.algorithms.set(self.gc, None);
-        let mut fetches = Vec::new();
+        let mut actions = Vec::new();
         for algorithm in (0..algorithms.len()).filter_map(|index| algorithms.get(self.gc, index)) {
             if let Some(fetch) = algorithm.fetch.get(self.gc) {
-                fetches.push(fetch);
+                actions.push(AbortAction::Fetch(fetch));
+                continue;
+            }
+            if algorithm.callback_id != 0 {
+                actions.push(AbortAction::Callback(algorithm));
                 continue;
             }
             let (Some(target), Some(listener)) = (
@@ -350,7 +418,7 @@ impl<'gc> Cx<'_, 'gc> {
             self.remove_listener(TargetRef::from_erased(target), listener);
         }
         self.update_kept(signal);
-        fetches
+        actions
     }
 
     /// Whether `signal` must not go (DOM's garbage collection rule for a
@@ -423,5 +491,58 @@ fn vector<'gc, T: elise::HeapType>(
             member.set(cx.gc, Some(list));
             list
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Dom;
+
+    #[test]
+    fn callback_abort_algorithms_preserve_order_removal_and_keep_alive() {
+        let mut dom = Dom::new();
+        dom.mutate(|cx| {
+            let doc = cx.create_document(true);
+            let win = cx.create_window(doc);
+            let exec = cx.window_context(win);
+            let source = cx.create_abort_signal(exec);
+            let dep = cx.create_dependent_abort_signal(exec, &[source]);
+            assert!(!cx.must_be_kept(dep));
+
+            let first = cx.add_callback_abort_algorithm(dep, 1);
+            let _second = cx.add_callback_abort_algorithm(dep, 2);
+            let third = cx.add_callback_abort_algorithm(dep, 3);
+            assert!(cx.must_be_kept(dep));
+
+            cx.remove_callback_abort_algorithm(dep, 2);
+            let actions = cx.run_abort_algorithms(dep);
+            assert_eq!(actions.len(), 2);
+            assert!(matches!(actions[0], AbortAction::Callback(a) if Gc::ptr_eq(a, first)));
+            assert!(matches!(actions[1], AbortAction::Callback(a) if Gc::ptr_eq(a, third)));
+            assert!(cx.run_abort_algorithms(dep).is_empty());
+            assert!(!cx.must_be_kept(dep));
+
+            // Removing the sole callback releases dependent keep-alive before abort.
+            cx.add_callback_abort_algorithm(dep, 4);
+            assert!(cx.must_be_kept(dep));
+            assert_eq!(
+                cx.signal_data(source)
+                    .kept
+                    .get(cx.gc)
+                    .map_or(0, |k| k.len()),
+                1
+            );
+            cx.remove_callback_abort_algorithm(dep, 4);
+            assert!(!cx.must_be_kept(dep));
+            assert_eq!(
+                cx.signal_data(source)
+                    .kept
+                    .get(cx.gc)
+                    .map_or(0, |k| k.len()),
+                0
+            );
+            assert!(cx.run_abort_algorithms(dep).is_empty());
+        });
     }
 }

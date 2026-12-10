@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 第 1 段：底座、Queuing Strategies 與 Default `ReadableStream` | 完成 | 2026-12-10 |
 | 第 2 段：`WritableStream` 與 `TransformStream` | 完成 | 2026-12-10 |
-| 第 3 段：`AbortAlgorithm` 內部 hook 與 `pipeTo()`／`pipeThrough()` | 未開始 | — |
+| 第 3 段：`AbortAlgorithm` 內部 hook 與 `pipeTo()`／`pipeThrough()` | 完成 | 2026-12-11 |
 | 第 4 段：Readable Byte Streams（BYOB）、`idlharness`、WPT 納管與文件收尾 | 未開始 | — |
 
 ## 驗收
@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | Queuing 與 Default Readable | `streams` 模組底座（V8 internal fields + `v8::Private::for_api` brand、per-context `extras_binding_object` 快取、原生 `%Promise%` 雙槽 resolver record、`QueueWithSizes`、Promise reaction helper）、`ByteLengthQueuingStrategy`、`CountQueuingStrategy`、`ReadableStream`（default）、`ReadableStreamDefaultReader`、`ReadableStreamDefaultController`、default `tee()`、`values()`／`[Symbol.asyncIterator]` 與 `ReadableStream.from()` | `cargo test -p dom_js --test it streams::`（10/10）；21 份上游 WPT（`streams/queuing-strategies.any.js`、`streams/queuing-strategies-size-function-per-global.window.js` 與 19 份非 tentative `streams/readable-streams/` 主檔）於 `window`/`worker`/`sharedworker` 扣除第 2／3 段 `WritableStream`/`pipeTo`/`pipeThrough`（9 subtests）後 1,099/1,099 subtests 通過；`rfcs/0190-web-streams/mutate-stage1.toml` 13/13 caught |
 | Writable 與 Transform | `WritableStream`、`WritableStreamDefaultWriter`、`WritableStreamDefaultController`（內嵌既有 `dom::AbortController` 暴露 `.signal`）、`TransformStream` 與 `TransformStreamDefaultController` | `cargo test -p dom_js --test it streams::`（15/15）；`streams/writable-streams/` 15 份於 `window`/`worker`/`sharedworker` 573/573 subtests 通過；`streams/transform-streams/` 11 份扣除第 3 段 `pipeTo`（18 subtests）與 `whatwg/streams#1296` 規範爭議（9 subtests）後 372/372 subtests 通過；`rfcs/0190-web-streams/mutate-stage2.toml` 12/12 caught |
-| Abort 與 Piping | `dom::AbortAlgorithm` 內部 callback hook（`callback_id` + `elise::JsEdge`、`AbortAction::{Fetch, Callback}`、`ScriptHost::run_abort_callback`）、`ReadableStream.prototype.pipeTo()` 與 `pipeThrough()` | 待第 3 段 |
+| Abort 與 Piping | `dom::AbortAlgorithm` 內部 callback hook（`callback_id` + `elise::JsEdge`、`AbortAction::{Fetch, Callback}`、`ScriptHost::run_abort_callback`）、`ReadableStream.prototype.pipeTo()` 與 `pipeThrough()` | `cargo test -p dom --lib abort::tests`（1/1）；`cargo test -p dom_js --test it streams::`（18/18）；13 份 `streams/piping/*.any.js` 於 `window`/`worker`/`sharedworker` 扣除第 4 段 `type: "bytes"`（`abort.any.js:429`，3 subtests）後 687/687 subtests 通過；先前受阻之 6 份 Stage 1／2 套件（`readable-streams/{patched-global,reentrant-strategies,templated}.any.js`、`transform-streams/{backpressure,reentrant-strategies,terminate}.any.js`）411/411 subtests 全過；`rfcs/0190-web-streams/mutate-stage3.toml` 12/12 caught |
 | Byte Streams 與收尾 | `ReadableByteStreamController`、`ReadableStreamBYOBReader`（含 `read(view, { min })`）、`ReadableStreamBYOBRequest`（零複製 `BackingStore` 轉移、`autoAllocateChunkSize`、pull-into descriptor 佇列與 byte `tee()`）、`idlharness`、WPT 納管與文件定稿 | 待第 4 段 |
 
 ## 做過的檢查
@@ -54,3 +54,23 @@
   - `cargo clippy --workspace --all-targets -- -D warnings`：通過（0 warnings，14.59 s）。
   - `python scripts/sanity.py`：`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 共 7/7 通過；異動／新增文字檔均為 LF（無 CRLF）。
   - `cargo test --workspace --no-fail-fast`（4m12s，67 suites）：6,948 passed, 0 failed, 3 ignored（零重跑、零失敗）。
+- 2026-12-10（第 2 段 commit）：已提交至 branch `0190`（`ad50cfda`）。
+- 2026-12-11（第 3 段實作）：
+  - 擴充 `crates/dom/src/abort.rs`（並於 `crates/dom/src/lib.rs` 重新匯出 `AbortAction`）：於 `AbortAlgorithm` 新增 `callback_id: u64` 與 `callback: elise::JsEdge`，新增 `AbortAction::{Fetch, Callback}`、`Cx::add_callback_abort_algorithm`、`Cx::abort_algorithm_callback_edge` 與 `Cx::remove_callback_abort_algorithm`（同步維護 dependent signal keep-alive），並讓 `Cx::run_abort_algorithms` 依註冊順序回傳 `Vec<AbortAction<'gc>>`。
+  - 擴充 `crates/dom_api/src/{abort.rs,typed.rs}`：`signal_abort` root 後依註冊順序派發 `abort_fetch` 或 `host.run_abort_callback`，嚴格早於 `fire_event("abort")`；於 `ScriptFront`、`ScriptHost` 與 `FrontHost<F>` 新增 `run_abort_callback`。
+  - `crates/dom_wasm/src/{front.rs,engine.rs}` 補上附註解之空實作；`crates/dom_js/src/{info_front.rs,listeners.rs}` 同時打通 `FrontHost<InfoFront>`（`AbortController.abort()`）與 `listeners::Host` 兩條路徑，切進 callback creation context 執行並回報未捕獲例外。
+  - 擴充 `crates/dom_js/src/streams/common.rs`（`StreamsCache::next_abort_callback_id` 從 `1` 遞增、`is_abort_signal_obj`、`abort_signal_reason_if_aborted`、`add_abort_callback`、`remove_abort_callback`）、`readable.rs`（註冊 `pipeThrough`/`pipeTo` 並新增 `READ_REQ_PIPE` 與內部 helper）、`writable.rs`（開放 `pipe.rs` 所需內部 helper），並新增純 safe Rust `crates/dom_js/src/streams/pipe.rs`（全程以原生 `upon_promise`／`upon_rejection` 搭配回傳 `undefined` 的 callback 與原生 `wait_for_two_promises` 避免觸及 `Promise.prototype.then`／`Object.prototype.then`；`ACTION_NONE` 仍等候在途寫入完成才呼叫 `finalize()`；`finalize()` 釋放 reader／writer 並移除 abort callback）。
+- 2026-12-11（第 3 段單元與整合測試）：新增 `dom::abort::tests::callback_abort_algorithms_preserve_order_removal_and_keep_alive`（1/1，0.00 s）與 `crates/dom_js/tests/it/streams.rs` 3 組整合測試（`pipe_to_basic_backpressure_and_options`、`pipe_to_abort_signal_ordering_and_dependent`、`pipe_through_behavior`；合計 18/18，0.01 s）。
+- 2026-12-11（第 3 段上游 WPT，以 `python scripts/test.py wpt --all --no-build` 試跑，第 4 段再正式納管 `tests/wpt/include.txt`）：
+  - 首輪 `streams/piping/`（含 2 份 `crashtests/`，共 55 tests / 674 subtests / 729 checks）：707 expected、22 unexpected（13 份不支援的 `.serviceworker.html` `ERROR`；3 筆 `abort.any.js:429` 第 4 段 `type: "bytes"` 子測試 × 3 globals；3 筆 `general-addition.any.js`「`enqueue()` must not synchronously call write algorithm」× 3 globals；1 筆 `close-propagation-backward.any.sharedworker.html` 於 32 並行視窗建立階段中斷；2 筆 `crashtests/cross-piping.html` 與 `cross-piping2.https.html` 因使用 `self.open()` + transfer／OPFS 逾時，未 crash）。
+  - 修正 `pipe_on_chunk` 改經由 `scope.enqueue_microtask` 派送 `pipe_chunk_microtask`（對齊 WHATWG Streams §4.3.7，並於 `finalize()` 清除 `PIPE_WRITER`／`PIPE_READER` slot 且在 `pipe_to_basic_backpressure_and_options` 補進回歸斷言）後，重跑 13 份 `streams/piping/*.any.js`（52 tests / 690 subtests / 742 checks）：726 expected、16 unexpected（13 份 `.serviceworker.html` `ERROR` 與 3 筆 `abort.any.js:429` 第 4 段 `type: "bytes"` 子測試；`general-addition.any.js` 與 `close-propagation-backward.any.sharedworker.html` 全數通過；第 3 段範圍 687/687 subtests 通過）。
+  - 修正前後皆驗證先前受 `pipeTo`／`pipeThrough` 阻擋的 6 份既有套件（`streams/readable-streams/{patched-global,reentrant-strategies,templated}.any.js`、`streams/transform-streams/{backpressure,reentrant-strategies,terminate}.any.js`，共 24 tests / 411 subtests / 435 checks）：429 expected、6 unexpected（全為 `.serviceworker.html` `ERROR`，`window`/`worker`/`sharedworker` 411/411 subtests 全過）。
+- 2026-12-11（第 3 段 Mutation test：`python scripts/test.py mutate rfcs/0190-web-streams/mutate-stage3.toml --keep-going`，暫存檔保留至第 4 段清理）：12/12 抓到，跑完確認 `target/mutate/originals` 不存在。
+  - 首輪（7m22s；4 組 baseline 全於 0 s 過）：`dom_abort_skip_callback_action`（caught, 5 s）、`dom_abort_skip_remove_callback`（caught, 4 s）、`dom_abort_skip_update_kept_on_remove`（caught, 4 s）、`dom_api_abort_skip_callback_dispatch`（caught, 73 s）、`pipe_ignore_prevent_abort`（caught, 68 s）、`pipe_ignore_prevent_cancel`（caught, 7 s）、`pipe_ignore_prevent_close`（caught, 7 s）、`pipe_skip_wait_for_writes`（caught, 39 s）、`pipe_write_chunk_synchronously`（caught, 39 s）、`pipe_skip_pre_aborted_signal`（caught, 93 s）、`pipe_skip_shutting_down_guard`（caught, 92 s）、`pipe_through_skip_mark_handled`（missed, 7 s，因 `pipe_through_behavior` 區域 `var unhandled = false` 遮蔽 `run()` 外層 `unhandled` 陣列）。
+  - 移除 `pipe_through_behavior` 的遮蔽變數後以 `--only pipe_through_skip_mark_handled` 重跑（17 s；baseline 8 s）：`pipe_through_skip_mark_handled`（caught, 7 s）。
+- 2026-12-11（第 3 段收尾驗證）：
+  - `cargo fmt --check`：通過（無差異）。
+  - `cargo clippy --workspace --all-targets -- -D warnings`：通過（0 warnings，18.21 s）。
+  - `python scripts/sanity.py`：`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 共 7/7 通過；17 個異動／新增檔案皆為 LF（無 CRLF）。
+  - `cargo test --workspace --no-fail-fast`（5m10s，67 suites）：6,952 passed, 0 failed, 3 ignored（零重跑、零失敗）。
+  - 備註：因 `dom::AbortAlgorithm` 新增 `elise::JsEdge` 欄位，整份 RFC 0190 merge 回 `main` 後須手動觸發 `gc.yml`。

@@ -124,7 +124,7 @@ mod worker_global;
 mod xhr;
 
 pub use ::canvas::bitmap::ImageBitmapData;
-pub use abort::{AbortAlgorithm, AbortController, AbortSignalData, DependentRef};
+pub use abort::{AbortAction, AbortAlgorithm, AbortController, AbortSignalData, DependentRef};
 pub use animation_objects::{
     AnimationClass, AnimationObjectData, AnimationObjectRef, AnimationPlaybackEventData,
     DocumentTimeline, FreeEffect, KeyframeEffectObject, KeyframeEffectRef,

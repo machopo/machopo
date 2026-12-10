@@ -199,6 +199,14 @@ impl ScriptHost for Host<'_> {
         None
     }
 
+    /// `dom_wasm` has no JS-hosted internal abort callbacks (no JS Web Streams).
+    fn run_abort_callback(
+        &mut self,
+        _: &Persistent<dom::AbortAlgorithm>,
+        _: &Persistent<dom::EventTargetImpl>,
+    ) {
+    }
+
     /// A wasm document opens no window (`OPENS_WINDOWS`): not asked.
     fn new_root_realms(&mut self) -> Option<()> {
         None

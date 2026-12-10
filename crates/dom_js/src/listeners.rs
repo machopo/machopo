@@ -738,6 +738,16 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         });
     }
 
+    fn run_abort_callback(
+        &mut self,
+        algorithm: &Persistent<dom::AbortAlgorithm>,
+        signal: &Persistent<dom::EventTargetImpl>,
+    ) {
+        in_script(self.scope, |scope| {
+            run_abort_callback(scope, algorithm, signal)
+        });
+    }
+
     fn settle_animation_notices(&mut self, object: &Persistent<dom::EventTargetImpl>) {
         in_script(self.scope, |scope| {
             crate::front::settle_animation_notices(scope, object)
@@ -1565,6 +1575,46 @@ pub(crate) fn reject_promise_with_reason(
     let resolver = v8::Local::new(scope, resolver);
     let reason = reason.unwrap_or_else(|| v8::undefined(scope).into());
     resolver.reject(scope, reason);
+}
+
+/// Invokes an engine-owned internal abort callback registered on `signal` with
+/// `signal`'s stored abort reason, entering the callback's creation realm.
+pub(crate) fn run_abort_callback(
+    scope: &mut Scope<'_, '_, '_>,
+    algorithm: &Persistent<dom::AbortAlgorithm>,
+    signal: &Persistent<dom::EventTargetImpl>,
+) {
+    if stopped(scope.scope()) {
+        return;
+    }
+    let (callback, reason) = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| {
+            let edge = cx.abort_algorithm_callback_edge(algorithm.get(cx.gc));
+            let callback = no_gc.strong_value(edge);
+            let reason = cx
+                .abort_reason(signal.get(cx.gc))
+                .and_then(|r| no_gc.strong_value(r));
+            (callback, reason)
+        })
+    };
+    let Some(callback) = callback else {
+        return;
+    };
+    let Ok(func) = v8::Local::<v8::Function>::try_from(callback) else {
+        return;
+    };
+    let s = scope.scope();
+    let ctx = func
+        .get_creation_context(s)
+        .unwrap_or_else(|| s.get_current_context());
+    let cs = &mut v8::ContextScope::new(s, ctx);
+    let undef = v8::undefined(cs).into();
+    let arg = reason.map(|r| v8::Local::new(cs, r)).unwrap_or(undef);
+    v8::tc_scope!(let tc, cs);
+    if func.call(tc, undef, &[arg]).is_none() {
+        report_caught(tc, ReportAt::RealmOf(func.into()));
+    }
 }
 
 /// What the calling local root's input monitor says waits for the main

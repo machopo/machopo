@@ -2582,6 +2582,16 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
         });
     }
 
+    fn run_abort_callback(
+        &mut self,
+        algorithm: &Persistent<dom::AbortAlgorithm>,
+        signal: &Persistent<EventTargetImpl>,
+    ) {
+        self.info.with_scope(|mut scope, _| {
+            crate::listeners::run_abort_callback(&mut scope, algorithm, signal);
+        });
+    }
+
     fn resolve_when_defined(
         &mut self,
         pending: &[u64],

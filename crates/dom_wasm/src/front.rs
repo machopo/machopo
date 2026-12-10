@@ -1086,6 +1086,14 @@ impl<'r, 'g, A: ReadArgs> dom_api::typed::ScriptFront for WasmFront<'r, 'g, A> {
         None
     }
 
+    /// `dom_wasm` has no JS-hosted internal abort callbacks (no JS Web Streams).
+    fn run_abort_callback(
+        &mut self,
+        _: &elise::Persistent<dom::AbortAlgorithm>,
+        _: &elise::Persistent<dom::EventTargetImpl>,
+    ) {
+    }
+
     /// A wasm document opens no window (`OPENS_WINDOWS`): not asked.
     fn new_root_realms(&mut self) -> Option<()> {
         None

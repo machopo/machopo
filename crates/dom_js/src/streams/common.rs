@@ -93,6 +93,7 @@ const _: () = assert!(REALM_FIELDS <= MAX_RECORD_FIELDS);
 pub(crate) struct StreamsCache {
     record_templates: [Option<v8::Global<v8::ObjectTemplate>>; MAX_RECORD_FIELDS + 1],
     ctor_templates: [Option<v8::Global<v8::FunctionTemplate>>; InterfaceId::COUNT],
+    next_abort_callback_id: u64,
 }
 
 impl Default for StreamsCache {
@@ -100,6 +101,7 @@ impl Default for StreamsCache {
         Self {
             record_templates: [const { None }; MAX_RECORD_FIELDS + 1],
             ctor_templates: [const { None }; InterfaceId::COUNT],
+            next_abort_callback_id: 1,
         }
     }
 }
@@ -1262,4 +1264,89 @@ pub(crate) fn abort_signal_with_reason(
     let mut host = crate::listeners::Host { scope: &mut s };
     dom_api::signal_abort(&mut host, &signal);
     crate::state::report(&mut s);
+}
+
+/// Returns `value` as an `Object` when it wraps a DOM `AbortSignal`.
+pub(crate) fn is_abort_signal_obj<'a>(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'a, v8::Value>,
+) -> Option<v8::Local<'a, v8::Object>> {
+    let obj = v8::Local::<v8::Object>::try_from(value).ok()?;
+    let mut s = crate::state::scope(scope)?;
+    let (state, mut no_gc) = s.state();
+    let ok = state.dom.read(|cx| {
+        no_gc
+            .unwrap::<dom::EventTargetImpl>(cx.gc, obj)
+            .is_some_and(|target| cx.is_abort_signal(target))
+    });
+    ok.then_some(obj)
+}
+
+/// Returns the signal's abort reason if it is already aborted, else `None`.
+pub(crate) fn abort_signal_reason_if_aborted<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    signal_obj: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let (aborted, reason) = {
+        let mut s = crate::state::scope(scope)?;
+        let (state, mut no_gc) = s.state();
+        state.dom.read(|cx| {
+            let target = no_gc.unwrap::<dom::EventTargetImpl>(cx.gc, signal_obj)?;
+            if !cx.is_abort_signal(target) || !cx.abort_signal_aborted(target) {
+                return Some((false, None));
+            }
+            let reason = cx.abort_reason(target).and_then(|e| no_gc.strong_value(e));
+            Some((true, reason))
+        })?
+    };
+    aborted.then(|| reason.unwrap_or_else(|| v8::undefined(scope).into()))
+}
+
+/// Registers an internal abort callback function on a non-aborted DOM
+/// `AbortSignal` and returns its non-zero removal token.
+pub(crate) fn add_abort_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    signal_obj: v8::Local<'_, v8::Object>,
+    callback: v8::Local<'_, v8::Function>,
+) -> Option<u64> {
+    let callback = v8::Local::new(scope, callback);
+    let mut s = crate::state::scope(scope)?;
+    let id = {
+        let (state, mut no_gc) = s.state_mut();
+        let id = state.caches.streams.next_abort_callback_id;
+        state.caches.streams.next_abort_callback_id = id.checked_add(1)?;
+        let registered = state.dom.mutate(|cx| {
+            let Some(target) = no_gc.unwrap::<dom::EventTargetImpl>(cx.gc, signal_obj) else {
+                return false;
+            };
+            if !cx.is_abort_signal(target) {
+                return false;
+            }
+            let algorithm = cx.add_callback_abort_algorithm(target, id);
+            no_gc.set_strong_value(cx.abort_algorithm_callback_edge(algorithm), callback.into());
+            true
+        });
+        registered.then_some(id)?
+    };
+    crate::state::report(&mut s);
+    Some(id)
+}
+
+/// Removes a previously registered internal abort callback from `signal_obj`.
+pub(crate) fn remove_abort_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    signal_obj: v8::Local<'_, v8::Object>,
+    callback_id: u64,
+) {
+    let Some(mut s) = crate::state::scope(scope) else {
+        return;
+    };
+    let (state, mut no_gc) = s.state_mut();
+    state.dom.mutate(|cx| {
+        if let Some(target) = no_gc.unwrap::<dom::EventTargetImpl>(cx.gc, signal_obj)
+            && cx.is_abort_signal(target)
+        {
+            cx.remove_callback_abort_algorithm(target, callback_id);
+        }
+    });
 }

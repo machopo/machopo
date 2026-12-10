@@ -1,7 +1,7 @@
-//! Web Streams Stage 1: queuing strategies, default `ReadableStream`,
-//! `ReadableStreamDefaultReader`, `ReadableStreamDefaultController`, default
-//! `tee()`, async iteration (`values()` / `[Symbol.asyncIterator]`), and
-//! `ReadableStream.from()`.
+//! Web Streams integration tests: queuing strategies, default
+//! `ReadableStream`, reader/controller, default `tee()`, async iteration
+//! (`values()` / `[Symbol.asyncIterator]`), `ReadableStream.from()`,
+//! `WritableStream`, `TransformStream`, `pipeTo()`, and `pipeThrough()`.
 
 use std::time::Instant;
 
@@ -710,5 +710,226 @@ fn transform_stream_cancel_abort_error_terminate() {
                  ts5.readable.getReader().closed.then(() => 'rc5:ok'),
              ]).then(res => log.push(cancelCalls.join(','), res.join(',')));"),
         "true / URIError / c1:r-stop,c2:abort-only / pc1:w-stop,pa1:w-stop,pw1:w-stop,,r2:abort-only,r3:t-err,w3:t-err,r4:true,w4:TypeError,c5:ok,wc5:ok,rc5:ok"
+    );
+}
+
+#[test]
+fn pipe_to_basic_backpressure_and_options() {
+    assert_eq!(
+        run("var out = [];
+             var events = [];
+             var releaseWrite;
+             var rs = new ReadableStream({
+                 start(c) { c.enqueue('a'); c.enqueue('b'); c.close(); }
+             });
+             var ws = new WritableStream({
+                 write(chunk) {
+                     out.push(chunk);
+                     events.push('w:' + chunk);
+                     if (chunk === 'a') {
+                         return new Promise(r => { releaseWrite = r; });
+                     }
+                 },
+                 close() { events.push('closed'); }
+             });
+             var thenCount = 0;
+             var origThen = Promise.prototype.then;
+             Promise.prototype.then = function(...a) {
+                 thenCount++;
+                 return origThen.apply(this, a);
+             };
+             var pipeP = rs.pipeTo(ws);
+             Promise.prototype.then = origThen;
+             log.push('locked:' + rs.locked + ':' + ws.locked);
+
+             // preventClose waits for in-flight write before releasing destination lock.
+             var releasePC;
+             var pcClosed = false;
+             var rsPC = new ReadableStream({
+                 start(c) { c.enqueue(1); c.close(); }
+             });
+             var wsPC = new WritableStream({
+                 write() { return new Promise(r => { releasePC = r; }); },
+                 close() { pcClosed = true; }
+             });
+             var pcDone = false;
+             var pPC = rsPC.pipeTo(wsPC, { preventClose: true }).then(() => {
+                 pcDone = true;
+             });
+
+             // preventAbort preserves writable stream when source errors.
+             var abortedPA = false;
+             var rsPA = new ReadableStream({ start(c) { c.error('src-err'); } });
+             var wsPA = new WritableStream({ abort() { abortedPA = true; } });
+             var pPA = rsPA.pipeTo(wsPA, { preventAbort: true }).catch(e => 'pa:' + e);
+
+             // preventCancel preserves readable stream when destination errors.
+             var canceledPC = false;
+             var rsPK = new ReadableStream({ cancel() { canceledPC = true; } });
+             var wsPK = new WritableStream({ start(c) { c.error('dst-err'); } });
+             var pPK = rsPK.pipeTo(wsPK, { preventCancel: true }).catch(e => 'pk:' + e);
+
+             // enqueue() must not invoke the destination write() algorithm synchronously.
+             var syncCtrl;
+             var syncWrite = false;
+             new ReadableStream({ start(c) { syncCtrl = c; } }, { highWaterMark: 0 })
+                 .pipeTo(new WritableStream({ write() { syncWrite = true; } }));
+
+             // Locked stream and argument validation return rejected promises instead of throwing.
+             var rsLocked = new ReadableStream({});
+             rsLocked.getReader();
+             var wsLocked = new WritableStream({});
+             wsLocked.getWriter();
+
+             (async () => {
+                 await Promise.resolve();
+                 syncCtrl.enqueue('x');
+                 var wroteSync = syncWrite;
+                 for (var i = 0; i < 4; i++) await Promise.resolve();
+                 log.push('before:' + out.join(',') + ':pcDone=' + pcDone + ':wsPCLocked=' + wsPC.locked + ':sync=' + wroteSync);
+                 Promise.prototype.then = function(...a) {
+                     thenCount++;
+                     return origThen.apply(this, a);
+                 };
+                 releaseWrite();
+                 await origThen.call(pipeP, () => {
+                     Promise.prototype.then = origThen;
+                 });
+                 releasePC();
+                 await pPC;
+                 var errs = await Promise.all([
+                     pPA,
+                     pPK,
+                     rejName(() => ReadableStream.prototype.pipeTo.call({}, new WritableStream())),
+                     rejName(() => new ReadableStream().pipeTo()),
+                     rejName(() => new ReadableStream().pipeTo({})),
+                     rejName(() => rsLocked.pipeTo(new WritableStream())),
+                     rejName(() => new ReadableStream().pipeTo(wsLocked)),
+                     rejName(() => new ReadableStream().pipeTo(new WritableStream(), { get preventClose() { throw new RangeError('opt'); } })),
+                     rejName(() => new ReadableStream().pipeTo(new WritableStream(), { signal: {} })),
+                 ]);
+                 log.push(
+                     events.join(','),
+                     'then:' + thenCount,
+                     'unlocked:' + rs.locked + ':' + ws.locked + ':' + wsPC.locked,
+                     'flags:' + pcClosed + ':' + abortedPA + ':' + canceledPC,
+                     errs.join(',')
+                 );
+             })();"),
+        "locked:true:true / before:a:pcDone=false:wsPCLocked=true:sync=false / w:a,w:b,closed / then:0 / unlocked:false:false:false / flags:false:false:false / pa:src-err,pk:dst-err,TypeError,TypeError,TypeError,TypeError,TypeError,RangeError,TypeError"
+    );
+}
+
+#[test]
+fn pipe_to_abort_signal_ordering_and_dependent() {
+    assert_eq!(
+        run("var order = [];
+             var rsCtrl;
+             var ac = new AbortController();
+             ac.signal.addEventListener('abort', e => {
+                 order.push('listener1');
+                 // Internal abort algorithm already ran synchronously before this
+                 // listener, so erroring source here must not override 'boom',
+                 // nor may stopImmediatePropagation() suppress pipeTo shutdown.
+                 rsCtrl.error('from-listener');
+                 e.stopImmediatePropagation();
+             });
+             ac.signal.addEventListener('abort', () => {
+                 order.push('listener2');
+             });
+             var rs = new ReadableStream({
+                 start(c) { rsCtrl = c; },
+                 cancel(r) { order.push('cancel:' + r); }
+             });
+             var ws = new WritableStream({
+                 start(c) {
+                     c.signal.addEventListener('abort', () => order.push('ws-signal:' + c.signal.reason));
+                 },
+                 abort(r) { order.push('abort:' + r); }
+             });
+             var p = rs.pipeTo(ws, { signal: ac.signal }).catch(e => 'rej:' + e);
+             ac.abort('boom');
+
+             // Pre-aborted signal with undefined reason defaults to AbortError and honors preventAbort.
+             var acPre = new AbortController();
+             acPre.abort();
+             var preAborted = false;
+             var preCanceled = '';
+             var rsPre = new ReadableStream({
+                 cancel(r) { preCanceled = r.name; }
+             });
+             var wsPre = new WritableStream({
+                 abort() { preAborted = true; }
+             });
+             var pPre = rsPre.pipeTo(wsPre, { signal: acPre.signal, preventAbort: true })
+                 .catch(e => e.name);
+
+             // Dependent AbortSignal.any forwards abort to an active pipeTo.
+             var acDep = new AbortController();
+             var dep = AbortSignal.any([acDep.signal]);
+             var pDep = new ReadableStream().pipeTo(new WritableStream(), { signal: dep })
+                 .catch(e => 'dep:' + e);
+             acDep.abort('via-any');
+
+             // Aborting after a completed pipe leaves source/dest unaffected and keeps promise fulfilled.
+             var acDone = new AbortController();
+             var pDone = new ReadableStream({ start(c) { c.close(); } })
+                 .pipeTo(new WritableStream(), { signal: acDone.signal });
+
+             Promise.all([p, pPre, pDep, pDone]).then(res => {
+                 acDone.abort('late');
+                 log.push(order.join(','), preAborted, preCanceled, res.slice(0, 3).join(','));
+             });"),
+        "listener1,ws-signal:boom,abort:boom / false / AbortError / rej:boom,AbortError,dep:via-any"
+    );
+}
+
+#[test]
+fn pipe_through_behavior() {
+    assert_eq!(
+        run("var readOrder = [];
+             var ts = new TransformStream({
+                 transform(chunk, c) { c.enqueue(chunk * 10); }
+             });
+             var pair = {
+                 get readable() { readOrder.push('readable'); return ts.readable; },
+                 get writable() { readOrder.push('writable'); return ts.writable; }
+             };
+             var opts = {
+                 get preventClose() { readOrder.push('preventClose'); return false; }
+             };
+             var rs = new ReadableStream({
+                 start(c) { c.enqueue(2); c.enqueue(3); c.close(); }
+             });
+             var outStream = rs.pipeThrough(pair, opts);
+             log.push(outStream === ts.readable, readOrder.join(','));
+
+             // The internal pipeTo promise must be marked handled so `run()`'s
+             // top-level `unhandledrejection` trap sees no rejection.
+             var errRs = new ReadableStream({ start(c) { c.error('pipe-through-err'); } });
+             var errOut = errRs.pipeThrough(new TransformStream());
+
+             var rsLocked = new ReadableStream({});
+             rsLocked.getReader();
+             var wsLocked = new WritableStream({});
+             wsLocked.getWriter();
+             var syncErrs = [
+                 errName(() => ReadableStream.prototype.pipeThrough.call({}, new TransformStream())),
+                 errName(() => new ReadableStream().pipeThrough()),
+                 errName(() => new ReadableStream().pipeThrough(null)),
+                 errName(() => new ReadableStream().pipeThrough({ readable: {}, writable: new WritableStream() })),
+                 errName(() => new ReadableStream().pipeThrough({ readable: new ReadableStream(), writable: {} })),
+                 errName(() => rsLocked.pipeThrough(new TransformStream())),
+                 errName(() => new ReadableStream().pipeThrough({ readable: new ReadableStream(), writable: wsLocked })),
+             ];
+             (async () => {
+                 var reader = outStream.getReader();
+                 var r1 = await reader.read();
+                 var r2 = await reader.read();
+                 var r3 = await reader.read();
+                 var errMsg = await errOut.getReader().read().catch(e => e);
+                 log.push(r1.value, r2.value, r3.done, errMsg, syncErrs.every(x => x === 'TypeError'));
+             })();"),
+        "true / readable,writable,preventClose / 20 / 30 / true / pipe-through-err / true"
     );
 }
