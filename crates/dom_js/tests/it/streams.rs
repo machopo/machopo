@@ -1240,3 +1240,425 @@ fn byte_stream_tee_default_and_byob() {
         "99,6,7 / 5,6,7 / true:0 / true / false / r1,r2"
     );
 }
+
+#[test]
+fn blob_stream_in_memory_and_descriptors() {
+    assert_eq!(
+        run("var dStream = Object.getOwnPropertyDescriptor(Blob.prototype, 'stream');
+             var dText = Object.getOwnPropertyDescriptor(Blob.prototype, 'textStream');
+             log.push(
+                 dStream.writable, dStream.enumerable, dStream.configurable,
+                 dStream.value.length, dStream.value.name,
+                 dText.writable, dText.enumerable, dText.configurable,
+                 dText.value.length, dText.value.name,
+                 errName(() => new Blob.prototype.stream()),
+                 errName(() => new Blob.prototype.textStream()),
+                 errName(() => Blob.prototype.stream.call({})),
+                 errName(() => Blob.prototype.textStream.call(null))
+             );
+             var file = new File(['abc'], 'a.txt');
+             log.push(file.stream === Blob.prototype.stream, file.stream() !== file.stream());
+             var big = new Uint8Array(140000);
+             for (var i = 0; i < big.length; i++) big[i] = i & 0xff;
+             var blob = new Blob([big]);
+             (async () => {
+                 var emptyReader = new Blob().stream().getReader();
+                 var er = await emptyReader.read();
+                 log.push(er.done + ':' + er.value);
+
+                 var emptyByob = new Blob().stream().getReader({ mode: 'byob' });
+                 var ebr = await emptyByob.read(new Uint8Array(8));
+                 log.push(ebr.done + ':' + ebr.value.byteLength);
+
+                 var sizes = [];
+                 var offset = 0;
+                 var ok = true;
+                 var def = blob.stream().getReader();
+                 while (true) {
+                     var r = await def.read();
+                     if (r.done) break;
+                     sizes.push(r.value.byteLength);
+                     for (var j = 0; j < r.value.byteLength; j++) {
+                         if (r.value[j] !== (offset & 0xff)) ok = false;
+                         offset++;
+                     }
+                 }
+                 log.push(sizes.join(','), offset, ok);
+
+                 var sliceReader = blob.slice(10, 70000).stream().getReader();
+                 var sliceLen = 0;
+                 var firstByte = -1;
+                 var lastByte = -1;
+                 while (true) {
+                     var sr = await sliceReader.read();
+                     if (sr.done) break;
+                     if (firstByte < 0) firstByte = sr.value[0];
+                     lastByte = sr.value[sr.value.byteLength - 1];
+                     sliceLen += sr.value.byteLength;
+                 }
+                 log.push(sliceLen, firstByte, lastByte);
+
+                 var byob = blob.stream().getReader({ mode: 'byob' });
+                 var minBuf = new Uint8Array(80000);
+                 var mr = await byob.read(minBuf, { min: 70000 });
+                 log.push(
+                     mr.done,
+                     mr.value.byteLength >= 70000,
+                     mr.value.buffer.byteLength,
+                     mr.value[0],
+                     mr.value[69999]
+                 );
+                 await byob.cancel();
+
+                 var unaligned = new Blob([new Uint8Array([1])]).stream().getReader({ mode: 'byob' });
+                 var uErr = await unaligned.read(new Uint16Array(4)).then(() => 'ok', e => e.constructor.name);
+                 log.push(uErr);
+             })();"),
+        "true / true / true / 0 / stream / true / true / true / 0 / textStream / \
+         TypeError / TypeError / TypeError / TypeError / true / true / true:undefined / \
+         true:0 / 65536,65536,8928 / 140000 / true / 69990 / 10 / 111 / \
+         false / true / 80000 / 0 / 111 / TypeError"
+    );
+}
+
+#[test]
+fn blob_text_stream_decoding() {
+    assert_eq!(
+        run("var origPipeThrough = ReadableStream.prototype.pipeThrough;
+             var origThen = Promise.prototype.then;
+             ReadableStream.prototype.pipeThrough = () => { throw new Error('tampered pipeThrough'); };
+             var readTexts = async blob => {
+                 var r = blob.textStream().getReader();
+                 var out = [];
+                 while (true) {
+                     var step = await r.read();
+                     if (step.done) break;
+                     out.push(step.value);
+                 }
+                 return out;
+             };
+             var boundary = new Uint8Array(65540);
+             boundary.set([0xef, 0xbb, 0xbf], 0);
+             boundary.fill(0x61, 3, 65534);
+             boundary.set([0xf0, 0x9f, 0x98, 0x80], 65534);
+             boundary.set([0x62, 0x63], 65538);
+             var doubleBom = new Uint8Array([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0x7a]);
+             var badUtf8 = new Uint8Array([0x68, 0xff, 0x69, 0xe2, 0x82]);
+             var latin = new Blob([new Uint8Array([0xc3, 0xa9])], { type: 'text/plain; charset=utf-16le' });
+             (async () => {
+                 Promise.prototype.then = function(a, b) { return origThen.call(this, a, b); };
+                 var empty = await readTexts(new Blob());
+                 var bomOnly = await readTexts(new Blob([new Uint8Array([0xef, 0xbb, 0xbf])]));
+                 var bChunks = await readTexts(new Blob([boundary]));
+                 var joined = bChunks.join('');
+                 var db = (await readTexts(new Blob([doubleBom]))).join('');
+                 var bad = (await readTexts(new Blob([badUtf8]))).join('');
+                 var lat = (await readTexts(latin)).join('');
+                 log.push(
+                     empty.length,
+                     bomOnly.length,
+                     bChunks.every(c => c.length > 0),
+                     joined.length,
+                     joined.slice(65531),
+                     db.charCodeAt(0).toString(16) + ':' + db[1],
+                     bad,
+                     lat
+                 );
+                 ReadableStream.prototype.pipeThrough = origPipeThrough;
+                 Promise.prototype.then = origThen;
+             })();"),
+        "0 / 0 / true / 65535 / \u{1f600}bc / feff:z / h\u{fffd}i\u{fffd} / \u{e9}"
+    );
+}
+
+#[test]
+fn blob_stream_cross_realm_and_detached_iframe() {
+    assert_eq!(
+        run("var html = document.createElement('html');
+             var body = document.createElement('body');
+             var iframe = document.createElement('iframe');
+             document.appendChild(html).appendChild(body).appendChild(iframe);
+             var iw = iframe.contentWindow;
+             var iframeRS = iw.ReadableStream;
+             var detachedStream = iw.Blob.prototype.stream;
+             var detachedTextStream = iw.Blob.prototype.textStream;
+             var detachedBlob = new iw.Blob(['det']);
+             iframe.remove();
+             var mainBlob = new Blob(['main']);
+             var s1 = detachedStream.call(mainBlob);
+             var s2 = detachedTextStream.call(mainBlob);
+             var s3 = detachedBlob.stream();
+             log.push(
+                 s1 instanceof ReadableStream,
+                 s1 instanceof iframeRS,
+                 s2 instanceof ReadableStream,
+                 s3 instanceof iframeRS
+             );
+             (async () => {
+                 var b1 = (await s1.getReader().read()).value;
+                 var t2 = (await s2.getReader().read()).value;
+                 var b3 = (await s3.getReader().read()).value;
+                 log.push(
+                     new TextDecoder().decode(b1),
+                     t2,
+                     new TextDecoder().decode(b3)
+                 );
+             })();"),
+        "true / false / true / true / main / main / det"
+    );
+}
+
+#[test]
+fn blob_stream_remote_lazy_async_sync_byob_cancel_error_and_gc() {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use dom::{BlobData, RemoteBlob, RemoteBlobId, RemoteBlobPart, RemoteBlobTransport};
+    use dom_api::{BlobPullResult, BlobReadEvent, BlobReadSink};
+
+    struct DummyTransport;
+    impl RemoteBlobTransport for DummyTransport {
+        fn register_composite(&self, _parts: Vec<RemoteBlobPart>) -> RemoteBlobId {
+            RemoteBlobId::Client(1)
+        }
+        fn drop_blob(&self, _id: RemoteBlobId) {}
+    }
+
+    #[derive(Default)]
+    struct MockSinkState {
+        starts: Vec<(u64, u64, u64)>,
+        pulls: Vec<(u64, usize)>,
+        cancels: Vec<u64>,
+        replies: VecDeque<BlobPullResult>,
+        acquired: Vec<(u64, String)>,
+    }
+
+    struct MockSink(Rc<RefCell<MockSinkState>>);
+    impl BlobReadSink for MockSink {
+        fn start_read(&self, _: u64, _: RemoteBlob, _: u64, _: u64, _: bool) {}
+        fn start_stream_read(&self, read_id: u64, _: RemoteBlob, offset: u64, len: u64) {
+            self.0.borrow_mut().starts.push((read_id, offset, len));
+        }
+        fn pull_read(&self, read_id: u64, max_bytes: usize) -> BlobPullResult {
+            let mut st = self.0.borrow_mut();
+            st.pulls.push((read_id, max_bytes));
+            st.replies.pop_front().unwrap_or(BlobPullResult::Pending)
+        }
+        fn cancel_read(&self, read_id: u64) {
+            self.0.borrow_mut().cancels.push(read_id);
+        }
+        fn acquire_test_blob(&self, request_id: u64, name: &str) {
+            self.0
+                .borrow_mut()
+                .acquired
+                .push((request_id, name.to_owned()));
+        }
+    }
+
+    let state = Rc::new(RefCell::new(MockSinkState::default()));
+    let transport: Arc<dyn RemoteBlobTransport> = Arc::new(DummyTransport);
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    engine.set_blob_read_sink(Box::new(MockSink(Rc::clone(&state))));
+    engine
+        .create_window(engine.top_frame(), "https://example.test/", Instant::now())
+        .expect("a window");
+
+    let exec = |engine: &mut crate::TestEngine, source: &str| {
+        engine.run_classic_script(
+            engine.top_frame(),
+            &ClassicScript {
+                source,
+                url: "https://example.test/",
+                base_url: None,
+                line: 1,
+                muted: false,
+                use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
+            },
+        );
+        engine.perform_microtask_checkpoint();
+    };
+
+    let fulfill_fixtures = |engine: &mut crate::TestEngine| {
+        let reqs = std::mem::take(&mut state.borrow_mut().acquired);
+        for (req_id, name) in reqs {
+            let data = match name.as_str() {
+                "remote" => BlobData::from_remote(
+                    RemoteBlob::new(RemoteBlobId::Host(1), Arc::clone(&transport)),
+                    20,
+                    "text/plain".to_owned(),
+                ),
+                "remote_empty" => BlobData::from_remote(
+                    RemoteBlob::new(RemoteBlobId::Host(2), Arc::clone(&transport)),
+                    0,
+                    String::new(),
+                ),
+                "broken" => BlobData::broken(16, String::new()),
+                other => panic!("unexpected fixture: {other}"),
+            };
+            engine.test_blob_acquired(req_id, Some(data));
+        }
+        engine.perform_microtask_checkpoint();
+    };
+
+    // Unread remote stream and zero-length remote stream must open zero reads.
+    exec(
+        &mut engine,
+        "var log = [];
+         var remote, remoteEmpty, broken;
+         testRunner.createTestRemoteBlob('remote').then(b => { remote = b; });
+         testRunner.createTestRemoteBlob('remote_empty').then(b => { remoteEmpty = b; });
+         testRunner.createTestRemoteBlob('broken').then(b => { broken = b; });",
+    );
+    fulfill_fixtures(&mut engine);
+    exec(
+        &mut engine,
+        "remote.stream();
+         remote.textStream();
+         remoteEmpty.stream().getReader().read().then(r => log.push('empty:' + r.done));",
+    );
+    assert!(state.borrow().starts.is_empty());
+
+    // Sliced remote BYOB read: Pending -> async Chunk -> sync Chunk -> Pending -> Eof.
+    state.borrow_mut().replies.extend([
+        BlobPullResult::Pending,
+        BlobPullResult::Chunk(b"de".to_vec()),
+    ]);
+    exec(
+        &mut engine,
+        "var byob = remote.slice(2, 7).stream().getReader({ mode: 'byob' });
+         var got = [];
+         var p1 = byob.read(new Uint8Array(3)).then(r => {
+             got.push(String.fromCharCode(...r.value));
+             return byob.read(new Uint8Array(4));
+         }).then(r => {
+             got.push(String.fromCharCode(...r.value));
+             return byob.read(new Uint8Array(4));
+         }).then(r => {
+             log.push('byob:' + got.join('+') + ':' + r.done + ':' + r.value.byteLength);
+         });",
+    );
+    let read_id_1 = {
+        let st = state.borrow();
+        assert_eq!(st.starts.len(), 1);
+        let id = st.starts[0].0;
+        assert_eq!(st.starts[0], (id, 2, 5));
+        assert_eq!(st.pulls, vec![(id, 3)]);
+        id
+    };
+    engine.blob_read_event(read_id_1, BlobReadEvent::Chunk(b"abc".to_vec()));
+    engine.blob_read_event(read_id_1, BlobReadEvent::Eof);
+
+    // Remote textStream re-pulls transparently across empty decoded BOM/lead-byte chunks.
+    exec(
+        &mut engine,
+        "var tr = remote.textStream().getReader();
+         var texts = [];
+         (async () => {
+             while (true) {
+                 var step = await tr.read();
+                 if (step.done) break;
+                 texts.push(step.value);
+             }
+             log.push('text:' + texts.length + ':' + texts.join('|'));
+         })();",
+    );
+    let read_id_2 = state.borrow().starts[1].0;
+    engine.blob_read_event(read_id_2, BlobReadEvent::Chunk(vec![0xef, 0xbb]));
+    engine.blob_read_event(read_id_2, BlobReadEvent::Chunk(vec![0xbf, 0xf0, 0x9f]));
+    engine.blob_read_event(read_id_2, BlobReadEvent::Chunk(vec![0x98, 0x80]));
+    engine.blob_read_event(read_id_2, BlobReadEvent::Chunk(vec![0xe2, 0x82]));
+    engine.blob_read_event(read_id_2, BlobReadEvent::Eof);
+
+    // Cancelling while Pending calls cancel_read and ignores late events.
+    exec(
+        &mut engine,
+        "var cr = remote.stream().getReader();
+         var cp = cr.read();",
+    );
+    let read_id_3 = state.borrow().starts[2].0;
+    exec(
+        &mut engine,
+        "cr.cancel('stop').then(() => log.push('canceled-pending'));",
+    );
+    assert!(state.borrow().cancels.contains(&read_id_3));
+    engine.blob_read_event(read_id_3, BlobReadEvent::Chunk(b"late".to_vec()));
+
+    // Cancelling while idle between chunks calls cancel_read immediately.
+    state
+        .borrow_mut()
+        .replies
+        .push_back(BlobPullResult::Chunk(b"x".to_vec()));
+    exec(
+        &mut engine,
+        "var ir = remote.stream().getReader();
+         ir.read().then(() => ir.cancel()).then(() => log.push('canceled-idle'));",
+    );
+    let read_id_4 = state.borrow().starts[3].0;
+    assert!(state.borrow().cancels.contains(&read_id_4));
+
+    // Broken and remote-errored stream() / textStream() reject with realm DOMException NotReadableError.
+    exec(
+        &mut engine,
+        "var checkErr = (tag, s) => s.getReader().read().then(
+             () => log.push(tag + ':ok'),
+             e => log.push(tag + ':' + (e instanceof DOMException) + ':' + e.name)
+         );
+         checkErr('bb', broken.stream());
+         checkErr('bt', broken.textStream());
+         checkErr('rb', remote.stream());
+         checkErr('rt', remote.textStream());",
+    );
+    let read_id_5 = state.borrow().starts[4].0;
+    let read_id_6 = state.borrow().starts[5].0;
+    engine.blob_read_event(read_id_5, BlobReadEvent::Error);
+    engine.blob_read_event(read_id_6, BlobReadEvent::Error);
+
+    // Abandoning an idle partially read stream cancels its remote read after GC + prune.
+    state
+        .borrow_mut()
+        .replies
+        .push_back(BlobPullResult::Chunk(b"y".to_vec()));
+    exec(
+        &mut engine,
+        "(() => {
+             var ar = remote.stream().getReader();
+             ar.read();
+         })();",
+    );
+    let read_id_7 = state.borrow().starts[6].0;
+    exec(
+        &mut engine,
+        "gc();
+         gc();
+         new Blob().stream();",
+    );
+    assert!(
+        state.borrow().cancels.contains(&read_id_7),
+        "abandoned remote stream should be cancelled after GC + prune; cancels={:?}",
+        state.borrow().cancels
+    );
+
+    exec(
+        &mut engine,
+        "testRunner.reportHarnessResults(log.join(' / '));",
+    );
+    assert_eq!(
+        engine.take_harness_results().expect("reported"),
+        "empty:true / byob:abc+de:true:0 / text:2:\u{1f600}|\u{fffd} / \
+         canceled-pending / canceled-idle / bb:true:NotReadableError / \
+         bt:true:NotReadableError / rb:true:NotReadableError / rt:true:NotReadableError"
+    );
+
+    // Dropping the engine cancels any remaining in-flight remote stream read.
+    exec(
+        &mut engine,
+        "var dangling = remote.stream().getReader().read();",
+    );
+    let read_id_8 = state.borrow().starts[7].0;
+    assert!(!state.borrow().cancels.contains(&read_id_8));
+    drop(engine);
+    assert!(state.borrow().cancels.contains(&read_id_8));
+}

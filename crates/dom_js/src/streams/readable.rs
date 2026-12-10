@@ -65,6 +65,8 @@ const ALGO_FROM_PULL: i32 = 5;
 const ALGO_FROM_CANCEL: i32 = 6;
 const ALGO_TRANSFORM_PULL: i32 = 7;
 const ALGO_TRANSFORM_CANCEL: i32 = 8;
+pub(super) const ALGO_HOST_PULL: i32 = 9;
+pub(super) const ALGO_HOST_CANCEL: i32 = 10;
 
 // --- Tagged ReadRequest records ---
 const REQ_KIND: usize = 0;
@@ -240,7 +242,7 @@ fn make_js_algo<'s>(
     Some(rec.into())
 }
 
-fn make_tagged_algo<'s>(
+pub(super) fn make_tagged_algo<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     kind: i32,
     state: v8::Local<'s, v8::Object>,
@@ -294,6 +296,12 @@ fn invoke_pull_algo<'s>(
             };
             super::transform::transform_readable_pull(scope, transform)
         }
+        ALGO_HOST_PULL => {
+            let Some(state) = get_opt_obj(scope, rec, ALGO_SLOT_1) else {
+                return promise_resolved_undefined(scope);
+            };
+            super::source::host_stream_pull(scope, state, controller)
+        }
         _ => promise_resolved_undefined(scope),
     }
 }
@@ -338,6 +346,10 @@ fn invoke_cancel_algo<'s>(
             let transform = get_opt_obj(scope, rec, ALGO_SLOT_1)?;
             super::transform::transform_readable_cancel(scope, transform, reason)
         }
+        ALGO_HOST_CANCEL => {
+            let state = get_opt_obj(scope, rec, ALGO_SLOT_1)?;
+            super::source::host_stream_cancel(scope, state)
+        }
         _ => promise_resolved_undefined(scope),
     }
 }
@@ -359,7 +371,7 @@ pub(crate) fn initialize_readable_stream(
     set_bool(scope, stream, RS_DISTURBED, false);
 }
 
-fn create_readable_stream_internal<'s>(
+pub(super) fn create_readable_stream_internal<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     pull_algo: v8::Local<'s, v8::Value>,
     cancel_algo: v8::Local<'s, v8::Value>,

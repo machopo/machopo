@@ -2180,6 +2180,20 @@ impl ScriptEngine for V8Engine {
     }
 
     fn blob_read_event(&mut self, read_id: u64, event: dom_api::BlobReadEvent) {
+        if matches!(
+            event,
+            dom_api::BlobReadEvent::Chunk(_)
+                | dom_api::BlobReadEvent::Eof
+                | dom_api::BlobReadEvent::Error
+        ) && let Some(pending) = self.state().caches.streams.take_in_flight_remote(read_id)
+        {
+            let context = pending.context().clone();
+            self.in_context(&context, |scope| {
+                crate::streams::finish_remote_blob_pull(scope, pending, event);
+            });
+            self.perform_microtask_checkpoint();
+            return;
+        }
         let frames = self.frames_as_made();
         match event {
             dom_api::BlobReadEvent::Progress { loaded, total } => {
@@ -2232,7 +2246,7 @@ impl ScriptEngine for V8Engine {
                 self.finish_blob_read(read_id, Some(bytes), &frames);
             }
             dom_api::BlobReadEvent::Chunk(_) | dom_api::BlobReadEvent::Eof => {
-                // Handled once host-backed readable byte streams are wired.
+                // Late or already-cancelled streaming events are ignored.
             }
             dom_api::BlobReadEvent::Error => {
                 self.finish_blob_read(read_id, None, &frames);

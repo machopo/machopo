@@ -491,6 +491,24 @@ impl WorkerEngine for V8WorkerEngine {
     }
 
     fn blob_read_event(&mut self, read_id: u64, event: dom_api::BlobReadEvent) {
+        if matches!(
+            event,
+            dom_api::BlobReadEvent::Chunk(_)
+                | dom_api::BlobReadEvent::Eof
+                | dom_api::BlobReadEvent::Error
+        ) && let Some(pending) = self.state().caches.streams.take_in_flight_remote(read_id)
+        {
+            let context = pending.context().clone();
+            let isolate = self.data.isolate();
+            {
+                v8::scope!(let scope, isolate);
+                let context = v8::Local::new(scope, &context);
+                let scope = &mut v8::ContextScope::new(scope, context);
+                crate::streams::finish_remote_blob_pull(scope, pending, event);
+            }
+            self.perform_microtask_checkpoint();
+            return;
+        }
         match event {
             dom_api::BlobReadEvent::Progress { loaded, total } => {
                 let reader_info = {
@@ -533,7 +551,7 @@ impl WorkerEngine for V8WorkerEngine {
                 self.perform_microtask_checkpoint();
             }
             dom_api::BlobReadEvent::Chunk(_) | dom_api::BlobReadEvent::Eof => {
-                // Handled once host-backed readable byte streams are wired.
+                // Late or already-cancelled streaming events are ignored.
             }
             dom_api::BlobReadEvent::Error => {
                 let Some(entry) = self.state().caches.blob_reads.pending.remove(&read_id) else {

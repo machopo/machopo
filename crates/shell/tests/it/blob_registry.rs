@@ -1008,3 +1008,157 @@ fn indexed_db_blobs_persist_across_reopen_self_copy_delete_and_keypaths() {
         .expect("missing POST to /upload-idb");
     assert_eq!(upload.body, b"survives-delete");
 }
+
+#[test]
+fn blob_stream_and_text_stream_multi_process() {
+    let mut payload = vec![b'a'; 140_000];
+    payload[0..3].copy_from_slice(&[0xef, 0xbb, 0xbf]);
+    // Straddle the 64 KiB pipe chunk boundary with a 4-byte UTF-8 sequence.
+    payload[65_534..65_538].copy_from_slice("\u{1f600}".as_bytes());
+    payload[65_538..65_540].copy_from_slice(b"bc");
+    let large_file = TempFile::create(&payload);
+    let mutating_file = TempFile::create(b"0123456789abcdef");
+    let mutating_path_for_thread = mutating_file.path.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind truncate barrier");
+    let barrier_addr = listener.local_addr().expect("barrier addr");
+    let barrier_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0_u8; 512];
+            let _ = stream.read(&mut buf);
+            std::fs::write(&mutating_path_for_thread, b"short").expect("truncate file");
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\nok",
+            );
+        }
+    });
+
+    let shared_check = r#"
+        async function verifyRemote(large, assert) {
+            assert(large.size === 140000, "large size");
+            const def = large.stream().getReader();
+            let total = 0;
+            let chunks = 0;
+            while (true) {
+                const { done, value } = await def.read();
+                if (done) break;
+                assert(value instanceof Uint8Array, "chunk is Uint8Array");
+                chunks++;
+                total += value.byteLength;
+            }
+            assert(total === 140000 && chunks >= 3, "default total/chunks: " + total + "/" + chunks);
+
+            const byob = large.stream().getReader({ mode: "byob" });
+            let byobTotal = 0;
+            let buf = new ArrayBuffer(50000);
+            while (true) {
+                const { done, value } = await byob.read(new Uint8Array(buf));
+                if (done) break;
+                byobTotal += value.byteLength;
+                buf = value.buffer;
+            }
+            assert(byobTotal === 140000, "byob total: " + byobTotal);
+
+            const tr = large.textStream().getReader();
+            let text = "";
+            while (true) {
+                const { done, value } = await tr.read();
+                if (done) break;
+                assert(typeof value === "string" && value.length > 0, "non-empty string chunk");
+                text += value;
+            }
+            assert(text.length === 139995, "decoded UTF-16 length: " + text.length);
+            assert(text.slice(65531, 65535) === "\u{1f600}bc", "boundary emoji mismatch");
+
+            const cancelReader = large.stream().getReader();
+            const first = await cancelReader.read();
+            assert(!first.done && first.value.byteLength > 0, "first chunk before cancel");
+            await cancelReader.cancel("done");
+        }
+    "#;
+
+    let worker_script = format!(
+        r#"{shared_check}
+        (async () => {{
+            try {{
+                const assert = (c, m) => {{ if (!c) throw new Error("worker: " + m); }};
+                const large = await self.testRunner.createTestRemoteBlob("large");
+                await verifyRemote(large, assert);
+                self.postMessage("worker-ok");
+            }} catch (e) {{
+                self.postMessage("ERR:" + e);
+            }}
+        }})();"#
+    );
+
+    let page = format!(
+        r#"<!DOCTYPE html><script>
+        {shared_check}
+        const assert = (c, m) => {{ if (!c) throw new Error("window: " + m); }};
+        (async () => {{
+            try {{
+                const large = await testRunner.createTestRemoteBlob("large");
+                await verifyRemote(large, assert);
+
+                const workerMsg = await new Promise((resolve, reject) => {{
+                    const w = new Worker("/worker.js");
+                    w.onmessage = e => resolve(e.data);
+                    w.onerror = e => reject(new Error(e.message || "worker error"));
+                }});
+                assert(workerMsg === "worker-ok", workerMsg);
+
+                const mut = await testRunner.createTestRemoteBlob("mutating");
+                const barrier = await fetch("http://127.0.0.1:{}/truncate");
+                assert(await barrier.text() === "ok", "truncate barrier");
+
+                let streamErr = null;
+                try {{ await mut.stream().getReader().read(); }} catch (e) {{ streamErr = e; }}
+                assert(streamErr && streamErr.name === "NotReadableError", "streamErr: " + streamErr);
+
+                let textErr = null;
+                try {{ await mut.textStream().getReader().read(); }} catch (e) {{ textErr = e; }}
+                assert(textErr && textErr.name === "NotReadableError", "textErr: " + textErr);
+
+                testRunner.reportHarnessResults("PASS");
+            }} catch (e) {{
+                testRunner.reportHarnessResults("FAIL:" + e);
+            }}
+        }})();
+        </script>"#,
+        barrier_addr.port()
+    );
+
+    let mut routes = HashMap::new();
+    routes.insert("/".to_owned(), Route::ok("text/html", page));
+    routes.insert(
+        "/worker.js".to_owned(),
+        Route::ok("application/javascript", worker_script),
+    );
+    let server = TestServer::start(routes).expect("test server starts");
+    let large_path = large_file.path.clone();
+    let mut_path = mutating_file.path.clone();
+    let result = headless::run_testharness_with_partition(
+        &server.url("/"),
+        Duration::from_secs(30),
+        Default::default(),
+        Some(multi_process()),
+        move |partition| {
+            partition
+                .register_test_blob_file(
+                    "large",
+                    large_path,
+                    0,
+                    140_000,
+                    Some(140_000),
+                    "text/plain; charset=iso-8859-1",
+                )
+                .expect("register large file fixture");
+            partition
+                .register_test_blob_file("mutating", mut_path, 0, 16, Some(16), "text/plain")
+                .expect("register mutating file fixture");
+        },
+    )
+    .expect("testharness reports");
+    let _ = barrier_thread.join();
+    assert_eq!(result, "PASS");
+}

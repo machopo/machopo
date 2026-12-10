@@ -60,6 +60,8 @@ const BALGO_TEE_PULL_1: i32 = 2;
 const BALGO_TEE_PULL_2: i32 = 3;
 const BALGO_TEE_CANCEL_1: i32 = 4;
 const BALGO_TEE_CANCEL_2: i32 = 5;
+pub(super) const BALGO_HOST_PULL: i32 = 6;
+pub(super) const BALGO_HOST_CANCEL: i32 = 7;
 
 // --- PullIntoDescriptor internal slots ---
 const PID_BUFFER: usize = 0;
@@ -666,7 +668,7 @@ fn make_byte_js_algo<'s>(
     Some(rec.into())
 }
 
-fn make_byte_tagged_algo<'s>(
+pub(super) fn make_byte_tagged_algo<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     kind: i32,
     state: v8::Local<'_, v8::Object>,
@@ -710,6 +712,10 @@ fn invoke_byte_pull_algo<'s>(
             let state = get_opt_obj(scope, rec, BALGO_SLOT_1)?;
             byte_tee_pull(scope, state, true)
         }
+        BALGO_HOST_PULL => {
+            let state = get_opt_obj(scope, rec, BALGO_SLOT_1)?;
+            super::source::host_stream_pull(scope, state, controller)
+        }
         _ => promise_resolved_undefined(scope),
     }
 }
@@ -746,6 +752,10 @@ fn invoke_byte_cancel_algo<'s>(
         BALGO_TEE_CANCEL_2 => {
             let state = get_opt_obj(scope, rec, BALGO_SLOT_1)?;
             byte_tee_cancel(scope, state, false, reason)
+        }
+        BALGO_HOST_CANCEL => {
+            let state = get_opt_obj(scope, rec, BALGO_SLOT_1)?;
+            super::source::host_stream_cancel(scope, state)
         }
         _ => promise_resolved_undefined(scope),
     }
@@ -849,7 +859,7 @@ fn set_up_byte_controller(
     Some(())
 }
 
-fn create_byte_stream_internal<'s>(
+pub(super) fn create_byte_stream_internal<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     pull_algo: v8::Local<'_, v8::Value>,
     cancel_algo: v8::Local<'_, v8::Value>,
@@ -1121,7 +1131,25 @@ fn bctrl_pull_rejected_cb(
     byte_controller_error(scope, controller, args.get(0));
 }
 
-fn byte_controller_get_byob_request<'s>(
+pub(super) fn byte_controller_pending_byob_len(
+    scope: &mut v8::PinScope<'_, '_>,
+    controller: v8::Local<'_, v8::Object>,
+) -> Option<usize> {
+    let first = peek_pending_pull_into(scope, controller)?;
+    let bytes_filled = get_usize(scope, first, PID_BYTES_FILLED);
+    let byte_length = get_usize(scope, first, PID_BYTE_LENGTH);
+    Some(byte_length.saturating_sub(bytes_filled))
+}
+
+pub(super) fn byob_request_view<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    req: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::ArrayBufferView>> {
+    let view_val = get_field(scope, req, BREQ_VIEW);
+    v8::Local::<v8::ArrayBufferView>::try_from(view_val).ok()
+}
+
+pub(super) fn byte_controller_get_byob_request<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     controller: v8::Local<'_, v8::Object>,
 ) -> Option<v8::Local<'s, v8::Object>> {
@@ -1419,7 +1447,7 @@ fn process_read_requests_using_queue(
     }
 }
 
-fn byte_controller_close(
+pub(super) fn byte_controller_close(
     scope: &mut v8::PinScope<'_, '_>,
     controller: v8::Local<'_, v8::Object>,
 ) -> Option<()> {
@@ -1451,7 +1479,7 @@ fn byte_controller_close(
     Some(())
 }
 
-fn byte_controller_enqueue(
+pub(super) fn byte_controller_enqueue(
     scope: &mut v8::PinScope<'_, '_>,
     controller: v8::Local<'_, v8::Object>,
     chunk: v8::Local<'_, v8::ArrayBufferView>,
@@ -1525,7 +1553,7 @@ fn byte_controller_enqueue(
     Some(())
 }
 
-fn byte_controller_error(
+pub(super) fn byte_controller_error(
     scope: &mut v8::PinScope<'_, '_>,
     controller: v8::Local<'_, v8::Object>,
     error: v8::Local<'_, v8::Value>,
@@ -1542,7 +1570,7 @@ fn byte_controller_error(
     readable_stream_error(scope, stream, error);
 }
 
-fn byte_controller_respond(
+pub(super) fn byte_controller_respond(
     scope: &mut v8::PinScope<'_, '_>,
     controller: v8::Local<'_, v8::Object>,
     bytes_written: u64,

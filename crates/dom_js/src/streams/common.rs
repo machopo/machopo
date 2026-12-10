@@ -102,12 +102,14 @@ const REALM_FIELDS: usize = REALM_CTOR_BASE + InterfaceId::COUNT * 2;
 
 const _: () = assert!(REALM_FIELDS <= MAX_RECORD_FIELDS);
 
-/// Isolate-scoped cache of V8 templates (never retains any `v8::Context` or JS
-/// object across realm teardown).
+/// Isolate-scoped cache of V8 templates and active host-backed stream sources
+/// (strong `v8::Global` handles to JS objects/contexts are held solely while an
+/// asynchronous remote pull is pending).
 pub(crate) struct StreamsCache {
     record_templates: [Option<v8::Global<v8::ObjectTemplate>>; MAX_RECORD_FIELDS + 1],
     ctor_templates: [Option<v8::Global<v8::FunctionTemplate>>; InterfaceId::COUNT],
     next_abort_callback_id: u64,
+    pub(super) host_sources: super::source::HostByteSources,
 }
 
 impl Default for StreamsCache {
@@ -116,7 +118,21 @@ impl Default for StreamsCache {
             record_templates: [const { None }; MAX_RECORD_FIELDS + 1],
             ctor_templates: [const { None }; InterfaceId::COUNT],
             next_abort_callback_id: 1,
+            host_sources: super::source::HostByteSources::default(),
         }
+    }
+}
+
+impl StreamsCache {
+    pub(crate) fn take_in_flight_remote(
+        &mut self,
+        read_id: u64,
+    ) -> Option<super::source::PendingRemotePull> {
+        self.host_sources.take_in_flight_remote(read_id)
+    }
+
+    pub(crate) fn cancel_all_remote(&mut self, sink: Option<&dyn dom_api::BlobReadSink>) {
+        self.host_sources.cancel_all(sink);
     }
 }
 

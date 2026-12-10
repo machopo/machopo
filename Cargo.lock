@@ -1271,6 +1271,7 @@ dependencies = [
  "dom",
  "dom_api",
  "elise",
+ "encoding_rs",
  "gfx",
  "html",
  "protocol",

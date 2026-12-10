@@ -1,8 +1,8 @@
 # RFC 0191：`Blob.stream()`、`Blob.textStream()` 與 pull-driven 遠端串流讀取
 
 - 開始日期：2026-12-11
-- 狀態：🚧 已排程：2026-12-11
-- 細節：無（設計與選項比較均收錄於本檔）
+- 狀態：✅ 已完成：2026-12-11
+- 細節：無（設計與選項比較均收錄於本檔；驗收與突變測試結果見 [progress.md](progress.md)）
 
 ## 摘要
 
@@ -35,10 +35,10 @@ Web Streams 核心與跨行程 `Blob` 讀取管線均已就緒，但兩者尚未
 - `dom_wasm` WIT 與 Lua 前端的擴充。
 - `FileList`、`<input type="file">` 與 `FileReaderSync`。
 
-### 預計解決的 `docs/limitations.md` 限制
+### 已解決的 `docs/limitations.md` 限制
 
-- 「Bindings 和 DOM API」→ `Blob`：移除「沒有 `stream()`、`textStream()`（尚未接線至 Web Streams）」，並補充 `Blob.stream()`／`Blob.textStream()` 採 64 KiB 分塊與 pull-driven 遠端讀取的現況描述。
-- 「Bindings 和 DOM API」→ Web Streams：從「以及 Fetch／`Blob`／Encoding 的串流消費者接線」中移除 `Blob`。
+- 「Bindings 和 DOM API」→ `Blob`：已移除「沒有 `stream()`、`textStream()`（尚未接線至 Web Streams）」，改記現行 64 KiB 分塊與 pull-driven 遠端串流讀取行為；剩餘限制維持於 `docs/limitations.md`。
+- 「Bindings 和 DOM API」→ Web Streams：已從串流消費者未接線項目中移除 `Blob`。
 
 ## 設計概要
 
@@ -115,7 +115,7 @@ await reader.cancel();
 - **資料結構（掛於 `StreamsCache`）**：
   - `HostByteSources`：`next_id: u64`、`dead: Rc<RefCell<Vec<u64>>>`、`entries: FxHashMap<u64, HostSourceEntry>`、`remote_to_source: FxHashMap<u64, u64>`。
   - `HostByteSource`（封閉 enum，後續 Fetch response body 直接擴充新 variant）：
-    - `Memory { bytes: Arc<[u8]>, cursor: usize, end: usize }`
+    - `Memory { bytes: Arc<[u8]>, cursor: usize, end: usize }`（以 `ChunkBytes::{Shared, Owned}` 直接從 `Arc<[u8]>` 寫入目標 `BackingStore` 或餵給 UTF-8 解碼器，零中繼 `Vec<u8>` 配置）
     - `RemoteBlob { handle: Option<dom::RemoteBlob>, offset: u64, len: u64, read_id: Option<u64> }`（首次 `pull()` 才惰性取 `handle` 向 `RemoteBlobState::sink` 配號並呼叫 `start_stream_read`）
     - `Broken`
   - `HostStreamMode`：
@@ -124,15 +124,16 @@ await reader.cancel();
   - `InFlightPull`（僅在遠端 `pull_read` 回傳 `Pending` 期間為 `Some`，收到結果或取消時立刻 `take()` 清除）：
     - `context: v8::Global<v8::Context>`（stream 所屬 realm，即 `Blob` wrapper 的 creation context）
     - `controller: v8::Global<v8::Object>`
-    - `resolver: v8::Global<v8::PromiseResolver>`
+    - `resolver: v8::Global<v8::Object>`（由 `new_promise_pair` 透過快照的 `%Promise%` 建構，不受 `globalThis.Promise` 竄改影響）
   - `weak: v8::Weak<v8::Object>`：比照 `crates/dom_js/src/strings.rs` 以 `v8::Weak::with_finalizer` 綁定 V8 state record；finalizer 只把 `source_id` 推進 `dead` 佇列，不在回呼內碰表或 drop `v8::Weak`。`prune(sink)` 於建立新串流、`pull`、`cancel` 時呼叫，移除已死 entry 並對殘留的遠端 `read_id` 呼叫 `sink.cancel_read(read_id)`；engine／worker 結束時執行 `cancel_all(sink)` 釋放所有仍在冊的遠端讀取。
 - **`Bytes` 模式拉取（`Blob.stream()`）**：
   - `highWaterMark = 0`，不設 `autoAllocateChunkSize`（符合 File API "get stream"）。
-  - 計算 `max_bytes`：若 `byte_controller_get_byob_request` 存在且 `view.byteLength > 0`，取 `view.byteLength.min(HOST_CHUNK_BYTES)`；否則取 `HOST_CHUNK_BYTES`。
+  - 計算 `max_bytes`：先檢查 controller 具備 `Brand::ReadableByteStreamController`（`Utf8Text` 的 default controller 固定回傳 `HOST_CHUNK_BYTES`，避免跨型別讀取 internal fields），再透過 `byte_controller_pending_byob_len` 取 `view.byteLength.min(HOST_CHUNK_BYTES)`；否則取 `HOST_CHUNK_BYTES`。
   - `Memory`：剩餘長度為 `0` 時移除 entry 並呼叫 `byte_controller_close`；否則切出最多 `max_bytes` 同步寫入並推進 `cursor`，回傳 resolved promise。
   - `RemoteBlob`：若 `len == 0` 直接移除 entry 並關閉（不發 IPC）；否則若 `read_id` 為 `None`，先 `prune` 並從 `RemoteBlobState::next_id()` 取號、呼叫 `sink.start_stream_read`（若無 sink 則視同 `Error`），再呼叫 `sink.pull_read(read_id, max_bytes)`。同步得到 `Chunk`/`Eof`/`Error` 時直接交給共用 `settle_pull` 並回傳 resolved promise；得到 `Pending` 時建立 promise resolver、填入 `in_flight` 並回傳該 promise。
   - `Broken`：移除 entry，於 stream 所屬 realm 建立 `NotReadableError` `DOMException` 並呼叫 `byte_controller_error`，回傳 resolved promise。
-  - 寫入 `Chunk(bytes)`：重新檢查 `byte_controller_get_byob_request`；若存在且 `view` 可寫入，以 `bindings::write_backing_store_bytes` 直接寫進 `view` 並呼叫 `byte_controller_respond(written)`（若在非同步等待期間 `view` 意外縮短或 detached，則視剩餘 bytes 交由 `byte_controller_enqueue` 或依 controller 狀態安全退回）；若無 `byobRequest`，配置精確長度 `Uint8Array` 寫入後呼叫 `byte_controller_enqueue`。
+  - 寫入 `Chunk(bytes)`：重新檢查 `byte_controller_get_byob_request`；若存在且 `view` 未 detach 且長度足夠，以 `bindings::write_backing_store_bytes` 直接寫進 `view` 並於 `v8::tc_scope!` 內呼叫 `byte_controller_respond(written)`；若無可用 `byobRequest`，配置精確長度 `Uint8Array` 寫入後呼叫 `byte_controller_enqueue`。
+  - 關閉（EOF）：於 `v8::tc_scope!` 內呼叫 `byte_controller_close`（吸收 BYOB typed-array 殘餘位元組未對齊 `elementSize` 時同步拋出的 `TypeError`，此時 controller 已轉為 `"errored"`）；若關閉成功且 `byte_controller_pending_byob_len` 仍為 `Some`，依 File API "get stream" 補呼 `byte_controller_respond(0)` 讓等待中的 BYOB reader 以 `done: true` 結束。
 - **`Utf8Text` 模式拉取（`Blob.textStream()`）**：
   - 建立 default（非 byte）`ReadableStream`（`highWaterMark = 0`），不經由可被腳本竄改的 `ReadableStream.prototype.pipeThrough` 或 `Promise.prototype.then`。
   - 收到 `Chunk(bytes)` 時以 `decoder.decode_to_string(&bytes, &mut out, false)` 解碼；若 `out` 為空（例如該塊僅含 3-byte UTF-8 BOM 或多字節序列前半段），**不** enqueue 空字串 `""`，而是直接在迴圈內拉取下一塊（對遠端串流再次呼叫 `pull_read`，必要時掛回 `Pending`）。
@@ -148,7 +149,7 @@ await reader.cancel();
   - `BlobReadEvent::Chunk(bytes)` 與 `BlobReadEvent::Eof` 直接轉交 `streams::on_remote_blob_event`。
   - `BlobReadEvent::Error` 若 `streams` 認領該 `read_id`（因與 `RemoteBlobState::pending` 共用單調 `next_id()`，鍵值互斥）則走串流錯誤路徑，否則維持既有 buffered 錯誤路徑。
   - 派送時進入 `in_flight.context` 並執行 `perform_microtask_checkpoint()`，不依賴目前仍掛載的 `frames` 清單反查。
-  - 在 engine／worker teardown 釋放 `RemoteBlobState` 前呼叫 `cancel_all` 取消未結串流讀取。
+  - 在 `crates/dom_js/src/state.rs` 的 `impl Drop for Caches` 中呼叫 `self.streams.cancel_all_remote(self.blob_reads.sink.as_deref())`，統一於 `V8Engine` 與 `V8WorkerEngine` 釋放時取消未結串流讀取。
 
 ### 測試
 
@@ -167,8 +168,7 @@ await reader.cancel();
   - 利用既有 `web_tests` fixture（`testRunner.createTestRemoteBlob`）在 `Window` 與 worker 實測真跨行程 `ipc::data_pipe` 下的 `Blob.stream()`（default + BYOB）、`Blob.textStream()`、`> 64 KiB` 多塊拉取、`cancel()` 與 `Broken`／檔案截斷錯誤。
 - **第 2 階段（WPT 與 Mutation Test）**：
   - 執行 `python scripts/test.py wpt FileAPI/ streams/`，移除／收斂 `tests/wpt/metadata/FileAPI/` 下 5 份 `.ini` 的全部 `stream()`／`textStream()` 預期失敗。
-  - 兩階段皆撰寫對應 mutation spec 並執行 `scripts/test.py mutate`，結果記錄於實作時建立的 `progress.md`，完成時刪除暫存 spec。
-  - 兩階段收尾執行 `cargo test --workspace`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 與 `python scripts/sanity.py`。
+  - 已於 `docs/limitations.md`、`docs/architecture.md`、`crates/dom_api/README.md` 與 `crates/dom_js/README.md` 同步現況，驗收結果與全部突變測試紀錄見 [progress.md](progress.md)（暫存 mutation spec 已於完成時刪除）。
 - **只能靠審查的部分**：`v8::Weak::with_finalizer` 發生時機取決於 V8 GC 排程（整合測試透過顯式觸發 GC 覆蓋回收後 `prune()` 的取消行為）。
 
 ### 分階段

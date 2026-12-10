@@ -4,16 +4,19 @@
 //! All exposed instances and internal records (controllers, readers, queues,
 //! pending read requests, tee states, and async iterator state) are plain V8
 //! objects storing references strictly inside V8 internal fields and branded
-//! via per-isolate `v8::Private::for_api` keys. Rust keeps no long-lived
-//! `v8::Global` handle to any JS value or context; only isolate-scoped
-//! templates reside in [`StreamsCache`].
+//! via per-isolate `v8::Private::for_api` keys. Host-backed byte/text stream
+//! sources live in `source` keyed by a 64-bit ID with `v8::Weak::with_finalizer`
+//! cleanup and retain strong `v8::Global` roots only while an async remote pull
+//! is pending.
 
 mod byte;
 pub(crate) mod common;
 mod pipe;
 mod queuing;
 mod readable;
+mod source;
 mod transform;
 mod writable;
 
 pub(crate) use common::{StreamsCache, install};
+pub(crate) use source::{finish_remote_blob_pull, install_blob_methods};

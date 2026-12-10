@@ -192,8 +192,15 @@ pub(crate) struct Caches {
     pub(crate) indexed_db: Box<crate::indexed_db::IdbState>,
     /// Boxed remote blob streaming sink and active consumer roots.
     pub(crate) blob_reads: Box<RemoteBlobState>,
-    /// Isolate-scoped V8 templates for Web Streams (no per-context roots).
+    /// Isolate-scoped V8 templates and active host-backed stream sources.
     pub(crate) streams: Box<crate::streams::StreamsCache>,
+}
+
+impl Drop for Caches {
+    fn drop(&mut self) {
+        self.streams
+            .cancel_all_remote(self.blob_reads.sink.as_deref());
+    }
 }
 
 /// Per-thread outbound remote blob stream sink, in-flight consumer roots, and
