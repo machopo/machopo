@@ -63,6 +63,7 @@ mod execution_context;
 mod fetch;
 mod file_reader;
 mod flat;
+mod font_loading;
 mod form;
 mod form_data;
 mod form_state;
@@ -178,6 +179,11 @@ pub use file_reader::{
     FileReaderData, FileReaderResult, FileReaderState, ProgressEventData, ReadAs, ReadStep,
 };
 pub use flat::FlatChildren;
+pub use font_loading::{
+    FontFace, FontFaceAddOutcome, FontFaceDescriptorsInput, FontFaceErrorKind, FontFaceLoadStatus,
+    FontFaceSetData, FontFaceSetLoadEventData, FontFaceSetLoadStatus, FontFaceSetTransition,
+    FontFaceSourceInput, FontFaceSourceKind,
+};
 pub use form::{FormAssociation, FormItem, PastNames, RadioList, disabled_walks, form_walks};
 pub use form::{FormPostData, PlannedFormNavigation, PlannedFormTarget};
 pub use form_data::{FormData, FormDataEntry, FormDataEventData, FormDataValue, SubmitEventData};
@@ -810,6 +816,8 @@ pub struct DocumentData {
     pub(crate) effect_objects: Member<HeapVector<animation_objects::KeyframeEffectRef>>,
     pub(crate) kept_effect_objects: Member<HeapVector<animation_objects::KeyframeEffectObject>>,
     pub(crate) timeline: Member<animation_objects::DocumentTimeline>,
+    /// Lazily allocated `FontFaceSet` exposed via `document.fonts` (`font_loading`).
+    pub(crate) font_face_set: Member<EventTargetImpl>,
     pub(crate) detached_animations: External<RefCell<Vec<animation::Animation>>>,
     /// Its target element (`:target`; `history`), which a fragment sets.
     pub(crate) target_element: Member<Node>,

@@ -1736,6 +1736,7 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::IdbObjectStore(store) => store.erase(),
         ObjectRef::IdbIndex(index) => index.erase(),
         ObjectRef::IdbCursor(cursor) => cursor.erase(),
+        ObjectRef::FontFace(face) => face.erase(),
     }
 }
 

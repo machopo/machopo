@@ -2115,6 +2115,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         effect_objects: None,
         kept_effect_objects: None,
         timeline: None,
+        font_face_set: None,
         detached_animations: elise::External::new(RefCell::new(Vec::new())),
         target_element: None,
         completely_loaded: Cell::new(false),

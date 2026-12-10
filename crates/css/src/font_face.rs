@@ -664,22 +664,29 @@ impl FontFaceRule {
         let Ok(mut parsed) = parse_descriptor_value(descriptor, &mut parser) else {
             return false;
         };
-        if let ParsedDescriptor::Src(ref mut sources) = parsed
-            && sources.iter().any(|source| match source {
-                FontFaceSource::Url { url, .. } => !url.is_resolved(),
-                FontFaceSource::Local(_) => false,
-            })
-            && let Some(context) = base()
-        {
-            let mut resolved = sources.to_vec();
-            for source in &mut resolved {
-                if let FontFaceSource::Url { url, .. } = source {
-                    url.resolve(&context);
-                }
-            }
-            *sources = resolved.into();
-        }
+        resolve_parsed_src(&mut parsed, base);
         self.apply_parsed(parsed)
+    }
+
+    /// Parses `value` strictly as `@font-face` descriptor `name`, rejecting
+    /// empty or ASCII-whitespace-only strings (unlike CSSOM `setProperty`), and
+    /// resolves any `url()` entries in `src` using `base`. Returns
+    /// `Some(changed)` when `value` is valid, or `None` when `name` is unknown
+    /// or `value` fails descriptor grammar parsing.
+    pub fn parse_and_set_descriptor(
+        &mut self,
+        name: &str,
+        value: &str,
+        base: impl FnOnce() -> Option<UrlContext>,
+    ) -> Option<bool> {
+        let descriptor = FontFaceDescriptor::from_name(name)?;
+        // Every descriptor grammar rejects empty/whitespace-only input, so
+        // unlike CSSOM `setProperty` whitespace returns `None` directly.
+        let mut input = ParserInput::new(value);
+        let mut parser = Parser::new(&mut input);
+        let mut parsed = parse_descriptor_value(descriptor, &mut parser).ok()?;
+        resolve_parsed_src(&mut parsed, base);
+        Some(self.apply_parsed(parsed))
     }
 
     /// Removes `name`, returning its previous serialized value and whether it
@@ -924,6 +931,24 @@ impl RuleBodyItemParser<'_, ParsedDescriptor, ()> for FontFaceBodyParser {
 
     fn parse_qualified(&self) -> bool {
         false
+    }
+}
+
+fn resolve_parsed_src(parsed: &mut ParsedDescriptor, base: impl FnOnce() -> Option<UrlContext>) {
+    if let ParsedDescriptor::Src(sources) = parsed
+        && sources.iter().any(|source| match source {
+            FontFaceSource::Url { url, .. } => !url.is_resolved(),
+            FontFaceSource::Local(_) => false,
+        })
+        && let Some(context) = base()
+    {
+        let mut resolved = sources.to_vec();
+        for source in &mut resolved {
+            if let FontFaceSource::Url { url, .. } = source {
+                url.resolve(&context);
+            }
+        }
+        *sources = resolved.into();
     }
 }
 

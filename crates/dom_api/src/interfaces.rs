@@ -21,12 +21,13 @@ use crate::typed::{
     ConfidenceObject, CustomElementConstructor, CustomEventObject, DictOrBool, DictionaryOut,
     Doubles, EffectOptions, ElementLocalName, EmptyStringDefault, EncodeIntoWritten, EnforcedI32,
     EnforcedU32, EnforcedU64, EntryDetail, ErrorEventObject, EventHandler, EventOrUndefined,
-    FileObject, FileReaderObject, FilledView, FiniteDouble, FocusEventObject,
-    FormControlsCollectionObject, FormDataEntryValue, FormDataEntryValues, FormDataEventObject,
-    FormDataObject, FrameRequestCallback, FrozenArray, FrozenStrings, GetHtmlOptionsArg,
-    HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs, HeadersMember, Hidden,
-    IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource, IdbCursorUpdateInput, IdbCursorValue,
-    IdbCursorWithValueObject, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError,
+    FileObject, FileReaderObject, FilledView, FiniteDouble, FocusEventObject, FontFaceListArg,
+    FontFaceSetClearResult, FontFaceSetDeleteResult, FontFaceSetLoadEventObject, FontFaceSetObject,
+    FontFaceSourceArg, FormControlsCollectionObject, FormDataEntryValue, FormDataEntryValues,
+    FormDataEventObject, FormDataObject, FrameRequestCallback, FrozenArray, FrozenStrings,
+    GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs, HeadersMember,
+    Hidden, IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource, IdbCursorUpdateInput,
+    IdbCursorValue, IdbCursorWithValueObject, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError,
     IdbEnforceRangeU32, IdbEnforceRangeU64, IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet,
     IdbKeyRangeBound, IdbOpenDbRequestObject, IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16,
     IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32, IdbReqKeyPathArg, IdbRequestObject,
@@ -47,23 +48,25 @@ use crate::typed::{
     PerformanceMeasureObject, PerformanceNavigationObject, PerformanceObject,
     PerformanceObserverCallback, PerformanceTimingObject, PointerEventListArg, PointerEventObject,
     PointerEventSequence, PopStateEventObject, PositionCallback, PositionErrorCallback,
-    ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny,
-    PromiseOfUndefined, PromiseRejectionEventObject, RadioNodeListObject, RadioNodeListOrElement,
-    ReaderError, ReaderResult, Records, RelatedTarget, RenderingContext, RequestInfo,
-    ResizeObserverCallback, Rest, RoundRectRadii, Sequence, Serialized, SharedWorkerObject,
-    SharedWorkerOptionsArg, SignalMember, SignalObject, Slottables, StaticRangeInitArg,
-    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, Strings, SubmitEventObject,
-    SubmitterObject, TargetObject, TextEventObject, TimelineArg, TimerHandler,
-    TransitionEventObject, U16Default302, UiEventObject, Uint8ClampedArray, UnrestrictedDouble,
-    ViewObject, WakeLockSentinelObject, WebIdlFloat, WhatToShow, WheelEventObject, WindowProxy,
-    WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
+    ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny, PromiseOfFontFace,
+    PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined, PromiseRejectionEventObject,
+    RadioNodeListObject, RadioNodeListOrElement, ReaderError, ReaderResult, Records, RelatedTarget,
+    RenderingContext, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii, Sequence,
+    Serialized, SharedWorkerObject, SharedWorkerOptionsArg, SignalMember, SignalObject, Slottables,
+    StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
+    Strings, SubmitEventObject, SubmitterObject, TargetObject, TextEventObject, TimelineArg,
+    TimerHandler, TransitionEventObject, U16Default302, UiEventObject, Uint8ClampedArray,
+    UnrestrictedDouble, ViewObject, WakeLockSentinelObject, WebIdlFloat, WhatToShow,
+    WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse,
+    XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
     abort, activation, animation, animation_frame, animations, attr, blob, canvas, character_data,
     child_node, collection, computed_style, cookie, crypto, css_namespace, css_style,
     css_style_sheet, cssom, custom_elements, dataset, document, document_loader, document_type,
-    dom_implementation, effect, element, event, event_target, fetch, file_reader, focus, form_data,
+    dom_implementation, effect, element, event, event_target, fetch, file_reader, focus,
+    font_loading, form_data,
     forms, frame, geolocation, geometry, handlers, headers, history, html, hyperlink, idle, image,
     indexed_db, intersection_observer, location, markup, media_query_list, menu_list, message,
     mutation_observer, navigator, node, parent_node, performance, query, range, reflect, request,
@@ -2444,6 +2447,8 @@ crate::declare! {
         // Web Animations'.
         attribute timeline: DocumentTimeline, get = animation::document_timeline;
         method getAnimations() -> Sequence<Animation> = animation::tree_get_animations;
+        // CSS Font Loading 3.
+        attribute fonts: FontFaceSet, get = font_loading::document_fonts;
 
         // Prerendering Revamped: machopo never prerenders, so nothing fires
         // `prerenderingchange`.
@@ -6137,5 +6142,67 @@ crate::declare! {
     #[exposed(Window, Worker)]
     interface IDBCursorWithValue : IDBCursor [type = IdbCursorWithValueObject] {
         attribute value: IdbCursorValue, get = indexed_db::cursor_value;
+    }
+
+    // CSS Font Loading Level 3 (Window-only, JS-only).
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary FontFaceDescriptors {
+        display: String = String::from("auto"),
+        stretch: String = String::from("normal"),
+        style: String = String::from("normal"),
+        unicodeRange: String = String::from("U+0-10FFFF"),
+        weight: String = String::from("normal"),
+    }
+
+    interface FontFace [type = dom::FontFace] {
+        #[window]
+        constructor(
+            family: DomString,
+            source: FontFaceSourceArg,
+            descriptors?: FontFaceDescriptors,
+        ) = font_loading::construct_font_face;
+        attribute family: DomString, get = font_loading::family, set = font_loading::set_family;
+        attribute style: DomString, get = font_loading::style, set = font_loading::set_style;
+        attribute weight: DomString, get = font_loading::weight, set = font_loading::set_weight;
+        attribute stretch: DomString, get = font_loading::stretch, set = font_loading::set_stretch;
+        attribute unicodeRange: DomString, get = font_loading::unicode_range, set = font_loading::set_unicode_range;
+        attribute display: DomString, get = font_loading::display, set = font_loading::set_display;
+        attribute status: DomString, get = font_loading::status;
+        attribute loaded: PromiseOfFontFace, get = font_loading::loaded;
+        method load() -> PromiseOfFontFace = font_loading::load;
+    }
+
+    interface FontFaceSet : EventTarget [type = FontFaceSetObject] {
+        attribute size: u32, get = font_loading::set_size;
+        method has(font: FontFace) -> bool = font_loading::set_has;
+        method add(font: FontFace) -> FontFaceSet = font_loading::set_add;
+        method delete(font: FontFace) -> FontFaceSetDeleteResult = font_loading::set_delete;
+        method clear() -> FontFaceSetClearResult = font_loading::set_clear;
+        #[front]
+        attribute onloading: EventHandler, get = handlers::port_handler::<{ event_type::LOADING }>, set = handlers::set_port_handler::<_, { event_type::LOADING }>;
+        #[front]
+        attribute onloadingdone: EventHandler, get = handlers::port_handler::<{ event_type::LOADINGDONE }>, set = handlers::set_port_handler::<_, { event_type::LOADINGDONE }>;
+        #[front]
+        attribute onloadingerror: EventHandler, get = handlers::port_handler::<{ event_type::LOADINGERROR }>, set = handlers::set_port_handler::<_, { event_type::LOADINGERROR }>;
+        method load(font: DomString, text?: OptionalString) -> PromiseOfFontFaces = font_loading::set_load;
+        method check(font: DomString, text?: OptionalString) -> bool = font_loading::set_check;
+        attribute ready: PromiseOfFontFaceSet, get = font_loading::set_ready;
+        attribute status: DomString, get = font_loading::set_status;
+        #[setlike]
+        method setlikeEntry(index: u32) -> Option<FontFace> = font_loading::set_item;
+    }
+
+    dictionary FontFaceSetLoadEventInit {
+        bubbles: bool = false,
+        cancelable: bool = false,
+        composed: bool = false,
+        fontfaces: Option<FontFaceListArg<T::Node>> = None,
+    }
+
+    interface FontFaceSetLoadEvent : Event [type = FontFaceSetLoadEventObject] {
+        #[front]
+        constructor(r#type: DomString, eventInitDict?: FontFaceSetLoadEventInit) =
+            font_loading::construct_event;
+        attribute fontfaces: FrozenArray<FontFace>, get = font_loading::event_fontfaces;
     }
 }

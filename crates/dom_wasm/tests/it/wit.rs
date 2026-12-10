@@ -309,6 +309,9 @@ fn a_guest_gets_the_plain_members() {
             "IDBIndex",
             "IDBCursor",
             "IDBCursorWithValue",
+            "FontFace",
+            "FontFaceSet",
+            "FontFaceSetLoadEvent",
         ]
     );
     for interface in interfaces {
@@ -348,6 +351,7 @@ fn a_guest_gets_the_plain_members() {
                     "getSelection",
                     "timeline",
                     "getAnimations",
+                    "fonts",
                     "createNodeIterator",
                     "createTreeWalker",
                     "implementation",

@@ -686,6 +686,28 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         validate_buffer_source_arg(self.scope.scope(), value, flags, index)
     }
 
+    pub(crate) fn font_face_source_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<dom_api::typed::FontFaceSourceTaken<v8::Local<'s, v8::Value>>> {
+        let scope = self.scope.scope();
+        let value = arg(self.args, index);
+        if value.is_array_buffer() || value.is_shared_array_buffer() || value.is_array_buffer_view()
+        {
+            let checked = validate_buffer_source_arg(
+                scope,
+                value,
+                dom_api::typed::BufferFlags::new(false, false),
+                index,
+            )?;
+            return Some(dom_api::typed::FontFaceSourceTaken::Buffer(checked));
+        }
+        let text = value.to_string(scope)?;
+        Some(dom_api::typed::FontFaceSourceTaken::Text(
+            text.to_rust_string_lossy(scope),
+        ))
+    }
+
     pub(crate) fn clone_arg(
         &mut self,
         index: usize,
@@ -2021,6 +2043,21 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         self.rv().set(promise.into());
     }
 
+    pub(crate) fn finish_resolved_objects(&mut self, objects: Vec<(ObjectRoot, usize)>) {
+        let wrappers: Vec<v8::Local<'s, v8::Value>> = objects
+            .iter()
+            .map(|(object, interface)| wrapper_of(&mut self.scope, object, *interface).into())
+            .collect();
+        let scope = self.scope.scope();
+        let array = v8::Array::new_with_elements(scope, &wrappers);
+        let Some(resolver) = v8::PromiseResolver::new(scope) else {
+            return;
+        };
+        resolver.resolve(scope, array.into());
+        let promise = resolver.get_promise(scope);
+        self.rv().set(promise.into());
+    }
+
     pub(crate) fn finish_resolved_string(&mut self, string: DomString) {
         let scope = self.scope.scope();
         let Some(string) = strings::new_string(scope, &string) else {
@@ -2098,6 +2135,49 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
             animation_promise(&mut self.scope, &object, interface, ready, resolved)
         {
             self.rv().set(promise.into());
+        }
+    }
+
+    pub(crate) fn finish_font_face_promise(
+        &mut self,
+        face: Persistent<dom::FontFace>,
+        interface: usize,
+    ) {
+        if let Some(promise) = font_face_promise(&mut self.scope, &face, interface) {
+            self.rv().set(promise.into());
+        }
+    }
+
+    pub(crate) fn finish_font_face_set_ready(
+        &mut self,
+        set: Persistent<dom::EventTargetImpl>,
+        interface: usize,
+    ) {
+        if let Some(promise) = font_face_set_ready_promise(&mut self.scope, &set, interface) {
+            self.rv().set(promise.into());
+        }
+    }
+
+    pub(crate) fn settle_font_face_set_ready(&mut self, set: Persistent<dom::EventTargetImpl>) {
+        let interface = const { dom_api::declare::interface_index("FontFaceSet") };
+        let (kept, status) = {
+            let (state, mut no_gc) = self.scope.state();
+            state.dom.read(|cx| {
+                let target = set.get(cx.gc);
+                let current_gen = cx.font_face_set_ready_generation(target);
+                let stored_gen = cx.font_face_set_ready_promise_generation(target);
+                let resolver = (current_gen == stored_gen)
+                    .then(|| no_gc.strong_resolver(cx.font_face_set_ready_promise_edge(target)))
+                    .flatten();
+                (resolver, cx.font_face_set_status(target))
+            })
+        };
+        if let Some(resolver) = kept
+            && status == dom::FontFaceSetLoadStatus::Loaded
+            && resolver.get_promise(self.scope.scope()).state() == v8::PromiseState::Pending
+        {
+            let wrapper = wrapper_of(&mut self.scope, &ObjectRoot::EventTarget(set), interface);
+            resolver.resolve(self.scope.scope(), wrapper.into());
         }
     }
 }
@@ -2388,6 +2468,112 @@ fn animation_promise<'s>(
         resolver.resolve(scope.scope(), wrapper.into());
     }
     Some(resolver.get_promise(scope.scope()))
+}
+
+/// Returns `face`'s cached `[SameObject]` `loaded` promise, creating and
+/// settling it to match `face`'s current status when still pending.
+fn font_face_promise<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    face: &Persistent<dom::FontFace>,
+    interface: usize,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let (kept, status, error_kind) = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| {
+            let target = face.get(cx.gc);
+            let edge = cx.font_face_loaded_promise_edge(target);
+            (
+                no_gc.strong_resolver(edge),
+                cx.font_face_status(target),
+                cx.font_face_rejection(target),
+            )
+        })
+    };
+    let resolver = match kept {
+        Some(resolver) => resolver,
+        None => {
+            let resolver = v8::PromiseResolver::new(scope.scope())?;
+            {
+                let (state, mut no_gc) = scope.state();
+                state.dom.read(|cx| {
+                    let edge = cx.font_face_loaded_promise_edge(face.get(cx.gc));
+                    no_gc.set_strong(edge, resolver.into());
+                });
+            }
+            // Match Blink's `ScriptPromisePropertyBase` so inspecting `.loaded`
+            // identity on a rejected `FontFace` without a handler does not fire
+            // a spurious unhandled rejection while callers awaiting it still
+            // observe the rejection reason.
+            resolver.get_promise(scope.scope()).mark_as_handled();
+            resolver
+        }
+    };
+    let promise = resolver.get_promise(scope.scope());
+    if promise.state() == v8::PromiseState::Pending {
+        match status {
+            dom::FontFaceLoadStatus::Loaded => {
+                let wrapper = wrapper_of(scope, &ObjectRoot::FontFace(face.clone()), interface);
+                resolver.resolve(scope.scope(), wrapper.into());
+            }
+            dom::FontFaceLoadStatus::Error => {
+                let name = match error_kind {
+                    Some(dom::FontFaceErrorKind::NetworkError) => dom_api::ExceptionName::Network,
+                    Some(dom::FontFaceErrorKind::SyntaxError) | None => {
+                        dom_api::ExceptionName::Syntax
+                    }
+                };
+                if let Some(reason) = rejection(scope, &ApiError::dom(name)) {
+                    resolver.reject(scope.scope(), reason);
+                }
+            }
+            dom::FontFaceLoadStatus::Unloaded | dom::FontFaceLoadStatus::Loading => {}
+        }
+    }
+    Some(promise)
+}
+
+/// Returns `set`'s `ready` promise for its current `ready_generation`, minting
+/// a fresh promise whenever `status` has cycled from `"loaded"` to `"loading"`.
+fn font_face_set_ready_promise<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    set: &Persistent<dom::EventTargetImpl>,
+    interface: usize,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let (kept, current_gen, status) = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| {
+            let target = set.get(cx.gc);
+            let current_gen = cx.font_face_set_ready_generation(target);
+            let stored_gen = cx.font_face_set_ready_promise_generation(target);
+            let resolver = (current_gen == stored_gen)
+                .then(|| no_gc.strong_resolver(cx.font_face_set_ready_promise_edge(target)))
+                .flatten();
+            (resolver, current_gen, cx.font_face_set_status(target))
+        })
+    };
+    let resolver = match kept {
+        Some(resolver) => resolver,
+        None => {
+            let resolver = v8::PromiseResolver::new(scope.scope())?;
+            {
+                let (state, mut no_gc) = scope.state();
+                state.dom.read(|cx| {
+                    let target = set.get(cx.gc);
+                    let edge = cx.font_face_set_ready_promise_edge(target);
+                    no_gc.set_strong(edge, resolver.into());
+                    cx.set_font_face_set_ready_promise_generation(target, current_gen);
+                });
+            }
+            resolver
+        }
+    };
+    let promise = resolver.get_promise(scope.scope());
+    if status == dom::FontFaceSetLoadStatus::Loaded && promise.state() == v8::PromiseState::Pending
+    {
+        let wrapper = wrapper_of(scope, &ObjectRoot::EventTarget(set.clone()), interface);
+        resolver.resolve(scope.scope(), wrapper.into());
+    }
+    Some(promise)
 }
 
 /// `history`'s state (`history.state`): the deserialization its edge
@@ -3379,6 +3565,7 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::ImageData(image_data) => no_gc.wrap(cx.gc, wrapper, image_data),
         ObjectRef::Blob(blob) => no_gc.wrap(cx.gc, wrapper, blob),
         ObjectRef::FormData(form_data) => no_gc.wrap(cx.gc, wrapper, form_data),
+        ObjectRef::FontFace(font_face) => no_gc.wrap(cx.gc, wrapper, font_face),
         ObjectRef::Path2d(path) => no_gc.wrap(cx.gc, wrapper, path),
         ObjectRef::TextMetrics(metrics) => no_gc.wrap(cx.gc, wrapper, metrics),
         ObjectRef::MessageChannel(channel) => no_gc.wrap(cx.gc, wrapper, channel),

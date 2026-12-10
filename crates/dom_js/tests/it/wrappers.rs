@@ -116,6 +116,7 @@ fn the_tables_members_are_webidl_shaped() {
             if member.named.is_some()
                 || member.observable.is_some()
                 || member.pairs
+                || member.setlike
                 || member.name.is_empty()
             {
                 // Anonymous: the interceptors' (`queries.rs`; an indexed

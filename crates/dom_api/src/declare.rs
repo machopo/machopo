@@ -177,6 +177,10 @@ pub struct Member {
     /// anonymous, what its `entries`, `keys`, `values`, `forEach` and
     /// `@@iterator` call each step.
     pub pairs: bool,
+    /// The interface's setlike value at an index (`#[setlike]`, WebIDL's
+    /// `setlike<V>`): value or `null` past the last; anonymous, what its
+    /// `entries`, `keys`, `values`, `forEach` and `@@iterator` call each step.
+    pub setlike: bool,
     /// WebIDL's `[SecureContext]` (`#[secure_context]`): installed on the
     /// per-context interface/prototype/global only when `isSecureContext` is
     /// true.

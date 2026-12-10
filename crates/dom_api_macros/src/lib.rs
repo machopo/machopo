@@ -238,6 +238,10 @@ enum MemberDef {
         /// at an index (`[key, value]`, none past the last), which the
         /// interface's iterators and `forEach` call; anonymous.
         pairs: bool,
+        /// `#[setlike]`: WebIDL's `setlike<V>`: the value at an index (`null`
+        /// past the last), which the interface's `entries`, `keys`, `values`,
+        /// `forEach` and `@@iterator` call; anonymous.
+        setlike: bool,
         unforgeable: bool,
         /// `#[indexed]`: the interface's indexed getter.
         indexed: bool,
@@ -530,11 +534,12 @@ impl MemberDef {
             mut ce_reactions,
             mut is_static,
             mut pairs,
+            mut setlike,
             mut replaceable,
             mut realm,
             mut window,
         ) = (
-            false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false, false, false, false, false,
         );
         let mut first: Option<Path> = None;
         let mut named = None;
@@ -719,6 +724,8 @@ impl MemberDef {
                 )
             } else if attr.path().is_ident("pairs") {
                 (&mut pairs, input.peek(kw::method))
+            } else if attr.path().is_ident("setlike") {
+                (&mut setlike, input.peek(kw::method))
             } else if attr.path().is_ident("replaceable") {
                 (&mut replaceable, input.peek(kw::attribute))
             } else if attr.path().is_ident("realm") {
@@ -733,7 +740,7 @@ impl MemberDef {
                     attr,
                     "a member's attribute is `#[front]`, `#[calls_script]`, `#[then_script]`, \
                      `#[unforgeable]`, `#[indexed]`, `#[ce_reactions]`, `#[static_method]`, `#[pairs]`, \
-                     `#[replaceable]`, `#[realm]` or `#[window]`",
+                     `#[setlike]`, `#[replaceable]`, `#[realm]` or `#[window]`",
                 ));
             };
             if !allowed {
@@ -742,7 +749,7 @@ impl MemberDef {
                     "`#[front]` marks a method, a constructor or an attribute, `#[calls_script]` a \
                      method, a constructor or an attribute, `#[then_script]` a method, `#[unforgeable]` a method or \
                      an attribute, `#[indexed]` a method, `#[ce_reactions]` a method or an attribute, \
-                     `#[static_method]` a method or an attribute, `#[pairs]` a method, \
+                     `#[static_method]` a method or an attribute, `#[pairs]` a method, `#[setlike]` a method, \
                      `#[replaceable]` an attribute, `#[realm]` a method, `#[window]` a constructor or a \
                      method",
                 ));
@@ -896,10 +903,17 @@ impl MemberDef {
                     "a method that leaves script to do gives nothing",
                 ));
             }
+            if pairs && setlike {
+                return Err(syn::Error::new_spanned(
+                    &attrs[0],
+                    "a method cannot be both `#[pairs]` and `#[setlike]`",
+                ));
+            }
             let cross_origin = cross_origin.is_some();
             if cross_origin
                 && (is_static
                     || pairs
+                    || setlike
                     || indexed
                     || named.is_some()
                     || indexed_setter
@@ -915,6 +929,7 @@ impl MemberDef {
                 && (anonymous
                     || indexed_setter
                     || pairs
+                    || setlike
                     || named.is_some()
                     || observable.is_some()
                     || cross_origin)
@@ -940,6 +955,7 @@ impl MemberDef {
                 ce_reactions,
                 is_static,
                 pairs,
+                setlike,
                 unforgeable,
                 indexed,
                 anonymous,
@@ -1639,6 +1655,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             observable: ::std::option::Option::None,
                             is_static: false,
                             pairs: false,
+                            setlike: false,
                             replaceable: false,
                             secure_context: #secure_context,
                             exposed: #exposed,
@@ -1679,6 +1696,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             observable: ::std::option::Option::None,
                             is_static: #is_static,
                             pairs: false,
+                            setlike: false,
                             replaceable: #replaceable,
                             secure_context: #secure_context,
                             exposed: #exposed,
@@ -1741,6 +1759,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                                 observable: ::std::option::Option::None,
                                 is_static: false,
                                 pairs: false,
+                                setlike: false,
                                 replaceable: false,
                                 secure_context: #secure_context,
                                 exposed: #exposed,
@@ -1777,6 +1796,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                 ce_reactions,
                 is_static,
                 pairs,
+                setlike,
                 unforgeable,
                 indexed,
                 anonymous,
@@ -1799,6 +1819,8 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                     "indexed_setter"
                 } else if *pairs {
                     "pairs"
+                } else if *setlike {
+                    "setlike"
                 } else if named.is_some() {
                     "named"
                 } else if observable.is_some() {
@@ -1870,6 +1892,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             observable: #observable,
                             is_static: #is_static,
                             pairs: #pairs,
+                            setlike: #setlike,
                             replaceable: false,
                             secure_context: #secure_context,
                             exposed: #exposed,
@@ -1939,6 +1962,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             observable: ::std::option::Option::None,
                             is_static: false,
                             pairs: false,
+                            setlike: false,
                             replaceable: false,
                             secure_context: false,
                             exposed: #exposed,
@@ -3399,7 +3423,7 @@ mod tests {
             "`#[front]` marks a method, a constructor or an attribute, `#[calls_script]` a \
              method, a constructor or an attribute, `#[then_script]` a method, `#[unforgeable]` a method or \
              an attribute, `#[indexed]` a method, `#[ce_reactions]` a method or an attribute, \
-             `#[static_method]` a method or an attribute, `#[pairs]` a method, \
+             `#[static_method]` a method or an attribute, `#[pairs]` a method, `#[setlike]` a method, \
              `#[replaceable]` an attribute, `#[realm]` a method, `#[window]` a constructor or a \
              method"
         );
@@ -3605,14 +3629,14 @@ mod tests {
 
     #[test]
     fn member_attributes_go_where_they_may() {
-        let expected = "`#[front]` marks a method, a constructor or an attribute, `#[calls_script]` a method, a constructor or an attribute, `#[then_script]` a method, `#[unforgeable]` a method or an attribute, `#[indexed]` a method, `#[ce_reactions]` a method or an attribute, `#[static_method]` a method or an attribute, `#[pairs]` a method, `#[replaceable]` an attribute, `#[realm]` a method, `#[window]` a constructor or a method";
+        let expected = "`#[front]` marks a method, a constructor or an attribute, `#[calls_script]` a method, a constructor or an attribute, `#[then_script]` a method, `#[unforgeable]` a method or an attribute, `#[indexed]` a method, `#[ce_reactions]` a method or an attribute, `#[static_method]` a method or an attribute, `#[pairs]` a method, `#[setlike]` a method, `#[replaceable]` an attribute, `#[realm]` a method, `#[window]` a constructor or a method";
         assert_eq!(
             error("interface W [type = W] { #[unforgeable] constructor() = f; }"),
             expected
         );
         assert_eq!(
             error("interface W [type = W] { #[inline] method m() = f; }"),
-            "a member's attribute is `#[front]`, `#[calls_script]`, `#[then_script]`, `#[unforgeable]`, `#[indexed]`, `#[ce_reactions]`, `#[static_method]`, `#[pairs]`, `#[replaceable]`, `#[realm]` or `#[window]`"
+            "a member's attribute is `#[front]`, `#[calls_script]`, `#[then_script]`, `#[unforgeable]`, `#[indexed]`, `#[ce_reactions]`, `#[static_method]`, `#[pairs]`, `#[setlike]`, `#[replaceable]`, `#[realm]` or `#[window]`"
         );
         assert_eq!(
             error("interface W [type = W] { #[calls_script] const C: u32 = 1; }"),
@@ -3676,6 +3700,7 @@ mod tests {
         for marks in [
             "#[static_method]",
             "#[pairs]",
+            "#[setlike]",
             "#[indexed]",
             "#[named(getter)]",
             "#[legacy_factory]",
@@ -3688,6 +3713,10 @@ mod tests {
                 "{marks}"
             );
         }
+        assert_eq!(
+            error("interface W [type = W] { #[pairs] #[setlike] method m(i: u32) = f; }"),
+            "a method cannot be both `#[pairs]` and `#[setlike]`"
+        );
     }
 
     /// Each typed path is visited by its kind's `TypedVisitor` method alone.

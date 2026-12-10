@@ -54,6 +54,7 @@ deltaZ
 desynchronized
 detail
 disabled
+display
 duplex
 durability
 duration
@@ -70,6 +71,7 @@ fatal
 filename
 flatten
 focusVisible
+fontfaces
 formData
 hasUAVisualTransition
 headers
@@ -161,6 +163,8 @@ status
 statusText
 storageArea
 stream
+stretch
+style
 submitter
 subtree
 tangentialPressure
@@ -173,10 +177,12 @@ top
 total
 twist
 type
+unicodeRange
 unique
 url
 view
 w
+weight
 which
 width
 willReadFrequently

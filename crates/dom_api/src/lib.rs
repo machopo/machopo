@@ -84,6 +84,7 @@ mod event_target;
 mod fetch;
 mod file_reader;
 mod focus;
+mod font_loading;
 mod form_data;
 mod forms;
 mod frame;

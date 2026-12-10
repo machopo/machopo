@@ -322,6 +322,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "IDBIndex",
             "IDBCursor",
             "IDBCursorWithValue",
+            "FontFace",
+            "FontFaceSet",
+            "FontFaceSetLoadEvent",
         ]
     );
     for (index, desc) in INTERFACES.iter().enumerate() {
@@ -501,6 +504,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "IDBIndex"
                 | "IDBCursor"
                 | "IDBCursorWithValue"
+                | "FontFace"
+                | "FontFaceSet"
+                | "FontFaceSetLoadEvent"
         );
         assert_eq!(desc.node, node, "{}", desc.name);
         assert!(node || desc.kinds.is_empty(), "{}", desc.name);
@@ -889,6 +895,9 @@ impl TypedVisitor for ByKind {
     fn pairs<M: TypedMember>(&mut self) {
         self.push::<M>("pairs");
     }
+    fn setlike<M: TypedMember>(&mut self) {
+        self.push::<M>("setlike");
+    }
     fn observable<M: TypedMember>(&mut self) {
         self.push::<M>("observable");
     }
@@ -906,6 +915,8 @@ fn typed_paths_are_visited_by_their_kinds() {
         for member in desc.members {
             let method = if member.pairs {
                 "pairs"
+            } else if member.setlike {
+                "setlike"
             } else if member.named.is_some() {
                 "named"
             } else if member.observable.is_some() {

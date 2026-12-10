@@ -663,6 +663,13 @@ impl TypedVisitor for Members<'_, '_, '_> {
         }
     }
 
+    // Anonymous: the setlike iterator's methods call it.
+    fn setlike<M: TypedMember>(&mut self) {
+        if self.takes::<M>() {
+            self.pairs = Some(crate::pairs::install_setlike::<M>);
+        }
+    }
+
     // Anonymous: the interceptors' alone.
     fn named<M: TypedMember>(&mut self) {
         if self.takes::<M>()
@@ -2437,6 +2444,7 @@ mod tests {
             observable: None,
             is_static: false,
             pairs: false,
+            setlike: false,
             secure_context: false,
             exposed: Exposed {
                 window: true,

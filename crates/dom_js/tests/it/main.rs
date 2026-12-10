@@ -34,6 +34,7 @@ mod events;
 mod exceptions;
 mod fetch;
 mod files;
+mod font_loading;
 mod form_data;
 mod form_submission;
 mod form_values;

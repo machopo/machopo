@@ -1,8 +1,9 @@
 # RFC 0189：CSS Font Loading API（`FontFace`、`FontFaceSet` 與 `document.fonts`）
 
 - 開始日期：2026-12-10
-- 狀態：👍 已接受：2026-12-10
+- 狀態：🚧 已排程：2026-12-10
 - 細節：無
+- 進度：`progress.md`
 
 ## 摘要
 
@@ -92,7 +93,7 @@ await document.fonts.ready;
 
 ### 2. WebIDL `#[setlike]` 基礎建設（`3A`）
 
-- 參照既有的 `#[iterable]`（`crates/dom_api/src/declare.rs`、`crates/dom_js/src/templates.rs`）與 `#[pairs]`（`crates/dom_js/src/pairs.rs`），在 `dom_api` 新增最小 `#[setlike]` 成員標記，並於 `dom_js` 新增對應模組（預計 `crates/dom_js/src/setlike.rs`，可與 `crates/dom_js/src/pairs.rs` 抽共小工具）。
+- 參照既有的 `#[iterable]`（`crates/dom_api/src/declare.rs`、`crates/dom_js/src/templates.rs`）與 `#[pairs]`（`crates/dom_js/src/pairs.rs`），在 `dom_api` 新增最小 `#[setlike]` 成員標記，並直接在 `crates/dom_js/src/pairs.rs` 以 `const SETLIKE: bool` 參數化擴充 `install_setlike`（最大化共用 iterator prototype、private key 與步進邏輯，不另增重複檔案）。
 - 在介面 prototype 上自動安裝：
   - 可列舉的 `entries`（每步產出 `[value, value]`）、`keys`、`values`、`forEach(callback, thisArg)`（依序呼叫 `callback.call(thisArg, value, value, this)`）。
   - 不可列舉的 `[Symbol.iterator]`。
@@ -213,16 +214,14 @@ await document.fonts.ready;
 3. **`3A`（WebIDL `setlike<FontFace>` 暴露方式）**：沿用 `crates/dom_js/src/pairs.rs` 模式於 `dom_api`／`dom_js` 新增最小可複用的 `#[setlike]` helper（安裝 `entries`／`keys`／`values`／`forEach`／`[Symbol.iterator]`，各自保有對應 `.name` 且 `[Symbol.iterator] === values`）；`size`／`has`／`add`／`delete`／`clear` 維持為 `FontFaceSet` 的明確 typed 成員。不選 `FontFaceSet` 一次性手寫膠水（`3B`）或通用 backing-storage 巨集產生器（`3C`）。
 4. **`4A`（`BufferSource` 與遠端 `load()` 策略）**：`BufferSource` 於建構子內透過既有 `BufferSourceArg` 立即拷貝快照並送往背景 `FontDecoder` 非同步解碼（初始 `status = "loading"`，不進 URL 快取，失敗以 `SyntaxError` reject `loaded`）；遠端 `src` 字串鎖定建構當下 base URL、初始 `"unloaded"`、共用 `FontResourceCache`；分離 `font-display` `Failure` 繪製期間與下載／解碼成功狀態；僅已掛在 `document.fonts` 上且載入中的字型延遲文件 `load` 事件。不選 main thread 同步解碼（`4B`）或延後至 `load()`／`add()` 才解碼（`4C`）。
 5. **`5A`（分階段切法）**：分為 3 個階段——階段 1（`#[setlike]` 與 `dom`／`dom_api`／`dom_js` 核心介面）、階段 2（窄 host 邊界與 `renderer::WebFontStore` 整合／非同步載入）、階段 3（WPT、demo、情境測試與文件收尾）。不選 2 階段（`5B`）或 4 階段（`5C`）。
+6. **`1-1A`（`#[setlike]` iterator 原型與迭代游標）**：沿用 `crates/dom_js/src/pairs.rs` 模式，每 realm 快取 `%<Interface>IteratorPrototype%`（繼承 `%IteratorPrototype%`，`[Symbol.toStringTag] = "<Interface> Iterator"`），以私有屬性存 `(target, kind, index)` 並於每步透過 typed member 即時以 index 讀取當下集合。不選弱參照 live 游標清單（`1-1B`）或建立 iterator 時整份快照（`1-1C`）。
+7. **`1-2A`（未實作排版的 `FontFace` descriptor）**：`FontFace` 與 `FontFaceDescriptors` 僅暴露已實作排版的 6 個屬性（`family`、`style`、`weight`、`stretch`、`unicodeRange`、`display`），與 `CSSFontFaceDescriptors` 對齊並維持誠實的 feature detection；省略現行 WebIDL 中尚未實作排版的 `featureSettings`、`variationSettings`、`ascentOverride`、`descentOverride`、`lineGapOverride`（`variant` 已自現行規範移除，`sizeAdjust` 屬 `css-fonts-5`）。不選先行驗證保存無排版效果的字串值（`1-2B`）。
 
 ## 待決定
 
 下列實作細節留待各對應階段開工前逐條確認：
 
-- **階段 1**：
-  - `#[setlike]` iterator 物件的 prototype（沿用 `%FontFaceSetIteratorPrototype%` 或對齊 ES `%SetIteratorPrototype%`）與迭代過程中增刪元素的游標語意（對照 `idlharness.https.html` 確認）。
-  - 尚未支援排版的 `FontFace` descriptor 屬性（`variant`、`featureSettings`、`variationSettings`、`ascentOverride`、`descentOverride`、`lineGapOverride`、`sizeAdjust`）要完全省略，或是先行驗證並保存字串值以利相容性。
-  - `FontFaceSetLoadEvent.fontfaces` 與 `dom_js` 既有 `FrozenArray` 機制的對接細節。
-  - `FontFace` `source` 參數 `CSSOMString or BinaryData` 的 overload／union 轉換細節與 `BufferSourceArg` 旗標確認（`SHARED = false`，`RESIZABLE` 依 RFC 0169 慣例）。
+- **階段 1**：皆已定案（見 `1-1A`、`1-2A`；另 `FontFaceSetLoadEvent.fontfaces` 直接沿用 `dom_api` 既有 `FrozenArray<FontFace>`，`FontFace` 建構子 `source` 依現行 IDL `(CSSOMString or BufferSource)` 直接沿用 `crates/dom_api/src/typed.rs` 的 `BufferSource = BufferSourceArg<false, false>`）。
 - **階段 2**：
   - `FontLoadingHost` 抽成獨立子 trait 還是直接作為 `FrameLayout` 方法群。
   - CSS-connected `FontFace` 對應底層 `CSSFontFaceRule` 的識別鍵（穩定 id vs stylesheet 位置重建匹配）與動態 `insertRule`／`deleteRule` 時保留 `===` 身分的規則。

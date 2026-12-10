@@ -979,6 +979,14 @@ pub trait Front: DictFront {
         let _ = (index, flags);
         unreachable!("a front end binding a member taking a BufferSource validates it")
     }
+    /// Argument `index` as `(CSSOMString or BufferSource)` for `new FontFace`:
+    /// buffer objects are validated as fixed, unshared `BufferSource` without
+    /// copying bytes yet; all other values convert via WebIDL `ToString`.
+    fn font_face_source_arg(&mut self, index: usize) -> Option<FontFaceSourceTaken<Self::Any>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding FontFace validates its source argument")
+    }
 
     /// Argument `index` as a `Uint8Array` validated with `flags`, returning its
     /// current `byteLength` and keeping the view handle for `finish_encode_into`.
@@ -1762,6 +1770,12 @@ pub trait Front: DictFront {
         let _ = (object, interface);
         unreachable!("a front end binding a member giving a promise makes it")
     }
+    /// A new promise resolved with a new array of wrapped objects (`Promise<sequence<I>>`).
+    fn finish_resolved_objects(&mut self, objects: Vec<(ObjectRoot, usize)>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = objects;
+        unreachable!("a front end binding a member giving a sequence promise makes it")
+    }
     /// A new promise resolved with the string.
     fn finish_resolved_string(&mut self, string: DomString) {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
@@ -1834,6 +1848,28 @@ pub trait Front: DictFront {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = (object, interface, ready, resolved);
         unreachable!("a front end binding animations gives their promises")
+    }
+    /// A `FontFace`'s cached `[SameObject]` `loaded` promise, lazily created
+    /// and settled to match the face's current `status`.
+    fn finish_font_face_promise(&mut self, face: Persistent<dom::FontFace>, interface: usize) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (face, interface);
+        unreachable!("a front end binding FontFace gives its loaded promise")
+    }
+    /// A `FontFaceSet`'s `ready` promise for its current `ready_generation`,
+    /// lazily created and resolved immediately when status is `"loaded"`.
+    fn finish_font_face_set_ready(&mut self, set: Persistent<EventTargetImpl>, interface: usize) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (set, interface);
+        unreachable!("a front end binding FontFaceSet gives its ready promise")
+    }
+    /// Resolves `set`'s currently cached `ready` promise (if one exists for the
+    /// current generation and is still pending) without changing the member's
+    /// return value.
+    fn settle_font_face_set_ready(&mut self, set: Persistent<EventTargetImpl>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = set;
+        unreachable!("a front end binding FontFaceSet settles its ready promise")
     }
 
     /// An event handler's getter's result left for after the operation
@@ -2289,6 +2325,60 @@ impl<F: DictFront> DictHandle<F> for Option<PointerEventListArg<F::Node>> {
                 .dict_objects::<dom::Event>(dict, member, "PointerEvent")?
                 .map(PointerEventListArg),
         ))
+    }
+}
+
+/// An init dictionary's `sequence<FontFace>` (`FontFaceSetLoadEventInit.fontfaces`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontFaceListArg<N>(pub Vec<N>);
+
+impl<F: DictFront> DictHandle<F> for Option<FontFaceListArg<F::Node>> {
+    fn read(front: &mut F, dict: &F::Dict, member: MemberName) -> Option<Option<Self>> {
+        Some(Some(
+            front
+                .dict_objects::<dom::FontFace>(dict, member, "FontFace")?
+                .map(FontFaceListArg),
+        ))
+    }
+}
+
+/// Taken `(CSSOMString or BufferSource)` argument prior to copying bytes.
+pub enum FontFaceSourceTaken<A> {
+    Text(String),
+    Buffer(A),
+}
+
+/// Materialized `(CSSOMString or BufferSource)` passed to `construct_font_face`.
+pub enum FontFaceSourceValue {
+    Text(String),
+    Buffer(Vec<u8>),
+}
+
+/// WebIDL `(CSSOMString or BufferSource)` argument for `new FontFace`.
+pub struct FontFaceSourceArg;
+
+impl ArgType for FontFaceSourceArg {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = FontFaceSourceTaken<T::Any>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = FontFaceSourceValue;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<FontFaceSourceTaken<F::Any>> {
+        front.font_face_source_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a FontFaceSourceTaken<O::Any>,
+        _: usize,
+    ) -> Result<FontFaceSourceValue, ApiError> {
+        Ok(match taken {
+            FontFaceSourceTaken::Text(text) => FontFaceSourceValue::Text(text.clone()),
+            FontFaceSourceTaken::Buffer(raw) => {
+                FontFaceSourceValue::Buffer(op.copy_buffer_source(*raw))
+            }
+        })
     }
 }
 
@@ -6311,6 +6401,29 @@ impl ObjectType for PopStateEventObject {
     }
 }
 
+/// `FontFaceSetLoadEvent`'s objects: events carrying `FontFaceSetLoadEventData`.
+pub struct FontFaceSetLoadEventObject;
+
+impl ObjectType for FontFaceSetLoadEventObject {
+    type Ref<'gc> = Gc<'gc, dom::Event>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let event = op
+            .this_as::<dom::Event>(cx)
+            .expect("the front end's checks: `this` is an event");
+        debug_assert!(
+            cx.font_face_set_load_event_faces(event).is_some(),
+            "the front end's checks: `this` is a FontFaceSetLoadEvent"
+        );
+        event
+    }
+
+    fn object<'gc>(event: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Event(event)
+    }
+}
+
 /// `FormDataEvent`'s objects: events with its data.
 pub struct FormDataEventObject;
 
@@ -7497,6 +7610,165 @@ impl ObjectType for dom::FormData {
 
     fn arg<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, taken: &O::Node) -> Self::Ref<'gc> {
         op.object::<dom::FormData>(cx, taken)
+    }
+}
+
+impl ObjectType for dom::FontFace {
+    type Ref<'gc> = Gc<'gc, dom::FontFace>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::FontFace>(cx)
+            .expect("the front end's checks: `this` is a FontFace")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::FontFace(object)
+    }
+
+    fn take_arg<F: Front>(front: &mut F, index: usize, interface: &str) -> Option<Option<F::Node>> {
+        front.object_arg::<dom::FontFace>(index, interface)
+    }
+
+    fn arg<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, taken: &O::Node) -> Self::Ref<'gc> {
+        op.object::<dom::FontFace>(cx, taken)
+    }
+}
+
+/// `FontFace`'s cached `loaded` promise (`Promise<FontFace>`).
+pub struct PromiseOfFontFace;
+
+impl RetType for PromiseOfFontFace {
+    const DESC: TypeDesc = TypeDesc::Promise("FontFace");
+    type Ret<'gc> = Gc<'gc, dom::FontFace>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = (Persistent<dom::FontFace>, usize);
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        face: Gc<'gc, dom::FontFace>,
+    ) -> (Persistent<dom::FontFace>, usize) {
+        (
+            Persistent::new(cx.gc, face),
+            const { crate::declare::interface_index("FontFace") },
+        )
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, (face, interface): (Persistent<dom::FontFace>, usize)) {
+        front.finish_font_face_promise(face, interface);
+    }
+}
+
+/// `FontFaceSet`'s `ready` promise (`Promise<FontFaceSet>`).
+pub struct PromiseOfFontFaceSet;
+
+impl RetType for PromiseOfFontFaceSet {
+    const DESC: TypeDesc = TypeDesc::Promise("FontFaceSet");
+    type Ret<'gc> = Gc<'gc, EventTargetImpl>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = (Persistent<EventTargetImpl>, usize);
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        set: Gc<'gc, EventTargetImpl>,
+    ) -> (Persistent<EventTargetImpl>, usize) {
+        (
+            Persistent::new(cx.gc, set),
+            const { crate::declare::interface_index("FontFaceSet") },
+        )
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, (set, interface): (Persistent<EventTargetImpl>, usize)) {
+        front.finish_font_face_set_ready(set, interface);
+    }
+}
+
+/// `Promise<sequence<FontFace>>` resolved immediately with wrapped `FontFace` objects.
+pub struct PromiseOfFontFaces;
+
+impl RetType for PromiseOfFontFaces {
+    const DESC: TypeDesc = TypeDesc::Promise("any");
+    type Ret<'gc> = Vec<Gc<'gc, dom::FontFace>>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Vec<(ObjectRoot, usize)>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        faces: Vec<Gc<'gc, dom::FontFace>>,
+    ) -> Vec<(ObjectRoot, usize)> {
+        let interface = const { crate::declare::interface_index("FontFace") };
+        faces
+            .into_iter()
+            .map(|face| {
+                (
+                    ObjectRoot::FontFace(Persistent::new(cx.gc, face)),
+                    interface,
+                )
+            })
+            .collect()
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, faces: Vec<(ObjectRoot, usize)>) {
+        front.finish_resolved_objects(faces);
+    }
+}
+
+/// Return type for `FontFaceSet.prototype.delete`, settling `ready` when the
+/// last loading entry is removed while preserving the boolean return value.
+pub struct FontFaceSetDeleteResult;
+
+impl RetType for FontFaceSetDeleteResult {
+    const DESC: TypeDesc = TypeDesc::Bool;
+    type Ret<'gc> = (bool, Option<Gc<'gc, EventTargetImpl>>);
+    no_prepared!();
+    type Pending<F: FrontTypes> = Option<Persistent<EventTargetImpl>>;
+
+    fn give<'gc, O: OpFront>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        (removed, settle): (bool, Option<Gc<'gc, EventTargetImpl>>),
+    ) -> Option<Persistent<EventTargetImpl>> {
+        op.ret_bool(removed);
+        settle.map(|set| Persistent::new(cx.gc, set))
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, settle: Option<Persistent<EventTargetImpl>>) {
+        if let Some(set) = settle {
+            front.settle_font_face_set_ready(set);
+        }
+    }
+}
+
+/// Return type for `FontFaceSet.prototype.clear`, settling `ready` when the
+/// last loading entry is removed.
+pub struct FontFaceSetClearResult;
+
+impl RetType for FontFaceSetClearResult {
+    const DESC: TypeDesc = TypeDesc::Undefined;
+    type Ret<'gc> = Option<Gc<'gc, EventTargetImpl>>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Option<Persistent<EventTargetImpl>>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        settle: Option<Gc<'gc, EventTargetImpl>>,
+    ) -> Option<Persistent<EventTargetImpl>> {
+        settle.map(|set| Persistent::new(cx.gc, set))
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, settle: Option<Persistent<EventTargetImpl>>) {
+        if let Some(set) = settle {
+            front.settle_font_face_set_ready(set);
+        }
     }
 }
 
@@ -8711,6 +8983,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 const { crate::declare::interface_index("PopStateEvent") }
             } else if cx.form_data_event_data(event).is_some() {
                 const { crate::declare::interface_index("FormDataEvent") }
+            } else if cx.font_face_set_load_event_faces(event).is_some() {
+                const { crate::declare::interface_index("FontFaceSetLoadEvent") }
             } else if cx.submit_event_data(event).is_some() {
                 const { crate::declare::interface_index("SubmitEvent") }
             } else if cx.idb_version_change_event_data(event).is_some() {
@@ -8764,6 +9038,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::EventTarget(target) if cx.is_offscreen_canvas(target) => {
             const { crate::declare::interface_index("OffscreenCanvas") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_font_face_set(target) => {
+            const { crate::declare::interface_index("FontFaceSet") }
         }
         ObjectRef::EventTarget(target) if cx.is_idb_open_db_request(target) => {
             const { crate::declare::interface_index("IDBOpenDBRequest") }
@@ -8945,6 +9222,7 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::Blob(_) => const { crate::declare::interface_index("Blob") },
         ObjectRef::FormData(_) => const { crate::declare::interface_index("FormData") },
+        ObjectRef::FontFace(_) => const { crate::declare::interface_index("FontFace") },
         ObjectRef::Path2d(_) => const { crate::declare::interface_index("Path2D") },
         ObjectRef::TextMetrics(_) => const { crate::declare::interface_index("TextMetrics") },
         ObjectRef::SvgAnimatedString(_) => {
@@ -10691,6 +10969,8 @@ marked_objects! {
     NetworkInformationObject: dom::EventTargetImpl, is_network_information, "a network information", EventTarget;
     /// An `OffscreenCanvas`: an event target with its bitmap dimensions and context mode.
     OffscreenCanvasObject: dom::EventTargetImpl, is_offscreen_canvas, "an OffscreenCanvas", EventTarget;
+    /// A document's `FontFaceSet` (`document.fonts`).
+    FontFaceSetObject: dom::EventTargetImpl, is_font_face_set, "a FontFaceSet", EventTarget;
     /// `GeolocationPosition`'s and `GeolocationCoordinates`': none is made
     /// (machopo has no position), so the front end's check stops every call.
     NoPositionObject: dom::GeolocationPositionError, no_position, "a geolocation position", GeolocationPositionError;
@@ -10714,6 +10994,10 @@ fn is_network_information<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTa
 
 fn is_offscreen_canvas<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
     cx.is_offscreen_canvas(target)
+}
+
+fn is_font_face_set<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
+    cx.is_font_face_set(target)
 }
 
 fn no_position<'gc>(_: &ApiCx<'_, 'gc>, _: Gc<'gc, dom::GeolocationPositionError>) -> bool {
@@ -12296,6 +12580,10 @@ pub trait TypedVisitor {
     }
     /// A pair iterator's pair at an index (`#[pairs]`).
     fn pairs<M: TypedMember>(&mut self) {
+        self.any::<M>();
+    }
+    /// A setlike interface's value at an index (`#[setlike]`).
+    fn setlike<M: TypedMember>(&mut self) {
         self.any::<M>();
     }
     /// An observable array's operation (`#[observable(..)]`).

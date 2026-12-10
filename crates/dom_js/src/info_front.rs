@@ -1799,6 +1799,26 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         });
     }
 
+    fn finish_resolved_objects(&mut self, objects: Vec<(ObjectRoot, usize)>) {
+        self.with_scoped(|scoped| scoped.finish_resolved_objects(objects));
+    }
+
+    fn finish_font_face_promise(&mut self, face: Persistent<dom::FontFace>, interface: usize) {
+        self.with_scoped(|scoped| scoped.finish_font_face_promise(face, interface));
+    }
+
+    fn finish_font_face_set_ready(
+        &mut self,
+        set: Persistent<dom::EventTargetImpl>,
+        interface: usize,
+    ) {
+        self.with_scoped(|scoped| scoped.finish_font_face_set_ready(set, interface));
+    }
+
+    fn settle_font_face_set_ready(&mut self, set: Persistent<dom::EventTargetImpl>) {
+        self.with_scoped(|scoped| scoped.settle_font_face_set_ready(set));
+    }
+
     fn finish_image_data_pixels(&mut self, image_data: Persistent<dom::ImageData>, bytes: Vec<u8>) {
         self.with_scoped(|scoped| scoped.finish_image_data_pixels(image_data, bytes));
     }
@@ -2147,6 +2167,13 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         flags: dom_api::typed::BufferFlags,
     ) -> Option<v8::Local<'s, v8::Value>> {
         self.with_scoped(|scoped| scoped.buffer_source_arg(index, flags))
+    }
+
+    fn font_face_source_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<dom_api::typed::FontFaceSourceTaken<v8::Local<'s, v8::Value>>> {
+        self.with_scoped(|scoped| scoped.font_face_source_arg(index))
     }
 
     fn uint8_array_arg(

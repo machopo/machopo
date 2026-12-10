@@ -153,6 +153,8 @@ pub struct EventTargetImpl {
     pub(crate) xhr_upload: Member<crate::xhr::XhrUploadData>,
     /// An IndexedDB `EventTarget` subclass's payload (`indexed_db`).
     pub(crate) idb: Member<crate::IdbTargetData>,
+    /// A document's `FontFaceSet` (`document.fonts`; `font_loading`).
+    pub(crate) font_face_set: Member<crate::FontFaceSetData>,
     /// `new EventTarget()`'s: the execution context of the realm whose
     /// script made it, its relevant global's.
     context: Member<crate::ExecutionContext>,
@@ -355,6 +357,7 @@ pub enum ObjectRef<'gc> {
     TextDecoder(Gc<'gc, crate::TextDecoder>),
     TextEncoder(Gc<'gc, crate::TextEncoder>),
     FormData(Gc<'gc, crate::FormData>),
+    FontFace(Gc<'gc, crate::FontFace>),
     Range(Gc<'gc, crate::Range>),
     NodeIterator(Gc<'gc, crate::NodeIterator>),
     TreeWalker(Gc<'gc, crate::TreeWalker>),
@@ -441,6 +444,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::TextDecoder(object) => object.erase(),
             Self::TextEncoder(object) => object.erase(),
             Self::FormData(object) => object.erase(),
+            Self::FontFace(object) => object.erase(),
             Self::Range(object) => object.erase(),
             Self::NodeIterator(object) => object.erase(),
             Self::TreeWalker(object) => object.erase(),
@@ -941,6 +945,12 @@ impl<'gc> From<Gc<'gc, crate::FormData>> for ObjectRef<'gc> {
     }
 }
 
+impl<'gc> From<Gc<'gc, crate::FontFace>> for ObjectRef<'gc> {
+    fn from(font_face: Gc<'gc, crate::FontFace>) -> Self {
+        Self::FontFace(font_face)
+    }
+}
+
 impl<'gc> From<Gc<'gc, crate::Range>> for ObjectRef<'gc> {
     fn from(range: Gc<'gc, crate::Range>) -> Self {
         Self::Range(range)
@@ -1010,6 +1020,7 @@ pub enum ObjectRoot {
     TextDecoder(Persistent<crate::TextDecoder>),
     TextEncoder(Persistent<crate::TextEncoder>),
     FormData(Persistent<crate::FormData>),
+    FontFace(Persistent<crate::FontFace>),
     Range(Persistent<crate::Range>),
     NodeIterator(Persistent<crate::NodeIterator>),
     TreeWalker(Persistent<crate::TreeWalker>),
@@ -1099,6 +1110,7 @@ impl ObjectRoot {
             Self::TextDecoder(root) => ObjectRef::TextDecoder(root.get(cx)),
             Self::TextEncoder(root) => ObjectRef::TextEncoder(root.get(cx)),
             Self::FormData(root) => ObjectRef::FormData(root.get(cx)),
+            Self::FontFace(root) => ObjectRef::FontFace(root.get(cx)),
             Self::Range(root) => ObjectRef::Range(root.get(cx)),
             Self::NodeIterator(root) => ObjectRef::NodeIterator(root.get(cx)),
             Self::TreeWalker(root) => ObjectRef::TreeWalker(root.get(cx)),
@@ -1683,6 +1695,7 @@ impl<'gc> Cx<'_, 'gc> {
                 xhr: None,
                 xhr_upload: None,
                 idb: None,
+                font_face_set: None,
                 context: None,
                 wrapper: (),
             },
@@ -2393,6 +2406,7 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::TextDecoder(decoder) => self.text_decoder_wrapper_edge(decoder),
             ObjectRef::TextEncoder(encoder) => self.text_encoder_wrapper_edge(encoder),
             ObjectRef::FormData(form_data) => self.form_data_wrapper_edge(form_data),
+            ObjectRef::FontFace(font_face) => self.font_face_wrapper_edge(font_face),
             ObjectRef::Range(range) => self.range_wrapper_edge(range),
             ObjectRef::NodeIterator(iterator) => self.node_iterator_wrapper_edge(iterator),
             ObjectRef::TreeWalker(walker) => self.tree_walker_wrapper_edge(walker),
@@ -2542,6 +2556,9 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::FormData(form_data) => {
                 ObjectRoot::FormData(Persistent::new(self.gc, form_data))
+            }
+            ObjectRef::FontFace(font_face) => {
+                ObjectRoot::FontFace(Persistent::new(self.gc, font_face))
             }
             ObjectRef::Range(range) => ObjectRoot::Range(Persistent::new(self.gc, range)),
             ObjectRef::NodeIterator(iterator) => {
@@ -2713,6 +2730,7 @@ impl<'gc> Cx<'_, 'gc> {
                 .or_else(|| {
                     self.wake_lock_sentinel_window(target)
                         .or_else(|| self.network_information_window(target))
+                        .or_else(|| self.font_face_set_window(target))
                         .map(|window| self.window_context(window))
                 }),
         }
