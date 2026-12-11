@@ -1,8 +1,8 @@
 # RFC 0197：Transferable Streams（`ReadableStream`、`WritableStream` 與 `TransformStream` 跨 realm／worker／行程轉移）
 
 - 開始日期：2026-12-11
-- 狀態：🚧 已排程：2026-12-11
-- 細節：無（設計與選項比較均收錄於本檔）
+- 狀態：✅ 已完成：2026-12-11
+- 細節：驗收與檢查紀錄見 [progress.md](./progress.md)
 
 ## 摘要
 
@@ -75,7 +75,7 @@ Sender realm / process                        Receiver realm / process
   - 若 `deserialize_message()` 失敗（例如 `locked_to_agent_cluster` 觸發 `messageerror`）或訊息內未引用部分隱藏 port（例如 `postMessage({}, "*", [stream])`），任何未被串流認領的隱藏 port 立即呼叫 `close_message_port()` 釋放，絕不暴露給腳本或遺留於 `context.message_ports`。
 - **`dom_api::TransferableMessage` 與 `protocol::renderer::TransferableMessage`（[crates/protocol/src/renderer.rs](../../crates/protocol/src/renderer.rs)）**：各自新增 `pub internal_port_count: u32`（`Default` 為 `0`）。
   - `protocol::renderer::TransferableMessage::check()` 新增嚴格檢查：`usize::try_from(self.internal_port_count).is_ok_and(|n| n <= self.ports.len())`；越界時 Browser 拒收整筆訊息並依既有 `port_router` 路徑關閉所有 `ports`（不 panic、不 underflow）。
-  - [crates/renderer/src/port_bridge.rs](../../crates/renderer/src/port_bridge.rs) 原樣轉發 `internal_port_count`（若訊息因超限或 `placeholder` `OffscreenCanvas` 降級為 `locked_to_agent_cluster = true`，重設 `internal_port_count = 0` 或交由接收端一律關閉未認領隱藏 port）。
+  - [crates/renderer/src/port_bridge.rs](../../crates/renderer/src/port_bridge.rs) 與 [crates/dom_js/src/serialize.rs](../../crates/dom_js/src/serialize.rs) 原樣轉發 `internal_port_count`（若訊息因超限降級為 `locked_to_agent_cluster = true`，保留合法 `internal_port_count <= ports.len()` 以避免 `messageerror` 的 `MessageEvent.ports` 洩漏尾段隱藏 port；若 `internal_port_count` 越界則於 `port_bridge::to_protocol` 降級並歸零以符合 `check()`）。
   - `browser::port_router` 與 `browser::web_contents` 既有針對 `message.ports` 的 `ships()`、`deliver_and_arrive()`、`close_all()`、`dropped()` 皆無須複製第二份清單即可覆蓋所有隱藏 port。
 
 ### 2. 隱藏 `MessagePort` 回呼與 `ScriptHost` 介面（`0-2A`）
@@ -90,8 +90,9 @@ Sender realm / process                        Receiver realm / process
     - `drain_stream_port_callback_ids(context) -> Vec<u64>`（或於 `ExecutionContext` teardown／`forget_port` 時收集非零 `stream_callback_id`），讓宿主通知引擎回收 `StreamsCache::stream_ports`。
   - 當 `take_posted_message_numbered()` 取出的目標 port 帶有非零 `stream_callback_id` 時，`TakenMessage` 標記為內部串流控制訊息；排程端跳過 `MessageEvent` 配置與 DOM event dispatch，直接呼叫 `ScriptHost::deliver_stream_port_message(global, callback_id, payload)`。
 - **`dom_api::ScriptHost`**：新增兩個預設 no-op 方法（`dom_wasm` 不實作、WIT 零擴張）：
-  - `fn deliver_stream_port_message(&mut self, _global: &dom::GlobalRoot, _callback_id: u64, _payload: dom::SerializedMessage) {}`
+  - `fn deliver_stream_port_message(&mut self, _global: &dom::GlobalRoot, _callback_id: u64, _payload: Option<dom::SerializedMessage>) {}`（`None` 供控制包意外夾帶 port 時直接轉入 `messageerror` 處理）
   - `fn drop_stream_port(&mut self, _callback_id: u64) {}`
+- 移除子 frame 且未走 `unload_document` 時，[crates/dom_js/src/frames.rs](../../crates/dom_js/src/frames.rs) 的 `realms_gone()` 亦同步呼叫 `cx.drain_stream_ports(context)` 並通知 `drop_stream_port()`。
 
 ### 3. 控制訊息封裝與 `serialize.rs` 轉移流程（[crates/dom_js/src/serialize.rs](../../crates/dom_js/src/serialize.rs)）
 
@@ -107,6 +108,7 @@ Sender realm / process                        Receiver realm / process
     - 依序走訪 `problems` 並檢查 `is_readable_stream_locked`／`is_writable_stream_locked`（`TransformStream` 兩端皆須未鎖定）；任一轉移項目（含同清單內的 `ArrayBuffer`、`MessagePort`、`ImageBitmap`、`OffscreenCanvas` 或 `write_value` 本身）失敗時立即拋出錯誤，**所有串流皆維持原本未鎖定狀態**，不建立任何 port。
   - `write_host_object` 遇到未列入 `transfer` 清單的串流物件（或位於 `serialize_for_storage`）時，直接拋 `DataCloneError`（`streams/` 物件具 V8 internal fields，`is_api_wrapper()`／`is_host_object()` 須確認能攔截所有帶 `WebStreamsBrand` 的物件，避免被 V8 當作一般 JS 物件淺層複製）。
   - 所有檢查與 `serializer.write_value()` 皆成功後，才進入轉移提交階段：逐一呼叫 `streams::transfer::transfer_readable`／`transfer_writable`／`transfer_transform`，把產生的 `remote_end: PortEnd` 依序收集進 `SerializedMessage.ports` 尾端並寫入 `internal_port_count`。
+- **延後反序列化初始化**：V8 於 `ValueDeserializer::ReadHostObject` 期間啟用 `DisallowJavascriptExecutionScope`，因此當 `hidden_ports` 非空時先呼叫 `prewarm_transfer_interfaces()` 具現化 5 個介面 prototype，`read_host_object` 內僅配置未初始化的 branded 殼物件並推入 `pending_streams`，待 `drop(deserializer)` 後才呼叫 `finish_deserialize_readable`／`finish_deserialize_writable` 綁定隱藏 port 與建立內部 promise（對齊 HTML `StructuredDeserializeWithTransfer`）；未認領 port 或部分失敗皆主動關閉／`teardown_stream_port()`。
 - **控制包序列化（`serialize_stream_control`／`deserialize_stream_control`）**：
   - `enum StreamControlKind: u8 { Pull = 1, Chunk = 2, Close = 3, Error = 4 }`。
   - 送出時於 `SerializedMessage.bytes` 寫入 V8 header＋`STREAM_CONTROL_TAG`（或 1-byte `kind` 前綴接在既有 `ValueSerializer` payload 之前）＋空 transfer list 的 `value` 序列化結果（`Pull` 與 `Close` 不帶額外值）；若 `value` 無法序列化（例如 `Symbol`、函式或未轉移物件），直接回傳 `Err` 並保留 `DataCloneError` 例外。
@@ -136,13 +138,13 @@ Sender realm / process                        Receiver realm / process
   - 初始 `backpressure_promise` 為未決原生 `%Promise%` pair（須等對端讀端送出 `Pull` 後才放行寫入）。
   - 建立 `WritableStream`（`highWaterMark = 1`）：
     - `write(chunk, controller)`：待 `backpressure_promise` resolve 後，重設 `backpressure_promise` 並呼叫 `PackAndPostMessageHandlingError(port, Chunk, chunk)`（序列化失敗時先送 `Error(err)` 給對端、`teardown_entry` 並 reject `err`；全程使用原生 `PerformPromiseThen` 不碰 `Promise.prototype.then`）。
-    - `close()`：待 `backpressure_promise` resolve 後（依 §3.6.4 確保不打亂最後一次寫入），送出 `Close` 並 `teardown_entry`。
+    - `close()`：依 §3.6.4 不等待 `backpressure_promise`，直接送出 `Close` 並 `teardown_entry`（先前寫入已於 controller 推進前完成，且 port FIFO 順序確保 `Close` 排在最後一筆 `Chunk` 之後；若等待 `backpressure_promise` 會使來源提前關閉而接收端尚未 `read()` 的串流死鎖）。
     - `abort(reason)`：執行 `PackAndPostMessageHandlingError(port, Error, reason)`、`teardown_entry`，序列化失敗時以該 `DataCloneError` reject。
   - 收到控制訊息：
     - `Pull`：resolve `backpressure_promise`（`undefined`）。
     - `Error(reason)`：`wctrl_error_if_needed(controller, reason)`，resolve `backpressure_promise`，`teardown_entry`。
     - `MessageError`：於串流 realm 建立 `DataCloneError` `DOMException`，發送 `Error(err)` 回對端，`wctrl_error_if_needed(controller, err)`，resolve `backpressure_promise`，`teardown_entry`。
-  - 傳送端 `transfer_readable(rs)` 透過內部 `pipe_to(rs, writable, prevent_close = false, prevent_abort = false, prevent_cancel = false, signal = None)` 串接並將回傳的 promise 標記 handled（避免對端 cancel／error 時冒出 spurious `unhandledrejection`）；`transfer_writable(ws)` 同理內部呼叫 `pipe_to(readable, ws, ...)` 並標記 handled。
+  - 傳送端 `transfer_readable(rs)` 透過內部 `pipe_to_internal(rs, writable)`（`prevent_close = prevent_abort = prevent_cancel = false`、`signal = None`）串接並將回傳的 promise 標記 handled（避免對端 cancel／error 時冒出 spurious `unhandledrejection`）；`transfer_writable(ws)` 同理。另修正 `pipe.rs` 的 `pipe_loop()`：當 `writer.ready` 已處於 `PromiseState::Fulfilled` 時直接呼叫 `pipe_read_next()`（對齊 Blink `PipeToEngine`），避免排在來源 `start` fulfillment microtask 之後誤設 `pullAgain = true` 而多觸發一次 `pull()`。
 - **`TransformStream` 還原**：於 `crates/dom_js/src/streams/transform.rs` 補 `create_transform_stream_from_ends(scope, readable, writable)`，直接建立 `Brand::TransformStream` 實例並將反序列化得到的 `readable` 與 `writable` 寫入內部槽位（對齊 `transform-stream.html` 的 brand check）。
 
 ### 5. 測試
@@ -155,9 +157,9 @@ Sender realm / process                        Receiver realm / process
 - **第 2 階段測試**：
   - `crates/dom_js/tests/it/streams.rs`：`structuredClone` 轉移 `ReadableStream`／`WritableStream`／`TransformStream`、未列 `transfer`／重複／已鎖定／`[ts, ts.readable]`／`[ts.writable, ts]` 原子 `DataCloneError`（驗證另一端保持未鎖定）、`TextDecoderStream`／`CompressionStream` 拒收與 `serialize_for_storage` 拒收、與 `MessagePort` 交錯順序不污染 `MessageEvent.ports`、背壓與循環參照／`Symbol` 失敗 `reason`、`Object.prototype`／`MessagePort.prototype`／`Promise.prototype.then` 竄改免疫、未被 `data` 引用的 transferred stream 立即釋放隱藏 port，以及終止／取消／error／context teardown 後 `active_stream_ports() == 0`。
   - `crates/shell/tests/it/`：跨行程（跨站 iframe）`ReadableStream`／`WritableStream`／`TransformStream` 傳輸（含傳送 `WebAssembly.Module` 觸發 `messageerror` 雙向報錯）、`DedicatedWorker`（含 `worker.terminate()` 不對存活端報錯）與 `SharedWorker` 端對端測試。
-  - **WPT**：於 [tests/wpt/include.txt](../../tests/wpt/include.txt) 納管 14 支測試：
+  - **WPT**：實際於 [tests/wpt/include.txt](../../tests/wpt/include.txt) 納管 12 支測試（零 `.ini`／零 `expected: FAIL`）：
     - `streams/transferable/`（11 支）：`deserialize-error.window.js`、`gc-crash.html`、`readable-stream.html`、`reason.html`、`shared-worker.html`、`transfer-with-messageport.window.js`、`transform-stream-members.any.js`、`transform-stream.html`、`window.html`、`worker.html`、`writable-stream.html`。
-    - `streams/` 自足 crashtest（3 支）：`piping/crashtests/cross-piping.html`、`readable-byte-streams/crashtests/from-cross-realm.html`、`readable-streams/crashtests/exception-during-size-while-pulling.html`。
+    - `streams/` 自足 crashtest（1 支）：`readable-streams/crashtests/exception-during-size-while-pulling.html`（原預計一併納管的 `piping/crashtests/cross-piping.html` 與 `readable-byte-streams/crashtests/from-cross-realm.html` 兩支皆因無手勢 `window.open()`／`self.open()` 在 wptrunner crashtest 模式逾時，維持排除並將 `cross-piping.html` 的跨 realm 已 abort `WritableStream` 轉移補測於 [crates/dom_js/tests/it/streams.rs](../../crates/dom_js/tests/it/streams.rs)）。
   - 第 2 階段暫存 mutation spec，覆蓋原子預檢、跨 `TransformStream` 成員衝突、非轉移／storage 拒絕、`CrossRealmTransform` 背壓與 `messageerror` 雙向報錯、`preventCancel`/`preventAbort`/`preventClose`、handled 標記與 `teardown_entry` 回收。
 
 ### 分階段（`0-4A`）

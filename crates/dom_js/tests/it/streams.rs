@@ -2910,3 +2910,448 @@ fn compression_streams_strict_errors_shared_reject_and_cleanup() {
         "abandoned compression transform codecs should be pruned by GC finalizers"
     );
 }
+
+fn new_transfer_test_engine() -> crate::TestEngine {
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let top = engine.top_frame();
+    engine
+        .create_window(top, "https://example.test/", Instant::now())
+        .expect("a window");
+    engine
+}
+
+fn exec_and_drain(engine: &mut crate::TestEngine, source: &str) {
+    let top = engine.top_frame();
+    engine.run_classic_script(
+        top,
+        &ClassicScript {
+            source,
+            url: "https://example.test/",
+            base_url: None,
+            line: 1,
+            muted: false,
+            use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
+        },
+    );
+    for _ in 0..64 {
+        engine.perform_microtask_checkpoint();
+        engine.port_messages_arrived();
+        let ran = engine.run_due_tasks();
+        engine.perform_microtask_checkpoint();
+        engine.port_messages_arrived();
+        if !ran {
+            break;
+        }
+    }
+}
+
+#[test]
+fn transferable_streams_roundtrip_backpressure_and_ordering() {
+    let mut engine = new_transfer_test_engine();
+    assert_eq!(engine.active_stream_ports(), 0);
+    exec_and_drain(
+        &mut engine,
+        r#"
+        var nextTurn = () => new Promise(r => {
+            var c = new MessageChannel();
+            c.port1.onmessage = () => { c.port1.close(); c.port2.close(); r(); };
+            c.port2.postMessage(0);
+        });
+        var unhandled = [];
+        window.addEventListener('unhandledrejection', e => unhandled.push(String(e.reason)));
+        (async () => {
+            // 1. structuredClone round-trip for ReadableStream, WritableStream, TransformStream
+            //    plus immediate locking and duplicate identity preservation.
+            var origRs = new ReadableStream({
+                start(c) {
+                    var circ = { tag: 'circ' };
+                    circ.self = circ;
+                    c.enqueue(circ);
+                    c.enqueue(new DOMException('note', 'AbortError'));
+                    c.enqueue(new TypeError('typed'));
+                    c.close();
+                }
+            });
+            var [rsA, rsB] = structuredClone([origRs, origRs], { transfer: [origRs] });
+            var rsLockedSync = origRs.locked === true && rsA === rsB && rsA instanceof ReadableStream;
+            var rdr = ReadableStream.prototype.getReader.call(rsA);
+            var c1 = (await rdr.read()).value;
+            var c2 = (await rdr.read()).value;
+            var c3 = (await rdr.read()).value;
+            var c4 = await rdr.read();
+            var rsValuesOk = c1.tag === 'circ' && c1.self === c1
+                && c2 instanceof DOMException && c2.name === 'AbortError' && c2.message === 'note'
+                && c3 instanceof TypeError && c3.message === 'typed'
+                && c4.done === true;
+
+            // Empty ReadableStream closed immediately resolves reader.closed without calling read().
+            var emptyRs = new ReadableStream({ start(c) { c.close(); } });
+            var emptyClone = structuredClone(emptyRs, { transfer: [emptyRs] });
+            await emptyClone.getReader().closed;
+            var emptyCloseOk = true;
+
+            // WritableStream round-trip with backpressure (desiredSize = 1; first write resolves
+            // while underlying write hangs; second write waits until underlying write completes).
+            var written = [];
+            var releaseFirst;
+            var firstStartedResolve;
+            var firstStarted = new Promise(r => { firstStartedResolve = r; });
+            var origWsClosedResolve;
+            var origWsClosed = new Promise(r => { origWsClosedResolve = r; });
+            var hiWs = new WritableStream({}, { highWaterMark: 16 });
+            var hiWs2 = structuredClone(hiWs, { transfer: [hiWs] });
+            var hiWriter = hiWs2.getWriter();
+            var wsInitialDesired = hiWriter.desiredSize === 1;
+            await hiWriter.close();
+
+            var origWs = new WritableStream({
+                write(chunk) {
+                    written.push(chunk);
+                    if (chunk === 'one') {
+                        firstStartedResolve();
+                        return new Promise(r => { releaseFirst = r; });
+                    }
+                },
+                close() { origWsClosedResolve(); }
+            });
+            var ws2 = structuredClone(origWs, { transfer: [origWs] });
+            var wsLockedSync = origWs.locked === true && ws2 instanceof WritableStream;
+            var wtr = WritableStream.prototype.getWriter.call(ws2);
+            wsInitialDesired = wsInitialDesired && wtr.desiredSize === 1;
+            await wtr.write('one');
+            await firstStarted;
+            var secondResolved = false;
+            var secondWrite = wtr.write('two').then(() => { secondResolved = true; });
+            await nextTurn();
+            var wsBackpressureHeld = !secondResolved;
+            releaseFirst();
+            await secondWrite;
+            await wtr.close();
+            await origWsClosed;
+            var wsValuesOk = written.join(',') === 'one,two';
+
+            // ReadableStream backpressure: HWM 2 + 1 transferred chunk slot = exactly 3 pulls.
+            var pulls = 0;
+            var bpCtrl;
+            var bpRs = new ReadableStream({
+                start(c) { bpCtrl = c; },
+                pull(c) { pulls++; c.enqueue(pulls); }
+            }, { highWaterMark: 2 });
+            var bpRs2 = structuredClone(bpRs, { transfer: [bpRs] });
+            await nextTurn();
+            var rsPullsBeforeRead = pulls;
+            var bpReader = bpRs2.getReader();
+            var bpFirst = (await bpReader.read()).value;
+            await nextTurn();
+            var rsPullsAfterRead = pulls;
+            await bpReader.cancel('done');
+            var rsBackpressureOk = rsPullsBeforeRead === 3 && bpFirst === 1 && rsPullsAfterRead === 4;
+
+            // 2. Interleaved postMessage ordering with MessagePorts; MessageEvent.ports hides stream ends.
+            var ch1 = new MessageChannel();
+            var ch2 = new MessageChannel();
+            var iRs = new ReadableStream({ start(c) { c.enqueue('from-rs'); c.close(); } });
+            var iWsLog = [];
+            var iWs = new WritableStream({ write(v) { iWsLog.push(v); } });
+            var iTs = new TransformStream({
+                transform(chunk, ctrl) { ctrl.enqueue(chunk.toUpperCase()); }
+            });
+            var origTransformCtor = window.TransformStream;
+            window.TransformStream = function() { throw new Error('must not call global TransformStream'); };
+            var msgPromise = new Promise(resolve => {
+                window.addEventListener('message', e => resolve(e), { once: true });
+            });
+            window.postMessage(
+                { ws: iWs, p2: ch2.port2, ts: iTs, p1: ch1.port2, rs: iRs },
+                '*',
+                [iRs, ch1.port2, iTs, ch2.port2, iWs]
+            );
+            var evt = await msgPromise;
+            window.TransformStream = origTransformCtor;
+            var portsHiddenOk = evt.ports.length === 2
+                && evt.ports[0] === evt.data.p1
+                && evt.ports[1] === evt.data.p2;
+            var p1Msg = new Promise(r => { ch1.port1.onmessage = e => r(e.data); });
+            var p2Msg = new Promise(r => { ch2.port1.onmessage = e => r(e.data); });
+            evt.ports[0].postMessage('alpha');
+            evt.ports[1].postMessage('beta');
+            var userPortsOrderOk = (await p1Msg) === 'alpha' && (await p2Msg) === 'beta';
+            ch1.port1.close(); ch2.port1.close(); evt.ports[0].close(); evt.ports[1].close();
+            var tsBrandOk = evt.data.ts instanceof origTransformCtor;
+            var tsW = evt.data.ts.writable.getWriter();
+            var tsR = evt.data.ts.readable.getReader();
+            tsW.write('hello');
+            tsW.close();
+            var tsOut = (await tsR.read()).value;
+            var tsDone = (await tsR.read()).done;
+            var iRsR = evt.data.rs.getReader();
+            var iRsOut = (await iRsR.read()).value;
+            var iRsDone = (await iRsR.read()).done;
+            var iWsW = evt.data.ws.getWriter();
+            await iWsW.write('sink');
+            await iWsW.close();
+            await nextTurn();
+            var interleaveStreamsOk = tsBrandOk && tsOut === 'HELLO' && tsDone
+                && iRsOut === 'from-rs' && iRsDone && iWsLog.join(',') === 'sink';
+
+            // 3. Prototype tampering immunity (Object.prototype, Promise.prototype.then,
+            //    MessagePort.prototype.postMessage, MessageEvent.prototype.data).
+            var tamperHits = 0;
+            var origPromiseThen = Promise.prototype.then;
+            var origPortPost = MessagePort.prototype.postMessage;
+            var origEventData = Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data');
+            Promise.prototype.then = function() { tamperHits++; return origPromiseThen.apply(this, arguments); };
+            MessagePort.prototype.postMessage = function() { tamperHits++; };
+            Object.defineProperty(MessageEvent.prototype, 'data', {
+                configurable: true,
+                get() { tamperHits++; return null; }
+            });
+            Object.defineProperty(Object.prototype, 'type', {
+                configurable: true,
+                get() { tamperHits++; return 'evil'; },
+                set() { tamperHits++; }
+            });
+            Object.defineProperty(Object.prototype, 'value', {
+                configurable: true,
+                get() { tamperHits++; return 'evil'; },
+                set() { tamperHits++; }
+            });
+            var tRs = new ReadableStream({ type: undefined, start(c) { c.enqueue('safe'); c.close(); } });
+            var tRs2 = structuredClone(tRs, { transfer: [tRs] });
+            var tRdr = tRs2.getReader();
+            var tP1 = tRdr.read();
+            var tP2 = tRdr.read();
+            var tVal = (await tP1).value;
+            var tEnd = (await tP2).done;
+            delete Object.prototype.type;
+            delete Object.prototype.value;
+            Promise.prototype.then = origPromiseThen;
+            MessagePort.prototype.postMessage = origPortPost;
+            Object.defineProperty(MessageEvent.prototype, 'data', origEventData);
+            var tamperOk = tVal === 'safe' && tEnd === true && tamperHits === 0;
+
+            await nextTurn();
+            testRunner.reportHarnessResults([
+                rsLockedSync, rsValuesOk, emptyCloseOk,
+                wsLockedSync, wsInitialDesired, wsBackpressureHeld, wsValuesOk,
+                rsBackpressureOk, portsHiddenOk, userPortsOrderOk,
+                interleaveStreamsOk, tamperOk, unhandled.length === 0
+            ].join(','));
+        })().catch(e => testRunner.reportHarnessResults('ERR:' + e));
+        "#,
+    );
+    assert_eq!(
+        engine.take_harness_results().expect("reported"),
+        "true,true,true,true,true,true,true,true,true,true,true,true,true"
+    );
+    assert_eq!(
+        engine.active_stream_ports(),
+        0,
+        "completed stream transfers should release every hidden port entry"
+    );
+}
+
+#[test]
+fn transferable_streams_atomic_validation_errors_and_cleanup() {
+    let mut engine = new_transfer_test_engine();
+    assert_eq!(engine.active_stream_ports(), 0);
+    exec_and_drain(
+        &mut engine,
+        r#"
+        var nextTurn = () => new Promise(r => {
+            var c = new MessageChannel();
+            c.port1.onmessage = () => { c.port1.close(); c.port2.close(); r(); };
+            c.port2.postMessage(0);
+        });
+        var unhandled = [];
+        window.addEventListener('unhandledrejection', e => unhandled.push(String(e.reason)));
+        function isDataClone(fn) {
+            try { fn(); return false; } catch (e) { return e instanceof DOMException && e.name === 'DataCloneError'; }
+        }
+        (async () => {
+            // 1. Missing from transfer list throws DataCloneError (never cloned as `{}`).
+            var uRs = new ReadableStream();
+            var uWs = new WritableStream();
+            var uTs = new TransformStream();
+            var missingOk = isDataClone(() => structuredClone(uRs))
+                && isDataClone(() => structuredClone(uWs))
+                && isDataClone(() => structuredClone(uTs))
+                && isDataClone(() => structuredClone(uTs.readable, { transfer: [uTs] }))
+                && !uRs.locked && !uWs.locked && !uTs.readable.locked && !uTs.writable.locked;
+
+            // 2. Duplicates and TransformStream + member combinations throw atomically.
+            var ab = new ArrayBuffer(8);
+            var dupOk = isDataClone(() => structuredClone([uRs, ab], { transfer: [ab, uRs, uRs] }))
+                && isDataClone(() => structuredClone([uWs, ab], { transfer: [ab, uWs, uWs] }))
+                && isDataClone(() => structuredClone([uTs, ab], { transfer: [ab, uTs, uTs] }))
+                && isDataClone(() => structuredClone([uTs, uTs.readable, ab], { transfer: [ab, uTs, uTs.readable] }))
+                && isDataClone(() => structuredClone([uTs.readable, uTs, ab], { transfer: [ab, uTs.readable, uTs] }))
+                && isDataClone(() => structuredClone([uTs, uTs.writable, ab], { transfer: [ab, uTs, uTs.writable] }))
+                && isDataClone(() => structuredClone([uTs.writable, uTs, ab], { transfer: [ab, uTs.writable, uTs] }))
+                && ab.byteLength === 8 && !uRs.locked && !uWs.locked
+                && !uTs.readable.locked && !uTs.writable.locked;
+
+            // 3. Locked streams (including one side of TransformStream or locked mid-serialize by getter)
+            //    reject atomically without locking sibling ends or detaching ArrayBuffer.
+            var lRs = new ReadableStream(); lRs.getReader();
+            var lWs = new WritableStream(); lWs.getWriter();
+            var tsLockR = new TransformStream(); tsLockR.readable.getReader();
+            var tsLockW = new TransformStream(); tsLockW.writable.getWriter();
+            var getterTs = new TransformStream();
+            var lockedOk = isDataClone(() => structuredClone([uRs, lRs, ab], { transfer: [uRs, lRs, ab] }))
+                && isDataClone(() => structuredClone([uWs, lWs, ab], { transfer: [uWs, lWs, ab] }))
+                && isDataClone(() => structuredClone(tsLockR, { transfer: [tsLockR] }))
+                && !tsLockR.writable.locked
+                && isDataClone(() => structuredClone(tsLockW, { transfer: [tsLockW] }))
+                && !tsLockW.readable.locked
+                && isDataClone(() => structuredClone(
+                    { get lockIt() { getterTs.writable.getWriter(); return 1; } },
+                    { transfer: [uRs, ab, getterTs] }
+                ))
+                && !uRs.locked && !getterTs.readable.locked && ab.byteLength === 8;
+
+            // 4. GenericTransformStream wrappers and storage serialization throw DataCloneError.
+            var tds = new TextDecoderStream();
+            var tes = new TextEncoderStream();
+            var cs = new CompressionStream('gzip');
+            var ds = new DecompressionStream('gzip');
+            var nonTransferOk = [tds, tes, cs, ds].every(s =>
+                isDataClone(() => structuredClone(s)) && isDataClone(() => structuredClone(s, { transfer: [s] }))
+            );
+            var storageOk = isDataClone(() => history.pushState(uRs, ''))
+                && isDataClone(() => history.pushState(uWs, ''))
+                && isDataClone(() => history.pushState(uTs, ''));
+
+            // 5. Uncloneable chunk on WritableStream rejects write & closed and aborts original with DataCloneError.
+            var origAbortName = '';
+            var origAborted = new Promise(r => {
+                var ws = new WritableStream({
+                    abort(reason) { origAbortName = reason && reason.name; r(); }
+                });
+                var ws2 = structuredClone(ws, { transfer: [ws] });
+                var w = ws2.getWriter();
+                window._badWriteCheck = (async () => {
+                    var writeErr = await w.write(new WritableStream()).then(() => '', e => e.name);
+                    var closedErr = await w.closed.then(() => '', e => e.name);
+                    return writeErr === 'DataCloneError' && closedErr === 'DataCloneError';
+                })();
+            });
+            var badWriteOk = (await window._badWriteCheck);
+            await origAborted;
+            badWriteOk = badWriteOk && origAbortName === 'DataCloneError';
+
+            // 6. Uncloneable cancel reason on ReadableStream rejects with DataCloneError and propagates to source.
+            var origCancelName = '';
+            var origCanceled = new Promise(r => {
+                var rs = new ReadableStream({
+                    cancel(reason) { origCancelName = reason && reason.name; r(); }
+                });
+                var rs2 = structuredClone(rs, { transfer: [rs] });
+                window._badCancelCheck = rs2.cancel(Symbol('nope')).then(() => '', e => e.name);
+            });
+            var badCancelOk = (await window._badCancelCheck) === 'DataCloneError';
+            await origCanceled;
+            badCancelOk = badCancelOk && origCancelName === 'DataCloneError';
+
+            // 7. Uncloneable abort reason on WritableStream rejects with DataCloneError and propagates to sink.
+            var origAbort2Name = '';
+            var origAborted2 = new Promise(r => {
+                var ws = new WritableStream({
+                    abort(reason) { origAbort2Name = reason && reason.name; r(); }
+                });
+                var ws2 = structuredClone(ws, { transfer: [ws] });
+                window._badAbortCheck = ws2.abort(() => {}).then(() => '', e => e.name);
+            });
+            var badAbortOk = (await window._badAbortCheck) === 'DataCloneError';
+            await origAborted2;
+            badAbortOk = badAbortOk && origAbort2Name === 'DataCloneError';
+
+            // 8. Source already errored with uncloneable Symbol propagates DataCloneError with no unhandledrejection.
+            var erroredSrc = new ReadableStream({ start(c) { c.error(Symbol('boom')); } });
+            var erroredClone = structuredClone(erroredSrc, { transfer: [erroredSrc] });
+            var preErroredOk = (await erroredClone.getReader().read().then(() => '', e => e.name)) === 'DataCloneError';
+
+            // 9. Transferred stream omitted from `data` still locks source, hides port, and closes unclaimed end.
+            var omitRs1 = new ReadableStream();
+            structuredClone({}, { transfer: [omitRs1] });
+            var omitRs2 = new ReadableStream();
+            var omitEvt = new Promise(r => window.addEventListener('message', e => r(e), { once: true }));
+            window.postMessage({}, '*', [omitRs2]);
+            var omitOk = omitRs1.locked && omitRs2.locked && (await omitEvt).ports.length === 0;
+
+            // 10. Canceling a freshly transferred ReadableStream invokes `pull()` only once before `cancel()`.
+            var singlePullEvents = [];
+            var singleCancelDone;
+            var singleCancelPromise = new Promise(r => { singleCancelDone = r; });
+            var singleRs = new ReadableStream({
+                pull() { singlePullEvents.push('pull'); },
+                cancel(r) { singlePullEvents.push('cancel:' + r); singleCancelDone(); }
+            });
+            var singleMsg = new Promise(r => window.addEventListener('message', e => r(e.data), { once: true }));
+            window.postMessage(singleRs, '*', [singleRs]);
+            var singleTransferred = await singleMsg;
+            await singleTransferred.cancel('msg');
+            await singleCancelPromise;
+            var singlePullOk = singlePullEvents.join(',') === 'pull,cancel:msg';
+
+            await nextTurn();
+            testRunner.reportHarnessResults([
+                missingOk, dupOk, lockedOk, nonTransferOk, storageOk,
+                badWriteOk, badCancelOk, badAbortOk, preErroredOk, omitOk,
+                singlePullOk, unhandled.length === 0
+            ].join(','));
+        })();
+        "#,
+    );
+    assert_eq!(
+        engine.take_harness_results().expect("reported"),
+        "true,true,true,true,true,true,true,true,true,true,true,true"
+    );
+    assert_eq!(
+        engine.active_stream_ports(),
+        0,
+        "all error and omitted-transfer stream ports should be cleaned up"
+    );
+
+    // 11. Cross-realm aborted pipeThrough followed by omitted WritableStream transfer does not crash
+    //     (equivalent to `streams/piping/crashtests/cross-piping.html` without `window.open()`), and
+    //     open transferred streams owned by a child iframe are dropped when the iframe is removed.
+    exec_and_drain(
+        &mut engine,
+        r#"
+        var f = document.createElement('iframe');
+        document.appendChild(document.createElement('html'))
+            .appendChild(document.createElement('body'))
+            .appendChild(f);
+        var cw = f.contentWindow;
+        var src = new ReadableStream();
+        var crossW = new cw.WritableStream();
+        src.pipeThrough({ readable: src, writable: crossW }, { signal: AbortSignal.abort() });
+        window._crossW = crossW;
+        "#,
+    );
+    exec_and_drain(
+        &mut engine,
+        r#"
+        structuredClone(undefined, { transfer: [window._crossW] });
+        delete window._crossW;
+        "#,
+    );
+    assert_eq!(engine.active_stream_ports(), 0);
+    exec_and_drain(
+        &mut engine,
+        r#"
+        var cw = document.querySelector('iframe').contentWindow;
+        var live = new cw.ReadableStream();
+        cw._kept = cw.structuredClone(live, { transfer: [live] });
+        "#,
+    );
+    assert_eq!(engine.active_stream_ports(), 2);
+    exec_and_drain(&mut engine, "document.querySelector('iframe').remove();");
+    assert_eq!(
+        engine.active_stream_ports(),
+        0,
+        "removing an iframe with live transferred streams should drain its stream port entries"
+    );
+}

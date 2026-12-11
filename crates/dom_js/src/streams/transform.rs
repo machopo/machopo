@@ -644,6 +644,25 @@ pub(super) fn transform_stream_writable<'s>(
     get_opt_field(scope, stream, TS_WRITABLE)
 }
 
+/// Wraps already-constructed `readable` and `writable` endpoints inside a
+/// branded `TransformStream` in the current realm (WHATWG Streams §6.5
+/// transfer-receiving steps, bypassing the global `TransformStream` constructor).
+pub(super) fn create_transform_stream_from_ends<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    readable: v8::Local<'_, v8::Object>,
+    writable: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let stream = new_branded_instance(
+        scope,
+        InterfaceId::TransformStream,
+        Brand::TransformStream,
+        TS_FIELDS,
+    )?;
+    set_field(stream, TS_WRITABLE, writable.into());
+    set_field(stream, TS_READABLE, readable.into());
+    Some(stream)
+}
+
 /// Enqueues `chunk` directly through a `TransformStreamDefaultController`'s
 /// internal enqueue algorithm (bypassing JS prototype properties).
 pub(super) fn transform_controller_enqueue(

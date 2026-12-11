@@ -72,6 +72,9 @@ const WALGO_JS_METHOD: i32 = 1;
 const WALGO_TRANSFORM_WRITE: i32 = 2;
 const WALGO_TRANSFORM_CLOSE: i32 = 3;
 const WALGO_TRANSFORM_ABORT: i32 = 4;
+const WALGO_TRANSFER_WRITE: i32 = 5;
+const WALGO_TRANSFER_CLOSE: i32 = 6;
+const WALGO_TRANSFER_ABORT: i32 = 7;
 
 // ============================================================================
 // Interface templates and prototype population
@@ -212,6 +215,52 @@ pub(crate) fn ws_stored_error_if_errored<'s>(
         .then(|| get_field(scope, stream, WS_STORED_ERROR))
 }
 
+/// Allocates an uninitialized branded `WritableStream` wrapper in the current
+/// realm without executing JavaScript (safe inside V8 `ValueDeserializer`
+/// host-object callbacks once interfaces are prewarmed).
+pub(super) fn alloc_writable_stream<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    new_branded_instance(
+        scope,
+        InterfaceId::WritableStream,
+        Brand::WritableStream,
+        WS_FIELDS,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared initializer parameterized by tagged sink algorithm ids"
+)]
+fn init_tagged_writable_stream(
+    scope: &mut v8::PinScope<'_, '_>,
+    stream: v8::Local<'_, v8::Object>,
+    write_kind: i32,
+    close_kind: i32,
+    abort_kind: i32,
+    state: v8::Local<'_, v8::Object>,
+    start_promise: v8::Local<'_, v8::Promise>,
+    hwm: f64,
+    size_algo: Option<v8::Local<'_, v8::Function>>,
+) -> Option<()> {
+    initialize_writable_stream(scope, stream)?;
+    let controller = new_branded_instance(
+        scope,
+        InterfaceId::WritableStreamDefaultController,
+        Brand::WritableStreamDefaultController,
+        WCTRL_FIELDS,
+    )?;
+    let write_algo = make_tagged_algo(scope, write_kind, state)?;
+    let close_algo = make_tagged_algo(scope, close_kind, state)?;
+    let abort_algo = make_tagged_algo(scope, abort_kind, state)?;
+    init_default_controller_fields(
+        scope, controller, stream, write_algo, close_algo, abort_algo, hwm, size_algo,
+    )?;
+    attach_controller_start(scope, controller, start_promise);
+    Some(())
+}
+
 /// WHATWG Streams `CreateWritableStream` wired to a `TransformStream`'s shared
 /// `startPromise` and sink write/close/abort callbacks.
 pub(crate) fn create_transform_writable_stream<'s>(
@@ -221,27 +270,40 @@ pub(crate) fn create_transform_writable_stream<'s>(
     hwm: f64,
     size_algo: Option<v8::Local<'_, v8::Function>>,
 ) -> Option<v8::Local<'s, v8::Object>> {
-    let stream = new_branded_instance(
+    let stream = alloc_writable_stream(scope)?;
+    init_tagged_writable_stream(
         scope,
-        InterfaceId::WritableStream,
-        Brand::WritableStream,
-        WS_FIELDS,
+        stream,
+        WALGO_TRANSFORM_WRITE,
+        WALGO_TRANSFORM_CLOSE,
+        WALGO_TRANSFORM_ABORT,
+        transform,
+        start_promise,
+        hwm,
+        size_algo,
     )?;
-    initialize_writable_stream(scope, stream)?;
-    let controller = new_branded_instance(
-        scope,
-        InterfaceId::WritableStreamDefaultController,
-        Brand::WritableStreamDefaultController,
-        WCTRL_FIELDS,
-    )?;
-    let write_algo = make_tagged_algo(scope, WALGO_TRANSFORM_WRITE, transform)?;
-    let close_algo = make_tagged_algo(scope, WALGO_TRANSFORM_CLOSE, transform)?;
-    let abort_algo = make_tagged_algo(scope, WALGO_TRANSFORM_ABORT, transform)?;
-    init_default_controller_fields(
-        scope, controller, stream, write_algo, close_algo, abort_algo, hwm, size_algo,
-    )?;
-    attach_controller_start(scope, controller, start_promise);
     Some(stream)
+}
+
+/// Initializes a pre-allocated `WritableStream` as the `highWaterMark = 1`
+/// endpoint of a transferred stream (WHATWG Streams §3.6.4).
+pub(super) fn init_transfer_writable_stream(
+    scope: &mut v8::PinScope<'_, '_>,
+    stream: v8::Local<'_, v8::Object>,
+    state: v8::Local<'_, v8::Object>,
+) -> Option<()> {
+    let start_promise = promise_resolved_undefined(scope)?;
+    init_tagged_writable_stream(
+        scope,
+        stream,
+        WALGO_TRANSFER_WRITE,
+        WALGO_TRANSFER_CLOSE,
+        WALGO_TRANSFER_ABORT,
+        state,
+        start_promise,
+        1.0,
+        None,
+    )
 }
 
 // ============================================================================
@@ -302,6 +364,10 @@ fn invoke_write_algo<'s>(
             let transform = get_opt_obj(scope, rec, WALGO_SLOT_1)?;
             super::transform::transform_writable_write(scope, transform, chunk)
         }
+        WALGO_TRANSFER_WRITE => {
+            let state = get_opt_obj(scope, rec, WALGO_SLOT_1)?;
+            super::transfer::transfer_writable_write(scope, state, chunk)
+        }
         _ => promise_resolved_undefined(scope),
     }
 }
@@ -332,6 +398,10 @@ fn invoke_close_algo<'s>(
         WALGO_TRANSFORM_CLOSE => {
             let transform = get_opt_obj(scope, rec, WALGO_SLOT_1)?;
             super::transform::transform_writable_close(scope, transform)
+        }
+        WALGO_TRANSFER_CLOSE => {
+            let state = get_opt_obj(scope, rec, WALGO_SLOT_1)?;
+            super::transfer::transfer_writable_close(scope, state)
         }
         _ => promise_resolved_undefined(scope),
     }
@@ -365,6 +435,10 @@ fn invoke_abort_algo<'s>(
         WALGO_TRANSFORM_ABORT => {
             let transform = get_opt_obj(scope, rec, WALGO_SLOT_1)?;
             super::transform::transform_writable_abort(scope, transform, reason)
+        }
+        WALGO_TRANSFER_ABORT => {
+            let state = get_opt_obj(scope, rec, WALGO_SLOT_1)?;
+            super::transfer::transfer_writable_abort(scope, state, reason)
         }
         _ => promise_resolved_undefined(scope),
     }

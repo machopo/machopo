@@ -697,9 +697,13 @@ impl WorkerEngine for V8WorkerEngine {
         let Some(global) = self.global.clone() else {
             return;
         };
-        self.state().dom.read(|cx| {
-            cx.port_messages_arrived(cx.worker_global_context(global.get(cx.gc)));
-        });
+        let dropped = self
+            .state()
+            .dom
+            .read(|cx| cx.port_messages_arrived(cx.worker_global_context(global.get(cx.gc))));
+        for callback_id in dropped {
+            self.state().caches.streams.drop_stream_port(callback_id);
+        }
     }
 
     fn terminator(&mut self) -> Box<dyn Fn() + Send> {

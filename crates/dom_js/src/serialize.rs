@@ -21,22 +21,66 @@ use std::any::Any;
 use std::cell::Cell;
 
 use dom::{EventTargetImpl, SerializedMessage};
+use elise::Persistent;
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 
 use crate::state::{self, Scope};
+use crate::streams::common::Brand;
 
-/// The tags host objects are written after: a transferred port, a
-/// `DOMException`, a `QuotaExceededError`, an inline serialized `CryptoKey`, a
-/// serialized `Blob` or `File` (indexed into the out-of-band side table), a
-/// serialized or transferred `ImageBitmap`, and a transferred
-/// `OffscreenCanvas`.
+/// The tags host objects are written after: a transferred port, a transferred
+/// `ReadableStream`, `WritableStream`, or `TransformStream`, a `DOMException`,
+/// a `QuotaExceededError`, an inline serialized `CryptoKey`, a serialized
+/// `Blob` or `File` (indexed into the out-of-band side table), a serialized or
+/// transferred `ImageBitmap`, and a transferred `OffscreenCanvas`.
 const PORT_TAG: u32 = b'M' as u32;
+const READABLE_STREAM_TAG: u32 = b'r' as u32;
+const WRITABLE_STREAM_TAG: u32 = b'w' as u32;
+const TRANSFORM_STREAM_TAG: u32 = b't' as u32;
 const DOM_EXCEPTION_TAG: u32 = b'x' as u32;
 const QUOTA_EXCEEDED_ERROR_TAG: u32 = b'q' as u32;
 const CRYPTO_KEY_TAG: u32 = b'K' as u32;
 const BLOB_INDEX_TAG: u32 = b'b' as u32;
 const IMAGE_BITMAP_TAG: u32 = b'B' as u32;
 const OFFSCREEN_CANVAS_TAG: u32 = b'O' as u32;
+
+/// Leading wire discriminant byte framing internal transferable-stream control
+/// frames (`PackAndPostMessage`, WHATWG Streams §3.6.1). Keeping framing out of
+/// JS objects leaves control traffic immune to `Object.prototype` tampering.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum StreamControlKind {
+    Pull = 1,
+    Chunk = 2,
+    Close = 3,
+    Error = 4,
+}
+
+impl StreamControlKind {
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::Pull),
+            2 => Some(Self::Chunk),
+            3 => Some(Self::Close),
+            4 => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+/// Decoded internal transferable-stream control frame.
+pub(crate) enum StreamControl<'s> {
+    Pull,
+    Chunk(v8::Local<'s, v8::Value>),
+    Close,
+    Error(v8::Local<'s, v8::Value>),
+}
+
+#[derive(Clone, Copy)]
+enum StreamTransferKind {
+    Readable,
+    Writable,
+    Transform,
+}
 
 /// Writes `object` if it is a `DOMException` of either kind, and says
 /// whether it was.
@@ -538,6 +582,7 @@ struct ForMessage<'a> {
     ports: Vec<v8::Global<v8::Object>>,
     transferred_bitmaps: Vec<v8::Global<v8::Object>>,
     offscreen_canvases: Vec<v8::Global<v8::Object>>,
+    streams: Vec<(StreamTransferKind, v8::Global<v8::Object>, u32, u32)>,
     cloned_bitmaps: Option<&'a Cell<Vec<dom::ImageBitmapData>>>,
     cloned_blobs: Option<&'a Cell<Vec<dom::BlobData>>>,
     shared: Option<&'a Cell<Vec<v8::SharedRef<v8::BackingStore>>>>,
@@ -562,10 +607,14 @@ impl v8::ValueSerializerImpl for ForMessage<'_> {
 
     fn is_host_object<'s>(
         &self,
-        _scope: &mut v8::PinScope<'s, '_>,
+        scope: &mut v8::PinScope<'s, '_>,
         object: v8::Local<'s, v8::Object>,
     ) -> Option<bool> {
-        Some(object.is_api_wrapper())
+        Some(
+            object.is_api_wrapper()
+                || (object.internal_field_count() > 0
+                    && crate::streams::common::stream_brand(scope, object.into()).is_some()),
+        )
     }
 
     fn write_host_object<'s>(
@@ -605,6 +654,28 @@ impl v8::ValueSerializerImpl for ForMessage<'_> {
         {
             value_serializer.write_uint32(OFFSCREEN_CANVAS_TAG);
             value_serializer.write_uint32(u32::try_from(place).unwrap_or(u32::MAX));
+            return Some(true);
+        }
+        if let Some((kind, _, first, second)) = self
+            .streams
+            .iter()
+            .find(|(_, stream, _, _)| v8::Local::new(scope, stream).strict_equals(object.into()))
+        {
+            match kind {
+                StreamTransferKind::Readable => {
+                    value_serializer.write_uint32(READABLE_STREAM_TAG);
+                    value_serializer.write_uint32(*first);
+                }
+                StreamTransferKind::Writable => {
+                    value_serializer.write_uint32(WRITABLE_STREAM_TAG);
+                    value_serializer.write_uint32(*first);
+                }
+                StreamTransferKind::Transform => {
+                    value_serializer.write_uint32(TRANSFORM_STREAM_TAG);
+                    value_serializer.write_uint32(*first);
+                    value_serializer.write_uint32(*second);
+                }
+            }
             return Some(true);
         }
         if bindings::is_wrapper::<dom::ImageBitmap>(scope, object.into()) {
@@ -694,14 +765,28 @@ impl v8::ValueSerializerImpl for ForMessage<'_> {
             throw_data_clone_error(scope, "Too many Blobs to clone.");
             return None;
         }
-        let name = object.get_constructor_name().to_rust_string_lossy(scope);
-        let message = if name == "MessagePort" {
-            // Blink's message.
-            "A MessagePort could not be cloned because it was not transferred.".to_owned()
-        } else if name == "OffscreenCanvas" {
-            "An OffscreenCanvas could not be cloned because it was not transferred.".to_owned()
-        } else {
-            format!("{name} object could not be cloned.")
+        let message = match crate::streams::common::stream_brand(scope, object.into()) {
+            Some(Brand::ReadableStream) => {
+                "A ReadableStream could not be cloned because it was not transferred.".to_owned()
+            }
+            Some(Brand::WritableStream) => {
+                "A WritableStream could not be cloned because it was not transferred.".to_owned()
+            }
+            Some(Brand::TransformStream) => {
+                "A TransformStream could not be cloned because it was not transferred.".to_owned()
+            }
+            _ => {
+                let name = object.get_constructor_name().to_rust_string_lossy(scope);
+                if name == "MessagePort" {
+                    // Blink's message.
+                    "A MessagePort could not be cloned because it was not transferred.".to_owned()
+                } else if name == "OffscreenCanvas" {
+                    "An OffscreenCanvas could not be cloned because it was not transferred."
+                        .to_owned()
+                } else {
+                    format!("{name} object could not be cloned.")
+                }
+            }
         };
         throw_data_clone_error(scope, &message);
         None
@@ -776,13 +861,53 @@ impl v8::ValueSerializerImpl for ForMessage<'_> {
 /// serialized/transferred `ImageBitmap`, a transferred `OffscreenCanvas`, or a
 /// `DOMException`; a `SharedArrayBuffer` or `WebAssembly.Module`, by its id,
 /// from `shared` or `wasm_modules`.
-struct FromMessage {
+enum PendingReceiveStream {
+    Readable(v8::Global<v8::Object>, Persistent<EventTargetImpl>),
+    Writable(v8::Global<v8::Object>, Persistent<EventTargetImpl>),
+}
+
+impl PendingReceiveStream {
+    fn into_port(self) -> Persistent<EventTargetImpl> {
+        match self {
+            Self::Readable(_, port) | Self::Writable(_, port) => port,
+        }
+    }
+}
+
+struct FromMessage<'a> {
     ports: Vec<v8::Global<v8::Object>>,
+    hidden_ports: &'a Cell<Vec<Option<Persistent<EventTargetImpl>>>>,
+    pending_streams: &'a Cell<Vec<PendingReceiveStream>>,
     shared: Vec<v8::SharedRef<v8::BackingStore>>,
     wasm_modules: Vec<v8::CompiledWasmModule>,
     bitmaps: Cell<Vec<Option<dom::ImageBitmapData>>>,
     offscreen_canvases: Cell<Vec<Option<dom::TransferredOffscreenCanvas>>>,
     blobs: Vec<dom::BlobData>,
+}
+
+impl FromMessage<'_> {
+    fn push_pending_stream(&self, entry: PendingReceiveStream) {
+        let mut list = self.pending_streams.take();
+        list.push(entry);
+        self.pending_streams.set(list);
+    }
+}
+
+fn close_hidden_ports(
+    scope: &mut v8::PinScope<'_, '_>,
+    ports: impl IntoIterator<Item = Persistent<EventTargetImpl>>,
+) {
+    let mut iter = ports.into_iter().peekable();
+    if iter.peek().is_none() {
+        return;
+    }
+    if let Some(st) = bindings::isolate_state_mut::<state::State>(scope) {
+        st.dom.mutate(|cx| {
+            for port in iter {
+                cx.close_message_port(port.get(cx.gc));
+            }
+        });
+    }
 }
 
 fn take_slot<T>(cell: &Cell<Vec<Option<T>>>, place: u32) -> Option<T> {
@@ -793,7 +918,7 @@ fn take_slot<T>(cell: &Cell<Vec<Option<T>>>, place: u32) -> Option<T> {
     taken
 }
 
-impl v8::ValueDeserializerImpl for FromMessage {
+impl v8::ValueDeserializerImpl for FromMessage<'_> {
     fn get_shared_array_buffer_from_id<'s>(
         &self,
         scope: &mut v8::PinScope<'s, '_>,
@@ -833,6 +958,56 @@ impl v8::ValueDeserializerImpl for FromMessage {
         if tag == PORT_TAG {
             let port = self.ports.get(usize::try_from(place).ok()?)?;
             return Some(v8::Local::new(scope, port));
+        }
+        if tag == READABLE_STREAM_TAG {
+            let port = take_slot(self.hidden_ports, place)?;
+            let Some(stream) = crate::streams::alloc_deserialized_readable(scope) else {
+                close_hidden_ports(scope, [port]);
+                return None;
+            };
+            self.push_pending_stream(PendingReceiveStream::Readable(
+                v8::Global::new(scope, stream),
+                port,
+            ));
+            return Some(stream);
+        }
+        if tag == WRITABLE_STREAM_TAG {
+            let port = take_slot(self.hidden_ports, place)?;
+            let Some(stream) = crate::streams::alloc_deserialized_writable(scope) else {
+                close_hidden_ports(scope, [port]);
+                return None;
+            };
+            self.push_pending_stream(PendingReceiveStream::Writable(
+                v8::Global::new(scope, stream),
+                port,
+            ));
+            return Some(stream);
+        }
+        if tag == TRANSFORM_STREAM_TAG {
+            let mut writable_place = 0;
+            if !value_deserializer.read_uint32(&mut writable_place) {
+                return None;
+            }
+            let readable_port = take_slot(self.hidden_ports, place)?;
+            let Some(writable_port) = take_slot(self.hidden_ports, writable_place) else {
+                close_hidden_ports(scope, [readable_port]);
+                return None;
+            };
+            let Some((readable, writable, stream)) =
+                crate::streams::alloc_deserialized_transform(scope)
+            else {
+                close_hidden_ports(scope, [readable_port, writable_port]);
+                return None;
+            };
+            self.push_pending_stream(PendingReceiveStream::Readable(
+                v8::Global::new(scope, readable),
+                readable_port,
+            ));
+            self.push_pending_stream(PendingReceiveStream::Writable(
+                v8::Global::new(scope, writable),
+                writable_port,
+            ));
+            return Some(stream);
         }
         if tag == BLOB_INDEX_TAG {
             let data = self.blobs.get(usize::try_from(place).ok()?)?.clone();
@@ -990,6 +1165,15 @@ pub(crate) fn serialize_message<'s>(
     let mut buffers: Vec<(usize, v8::Local<'s, v8::ArrayBuffer>)> = Vec::new();
     let mut bitmaps: Vec<(usize, v8::Local<'s, v8::Object>)> = Vec::new();
     let mut offscreens: Vec<(usize, v8::Local<'s, v8::Object>)> = Vec::new();
+    let mut streams: Vec<(
+        usize,
+        StreamTransferKind,
+        v8::Local<'s, v8::Object>,
+        u32,
+        u32,
+    )> = Vec::new();
+    let mut seen_stream_ends: Vec<v8::Local<'s, v8::Object>> = Vec::new();
+    let mut next_hidden_port: u32 = 0;
     for (index, item) in items.into_iter().enumerate() {
         if let Ok(buffer) = v8::Local::<v8::ArrayBuffer>::try_from(item) {
             if buffers.iter().any(|(_, other)| other.strict_equals(item)) {
@@ -1003,6 +1187,86 @@ pub(crate) fn serialize_message<'s>(
             }
             buffers.push((index, buffer));
             continue;
+        }
+        if let Some(brand) = crate::streams::common::stream_brand(scope.scope(), item)
+            && let Ok(object) = v8::Local::<v8::Object>::try_from(item)
+        {
+            match brand {
+                Brand::ReadableStream | Brand::WritableStream => {
+                    let kind_name = if brand == Brand::ReadableStream {
+                        "ReadableStream"
+                    } else {
+                        "WritableStream"
+                    };
+                    if seen_stream_ends
+                        .iter()
+                        .any(|other| other.strict_equals(item))
+                    {
+                        throw_data_clone_error(
+                            scope.scope(),
+                            &format!(
+                                "{kind_name} at index {index} is a duplicate of an earlier stream."
+                            ),
+                        );
+                        return None;
+                    }
+                    let Some(next) = next_hidden_port.checked_add(1) else {
+                        throw_data_clone_error(scope.scope(), "Too many streams to transfer.");
+                        return None;
+                    };
+                    let kind = if brand == Brand::ReadableStream {
+                        StreamTransferKind::Readable
+                    } else {
+                        StreamTransferKind::Writable
+                    };
+                    streams.push((index, kind, object, next_hidden_port, 0));
+                    next_hidden_port = next;
+                    seen_stream_ends.push(object);
+                    continue;
+                }
+                Brand::TransformStream => {
+                    let Some((readable, writable)) =
+                        crate::streams::transform_ends(scope.scope(), object)
+                    else {
+                        throw_data_clone_error(
+                            scope.scope(),
+                            &format!("TransformStream at index {index} could not be transferred."),
+                        );
+                        return None;
+                    };
+                    if seen_stream_ends.iter().any(|other| {
+                        other.strict_equals(readable.into()) || other.strict_equals(writable.into())
+                    }) {
+                        throw_data_clone_error(
+                            scope.scope(),
+                            &format!(
+                                "TransformStream at index {index} is a duplicate of an earlier stream."
+                            ),
+                        );
+                        return None;
+                    }
+                    let Some(second) = next_hidden_port.checked_add(1) else {
+                        throw_data_clone_error(scope.scope(), "Too many streams to transfer.");
+                        return None;
+                    };
+                    let Some(next) = second.checked_add(1) else {
+                        throw_data_clone_error(scope.scope(), "Too many streams to transfer.");
+                        return None;
+                    };
+                    streams.push((
+                        index,
+                        StreamTransferKind::Transform,
+                        object,
+                        next_hidden_port,
+                        second,
+                    ));
+                    next_hidden_port = next;
+                    seen_stream_ends.push(readable);
+                    seen_stream_ends.push(writable);
+                    continue;
+                }
+                _ => {}
+            }
         }
         if bindings::is_wrapper::<dom::ImageBitmap>(scope.scope(), item)
             && let Ok(object) = v8::Local::<v8::Object>::try_from(item)
@@ -1076,12 +1340,19 @@ pub(crate) fn serialize_message<'s>(
             .iter()
             .map(|(_, canvas)| v8::Global::new(scope, *canvas))
             .collect();
+        let stream_wrappers = streams
+            .iter()
+            .map(|(_, kind, stream, first, second)| {
+                (*kind, v8::Global::new(scope, *stream), *first, *second)
+            })
+            .collect();
         let serializer = v8::ValueSerializer::new(
             scope,
             Box::new(ForMessage {
                 ports: port_wrappers,
                 transferred_bitmaps: bitmap_wrappers,
                 offscreen_canvases: canvas_wrappers,
+                streams: stream_wrappers,
                 cloned_bitmaps: Some(&cloned_bitmaps),
                 cloned_blobs: Some(&cloned_blobs),
                 shared: Some(&shared),
@@ -1180,6 +1451,31 @@ pub(crate) fn serialize_message<'s>(
             ));
         }
     }
+    for (index, kind, stream, _, _) in &streams {
+        let locked_kind = match kind {
+            StreamTransferKind::Readable => {
+                crate::streams::is_readable_locked(scope.scope(), *stream)
+                    .then_some("ReadableStream")
+            }
+            StreamTransferKind::Writable => {
+                crate::streams::is_writable_locked(scope.scope(), *stream)
+                    .then_some("WritableStream")
+            }
+            StreamTransferKind::Transform => crate::streams::transform_ends(scope.scope(), *stream)
+                .is_none_or(|(readable, writable)| {
+                    crate::streams::is_readable_locked(scope.scope(), readable)
+                        || crate::streams::is_writable_locked(scope.scope(), writable)
+                })
+                .then_some("TransformStream"),
+        };
+        if let Some(kind_name) = locked_kind {
+            problems.push((
+                *index,
+                "DataCloneError",
+                format!("{kind_name} at index {index} is locked and cannot be transferred."),
+            ));
+        }
+    }
     problems.sort_by_key(|(index, _, _)| *index);
     if let Some((_, exception, message)) = problems.first() {
         throw_dom_exception(scope.scope(), exception, message);
@@ -1244,16 +1540,177 @@ pub(crate) fn serialize_message<'s>(
             blobs,
         }) as Box<dyn Any + Send>
     });
+    let mut stream_ends = Vec::with_capacity(usize::try_from(next_hidden_port).unwrap_or(0));
+    for (index, kind, stream, _, _) in &streams {
+        let v8_scope = scope.scope();
+        match kind {
+            StreamTransferKind::Readable => {
+                let Some(remote_end) = crate::streams::transfer_readable(v8_scope, *stream) else {
+                    throw_data_clone_error(
+                        v8_scope,
+                        &format!("ReadableStream at index {index} could not be transferred."),
+                    );
+                    return None;
+                };
+                stream_ends.push(remote_end);
+            }
+            StreamTransferKind::Writable => {
+                let Some(remote_end) = crate::streams::transfer_writable(v8_scope, *stream) else {
+                    throw_data_clone_error(
+                        v8_scope,
+                        &format!("WritableStream at index {index} could not be transferred."),
+                    );
+                    return None;
+                };
+                stream_ends.push(remote_end);
+            }
+            StreamTransferKind::Transform => {
+                let Some((readable_end, writable_end)) =
+                    crate::streams::transfer_transform(v8_scope, *stream)
+                else {
+                    throw_data_clone_error(
+                        v8_scope,
+                        &format!("TransformStream at index {index} could not be transferred."),
+                    );
+                    return None;
+                };
+                stream_ends.push(readable_end);
+                stream_ends.push(writable_end);
+            }
+        }
+    }
+    let internal_port_count = stream_ends.len();
     Some((
         SerializedMessage {
             bytes,
             transferred,
-            ports: Vec::new(),
-            internal_port_count: 0,
+            ports: stream_ends,
+            internal_port_count,
             agent_cluster,
         },
         ports.into_iter().map(|(_, port)| port).collect(),
     ))
+}
+
+/// Serializes an internal transferable-stream control frame with an empty
+/// transfer list prefixed by `kind as u8` (WHATWG Streams §3.6.1).
+pub(crate) fn serialize_stream_control<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    kind: StreamControlKind,
+    value: Option<v8::Local<'_, v8::Value>>,
+) -> Result<SerializedMessage, v8::Local<'s, v8::Value>> {
+    let Some(value) = value else {
+        return Ok(SerializedMessage {
+            bytes: vec![kind as u8],
+            transferred: None,
+            ports: Vec::new(),
+            internal_port_count: 0,
+            agent_cluster: None,
+        });
+    };
+    let cloned_bitmaps = Cell::new(Vec::new());
+    let cloned_blobs = Cell::new(Vec::new());
+    let shared = Cell::new(Vec::new());
+    let wasm_modules = Cell::new(Vec::new());
+    let context = scope.get_current_context();
+    let encoded = {
+        v8::tc_scope!(let tc, scope);
+        let value = v8::Local::new(tc, value);
+        let serializer = v8::ValueSerializer::new(
+            tc,
+            Box::new(ForMessage {
+                ports: Vec::new(),
+                transferred_bitmaps: Vec::new(),
+                offscreen_canvases: Vec::new(),
+                streams: Vec::new(),
+                cloned_bitmaps: Some(&cloned_bitmaps),
+                cloned_blobs: Some(&cloned_blobs),
+                shared: Some(&shared),
+                wasm_modules: Some(&wasm_modules),
+            }),
+        );
+        serializer.write_header();
+        match serializer.write_value(context, value) {
+            Some(true) => Ok(serializer.release()),
+            _ => Err(tc.exception().unwrap_or_else(|| v8::undefined(tc).into())),
+        }
+    };
+    let encoded = encoded?;
+    let mut bytes = Vec::with_capacity(encoded.len().saturating_add(1));
+    bytes.push(kind as u8);
+    bytes.extend_from_slice(&encoded);
+    let bitmaps = cloned_bitmaps.into_inner();
+    let blobs = cloned_blobs.into_inner();
+    let shared = shared.into_inner();
+    let wasm_modules = wasm_modules.into_inner();
+    let agent_cluster = (!shared.is_empty() || !wasm_modules.is_empty())
+        .then(|| Box::new(agent_cluster_of(scope, context)));
+    let has_transferred =
+        !shared.is_empty() || !wasm_modules.is_empty() || !bitmaps.is_empty() || !blobs.is_empty();
+    let transferred = has_transferred.then(|| {
+        Box::new(Transferred {
+            buffers: Vec::new(),
+            shared,
+            wasm_modules,
+            bitmaps,
+            offscreen_canvases: Vec::new(),
+            blobs,
+        }) as Box<dyn Any + Send>
+    });
+    Ok(SerializedMessage {
+        bytes,
+        transferred,
+        ports: Vec::new(),
+        internal_port_count: 0,
+        agent_cluster,
+    })
+}
+
+/// Decodes an internal transferable-stream control frame produced by
+/// [`serialize_stream_control`]. Returns `None` on framing corruption,
+/// agent-cluster mismatch, or V8 deserialization failure (surfaced as
+/// `messageerror`).
+pub(crate) fn deserialize_stream_control<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    payload: SerializedMessage,
+) -> Option<StreamControl<'s>> {
+    let (&kind_byte, rest) = payload.bytes.split_first()?;
+    let kind = StreamControlKind::from_byte(kind_byte)?;
+    match kind {
+        StreamControlKind::Pull | StreamControlKind::Close => {
+            if !rest.is_empty() || payload.transferred.is_some() || payload.agent_cluster.is_some()
+            {
+                return None;
+            }
+            Some(match kind {
+                StreamControlKind::Pull => StreamControl::Pull,
+                StreamControlKind::Close => StreamControl::Close,
+                StreamControlKind::Chunk | StreamControlKind::Error => return None,
+            })
+        }
+        StreamControlKind::Chunk => {
+            let value = deserialize_message_bytes(
+                scope,
+                rest,
+                payload.transferred,
+                payload.agent_cluster,
+                Vec::new(),
+                Vec::new(),
+            )?;
+            Some(StreamControl::Chunk(value))
+        }
+        StreamControlKind::Error => {
+            let reason = deserialize_message_bytes(
+                scope,
+                rest,
+                payload.transferred,
+                payload.agent_cluster,
+                Vec::new(),
+                Vec::new(),
+            )?;
+            Some(StreamControl::Error(reason))
+        }
+    }
 }
 
 /// `value` serialized for storage (HTML's `StructuredSerializeForStorage`,
@@ -1272,6 +1729,7 @@ pub(crate) fn serialize_for_storage<'s>(
             ports: Vec::new(),
             transferred_bitmaps: Vec::new(),
             offscreen_canvases: Vec::new(),
+            streams: Vec::new(),
             cloned_bitmaps: None,
             cloned_blobs: Some(&cloned_blobs),
             shared: None,
@@ -1316,6 +1774,7 @@ pub(crate) fn deserialize_stored<'s>(
             agent_cluster: None,
         },
         Vec::new(),
+        Vec::new(),
     )
 }
 
@@ -1358,15 +1817,34 @@ pub(crate) fn deserialize_message<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     payload: SerializedMessage,
     ports: Vec<v8::Global<v8::Object>>,
+    hidden_ports: Vec<Persistent<EventTargetImpl>>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    deserialize_message_bytes(
+        scope,
+        &payload.bytes,
+        payload.transferred,
+        payload.agent_cluster,
+        ports,
+        hidden_ports,
+    )
+}
+
+fn deserialize_message_bytes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+    transferred: Option<Box<dyn Any + Send>>,
+    agent_cluster: Option<Box<dom::AgentCluster>>,
+    ports: Vec<v8::Global<v8::Object>>,
+    hidden_ports: Vec<Persistent<EventTargetImpl>>,
 ) -> Option<v8::Local<'s, v8::Value>> {
     let context = scope.get_current_context();
-    if let Some(cluster) = &payload.agent_cluster
+    if let Some(cluster) = &agent_cluster
         && agent_cluster_of(scope, context) != **cluster
     {
+        close_hidden_ports(scope, hidden_ports);
         return None;
     }
-    let (stores, shared, wasm_modules, bitmaps, offscreen_canvases, blobs) = payload
-        .transferred
+    let (stores, shared, wasm_modules, bitmaps, offscreen_canvases, blobs) = transferred
         .and_then(|transferred| transferred.downcast::<Transferred>().ok())
         .map_or_else(
             || {
@@ -1398,27 +1876,44 @@ pub(crate) fn deserialize_message<'s>(
         let Some(max) = pending.max_byte_length else {
             continue;
         };
-        let len = u64::try_from(pending.bytes.len()).ok()?;
+        let Some(len) = u64::try_from(pending.bytes.len()).ok() else {
+            close_hidden_ports(scope, hidden_ports);
+            return None;
+        };
         if max < len || usize::try_from(max).is_err() {
+            close_hidden_ports(scope, hidden_ports);
             return None;
         }
-        pending_max_total = pending_max_total
+        let Some(sum) = pending_max_total
             .checked_add(max)
-            .filter(|&sum| sum <= dom_api::MAX_RESIZABLE_ARRAY_BUFFER_BYTES)?;
+            .filter(|&sum| sum <= dom_api::MAX_RESIZABLE_ARRAY_BUFFER_BYTES)
+        else {
+            close_hidden_ports(scope, hidden_ports);
+            return None;
+        };
+        pending_max_total = sum;
     }
+    if !hidden_ports.is_empty() {
+        crate::streams::prewarm_transfer_interfaces(scope);
+    }
+    let hidden_ports = Cell::new(hidden_ports.into_iter().map(Some).collect());
+    let pending_streams = Cell::new(Vec::new());
     v8::tc_scope!(let tc, scope);
     let deserializer = v8::ValueDeserializer::new(
         tc,
         Box::new(FromMessage {
             ports,
+            hidden_ports: &hidden_ports,
+            pending_streams: &pending_streams,
             shared,
             wasm_modules,
             bitmaps: Cell::new(bitmaps.into_iter().map(Some).collect()),
             offscreen_canvases: Cell::new(offscreen_canvases.into_iter().map(Some).collect()),
             blobs,
         }),
-        &payload.bytes,
+        bytes,
     );
+    let mut buffers_ok = true;
     for (place, entry) in stores.into_iter().enumerate() {
         let store = match entry {
             TransferredBuffer::Store(store) => store,
@@ -1430,16 +1925,59 @@ pub(crate) fn deserialize_message<'s>(
                 bytes,
                 max_byte_length: Some(max),
             }) => {
-                let max = usize::try_from(max).ok()?;
-                bindings::new_resizable_backing_store(tc, &bytes, max)?
+                let Some(max) = usize::try_from(max).ok() else {
+                    buffers_ok = false;
+                    break;
+                };
+                let Some(store) = bindings::new_resizable_backing_store(tc, &bytes, max) else {
+                    buffers_ok = false;
+                    break;
+                };
+                store
             }
         };
         let buffer = v8::ArrayBuffer::with_backing_store(tc, &store);
         deserializer.transfer_array_buffer(u32::try_from(place).unwrap_or(u32::MAX), buffer);
     }
-    let value = match deserializer.read_header(context) {
-        Some(true) => deserializer.read_value(context),
-        _ => None,
+    let mut value = if buffers_ok {
+        match deserializer.read_header(context) {
+            Some(true) => deserializer.read_value(context),
+            _ => None,
+        }
+    } else {
+        None
     };
+    drop(deserializer);
+    close_hidden_ports(tc, hidden_ports.into_inner().into_iter().flatten());
+    // Complete stream transfer-receiving steps outside `ValueDeserializer`'s
+    // `DisallowJavascriptExecutionScope` (matching HTML's
+    // `StructuredDeserializeWithTransfer`).
+    let mut pending = pending_streams.into_inner().into_iter();
+    let mut claimed_stream_ids = Vec::new();
+    if value.is_some() {
+        for entry in pending.by_ref() {
+            let id = match entry {
+                PendingReceiveStream::Readable(stream, port) => {
+                    let stream = v8::Local::new(tc, stream);
+                    crate::streams::finish_deserialize_readable(tc, stream, port)
+                }
+                PendingReceiveStream::Writable(stream, port) => {
+                    let stream = v8::Local::new(tc, stream);
+                    crate::streams::finish_deserialize_writable(tc, stream, port)
+                }
+            };
+            let Some(callback_id) = id else {
+                value = None;
+                break;
+            };
+            claimed_stream_ids.push(callback_id);
+        }
+    }
+    if value.is_none() {
+        close_hidden_ports(tc, pending.map(PendingReceiveStream::into_port));
+        for callback_id in claimed_stream_ids {
+            crate::streams::teardown_stream_port(tc, callback_id);
+        }
+    }
     value.map(|value| v8::Local::new(tc, value))
 }

@@ -77,6 +77,11 @@ impl V8Engine {
         self.state().caches.streams.active_transform_codecs()
     }
 
+    #[doc(hidden)]
+    pub fn active_stream_ports(&mut self) -> usize {
+        self.state().caches.streams.active_stream_ports()
+    }
+
     fn state(&mut self) -> &mut State {
         bindings::isolate_state_mut::<State>(self.data.isolate()).expect("the engine's DOM")
     }
@@ -2052,13 +2057,17 @@ impl ScriptEngine for V8Engine {
 
     fn port_messages_arrived(&mut self) {
         let frames = self.frames_as_made();
+        let mut dropped = Vec::new();
         self.state().dom.read(|cx| {
             for (_, _, document) in &frames {
                 if let Some(window) = cx.window_of(document.get(cx.gc)) {
-                    cx.port_messages_arrived(cx.window_context(window));
+                    dropped.extend(cx.port_messages_arrived(cx.window_context(window)));
                 }
             }
         });
+        for callback_id in dropped {
+            self.state().caches.streams.drop_stream_port(callback_id);
+        }
     }
 
     fn flush_dirty_placeholders(&mut self) {

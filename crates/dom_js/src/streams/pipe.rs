@@ -292,6 +292,26 @@ pub(crate) fn rs_pipe_through(
 // ReadableStreamPipeTo (§4.3.7)
 // ============================================================================
 
+/// Internal `ReadableStreamPipeTo` with all `prevent*` flags cleared and no
+/// abort signal (used when wiring transferred stream endpoints).
+pub(super) fn pipe_to_internal<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source: v8::Local<'_, v8::Object>,
+    dest: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    readable_stream_pipe_to(
+        scope,
+        source,
+        dest,
+        PipeOptions {
+            prevent_close: false,
+            prevent_abort: false,
+            prevent_cancel: false,
+            signal: None,
+        },
+    )
+}
+
 fn readable_stream_pipe_to<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source: v8::Local<'_, v8::Object>,
@@ -453,6 +473,19 @@ fn noop_cb(
 ) {
 }
 
+fn pipe_read_next(scope: &mut v8::PinScope<'_, '_>, state: v8::Local<'_, v8::Object>) {
+    if get_bool(scope, state, PIPE_SHUTTING_DOWN) {
+        return;
+    }
+    let Some(reader) = get_opt_obj(scope, state, PIPE_READER) else {
+        return;
+    };
+    let state = v8::Local::new(scope, state);
+    if let Some(req) = make_read_request(scope, READ_REQ_PIPE, state.into()) {
+        default_reader_read(scope, reader, req);
+    }
+}
+
 fn pipe_loop(scope: &mut v8::PinScope<'_, '_>, state: v8::Local<'_, v8::Object>) {
     if get_bool(scope, state, PIPE_SHUTTING_DOWN) {
         return;
@@ -463,6 +496,14 @@ fn pipe_loop(scope: &mut v8::PinScope<'_, '_>, state: v8::Local<'_, v8::Object>)
     let Some(ready) = writer_ready_promise(scope, writer) else {
         return;
     };
+    // Match Blink's `PipeToEngine`: when the writer already has capacity,
+    // enqueue the read request immediately instead of queuing behind the
+    // source's `start` fulfillment microtask (which would observe
+    // `pulling == true` and schedule a spurious second `pull()`).
+    if ready.state() == v8::PromiseState::Fulfilled {
+        pipe_read_next(scope, state);
+        return;
+    }
     if let (Some(on_ok), Some(noop)) = (
         make_closure(scope, state.into(), pipe_after_ready_cb),
         make_closure(scope, state.into(), noop_cb),
@@ -479,16 +520,8 @@ fn pipe_after_ready_cb(
     let Ok(state) = v8::Local::<v8::Object>::try_from(args.data()) else {
         return;
     };
-    if get_bool(scope, state, PIPE_SHUTTING_DOWN) {
-        return;
-    }
-    let Some(reader) = get_opt_obj(scope, state, PIPE_READER) else {
-        return;
-    };
     let state = v8::Local::new(scope, state);
-    if let Some(req) = make_read_request(scope, READ_REQ_PIPE, state.into()) {
-        default_reader_read(scope, reader, req);
-    }
+    pipe_read_next(scope, state);
 }
 
 pub(crate) fn pipe_on_chunk(

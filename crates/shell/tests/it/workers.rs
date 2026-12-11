@@ -2224,3 +2224,190 @@ fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
     view.shutdown();
     partition.close();
 }
+
+/// Transferable `ReadableStream`, `WritableStream`, and `TransformStream` work
+/// end-to-end across a `DedicatedWorker` (including `terminate()` leaving a
+/// pending read unsettled rather than fabricating an error), a `SharedWorker`,
+/// and a cross-site iframe (including `WebAssembly.Module` deserialization
+/// failure propagating `DataCloneError` in both directions).
+#[test]
+fn transferable_streams_across_worker_shared_worker_and_cross_site_iframe() {
+    let shared_js = r#"
+        onconnect = e => {
+            const port = e.ports[0];
+            port.onmessage = async msg => {
+                const { ts } = msg.data;
+                const w = ts.writable.getWriter();
+                const r = ts.readable.getReader();
+                w.write('shared');
+                w.close();
+                const first = (await r.read()).value;
+                const done = (await r.read()).done;
+                port.postMessage({ ok: msg.ports.length === 0 && first === 'SHARED' && done });
+            };
+        };
+    "#;
+    let cross_child = r#"<!DOCTYPE html>
+        <script>
+        const wasmBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+        addEventListener('message', async e => {
+            if (e.data.kind === 'roundtrip') {
+                const portsOk = e.ports.length === 1;
+                e.ports[0].postMessage('pong');
+                const rsR = e.data.rs.getReader();
+                const rsVal = (await rsR.read()).value;
+                const rsDone = (await rsR.read()).done;
+                const wsW = e.data.ws.getWriter();
+                await wsW.write('from-child');
+                await wsW.close();
+                const tsW = e.data.ts.writable.getWriter();
+                const tsR = e.data.ts.readable.getReader();
+                tsW.write('oopif');
+                tsW.close();
+                const tsVal = (await tsR.read()).value;
+                const tsDone = (await tsR.read()).done;
+                parent.postMessage({
+                    kind: 'roundtrip-done',
+                    ok: portsOk && rsVal === 'to-child' && rsDone && tsVal === 'OOPIF' && tsDone
+                }, '*');
+            } else if (e.data.kind === 'wasm-ws') {
+                const mod = await WebAssembly.compile(wasmBytes);
+                const w = e.data.ws.getWriter();
+                w.write(mod);
+                const errName = await w.closed.then(() => '', err => err.name);
+                parent.postMessage({ kind: 'wasm-ws-done', ok: errName === 'DataCloneError' }, '*');
+            } else if (e.data.kind === 'wasm-rs') {
+                const r = e.data.rs.getReader();
+                const errName = await r.read().then(() => '', err => err.name);
+                parent.postMessage({ kind: 'wasm-rs-done', ok: errName === 'DataCloneError' }, '*');
+            }
+        });
+        parent.postMessage({ kind: 'ready' }, '*');
+        </script>
+    "#;
+    let other_server = serve(&[("/child", Route::ok("text/html", cross_child))]);
+    let child_url = other_server.url("/child").replace("127.0.0.1", "localhost");
+    let page = format!(
+        r#"<!DOCTYPE html>
+        <script>
+        (async () => {{
+            const wasmBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+            // 1. DedicatedWorker round-trip + hidden port isolation.
+            const dwSrc = `
+                onmessage = async e => {{
+                    if (e.data.kind === 'work') {{
+                        const r = e.data.rs.getReader();
+                        const got = (await r.read()).value;
+                        const done = (await r.read()).done;
+                        const w = e.data.ws.getWriter();
+                        await w.write(got + '!');
+                        await w.close();
+                        const tw = e.data.ts.writable.getWriter();
+                        const tr = e.data.ts.readable.getReader();
+                        tw.write('dw');
+                        tw.close();
+                        const tv = (await tr.read()).value;
+                        postMessage({{ ok: e.ports.length === 0 && done && tv === 'DW' }});
+                    }}
+                }};
+            `;
+            const dw = new Worker('data:text/javascript,' + encodeURIComponent(dwSrc));
+            const dwSink = [];
+            const dwSinkDone = new Promise(resolve => {{
+                const rs = new ReadableStream({{ start(c) {{ c.enqueue('hi'); c.close(); }} }});
+                const ws = new WritableStream({{ write(v) {{ dwSink.push(v); }}, close() {{ resolve(); }} }});
+                const ts = new TransformStream({{ transform(v, c) {{ c.enqueue(v.toUpperCase()); }} }});
+                window._dwReply = new Promise(r => {{ dw.onmessage = e => r(e.data.ok); }});
+                dw.postMessage({{ kind: 'work', rs, ws, ts }}, [rs, ws, ts]);
+            }});
+            const dwOk = (await window._dwReply);
+            await dwSinkDone;
+            dw.terminate();
+
+            // 2. Worker terminate leaves pending read unsettled (no fabricated error).
+            const termSrc = `
+                const rs = new ReadableStream({{}});
+                postMessage(rs, [rs]);
+            `;
+            const tw = new Worker('data:text/javascript,' + encodeURIComponent(termSrc));
+            const termRs = await new Promise(r => {{ tw.onmessage = e => r(e.data); }});
+            let settled = false;
+            termRs.getReader().read().then(() => {{ settled = true; }}, () => {{ settled = true; }});
+            tw.terminate();
+            // Round-trip a fresh worker so queued port-close notifications drain before checking.
+            const probe = new Worker('data:text/javascript,postMessage(1)');
+            await new Promise(r => {{ probe.onmessage = r; }});
+            probe.terminate();
+            const terminateOk = !settled;
+
+            // 3. SharedWorker TransformStream transfer.
+            const sw = new SharedWorker('/shared.js', 'ts-check');
+            const swTs = new TransformStream({{ transform(v, c) {{ c.enqueue(v.toUpperCase()); }} }});
+            const swReply = new Promise(r => {{ sw.port.onmessage = e => r(e.data.ok); }});
+            sw.port.postMessage({{ ts: swTs }}, [swTs]);
+            const swOk = await swReply;
+            sw.port.close();
+
+            // 4. Cross-site iframe (127.0.0.1 -> localhost) round-trip and WebAssembly.Module messageerror.
+            const waiters = new Map();
+            const waitKind = kind => new Promise(r => waiters.set(kind, r));
+            addEventListener('message', e => {{
+                const fn = waiters.get(e.data && e.data.kind);
+                if (fn) {{ waiters.delete(e.data.kind); fn(e.data); }}
+            }});
+            const ready = waitKind('ready');
+            const iframe = document.createElement('iframe');
+            iframe.src = '{child_url}';
+            document.documentElement.appendChild(iframe);
+            await ready;
+
+            const ch = new MessageChannel();
+            const pong = new Promise(r => {{ ch.port1.onmessage = e => r(e.data); }});
+            const childSink = [];
+            const childSinkDone = new Promise(resolve => {{
+                const rs = new ReadableStream({{ start(c) {{ c.enqueue('to-child'); c.close(); }} }});
+                const ws = new WritableStream({{ write(v) {{ childSink.push(v); }}, close() {{ resolve(); }} }});
+                const ts = new TransformStream({{ transform(v, c) {{ c.enqueue(v.toUpperCase()); }} }});
+                window._rtDone = waitKind('roundtrip-done');
+                iframe.contentWindow.postMessage({{ kind: 'roundtrip', rs, ws, ts }}, '*', [rs, ch.port2, ws, ts]);
+            }});
+            const rtRes = await window._rtDone;
+            await childSinkDone;
+            const rtOk = rtRes.ok && (await pong) === 'pong' && childSink.join(',') === 'from-child';
+            ch.port1.close();
+
+            const wasmWsDone = waitKind('wasm-ws-done');
+            const wasmWs = new WritableStream();
+            iframe.contentWindow.postMessage({{ kind: 'wasm-ws', ws: wasmWs }}, '*', [wasmWs]);
+            const wasmWsOk = (await wasmWsDone).ok;
+
+            const wasmRsDone = waitKind('wasm-rs-done');
+            const mod = await WebAssembly.compile(wasmBytes);
+            const wasmRs = new ReadableStream({{ start(c) {{ c.enqueue(mod); }} }});
+            iframe.contentWindow.postMessage({{ kind: 'wasm-rs', rs: wasmRs }}, '*', [wasmRs]);
+            const wasmRsOk = (await wasmRsDone).ok;
+
+            iframe.remove();
+            testRunner.reportHarnessResults([
+                dwOk && dwSink.join(',') === 'hi!',
+                terminateOk,
+                swOk,
+                rtOk,
+                wasmWsOk,
+                wasmRsOk
+            ].join(','));
+        }})();
+        </script>"#
+    );
+    let server = serve(&[
+        ("/", Route::ok("text/html", page)),
+        ("/shared.js", js(shared_js)),
+    ]);
+    let report = headless::run_testharness(
+        &server.url("/"),
+        Duration::from_secs(30),
+        Default::default(),
+    )
+    .expect("the page reports");
+    assert_eq!(report, "true,true,true,true,true,true");
+}

@@ -131,6 +131,7 @@ pub(crate) struct StreamsCache {
     pub(super) host_sources: super::source::HostByteSources,
     pub(super) body_collectors: super::fetch_body::BodyCollectors,
     pub(super) transform_codecs: super::encoding_streams::TransformCodecs,
+    pub(super) stream_ports: super::transfer::StreamPorts,
 }
 
 impl Default for StreamsCache {
@@ -142,6 +143,7 @@ impl Default for StreamsCache {
             host_sources: super::source::HostByteSources::default(),
             body_collectors: super::fetch_body::BodyCollectors::default(),
             transform_codecs: super::encoding_streams::TransformCodecs::default(),
+            stream_ports: super::transfer::StreamPorts::default(),
         }
     }
 }
@@ -165,6 +167,14 @@ impl StreamsCache {
         self.transform_codecs.len_after_prune()
     }
 
+    pub(crate) fn drop_stream_port(&mut self, callback_id: u64) {
+        self.stream_ports.drop_entry(callback_id);
+    }
+
+    pub(crate) fn active_stream_ports(&self) -> usize {
+        self.stream_ports.len()
+    }
+
     pub(crate) fn cancel_all_remote(
         &mut self,
         blob_sink: Option<&dyn dom_api::BlobReadSink>,
@@ -173,6 +183,7 @@ impl StreamsCache {
         self.host_sources.cancel_all(blob_sink, fetch_sink);
         self.body_collectors.clear();
         self.transform_codecs.clear();
+        self.stream_ports.clear();
     }
 }
 
@@ -196,19 +207,42 @@ pub(crate) fn set_brand(
     object.set_private(scope, key, tag.into());
 }
 
+pub(crate) fn stream_brand(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> Option<Brand> {
+    let object = v8::Local::<v8::Object>::try_from(value).ok()?;
+    let key = brand_key(scope);
+    let raw = object.get_private(scope, key)?.int32_value(scope)?;
+    match raw {
+        1 => Some(Brand::ByteLengthQueuingStrategy),
+        2 => Some(Brand::CountQueuingStrategy),
+        3 => Some(Brand::ReadableStream),
+        4 => Some(Brand::ReadableStreamDefaultReader),
+        5 => Some(Brand::ReadableStreamDefaultController),
+        6 => Some(Brand::ReadableStreamAsyncIterator),
+        7 => Some(Brand::WritableStream),
+        8 => Some(Brand::WritableStreamDefaultWriter),
+        9 => Some(Brand::WritableStreamDefaultController),
+        10 => Some(Brand::TransformStream),
+        11 => Some(Brand::TransformStreamDefaultController),
+        12 => Some(Brand::ReadableByteStreamController),
+        13 => Some(Brand::ReadableStreamBYOBReader),
+        14 => Some(Brand::ReadableStreamBYOBRequest),
+        15 => Some(Brand::TextDecoderStream),
+        16 => Some(Brand::TextEncoderStream),
+        17 => Some(Brand::CompressionStream),
+        18 => Some(Brand::DecompressionStream),
+        _ => None,
+    }
+}
+
 pub(crate) fn has_brand(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
     expected: Brand,
 ) -> bool {
-    let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
-        return false;
-    };
-    let key = brand_key(scope);
-    object
-        .get_private(scope, key)
-        .and_then(|v| v.int32_value(scope))
-        == Some(expected as i32)
+    stream_brand(scope, value) == Some(expected)
 }
 
 pub(crate) fn require_brand<'a>(

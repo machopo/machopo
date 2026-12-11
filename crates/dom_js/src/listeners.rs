@@ -411,7 +411,9 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         };
         let scope = &mut v8::ContextScope::new(scope, context);
         let mut scope = crate::state::scope(scope)?;
-        let wrappers: Vec<_> = ports
+        let user_port_count = ports.len().saturating_sub(payload.internal_port_count);
+        let (user_ports, hidden_ports) = ports.split_at(user_port_count);
+        let wrappers: Vec<_> = user_ports
             .iter()
             .map(|port| {
                 let have = {
@@ -424,7 +426,26 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
                 v8::Global::new(scope.scope(), wrapper)
             })
             .collect();
-        crate::serialize::deserialize_message(scope.scope(), payload, wrappers)
+        crate::serialize::deserialize_message(
+            scope.scope(),
+            payload,
+            wrappers,
+            hidden_ports.to_vec(),
+        )
+    }
+
+    fn deliver_stream_port_message(
+        &mut self,
+        _: &dom::GlobalRoot,
+        callback_id: u64,
+        payload: Option<dom::SerializedMessage>,
+    ) {
+        crate::streams::deliver_stream_port_message(self.scope.scope(), callback_id, payload);
+    }
+
+    fn drop_stream_port(&mut self, callback_id: u64) {
+        let (state, _) = self.scope.state_mut();
+        state.caches.streams.drop_stream_port(callback_id);
     }
 
     fn call_animation_frame(

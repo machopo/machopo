@@ -6862,12 +6862,15 @@ pointerevents/pointerup_after_pointerdown_target_removed.html
 pointerevents/pointerup_button_value_matches_corresponding_pointerdown.html
 
 # WHATWG Streams core (queuing strategies, default and readable byte streams,
-# WritableStream, TransformStream, pipeTo/pipeThrough, idlharness, detached-realm
-# TransformStream test, and self-contained crashtests). Excludes Transferable
-# Streams (`streams/transferable/`), tentative `type: "owning"` tests, four
-# crashtests requiring unimplemented Transferable Streams, OPFS, or Fetch
-# streaming, and `readable-byte-streams/crashtests/from-cross-realm.html` (times
-# out on `window.open()`; cross-realm BYOB reader coverage lives in `dom_js`).
+# WritableStream, TransformStream, Transferable Streams, pipeTo/pipeThrough,
+# idlharness, detached-realm TransformStream test, and self-contained
+# crashtests). Excludes `streams/transferable/service-worker.https.html` (no
+# Service Worker), tentative `type: "owning"` tests, two crashtests requiring
+# unimplemented OPFS (`cross-piping2.https.html`, `from-cross-realm.https.html`),
+# and two crashtests that time out on `window.open()` under the crashtest runner
+# (`piping/crashtests/cross-piping.html` and
+# `readable-byte-streams/crashtests/from-cross-realm.html`; equivalent
+# cross-realm coverage lives in `dom_js`).
 streams/idlharness.any.js
 streams/piping/abort.any.js
 streams/piping/close-propagation-backward.any.js
@@ -6902,6 +6905,7 @@ streams/readable-streams/bad-underlying-sources.any.js
 streams/readable-streams/cancel.any.js
 streams/readable-streams/constructor.any.js
 streams/readable-streams/count-queuing-strategy-integration.any.js
+streams/readable-streams/crashtests/exception-during-size-while-pulling.html
 streams/readable-streams/crashtests/garbage-collection.any.js
 streams/readable-streams/crashtests/strategy-worker-terminate.html
 streams/readable-streams/cross-realm-crash.window.js
@@ -6917,6 +6921,17 @@ streams/readable-streams/reentrant-strategies.any.js
 streams/readable-streams/tee-detached-context-crash.html
 streams/readable-streams/tee.any.js
 streams/readable-streams/templated.any.js
+streams/transferable/deserialize-error.window.js
+streams/transferable/gc-crash.html
+streams/transferable/readable-stream.html
+streams/transferable/reason.html
+streams/transferable/shared-worker.html
+streams/transferable/transfer-with-messageport.window.js
+streams/transferable/transform-stream-members.any.js
+streams/transferable/transform-stream.html
+streams/transferable/window.html
+streams/transferable/worker.html
+streams/transferable/writable-stream.html
 streams/transform-streams/backpressure.any.js
 streams/transform-streams/cancel.any.js
 streams/transform-streams/errors.any.js

@@ -2023,14 +2023,23 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
                 .unwrap_or_else(|| scope.get_current_context());
             let scope = &mut v8::ContextScope::new(scope, context);
             let mut realm = state::scope(scope).expect("the isolate's state");
-            let ports: Vec<_> = ports
+            let user_port_count = ports.len().saturating_sub(payload.internal_port_count);
+            let (user_ports, raw_hidden) = ports.split_at(user_port_count);
+            let ports: Vec<_> = user_ports
                 .iter()
                 .map(|(port, interface)| {
                     let wrapper = wrapper_of(&mut realm, port, *interface);
                     v8::Global::new(realm.scope(), wrapper)
                 })
                 .collect();
-            crate::serialize::deserialize_message(realm.scope(), payload, ports)
+            let hidden_ports: Vec<_> = raw_hidden
+                .iter()
+                .filter_map(|(port, _)| match port {
+                    ObjectRoot::EventTarget(target) => Some(target.clone()),
+                    _ => None,
+                })
+                .collect();
+            crate::serialize::deserialize_message(realm.scope(), payload, ports, hidden_ports)
                 .map(|value| v8::Global::new(realm.scope(), value))
         };
         match value {

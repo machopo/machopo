@@ -18,6 +18,7 @@ mod pipe;
 mod queuing;
 mod readable;
 mod source;
+mod transfer;
 mod transform;
 mod writable;
 
@@ -30,4 +31,10 @@ pub(crate) use fetch_body::{
 pub(crate) use source::{
     bind_fetch_response_stream, cancel_fetch_stream, cancel_unbound_fetch_response,
     finish_fetch_stream_pull, finish_remote_blob_pull, install_blob_methods,
+};
+pub(crate) use transfer::{
+    alloc_deserialized_readable, alloc_deserialized_transform, alloc_deserialized_writable,
+    deliver_stream_port_message, finish_deserialize_readable, finish_deserialize_writable,
+    is_readable_locked, is_writable_locked, prewarm_transfer_interfaces, teardown_stream_port,
+    transfer_readable, transfer_transform, transfer_writable, transform_ends,
 };

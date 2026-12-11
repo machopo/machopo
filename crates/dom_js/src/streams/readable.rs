@@ -67,6 +67,8 @@ const ALGO_TRANSFORM_PULL: i32 = 7;
 const ALGO_TRANSFORM_CANCEL: i32 = 8;
 pub(super) const ALGO_HOST_PULL: i32 = 9;
 pub(super) const ALGO_HOST_CANCEL: i32 = 10;
+const ALGO_TRANSFER_PULL: i32 = 11;
+const ALGO_TRANSFER_CANCEL: i32 = 12;
 
 // --- Tagged ReadRequest records ---
 const REQ_KIND: usize = 0;
@@ -303,6 +305,12 @@ fn invoke_pull_algo<'s>(
             };
             super::source::host_stream_pull(scope, state, controller)
         }
+        ALGO_TRANSFER_PULL => {
+            let Some(state) = get_opt_obj(scope, rec, ALGO_SLOT_1) else {
+                return promise_resolved_undefined(scope);
+            };
+            super::transfer::transfer_readable_pull(scope, state)
+        }
         _ => promise_resolved_undefined(scope),
     }
 }
@@ -350,6 +358,10 @@ fn invoke_cancel_algo<'s>(
         ALGO_HOST_CANCEL => {
             let state = get_opt_obj(scope, rec, ALGO_SLOT_1)?;
             super::source::host_stream_cancel(scope, state)
+        }
+        ALGO_TRANSFER_CANCEL => {
+            let state = get_opt_obj(scope, rec, ALGO_SLOT_1)?;
+            super::transfer::transfer_readable_cancel(scope, state, reason)
         }
         _ => promise_resolved_undefined(scope),
     }
@@ -1311,21 +1323,34 @@ fn attach_default_controller_start(
     }
 }
 
-/// WHATWG Streams `CreateReadableStream` wired to a `TransformStream`'s shared
-/// `startPromise`, pull algorithm, and cancel algorithm.
-pub(crate) fn create_transform_readable_stream<'s>(
+/// Allocates an uninitialized branded `ReadableStream` wrapper in the current
+/// realm without executing JavaScript (safe inside V8 `ValueDeserializer`
+/// host-object callbacks once interfaces are prewarmed).
+pub(super) fn alloc_readable_stream<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    transform: v8::Local<'s, v8::Object>,
-    start_promise: v8::Local<'_, v8::Promise>,
-    hwm: f64,
-    size_algo: Option<v8::Local<'_, v8::Function>>,
 ) -> Option<v8::Local<'s, v8::Object>> {
-    let stream = new_branded_instance(
+    new_branded_instance(
         scope,
         InterfaceId::ReadableStream,
         Brand::ReadableStream,
         RS_FIELDS,
-    )?;
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared initializer parameterized by tagged source algorithm ids"
+)]
+fn init_tagged_readable_stream<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: v8::Local<'_, v8::Object>,
+    pull_kind: i32,
+    cancel_kind: i32,
+    state: v8::Local<'s, v8::Object>,
+    start_promise: v8::Local<'_, v8::Promise>,
+    hwm: f64,
+    size_algo: Option<v8::Local<'_, v8::Function>>,
+) -> Option<()> {
     initialize_readable_stream(scope, stream);
     let controller = new_branded_instance(
         scope,
@@ -1333,8 +1358,8 @@ pub(crate) fn create_transform_readable_stream<'s>(
         Brand::ReadableStreamDefaultController,
         CTRL_FIELDS,
     )?;
-    let pull_algo = make_tagged_algo(scope, ALGO_TRANSFORM_PULL, transform)?;
-    let cancel_algo = make_tagged_algo(scope, ALGO_TRANSFORM_CANCEL, transform)?;
+    let pull_algo = make_tagged_algo(scope, pull_kind, state)?;
+    let cancel_algo = make_tagged_algo(scope, cancel_kind, state)?;
     set_field(controller, CTRL_STREAM, stream.into());
     let queue = new_fifo(scope)?;
     set_field(controller, CTRL_QUEUE, queue.into());
@@ -1353,7 +1378,50 @@ pub(crate) fn create_transform_readable_stream<'s>(
     set_field(controller, CTRL_CANCEL_ALGO, cancel_algo);
     set_field(stream, RS_CONTROLLER, controller.into());
     attach_default_controller_start(scope, controller, start_promise);
+    Some(())
+}
+
+/// WHATWG Streams `CreateReadableStream` wired to a `TransformStream`'s shared
+/// `startPromise`, pull algorithm, and cancel algorithm.
+pub(crate) fn create_transform_readable_stream<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    transform: v8::Local<'s, v8::Object>,
+    start_promise: v8::Local<'_, v8::Promise>,
+    hwm: f64,
+    size_algo: Option<v8::Local<'_, v8::Function>>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let stream = alloc_readable_stream(scope)?;
+    init_tagged_readable_stream(
+        scope,
+        stream,
+        ALGO_TRANSFORM_PULL,
+        ALGO_TRANSFORM_CANCEL,
+        transform,
+        start_promise,
+        hwm,
+        size_algo,
+    )?;
     Some(stream)
+}
+
+/// Initializes a pre-allocated `ReadableStream` as the `highWaterMark = 0`
+/// endpoint of a transferred stream (WHATWG Streams §3.6.3).
+pub(super) fn init_transfer_readable_stream<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: v8::Local<'_, v8::Object>,
+    state: v8::Local<'s, v8::Object>,
+) -> Option<()> {
+    let start_promise = promise_resolved_undefined(scope)?;
+    init_tagged_readable_stream(
+        scope,
+        stream,
+        ALGO_TRANSFER_PULL,
+        ALGO_TRANSFER_CANCEL,
+        state,
+        start_promise,
+        0.0,
+        None,
+    )
 }
 
 // ============================================================================
