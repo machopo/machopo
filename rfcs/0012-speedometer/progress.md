@@ -161,6 +161,32 @@
 
 新的在前。2026-10-13 的盤點時，Complex-DOM 和 NewsSite 在 kun 上還少算了用 `var()` 的 style 和 `::before`、`::after` 的 box，那時以前的比較表裡它們的比值偏低；「2d-2 之後的 trace」的 `ParseHTML` 被高估，以最後一次為準。
 
+### 找剩下最慢的 suite（2026-12-11，Fedora 45，接電源）
+
+使用者要求量的，為了看剩下最慢的 suite 還能壓什麼。`da557adfbf03`（`main` 的 `5e2d84eb` 加一個只動冷路徑的修正；`cargo clean` 之後重編的 `perf` profile），Linux 7.3.6、AMD Ryzen AI 9 HX 370（瀏覽器綁在 CPU 0–3、12–15），Chrome for Testing 152.0.7977.82。`bench.py speedometer`（各 10 個 iteration）：machopo 合計 706.5 ms、Chrome 672.8 ms，20 個 suite 的比值的幾何平均 1.067（2026-12-10 是 704.2 對 677.3、1.06）。
+
+差最多的 9 個 suite（ms，每個 suite 總時間的中位數；最後兩欄是同一天對這 9 個取樣、各 5 個 iteration，沒有 PGO 的 Chromium 158 自己的時間和對它的比值）：
+
+| suite | machopo | Chrome | 比值 | Chromium 158 | 對它 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| React-Stockcharts-SVG | 75.6 | 59.4 | 1.27 | 67.2 | 1.12 |
+| TodoMVC-jQuery | 88.2 | 76.4 | 1.15 | 89.2 | 0.99 |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM | 35.0 | 27.2 | 1.28 | 28.4 | 1.23 |
+| TodoMVC-WebComponents | 16.0 | 12.7 | 1.26 | 16.1 | 0.99 |
+| TodoMVC-Lit-Complex-DOM | 17.6 | 14.3 | 1.23 | 16.7 | 1.05 |
+| TodoMVC-Angular-Complex-DOM | 29.4 | 26.1 | 1.12 | 28.2 | 1.04 |
+| Charts-observable-plot | 37.6 | 35.1 | 1.07 | 43.0 | 0.87 |
+| TodoMVC-Svelte-Complex-DOM | 12.3 | 10.0 | 1.23 | 11.9 | 1.04 |
+| Editor-CodeMirror | 19.8 | 17.6 | 1.12 | 20.2 | 0.98 |
+
+其餘 11 個 suite 各差 2 ms 以內或比 Chrome 快（Editor-TipTap 0.69、Charts-chartjs 0.91）。淨差 33.7 ms 裡前三個 suite 合計 +35.8 ms。這 9 個 suite 對 Chromium 158 的幾何平均是 1.03，各類（兩邊各用自己的時間）：GC +9.5、DOM +8.0、bindings +7.6、JS +7.5、box layout +4.1，其餘持平或比它少。
+
+從樣本看到的三處（machopo 的 ms 是樣本的比例乘上面的時間；Chrome 的是 Chromium 158 的比例乘 Chrome for Testing 的時間）：
+
+- **React-Stockcharts-SVG**：`getBoundingClientRect` 底下 16.9 對 7.8 ms。兩邊算 style 一樣多（6.8 對 6.7），多的是它逼出來的 SVG 排版：box layout 5.8 ms 加上算路徑範圍的 2.4 ms，Chromium 那一段約 1.2 ms。PanTheChart 的 sync 是 7.5 對 2.7 ms。
+- **TodoMVC-JavaScript-ES6-Webpack-Complex-DOM**：`querySelector` 和 `querySelectorAll` 底下 7.0 對約 0.9 ms，佔這個 suite 差距（7.8 ms）的大半。
+- **TodoMVC-jQuery**：GC 一類 11.5 對 3.6 ms：DOM 物件的配置約 3.1（`alloc_at`）、V8 的 incremental marking 的步驟 1.5 對 0.45、重設 young 的 traced handle 1.15 對 0.21、DOM heap 的標記和 sweep 約 1.3；`HTMLCollection[i]` 底下所有類別合計 7.9 對約 4.7 ms。
+
 ### 文字引擎重寫、style 第二輪、平台視窗合成之後的整體和分類（2026-12-05，Fedora 45，接電源）
 
 使用者要求量的，為了決定下一個效能方向。`main` 的 `d87b34e977db`（`cargo clean` 之後重編的 `perf` profile），Linux 7.3.6、AMD Ryzen AI 9 HX 370（瀏覽器綁在 CPU 0–3、12–15），Chrome for Testing 152.0.7977.82。`bench.py speedometer`（各 10 個 iteration）跑了兩次：第一次 machopo 合計 932.9 ms、Chrome 670.3 ms、幾何平均 1.364；第二次（下表，分類用的是這一次）946.7 對 677.9 ms、1.381。
