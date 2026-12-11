@@ -4,8 +4,12 @@
 
 use crate::templates::string as v8_str;
 
-/// Maximum internal field count cached in [`StreamsCache::record_templates`].
-const MAX_RECORD_FIELDS: usize = 33;
+/// The most internal fields an object may carry: V8's
+/// `JSObject::kMaxEmbedderFields` with pointer compression (it keeps the
+/// offset of an object's first in-object property in 7 bits: `(127 - 12) / 8`).
+/// V8 checks it in a debug build only (`ObjectTemplate::SetInternalFieldCount`),
+/// so the two places that set a count check it here.
+const MAX_RECORD_FIELDS: usize = 14;
 
 /// Exposed interface indices registered lazily onto each JS global object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,8 +101,11 @@ pub(crate) const REALM_BYTE_LENGTH_SIZE_FN: usize = 3;
 pub(crate) const REALM_COUNT_SIZE_FN: usize = 4;
 pub(crate) const REALM_ARRAY_BUFFER_CTOR: usize = 5;
 pub(crate) const REALM_FLOAT16_ARRAY_CTOR: usize = 6;
-const REALM_CTOR_BASE: usize = 7;
-const REALM_FIELDS: usize = REALM_CTOR_BASE + InterfaceId::COUNT * 2;
+/// The interfaces' constructors and prototypes, two elements an interface
+/// (`ensure_interface`): an array, as they are more than an object's internal
+/// fields may be.
+const REALM_INTERFACES: usize = 7;
+const REALM_FIELDS: usize = 8;
 
 const _: () = assert!(REALM_FIELDS <= MAX_RECORD_FIELDS);
 
@@ -308,6 +315,11 @@ pub(crate) fn ensure_realm_record<'s>(
     if let Some(async_iter_proto) = capture_async_iterator_prototype(scope) {
         set_field(record, REALM_ASYNC_ITER_PROTO, async_iter_proto.into());
     }
+    // Every element its own from the start: a read finds it and never looks
+    // at `Array.prototype`, which the page can change.
+    let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
+    let interfaces = v8::Array::new_with_elements(scope, &[undefined; InterfaceId::COUNT * 2]);
+    set_field(record, REALM_INTERFACES, interfaces.into());
     extras.set_private(scope, key, record.into());
     Some(record)
 }
@@ -396,12 +408,15 @@ pub(crate) fn ensure_interface<'s>(
     id: InterfaceId,
 ) -> Option<(v8::Local<'s, v8::Function>, v8::Local<'s, v8::Object>)> {
     let realm = ensure_realm_record(scope)?;
-    let ctor_slot = REALM_CTOR_BASE.saturating_add((id as usize).saturating_mul(2));
+    let interfaces =
+        v8::Local::<v8::Array>::try_from(get_field(scope, realm, REALM_INTERFACES)).ok()?;
+    let ctor_slot = u32::try_from((id as usize).saturating_mul(2)).ok()?;
     let proto_slot = ctor_slot.saturating_add(1);
-    if let (Some(ctor_val), Some(proto_obj)) = (
-        get_opt_field(scope, realm, ctor_slot),
-        get_opt_obj(scope, realm, proto_slot),
+    if let (Some(ctor_val), Some(proto_val)) = (
+        interfaces.get_index(scope, ctor_slot),
+        interfaces.get_index(scope, proto_slot),
     ) && let Ok(ctor) = v8::Local::<v8::Function>::try_from(ctor_val)
+        && let Ok(proto_obj) = v8::Local::<v8::Object>::try_from(proto_val)
     {
         return Some((ctor, proto_obj));
     }
@@ -409,8 +424,8 @@ pub(crate) fn ensure_interface<'s>(
     let ctor = tmpl.get_function(scope)?;
     let proto_key = v8_str(scope, "prototype");
     let proto = ctor.get(scope, proto_key.into())?.to_object(scope)?;
-    set_field(realm, ctor_slot, ctor.into());
-    set_field(realm, proto_slot, proto.into());
+    set_array_index(scope, interfaces, ctor_slot, ctor.into());
+    set_array_index(scope, interfaces, proto_slot, proto.into());
     match id {
         InterfaceId::ByteLengthQueuingStrategy => {
             super::queuing::populate_byte_length_proto(scope, proto);
@@ -469,6 +484,7 @@ pub(crate) fn base_interface_template<'s>(
         .build(scope);
     tmpl.set_class_name(v8_str(scope, name));
     tmpl.read_only_prototype();
+    debug_assert!(fields <= MAX_RECORD_FIELDS);
     tmpl.instance_template(scope)
         .set_internal_field_count(fields);
     let proto = tmpl.prototype_template(scope);

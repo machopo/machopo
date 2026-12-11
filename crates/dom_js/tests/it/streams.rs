@@ -59,6 +59,49 @@ fn run(source: &str) -> String {
     engine.take_harness_results().expect("reported")
 }
 
+/// A realm keeps its interfaces' constructors and prototypes in an array the
+/// page never sees: accessors the page puts on `Array.prototype` aren't run
+/// as they are stored and read back.
+#[test]
+fn the_realms_interfaces_are_kept_out_of_the_pages_reach() {
+    assert_eq!(
+        run("var hits = 0;
+             for (let i = 0; i < 64; i++) {
+                 Object.defineProperty(Array.prototype, i, {
+                     get() { hits++; },
+                     set(v) { hits++; },
+                     configurable: true,
+                 });
+             }
+             var names = 'ByteLengthQueuingStrategy CountQueuingStrategy ReadableStream \
+                 ReadableStreamDefaultReader ReadableStreamDefaultController WritableStream \
+                 WritableStreamDefaultWriter WritableStreamDefaultController TransformStream \
+                 TransformStreamDefaultController ReadableByteStreamController \
+                 ReadableStreamBYOBReader ReadableStreamBYOBRequest';
+             var functions = 0, same = 0, at = 0;
+             while (at < names.length) {
+                 var end = names.indexOf(' ', at);
+                 if (end < 0) end = names.length;
+                 var name = names.slice(at, end);
+                 at = end + 1;
+                 var first = window[name];
+                 if (typeof first === 'function') functions++;
+                 if (window[name] === first) same++;
+             }
+             var c = new CountQueuingStrategy({ highWaterMark: 1 });
+             var b = new ByteLengthQueuingStrategy({ highWaterMark: 1 });
+             var made = c instanceof CountQueuingStrategy && b instanceof ByteLengthQueuingStrategy
+                 && Object.getPrototypeOf(c) === CountQueuingStrategy.prototype;
+             // Found again, not made again: what the page did to a prototype stays.
+             var read = function () {};
+             ReadableStreamDefaultReader.prototype.read = read;
+             var kept = new ReadableStream().getReader().read === read;
+             for (let i = 0; i < 64; i++) delete Array.prototype[i];
+             log.push(hits, functions, same, made, kept);"),
+        "0 / 13 / 13 / true / true"
+    );
+}
+
 #[test]
 fn queuing_strategies() {
     assert_eq!(
