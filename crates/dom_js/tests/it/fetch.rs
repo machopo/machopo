@@ -119,7 +119,7 @@ fn response(
             .iter()
             .map(|&(name, value)| (name.to_owned(), value.to_owned()))
             .collect(),
-        body: Arc::from(body.as_bytes()),
+        body: dom_api::FetchedResponseBody::Inline(Arc::from(body.as_bytes())),
     }
 }
 

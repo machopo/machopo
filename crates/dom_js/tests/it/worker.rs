@@ -1052,7 +1052,7 @@ fn a_worker_s_fetch_goes_to_its_host() {
             status: 201,
             status_text: "Created".to_owned(),
             headers: Vec::new(),
-            body: std::sync::Arc::from(&b"there"[..]),
+            body: dom_api::FetchedResponseBody::Inline(std::sync::Arc::from(&b"there"[..])),
         }),
     );
     engine.fetch_response(fetches[1].id, Err(()));

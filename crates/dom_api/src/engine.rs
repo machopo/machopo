@@ -2005,6 +2005,17 @@ pub trait ScriptEngine: ParserHost {
         let _ = (read_id, event);
     }
 
+    /// Registers the per-thread pull-driven `fetch()` response streaming sink.
+    fn set_fetch_stream_sink(&mut self, sink: Box<dyn crate::FetchStreamSink>) {
+        let _ = sink;
+    }
+
+    /// Delivers a chunk or terminal event for pull-driven `fetch()` stream
+    /// `stream_id`.
+    fn fetch_stream_event(&mut self, stream_id: u64, event: crate::StreamReadEvent) {
+        let _ = (stream_id, event);
+    }
+
     /// Delivers the browser-exported blob for `testRunner.createTestRemoteBlob`
     /// request `request_id` (`None` when unknown).
     fn test_blob_acquired(&mut self, request_id: u64, blob: Option<dom::BlobData>) {
@@ -2354,6 +2365,17 @@ pub trait WorkerEngine {
     /// `read_id` on this worker thread.
     fn blob_read_event(&mut self, read_id: u64, event: crate::BlobReadEvent) {
         let _ = (read_id, event);
+    }
+
+    /// Registers the worker thread's pull-driven `fetch()` response streaming sink.
+    fn set_fetch_stream_sink(&mut self, sink: Box<dyn crate::FetchStreamSink>) {
+        let _ = sink;
+    }
+
+    /// Delivers a chunk or terminal event for pull-driven `fetch()` stream
+    /// `stream_id` on this worker thread.
+    fn fetch_stream_event(&mut self, stream_id: u64, event: crate::StreamReadEvent) {
+        let _ = (stream_id, event);
     }
 
     /// Delivers the browser-exported blob for worker

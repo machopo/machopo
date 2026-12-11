@@ -28,6 +28,56 @@ use crate::interfaces::RequestInit;
 use crate::typed::{OpFront, RequestInput, ScriptHost};
 use crate::{ApiCx, ApiError};
 
+/// Pull-driven outcome shared by streaming `Blob` and `fetch()` response reads.
+pub type StreamPullResult = crate::BlobPullResult;
+
+/// Asynchronous chunk or terminal outcome emitted for an active pull-driven
+/// `fetch()` response body stream.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamReadEvent {
+    Chunk(Vec<u8>),
+    Eof,
+    Error,
+}
+
+impl StreamReadEvent {
+    /// Converts a completed [`StreamPullResult`] into an event (`None` for
+    /// [`StreamPullResult::Pending`]).
+    pub fn from_pull(result: StreamPullResult) -> Option<Self> {
+        match result {
+            StreamPullResult::Chunk(bytes) => Some(Self::Chunk(bytes)),
+            StreamPullResult::Eof => Some(Self::Eof),
+            StreamPullResult::Error => Some(Self::Error),
+            StreamPullResult::Pending => None,
+        }
+    }
+}
+
+/// Per-thread outbound handle provided by the renderer to pull slices of an
+/// open `fetch()` response `ipc::data_pipe` without coupling `dom_api` or
+/// script engines to `ipc` or `protocol` transport types.
+pub trait FetchStreamSink {
+    /// Pulls up to `max_bytes` from streaming `fetch()` response `stream_id`.
+    /// Returns immediately when buffered data or a terminal state is already
+    /// available, or [`StreamPullResult::Pending`] once armed for an
+    /// asynchronous `fetch_stream_event`.
+    fn pull_stream(&self, stream_id: u64, max_bytes: usize) -> StreamPullResult;
+
+    /// Cancels `stream_id` immediately, dropping its `ipc::data_pipe` consumer
+    /// and sending `CancelResource` when the load has not yet completed.
+    fn cancel_stream(&self, stream_id: u64);
+}
+
+/// Payload handed alongside a network response's headers in [`FetchedResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchedResponseBody {
+    /// Complete response body already materialized in renderer memory (or empty
+    /// for null-body responses).
+    Inline(Arc<[u8]>),
+    /// Open pull-driven response stream registered with [`FetchStreamSink`].
+    Stream(u64),
+}
+
 /// A response from the network, for `did_receive_response`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedResponse {
@@ -41,7 +91,7 @@ pub struct FetchedResponse {
     pub status_text: String,
     /// In order, as sent.
     pub headers: Vec<(String, String)>,
-    pub body: Arc<[u8]>,
+    pub body: FetchedResponseBody,
 }
 
 /// The `TypeError` a network error rejects with (Chrome's message).
@@ -340,7 +390,12 @@ fn make_response<'gc>(
         status: response.status,
         status_text: response.status_text,
         body: (!crate::response::is_null_body_status(response.status))
-            .then(|| dom::BodyData::from_bytes(response.body)),
+            .then_some(response.body)
+            .and_then(|body| match body {
+                FetchedResponseBody::Inline(bytes) => Some(dom::BodyData::from_bytes(bytes)),
+                // Streaming bodies are bound onto `Response`'s stream slot once wired.
+                FetchedResponseBody::Stream(_) => None,
+            }),
         body_used: false,
     };
     cx.create_response(context, data, immutable)

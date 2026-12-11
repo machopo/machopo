@@ -38,6 +38,7 @@ mod child_process;
 mod clock;
 mod compositing;
 mod document;
+mod fetch_stream;
 mod font_data;
 mod font_decoder;
 mod frame_view;

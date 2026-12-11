@@ -186,7 +186,10 @@ pub use engine::{
 pub use event::cancel as cancel_event;
 pub use event_target::{dispatch, fire_event};
 pub use exception::{ApiError, DomException, ExceptionName, LEGACY_CODES, legacy_code};
-pub use fetch::{FetchedResponse, did_receive_response};
+pub use fetch::{
+    FetchStreamSink, FetchedResponse, FetchedResponseBody, StreamPullResult, StreamReadEvent,
+    did_receive_response,
+};
 pub use focus::{
     AdvanceOutcome, advance_focus_from_child, advance_focus_from_parent,
     flush_autofocus_candidates, focus_fixup, init_focused_frame_elsewhere,

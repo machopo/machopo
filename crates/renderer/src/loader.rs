@@ -441,7 +441,7 @@ pub(crate) fn fetched_response(result: &LoadResult) -> Result<dom_api::FetchedRe
             status: response.head.status,
             status_text: response.head.status_text.clone(),
             headers: response.head.headers.clone(),
-            body: std::sync::Arc::from(&response.body[..]),
+            body: dom_api::FetchedResponseBody::Inline(std::sync::Arc::from(&response.body[..])),
         }),
         Err(_) => Err(()),
     }
