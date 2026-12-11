@@ -2404,6 +2404,13 @@ pub trait WorkerEngine {
     /// turn (`run_dom_task`), as the main thread runs a window's.
     fn set_task_waker(&mut self, waker: dom::TaskWaker);
 
+    /// Installs the callback forwarding normalized `SubtleCrypto` jobs
+    /// directly to the renderer's lazy `CryptoWorker` thread.
+    fn set_crypto_submitter(&mut self, submitter: dom::CryptoSubmitter);
+
+    /// Delivers the off-thread result of the worker's `SubtleCrypto` job `id`.
+    fn crypto_ready(&mut self, id: u64, outcome: dom::CryptoOutcome);
+
     /// Runs the DOM task numbered `number` alone, wherever it is in its
     /// queue (a token of its thread's scheduler's), with its microtask
     /// checkpoint: whether it ran (none if it has gone: cancelled, or run).

@@ -654,6 +654,14 @@ impl WorkerEngine for V8WorkerEngine {
         self.state().dom.set_task_waker(waker);
     }
 
+    fn set_crypto_submitter(&mut self, submitter: dom::CryptoSubmitter) {
+        self.state().dom.set_crypto_submitter(submitter);
+    }
+
+    fn crypto_ready(&mut self, id: u64, outcome: dom::CryptoOutcome) {
+        self.state().dom.mutate(|cx| cx.crypto_ready(id, outcome));
+    }
+
     fn run_dom_task(&mut self, number: u64) -> bool {
         let Some(global) = self.global.clone() else {
             return false;

@@ -644,6 +644,12 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         });
     }
 
+    fn settle_crypto_promise(&mut self, promise: u64, outcome: dom::CryptoOutcome) {
+        in_script(self.scope, |scope| {
+            crate::crypto::settle_promise(scope, promise, outcome)
+        });
+    }
+
     fn start_remote_blob_read(
         &mut self,
         handle: dom::RemoteBlob,

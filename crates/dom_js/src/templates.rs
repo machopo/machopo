@@ -2532,8 +2532,10 @@ mod tests {
         assert_eq!(
             secure_ifaces,
             [
+                "CryptoKey",
                 "GeolocationCoordinates",
                 "GeolocationPosition",
+                "SubtleCrypto",
                 "WakeLock",
                 "WakeLockSentinel",
             ]
@@ -2542,6 +2544,7 @@ mod tests {
             secure_members,
             [
                 "Crypto.randomUUID",
+                "Crypto.subtle",
                 "Navigator.wakeLock",
                 "PointerEvent.getCoalescedEvents",
             ]

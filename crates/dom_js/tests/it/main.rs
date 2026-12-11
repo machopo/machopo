@@ -91,6 +91,7 @@ mod timers;
 mod ui_events;
 mod urls;
 mod web_animations;
+mod web_crypto;
 mod webdriver;
 mod window;
 mod window_named;

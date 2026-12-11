@@ -20,6 +20,7 @@
 
 mod conditional_features;
 mod cross_origin;
+mod crypto;
 mod custom_elements;
 mod devtools;
 mod devtools_page;

@@ -17,35 +17,37 @@ use crate::typed::{
     AnimationPlaybackEventObject, Any, AnyArg, AnyOrNull, AnyOrUndefined, ArrayView,
     AttributeQualifiedName, BitmapRendererOwner, BlobCallback, BlobParts, BodyMember,
     BodyPromiseArrayBuffer, BodyPromiseBlob, BodyPromiseFormData, BodyPromiseJson,
-    BodyPromiseString, BodyPromiseUint8Array, ByteString, CanvasImageSource, CanvasStyleValue,
-    CloneValue, Cloned, ConfidenceObject, CustomElementConstructor, CustomEventObject, DictOrBool,
-    DictionaryOut, Doubles, EffectOptions, ElementLocalName, EmptyStringDefault, EncodeIntoWritten,
-    EnforcedI32, EnforcedU32, EnforcedU64, EntryDetail, ErrorEventObject, EventHandler,
-    EventOrUndefined, FetchPromise, FetchRequestInit, FetchResponseInit, FileObject,
-    FileReaderObject, FilledView, FiniteDouble, FocusEventObject, FontFaceListArg,
-    FontFaceSetLoadEventObject, FontFaceSetObject, FontFaceSourceArg, FormControlsCollectionObject,
-    FormDataEntryValue, FormDataEntryValues, FormDataEventObject, FormDataObject,
-    FrameRequestCallback, FrozenArray, FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement,
-    HashChangeEventObject, HeaderPairs, HeadersMember, Hidden, IdbCursorKey, IdbCursorPrimaryKey,
-    IdbCursorSource, IdbCursorUpdateInput, IdbCursorValue, IdbCursorWithValueObject,
-    IdbDatabaseObject, IdbDatabasesPromise, IdbDomError, IdbEnforceRangeU32, IdbEnforceRangeU64,
-    IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet, IdbKeyRangeBound, IdbOpenDbRequestObject,
-    IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16, IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32,
-    IdbReqKeyPathArg, IdbRequestObject, IdbRequestResult, IdbRequestSource, IdbStoreNames,
-    IdbTransactionObject, IdbUtf16, IdbVersionChangeEventObject, IdleRequestCallback,
-    ImageBitmapSource, InputEventObject, IntersectionObserverCallback,
-    IntersectionObserverEntryInitArg, IntersectionObserverInitArg, IsNull, JsonData,
-    KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne,
-    MeasureStart, MediaQueryListEventObject, MediaQueryListObject, MessageEventObject,
-    MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names,
-    NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewHtmlElement,
-    NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject, NoPositionObject,
-    NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap, NullableNumber,
-    NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray, OffscreenCanvasObject,
-    OffscreenContextOptions, OffscreenRenderingContext, OffscreenRenderingContextId,
-    OptionOrOptGroup, OptionalClampedI64, OptionalInterface, OptionalPath2dOrString,
-    OptionalString, OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject,
-    PendingPromise, PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
+    BodyPromiseString, BodyPromiseUint8Array, BufferSource, ByteString, CanvasImageSource,
+    CanvasStyleValue, CloneValue, Cloned, ConfidenceObject, CryptoAlgorithmName, CryptoKeyAlgorithm,
+    CryptoKeyDataArg, CryptoKeyUsages, CryptoKeyUsagesArg, CustomElementConstructor,
+    CustomEventObject, DictOrBool, DictionaryOut, Doubles, EffectOptions, ElementLocalName,
+    EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64, EntryDetail,
+    ErrorEventObject, EventHandler, EventOrUndefined, FetchPromise, FetchRequestInit,
+    FetchResponseInit, FileObject, FileReaderObject, FilledView, FiniteDouble, FocusEventObject,
+    FontFaceListArg, FontFaceSetLoadEventObject, FontFaceSetObject, FontFaceSourceArg,
+    FormControlsCollectionObject, FormDataEntryValue, FormDataEntryValues, FormDataEventObject,
+    FormDataObject, FrameRequestCallback, FrozenArray, FrozenStrings, GetHtmlOptionsArg,
+    HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs, HeadersMember, Hidden,
+    IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource, IdbCursorUpdateInput, IdbCursorValue,
+    IdbCursorWithValueObject, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError,
+    IdbEnforceRangeU32, IdbEnforceRangeU64, IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet,
+    IdbKeyRangeBound, IdbOpenDbRequestObject, IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16,
+    IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32, IdbReqKeyPathArg, IdbRequestObject,
+    IdbRequestResult, IdbRequestSource, IdbStoreNames, IdbTransactionObject, IdbUtf16,
+    IdbVersionChangeEventObject, IdleRequestCallback, ImageBitmapSource, InputEventObject,
+    IntersectionObserverCallback, IntersectionObserverEntryInitArg, IntersectionObserverInitArg,
+    IsNull, JsonData, KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne,
+    LongDefaultOne, MeasureStart, MediaQueryListEventObject, MediaQueryListObject,
+    MessageEventObject, MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject,
+    MutationCallback, Names, NamespaceObject, NavigationTimingObject, NetworkInformationObject,
+    NewElement, NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject,
+    NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap,
+    NullableNumber, NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray,
+    OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContext,
+    OffscreenRenderingContextId, OptionOrOptGroup, OptionalClampedI64, OptionalInterface,
+    OptionalNullableU32, OptionalPath2dOrString, OptionalString, OptionalTimingArg,
+    OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise, PendingPromise,
+    PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
     PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
     PerformanceTimingObject, PointerEventListArg, PointerEventObject, PointerEventSequence,
     PopStateEventObject, PositionCallback, PositionErrorCallback, ProgressEventObject, Promise,
@@ -2016,9 +2018,37 @@ crate::declare! {
         method iterableEntry(index: u32) -> Strings = url::pair;
     }
 
-    // WebCrypto's, without `subtle`.
+    // W3C Web Cryptography API (Blink's `modules/crypto`).
+    #[exposed(Window, Worker)]
+    #[secure_context]
+    interface CryptoKey [type = dom::CryptoKey] {
+        attribute r#type: DomString, get = crypto::key_type;
+        attribute extractable: bool, get = crypto::key_extractable;
+        attribute algorithm: CryptoKeyAlgorithm, get = crypto::key_algorithm;
+        attribute usages: CryptoKeyUsages, get = crypto::key_usages;
+    }
+
+    #[exposed(Window, Worker)]
+    #[secure_context]
+    interface SubtleCrypto [type = dom::SubtleCrypto] {
+        method encrypt(algorithm: CryptoAlgorithmName, key: CryptoKey, data: BufferSource) -> PendingCryptoPromise = crypto::encrypt;
+        method decrypt(algorithm: CryptoAlgorithmName, key: CryptoKey, data: BufferSource) -> PendingCryptoPromise = crypto::decrypt;
+        method sign(algorithm: CryptoAlgorithmName, key: CryptoKey, data: BufferSource) -> PendingCryptoPromise = crypto::sign;
+        method verify(algorithm: CryptoAlgorithmName, key: CryptoKey, signature: BufferSource, data: BufferSource) -> PendingCryptoPromise = crypto::verify;
+        method digest(algorithm: CryptoAlgorithmName, data: BufferSource) -> PendingCryptoPromise = crypto::digest;
+        method generateKey(algorithm: CryptoAlgorithmName, extractable: bool, keyUsages: CryptoKeyUsagesArg) -> PendingCryptoPromise = crypto::generate_key;
+        method deriveKey(algorithm: CryptoAlgorithmName, baseKey: CryptoKey, derivedKeyType: CryptoAlgorithmName, extractable: bool, keyUsages: CryptoKeyUsagesArg) -> PendingCryptoPromise = crypto::derive_key;
+        method deriveBits(algorithm: CryptoAlgorithmName, baseKey: CryptoKey, length?: OptionalNullableU32) -> PendingCryptoPromise = crypto::derive_bits;
+        method importKey(format: DomString, keyData: CryptoKeyDataArg, algorithm: CryptoAlgorithmName, extractable: bool, keyUsages: CryptoKeyUsagesArg) -> PendingCryptoPromise = crypto::import_key;
+        method exportKey(format: DomString, key: CryptoKey) -> PendingCryptoPromise = crypto::export_key;
+        method wrapKey(format: DomString, key: CryptoKey, wrappingKey: CryptoKey, wrapAlgorithm: CryptoAlgorithmName) -> PendingCryptoPromise = crypto::wrap_key;
+        method unwrapKey(format: DomString, wrappedKey: BufferSource, unwrappingKey: CryptoKey, unwrapAlgorithm: CryptoAlgorithmName, unwrappedKeyAlgorithm: CryptoAlgorithmName, extractable: bool, keyUsages: CryptoKeyUsagesArg) -> PendingCryptoPromise = crypto::unwrap_key;
+    }
+
     #[exposed(Window, Worker)]
     interface Crypto [type = dom::Crypto] {
+        #[secure_context]
+        attribute subtle: SubtleCrypto, get = crypto::subtle;
         method getRandomValues(array: ArrayView) -> FilledView = crypto::get_random_values;
         #[secure_context]
         method randomUUID() -> DomString = crypto::random_uuid;

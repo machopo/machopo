@@ -333,6 +333,8 @@ pub enum ObjectRef<'gc> {
     UserActivation(Gc<'gc, crate::UserActivation>),
     Url(Gc<'gc, crate::Url>),
     Crypto(Gc<'gc, crate::Crypto>),
+    SubtleCrypto(Gc<'gc, crate::SubtleCrypto>),
+    CryptoKey(Gc<'gc, crate::CryptoKey>),
     Request(Gc<'gc, crate::Request>),
     Response(Gc<'gc, crate::Response>),
     AbortController(Gc<'gc, crate::AbortController>),
@@ -420,6 +422,8 @@ impl<'gc> ObjectRef<'gc> {
             Self::UserActivation(object) => object.erase(),
             Self::Url(object) => object.erase(),
             Self::Crypto(object) => object.erase(),
+            Self::SubtleCrypto(object) => object.erase(),
+            Self::CryptoKey(object) => object.erase(),
             Self::Request(object) => object.erase(),
             Self::Response(object) => object.erase(),
             Self::AbortController(object) => object.erase(),
@@ -678,6 +682,18 @@ impl<'gc> From<Gc<'gc, crate::Response>> for ObjectRef<'gc> {
 impl<'gc> From<Gc<'gc, crate::Crypto>> for ObjectRef<'gc> {
     fn from(crypto: Gc<'gc, crate::Crypto>) -> Self {
         Self::Crypto(crypto)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::SubtleCrypto>> for ObjectRef<'gc> {
+    fn from(subtle: Gc<'gc, crate::SubtleCrypto>) -> Self {
+        Self::SubtleCrypto(subtle)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::CryptoKey>> for ObjectRef<'gc> {
+    fn from(key: Gc<'gc, crate::CryptoKey>) -> Self {
+        Self::CryptoKey(key)
     }
 }
 
@@ -996,6 +1012,8 @@ pub enum ObjectRoot {
     UserActivation(Persistent<crate::UserActivation>),
     Url(Persistent<crate::Url>),
     Crypto(Persistent<crate::Crypto>),
+    SubtleCrypto(Persistent<crate::SubtleCrypto>),
+    CryptoKey(Persistent<crate::CryptoKey>),
     Request(Persistent<crate::Request>),
     Response(Persistent<crate::Response>),
     AbortController(Persistent<crate::AbortController>),
@@ -1082,6 +1100,8 @@ impl ObjectRoot {
             Self::UserActivation(root) => ObjectRef::UserActivation(root.get(cx)),
             Self::Url(root) => ObjectRef::Url(root.get(cx)),
             Self::Crypto(root) => ObjectRef::Crypto(root.get(cx)),
+            Self::SubtleCrypto(root) => ObjectRef::SubtleCrypto(root.get(cx)),
+            Self::CryptoKey(root) => ObjectRef::CryptoKey(root.get(cx)),
             Self::Request(root) => ObjectRef::Request(root.get(cx)),
             Self::Response(root) => ObjectRef::Response(root.get(cx)),
             Self::AbortController(root) => ObjectRef::AbortController(root.get(cx)),
@@ -2376,6 +2396,8 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::UserActivation(activation) => self.user_activation_wrapper_edge(activation),
             ObjectRef::Url(url) => self.url_wrapper_edge(url),
             ObjectRef::Crypto(crypto) => self.crypto_wrapper_edge(crypto),
+            ObjectRef::SubtleCrypto(subtle) => self.subtle_crypto_wrapper_edge(subtle),
+            ObjectRef::CryptoKey(key) => self.crypto_key_wrapper_edge(key),
             ObjectRef::Request(request) => self.request_wrapper_edge(request),
             ObjectRef::Response(response) => self.response_wrapper_edge(response),
             ObjectRef::AbortController(controller) => {
@@ -2499,6 +2521,10 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::Url(url) => ObjectRoot::Url(Persistent::new(self.gc, url)),
             ObjectRef::Crypto(crypto) => ObjectRoot::Crypto(Persistent::new(self.gc, crypto)),
+            ObjectRef::SubtleCrypto(subtle) => {
+                ObjectRoot::SubtleCrypto(Persistent::new(self.gc, subtle))
+            }
+            ObjectRef::CryptoKey(key) => ObjectRoot::CryptoKey(Persistent::new(self.gc, key)),
             ObjectRef::Request(request) => ObjectRoot::Request(Persistent::new(self.gc, request)),
             ObjectRef::Response(response) => {
                 ObjectRoot::Response(Persistent::new(self.gc, response))

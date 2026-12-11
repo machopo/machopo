@@ -1,7 +1,7 @@
 # RFC 0193：Web Crypto API（`crypto.subtle`）
 
 - 開始日期：2026-12-11
-- 狀態：👍 已接受：2026-12-11
+- 狀態：🚧 已排程：2026-12-11
 - 細節：無（主要設計選項與取捨目前收錄於本檔，實作期間若有實測補充再拆出）
 
 ## 摘要
@@ -106,7 +106,7 @@ const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, dat
 - `crates/dom_js` 整合測試：`[SecureContext]` 暴露（`Window` 與 worker）、promise rejection 語意、輸入 buffer 呼叫後 mutate／detach 隔離、`CryptoKey` 屬性快取與 `structuredClone`／`postMessage`。
 - `crates/renderer` 測試：背景執行緒惰性啟動、多筆並行請求派送與 worker 中途終止安全丟棄。
 - `about:demo`（`resources/demo.html`）與 `tests/scenarios/`：加入 Web Crypto 示範與情境，驗證在真實 sandboxed renderer 行程下端對端運作。
-- WPT：更新 `tests/wpt/metadata/WebCryptoAPI/idlharness.https.any.js.ini` 並於 `tests/wpt/include.txt` 納管 `WebCryptoAPI/` 對應測試。
+- WPT：於 `tests/wpt/include.txt` 納管 `WebCryptoAPI/` 對應測試並清理已轉綠的預期失敗 metadata（`idlharness.https.any.js` 已於第 1 段全數通過並移除 `.ini`）。
 - 每個階段均執行 mutation test（`scripts/test.py mutate`）、受影響 crate 測試與 `scripts/sanity.py` 相關子命令（含 `deps`、`boundary`、`numerics`、`docs`）。
 
 ### 分階段
@@ -146,11 +146,14 @@ const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, dat
 - **3A**（2026-12-11）：於 `crates/renderer` 新增單條行程級惰性背景執行緒 `CryptoWorker`，比照 `crates/renderer/src/canvas_encoder.rs` 以 `Main(Arc<MainThreadScheduler>)`／`Worker(Weak<WorkerScheduler>)` 回投原執行緒，供 `Window`、`DedicatedWorker`、`SharedWorker` 共用。不選首版多執行緒池或共用 `rayon`（3B），也不選在呼叫端同步計算（3C）。
 - **4A**（2026-12-11）：密碼學邏輯全部留在 sandbox 內的 renderer 側，拆出無 workspace 內部依賴的獨立 leaf crate `webcrypto`。不選直接塞入 `crates/dom_api`（4B，兼顧單 crate 編譯與 mutation test 速度），也不選搬到 Browser 側走 IPC（4C，避免 IPC 成本與 Browser CPU DoS 風險）。
 - **5A**（2026-12-11）：新增 `dom::SubtleCrypto` 與 `dom::CryptoKey` 兩個 `elise::GcObject`（內部持有不可變 `Arc<webcrypto::KeyData>`），僅對 JS 暴露於 `Window`／`DedicatedWorker`／`SharedWorker` 的 `[SecureContext]`（不擴充 `dom_wasm` WIT），並於第 4 段擴充 `crates/dom_js/src/serialize.rs` 支援 `[Serializable]`（`structuredClone`、`postMessage`、`MessagePort` 與 IndexedDB）。不選暫不做序列化（5B），也不選改寄宿 V8 heap internal fields（5C）。
+- **1-1A**（2026-12-11）：第 1 段一次在 `crates/dom_api/src/interfaces.rs` 宣告全部 12 個 `SubtleCrypto` 標準方法與 `CryptoKey`（`digest()` 走真實背景執行緒運算，其餘 11 個先做必要參數檢查並回傳 rejected `NotSupportedError` `Promise`），對齊 Blink 的 `subtle_crypto.idl`。不選分階段逐批補掛方法（1-1B）。
+- **1-2A2**（2026-12-11）：比照 `Dom::set_task_waker`／`Dom::set_placeholder_waker`，於 `Dom` 提供 `set_crypto_submitter(CryptoSubmitter)` 單一回呼在同步驗證與 bytes 複製完成後即時送進 `CryptoWorker`（無 submitter 的單元測試退回存進本地佇列，透過 `Dom::take_crypto_jobs()` 驅動），並複用既有的 `finish_pending_promise(id, false)`（`State::when_defined`）與 `ElementTaskKind::Crypto`（常數 `CRYPTO = 23`）。不選 task 邊界 drain（1-2A1），也不選另開貫穿 engine API 的 `CryptoHost` trait 與第二張 pending resolver 表（1-2B）。
+- **1-3A**（2026-12-11）：`crates/dom` 直接依賴 `webcrypto`，不加 `backend` feature、也不拆兩層 crate，比照 `dom` 直接依賴 `canvas`／`css`／`url`，避免 Cargo feature unification 產生雙份 feature hash 拖慢增量編譯。不選 `backend` feature（1-3B）或拆出 `webcrypto_types`（1-3C）。
+- **1-4A**（2026-12-11）：`CryptoKey.algorithm` 與 `CryptoKey.usages` 均惰性物化並快取於 `dom::CryptoKey` 的 `JsEdge` 槽位；`usages` 依 canonical 順序（`encrypt`、`decrypt`、`sign`、`verify`、`deriveKey`、`deriveBits`、`wrapKey`、`unwrapKey`）回傳 frozen `Array`，`algorithm` 回傳快取的一般 plain JS 物件（不額外凍結），實際密碼學運算一律讀取 Rust 側不可變 `Arc<webcrypto::KeyData>`。不選遞迴凍結 `algorithm`（1-4B）。
 
 ## 待決定
 
-高層架構已於 2026-12-11 全數確認；各階段細部實作決定於對應階段開工前逐項確認：
-- 第 1 段開工前：`CryptoKey.algorithm`／`usages` 快取物件的凍結語意、`SubtleCrypto` 宣告表入口（12 個方法一次補齊回 `NotSupportedError` 佔位或分階段掛上）、pending promise 保管方式與 `ElementTaskKind` 編號、`dom_wasm` 是否避開間接連結 `aws-lc-rs`。
+高層架構與第 1 段細部決定已於 2026-12-11 確認；其餘各階段細部實作決定於對應階段開工前逐項確認：
 - 第 2 段開工前：`AES-CTR` counter wrap 邊界細節、`HMAC` 預設／截短長度規則、`JWK` 欄位檢查細節。
 - 第 3 段開工前：極簡 ASN.1 DER 解析嚴格度、ECDSA 跨雜湊驗簽是否經 ASN.1 轉碼補齊、RSA 匯入模數長度下限。
 - 第 4 段開工前：`CRYPTO_KEY_TAG` 版本化二進位格式與無效 payload 反序列化處理。

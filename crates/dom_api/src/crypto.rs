@@ -4,10 +4,11 @@
 //! random numbers. Not `subtle`. And `structuredClone()` (HTML's), which
 //! the window has beside it.
 
-use dom::{Crypto, SerializedMessage, Window};
+use dom::{Crypto, CryptoKey, SerializedMessage, SubtleCrypto, Window};
 use elise::Gc;
+use webcrypto::{CryptoError, CryptoErrorKind, CryptoOp, KeyUsages};
 
-use crate::typed::{ArrayViewArg, CloneParam};
+use crate::typed::{ArrayViewArg, CloneParam, ScriptHost};
 use crate::{ApiCx, ApiError, DomException, DomStr, ExceptionName};
 
 /// How many bytes `getRandomValues()` fills at most (WebCrypto's limit).
@@ -73,6 +74,242 @@ pub(crate) fn random_uuid<'gc>(
     _: Gc<'gc, Crypto>,
 ) -> Result<DomStr<'gc>, ApiError> {
     Ok(DomStr::fresh(new_uuid()))
+}
+
+/// `crypto.subtle`: `[SameObject]` `SubtleCrypto` exposed in secure contexts.
+pub(crate) fn subtle<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Crypto>,
+) -> Result<Gc<'gc, SubtleCrypto>, ApiError> {
+    cx.crypto_subtle(this).ok_or_else(|| {
+        ApiError::Dom(DomException {
+            name: ExceptionName::InvalidState,
+            message: "The Crypto object has no associated execution context.".into(),
+        })
+    })
+}
+
+/// Maps a `webcrypto::CryptoError` into a `TypeError` or Web Crypto
+/// `DOMException` for promise rejection.
+pub fn crypto_error_to_api(error: CryptoError) -> ApiError {
+    let name = match error.kind {
+        CryptoErrorKind::Type => return ApiError::type_error(error.message),
+        CryptoErrorKind::NotSupported => ExceptionName::NotSupported,
+        CryptoErrorKind::InvalidAccess => ExceptionName::InvalidAccess,
+        CryptoErrorKind::Data => ExceptionName::Data,
+        CryptoErrorKind::Operation => ExceptionName::Operation,
+        CryptoErrorKind::Syntax => ExceptionName::Syntax,
+    };
+    ApiError::Dom(DomException {
+        name,
+        message: error.message,
+    })
+}
+
+fn validate_key_format(format: &str, method: &str) -> Result<(), ApiError> {
+    match format {
+        "raw" | "pkcs8" | "spki" | "jwk" => Ok(()),
+        _ => Err(ApiError::type_error(format!(
+            "Failed to execute '{method}' on 'SubtleCrypto': The provided value '{format}' is not a valid enum value of type KeyFormat."
+        ))),
+    }
+}
+
+fn unimplemented_subtle(method: &str) -> ApiError {
+    crypto_error_to_api(CryptoError::not_supported(format!(
+        "SubtleCrypto.{method}() is not supported yet."
+    )))
+}
+
+/// `SubtleCrypto.prototype.digest(algorithm, data)`.
+pub(crate) fn digest<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, SubtleCrypto>,
+    algorithm: String,
+    data: Vec<u8>,
+) -> Result<u64, ApiError> {
+    let hash = webcrypto::normalize_digest_algorithm(&algorithm).map_err(crypto_error_to_api)?;
+    let context = cx.subtle_crypto_context(this).ok_or_else(|| {
+        ApiError::Dom(DomException {
+            name: ExceptionName::InvalidState,
+            message: "The SubtleCrypto object has no associated execution context.".into(),
+        })
+    })?;
+    Ok(cx.request_crypto(
+        context,
+        CryptoOp::Digest {
+            algorithm: hash,
+            data,
+        },
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches WebIDL SubtleCrypto.unwrapKey signature"
+)]
+pub(crate) fn unwrap_key<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, SubtleCrypto>,
+    format: &str,
+    _wrapped_key: Vec<u8>,
+    _unwrapping_key: Gc<'gc, CryptoKey>,
+    _unwrap_algorithm: String,
+    _unwrapped_key_algorithm: String,
+    _extractable: bool,
+    _key_usages: KeyUsages,
+) -> Result<u64, ApiError> {
+    validate_key_format(format, "unwrapKey")?;
+    Err(unimplemented_subtle("unwrapKey"))
+}
+
+pub(crate) fn encrypt<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, SubtleCrypto>,
+    _algorithm: String,
+    _key: Gc<'gc, CryptoKey>,
+    _data: Vec<u8>,
+) -> Result<u64, ApiError> {
+    Err(unimplemented_subtle("encrypt"))
+}
+
+pub(crate) fn decrypt<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, SubtleCrypto>,
+    _algorithm: String,
+    _key: Gc<'gc, CryptoKey>,
+    _data: Vec<u8>,
+) -> Result<u64, ApiError> {
+    Err(unimplemented_subtle("decrypt"))
+}
+
+pub(crate) fn sign<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, SubtleCrypto>,
+    _algorithm: String,
+    _key: Gc<'gc, CryptoKey>,
+    _data: Vec<u8>,
+) -> Result<u64, ApiError> {
+    Err(unimplemented_subtle("sign"))
+}
+
+pub(crate) fn verify<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, SubtleCrypto>,
+    _algorithm: String,
+    _key: Gc<'gc, CryptoKey>,
+    _signature: Vec<u8>,
+    _data: Vec<u8>,
+) -> Result<u64, ApiError> {
+    Err(unimplemented_subtle("verify"))
+}
+
+pub(crate) fn generate_key<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, SubtleCrypto>,
+    _algorithm: String,
+    _extractable: bool,
+    _key_usages: KeyUsages,
+) -> Result<u64, ApiError> {
+    Err(unimplemented_subtle("generateKey"))
+}
+
+pub(crate) fn derive_key<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, SubtleCrypto>,
+    _algorithm: String,
+    _base_key: Gc<'gc, CryptoKey>,
+    _derived_key_type: String,
+    _extractable: bool,
+    _key_usages: KeyUsages,
+) -> Result<u64, ApiError> {
+    Err(unimplemented_subtle("deriveKey"))
+}
+
+pub(crate) fn derive_bits<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, SubtleCrypto>,
+    _algorithm: String,
+    _base_key: Gc<'gc, CryptoKey>,
+    _length: Option<u32>,
+) -> Result<u64, ApiError> {
+    Err(unimplemented_subtle("deriveBits"))
+}
+
+pub(crate) fn import_key<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, SubtleCrypto>,
+    format: &str,
+    _key_data: (),
+    _algorithm: String,
+    _extractable: bool,
+    _key_usages: KeyUsages,
+) -> Result<u64, ApiError> {
+    validate_key_format(format, "importKey")?;
+    Err(unimplemented_subtle("importKey"))
+}
+
+pub(crate) fn export_key<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, SubtleCrypto>,
+    format: &str,
+    _key: Gc<'gc, CryptoKey>,
+) -> Result<u64, ApiError> {
+    validate_key_format(format, "exportKey")?;
+    Err(unimplemented_subtle("exportKey"))
+}
+
+pub(crate) fn wrap_key<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, SubtleCrypto>,
+    format: &str,
+    _key: Gc<'gc, CryptoKey>,
+    _wrapping_key: Gc<'gc, CryptoKey>,
+    _wrap_algorithm: String,
+) -> Result<u64, ApiError> {
+    validate_key_format(format, "wrapKey")?;
+    Err(unimplemented_subtle("wrapKey"))
+}
+
+/// `CryptoKey.prototype.type`.
+pub(crate) fn key_type<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CryptoKey>,
+) -> Result<DomStr<'gc>, ApiError> {
+    Ok(DomStr::fresh(cx.crypto_key_data(this).key_type().as_str()))
+}
+
+/// `CryptoKey.prototype.extractable`.
+pub(crate) fn key_extractable<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CryptoKey>,
+) -> Result<bool, ApiError> {
+    Ok(cx.crypto_key_data(this).extractable())
+}
+
+/// `CryptoKey.prototype.algorithm` (lazily materialized and cached on the key).
+pub(crate) fn key_algorithm<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CryptoKey>,
+) -> Result<Gc<'gc, CryptoKey>, ApiError> {
+    Ok(this)
+}
+
+/// `CryptoKey.prototype.usages` (lazily materialized frozen array cached on the key).
+pub(crate) fn key_usages<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CryptoKey>,
+) -> Result<Gc<'gc, CryptoKey>, ApiError> {
+    Ok(this)
+}
+
+/// Executes `ElementTaskKind::Crypto(id)` on the originating context's task
+/// queue, settling its pending promise if still present.
+pub(crate) fn run_crypto_task(host: &mut impl ScriptHost, id: u64) {
+    let finished = host.read(|cx| cx.take_crypto_result(id));
+    if let Some((promise, outcome)) = finished {
+        host.settle_crypto_promise(promise, outcome);
+    }
 }
 
 /// A new version 4 UUID (WebCrypto's "generate a random UUID"), which a

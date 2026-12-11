@@ -1928,6 +1928,22 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.finish_pending_promise(id, existing));
     }
 
+    fn crypto_algorithm_name_arg(&mut self, index: usize) -> Option<String> {
+        self.with_scoped(|scoped| crate::crypto::algorithm_name_arg(scoped, index))
+    }
+
+    fn crypto_key_usages_arg(&mut self, index: usize) -> Option<webcrypto::KeyUsages> {
+        self.with_scoped(|scoped| crate::crypto::key_usages_arg(scoped, index))
+    }
+
+    fn finish_crypto_key_algorithm(&mut self, key: elise::Persistent<dom::CryptoKey>) {
+        self.with_scoped(|scoped| crate::crypto::finish_key_algorithm(scoped, key));
+    }
+
+    fn finish_crypto_key_usages(&mut self, key: elise::Persistent<dom::CryptoKey>) {
+        self.with_scoped(|scoped| crate::crypto::finish_key_usages(scoped, key));
+    }
+
     fn finish_resolved_constructor(
         &mut self,
         definition: Persistent<dom::CustomElementDefinition>,

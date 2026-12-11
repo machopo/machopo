@@ -643,6 +643,9 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
     engine
         .dom_mut()
         .set_task_waker(thread.scheduler.dom_task_waker());
+    engine
+        .dom_mut()
+        .set_crypto_submitter(thread.crypto_worker.main_submitter());
     engine.set_cookie_host(Box::new(super::documents::RendererCookieHost {
         to_browser: thread.process_to_browser.clone(),
         scheduler: thread.scheduler.clone(),

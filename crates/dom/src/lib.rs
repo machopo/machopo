@@ -150,7 +150,7 @@ pub use canvas::{
 pub use collection::HtmlCollection;
 pub use collection::KeptCollection;
 pub use collection::collection_steps_for_testing;
-pub use crypto::Crypto;
+pub use crypto::{Crypto, CryptoKey, CryptoOutcome, CryptoSubmitter, SubtleCrypto};
 pub use cssom::{
     CssRule, CssRuleList, MediaList, MediaOwner, RuleKind, RuleParent, Rules, StyleSheetList,
 };
@@ -1244,6 +1244,11 @@ struct Changes {
     image_bitmaps_made: Cell<u64>,
     image_bitmaps: Cell<Option<Persistent<HeapVector<canvas::ImageBitmapPending>>>>,
     image_bitmap_jobs: Cell<Vec<canvas::ImageBitmapJob>>,
+    /// Pending `SubtleCrypto` jobs awaiting off-thread execution (`crypto`).
+    crypto_jobs_made: Cell<u64>,
+    crypto_pending: std::cell::RefCell<rustc_hash::FxHashMap<u64, crypto::PendingCrypto>>,
+    crypto_jobs: Cell<Vec<webcrypto::CryptoJob>>,
+    crypto_submitter: Option<crypto::CryptoSubmitter>,
     /// Placeholder-linked `OffscreenCanvas` objects modified during the current
     /// task that need to commit their latest frame to their `<canvas>`.
     dirty_placeholders: Cell<Option<Persistent<HeapVector<EventTargetImpl>>>>,

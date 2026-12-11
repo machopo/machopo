@@ -47,3 +47,4 @@ site.workspace = true
 # Intersection observers' margins, parsed and serialized.
 style_resolver.workspace = true
 url.workspace = true
+webcrypto.workspace = true

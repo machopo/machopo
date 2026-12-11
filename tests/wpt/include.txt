@@ -2354,12 +2354,14 @@ html/dom/documents/dom-tree-accessors/document.links.html
 # and `error`, `decode()`).
 html/semantics/embedded-content/the-img-element/
 
-# WebCrypto's `crypto` (`getRandomValues()`, `randomUUID()`); not `subtle`,
-# whose interfaces the idlharness test expects in vain.
+# Web Cryptography API (`getRandomValues()`, `randomUUID()`, `subtle` surface,
+# secure-context gating, and `digest()`).
+WebCryptoAPI/digest/digest.https.any.js
 WebCryptoAPI/getRandomValues.any.js
 WebCryptoAPI/historical.any.js
 WebCryptoAPI/idlharness.https.any.js
 WebCryptoAPI/randomUUID.https.any.js
+WebCryptoAPI/secure_context/crypto-subtle-secure-context-available.https.sub.html
 
 # requestIdleCallback's idle periods and timeouts.
 requestidlecallback/

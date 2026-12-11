@@ -37,6 +37,7 @@ tracing.workspace = true
 trace_event.workspace = true
 url.workspace = true
 v8.workspace = true
+webcrypto.workspace = true
 
 [dev-dependencies]
 # `toDataURL`'s URLs, which the canvas tests decode.

@@ -1,0 +1,132 @@
+# Stage 1 mutation spec for RFC 0193 (deleted once RFC 0193 completes).
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "web_crypto::"]
+timeout = 180
+
+[[mutant]]
+name = "webcrypto_sha1_mapped_to_sha256"
+file = "crates/webcrypto/src/lib.rs"
+from = '''Self::Sha1 => &digest::SHA1_FOR_LEGACY_USE_ONLY,'''
+to = '''Self::Sha1 => &digest::SHA256,'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "webcrypto_sha384_mapped_to_sha512"
+file = "crates/webcrypto/src/lib.rs"
+from = '''Self::Sha384 => &digest::SHA384,'''
+to = '''Self::Sha384 => &digest::SHA512,'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "webcrypto_ascii_case_folding_disabled"
+file = "crates/webcrypto/src/lib.rs"
+from = '''if name.eq_ignore_ascii_case("SHA-256") {'''
+to = '''if name == "SHA-256" {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "webcrypto_unicode_uppercase_instead_of_ascii"
+file = "crates/webcrypto/src/lib.rs"
+from = '''        } else if name.eq_ignore_ascii_case("SHA-256") {'''
+to = '''        } else if name.to_uppercase() == "SHA-256" {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "webcrypto_usages_contains_uses_any_bit"
+file = "crates/webcrypto/src/lib.rs"
+from = '''(self.0 & other.0) == other.0'''
+to = '''(self.0 | other.0) == other.0'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "webcrypto_usages_canonical_order_swapped"
+file = "crates/webcrypto/src/lib.rs"
+from = '''        (Self::ENCRYPT, "encrypt"),
+        (Self::DECRYPT, "decrypt"),
+        (Self::SIGN, "sign"),'''
+to = '''        (Self::SIGN, "sign"),
+        (Self::DECRYPT, "decrypt"),
+        (Self::ENCRYPT, "encrypt"),'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "webcrypto_usages_from_name_ignores_case"
+file = "crates/webcrypto/src/lib.rs"
+from = '''.find_map(|&(flag, label)| (label == name).then_some(flag))'''
+to = '''.find_map(|&(flag, label)| label.eq_ignore_ascii_case(name).then_some(flag))'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "dom_subtle_crypto_not_cached_same_object"
+file = "crates/dom/src/crypto.rs"
+from = '''        if let Some(subtle) = context.subtle_crypto.get(self.gc) {
+            return subtle;
+        }'''
+to = '''        if let Some(_subtle) = context.subtle_crypto.get(self.gc) {
+            let _ = _subtle;
+        }'''
+
+[[mutant]]
+name = "dom_request_crypto_skips_immediate_submitter"
+file = "crates/dom/src/crypto.rs"
+from = '''        if let Some(submitter) = &self.changes.crypto_submitter {
+            submitter(job);
+        } else {'''
+to = '''        if let Some(_submitter) = &self.changes.crypto_submitter {
+            let mut jobs = self.changes.crypto_jobs.take(); jobs.push(job); self.changes.crypto_jobs.set(jobs);
+        } else {'''
+
+[[mutant]]
+name = "dom_request_crypto_reuses_job_id"
+file = "crates/dom/src/crypto.rs"
+from = '''let id = self.changes.crypto_jobs_made.get().wrapping_add(1);'''
+to = '''let id = 1;'''
+
+[[mutant]]
+name = "dom_api_validate_key_format_accepts_unknown"
+file = "crates/dom_api/src/crypto.rs"
+from = '''"raw" | "pkcs8" | "spki" | "jwk" => Ok(()),'''
+to = '''"raw" | "pkcs8" | "spki" | "jwk" | "bogus" => Ok(()),'''
+
+[[mutant]]
+name = "dom_js_algorithm_allows_undefined_name"
+file = "crates/dom_js/src/crypto.rs"
+from = '''        if name_val.is_undefined() {'''
+to = '''        if false && name_val.is_undefined() {'''
+
+[[mutant]]
+name = "dom_js_key_usages_skips_iterator_close"
+file = "crates/dom_js/src/crypto.rs"
+from = '''            close_iterator_on_error(scope, iterator);'''
+to = '''            let _ = iterator;'''
+
+[[mutant]]
+name = "dom_js_key_algorithm_skips_cache_read"
+file = "crates/dom_js/src/crypto.rs"
+from = '''            let cached = no_gc.strong_value(cx.crypto_key_algorithm_edge(key_ref));'''
+to = '''            let cached: Option<v8::Local<'s, v8::Value>> = None;'''
+
+[[mutant]]
+name = "dom_js_key_usages_skips_cache_read"
+file = "crates/dom_js/src/crypto.rs"
+from = '''            let cached = no_gc.strong_value(cx.crypto_key_usages_edge(key_ref));'''
+to = '''            let cached: Option<v8::Local<'s, v8::Value>> = None;'''
+
+[[mutant]]
+name = "dom_js_key_usages_not_frozen"
+file = "crates/dom_js/src/crypto.rs"
+from = '''    array.set_integrity_level(scope, v8::IntegrityLevel::Frozen)?;'''
+to = '''    let _ = array;'''
+
+[[mutant]]
+name = "renderer_crypto_worker_drops_worker_delivery"
+file = "crates/renderer/src/crypto_worker.rs"
+from = '''                if let Some(tasks) = to_worker.upgrade() {'''
+to = '''                if let Some(_tasks) = Option::<Arc<WorkerScheduler>>::None { let tasks = _tasks;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "crypto_worker::"]
+
+[[mutant]]
+name = "renderer_crypto_worker_spawns_eagerly"
+file = "crates/renderer/src/crypto_worker.rs"
+from = '''            thread: Mutex::new(None),'''
+to = '''            thread: Mutex::new(Some(spawn_worker())),'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "crypto_worker::"]

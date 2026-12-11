@@ -151,6 +151,8 @@ fn a_guest_gets_the_plain_members() {
             "PerformanceNavigation",
             "URL",
             "URLSearchParams",
+            "CryptoKey",
+            "SubtleCrypto",
             "Crypto",
             "UserActivation",
             "History",

@@ -61,6 +61,7 @@ use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerT
 pub type WorkerEngineMake = fn(EngineSettings, dom::WorkerKind) -> Box<dyn WorkerEngine>;
 
 use crate::canvas_encoder::CanvasEncoder;
+use crate::crypto_worker::CryptoWorker;
 use crate::render_thread::SystemFontSource;
 use crate::task_queue::MainThreadScheduler;
 
@@ -244,6 +245,11 @@ pub(crate) enum WorkerTask {
         id: u64,
         bitmap: Option<Box<canvas::bitmap::ImageBitmapData>>,
     },
+    /// From the shared `CryptoWorker` thread: finished `SubtleCrypto` job `id`.
+    CryptoReady {
+        id: u64,
+        outcome: Box<dom::CryptoOutcome>,
+    },
     /// From the owning local root's compositor `ProxyImpl`: a `BeginFrame`
     /// tick carrying the compositor-captured instant shared across observers.
     BeginFrame { frame_time: std::time::Instant },
@@ -273,6 +279,7 @@ impl WorkerTask {
             Self::PortMessages
             | Self::CanvasEncoded { .. }
             | Self::ImageBitmapReady { .. }
+            | Self::CryptoReady { .. }
             | Self::BeginFrame { .. }
             | Self::PlatformTasks(dom_api::PlatformTaskPriority::Normal) => WorkerQueue::Internal,
             Self::PlatformTasks(dom_api::PlatformTaskPriority::Low) => {
@@ -458,6 +465,7 @@ pub(crate) struct Workers {
     /// Process-wide lazy background encoder shared by `toBlob` and
     /// `OffscreenCanvas.convertToBlob`.
     canvas_encoder: Arc<CanvasEncoder>,
+    crypto_worker: Arc<CryptoWorker>,
     blob_transport: Arc<crate::blob::RendererBlobTransport>,
     scheduler: Arc<MainThreadScheduler>,
     /// The browser's end: told of each worker as it starts and goes; what
@@ -498,6 +506,7 @@ impl Workers {
         agent: Agent,
         fonts: WorkerFonts,
         canvas_encoder: Arc<CanvasEncoder>,
+        crypto_worker: Arc<CryptoWorker>,
         blob_transport: Arc<crate::blob::RendererBlobTransport>,
         scheduler: Arc<MainThreadScheduler>,
         to_browser: BrowserSender,
@@ -510,6 +519,7 @@ impl Workers {
             agent,
             fonts,
             canvas_encoder,
+            crypto_worker,
             blob_transport,
             scheduler,
             to_browser,
@@ -656,6 +666,7 @@ impl Workers {
                 let agent = self.agent.clone();
                 let fonts = self.fonts.clone();
                 let canvas_encoder = self.canvas_encoder.clone();
+                let crypto_worker = self.crypto_worker.clone();
                 let blob_transport = self.blob_transport.clone();
                 let to_browser = self.to_browser.clone();
                 let owner = self.home;
@@ -669,6 +680,7 @@ impl Workers {
                         agent,
                         fonts,
                         canvas_encoder,
+                        crypto_worker,
                         blob_transport,
                         make: engine,
                         settings,
@@ -765,6 +777,7 @@ pub(crate) struct SharedWorkers {
     agent: Agent,
     fonts: WorkerFonts,
     canvas_encoder: Arc<CanvasEncoder>,
+    crypto_worker: Arc<CryptoWorker>,
     blob_transport: Arc<crate::blob::RendererBlobTransport>,
     scheduler: Arc<MainThreadScheduler>,
     to_browser: BrowserSender,
@@ -783,6 +796,7 @@ impl SharedWorkers {
         agent: Agent,
         fonts: WorkerFonts,
         canvas_encoder: Arc<CanvasEncoder>,
+        crypto_worker: Arc<CryptoWorker>,
         blob_transport: Arc<crate::blob::RendererBlobTransport>,
         scheduler: Arc<MainThreadScheduler>,
         to_browser: BrowserSender,
@@ -793,6 +807,7 @@ impl SharedWorkers {
             agent,
             fonts,
             canvas_encoder,
+            crypto_worker,
             blob_transport,
             scheduler,
             to_browser,
@@ -832,6 +847,7 @@ impl SharedWorkers {
                 let agent = self.agent.clone();
                 let fonts = self.fonts.clone();
                 let canvas_encoder = self.canvas_encoder.clone();
+                let crypto_worker = self.crypto_worker.clone();
                 let blob_transport = self.blob_transport.clone();
                 move || {
                     run_shared(SharedWorkerThread {
@@ -841,6 +857,7 @@ impl SharedWorkers {
                         agent,
                         fonts,
                         canvas_encoder,
+                        crypto_worker,
                         blob_transport,
                         make: engine,
                         settings,
@@ -1320,6 +1337,7 @@ struct WorkerThread {
     agent: Agent,
     fonts: WorkerFonts,
     canvas_encoder: Arc<CanvasEncoder>,
+    crypto_worker: Arc<CryptoWorker>,
     blob_transport: Arc<crate::blob::RendererBlobTransport>,
     make: WorkerEngineMake,
     settings: EngineSettings,
@@ -1352,6 +1370,7 @@ fn run(thread: WorkerThread) {
         agent,
         fonts,
         canvas_encoder,
+        crypto_worker,
         blob_transport,
         make,
         settings,
@@ -1373,6 +1392,7 @@ fn run(thread: WorkerThread) {
         fonts.clone(),
         to_browser.clone(),
         scheduler.clone(),
+        &crypto_worker,
     );
     // Terminated before its engine was there to stop.
     if shared.stopping() {
@@ -1503,6 +1523,7 @@ fn run(thread: WorkerThread) {
         agent,
         fonts,
         canvas_encoder.clone(),
+        crypto_worker.clone(),
         blob_transport,
         scheduler.clone(),
         to_browser.clone(),
@@ -1585,6 +1606,7 @@ struct SharedWorkerThread {
     agent: Agent,
     fonts: WorkerFonts,
     canvas_encoder: Arc<CanvasEncoder>,
+    crypto_worker: Arc<CryptoWorker>,
     blob_transport: Arc<crate::blob::RendererBlobTransport>,
     make: WorkerEngineMake,
     settings: EngineSettings,
@@ -1602,6 +1624,7 @@ fn run_shared(thread: SharedWorkerThread) {
         agent,
         fonts,
         canvas_encoder,
+        crypto_worker,
         blob_transport,
         make,
         settings,
@@ -1620,6 +1643,7 @@ fn run_shared(thread: SharedWorkerThread) {
         fonts.clone(),
         to_browser.clone(),
         scheduler.clone(),
+        &crypto_worker,
     );
     if shared.stopping() {
         return;
@@ -1707,6 +1731,7 @@ fn run_shared(thread: SharedWorkerThread) {
         agent,
         fonts,
         canvas_encoder.clone(),
+        crypto_worker.clone(),
         blob_transport,
         scheduler.clone(),
         to_browser.clone(),
@@ -1801,6 +1826,7 @@ fn setup_worker_engine(
     fonts: WorkerFonts,
     to_browser: BrowserSender,
     scheduler: Arc<MainThreadScheduler>,
+    crypto_worker: &Arc<CryptoWorker>,
 ) -> (
     Box<dyn WorkerEngine>,
     Arc<crate::task_queue::PlatformTasksPosted>,
@@ -1826,6 +1852,7 @@ fn setup_worker_engine(
             }
         }));
     }
+    engine.set_crypto_submitter(crypto_worker.worker_submitter(Arc::downgrade(tasks)));
     *shared
         .terminator
         .lock()
@@ -2038,6 +2065,9 @@ fn run_worker_loop(
             WorkerTask::CanvasEncoded { id, file } => engine.canvas_encoded(id, file),
             WorkerTask::ImageBitmapReady { id, bitmap } => {
                 engine.image_bitmap_ready(id, bitmap.map(|b| *b));
+            }
+            WorkerTask::CryptoReady { id, outcome } => {
+                engine.crypto_ready(id, *outcome);
             }
             WorkerTask::BeginFrame { frame_time } => {
                 engine.run_animation_frames(frame_time);
@@ -2393,6 +2423,10 @@ mod tests {
 
         fn set_task_waker(&mut self, _: dom::TaskWaker) {}
 
+        fn set_crypto_submitter(&mut self, _: dom::CryptoSubmitter) {}
+
+        fn crypto_ready(&mut self, _: u64, _: dom::CryptoOutcome) {}
+
         fn run_dom_task(&mut self, _: u64) -> bool {
             false
         }
@@ -2438,6 +2472,7 @@ mod tests {
             Agent::default(),
             WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
             Arc::new(CanvasEncoder::new(scheduler.clone())),
+            Arc::new(CryptoWorker::new(scheduler.clone())),
             Arc::new(crate::blob::RendererBlobTransport::new(to_browser.clone())),
             scheduler,
             to_browser,

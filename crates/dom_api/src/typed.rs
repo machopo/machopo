@@ -1854,6 +1854,31 @@ pub trait Front: DictFront {
         let _ = (id, existing);
         unreachable!("a front end binding a member giving a pending promise makes it")
     }
+    /// Reads a Web Crypto `AlgorithmIdentifier` (`(object or DOMString)`) at
+    /// `index` and returns its normalized `name` candidate without folding case.
+    fn crypto_algorithm_name_arg(&mut self, index: usize) -> Option<String> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `SubtleCrypto` reads algorithm identifiers")
+    }
+    /// Reads a Web Crypto `sequence<KeyUsage>` iterable at `index`.
+    fn crypto_key_usages_arg(&mut self, index: usize) -> Option<webcrypto::KeyUsages> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `SubtleCrypto` reads key usage lists")
+    }
+    /// Returns the lazily created, cached plain JS `CryptoKey.algorithm` object.
+    fn finish_crypto_key_algorithm(&mut self, key: Persistent<dom::CryptoKey>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = key;
+        unreachable!("a front end binding `CryptoKey.algorithm` materializes the cached object")
+    }
+    /// Returns the lazily created, cached frozen JS `CryptoKey.usages` array.
+    fn finish_crypto_key_usages(&mut self, key: Persistent<dom::CryptoKey>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = key;
+        unreachable!("a front end binding `CryptoKey.usages` materializes the cached frozen array")
+    }
     /// A new promise resolved with the definition's constructor
     /// (`whenDefined()`'s of a name that is defined).
     fn finish_resolved_constructor(
@@ -3045,6 +3070,13 @@ pub trait ScriptHost {
     fn resolve_promise_with_read(&mut self, promise: u64, read: dom::BlobRead) {
         let _ = (promise, read);
         unreachable!("a host reading blobs resolves their promises")
+    }
+
+    /// Settles the DOM's pending `SubtleCrypto` promise numbered `promise`
+    /// with the finished off-thread `outcome`.
+    fn settle_crypto_promise(&mut self, promise: u64, outcome: dom::CryptoOutcome) {
+        let _ = (promise, outcome);
+        unreachable!("a host running Web Crypto jobs settles their promises")
     }
 
     /// Starts an asynchronous remote blob stream read (used by `FileReader`).
@@ -8297,6 +8329,205 @@ impl ObjectType for dom::Crypto {
     }
 }
 
+impl ObjectType for dom::SubtleCrypto {
+    type Ref<'gc> = Gc<'gc, dom::SubtleCrypto>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::SubtleCrypto>(cx)
+            .expect("the front end's checks: `this` is a subtle crypto")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::SubtleCrypto(object)
+    }
+}
+
+impl ObjectType for dom::CryptoKey {
+    type Ref<'gc> = Gc<'gc, dom::CryptoKey>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::CryptoKey>(cx)
+            .expect("the front end's checks: `this` is a crypto key")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::CryptoKey(object)
+    }
+
+    fn take_arg<F: Front>(front: &mut F, index: usize, interface: &str) -> Option<Option<F::Node>> {
+        front.object_arg::<dom::CryptoKey>(index, interface)
+    }
+
+    fn arg<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, taken: &O::Node) -> Self::Ref<'gc> {
+        op.object::<dom::CryptoKey>(cx, taken)
+    }
+}
+
+/// Web Crypto `AlgorithmIdentifier` (`(object or DOMString)`) normalized down
+/// to its raw `name` string without case folding.
+pub struct CryptoAlgorithmName;
+
+impl ArgType for CryptoAlgorithmName {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = String;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = String;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<String> {
+        front.crypto_algorithm_name_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a String,
+        _: usize,
+    ) -> Result<String, ApiError> {
+        Ok(taken.clone())
+    }
+}
+
+/// Web Crypto `sequence<KeyUsage>` converted eagerly during WebIDL argument
+/// processing into a compact bitset.
+pub struct CryptoKeyUsagesArg;
+
+impl ArgType for CryptoKeyUsagesArg {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = webcrypto::KeyUsages;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = webcrypto::KeyUsages;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<webcrypto::KeyUsages> {
+        front.crypto_key_usages_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a webcrypto::KeyUsages,
+        _: usize,
+    ) -> Result<webcrypto::KeyUsages, ApiError> {
+        Ok(*taken)
+    }
+}
+
+/// Required `(BufferSource or JsonWebKey)` slot for `SubtleCrypto.importKey`.
+pub struct CryptoKeyDataArg;
+
+impl ArgType for CryptoKeyDataArg {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = ();
+    type Param<'a, 'gc, T: FrontTypes + 'a> = ();
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<()> {
+        let _ = front.any_arg(index);
+        Some(())
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        _: &'a (),
+        _: usize,
+    ) -> Result<(), ApiError> {
+        Ok(())
+    }
+}
+
+/// Optional nullable `unsigned long?` (`SubtleCrypto.deriveBits`'s `length`).
+pub struct OptionalNullableU32;
+
+impl ArgType for OptionalNullableU32 {
+    const DESC: TypeDesc = TypeDesc::NullableU32;
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = Option<u32>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<u32>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<u32>> {
+        if index >= front.arg_count() || front.is_null_or_undefined(index) {
+            return Some(None);
+        }
+        front.u32_arg(index).map(Some)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Option<u32>,
+        _: usize,
+    ) -> Result<Option<u32>, ApiError> {
+        Ok(*taken)
+    }
+}
+
+/// Pending `Promise<any>` returned by `SubtleCrypto` operations; reuses the
+/// shared pending resolver table via `Front::finish_pending_promise`.
+pub struct PendingCryptoPromise;
+
+impl RetType for PendingCryptoPromise {
+    const DESC: TypeDesc = TypeDesc::Promise("any");
+    type Ret<'gc> = u64;
+    no_prepared!();
+    type Pending<F: FrontTypes> = u64;
+
+    #[inline(always)]
+    fn give<'gc, O: OpFront>(_: &mut O, _: &ApiCx<'_, 'gc>, promise: u64) -> u64 {
+        promise
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, promise: u64) {
+        front.finish_pending_promise(promise, false);
+    }
+}
+
+/// Lazily initialized, cached plain JS `CryptoKey.algorithm` object.
+pub struct CryptoKeyAlgorithm;
+
+impl RetType for CryptoKeyAlgorithm {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Gc<'gc, dom::CryptoKey>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Persistent<dom::CryptoKey>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        key: Gc<'gc, dom::CryptoKey>,
+    ) -> Persistent<dom::CryptoKey> {
+        Persistent::new(cx.gc, key)
+    }
+
+    fn finish<F: Front>(front: &mut F, key: Persistent<dom::CryptoKey>) {
+        front.finish_crypto_key_algorithm(key);
+    }
+}
+
+/// Lazily initialized, cached frozen JS `CryptoKey.usages` array.
+pub struct CryptoKeyUsages;
+
+impl RetType for CryptoKeyUsages {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Gc<'gc, dom::CryptoKey>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Persistent<dom::CryptoKey>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        key: Gc<'gc, dom::CryptoKey>,
+    ) -> Persistent<dom::CryptoKey> {
+        Persistent::new(cx.gc, key)
+    }
+
+    fn finish<F: Front>(front: &mut F, key: Persistent<dom::CryptoKey>) {
+        front.finish_crypto_key_usages(key);
+    }
+}
+
 impl ObjectType for dom::Navigator {
     type Ref<'gc> = Gc<'gc, dom::Navigator>;
 
@@ -9381,6 +9612,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             const { crate::declare::interface_index("URLSearchParams") }
         }
         ObjectRef::Crypto(_) => const { crate::declare::interface_index("Crypto") },
+        ObjectRef::SubtleCrypto(_) => const { crate::declare::interface_index("SubtleCrypto") },
+        ObjectRef::CryptoKey(_) => const { crate::declare::interface_index("CryptoKey") },
         ObjectRef::IdleDeadline(_) => const { crate::declare::interface_index("IdleDeadline") },
         ObjectRef::AbortController(_) => {
             const { crate::declare::interface_index("AbortController") }

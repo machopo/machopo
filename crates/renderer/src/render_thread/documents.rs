@@ -5035,6 +5035,13 @@ impl RenderThread {
             .mutate(|cx| cx.image_bitmap_ready(id, bitmap));
     }
 
+    pub(super) fn crypto_ready(&mut self, id: u64, outcome: dom::CryptoOutcome) {
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        engine.dom_mut().mutate(|cx| cx.crypto_ready(id, outcome));
+    }
+
     pub(super) fn run_platform_tasks(&mut self, priority: dom_api::PlatformTaskPriority) {
         let Some(engine) = &mut self.engine else {
             return;

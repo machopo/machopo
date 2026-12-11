@@ -3744,6 +3744,8 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::Url(url) => no_gc.wrap(cx.gc, wrapper, url),
         ObjectRef::UrlSearchParams(params) => no_gc.wrap(cx.gc, wrapper, params),
         ObjectRef::Crypto(crypto) => no_gc.wrap(cx.gc, wrapper, crypto),
+        ObjectRef::SubtleCrypto(subtle) => no_gc.wrap(cx.gc, wrapper, subtle),
+        ObjectRef::CryptoKey(key) => no_gc.wrap(cx.gc, wrapper, key),
         ObjectRef::IdleDeadline(deadline) => no_gc.wrap(cx.gc, wrapper, deadline),
         ObjectRef::AbortController(controller) => no_gc.wrap(cx.gc, wrapper, controller),
         ObjectRef::Headers(headers) => no_gc.wrap(cx.gc, wrapper, headers),

@@ -1669,6 +1669,8 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::Url(url) => url.erase(),
         ObjectRef::UrlSearchParams(params) => params.erase(),
         ObjectRef::Crypto(crypto) => crypto.erase(),
+        ObjectRef::SubtleCrypto(subtle) => subtle.erase(),
+        ObjectRef::CryptoKey(key) => key.erase(),
         ObjectRef::IdleDeadline(deadline) => deadline.erase(),
         ObjectRef::AbortController(controller) => controller.erase(),
         ObjectRef::Headers(headers) => headers.erase(),

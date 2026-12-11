@@ -46,6 +46,7 @@ dom_api_macros = { path = "crates/dom_api_macros" }
 dom_wasm = { path = "crates/dom_wasm" }
 dom_js = { path = "crates/dom_js" }
 canvas = { path = "crates/canvas" }
+webcrypto = { path = "crates/webcrypto" }
 html = { path = "crates/html" }
 css = { path = "crates/css" }
 animation = { path = "crates/animation" }
@@ -295,6 +296,13 @@ encoding_rs = "0.8"
 # `crypto.getRandomValues()`: the operating system's random numbers, as
 # Chromium's renderer takes them (BoringSSL's `RAND_bytes`, `getrandom(2)`).
 getrandom = "0.3"
+# `crypto.subtle` (`webcrypto`): safe API over the AWS-LC (BoringSSL fork)
+# version already brought into `Cargo.lock` by `reqwest`/`rustls`, avoiding
+# duplicate crypto stacks and keeping `unsafe` out of the crate.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+# Wiping secret key bytes inside `webcrypto::KeyData` on drop (already in
+# `Cargo.lock` through `aws-lc-rs`).
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # machopodriver: WebDriver's commands, types and capabilities
 # without its server (warp): the driver serves HTTP with hyper, which
 # reqwest already brings.

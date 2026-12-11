@@ -46,6 +46,11 @@ pub(crate) enum MainThreadTask {
         id: u64,
         bitmap: Option<Box<canvas::bitmap::ImageBitmapData>>,
     },
+    /// From the lazy Web Crypto thread: finished `SubtleCrypto` job `id`.
+    CryptoReady {
+        id: u64,
+        outcome: Box<dom::CryptoOutcome>,
+    },
     /// A streaming remote `Blob` `ipc::data_pipe` became readable or closed.
     BlobPipeReadable { read_id: u64 },
     /// A pull-driven streaming `fetch()` `ipc::data_pipe` became readable or closed.
@@ -720,6 +725,17 @@ impl MainThreadScheduler {
         );
     }
 
+    pub(crate) fn post_crypto_ready(&self, id: u64, outcome: dom::CryptoOutcome) {
+        let _ = self.post(
+            TaskQueue::Canvas,
+            MainThreadTask::CryptoReady {
+                id,
+                outcome: Box::new(outcome),
+            },
+            false,
+        );
+    }
+
     pub(crate) fn post_blob_pipe_readable(&self, read_id: u64) {
         let _ = self.post(
             TaskQueue::Browser,
@@ -1312,6 +1328,7 @@ mod tests {
             } => "raster failed".to_owned(),
             MainThreadTask::CanvasEncoded { id, .. } => format!("canvas {id}"),
             MainThreadTask::ImageBitmapReady { id, .. } => format!("image bitmap {id}"),
+            MainThreadTask::CryptoReady { id, .. } => format!("crypto {id}"),
             MainThreadTask::BlobPipeReadable { read_id } => format!("blob pipe {read_id}"),
             MainThreadTask::FetchStreamReadable { stream_id } => {
                 format!("fetch stream {stream_id}")

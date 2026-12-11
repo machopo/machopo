@@ -37,6 +37,7 @@ mod canvas_raster;
 mod child_process;
 mod clock;
 mod compositing;
+mod crypto_worker;
 mod document;
 mod fetch_stream;
 mod font_data;

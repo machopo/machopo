@@ -27,6 +27,7 @@ use layout::TextContext;
 
 use crate::canvas_encoder::CanvasEncoder;
 use crate::clock::Clock;
+use crate::crypto_worker::CryptoWorker;
 use crate::frame_widget::FrameWidget;
 use crate::loader::BlobUrls;
 use crate::navigation_timing::NavigationTiming;
@@ -602,6 +603,9 @@ struct ThreadState {
     shared: Rc<crate::frame_view::ThreadShared>,
     /// The thread the DOM's `toBlob` files are encoded on, once one is.
     canvas_encoder: Arc<CanvasEncoder>,
+    /// Lazy background thread executing normalized `SubtleCrypto` jobs shared
+    /// across windows and workers in this renderer process.
+    crypto_worker: Arc<CryptoWorker>,
     /// Per-renderer outbound transport shared with `PortBridge` and worker
     /// threads for adopting and releasing browser-managed `Blob` grants.
     blob_transport: Arc<crate::blob::RendererBlobTransport>,
@@ -866,6 +870,7 @@ impl RenderThread {
         };
         let worker_fonts = crate::worker_thread::WorkerFonts::new(test_fonts, shared_fonts);
         let canvas_encoder = Arc::new(CanvasEncoder::new(scheduler.clone()));
+        let crypto_worker = Arc::new(CryptoWorker::new(scheduler.clone()));
         let blob_transport = scheduler
             .port_bridge()
             .and_then(|bridge| bridge.blob_transport())
@@ -913,6 +918,7 @@ impl RenderThread {
             worker_agent.clone(),
             worker_fonts.clone(),
             canvas_encoder.clone(),
+            crypto_worker.clone(),
             Arc::clone(&blob_transport),
             scheduler.clone(),
             to_browser.clone(),
@@ -926,6 +932,7 @@ impl RenderThread {
             worker_agent,
             worker_fonts,
             canvas_encoder.clone(),
+            crypto_worker.clone(),
             Arc::clone(&blob_transport),
             scheduler.clone(),
             to_browser.clone(),
@@ -949,6 +956,7 @@ impl RenderThread {
             thread: ThreadState {
                 shared,
                 canvas_encoder,
+                crypto_worker,
                 blob_transport,
                 blob_readers,
                 fetch_streams,
@@ -1348,6 +1356,10 @@ impl RenderThread {
             }
             MainThreadTask::ImageBitmapReady { id, bitmap } => {
                 self.image_bitmap_ready(id, bitmap.map(|b| *b));
+                true
+            }
+            MainThreadTask::CryptoReady { id, outcome } => {
+                self.crypto_ready(id, *outcome);
                 true
             }
             MainThreadTask::BlobPipeReadable { read_id } => {

@@ -1,0 +1,19 @@
+[package]
+name = "webcrypto"
+description = "Engine-independent Web Cryptography API core backed by aws-lc-rs safe APIs (Chromium's components/webcrypto)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No doc examples: skip rustdoc's pass in `cargo test`.
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+zeroize.workspace = true

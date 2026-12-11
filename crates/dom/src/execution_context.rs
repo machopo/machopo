@@ -79,6 +79,8 @@ pub struct ExecutionContext {
     pub(crate) blob_reads: LocalExternal<Cell<BlobReads>>,
     /// Its `crypto`, once asked for.
     pub(crate) crypto: Member<crate::Crypto>,
+    /// Its `crypto.subtle`, once asked for.
+    pub(crate) subtle_crypto: Member<crate::SubtleCrypto>,
     /// Its `performance`, once asked for (`performance`).
     pub(crate) performance: Member<crate::EventTargetImpl>,
     /// Whether it reports an exception now (HTML's "in error reporting
@@ -125,6 +127,7 @@ impl<'gc> Cx<'_, 'gc> {
                 indexed_db: None,
                 blob_reads: LocalExternal::new(Cell::new(Vec::new())),
                 crypto: None,
+                subtle_crypto: None,
                 performance: None,
                 reporting: Cell::new(false),
                 cross_origin_isolated: Cell::new(false),

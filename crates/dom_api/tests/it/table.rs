@@ -89,6 +89,8 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "PerformanceNavigation",
             "URL",
             "URLSearchParams",
+            "CryptoKey",
+            "SubtleCrypto",
             "Crypto",
             "UserActivation",
             "History",
@@ -435,6 +437,8 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "PerformanceNavigation"
                 | "URL"
                 | "URLSearchParams"
+                | "CryptoKey"
+                | "SubtleCrypto"
                 | "Crypto"
                 | "File"
                 | "FileReader"
@@ -535,6 +539,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "CanvasGradient",
             "CanvasPattern",
             "Crypto",
+            "CryptoKey",
             "CustomEvent",
             "DOMRect",
             "DOMRectReadOnly",
@@ -580,6 +585,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "PromiseRejectionEvent",
             "Request",
             "Response",
+            "SubtleCrypto",
             "TextDecoder",
             "TextEncoder",
             "TextMetrics",

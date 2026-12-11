@@ -43,6 +43,8 @@ rustc-hash.workspace = true
 site.workspace = true
 # An `<img>`'s `src` resolved against its document's URL (`image`).
 url.workspace = true
+# Immutable `CryptoKey` backing data and normalized `SubtleCrypto` jobs (`crypto.rs`).
+webcrypto.workspace = true
 
 [build-dependencies]
 # Precomputes `css::selector::name_hash` (`LOWER_HASHES`) for every fixed name

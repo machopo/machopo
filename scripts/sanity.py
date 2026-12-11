@@ -270,7 +270,7 @@ def cmd_spans(args: argparse.Namespace) -> int:
 RENDERER_SIDE = {
     "gfx", "text", "renderer", "compositor", "compositor_paint", "raster", "paint", "layout", "style_resolver", "style", "css",
     "html", "computed_style", "bindings",
-    "dom", "dom_api", "dom_api_macros", "dom_js",
+    "dom", "dom_api", "dom_api_macros", "dom_js", "webcrypto",
     "dom_wasm",
 }
 # What they must not depend on: the browser's side.

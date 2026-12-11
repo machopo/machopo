@@ -1229,6 +1229,7 @@ dependencies = [
  "site",
  "tracing",
  "url",
+ "webcrypto",
 ]
 
 [[package]]
@@ -1258,6 +1259,7 @@ dependencies = [
  "trace_event",
  "tracing",
  "url",
+ "webcrypto",
 ]
 
 [[package]]
@@ -1294,6 +1296,7 @@ dependencies = [
  "tracing",
  "url",
  "v8",
+ "webcrypto",
 ]
 
 [[package]]
@@ -4171,6 +4174,7 @@ dependencies = [
  "trace_event",
  "tracing",
  "url",
+ "webcrypto",
 ]
 
 [[package]]
@@ -6398,6 +6402,14 @@ dependencies = [
  "phf_codegen 0.14.0",
  "string_cache",
  "string_cache_codegen",
+]
+
+[[package]]
+name = "webcrypto"
+version = "0.0.1"
+dependencies = [
+ "aws-lc-rs",
+ "zeroize",
 ]
 
 [[package]]
