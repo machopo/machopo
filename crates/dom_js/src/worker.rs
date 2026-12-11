@@ -662,6 +662,30 @@ impl WorkerEngine for V8WorkerEngine {
         self.state().dom.mutate(|cx| cx.crypto_ready(id, outcome));
     }
 
+    fn set_websocket_id_counter(&mut self, ids: std::sync::Arc<base::AtomicSequenceNumber<u64>>) {
+        self.state().dom.set_websocket_id_counter(ids);
+    }
+
+    fn set_websocket_submitter(&mut self, submitter: dom::WebSocketSubmitter) {
+        self.state().dom.set_websocket_submitter(submitter);
+    }
+
+    fn queue_websocket_event(&mut self, socket_id: u64, event: dom::WebSocketEvent) -> bool {
+        self.state()
+            .dom
+            .mutate(|cx| cx.queue_websocket_event(socket_id, event))
+    }
+
+    fn abort_all_websockets(&mut self) {
+        let Some(global) = self.global.clone() else {
+            return;
+        };
+        self.state().dom.mutate(|cx| {
+            let context = cx.worker_global_context(global.get(cx.gc));
+            cx.abort_context_websockets(context);
+        });
+    }
+
     fn run_dom_task(&mut self, number: u64) -> bool {
         let Some(global) = self.global.clone() else {
             return false;

@@ -142,6 +142,7 @@ priority
 propertyName
 pseudoElement
 quality
+reason
 redirect
 referrer
 referrerPolicy
@@ -182,6 +183,7 @@ unique
 url
 view
 w
+wasClean
 weight
 which
 width

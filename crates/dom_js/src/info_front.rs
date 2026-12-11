@@ -2390,6 +2390,17 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.xhr_body_arg(index))
     }
 
+    fn websocket_protocols_arg(&mut self, index: usize) -> Option<Vec<String>> {
+        self.with_scoped(|scoped| scoped.websocket_protocols_arg(index))
+    }
+
+    fn websocket_send_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<dom_api::typed::WebSocketSendArg<v8::Local<'s, v8::Object>>> {
+        self.with_scoped(|scoped| scoped.websocket_send_arg(index))
+    }
+
     /// Live unshared, fixed-length `Uint8ClampedArray`s are accepted with no
     /// scope (`fixed_unshared_view_byte_length` checks the backing store
     /// without allocating on V8's heap). Zero-length (possibly detached or

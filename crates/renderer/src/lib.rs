@@ -59,6 +59,7 @@ mod task_queue;
 #[cfg(test)]
 mod testing;
 mod web_fonts;
+mod websocket;
 mod worker_thread;
 
 pub use child_process::{ChildExit, ChildInit, run_child_process};

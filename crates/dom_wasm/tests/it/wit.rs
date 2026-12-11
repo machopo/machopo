@@ -314,6 +314,8 @@ fn a_guest_gets_the_plain_members() {
             "FontFace",
             "FontFaceSet",
             "FontFaceSetLoadEvent",
+            "CloseEvent",
+            "WebSocket",
         ]
     );
     for interface in interfaces {

@@ -119,6 +119,7 @@ mod ui_event;
 mod url;
 mod user_action;
 mod wake_lock;
+mod websocket;
 mod window;
 mod worker;
 mod worker_global;
@@ -278,6 +279,10 @@ pub use user_action::{
     MOUSE_POINTER_ID, PointerCaptureError, PointerCaptureState, PointerCaptureStep,
 };
 pub use wake_lock::{WakeLock, WakeLockSentinelData};
+pub use websocket::{
+    CloseEventData, CloseEventFields, WebSocketBinaryType, WebSocketCommand, WebSocketData,
+    WebSocketEvent, WebSocketReadyState, WebSocketSendPayload, WebSocketState, WebSocketSubmitter,
+};
 pub use window::{
     AnimationFrame, DueNativeTimer, ElementTask, ElementTaskKind, Location, MAX_WRITE_DEPTH,
     NativeAction, NativeTimer, Timer, TimerState, Window,
@@ -1249,6 +1254,12 @@ struct Changes {
     crypto_pending: std::cell::RefCell<rustc_hash::FxHashMap<u64, crypto::PendingCrypto>>,
     crypto_jobs: Cell<Vec<webcrypto::CryptoJob>>,
     crypto_submitter: Option<crypto::CryptoSubmitter>,
+    /// Active `WebSocket` targets keyed by per-renderer `socket_id`, mirroring
+    /// each `ExecutionContext::websockets` strong list for O(1) event queueing.
+    websocket_ids: websocket::WebSocketIdSource,
+    websockets_active: std::cell::RefCell<rustc_hash::FxHashMap<u64, Persistent<EventTargetImpl>>>,
+    websocket_commands: Cell<Vec<websocket::WebSocketCommand>>,
+    websocket_submitter: Option<websocket::WebSocketSubmitter>,
     /// Placeholder-linked `OffscreenCanvas` objects modified during the current
     /// task that need to commit their latest frame to their `<canvas>`.
     dirty_placeholders: Cell<Option<Persistent<HeapVector<EventTargetImpl>>>>,

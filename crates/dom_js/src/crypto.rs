@@ -283,7 +283,7 @@ fn read_optional_u32_length<'s>(
     read_enforced_uint(scope, value, u32::MAX, "length").map(Some)
 }
 
-fn read_string_sequence(
+pub(crate) fn read_string_sequence(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
     type_name: &str,
@@ -297,6 +297,15 @@ fn read_string_sequence(
     };
     let iter_sym = v8::Symbol::get_iterator(scope);
     let method = object.get(scope, iter_sym.into())?;
+    read_string_sequence_with_method(scope, object, method, type_name)
+}
+
+pub(crate) fn read_string_sequence_with_method(
+    scope: &mut v8::PinScope<'_, '_>,
+    object: v8::Local<'_, v8::Object>,
+    method: v8::Local<'_, v8::Value>,
+    type_name: &str,
+) -> Option<Vec<String>> {
     let Ok(iter_fn) = v8::Local::<v8::Function>::try_from(method) else {
         crate::throw_type_error(
             scope,

@@ -448,6 +448,51 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         state.caches.streams.drop_stream_port(callback_id);
     }
 
+    fn websocket_message_value(
+        &mut self,
+        global: &dom::GlobalRoot,
+        data: dom_api::typed::WebSocketMessageData,
+    ) -> Option<Self::Value> {
+        let realm = match global {
+            dom::GlobalRoot::Window(window) => {
+                let (state, _) = self.scope.state();
+                let document = state
+                    .dom
+                    .read(|cx| cx.node_id(cx.window_document(window.get(cx.gc))));
+                state
+                    .frames
+                    .of_document(&state.dom, document)
+                    .map(|frame| frame.engine.context.clone())
+            }
+            dom::GlobalRoot::WorkerGlobal(_) => None,
+        };
+        let scope = self.scope.scope();
+        let context = match &realm {
+            Some(realm) => v8::Local::new(scope, realm),
+            None => scope.get_current_context(),
+        };
+        let scope = &mut v8::ContextScope::new(scope, context);
+        match data {
+            dom_api::typed::WebSocketMessageData::Text(text) => {
+                v8::String::new(scope, &text).map(Into::into)
+            }
+            dom_api::typed::WebSocketMessageData::Blob(blob) => {
+                let mut scope = crate::state::scope(scope)?;
+                let have = {
+                    let (state, mut no_gc) = scope.state();
+                    state
+                        .dom
+                        .read(|cx| have(&mut no_gc, cx, ObjectRef::Blob(blob.get(cx.gc))))
+                };
+                Some(wrap(&mut scope, have).into())
+            }
+            dom_api::typed::WebSocketMessageData::ArrayBuffer(bytes) => {
+                let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+                Some(v8::ArrayBuffer::with_backing_store(scope, &store).into())
+            }
+        }
+    }
+
     fn call_animation_frame(
         &mut self,
         _: &dom::GlobalRoot,

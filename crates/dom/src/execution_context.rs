@@ -71,6 +71,9 @@ pub struct ExecutionContext {
     /// Its active `XMLHttpRequest`s in flight (`xhr`): alive until settled
     /// (Blink's `XMLHttpRequest::HasPendingActivity`).
     pub(crate) xhrs: Member<HeapVector<crate::EventTargetImpl>>,
+    /// Its active `WebSocket`s (`websocket`): alive until `close` finishes
+    /// dispatching or the execution context is discarded.
+    pub(crate) websockets: Member<HeapVector<crate::EventTargetImpl>>,
     /// Lazily allocated IndexedDB factory and GC roots (`indexed_db`).
     pub(crate) indexed_db: Member<crate::IdbContextData>,
     /// The blob reads queued (`text()`, `arrayBuffer()`, `bytes()`), by
@@ -124,6 +127,7 @@ impl<'gc> Cx<'_, 'gc> {
                 fetches: None,
                 workers: None,
                 xhrs: None,
+                websockets: None,
                 indexed_db: None,
                 blob_reads: LocalExternal::new(Cell::new(Vec::new())),
                 crypto: None,

@@ -172,10 +172,13 @@ ws.addEventListener("close", (ev) => {
 - **5A（2026-12-11）**：分 3 個階段實作（第 1 段網路核心與 Browser／IPC 邊界、第 2 段 DOM／JS 與 `renderer` 端到端整合、第 3 段 WPT 納管／示範情境／文件收尾），每段各自驗證並執行 mutation test。不選 `5B`（2 段）與 `5C`（4 段）。
 - **1-1A（2026-12-11）**：Mixed content 與 Fetch §2.9 bad port 均於 Browser／`net` 握手前統一非同步拒絕（當來源 `origin` 或 `top_frame_origin` 為 potentially trustworthy 且目標 `ws:` 非 potentially trustworthy 時阻擋，`localhost`、`*.localhost`、`127.0.0.1`、`[::1]` 放行），直接回覆異常關閉 `Closed { failed: true, was_clean: false, code: 1006, reason: "" }`（對齊現行 WHATWG Mixed Content Level 2、Fetch §2.9、Chrome 與所釘 WPT `websockets/mixed-content.https.any.js`、`websockets/Create-blocked-port.any.js`）。不選 `1-1B`（建構期同步拋 `SecurityError`）。
 - **1-2A（2026-12-11）**：Browser 端複用 `crates/browser/src/render_process_host.rs` 既有的 `(loader: u64, worker: Option<WorkerToken>)` → `LoaderParams` 權威查表，並將 `WebSocketHost` 作為 per-renderer 狀態掛在 `IoThreadHost` 上（各自維護 `socket_id -> ActiveSocket`、上限 `255` 與雙向 `2 MiB` quota，於 `IoThreadHost` 釋放或 worker 停止時中止對應連線）；`rustls` 設定在 `crates/net` 透過既有 `rustls-platform-verifier` 合併 `additional_trust_anchors` 並將 ALPN 固定為 `["http/1.1"]`。不選 `1-2B`（`StoragePartition` 集中式 `WebSocketHost`）。
+- **2-1A（2026-12-11）**：`dom` → `renderer::WebSocketManager` 的出站指令採即時推入 callback（`dom::WebSocketSubmitter` 與 `Dom::set_websocket_submitter`，比照 `CryptoSubmitter`；未安裝時退回 `dom.changes` 並提供 `take_websocket_commands()` 供 `dom_js` 測試使用），不選 `2-1B`（event-loop turn 結尾拉取佇列 `take_websocket_commands()`）。
+- **2-2A（2026-12-11）**：遠端 `Blob` 的 `send(blob)` 複用 `renderer::BlobReaderManager` 的 pull-driven `Streaming` 模式，輪到上行 FIFO 前端且連線 `OPEN` 時依 `min(剩餘上行 2 MiB 視窗, 256 KiB)` 逐塊拉取並分片送出，配合 `SendAck` 施加端對端背壓；單筆上行超過 `MAX_WEBSOCKET_MESSAGE_BYTES`（`64 MiB`）、`BlobBacking::Broken` 或讀取中途失敗時改送 `Abort` 並於本地派送 `error` + `close(1006, wasClean = false)`。不選 `2-2B`（`Buffered` 整塊讀入 `Vec<u8>`）。
+- **2-3A（2026-12-11）**：所有下行事件（`Opened`、`SendAck` 扣減 `bufferedAmount`、完整 `Message`、`Closing`、`Closed`）依序排入 `ExecutionContext` 的 `ElementTaskKind::WebSocket`，二進位資料於派送當下才依 `ws.binaryType` 物化為 `Blob` 或 `ArrayBuffer`；每連線維持 `remaining_net_quota + held_for_queued_tasks + inbound.held_quota == 2 MiB` 不變式，一般訊息於 `message` task 實際投遞時回補 `AddReceiveQuota`（`0` 位元組不送），僅在 `held_for_queued_tasks == 0`、`remaining_net_quota == 0` 且仍有未完成訊息（`fin == false`）時提前釋放 `inbound.held_quota`，避免 `(2 MiB, 64 MiB]` 單則大訊息死鎖。不選 `2-3B`（收到 `MessageChunk` 立即無條件回補）。
 
 ## 待決定
 
-- 第 2、3 段細部實作選擇（若有）將於該階段開始前逐段確認。
+- 第 3 段細部實作選擇（若有）將於該階段開始前確認。
 
 ## 之後的可能
 

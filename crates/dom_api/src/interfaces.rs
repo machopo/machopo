@@ -18,7 +18,7 @@ use crate::typed::{
     AttributeQualifiedName, BitmapRendererOwner, BlobCallback, BlobParts, BodyMember,
     BodyPromiseArrayBuffer, BodyPromiseBlob, BodyPromiseFormData, BodyPromiseJson,
     BodyPromiseString, BodyPromiseUint8Array, BufferSource, ByteString, CanvasImageSource,
-    CanvasStyleValue, CloneValue, Cloned, ConfidenceObject, CryptoAlgorithmName,
+    CanvasStyleValue, CloneValue, Cloned, CloseEventObject, ConfidenceObject, CryptoAlgorithmName,
     CryptoCipherAlgorithm, CryptoDeriveAlgorithm, CryptoDerivedKeyAlgorithm,
     CryptoGenerateAlgorithm, CryptoImportAlgorithm, CryptoKeyAlgorithm, CryptoKeyDataArg,
     CryptoKeyUsages, CryptoKeyUsagesArg, CryptoSignAlgorithm, CryptoWrapAlgorithm,
@@ -46,10 +46,10 @@ use crate::typed::{
     NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap,
     NullableNumber, NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray,
     OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContext,
-    OffscreenRenderingContextId, OptionOrOptGroup, OptionalClampedI64, OptionalInterface,
-    OptionalNullableU32, OptionalPath2dOrString, OptionalString, OptionalTimingArg,
-    OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise, PendingPromise,
-    PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
+    OffscreenRenderingContextId, OptionOrOptGroup, OptionalClampedI64, OptionalClampedU16,
+    OptionalInterface, OptionalNullableU32, OptionalPath2dOrString, OptionalString,
+    OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise,
+    PendingPromise, PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
     PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
     PerformanceTimingObject, PointerEventListArg, PointerEventObject, PointerEventSequence,
     PopStateEventObject, PositionCallback, PositionErrorCallback, ProgressEventObject, Promise,
@@ -61,9 +61,9 @@ use crate::typed::{
     StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
     Strings, SubmitEventObject, SubmitterObject, TargetObject, TextEventObject, TimelineArg,
     TimerHandler, TransitionEventObject, U16Default302, UiEventObject, Uint8ClampedArray,
-    UnrestrictedDouble, ViewObject, WakeLockSentinelObject, WebIdlFloat, WhatToShow,
-    WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse,
-    XhrUploadObject,
+    UnrestrictedDouble, ViewObject, WakeLockSentinelObject, WebIdlFloat, WebSocketObject,
+    WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy,
+    WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -76,7 +76,8 @@ use crate::{
     menu_list, message, mutation_observer, navigator, node, parent_node, performance, query, range,
     reflect, request, resize_observer, response, script, scroll, select, selection, shadow_root,
     slot, storage, svg, svg_geometry, table, text_control, text_encoding, timer, token_list,
-    traversal, ui_event, url, wake_lock, window, window_or_worker_global_scope, worker, xhr,
+    traversal, ui_event, url, wake_lock, websocket, window, window_or_worker_global_scope, worker,
+    xhr,
 };
 
 crate::declare! {
@@ -6242,5 +6243,52 @@ crate::declare! {
         constructor(r#type: DomString, eventInitDict?: FontFaceSetLoadEventInit) =
             font_loading::construct_event;
         attribute fontfaces: FrozenArray<FontFace>, get = font_loading::event_fontfaces;
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary CloseEventInit {
+        bubbles: bool = false,
+        cancelable: bool = false,
+        code: u16 = 0,
+        composed: bool = false,
+        reason: String = String::new(),
+        wasClean: bool = false,
+    }
+
+    #[exposed(Window, Worker)]
+    interface CloseEvent : Event [type = CloseEventObject] {
+        #[front]
+        constructor(r#type: DomString, eventInitDict?: CloseEventInit) =
+            websocket::construct_close_event;
+        attribute wasClean: bool, get = websocket::close_was_clean;
+        attribute code: u16, get = websocket::close_code;
+        attribute reason: DomString, get = websocket::close_reason;
+    }
+
+    #[exposed(Window, Worker)]
+    interface WebSocket : EventTarget [type = WebSocketObject] {
+        #[front]
+        constructor(url: DomString, protocols?: WebSocketProtocolsArg) = websocket::construct;
+        attribute url: DomString, get = websocket::url;
+        const CONNECTING: u32 = 0;
+        const OPEN: u32 = 1;
+        const CLOSING: u32 = 2;
+        const CLOSED: u32 = 3;
+        attribute readyState: u16, get = websocket::ready_state;
+        attribute bufferedAmount: f64, get = websocket::buffered_amount;
+        #[front]
+        attribute onopen: EventHandler, get = handlers::port_handler::<{ event_type::OPEN }>, set = handlers::set_port_handler::<_, { event_type::OPEN }>;
+        #[front]
+        attribute onerror: EventHandler, get = handlers::port_handler::<{ event_type::ERROR }>, set = handlers::set_port_handler::<_, { event_type::ERROR }>;
+        #[front]
+        attribute onclose: EventHandler, get = handlers::port_handler::<{ event_type::CLOSE }>, set = handlers::set_port_handler::<_, { event_type::CLOSE }>;
+        attribute extensions: DomString, get = websocket::extensions;
+        attribute protocol: DomString, get = websocket::protocol;
+        method close(code?: OptionalClampedU16, reason?: EmptyStringDefault) = websocket::close;
+        #[front]
+        attribute onmessage: EventHandler, get = handlers::port_handler::<{ event_type::MESSAGE }>, set = handlers::set_port_handler::<_, { event_type::MESSAGE }>;
+        attribute binaryType: DomString, get = websocket::binary_type, set = websocket::set_binary_type;
+        #[front]
+        method send(data: WebSocketSendData) = websocket::send;
     }
 }

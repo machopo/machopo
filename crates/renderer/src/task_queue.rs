@@ -55,6 +55,8 @@ pub(crate) enum MainThreadTask {
     BlobPipeReadable { read_id: u64 },
     /// A pull-driven streaming `fetch()` `ipc::data_pipe` became readable or closed.
     FetchStreamReadable { stream_id: u64 },
+    /// Synthetic local `WebSocket` failure events buffered during a DOM call.
+    WebSocketLocalEvents,
     /// From the lazy web font decoder thread: decoded SFNT/TTC bytes for job
     /// `id` (`None` when decoding or validation rejected the payload).
     FontDecoded { id: u64, bytes: Option<Vec<u8>> },
@@ -752,6 +754,14 @@ impl MainThreadScheduler {
         );
     }
 
+    pub(crate) fn post_websocket_local_events(&self) {
+        let _ = self.post(
+            TaskQueue::Browser,
+            MainThreadTask::WebSocketLocalEvents,
+            false,
+        );
+    }
+
     pub(crate) fn post_font_decoded(&self, id: u64, bytes: Option<Vec<u8>>) {
         let _ = self.post(
             TaskQueue::Browser,
@@ -1337,6 +1347,7 @@ mod tests {
             MainThreadTask::FetchStreamReadable { stream_id } => {
                 format!("fetch stream {stream_id}")
             }
+            MainThreadTask::WebSocketLocalEvents => "websocket local events".to_owned(),
             MainThreadTask::FontDecoded { id, .. } => format!("font decoded {id}"),
             MainThreadTask::FontDisplayTimeout { face_id, .. } => {
                 format!("font display timeout {face_id}")

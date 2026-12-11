@@ -263,6 +263,8 @@ pub(crate) enum WorkerTask {
     BlobPipeReadable { read_id: u64 },
     /// A pull-driven streaming `fetch()` `ipc::data_pipe` became readable or closed.
     FetchStreamReadable { stream_id: u64 },
+    /// Synthetic local `WebSocket` failure events buffered during a DOM call.
+    WebSocketLocalEvents,
 }
 
 impl WorkerTask {
@@ -274,7 +276,8 @@ impl WorkerTask {
             Self::Browser(_)
             | Self::XhrBody { .. }
             | Self::BlobPipeReadable { .. }
-            | Self::FetchStreamReadable { .. } => WorkerQueue::Browser,
+            | Self::FetchStreamReadable { .. }
+            | Self::WebSocketLocalEvents => WorkerQueue::Browser,
             Self::DomTask { .. } => WorkerQueue::Dom,
             Self::PortMessages
             | Self::CanvasEncoded { .. }
@@ -1490,6 +1493,19 @@ fn run(thread: WorkerThread) {
         }),
     );
     engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&blob_readers));
+    let ws_wake_tasks = Arc::downgrade(&tasks);
+    let websockets = crate::websocket::WebSocketManager::new(
+        to_browser.clone(),
+        Rc::clone(&blob_readers),
+        Some((WorkerToken::Dedicated(token), loader)),
+        Box::new(move || {
+            if let Some(tasks) = ws_wake_tasks.upgrade() {
+                post_task(&tasks, WorkerTask::WebSocketLocalEvents);
+            }
+        }),
+    );
+    engine.set_websocket_id_counter(blob_transport.websocket_ids());
+    engine.set_websocket_submitter(crate::websocket::WebSocketManager::submitter(&websockets));
     let fetch_streams =
         new_worker_fetch_streams(&tasks, to_browser.clone(), WorkerToken::Dedicated(token));
     engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
@@ -1577,6 +1593,7 @@ fn run(thread: WorkerThread) {
         &workers,
         &canvas_encoder,
         &blob_readers,
+        &websockets,
         &fetch_streams,
         &fetches,
         &xhr_streams,
@@ -1586,6 +1603,8 @@ fn run(thread: WorkerThread) {
         ran == Some(true),
         &mut begin_frame_sub,
     );
+    engine.abort_all_websockets();
+    websockets.borrow_mut().abort_all();
     // Drop the `BeginFrame` subscription immediately so the compositor stops
     // asking Viz for frames without waiting for child worker joins.
     drop(begin_frame_sub);
@@ -1702,6 +1721,19 @@ fn run_shared(thread: SharedWorkerThread) {
         }),
     );
     engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&blob_readers));
+    let ws_wake_tasks = Arc::downgrade(&tasks);
+    let websockets = crate::websocket::WebSocketManager::new(
+        to_browser.clone(),
+        Rc::clone(&blob_readers),
+        Some((WorkerToken::Shared(token), 0)),
+        Box::new(move || {
+            if let Some(tasks) = ws_wake_tasks.upgrade() {
+                post_task(&tasks, WorkerTask::WebSocketLocalEvents);
+            }
+        }),
+    );
+    engine.set_websocket_id_counter(blob_transport.websocket_ids());
+    engine.set_websocket_submitter(crate::websocket::WebSocketManager::submitter(&websockets));
     let fetch_streams =
         new_worker_fetch_streams(&tasks, to_browser.clone(), WorkerToken::Shared(token));
     engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
@@ -1794,6 +1826,7 @@ fn run_shared(thread: SharedWorkerThread) {
         &workers,
         &canvas_encoder,
         &blob_readers,
+        &websockets,
         &fetch_streams,
         &fetches,
         &xhr_streams,
@@ -1803,6 +1836,8 @@ fn run_shared(thread: SharedWorkerThread) {
         ran == Some(true),
         &mut no_begin_frame,
     );
+    engine.abort_all_websockets();
+    websockets.borrow_mut().abort_all();
     workers.terminate_all();
     if failed && !shared.stopping() {
         scheduler.remove_worker_route(worker_token);
@@ -2000,6 +2035,7 @@ fn run_worker_loop(
     workers: &Workers,
     canvas_encoder: &CanvasEncoder,
     blob_readers: &Rc<RefCell<crate::blob::BlobReaderManager>>,
+    websockets: &Rc<RefCell<crate::websocket::WebSocketManager>>,
     fetch_streams: &Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
     fetches: &RefCell<HashMap<u64, WorkerFetch>>,
     xhr_streams: &RefCell<HashMap<u64, WorkerXhrStream>>,
@@ -2107,7 +2143,20 @@ fn run_worker_loop(
             }
             WorkerTask::BlobPipeReadable { read_id } => {
                 if let Some(event) = crate::blob::BlobReaderManager::drain(blob_readers, read_id) {
-                    engine.blob_read_event(read_id, event);
+                    if crate::websocket::WebSocketManager::owns_blob_read(read_id) {
+                        for (socket_id, ev) in
+                            websockets.borrow_mut().on_blob_read_event(read_id, event)
+                        {
+                            engine.queue_websocket_event(socket_id, ev);
+                        }
+                    } else {
+                        engine.blob_read_event(read_id, event);
+                    }
+                }
+            }
+            WorkerTask::WebSocketLocalEvents => {
+                for (socket_id, ev) in websockets.borrow_mut().take_local_events() {
+                    engine.queue_websocket_event(socket_id, ev);
                 }
             }
             WorkerTask::FetchStreamReadable { stream_id } => {
@@ -2265,12 +2314,24 @@ fn run_worker_loop(
                     let adopted = crate::blob::adopt_idb_client_event(Some(&transport), event);
                     engine.indexed_db_event(adopted);
                 }
-                RendererMsg::WebSocket { .. } => {}
+                RendererMsg::WebSocket { event, .. } => {
+                    for (socket_id, ev) in websockets.borrow_mut().on_client_event(event) {
+                        engine.queue_websocket_event(socket_id, ev);
+                    }
+                }
                 RendererMsg::Blob { event, .. } => {
                     match crate::blob::BlobReaderManager::on_client_event(blob_readers, event) {
                         crate::blob::BlobDispatch::None => {}
                         crate::blob::BlobDispatch::Read(read_id, event) => {
-                            engine.blob_read_event(read_id, event);
+                            if crate::websocket::WebSocketManager::owns_blob_read(read_id) {
+                                for (socket_id, ev) in
+                                    websockets.borrow_mut().on_blob_read_event(read_id, event)
+                                {
+                                    engine.queue_websocket_event(socket_id, ev);
+                                }
+                            } else {
+                                engine.blob_read_event(read_id, event);
+                            }
                         }
                         crate::blob::BlobDispatch::TestBlob { request_id, blob } => {
                             engine.test_blob_acquired(request_id, blob);
@@ -2427,6 +2488,17 @@ mod tests {
         fn set_crypto_submitter(&mut self, _: dom::CryptoSubmitter) {}
 
         fn crypto_ready(&mut self, _: u64, _: dom::CryptoOutcome) {}
+
+        fn set_websocket_id_counter(&mut self, _: std::sync::Arc<base::AtomicSequenceNumber<u64>>) {
+        }
+
+        fn set_websocket_submitter(&mut self, _: dom::WebSocketSubmitter) {}
+
+        fn queue_websocket_event(&mut self, _: u64, _: dom::WebSocketEvent) -> bool {
+            false
+        }
+
+        fn abort_all_websockets(&mut self) {}
 
         fn run_dom_task(&mut self, _: u64) -> bool {
             false

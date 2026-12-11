@@ -376,6 +376,9 @@ pub(crate) struct RendererBlobTransport {
     to_browser: BrowserSender,
     next_client_id: AtomicSequenceNumber<u64>,
     next_read_id: AtomicSequenceNumber<u64>,
+    /// Shared across the main thread and every worker thread in one renderer
+    /// so `WebSocket` ids never collide on the single browser control channel.
+    next_websocket_id: Arc<AtomicSequenceNumber<u64>>,
 }
 
 impl RendererBlobTransport {
@@ -386,7 +389,13 @@ impl RendererBlobTransport {
             to_browser,
             next_client_id: AtomicSequenceNumber::<u64>::starting_at(1),
             next_read_id: AtomicSequenceNumber::<u64>::starting_at(1),
+            next_websocket_id: Arc::new(AtomicSequenceNumber::<u64>::starting_at(1)),
         }
+    }
+
+    /// Returns this renderer's shared `WebSocket` socket identifier allocator.
+    pub(crate) fn websocket_ids(&self) -> Arc<AtomicSequenceNumber<u64>> {
+        Arc::clone(&self.next_websocket_id)
     }
 
     /// Adopts one browser-exported capability grant into a [`BlobData`].
@@ -856,7 +865,13 @@ impl BlobReaderManager {
         );
     }
 
-    fn start_stream_read(&mut self, read_id: u64, handle: RemoteBlob, offset: u64, len: u64) {
+    pub(crate) fn start_stream_read(
+        &mut self,
+        read_id: u64,
+        handle: RemoteBlob,
+        offset: u64,
+        len: u64,
+    ) {
         let ipc_request_id = self
             .transport
             .request_read(self.worker, handle.id(), offset, len);
@@ -877,7 +892,7 @@ impl BlobReaderManager {
         );
     }
 
-    fn pull_read(&mut self, read_id: u64, max_bytes: usize) -> BlobPullResult {
+    pub(crate) fn pull_read(&mut self, read_id: u64, max_bytes: usize) -> BlobPullResult {
         if max_bytes == 0 {
             self.cancel_read(read_id);
             return BlobPullResult::Error;
@@ -911,7 +926,7 @@ impl BlobReaderManager {
         self.poll_stream_locked(read_id, max_bytes)
     }
 
-    fn cancel_read(&mut self, read_id: u64) {
+    pub(crate) fn cancel_read(&mut self, read_id: u64) {
         if let Some(entry) = self.active.remove(&read_id) {
             self.ipc_to_read.remove(&entry.ipc_request_id);
             drop(entry);

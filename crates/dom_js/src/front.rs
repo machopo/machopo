@@ -938,6 +938,57 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
             .map(Some)
     }
 
+    pub(crate) fn websocket_protocols_arg(&mut self, index: usize) -> Option<Vec<String>> {
+        let value = arg(self.args, index);
+        if value.is_undefined() {
+            return Some(Vec::new());
+        }
+        let scope = self.scope.scope();
+        if let Ok(object) = v8::Local::<v8::Object>::try_from(value)
+            && value.is_object()
+        {
+            let iter_sym = v8::Symbol::get_iterator(scope);
+            let method = object.get(scope, iter_sym.into())?;
+            if !method.is_null_or_undefined() {
+                return crate::crypto::read_string_sequence_with_method(
+                    scope,
+                    object,
+                    method,
+                    "sequence<DOMString>",
+                );
+            }
+        }
+        let string = value.to_string(scope)?;
+        Some(vec![string.to_rust_string_lossy(scope)])
+    }
+
+    pub(crate) fn websocket_send_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<dom_api::typed::WebSocketSendArg<v8::Local<'s, v8::Object>>> {
+        use dom_api::typed::WebSocketSendArg;
+        let value = arg(self.args, index);
+        if value.is_shared_array_buffer() {
+            self.throw_type_error(
+                "Failed to execute 'send' on 'WebSocket': The provided ArrayBuffer value must not be shared.",
+            );
+            return None;
+        }
+        let scope = self.scope.scope();
+        if bindings::is_wrapper::<dom::Blob>(scope, value) {
+            return v8::Local::<v8::Object>::try_from(value)
+                .ok()
+                .map(WebSocketSendArg::Blob);
+        }
+        if let Some(bytes) =
+            try_copy_buffer_source(scope, value, dom_api::typed::BufferFlags::DEFAULT)?
+        {
+            return Some(WebSocketSendArg::Binary(bytes));
+        }
+        let string = value.to_string(scope)?;
+        Some(WebSocketSendArg::Text(string.to_rust_string_lossy(scope)))
+    }
+
     pub(crate) fn dict_body(
         &mut self,
         dict: &v8::Local<'s, v8::Object>,

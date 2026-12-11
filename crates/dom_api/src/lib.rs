@@ -145,6 +145,7 @@ mod ui_event;
 mod url;
 mod wake_lock;
 mod webdriver;
+mod websocket;
 mod window;
 mod window_or_worker_global_scope;
 mod worker;

@@ -611,6 +611,8 @@ struct ThreadState {
     blob_transport: Arc<crate::blob::RendererBlobTransport>,
     /// Per-thread manager draining remote `Blob` `ipc::data_pipe` streams.
     blob_readers: Rc<RefCell<crate::blob::BlobReaderManager>>,
+    /// Per-thread manager multiplexing window-realm WebSocket IPC streams.
+    websockets: Rc<RefCell<crate::websocket::WebSocketManager>>,
     /// Per-thread pull-driven manager draining streaming `fetch()` response pipes.
     fetch_streams: Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
     /// Per-request DevTools `NetworkAgent` handles for active streaming `fetch()`es
@@ -887,6 +889,17 @@ impl RenderThread {
                 }
             }),
         );
+        let ws_wake_scheduler = Arc::downgrade(&scheduler);
+        let websockets = crate::websocket::WebSocketManager::new(
+            to_browser.clone(),
+            Rc::clone(&blob_readers),
+            None,
+            Box::new(move || {
+                if let Some(scheduler) = ws_wake_scheduler.upgrade() {
+                    scheduler.post_websocket_local_events();
+                }
+            }),
+        );
         let fetch_stream_agents = documents::FetchStreamAgents::default();
         let inline_fetch_heads = documents::InlineFetchHeads::default();
         let fetch_wake_scheduler = Arc::downgrade(&scheduler);
@@ -959,6 +972,7 @@ impl RenderThread {
                 crypto_worker,
                 blob_transport,
                 blob_readers,
+                websockets,
                 fetch_streams,
                 fetch_stream_agents,
                 inline_fetch_heads,
@@ -1365,11 +1379,40 @@ impl RenderThread {
             MainThreadTask::BlobPipeReadable { read_id } => {
                 if let Some(event) =
                     crate::blob::BlobReaderManager::drain(&self.thread.blob_readers, read_id)
-                    && let Some(engine) = self.engine.as_mut()
                 {
-                    engine.blob_read_event(read_id, event);
-                    self.start_canvas_encodes();
-                    self.send_harness_results();
+                    if crate::websocket::WebSocketManager::owns_blob_read(read_id) {
+                        let ws_events = self
+                            .thread
+                            .websockets
+                            .borrow_mut()
+                            .on_blob_read_event(read_id, event);
+                        if let Some(engine) = self.engine.as_mut()
+                            && !ws_events.is_empty()
+                        {
+                            engine.dom_mut().mutate(|cx| {
+                                for (socket_id, ev) in ws_events {
+                                    cx.queue_websocket_event(socket_id, ev);
+                                }
+                            });
+                        }
+                    } else if let Some(engine) = self.engine.as_mut() {
+                        engine.blob_read_event(read_id, event);
+                        self.start_canvas_encodes();
+                        self.send_harness_results();
+                    }
+                }
+                true
+            }
+            MainThreadTask::WebSocketLocalEvents => {
+                let ws_events = self.thread.websockets.borrow_mut().take_local_events();
+                if let Some(engine) = self.engine.as_mut()
+                    && !ws_events.is_empty()
+                {
+                    engine.dom_mut().mutate(|cx| {
+                        for (socket_id, ev) in ws_events {
+                            cx.queue_websocket_event(socket_id, ev);
+                        }
+                    });
                 }
                 true
             }
@@ -2580,7 +2623,9 @@ impl RenderThread {
             | RendererMsg::Blob {
                 worker: Some(_), ..
             }
-            | RendererMsg::WebSocket { .. }
+            | RendererMsg::WebSocket {
+                worker: Some(_), ..
+            }
             | RendererMsg::DedicatedWorkerScript { .. }
             | RendererMsg::SharedWorkerConnect { .. } => {}
             RendererMsg::IndexedDb {
@@ -2614,6 +2659,21 @@ impl RenderThread {
                     self.send_harness_results();
                 }
             }
+            RendererMsg::WebSocket {
+                worker: None,
+                event,
+            } => {
+                let ws_events = self.thread.websockets.borrow_mut().on_client_event(event);
+                if let Some(engine) = self.engine.as_mut()
+                    && !ws_events.is_empty()
+                {
+                    engine.dom_mut().mutate(|cx| {
+                        for (socket_id, ev) in ws_events {
+                            cx.queue_websocket_event(socket_id, ev);
+                        }
+                    });
+                }
+            }
             RendererMsg::Blob {
                 worker: None,
                 event,
@@ -2626,9 +2686,24 @@ impl RenderThread {
                     match dispatch {
                         crate::blob::BlobDispatch::None => {}
                         crate::blob::BlobDispatch::Read(read_id, event) => {
-                            engine.blob_read_event(read_id, event);
-                            self.start_canvas_encodes();
-                            self.send_harness_results();
+                            if crate::websocket::WebSocketManager::owns_blob_read(read_id) {
+                                let ws_events = self
+                                    .thread
+                                    .websockets
+                                    .borrow_mut()
+                                    .on_blob_read_event(read_id, event);
+                                if !ws_events.is_empty() {
+                                    engine.dom_mut().mutate(|cx| {
+                                        for (socket_id, ev) in ws_events {
+                                            cx.queue_websocket_event(socket_id, ev);
+                                        }
+                                    });
+                                }
+                            } else {
+                                engine.blob_read_event(read_id, event);
+                                self.start_canvas_encodes();
+                                self.send_harness_results();
+                            }
                         }
                         crate::blob::BlobDispatch::TestBlob { request_id, blob } => {
                             engine.test_blob_acquired(request_id, blob);

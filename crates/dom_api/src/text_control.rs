@@ -303,6 +303,11 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                 }
             }
             (ElementTaskKind::Crypto(id), _) => crate::crypto::run_crypto_task(host, id),
+            (ElementTaskKind::WebSocket, _) => {
+                if let Some(ws) = &target {
+                    crate::websocket::run_task(host, ws);
+                }
+            }
             (ElementTaskKind::FileRead(read, step), _) => {
                 if let Some(reader) = &target {
                     crate::file_reader::run_read_task(host, reader, read, step);

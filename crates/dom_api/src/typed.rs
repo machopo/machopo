@@ -931,6 +931,23 @@ pub trait Front: DictFront {
         unreachable!("a front end binding `XMLHttpRequest.send` reads its body")
     }
 
+    /// Argument `index` as `(DOMString or sequence<DOMString>) = []`
+    /// (`new WebSocket(url, protocols)`): returns an empty `Vec` when absent
+    /// or `undefined`.
+    fn websocket_protocols_arg(&mut self, index: usize) -> Option<Vec<String>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `new WebSocket` reads its protocols")
+    }
+
+    /// Argument `index` as `(BufferSource or Blob or USVString)`
+    /// (`WebSocket.prototype.send(data)`).
+    fn websocket_send_arg(&mut self, index: usize) -> Option<WebSocketSendArg<Self::Node>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `WebSocket.send` reads its payload")
+    }
+
     /// Argument `index` serialized as JSON (`Response.json()`'s data): a
     /// value JSON can't serialize is a `TypeError`, and what serializing
     /// throws is thrown.
@@ -2638,6 +2655,22 @@ pub enum XhrBodyArg<N> {
     Body(BodyArg<N>),
 }
 
+/// `(BufferSource or Blob or USVString)` for `WebSocket.prototype.send(data)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebSocketSendArg<N> {
+    Text(String),
+    Binary(Vec<u8>),
+    Blob(N),
+}
+
+/// Inbound payload materialized by [`ScriptHost::websocket_message_value`]
+/// immediately before dispatching a WebSocket `MessageEvent`.
+pub enum WebSocketMessageData {
+    Text(String),
+    Blob(Persistent<dom::Blob>),
+    ArrayBuffer(Vec<u8>),
+}
+
 /// `RequestInit`'s `body` (`BodyInit?`) given: null, or a body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BodyMember<N> {
@@ -3017,6 +3050,17 @@ pub trait ScriptHost {
     /// document unloads.
     fn drop_stream_port(&mut self, callback_id: u64) {
         let _ = callback_id;
+    }
+
+    /// Materializes a WebSocket `MessageEvent.data` payload (`string`, `Blob`
+    /// wrapper, or `ArrayBuffer`) in `global`'s realm at dispatch time.
+    fn websocket_message_value(
+        &mut self,
+        global: &dom::GlobalRoot,
+        data: WebSocketMessageData,
+    ) -> Option<Self::Value> {
+        let _ = (global, data);
+        None
     }
 
     /// HTML's "perform a microtask checkpoint" between the events the user
@@ -6825,6 +6869,136 @@ impl ObjectType for FontFaceSetLoadEventObject {
     }
 }
 
+/// `CloseEvent`'s objects: events carrying `CloseEventData`.
+pub struct CloseEventObject;
+
+impl ObjectType for CloseEventObject {
+    type Ref<'gc> = Gc<'gc, dom::Event>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let event = op
+            .this_as::<dom::Event>(cx)
+            .expect("the front end's checks: `this` is an event");
+        debug_assert!(
+            cx.is_close_event(event),
+            "the front end's checks: `this` is a CloseEvent"
+        );
+        event
+    }
+
+    fn object<'gc>(event: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Event(event)
+    }
+}
+
+/// `WebSocket`'s objects: event targets carrying `WebSocketData`.
+pub struct WebSocketObject;
+
+impl ObjectType for WebSocketObject {
+    type Ref<'gc> = Gc<'gc, dom::EventTargetImpl>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let ws = op
+            .this_as::<dom::EventTargetImpl>(cx)
+            .expect("the front end's checks: `this` is an event target");
+        debug_assert!(
+            cx.is_websocket(ws),
+            "the front end's checks: `this` is a WebSocket"
+        );
+        ws
+    }
+
+    fn object<'gc>(ws: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::EventTarget(ws)
+    }
+}
+
+/// Optional `(DOMString or sequence<DOMString>) = []` for `new WebSocket()`.
+pub struct WebSocketProtocolsArg;
+
+impl ArgType for WebSocketProtocolsArg {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = Vec<String>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a [String];
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Vec<String>> {
+        front.websocket_protocols_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Vec<String>,
+        _: usize,
+    ) -> Result<&'a [String], ApiError> {
+        Ok(taken.as_slice())
+    }
+}
+
+/// Required `(BufferSource or Blob or USVString)` for `WebSocket.prototype.send()`.
+pub struct WebSocketSendData;
+
+impl ArgType for WebSocketSendData {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = WebSocketSendArg<T::Node>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a WebSocketSendArg<T::Node>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<WebSocketSendArg<F::Node>> {
+        front.websocket_send_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a WebSocketSendArg<O::Node>,
+        _: usize,
+    ) -> Result<&'a WebSocketSendArg<O::Node>, ApiError> {
+        Ok(taken)
+    }
+}
+
+/// Optional `[Clamp] unsigned short` (WebIDL `ConvertToInt` round-ties-to-even
+/// clamped to `0..=65535`) for `WebSocket.prototype.close(code, reason)`.
+pub struct OptionalClampedU16;
+
+impl ArgType for OptionalClampedU16 {
+    const DESC: TypeDesc = TypeDesc::Double;
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = Option<u16>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<u16>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<u16>> {
+        if front.is_undefined(index) {
+            return Some(None);
+        }
+        let value = front.f64_arg(index, false)?;
+        let clamped = if value.is_nan() {
+            0.0
+        } else {
+            value.clamp(0.0, f64::from(u16::MAX)).round_ties_even()
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped and rounded strictly inside 0.0..=65535.0"
+        )]
+        Some(Some(clamped as u16))
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Option<u16>,
+        _: usize,
+    ) -> Result<Option<u16>, ApiError> {
+        Ok(*taken)
+    }
+}
+
 /// `FormDataEvent`'s objects: events with its data.
 pub struct FormDataEventObject;
 
@@ -9767,6 +9941,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 const { crate::declare::interface_index("FormDataEvent") }
             } else if cx.font_face_set_load_event_faces(event).is_some() {
                 const { crate::declare::interface_index("FontFaceSetLoadEvent") }
+            } else if cx.is_close_event(event) {
+                const { crate::declare::interface_index("CloseEvent") }
             } else if cx.submit_event_data(event).is_some() {
                 const { crate::declare::interface_index("SubmitEvent") }
             } else if cx.idb_version_change_event_data(event).is_some() {
@@ -9802,6 +9978,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::EventTarget(target) if cx.is_xhr_upload(target) => {
             const { crate::declare::interface_index("XMLHttpRequestUpload") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_websocket(target) => {
+            const { crate::declare::interface_index("WebSocket") }
         }
         ObjectRef::EventTarget(target) if cx.is_abort_signal(target) => {
             const { crate::declare::interface_index("AbortSignal") }

@@ -2414,6 +2414,20 @@ pub trait WorkerEngine {
     /// Delivers the off-thread result of the worker's `SubtleCrypto` job `id`.
     fn crypto_ready(&mut self, id: u64, outcome: dom::CryptoOutcome);
 
+    /// Installs the per-renderer `WebSocket` id allocator shared with the main
+    /// thread and sibling worker threads on the same control channel.
+    fn set_websocket_id_counter(&mut self, ids: std::sync::Arc<base::AtomicSequenceNumber<u64>>);
+
+    /// Installs the callback forwarding validated `WebSocket` commands
+    /// immediately to the worker thread's `WebSocketManager`.
+    fn set_websocket_submitter(&mut self, submitter: dom::WebSocketSubmitter);
+
+    /// Enqueues an inbound `WebSocket` event onto the worker's execution context.
+    fn queue_websocket_event(&mut self, socket_id: u64, event: dom::WebSocketEvent) -> bool;
+
+    /// Marks every active `WebSocket` in the worker closed and emits `Abort`.
+    fn abort_all_websockets(&mut self);
+
     /// Runs the DOM task numbered `number` alone, wherever it is in its
     /// queue (a token of its thread's scheduler's), with its microtask
     /// checkpoint: whether it ran (none if it has gone: cancelled, or run).

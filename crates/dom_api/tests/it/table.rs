@@ -327,6 +327,8 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "FontFace",
             "FontFaceSet",
             "FontFaceSetLoadEvent",
+            "CloseEvent",
+            "WebSocket",
         ]
     );
     for (index, desc) in INTERFACES.iter().enumerate() {
@@ -511,6 +513,8 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "FontFace"
                 | "FontFaceSet"
                 | "FontFaceSetLoadEvent"
+                | "CloseEvent"
+                | "WebSocket"
         );
         assert_eq!(desc.node, node, "{}", desc.name);
         assert!(node || desc.kinds.is_empty(), "{}", desc.name);
@@ -538,6 +542,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "Blob",
             "CanvasGradient",
             "CanvasPattern",
+            "CloseEvent",
             "Crypto",
             "CryptoKey",
             "CustomEvent",
@@ -591,6 +596,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "TextMetrics",
             "URL",
             "URLSearchParams",
+            "WebSocket",
             "Worker",
             "WorkerGlobalScope",
             "WorkerLocation",
