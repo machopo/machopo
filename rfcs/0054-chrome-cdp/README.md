@@ -1,7 +1,7 @@
 # RFC 0054：Speedometer 的 Chrome 那一側經過 CDP，Windows 上也能量
 
 - 開始日期：2026-10-18
-- 狀態：🚧 已排程：2026-10-18（CDP 走 pipe、從 `about:blank` 開始用 `Tracing.start` 錄、一律用 `Browser.close` 關、Windows 上用 `icacls` 給 Chrome 的資料夾加權限；Linux、macOS 的 fd 3、4 和 trace 的緩衝區在實作時定）
+- 狀態：✅ 已完成：2026-12-11（CDP 走 pipe、從 `about:blank` 開始用 `Tracing.start` 錄、一律用 `Browser.close` 關、Windows 上用 `icacls` 給 Chrome 的資料夾加權限；Linux、macOS 上經過 `bash` 的 `exec` 把 pipe 放到 fd 3、4。2026-10-18 在 Windows 11 上做完，Linux 和 macOS 由之後在那兩個平台上跑的測試和量測確認；驗收和檢查在 `progress.md`）
 - 細節：`details.md`（Windows 上的重現和實驗、pipe 的試驗、`Tracing` 的流程）
 
 ## 摘要
@@ -48,7 +48,7 @@
 
 - **machopo**：照舊用 `--automation-pipe` 的 stdin 和 stdout，送的指令也和現在一樣。共用的只是 Python 這一側收發訊息的程式：machopo 不用多支援任何 CDP 的指令，Rust 的程式不改。`Tracing`、`IO` 只送給 Chrome；machopo 的 trace 照舊用 `MACHOPO_TRACE`。
 - **Chrome，Windows**：`--remote-debugging-pipe --remote-debugging-io-pipes=<讀>,<寫>`，兩個值是 Chrome 繼承到的 pipe 的 handle（Python 用 `os.pipe()`、`msvcrt.get_osfhandle`、`os.set_handle_inheritable`，`STARTUPINFO.lpAttributeList` 的 `handle_list` 只讓 Chrome 繼承這兩個）。兩個開關要一起給，只給 `--remote-debugging-io-pipes` 時 Chrome 不理會（2026-10-18 實測，`details.md` 的「pipe 的試驗」）。
-- **Chrome，Linux、macOS**：`--remote-debugging-pipe`，Chrome 固定從 fd 3 讀、往 fd 4 寫。Python 的 `pass_fds` 不換 fd 的號碼，要在子 process 裡把 pipe 換到 3 和 4（「待決定」第 1 條）。
+- **Chrome，Linux、macOS**：`--remote-debugging-pipe`，Chrome 固定從 fd 3 讀、往 fd 4 寫。Python 的 `pass_fds` 不換 fd 的號碼，所以經過 `bash` 啟動：`pass_fds` 傳 pipe 的兩端，`bash -c` 先把它們搬到兩個暫時的 fd、再搬到 3 和 4（兩端原本的號碼剛好是 3 或 4 時不會互相蓋掉），最後 `exec` 成 Chrome 本身（「已決定的事項」第 8 條）。
 
 除了收發訊息，CDP 的事件（`Tracing.tracingComplete`）也要能等：現在的 `call` 只挑出自己的回應、把其他訊息丟掉，改成事件另外排在一個佇列裡。
 
@@ -93,20 +93,20 @@ icacls <CHROME_DIR> /grant *S-1-15-2-1:(OI)(CI)(RX) *S-1-15-2-2:(OI)(CI)(RX)
 - **收發訊息的類別**：machopo 那一側的現有測試（`MachopoTests`、`MeasureTests`）守著抽出來之後的行為；另外用一個假的 process（照 NUL 的格式回應）測事件和回應交錯時，`call` 拿到自己的回應、事件留在佇列裡。
 - **mutation test**：拿掉補權限、拿掉 `Browser.close`（改成直接殺掉）、不讀 `Tracing.end` 的 stream、`call` 把事件丟掉，各自要有測試失敗。
 
-在其他平台上：Linux 和 macOS 的 pipe（fd 3、4）由同樣的 `ChromeTests` 守著，要在那兩個平台上各跑一次（「分階段」第 3 段）。
+在其他平台上：Linux 和 macOS 的 pipe（fd 3、4）由同樣的 `ChromeTests` 守著，搬 fd 的那一段另外有不需要 Chrome 的 `PipeTests`（shell script 當 browser）。CI 不跑 `speedometer_test.py`，那兩個平台上壞了只有在那裡跑才看得出來。
 
 ### 分階段
 
 1. **CDP 和權限**（Windows）：抽出收發訊息的類別；Chrome 走 pipe、從 `about:blank` 開頁面、`Browser.close` 關；Windows 上補權限。
 2. **trace 改用 `Tracing`**（Windows）：`Tracing.start` / `Tracing.end` / `IO.read`，拿掉 startup trace 和 SIGINT 的特例。做完時更新 `docs/testing.md`、把 `docs/limitations.md` 那一條換成「pipe 只在 Windows 上跑過」。
-3. **Linux 和 macOS 上確認**：在那兩台機器上跑 `speedometer_test.py` 的 Chrome 和 trace 的測試、一個 suite 的 `--trace`；fd 3、4 的做法（「待決定」第 1 條）在這段確認。
+3. **Linux 和 macOS 上確認**：在那兩台機器上跑 `speedometer_test.py` 的 Chrome 和 trace 的測試、一個 suite 的 `--trace`；fd 3、4 的做法在這段確認。
 
-第 1、2 段一起做（2026-10-18）：原本打算第 1 段先保留 startup trace，但 Chrome 經過 `Browser.close` 正常結束時，`--trace-startup-file` 可能寫成 JSON（原本的工具註明「只有 Chrome 自己結束時才寫 JSON」，它一直是被訊號結束的），中間狀態的 `--trace` 會壞掉，所以兩段一起換。第 3 段要另外的機器。CI 不跑 `speedometer_test.py`，Linux、macOS 上壞了只有在那兩台機器上跑才看得出來，所以第 3 段做完才算完成這份 RFC。
+第 1、2 段一起做（2026-10-18）：原本打算第 1 段先保留 startup trace，但 Chrome 經過 `Browser.close` 正常結束時，`--trace-startup-file` 可能寫成 JSON（原本的工具註明「只有 Chrome 自己結束時才寫 JSON」，它一直是被訊號結束的），中間狀態的 `--trace` 會壞掉，所以兩段一起換。第 3 段要另外的機器，沒有另外排一次：之後在 Linux 和 macOS 上跑的工具測試和量測都走這條路，2026-12-11 核對那些紀錄之後算完成（`progress.md` 的「做過的檢查」的最後一項）。
 
 ## 缺點
 
 - **工具和 CDP 綁得更緊**：開頁面、關掉、錄 trace 都經過 CDP。Chrome 的 CDP 很穩定（Puppeteer、Playwright、Telemetry 都靠它），而工具本來就經過 CDP 控制 machopo。
-- **Linux、macOS 的啟動要換 fd 的號碼**：多一段平台的程式（「待決定」第 1 條），而且這台 Windows 的開發機試不到。
+- **Linux、macOS 的啟動要換 fd 的號碼**：多一段平台的程式、多一層 `bash`，而且 Windows 的開發機試不到：`dash` 不收兩位數的 fd 這件事，到 2026-11-29 在 Ubuntu 上跑才發現（「已決定的事項」第 8 條）。
 - **trace 少了 Chrome 啟動的那一段**：本來就不在計時的區間裡，分析不受影響；但要看 Chrome 自己啟動的成本時，startup trace 才有。
 - **改了 Chrome 在 Windows 上的資料夾的 ACL**：只在 `target/` 底下、只多兩條讀取的 ACE，和 `Program Files` 一樣；`cargo clean` 刪掉整個 `target/` 時跟著消失，下一次下載時再補。
 - **和 RFC 0053 改同一個檔案**：0053 的第 1 段在 `scripts/bench/speedometer/speedometer.py` 加 `--against` 的計時和記憶體的峰值，這份改 Chrome 的啟動和 trace，地方不同；先做完的先 merge，另一份 rebase。
@@ -158,14 +158,13 @@ icacls <CHROME_DIR> /grant *S-1-15-2-1:(OI)(CI)(RX) *S-1-15-2-2:(OI)(CI)(RX)
 
 7. **在之後的 frame 才設的 class 不比**（使用者，甲）：摘要比對時不比 `TIMING_CLASSES`（現在只有 ProseMirror 的 `ProseMirror-focused`）：TipTap 的 `focus()` 在 `requestAnimationFrame` 裡才 focus，Chrome 有時在 suite 那個 frame 的 callback 跑之前就結束一個 test，class 跟著下一個 test 的摘要出現，整個 iteration 做的事一樣。一邊整次 run 都沒有、另一邊有時，不判無效，在 `measure.md` 註記（那一邊確實少做了：Chrome 偶爾整次都沒有 focus）。不選等 suite 的下一個 frame 再取摘要：`didRunTest` 之後下一個 test 馬上開始，等了就混進下一個 test 的改動，或改變 runner 的時序。不選留著 CDP session 開 `Emulation.setFocusEmulationEnabled`：試過，斷開 session 就失效，留著也照樣六次裡兩次無效（問題不在視窗的 focus），而且違背第 1 段「量測期間頁面上沒有 session」。
 
+第 3 段（Linux、macOS）：
+
+8. **Linux、macOS 上經過 shell 的 `exec` 把 pipe 放到 fd 3、4**（2026-10-18 的看法，實作時照做；2026-11-29 從 `sh` 改成 `bash`）：`pass_fds` 傳 pipe 的兩端，shell 把它們換到 3 和 4 之後 `exec` 成 Chrome 本身，不留一層 process。不選 `preexec_fn` 裡 `os.dup2`：最直接，但 Python 的文件說有其他 thread 時 `preexec_fn` 不安全，而工具的 HTTP server 是另一個 thread。不選 `os.posix_spawn` 的 `file_actions`（`POSIX_SPAWN_DUP2`）：thread 安全，但拿不到 `Popen`，要自己處理 stdout、stderr 和等它結束。用 `bash` 不用 `sh`：Debian、Ubuntu 的 `/bin/sh` 是 `dash`，重導向不收兩位數的 fd（10 以上），pipe 的兩端號碼一大就搬不了；`bash` 先搬到兩個暫時的 fd、再搬到 3 和 4。
+
 ## 待決定
 
-1. **Linux、macOS 上怎麼把 pipe 放到 fd 3、4**：Python 的 `subprocess` 不能換 fd 的號碼。選項：
-   - `preexec_fn` 裡 `os.dup2`：最直接；但 Python 的文件說有其他 thread 時 `preexec_fn` 不安全（工具的 HTTP server 是另一個 thread）。
-   - 經過 `sh` 換：`sh -c 'exec "$0" "$@" 3<&N 4>&M' chrome …`，`pass_fds` 傳 N、M：不用 `preexec_fn`，多一層 `sh`（`exec` 之後就是 Chrome 本身）。
-   - `os.posix_spawn` 的 `file_actions`（`POSIX_SPAWN_DUP2`）：thread 安全；但拿不到 `Popen`，要自己處理 stdout、stderr 和等它結束。
-
-   2026-10-18 的看法：`sh` 的 `exec`。第 3 段在那兩個平台上試過再定。
+沒有。
 
 ## 之後的可能
 
