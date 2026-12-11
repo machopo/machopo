@@ -646,6 +646,17 @@ fn font_loading_api_css_connected_bidirectional_match_and_events() {
     const childW = Math.round(childDoc.getElementById("s").getBoundingClientRect().width);
     log.push(`cross=${childW}`);
 
+    // 6. Reading `document.fonts.ready` right after adding an unloaded script face used by
+    //    DOM text flushes layout first so `ready` waits until that fetch completes.
+    const lazySpan = document.createElement("span");
+    lazySpan.style.cssText = "font-size:20px;display:inline-block;font-family:LazyReadyAhem,sans-serif";
+    lazySpan.textContent = "iiii";
+    document.body.appendChild(lazySpan);
+    const lazyFace = new FontFace("LazyReadyAhem", 'url("/lazy-ready.ttf")');
+    document.fonts.add(lazyFace);
+    await document.fonts.ready;
+    log.push(`lazyReady=${lazyFace.status}:${Math.round(lazySpan.getBoundingClientRect().width)}`);
+
     testRunner.reportHarnessResults(log.join(" "));
   });
 </script>
@@ -668,6 +679,10 @@ fn font_loading_api_css_connected_bidirectional_match_and_events() {
         (
             "/slow-ev3.ttf",
             Route::ok("font/ttf", AHEM.to_vec()).with_delay(Duration::from_millis(120)),
+        ),
+        (
+            "/lazy-ready.ttf",
+            Route::ok("font/ttf", AHEM.to_vec()).with_delay(Duration::from_millis(80)),
         ),
     ]);
     let result = headless::run_testharness(
@@ -700,4 +715,5 @@ fn font_loading_api_css_connected_bidirectional_match_and_events() {
     );
     assert_eq!(parts["hit"], "loaded:l:1>d:1>r", "{result}");
     assert_eq!(parts["cross"], "80", "{result}");
+    assert_eq!(parts["lazyReady"], "loaded:80", "{result}");
 }

@@ -27,22 +27,39 @@ fn document_url_context<'gc>(
     Some(css::UrlContext::new(base, &href.to_str()))
 }
 
-fn ensure_synced<'gc>(cx: &ApiCx<'_, 'gc>, set: Gc<'gc, EventTargetImpl>) {
+fn ensure_synced<'gc>(cx: &ApiCx<'_, 'gc>, set: Gc<'gc, EventTargetImpl>, flush_layout: bool) {
     let document = cx.font_face_set_document(set);
     let doc_id = cx.node_id(document);
     let already_synced = cx.font_face_set_is_synced(set);
-    let snapshot = cx.lend_document_layout(doc_id, |layout| {
+    let synced = cx.lend_document_layout(doc_id, |layout| {
         layout.font_loading()?;
-        layout.update_style(cx);
-        let host = layout.font_loading()?;
-        if !already_synced || host.has_css_rules_update(doc_id) {
-            Some(host.sync_css_connected(doc_id))
+        if flush_layout {
+            layout.update_style_and_layout_for_selected(cx);
         } else {
-            None
+            layout.update_style(cx);
         }
+        let host = layout.font_loading()?;
+        let entries = (!already_synced || host.has_css_rules_update(doc_id))
+            .then(|| host.sync_css_connected(doc_id));
+        let loading = if flush_layout {
+            host.take_loading_status_changes(doc_id)
+        } else {
+            Vec::new()
+        };
+        Some((entries, loading))
     });
-    if let Some(Some(entries)) = snapshot {
-        let _ = cx.sync_css_connected_font_faces(set, &entries);
+    if let Some(Some((entries, loading))) = synced {
+        if let Some(entries) = entries {
+            let _ = cx.sync_css_connected_font_faces(set, &entries);
+        }
+        for change in loading {
+            let _ = cx.apply_font_face_status_change(
+                document,
+                change.runtime_id,
+                change.status,
+                change.rejection,
+            );
+        }
     }
 }
 
@@ -312,7 +329,7 @@ pub(crate) fn document_fonts<'gc>(
     this: NodeRef<'gc>,
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
     let set = cx.document_font_face_set(this);
-    ensure_synced(cx, set);
+    ensure_synced(cx, set, false);
     Ok(set)
 }
 
@@ -513,7 +530,7 @@ pub(crate) fn set_size<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, EventTargetImpl>,
 ) -> Result<u32, ApiError> {
-    ensure_synced(cx, this);
+    ensure_synced(cx, this, false);
     Ok(cx.font_face_set_size(this))
 }
 
@@ -522,7 +539,7 @@ pub(crate) fn set_has<'gc>(
     this: Gc<'gc, EventTargetImpl>,
     font: Gc<'gc, FontFace>,
 ) -> Result<bool, ApiError> {
-    ensure_synced(cx, this);
+    ensure_synced(cx, this, false);
     Ok(cx.font_face_set_has(this, font))
 }
 
@@ -533,7 +550,7 @@ pub(crate) fn set_item<'gc>(
     this: Gc<'gc, EventTargetImpl>,
     index: u32,
 ) -> Result<Option<Gc<'gc, FontFace>>, ApiError> {
-    ensure_synced(cx, this);
+    ensure_synced(cx, this, false);
     Ok(cx.font_face_set_item(this, index))
 }
 
@@ -542,7 +559,7 @@ pub(crate) fn set_add<'gc>(
     this: Gc<'gc, EventTargetImpl>,
     font: Gc<'gc, FontFace>,
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
-    ensure_synced(cx, this);
+    ensure_synced(cx, this, false);
     match cx.font_face_set_add(this, font) {
         FontFaceAddOutcome::Added(_) => {
             let runtime_id = cx.font_face_runtime_id(font);
@@ -569,7 +586,7 @@ pub(crate) fn set_delete<'gc>(
     this: Gc<'gc, EventTargetImpl>,
     font: Gc<'gc, FontFace>,
 ) -> Result<bool, ApiError> {
-    ensure_synced(cx, this);
+    ensure_synced(cx, this, false);
     let (removed, _) = cx.font_face_set_delete(this, font);
     if removed {
         let runtime_id = cx.font_face_runtime_id(font);
@@ -589,7 +606,7 @@ pub(crate) fn set_clear<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, EventTargetImpl>,
 ) -> Result<(), ApiError> {
-    ensure_synced(cx, this);
+    ensure_synced(cx, this, false);
     let _ = cx.font_face_set_clear(this);
     let doc_id = cx.node_id(cx.font_face_set_document(this));
     cx.lend_document_layout(doc_id, |layout| {
@@ -604,7 +621,7 @@ pub(crate) fn set_status<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, EventTargetImpl>,
 ) -> Result<DomString, ApiError> {
-    ensure_synced(cx, this);
+    ensure_synced(cx, this, false);
     Ok(DomString::new(cx.font_face_set_status(this).as_str()))
 }
 
@@ -612,7 +629,7 @@ pub(crate) fn set_ready<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, EventTargetImpl>,
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
-    ensure_synced(cx, this);
+    ensure_synced(cx, this, true);
     Ok(this)
 }
 
@@ -626,7 +643,7 @@ fn find_matching_font_faces<'gc>(
     let Some(parsed) = cx.parse_canvas_font(document, font_shorthand) else {
         return Err(ApiError::dom(ExceptionName::Syntax));
     };
-    ensure_synced(cx, set);
+    ensure_synced(cx, set, false);
     let doc_id = cx.node_id(document);
     let root = std::iter::successors(cx.first_child(document), |&node| cx.next_sibling(node))
         .find(|&node| cx.kind(node) == dom::NodeKind::Element);

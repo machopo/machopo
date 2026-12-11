@@ -115,6 +115,12 @@ pub trait FontLoadingHost {
     /// Returns ordered, deduplicated `runtime_id`s matching `query` among
     /// `document`'s attached faces using CSS Fonts 4 § 5.2 ranking.
     fn match_attached_faces(&self, document: NodeId, query: FontMatchQuery<'_>) -> Vec<u64>;
+
+    /// Drains queued transitions into `Loading` for `document` so reading
+    /// `document.fonts.ready` immediately after flushing layout observes newly
+    /// activated CSS-connected or script-added faces (leaving settled entries
+    /// queued so the script engine flushes cached `loaded` promise resolvers).
+    fn take_loading_status_changes(&mut self, document: NodeId) -> Vec<FontFaceStatusChange>;
 }
 
 /// A frame tree's layout as its documents' members ask it: the host's.

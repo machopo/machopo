@@ -1211,6 +1211,67 @@
         window.addEventListener("load", update);
       })();
     </script>
+    <div class="script" id="font-loading-demo">
+      <p>CSS Font Loading API (<code>FontFace</code>, <code>FontFaceSet</code>, and
+         <code>document.fonts</code>): constructs <code>new FontFace("DemoApiBlock", arrayBuffer)</code>
+         from the embedded WOFF 1.0 font above, decodes it asynchronously off the main thread,
+         awaits <code>face.loaded</code> and <code>document.fonts.ready</code>, checks status via
+         <code>document.fonts.check()</code>, and toggles membership with
+         <code>document.fonts.add()</code> / <code>document.fonts.delete()</code>.</p>
+      <div id="fl-preview" style="display:flex;gap:16px;align-items:center;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc">
+        <span id="fl-sample" style="font-family:DemoApiBlock,sans-serif;font-size:18px;color:#0f766e;display:inline-block">iiii</span>
+      </div>
+      <p>
+        <button id="fl-toggle" type="button">Toggle FontFace</button>
+        <span id="fl-status">Loading...</span>
+      </p>
+    </div>
+    <script>
+      (() => {
+        const sample = document.getElementById("fl-sample");
+        const status = document.getElementById("fl-status");
+        const cssText = document.getElementById("wf-style").textContent;
+        const match = cssText.match(/data:font\/woff;base64,([^"]+)/);
+        let apiFace = null;
+        const renderState = async () => {
+          await document.fonts.ready;
+          const attached = apiFace !== null && document.fonts.has(apiFace);
+          const width = Math.round(sample.getBoundingClientRect().width);
+          const checked = document.fonts.check("18px DemoApiBlock", "iiii");
+          if (attached) {
+            status.textContent = width === 72 && checked
+              ? `added (72px, status=${apiFace.status}, set=${document.fonts.status})`
+              : `unexpected added (${width}, check=${checked})`;
+          } else {
+            status.textContent = width < 60
+              ? `removed (status=${apiFace ? apiFace.status : "none"}, set=${document.fonts.status})`
+              : `unexpected removed (${width})`;
+          }
+        };
+        document.getElementById("fl-toggle").addEventListener("click", () => {
+          if (!apiFace) return;
+          if (document.fonts.has(apiFace)) {
+            document.fonts.delete(apiFace);
+          } else {
+            document.fonts.add(apiFace);
+          }
+          renderState();
+        });
+        window.addEventListener("load", async () => {
+          if (!match) {
+            status.textContent = "missing embedded font";
+            return;
+          }
+          const raw = atob(match[1]);
+          const bytes = new Uint8Array(raw.length);
+          for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+          apiFace = new FontFace("DemoApiBlock", bytes.buffer);
+          await apiFace.loaded;
+          document.fonts.add(apiFace);
+          await renderState();
+        });
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

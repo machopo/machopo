@@ -66,13 +66,12 @@ use crate::{
     child_node, collection, computed_style, cookie, crypto, css_namespace, css_style,
     css_style_sheet, cssom, custom_elements, dataset, document, document_loader, document_type,
     dom_implementation, effect, element, event, event_target, fetch, file_reader, focus,
-    font_loading, form_data,
-    forms, frame, geolocation, geometry, handlers, headers, history, html, hyperlink, idle, image,
-    indexed_db, intersection_observer, location, markup, media_query_list, menu_list, message,
-    mutation_observer, navigator, node, parent_node, performance, query, range, reflect, request,
-    resize_observer, response, script, scroll, select, selection, shadow_root, slot, storage, svg,
-    svg_geometry, table, text_control, text_encoding, timer, token_list, traversal, ui_event, url,
-    wake_lock, window, window_or_worker_global_scope, worker, xhr,
+    font_loading, form_data, forms, frame, geolocation, geometry, handlers, headers, history, html,
+    hyperlink, idle, image, indexed_db, intersection_observer, location, markup, media_query_list,
+    menu_list, message, mutation_observer, navigator, node, parent_node, performance, query, range,
+    reflect, request, resize_observer, response, script, scroll, select, selection, shadow_root,
+    slot, storage, svg, svg_geometry, table, text_control, text_encoding, timer, token_list,
+    traversal, ui_event, url, wake_lock, window, window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {

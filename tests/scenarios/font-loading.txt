@@ -1,0 +1,15 @@
+# about:demo's CSS Font Loading API section decodes the embedded WOFF 1.0 font
+# from an ArrayBuffer via `new FontFace(...)`, registers it with
+# `document.fonts.add()`, awaits `document.fonts.ready`, renders "iiii" at 72px,
+# and visibly reverts and restores when toggled with delete() / add().
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #font-loading-demo
+wait-text #fl-status "added (72px, status=loaded, set=loaded)"
+capture added
+click #fl-toggle
+wait-text #fl-status "removed (status=loaded, set=loaded)"
+expect-differs added #fl-preview
+click #fl-toggle
+wait-text #fl-status "added (72px, status=loaded, set=loaded)"

@@ -879,6 +879,22 @@ impl WebFontStore {
         snapshot.match_font_faces(families, attrs, text)
     }
 
+    pub(crate) fn take_loading_status_changes(
+        &mut self,
+        document: NodeId,
+    ) -> Vec<dom_api::FontFaceStatusChange> {
+        let mut taken = Vec::new();
+        self.pending_status_changes.retain(|change| {
+            if change.document == document && change.status == dom::FontFaceLoadStatus::Loading {
+                taken.push(*change);
+                false
+            } else {
+                true
+            }
+        });
+        taken
+    }
+
     pub(crate) fn take_queued_fetches_matching(
         &mut self,
         mut pred: impl FnMut(NodeId) -> bool,
@@ -2464,5 +2480,32 @@ mod tests {
         assert!(store.release_document(d1));
         assert!(store.take_binary_decodes().is_empty());
         assert!(store.snapshot(d2).is_none());
+    }
+
+    #[test]
+    fn take_loading_status_changes_drains_only_loading_for_target_document() {
+        let mut store = WebFontStore::default();
+        let d1 = doc(90);
+        let d2 = doc(91);
+        store.font_api_active.insert(d1);
+        store.font_api_active.insert(d2);
+        store.record_status_change(d1, 1, dom::FontFaceLoadStatus::Loading, None, true);
+        store.record_status_change(d1, 2, dom::FontFaceLoadStatus::Loaded, None, true);
+        store.record_status_change(d2, 3, dom::FontFaceLoadStatus::Loading, None, true);
+
+        let drained = store.take_loading_status_changes(d1);
+        assert_eq!(
+            drained,
+            vec![dom_api::FontFaceStatusChange {
+                document: d1,
+                runtime_id: 1,
+                status: dom::FontFaceLoadStatus::Loading,
+                rejection: None,
+            }]
+        );
+        let remaining = store.take_api_updates().status_changes;
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].runtime_id, 2);
+        assert_eq!(remaining[1].runtime_id, 3);
     }
 }

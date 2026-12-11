@@ -3423,6 +3423,16 @@ impl dom_api::FontLoadingHost for Frame {
             query.text,
         )
     }
+
+    fn take_loading_status_changes(
+        &mut self,
+        document: NodeId,
+    ) -> Vec<dom_api::FontFaceStatusChange> {
+        self.view
+            .web_fonts()
+            .borrow_mut()
+            .take_loading_status_changes(document)
+    }
 }
 
 impl dom_api::FrameLayout for Frame {

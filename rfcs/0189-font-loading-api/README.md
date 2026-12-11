@@ -1,13 +1,13 @@
 # RFC 0189：CSS Font Loading API（`FontFace`、`FontFaceSet` 與 `document.fonts`）
 
 - 開始日期：2026-12-10
-- 狀態：🚧 已排程：2026-12-10
+- 狀態：✅ 已完成：2026-12-11
 - 細節：無
 - 進度：`progress.md`
 
 ## 摘要
 
-建構於 RFC 0186 的 `@font-face` Web Fonts 底座之上，在 machopo 實作 CSS Font Loading Level 3 的 `Window` 端實用核心（決定 `1A`、`2A`、`3A`、`4A`、`5A`）：僅對 JS 暴露 `FontFace`、`FontFaceSet`、`FontFaceSetLoadEvent` 與惰性配置的 `[SameObject] document.fonts`（不擴充 `dom_wasm` WIT）。狀態擁有權採 `2A` 分層：`dom` 擁有三個新 GC 物件與 JS 可見狀態（descriptor、`status`、`loaded`／`ready` Promise 追蹤、CSS-connected 對應與 active-loading GC root），`renderer::WebFontStore` 維持 `FontResourceCache`、背景 `FontDecoder`、`font-display` 計時器與 `DocumentFontSet` 的單一擁有者，兩側透過 `FrameLayout` 上的窄介面（或可重用的子 trait `FontLoadingHost`）溝通，不讓 `dom`／`dom_api` 依賴 `text`。在 `dom_api`／`dom_js` 比照既有 `crates/dom_js/src/pairs.rs` 補最小可複用的 `#[setlike]` helper（`3A`），`size`／`has`／`add`／`delete`／`clear` 維持為 `FontFaceSet` 的明確 typed 成員。`BufferSource` 來源於建構子內透過既有 `BufferSourceArg` 立即拷貝快照並送往既有惰性背景 `FontDecoder` 執行緒非同步解碼（不進 URL 快取），遠端 CSS `src` 字串共用 per-renderer `FontResourceCache`，分離 `font-display` `Failure` 繪製期間與下載／解碼成功狀態，且僅已掛在 `document.fonts` 上且載入中的字型才延遲文件 `load` 事件（`4A`）。全程純 safe Rust、零新增 `unsafe`、零新增外部 crate、不改 `protocol`／`ipc`／`browser`／`viz`，分 3 個階段落地（`5A`）。
+建構於 RFC 0186 的 `@font-face` Web Fonts 底座之上，在 machopo 實作 CSS Font Loading Level 3 的 `Window` 端實用核心（決定 `1A`、`2A`、`3A`、`4A`、`5A` 與細部微決定 `1-1A`–`1-2A`、`2-1A`–`2-4A`）：僅對 JS 暴露 `FontFace`、`FontFaceSet`、`FontFaceSetLoadEvent` 與惰性配置的 `[SameObject] document.fonts`（不擴充 `dom_wasm` WIT）。狀態擁有權採 `2A` 分層：`dom` 擁有三個新 GC 物件與 JS 可見狀態（descriptor、`status`、`loaded`／`ready` Promise 追蹤、CSS-connected 對應與 active-loading GC root），`renderer::WebFontStore` 維持 `FontResourceCache`、背景 `FontDecoder`、`font-display` 計時器與 `DocumentFontSet` 的單一擁有者，兩側透過 `FrameLayout::font_loading()` 暴露的獨立窄 trait `dom_api::FontLoadingHost` 溝通，不讓 `dom`／`dom_api` 依賴 `text`。在 `dom_api`／`dom_js` 以 `const SETLIKE: bool` 參數化複用 `crates/dom_js/src/pairs.rs` 補齊可複用的 `#[setlike]` helper（`3A`、`1-1A`），`size`／`has`／`add`／`delete`／`clear` 維持為 `FontFaceSet` 的明確 typed 成員。`BufferSource` 來源於建構子內透過既有定長 `BufferSourceArg` 立即拷貝快照並送往既有惰性背景 `FontDecoder` 執行緒非同步解碼（不進 URL 快取），遠端 CSS `src` 字串共用 per-renderer `FontResourceCache`，分離 `font-display` `Failure` 繪製期間與下載／解碼成功狀態，且僅已掛在 `document.fonts` 上且載入中的字型才延遲文件 `load` 事件（`4A`）。全程純 safe Rust、零新增 `unsafe`、零新增外部 crate、不改 `protocol`／`ipc`／`browser`／`viz`。驗收與測試結果見 `progress.md`，剩餘限制記於 `docs/limitations.md`。
 
 ## 動機
 
@@ -38,7 +38,8 @@ RFC 0186 已完成 CSS `@font-face` 的解碼、解析、CORS 抓取、`font-dis
 
 - `WorkerGlobalScope.fonts` 與 worker（`DedicatedWorker`／`SharedWorker`）內的 `OffscreenCanvas` Web Fonts。
 - Font metric override descriptor（`size-adjust`、`ascentOverride`、`descentOverride`、`lineGapOverride`）的排版支援。
-- `variant`、`featureSettings`、`variationSettings` 的 `@font-face` 排版支援（是否省略或僅做待定之階段 1 微決定另記於「待決定」）。
+- `variant`、`featureSettings`、`variationSettings` 的 `@font-face` 排版支援（依 `1-2A` 於 `FontFace`／`FontFaceDescriptors` 省略未實作的 5 個 descriptor，維持誠實 feature detection；`variant` 已自現行規範移除）。
+- `FontFaceFeatures`、`FontFaceVariationAxis`、`FontFaceVariations`、`FontFacePalette`、`FontFacePalettes` 字型檢視介面。
 - Shadow root 內宣告的 `@font-face`（沿用既有 `docs/limitations.md` 行為）。
 - `dom_wasm` WIT 匯出。
 - 完整的通用 `maplike<K, V>`／`setlike<T>` backing-storage 巨集產生器與 ES Set 集合運算 helper。
@@ -79,17 +80,17 @@ await document.fonts.ready;
 目前 workspace 中僅 `crates/renderer/Cargo.toml` 依賴 `text`，`crates/dom/Cargo.toml` 與 `crates/dom_api/Cargo.toml` 皆不依賴 `text`。本設計維持此邊界不變：
 
 - **`dom` 層**：
-  - 新增 `FontFace`、`FontFaceSet`（繼承 `EventTarget`）與 `FontFaceSetLoadEvent`（繼承 `Event`）三個 `GcObject` 型別。
-  - 在 `Document` 上新增惰性 `Option<Member<FontFaceSet>>` 槽位；未讀取 `document.fonts` 且未建立 script `FontFace` 掛入前不建立任何 `FontFaceSet` 或 CSS-connected `FontFace` wrapper。
-  - `FontFace` 持有 JS 可見的已解析／正規化 descriptor 值、`status`（`Unloaded`／`Loading`／`Loaded`／`Error`）、`[SameObject]` `loaded` Promise 狀態、CSS-connected 身分對應（連結到所屬 stylesheet／rule 與 renderer 分配的 face handle）或 script-owned runtime handle，以及孤立建構時鎖定的 base URL。
-  - `FontFaceSet` 維護有序的 CSS-connected `FontFace` 列表與 script-added `FontFace` 列表、`status`（`Loading`／`Loaded`）、`ready` Promise 狀態、待併入 `loadingdone`／`loadingerror` 的批次清單，以及 active-loading `FontFace` root 集合，避免孤立的 `new FontFace(...).load()` 或 `new FontFace(family, buf)` 在載入／解碼完成前被 GC 提前回收。
+  - 在 `crates/dom/src/font_loading.rs` 新增 `FontFace`、`FontFaceSetData`（掛於 `EventTargetImpl`）與 `FontFaceSetLoadEventData`（掛於 `Event`）三個 `GcObject` 型別；列舉欄位以 `Cell<u8>` 儲存（對齊既有 `headers.rs`／`file_reader.rs`）。
+  - 在 `Document` 上新增惰性 `Option<Member<EventTargetImpl>>` 槽位；未讀取 `document.fonts` 且未有載入中 script `FontFace` 掛入前不配置 `FontFaceSetData` 或 CSS-connected `FontFace` wrapper。
+  - `FontFace` 持有解析後的 `css::FontFaceRule`、`connected_rule: Option<Arc<FontFaceRule>>`、`runtime_id: Cell<u64>`、`pending_binary`、`status`（`Unloaded`／`Loading`／`Loaded`／`Error`）、`rejection`（`SyntaxError`／`NetworkError`）與 `[SameObject]` `loaded` Promise 的 `JsEdge`。
+  - `FontFaceSetData` 維護有序的 CSS-connected 與 script-added `FontFace` 清單、`status`（`Loading`／`Loaded`）、`ready_generation`、`pending_loading`／`pending_loaded`／`pending_failed`、單一去重 DOM task 排程旗標（`ElementTaskKind::FontLoading`，`FONT_LOADING = 22`），以及 `active_loading` GC root 集合，避免孤立的 `new FontFace(...).load()` 或 `new FontFace(family, buf)` 在載入／解碼完成前被 GC 提前回收。
 - **`renderer` 層**：
   - `crates/renderer/src/web_fonts.rs` 的 `WebFontStore` 繼續作為 `FontResourceCache`、`FontDecoder`、`font-display` 計時器與每份文件不可變 `Arc<DocumentFontSet>` 的單一擁有者；解碼後的字型位元組 `Blob<u8>` 留在 GC heap 之外。
-  - 每份文件在 `WebFontStore` 內同時追蹤 CSS-connected 條目與 script-added 條目，建置 `DocumentFontSet` 時將 script-added 條目依插入順序接在 CSS-connected 條目之後（搭配既有的 `Reverse(idx)` 同分決勝規則，較晚加入的條目優先）。
-- **窄 host 介面（`dom_api` ↔ `renderer`）**：
-  - 在 `FrameLayout` 掛上窄方法集合（或抽成獨立子 trait `FontLoadingHost`，便於未來 worker `WorkerGlobalScope.fonts` 重用）。
-  - **上層 → `renderer`**：首度存取 `document.fonts` 時啟動同步（`sync_font_face_set`）；建立 `BufferSource` `FontFace` 時送交快照排程解碼；呼叫 `add`／`delete`／`clear`、更新 descriptor、呼叫 `face.load()` 或呼叫 `document.fonts.load(font, text)`／`check(font, text)` 時轉交 `WebFontStore`。
-  - **`renderer` → 上層**：當樣式重算同步 `@font-face` 規則、網路抓取失敗、`FontDecoded` 完成或 `FontDisplayTimeout` 觸發時，`renderer` 產生精簡狀態 delta 回推給 `dom_api`（若該文件尚未啟用 `document.fonts` 且無已註冊 script face，則為 O(1) 空操作），由 `dom_api` 更新 `dom::FontFace`／`dom::FontFaceSet` 狀態、settle 對應 Promise 並排入標準 DOM event task。
+  - 每份文件在 `DocumentFontsState` 內以 `faces`（CSS-connected）、`script_faces`（以單調 `face_id` 索引，含孤立項目）與 `script_order`（`(owner_document, face_id)` 插入序清單）分開追蹤；建置 `DocumentFontSet` 時將 `script_order` 接在 `faces` 之後（搭配既有的 `Reverse(idx)` 同分決勝規則，較晚加入者優先）。
+- **窄 host 介面（`dom_api` ↔ `renderer`，`2-1A`）**：
+  - 在 `crates/dom_api/src/layout.rs` 定義不含預設空實作的獨立 trait `FontLoadingHost`（`has_css_rules_update`、`sync_css_connected`、`register_script_face`、`attach_script_face`、`detach_script_face`、`clear_script_faces`、`update_face_descriptors`、`load_face`、`match_attached_faces`、`take_loading_status_changes`），由 `FrameLayout::font_loading(&mut self) -> Option<&mut dyn FontLoadingHost>`（預設回 `None`）單一入口暴露，並由 `renderer` 的 `Frame` 回傳 `Some(self)`。
+  - **上層 → `renderer`**：存取 `document.fonts` 前透過 `ensure_synced` 呼叫 `update_style` 惰性同步 CSS-connected 規則；讀取 `document.fonts.ready` 時額外呼叫 `update_style_and_layout_for_selected` 並以 `take_loading_status_changes` 僅汲取剛轉入 `Loading` 的狀態 delta（讓在首次 layout 前或 `add()` 後立即 `await document.fonts.ready` 的頁面能等待使用中字型下載完成，同時保留已 settle 項目給 `ScriptEngine::apply_font_loading_updates` 沖刷已物化的 JS `loaded` resolver）。
+  - **`renderer` → 上層**：當樣式重算同步 `@font-face` 規則、網路抓取失敗、`FontDecoded` 完成或 `FontDisplayTimeout` 觸發時，`renderer` 產生 `FontLoadingUpdates` 回推給 `ScriptEngine::apply_font_loading_updates`（若該文件尚未啟用 `font_api_active` 則略過；`apply_web_font_update` 即使 `WebFontUpdate` 為空仍沖刷 API delta 以支援孤立 `FontFace`）。`V8Engine` 僅對已物化且仍 pending 的 `loaded` resolver 進行 settle，並於實際有 settle 時執行 microtask checkpoint；`WasmEngine` 為顯式空實作。
 
 ### 2. WebIDL `#[setlike]` 基礎建設（`3A`）
 
@@ -110,12 +111,12 @@ await document.fonts.ready;
 - **`FontFaceSet : EventTarget`**：
   - `#[setlike]` 迭代成員加上 `readonly size`、`has(font)`、`add(font)`、`delete(font)`、`clear()`。
   - `readonly status`（`"loading"`｜`"loaded"`）與 `readonly ready`（`Promise<FontFaceSet>`）。
-  - `load(font, text = " ")`：解析 CSS `font` shorthand 並交由 `WebFontStore` 配對字型（空配對直接 resolve `[]`；無效 `font` 語法回傳 rejected `SyntaxError` Promise，依 Promise rejection 規則不丟同步例外），啟動所有未載入候選的載入，待全數完成後 resolve 匹配的 `FontFace` 陣列（任一失敗則 reject）。
-  - `check(font, text = " ")`：解析 CSS `font` shorthand（無效語法拋 `SyntaxError`），交由 `WebFontStore` 檢查對 `text` 每個字元匹配的 author font 是否皆已處於 `"loaded"`（無任何 author font 匹配、亦即只落回系統字型時依 CSS Font Loading 3 §4.3 回傳 `true`）。
-  - 事件與 handler 屬性：`loading`／`onloading`、`loadingdone`／`onloadingdone`、`loadingerror`／`onloadingerror`。
+  - `load(font, text = " ")`：先同步規則，以 `css::parse_canvas_font` 解析 CSS `font` shorthand（相對字重依 `document.documentElement` 的 `ComputedStyle`，無 root element 時退回 `css::canvas_font_parent()`；無效語法、CSS-wide keyword 或 `var()` 回傳 rejected `SyntaxError` Promise），透過 `text::DocumentFontSet::match_font_faces` 依 CSS Fonts 4 §5.2 配對（空配對直接 resolve `[]`），啟動所有未載入候選的載入，並於 `crates/dom_js/src/front.rs` 以原生 `then2`、null-prototype private slot 與 `State::font_load_promises`（因 `v8::PromiseResolver` 不可自 `v8::Value` downcast，且 `bindings::PromiseResolvers` 僅安裝於模組上下文，故比照 `when_defined` 存放於 `State`）聚合為不受 `Promise.all`／`Array.prototype` 改寫影響的 `Promise<sequence<FontFace>>`。
+  - `check(font, text = " ")`：沿用相同解析與配對流程（無效語法拋 `SyntaxError`），檢查對 `text` 每個去重 code point 匹配的 author font 是否皆已處於 `"loaded"`（無任何 author font 匹配時依 CSS Font Loading 3 §4.3 回傳 `true`）。
+  - 事件與 handler 屬性：`loading`／`onloading`、`loadingdone`／`onloadingdone`、`loadingerror`／`onloadingerror`；依 `2-4A` 於每份 `FontFaceSet` 的單一合併 `ElementTaskKind::FontLoading` task 內依序派發 `loading` → 再次確認無載入中項目後切回 `"loaded"` → `loadingdone` → 非空 `loadingerror` → resolve 當代 `ready`。
 - **`FontFaceSetLoadEvent : Event`**：
   - 建構子：`new FontFaceSetLoadEvent(type, eventInitDict = {})`，其中 `eventInitDict.fontfaces` 預設為空序列。
-  - 唯讀屬性：`fontfaces`（`FrozenArray<FontFace>` 或與 `dom_js` 既有慣例一致的唯讀陣列，細節於階段 1 確認）。
+  - 唯讀屬性：`fontfaces`（複用既有 `FrozenArray<FontFace>`）。
 
 ### 4. `BufferSource`、遠端 `load()`、快取、`font-display` 與文件 `load` 互動（`4A`）
 
@@ -128,15 +129,15 @@ await document.fonts.ready;
   - 建構子沿用 `crates/css/src/font_face.rs` 的 `src` 解析器並鎖定建構當下的 document base URL；若 `family`、`src`（完全無法解析或無有效語法）或 descriptor 無效，立即設為 `"error"` 並以 `SyntaxError` reject `loaded`。
   - 合法時初始 `status` 為 `"unloaded"`；收到 `face.load()`、`document.fonts.load()` 或排版／`<canvas>` 2D glyph 命中時啟動載入，沿 `src` 候選順序嘗試（`local()` 走既有 `GetFontUniqueName` IPC，遠端 `url()` 共用 per-renderer `FontResourceCache`、`RequestDestination::Font` 與匿名 CORS）；全部候選皆失敗或無支援候選時轉 `"error"` 並以 `NetworkError` reject `loaded`。
 - **`font-display` 逾時與下載狀態分離**：
-  - 目前 `crates/renderer/src/web_fonts.rs` 在進入 `AuthorFontDisplayPeriod::Failure` 後會直接將執行期狀態改寫為 `Failed`。本 RFC 將「繪製／`load` 阻塞已逾時（不再 swap 畫面文字、不再延遲文件 `load`）」與「底層字型是否載入成功」分開追蹤，確保已成功下載並解碼的字型仍將 `FontFace.status` 轉為 `"loaded"` 並 resolve `loaded`／`load()`，而非誤報失敗。
+  - `FaceRuntimeState::Loaded` 以 `display_failed: bool` 將「繪製／`load` 阻塞已逾時（`to_author_face()` 輸出 `AuthorFontDisplayPeriod::Failure`，`StoredFace::is_eligible()` 跳過而不晚換字、不再延遲文件 `load`）」與「底層字型是否載入成功」分開追蹤。晚到解碼仍留存快取並對 Font Loading API 回報 `"loaded"`；逾時後的抓取失敗對被動排版觸發的字型停止嘗試備援 URL 並回報 `NetworkError`（避免 `face.loaded` 永久 pending），對主動呼叫 `face.load()`／`document.fonts.load()` 者（`explicit_load == true`）則繼續遞進剩餘備援 `src` 候選。
 - **與文件 `load` 事件互動**：
   - 僅**已掛在 `document.fonts` 上**（CSS-connected 或透過 `add()` 加入且尚未 `delete()`／`clear()`）且正在載入（且尚未進入 `font-display` `Failure` 期間）的 `FontFace` 會延遲文件 `load` 事件。
   - 孤立的 `new FontFace(...).load()` 與尚未 `add()` 的 `BufferSource` `FontFace` 不延遲文件 `load`，也不觸發 `document.fonts` 的 `loading` 事件或重設 `document.fonts.ready`。
 
 ### 5. 邊界情況與既有規則同步
 
-- **CSS-connected 條目身分與移除**：只要對應 `@font-face` 規則仍存在於文件作用中 stylesheet 集合內，`document.fonts` 應維持同一 `FontFace` JS 物件身分（`===`）；當 stylesheet 被移除或 `@font-face` 規則被刪除（含 `@media` 不再符合）時，該 `FontFace` 轉為 disconnected（不再出現在 `document.fonts`，但若腳本仍持有參考，其 `status` 與 `loaded` 保留，且之後可再被 `document.fonts.add()` 當作 script-added 加入）。
-- **CSS-connected descriptor 修改**：透過 JS 修改 CSS-connected `FontFace` 的 descriptor 時，同步回寫或標髒底層 `CSSFontFaceRule` 與樣式／`WebFontStore` 快照，並觸發受影響文件的 layout／paint 失效。
+- **CSS-connected 條目身分與雙向修改（`2-2A`）**：`WebFontStore::sync_rules` 先以 `Arc::ptr_eq` 比對既有 CSS-connected 面、未命中再退回 `FaceSignature`，空規則時保留 `script_faces` 與 `script_order`；只要對應 `@font-face` 規則仍存在於文件作用中 stylesheet 集合內，`document.fonts` 維持同一 `FontFace` JS 物件身分（`===`）；規則移除（含 `@media` 不再符合）時轉為 disconnected，保留其 `status` 與 `loaded` 且之後可再被 `document.fonts.add()` 加入。
+- **巢狀規則 wrapper 指標一致**：透過 JS 修改 CSS-connected `FontFace` 的 descriptor 時，`dom::Cx::replace_document_font_face_rule` 以 COW 遞迴替換作用中 stylesheet（含 `adoptedStyleSheets`）內的 `@font-face`，並直接將存入 `updated_contents` 的同一份 `CssRule` `Arc` 遞迴套用到已物化的 `CssRule` wrapper（階段 2 端對端測試曾抓出重複呼叫 `replace_font_face_in_rule` 導致父層 `@media` wrapper 持有不同 `Arc`、後續 CSSOM 修改無法寫回的問題）。反向於 `crates/dom_api/src/css_style.rs` 的 3 處 `CSSFontFaceRule` 寫入點（`set_css_text`、`set_property`、`remove_property`）當 `new.is_valid() && old.src == new.src` 時同步換指既有 `dom::FontFace` 與 `WebFontStore`（同時刷新 `doc.rules` 維持快路徑）。
 - **重複 `add()` 與跨文件 `add()`**：對已在 `FontFaceSet` 中的 `FontFace` 再次呼叫 `add()` 為 no-op（保留原本順序並回傳 `this`）；若試圖將屬於另一份文件的 CSS-connected `FontFace` 加入當前 `document.fonts`，依 CSS Font Loading 3 §4.2 拋 `InvalidModificationError`。
 - **無 host 或卸載後文件**：在尚未掛載 `FrameLayout` 或已卸載的文件上操作 `FontFace`／`document.fonts` 不得 panic；`FrameView::release_web_fonts_tree()` 釋放文件時一併釋放 script-added 與孤立的 `BufferSource` runtime 條目並取消無其他等待者的在途請求。
 - **整數與邊界安全**：索引遞增、陣列長度與 runtime id 配號一律遵循 `crates/base/README.md`（使用 `SequenceNumber` 與 checked／saturating 運算，不新增 process-global 靜態 counter，不使用 `#[allow]`）。
@@ -226,10 +227,7 @@ await document.fonts.ready;
 
 ## 待決定
 
-下列實作細節留待各對應階段開工前逐條確認：
-
-- **階段 1**：皆已定案（見 `1-1A`、`1-2A`；另 `FontFaceSetLoadEvent.fontfaces` 直接沿用 `dom_api` 既有 `FrozenArray<FontFace>`，`FontFace` 建構子 `source` 依現行 IDL `(CSSOMString or BufferSource)` 直接沿用 `crates/dom_api/src/typed.rs` 的 `BufferSource = BufferSourceArg<false, false>`）。
-- **階段 2**：皆已定案（見 `2-1A`、`2-2A`、`2-3A`、`2-4A`）。
+- 階段 1、階段 2 實作細節皆已定案並完成落地（無剩餘待決事項）；各階段驗收與檢查紀錄見 `progress.md`。
 
 ## 之後的可能
 
