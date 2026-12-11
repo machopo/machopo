@@ -36,11 +36,11 @@
 - 擴充 `dom_wasm` WIT（維持僅對 JS 暴露）。
 - 192-bit AES 金鑰（對齊 Chromium 的刻意省略）。
 - WebCrypto 近代擴充演算法（例如 `SHA-3`、`cSHAKE`、`AES-OCB`、`ChaCha20-Poly1305`、`Argon2`、`Ed448`、`X448`、`ML-KEM`、`ML-DSA`）。
-- `aws-lc-rs 1.18.1` 純 safe API 未暴露的 4 處參數邊角（明確回傳 `NotSupportedError` 並記於 `docs/limitations.md`）：
+- `aws-lc-rs 1.18.1` 純 safe API 未暴露的參數／常數邊角（明確回傳 `NotSupportedError` 並記於 `docs/limitations.md`）：
   1. `AES-GCM` 非 12-byte（96-bit）IV 或非 16-byte（128-bit）tag。
-  2. `RSA-PSS` 非雜湊輸出長度的 `saltLength`。
-  3. `RSA` `generateKey` 非 `2048`／`3072`／`4096`／`8192` 的 `modulusLength` 或非 `65537` 的 `publicExponent`。
-  4. `ECDSA` 簽章於預定義標準配對常數（`P-256`＋`SHA-256`、`P-384`＋`SHA-384`、`P-521`＋`SHA-256`/`384`/`512`）以外的跨雜湊與 `SHA-1` 簽章組合。
+  2. `RSA-PSS` 非雜湊輸出長度的 `saltLength`，以及 `RSA-PSS` 搭配 `SHA-1` 簽驗、`RSASSA-PKCS1-v1_5` 搭配 `SHA-1` 簽章。
+  3. `RSA` `generateKey` 非 `2048`／`3072`／`4096`／`8192` 的 `modulusLength` 或非 `65537` 的 `publicExponent`，以及 `RSA` `importKey` 超出 `2048..=8192` bits 的模數長度（結構與數學錯誤仍回 `DataError`）。
+  4. `ECDSA` 簽章於 `aws-lc-rs` 既定 5 組配對（`P-256`＋`SHA-256`、`P-384`＋`SHA-384`、`P-521`＋`SHA-256`/`384`/`512`）以外的跨雜湊與 `SHA-1` 組合，以及驗簽唯一缺少常數的 `P-384`＋`SHA-1`（其餘 11／12 驗簽經 DER 轉碼支援）。
 - IndexedDB 磁碟端針對 `CryptoKey` 的額外主金鑰混淆加密（待未來需要儲存層靜態保護時另案處理）。
 - `subtle` 跨 Browser 行程代理。
 
@@ -153,11 +153,13 @@ const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, dat
 - **2-1A**（2026-12-11）：`AES-CTR` 支援 `length` 為 `1..=128` bits；以 `u128` 檢查總區塊數上限（超過 `2^length` 回 `OperationError`），未跨 wrap 邊界時單次呼叫 `aws-lc-rs` `less_safe_ctr`，跨邊界時拆成最多兩段呼叫（第二段將低 `length` bits 歸零、保留高 `128 - length` bits 前綴），對齊 `components/webcrypto/algorithms/aes_ctr.cc`。不選拒收跨邊界或非 128-bit `length`（2-1B）。
 - **2-2A**（2026-12-11）：`HMAC` 接受任意 `length > 0`（含非 8 的倍數）；`importKey` 檢查 `length.div_ceil(8) == data.len()` 並保留原始位元組記錄指定 `length`（不符回 `DataError`），`generateKey` 以 `length.div_ceil(8)` 產生隨機位元組並設防禦上限 `1 MiB`（`8_388_608` bits，超限或 `0` 回 `OperationError`）；`HKDF`／`PBKDF2` 的 `deriveBits` 嚴格要求 `length` 為非 `null` 且是 8 的倍數。不選拒絕非 8 的倍數 `HMAC` 長度（2-2B）。
 - **2-3A**（2026-12-11）：`crates/webcrypto` 定義具型別演算法參數與 `JsonWebKey` 結構，`crates/dom_js` 按 WebIDL 字典成員字母序讀取與組裝物件（確保 getter 順序、`[EnforceRange]` 與 `BufferSource` 驗證），`serde`／`serde_json`（workspace 既有）僅用於 `wrapKey("jwk")`／`unwrapKey("jwk")` 的 UTF-8 JSON bytes 互轉，忽略未使用的額外 JWK 成員，base64url 採嚴格 unpadded RFC 7515 驗證。不選以 `v8::json::stringify` 轉接 `JsonWebKey`（2-3B）。
+- **3-1A**（2026-12-11）：自寫嚴格最小長度 DER 模組 `crates/webcrypto/src/asn1.rs`（definite 最短 length、最短二補數 `INTEGER`、`BIT STRING` unused-bits 為 `0`、拒絕 trailing bytes、固定巢狀深度上限、嚴格比對 `AlgorithmIdentifier` OID 與參數：RSA 須帶 `NULL`、EC 須帶 namedCurve OID、Ed25519／X25519 禁止帶 `NULL`；格式錯誤一律回 `DataError`），對齊 Chromium／BoringSSL 的 `CBS` 嚴格 DER 解析。不選寬鬆 BER（3-1B），也不引入外部 `der`／`pkcs8`／`spki` crate（3-1C）。
+- **3-2A**（2026-12-11）：維持 `1A` 零 `unsafe` 邊界；`ECDSA` 驗簽將 Web Crypto 的 IEEE P1363 固定寬度簽章 `r || s`（長度不符直接 resolve `false`）經 `asn1.rs` 轉為最小長度 DER，呼叫 `aws-lc-rs` 的 `ECDSA_*_ASN1` 常數覆蓋 **11／12** 組 `(curve, hash)` 驗簽（僅缺 `P-384`＋`SHA-1`，回 `NotSupportedError`）；簽章維持 `ECDSA_*_FIXED_SIGNING`（5／12，其餘回 `NotSupportedError`）。不選直接走 `ECDSA_*_FIXED` 放棄 5 組既有驗簽常數（3-2B），也不翻案改用 `unsafe` 直呼 `aws-lc-sys`。
+- **3-3A**（2026-12-11）：全 RSA 演算法（`RSASSA-PKCS1-v1_5`、`RSA-PSS`、`RSA-OAEP`）統一模數匯入範圍為 `2048..=8192` bits（對齊 `aws-lc-rs` `validate_rsa_key`；結構／數學合法但超出範圍回 `NotSupportedError`，畸形編碼、偶數或 `<= 1` 指數、缺漏或不一致 CRT 參數、非空 multi-prime `oth` 回 `DataError`）。`generateKey`／`importKey`／`exportKey` 不提前擋 `SHA-1`，僅於實際 `sign`/`verify` 遇到 `aws-lc-rs 1.18.1` 無常數的組合（`RSASSA-PKCS1-v1_5`＋`SHA-1` 簽章、`RSA-PSS`＋`SHA-1` 簽驗）時回 `NotSupportedError`（`RSA-OAEP` 四種雜湊皆支援）。不選僅替 `RSASSA-PKCS1-v1_5`＋`SHA-1`/`256`/`512` 公鑰驗簽開 1024-bit 零碎特例（3-3B），也不選於金鑰建立／匯入階段即拒收 `SHA-1`（3-3C）。
 
 ## 待決定
 
-高層架構與第 1、2 段細部決定已於 2026-12-11 確認；其餘各階段細部實作決定於對應階段開工前逐項確認：
-- 第 3 段開工前：極簡 ASN.1 DER 解析嚴格度、ECDSA 跨雜湊驗簽是否經 ASN.1 轉碼補齊、RSA 匯入模數長度下限。
+高層架構與第 1–3 段細部決定已於 2026-12-11 確認；僅餘第 4 段細部實作決定於開工前確認：
 - 第 4 段開工前：`CRYPTO_KEY_TAG` 版本化二進位格式與無效 payload 反序列化處理。
 
 ## 之後的可能

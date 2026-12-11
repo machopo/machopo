@@ -1,0 +1,213 @@
+# Stage 3 mutation spec for RFC 0193 (deleted once RFC 0193 completes).
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "web_crypto::"]
+timeout = 180
+
+[[mutant]]
+name = "ed25519_verify_ignores_small_order_r"
+file = "crates/webcrypto/src/asymmetric.rs"
+from = '''    if is_ed25519_small_order(public) || is_ed25519_small_order(&signature_bytes[..32]) {'''
+to = '''    if is_ed25519_small_order(public) {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "asn1_allows_long_form_leading_zero"
+file = "crates/webcrypto/src/asn1.rs"
+from = '''            if i == 0 && octet == 0 {'''
+to = '''            if false && i == 0 && octet == 0 {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "asn1_allows_non_minimal_short_length"
+file = "crates/webcrypto/src/asn1.rs"
+from = '''        if len < 0x80 {
+            return Err(invalid_der("ASN.1 DER length must use short form."));'''
+to = '''        if false && len < 0x80 {
+            return Err(invalid_der("ASN.1 DER length must use short form."));'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "asn1_allows_negative_integer"
+file = "crates/webcrypto/src/asn1.rs"
+from = '''        if (first & 0x80) != 0 {'''
+to = '''        if false && (first & 0x80) != 0 {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "asn1_allows_redundant_integer_zero"
+file = "crates/webcrypto/src/asn1.rs"
+from = '''            if (next & 0x80) == 0 {'''
+to = '''            if false && (next & 0x80) == 0 {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "asn1_allows_nonzero_bit_string_unused_bits"
+file = "crates/webcrypto/src/asn1.rs"
+from = '''    if unused != 0 {'''
+to = '''    if false && unused != 0 {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "asn1_allows_trailing_bytes"
+file = "crates/webcrypto/src/asn1.rs"
+from = '''        if !self.remaining().is_empty() {'''
+to = '''        if false && !self.remaining().is_empty() {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "asn1_allows_pkcs8_v1_public_key"
+file = "crates/webcrypto/src/asn1.rs"
+from = '''            if version == 0 {
+                return Err(invalid_der(
+                    "PKCS#8 v1 PrivateKeyInfo must not contain a publicKey field.",'''
+to = '''            if false && version == 0 {
+                return Err(invalid_der(
+                    "PKCS#8 v1 PrivateKeyInfo must not contain a publicKey field.",'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "asn1_rsa_spki_skips_null_param"
+file = "crates/webcrypto/src/asn1.rs"
+from = '''            if oid != OID_RSA_ENCRYPTION {
+                return Err(invalid_der("SPKI OID is not rsaEncryption."));
+            }
+            alg.read_null()'''
+to = '''            if oid != OID_RSA_ENCRYPTION {
+                return Err(invalid_der("SPKI OID is not rsaEncryption."));
+            }
+            Ok(())'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "asn1_ecdsa_p1363_omits_sign_pad"
+file = "crates/webcrypto/src/asn1.rs"
+from = '''    if (trimmed[0] & 0x80) != 0 {'''
+to = '''    if false && (trimmed[0] & 0x80) != 0 {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "jwk_uint_allows_leading_zero"
+file = "crates/webcrypto/src/jwk.rs"
+from = '''    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == 0) {'''
+to = '''    if bytes.is_empty() {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "ecdsa_verify_drops_p256_sha384"
+file = "crates/webcrypto/src/asymmetric.rs"
+from = '''            (Self::P256, HashAlgorithm::Sha384) => Ok(&signature::ECDSA_P256_SHA384_ASN1),'''
+to = '''            (Self::P256, HashAlgorithm::Sha384) => Err(CryptoError::not_supported("no")),'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "ecdh_truncate_skips_trailing_bit_mask"
+file = "crates/webcrypto/src/asymmetric.rs"
+from = '''        *last &= 0xffu8.wrapping_shl(8u32.saturating_sub(remainder));'''
+to = '''        let _ = (last, remainder);'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "ed25519_verify_allows_small_order"
+file = "crates/webcrypto/src/asymmetric.rs"
+from = '''    if is_ed25519_small_order(public) || is_ed25519_small_order(&signature_bytes[..32]) {'''
+to = '''    if false && is_ed25519_small_order(public) {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "ed25519_jwk_public_export_omits_alg"
+file = "crates/webcrypto/src/asymmetric.rs"
+from = '''        (KeyMaterial::OkpPublic(public), KeyFormat::Jwk) => {
+            let alg = okp_alg_for_key(key)?;
+            let jwk_alg = (alg == OkpAlgorithm::Ed25519).then(|| "Ed25519".to_owned());'''
+to = '''        (KeyMaterial::OkpPublic(public), KeyFormat::Jwk) => {
+            let alg = okp_alg_for_key(key)?;
+            let jwk_alg: Option<String> = None;'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "rsa_oaep_drops_label_on_encrypt"
+file = "crates/webcrypto/src/asymmetric.rs"
+from = '''        .encrypt(oaep_algorithm(*hash), data, &mut out, label_opt)'''
+to = '''        .encrypt(oaep_algorithm(*hash), data, &mut out, None)'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "rsa_pss_checks_not_supported_before_too_large"
+file = "crates/webcrypto/src/asymmetric.rs"
+from = '''    if em_len < hash_len.saturating_add(2)
+        || salt_length > em_len.saturating_sub(hash_len).saturating_sub(2)
+    {
+        return Err(CryptoError::operation(
+            "The RSA-PSS saltLength is too large for the key modulus and hash.",
+        ));
+    }
+    if salt_length != hash_len {
+        return Err(CryptoError::not_supported(
+            "RSA-PSS currently supports only saltLength equal to the hash digest length.",
+        ));
+    }'''
+to = '''    if salt_length != hash_len {
+        return Err(CryptoError::not_supported(
+            "RSA-PSS currently supports only saltLength equal to the hash digest length.",
+        ));
+    }
+    if em_len < hash_len.saturating_add(2)
+        || salt_length > em_len.saturating_sub(hash_len).saturating_sub(2)
+    {
+        return Err(CryptoError::operation(
+            "The RSA-PSS saltLength is too large for the key modulus and hash.",
+        ));
+    }'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "rsa_import_allows_below_2048_bits"
+file = "crates/webcrypto/src/asymmetric.rs"
+from = '''const MIN_RSA_MODULUS_BITS: u32 = 2048;'''
+to = '''const MIN_RSA_MODULUS_BITS: u32 = 1024;'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "rsa_jwk_allows_oth_member"
+file = "crates/webcrypto/src/asymmetric.rs"
+from = '''                if jwk.oth.is_some() {'''
+to = '''                if false && jwk.oth.is_some() {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "rsa_gen_rejects_bad_exponent_as_not_supported"
+file = "crates/webcrypto/src/asymmetric.rs"
+from = '''        return Err(CryptoError::operation(
+            "RSA publicExponent must be an odd integer greater than or equal to 3.",'''
+to = '''        return Err(CryptoError::not_supported(
+            "RSA publicExponent must be an odd integer greater than or equal to 3.",'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "dom_js_big_integer_accepts_non_uint8_array"
+file = "crates/dom_js/src/crypto.rs"
+from = '''    if !value.is_uint8_array() {'''
+to = '''    if false && !value.is_uint8_array() {'''
+
+[[mutant]]
+name = "dom_js_rsa_keygen_copies_exponent_before_hash_getter"
+file = "crates/dom_js/src/crypto.rs"
+from = '''        let exp_val =
+            read_required_big_integer(scope, dict, "RsaHashedKeyGenParams", "publicExponent")?;
+        let hash = read_required_hash(scope, dict, "RsaHashedKeyGenParams")?;
+        let public_exponent = copy_validated_buffer_source(exp_val);'''
+to = '''        let exp_val =
+            read_required_big_integer(scope, dict, "RsaHashedKeyGenParams", "publicExponent")?;
+        let public_exponent = copy_validated_buffer_source(exp_val);
+        let hash = read_required_hash(scope, dict, "RsaHashedKeyGenParams")?;'''
+
+[[mutant]]
+name = "dom_js_rsa_keygen_swaps_modulus_and_exponent"
+file = "crates/dom_js/src/crypto.rs"
+from = '''        let mod_val = require_dict_member(scope, dict, "RsaHashedKeyGenParams", "modulusLength")?;
+        let modulus_length = read_enforced_uint(scope, mod_val, u32::MAX, "modulusLength")?;
+        let exp_val =
+            read_required_big_integer(scope, dict, "RsaHashedKeyGenParams", "publicExponent")?;'''
+to = '''        let exp_val =
+            read_required_big_integer(scope, dict, "RsaHashedKeyGenParams", "publicExponent")?;
+        let mod_val = require_dict_member(scope, dict, "RsaHashedKeyGenParams", "modulusLength")?;
+        let modulus_length = read_enforced_uint(scope, mod_val, u32::MAX, "modulusLength")?;'''

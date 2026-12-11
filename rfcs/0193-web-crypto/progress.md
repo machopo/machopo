@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 第 1 段：骨架、背景執行緒 `CryptoWorker` 與 `digest()` | ✅ 已完成 | 2026-12-11 |
 | 第 2 段：對稱演算法與 KDF | ✅ 已完成 | 2026-12-11 |
-| 第 3 段：非對稱演算法 | 待開始 | |
+| 第 3 段：非對稱演算法 | ✅ 已完成 | 2026-12-11 |
 | 第 4 段：`CryptoKey` 序列化、示範／情境、WPT 納管與收尾 | 待開始 | |
 
 ## 驗收
@@ -22,6 +22,9 @@
 | `AES-CTR` 1–128 bit counter wrap 兩段切分與溢位檢查、`AES-KW` RFC 3394 向量與直接 `encrypt` 拒絕、`AES-GCM`（12-byte IV／128-bit tag、AAD／密文篡改、短密文先於非 128-bit tag 檢查、既定 `1A` 邊角）與 `AES-192` 拒絕、`AES-CBC` PKCS#7 往返與錯誤 padding 拒絕、`generateKey` 用途／長度／空用途錯誤順序、`HMAC` 任意 bit `length` 與 1 MiB 產生上限、`HKDF` RFC 5869 向量／空輸出／255× 上限、`PBKDF2` RFC 6070 向量與 `iterations == 0` 拒絕、`exportKey` 於 `extractable` 前拒絕 `HKDF`/`PBKDF2`、嚴格無 padding base64url 與 JWK 共通驗證／無 BOM 嚴格 JSON 解析 | `cargo test -p webcrypto` |
 | 端對端 `AES-GCM`／`AES-CBC`／`HMAC`／`HKDF`／`PBKDF2` 與 `wrapKey`/`unwrapKey`（`jwk`）往返、`[EnforceRange]` 截斷（`-0.5 -> 0`）與負數／`NaN` 拒絕、`importKey` 延後 `BufferSource` 快照複製、`JsonWebKey` 與 `AesGcmParams` 嚴格 WebIDL 字典序讀取、巢狀 `hash` `NotSupportedError` 延後至其餘成員讀取後、`format` 與 `(BufferSource or JsonWebKey)` 不匹配拒絕 `TypeError` | `cargo test -p dom_js --test it web_crypto::` |
 | 上游 `WebCryptoAPI/` 第 2 段已納管 19 個測試檔（Window／Worker） | `python3 scripts/test.py wpt --no-build --processes 8 WebCryptoAPI/` |
+| 嚴格 DER 拒絕 indefinite／非最短／前導零長度、負數與冗餘前導零 `INTEGER`、非零 unused-bits `BIT STRING`、trailing bytes、Ed25519 `NULL` 參數、PKCS#8 v1 `[1]` publicKey、RSA SPKI 缺 `NULL` 與 ECDSA P1363 轉 DER；`ECDSA` 跨雜湊驗簽（11／12）、`ECDH` 壓縮公鑰正規化與非位元組對齊 bit 截斷遮罩、`Ed25519` 拒絕 8 個小階扭轉點（`A` 與 `R`）與 JWK `alg: "Ed25519"`、`X25519` 拒絕全零共享密鑰；`RSA-OAEP`（含 `label`）、`RSA-PSS`（`saltLength` 超限先於 `NotSupportedError`）、`RSASSA-PKCS1-v1_5`（2048–8192 bits，`SHA-1` 可匯入、簽章回 `NotSupportedError`）、`Base64urlUInt` 前導零與 `oth` 拒絕 | `cargo test -p webcrypto` |
+| 端對端 `RSA-OAEP`（驗證 `RsaHashedKeyGenParams` 繼承字典序與 `publicExponent` 延後複製及 `Uint8Array` 型別檢查）、`ECDSA`（`namedCurve` 區分大小寫）、`ECDH`（非 `CryptoKey` `public` 拒絕 `TypeError`）、`Ed25519` 簽驗與 JWK 匯出（`alg: "Ed25519"`），以及完整 18 個 `JsonWebKey` 成員 WebIDL 字典序 | `cargo test -p dom_js --test it web_crypto::` |
+| 上游 `WebCryptoAPI/` 第 3 段已納管 39 個測試檔（120 tests，Window／Worker） | `python3 scripts/test.py wpt --processes 8 WebCryptoAPI/` |
 
 ## 做過的檢查
 
@@ -84,3 +87,29 @@
   - 修正後重跑 5 支未納管目標檔確認：`encrypt_decrypt/aes_gcm.https.any.html` 升至 169/577 PASS（0 項預期 `OperationError` 失敗，其餘皆為 `AES-192` 或 `1A` 非 128-bit tag／非 12-byte IV）；`generateKey/failures_AES-{CBC,CTR,GCM}.https.any.html` 各 480/686 PASS、`failures_AES-KW.https.any.html` 174/236 PASS（0 項非 KEM／非 192-bit 失敗；KEM 失敗係因不實作 Modern Algorithms 的 `encapsulate*`／`decapsulate*` `KeyUsage` enum 值）。
   - 其餘混用非對稱金鑰（`ECDSA`／`ECDH`／`X25519`／`RSA`）或大篇幅 baseline 的檔案（`sign_verify/hmac`［57/65］、`derive_bits_keys/hkdf`、`derive_bits_keys/pbkdf2`、`derive_bits_keys/derived_bits_length`［23/45］、`derive_bits_keys/derive_key_and_encrypt`、`wrapKey_unwrapKey`［54/111］、`encrypt_decrypt/aes_gcm*`、`generateKey/failures_AES-*`／`failures_HMAC`［276/436，0 項非 KEM 失敗］）留待第 3／4 段一併納管，避免寫入又立即移除大量暫時性 `.ini`。
 - **備註**：本段未動到視窗層；`rfcs/0193-web-crypto/mutants-2.toml` 已同步更新 2 處 `cargo fmt` 換行，將於第 4 段收尾時連同 `mutants-1.toml` 一併移除。
+
+### 第 3 段（2026-12-11，macOS Apple Silicon）
+
+- **依賴確認**：未更動 `Cargo.toml` 與 `Cargo.lock`（零新增外部套件與 workspace 相依邊）；未更動 `crates/dom_api`；零新增 `unsafe`。
+- **新測試**：
+  - `crates/webcrypto/src/lib.rs`：新增 3 項非對稱與嚴格 DER 單元測試（累計 11 項），並於測試輔助 `unhex` 補上偶數長度斷言；`ECDH` 非位元組對齊截斷測試動態鎖定共享密鑰中含非零低 3-bit 的位元組避免隨機假性通過。
+  - `crates/dom_js/tests/it/web_crypto.rs`：更新 1 項既定未知演算法名稱用例（改用 `'UNKNOWN-ALGO'`）並新增 1 項非對稱端對端與 WebIDL 字典序／延後複製整合測試（累計 11 項）。
+- **Mutation test**（`python3 scripts/test.py mutate rfcs/0193-web-crypto/mutants-3.toml --keep-going`）：**23 / 23 非等價變異 caught**（首輪 23 項得 17/23 caught，其中 `asn1_allows_indefinite_length` 為等價變異——`0x80` 落入 `count = 0`、`len = 0` 必定已被 `len < 0x80` 擋下——替換為 `ed25519_verify_ignores_small_order_r`；其餘 5 項為負向單元測試 fixture 次要位元／缺欄或 hex 多打 1 字元，修正為基於合法編碼的單點破壞後以 `--only` 兩輪補跑［4/6 後 2/2］全數 caught），跑完後確認 `target/mutate` 已清空、檔案全數還原：
+  - `webcrypto::asn1`（9/9）：`asn1_allows_long_form_leading_zero`、`asn1_allows_non_minimal_short_length`、`asn1_allows_negative_integer`、`asn1_allows_redundant_integer_zero`、`asn1_allows_nonzero_bit_string_unused_bits`、`asn1_allows_trailing_bytes`、`asn1_allows_pkcs8_v1_public_key`、`asn1_rsa_spki_skips_null_param`、`asn1_ecdsa_p1363_omits_sign_pad`。
+  - `webcrypto::jwk`（1/1）：`jwk_uint_allows_leading_zero`。
+  - `webcrypto::asymmetric`（10/10）：`ecdsa_verify_drops_p256_sha384`、`ecdh_truncate_skips_trailing_bit_mask`、`ed25519_verify_allows_small_order`、`ed25519_verify_ignores_small_order_r`、`ed25519_jwk_public_export_omits_alg`、`rsa_oaep_drops_label_on_encrypt`、`rsa_pss_checks_not_supported_before_too_large`、`rsa_import_allows_below_2048_bits`、`rsa_jwk_allows_oth_member`、`rsa_gen_rejects_bad_exponent_as_not_supported`。
+  - `dom_js::crypto`（3/3）：`dom_js_big_integer_accepts_non_uint8_array`、`dom_js_rsa_keygen_copies_exponent_before_hash_getter`、`dom_js_rsa_keygen_swaps_modulus_and_exponent`。
+- **找到並修掉的 bug**：
+  1. `Ed25519` 初版 `exportKey("jwk")` 省略了 `alg` 欄位，由 WPT `import_export/okp_importKey_Ed25519.https.any.js` 抓出（20 項失敗）；依現行 Web Crypto 規範補上 `alg: "Ed25519"`（`X25519` 維持省略）後轉為 72/72 PASS。
+  2. `aws-lc-rs` 的 Ed25519 驗簽允許部分 Edwards25519 8 階扭轉點通過 cofactorless 等式，由 WPT `sign_verify/eddsa_small_order_points.https.any.js` 抓出（5 項失敗）；於 `verify_ed25519` 針對公鑰 `A` 與簽章前半段 `R` 拒絕完整的 5 組扭轉點 `y` 座標（涵蓋全部 8 個小階點）後轉為 14/14 PASS。
+- **靜態檢查與格式**：
+  - `scripts/sanity.py`：`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`（615 docs）全數通過。
+  - `cargo fmt` 套用完成並以 `cargo fmt --check` 確認乾淨（亦依 Rust 1.99 clippy 將 `ED25519_SMALL_ORDER_Y` 檢查改為 `.contains(&y)`，並同步更新 `mutants-3.toml` 1 處換行）。
+  - `cargo clippy --workspace --all-targets -- -D warnings`：0 warnings（22.20s）。
+- **Workspace 測試**：
+  - `cargo test --workspace --no-fail-fast`：**68 suites，7,102 passed、0 failed、2 ignored**。
+- **WPT**：
+  - `--all --processes 8` 試跑第 3 段及先前受阻的 38 支測試檔（140 tests、39,516 subtests）：首輪 34,434 PASS；全部 11 支 `failures_*` 測試檔（`generateKey/failures_{ECDH,ECDSA,Ed25519,X25519,RSA-OAEP,RSA-PSS,RSASSA-PKCS1-v1_5}`、`import_export/ec_importKey_failures_{ECDH,ECDSA}`、`import_export/okp_importKey_failures_{Ed25519,X25519}`）均為 **0 項非 KEM 失敗**；`derive_bits_keys/hkdf` 與 `pbkdf2` 均已 100% 通過除 `AES-192` 外之所有子測試；`sign_verify/rsa_pkcs` 67/68 PASS（唯一失敗為 `SHA-1` 簽章）；`sign_verify/ecdsa` 295/324 PASS（僅 `P-384`＋`SHA-1` 驗簽 22 項與 7 組未暴露簽章常數）；`sign_verify/rsa_pss` 77/144 PASS（僅 `saltLength != hash_len` 55 項與 `SHA-1` 簽驗 12 項）；`import_export/rsa_importKey` 704/1056 PASS（2048／4096 bits 全過，僅 1024-bit 352 項）；`wrapKey_unwrapKey` 164/227 PASS（僅 `AES-GCM` 非 12-byte IV 63 項）。
+  - 修補上述 2 處 `Ed25519` 問題後，新納管 **20 支零 `.ini` 全過檔案**至 `tests/wpt/include.txt`：`derive_bits_keys/{cfrg_curves_bits_curve25519,cfrg_curves_keys_curve25519,derive_key_and_encrypt,derived_bits_length,ecdh_bits,ecdh_keys}`、`encrypt_decrypt/rsa_oaep`、`generateKey/successes_{ECDH,ECDSA,Ed25519,RSA-OAEP,RSA-PSS,RSASSA-PKCS1-v1_5,X25519}`、`import_export/{ec_importKey,okp_importKey_Ed25519,okp_importKey_X25519}`、`sign_verify/{eddsa_curve25519,eddsa_small_order_points,hmac}`。
+  - 重跑已納管的 `WebCryptoAPI/` 全目錄（39 支檔案、`python3 scripts/test.py wpt --processes 8 WebCryptoAPI/`）：**7,683 checks（7,563 subtests、120 tests）、7,683 expected、0 unexpected**（10.42s）。
+- **備註**：本段未動到視窗層；其餘具既定 `1A`／`AES-192`／KEM baseline 的檔案與 `serialization/*` 留待第 4 段收尾時統一整理納管，並一併移除 `mutants-1.toml`、`mutants-2.toml`、`mutants-3.toml`。

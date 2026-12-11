@@ -371,7 +371,7 @@ fn placeholder_methods_match_webidl_lengths_and_validate_format_and_usages() {
          };
          Promise.all([
            crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'encrypt']).then((k) => k instanceof CryptoKey ? 'ok' : 'bad', (e) => e.name),
-           crypto.subtle.generateKey({ name: 'RSA-OAEP', modulusLength: 2048 }, true, ['encrypt']).then(() => 'ok', (e) => e.name),
+           crypto.subtle.generateKey({ name: 'UNKNOWN-ALGO' }, true, ['encrypt']).then(() => 'ok', (e) => e.name),
            crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, 'encrypt').then(() => 'ok', (e) => e.name),
            crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, {}).then(() => 'ok', (e) => e.name),
            crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, badIter).then(() => 'ok', (e) => e.name),
@@ -580,5 +580,54 @@ fn import_key_defers_buffer_copy_and_reads_jwk_and_gcm_members_in_webidl_order()
     assert_eq!(
         read_log(&mut engine),
         "deferred:66 / jwkOrder:alg,ext,k,key_ops,kty,use / gcmOrder:name,additionalData,iv,tagLength:1 / infoRead / TypeError / TypeError / TypeError / TypeError"
+    );
+}
+
+#[test]
+fn asymmetric_rsa_ec_okp_and_webidl_dictionary_order() {
+    let mut engine = new_window(true, false);
+    eval_script(
+        &mut engine,
+        "(async () => {
+           const rsaOrder = [];
+           const exp = new Uint8Array([0, 0, 0]);
+           const rsaAlg = {
+             get hash() { rsaOrder.push('hash'); exp.set([1, 0, 1]); return 'SHA-256'; },
+             get publicExponent() { rsaOrder.push('publicExponent'); return exp; },
+             get modulusLength() { rsaOrder.push('modulusLength'); return 2048; },
+             get name() { rsaOrder.push('name'); return 'RSA-OAEP'; },
+           };
+           const rsa = await crypto.subtle.generateKey(rsaAlg, false, ['encrypt', 'decrypt']);
+           const ct = await crypto.subtle.encrypt({ name: 'RSA-OAEP', label: new Uint8Array([5]) }, rsa.publicKey, new TextEncoder().encode('ok'));
+           const pt = await crypto.subtle.decrypt({ name: 'RSA-OAEP', label: new Uint8Array([5]) }, rsa.privateKey, ct);
+           log.push('rsaOrder:' + rsaOrder.join(','));
+           log.push('rsa:' + rsa.publicKey.extractable + ':' + rsa.privateKey.extractable + ':' + (rsa.publicKey.algorithm.publicExponent instanceof Uint8Array) + ':' + new TextDecoder().decode(pt));
+
+           const badExp = await crypto.subtle.generateKey({ name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Int8Array([1, 0, 1]), hash: 'SHA-256' }, false, ['encrypt', 'decrypt']).then(() => 'ok', (e) => e.name);
+           const badCurve = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'p-256' }, false, ['sign', 'verify']).then(() => 'ok', (e) => e.name);
+           const ec = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+           const badPub = await crypto.subtle.deriveBits({ name: 'ECDH', public: {} }, ec.privateKey, 128).then(() => 'ok', (e) => e.name);
+           const ed = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+           const edSig = await crypto.subtle.sign('Ed25519', ed.privateKey, new Uint8Array([1, 2, 3]));
+           const edOk = await crypto.subtle.verify('Ed25519', ed.publicKey, edSig, new Uint8Array([1, 2, 3]));
+           const edJwk = await crypto.subtle.exportKey('jwk', ed.publicKey);
+           log.push('checks:' + badExp + ':' + badCurve + ':' + badPub + ':' + edOk + ':' + edJwk.alg + ':' + Object.keys(edJwk).length);
+
+           const allOrder = [];
+           const fullJwk = {};
+           for (const prop of ['y', 'x', 'use', 'qi', 'q', 'p', 'oth', 'n', 'kty', 'key_ops', 'k', 'ext', 'e', 'dq', 'dp', 'd', 'crv', 'alg']) {
+             Object.defineProperty(fullJwk, prop, {
+               enumerable: true,
+               get() { allOrder.push(prop); return undefined; },
+             });
+           }
+           await crypto.subtle.importKey('jwk', fullJwk, 'Ed25519', true, []).catch(() => {});
+           log.push('allJwk:' + allOrder.join(','));
+         })().catch((e) => log.push('ERR:' + e.name + ':' + e.message));",
+    );
+    drain_crypto_and_tasks(&mut engine);
+    assert_eq!(
+        read_log(&mut engine),
+        "rsaOrder:name,modulusLength,publicExponent,hash / rsa:true:false:true:ok / checks:TypeError:NotSupportedError:TypeError:true:Ed25519:6 / allJwk:alg,crv,d,dp,dq,e,ext,k,key_ops,kty,n,oth,p,q,qi,use,x,y"
     );
 }

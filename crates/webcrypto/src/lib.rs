@@ -15,6 +15,8 @@
     )
 )]
 
+mod asn1;
+mod asymmetric;
 mod jwk;
 mod symmetric;
 
@@ -24,7 +26,8 @@ use aws_lc_rs::{digest, hkdf, hmac, pbkdf2};
 use zeroize::Zeroize;
 
 pub use jwk::{
-    JsonWebKey, decode_base64url, encode_base64url, parse_jwk_bytes, serialize_jwk_bytes,
+    JsonWebKey, RsaOtherPrimesInfo, decode_base64url, encode_base64url, parse_jwk_bytes,
+    serialize_jwk_bytes,
 };
 pub use symmetric::MAX_GENERATED_HMAC_KEY_BITS;
 
@@ -158,6 +161,124 @@ impl AesAlgorithm {
             Self::Cbc => "AES-CBC",
             Self::Gcm => "AES-GCM",
             Self::Kw => "AES-KW",
+        }
+    }
+}
+
+/// Supported asymmetric RSA algorithms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RsaAlgorithm {
+    RsassaPkcs1v15,
+    RsaPss,
+    RsaOaep,
+}
+
+impl RsaAlgorithm {
+    /// Matches an RSA Web Crypto algorithm name strictly ASCII case-insensitively.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("RSASSA-PKCS1-v1_5") {
+            Some(Self::RsassaPkcs1v15)
+        } else if name.eq_ignore_ascii_case("RSA-PSS") {
+            Some(Self::RsaPss)
+        } else if name.eq_ignore_ascii_case("RSA-OAEP") {
+            Some(Self::RsaOaep)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RsassaPkcs1v15 => "RSASSA-PKCS1-v1_5",
+            Self::RsaPss => "RSA-PSS",
+            Self::RsaOaep => "RSA-OAEP",
+        }
+    }
+}
+
+/// Supported NIST prime elliptic curves (matched case-sensitively per Web Crypto).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EcCurve {
+    P256,
+    P384,
+    P521,
+}
+
+impl EcCurve {
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "P-256" => Some(Self::P256),
+            "P-384" => Some(Self::P384),
+            "P-521" => Some(Self::P521),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::P256 => "P-256",
+            Self::P384 => "P-384",
+            Self::P521 => "P-521",
+        }
+    }
+}
+
+/// Supported NIST elliptic-curve algorithms (`ECDSA`, `ECDH`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EcAlgorithm {
+    Ecdsa,
+    Ecdh,
+}
+
+impl EcAlgorithm {
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("ECDSA") {
+            Some(Self::Ecdsa)
+        } else if name.eq_ignore_ascii_case("ECDH") {
+            Some(Self::Ecdh)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ecdsa => "ECDSA",
+            Self::Ecdh => "ECDH",
+        }
+    }
+}
+
+/// Supported Curve25519 algorithms (`Ed25519`, `X25519`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OkpAlgorithm {
+    Ed25519,
+    X25519,
+}
+
+impl OkpAlgorithm {
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("Ed25519") {
+            Some(Self::Ed25519)
+        } else if name.eq_ignore_ascii_case("X25519") {
+            Some(Self::X25519)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "Ed25519",
+            Self::X25519 => "X25519",
         }
     }
 }
@@ -322,16 +443,26 @@ impl KeyAlgorithm {
     }
 }
 
-/// Underlying cryptographic key bytes; wiped with `zeroize` when dropped.
+/// Underlying cryptographic key bytes; secret and private material are wiped
+/// with `zeroize` when dropped.
 #[derive(Clone)]
 pub enum KeyMaterial {
     Secret(Vec<u8>),
+    RsaPublic { n: Vec<u8>, e: Vec<u8> },
+    RsaPrivatePkcs8(Vec<u8>),
+    EcPublic(Vec<u8>),
+    EcPrivate { d: Vec<u8>, public_point: Vec<u8> },
+    OkpPublic([u8; 32]),
+    OkpPrivate { seed: [u8; 32], public: [u8; 32] },
 }
 
 impl Drop for KeyMaterial {
     fn drop(&mut self) {
         match self {
-            Self::Secret(bytes) => bytes.zeroize(),
+            Self::Secret(bytes) | Self::RsaPrivatePkcs8(bytes) => bytes.zeroize(),
+            Self::EcPrivate { d, .. } => d.zeroize(),
+            Self::OkpPrivate { seed, .. } => seed.zeroize(),
+            Self::RsaPublic { .. } | Self::EcPublic(_) | Self::OkpPublic(_) => {}
         }
     }
 }
@@ -342,6 +473,28 @@ impl std::fmt::Debug for KeyMaterial {
             Self::Secret(bytes) => f
                 .debug_struct("Secret")
                 .field("len", &bytes.len())
+                .finish_non_exhaustive(),
+            Self::RsaPublic { n, e } => f
+                .debug_struct("RsaPublic")
+                .field("n_len", &n.len())
+                .field("e_len", &e.len())
+                .finish(),
+            Self::RsaPrivatePkcs8(bytes) => f
+                .debug_struct("RsaPrivatePkcs8")
+                .field("len", &bytes.len())
+                .finish_non_exhaustive(),
+            Self::EcPublic(bytes) => f
+                .debug_struct("EcPublic")
+                .field("len", &bytes.len())
+                .finish(),
+            Self::EcPrivate { d, .. } => f
+                .debug_struct("EcPrivate")
+                .field("d_len", &d.len())
+                .finish_non_exhaustive(),
+            Self::OkpPublic(_) => f.debug_struct("OkpPublic").field("len", &32).finish(),
+            Self::OkpPrivate { .. } => f
+                .debug_struct("OkpPrivate")
+                .field("len", &32)
                 .finish_non_exhaustive(),
         }
     }
@@ -373,6 +526,40 @@ impl KeyData {
             algorithm,
             usages,
             material: KeyMaterial::Secret(bytes),
+        }
+    }
+
+    /// Constructs an immutable public `KeyData`.
+    #[must_use]
+    pub fn new_public(
+        extractable: bool,
+        algorithm: KeyAlgorithm,
+        usages: KeyUsages,
+        material: KeyMaterial,
+    ) -> Self {
+        Self {
+            key_type: KeyType::Public,
+            extractable,
+            algorithm,
+            usages,
+            material,
+        }
+    }
+
+    /// Constructs an immutable private `KeyData`.
+    #[must_use]
+    pub fn new_private(
+        extractable: bool,
+        algorithm: KeyAlgorithm,
+        usages: KeyUsages,
+        material: KeyMaterial,
+    ) -> Self {
+        Self {
+            key_type: KeyType::Private,
+            extractable,
+            algorithm,
+            usages,
+            material,
         }
     }
 
@@ -418,6 +605,9 @@ pub enum EncryptAlgorithm {
         length: u8,
     },
     AesKw,
+    RsaOaep {
+        label: Vec<u8>,
+    },
 }
 
 impl EncryptAlgorithm {
@@ -428,6 +618,7 @@ impl EncryptAlgorithm {
             Self::AesCbc { .. } => "AES-CBC",
             Self::AesCtr { .. } => "AES-CTR",
             Self::AesKw => "AES-KW",
+            Self::RsaOaep { .. } => "RSA-OAEP",
         }
     }
 }
@@ -436,10 +627,27 @@ impl EncryptAlgorithm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignAlgorithm {
     Hmac,
+    RsassaPkcs1v15,
+    RsaPss { salt_length: u32 },
+    Ecdsa { hash: HashAlgorithm },
+    Ed25519,
+}
+
+impl SignAlgorithm {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Hmac => "HMAC",
+            Self::RsassaPkcs1v15 => "RSASSA-PKCS1-v1_5",
+            Self::RsaPss { .. } => "RSA-PSS",
+            Self::Ecdsa { .. } => "ECDSA",
+            Self::Ed25519 => "Ed25519",
+        }
+    }
 }
 
 /// Normalized parameters for `generateKey`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerateAlgorithm {
     Aes {
         algorithm: AesAlgorithm,
@@ -449,6 +657,17 @@ pub enum GenerateAlgorithm {
         hash: HashAlgorithm,
         length: Option<u32>,
     },
+    RsaHashed {
+        algorithm: RsaAlgorithm,
+        modulus_length: u32,
+        public_exponent: Vec<u8>,
+        hash: HashAlgorithm,
+    },
+    Ec {
+        algorithm: EcAlgorithm,
+        named_curve: String,
+    },
+    Okp(OkpAlgorithm),
 }
 
 /// Normalized parameters for `deriveBits` and `deriveKey`'s base algorithm.
@@ -464,6 +683,12 @@ pub enum DeriveAlgorithm {
         salt: Vec<u8>,
         iterations: u32,
     },
+    Ecdh {
+        public: Arc<KeyData>,
+    },
+    X25519 {
+        public: Arc<KeyData>,
+    },
 }
 
 impl DeriveAlgorithm {
@@ -472,6 +697,8 @@ impl DeriveAlgorithm {
         match self {
             Self::Hkdf { .. } => "HKDF",
             Self::Pbkdf2 { .. } => "PBKDF2",
+            Self::Ecdh { .. } => "ECDH",
+            Self::X25519 { .. } => "X25519",
         }
     }
 }
@@ -492,7 +719,7 @@ pub enum DerivedKeyAlgorithm {
 }
 
 /// Normalized algorithm parameters for `importKey` and `unwrapKey`'s target key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportAlgorithm {
     Aes(AesAlgorithm),
     Hmac {
@@ -501,6 +728,15 @@ pub enum ImportAlgorithm {
     },
     Hkdf,
     Pbkdf2,
+    RsaHashed {
+        algorithm: RsaAlgorithm,
+        hash: HashAlgorithm,
+    },
+    Ec {
+        algorithm: EcAlgorithm,
+        named_curve: String,
+    },
+    Okp(OkpAlgorithm),
 }
 
 /// Converted `(BufferSource or JsonWebKey)` payload supplied to `importKey`.
@@ -774,9 +1010,9 @@ mod tests {
     }
 
     fn unhex(s: &str) -> Vec<u8> {
-        s.as_bytes()
-            .as_chunks::<2>()
-            .0
+        let (chunks, rem) = s.as_bytes().as_chunks::<2>();
+        assert!(rem.is_empty(), "odd-length hex string: {s}");
+        chunks
             .iter()
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect()
@@ -1526,5 +1762,661 @@ mod tests {
                 CryptoErrorKind::Data
             );
         }
+    }
+
+    #[test]
+    fn asn1_rejects_non_canonical_der_and_forbidden_parameters() {
+        let valid_okp = asn1::encode_okp_spki(asn1::OID_ED25519, &[7u8; 32]);
+        assert_eq!(
+            asn1::parse_okp_spki(&valid_okp, asn1::OID_ED25519).unwrap(),
+            [7u8; 32]
+        );
+        // Trailing byte after complete SPKI.
+        let mut with_trailing = valid_okp.clone();
+        with_trailing.push(0);
+        assert_eq!(
+            asn1::parse_okp_spki(&with_trailing, asn1::OID_ED25519)
+                .unwrap_err()
+                .kind,
+            CryptoErrorKind::Data
+        );
+        // Indefinite length SEQUENCE.
+        assert_eq!(
+            asn1::parse_okp_spki(&[0x30, 0x80, 0x00, 0x00], asn1::OID_ED25519)
+                .unwrap_err()
+                .kind,
+            CryptoErrorKind::Data
+        );
+        // Long-form length encoding a valid short body (`0x81, 0x2a`).
+        let mut non_minimal_short = vec![0x30, 0x81, u8::try_from(valid_okp.len() - 2).unwrap()];
+        non_minimal_short.extend_from_slice(&valid_okp[2..]);
+        assert_eq!(
+            asn1::parse_okp_spki(&non_minimal_short, asn1::OID_ED25519)
+                .unwrap_err()
+                .kind,
+            CryptoErrorKind::Data
+        );
+        // Multi-byte length with redundant leading zero wrapping a valid >127-byte RSA SPKI body.
+        let sample_spki = asn1::encode_rsa_spki(&vec![0x81u8; 256], &[1, 0, 1]);
+        let body = &sample_spki[4..];
+        let body_len = u16::try_from(body.len()).unwrap().to_be_bytes();
+        let mut bad_len = vec![0x30, 0x83, 0x00, body_len[0], body_len[1]];
+        bad_len.extend_from_slice(body);
+        assert_eq!(
+            asn1::parse_rsa_spki(&bad_len).err().unwrap().kind,
+            CryptoErrorKind::Data
+        );
+        // BIT STRING with non-zero unused-bits octet (index 11 in canonical Ed25519 SPKI).
+        let mut bad_unused = valid_okp.clone();
+        assert_eq!(bad_unused[9], 0x03);
+        assert_eq!(bad_unused[11], 0x00);
+        bad_unused[11] = 1;
+        assert_eq!(
+            asn1::parse_okp_spki(&bad_unused, asn1::OID_ED25519)
+                .unwrap_err()
+                .kind,
+            CryptoErrorKind::Data
+        );
+        // Ed25519 SPKI carrying forbidden NULL parameter.
+        let mut with_null = vec![
+            0x30, 0x2c, 0x30, 0x07, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x05, 0x00, 0x03, 0x21, 0x00,
+        ];
+        with_null.extend_from_slice(&[7u8; 32]);
+        assert_eq!(
+            asn1::parse_okp_spki(&with_null, asn1::OID_ED25519)
+                .unwrap_err()
+                .kind,
+            CryptoErrorKind::Data
+        );
+        // PKCS#8 v1 (version = 0) with forbidden `[1]` implicit publicKey.
+        let mut v1_with_pub = vec![
+            0x30, 0x51, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        v1_with_pub.extend_from_slice(&[3u8; 32]);
+        v1_with_pub.extend_from_slice(&[0x81, 0x21, 0x00]);
+        v1_with_pub.extend_from_slice(&[4u8; 32]);
+        assert_eq!(
+            asn1::parse_okp_pkcs8(&v1_with_pub, asn1::OID_ED25519)
+                .err()
+                .unwrap()
+                .kind,
+            CryptoErrorKind::Data
+        );
+        // Negative RSA INTEGER and redundant leading-zero INTEGER.
+        let neg_int = [
+            0x30, 0x1a, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
+            0x01, 0x05, 0x00, 0x03, 0x09, 0x00, 0x30, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x03,
+        ];
+        assert_eq!(
+            asn1::parse_rsa_spki(&neg_int).err().unwrap().kind,
+            CryptoErrorKind::Data
+        );
+        let pad_int = [
+            0x30, 0x1b, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
+            0x01, 0x05, 0x00, 0x03, 0x0a, 0x00, 0x30, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01,
+            0x03,
+        ];
+        assert_eq!(
+            asn1::parse_rsa_spki(&pad_int).err().unwrap().kind,
+            CryptoErrorKind::Data
+        );
+        // RSA SPKI omitting required NULL AlgorithmIdentifier parameter.
+        let rsa_no_null = [
+            0x30, 0x18, 0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
+            0x01, 0x03, 0x09, 0x00, 0x30, 0x06, 0x02, 0x01, 0x05, 0x02, 0x01, 0x03,
+        ];
+        assert_eq!(
+            asn1::parse_rsa_spki(&rsa_no_null).err().unwrap().kind,
+            CryptoErrorKind::Data
+        );
+        // ECDSA P1363-to-DER trims leading zeros, pads MSB >= 0x80, and rejects bad lengths.
+        assert!(asn1::ecdsa_p1363_to_der(&[1u8; 3], 2).is_none());
+        let der = asn1::ecdsa_p1363_to_der(&[0x00, 0x81, 0x00, 0x05], 2).unwrap();
+        assert_eq!(
+            der,
+            vec![0x30, 0x07, 0x02, 0x02, 0x00, 0x81, 0x02, 0x01, 0x05]
+        );
+    }
+
+    #[test]
+    fn ec_and_okp_round_trip_cross_hash_verify_truncation_and_small_order() {
+        // ECDSA P-256 generate, sign/verify, wrong length -> false, cross-hash verify routed via ASN.1.
+        let CryptoResult::KeyPair {
+            public_key: ec_pub,
+            private_key: ec_priv,
+        } = execute(CryptoOp::GenerateKey {
+            algorithm: GenerateAlgorithm::Ec {
+                algorithm: EcAlgorithm::Ecdsa,
+                named_curve: "P-256".into(),
+            },
+            extractable: true,
+            usages: KeyUsages::SIGN.union(KeyUsages::VERIFY),
+        })
+        .unwrap()
+        else {
+            panic!("expected key pair");
+        };
+        assert!(ec_pub.extractable());
+        assert_eq!(
+            execute(CryptoOp::ExportKey {
+                format: KeyFormat::Pkcs8,
+                key: Arc::clone(&ec_pub),
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::InvalidAccess
+        );
+        let CryptoResult::Bytes(sig) = execute(CryptoOp::Sign {
+            algorithm: SignAlgorithm::Ecdsa {
+                hash: HashAlgorithm::Sha256,
+            },
+            key: Arc::clone(&ec_priv),
+            data: b"ecdsa-msg".to_vec(),
+        })
+        .unwrap() else {
+            panic!("expected signature");
+        };
+        assert_eq!(sig.len(), 64);
+        assert!(matches!(
+            execute(CryptoOp::Verify {
+                algorithm: SignAlgorithm::Ecdsa {
+                    hash: HashAlgorithm::Sha256,
+                },
+                key: Arc::clone(&ec_pub),
+                signature: sig,
+                data: b"ecdsa-msg".to_vec(),
+            })
+            .unwrap(),
+            CryptoResult::Bool(true)
+        ));
+        assert!(matches!(
+            execute(CryptoOp::Verify {
+                algorithm: SignAlgorithm::Ecdsa {
+                    hash: HashAlgorithm::Sha256,
+                },
+                key: Arc::clone(&ec_pub),
+                signature: vec![0u8; 63],
+                data: b"ecdsa-msg".to_vec(),
+            })
+            .unwrap(),
+            CryptoResult::Bool(false)
+        ));
+        // Cross-hash verify (P-256 + SHA-384) is supported via ASN.1 conversion (returns false, not NotSupportedError).
+        assert!(matches!(
+            execute(CryptoOp::Verify {
+                algorithm: SignAlgorithm::Ecdsa {
+                    hash: HashAlgorithm::Sha384,
+                },
+                key: Arc::clone(&ec_pub),
+                signature: vec![1u8; 64],
+                data: b"ecdsa-msg".to_vec(),
+            })
+            .unwrap(),
+            CryptoResult::Bool(false)
+        ));
+        // Cross-hash sign (P-256 + SHA-384) reports NotSupportedError.
+        assert_eq!(
+            execute(CryptoOp::Sign {
+                algorithm: SignAlgorithm::Ecdsa {
+                    hash: HashAlgorithm::Sha384,
+                },
+                key: ec_priv,
+                data: b"ecdsa-msg".to_vec(),
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::NotSupported
+        );
+
+        // ECDH compressed raw public key canonicalizes back to uncompressed, and deriveBits masks trailing bits.
+        let CryptoResult::KeyPair {
+            public_key: a_pub,
+            private_key: a_priv,
+        } = execute(CryptoOp::GenerateKey {
+            algorithm: GenerateAlgorithm::Ec {
+                algorithm: EcAlgorithm::Ecdh,
+                named_curve: "P-256".into(),
+            },
+            extractable: true,
+            usages: KeyUsages::DERIVE_BITS,
+        })
+        .unwrap()
+        else {
+            panic!("expected key pair");
+        };
+        let CryptoResult::Bytes(raw_pub) = execute(CryptoOp::ExportKey {
+            format: KeyFormat::Raw,
+            key: Arc::clone(&a_pub),
+        })
+        .unwrap() else {
+            panic!("expected raw bytes");
+        };
+        let mut compressed = vec![if raw_pub[64] & 1 == 0 { 0x02 } else { 0x03 }];
+        compressed.extend_from_slice(&raw_pub[1..33]);
+        let CryptoResult::Key(reimported) = execute(CryptoOp::ImportKey {
+            format: KeyFormat::Raw,
+            data: ImportKeyData::Bytes(compressed),
+            algorithm: ImportAlgorithm::Ec {
+                algorithm: EcAlgorithm::Ecdh,
+                named_curve: "P-256".into(),
+            },
+            extractable: true,
+            usages: KeyUsages::EMPTY,
+        })
+        .unwrap() else {
+            panic!("expected key");
+        };
+        let CryptoResult::Bytes(full_secret) = execute(CryptoOp::DeriveBits {
+            algorithm: DeriveAlgorithm::Ecdh { public: reimported },
+            base_key: Arc::clone(&a_priv),
+            length: None,
+        })
+        .unwrap() else {
+            panic!("expected bytes");
+        };
+        assert_eq!(full_secret.len(), 32);
+        let (byte_idx, low_mask) = full_secret
+            .iter()
+            .enumerate()
+            .find_map(|(idx, &b)| (b & 0x07 != 0).then_some((idx, 0xf8u8)))
+            .expect("random 32-byte ECDH secret has a nonzero low 3-bit nibble");
+        let cut_bits = u32::try_from(byte_idx * 8 + 5).unwrap();
+        let CryptoResult::Bytes(truncated) = execute(CryptoOp::DeriveBits {
+            algorithm: DeriveAlgorithm::Ecdh { public: a_pub },
+            base_key: a_priv,
+            length: Some(cut_bits),
+        })
+        .unwrap() else {
+            panic!("expected bytes");
+        };
+        let mut expected_trunc = full_secret[..=byte_idx].to_vec();
+        expected_trunc[byte_idx] &= low_mask;
+        assert_eq!(truncated, expected_trunc);
+
+        // Ed25519 exports alg = "Ed25519" and rejects small-order public key A (case 1) and R (case 2).
+        let small_order_pub =
+            unhex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa");
+        let small_order_sig = unhex(
+            "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43\
+             a5bb704786be79fc476f91d3f3f89b03984d8068dcf1bb7dfc6637b45450ac04",
+        );
+        let small_order_msg =
+            unhex("9bd9f44f4dcc75bd531b56b2cd280b0bb38fc1cd6d1230e14861d861de092e79");
+        let small_key = import_raw(
+            ImportAlgorithm::Okp(OkpAlgorithm::Ed25519),
+            &small_order_pub,
+            true,
+            KeyUsages::VERIFY,
+        );
+        assert!(matches!(
+            execute(CryptoOp::Verify {
+                algorithm: SignAlgorithm::Ed25519,
+                key: Arc::clone(&small_key),
+                signature: small_order_sig,
+                data: small_order_msg,
+            })
+            .unwrap(),
+            CryptoResult::Bool(false)
+        ));
+        let mixed_order_pub =
+            unhex("f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43");
+        let small_r_sig = unhex(
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa\
+             8c4bd45aecaca5b24fb97bc10ac27ac8751a7dfe1baff8b953ec9f5833ca260e",
+        );
+        let small_r_msg = unhex("aebf3f2601a0c8c5d39cc7d8911642f740b78168218da8471772b35f9d35b9ab");
+        let mixed_key = import_raw(
+            ImportAlgorithm::Okp(OkpAlgorithm::Ed25519),
+            &mixed_order_pub,
+            false,
+            KeyUsages::VERIFY,
+        );
+        assert!(matches!(
+            execute(CryptoOp::Verify {
+                algorithm: SignAlgorithm::Ed25519,
+                key: mixed_key,
+                signature: small_r_sig,
+                data: small_r_msg,
+            })
+            .unwrap(),
+            CryptoResult::Bool(false)
+        ));
+        let CryptoResult::Jwk(ed_jwk) = execute(CryptoOp::ExportKey {
+            format: KeyFormat::Jwk,
+            key: small_key,
+        })
+        .unwrap() else {
+            panic!("expected jwk");
+        };
+        assert_eq!(ed_jwk.alg.as_deref(), Some("Ed25519"));
+
+        // X25519 rejects the all-zero low-order peer secret with OperationError and omits JWK alg.
+        let CryptoResult::KeyPair {
+            public_key: x_pub,
+            private_key: x_priv,
+        } = execute(CryptoOp::GenerateKey {
+            algorithm: GenerateAlgorithm::Okp(OkpAlgorithm::X25519),
+            extractable: true,
+            usages: KeyUsages::DERIVE_BITS,
+        })
+        .unwrap()
+        else {
+            panic!("expected key pair");
+        };
+        let zero_peer = import_raw(
+            ImportAlgorithm::Okp(OkpAlgorithm::X25519),
+            &[0u8; 32],
+            false,
+            KeyUsages::EMPTY,
+        );
+        assert_eq!(
+            execute(CryptoOp::DeriveBits {
+                algorithm: DeriveAlgorithm::X25519 { public: zero_peer },
+                base_key: x_priv,
+                length: Some(256),
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Operation
+        );
+        let CryptoResult::Jwk(x_jwk) = execute(CryptoOp::ExportKey {
+            format: KeyFormat::Jwk,
+            key: x_pub,
+        })
+        .unwrap() else {
+            panic!("expected jwk");
+        };
+        assert_eq!(x_jwk.alg, None);
+    }
+
+    #[test]
+    fn rsa_oaep_pkcs1_pss_and_import_validation_rules() {
+        let CryptoResult::KeyPair {
+            public_key: oaep_pub,
+            private_key: oaep_priv,
+        } = execute(CryptoOp::GenerateKey {
+            algorithm: GenerateAlgorithm::RsaHashed {
+                algorithm: RsaAlgorithm::RsaOaep,
+                modulus_length: 2048,
+                public_exponent: vec![0x01, 0x00, 0x01],
+                hash: HashAlgorithm::Sha256,
+            },
+            extractable: true,
+            usages: KeyUsages::ENCRYPT.union(KeyUsages::DECRYPT),
+        })
+        .unwrap()
+        else {
+            panic!("expected rsa key pair");
+        };
+        let CryptoResult::Bytes(ct) = execute(CryptoOp::Encrypt {
+            algorithm: EncryptAlgorithm::RsaOaep {
+                label: b"ctx".to_vec(),
+            },
+            key: Arc::clone(&oaep_pub),
+            data: b"secret-rsa".to_vec(),
+        })
+        .unwrap() else {
+            panic!("expected ciphertext");
+        };
+        let CryptoResult::Bytes(pt) = execute(CryptoOp::Decrypt {
+            algorithm: EncryptAlgorithm::RsaOaep {
+                label: b"ctx".to_vec(),
+            },
+            key: Arc::clone(&oaep_priv),
+            data: ct.clone(),
+        })
+        .unwrap() else {
+            panic!("expected plaintext");
+        };
+        assert_eq!(pt, b"secret-rsa");
+        assert_eq!(
+            execute(CryptoOp::Decrypt {
+                algorithm: EncryptAlgorithm::RsaOaep {
+                    label: b"other".to_vec(),
+                },
+                key: Arc::clone(&oaep_priv),
+                data: ct,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Operation
+        );
+        // Export PKCS#8 and SPKI to reuse the same 2048-bit key with RSA-PSS and RSASSA-PKCS1-v1_5.
+        let CryptoResult::Bytes(pkcs8) = execute(CryptoOp::ExportKey {
+            format: KeyFormat::Pkcs8,
+            key: oaep_priv,
+        })
+        .unwrap() else {
+            panic!("expected pkcs8");
+        };
+        let CryptoResult::Bytes(spki) = execute(CryptoOp::ExportKey {
+            format: KeyFormat::Spki,
+            key: Arc::clone(&oaep_pub),
+        })
+        .unwrap() else {
+            panic!("expected spki");
+        };
+        assert_eq!(
+            execute(CryptoOp::ExportKey {
+                format: KeyFormat::Raw,
+                key: oaep_pub,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::NotSupported
+        );
+        let CryptoResult::Key(pss_priv) = execute(CryptoOp::ImportKey {
+            format: KeyFormat::Pkcs8,
+            data: ImportKeyData::Bytes(pkcs8.clone()),
+            algorithm: ImportAlgorithm::RsaHashed {
+                algorithm: RsaAlgorithm::RsaPss,
+                hash: HashAlgorithm::Sha256,
+            },
+            extractable: true,
+            usages: KeyUsages::SIGN,
+        })
+        .unwrap() else {
+            panic!("expected key");
+        };
+        let CryptoResult::Key(pss_pub) = execute(CryptoOp::ImportKey {
+            format: KeyFormat::Spki,
+            data: ImportKeyData::Bytes(spki),
+            algorithm: ImportAlgorithm::RsaHashed {
+                algorithm: RsaAlgorithm::RsaPss,
+                hash: HashAlgorithm::Sha256,
+            },
+            extractable: true,
+            usages: KeyUsages::VERIFY,
+        })
+        .unwrap() else {
+            panic!("expected key");
+        };
+        let CryptoResult::Bytes(pss_sig) = execute(CryptoOp::Sign {
+            algorithm: SignAlgorithm::RsaPss { salt_length: 32 },
+            key: Arc::clone(&pss_priv),
+            data: b"pss".to_vec(),
+        })
+        .unwrap() else {
+            panic!("expected sig");
+        };
+        assert!(matches!(
+            execute(CryptoOp::Verify {
+                algorithm: SignAlgorithm::RsaPss { salt_length: 32 },
+                key: pss_pub,
+                signature: pss_sig,
+                data: b"pss".to_vec(),
+            })
+            .unwrap(),
+            CryptoResult::Bool(true)
+        ));
+        assert_eq!(
+            execute(CryptoOp::Sign {
+                algorithm: SignAlgorithm::RsaPss { salt_length: 16 },
+                key: Arc::clone(&pss_priv),
+                data: b"pss".to_vec(),
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::NotSupported
+        );
+        assert_eq!(
+            execute(CryptoOp::Sign {
+                algorithm: SignAlgorithm::RsaPss { salt_length: 300 },
+                key: pss_priv,
+                data: b"pss".to_vec(),
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Operation
+        );
+        // SHA-1 PKCS#1 key import succeeds (3-3A); signing reports NotSupportedError.
+        let CryptoResult::Key(sha1_priv) = execute(CryptoOp::ImportKey {
+            format: KeyFormat::Pkcs8,
+            data: ImportKeyData::Bytes(pkcs8.clone()),
+            algorithm: ImportAlgorithm::RsaHashed {
+                algorithm: RsaAlgorithm::RsassaPkcs1v15,
+                hash: HashAlgorithm::Sha1,
+            },
+            extractable: false,
+            usages: KeyUsages::SIGN,
+        })
+        .unwrap() else {
+            panic!("expected key");
+        };
+        assert_eq!(
+            execute(CryptoOp::Sign {
+                algorithm: SignAlgorithm::RsassaPkcs1v15,
+                key: sha1_priv,
+                data: b"msg".to_vec(),
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::NotSupported
+        );
+        // generateKey validation: even exponent -> OperationError, e=3 -> NotSupportedError,
+        // empty private usages -> SyntaxError, 1024-bit import -> NotSupportedError.
+        assert_eq!(
+            execute(CryptoOp::GenerateKey {
+                algorithm: GenerateAlgorithm::RsaHashed {
+                    algorithm: RsaAlgorithm::RsassaPkcs1v15,
+                    modulus_length: 1024,
+                    public_exponent: vec![2],
+                    hash: HashAlgorithm::Sha256,
+                },
+                extractable: false,
+                usages: KeyUsages::SIGN,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Operation
+        );
+        assert_eq!(
+            execute(CryptoOp::GenerateKey {
+                algorithm: GenerateAlgorithm::RsaHashed {
+                    algorithm: RsaAlgorithm::RsassaPkcs1v15,
+                    modulus_length: 2048,
+                    public_exponent: vec![3],
+                    hash: HashAlgorithm::Sha256,
+                },
+                extractable: false,
+                usages: KeyUsages::SIGN,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::NotSupported
+        );
+        assert_eq!(
+            execute(CryptoOp::GenerateKey {
+                algorithm: GenerateAlgorithm::RsaHashed {
+                    algorithm: RsaAlgorithm::RsassaPkcs1v15,
+                    modulus_length: 2048,
+                    public_exponent: vec![1, 0, 1],
+                    hash: HashAlgorithm::Sha256,
+                },
+                extractable: false,
+                usages: KeyUsages::VERIFY,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Syntax
+        );
+        let mut small_n = vec![0x80u8];
+        small_n.resize(128, 1);
+        let small_spki = asn1::encode_rsa_spki(&small_n, &[1, 0, 1]);
+        assert_eq!(
+            execute(CryptoOp::ImportKey {
+                format: KeyFormat::Spki,
+                data: ImportKeyData::Bytes(small_spki),
+                algorithm: ImportAlgorithm::RsaHashed {
+                    algorithm: RsaAlgorithm::RsassaPkcs1v15,
+                    hash: HashAlgorithm::Sha256,
+                },
+                extractable: false,
+                usages: KeyUsages::VERIFY,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::NotSupported
+        );
+        // Base64urlUInt with redundant leading zero fails with DataError.
+        let bad_uint = JsonWebKey {
+            kty: Some("RSA".into()),
+            n: Some(encode_base64url(&[0, 1])),
+            e: Some(encode_base64url(&[1, 0, 1])),
+            ..Default::default()
+        };
+        assert_eq!(
+            execute(CryptoOp::ImportKey {
+                format: KeyFormat::Jwk,
+                data: ImportKeyData::Jwk(Box::new(bad_uint)),
+                algorithm: ImportAlgorithm::RsaHashed {
+                    algorithm: RsaAlgorithm::RsassaPkcs1v15,
+                    hash: HashAlgorithm::Sha256,
+                },
+                extractable: false,
+                usages: KeyUsages::VERIFY,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Data
+        );
+        // RSA private JWK carrying `oth` (on an otherwise complete valid key) fails with DataError.
+        let CryptoResult::Key(valid_rsa_priv) = execute(CryptoOp::ImportKey {
+            format: KeyFormat::Pkcs8,
+            data: ImportKeyData::Bytes(pkcs8.clone()),
+            algorithm: ImportAlgorithm::RsaHashed {
+                algorithm: RsaAlgorithm::RsassaPkcs1v15,
+                hash: HashAlgorithm::Sha256,
+            },
+            extractable: true,
+            usages: KeyUsages::SIGN,
+        })
+        .unwrap() else {
+            panic!("expected key");
+        };
+        let CryptoResult::Jwk(mut with_oth) = execute(CryptoOp::ExportKey {
+            format: KeyFormat::Jwk,
+            key: valid_rsa_priv,
+        })
+        .unwrap() else {
+            panic!("expected jwk");
+        };
+        with_oth.oth = Some(Vec::new());
+        assert_eq!(
+            execute(CryptoOp::ImportKey {
+                format: KeyFormat::Jwk,
+                data: ImportKeyData::Jwk(with_oth),
+                algorithm: ImportAlgorithm::RsaHashed {
+                    algorithm: RsaAlgorithm::RsassaPkcs1v15,
+                    hash: HashAlgorithm::Sha256,
+                },
+                extractable: false,
+                usages: KeyUsages::SIGN,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Data
+        );
     }
 }

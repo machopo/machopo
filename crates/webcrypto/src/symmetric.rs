@@ -53,6 +53,7 @@ fn random_bytes(len: usize) -> Result<Vec<u8>, CryptoError> {
 fn secret_bytes(key: &KeyData) -> Result<&[u8], CryptoError> {
     match key.material() {
         KeyMaterial::Secret(bytes) => Ok(bytes.as_slice()),
+        _ => Err(CryptoError::invalid_access("Expected a secret CryptoKey.")),
     }
 }
 
@@ -74,7 +75,10 @@ fn require_key_match(
     Ok(())
 }
 
-fn validate_allowed_usages(usages: KeyUsages, allowed: KeyUsages) -> Result<(), CryptoError> {
+pub(crate) fn validate_allowed_usages(
+    usages: KeyUsages,
+    allowed: KeyUsages,
+) -> Result<(), CryptoError> {
     if !allowed.contains(usages) {
         return Err(CryptoError::syntax(
             "Cannot create a key using the specified key usages.",
@@ -83,7 +87,7 @@ fn validate_allowed_usages(usages: KeyUsages, allowed: KeyUsages) -> Result<(), 
     Ok(())
 }
 
-fn validate_non_empty_usages(usages: KeyUsages) -> Result<(), CryptoError> {
+pub(crate) fn validate_non_empty_usages(usages: KeyUsages) -> Result<(), CryptoError> {
     if usages.is_empty() {
         return Err(CryptoError::syntax(
             "Usages cannot be empty when creating a key.",
@@ -297,6 +301,9 @@ fn encrypt_raw(
     key: &KeyData,
     mut data: Vec<u8>,
 ) -> Result<Vec<u8>, CryptoError> {
+    if let EncryptAlgorithm::RsaOaep { label } = algorithm {
+        return crate::asymmetric::rsa_oaep_encrypt(key, label, &data);
+    }
     let key_bytes = secret_bytes(key)?;
     match algorithm {
         EncryptAlgorithm::AesGcm {
@@ -355,6 +362,9 @@ fn encrypt_raw(
             out.truncate(written);
             Ok(out)
         }
+        EncryptAlgorithm::RsaOaep { .. } => {
+            Err(CryptoError::operation("Unexpected RSA-OAEP dispatch."))
+        }
     }
 }
 
@@ -363,6 +373,9 @@ fn decrypt_raw(
     key: &KeyData,
     mut data: Vec<u8>,
 ) -> Result<Vec<u8>, CryptoError> {
+    if let EncryptAlgorithm::RsaOaep { label } = algorithm {
+        return crate::asymmetric::rsa_oaep_decrypt(key, label, &data);
+    }
     let key_bytes = secret_bytes(key)?;
     match algorithm {
         EncryptAlgorithm::AesGcm {
@@ -427,6 +440,9 @@ fn decrypt_raw(
             out.truncate(written);
             Ok(out)
         }
+        EncryptAlgorithm::RsaOaep { .. } => {
+            Err(CryptoError::operation("Unexpected RSA-OAEP dispatch."))
+        }
     }
 }
 
@@ -472,14 +488,26 @@ pub fn sign(
     key: &KeyData,
     data: &[u8],
 ) -> Result<CryptoResult, CryptoError> {
+    require_key_match(key, algorithm.name(), KeyUsages::SIGN)?;
     match algorithm {
         SignAlgorithm::Hmac => {
-            require_key_match(key, "HMAC", KeyUsages::SIGN)?;
             let alg = hmac_algorithm(key)?;
             let signing_key = hmac::Key::new(alg, secret_bytes(key)?);
             Ok(CryptoResult::Bytes(
                 hmac::sign(&signing_key, data).as_ref().to_vec(),
             ))
+        }
+        SignAlgorithm::RsassaPkcs1v15 => {
+            crate::asymmetric::sign_rsa_pkcs1(key, data).map(CryptoResult::Bytes)
+        }
+        SignAlgorithm::RsaPss { salt_length } => {
+            crate::asymmetric::sign_rsa_pss(key, salt_length, data).map(CryptoResult::Bytes)
+        }
+        SignAlgorithm::Ecdsa { hash } => {
+            crate::asymmetric::sign_ecdsa(key, hash, data).map(CryptoResult::Bytes)
+        }
+        SignAlgorithm::Ed25519 => {
+            crate::asymmetric::sign_ed25519(key, data).map(CryptoResult::Bytes)
         }
     }
 }
@@ -490,14 +518,27 @@ pub fn verify(
     signature: &[u8],
     data: &[u8],
 ) -> Result<CryptoResult, CryptoError> {
+    require_key_match(key, algorithm.name(), KeyUsages::VERIFY)?;
     match algorithm {
         SignAlgorithm::Hmac => {
-            require_key_match(key, "HMAC", KeyUsages::VERIFY)?;
             let alg = hmac_algorithm(key)?;
             let verifying_key = hmac::Key::new(alg, secret_bytes(key)?);
             Ok(CryptoResult::Bool(
                 hmac::verify(&verifying_key, data, signature).is_ok(),
             ))
+        }
+        SignAlgorithm::RsassaPkcs1v15 => {
+            crate::asymmetric::verify_rsa_pkcs1(key, signature, data).map(CryptoResult::Bool)
+        }
+        SignAlgorithm::RsaPss { salt_length } => {
+            crate::asymmetric::verify_rsa_pss(key, salt_length, signature, data)
+                .map(CryptoResult::Bool)
+        }
+        SignAlgorithm::Ecdsa { hash } => {
+            crate::asymmetric::verify_ecdsa(key, hash, signature, data).map(CryptoResult::Bool)
+        }
+        SignAlgorithm::Ed25519 => {
+            crate::asymmetric::verify_ed25519(key, signature, data).map(CryptoResult::Bool)
         }
     }
 }
@@ -549,6 +590,30 @@ pub fn generate_key(
                 bytes,
             )
         }
+        GenerateAlgorithm::RsaHashed {
+            algorithm,
+            modulus_length,
+            public_exponent,
+            hash,
+        } => {
+            return crate::asymmetric::generate_rsa(
+                algorithm,
+                modulus_length,
+                &public_exponent,
+                hash,
+                extractable,
+                usages,
+            );
+        }
+        GenerateAlgorithm::Ec {
+            algorithm,
+            named_curve,
+        } => {
+            return crate::asymmetric::generate_ec(algorithm, &named_curve, extractable, usages);
+        }
+        GenerateAlgorithm::Okp(algorithm) => {
+            return crate::asymmetric::generate_okp(algorithm, extractable, usages);
+        }
     };
     Ok(CryptoResult::Key(Arc::new(key)))
 }
@@ -566,6 +631,15 @@ fn derive_bits_raw(
     base_key: &KeyData,
     length: Option<u32>,
 ) -> Result<Vec<u8>, CryptoError> {
+    match algorithm {
+        DeriveAlgorithm::Ecdh { public } => {
+            return crate::asymmetric::derive_ecdh(base_key, public, length);
+        }
+        DeriveAlgorithm::X25519 { public } => {
+            return crate::asymmetric::derive_x25519(base_key, public, length);
+        }
+        _ => {}
+    }
     let key_bytes = secret_bytes(base_key)?;
     match algorithm {
         DeriveAlgorithm::Hkdf { hash, salt, info } => {
@@ -634,6 +708,9 @@ fn derive_bits_raw(
             let mut out = vec![0u8; byte_len];
             pbkdf2::derive(hash.aws_lc_pbkdf2(), rounds, salt, key_bytes, &mut out);
             Ok(out)
+        }
+        DeriveAlgorithm::Ecdh { .. } | DeriveAlgorithm::X25519 { .. } => {
+            Err(CryptoError::operation("Unexpected key agreement dispatch."))
         }
     }
 }
@@ -829,6 +906,18 @@ fn import_key_data(
             };
             Ok(KeyData::new_secret(false, key_alg, usages, bytes))
         }
+        ImportAlgorithm::RsaHashed { algorithm, hash } => {
+            crate::asymmetric::import_rsa(algorithm, hash, format, data, extractable, usages)
+        }
+        ImportAlgorithm::Ec {
+            algorithm,
+            named_curve,
+        } => {
+            crate::asymmetric::import_ec(algorithm, &named_curve, format, data, extractable, usages)
+        }
+        ImportAlgorithm::Okp(algorithm) => {
+            crate::asymmetric::import_okp(algorithm, format, data, extractable, usages)
+        }
     }
 }
 
@@ -853,6 +942,9 @@ fn export_key_result(format: KeyFormat, key: &KeyData) -> Result<CryptoResult, C
     }
     if !key.extractable() {
         return Err(CryptoError::invalid_access("key is not extractable."));
+    }
+    if !matches!(key.material(), KeyMaterial::Secret(_)) {
+        return crate::asymmetric::export_key(format, key);
     }
     let bytes = secret_bytes(key)?;
     match format {

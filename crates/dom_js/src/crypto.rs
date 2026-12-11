@@ -10,9 +10,9 @@ use dom::{CryptoKey, CryptoOutcome, ObjectRef};
 use dom_api::typed::{BufferFlags, TakenCryptoKeyData};
 use elise::Persistent;
 use webcrypto::{
-    AesAlgorithm, CryptoError, CryptoResult, DeriveAlgorithm, DerivedKeyAlgorithm,
+    AesAlgorithm, CryptoError, CryptoResult, DeriveAlgorithm, DerivedKeyAlgorithm, EcAlgorithm,
     EncryptAlgorithm, GenerateAlgorithm, HashAlgorithm, ImportAlgorithm, JsonWebKey, KeyAlgorithm,
-    KeyUsages, SignAlgorithm,
+    KeyUsages, OkpAlgorithm, RsaAlgorithm, RsaOtherPrimesInfo, SignAlgorithm,
 };
 
 use crate::exception;
@@ -130,6 +130,129 @@ fn read_optional_buffer<'s>(
     validate_buffer_source_arg(scope, value, STRICT_BUFFER, 0).map(Some)
 }
 
+fn read_required_big_integer<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    dict: Option<v8::Local<'s, v8::Object>>,
+    dict_name: &str,
+    member: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let value = require_dict_member(scope, dict, dict_name, member)?;
+    if !value.is_uint8_array() {
+        crate::throw_type_error(
+            scope,
+            &format!(
+                "Failed to read the '{member}' property from '{dict_name}': Failed to convert value to 'Uint8Array'."
+            ),
+        );
+        return None;
+    }
+    validate_buffer_source_arg(scope, value, STRICT_BUFFER, 0)
+}
+
+fn read_required_string<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    dict: Option<v8::Local<'s, v8::Object>>,
+    dict_name: &str,
+    member: &str,
+) -> Option<String> {
+    let value = require_dict_member(scope, dict, dict_name, member)?;
+    Some(value.to_string(scope)?.to_rust_string_lossy(scope))
+}
+
+fn read_optional_string<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    dict: Option<v8::Local<'s, v8::Object>>,
+    member: &str,
+) -> Option<Option<String>> {
+    match get_dict_member(scope, dict, member)? {
+        Some(v) => Some(Some(v.to_string(scope)?.to_rust_string_lossy(scope))),
+        None => Some(None),
+    }
+}
+
+fn read_other_primes_info<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<RsaOtherPrimesInfo> {
+    if value.is_null_or_undefined() {
+        return Some(RsaOtherPrimesInfo::default());
+    }
+    let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
+        crate::throw_type_error(
+            scope,
+            "The provided value cannot be converted to RsaOtherPrimesInfo.",
+        );
+        return None;
+    };
+    let dict = Some(object);
+    // RsaOtherPrimesInfo lexicographical order: d, r, t.
+    let d = read_optional_string(scope, dict, "d")?;
+    let r = read_optional_string(scope, dict, "r")?;
+    let t = read_optional_string(scope, dict, "t")?;
+    Some(RsaOtherPrimesInfo { r, d, t })
+}
+
+fn read_other_primes_sequence(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> Option<Vec<RsaOtherPrimesInfo>> {
+    let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
+        crate::throw_type_error(
+            scope,
+            "Failed to convert value to 'sequence<RsaOtherPrimesInfo>': value is not an object.",
+        );
+        return None;
+    };
+    let iter_sym = v8::Symbol::get_iterator(scope);
+    let method = object.get(scope, iter_sym.into())?;
+    let Ok(iter_fn) = v8::Local::<v8::Function>::try_from(method) else {
+        crate::throw_type_error(
+            scope,
+            "Failed to convert value to 'sequence<RsaOtherPrimesInfo>': object is not iterable.",
+        );
+        return None;
+    };
+    let iter_val = iter_fn.call(scope, object.into(), &[])?;
+    let Ok(iterator) = v8::Local::<v8::Object>::try_from(iter_val) else {
+        crate::throw_type_error(
+            scope,
+            "Failed to convert value to 'sequence<RsaOtherPrimesInfo>': iterator is not an object.",
+        );
+        return None;
+    };
+    let next_key = v8::String::new(scope, "next")?;
+    let next_val = iterator.get(scope, next_key.into())?;
+    let Ok(next_fn) = v8::Local::<v8::Function>::try_from(next_val) else {
+        crate::throw_type_error(
+            scope,
+            "Failed to convert value to 'sequence<RsaOtherPrimesInfo>': iterator 'next' is not callable.",
+        );
+        return None;
+    };
+    let done_key = v8::String::new(scope, "done")?;
+    let value_key = v8::String::new(scope, "value")?;
+    let mut items = Vec::new();
+    loop {
+        let step_val = next_fn.call(scope, iterator.into(), &[])?;
+        let Ok(step) = v8::Local::<v8::Object>::try_from(step_val) else {
+            crate::throw_type_error(
+                scope,
+                "Failed to convert value to 'sequence<RsaOtherPrimesInfo>': iterator result is not an object.",
+            );
+            return None;
+        };
+        if step.get(scope, done_key.into())?.boolean_value(scope) {
+            return Some(items);
+        }
+        let item_val = step.get(scope, value_key.into())?;
+        let Some(entry) = read_other_primes_info(scope, item_val) else {
+            close_iterator_on_error(scope, iterator);
+            return None;
+        };
+        items.push(entry);
+    }
+}
+
 fn read_required_hash<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     dict: Option<v8::Local<'s, v8::Object>>,
@@ -226,7 +349,8 @@ fn read_string_sequence(
 }
 
 /// Reads `JsonWebKey` members in strict WebIDL lexicographical order (`alg`,
-/// `ext`, `k`, `key_ops`, `kty`, `use`).
+/// `crv`, `d`, `dp`, `dq`, `e`, `ext`, `k`, `key_ops`, `kty`, `n`, `oth`, `p`,
+/// `q`, `qi`, `use`, `x`, `y`).
 fn read_json_web_key<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
@@ -242,33 +366,48 @@ fn read_json_web_key<'s>(
         return None;
     };
     let dict = Some(object);
-    let alg = match get_dict_member(scope, dict, "alg")? {
-        Some(v) => Some(v.to_string(scope)?.to_rust_string_lossy(scope)),
-        None => None,
-    };
+    let alg = read_optional_string(scope, dict, "alg")?;
+    let crv = read_optional_string(scope, dict, "crv")?;
+    let d = read_optional_string(scope, dict, "d")?;
+    let dp = read_optional_string(scope, dict, "dp")?;
+    let dq = read_optional_string(scope, dict, "dq")?;
+    let e = read_optional_string(scope, dict, "e")?;
     let ext = get_dict_member(scope, dict, "ext")?.map(|v| v.boolean_value(scope));
-    let k = match get_dict_member(scope, dict, "k")? {
-        Some(v) => Some(v.to_string(scope)?.to_rust_string_lossy(scope)),
-        None => None,
-    };
+    let k = read_optional_string(scope, dict, "k")?;
     let key_ops = match get_dict_member(scope, dict, "key_ops")? {
         Some(v) => Some(read_string_sequence(scope, v, "sequence<DOMString>")?),
         None => None,
     };
-    let kty = match get_dict_member(scope, dict, "kty")? {
-        Some(v) => Some(v.to_string(scope)?.to_rust_string_lossy(scope)),
+    let kty = read_optional_string(scope, dict, "kty")?;
+    let n = read_optional_string(scope, dict, "n")?;
+    let oth = match get_dict_member(scope, dict, "oth")? {
+        Some(v) => Some(read_other_primes_sequence(scope, v)?),
         None => None,
     };
-    let use_ = match get_dict_member(scope, dict, "use")? {
-        Some(v) => Some(v.to_string(scope)?.to_rust_string_lossy(scope)),
-        None => None,
-    };
+    let p = read_optional_string(scope, dict, "p")?;
+    let q = read_optional_string(scope, dict, "q")?;
+    let qi = read_optional_string(scope, dict, "qi")?;
+    let use_ = read_optional_string(scope, dict, "use")?;
+    let x = read_optional_string(scope, dict, "x")?;
+    let y = read_optional_string(scope, dict, "y")?;
     Some(JsonWebKey {
         kty,
         use_,
         key_ops,
         alg,
         ext,
+        crv,
+        x,
+        y,
+        d,
+        n,
+        e,
+        p,
+        q,
+        dp,
+        dq,
+        qi,
+        oth,
         k,
     })
 }
@@ -300,6 +439,12 @@ pub(crate) fn encrypt_algorithm_arg<'s, A: CallArgs<'s>>(
     let value = scoped.args.get(i);
     let scope = scoped.scope.scope();
     let (name, dict) = read_alg_head(scope, value)?;
+    if name.eq_ignore_ascii_case("RSA-OAEP") {
+        let label = read_optional_buffer(scope, dict, "label")?;
+        return Some(Ok(EncryptAlgorithm::RsaOaep {
+            label: label.map(copy_validated_buffer_source).unwrap_or_default(),
+        }));
+    }
     let Some(aes) = AesAlgorithm::from_name(&name) else {
         return Some(Err(unrecognized(&name)));
     };
@@ -348,22 +493,38 @@ pub(crate) fn encrypt_algorithm_arg<'s, A: CallArgs<'s>>(
     }
 }
 
-/// Reads `sign` / `verify` algorithm identifiers.
+/// Reads `sign` / `verify` algorithm identifiers and dictionaries.
 pub(crate) fn sign_algorithm_arg<'s, A: CallArgs<'s>>(
     scoped: &mut Scoped<'_, 's, '_, '_, A>,
     index: usize,
 ) -> Option<Result<SignAlgorithm, CryptoError>> {
     let i = i32::try_from(index).ok()?;
     let value = scoped.args.get(i);
-    let (name, _) = read_alg_head(scoped.scope.scope(), value)?;
+    let scope = scoped.scope.scope();
+    let (name, dict) = read_alg_head(scope, value)?;
     if name.eq_ignore_ascii_case("HMAC") {
-        Some(Ok(SignAlgorithm::Hmac))
-    } else {
-        Some(Err(unrecognized(&name)))
+        return Some(Ok(SignAlgorithm::Hmac));
     }
+    if name.eq_ignore_ascii_case("RSASSA-PKCS1-v1_5") {
+        return Some(Ok(SignAlgorithm::RsassaPkcs1v15));
+    }
+    if name.eq_ignore_ascii_case("RSA-PSS") {
+        let salt_val = require_dict_member(scope, dict, "RsaPssParams", "saltLength")?;
+        let salt_length = read_enforced_uint(scope, salt_val, u32::MAX, "saltLength")?;
+        return Some(Ok(SignAlgorithm::RsaPss { salt_length }));
+    }
+    if name.eq_ignore_ascii_case("ECDSA") {
+        let hash = read_required_hash(scope, dict, "EcdsaParams")?;
+        return Some(hash.map(|hash| SignAlgorithm::Ecdsa { hash }));
+    }
+    if name.eq_ignore_ascii_case("Ed25519") {
+        return Some(Ok(SignAlgorithm::Ed25519));
+    }
+    Some(Err(unrecognized(&name)))
 }
 
-/// Reads `generateKey` algorithm dictionaries (`AesKeyGenParams`, `HmacKeyGenParams`).
+/// Reads `generateKey` algorithm dictionaries (`AesKeyGenParams`,
+/// `HmacKeyGenParams`, `RsaHashedKeyGenParams`, `EcKeyGenParams`, and OKP).
 pub(crate) fn generate_algorithm_arg<'s, A: CallArgs<'s>>(
     scoped: &mut Scoped<'_, 's, '_, '_, A>,
     index: usize,
@@ -382,6 +543,32 @@ pub(crate) fn generate_algorithm_arg<'s, A: CallArgs<'s>>(
         let length = read_optional_u32_length(scope, dict)?;
         return Some(hash.map(|hash| GenerateAlgorithm::Hmac { hash, length }));
     }
+    if let Some(algorithm) = RsaAlgorithm::from_name(&name) {
+        // Inherited RsaKeyGenParams members (modulusLength, publicExponent)
+        // precede RsaHashedKeyGenParams.hash per WebIDL dictionary ordering.
+        let mod_val = require_dict_member(scope, dict, "RsaHashedKeyGenParams", "modulusLength")?;
+        let modulus_length = read_enforced_uint(scope, mod_val, u32::MAX, "modulusLength")?;
+        let exp_val =
+            read_required_big_integer(scope, dict, "RsaHashedKeyGenParams", "publicExponent")?;
+        let hash = read_required_hash(scope, dict, "RsaHashedKeyGenParams")?;
+        let public_exponent = copy_validated_buffer_source(exp_val);
+        return Some(hash.map(|hash| GenerateAlgorithm::RsaHashed {
+            algorithm,
+            modulus_length,
+            public_exponent,
+            hash,
+        }));
+    }
+    if let Some(algorithm) = EcAlgorithm::from_name(&name) {
+        let named_curve = read_required_string(scope, dict, "EcKeyGenParams", "namedCurve")?;
+        return Some(Ok(GenerateAlgorithm::Ec {
+            algorithm,
+            named_curve,
+        }));
+    }
+    if let Some(algorithm) = OkpAlgorithm::from_name(&name) {
+        return Some(Ok(GenerateAlgorithm::Okp(algorithm)));
+    }
     Some(Err(unrecognized(&name)))
 }
 
@@ -392,9 +579,9 @@ pub(crate) fn derive_algorithm_arg<'s, A: CallArgs<'s>>(
 ) -> Option<Result<DeriveAlgorithm, CryptoError>> {
     let i = i32::try_from(index).ok()?;
     let value = scoped.args.get(i);
-    let scope = scoped.scope.scope();
-    let (name, dict) = read_alg_head(scope, value)?;
+    let (name, dict) = read_alg_head(scoped.scope.scope(), value)?;
     if name.eq_ignore_ascii_case("HKDF") {
+        let scope = scoped.scope.scope();
         // HkdfParams lexicographical order: hash, info, salt.
         let hash = read_required_hash(scope, dict, "HkdfParams")?;
         let info = read_required_buffer(scope, dict, "HkdfParams", "info")?;
@@ -404,6 +591,7 @@ pub(crate) fn derive_algorithm_arg<'s, A: CallArgs<'s>>(
         return Some(hash.map(|hash| DeriveAlgorithm::Hkdf { hash, salt, info }));
     }
     if name.eq_ignore_ascii_case("PBKDF2") {
+        let scope = scoped.scope.scope();
         // Pbkdf2Params lexicographical order: hash, iterations, salt.
         let hash = read_required_hash(scope, dict, "Pbkdf2Params")?;
         let iter_val = require_dict_member(scope, dict, "Pbkdf2Params", "iterations")?;
@@ -414,6 +602,34 @@ pub(crate) fn derive_algorithm_arg<'s, A: CallArgs<'s>>(
             hash,
             salt,
             iterations,
+        }));
+    }
+    let is_ecdh = name.eq_ignore_ascii_case("ECDH");
+    let is_x25519 = name.eq_ignore_ascii_case("X25519");
+    if is_ecdh || is_x25519 {
+        let pub_val =
+            require_dict_member(scoped.scope.scope(), dict, "EcdhKeyDeriveParams", "public")?;
+        let pub_data = v8::Local::<v8::Object>::try_from(pub_val)
+            .ok()
+            .and_then(|obj| {
+                let (state, mut no_gc) = scoped.scope.state();
+                state.dom.read(|cx| {
+                    no_gc
+                        .unwrap::<CryptoKey>(cx.gc, obj)
+                        .map(|k| cx.crypto_key_data(k))
+                })
+            });
+        let Some(public) = pub_data else {
+            crate::throw_type_error(
+                scoped.scope.scope(),
+                "Failed to read the 'public' property from 'EcdhKeyDeriveParams': Failed to convert value to 'CryptoKey'.",
+            );
+            return None;
+        };
+        return Some(Ok(if is_ecdh {
+            DeriveAlgorithm::Ecdh { public }
+        } else {
+            DeriveAlgorithm::X25519 { public }
         }));
     }
     Some(Err(unrecognized(&name)))
@@ -468,6 +684,20 @@ pub(crate) fn import_algorithm_arg<'s, A: CallArgs<'s>>(
     }
     if name.eq_ignore_ascii_case("PBKDF2") {
         return Some(Ok(ImportAlgorithm::Pbkdf2));
+    }
+    if let Some(algorithm) = RsaAlgorithm::from_name(&name) {
+        let hash = read_required_hash(scope, dict, "RsaHashedImportParams")?;
+        return Some(hash.map(|hash| ImportAlgorithm::RsaHashed { algorithm, hash }));
+    }
+    if let Some(algorithm) = EcAlgorithm::from_name(&name) {
+        let named_curve = read_required_string(scope, dict, "EcKeyImportParams", "namedCurve")?;
+        return Some(Ok(ImportAlgorithm::Ec {
+            algorithm,
+            named_curve,
+        }));
+    }
+    if let Some(algorithm) = OkpAlgorithm::from_name(&name) {
+        return Some(Ok(ImportAlgorithm::Okp(algorithm)));
     }
     Some(Err(unrecognized(&name)))
 }
@@ -827,36 +1057,48 @@ fn build_key_usages<'s>(
     Some(array)
 }
 
+fn set_opt_str<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    name: &str,
+    value: Option<&String>,
+) -> Option<()> {
+    if let Some(text) = value {
+        let val = v8::String::new(scope, text)?;
+        set_prop(scope, object, name, val.into())?;
+    }
+    Some(())
+}
+
 fn build_jwk_object<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     jwk: &JsonWebKey,
 ) -> Option<v8::Local<'s, v8::Object>> {
     let obj = v8::Object::new(scope);
-    if let Some(alg) = &jwk.alg {
-        let val = v8::String::new(scope, alg)?;
-        set_prop(scope, obj, "alg", val.into())?;
-    }
+    set_opt_str(scope, obj, "alg", jwk.alg.as_ref())?;
+    set_opt_str(scope, obj, "crv", jwk.crv.as_ref())?;
+    set_opt_str(scope, obj, "d", jwk.d.as_ref())?;
+    set_opt_str(scope, obj, "dp", jwk.dp.as_ref())?;
+    set_opt_str(scope, obj, "dq", jwk.dq.as_ref())?;
+    set_opt_str(scope, obj, "e", jwk.e.as_ref())?;
     if let Some(ext) = jwk.ext {
         let val = v8::Boolean::new(scope, ext);
         set_prop(scope, obj, "ext", val.into())?;
     }
-    if let Some(k) = &jwk.k {
-        let val = v8::String::new(scope, k)?;
-        set_prop(scope, obj, "k", val.into())?;
-    }
+    set_opt_str(scope, obj, "k", jwk.k.as_ref())?;
     if let Some(ops) = &jwk.key_ops {
         let refs: Vec<&str> = ops.iter().map(String::as_str).collect();
         let arr = build_string_array(scope, &refs)?;
         set_prop(scope, obj, "key_ops", arr.into())?;
     }
-    if let Some(kty) = &jwk.kty {
-        let val = v8::String::new(scope, kty)?;
-        set_prop(scope, obj, "kty", val.into())?;
-    }
-    if let Some(use_) = &jwk.use_ {
-        let val = v8::String::new(scope, use_)?;
-        set_prop(scope, obj, "use", val.into())?;
-    }
+    set_opt_str(scope, obj, "kty", jwk.kty.as_ref())?;
+    set_opt_str(scope, obj, "n", jwk.n.as_ref())?;
+    set_opt_str(scope, obj, "p", jwk.p.as_ref())?;
+    set_opt_str(scope, obj, "q", jwk.q.as_ref())?;
+    set_opt_str(scope, obj, "qi", jwk.qi.as_ref())?;
+    set_opt_str(scope, obj, "use", jwk.use_.as_ref())?;
+    set_opt_str(scope, obj, "x", jwk.x.as_ref())?;
+    set_opt_str(scope, obj, "y", jwk.y.as_ref())?;
     Some(obj)
 }
 
