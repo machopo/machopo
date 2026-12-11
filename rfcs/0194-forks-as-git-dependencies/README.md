@@ -1,0 +1,211 @@
+# RFC 0194：不先同步 `../third_party` 就能 build（fork 改成 Cargo 的 git 依賴）
+
+- 開始日期：2026-12-11
+- 狀態：🚧 已排程：2026-12-11
+- 細節：無（量到的數字和其他做法的比較都在這份）
+
+## 摘要
+
+machopo 用到的四個 fork（rusty_v8、taffy、vello、wasmtime）改成 Cargo 的 git 依賴，在 `Cargo.toml` 釘 commit。新的 checkout 只要 `cargo run`，不用先跑 `python3 scripts/ci.py third-party`。
+
+rusty_v8 不直接當 git 依賴：Cargo 會遞迴抓它的 24 個子模組（V8 和 Chromium 的 build 依賴），而用 prebuilt 的 V8 時這些都用不到。改成由 fork 發 prebuilt 的 workflow 在一條專用的 branch 上產生「只有 prebuilt 需要的檔案」的精簡 commit，machopo 釘那個 commit。
+
+要改 fork 時，才用 `ci.py` 把完整的 fork 拉到 `../third_party` 底下，並用 Cargo 的 `[patch]` 指過去（和現在改 elise、sunaba 的做法一樣）。
+
+## 動機
+
+現在 `Cargo.toml` 用 `path = "../third_party/..."` 指向四個 fork，`bindings` 的 build script 也從 `../third_party/rusty_v8/v8/` 讀 V8 的原始碼。所以新的 checkout 第一步一定是 `ci.py third-party`：它 clone 四個 fork（rusty_v8 連同 `v8` 子模組）、WPT、Speedometer 和 Blink 的 perf tests，build 之前沒有別的路。
+
+問題：
+
+- **第一次 build 多一個步驟**，而且這個步驟和 Cargo 無關：忘了跑，錯誤是「找不到 `../third_party/rusty_v8/Cargo.toml`」，看不出該做什麼。
+- **釘的 commit 有兩個來源**：fork 的 commit 在 `third_party.toml`，V8 的 prebuilt 在 `.cargo/config.toml` 的 `RUSTY_V8_MIRROR_TAG`。rusty_v8 還有「tag 之後只改了 Rust」的特例（`third_party.toml` 的 `rev` 和 `ci.py` 檢查 V8 的部分沒變）。每台機器的 checkout 都要跟著動，`ci.py` 也要負責檢查它們對得上。
+- **`bench.py --against` 要求兩個版本釘一樣的 `../third_party`**：兩個版本共用同一份 checkout。
+- **只用 machopo 的人也要有每個 fork 的 checkout**，雖然他們不改 fork。
+
+目標：
+
+1. 新的 checkout（有 rustup）只要 `cargo run`：不需要 `ci.py`，不需要 `../third_party`。
+2. fork 的版本只寫在 `Cargo.toml`（和 `Cargo.lock`）一個地方。
+3. 改 fork 的流程和現在差不多方便：一個指令把 fork 拉到本機、讓 machopo 用它，改完一個指令收回。
+4. 第一次 build 抓的東西不比現在的 `ci.py third-party` 多。
+
+不在範圍內：
+
+- **`cargo test` 不靠 `../third_party`**：幾個測試讀 `../third_party/wpt` 的字型和 html5lib 的資料（`crates/layout`、`crates/html`、`crates/dom_js` 的測試）。`ci.py third-party` 留著，負責 WPT、Speedometer 和 Blink 的 perf tests；`test.py` 照舊先跑它。
+- **從原始碼編 V8**（`ci.py v8`）的流程：還是在完整的 rusty_v8 checkout 裡做，只是那個 checkout 改由「要改 fork 時」的指令拉下來。
+- **elise、sunaba**：已經走 crates.io，不變。
+- **fork 本身的開發方式**（`machopo` branch、`README.machopo.md`、taffy 和 vello 的 `patches/`）：不變。
+
+## 設計概要
+
+**只用 machopo 的人**：
+
+```sh
+git clone https://github.com/machopo/machopo
+cd machopo
+cargo run          # 下載 fork 的原始碼（Cargo 的 git 依賴）和 prebuilt 的 V8，build、開視窗
+```
+
+跑測試和 benchmark 的人照舊先 `python3 scripts/ci.py third-party`（`test.py` 會自己跑），它只拉 WPT、Speedometer 和 Blink 的 perf tests。
+
+**要改 fork 的人**（以 taffy 為例）：
+
+```sh
+python3 scripts/ci.py fork taffy        # clone 完整的 fork 到 ../third_party/taffy（在 machopo 釘的 commit），
+                                        # 在上一層的 .cargo/config.toml 加 [patch]，machopo 改用這份 checkout
+# ……在 ../third_party/taffy 的 machopo branch 上改、commit、push……
+# 在 Cargo.toml 把 taffy 的 rev 改成新的 commit
+python3 scripts/ci.py fork --off taffy  # 拿掉 [patch]，machopo 回到用 Cargo.toml 釘的 commit
+```
+
+`[patch]` 期間 `Cargo.lock` 會變，不 commit（和 README 現在對 elise、sunaba 的說明一樣）。rusty_v8 的 `ci.py fork rusty_v8` 拉的是完整的 fork 加上 `v8` 子模組，之後才能 `ci.py v8` 從原始碼編。
+
+## 詳細設計
+
+### 現在用到 fork 的地方
+
+2026-12-11 在 `main`（`98718f92`）上數，`rfcs/` 以外有 10 個檔案、29 行提到 `../third_party` 底下的 fork：`Cargo.toml`、`.cargo/config.toml`、`README.md`、`crates/bindings/build.rs`、`crates/bindings/soundness.md`、`docs/README.md`、`docs/architecture.md`、`docs/render-gaps.md`、`scripts/ci.py`、third-party 的 skill。
+
+讀 `../third_party` 的腳本：
+
+- `ci.py third-party`：同步全部（fork、WPT、Speedometer、Blink perf tests），檢查 taffy、vello 的 `patches/` 套在 `upstream_rev` 上等於 `rev`，檢查 rusty_v8 在 tag 之後沒改 V8 的部分。
+- `test.py`：每個指令先跑 `ci.py third-party`；`mutate` 看 machopo 和 rusty_v8 兩個 checkout 有沒有未提交的變更。
+- `sanity.py docs`：讀 `../third_party` 裡每份 `README.machopo.md`，檢查文件引用的路徑存在。
+- `bench.py --against`：要求兩個版本的 `third_party.toml` 和 `.cargo/config.toml` 一樣（`scripts/bench/common.py` 的 `PIN_FILES`）。
+- CI：`.github/actions/setup` 每個 job 都跑 `ci.py third-party`。
+
+### taffy、vello、wasmtime：git 依賴
+
+```toml
+taffy = { git = "https://github.com/wusyong/taffy", rev = "6f90b06e…", default-features = false, features = [...] }
+vello_cpu = { git = "https://github.com/wusyong/vello", rev = "57d3408f…", ... }
+wasmtime = { version = "=50.0.1", git = "https://github.com/wusyong/wasmtime", rev = "465373ec…", features = ["gc-elise"] }
+```
+
+- `third_party.toml` 拿掉這三個的 `repository` 和 `rev`。taffy、vello 留下 `upstream` 和 `upstream_rev`（`patches/` 的檢查要用）；`ci.py` 的 patch 檢查改從 `Cargo.toml` 讀 `rev`。
+- **wasmtime 的子模組**：Cargo 會遞迴抓 git 依賴的全部子模組（cargo book 的「Specifying Dependencies」，本機 1.99.1 的版本）。wasmtime 的三個子模組都是測試資料，其中 `wasi-testsuite` 在 GitHub 上是 244 MB（`gh api` 的 `size`，2026-12-11）。cargo book 的做法是在依賴的 `.gitmodules` 設 `submodule.<name>.update = none`：fork 多一個 commit 改 `.gitmodules`，fork 自己跑測試時用 `git submodule update --init --checkout`（`ci.py fork wasmtime` 幫忙跑）。
+- **抓多少**：Cargo 對完整的 commit hash 只抓那個 commit 的祖先，不抓其他 branch（憑記憶，沒讀 Cargo 的原始碼；第一階段實測）。每個 fork 在 GitHub 上的大小（含全部歷史）：wasmtime 162 MB、taffy 67 MB、vello 15 MB。Cargo 穩定版不做 shallow fetch，所以第一次 build 會抓到接近這個數字；之後在 `~/.cargo/git/db` 裡增量更新。
+
+### rusty_v8：精簡 crate 的 branch
+
+用 prebuilt 的 V8 時，`v8` crate 需要的檔案（2026-12-11 讀 fork 的 `build.rs` 和 `src/`、跑 `cargo package --list`）：
+
+| 部分 | 大小（未壓縮） | 用 prebuilt 時 |
+| --- | --- | --- |
+| `cargo package` 的全部內容 | 339 MB | — |
+| `third_party/`（perfetto 121 MB、protobuf 44 MB、ICU 29 MB、llvm-libc 21 MB、libc++ 14 MB……） | 約 260 MB | 不用 |
+| `v8/` | 74 MB | `bindings` 的 build script 讀其中 10 個檔案 |
+| `src/`、`build.rs`、`Cargo.toml` | 約 1.6 MB | 要 |
+
+prebuilt 的路徑上，`build.rs` 下載 `.a` 和產生好的 binding，`src/` 只用 `include!` 讀那個下載的 binding（`RUSTY_V8_SRC_BINDING_PATH`），不編 C++。
+
+做法：
+
+1. **fork 多一條 branch `machopo-crate`**，只由 workflow 寫入。每個 commit 只有 `Cargo.toml`、`build.rs`、`src/`，加上 `bindings` 的 build script 讀的 V8 檔案（清單放在 fork 裡，`bindings` 讀的檔案不在清單上時 machopo 的 build 會失敗）。沒有 `.gitmodules`，所以 Cargo 沒有子模組可抓。
+2. **fork 的 `machopo-release` workflow** 發 prebuilt 之後，從 `machopo` branch 的那個 commit 複製這些檔案，在 `machopo-crate` 上疊一個 commit（parent 是上一個精簡 commit，和 `machopo` branch 的歷史不相連），message 寫來源 commit 和 prebuilt 的 tag，再打 tag（例如 `machopo-v152.2.0-38-crate`）。
+3. **machopo**：`v8 = { version = "=152.2.0", git = "https://github.com/wusyong/rusty_v8", rev = "<精簡 commit>", features = [...] }`。`.cargo/config.toml` 的 `RUSTY_V8_MIRROR_TAG` 照舊選 prebuilt。
+4. **`bindings` 的 build script** 不再從 `Cargo.toml` 的 `path = ` 找 V8 的原始碼，改成找 Cargo 的 checkout（見「待決定」）。`MACHOPO_V8_CRATE_DIR` 照舊可以蓋過。
+5. **`third_party.toml` 拿掉 rusty_v8**，`ci.py` 的「tag 之後沒改 V8 的部分」檢查跟著拿掉：精簡 commit 由 workflow 產生，對應哪個 prebuilt 寫在它的 message 裡。
+
+fork 本身（不含子模組）在 GitHub 上 4.8 MB，就算 Cargo 抓到整個 repo 的歷史也不大。V8（`wusyong/v8`）是 967 MB，這是現在 `ci.py third-party` 用 shallow clone 避開的部分。
+
+### 改 fork 時：`ci.py fork`
+
+- `ci.py fork <名稱>`：
+  - 沒有 checkout 時，clone 完整的 fork 到 `../third_party` 底下（不 shallow：要在上面開發），切到 machopo 釘的 commit（從 `Cargo.lock` 讀）。
+  - rusty_v8 連同 `v8` 子模組；wasmtime 連同三個測試子模組（`--checkout`）。
+  - 在 machopo 上一層的 `.cargo/config.toml` 加 `[patch."<fork 的 URL>"]`，指向 checkout 裡的 crate。上一層的設定也作用在同一個目錄裡的其他 machopo checkout，和 README 對 elise、sunaba 的說明一樣。
+- `ci.py fork --off <名稱>`：拿掉那幾行 `[patch]`，checkout 留著。
+- `ci.py fork`（不帶名稱）：列出哪些 fork 正被 patch，以及 checkout 和 `Cargo.toml` 釘的 commit 差多少。
+- 已經有 checkout、上面有自己的工作時不動它，照 `ci.py third-party` 現在的規則說出來。
+
+### 其他跟著改的地方
+
+- **`ci.py third-party`**：只同步 WPT、Speedometer 和 Blink 的 perf tests。`../third_party` 裡已經有的 fork checkout 不再同步（那是開發用的，由 `ci.py fork` 管）。
+- **`test.py mutate`**：看 rusty_v8 checkout 有沒有未提交的變更，只在它存在時看。
+- **`sanity.py docs`**：fork 的 `README.machopo.md` 只在 checkout 存在時讀。文件指向 fork 檔案的地方，改成寫 fork 的 GitHub 網址，或寫成「fork 的 `README.machopo.md`」不帶路徑（第一階段決定）。
+- **`bench.py --against`**：fork 的版本跟著各自的 `Cargo.lock` 走，`PIN_FILES` 只剩 `.cargo/config.toml`（prebuilt 的 tag），或整個拿掉（Cargo 依 tag 分開快取 prebuilt）。
+- **CI**：setup 的 `ci.py third-party` 不再拉 fork；Cargo 的快取包含 `~/.cargo/git`。
+- **文件**：`README.md`（怎麼 build、`../third_party` 的配置、改 fork 的流程）、`CLAUDE.md` 的「第三方的 fork」、third-party 的 skill、`docs/README.md` 的「其他會牽動文件的變更」、各 fork 的 `README.machopo.md`。
+
+### 測試
+
+- **從零開始 build**：用空的 `CARGO_HOME`、沒有 `../third_party` 的目錄 clone machopo，`cargo build` 成功。量第一次抓了多少、花多久，和 `ci.py third-party` 比。這件事放進 CI：一個 job 不跑 `ci.py third-party` 就 `cargo build`，守住「不需要 `../third_party` 就能 build」。
+- **`ci.py fork` 的單元測試**：寫入和拿掉 `[patch]`（已有其他設定、已有 elise 的 `[patch.crates-io]`、重複執行）、從 `Cargo.lock` 讀釘的 commit、checkout 上有自己的工作時不動它。照 `scripts/ci_patches_test.py` 的寫法。
+- **patch 之後真的用本機的 checkout**：`ci.py fork taffy` 之後在 checkout 裡改一行，`cargo build -p layout` 看得到它（手動確認，寫進 `progress.md`）。
+- **`bindings` 的 build script**：在精簡 crate 裡找得到 V8 的檔案；清單少一個檔案時 build 失敗（mutation test）。
+- **fork 的 workflow**：產生的精簡 commit 在乾淨的機器上能 build machopo（workflow 自己最後一步 build 一次）。
+
+### 分階段
+
+1. **taffy、vello、wasmtime 改成 git 依賴，加上 `ci.py fork`**：wasmtime fork 的 `.gitmodules`；`third_party.toml` 和 `ci.py` 的 patch 檢查；`ci.py third-party` 不再同步這三個；`sanity.py docs`；文件。量 Cargo 對 rev 抓多少。
+2. **rusty_v8 的精簡 crate**：fork 的 `machopo-crate` branch 和 workflow；`bindings` 的 build script；machopo 的 `v8` 改成 git 依賴；`ci.py` 拿掉 rusty_v8 的同步和 tag 的檢查；`ci.py fork rusty_v8` 和 `ci.py v8` 的配合；`bench.py --against` 的 `PIN_FILES`；CI 的「從零開始 build」job；文件。
+
+每個階段做完，新 checkout 的 `cargo run` 就少一個要先同步的 fork；第二階段做完才達成目標 1。
+
+## 缺點
+
+- **第一次 build 要抓 fork 的完整歷史**（Cargo 穩定版不 shallow）：wasmtime 約 162 MB、taffy 67 MB，比現在 `ci.py third-party` 的 shallow clone 多。但 V8 不用抓了（現在 shallow 抓 `v8` 子模組），總量預期比現在少，第一階段實測確認。
+- **fork 多一條由 workflow 寫的 branch**，和一個要維護的檔案清單（精簡 crate 帶哪些 V8 檔案）。
+- **wasmtime 的 fork 改 `.gitmodules`**，和上游 rebase 時可能衝突（一行的設定）。
+- **改 fork 要多一步**（`ci.py fork <名稱>`），而且 `[patch]` 期間 `Cargo.lock` 會變、不能 commit。
+- **rusty_v8 的 Rust 在 tag 之後改了、V8 沒改**的情況，現在直接改 `third_party.toml` 的 `rev`；之後要 workflow 再產生一個精簡 commit（見「待決定」）。
+
+## 理由和其他做法
+
+**fork 怎麼給 Cargo**：
+
+| 做法 | 第一次 build | 改 fork | 缺點 |
+| --- | --- | --- | --- |
+| **A. git 依賴釘 `rev`，改 fork 時 `[patch]` 指到本機**（已決定 1） | `cargo run` 就好 | `ci.py fork` 拉下來、patch | 抓完整歷史；patch 期間 `Cargo.lock` 會變 |
+| B. 維持 `path`（現狀） | 要先 `ci.py third-party` | 直接改 checkout | 這份 RFC 要解決的問題 |
+| C. 把 fork 的原始碼 vendor 進 machopo | `cargo run` 就好 | 改了要同步回 fork，兩份原始碼 | repo 變大；fork 和 machopo 兩邊要對齊 |
+| D. 全部改名發到 crates.io | 最小的下載 | 要發版才能用 | 每次改 fork 都要人去 publish，發了不能刪；rusty_v8 的 tag 在 2026-11-26 到 12-08 之間動了 8 次 |
+
+**rusty_v8 的精簡 crate 放哪裡**：
+
+| 做法 | 第一次 build 抓多少 | 多出來的流程 | 缺點 |
+| --- | --- | --- | --- |
+| **A. 同一個 fork 的 `machopo-crate` branch，workflow 產生**（已決定 2） | 幾 MB | fork 的 release workflow 多一步 | fork 多一條 branch、一種 tag |
+| B. 另一個 repo（例如 `wusyong/rusty_v8-crate`） | 幾 MB | 同上，加上跨 repo 推送的權限 | 多一個 repo；prebuilt 和精簡 commit 分在兩個地方 |
+| C. 改名發到 crates.io（約 2 MB，在 10 MB 上限內） | 最小 | 每次發 prebuilt 都要人去 publish | 約三天一次、發了不能刪 |
+| D. 整個 fork 當 git 依賴，`.gitmodules` 除了 `v8` 都設 `update = none` | V8 的完整歷史（`wusyong/v8` 967 MB） | 幾乎沒有 | 比現在的 shallow clone 慢得多 |
+
+**wasmtime 的子模組**：A. fork 的 `.gitmodules` 設 `update = none`（已決定 3）；B. 讓 Cargo 抓（多 244 MB 的 `wasi-testsuite`）；C. 也做成精簡 branch（wasmtime 是幾十個 crate 的 workspace，`wasmtime` 和 `wasmtime-wasi` 用到其中很多，清單難維護）。
+
+**釘的 commit 寫在哪裡**：A. 只在 `Cargo.toml`/`Cargo.lock`，`third_party.toml` 只留 Cargo 不管的專案和 `upstream_rev`（已決定 4）；B. 兩邊都寫，`sanity.py` 檢查一致（多一個要同步的地方）。
+
+不做的話：新的 checkout 照舊要先跑 `ci.py third-party`，fork 的版本照舊分在兩個檔案。
+
+## 先例
+
+以下憑記憶，這次沒有讀它們的原始碼或設定：
+
+- **Chromium**：所有依賴用 `DEPS` 釘版本，build 前一定要 `gclient sync`，和 machopo 現在的做法一樣。
+- **Firefox**：Rust 的依賴 vendor 進 repo（`third_party/rust`），fork 在 `Cargo.toml` 用 git 加 `[patch]`，build 不需要網路。
+- **Servo**：fork（`mozjs`、stylo 等）是 Cargo 的 git 依賴，本機要改時用 `[patch]` 指到 path；SpiderMonkey 可以下載預先編好的 archive。最接近這份 RFC。
+- **Deno**：用 crates.io 上的 `v8` crate 加上 rusty_v8 發的 prebuilt。那個 crate 為了也能從原始碼編，帶著 V8 和 Chromium 的依賴（上面量到未壓縮 339 MB）；這份 RFC 的精簡 crate 只支援 prebuilt，從原始碼編改在完整的 fork 裡做。
+
+## 已決定的事項
+
+2026-12-11 確認：
+
+1. **fork 改成 Cargo 的 git 依賴，在 `Cargo.toml` 釘 `rev`；改 fork 時用 `ci.py fork` 拉到本機、`[patch]` 指過去**（「fork 怎麼給 Cargo」的 A）。不維持 `path`（B，要先同步）；不 vendor 進 machopo（C，兩份原始碼）；不發到 crates.io（D，每次改 fork 都要人去 publish，發了不能刪）。
+2. **rusty_v8 給 Cargo 的是同一個 fork 的 `machopo-crate` branch 上、由 fork 的 release workflow 產生的精簡 commit**（「rusty_v8 的精簡 crate 放哪裡」的 A）。不另開 repo（B，多一個 repo、跨 repo 的權限）；不發到 crates.io（C，約三天一次要人 publish）；不把整個 fork 當 git 依賴（D，要抓 V8 的完整歷史）。
+3. **wasmtime fork 的 `.gitmodules` 把三個測試子模組設成 `update = none`**（A）。不讓 Cargo 抓（B，多 244 MB）；不做精簡 branch（C，wasmtime 用到的 crate 太多，清單難維護）。
+4. **fork 釘的 commit 只寫在 `Cargo.toml` 和 `Cargo.lock`**；`third_party.toml` 只留 Cargo 不管的專案（WPT、Speedometer、Blink 的 perf tests）和 taffy、vello 的 `upstream`、`upstream_rev`（A）。不兩邊都寫（B，多一個要同步的地方）。
+
+## 待決定
+
+- **`bindings` 的 build script 怎麼找到精簡 crate 裡的 V8 檔案**（第二階段開始前）：
+  - 在 fork 的 `Cargo.toml` 加 `links = "v8"`，`build.rs` 印出自己的目錄，`bindings` 從 `DEP_V8_*` 讀。最直接，但 fork 多一處改動，`links` 也會限制同一個 build 只能有一個 `v8`。
+  - 從 `Cargo.lock` 讀 `v8` 的 git commit，到 `~/.cargo/git/checkouts` 找對應的目錄。fork 不用改，但依賴 Cargo 的目錄配置。
+- **rusty_v8 的 Rust 在 tag 之後改了、V8 沒改時**（第二階段開始前）：workflow 可以手動觸發，「沿用某個 prebuilt 的 tag」產生精簡 commit，前提是檢查 V8 的部分自那個 tag 沒變（現在 `ci.py` 的檢查搬到 workflow）。或者每次都發新的 prebuilt（多編一次 V8，約 40 分鐘的 CI）。
+- **Cargo 對 rev 抓多少**：第一階段實測。只抓祖先的話，wasmtime 和 taffy 的數字就是上面的大小；抓整個 repo 的話會更多，到時候再看要不要給它們也做精簡 branch。
+- **文件指向 fork 檔案的寫法**（第一階段開始前）：GitHub 網址，或不帶路徑的名稱。
+
+## 之後的可能
+
+- **`cargo test` 也不需要 `../third_party`**：測試用到的 WPT 字型和 html5lib 資料不多，可以放進 machopo 的 repo，或讓測試在 WPT 不在時跳過。
+- **taffy、vello 改回上游的 crates.io 版本**：fork 上的 commit 都送進上游、上游發版之後。
