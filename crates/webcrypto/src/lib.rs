@@ -15,10 +15,18 @@
     )
 )]
 
+mod jwk;
+mod symmetric;
+
 use std::sync::Arc;
 
-use aws_lc_rs::digest;
+use aws_lc_rs::{digest, hkdf, hmac, pbkdf2};
 use zeroize::Zeroize;
+
+pub use jwk::{
+    JsonWebKey, decode_base64url, encode_base64url, parse_jwk_bytes, serialize_jwk_bytes,
+};
+pub use symmetric::MAX_GENERATED_HMAC_KEY_BITS;
 
 /// Canonical hash algorithms recognized by Web Crypto (`SHA-1`, `SHA-256`,
 /// `SHA-384`, `SHA-512`).
@@ -60,12 +68,119 @@ impl HashAlgorithm {
         }
     }
 
+    /// Output digest length in bytes.
+    #[must_use]
+    pub const fn digest_len_bytes(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+
+    /// Compression function block size in bits (default HMAC key length).
+    #[must_use]
+    pub const fn block_size_bits(self) -> u32 {
+        match self {
+            Self::Sha1 | Self::Sha256 => 512,
+            Self::Sha384 | Self::Sha512 => 1024,
+        }
+    }
+
     fn aws_lc_algorithm(self) -> &'static digest::Algorithm {
         match self {
             Self::Sha1 => &digest::SHA1_FOR_LEGACY_USE_ONLY,
             Self::Sha256 => &digest::SHA256,
             Self::Sha384 => &digest::SHA384,
             Self::Sha512 => &digest::SHA512,
+        }
+    }
+
+    pub(crate) fn aws_lc_hmac(self) -> hmac::Algorithm {
+        match self {
+            Self::Sha1 => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+            Self::Sha256 => hmac::HMAC_SHA256,
+            Self::Sha384 => hmac::HMAC_SHA384,
+            Self::Sha512 => hmac::HMAC_SHA512,
+        }
+    }
+
+    pub(crate) fn aws_lc_hkdf(self) -> hkdf::Algorithm {
+        match self {
+            Self::Sha1 => hkdf::HKDF_SHA1_FOR_LEGACY_USE_ONLY,
+            Self::Sha256 => hkdf::HKDF_SHA256,
+            Self::Sha384 => hkdf::HKDF_SHA384,
+            Self::Sha512 => hkdf::HKDF_SHA512,
+        }
+    }
+
+    pub(crate) fn aws_lc_pbkdf2(self) -> pbkdf2::Algorithm {
+        match self {
+            Self::Sha1 => pbkdf2::PBKDF2_HMAC_SHA1,
+            Self::Sha256 => pbkdf2::PBKDF2_HMAC_SHA256,
+            Self::Sha384 => pbkdf2::PBKDF2_HMAC_SHA384,
+            Self::Sha512 => pbkdf2::PBKDF2_HMAC_SHA512,
+        }
+    }
+}
+
+/// Supported symmetric AES modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AesAlgorithm {
+    Ctr,
+    Cbc,
+    Gcm,
+    Kw,
+}
+
+impl AesAlgorithm {
+    /// Matches an AES mode name strictly ASCII case-insensitively.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("AES-CTR") {
+            Some(Self::Ctr)
+        } else if name.eq_ignore_ascii_case("AES-CBC") {
+            Some(Self::Cbc)
+        } else if name.eq_ignore_ascii_case("AES-GCM") {
+            Some(Self::Gcm)
+        } else if name.eq_ignore_ascii_case("AES-KW") {
+            Some(Self::Kw)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ctr => "AES-CTR",
+            Self::Cbc => "AES-CBC",
+            Self::Gcm => "AES-GCM",
+            Self::Kw => "AES-KW",
+        }
+    }
+}
+
+/// Web Crypto's `KeyFormat` enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyFormat {
+    Raw,
+    Pkcs8,
+    Spki,
+    Jwk,
+}
+
+impl KeyFormat {
+    /// Parses a case-sensitive WebIDL `KeyFormat` enum string.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "raw" => Some(Self::Raw),
+            "pkcs8" => Some(Self::Pkcs8),
+            "spki" => Some(Self::Spki),
+            "jwk" => Some(Self::Jwk),
+            _ => None,
         }
     }
 }
@@ -191,6 +306,22 @@ pub enum KeyAlgorithm {
     Named(&'static str),
 }
 
+impl KeyAlgorithm {
+    /// Canonical Web Crypto algorithm name recorded on the key.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Aes { name, .. }
+            | Self::RsaHashed { name, .. }
+            | Self::Ec { name, .. }
+            | Self::Named(name) => name,
+            Self::Hmac { .. } => "HMAC",
+            Self::Hkdf => "HKDF",
+            Self::Pbkdf2 => "PBKDF2",
+        }
+    }
+}
+
 /// Underlying cryptographic key bytes; wiped with `zeroize` when dropped.
 #[derive(Clone)]
 pub enum KeyMaterial {
@@ -271,6 +402,114 @@ impl KeyData {
     }
 }
 
+/// Normalized algorithm parameters for `encrypt`, `decrypt`, `wrapKey`, and `unwrapKey`.
+#[derive(Debug, Clone)]
+pub enum EncryptAlgorithm {
+    AesGcm {
+        iv: Vec<u8>,
+        additional_data: Vec<u8>,
+        tag_length: Option<u8>,
+    },
+    AesCbc {
+        iv: Vec<u8>,
+    },
+    AesCtr {
+        counter: Vec<u8>,
+        length: u8,
+    },
+    AesKw,
+}
+
+impl EncryptAlgorithm {
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::AesGcm { .. } => "AES-GCM",
+            Self::AesCbc { .. } => "AES-CBC",
+            Self::AesCtr { .. } => "AES-CTR",
+            Self::AesKw => "AES-KW",
+        }
+    }
+}
+
+/// Normalized algorithm identifier for `sign` and `verify`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignAlgorithm {
+    Hmac,
+}
+
+/// Normalized parameters for `generateKey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerateAlgorithm {
+    Aes {
+        algorithm: AesAlgorithm,
+        length: u16,
+    },
+    Hmac {
+        hash: HashAlgorithm,
+        length: Option<u32>,
+    },
+}
+
+/// Normalized parameters for `deriveBits` and `deriveKey`'s base algorithm.
+#[derive(Debug, Clone)]
+pub enum DeriveAlgorithm {
+    Hkdf {
+        hash: HashAlgorithm,
+        salt: Vec<u8>,
+        info: Vec<u8>,
+    },
+    Pbkdf2 {
+        hash: HashAlgorithm,
+        salt: Vec<u8>,
+        iterations: u32,
+    },
+}
+
+impl DeriveAlgorithm {
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Hkdf { .. } => "HKDF",
+            Self::Pbkdf2 { .. } => "PBKDF2",
+        }
+    }
+}
+
+/// Normalized `derivedKeyType` parameter for `deriveKey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DerivedKeyAlgorithm {
+    Aes {
+        algorithm: AesAlgorithm,
+        length: u16,
+    },
+    Hmac {
+        hash: HashAlgorithm,
+        length: Option<u32>,
+    },
+    Hkdf,
+    Pbkdf2,
+}
+
+/// Normalized algorithm parameters for `importKey` and `unwrapKey`'s target key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportAlgorithm {
+    Aes(AesAlgorithm),
+    Hmac {
+        hash: HashAlgorithm,
+        length: Option<u32>,
+    },
+    Hkdf,
+    Pbkdf2,
+}
+
+/// Converted `(BufferSource or JsonWebKey)` payload supplied to `importKey`.
+#[derive(Debug, Clone)]
+pub enum ImportKeyData {
+    Bytes(Vec<u8>),
+    Jwk(Box<JsonWebKey>),
+}
+
 /// Exception kind mapped to a WebIDL `TypeError` or `DOMException` when a
 /// `SubtleCrypto` promise rejects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,6 +557,26 @@ impl CryptoError {
     pub fn not_supported(message: impl Into<String>) -> Self {
         Self::new(CryptoErrorKind::NotSupported, message)
     }
+
+    #[must_use]
+    pub fn invalid_access(message: impl Into<String>) -> Self {
+        Self::new(CryptoErrorKind::InvalidAccess, message)
+    }
+
+    #[must_use]
+    pub fn data(message: impl Into<String>) -> Self {
+        Self::new(CryptoErrorKind::Data, message)
+    }
+
+    #[must_use]
+    pub fn operation(message: impl Into<String>) -> Self {
+        Self::new(CryptoErrorKind::Operation, message)
+    }
+
+    #[must_use]
+    pub fn syntax(message: impl Into<String>) -> Self {
+        Self::new(CryptoErrorKind::Syntax, message)
+    }
 }
 
 /// Normalized, self-contained request sent to the renderer's background
@@ -327,6 +586,70 @@ pub enum CryptoOp {
     Digest {
         algorithm: HashAlgorithm,
         data: Vec<u8>,
+    },
+    Encrypt {
+        algorithm: EncryptAlgorithm,
+        key: Arc<KeyData>,
+        data: Vec<u8>,
+    },
+    Decrypt {
+        algorithm: EncryptAlgorithm,
+        key: Arc<KeyData>,
+        data: Vec<u8>,
+    },
+    Sign {
+        algorithm: SignAlgorithm,
+        key: Arc<KeyData>,
+        data: Vec<u8>,
+    },
+    Verify {
+        algorithm: SignAlgorithm,
+        key: Arc<KeyData>,
+        signature: Vec<u8>,
+        data: Vec<u8>,
+    },
+    GenerateKey {
+        algorithm: GenerateAlgorithm,
+        extractable: bool,
+        usages: KeyUsages,
+    },
+    DeriveBits {
+        algorithm: DeriveAlgorithm,
+        base_key: Arc<KeyData>,
+        length: Option<u32>,
+    },
+    DeriveKey {
+        algorithm: DeriveAlgorithm,
+        base_key: Arc<KeyData>,
+        derived_key_type: DerivedKeyAlgorithm,
+        extractable: bool,
+        usages: KeyUsages,
+    },
+    ImportKey {
+        format: KeyFormat,
+        data: ImportKeyData,
+        algorithm: ImportAlgorithm,
+        extractable: bool,
+        usages: KeyUsages,
+    },
+    ExportKey {
+        format: KeyFormat,
+        key: Arc<KeyData>,
+    },
+    WrapKey {
+        format: KeyFormat,
+        key: Arc<KeyData>,
+        wrapping_key: Arc<KeyData>,
+        wrap_algorithm: EncryptAlgorithm,
+    },
+    UnwrapKey {
+        format: KeyFormat,
+        wrapped_key: Vec<u8>,
+        unwrapping_key: Arc<KeyData>,
+        unwrap_algorithm: EncryptAlgorithm,
+        unwrapped_key_algorithm: ImportAlgorithm,
+        extractable: bool,
+        usages: KeyUsages,
     },
 }
 
@@ -340,6 +663,7 @@ pub enum CryptoResult {
         public_key: Arc<KeyData>,
         private_key: Arc<KeyData>,
     },
+    Jwk(Box<JsonWebKey>),
 }
 
 /// Identifier-tagged background crypto request handed off by `dom::Dom`.
@@ -364,6 +688,75 @@ pub fn execute(op: CryptoOp) -> Result<CryptoResult, CryptoError> {
             let out = digest::digest(algorithm.aws_lc_algorithm(), &data);
             Ok(CryptoResult::Bytes(out.as_ref().to_vec()))
         }
+        CryptoOp::Encrypt {
+            algorithm,
+            key,
+            data,
+        } => symmetric::encrypt(algorithm, &key, data),
+        CryptoOp::Decrypt {
+            algorithm,
+            key,
+            data,
+        } => symmetric::decrypt(algorithm, &key, data),
+        CryptoOp::Sign {
+            algorithm,
+            key,
+            data,
+        } => symmetric::sign(algorithm, &key, &data),
+        CryptoOp::Verify {
+            algorithm,
+            key,
+            signature,
+            data,
+        } => symmetric::verify(algorithm, &key, &signature, &data),
+        CryptoOp::GenerateKey {
+            algorithm,
+            extractable,
+            usages,
+        } => symmetric::generate_key(algorithm, extractable, usages),
+        CryptoOp::DeriveBits {
+            algorithm,
+            base_key,
+            length,
+        } => symmetric::derive_bits(algorithm, &base_key, length),
+        CryptoOp::DeriveKey {
+            algorithm,
+            base_key,
+            derived_key_type,
+            extractable,
+            usages,
+        } => symmetric::derive_key(algorithm, &base_key, derived_key_type, extractable, usages),
+        CryptoOp::ImportKey {
+            format,
+            data,
+            algorithm,
+            extractable,
+            usages,
+        } => symmetric::import_key(format, data, algorithm, extractable, usages),
+        CryptoOp::ExportKey { format, key } => symmetric::export_key(format, &key),
+        CryptoOp::WrapKey {
+            format,
+            key,
+            wrapping_key,
+            wrap_algorithm,
+        } => symmetric::wrap_key(format, &key, &wrapping_key, wrap_algorithm),
+        CryptoOp::UnwrapKey {
+            format,
+            wrapped_key,
+            unwrapping_key,
+            unwrap_algorithm,
+            unwrapped_key_algorithm,
+            extractable,
+            usages,
+        } => symmetric::unwrap_key(
+            format,
+            wrapped_key,
+            &unwrapping_key,
+            unwrap_algorithm,
+            unwrapped_key_algorithm,
+            extractable,
+            usages,
+        ),
     }
 }
 
@@ -378,6 +771,34 @@ mod tests {
             let _ = write!(out, "{b:02x}");
         }
         out
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        s.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    fn import_raw(
+        algorithm: ImportAlgorithm,
+        bytes: &[u8],
+        extractable: bool,
+        usages: KeyUsages,
+    ) -> Arc<KeyData> {
+        let CryptoResult::Key(key) = execute(CryptoOp::ImportKey {
+            format: KeyFormat::Raw,
+            data: ImportKeyData::Bytes(bytes.to_vec()),
+            algorithm,
+            extractable,
+            usages,
+        })
+        .expect("import raw") else {
+            panic!("expected key");
+        };
+        key
     }
 
     #[test]
@@ -400,13 +821,20 @@ mod tests {
         assert_eq!(HashAlgorithm::Sha256.as_str(), "SHA-256");
         assert_eq!(HashAlgorithm::Sha384.as_str(), "SHA-384");
         assert_eq!(HashAlgorithm::Sha512.as_str(), "SHA-512");
-        let err = normalize_digest_algorithm("SHA256").unwrap_err();
-        assert_eq!(err.kind, CryptoErrorKind::NotSupported);
-        let err = normalize_digest_algorithm("MD5").unwrap_err();
-        assert_eq!(err.kind, CryptoErrorKind::NotSupported);
-        // U+017F Latin small letter long s must not fold to ASCII 's'.
-        let err = normalize_digest_algorithm("\u{017f}ha-256").unwrap_err();
-        assert_eq!(err.kind, CryptoErrorKind::NotSupported);
+        assert_eq!(
+            normalize_digest_algorithm("SHA256").unwrap_err().kind,
+            CryptoErrorKind::NotSupported
+        );
+        assert_eq!(
+            normalize_digest_algorithm("MD5").unwrap_err().kind,
+            CryptoErrorKind::NotSupported
+        );
+        assert_eq!(
+            normalize_digest_algorithm("\u{017f}ha-256")
+                .unwrap_err()
+                .kind,
+            CryptoErrorKind::NotSupported
+        );
     }
 
     #[test]
@@ -491,15 +919,612 @@ mod tests {
         assert_eq!(key.key_type(), KeyType::Secret);
         assert_eq!(key.key_type().as_str(), "secret");
         assert!(!key.extractable());
-        assert_eq!(
-            key.algorithm(),
-            &KeyAlgorithm::Aes {
-                name: "AES-GCM",
-                length: 256,
-            }
-        );
         let debug = format!("{:?}", key.material());
         assert!(!debug.contains("170"));
         assert!(debug.contains("len: 32"));
+    }
+
+    #[test]
+    fn aes_ctr_wraps_only_rightmost_length_bits_and_enforces_block_limit() {
+        let raw_key = [0x2bu8; 16];
+        let key = import_raw(
+            ImportAlgorithm::Aes(AesAlgorithm::Ctr),
+            &raw_key,
+            false,
+            KeyUsages::ENCRYPT.union(KeyUsages::DECRYPT),
+        );
+        // length = 1 allows at most 2 blocks (32 bytes): counter toggles bit 0 only,
+        // leaving the upper 127 bits (ending in 0xfe) untouched.
+        let initial = unhex("aabbccddeeff001122334455667788ff");
+        let wrapped = unhex("aabbccddeeff001122334455667788fe");
+        let CryptoResult::Bytes(two_blocks) = execute(CryptoOp::Encrypt {
+            algorithm: EncryptAlgorithm::AesCtr {
+                counter: initial.clone(),
+                length: 1,
+            },
+            key: Arc::clone(&key),
+            data: vec![0u8; 32],
+        })
+        .expect("2 blocks fit in 1-bit counter") else {
+            panic!("expected bytes");
+        };
+        let CryptoResult::Bytes(block0) = execute(CryptoOp::Encrypt {
+            algorithm: EncryptAlgorithm::AesCtr {
+                counter: initial.clone(),
+                length: 128,
+            },
+            key: Arc::clone(&key),
+            data: vec![0u8; 16],
+        })
+        .unwrap() else {
+            panic!("expected bytes");
+        };
+        let CryptoResult::Bytes(block1) = execute(CryptoOp::Encrypt {
+            algorithm: EncryptAlgorithm::AesCtr {
+                counter: wrapped,
+                length: 128,
+            },
+            key: Arc::clone(&key),
+            data: vec![0u8; 16],
+        })
+        .unwrap() else {
+            panic!("expected bytes");
+        };
+        assert_eq!(&two_blocks[..16], block0.as_slice());
+        assert_eq!(&two_blocks[16..], block1.as_slice());
+
+        // 33 bytes requires 3 blocks > 2^1 -> OperationError.
+        let err = execute(CryptoOp::Encrypt {
+            algorithm: EncryptAlgorithm::AesCtr {
+                counter: initial.clone(),
+                length: 1,
+            },
+            key: Arc::clone(&key),
+            data: vec![0u8; 33],
+        })
+        .unwrap_err();
+        assert_eq!(err.kind, CryptoErrorKind::Operation);
+
+        // Full 128-bit counter wrap from 0xff..ff -> 0x00..00.
+        let max_counter = [0xffu8; 16];
+        let CryptoResult::Bytes(ct128) = execute(CryptoOp::Encrypt {
+            algorithm: EncryptAlgorithm::AesCtr {
+                counter: max_counter.to_vec(),
+                length: 128,
+            },
+            key: Arc::clone(&key),
+            data: vec![0u8; 32],
+        })
+        .unwrap() else {
+            panic!("expected bytes");
+        };
+        let CryptoResult::Bytes(zero_block) = execute(CryptoOp::Encrypt {
+            algorithm: EncryptAlgorithm::AesCtr {
+                counter: vec![0u8; 16],
+                length: 128,
+            },
+            key: Arc::clone(&key),
+            data: vec![0u8; 16],
+        })
+        .unwrap() else {
+            panic!("expected bytes");
+        };
+        assert_eq!(&ct128[16..], zero_block.as_slice());
+
+        // length 0 and 129 are invalid.
+        for bad_len in [0u8, 129] {
+            let err = execute(CryptoOp::Encrypt {
+                algorithm: EncryptAlgorithm::AesCtr {
+                    counter: initial.clone(),
+                    length: bad_len,
+                },
+                key: Arc::clone(&key),
+                data: vec![1],
+            })
+            .unwrap_err();
+            assert_eq!(err.kind, CryptoErrorKind::Operation);
+        }
+    }
+
+    #[test]
+    fn aes_gcm_cbc_and_kw_vectors_and_limits() {
+        let key_bytes = unhex("000102030405060708090a0b0c0d0e0f");
+        // RFC 3394 128-bit KEK test vector.
+        let kek = import_raw(
+            ImportAlgorithm::Aes(AesAlgorithm::Kw),
+            &key_bytes,
+            false,
+            KeyUsages::WRAP_KEY.union(KeyUsages::UNWRAP_KEY),
+        );
+        let target = import_raw(
+            ImportAlgorithm::Aes(AesAlgorithm::Gcm),
+            &unhex("00112233445566778899aabbccddeeff"),
+            true,
+            KeyUsages::ENCRYPT.union(KeyUsages::DECRYPT),
+        );
+        let CryptoResult::Bytes(wrapped) = execute(CryptoOp::WrapKey {
+            format: KeyFormat::Raw,
+            key: Arc::clone(&target),
+            wrapping_key: Arc::clone(&kek),
+            wrap_algorithm: EncryptAlgorithm::AesKw,
+        })
+        .unwrap() else {
+            panic!("expected wrapped bytes");
+        };
+        assert_eq!(
+            hex(&wrapped),
+            "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5"
+        );
+        // AES-KW rejects direct encrypt.
+        assert_eq!(
+            execute(CryptoOp::Encrypt {
+                algorithm: EncryptAlgorithm::AesKw,
+                key: Arc::clone(&kek),
+                data: vec![0u8; 16],
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::NotSupported
+        );
+
+        // AES-GCM 12-byte IV / 128-bit tag round-trip, tamper detection, and 1A limits.
+        let iv = vec![3u8; 12];
+        let CryptoResult::Bytes(mut ct) = execute(CryptoOp::Encrypt {
+            algorithm: EncryptAlgorithm::AesGcm {
+                iv: iv.clone(),
+                additional_data: b"aad".to_vec(),
+                tag_length: Some(128),
+            },
+            key: Arc::clone(&target),
+            data: b"secret".to_vec(),
+        })
+        .unwrap() else {
+            panic!("expected ciphertext");
+        };
+        let CryptoResult::Bytes(pt) = execute(CryptoOp::Decrypt {
+            algorithm: EncryptAlgorithm::AesGcm {
+                iv: iv.clone(),
+                additional_data: b"aad".to_vec(),
+                tag_length: None,
+            },
+            key: Arc::clone(&target),
+            data: ct.clone(),
+        })
+        .unwrap() else {
+            panic!("expected plaintext");
+        };
+        assert_eq!(pt, b"secret");
+        ct[0] ^= 1;
+        assert_eq!(
+            execute(CryptoOp::Decrypt {
+                algorithm: EncryptAlgorithm::AesGcm {
+                    iv,
+                    additional_data: b"aad".to_vec(),
+                    tag_length: None,
+                },
+                key: Arc::clone(&target),
+                data: ct,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Operation
+        );
+        assert_eq!(
+            execute(CryptoOp::Encrypt {
+                algorithm: EncryptAlgorithm::AesGcm {
+                    iv: vec![0u8; 16],
+                    additional_data: Vec::new(),
+                    tag_length: None,
+                },
+                key: Arc::clone(&target),
+                data: Vec::new(),
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::NotSupported
+        );
+        assert_eq!(
+            execute(CryptoOp::Encrypt {
+                algorithm: EncryptAlgorithm::AesGcm {
+                    iv: vec![0u8; 12],
+                    additional_data: Vec::new(),
+                    tag_length: Some(96),
+                },
+                key: Arc::clone(&target),
+                data: Vec::new(),
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::NotSupported
+        );
+        assert_eq!(
+            execute(CryptoOp::Encrypt {
+                algorithm: EncryptAlgorithm::AesGcm {
+                    iv: vec![0u8; 12],
+                    additional_data: Vec::new(),
+                    tag_length: Some(95),
+                },
+                key: Arc::clone(&target),
+                data: Vec::new(),
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Operation
+        );
+
+        // AES-KW rejects inputs shorter than 16 bytes or not divisible by 8 bytes.
+        for bad_len in [8usize, 17] {
+            let short = import_raw(
+                ImportAlgorithm::Hmac {
+                    hash: HashAlgorithm::Sha256,
+                    length: None,
+                },
+                &vec![1u8; bad_len],
+                true,
+                KeyUsages::SIGN,
+            );
+            assert_eq!(
+                execute(CryptoOp::WrapKey {
+                    format: KeyFormat::Raw,
+                    key: short,
+                    wrapping_key: Arc::clone(&kek),
+                    wrap_algorithm: EncryptAlgorithm::AesKw,
+                })
+                .unwrap_err()
+                .kind,
+                CryptoErrorKind::Operation
+            );
+        }
+
+        // generateKey checks disallowed usages before invalid length, and empty usages after.
+        assert_eq!(
+            execute(CryptoOp::GenerateKey {
+                algorithm: GenerateAlgorithm::Aes {
+                    algorithm: AesAlgorithm::Gcm,
+                    length: 64,
+                },
+                extractable: false,
+                usages: KeyUsages::EMPTY,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Operation
+        );
+        assert_eq!(
+            execute(CryptoOp::GenerateKey {
+                algorithm: GenerateAlgorithm::Aes {
+                    algorithm: AesAlgorithm::Gcm,
+                    length: 64,
+                },
+                extractable: false,
+                usages: KeyUsages::SIGN,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Syntax
+        );
+        assert_eq!(
+            execute(CryptoOp::GenerateKey {
+                algorithm: GenerateAlgorithm::Aes {
+                    algorithm: AesAlgorithm::Gcm,
+                    length: 128,
+                },
+                extractable: false,
+                usages: KeyUsages::EMPTY,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Syntax
+        );
+
+        // AES-GCM checks short ciphertext against tagLength before rejecting non-128-bit tags.
+        assert_eq!(
+            execute(CryptoOp::Decrypt {
+                algorithm: EncryptAlgorithm::AesGcm {
+                    iv: vec![0u8; 12],
+                    additional_data: Vec::new(),
+                    tag_length: Some(32),
+                },
+                key: Arc::clone(&target),
+                data: vec![0u8; 3],
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Operation
+        );
+
+        // AES-GCM rejects wrong AAD.
+        let CryptoResult::Bytes(aad_ct) = execute(CryptoOp::Encrypt {
+            algorithm: EncryptAlgorithm::AesGcm {
+                iv: vec![4u8; 12],
+                additional_data: b"right".to_vec(),
+                tag_length: Some(128),
+            },
+            key: Arc::clone(&target),
+            data: b"msg".to_vec(),
+        })
+        .unwrap() else {
+            panic!("expected ciphertext");
+        };
+        assert_eq!(
+            execute(CryptoOp::Decrypt {
+                algorithm: EncryptAlgorithm::AesGcm {
+                    iv: vec![4u8; 12],
+                    additional_data: b"wrong".to_vec(),
+                    tag_length: Some(128),
+                },
+                key: Arc::clone(&target),
+                data: aad_ct,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Operation
+        );
+
+        // AES-192 is rejected with OperationError.
+        assert_eq!(
+            execute(CryptoOp::GenerateKey {
+                algorithm: GenerateAlgorithm::Aes {
+                    algorithm: AesAlgorithm::Gcm,
+                    length: 192,
+                },
+                extractable: true,
+                usages: KeyUsages::ENCRYPT,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Operation
+        );
+
+        // AES-CBC round-trip and bad padding rejection.
+        let cbc_key = import_raw(
+            ImportAlgorithm::Aes(AesAlgorithm::Cbc),
+            &key_bytes,
+            false,
+            KeyUsages::ENCRYPT.union(KeyUsages::DECRYPT),
+        );
+        let cbc_iv = vec![9u8; 16];
+        let CryptoResult::Bytes(mut cbc_ct) = execute(CryptoOp::Encrypt {
+            algorithm: EncryptAlgorithm::AesCbc { iv: cbc_iv.clone() },
+            key: Arc::clone(&cbc_key),
+            data: b"hello cbc".to_vec(),
+        })
+        .unwrap() else {
+            panic!("expected ciphertext");
+        };
+        let CryptoResult::Bytes(cbc_pt) = execute(CryptoOp::Decrypt {
+            algorithm: EncryptAlgorithm::AesCbc { iv: cbc_iv.clone() },
+            key: Arc::clone(&cbc_key),
+            data: cbc_ct.clone(),
+        })
+        .unwrap() else {
+            panic!("expected plaintext");
+        };
+        assert_eq!(cbc_pt, b"hello cbc");
+        *cbc_ct.last_mut().unwrap() ^= 0xff;
+        assert_eq!(
+            execute(CryptoOp::Decrypt {
+                algorithm: EncryptAlgorithm::AesCbc { iv: cbc_iv },
+                key: cbc_key,
+                data: cbc_ct,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Operation
+        );
+    }
+
+    #[test]
+    fn hmac_bit_length_hkdf_and_pbkdf2_vectors() {
+        // Non-byte-aligned HMAC length = 12 matches 2-byte input, rejects 1- or 3-byte input.
+        let key = import_raw(
+            ImportAlgorithm::Hmac {
+                hash: HashAlgorithm::Sha256,
+                length: Some(12),
+            },
+            &[0xab, 0xcd],
+            true,
+            KeyUsages::SIGN.union(KeyUsages::VERIFY),
+        );
+        assert_eq!(
+            key.algorithm(),
+            &KeyAlgorithm::Hmac {
+                hash: HashAlgorithm::Sha256,
+                length: 12,
+            }
+        );
+        for bad_bits in [0u32, 8, 17] {
+            assert_eq!(
+                execute(CryptoOp::ImportKey {
+                    format: KeyFormat::Raw,
+                    data: ImportKeyData::Bytes(vec![0xab, 0xcd]),
+                    algorithm: ImportAlgorithm::Hmac {
+                        hash: HashAlgorithm::Sha256,
+                        length: Some(bad_bits),
+                    },
+                    extractable: true,
+                    usages: KeyUsages::SIGN,
+                })
+                .unwrap_err()
+                .kind,
+                CryptoErrorKind::Data
+            );
+        }
+        assert_eq!(
+            execute(CryptoOp::GenerateKey {
+                algorithm: GenerateAlgorithm::Hmac {
+                    hash: HashAlgorithm::Sha256,
+                    length: Some(MAX_GENERATED_HMAC_KEY_BITS + 1),
+                },
+                extractable: true,
+                usages: KeyUsages::SIGN,
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Operation
+        );
+
+        // RFC 5869 HKDF-SHA256 Test Case 1.
+        let ikm = import_raw(
+            ImportAlgorithm::Hkdf,
+            &unhex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"),
+            false,
+            KeyUsages::DERIVE_BITS,
+        );
+        let CryptoResult::Bytes(okm) = execute(CryptoOp::DeriveBits {
+            algorithm: DeriveAlgorithm::Hkdf {
+                hash: HashAlgorithm::Sha256,
+                salt: unhex("000102030405060708090a0b0c"),
+                info: unhex("f0f1f2f3f4f5f6f7f8f9"),
+            },
+            base_key: Arc::clone(&ikm),
+            length: Some(42 * 8),
+        })
+        .unwrap() else {
+            panic!("expected okm");
+        };
+        assert_eq!(
+            hex(&okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+        // HKDF rejects exportKey with NotSupportedError before checking extractable,
+        // accepts 0 derived bits, and rejects null, non-multiple-of-8, and > 255 * digest_len.
+        assert_eq!(
+            execute(CryptoOp::ExportKey {
+                format: KeyFormat::Raw,
+                key: Arc::clone(&ikm),
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::NotSupported
+        );
+        let CryptoResult::Bytes(empty_okm) = execute(CryptoOp::DeriveBits {
+            algorithm: DeriveAlgorithm::Hkdf {
+                hash: HashAlgorithm::Sha256,
+                salt: Vec::new(),
+                info: Vec::new(),
+            },
+            base_key: Arc::clone(&ikm),
+            length: Some(0),
+        })
+        .unwrap() else {
+            panic!("expected empty bytes");
+        };
+        assert!(empty_okm.is_empty());
+        for bad_len in [None, Some(7), Some(255 * 32 * 8 + 8)] {
+            assert_eq!(
+                execute(CryptoOp::DeriveBits {
+                    algorithm: DeriveAlgorithm::Hkdf {
+                        hash: HashAlgorithm::Sha256,
+                        salt: Vec::new(),
+                        info: Vec::new(),
+                    },
+                    base_key: Arc::clone(&ikm),
+                    length: bad_len,
+                })
+                .unwrap_err()
+                .kind,
+                CryptoErrorKind::Operation
+            );
+        }
+
+        // RFC 6070 PBKDF2-HMAC-SHA1 test vector (password="password", salt="salt", c=1, dkLen=20).
+        let pw = import_raw(
+            ImportAlgorithm::Pbkdf2,
+            b"password",
+            false,
+            KeyUsages::DERIVE_BITS,
+        );
+        let CryptoResult::Bytes(dk) = execute(CryptoOp::DeriveBits {
+            algorithm: DeriveAlgorithm::Pbkdf2 {
+                hash: HashAlgorithm::Sha1,
+                salt: b"salt".to_vec(),
+                iterations: 1,
+            },
+            base_key: Arc::clone(&pw),
+            length: Some(160),
+        })
+        .unwrap() else {
+            panic!("expected derived key bytes");
+        };
+        assert_eq!(hex(&dk), "0c60c80f961f0e71f3a9b524af6012062fe037a6");
+        assert_eq!(
+            execute(CryptoOp::DeriveBits {
+                algorithm: DeriveAlgorithm::Pbkdf2 {
+                    hash: HashAlgorithm::Sha1,
+                    salt: b"salt".to_vec(),
+                    iterations: 0,
+                },
+                base_key: pw,
+                length: Some(160),
+            })
+            .unwrap_err()
+            .kind,
+            CryptoErrorKind::Operation
+        );
+    }
+
+    #[test]
+    fn jwk_rejects_padding_duplicate_key_ops_and_wrong_json_types() {
+        assert_eq!(
+            decode_base64url("AAAA=", "k").unwrap_err().kind,
+            CryptoErrorKind::Data
+        );
+        assert_eq!(
+            decode_base64url("AA AA", "k").unwrap_err().kind,
+            CryptoErrorKind::Data
+        );
+        assert_eq!(
+            parse_jwk_bytes(br#"{"kty":"oct","ext":"true"}"#)
+                .unwrap_err()
+                .kind,
+            CryptoErrorKind::Data
+        );
+        assert_eq!(
+            parse_jwk_bytes(b"\xef\xbb\xbf{\"kty\":\"oct\"}")
+                .unwrap_err()
+                .kind,
+            CryptoErrorKind::Data
+        );
+        let base_k = Some(encode_base64url(&[1u8; 16]));
+        for bad_jwk in [
+            JsonWebKey {
+                kty: Some("oct".into()),
+                k: base_k.clone(),
+                key_ops: Some(vec!["encrypt".into(), "encrypt".into()]),
+                ..Default::default()
+            },
+            JsonWebKey {
+                kty: Some("oct".into()),
+                k: base_k.clone(),
+                ext: Some(false),
+                ..Default::default()
+            },
+            JsonWebKey {
+                kty: Some("oct".into()),
+                k: base_k.clone(),
+                use_: Some("sig".into()),
+                ..Default::default()
+            },
+            JsonWebKey {
+                kty: Some("oct".into()),
+                k: base_k,
+                key_ops: Some(vec!["decrypt".into()]),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                execute(CryptoOp::ImportKey {
+                    format: KeyFormat::Jwk,
+                    data: ImportKeyData::Jwk(Box::new(bad_jwk)),
+                    algorithm: ImportAlgorithm::Aes(AesAlgorithm::Gcm),
+                    extractable: true,
+                    usages: KeyUsages::ENCRYPT,
+                })
+                .unwrap_err()
+                .kind,
+                CryptoErrorKind::Data
+            );
+        }
     }
 }

@@ -150,11 +150,13 @@ const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, dat
 - **1-2A2**（2026-12-11）：比照 `Dom::set_task_waker`／`Dom::set_placeholder_waker`，於 `Dom` 提供 `set_crypto_submitter(CryptoSubmitter)` 單一回呼在同步驗證與 bytes 複製完成後即時送進 `CryptoWorker`（無 submitter 的單元測試退回存進本地佇列，透過 `Dom::take_crypto_jobs()` 驅動），並複用既有的 `finish_pending_promise(id, false)`（`State::when_defined`）與 `ElementTaskKind::Crypto`（常數 `CRYPTO = 23`）。不選 task 邊界 drain（1-2A1），也不選另開貫穿 engine API 的 `CryptoHost` trait 與第二張 pending resolver 表（1-2B）。
 - **1-3A**（2026-12-11）：`crates/dom` 直接依賴 `webcrypto`，不加 `backend` feature、也不拆兩層 crate，比照 `dom` 直接依賴 `canvas`／`css`／`url`，避免 Cargo feature unification 產生雙份 feature hash 拖慢增量編譯。不選 `backend` feature（1-3B）或拆出 `webcrypto_types`（1-3C）。
 - **1-4A**（2026-12-11）：`CryptoKey.algorithm` 與 `CryptoKey.usages` 均惰性物化並快取於 `dom::CryptoKey` 的 `JsEdge` 槽位；`usages` 依 canonical 順序（`encrypt`、`decrypt`、`sign`、`verify`、`deriveKey`、`deriveBits`、`wrapKey`、`unwrapKey`）回傳 frozen `Array`，`algorithm` 回傳快取的一般 plain JS 物件（不額外凍結），實際密碼學運算一律讀取 Rust 側不可變 `Arc<webcrypto::KeyData>`。不選遞迴凍結 `algorithm`（1-4B）。
+- **2-1A**（2026-12-11）：`AES-CTR` 支援 `length` 為 `1..=128` bits；以 `u128` 檢查總區塊數上限（超過 `2^length` 回 `OperationError`），未跨 wrap 邊界時單次呼叫 `aws-lc-rs` `less_safe_ctr`，跨邊界時拆成最多兩段呼叫（第二段將低 `length` bits 歸零、保留高 `128 - length` bits 前綴），對齊 `components/webcrypto/algorithms/aes_ctr.cc`。不選拒收跨邊界或非 128-bit `length`（2-1B）。
+- **2-2A**（2026-12-11）：`HMAC` 接受任意 `length > 0`（含非 8 的倍數）；`importKey` 檢查 `length.div_ceil(8) == data.len()` 並保留原始位元組記錄指定 `length`（不符回 `DataError`），`generateKey` 以 `length.div_ceil(8)` 產生隨機位元組並設防禦上限 `1 MiB`（`8_388_608` bits，超限或 `0` 回 `OperationError`）；`HKDF`／`PBKDF2` 的 `deriveBits` 嚴格要求 `length` 為非 `null` 且是 8 的倍數。不選拒絕非 8 的倍數 `HMAC` 長度（2-2B）。
+- **2-3A**（2026-12-11）：`crates/webcrypto` 定義具型別演算法參數與 `JsonWebKey` 結構，`crates/dom_js` 按 WebIDL 字典成員字母序讀取與組裝物件（確保 getter 順序、`[EnforceRange]` 與 `BufferSource` 驗證），`serde`／`serde_json`（workspace 既有）僅用於 `wrapKey("jwk")`／`unwrapKey("jwk")` 的 UTF-8 JSON bytes 互轉，忽略未使用的額外 JWK 成員，base64url 採嚴格 unpadded RFC 7515 驗證。不選以 `v8::json::stringify` 轉接 `JsonWebKey`（2-3B）。
 
 ## 待決定
 
-高層架構與第 1 段細部決定已於 2026-12-11 確認；其餘各階段細部實作決定於對應階段開工前逐項確認：
-- 第 2 段開工前：`AES-CTR` counter wrap 邊界細節、`HMAC` 預設／截短長度規則、`JWK` 欄位檢查細節。
+高層架構與第 1、2 段細部決定已於 2026-12-11 確認；其餘各階段細部實作決定於對應階段開工前逐項確認：
 - 第 3 段開工前：極簡 ASN.1 DER 解析嚴格度、ECDSA 跨雜湊驗簽是否經 ASN.1 轉碼補齊、RSA 匯入模數長度下限。
 - 第 4 段開工前：`CRYPTO_KEY_TAG` 版本化二進位格式與無效 payload 反序列化處理。
 

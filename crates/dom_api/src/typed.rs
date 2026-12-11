@@ -1861,6 +1861,78 @@ pub trait Front: DictFront {
         let _ = index;
         unreachable!("a front end binding `SubtleCrypto` reads algorithm identifiers")
     }
+    /// Reads a Web Crypto algorithm for `encrypt`/`decrypt` (`allow_kw = false`)
+    /// or `wrapKey`/`unwrapKey` (`allow_kw = true`). Unrecognized algorithm
+    /// names are deferred as `Ok`/`Err(CryptoError)` so later WebIDL parameter
+    /// type checks (`CryptoKey`, `BufferSource`, `KeyUsage`) still run first.
+    fn crypto_encrypt_algorithm_arg(
+        &mut self,
+        index: usize,
+        allow_kw: bool,
+    ) -> Option<Result<webcrypto::EncryptAlgorithm, webcrypto::CryptoError>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (index, allow_kw);
+        unreachable!("a front end binding `SubtleCrypto` reads encryption algorithm params")
+    }
+    /// Reads a Web Crypto algorithm for `sign`/`verify`.
+    fn crypto_sign_algorithm_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Result<webcrypto::SignAlgorithm, webcrypto::CryptoError>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `SubtleCrypto` reads signature algorithm params")
+    }
+    /// Reads a Web Crypto algorithm for `generateKey`.
+    fn crypto_generate_algorithm_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Result<webcrypto::GenerateAlgorithm, webcrypto::CryptoError>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `SubtleCrypto` reads key generation algorithm params")
+    }
+    /// Reads a Web Crypto base derivation algorithm for `deriveBits`/`deriveKey`.
+    fn crypto_derive_algorithm_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Result<webcrypto::DeriveAlgorithm, webcrypto::CryptoError>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `SubtleCrypto` reads derivation algorithm params")
+    }
+    /// Reads a Web Crypto `derivedKeyType` parameter for `deriveKey`.
+    fn crypto_derived_key_algorithm_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Result<webcrypto::DerivedKeyAlgorithm, webcrypto::CryptoError>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `SubtleCrypto` reads derivedKeyType params")
+    }
+    /// Reads a Web Crypto algorithm for `importKey` and `unwrapKey`.
+    fn crypto_import_algorithm_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Result<webcrypto::ImportAlgorithm, webcrypto::CryptoError>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `SubtleCrypto` reads import algorithm params")
+    }
+    /// Converts `importKey`'s `(BufferSource or JsonWebKey)` argument without
+    /// copying `BufferSource` bytes yet so getters on the following `algorithm`
+    /// argument execute before the byte snapshot is taken.
+    fn crypto_key_data_arg(&mut self, index: usize) -> Option<TakenCryptoKeyData<Self::Any>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `SubtleCrypto.importKey` reads keyData")
+    }
+    /// Reads an optional `[EnforceRange] unsigned long?` length for `deriveBits`.
+    fn crypto_optional_length_arg(&mut self, index: usize) -> Option<Option<u32>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `SubtleCrypto.deriveBits` reads length")
+    }
     /// Reads a Web Crypto `sequence<KeyUsage>` iterable at `index`.
     fn crypto_key_usages_arg(&mut self, index: usize) -> Option<webcrypto::KeyUsages> {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
@@ -8413,31 +8485,210 @@ impl ArgType for CryptoKeyUsagesArg {
     }
 }
 
+/// Intermediate `(BufferSource or JsonWebKey)` captured during `ArgType::take`
+/// so buffer copying is deferred to `ArgType::param` after later parameters run.
+pub enum TakenCryptoKeyData<A> {
+    Buffer(A),
+    Jwk(Box<webcrypto::JsonWebKey>),
+}
+
+/// Web Crypto encryption/wrapping algorithm parameter (`ALLOW_KW = true` permits
+/// `AES-KW` for `wrapKey`/`unwrapKey`).
+pub struct CryptoEncryptAlgorithm<const ALLOW_KW: bool>;
+
+impl<const ALLOW_KW: bool> ArgType for CryptoEncryptAlgorithm<ALLOW_KW> {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Result<webcrypto::EncryptAlgorithm, webcrypto::CryptoError>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> =
+        Result<webcrypto::EncryptAlgorithm, webcrypto::CryptoError>;
+
+    fn take<F: Front>(
+        front: &mut F,
+        index: usize,
+    ) -> Option<Result<webcrypto::EncryptAlgorithm, webcrypto::CryptoError>> {
+        front.crypto_encrypt_algorithm_arg(index, ALLOW_KW)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Result<webcrypto::EncryptAlgorithm, webcrypto::CryptoError>,
+        _: usize,
+    ) -> Result<Result<webcrypto::EncryptAlgorithm, webcrypto::CryptoError>, ApiError> {
+        Ok(taken.clone())
+    }
+}
+
+/// Type alias for `encrypt` / `decrypt` (excludes `AES-KW`).
+pub type CryptoCipherAlgorithm = CryptoEncryptAlgorithm<false>;
+/// Type alias for `wrapKey` / `unwrapKey` (includes `AES-KW`).
+pub type CryptoWrapAlgorithm = CryptoEncryptAlgorithm<true>;
+
+/// Web Crypto algorithm parameter for `sign` and `verify`.
+pub struct CryptoSignAlgorithm;
+
+impl ArgType for CryptoSignAlgorithm {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Result<webcrypto::SignAlgorithm, webcrypto::CryptoError>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> =
+        Result<webcrypto::SignAlgorithm, webcrypto::CryptoError>;
+
+    fn take<F: Front>(
+        front: &mut F,
+        index: usize,
+    ) -> Option<Result<webcrypto::SignAlgorithm, webcrypto::CryptoError>> {
+        front.crypto_sign_algorithm_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Result<webcrypto::SignAlgorithm, webcrypto::CryptoError>,
+        _: usize,
+    ) -> Result<Result<webcrypto::SignAlgorithm, webcrypto::CryptoError>, ApiError> {
+        Ok(taken.clone())
+    }
+}
+
+/// Web Crypto algorithm parameter for `generateKey`.
+pub struct CryptoGenerateAlgorithm;
+
+impl ArgType for CryptoGenerateAlgorithm {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Result<webcrypto::GenerateAlgorithm, webcrypto::CryptoError>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> =
+        Result<webcrypto::GenerateAlgorithm, webcrypto::CryptoError>;
+
+    fn take<F: Front>(
+        front: &mut F,
+        index: usize,
+    ) -> Option<Result<webcrypto::GenerateAlgorithm, webcrypto::CryptoError>> {
+        front.crypto_generate_algorithm_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Result<webcrypto::GenerateAlgorithm, webcrypto::CryptoError>,
+        _: usize,
+    ) -> Result<Result<webcrypto::GenerateAlgorithm, webcrypto::CryptoError>, ApiError> {
+        Ok(taken.clone())
+    }
+}
+
+/// Web Crypto base derivation algorithm parameter for `deriveBits` / `deriveKey`.
+pub struct CryptoDeriveAlgorithm;
+
+impl ArgType for CryptoDeriveAlgorithm {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Result<webcrypto::DeriveAlgorithm, webcrypto::CryptoError>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> =
+        Result<webcrypto::DeriveAlgorithm, webcrypto::CryptoError>;
+
+    fn take<F: Front>(
+        front: &mut F,
+        index: usize,
+    ) -> Option<Result<webcrypto::DeriveAlgorithm, webcrypto::CryptoError>> {
+        front.crypto_derive_algorithm_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Result<webcrypto::DeriveAlgorithm, webcrypto::CryptoError>,
+        _: usize,
+    ) -> Result<Result<webcrypto::DeriveAlgorithm, webcrypto::CryptoError>, ApiError> {
+        Ok(taken.clone())
+    }
+}
+
+/// Web Crypto `derivedKeyType` parameter for `deriveKey`.
+pub struct CryptoDerivedKeyAlgorithm;
+
+impl ArgType for CryptoDerivedKeyAlgorithm {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Result<webcrypto::DerivedKeyAlgorithm, webcrypto::CryptoError>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> =
+        Result<webcrypto::DerivedKeyAlgorithm, webcrypto::CryptoError>;
+
+    fn take<F: Front>(
+        front: &mut F,
+        index: usize,
+    ) -> Option<Result<webcrypto::DerivedKeyAlgorithm, webcrypto::CryptoError>> {
+        front.crypto_derived_key_algorithm_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Result<webcrypto::DerivedKeyAlgorithm, webcrypto::CryptoError>,
+        _: usize,
+    ) -> Result<Result<webcrypto::DerivedKeyAlgorithm, webcrypto::CryptoError>, ApiError> {
+        Ok(taken.clone())
+    }
+}
+
+/// Web Crypto import algorithm parameter for `importKey` and `unwrapKey`.
+pub struct CryptoImportAlgorithm;
+
+impl ArgType for CryptoImportAlgorithm {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Result<webcrypto::ImportAlgorithm, webcrypto::CryptoError>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> =
+        Result<webcrypto::ImportAlgorithm, webcrypto::CryptoError>;
+
+    fn take<F: Front>(
+        front: &mut F,
+        index: usize,
+    ) -> Option<Result<webcrypto::ImportAlgorithm, webcrypto::CryptoError>> {
+        front.crypto_import_algorithm_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Result<webcrypto::ImportAlgorithm, webcrypto::CryptoError>,
+        _: usize,
+    ) -> Result<Result<webcrypto::ImportAlgorithm, webcrypto::CryptoError>, ApiError> {
+        Ok(taken.clone())
+    }
+}
+
 /// Required `(BufferSource or JsonWebKey)` slot for `SubtleCrypto.importKey`.
 pub struct CryptoKeyDataArg;
 
 impl ArgType for CryptoKeyDataArg {
     const DESC: TypeDesc = TypeDesc::Any;
     const UNDEFINED_IS_DEFAULT: bool = false;
-    type Taken<T: FrontTypes> = ();
-    type Param<'a, 'gc, T: FrontTypes + 'a> = ();
+    type Taken<T: FrontTypes> = TakenCryptoKeyData<T::Any>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = webcrypto::ImportKeyData;
 
-    fn take<F: Front>(front: &mut F, index: usize) -> Option<()> {
-        let _ = front.any_arg(index);
-        Some(())
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<TakenCryptoKeyData<F::Any>> {
+        front.crypto_key_data_arg(index)
     }
 
     fn param<'a, 'gc, O: OpFront + 'a>(
-        _: &mut O,
+        op: &mut O,
         _: &ApiCx<'_, 'gc>,
-        _: &'a (),
+        taken: &'a TakenCryptoKeyData<O::Any>,
         _: usize,
-    ) -> Result<(), ApiError> {
-        Ok(())
+    ) -> Result<webcrypto::ImportKeyData, ApiError> {
+        match taken {
+            TakenCryptoKeyData::Buffer(raw) => {
+                Ok(webcrypto::ImportKeyData::Bytes(op.copy_buffer_source(*raw)))
+            }
+            TakenCryptoKeyData::Jwk(jwk) => Ok(webcrypto::ImportKeyData::Jwk(jwk.clone())),
+        }
     }
 }
 
-/// Optional nullable `unsigned long?` (`SubtleCrypto.deriveBits`'s `length`).
+/// Optional `[EnforceRange] unsigned long?` (`SubtleCrypto.deriveBits`'s `length`).
 pub struct OptionalNullableU32;
 
 impl ArgType for OptionalNullableU32 {
@@ -8450,7 +8701,7 @@ impl ArgType for OptionalNullableU32 {
         if index >= front.arg_count() || front.is_null_or_undefined(index) {
             return Some(None);
         }
-        front.u32_arg(index).map(Some)
+        front.crypto_optional_length_arg(index)
     }
 
     fn param<'a, 'gc, O: OpFront + 'a>(

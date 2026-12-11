@@ -1,0 +1,233 @@
+# Stage 2 mutation spec for RFC 0193 (deleted once RFC 0193 completes).
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "web_crypto::"]
+timeout = 180
+
+[[mutant]]
+name = "aes_ctr_wrap_drops_nonce_prefix"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''        let prefix = counter_val & !mask;'''
+to = '''        let prefix = 0u128;'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "aes_ctr_allows_block_overflow"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''        if blocks > space {'''
+to = '''        if blocks > space.saturating_add(1) {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "aes_ctr_skips_second_segment"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''    if !tail.is_empty() {'''
+to = '''    if false && !tail.is_empty() {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "aes_ctr_128_wrong_wrapped_counter"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''            (split, 0u128)'''
+to = '''            (split, 1u128)'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "aes_gcm_ignores_short_ciphertext_before_tag_limit"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''        && len < usize::from(tag_bits / 8)'''
+to = '''        && false && len < usize::from(tag_bits / 8)'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "aes_gcm_ignores_non_128_tag_as_operation_error"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''        return Err(CryptoError::not_supported(
+            "AES-GCM currently supports only 128-bit authentication tags.",'''
+to = '''        return Err(CryptoError::operation(
+            "AES-GCM currently supports only 128-bit authentication tags.",'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "aes_gcm_drops_aad_on_encrypt"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''                    Aad::from(additional_data.as_slice()),
+                    &mut data,
+                )
+                .map_err(|_| CryptoError::operation("AES-GCM encryption failed."))?;'''
+to = '''                    Aad::empty(),
+                    &mut data,
+                )
+                .map_err(|_| CryptoError::operation("AES-GCM encryption failed."))?;'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "aes_kw_allows_direct_encrypt"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''    if matches!(algorithm, EncryptAlgorithm::AesKw) {
+        return Err(CryptoError::not_supported(
+            "AES-KW does not support the encrypt operation.",'''
+to = '''    if false && matches!(algorithm, EncryptAlgorithm::AesKw) {
+        return Err(CryptoError::not_supported(
+            "AES-KW does not support the encrypt operation.",'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "aes_192_gen_returns_not_supported"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''        192 => Err(CryptoError::operation(
+            "192-bit AES keys are not supported.",
+        )),'''
+to = '''        192 => Err(CryptoError::not_supported(
+            "192-bit AES keys are not supported.",
+        )),'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "aes_gen_checks_empty_usages_before_length"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''            validate_allowed_usages(usages, allowed)?;
+            let byte_len = validate_aes_gen_length(length)?;
+            validate_non_empty_usages(usages)?;'''
+to = '''            validate_allowed_usages(usages, allowed)?;
+            validate_non_empty_usages(usages)?;
+            let byte_len = validate_aes_gen_length(length)?;'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "hmac_import_skips_lower_bit_bound"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''            if length == 0 || bits > byte_bits || bits <= byte_bits.saturating_sub(8) {'''
+to = '''            if length == 0 || bits > byte_bits {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "hmac_import_skips_upper_bit_bound"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''            if length == 0 || bits > byte_bits || bits <= byte_bits.saturating_sub(8) {'''
+to = '''            if length == 0 || bits <= byte_bits.saturating_sub(8) {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "hmac_generate_drops_max_bit_cap"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''            if bits == 0 || bits > MAX_GENERATED_HMAC_KEY_BITS {'''
+to = '''            if bits == 0 {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "hkdf_allows_non_multiple_of_8"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''            if bits % 8 != 0 {
+                return Err(CryptoError::operation(
+                    "HKDF deriveBits length must be a multiple of 8 bits.",'''
+to = '''            if false && bits % 8 != 0 {
+                return Err(CryptoError::operation(
+                    "HKDF deriveBits length must be a multiple of 8 bits.",'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "pbkdf2_allows_zero_iterations"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''            let Some(rounds) = NonZeroU32::new(*iterations) else {'''
+to = '''            let Some(rounds) = NonZeroU32::new((*iterations).max(1)) else {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "jwk_parse_coerces_string_ext_to_bool"
+file = "crates/webcrypto/src/jwk.rs"
+from = '''        Some(Value::Bool(b)) => Ok(Some(*b)),'''
+to = '''        Some(Value::Bool(b)) => Ok(Some(*b)), Some(Value::String(s)) => Ok(Some(s == "true")),'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "jwk_ignores_missing_required_key_ops"
+file = "crates/webcrypto/src/jwk.rs"
+from = '''            if !ops.iter().any(|op| op == required) {'''
+to = '''            if false && !ops.iter().any(|op| op == required) {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "export_checks_extractable_before_kdf_unsupported"
+file = "crates/webcrypto/src/symmetric.rs"
+from = '''    if matches!(key.algorithm(), KeyAlgorithm::Hkdf | KeyAlgorithm::Pbkdf2) {
+        return Err(CryptoError::not_supported(
+            "The key's algorithm does not support exportKey.",
+        ));
+    }
+    if !key.extractable() {
+        return Err(CryptoError::invalid_access("key is not extractable."));
+    }'''
+to = '''    if !key.extractable() {
+        return Err(CryptoError::invalid_access("key is not extractable."));
+    }
+    if matches!(key.algorithm(), KeyAlgorithm::Hkdf | KeyAlgorithm::Pbkdf2) {
+        return Err(CryptoError::not_supported(
+            "The key's algorithm does not support exportKey.",
+        ));
+    }'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "jwk_allows_duplicate_key_ops"
+file = "crates/webcrypto/src/jwk.rs"
+from = '''            if ops[index.saturating_add(1)..]
+                .iter()
+                .any(|other| other == op)'''
+to = '''            if false
+                && ops[index.saturating_add(1)..]
+                    .iter()
+                    .any(|other| other == op)'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "jwk_ignores_ext_false_when_extractable"
+file = "crates/webcrypto/src/jwk.rs"
+from = '''    if jwk.ext == Some(false) && extractable {'''
+to = '''    if false && jwk.ext == Some(false) && extractable {'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "jwk_ignores_mismatched_use"
+file = "crates/webcrypto/src/jwk.rs"
+from = '''        && use_val != expected_use'''
+to = '''        && false && use_val != expected_use'''
+test = ["cargo", "test", "-q", "-p", "webcrypto"]
+
+[[mutant]]
+name = "dom_js_enforce_range_checks_before_trunc"
+file = "crates/dom_js/src/crypto.rs"
+from = '''    let truncated = number.trunc();'''
+to = '''    let truncated = number;'''
+
+[[mutant]]
+name = "dom_js_gcm_swaps_member_read_order"
+file = "crates/dom_js/src/crypto.rs"
+from = '''            let aad = read_optional_buffer(scope, dict, "additionalData")?;
+            let iv = read_required_buffer(scope, dict, "AesGcmParams", "iv")?;'''
+to = '''            let iv = read_required_buffer(scope, dict, "AesGcmParams", "iv")?;
+            let aad = read_optional_buffer(scope, dict, "additionalData")?;'''
+
+[[mutant]]
+name = "dom_js_gcm_copies_iv_before_tag_length_getter"
+file = "crates/dom_js/src/crypto.rs"
+from = '''            let iv = read_required_buffer(scope, dict, "AesGcmParams", "iv")?;
+            let tag_length = match get_dict_member(scope, dict, "tagLength")? {
+                Some(v) => {
+                    let n = read_enforced_uint(scope, v, u32::from(u8::MAX), "tagLength")?;
+                    Some(u8::try_from(n).ok()?)
+                }
+                None => None,
+            };
+            Some(Ok(EncryptAlgorithm::AesGcm {
+                additional_data: aad.map(copy_validated_buffer_source).unwrap_or_default(),
+                iv: copy_validated_buffer_source(iv),'''
+to = '''            let iv = copy_validated_buffer_source(read_required_buffer(scope, dict, "AesGcmParams", "iv")?);
+            let tag_length = match get_dict_member(scope, dict, "tagLength")? {
+                Some(v) => {
+                    let n = read_enforced_uint(scope, v, u32::from(u8::MAX), "tagLength")?;
+                    Some(u8::try_from(n).ok()?)
+                }
+                None => None,
+            };
+            Some(Ok(EncryptAlgorithm::AesGcm {
+                additional_data: aad.map(copy_validated_buffer_source).unwrap_or_default(),
+                iv,'''

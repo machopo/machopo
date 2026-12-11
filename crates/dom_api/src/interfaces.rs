@@ -18,8 +18,11 @@ use crate::typed::{
     AttributeQualifiedName, BitmapRendererOwner, BlobCallback, BlobParts, BodyMember,
     BodyPromiseArrayBuffer, BodyPromiseBlob, BodyPromiseFormData, BodyPromiseJson,
     BodyPromiseString, BodyPromiseUint8Array, BufferSource, ByteString, CanvasImageSource,
-    CanvasStyleValue, CloneValue, Cloned, ConfidenceObject, CryptoAlgorithmName, CryptoKeyAlgorithm,
-    CryptoKeyDataArg, CryptoKeyUsages, CryptoKeyUsagesArg, CustomElementConstructor,
+    CanvasStyleValue, CloneValue, Cloned, ConfidenceObject, CryptoAlgorithmName,
+    CryptoCipherAlgorithm, CryptoDeriveAlgorithm, CryptoDerivedKeyAlgorithm,
+    CryptoGenerateAlgorithm, CryptoImportAlgorithm, CryptoKeyAlgorithm, CryptoKeyDataArg,
+    CryptoKeyUsages, CryptoKeyUsagesArg, CryptoSignAlgorithm, CryptoWrapAlgorithm,
+    CustomElementConstructor,
     CustomEventObject, DictOrBool, DictionaryOut, Doubles, EffectOptions, ElementLocalName,
     EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64, EntryDetail,
     ErrorEventObject, EventHandler, EventOrUndefined, FetchPromise, FetchRequestInit,
@@ -2031,18 +2034,18 @@ crate::declare! {
     #[exposed(Window, Worker)]
     #[secure_context]
     interface SubtleCrypto [type = dom::SubtleCrypto] {
-        method encrypt(algorithm: CryptoAlgorithmName, key: CryptoKey, data: BufferSource) -> PendingCryptoPromise = crypto::encrypt;
-        method decrypt(algorithm: CryptoAlgorithmName, key: CryptoKey, data: BufferSource) -> PendingCryptoPromise = crypto::decrypt;
-        method sign(algorithm: CryptoAlgorithmName, key: CryptoKey, data: BufferSource) -> PendingCryptoPromise = crypto::sign;
-        method verify(algorithm: CryptoAlgorithmName, key: CryptoKey, signature: BufferSource, data: BufferSource) -> PendingCryptoPromise = crypto::verify;
+        method encrypt(algorithm: CryptoCipherAlgorithm, key: CryptoKey, data: BufferSource) -> PendingCryptoPromise = crypto::encrypt;
+        method decrypt(algorithm: CryptoCipherAlgorithm, key: CryptoKey, data: BufferSource) -> PendingCryptoPromise = crypto::decrypt;
+        method sign(algorithm: CryptoSignAlgorithm, key: CryptoKey, data: BufferSource) -> PendingCryptoPromise = crypto::sign;
+        method verify(algorithm: CryptoSignAlgorithm, key: CryptoKey, signature: BufferSource, data: BufferSource) -> PendingCryptoPromise = crypto::verify;
         method digest(algorithm: CryptoAlgorithmName, data: BufferSource) -> PendingCryptoPromise = crypto::digest;
-        method generateKey(algorithm: CryptoAlgorithmName, extractable: bool, keyUsages: CryptoKeyUsagesArg) -> PendingCryptoPromise = crypto::generate_key;
-        method deriveKey(algorithm: CryptoAlgorithmName, baseKey: CryptoKey, derivedKeyType: CryptoAlgorithmName, extractable: bool, keyUsages: CryptoKeyUsagesArg) -> PendingCryptoPromise = crypto::derive_key;
-        method deriveBits(algorithm: CryptoAlgorithmName, baseKey: CryptoKey, length?: OptionalNullableU32) -> PendingCryptoPromise = crypto::derive_bits;
-        method importKey(format: DomString, keyData: CryptoKeyDataArg, algorithm: CryptoAlgorithmName, extractable: bool, keyUsages: CryptoKeyUsagesArg) -> PendingCryptoPromise = crypto::import_key;
+        method generateKey(algorithm: CryptoGenerateAlgorithm, extractable: bool, keyUsages: CryptoKeyUsagesArg) -> PendingCryptoPromise = crypto::generate_key;
+        method deriveKey(algorithm: CryptoDeriveAlgorithm, baseKey: CryptoKey, derivedKeyType: CryptoDerivedKeyAlgorithm, extractable: bool, keyUsages: CryptoKeyUsagesArg) -> PendingCryptoPromise = crypto::derive_key;
+        method deriveBits(algorithm: CryptoDeriveAlgorithm, baseKey: CryptoKey, length?: OptionalNullableU32) -> PendingCryptoPromise = crypto::derive_bits;
+        method importKey(format: DomString, keyData: CryptoKeyDataArg, algorithm: CryptoImportAlgorithm, extractable: bool, keyUsages: CryptoKeyUsagesArg) -> PendingCryptoPromise = crypto::import_key;
         method exportKey(format: DomString, key: CryptoKey) -> PendingCryptoPromise = crypto::export_key;
-        method wrapKey(format: DomString, key: CryptoKey, wrappingKey: CryptoKey, wrapAlgorithm: CryptoAlgorithmName) -> PendingCryptoPromise = crypto::wrap_key;
-        method unwrapKey(format: DomString, wrappedKey: BufferSource, unwrappingKey: CryptoKey, unwrapAlgorithm: CryptoAlgorithmName, unwrappedKeyAlgorithm: CryptoAlgorithmName, extractable: bool, keyUsages: CryptoKeyUsagesArg) -> PendingCryptoPromise = crypto::unwrap_key;
+        method wrapKey(format: DomString, key: CryptoKey, wrappingKey: CryptoKey, wrapAlgorithm: CryptoWrapAlgorithm) -> PendingCryptoPromise = crypto::wrap_key;
+        method unwrapKey(format: DomString, wrappedKey: BufferSource, unwrappingKey: CryptoKey, unwrapAlgorithm: CryptoWrapAlgorithm, unwrappedKeyAlgorithm: CryptoImportAlgorithm, extractable: bool, keyUsages: CryptoKeyUsagesArg) -> PendingCryptoPromise = crypto::unwrap_key;
     }
 
     #[exposed(Window, Worker)]

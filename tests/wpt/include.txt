@@ -2355,13 +2355,27 @@ html/dom/documents/dom-tree-accessors/document.links.html
 html/semantics/embedded-content/the-img-element/
 
 # Web Cryptography API (`getRandomValues()`, `randomUUID()`, `subtle` surface,
-# secure-context gating, and `digest()`).
+# secure-context gating, `digest()`, and symmetric algorithms/KDFs whose
+# remaining failures are limited to unsupported AES-192).
+WebCryptoAPI/crypto_key_cached_slots.https.any.js
 WebCryptoAPI/digest/digest.https.any.js
+WebCryptoAPI/encrypt_decrypt/aes_cbc.https.any.js
+WebCryptoAPI/encrypt_decrypt/aes_ctr.https.any.js
+WebCryptoAPI/export-key-error-order.https.any.js
+WebCryptoAPI/generateKey/failures_bad_algorithm.https.any.js
+WebCryptoAPI/generateKey/successes_AES-CBC.https.any.js
+WebCryptoAPI/generateKey/successes_AES-CTR.https.any.js
+WebCryptoAPI/generateKey/successes_AES-GCM.https.any.js
+WebCryptoAPI/generateKey/successes_AES-KW.https.any.js
+WebCryptoAPI/generateKey/successes_HMAC.https.any.js
 WebCryptoAPI/getRandomValues.any.js
 WebCryptoAPI/historical.any.js
 WebCryptoAPI/idlharness.https.any.js
+WebCryptoAPI/import_export/symmetric_importKey.https.any.js
+WebCryptoAPI/normalize-algorithm-name.https.any.js
 WebCryptoAPI/randomUUID.https.any.js
 WebCryptoAPI/secure_context/crypto-subtle-secure-context-available.https.sub.html
+WebCryptoAPI/sharedarraybuffer.https.any.js
 
 # requestIdleCallback's idle periods and timeouts.
 requestidlecallback/

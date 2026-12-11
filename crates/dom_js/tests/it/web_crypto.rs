@@ -370,18 +370,19 @@ fn placeholder_methods_match_webidl_lengths_and_validate_format_and_usages() {
            },
          };
          Promise.all([
-           crypto.subtle.generateKey('AES-GCM', true, ['encrypt', 'encrypt']).then(() => 'ok', (e) => e.name),
-           crypto.subtle.generateKey('AES-GCM', true, 'encrypt').then(() => 'ok', (e) => e.name),
-           crypto.subtle.generateKey('AES-GCM', true, {}).then(() => 'ok', (e) => e.name),
-           crypto.subtle.generateKey('AES-GCM', true, badIter).then(() => 'ok', (e) => e.name),
-           crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['decrypt']).then(() => 'ok', (e) => e.name),
+           crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'encrypt']).then((k) => k instanceof CryptoKey ? 'ok' : 'bad', (e) => e.name),
+           crypto.subtle.generateKey({ name: 'RSA-OAEP', modulusLength: 2048 }, true, ['encrypt']).then(() => 'ok', (e) => e.name),
+           crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, 'encrypt').then(() => 'ok', (e) => e.name),
+           crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, {}).then(() => 'ok', (e) => e.name),
+           crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, badIter).then(() => 'ok', (e) => e.name),
+           crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['decrypt']).then((k) => k instanceof CryptoKey ? 'ok' : 'bad', (e) => e.name),
            crypto.subtle.importKey('bogus', new Uint8Array(16), 'AES-GCM', false, ['decrypt']).then(() => 'ok', (e) => e.name),
          ]).then((vals) => { log.push(...vals, 'closed:' + closed); });",
     );
     drain_crypto_and_tasks(&mut engine);
     assert_eq!(
         read_log(&mut engine),
-        "encrypt:3,decrypt:3,sign:3,verify:4,digest:2,generateKey:3,deriveKey:5,deriveBits:2,importKey:5,exportKey:2,wrapKey:4,unwrapKey:7 / NotSupportedError / TypeError / TypeError / TypeError / NotSupportedError / TypeError / closed:true"
+        "encrypt:3,decrypt:3,sign:3,verify:4,digest:2,generateKey:3,deriveKey:5,deriveBits:2,importKey:5,exportKey:2,wrapKey:4,unwrapKey:7 / ok / NotSupportedError / TypeError / TypeError / TypeError / ok / TypeError / closed:true"
     );
 }
 
@@ -406,9 +407,9 @@ fn crypto_key_caches_plain_algorithm_and_frozen_canonical_usages_and_settles_err
            log.push(Object.isFrozen(u1));
            log.push(u1.join(','));
            return Promise.all([
-             crypto.subtle.encrypt('AES-GCM', key, new Uint8Array(1)).then(() => 'ok', (e) => e.name),
-             crypto.subtle.encrypt('AES-GCM', {}, new Uint8Array(1)).then(() => 'ok', (e) => e.name),
-             crypto.subtle.deriveBits('HKDF', key).then(() => 'ok', (e) => e.name),
+             crypto.subtle.encrypt('UNKNOWN', key, new Uint8Array(1)).then(() => 'ok', (e) => e.name),
+             crypto.subtle.encrypt('UNKNOWN', {}, new Uint8Array(1)).then(() => 'ok', (e) => e.name),
+             crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: new Uint8Array(0) }, key).then(() => 'ok', (e) => e.name),
              crypto.subtle.exportKey('jwk', key).then(() => 'ok', (e) => e.name),
              crypto.subtle.exportKey('invalid', key).then(() => 'ok', (e) => e.name),
            ]);
@@ -449,6 +450,135 @@ fn crypto_key_caches_plain_algorithm_and_frozen_canonical_usages_and_settles_err
     drain_crypto_and_tasks(&mut engine);
     assert_eq!(
         read_log(&mut engine),
-        "true / secret / false / true / true / MUTATED:256 / true / true / encrypt,sign,unwrapKey / NotSupportedError / TypeError / NotSupportedError / NotSupportedError / TypeError / bool:true / pair:true:true / dom:OperationError / type:TypeError"
+        "true / secret / false / true / true / MUTATED:256 / true / true / encrypt,sign,unwrapKey / bool:true / pair:true:true / dom:OperationError / type:TypeError / NotSupportedError / TypeError / InvalidAccessError / InvalidAccessError / TypeError"
+    );
+}
+
+#[test]
+fn symmetric_round_trips_wrap_unwrap_and_kdfs_work_end_to_end() {
+    let mut engine = new_window(true, true);
+    eval_script(
+        &mut engine,
+        "(async () => {
+           const msg = new TextEncoder().encode('hello webcrypto');
+           // AES-GCM generate, encrypt, decrypt, and export/import JWK.
+           const gcm = await crypto.subtle.generateKey({ name: 'aes-gcm', length: 256 }, true, ['decrypt', 'encrypt']);
+           const iv12 = new Uint8Array(12);
+           iv12[0] = 7;
+           const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv12, additionalData: new Uint8Array([1, 2]) }, gcm, msg);
+           const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv12, additionalData: new Uint8Array([1, 2]) }, gcm, ct);
+           log.push('gcm:' + new TextDecoder().decode(pt) + ':' + gcm.usages.join(','));
+           const jwk = await crypto.subtle.exportKey('jwk', gcm);
+           log.push('jwk:' + jwk.kty + ':' + jwk.alg + ':' + jwk.ext + ':' + !Object.isFrozen(jwk.key_ops));
+
+           // Wrap and unwrap as JWK using AES-GCM, then encrypt with unwrapped key.
+           const kek = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 128 }, true, ['wrapKey', 'unwrapKey']);
+           const wrappedJwk = await crypto.subtle.wrapKey('jwk', gcm, kek, { name: 'AES-GCM', iv: iv12 });
+           const unwrapped = await crypto.subtle.unwrapKey('jwk', wrappedJwk, kek, { name: 'AES-GCM', iv: iv12 }, 'AES-GCM', false, ['decrypt']);
+           const pt2 = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv12, additionalData: new Uint8Array([1, 2]) }, unwrapped, ct);
+           log.push('unwrap:' + new TextDecoder().decode(pt2) + ':' + unwrapped.extractable);
+
+           // HMAC default length (512 for SHA-256, 1024 for SHA-512), sign, and verify.
+           const hmac256 = await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, true, ['sign', 'verify']);
+           const hmac512 = await crypto.subtle.generateKey({ name: 'HMAC', hash: { name: 'sha-512' } }, false, ['sign']);
+           const sig = await crypto.subtle.sign('HMAC', hmac256, msg);
+           const good = await crypto.subtle.verify('HMAC', hmac256, sig, msg);
+           const badSig = new Uint8Array(sig);
+           badSig[0] ^= 1;
+           const bad = await crypto.subtle.verify('HMAC', hmac256, badSig, msg);
+           log.push('hmac:' + hmac256.algorithm.length + ':' + hmac512.algorithm.length + ':' + good + ':' + bad);
+
+           // PBKDF2 deriveKey -> AES-CBC encrypt/decrypt.
+           const pw = await crypto.subtle.importKey('raw', new TextEncoder().encode('pw'), 'PBKDF2', false, ['deriveKey', 'deriveBits']);
+           const derived = await crypto.subtle.deriveKey(
+             { name: 'PBKDF2', hash: 'SHA-256', salt: new Uint8Array([1, 2, 3, 4]), iterations: 10 },
+             pw,
+             { name: 'AES-CBC', length: 128 },
+             true,
+             ['encrypt', 'decrypt']
+           );
+           const iv16 = new Uint8Array(16);
+           const cbcCt = await crypto.subtle.encrypt({ name: 'AES-CBC', iv: iv16 }, derived, msg);
+           const cbcPt = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: iv16 }, derived, cbcCt);
+           log.push('pbkdf2:' + new TextDecoder().decode(cbcPt));
+
+           // HKDF accepts empty raw key and rejects exportKey with NotSupportedError before InvalidAccessError.
+           const hkdf = await crypto.subtle.importKey('raw', new Uint8Array(0), 'HKDF', false, ['deriveBits']);
+           const expErr = await crypto.subtle.exportKey('raw', hkdf).then(() => 'ok', (e) => e.name);
+           const zeroBits = await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: new Uint8Array(0) }, hkdf, 0);
+           const negErr = await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: new Uint8Array(0) }, hkdf, -8).then(() => 'ok', (e) => e.name);
+           const negZeroBits = await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: new Uint8Array(0) }, hkdf, -0.5);
+           const nanErr = await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: new Uint8Array(0) }, hkdf, NaN).then(() => 'ok', (e) => e.name);
+           log.push('hkdf:' + expErr + ':' + zeroBits.byteLength + ':' + negErr + ':' + negZeroBits.byteLength + ':' + nanErr);
+         })().catch((e) => log.push('ERR:' + e.name + ':' + e.message));",
+    );
+    drain_crypto_and_tasks(&mut engine);
+    assert_eq!(
+        read_log(&mut engine),
+        "gcm:hello webcrypto:encrypt,decrypt / jwk:oct:A256GCM:true:true / unwrap:hello webcrypto:false / hmac:512:1024:true:false / pbkdf2:hello webcrypto / hkdf:NotSupportedError:0:TypeError:0:TypeError"
+    );
+}
+
+#[test]
+fn import_key_defers_buffer_copy_and_reads_jwk_and_gcm_members_in_webidl_order() {
+    let mut engine = new_window(true, true);
+    eval_script(
+        &mut engine,
+        "(async () => {
+           const raw = new Uint8Array(16);
+           raw[0] = 0xff;
+           const key = await crypto.subtle.importKey(
+             'raw',
+             raw,
+             { get name() { raw[0] = 0x42; return 'AES-GCM'; } },
+             true,
+             ['encrypt', 'decrypt']
+           );
+           const exported = new Uint8Array(await crypto.subtle.exportKey('raw', key));
+           log.push('deferred:' + exported[0]);
+
+           const jwkOrder = [];
+           const jwk = {};
+           for (const prop of ['use', 'kty', 'key_ops', 'k', 'ext', 'alg', 'extra']) {
+             Object.defineProperty(jwk, prop, {
+               enumerable: true,
+               get() {
+                 jwkOrder.push(prop);
+                 if (prop === 'kty') return 'oct';
+                 if (prop === 'k') return 'AQEBAQEBAQEBAQEBAQEBAQ';
+                 if (prop === 'ext') return true;
+                 if (prop === 'key_ops') return ['encrypt'];
+                 if (prop === 'alg') return 'A128GCM';
+                 if (prop === 'use') return 'enc';
+                 return 'ignored';
+               },
+             });
+           }
+           await crypto.subtle.importKey('jwk', jwk, 'AES-GCM', true, ['encrypt']);
+           log.push('jwkOrder:' + jwkOrder.join(','));
+
+           const gcmOrder = [];
+           const iv = new Uint8Array(12);
+           const gcmAlg = {
+             get name() { gcmOrder.push('name'); return 'AES-GCM'; },
+             get tagLength() { gcmOrder.push('tagLength'); iv[0] = 9; return 128; },
+             get iv() { gcmOrder.push('iv'); return iv; },
+             get additionalData() { gcmOrder.push('additionalData'); return new Uint8Array(0); },
+           };
+           const gcmCt = await crypto.subtle.encrypt(gcmAlg, key, new Uint8Array([1]));
+           const gcmPt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array([9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) }, key, gcmCt));
+           log.push('gcmOrder:' + gcmOrder.join(',') + ':' + gcmPt[0]);
+
+           const mismatch1 = await crypto.subtle.importKey('jwk', new Uint8Array(16), 'AES-GCM', true, ['encrypt']).then(() => 'ok', (e) => e.name);
+           const mismatch2 = await crypto.subtle.importKey('raw', { kty: 'oct' }, 'AES-GCM', true, ['encrypt']).then(() => 'ok', (e) => e.name);
+           const sabIv = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(new SharedArrayBuffer(12)) }, key, new Uint8Array(1)).then(() => 'ok', (e) => e.name);
+           const deferredHashErr = await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'MD5', get info() { log.push('infoRead'); return 'not-a-buf'; }, salt: new Uint8Array(0) }, key, 64).then(() => 'ok', (e) => e.name);
+           log.push(mismatch1, mismatch2, sabIv, deferredHashErr);
+         })().catch((e) => log.push('ERR:' + e.name + ':' + e.message));",
+    );
+    drain_crypto_and_tasks(&mut engine);
+    assert_eq!(
+        read_log(&mut engine),
+        "deferred:66 / jwkOrder:alg,ext,k,key_ops,kty,use / gcmOrder:name,additionalData,iv,tagLength:1 / infoRead / TypeError / TypeError / TypeError / TypeError"
     );
 }

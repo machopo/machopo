@@ -6,7 +6,10 @@
 
 use dom::{Crypto, CryptoKey, SerializedMessage, SubtleCrypto, Window};
 use elise::Gc;
-use webcrypto::{CryptoError, CryptoErrorKind, CryptoOp, KeyUsages};
+use webcrypto::{
+    CryptoError, CryptoErrorKind, CryptoOp, DeriveAlgorithm, DerivedKeyAlgorithm, EncryptAlgorithm,
+    GenerateAlgorithm, ImportAlgorithm, ImportKeyData, KeyFormat, KeyUsages, SignAlgorithm,
+};
 
 use crate::typed::{ArrayViewArg, CloneParam, ScriptHost};
 use crate::{ApiCx, ApiError, DomException, DomStr, ExceptionName};
@@ -106,19 +109,26 @@ pub fn crypto_error_to_api(error: CryptoError) -> ApiError {
     })
 }
 
-fn validate_key_format(format: &str, method: &str) -> Result<(), ApiError> {
-    match format {
-        "raw" | "pkcs8" | "spki" | "jwk" => Ok(()),
-        _ => Err(ApiError::type_error(format!(
+fn parse_key_format(format: &str, method: &str) -> Result<KeyFormat, ApiError> {
+    KeyFormat::from_name(format).ok_or_else(|| {
+        ApiError::type_error(format!(
             "Failed to execute '{method}' on 'SubtleCrypto': The provided value '{format}' is not a valid enum value of type KeyFormat."
-        ))),
-    }
+        ))
+    })
 }
 
-fn unimplemented_subtle(method: &str) -> ApiError {
-    crypto_error_to_api(CryptoError::not_supported(format!(
-        "SubtleCrypto.{method}() is not supported yet."
-    )))
+fn submit_crypto<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, SubtleCrypto>,
+    op: CryptoOp,
+) -> Result<u64, ApiError> {
+    let context = cx.subtle_crypto_context(this).ok_or_else(|| {
+        ApiError::Dom(DomException {
+            name: ExceptionName::InvalidState,
+            message: "The SubtleCrypto object has no associated execution context.".into(),
+        })
+    })?;
+    Ok(cx.request_crypto(context, op))
 }
 
 /// `SubtleCrypto.prototype.digest(algorithm, data)`.
@@ -129,19 +139,14 @@ pub(crate) fn digest<'gc>(
     data: Vec<u8>,
 ) -> Result<u64, ApiError> {
     let hash = webcrypto::normalize_digest_algorithm(&algorithm).map_err(crypto_error_to_api)?;
-    let context = cx.subtle_crypto_context(this).ok_or_else(|| {
-        ApiError::Dom(DomException {
-            name: ExceptionName::InvalidState,
-            message: "The SubtleCrypto object has no associated execution context.".into(),
-        })
-    })?;
-    Ok(cx.request_crypto(
-        context,
+    submit_crypto(
+        cx,
+        this,
         CryptoOp::Digest {
             algorithm: hash,
             data,
         },
-    ))
+    )
 }
 
 #[expect(
@@ -149,126 +154,249 @@ pub(crate) fn digest<'gc>(
     reason = "matches WebIDL SubtleCrypto.unwrapKey signature"
 )]
 pub(crate) fn unwrap_key<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, SubtleCrypto>,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, SubtleCrypto>,
     format: &str,
-    _wrapped_key: Vec<u8>,
-    _unwrapping_key: Gc<'gc, CryptoKey>,
-    _unwrap_algorithm: String,
-    _unwrapped_key_algorithm: String,
-    _extractable: bool,
-    _key_usages: KeyUsages,
+    wrapped_key: Vec<u8>,
+    unwrapping_key: Gc<'gc, CryptoKey>,
+    unwrap_algorithm: Result<EncryptAlgorithm, CryptoError>,
+    unwrapped_key_algorithm: Result<ImportAlgorithm, CryptoError>,
+    extractable: bool,
+    usages: KeyUsages,
 ) -> Result<u64, ApiError> {
-    validate_key_format(format, "unwrapKey")?;
-    Err(unimplemented_subtle("unwrapKey"))
+    let format = parse_key_format(format, "unwrapKey")?;
+    let unwrap_algorithm = unwrap_algorithm.map_err(crypto_error_to_api)?;
+    let unwrapped_key_algorithm = unwrapped_key_algorithm.map_err(crypto_error_to_api)?;
+    submit_crypto(
+        cx,
+        this,
+        CryptoOp::UnwrapKey {
+            format,
+            wrapped_key,
+            unwrapping_key: cx.crypto_key_data(unwrapping_key),
+            unwrap_algorithm,
+            unwrapped_key_algorithm,
+            extractable,
+            usages,
+        },
+    )
 }
 
 pub(crate) fn encrypt<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, SubtleCrypto>,
-    _algorithm: String,
-    _key: Gc<'gc, CryptoKey>,
-    _data: Vec<u8>,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, SubtleCrypto>,
+    algorithm: Result<EncryptAlgorithm, CryptoError>,
+    key: Gc<'gc, CryptoKey>,
+    data: Vec<u8>,
 ) -> Result<u64, ApiError> {
-    Err(unimplemented_subtle("encrypt"))
+    let algorithm = algorithm.map_err(crypto_error_to_api)?;
+    submit_crypto(
+        cx,
+        this,
+        CryptoOp::Encrypt {
+            algorithm,
+            key: cx.crypto_key_data(key),
+            data,
+        },
+    )
 }
 
 pub(crate) fn decrypt<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, SubtleCrypto>,
-    _algorithm: String,
-    _key: Gc<'gc, CryptoKey>,
-    _data: Vec<u8>,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, SubtleCrypto>,
+    algorithm: Result<EncryptAlgorithm, CryptoError>,
+    key: Gc<'gc, CryptoKey>,
+    data: Vec<u8>,
 ) -> Result<u64, ApiError> {
-    Err(unimplemented_subtle("decrypt"))
+    let algorithm = algorithm.map_err(crypto_error_to_api)?;
+    submit_crypto(
+        cx,
+        this,
+        CryptoOp::Decrypt {
+            algorithm,
+            key: cx.crypto_key_data(key),
+            data,
+        },
+    )
 }
 
 pub(crate) fn sign<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, SubtleCrypto>,
-    _algorithm: String,
-    _key: Gc<'gc, CryptoKey>,
-    _data: Vec<u8>,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, SubtleCrypto>,
+    algorithm: Result<SignAlgorithm, CryptoError>,
+    key: Gc<'gc, CryptoKey>,
+    data: Vec<u8>,
 ) -> Result<u64, ApiError> {
-    Err(unimplemented_subtle("sign"))
+    let algorithm = algorithm.map_err(crypto_error_to_api)?;
+    submit_crypto(
+        cx,
+        this,
+        CryptoOp::Sign {
+            algorithm,
+            key: cx.crypto_key_data(key),
+            data,
+        },
+    )
 }
 
 pub(crate) fn verify<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, SubtleCrypto>,
-    _algorithm: String,
-    _key: Gc<'gc, CryptoKey>,
-    _signature: Vec<u8>,
-    _data: Vec<u8>,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, SubtleCrypto>,
+    algorithm: Result<SignAlgorithm, CryptoError>,
+    key: Gc<'gc, CryptoKey>,
+    signature: Vec<u8>,
+    data: Vec<u8>,
 ) -> Result<u64, ApiError> {
-    Err(unimplemented_subtle("verify"))
+    let algorithm = algorithm.map_err(crypto_error_to_api)?;
+    submit_crypto(
+        cx,
+        this,
+        CryptoOp::Verify {
+            algorithm,
+            key: cx.crypto_key_data(key),
+            signature,
+            data,
+        },
+    )
 }
 
 pub(crate) fn generate_key<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, SubtleCrypto>,
-    _algorithm: String,
-    _extractable: bool,
-    _key_usages: KeyUsages,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, SubtleCrypto>,
+    algorithm: Result<GenerateAlgorithm, CryptoError>,
+    extractable: bool,
+    usages: KeyUsages,
 ) -> Result<u64, ApiError> {
-    Err(unimplemented_subtle("generateKey"))
+    let algorithm = algorithm.map_err(crypto_error_to_api)?;
+    submit_crypto(
+        cx,
+        this,
+        CryptoOp::GenerateKey {
+            algorithm,
+            extractable,
+            usages,
+        },
+    )
 }
 
 pub(crate) fn derive_key<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, SubtleCrypto>,
-    _algorithm: String,
-    _base_key: Gc<'gc, CryptoKey>,
-    _derived_key_type: String,
-    _extractable: bool,
-    _key_usages: KeyUsages,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, SubtleCrypto>,
+    algorithm: Result<DeriveAlgorithm, CryptoError>,
+    base_key: Gc<'gc, CryptoKey>,
+    derived_key_type: Result<DerivedKeyAlgorithm, CryptoError>,
+    extractable: bool,
+    usages: KeyUsages,
 ) -> Result<u64, ApiError> {
-    Err(unimplemented_subtle("deriveKey"))
+    let algorithm = algorithm.map_err(crypto_error_to_api)?;
+    let derived_key_type = derived_key_type.map_err(crypto_error_to_api)?;
+    submit_crypto(
+        cx,
+        this,
+        CryptoOp::DeriveKey {
+            algorithm,
+            base_key: cx.crypto_key_data(base_key),
+            derived_key_type,
+            extractable,
+            usages,
+        },
+    )
 }
 
 pub(crate) fn derive_bits<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, SubtleCrypto>,
-    _algorithm: String,
-    _base_key: Gc<'gc, CryptoKey>,
-    _length: Option<u32>,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, SubtleCrypto>,
+    algorithm: Result<DeriveAlgorithm, CryptoError>,
+    base_key: Gc<'gc, CryptoKey>,
+    length: Option<u32>,
 ) -> Result<u64, ApiError> {
-    Err(unimplemented_subtle("deriveBits"))
+    let algorithm = algorithm.map_err(crypto_error_to_api)?;
+    submit_crypto(
+        cx,
+        this,
+        CryptoOp::DeriveBits {
+            algorithm,
+            base_key: cx.crypto_key_data(base_key),
+            length,
+        },
+    )
 }
 
 pub(crate) fn import_key<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, SubtleCrypto>,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, SubtleCrypto>,
     format: &str,
-    _key_data: (),
-    _algorithm: String,
-    _extractable: bool,
-    _key_usages: KeyUsages,
+    data: ImportKeyData,
+    algorithm: Result<ImportAlgorithm, CryptoError>,
+    extractable: bool,
+    usages: KeyUsages,
 ) -> Result<u64, ApiError> {
-    validate_key_format(format, "importKey")?;
-    Err(unimplemented_subtle("importKey"))
+    let format = parse_key_format(format, "importKey")?;
+    match (format, &data) {
+        (KeyFormat::Jwk, ImportKeyData::Jwk(_))
+        | (KeyFormat::Raw | KeyFormat::Pkcs8 | KeyFormat::Spki, ImportKeyData::Bytes(_)) => {}
+        (KeyFormat::Jwk, ImportKeyData::Bytes(_)) => {
+            return Err(ApiError::type_error(
+                "Failed to execute 'importKey' on 'SubtleCrypto': The provided value cannot be converted to a JSON web key.",
+            ));
+        }
+        (_, ImportKeyData::Jwk(_)) => {
+            return Err(ApiError::type_error(
+                "Failed to execute 'importKey' on 'SubtleCrypto': Key data must be a BufferSource for non-JWK formats.",
+            ));
+        }
+    }
+    let algorithm = algorithm.map_err(crypto_error_to_api)?;
+    submit_crypto(
+        cx,
+        this,
+        CryptoOp::ImportKey {
+            format,
+            data,
+            algorithm,
+            extractable,
+            usages,
+        },
+    )
 }
 
 pub(crate) fn export_key<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, SubtleCrypto>,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, SubtleCrypto>,
     format: &str,
-    _key: Gc<'gc, CryptoKey>,
+    key: Gc<'gc, CryptoKey>,
 ) -> Result<u64, ApiError> {
-    validate_key_format(format, "exportKey")?;
-    Err(unimplemented_subtle("exportKey"))
+    let format = parse_key_format(format, "exportKey")?;
+    submit_crypto(
+        cx,
+        this,
+        CryptoOp::ExportKey {
+            format,
+            key: cx.crypto_key_data(key),
+        },
+    )
 }
 
 pub(crate) fn wrap_key<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, SubtleCrypto>,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, SubtleCrypto>,
     format: &str,
-    _key: Gc<'gc, CryptoKey>,
-    _wrapping_key: Gc<'gc, CryptoKey>,
-    _wrap_algorithm: String,
+    key: Gc<'gc, CryptoKey>,
+    wrapping_key: Gc<'gc, CryptoKey>,
+    wrap_algorithm: Result<EncryptAlgorithm, CryptoError>,
 ) -> Result<u64, ApiError> {
-    validate_key_format(format, "wrapKey")?;
-    Err(unimplemented_subtle("wrapKey"))
+    let format = parse_key_format(format, "wrapKey")?;
+    let wrap_algorithm = wrap_algorithm.map_err(crypto_error_to_api)?;
+    submit_crypto(
+        cx,
+        this,
+        CryptoOp::WrapKey {
+            format,
+            key: cx.crypto_key_data(key),
+            wrapping_key: cx.crypto_key_data(wrapping_key),
+            wrap_algorithm,
+        },
+    )
 }
 
 /// `CryptoKey.prototype.type`.

@@ -1932,6 +1932,60 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| crate::crypto::algorithm_name_arg(scoped, index))
     }
 
+    fn crypto_encrypt_algorithm_arg(
+        &mut self,
+        index: usize,
+        allow_kw: bool,
+    ) -> Option<Result<webcrypto::EncryptAlgorithm, webcrypto::CryptoError>> {
+        self.with_scoped(|scoped| crate::crypto::encrypt_algorithm_arg(scoped, index, allow_kw))
+    }
+
+    fn crypto_sign_algorithm_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Result<webcrypto::SignAlgorithm, webcrypto::CryptoError>> {
+        self.with_scoped(|scoped| crate::crypto::sign_algorithm_arg(scoped, index))
+    }
+
+    fn crypto_generate_algorithm_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Result<webcrypto::GenerateAlgorithm, webcrypto::CryptoError>> {
+        self.with_scoped(|scoped| crate::crypto::generate_algorithm_arg(scoped, index))
+    }
+
+    fn crypto_derive_algorithm_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Result<webcrypto::DeriveAlgorithm, webcrypto::CryptoError>> {
+        self.with_scoped(|scoped| crate::crypto::derive_algorithm_arg(scoped, index))
+    }
+
+    fn crypto_derived_key_algorithm_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Result<webcrypto::DerivedKeyAlgorithm, webcrypto::CryptoError>> {
+        self.with_scoped(|scoped| crate::crypto::derived_key_algorithm_arg(scoped, index))
+    }
+
+    fn crypto_import_algorithm_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Result<webcrypto::ImportAlgorithm, webcrypto::CryptoError>> {
+        self.with_scoped(|scoped| crate::crypto::import_algorithm_arg(scoped, index))
+    }
+
+    fn crypto_key_data_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<dom_api::typed::TakenCryptoKeyData<v8::Local<'s, v8::Value>>> {
+        self.with_scoped(|scoped| crate::crypto::key_data_arg(scoped, index))
+    }
+
+    fn crypto_optional_length_arg(&mut self, index: usize) -> Option<Option<u32>> {
+        self.with_scoped(|scoped| crate::crypto::optional_length_arg(scoped, index))
+    }
+
     fn crypto_key_usages_arg(&mut self, index: usize) -> Option<webcrypto::KeyUsages> {
         self.with_scoped(|scoped| crate::crypto::key_usages_arg(scoped, index))
     }
