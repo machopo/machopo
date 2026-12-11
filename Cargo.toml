@@ -61,18 +61,24 @@ browser = { path = "crates/browser" }
 driver = { path = "crates/driver" }
 
 # Third-party crates. Pin major versions here only.
+#
+# Our forks are git dependencies on a commit of their `machopo` branch, so a
+# checkout builds without one beside it. A change to a fork is made in a
+# checkout of it that `python3 scripts/ci.py fork <name>` clones into
+# ../third_party and patches in (in the repo's parent's `.cargo/config.toml`),
+# and lands by moving the `rev` here to the fork's pushed commit.
 # Our rusty_v8 fork's `machopo` branch, next to the repo (see
 # ../third_party/rusty_v8/README.machopo.md). Pointer compression makes V8
 # check `Object::wrap` tags on unwrap. Linked from the fork's prebuilt
 # `_ptrcomp` library (`.cargo/config.toml`).
 v8 = { version = "=152.2.0", path = "../third_party/rusty_v8", features = ["v8_enable_pointer_compression"] }
-# wasm scripts, in `dom_wasm` only: our fork (`../third_party/wasmtime`, its
-# `machopo` branch), with elise as a collector (`gc-elise`: `dom_wasm`
+# wasm scripts, in `dom_wasm` only: our fork (github.com/wusyong/wasmtime, its
+# `machopo` branch, from upstream's tag v50.0.1), with elise as a collector (`gc-elise`: `dom_wasm`
 # chooses it, its stores borrowing the DOM's heap). Pinned: the Component Model's async ABI
 # is still moving, and each major version changes the API; a fork on
 # another version doesn't build.
-wasmtime = { version = "=50.0.1", path = "../third_party/wasmtime/crates/wasmtime", features = ["gc-elise"] }
-wasmtime-wasi = { version = "=50.0.1", path = "../third_party/wasmtime/crates/wasi" }
+wasmtime = { version = "=50.0.1", git = "https://github.com/wusyong/wasmtime", rev = "ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1", features = ["gc-elise"] }
+wasmtime-wasi = { version = "=50.0.1", git = "https://github.com/wusyong/wasmtime", rev = "ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1" }
 wgpu = "30"
 raw-window-handle = "0.6"
 winit = "0.30"
@@ -197,12 +203,12 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 jpeg-encoder = "0.7.1"
 # Raster: tiles and canvases. Our fork's `machopo` branch (upstream's main, whose
 # API is the next release's and whose skrifa is ours, plus our changes, each a
-# patch in `patches/vello/`), next to the repo; see
-# ../third_party/vello/README.machopo.md.
-vello_cpu = { path = "../third_party/vello/vello_cpu", default-features = false, features = ["std", "text", "png", "u8_pipeline"] }
+# patch in `patches/vello/`); see the fork's README.machopo.md
+# (github.com/wusyong/vello).
+vello_cpu = { git = "https://github.com/wusyong/vello", rev = "57d3408f0e0e6f71a5ee7d1b8bf5e11d037aa84b", default-features = false, features = ["std", "text", "png", "u8_pipeline"] }
 # vello_cpu's own, for Viz to plan its blur as raster's is planned.
-vello_common = { path = "../third_party/vello/vello_common", default-features = false, features = ["std"] }
-glifo = { path = "../third_party/vello/glifo", default-features = false, features = ["std"] }
+vello_common = { git = "https://github.com/wusyong/vello", rev = "57d3408f0e0e6f71a5ee7d1b8bf5e11d037aa84b", default-features = false, features = ["std"] }
+glifo = { git = "https://github.com/wusyong/vello", rev = "57d3408f0e0e6f71a5ee7d1b8bf5e11d037aa84b", default-features = false, features = ["std"] }
 # Font metrics and variable-font axis coordinates (`text` and Vello).
 skrifa = "0.49"
 # PNG's deflate, to read back what `png` wrote (raster's tests).
@@ -241,9 +247,9 @@ svgtypes = "0.16"
 # is built on it).
 kurbo = "0.13"
 # Block, flexbox and grid layout. Our fork's `machopo` branch (upstream plus
-# our changes, each a patch in `patches/taffy/`), next to the repo; see
-# ../third_party/taffy/README.machopo.md.
-taffy = { path = "../third_party/taffy", default-features = false, features = ["std", "block_layout", "float_layout", "flexbox", "grid", "content_size", "calc"] }
+# our changes, each a patch in `patches/taffy/`); see the fork's
+# README.machopo.md (github.com/wusyong/taffy).
+taffy = { git = "https://github.com/wusyong/taffy", rev = "6f90b06e5583f828b4145ecf9b07f7e2d9a648f7", default-features = false, features = ["std", "block_layout", "float_layout", "flexbox", "grid", "content_size", "calc"] }
 # OpenType table reading (`text`, `layout`, and splitting font collections).
 read-fonts = "0.46"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

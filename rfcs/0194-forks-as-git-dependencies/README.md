@@ -83,9 +83,9 @@ vello_cpu = { git = "https://github.com/wusyong/vello", rev = "57d3408f…", ...
 wasmtime = { version = "=50.0.1", git = "https://github.com/wusyong/wasmtime", rev = "465373ec…", features = ["gc-elise"] }
 ```
 
-- `third_party.toml` 拿掉這三個的 `repository` 和 `rev`。taffy、vello 留下 `upstream` 和 `upstream_rev`（`patches/` 的檢查要用）；`ci.py` 的 patch 檢查改從 `Cargo.toml` 讀 `rev`。
+- `third_party.toml` 拿掉這三個的 `repository` 和 `rev`。taffy、vello 留下 `upstream` 和 `upstream_rev`（`patches/` 的檢查要用）；`ci.py` 的 patch 檢查改從 `Cargo.toml` 讀 `rev`（同一個 fork 的幾個依賴 `git` 和 `rev` 要一樣，不一樣時報錯）。有 `ci.py fork` 的 checkout 就在那裡檢查；沒有的話把釘的和上游的兩個 commit shallow 地抓進 `target/forks/<名稱>.git` 這個 bare repo 檢查，CI 照樣守住 patch 和 `rev` 一致。
 - **wasmtime 的子模組**：Cargo 會遞迴抓 git 依賴的全部子模組（cargo book 的「Specifying Dependencies」，本機 1.99.1 的版本）。wasmtime 的三個子模組都是測試資料，其中 `wasi-testsuite` 在 GitHub 上是 244 MB（`gh api` 的 `size`，2026-12-11）。cargo book 的做法是在依賴的 `.gitmodules` 設 `submodule.<name>.update = none`：fork 多一個 commit 改 `.gitmodules`，fork 自己跑測試時用 `git submodule update --init --checkout`（`ci.py fork wasmtime` 幫忙跑）。
-- **抓多少**：Cargo 對完整的 commit hash 只抓那個 commit 的祖先，不抓其他 branch（憑記憶，沒讀 Cargo 的原始碼；第一階段實測）。每個 fork 在 GitHub 上的大小（含全部歷史）：wasmtime 162 MB、taffy 67 MB、vello 15 MB。Cargo 穩定版不做 shallow fetch，所以第一次 build 會抓到接近這個數字；之後在 `~/.cargo/git/db` 裡增量更新。
+- **抓多少**（2026-12-11 在 Linux 上量，Cargo 1.99.1）：Cargo 對完整的 commit hash 只抓 `refs/commit/<rev>`，也就是那個 commit 和它的祖先，不抓其他 branch；不 shallow。三個 fork 的 `cargo fetch` 共 19 秒，`~/.cargo/git/db` 裡 wasmtime 162 MB（17,305 個 commit）、vello 15 MB、taffy 14 MB（GitHub 上 67 MB，其他 branch 的不抓），checkout 另外 93 MB、10 MB、40 MB。之後在 `~/.cargo/git/db` 裡增量更新。
 
 ### rusty_v8：精簡 crate 的 branch
 
@@ -124,7 +124,7 @@ fork 本身（不含子模組）在 GitHub 上 4.8 MB，就算 Cargo 抓到整�
 
 - **`ci.py third-party`**：只同步 WPT、Speedometer 和 Blink 的 perf tests。`../third_party` 裡已經有的 fork checkout 不再同步（那是開發用的，由 `ci.py fork` 管）。
 - **`test.py mutate`**：看 rusty_v8 checkout 有沒有未提交的變更，只在它存在時看。
-- **`sanity.py docs`**：fork 的 `README.machopo.md` 只在 checkout 存在時讀。文件指向 fork 檔案的地方，改成寫 fork 的 GitHub 網址，或寫成「fork 的 `README.machopo.md`」不帶路徑（第一階段決定）。
+- **`sanity.py docs`**：fork 的 `README.machopo.md` 只在 checkout 存在時讀；文件提到的 fork checkout 裡的路徑，checkout 不在時不檢查、在的時候照樣檢查。文件只是指向 fork 的地方改寫 fork 的 GitHub 網址；講本機開發步驟的地方留 `../third_party` 底下的路徑（`ci.py fork` 放 checkout 的地方）。
 - **`bench.py --against`**：fork 的版本跟著各自的 `Cargo.lock` 走，`PIN_FILES` 只剩 `.cargo/config.toml`（prebuilt 的 tag），或整個拿掉（Cargo 依 tag 分開快取 prebuilt）。
 - **CI**：setup 的 `ci.py third-party` 不再拉 fork；Cargo 的快取包含 `~/.cargo/git`。
 - **文件**：`README.md`（怎麼 build、`../third_party` 的配置、改 fork 的流程）、`CLAUDE.md` 的「第三方的 fork」、third-party 的 skill、`docs/README.md` 的「其他會牽動文件的變更」、各 fork 的 `README.machopo.md`。
@@ -146,7 +146,7 @@ fork 本身（不含子模組）在 GitHub 上 4.8 MB，就算 Cargo 抓到整�
 
 ## 缺點
 
-- **第一次 build 要抓 fork 的完整歷史**（Cargo 穩定版不 shallow）：wasmtime 約 162 MB、taffy 67 MB，比現在 `ci.py third-party` 的 shallow clone 多。但 V8 不用抓了（現在 shallow 抓 `v8` 子模組），總量預期比現在少，第一階段實測確認。
+- **第一次 build 要抓 fork 從 pin 往回的完整歷史**（Cargo 穩定版不 shallow）：量到三個 fork 共約 190 MB（wasmtime 162 MB），比 `ci.py third-party` 的 shallow clone 多（那時 `../third_party` 裡三個 checkout 連工作目錄共約 180 MB）。V8 不用抓了之後（第二階段）總量才會比現在少。
 - **fork 多一條由 workflow 寫的 branch**，和一個要維護的檔案清單（精簡 crate 帶哪些 V8 檔案）。
 - **wasmtime 的 fork 改 `.gitmodules`**，和上游 rebase 時可能衝突（一行的設定）。
 - **改 fork 要多一步**（`ci.py fork <名稱>`），而且 `[patch]` 期間 `Cargo.lock` 會變、不能 commit。
@@ -195,6 +195,8 @@ fork 本身（不含子模組）在 GitHub 上 4.8 MB，就算 Cargo 抓到整�
 2. **rusty_v8 給 Cargo 的是同一個 fork 的 `machopo-crate` branch 上、由 fork 的 release workflow 產生的精簡 commit**（「rusty_v8 的精簡 crate 放哪裡」的 A）。不另開 repo（B，多一個 repo、跨 repo 的權限）；不發到 crates.io（C，約三天一次要人 publish）；不把整個 fork 當 git 依賴（D，要抓 V8 的完整歷史）。
 3. **wasmtime fork 的 `.gitmodules` 把三個測試子模組設成 `update = none`**（A）。不讓 Cargo 抓（B，多 244 MB）；不做精簡 branch（C，wasmtime 用到的 crate 太多，清單難維護）。
 4. **fork 釘的 commit 只寫在 `Cargo.toml` 和 `Cargo.lock`**；`third_party.toml` 只留 Cargo 不管的專案（WPT、Speedometer、Blink 的 perf tests）和 taffy、vello 的 `upstream`、`upstream_rev`（A）。不兩邊都寫（B，多一個要同步的地方）。
+5. **文件指向 fork 的寫法**（2026-12-11）：文件只是指向 fork 的地方寫 fork 的 GitHub 網址；講本機開發步驟的地方留 `../third_party` 底下的路徑（`ci.py fork` 放 checkout 的地方），`sanity.py docs` 只檢查存在的 checkout 裡的路徑。不全部改成網址：開發步驟的指令（`git -C ../third_party/...`）用網址寫不出來。
+6. **taffy 和 vello 的 `README.machopo.md` 等下一次 rebase 到上游時再改**（2026-12-11）：它們還寫著在 machopo 改 `third_party.toml` 的 `rev`。README 是 fork 上最後一個 commit，現在改要重寫 fork 的歷史（舊頂端打 tag、force push）、重新匯出 patch、改 `rev`；rebase 時本來就要做這些。
 
 ## 待決定
 
@@ -202,8 +204,6 @@ fork 本身（不含子模組）在 GitHub 上 4.8 MB，就算 Cargo 抓到整�
   - 在 fork 的 `Cargo.toml` 加 `links = "v8"`，`build.rs` 印出自己的目錄，`bindings` 從 `DEP_V8_*` 讀。最直接，但 fork 多一處改動，`links` 也會限制同一個 build 只能有一個 `v8`。
   - 從 `Cargo.lock` 讀 `v8` 的 git commit，到 `~/.cargo/git/checkouts` 找對應的目錄。fork 不用改，但依賴 Cargo 的目錄配置。
 - **rusty_v8 的 Rust 在 tag 之後改了、V8 沒改時**（第二階段開始前）：workflow 可以手動觸發，「沿用某個 prebuilt 的 tag」產生精簡 commit，前提是檢查 V8 的部分自那個 tag 沒變（現在 `ci.py` 的檢查搬到 workflow）。或者每次都發新的 prebuilt（多編一次 V8，約 40 分鐘的 CI）。
-- **Cargo 對 rev 抓多少**：第一階段實測。只抓祖先的話，wasmtime 和 taffy 的數字就是上面的大小；抓整個 repo 的話會更多，到時候再看要不要給它們也做精簡 branch。
-- **文件指向 fork 檔案的寫法**（第一階段開始前）：GitHub 網址，或不帶路徑的名稱。
 
 ## 之後的可能
 

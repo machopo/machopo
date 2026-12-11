@@ -57,7 +57,7 @@
 
 ## 第三方的 fork
 
-- **改 fork 要盡量小**，標上 `machopo:` 註解並更新 `README.machopo.md` 與 `third_party.toml`（先 push fork 再 push machopo）；`elise` 與 `sunaba` 走 crates.io release；`../third_party/wpt` 絕不修改。
+- **改 fork 要盡量小**，標上 `machopo:` 註解並更新 `README.machopo.md`；taffy、vello、wasmtime 是 Cargo 的 git 依賴，用 `python3 scripts/ci.py fork <名稱>` 拉到本機改，改完更新 `Cargo.toml` 的 `rev`，rusty_v8 更新 `third_party.toml`（先 push fork 再 push machopo）；`elise` 與 `sunaba` 走 crates.io release；`../third_party/wpt` 絕不修改。
 - 各 fork（`rusty_v8`、`taffy`、`vello`、`wasmtime`）、`elise`/`sunaba` 與 toolchain 升級的完整流程見 `.claude/skills/machopo-third-party/SKILL.md`。
 
 ## 平台

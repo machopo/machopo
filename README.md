@@ -12,17 +12,17 @@ and `rfcs/README.md` (the features since the MVP, each an RFC);
 
 ## Getting the dependencies
 
-machopo builds against projects checked out next to it, in
-`../third_party/`, each at the commit `third_party.toml` pins:
+`cargo build` fetches what machopo builds against: crates.io's crates,
+and our forks of taffy, vello and wasmtime, which `Cargo.toml` depends on
+by git, each at a commit of its `machopo` branch. The rest is checked out
+next to the repo, in `../third_party/`, each at the commit
+`third_party.toml` pins:
 
 ```text
 <some directory>/
   machopo/          this repository
   third_party/
     rusty_v8/       our fork of rusty_v8, its v8 submodule our fork of V8 (README.machopo.md)
-    taffy/          our fork of taffy (README.machopo.md)
-    vello/          our fork of vello (README.machopo.md)
-    wasmtime/       our fork of wasmtime, with elise as a collector (README.machopo.md)
     wpt/            web-platform-tests, upstream, never changed
     speedometer/    Speedometer 3.1, upstream
     blink_perf/     Chromium's third_party/blink/perf_tests, upstream (a download)
@@ -33,13 +33,29 @@ python3 scripts/ci.py third-party   # clone what's missing, move the rest to the
 ```
 
 It leaves a checkout with work of its own alone, and says so. Every
-`test.py` command runs it first. The forks are developed on their
-`machopo` branches; a change to one pins its new commit in
-`third_party.toml` in the same change, the fork pushed first. taffy's
-and vello's commits since their upstream (`upstream_rev`) are also
-patches in `patches/<name>/`, exported with `python3 scripts/ci.py
+`test.py` command runs it first.
+
+The forks are developed on their `machopo` branches
+([taffy](https://github.com/wusyong/taffy),
+[vello](https://github.com/wusyong/vello),
+[wasmtime](https://github.com/wusyong/wasmtime), each with a
+`README.machopo.md`). To change one, check it out and build machopo
+against the checkout:
+
+```sh
+python3 scripts/ci.py fork vello         # a whole clone in ../third_party/vello, patched in
+python3 scripts/ci.py fork               # which forks are patched in, and their checkouts against the pins
+python3 scripts/ci.py fork --off vello   # back to the commit Cargo.toml pins
+```
+
+The patch is in the `.cargo/config.toml` of the repo's parent, and
+changes `Cargo.lock` while it is there: don't commit that. A change lands
+by pushing the fork, then moving its `rev` in `Cargo.toml` (and
+`Cargo.lock`) to the pushed commit. taffy's and vello's commits since
+their upstream (`upstream_rev` in `third_party.toml`) are also patches in
+`patches/<name>/`, exported from the checkout with `python3 scripts/ci.py
 patches <name>`; `ci.py third-party` checks that they give the pinned
-commit.
+commit (fetching the two commits when there is no checkout).
 
 machopo's own projects aren't checked out here: machopo builds against
 their crates.io releases, which `Cargo.lock` pins. They are elise, the
@@ -99,8 +115,10 @@ python3 scripts/sanity.py -h               # checks of the repository's rules
 ```
 
 Each script's `-h` describes its commands (`ci.py`, `test.py`, `bench.py`,
-`sanity.py`). The full suites run in CI: WPT and the rest every day, the GC's
-`matrix` and `fuzz` every week.
+`sanity.py`). The suites too slow for every push run in the nightly CI, the
+GC's `matrix` and `fuzz` among them. WPT's own tests aren't in CI: the whole
+of WPT runs every day on the project's own machine, for coverage, and a
+change runs the directories it touches.
 
 `python3 scripts/features.py` lists the web platform features machopo lacks,
 by how much of the web uses them (`target/features/priority.md`).

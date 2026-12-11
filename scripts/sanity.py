@@ -751,6 +751,9 @@ THIRD_PARTY = ROOT.parent / "third_party"
 # Built there by `ci.py v8`: never in a fresh checkout, so
 # the docs may name it although it isn't there.
 V8_ARTIFACTS = THIRD_PARTY / "rusty_v8_artifacts"
+# Our forks Cargo fetches as git dependencies: `ci.py fork` checks one out
+# there only to work on it, so the docs may name paths in one that isn't.
+FORK_CHECKOUTS = ("taffy", "vello", "wasmtime")
 # Where test results may be counted (docs/README.md, "其他規則"; the
 # rules themselves show an example).
 COUNTS_ALLOWED = {"rfcs/pre-rfcs/PROGRESS.md", "tests/wpt/README.md", "docs/README.md"}
@@ -902,6 +905,10 @@ def path_exists(token: str, doc: Path) -> bool:
         # Built here by `v8`: never in a fresh checkout.
         if candidate.resolve() == V8_ARTIFACTS.resolve() or V8_ARTIFACTS.resolve() in candidate.resolve().parents:
             return True
+        for fork in FORK_CHECKOUTS:
+            checkout = (THIRD_PARTY / fork).resolve()
+            if not checkout.exists() and (candidate.resolve() == checkout or checkout in candidate.resolve().parents):
+                return True
         if "*" in token:
             if list(base.glob(token)):
                 return True

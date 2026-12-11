@@ -787,6 +787,7 @@ dependencies = [
 [[package]]
 name = "cranelift-assembler-x64"
 version = "0.137.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "cranelift-assembler-x64-meta",
 ]
@@ -794,6 +795,7 @@ dependencies = [
 [[package]]
 name = "cranelift-assembler-x64-meta"
 version = "0.137.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "cranelift-srcgen",
 ]
@@ -801,6 +803,7 @@ dependencies = [
 [[package]]
 name = "cranelift-bforest"
 version = "0.137.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "cranelift-entity",
  "wasmtime-internal-core",
@@ -809,6 +812,7 @@ dependencies = [
 [[package]]
 name = "cranelift-bitset"
 version = "0.137.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "serde",
  "serde_derive",
@@ -818,6 +822,7 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen"
 version = "0.137.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "bumpalo",
  "cranelift-assembler-x64",
@@ -847,6 +852,7 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen-meta"
 version = "0.137.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "cranelift-assembler-x64-meta",
  "cranelift-codegen-shared",
@@ -858,10 +864,12 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen-shared"
 version = "0.137.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 
 [[package]]
 name = "cranelift-control"
 version = "0.137.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "arbitrary",
 ]
@@ -869,6 +877,7 @@ dependencies = [
 [[package]]
 name = "cranelift-entity"
 version = "0.137.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "cranelift-bitset",
  "serde",
@@ -879,6 +888,7 @@ dependencies = [
 [[package]]
 name = "cranelift-frontend"
 version = "0.137.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.1",
@@ -890,10 +900,12 @@ dependencies = [
 [[package]]
 name = "cranelift-isle"
 version = "0.137.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 
 [[package]]
 name = "cranelift-native"
 version = "0.137.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "cranelift-codegen",
  "libc",
@@ -904,6 +916,7 @@ dependencies = [
 [[package]]
 name = "cranelift-srcgen"
 version = "0.137.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 
 [[package]]
 name = "crc32fast"
@@ -1834,6 +1847,7 @@ dependencies = [
 [[package]]
 name = "glifo"
 version = "0.4.0"
+source = "git+https://github.com/wusyong/vello?rev=57d3408f0e0e6f71a5ee7d1b8bf5e11d037aa84b#57d3408f0e0e6f71a5ee7d1b8bf5e11d037aa84b"
 dependencies = [
  "bytemuck",
  "foldhash",
@@ -3757,6 +3771,7 @@ checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 [[package]]
 name = "pulley-interpreter"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "cranelift-bitset",
  "log",
@@ -3767,6 +3782,7 @@ dependencies = [
 [[package]]
 name = "pulley-macros"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5042,6 +5058,7 @@ dependencies = [
 [[package]]
 name = "taffy"
 version = "0.16.1"
+source = "git+https://github.com/wusyong/taffy?rev=6f90b06e5583f828b4145ecf9b07f7e2d9a648f7#6f90b06e5583f828b4145ecf9b07f7e2d9a648f7"
 dependencies = [
  "serde",
  "slotmap",
@@ -5657,6 +5674,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 [[package]]
 name = "vello_common"
 version = "0.3.0"
+source = "git+https://github.com/wusyong/vello?rev=57d3408f0e0e6f71a5ee7d1b8bf5e11d037aa84b#57d3408f0e0e6f71a5ee7d1b8bf5e11d037aa84b"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -5672,6 +5690,7 @@ dependencies = [
 [[package]]
 name = "vello_cpu"
 version = "0.3.0"
+source = "git+https://github.com/wusyong/vello?rev=57d3408f0e0e6f71a5ee7d1b8bf5e11d037aa84b#57d3408f0e0e6f71a5ee7d1b8bf5e11d037aa84b"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -5953,6 +5972,7 @@ dependencies = [
 [[package]]
 name = "wasmtime"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "addr2line",
  "async-trait",
@@ -6005,6 +6025,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-environ"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "anyhow",
  "cpp_demangle",
@@ -6033,6 +6054,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-cache"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "base64 0.22.1",
  "directories-next",
@@ -6051,6 +6073,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-component-macro"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "anyhow",
  "proc-macro2",
@@ -6064,10 +6087,12 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-component-util"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 
 [[package]]
 name = "wasmtime-internal-core"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "anyhow",
  "hashbrown 0.17.1",
@@ -6078,6 +6103,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-cranelift"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "cranelift-codegen",
  "cranelift-control",
@@ -6102,6 +6128,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-fiber"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "cc",
  "libc",
@@ -6114,6 +6141,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-jit-debug"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "cc",
  "object",
@@ -6124,6 +6152,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-jit-icache-coherence"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "libc",
  "wasmtime-internal-core",
@@ -6133,6 +6162,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-unwinder"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "cranelift-codegen",
  "log",
@@ -6143,6 +6173,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-versioned-export-macros"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6152,6 +6183,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-wit-bindgen"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -6164,6 +6196,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-wasi"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -6185,6 +6218,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-wasi-io"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6588,6 +6622,7 @@ dependencies = [
 [[package]]
 name = "wiggle"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "bitflags 2.13.2",
  "thiserror 2.0.21",
@@ -6600,6 +6635,7 @@ dependencies = [
 [[package]]
 name = "wiggle-generate"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -6612,6 +6648,7 @@ dependencies = [
 [[package]]
 name = "wiggle-macro"
 version = "50.0.1"
+source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1#ab0188674c8c1cbae9e7c9c6aff00f2e5f4b96a1"
 dependencies = [
  "proc-macro2",
  "quote",

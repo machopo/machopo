@@ -1,5 +1,7 @@
 """Tests of `sanity.py numerics`: which allows and expects of the integer
 overflow lints it takes, and where, in small workspaces made for each test.
+And of `sanity.py docs`' paths in our forks' checkouts, which `ci.py fork`
+makes only to work on one.
 
     python3 scripts/sanity_numerics_test.py [-k NAME]
 """
@@ -12,6 +14,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _spec = importlib.util.spec_from_file_location("machopo_sanity_py", Path(__file__).resolve().parent / "sanity.py")
 sanity = importlib.util.module_from_spec(_spec)
@@ -147,6 +150,28 @@ class Numerics(unittest.TestCase):
             """,
         )
         self.assertEqual(self.problems(), [])
+
+
+
+class ForkPaths(unittest.TestCase):
+    def test_a_path_in_a_fork_not_checked_out_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch) / "machopo"
+            (root / "docs").mkdir(parents=True)
+            doc = root / "docs" / "README.md"
+            third_party = Path(scratch) / "third_party"
+            (third_party / "wpt").mkdir(parents=True)
+            with mock.patch.object(sanity, "ROOT", root), mock.patch.object(sanity, "THIRD_PARTY", third_party):
+                self.assertTrue(sanity.path_exists("../third_party/taffy/README.machopo.md", doc))
+                self.assertTrue(sanity.path_exists("../third_party/vello", doc))
+                # Not a fork Cargo fetches: it has to be there.
+                self.assertFalse(sanity.path_exists("../third_party/rusty_v8/README.machopo.md", doc))
+                self.assertFalse(sanity.path_exists("../third_party/wpt/missing.html", doc))
+                # Checked out: what it names has to be in it.
+                (third_party / "taffy").mkdir()
+                (third_party / "taffy" / "README.machopo.md").write_text("", encoding="utf-8")
+                self.assertTrue(sanity.path_exists("../third_party/taffy/README.machopo.md", doc))
+                self.assertFalse(sanity.path_exists("../third_party/taffy/missing.md", doc))
 
 
 if __name__ == "__main__":

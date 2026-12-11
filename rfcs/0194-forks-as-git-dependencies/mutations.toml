@@ -1,0 +1,128 @@
+# Stage 1: `ci.py fork`, the forks' pins from Cargo.toml, their patches
+# checked with no checkout, and `sanity.py docs`' paths in forks.
+test = ["python3", "scripts/ci_patches_test.py"]
+timeout = 120
+
+[[mutant]]
+name = "a fork's crates pinned apart"
+file = "scripts/ci.py"
+from = '''        if len(pinned) != 1 or None in next(iter(pinned)):'''
+to = '''        if False:'''
+
+[[mutant]]
+name = "third-party syncs the forks too"
+file = "scripts/ci.py"
+from = '''    pins = {name: pin for name, pin in pins.items() if name not in FORKS}'''
+to = '''    pins = pins'''
+
+[[mutant]]
+name = "third-party leaves the forks' patches"
+file = "scripts/ci.py"
+from = '''        problems += fork_patch_problems(name, pin)'''
+to = '''        pass'''
+
+[[mutant]]
+name = "third-party doesn't say what is patched in"
+file = "scripts/ci.py"
+from = '''    if patched:'''
+to = '''    if False:'''
+
+[[mutant]]
+name = "a fork with no patches fetched"
+file = "scripts/ci.py"
+from = '''    if not pin.upstream_rev and not patch_files(directory):'''
+to = '''    if False:'''
+
+[[mutant]]
+name = "the checkout not used for the patches"
+file = "scripts/ci.py"
+from = '''        if (path / ".git").exists():
+            if not has_commit(path, pin.ref):'''
+to = '''        if False:
+            if not has_commit(path, pin.ref):'''
+
+[[mutant]]
+name = "the cache fetched whole"
+file = "scripts/ci.py"
+from = '''                git(path, "fetch", "--quiet", "--depth", "1", "origin", *wanted)'''
+to = '''                git(path, "fetch", "--quiet", "origin", *wanted)'''
+
+[[mutant]]
+name = "the patch's paths absolute"
+file = "scripts/ci.py"
+from = '''        path = Path(os.path.relpath(THIRD_PARTY / name / directory, PARENT_CONFIG.parent.parent)).as_posix()'''
+to = '''        path = (THIRD_PARTY / name / directory).as_posix()'''
+
+[[mutant]]
+name = "--off leaves the blank line"
+file = "scripts/ci.py"
+from = '''                out.pop()'''
+to = '''                pass'''
+
+[[mutant]]
+name = "--off leaves the block"
+file = "scripts/ci.py"
+from = '''        elif not inside:'''
+to = '''        else:'''
+
+[[mutant]]
+name = "a second table of the fork written"
+file = "scripts/ci.py"
+from = '''        tomllib.loads(text)'''
+to = '''        pass'''
+
+[[mutant]]
+name = "an empty configuration left"
+file = "scripts/ci.py"
+from = '''        PARENT_CONFIG.unlink()'''
+to = '''        pass'''
+
+[[mutant]]
+name = "patched forks not read"
+file = "scripts/ci.py"
+from = '''    return [name for name in FORKS if PATCH_BEGIN.format(name=name) in text.splitlines()]'''
+to = '''    return []'''
+
+[[mutant]]
+name = "a branch past the pin checked out as it is"
+file = "scripts/ci.py"
+from = '''            git(path, "checkout", "--quiet", "--detach", pin.ref)'''
+to = '''            pass'''
+
+[[mutant]]
+name = "a shallow checkout left shallow"
+file = "scripts/ci.py"
+from = '''        git(path, "fetch", "--quiet", "--unshallow", "origin")'''
+to = '''        pass'''
+
+[[mutant]]
+name = "the tests' submodules left out"
+file = "scripts/ci.py"
+from = '''        if not directory.is_dir() or not any(directory.iterdir()):'''
+to = '''        if False:'''
+
+[[mutant]]
+name = "a checkout behind the pin not told"
+file = "scripts/ci.py"
+from = '''    if subprocess.run(["git", "merge-base", "--is-ancestor", head, rev], cwd=path, capture_output=True).returncode == 0:'''
+to = '''    if False:'''
+
+[[mutant]]
+name = "the list says every fork is patched in"
+file = "scripts/ci.py"
+from = '''            print(f"{name}: {'patched in' if name in patched else 'from Cargo.toml'}; {path} {where}")'''
+to = '''            print(f"{name}: patched in; {path} {where}")'''
+
+[[mutant]]
+name = "docs: paths in forks not checked out refused"
+file = "scripts/sanity.py"
+from = '''        for fork in FORK_CHECKOUTS:'''
+to = '''        for fork in ():'''
+test = ["python3", "scripts/sanity_numerics_test.py"]
+
+[[mutant]]
+name = "docs: paths in a fork checked out not checked"
+file = "scripts/sanity.py"
+from = '''            if not checkout.exists() and (candidate.resolve() == checkout or checkout in candidate.resolve().parents):'''
+to = '''            if candidate.resolve() == checkout or checkout in candidate.resolve().parents:'''
+test = ["python3", "scripts/sanity_numerics_test.py"]

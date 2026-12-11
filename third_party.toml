@@ -1,38 +1,32 @@
-# The commits of the projects machopo builds and tests against, checked out next
-# to the repo in `../third_party/<name>`: our forks (Cargo.toml depends on
-# them by path), and upstream WPT, Speedometer and Blink's perf tests (read in
-# place, never changed). machopo's own projects, elise and sunaba, aren't
-# here: they are crates.io releases, which Cargo.lock pins.
-# `python scripts/ci.py third-party` clones them there at these commits, or
-# checks that the existing checkouts match; a project with `archive` is the
-# folder of that path in the repository at `rev`, downloaded rather than
-# cloned. A fork with `upstream_rev` is that upstream commit and the patches
-# in `patches/<name>/`, which `ci.py third-party` checks give `rev`'s tree
-# and `python scripts/ci.py patches <name>` exports from the checkout.
+# The commits of the projects machopo tests against that Cargo doesn't fetch,
+# checked out next to the repo in `../third_party/<name>`: upstream WPT,
+# Speedometer and Blink's perf tests (read in place, never changed), and
+# rusty_v8 (Cargo.toml depends on it by path). `python scripts/ci.py
+# third-party` clones them there at these commits, or checks that the
+# existing checkouts match; a project with `archive` is the folder of that
+# path in the repository at `rev`, downloaded rather than cloned.
+#
+# Our other forks (taffy, vello, wasmtime) are git dependencies, pinned by
+# their `rev` in Cargo.toml (`python scripts/ci.py fork <name>` checks one
+# out to work on). A fork here with `upstream_rev` is that upstream commit and
+# the patches in `patches/<name>/`, which `ci.py third-party` checks give the
+# pinned commit's tree and `python scripts/ci.py patches <name>` exports from
+# the checkout. machopo's own projects, elise and sunaba, aren't here: they
+# are crates.io releases, which Cargo.lock pins.
 #
 # rusty_v8's repository and release tag are `RUSTY_V8_MIRROR` and
 # `RUSTY_V8_MIRROR_TAG` in `.cargo/config.toml`: machopo links that release's
 # prebuilt V8.
 
-[wasmtime]
-# wasm scripts' engine, with elise as a collector (`gc-elise`). The `machopo`
-# branch, from upstream's tag v50.0.1.
-repository = "https://github.com/wusyong/wasmtime"
-rev = "465373ec5b24249a266f80b399bb14897bac7635"
-
 [taffy]
-repository = "https://github.com/wusyong/taffy"
 # The `machopo` branch: upstream's main (2026-12-08) at `upstream_rev` and the
 # commits in `patches/taffy/`.
-rev = "6f90b06e5583f828b4145ecf9b07f7e2d9a648f7"
 upstream = "https://github.com/DioxusLabs/taffy"
 upstream_rev = "6d53ad8f1512974d8bdeb9d1a298702388106173"
 
 [vello]
-repository = "https://github.com/wusyong/vello"
 # The `machopo` branch: upstream's main (2026-11-10) at `upstream_rev` and the
 # commits in `patches/vello/`.
-rev = "57d3408f0e0e6f71a5ee7d1b8bf5e11d037aa84b"
 upstream = "https://github.com/linebender/vello"
 upstream_rev = "112736df245f36181b73b0f34cf29de8159fb1a2"
 

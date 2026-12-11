@@ -1,7 +1,8 @@
-"""Tests of `ci.py`'s fork patches: `patches` exports a fork's commits since
-its upstream (`upstream_rev`), and `third-party` checks that those patches
-on that commit give the pinned commit's files, in small repositories made
-for each test (an upstream, a fork of it, and a checkout of the fork).
+"""Tests of `ci.py`'s forks: `patches` exports a fork's commits since its
+upstream (`upstream_rev`), `third-party` checks that those patches on that
+commit give the pinned commit's files, and `fork` checks a fork out to work
+on and patches it in, in small repositories made for each test (an
+upstream, a fork of it, and a checkout of the fork).
 
     python3 scripts/ci_patches_test.py [-k NAME]
 """
@@ -175,8 +176,8 @@ class Patches(unittest.TestCase):
 
 
 class Commands(unittest.TestCase):
-    """`ci.py patches` and `ci.py third-party` on a fork in `third_party/`,
-    as `third_party.toml` would pin it."""
+    """`ci.py patches` and `ci.py third-party` on a fork checked out in
+    `third_party/`, as Cargo.toml would pin it."""
 
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -190,13 +191,20 @@ class Commands(unittest.TestCase):
         self.base = commit(self.fork, {"src/lib.rs": b"fn a() {}\n"}, "Upstream's")
         self.head = commit(self.fork, {"src/lib.rs": b"fn a() { /* machopo: */ }\n"}, "Change a")
         self.patches = root / "patches"
-        for name, value in {"THIRD_PARTY": self.third_party, "PATCHES": self.patches}.items():
+        values = {
+            "THIRD_PARTY": self.third_party,
+            "PATCHES": self.patches,
+            "FORK_CACHE": root / "cache",
+            "PARENT_CONFIG": root / ".cargo" / "config.toml",
+            "third_party_pins": lambda: {},
+        }
+        for name, value in values.items():
             patcher = mock.patch.object(ci, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
 
     def pins(self, rev: str) -> mock._patch:
-        return mock.patch.object(ci, "third_party_pins", return_value={"fork": pin(rev, self.base)})
+        return mock.patch.object(ci, "fork_pins", return_value={"fork": pin(rev, self.base)})
 
     def run_command(self, command, **args) -> tuple[int, str]:
         out = io.StringIO()
@@ -228,6 +236,200 @@ class Commands(unittest.TestCase):
             code, out = self.run_command(ci.cmd_third_party)
         self.assertEqual(code, 1)
         self.assertIn("ci.py patches fork", out)
+
+
+class Forks(unittest.TestCase):
+    """`ci.py fork` and the checks of a fork's patches with no checkout of
+    it: a fork with a `machopo` branch stands for the one on GitHub."""
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.remote = self.root / "remote"
+        self.remote.mkdir()
+        git(self.remote, "init", "-q", "-b", "main")
+        git(self.remote, "config", "core.autocrlf", "false")
+        self.base = commit(self.remote, {"src/lib.rs": b"fn a() {}\n", "sub/lib.rs": b"\n"}, "Upstream's")
+        git(self.remote, "switch", "-q", "-c", "machopo")
+        self.head = commit(self.remote, {"src/lib.rs": b"fn a() { /* machopo: */ }\n"}, "Change a")
+        self.url = self.remote.as_uri()
+        self.third_party = self.root / "third_party"
+        self.config = self.root / ".cargo" / "config.toml"
+        self.patches = self.root / "patches"
+        values = {
+            "THIRD_PARTY": self.third_party,
+            "PATCHES": self.patches,
+            "FORK_CACHE": self.root / "machopo" / "target" / "forks",
+            "PARENT_CONFIG": self.config,
+            "FORKS": {"fork": ci.Fork("fork", {"fork": ".", "fork-sub": "sub"})},
+            "third_party_pins": lambda: {},
+        }
+        for name, value in values.items():
+            patcher = mock.patch.object(ci, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def pins(self, rev: str, upstream_rev: str | None = None) -> mock._patch:
+        return mock.patch.object(ci, "fork_pins", return_value={"fork": ci.Pin(self.url, rev, upstream_rev=upstream_rev)})
+
+    def fork(self, rev: str, off: bool = False, name: str | None = "fork") -> tuple[int, str]:
+        out = io.StringIO()
+        with self.pins(rev), contextlib.redirect_stdout(out):
+            code = ci.cmd_fork(argparse.Namespace(name=name, off=off))
+        return code, out.getvalue()
+
+    def test_pins_are_cargo_tomls(self) -> None:
+        manifest = self.root / "Cargo.toml"
+        rev = f'git = "{self.url}", rev = "{self.head}"'
+        manifest.write_text(
+            f"[workspace.dependencies]\nfork = {{ {rev}, features = [] }}\nfork-sub = {{ {rev} }}\n", encoding="utf-8"
+        )
+        pins = ci.fork_pins(manifest)
+        self.assertEqual((pins["fork"].repository, pins["fork"].ref), (self.url, self.head))
+        manifest.write_text(
+            f'[workspace.dependencies]\nfork = {{ {rev} }}\nfork-sub = {{ git = "{self.url}", rev = "{self.base}" }}\n',
+            encoding="utf-8",
+        )
+        with self.assertRaises(SystemExit) as raised:
+            ci.fork_pins(manifest)
+        self.assertIn("one `git` and one `rev`", str(raised.exception))
+
+    def test_patches_are_checked_with_no_checkout(self) -> None:
+        ci.export_patches(self.remote, self.base, self.head, self.patches / "fork")
+        problems = ci.fork_patch_problems("fork", ci.Pin(self.url, self.head, upstream_rev=self.base))
+        self.assertEqual(problems, [])
+        cache = ci.FORK_CACHE / "fork.git"
+        self.assertEqual(git(cache, "rev-parse", "--is-bare-repository"), "true")
+        # The two commits alone, not the history between or before.
+        self.assertEqual(git(cache, "rev-parse", "--is-shallow-repository"), "true")
+        self.assertFalse((self.third_party / "fork").exists())
+        newer = commit(self.remote, {"src/lib.rs": b"fn a() { /* newer */ }\n"}, "Change a again")
+        problems = ci.fork_patch_problems("fork", ci.Pin(self.url, newer, upstream_rev=self.base))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("ci.py patches fork", problems[0])
+
+    def test_a_fork_with_no_patches_isnt_fetched(self) -> None:
+        self.assertEqual(ci.fork_patch_problems("fork", ci.Pin(self.url, self.head)), [])
+        self.assertFalse(ci.FORK_CACHE.exists())
+
+    def test_fork_checks_out_and_patches_in(self) -> None:
+        self.config.parent.mkdir()
+        elise = '[patch.crates-io]\nelise = { path = "third_party/elise/crates/elise" }\n'
+        self.config.write_text(elise, encoding="utf-8")
+        code, out = self.fork(self.head)
+        self.assertEqual(code, 0, out)
+        checkout = self.third_party / "fork"
+        self.assertEqual(git(checkout, "rev-parse", "HEAD"), self.head)
+        self.assertEqual(git(checkout, "branch", "--show-current"), "machopo")
+        self.assertEqual(git(checkout, "rev-parse", "--is-shallow-repository"), "false")
+        import tomllib
+
+        config = tomllib.loads(self.config.read_text(encoding="utf-8"))
+        self.assertEqual(
+            config["patch"][self.url],
+            {"fork": {"path": "third_party/fork"}, "fork-sub": {"path": "third_party/fork/sub"}},
+        )
+        self.assertIn("elise", config["patch"]["crates-io"])
+        self.assertEqual(ci.patched_forks(), ["fork"])
+        # Again: one patch, the checkout as it is.
+        self.assertEqual(self.fork(self.head)[0], 0)
+        self.assertEqual(self.config.read_text(encoding="utf-8").count("[patch."), 2)
+        code, out = self.fork(self.head, off=True)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), elise)
+        self.assertEqual(ci.patched_forks(), [])
+        self.assertTrue(checkout.exists())
+
+    def test_off_takes_out_a_config_it_alone_made(self) -> None:
+        self.assertEqual(self.fork(self.head)[0], 0)
+        self.assertEqual(self.fork(self.head, off=True)[0], 0)
+        self.assertFalse(self.config.exists())
+        self.assertIn("not patched in", self.fork(self.head, off=True)[1])
+
+    def test_a_branch_past_the_pin_is_checked_out_at_the_pin(self) -> None:
+        older = self.head
+        commit(self.remote, {"src/lib.rs": b"fn a() { /* not pinned yet */ }\n"}, "Change a again")
+        code, out = self.fork(older)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(git(self.third_party / "fork", "rev-parse", "HEAD"), older)
+        self.assertIn("past", out)
+
+    def test_an_existing_shallow_checkout_is_fetched_whole_and_left_where_it_is(self) -> None:
+        self.third_party.mkdir()
+        git(self.third_party, "clone", "-q", "--depth", "1", "--branch", "machopo", self.url, "fork")
+        checkout = self.third_party / "fork"
+        mine = commit(checkout, {"src/lib.rs": b"work of my own\n"}, "Mine")
+        code, out = self.fork(self.head)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(git(checkout, "rev-parse", "--is-shallow-repository"), "false")
+        self.assertEqual(git(checkout, "rev-parse", "HEAD"), mine)
+        self.assertIn("1 commit past", out)
+
+    def test_a_patch_of_the_fork_written_by_hand_is_left(self) -> None:
+        self.config.parent.mkdir()
+        by_hand = f'[patch."{self.url}"]\nfork = {{ path = "elsewhere" }}\n'
+        self.config.write_text(by_hand, encoding="utf-8")
+        code, out = self.fork(self.head)
+        self.assertEqual(code, 1)
+        self.assertIn("wouldn't be TOML", out)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), by_hand)
+
+    def test_the_list_and_third_party_name_what_is_patched_in(self) -> None:
+        self.assertIn("fork: from Cargo.toml", self.fork(self.head, name=None)[1])
+        self.assertEqual(self.fork(self.head)[0], 0)
+        self.assertIn("fork: patched in", self.fork(self.head, name=None)[1])
+        out = io.StringIO()
+        with self.pins(self.head), contextlib.redirect_stdout(out):
+            self.assertEqual(ci.cmd_third_party(argparse.Namespace()), 0)
+        self.assertIn("checkouts in", out.getvalue())
+
+    def test_a_checkout_behind_the_pin_is_told(self) -> None:
+        self.third_party.mkdir()
+        git(self.third_party, "clone", "-q", "--branch", "machopo", self.url, "fork")
+        git(self.third_party / "fork", "checkout", "-q", "--detach", self.base)
+        code, out = self.fork(self.head)
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 commit behind", out)
+
+    def test_the_submodules_the_tests_need_are_checked_out(self) -> None:
+        data = self.root / "data"
+        data.mkdir()
+        git(data, "init", "-q", "-b", "main")
+        commit(data, {"case.wast": b"(module)\n"}, "A case")
+        # A local submodule's clone is refused unless allowed (git 2.38).
+        allow = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.file.allow", "GIT_CONFIG_VALUE_0": "always"}
+        with mock.patch.dict(ci.os.environ, allow):
+            git(self.remote, "submodule", "add", "-q", data.as_uri(), "tests/data")
+            git(self.remote, "config", "-f", ".gitmodules", "submodule.tests/data.update", "none")
+            head = commit(self.remote, {}, "Add the test data, as update = none")
+            out = io.StringIO()
+            pins = {"fork": ci.Pin(self.url, head, ["tests/data"])}
+            with mock.patch.object(ci, "fork_pins", return_value=pins), contextlib.redirect_stdout(out):
+                code = ci.cmd_fork(argparse.Namespace(name="fork", off=False))
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertTrue((self.third_party / "fork" / "tests" / "data" / "case.wast").exists())
+
+    def test_an_unknown_fork_is_told(self) -> None:
+        code, out = self.fork(self.head, name="other")
+        self.assertEqual(code, 1)
+        self.assertIn("not a fork", out)
+
+
+class Pins(unittest.TestCase):
+    """The repo's own pins: Cargo.toml's for the forks it fetches,
+    third_party.toml's for the rest."""
+
+    def test_the_forks_are_cargos(self) -> None:
+        pins = ci.fork_pins()
+        self.assertEqual(sorted(pins), sorted(ci.FORKS))
+        for name, fork_pin in pins.items():
+            self.assertEqual(fork_pin.repository, f"https://github.com/wusyong/{name}")
+            self.assertRegex(fork_pin.ref, r"^[0-9a-f]{40}$")
+        self.assertTrue(pins["taffy"].upstream_rev)
+        self.assertEqual(pins["wasmtime"].submodules, ["tests/spec_testsuite", "tests/component-model"])
+        self.assertFalse(set(ci.FORKS) & set(ci.third_party_pins()))
+        self.assertIn("wpt", ci.third_party_pins())
 
 
 def make_tar_gz(files: dict[str, bytes]) -> bytes:

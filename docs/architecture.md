@@ -202,7 +202,7 @@ canvas 的快照是沒有 mipmap 的雙線性，`<img>` 和背景有 mipmap；2D
 | `cssparser` | CSS tokenize / parse | 採用 | 只是 CSS Syntax 規範的實作，不帶架構 |
 | `selectors` | Selector 解析與比對基準 | 採用 | CSS selector 解析與 `AncestorHashes` 實作，並作執行期純 safe Rust bytecode matcher 的 debug 逐筆交叉驗證基準與 fallback |
 | `svgtypes` | SVG 自己的 attribute 語法（`d` 的 path data、`transform` attribute 的 list） | 採用 | 只是語法；CSS 的值照樣由 `style` 解析，cascade 才一致。usvg、resvg 不用：它們把整份 SVG 一次轉成自己的樹再畫，和 DOM、layout 的增量更新對不上 |
-| `taffy` | Block / flex / grid layout | 採用（我們的 fork） | 只有 layout 演算法；輸出轉成自己的 fragment tree。原本用 crates.io 的版本；2026-11-10 起用我們的 fork（`../third_party/taffy` 的 `machopo` 分支），跟著上游的 main：上游修好的不用等發佈，machopo 要的修改先在 fork 裡做、送上游 |
+| `taffy` | Block / flex / grid layout | 採用（我們的 fork） | 只有 layout 演算法；輸出轉成自己的 fragment tree。原本用 crates.io 的版本；2026-11-10 起用我們的 fork（https://github.com/wusyong/taffy 的 `machopo` 分支，Cargo 的 git 依賴），跟著上游的 main：上游修好的不用等發佈，machopo 要的修改先在 fork 裡做、送上游 |
 | `fontique` | 跨平台系統字型探索與 fallback 查詢（`text`） | 採用 | 直接使用未修改的 crates.io 版本（無 `head`／`units_per_em == 0` 的過濾在 `text` 端完成，不需 fork）；與 `vello_cpu` 共用同一份 `skrifa` / `read-fonts` 版本樹 |
 | `harfrust` | OpenType shaping（`text`） | 採用 | 純 Rust 的 HarfBuzz 移植，直接用 crates.io 版本，與 Blink 使用 HarfBuzz 的 shaping 語意一致 |
 | `unicode-bidi` + `icu_properties` / `icu_segmenter` / `icu_normalizer` | UAX #9 Bidi、UAX #24 Script、UAX #14 斷行、UAX #29 grapheme / word 邊界（`text`） | 採用 | 皆為純資料與 Unicode 演算法零件；`unicode-bidi` 關閉 `hardcoded-data`，透過 `icu_properties` 實作 `BidiDataSource` 避免重複資料表；CSS 行內排版與快取由我們自己的 `text` 與 `layout::inline` 實作，不再依賴第三方排版引擎 fork |
@@ -213,7 +213,7 @@ canvas 的快照是沒有 mipmap 的雙線性，`<img>` 和背景有 mipmap；2D
 | `tiny-skia` | CPU raster | 不用 | 只有 CPU，沒有接著走 GPU 的路；不維護第二個 backend |
 | `winit` + `wgpu` | 視窗與 present | 採用 | Viz 最後一步的輸出 |
 | `v8` | JS 引擎 | 採用 | 和 Chromium 用同一個引擎；Deno 維護。原本用它的 prebuilt static library；2026-10-02 起用我們的 fork（`../third_party/rusty_v8`）編的、開 pointer compression 的 V8，平常連結 fork 的 CI 編好的版本（根目錄 README）。V8 本身也是我們的 fork（rusty_v8 的 `v8` submodule 指過去）：elise 的 heap 在 V8 的 major GC 裡標記要改 V8 的 marking（V8 給 embedder 的只剩 `CppHeap`） |
-| `wasmtime` | wasm 的 script（`dom_wasm`） | 採用（我們的 fork） | Component Model 和 WASI 0.3 最完整的 runtime，Bytecode Alliance 維護。2026-11-08 起用我們的 fork（`../third_party/wasmtime` 的 `machopo` 分支，基底是上游的 v50.0.1），多一個用 elise 的 collector（`gc-elise`），Store 可以借 DOM 的 heap（`EliseHeapProvider`、`StoreSet`）：`dom_wasm` 選它，wasm 的 GC 物件和 DOM 在同一個 heap。fork 自己的測試在本機跑（它的 `README.machopo.md`），machopo 的 build 會先發現 elise 和它對不上 |
+| `wasmtime` | wasm 的 script（`dom_wasm`） | 採用（我們的 fork） | Component Model 和 WASI 0.3 最完整的 runtime，Bytecode Alliance 維護。2026-11-08 起用我們的 fork（https://github.com/wusyong/wasmtime 的 `machopo` 分支，基底是上游的 v50.0.1，Cargo 的 git 依賴），多一個用 elise 的 collector（`gc-elise`），Store 可以借 DOM 的 heap（`EliseHeapProvider`、`StoreSet`）：`dom_wasm` 選它，wasm 的 GC 物件和 DOM 在同一個 heap。fork 自己的測試在本機跑（它的 `README.machopo.md`），machopo 的 build 會先發現 elise 和它對不上 |
 | `reqwest` | 網路載入 | 採用 | 之後要拆成 Network Service 時不必改動 |
 | `serde` | Message 的型別 | 採用 | 我們版本的 `.mojom`：`protocol` 的 message 都能序列化，過 process 的邊界時照原樣送（`ipc` 的 `codec`） |
 | `webdriver`（Mozilla） | machopodriver 的 WebDriver 指令 | 採用，不用它的 server | geckodriver 和 Servo 用的：指令的解析、型別、capabilities 的比對和規範的錯誤碼。它的 server（warp）回答不了規範以外的錯誤碼（chromedriver 的 `tab crashed`、`disconnected`），所以 HTTP 那一層自己做：wptrunner 只在這兩個錯誤碼時把測試記成 CRASH。MPL-2.0 |
