@@ -2022,6 +2022,19 @@ pub(crate) fn readable_byte_stream_tee<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     stream: v8::Local<'_, v8::Object>,
 ) -> Option<v8::Local<'s, v8::Array>> {
+    let (branch_1, branch_2) = readable_byte_stream_tee_branches(scope, stream)?;
+    let ctx = relevant_context(scope, stream);
+    let cs = &mut v8::ContextScope::new(scope, ctx);
+    let out = v8::Array::new(cs, 2);
+    set_array_index(cs, out, 0, branch_1.into());
+    set_array_index(cs, out, 1, branch_2.into());
+    Some(out)
+}
+
+pub(super) fn readable_byte_stream_tee_branches<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> Option<(v8::Local<'s, v8::Object>, v8::Local<'s, v8::Object>)> {
     let reader = acquire_default_reader(scope, stream)?;
     let state = new_record(scope, BTEE_FIELDS)?;
     let (cancel_resolver, cancel_promise) = new_promise_pair(scope)?;
@@ -2049,10 +2062,7 @@ pub(crate) fn readable_byte_stream_tee<'s>(
 
     forward_reader_error(cs, state, reader);
 
-    let out = v8::Array::new(cs, 2);
-    set_array_index(cs, out, 0, branch_1.into());
-    set_array_index(cs, out, 1, branch_2.into());
-    Some(out)
+    Some((branch_1, branch_2))
 }
 
 fn forward_reader_error(

@@ -117,6 +117,7 @@ pub(crate) struct StreamsCache {
     ctor_templates: [Option<v8::Global<v8::FunctionTemplate>>; InterfaceId::COUNT],
     next_abort_callback_id: u64,
     pub(super) host_sources: super::source::HostByteSources,
+    pub(super) body_collectors: super::fetch_body::BodyCollectors,
 }
 
 impl Default for StreamsCache {
@@ -126,6 +127,7 @@ impl Default for StreamsCache {
             ctor_templates: [const { None }; InterfaceId::COUNT],
             next_abort_callback_id: 1,
             host_sources: super::source::HostByteSources::default(),
+            body_collectors: super::fetch_body::BodyCollectors::default(),
         }
     }
 }
@@ -140,6 +142,7 @@ impl StreamsCache {
 
     pub(crate) fn cancel_all_remote(&mut self, sink: Option<&dyn dom_api::BlobReadSink>) {
         self.host_sources.cancel_all(sink);
+        self.body_collectors.clear();
     }
 }
 

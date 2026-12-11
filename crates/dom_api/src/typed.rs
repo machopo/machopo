@@ -724,6 +724,33 @@ pub trait ScriptFront: Front {
         let _ = (request, timeout);
         unreachable!("a front end binding `XMLHttpRequest.send` performs sync fetches")
     }
+
+    /// Starts an asynchronous remote blob stream read (used by body mixin
+    /// consumers executing outside a DOM operation).
+    fn start_remote_blob_read(
+        &mut self,
+        handle: dom::RemoteBlob,
+        offset: u64,
+        len: u64,
+        pending: crate::PendingRemoteBlobRead,
+    ) -> Option<u64> {
+        let _ = (handle, offset, len, pending);
+        None
+    }
+
+    /// Reads the current lock/disturbed state of `target`'s `body_stream` slot
+    /// (`Request` or `Response`).
+    fn body_stream_state(&mut self, target: &ObjectRoot) -> BodyStreamState {
+        let _ = target;
+        BodyStreamState::Empty
+    }
+
+    /// Tees `src`'s readable `body_stream` (`cloneForBranch2 = false`), storing
+    /// branch 1 back onto `src` and branch 2 onto `dst`.
+    fn tee_body_stream(&mut self, src: &ObjectRoot, dst: &ObjectRoot) -> Result<(), ApiError> {
+        let _ = (src, dst);
+        Ok(())
+    }
 }
 
 pub trait Front: DictFront {
@@ -1881,6 +1908,50 @@ pub trait Front: DictFront {
             },
         );
     }
+    /// Snapshots whether the JS `ReadableStream` object `stream` is readable,
+    /// locked, or disturbed (called outside a DOM operation).
+    fn inspect_readable_stream(&mut self, stream: &Self::Node) -> BodyStreamState {
+        let _ = stream;
+        BodyStreamState::Empty
+    }
+
+    /// Snapshots `arg(index)` when it is a branded `ReadableStream` object
+    /// (`Empty` otherwise).
+    fn inspect_readable_stream_arg(&mut self, index: usize) -> BodyStreamState {
+        let _ = index;
+        BodyStreamState::Empty
+    }
+
+    /// Snapshots the `body_stream` slot of `arg(index)` when it is a `Request`
+    /// wrapper (`Empty` otherwise).
+    fn inspect_request_body_stream(&mut self, index: usize) -> BodyStreamState {
+        let _ = index;
+        BodyStreamState::Empty
+    }
+
+    /// Replaces `request`'s `body_stream` slot with a freshly allocated
+    /// disturbed and locked dummy `ReadableStream` after its body was moved.
+    fn install_dummy_body_stream(&mut self, request: &Persistent<dom::Request>) {
+        let _ = request;
+    }
+
+    /// Locks and marks disturbed `request`'s materialized `body_stream`, if
+    /// present (used when `fetch()` consumes a static `Request` whose `.body`
+    /// getter had already been read).
+    fn disturb_and_lock_body_stream(&mut self, request: &Persistent<dom::Request>) {
+        let _ = request;
+    }
+
+    /// Starts native `READ_REQ_COLLECT_BYTES` collection against `target`'s
+    /// readable `body_stream`, settling pending `promise` via `kind`.
+    fn start_body_stream_read(
+        &mut self,
+        target: &ObjectRoot,
+        promise: u64,
+        kind: crate::BlobReadKind,
+    ) {
+        let _ = (target, promise, kind);
+    }
 }
 
 /// A front end's side in a call's operation: the arguments made the DOM's,
@@ -2106,6 +2177,18 @@ pub trait OpFront: FrontTypes {
     ) -> Option<u64> {
         let _ = (handle, offset, len, pending);
         None
+    }
+
+    /// Stores a caller-supplied JS `ReadableStream` object in `edge`.
+    fn set_body_stream(&mut self, edge: &JsEdge, stream: &Self::Node) {
+        let _ = (edge, stream);
+    }
+
+    /// Copies the JS `ReadableStream` stored in `from` into `to` (leaving `to`
+    /// untouched and returning `false` when `from` is empty).
+    fn copy_body_stream(&mut self, from: &JsEdge, to: &JsEdge) -> bool {
+        let _ = (from, to);
+        false
     }
 
     /// The call's result: kept, and made the engine's value after the
@@ -2423,10 +2506,24 @@ impl<F: DictFront> DictHandle<F> for Option<RelatedTarget<F::Node>> {
     }
 }
 
-/// `BodyInit` (`(Blob or BufferSource or FormData or URLSearchParams or
-/// USVString)`) as the front end took it: a string, a buffer's bytes (a copy,
-/// as the buffer was), or a blob's, a `FormData`'s, or a `URLSearchParams`'
-/// wrapper (`FrontTypes::Node`, made the DOM's by `OpFront::object`).
+/// Lock and disturbed state observed on a JS `ReadableStream` argument or a
+/// `Request`/`Response` `body_stream` edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BodyStreamState {
+    #[default]
+    Empty,
+    Readable,
+    Unusable {
+        locked: bool,
+        disturbed: bool,
+    },
+}
+
+/// `BodyInit` (`(ReadableStream or XMLHttpRequestBodyInit)`) as the front end
+/// took it: a string, a buffer's bytes (a copy, as the buffer was), a
+/// `ReadableStream` object, or a blob's, a `FormData`'s, or a
+/// `URLSearchParams`' wrapper (`FrontTypes::Node`, made the DOM's by
+/// `OpFront::object`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BodyArg<N> {
     String(String),
@@ -2434,6 +2531,7 @@ pub enum BodyArg<N> {
     Blob(N),
     FormData(N),
     SearchParams(N),
+    Stream(N),
 }
 
 /// `(Document or XMLHttpRequestBodyInit)` for `XMLHttpRequest.send(body)`.
@@ -2966,6 +3064,20 @@ pub trait ScriptHost {
         let _ = read_id;
     }
 
+    /// Reads the current lock/disturbed state of `target`'s `body_stream` slot
+    /// (`Request` or `Response`).
+    fn body_stream_state(&mut self, target: &ObjectRoot) -> BodyStreamState {
+        let _ = target;
+        BodyStreamState::Empty
+    }
+
+    /// Tees `src`'s readable `body_stream` (`cloneForBranch2 = false`), storing
+    /// branch 1 back onto `src` and branch 2 onto `dst`.
+    fn tee_body_stream(&mut self, src: &ObjectRoot, dst: &ObjectRoot) -> Result<(), ApiError> {
+        let _ = (src, dst);
+        Ok(())
+    }
+
     /// What the input waiting for the main thread is for (the engine's
     /// `InputMonitor`'s answer); none without one.
     fn pending_input(&mut self, include_continuous: bool) -> Vec<crate::PendingInput> {
@@ -3436,6 +3548,24 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
     ) {
         self.0.run_abort_callback(algorithm, signal);
     }
+
+    fn start_remote_blob_read(
+        &mut self,
+        handle: dom::RemoteBlob,
+        offset: u64,
+        len: u64,
+        pending: crate::PendingRemoteBlobRead,
+    ) -> Option<u64> {
+        self.0.start_remote_blob_read(handle, offset, len, pending)
+    }
+
+    fn body_stream_state(&mut self, target: &ObjectRoot) -> BodyStreamState {
+        self.0.body_stream_state(target)
+    }
+
+    fn tee_body_stream(&mut self, src: &ObjectRoot, dst: &ObjectRoot) -> Result<(), ApiError> {
+        self.0.tee_body_stream(src, dst)
+    }
 }
 
 /// A value of an operation rooted, for a member that calls script (whose
@@ -3533,6 +3663,56 @@ impl<'gc> Unroot<'gc, Option<Gc<'gc, dom::Window>>> for Option<Persistent<dom::W
 impl<'gc> Unroot<'gc, Gc<'gc, dom::FormData>> for Persistent<dom::FormData> {
     fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Gc<'gc, dom::FormData> {
         self.get(cx.gc)
+    }
+}
+
+impl<'gc> Unroot<'gc, Gc<'gc, dom::Request>> for Persistent<dom::Request> {
+    fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Gc<'gc, dom::Request> {
+        self.get(cx.gc)
+    }
+}
+
+impl<'gc> Unroot<'gc, Gc<'gc, dom::Response>> for Persistent<dom::Response> {
+    fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Gc<'gc, dom::Response> {
+        self.get(cx.gc)
+    }
+}
+
+impl<'gc> Unroot<'gc, BodyOutcome<Gc<'gc, dom::Blob>>> for BodyOutcome<Persistent<dom::Blob>> {
+    fn unroot(self, cx: &ApiCx<'_, 'gc>) -> BodyOutcome<Gc<'gc, dom::Blob>> {
+        match self {
+            BodyOutcome::Ready(blob) => BodyOutcome::Ready(blob.get(cx.gc)),
+            BodyOutcome::Pending(id) => BodyOutcome::Pending(id),
+            BodyOutcome::PendingStream {
+                target,
+                promise,
+                kind,
+            } => BodyOutcome::PendingStream {
+                target,
+                promise,
+                kind,
+            },
+        }
+    }
+}
+
+impl<'gc> Unroot<'gc, BodyOutcome<Gc<'gc, dom::FormData>>>
+    for BodyOutcome<Persistent<dom::FormData>>
+{
+    fn unroot(self, cx: &ApiCx<'_, 'gc>) -> BodyOutcome<Gc<'gc, dom::FormData>> {
+        match self {
+            BodyOutcome::Ready(form_data) => BodyOutcome::Ready(form_data.get(cx.gc)),
+            BodyOutcome::Pending(id) => BodyOutcome::Pending(id),
+            BodyOutcome::PendingStream {
+                target,
+                promise,
+                kind,
+            } => BodyOutcome::PendingStream {
+                target,
+                promise,
+                kind,
+            },
+        }
     }
 }
 
@@ -4998,6 +5178,80 @@ impl ArgType for NullableBody {
         _: usize,
     ) -> Result<Option<&'a BodyArg<O::Node>>, ApiError> {
         Ok(taken.as_ref())
+    }
+}
+
+/// `RequestInit` argument paired with post-conversion lock/disturbed snapshots
+/// of argument 0 (when it is a `Request`) and `init.body` (when it is a
+/// `ReadableStream`), so getters inside `init` cannot stale the check.
+pub struct FetchRequestInit;
+
+pub struct FetchRequestInitTaken<N> {
+    pub init: crate::interfaces::RequestInit<N>,
+    pub input_stream: BodyStreamState,
+    pub init_stream: BodyStreamState,
+}
+
+impl ArgType for FetchRequestInit {
+    const DESC: TypeDesc = TypeDesc::Dictionary("RequestInit");
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = FetchRequestInitTaken<T::Node>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a FetchRequestInitTaken<T::Node>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<FetchRequestInitTaken<F::Node>> {
+        let init = <crate::interfaces::RequestInit as Dictionary>::read(front, index)?;
+        let input_stream = front.inspect_request_body_stream(0);
+        let init_stream = match &init.body {
+            Some(BodyMember::Body(BodyArg::Stream(stream))) => {
+                front.inspect_readable_stream(stream)
+            }
+            _ => BodyStreamState::Empty,
+        };
+        Some(FetchRequestInitTaken {
+            init,
+            input_stream,
+            init_stream,
+        })
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a FetchRequestInitTaken<O::Node>,
+        _: usize,
+    ) -> Result<&'a FetchRequestInitTaken<O::Node>, ApiError> {
+        Ok(taken)
+    }
+}
+
+/// `ResponseInit` argument paired with a post-conversion lock/disturbed
+/// snapshot of argument 0 when it is a `ReadableStream`.
+pub struct FetchResponseInit;
+
+pub struct FetchResponseInitTaken {
+    pub init: crate::interfaces::ResponseInit,
+    pub body_stream: BodyStreamState,
+}
+
+impl ArgType for FetchResponseInit {
+    const DESC: TypeDesc = TypeDesc::Dictionary("ResponseInit");
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = FetchResponseInitTaken;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a FetchResponseInitTaken;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<FetchResponseInitTaken> {
+        let init = <crate::interfaces::ResponseInit as Dictionary>::read(front, index)?;
+        let body_stream = front.inspect_readable_stream_arg(0);
+        Some(FetchResponseInitTaken { init, body_stream })
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a FetchResponseInitTaken,
+        _: usize,
+    ) -> Result<&'a FetchResponseInitTaken, ApiError> {
+        Ok(taken)
     }
 }
 
@@ -8450,6 +8704,26 @@ pub enum ConstructPending {
     Pixels(Persistent<dom::ImageData>, Vec<u8>),
     /// An element being upgraded, whose wrapper is the result.
     Upgrading(NodeRoot),
+    /// An input `Request` whose body moved to a freshly constructed `Request`
+    /// and now needs a disturbed, locked dummy `ReadableStream`.
+    DummyRequestBody(Persistent<dom::Request>),
+}
+
+/// Result of `new Request(input, init)` carrying the optional source `Request`
+/// whose body moved and must receive a dummy disturbed and locked stream.
+pub(crate) struct ConstructedRequest<'gc> {
+    pub(crate) request: Gc<'gc, dom::Request>,
+    pub(crate) moved_input: Option<Gc<'gc, dom::Request>>,
+}
+
+impl<'gc> Constructed<'gc> for ConstructedRequest<'gc> {
+    fn construct<O: OpFront>(self, op: &mut O, cx: &ApiCx<'_, 'gc>) -> ConstructPending {
+        op.construct_object(cx, self.request.into());
+        match self.moved_input {
+            Some(input) => ConstructPending::DummyRequestBody(Persistent::new(cx.gc, input)),
+            None => ConstructPending::None,
+        }
+    }
 }
 
 /// What a constructor's call does after its operation with what its
@@ -8462,6 +8736,7 @@ pub fn finish_constructed<F: Front>(front: &mut F, pending: ConstructPending) {
             front.finish_image_data_pixels(image_data, bytes);
         }
         ConstructPending::Upgrading(element) => front.finish_upgrading(element),
+        ConstructPending::DummyRequestBody(request) => front.install_dummy_body_stream(&request),
     }
 }
 
@@ -8719,6 +8994,45 @@ impl<I: Interface> RetType for Promise<I> {
 /// promise, pending, its resolver kept by the engine by the number the
 /// member gives (`ScriptHost::resolve_promise_with`, `settle_promises`); a
 /// failure rejects it.
+/// Deferred body-stream finalization for `fetch(input, init)` so an input
+/// `Request` still receives its disturbed, locked dummy stream even when
+/// `fetch()` rejects immediately after constructing the internal request.
+pub struct FetchStartOutcome {
+    pub(crate) result: Result<u64, ApiError>,
+    pub(crate) moved_input: Option<Persistent<dom::Request>>,
+    pub(crate) disturb_request: Option<Persistent<dom::Request>>,
+}
+
+pub struct FetchPromise;
+
+impl RetType for FetchPromise {
+    const DESC: TypeDesc = TypeDesc::Promise("Response");
+    type Ret<'gc> = FetchStartOutcome;
+    no_prepared!();
+    type Pending<F: FrontTypes> = FetchStartOutcome;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        outcome: FetchStartOutcome,
+    ) -> FetchStartOutcome {
+        outcome
+    }
+
+    fn finish<F: Front>(front: &mut F, outcome: FetchStartOutcome) {
+        if let Some(moved) = outcome.moved_input {
+            front.install_dummy_body_stream(&moved);
+        }
+        if let Some(disturb) = outcome.disturb_request {
+            front.disturb_and_lock_body_stream(&disturb);
+        }
+        match outcome.result {
+            Ok(promise) => front.finish_pending_promise(promise, false),
+            Err(error) => front.throw(error),
+        }
+    }
+}
+
 pub struct PendingPromise<I>(PhantomData<I>);
 
 impl<I: Interface> RetType for PendingPromise<I> {
@@ -12221,17 +12535,28 @@ pub type PromiseOfArrayBuffer = PromiseOfBytes<false>;
 pub type PromiseOfUint8Array = PromiseOfBytes<true>;
 
 /// Return value of Fetch body mixin readers (`text()`, `json()`,
-/// `arrayBuffer()`, `bytes()`, `formData()`): immediately resolved when backed
-/// by inline bytes, or linked to a pending promise when streaming a remote blob.
+/// `arrayBuffer()`, `bytes()`, `blob()`, `formData()`): immediately resolved
+/// when backed by inline bytes, linked to a pending remote blob promise, or
+/// drained from a materialized JS `ReadableStream`.
 pub enum BodyOutcome<T> {
     Ready(T),
     Pending(u64),
+    PendingStream {
+        target: ObjectRoot,
+        promise: u64,
+        kind: crate::BlobReadKind,
+    },
 }
 
 /// Deferred front-end payload accompanying [`BodyOutcome`].
 pub enum BodyOutcomePending<P> {
     Ready(P),
     Pending(u64),
+    PendingStream {
+        target: ObjectRoot,
+        promise: u64,
+        kind: crate::BlobReadKind,
+    },
 }
 
 /// Adapts an immediately-resolved promise [`RetType`] to also support pending
@@ -12252,6 +12577,15 @@ impl<R: RetType> RetType for PromiseOrPending<R> {
         match value {
             BodyOutcome::Ready(ready) => BodyOutcomePending::Ready(R::give(op, cx, ready)),
             BodyOutcome::Pending(id) => BodyOutcomePending::Pending(id),
+            BodyOutcome::PendingStream {
+                target,
+                promise,
+                kind,
+            } => BodyOutcomePending::PendingStream {
+                target,
+                promise,
+                kind,
+            },
         }
     }
 
@@ -12259,6 +12593,14 @@ impl<R: RetType> RetType for PromiseOrPending<R> {
         match pending {
             BodyOutcomePending::Ready(ready) => R::finish(front, ready),
             BodyOutcomePending::Pending(id) => front.finish_pending_promise(id, false),
+            BodyOutcomePending::PendingStream {
+                target,
+                promise,
+                kind,
+            } => {
+                front.finish_pending_promise(promise, false);
+                front.start_body_stream_read(&target, promise, kind);
+            }
         }
     }
 }
@@ -12267,6 +12609,7 @@ pub type BodyPromiseString = PromiseOrPending<PromiseOfString>;
 pub type BodyPromiseJson = PromiseOrPending<PromiseOfJson>;
 pub type BodyPromiseArrayBuffer = PromiseOrPending<PromiseOfArrayBuffer>;
 pub type BodyPromiseUint8Array = PromiseOrPending<PromiseOfUint8Array>;
+pub type BodyPromiseBlob = PromiseOrPending<Promise<crate::interfaces::Blob>>;
 pub type BodyPromiseFormData = PromiseOrPending<Promise<crate::interfaces::FormData>>;
 
 /// WebIDL's `optional DOMString x = ""` (`initKeyboardEvent`'s `keyArg`):

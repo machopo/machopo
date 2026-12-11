@@ -86,6 +86,7 @@ pub enum BlobReadKind {
     BodyJson,
     BodyArrayBuffer,
     BodyBytes,
+    BodyBlob { content_type: String },
     BodyFormData { content_type_values: Vec<String> },
 }
 
@@ -158,6 +159,7 @@ pub fn handle_blob_read_finish<H: ScriptHost>(
                     | BlobReadKind::BodyJson
                     | BlobReadKind::BodyArrayBuffer
                     | BlobReadKind::BodyBytes
+                    | BlobReadKind::BodyBlob { .. }
                     | BlobReadKind::BodyFormData { .. } => {
                         ApiError::type_error("Failed to read body")
                     }
@@ -165,34 +167,7 @@ pub fn handle_blob_read_finish<H: ScriptHost>(
                 host.settle_promises(&[promise], Some(err));
                 return;
             };
-            match kind {
-                BlobReadKind::Text | BlobReadKind::BodyText => {
-                    host.resolve_promise_with_read(promise, BlobRead::Text(decode_utf8(&bytes)));
-                }
-                BlobReadKind::BodyJson => {
-                    host.resolve_promise_with_read(promise, BlobRead::Json(decode_utf8(&bytes)));
-                }
-                BlobReadKind::ArrayBuffer | BlobReadKind::BodyArrayBuffer => {
-                    host.resolve_promise_with_read(promise, BlobRead::Bytes { bytes, view: false });
-                }
-                BlobReadKind::Bytes | BlobReadKind::BodyBytes => {
-                    host.resolve_promise_with_read(promise, BlobRead::Bytes { bytes, view: true });
-                }
-                BlobReadKind::BodyFormData {
-                    content_type_values,
-                } => {
-                    let parsed = host.mutate(|cx| {
-                        let refs: Vec<&str> =
-                            content_type_values.iter().map(String::as_str).collect();
-                        crate::form_data::parse_body_form_data(cx, &refs, &bytes)
-                            .map(|fd| cx.root_object(dom::ObjectRef::FormData(fd)))
-                    });
-                    match parsed {
-                        Ok(root) => host.resolve_promise_with(promise, &root),
-                        Err(err) => host.settle_promises(&[promise], Some(err)),
-                    }
-                }
-            }
+            settle_body_read_bytes(host, promise, kind, bytes);
         }
         RemoteBlobConsumer::FileReader {
             reader,
@@ -213,6 +188,97 @@ pub fn handle_blob_read_finish<H: ScriptHost>(
                 }),
                 None => cx.image_bitmap_ready(job_id, None),
             });
+        }
+    }
+}
+
+/// Packages collected blob or Fetch body bytes according to `kind` and settles
+/// pending `promise` in the caller's entered realm.
+pub fn settle_body_read_bytes<H: ScriptHost>(
+    host: &mut H,
+    promise: u64,
+    kind: BlobReadKind,
+    bytes: Vec<u8>,
+) {
+    match kind {
+        BlobReadKind::Text | BlobReadKind::BodyText => {
+            host.resolve_promise_with_read(promise, BlobRead::Text(decode_utf8(&bytes)));
+        }
+        BlobReadKind::BodyJson => {
+            host.resolve_promise_with_read(promise, BlobRead::Json(decode_utf8(&bytes)));
+        }
+        BlobReadKind::ArrayBuffer | BlobReadKind::BodyArrayBuffer => {
+            host.resolve_promise_with_read(promise, BlobRead::Bytes { bytes, view: false });
+        }
+        BlobReadKind::Bytes | BlobReadKind::BodyBytes => {
+            host.resolve_promise_with_read(promise, BlobRead::Bytes { bytes, view: true });
+        }
+        BlobReadKind::BodyBlob { content_type } => {
+            let root = host.mutate(|cx| {
+                let blob = cx.create_blob(BlobData::new(bytes, content_type));
+                cx.root_object(dom::ObjectRef::Blob(blob))
+            });
+            host.resolve_promise_with(promise, &root);
+        }
+        BlobReadKind::BodyFormData {
+            content_type_values,
+        } => {
+            let parsed = host.mutate(|cx| {
+                let refs: Vec<&str> = content_type_values.iter().map(String::as_str).collect();
+                crate::form_data::parse_body_form_data(cx, &refs, &bytes)
+                    .map(|fd| cx.root_object(dom::ObjectRef::FormData(fd)))
+            });
+            match parsed {
+                Ok(root) => host.resolve_promise_with(promise, &root),
+                Err(err) => host.settle_promises(&[promise], Some(err)),
+            }
+        }
+    }
+}
+
+/// Starts streaming a remote [`BlobData`] slice for `kind` from outside a DOM
+/// operation (`ScriptHost`), matching [`start_promise_blob_read`].
+pub(crate) fn start_promise_blob_read_host<H: ScriptHost>(
+    host: &mut H,
+    context: Persistent<dom::ExecutionContext>,
+    data: &BlobData,
+    kind: BlobReadKind,
+) -> Result<u64, ApiError> {
+    match data.backing() {
+        BlobBacking::Remote { handle, range } => {
+            let promise = host.mutate(|cx| cx.new_promise_number());
+            let pending = PendingRemoteBlobRead {
+                context,
+                consumer: RemoteBlobConsumer::Promise { promise, kind },
+            };
+            if host
+                .start_remote_blob_read(handle.clone(), range.start, data.size(), pending)
+                .is_some()
+            {
+                Ok(promise)
+            } else {
+                Err(ApiError::type_error("Failed to read body"))
+            }
+        }
+        BlobBacking::Broken => Err(ApiError::type_error("Failed to read body")),
+        BlobBacking::InMemory { .. } => {
+            let bytes = data.bytes();
+            let read = match kind {
+                BlobReadKind::Text | BlobReadKind::BodyText => BlobRead::Text(decode_utf8(bytes)),
+                BlobReadKind::BodyJson => BlobRead::Json(decode_utf8(bytes)),
+                BlobReadKind::ArrayBuffer | BlobReadKind::BodyArrayBuffer => BlobRead::Bytes {
+                    bytes: bytes.to_vec(),
+                    view: false,
+                },
+                BlobReadKind::Bytes | BlobReadKind::BodyBytes => BlobRead::Bytes {
+                    bytes: bytes.to_vec(),
+                    view: true,
+                },
+                BlobReadKind::BodyBlob { .. } | BlobReadKind::BodyFormData { .. } => {
+                    return Err(ApiError::type_error("Failed to read body"));
+                }
+            };
+            Ok(host.mutate(|cx| cx.queue_blob_read(context.get(cx.gc), read)))
         }
     }
 }
@@ -250,6 +316,7 @@ pub(crate) fn start_promise_blob_read<'gc, O: OpFront>(
             | BlobReadKind::BodyJson
             | BlobReadKind::BodyArrayBuffer
             | BlobReadKind::BodyBytes
+            | BlobReadKind::BodyBlob { .. }
             | BlobReadKind::BodyFormData { .. } => Err(ApiError::type_error("Failed to read body")),
         },
         BlobBacking::InMemory { .. } => {
@@ -265,7 +332,7 @@ pub(crate) fn start_promise_blob_read<'gc, O: OpFront>(
                     bytes: bytes.to_vec(),
                     view: true,
                 },
-                BlobReadKind::BodyFormData { .. } => {
+                BlobReadKind::BodyBlob { .. } | BlobReadKind::BodyFormData { .. } => {
                     return Err(ApiError::type_error("Failed to read body"));
                 }
             };

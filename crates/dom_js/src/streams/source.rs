@@ -67,7 +67,7 @@ pub(super) enum HostByteSource {
 }
 
 impl HostByteSource {
-    fn from_blob_data(data: &dom::BlobData) -> Self {
+    pub(super) fn from_blob_data(data: &dom::BlobData) -> Self {
         match data.backing() {
             dom::BlobBacking::InMemory { bytes, range } => Self::Memory {
                 bytes: Arc::clone(bytes),
@@ -84,6 +84,10 @@ impl HostByteSource {
         }
     }
 
+    pub(super) fn from_body_data(data: &dom::BodyData) -> Self {
+        Self::from_blob_data(&data.to_blob_data(String::new()))
+    }
+
     fn remote_read_id(&self) -> Option<u64> {
         match self {
             Self::RemoteBlob { read_id, .. } => *read_id,
@@ -93,7 +97,7 @@ impl HostByteSource {
 }
 
 #[derive(Clone, Copy)]
-enum StreamKind {
+pub(super) enum StreamKind {
     Bytes,
     Utf8Text,
 }
@@ -241,7 +245,7 @@ enum PullAction {
     Noop,
 }
 
-fn encode_source_id(id: u64) -> (i32, i32) {
+pub(super) fn encode_source_id(id: u64) -> (i32, i32) {
     let [b0, b1, b2, b3, b4, b5, b6, b7] = id.to_le_bytes();
     (
         i32::from_le_bytes([b0, b1, b2, b3]),
@@ -249,7 +253,10 @@ fn encode_source_id(id: u64) -> (i32, i32) {
     )
 }
 
-fn decode_source_id(scope: &mut v8::PinScope<'_, '_>, record: v8::Local<'_, v8::Object>) -> u64 {
+pub(super) fn decode_source_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    record: v8::Local<'_, v8::Object>,
+) -> u64 {
     let [b0, b1, b2, b3] = get_i32(scope, record, HSRC_ID_LO).to_le_bytes();
     let [b4, b5, b6, b7] = get_i32(scope, record, HSRC_ID_HI).to_le_bytes();
     u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
@@ -333,7 +340,7 @@ fn blob_open_stream(
     }
 }
 
-fn create_host_stream<'s>(
+pub(super) fn create_host_stream<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source: HostByteSource,
     kind: StreamKind,

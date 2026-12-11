@@ -16,12 +16,13 @@ use crate::typed::{
     AllowSharedUint8Array, AlwaysNull, AnimationEventObject, AnimationObject, AnimationOptions,
     AnimationPlaybackEventObject, Any, AnyArg, AnyOrNull, AnyOrUndefined, ArrayView,
     AttributeQualifiedName, BitmapRendererOwner, BlobCallback, BlobParts, BodyMember,
-    BodyPromiseArrayBuffer, BodyPromiseFormData, BodyPromiseJson, BodyPromiseString,
-    BodyPromiseUint8Array, ByteString, CanvasImageSource, CanvasStyleValue, CloneValue, Cloned,
-    ConfidenceObject, CustomElementConstructor, CustomEventObject, DictOrBool, DictionaryOut,
-    Doubles, EffectOptions, ElementLocalName, EmptyStringDefault, EncodeIntoWritten, EnforcedI32,
-    EnforcedU32, EnforcedU64, EntryDetail, ErrorEventObject, EventHandler, EventOrUndefined,
-    FileObject, FileReaderObject, FilledView, FiniteDouble, FocusEventObject, FontFaceListArg,
+    BodyPromiseArrayBuffer, BodyPromiseBlob, BodyPromiseFormData, BodyPromiseJson,
+    BodyPromiseString, BodyPromiseUint8Array, ByteString, CanvasImageSource, CanvasStyleValue,
+    CloneValue, Cloned, ConfidenceObject, CustomElementConstructor, CustomEventObject, DictOrBool,
+    DictionaryOut, Doubles, EffectOptions, ElementLocalName, EmptyStringDefault, EncodeIntoWritten,
+    EnforcedI32, EnforcedU32, EnforcedU64, EntryDetail, ErrorEventObject, EventHandler,
+    EventOrUndefined, FetchPromise, FetchRequestInit, FetchResponseInit, FileObject,
+    FileReaderObject, FilledView, FiniteDouble, FocusEventObject, FontFaceListArg,
     FontFaceSetLoadEventObject, FontFaceSetObject, FontFaceSourceArg, FormControlsCollectionObject,
     FormDataEntryValue, FormDataEntryValues, FormDataEventObject, FormDataObject,
     FrameRequestCallback, FrozenArray, FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement,
@@ -327,7 +328,7 @@ crate::declare! {
         attribute isSecureContext: bool, get = window_or_worker_global_scope::worker_is_secure_context;
         attribute crossOriginIsolated: bool, get = window_or_worker_global_scope::worker_cross_origin_isolated;
         #[front]
-        method fetch(input: RequestInfo, init?: RequestInit) -> PendingPromise<Response> = fetch::worker_fetch;
+        method fetch(input: RequestInfo, init?: FetchRequestInit) -> FetchPromise = fetch::worker_fetch;
         #[front]
         method createImageBitmap(
             image: ImageBitmapSource,
@@ -1306,7 +1307,7 @@ crate::declare! {
 
         // Fetch's.
         #[front]
-        method fetch(input: RequestInfo, init?: RequestInit) -> PendingPromise<Response> = fetch::fetch;
+        method fetch(input: RequestInfo, init?: FetchRequestInit) -> FetchPromise = fetch::fetch;
         #[front]
         method createImageBitmap(
             image: ImageBitmapSource,
@@ -1539,7 +1540,7 @@ crate::declare! {
     #[exposed(Window, Worker)]
     interface Request [type = dom::Request] {
         #[front]
-        constructor(input: RequestInfo, init?: RequestInit) = request::construct;
+        constructor(input: RequestInfo, init?: FetchRequestInit) = request::construct;
         attribute method: DomString, get = request::method;
         attribute url: DomString, get = request::url;
         attribute headers: Headers, get = request::headers;
@@ -1556,25 +1557,28 @@ crate::declare! {
         attribute isHistoryNavigation: bool, get = request::not_navigation;
         attribute signal: AbortSignal, get = request::signal;
         attribute duplex: DomString, get = request::duplex;
+        #[calls_script]
         method clone() -> Request = request::clone;
+        #[calls_script]
         attribute bodyUsed: bool, get = request::body_used;
-        #[realm]
+        #[calls_script]
         method arrayBuffer() -> BodyPromiseArrayBuffer = request::array_buffer;
-        method blob() -> Promise<Blob> = request::blob;
-        #[realm]
+        #[calls_script]
+        method blob() -> BodyPromiseBlob = request::blob;
+        #[calls_script]
         method bytes() -> BodyPromiseUint8Array = request::bytes;
-        #[realm]
+        #[calls_script]
         method formData() -> BodyPromiseFormData = request::form_data;
-        #[realm]
+        #[calls_script]
         method json() -> BodyPromiseJson = request::json;
-        #[realm]
+        #[calls_script]
         method text() -> BodyPromiseString = request::text;
     }
 
     #[exposed(Window, Worker)]
     interface Response [type = dom::Response] {
         #[front]
-        constructor(body?: NullableBody, init?: ResponseInit) = response::construct;
+        constructor(body?: NullableBody, init?: FetchResponseInit) = response::construct;
         #[static_method]
         #[front]
         method error() -> Response = response::error;
@@ -1591,18 +1595,21 @@ crate::declare! {
         attribute ok: bool, get = response::ok;
         attribute statusText: DomString, get = response::status_text;
         attribute headers: Headers, get = response::headers;
+        #[calls_script]
         method clone() -> Response = response::clone;
+        #[calls_script]
         attribute bodyUsed: bool, get = response::body_used;
-        #[realm]
+        #[calls_script]
         method arrayBuffer() -> BodyPromiseArrayBuffer = response::array_buffer;
-        method blob() -> Promise<Blob> = response::blob;
-        #[realm]
+        #[calls_script]
+        method blob() -> BodyPromiseBlob = response::blob;
+        #[calls_script]
         method bytes() -> BodyPromiseUint8Array = response::bytes;
-        #[realm]
+        #[calls_script]
         method formData() -> BodyPromiseFormData = response::form_data;
-        #[realm]
+        #[calls_script]
         method json() -> BodyPromiseJson = response::json;
-        #[realm]
+        #[calls_script]
         method text() -> BodyPromiseString = response::text;
     }
 

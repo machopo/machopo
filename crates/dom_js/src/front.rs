@@ -190,15 +190,27 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         dict.get(scope, key.into())
     }
 
-    /// `value` (not null or undefined) as `BodyInit`: a blob's or a
-    /// `URLSearchParams`' wrapper, a buffer's or a view's bytes copied,
-    /// anything else its `ToString` (WebIDL's union, a string last).
+    /// `value` (not null or undefined) as `BodyInit` (or `XMLHttpRequestBodyInit`
+    /// when `allow_stream` is `false`, so `XMLHttpRequest.send(stream)` still
+    /// falls through to `USVString` conversion per spec).
     pub(crate) fn body_of(
         &mut self,
         value: v8::Local<'s, v8::Value>,
+        allow_stream: bool,
     ) -> Option<dom_api::typed::BodyArg<v8::Local<'s, v8::Object>>> {
         use dom_api::typed::BodyArg;
         let scope = self.scope.scope();
+        if allow_stream
+            && crate::streams::common::has_brand(
+                scope,
+                value,
+                crate::streams::common::Brand::ReadableStream,
+            )
+        {
+            return v8::Local::<v8::Object>::try_from(value)
+                .ok()
+                .map(BodyArg::Stream);
+        }
         if bindings::is_wrapper::<dom::Blob>(scope, value) {
             return v8::Local::<v8::Object>::try_from(value)
                 .ok()
@@ -886,7 +898,7 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         if value.is_null_or_undefined() {
             return Some(None);
         }
-        self.body_of(value).map(Some)
+        self.body_of(value, true).map(Some)
     }
 
     pub(crate) fn xhr_body_arg(
@@ -921,7 +933,7 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
                 return Some(Some(dom_api::typed::XhrBodyArg::Document(object)));
             }
         }
-        self.body_of(value)
+        self.body_of(value, false)
             .map(dom_api::typed::XhrBodyArg::Body)
             .map(Some)
     }
@@ -938,7 +950,9 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         if value.is_null() {
             return Some(Some(dom_api::typed::BodyMember::Null));
         }
-        Some(Some(dom_api::typed::BodyMember::Body(self.body_of(value)?)))
+        Some(Some(dom_api::typed::BodyMember::Body(
+            self.body_of(value, true)?,
+        )))
     }
 
     pub(crate) fn dict_headers(

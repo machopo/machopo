@@ -781,7 +781,14 @@ pub(crate) fn send<'gc, O: OpFront>(
             XhrBodyArg::Body(body_arg) => {
                 let rewrite_charset =
                     matches!(body_arg, BodyArg::String(_) | BodyArg::SearchParams(_));
-                let (bytes, ct) = crate::body::extract(op, cx, body_arg);
+                let (bytes, ct) = match crate::body::extract(op, cx, body_arg) {
+                    crate::body::ExtractedBody::Static(bytes, ct) => (bytes, ct),
+                    crate::body::ExtractedBody::Stream => {
+                        return Err(ApiError::type_error(
+                            "XMLHttpRequest.send() does not accept a ReadableStream",
+                        ));
+                    }
+                };
                 (bytes, ct, rewrite_charset)
             }
         };

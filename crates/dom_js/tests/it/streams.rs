@@ -1705,3 +1705,406 @@ fn blob_stream_remote_lazy_async_sync_byob_cancel_error_and_gc() {
     drop(engine);
     assert!(state.borrow().cancels.contains(&read_id_8));
 }
+
+#[test]
+fn fetch_body_getter_descriptors_and_null_cases() {
+    assert_eq!(
+        run("var reqDesc = Object.getOwnPropertyDescriptor(Request.prototype, 'body');
+             var resDesc = Object.getOwnPropertyDescriptor(Response.prototype, 'body');
+             for (var d of [reqDesc, resDesc]) {
+                 log.push(d.enumerable, d.configurable, typeof d.get, d.set === undefined,
+                          d.get.name, d.get.length, 'prototype' in d.get);
+             }
+             var req = new Request('https://example.test/');
+             var res = new Response('hi');
+             log.push(errName(() => reqDesc.get.call({})),
+                      errName(() => reqDesc.get.call(null)),
+                      errName(() => reqDesc.get.call(res)),
+                      errName(() => resDesc.get.call({})),
+                      errName(() => resDesc.get.call(null)),
+                      errName(() => resDesc.get.call(req)));
+             log.push(res.body instanceof ReadableStream, res.body === res.body);
+             var rs1 = new ReadableStream();
+             var rs2 = new ReadableStream();
+             log.push(new Response(rs1).body === rs1);
+             log.push(new Request('https://example.test/', { method: 'POST', body: rs2, duplex: 'half' }).body === rs2);
+             log.push(new Response().body === null,
+                      new Response(null).body === null,
+                      new Response(null, { status: 204 }).body === null,
+                      Response.error().body === null,
+                      Response.redirect('https://example.test/r').body === null,
+                      req.body === null,
+                      new Request('https://example.test/', { method: 'POST' }).body === null);"),
+        "true / true / function / true / get body / 0 / false / \
+         true / true / function / true / get body / 0 / false / \
+         TypeError / TypeError / TypeError / TypeError / TypeError / TypeError / \
+         true / true / true / true / \
+         true / true / true / true / true / true / true"
+    );
+}
+
+#[test]
+fn fetch_body_request_response_construction_and_move() {
+    assert_eq!(
+        run("var makeRs = () => new ReadableStream({ start(c) { c.enqueue(new Uint8Array([65, 66])); c.close(); } });
+             var rs = makeRs();
+             var post = new Request('https://example.test/u', { method: 'POST', body: rs, duplex: 'half' });
+             log.push(post.body === rs, post.bodyUsed, rs.locked, post.headers.get('content-type') === null);
+             // Missing/invalid duplex, GET/HEAD, keepalive.
+             log.push(errName(() => new Request('https://example.test/u', { method: 'POST', body: makeRs() })));
+             log.push(errName(() => new Request('https://example.test/u', { method: 'POST', body: makeRs(), duplex: 'full' })));
+             log.push(errName(() => new Request('https://example.test/u', { method: 'GET', body: makeRs(), duplex: 'half' })));
+             log.push(errName(() => new Request('https://example.test/u', { method: 'HEAD', body: makeRs(), duplex: 'half' })));
+             log.push(errName(() => new Request('https://example.test/u', { method: 'POST', body: makeRs(), duplex: 'half', keepalive: true })));
+             log.push(errName(() => new Request(post, { keepalive: true })));
+             // Locked (not disturbed) vs disturbed stream.
+             var locked = makeRs();
+             var lr = locked.getReader();
+             log.push(errName(() => new Request('https://example.test/u', { method: 'POST', body: locked, duplex: 'half' })));
+             log.push(errName(() => new Response(locked)));
+             var resLockCheck = new Response(makeRs());
+             var rlcReader = resLockCheck.body.getReader();
+             log.push(resLockCheck.body.locked, resLockCheck.bodyUsed);
+             rlcReader.releaseLock();
+             var disturbed = makeRs();
+             disturbed.getReader().read();
+             log.push(errName(() => new Request('https://example.test/u', { method: 'POST', body: disturbed, duplex: 'half' })));
+             log.push(errName(() => new Response(disturbed)));
+             // Response stream: no implicit Content-Type, rejects null-body status.
+             var resRs = makeRs();
+             var res = new Response(resRs);
+             log.push(res.body === resRs, res.headers.get('content-type') === null);
+             log.push(errName(() => new Response(makeRs(), { status: 204 })),
+                      errName(() => new Response(makeRs(), { status: 205 })),
+                      errName(() => new Response(makeRs(), { status: 304 })));
+             // Init getters mutating lock state after body/input argument conversion must be caught.
+             var lateResRs = makeRs();
+             log.push(errName(() => new Response(lateResRs, { get status() { lateResRs.getReader(); return 200; } })));
+             var lateReqRs = makeRs();
+             log.push(errName(() => new Request('https://example.test/u', {
+                 method: 'POST',
+                 body: lateReqRs,
+                 duplex: 'half',
+                 get mode() { lateReqRs.getReader(); return 'cors'; }
+             })));
+             var lateInput = new Request('https://example.test/u', { method: 'POST', body: 'abc' });
+             log.push(errName(() => new Request(lateInput, {
+                 get mode() { lateInput.body.getReader(); return 'cors'; }
+             })));
+             // Moving stream body from Request without requiring duplex.
+             var moved = new Request(post);
+             log.push(post.body !== rs, post.body instanceof ReadableStream, post.body.locked, post.bodyUsed);
+             log.push(moved.body === rs, moved.body.locked, moved.bodyUsed);
+             log.push(errName(() => new Request(post)));
+             // Replacing body on an already-used Request is allowed.
+             var fresh = makeRs();
+             var replaced = new Request(post, { method: 'POST', body: fresh, duplex: 'half' });
+             log.push(replaced.body === fresh, replaced.bodyUsed);
+             // Moving an unmaterialized static body installs a disturbed, locked dummy stream on input.
+             var sReq = new Request('https://example.test/s', { method: 'POST', body: 'hello' });
+             var sMoved = new Request(sReq);
+             log.push(sReq.body instanceof ReadableStream, sReq.body.locked, sReq.bodyUsed);
+             Promise.all([moved.text(), sMoved.text()]).then(([t1, t2]) => {
+                 log.push(t1, t2);
+             });"),
+        "true / false / false / true / \
+         TypeError / TypeError / TypeError / TypeError / TypeError / TypeError / \
+         TypeError / TypeError / true / false / TypeError / TypeError / \
+         true / true / TypeError / TypeError / TypeError / \
+         TypeError / TypeError / TypeError / \
+         true / true / true / true / true / false / false / TypeError / \
+         true / false / true / true / true / AB / hello"
+    );
+}
+
+#[test]
+fn fetch_body_clone_consume_and_tamper_resistance() {
+    assert_eq!(
+        run("var enc = s => new TextEncoder().encode(s);
+             var chunkedDefault = parts => new ReadableStream({
+                 async pull(c) {
+                     if (!parts.length) { c.close(); return; }
+                     c.enqueue(parts.shift());
+                 }
+             });
+             var chunkedByte = parts => new ReadableStream({
+                 type: 'bytes',
+                 start(c) {
+                     for (var p of parts) c.enqueue(p);
+                     c.close();
+                 }
+             });
+             // Clone default stream Response and Request.
+             var orig = chunkedDefault([enc('he'), enc('llo')]);
+             var r1 = new Response(orig);
+             var r2 = r1.clone();
+             log.push(r1.body !== orig, r2.body !== orig, r1.body !== r2.body);
+             var rqOrig = chunkedByte([enc('by'), enc('te')]);
+             var rq1 = new Request('https://example.test/b', { method: 'POST', body: rqOrig, duplex: 'half' });
+             var rq2 = rq1.clone();
+             log.push(rq1.body !== rqOrig, rq2.body !== rqOrig, rq1.body !== rq2.body);
+             // Clone throws TypeError when locked (even with bodyUsed === false) or disturbed.
+             var lk = new Response(chunkedDefault([enc('x')]));
+             var lkReader = lk.body.getReader();
+             var distRes = new Response(chunkedDefault([enc('x')]));
+             var distReader = distRes.body.getReader();
+             distReader.read().catch(() => {});
+             distReader.releaseLock();
+             log.push(lk.bodyUsed, errName(() => lk.clone()), errName(() => distRes.clone()));
+             lkReader.releaseLock();
+             var lkReq = new Request('https://example.test/l', { method: 'POST', body: chunkedDefault([enc('x')]), duplex: 'half' });
+             lkReq.body.getReader();
+             log.push(errName(() => lkReq.clone()));
+             // All 6 consume methods across default, byte, and empty streams.
+             var bom = new Uint8Array([0xef, 0xbb, 0xbf, 0x6f, 0x6b, 0xff]);
+             var pText = new Response(chunkedDefault([bom.subarray(0, 2), bom.subarray(2)])).text();
+             var pJson = new Response(chunkedByte([enc('{\"n\":'), enc('42}')])).json();
+             var pAb = new Response(chunkedDefault([new Uint8Array([1, 2]), new Uint8Array([3])])).arrayBuffer();
+             var pBytes = new Request('https://example.test/u', { method: 'POST', body: chunkedByte([new Uint8Array([9, 8])]), duplex: 'half' }).bytes();
+             var pBlob = new Response(chunkedDefault([enc('blob!')]), { headers: { 'Content-Type': 'Text/Plain' } }).blob();
+             var pForm = new Request('https://example.test/f', {
+                 method: 'POST',
+                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                 body: chunkedDefault([enc('a=1&'), enc('b=two')]),
+                 duplex: 'half',
+             }).formData();
+             var pEmpty = new Response(new ReadableStream({ start(c) { c.close(); } })).text();
+             // Byte clone branch supports BYOB reader.
+             var byobBranch = rq2.body.getReader({ mode: 'byob' });
+             var pByob = byobBranch.read(new Uint8Array(4)).then(r => new TextDecoder().decode(r.value));
+             // Non-Uint8Array and detached Uint8Array chunks cancel reader and reject TypeError.
+             var detached = new Uint8Array([1, 2, 3]);
+             structuredClone(detached, { transfer: [detached.buffer] });
+             var badValues = [
+                 'str', 123, new Int8Array([1]), new Uint8ClampedArray([1]),
+                 new DataView(new ArrayBuffer(1)), new ArrayBuffer(1), detached,
+             ];
+             var cancels = 0;
+             var pBad = Promise.all(badValues.map(v => {
+                 var s = new ReadableStream({
+                     start(c) { c.enqueue(v); },
+                     cancel() { cancels++; return Promise.reject('ignored-cancel-err'); },
+                 });
+                 return new Response(s).bytes().then(() => 'ok', e => e instanceof TypeError ? 'TE' : String(e));
+             }));
+             // Rejecting locked / disturbed body via consume methods.
+             var pLockedConsume = rejName(() => lkReq.text());
+             // Errored stream preserves exact rejection reason without unhandledrejection.
+             var sentinel = { tag: 'boom' };
+             var pErr = new Response(new ReadableStream({ start(c) { c.error(sentinel); } })).text()
+                 .then(() => 'ok', e => e === sentinel);
+             // Prototype tampering immunity.
+             var origGetReader = ReadableStream.prototype.getReader;
+             var origRead = ReadableStreamDefaultReader.prototype.read;
+             var origThen = Promise.prototype.then;
+             var tamperRes = new Response(chunkedByte([enc('safe')]));
+             ReadableStream.prototype.getReader = () => { throw new Error('tampered getReader'); };
+             ReadableStreamDefaultReader.prototype.read = () => { throw new Error('tampered read'); };
+             Promise.prototype.then = () => { throw new Error('tampered then'); };
+             var pSafe = tamperRes.text();
+             ReadableStream.prototype.getReader = origGetReader;
+             ReadableStreamDefaultReader.prototype.read = origRead;
+             Promise.prototype.then = origThen;
+             Promise.all([r1.text(), r2.text(), pByob, pText, pJson, pAb, pBytes, pBlob, pForm, pEmpty, pBad, pLockedConsume, pErr, pSafe])
+                 .then(async ([t1, t2, byob, text, json, ab, bytes, blob, form, empty, bad, lockedConsume, errSame, safe]) => {
+                     log.push(t1, t2, byob, text, json.n, Array.from(new Uint8Array(ab)).join(','),
+                              Array.from(bytes).join(','), blob.type, await blob.text(),
+                              form.get('a') + ':' + form.get('b'), empty === '',
+                              bad.join(','), cancels === badValues.length, lockedConsume, errSame, safe);
+                 });"),
+        "true / true / true / true / true / true / false / TypeError / TypeError / TypeError / \
+         hello / hello / byte / ok\u{fffd} / 42 / 1,2,3 / 9,8 / text/plain / blob! / 1:two / true / \
+         TE,TE,TE,TE,TE,TE,TE / true / TypeError / true / safe"
+    );
+}
+
+#[test]
+fn fetch_body_static_lazy_fetch_abort_gc_and_cross_realm() {
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let sink = crate::fetch::Sink::default();
+    engine.set_load_sink(Box::new(sink.clone()));
+    engine
+        .create_window(engine.top_frame(), "https://example.test/", Instant::now())
+        .expect("a window");
+    let exec = |engine: &mut crate::TestEngine, source: &str| {
+        engine.run_classic_script(
+            engine.top_frame(),
+            &ClassicScript {
+                source,
+                url: "https://example.test/",
+                base_url: None,
+                line: 1,
+                muted: false,
+                use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
+            },
+        );
+        engine.perform_microtask_checkpoint();
+        engine.run_all_due_tasks();
+        engine.perform_microtask_checkpoint();
+    };
+    exec(
+        &mut engine,
+        "var log = [];
+         // Lazy static body supports BYOB and transitions bodyUsed only once read() starts.
+         var sr = new Response('abcd');
+         var br = sr.body.getReader({ mode: 'byob' });
+         log.push(sr.body.locked, sr.bodyUsed);
+         var pLazy = br.read(new Uint8Array(2)).then(async r => {
+             log.push(sr.bodyUsed, new TextDecoder().decode(r.value));
+             var r2 = await sr.text().then(() => 'ok', e => e.constructor.name);
+             log.push(r2);
+         });
+         // Reading .body after static body was already consumed returns a disturbed closed byte stream.
+         var consumed = new Response('gone');
+         var pConsumed = consumed.text().then(async t => {
+             var b = consumed.body;
+             var usedBeforeRead = consumed.bodyUsed;
+             var same = b === consumed.body;
+             var rd = b.getReader();
+             var end = await rd.read();
+             log.push(t, b instanceof ReadableStream, usedBeforeRead, same, end.done);
+         });
+         // fetch(streamReq) rejects TypeError without hitting LoadSink and marks input moved.
+         var streamReq = new Request('https://example.test/upload', {
+             method: 'POST',
+             body: new ReadableStream({ start(c) { c.close(); } }),
+             duplex: 'half',
+         });
+         var pUpload = fetch(streamReq).then(() => 'ok', e => e.constructor.name);
+         log.push(streamReq.bodyUsed, streamReq.body.locked);
+         // fetch(staticReq) with unlocked, undisturbed materialized .body sends bytes and locks saved ref.
+         var staticReq = new Request('https://example.test/static', { method: 'POST', body: 'payload' });
+         var savedStream = staticReq.body;
+         fetch(staticReq);
+         log.push(savedStream.locked, staticReq.body !== savedStream, staticReq.body.locked, staticReq.bodyUsed);
+         // Static fetched Response aborted before vs after .body access.
+         var ac1 = new AbortController();
+         var ac2 = new AbortController();
+         var fr1, fr2;
+         fetch('https://example.test/a1', { signal: ac1.signal }).then(r => { fr1 = r; });
+         fetch('https://example.test/a2', { signal: ac2.signal }).then(r => { fr2 = r; });
+         // Cross-realm bad chunk TypeError realm and moved Request dummy stream realm.
+         var iframe = document.createElement('iframe');
+         document.appendChild(document.createElement('html'))
+             .appendChild(document.createElement('body'))
+             .appendChild(iframe);
+         var iw = iframe.contentWindow;
+         var iResParent = new iw.Response(new iw.ReadableStream({ start(c) { iw._ctrl = c; } }));
+         var iResChild = new iw.Response(new ReadableStream({ start(c) { c.enqueue('bad'); } }));
+         var pParentRealm = Response.prototype.text.call(iResParent).then(() => 'ok', e => e instanceof TypeError);
+         iw.eval('window._ctrl.enqueue(\"bad\")');
+         var pChildRealm = iResChild.text().then(() => 'ok', e => e instanceof iw.TypeError);
+         var iReq = new iw.Request('https://example.test/x', { method: 'POST', body: 'hi' });
+         new Request(iReq);
+         log.push(iReq.body instanceof iw.ReadableStream, iReq.body.locked, iReq.bodyUsed);
+         // XHR.send(stream) stringifies instead of treating ReadableStream as a stream body.
+         var xhr = new XMLHttpRequest();
+         xhr.open('POST', 'https://example.test/xhr');
+         xhr.send(new ReadableStream());",
+    );
+    let sent = sink.take();
+    let fetch_reqs: Vec<dom::FetchRequest> = sent
+        .into_iter()
+        .filter_map(|s| match s {
+            crate::fetch::Sent::Fetch(req, _) => Some(req),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fetch_reqs.len(),
+        4,
+        "upload must not be sent: {fetch_reqs:?}"
+    );
+    assert_eq!(fetch_reqs[0].url, "https://example.test/static");
+    assert_eq!(
+        fetch_reqs[0]
+            .body
+            .as_ref()
+            .and_then(dom::BodyData::as_bytes),
+        Some(&b"payload"[..])
+    );
+    assert_eq!(
+        fetch_reqs[3]
+            .body
+            .as_ref()
+            .and_then(dom::BodyData::as_bytes),
+        Some(&b"[object ReadableStream]"[..])
+    );
+    let make_ok = |url: &str| {
+        Ok(dom_api::FetchedResponse {
+            tainting: protocol::network::ResponseTainting::Basic,
+            url: url.to_owned(),
+            redirected: false,
+            status: 200,
+            status_text: "OK".to_owned(),
+            headers: Vec::new(),
+            body: dom_api::FetchedResponseBody::Inline(std::sync::Arc::from(&b"data"[..])),
+        })
+    };
+    engine.fetch_response(fetch_reqs[1].id, make_ok("https://example.test/a1"));
+    engine.fetch_response(fetch_reqs[2].id, make_ok("https://example.test/a2"));
+    exec(
+        &mut engine,
+        "ac1.abort('before');
+         var pAbort1 = fr1.body.getReader().read().then(() => 'ok', e => e);
+         var preStream = fr2.body;
+         ac2.abort('after');
+         var pAbort2 = fr2.text().then(() => 'ok', e => e);
+         Promise.all([pLazy, pConsumed, pUpload, pParentRealm, pChildRealm, pAbort1, pAbort2])
+             .then(([_, __, up, pr, cr, a1, a2]) => {
+                 log.push(up, pr, cr, a1, a2);
+                 testRunner.reportHarnessResults(log.join(' / '));
+             });",
+    );
+    assert_eq!(
+        engine.take_harness_results().expect("reported"),
+        "true / false / true / true / true / true / true / true / true / true / true / \
+         true / ab / gone / true / true / true / true / TypeError / \
+         TypeError / true / true / before / after"
+    );
+}
+
+#[test]
+fn fetch_body_stream_cycle_collected_by_unified_gc() {
+    let mut env = crate::env::Env::window("https://example.test/");
+    assert_eq!(
+        env.eval(
+            "var weakRes, weakResStream, weakReq, weakReqStream, weakKeptStream;
+             var keptRes = (() => {
+                 var s = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([7])); c.close(); } });
+                 s.tag = 'kept';
+                 weakKeptStream = new WeakRef(s);
+                 return new Response(s);
+             })();
+             (() => {
+                 var holder;
+                 var rs = new ReadableStream({ pull() { return holder; } });
+                 holder = new Response(rs);
+                 weakRes = new WeakRef(holder);
+                 weakResStream = new WeakRef(rs);
+             })();
+             (() => {
+                 var holder;
+                 var rs = new ReadableStream({ pull() { return holder; } });
+                 holder = new Request('https://example.test/gc', { method: 'POST', body: rs, duplex: 'half' });
+                 weakReq = new WeakRef(holder);
+                 weakReqStream = new WeakRef(rs);
+             })();
+             0",
+        ),
+        "0"
+    );
+    env.checkpoint();
+    env.full_gc();
+    env.minor_gc();
+    env.full_gc();
+    assert_eq!(
+        env.eval(
+            "[keptRes.body === weakKeptStream.deref(), keptRes.body.tag, \
+              weakRes.deref(), weakResStream.deref(), \
+              weakReq.deref(), weakReqStream.deref()].map(String).join(' / ')"
+        ),
+        "true / kept / undefined / undefined / undefined / undefined"
+    );
+}

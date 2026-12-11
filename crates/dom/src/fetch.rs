@@ -35,8 +35,11 @@ pub struct ResponseData {
     pub redirected: bool,
     pub status: u16,
     pub status_text: String,
-    /// Its body's payload; none for a null body.
+    /// Its body's payload; none for a null body or a stream-backed body.
     pub body: Option<crate::BodyData>,
+    /// True when the body source is an external stream held in `Response`'s
+    /// `body_stream` slot rather than inline or blob-backed `BodyData`.
+    pub body_is_stream: bool,
     /// Whether its body was read (Fetch's "disturbed").
     pub body_used: bool,
 }
@@ -51,6 +54,7 @@ impl Default for ResponseData {
             status: 200,
             status_text: String::new(),
             body: None,
+            body_is_stream: false,
             body_used: false,
         }
     }
@@ -134,8 +138,11 @@ pub struct RequestData {
     pub integrity: String,
     pub keepalive: bool,
     pub priority: RequestPriority,
-    /// Its body's payload; none for a null body.
+    /// Its body's payload; none for a null body or a stream-backed body.
     pub body: Option<crate::BodyData>,
+    /// True when the body source is an external stream held in `Request`'s
+    /// `body_stream` slot rather than inline or blob-backed `BodyData`.
+    pub body_is_stream: bool,
     /// Whether its body was read (Fetch's "disturbed").
     pub body_used: bool,
 }
@@ -156,6 +163,7 @@ impl Default for RequestData {
             keepalive: false,
             priority: RequestPriority::Auto,
             body: None,
+            body_is_stream: false,
             body_used: false,
         }
     }
@@ -171,6 +179,9 @@ pub struct Request {
     signal: Member<EventTargetImpl>,
     /// Taken out while it is read or changed, and put back.
     data: LocalExternal<Cell<RequestData>>,
+    /// Engine-owned stream handle (in JS, the `ReadableStream` instance;
+    /// initialized empty and populated lazily for static `BodyData`).
+    body_stream: JsEdge,
     wrapper: JsEdge,
 }
 
@@ -183,6 +194,9 @@ pub struct Response {
     /// aborts, its body can't be read (Blink errors the body's stream).
     signal: Member<EventTargetImpl>,
     data: LocalExternal<Cell<ResponseData>>,
+    /// Engine-owned stream handle (in JS, the `ReadableStream` instance;
+    /// initialized empty and populated lazily for static `BodyData`).
+    body_stream: JsEdge,
     wrapper: JsEdge,
 }
 
@@ -433,6 +447,7 @@ impl<'gc> Cx<'_, 'gc> {
                 headers: Some(headers),
                 signal: Some(signal),
                 data: LocalExternal::new(Cell::new(data)),
+                body_stream: (),
                 wrapper: (),
             },
         )
@@ -480,6 +495,7 @@ impl<'gc> Cx<'_, 'gc> {
                 headers: Some(headers),
                 signal: None,
                 data: LocalExternal::new(Cell::new(data)),
+                body_stream: (),
                 wrapper: (),
             },
         )
@@ -629,6 +645,18 @@ impl<'gc> Cx<'_, 'gc> {
     /// The `fetch()` requests queued since the last time, in order, taken.
     pub fn take_fetch_requests(&self) -> Vec<FetchHostRequest> {
         self.changes.frames.fetches.take()
+    }
+
+    /// The engine-owned edge holding `request`'s materialized or caller-supplied
+    /// body stream (empty until accessed for static `BodyData`).
+    pub fn request_body_stream_edge(&self, request: Gc<'gc, Request>) -> &'gc JsEdge {
+        &request.into_ref().body_stream
+    }
+
+    /// The engine-owned edge holding `response`'s materialized or caller-supplied
+    /// body stream (empty until accessed for static `BodyData`).
+    pub fn response_body_stream_edge(&self, response: Gc<'gc, Response>) -> &'gc JsEdge {
+        &response.into_ref().body_stream
     }
 
     pub(crate) fn request_wrapper_edge(&self, request: Gc<'gc, Request>) -> &'gc JsEdge {

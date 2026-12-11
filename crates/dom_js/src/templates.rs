@@ -312,8 +312,11 @@ fn make_template<'s>(
     if let Some(install) = pairs {
         install(scope, prototype, signature);
     }
-    if desc.name == "Blob" {
-        crate::streams::install_blob_methods(scope, prototype, signature);
+    match desc.name {
+        "Blob" => crate::streams::install_blob_methods(scope, prototype, signature),
+        "Request" => crate::streams::install_request_body_getter(scope, prototype, signature),
+        "Response" => crate::streams::install_response_body_getter(scope, prototype, signature),
+        _ => {}
     }
     (template, named, (!secure.is_empty()).then_some(secure))
 }

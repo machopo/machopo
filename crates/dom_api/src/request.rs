@@ -9,13 +9,15 @@ use dom::{
     DomString, EventTargetImpl, ExecutionContext, HeadersGuard, Referrer, Request, RequestCache,
     RequestCredentials, RequestData, RequestMode, RequestPriority, RequestRedirect,
 };
-use elise::Gc;
+use elise::{Gc, Persistent};
 use protocol::{header_list, network};
 use url::Url;
 
-use crate::body::{self, Body};
-use crate::interfaces::RequestInit;
-use crate::typed::{BodyMember, DomStr, OpFront, RequestInput, SignalMember};
+use crate::body::{self, BodyRoot, ExtractedBody};
+use crate::typed::{
+    BodyArg, BodyMember, BodyOutcome, BodyStreamState, ConstructedRequest, DomStr,
+    FetchRequestInitTaken, OpFront, RequestInput, ScriptHost, SignalMember,
+};
 use crate::{ApiCx, ApiError, DomException, ExceptionName};
 
 fn construct_error(message: impl std::fmt::Display) -> ApiError {
@@ -99,8 +101,8 @@ pub(crate) fn construct<'gc, O: OpFront>(
     op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     input: RequestInput<'_, 'gc>,
-    init: &RequestInit<O::Node>,
-) -> Result<Gc<'gc, Request>, ApiError> {
+    init: &FetchRequestInitTaken<O::Node>,
+) -> Result<ConstructedRequest<'gc>, ApiError> {
     let context = current_context(op, cx, "Request")?;
     new_request(op, cx, context, input, init)
 }
@@ -112,8 +114,9 @@ pub(crate) fn new_request<'gc, O: OpFront>(
     cx: &ApiCx<'_, 'gc>,
     context: Gc<'gc, ExecutionContext>,
     input: RequestInput<'_, 'gc>,
-    init: &RequestInit<O::Node>,
-) -> Result<Gc<'gc, Request>, ApiError> {
+    init_taken: &FetchRequestInitTaken<O::Node>,
+) -> Result<ConstructedRequest<'gc>, ApiError> {
+    let init = &init_taken.init;
     let base = cx.context_base_url(context);
     let origin = cx.context_origin(context);
     // The request it starts from, its signal, and the mode if init has none.
@@ -286,20 +289,47 @@ pub(crate) fn new_request<'gc, O: OpFront>(
         }
     }
     let input_body = data.body.take();
+    let input_is_stream = std::mem::take(&mut data.body_is_stream);
+    let input_has_body = input_body.is_some() || input_is_stream;
     let init_body = match &init.body {
         Some(BodyMember::Body(body)) => Some(body),
         Some(BodyMember::Null) | None => None,
     };
-    if (init_body.is_some() || input_body.is_some())
-        && matches!(data.method.as_str(), "GET" | "HEAD")
-    {
+    if (init_body.is_some() || input_has_body) && matches!(data.method.as_str(), "GET" | "HEAD") {
         return Err(construct_error(
             "Request with GET/HEAD method cannot have body.",
         ));
     }
     if let Some(init_body) = init_body {
-        let (bytes, content_type) = body::extract(op, cx, init_body);
+        if let BodyArg::Stream(stream_obj) = init_body {
+            if init.duplex.is_none() {
+                return Err(construct_error(
+                    "The 'duplex' member must be specified for a request with a streaming body.",
+                ));
+            }
+            if data.keepalive {
+                return Err(construct_error(
+                    "keepalive cannot be used with a ReadableStream body.",
+                ));
+            }
+            if init_taken.init_stream != BodyStreamState::Readable {
+                return Err(construct_error("ReadableStream is locked or disturbed."));
+            }
+            data.body = None;
+            data.body_is_stream = true;
+            data.body_used = false;
+            let request = cx.create_request(context, data, headers, signal);
+            op.set_body_stream(cx.request_body_stream_edge(request), stream_obj);
+            return Ok(ConstructedRequest {
+                request,
+                moved_input: None,
+            });
+        }
+        let ExtractedBody::Static(bytes, content_type) = body::extract(op, cx, init_body) else {
+            unreachable!("BodyArg::Stream handled above");
+        };
         data.body = Some(bytes);
+        data.body_is_stream = false;
         if let Some(content_type) = content_type {
             cx.with_header_list(headers, |list| {
                 if !header_list::contains(list, "Content-Type") {
@@ -307,19 +337,44 @@ pub(crate) fn new_request<'gc, O: OpFront>(
                 }
             });
         }
-    } else if let Some(input_body) = input_body {
+    } else if input_has_body {
         let input = input_request.expect("a body came from a request");
-        if body::body_used(cx, Body::Request(input)) {
+        if data.body_used || matches!(init_taken.input_stream, BodyStreamState::Unusable { .. }) {
             return Err(construct_error(
                 "Cannot construct a Request with a Request object that has already been used.",
             ));
         }
-        // The input's body moves to the new request: the input is used.
-        cx.with_request_data(input, |data| data.body_used = true);
-        data.body = Some(input_body);
+        if input_is_stream && data.keepalive {
+            return Err(construct_error(
+                "keepalive cannot be used with a ReadableStream body.",
+            ));
+        }
+        data.body = input_body;
+        data.body_is_stream = input_is_stream;
+        data.body_used = false;
+        let request = cx.create_request(context, data, headers, signal);
+        op.copy_body_stream(
+            cx.request_body_stream_edge(input),
+            cx.request_body_stream_edge(request),
+        );
+        // The input's body moves to the new request; release the static
+        // payload and keep `body_is_stream = true` for the disturbed, locked
+        // dummy stream installed once the DOM operation ends.
+        cx.with_request_data(input, |input_data| {
+            input_data.body = None;
+            input_data.body_is_stream = true;
+            input_data.body_used = true;
+        });
+        return Ok(ConstructedRequest {
+            request,
+            moved_input: Some(input),
+        });
     }
     data.body_used = false;
-    Ok(cx.create_request(context, data, headers, signal))
+    Ok(ConstructedRequest {
+        request: cx.create_request(context, data, headers, signal),
+        moved_input: None,
+    })
 }
 
 fn string<'gc>(text: impl Into<std::borrow::Cow<'static, str>>) -> Result<DomStr<'gc>, ApiError> {
@@ -452,78 +507,89 @@ pub(crate) fn duplex<'gc>(
     string("half")
 }
 
-/// `clone()`: a used body is a `TypeError`; else a new request of the
-/// same data (the body's bytes shared), headers copied, a signal that
-/// follows this one's, in this one's realm.
-pub(crate) fn clone<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Request>,
-) -> Result<Gc<'gc, Request>, ApiError> {
-    if body::body_used(cx, Body::Request(this)) {
+/// `clone()`: an unusable body (locked or disturbed) is a `TypeError`; else a
+/// new request of the same data, headers copied, a dependent signal in this
+/// request's realm, and teed `body_stream` branches when a stream is present.
+pub(crate) fn clone<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Request>,
+) -> Result<Persistent<Request>, ApiError> {
+    let body = BodyRoot::Request(this);
+    let (src_root, stream_state, unusable) = body::check_usable(host, &body);
+    if unusable {
         return Err(ApiError::type_error(
             "Failed to execute 'clone' on 'Request': Request body is already used",
         ));
     }
-    let context = cx.request_context(this);
-    let data = cx.with_request_data(this, |data| data.clone());
-    let guard = cx.headers_guard(cx.request_headers(this));
-    let headers = cx.create_headers(guard);
-    let list = cx.with_header_list(cx.request_headers(this), |list| list.clone());
-    cx.with_header_list(headers, |own| *own = list);
-    let signal = cx.create_dependent_abort_signal(context, &[cx.request_signal(this)]);
-    Ok(cx.create_request(context, data, headers, signal))
+    let BodyRoot::Request(this) = body else {
+        unreachable!();
+    };
+    let (cloned, dst_root) = host.mutate(|cx| {
+        let this = this.get(cx.gc);
+        let context = cx.request_context(this);
+        let data = cx.with_request_data(this, |data| data.clone());
+        let guard = cx.headers_guard(cx.request_headers(this));
+        let headers = cx.create_headers(guard);
+        let list = cx.with_header_list(cx.request_headers(this), |list| list.clone());
+        cx.with_header_list(headers, |own| *own = list);
+        let signal = cx.create_dependent_abort_signal(context, &[cx.request_signal(this)]);
+        let cloned = cx.create_request(context, data, headers, signal);
+        (
+            Persistent::new(cx.gc, cloned),
+            cx.root_object(dom::ObjectRef::Request(cloned)),
+        )
+    });
+    if stream_state == BodyStreamState::Readable {
+        host.tee_body_stream(&src_root, &dst_root)?;
+    }
+    Ok(cloned)
 }
 
-pub(crate) fn body_used<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Request>,
+pub(crate) fn body_used<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Request>,
 ) -> Result<bool, ApiError> {
-    Ok(body::body_used(cx, Body::Request(this)))
+    Ok(body::body_used(host, &BodyRoot::Request(this)))
 }
 
-pub(crate) fn text<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Request>,
-) -> Result<crate::typed::BodyOutcome<DomString>, ApiError> {
-    body::text(op, cx, Body::Request(this))
+pub(crate) fn text<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Request>,
+) -> Result<BodyOutcome<DomString>, ApiError> {
+    body::text(host, &BodyRoot::Request(this))
 }
 
-pub(crate) fn json<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Request>,
-) -> Result<crate::typed::BodyOutcome<DomString>, ApiError> {
-    body::json(op, cx, Body::Request(this))
+pub(crate) fn json<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Request>,
+) -> Result<BodyOutcome<DomString>, ApiError> {
+    body::json(host, &BodyRoot::Request(this))
 }
 
-pub(crate) fn array_buffer<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Request>,
-) -> Result<crate::typed::BodyOutcome<Vec<u8>>, ApiError> {
-    body::bytes(op, cx, Body::Request(this), "arrayBuffer", false)
+pub(crate) fn array_buffer<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Request>,
+) -> Result<BodyOutcome<Vec<u8>>, ApiError> {
+    body::bytes(host, &BodyRoot::Request(this), "arrayBuffer", false)
 }
 
-pub(crate) fn bytes<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Request>,
-) -> Result<crate::typed::BodyOutcome<Vec<u8>>, ApiError> {
-    body::bytes(op, cx, Body::Request(this), "bytes", true)
+pub(crate) fn bytes<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Request>,
+) -> Result<BodyOutcome<Vec<u8>>, ApiError> {
+    body::bytes(host, &BodyRoot::Request(this), "bytes", true)
 }
 
-pub(crate) fn blob<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Request>,
-) -> Result<Gc<'gc, dom::Blob>, ApiError> {
-    body::blob(cx, Body::Request(this))
+pub(crate) fn blob<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Request>,
+) -> Result<BodyOutcome<Persistent<dom::Blob>>, ApiError> {
+    body::blob(host, &BodyRoot::Request(this))
 }
 
-pub(crate) fn form_data<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Request>,
-) -> Result<crate::typed::BodyOutcome<Gc<'gc, dom::FormData>>, ApiError> {
-    body::form_data(op, cx, Body::Request(this))
+pub(crate) fn form_data<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Request>,
+) -> Result<BodyOutcome<Persistent<dom::FormData>>, ApiError> {
+    body::form_data(host, &BodyRoot::Request(this))
 }

@@ -1,68 +1,98 @@
 //! Fetch's body mixin (https://fetch.spec.whatwg.org/#body-mixin, Blink's
-//! `core/fetch/body.cc`), which `Request` and `Response` share: a body is
-//! whole bytes, read at most once (no streams). "Extract" a body of what script gave, and "consume" one: its
-//! bytes as text, JSON (parsed by the front end), a buffer, a view or a
-//! blob, the promise resolved at once.
+//! `core/fetch/body.cc`), shared by `Request` and `Response`. Static `BodyData`
+//! stays unmaterialized until `.body` is accessed so existing inline/blob fast
+//! paths avoid JS stream allocations; once a `body_stream` slot is populated
+//! (either lazily or from a caller-supplied `ReadableStream`), disturbed/locked
+//! state and consumption delegate to the front end's stream hooks.
 
-use dom::{BodyData, DomString, Request, Response};
-use elise::Gc;
+use dom::{BodyData, DomString, ExecutionContext, ObjectRef, ObjectRoot, Request, Response};
+use elise::Persistent;
 use protocol::header_list;
 
-use crate::blob::{BlobReadKind, start_promise_blob_read};
-use crate::typed::{BodyArg, BodyOutcome, OpFront};
+use crate::blob::{BlobReadKind, start_promise_blob_read_host};
+use crate::typed::{BodyArg, BodyOutcome, BodyStreamState, OpFront, ScriptHost};
 use crate::{ApiCx, ApiError};
 
-/// What has a body: a `Request` or a `Response`.
-#[derive(Clone, Copy)]
-pub(crate) enum Body<'gc> {
-    Request(Gc<'gc, Request>),
-    Response(Gc<'gc, Response>),
+/// Result of Fetch's body extraction for a non-null [`BodyArg`].
+pub(crate) enum ExtractedBody {
+    Static(BodyData, Option<String>),
+    Stream,
 }
 
-impl<'gc> Body<'gc> {
-    /// Whether it has a body (not a null one), and whether that was read.
-    fn state(self, cx: &ApiCx<'_, 'gc>) -> (bool, bool) {
+/// Rooted `Request` or `Response` passed to `#[calls_script]` body mixin ops.
+pub(crate) enum BodyRoot {
+    Request(Persistent<Request>),
+    Response(Persistent<Response>),
+}
+
+impl BodyRoot {
+    fn interface(&self) -> &'static str {
         match self {
-            Body::Request(request) => {
-                cx.with_request_data(request, |data| (data.body.is_some(), data.body_used))
-            }
-            Body::Response(response) => {
-                cx.with_response_data(response, |data| (data.body.is_some(), data.body_used))
-            }
+            Self::Request(_) => "Request",
+            Self::Response(_) => "Response",
         }
     }
 
-    /// Marks the body read and gives its payload; none for a null body.
-    fn take(self, cx: &ApiCx<'_, 'gc>) -> Option<BodyData> {
-        let take = |body: &mut Option<BodyData>, used: &mut bool| {
-            *used = body.is_some();
+    pub(crate) fn object_root<H: ScriptHost>(&self, host: &mut H) -> ObjectRoot {
+        host.read(|cx| match self {
+            Self::Request(req) => cx.root_object(ObjectRef::Request(req.get(cx.gc))),
+            Self::Response(res) => cx.root_object(ObjectRef::Response(res.get(cx.gc))),
+        })
+    }
+
+    /// Whether it has a body (static payload or external stream), and whether
+    /// its static flag marks it disturbed.
+    fn state(&self, cx: &ApiCx<'_, '_>) -> (bool, bool) {
+        match self {
+            Self::Request(request) => cx.with_request_data(request.get(cx.gc), |data| {
+                (data.body.is_some() || data.body_is_stream, data.body_used)
+            }),
+            Self::Response(response) => cx.with_response_data(response.get(cx.gc), |data| {
+                (data.body.is_some() || data.body_is_stream, data.body_used)
+            }),
+        }
+    }
+
+    fn context(&self, cx: &ApiCx<'_, '_>) -> Persistent<ExecutionContext> {
+        let context = match self {
+            Self::Request(request) => cx.request_context(request.get(cx.gc)),
+            Self::Response(response) => cx.response_context(response.get(cx.gc)),
+        };
+        Persistent::new(cx.gc, context)
+    }
+
+    /// Marks an unmaterialized static body read and returns its payload, or
+    /// `None` for a null body.
+    fn take_static(&self, cx: &ApiCx<'_, '_>) -> Option<BodyData> {
+        let take = |body: &mut Option<BodyData>, is_stream: bool, used: &mut bool| {
+            *used = body.is_some() || is_stream;
             body.clone()
         };
         match self {
-            Body::Request(request) => {
-                cx.with_request_data(request, |data| take(&mut data.body, &mut data.body_used))
-            }
-            Body::Response(response) => {
-                cx.with_response_data(response, |data| take(&mut data.body, &mut data.body_used))
-            }
+            Self::Request(request) => cx.with_request_data(request.get(cx.gc), |data| {
+                take(&mut data.body, data.body_is_stream, &mut data.body_used)
+            }),
+            Self::Response(response) => cx.with_response_data(response.get(cx.gc), |data| {
+                take(&mut data.body, data.body_is_stream, &mut data.body_used)
+            }),
         }
     }
 
     /// Its `Content-Type`, the values joined.
-    fn content_type(self, cx: &ApiCx<'_, 'gc>) -> String {
+    fn content_type(&self, cx: &ApiCx<'_, '_>) -> String {
         let headers = match self {
-            Body::Request(request) => cx.request_headers(request),
-            Body::Response(response) => cx.response_headers(response),
+            Self::Request(request) => cx.request_headers(request.get(cx.gc)),
+            Self::Response(response) => cx.response_headers(response.get(cx.gc)),
         };
         cx.with_header_list(headers, |list| header_list::get(list, "Content-Type"))
             .unwrap_or_default()
     }
 
     /// Its `Content-Type` header values in order (for MIME type extraction).
-    fn content_type_values(self, cx: &ApiCx<'_, 'gc>) -> Vec<String> {
+    fn content_type_values(&self, cx: &ApiCx<'_, '_>) -> Vec<String> {
         let headers = match self {
-            Body::Request(request) => cx.request_headers(request),
-            Body::Response(response) => cx.response_headers(response),
+            Self::Request(request) => cx.request_headers(request.get(cx.gc)),
+            Self::Response(response) => cx.response_headers(response.get(cx.gc)),
         };
         cx.with_header_list(headers, |list| {
             list.iter()
@@ -71,95 +101,157 @@ impl<'gc> Body<'gc> {
                 .collect()
         })
     }
+
+    /// Returns the abort error if this is a non-null static `Response` whose
+    /// originating `fetch()` signal has already aborted.
+    fn aborted_static_response(&self, cx: &ApiCx<'_, '_>) -> Option<ApiError> {
+        let Self::Response(response) = self else {
+            return None;
+        };
+        let response = response.get(cx.gc);
+        let has_static = cx.with_response_data(response, |d| d.body.is_some() && !d.body_is_stream);
+        if !has_static {
+            return None;
+        }
+        let signal = cx
+            .response_signal(response)
+            .filter(|&signal| cx.abort_reason(signal).is_some())?;
+        Some(ApiError::aborted(cx, signal))
+    }
 }
 
-/// Fetch's "extract" a body (the parts without a stream): its bytes, and
-/// the `Content-Type` it implies, if any (a buffer's has none, nor has a
-/// blob of no type).
+/// Fetch's "extract" a body: either static bytes paired with the implicit
+/// `Content-Type` (if any), or [`ExtractedBody::Stream`] (no implicit type).
 pub(crate) fn extract<'gc, O: OpFront>(
     op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     body: &BodyArg<O::Node>,
-) -> (BodyData, Option<String>) {
+) -> ExtractedBody {
     match body {
         BodyArg::Blob(blob) => {
             let data = cx.blob_data(op.object::<dom::Blob>(cx, blob));
             let content_type = (!data.type_().is_empty()).then(|| data.type_().to_owned());
-            (BodyData::from_blob(data), content_type)
+            ExtractedBody::Static(BodyData::from_blob(data), content_type)
         }
         BodyArg::FormData(form_data) => {
             let form_data = op.object::<dom::FormData>(cx, form_data);
             let (body, content_type) = crate::form_data::serialize_for_fetch(cx, form_data);
-            (body, Some(content_type))
+            ExtractedBody::Static(body, Some(content_type))
         }
-        BodyArg::Bytes(bytes) => (BodyData::from_bytes(bytes.as_slice().into()), None),
+        BodyArg::Bytes(bytes) => {
+            ExtractedBody::Static(BodyData::from_bytes(bytes.as_slice().into()), None)
+        }
         BodyArg::SearchParams(params) => {
             let params = op.object::<dom::UrlSearchParams>(cx, params);
             let text = cx.with_search_params(params, |list| crate::url::serialize(list));
-            (
+            ExtractedBody::Static(
                 BodyData::from_bytes(text.into_bytes().into()),
                 Some("application/x-www-form-urlencoded;charset=UTF-8".to_owned()),
             )
         }
-        BodyArg::String(text) => (
+        BodyArg::String(text) => ExtractedBody::Static(
             BodyData::from_bytes(text.as_bytes().into()),
             Some("text/plain;charset=UTF-8".to_owned()),
         ),
+        BodyArg::Stream(_) => ExtractedBody::Stream,
     }
 }
 
-/// `bodyUsed`: its body was read (Fetch's "disturbed").
-pub(crate) fn body_used<'gc>(cx: &ApiCx<'_, 'gc>, body: Body<'gc>) -> bool {
-    let (has_body, used) = body.state(cx);
-    has_body && used
+/// `bodyUsed`: whether the body is disturbed (locked alone remains `false`).
+pub(crate) fn body_used<H: ScriptHost>(host: &mut H, body: &BodyRoot) -> bool {
+    let target = body.object_root(host);
+    match host.body_stream_state(&target) {
+        BodyStreamState::Empty => host.read(|cx| {
+            let (has_body, used) = body.state(cx);
+            has_body && used
+        }),
+        BodyStreamState::Readable => false,
+        BodyStreamState::Unusable { disturbed, .. } => disturbed,
+    }
 }
 
-/// Fetch's "consume body", to its bytes: a body read already is a
-/// `TypeError`; a response's whose `fetch()` was aborted rejects with the
-/// reason (its stream errored); a null body is an empty one.
-fn consume<'gc>(cx: &ApiCx<'_, 'gc>, body: Body<'gc>, member: &str) -> Result<BodyData, ApiError> {
-    if body_used(cx, body) {
-        let interface = match body {
-            Body::Request(_) => "Request",
-            Body::Response(_) => "Response",
+/// Returns the observed [`BodyStreamState`] alongside whether `body` is
+/// unusable (disturbed or locked) per Fetch's "body is unusable".
+pub(crate) fn check_usable<H: ScriptHost>(
+    host: &mut H,
+    body: &BodyRoot,
+) -> (ObjectRoot, BodyStreamState, bool) {
+    let target = body.object_root(host);
+    let stream_state = host.body_stream_state(&target);
+    let unusable = match stream_state {
+        BodyStreamState::Empty => host.read(|cx| {
+            let (has_body, used) = body.state(cx);
+            has_body && used
+        }),
+        BodyStreamState::Readable => false,
+        BodyStreamState::Unusable { .. } => true,
+    };
+    (target, stream_state, unusable)
+}
+
+enum ConsumeSource {
+    Static(BodyData),
+    Stream(ObjectRoot),
+}
+
+fn consume<H: ScriptHost>(
+    host: &mut H,
+    body: &BodyRoot,
+    member: &str,
+) -> Result<ConsumeSource, ApiError> {
+    let (target, stream_state, unusable) = check_usable(host, body);
+    if unusable {
+        let reason = match stream_state {
+            BodyStreamState::Unusable {
+                locked: true,
+                disturbed: false,
+            } => "body stream is locked",
+            _ => "body stream already read",
         };
         return Err(ApiError::type_error(format!(
-            "Failed to execute '{member}' on '{interface}': body stream already read"
+            "Failed to execute '{member}' on '{}': {reason}",
+            body.interface()
         )));
     }
-    if let Body::Response(response) = body
-        && body.state(cx).0
-        && let Some(signal) = cx
-            .response_signal(response)
-            .filter(|&signal| cx.abort_reason(signal).is_some())
-    {
-        return Err(ApiError::aborted(cx, signal));
+    if let Some(error) = host.read(|cx| body.aborted_static_response(cx)) {
+        return Err(error);
     }
-    Ok(body
-        .take(cx)
-        .unwrap_or_else(|| BodyData::from_bytes(std::sync::Arc::from(&[][..]))))
+    if stream_state == BodyStreamState::Readable {
+        return Ok(ConsumeSource::Stream(target));
+    }
+    let payload = host.mutate(|cx| {
+        body.take_static(cx)
+            .unwrap_or_else(|| BodyData::from_bytes(std::sync::Arc::from(&[][..])))
+    });
+    Ok(ConsumeSource::Static(payload))
 }
 
-fn consume_async<'gc, O: OpFront, T>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    body: Body<'gc>,
+fn consume_async<H: ScriptHost, T>(
+    host: &mut H,
+    body: &BodyRoot,
     member: &str,
     kind: BlobReadKind,
-    package_inline: impl FnOnce(&[u8]) -> Result<T, ApiError>,
+    package_inline: impl FnOnce(&mut H, &[u8]) -> Result<T, ApiError>,
 ) -> Result<BodyOutcome<T>, ApiError> {
-    let payload = consume(cx, body, member)?;
-    match &payload {
-        BodyData::Bytes(bytes) => package_inline(bytes).map(BodyOutcome::Ready),
-        BodyData::Broken => Err(ApiError::type_error("Failed to read body")),
-        BodyData::Parts { .. } => {
-            let context = op
-                .current_context(cx)
-                .ok_or_else(|| ApiError::type_error("reading a body needs a realm"))?;
-            let blob = payload.to_blob_data(String::new());
-            let promise = start_promise_blob_read(op, cx, context, &blob, kind)?;
-            Ok(BodyOutcome::Pending(promise))
+    match consume(host, body, member)? {
+        ConsumeSource::Stream(target) => {
+            let promise = host.mutate(|cx| cx.new_promise_number());
+            Ok(BodyOutcome::PendingStream {
+                target,
+                promise,
+                kind,
+            })
         }
+        ConsumeSource::Static(payload) => match &payload {
+            BodyData::Bytes(bytes) => package_inline(host, bytes).map(BodyOutcome::Ready),
+            BodyData::Broken => Err(ApiError::type_error("Failed to read body")),
+            BodyData::Parts { .. } => {
+                let context = host.read(|cx| body.context(cx));
+                let blob = payload.to_blob_data(String::new());
+                let promise = start_promise_blob_read_host(host, context, &blob, kind)?;
+                Ok(BodyOutcome::Pending(promise))
+            }
+        },
     }
 }
 
@@ -170,32 +262,29 @@ fn utf8_decode(bytes: &[u8]) -> DomString {
 }
 
 /// `text()`.
-pub(crate) fn text<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    body: Body<'gc>,
+pub(crate) fn text<H: ScriptHost>(
+    host: &mut H,
+    body: &BodyRoot,
 ) -> Result<BodyOutcome<DomString>, ApiError> {
-    consume_async(op, cx, body, "text", BlobReadKind::BodyText, |bytes| {
+    consume_async(host, body, "text", BlobReadKind::BodyText, |_, bytes| {
         Ok(utf8_decode(bytes))
     })
 }
 
 /// `json()`: the text, which the front end parses.
-pub(crate) fn json<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    body: Body<'gc>,
+pub(crate) fn json<H: ScriptHost>(
+    host: &mut H,
+    body: &BodyRoot,
 ) -> Result<BodyOutcome<DomString>, ApiError> {
-    consume_async(op, cx, body, "json", BlobReadKind::BodyJson, |bytes| {
+    consume_async(host, body, "json", BlobReadKind::BodyJson, |_, bytes| {
         Ok(utf8_decode(bytes))
     })
 }
 
 /// `arrayBuffer()` and `bytes()`: a copy of the bytes, the buffer's.
-pub(crate) fn bytes<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    body: Body<'gc>,
+pub(crate) fn bytes<H: ScriptHost>(
+    host: &mut H,
+    body: &BodyRoot,
     member: &str,
     view: bool,
 ) -> Result<BodyOutcome<Vec<u8>>, ApiError> {
@@ -204,40 +293,54 @@ pub(crate) fn bytes<'gc, O: OpFront>(
     } else {
         BlobReadKind::BodyArrayBuffer
     };
-    consume_async(op, cx, body, member, kind, |bytes| Ok(bytes.to_vec()))
+    consume_async(host, body, member, kind, |_, bytes| Ok(bytes.to_vec()))
 }
 
-/// `blob()`: a new blob of the body (zero-copy and zero-IPC for inline bytes
-/// or a single remote blob slice), its type the `Content-Type` header value,
-/// lowercased.
-pub(crate) fn blob<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    body: Body<'gc>,
-) -> Result<Gc<'gc, dom::Blob>, ApiError> {
-    let type_ = crate::blob::normalize_type(&body.content_type(cx));
-    let payload = consume(cx, body, "blob")?;
-    Ok(cx.create_blob(payload.to_blob_data(type_)))
+/// `blob()`: zero-copy and zero-IPC for unmaterialized static bodies, or
+/// drained via native `ReadableStream` collection once materialized/streaming.
+pub(crate) fn blob<H: ScriptHost>(
+    host: &mut H,
+    body: &BodyRoot,
+) -> Result<BodyOutcome<Persistent<dom::Blob>>, ApiError> {
+    let content_type = crate::blob::normalize_type(&host.read(|cx| body.content_type(cx)));
+    match consume(host, body, "blob")? {
+        ConsumeSource::Stream(target) => {
+            let promise = host.mutate(|cx| cx.new_promise_number());
+            Ok(BodyOutcome::PendingStream {
+                target,
+                promise,
+                kind: BlobReadKind::BodyBlob { content_type },
+            })
+        }
+        ConsumeSource::Static(payload) => {
+            let blob = host.mutate(|cx| {
+                Persistent::new(cx.gc, cx.create_blob(payload.to_blob_data(content_type)))
+            });
+            Ok(BodyOutcome::Ready(blob))
+        }
+    }
 }
 
 /// `formData()`: consumes the body first (so rejections still disturb it),
 /// then parses per Fetch's "package data" using the extracted `Content-Type`.
-pub(crate) fn form_data<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    body: Body<'gc>,
-) -> Result<BodyOutcome<Gc<'gc, dom::FormData>>, ApiError> {
-    let values = body.content_type_values(cx);
+pub(crate) fn form_data<H: ScriptHost>(
+    host: &mut H,
+    body: &BodyRoot,
+) -> Result<BodyOutcome<Persistent<dom::FormData>>, ApiError> {
+    let values = host.read(|cx| body.content_type_values(cx));
     consume_async(
-        op,
-        cx,
+        host,
         body,
         "formData",
         BlobReadKind::BodyFormData {
             content_type_values: values.clone(),
         },
-        |bytes| {
-            let refs: Vec<&str> = values.iter().map(String::as_str).collect();
-            crate::form_data::parse_body_form_data(cx, &refs, bytes)
+        |host, bytes| {
+            host.mutate(|cx| {
+                let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+                crate::form_data::parse_body_form_data(cx, &refs, bytes)
+                    .map(|fd| Persistent::new(cx.gc, fd))
+            })
         },
     )
 }

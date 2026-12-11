@@ -78,6 +78,7 @@ const READ_REQ_TEE: i32 = 1;
 const READ_REQ_ASYNC_ITER: i32 = 2;
 pub(crate) const READ_REQ_PIPE: i32 = 3;
 pub(crate) const READ_REQ_BYTE_TEE: i32 = 4;
+pub(super) const READ_REQ_COLLECT_BYTES: i32 = 5;
 
 // --- ReadableStreamDefaultTee shared state record ---
 const TEE_STREAM: usize = 0;
@@ -412,6 +413,45 @@ pub(crate) fn is_readable_stream_locked(
     get_opt_obj(scope, stream, RS_READER).is_some()
 }
 
+pub(super) fn is_readable_stream_disturbed(
+    scope: &mut v8::PinScope<'_, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> bool {
+    get_bool(scope, stream, RS_DISTURBED)
+}
+
+pub(super) fn mark_readable_stream_disturbed(
+    scope: &mut v8::PinScope<'_, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) {
+    set_bool(scope, stream, RS_DISTURBED, true);
+}
+
+pub(super) fn mark_reader_closed_handled(
+    scope: &mut v8::PinScope<'_, '_>,
+    reader: v8::Local<'_, v8::Object>,
+) {
+    mark_stored_handled(scope, reader, READER_CLOSED_PROMISE);
+}
+
+/// Tees `stream` with `cloneForBranch2 = false` (dispatching to byte or default
+/// tee based on controller brand) without allocating an exposed JS array.
+pub(super) fn tee_readable_stream<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> Option<(v8::Local<'s, v8::Object>, v8::Local<'s, v8::Object>)> {
+    let controller = rs_controller(scope, stream)?;
+    if has_brand(
+        scope,
+        controller.into(),
+        Brand::ReadableByteStreamController,
+    ) {
+        super::byte::readable_byte_stream_tee_branches(scope, stream)
+    } else {
+        readable_stream_default_tee_branches(scope, stream)
+    }
+}
+
 pub(crate) fn get_num_read_requests(
     scope: &mut v8::PinScope<'_, '_>,
     stream: v8::Local<'_, v8::Object>,
@@ -504,6 +544,11 @@ pub(crate) fn run_read_request_chunk(
                 super::byte::byte_tee_read_chunk(scope, tee_state, chunk);
             }
         }
+        READ_REQ_COLLECT_BYTES => {
+            if let Ok(collect_state) = v8::Local::<v8::Object>::try_from(data) {
+                super::fetch_body::collect_on_chunk(scope, collect_state, chunk);
+            }
+        }
         _ => {}
     }
 }
@@ -547,6 +592,11 @@ pub(crate) fn run_read_request_close(
                 super::byte::byte_tee_read_close(scope, tee_state);
             }
         }
+        READ_REQ_COLLECT_BYTES => {
+            if let Ok(collect_state) = v8::Local::<v8::Object>::try_from(data) {
+                super::fetch_body::collect_on_close(scope, collect_state);
+            }
+        }
         _ => {}
     }
 }
@@ -584,6 +634,11 @@ pub(crate) fn run_read_request_error(
         READ_REQ_BYTE_TEE => {
             if let Ok(tee_state) = v8::Local::<v8::Object>::try_from(data) {
                 super::byte::byte_tee_read_error(scope, tee_state);
+            }
+        }
+        READ_REQ_COLLECT_BYTES => {
+            if let Ok(collect_state) = v8::Local::<v8::Object>::try_from(data) {
+                super::fetch_body::collect_on_error(scope, collect_state, error);
             }
         }
         _ => {}
@@ -1309,6 +1364,19 @@ fn readable_stream_default_tee<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     stream: v8::Local<'_, v8::Object>,
 ) -> Option<v8::Local<'s, v8::Array>> {
+    let (branch_1, branch_2) = readable_stream_default_tee_branches(scope, stream)?;
+    let ctx = relevant_context(scope, stream);
+    let cs = &mut v8::ContextScope::new(scope, ctx);
+    let out = v8::Array::new(cs, 2);
+    set_array_index(cs, out, 0, branch_1.into());
+    set_array_index(cs, out, 1, branch_2.into());
+    Some(out)
+}
+
+fn readable_stream_default_tee_branches<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> Option<(v8::Local<'s, v8::Object>, v8::Local<'s, v8::Object>)> {
     let reader = acquire_default_reader(scope, stream)?;
     let tee_state = new_record(scope, TEE_FIELDS)?;
     let (cancel_resolver, cancel_promise) = new_promise_pair(scope)?;
@@ -1338,10 +1406,7 @@ fn readable_stream_default_tee<'s>(
         upon_rejection(cs, closed_promise, on_reject);
     }
 
-    let out = v8::Array::new(cs, 2);
-    set_array_index(cs, out, 0, branch_1.into());
-    set_array_index(cs, out, 1, branch_2.into());
-    Some(out)
+    Some((branch_1, branch_2))
 }
 
 fn tee_pull<'s>(

@@ -5,12 +5,14 @@
 use std::sync::Arc;
 
 use dom::{DomString, ExecutionContext, HeadersGuard, Response, ResponseData, ResponseType};
-use elise::Gc;
+use elise::{Gc, Persistent};
 use protocol::header_list;
 
-use crate::body::{self, Body};
+use crate::body::{self, BodyRoot, ExtractedBody};
 use crate::interfaces::ResponseInit;
-use crate::typed::{BodyArg, DomStr, OpFront};
+use crate::typed::{
+    BodyArg, BodyOutcome, BodyStreamState, DomStr, FetchResponseInitTaken, OpFront, ScriptHost,
+};
 use crate::{ApiCx, ApiError};
 
 /// Fetch's "null body status": a response of one has no body.
@@ -40,7 +42,7 @@ fn initialize<'gc>(
     data: &mut ResponseData,
     headers: Gc<'gc, dom::Headers>,
     init: &ResponseInit,
-    body: Option<(dom::BodyData, Option<String>)>,
+    body: Option<ExtractedBody>,
     member: &str,
 ) -> Result<(), ApiError> {
     if !(200..=599).contains(&init.status) {
@@ -59,20 +61,29 @@ fn initialize<'gc>(
     if let Some(init) = &init.headers {
         crate::headers::fill(cx, headers, &crate::headers::pairs_init(&init.0))?;
     }
-    if let Some((bytes, content_type)) = body {
+    if let Some(body) = body {
         if is_null_body_status(init.status) {
             return Err(ApiError::type_error(format!(
                 "{member}: Response with null body status ({}) cannot have body",
                 init.status
             )));
         }
-        data.body = Some(bytes);
-        if let Some(content_type) = content_type {
-            cx.with_header_list(headers, |list| {
-                if !header_list::contains(list, "Content-Type") {
-                    header_list::append(list, "Content-Type", &content_type);
+        match body {
+            ExtractedBody::Static(bytes, content_type) => {
+                data.body = Some(bytes);
+                data.body_is_stream = false;
+                if let Some(content_type) = content_type {
+                    cx.with_header_list(headers, |list| {
+                        if !header_list::contains(list, "Content-Type") {
+                            header_list::append(list, "Content-Type", &content_type);
+                        }
+                    });
                 }
-            });
+            }
+            ExtractedBody::Stream => {
+                data.body = None;
+                data.body_is_stream = true;
+            }
         }
     }
     Ok(())
@@ -83,21 +94,36 @@ pub(crate) fn construct<'gc, O: OpFront>(
     op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     body: Option<&BodyArg<O::Node>>,
-    init: &ResponseInit,
+    init_taken: &FetchResponseInitTaken,
 ) -> Result<Gc<'gc, Response>, ApiError> {
     let context = crate::request::current_context(op, cx, "Response")?;
     let headers = cx.create_headers(HeadersGuard::Response);
-    let body = body.map(|body| body::extract(op, cx, body));
+    let stream_obj = match body {
+        Some(BodyArg::Stream(stream)) => {
+            if init_taken.body_stream != BodyStreamState::Readable {
+                return Err(ApiError::type_error(
+                    "Failed to construct 'Response': ReadableStream is locked or disturbed.",
+                ));
+            }
+            Some(stream)
+        }
+        _ => None,
+    };
+    let extracted = body.map(|body| body::extract(op, cx, body));
     let mut data = ResponseData::default();
     initialize(
         cx,
         &mut data,
         headers,
-        init,
-        body,
+        &init_taken.init,
+        extracted,
         "Failed to construct 'Response'",
     )?;
-    Ok(cx.create_response(context, data, headers))
+    let response = cx.create_response(context, data, headers);
+    if let Some(stream) = stream_obj {
+        op.set_body_stream(cx.response_body_stream_edge(response), stream);
+    }
+    Ok(response)
 }
 
 /// `Response.error()`: a network error, with immutable headers.
@@ -169,7 +195,7 @@ pub(crate) fn json_static<'gc, O: OpFront>(
 ) -> Result<Gc<'gc, Response>, ApiError> {
     let context = crate::request::current_context(op, cx, "Response")?;
     let headers = cx.create_headers(HeadersGuard::Response);
-    let body = (
+    let body = ExtractedBody::Static(
         dom::BodyData::from_bytes(Arc::from(data.as_bytes())),
         Some("application/json".to_owned()),
     );
@@ -250,80 +276,90 @@ pub(crate) fn headers<'gc>(
     Ok(cx.response_headers(this))
 }
 
-pub(crate) fn body_used<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Response>,
+pub(crate) fn body_used<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Response>,
 ) -> Result<bool, ApiError> {
-    Ok(body::body_used(cx, Body::Response(this)))
+    Ok(body::body_used(host, &BodyRoot::Response(this)))
 }
 
-/// `clone()`: a used body is a `TypeError`; else a new response of the
-/// same data (the body's bytes shared) and headers (copied, the same
-/// guard), and the same `fetch()`'s signal, in this one's realm.
-pub(crate) fn clone<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Response>,
-) -> Result<Gc<'gc, Response>, ApiError> {
-    if body::body_used(cx, Body::Response(this)) {
+/// `clone()`: an unusable body (locked or disturbed) is a `TypeError`; else a
+/// new response of the same data, headers copied (same guard), same `fetch()`
+/// signal, and teed `body_stream` branches when a stream is present.
+pub(crate) fn clone<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Response>,
+) -> Result<Persistent<Response>, ApiError> {
+    let body = BodyRoot::Response(this);
+    let (src_root, stream_state, unusable) = body::check_usable(host, &body);
+    if unusable {
         return Err(ApiError::type_error(
             "Failed to execute 'clone' on 'Response': Response body is already used",
         ));
     }
-    let data = cx.with_response_data(this, |data| data.clone());
-    let guard = cx.headers_guard(cx.response_headers(this));
-    let headers = cx.create_headers(guard);
-    let list = cx.with_header_list(cx.response_headers(this), |list| list.clone());
-    cx.with_header_list(headers, |own| *own = list);
-    let clone = cx.create_response(cx.response_context(this), data, headers);
-    if let Some(signal) = cx.response_signal(this) {
-        cx.set_response_signal(clone, signal);
+    let BodyRoot::Response(this) = body else {
+        unreachable!();
+    };
+    let (cloned, dst_root) = host.mutate(|cx| {
+        let this = this.get(cx.gc);
+        let data = cx.with_response_data(this, |data| data.clone());
+        let guard = cx.headers_guard(cx.response_headers(this));
+        let headers = cx.create_headers(guard);
+        let list = cx.with_header_list(cx.response_headers(this), |list| list.clone());
+        cx.with_header_list(headers, |own| *own = list);
+        let cloned = cx.create_response(cx.response_context(this), data, headers);
+        if let Some(signal) = cx.response_signal(this) {
+            cx.set_response_signal(cloned, signal);
+        }
+        (
+            Persistent::new(cx.gc, cloned),
+            cx.root_object(dom::ObjectRef::Response(cloned)),
+        )
+    });
+    if stream_state == BodyStreamState::Readable {
+        host.tee_body_stream(&src_root, &dst_root)?;
     }
-    Ok(clone)
+    Ok(cloned)
 }
 
-pub(crate) fn text<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Response>,
-) -> Result<crate::typed::BodyOutcome<DomString>, ApiError> {
-    body::text(op, cx, Body::Response(this))
+pub(crate) fn text<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Response>,
+) -> Result<BodyOutcome<DomString>, ApiError> {
+    body::text(host, &BodyRoot::Response(this))
 }
 
-pub(crate) fn json<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Response>,
-) -> Result<crate::typed::BodyOutcome<DomString>, ApiError> {
-    body::json(op, cx, Body::Response(this))
+pub(crate) fn json<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Response>,
+) -> Result<BodyOutcome<DomString>, ApiError> {
+    body::json(host, &BodyRoot::Response(this))
 }
 
-pub(crate) fn array_buffer<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Response>,
-) -> Result<crate::typed::BodyOutcome<Vec<u8>>, ApiError> {
-    body::bytes(op, cx, Body::Response(this), "arrayBuffer", false)
+pub(crate) fn array_buffer<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Response>,
+) -> Result<BodyOutcome<Vec<u8>>, ApiError> {
+    body::bytes(host, &BodyRoot::Response(this), "arrayBuffer", false)
 }
 
-pub(crate) fn bytes<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Response>,
-) -> Result<crate::typed::BodyOutcome<Vec<u8>>, ApiError> {
-    body::bytes(op, cx, Body::Response(this), "bytes", true)
+pub(crate) fn bytes<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Response>,
+) -> Result<BodyOutcome<Vec<u8>>, ApiError> {
+    body::bytes(host, &BodyRoot::Response(this), "bytes", true)
 }
 
-pub(crate) fn blob<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Response>,
-) -> Result<Gc<'gc, dom::Blob>, ApiError> {
-    body::blob(cx, Body::Response(this))
+pub(crate) fn blob<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Response>,
+) -> Result<BodyOutcome<Persistent<dom::Blob>>, ApiError> {
+    body::blob(host, &BodyRoot::Response(this))
 }
 
-pub(crate) fn form_data<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, Response>,
-) -> Result<crate::typed::BodyOutcome<Gc<'gc, dom::FormData>>, ApiError> {
-    body::form_data(op, cx, Body::Response(this))
+pub(crate) fn form_data<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<Response>,
+) -> Result<BodyOutcome<Persistent<dom::FormData>>, ApiError> {
+    body::form_data(host, &BodyRoot::Response(this))
 }

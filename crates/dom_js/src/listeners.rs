@@ -659,6 +659,18 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
             .start_read(handle, offset, len, pending)
     }
 
+    fn body_stream_state(&mut self, target: &dom::ObjectRoot) -> dom_api::typed::BodyStreamState {
+        crate::streams::body_stream_state(self.scope.scope(), target)
+    }
+
+    fn tee_body_stream(
+        &mut self,
+        src: &dom::ObjectRoot,
+        dst: &dom::ObjectRoot,
+    ) -> Result<(), dom_api::ApiError> {
+        crate::streams::tee_body_stream(self.scope.scope(), src, dst)
+    }
+
     fn cancel_remote_blob_read(&mut self, read_id: u64) {
         self.scope
             .state_mut()

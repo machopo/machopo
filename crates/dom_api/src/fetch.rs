@@ -24,8 +24,7 @@ use elise::{Gc, Persistent};
 use protocol::header_list;
 use protocol::network::{CredentialsMode, ResponseTainting, cors_filtered_headers};
 
-use crate::interfaces::RequestInit;
-use crate::typed::{OpFront, RequestInput, ScriptHost};
+use crate::typed::{FetchRequestInitTaken, FetchStartOutcome, OpFront, RequestInput, ScriptHost};
 use crate::{ApiCx, ApiError};
 
 /// Pull-driven outcome shared by streaming `Blob` and `fetch()` response reads.
@@ -105,8 +104,8 @@ pub(crate) fn fetch<'gc, O: OpFront>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Window>,
     input: RequestInput<'_, 'gc>,
-    init: &RequestInit<O::Node>,
-) -> Result<u64, ApiError> {
+    init: &FetchRequestInitTaken<O::Node>,
+) -> Result<FetchStartOutcome, ApiError> {
     let document = cx.window_document(this);
     let initiator = crate::frame::origin(cx, document);
     let client = (Some(cx.node_id(document)), initiator);
@@ -120,8 +119,8 @@ pub(crate) fn worker_fetch<'gc, O: OpFront>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, WorkerGlobalScope>,
     input: RequestInput<'_, 'gc>,
-    init: &RequestInit<O::Node>,
-) -> Result<u64, ApiError> {
+    init: &FetchRequestInitTaken<O::Node>,
+) -> Result<FetchStartOutcome, ApiError> {
     let initiator = Some(cx.worker_global_origin(this).clone());
     start(
         op,
@@ -143,26 +142,50 @@ fn start<'gc, O: OpFront>(
     context: Gc<'gc, ExecutionContext>,
     client: (Option<NodeId>, Option<url::Origin>),
     input: RequestInput<'_, 'gc>,
-    init: &RequestInit<O::Node>,
-) -> Result<u64, ApiError> {
-    let request = crate::request::new_request(op, cx, context, input, init)?;
+    init: &FetchRequestInitTaken<O::Node>,
+) -> Result<FetchStartOutcome, ApiError> {
+    let constructed = crate::request::new_request(op, cx, context, input, init)?;
+    let request = constructed.request;
+    let moved_input = constructed.moved_input.map(|r| Persistent::new(cx.gc, r));
+    let reject = |error: ApiError, moved_input| {
+        Ok(FetchStartOutcome {
+            result: Err(error),
+            moved_input,
+            disturb_request: None,
+        })
+    };
     let signal = cx.request_signal(request);
     // Aborted already: the promise rejects with the reason, nothing goes.
     if cx.abort_reason(signal).is_some() {
-        return Err(ApiError::aborted(cx, signal));
+        return reject(ApiError::aborted(cx, signal), moved_input);
     }
     let data = cx.with_request_data(request, |data| data.clone());
-    let url = url::Url::parse(&data.url).map_err(|_| failed_to_fetch())?;
+    if data.body_is_stream {
+        return reject(
+            ApiError::type_error(
+                "Failed to fetch: ReadableStream request bodies are not supported.",
+            ),
+            moved_input,
+        );
+    }
+    let url = match url::Url::parse(&data.url) {
+        Ok(url) => url,
+        Err(_) => return reject(failed_to_fetch(), moved_input),
+    };
     match url.scheme() {
         "data" | "http" | "https" | "blob" => {}
         "file" => {
-            return Err(ApiError::type_error(format!(
-                "Failed to fetch: URL scheme \"file\" is not supported ({url})"
-            )));
+            return reject(
+                ApiError::type_error(format!(
+                    "Failed to fetch: URL scheme \"file\" is not supported ({url})"
+                )),
+                moved_input,
+            );
         }
         // A scheme fetch doesn't load.
-        _ => return Err(failed_to_fetch()),
+        _ => return reject(failed_to_fetch(), moved_input),
     }
+    let disturb_request = data.body.is_some().then(|| Persistent::new(cx.gc, request));
     // Headers of one name go as one, their values joined, in the name's
     // first case (Blink's `FetchHeaderList` does the same for the network).
     let headers = cx.with_header_list(cx.request_headers(request), |list| {
@@ -224,7 +247,11 @@ fn start<'gc, O: OpFront>(
         use_cors_preflight: false,
         is_xhr: false,
     }));
-    Ok(promise)
+    Ok(FetchStartOutcome {
+        result: Ok(promise),
+        moved_input,
+        disturb_request,
+    })
 }
 
 /// Resolves a Window document's HTTP(S) referrer source URL (W3C Referrer
@@ -396,6 +423,7 @@ fn make_response<'gc>(
                 // Streaming bodies are bound onto `Response`'s stream slot once wired.
                 FetchedResponseBody::Stream(_) => None,
             }),
+        body_is_stream: false,
         body_used: false,
     };
     cx.create_response(context, data, immutable)

@@ -1935,6 +1935,72 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.finish_resolved_constructor(definition));
     }
 
+    fn inspect_readable_stream(
+        &mut self,
+        stream: &v8::Local<'s, v8::Object>,
+    ) -> dom_api::typed::BodyStreamState {
+        let stream = *stream;
+        self.info.with_scope(|mut scope, _| {
+            crate::streams::inspect_readable_stream(scope.scope(), stream.into())
+        })
+    }
+
+    fn inspect_readable_stream_arg(&mut self, index: usize) -> dom_api::typed::BodyStreamState {
+        if index >= K::length(&self.info) {
+            return dom_api::typed::BodyStreamState::Empty;
+        }
+        let value = K::arg(&self.info, index);
+        self.info.with_scope(|mut scope, _| {
+            crate::streams::inspect_readable_stream(scope.scope(), value)
+        })
+    }
+
+    fn inspect_request_body_stream(&mut self, index: usize) -> dom_api::typed::BodyStreamState {
+        if index >= K::length(&self.info) {
+            return dom_api::typed::BodyStreamState::Empty;
+        }
+        let value = K::arg(&self.info, index);
+        let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
+            return dom_api::typed::BodyStreamState::Empty;
+        };
+        let target = {
+            let (state, mut no_gc) = self.info.state();
+            state.dom.read(|cx| {
+                no_gc
+                    .unwrap::<dom::Request>(cx.gc, object)
+                    .map(|req| cx.root_object(dom::ObjectRef::Request(req)))
+            })
+        };
+        let Some(target) = target else {
+            return dom_api::typed::BodyStreamState::Empty;
+        };
+        self.info
+            .with_scope(|mut scope, _| crate::streams::body_stream_state(scope.scope(), &target))
+    }
+
+    fn install_dummy_body_stream(&mut self, request: &Persistent<dom::Request>) {
+        self.info.with_scope(|mut scope, _| {
+            crate::streams::install_dummy_body_stream(scope.scope(), request)
+        });
+    }
+
+    fn disturb_and_lock_body_stream(&mut self, request: &Persistent<dom::Request>) {
+        self.info.with_scope(|mut scope, _| {
+            crate::streams::disturb_and_lock_body_stream(scope.scope(), request)
+        });
+    }
+
+    fn start_body_stream_read(
+        &mut self,
+        target: &dom::ObjectRoot,
+        promise: u64,
+        kind: dom_api::BlobReadKind,
+    ) {
+        self.info.with_scope(|mut scope, _| {
+            crate::streams::start_body_stream_read(scope.scope(), target, promise, kind);
+        });
+    }
+
     /// An event handler's source compiled, by the whole front end.
     fn compile_event_handler(&mut self, target: &dom::TargetRoot, event_type: dom::NameId) {
         self.with_scoped(|scoped| scoped.compile_event_handler(target, event_type));
@@ -2718,6 +2784,35 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
             );
         });
     }
+
+    fn start_remote_blob_read(
+        &mut self,
+        handle: dom::RemoteBlob,
+        offset: u64,
+        len: u64,
+        pending: dom_api::PendingRemoteBlobRead,
+    ) -> Option<u64> {
+        self.info
+            .state_mut()
+            .0
+            .caches
+            .blob_reads
+            .start_read(handle, offset, len, pending)
+    }
+
+    fn body_stream_state(&mut self, target: &dom::ObjectRoot) -> dom_api::typed::BodyStreamState {
+        self.info
+            .with_scope(|mut scope, _| crate::streams::body_stream_state(scope.scope(), target))
+    }
+
+    fn tee_body_stream(
+        &mut self,
+        src: &dom::ObjectRoot,
+        dst: &dom::ObjectRoot,
+    ) -> Result<(), ApiError> {
+        self.info
+            .with_scope(|mut scope, _| crate::streams::tee_body_stream(scope.scope(), src, dst))
+    }
 }
 
 impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
@@ -2865,6 +2960,21 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
         self.caches
             .blob_reads
             .start_read(handle, offset, len, pending)
+    }
+
+    fn set_body_stream(&mut self, edge: &JsEdge, stream: &v8::Local<'s, v8::Object>) {
+        self.no_gc.set_strong(edge, *stream);
+    }
+
+    fn copy_body_stream(&mut self, from: &JsEdge, to: &JsEdge) -> bool {
+        if let Some(value) = self.no_gc.strong_value(from)
+            && let Ok(object) = v8::Local::<v8::Object>::try_from(value)
+        {
+            self.no_gc.set_strong(to, object);
+            true
+        } else {
+            false
+        }
     }
 
     #[inline(always)]

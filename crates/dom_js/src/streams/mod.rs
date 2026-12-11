@@ -11,6 +11,7 @@
 
 mod byte;
 pub(crate) mod common;
+mod fetch_body;
 mod pipe;
 mod queuing;
 mod readable;
@@ -19,4 +20,9 @@ mod transform;
 mod writable;
 
 pub(crate) use common::{StreamsCache, install};
+pub(crate) use fetch_body::{
+    body_stream_state, disturb_and_lock_body_stream, inspect_readable_stream,
+    install_dummy_body_stream, install_request_body_getter, install_response_body_getter,
+    start_body_stream_read, tee_body_stream,
+};
 pub(crate) use source::{finish_remote_blob_pull, install_blob_methods};
