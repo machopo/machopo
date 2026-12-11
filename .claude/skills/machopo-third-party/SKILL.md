@@ -42,7 +42,7 @@ description: >-
 1. 在各自 repo 的 `main` 上修改（`elise`：`https://github.com/wusyong/elise`；`sunaba`：`https://github.com/wusyong/sunaba`），照各自的 docs/contributing.md 執行測試與檢查：
    - `elise`：`cargo test --workspace`、`scripts/sanity.py`、改到部分的 `scripts/test.py`（models、fuzz、verus、miri）；測試缺口記在它的 docs/testing.md。
    - `sunaba`：在改到的每個 OS 跑 `cargo test`、clippy（帶與不帶預設 feature）、`cargo fmt --check`、`scripts/sanity.py`，push 後等三平台 CI 通過；測試缺口記在它的 docs/testing.md。
-2. 發 release 前要在 machopo 裡試，照根目錄 `README.md` 在上一層 `.cargo/config.toml` 用 `[patch.crates-io]` 指向旁邊 checkout（`elise` 須同時 patch `elise` 和 `elise-derive`，machopo 與 wasmtime fork 一起換）；此時 `Cargo.lock` 的變動**不要 commit**。
+2. 發 release 前要在 machopo 裡試，照 `docs/README.md` 的「改 elise 或 sunaba」在上一層 `.cargo/config.toml` 用 `[patch.crates-io]` 指向旁邊 checkout（`elise` 須同時 patch `elise` 和 `elise-derive`，machopo 與 wasmtime fork 一起換）；此時 `Cargo.lock` 的變動**不要 commit**。
 3. 弄壞它的 mutation test 照樣寫在 machopo 的 RFC 裡，用 `test.py mutate`（patch 到 checkout 時，`file` 寫 checkout 底下路徑，`test` 用 `cargo test --manifest-path` 指過去或用 machopo 測試）。
 4. 發版後（不相容改動升 `0.x` 第二位，同時改 workspace `Cargo.toml`；`elise-derive` 與 `elise` 同版且先發 `elise-derive`；`elise` 升第二位時連同 wasmtime fork 裡 `wasmtime` crate 的 `Cargo.toml` 一起改，push fork 後更新 machopo `Cargo.toml` 的 wasmtime `rev`），拿掉 `[patch.crates-io]`、執行 `cargo update -p <名稱>`，將 `Cargo.lock` 與用到新版的改動一起 commit。
 5. renderer 的 sandbox policy 照舊在 machopo 的 `shell`（`renderer_sandbox`）改，再跑 `renderer_sandbox_*` 和 `ipc` 測試。

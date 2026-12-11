@@ -10,89 +10,6 @@ doesn't do yet), `docs/testing.md` (the kinds of tests and how to run them)
 and `rfcs/README.md` (the features since the MVP, each an RFC);
 `docs/README.md` says what each document holds.
 
-## Getting the dependencies
-
-`cargo build` fetches what machopo builds against: crates.io's crates,
-and our forks of rusty_v8, taffy, vello and wasmtime, which `Cargo.toml`
-depends on by git, each at a commit of its `machopo` branch (rusty_v8's
-at a commit made of one: below). What the tests and benchmarks read is
-checked out next to the repo, in `../third_party/`, each at the commit
-`third_party.toml` pins:
-
-```text
-<some directory>/
-  machopo/          this repository
-  third_party/
-    wpt/            web-platform-tests, upstream, never changed
-    speedometer/    Speedometer 3.1, upstream
-    blink_perf/     Chromium's third_party/blink/perf_tests, upstream (a download)
-```
-
-```sh
-python3 scripts/ci.py third-party   # clone what's missing, move the rest to the pinned commits
-```
-
-It leaves a checkout with work of its own alone, and says so. Every
-`test.py` command runs it first.
-
-The forks are developed on their `machopo` branches
-([rusty_v8](https://github.com/wusyong/rusty_v8), whose `v8` submodule is
-our fork of V8, [taffy](https://github.com/wusyong/taffy),
-[vello](https://github.com/wusyong/vello),
-[wasmtime](https://github.com/wusyong/wasmtime), each with a
-`README.machopo.md`). To change one, check it out and build machopo
-against the checkout:
-
-```sh
-python3 scripts/ci.py fork vello         # a whole clone in ../third_party/vello, patched in
-python3 scripts/ci.py fork               # which forks are patched in, and their checkouts against the pins
-python3 scripts/ci.py fork --off vello   # back to the commit Cargo.toml pins
-```
-
-The patch is in the `.cargo/config.toml` of the repo's parent, and
-changes `Cargo.lock` while it is there: don't commit that. A change lands
-by pushing the fork, then moving its `rev` in `Cargo.toml` (and
-`Cargo.lock`) to the pushed commit. taffy's and vello's commits since
-their upstream (`upstream_rev` in `third_party.toml`) are also patches in
-`patches/<name>/`, exported from the checkout with `python3 scripts/ci.py
-patches <name>`; `ci.py third-party` checks that they give the pinned
-commit (fetching the two commits when there is no checkout).
-
-machopo's own projects aren't checked out here: machopo builds against
-their crates.io releases, which `Cargo.lock` pins. They are elise, the
-DOM's GC ([github.com/wusyong/elise](https://github.com/wusyong/elise);
-the wasmtime fork builds against the same release, as a store borrows the
-DOM's heap), and sunaba, the process's sandbox
-([github.com/wusyong/sunaba](https://github.com/wusyong/sunaba); the
-renderer's policy is `shell`'s). A change to one is tried in machopo before
-it is released by patching the dependency to a checkout of it in
-`third_party/`, in a `.cargo/config.toml` in `<some directory>/` (the
-repo's own is committed; a path there is from `<some directory>/`):
-
-```toml
-[patch.crates-io]
-elise = { path = "third_party/elise/crates/elise" }
-elise-derive = { path = "third_party/elise/crates/elise-derive" }
-sunaba = { path = "third_party/sunaba" }
-```
-
-It patches every checkout of machopo in `<some directory>/` and the
-wasmtime fork's own builds, and changes `Cargo.lock` while it is there:
-take it out, and commit the lock only with the release it pins (`cargo
-update -p elise -p elise-derive`, or `-p sunaba`).
-
-V8 isn't built locally: the `v8` crate's build script downloads the V8
-that our rusty_v8 fork's CI built, from the fork's GitHub Releases
-(`RUSTY_V8_MIRROR` in `.cargo/config.toml`; cached in
-`~/.cargo/.rusty_v8`). Prebuilt for Linux x86-64, macOS arm64 and
-Windows x86-64 (release only). So `Cargo.toml` pins not a `machopo`
-commit of the fork but a commit of its `machopo-crate` branch, made of
-one by the fork's CI: the commit's own files, without V8's and
-Chromium's submodules (gigabytes), with the few V8 headers `bindings`
-reads, and with the release whose prebuilt V8 it goes with
-(`machopo-prebuilt-tag`); the commit's message names the `machopo`
-commit (`Source:`).
-
 ## Building and running
 
 The toolchain is pinned (`rust-toolchain.toml`); rustup installs it.
@@ -130,27 +47,33 @@ change runs the directories it touches.
 `python3 scripts/features.py` lists the web platform features machopo lacks,
 by how much of the web uses them (`target/features/priority.md`).
 
-## Working on the V8 fork
+## Dependencies and forks
 
-`python3 scripts/ci.py fork rusty_v8` checks the fork out at the
-`machopo` commit the pinned crate commit names, with all of its
-submodules (a few GB), and patches it in. The checkout has no
-`machopo-prebuilt-tag`: build with `RUSTY_V8_MIRROR_TAG` set to the
-release it says, or, to change rusty_v8's C++ or V8 itself, with a V8
-built from it:
+`cargo build` fetches everything it builds: crates.io's crates, and our
+forks of [rusty_v8](https://github.com/wusyong/rusty_v8) (V8 itself comes
+prebuilt from its releases, for Linux x86-64, macOS arm64 and Windows
+x86-64; elsewhere, build it with `ci.py v8`, below),
+[taffy](https://github.com/wusyong/taffy),
+[vello](https://github.com/wusyong/vello) and
+[wasmtime](https://github.com/wusyong/wasmtime), as git dependencies at
+the commits `Cargo.toml` pins (rusty_v8's is one its CI makes without
+V8's sources). The tests and benchmarks also read WPT, Speedometer and
+Blink's perf tests, which `ci.py third-party` checks out in
+`../third_party/` at the commits `third_party.toml` pins (`test.py` runs
+it first). To change a fork, `ci.py fork` checks it out there and builds
+machopo against it; the change lands by pushing the fork and moving
+`rev` in `Cargo.toml`, as its `README.machopo.md` says (rusty_v8's
+releases too). machopo's own elise and sunaba are crates.io releases:
+try a change to one with a `[patch.crates-io]` in a `.cargo/config.toml`
+in the repo's parent directory (`docs/README.md` has the lines).
 
 ```sh
-python3 scripts/ci.py v8                   # debug and release V8, into ../third_party/rusty_v8_artifacts
-export RUSTY_V8_ARCHIVE=$PWD/../third_party/rusty_v8_artifacts   # link it instead of the prebuilt
+python3 scripts/ci.py third-party        # ../third_party at the pinned commits
+python3 scripts/ci.py fork vello         # check a fork out in ../third_party and build against it
+python3 scripts/ci.py fork --off vello   # back to the pinned commit (don't commit Cargo.lock in between)
+python3 scripts/ci.py v8                 # after `fork rusty_v8`: build V8 from the checkout, then link
+                                         # it with RUSTY_V8_ARCHIVE=$PWD/../third_party/rusty_v8_artifacts
 ```
-
-On macOS, bindgen needs libclang 21.1+ (`brew install llvm`); sccache, if
-it's on the `PATH`, caches V8's objects. A change the prebuilt V8 holds
-(the C++, `Cargo.toml`, the `v8` submodule) needs a new release of the
-fork, which ends with its crate commit; a change to its Rust alone needs
-only a crate commit, for the last release. Either way `Cargo.toml`'s `v8`
-`rev` then moves to the crate commit: see the fork's `README.machopo.md`,
-"Releases".
 
 ## License
 
