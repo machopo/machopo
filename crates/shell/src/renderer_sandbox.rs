@@ -888,6 +888,20 @@ pub mod linux {
         ] {
             policy.allow_when(libc::SYS_madvise, &[Arg::int(2, Test::Equals(int(advice)))]);
         }
+        // AWS-LC, before its first random number (a key `crypto.subtle`
+        // generates), asks that a page be wiped in a child, to tell a
+        // fork by, having first given an advice that is none (-1, as an
+        // `int`) to see `madvise` refuse it. Both are refused, not fatal,
+        // as Chromium's sandbox refuses the advice it doesn't list
+        // (`EPERM`): it then goes without, and a renderer makes no
+        // process to tell.
+        for advice in [u64::from(u32::MAX), int(libc::MADV_WIPEONFORK)] {
+            policy.fail_when(
+                libc::SYS_madvise,
+                &[Arg::int(2, Test::Equals(advice))],
+                libc::EPERM,
+            );
+        }
 
         // Its own limits, read.
         policy.allow_when(

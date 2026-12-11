@@ -8,7 +8,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::automation_pipe::{Browser, renderer_pids, script};
+use crate::automation_pipe::{Browser, renderer_pids, script, server};
 use crate::renderer_process::{MACHOPO, RunningRenderer};
 
 /// `name`'s number in every thread's `/proc/<pid>/task/<tid>/status`.
@@ -453,6 +453,16 @@ fn a_renderers_calls_are_allowed_for_the_arguments_it_uses() {
         syscall(libc::SYS_madvise, &[0, 0, i64::from(libc::MADV_REMOVE)]),
         SIGSYS
     );
+    // What AWS-LC tries before its first random number is refused, and
+    // it goes on without: an advice that is none, then a page wiped in a
+    // child.
+    for advice in [-1, i64::from(libc::MADV_WIPEONFORK)] {
+        assert_eq!(
+            syscall(libc::SYS_madvise, &[0, 0, advice]),
+            Outcome::Errno(libc::EPERM),
+            "{advice}"
+        );
+    }
     // `prlimit64`: its own limits read, not set (a pointer the filter
     // refuses before the kernel reads it), nor another process's.
     let stack = i64::from(libc::RLIMIT_STACK as i32);
@@ -462,6 +472,25 @@ fn a_renderers_calls_are_allowed_for_the_arguments_it_uses() {
     ));
     assert_eq!(syscall(libc::SYS_prlimit64, &[0, stack, 1, 0]), SIGSYS);
     assert_eq!(syscall(libc::SYS_prlimit64, &[1, stack, 0, 0]), SIGSYS);
+}
+
+/// A page's `crypto.subtle` generates a key in a renderer process's
+/// sandbox: what its library tries of the kernel before its first random
+/// number is refused, and it goes on without.
+#[test]
+fn a_page_generates_a_key_in_the_sandbox() {
+    let page = net::test_server::Route::ok("text/html", "<!DOCTYPE html><p>key</p>");
+    let server = server(&[("/", page)]);
+    let mut browser = Browser::start_in(&["--process-per-tab"], &[], std::process::Stdio::null());
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let body = "return crypto.subtle
+        .generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign'])
+        .then((pair) => pair.privateKey.type)";
+    assert_eq!(
+        script(&mut browser, &session, body, serde_json::json!([])),
+        Ok(serde_json::json!("private"))
+    );
 }
 
 /// A process's environment as it was started (`/proc/<pid>/environ`).
