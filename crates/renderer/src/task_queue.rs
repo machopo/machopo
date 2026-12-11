@@ -48,6 +48,8 @@ pub(crate) enum MainThreadTask {
     },
     /// A streaming remote `Blob` `ipc::data_pipe` became readable or closed.
     BlobPipeReadable { read_id: u64 },
+    /// A pull-driven streaming `fetch()` `ipc::data_pipe` became readable or closed.
+    FetchStreamReadable { stream_id: u64 },
     /// From the lazy web font decoder thread: decoded SFNT/TTC bytes for job
     /// `id` (`None` when decoding or validation rejected the payload).
     FontDecoded { id: u64, bytes: Option<Vec<u8>> },
@@ -726,6 +728,14 @@ impl MainThreadScheduler {
         );
     }
 
+    pub(crate) fn post_fetch_stream_readable(&self, stream_id: u64) {
+        let _ = self.post(
+            TaskQueue::Browser,
+            MainThreadTask::FetchStreamReadable { stream_id },
+            false,
+        );
+    }
+
     pub(crate) fn post_font_decoded(&self, id: u64, bytes: Option<Vec<u8>>) {
         let _ = self.post(
             TaskQueue::Browser,
@@ -1303,6 +1313,9 @@ mod tests {
             MainThreadTask::CanvasEncoded { id, .. } => format!("canvas {id}"),
             MainThreadTask::ImageBitmapReady { id, .. } => format!("image bitmap {id}"),
             MainThreadTask::BlobPipeReadable { read_id } => format!("blob pipe {read_id}"),
+            MainThreadTask::FetchStreamReadable { stream_id } => {
+                format!("fetch stream {stream_id}")
+            }
             MainThreadTask::FontDecoded { id, .. } => format!("font decoded {id}"),
             MainThreadTask::FontDisplayTimeout { face_id, .. } => {
                 format!("font display timeout {face_id}")

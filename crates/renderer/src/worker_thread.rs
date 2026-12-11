@@ -255,6 +255,8 @@ pub(crate) enum WorkerTask {
     XhrBody { request_id: u64 },
     /// A streaming remote `Blob` `ipc::data_pipe` became readable or closed.
     BlobPipeReadable { read_id: u64 },
+    /// A pull-driven streaming `fetch()` `ipc::data_pipe` became readable or closed.
+    FetchStreamReadable { stream_id: u64 },
 }
 
 impl WorkerTask {
@@ -263,9 +265,10 @@ impl WorkerTask {
         match self {
             Self::Stop => WorkerQueue::Control,
             Self::Message(_) | Self::Connect(_) | Self::Child { .. } => WorkerQueue::Owner,
-            Self::Browser(_) | Self::XhrBody { .. } | Self::BlobPipeReadable { .. } => {
-                WorkerQueue::Browser
-            }
+            Self::Browser(_)
+            | Self::XhrBody { .. }
+            | Self::BlobPipeReadable { .. }
+            | Self::FetchStreamReadable { .. } => WorkerQueue::Browser,
             Self::DomTask { .. } => WorkerQueue::Dom,
             Self::PortMessages
             | Self::CanvasEncoded { .. }
@@ -989,7 +992,7 @@ struct GlobalHost {
     last_request: Cell<u64>,
     /// Its `fetch()`es on their way: each one's number by its request id.
     /// Shared with its loop, which hands their answers to its engine.
-    fetches: Rc<RefCell<HashMap<u64, u64>>>,
+    fetches: Rc<RefCell<HashMap<u64, WorkerFetch>>>,
     /// Active streaming `XMLHttpRequest` pipes on this worker thread.
     xhr_streams: Rc<RefCell<HashMap<u64, WorkerXhrStream>>>,
     /// Its modules on their way, by request id (the module map's numbers
@@ -1143,7 +1146,13 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             return;
         }
         let request_id = self.next_request_id();
-        self.fetches.borrow_mut().insert(request_id, request.id);
+        self.fetches.borrow_mut().insert(
+            request_id,
+            WorkerFetch {
+                id: request.id,
+                is_xhr: request.is_xhr,
+            },
+        );
         let _ = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: Some(self.token),
@@ -1228,7 +1237,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             let mut fetches = self.fetches.borrow_mut();
             let Some(request_id) = fetches
                 .iter()
-                .find(|&(_, &fetch)| fetch == id)
+                .find(|&(_, &fetch)| fetch.id == id)
                 .map(|(&request_id, _)| request_id)
             else {
                 return;
@@ -1461,6 +1470,11 @@ fn run(thread: WorkerThread) {
         }),
     );
     engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&blob_readers));
+    let fetch_streams =
+        new_worker_fetch_streams(&tasks, to_browser.clone(), WorkerToken::Dedicated(token));
+    engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
+        &fetch_streams,
+    ));
     engine.create_global(
         dom_api::WorkerGlobalParams {
             url: url.clone(),
@@ -1542,6 +1556,7 @@ fn run(thread: WorkerThread) {
         &workers,
         &canvas_encoder,
         &blob_readers,
+        &fetch_streams,
         &fetches,
         &xhr_streams,
         &module_fetches,
@@ -1663,6 +1678,11 @@ fn run_shared(thread: SharedWorkerThread) {
         }),
     );
     engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&blob_readers));
+    let fetch_streams =
+        new_worker_fetch_streams(&tasks, to_browser.clone(), WorkerToken::Shared(token));
+    engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
+        &fetch_streams,
+    ));
     engine.create_global(
         dom_api::WorkerGlobalParams {
             url: url.clone(),
@@ -1749,6 +1769,7 @@ fn run_shared(thread: SharedWorkerThread) {
         &workers,
         &canvas_encoder,
         &blob_readers,
+        &fetch_streams,
         &fetches,
         &xhr_streams,
         &module_fetches,
@@ -1838,10 +1859,39 @@ fn worker_xhr_waker(
     }
 }
 
+#[derive(Clone, Copy)]
+struct WorkerFetch {
+    id: u64,
+    is_xhr: bool,
+}
+
+fn new_worker_fetch_streams(
+    tasks: &Arc<WorkerScheduler>,
+    to_browser: BrowserSender,
+    worker_token: WorkerToken,
+) -> Rc<RefCell<crate::fetch_stream::FetchStreamManager>> {
+    let wake_tasks = Arc::downgrade(tasks);
+    crate::fetch_stream::FetchStreamManager::new(
+        Arc::new(move |stream_id| {
+            if let Some(tasks) = wake_tasks.upgrade() {
+                post_task(&tasks, WorkerTask::FetchStreamReadable { stream_id });
+            }
+        }),
+        move |request_id| {
+            let _ = to_browser.send(RendererHostMsg::CancelResource {
+                request_id,
+                worker: Some(worker_token),
+                client_gone: false,
+            });
+        },
+        |_| {},
+    )
+}
+
 fn read_worker_xhr_stream(
     engine: &mut dyn WorkerEngine,
     tasks: &Arc<WorkerScheduler>,
-    fetches: &RefCell<HashMap<u64, u64>>,
+    fetches: &RefCell<HashMap<u64, WorkerFetch>>,
     xhr_streams: &RefCell<HashMap<u64, WorkerXhrStream>>,
     request_id: u64,
 ) {
@@ -1885,7 +1935,7 @@ fn read_worker_xhr_stream(
 
 fn maybe_finish_worker_xhr_stream(
     engine: &mut dyn WorkerEngine,
-    fetches: &RefCell<HashMap<u64, u64>>,
+    fetches: &RefCell<HashMap<u64, WorkerFetch>>,
     xhr_streams: &RefCell<HashMap<u64, WorkerXhrStream>>,
     request_id: u64,
 ) {
@@ -1923,7 +1973,8 @@ fn run_worker_loop(
     workers: &Workers,
     canvas_encoder: &CanvasEncoder,
     blob_readers: &Rc<RefCell<crate::blob::BlobReaderManager>>,
-    fetches: &RefCell<HashMap<u64, u64>>,
+    fetch_streams: &Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
+    fetches: &RefCell<HashMap<u64, WorkerFetch>>,
     xhr_streams: &RefCell<HashMap<u64, WorkerXhrStream>>,
     module_fetches: &RefCell<HashSet<u64>>,
     to_browser: &BrowserSender,
@@ -2029,6 +2080,13 @@ fn run_worker_loop(
                     engine.blob_read_event(read_id, event);
                 }
             }
+            WorkerTask::FetchStreamReadable { stream_id } => {
+                if let Some(event) =
+                    crate::fetch_stream::FetchStreamManager::drain(fetch_streams, stream_id)
+                {
+                    engine.fetch_stream_event(stream_id, event);
+                }
+            }
             WorkerTask::Browser(msg) => match *msg {
                 RendererMsg::ResourceResponseHead {
                     request_id,
@@ -2037,10 +2095,41 @@ fn run_worker_loop(
                     body_pipe,
                     ..
                 } => {
-                    let fetch_id = fetches.borrow().get(&request_id).copied();
-                    let Some(fetch_id) = fetch_id else {
+                    let entry = fetches.borrow().get(&request_id).copied();
+                    let Some(entry) = entry else {
                         continue;
                     };
+                    if !entry.is_xhr {
+                        fetches.borrow_mut().remove(&request_id);
+                        let is_null_body = matches!(head.status, 101 | 103 | 204 | 205 | 304);
+                        let fetched = if !is_null_body && let Some(body_pipe) = body_pipe {
+                            let fetched = crate::loader::fetched_response_from_head(
+                                &head,
+                                dom_api::FetchedResponseBody::Stream(request_id),
+                            );
+                            crate::fetch_stream::FetchStreamManager::register(
+                                fetch_streams,
+                                request_id,
+                                head,
+                                body_pipe,
+                                false,
+                            );
+                            fetched
+                        } else {
+                            let inline = if is_null_body {
+                                std::sync::Arc::from(&[][..])
+                            } else {
+                                std::sync::Arc::from(&body[..])
+                            };
+                            crate::loader::fetched_response_from_head(
+                                &head,
+                                dom_api::FetchedResponseBody::Inline(inline),
+                            )
+                        };
+                        engine.fetch_response(entry.id, Ok(fetched));
+                        continue;
+                    }
+                    let fetch_id = entry.id;
                     let xhr_head = crate::loader::xhr_response_head(&head);
                     xhr_streams.borrow_mut().insert(
                         request_id,
@@ -2060,26 +2149,42 @@ fn run_worker_loop(
                 RendererMsg::ResourceComplete {
                     request_id, status, ..
                 } => {
-                    let had_stream = {
+                    let unmatched = {
                         let mut streams = xhr_streams.borrow_mut();
                         if let Some(stream) = streams.get_mut(&request_id) {
                             if status.error.is_some() {
                                 stream.body_pipe = None;
                             }
                             stream.completion = Some(status);
-                            true
+                            None
                         } else {
-                            false
+                            Some(status)
                         }
                     };
-                    if had_stream {
+                    let Some(status) = unmatched else {
                         maybe_finish_worker_xhr_stream(engine, fetches, xhr_streams, request_id);
-                    } else {
-                        // Drop `fetches` borrow before running script (`onerror`
-                        // may synchronously call `xhr.send()`).
-                        let fetch_id = fetches.borrow_mut().remove(&request_id);
-                        if let Some(fetch_id) = fetch_id {
-                            engine.xhr_response_complete(fetch_id, false);
+                        continue;
+                    };
+                    match crate::fetch_stream::FetchStreamManager::on_complete(
+                        fetch_streams,
+                        request_id,
+                        status,
+                    ) {
+                        crate::fetch_stream::FetchCompleteOutcome::Ready(event) => {
+                            engine.fetch_stream_event(request_id, event);
+                        }
+                        crate::fetch_stream::FetchCompleteOutcome::Deferred => {}
+                        crate::fetch_stream::FetchCompleteOutcome::Unknown => {
+                            // Drop `fetches` borrow before running script (`onerror`
+                            // may synchronously call `xhr.send()`).
+                            let entry = fetches.borrow_mut().remove(&request_id);
+                            if let Some(entry) = entry {
+                                if entry.is_xhr {
+                                    engine.xhr_response_complete(entry.id, false);
+                                } else {
+                                    engine.fetch_response(entry.id, Err(()));
+                                }
+                            }
                         }
                     }
                 }
@@ -2089,7 +2194,7 @@ fn run_worker_loop(
                 } => {
                     let fetch = fetches.borrow_mut().remove(&request_id);
                     if let Some(fetch) = fetch {
-                        engine.fetch_response(fetch, crate::loader::fetched_response(&result));
+                        engine.fetch_response(fetch.id, crate::loader::fetched_response(&result));
                     } else if module_fetches.borrow_mut().remove(&request_id) {
                         let module = crate::loader::module_loaded(&result);
                         // Its graph, if it was the last of it: its

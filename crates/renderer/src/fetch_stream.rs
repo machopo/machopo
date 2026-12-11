@@ -10,7 +10,7 @@
 //! reported as a clean EOF.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -23,10 +23,6 @@ use protocol::network::{CompletionStatus, ResponseHead};
 /// as the main thread's DevTools `NetworkAgent`) can finalize timing and
 /// captured body bytes outside any `RefCell` borrow.
 #[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "fields are consumed once render_thread and worker_thread wire streaming fetch responses"
-)]
 pub(crate) struct FetchStreamFinished {
     pub(crate) request_id: u64,
     pub(crate) head: Box<ResponseHead>,
@@ -39,13 +35,6 @@ pub(crate) struct FetchStreamFinished {
 /// Outcome of delivering `RendererMsg::ResourceComplete` to
 /// [`FetchStreamManager::on_complete`].
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into render_thread and worker_thread once streaming fetch responses are enabled"
-    )
-)]
 pub(crate) enum FetchCompleteOutcome {
     /// `stream_id` is not registered as an active pull-driven fetch stream.
     Unknown,
@@ -56,23 +45,87 @@ pub(crate) enum FetchCompleteOutcome {
     Ready(StreamReadEvent),
 }
 
+enum CompletionState {
+    Pending,
+    Status(CompletionStatus),
+    Reported { ok: bool },
+}
+
 struct ActiveFetchStream {
-    head: Box<ResponseHead>,
+    head: Option<Box<ResponseHead>>,
     body_pipe: Option<Consumer>,
-    completion: Option<CompletionStatus>,
+    buffered: VecDeque<Bytes>,
+    completion: CompletionState,
     pending_max: Option<usize>,
     devtools_bytes: Vec<Bytes>,
     record_for_devtools: bool,
 }
 
 impl ActiveFetchStream {
-    fn into_finished(self, request_id: u64) -> FetchStreamFinished {
-        FetchStreamFinished {
-            request_id,
-            head: self.head,
-            status: self.completion,
-            devtools_bytes: self.devtools_bytes,
+    fn completion_ok(&self) -> Option<bool> {
+        match &self.completion {
+            CompletionState::Pending => None,
+            CompletionState::Status(status) => Some(status.error.is_none()),
+            CompletionState::Reported { ok } => Some(*ok),
         }
+    }
+
+    fn is_complete(&self) -> bool {
+        !matches!(self.completion, CompletionState::Pending)
+    }
+
+    fn take_finished(&mut self, request_id: u64) -> Option<FetchStreamFinished> {
+        let head = self.head.take()?;
+        let status = match std::mem::replace(&mut self.completion, CompletionState::Pending) {
+            CompletionState::Pending => None,
+            CompletionState::Status(status) => {
+                self.completion = CompletionState::Reported {
+                    ok: status.error.is_none(),
+                };
+                Some(status)
+            }
+            CompletionState::Reported { ok } => {
+                self.completion = CompletionState::Reported { ok };
+                return None;
+            }
+        };
+        Some(FetchStreamFinished {
+            request_id,
+            head,
+            status,
+            devtools_bytes: std::mem::take(&mut self.devtools_bytes),
+        })
+    }
+
+    /// Drains an already-completed pipe when DevTools recording is enabled so
+    /// `Network.loadingFinished` and `getResponseBody` do not stall waiting for
+    /// script to consume an ignored `Response`, while keeping the `Bytes`
+    /// handles queued for a subsequent pull.
+    fn drain_completed_for_devtools(&mut self) -> bool {
+        let Some(ok) = self.completion_ok() else {
+            return false;
+        };
+        if !self.record_for_devtools || self.head.is_none() {
+            return false;
+        }
+        if !ok {
+            return true;
+        }
+        while let Some(pipe) = self.body_pipe.as_mut() {
+            match pipe.read(usize::MAX) {
+                Read::Data(bytes) => {
+                    if !bytes.is_empty() {
+                        self.devtools_bytes.push(bytes.clone());
+                        self.buffered.push_back(bytes);
+                    }
+                }
+                Read::Empty => return false,
+                Read::Done => {
+                    self.body_pipe = None;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -106,13 +159,6 @@ impl TerminalCallbacks {
 /// Wrapped in `Rc<RefCell<_>>` solely so the thread-local [`FetchStreamSink`]
 /// bridge can synchronously poll and cancel entries; borrows are always dropped
 /// before firing cancellation or completion callbacks.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "instantiated on CrRendererMain and worker threads once streaming fetch responses are enabled"
-    )
-)]
 pub(crate) struct FetchStreamManager {
     wake: Arc<dyn Fn(u64) + Send + Sync>,
     cancel_resource: CancelFn,
@@ -120,13 +166,6 @@ pub(crate) struct FetchStreamManager {
     active: HashMap<u64, ActiveFetchStream>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "methods are wired in render_thread and worker_thread once streaming fetch responses are enabled"
-    )
-)]
 impl FetchStreamManager {
     pub(crate) fn new(
         wake: Arc<dyn Fn(u64) + Send + Sync>,
@@ -163,9 +202,10 @@ impl FetchStreamManager {
             mgr.active.insert(
                 stream_id,
                 ActiveFetchStream {
-                    head,
+                    head: Some(head),
                     body_pipe: Some(body_pipe),
-                    completion: None,
+                    buffered: VecDeque::new(),
+                    completion: CompletionState::Pending,
                     pending_max: None,
                     devtools_bytes: Vec::new(),
                     record_for_devtools,
@@ -174,6 +214,11 @@ impl FetchStreamManager {
             replaced
         };
         replaced.run();
+    }
+
+    /// Returns whether `stream_id` is currently tracked as an active stream.
+    pub(crate) fn contains(&self, stream_id: u64) -> bool {
+        self.active.contains_key(&stream_id)
     }
 
     /// Polls up to `max_bytes` for `stream_id`, firing terminal callbacks only
@@ -189,10 +234,31 @@ impl FetchStreamManager {
     }
 
     /// Serves a parked pull when woken by `Consumer::watch`, leaving buffered
-    /// bytes untouched when `pending_max` is `None`.
+    /// bytes untouched while no pull is waiting (except to flush an already
+    /// completed stream for DevTools recording).
     pub(crate) fn drain(this: &Rc<RefCell<Self>>, stream_id: u64) -> Option<StreamReadEvent> {
-        let max_bytes = this.borrow().active.get(&stream_id)?.pending_max?;
-        StreamReadEvent::from_pull(Self::pull_stream(this, stream_id, max_bytes))
+        let (pending_max, callbacks) = {
+            let mut mgr = this.borrow_mut();
+            let entry = mgr.active.get_mut(&stream_id)?;
+            if let Some(max_bytes) = entry.pending_max {
+                (Some(max_bytes), TerminalCallbacks::none())
+            } else if entry.drain_completed_for_devtools() {
+                let finished = entry
+                    .take_finished(stream_id)
+                    .map(|record| (Rc::clone(&mgr.on_finish), record));
+                (
+                    None,
+                    TerminalCallbacks {
+                        cancel_id: None,
+                        finished,
+                    },
+                )
+            } else {
+                (None, TerminalCallbacks::none())
+            }
+        };
+        callbacks.run();
+        StreamReadEvent::from_pull(Self::pull_stream(this, stream_id, pending_max?))
     }
 
     /// Records `RendererMsg::ResourceComplete` for `stream_id`. Failed loads
@@ -219,12 +285,14 @@ impl FetchStreamManager {
     fn finish_removed(
         &self,
         stream_id: u64,
-        entry: ActiveFetchStream,
+        mut entry: ActiveFetchStream,
         send_cancel: bool,
     ) -> TerminalCallbacks {
         TerminalCallbacks {
             cancel_id: send_cancel.then(|| (Rc::clone(&self.cancel_resource), stream_id)),
-            finished: Some((Rc::clone(&self.on_finish), entry.into_finished(stream_id))),
+            finished: entry
+                .take_finished(stream_id)
+                .map(|record| (Rc::clone(&self.on_finish), record)),
         }
     }
 
@@ -248,7 +316,24 @@ impl FetchStreamManager {
             let Some(entry) = self.active.get_mut(&stream_id) else {
                 return (StreamPullResult::Error, TerminalCallbacks::none());
             };
-            if let Some(pipe) = entry.body_pipe.as_mut() {
+            let mut buffered_chunk = None;
+            while let Some(front) = entry.buffered.front_mut() {
+                if front.is_empty() {
+                    entry.buffered.pop_front();
+                    continue;
+                }
+                let take = max_bytes.min(front.len());
+                let chunk = front.split_to(take);
+                if front.is_empty() {
+                    entry.buffered.pop_front();
+                }
+                buffered_chunk = Some(chunk);
+                break;
+            }
+            if let Some(chunk) = buffered_chunk {
+                entry.pending_max = None;
+                Step::Chunk(Vec::from(chunk))
+            } else if let Some(pipe) = entry.body_pipe.as_mut() {
                 match pipe.read(max_bytes) {
                     Read::Data(bytes) => {
                         if entry.record_for_devtools && !bytes.is_empty() {
@@ -263,8 +348,8 @@ impl FetchStreamManager {
                     }
                     Read::Done => {
                         entry.body_pipe = None;
-                        match &entry.completion {
-                            Some(status) => Step::Finish(status.error.is_none()),
+                        match entry.completion_ok() {
+                            Some(ok) => Step::Finish(ok),
                             None => {
                                 entry.pending_max = Some(max_bytes);
                                 Step::Pending
@@ -273,8 +358,8 @@ impl FetchStreamManager {
                     }
                 }
             } else {
-                match &entry.completion {
-                    Some(status) => Step::Finish(status.error.is_none()),
+                match entry.completion_ok() {
+                    Some(ok) => Step::Finish(ok),
                     None => {
                         entry.pending_max = Some(max_bytes);
                         Step::Pending
@@ -307,20 +392,35 @@ impl FetchStreamManager {
         stream_id: u64,
         status: CompletionStatus,
     ) -> (FetchCompleteOutcome, TerminalCallbacks) {
-        let (failed, ready) = {
+        let (failed, ready, devtools_finished) = {
             let Some(entry) = self.active.get_mut(&stream_id) else {
                 return (FetchCompleteOutcome::Unknown, TerminalCallbacks::none());
             };
             let failed = status.error.is_some();
             if failed {
                 entry.body_pipe = None;
+                entry.buffered.clear();
             }
-            entry.completion = Some(status);
-            let ready = entry.pending_max.is_some() && (failed || entry.body_pipe.is_none());
-            (failed, ready)
+            entry.completion = CompletionState::Status(status);
+            let ready = entry.pending_max.is_some()
+                && (failed || (entry.buffered.is_empty() && entry.body_pipe.is_none()));
+            let devtools_finished = if !ready && entry.drain_completed_for_devtools() {
+                entry
+                    .take_finished(stream_id)
+                    .map(|record| (Rc::clone(&self.on_finish), record))
+            } else {
+                None
+            };
+            (failed, ready, devtools_finished)
         };
         if !ready {
-            return (FetchCompleteOutcome::Deferred, TerminalCallbacks::none());
+            return (
+                FetchCompleteOutcome::Deferred,
+                TerminalCallbacks {
+                    cancel_id: None,
+                    finished: devtools_finished,
+                },
+            );
         }
         let callbacks = self
             .active
@@ -340,7 +440,7 @@ impl FetchStreamManager {
         let Some(entry) = self.active.remove(&stream_id) else {
             return TerminalCallbacks::none();
         };
-        let send_cancel = entry.completion.is_none();
+        let send_cancel = !entry.is_complete();
         self.finish_removed(stream_id, entry, send_cancel)
     }
 }
@@ -654,5 +754,59 @@ mod tests {
         let (_, consumer) = ipc::data_pipe::create(8);
         FetchStreamManager::register(&mgr, 10, test_head(), consumer, false);
         FetchStreamManager::cancel_stream(&mgr, 10);
+    }
+
+    #[test]
+    fn devtools_reports_completed_unread_stream_once_and_preserves_body() {
+        let h = Harness::new();
+        // Immediate close before `on_complete`: DevTools finishes immediately,
+        // and later pulls still receive the full body respecting `max_bytes`.
+        let (mut p1, c1) = ipc::data_pipe::create(16);
+        p1.try_write(Bytes::from_static(b"hello")).unwrap();
+        drop(p1);
+        FetchStreamManager::register(&h.mgr, 11, test_head(), c1, true);
+        assert_eq!(
+            FetchStreamManager::on_complete(&h.mgr, 11, ok_status()),
+            FetchCompleteOutcome::Deferred
+        );
+        assert_eq!(h.finished.borrow().len(), 1);
+        assert_eq!(
+            h.finished.borrow()[0].devtools_bytes,
+            vec![Bytes::from_static(b"hello")]
+        );
+        assert_eq!(
+            h.sink.pull_stream(11, 2),
+            StreamPullResult::Chunk(b"he".to_vec())
+        );
+        assert_eq!(
+            h.sink.pull_stream(11, 8),
+            StreamPullResult::Chunk(b"llo".to_vec())
+        );
+        assert_eq!(h.sink.pull_stream(11, 8), StreamPullResult::Eof);
+        assert_eq!(h.finished.borrow().len(), 1);
+
+        // Writer closes after `on_complete`: `drain()` finishes DevTools once.
+        let (mut p2, c2) = ipc::data_pipe::create(16);
+        p2.try_write(Bytes::from_static(b"ab")).unwrap();
+        FetchStreamManager::register(&h.mgr, 12, test_head(), c2, true);
+        assert_eq!(
+            FetchStreamManager::on_complete(&h.mgr, 12, ok_status()),
+            FetchCompleteOutcome::Deferred
+        );
+        assert_eq!(h.finished.borrow().len(), 1);
+        p2.try_write(Bytes::from_static(b"cd")).unwrap();
+        drop(p2);
+        assert_eq!(FetchStreamManager::drain(&h.mgr, 12), None);
+        assert_eq!(h.finished.borrow().len(), 2);
+        let combined: Vec<u8> = h.finished.borrow()[1]
+            .devtools_bytes
+            .iter()
+            .flat_map(|b| b.iter().copied())
+            .collect();
+        assert_eq!(combined, b"abcd");
+        // Cancelling after DevTools completion does not emit cancel IPC or duplicate finish.
+        h.sink.cancel_stream(12);
+        assert!(h.cancelled.borrow().is_empty());
+        assert_eq!(h.finished.borrow().len(), 2);
     }
 }

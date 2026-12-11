@@ -52,7 +52,7 @@ impl Drop for TempFile {
     }
 }
 
-fn multi_process() -> RendererLauncher {
+pub(super) fn multi_process() -> RendererLauncher {
     RendererLauncher::Process {
         start: Arc::new(|| {
             let mut command = Command::new(crate::renderer_process::MACHOPO);
@@ -420,7 +420,10 @@ fn truncated_file_blob_fails_cleanly_across_all_consumers() {
                 assert(bmpErr && bmpErr.name === "InvalidStateError", "bitmap error: " + (bmpErr && bmpErr.name));
 
                 let urlFailed = false;
-                try {{ await fetch(url); }} catch (_) {{ urlFailed = true; }}
+                try {{
+                    const resp = await fetch(url);
+                    await resp.arrayBuffer();
+                }} catch (_) {{ urlFailed = true; }}
                 assert(urlFailed, "truncated blob URL must fail");
 
                 const xhrFailed = await new Promise(resolve => {{

@@ -924,6 +924,58 @@ fn devtools_network_reports_xhr_type_and_body() {
 }
 
 #[test]
+fn devtools_network_distinguishes_streaming_fetch_from_xhr() {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok("text/html", "<!doctype html><body>hi</body>"),
+        ),
+        (
+            "/fetch-api",
+            Route::ok("application/json", r#"{"stream":true}"#)
+                .with_pause_in_body(6, Duration::from_millis(30)),
+        ),
+    ]);
+    let machopo = Machopo::start();
+    let (mut client, _target) = devtools_page(&machopo);
+    let enabled = client.call(None, "Network.enable", json!({ "maxPostDataSize": 65536 }));
+    assert!(enabled.get("result").is_some(), "{enabled}");
+    client.call(None, "Page.navigate", json!({ "url": srv.url("/") }));
+    let _ = network_events(&mut client, 1);
+
+    evaluate(
+        &mut client,
+        "fetch('/fetch-api').then(r => r.text()); 0",
+        None,
+    );
+    let events = network_events(&mut client, 1);
+    let will_send = events
+        .iter()
+        .find(|e| {
+            e["method"] == "Network.requestWillBeSent"
+                && e["params"]["request"]["url"]
+                    .as_str()
+                    .is_some_and(|u| u.ends_with("/fetch-api"))
+        })
+        .expect("requestWillBeSent for /fetch-api");
+    assert_eq!(will_send["params"]["type"], "Fetch");
+    let req_id = will_send["params"]["requestId"].clone();
+    let resp = events
+        .iter()
+        .find(|e| e["method"] == "Network.responseReceived" && e["params"]["requestId"] == req_id)
+        .expect("responseReceived for /fetch-api");
+    assert_eq!(resp["params"]["type"], "Fetch");
+
+    let body = client.call(
+        None,
+        "Network.getResponseBody",
+        json!({ "requestId": req_id }),
+    );
+    assert_eq!(body["result"]["body"], r#"{"stream":true}"#);
+    assert_eq!(body["result"]["base64Encoded"], false);
+}
+
+#[test]
 fn sync_xhr_window_events_redirects_validation_and_devtools() {
     let cross = server(&[(
         "/cors-post",

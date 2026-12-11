@@ -349,7 +349,9 @@ pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> ResourceReq
     resource.load_flags = cache_load_flags(request.cache);
     resource.keepalive = request.keepalive;
     resource.use_cors_preflight = request.use_cors_preflight;
-    resource.stream_response = request.is_xhr;
+    // Both async `fetch()` and async `XMLHttpRequest` use `ipc::data_pipe`
+    // response streaming; synchronous XHR clears this flag before sending.
+    resource.stream_response = true;
     resource
 }
 
@@ -430,19 +432,31 @@ pub(crate) fn cache_load_flags(cache: dom::RequestCache) -> LoadFlags {
     flags
 }
 
+/// Wraps a [`protocol::network::ResponseHead`] and either inline bytes or an
+/// open pull-driven stream handle into [`dom_api::FetchedResponse`].
+pub(crate) fn fetched_response_from_head(
+    head: &protocol::network::ResponseHead,
+    body: dom_api::FetchedResponseBody,
+) -> dom_api::FetchedResponse {
+    dom_api::FetchedResponse {
+        tainting: head.tainting,
+        url: head.url.clone(),
+        redirected: head.redirected,
+        status: head.status,
+        status_text: head.status_text.clone(),
+        headers: head.headers.clone(),
+        body,
+    }
+}
+
 /// A `fetch()`'s response as the DOM takes it, or a network error, of
 /// which script learns no more (Fetch's).
 pub(crate) fn fetched_response(result: &LoadResult) -> Result<dom_api::FetchedResponse, ()> {
     match result {
-        Ok(response) => Ok(dom_api::FetchedResponse {
-            tainting: response.head.tainting,
-            url: response.head.url.clone(),
-            redirected: response.head.redirected,
-            status: response.head.status,
-            status_text: response.head.status_text.clone(),
-            headers: response.head.headers.clone(),
-            body: dom_api::FetchedResponseBody::Inline(std::sync::Arc::from(&response.body[..])),
-        }),
+        Ok(response) => Ok(fetched_response_from_head(
+            &response.head,
+            dom_api::FetchedResponseBody::Inline(std::sync::Arc::from(&response.body[..])),
+        )),
         Err(_) => Err(()),
     }
 }

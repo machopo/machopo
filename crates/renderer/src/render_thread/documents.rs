@@ -4481,9 +4481,9 @@ impl ActiveRoot<'_> {
         self.send_harness_results();
     }
 
-    /// Handles `RendererMsg::ResourceResponseHead` for a main-thread streaming
-    /// `XMLHttpRequest`. Never holds `xhr_streams` borrowed while calling into
-    /// script (which may synchronously call `xhr.abort()`).
+    /// Handles `RendererMsg::ResourceResponseHead` for main-thread streaming
+    /// `fetch()` and `XMLHttpRequest` loads. Never holds stream tables borrowed
+    /// while calling into script.
     pub(super) fn did_receive_resource_head(
         &mut self,
         request_id: u64,
@@ -4498,6 +4498,60 @@ impl ActiveRoot<'_> {
         else {
             return;
         };
+        if !sent.is_xhr {
+            if let Some(engine) = self.engine.as_mut() {
+                engine.dom_mut().take_sent_fetch(request_id);
+            }
+            if head.status >= 400 {
+                self.root.log_agent.add(super::log_agent::LogEntry::network(
+                    super::status_message(head.status, &head.status_text),
+                    head.url.clone(),
+                    self.root.network_agent.request_id(request_id),
+                ));
+            }
+            let record_for_devtools = self.root.network_agent.enabled();
+            let is_null_body = matches!(head.status, 101 | 103 | 204 | 205 | 304);
+            let fetched = if !is_null_body && let Some(body_pipe) = body_pipe {
+                if record_for_devtools {
+                    self.thread
+                        .fetch_stream_agents
+                        .borrow_mut()
+                        .insert(request_id, self.root.network_agent.clone());
+                }
+                let fetched = crate::loader::fetched_response_from_head(
+                    &head,
+                    dom_api::FetchedResponseBody::Stream(request_id),
+                );
+                crate::fetch_stream::FetchStreamManager::register(
+                    &self.thread.fetch_streams,
+                    request_id,
+                    head,
+                    body_pipe,
+                    record_for_devtools,
+                );
+                fetched
+            } else {
+                let inline = if is_null_body {
+                    std::sync::Arc::from(&[][..])
+                } else {
+                    std::sync::Arc::from(&body[..])
+                };
+                let fetched = crate::loader::fetched_response_from_head(
+                    &head,
+                    dom_api::FetchedResponseBody::Inline(inline),
+                );
+                self.thread
+                    .inline_fetch_heads
+                    .borrow_mut()
+                    .insert(request_id, record_for_devtools.then_some((head, body)));
+                fetched
+            };
+            if let Some(engine) = self.engine.as_mut() {
+                engine.fetch_response(sent.fetch, Ok(fetched));
+            }
+            self.send_harness_results();
+            return;
+        }
         let xhr_head = crate::loader::xhr_response_head(&head);
         let record_for_devtools = self.root.network_agent.enabled();
         self.thread.xhr_streams.borrow_mut().insert(
@@ -4608,6 +4662,42 @@ impl ActiveRoot<'_> {
             self.send_harness_results();
             return;
         };
+        if self.thread.fetch_streams.borrow().contains(request_id) {
+            if let crate::fetch_stream::FetchCompleteOutcome::Ready(event) =
+                crate::fetch_stream::FetchStreamManager::on_complete(
+                    &self.thread.fetch_streams,
+                    request_id,
+                    status,
+                )
+                && let Some(engine) = self.engine.as_mut()
+            {
+                engine.fetch_stream_event(request_id, event);
+                self.send_harness_results();
+            }
+            return;
+        }
+        if let Some(devtools_entry) = self
+            .thread
+            .inline_fetch_heads
+            .borrow_mut()
+            .remove(&request_id)
+        {
+            self.thread.request_urls.answered(request_id);
+            if let Some((head, body)) = devtools_entry {
+                let devtools_result: protocol::network::LoadResult = match status.error {
+                    Some(error) => Err(error),
+                    None => Ok(protocol::network::ResourceResponse {
+                        head: *head,
+                        body,
+                        encoded_body_length: status.encoded_body_length,
+                    }),
+                };
+                self.root
+                    .network_agent
+                    .did_finish(request_id, &devtools_result);
+            }
+            return;
+        }
         let asked = self
             .thread
             .request_urls
@@ -4621,13 +4711,21 @@ impl ActiveRoot<'_> {
             .or_else(|| sent.as_ref().map(|s| s.url.clone()))
             .unwrap_or_default();
         let error = status.error.unwrap_or_else(|| {
-            protocol::network::NetError::new(protocol::network::NetErrorCode::Failed, url)
+            protocol::network::NetError::new(protocol::network::NetErrorCode::Failed, url.clone())
         });
-        self.root.network_agent.did_finish(request_id, &Err(error));
-        if let Some(sent) = sent
-            && let Some(engine) = self.engine.as_mut()
-        {
-            engine.xhr_response_complete(sent.fetch, false);
+        let result: protocol::network::LoadResult = Err(error);
+        self.root.network_agent.did_finish(request_id, &result);
+        if let Some(sent) = sent {
+            if !sent.is_xhr {
+                self.log_load(request_id, Some(&url), &result);
+            }
+            if let Some(engine) = self.engine.as_mut() {
+                if sent.is_xhr {
+                    engine.xhr_response_complete(sent.fetch, false);
+                } else {
+                    engine.fetch_response(sent.fetch, Err(()));
+                }
+            }
         }
         self.send_harness_results();
     }
@@ -5017,9 +5115,13 @@ impl ActiveRoot<'_> {
         if self.root.network_agent.enabled() {
             let initiator = initiator(self);
             if let Some(at) = self.request_frame(frame) {
-                self.root
-                    .network_agent
-                    .will_send(request_id, &request, at, initiator.as_ref());
+                self.root.network_agent.will_send(
+                    request_id,
+                    &request,
+                    false,
+                    at,
+                    initiator.as_ref(),
+                );
             }
         }
         let loader = self.loader_of(frame);
@@ -5881,7 +5983,7 @@ impl RendererLoadSink {
                 document_url,
             };
             self.network_agent
-                .will_send(request_id, &request, at, initiator.as_ref());
+                .will_send(request_id, &request, false, at, initiator.as_ref());
         }
         let loader = origin.loader.map_or(0, |loader| loader.loader);
         self.request_urls.sent_by_sink(request_id, self.local_root);
@@ -5921,6 +6023,45 @@ pub(super) struct RendererLoadSink {
 /// Shared table of active main-thread streaming `XMLHttpRequest` responses.
 pub(super) type XhrStreams =
     Rc<std::cell::RefCell<std::collections::HashMap<u64, ActiveXhrStream>>>;
+
+/// Per-request DevTools `NetworkAgent` handles for streaming `fetch()` responses.
+pub(super) type FetchStreamAgents =
+    Rc<std::cell::RefCell<std::collections::HashMap<u64, Rc<super::network_agent::NetworkAgent>>>>;
+
+/// Inline streaming-protocol `fetch()` heads awaiting their trailing
+/// `ResourceComplete` message so DevTools receives accurate encoded byte counts.
+pub(super) type InlineFetchHeads = std::cell::RefCell<
+    std::collections::HashMap<
+        u64,
+        Option<(Box<protocol::network::ResponseHead>, protocol::BigBuffer)>,
+    >,
+>;
+
+pub(super) fn finish_fetch_stream(
+    request_urls: &crate::loader::RequestUrls,
+    agents: &FetchStreamAgents,
+    record: crate::fetch_stream::FetchStreamFinished,
+) {
+    request_urls.answered(record.request_id);
+    let Some(agent) = agents.borrow_mut().remove(&record.request_id) else {
+        return;
+    };
+    let devtools_result: protocol::network::LoadResult = match record.status {
+        Some(status) => match status.error {
+            Some(error) => Err(error),
+            None => Ok(protocol::network::ResourceResponse {
+                head: *record.head,
+                body: protocol::BigBuffer::from(concat_bytes(record.devtools_bytes)),
+                encoded_body_length: status.encoded_body_length,
+            }),
+        },
+        None => Err(protocol::network::NetError::new(
+            protocol::network::NetErrorCode::Aborted,
+            record.head.url,
+        )),
+    };
+    agent.did_finish(record.request_id, &devtools_result);
+}
 
 /// In-flight streaming `XMLHttpRequest` state on the renderer main thread.
 pub(super) struct ActiveXhrStream {
@@ -5985,8 +6126,13 @@ impl dom_api::LoadSink for RendererLoadSink {
                 loader_id: crate::loader::devtools_loader_id(origin.loader, document),
                 document_url,
             };
-            self.network_agent
-                .will_send(request_id, &resource, at, initiator.as_ref());
+            self.network_agent.will_send(
+                request_id,
+                &resource,
+                request.is_xhr,
+                at,
+                initiator.as_ref(),
+            );
         }
         // Through its document's loader: 0, which the browser knows as
         // none, for a document it gave none.
@@ -6030,9 +6176,9 @@ impl dom_api::LoadSink for RendererLoadSink {
         if self.network_agent.cache_disabled() {
             resource.load_flags = crate::loader::cache_disabled_load_flags(resource.load_flags);
         }
-        // Keep `stream_response` set across `NetworkAgent::will_send` so
-        // DevTools classifies the load as `"XHR"`, then clear it before
-        // sending the whole-body synchronous request.
+        // Clear `stream_response` before sending the whole-body synchronous
+        // XHR load; DevTools receives `is_xhr = true` explicitly.
+        resource.stream_response = false;
         let devtools_id = crate::loader::next_request_id();
         let devtools_reported = if self.network_agent.enabled()
             && let (Some(frame_id), Some(document_url)) =
@@ -6049,12 +6195,11 @@ impl dom_api::LoadSink for RendererLoadSink {
                 document_url,
             };
             self.network_agent
-                .will_send(devtools_id, &resource, at, initiator.as_ref());
+                .will_send(devtools_id, &resource, true, at, initiator.as_ref());
             true
         } else {
             false
         };
-        resource.stream_response = false;
         let mut sync_request_id = 0u64;
         let reply = self.scheduler.sync_call_of(Some(self.local_root), |id| {
             sync_request_id = id;

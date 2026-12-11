@@ -651,6 +651,9 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
         to_browser: thread.process_to_browser.clone(),
     }));
     engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&thread.blob_readers));
+    engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
+        &thread.fetch_streams,
+    ));
     engine
         .dom_mut()
         .set_agent(&thread.user_agent, thread.automation);

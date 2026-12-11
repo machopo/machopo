@@ -1,7 +1,7 @@
 # RFC 0192：Fetch 串流回應與 `Request`／`Response` 共用 `Body` 串流語意
 
 - 開始日期：2026-12-11
-- 狀態：🚧 已排程：2026-12-11
+- 狀態：✅ 已完成：2026-12-11（驗收、WPT 與突變測試結果見 [progress.md](progress.md)）
 - 細節：無（設計與選項比較均收錄於本檔）
 
 ## 摘要
@@ -10,7 +10,7 @@
 
 - **引擎無關的 `JsEdge` 擁有權（`0-2B`）**：在既有 `dom::Request` 與 `dom::Response` 各新增一個 `body_stream: elise::JsEdge` 欄位（搭配 `RequestData`／`ResponseData` 的 `body_is_stream: bool`），對齊 [RFC 0190](../0190-web-streams/README.md) 預留模型，同時保留靜態 `BodyData` 首次讀取 `.body` 的惰性具現化與未來 `FetchEvent`／`Cache API`／`dom_wasm`（`JsEdge::embedder_word`）的擴充性。
 - **獨立 pull-driven `FetchStreamManager`（`0-3A`）**：在 `dom_api` 複用／別名共用 `StreamPullResult`（對應 `BlobPullResult`）並新增窄介面 `FetchStreamSink { pull_stream, cancel_stream }`；於 `renderer` 新增 `Window` 與 worker 共用的 `FetchStreamManager`，負責對 `body_pipe`（`ipc::data_pipe::Consumer`）施加端對端背壓、同步緩衝取回／`Consumer::watch` 非同步喚醒、`Read::Done` 與 `ResourceComplete { status }` 嚴格會合、發送 `CancelResource` 與 DevTools `NetworkAgent` 結算（並改傳明確 `is_xhr: bool` 區分 `"XHR"` 與 `"Fetch"`）；於 `dom_js` 的 `HostByteSources` 新增 `FetchResponse { stream_id }` 變體，以 `controller_weak` 搭配 `dom::AbortAlgorithm` `JsEdge` 達成同步中止且不釘死棄置串流。
-- **單一 Fetch 規範流程與原生讀取（`0-4A`）**：在 `dom_api::OpFront` 補預設 no-op 的窄 body-stream hook，讓 `dom_api` 繼續保有 `new Request`（含 `RequestInit.duplex` 與 body 轉移）、`new Response`、`clone()`（原生 `tee`）與 `fetch()` 的單一驗證流程；在 `crates/dom_js/src/streams/` 安裝 JS-only 的 `Request.prototype.body`／`Response.prototype.body` getter，並新增原生 `READ_REQ_COLLECT_BYTES`（嚴格要求 `Uint8Array` chunk、不碰可被腳本竄改的 `getReader()`／`read()`／`Promise.prototype.then`）。跨網路 `ReadableStream` 上傳另案處理，`fetch()` 遇到 `body_is_stream == true` 時明確以 `TypeError` reject。
+- **單一 Fetch 規範流程與原生讀取（`0-4A`）**：在 `dom_api` 將 `Request`／`Response` 的 `clone()`、`bodyUsed` 與 6 個消費方法改採 `#[calls_script]` 並於 `ScriptHost` 補預設 no-op 窄 body-stream hook（不改動 `InfoFront::read`／`mutate` 熱路徑），讓 `dom_api` 繼續保有 `new Request`（含 `RequestInit.duplex` 與 body 轉移）、`new Response`、`clone()`（原生 `tee`）與 `fetch()` 的單一驗證流程；在 `crates/dom_js/src/streams/` 安裝 JS-only 的 `Request.prototype.body`／`Response.prototype.body` getter，並新增原生 `READ_REQ_COLLECT_BYTES`（嚴格要求 `Uint8Array` chunk、不碰可被腳本竄改的 `getReader()`／`read()`／`Promise.prototype.then`）。跨網路 `ReadableStream` 上傳另案處理，`fetch()` 遇到 `body_is_stream == true` 時明確以 `TypeError` reject。
 
 ## 動機
 
@@ -203,7 +203,7 @@ const moved = new Request("/upload-2", req); // req.body 轉為 disturbed + lock
 
 - **新增 2 條 `elise::JsEdge`（`0-2B`）**：`dom::Request` 與 `dom::Response` 各增加一個槽位與 major GC 跨 heap trace 檢查（空槽位僅判空），merge 後須手動執行 `gc.yml`。
 - **尚不支援跨網路 `ReadableStream` 上傳（`0-1A`）**：`fetch()` 傳入 JS stream `Request` 會暫時以 `TypeError` reject，`request-upload*.any.js` 仍維持失敗直到後續上傳 RFC。
-- **DevTools 開啟時暫存回應 bytes**：當 DevTools Network session 啟用且網頁讀取串流回應時，`FetchStreamManager` 會如既有 `xhr_streams` 般收集已讀出的 chunk 供 `Network.getResponseBody` 查詢（未開 DevTools 時不收集）。
+- **DevTools 開啟時暫存回應 bytes**：當 DevTools Network session 啟用時，`FetchStreamManager` 會收集已讀出的 chunk 供 `Network.getResponseBody` 查詢；若 `ResourceComplete` 抵達時腳本尚未拉取回應 body（例如單純 `fetch('/ping')`），則僅在 `record_for_devtools == true` 時將已結束的 pipe 排空至 `buffered: VecDeque<Bytes>` 並單次送出 `on_finish`，避免卡住 `Network.loadingFinished`，同時保留 ref-counted `Bytes` 供後續 `pull_stream` 切片讀取（未開 DevTools 與 worker 路徑不收集亦不提前排空，完整保留端對端背壓）。
 - **棄置串流的回收時機**：未呼叫 `cancel()` 即丟棄的閒置網路串流需待下一次 V8 GC 執行 finalizer 並經 `prune()` 才會送出 `CancelResource`（呼叫 `cancel()`、`AbortController.abort()` 或 engine teardown 時仍立即取消）。
 
 ## 理由和其他做法

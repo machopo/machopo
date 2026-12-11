@@ -25,4 +25,7 @@ pub(crate) use fetch_body::{
     install_dummy_body_stream, install_request_body_getter, install_response_body_getter,
     start_body_stream_read, tee_body_stream,
 };
-pub(crate) use source::{finish_remote_blob_pull, install_blob_methods};
+pub(crate) use source::{
+    bind_fetch_response_stream, cancel_fetch_stream, cancel_unbound_fetch_response,
+    finish_fetch_stream_pull, finish_remote_blob_pull, install_blob_methods,
+};

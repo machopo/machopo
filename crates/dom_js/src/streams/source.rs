@@ -14,7 +14,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use dom_api::{BlobPullResult, BlobReadEvent, BlobReadSink};
+use dom_api::{BlobPullResult, BlobReadEvent, BlobReadSink, FetchStreamSink, StreamReadEvent};
+use elise::Persistent;
 use rustc_hash::FxHashMap;
 
 use super::byte::{
@@ -24,12 +25,13 @@ use super::byte::{
     make_byte_tagged_algo,
 };
 use super::common::{
-    Brand, get_i32, has_brand, new_promise_pair, new_record, promise_resolved_undefined,
-    relevant_context, resolve_record, set_i32, type_error,
+    Brand, add_abort_callback_target, get_i32, has_brand, make_closure, new_promise_pair,
+    new_record, promise_resolved_undefined, relevant_context, remove_abort_callback_target,
+    resolve_record, set_i32, type_error,
 };
 use super::readable::{
     ALGO_HOST_CANCEL, ALGO_HOST_PULL, create_readable_stream_internal, default_controller_close,
-    default_controller_enqueue, default_controller_error, make_tagged_algo,
+    default_controller_enqueue, default_controller_error, make_tagged_algo, rs_controller,
 };
 use crate::state;
 use crate::templates::string as v8_str;
@@ -45,10 +47,15 @@ const HSRC_FIELDS: usize = 2;
 
 const NOT_READABLE_NAME: &str = "NotReadableError";
 const NOT_READABLE_MESSAGE: &str = "The requested file could not be read.";
+const FAILED_TO_FETCH_MESSAGE: &str = "Failed to fetch";
 
-/// Underlying byte source owned by [`HostByteSources`]. Future host stream
-/// producers (such as streaming Fetch response bodies) attach additional
-/// variants here to share pull/cancel dispatch, BYOB writing, and GC cleanup.
+#[derive(Clone, Copy)]
+enum ErrorKind {
+    NotReadable,
+    FailedToFetch,
+}
+
+/// Underlying byte source owned by [`HostByteSources`].
 pub(super) enum HostByteSource {
     Memory {
         bytes: Arc<[u8]>,
@@ -62,6 +69,10 @@ pub(super) enum HostByteSource {
         offset: u64,
         len: u64,
         read_id: Option<u64>,
+    },
+    FetchResponse {
+        stream_id: u64,
+        abort_callback_id: Option<u64>,
     },
     Broken,
 }
@@ -91,7 +102,30 @@ impl HostByteSource {
     fn remote_read_id(&self) -> Option<u64> {
         match self {
             Self::RemoteBlob { read_id, .. } => *read_id,
-            Self::Memory { .. } | Self::Broken => None,
+            Self::Memory { .. } | Self::FetchResponse { .. } | Self::Broken => None,
+        }
+    }
+
+    fn fetch_stream_id(&self) -> Option<u64> {
+        match self {
+            Self::FetchResponse { stream_id, .. } => Some(*stream_id),
+            Self::Memory { .. } | Self::RemoteBlob { .. } | Self::Broken => None,
+        }
+    }
+
+    fn abort_callback_id(&self) -> Option<u64> {
+        match self {
+            Self::FetchResponse {
+                abort_callback_id, ..
+            } => *abort_callback_id,
+            Self::Memory { .. } | Self::RemoteBlob { .. } | Self::Broken => None,
+        }
+    }
+
+    fn error_kind(&self) -> ErrorKind {
+        match self {
+            Self::FetchResponse { .. } => ErrorKind::FailedToFetch,
+            Self::Memory { .. } | Self::RemoteBlob { .. } | Self::Broken => ErrorKind::NotReadable,
         }
     }
 }
@@ -133,6 +167,13 @@ struct HostSourceEntry {
     mode: HostStreamMode,
     // Dropped only on entry removal (never from inside its own finalizer).
     _weak: v8::Weak<v8::Object>,
+    // Weak controller reference allowing `AbortSignal` callbacks to error an
+    // idle `FetchResponse` stream synchronously without keeping abandoned
+    // responses pinned alive.
+    controller_weak: Option<v8::Weak<v8::Object>>,
+    // Rooted dependent fetch signal cleared on EOF, error, cancel, abort, or
+    // GC-driven `prune()` (holds no reference back to the response or stream).
+    abort_signal: Option<Persistent<dom::EventTargetImpl>>,
     in_flight: Option<InFlightPull>,
 }
 
@@ -140,10 +181,11 @@ struct HostSourceEntry {
 pub(super) struct HostByteSources {
     next_id: u64,
     // `Rc<RefCell<_>>` is touched strictly when registering a weak finalizer
-    // and draining finalized IDs inside `prune()` / `cancel_all()`.
+    // and draining finalized IDs inside `drain_dead()` / `cancel_all()`.
     dead: Rc<RefCell<Vec<u64>>>,
     entries: FxHashMap<u64, HostSourceEntry>,
     remote_to_source: FxHashMap<u64, u64>,
+    fetch_to_source: FxHashMap<u64, u64>,
 }
 
 impl Default for HostByteSources {
@@ -153,6 +195,7 @@ impl Default for HostByteSources {
             dead: Rc::new(RefCell::new(Vec::new())),
             entries: FxHashMap::default(),
             remote_to_source: FxHashMap::default(),
+            fetch_to_source: FxHashMap::default(),
         }
     }
 }
@@ -163,19 +206,18 @@ impl HostByteSources {
         if let Some(read_id) = entry.source.remote_read_id() {
             self.remote_to_source.remove(&read_id);
         }
+        if let Some(stream_id) = entry.source.fetch_stream_id() {
+            self.fetch_to_source.remove(&stream_id);
+        }
         Some(entry)
     }
 
-    fn prune(&mut self, sink: Option<&dyn BlobReadSink>) {
+    fn drain_dead(&mut self) -> Vec<HostSourceEntry> {
         let dead_ids: Vec<u64> = std::mem::take(&mut *self.dead.borrow_mut());
-        for source_id in dead_ids {
-            if let Some(entry) = self.remove_entry(source_id)
-                && let Some(read_id) = entry.source.remote_read_id()
-                && let Some(sink) = sink
-            {
-                sink.cancel_read(read_id);
-            }
-        }
+        dead_ids
+            .into_iter()
+            .filter_map(|source_id| self.remove_entry(source_id))
+            .collect()
     }
 
     fn alloc_id(&mut self) -> Option<u64> {
@@ -186,6 +228,15 @@ impl HostByteSources {
 
     pub(super) fn take_in_flight_remote(&mut self, read_id: u64) -> Option<PendingRemotePull> {
         let &source_id = self.remote_to_source.get(&read_id)?;
+        self.take_in_flight_by_source(source_id)
+    }
+
+    pub(super) fn take_in_flight_fetch(&mut self, stream_id: u64) -> Option<PendingRemotePull> {
+        let &source_id = self.fetch_to_source.get(&stream_id)?;
+        self.take_in_flight_by_source(source_id)
+    }
+
+    fn take_in_flight_by_source(&mut self, source_id: u64) -> Option<PendingRemotePull> {
         let entry = self.entries.get_mut(&source_id)?;
         let in_flight = entry.in_flight.take()?;
         Some(PendingRemotePull {
@@ -196,18 +247,83 @@ impl HostByteSources {
         })
     }
 
-    pub(super) fn cancel_all(&mut self, sink: Option<&dyn BlobReadSink>) {
+    pub(super) fn cancel_all(
+        &mut self,
+        blob_sink: Option<&dyn BlobReadSink>,
+        fetch_sink: Option<&dyn FetchStreamSink>,
+    ) {
         self.dead.borrow_mut().clear();
         self.remote_to_source.clear();
+        self.fetch_to_source.clear();
         let entries = std::mem::take(&mut self.entries);
-        if let Some(sink) = sink {
-            for entry in entries.into_values() {
-                if let Some(read_id) = entry.source.remote_read_id() {
-                    sink.cancel_read(read_id);
-                }
+        for entry in entries.into_values() {
+            if let Some(read_id) = entry.source.remote_read_id()
+                && let Some(sink) = blob_sink
+            {
+                sink.cancel_read(read_id);
+            }
+            if let Some(stream_id) = entry.source.fetch_stream_id()
+                && let Some(sink) = fetch_sink
+            {
+                sink.cancel_stream(stream_id);
             }
         }
     }
+}
+
+fn finalize_removed_entries(
+    scope: &mut v8::PinScope<'_, '_>,
+    entries: Vec<HostSourceEntry>,
+    cancel_streams: bool,
+    detach_abort: bool,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut fetch_cancels = Vec::new();
+    let fetch_sink = state::scope(scope).and_then(|mut dom_scope| {
+        let (st, _) = dom_scope.state_mut();
+        let blob_sink = st.caches.blob_reads.sink.as_deref();
+        for entry in &entries {
+            if detach_abort
+                && let Some(signal) = entry.abort_signal.as_ref()
+                && let Some(callback_id) = entry.source.abort_callback_id()
+            {
+                remove_abort_callback_target(&mut st.dom, signal, callback_id);
+            }
+            if cancel_streams {
+                if let Some(read_id) = entry.source.remote_read_id()
+                    && let Some(sink) = blob_sink
+                {
+                    sink.cancel_read(read_id);
+                }
+                if let Some(stream_id) = entry.source.fetch_stream_id() {
+                    fetch_cancels.push(stream_id);
+                }
+            }
+        }
+        st.caches.fetch_streams.clone()
+    });
+    if let Some(sink) = fetch_sink {
+        for stream_id in fetch_cancels {
+            sink.cancel_stream(stream_id);
+        }
+    }
+}
+
+fn prune_host_sources(scope: &mut v8::PinScope<'_, '_>) {
+    let dead = state::scope(scope)
+        .map(|mut dom_scope| {
+            dom_scope
+                .state_mut()
+                .0
+                .caches
+                .streams
+                .host_sources
+                .drain_dead()
+        })
+        .unwrap_or_default();
+    finalize_removed_entries(scope, dead, true, true);
 }
 
 enum ChunkBytes {
@@ -236,11 +352,11 @@ enum RawPoll {
 }
 
 enum PullAction {
-    BytesChunk(ChunkBytes),
+    BytesChunk(ChunkBytes, ErrorKind),
     BytesEof,
     TextChunk(String),
     TextEof(Option<String>),
-    Error(StreamKind),
+    Error(StreamKind, ErrorKind),
     Pending,
     Noop,
 }
@@ -340,17 +456,211 @@ fn blob_open_stream(
     }
 }
 
+/// Cancels an unbound pull-driven `fetch()` stream immediately.
+pub(crate) fn cancel_fetch_stream(scope: &mut v8::PinScope<'_, '_>, stream_id: u64) {
+    prune_host_sources(scope);
+    let sink = state::scope(scope)
+        .and_then(|mut dom_scope| dom_scope.state().0.caches.fetch_streams.clone());
+    if let Some(sink) = sink {
+        sink.cancel_stream(stream_id);
+    }
+}
+
+/// Cancels the pull-driven `fetch()` stream carried by `response` when delivery
+/// exits before reaching `dom_api::did_receive_response`.
+pub(crate) fn cancel_unbound_fetch_response(
+    sink: Option<Rc<dyn dom_api::FetchStreamSink>>,
+    response: &Result<dom_api::FetchedResponse, ()>,
+) {
+    if let (
+        Some(sink),
+        Ok(dom_api::FetchedResponse {
+            body: dom_api::FetchedResponseBody::Stream(stream_id),
+            ..
+        }),
+    ) = (sink, response)
+    {
+        sink.cancel_stream(*stream_id);
+    }
+}
+
+fn store_errored_response_stream(
+    scope: &mut v8::PinScope<'_, '_>,
+    response: &Persistent<dom::Response>,
+    reason: v8::Local<'_, v8::Value>,
+) {
+    let reason = v8::Local::new(scope, reason);
+    let undef: v8::Local<'_, v8::Value> = v8::undefined(scope).into();
+    let Some(stream) = create_byte_stream_internal(scope, undef, undef) else {
+        return;
+    };
+    if let Some(ctrl) = rs_controller(scope, stream) {
+        byte_controller_error(scope, ctrl, reason);
+    }
+    if let Some(mut dom_scope) = state::scope(scope) {
+        let (st, mut no_gc) = dom_scope.state_mut();
+        st.dom.mutate(|cx| {
+            no_gc.set_strong(cx.response_body_stream_edge(response.get(cx.gc)), stream);
+        });
+    }
+}
+
+/// Binds pull-driven `fetch()` response stream `stream_id` onto `response`'s
+/// `body_stream` slot and registers an `AbortAlgorithm` callback carrying only
+/// `source_id` so `signal.abort()` errors the stream synchronously without
+/// pinning abandoned idle responses alive.
+pub(crate) fn bind_fetch_response_stream(
+    scope: &mut v8::PinScope<'_, '_>,
+    response: &Persistent<dom::Response>,
+    signal: &Persistent<dom::EventTargetImpl>,
+    stream_id: u64,
+) {
+    prune_host_sources(scope);
+    let aborted_reason = state::scope(scope).and_then(|mut dom_scope| {
+        let (st, mut no_gc) = dom_scope.state();
+        st.dom.read(|cx| {
+            cx.abort_reason(signal.get(cx.gc))
+                .map(|edge| no_gc.strong_value(edge))
+        })
+    });
+    if let Some(reason) = aborted_reason {
+        cancel_fetch_stream(scope, stream_id);
+        let reason = reason.unwrap_or_else(|| v8::undefined(scope).into());
+        store_errored_response_stream(scope, response, reason);
+        return;
+    }
+    let Some((stream, source_id)) = create_host_stream_with_id(
+        scope,
+        HostByteSource::FetchResponse {
+            stream_id,
+            abort_callback_id: None,
+        },
+        StreamKind::Bytes,
+    ) else {
+        cancel_fetch_stream(scope, stream_id);
+        return;
+    };
+    let controller_weak = rs_controller(scope, stream).map(|ctrl| v8::Weak::new(scope, ctrl));
+    let token_rec = new_record(scope, HSRC_FIELDS);
+    let abort_fn = token_rec.and_then(|rec| {
+        let (lo, hi) = encode_source_id(source_id);
+        set_i32(scope, rec, HSRC_ID_LO, lo);
+        set_i32(scope, rec, HSRC_ID_HI, hi);
+        make_closure(scope, rec.into(), fetch_stream_abort_cb)
+    });
+    let abort_callback_id =
+        abort_fn.and_then(|func| add_abort_callback_target(scope, signal, func));
+    let Some(abort_callback_id) = abort_callback_id else {
+        let removed = state::scope(scope).and_then(|mut dom_scope| {
+            dom_scope
+                .state_mut()
+                .0
+                .caches
+                .streams
+                .host_sources
+                .remove_entry(source_id)
+        });
+        finalize_removed_entries(scope, removed.into_iter().collect(), true, false);
+        let reason = state::scope(scope)
+            .and_then(|mut dom_scope| {
+                let (st, mut no_gc) = dom_scope.state();
+                st.dom.read(|cx| {
+                    cx.abort_reason(signal.get(cx.gc))
+                        .and_then(|edge| no_gc.strong_value(edge))
+                })
+            })
+            .unwrap_or_else(|| type_error(scope, FAILED_TO_FETCH_MESSAGE));
+        store_errored_response_stream(scope, response, reason);
+        return;
+    };
+    if let Some(mut dom_scope) = state::scope(scope) {
+        let (st, mut no_gc) = dom_scope.state_mut();
+        let sources = &mut st.caches.streams.host_sources;
+        if let Some(entry) = sources.entries.get_mut(&source_id) {
+            entry.controller_weak = controller_weak;
+            entry.abort_signal = Some(signal.clone());
+            if let HostByteSource::FetchResponse {
+                abort_callback_id: slot,
+                ..
+            } = &mut entry.source
+            {
+                *slot = Some(abort_callback_id);
+            }
+            sources.fetch_to_source.insert(stream_id, source_id);
+        }
+        st.dom.mutate(|cx| {
+            no_gc.set_strong(cx.response_body_stream_edge(response.get(cx.gc)), stream);
+        });
+    }
+}
+
+fn fetch_stream_abort_cb(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _: v8::ReturnValue<'_>,
+) {
+    let Ok(token_rec) = v8::Local::<v8::Object>::try_from(args.data()) else {
+        return;
+    };
+    let source_id = decode_source_id(scope, token_rec);
+    let removed = state::scope(scope).and_then(|mut dom_scope| {
+        let (st, _) = dom_scope.state_mut();
+        let entry = st.caches.streams.host_sources.remove_entry(source_id)?;
+        let sink = st.caches.fetch_streams.clone();
+        Some((entry, sink))
+    });
+    let Some((entry, fetch_sink)) = removed else {
+        return;
+    };
+    if let Some(stream_id) = entry.source.fetch_stream_id()
+        && let Some(sink) = fetch_sink
+    {
+        sink.cancel_stream(stream_id);
+    }
+    let controller = entry
+        .in_flight
+        .as_ref()
+        .map(|pending| v8::Local::new(scope, &pending.controller))
+        .or_else(|| {
+            entry
+                .controller_weak
+                .as_ref()
+                .and_then(|weak| weak.to_local(scope))
+        });
+    let Some(controller) = controller else {
+        return;
+    };
+    let reason = args.get(0);
+    let realm = relevant_context(scope, controller);
+    let cs = &mut v8::ContextScope::new(scope, realm);
+    let controller = v8::Local::new(cs, controller);
+    let reason = v8::Local::new(cs, reason);
+    byte_controller_error(cs, controller, reason);
+    if let Some(in_flight) = entry.in_flight {
+        let resolver = v8::Local::new(cs, &in_flight.resolver);
+        let undef = v8::undefined(cs).into();
+        resolve_record(cs, resolver, undef);
+    }
+}
+
 pub(super) fn create_host_stream<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source: HostByteSource,
     kind: StreamKind,
 ) -> Option<v8::Local<'s, v8::Object>> {
+    create_host_stream_with_id(scope, source, kind).map(|(stream, _)| stream)
+}
+
+fn create_host_stream_with_id<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source: HostByteSource,
+    kind: StreamKind,
+) -> Option<(v8::Local<'s, v8::Object>, u64)> {
+    prune_host_sources(scope);
     let state_rec = new_record(scope, HSRC_FIELDS)?;
     let (source_id, dead_weak) = {
         let mut dom_scope = state::scope(scope)?;
         let (st, _) = dom_scope.state_mut();
-        let sink = st.caches.blob_reads.sink.as_deref();
-        st.caches.streams.host_sources.prune(sink);
         let id = st.caches.streams.host_sources.alloc_id()?;
         let dead = Rc::downgrade(&st.caches.streams.host_sources.dead);
         (id, dead)
@@ -382,6 +692,8 @@ pub(super) fn create_host_stream<'s>(
                 source,
                 mode,
                 _weak: weak,
+                controller_weak: None,
+                abort_signal: None,
                 in_flight: None,
             },
         );
@@ -412,7 +724,7 @@ pub(super) fn create_host_stream<'s>(
         let (st, _) = dom_scope.state_mut();
         st.caches.streams.host_sources.remove_entry(source_id);
     }
-    stream
+    stream.map(|s| (s, source_id))
 }
 
 pub(super) fn host_stream_pull<'s>(
@@ -457,22 +769,21 @@ pub(super) fn host_stream_cancel<'s>(
     state_rec: v8::Local<'_, v8::Object>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
     let source_id = decode_source_id(scope, state_rec);
-    if let Some(mut dom_scope) = state::scope(scope) {
-        let (st, _) = dom_scope.state_mut();
-        let sink = st.caches.blob_reads.sink.as_deref();
-        let sources = &mut st.caches.streams.host_sources;
-        sources.prune(sink);
-        if let Some(entry) = sources.remove_entry(source_id)
-            && let Some(read_id) = entry.source.remote_read_id()
-            && let Some(sink) = sink
-        {
-            sink.cancel_read(read_id);
-        }
-    }
+    prune_host_sources(scope);
+    let removed = state::scope(scope).and_then(|mut dom_scope| {
+        dom_scope
+            .state_mut()
+            .0
+            .caches
+            .streams
+            .host_sources
+            .remove_entry(source_id)
+    });
+    finalize_removed_entries(scope, removed.into_iter().collect(), true, true);
     promise_resolved_undefined(scope)
 }
 
-/// Resumes a parked asynchronous host pull inside `pending.context()`.
+/// Resumes a parked asynchronous remote blob pull inside `pending.context()`.
 pub(crate) fn finish_remote_blob_pull(
     scope: &mut v8::PinScope<'_, '_>,
     pending: PendingRemotePull,
@@ -484,6 +795,30 @@ pub(crate) fn finish_remote_blob_pull(
         BlobReadEvent::Error => RawPoll::Error,
         BlobReadEvent::Progress { .. } | BlobReadEvent::Complete(_) => return,
     };
+    finish_host_pull(scope, pending, initial);
+}
+
+/// Resumes a parked asynchronous `fetch()` response stream pull inside
+/// `pending.context()`.
+pub(crate) fn finish_fetch_stream_pull(
+    scope: &mut v8::PinScope<'_, '_>,
+    pending: PendingRemotePull,
+    event: StreamReadEvent,
+) {
+    prune_host_sources(scope);
+    let initial = match event {
+        StreamReadEvent::Chunk(bytes) => RawPoll::Chunk(ChunkBytes::Owned(bytes)),
+        StreamReadEvent::Eof => RawPoll::Eof,
+        StreamReadEvent::Error => RawPoll::Error,
+    };
+    finish_host_pull(scope, pending, initial);
+}
+
+fn finish_host_pull(
+    scope: &mut v8::PinScope<'_, '_>,
+    pending: PendingRemotePull,
+    initial: RawPoll,
+) {
     let controller = v8::Local::new(scope, &pending.controller);
     let max_bytes = compute_max_bytes(scope, controller);
     let action = advance_source(scope, pending.source_id, Some(initial), max_bytes);
@@ -598,69 +933,120 @@ fn poll_entry_source(
                 BlobPullResult::Pending => RawPoll::Pending,
             }
         }
+        HostByteSource::FetchResponse { .. } => {
+            unreachable!("FetchResponse is polled outside the isolate state borrow")
+        }
         HostByteSource::Broken => RawPoll::Error,
     }
 }
 
 /// Runs the shared synchronous/asynchronous poll transition without invoking V8
-/// script or controller callbacks while `state` is borrowed.
+/// script, controller callbacks, or `FetchStreamSink` while `state` is borrowed.
 fn advance_source(
     scope: &mut v8::PinScope<'_, '_>,
     source_id: u64,
     mut initial: Option<RawPoll>,
     max_bytes: usize,
 ) -> PullAction {
-    let Some(mut dom_scope) = state::scope(scope) else {
-        return PullAction::Noop;
-    };
-    let (st, _) = dom_scope.state_mut();
-    let blob_reads = &mut *st.caches.blob_reads;
-    let sources = &mut st.caches.streams.host_sources;
-    sources.prune(blob_reads.sink.as_deref());
+    prune_host_sources(scope);
     loop {
-        let Some(entry) = sources.entries.get_mut(&source_id) else {
-            return PullAction::Noop;
-        };
         let raw = match initial.take() {
             Some(poll) => poll,
-            None => poll_entry_source(
-                entry,
-                blob_reads,
-                &mut sources.remote_to_source,
-                source_id,
-                max_bytes,
-            ),
+            None => {
+                let fetch_target = state::scope(scope).and_then(|mut dom_scope| {
+                    let st = dom_scope.state().0;
+                    let stream_id = st
+                        .caches
+                        .streams
+                        .host_sources
+                        .entries
+                        .get(&source_id)?
+                        .source
+                        .fetch_stream_id()?;
+                    Some((stream_id, st.caches.fetch_streams.clone()))
+                });
+                if let Some((stream_id, fetch_sink)) = fetch_target {
+                    match fetch_sink.map(|sink| sink.pull_stream(stream_id, max_bytes)) {
+                        Some(BlobPullResult::Chunk(bytes)) => {
+                            RawPoll::Chunk(ChunkBytes::Owned(bytes))
+                        }
+                        Some(BlobPullResult::Eof) => RawPoll::Eof,
+                        Some(BlobPullResult::Pending) => RawPoll::Pending,
+                        Some(BlobPullResult::Error) | None => RawPoll::Error,
+                    }
+                } else {
+                    let Some(mut dom_scope) = state::scope(scope) else {
+                        return PullAction::Noop;
+                    };
+                    let (st, _) = dom_scope.state_mut();
+                    let blob_reads = &mut *st.caches.blob_reads;
+                    let sources = &mut st.caches.streams.host_sources;
+                    let Some(entry) = sources.entries.get_mut(&source_id) else {
+                        return PullAction::Noop;
+                    };
+                    poll_entry_source(
+                        entry,
+                        blob_reads,
+                        &mut sources.remote_to_source,
+                        source_id,
+                        max_bytes,
+                    )
+                }
+            }
         };
-        let action = match (&mut entry.mode, raw) {
-            (HostStreamMode::Bytes, RawPoll::Chunk(chunk)) => {
-                if chunk.as_slice().is_empty() {
-                    continue;
+        let step = {
+            let Some(mut dom_scope) = state::scope(scope) else {
+                return PullAction::Noop;
+            };
+            let sources = &mut dom_scope.state_mut().0.caches.streams.host_sources;
+            let Some(entry) = sources.entries.get_mut(&source_id) else {
+                return PullAction::Noop;
+            };
+            let error_kind = entry.source.error_kind();
+            let terminal = match (&mut entry.mode, raw) {
+                (HostStreamMode::Bytes, RawPoll::Chunk(chunk)) => {
+                    if chunk.as_slice().is_empty() {
+                        None
+                    } else {
+                        return PullAction::BytesChunk(chunk, error_kind);
+                    }
                 }
-                return PullAction::BytesChunk(chunk);
-            }
-            (HostStreamMode::Bytes, RawPoll::Eof) => PullAction::BytesEof,
-            (HostStreamMode::Bytes, RawPoll::Error) => PullAction::Error(StreamKind::Bytes),
-            (HostStreamMode::Bytes, RawPoll::Pending) => return PullAction::Pending,
-            (HostStreamMode::Utf8Text { decoder }, RawPoll::Chunk(chunk)) => {
-                match decode_utf8_chunk(decoder, chunk.as_slice(), false) {
-                    Some(text) if text.is_empty() => continue,
-                    Some(text) => return PullAction::TextChunk(text),
-                    None => PullAction::Error(StreamKind::Utf8Text),
+                (HostStreamMode::Bytes, RawPoll::Eof) => Some(PullAction::BytesEof),
+                (HostStreamMode::Bytes, RawPoll::Error) => {
+                    Some(PullAction::Error(StreamKind::Bytes, error_kind))
                 }
-            }
-            (HostStreamMode::Utf8Text { decoder }, RawPoll::Eof) => {
-                match decode_utf8_chunk(decoder, &[], true) {
-                    Some(tail) => PullAction::TextEof((!tail.is_empty()).then_some(tail)),
-                    None => PullAction::Error(StreamKind::Utf8Text),
+                (HostStreamMode::Bytes, RawPoll::Pending) => return PullAction::Pending,
+                (HostStreamMode::Utf8Text { decoder }, RawPoll::Chunk(chunk)) => {
+                    match decode_utf8_chunk(decoder, chunk.as_slice(), false) {
+                        Some(text) if text.is_empty() => None,
+                        Some(text) => return PullAction::TextChunk(text),
+                        None => Some(PullAction::Error(StreamKind::Utf8Text, error_kind)),
+                    }
                 }
-            }
-            (HostStreamMode::Utf8Text { .. }, RawPoll::Error) => {
-                PullAction::Error(StreamKind::Utf8Text)
-            }
-            (HostStreamMode::Utf8Text { .. }, RawPoll::Pending) => return PullAction::Pending,
+                (HostStreamMode::Utf8Text { decoder }, RawPoll::Eof) => {
+                    match decode_utf8_chunk(decoder, &[], true) {
+                        Some(tail) => Some(PullAction::TextEof((!tail.is_empty()).then_some(tail))),
+                        None => Some(PullAction::Error(StreamKind::Utf8Text, error_kind)),
+                    }
+                }
+                (HostStreamMode::Utf8Text { .. }, RawPoll::Error) => {
+                    Some(PullAction::Error(StreamKind::Utf8Text, error_kind))
+                }
+                (HostStreamMode::Utf8Text { .. }, RawPoll::Pending) => return PullAction::Pending,
+            };
+            terminal.map(|action| (action, sources.remove_entry(source_id)))
         };
-        sources.remove_entry(source_id);
-        return action;
+        if let Some((action, removed)) = step {
+            finalize_removed_entries(scope, removed.into_iter().collect(), false, true);
+            return action;
+        }
+    }
+}
+
+fn source_error<'s>(scope: &mut v8::PinScope<'s, '_>, kind: ErrorKind) -> v8::Local<'s, v8::Value> {
+    match kind {
+        ErrorKind::NotReadable => not_readable_error(scope),
+        ErrorKind::FailedToFetch => type_error(scope, FAILED_TO_FETCH_MESSAGE),
     }
 }
 
@@ -681,6 +1067,7 @@ fn write_bytes_chunk(
     scope: &mut v8::PinScope<'_, '_>,
     controller: v8::Local<'_, v8::Object>,
     bytes: &[u8],
+    error_kind: ErrorKind,
 ) {
     if let Some(req) = byte_controller_get_byob_request(scope, controller)
         && let Some(view) = byob_request_view(scope, req)
@@ -699,7 +1086,7 @@ fn write_bytes_chunk(
     let ab = v8::ArrayBuffer::new(scope, bytes.len());
     let store = ab.get_backing_store();
     if !bindings::write_backing_store_bytes(&store, 0, bytes) {
-        let err = not_readable_error(scope);
+        let err = source_error(scope, error_kind);
         byte_controller_error(scope, controller, err);
         return;
     }
@@ -744,7 +1131,9 @@ fn apply_pull_action(
     action: PullAction,
 ) {
     match action {
-        PullAction::BytesChunk(chunk) => write_bytes_chunk(scope, controller, chunk.as_slice()),
+        PullAction::BytesChunk(chunk, error_kind) => {
+            write_bytes_chunk(scope, controller, chunk.as_slice(), error_kind)
+        }
         PullAction::BytesEof => close_byte_controller(scope, controller),
         PullAction::TextChunk(text) => {
             let _ = enqueue_text_chunk(scope, controller, &text);
@@ -757,12 +1146,12 @@ fn apply_pull_action(
             }
             default_controller_close(scope, controller);
         }
-        PullAction::Error(StreamKind::Bytes) => {
-            let err = not_readable_error(scope);
+        PullAction::Error(StreamKind::Bytes, error_kind) => {
+            let err = source_error(scope, error_kind);
             byte_controller_error(scope, controller, err);
         }
-        PullAction::Error(StreamKind::Utf8Text) => {
-            let err = not_readable_error(scope);
+        PullAction::Error(StreamKind::Utf8Text, error_kind) => {
+            let err = source_error(scope, error_kind);
             default_controller_error(scope, controller, err);
         }
         PullAction::Pending | PullAction::Noop => {}

@@ -140,8 +140,19 @@ impl StreamsCache {
         self.host_sources.take_in_flight_remote(read_id)
     }
 
-    pub(crate) fn cancel_all_remote(&mut self, sink: Option<&dyn dom_api::BlobReadSink>) {
-        self.host_sources.cancel_all(sink);
+    pub(crate) fn take_in_flight_fetch(
+        &mut self,
+        stream_id: u64,
+    ) -> Option<super::source::PendingRemotePull> {
+        self.host_sources.take_in_flight_fetch(stream_id)
+    }
+
+    pub(crate) fn cancel_all_remote(
+        &mut self,
+        blob_sink: Option<&dyn dom_api::BlobReadSink>,
+        fetch_sink: Option<&dyn dom_api::FetchStreamSink>,
+    ) {
+        self.host_sources.cancel_all(blob_sink, fetch_sink);
         self.body_collectors.clear();
     }
 }
@@ -1417,6 +1428,50 @@ pub(crate) fn remove_abort_callback(
         if let Some(target) = no_gc.unwrap::<dom::EventTargetImpl>(cx.gc, signal_obj)
             && cx.is_abort_signal(target)
         {
+            cx.remove_callback_abort_algorithm(target, callback_id);
+        }
+    });
+}
+
+/// Registers an internal abort callback directly on a rooted DOM `AbortSignal`
+/// without forcing allocation of a JS wrapper (used for internal dependent
+/// `fetch()` signals).
+pub(super) fn add_abort_callback_target(
+    scope: &mut v8::PinScope<'_, '_>,
+    signal: &elise::Persistent<dom::EventTargetImpl>,
+    callback: v8::Local<'_, v8::Function>,
+) -> Option<u64> {
+    let callback = v8::Local::new(scope, callback);
+    let mut s = crate::state::scope(scope)?;
+    let id = {
+        let (state, mut no_gc) = s.state_mut();
+        let id = state.caches.streams.next_abort_callback_id;
+        state.caches.streams.next_abort_callback_id = id.checked_add(1)?;
+        let registered = state.dom.mutate(|cx| {
+            let target = signal.get(cx.gc);
+            if !cx.is_abort_signal(target) || cx.abort_signal_aborted(target) {
+                return false;
+            }
+            let algorithm = cx.add_callback_abort_algorithm(target, id);
+            no_gc.set_strong_value(cx.abort_algorithm_callback_edge(algorithm), callback.into());
+            true
+        });
+        registered.then_some(id)?
+    };
+    crate::state::report(&mut s);
+    Some(id)
+}
+
+/// Removes a previously registered internal abort callback directly from a
+/// rooted DOM `AbortSignal`.
+pub(super) fn remove_abort_callback_target(
+    dom: &mut dom::Dom,
+    signal: &elise::Persistent<dom::EventTargetImpl>,
+    callback_id: u64,
+) {
+    dom.mutate(|cx| {
+        let target = signal.get(cx.gc);
+        if cx.is_abort_signal(target) {
             cx.remove_callback_abort_algorithm(target, callback_id);
         }
     });

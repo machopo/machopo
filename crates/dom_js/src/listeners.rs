@@ -671,6 +671,19 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         crate::streams::tee_body_stream(self.scope.scope(), src, dst)
     }
 
+    fn bind_fetch_response_stream(
+        &mut self,
+        response: &Persistent<dom::Response>,
+        signal: &Persistent<dom::EventTargetImpl>,
+        stream_id: u64,
+    ) {
+        crate::streams::bind_fetch_response_stream(self.scope.scope(), response, signal, stream_id);
+    }
+
+    fn cancel_fetch_stream(&mut self, stream_id: u64) {
+        crate::streams::cancel_fetch_stream(self.scope.scope(), stream_id);
+    }
+
     fn cancel_remote_blob_read(&mut self, read_id: u64) {
         self.scope
             .state_mut()

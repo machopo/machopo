@@ -607,6 +607,14 @@ struct ThreadState {
     blob_transport: Arc<crate::blob::RendererBlobTransport>,
     /// Per-thread manager draining remote `Blob` `ipc::data_pipe` streams.
     blob_readers: Rc<RefCell<crate::blob::BlobReaderManager>>,
+    /// Per-thread pull-driven manager draining streaming `fetch()` response pipes.
+    fetch_streams: Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
+    /// Per-request DevTools `NetworkAgent` handles for active streaming `fetch()`es
+    /// recorded while DevTools Network tracking was enabled.
+    fetch_stream_agents: documents::FetchStreamAgents,
+    /// Inline streaming-protocol `fetch()` heads (`body_pipe == None` or null-body
+    /// status) awaiting their trailing `ResourceComplete` message.
+    inline_fetch_heads: documents::InlineFetchHeads,
     /// Lazy background thread decoding and validating fetched `@font-face`
     /// payloads inside the renderer process.
     font_decoder: Arc<crate::font_decoder::FontDecoder>,
@@ -874,6 +882,29 @@ impl RenderThread {
                 }
             }),
         );
+        let fetch_stream_agents = documents::FetchStreamAgents::default();
+        let inline_fetch_heads = documents::InlineFetchHeads::default();
+        let fetch_wake_scheduler = Arc::downgrade(&scheduler);
+        let fetch_cancel_browser = to_browser.clone();
+        let fetch_finish_urls = request_urls.clone();
+        let fetch_finish_agents = fetch_stream_agents.clone();
+        let fetch_streams = crate::fetch_stream::FetchStreamManager::new(
+            Arc::new(move |stream_id| {
+                if let Some(scheduler) = fetch_wake_scheduler.upgrade() {
+                    scheduler.post_fetch_stream_readable(stream_id);
+                }
+            }),
+            move |request_id| {
+                let _ = fetch_cancel_browser.send(RendererHostMsg::CancelResource {
+                    request_id,
+                    worker: None,
+                    client_gone: false,
+                });
+            },
+            move |record| {
+                documents::finish_fetch_stream(&fetch_finish_urls, &fetch_finish_agents, record);
+            },
+        );
         let font_decoder = Arc::new(crate::font_decoder::FontDecoder::new(scheduler.clone()));
         let web_fonts = crate::web_fonts::WebFonts::default();
         let workers = Rc::new(crate::worker_thread::Workers::new(
@@ -920,6 +951,9 @@ impl RenderThread {
                 canvas_encoder,
                 blob_transport,
                 blob_readers,
+                fetch_streams,
+                fetch_stream_agents,
+                inline_fetch_heads,
                 font_decoder,
                 web_fonts,
                 workers,
@@ -1322,6 +1356,18 @@ impl RenderThread {
                     && let Some(engine) = self.engine.as_mut()
                 {
                     engine.blob_read_event(read_id, event);
+                    self.start_canvas_encodes();
+                    self.send_harness_results();
+                }
+                true
+            }
+            MainThreadTask::FetchStreamReadable { stream_id } => {
+                if let Some(event) = crate::fetch_stream::FetchStreamManager::drain(
+                    &self.thread.fetch_streams,
+                    stream_id,
+                ) && let Some(engine) = self.engine.as_mut()
+                {
+                    engine.fetch_stream_event(stream_id, event);
                     self.start_canvas_encodes();
                     self.send_harness_results();
                 }
@@ -2480,10 +2526,30 @@ impl RenderThread {
                 worker: None,
                 status,
             } => {
-                if let Some(owner) = self.thread.request_urls.owner(request_id)
-                    && let Some(mut active) = self.active_root(owner)
-                {
-                    active.did_receive_resource_complete(request_id, status);
+                if let Some(owner) = self.thread.request_urls.owner(request_id) {
+                    if let Some(mut active) = self.active_root(owner) {
+                        active.did_receive_resource_complete(request_id, status);
+                    } else {
+                        self.thread
+                            .inline_fetch_heads
+                            .borrow_mut()
+                            .remove(&request_id);
+                        match crate::fetch_stream::FetchStreamManager::on_complete(
+                            &self.thread.fetch_streams,
+                            request_id,
+                            status,
+                        ) {
+                            crate::fetch_stream::FetchCompleteOutcome::Ready(event) => {
+                                if let Some(engine) = self.engine.as_mut() {
+                                    engine.fetch_stream_event(request_id, event);
+                                }
+                            }
+                            crate::fetch_stream::FetchCompleteOutcome::Deferred => {}
+                            crate::fetch_stream::FetchCompleteOutcome::Unknown => {
+                                self.thread.request_urls.answered(request_id);
+                            }
+                        }
+                    }
                 }
             }
             // A worker's go to its thread (`RendererSender::send`).

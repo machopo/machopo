@@ -288,6 +288,10 @@ fn open_body_getter<'s>(
                         v8::tc_scope!(let tc, cs);
                         let _ = byte_controller_close(tc, ctrl);
                     }
+                    // Fetch's consume-body acquires a reader on the stream without releasing it.
+                    if let Some(reader) = acquire_default_reader(cs, s) {
+                        mark_reader_closed_handled(cs, reader);
+                    }
                     mark_readable_stream_disturbed(cs, s);
                 }
                 s

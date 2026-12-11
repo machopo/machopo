@@ -645,3 +645,295 @@ fn a_fetchs_cache_mode() {
             .all(|request| request.target != "/other")
     );
 }
+
+#[test]
+fn streaming_fetch_chunked_byob_cancel_abort_truncated_and_worker() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{Shutdown, TcpListener};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        cv: Condvar,
+    }
+    impl Gate {
+        fn release(&self) {
+            *self.open.lock().expect("gate lock") = true;
+            self.cv.notify_all();
+        }
+        fn wait(&self, timeout: Duration) -> bool {
+            let guard = self.open.lock().expect("gate lock");
+            let (guard, _) = self
+                .cv
+                .wait_timeout_while(guard, timeout, |open| !*open)
+                .expect("gate wait");
+            *guard
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind streaming fetch server");
+    let port = listener.local_addr().expect("server addr").port();
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking accept listener");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let win_gate = Arc::new(Gate::default());
+    let worker_gate = Arc::new(Gate::default());
+    let cancel_closed = Arc::new(AtomicBool::new(false));
+    let abort_closed = Arc::new(AtomicBool::new(false));
+
+    let worker_js = r#"
+        (async () => {
+            try {
+                const dec = new TextDecoder();
+                const res = await fetch('/worker-chunked');
+                const reader = res.body.getReader();
+                const first = await reader.read();
+                const part1 = dec.decode(first.value);
+                if (part1 !== 'w1') throw new Error('worker part1=' + part1);
+                await fetch('/worker-release');
+                let rest = '';
+                while (true) {
+                    const next = await reader.read();
+                    if (next.done) break;
+                    rest += dec.decode(next.value);
+                }
+                self.postMessage(part1 + '+' + rest);
+            } catch (e) {
+                self.postMessage('ERR:' + e);
+            }
+        })();
+    "#;
+    let index_html = page(
+        "const dec = new TextDecoder();
+         // 1. Resolves and reads chunk 1 strictly before EOF is released.
+         const res = await fetch('/chunked');
+         const reader = res.body.getReader();
+         const c1 = await reader.read();
+         log.push(dec.decode(c1.value));
+         await fetch('/release');
+         let tail = '';
+         while (true) {
+             const next = await reader.read();
+             if (next.done) break;
+             tail += dec.decode(next.value);
+         }
+         log.push(tail);
+         // 2. BYOB reader consumes chunked body.
+         const byobRes = await fetch('/byob');
+         const byobReader = byobRes.body.getReader({ mode: 'byob' });
+         let byobOut = '';
+         while (true) {
+             const step = await byobReader.read(new Uint8Array(3));
+             if (step.done) break;
+             byobOut += dec.decode(step.value);
+         }
+         log.push(byobOut);
+         // 3. reader.cancel() closes underlying connection.
+         const cancelRes = await fetch('/cancel');
+         const cancelReader = cancelRes.body.getReader();
+         log.push(dec.decode((await cancelReader.read()).value));
+         await cancelReader.cancel('stop');
+         // 4. AbortController.abort(reason) rejects pending read and closes socket.
+         const ac = new AbortController();
+         const abortRes = await fetch('/abort', { signal: ac.signal });
+         const abortReader = abortRes.body.getReader();
+         log.push(dec.decode((await abortReader.read()).value));
+         const pendingAbort = abortReader.read().then(() => 'ok', e => String(e));
+         ac.abort('bye');
+         log.push(await pendingAbort);
+         // 5. Truncated chunked stream rejects with TypeError (never clean EOF).
+         const truncRes = await fetch('/truncated');
+         const truncReader = truncRes.body.getReader();
+         let truncResult = 'EOF';
+         try {
+             while (true) {
+                 const step = await truncReader.read();
+                 if (step.done) break;
+             }
+         } catch (e) {
+             truncResult = e.constructor.name;
+         }
+         log.push(truncResult);
+         // 6. Dedicated worker streaming fetch resolves before EOF.
+         const workerMsg = await new Promise((resolve, reject) => {
+             const w = new Worker('/worker.js');
+             w.onmessage = e => resolve(e.data);
+             w.onerror = e => reject(new Error(e.message || 'worker error'));
+         });
+         log.push(workerMsg);",
+    );
+
+    let stop_srv = Arc::clone(&stop);
+    let win_gate_srv = Arc::clone(&win_gate);
+    let worker_gate_srv = Arc::clone(&worker_gate);
+    let cancel_closed_srv = Arc::clone(&cancel_closed);
+    let abort_closed_srv = Arc::clone(&abort_closed);
+    let server_thread = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_srv.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let html = index_html.clone();
+            let win_gate = Arc::clone(&win_gate_srv);
+            let worker_gate = Arc::clone(&worker_gate_srv);
+            let cancel_closed = Arc::clone(&cancel_closed_srv);
+            let abort_closed = Arc::clone(&abort_closed_srv);
+            workers.push(std::thread::spawn(move || {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut req_buf = [0_u8; 2048];
+                let Ok(n) = stream.read(&mut req_buf) else {
+                    return;
+                };
+                let first_line = String::from_utf8_lossy(&req_buf[..n]);
+                let path = first_line
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let chunked_head =
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let wait_peer_close = |stream: &mut std::net::TcpStream, flag: &AtomicBool| {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    let mut probe = [0_u8; 16];
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                    while std::time::Instant::now() < deadline {
+                        match stream.read(&mut probe) {
+                            Ok(0) => {
+                                flag.store(true, Ordering::Release);
+                                return;
+                            }
+                            Ok(_) => {}
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) => {}
+                            Err(_) => {
+                                flag.store(true, Ordering::Release);
+                                return;
+                            }
+                        }
+                    }
+                };
+                match path {
+                    "/" => {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                            html.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    "/worker.js" => {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{worker_js}",
+                            worker_js.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    "/chunked" => {
+                        let _ = stream.write_all(chunked_head);
+                        let _ = stream.write_all(b"5\r\nhello\r\n");
+                        let _ = stream.flush();
+                        if win_gate.wait(Duration::from_secs(10)) {
+                            let _ = stream.write_all(b"6\r\n world\r\n0\r\n\r\n");
+                            let _ = stream.flush();
+                        }
+                    }
+                    "/release" => {
+                        win_gate.release();
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                    }
+                    "/worker-chunked" => {
+                        let _ = stream.write_all(chunked_head);
+                        let _ = stream.write_all(b"2\r\nw1\r\n");
+                        let _ = stream.flush();
+                        if worker_gate.wait(Duration::from_secs(10)) {
+                            let _ = stream.write_all(b"2\r\nw2\r\n0\r\n\r\n");
+                            let _ = stream.flush();
+                        }
+                    }
+                    "/worker-release" => {
+                        worker_gate.release();
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                    }
+                    "/byob" => {
+                        let _ = stream.write_all(chunked_head);
+                        let _ = stream.write_all(b"4\r\nabcd\r\n2\r\nef\r\n0\r\n\r\n");
+                        let _ = stream.flush();
+                    }
+                    "/cancel" => {
+                        let _ = stream.write_all(chunked_head);
+                        let _ = stream.write_all(b"4\r\nping\r\n");
+                        let _ = stream.flush();
+                        wait_peer_close(&mut stream, &cancel_closed);
+                    }
+                    "/abort" => {
+                        let _ = stream.write_all(chunked_head);
+                        let _ = stream.write_all(b"4\r\npong\r\n");
+                        let _ = stream.flush();
+                        wait_peer_close(&mut stream, &abort_closed);
+                    }
+                    "/truncated" => {
+                        let _ = stream.write_all(chunked_head);
+                        let _ = stream.write_all(b"5\r\nhello\r\n");
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                    _ => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }));
+        }
+        for handle in workers {
+            let _ = handle.join();
+        }
+    });
+
+    let result = headless::run_testharness_with_partition(
+        &format!("http://127.0.0.1:{port}/"),
+        Duration::from_secs(30),
+        Default::default(),
+        Some(crate::blob_registry::multi_process()),
+        |_| {},
+    )
+    .expect("testharness reports");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while (!cancel_closed.load(Ordering::Acquire) || !abort_closed.load(Ordering::Acquire))
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stop.store(true, Ordering::Relaxed);
+    win_gate.release();
+    worker_gate.release();
+    let _ = server_thread.join();
+
+    assert_eq!(
+        result,
+        "hello /  world / abcdef / ping / pong / bye / TypeError / w1+w2"
+    );
+    assert!(
+        cancel_closed.load(Ordering::Acquire),
+        "reader.cancel() should close the server socket"
+    );
+    assert!(
+        abort_closed.load(Ordering::Acquire),
+        "AbortController.abort() should close the server socket"
+    );
+}

@@ -337,6 +337,10 @@ pub fn did_receive_response<H: ScriptHost>(
     id: u64,
     response: Result<FetchedResponse, ()>,
 ) {
+    let incoming_stream = response.as_ref().ok().and_then(|res| match res.body {
+        FetchedResponseBody::Stream(stream_id) => Some(stream_id),
+        FetchedResponseBody::Inline(_) => None,
+    });
     let settled = host.mutate(|cx| {
         let context = cx.global_context(global.get(cx.gc));
         let record = cx.context_fetch(context, id)?;
@@ -346,7 +350,8 @@ pub fn did_receive_response<H: ScriptHost>(
         let Ok(response) = response else {
             return Some((state.promise, None));
         };
-        let response = make_response(cx, context, state.redirect, state.credentials, response);
+        let (response, stream_id) =
+            make_response(cx, context, state.redirect, state.credentials, response);
         if cx.with_response_data(response, |data| {
             matches!(data.response_type, ResponseType::Basic | ResponseType::Cors)
         }) {
@@ -354,13 +359,34 @@ pub fn did_receive_response<H: ScriptHost>(
         }
         Some((
             state.promise,
-            Some(cx.root_object(ObjectRef::Response(response))),
+            Some((
+                Persistent::new(cx.gc, response),
+                Persistent::new(cx.gc, signal),
+                cx.root_object(ObjectRef::Response(response)),
+                stream_id,
+            )),
         ))
     });
     match settled {
-        None => {}
-        Some((promise, Some(response))) => host.resolve_promise_with(promise, &response),
-        Some((promise, None)) => host.settle_promises(&[promise], Some(failed_to_fetch())),
+        None => {
+            if let Some(stream_id) = incoming_stream {
+                host.cancel_fetch_stream(stream_id);
+            }
+        }
+        Some((promise, Some((response_gc, signal, response_root, stream_id)))) => {
+            if let Some(stream_id) = stream_id {
+                host.bind_fetch_response_stream(&response_gc, &signal, stream_id);
+            } else if let Some(stream_id) = incoming_stream {
+                host.cancel_fetch_stream(stream_id);
+            }
+            host.resolve_promise_with(promise, &response_root);
+        }
+        Some((promise, None)) => {
+            if let Some(stream_id) = incoming_stream {
+                host.cancel_fetch_stream(stream_id);
+            }
+            host.settle_promises(&[promise], Some(failed_to_fetch()));
+        }
     }
 }
 
@@ -370,7 +396,7 @@ fn make_response<'gc>(
     redirect: RequestRedirect,
     credentials: RequestCredentials,
     response: FetchedResponse,
-) -> Gc<'gc, dom::Response> {
+) -> (Gc<'gc, dom::Response>, Option<u64>) {
     let immutable = cx.create_headers(HeadersGuard::Immutable);
     if redirect == RequestRedirect::Manual && crate::response::is_redirect_status(response.status) {
         let data = ResponseData {
@@ -379,7 +405,7 @@ fn make_response<'gc>(
             status: 0,
             ..ResponseData::default()
         };
-        return cx.create_response(context, data, immutable);
+        return (cx.create_response(context, data, immutable), None);
     }
     // An opaque response: nothing of it but its type (no URL either).
     if response.tainting == ResponseTainting::Opaque {
@@ -388,7 +414,7 @@ fn make_response<'gc>(
             status: 0,
             ..ResponseData::default()
         };
-        return cx.create_response(context, data, immutable);
+        return (cx.create_response(context, data, immutable), None);
     }
     let headers: Vec<(String, String)> = response
         .headers
@@ -407,6 +433,17 @@ fn make_response<'gc>(
         _ => headers,
     };
     cx.with_header_list(immutable, |list| *list = headers);
+    let (body, body_is_stream, bound_stream) =
+        if crate::response::is_null_body_status(response.status) {
+            (None, false, None)
+        } else {
+            match response.body {
+                FetchedResponseBody::Inline(bytes) => {
+                    (Some(dom::BodyData::from_bytes(bytes)), false, None)
+                }
+                FetchedResponseBody::Stream(stream_id) => (None, true, Some(stream_id)),
+            }
+        };
     let data = ResponseData {
         response_type: match response.tainting {
             ResponseTainting::Cors => ResponseType::Cors,
@@ -416,15 +453,9 @@ fn make_response<'gc>(
         redirected: response.redirected,
         status: response.status,
         status_text: response.status_text,
-        body: (!crate::response::is_null_body_status(response.status))
-            .then_some(response.body)
-            .and_then(|body| match body {
-                FetchedResponseBody::Inline(bytes) => Some(dom::BodyData::from_bytes(bytes)),
-                // Streaming bodies are bound onto `Response`'s stream slot once wired.
-                FetchedResponseBody::Stream(_) => None,
-            }),
-        body_is_stream: false,
+        body,
+        body_is_stream,
         body_used: false,
     };
-    cx.create_response(context, data, immutable)
+    (cx.create_response(context, data, immutable), bound_stream)
 }

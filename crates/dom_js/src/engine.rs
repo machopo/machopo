@@ -1044,6 +1044,8 @@ impl ScriptEngine for V8Engine {
             })
         };
         let Some(context) = found else {
+            let sink = self.state().caches.fetch_streams.clone();
+            crate::streams::cancel_unbound_fetch_response(sink, &response);
             return false;
         };
         let mut response = Some(response);
@@ -1053,6 +1055,10 @@ impl ScriptEngine for V8Engine {
                 crate::window::fetch_response(scope, context, id, response);
             }
         });
+        if let Some(response) = response {
+            let sink = self.state().caches.fetch_streams.clone();
+            crate::streams::cancel_unbound_fetch_response(sink, &response);
+        }
         self.perform_microtask_checkpoint();
         true
     }
@@ -2201,6 +2207,21 @@ impl ScriptEngine for V8Engine {
 
     fn set_blob_read_sink(&mut self, sink: Box<dyn dom_api::BlobReadSink>) {
         self.state().caches.blob_reads.sink = Some(sink);
+    }
+
+    fn set_fetch_stream_sink(&mut self, sink: Box<dyn dom_api::FetchStreamSink>) {
+        self.state().caches.fetch_streams = Some(std::rc::Rc::from(sink));
+    }
+
+    fn fetch_stream_event(&mut self, stream_id: u64, event: dom_api::StreamReadEvent) {
+        let Some(pending) = self.state().caches.streams.take_in_flight_fetch(stream_id) else {
+            return;
+        };
+        let context = pending.context().clone();
+        self.in_context(&context, |scope| {
+            crate::streams::finish_fetch_stream_pull(scope, pending, event);
+        });
+        self.perform_microtask_checkpoint();
     }
 
     fn blob_read_event(&mut self, read_id: u64, event: dom_api::BlobReadEvent) {

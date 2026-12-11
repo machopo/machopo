@@ -1955,15 +1955,15 @@ fn fetch_body_static_lazy_fetch_abort_gc_and_cross_realm() {
              var r2 = await sr.text().then(() => 'ok', e => e.constructor.name);
              log.push(r2);
          });
-         // Reading .body after static body was already consumed returns a disturbed closed byte stream.
+         // Reading .body after static body was already consumed returns a locked, disturbed closed byte stream.
          var consumed = new Response('gone');
-         var pConsumed = consumed.text().then(async t => {
+         var pConsumed = consumed.text().then(t => {
              var b = consumed.body;
              var usedBeforeRead = consumed.bodyUsed;
              var same = b === consumed.body;
-             var rd = b.getReader();
-             var end = await rd.read();
-             log.push(t, b instanceof ReadableStream, usedBeforeRead, same, end.done);
+             var readerErr = 'none';
+             try { b.getReader(); } catch (e) { readerErr = e.constructor.name; }
+             log.push(t, b instanceof ReadableStream, usedBeforeRead, same, b.locked && readerErr === 'TypeError');
          });
          // fetch(streamReq) rejects TypeError without hitting LoadSink and marks input moved.
          var streamReq = new Request('https://example.test/upload', {
@@ -2060,7 +2060,7 @@ fn fetch_body_static_lazy_fetch_abort_gc_and_cross_realm() {
     assert_eq!(
         engine.take_harness_results().expect("reported"),
         "true / false / true / true / true / true / true / true / true / true / true / \
-         true / ab / gone / true / true / true / true / TypeError / \
+         gone / true / true / true / true / true / ab / TypeError / \
          TypeError / true / true / before / after"
     );
 }
@@ -2107,4 +2107,198 @@ fn fetch_body_stream_cycle_collected_by_unified_gc() {
         ),
         "true / kept / undefined / undefined / undefined / undefined"
     );
+}
+
+#[test]
+fn fetch_stream_source_sync_async_byob_abort_gc_and_drop() {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    use dom_api::{
+        FetchStreamSink, FetchedResponse, FetchedResponseBody, StreamPullResult, StreamReadEvent,
+    };
+    use protocol::network::ResponseTainting;
+
+    #[derive(Default)]
+    struct MockFetchState {
+        pulls: Vec<(u64, usize)>,
+        cancels: Vec<u64>,
+        replies: std::collections::HashMap<u64, VecDeque<StreamPullResult>>,
+    }
+
+    struct MockFetchSink(Rc<RefCell<MockFetchState>>);
+    impl FetchStreamSink for MockFetchSink {
+        fn pull_stream(&self, stream_id: u64, max_bytes: usize) -> StreamPullResult {
+            let mut st = self.0.borrow_mut();
+            st.pulls.push((stream_id, max_bytes));
+            st.replies
+                .get_mut(&stream_id)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or(StreamPullResult::Pending)
+        }
+
+        fn cancel_stream(&self, stream_id: u64) {
+            self.0.borrow_mut().cancels.push(stream_id);
+        }
+    }
+
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let load_sink = crate::fetch::Sink::default();
+    let stream_state = Rc::new(RefCell::new(MockFetchState::default()));
+    engine.set_load_sink(Box::new(load_sink.clone()));
+    engine.set_fetch_stream_sink(Box::new(MockFetchSink(Rc::clone(&stream_state))));
+    engine
+        .create_window(engine.top_frame(), "https://example.test/", Instant::now())
+        .expect("a window");
+
+    let exec = |engine: &mut crate::TestEngine, source: &str| {
+        engine.run_classic_script(
+            engine.top_frame(),
+            &ClassicScript {
+                source,
+                url: "https://example.test/",
+                base_url: None,
+                line: 1,
+                muted: false,
+                use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
+            },
+        );
+        engine.perform_microtask_checkpoint();
+        engine.run_all_due_tasks();
+        engine.perform_microtask_checkpoint();
+    };
+    let take_ids = |sink: &crate::fetch::Sink| -> Vec<u64> {
+        sink.take()
+            .into_iter()
+            .filter_map(|s| match s {
+                crate::fetch::Sent::Fetch(req, _) => Some(req.id),
+                _ => None,
+            })
+            .collect()
+    };
+    let stream_resp = |tainting: ResponseTainting, status: u16, stream_id: u64| {
+        Ok(FetchedResponse {
+            tainting,
+            url: format!("https://example.test/s{stream_id}"),
+            redirected: false,
+            status,
+            status_text: "OK".to_owned(),
+            headers: Vec::new(),
+            body: FetchedResponseBody::Stream(stream_id),
+        })
+    };
+
+    exec(
+        &mut engine,
+        "var log = [];
+         var acIdle = new AbortController();
+         var acPending = new AbortController();
+         var acPre = new AbortController();
+         var acImmortal = new AbortController();
+         var sentinel = { reason: 'idle-abort' };
+         var rByob, rErr, rIdle, rPending, rCancel, rDangling;
+         fetch('/1').then(r => { rByob = r; });
+         fetch('/2').then(r => { rErr = r; });
+         fetch('/3', { signal: acIdle.signal }).then(r => { rIdle = r; });
+         fetch('/4', { signal: acPending.signal }).then(r => { rPending = r; });
+         fetch('/5').then(r => { rCancel = r; });
+         fetch('/6', { signal: acPre.signal }).catch(() => {});
+         fetch('/7', { mode: 'no-cors' });
+         fetch('/8', { redirect: 'manual' });
+         fetch('/9');
+         (() => {
+             fetch('/10', { signal: acImmortal.signal }).then(r => { void r.body; });
+         })();
+         fetch('/11').then(r => { rDangling = r; });
+         acPre.abort('pre');",
+    );
+    let ids = take_ids(&load_sink);
+    assert_eq!(ids.len(), 11);
+
+    stream_state.borrow_mut().replies.insert(
+        101,
+        VecDeque::from([StreamPullResult::Chunk(b"abc".to_vec())]),
+    );
+    engine.fetch_response(ids[0], stream_resp(ResponseTainting::Basic, 200, 101));
+    engine.fetch_response(ids[1], stream_resp(ResponseTainting::Basic, 200, 102));
+    engine.fetch_response(ids[2], stream_resp(ResponseTainting::Basic, 200, 103));
+    engine.fetch_response(ids[3], stream_resp(ResponseTainting::Basic, 200, 104));
+    engine.fetch_response(ids[4], stream_resp(ResponseTainting::Basic, 200, 105));
+    // Unbound streams (already-aborted record, opaque, opaque-redirect, 204) cancel at once.
+    engine.fetch_response(ids[5], stream_resp(ResponseTainting::Basic, 200, 106));
+    engine.fetch_response(ids[6], stream_resp(ResponseTainting::Opaque, 200, 107));
+    engine.fetch_response(ids[7], stream_resp(ResponseTainting::Basic, 302, 108));
+    engine.fetch_response(ids[8], stream_resp(ResponseTainting::Basic, 204, 109));
+    // Abandoned idle response tied to an immortal AbortController.
+    engine.fetch_response(ids[9], stream_resp(ResponseTainting::Basic, 200, 110));
+    engine.fetch_response(ids[10], stream_resp(ResponseTainting::Basic, 200, 111));
+    assert_eq!(stream_state.borrow().cancels, vec![106, 107, 108, 109]);
+
+    // Sync chunk + async BYOB chunk + EOF, network TypeError, idle abort, pending abort, cancel.
+    exec(
+        &mut engine,
+        "var byob = rByob.body.getReader({ mode: 'byob' });
+         var pByob = (async () => {
+             var a = await byob.read(new Uint8Array(3));
+             var b = await byob.read(new Uint8Array(4));
+             var c = await byob.read(new Uint8Array(2));
+             log.push('byob:' + new TextDecoder().decode(a.value) + '+'
+                 + new TextDecoder().decode(b.value) + ':' + c.done + ':' + c.value.byteLength);
+         })();
+         var pErr = rErr.text().then(
+             () => log.push('err:ok'),
+             e => log.push('err:' + (e instanceof TypeError) + ':' + e.message)
+         );
+         acIdle.abort(sentinel);
+         var pIdle = rIdle.body.getReader().read().then(
+             () => log.push('idle:ok'),
+             e => log.push('idle:' + (e === sentinel))
+         );
+         var pPending = rPending.body.getReader().read().then(
+             () => log.push('pend:ok'),
+             e => log.push('pend:' + e)
+         );
+         acPending.abort('mid-pull');
+         var pCancel = rCancel.body.cancel('stop').then(() => log.push('canceled'));",
+    );
+    assert!(stream_state.borrow().cancels.contains(&103));
+    assert!(stream_state.borrow().cancels.contains(&104));
+    assert!(stream_state.borrow().cancels.contains(&105));
+    assert!(!stream_state.borrow().cancels.contains(&110));
+
+    // Late event on aborted pending stream is ignored; deliver async chunk + EOF and error.
+    engine.fetch_stream_event(104, StreamReadEvent::Chunk(b"late".to_vec()));
+    engine.fetch_stream_event(101, StreamReadEvent::Chunk(b"de".to_vec()));
+    engine.fetch_stream_event(101, StreamReadEvent::Eof);
+    engine.fetch_stream_event(102, StreamReadEvent::Error);
+    // Completed and errored streams do not trigger redundant cancel_stream calls.
+    assert!(!stream_state.borrow().cancels.contains(&101));
+    assert!(!stream_state.borrow().cancels.contains(&102));
+
+    // Collect abandoned idle fetch response under a long-lived AbortController, then prune.
+    exec(
+        &mut engine,
+        "gc(); gc(); gc();
+         new Blob().stream();
+         acImmortal.abort('too-late');
+         Promise.all([pByob, pErr, pIdle, pPending, pCancel]).then(() => {
+             testRunner.reportHarnessResults(log.join(' / '));
+         });",
+    );
+    assert!(
+        stream_state.borrow().cancels.contains(&110),
+        "abandoned idle fetch stream should cancel after GC + prune under immortal AbortController: {:?}",
+        stream_state.borrow().cancels
+    );
+    assert_eq!(
+        engine.take_harness_results().expect("reported"),
+        "idle:true / pend:mid-pull / canceled / byob:abc+de:true:0 / err:true:Failed to fetch"
+    );
+
+    // Dropping the engine cancels any remaining open fetch response stream.
+    assert!(!stream_state.borrow().cancels.contains(&111));
+    drop(engine);
+    assert!(stream_state.borrow().cancels.contains(&111));
 }

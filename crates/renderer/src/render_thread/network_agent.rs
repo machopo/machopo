@@ -218,6 +218,7 @@ impl NetworkAgent {
         &self,
         request_id: u64,
         request: &ResourceRequest,
+        is_xhr: bool,
         frame: RequestFrame,
         initiator: Option<&Initiator>,
     ) {
@@ -226,9 +227,7 @@ impl NetworkAgent {
             return;
         }
         let id = self.request_id(request_id);
-        let kind = if request.stream_response
-            && request.destination == protocol::network::RequestDestination::Empty
-        {
+        let kind = if is_xhr {
             "XHR"
         } else {
             resource_type(request.destination)
@@ -821,7 +820,7 @@ mod tests {
         let (agent, from) = agent();
         assert!(!agent.enabled());
         let request = ResourceRequest::new("https://a.test/i.png", RequestDestination::Image);
-        agent.will_send(1, &request, frame(), None);
+        agent.will_send(1, &request, false, frame(), None);
         agent.did_finish(1, &Ok(response("https://a.test/i.png", "image/png", b"x")));
         assert!(sent(&from).is_empty());
         assert!(agent.handle("s", &command("Network.enable", json!({}))));
@@ -844,7 +843,7 @@ mod tests {
             url: "https://a.test/".into(),
             line: 1,
         };
-        agent.will_send(7, &request, frame(), Some(&parser));
+        agent.will_send(7, &request, false, frame(), Some(&parser));
         let redirect = RedirectInfo {
             new_url: "https://a.test/t.css".into(),
             new_method: "GET".into(),
@@ -906,7 +905,7 @@ mod tests {
         assert!(sent(&from).is_empty());
 
         let image = ResourceRequest::new("https://a.test/i.png", RequestDestination::Image);
-        agent.will_send(8, &image, frame(), None);
+        agent.will_send(8, &image, false, frame(), None);
         agent.did_finish(
             8,
             &Ok(response(
@@ -944,7 +943,7 @@ mod tests {
         let mut post = ResourceRequest::new("https://a.test/post", RequestDestination::Empty);
         post.method = "POST".into();
         post.body = Some(b"x=12345".into());
-        agent.will_send(1, &post, frame(), None);
+        agent.will_send(1, &post, false, frame(), None);
         let told = sent(&from);
         let of = |session: &str| {
             told.iter()
@@ -977,7 +976,7 @@ mod tests {
             ),
             (&json!("net::ERR_CONNECTION_REFUSED"), &json!(false))
         );
-        agent.will_send(2, &post, frame(), None);
+        agent.will_send(2, &post, false, frame(), None);
         sent(&from);
         agent.did_cancel(2);
         agent.did_cancel(2);

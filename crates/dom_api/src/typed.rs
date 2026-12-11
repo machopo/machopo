@@ -3078,6 +3078,27 @@ pub trait ScriptHost {
         Ok(())
     }
 
+    /// Binds a pull-driven streaming `fetch()` response (`stream_id`) onto
+    /// `response`'s `body_stream` slot and attaches a weak abort hook to
+    /// `signal` (or cancels `stream_id` and stores an errored stream if
+    /// `signal` is already aborted).
+    fn bind_fetch_response_stream(
+        &mut self,
+        response: &Persistent<dom::Response>,
+        signal: &Persistent<EventTargetImpl>,
+        stream_id: u64,
+    ) {
+        let _ = (response, signal);
+        self.cancel_fetch_stream(stream_id);
+    }
+
+    /// Cancels an unbound pull-driven streaming `fetch()` response (for
+    /// example when the fetch was already aborted, opaque, opaque-redirect, or
+    /// returned a null-body status).
+    fn cancel_fetch_stream(&mut self, stream_id: u64) {
+        let _ = stream_id;
+    }
+
     /// What the input waiting for the main thread is for (the engine's
     /// `InputMonitor`'s answer); none without one.
     fn pending_input(&mut self, include_continuous: bool) -> Vec<crate::PendingInput> {

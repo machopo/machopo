@@ -197,14 +197,18 @@ pub(crate) struct Caches {
     pub(crate) indexed_db: Box<crate::indexed_db::IdbState>,
     /// Boxed remote blob streaming sink and active consumer roots.
     pub(crate) blob_reads: Box<RemoteBlobState>,
+    /// Per-thread pull-driven streaming `fetch()` response body sink.
+    pub(crate) fetch_streams: Option<std::rc::Rc<dyn dom_api::FetchStreamSink>>,
     /// Isolate-scoped V8 templates and active host-backed stream sources.
     pub(crate) streams: Box<crate::streams::StreamsCache>,
 }
 
 impl Drop for Caches {
     fn drop(&mut self) {
-        self.streams
-            .cancel_all_remote(self.blob_reads.sink.as_deref());
+        self.streams.cancel_all_remote(
+            self.blob_reads.sink.as_deref(),
+            self.fetch_streams.as_deref(),
+        );
     }
 }
 
@@ -350,6 +354,7 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
                 worker_global_host: None,
                 indexed_db: Box::new(crate::indexed_db::IdbState::default()),
                 blob_reads: Box::new(RemoteBlobState::default()),
+                fetch_streams: None,
                 streams: Box::new(crate::streams::StreamsCache::default()),
             },
             templates: (0..slots).map(|_| None).collect(),

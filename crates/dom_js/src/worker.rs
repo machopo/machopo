@@ -420,17 +420,27 @@ impl WorkerEngine for V8WorkerEngine {
 
     fn fetch_response(&mut self, id: u64, response: Result<dom_api::FetchedResponse, ()>) {
         let Some(global) = self.global.clone() else {
+            let sink = self.state().caches.fetch_streams.clone();
+            crate::streams::cancel_unbound_fetch_response(sink, &response);
             return;
         };
         let global = dom::GlobalRoot::WorkerGlobal(global);
+        let mut response = Some(response);
         self.in_realm(|scope| {
             let Some(mut scope) = state::scope(scope) else {
+                return;
+            };
+            let Some(response) = response.take() else {
                 return;
             };
             let mut host = crate::listeners::Host { scope: &mut scope };
             dom_api::did_receive_response(&mut host, &global, id, response);
             state::report(&mut scope);
         });
+        if let Some(response) = response {
+            let sink = self.state().caches.fetch_streams.clone();
+            crate::streams::cancel_unbound_fetch_response(sink, &response);
+        }
         self.perform_microtask_checkpoint();
     }
 
@@ -488,6 +498,25 @@ impl WorkerEngine for V8WorkerEngine {
 
     fn set_blob_read_sink(&mut self, sink: Box<dyn dom_api::BlobReadSink>) {
         self.state().caches.blob_reads.sink = Some(sink);
+    }
+
+    fn set_fetch_stream_sink(&mut self, sink: Box<dyn dom_api::FetchStreamSink>) {
+        self.state().caches.fetch_streams = Some(std::rc::Rc::from(sink));
+    }
+
+    fn fetch_stream_event(&mut self, stream_id: u64, event: dom_api::StreamReadEvent) {
+        let Some(pending) = self.state().caches.streams.take_in_flight_fetch(stream_id) else {
+            return;
+        };
+        let context = pending.context().clone();
+        let isolate = self.data.isolate();
+        {
+            v8::scope!(let scope, isolate);
+            let context = v8::Local::new(scope, &context);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            crate::streams::finish_fetch_stream_pull(scope, pending, event);
+        }
+        self.perform_microtask_checkpoint();
     }
 
     fn blob_read_event(&mut self, read_id: u64, event: dom_api::BlobReadEvent) {
