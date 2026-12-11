@@ -608,6 +608,10 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         });
     }
 
+    fn settle_font_face_set_ready(&mut self, set: &Persistent<dom::EventTargetImpl>) {
+        crate::front::settle_font_face_set_ready(self.scope, set);
+    }
+
     fn call_idle_callback(
         &mut self,
         callback: &Persistent<dom::IdleCallback>,

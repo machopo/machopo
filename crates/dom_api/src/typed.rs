@@ -1770,11 +1770,13 @@ pub trait Front: DictFront {
         let _ = (object, interface);
         unreachable!("a front end binding a member giving a promise makes it")
     }
-    /// A new promise resolved with a new array of wrapped objects (`Promise<sequence<I>>`).
-    fn finish_resolved_objects(&mut self, objects: Vec<(ObjectRoot, usize)>) {
+    /// A new promise fulfilling with an array of wrapped `FontFace` objects
+    /// once every face's `loaded` promise fulfills, or rejecting with the first
+    /// failure (`FontFaceSet.prototype.load`).
+    fn finish_font_faces_load(&mut self, faces: Vec<(Persistent<dom::FontFace>, usize)>) {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
-        let _ = objects;
-        unreachable!("a front end binding a member giving a sequence promise makes it")
+        let _ = faces;
+        unreachable!("a front end binding FontFaceSet.load combines loaded promises")
     }
     /// A new promise resolved with the string.
     fn finish_resolved_string(&mut self, string: DomString) {
@@ -1862,14 +1864,6 @@ pub trait Front: DictFront {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = (set, interface);
         unreachable!("a front end binding FontFaceSet gives its ready promise")
-    }
-    /// Resolves `set`'s currently cached `ready` promise (if one exists for the
-    /// current generation and is still pending) without changing the member's
-    /// return value.
-    fn settle_font_face_set_ready(&mut self, set: Persistent<EventTargetImpl>) {
-        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
-        let _ = set;
-        unreachable!("a front end binding FontFaceSet settles its ready promise")
     }
 
     /// An event handler's getter's result left for after the operation
@@ -2909,6 +2903,14 @@ pub trait ScriptHost {
     ) {
         let _ = (observer, list, dropped);
         unreachable!("a host running the performance timeline's task calls them")
+    }
+
+    /// Resolves `set`'s currently cached `ready` promise (if one exists for
+    /// the current generation and is still pending) at the tail of the
+    /// coalesced font-loading task.
+    fn settle_font_face_set_ready(&mut self, set: &Persistent<EventTargetImpl>) {
+        let _ = set;
+        unreachable!("a host running the font loading task settles ready")
     }
 
     /// Calls an idle callback with `deadline`, `this` undefined (HTML's
@@ -7687,88 +7689,31 @@ impl RetType for PromiseOfFontFaceSet {
     }
 }
 
-/// `Promise<sequence<FontFace>>` resolved immediately with wrapped `FontFace` objects.
+/// `Promise<sequence<FontFace>>` resolved once every matched face's `loaded`
+/// promise fulfills, or rejected with the first face's rejection reason.
 pub struct PromiseOfFontFaces;
 
 impl RetType for PromiseOfFontFaces {
     const DESC: TypeDesc = TypeDesc::Promise("any");
     type Ret<'gc> = Vec<Gc<'gc, dom::FontFace>>;
     no_prepared!();
-    type Pending<F: FrontTypes> = Vec<(ObjectRoot, usize)>;
+    type Pending<F: FrontTypes> = Vec<(Persistent<dom::FontFace>, usize)>;
 
     fn give<'gc, O: OpFront>(
         _: &mut O,
         cx: &ApiCx<'_, 'gc>,
         faces: Vec<Gc<'gc, dom::FontFace>>,
-    ) -> Vec<(ObjectRoot, usize)> {
+    ) -> Vec<(Persistent<dom::FontFace>, usize)> {
         let interface = const { crate::declare::interface_index("FontFace") };
         faces
             .into_iter()
-            .map(|face| {
-                (
-                    ObjectRoot::FontFace(Persistent::new(cx.gc, face)),
-                    interface,
-                )
-            })
+            .map(|face| (Persistent::new(cx.gc, face), interface))
             .collect()
     }
 
     #[inline(always)]
-    fn finish<F: Front>(front: &mut F, faces: Vec<(ObjectRoot, usize)>) {
-        front.finish_resolved_objects(faces);
-    }
-}
-
-/// Return type for `FontFaceSet.prototype.delete`, settling `ready` when the
-/// last loading entry is removed while preserving the boolean return value.
-pub struct FontFaceSetDeleteResult;
-
-impl RetType for FontFaceSetDeleteResult {
-    const DESC: TypeDesc = TypeDesc::Bool;
-    type Ret<'gc> = (bool, Option<Gc<'gc, EventTargetImpl>>);
-    no_prepared!();
-    type Pending<F: FrontTypes> = Option<Persistent<EventTargetImpl>>;
-
-    fn give<'gc, O: OpFront>(
-        op: &mut O,
-        cx: &ApiCx<'_, 'gc>,
-        (removed, settle): (bool, Option<Gc<'gc, EventTargetImpl>>),
-    ) -> Option<Persistent<EventTargetImpl>> {
-        op.ret_bool(removed);
-        settle.map(|set| Persistent::new(cx.gc, set))
-    }
-
-    #[inline(always)]
-    fn finish<F: Front>(front: &mut F, settle: Option<Persistent<EventTargetImpl>>) {
-        if let Some(set) = settle {
-            front.settle_font_face_set_ready(set);
-        }
-    }
-}
-
-/// Return type for `FontFaceSet.prototype.clear`, settling `ready` when the
-/// last loading entry is removed.
-pub struct FontFaceSetClearResult;
-
-impl RetType for FontFaceSetClearResult {
-    const DESC: TypeDesc = TypeDesc::Undefined;
-    type Ret<'gc> = Option<Gc<'gc, EventTargetImpl>>;
-    no_prepared!();
-    type Pending<F: FrontTypes> = Option<Persistent<EventTargetImpl>>;
-
-    fn give<'gc, O: OpFront>(
-        _: &mut O,
-        cx: &ApiCx<'_, 'gc>,
-        settle: Option<Gc<'gc, EventTargetImpl>>,
-    ) -> Option<Persistent<EventTargetImpl>> {
-        settle.map(|set| Persistent::new(cx.gc, set))
-    }
-
-    #[inline(always)]
-    fn finish<F: Front>(front: &mut F, settle: Option<Persistent<EventTargetImpl>>) {
-        if let Some(set) = settle {
-            front.settle_font_face_set_ready(set);
-        }
+    fn finish<F: Front>(front: &mut F, faces: Vec<(Persistent<dom::FontFace>, usize)>) {
+        front.finish_font_faces_load(faces);
     }
 }
 

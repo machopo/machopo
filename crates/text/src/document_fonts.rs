@@ -141,10 +141,9 @@ impl StoredFace {
     fn is_eligible(&self) -> bool {
         match self.state {
             AuthorFontState::Failed => false,
-            AuthorFontState::Loaded { .. } => true,
-            AuthorFontState::Unloaded | AuthorFontState::Loading => {
-                self.display_period != AuthorFontDisplayPeriod::Failure
-            }
+            AuthorFontState::Loaded { .. }
+            | AuthorFontState::Unloaded
+            | AuthorFontState::Loading => self.display_period != AuthorFontDisplayPeriod::Failure,
         }
     }
 
@@ -267,6 +266,56 @@ impl DocumentFontSet {
     /// Monotonic non-zero identifier embedded in layout and shaping cache keys.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Returns the ordered, deduplicated author face IDs matching `families`,
+    /// `attrs`, and `text` using CSS Fonts 4 § 5.2 distance ranking (for CSS
+    /// Font Loading 3 `FontFaceSet.load()` / `check()`).
+    ///
+    /// Unlike rendering eligibility in [`StoredFace::is_eligible`], faces whose
+    /// `font-display` swap window elapsed into `Failure` (or that failed to
+    /// load) remain selectable here so script observes their true load status.
+    pub fn match_font_faces(&self, families: &[&str], attrs: Attributes, text: &str) -> Vec<u64> {
+        let mut matched = Vec::new();
+        if text.is_empty() || families.is_empty() {
+            return matched;
+        }
+        let family_slots: SmallVec<[usize; 4]> = families
+            .iter()
+            .filter_map(|name| {
+                let key = name.to_ascii_lowercase();
+                self.by_name.get(key.as_str()).copied()
+            })
+            .collect();
+        if family_slots.is_empty() {
+            return matched;
+        }
+        let mut seen_code_points = rustc_hash::FxHashSet::default();
+        for ch in text.chars() {
+            let cp = u32::from(ch);
+            if !seen_code_points.insert(cp) {
+                continue;
+            }
+            for &slot in &family_slots {
+                let faces = &self.groups[slot].faces;
+                let mut candidates: SmallVec<[usize; 4]> = faces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, face)| face.matches_code_point(cp))
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if candidates.is_empty() {
+                    continue;
+                }
+                sort_faces_by_distance(faces, attrs, &mut candidates);
+                let face_id = faces[candidates[0]].id;
+                if !matched.contains(&face_id) {
+                    matched.push(face_id);
+                }
+                break;
+            }
+        }
+        matched
     }
 
     /// Synthetic unique [`FamilyId`] shadowing any system family of the same
@@ -399,14 +448,19 @@ fn rank_matching_faces(
     attrs: Attributes,
     cluster_text: &str,
 ) -> SmallVec<[usize; 4]> {
-    let req_stretch = attrs.width.percentage();
-    let req_weight = attrs.weight.value();
     let mut indices: SmallVec<[usize; 4]> = faces
         .iter()
         .enumerate()
         .filter(|(_, face)| face.is_eligible() && cluster_intersects_face(face, cluster_text))
         .map(|(idx, _)| idx)
         .collect();
+    sort_faces_by_distance(faces, attrs, &mut indices);
+    indices
+}
+
+fn sort_faces_by_distance(faces: &[StoredFace], attrs: Attributes, indices: &mut [usize]) {
+    let req_stretch = attrs.width.percentage();
+    let req_weight = attrs.weight.value();
     indices.sort_by_key(|&idx| {
         let face = &faces[idx];
         (
@@ -416,7 +470,6 @@ fn rank_matching_faces(
             Reverse(idx),
         )
     });
-    indices
 }
 
 fn ordered_nonneg(value: f32) -> u32 {
@@ -1011,5 +1064,83 @@ mod tests {
         assert!(served.unique_name("MissingFace").is_none());
         assert!(served.unique_name("missingface").is_none());
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn match_font_faces_ranks_dedups_and_shaping_skips_loaded_in_failure_period() {
+        let mut timed_out = face(
+            10,
+            "TimedOut",
+            AuthorFontState::Loaded {
+                blob: blob_of(AHEM),
+                index: 0,
+            },
+        );
+        timed_out.display_period = AuthorFontDisplayPeriod::Failure;
+        let failed = face(11, "Errored", AuthorFontState::Failed);
+        let mut regular = face(12, "Ranked", AuthorFontState::Unloaded);
+        regular.weight = Some((400.0, 400.0));
+        let mut bold = face(13, "Ranked", AuthorFontState::Unloaded);
+        bold.weight = Some((700.0, 700.0));
+        bold.unicode_ranges = vec![AuthorUnicodeRange {
+            start: 'A' as u32,
+            end: 'Z' as u32,
+        }];
+        let set = font_set(99, vec![timed_out, failed, regular, bold]);
+
+        // `match_font_faces` keeps Loaded-in-Failure and Failed faces and deduplicates
+        // repeated code points in encounter order.
+        assert_eq!(
+            set.match_font_faces(&["TimedOut"], Attributes::default(), "aaa"),
+            vec![10]
+        );
+        assert_eq!(
+            set.match_font_faces(&["Errored"], Attributes::default(), "a"),
+            vec![11]
+        );
+        let bold_attrs = Attributes {
+            weight: fontique::FontWeight::BOLD,
+            ..Attributes::default()
+        };
+        assert_eq!(
+            set.match_font_faces(&["Ranked"], bold_attrs, "AB"),
+            vec![13]
+        );
+        assert_eq!(
+            set.match_font_faces(&["Ranked"], bold_attrs, "AaA"),
+            vec![13, 12]
+        );
+        assert!(
+            set.match_font_faces(&["Unknown"], Attributes::default(), "a")
+                .is_empty()
+        );
+
+        // Shaping must skip a `Loaded` face whose display period is `Failure`.
+        let mut fonts = FontContext::new_test_fonts();
+        let mut shaper = ShapeContext::new();
+        let fams = [
+            FontFamily::Named("TimedOut".into()),
+            FontFamily::Generic(GenericFamily::SansSerif),
+        ];
+        let fallback_only = [FontFamily::Generic(GenericFamily::SansSerif)];
+        let shaped = fonts.with_document_fonts(Some(set), |fonts| {
+            shape_text(
+                &mut shaper,
+                fonts,
+                &fams,
+                "iiii",
+                20.0,
+                Attributes::default(),
+            )
+        });
+        let baseline = shape_text(
+            &mut shaper,
+            &mut fonts,
+            &fallback_only,
+            "iiii",
+            20.0,
+            Attributes::default(),
+        );
+        assert!((total_advance(&shaped) - total_advance(&baseline)).abs() < 0.01);
     }
 }

@@ -180,9 +180,10 @@ pub use file_reader::{
 };
 pub use flat::FlatChildren;
 pub use font_loading::{
-    FontFace, FontFaceAddOutcome, FontFaceDescriptorsInput, FontFaceErrorKind, FontFaceLoadStatus,
-    FontFaceSetData, FontFaceSetLoadEventData, FontFaceSetLoadStatus, FontFaceSetTransition,
-    FontFaceSourceInput, FontFaceSourceKind,
+    CssConnectedFaceInput, FontFace, FontFaceAddOutcome, FontFaceDescriptorsInput,
+    FontFaceErrorKind, FontFaceLoadStatus, FontFaceSetData, FontFaceSetDoneBatch,
+    FontFaceSetLoadEventData, FontFaceSetLoadStatus, FontFaceSetTransition, FontFaceSourceInput,
+    FontFaceSourceKind,
 };
 pub use form::{FormAssociation, FormItem, PastNames, RadioList, disabled_walks, form_walks};
 pub use form::{FormPostData, PlannedFormNavigation, PlannedFormTarget};

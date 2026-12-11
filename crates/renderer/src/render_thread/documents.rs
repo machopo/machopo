@@ -4072,25 +4072,39 @@ impl ActiveRoot<'_> {
         }
     }
 
+    /// Pushes queued `WebFontStore` rule-sync and face-status deltas into the
+    /// active script engine so `FontFace.status`, `loaded` promises, and
+    /// coalesced `FontFaceSet` tasks advance promptly (including for orphaned
+    /// script faces whose `WebFontUpdate` leaves layout untouched).
+    pub(super) fn sync_font_loading_updates(&mut self) {
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        let updates = self.thread.web_fonts.borrow_mut().take_api_updates();
+        if !updates.is_empty() {
+            engine.apply_font_loading_updates(updates);
+        }
+    }
+
     /// Invalidates affected frames in this local root after a `@font-face`
     /// state change and re-evaluates deferred `load` events when a blocking
     /// face settles or enters its `failure` period.
     pub(super) fn apply_web_font_update(&mut self, update: &crate::web_fonts::WebFontUpdate) {
-        if update.is_empty() {
-            return;
-        }
-        let mut invalidated = false;
-        if let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) {
-            for &doc_id in &update.affected_documents {
-                invalidated |= frame.view.web_fonts_changed(doc_id);
+        if !update.is_empty() {
+            let mut invalidated = false;
+            if let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) {
+                for &doc_id in &update.affected_documents {
+                    invalidated |= frame.view.web_fonts_changed(doc_id);
+                }
+            }
+            if invalidated {
+                self.request_main_frame();
+            }
+            if update.recheck_load {
+                self.finish_loads();
             }
         }
-        if invalidated {
-            self.request_main_frame();
-        }
-        if update.recheck_load {
-            self.finish_loads();
-        }
+        self.sync_font_loading_updates();
     }
 
     /// Cancels orphaned remote font fetches belonging to this local root.
@@ -4146,7 +4160,18 @@ impl ActiveRoot<'_> {
             return;
         }
         self.cancel_orphan_web_font_fetches();
-        let mut combined_update = crate::web_fonts::WebFontUpdate::default();
+        let binary_decodes = self.thread.web_fonts.borrow_mut().take_binary_decodes();
+        for (decode_id, bytes) in binary_decodes {
+            self.thread.font_decoder.send(decode_id, bytes);
+        }
+        let mut combined_update = crate::web_fonts::WebFontUpdate {
+            recheck_load: self
+                .thread
+                .web_fonts
+                .borrow_mut()
+                .take_pending_recheck_load(),
+            ..Default::default()
+        };
         loop {
             let timers = self.thread.web_fonts.borrow_mut().take_queued_timers();
             for timer in timers {

@@ -297,6 +297,11 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                     crate::performance::notify(host, performance);
                 }
             }
+            (ElementTaskKind::FontLoading, _) => {
+                if let Some(set) = &target {
+                    crate::font_loading::run_font_face_set_task(host, set);
+                }
+            }
             (ElementTaskKind::FileRead(read, step), _) => {
                 if let Some(reader) = &target {
                     crate::file_reader::run_read_task(host, reader, read, step);

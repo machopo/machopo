@@ -801,6 +801,10 @@ impl ScriptEngine for WasmEngine {
         self.root(root).is_some()
     }
 
+    fn apply_font_loading_updates(&mut self, _updates: dom_api::FontLoadingUpdates) {
+        // Wasm documents do not expose the CSS Font Loading API.
+    }
+
     fn local_root_of(&mut self, frame: FrameId) -> Option<FrameId> {
         self.frames.local_root_of(self.dom.as_ref()?, frame)
     }

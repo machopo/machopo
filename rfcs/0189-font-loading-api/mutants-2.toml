@@ -1,0 +1,194 @@
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "font_loading_api"]
+timeout = 360
+
+[[mutant]]
+name = "text_is_eligible_allows_loaded_in_failure"
+file = "crates/text/src/document_fonts.rs"
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "document_fonts"]
+from = '''            AuthorFontState::Loaded { .. }
+            | AuthorFontState::Unloaded
+            | AuthorFontState::Loading => self.display_period != AuthorFontDisplayPeriod::Failure,'''
+to = '''            AuthorFontState::Loaded { .. } => true,
+            AuthorFontState::Unloaded
+            | AuthorFontState::Loading => self.display_period != AuthorFontDisplayPeriod::Failure,'''
+
+[[mutant]]
+name = "text_match_font_faces_skips_sort"
+file = "crates/text/src/document_fonts.rs"
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "document_fonts"]
+from = '''                sort_faces_by_distance(faces, attrs, &mut candidates);'''
+to = '''                let _ = attrs;'''
+
+[[mutant]]
+name = "text_match_font_faces_skips_dedup"
+file = "crates/text/src/document_fonts.rs"
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "document_fonts"]
+from = '''                if !matched.contains(&face_id) {
+                    matched.push(face_id);
+                }'''
+to = '''                matched.push(face_id);'''
+
+[[mutant]]
+name = "text_match_font_faces_filters_ineligible"
+file = "crates/text/src/document_fonts.rs"
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "document_fonts"]
+from = '''                    .filter(|(_, face)| face.matches_code_point(cp))'''
+to = '''                    .filter(|(_, face)| face.is_eligible() && face.matches_code_point(cp))'''
+
+[[mutant]]
+name = "web_fonts_binary_not_blocking_load"
+file = "crates/renderer/src/web_fonts.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts"]
+from = '''            FaceRuntimeState::WaitingBinary { .. } => true,'''
+to = '''            FaceRuntimeState::WaitingBinary { .. } => false,'''
+
+[[mutant]]
+name = "web_fonts_has_pending_load_ignores_script_order"
+file = "crates/renderer/src/web_fonts.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts"]
+from = '''        doc.faces.iter().any(DocumentFace::is_blocking_load)
+            || doc.script_order.iter().any(|&(owner, id)| {'''
+to = '''        doc.faces.iter().any(DocumentFace::is_blocking_load)
+            || false && doc.script_order.iter().any(|&(owner, id)| {'''
+
+[[mutant]]
+name = "web_fonts_binary_decode_failure_uses_network_error"
+file = "crates/renderer/src/web_fonts.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts"]
+from = '''                None => {
+                    let error = dom::FontFaceErrorKind::SyntaxError;'''
+to = '''                None => {
+                    let error = dom::FontFaceErrorKind::NetworkError;'''
+
+[[mutant]]
+name = "web_fonts_late_decode_clears_display_failed"
+file = "crates/renderer/src/web_fonts.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts"]
+from = '''                let display_failed =
+                    display_period_for(face.display(), *limit) == AuthorFontDisplayPeriod::Failure;'''
+to = '''                let display_failed = false;'''
+
+[[mutant]]
+name = "web_fonts_passive_failure_skips_status_change"
+file = "crates/renderer/src/web_fonts.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts"]
+from = '''                self.record_status_change(
+                    doc_id,
+                    face_id,
+                    dom::FontFaceLoadStatus::Error,
+                    Some(error),
+                    true,
+                );'''
+to = '''                let _ = error;'''
+
+[[mutant]]
+name = "web_fonts_explicit_load_stops_after_failure_period"
+file = "crates/renderer/src/web_fonts.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts"]
+from = '''            if period == AuthorFontDisplayPeriod::Failure && !explicit_load {'''
+to = '''            if period == AuthorFontDisplayPeriod::Failure {
+                let _ = explicit_load;'''
+
+[[mutant]]
+name = "web_fonts_update_descriptors_skips_doc_rules_slot"
+file = "crates/renderer/src/web_fonts.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts"]
+from = '''            if let Some(old_rule) = old_css_rule
+                && let Some(slot) = doc
+                    .rules
+                    .iter_mut()
+                    .find(|entry| Arc::ptr_eq(entry, &old_rule))
+            {
+                *slot = rule;
+            }'''
+to = '''            let _ = (old_css_rule, rule);'''
+
+[[mutant]]
+name = "web_fonts_sync_empty_rules_drops_script_faces"
+file = "crates/renderer/src/web_fonts.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts"]
+from = '''            if let Some(keep) = keep_keys {
+                self.rebuild_snapshot(document);
+                self.prune_document_refs(document, Some(&keep));
+            } else {'''
+to = '''            if false && keep_keys.is_some() {
+                self.rebuild_snapshot(document);
+            } else {'''
+
+[[mutant]]
+name = "web_fonts_detach_blocking_skips_recheck_load"
+file = "crates/renderer/src/web_fonts.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts"]
+from = '''        let Some((owner, id)) = removed else {
+            return false;
+        };
+        if self
+            .documents
+            .get(&owner)
+            .and_then(|doc| doc.script_faces.get(&id))
+            .is_some_and(DocumentFace::is_blocking_load)
+        {
+            self.pending_recheck_load = true;
+        }'''
+to = '''        let Some((_owner, _id)) = removed else {
+            return false;
+        };'''
+
+[[mutant]]
+name = "dom_sync_css_wrapper_skips_children"
+file = "crates/dom/src/cssom.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "font_loading"]
+from = '''        if let Some(children) = wrapper.children.get(self.gc)
+            && let Some(new_children) = replacement.child_rules()'''
+to = '''        if false
+            && let Some(children) = wrapper.children.get(self.gc)
+            && let Some(new_children) = replacement.child_rules()'''
+
+[[mutant]]
+name = "dom_done_batch_ignores_still_loading"
+file = "crates/dom/src/font_loading.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "font_loading"]
+from = '''        if !has_flag(&data.flags, FLAG_SHOULD_FIRE_DONE) || self.has_any_loading(set) {'''
+to = '''        if !has_flag(&data.flags, FLAG_SHOULD_FIRE_DONE) {'''
+
+[[mutant]]
+name = "dom_started_loading_keeps_should_fire_done"
+file = "crates/dom/src/font_loading.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "font_loading"]
+from = '''        // A new load supersedes any queued transition back to `"loaded"`.
+        set_flag(&data.flags, FLAG_SHOULD_FIRE_DONE, false);'''
+to = '''        // A new load supersedes any queued transition back to `"loaded"`.
+        let _ = FLAG_SHOULD_FIRE_DONE;'''
+
+[[mutant]]
+name = "dom_started_loading_leaks_pending_loading_mid_cycle"
+file = "crates/dom/src/font_loading.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "font_loading"]
+from = '''        if has_flag(&data.flags, FLAG_SHOULD_FIRE_LOADING) {
+            push_unique(self, &data.pending_loading, face);
+        }'''
+to = '''        push_unique(self, &data.pending_loading, face);'''
+
+[[mutant]]
+name = "dom_apply_status_keeps_active_loading_root"
+file = "crates/dom/src/font_loading.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "font_loading"]
+from = '''            FontFaceLoadStatus::Loaded => {
+                remove_face(self, &data.active_loading, face);'''
+to = '''            FontFaceLoadStatus::Loaded => {'''
+
+[[mutant]]
+name = "dom_api_set_check_ignores_loaded_status"
+file = "crates/dom_api/src/font_loading.rs"
+from = '''        .all(|face| cx.font_face_status(face) == FontFaceLoadStatus::Loaded))'''
+to = '''        .all(|_| true))'''
+
+[[mutant]]
+name = "dom_js_load_fulfilled_skips_resolve"
+file = "crates/dom_js/src/front.rs"
+from = '''    if next == 0
+        && let Some(resolver) = take_font_load_resolver(scope, promise_id)
+    {
+        resolver.resolve(scope, results.into());
+    }'''
+to = '''    let _ = (next, promise_id, results);'''

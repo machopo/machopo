@@ -472,31 +472,52 @@ fn font_face_set_ready_promise_transitions_and_load_event_and_handlers() {
         log.push(p2 !== p1, p2 === document.fonts.ready);
         p2.then(s => log.push("p2:" + (s === document.fonts)));
 
-        // Deleting the last loading face flips status back to loaded and settles p2.
+        // Deleting the last loading face schedules the coalesced task; status
+        // stays "loading" until that task completes and settles p2.
         log.push(document.fonts.delete(f), document.fonts.status, document.fonts.ready === p2);
 
         // Deleting an absent face returns false.
         log.push(document.fonts.delete(f));
+        globalThis._f = f;
+        globalThis._p2 = p2;
+        "#,
+    );
+    engine.run_due_tasks();
+    eval_script(
+        &mut engine,
+        url,
+        r#"
+        log.push(document.fonts.status);
 
-        // clear() also resolves a pending ready promise.
+        // clear() also resolves a pending ready promise on the coalesced task.
         const b = new FontFace("Bin", new Uint8Array([1, 2, 3, 4]));
         document.fonts.add(b);
         const p3 = document.fonts.ready;
-        log.push(p3 !== p2, document.fonts.status);
+        log.push(p3 !== globalThis._p2, document.fonts.status);
         p3.then(s => log.push("p3:" + (s === document.fonts)));
         document.fonts.clear();
         log.push(document.fonts.status);
+        globalThis._b = b;
+        globalThis._p3 = p3;
+        "#,
+    );
+    engine.run_due_tasks();
+    eval_script(
+        &mut engine,
+        url,
+        r#"
+        log.push(document.fonts.status);
 
-        // Stub check() and load() contract before renderer hookup.
+        // With no layout host attached, valid queries match zero faces.
         log.push(document.fonts.check("16px Remote"));
         document.fonts.load("16px Remote").then(list => log.push("load:" + list.length));
 
         // FontFaceSetLoadEvent constructor & FrozenArray identity.
         const emptyEv = new FontFaceSetLoadEvent("loading");
         log.push(emptyEv.type, emptyEv.bubbles, emptyEv.cancelable, emptyEv.fontfaces.length, Object.isFrozen(emptyEv.fontfaces));
-        const input = [f, b];
+        const input = [globalThis._f, globalThis._b];
         const ev = new FontFaceSetLoadEvent("loadingdone", { fontfaces: input, bubbles: true });
-        log.push(ev.bubbles, ev.fontfaces !== input, ev.fontfaces === ev.fontfaces, ev.fontfaces[0] === f, ev.fontfaces[1] === b);
+        log.push(ev.bubbles, ev.fontfaces !== input, ev.fontfaces === ev.fontfaces, ev.fontfaces[0] === globalThis._f, ev.fontfaces[1] === globalThis._b);
 
         // EventTarget handler attributes round-trip and fire.
         const seen = [];
@@ -505,13 +526,13 @@ fn font_face_set_ready_promise_transitions_and_load_event_and_handlers() {
         document.fonts.onloadingerror = e => seen.push("e:" + e.fontfaces.length);
         document.fonts.dispatchEvent(emptyEv);
         document.fonts.dispatchEvent(ev);
-        document.fonts.dispatchEvent(new FontFaceSetLoadEvent("loadingerror", { fontfaces: [f] }));
+        document.fonts.dispatchEvent(new FontFaceSetLoadEvent("loadingerror", { fontfaces: [globalThis._f] }));
         log.push(seen.join(","));
 
         // Retain `f` and force GC to verify trace coverage.
-        globalThis.kept = { f, ev, p3 };
+        globalThis.kept = { f: globalThis._f, ev, p3: globalThis._p3 };
         gc();
-        log.push(globalThis.kept.f.family, globalThis.kept.ev.fontfaces[0] === f);
+        log.push(globalThis.kept.f.family, globalThis.kept.ev.fontfaces[0] === globalThis._f);
         "#,
     );
     // Also exercise Loaded and NetworkError promise settlement branches.
@@ -548,10 +569,11 @@ fn font_face_set_ready_promise_transitions_and_load_event_and_handlers() {
     assert_eq!(
         engine.take_harness_results().as_deref(),
         Some(
-            "true / loaded / true / true / loading / loading / true / true / true / loaded / true / \
-             false / true / loading / loaded / true / loading / false / false / 0 / true / \
+            "true / loaded / true / true / loading / loading / true / true / true / loading / true / \
+             false / p1:true / p2:true / loaded / true / loading / loading / p3:true / loaded / \
+             true / loading / false / false / 0 / true / \
              true / true / true / true / true / l:0,d:2,e:1 / Remote / true / \
-             p1:true / p2:true / p3:true / load:0 / fail:NetworkError / ok:true"
+             load:0 / fail:NetworkError / ok:true"
         )
     );
 }
@@ -566,4 +588,158 @@ fn font_face_set_delete_settles_ready_without_rereading_getter() {
         log.push("deleted:" + document.fonts.delete(b));
     "#);
     assert_eq!(out, "deleted:true / resolved:true");
+}
+
+#[test]
+fn font_face_set_rejects_css_wide_keywords_and_var_in_load_and_check() {
+    let out = run(r#"
+        const invalid = ["inherit", "initial", "unset", "revert", "revert-layer", "16px var(--f)", "not-a-font", ""];
+        log.push(invalid.every(q => {
+            try { document.fonts.check(q); return false; } catch (e) { return e.name === "SyntaxError"; }
+        }));
+        Promise.all(invalid.map(q =>
+            document.fonts.load(q).then(() => "ok", e => e.name)
+        )).then(names => log.push(names.every(n => n === "SyntaxError")));
+    "#);
+    assert_eq!(out, "true / true");
+}
+
+#[test]
+fn orphan_loading_font_face_survives_gc_until_settled_via_updates() {
+    let url = "https://example.test/";
+    let mut engine = new_engine(url);
+    let doc = doc_at(&mut engine, 0);
+    eval_script(
+        &mut engine,
+        url,
+        r#"
+        var log = [];
+        (() => {
+            const orphan = new FontFace("OrphanGc", "url(orphan.ttf)");
+            orphan.load().then(face => log.push("settled:" + face.family + ":" + face.status));
+        })();
+        "#,
+    );
+    let runtime_id = 4242;
+    engine.dom_mut().mutate(|cx| {
+        let doc_node = cx.node_by_id(doc).expect("doc");
+        let set = cx.document_font_face_set(doc_node);
+        // `begin_font_face_load` needs an existing set to attach the root, so
+        // allocate one and exercise the explicit active-loading rooting path.
+        let mut rule = css::FontFaceRule::default();
+        rule.parse_and_set_descriptor("font-family", "RootedOrphan", || None);
+        rule.parse_and_set_descriptor("src", "url(rooted.ttf)", || None);
+        let face =
+            cx.create_css_connected_font_face(doc_node, rule, FontFaceLoadStatus::Loading, None);
+        cx.set_font_face_runtime_id(face, runtime_id);
+        cx.add_active_loading_font_face(doc_node, face);
+        assert!(cx.find_font_face_by_runtime_id(set, runtime_id).is_some());
+    });
+    eval_script(&mut engine, url, "gc(); gc();");
+    let still_rooted = engine.dom_mut().read(|cx| {
+        let set = cx
+            .existing_document_font_face_set(cx.node_by_id(doc).expect("doc"))
+            .expect("set");
+        cx.find_font_face_by_runtime_id(set, runtime_id).is_some()
+    });
+    assert!(still_rooted);
+    engine.apply_font_loading_updates(dom_api::FontLoadingUpdates {
+        rules_synced: Vec::new(),
+        status_changes: vec![dom_api::FontFaceStatusChange {
+            document: doc,
+            runtime_id,
+            status: FontFaceLoadStatus::Loaded,
+            rejection: None,
+        }],
+    });
+    let released = engine.dom_mut().read(|cx| {
+        let set = cx
+            .existing_document_font_face_set(cx.node_by_id(doc).expect("doc"))
+            .expect("set");
+        cx.find_font_face_by_runtime_id(set, runtime_id).is_none()
+    });
+    assert!(released, "active-loading GC root must drop once settled");
+}
+
+#[test]
+fn coalesced_font_loading_batch_guards_mid_cycle_loads_and_nested_wrapper_sync() {
+    let url = "https://example.test/";
+    let mut engine = new_engine(url);
+    let doc = doc_at(&mut engine, 0);
+    eval_script(
+        &mut engine,
+        url,
+        r#"
+        const root = document.createElement("html");
+        const style = document.createElement("style");
+        style.textContent = '@media all { @font-face { font-family: Nested; src: url("/n.ttf"); font-style: normal; } }';
+        root.appendChild(style);
+        document.appendChild(root);
+        globalThis._nestedRule = style.sheet.cssRules[0].cssRules[0];
+        var log = [];
+        document.fonts.onloading = e => log.push("l:" + e.fontfaces.map(f => f.family).join(","));
+        document.fonts.onloadingdone = e => log.push("d:" + e.fontfaces.map(f => f.family).join(","));
+        "#,
+    );
+    engine.dom_mut().mutate(|cx| {
+        let doc_node = cx.node_by_id(doc).expect("doc");
+        let sheets = cx.owner_sheets_in(doc_node);
+        let contents = cx.style_sheet_contents(sheets[0]);
+        let css::CssRule::Media(media) = &contents.rules()[0] else {
+            panic!("expected @media rule");
+        };
+        let css::CssRule::FontFace(old) = &media.rules[0] else {
+            panic!("expected nested @font-face rule");
+        };
+        let mut updated = (**old).clone();
+        updated.parse_and_set_descriptor("font-style", "italic", || None);
+        let new = std::sync::Arc::new(updated);
+        assert!(cx.replace_document_font_face_rule(doc_node, old, &new));
+
+        // 1. Mid-cycle load started via `note_font_face_started_loading` clears
+        //    queued `FLAG_SHOULD_FIRE_DONE` and does not leak into the next cycle.
+        let make_face = |family: &str, status: FontFaceLoadStatus| {
+            let mut r = css::FontFaceRule::default();
+            r.parse_and_set_descriptor("font-family", family, || None);
+            r.parse_and_set_descriptor("src", "url(/x.ttf)", || None);
+            cx.create_css_connected_font_face(doc_node, r, status, None)
+        };
+        let set = cx.document_font_face_set(doc_node);
+        let f1 = make_face("F1", FontFaceLoadStatus::Loading);
+        let f2 = make_face("F2", FontFaceLoadStatus::Loading);
+        let f3 = make_face("F3", FontFaceLoadStatus::Loading);
+        let _ = cx.note_font_face_started_loading(set, f1);
+        let first_batch = cx.take_font_face_set_loading_batch(set).expect("loading");
+        assert_eq!(first_batch.len(), 1);
+        cx.set_font_face_status(f1, FontFaceLoadStatus::Loaded, None);
+        cx.note_font_face_settled(set, f1, true);
+        // Starting `f2` before the done step runs clears `FLAG_SHOULD_FIRE_DONE`
+        // even without adding `f2` to `set`, and must not push `f2` into `pending_loading`.
+        let _ = cx.note_font_face_started_loading(set, f2);
+        assert!(cx.take_font_face_set_done_batch(set).is_none());
+        cx.set_font_face_status(f2, FontFaceLoadStatus::Loaded, None);
+        cx.note_font_face_settled(set, f2, true);
+        let done = cx.take_font_face_set_done_batch(set).expect("done");
+        assert_eq!(done.loaded.len(), 2);
+
+        // Next cycle's `loading` batch contains only `f3`, not leaked `f2`.
+        let _ = cx.note_font_face_started_loading(set, f3);
+        let next_batch = cx.take_font_face_set_loading_batch(set).expect("next");
+        assert_eq!(next_batch.len(), 1);
+        assert_eq!(cx.font_face_descriptor(next_batch[0], "font-family"), "F3");
+
+        // 2. If `set_css_connected_font_faces` inserts a loading face while `done`
+        //    is pending, `take_font_face_set_done_batch` still defers completion.
+        cx.set_font_face_status(f3, FontFaceLoadStatus::Loaded, None);
+        cx.note_font_face_settled(set, f3, true);
+        let css_loading = make_face("CssBusy", FontFaceLoadStatus::Loading);
+        cx.set_css_connected_font_faces(set, &[css_loading]);
+        assert!(cx.take_font_face_set_done_batch(set).is_none());
+    });
+    eval_script(
+        &mut engine,
+        url,
+        "testRunner.reportHarnessResults(globalThis._nestedRule.style.fontStyle);",
+    );
+    assert_eq!(engine.take_harness_results().as_deref(), Some("italic"));
 }

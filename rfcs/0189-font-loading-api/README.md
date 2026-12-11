@@ -217,16 +217,19 @@ await document.fonts.ready;
 6. **`1-1A`（`#[setlike]` iterator 原型與迭代游標）**：沿用 `crates/dom_js/src/pairs.rs` 模式，每 realm 快取 `%<Interface>IteratorPrototype%`（繼承 `%IteratorPrototype%`，`[Symbol.toStringTag] = "<Interface> Iterator"`），以私有屬性存 `(target, kind, index)` 並於每步透過 typed member 即時以 index 讀取當下集合。不選弱參照 live 游標清單（`1-1B`）或建立 iterator 時整份快照（`1-1C`）。
 7. **`1-2A`（未實作排版的 `FontFace` descriptor）**：`FontFace` 與 `FontFaceDescriptors` 僅暴露已實作排版的 6 個屬性（`family`、`style`、`weight`、`stretch`、`unicodeRange`、`display`），與 `CSSFontFaceDescriptors` 對齊並維持誠實的 feature detection；省略現行 WebIDL 中尚未實作排版的 `featureSettings`、`variationSettings`、`ascentOverride`、`descentOverride`、`lineGapOverride`（`variant` 已自現行規範移除，`sizeAdjust` 屬 `css-fonts-5`）。不選先行驗證保存無排版效果的字串值（`1-2B`）。
 
+於 **2026-12-11** 確認（階段 2）：
+
+8. **`2-1A`（`FontLoadingHost` 邊界掛法）**：在 `dom_api` 定義不含預設空實作的獨立窄 trait `FontLoadingHost`，僅在 `crates/dom_api/src/layout.rs` 的 `FrameLayout` 新增單一預設回 `None` 的 `font_loading(&mut self) -> Option<&mut dyn FontLoadingHost>`，由 `renderer` 的 `Frame` 回傳 `Some(...)`。不選將全部預設 no-op 方法平鋪進 `FrameLayout`（`2-1B`）或跨 `ScriptEngine`／`OpFront`／`dom_wasm` 另開獨立註冊槽（`2-1C`）。
+9. **`2-2A`（CSS-connected 規則識別鍵與雙向修改同步）**：沿用 `WebFontStore` 的單調 `face_id`，`sync_rules` 先以 `Arc::ptr_eq` 優先配對、未命中退回 `FaceSignature`；`dom::FontFace` 留存對應 `Arc<FontFaceRule>`，腳本修改 CSS-connected `FontFace` descriptor 時於該文件作用中 stylesheet（含 `adoptedStyleSheets`）以 COW `replace_rule` 回寫並刷新 `CSSFontFaceRule` 與 `WebFontStore`，反方向於 `Cx::set_css_rule` 替換 `CssRule::FontFace` 時同步換指已存在的 `dom::FontFace` 與 `WebFontStore`。不選在 `css::FontFaceRule` 新增全域 `rule_id`（`2-2B`）或放棄雙向回寫（`2-2C`）。
+10. **`2-3A`（`load()`／`check()` 的 CSS `font` shorthand 解析與匹配）**：呼叫前先 `update_style`，複用 `crates/css/src/canvas.rs` 的 `css::parse_canvas_font` 與 `crates/text/src/document_fonts.rs` 的 CSS Fonts 4 §5.2 排序；相對值以 `document.documentElement` 的 `ComputedStyle` 為基準，無 root element 時退回 `10px sans-serif`。不選一律固定對照無狀態 `10px sans-serif`（`2-3B`）或另寫獨立 parser／matcher（`2-3C`）。
+11. **`2-4A`（事件批次合併與 DOM task 排程）**：在 `FontFaceSetData` 維護 `pending_loading`／`pending_loaded`／`pending_failed` 與單一去重 DOM task 排程旗標；已加入字型開始載入時同步將 `status` 切為 `"loading"`（由 `"loaded"` 切入時遞增 `ready_generation`），同一 turn 批次合併；task 執行時嚴格依 `loading` →（確認仍無載入中字型後設 `status = "loaded"`）`loadingdone` → 非空 `loadingerror` → resolve 當前世代 `ready` Promise 的順序執行。不選每筆各自排 task 且即時 resolve `ready`（`2-4B`）或同步重入派發（`2-4C`）。
+
 ## 待決定
 
 下列實作細節留待各對應階段開工前逐條確認：
 
 - **階段 1**：皆已定案（見 `1-1A`、`1-2A`；另 `FontFaceSetLoadEvent.fontfaces` 直接沿用 `dom_api` 既有 `FrozenArray<FontFace>`，`FontFace` 建構子 `source` 依現行 IDL `(CSSOMString or BufferSource)` 直接沿用 `crates/dom_api/src/typed.rs` 的 `BufferSource = BufferSourceArg<false, false>`）。
-- **階段 2**：
-  - `FontLoadingHost` 抽成獨立子 trait 還是直接作為 `FrameLayout` 方法群。
-  - CSS-connected `FontFace` 對應底層 `CSSFontFaceRule` 的識別鍵（穩定 id vs stylesheet 位置重建匹配）與動態 `insertRule`／`deleteRule` 時保留 `===` 身分的規則。
-  - `document.fonts.load(font, text)` 與 `check(font, text)` 解析 CSS shorthand `font`（含 CSS-wide keyword 與 `var()` 拒絕、無 root element 時的 fallback 字體大小 `10px sans-serif`）以及複用 `DocumentFontSet` 的細節。
-  - `loading`／`loadingdone`／`loadingerror` 的批次合併與 task 排程時機（對齊 CSS Font Loading 3 §4.2「switch the FontFaceSet to loading / loaded」）。
+- **階段 2**：皆已定案（見 `2-1A`、`2-2A`、`2-3A`、`2-4A`）。
 
 ## 之後的可能
 

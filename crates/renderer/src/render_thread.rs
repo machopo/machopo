@@ -3765,6 +3765,8 @@ mod tests {
             &mut self.dom
         }
 
+        fn apply_font_loading_updates(&mut self, _: dom_api::FontLoadingUpdates) {}
+
         fn create_page(&mut self) -> dom_api::PageId {
             let id = dom_api::PageId(self.next_page);
             self.next_page += 1;

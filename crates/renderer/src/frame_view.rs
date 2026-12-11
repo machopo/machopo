@@ -3287,7 +3287,149 @@ impl Frame {
     }
 }
 
+fn font_match_attributes(query: &dom_api::FontMatchQuery<'_>) -> text::Attributes {
+    let style = match query.style {
+        computed_style::FontStyle::Normal => text::FontStyle::Normal,
+        computed_style::FontStyle::Italic => text::FontStyle::Italic,
+        computed_style::FontStyle::Oblique => text::FontStyle::Oblique(None),
+    };
+    text::Attributes {
+        width: text::FontWidth::from_ratio(query.stretch.percentage() / 100.0),
+        style,
+        weight: text::FontWeight::new(query.weight),
+    }
+}
+
+impl dom_api::FontLoadingHost for Frame {
+    fn has_css_rules_update(&self, document: NodeId) -> bool {
+        self.view
+            .web_fonts()
+            .borrow()
+            .has_css_rules_update(document)
+    }
+
+    fn sync_css_connected(&mut self, document: NodeId) -> Vec<dom::CssConnectedFaceInput> {
+        self.view
+            .web_fonts()
+            .borrow_mut()
+            .sync_css_connected(document)
+    }
+
+    fn register_script_face(
+        &mut self,
+        document: NodeId,
+        rule: css::FontFaceRule,
+        binary: Option<Vec<u8>>,
+    ) -> u64 {
+        self.view
+            .web_fonts()
+            .borrow_mut()
+            .register_script_face(document, rule, binary)
+    }
+
+    fn attach_script_face(&mut self, document: NodeId, owner_document: NodeId, runtime_id: u64) {
+        let changed = self.view.web_fonts().borrow_mut().attach_script_face(
+            document,
+            owner_document,
+            runtime_id,
+        );
+        if changed && self.view.web_fonts_changed(document) {
+            self.widget.schedule_frame();
+        }
+    }
+
+    fn detach_script_face(&mut self, document: NodeId, runtime_id: u64) {
+        let changed = self
+            .view
+            .web_fonts()
+            .borrow_mut()
+            .detach_script_face(document, runtime_id);
+        if changed && self.view.web_fonts_changed(document) {
+            self.widget.schedule_frame();
+        }
+    }
+
+    fn clear_script_faces(&mut self, document: NodeId) {
+        let changed = self
+            .view
+            .web_fonts()
+            .borrow_mut()
+            .clear_script_faces(document);
+        if changed && self.view.web_fonts_changed(document) {
+            self.widget.schedule_frame();
+        }
+    }
+
+    fn update_face_descriptors(
+        &mut self,
+        document: NodeId,
+        runtime_id: u64,
+        rule: Arc<css::FontFaceRule>,
+    ) {
+        let affected = self
+            .view
+            .web_fonts()
+            .borrow_mut()
+            .update_face_descriptors(document, runtime_id, rule);
+        let mut invalidated = false;
+        for doc_id in affected {
+            invalidated |= self.view.web_fonts_changed(doc_id);
+        }
+        if invalidated {
+            self.widget.schedule_frame();
+        }
+    }
+
+    fn load_face(
+        &mut self,
+        cx: &Cx<'_, '_>,
+        document: NodeId,
+        runtime_id: u64,
+    ) -> (dom::FontFaceLoadStatus, Option<dom::FontFaceErrorKind>) {
+        let origin = cx
+            .node_by_id(document)
+            .map_or(crate::web_fonts::FontOriginKey::Opaque(document), |doc| {
+                crate::web_fonts::origin_key_for(cx, doc)
+            });
+        let (status, rejection, affected) = self.shared.with_text(|text| {
+            self.view.web_fonts().borrow_mut().load_face(
+                document,
+                runtime_id,
+                &origin,
+                std::time::Instant::now(),
+                |name| text.lookup_local_font(name),
+            )
+        });
+        let mut invalidated = false;
+        for doc_id in affected {
+            invalidated |= self.view.web_fonts_changed(doc_id);
+        }
+        if invalidated {
+            self.widget.schedule_frame();
+        }
+        (status, rejection)
+    }
+
+    fn match_attached_faces(
+        &self,
+        document: NodeId,
+        query: dom_api::FontMatchQuery<'_>,
+    ) -> Vec<u64> {
+        let attrs = font_match_attributes(&query);
+        self.view.web_fonts().borrow().match_attached_faces(
+            document,
+            query.families,
+            attrs,
+            query.text,
+        )
+    }
+}
+
 impl dom_api::FrameLayout for Frame {
+    fn font_loading(&mut self) -> Option<&mut dyn dom_api::FontLoadingHost> {
+        Some(self)
+    }
+
     fn has_pending_web_fonts(&self, document: NodeId) -> bool {
         self.view.web_fonts().borrow().has_pending_load(document)
     }

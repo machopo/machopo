@@ -25,6 +25,98 @@ pub struct Hit {
     pub text: Option<NodeId>,
 }
 
+/// Renderer-side face status delta reported back into `dom::FontFace` and
+/// `dom::FontFaceSetData`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FontFaceStatusChange {
+    pub document: NodeId,
+    pub runtime_id: u64,
+    pub status: dom::FontFaceLoadStatus,
+    pub rejection: Option<dom::FontFaceErrorKind>,
+}
+
+/// Batched font-loading updates emitted by the renderer's `WebFontStore` for
+/// documents whose CSS Font Loading API state is active.
+#[derive(Debug, Default)]
+pub struct FontLoadingUpdates {
+    pub rules_synced: Vec<(NodeId, Vec<dom::CssConnectedFaceInput>)>,
+    pub status_changes: Vec<FontFaceStatusChange>,
+}
+
+impl FontLoadingUpdates {
+    pub fn is_empty(&self) -> bool {
+        self.rules_synced.is_empty() && self.status_changes.is_empty()
+    }
+}
+
+/// Resolved CSS `font` shorthand query passed to
+/// [`FontLoadingHost::match_attached_faces`].
+pub struct FontMatchQuery<'a> {
+    pub families: &'a [&'a str],
+    pub weight: f32,
+    pub style: computed_style::FontStyle,
+    pub stretch: computed_style::FontStretch,
+    pub text: &'a str,
+}
+
+/// Narrow bridge between `dom_api` and the renderer's `WebFontStore` (Blink's
+/// `FontSelector` abstraction, reusable by workers).
+///
+/// Methods intentionally omit default empty bodies so real implementations fail
+/// to compile if any hook is left unwired.
+pub trait FontLoadingHost {
+    /// Whether `document`'s CSS-connected `@font-face` entries changed since
+    /// the last [`Self::sync_css_connected`] call.
+    fn has_css_rules_update(&self, document: NodeId) -> bool;
+
+    /// Marks `document` active for font-loading API deltas and returns its
+    /// ordered CSS-connected `@font-face` rules and runtime statuses.
+    fn sync_css_connected(&mut self, document: NodeId) -> Vec<dom::CssConnectedFaceInput>;
+
+    /// Registers a valid script-created `FontFace` as detached until
+    /// [`Self::attach_script_face`]. When `binary` is `Some`, schedules
+    /// off-thread decoding outside the URL resource cache.
+    fn register_script_face(
+        &mut self,
+        document: NodeId,
+        rule: css::FontFaceRule,
+        binary: Option<Vec<u8>>,
+    ) -> u64;
+
+    /// Appends `(owner_document, runtime_id)` to `document`'s active snapshot
+    /// after its CSS-connected faces and schedules repaint if changed.
+    fn attach_script_face(&mut self, document: NodeId, owner_document: NodeId, runtime_id: u64);
+
+    /// Removes `runtime_id` from `document`'s active snapshot while keeping its
+    /// runtime entry available if re-added later.
+    fn detach_script_face(&mut self, document: NodeId, runtime_id: u64);
+
+    /// Removes all script-added entries from `document`'s active snapshot.
+    fn clear_script_faces(&mut self, document: NodeId);
+
+    /// Updates descriptor metadata for `runtime_id` on `document` in place,
+    /// keeping JS identity and any already-loaded font bytes intact.
+    fn update_face_descriptors(
+        &mut self,
+        document: NodeId,
+        runtime_id: u64,
+        rule: Arc<css::FontFaceRule>,
+    );
+
+    /// Begins loading `runtime_id` on `document` if currently unloaded and
+    /// returns its immediate status after checking `local()` and the cache.
+    fn load_face(
+        &mut self,
+        cx: &Cx<'_, '_>,
+        document: NodeId,
+        runtime_id: u64,
+    ) -> (dom::FontFaceLoadStatus, Option<dom::FontFaceErrorKind>);
+
+    /// Returns ordered, deduplicated `runtime_id`s matching `query` among
+    /// `document`'s attached faces using CSS Fonts 4 § 5.2 ranking.
+    fn match_attached_faces(&self, document: NodeId, query: FontMatchQuery<'_>) -> Vec<u64>;
+}
+
 /// A frame tree's layout as its documents' members ask it: the host's.
 pub trait FrameLayout: Any {
     /// Whether one of its frames shows `document`: the frame the queries
@@ -80,6 +172,12 @@ pub trait FrameLayout: Any {
     /// completion (Blink's `Document::IsLoadCompleted`). False by default.
     fn has_pending_web_fonts(&self, _document: NodeId) -> bool {
         false
+    }
+
+    /// Optional CSS Font Loading Level 3 host bridge backed by the renderer's
+    /// `WebFontStore`. `None` on headless layout mocks and workers until wired.
+    fn font_loading(&mut self) -> Option<&mut dyn FontLoadingHost> {
+        None
     }
 
     /// What the media queries of `document`'s frame see now (its viewport

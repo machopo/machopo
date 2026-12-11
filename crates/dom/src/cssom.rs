@@ -712,6 +712,75 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// `rule`'s parent sheet's owning document (walking out of enclosing group
+    /// rules), or `None` if `rule` has been detached from its stylesheet.
+    pub fn css_rule_document(&self, mut rule: Gc<'gc, CssRule>) -> Option<NodeRef<'gc>> {
+        while let Some(parent) = rule.parent.get(self.gc) {
+            rule = parent;
+        }
+        let sheet = rule.sheet.get(self.gc)?;
+        Some(
+            self.style_sheet_owner(sheet)
+                .map_or_else(|| self.style_sheet_document(sheet), |o| self.document_of(o)),
+        )
+    }
+
+    /// Replaces the `@font-face` rule identified by `Arc::ptr_eq(_, old)` with
+    /// `new` inside `document`'s active stylesheets (including
+    /// `adoptedStyleSheets` and grouping rules such as `@media`, `@supports`,
+    /// and `@layer`), keeping materialized `CssRule` wrappers synchronized.
+    pub fn replace_document_font_face_rule(
+        &self,
+        document: NodeRef<'gc>,
+        old: &Arc<css::FontFaceRule>,
+        new: &Arc<css::FontFaceRule>,
+    ) -> bool {
+        let mut sheets = self.owner_sheets_in(document);
+        sheets.extend(self.adopted_style_sheets(document));
+        for sheet in sheets {
+            let contents = self.style_sheet_contents(sheet);
+            let Some((index, replacement)) = contents
+                .rules()
+                .iter()
+                .enumerate()
+                .find_map(|(i, rule)| Some((i, replace_font_face_in_rule(rule, old, new)?)))
+            else {
+                continue;
+            };
+            let Some(original) = contents.rules().get(index) else {
+                continue;
+            };
+            let Some(updated_contents) = contents.replace_rule(original, replacement.clone())
+            else {
+                continue;
+            };
+            if let Some(objects) = sheet.rules.get(self.gc)
+                && let Some(wrapper) = objects.get(self.gc, index)
+                && let Some(stored) = updated_contents.rules().get(index)
+            {
+                self.sync_font_face_rule_wrapper(wrapper, stored);
+            }
+            self.set_style_sheet_rules(sheet, Arc::new(updated_contents));
+            return true;
+        }
+        false
+    }
+
+    fn sync_font_face_rule_wrapper(&self, wrapper: Gc<'gc, CssRule>, replacement: &Rule) {
+        wrapper.into_ref().rule.get().set(Some(replacement.clone()));
+        if let Some(children) = wrapper.children.get(self.gc)
+            && let Some(new_children) = replacement.child_rules()
+        {
+            for (i, new_child) in new_children.iter().enumerate() {
+                if let Some(child_wrapper) = children.get(self.gc, i)
+                    && !self.css_rule(child_wrapper).same(new_child)
+                {
+                    self.sync_font_face_rule_wrapper(child_wrapper, new_child);
+                }
+            }
+        }
+    }
+
     /// `rule`'s group rule (`parentRule`).
     pub fn css_rule_parent(&self, rule: Gc<'gc, CssRule>) -> Option<Gc<'gc, CssRule>> {
         rule.parent.get(self.gc)
@@ -821,4 +890,21 @@ impl<'gc> Cx<'_, 'gc> {
     ) -> &'gc JsEdge {
         &list.into_ref().wrapper
     }
+}
+
+fn replace_font_face_in_rule(
+    rule: &Rule,
+    old: &Arc<css::FontFaceRule>,
+    new: &Arc<css::FontFaceRule>,
+) -> Option<Rule> {
+    if let Rule::FontFace(face) = rule {
+        return Arc::ptr_eq(face, old).then(|| Rule::FontFace(Arc::clone(new)));
+    }
+    let children = rule.child_rules()?;
+    for child in children {
+        if let Some(updated_child) = replace_font_face_in_rule(child, old, new) {
+            return rule.replace_rule(child, updated_child);
+        }
+    }
+    None
 }

@@ -123,6 +123,11 @@ pub(crate) struct State {
     /// isn't one V8 lets be cast back to). A registry gone with a promise
     /// pending leaves it here, as a window's going does now.
     pub(crate) when_defined: rustc_hash::FxHashMap<u64, v8::Global<v8::PromiseResolver>>,
+    /// Resolvers for in-flight `FontFaceSet.prototype.load()` aggregate
+    /// promises, keyed by `next_font_load_promise` because `v8::PromiseResolver`
+    /// cannot be downcast back from a `v8::Value`.
+    pub(crate) font_load_promises: rustc_hash::FxHashMap<u64, v8::Global<v8::PromiseResolver>>,
+    pub(crate) next_font_load_promise: base::SequenceNumber<u64>,
     /// What reads and writes the frames' cookies, the host's
     /// (`ScriptEngine::set_cookie_host`); none without one: no cookies.
     pub(crate) cookie_host: Option<Box<dyn dom_api::CookieHost>>,
@@ -369,6 +374,8 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
             web_tests: false,
             webdriver_results: Vec::new(),
             when_defined: rustc_hash::FxHashMap::default(),
+            font_load_promises: rustc_hash::FxHashMap::default(),
+            next_font_load_promise: base::SequenceNumber::starting_at(1),
             cookie_host: None,
             layouts: Box::new(dom_api::Layouts::new()),
             frames: crate::frames::Frames::new(),

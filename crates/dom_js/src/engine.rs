@@ -813,6 +813,30 @@ impl ScriptEngine for V8Engine {
         self
     }
 
+    fn apply_font_loading_updates(&mut self, updates: dom_api::FontLoadingUpdates) {
+        if updates.is_empty() {
+            return;
+        }
+        let to_settle = dom_api::apply_font_loading_updates(&mut self.state().dom, updates);
+        let mut settled_any = false;
+        for (doc_root, face) in to_settle {
+            let Some(context) = self.context_of_node(&doc_root) else {
+                continue;
+            };
+            let isolate = self.data.isolate();
+            v8::scope!(let scope, isolate);
+            let context = v8::Local::new(scope, &context);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            if crate::front::settle_font_face_promise(&mut scope, &face) {
+                settled_any = true;
+            }
+        }
+        if settled_any {
+            self.perform_microtask_checkpoint();
+        }
+    }
+
     fn local_root_set_layout(&mut self, root: FrameId, layout: Box<dyn dom_api::FrameLayout>) {
         let state = self.state();
         state.layouts.set(root, layout);

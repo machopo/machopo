@@ -1799,8 +1799,8 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         });
     }
 
-    fn finish_resolved_objects(&mut self, objects: Vec<(ObjectRoot, usize)>) {
-        self.with_scoped(|scoped| scoped.finish_resolved_objects(objects));
+    fn finish_font_faces_load(&mut self, faces: Vec<(Persistent<dom::FontFace>, usize)>) {
+        self.with_scoped(|scoped| scoped.finish_font_faces_load(faces));
     }
 
     fn finish_font_face_promise(&mut self, face: Persistent<dom::FontFace>, interface: usize) {
@@ -1813,10 +1813,6 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         interface: usize,
     ) {
         self.with_scoped(|scoped| scoped.finish_font_face_set_ready(set, interface));
-    }
-
-    fn settle_font_face_set_ready(&mut self, set: Persistent<dom::EventTargetImpl>) {
-        self.with_scoped(|scoped| scoped.settle_font_face_set_ready(set));
     }
 
     fn finish_image_data_pixels(&mut self, image_data: Persistent<dom::ImageData>, bytes: Vec<u8>) {

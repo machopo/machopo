@@ -1441,6 +1441,11 @@ pub trait ScriptEngine: ParserHost {
     /// its events fire. Nothing for a frame that went.
     fn set_navigation_timing(&mut self, frame: crate::FrameId, timing: dom::NavigationTiming);
 
+    /// Pushes batched renderer `WebFontStore` rule-sync and status deltas into
+    /// active `document.fonts` sets and settles any pending `FontFace.loaded`
+    /// promises. No-op in engines that do not expose CSS Font Loading.
+    fn apply_font_loading_updates(&mut self, updates: crate::FontLoadingUpdates);
+
     /// `frame`'s document's body has all come, after it committed: its
     /// navigation timing's `responseEnd` (since its window's time origin)
     /// and body sizes, which only the end tells (`Cx::

@@ -219,76 +219,158 @@ enum FaceRuntimeState {
         started_at: Instant,
         limit: LoadLimitState,
     },
+    WaitingBinary {
+        decode_id: u64,
+    },
     Loaded {
         blob: Blob<u8>,
         index: u32,
         remote_key: Option<FontCacheKey>,
+        /// True when the remote download finished after the document's
+        /// `font-display` window entered `failure`: JS observes `"loaded"`,
+        /// while layout keeps skipping this face so text does not swap late.
+        display_failed: bool,
     },
-    Failed,
+    Failed {
+        error: dom::FontFaceErrorKind,
+    },
+}
+
+impl FaceRuntimeState {
+    fn api_status(&self) -> (dom::FontFaceLoadStatus, Option<dom::FontFaceErrorKind>) {
+        match self {
+            Self::Unloaded => (dom::FontFaceLoadStatus::Unloaded, None),
+            Self::WaitingRemote { .. } | Self::WaitingBinary { .. } => {
+                (dom::FontFaceLoadStatus::Loading, None)
+            }
+            Self::Loaded { .. } => (dom::FontFaceLoadStatus::Loaded, None),
+            Self::Failed { error } => (dom::FontFaceLoadStatus::Error, Some(*error)),
+        }
+    }
 }
 
 struct DocumentFace {
     id: u64,
+    rule: Option<Arc<FontFaceRule>>,
     signature: FaceSignature,
     candidates: Vec<FontCandidate>,
     next_candidate: usize,
+    /// True once script called `FontFace.load()` or `FontFaceSet.load()` so
+    /// remaining fallback `src` candidates are still tried past `font-display`'s
+    /// failure period.
+    explicit_load: bool,
     state: FaceRuntimeState,
 }
 
-impl DocumentFace {
-    fn from_rule(id: u64, rule: &FontFaceRule) -> Option<Self> {
-        let family = rule.family.clone()?;
-        let sources = rule.src.as_deref()?;
-        let mut candidates = Vec::new();
-        let mut candidate_sigs = Vec::new();
-        for source in sources {
-            if !source.is_supported() {
-                continue;
+fn build_candidates(sources: &[FontFaceSource]) -> (Vec<FontCandidate>, Vec<CandidateSignature>) {
+    let mut candidates = Vec::new();
+    let mut candidate_sigs = Vec::new();
+    for source in sources {
+        if !source.is_supported() {
+            continue;
+        }
+        match source {
+            FontFaceSource::Local(name) => {
+                candidates.push(FontCandidate::Local(Arc::clone(name)));
+                candidate_sigs.push(CandidateSignature::Local(Arc::clone(name)));
             }
-            match source {
-                FontFaceSource::Local(name) => {
-                    candidates.push(FontCandidate::Local(Arc::clone(name)));
-                    candidate_sigs.push(CandidateSignature::Local(Arc::clone(name)));
-                }
-                FontFaceSource::Url { url, .. } => {
-                    let computed = url.computed();
-                    candidates.push(FontCandidate::Remote {
-                        url: computed.as_ref().to_owned(),
-                        referrer: url.referrer().map(|r| r.as_ref().to_owned()),
-                        referrer_policy: url.referrer_policy(),
-                    });
-                    candidate_sigs.push(CandidateSignature::Remote(computed));
-                }
+            FontFaceSource::Url { url, .. } => {
+                let computed = url.computed();
+                candidates.push(FontCandidate::Remote {
+                    url: computed.as_ref().to_owned(),
+                    referrer: url.referrer().map(|r| r.as_ref().to_owned()),
+                    referrer_policy: url.referrer_policy(),
+                });
+                candidate_sigs.push(CandidateSignature::Remote(computed));
             }
         }
-        let style = rule.style.and_then(convert_style);
-        let unicode_ranges = if rule.unicode_range.is_some() {
-            rule.normalized_unicode_ranges()
-                .into_iter()
-                .map(|r| AuthorUnicodeRange {
-                    start: r.start,
-                    end: r.end,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let signature = FaceSignature {
-            family,
-            candidates: candidate_sigs,
-            stretch: rule.stretch.and_then(|s| s.normalized_range()),
-            style,
-            weight: rule.weight.and_then(|w| w.normalized_range()),
-            unicode_ranges,
-            display: rule.display.unwrap_or_default(),
-        };
+    }
+    (candidates, candidate_sigs)
+}
+
+fn build_signature(
+    family: Arc<str>,
+    candidate_sigs: Vec<CandidateSignature>,
+    rule: &FontFaceRule,
+) -> FaceSignature {
+    let unicode_ranges = if rule.unicode_range.is_some() {
+        rule.normalized_unicode_ranges()
+            .into_iter()
+            .map(|r| AuthorUnicodeRange {
+                start: r.start,
+                end: r.end,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    FaceSignature {
+        family,
+        candidates: candidate_sigs,
+        stretch: rule.stretch.and_then(|s| s.normalized_range()),
+        style: rule.style.and_then(convert_style),
+        weight: rule.weight.and_then(|w| w.normalized_range()),
+        unicode_ranges,
+        display: rule.display.unwrap_or_default(),
+    }
+}
+
+impl DocumentFace {
+    fn from_rule(id: u64, rule: &Arc<FontFaceRule>) -> Option<Self> {
+        let family = rule.family.clone()?;
+        let sources = rule.src.as_deref()?;
+        let (candidates, candidate_sigs) = build_candidates(sources);
+        let signature = build_signature(family, candidate_sigs, rule);
         Some(Self {
             id,
+            rule: Some(Arc::clone(rule)),
             signature,
             candidates,
             next_candidate: 0,
+            explicit_load: false,
             state: FaceRuntimeState::Unloaded,
         })
+    }
+
+    fn from_script_rule(id: u64, rule: &FontFaceRule, binary_decode_id: Option<u64>) -> Self {
+        let family = rule.family.clone().unwrap_or_else(|| Arc::from(""));
+        let (candidates, candidate_sigs, state) = match binary_decode_id {
+            Some(decode_id) => (
+                Vec::new(),
+                Vec::new(),
+                FaceRuntimeState::WaitingBinary { decode_id },
+            ),
+            None => {
+                let (candidates, candidate_sigs) = rule
+                    .src
+                    .as_deref()
+                    .map(build_candidates)
+                    .unwrap_or_default();
+                (candidates, candidate_sigs, FaceRuntimeState::Unloaded)
+            }
+        };
+        let signature = build_signature(family, candidate_sigs, rule);
+        Self {
+            id,
+            rule: None,
+            signature,
+            candidates,
+            next_candidate: 0,
+            explicit_load: false,
+            state,
+        }
+    }
+
+    fn apply_descriptor_rule(&mut self, rule: &Arc<FontFaceRule>, is_css_connected: bool) {
+        if is_css_connected {
+            self.rule = Some(Arc::clone(rule));
+        }
+        let family = rule
+            .family
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&self.signature.family));
+        let candidate_sigs = std::mem::take(&mut self.signature.candidates);
+        self.signature = build_signature(family, candidate_sigs, rule);
     }
 
     fn display(&self) -> FontDisplay {
@@ -296,18 +378,24 @@ impl DocumentFace {
     }
 
     fn is_blocking_load(&self) -> bool {
-        matches!(
-            self.state,
-            FaceRuntimeState::WaitingRemote { limit, .. }
-                if display_period_for(self.display(), limit) != AuthorFontDisplayPeriod::Failure
-        )
+        match self.state {
+            FaceRuntimeState::WaitingRemote { limit, .. } => {
+                display_period_for(self.display(), limit) != AuthorFontDisplayPeriod::Failure
+            }
+            FaceRuntimeState::WaitingBinary { .. } => true,
+            FaceRuntimeState::Unloaded
+            | FaceRuntimeState::Loaded { .. }
+            | FaceRuntimeState::Failed { .. } => false,
+        }
     }
 
     fn remote_key(&self) -> Option<&FontCacheKey> {
         match &self.state {
             FaceRuntimeState::WaitingRemote { key, .. } => Some(key),
             FaceRuntimeState::Loaded { remote_key, .. } => remote_key.as_ref(),
-            FaceRuntimeState::Unloaded | FaceRuntimeState::Failed => None,
+            FaceRuntimeState::Unloaded
+            | FaceRuntimeState::WaitingBinary { .. }
+            | FaceRuntimeState::Failed { .. } => None,
         }
     }
 
@@ -321,14 +409,29 @@ impl DocumentFace {
                 AuthorFontState::Loading,
                 display_period_for(self.display(), *limit),
             ),
-            FaceRuntimeState::Loaded { blob, index, .. } => (
+            FaceRuntimeState::WaitingBinary { .. } => (
+                AuthorFontState::Loading,
+                display_period_for(self.display(), LoadLimitState::UnderLimit),
+            ),
+            FaceRuntimeState::Loaded {
+                blob,
+                index,
+                display_failed,
+                ..
+            } => (
                 AuthorFontState::Loaded {
                     blob: blob.clone(),
                     index: *index,
                 },
-                AuthorFontDisplayPeriod::Swap,
+                if *display_failed {
+                    AuthorFontDisplayPeriod::Failure
+                } else {
+                    AuthorFontDisplayPeriod::Swap
+                },
             ),
-            FaceRuntimeState::Failed => (AuthorFontState::Failed, AuthorFontDisplayPeriod::Failure),
+            FaceRuntimeState::Failed { .. } => {
+                (AuthorFontState::Failed, AuthorFontDisplayPeriod::Failure)
+            }
         };
         AuthorFontFace {
             id: self.id,
@@ -354,34 +457,32 @@ fn convert_style(style: FontFaceStyle) -> Option<AuthorFontStyle> {
     }
 }
 
+#[derive(Default)]
 struct DocumentFontsState {
     rules: Vec<Arc<FontFaceRule>>,
     faces: Vec<DocumentFace>,
+    /// Script-constructed `FontFace` instances owned by this document, keyed
+    /// by monotonic renderer `face_id` (present whether attached or orphaned).
+    script_faces: HashMap<u64, DocumentFace>,
+    /// Attached script-constructed faces appended after `faces` in insertion
+    /// order; each entry stores `(owner_document, face_id)` to support adding
+    /// a script face across same-renderer documents.
+    script_order: Vec<(NodeId, u64)>,
     snapshot: Option<Arc<DocumentFontSet>>,
 }
 
 impl DocumentFontsState {
-    fn rebuild_snapshot(&mut self, next_snapshot_id: &mut SequenceNumber<u64>) {
-        if self.faces.is_empty() {
-            self.snapshot = None;
-            return;
-        }
-        let mut raw = next_snapshot_id.get_next();
-        if raw == 0 {
-            raw = next_snapshot_id.get_next();
-        }
-        let id = NonZeroU64::new(raw).expect("SequenceNumber yields non-zero after skipping 0");
-        let author_faces = self
-            .faces
-            .iter()
-            .map(DocumentFace::to_author_face)
-            .collect();
-        self.snapshot = DocumentFontSet::new(id, author_faces);
+    fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+            && self.faces.is_empty()
+            && self.script_faces.is_empty()
+            && self.script_order.is_empty()
     }
 
     fn referenced_keys(&self) -> HashSet<FontCacheKey> {
         self.faces
             .iter()
+            .chain(self.script_faces.values())
             .filter_map(|face| face.remote_key().cloned())
             .collect()
     }
@@ -429,9 +530,15 @@ pub(crate) struct WebFontStore {
     entries: HashMap<FontCacheKey, CacheEntry>,
     by_request: HashMap<u64, FontCacheKey>,
     by_decode: HashMap<u64, FontCacheKey>,
+    by_binary_decode: HashMap<u64, (NodeId, u64)>,
     queued_fetches: Vec<QueuedFontFetch>,
+    queued_binary_decodes: Vec<(u64, Vec<u8>)>,
     queued_timers: Vec<QueuedFontTimer>,
     orphan_cancels: Vec<OrphanFontFetch>,
+    font_api_active: NodeIdHashSet,
+    pending_rules_synced: NodeIdHashSet,
+    pending_status_changes: Vec<dom_api::FontFaceStatusChange>,
+    pending_recheck_load: bool,
     next_face_id: SequenceNumber<u64>,
     next_decode_id: SequenceNumber<u64>,
     next_snapshot_id: SequenceNumber<u64>,
@@ -446,9 +553,15 @@ impl Default for WebFontStore {
             entries: HashMap::new(),
             by_request: HashMap::new(),
             by_decode: HashMap::new(),
+            by_binary_decode: HashMap::new(),
             queued_fetches: Vec::new(),
+            queued_binary_decodes: Vec::new(),
             queued_timers: Vec::new(),
             orphan_cancels: Vec::new(),
+            font_api_active: NodeIdHashSet::default(),
+            pending_rules_synced: NodeIdHashSet::default(),
+            pending_status_changes: Vec::new(),
+            pending_recheck_load: false,
             next_face_id: SequenceNumber::starting_at(1),
             next_decode_id: SequenceNumber::starting_at(1),
             next_snapshot_id: SequenceNumber::starting_at(1),
@@ -475,9 +588,16 @@ impl WebFontStore {
     }
 
     pub(crate) fn has_pending_load(&self, document: NodeId) -> bool {
-        self.documents
-            .get(&document)
-            .is_some_and(|doc| doc.faces.iter().any(DocumentFace::is_blocking_load))
+        let Some(doc) = self.documents.get(&document) else {
+            return false;
+        };
+        doc.faces.iter().any(DocumentFace::is_blocking_load)
+            || doc.script_order.iter().any(|&(owner, id)| {
+                self.documents
+                    .get(&owner)
+                    .and_then(|owner_doc| owner_doc.script_faces.get(&id))
+                    .is_some_and(DocumentFace::is_blocking_load)
+            })
     }
 
     pub(crate) fn owns_request(&self, request_id: u64) -> bool {
@@ -490,8 +610,273 @@ impl WebFontStore {
 
     pub(crate) fn has_queued_work(&self) -> bool {
         !self.queued_fetches.is_empty()
+            || !self.queued_binary_decodes.is_empty()
             || !self.queued_timers.is_empty()
             || !self.orphan_cancels.is_empty()
+            || !self.pending_rules_synced.is_empty()
+            || !self.pending_status_changes.is_empty()
+            || self.pending_recheck_load
+    }
+
+    pub(crate) fn take_binary_decodes(&mut self) -> Vec<(u64, Vec<u8>)> {
+        std::mem::take(&mut self.queued_binary_decodes)
+    }
+
+    pub(crate) fn take_pending_recheck_load(&mut self) -> bool {
+        std::mem::take(&mut self.pending_recheck_load)
+    }
+
+    pub(crate) fn take_api_updates(&mut self) -> dom_api::FontLoadingUpdates {
+        let synced_docs: Vec<NodeId> = self.pending_rules_synced.drain().collect();
+        let rules_synced = synced_docs
+            .into_iter()
+            .filter(|doc| self.font_api_active.contains(doc))
+            .map(|doc| (doc, self.css_connected_inputs(doc)))
+            .collect();
+        let status_changes = std::mem::take(&mut self.pending_status_changes);
+        dom_api::FontLoadingUpdates {
+            rules_synced,
+            status_changes,
+        }
+    }
+
+    pub(crate) fn has_css_rules_update(&self, document: NodeId) -> bool {
+        self.pending_rules_synced.contains(&document)
+    }
+
+    pub(crate) fn sync_css_connected(
+        &mut self,
+        document: NodeId,
+    ) -> Vec<dom::CssConnectedFaceInput> {
+        self.font_api_active.insert(document);
+        self.pending_rules_synced.remove(&document);
+        self.css_connected_inputs(document)
+    }
+
+    pub(crate) fn register_script_face(
+        &mut self,
+        document: NodeId,
+        rule: FontFaceRule,
+        binary: Option<Vec<u8>>,
+    ) -> u64 {
+        self.font_api_active.insert(document);
+        let id = self.next_face_id.get_next();
+        let binary_decode_id = binary.map(|bytes| {
+            let decode_id = self.next_decode_id.get_next();
+            self.by_binary_decode.insert(decode_id, (document, id));
+            self.queued_binary_decodes.push((decode_id, bytes));
+            decode_id
+        });
+        let face = DocumentFace::from_script_rule(id, &rule, binary_decode_id);
+        self.documents
+            .entry(document)
+            .or_default()
+            .script_faces
+            .insert(id, face);
+        id
+    }
+
+    pub(crate) fn attach_script_face(
+        &mut self,
+        document: NodeId,
+        owner_document: NodeId,
+        runtime_id: u64,
+    ) -> bool {
+        self.font_api_active.insert(document);
+        if !self
+            .documents
+            .get(&owner_document)
+            .is_some_and(|doc| doc.script_faces.contains_key(&runtime_id))
+        {
+            return false;
+        }
+        let doc = self.documents.entry(document).or_default();
+        let entry = (owner_document, runtime_id);
+        if doc.script_order.contains(&entry) {
+            return false;
+        }
+        doc.script_order.push(entry);
+        self.rebuild_snapshot(document);
+        true
+    }
+
+    pub(crate) fn detach_script_face(&mut self, document: NodeId, runtime_id: u64) -> bool {
+        let removed = self.documents.get_mut(&document).and_then(|doc| {
+            let pos = doc
+                .script_order
+                .iter()
+                .position(|&(_, id)| id == runtime_id)?;
+            Some(doc.script_order.remove(pos))
+        });
+        let Some((owner, id)) = removed else {
+            return false;
+        };
+        if self
+            .documents
+            .get(&owner)
+            .and_then(|doc| doc.script_faces.get(&id))
+            .is_some_and(DocumentFace::is_blocking_load)
+        {
+            self.pending_recheck_load = true;
+        }
+        if self
+            .documents
+            .get(&document)
+            .is_some_and(DocumentFontsState::is_empty)
+        {
+            self.documents.remove(&document);
+        } else {
+            self.rebuild_snapshot(document);
+        }
+        true
+    }
+
+    pub(crate) fn clear_script_faces(&mut self, document: NodeId) -> bool {
+        let removed = self
+            .documents
+            .get_mut(&document)
+            .map(|doc| std::mem::take(&mut doc.script_order))
+            .unwrap_or_default();
+        if removed.is_empty() {
+            return false;
+        }
+        if removed.iter().any(|&(owner, id)| {
+            self.documents
+                .get(&owner)
+                .and_then(|doc| doc.script_faces.get(&id))
+                .is_some_and(DocumentFace::is_blocking_load)
+        }) {
+            self.pending_recheck_load = true;
+        }
+        if self
+            .documents
+            .get(&document)
+            .is_some_and(DocumentFontsState::is_empty)
+        {
+            self.documents.remove(&document);
+        } else {
+            self.rebuild_snapshot(document);
+        }
+        true
+    }
+
+    pub(crate) fn update_face_descriptors(
+        &mut self,
+        document: NodeId,
+        runtime_id: u64,
+        rule: Arc<FontFaceRule>,
+    ) -> Vec<NodeId> {
+        let timer_info = {
+            let Some(doc) = self.documents.get_mut(&document) else {
+                return Vec::new();
+            };
+            let (face, old_css_rule) =
+                if let Some(face) = doc.faces.iter_mut().find(|face| face.id == runtime_id) {
+                    let old_rule = face.rule.clone();
+                    face.apply_descriptor_rule(&rule, true);
+                    (face, old_rule)
+                } else if let Some(face) = doc.script_faces.get_mut(&runtime_id) {
+                    face.apply_descriptor_rule(&rule, false);
+                    (face, None)
+                } else {
+                    return Vec::new();
+                };
+            let new_display = face.display();
+            let waiting = match face.state {
+                FaceRuntimeState::WaitingRemote {
+                    started_at, limit, ..
+                } => Some((started_at, limit, new_display)),
+                _ => None,
+            };
+            if let Some(old_rule) = old_css_rule
+                && let Some(slot) = doc
+                    .rules
+                    .iter_mut()
+                    .find(|entry| Arc::ptr_eq(entry, &old_rule))
+            {
+                *slot = rule;
+            }
+            waiting
+        };
+        let attached = self.attached_documents_for(document, runtime_id);
+        if let Some((started_at, limit, new_display)) = timer_info {
+            if let Some((next_limit, offset)) =
+                next_limit_transition(new_display, limit, self.short_limit, self.long_limit)
+                && let Some(at) = started_at.checked_add(offset)
+            {
+                self.queued_timers.push(QueuedFontTimer {
+                    document,
+                    face_id: runtime_id,
+                    limit: next_limit,
+                    at,
+                });
+            }
+            if display_period_for(new_display, limit) == AuthorFontDisplayPeriod::Failure
+                && !attached.is_empty()
+            {
+                self.pending_recheck_load = true;
+            }
+        }
+        for &doc_id in &attached {
+            self.rebuild_snapshot(doc_id);
+        }
+        attached
+    }
+
+    pub(crate) fn load_face(
+        &mut self,
+        document: NodeId,
+        runtime_id: u64,
+        origin: &FontOriginKey,
+        now: Instant,
+        mut lookup_local: impl FnMut(&str) -> Option<(Blob<u8>, u32)>,
+    ) -> (
+        dom::FontFaceLoadStatus,
+        Option<dom::FontFaceErrorKind>,
+        Vec<NodeId>,
+    ) {
+        let is_unloaded = {
+            let Some(face) = self.face_mut(document, runtime_id) else {
+                return (dom::FontFaceLoadStatus::Unloaded, None, Vec::new());
+            };
+            face.explicit_load = true;
+            if !matches!(face.state, FaceRuntimeState::Unloaded) {
+                let (status, rejection) = face.state.api_status();
+                return (status, rejection, Vec::new());
+            }
+            true
+        };
+        let _ = is_unloaded;
+        let (changed, _) =
+            self.advance_face(document, runtime_id, origin, now, &mut lookup_local, false);
+        let (status, rejection) = self
+            .face(document, runtime_id)
+            .map_or((dom::FontFaceLoadStatus::Unloaded, None), |face| {
+                face.state.api_status()
+            });
+        let affected = if changed {
+            let docs = self.attached_documents_for(document, runtime_id);
+            for &doc_id in &docs {
+                self.rebuild_snapshot(doc_id);
+            }
+            docs
+        } else {
+            Vec::new()
+        };
+        (status, rejection, affected)
+    }
+
+    pub(crate) fn match_attached_faces(
+        &self,
+        document: NodeId,
+        families: &[&str],
+        attrs: text::Attributes,
+        text: &str,
+    ) -> Vec<u64> {
+        let Some(snapshot) = self.snapshot(document) else {
+            return Vec::new();
+        };
+        snapshot.match_font_faces(families, attrs, text)
     }
 
     pub(crate) fn take_queued_fetches_matching(
@@ -529,8 +914,9 @@ impl WebFontStore {
     }
 
     /// Synchronizes `document`'s active valid `@font-face` rules (in ascending
-    /// cascade order), preserving runtime state for structurally identical
-    /// rules. Returns `true` when the document's snapshot changed.
+    /// cascade order), matching prior faces by `Arc::ptr_eq` first and falling
+    /// back to structural descriptors so identity and runtime state survive
+    /// unrelated stylesheet mutations. Returns `true` when the snapshot changed.
     pub(crate) fn sync_rules(&mut self, document: NodeId, rules: Vec<Arc<FontFaceRule>>) -> bool {
         if let Some(existing) = self.documents.get(&document)
             && existing.rules.len() == rules.len()
@@ -543,38 +929,86 @@ impl WebFontStore {
             return false;
         }
         if rules.is_empty() {
-            return self.release_document(document);
+            let had_css = self
+                .documents
+                .get(&document)
+                .is_some_and(|doc| !doc.rules.is_empty() || !doc.faces.is_empty());
+            if !had_css {
+                return false;
+            }
+            let keep_keys = if let Some(doc) = self.documents.get_mut(&document) {
+                doc.rules.clear();
+                doc.faces.clear();
+                (!doc.is_empty()).then(|| doc.referenced_keys())
+            } else {
+                None
+            };
+            if let Some(keep) = keep_keys {
+                self.rebuild_snapshot(document);
+                self.prune_document_refs(document, Some(&keep));
+            } else {
+                self.documents.remove(&document);
+                self.prune_document_refs(document, None);
+            }
+            if self.font_api_active.contains(&document) {
+                self.pending_rules_synced.insert(document);
+            }
+            return true;
         }
-        let mut previous_faces: Vec<Option<DocumentFace>> = self
-            .documents
-            .remove(&document)
-            .map(|doc| doc.faces.into_iter().map(Some).collect())
-            .unwrap_or_default();
-        let mut faces = Vec::with_capacity(rules.len());
-        for rule in &rules {
-            let id = self.next_face_id.get_next();
-            let Some(fresh) = DocumentFace::from_rule(id, rule) else {
+        let existing = self.documents.remove(&document).unwrap_or_default();
+        let mut previous_faces: Vec<Option<DocumentFace>> =
+            existing.faces.into_iter().map(Some).collect();
+        let mut parsed: Vec<Option<(Arc<FontFaceRule>, DocumentFace)>> = rules
+            .iter()
+            .map(|rule| DocumentFace::from_rule(0, rule).map(|face| (Arc::clone(rule), face)))
+            .collect();
+        let mut matched: Vec<Option<DocumentFace>> = (0..rules.len()).map(|_| None).collect();
+        for (idx, entry) in parsed.iter().enumerate() {
+            let Some((rule, _)) = entry else {
+                continue;
+            };
+            if let Some(slot) = previous_faces.iter_mut().find(|slot| {
+                slot.as_ref()
+                    .and_then(|old| old.rule.as_ref())
+                    .is_some_and(|old_rule| Arc::ptr_eq(old_rule, rule))
+            }) {
+                matched[idx] = slot.take();
+            }
+        }
+        for (idx, entry) in parsed.iter_mut().enumerate() {
+            if matched[idx].is_some() {
+                continue;
+            }
+            let Some((rule, mut fresh)) = entry.take() else {
                 continue;
             };
             if let Some(slot) = previous_faces.iter_mut().find(|slot| {
                 slot.as_ref()
                     .is_some_and(|old| old.signature == fresh.signature)
-            }) && let Some(reused) = slot.take()
+            }) && let Some(mut reused) = slot.take()
             {
-                faces.push(reused);
+                reused.rule = Some(rule);
+                matched[idx] = Some(reused);
             } else {
-                faces.push(fresh);
+                fresh.id = self.next_face_id.get_next();
+                matched[idx] = Some(fresh);
             }
         }
-        let mut state = DocumentFontsState {
+        let faces = matched.into_iter().flatten().collect();
+        let state = DocumentFontsState {
             rules,
             faces,
+            script_faces: existing.script_faces,
+            script_order: existing.script_order,
             snapshot: None,
         };
         let keep_keys = state.referenced_keys();
-        state.rebuild_snapshot(&mut self.next_snapshot_id);
         self.documents.insert(document, state);
+        self.rebuild_snapshot(document);
         self.prune_document_refs(document, Some(&keep_keys));
+        if self.font_api_active.contains(&document) {
+            self.pending_rules_synced.insert(document);
+        }
         true
     }
 
@@ -593,24 +1027,29 @@ impl WebFontStore {
         if face_ids.is_empty() || !self.documents.contains_key(&document) {
             return outcome;
         }
+        let mut dirty_docs = NodeIdHashSet::default();
         for &face_id in face_ids {
+            let Some(owner_doc) = self.owner_of_attached_face(document, face_id) else {
+                continue;
+            };
             let is_unloaded = self
-                .documents
-                .get(&document)
-                .and_then(|doc| doc.faces.iter().find(|face| face.id == face_id))
+                .face(owner_doc, face_id)
                 .is_some_and(|face| matches!(face.state, FaceRuntimeState::Unloaded));
             if !is_unloaded {
                 continue;
             }
             let (changed, sync_resolved) =
-                self.advance_face(document, face_id, origin, now, &mut lookup_local);
+                self.advance_face(owner_doc, face_id, origin, now, &mut lookup_local, true);
+            if changed {
+                for doc_id in self.attached_documents_for(owner_doc, face_id) {
+                    dirty_docs.insert(doc_id);
+                }
+            }
             outcome.snapshot_changed |= changed;
             outcome.sync_resolved |= sync_resolved;
         }
-        if outcome.snapshot_changed
-            && let Some(doc) = self.documents.get_mut(&document)
-        {
-            doc.rebuild_snapshot(&mut self.next_snapshot_id);
+        for doc_id in dirty_docs {
+            self.rebuild_snapshot(doc_id);
         }
         outcome
     }
@@ -691,6 +1130,9 @@ impl WebFontStore {
         now: Instant,
         lookup_local: impl FnMut(&str) -> Option<(Blob<u8>, u32)>,
     ) -> WebFontUpdate {
+        if let Some((owner_doc, face_id)) = self.by_binary_decode.remove(&decode_id) {
+            return self.finish_binary_decode(owner_doc, face_id, decode_id, bytes);
+        }
         let Some(key) = self.by_decode.remove(&decode_id) else {
             return WebFontUpdate::default();
         };
@@ -712,41 +1154,45 @@ impl WebFontStore {
         let mut update = WebFontUpdate::default();
         let mut dirty_docs = NodeIdHashSet::default();
         for (doc_id, face_id) in waiters {
-            let Some(doc) = self.documents.get_mut(&doc_id) else {
-                continue;
-            };
-            let Some(face) = doc.faces.iter_mut().find(|face| face.id == face_id) else {
-                continue;
-            };
-            let FaceRuntimeState::WaitingRemote {
-                key: waiting_key,
-                limit,
-                ..
-            } = &face.state
-            else {
-                continue;
-            };
-            if waiting_key != &key {
-                continue;
-            }
-            if display_period_for(face.display(), *limit) == AuthorFontDisplayPeriod::Failure {
-                // Swap window already elapsed: keep the decoded binary cached
-                // for future documents without swapping text in this document.
-                face.state = FaceRuntimeState::Failed;
-            } else {
+            let display_failed = {
+                let Some(face) = self.face_mut(doc_id, face_id) else {
+                    continue;
+                };
+                let FaceRuntimeState::WaitingRemote {
+                    key: waiting_key,
+                    limit,
+                    ..
+                } = &face.state
+                else {
+                    continue;
+                };
+                if waiting_key != &key {
+                    continue;
+                }
+                let display_failed =
+                    display_period_for(face.display(), *limit) == AuthorFontDisplayPeriod::Failure;
+                // Keep the decoded binary cached and expose `"loaded"` to the
+                // Font Loading API even when the swap window already elapsed;
+                // `display_failed` stops layout from swapping text late.
                 face.state = FaceRuntimeState::Loaded {
                     blob: blob.clone(),
                     index: 0,
                     remote_key: Some(key.clone()),
+                    display_failed,
                 };
-                dirty_docs.insert(doc_id);
-                update.recheck_load = true;
+                display_failed
+            };
+            self.record_status_change(doc_id, face_id, dom::FontFaceLoadStatus::Loaded, None, true);
+            if !display_failed {
+                let attached = self.attached_documents_for(doc_id, face_id);
+                if !attached.is_empty() {
+                    dirty_docs.extend(attached);
+                    update.recheck_load = true;
+                }
             }
         }
         for doc_id in dirty_docs {
-            if let Some(doc) = self.documents.get_mut(&doc_id) {
-                doc.rebuild_snapshot(&mut self.next_snapshot_id);
-            }
+            self.rebuild_snapshot(doc_id);
             update.affected_documents.push(doc_id);
         }
         if self
@@ -755,6 +1201,51 @@ impl WebFontStore {
             .is_some_and(|entry| entry.refs.is_empty() && entry.waiters.is_empty())
         {
             self.entries.remove(&key);
+        }
+        update
+    }
+
+    fn finish_binary_decode(
+        &mut self,
+        owner_doc: NodeId,
+        face_id: u64,
+        decode_id: u64,
+        bytes: Option<Vec<u8>>,
+    ) -> WebFontUpdate {
+        let mut update = WebFontUpdate::default();
+        let (status, rejection) = {
+            let Some(face) = self.face_mut(owner_doc, face_id) else {
+                return update;
+            };
+            if !matches!(face.state, FaceRuntimeState::WaitingBinary { decode_id: id } if id == decode_id)
+            {
+                return update;
+            }
+            match bytes {
+                Some(decoded_bytes) => {
+                    face.state = FaceRuntimeState::Loaded {
+                        blob: Blob::new(Arc::new(decoded_bytes)),
+                        index: 0,
+                        remote_key: None,
+                        display_failed: false,
+                    };
+                    (dom::FontFaceLoadStatus::Loaded, None)
+                }
+                None => {
+                    let error = dom::FontFaceErrorKind::SyntaxError;
+                    face.state = FaceRuntimeState::Failed { error };
+                    (dom::FontFaceLoadStatus::Error, Some(error))
+                }
+            }
+        };
+        self.record_status_change(owner_doc, face_id, status, rejection, true);
+        let attached = self.attached_documents_for(owner_doc, face_id);
+        if !attached.is_empty() {
+            for doc_id in attached {
+                self.rebuild_snapshot(doc_id);
+                update.affected_documents.push(doc_id);
+            }
+            update.recheck_load = true;
         }
         update
     }
@@ -769,41 +1260,49 @@ impl WebFontStore {
         target_limit: LoadLimitState,
     ) -> WebFontUpdate {
         let mut update = WebFontUpdate::default();
-        let Some(doc) = self.documents.get_mut(&document) else {
-            return update;
+        let short_limit = self.short_limit;
+        let long_limit = self.long_limit;
+        let (old_period, new_period, next_timer) = {
+            let Some(face) = self.face_mut(document, face_id) else {
+                return update;
+            };
+            let display = face.display();
+            let FaceRuntimeState::WaitingRemote {
+                started_at, limit, ..
+            } = &mut face.state
+            else {
+                return update;
+            };
+            if target_limit <= *limit {
+                return update;
+            }
+            let old_period = display_period_for(display, *limit);
+            *limit = target_limit;
+            let new_period = display_period_for(display, *limit);
+            let next_timer = next_limit_transition(display, *limit, short_limit, long_limit)
+                .and_then(|(next_limit, offset)| {
+                    started_at.checked_add(offset).map(|at| QueuedFontTimer {
+                        document,
+                        face_id,
+                        limit: next_limit,
+                        at,
+                    })
+                });
+            (old_period, new_period, next_timer)
         };
-        let Some(face) = doc.faces.iter_mut().find(|face| face.id == face_id) else {
-            return update;
-        };
-        let display = face.display();
-        let FaceRuntimeState::WaitingRemote {
-            started_at, limit, ..
-        } = &mut face.state
-        else {
-            return update;
-        };
-        if target_limit <= *limit {
-            return update;
-        }
-        let old_period = display_period_for(display, *limit);
-        *limit = target_limit;
-        let new_period = display_period_for(display, *limit);
-        if let Some((next_limit, offset)) =
-            next_limit_transition(display, *limit, self.short_limit, self.long_limit)
-            && let Some(at) = started_at.checked_add(offset)
-        {
-            self.queued_timers.push(QueuedFontTimer {
-                document,
-                face_id,
-                limit: next_limit,
-                at,
-            });
+        if let Some(timer) = next_timer {
+            self.queued_timers.push(timer);
         }
         if old_period != new_period {
-            doc.rebuild_snapshot(&mut self.next_snapshot_id);
-            update.affected_documents.push(document);
-            if new_period == AuthorFontDisplayPeriod::Failure {
-                update.recheck_load = true;
+            let attached = self.attached_documents_for(document, face_id);
+            if !attached.is_empty() {
+                for doc_id in attached {
+                    self.rebuild_snapshot(doc_id);
+                    update.affected_documents.push(doc_id);
+                }
+                if new_period == AuthorFontDisplayPeriod::Failure {
+                    update.recheck_load = true;
+                }
             }
         }
         update
@@ -814,6 +1313,25 @@ impl WebFontStore {
     /// Returns `true` if the document previously had tracked `@font-face` state.
     pub(crate) fn release_document(&mut self, document: NodeId) -> bool {
         let removed = self.documents.remove(&document).is_some();
+        self.font_api_active.remove(&document);
+        self.pending_rules_synced.remove(&document);
+        self.pending_status_changes
+            .retain(|change| change.document != document);
+        self.by_binary_decode
+            .retain(|_, &mut (owner, _)| owner != document);
+        self.queued_binary_decodes
+            .retain(|(decode_id, _)| self.by_binary_decode.contains_key(decode_id));
+        let mut cross_dirty = Vec::new();
+        for (&other_id, doc) in &mut self.documents {
+            let before = doc.script_order.len();
+            doc.script_order.retain(|&(owner, _)| owner != document);
+            if doc.script_order.len() != before {
+                cross_dirty.push(other_id);
+            }
+        }
+        for other_id in cross_dirty {
+            self.rebuild_snapshot(other_id);
+        }
         self.prune_document_refs(document, None);
         removed
     }
@@ -834,40 +1352,49 @@ impl WebFontStore {
         let mut update = WebFontUpdate::default();
         let mut dirty_docs = NodeIdHashSet::default();
         for (doc_id, face_id) in waiters {
-            let waiting_limit = self
-                .documents
-                .get(&doc_id)
-                .and_then(|doc| doc.faces.iter().find(|face| face.id == face_id))
+            let waiting_info = self
+                .face(doc_id, face_id)
                 .and_then(|face| match &face.state {
-                    FaceRuntimeState::WaitingRemote { key: k, limit, .. } if k == key => {
-                        Some(display_period_for(face.display(), *limit))
-                    }
+                    FaceRuntimeState::WaitingRemote { key: k, limit, .. } if k == key => Some((
+                        display_period_for(face.display(), *limit),
+                        face.explicit_load,
+                    )),
                     _ => None,
                 });
-            let Some(period) = waiting_limit else {
+            let Some((period, explicit_load)) = waiting_info else {
                 continue;
             };
-            if period == AuthorFontDisplayPeriod::Failure {
-                // Swap window already elapsed: stop advancing fallback sources
-                // so a timed-out face neither fetches unused URLs nor swaps.
+            if period == AuthorFontDisplayPeriod::Failure && !explicit_load {
+                // Swap window already elapsed for a passive layout-triggered
+                // face: stop advancing backup URLs, yet settle the JS status
+                // with `NetworkError` so `face.loaded` never stays pending.
+                let error = dom::FontFaceErrorKind::NetworkError;
                 if let Some(face) = self.face_mut(doc_id, face_id) {
-                    face.state = FaceRuntimeState::Failed;
+                    face.state = FaceRuntimeState::Failed { error };
                 }
+                self.record_status_change(
+                    doc_id,
+                    face_id,
+                    dom::FontFaceLoadStatus::Error,
+                    Some(error),
+                    true,
+                );
                 continue;
             }
             let (changed, sync_resolved) =
-                self.advance_face(doc_id, face_id, &key.origin, now, &mut lookup_local);
-            if changed {
-                dirty_docs.insert(doc_id);
-            }
-            if sync_resolved {
-                update.recheck_load = true;
+                self.advance_face(doc_id, face_id, &key.origin, now, &mut lookup_local, true);
+            if changed && period != AuthorFontDisplayPeriod::Failure {
+                let attached = self.attached_documents_for(doc_id, face_id);
+                if !attached.is_empty() {
+                    dirty_docs.extend(attached);
+                    if sync_resolved {
+                        update.recheck_load = true;
+                    }
+                }
             }
         }
         for doc_id in dirty_docs {
-            if let Some(doc) = self.documents.get_mut(&doc_id) {
-                doc.rebuild_snapshot(&mut self.next_snapshot_id);
-            }
+            self.rebuild_snapshot(doc_id);
             update.affected_documents.push(doc_id);
         }
         if self
@@ -887,29 +1414,25 @@ impl WebFontStore {
         origin: &FontOriginKey,
         now: Instant,
         lookup_local: &mut impl FnMut(&str) -> Option<(Blob<u8>, u32)>,
+        notify_owner: bool,
     ) -> (bool, bool) {
-        let Some((display, prev_started)) = self
-            .documents
-            .get(&document)
-            .and_then(|doc| doc.faces.iter().find(|face| face.id == face_id))
-            .map(|face| {
-                let started = match face.state {
-                    FaceRuntimeState::WaitingRemote {
-                        started_at, limit, ..
-                    } => Some((started_at, limit)),
-                    _ => None,
-                };
-                (face.display(), started)
-            })
-        else {
+        let Some((display, prev_started)) = self.face(document, face_id).map(|face| {
+            let started = match face.state {
+                FaceRuntimeState::WaitingRemote {
+                    started_at, limit, ..
+                } => Some((started_at, limit)),
+                _ => None,
+            };
+            (face.display(), started)
+        }) else {
             return (false, false);
         };
+        let display_failed = prev_started.is_some_and(|(_, limit)| {
+            display_period_for(display, limit) == AuthorFontDisplayPeriod::Failure
+        });
         loop {
             let next = {
-                let Some(doc) = self.documents.get_mut(&document) else {
-                    return (false, false);
-                };
-                let Some(face) = doc.faces.iter_mut().find(|face| face.id == face_id) else {
+                let Some(face) = self.face_mut(document, face_id) else {
                     return (false, false);
                 };
                 let candidate = face.candidates.get(face.next_candidate).cloned();
@@ -919,9 +1442,17 @@ impl WebFontStore {
                 candidate
             };
             let Some(candidate) = next else {
+                let error = dom::FontFaceErrorKind::NetworkError;
                 if let Some(face) = self.face_mut(document, face_id) {
-                    face.state = FaceRuntimeState::Failed;
+                    face.state = FaceRuntimeState::Failed { error };
                 }
+                self.record_status_change(
+                    document,
+                    face_id,
+                    dom::FontFaceLoadStatus::Error,
+                    Some(error),
+                    notify_owner,
+                );
                 return (true, true);
             };
             match candidate {
@@ -932,8 +1463,16 @@ impl WebFontStore {
                                 blob,
                                 index,
                                 remote_key: None,
+                                display_failed,
                             };
                         }
+                        self.record_status_change(
+                            document,
+                            face_id,
+                            dom::FontFaceLoadStatus::Loaded,
+                            None,
+                            notify_owner,
+                        );
                         return (true, true);
                     }
                 }
@@ -959,8 +1498,16 @@ impl WebFontStore {
                                         blob,
                                         index: 0,
                                         remote_key: Some(key),
+                                        display_failed,
                                     };
                                 }
+                                self.record_status_change(
+                                    document,
+                                    face_id,
+                                    dom::FontFaceLoadStatus::Loaded,
+                                    None,
+                                    notify_owner,
+                                );
                                 return (true, true);
                             }
                             CacheEntryState::Failed => continue,
@@ -1017,18 +1564,138 @@ impl WebFontStore {
                             limit,
                         };
                     }
+                    if prev_started.is_none() {
+                        self.record_status_change(
+                            document,
+                            face_id,
+                            dom::FontFaceLoadStatus::Loading,
+                            None,
+                            notify_owner,
+                        );
+                    }
                     return (true, false);
                 }
             }
         }
     }
 
-    fn face_mut(&mut self, document: NodeId, face_id: u64) -> Option<&mut DocumentFace> {
+    fn css_connected_inputs(&self, document: NodeId) -> Vec<dom::CssConnectedFaceInput> {
+        let Some(doc) = self.documents.get(&document) else {
+            return Vec::new();
+        };
+        doc.faces
+            .iter()
+            .filter_map(|face| {
+                let (status, rejection) = face.state.api_status();
+                Some(dom::CssConnectedFaceInput {
+                    runtime_id: face.id,
+                    rule: Arc::clone(face.rule.as_ref()?),
+                    status,
+                    rejection,
+                })
+            })
+            .collect()
+    }
+
+    fn record_status_change(
+        &mut self,
+        owner_doc: NodeId,
+        runtime_id: u64,
+        status: dom::FontFaceLoadStatus,
+        rejection: Option<dom::FontFaceErrorKind>,
+        notify_owner: bool,
+    ) {
+        if notify_owner && self.font_api_active.contains(&owner_doc) {
+            self.pending_status_changes
+                .push(dom_api::FontFaceStatusChange {
+                    document: owner_doc,
+                    runtime_id,
+                    status,
+                    rejection,
+                });
+        }
+        for doc_id in self.attached_documents_for(owner_doc, runtime_id) {
+            if doc_id != owner_doc && self.font_api_active.contains(&doc_id) {
+                self.pending_status_changes
+                    .push(dom_api::FontFaceStatusChange {
+                        document: doc_id,
+                        runtime_id,
+                        status,
+                        rejection,
+                    });
+            }
+        }
+    }
+
+    fn owner_of_attached_face(&self, document: NodeId, face_id: u64) -> Option<NodeId> {
+        let doc = self.documents.get(&document)?;
+        if doc.faces.iter().any(|face| face.id == face_id) {
+            return Some(document);
+        }
+        doc.script_order
+            .iter()
+            .find_map(|&(owner, id)| (id == face_id).then_some(owner))
+    }
+
+    fn attached_documents_for(&self, owner_doc: NodeId, face_id: u64) -> Vec<NodeId> {
+        if self
+            .documents
+            .get(&owner_doc)
+            .is_some_and(|doc| doc.faces.iter().any(|face| face.id == face_id))
+        {
+            return vec![owner_doc];
+        }
+        let target = (owner_doc, face_id);
         self.documents
-            .get_mut(&document)?
-            .faces
-            .iter_mut()
+            .iter()
+            .filter_map(|(&doc_id, doc)| doc.script_order.contains(&target).then_some(doc_id))
+            .collect()
+    }
+
+    fn rebuild_snapshot(&mut self, document: NodeId) {
+        let Some(doc) = self.documents.get(&document) else {
+            return;
+        };
+        let mut author_faces: Vec<AuthorFontFace> =
+            doc.faces.iter().map(DocumentFace::to_author_face).collect();
+        for &(owner, id) in &doc.script_order {
+            if let Some(face) = self
+                .documents
+                .get(&owner)
+                .and_then(|owner_doc| owner_doc.script_faces.get(&id))
+            {
+                author_faces.push(face.to_author_face());
+            }
+        }
+        let snapshot = if author_faces.is_empty() {
+            None
+        } else {
+            let mut raw = self.next_snapshot_id.get_next();
+            if raw == 0 {
+                raw = self.next_snapshot_id.get_next();
+            }
+            let id = NonZeroU64::new(raw).expect("SequenceNumber yields non-zero after skipping 0");
+            DocumentFontSet::new(id, author_faces)
+        };
+        if let Some(doc) = self.documents.get_mut(&document) {
+            doc.snapshot = snapshot;
+        }
+    }
+
+    fn face(&self, document: NodeId, face_id: u64) -> Option<&DocumentFace> {
+        let doc = self.documents.get(&document)?;
+        doc.faces
+            .iter()
             .find(|face| face.id == face_id)
+            .or_else(|| doc.script_faces.get(&face_id))
+    }
+
+    fn face_mut(&mut self, document: NodeId, face_id: u64) -> Option<&mut DocumentFace> {
+        let doc = self.documents.get_mut(&document)?;
+        if let Some(face) = doc.faces.iter_mut().find(|face| face.id == face_id) {
+            return Some(face);
+        }
+        doc.script_faces.get_mut(&face_id)
     }
 
     fn prune_document_refs(&mut self, document: NodeId, keep: Option<&HashSet<FontCacheKey>>) {
@@ -1576,5 +2243,226 @@ mod tests {
         let mut store = web_fonts.borrow_mut();
         assert_eq!(store.take_orphan_cancels_for(frame_token), vec![502]);
         assert_eq!(store.cache_entry_count_for_testing(), 0);
+    }
+
+    #[test]
+    fn script_binary_face_bypasses_url_cache_and_reports_syntax_error() {
+        let mut store = WebFontStore::default();
+        let d = doc(60);
+        let now = Instant::now();
+        let mut rule = FontFaceRule::default();
+        rule.parse_and_set_descriptor("font-family", "BinFace", || None);
+
+        let ok_id = store.register_script_face(d, rule.clone(), Some(AHEM.to_vec()));
+        let bad_id = store.register_script_face(d, rule, Some(vec![1, 2, 3]));
+        assert!(store.has_queued_work());
+        assert_eq!(store.cache_entry_count_for_testing(), 0);
+        assert!(
+            !store.has_pending_load(d),
+            "orphaned binary faces must not block document load"
+        );
+
+        let jobs = store.take_binary_decodes();
+        assert_eq!(jobs.len(), 2);
+
+        // Orphan valid decode leaves snapshots/load untouched and queues Loaded status.
+        let u_ok = store.on_decoded(jobs[0].0, Some(AHEM.to_vec()), now, |_| None);
+        assert!(u_ok.is_empty());
+        assert_eq!(store.cache_entry_count_for_testing(), 0);
+
+        // Attaching the second face while decoding makes it block load until rejected.
+        assert!(store.attach_script_face(d, d, bad_id));
+        assert!(store.has_pending_load(d));
+        let u_bad = store.on_decoded(jobs[1].0, None, now, |_| None);
+        assert_eq!(u_bad.affected_documents, vec![d]);
+        assert!(u_bad.recheck_load);
+        assert!(!store.has_pending_load(d));
+
+        let updates = store.take_api_updates();
+        assert_eq!(
+            updates.status_changes,
+            vec![
+                dom_api::FontFaceStatusChange {
+                    document: d,
+                    runtime_id: ok_id,
+                    status: dom::FontFaceLoadStatus::Loaded,
+                    rejection: None,
+                },
+                dom_api::FontFaceStatusChange {
+                    document: d,
+                    runtime_id: bad_id,
+                    status: dom::FontFaceLoadStatus::Error,
+                    rejection: Some(dom::FontFaceErrorKind::SyntaxError),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn display_failure_period_reports_api_status_without_late_swap() {
+        let mut store = WebFontStore::default();
+        let short = Duration::from_millis(10);
+        let long = Duration::from_millis(40);
+        store.set_display_limits_for_testing(short, long);
+        let root = LocalFrameToken([6; 16]);
+        let origin = FontOriginKey::Tuple("https://a.example".into());
+        let t0 = Instant::now();
+
+        // 1. Late decode after `optional` enters Failure reports Loaded without swapping.
+        let d1 = doc(70);
+        let rules1 = parse_rules(
+            r#"@font-face { font-family: OptLate; src: url("late.ttf"); font-display: optional; }"#,
+        );
+        store.sync_rules(d1, rules1);
+        let synced1 = store.sync_css_connected(d1);
+        let id1 = synced1[0].runtime_id;
+        store.activate_faces(d1, &[id1], &origin, t0, |_| None);
+        let _ = store.take_api_updates();
+        let q1 = store.take_queued_fetches_matching(|_| true);
+        assert!(store.mark_fetch_sent(&q1[0].key, root, 700));
+        let dec1 = store.begin_decode(700).unwrap();
+        let timeout1 = store.on_display_timeout(d1, id1, LoadLimitState::ShortExceeded);
+        assert!(timeout1.recheck_load);
+        let late = store.on_decoded(dec1, Some(AHEM.to_vec()), t0 + short, |_| None);
+        assert!(late.affected_documents.is_empty());
+        assert_eq!(
+            store.take_api_updates().status_changes,
+            vec![dom_api::FontFaceStatusChange {
+                document: d1,
+                runtime_id: id1,
+                status: dom::FontFaceLoadStatus::Loaded,
+                rejection: None,
+            }]
+        );
+        // Rebuilding the snapshot preserves `Failure` display_period so layout skips it,
+        // while `match_attached_faces` still matches the descriptor.
+        store.rebuild_snapshot(d1);
+        let snap1 = store.snapshot(d1).unwrap();
+        assert_eq!(
+            snap1.match_font_faces(&["OptLate"], text::Attributes::default(), "a"),
+            vec![id1]
+        );
+        let author = store.face(d1, id1).unwrap().to_author_face();
+        assert!(matches!(author.state, AuthorFontState::Loaded { .. }));
+        assert_eq!(author.display_period, AuthorFontDisplayPeriod::Failure);
+
+        // 2. Passive fetch failure after Failure stops fallback yet reports NetworkError.
+        let d2 = doc(71);
+        let rules2 = parse_rules(
+            r#"@font-face { font-family: OptFail; src: url("p1.ttf"), url("p2.ttf"); font-display: optional; }"#,
+        );
+        store.sync_rules(d2, rules2);
+        let id2 = store.sync_css_connected(d2)[0].runtime_id;
+        store.activate_faces(d2, &[id2], &origin, t0, |_| None);
+        let _ = store.take_api_updates();
+        let q2 = store.take_queued_fetches_matching(|_| true);
+        assert!(store.mark_fetch_sent(&q2[0].key, root, 701));
+        store.on_display_timeout(d2, id2, LoadLimitState::ShortExceeded);
+        let fail2 = store.on_request_failed(701, t0 + short, |_| None);
+        assert!(fail2.is_empty());
+        assert!(store.take_queued_fetches_matching(|_| true).is_empty());
+        assert_eq!(
+            store.take_api_updates().status_changes,
+            vec![dom_api::FontFaceStatusChange {
+                document: d2,
+                runtime_id: id2,
+                status: dom::FontFaceLoadStatus::Error,
+                rejection: Some(dom::FontFaceErrorKind::NetworkError),
+            }]
+        );
+
+        // 3. Explicit `load_face` continues advancing fallback sources past Failure period.
+        let d3 = doc(72);
+        let rules3 = parse_rules(
+            r#"@font-face { font-family: OptExplicit; src: url("e1.ttf"), url("e2.ttf"); font-display: optional; }"#,
+        );
+        store.sync_rules(d3, rules3);
+        let id3 = store.sync_css_connected(d3)[0].runtime_id;
+        let (st, _, _) = store.load_face(d3, id3, &origin, t0, |_| None);
+        assert_eq!(st, dom::FontFaceLoadStatus::Loading);
+        let q3 = store.take_queued_fetches_matching(|_| true);
+        assert!(store.mark_fetch_sent(&q3[0].key, root, 702));
+        store.on_display_timeout(d3, id3, LoadLimitState::ShortExceeded);
+        let _ = store.on_request_failed(702, t0 + short, |_| None);
+        let q3_next = store.take_queued_fetches_matching(|_| true);
+        assert_eq!(q3_next.len(), 1);
+        assert_eq!(q3_next[0].key.url, "https://a.example/e2.ttf");
+    }
+
+    #[test]
+    fn sync_rules_ptr_eq_descriptor_update_and_cross_doc_script_faces() {
+        let mut store = WebFontStore::default();
+        let d1 = doc(80);
+        let d2 = doc(81);
+        let now = Instant::now();
+        let rules = parse_rules(r#"@font-face { font-family: EditMe; src: url("edit.ttf"); }"#);
+        assert!(store.sync_rules(d1, rules));
+        let synced = store.sync_css_connected(d1);
+        let css_id = synced[0].runtime_id;
+
+        let mut edited = (*synced[0].rule).clone();
+        edited.parse_and_set_descriptor("font-weight", "700", || None);
+        let edited = Arc::new(edited);
+        assert_eq!(
+            store.update_face_descriptors(d1, css_id, Arc::clone(&edited)),
+            vec![d1]
+        );
+        // Updating descriptors in place updates `doc.rules`, keeping pointer fast path intact.
+        assert!(!store.sync_rules(d1, vec![Arc::clone(&edited)]));
+
+        // Inserting a sibling rule reuses `css_id` via `Arc::ptr_eq`.
+        let extra = parse_rules(r#"@font-face { font-family: Extra; src: url("extra.ttf"); }"#);
+        assert!(store.sync_rules(d1, vec![Arc::clone(&edited), Arc::clone(&extra[0])]));
+        assert!(store.has_css_rules_update(d1));
+        let after = store.sync_css_connected(d1);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].runtime_id, css_id);
+
+        // Attach a script binary face owned by `d1` onto `d2`.
+        let mut script_rule = FontFaceRule::default();
+        script_rule.parse_and_set_descriptor("font-family", "CrossBin", || None);
+        let script_id = store.register_script_face(d1, script_rule, Some(AHEM.to_vec()));
+        let jobs = store.take_binary_decodes();
+        assert!(store.attach_script_face(d2, d1, script_id));
+        assert!(!store.has_pending_load(d1));
+        assert!(store.has_pending_load(d2));
+
+        // Clearing CSS rules on `d1` preserves its owned `script_faces` and emits sync update.
+        assert!(store.sync_rules(d1, Vec::new()));
+        assert!(store.has_css_rules_update(d1));
+        assert!(store.sync_css_connected(d1).is_empty());
+
+        // Settling notifies both owning `d1` and attaching `d2`.
+        let upd = store.on_decoded(jobs[0].0, Some(AHEM.to_vec()), now, |_| None);
+        assert_eq!(upd.affected_documents, vec![d2]);
+        let changes = store.take_api_updates().status_changes;
+        assert_eq!(changes.len(), 2);
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.document == d1 && c.runtime_id == script_id)
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.document == d2 && c.runtime_id == script_id)
+        );
+
+        // Detaching or clearing a blocking face flags `pending_recheck_load`.
+        let mut rule2 = FontFaceRule::default();
+        rule2.parse_and_set_descriptor("font-family", "Blocking", || None);
+        let blocking_id = store.register_script_face(d1, rule2, Some(AHEM.to_vec()));
+        assert!(store.attach_script_face(d2, d1, blocking_id));
+        assert!(store.detach_script_face(d2, blocking_id));
+        assert!(store.take_pending_recheck_load());
+
+        assert!(store.attach_script_face(d2, d1, blocking_id));
+        assert!(store.clear_script_faces(d2));
+        assert!(store.take_pending_recheck_load());
+
+        // Releasing `d1` drops its queued binary decode and clears cross-document attachment.
+        assert!(store.release_document(d1));
+        assert!(store.take_binary_decodes().is_empty());
+        assert!(store.snapshot(d2).is_none());
     }
 }

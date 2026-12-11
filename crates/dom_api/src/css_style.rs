@@ -210,14 +210,16 @@ pub(crate) fn set_css_text<'gc>(
     value: &str,
 ) -> Result<(), ApiError> {
     writable(cx, this)?;
-    if let Some((rule, _)) = font_face_rule(cx, this) {
+    if let Some((rule, previous)) = font_face_rule(cx, this) {
         let mut parsed = css::FontFaceRule::parse_declarations(value);
         if parsed.has_unresolved_urls()
             && let Some(base) = base_url(cx, this)
         {
             parsed.resolve_urls(&base);
         }
-        cx.set_css_rule(rule, css::CssRule::FontFace(Arc::new(parsed)));
+        let next = Arc::new(parsed);
+        cx.set_css_rule(rule, css::CssRule::FontFace(Arc::clone(&next)));
+        crate::font_loading::notify_css_font_face_rule_edited(cx, rule, &previous, &next);
         return Ok(());
     }
     let mut block = CssPropertyValueSet::parse(value);
@@ -335,7 +337,9 @@ pub(crate) fn set_property<'gc>(
         if updated.set_descriptor_resolved(property, value, priority.unwrap_or(""), || {
             base_url(cx, this)
         }) {
-            cx.set_css_rule(rule, css::CssRule::FontFace(Arc::new(updated)));
+            let next = Arc::new(updated);
+            cx.set_css_rule(rule, css::CssRule::FontFace(Arc::clone(&next)));
+            crate::font_loading::notify_css_font_face_rule_edited(cx, rule, &font_face, &next);
         }
         return Ok(());
     }
@@ -362,7 +366,9 @@ pub(crate) fn remove_property<'gc>(
         let mut updated = (*font_face).clone();
         let (previous, removed) = updated.remove_descriptor(property);
         if removed {
-            cx.set_css_rule(rule, css::CssRule::FontFace(Arc::new(updated)));
+            let next = Arc::new(updated);
+            cx.set_css_rule(rule, css::CssRule::FontFace(Arc::clone(&next)));
+            crate::font_loading::notify_css_font_face_rule_edited(cx, rule, &font_face, &next);
         }
         return Ok(DomStr::fresh(previous));
     }

@@ -148,6 +148,7 @@ const PARSE_ON: u8 = 18;
 pub(crate) const IMAGE_BITMAP: u8 = 19;
 const FORM_NAVIGATION: u8 = 20;
 const DOCUMENT_END: u8 = 21;
+pub(crate) const FONT_LOADING: u8 = 22;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +176,9 @@ pub enum ElementTaskKind {
     /// The task delivering a window's `performance`'s observers' entries
     /// (the task's target): Performance Timeline's.
     PerformanceTimeline,
+    /// The coalesced task firing `loading`, `loadingdone`, and `loadingerror`
+    /// events and resolving `document.fonts.ready` on a `FontFaceSet`.
+    FontLoading,
     /// A step of the window's `navigator.geolocation`'s.
     Geolocation(crate::GeolocationStep),
     /// The window's `navigator.wakeLock`'s permission asked for the
@@ -888,6 +892,7 @@ impl<'gc> Cx<'_, 'gc> {
                 },
             ),
             PERFORMANCE_TIMELINE => ElementTaskKind::PerformanceTimeline,
+            FONT_LOADING => ElementTaskKind::FontLoading,
             GEOLOCATION => ElementTaskKind::Geolocation(match data & 3 {
                 0 => {
                     crate::GeolocationStep::Timer(u32::try_from(data >> 2).expect("a request's id"))

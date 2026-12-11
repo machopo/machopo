@@ -194,6 +194,7 @@ pub use focus::{
     set_focused_frame_elsewhere, set_focused_frame_local, set_focused_frame_remote,
     set_initial_focus, set_page_focused,
 };
+pub use font_loading::apply_font_loading_updates;
 pub use frame::{
     ChildNavigation, DevToolsFrameToken, FrameId, FrameReplicationState, FrameRequest, FrameToken,
     LocalFrameToken, NavigationHere, NavigationRequest, OpenedWindow, PortId, RemoteFrameToken,
@@ -237,7 +238,10 @@ pub use interfaces::{CALLBACK_INTERFACES, INTERFACES};
 pub use intersection_observer::{
     ComputedIntersection, notify_intersection_observers, update_intersections,
 };
-pub use layout::{FrameLayout, Hit, LayoutCell, Layouts};
+pub use layout::{
+    FontFaceStatusChange, FontLoadingHost, FontLoadingUpdates, FontMatchQuery, FrameLayout, Hit,
+    LayoutCell, Layouts,
+};
 pub use lifecycle::{
     DocumentReadiness, LoadCheck, check_completed, dispatch_remote_frame_load, document_ready,
     remote_frame_loading, report_unhandled_rejection, unload_document,
