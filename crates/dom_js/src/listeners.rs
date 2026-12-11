@@ -1829,6 +1829,17 @@ fn compile_validity_pattern<'s>(
     }
 }
 
+/// Evaluates queued `<input pattern>` elements using `Host`; when `only_styled`
+/// is `true`, disconnected elements and elements in styled documents without
+/// validity rules remain queued lazily.
+pub(crate) fn flush_pending_validity_patterns(scope: &mut Scope<'_, '_, '_>, only_styled: bool) {
+    if stopped(scope.scope()) {
+        return;
+    }
+    let mut host = Host { scope };
+    dom_api::flush_pending_validity_patterns(&mut host, only_styled);
+}
+
 /// Compiles (when uncached on `control`) and matches an HTML `<input pattern>`
 /// with V8's Unicode-sets (`v` flag) regexp engine inside the isolate's private
 /// regexp context (Blink's `V8PerIsolateData::EnsureScriptRegexpContext`), so

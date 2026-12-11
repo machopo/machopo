@@ -6,7 +6,7 @@
 //! main thread.
 
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use computed_style::{ComputedStyle, Content, ContentItem, Display, PseudoId, PseudoStyles};
@@ -103,6 +103,10 @@ const PSEUDO_OPEN: u32 = 1 << 18;
 const PSEUDO_INTERNAL_LIST_BOX: u32 = 1 << 19;
 const PSEUDO_INTERNAL_MULTI_SELECT_FOCUS: u32 = 1 << 20;
 const PSEUDO_DIR_RTL: u32 = 1 << 21;
+const PSEUDO_VALID: u32 = 1 << 22;
+const PSEUDO_INVALID: u32 = 1 << 23;
+const PSEUDO_IN_RANGE: u32 = 1 << 24;
+const PSEUDO_OUT_OF_RANGE: u32 = 1 << 25;
 
 // Per-node output flags written by workers (`StyleOutput::Styled::out_flags`).
 pub(crate) const OUT_STYLE_CHANGED: u8 = 1 << 0;
@@ -283,7 +287,7 @@ pub(crate) struct FlatTree {
     old_style: Vec<Option<Arc<ComputedStyle>>>,
     cached_presentation: Vec<Option<(Arc<CssPropertyValueSet>, Option<NonZeroU64>)>>,
     pub(crate) selector_flags: Vec<AtomicU16>,
-    pub(crate) state_deps: Vec<AtomicU16>,
+    pub(crate) state_deps: Vec<AtomicU32>,
     pub(crate) doc_selector_flags: AtomicU16,
     classes: Vec<dom::ClassName>,
     attrs: Vec<FlatAttr>,
@@ -769,6 +773,10 @@ impl MatchElement for FlatMatchElement<'_> {
             P::ReadWrite => PSEUDO_READ_WRITE,
             P::Required => PSEUDO_REQUIRED,
             P::Optional => PSEUDO_OPTIONAL,
+            P::Valid => PSEUDO_VALID,
+            P::Invalid => PSEUDO_INVALID,
+            P::InRange => PSEUDO_IN_RANGE,
+            P::OutOfRange => PSEUDO_OUT_OF_RANGE,
             P::Defined => PSEUDO_DEFINED,
             P::Target => PSEUDO_TARGET,
             P::Open => PSEUDO_OPEN,
@@ -809,13 +817,20 @@ fn atomic_or_u16(slot: &AtomicU16, bits: u16) {
     }
 }
 
+#[inline(always)]
+fn atomic_or_u32(slot: &AtomicU32, bits: u32) {
+    if bits != 0 && slot.load(Ordering::Relaxed) & bits != bits {
+        slot.fetch_or(bits, Ordering::Relaxed);
+    }
+}
+
 /// Lock-free atomic side-effect sink for parallel `FlatTree` matching:
 /// accumulates subject `state_deps` locally and uses check-before-`fetch_or`
-/// on shared `AtomicU16` arrays to eliminate steady-state cache-line bouncing.
+/// on shared `AtomicU32` arrays to eliminate steady-state cache-line bouncing.
 struct FlatSink<'t> {
     tree: &'t FlatTree,
     subject: u32,
-    subject_states: u16,
+    subject_states: u32,
 }
 
 impl<'t> FlatSink<'t> {
@@ -831,7 +846,7 @@ impl<'t> FlatSink<'t> {
     #[inline(always)]
     fn flush(self) {
         if self.subject_states != 0 {
-            atomic_or_u16(
+            atomic_or_u32(
                 &self.tree.state_deps[self.subject as usize],
                 self.subject_states,
             );
@@ -863,11 +878,11 @@ impl<'t> MatchSink<FlatMatchElement<'t>> for FlatSink<'t> {
     }
 
     #[inline(always)]
-    fn record_state_dep(&mut self, element: FlatMatchElement<'t>, state_bits: u16) {
+    fn record_state_dep(&mut self, element: FlatMatchElement<'t>, state_bits: u32) {
         if element.idx == self.subject {
             self.subject_states |= state_bits;
         } else {
-            atomic_or_u16(&self.tree.state_deps[element.idx as usize], state_bits);
+            atomic_or_u32(&self.tree.state_deps[element.idx as usize], state_bits);
         }
     }
 }
@@ -994,6 +1009,8 @@ struct FlattenInfo<'s> {
     uses_style_attr: bool,
     uses_class_attr: bool,
     uses_id_attr: bool,
+    uses_validity_state: bool,
+    uses_range_state: bool,
     seen_dir: bool,
     seen_editing: bool,
     has_seen_animations: bool,
@@ -1046,6 +1063,13 @@ pub(crate) fn flatten_for_parallel<'gc>(
             .iter()
             .any(|entry| entry.index.features.ancestor_sibling_or_type);
 
+    let uses_state = |bit: u32| {
+        cfg.ua.names.states & bit != 0
+            || cfg
+                .author
+                .iter()
+                .any(|entry| entry.index.names.states & bit != 0)
+    };
     let info = FlattenInfo {
         ua: cfg.ua,
         author: cfg.author,
@@ -1054,6 +1078,8 @@ pub(crate) fn flatten_for_parallel<'gc>(
         uses_style_attr: uses_attr(names::local::STYLE),
         uses_class_attr: uses_attr(names::CLASS),
         uses_id_attr: uses_attr(names::ID),
+        uses_validity_state: uses_state(dom::AttributeChanges::VALIDITY),
+        uses_range_state: uses_state(dom::AttributeChanges::RANGE),
         seen_dir: cx.has_seen_dir(),
         seen_editing: cx.has_seen_content_editable(),
         has_seen_animations: cfg.has_seen_animations,
@@ -1701,6 +1727,7 @@ fn push_node_record<'gc>(
                 | names::local::OPTION
                 | names::local::OPTGROUP
                 | names::local::BUTTON
+                | names::local::FORM
                 | names::local::FIELDSET
                 | names::local::PROGRESS
                 | names::local::DETAILS
@@ -1735,6 +1762,20 @@ fn push_node_record<'gc>(
             Some(true) => pseudo_bits |= PSEUDO_REQUIRED,
             Some(false) => pseudo_bits |= PSEUDO_OPTIONAL,
             None => {}
+        }
+        if info.uses_validity_state {
+            match cx.matches_valid(element) {
+                Some(true) => pseudo_bits |= PSEUDO_VALID,
+                Some(false) => pseudo_bits |= PSEUDO_INVALID,
+                None => {}
+            }
+        }
+        if info.uses_range_state {
+            match cx.matches_in_range(element) {
+                Some(true) => pseudo_bits |= PSEUDO_IN_RANGE,
+                Some(false) => pseudo_bits |= PSEUDO_OUT_OF_RANGE,
+                None => {}
+            }
         }
         let is_open = if matches!(local, names::local::DETAILS | names::local::DIALOG) {
             has_open_attr
@@ -1794,7 +1835,7 @@ fn push_node_record<'gc>(
     tree.old_style.push(old_style);
     tree.cached_presentation.push(cached_presentation);
     tree.selector_flags.push(AtomicU16::new(0));
-    tree.state_deps.push(AtomicU16::new(0));
+    tree.state_deps.push(AtomicU32::new(0));
 
     idx
 }

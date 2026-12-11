@@ -74,6 +74,10 @@ pub(crate) enum SimplePseudoClass {
     ReadWrite,
     Required,
     Optional,
+    Valid,
+    Invalid,
+    InRange,
+    OutOfRange,
     Defined,
     Target,
     Open,
@@ -106,6 +110,10 @@ impl SimplePseudoClass {
             Self::ReadWrite => PseudoClass::ReadWrite,
             Self::Required => PseudoClass::Required,
             Self::Optional => PseudoClass::Optional,
+            Self::Valid => PseudoClass::Valid,
+            Self::Invalid => PseudoClass::Invalid,
+            Self::InRange => PseudoClass::InRange,
+            Self::OutOfRange => PseudoClass::OutOfRange,
             Self::Defined => PseudoClass::Defined,
             Self::Target => PseudoClass::Target,
             Self::Open => PseudoClass::Open,
@@ -198,7 +206,7 @@ pub(crate) trait MatchSink<E: MatchElement> {
     const NEEDS_STATE_DEPS: bool;
 
     fn apply_selector_flags(&mut self, element: E, flags: ElementSelectorFlags);
-    fn record_state_dep(&mut self, element: E, state_bits: u16);
+    fn record_state_dep(&mut self, element: E, state_bits: u32);
 }
 
 /// Zero-sized sink that drops all selector flags and state dependencies (for
@@ -213,7 +221,7 @@ impl<E: MatchElement> MatchSink<E> for NoopSink {
     fn apply_selector_flags(&mut self, _: E, _: ElementSelectorFlags) {}
 
     #[inline(always)]
-    fn record_state_dep(&mut self, _: E, _: u16) {}
+    fn record_state_dep(&mut self, _: E, _: u32) {}
 }
 
 /// Reusable per-recalc caches for `:nth-*` sibling indices and `:has()` anchor
@@ -346,7 +354,7 @@ pub(crate) enum Op {
     /// and quirks `:hover`/`:active` quirk flag.
     SimplePseudo {
         pc: SimplePseudoClass,
-        state_bits: u16,
+        state_bits: u32,
         flags: u8,
     },
     /// `:lang(...)` referencing `BytecodeStore::langs[index]`.
@@ -817,6 +825,10 @@ impl BytecodeStore {
                         PseudoClass::ReadWrite => SimplePseudoClass::ReadWrite,
                         PseudoClass::Required => SimplePseudoClass::Required,
                         PseudoClass::Optional => SimplePseudoClass::Optional,
+                        PseudoClass::Valid => SimplePseudoClass::Valid,
+                        PseudoClass::Invalid => SimplePseudoClass::Invalid,
+                        PseudoClass::InRange => SimplePseudoClass::InRange,
+                        PseudoClass::OutOfRange => SimplePseudoClass::OutOfRange,
                         PseudoClass::Defined => SimplePseudoClass::Defined,
                         PseudoClass::Target => SimplePseudoClass::Target,
                         PseudoClass::Open => SimplePseudoClass::Open,

@@ -295,6 +295,7 @@ pub use typed::{
     UnrestrictedDouble, accepts_node, html_element_interface, interface_of, node_interface,
     node_interface_of, realm_document, visit_typed,
 };
+pub use validity::flush_pending_validity_patterns;
 pub use webdriver::{
     ElementLocator, Probed, WebDriverActionError, WebDriverAnswer, WebDriverQuery,
     WebDriverQueryError, WebDriverScriptError, WebDriverValue, answer as webdriver_answer,

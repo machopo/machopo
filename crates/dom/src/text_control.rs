@@ -334,6 +334,9 @@ impl<'gc> Cx<'_, 'gc> {
         let value = from.into_ref().value.get().take();
         from.into_ref().value.get().set(value.clone());
         to.into_ref().value.get().set(value);
+        if self.last_change_was_user_edit(original) {
+            self.set_last_change_was_user_edit(copy, true);
+        }
     }
 
     /// A textarea's children changed (`children_changed`, or a text

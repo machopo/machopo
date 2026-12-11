@@ -20,7 +20,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use selectors::parser::{Combinator, Component, Selector};
 
 /// The state bits of `dom::AttributeChanges` a pseudo-class is of.
-pub(crate) fn pseudo_class_state(class: &PseudoClass) -> u16 {
+pub(crate) fn pseudo_class_state(class: &PseudoClass) -> u32 {
     match class {
         PseudoClass::Hover => AttributeChanges::HOVER,
         PseudoClass::Dir(_) => AttributeChanges::DIRECTIONALITY,
@@ -43,6 +43,8 @@ pub(crate) fn pseudo_class_state(class: &PseudoClass) -> u16 {
         PseudoClass::Target => AttributeChanges::TARGET,
         // DevTools forcing them (the DOM's changes are of attributes).
         PseudoClass::Required | PseudoClass::Optional => AttributeChanges::REQUIRED,
+        PseudoClass::Valid | PseudoClass::Invalid => AttributeChanges::VALIDITY,
+        PseudoClass::InRange | PseudoClass::OutOfRange => AttributeChanges::RANGE,
         _ => 0,
     }
 }
@@ -338,7 +340,7 @@ pub(crate) struct AncestorFeatures {
     classes: FxHashSet<NameId>,
     ids: FxHashSet<String>,
     attributes: FxHashSet<NameId>,
-    states: u16,
+    states: u32,
 }
 
 impl AncestorFeatures {
@@ -443,7 +445,7 @@ struct DescendantInvalidations {
     attributes: FxHashMap<NameId, InvalidationFeatures>,
     /// By the states a selector's ancestor's compounds use, a change of
     /// any of which is enough.
-    states: Vec<(u16, InvalidationFeatures)>,
+    states: Vec<(u32, InvalidationFeatures)>,
 }
 
 impl DescendantInvalidations {
@@ -524,7 +526,7 @@ struct SiblingInvalidations {
     classes: FxHashMap<NameId, Vec<SiblingInvalidation>>,
     ids: FxHashMap<String, Vec<SiblingInvalidation>>,
     attributes: FxHashMap<NameId, Vec<SiblingInvalidation>>,
-    states: Vec<(u16, SiblingInvalidation)>,
+    states: Vec<(u32, SiblingInvalidation)>,
     /// For `:empty`: an element's children changed.
     empty: Vec<SiblingInvalidation>,
 }

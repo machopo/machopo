@@ -1923,6 +1923,11 @@ pub trait ScriptEngine: ParserHost {
     /// `begin_main_frame`).
     fn flush_dirty_placeholders(&mut self) {}
 
+    /// Evaluates queued connected `<input pattern>` elements whose document
+    /// stylesheets may observe `:valid` / `:invalid` (called before rendering
+    /// and after tasks so parser-inserted inputs are up to date).
+    fn flush_pending_validity_patterns(&mut self) {}
+
     /// How long until a guest of the engine's own waits no more (a wasm
     /// guest's wait, which isn't a task of the DOM's); none with none.
     fn until_due_guests(&mut self) -> Option<std::time::Duration> {

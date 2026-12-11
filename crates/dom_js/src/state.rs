@@ -532,6 +532,16 @@ fn queue_microtasks(scope: &mut Scope<'_, '_, '_>, microtasks: dom::Microtasks) 
         dom_api::settle_animation_notices(&mut crate::listeners::Host { scope });
     }
     // Nor the stack of the script that asked for loads in the operation,
+    // Evaluate connected `<input pattern>` elements whose stylesheets may read
+    // `:valid` / `:invalid` before returning to script, folding in any `STACKS`
+    // bit raised by invalid-pattern console errors right below.
+    let microtasks = if microtasks.patterns() {
+        crate::listeners::flush_pending_validity_patterns(scope, true);
+        let extra = scope.state_mut().0.dom.take_microtasks();
+        microtasks.union(extra)
+    } else {
+        microtasks
+    };
     // for DevTools, and where the script is for the console's messages it
     // left (V8 allocates: not in one).
     if microtasks.stacks() {

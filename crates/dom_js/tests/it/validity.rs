@@ -349,3 +349,58 @@ fn pattern_compile_cache_survives_gc_and_logs_invalid_once() {
         "true,false"
     );
 }
+
+#[test]
+fn validity_and_range_selectors_flush_pattern_lazily() {
+    let mut env = Env::window("https://example.test/selectors");
+    let compiles = |env: &mut Env| env.dom().read(|cx| cx.pattern_compiles_for_testing());
+
+    let before_query = env.eval(
+        r#"
+        globalThis.form = document.createElement('form');
+        globalThis.fs = document.createElement('fieldset');
+        globalThis.input = document.createElement('input');
+        input.pattern = '[0-9]{3}';
+        input.value = 'abc';
+        fs.appendChild(input);
+        form.appendChild(fs);
+        [
+          input.matches('input'),
+          input.matches('[pattern]'),
+          input.matches(':in-range'),
+          form.querySelector('input') === input,
+        ].join(',');
+        "#,
+    );
+    assert_eq!(before_query, "true,true,false,true");
+    assert_eq!(compiles(&mut env), cfg!(debug_assertions).then_some(0));
+
+    let after_query = env.eval(
+        r#"
+        const s1 = input.matches(':invalid');
+        const s2 = input.webkitMatchesSelector(':not(:valid)');
+        const s3 = input.closest('fieldset:invalid') === fs;
+        const s4 = input.closest('form:invalid') === form;
+        input.pattern = '[a-z]{3}';
+        const s5 = form.querySelector('input:valid') === input;
+        const s6 = form.querySelectorAll(':valid').length;
+        const num = document.createElement('input');
+        num.type = 'number';
+        num.min = '1';
+        num.max = '5';
+        num.value = '9';
+        const r1 = num.matches(':out-of-range');
+        num.value = '3';
+        const r2 = num.matches(':in-range');
+        const rng = document.createElement('input');
+        rng.type = 'range';
+        const r3 = rng.matches(':in-range');
+        JSON.stringify({ s1, s2, s3, s4, s5, s6, r1, r2, r3 });
+        "#,
+    );
+    assert_eq!(
+        after_query,
+        r#"{"s1":true,"s2":true,"s3":true,"s4":true,"s5":true,"s6":2,"r1":true,"r2":true,"r3":true}"#
+    );
+    assert_eq!(compiles(&mut env), cfg!(debug_assertions).then_some(2));
+}

@@ -61,7 +61,7 @@ pub(crate) const TEXTAREA: u8 = 1 << 7;
 /// subtrees are looked at for controls whose UA shadow tree is to be built
 /// (`ua_shadow`; not a bit `form_inserted` reads).
 const FORMS_SEEN: u32 = 1 << 0;
-const FIELDSETS_SEEN: u32 = 1 << 1;
+pub(crate) const FIELDSETS_SEEN: u32 = 1 << 1;
 pub(crate) const RADIOS_SEEN: u32 = 1 << 2;
 pub(crate) const CONTROLS_SEEN: u32 = 1 << 3;
 /// A select was made: subtrees inserted and removed are looked at for
@@ -118,12 +118,15 @@ pub(crate) const LINK_COLORS_SEEN: u32 = 1 << 16;
 /// descendants' cached constraint validity (elements inside `<datalist>` are
 /// barred from constraint validation).
 pub(crate) const DATALISTS_SEEN: u32 = 1 << 17;
+/// An `<input>` was given a `pattern` attribute: inserted subtrees and value
+/// mutations enqueue non-empty candidates for deferred regexp evaluation.
+pub(crate) const PATTERNS_SEEN: u32 = 1 << 18;
 
 /// Bits in `FormState::seen` that require walking inserted/removed subtrees
 /// for form ownership, fieldset disabled state, datalist ancestry, radio
-/// groups, or select options.
+/// groups, select options, or pending `pattern` checks.
 const FORM_SUBTREE_SEEN: u32 =
-    FORMS_SEEN | FIELDSETS_SEEN | RADIOS_SEEN | SELECTS_SEEN | DATALISTS_SEEN;
+    FORMS_SEEN | FIELDSETS_SEEN | RADIOS_SEEN | SELECTS_SEEN | DATALISTS_SEEN | PATTERNS_SEEN;
 
 /// `FormAssociation::ancestor_disabled`'s.
 const UNKNOWN: u8 = 0;
@@ -322,6 +325,12 @@ pub(crate) struct FormState {
     /// How many times this `Dom` compiled an `<input pattern>` regular
     /// expression (valid or invalid; incremented in debug builds).
     pub(crate) pattern_compiles: Cell<u64>,
+    /// `<input pattern>` elements (by weak `NodeId`) that may need regexp
+    /// evaluation before selector matching or style recalculation.
+    pub(crate) pending_patterns: Cell<crate::NodeIdHashSet>,
+    /// Fast mirror of `!pending_patterns.is_empty()` for O(1) checks on
+    /// selector API fast paths without moving the hash set out of its `Cell`.
+    pub(crate) has_pending_patterns: Cell<bool>,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -467,6 +476,7 @@ impl<'gc> Cx<'_, 'gc> {
         if let Some(old) = old {
             self.form_elements_changed(old);
             self.forget_past_names(old, element);
+            self.notify_validity_target(old);
         }
         match form {
             Some(form) => {
@@ -474,6 +484,7 @@ impl<'gc> Cx<'_, 'gc> {
                 self.association_or_new(element)
                     .owner
                     .set(self.gc, Some(form));
+                self.notify_validity_target(form);
             }
             None => {
                 if let Some(association) = self.association(element) {
@@ -634,12 +645,13 @@ impl<'gc> Cx<'_, 'gc> {
         if self.changes.forms.seen.get() & FORM_SUBTREE_SEEN == 0 {
             return;
         }
-        let (forms, fieldsets, radios, selects, datalists) = (
+        let (forms, fieldsets, radios, selects, datalists, patterns) = (
             self.has_seen(FORMS_SEEN),
             self.has_seen(FIELDSETS_SEEN),
             self.has_seen(RADIOS_SEEN),
             self.has_seen(SELECTS_SEEN),
             self.has_seen(DATALISTS_SEEN),
+            self.has_seen(PATTERNS_SEEN),
         );
         let connected = self.is_connected(node);
         // The one walk of the subtree finds what the steps after it would
@@ -665,6 +677,9 @@ impl<'gc> Cx<'_, 'gc> {
             if datalists {
                 self.mark_validity_dirty(at);
             }
+            if patterns && connected && kind & INPUT != 0 {
+                self.note_pending_pattern_slow(at);
+            }
             // HTML's: the parser's association stands, the flag set until
             // a reset (its removal out of its owner's tree, a `form`
             // attribute). It was associated before it was in its form's
@@ -685,6 +700,7 @@ impl<'gc> Cx<'_, 'gc> {
                 });
             } else if forms && let Some(form) = self.form_owner(at) {
                 self.form_elements_changed(form);
+                self.notify_validity_target(form);
                 if self.is_submit_button(at) {
                     self.default_button_changed(form);
                 }
@@ -697,6 +713,8 @@ impl<'gc> Cx<'_, 'gc> {
         });
         if fieldsets {
             self.fieldset_children_changed(parent, node);
+            // Connected ancestor `<fieldset>` validity was already notified by
+            // `ancestor_disabled_changed(at)` above while walking listed nodes.
         }
         if option {
             self.options_inserted(parent, node);
@@ -762,11 +780,12 @@ impl<'gc> Cx<'_, 'gc> {
         }
         // The one walk of the subtree finds what the steps after it would
         // each walk it for.
-        let (mut radio, mut option) = (false, false);
+        let (mut radio, mut option, mut has_listed) = (false, false, false);
         let mut forms = Vec::new();
         self.for_each_inclusive_descendant(node, |at| {
             let kind = self.form_kind(at);
             if kind & LISTED != 0 {
+                has_listed = true;
                 radio |= radios_seen && self.input_kind(at) == Some(InputKind::Radio);
                 if fieldsets {
                     self.ancestor_disabled_changed(at);
@@ -796,6 +815,9 @@ impl<'gc> Cx<'_, 'gc> {
                 option |= selects && self.is_option(at);
             }
         });
+        if fieldsets && was_connected && has_listed {
+            self.notify_ancestor_fieldsets_validity(parent);
+        }
         if option {
             self.options_removed(parent, node);
         }
@@ -890,6 +912,9 @@ impl<'gc> Cx<'_, 'gc> {
                 }
             }
             names::local::PATTERN if kind & INPUT != 0 => {
+                if present {
+                    self.see(PATTERNS_SEEN);
+                }
                 if old != new {
                     self.mark_pattern_dirty(element, true);
                 }
@@ -1484,8 +1509,8 @@ impl<'gc> Cx<'_, 'gc> {
     fn ancestor_disabled_changed(&self, element: NodeRef<'gc>) {
         if let Some(association) = self.association(element) {
             association.ancestor_disabled.set(UNKNOWN);
-            self.mark_validity_dirty(element);
         }
+        self.mark_validity_dirty(element);
     }
 
     /// A fieldset's `disabled` attribute changed: its listed descendants'

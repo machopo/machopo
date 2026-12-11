@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 1. API 的骨架和不靠 regexp 的旗標 | 已完成 | 2026-12-11 |
 | 2. `pattern` | 已完成 | 2026-12-11 |
-| 3. pseudo-class（`:valid`、`:invalid`、`:in-range`、`:out-of-range`）與 invalidation | 待辦 | |
+| 3. pseudo-class（`:valid`、`:invalid`、`:in-range`、`:out-of-range`）與 invalidation | 已完成 | 2026-12-11 |
 | 4. 送出時的檢查、`reportValidity()`、焦點與捲動、`:user-valid` / `:user-invalid` | 待辦 | |
 
 ## 驗收
@@ -24,6 +24,11 @@
 | `ScriptHost::match_validity_pattern` 經由 `ValidityState.{patternMismatch,valid}`、`HTMLInputElement.validationMessage`、控制項與 `<form>` 的 `checkValidity()` 路由、編譯旗標重用、`disabled` 略過與 `InvalidPattern` console 記錄 | `cargo test -p dom_api --test it validity::` |
 | V8 `v` 旗標（`UNICODE_SETS`）全字串錨定、`a)(b` 逃逸拒絕、隔離 `script_regexp_context`（抗 `RegExp.prototype.exec` 竄改且不污染 `RegExp.$1`）、未掛載文件、跨越 `full_gc()` 的編譯快取重用（`pattern_compiles_for_testing`）與無效語法僅記一次 console 錯誤 | `cargo test -p dom_js --test it validity::` |
 | 上游 `patternMismatch` WPT 全數通過 | `python3 scripts/test.py wpt --all html/semantics/forms/constraints/form-validation-validity-patternMismatch.html` |
+| `:valid` / `:invalid`（控制項、`<form>` 含外部 `form` 屬性且不受 `novalidate` 影響、`<fieldset>` 含 `<legend>` 與 `<datalist>` 排除）、`:in-range` / `:out-of-range`（`number` / `range` 範圍限制與日期時間排除）、`pending_patterns` 佇列與 `cloneNode()` 保留 `last_change_was_user_edit` | `cargo test -p dom --test it validity::` |
+| 4 個 pseudo-class 的樣式匹配、兄弟／後代與 `<form>` / `<fieldset>` / range-only invalidation、動態變更 `form` 屬性與插入／移除子樹，以及多執行緒 parallel `StylePool` 重算 | `cargo test -p style --test it form_states::validity` |
+| `querySelector`、`querySelectorAll`、`matches`、`webkitMatchesSelector`、`closest` 以 `#[calls_script]` + `#[first(path)]` 守門（非 validity selector 停留單一 operation 快速路徑，validity selector 先 flush 待評估 `pattern`），以及 `dom_wasm` `WitArgs::read_owned` 支援含字串參數的 `#[calls_script]` 成員 | `cargo test -p dom_api --test it validity::` 與 `cargo test -p dom_wasm --test it` |
+| V8 執行環境下 `:valid` / `:invalid` / `:in-range` / `:out-of-range` 的惰性 `pattern` flush 與查詢結果 | `cargo test -p dom_js --test it validity::` |
+| 既有表單與 selector WPT 無退步並同步移除已完全通過的 `.ini` 預期檔 | `python3 scripts/test.py wpt html/semantics/forms/ html/semantics/selectors/ css/selectors/` |
 
 ## 做過的檢查
 
@@ -81,3 +86,41 @@
   - `cargo test --workspace --no-fail-fast -- --test-threads=8`：7,117 passed、29 failed、2 ignored；該 29 筆皆為沙盒內無法讀取 `../third_party/wpt` 或行程沙盒檢查，直接於沙盒外執行對應預編譯測試檔全數通過（`dom_js` 1、`html` 2、`layout` 1+7、`net` 4、`raster` 2、`shell` 10、`text` 2，共 29/29 passed，合計 7,146 passed）。
   - `cargo clippy --workspace --all-targets -- -D warnings` 通過（零警告；之後僅於 `crates/dom/tests/it/validity.rs` 補入 11 行斷言以抓出上述 2 筆變異，並已通過 `cargo fmt --check` 與 `dom` `validity::` 測試）。
   - `cargo fmt --check` 與 `python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）全部通過。
+
+### 第 3 階段（2026-12-11，Linux）
+
+- **實作重點**：
+  - 記錄決定 #8（將 `dom` 與 `style` 的 state bitmask 由 `u16` 擴寬為 `u32`，配置 `VALIDITY = 1 << 16` 與 `RANGE = 1 << 17`，保留 `1 << 18` 供第 4 階段 `:user-valid` / `:user-invalid`）與決定 #9（混合式待評估 `<input pattern>` 預先 flush）。
+  - `crates/dom`：新增 `Microtasks::PATTERNS = 1 << 9`（與 `patterns()` / `union()`），擴寬 `AttributeChanges::states`、`StyleNames::states`、`ElementData::state_dependencies` 與 `ForcedPseudoClasses::states()` 為 `u32`；在 `FormState` 新增 `pending_patterns: Cell<NodeIdHashSet>` 與 `has_pending_patterns: Cell<bool>`（由 `PATTERNS_SEEN = 1 << 18` 閘控），僅在連線且樣式表變動、尚未建出 `style_names`、或 `style_names` 涵蓋 `everything` / `VALIDITY` 時（含 stylesheet 異動與子樹插入）拉起 `Microtasks::PATTERNS`。新增 `matches_valid`（含 `form_is_valid` 與 `fieldset_is_valid`）、`matches_in_range`、`has_range_limitations`、`take_pending_pattern_controls(only_styled)`，並於 `mark_validity_dirty` / `mark_pattern_dirty`、`set_pattern_result`、`store_invalid_pattern`、`set_last_change_was_user_edit`、`set_form_owner` 與 `form_subtree_removed` 通知元素自身、所屬 `<form>` 與祖先 `<fieldset>`；`input_cloned()` 與 `textarea_cloned()` 複製 `last_change_was_user_edit`（dirty `<input>` 併入 `pending_patterns`）。
+  - `crates/css` 與 `crates/style`：加入 `PseudoClass::{Valid, Invalid, InRange, OutOfRange}`（`PseudoClass::ALL` 增為 26 項）與對應 `SimplePseudoClass`，擴寬 invalidation / `rule_index` / `matcher` / `selector` / `parallel`（`AtomicU32`）狀態遮罩至 `u32`；在 `parallel.rs` 補上 `PSEUDO_VALID`..`PSEUDO_OUT_OF_RANGE`、`uses_validity_state` / `uses_range_state` 閘控並將 `FORM` 納入 `is_form_or_disclosure`；新增 `SelectorQuery::uses_validity()`。
+  - `crates/dom_api`、`crates/dom_js`、`crates/dom_wasm` 與 `crates/renderer`：新增 `flush_pending_validity_patterns(host, only_styled)` 與 `ScriptEngine::flush_pending_validity_patterns()`（`dom_wasm` 沿用預設空實作）；將 `Document` / `DocumentFragment` / `Element` 的 `querySelector`、`querySelectorAll` 與 `Element` 的 `matches`、`webkitMatchesSelector`、`closest` 標記 `#[calls_script]` + `#[first(path)]`（僅在 `cx.has_pending_patterns() && query.uses_validity()` 時離開單一 operation 快速路徑並以 `only_styled = false` flush）；`dom_js` 於 `queue_microtasks` 及 `ScriptEngine::flush_pending_validity_patterns()` 以 `only_styled = true` flush（未定位的 console note 於 `render_thread` 呼叫路徑透過 `place_console_notes(None)` 落點，避免掛到無關 script 堆疊）；`renderer/src/render_thread.rs` 於 `after_task` 與 `begin_main_frame` 呼叫 `engine.flush_pending_validity_patterns()`；`dom_wasm` 將 `querySelectorAll` 改走 `scripted!` 並以 `WitArg::read_owned` / `WitArgs::read_owned` 支援含字串參數的 `#[calls_script]` 成員。
+  - 文件同步更新：`docs/limitations.md`、`crates/dom/README.md`、`crates/style/README.md`、`crates/dom_api/README.md`、`rfcs/0198-constraint-validation/README.md` 與 `rfcs/README.md`。
+- **新增與調整的測試**：
+  - `crates/dom/tests/it/validity.rs`：新增 3 個整合測試（共 16 個：`matches_valid_for_controls_forms_and_fieldsets`、`matches_in_range_for_number_and_range`、`pending_pattern_queue_retains_disconnected_when_only_styled`），並更新 `too_long_and_too_short_require_user_edit_and_count_utf16` 對 `cloneNode()` 保留 `last_change_was_user_edit` 與 dirty `<input pattern>` 入佇列的斷言。
+  - `crates/style/tests/it/form_states.rs`：新增 `validity_and_range_pseudo_classes_and_invalidation`（含獨立 `<fieldset>` 巢狀插入與 range-only 樣式頁）與 `validity_and_range_pseudo_classes_in_parallel_recalc`（4 執行緒 `StylePool`、`parallel_walks_for_testing() >= 1`）。
+  - `crates/style/tests/it/parallel.rs`：將 `state_dependencies` 欄位調整為 `u32`。
+  - `crates/style/tests/it/cascade.rs`：`cascade::what_is_ignored` 將已開始支援的 `div, p:in-range` 改為尚未支援的 `div, p:autofill`。
+  - `crates/dom_api/tests/it/validity.rs`：新增 `selector_queries_flush_pending_patterns_only_for_validity_selectors`（共 4 個），驗證非 validity selector 只耗用 1 次 `operations` 並驗證 4 條查詢路徑各自的 flush。
+  - `crates/dom_js/tests/it/validity.rs`：新增 `validity_and_range_selectors_flush_pattern_lazily`（共 5 個）。
+  - 視窗示範與情境：`about:demo` 表單與情境仍依賴送出攔截／移焦點，留待第 4 階段。
+- **Mutation test**（`rfcs/0198-constraint-validation/mutate-stage3.toml`，累計 35 筆，全數 caught，已確認 `target/mutate/originals` 清除）：
+  - 首輪 31 / 35 caught，漏掉 4 筆：`form-is-valid-includes-barred`、`notify-validity-skips-range`、`form-inserted-skips-fieldset-notify`、`query-needs-pattern-flush-ignores-uses-validity`。
+  - 補齊 3 處測試斷言（`crates/dom/tests/it/validity.rs` 將 `<datalist>` 測試的 `<fieldset>` 包入 `<form>`；`crates/style/tests/it/form_states.rs` 補獨立 `<fieldset id=solo><div id=slot></div></fieldset>` 巢狀插入必填 `<input>`，並 `drop(page)` 後新增僅含 `:in-range` / `:out-of-range` 的頁面；`crates/dom_api/tests/it/validity.rs` 斷言非 validity selector 前後 `dom.1.operations` 僅增 1）後重跑該 4 筆（含 3 組 baseline），3 / 4 caught。
+  - 最後 1 筆 `form-inserted-skips-fieldset-notify` 確認為等價且多餘的呼叫（`crates/dom/src/form.rs` 的 `form_subtree_inserted` 在節點已掛載狀態下遍歷 listed 子孫時，`ancestor_disabled_changed(at)` 已透過 `mark_validity_dirty(at)` 通知所有已連線祖先 `<fieldset>`）；移除該重複呼叫與 `has_listed` 後改以 `ancestor-disabled-changed-skips-validity-dirty` 取代並重跑 `--only`，1 / 1 caught（baseline `style` `form_states::validity` 通過）。
+- **找到並修正的問題**：
+  - `crates/style/src/parallel.rs` 的 `is_form_or_disclosure` 原本漏掉 `names::local::FORM`，已補上以確保平行重算涵蓋 `<form>:valid` / `<form>:invalid`。
+  - `crates/dom/src/form.rs` 的 `ancestor_disabled_changed()` 原本在 `self.association(element)` 為 `None` 時略過 `mark_validity_dirty`，移出後可確保清除初始 `disabled` 時正確失效。
+  - 試跑上游 WPT `invalid-after-clone.html` 發現 `input_cloned()` 與 `textarea_cloned()` 需延續 `LAST_CHANGE_WAS_USER_EDIT`（且 dirty `<input pattern>` 需重新排入 `pending_patterns`），已修正並同步更新第 1 階段單元測試斷言（`customError` 仍不複製）。
+  - `crates/dom_wasm/src/front.rs` 原本因 `WitArgs::owned` 不接受字串參數導致 `guest::a_guest_holds_objects_of_any_interface` panic，已改為 `WitArg::read_owned` / `WitArgs::read_owned`。
+  - `crates/style/tests/it/cascade.rs` 的 `cascade::what_is_ignored` 原本使用 `p:in-range` 測未支援 selector，已改為 `p:autofill`。
+  - Mutation test 抓出 `crates/dom/src/form.rs` 的 `form_subtree_inserted` 對祖先 `<fieldset>` 的重複通知，已移除並補充說明註解（`form_subtree_removed` 因節點已卸載仍保留）。
+- **WPT**（`--no-build`）：
+  - `python3 scripts/test.py wpt --no-build html/semantics/forms/ html/semantics/selectors/ css/selectors/`（於 `cloneNode` 修正前）：396 檔、4,207 checks（3,811 subtests），4,189 expected、4 skipped、14 `UNEXPECTED-PASS`（0 退步）；已以 `MACHOPO_UPDATE_EXPECTATIONS=1` 移除 5 份全數通過的 `.ini`（`css/selectors/invalidation/has-with-pseudo-class.html.ini` 41/41、`css/selectors/invalidation/input-pseudo-classes-in-has.html.ini` 10/10、`html/semantics/forms/the-input-element/pattern_attribute.html.ini` 4/4、`html/semantics/forms/the-input-element/pattern_attribute_v_flag.html.ini` 3/3、`html/semantics/forms/the-output-element/output-validity.html.ini` 1/1）。
+  - 上游試跑（納入 `tests/wpt/include.txt` 留待第 4 階段）：`html/semantics/selectors/pseudo-classes/valid-invalid.html`（30/30）、`html/semantics/selectors/pseudo-classes/inrange-outofrange-type-change.html`（2/2）、`html/semantics/forms/constraints/input-pattern-dynamic-value.html`（1/1）、`css/selectors/valid-invalid-pseudo.html`（2/2）、`html/semantics/selectors/pseudo-classes/valid-invalid-fieldset-disconnected.html`（4/4）、`css/selectors/invalidation/input-in-range-in-has-with-readonly.html`（4/4）皆 PASS；`cloneNode` 修正並重編 `machopo` 後 `html/semantics/selectors/pseudo-classes/invalid-after-clone.html` 通過（1/1）。`html/semantics/selectors/pseudo-classes/inrange-outofrange.html` 為 0/6（`number` 與 `range` 皆符合預期，僅因 5 種日期／時間型別屬範圍外而失敗）；`css/selectors/valid-invalid-form-fieldset.html` 為 0/1（缺少第 4 階段的 `:user-valid`）。
+- **其他檢查與測試數字**：
+  - 定向整合測試（`cloneNode`、`dom_wasm`、`cascade.rs` 與 `form.rs` 調整前）：`cargo test -p dom -p style -p dom_api -p dom_js --test it -- validity:: form_states::validity table::` 40 passed（`dom` 16、`dom_api` 17 含 13 筆 `table::`、`dom_js` 5、`style` 2）。
+  - `cargo build -p shell --bin machopo`（`cloneNode` 修正後）通過（零警告）。
+  - `cargo test --workspace --no-fail-fast -- --test-threads=8`（`cloneNode` 修正後、`dom_wasm/src/front.rs`、`cascade.rs` 與 `form.rs` 去重前）：7,122 passed、31 failed、2 ignored；其中 29 筆為沙盒內無法讀取 `../third_party/wpt`、系統字型／憑證或行程沙盒檢查，直接於沙盒外執行對應預編譯測試檔全數通過（`dom_js` 1、`html` 2、`layout` 1+7、`net` 4、`raster` 2、`shell` 10、`text` 2，共 29/29 passed）。
+  - 修正剩餘 2 筆失敗（`dom_wasm/src/front.rs` 與 `crates/style/tests/it/cascade.rs`）後，補跑 `cargo fmt --check`、`cargo test -p dom_wasm --test it`（83 passed）、`cargo test -p style --test it -- cascade::what_is_ignored`（1 passed）與 `cargo clippy -p dom_wasm -p style --all-targets -- -D warnings`（零警告）皆通過。
+  - `cargo clippy --workspace --all-targets -- -D warnings`（`cloneNode` 修正後）通過（零警告）；移除 `crates/dom/src/form.rs` 重複通知並補齊 3 處 mutation 測試斷言後，已補跑 `cargo fmt --check`、`cargo test -q -p dom --test it validity::`（16 passed）、`cargo clippy -p dom -p style -p dom_api --all-targets -- -D warnings`（零警告），以及 mutation baseline（`style` `form_states::validity` 通過）。
+  - `python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）全部通過，且已確認所有異動與新增檔案均為 LF 換行。

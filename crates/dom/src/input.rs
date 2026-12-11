@@ -521,7 +521,14 @@ impl<'gc> Cx<'_, 'gc> {
         to.indeterminate.set(from.indeterminate.get());
         let value = from.into_ref().value.get().take();
         from.into_ref().value.get().set(value.clone());
+        let has_dirty_value = value.is_some();
         to.into_ref().value.get().set(value);
+        if self.last_change_was_user_edit(original) {
+            self.set_last_change_was_user_edit(copy, true);
+        }
+        if has_dirty_value {
+            self.note_pending_pattern(copy);
+        }
     }
 
     /// Whether `element` is an `<input>` whose dirty value flag is set.

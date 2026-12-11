@@ -517,16 +517,34 @@ fn too_long_and_too_short_require_user_edit_and_count_utf16() {
         cx.set_range_text(input, "ab", Some((0, 2)), SelectionMode::End);
         assert!(!cx.validity_flags(input).too_short);
 
-        // `cloneNode` drops custom validity and the user-edit flag.
+        // `cloneNode` preserves the user-edit flag alongside the dirty value
+        // (matching HTML and Blink/Gecko/WebKit) while dropping custom validity.
         cx.replace_by_user(input, 0, 2, "a");
         cx.set_custom_validity(input, "boom");
         let clone = cx.clone_node(input, None, false);
-        assert!(!cx.validity_flags(clone).too_short);
+        assert!(cx.validity_flags(clone).too_short);
         assert!(!cx.validity_flags(clone).custom_error);
-        assert!(cx.validity_valid(clone));
+        assert!(!cx.validity_valid(clone));
 
-        // Textarea normalizes CRLF to LF before measuring UTF-16 length.
+        // Cloning an `<input pattern>` with a dirty value queues pattern evaluation.
+        let pat_orig = input_of(cx, doc, "text");
+        cx.set_attribute(pat_orig, "pattern", "[0-9]+");
+        cx.set_input_value(pat_orig, "abc").unwrap();
+        let _ = cx.take_pending_pattern_controls(false);
+        assert!(!cx.has_pending_patterns());
+        let pat_clone = cx.clone_node(pat_orig, None, false);
+        assert!(cx.has_pending_patterns());
+        let queued = cx.take_pending_pattern_controls(false);
+        assert!(queued.iter().any(|node| Gc::ptr_eq(*node, pat_clone)));
+
+        // Textarea normalizes CRLF to LF before measuring UTF-16 length and propagates user-edit on clone.
         let area = el(cx, doc, "textarea");
+        cx.set_attribute(area, "maxlength", "1");
+        cx.replace_by_user(area, 0, 0, "ab");
+        let area_clone = cx.clone_node(area, None, true);
+        assert!(cx.validity_flags(area_clone).too_long);
+        cx.remove_attribute(area, "maxlength");
+        cx.set_textarea_value(area, "");
         cx.set_attribute(area, "maxlength", "3");
         cx.replace_by_user(area, 0, 0, "a\r\nb"); // normalized "a\nb" -> 3 code units.
         assert!(!cx.validity_flags(area).too_long);
@@ -1027,5 +1045,199 @@ fn form_controls_needing_pattern_filters_candidates() {
         assert_eq!(pending.len(), 2);
         assert!(Gc::ptr_eq(pending[0], a));
         assert!(Gc::ptr_eq(pending[1], b));
+    });
+}
+
+#[test]
+fn matches_valid_for_controls_forms_and_fieldsets() {
+    let (mut dom, doc, body) = new_doc();
+    dom.mutate(|cx| {
+        let doc = doc.get(cx.gc);
+        let body = body.get(cx.gc);
+        let form_a = el(cx, doc, "form");
+        cx.set_attribute(form_a, "id", "a");
+        cx.set_attribute(form_a, "novalidate", "");
+        let form_b = el(cx, doc, "form");
+        cx.set_attribute(form_b, "id", "b");
+        let outer_fs = el(cx, doc, "fieldset");
+        let inner_fs = el(cx, doc, "fieldset");
+        let legend = el(cx, doc, "legend");
+        let legend_input = input_of(cx, doc, "text");
+        let inner_input = input_of(cx, doc, "text");
+        cx.set_attribute(inner_input, "required", "");
+        let external = input_of(cx, doc, "text");
+        cx.set_attribute(external, "form", "b");
+        cx.set_attribute(external, "required", "");
+        cx.append_child(legend, legend_input).unwrap();
+        cx.append_child(inner_fs, legend).unwrap();
+        cx.append_child(inner_fs, inner_input).unwrap();
+        cx.append_child(outer_fs, inner_fs).unwrap();
+        cx.append_child(outer_fs, external).unwrap();
+        cx.append_child(form_a, outer_fs).unwrap();
+        cx.append_child(body, form_a).unwrap();
+        cx.append_child(body, form_b).unwrap();
+
+        assert_eq!(cx.matches_valid(inner_input), Some(false));
+        assert_eq!(cx.matches_valid(legend_input), Some(true));
+        // `novalidate` does not prevent `<form>` from matching `:invalid`.
+        assert_eq!(cx.matches_valid(form_a), Some(false));
+        assert_eq!(cx.matches_valid(form_b), Some(false));
+        assert_eq!(cx.matches_valid(inner_fs), Some(false));
+        assert_eq!(cx.matches_valid(outer_fs), Some(false));
+
+        // Disabling `inner_fs` bars `inner_input`, leaving `legend_input` validated.
+        cx.set_attribute(inner_fs, "disabled", "");
+        assert_eq!(cx.matches_valid(inner_input), None);
+        assert_eq!(cx.matches_valid(inner_fs), Some(true));
+        assert_eq!(cx.matches_valid(form_a), Some(true));
+        // `external` belongs to `form_b` yet is a descendant of `outer_fs`.
+        assert_eq!(cx.matches_valid(outer_fs), Some(false));
+        assert_eq!(cx.matches_valid(form_b), Some(false));
+
+        // Making the first `<legend>`'s input invalid flips both `inner_fs` and `form_a`.
+        cx.set_attribute(legend_input, "required", "");
+        assert_eq!(cx.matches_valid(inner_fs), Some(false));
+        assert_eq!(cx.matches_valid(form_a), Some(false));
+        cx.remove_attribute(legend_input, "required");
+        cx.set_input_value(external, "ok").unwrap();
+        assert_eq!(cx.matches_valid(outer_fs), Some(true));
+        assert_eq!(cx.matches_valid(form_b), Some(true));
+
+        // Non-candidates match neither `:valid` nor `:invalid`.
+        let hidden = input_of(cx, doc, "hidden");
+        let reset = input_of(cx, doc, "reset");
+        let button_input = input_of(cx, doc, "button");
+        let submit = input_of(cx, doc, "submit");
+        let image = input_of(cx, doc, "image");
+        let readonly = input_of(cx, doc, "text");
+        cx.set_attribute(readonly, "readonly", "");
+        let plain_btn = el(cx, doc, "button");
+        cx.set_attribute(plain_btn, "type", "button");
+        let submit_btn = el(cx, doc, "button");
+        let output = el(cx, doc, "output");
+        let div = el(cx, doc, "div");
+        for neither in [
+            hidden,
+            reset,
+            button_input,
+            readonly,
+            plain_btn,
+            output,
+            div,
+        ] {
+            assert_eq!(cx.matches_valid(neither), None);
+        }
+        for valid in [submit, image, submit_btn] {
+            assert_eq!(cx.matches_valid(valid), Some(true));
+        }
+
+        // Descendants inside `<datalist>` are barred from validation for both `<form>` and `<fieldset>`.
+        let datalist_form = el(cx, doc, "form");
+        let datalist_fs = el(cx, doc, "fieldset");
+        let datalist = el(cx, doc, "datalist");
+        let listed = input_of(cx, doc, "text");
+        cx.set_attribute(listed, "required", "");
+        cx.append_child(datalist, listed).unwrap();
+        cx.append_child(datalist_fs, datalist).unwrap();
+        cx.append_child(datalist_form, datalist_fs).unwrap();
+        cx.append_child(body, datalist_form).unwrap();
+        assert_eq!(cx.matches_valid(listed), None);
+        assert_eq!(cx.matches_valid(datalist_form), Some(true));
+        assert_eq!(cx.matches_valid(datalist_fs), Some(true));
+    });
+}
+
+#[test]
+fn matches_in_range_for_number_and_range() {
+    let (mut dom, doc, body) = new_doc();
+    dom.mutate(|cx| {
+        let doc = doc.get(cx.gc);
+        let body = body.get(cx.gc);
+        let range = input_of(cx, doc, "range");
+        assert_eq!(cx.matches_in_range(range), Some(true));
+
+        let num = input_of(cx, doc, "number");
+        cx.append_child(body, num).unwrap();
+        assert_eq!(cx.matches_in_range(num), None);
+        cx.set_attribute(num, "min", "not-a-number");
+        assert_eq!(cx.matches_in_range(num), None);
+
+        // Valid `min` enables range limitations; empty value is `:in-range`.
+        cx.set_attribute(num, "min", "5");
+        assert_eq!(cx.matches_in_range(num), Some(true));
+        cx.set_input_value(num, "4").unwrap();
+        assert_eq!(cx.matches_in_range(num), Some(false));
+        cx.set_input_value(num, "5").unwrap();
+        assert_eq!(cx.matches_in_range(num), Some(true));
+        // Custom error does not alter `:in-range`.
+        cx.set_custom_validity(num, "unrelated");
+        assert_eq!(cx.matches_in_range(num), Some(true));
+        cx.set_custom_validity(num, "");
+
+        // `max` only, boundary, overflow, and inverted range (`min > max`).
+        cx.remove_attribute(num, "min");
+        cx.set_attribute(num, "max", "10");
+        cx.set_input_value(num, "10").unwrap();
+        assert_eq!(cx.matches_in_range(num), Some(true));
+        cx.set_input_value(num, "11").unwrap();
+        assert_eq!(cx.matches_in_range(num), Some(false));
+        cx.set_attribute(num, "min", "20");
+        cx.set_input_value(num, "15").unwrap();
+        assert_eq!(cx.matches_in_range(num), Some(false));
+
+        // Barred controls match neither `:in-range` nor `:out-of-range`.
+        cx.set_attribute(num, "readonly", "");
+        assert_eq!(cx.matches_in_range(num), None);
+        cx.remove_attribute(num, "readonly");
+        cx.set_attribute(num, "disabled", "");
+        assert_eq!(cx.matches_in_range(num), None);
+        cx.remove_attribute(num, "disabled");
+
+        let text = input_of(cx, doc, "text");
+        cx.set_attribute(text, "min", "1");
+        let date = input_of(cx, doc, "date");
+        cx.set_attribute(date, "min", "2020-01-01");
+        assert_eq!(cx.matches_in_range(text), None);
+        assert_eq!(cx.matches_in_range(date), None);
+    });
+}
+
+#[test]
+fn pending_pattern_queue_retains_disconnected_when_only_styled() {
+    let (mut dom, doc, body) = new_doc();
+    let input = dom.mutate(|cx| {
+        let doc = doc.get(cx.gc);
+        let input = input_of(cx, doc, "text");
+        cx.set_attribute(input, "pattern", "[0-9]+");
+        assert!(!cx.has_pending_patterns());
+        cx.set_input_value(input, "abc").unwrap();
+        assert!(cx.has_pending_patterns());
+        assert!(cx.take_pending_pattern_controls(true).is_empty());
+        assert!(cx.has_pending_patterns());
+        cx.root(input)
+    });
+    assert!(!dom.take_microtasks().patterns());
+
+    // Connecting the input raises `Microtasks::PATTERNS` before the document has been styled.
+    dom.mutate(|cx| {
+        cx.append_child(body.get(cx.gc), input.get(cx.gc)).unwrap();
+    });
+    assert!(dom.take_microtasks().patterns());
+    dom.mutate(|cx| {
+        let ready = cx.take_pending_pattern_controls(true);
+        assert_eq!(ready.len(), 1);
+        assert!(Gc::ptr_eq(ready[0], input.get(cx.gc)));
+        assert!(!cx.has_pending_patterns());
+    });
+
+    // Reverse order (`value` before `pattern`) on a disconnected element also queues for `only_styled = false`.
+    dom.mutate(|cx| {
+        let second = input_of(cx, doc.get(cx.gc), "text");
+        cx.set_input_value(second, "xyz").unwrap();
+        cx.set_attribute(second, "pattern", "ok");
+        assert!(cx.has_pending_patterns());
+        let all = cx.take_pending_pattern_controls(false);
+        assert_eq!(all.len(), 1);
+        assert!(Gc::ptr_eq(all[0], second));
     });
 }

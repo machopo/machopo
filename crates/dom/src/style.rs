@@ -266,46 +266,52 @@ pub struct AttributeChanges {
     pub classes: Vec<Box<str>>,
     pub ids: Vec<Box<str>>,
     /// The states (`HOVER`, `CHECKED`...), a bit each.
-    pub states: u16,
+    pub states: u32,
 }
 
 impl AttributeChanges {
     /// `states`' bits.
-    pub const HOVER: u16 = 1 << 0;
-    pub const ACTIVE: u16 = 1 << 1;
-    pub const FOCUS: u16 = 1 << 2;
-    pub const FOCUS_WITHIN: u16 = 1 << 3;
-    pub const FOCUS_VISIBLE: u16 = 1 << 4;
+    pub const HOVER: u32 = 1 << 0;
+    pub const ACTIVE: u32 = 1 << 1;
+    pub const FOCUS: u32 = 1 << 2;
+    pub const FOCUS_WITHIN: u32 = 1 << 3;
+    pub const FOCUS_VISIBLE: u32 = 1 << 4;
     /// `:defined`: its custom element state came to be, or stopped being,
     /// uncustomized or custom.
-    pub const DEFINED: u16 = 1 << 5;
+    pub const DEFINED: u32 = 1 << 5;
     /// The form's (what an attribute's change doesn't say): `:checked`, an
     /// input's checkedness; `:indeterminate`, a checkbox's indeterminate or
     /// a radio button's group's checkedness; `:disabled`, `:enabled` and
     /// `:read-write`, a fieldset ancestor's disabling; `:placeholder-shown`,
     /// an input's value; `:default`, a form's default button.
-    pub const CHECKED: u16 = 1 << 6;
-    pub const INDETERMINATE: u16 = 1 << 7;
-    pub const DISABLED: u16 = 1 << 8;
-    pub const VALUE: u16 = 1 << 9;
-    pub const DEFAULT: u16 = 1 << 10;
+    pub const CHECKED: u32 = 1 << 6;
+    pub const INDETERMINATE: u32 = 1 << 7;
+    pub const DISABLED: u32 = 1 << 8;
+    pub const VALUE: u32 = 1 << 9;
+    pub const DEFAULT: u32 = 1 << 10;
     /// `:open`: a select's popup opened or closed.
-    pub const OPEN: u16 = 1 << 11;
+    pub const OPEN: u32 = 1 << 11;
     /// `:-internal-multi-select-focus`: the option the keys moved a list
     /// box's end to without selecting it.
-    pub const MULTI_SELECT_FOCUS: u16 = 1 << 12;
+    pub const MULTI_SELECT_FOCUS: u32 = 1 << 12;
     /// `:target`: its document's target element changed.
-    pub const TARGET: u16 = 1 << 13;
+    pub const TARGET: u32 = 1 << 13;
     /// `:required`, `:optional`: DevTools forced one or stopped (the DOM's
     /// changes of them are of attributes).
-    pub const REQUIRED: u16 = 1 << 14;
+    pub const REQUIRED: u32 = 1 << 14;
     /// `:dir()`: its directionality changed other than by its own `dir`
     /// (an `auto` element's text, a parent's, its value).
-    pub const DIRECTIONALITY: u16 = 1 << 15;
+    pub const DIRECTIONALITY: u32 = 1 << 15;
+    /// `:valid`, `:invalid`: a candidate control's validity (or candidacy), or
+    /// a `<form>` / `<fieldset>`'s descendant validity, may have changed.
+    pub const VALIDITY: u32 = 1 << 16;
+    /// `:in-range`, `:out-of-range`: a candidate numeric `<input>`'s range
+    /// limitations, candidacy, or bounds check may have changed.
+    pub const RANGE: u32 = 1 << 17;
     /// The states a form control's native look shows (`ControlState`'s:
     /// hovered, pressed and focused as itself, checked, indeterminate,
     /// disabled as its control).
-    pub(crate) const LOOK: u16 = Self::HOVER
+    pub(crate) const LOOK: u32 = Self::HOVER
         | Self::ACTIVE
         | Self::FOCUS
         | Self::CHECKED
@@ -392,7 +398,7 @@ pub struct StyleNames {
     /// Ids, ASCII lowercase.
     pub ids: rustc_hash::FxHashSet<Box<str>>,
     /// `AttributeChanges`' state bits.
-    pub states: u16,
+    pub states: u32,
     /// Every change counts (`:has()`: what is below an element decides
     /// what it matches).
     pub everything: bool,
@@ -528,7 +534,7 @@ pub struct ElementData {
     /// The states (`AttributeChanges`' bits) matching looked at of it,
     /// only ever added to: a change of another doesn't change what its
     /// own rules match.
-    state_dependencies: Cell<u16>,
+    state_dependencies: Cell<u32>,
     /// The line its start tag ends on in its document's markup, where its
     /// text starts, for a `<style>` the parser made (0: none): where
     /// DevTools tells its sheet's text is.
@@ -962,13 +968,13 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// The states matching looked at of `element` (`AttributeChanges`'
     /// bits): those whose change may change what its own rules match.
-    pub fn state_dependencies(&self, element: NodeRef<'gc>) -> u16 {
+    pub fn state_dependencies(&self, element: NodeRef<'gc>) -> u32 {
         self.existing_element_data(element)
             .map_or(0, |data| data.state_dependencies.get())
     }
 
     /// `states` added to `element`'s state dependencies (an element's).
-    pub fn add_state_dependencies(&self, element: NodeRef<'gc>, states: u16) {
+    pub fn add_state_dependencies(&self, element: NodeRef<'gc>, states: u32) {
         if self.kind(element) == NodeKind::Element
             && self.state_dependencies(element) & states != states
         {
@@ -1377,6 +1383,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// `document`'s sheets may have changed.
     pub(crate) fn mark_document_sheets_changed(&self, document: NodeRef<'gc>) {
         self.mark_style(document, StyleFlags::STYLE_SHEETS_CHANGED);
+        self.schedule_pending_patterns_flush();
     }
 
     /// `root`'s sheets may have changed (style's too: an adopted sheet's
@@ -1392,6 +1399,7 @@ impl<'gc> Cx<'_, 'gc> {
     #[inline(never)]
     fn shadow_sheets_changed(&self, root: NodeRef<'gc>) {
         self.mark_style(root, StyleFlags::STYLE_SHEETS_CHANGED);
+        self.schedule_pending_patterns_flush();
         let Some(data) = self.shadow_data(root) else {
             return;
         };
@@ -2266,7 +2274,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// `AttributeChanges` bits) changed: noted for the style phase as an attribute's change is
     /// (Blink's `PseudoStateChanged`), if it is connected and not to be
     /// styled whole anyway.
-    pub(crate) fn state_changed(&self, element: NodeRef<'gc>, state: u16) {
+    pub(crate) fn state_changed(&self, element: NodeRef<'gc>, state: u32) {
         self.tree_changed();
         if state & AttributeChanges::VALUE != 0 {
             self.directionality_value_changed(element);

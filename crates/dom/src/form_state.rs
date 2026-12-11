@@ -194,7 +194,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// Whether the style of `element`'s document has a pseudo-class of
     /// `state` (an `AttributeChanges` bit): if not, its changes needn't be
     /// looked for.
-    pub(crate) fn style_uses_state(&self, element: NodeRef<'gc>, state: u16) -> bool {
+    pub(crate) fn style_uses_state(&self, element: NodeRef<'gc>, state: u32) -> bool {
         self.style_names(element)
             .is_some_and(|names| names.everything || names.states & state != 0)
     }

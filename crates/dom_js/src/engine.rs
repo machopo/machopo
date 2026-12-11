@@ -2078,6 +2078,22 @@ impl ScriptEngine for V8Engine {
         });
     }
 
+    fn flush_pending_validity_patterns(&mut self) {
+        if !self.state().dom.read(|cx| cx.has_pending_patterns()) {
+            return;
+        }
+        let bootstrap = self.bootstrap.clone();
+        self.in_context(&bootstrap, |scope| {
+            if let Some(mut scope) = state::scope(scope) {
+                crate::listeners::flush_pending_validity_patterns(&mut scope, true);
+                let dom = &mut scope.state_mut().0.dom;
+                if dom.console_notes_unplaced() {
+                    dom.place_console_notes(None);
+                }
+            }
+        });
+    }
+
     fn has_resize_observations(&mut self, frame: FrameId) -> bool {
         let Some(context) = self.frame_context(frame) else {
             return false;

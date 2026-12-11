@@ -278,6 +278,7 @@ impl<'gc> Cx<'_, 'gc> {
             }
         };
         list.push(self.gc, sheet);
+        self.schedule_pending_patterns_flush();
     }
 
     /// The sheets `document` made whose contents or `disabled` changed

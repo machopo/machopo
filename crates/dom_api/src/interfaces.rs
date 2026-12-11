@@ -2438,7 +2438,11 @@ crate::declare! {
         method getElementsByClassName(classNames: DomString) -> HTMLCollection =
             collection::get_elements_by_class_name;
         method getElementsByName(elementName: DomString) -> NodeList = document::get_elements_by_name;
+        #[calls_script]
+        #[first(query::query_selector_first)]
         method querySelector(selectors: DomString) -> Option<Element> = query::query_selector;
+        #[calls_script]
+        #[first(query::query_selector_all_first)]
         method querySelectorAll(selectors: DomString) -> NodeList = query::query_selector_all;
         #[ce_reactions]
         method append(nodes?: NodesOrStrings) = parent_node::append;
@@ -2519,7 +2523,11 @@ crate::declare! {
         attribute firstElementChild: Option<Element>, get = parent_node::first_element_child;
         attribute lastElementChild: Option<Element>, get = parent_node::last_element_child;
         attribute childElementCount: u32, get = parent_node::child_element_count;
+        #[calls_script]
+        #[first(query::query_selector_first)]
         method querySelector(selectors: DomString) -> Option<Element> = query::query_selector;
+        #[calls_script]
+        #[first(query::query_selector_all_first)]
         method querySelectorAll(selectors: DomString) -> NodeList = query::query_selector_all;
         #[ce_reactions]
         method append(nodes?: NodesOrStrings) = parent_node::append;
@@ -2624,8 +2632,14 @@ crate::declare! {
         method toggleAttribute(qualifiedName: AttributeQualifiedName, force?: Option<bool>) -> bool = element::toggle_attribute;
         method hasAttributeNS(namespace: Option<DomString>, localName: DomString) -> bool =
             element::has_attribute_ns;
+        #[calls_script]
+        #[first(query::matches_first)]
         method matches(selectors: DomString) -> bool = query::matches;
+        #[calls_script]
+        #[first(query::matches_first)]
         method webkitMatchesSelector(selectors: DomString) -> bool = query::matches;
+        #[calls_script]
+        #[first(query::closest_first)]
         method closest(selectors: DomString) -> Option<Element> = query::closest;
         method getElementsByTagName(qualifiedName: DomString) -> HTMLCollection =
             collection::get_elements_by_tag_name;
@@ -2633,7 +2647,11 @@ crate::declare! {
             element::get_elements_by_tag_name_ns;
         method getElementsByClassName(classNames: DomString) -> HTMLCollection =
             collection::get_elements_by_class_name;
+        #[calls_script]
+        #[first(query::query_selector_first)]
         method querySelector(selectors: DomString) -> Option<Element> = query::query_selector;
+        #[calls_script]
+        #[first(query::query_selector_all_first)]
         method querySelectorAll(selectors: DomString) -> NodeList = query::query_selector_all;
         #[ce_reactions]
         method append(nodes?: NodesOrStrings) = parent_node::append;

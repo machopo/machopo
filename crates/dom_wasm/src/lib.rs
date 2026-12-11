@@ -590,7 +590,7 @@ pub fn add_to_linker<T: 'static>(
             listed!(Document, defaultView, $kind, $path);
         };
         (Document, querySelectorAll, $kind:ident, $path:ty, $class:ident) => {
-            listed!(Document, querySelectorAll, $kind, $path);
+            scripted!(Document, querySelectorAll, $kind, $path);
         };
         (Element, remove, $kind:ident, $path:ty, $class:ident) => {
             listed!(Element, remove, $kind, $path);
@@ -608,7 +608,7 @@ pub fn add_to_linker<T: 'static>(
             listed!(Element, children, $kind, $path);
         };
         (Element, querySelectorAll, $kind:ident, $path:ty, $class:ident) => {
-            listed!(Element, querySelectorAll, $kind, $path);
+            scripted!(Element, querySelectorAll, $kind, $path);
         };
         (HTMLElement, focus, $kind:ident, $path:ty, $class:ident) => {
             scripted!(HTMLElement, focus, $kind, $path);

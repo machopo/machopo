@@ -272,6 +272,26 @@ impl<'gc> Cx<'_, 'gc> {
         )
     }
 
+    /// Whether `element` has HTML range limitations (`<input type="range">`,
+    /// which always has default bounds 0..=100, or `<input type="number">`
+    /// carrying at least one valid finite floating-point `min` or `max`
+    /// attribute). Date and time types are excluded until their values are
+    /// parsed.
+    pub(crate) fn has_range_limitations(&self, element: NodeRef<'gc>) -> bool {
+        match self.input_kind(element) {
+            Some(InputKind::Range) => true,
+            Some(InputKind::Number) => {
+                [names::local::MIN, names::local::MAX]
+                    .into_iter()
+                    .any(|local| {
+                        self.attribute_value_by_id(element, local)
+                            .is_some_and(|value| number(&value.borrow().to_str()).is_some())
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// Evaluates `rangeUnderflow`, `rangeOverflow`, and `stepMismatch` (plus
     /// the nearest aligned valid values for `validationMessage`) on a `number`
     /// or `range` `<input>`.

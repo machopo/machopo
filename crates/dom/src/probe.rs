@@ -150,6 +150,10 @@ impl ForcedPseudoClasses {
             PseudoClass::PlaceholderShown => ("placeholder-shown", None),
             PseudoClass::Required => ("required", Some("optional")),
             PseudoClass::Optional => ("optional", Some("required")),
+            PseudoClass::Valid => ("valid", Some("invalid")),
+            PseudoClass::Invalid => ("invalid", Some("valid")),
+            PseudoClass::InRange => ("in-range", Some("out-of-range")),
+            PseudoClass::OutOfRange => ("out-of-range", Some("in-range")),
             PseudoClass::ReadOnly => ("read-only", Some("read-write")),
             PseudoClass::ReadWrite => ("read-write", Some("read-only")),
             PseudoClass::Open => ("open", None),
@@ -159,8 +163,8 @@ impl ForcedPseudoClasses {
 
     /// The states (`AttributeChanges` bits) of its pseudo-classes, whose
     /// rules match otherwise once they are forced or not.
-    fn states(self) -> u16 {
-        const STATES: [(&str, u16); 16] = [
+    fn states(self) -> u32 {
+        const STATES: [(&str, u32); 20] = [
             ("active", AttributeChanges::ACTIVE),
             ("hover", AttributeChanges::HOVER),
             ("focus", AttributeChanges::FOCUS),
@@ -174,6 +178,10 @@ impl ForcedPseudoClasses {
             ("placeholder-shown", AttributeChanges::VALUE),
             ("required", AttributeChanges::REQUIRED),
             ("optional", AttributeChanges::REQUIRED),
+            ("valid", AttributeChanges::VALIDITY),
+            ("invalid", AttributeChanges::VALIDITY),
+            ("in-range", AttributeChanges::RANGE),
+            ("out-of-range", AttributeChanges::RANGE),
             ("read-only", AttributeChanges::DISABLED),
             ("read-write", AttributeChanges::DISABLED),
             ("open", AttributeChanges::OPEN),

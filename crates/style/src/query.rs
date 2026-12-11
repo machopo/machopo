@@ -69,6 +69,10 @@ pub struct SelectorQuery {
     /// `(with_classes, without_classes)` across all non-pseudo-element selectors
     /// in `list` (used by the general walk when `compounds` is `None`).
     list_bloom: (u32, u32),
+    /// Whether any selector in `list` references `:valid` or `:invalid`
+    /// (including nested selector lists), so selector APIs flush pending
+    /// `<input pattern>` checks before matching.
+    uses_validity: bool,
     /// How many evaluations of this query fell back to `selectors::matching`
     /// on bytecode overflow (expected 0; for tests).
     fallback_matches: Cell<u64>,
@@ -159,6 +163,20 @@ impl SelectorQuery {
         let id = lone_id(&list);
         let compounds = Compounds::of(&list, &mut pinned_values);
         let list_bloom = selector_list_subject_bloom(&list);
+        let uses_validity = list.slice().iter().any(|selector| {
+            selector.pseudo_element().is_none()
+                && selector.iter_raw_match_order().any(|component| {
+                    crate::invalidation::nests(component, |c| {
+                        matches!(
+                            c,
+                            selectors::parser::Component::NonTSPseudoClass(
+                                css::selector::PseudoClass::Valid
+                                    | css::selector::PseudoClass::Invalid
+                            )
+                        )
+                    })
+                })
+        });
         let query = Rc::new(Self {
             list,
             serial,
@@ -168,6 +186,7 @@ impl SelectorQuery {
             id,
             compounds,
             list_bloom,
+            uses_validity,
             fallback_matches: Cell::new(0),
         });
         CACHE.with_borrow_mut(|cache| {
@@ -177,6 +196,13 @@ impl SelectorQuery {
             cache.insert(text.to_owned(), query.clone());
         });
         Some(query)
+    }
+
+    /// Whether any non-pseudo-element selector in this query inspects `:valid`
+    /// or `:invalid`.
+    #[inline(always)]
+    pub fn uses_validity(&self) -> bool {
+        self.uses_validity
     }
 
     /// How many evaluations of this query fell back to `selectors::matching`

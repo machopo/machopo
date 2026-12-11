@@ -21,7 +21,7 @@ struct ElementSnapshot {
     style: Option<Arc<ComputedStyle>>,
     pseudo: Option<Box<PseudoStyles>>,
     selector_flags: u16,
-    state_dependencies: u16,
+    state_dependencies: u32,
 }
 
 #[derive(PartialEq, Debug)]

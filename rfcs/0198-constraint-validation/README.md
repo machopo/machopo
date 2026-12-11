@@ -160,10 +160,12 @@ HTML 規定 `pattern` 是 JavaScript 的 regexp、帶 `v` 旗標、要符合整�
 5. **先只開放給 JS，不擴充 `dom_wasm` 的 WIT**（第 1 階段前確認）。目前沒有 wasm 頁面需求，可避免手寫 WIT、升版與 guest 測試的額外維護；狀態與演算法仍在 `dom` / `dom_api`，之後需要時再補接。
 6. **`reportValidity()` 留在第 4 階段**（第 1 階段前確認）。與送出檢查、捲動、移焦點及 console 警告一次做齊，不在第 1 階段暴露只分派 `invalid` 事件的半套版本，避免誤導 feature detection。
 7. **由 wasm 驅動、沒有 JS 的文件的 `pattern` 一律當成符合**（`patternMismatch = false`；第 2 階段前確認，選 A）。不選為 wasm 文件另起或共用 V8 isolate：維持 V8 只存在於 `bindings`、`dom_js` 與 `gc_bench` 的邊界，避免沒有 JS 的頁面付出 V8 成本，且 `dom_wasm` 的 WIT 本來就尚未暴露 constraint validation API；此限制記於 `docs/limitations.md`。
+8. **`AttributeChanges::states` 與 `state_dependencies`（及 `style` 對應 mask）從 `u16` 加寬成 `u32`**，本階段配置獨立的 `VALIDITY = 1 << 16`（`:valid`／`:invalid`）與 `RANGE = 1 << 17`（`:in-range`／`:out-of-range`），第 4 階段的 `:user-valid`／`:user-invalid` 直接接續（第 3 階段前確認，選 1A）。不選共用單一 `VALIDITY` bit 或維持 `u16` 與既有 bit 合用：獨立 bit 可避免 `:valid`／`:invalid`、`:in-range`／`:out-of-range` 與 `:placeholder-shown`／`:disabled` 彼此誤觸失效，且保留既有 `dom`／`style` 單向依賴與 O(1) 位元運算，在 64-bit 對齊下吸收於既有 padding。
+9. **Selector 比對與 style 重算前的 `<input pattern>` 預先求值採混合式（2B）**（第 3 階段前確認）：`dom` 以 `FormState::pending_patterns`（配合 `PATTERNS_SEEN`）與 `Microtasks::PATTERNS` 登記同時帶有 `pattern` 且值非空的過期 `<input>`；`dom_js` 的 `report_these` 只對已連線且其文件樣式表使用 `VALIDITY`（或 `:has()` 的 `everything`）或尚未同步／剛變動的控制項批次求值（`renderer` 於 `update_style` 前同樣沖刷，涵蓋 parser 建好之節點；`dom_wasm` 略過）；5 個 selector API（`querySelector`、`querySelectorAll`、`matches`、`webkitMatchesSelector`、`closest`）使用 `#[calls_script]` 搭配既有 `#[first(path)]`，只要沒有待求值 `pattern` 或 `SelectorQuery` 不含 `:valid`／`:invalid` 就直接走單次操作快路徑。不選一律於 `report_these` 提前沖刷（避免沒有相關 CSS 的頁面提早編譯與噴出 console 錯誤），也不選將所有觸發 layout 的 CSSOM View getter 全部改為 `#[calls_script]`（避免改動面過大與遺漏新入口）。
 
 ## 待決定
 
-1. **`AttributeChanges` 加寬或合用**：排到第 3 階段時量過再定。
+（無；各階段設計決定均已確認。）
 
 ## 之後的可能
 

@@ -159,6 +159,16 @@ pub(crate) trait WitArg: ArgType {
         let _ = wit;
         None
     }
+
+    /// Reads the argument into an owned value that borrows nothing from the
+    /// guest's linear memory, for `#[calls_script]` members that take strings.
+    fn read_owned<T: 'static>(
+        wit: &Self::Wit,
+        store: &StoreContextMut<'_, T>,
+    ) -> wasmtime::Result<Option<Self::Read<'static>>> {
+        let _ = store;
+        Ok(Self::owned(wit))
+    }
 }
 
 /// What a read argument gives the front end: `None` if it is of another
@@ -376,6 +386,13 @@ impl WitArg for DomString {
     ) -> wasmtime::Result<Cow<'s, str>> {
         read_string(wit, store)
     }
+
+    fn read_owned<T: 'static>(
+        wit: &WasmStr,
+        store: &StoreContextMut<'_, T>,
+    ) -> wasmtime::Result<Option<Cow<'static, str>>> {
+        Ok(Some(Cow::Owned(read_string(wit, store)?.into_owned())))
+    }
 }
 
 /// `createElement`'s local name: a string.
@@ -388,6 +405,13 @@ impl WitArg for dom_api::typed::ElementLocalName {
         store: &'s StoreContextMut<'_, T>,
     ) -> wasmtime::Result<Cow<'s, str>> {
         read_string(wit, store)
+    }
+
+    fn read_owned<T: 'static>(
+        wit: &WasmStr,
+        store: &StoreContextMut<'_, T>,
+    ) -> wasmtime::Result<Option<Cow<'static, str>>> {
+        Ok(Some(Cow::Owned(read_string(wit, store)?.into_owned())))
     }
 }
 
@@ -425,6 +449,13 @@ impl WitArg for dom_api::typed::AttributeQualifiedName {
         store: &'s StoreContextMut<'_, T>,
     ) -> wasmtime::Result<Cow<'s, str>> {
         read_string(wit, store)
+    }
+
+    fn read_owned<T: 'static>(
+        wit: &WasmStr,
+        store: &StoreContextMut<'_, T>,
+    ) -> wasmtime::Result<Option<Cow<'static, str>>> {
+        Ok(Some(Cow::Owned(read_string(wit, store)?.into_owned())))
     }
 }
 
@@ -627,7 +658,10 @@ pub(crate) trait WitArgs {
     ) -> wasmtime::Result<Self::Read<'s>>;
     /// The arguments read with nothing of the guest's memory borrowed, if
     /// each can be (`WitArg::owned`).
-    fn owned(rest: &Self::Rest) -> Option<Self::Read<'static>>;
+    fn read_owned<T: 'static>(
+        rest: &Self::Rest,
+        store: &StoreContextMut<'_, T>,
+    ) -> wasmtime::Result<Option<Self::Read<'static>>>;
 }
 
 /// The read arguments, by index: each a constant where the call asks, so
@@ -666,8 +700,16 @@ macro_rules! wit_args {
             }
 
             #[allow(unused_variables, clippy::unused_unit)]
-            fn owned(rest: &Self::Rest) -> Option<Self::Read<'static>> {
-                Some(($($t::owned(&rest.$i)?,)*))
+            fn read_owned<T: 'static>(
+                rest: &Self::Rest,
+                store: &StoreContextMut<'_, T>,
+            ) -> wasmtime::Result<Option<Self::Read<'static>>> {
+                Ok(Some(($({
+                    let Some(value) = $t::read_owned(&rest.$i, store)? else {
+                        return Ok(None);
+                    };
+                    value
+                },)*)))
             }
         }
 
@@ -761,8 +803,8 @@ impl WitArgs for (dom_api::interfaces::FocusOptions,) {
         Ok(())
     }
 
-    fn owned((): &()) -> Option<()> {
-        Some(())
+    fn read_owned<T: 'static>((): &(), _: &StoreContextMut<'_, T>) -> wasmtime::Result<Option<()>> {
+        Ok(Some(()))
     }
 }
 
@@ -951,8 +993,8 @@ where
         name,
         move |mut cx: StoreContextMut<'_, T>, params: <M::Args as WitArgs>::Wit| {
             let (this, rest) = <M::Args as WitArgs>::split(params);
-            let args = <M::Args as WitArgs>::owned(&rest)
-                .expect("a member that calls script takes no string");
+            let args = <M::Args as WitArgs>::read_owned(&rest, &cx)?
+                .expect("a member that calls script takes owned arguments");
             // The guest's listener export, called on this store while the
             // member runs: a sync call, on the stack of the guest's call.
             let (key, handler) = {

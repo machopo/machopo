@@ -370,3 +370,115 @@ fn pattern_hook_routes_through_script_host_and_reuses_compiled() {
         "Pattern attribute value INVALID is not a valid regular expression: bad syntax"
     );
 }
+
+#[test]
+fn selector_queries_flush_pending_patterns_only_for_validity_selectors() {
+    let mut dom = TestDom::new();
+    *dom.1.pattern_matcher.borrow_mut() = Some(Rc::new(|pending: &PendingPattern| {
+        if pending.subjects.iter().all(|s| *s == pending.pattern) {
+            PatternOutcome::Matched
+        } else {
+            PatternOutcome::Mismatched
+        }
+    }));
+
+    let (doc, form, input) = dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let form = cx.create_element(doc, QualName::html("form"));
+        let input = cx.create_element(doc, QualName::html("input"));
+        cx.set_attribute(input, "pattern", "ok");
+        cx.set_input_value(input, "nope").unwrap();
+        cx.append_child(form, input).unwrap();
+        cx.append_child(doc, form).unwrap();
+        (
+            Rc::new(cx.root(doc)),
+            Rc::new(cx.root(form)),
+            Rc::new(cx.root(input)),
+        )
+    });
+
+    // Non-validity selectors keep the single-operation fast path and do not invoke the pattern hook.
+    for selector in ["input", "[pattern]", ":in-range"] {
+        let ops_before = dom.1.operations.get();
+        let _ = call_on(
+            &mut dom,
+            This::Node(input.clone()),
+            "Element",
+            "matches",
+            MemberKind::Method,
+            &[Arg::Str(selector)],
+        );
+        assert_eq!(
+            dom.1.operations.get(),
+            ops_before + 1,
+            "selector={selector}"
+        );
+    }
+    let ops_before = dom.1.operations.get();
+    let _ = call_on(
+        &mut dom,
+        This::Node(doc.clone()),
+        "Document",
+        "querySelector",
+        MemberKind::Method,
+        &[Arg::Str("input")],
+    );
+    assert_eq!(dom.1.operations.get(), ops_before + 1);
+    assert!(dom.1.pattern_log.borrow().is_empty());
+
+    // Validity selectors flush queued patterns before matching.
+    let (matched, _) = call_on(
+        &mut dom,
+        This::Node(input.clone()),
+        "Element",
+        "matches",
+        MemberKind::Method,
+        &[Arg::Str(":not(:valid)")],
+    );
+    assert!(matches!(matched, Ok(Ret::Bool(true))));
+    assert_eq!(dom.1.pattern_log.borrow().len(), 1);
+
+    // `closest`, `querySelector`, and `querySelectorAll` each flush after a value change.
+    dom.mutate(|cx| cx.set_input_value(input.get(cx.gc), "ok").unwrap());
+    let (closest_valid, _) = call_on(
+        &mut dom,
+        This::Node(input.clone()),
+        "Element",
+        "closest",
+        MemberKind::Method,
+        &[Arg::Str("form:valid")],
+    );
+    assert!(matches!(closest_valid, Ok(Ret::Node(_))));
+    assert_eq!(dom.1.pattern_log.borrow().len(), 2);
+
+    dom.mutate(|cx| cx.set_input_value(input.get(cx.gc), "bad").unwrap());
+    let (queried, _) = call_on(
+        &mut dom,
+        This::Node(doc.clone()),
+        "Document",
+        "querySelector",
+        MemberKind::Method,
+        &[Arg::Str("input:invalid")],
+    );
+    assert!(matches!(queried, Ok(Ret::Node(_))));
+    assert_eq!(dom.1.pattern_log.borrow().len(), 3);
+
+    dom.mutate(|cx| cx.set_input_value(input.get(cx.gc), "ok").unwrap());
+    let (all, _) = call_on(
+        &mut dom,
+        This::Node(form),
+        "Element",
+        "querySelectorAll",
+        MemberKind::Method,
+        &[Arg::Str("input:valid")],
+    );
+    let list = match all {
+        Ok(Ret::Object(obj)) => obj,
+        other => panic!("expected NodeList, got {other:?}"),
+    };
+    dom.read(|cx| match list.get(cx.gc) {
+        ObjectRef::NodeList(list) => assert_eq!(cx.node_list_length(list), 1),
+        _ => panic!("expected NodeList"),
+    });
+    assert_eq!(dom.1.pattern_log.borrow().len(), 4);
+}

@@ -170,6 +170,10 @@ pub enum PseudoClass {
     ReadWrite,
     Required,
     Optional,
+    Valid,
+    Invalid,
+    InRange,
+    OutOfRange,
     Defined,
     Target,
     /// `:open`: an open `<details>` or `<dialog>`, a select whose dropdown
@@ -194,7 +198,7 @@ pub enum PseudoClass {
 }
 
 impl PseudoClass {
-    const ALL: [(Self, &'static str); 22] = [
+    const ALL: [(Self, &'static str); 26] = [
         (Self::Link, "link"),
         (Self::AnyLink, "any-link"),
         (Self::Visited, "visited"),
@@ -213,6 +217,10 @@ impl PseudoClass {
         (Self::ReadWrite, "read-write"),
         (Self::Required, "required"),
         (Self::Optional, "optional"),
+        (Self::Valid, "valid"),
+        (Self::Invalid, "invalid"),
+        (Self::InRange, "in-range"),
+        (Self::OutOfRange, "out-of-range"),
         (Self::Defined, "defined"),
         (Self::Target, "target"),
         (Self::Open, "open"),

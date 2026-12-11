@@ -736,7 +736,7 @@ fn what_is_ignored() {
            @media print { div { width: 99px } }
            @unknown { div { width: 99px } }
            div::before { width: 98px }
-           div, p:in-range { width: 97px }
+           div, p:autofill { width: 97px }
            div { margin: 1px 2px 3px 4px 5px; min-width: auto 10px }
          </style>
          <style type=text/foo>div { width: 96px }</style>

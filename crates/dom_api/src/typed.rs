@@ -3850,6 +3850,12 @@ impl<'gc> Unroot<'gc, NodeRef<'gc>> for NodeRoot {
     }
 }
 
+impl<'gc> Unroot<'gc, Gc<'gc, dom::NodeList>> for Persistent<dom::NodeList> {
+    fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Gc<'gc, dom::NodeList> {
+        self.get(cx.gc)
+    }
+}
+
 /// An object that isn't a node, as its root.
 impl<'gc> Unroot<'gc, Option<Gc<'gc, dom::Storage>>> for Option<Persistent<dom::Storage>> {
     fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Option<Gc<'gc, dom::Storage>> {

@@ -1153,6 +1153,7 @@ impl RenderThread {
         // `request_next_frame_if_dom_changed()` runs (Blink's
         // `OffscreenCanvas::PushFrameIfNeeded` via `DidProcessTask`).
         if let Some(engine) = &mut self.engine {
+            engine.flush_pending_validity_patterns();
             engine.flush_dirty_placeholders();
             let _ = engine.dom_mut().mutate(|cx| cx.apply_placeholder_frames());
         }
@@ -3711,6 +3712,7 @@ impl ActiveRoot<'_> {
             // Commit any main-thread placeholder `OffscreenCanvas` updated
             // during `rAF` callbacks so it paints in this frame.
             if let Some(engine) = self.engine.as_mut() {
+                engine.flush_pending_validity_patterns();
                 engine.flush_dirty_placeholders();
                 placeholder_updated |= engine.dom_mut().mutate(|cx| cx.apply_placeholder_frames());
             }

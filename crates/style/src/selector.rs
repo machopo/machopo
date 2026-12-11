@@ -267,6 +267,10 @@ impl Element for StyleElement<'_, '_> {
             PseudoClass::Enabled => self.cx.matches_enabled(self.node),
             PseudoClass::Required => self.cx.matches_required(self.node) == Some(true),
             PseudoClass::Optional => self.cx.matches_required(self.node) == Some(false),
+            PseudoClass::Valid => self.cx.matches_valid(self.node) == Some(true),
+            PseudoClass::Invalid => self.cx.matches_valid(self.node) == Some(false),
+            PseudoClass::InRange => self.cx.matches_in_range(self.node) == Some(true),
+            PseudoClass::OutOfRange => self.cx.matches_in_range(self.node) == Some(false),
             PseudoClass::ReadWrite => self.cx.matches_read_write(self.node),
             PseudoClass::ReadOnly => !self.cx.matches_read_write(self.node),
             PseudoClass::PlaceholderShown => self.cx.matches_placeholder_shown(self.node),
@@ -727,6 +731,10 @@ impl MatchElement for DomMatchElement<'_, '_> {
             SimplePseudoClass::ReadWrite => self.cx.matches_read_write(self.node),
             SimplePseudoClass::Required => self.cx.matches_required(self.node) == Some(true),
             SimplePseudoClass::Optional => self.cx.matches_required(self.node) == Some(false),
+            SimplePseudoClass::Valid => self.cx.matches_valid(self.node) == Some(true),
+            SimplePseudoClass::Invalid => self.cx.matches_valid(self.node) == Some(false),
+            SimplePseudoClass::InRange => self.cx.matches_in_range(self.node) == Some(true),
+            SimplePseudoClass::OutOfRange => self.cx.matches_in_range(self.node) == Some(false),
             SimplePseudoClass::Defined => self.cx.is_defined_element(self.node),
             SimplePseudoClass::Target => self.cx.is_target(self.node),
             SimplePseudoClass::Open
@@ -770,12 +778,12 @@ impl MatchElement for DomMatchElement<'_, '_> {
 }
 
 /// Side-effect sink for single-threaded style recalc: accumulates the subject
-/// element's `state_dependencies` in a local `u16` and writes them once after
+/// element's `state_dependencies` in a local `u32` and writes them once after
 /// all sources finish matching, avoiding per-rule `ElementData` lookups.
 pub(crate) struct DomSink<'a, 'gc> {
     pub(crate) cx: &'a Cx<'a, 'gc>,
     pub(crate) subject: NodeRef<'gc>,
-    pub(crate) subject_states: u16,
+    pub(crate) subject_states: u32,
 }
 
 impl<'a, 'gc> DomSink<'a, 'gc> {
@@ -823,7 +831,7 @@ impl<'a, 'gc> MatchSink<DomMatchElement<'a, 'gc>> for DomSink<'a, 'gc> {
     }
 
     #[inline(always)]
-    fn record_state_dep(&mut self, element: DomMatchElement<'a, 'gc>, state_bits: u16) {
+    fn record_state_dep(&mut self, element: DomMatchElement<'a, 'gc>, state_bits: u32) {
         if elise::Gc::ptr_eq(element.node, self.subject) {
             self.subject_states |= state_bits;
         } else {

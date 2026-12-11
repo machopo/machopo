@@ -11,12 +11,12 @@
 use elise::{Gc, GcObject, JsEdge, LocalExternal, Member};
 use url::Url;
 
-use crate::form::DATALISTS_SEEN;
+use crate::form::{DATALISTS_SEEN, FIELDSET, FIELDSETS_SEEN, FORM, LISTED, PATTERNS_SEEN};
 use crate::form_state::takes_readonly;
 use crate::numbers::{number_to_string, parse_non_negative};
 use crate::{
-    ConsoleLevel, ConsoleNote, ConsoleSource, Cx, DomString, InputKind, Node, NodeRef,
-    QualifiedName, names, sites,
+    AttributeChanges, ConsoleLevel, ConsoleNote, ConsoleSource, Cx, DomString, InputKind,
+    Microtasks, Node, NodeId, NodeIdHashSet, NodeRef, QualifiedName, StyleFlags, names, sites,
 };
 
 /// `FormAssociation::validity_flags`: cached `VALIDITY_VALID` is absent or stale.
@@ -206,17 +206,75 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// Marks `element`'s cached aggregate validity stale; no-op when the
-    /// element has no `FormAssociation` yet or is already marked dirty.
+    /// Marks `element`'s cached aggregate validity stale and notifies the
+    /// style layer (for `element`, its form owner, and ancestor `<fieldset>`s).
+    /// Style notification still fires when `element` has no `FormAssociation`
+    /// yet or is already dirty so candidacy transitions (such as clearing
+    /// `disabled` or `readonly`) and `:in-range` / `:out-of-range` updates are
+    /// never dropped.
     pub(crate) fn mark_validity_dirty(&self, element: NodeRef<'gc>) {
-        let Some(association) = self.association(element) else {
-            return;
-        };
-        let flags = association.validity_flags.get();
-        if flags & VALIDITY_DIRTY != 0 {
+        if let Some(association) = self.association(element) {
+            let flags = association.validity_flags.get();
+            if flags & VALIDITY_DIRTY == 0 {
+                association.validity_flags.set(flags | VALIDITY_DIRTY);
+            }
+        }
+        self.notify_validity_changed(element);
+    }
+
+    /// Notifies the style layer that `target`'s `:valid` / `:invalid` matching
+    /// state may have changed (used for `<form>` owner changes and insertions).
+    pub(crate) fn notify_validity_target(&self, target: NodeRef<'gc>) {
+        if self.is_connected(target) {
+            self.state_changed(target, AttributeChanges::VALIDITY);
+        }
+    }
+
+    /// Notifies connected ancestor `<fieldset>` elements starting at `start`
+    /// when a listed descendant is inserted, removed, or invalidated.
+    pub(crate) fn notify_ancestor_fieldsets_validity(&self, start: NodeRef<'gc>) {
+        if !self.has_seen(FIELDSETS_SEEN)
+            || !self.is_connected(start)
+            || !self.style_uses_state(start, AttributeChanges::VALIDITY)
+        {
             return;
         }
-        association.validity_flags.set(flags | VALIDITY_DIRTY);
+        let mut at = Some(start);
+        while let Some(node) = at {
+            if self.form_kind(node) & FIELDSET != 0 {
+                self.state_changed(node, AttributeChanges::VALIDITY);
+            }
+            at = self.parent(node);
+        }
+    }
+
+    fn notify_validity_changed(&self, element: NodeRef<'gc>) {
+        if !self.is_connected(element) {
+            return;
+        }
+        self.state_changed(element, AttributeChanges::VALIDITY);
+        if self.input_kind(element).is_some() {
+            self.state_changed(element, AttributeChanges::RANGE);
+        }
+        if let Some(form) = self.form_owner(element) {
+            self.state_changed(form, AttributeChanges::VALIDITY);
+        }
+        if let Some(parent) = self.parent(element) {
+            self.notify_ancestor_fieldsets_validity(parent);
+        }
+    }
+
+    fn notify_pattern_validity_changed(&self, element: NodeRef<'gc>) {
+        if !self.is_connected(element) {
+            return;
+        }
+        self.state_changed(element, AttributeChanges::VALIDITY);
+        if let Some(form) = self.form_owner(element) {
+            self.state_changed(form, AttributeChanges::VALIDITY);
+        }
+        if let Some(parent) = self.parent(element) {
+            self.notify_ancestor_fieldsets_validity(parent);
+        }
     }
 
     /// Marks `element`'s cached `patternMismatch` result and aggregate validity
@@ -224,20 +282,124 @@ impl<'gc> Cx<'_, 'gc> {
     /// `clear_compiled` is `true` (the `pattern` attribute changed or was
     /// removed).
     pub(crate) fn mark_pattern_dirty(&self, element: NodeRef<'gc>, clear_compiled: bool) {
-        let Some(association) = self.association(element) else {
-            return;
-        };
-        let clear_mask = if clear_compiled {
-            association.compiled_pattern.set(self.gc, None);
-            PATTERN_RESULT_CACHED | PATTERN_MISMATCH | PATTERN_COMPILED_MASK
-        } else {
-            PATTERN_RESULT_CACHED | PATTERN_MISMATCH
-        };
-        let flags = association.validity_flags.get();
-        let next = (flags & !clear_mask) | VALIDITY_DIRTY;
-        if next != flags {
-            association.validity_flags.set(next);
+        if let Some(association) = self.association(element) {
+            let clear_mask = if clear_compiled {
+                association.compiled_pattern.set(self.gc, None);
+                PATTERN_RESULT_CACHED | PATTERN_MISMATCH | PATTERN_COMPILED_MASK
+            } else {
+                PATTERN_RESULT_CACHED | PATTERN_MISMATCH
+            };
+            let flags = association.validity_flags.get();
+            let next = (flags & !clear_mask) | VALIDITY_DIRTY;
+            if next != flags {
+                association.validity_flags.set(next);
+            }
         }
+        self.notify_validity_changed(element);
+        self.note_pending_pattern(element);
+    }
+
+    /// Whether any `<input pattern>` currently queued on this `Dom` may still
+    /// need regexp evaluation before selector matching or style recalculation.
+    #[inline(always)]
+    pub fn has_pending_patterns(&self) -> bool {
+        self.changes.forms.has_pending_patterns.get()
+    }
+
+    /// Schedules a post-operation pattern flush when stylesheets change while
+    /// unevaluated `<input pattern>` elements are waiting.
+    #[inline]
+    pub(crate) fn schedule_pending_patterns_flush(&self) {
+        if self.has_pending_patterns() {
+            self.changes
+                .microtasks
+                .set(self.changes.microtasks.get() | Microtasks::PATTERNS);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_pending_pattern(&self, element: NodeRef<'gc>) {
+        if !self.has_seen(PATTERNS_SEEN) {
+            return;
+        }
+        self.note_pending_pattern_slow(element);
+    }
+
+    #[inline(never)]
+    pub(crate) fn note_pending_pattern_slow(&self, element: NodeRef<'gc>) {
+        if self.pattern_check_inputs(element).is_none() {
+            return;
+        }
+        let forms = &self.changes.forms;
+        let mut pending = forms.pending_patterns.take();
+        pending.insert(self.node_id(element));
+        forms.pending_patterns.set(pending);
+        forms.has_pending_patterns.set(true);
+        if self.should_eagerly_flush_pattern(element) {
+            self.changes
+                .microtasks
+                .set(self.changes.microtasks.get() | Microtasks::PATTERNS);
+        }
+    }
+
+    /// Whether `element`'s document may read `:valid` / `:invalid` during a
+    /// synchronous style or layout update without passing through a selector
+    /// API fast path.
+    fn should_eagerly_flush_pattern(&self, element: NodeRef<'gc>) -> bool {
+        if !self.is_connected(element) {
+            return false;
+        }
+        let doc = self.document_of(element);
+        if self
+            .style_flags(doc)
+            .contains(StyleFlags::STYLE_SHEETS_CHANGED)
+            || self.has_changed_style_sheets(doc)
+        {
+            return true;
+        }
+        if let Some(root) = self.containing_shadow_root(element)
+            && self
+                .style_flags(root)
+                .contains(StyleFlags::STYLE_SHEETS_CHANGED)
+        {
+            return true;
+        }
+        match self.style_names(element) {
+            Some(names) => names.everything || names.states & AttributeChanges::VALIDITY != 0,
+            None => true,
+        }
+    }
+
+    /// Drains queued `<input pattern>` controls that still need evaluation, in
+    /// ascending `NodeId` order. When `only_styled` is `true`, disconnected
+    /// controls and controls in styled documents without validity selectors are
+    /// retained lazily until queried by selector APIs, connected, or styled.
+    pub fn take_pending_pattern_controls(&self, only_styled: bool) -> Vec<NodeRef<'gc>> {
+        let forms = &self.changes.forms;
+        if !forms.has_pending_patterns.get() {
+            return Vec::new();
+        }
+        let queued = forms.pending_patterns.take();
+        let mut ids: Vec<NodeId> = queued.into_iter().collect();
+        ids.sort_unstable();
+        let mut ready = Vec::new();
+        let mut retained = NodeIdHashSet::default();
+        for id in ids {
+            let Some(element) = self.node_by_id(id) else {
+                continue;
+            };
+            if self.pattern_check_inputs(element).is_none() {
+                continue;
+            }
+            if only_styled && !self.should_eagerly_flush_pattern(element) {
+                retained.insert(id);
+                continue;
+            }
+            ready.push(element);
+        }
+        forms.has_pending_patterns.set(!retained.is_empty());
+        forms.pending_patterns.set(retained);
+        ready
     }
 
     /// Returns the `pattern` and subject string(s) that the script engine must
@@ -354,11 +516,16 @@ impl<'gc> Cx<'_, 'gc> {
         let association = self.association_or_new(element);
         association.compiled_pattern.set(self.gc, None);
         let flags = association.validity_flags.get();
+        let was_mismatched = flags & (PATTERN_RESULT_CACHED | PATTERN_MISMATCH)
+            == (PATTERN_RESULT_CACHED | PATTERN_MISMATCH);
         let next = (flags & !(PATTERN_COMPILED_OK | PATTERN_MISMATCH))
             | PATTERN_COMPILED_INVALID
             | PATTERN_RESULT_CACHED
             | VALIDITY_DIRTY;
         association.validity_flags.set(next);
+        if was_mismatched {
+            self.notify_pattern_validity_changed(element);
+        }
         let document = self.owner_document(element);
         let url = document
             .and_then(|doc| self.document_url(doc))
@@ -381,11 +548,16 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn set_pattern_result(&self, element: NodeRef<'gc>, mismatched: bool) {
         let association = self.association_or_new(element);
         let flags = association.validity_flags.get();
+        let was_mismatched = flags & (PATTERN_RESULT_CACHED | PATTERN_MISMATCH)
+            == (PATTERN_RESULT_CACHED | PATTERN_MISMATCH);
         let next = (flags & !PATTERN_MISMATCH)
             | PATTERN_RESULT_CACHED
             | VALIDITY_DIRTY
             | if mismatched { PATTERN_MISMATCH } else { 0 };
         association.validity_flags.set(next);
+        if mismatched != was_mismatched {
+            self.notify_pattern_validity_changed(element);
+        }
     }
 
     fn cached_pattern_mismatch(&self, element: NodeRef<'gc>) -> bool {
@@ -427,6 +599,7 @@ impl<'gc> Cx<'_, 'gc> {
                 association
                     .validity_flags
                     .set((flags & !LAST_CHANGE_WAS_USER_EDIT) | VALIDITY_DIRTY);
+                self.notify_pattern_validity_changed(element);
             }
             return;
         }
@@ -435,9 +608,12 @@ impl<'gc> Cx<'_, 'gc> {
         association
             .validity_flags
             .set(flags | LAST_CHANGE_WAS_USER_EDIT | VALIDITY_DIRTY);
+        if flags & LAST_CHANGE_WAS_USER_EDIT == 0 {
+            self.notify_pattern_validity_changed(element);
+        }
     }
 
-    fn last_change_was_user_edit(&self, element: NodeRef<'gc>) -> bool {
+    pub(crate) fn last_change_was_user_edit(&self, element: NodeRef<'gc>) -> bool {
         self.association(element)
             .is_some_and(|a| a.validity_flags.get() & LAST_CHANGE_WAS_USER_EDIT != 0)
     }
@@ -468,6 +644,59 @@ impl<'gc> Cx<'_, 'gc> {
     /// (neither actually disabled nor carrying `readonly`).
     fn is_value_input_mutable(&self, element: NodeRef<'gc>) -> bool {
         !self.is_disabled_form_control(element) && !self.has_readonly(element)
+    }
+
+    /// Whether `element` matches `:valid` (`Some(true)`), `:invalid`
+    /// (`Some(false)`), or neither (`None`) per HTML §4.15.3.
+    pub fn matches_valid(&self, element: NodeRef<'gc>) -> Option<bool> {
+        let kind = self.form_kind(element);
+        if kind & FORM != 0 {
+            return Some(self.form_is_valid(element));
+        }
+        if kind & FIELDSET != 0 {
+            return Some(self.fieldset_is_valid(element));
+        }
+        if kind & LISTED != 0 && self.will_validate(element) {
+            return Some(self.validity_valid(element));
+        }
+        None
+    }
+
+    fn form_is_valid(&self, form: NodeRef<'gc>) -> bool {
+        let elements = self.form_listed_elements(form);
+        for index in 0..elements.len() {
+            if let Some(control) = elements.get(self.gc, index)
+                && self.will_validate(control)
+                && !self.validity_valid(control)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn fieldset_is_valid(&self, fieldset: NodeRef<'gc>) -> bool {
+        let mut at = self.following_within(fieldset, fieldset);
+        while let Some(node) = at {
+            if self.form_kind(node) & LISTED != 0
+                && self.will_validate(node)
+                && !self.validity_valid(node)
+            {
+                return false;
+            }
+            at = self.following_within(node, fieldset);
+        }
+        true
+    }
+
+    /// Whether `element` matches `:in-range` (`Some(true)`), `:out-of-range`
+    /// (`Some(false)`), or neither (`None`) per HTML §4.15.3.
+    pub fn matches_in_range(&self, element: NodeRef<'gc>) -> Option<bool> {
+        if !self.will_validate(element) || !self.has_range_limitations(element) {
+            return None;
+        }
+        let numeric = self.numeric_validity(element);
+        Some(numeric.underflow.is_none() && numeric.overflow.is_none())
     }
 
     /// HTML's "candidate for constraint validation" (`willValidate`).

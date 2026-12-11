@@ -245,7 +245,7 @@ impl<'gc> Cx<'_, 'gc> {
         old: Option<NodeRef<'gc>>,
         new: Option<NodeRef<'gc>>,
         bit: u32,
-        state: u16,
+        state: u32,
     ) {
         let old = self.element_chain(old);
         let new = self.element_chain(new);

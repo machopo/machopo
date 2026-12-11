@@ -615,3 +615,202 @@ fn a_list_boxs_multi_select_focus() {
     page.recalc();
     assert!(!outlined(&mut page, "a"));
 }
+
+#[test]
+fn validity_and_range_pseudo_classes_and_invalidation() {
+    let mut page = Page::new(
+        "<!doctype html><style>\
+         input, button, output, form, fieldset, span { appearance: none }\
+         :valid { width: 10px }\
+         :invalid { width: 20px }\
+         :in-range { height: 30px }\
+         :out-of-range { height: 40px }\
+         input:invalid + span { width: 5px }\
+         form:invalid .banner { height: 7px }\
+         </style>\
+         <form id=f1 novalidate>\
+           <div id=b1 class=banner></div>\
+           <fieldset id=outer>\
+             <fieldset id=inner>\
+               <legend><input id=leg></legend>\
+               <input id=req required><span id=sib></span>\
+             </fieldset>\
+           </fieldset>\
+           <input id=dis required disabled>\
+           <input id=ro required readonly>\
+           <input id=pat pattern='[0-9]+' value='abc'>\
+           <input id=num type=number min=5 max=10 value=3>\
+           <input id=rng type=range>\
+           <input id=hid type=hidden required>\
+           <button id=btn type=button></button>\
+           <output id=out></output>\
+         </form>\
+         <form id=f2><div id=b2 class=banner></div></form>\
+         <fieldset id=solo><div id=slot></div></fieldset>\
+         <input id=ext form=f1>",
+    );
+    let height = |page: &mut Page, id: &str| page.style(id).box_data.height;
+    let margin_left = |page: &mut Page, id: &str| page.style(id).box_data.width;
+    let margin_top = |page: &mut Page, id: &str| page.style(id).box_data.height;
+
+    assert_eq!(width(&mut page, "req"), px(20.0));
+    assert_eq!(width(&mut page, "f1"), px(20.0));
+    assert_eq!(width(&mut page, "outer"), px(20.0));
+    assert_eq!(width(&mut page, "inner"), px(20.0));
+    assert_eq!(width(&mut page, "f2"), px(10.0));
+    assert_eq!(margin_left(&mut page, "sib"), px(5.0));
+    assert_eq!(margin_top(&mut page, "b1"), px(7.0));
+    assert_eq!(margin_top(&mut page, "b2"), Size::Auto);
+    assert_eq!(width(&mut page, "dis"), Size::Auto);
+    assert_eq!(width(&mut page, "ro"), Size::Auto);
+    assert_eq!(width(&mut page, "hid"), Size::Auto);
+    assert_eq!(width(&mut page, "btn"), Size::Auto);
+    assert_eq!(width(&mut page, "out"), Size::Auto);
+    assert_eq!(width(&mut page, "num"), px(20.0));
+    assert_eq!(height(&mut page, "num"), px(40.0));
+    assert_eq!(height(&mut page, "rng"), px(30.0));
+
+    // Satisfy `req` and move `num` inside range.
+    page.with("req", |cx, el| cx.set_input_value(el, "ok").unwrap());
+    page.with("num", |cx, el| cx.set_input_value(el, "7").unwrap());
+    page.recalc();
+    assert_eq!(width(&mut page, "req"), px(10.0));
+    assert_eq!(width(&mut page, "num"), px(10.0));
+    assert_eq!(height(&mut page, "num"), px(30.0));
+    assert_eq!(width(&mut page, "inner"), px(10.0));
+    assert_eq!(width(&mut page, "outer"), px(10.0));
+    assert_eq!(width(&mut page, "f1"), px(10.0));
+    assert_eq!(margin_left(&mut page, "sib"), Size::Auto);
+    assert_eq!(margin_top(&mut page, "b1"), Size::Auto);
+
+    // Removing `disabled` from an initially barred input (never evaluated before) invalidates `dis` and `f1`.
+    page.with("dis", |cx, el| cx.remove_attribute(el, "disabled"));
+    page.recalc();
+    assert_eq!(width(&mut page, "dis"), px(20.0));
+    assert_eq!(width(&mut page, "f1"), px(20.0));
+    page.with("dis", |cx, el| cx.set_attribute(el, "disabled", ""));
+    page.recalc();
+    assert_eq!(width(&mut page, "dis"), Size::Auto);
+    assert_eq!(width(&mut page, "f1"), px(10.0));
+
+    // Reassigning an invalid `form`-associated control updates both old and new form owners.
+    page.with("ext", |cx, el| cx.set_custom_validity(el, "bad"));
+    page.recalc();
+    assert_eq!(width(&mut page, "f1"), px(20.0));
+    assert_eq!(width(&mut page, "f2"), px(10.0));
+    page.with("ext", |cx, el| cx.set_attribute(el, "form", "f2"));
+    page.recalc();
+    assert_eq!(width(&mut page, "f1"), px(10.0));
+    assert_eq!(width(&mut page, "f2"), px(20.0));
+    assert_eq!(margin_top(&mut page, "b2"), px(7.0));
+    page.with("ext", |cx, el| cx.set_custom_validity(el, ""));
+    page.recalc();
+    assert_eq!(width(&mut page, "f2"), px(10.0));
+
+    // Toggling `<fieldset disabled>` bars `req`, while keeping `<legend>`'s input validated.
+    page.with("req", |cx, el| cx.set_input_value(el, "").unwrap());
+    page.recalc();
+    assert_eq!(width(&mut page, "inner"), px(20.0));
+    page.with("inner", |cx, el| cx.set_attribute(el, "disabled", ""));
+    page.recalc();
+    assert_eq!(width(&mut page, "req"), Size::Auto);
+    assert_eq!(width(&mut page, "inner"), px(10.0));
+    assert_eq!(width(&mut page, "outer"), px(10.0));
+    page.with("leg", |cx, el| cx.set_attribute(el, "required", ""));
+    page.recalc();
+    assert_eq!(width(&mut page, "inner"), px(20.0));
+    assert_eq!(width(&mut page, "outer"), px(20.0));
+    page.with("leg", |cx, el| cx.remove_attribute(el, "required"));
+    page.recalc();
+    assert_eq!(width(&mut page, "outer"), px(10.0));
+
+    // Inserting and removing an invalid control updates ancestor `<fieldset>`s.
+    page.with("outer", |cx, outer| {
+        let added = cx.create_element(cx.document_of(outer), dom::QualName::html("input"));
+        cx.set_attribute(added, "id", "added");
+        cx.set_attribute(added, "required", "");
+        cx.append_child(outer, added).unwrap();
+    });
+    page.recalc();
+    assert_eq!(width(&mut page, "outer"), px(20.0));
+    assert_eq!(width(&mut page, "f1"), px(20.0));
+    page.with("added", |cx, added| cx.remove(added));
+    page.recalc();
+    assert_eq!(width(&mut page, "outer"), px(10.0));
+    assert_eq!(width(&mut page, "f1"), px(10.0));
+
+    // Updating a cached pattern outcome notifies `pat` and `f1`.
+    page.with("pat", |cx, pat| cx.set_pattern_result(pat, true));
+    page.recalc();
+    assert_eq!(width(&mut page, "pat"), px(20.0));
+    assert_eq!(width(&mut page, "f1"), px(20.0));
+    page.with("pat", |cx, pat| cx.store_invalid_pattern(pat, "[", "bad"));
+    page.recalc();
+    assert_eq!(width(&mut page, "pat"), px(10.0));
+    assert_eq!(width(&mut page, "f1"), px(10.0));
+
+    // Removing range bounds drops `:in-range` / `:out-of-range`.
+    page.with("num", |cx, el| {
+        cx.remove_attribute(el, "min");
+        cx.remove_attribute(el, "max");
+    });
+    page.recalc();
+    assert_eq!(height(&mut page, "num"), Size::Auto);
+
+    // Inserting an invalid control nested inside a standalone `<fieldset>` still notifies the fieldset.
+    assert_eq!(width(&mut page, "solo"), px(10.0));
+    page.with("slot", |cx, slot| {
+        let nested = cx.create_element(cx.document_of(slot), dom::QualName::html("input"));
+        cx.set_attribute(nested, "required", "");
+        cx.append_child(slot, nested).unwrap();
+    });
+    page.recalc();
+    assert_eq!(width(&mut page, "solo"), px(20.0));
+
+    // Range-only stylesheets invalidate via `RANGE` without relying on `:valid` / `:invalid` rules.
+    drop(page);
+    let mut range_only = Page::new(
+        "<!doctype html><style>input { appearance: none } :in-range { height: 30px } :out-of-range { height: 40px }</style>\
+         <input id=r type=number min=5 max=10 value=3>",
+    );
+    assert_eq!(height(&mut range_only, "r"), px(40.0));
+    range_only.with("r", |cx, el| cx.set_input_value(el, "7").unwrap());
+    range_only.recalc();
+    assert_eq!(height(&mut range_only, "r"), px(30.0));
+}
+
+#[test]
+fn validity_and_range_pseudo_classes_in_parallel_recalc() {
+    let mut markup = String::from(
+        "<!doctype html><style>\
+         input, form, fieldset { appearance: none }\
+         :valid { width: 11px }\
+         :invalid { width: 22px }\
+         :in-range { height: 33px }\
+         :out-of-range { height: 44px }\
+         </style><div id=wrap><form id=pf><fieldset id=pfs>",
+    );
+    for i in 0..80 {
+        markup.push_str(&format!("<span id=s{i}>x</span>"));
+    }
+    markup.push_str(
+        "<input id=pi required><input id=pn type=number min=1 max=5 value=9></fieldset></form></div>",
+    );
+    let mut page = Page::parsed(&markup);
+    page.engine
+        .set_pool(Some(std::sync::Arc::new(style::StylePool::new(4))));
+    page.engine.set_parallel_threshold_for_testing(10);
+    page.recalc();
+    assert!(page.engine.parallel_walks_for_testing() >= 1);
+    assert_eq!(width(&mut page, "pf"), px(22.0));
+    assert_eq!(width(&mut page, "pfs"), px(22.0));
+    assert_eq!(width(&mut page, "pi"), px(22.0));
+    assert_eq!(page.style("pn").box_data.height, px(44.0));
+    page.with("pi", |cx, el| cx.set_input_value(el, "ok").unwrap());
+    page.with("pn", |cx, el| cx.set_input_value(el, "3").unwrap());
+    page.recalc();
+    assert_eq!(width(&mut page, "pf"), px(11.0));
+    assert_eq!(width(&mut page, "pfs"), px(11.0));
+    assert_eq!(width(&mut page, "pi"), px(11.0));
+    assert_eq!(page.style("pn").box_data.height, px(33.0));
+}

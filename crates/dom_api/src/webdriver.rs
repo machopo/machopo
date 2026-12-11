@@ -271,7 +271,7 @@ pub fn answer<'gc>(
                 .ok_or(WebDriverQueryError::NotShown)
         }
         WebDriverQuery::Probe(selector) => {
-            let found = crate::query::query_selector(cx, document, selector)
+            let found = crate::query::select_first(cx, document, selector)
                 .ok()
                 .flatten();
             Ok(WebDriverAnswer::Probed(found.map(|element| {

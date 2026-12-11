@@ -53,6 +53,21 @@ pub(crate) fn input_validation_message<H: ScriptHost>(
     Ok(DomStr::Owned(dom::DomString::from(message)))
 }
 
+/// Evaluates queued `<input pattern>` controls through `host`. When
+/// `only_styled` is `true`, disconnected controls and controls in styled
+/// documents without validity selectors stay queued lazily.
+pub fn flush_pending_validity_patterns<H: ScriptHost>(host: &mut H, only_styled: bool) {
+    let pending = host.read(|cx| {
+        cx.take_pending_pattern_controls(only_styled)
+            .into_iter()
+            .map(|node| Persistent::new(cx.gc, node))
+            .collect::<Vec<_>>()
+    });
+    for control in &pending {
+        ensure_pattern_evaluated(host, control);
+    }
+}
+
 fn ensure_pattern_evaluated<H: ScriptHost>(host: &mut H, control: &NodeRoot) {
     let pending = host.read(|cx| cx.pending_pattern_check(control.get(cx.gc)));
     let Some(pending) = pending else {

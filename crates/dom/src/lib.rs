@@ -1355,6 +1355,10 @@ impl Microtasks {
     /// updates affected realms' V8 security tokens before the call returns
     /// (`Dom::take_domain_changes`).
     pub(crate) const DOMAINS: u16 = 1 << 8;
+    /// Not a microtask either: one or more connected `<input pattern>`
+    /// controls (or their document's stylesheets) changed and need pattern
+    /// evaluation before returning to script (`Cx::take_pending_pattern_controls`).
+    pub(crate) const PATTERNS: u16 = 1 << 9;
 
     #[inline]
     pub fn is_empty(self) -> bool {
@@ -1395,6 +1399,15 @@ impl Microtasks {
 
     pub fn domains(self) -> bool {
         self.0 & Self::DOMAINS != 0
+    }
+
+    pub fn patterns(self) -> bool {
+        self.0 & Self::PATTERNS != 0
+    }
+
+    /// Combines two `Microtasks` bitsets.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 }
 

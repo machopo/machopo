@@ -487,7 +487,7 @@ pub(crate) struct Features {
     attributes: rustc_hash::FxHashSet<NameId>,
     /// The user action states (`dom::AttributeChanges::HOVER`,
     /// `ACTIVE`) a selector asks of another element.
-    states: u16,
+    states: u32,
     /// `:has()`: what is below an element decides what it matches; a
     /// change anywhere styles the document again.
     pub(crate) has: bool,
