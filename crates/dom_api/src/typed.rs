@@ -9888,6 +9888,8 @@ pub fn realm_document<'gc>(cx: &dom::Cx<'_, 'gc>, object: ObjectRef<'gc>) -> Opt
         ObjectRef::Navigator(navigator) => cx.navigator_window(navigator),
         ObjectRef::UserActivation(activation) => Some(cx.user_activation_window(activation)),
         ObjectRef::Scheduling(scheduling) => Some(cx.scheduling_window(scheduling)),
+        ObjectRef::Screen(screen) => Some(cx.screen_window(screen)),
+        ObjectRef::BarProp(bar_prop) => Some(cx.bar_prop_window(bar_prop)),
         ObjectRef::Storage(storage) => Some(cx.storage_window(storage)),
         ObjectRef::Geolocation(geolocation) => Some(cx.geolocation_window(geolocation)),
         ObjectRef::WakeLock(wake_lock) => Some(cx.wake_lock_window(wake_lock)),
@@ -10041,6 +10043,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::EventTarget(target) if cx.is_network_information(target) => {
             const { crate::declare::interface_index("NetworkInformation") }
         }
+        ObjectRef::EventTarget(target) if cx.is_screen_orientation(target) => {
+            const { crate::declare::interface_index("ScreenOrientation") }
+        }
         ObjectRef::EventTarget(target) if cx.is_worker(target) => {
             const { crate::declare::interface_index("Worker") }
         }
@@ -10127,6 +10132,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::WakeLock(_) => const { crate::declare::interface_index("WakeLock") },
         ObjectRef::Scheduling(_) => const { crate::declare::interface_index("Scheduling") },
+        ObjectRef::Screen(_) => const { crate::declare::interface_index("Screen") },
+        ObjectRef::BarProp(_) => const { crate::declare::interface_index("BarProp") },
         ObjectRef::Storage(_) => const { crate::declare::interface_index("Storage") },
         ObjectRef::PerformanceEntry(entry) => match cx.performance_entry_type(entry) {
             dom::PerformanceEntryType::Mark => {
@@ -11981,6 +11988,8 @@ marked_objects! {
     WakeLockSentinelObject: dom::EventTargetImpl, is_wake_lock_sentinel, "a wake lock sentinel", EventTarget;
     /// A navigator's `connection`: an event target of its window's.
     NetworkInformationObject: dom::EventTargetImpl, is_network_information, "a network information", EventTarget;
+    /// A screen's `orientation`: an event target of its window's.
+    ScreenOrientationObject: dom::EventTargetImpl, is_screen_orientation, "a screen orientation", EventTarget;
     /// An `OffscreenCanvas`: an event target with its bitmap dimensions and context mode.
     OffscreenCanvasObject: dom::EventTargetImpl, is_offscreen_canvas, "an OffscreenCanvas", EventTarget;
     /// A document's `FontFaceSet` (`document.fonts`).
@@ -12004,6 +12013,10 @@ fn is_wake_lock_sentinel<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTar
 
 fn is_network_information<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
     cx.is_network_information(target)
+}
+
+fn is_screen_orientation<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
+    cx.is_screen_orientation(target)
 }
 
 fn is_offscreen_canvas<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
@@ -12085,6 +12098,34 @@ impl ObjectType for dom::Scheduling {
 
     fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
         ObjectRef::Scheduling(object)
+    }
+}
+
+impl ObjectType for dom::Screen {
+    type Ref<'gc> = Gc<'gc, dom::Screen>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::Screen>(cx)
+            .expect("the front end's checks: `this` is a screen")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Screen(object)
+    }
+}
+
+impl ObjectType for dom::BarProp {
+    type Ref<'gc> = Gc<'gc, dom::BarProp>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::BarProp>(cx)
+            .expect("the front end's checks: `this` is a bar prop")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::BarProp(object)
     }
 }
 

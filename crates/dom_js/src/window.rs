@@ -96,6 +96,7 @@ pub fn create_window_realm<'s>(
     update_cached_accessors(&mut state::scope(scope).expect("installed"), proxy);
     crate::window_properties::install_in_realm(&mut state::scope(scope).expect("installed"), proxy);
     install_queue_microtask(scope, proxy);
+    install_report_error(scope, proxy);
     state::report(&mut state::scope(scope).expect("installed"));
     crate::conditional_features::install(scope, context);
     context
@@ -565,6 +566,55 @@ pub(crate) fn install_queue_microtask(
     let name = crate::templates::string(scope, "queueMicrotask");
     function.set_name(name);
     global.set(scope, name.into(), function.into());
+}
+
+/// `reportError(e)` on `global` (HTML's `WindowOrWorkerGlobalScope`): invokes
+/// HTML's "report an exception" synchronously against `this`'s global object.
+/// Installed beside `queueMicrotask` as a writable, configurable, enumerable
+/// property so `Window` and `WorkerGlobalScope` share the same entry point.
+pub(crate) fn install_report_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+) {
+    let template = v8::FunctionTemplate::builder(report_error)
+        .length(1)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope);
+    template.set_accept_any_receiver(false);
+    let function = template.get_function(scope).expect("a function");
+    let name = crate::templates::string(scope, "reportError");
+    function.set_name(name);
+    global.set(scope, name.into(), function.into());
+}
+
+fn report_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _: v8::ReturnValue<'_>,
+) {
+    let receiver = args.this();
+    let global_kind = {
+        let Some(mut dom_scope) = state::scope(scope) else {
+            return;
+        };
+        global_root(&mut dom_scope, receiver)
+    };
+    let interface = match global_kind {
+        Some(dom::GlobalRoot::Window(_)) => "Window",
+        Some(dom::GlobalRoot::WorkerGlobal(_)) => "WorkerGlobalScope",
+        None => {
+            crate::throw_type_error(scope, "Illegal invocation");
+            return;
+        }
+    };
+    if args.length() < 1 {
+        let message = format!(
+            "Failed to execute 'reportError' on '{interface}': 1 argument required, but only 0 present."
+        );
+        crate::throw_type_error(scope, &message);
+        return;
+    }
+    crate::listeners::report_explicit_error(scope, receiver, args.get(0));
 }
 
 fn queue_microtask(

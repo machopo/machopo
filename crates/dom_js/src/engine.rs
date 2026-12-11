@@ -1346,6 +1346,31 @@ impl ScriptEngine for V8Engine {
         self.perform_microtask_checkpoint();
     }
 
+    fn fire_screen_orientation_change(&mut self, frame: FrameId) {
+        let Some((context, document)) = self.frame_context_and_document(frame) else {
+            return;
+        };
+        let Some(target) = self.dom_mut().read(|cx| {
+            let doc = document.get(cx.gc);
+            let window = cx.window_of(doc)?;
+            let orientation = cx.existing_screen_orientation(window)?;
+            Some(cx.root_target(dom::TargetRef::EventTarget(orientation)))
+        }) else {
+            return;
+        };
+        self.in_context(&context, |scope| {
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::fire_event(
+                &mut Host { scope: &mut scope },
+                &target,
+                dom::names::event::CHANGE,
+                false,
+                false,
+            );
+        });
+        self.perform_microtask_checkpoint();
+    }
+
     fn local_root_handle_wheel(&mut self, root: FrameId, input: &dom_api::WheelInput) -> bool {
         self.with_event_handler(root, true, |handler, host, document| {
             handler.handle_wheel(host, document, input)

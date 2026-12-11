@@ -96,6 +96,7 @@ mod range;
 mod reactions;
 mod remote_window;
 mod resize;
+mod screen;
 mod script;
 mod select;
 mod selection;
@@ -247,6 +248,7 @@ pub use resize::{
     BoxSize, ResizeObservationState, ResizeObserver, ResizeObserverBox, ResizeObserverEntry,
     ResizeObserverEntryValues, ResizeObserverSize,
 };
+pub use screen::{BarProp, BarPropKind, Screen};
 pub use script::{
     LoadedScript, PendingScript, ReadyScript, ScriptCors, ScriptFetch, ScriptRequest, ScriptResult,
 };

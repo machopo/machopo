@@ -269,6 +269,13 @@ pub trait FrameLayout: Any {
     /// browser window.
     fn window_screen_rect(&self) -> Option<RectF>;
 
+    /// Hosting monitor bounds (CSS px) and color depth excluding alpha
+    /// (`RendererMsg::UpdateScreenRects`, Blink's `display::ScreenInfo`), if
+    /// supplied by the browser. None by default (for layouts without a display).
+    fn screen_info(&self) -> Option<protocol::renderer::ScreenInfo> {
+        None
+    }
+
     /// `node`'s computed style as last styled, if it has one.
     fn computed_style<'gc>(
         &self,
@@ -704,6 +711,9 @@ mod tests {
             }
         }
         fn window_screen_rect(&self) -> Option<RectF> {
+            None
+        }
+        fn screen_info(&self) -> Option<protocol::renderer::ScreenInfo> {
             None
         }
         fn computed_style<'gc>(

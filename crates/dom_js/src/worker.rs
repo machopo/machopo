@@ -236,6 +236,7 @@ fn create_worker_realm<'s>(
     };
     templates::install(scope, proxy, gkind, params.is_secure_context);
     crate::window::install_queue_microtask(scope, proxy);
+    crate::window::install_report_error(scope, proxy);
     if web_tests {
         crate::engine::install_test_runner(scope, proxy);
     }

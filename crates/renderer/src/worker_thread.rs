@@ -137,6 +137,10 @@ impl dom_api::FrameLayout for WorkerCanvasLayout {
         None
     }
 
+    fn screen_info(&self) -> Option<protocol::renderer::ScreenInfo> {
+        None
+    }
+
     fn computed_style<'gc>(
         &self,
         _: &dom::Cx<'_, 'gc>,

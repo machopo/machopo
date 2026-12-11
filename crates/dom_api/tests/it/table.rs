@@ -56,6 +56,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "ErrorEvent",
             "PromiseRejectionEvent",
             "Window",
+            "Screen",
+            "ScreenOrientation",
+            "BarProp",
             "Location",
             "Navigator",
             "AbortController",
@@ -365,6 +368,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "ErrorEvent"
                 | "PromiseRejectionEvent"
                 | "Window"
+                | "Screen"
+                | "ScreenOrientation"
+                | "BarProp"
                 | "Location"
                 | "History"
                 | "PopStateEvent"

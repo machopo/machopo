@@ -1243,6 +1243,10 @@ impl ScriptEngine for WasmEngine {
         self.perform_microtask_checkpoint();
     }
 
+    fn fire_screen_orientation_change(&mut self, _frame: dom_api::FrameId) {
+        // `Screen` and `ScreenOrientation` are exposed only to JS (`dom_js`).
+    }
+
     fn local_root_handle_mouse(
         &mut self,
         root: FrameId,

@@ -1643,6 +1643,12 @@ pub trait ScriptEngine: ParserHost {
     /// one no longer in its document.
     fn fire_scroll_event(&mut self, target: dom::NodeId);
 
+    /// Fires a non-bubbling, non-cancelable `change` event at `frame`'s
+    /// `window.screen.orientation` when it has already been materialized and
+    /// the derived orientation flipped between landscape and portrait, then
+    /// performs a microtask checkpoint.
+    fn fire_screen_orientation_change(&mut self, frame: crate::FrameId);
+
     /// The user's mouse `input` on local root `root`'s document
     /// (`EventHandler::handle_mouse`: hit tested in the frame's layout, a
     /// microtask checkpoint after each event), then a microtask

@@ -1571,3 +1571,56 @@ fn dedicated_worker_animation_frames_semantics_and_shared_worker_omission() {
         "cb1:true|micro1|cb3|cb4|micro4|nested,4,true"
     );
 }
+
+#[test]
+fn report_error_in_dedicated_and_shared_workers() {
+    let (mut dedicated, d_sent) = worker_with_global_kind(
+        dom::WorkerKind::Dedicated,
+        "https://example.test/worker.js",
+        Instant::now(),
+        false,
+    );
+    assert_eq!(
+        result(
+            &mut dedicated,
+            "(() => { \
+              const out = []; \
+              try { self.reportError(); } catch (e) { out.push(e.name + ':' + e.message.includes(\"'WorkerGlobalScope'\")); } \
+              self.addEventListener('error', (e) => { out.push('u:' + e.error.message + ':' + (e.lineno > 0) + ':' + (e.colno > 0)); }, { once: true }); \
+              self.reportError(new Error('uncanceled')); \
+              self.addEventListener('error', (e) => { out.push('c:' + e.error.message); e.preventDefault(); }, { once: true }); \
+              self.reportError(new Error('canceled')); \
+              return out.join('|'); \
+            })()"
+        ),
+        "TypeError:true|u:uncanceled:true:true|c:canceled"
+    );
+    let forwarded: Vec<_> = d_sent
+        .borrow()
+        .errors
+        .iter()
+        .map(|e| e.message.clone())
+        .collect();
+    assert_eq!(forwarded, ["Uncaught Error: uncanceled"]);
+
+    // SharedWorker runtime errors stay on the worker global and are never forwarded to clients.
+    let (mut shared, s_sent) = worker_with_global_kind(
+        dom::WorkerKind::Shared,
+        "https://example.test/shared.js",
+        Instant::now(),
+        false,
+    );
+    assert_eq!(
+        result(
+            &mut shared,
+            "(() => { \
+              let got = 'none'; \
+              self.addEventListener('error', (e) => { got = e.error.message; }, { once: true }); \
+              self.reportError(new Error('shared-boom')); \
+              return got; \
+            })()"
+        ),
+        "shared-boom"
+    );
+    assert!(s_sent.borrow().errors.is_empty());
+}

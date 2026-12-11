@@ -2166,6 +2166,43 @@ pub(crate) fn report_value(
 ) {
     let message = v8::Exception::create_message(scope, value);
     let thrown = Thrown::of(scope, value, Some(message));
+    let Some(target_ctx) = global.get_creation_context(scope) else {
+        return;
+    };
+    let scope = &mut v8::ContextScope::new(scope, target_ctx);
+    let Some(mut scope) = state::scope(scope) else {
+        return;
+    };
+    report(&mut scope, Some(global), thrown);
+}
+
+/// HTML's `reportError(e)` (Blink's `V8ScriptRunner::ReportException` with
+/// unsanitized script errors): formats the message through V8 without invoking
+/// property getters (`name`, `message`, `fileName`, `lineNumber`, `toString`)
+/// on arbitrary caller-supplied objects, captures the caller location when `e`
+/// has no intrinsic creation site, and dispatches `error` on `global`.
+pub(crate) fn report_explicit_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+    value: v8::Local<'_, v8::Value>,
+) {
+    let message = v8::Exception::create_message(scope, value);
+    let text = message.get(scope).to_rust_string_lossy(scope);
+    let place = crate::devtools::Place::of_message(scope, Some(message));
+    let thrown = Thrown {
+        exception: v8::Global::new(scope, value),
+        info: ErrorInfo {
+            message: text.as_str().into(),
+            filename: place.url.as_str().into(),
+            lineno: place.line,
+            colno: place.column,
+        },
+        place,
+    };
+    let Some(target_ctx) = global.get_creation_context(scope) else {
+        return;
+    };
+    let scope = &mut v8::ContextScope::new(scope, target_ctx);
     let Some(mut scope) = state::scope(scope) else {
         return;
     };

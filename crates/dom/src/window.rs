@@ -28,6 +28,17 @@ pub struct Window {
     pub(crate) history: Member<crate::History>,
     /// Its `navigator`, once asked for.
     pub(crate) navigator: Member<crate::Navigator>,
+    /// Its `screen`, once asked for.
+    pub(crate) screen: Member<crate::Screen>,
+    /// Its legacy `BarProp` visibility reflectors, allocated lazily per slot.
+    pub(crate) locationbar: Member<crate::BarProp>,
+    pub(crate) menubar: Member<crate::BarProp>,
+    pub(crate) personalbar: Member<crate::BarProp>,
+    pub(crate) scrollbars: Member<crate::BarProp>,
+    pub(crate) statusbar: Member<crate::BarProp>,
+    pub(crate) toolbar: Member<crate::BarProp>,
+    /// Legacy writable `window.status` string (initially empty, not displayed).
+    status: LocalExternal<RefCell<DomString>>,
     /// Its `localStorage` and `sessionStorage`, once it has them
     /// (`storage`), and the `storage` events queued at it, in order.
     pub(crate) local_storage: Member<crate::Storage>,
@@ -338,6 +349,14 @@ impl<'gc> Cx<'_, 'gc> {
                 location: None,
                 history: None,
                 navigator: None,
+                screen: None,
+                locationbar: None,
+                menubar: None,
+                personalbar: None,
+                scrollbars: None,
+                statusbar: None,
+                toolbar: None,
+                status: LocalExternal::new(RefCell::new(DomString::from(""))),
                 local_storage: None,
                 session_storage: None,
                 storage_events: LocalExternal::new(Cell::new(Vec::new())),
@@ -362,6 +381,16 @@ impl<'gc> Cx<'_, 'gc> {
         self.note_agent_group(document);
         self.set_context_global(context, window);
         window
+    }
+
+    /// `window.status` (HTML legacy writable string, initially empty).
+    pub fn window_status(&self, window: Gc<'gc, Window>) -> DomString {
+        window.status.borrow().clone()
+    }
+
+    /// Updates `window.status` (stored per window, never rendered in chrome).
+    pub fn set_window_status(&self, window: Gc<'gc, Window>, value: &str) {
+        *window.status.borrow_mut() = value.into();
     }
 
     /// HTML's reuse of `window` for `document` (a child frame's initial

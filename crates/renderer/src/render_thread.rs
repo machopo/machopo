@@ -711,6 +711,7 @@ struct LocalRootWidget {
     widget: Option<FrameWidget>,
     visual_properties: VisualProperties,
     window_screen_rect: Option<RectF>,
+    screen_info: Option<protocol::renderer::ScreenInfo>,
     /// Whether this local root's compositor widget is hidden (draws no frames).
     hidden: bool,
     /// Initial or latest browser-directed focus target for this local root,
@@ -1635,6 +1636,7 @@ impl RenderThread {
             widget,
             visual_properties: VisualProperties::default(),
             window_screen_rect: None,
+            screen_info: None,
             hidden: false,
             initial_focused_frame: if is_focused_frame {
                 FocusedFrameTarget::Local(local_root)
@@ -1880,6 +1882,7 @@ impl RenderThread {
                 widget,
                 visual_properties: VisualProperties::default(),
                 window_screen_rect: None,
+                screen_info: None,
                 hidden: false,
                 initial_focused_frame: FocusedFrameTarget::Local(opened.local_root),
                 last_main_frame: 0.0,
@@ -2742,10 +2745,17 @@ impl RenderThread {
                     }
                 }
             }
-            RendererMsg::UpdateScreenRects { window_screen_rect } => {
+            RendererMsg::UpdateScreenRects {
+                window_screen_rect,
+                screen_info,
+            } => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
                     active.root.window_screen_rect = Some(window_screen_rect);
-                    active.set_viewport();
+                    active.root.screen_info =
+                        screen_info.map(protocol::renderer::ScreenInfo::sanitized);
+                    if active.set_viewport() {
+                        active.notify_screen_orientation_change();
+                    }
                 }
             }
             RendererMsg::RequestVisualState { request_id } => {
@@ -4269,6 +4279,7 @@ mod tests {
         }
         fn fire_event(&mut self, _: &dom::NodeRoot, _: dom::NameId) {}
         fn fire_scroll_event(&mut self, _: dom::NodeId) {}
+        fn fire_screen_orientation_change(&mut self, _: dom_api::FrameId) {}
         fn local_root_handle_mouse(
             &mut self,
             _: dom_api::FrameId,

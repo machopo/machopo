@@ -56,8 +56,8 @@ use crate::typed::{
     PromiseEdge, PromiseOfAnimation, PromiseOfAny, PromiseOfFontFace, PromiseOfFontFaceSet,
     PromiseOfFontFaces, PromiseOfUndefined, PromiseRejectionEventObject, RadioNodeListObject,
     RadioNodeListOrElement, ReaderError, ReaderResult, Records, RelatedTarget, RenderingContext,
-    RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii, Sequence, Serialized,
-    SharedWorkerObject, SharedWorkerOptionsArg, SignalMember, SignalObject, Slottables,
+    RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii, ScreenOrientationObject, Sequence,
+    Serialized, SharedWorkerObject, SharedWorkerOptionsArg, SignalMember, SignalObject, Slottables,
     StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
     Strings, SubmitEventObject, SubmitterObject, TargetObject, TextEventObject, TimelineArg,
     TimerHandler, TransitionEventObject, U16Default302, UiEventObject, Uint8ClampedArray,
@@ -74,9 +74,9 @@ use crate::{
     font_loading, form_data, forms, frame, geolocation, geometry, handlers, headers, history, html,
     hyperlink, idle, image, indexed_db, intersection_observer, location, markup, media_query_list,
     menu_list, message, mutation_observer, navigator, node, parent_node, performance, query, range,
-    reflect, request, resize_observer, response, script, scroll, select, selection, shadow_root,
-    slot, storage, svg, svg_geometry, table, text_control, text_encoding, timer, token_list,
-    traversal, ui_event, url, validity, wake_lock, websocket, window,
+    reflect, request, resize_observer, response, screen, script, scroll, select, selection,
+    shadow_root, slot, storage, svg, svg_geometry, table, text_control, text_encoding, timer,
+    token_list, traversal, ui_event, url, validity, wake_lock, websocket, window,
     window_or_worker_global_scope, worker, xhr,
 };
 
@@ -1280,6 +1280,21 @@ crate::declare! {
         attribute location: Location, get = window::location, set: NavigationUrl = window::set_location;
         attribute history: History, get = history::window_history;
         attribute navigator: Navigator, get = navigator::window_navigator;
+        #[replaceable]
+        attribute clientInformation: Navigator, get = navigator::window_navigator;
+        attribute status: DomString, get = window::status, set = window::set_status;
+        #[replaceable]
+        attribute locationbar: BarProp, get = screen::locationbar;
+        #[replaceable]
+        attribute menubar: BarProp, get = screen::menubar;
+        #[replaceable]
+        attribute personalbar: BarProp, get = screen::personalbar;
+        #[replaceable]
+        attribute scrollbars: BarProp, get = screen::scrollbars;
+        #[replaceable]
+        attribute statusbar: BarProp, get = screen::statusbar;
+        #[replaceable]
+        attribute toolbar: BarProp, get = screen::toolbar;
         // Opened by the host, waiting for the browser, the first time.
         #[calls_script]
         attribute localStorage: Option<Storage>, get = storage::local_storage;
@@ -1367,6 +1382,8 @@ crate::declare! {
         #[replaceable]
         attribute pageYOffset: f64, get = geometry::scroll_y;
         #[replaceable]
+        attribute screen: Screen, get = screen::window_screen;
+        #[replaceable]
         attribute screenX: i32, get = geometry::screen_x;
         #[replaceable]
         attribute screenLeft: i32, get = geometry::screen_x;
@@ -1394,6 +1411,29 @@ crate::declare! {
         method scrollBy(x: UnrestrictedDouble, y: UnrestrictedDouble) -> PromiseOfUndefined = scroll::window_scroll_by_xy;
         // The Selection API's.
         method getSelection() -> Option<Selection> = selection::window_get_selection;
+    }
+
+    interface Screen [type = dom::Screen] {
+        attribute availWidth: i32, get = screen::avail_width;
+        attribute availHeight: i32, get = screen::avail_height;
+        attribute width: i32, get = screen::width;
+        attribute height: i32, get = screen::height;
+        attribute colorDepth: u32, get = screen::color_depth;
+        attribute pixelDepth: u32, get = screen::pixel_depth;
+        attribute orientation: ScreenOrientation, get = screen::orientation;
+    }
+
+    interface ScreenOrientation : EventTarget [type = ScreenOrientationObject] {
+        method lock(orientation: DomString) -> PromiseOfUndefined = screen::orientation_lock;
+        method unlock() = screen::orientation_unlock;
+        attribute r#type: DomString, get = screen::orientation_type;
+        attribute angle: u16, get = screen::orientation_angle;
+        #[front]
+        attribute onchange: EventHandler, get = handlers::port_handler::<{ event_type::CHANGE }>, set = handlers::set_port_handler::<_, { event_type::CHANGE }>;
+    }
+
+    interface BarProp [type = dom::BarProp] {
+        attribute visible: bool, get = screen::bar_prop_visible;
     }
 
     interface Location [type = dom::Location] {

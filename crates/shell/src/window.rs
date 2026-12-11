@@ -154,6 +154,9 @@ struct Running {
     forced_scale: Option<f64>,
     /// Gates OS `RedrawRequested` / `Occluded` events -> `ForceRedraw`.
     redraw_gate: RedrawGate,
+    /// Last monitor handle and logical scale used to compute `ScreenInfo`, so
+    /// dragging within a single monitor avoids re-enumerating video modes.
+    last_monitor: Option<(winit::monitor::MonitorHandle, u64)>,
     /// Where a Wayland window's presenter hears how big the window is now
     /// (`None` on X11, or where the content is on the window's own surface).
     #[cfg(target_os = "linux")]
@@ -178,6 +181,38 @@ impl Running {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = size;
+    }
+
+    /// Pushes updated monitor metrics to the view when the window moves to a
+    /// different monitor or its effective scale changes.
+    fn sync_screen_info(&mut self) {
+        let Some(monitor) = self.window.current_monitor() else {
+            self.last_monitor = None;
+            return;
+        };
+        let scale = self.forced_scale.unwrap_or_else(|| monitor.scale_factor());
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let key = (monitor.clone(), scale.to_bits());
+        if self.last_monitor.as_ref() == Some(&key) {
+            return;
+        }
+        self.last_monitor = Some(key);
+        let pos = monitor.position().to_logical::<f32>(scale);
+        let size = monitor.size().to_logical::<f32>(scale);
+        let color_depth = monitor
+            .video_modes()
+            .next()
+            .map(|mode| protocol::renderer::normalize_screen_color_depth(mode.bit_depth()))
+            .unwrap_or(protocol::renderer::DEFAULT_SCREEN_COLOR_DEPTH);
+        self.browser.view_mut().set_screen_info(Some(
+            protocol::renderer::ScreenInfo {
+                rect: RectF::new(pos.x, pos.y, size.width, size.height),
+                color_depth,
+            }
+            .sanitized(),
+        ));
     }
 
     /// Brings the window's cursor, title and IME in line with the view.
@@ -609,9 +644,11 @@ impl App {
             pointer: PointF::new(0.0, 0.0),
             forced_scale: self.forced_scale,
             redraw_gate: RedrawGate::default(),
+            last_monitor: None,
             #[cfg(target_os = "linux")]
             window_extent,
         };
+        running.sync_screen_info();
         running.apply();
         Ok(running)
     }
@@ -749,6 +786,7 @@ impl App {
                         .window
                         .set_outer_position(position.to_physical::<i32>(scale));
                     running.browser.view_mut().move_to(origin);
+                    running.sync_screen_info();
                 }
                 let size = LogicalSize::new(width, height);
                 let wanted: PhysicalSize<u32> = size.to_physical(scale);
@@ -887,6 +925,10 @@ impl ApplicationHandler<ShellEvent> for App {
         if let WindowEvent::ScaleFactorChanged { .. } = event {
             // The same pixels, shown at another scale.
             running.window_is_now(running.window.inner_size());
+            running.sync_screen_info();
+        }
+        if matches!(event, WindowEvent::Moved(_)) {
+            running.sync_screen_info();
         }
         let mut backdrop_color = None;
         let view = running.browser.view_mut();

@@ -60,6 +60,60 @@ impl RedirectHop {
     }
 }
 
+/// Default display color depth reported when the platform does not expose one,
+/// or reports an invalid zero depth (CSSOM View `Screen.colorDepth`).
+pub const DEFAULT_SCREEN_COLOR_DEPTH: u8 = 24;
+
+/// Compact monitor display metrics carried alongside window screen bounds
+/// (matching the subset of Chromium's `display::ScreenInfo` exposed by
+/// `window.screen`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScreenInfo {
+    /// Display bounds in CSS pixels (DIPs).
+    pub rect: RectF,
+    /// Display color depth in bits excluding alpha.
+    pub color_depth: u8,
+}
+
+impl ScreenInfo {
+    /// Returns a copy with non-finite coordinates cleared to `0.0`, non-finite
+    /// or negative extents clamped to `0.0`, and a `0` color depth replaced
+    /// with [`DEFAULT_SCREEN_COLOR_DEPTH`].
+    pub fn sanitized(self) -> Self {
+        let coord = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let extent = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        let color_depth = if self.color_depth == 0 {
+            DEFAULT_SCREEN_COLOR_DEPTH
+        } else {
+            self.color_depth
+        };
+        Self {
+            rect: RectF::new(
+                coord(self.rect.x),
+                coord(self.rect.y),
+                extent(self.rect.width),
+                extent(self.rect.height),
+            ),
+            color_depth,
+        }
+    }
+
+    /// Whether the display height strictly exceeds its width (`portrait-primary`).
+    pub fn is_portrait(self) -> bool {
+        self.rect.height > self.rect.width
+    }
+}
+
+/// Normalizes a platform video mode bit depth to CSSOM View's color depth
+/// excluding alpha (mapping `0`, `32`, and out-of-range widths to `24`, matching
+/// Chromium's `depth_per_component * 3` for standard 8-bit RGBA displays).
+pub fn normalize_screen_color_depth(bits: u16) -> u8 {
+    if bits == 0 || bits == 32 {
+        return DEFAULT_SCREEN_COLOR_DEPTH;
+    }
+    u8::try_from(bits).unwrap_or(DEFAULT_SCREEN_COLOR_DEPTH)
+}
+
 /// How a navigation came about (Blink's `WebFrameLoadType`): what
 /// Navigation Timing tells (`PerformanceNavigationTiming.type`: both reloads
 /// are `reload`), and how the load and the document's subresources use the
@@ -1085,9 +1139,12 @@ pub enum RendererMsg {
     UpdateVisualProperties(VisualProperties),
     /// `blink.mojom.Widget::UpdateScreenRects`: where the browser window
     /// is on the screen and how big, CSS px (Chromium's
-    /// `window_screen_rect`, in DIPs), which `outerWidth` and `outerHeight`
-    /// answer for every frame of the tab.
-    UpdateScreenRects { window_screen_rect: RectF },
+    /// `window_screen_rect`, in DIPs), paired with compact display metrics
+    /// for `window.screen` when a platform monitor is available.
+    UpdateScreenRects {
+        window_screen_rect: RectF,
+        screen_info: Option<ScreenInfo>,
+    },
     /// Answer with `VisualStateReady` once a frame showing what the
     /// document has changed so far has gone to Viz (Chromium's
     /// `VisualStateRequest`: whoever in the browser asks, an automation's
@@ -2361,5 +2418,42 @@ mod tests {
         assert!(!with_ports(0, 1).check());
         assert!(!with_ports(2, 3).check());
         assert!(!with_ports(2, u32::MAX).check());
+    }
+
+    #[test]
+    fn screen_info_sanitizes_invalid_values_and_normalizes_color_depth() {
+        let dirty = ScreenInfo {
+            rect: RectF::new(f32::NAN, f32::NEG_INFINITY, -100.0, f32::INFINITY),
+            color_depth: 0,
+        }
+        .sanitized();
+        assert_eq!(dirty.rect, RectF::new(0.0, 0.0, 0.0, 0.0));
+        assert_eq!(dirty.color_depth, DEFAULT_SCREEN_COLOR_DEPTH);
+        assert!(!dirty.is_portrait());
+
+        let negative_origin = ScreenInfo {
+            rect: RectF::new(-1920.0, 120.0, 1080.0, 1920.0),
+            color_depth: 30,
+        }
+        .sanitized();
+        assert_eq!(
+            negative_origin.rect,
+            RectF::new(-1920.0, 120.0, 1080.0, 1920.0)
+        );
+        assert_eq!(negative_origin.color_depth, 30);
+        assert!(negative_origin.is_portrait());
+
+        let square = ScreenInfo {
+            rect: RectF::new(0.0, 0.0, 800.0, 800.0),
+            color_depth: 24,
+        };
+        assert!(!square.is_portrait());
+
+        assert_eq!(normalize_screen_color_depth(0), 24);
+        assert_eq!(normalize_screen_color_depth(16), 16);
+        assert_eq!(normalize_screen_color_depth(24), 24);
+        assert_eq!(normalize_screen_color_depth(30), 30);
+        assert_eq!(normalize_screen_color_depth(32), 24);
+        assert_eq!(normalize_screen_color_depth(300), 24);
     }
 }

@@ -2930,6 +2930,10 @@ pub(crate) struct Frame {
     viewport: SizeF,
     device_scale_factor: f32,
     window_screen_rect: Option<RectF>,
+    screen_info: Option<protocol::renderer::ScreenInfo>,
+    /// Previously resolved portrait/landscape flag (`height > width`), used to
+    /// fire `screen.orientation`'s `change` event only on actual transitions.
+    last_screen_portrait: Option<bool>,
     /// Where its canvases' bitmaps are drawn off the main thread
     /// (`canvas_raster`), its own.
     pub(crate) canvas_raster: crate::canvas_raster::CanvasRaster,
@@ -2957,6 +2961,8 @@ impl Frame {
             viewport: SizeF::default(),
             device_scale_factor: 1.0,
             window_screen_rect: None,
+            screen_info: None,
+            last_screen_portrait: None,
             canvas_raster: crate::canvas_raster::CanvasRaster::default(),
             svg_images: SvgImages::default(),
             selected: document,
@@ -3115,6 +3121,22 @@ impl Frame {
     /// it (`RendererMsg::UpdateScreenRects`).
     pub(crate) fn set_window_screen_rect(&mut self, rect: Option<RectF>) {
         self.window_screen_rect = rect;
+    }
+
+    /// Updates hosting monitor metrics (`RendererMsg::UpdateScreenRects`).
+    pub(crate) fn set_screen_info(&mut self, info: Option<protocol::renderer::ScreenInfo>) {
+        self.screen_info = info.map(protocol::renderer::ScreenInfo::sanitized);
+    }
+
+    fn effective_screen_portrait(&self) -> Option<bool> {
+        effective_screen_portrait(self.screen_info, self.window_screen_rect, self.viewport)
+    }
+
+    /// Refreshes the cached display orientation and reports `true` only when a
+    /// previously established orientation flips between landscape and portrait.
+    pub(crate) fn update_screen_orientation(&mut self) -> bool {
+        let next = self.effective_screen_portrait();
+        advance_screen_portrait(&mut self.last_screen_portrait, next)
     }
 
     /// The frame's lifecycle (`FrameView::update_all_lifecycle_phases`)
@@ -3435,6 +3457,33 @@ impl dom_api::FontLoadingHost for Frame {
     }
 }
 
+/// Resolves whether the frame's effective display rectangle is portrait
+/// (`height > width`), honoring `screen_info` over `window_screen_rect` and
+/// falling back to a non-empty viewport size.
+fn effective_screen_portrait(
+    screen_info: Option<protocol::renderer::ScreenInfo>,
+    window_screen_rect: Option<RectF>,
+    viewport: SizeF,
+) -> Option<bool> {
+    if let Some(info) = screen_info {
+        return Some(info.is_portrait());
+    }
+    if let Some(rect) = window_screen_rect {
+        return Some(rect.height > rect.width);
+    }
+    (viewport.width > 0.0 || viewport.height > 0.0).then_some(viewport.height > viewport.width)
+}
+
+/// Updates `last` with `next` when `next` is `Some`, returning `true` only
+/// when a previously established orientation flips.
+fn advance_screen_portrait(last: &mut Option<bool>, next: Option<bool>) -> bool {
+    let changed = matches!((*last, next), (Some(prev), Some(curr)) if prev != curr);
+    if next.is_some() {
+        *last = next;
+    }
+    changed
+}
+
 impl dom_api::FrameLayout for Frame {
     fn font_loading(&mut self) -> Option<&mut dyn dom_api::FontLoadingHost> {
         Some(self)
@@ -3689,6 +3738,10 @@ impl dom_api::FrameLayout for Frame {
 
     fn window_screen_rect(&self) -> Option<RectF> {
         self.window_screen_rect
+    }
+
+    fn screen_info(&self) -> Option<protocol::renderer::ScreenInfo> {
+        self.screen_info
     }
 
     fn computed_style<'gc>(
@@ -7042,5 +7095,53 @@ mod tests {
                 .update_style_and_layout(cx, &mut page.token, &mut page.text, SIZE, 1.0);
         });
         assert_eq!(width_of(&page, node_b, "b"), 85.0);
+    }
+
+    #[test]
+    fn screen_orientation_precedence_and_transitions() {
+        let landscape = protocol::renderer::ScreenInfo {
+            rect: RectF::new(0.0, 0.0, 1920.0, 1080.0),
+            color_depth: 24,
+        };
+        let portrait = protocol::renderer::ScreenInfo {
+            rect: RectF::new(0.0, 0.0, 1080.0, 1920.0),
+            color_depth: 24,
+        };
+        let win_portrait = RectF::new(0.0, 0.0, 400.0, 800.0);
+        let vp_landscape = SizeF::new(800.0, 600.0);
+
+        assert_eq!(
+            effective_screen_portrait(Some(landscape), Some(win_portrait), vp_landscape),
+            Some(false)
+        );
+        assert_eq!(
+            effective_screen_portrait(None, Some(win_portrait), vp_landscape),
+            Some(true)
+        );
+        assert_eq!(
+            effective_screen_portrait(None, None, vp_landscape),
+            Some(false)
+        );
+        assert_eq!(
+            effective_screen_portrait(None, None, SizeF::default()),
+            None
+        );
+        assert_eq!(
+            effective_screen_portrait(Some(portrait), None, SizeF::default()),
+            Some(true)
+        );
+
+        let mut last = None;
+        assert!(!advance_screen_portrait(&mut last, None));
+        assert_eq!(last, None);
+        assert!(!advance_screen_portrait(&mut last, Some(false)));
+        assert_eq!(last, Some(false));
+        assert!(!advance_screen_portrait(&mut last, Some(false)));
+        assert!(advance_screen_portrait(&mut last, Some(true)));
+        assert_eq!(last, Some(true));
+        assert!(!advance_screen_portrait(&mut last, None));
+        assert_eq!(last, Some(true));
+        assert!(advance_screen_portrait(&mut last, Some(false)));
+        assert_eq!(last, Some(false));
     }
 }

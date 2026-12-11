@@ -86,6 +86,16 @@ netinfo/
 geolocation/
 screen-wake-lock/
 
+# Read-only `ScreenOrientation` surface (`idlharness`, argument validation, and
+# the tests that exercise non-fullscreen behavior; the remaining files in
+# `screen-orientation/` require `Element.requestFullscreen()` or window
+# minimization).
+screen-orientation/idlharness.window.js
+screen-orientation/lock-bad-argument.html
+screen-orientation/non-fully-active.html
+screen-orientation/orientation-reading.html
+screen-orientation/unlock.html
+
 # `navigator.scheduling.isInputPending()`: input sent through testdriver
 # while a frame is busy, seen from that frame. The cross-origin frames'
 # tests answer through `postMessage`, which a cross-origin window doesn't
@@ -2280,6 +2290,12 @@ html/webappapis/scripting/events/event-handler-attributes-body-alt.html
 html/webappapis/scripting/events/event-handler-attributes-body-window.html
 html/webappapis/scripting/events/event-handler-attributes-window.html
 html/webappapis/scripting/events/event-handler-attributes-windowless-body.html
+
+# `self.reportError(error)` across Window, workers, cross-realm receivers, and
+# detached browsing contexts.
+html/webappapis/scripting/reporterror.any.js
+html/webappapis/scripting/reporterror-cross-realm-method.html
+html/webappapis/scripting/reporterror-in-detached-window-crash.html
 
 # Each element's interface, and its members that reflect content
 # attributes (the obsolete ones too). Those of the elements machopo has no

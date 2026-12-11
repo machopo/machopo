@@ -3677,20 +3677,42 @@ impl ActiveRoot<'_> {
     /// they are known (at the commit, at each change), as Blink's frame
     /// view has its size at once: what script's layout uses before the
     /// next frame. The browser window's rect on the screen with them.
-    pub(super) fn set_viewport(&mut self) {
+    pub(super) fn set_viewport(&mut self) -> bool {
         let (viewport, dsf) = super::viewport(&self.root.visual_properties);
         let scrolling_disabled = self.root.visual_properties.scrolling_disabled;
         let window = self.root.window_screen_rect;
+        let screen_info = self.root.screen_info;
         let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) else {
-            return;
+            return false;
         };
         let changed = frame.set_viewport(viewport, dsf);
         frame.set_scrolling_disabled(scrolling_disabled);
         frame.set_window_screen_rect(window);
+        frame.set_screen_info(screen_info);
+        let orientation_changed = frame.update_screen_orientation();
         // Its `<img>`s with `srcset` or in a `<picture>` select again.
         if changed && let (Some(engine), Some(top)) = (self.engine.as_mut(), self.root.root_frame) {
             engine.react_to_environment_changes(top);
         }
+        orientation_changed
+    }
+
+    /// Dispatches `change` to materialized `screen.orientation` objects across
+    /// every local frame in this root after `UpdateScreenRects` flips between
+    /// landscape and portrait.
+    pub(super) fn notify_screen_orientation_change(&mut self) {
+        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
+            return;
+        };
+        let frames = engine
+            .local_root(root)
+            .map(|mut local_root| local_root.frames_in_tree_order())
+            .unwrap_or_default();
+        for frame in frames {
+            engine.fire_screen_orientation_change(frame);
+        }
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
     }
 
     /// `update_rendering` for the DOM's document: its lifecycle, then

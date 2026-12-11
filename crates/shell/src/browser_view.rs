@@ -323,6 +323,8 @@ pub struct BrowserView {
     pending_sidebar_width: Option<f32>,
     /// Where the window is on the screen, CSS px.
     origin: PointF,
+    /// Hosting platform monitor metrics (CSS px bounds and color depth).
+    screen_info: Option<protocol::renderer::ScreenInfo>,
     local_surface_id_allocator: ParentLocalSurfaceIdAllocator,
     /// CSS px of the window.
     pointer: PointF,
@@ -471,6 +473,7 @@ impl BrowserView {
             pending_resize: None,
             pending_sidebar_width: None,
             origin: PointF::new(0.0, 0.0),
+            screen_info: None,
             local_surface_id_allocator: ParentLocalSurfaceIdAllocator::default(),
             pointer: PointF::new(0.0, 0.0),
             pointer_in_window: false,
@@ -957,7 +960,7 @@ impl BrowserView {
             contents.resize(bounds.size(), self.scale);
         }
         if let Some(rect) = self.window_screen_rect() {
-            contents.set_window_screen_rect(rect);
+            contents.set_window_screen_rect(rect, self.screen_info);
         }
         self.tabs.insert(index, contents);
     }
@@ -1387,6 +1390,17 @@ impl BrowserView {
         }
     }
 
+    /// Updates the hosting monitor metrics supplied to each web contents via
+    /// `UpdateScreenRects`.
+    pub fn set_screen_info(&mut self, screen_info: Option<protocol::renderer::ScreenInfo>) {
+        let screen_info = screen_info.map(protocol::renderer::ScreenInfo::sanitized);
+        if self.screen_info == screen_info {
+            return;
+        }
+        self.screen_info = screen_info;
+        self.send_screen_rects();
+    }
+
     /// The window moved (the platform's, or as what drives the browser
     /// asked): where it is on the screen now, CSS px.
     pub fn move_to(&mut self, origin: PointF) {
@@ -1418,7 +1432,7 @@ impl BrowserView {
             return;
         };
         for contents in self.tabs.iter_mut().chain(&mut self.others) {
-            contents.set_window_screen_rect(rect);
+            contents.set_window_screen_rect(rect, self.screen_info);
         }
     }
 

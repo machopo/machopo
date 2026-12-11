@@ -1,7 +1,7 @@
 # RFC 0199：補齊高價值 Window API（`reportError`、`screen`、`visualViewport` 與 `window.stop`）
 
 - 開始日期：2026-12-11
-- 狀態：👍 已接受：2026-12-11
+- 狀態：🚧 已排程：2026-12-11
 - 細節：無
 
 ## 摘要

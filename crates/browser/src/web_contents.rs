@@ -314,6 +314,9 @@ pub struct WebContents {
     /// The browser window's rect on the screen, CSS px, as the renderer
     /// was last told (`RenderWidgetHostImpl::SendScreenRects`); none yet.
     window_screen_rect: Option<RectF>,
+    /// Compact metrics for the monitor currently hosting the window, sanitized
+    /// before caching and forwarding via `RendererMsg::UpdateScreenRects`.
+    screen_info: Option<protocol::renderer::ScreenInfo>,
     /// Numbers the navigations started from 1: each gets a larger id.
     navigation_ids: SequenceNumber<u64>,
     /// The last of them that loads a document in the main frame (not a
@@ -1228,6 +1231,7 @@ impl WebContents {
             desired_resize: None,
             resize_ack_pending: None,
             window_screen_rect: None,
+            screen_info: None,
             committed_url: None,
             shown_navigation: None,
             document_navigation_url: None,
@@ -1416,6 +1420,7 @@ impl WebContents {
             desired_resize: None,
             resize_ack_pending: None,
             window_screen_rect: None,
+            screen_info: None,
             committed_url: None,
             shown_navigation: None,
             document_navigation_url: None,
@@ -3444,8 +3449,10 @@ impl WebContents {
         }
         self.entries_heard.clear();
         if let Some(window_screen_rect) = self.window_screen_rect {
-            self.main_handle()
-                .send(RendererMsg::UpdateScreenRects { window_screen_rect });
+            self.main_handle().send(RendererMsg::UpdateScreenRects {
+                window_screen_rect,
+                screen_info: self.screen_info,
+            });
         }
         // The DevTools sessions, before anything the new renderer loads
         // (Chromium reattaches them as the navigation is ready to commit,
@@ -4902,7 +4909,10 @@ impl WebContents {
                 is_focused_frame: false,
             });
         if let Some(window_screen_rect) = self.window_screen_rect {
-            handle.send(RendererMsg::UpdateScreenRects { window_screen_rect });
+            handle.send(RendererMsg::UpdateScreenRects {
+                window_screen_rect,
+                screen_info: self.screen_info,
+            });
         }
         let spec_host = FrameHost::new_local_root(
             Rc::clone(&target_instance),
@@ -6416,17 +6426,25 @@ impl WebContents {
     }
 
     /// `RenderWidgetHostImpl::SendScreenRects`: tells every live local root
-    /// where the browser window is on the screen and how big (CSS px), if that
-    /// changed.
-    pub fn set_window_screen_rect(&mut self, window_screen_rect: RectF) {
-        if self.window_screen_rect == Some(window_screen_rect) {
+    /// where the browser window is on the screen and how big (CSS px), along
+    /// with hosting monitor metrics, if either changed.
+    pub fn set_window_screen_rect(
+        &mut self,
+        window_screen_rect: RectF,
+        screen_info: Option<protocol::renderer::ScreenInfo>,
+    ) {
+        let screen_info = screen_info.map(protocol::renderer::ScreenInfo::sanitized);
+        if self.window_screen_rect == Some(window_screen_rect) && self.screen_info == screen_info {
             return;
         }
         self.window_screen_rect = Some(window_screen_rect);
+        self.screen_info = screen_info;
         for host in self.frame_tree.distinct_local_roots() {
             if !host.crashed {
-                host.handle
-                    .send(RendererMsg::UpdateScreenRects { window_screen_rect });
+                host.handle.send(RendererMsg::UpdateScreenRects {
+                    window_screen_rect,
+                    screen_info,
+                });
             }
         }
     }

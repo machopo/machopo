@@ -141,6 +141,8 @@ pub struct EventTargetImpl {
     pub(crate) wake_lock: Member<crate::WakeLockSentinelData>,
     /// A navigator's `connection`'s navigator (`navigator`).
     pub(crate) connection: Member<crate::Navigator>,
+    /// A screen's `orientation`'s screen (`screen`).
+    pub(crate) screen_orientation: Member<crate::Screen>,
     /// An `AbortSignal`'s state (`abort`).
     pub(crate) abort: Member<crate::AbortSignalData>,
     /// A `Worker`'s data (`worker`).
@@ -345,6 +347,8 @@ pub enum ObjectRef<'gc> {
     GeolocationPositionError(Gc<'gc, crate::GeolocationPositionError>),
     WakeLock(Gc<'gc, crate::WakeLock>),
     Scheduling(Gc<'gc, crate::Scheduling>),
+    Screen(Gc<'gc, crate::Screen>),
+    BarProp(Gc<'gc, crate::BarProp>),
     Storage(Gc<'gc, crate::Storage>),
     IdleDeadline(Gc<'gc, crate::IdleDeadline>),
     PerformanceTiming(Gc<'gc, crate::PerformanceTiming>),
@@ -435,6 +439,8 @@ impl<'gc> ObjectRef<'gc> {
             Self::GeolocationPositionError(object) => object.erase(),
             Self::WakeLock(object) => object.erase(),
             Self::Scheduling(object) => object.erase(),
+            Self::Screen(object) => object.erase(),
+            Self::BarProp(object) => object.erase(),
             Self::Storage(object) => object.erase(),
             Self::IdleDeadline(object) => object.erase(),
             Self::PerformanceTiming(object) => object.erase(),
@@ -644,6 +650,18 @@ impl<'gc> From<Gc<'gc, crate::WakeLock>> for ObjectRef<'gc> {
 impl<'gc> From<Gc<'gc, crate::Scheduling>> for ObjectRef<'gc> {
     fn from(object: Gc<'gc, crate::Scheduling>) -> Self {
         Self::Scheduling(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::Screen>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::Screen>) -> Self {
+        Self::Screen(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::BarProp>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::BarProp>) -> Self {
+        Self::BarProp(object)
     }
 }
 
@@ -1032,6 +1050,8 @@ pub enum ObjectRoot {
     GeolocationPositionError(Persistent<crate::GeolocationPositionError>),
     WakeLock(Persistent<crate::WakeLock>),
     Scheduling(Persistent<crate::Scheduling>),
+    Screen(Persistent<crate::Screen>),
+    BarProp(Persistent<crate::BarProp>),
     Storage(Persistent<crate::Storage>),
     IdleDeadline(Persistent<crate::IdleDeadline>),
     PerformanceTiming(Persistent<crate::PerformanceTiming>),
@@ -1123,6 +1143,8 @@ impl ObjectRoot {
             }
             Self::WakeLock(root) => ObjectRef::WakeLock(root.get(cx)),
             Self::Scheduling(root) => ObjectRef::Scheduling(root.get(cx)),
+            Self::Screen(root) => ObjectRef::Screen(root.get(cx)),
+            Self::BarProp(root) => ObjectRef::BarProp(root.get(cx)),
             Self::Storage(root) => ObjectRef::Storage(root.get(cx)),
             Self::IdleDeadline(root) => ObjectRef::IdleDeadline(root.get(cx)),
             Self::PerformanceTiming(root) => ObjectRef::PerformanceTiming(root.get(cx)),
@@ -1721,6 +1743,7 @@ impl<'gc> Cx<'_, 'gc> {
                 performance: None,
                 wake_lock: None,
                 connection: None,
+                screen_orientation: None,
                 abort: None,
                 worker: None,
                 offscreen_canvas: None,
@@ -2423,6 +2446,8 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::WakeLock(wake_lock) => self.wake_lock_wrapper_edge(wake_lock),
             ObjectRef::Scheduling(scheduling) => self.scheduling_wrapper_edge(scheduling),
+            ObjectRef::Screen(screen) => self.screen_wrapper_edge(screen),
+            ObjectRef::BarProp(bar_prop) => self.bar_prop_wrapper_edge(bar_prop),
             ObjectRef::Storage(storage) => self.storage_wrapper_edge(storage),
             ObjectRef::IdleDeadline(deadline) => self.idle_deadline_wrapper_edge(deadline),
             ObjectRef::PerformanceTiming(object) => self.performance_timing_wrapper_edge(object),
@@ -2559,6 +2584,8 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::Scheduling(scheduling) => {
                 ObjectRoot::Scheduling(Persistent::new(self.gc, scheduling))
             }
+            ObjectRef::Screen(screen) => ObjectRoot::Screen(Persistent::new(self.gc, screen)),
+            ObjectRef::BarProp(bar_prop) => ObjectRoot::BarProp(Persistent::new(self.gc, bar_prop)),
             ObjectRef::Storage(storage) => ObjectRoot::Storage(Persistent::new(self.gc, storage)),
             ObjectRef::IdleDeadline(deadline) => {
                 ObjectRoot::IdleDeadline(Persistent::new(self.gc, deadline))

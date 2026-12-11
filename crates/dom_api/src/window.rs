@@ -1,7 +1,7 @@
 //! `Window` (https://html.spec.whatwg.org/#the-window-object): a realm's
 //! global, its document and its `Location` (`location.rs`).
 
-use dom::{Cx, Location, NodeRef, ObjectRef, Window, WindowNamed};
+use dom::{Cx, DomString, Location, NodeRef, ObjectRef, Window, WindowNamed};
 use elise::Gc;
 
 use crate::declare::TypeDesc;
@@ -24,6 +24,24 @@ pub(crate) fn event<'gc>(
     this: Gc<'gc, Window>,
 ) -> Result<Option<Gc<'gc, dom::Event>>, ApiError> {
     Ok(cx.window_current_event(this))
+}
+
+/// Legacy `window.status` getter (HTML, initially `""`).
+pub(crate) fn status<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Window>,
+) -> Result<DomString, ApiError> {
+    Ok(cx.window_status(this))
+}
+
+/// Legacy `window.status` setter (HTML, stores the string without UI output).
+pub(crate) fn set_status<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Window>,
+    value: &str,
+) -> Result<(), ApiError> {
+    cx.set_window_status(this, value);
+    Ok(())
 }
 
 pub(crate) fn document<'gc>(
