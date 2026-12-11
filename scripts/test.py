@@ -474,9 +474,17 @@ def sync_third_party() -> bool:
 def revisions() -> dict[str, str]:
     """The commits of machopo and of the rusty_v8 fork the tests were built
     from, `+dirty` with uncommitted changes to tracked files: a failure
-    recorded days ago replays only on the same code."""
+    recorded days ago replays only on the same code. The fork's is its
+    checkout's when `ci.py fork rusty_v8` patched it in, else the commit
+    Cargo.toml pins."""
     result = {}
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import ci
+
     for name, path in (("machopo", ROOT), ("rusty_v8", ROOT.parent / "third_party" / "rusty_v8")):
+        if name == "rusty_v8" and name not in ci.patched_forks():
+            result[name] = ci.fork_pins()[name].ref[:12]
+            continue
         if not path.exists():
             result[name] = "missing"
             continue
@@ -2119,9 +2127,9 @@ def main() -> int:
     parser.epilog = "\n".join(f"--- {name} ---\n\n{p.format_help()}" for name, p in sub.choices.items())
 
     args = parser.parse_args()
-    # Every command builds machopo, which builds ../third_party's forks by path:
-    # on other commits than machopo's pins, the failures would be of other code.
-    # Putting back a killed mutation run's files builds nothing.
+    # The tests read ../third_party (WPT above all): on other commits than
+    # machopo's pins, the failures would be of other tests. Putting back a
+    # killed mutation run's files reads nothing.
     builds_forks = not (args.command == "mutate" and args.restore)
     if builds_forks and not sync_third_party():
         return 1

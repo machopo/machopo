@@ -67,11 +67,14 @@ driver = { path = "crates/driver" }
 # checkout of it that `python3 scripts/ci.py fork <name>` clones into
 # ../third_party and patches in (in the repo's parent's `.cargo/config.toml`),
 # and lands by moving the `rev` here to the fork's pushed commit.
-# Our rusty_v8 fork's `machopo` branch, next to the repo (see
-# ../third_party/rusty_v8/README.machopo.md). Pointer compression makes V8
-# check `Object::wrap` tags on unwrap. Linked from the fork's prebuilt
-# `_ptrcomp` library (`.cargo/config.toml`).
-v8 = { version = "=152.2.0", path = "../third_party/rusty_v8", features = ["v8_enable_pointer_compression"] }
+# Our rusty_v8 fork (github.com/wusyong/rusty_v8): a commit of its
+# `machopo-crate` branch, which the fork's CI made of a `machopo` commit
+# (its message's `Source:`) without V8's and Chromium's submodules, and
+# which names the release whose prebuilt `_ptrcomp` library the build
+# script downloads (`machopo-prebuilt-tag`; the mirror is in
+# `.cargo/config.toml`). Pointer compression makes V8 check `Object::wrap`
+# tags on unwrap.
+v8 = { version = "=152.2.0", git = "https://github.com/wusyong/rusty_v8", rev = "44a64b1524d873230f74629441db036aa6ba29fb", features = ["v8_enable_pointer_compression"] }
 # wasm scripts, in `dom_wasm` only: our fork (github.com/wusyong/wasmtime, its
 # `machopo` branch, from upstream's tag v50.0.1), with elise as a collector (`gc-elise`: `dom_wasm`
 # chooses it, its stores borrowing the DOM's heap). Pinned: the Component Model's async ABI

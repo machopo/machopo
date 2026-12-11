@@ -13,7 +13,7 @@ description: >-
 
 - **Speedometer（`bench.py speedometer`）與 `blink-perf` 平常不量，只在使用者明確要求時跑**：RFC 的測試計畫也不排量測。
 - 動到 binding 或每次呼叫 DOM 都會走到的路時，該段結束跑一次 `python3 scripts/bench.py calls`（Linux）比對每次呼叫的指令數。
-- 比較兩個版本（`--against REV`）時，確保 `REV` 的 `third_party.toml` 與 `.cargo/config.toml` 和工作目錄一致，且不要共用同一個 `target/` 目錄。
+- 比較兩個版本（`--against REV`）時，確保 `REV` 的 `third_party.toml` 和工作目錄一致，且不要共用同一個 `target/` 目錄。
 - Windows 上跑 Speedometer 完要先核對 Chrome 的總時間，排除 Chrome 偶發整段變慢的異常（見 `docs/benchmarks.md`）。
 - 量到的正式數字記在對應 RFC 的 `progress.md`。
 

@@ -3,9 +3,9 @@
 wasm guests.
 
     python scripts/ci.py v8        # build V8 (debug and release) from our rusty_v8 fork, to work on the fork
-    python scripts/ci.py third-party  # sync ../third_party (rusty_v8, WPT) to the commits machopo pins
+    python scripts/ci.py third-party  # sync ../third_party (WPT, Speedometer) to the commits machopo pins
     python scripts/ci.py fork [NAME] [--off]
-                                      # check out a fork (taffy, vello, wasmtime) to work on, and build
+                                      # check out a fork (rusty_v8, taffy, vello, wasmtime) to work on, and build
                                       # machopo against it; --off: against the commit Cargo.toml pins again
     python scripts/ci.py patches NAME # export a fork's commits since its upstream to patches/NAME
     python scripts/ci.py guests    # rebuild the wasm guests (C) with wasi-sdk and wit-bindgen
@@ -86,10 +86,16 @@ def cmd_v8(args: argparse.Namespace) -> int:
     prebuilt while `RUSTY_V8_ARCHIVE` points there. Builds a debug V8 (with
     V8's `DCHECK`s, for `V8_FORCE_DEBUG=1`) and a release one (what every
     other build links), or only the one `--profile` names. Only for working
-    on the fork before it is released; needs all of its submodules. Builds
+    on the fork before it is released, in its checkout (`fork rusty_v8`,
+    which checks out all of its submodules). Builds
     in `../third_party/rusty_v8_build`, so ninja rebuilds only what changed;
     with sccache on the `PATH`, V8 compiles through it, so a build directory
     removed since comes back mostly from its cache."""
+    # Cargo builds the crate commit Cargo.toml pins, which has none of V8's
+    # build: the fork's checkout has to be patched in.
+    if "rusty_v8" not in patched_forks():
+        print("V8 is built from the fork's checkout: `python scripts/ci.py fork rusty_v8` first")
+        return 1
     env = {**os.environ, "V8_FROM_SOURCE": "1", "CARGO_TARGET_DIR": str(V8_BUILD)}
     if not (env.get("SCCACHE") or env.get("CCACHE") or shutil.which("sccache") or shutil.which("ccache")):
         print(f"No sccache or ccache: if {V8_BUILD} is removed, V8 is built again from scratch (`brew install sccache`)")
@@ -149,10 +155,6 @@ class Pin:
     ref: str
     submodules: list[str] = field(default_factory=list)
     byte_exact: bool = False
-    # rusty_v8's release tag, whose prebuilt V8 machopo links, when `ref` is a
-    # commit past it: then the commits since the tag may change only what
-    # isn't in the prebuilt (`PAST_PREBUILT`).
-    prebuilt_tag: str | None = None
     # A folder of the repository rather than a checkout of it: what gitiles
     # gives of it at `ref` as a tarball (`sync_archive`).
     archive: str | None = None
@@ -168,11 +170,16 @@ class Fork:
     workspace dependency whose `git` and `rev` pin it, the crates of it
     machopo depends on (each's directory in the fork, which `fork` patches
     it to), and the submodules its own tests need (`.gitmodules` keeps them
-    out of Cargo's checkout)."""
+    out of Cargo's checkout), or all of them, recursively. A fork pinned by
+    a crate commit (rusty_v8's: a commit of only what the prebuilt V8
+    needs, made of a `machopo` commit, which its message names) is worked
+    on at that `machopo` commit."""
 
     dependency: str
     crates: dict[str, str]
     submodules: list[str] = field(default_factory=list)
+    all_submodules: bool = False
+    crate_commits: bool = False
 
 
 FORKS = {
@@ -183,7 +190,12 @@ FORKS = {
         {"wasmtime": "crates/wasmtime", "wasmtime-wasi": "crates/wasi"},
         ["tests/spec_testsuite", "tests/component-model"],
     ),
+    # V8 and Chromium's build, to build V8 from source (`v8`).
+    "rusty_v8": Fork("v8", {"v8": "."}, all_submodules=True, crate_commits=True),
 }
+# Where a crate commit names the release whose prebuilt V8 it goes with
+# (the fork's `build.rs` reads it).
+PREBUILT_TAG_FILE = "machopo-prebuilt-tag"
 
 
 def fork_pins(manifest: Path | None = None) -> dict[str, Pin]:
@@ -209,34 +221,18 @@ def fork_pins(manifest: Path | None = None) -> dict[str, Pin]:
         pins[name] = Pin(
             repository,
             rev,
-            fork.submodules,
             upstream=upstream.get("upstream"),
             upstream_rev=upstream.get("upstream_rev"),
         )
     return pins
 
 
-# What the fork's commits past its release tag may change: its Rust and its
-# docs, which machopo builds or reads from the checkout, its CI, which only
-# builds the next release, and what git tracks of the build's own files
-# (`.gitignore`, a `gen/*.sum` taken out of the repository). Anything else (the C++ glue, `Cargo.toml`'s
-# features, which pick the build of V8, the `v8` submodule) is in the
-# prebuilt V8, so it needs a new release.
-PAST_PREBUILT = re.compile(r"\.github/.*|.*\.(rs|md)|\.gitignore|gen/[^/]*\.sum")
-
-
 def third_party_pins() -> dict[str, Pin]:
-    """Each project in `../third_party` that Cargo doesn't fetch. WPT's,
-    Speedometer's and Blink's perf tests' from `third_party.toml`; rusty_v8's repository and release tag from
-    `RUSTY_V8_MIRROR` and `RUSTY_V8_MIRROR_TAG` in `.cargo/config.toml`, so
-    its source matches the prebuilt V8, and its commit from
-    `third_party.toml` when one is past the tag (else the tag). Only
-    rusty_v8's `v8` submodule: `bindings`' build script reads V8's sources;
-    the V8 library itself is downloaded."""
+    """Each project in `../third_party` that Cargo doesn't fetch (WPT,
+    Speedometer, Blink's perf tests), from `third_party.toml`."""
     import tomllib
 
     pins = tomllib.loads((ROOT / "third_party.toml").read_text(encoding="utf-8"))
-    rusty_v8 = pins.pop("rusty_v8", {})
     # The git dependencies' upstream commits (`fork_pins`).
     pins = {name: pin for name, pin in pins.items() if name not in FORKS}
     result = {
@@ -250,13 +246,6 @@ def third_party_pins() -> dict[str, Pin]:
         )
         for name, pin in pins.items()
     }
-    config = (ROOT / ".cargo" / "config.toml").read_text(encoding="utf-8")
-    mirror = re.search(r'^RUSTY_V8_MIRROR = "([^"]+)/releases/download"', config, re.M)
-    tag = re.search(r'^RUSTY_V8_MIRROR_TAG = "([^"]+)"', config, re.M)
-    if not mirror or not tag:
-        raise SystemExit(".cargo/config.toml has no RUSTY_V8_MIRROR / RUSTY_V8_MIRROR_TAG")
-    rev = rusty_v8.get("rev")
-    result["rusty_v8"] = Pin(mirror.group(1), rev or tag.group(1), ["v8"], prebuilt_tag=tag.group(1) if rev else None)
     return result
 
 
@@ -338,47 +327,14 @@ def git(cwd: Path, *args: str, check: bool = True) -> str:
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
-def past_prebuilt_problems(name: str, path: Path, tag: str, commit: str) -> list[str]:
-    """Why `commit` can't be built with `tag`'s prebuilt V8, if it can't:
-    it doesn't descend from the tag, or changes since it what the prebuilt
-    holds."""
-    if not git(path, "rev-parse", "--verify", "--quiet", f"{tag}^{{commit}}", check=False):
-        return [f"{name}: the release tag {tag} is not in {path}; `git -C {path} fetch origin tag {tag}`"]
-    ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", tag, commit], cwd=path, capture_output=True)
-    if ancestor.returncode != 0:
-        return [f"{name}: {commit[:12]} doesn't descend from the release tag {tag}, whose prebuilt V8 machopo links"]
-    changed = git(path, "diff", "--name-only", tag, commit).splitlines()
-    beyond = [file for file in changed if not PAST_PREBUILT.fullmatch(file)]
-    if beyond:
-        return [
-            f"{name}: {', '.join(beyond)} changed since {tag}, and the prebuilt V8 holds them: "
-            "publish a new release and move RUSTY_V8_MIRROR_TAG to it (see the fork's README.machopo.md)"
-        ]
-    return []
-
-
 def fetch_pin(path: Path, pin: Pin, shallow: bool) -> None:
-    """Fetches the commit (or tag) `pin` names into the checkout at `path`,
-    and rusty_v8's release tag with it. Shallowly into a shallow checkout
-    (one this script cloned), whole into a whole one: a `--depth` would
-    make a fork someone works on shallow."""
+    """Fetches the commit (or tag) `pin` names into the checkout at `path`:
+    shallowly into a shallow checkout (one this script cloned), whole into
+    a whole one."""
     ref = pin.ref
     # A tag is fetched as itself, so it resolves like in a full clone.
     target = ref if re.fullmatch(r"[0-9a-f]{40}", ref) else f"refs/tags/{ref}:refs/tags/{ref}"
-    tag = pin.prebuilt_tag
-    if not shallow:
-        if tag:
-            git(path, "fetch", "--quiet", "origin", f"refs/tags/{tag}:refs/tags/{tag}")
-        git(path, "fetch", "--quiet", "origin", target)
-    elif tag:
-        # The tag, then the commits since it down to the tag's own
-        # (`--shallow-exclude` alone stops short of it), so the checks
-        # can tell the commit descends from the tag.
-        git(path, "fetch", "--quiet", "--depth", "1", "origin", f"refs/tags/{tag}:refs/tags/{tag}")
-        git(path, "fetch", "--quiet", f"--shallow-exclude={tag}", "origin", ref)
-        git(path, "fetch", "--quiet", "--deepen=1", "origin", ref)
-    else:
-        git(path, "fetch", "--quiet", "--depth", "1", "origin", target)
+    git(path, "fetch", "--quiet", *(["--depth", "1"] if shallow else []), "origin", target)
 
 
 def update_submodules(path: Path, pin: Pin) -> None:
@@ -585,13 +541,10 @@ def cmd_third_party(args: argparse.Namespace) -> int:
     A checkout that holds work of its own (changes not committed, or a
     commit its `origin` doesn't have) is left as it is, with why; push the
     work and move machopo's pin to it, or put it aside. Then checks that a
-    rusty_v8 commit past the release tag changes only what the prebuilt V8
-    doesn't hold (the fork's Rust and docs), unless `RUSTY_V8_ARCHIVE` is
-    set: builds then link a V8 built locally from the checkout; and that a
     git dependency's fork with an `upstream_rev` is that commit and its
     patches in `patches/<name>/` (`fork_patch_problems`). Names the forks
-    `fork` patched in. Every `test.py` command runs this first: each builds
-    machopo, which builds rusty_v8 by path and reads WPT."""
+    `fork` patched in. Every `test.py` command runs this first: the tests
+    read WPT."""
     problems = []
     for name, pin in third_party_pins().items():
         ref = pin.ref
@@ -604,7 +557,7 @@ def cmd_third_party(args: argparse.Namespace) -> int:
             clone_pin(path, pin)
         shallow = git(path, "rev-parse", "--is-shallow-repository") == "true"
         want = git(path, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
-        if not want or (pin.prebuilt_tag and not git(path, "tag", "--list", pin.prebuilt_tag)):
+        if not want:
             try:
                 fetch_pin(path, pin, shallow)
             except SystemExit as error:
@@ -627,13 +580,6 @@ def cmd_third_party(args: argparse.Namespace) -> int:
             git(path, "checkout", "--quiet", "--detach", want)
             update_submodules(path, pin)
         problems += patch_problems(name, path, pin, PATCHES / name)
-        if want and pin.prebuilt_tag:
-            if os.environ.get("RUSTY_V8_ARCHIVE"):
-                # Builds link a V8 built locally (`ci.py v8`) instead of the
-                # tag's prebuilt, so the commit may change what it holds.
-                print(f"{name}: RUSTY_V8_ARCHIVE is set, so {want[:12]} may change what {pin.prebuilt_tag}'s prebuilt V8 holds")
-            else:
-                problems += past_prebuilt_problems(name, path, pin.prebuilt_tag, want)
         if pin.byte_exact and git(path, "config", "--get", "core.autocrlf", check=False) in ("true", "input"):
             problems.append(
                 f"{name}: core.autocrlf converts line endings in {path}, but its files must be upstream's; "
@@ -653,7 +599,7 @@ def cmd_third_party(args: argparse.Namespace) -> int:
     for problem in problems:
         print(problem)
     if not problems:
-        print("third_party matches third_party.toml, the forks' patches and RUSTY_V8_MIRROR_TAG")
+        print("third_party matches third_party.toml, and the forks' patches the commits Cargo.toml pins")
     return 1 if problems else 0
 
 
@@ -754,24 +700,75 @@ def checkout_for_work(name: str, pin: Pin) -> str | None:
     is fetched whole if shallow (the old `third-party`'s), and otherwise left
     where it is. Says where it is against the pin."""
     path = THIRD_PARTY / name
+    fork = FORKS[name]
     if not path.exists():
         print(f"{name}: cloning {pin.repository} into {path}")
         path.parent.mkdir(parents=True, exist_ok=True)
         git(path.parent, "clone", "--quiet", "--branch", "machopo", pin.repository, name)
-        if git(path, "rev-parse", "HEAD") != pin.ref:
-            print(f"{name}: its machopo branch is past {pin.ref[:12]}, which machopo pins: checking that out")
-            git(path, "checkout", "--quiet", "--detach", pin.ref)
+        want = pinned_source(name, path, pin)
+        if git(path, "rev-parse", "HEAD") != want:
+            print(f"{name}: its machopo branch is past {want[:12]}, which machopo pins: checking that out")
+            git(path, "checkout", "--quiet", "--detach", want)
     elif not (path / ".git").exists():
         return f"{name}: {path} isn't a git checkout"
     elif git(path, "rev-parse", "--is-shallow-repository") == "true":
         print(f"{name}: fetching the whole of {path}'s history (it is shallow)")
         git(path, "fetch", "--quiet", "--unshallow", "origin")
-    for submodule in pin.submodules:
+    want = pinned_source(name, path, pin)
+    # V8 and some of Chromium's have paths past Windows' 260-character limit.
+    update = ["-c", "core.longpaths=true", "submodule", "update", "--init", "--checkout", "--depth", "1"]
+    if fork.all_submodules and missing_submodules(path):
+        print(f"{name}: checking out its submodules (V8's and Chromium's: a few GB)")
+        # Without `--checkout`: one `.gitmodules` says `update = none` for
+        # (rusty_v8's Windows-only `tools/win`) stays out.
+        git(path, *[arg for arg in update if arg != "--checkout"], "--recursive")
+    for submodule in fork.submodules:
         directory = path / submodule
         if not directory.is_dir() or not any(directory.iterdir()):
-            git(path, "-c", "core.longpaths=true", "submodule", "update", "--init", "--checkout", "--depth", "1", submodule)
-    print(f"{name}: {path} is {checkout_against_pin(path, pin.ref)}")
+            git(path, *update, submodule)
+    print(f"{name}: {path} is {checkout_against_pin(path, want)}")
+    if fork.crate_commits:
+        tag = git(path, "show", f"{pin.ref}:{PREBUILT_TAG_FILE}")
+        print(
+            f"{name}: the checkout has no {PREBUILT_TAG_FILE}, which Cargo.toml's crate commit has: build with "
+            f"RUSTY_V8_MIRROR_TAG={tag} set (the prebuilt V8 it goes with), or with a V8 built from it "
+            "(`python scripts/ci.py v8`, then RUSTY_V8_ARCHIVE)"
+        )
     return None
+
+
+def missing_submodules(path: Path) -> list[str]:
+    """The submodules of the checkout at `path` that aren't checked out
+    (`git submodule status` marks them with a `-`), but for those its
+    `.gitmodules` says `update = none` for."""
+    names = git(path, "config", "-f", ".gitmodules", "--get-regexp", r"\.path$", check=False).splitlines()
+    skipped = {
+        line.split()[1]
+        for line in names
+        if git(path, "config", "-f", ".gitmodules", line.split()[0].removesuffix(".path") + ".update", check=False)
+        == "none"
+    }
+    return [
+        line.split()[1]
+        for line in git(path, "submodule", "status").splitlines()
+        if line.startswith("-") and line.split()[1] not in skipped
+    ]
+
+
+def pinned_source(name: str, path: Path, pin: Pin) -> str:
+    """The `machopo` commit machopo builds of the fork: the commit Cargo.toml
+    pins, or, for a fork pinned by a crate commit, the commit it was made
+    of, which its message names (`Source:`), fetched into the checkout at
+    `path` if it hasn't it."""
+    if not FORKS[name].crate_commits:
+        return pin.ref
+    if not has_commit(path, pin.ref):
+        fetch_commit(path, pin.ref)
+    message = git(path, "log", "-1", "--format=%B", pin.ref)
+    found = re.search(r"^Source: ([0-9a-f]{40})$", message, re.M)
+    if not found:
+        raise SystemExit(f"{name}: {pin.ref[:12]}, which Cargo.toml pins, names no `Source:` commit")
+    return found.group(1)
 
 
 def checkout_against_pin(path: Path, rev: str) -> str:
@@ -802,7 +799,14 @@ def cmd_fork(args: argparse.Namespace) -> int:
         patched = patched_forks()
         for name, pin in pins.items():
             path = THIRD_PARTY / name
-            where = checkout_against_pin(path, pin.ref) if (path / ".git").exists() else "not checked out"
+            try:
+                where = (
+                    checkout_against_pin(path, pinned_source(name, path, pin))
+                    if (path / ".git").exists()
+                    else "not checked out"
+                )
+            except SystemExit as error:
+                where = f"against its pin unknown: {error}"
             print(f"{name}: {'patched in' if name in patched else 'from Cargo.toml'}; {path} {where}")
         return 0
     name = args.name
@@ -832,7 +836,8 @@ def cmd_fork(args: argparse.Namespace) -> int:
         return 1
     print(
         f"{name}: machopo builds against {THIRD_PARTY / name} ({PARENT_CONFIG}); Cargo.lock changes while it does, "
-        f"so don't commit that. Land a change by pushing the fork and moving `rev` in Cargo.toml to it, then "
+        f"so don't commit that. Land a change by pushing the fork and moving `rev` in Cargo.toml to "
+        f"{'the crate commit its CI makes of it (README.machopo.md)' if FORKS[name].crate_commits else 'it'}, then "
         f"`python scripts/ci.py fork --off {name}`"
     )
     return 0
@@ -966,12 +971,12 @@ def main() -> int:
     v8.set_defaults(func=cmd_v8)
     third_party = sub.add_parser(
         "third-party",
-        help="sync ../third_party to the commits machopo pins (rusty_v8, WPT, Speedometer), leaving work of its own",
+        help="sync ../third_party to the commits machopo pins (WPT, Speedometer, Blink's perf tests), leaving work of its own",
     )
     third_party.set_defaults(func=cmd_third_party)
     fork = sub.add_parser(
         "fork",
-        help="check out a fork Cargo fetches (taffy, vello, wasmtime) to work on, and build machopo against it",
+        help="check out a fork Cargo fetches (rusty_v8, taffy, vello, wasmtime) to work on, and build machopo against it",
     )
     fork.add_argument("name", nargs="?", help="the fork; none: say which are patched in, and their checkouts")
     fork.add_argument("--off", action="store_true", help="build against the commit Cargo.toml pins again")

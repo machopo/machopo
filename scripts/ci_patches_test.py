@@ -399,16 +399,72 @@ class Forks(unittest.TestCase):
         commit(data, {"case.wast": b"(module)\n"}, "A case")
         # A local submodule's clone is refused unless allowed (git 2.38).
         allow = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.file.allow", "GIT_CONFIG_VALUE_0": "always"}
-        with mock.patch.dict(ci.os.environ, allow):
+        forks = {"fork": ci.Fork("fork", {"fork": "."}, ["tests/data"])}
+        with mock.patch.dict(ci.os.environ, allow), mock.patch.object(ci, "FORKS", forks):
             git(self.remote, "submodule", "add", "-q", data.as_uri(), "tests/data")
             git(self.remote, "config", "-f", ".gitmodules", "submodule.tests/data.update", "none")
             head = commit(self.remote, {}, "Add the test data, as update = none")
-            out = io.StringIO()
-            pins = {"fork": ci.Pin(self.url, head, ["tests/data"])}
-            with mock.patch.object(ci, "fork_pins", return_value=pins), contextlib.redirect_stdout(out):
-                code = ci.cmd_fork(argparse.Namespace(name="fork", off=False))
-        self.assertEqual(code, 0, out.getvalue())
+            code, out = self.fork(head)
+        self.assertEqual(code, 0, out)
         self.assertTrue((self.third_party / "fork" / "tests" / "data" / "case.wast").exists())
+
+    def crate_commit(self, message: str) -> str:
+        """A crate commit of the fork's `machopo` head, as the fork's
+        workflow makes one: only the crate's files and the release's tag,
+        on a branch of its own."""
+        git(self.remote, "switch", "-q", "--orphan", "machopo-crate")
+        crate = commit(self.remote, {"machopo-prebuilt-tag": b"machopo-v1-1\n"}, message)
+        git(self.remote, "switch", "-q", "-f", "machopo")
+        return crate
+
+    def test_a_fork_pinned_by_a_crate_commit_is_worked_on_at_its_source(self) -> None:
+        crate = self.crate_commit(f"Crate of it\n\nSource: {self.head}\nPrebuilt: machopo-v1-1\n")
+        commit(self.remote, {"src/lib.rs": b"fn a() { /* not pinned yet */ }\n"}, "Change a again")
+        forks = {"fork": ci.Fork("fork", {"fork": "."}, crate_commits=True)}
+        with mock.patch.object(ci, "FORKS", forks):
+            code, out = self.fork(crate)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(git(self.third_party / "fork", "rev-parse", "HEAD"), self.head)
+            self.assertIn("RUSTY_V8_MIRROR_TAG=machopo-v1-1", out)
+            self.assertIn(f"at {self.head[:12]}, which Cargo.toml pins", self.fork(crate, name=None)[1])
+
+    def test_a_crate_commit_that_names_no_source_is_told(self) -> None:
+        crate = self.crate_commit("Crate of it\n")
+        forks = {"fork": ci.Fork("fork", {"fork": "."}, crate_commits=True)}
+        with mock.patch.object(ci, "FORKS", forks), self.assertRaises(SystemExit) as raised:
+            self.fork(crate)
+        self.assertIn("no `Source:`", str(raised.exception))
+
+    def test_all_submodules_are_checked_out_for_a_fork_that_needs_them(self) -> None:
+        data = self.root / "data"
+        data.mkdir()
+        git(data, "init", "-q", "-b", "main")
+        commit(data, {"case.wast": b"(module)\n"}, "A case")
+        allow = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.file.allow", "GIT_CONFIG_VALUE_0": "always"}
+        forks = {"fork": ci.Fork("fork", {"fork": "."}, all_submodules=True)}
+        with mock.patch.dict(ci.os.environ, allow), mock.patch.object(ci, "FORKS", forks):
+            git(self.remote, "submodule", "add", "-q", data.as_uri(), "deps/data")
+            git(self.remote, "submodule", "add", "-q", data.as_uri(), "deps/windows")
+            git(self.remote, "config", "-f", ".gitmodules", "submodule.deps/windows.update", "none")
+            head = commit(self.remote, {}, "Add a dependency, and one only Windows needs")
+            code, out = self.fork(head)
+            self.assertEqual(code, 0, out)
+            self.assertIn("checking out its submodules", out)
+            checkout = self.third_party / "fork"
+            self.assertTrue((checkout / "deps" / "data" / "case.wast").exists())
+            self.assertFalse((checkout / "deps" / "windows" / "case.wast").exists())
+            # Nothing left to check out, the one left out included.
+            self.assertEqual(ci.missing_submodules(checkout), [])
+            self.assertNotIn("checking out its submodules", self.fork(head)[1])
+
+    def test_v8_is_built_from_the_checkout_patched_in_only(self) -> None:
+        out = io.StringIO()
+        # Nothing is built, whatever it decides.
+        build = mock.Mock(side_effect=AssertionError("it built V8"))
+        with mock.patch.object(ci.subprocess, "run", build), contextlib.redirect_stdout(out):
+            code = ci.cmd_v8(argparse.Namespace(profile="both"))
+        self.assertEqual(code, 1)
+        self.assertIn("ci.py fork rusty_v8", out.getvalue())
 
     def test_an_unknown_fork_is_told(self) -> None:
         code, out = self.fork(self.head, name="other")
@@ -427,7 +483,8 @@ class Pins(unittest.TestCase):
             self.assertEqual(fork_pin.repository, f"https://github.com/wusyong/{name}")
             self.assertRegex(fork_pin.ref, r"^[0-9a-f]{40}$")
         self.assertTrue(pins["taffy"].upstream_rev)
-        self.assertEqual(pins["wasmtime"].submodules, ["tests/spec_testsuite", "tests/component-model"])
+        self.assertEqual(ci.FORKS["wasmtime"].submodules, ["tests/spec_testsuite", "tests/component-model"])
+        self.assertTrue(ci.FORKS["rusty_v8"].crate_commits)
         self.assertFalse(set(ci.FORKS) & set(ci.third_party_pins()))
         self.assertIn("wpt", ci.third_party_pins())
 

@@ -164,8 +164,9 @@ class ForkPaths(unittest.TestCase):
             with mock.patch.object(sanity, "ROOT", root), mock.patch.object(sanity, "THIRD_PARTY", third_party):
                 self.assertTrue(sanity.path_exists("../third_party/taffy/README.machopo.md", doc))
                 self.assertTrue(sanity.path_exists("../third_party/vello", doc))
+                self.assertTrue(sanity.path_exists("../third_party/rusty_v8/README.machopo.md", doc))
                 # Not a fork Cargo fetches: it has to be there.
-                self.assertFalse(sanity.path_exists("../third_party/rusty_v8/README.machopo.md", doc))
+                self.assertFalse(sanity.path_exists("../third_party/speedometer/README.md", doc))
                 self.assertFalse(sanity.path_exists("../third_party/wpt/missing.html", doc))
                 # Checked out: what it names has to be in it.
                 (third_party / "taffy").mkdir()

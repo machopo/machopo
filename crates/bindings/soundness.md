@@ -1,6 +1,6 @@
 # `bindings` 的 soundness
 
-這份文件說明 `bindings` 為什麼不會讓 safe code 造成 undefined behavior：要保證什麼、依賴哪些假設、用什麼方式守住、哪裡還沒辦法保證，以及修改時要審查什麼。範圍包括 rusty_v8 fork（`../third_party/rusty_v8`）裡我們改的部分：GC 物件指向 JS 值的 slot（`v8::cppgc::TracedSlot`）、新物件的初始化，和 elise 的 heap 和 V8 一起標的 `v8::machopo`（連同它的 V8 fork 裡的 patch，`v8/include/v8-machopo.h`）。elise 的 heap 本身的論證在 elise 的 repo 裡的 docs/soundness.md。
+這份文件說明 `bindings` 為什麼不會讓 safe code 造成 undefined behavior：要保證什麼、依賴哪些假設、用什麼方式守住、哪裡還沒辦法保證，以及修改時要審查什麼。範圍包括 rusty_v8 fork（[github.com/wusyong/rusty_v8](https://github.com/wusyong/rusty_v8)，`python3 scripts/ci.py fork rusty_v8` 拉到 `../third_party` 底下）裡我們改的部分：GC 物件指向 JS 值的 slot（`v8::cppgc::TracedSlot`）、新物件的初始化，和 elise 的 heap 和 V8 一起標的 `v8::machopo`（連同它的 V8 fork 裡的 patch，`v8/include/v8-machopo.h`）。elise 的 heap 本身的論證在 elise 的 repo 裡的 docs/soundness.md。
 
 假設和不變式的編號不連續：留下的沿用原本的編號，程式碼的註解照這些編號引用。
 

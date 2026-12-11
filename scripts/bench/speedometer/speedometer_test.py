@@ -2240,7 +2240,7 @@ class CompareTests(unittest.TestCase):
         with mock.patch.object(common, "git_show", side_effect=lambda rev, path: other[path]):
             self.assertEqual(len(speedometer.against_problems("HEAD~1")), 1)
         with mock.patch.object(common, "git_show", return_value=None):
-            self.assertEqual(len(speedometer.against_problems("nothing")), 2)
+            self.assertEqual(len(speedometer.against_problems("nothing")), 1)
 
     def test_each_suites_medians_ranges_and_changes(self):
         def run(cycles, instructions, leaves):

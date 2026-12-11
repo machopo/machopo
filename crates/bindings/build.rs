@@ -5,15 +5,15 @@
 //! The slot type itself (`v8::cppgc::TracedSlot`) lives in our fork, so a
 //! changed signature there is a compile error, not something to check here.
 //!
-//! This finds the `v8` crate's sources through the workspace's path
-//! dependency (our fork), or the cargo registry. Set `MACHOPO_V8_CRATE_DIR` to
-//! override.
+//! This finds the `v8` crate's sources where its build script says the
+//! crate is (`DEP_V8_ROOT`). Set `MACHOPO_V8_CRATE_DIR` to override.
 
 use std::env;
 use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=MACHOPO_V8_CRATE_DIR");
+    println!("cargo:rerun-if-env-changed=DEP_V8_ROOT");
     let v8_crate = v8_crate_dir();
     check(&v8_crate);
 }
@@ -135,70 +135,17 @@ fn normalize(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The `v8` crate's directory when the workspace depends on it by path
-/// (our rusty_v8 fork, `../third_party/rusty_v8`): the `path = "..."` of
-/// the `v8 = ...` line in the workspace's `Cargo.toml`.
-fn v8_path_dependency() -> Option<PathBuf> {
-    let workspace = Path::new(&env::var("CARGO_MANIFEST_DIR").ok()?).join("../..");
-    let manifest = workspace.join("Cargo.toml");
-    println!("cargo:rerun-if-changed={}", manifest.display());
-    let text = std::fs::read_to_string(&manifest).ok()?;
-    let line = text.lines().find(|l| l.trim_start().starts_with("v8 ="))?;
-    let path = line.split("path = \"").nth(1)?.split('"').next()?;
-    Some(workspace.join(path))
-}
-
+/// The `v8` crate's directory, which its build script gives its dependents
+/// (our fork says `links = "v8"`): a git checkout of the fork's crate
+/// commit, or a checkout of the fork itself patched in to work on it.
 fn v8_crate_dir() -> PathBuf {
     if let Some(dir) = env::var_os("MACHOPO_V8_CRATE_DIR") {
         return PathBuf::from(dir);
     }
-    if let Some(dir) = v8_path_dependency() {
-        return dir;
+    match env::var_os("DEP_V8_ROOT") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => panic!(
+            "the v8 crate gave no DEP_V8_ROOT (our fork's build script does); set MACHOPO_V8_CRATE_DIR"
+        ),
     }
-    let version = v8_version();
-    let cargo_home = env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os("USERPROFILE")
-                .or_else(|| env::var_os("HOME"))
-                .map(|h| Path::new(&h).join(".cargo"))
-        })
-        .expect("can't locate CARGO_HOME; set MACHOPO_V8_CRATE_DIR");
-    let registry = cargo_home.join("registry").join("src");
-    let entries = std::fs::read_dir(&registry).unwrap_or_else(|e| {
-        panic!(
-            "reading {}: {e}; set MACHOPO_V8_CRATE_DIR",
-            registry.display()
-        )
-    });
-    for entry in entries.flatten() {
-        let candidate = entry.path().join(format!("v8-{version}"));
-        if candidate
-            .join("v8")
-            .join("include")
-            .join("v8-cppgc.h")
-            .exists()
-        {
-            return candidate;
-        }
-    }
-    panic!(
-        "v8-{version} sources not found under {}; set MACHOPO_V8_CRATE_DIR",
-        registry.display()
-    );
-}
-
-/// The exact `v8` version pinned in the workspace manifest (`v8 = "=X"`).
-fn v8_version() -> String {
-    let manifest = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../Cargo.toml");
-    println!("cargo:rerun-if-changed={}", manifest.display());
-    let text = std::fs::read_to_string(&manifest).expect("reading workspace Cargo.toml");
-    text.lines()
-        .find_map(|line| {
-            line.trim()
-                .strip_prefix("v8 = \"=")?
-                .strip_suffix('"')
-                .map(str::to_owned)
-        })
-        .expect("workspace Cargo.toml pins `v8 = \"=X.Y.Z\"`")
 }

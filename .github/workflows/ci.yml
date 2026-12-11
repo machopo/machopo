@@ -34,13 +34,16 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-      # `sanity.py docs` reads ../third_party too, so the setup syncs it.
       - uses: ./.github/actions/setup
         with:
           cache: lint
           save-cache: "true"
+          third-party: "false"
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # After the build, which doesn't need it: `sanity.py docs` reads
+      # ../third_party.
+      - run: python3 scripts/ci.py third-party
       - run: python3 scripts/sanity.py unsafe
       - run: python3 scripts/sanity.py deps
       - run: python3 scripts/sanity.py spans

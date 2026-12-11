@@ -743,8 +743,9 @@ def content_type(file: Path) -> str:
 # `../third_party` is the same checkouts.
 AGAINST = ROOT.parent / "machopo-against"
 
-# The files that pin `../third_party`, which both versions build from.
-PIN_FILES = ("third_party.toml", ".cargo/config.toml")
+# The files that pin `../third_party`, which both versions read from (the
+# forks are git dependencies: each version's Cargo.toml fetches its own).
+PIN_FILES = ("third_party.toml",)
 
 
 def git_show(rev: str, path: str) -> str | None:

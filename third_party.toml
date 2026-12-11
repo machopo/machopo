@@ -1,22 +1,18 @@
 # The commits of the projects machopo tests against that Cargo doesn't fetch,
 # checked out next to the repo in `../third_party/<name>`: upstream WPT,
-# Speedometer and Blink's perf tests (read in place, never changed), and
-# rusty_v8 (Cargo.toml depends on it by path). `python scripts/ci.py
-# third-party` clones them there at these commits, or checks that the
+# Speedometer and Blink's perf tests (read in place, never changed).
+# `python scripts/ci.py third-party` clones them there at these commits, or
+# checks that the
 # existing checkouts match; a project with `archive` is the folder of that
 # path in the repository at `rev`, downloaded rather than cloned.
 #
-# Our other forks (taffy, vello, wasmtime) are git dependencies, pinned by
+# Our forks (rusty_v8, taffy, vello, wasmtime) are git dependencies, pinned by
 # their `rev` in Cargo.toml (`python scripts/ci.py fork <name>` checks one
 # out to work on). A fork here with `upstream_rev` is that upstream commit and
 # the patches in `patches/<name>/`, which `ci.py third-party` checks give the
 # pinned commit's tree and `python scripts/ci.py patches <name>` exports from
 # the checkout. machopo's own projects, elise and sunaba, aren't here: they
 # are crates.io releases, which Cargo.lock pins.
-#
-# rusty_v8's repository and release tag are `RUSTY_V8_MIRROR` and
-# `RUSTY_V8_MIRROR_TAG` in `.cargo/config.toml`: machopo links that release's
-# prebuilt V8.
 
 [taffy]
 # The `machopo` branch: upstream's main (2026-12-08) at `upstream_rev` and the
@@ -54,12 +50,3 @@ rev = "1386415be8fef2f6b6bbdbe1828872471c5d802a"
 repository = "https://chromium.googlesource.com/chromium/src"
 rev = "8c07befe7a00f68ea872b741d25744f6729dee38"
 archive = "third_party/blink/perf_tests"
-
-[rusty_v8]
-# The release tag itself. Past it with changes to nothing the prebuilt V8 holds (the fork's Rust, its
-# docs and CI, what git tracks of the build's own files),
-# `rev` names the `machopo` branch's commit, which machopo builds from this
-# checkout; `ci.py third-party` checks that nothing the prebuilt V8 holds
-# changed since the tag (unless RUSTY_V8_ARCHIVE is set: builds link a V8
-# built locally from this checkout, `ci.py v8`). A new release moves the
-# tag and drops `rev`.

@@ -13,16 +13,16 @@ and `rfcs/README.md` (the features since the MVP, each an RFC);
 ## Getting the dependencies
 
 `cargo build` fetches what machopo builds against: crates.io's crates,
-and our forks of taffy, vello and wasmtime, which `Cargo.toml` depends on
-by git, each at a commit of its `machopo` branch. The rest is checked out
-next to the repo, in `../third_party/`, each at the commit
+and our forks of rusty_v8, taffy, vello and wasmtime, which `Cargo.toml`
+depends on by git, each at a commit of its `machopo` branch (rusty_v8's
+at a commit made of one: below). What the tests and benchmarks read is
+checked out next to the repo, in `../third_party/`, each at the commit
 `third_party.toml` pins:
 
 ```text
 <some directory>/
   machopo/          this repository
   third_party/
-    rusty_v8/       our fork of rusty_v8, its v8 submodule our fork of V8 (README.machopo.md)
     wpt/            web-platform-tests, upstream, never changed
     speedometer/    Speedometer 3.1, upstream
     blink_perf/     Chromium's third_party/blink/perf_tests, upstream (a download)
@@ -36,7 +36,8 @@ It leaves a checkout with work of its own alone, and says so. Every
 `test.py` command runs it first.
 
 The forks are developed on their `machopo` branches
-([taffy](https://github.com/wusyong/taffy),
+([rusty_v8](https://github.com/wusyong/rusty_v8), whose `v8` submodule is
+our fork of V8, [taffy](https://github.com/wusyong/taffy),
 [vello](https://github.com/wusyong/vello),
 [wasmtime](https://github.com/wusyong/wasmtime), each with a
 `README.machopo.md`). To change one, check it out and build machopo
@@ -81,10 +82,16 @@ take it out, and commit the lock only with the release it pins (`cargo
 update -p elise -p elise-derive`, or `-p sunaba`).
 
 V8 isn't built locally: the `v8` crate's build script downloads the V8
-that our rusty_v8 fork's CI built, from the release that
-`.cargo/config.toml`'s `RUSTY_V8_MIRROR_TAG` names (cached in
+that our rusty_v8 fork's CI built, from the fork's GitHub Releases
+(`RUSTY_V8_MIRROR` in `.cargo/config.toml`; cached in
 `~/.cargo/.rusty_v8`). Prebuilt for Linux x86-64, macOS arm64 and
-Windows x86-64 (release only).
+Windows x86-64 (release only). So `Cargo.toml` pins not a `machopo`
+commit of the fork but a commit of its `machopo-crate` branch, made of
+one by the fork's CI: the commit's own files, without V8's and
+Chromium's submodules (gigabytes), with the few V8 headers `bindings`
+reads, and with the release whose prebuilt V8 it goes with
+(`machopo-prebuilt-tag`); the commit's message names the `machopo`
+commit (`Source:`).
 
 ## Building and running
 
@@ -125,9 +132,12 @@ by how much of the web uses them (`target/features/priority.md`).
 
 ## Working on the V8 fork
 
-To change rusty_v8's C++ or V8 itself, fetch the fork's submodules
-(`git -C ../third_party/rusty_v8 submodule update --init --recursive --depth 1`)
-and build V8 from it:
+`python3 scripts/ci.py fork rusty_v8` checks the fork out at the
+`machopo` commit the pinned crate commit names, with all of its
+submodules (a few GB), and patches it in. The checkout has no
+`machopo-prebuilt-tag`: build with `RUSTY_V8_MIRROR_TAG` set to the
+release it says, or, to change rusty_v8's C++ or V8 itself, with a V8
+built from it:
 
 ```sh
 python3 scripts/ci.py v8                   # debug and release V8, into ../third_party/rusty_v8_artifacts
@@ -137,9 +147,10 @@ export RUSTY_V8_ARCHIVE=$PWD/../third_party/rusty_v8_artifacts   # link it inste
 On macOS, bindgen needs libclang 21.1+ (`brew install llvm`); sccache, if
 it's on the `PATH`, caches V8's objects. A change the prebuilt V8 holds
 (the C++, `Cargo.toml`, the `v8` submodule) needs a new release of the
-fork, then `RUSTY_V8_MIRROR_TAG` moved to it: see the fork's
-`README.machopo.md`, "Releases". A change to its Rust alone is pinned by
-`rev` in `third_party.toml`, past the release tag.
+fork, which ends with its crate commit; a change to its Rust alone needs
+only a crate commit, for the last release. Either way `Cargo.toml`'s `v8`
+`rev` then moves to the crate commit: see the fork's `README.machopo.md`,
+"Releases".
 
 ## License
 

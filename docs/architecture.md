@@ -212,7 +212,7 @@ canvas 的快照是沒有 mipmap 的雙線性，`<img>` 和背景有 mipmap；2D
 | `jpeg-encoder` | canvas 的 `toDataURL`、`toBlob` 的 JPEG | 採用 | 純 Rust；可以選色度的取樣（Blink 在 quality 低於 100 時用 4:2:0），量化表是 libjpeg 的。`image` 0.25 自己的 encoder 只有 4:4:4 |
 | `tiny-skia` | CPU raster | 不用 | 只有 CPU，沒有接著走 GPU 的路；不維護第二個 backend |
 | `winit` + `wgpu` | 視窗與 present | 採用 | Viz 最後一步的輸出 |
-| `v8` | JS 引擎 | 採用 | 和 Chromium 用同一個引擎；Deno 維護。原本用它的 prebuilt static library；2026-10-02 起用我們的 fork（`../third_party/rusty_v8`）編的、開 pointer compression 的 V8，平常連結 fork 的 CI 編好的版本（根目錄 README）。V8 本身也是我們的 fork（rusty_v8 的 `v8` submodule 指過去）：elise 的 heap 在 V8 的 major GC 裡標記要改 V8 的 marking（V8 給 embedder 的只剩 `CppHeap`） |
+| `v8` | JS 引擎 | 採用 | 和 Chromium 用同一個引擎；Deno 維護。原本用它的 prebuilt static library；2026-10-02 起用我們的 fork（[github.com/wusyong/rusty_v8](https://github.com/wusyong/rusty_v8)）編的、開 pointer compression 的 V8，平常連結 fork 的 CI 編好的版本，Cargo 拿的是 fork 的 CI 做的不含 submodule 的精簡 commit（根目錄 README）。V8 本身也是我們的 fork（rusty_v8 的 `v8` submodule 指過去）：elise 的 heap 在 V8 的 major GC 裡標記要改 V8 的 marking（V8 給 embedder 的只剩 `CppHeap`） |
 | `wasmtime` | wasm 的 script（`dom_wasm`） | 採用（我們的 fork） | Component Model 和 WASI 0.3 最完整的 runtime，Bytecode Alliance 維護。2026-11-08 起用我們的 fork（https://github.com/wusyong/wasmtime 的 `machopo` 分支，基底是上游的 v50.0.1，Cargo 的 git 依賴），多一個用 elise 的 collector（`gc-elise`），Store 可以借 DOM 的 heap（`EliseHeapProvider`、`StoreSet`）：`dom_wasm` 選它，wasm 的 GC 物件和 DOM 在同一個 heap。fork 自己的測試在本機跑（它的 `README.machopo.md`），machopo 的 build 會先發現 elise 和它對不上 |
 | `reqwest` | 網路載入 | 採用 | 之後要拆成 Network Service 時不必改動 |
 | `serde` | Message 的型別 | 採用 | 我們版本的 `.mojom`：`protocol` 的 message 都能序列化，過 process 的邊界時照原樣送（`ipc` 的 `codec`） |

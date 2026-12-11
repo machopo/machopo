@@ -753,7 +753,7 @@ THIRD_PARTY = ROOT.parent / "third_party"
 V8_ARTIFACTS = THIRD_PARTY / "rusty_v8_artifacts"
 # Our forks Cargo fetches as git dependencies: `ci.py fork` checks one out
 # there only to work on it, so the docs may name paths in one that isn't.
-FORK_CHECKOUTS = ("taffy", "vello", "wasmtime")
+FORK_CHECKOUTS = ("rusty_v8", "taffy", "vello", "wasmtime")
 # Where test results may be counted (docs/README.md, "其他規則"; the
 # rules themselves show an example).
 COUNTS_ALLOWED = {"rfcs/pre-rfcs/PROGRESS.md", "tests/wpt/README.md", "docs/README.md"}

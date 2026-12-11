@@ -86,8 +86,9 @@ to = '''    return []'''
 [[mutant]]
 name = "a branch past the pin checked out as it is"
 file = "scripts/ci.py"
-from = '''            git(path, "checkout", "--quiet", "--detach", pin.ref)'''
-to = '''            pass'''
+from = '''            print(f"{name}: its machopo branch is past {want[:12]}, which machopo pins: checking that out")
+            git(path, "checkout", "--quiet", "--detach", want)'''
+to = '''            print(f"{name}: its machopo branch is past {want[:12]}, which machopo pins: checking that out")'''
 
 [[mutant]]
 name = "a shallow checkout left shallow"
@@ -126,3 +127,188 @@ file = "scripts/sanity.py"
 from = '''            if not checkout.exists() and (candidate.resolve() == checkout or checkout in candidate.resolve().parents):'''
 to = '''            if candidate.resolve() == checkout or checkout in candidate.resolve().parents:'''
 test = ["python3", "scripts/sanity_numerics_test.py"]
+
+# Stage 2: the rusty_v8 fork's crate commits (`make_crate.py`), its build
+# script's `DEP_V8_ROOT` and prebuilt tag, and `bindings` reading the
+# crate's directory. While they run, Cargo.toml's `v8` is the fork's
+# checkout by path, which has no tag file: the builds name the tag.
+
+[[mutant]]
+name = "crate: .github/ kept"
+file = "../third_party/rusty_v8/machopo/make_crate.py"
+from = '''LEFT_OUT = re.compile(r"\.github/.*|\.gitmodules")'''
+to = '''LEFT_OUT = re.compile(r"\.gitmodules")'''
+test = ["python3", "../third_party/rusty_v8/machopo/make_crate_test.py"]
+
+[[mutant]]
+name = "crate: V8 from the submodule's checkout, not the source's commit of it"
+file = "../third_party/rusty_v8/machopo/make_crate.py"
+from = '''        files[path] = ("100644", blob(repo / "v8", f"{v8_commit}:{inner}"))'''
+to = '''        files[path] = ("100644", blob(repo / "v8", f"HEAD:{inner}"))'''
+test = ["python3", "../third_party/rusty_v8/machopo/make_crate_test.py"]
+
+[[mutant]]
+name = "crate: no tag file"
+file = "../third_party/rusty_v8/machopo/make_crate.py"
+from = '''    files[TAG_FILE] = ("100644", f"{tag}\n".encode())'''
+to = '''    pass'''
+test = ["python3", "../third_party/rusty_v8/machopo/make_crate_test.py"]
+
+[[mutant]]
+name = "crate: anything past the release goes"
+file = "../third_party/rusty_v8/machopo/make_crate.py"
+from = '''    beyond = [file for file in changed if not PAST_PREBUILT.fullmatch(file)]'''
+to = '''    beyond = []'''
+test = ["python3", "../third_party/rusty_v8/machopo/make_crate_test.py"]
+
+[[mutant]]
+name = "crate: a commit not past the release goes"
+file = "../third_party/rusty_v8/machopo/make_crate.py"
+from = '''    if ancestor.returncode != 0:
+        return [f"{source[:12]} doesn't descend from the release tag {tag}"]'''
+to = '''    if False:
+        return [f"{source[:12]} doesn't descend from the release tag {tag}"]'''
+test = ["python3", "../third_party/rusty_v8/machopo/make_crate_test.py"]
+
+[[mutant]]
+name = "crate: executables lose their mode"
+file = "../third_party/rusty_v8/machopo/make_crate.py"
+from = '''            target.chmod(0o755)'''
+to = '''            pass'''
+test = ["python3", "../third_party/rusty_v8/machopo/make_crate_test.py"]
+
+[[mutant]]
+name = "crate: a commit without the branch's last as parent"
+file = "../third_party/rusty_v8/machopo/make_crate.py"
+from = '''        commit = git(repo, "commit-tree", tree, *(["-p", parent] if parent else []), "-m", message)'''
+to = '''        commit = git(repo, "commit-tree", tree, "-m", message)'''
+test = ["python3", "../third_party/rusty_v8/machopo/make_crate_test.py"]
+
+[[mutant]]
+name = "crate: the same tree committed again"
+file = "../third_party/rusty_v8/machopo/make_crate.py"
+from = '''    if parent and git(repo, "rev-parse", f"{parent}^{{tree}}") == tree:'''
+to = '''    if False:'''
+test = ["python3", "../third_party/rusty_v8/machopo/make_crate_test.py"]
+
+[[mutant]]
+name = "crate: the branch not moved"
+file = "../third_party/rusty_v8/machopo/make_crate.py"
+from = '''        git(repo, "update-ref", f"refs/heads/{BRANCH}", commit, *([parent] if parent else []))'''
+to = '''        pass'''
+test = ["python3", "../third_party/rusty_v8/machopo/make_crate_test.py"]
+
+[[mutant]]
+name = "build.rs: the tag file not read"
+file = "../third_party/rusty_v8/build.rs"
+from = '''  env_tag.or_else(|| {'''
+to = '''  env_tag.or_else(|| -> Option<String> {
+    return None;'''
+test = ["sh", "-c", "cd ../third_party/rusty_v8 && RUSTY_V8_MIRROR=https://github.com/wusyong/rusty_v8/releases/download RUSTY_V8_MIRROR_TAG=machopo-v152.2.0-37 cargo test -q --features v8_enable_pointer_compression --test build tag_override"]
+timeout = 1800
+
+[[mutant]]
+name = "build.rs: no crate root for dependents"
+file = "../third_party/rusty_v8/build.rs"
+from = '''    env::var("CARGO_MANIFEST_DIR").unwrap_or_default()
+  );'''
+to = '''    ""
+  );'''
+test = ["env", "RUSTY_V8_MIRROR_TAG=machopo-v152.2.0-37", "cargo", "build", "-q", "-p", "bindings"]
+timeout = 1800
+
+[[mutant]]
+name = "build.rs: a missing tag file watched"
+file = "../third_party/rusty_v8/build.rs"
+from = '''  if prebuilt_tag_file().is_file() {'''
+to = '''  if true {'''
+test = ["sh", "-c", "export RUSTY_V8_MIRROR_TAG=machopo-v152.2.0-37; cargo build -q -p bindings && ! cargo build -v -p bindings 2>&1 | grep -q 'Running.*v8-.*build-script-build'"]
+timeout = 1800
+
+[[mutant]]
+name = "bindings: DEP_V8_ROOT not read"
+file = "crates/bindings/build.rs"
+from = '''        Some(dir) if !dir.is_empty() => PathBuf::from(dir),'''
+to = '''        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("nowhere"),'''
+test = ["env", "RUSTY_V8_MIRROR_TAG=machopo-v152.2.0-37", "cargo", "build", "-q", "-p", "bindings"]
+timeout = 1800
+
+[[mutant]]
+name = "fork: a crate commit's fork worked on at the crate commit"
+file = "scripts/ci.py"
+from = '''    if not FORKS[name].crate_commits:
+        return pin.ref'''
+to = '''    if True:
+        return pin.ref'''
+test = ["python3", "scripts/ci_patches_test.py"]
+
+[[mutant]]
+name = "fork: a crate commit without Source: taken as is"
+file = "scripts/ci.py"
+from = '''    if not found:
+        raise SystemExit(f"{name}: {pin.ref[:12]}, which Cargo.toml pins, names no `Source:` commit")
+    return found.group(1)'''
+to = '''    if not found:
+        return pin.ref
+    return found.group(1)'''
+test = ["python3", "scripts/ci_patches_test.py"]
+
+[[mutant]]
+name = "fork: the prebuilt's tag not told"
+file = "scripts/ci.py"
+from = '''    if fork.crate_commits:
+        tag = git(path, "show", f"{pin.ref}:{PREBUILT_TAG_FILE}")'''
+to = '''    if False:
+        tag = git(path, "show", f"{pin.ref}:{PREBUILT_TAG_FILE}")'''
+test = ["python3", "scripts/ci_patches_test.py"]
+
+[[mutant]]
+name = "fork: all submodules not checked out"
+file = "scripts/ci.py"
+from = '''    if fork.all_submodules and missing_submodules(path):'''
+to = '''    if False:'''
+test = ["python3", "scripts/ci_patches_test.py"]
+
+[[mutant]]
+name = "v8: built without the fork's checkout patched in"
+file = "scripts/ci.py"
+from = '''    if "rusty_v8" not in patched_forks():'''
+to = '''    if False:'''
+test = ["python3", "scripts/ci_patches_test.py", "-k", "v8_is_built"]
+
+[[mutant]]
+name = "user agent: another milestone than v8's"
+file = "crates/browser/src/user_agent.rs"
+from = '''const CHROME_MAJOR: &str = "152";'''
+to = '''const CHROME_MAJOR: &str = "151";'''
+test = ["env", "RUSTY_V8_MIRROR_TAG=machopo-v152.2.0-37", "cargo", "test", "-q", "-p", "browser", "--lib", "user_agent"]
+timeout = 1800
+
+[[mutant]]
+name = "crate: a source past the prebuilt goes without a reason"
+file = "../third_party/rusty_v8/machopo/make_crate.py"
+from = '''    if problems and not args.prebuilt_unchanged:'''
+to = '''    if False:'''
+test = ["python3", "../third_party/rusty_v8/machopo/make_crate_test.py"]
+
+[[mutant]]
+name = "crate: the reason left out of the message"
+file = "../third_party/rusty_v8/machopo/make_crate.py"
+from = '''        if unchanged:
+            message += f"Prebuilt unchanged: {unchanged}\n"'''
+to = '''        pass'''
+test = ["python3", "../third_party/rusty_v8/machopo/make_crate_test.py"]
+
+[[mutant]]
+name = "fork: an update = none submodule counted as missing"
+file = "scripts/ci.py"
+from = '''        if line.startswith("-") and line.split()[1] not in skipped'''
+to = '''        if line.startswith("-")'''
+test = ["python3", "scripts/ci_patches_test.py"]
+
+[[mutant]]
+name = "fork: an update = none submodule checked out"
+file = "scripts/ci.py"
+from = '''        git(path, *[arg for arg in update if arg != "--checkout"], "--recursive")'''
+to = '''        git(path, *update, "--recursive")'''
+test = ["python3", "scripts/ci_patches_test.py"]

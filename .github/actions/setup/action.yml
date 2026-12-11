@@ -22,6 +22,12 @@ inputs:
       Install Mesa's lavapipe too, the CPU adapter wgpu draws with on a
       runner (which has no GPU)
     default: "false"
+  third-party:
+    description: >-
+      Sync ../third_party (WPT, which tests read, Speedometer and Blink's
+      perf tests). "false": the job does it itself when it needs it (the
+      build doesn't)
+    default: "true"
 
 runs:
   using: composite
@@ -42,10 +48,9 @@ runs:
     # The toolchain rust-toolchain.toml pins, with its components.
     - shell: bash
       run: rustup toolchain install
-    # Before the cache: it runs `cargo metadata`, which needs the rusty_v8
-    # fork that Cargo.toml depends on by path (the other forks are git
-    # dependencies, which Cargo fetches itself).
-    - shell: bash
+    # The forks are git dependencies, which Cargo fetches itself.
+    - if: inputs.third-party == 'true'
+      shell: bash
       run: python3 scripts/ci.py third-party
     - if: inputs.cache != ''
       uses: Swatinem/rust-cache@v2

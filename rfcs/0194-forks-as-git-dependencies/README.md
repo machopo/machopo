@@ -197,13 +197,16 @@ fork 本身（不含子模組）在 GitHub 上 4.8 MB，就算 Cargo 抓到整�
 4. **fork 釘的 commit 只寫在 `Cargo.toml` 和 `Cargo.lock`**；`third_party.toml` 只留 Cargo 不管的專案（WPT、Speedometer、Blink 的 perf tests）和 taffy、vello 的 `upstream`、`upstream_rev`（A）。不兩邊都寫（B，多一個要同步的地方）。
 5. **文件指向 fork 的寫法**（2026-12-11）：文件只是指向 fork 的地方寫 fork 的 GitHub 網址；講本機開發步驟的地方留 `../third_party` 底下的路徑（`ci.py fork` 放 checkout 的地方），`sanity.py docs` 只檢查存在的 checkout 裡的路徑。不全部改成網址：開發步驟的指令（`git -C ../third_party/...`）用網址寫不出來。
 6. **taffy 和 vello 的 `README.machopo.md` 等下一次 rebase 到上游時再改**（2026-12-11）：它們還寫著在 machopo 改 `third_party.toml` 的 `rev`。README 是 fork 上最後一個 commit，現在改要重寫 fork 的歷史（舊頂端打 tag、force push）、重新匯出 patch、改 `rev`；rebase 時本來就要做這些。
+7. **`bindings` 的 build script 從 `DEP_V8_ROOT` 找 V8 的原始碼**（2026-12-11，第二階段）：fork 的 `Cargo.toml` 加 `links = "v8"`，`build.rs` 印出自己的目錄。git 依賴、`[patch]` 到本機的 checkout 和 `MACHOPO_V8_CRATE_DIR` 走同一條路，`bindings` 解析 `Cargo.toml` 和搜尋 registry 的程式拿掉。不從 `Cargo.lock` 去 `~/.cargo/git/checkouts` 找（依賴 Cargo 沒寫成文件的目錄配置）；不把檢查搬進 fork（soundness 的檢查會分在兩個 repo）。
+8. **精簡 commit 由 fork 的新 workflow `machopo-crate.yml` 產生**（2026-12-11，第二階段）：輸入來源 commit 和它用的 prebuilt tag，檢查從 tag 到來源 commit 只改了 prebuilt 不含的東西（`ci.py` 現在的檢查搬過去），複製檔案、在 `machopo-crate` 上疊 commit、打 tag，用 prebuilt 編一次確認。`machopo-release` 發完 prebuilt 呼叫它；只改 Rust 時手動觸發。精簡 commit 另外帶 `.gn`、`BUILD.gn` 和 `src/binding.cc`：fork 的 `build.rs` 對它們寫了 `rerun-if-changed`。不每次都發 prebuilt（只改 Rust 也多約 40 分鐘的 CI）；不在本機產生（容易忘，環境每台不一樣）。
+9. **prebuilt 的 tag 寫在精簡 commit 裡**（2026-12-11，第二階段）：精簡 commit 帶一個記下 tag 的檔案，fork 的 `build.rs` 在沒有設 `RUSTY_V8_MIRROR_TAG` 時讀它；machopo 的 `.cargo/config.toml` 只留 `RUSTY_V8_MIRROR`。釘了 `rev` 就釘了 prebuilt，Rust 這一側和連結的 V8 不會對不上。不照舊寫在 `.cargo/config.toml`（兩個 pin 要靠檢查對齊，對不上時可能是記憶體錯誤）。
+10. **CI 的 `lint` job 不先同步 `../third_party` 就跑 fmt 和 clippy**（2026-12-11，第二階段）：clippy 跑每個 build script（下載 prebuilt、`bindings` 讀 V8 的檔案），守住「不需要 `../third_party` 就能 build」，之後才同步、跑 `sanity.py`。不另開一個 build 的 job（每次 push 多一次 build）；不只在 nightly 守（壞了隔天才知道）。
+11. **改到 prebuilt 的檔案、但人確認過 library 不變時，照樣用舊的 release 做精簡 commit**（2026-12-11，第二階段，使用者）：`make_crate.py` 的 `--prebuilt-unchanged <理由>`（workflow 的 `prebuilt-unchanged`），理由寫進精簡 commit 的訊息。第一個精簡 commit 就是這樣：fork 在 `-37` 之後只有 `Cargo.toml` 多了 `links = "v8"`，它不改編出來的 V8，所以用 `-37` 的 prebuilt，不發 `-38`（已經開始的 `-38` 的 release 取消了）。不選放寬自動的規則（例如 `Cargo.toml` 只改某些欄位時放行）：要另外維護一份哪些欄位不影響 V8 的判斷，而這種情況很少；也不選每次都發 release（三個平台多跑一兩個小時，結果一樣）。
+12. **fork 的預設分支改成 `machopo`**（2026-12-11，第二階段，使用者）：GitHub 只讓預設分支上有的 workflow 手動觸發，只改 Rust 時手動跑 `machopo-crate.yml` 需要它。代價是 fork 的首頁不再顯示上游的 `main`。不選拿掉手動那條路、每次都發 release。
 
 ## 待決定
 
-- **`bindings` 的 build script 怎麼找到精簡 crate 裡的 V8 檔案**（第二階段開始前）：
-  - 在 fork 的 `Cargo.toml` 加 `links = "v8"`，`build.rs` 印出自己的目錄，`bindings` 從 `DEP_V8_*` 讀。最直接，但 fork 多一處改動，`links` 也會限制同一個 build 只能有一個 `v8`。
-  - 從 `Cargo.lock` 讀 `v8` 的 git commit，到 `~/.cargo/git/checkouts` 找對應的目錄。fork 不用改，但依賴 Cargo 的目錄配置。
-- **rusty_v8 的 Rust 在 tag 之後改了、V8 沒改時**（第二階段開始前）：workflow 可以手動觸發，「沿用某個 prebuilt 的 tag」產生精簡 commit，前提是檢查 V8 的部分自那個 tag 沒變（現在 `ci.py` 的檢查搬到 workflow）。或者每次都發新的 prebuilt（多編一次 V8，約 40 分鐘的 CI）。
+無。
 
 ## 之後的可能
 
