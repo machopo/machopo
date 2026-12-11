@@ -90,6 +90,7 @@ mod text_controls;
 mod timers;
 mod ui_events;
 mod urls;
+mod validity;
 mod web_animations;
 mod web_crypto;
 mod webdriver;

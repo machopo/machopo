@@ -1,0 +1,624 @@
+//! HTML's constraint validation state
+//! (https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constraints;
+//! Blink's `ListedElement` validity methods and `ValidityState`).
+//!
+//! Each form element's `ValidityState` is created lazily on its
+//! `FormAssociation` (`[SameObject]`) and computes individual flags on demand
+//! from live DOM state. Only the aggregate `valid` outcome is cached alongside
+//! a dirty flag (`VALIDITY_DIRTY`) and cleared lazily on read; mutations only
+//! mark the flag dirty (stopping immediately once dirty).
+
+use elise::{Gc, GcObject, JsEdge, Member};
+use url::Url;
+
+use crate::form::DATALISTS_SEEN;
+use crate::form_state::takes_readonly;
+use crate::numbers::{number_to_string, parse_non_negative};
+use crate::{Cx, DomString, InputKind, Node, NodeRef, QualifiedName, names, sites};
+
+/// `FormAssociation::validity_flags`: cached `VALIDITY_VALID` is absent or stale.
+pub(crate) const VALIDITY_DIRTY: u8 = 1 << 0;
+/// `FormAssociation::validity_flags`: last computed `ValidityFlags::valid()`.
+const VALIDITY_VALID: u8 = 1 << 1;
+/// `FormAssociation::validity_flags`: the text control's value was last changed
+/// by a user edit rather than by script or reset (Blink's
+/// `last_change_was_user_edit_`), required for `tooLong` and `tooShort`.
+const LAST_CHANGE_WAS_USER_EDIT: u8 = 1 << 2;
+
+/// A form element's `validity` object (Blink's `ValidityState`).
+#[derive(GcObject)]
+pub struct ValidityState {
+    element: Member<Node>,
+    wrapper: JsEdge,
+}
+
+/// Snapshot of a form element's constraint validation flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ValidityFlags {
+    pub value_missing: bool,
+    pub type_mismatch: bool,
+    pub pattern_mismatch: bool,
+    pub too_long: bool,
+    pub too_short: bool,
+    pub range_underflow: bool,
+    pub range_overflow: bool,
+    pub step_mismatch: bool,
+    pub bad_input: bool,
+    pub custom_error: bool,
+}
+
+impl ValidityFlags {
+    /// Whether none of the constraint validation error flags is set.
+    pub const fn valid(self) -> bool {
+        !(self.value_missing
+            || self.type_mismatch
+            || self.pattern_mismatch
+            || self.too_long
+            || self.too_short
+            || self.range_underflow
+            || self.range_overflow
+            || self.step_mismatch
+            || self.bad_input
+            || self.custom_error)
+    }
+}
+
+/// `(too_long, too_short)` pairs carrying `(limit, current_utf16_len)`.
+type LengthBounds = (Option<(u64, u64)>, Option<(u64, u64)>);
+
+/// Detailed constraint evaluation used both for flag queries and formatting
+/// Chrome's English `validationMessage`.
+#[derive(Default)]
+struct DetailedValidity {
+    flags: ValidityFlags,
+    too_long: Option<(u64, u64)>,
+    too_short: Option<(u64, u64)>,
+    range_underflow: Option<f64>,
+    range_overflow: Option<f64>,
+    step_nearest: Option<(Option<f64>, Option<f64>)>,
+}
+
+impl<'gc> Cx<'_, 'gc> {
+    /// Number of lazy validity recomputations performed on this `Dom` in debug
+    /// builds (`None` in release builds). Exposed for cache tests.
+    pub fn validity_recomputations_for_testing(&self) -> Option<u64> {
+        cfg!(debug_assertions).then(|| self.changes.forms.validity_recomputations.get())
+    }
+
+    /// `element`'s `validity` object, allocated lazily so repeat reads return
+    /// the same GC object (`[SameObject]`).
+    pub fn validity_state(&self, element: NodeRef<'gc>) -> Gc<'gc, ValidityState> {
+        let association = self.association_or_new(element);
+        if let Some(state) = association.validity.get(self.gc) {
+            return state;
+        }
+        let state = self.gc.alloc_in(
+            &sites::OTHER,
+            ValidityStateInit {
+                element: Some(element),
+                wrapper: (),
+            },
+        );
+        association.validity.set(self.gc, Some(state));
+        state
+    }
+
+    /// The form element that owns `state`.
+    pub fn validity_state_element(&self, state: Gc<'gc, ValidityState>) -> NodeRef<'gc> {
+        state
+            .element
+            .get(self.gc)
+            .expect("a ValidityState belongs to an element")
+    }
+
+    pub(crate) fn validity_state_wrapper_edge(&self, state: Gc<'gc, ValidityState>) -> &'gc JsEdge {
+        &state.into_ref().wrapper
+    }
+
+    /// Custom validation error message set via `setCustomValidity()`, or `None`
+    /// when empty.
+    pub fn custom_validity(&self, element: NodeRef<'gc>) -> Option<DomString> {
+        let association = self.association(element)?;
+        let cell = association.into_ref().custom_validity.get();
+        let kept = cell.take();
+        cell.set(kept.clone());
+        kept
+    }
+
+    /// `setCustomValidity(error)`: stores `error` (clearing the slot when
+    /// empty) and marks the element's cached validity dirty if it changed.
+    pub fn set_custom_validity(&self, element: NodeRef<'gc>, error: &str) {
+        if error.is_empty() {
+            let Some(association) = self.association(element) else {
+                return;
+            };
+            let previous = association.into_ref().custom_validity.get().take();
+            if previous.is_some() {
+                self.mark_validity_dirty(element);
+            }
+            return;
+        }
+        let association = self.association_or_new(element);
+        let cell = association.into_ref().custom_validity.get();
+        let previous = cell.take();
+        let changed = previous
+            .as_ref()
+            .is_none_or(|prev| *prev.to_str() != *error);
+        cell.set(Some(DomString::new(error)));
+        if changed {
+            self.mark_validity_dirty(element);
+        }
+    }
+
+    /// Marks `element`'s cached aggregate validity stale; no-op when the
+    /// element has no `FormAssociation` yet or is already marked dirty.
+    pub(crate) fn mark_validity_dirty(&self, element: NodeRef<'gc>) {
+        let Some(association) = self.association(element) else {
+            return;
+        };
+        let flags = association.validity_flags.get();
+        if flags & VALIDITY_DIRTY != 0 {
+            return;
+        }
+        association.validity_flags.set(flags | VALIDITY_DIRTY);
+    }
+
+    /// Marks `element` and every other radio button in its current group dirty.
+    pub(crate) fn mark_radio_group_validity_dirty(&self, element: NodeRef<'gc>) {
+        self.mark_validity_dirty(element);
+        self.for_each_in_radio_group(element, |other| {
+            self.mark_validity_dirty(other);
+            true
+        });
+    }
+
+    /// Marks every radio button in `node`'s tree dirty (used when a radio's
+    /// `name`, `type`, form owner, or tree membership changes so both its old
+    /// and new groups are invalidated, including in disconnected subtrees).
+    pub(crate) fn mark_all_radios_validity_dirty(&self, node: NodeRef<'gc>) {
+        let root = self.root_node(node, false);
+        self.for_each_inclusive_descendant(root, |at| {
+            if self.input_kind(at) == Some(InputKind::Radio) {
+                self.mark_validity_dirty(at);
+            }
+        });
+    }
+
+    /// Records whether `element`'s latest value mutation came from a user edit.
+    pub(crate) fn set_last_change_was_user_edit(&self, element: NodeRef<'gc>, by_user: bool) {
+        if !by_user {
+            let Some(association) = self.association(element) else {
+                return;
+            };
+            let flags = association.validity_flags.get();
+            if flags & LAST_CHANGE_WAS_USER_EDIT != 0 {
+                association
+                    .validity_flags
+                    .set((flags & !LAST_CHANGE_WAS_USER_EDIT) | VALIDITY_DIRTY);
+            }
+            return;
+        }
+        let association = self.association_or_new(element);
+        let flags = association.validity_flags.get();
+        association
+            .validity_flags
+            .set(flags | LAST_CHANGE_WAS_USER_EDIT | VALIDITY_DIRTY);
+    }
+
+    fn last_change_was_user_edit(&self, element: NodeRef<'gc>) -> bool {
+        self.association(element)
+            .is_some_and(|a| a.validity_flags.get() & LAST_CHANGE_WAS_USER_EDIT != 0)
+    }
+
+    /// Whether `element` is barred from constraint validation by a `<datalist>`
+    /// tree ancestor (HTML §4.10.8). Skips walking until a `<datalist>` exists.
+    fn has_datalist_ancestor(&self, element: NodeRef<'gc>) -> bool {
+        if !self.has_seen(DATALISTS_SEEN) {
+            return false;
+        }
+        let datalist = QualifiedName::html(names::local::DATALIST);
+        let mut at = self.parent(element);
+        while let Some(node) = at {
+            if self.qualified_name(node) == Some(datalist) {
+                return true;
+            }
+            at = self.parent(node);
+        }
+        false
+    }
+
+    fn has_readonly(&self, element: NodeRef<'gc>) -> bool {
+        self.attribute_value_by_id(element, names::local::READONLY)
+            .is_some()
+    }
+
+    /// Whether an `<input>` with a text/date/number value mode is mutable
+    /// (neither actually disabled nor carrying `readonly`).
+    fn is_value_input_mutable(&self, element: NodeRef<'gc>) -> bool {
+        !self.is_disabled_form_control(element) && !self.has_readonly(element)
+    }
+
+    /// HTML's "candidate for constraint validation" (`willValidate`).
+    pub fn will_validate(&self, element: NodeRef<'gc>) -> bool {
+        if let Some(kind) = self.input_kind(element) {
+            return !matches!(
+                kind,
+                InputKind::Hidden | InputKind::Reset | InputKind::Button
+            ) && !self.is_disabled_form_control(element)
+                && !self.has_readonly(element)
+                && !self.has_datalist_ancestor(element);
+        }
+        if self.is_textarea(element) {
+            return !self.is_disabled_form_control(element)
+                && !self.has_readonly(element)
+                && !self.has_datalist_ancestor(element);
+        }
+        if self.is_select(element) {
+            return !self.is_disabled_form_control(element) && !self.has_datalist_ancestor(element);
+        }
+        if self.is_html_named(element, names::local::BUTTON) {
+            return self.button_type(element) == "submit"
+                && !self.is_disabled_form_control(element)
+                && !self.has_datalist_ancestor(element);
+        }
+        false
+    }
+
+    /// Computes all individual `ValidityState` flags for `element` on demand.
+    pub fn validity_flags(&self, element: NodeRef<'gc>) -> ValidityFlags {
+        self.detailed_validity(element).flags
+    }
+
+    /// Cached aggregate `ValidityState.valid` (`true` when no flag is set).
+    /// Recomputes lazily when marked dirty; cross-checks the cache in debug
+    /// builds to catch missed invalidations.
+    pub fn validity_valid(&self, element: NodeRef<'gc>) -> bool {
+        let association = self.association_or_new(element);
+        let flags = association.validity_flags.get();
+        if flags & VALIDITY_DIRTY == 0 {
+            let cached = flags & VALIDITY_VALID != 0;
+            debug_assert_eq!(
+                cached,
+                self.detailed_validity(element).flags.valid(),
+                "stale cached constraint validity"
+            );
+            return cached;
+        }
+        if cfg!(debug_assertions) {
+            let count = &self.changes.forms.validity_recomputations;
+            count.set(count.get().wrapping_add(1));
+        }
+        let valid = self.detailed_validity(element).flags.valid();
+        let next =
+            (flags & !(VALIDITY_DIRTY | VALIDITY_VALID)) | if valid { VALIDITY_VALID } else { 0 };
+        association.validity_flags.set(next);
+        valid
+    }
+
+    /// Listed elements owned by `form`, in tree order, that are candidates for
+    /// constraint validation and currently fail their constraints.
+    pub fn form_invalid_controls(&self, form: NodeRef<'gc>) -> Vec<NodeRef<'gc>> {
+        let elements = self.form_listed_elements(form);
+        let mut invalid = Vec::new();
+        for index in 0..elements.len() {
+            if let Some(control) = elements.get(self.gc, index)
+                && self.will_validate(control)
+                && !self.validity_valid(control)
+            {
+                invalid.push(control);
+            }
+        }
+        invalid
+    }
+
+    /// HTML's `validationMessage`, using Chrome's English wording when no
+    /// custom validation message is active.
+    pub fn validation_message(&self, element: NodeRef<'gc>) -> String {
+        if !self.will_validate(element) || self.validity_valid(element) {
+            return String::new();
+        }
+        let detail = self.detailed_validity(element);
+        if detail.flags.custom_error {
+            return self
+                .custom_validity(element)
+                .map_or_else(String::new, |msg| msg.to_str().into_owned());
+        }
+        if detail.flags.value_missing {
+            return match self.input_kind(element) {
+                Some(InputKind::Checkbox) => "Please check this box if you want to proceed.",
+                Some(InputKind::Radio) => "Please select one of these options.",
+                Some(InputKind::File) => "Please select a file.",
+                None if self.is_select(element) => "Please select an item in the list.",
+                _ => "Please fill out this field.",
+            }
+            .to_owned();
+        }
+        if detail.flags.type_mismatch {
+            return match self.input_kind(element) {
+                Some(InputKind::Email) => "Please enter an email address.",
+                Some(InputKind::Url) => "Please enter a URL.",
+                _ => "",
+            }
+            .to_owned();
+        }
+        if let Some((max, len)) = detail.too_long {
+            let unit = if max == 1 { "character" } else { "characters" };
+            let current_unit = if len == 1 { "character" } else { "characters" };
+            return format!(
+                "Please shorten this text to {max} {unit} or less (you are currently using {len} {current_unit})."
+            );
+        }
+        if let Some((min, len)) = detail.too_short {
+            let unit = if min == 1 { "character" } else { "characters" };
+            let current_unit = if len == 1 { "character" } else { "characters" };
+            return format!(
+                "Please lengthen this text to {min} {unit} or more (you are currently using {len} {current_unit})."
+            );
+        }
+        if let Some(min) = detail.range_underflow {
+            return format!(
+                "Value must be greater than or equal to {}.",
+                number_to_string(min)
+            );
+        }
+        if let Some(max) = detail.range_overflow {
+            return format!(
+                "Value must be less than or equal to {}.",
+                number_to_string(max)
+            );
+        }
+        if let Some(nearest) = detail.step_nearest {
+            return match nearest {
+                (Some(low), Some(high)) => format!(
+                    "Please enter a valid value. The two nearest valid values are {} and {}.",
+                    number_to_string(low),
+                    number_to_string(high)
+                ),
+                (Some(only), None) | (None, Some(only)) => format!(
+                    "Please select a valid value. The nearest valid value is {}.",
+                    number_to_string(only)
+                ),
+                (None, None) => "Please enter a valid value.".to_owned(),
+            };
+        }
+        String::new()
+    }
+
+    fn detailed_validity(&self, element: NodeRef<'gc>) -> DetailedValidity {
+        let mut detail = DetailedValidity::default();
+        detail.flags.custom_error = self.custom_validity(element).is_some();
+
+        if let Some(kind) = self.input_kind(element) {
+            detail.flags.value_missing = self.input_value_missing(element, kind);
+            detail.flags.type_mismatch = self.input_type_mismatch(element, kind);
+            let numeric = self.numeric_validity(element);
+            detail.flags.range_underflow = numeric.underflow.is_some();
+            detail.flags.range_overflow = numeric.overflow.is_some();
+            detail.flags.step_mismatch = numeric.step_mismatch;
+            detail.range_underflow = numeric.underflow;
+            detail.range_overflow = numeric.overflow;
+            detail.step_nearest = numeric.step_nearest;
+        } else if self.is_textarea(element) {
+            detail.flags.value_missing = self
+                .attribute_value_by_id(element, names::local::REQUIRED)
+                .is_some()
+                && !self.is_disabled_form_control(element)
+                && !self.has_readonly(element)
+                && self.textarea_value(element).to_str().is_empty();
+        } else if self.is_select(element) {
+            detail.flags.value_missing = self.select_value_missing(element);
+        }
+
+        let (too_long, too_short) = self.length_validity(element);
+        detail.flags.too_long = too_long.is_some();
+        detail.flags.too_short = too_short.is_some();
+        detail.too_long = too_long;
+        detail.too_short = too_short;
+        detail
+    }
+
+    fn input_value_missing(&self, element: NodeRef<'gc>, kind: InputKind) -> bool {
+        if kind == InputKind::Radio {
+            return self.radio_value_missing(element);
+        }
+        if self
+            .attribute_value_by_id(element, names::local::REQUIRED)
+            .is_none()
+        {
+            return false;
+        }
+        match kind {
+            InputKind::Checkbox => !self.checkedness(element),
+            // File selection is not implemented yet, so a required file input is always empty.
+            InputKind::File => true,
+            _ if takes_readonly(kind) => {
+                self.is_value_input_mutable(element)
+                    && self.input_value(element).to_str().is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    fn radio_value_missing(&self, element: NodeRef<'gc>) -> bool {
+        if self.checkedness(element) {
+            return false;
+        }
+        // HTML's radio button group exists only for a non-empty `name`.
+        let has_name = self
+            .attribute_value_by_id(element, names::NAME)
+            .is_some_and(|name| !name.borrow().to_str().is_empty());
+        if !has_name {
+            return false;
+        }
+        let mut any_required = self
+            .attribute_value_by_id(element, names::local::REQUIRED)
+            .is_some();
+        let mut any_checked = false;
+        self.for_each_in_radio_group(element, |other| {
+            if self.checkedness(other) {
+                any_checked = true;
+                return false;
+            }
+            if !any_required
+                && self
+                    .attribute_value_by_id(other, names::local::REQUIRED)
+                    .is_some()
+            {
+                any_required = true;
+            }
+            true
+        });
+        any_required && !any_checked
+    }
+
+    fn select_value_missing(&self, select: NodeRef<'gc>) -> bool {
+        if self
+            .attribute_value_by_id(select, names::local::REQUIRED)
+            .is_none()
+        {
+            return false;
+        }
+        let can_have_placeholder =
+            !self.select_is_multiple(select) && self.select_display_size(select) == 1;
+        let mut first_seen = false;
+        let mut selected_count: u32 = 0;
+        let mut selected_placeholder = false;
+        self.for_each_option(select, |option| {
+            let is_first = !first_seen;
+            first_seen = true;
+            if self.option_selectedness(option) {
+                selected_count = selected_count.saturating_add(1);
+                if is_first
+                    && can_have_placeholder
+                    && self
+                        .parent(option)
+                        .is_some_and(|parent| Gc::ptr_eq(parent, select))
+                    && self.option_value(option).is_empty()
+                {
+                    selected_placeholder = true;
+                }
+                return selected_count < 2;
+            }
+            true
+        });
+        selected_count == 0 || (selected_count == 1 && selected_placeholder)
+    }
+
+    fn input_type_mismatch(&self, element: NodeRef<'gc>, kind: InputKind) -> bool {
+        if !matches!(kind, InputKind::Email | InputKind::Url) {
+            return false;
+        }
+        let value = self.input_value(element);
+        let text = value.to_str();
+        if text.is_empty() {
+            return false;
+        }
+        match kind {
+            InputKind::Email
+                if self
+                    .attribute_value_by_id(element, names::local::MULTIPLE)
+                    .is_some() =>
+            {
+                text.split(',')
+                    .any(|address| !is_valid_email_address(address))
+            }
+            InputKind::Email => !is_valid_email_address(&text),
+            InputKind::Url => Url::parse(&text).is_err(),
+            _ => false,
+        }
+    }
+
+    fn supports_length_constraints(&self, element: NodeRef<'gc>) -> bool {
+        self.is_textarea(element)
+            || matches!(
+                self.input_kind(element),
+                Some(
+                    InputKind::Text
+                        | InputKind::Search
+                        | InputKind::Url
+                        | InputKind::Tel
+                        | InputKind::Email
+                        | InputKind::Password
+                )
+            )
+    }
+
+    fn has_dirty_value(&self, element: NodeRef<'gc>) -> bool {
+        if self.is_textarea(element) {
+            self.textarea_value_is_dirty(element)
+        } else {
+            self.input_value_is_dirty(element)
+        }
+    }
+
+    fn length_validity(&self, element: NodeRef<'gc>) -> LengthBounds {
+        if !self.supports_length_constraints(element)
+            || !self.has_dirty_value(element)
+            || !self.last_change_was_user_edit(element)
+        {
+            return (None, None);
+        }
+        let len = u64::try_from(self.text_control_value(element).utf16_len()).unwrap_or(u64::MAX);
+        if len == 0 {
+            return (None, None);
+        }
+        let max = self
+            .attribute_value_by_id(element, names::local::MAXLENGTH)
+            .and_then(|value| parse_non_negative(&value.borrow().to_str()));
+        let min = self
+            .attribute_value_by_id(element, names::local::MINLENGTH)
+            .and_then(|value| parse_non_negative(&value.borrow().to_str()));
+        let too_long = max.filter(|limit| len > *limit).map(|limit| (limit, len));
+        let too_short = min.filter(|limit| len < *limit).map(|limit| (limit, len));
+        (too_long, too_short)
+    }
+}
+
+/// HTML's "valid e-mail address" production (ASCII local part of `atext` and
+/// `.`, `@`, and dot-separated 1..=63-byte ASCII alphanumeric/hyphen labels
+/// that neither begin nor end with `-`).
+fn is_valid_email_address(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || !local.bytes().all(is_email_local_byte) {
+        return false;
+    }
+    domain.split('.').all(is_email_domain_label)
+}
+
+fn is_email_local_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'.' | b'!'
+                | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'/'
+                | b'='
+                | b'?'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'{'
+                | b'|'
+                | b'}'
+                | b'~'
+                | b'-'
+        )
+}
+
+fn is_email_domain_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+}

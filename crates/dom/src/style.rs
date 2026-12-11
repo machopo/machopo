@@ -2333,6 +2333,12 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if self.kind(node) == NodeKind::Text {
             self.directionality_data_changed(node);
+            if let Some(parent) = self.parent(node) {
+                if parent.scope.get() & crate::text_control::TEXTAREA_CHILDREN != 0 {
+                    self.textarea_children_changed(parent);
+                }
+                self.option_text_changed(parent);
+            }
         }
         if !self.is_connected(node) {
             return;
@@ -2355,10 +2361,6 @@ impl<'gc> Cx<'_, 'gc> {
         if self.has_seen_uses() {
             self.svg_use_subtree_changed(parent);
         }
-        if parent.scope.get() & crate::text_control::TEXTAREA_CHILDREN != 0 {
-            self.textarea_children_changed(parent);
-        }
-        self.option_text_changed(parent);
     }
 
     /// A comment's or processing instruction's data changed: its parent's

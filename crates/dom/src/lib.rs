@@ -118,6 +118,7 @@ mod ua_shadow;
 mod ui_event;
 mod url;
 mod user_action;
+mod validity;
 mod wake_lock;
 mod websocket;
 mod window;
@@ -232,7 +233,7 @@ pub use message::{
 pub use message_pipe::{PortEnd, PortWaker};
 pub use mutation::{MutationKind, MutationObserver, MutationRecord, ObserveOptions};
 pub use navigator::{Navigator, Scheduling, UserActivation};
-pub use numbers::{number_to_string, parse_float};
+pub use numbers::{number_to_string, parse_float, parse_non_negative};
 pub use page::Page;
 pub use performance::{
     NavigationMilestone, NavigationTiming, NavigationType, PerformanceData, PerformanceEntry,
@@ -278,6 +279,7 @@ pub use url::{Url, UrlSearchParams};
 pub use user_action::{
     MOUSE_POINTER_ID, PointerCaptureError, PointerCaptureState, PointerCaptureStep,
 };
+pub use validity::{ValidityFlags, ValidityState};
 pub use wake_lock::{WakeLock, WakeLockSentinelData};
 pub use websocket::{
     CloseEventData, CloseEventFields, WebSocketBinaryType, WebSocketCommand, WebSocketData,

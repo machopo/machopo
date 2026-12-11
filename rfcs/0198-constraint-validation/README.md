@@ -1,7 +1,7 @@
 # RFC 0198：表單的 constraint validation
 
 - 開始日期：2026-12-11
-- 狀態：👍 已接受：2026-12-11
+- 狀態：🚧 已排程：2026-12-11
 - 細節：`details.md`
 
 ## 摘要
@@ -64,7 +64,7 @@ constraint validation 也不只是 Google 用：`required`、`pattern`、`type=e
 
 ### 哪些控制項、哪些旗標
 
-會被檢查的（HTML 的「candidate for constraint validation」）：`<input>`、`<select>`、`<textarea>`、`<button>`，扣掉 disabled 的、`readonly` 的、在 `<datalist>` 裡的，以及 `hidden`、`button`、`reset` 的 `<input>` 和不是 submit 的 `<button>`。`<fieldset>`、`<output>` 有這些成員但永遠不被檢查（`willValidate` 是 false）。
+會被檢查的（HTML 的「candidate for constraint validation」）：`<input>`、`<select>`、`<textarea>`、`<button>`，扣掉 disabled 的、`readonly` 的（任何帶 `readonly` 屬性的 `<input>` 與 `<textarea>`；`<select>` 與 `<button>` 不受影響）、在 `<datalist>` 裡的，以及 `hidden`、`button`、`reset` 的 `<input>` 和不是 submit 的 `<button>`。`<fieldset>`、`<output>` 有這些成員但永遠不被檢查（`willValidate` 是 false）。
 
 | 旗標 | 什麼時候是 true |
 | --- | --- |
@@ -156,14 +156,14 @@ HTML 規定 `pattern` 是 JavaScript 的 regexp、帶 `v` 旗標、要符合整�
 1. **提示的泡泡不在這份**：`reportValidity()` 和送出時只移焦點、捲進畫面、寫 console。不選加一個階段做泡泡：它要 Browser 畫一個跟著控制項的浮動視窗，是另一塊工作，API 和檢查不靠它。
 2. **結果要用時才算，表單和 fieldset 不記帳**（Blink 的做法）：改變時只標過期並通知 style，問到才算；表單和 fieldset 問到時走過它的控制項。不選 WebKit 的（每次改變就算、表單記不通過的集合）和 Firefox 的（每個旗標一個 bit、表單記個數）：打字時每個鍵都要算，記帳要在控制項換表單、搬進搬出 fieldset 的每一處維護，漏了就是錯的樣式。
 3. **`pattern` 用 JS engine 的 regexp**，透過 engine 的 hook，`dom_js` 用 V8 內建的。不選 Rust 的 `regex`：語法和 JavaScript 不同（沒有 lookaround、backreference），同一個 pattern 會有不同結果，而且多一個依賴；V8 的本來就連著。
+4. **`validationMessage` 的內建訊息用 Chrome 英文版**（如 `"Please fill out this field."`、含 `min`/`max`/長度等數值；第 1 階段前確認）。不選一律回空字串（違反 HTML 規範、會讓以訊息是否非空判斷有效性的頁面誤判）或過於簡略的固定字串（與 Chrome 落差大且日後加提示泡泡仍需重寫）；只在讀取時格式化，熱路徑零成本。
+5. **先只開放給 JS，不擴充 `dom_wasm` 的 WIT**（第 1 階段前確認）。目前沒有 wasm 頁面需求，可避免手寫 WIT、升版與 guest 測試的額外維護；狀態與演算法仍在 `dom` / `dom_api`，之後需要時再補接。
+6. **`reportValidity()` 留在第 4 階段**（第 1 階段前確認）。與送出檢查、捲動、移焦點及 console 警告一次做齊，不在第 1 階段暴露只分派 `invalid` 事件的半套版本，避免誤導 feature detection。
 
 ## 待決定
 
 1. **由 wasm 驅動、沒有 JS 的文件的 `pattern` 怎麼回答**：排到第 2 階段時決定（選項：一樣呼叫 V8、一律當成符合）。
-2. **`validationMessage` 的字串**（第 1 階段開始前決定）：2026-12-11 的看法是 Chrome 英文版的（「Please fill out this field.」等）：WPT 不檢查內容，machopo 的 UI 還沒有語系。另一個做法是一律回空字串，但靠訊息判斷通不通過的頁面會判斷錯。
-3. **要不要同時開放給 wasm 的頁面**（第 1 階段開始前決定）：2026-12-11 的看法是先只給 JS，不擴充 `dom_wasm` 的 WIT（它是另外手寫的介面，目前沒有 wasm 的頁面要用）。
-4. **`reportValidity()` 放哪一段**（第 1 階段開始前決定）：2026-12-11 的看法是照「分階段」留在第 4 階段，和送出時的檢查、移焦點一起做；不在第 1 階段先放一個只檢查、不移焦點的版本（頁面查得到這個方法，行為卻只有一半）。
-5. **`AttributeChanges` 加寬或合用**：排到第 3 階段時量過再定。
+2. **`AttributeChanges` 加寬或合用**：排到第 3 階段時量過再定。
 
 ## 之後的可能
 

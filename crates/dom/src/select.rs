@@ -442,6 +442,7 @@ impl<'gc> Cx<'_, 'gc> {
         let Some(select) = self.nearest_select(parent) else {
             return;
         };
+        self.mark_validity_dirty(select);
         // Each one inserted selected unselects the others, the ones after
         // it too: the last of them stays selected.
         let mut last = None;
@@ -478,6 +479,7 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if let Some(select) = self.nearest_select(parent) {
             self.select_first_if_none(select);
+            self.mark_validity_dirty(select);
             self.shadow_tree_changed(select);
         }
     }
@@ -501,6 +503,7 @@ impl<'gc> Cx<'_, 'gc> {
         self.changes.forms.replacing.set(false);
         if let Some(select) = self.nearest_select(parent) {
             self.select_first_if_none(select);
+            self.mark_validity_dirty(select);
             self.shadow_tree_changed(select);
         }
     }
@@ -548,6 +551,7 @@ impl<'gc> Cx<'_, 'gc> {
                 names::local::DISABLED => {
                     if let Some(select) = self.option_select(element) {
                         self.select_first_if_none(select);
+                        self.mark_validity_dirty(select);
                     }
                 }
                 names::local::LABEL => {
@@ -568,12 +572,14 @@ impl<'gc> Cx<'_, 'gc> {
                 });
                 if let Some(select) = self.nearest_select(element) {
                     self.select_first_if_none(select);
+                    self.mark_validity_dirty(select);
                 }
             }
         } else if self.is_select(element) {
             match local {
                 names::local::MULTIPLE | names::local::SIZE => {
                     self.selectedness_setting(element);
+                    self.mark_validity_dirty(element);
                     // A menu list and a list box have different trees.
                     self.shadow_tree_type_changed(element);
                 }
@@ -848,6 +854,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// date.
     pub(crate) fn option_shown_changed(&self, option: NodeRef<'gc>) {
         if let Some(select) = self.option_select(option) {
+            self.mark_validity_dirty(select);
             self.shadow_tree_changed(select);
         }
     }

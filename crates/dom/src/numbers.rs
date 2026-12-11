@@ -151,3 +151,22 @@ pub(crate) fn parse_integer(text: &str) -> Option<i32> {
     })
     .ok()
 }
+
+/// HTML's rules for parsing non-negative integers, saturating values larger
+/// than `u64::MAX`.
+pub fn parse_non_negative(text: &str) -> Option<u64> {
+    let text = text.trim_start_matches(is_ascii_whitespace);
+    let (negative, digits) = match text.as_bytes().first()? {
+        b'-' => (true, text.get(1..)?),
+        b'+' => (false, text.get(1..)?),
+        _ => (false, text),
+    };
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    let digits = digits.get(..end)?;
+    if digits.is_empty() || (negative && digits.bytes().any(|digit| digit != b'0')) {
+        return None;
+    }
+    Some(digits.parse().unwrap_or(u64::MAX))
+}

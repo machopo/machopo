@@ -1,0 +1,247 @@
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "validity::"]
+timeout = 300
+
+[[mutant]]
+name = "input-hidden-not-barred"
+file = "crates/dom/src/validity.rs"
+from = '''InputKind::Hidden | InputKind::Reset | InputKind::Button'''
+to = '''InputKind::Reset | InputKind::Button'''
+
+[[mutant]]
+name = "input-reset-not-barred"
+file = "crates/dom/src/validity.rs"
+from = '''InputKind::Hidden | InputKind::Reset | InputKind::Button'''
+to = '''InputKind::Hidden | InputKind::Button'''
+
+[[mutant]]
+name = "datalist-ancestor-ignored"
+file = "crates/dom/src/validity.rs"
+from = '''        if !self.has_seen(DATALISTS_SEEN) {
+            return false;
+        }'''
+to = '''        let _ = DATALISTS_SEEN;
+        return false;'''
+
+[[mutant]]
+name = "input-readonly-ignored"
+file = "crates/dom/src/validity.rs"
+from = '''                && !self.is_disabled_form_control(element)
+                && !self.has_readonly(element)'''
+to = '''                && !self.is_disabled_form_control(element)'''
+
+[[mutant]]
+name = "button-type-not-checked"
+file = "crates/dom/src/validity.rs"
+from = '''            return self.button_type(element) == "submit"'''
+to = '''            return true'''
+
+[[mutant]]
+name = "input-value-missing-skips-mutable"
+file = "crates/dom/src/validity.rs"
+from = '''                self.is_value_input_mutable(element)
+                    && self.input_value(element).to_str().is_empty()'''
+to = '''                self.input_value(element).to_str().is_empty()'''
+
+[[mutant]]
+name = "radio-empty-name-flagged-missing"
+file = "crates/dom/src/validity.rs"
+from = '''        if !has_name {
+            return false;
+        }'''
+to = '''        let _ = has_name;'''
+
+[[mutant]]
+name = "radio-ignores-sibling-required"
+file = "crates/dom/src/validity.rs"
+from = '''                any_required = true;'''
+to = ''''''
+
+[[mutant]]
+name = "select-placeholder-skips-direct-child"
+file = "crates/dom/src/validity.rs"
+from = '''                    && self
+                        .parent(option)
+                        .is_some_and(|parent| Gc::ptr_eq(parent, select))'''
+to = ''''''
+
+[[mutant]]
+name = "select-placeholder-ignores-multiple"
+file = "crates/dom/src/validity.rs"
+from = '''            !self.select_is_multiple(select) && self.select_display_size(select) == 1;'''
+to = '''            self.select_display_size(select) == 1;'''
+
+[[mutant]]
+name = "select-placeholder-ignores-size"
+file = "crates/dom/src/validity.rs"
+from = '''            !self.select_is_multiple(select) && self.select_display_size(select) == 1;'''
+to = '''            !self.select_is_multiple(select);'''
+
+[[mutant]]
+name = "email-multiple-uses-all"
+file = "crates/dom/src/validity.rs"
+from = '''                text.split(',')
+                    .any(|address| !is_valid_email_address(address))'''
+to = '''                text.split(',')
+                    .all(|address| !is_valid_email_address(address))'''
+
+[[mutant]]
+name = "email-domain-allows-64-bytes"
+file = "crates/dom/src/validity.rs"
+from = '''    (1..=63).contains(&bytes.len())'''
+to = '''    (1..=64).contains(&bytes.len())'''
+
+[[mutant]]
+name = "email-domain-allows-leading-hyphen"
+file = "crates/dom/src/validity.rs"
+from = '''        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)'''
+to = ''''''
+
+[[mutant]]
+name = "length-ignores-user-edit"
+file = "crates/dom/src/validity.rs"
+from = '''            || !self.last_change_was_user_edit(element)'''
+to = ''''''
+
+[[mutant]]
+name = "length-flags-empty-string"
+file = "crates/dom/src/validity.rs"
+from = '''        if len == 0 {
+            return (None, None);
+        }'''
+to = ''''''
+
+[[mutant]]
+name = "too-long-uses-gte"
+file = "crates/dom/src/validity.rs"
+from = '''        let too_long = max.filter(|limit| len > *limit).map(|limit| (limit, len));'''
+to = '''        let too_long = max.filter(|limit| len >= *limit).map(|limit| (limit, len));'''
+
+[[mutant]]
+name = "too-short-uses-lte"
+file = "crates/dom/src/validity.rs"
+from = '''        let too_short = min.filter(|limit| len < *limit).map(|limit| (limit, len));'''
+to = '''        let too_short = min.filter(|limit| len <= *limit).map(|limit| (limit, len));'''
+
+[[mutant]]
+name = "range-underflow-uses-lte"
+file = "crates/dom/src/step_range.rs"
+from = '''        let underflow = (value < range.min).then_some(range.min);'''
+to = '''        let underflow = (value <= range.min).then_some(range.min);'''
+
+[[mutant]]
+name = "range-overflow-uses-gte"
+file = "crates/dom/src/step_range.rs"
+from = '''        let overflow = (value > range.max).then_some(range.max);'''
+to = '''        let overflow = (value >= range.max).then_some(range.max);'''
+
+[[mutant]]
+name = "step-mismatch-disabled"
+file = "crates/dom/src/step_range.rs"
+from = '''            step_mismatch: step_nearest.is_some(),'''
+to = '''            step_mismatch: false,'''
+
+[[mutant]]
+name = "validity-cache-always-recomputes"
+file = "crates/dom/src/validity.rs"
+from = '''        if flags & VALIDITY_DIRTY == 0 {'''
+to = '''        if false {'''
+
+[[mutant]]
+name = "mark-validity-dirty-noop"
+file = "crates/dom/src/validity.rs"
+from = '''        association.validity_flags.set(flags | VALIDITY_DIRTY);'''
+to = '''        let _ = (association, flags);'''
+
+[[mutant]]
+name = "script-value-keeps-user-edit"
+file = "crates/dom/src/input.rs"
+from = '''        self.set_last_change_was_user_edit(element, false);
+        self.mark_validity_dirty(element);
+        self.state_changed(element, AttributeChanges::VALUE);
+        self.shadow_tree_changed(element);
+        sanitized'''
+to = '''        self.mark_validity_dirty(element);
+        self.state_changed(element, AttributeChanges::VALUE);
+        self.shadow_tree_changed(element);
+        sanitized'''
+
+[[mutant]]
+name = "detached-radio-removal-skips-invalidation"
+file = "crates/dom/src/form.rs"
+from = '''            self.mark_all_radios_validity_dirty(parent);
+            self.mark_all_radios_validity_dirty(node);'''
+to = '''            let _ = (parent, node);'''
+
+[[mutant]]
+name = "option-value-attr-skips-invalidation"
+file = "crates/dom/src/form.rs"
+from = '''            names::local::VALUE if self.is_option(element) => {
+                if let Some(select) = self.option_select(element) {
+                    self.mark_validity_dirty(select);
+                }
+            }'''
+to = '''            names::local::VALUE if self.is_option(element) => {}'''
+
+[[mutant]]
+name = "option-text-data-skips-invalidation"
+file = "crates/dom/src/style.rs"
+from = '''                self.option_text_changed(parent);'''
+to = ''''''
+
+[[mutant]]
+name = "textarea-text-data-skips-invalidation"
+file = "crates/dom/src/style.rs"
+from = '''                    self.textarea_children_changed(parent);'''
+to = ''''''
+
+[[mutant]]
+name = "validation-message-ignores-will-validate"
+file = "crates/dom/src/validity.rs"
+from = '''        if !self.will_validate(element) || self.validity_valid(element) {'''
+to = '''        if self.validity_valid(element) {'''
+
+[[mutant]]
+name = "check-validity-bubbles-invalid"
+file = "crates/dom_api/src/validity.rs"
+from = '''                bubbles: false,
+                cancelable: true,
+                composed: false,
+                trusted: true,'''
+to = '''                bubbles: true,
+                cancelable: true,
+                composed: false,
+                trusted: true,'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "validity::"]
+
+[[mutant]]
+name = "check-validity-not-cancelable"
+file = "crates/dom_api/src/validity.rs"
+from = '''                bubbles: false,
+                cancelable: true,
+                composed: false,
+                trusted: true,'''
+to = '''                bubbles: false,
+                cancelable: false,
+                composed: false,
+                trusted: true,'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "validity::"]
+
+[[mutant]]
+name = "check-validity-ignores-will-validate"
+file = "crates/dom_api/src/validity.rs"
+from = '''        cx.will_validate(node) && !cx.validity_valid(node)'''
+to = '''        !cx.validity_valid(node)'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "validity::"]
+
+[[mutant]]
+name = "form-check-validity-returns-true"
+file = "crates/dom_api/src/validity.rs"
+from = '''    for control in &invalid_controls {
+        fire_invalid_event(host, control);
+    }
+    Ok(false)'''
+to = '''    for control in &invalid_controls {
+        fire_invalid_event(host, control);
+    }
+    Ok(true)'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "validity::"]

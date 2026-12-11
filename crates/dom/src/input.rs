@@ -315,19 +315,22 @@ impl<'gc> Cx<'_, 'gc> {
                 self.set_checkedness(element, present)
             }
             // A checked radio button with another name unchecks its new
-            // group; groups changed.
+            // group; groups changed (both the old and new groups' validity).
             names::local::NAME if self.is_radio(element) => {
                 self.uncheck_radio_group(element);
                 self.radio_groups_changed(element);
+                self.mark_all_radios_validity_dirty(element);
             }
-            // What its UA shadow tree shows: its value, its placeholder,
-            // what its value's sanitization reads.
+            // What its UA shadow tree shows and what constraint validation reads.
             names::local::VALUE
-            | names::local::PLACEHOLDER
             | names::local::MIN
             | names::local::MAX
             | names::local::STEP
-            | names::local::MULTIPLE => self.shadow_tree_changed(element),
+            | names::local::MULTIPLE => {
+                self.mark_validity_dirty(element);
+                self.shadow_tree_changed(element);
+            }
+            names::local::PLACEHOLDER => self.shadow_tree_changed(element),
             _ => {}
         }
     }
@@ -379,6 +382,9 @@ impl<'gc> Cx<'_, 'gc> {
         input.kind.set(kind as u8);
         if was == InputKind::Radio || kind == InputKind::Radio {
             self.radio_groups_changed(element);
+            self.mark_all_radios_validity_dirty(element);
+        } else {
+            self.mark_validity_dirty(element);
         }
         if let Some(form) = self.form_owner(element)
             && (matches!(was, InputKind::Submit | InputKind::Image)
@@ -391,6 +397,7 @@ impl<'gc> Cx<'_, 'gc> {
         // it leaves.
         if old != new {
             input.value.get().set(None);
+            self.set_last_change_was_user_edit(element, false);
         }
         if let Some(value) = value {
             self.set_attribute(element, "value", &value.to_str());
@@ -454,6 +461,9 @@ impl<'gc> Cx<'_, 'gc> {
         self.state_changed(element, AttributeChanges::CHECKED);
         if InputKind::from_raw(input.kind.get()) == InputKind::Radio {
             self.radio_groups_changed(element);
+            self.mark_radio_group_validity_dirty(element);
+        } else {
+            self.mark_validity_dirty(element);
         }
     }
 
@@ -513,6 +523,18 @@ impl<'gc> Cx<'_, 'gc> {
         let value = from.into_ref().value.get().take();
         from.into_ref().value.get().set(value.clone());
         to.into_ref().value.get().set(value);
+    }
+
+    /// Whether `element` is an `<input>` whose dirty value flag is set.
+    pub(crate) fn input_value_is_dirty(&self, element: NodeRef<'gc>) -> bool {
+        let Some(input) = self.input(element) else {
+            return false;
+        };
+        let cell = input.into_ref().value.get();
+        let kept = cell.take();
+        let dirty = kept.is_some();
+        cell.set(kept);
+        dirty
     }
 
     /// `value` of an input, by its value mode: its value (sanitized), the
@@ -593,6 +615,8 @@ impl<'gc> Cx<'_, 'gc> {
             .value
             .get()
             .set(Some(DomString::new(&sanitized)));
+        self.set_last_change_was_user_edit(element, false);
+        self.mark_validity_dirty(element);
         self.state_changed(element, AttributeChanges::VALUE);
         self.shadow_tree_changed(element);
         sanitized
@@ -657,6 +681,8 @@ impl<'gc> Cx<'_, 'gc> {
             return;
         };
         input.into_ref().value.get().set(None);
+        self.set_last_change_was_user_edit(element, false);
+        self.mark_validity_dirty(element);
         self.state_changed(element, AttributeChanges::VALUE);
         self.shadow_tree_changed(element);
         input.dirty_checked.set(false);
@@ -819,7 +845,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// The other radio buttons of `element`'s group, in tree order, each
     /// given to `f` until it says stop; none if it is no radio button or
     /// has no name.
-    fn for_each_in_radio_group(
+    pub(crate) fn for_each_in_radio_group(
         &self,
         element: NodeRef<'gc>,
         mut f: impl FnMut(NodeRef<'gc>) -> bool,

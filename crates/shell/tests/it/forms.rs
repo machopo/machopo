@@ -375,3 +375,32 @@ fn a_frame_shows_a_check_box_checked() {
     let i = ((5 * frame.size.width + 3) * 4) as usize;
     assert_eq!(&frame.pixels[i..i + 4], [0, 117, 255, 255]);
 }
+
+/// Reading `input.validity.badInput` inside an `input` handler while typing
+/// reports `false` and throws no uncaught exception.
+#[test]
+fn typing_reading_validity_bad_input_throws_no_error() {
+    let url = page(
+        "validity-bad-input.html",
+        &format!(
+            r##"<!DOCTYPE html>{STYLE}
+<input id="identifier" type="text">
+<script>
+const log = [];
+const errors = [];
+window.addEventListener('error', (e) => errors.push(e.message));
+const input = document.getElementById('identifier');
+input.addEventListener('input', (e) => {{
+  log.push(e.target.value + ':' + e.target.validity.badInput);
+  document.title = log.join(',') + '|err=' + errors.length;
+}});
+</script>"##
+        ),
+    );
+    let mut events = Vec::new();
+    events.extend(click(10.0, 10.0));
+    events.extend(press("a", "KeyA", 65, "a"));
+    events.extend(press("b", "KeyB", 66, "b"));
+    let frame = after(&url, &events);
+    assert_eq!(frame.title.as_deref(), Some("a:false,ab:false|err=0"));
+}

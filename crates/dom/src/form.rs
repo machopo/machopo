@@ -114,10 +114,16 @@ pub(crate) const EDITING_SEEN: u32 = 1 << 15;
 /// An element was given a `link` or `alink` attribute: until then every
 /// document's text link colors are the defaults (`TextLinkColors::DEFAULT`).
 pub(crate) const LINK_COLORS_SEEN: u32 = 1 << 16;
+/// A `<datalist>` was made: subtrees inserted and removed invalidate listed
+/// descendants' cached constraint validity (elements inside `<datalist>` are
+/// barred from constraint validation).
+pub(crate) const DATALISTS_SEEN: u32 = 1 << 17;
 
 /// Bits in `FormState::seen` that require walking inserted/removed subtrees
-/// for form ownership, fieldset disabled state, radio groups, or select options.
-const FORM_SUBTREE_SEEN: u32 = FORMS_SEEN | FIELDSETS_SEEN | RADIOS_SEEN | SELECTS_SEEN;
+/// for form ownership, fieldset disabled state, datalist ancestry, radio
+/// groups, or select options.
+const FORM_SUBTREE_SEEN: u32 =
+    FORMS_SEEN | FIELDSETS_SEEN | RADIOS_SEEN | SELECTS_SEEN | DATALISTS_SEEN;
 
 /// `FormAssociation::ancestor_disabled`'s.
 const UNKNOWN: u8 = 0;
@@ -249,6 +255,12 @@ pub struct FormAssociation {
     default_button: Member<Node>,
     /// A form's past names map, made at its first entry.
     past_names: Member<PastNames>,
+    /// A form element's `validity` object (`validity`), made on first access.
+    pub(crate) validity: Member<crate::ValidityState>,
+    /// Custom validation message from `setCustomValidity()`; `None` when empty.
+    pub(crate) custom_validity: LocalExternal<Cell<Option<DomString>>>,
+    /// Bitmask of lazy constraint validation state (`validity`).
+    pub(crate) validity_flags: Cell<u8>,
 }
 
 /// A form's past names map (HTML's): the names `form[name]` found one
@@ -301,6 +313,9 @@ pub(crate) struct FormState {
     /// What the selects asked of their popups since the host last took
     /// them (`take_popup_requests`), in order.
     pub(crate) popup_requests: Cell<Vec<crate::PopupRequest>>,
+    /// How many times this `Dom` recomputed a form element's cached aggregate
+    /// constraint validity after being dirty (incremented in debug builds).
+    pub(crate) validity_recomputations: Cell<u64>,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -383,6 +398,9 @@ impl<'gc> Cx<'_, 'gc> {
                 planned_target_remote: None,
                 default_button: None,
                 past_names: None,
+                validity: None,
+                custom_validity: LocalExternal::new(Cell::new(None)),
+                validity_flags: Cell::new(crate::validity::VALIDITY_DIRTY),
             },
         );
         data.form.set(self.gc, Some(association));
@@ -416,6 +434,8 @@ impl<'gc> Cx<'_, 'gc> {
             self.select_made();
         } else if self.is_html_named(element, names::local::PICTURE) {
             self.see(PICTURES_SEEN);
+        } else if self.is_html_named(element, names::local::DATALIST) {
+            self.see(DATALISTS_SEEN);
         } else if self.qualified_name(element) == Some(QualifiedName::html(names::local::OUTPUT)) {
             self.output_made(element);
         }
@@ -459,6 +479,15 @@ impl<'gc> Cx<'_, 'gc> {
         self.uncheck_radio_group(element);
         if self.input_kind(element) == Some(InputKind::Radio) {
             self.radio_groups_changed(element);
+            self.mark_all_radios_validity_dirty(element);
+            if let Some(old_form) = old
+                && !Gc::ptr_eq(
+                    self.root_node(old_form, false),
+                    self.root_node(element, false),
+                )
+            {
+                self.mark_all_radios_validity_dirty(old_form);
+            }
         }
         if self.is_submit_button(element) {
             for form in [old, form].into_iter().flatten() {
@@ -598,11 +627,12 @@ impl<'gc> Cx<'_, 'gc> {
         if self.changes.forms.seen.get() & FORM_SUBTREE_SEEN == 0 {
             return;
         }
-        let (forms, fieldsets, radios, selects) = (
+        let (forms, fieldsets, radios, selects, datalists) = (
             self.has_seen(FORMS_SEEN),
             self.has_seen(FIELDSETS_SEEN),
             self.has_seen(RADIOS_SEEN),
             self.has_seen(SELECTS_SEEN),
+            self.has_seen(DATALISTS_SEEN),
         );
         let connected = self.is_connected(node);
         // The one walk of the subtree finds what the steps after it would
@@ -624,6 +654,9 @@ impl<'gc> Cx<'_, 'gc> {
             radio |= radios && self.input_kind(at) == Some(InputKind::Radio);
             if fieldsets {
                 self.ancestor_disabled_changed(at);
+            }
+            if datalists {
+                self.mark_validity_dirty(at);
             }
             // HTML's: the parser's association stands, the flag set until
             // a reset (its removal out of its owner's tree, a `form`
@@ -667,6 +700,7 @@ impl<'gc> Cx<'_, 'gc> {
         // Radio buttons came into the tree's groups.
         if radio {
             self.radio_groups_changed(node);
+            self.mark_all_radios_validity_dirty(node);
         }
         // A form, or an id, may have come into a document: what `form`
         // attributes name.
@@ -709,13 +743,13 @@ impl<'gc> Cx<'_, 'gc> {
         if self.changes.forms.seen.get() & FORM_SUBTREE_SEEN == 0 {
             return;
         }
-        let (forms_seen, fieldsets, selects) = (
+        let (forms_seen, fieldsets, selects, radios_seen, datalists) = (
             self.has_seen(FORMS_SEEN),
             self.has_seen(FIELDSETS_SEEN),
             self.has_seen(SELECTS_SEEN),
+            self.has_seen(RADIOS_SEEN),
+            self.has_seen(DATALISTS_SEEN),
         );
-        // Radio buttons leave a tree's groups only out of a document.
-        let radios = self.has_seen(RADIOS_SEEN) && was_connected;
         if fieldsets {
             self.fieldset_children_changed(parent, node);
         }
@@ -726,9 +760,12 @@ impl<'gc> Cx<'_, 'gc> {
         self.for_each_inclusive_descendant(node, |at| {
             let kind = self.form_kind(at);
             if kind & LISTED != 0 {
-                radio |= radios && self.input_kind(at) == Some(InputKind::Radio);
+                radio |= radios_seen && self.input_kind(at) == Some(InputKind::Radio);
                 if fieldsets {
                     self.ancestor_disabled_changed(at);
+                }
+                if datalists {
+                    self.mark_validity_dirty(at);
                 }
                 // Its owner left behind. (One whose `form` attribute no
                 // longer counts, out of the document, is reset with the
@@ -758,9 +795,15 @@ impl<'gc> Cx<'_, 'gc> {
         if selects && self.has_text(node) {
             self.option_text_changed(parent);
         }
-        // Radio buttons left the tree's groups.
+        // Radio buttons left the tree's groups (`:indeterminate` only tracks
+        // connected documents, while constraint validity also applies to
+        // disconnected radio groups in both remaining subtrees).
         if radio {
-            self.radio_groups_changed(parent);
+            if was_connected {
+                self.radio_groups_changed(parent);
+            }
+            self.mark_all_radios_validity_dirty(parent);
+            self.mark_all_radios_validity_dirty(node);
         }
         // The elements outside whose owner is a form removed: no longer in
         // its tree.
@@ -804,8 +847,12 @@ impl<'gc> Cx<'_, 'gc> {
         }
         match local {
             names::local::FORM => self.form_attribute_changed(element, present),
-            // A button's type: its form's default button may be another.
+            // A button's type: its form's default button and candidacy for
+            // constraint validation may change.
             names::local::TYPE if kind & INPUT == 0 => {
+                if kind & DISABLABLE != 0 {
+                    self.mark_validity_dirty(element);
+                }
                 if let Some(form) = self.form_owner(element) {
                     self.default_button_changed(form);
                 }
@@ -816,14 +863,33 @@ impl<'gc> Cx<'_, 'gc> {
             // Disabled by its own attribute and read-only: its native look
             // shows them (a select's options are disabled with it).
             names::local::DISABLED if kind & DISABLABLE != 0 => {
+                self.mark_validity_dirty(element);
                 if self.is_connected(element) {
                     self.control_look_changed(element);
                 }
                 self.select_attribute_changed(element, local, present);
             }
             names::local::READONLY if kind & (INPUT | TEXTAREA) != 0 => {
+                self.mark_validity_dirty(element);
                 if self.is_connected(element) {
                     self.control_look_changed(element);
+                }
+            }
+            names::local::REQUIRED => {
+                if self.input_kind(element) == Some(InputKind::Radio) {
+                    self.mark_radio_group_validity_dirty(element);
+                } else if kind & (INPUT | TEXTAREA) != 0 || self.is_select(element) {
+                    self.mark_validity_dirty(element);
+                }
+            }
+            names::local::PATTERN | names::local::MINLENGTH | names::local::MAXLENGTH
+                if kind & (INPUT | TEXTAREA) != 0 =>
+            {
+                self.mark_validity_dirty(element);
+            }
+            names::local::VALUE if self.is_option(element) => {
+                if let Some(select) = self.option_select(element) {
+                    self.mark_validity_dirty(select);
                 }
             }
             _ if kind & INPUT != 0 => self.input_attribute_changed(element, local, present),
@@ -1408,6 +1474,7 @@ impl<'gc> Cx<'_, 'gc> {
     fn ancestor_disabled_changed(&self, element: NodeRef<'gc>) {
         if let Some(association) = self.association(element) {
             association.ancestor_disabled.set(UNKNOWN);
+            self.mark_validity_dirty(element);
         }
     }
 

@@ -7664,6 +7664,20 @@ impl ObjectType for dom::DomStringMap {
     }
 }
 
+impl ObjectType for dom::ValidityState {
+    type Ref<'gc> = Gc<'gc, dom::ValidityState>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::ValidityState>(cx)
+            .expect("the front end's checks: `this` is a ValidityState")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::ValidityState(object)
+    }
+}
+
 impl ObjectType for dom::CssStyleDeclaration {
     type Ref<'gc> = Gc<'gc, dom::CssStyleDeclaration>;
 
@@ -9870,6 +9884,7 @@ pub fn realm_document<'gc>(cx: &dom::Cx<'_, 'gc>, object: ObjectRef<'gc>) -> Opt
         ObjectRef::NamedNodeMap(map) => cx.attribute_map_element(map),
         ObjectRef::DomTokenList(list) => cx.token_list_element(list),
         ObjectRef::DomStringMap(map) => cx.dataset_element(map),
+        ObjectRef::ValidityState(state) => cx.validity_state_element(state),
         ObjectRef::CssStyleDeclaration(declaration) => {
             match cx.style_declaration_owner(declaration) {
                 dom::DeclarationOwner::Element(element)
@@ -10127,6 +10142,7 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::DomTokenList(_) => const { crate::declare::interface_index("DOMTokenList") },
         ObjectRef::DomStringMap(_) => const { crate::declare::interface_index("DOMStringMap") },
+        ObjectRef::ValidityState(_) => const { crate::declare::interface_index("ValidityState") },
         ObjectRef::NamedNodeMap(_) => const { crate::declare::interface_index("NamedNodeMap") },
         ObjectRef::DomParser(_) => const { crate::declare::interface_index("DOMParser") },
         ObjectRef::TextDecoder(_) => const { crate::declare::interface_index("TextDecoder") },

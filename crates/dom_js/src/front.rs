@@ -3824,6 +3824,7 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::NodeList(list) => no_gc.wrap(cx.gc, wrapper, list),
         ObjectRef::DomTokenList(list) => no_gc.wrap(cx.gc, wrapper, list),
         ObjectRef::DomStringMap(map) => no_gc.wrap(cx.gc, wrapper, map),
+        ObjectRef::ValidityState(state) => no_gc.wrap(cx.gc, wrapper, state),
         ObjectRef::NamedNodeMap(map) => no_gc.wrap(cx.gc, wrapper, map),
         ObjectRef::DomParser(parser) => no_gc.wrap(cx.gc, wrapper, parser),
         ObjectRef::TextDecoder(decoder) => no_gc.wrap(cx.gc, wrapper, decoder),

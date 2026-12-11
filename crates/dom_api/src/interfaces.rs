@@ -76,8 +76,8 @@ use crate::{
     menu_list, message, mutation_observer, navigator, node, parent_node, performance, query, range,
     reflect, request, resize_observer, response, script, scroll, select, selection, shadow_root,
     slot, storage, svg, svg_geometry, table, text_control, text_encoding, timer, token_list,
-    traversal, ui_event, url, wake_lock, websocket, window, window_or_worker_global_scope, worker,
-    xhr,
+    traversal, ui_event, url, validity, wake_lock, websocket, window,
+    window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -3692,6 +3692,8 @@ crate::declare! {
         #[ce_reactions]
         #[calls_script]
         method reset() = forms::reset;
+        #[calls_script]
+        method checkValidity() -> bool = validity::form_check_validity;
     }
 
     interface HTMLInputElement : HTMLElement [element html input] {
@@ -3772,6 +3774,12 @@ crate::declare! {
         attribute valueAsNumber: UnrestrictedDouble, get = forms::value_as_number, set = forms::set_value_as_number;
         method stepUp(n?: LongDefaultOne) = forms::step_up;
         method stepDown(n?: LongDefaultOne) = forms::step_down;
+        attribute willValidate: bool, get = validity::will_validate;
+        attribute validity: ValidityState, get = validity::validity;
+        attribute validationMessage: DomString, get = validity::validation_message;
+        #[calls_script]
+        method checkValidity() -> bool = validity::check_validity;
+        method setCustomValidity(error: DomString) = validity::set_custom_validity;
     }
 
     interface HTMLButtonElement : HTMLElement [element html button] {
@@ -3795,6 +3803,12 @@ crate::declare! {
         #[ce_reactions]
         attribute value: DomString, get = reflect::string::<{ local::VALUE }>, set = reflect::set_string::<{ local::VALUE }>;
         attribute labels: NodeList, get = forms::labels;
+        attribute willValidate: bool, get = validity::will_validate;
+        attribute validity: ValidityState, get = validity::validity;
+        attribute validationMessage: DomString, get = validity::validation_message;
+        #[calls_script]
+        method checkValidity() -> bool = validity::check_validity;
+        method setCustomValidity(error: DomString) = validity::set_custom_validity;
     }
 
     interface HTMLSelectElement : HTMLElement [element html select] {
@@ -3833,6 +3847,12 @@ crate::declare! {
         attribute labels: NodeList, get = forms::labels;
         #[calls_script]
         method showPicker() = menu_list::show_picker;
+        attribute willValidate: bool, get = validity::will_validate;
+        attribute validity: ValidityState, get = validity::validity;
+        attribute validationMessage: DomString, get = validity::validation_message;
+        #[calls_script]
+        method checkValidity() -> bool = validity::check_validity;
+        method setCustomValidity(error: DomString) = validity::set_custom_validity;
     }
 
     interface HTMLOptionElement : HTMLElement [element html option] {
@@ -3911,6 +3931,12 @@ crate::declare! {
         method setSelectionRange(start: u32, end: u32, direction?: Option<DomString>) = text_control::set_selection_range_method;
         method setRangeText(replacement: DomString, start?: Option<u32>, end?: Option<u32>, selectionMode?: Option<DomString>) =
             text_control::set_range_text;
+        attribute willValidate: bool, get = validity::will_validate;
+        attribute validity: ValidityState, get = validity::validity;
+        attribute validationMessage: DomString, get = validity::validation_message;
+        #[calls_script]
+        method checkValidity() -> bool = validity::check_validity;
+        method setCustomValidity(error: DomString) = validity::set_custom_validity;
     }
 
     interface HTMLLabelElement : HTMLElement [element html label] {
@@ -3928,6 +3954,12 @@ crate::declare! {
         attribute name: DomString, get = reflect::string::<{ local::NAME }>, set = reflect::set_string::<{ local::NAME }>;
         attribute r#type: DomString, get = forms::fieldset_type;
         attribute elements: HTMLCollection, get = forms::fieldset_elements;
+        attribute willValidate: bool, get = validity::will_validate;
+        attribute validity: ValidityState, get = validity::validity;
+        attribute validationMessage: DomString, get = validity::validation_message;
+        #[calls_script]
+        method checkValidity() -> bool = validity::check_validity;
+        method setCustomValidity(error: DomString) = validity::set_custom_validity;
     }
 
     interface HTMLLegendElement : HTMLElement [element html legend] {
@@ -3947,6 +3979,27 @@ crate::declare! {
         #[ce_reactions]
         attribute value: DomString, get = select::output_value, set = select::set_output_value;
         attribute labels: NodeList, get = forms::labels;
+        attribute willValidate: bool, get = validity::will_validate;
+        attribute validity: ValidityState, get = validity::validity;
+        attribute validationMessage: DomString, get = validity::validation_message;
+        #[calls_script]
+        method checkValidity() -> bool = validity::check_validity;
+        method setCustomValidity(error: DomString) = validity::set_custom_validity;
+    }
+
+    // A form element's live constraint validation flags (`[SameObject]`).
+    interface ValidityState [type = dom::ValidityState] {
+        attribute valueMissing: bool, get = validity::value_missing;
+        attribute typeMismatch: bool, get = validity::type_mismatch;
+        attribute patternMismatch: bool, get = validity::pattern_mismatch;
+        attribute tooLong: bool, get = validity::too_long;
+        attribute tooShort: bool, get = validity::too_short;
+        attribute rangeUnderflow: bool, get = validity::range_underflow;
+        attribute rangeOverflow: bool, get = validity::range_overflow;
+        attribute stepMismatch: bool, get = validity::step_mismatch;
+        attribute badInput: bool, get = validity::bad_input;
+        attribute customError: bool, get = validity::custom_error;
+        attribute valid: bool, get = validity::valid;
     }
 
     interface HTMLDataListElement : HTMLElement [element html datalist] {

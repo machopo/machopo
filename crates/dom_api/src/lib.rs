@@ -143,6 +143,7 @@ mod token_list;
 mod traversal;
 mod ui_event;
 mod url;
+mod validity;
 mod wake_lock;
 mod webdriver;
 mod websocket;

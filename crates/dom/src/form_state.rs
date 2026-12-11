@@ -219,7 +219,7 @@ impl<'gc> Cx<'_, 'gc> {
 
 /// Whether `readonly` applies to an input of `kind` (and `required`, with
 /// a checkbox's, a radio button's and a file input's).
-fn takes_readonly(kind: InputKind) -> bool {
+pub(crate) fn takes_readonly(kind: InputKind) -> bool {
     matches!(
         kind,
         InputKind::Text

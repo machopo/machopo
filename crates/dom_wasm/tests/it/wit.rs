@@ -215,6 +215,7 @@ fn a_guest_gets_the_plain_members() {
             "HTMLFieldSetElement",
             "HTMLLegendElement",
             "HTMLOutputElement",
+            "ValidityState",
             "HTMLDataListElement",
             "HTMLProgressElement",
             "HTMLMeterElement",

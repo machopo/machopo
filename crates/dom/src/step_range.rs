@@ -212,6 +212,15 @@ pub enum StepError {
     NoAllowedStep,
 }
 
+/// Range and step constraint outcomes for a `number` or `range` `<input>`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NumericValidity {
+    pub(crate) underflow: Option<f64>,
+    pub(crate) overflow: Option<f64>,
+    pub(crate) step_mismatch: bool,
+    pub(crate) step_nearest: Option<(Option<f64>, Option<f64>)>,
+}
+
 /// A key a range takes (`range_key_value`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeKey {
@@ -261,6 +270,39 @@ impl<'gc> Cx<'_, 'gc> {
             self.input_kind(element),
             Some(InputKind::Number | InputKind::Range)
         )
+    }
+
+    /// Evaluates `rangeUnderflow`, `rangeOverflow`, and `stepMismatch` (plus
+    /// the nearest aligned valid values for `validationMessage`) on a `number`
+    /// or `range` `<input>`.
+    pub(crate) fn numeric_validity(&self, element: NodeRef<'gc>) -> NumericValidity {
+        if !self.steps(element) {
+            return NumericValidity::default();
+        }
+        let Some(value) = number(&self.input_value(element).to_str()) else {
+            return NumericValidity::default();
+        };
+        let range = StepRange::of(self, element);
+        let underflow = (value < range.min).then_some(range.min);
+        let overflow = (value > range.max).then_some(range.max);
+        let step_nearest = range
+            .step
+            .filter(|step| range.mismatch(value, *step))
+            .map(|step| {
+                let steps = ((value - range.base) / step).floor();
+                let low = range.round(range.base + steps * step);
+                let high = range.round(low + step);
+                let low = (low.is_finite() && low >= range.min && low <= range.max).then_some(low);
+                let high =
+                    (high.is_finite() && high >= range.min && high <= range.max).then_some(high);
+                (low, high)
+            });
+        NumericValidity {
+            underflow,
+            overflow,
+            step_mismatch: step_nearest.is_some(),
+            step_nearest,
+        }
     }
 
     /// `valueAsNumber`: a number's or a range's value as a number, `NaN`

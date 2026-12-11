@@ -269,6 +269,18 @@ impl<'gc> Cx<'_, 'gc> {
         kept.unwrap_or_else(|| self.child_text_content(element))
     }
 
+    /// Whether `element` is a `<textarea>` whose dirty value flag is set.
+    pub(crate) fn textarea_value_is_dirty(&self, element: NodeRef<'gc>) -> bool {
+        let Some(textarea) = self.textarea(element) else {
+            return false;
+        };
+        let cell = textarea.into_ref().value.get();
+        let kept = cell.take();
+        let dirty = kept.is_some();
+        cell.set(kept);
+        dirty
+    }
+
     /// A textarea's `value`: its API value, its raw value with its newlines
     /// normalized.
     pub fn textarea_value(&self, element: NodeRef<'gc>) -> DomString {
@@ -291,6 +303,8 @@ impl<'gc> Cx<'_, 'gc> {
             .value
             .get()
             .set(Some(DomString::new(value)));
+        self.set_last_change_was_user_edit(element, false);
+        self.mark_validity_dirty(element);
         self.state_changed(element, AttributeChanges::VALUE);
         self.shadow_tree_changed(element);
         if *normalize_newlines(value) != *old.to_str() {
@@ -304,6 +318,8 @@ impl<'gc> Cx<'_, 'gc> {
     pub(crate) fn textarea_reset(&self, element: NodeRef<'gc>) {
         if let Some(textarea) = self.textarea(element) {
             textarea.into_ref().value.get().set(None);
+            self.set_last_change_was_user_edit(element, false);
+            self.mark_validity_dirty(element);
             self.state_changed(element, AttributeChanges::VALUE);
             self.shadow_tree_changed(element);
         }
@@ -331,6 +347,7 @@ impl<'gc> Cx<'_, 'gc> {
         let dirty = kept.is_some();
         cell.set(kept);
         if !dirty {
+            self.mark_validity_dirty(element);
             self.state_changed(element, AttributeChanges::VALUE);
             self.shadow_tree_changed(element);
         }
@@ -481,6 +498,8 @@ impl<'gc> Cx<'_, 'gc> {
                 .value
                 .get()
                 .set(Some(DomString::from(value)));
+            self.set_last_change_was_user_edit(element, false);
+            self.mark_validity_dirty(element);
             self.state_changed(element, AttributeChanges::VALUE);
             self.shadow_tree_changed(element);
         } else {
@@ -538,6 +557,7 @@ impl<'gc> Cx<'_, 'gc> {
         } else {
             self.set_input_value_keeping_selection(element, &new);
         }
+        self.set_last_change_was_user_edit(element, true);
         self.set_selection_range(element, at, at, SelectionDirection::None);
     }
 

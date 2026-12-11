@@ -157,6 +157,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "HTMLFieldSetElement",
             "HTMLLegendElement",
             "HTMLOutputElement",
+            "ValidityState",
             "HTMLDataListElement",
             "HTMLProgressElement",
             "HTMLMeterElement",
@@ -515,6 +516,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "FontFaceSetLoadEvent"
                 | "CloseEvent"
                 | "WebSocket"
+                | "ValidityState"
         );
         assert_eq!(desc.node, node, "{}", desc.name);
         assert!(node || desc.kinds.is_empty(), "{}", desc.name);

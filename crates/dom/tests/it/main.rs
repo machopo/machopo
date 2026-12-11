@@ -47,6 +47,7 @@ mod tasks;
 mod text;
 mod tree;
 mod ua_shadow;
+mod validity;
 mod window;
 mod worker;
 mod worker_global;
