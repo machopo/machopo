@@ -1,0 +1,10 @@
+# about:demo's inline WebSocket panel: verifies WebSocket and CloseEvent
+# exposure, readyState constants, synchronous URL fragment and duplicate
+# subprotocol SyntaxError checks, CloseEvent initialization, and asynchronous
+# failure closure for blocked port 22.
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #websocket-demo
+click #ws-check-btn
+wait-text #ws-note "api=true, consts=0,1,2,3, errors=SyntaxError/SyntaxError, ce=true:1000:ok, blocked=error(3),close(false,1006)"

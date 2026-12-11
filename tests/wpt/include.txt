@@ -70,8 +70,8 @@ webstorage/
 
 # HTTP cookies: the whole directory, cookies in requests and responses,
 # `document.cookie`, `navigator.cookieEnabled` and testdriver's cookie
-# actions. What needs cross-site `window.open` (`samesite/`), `WebSocket`
-# or a service worker fails.
+# actions. What needs cross-site `window.open` (`samesite/`) or a service
+# worker fails.
 cookies/
 html/dom/documents/resource-metadata-management/document-cookie.html
 
@@ -6982,3 +6982,8 @@ compression/decompression-split-chunk.any.js
 compression/decompression-uint8array-output.any.js
 compression/decompression-with-detach.any.js
 compression/idlharness.https.any.js
+
+# Classic WHATWG WebSocket and CloseEvent (`ws:`/`wss:` over HTTP/1.1).
+# Excludes `stream/` (`WebSocketStream`), `?wpt_flags=h2` (RFC 8441), and
+# service worker variants via metadata.
+websockets/

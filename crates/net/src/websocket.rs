@@ -16,11 +16,12 @@
 //!   credit-based flow control of [`WEBSOCKET_FLOW_WINDOW_BYTES`] bytes by
 //!   pausing reads whenever the budget reaches zero.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -36,7 +37,7 @@ use protocol::websocket::{
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::time::Sleep;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
@@ -94,11 +95,16 @@ pub(crate) struct WebSocketContext {
     inner: Arc<WebSocketContextInner>,
 }
 
+type HandshakeLockMap = HashMap<(String, u16), Weak<AsyncMutex<()>>>;
+
 struct WebSocketContextInner {
     rules: HostMappingRules,
     user_agent: String,
     additional_trust_anchors: Vec<Vec<u8>>,
     tls_config: OnceLock<Result<Arc<rustls::ClientConfig>, String>>,
+    /// Per-`(host, port)` locks serializing in-flight RFC 6455 opening
+    /// handshakes (RFC 6455 §4.1; Chromium's `WebSocketEndpointLockManager`).
+    handshake_locks: StdMutex<HandshakeLockMap>,
 }
 
 impl WebSocketContext {
@@ -109,8 +115,25 @@ impl WebSocketContext {
                 user_agent: params.user_agent.clone(),
                 additional_trust_anchors: params.additional_trust_anchors.clone(),
                 tls_config: OnceLock::new(),
+                handshake_locks: StdMutex::new(HashMap::new()),
             }),
         }
+    }
+
+    fn host_handshake_lock(&self, host: &str, port: u16) -> Arc<AsyncMutex<()>> {
+        let mut locks = self
+            .inner
+            .handshake_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        locks.retain(|_, entry| entry.strong_count() > 0);
+        let key = (host.to_ascii_lowercase(), port);
+        if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let created = Arc::new(AsyncMutex::new(()));
+        locks.insert(key, Arc::downgrade(&created));
+        created
     }
 
     fn tls_config(&self) -> Result<Arc<rustls::ClientConfig>, String> {
@@ -644,31 +667,36 @@ pub(crate) async fn run_connection(
     config.max_message_size = Some(MAX_WEBSOCKET_MESSAGE_BYTES);
     config.max_frame_size = Some(MAX_WEBSOCKET_MESSAGE_BYTES);
 
-    let handshake = tokio::time::timeout(CONNECT_TIMEOUT, async {
-        let tcp = connect_tcp(&ctx.inner.rules, &unbracketed_host, port)
-            .await
-            .map_err(|_| None::<HeaderMap>)?;
-        let stream = if is_tls {
-            let tls_cfg = ctx.tls_config().map_err(|err| {
-                tracing::error!(error = %err, "WebSocket TLS configuration failed");
-                None::<HeaderMap>
-            })?;
-            let server_name =
-                ServerName::try_from(unbracketed_host.clone()).map_err(|_| None::<HeaderMap>)?;
-            let tls = TlsConnector::from(tls_cfg)
-                .connect(server_name, tcp)
+    let host_lock = ctx.host_handshake_lock(&unbracketed_host, port);
+    let handshake = async move {
+        let _permit = host_lock.lock_owned().await;
+        tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let tcp = connect_tcp(&ctx.inner.rules, &unbracketed_host, port)
                 .await
                 .map_err(|_| None::<HeaderMap>)?;
-            MaybeTlsStream::Tls(Box::new(tls))
-        } else {
-            MaybeTlsStream::Plain(tcp)
-        };
-        match tokio_tungstenite::client_async_with_config(request, stream, Some(config)).await {
-            Ok((ws, response)) => Ok((ws, response)),
-            Err(WsError::Http(response)) => Err(Some(response.into_parts().0.headers)),
-            Err(_) => Err(None),
-        }
-    });
+            let stream = if is_tls {
+                let tls_cfg = ctx.tls_config().map_err(|err| {
+                    tracing::error!(error = %err, "WebSocket TLS configuration failed");
+                    None::<HeaderMap>
+                })?;
+                let server_name = ServerName::try_from(unbracketed_host.clone())
+                    .map_err(|_| None::<HeaderMap>)?;
+                let tls = TlsConnector::from(tls_cfg)
+                    .connect(server_name, tcp)
+                    .await
+                    .map_err(|_| None::<HeaderMap>)?;
+                MaybeTlsStream::Tls(Box::new(tls))
+            } else {
+                MaybeTlsStream::Plain(tcp)
+            };
+            match tokio_tungstenite::client_async_with_config(request, stream, Some(config)).await {
+                Ok((ws, response)) => Ok((ws, response)),
+                Err(WsError::Http(response)) => Err(Some(response.into_parts().0.headers)),
+                Err(_) => Err(None),
+            }
+        })
+        .await
+    };
 
     let ws_outcome = {
         let mut cancel_fut = std::pin::pin!(wait_for_handshake_cancel(&mut job.commands));
@@ -1568,5 +1596,80 @@ mod tests {
             }
         }
         handle.abort();
+    }
+
+    #[test]
+    fn ws_serializes_concurrent_handshakes_per_host() {
+        let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
+        let (addr_tx, addr_rx) = std_mpsc::channel();
+        let (first_accepted_tx, first_accepted_rx) = std_mpsc::channel();
+        let (second_accepted_tx, second_accepted_rx) = std_mpsc::channel();
+        let (release_first_tx, release_first_rx) = tokio::sync::oneshot::channel::<()>();
+
+        network.runtime_handle().spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _ = addr_tx.send(listener.local_addr().unwrap());
+
+            let (tcp1, _) = listener.accept().await.unwrap();
+            let _ = first_accepted_tx.send(());
+            tokio::spawn(async move {
+                let _ = release_first_rx.await;
+                let mut ws1 = tokio_tungstenite::accept_async(tcp1).await.unwrap();
+                let _ = ws1.next().await;
+            });
+
+            let (tcp2, _) = listener.accept().await.unwrap();
+            let _ = second_accepted_tx.send(());
+            let mut ws2 = tokio_tungstenite::accept_async(tcp2).await.unwrap();
+            let _ = ws2.next().await;
+        });
+
+        let addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let origin = Url::parse(&format!("http://{addr}/")).unwrap().origin();
+        let open = |id: u64| {
+            let (tx, rx) = std_mpsc::channel();
+            let handle = network.connect_websocket(
+                WebSocketOpenParams {
+                    socket_id: id,
+                    url: Url::parse(&format!("ws://{addr}/s{id}")).unwrap(),
+                    protocols: Vec::new(),
+                    origin: origin.clone(),
+                    top_frame_origin: Some(origin.clone()),
+                    trusted: TrustedParams::default(),
+                },
+                Box::new(move |ev| {
+                    let _ = tx.send(ev);
+                }),
+            );
+            (handle, rx)
+        };
+
+        let (h1, rx1) = open(11);
+        first_accepted_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let (h2, rx2) = open(12);
+        let (h3, _rx3) = open(13);
+        h3.abort();
+        assert!(
+            second_accepted_rx
+                .recv_timeout(Duration::from_millis(80))
+                .is_err(),
+            "second handshake to the same host:port must wait for the first to finish"
+        );
+        let _ = release_first_tx.send(());
+        assert!(matches!(
+            rx1.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WebSocketClientEvent::Opened { socket_id: 11, .. }
+        ));
+        second_accepted_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(
+            rx2.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WebSocketClientEvent::Opened { socket_id: 12, .. }
+        ));
+        h1.abort();
+        h2.abort();
     }
 }

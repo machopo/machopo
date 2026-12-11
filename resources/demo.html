@@ -1293,6 +1293,85 @@
         });
       })();
     </script>
+    <div class="script" id="websocket-demo">
+      <p>WebSocket API (<code>WebSocket</code> and <code>CloseEvent</code>): click to verify the
+         constructors, readyState constants, synchronous URL fragment and duplicate subprotocol
+         validation, and asynchronous blocked-port closure (<code>ws://127.0.0.1:22/</code>), or
+         enter a local <code>ws://</code>/<code>wss://</code> echo endpoint below.</p>
+      <p>
+        <button id="ws-check-btn" type="button">Check WebSocket API</button>
+      </p>
+      <p id="ws-note">WebSocket not checked yet.</p>
+      <p>
+        <input id="ws-url" type="text" value="ws://127.0.0.1:8765/" aria-label="WebSocket URL">
+        <button id="ws-connect-btn" type="button">Connect</button>
+        <input id="ws-msg" type="text" value="hello" aria-label="WebSocket message">
+        <button id="ws-send-btn" type="button">Send</button>
+        <button id="ws-close-btn" type="button">Close</button>
+      </p>
+      <p id="ws-live-note">Not connected.</p>
+    </div>
+    <script>
+      (() => {
+        const note = document.getElementById("ws-note");
+        document.getElementById("ws-check-btn").addEventListener("click", () => {
+          const api = typeof WebSocket === "function" && typeof CloseEvent === "function";
+          const consts = [
+            WebSocket.CONNECTING,
+            WebSocket.OPEN,
+            WebSocket.CLOSING,
+            WebSocket.CLOSED,
+          ].join(",");
+          const errs = [];
+          for (const [url, protos] of [
+            ["ws://127.0.0.1:8888/#frag", []],
+            ["ws://127.0.0.1:8888/", ["dup", "dup"]],
+          ]) {
+            try {
+              new WebSocket(url, protos);
+              errs.push("ok");
+            } catch (e) {
+              errs.push(e.name);
+            }
+          }
+          const ce = new CloseEvent("close", { wasClean: true, code: 1000, reason: "ok" });
+          const ceText = `${ce.wasClean}:${ce.code}:${ce.reason}`;
+          const events = [];
+          const sock = new WebSocket("ws://127.0.0.1:22/");
+          sock.onerror = () => events.push(`error(${sock.readyState})`);
+          sock.onclose = (ev) => {
+            events.push(`close(${ev.wasClean},${ev.code})`);
+            note.textContent = `api=${api}, consts=${consts}, errors=${errs.join("/")}, ce=${ceText}, blocked=${events.join(",")}`;
+          };
+        });
+        const liveNote = document.getElementById("ws-live-note");
+        let active = null;
+        document.getElementById("ws-connect-btn").addEventListener("click", () => {
+          if (active) active.close(1000);
+          try {
+            active = new WebSocket(document.getElementById("ws-url").value);
+            liveNote.textContent = `Connecting to ${active.url}...`;
+            active.onopen = () => { liveNote.textContent = `Connected (protocol="${active.protocol}").`; };
+            active.onmessage = (ev) => { liveNote.textContent = `Received: ${ev.data}`; };
+            active.onerror = () => { liveNote.textContent = "Connection error."; };
+            active.onclose = (ev) => { liveNote.textContent = `Closed (clean=${ev.wasClean}, code=${ev.code}).`; };
+          } catch (e) {
+            liveNote.textContent = `${e.name}: ${e.message}`;
+          }
+        });
+        document.getElementById("ws-send-btn").addEventListener("click", () => {
+          if (!active) return;
+          try {
+            active.send(document.getElementById("ws-msg").value);
+          } catch (e) {
+            liveNote.textContent = `${e.name}: ${e.message}`;
+          }
+        });
+        document.getElementById("ws-close-btn").addEventListener("click", () => {
+          if (active) active.close(1000, "demo");
+        });
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

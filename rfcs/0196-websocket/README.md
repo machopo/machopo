@@ -1,7 +1,8 @@
 # RFC 0196：WebSocket（`WebSocket` 與 `CloseEvent`）
 
 - 開始日期：2026-12-11
-- 狀態：🚧 已排程：2026-12-11
+- 完成日期：2026-12-11（macOS Apple Silicon）
+- 狀態：✅ 已完成：2026-12-11
 - 細節：無（主要設計選項與取捨目前收錄於本檔，實作期間若有實測補充再拆出）
 
 ## 摘要
@@ -77,36 +78,36 @@ ws.addEventListener("close", (ev) => {
    - 新增 Fetch bad-port 判斷 helper（WHATWG Fetch §2.9 阻擋清單，供 `net` 的 WebSocket 連線入口檢查）。
    - 擴充 `crates/net/src/sec_fetch.rs`（或對應 `RequestDestination::WebSocket`／helper），對可信目標輸出 `Sec-Fetch-Dest: websocket`、`Sec-Fetch-Mode: websocket` 與 `Sec-Fetch-Site`。
    - 新增 `net::websocket` 模組（對應 Chromium `//net/websockets/`）：
-     - 透過既有 `crates/net/src/host_mapping.rs`（`HostMappingRules`）解析主機並開啟 `TcpStream`（套用連線逾時）；`wss:` 以 `tokio_rustls::TlsConnector` 完成 TLS 握手。
+     - 透過既有 `crates/net/src/host_mapping.rs`（`HostMappingRules`）解析主機並開啟 `TcpStream`（套用連線逾時），以 `WebSocketContext` 內 per-`(host, port)` 的 `Weak<tokio::sync::Mutex<()>>` 序列化進行中握手（RFC 6455 §4.1，對應 Chromium `WebSocketEndpointLockManager`，等候鎖與握手期間皆可由 `Close`／`Abort` 立即中斷）；`wss:` 以 `tokio_rustls::TlsConnector` 完成 TLS 握手。
      - 將握手請求組為 `http::Request<()>`（帶 `Host`、`Origin`、`User-Agent`、`Cache-Control: no-cache`、`Pragma: no-cache`、條件式 `Cookie`、`Sec-Fetch-*` 與選用 `Sec-WebSocket-Protocol`），呼叫 `tokio_tungstenite::client_async_with_config`；`WebSocketConfig` 明確設定單 frame 與單 message 上限（`64 MiB`）。
      - 成功取得 `101` 或失敗取得非 `101` HTTP 回應時，皆將 `Set-Cookie` 交由既有 Cookie store 處理；`101` 時額外嚴格核對 `Sec-WebSocket-Protocol`（不可重複、未請求則不得出現、有請求須精確匹配其一）與 `Sec-WebSocket-Extensions`（不得出現）。
-     - 握手完成後拆出讀寫任務：下行將完整訊息（或文字／二進位 payload）依 `256 KiB` 切片送回上層並扣減 `receive_quota`（預設 `2 MiB`），配額耗盡時暫停 poll `WebSocketStream` 以透過 TCP receive window 施加背壓；上行組裝來自 renderer 的 chunk（驗證 UTF-8 與 `64 MiB` 總長上限），寫入並 flush 後回報 `SendAck(bytes)`。
+     - 握手完成後以單一 `std::future::poll_fn` 迴圈驅動讀寫（不需開啟 `tokio/macros` feature）：上行 `SendChunk` 即時以 RFC 6455 分片 frame 串流送出並於寫入後回報 `SendAck(bytes)`（避免單則大於 `2 MiB` 的訊息卡在 `2 MiB` 視窗死鎖）；下行將完整訊息依 `256 KiB` 切片送回上層並扣減 `receive_quota`（預設 `2 MiB`），配額耗盡時暫停 poll `WebSocketStream` 透過 TCP receive window 施加背壓；跨執行緒 `SharedFlowState` 採 `AtomicBool`／`AtomicU32`（`try_update` 搭配飽和加減與 `Release`-before-callback／`Acquire` 檢查）。
      - 收到對端 close frame 時轉送 closing/closed（過濾非法狀態碼與過長 reason 並依 RFC 6455 轉為異常關閉 `1006`、`wasClean = false`）；收到 `Abort` 或 channel 關閉時立即終止任務並關閉連線。
 3. **`crates/protocol`（決定 3A）**
    - 新增 `protocol::websocket` 模組（對應 Chromium `services/network/public/mojom/websocket.mojom`），定義常數：`MAX_WEBSOCKETS_PER_RENDERER = 255`、`WEBSOCKET_CHUNK_BYTES = 256 * 1024`、`MAX_WEBSOCKET_MESSAGE_BYTES = 64 * 1024 * 1024`、`WEBSOCKET_FLOW_WINDOW_BYTES = 2 * 1024 * 1024`、`MAX_WEBSOCKET_CLOSE_REASON_BYTES = 123`。
    - 掛入 `RendererHostMsg`（`Open`、`SendChunk`、`Close`、`AddReceiveQuota`、`Abort`）與 `RendererMsg`（`Opened`、`MessageChunk`、`SendAck`、`Closing`、`Closed`），全部攜帶 `socket_id: u64`（下行並附目標 `frame` 或 `worker: WorkerToken` 路由鍵），payload 使用 `protocol::BigBuffer`。
    - 不修改 `crates/ipc`（維持零 `unsafe` 變更與「僅 Browser 可建立共用記憶體」邊界）。
 4. **`crates/browser`（決定 2A、3A）**
-   - 新增 `browser::websocket`（`WebSocketHost`，對應 Chromium `//services/network/websocket.cc` 橋接層）：
-     - 依 renderer 傳入的 `FrameId` 或 `WorkerToken` 從 Browser 權威狀態查出 `Origin`、`SiteForCookies`、`StoragePartitionId`、`User-Agent` 與 `is_secure_context`；忽略或拒絕 renderer 偽造身分。
-     - 驗證 scheme（僅 `ws:`/`wss:`）、無 fragment、協議清單格式、`socket_id` 唯一性與單 renderer 最多 `255` 條連線（達上限時對該連線回報失敗關閉，不殺掉正常分頁；違反協定不變式者如重複 `socket_id`、跨 frame/worker 存取、chunk 超過 `256 KiB`、上行總長超過 `64 MiB`、上行超出 `2 MiB` in-flight 視窗、`AddReceiveQuota` 溢出或超過 `2 MiB` 視窗、非法 close code／reason 超過 `123` UTF-8 bytes 則一律回報 `BadMessage`，所有算術採 checked 運算且 zero panic）。
-     - 在 renderer 斷線、frame 銷毀／跨文件 commit 或 `SharedWorker` 終止時中止對應所有連線並釋放配額。
-5. **`crates/dom`、`crates/dom_api`、`crates/dom_js`、`crates/dom_wasm`（決定 2A、4A）**
-   - `dom` 新增 `websocket` 模組，定義 `WebSocketReadyState`、`WebSocketBinaryType`、`WebSocketData`（掛於 `EventTargetImpl`，狀態置於 boxed `WebSocketState`）、`CloseEventData`（掛於 `Event`）與純資料 command／event；於 `ExecutionContext` 新增 `websockets: HeapVector<Member<EventTargetImpl>>` 強參考保活清單；於 `crates/dom/src/window.rs` 遞增新增 `ElementTaskKind::WebSocket`。
-   - `dom_api` 於 `crates/dom_api/src/interfaces.rs` 宣告僅 JS 暴露的 `#[exposed(Window, Worker)] interface WebSocket : EventTarget` 與 `interface CloseEvent : Event`（含 `CloseEventInit`），執行 URL 解析與 scheme 映射、protocols 驗證、`close()` 參數驗證、`send()` 狀態檢查與 `bufferedAmount` 同步累加；`dom_wasm` 整合測試跳過清單補上 `"WebSocket"` 與 `"CloseEvent"`。
-   - `dom_js` 補齊 `WebSocket`／`CloseEvent` constructor 與 `send()` 的 `(BufferSource or Blob or USVString)` 轉換（`USVString` 依 WebIDL 取代 lone surrogate），以及 `onmessage` 的 `MessageEvent`（`origin` 設為 `ws.url` 的 serialized origin，`data` 依 `Text` → JS string、`Binary` + `"blob"` → `dom::Blob`、`Binary` + `"arraybuffer"` → `ArrayBuffer`）。
+   - 新增 `browser::websocket`（`WebSocketHost`，對應 Chromium `//services/network/websocket.cc` 橋接層），以 `WebSockets(Arc<Mutex<WebSocketHost>>)` 掛於 per-renderer `IoThreadHost` 與 `RenderProcessHost` 之間（決定 `1-2A`）：
+     - 複用 `(loader: u64, worker: Option<WorkerToken>)` → `LoaderParams`／`lookup_worker` 權威查表推導 `Origin`、`SiteForCookies`、`StoragePartitionId`、`User-Agent` 與 `top_frame_origin`；忽略或拒絕 renderer 偽造身分。
+     - 驗證 scheme（僅 `ws:`/`wss:`）、無 fragment、協議清單格式、`socket_id` 唯一性、跨 chunk 零配置增量 UTF-8 驗證與單 renderer 最多 `255` 條連線（達上限時對該連線回報失敗關閉 `Closed(1006)`，不殺掉正常分頁）；保留 1,024 筆 `RecentlyClosed` 環形集合吸收 Browser 端關閉／`Abort` 後仍在途的 renderer 訊息；違反協定不變式者一律回報 `BadMessageReason::InvalidWebSocketRequest`，所有算術採 checked／飽和運算且 zero panic。
+     - 在 `IoThreadHost::drop`、`ForgetStorageAreas`、worker 結束（`DedicatedWorkerGone`、`SharedWorkerScriptFailed`、`SharedWorkerGone` 與 `remove_shared_worker`）時中止對應連線並釋放配額。
+5. **`crates/dom`、`crates/dom_api`、`crates/dom_js`、`crates/dom_wasm`（決定 2A、4A、2-1A）**
+   - `dom` 新增 `websocket` 模組，定義 `WebSocketReadyState`、`WebSocketBinaryType`、`WebSocketData`（掛於 `EventTargetImpl::websocket`，狀態置於 boxed `WebSocketState`）、`CloseEventData`（掛於 `Event::data`）、`WebSocketIdSource`（預設 `Dom` 獨立遞增，renderer 經 `Dom::set_websocket_id_counter` 注入每 renderer 專屬的 `Arc<AtomicSequenceNumber<u64>>`，避開跨 renderer `static` 全域狀態）與即時推入 `Dom::set_websocket_submitter`（無 submitter 時回退 `take_websocket_commands()` 供測試讀取）；於 `ExecutionContext` 新增 `websockets: HeapVector<Member<EventTargetImpl>>` 強參考保活清單並鏡像於 `websockets_active` 表；於 `crates/dom/src/window.rs` 新增 `ElementTaskKind::WebSocket`（`WEBSOCKET = 24`）；於 `Cx::discard_one_document` 與 top-level local root 的 `Cx::set_frame_document` 換頁分支皆呼叫 `abort_document_websockets`（實作期測試發現 top-level local root `owner.is_none()` 不經 `discard_one_document`，故兩處皆補上）。
+   - `dom_api` 於 `crates/dom_api/src/interfaces.rs` 宣告僅 JS 暴露的 `#[exposed(Window, Worker)] interface CloseEvent : Event`（含 `CloseEventInit`）與 `interface WebSocket : EventTarget`，複用 `protocol::websocket` 驗證器執行 URL 解析與 scheme 映射、protocols 精確區分大小寫去重、`[Clamp]` round-ties-to-even `close()` 參數驗證（省略 `code` 時剝離 wire `reason`）、`send()` 狀態檢查與 `bufferedAmount` 同步累加；`dom_wasm` 跳過清單與 `dom_api` 介面快照表同步加入 `"CloseEvent"` 與 `"WebSocket"`。
+   - `dom_js` 補齊 `websocket_protocols_arg`（抽出 `read_string_sequence_with_method` 確保 `[Symbol.iterator]` getter 只讀一次）、`websocket_send_arg`（拒絕 bare `SharedArrayBuffer` 及共用的 view，其餘非 `Blob`／`BufferSource` 值轉為 `USVString` 並以 `U+FFFD` 取代 lone surrogate）、`ScriptHost::websocket_message_value`（依派送當下 `binaryType` 建立 `string`、`dom::Blob` 或 `ArrayBuffer` 並附於 `MessageEvent`，`origin` 為 `ws.url` 的 serialized origin）與 `WorkerEngine` hooks。
    - `WebSocket` 與 `CloseEvent` 均不標註 `[Serializable]`／`[Transferable]`（`structuredClone` 維持既有 `DataCloneError`）。
-6. **`crates/renderer`（決定 2A、3A、4A）**
-   - 新增 `renderer::websocket`（`WebSocketManager`），統一服務 `Window`、`DedicatedWorker` 與 `SharedWorker`（與 `Window` 排程器及 `WorkerScheduler` 接軌）：
-     - 維護每連線的上行 FIFO 佇列（支援即時 bytes 項目與遠端 `Blob` 項目；遠端 `Blob` 直接複用既有 `BlobReaderManager` 依序讀取完畢或切片送出後，才推進佇列下一項，確保呼叫順序不亂；若在遠端 `Blob` 讀取途中呼叫 `close()`，依規範於已排隊項目送出後再送 `Close` frame）。
-     - 依 `2 MiB` 上行 in-flight 視窗將待送 payload 切成 `<= 256 KiB` chunk 送往 Browser；收到 `SendAck(bytes)` 後釋放視窗並派送 task 扣減 `bufferedAmount`。
-     - 下行緩衝累積同則訊息 chunk（驗證不超過 `64 MiB`），於 `fin == true` 時排入目標 execution context task 觸發 `message` 事件；事件投遞／消化後回補 `AddReceiveQuota`。
-     - 確保 `error`（若有失敗）先於 `close` 派送，收到 `Closing` 時將 `readyState` 切至 `CLOSING`，派送 `close` 時切至 `CLOSED` 並將該 `WebSocket` 從 `ExecutionContext::websockets` 移除。
-     - 於 document detach／導覽離開或 worker 關閉時向 Browser 送出 `Abort`、取消進行中的遠端 `Blob` 讀取並清空狀態。
+6. **`crates/renderer`（決定 2A、3A、4A、2-1A、2-2A、2-3A）**
+   - 新增 `renderer::websocket`（`WebSocketManager`），統一服務主執行緒（`Window`）與每條 `DedicatedWorker`／`SharedWorker` 執行緒（`DedicatedWorker` 帶 `creator_loader`、`SharedWorker` 帶 `0`，並由 `RendererBlobTransport::websocket_ids()` 共享 per-renderer `socket_id` 遞增器）：
+     - 上行 FIFO 佇列同時承載即時 `Bytes`、遠端 `Blob` 與尾隨 `Close`；遠端 `Blob` 以高位元標記 `WS_BLOB_READ_ID_BIT` 複用既有 `BlobReaderManager` pull-driven `Streaming` 模式（`owns_blob_read` 零複製攔截），依 `min(剩餘上行視窗, 256 KiB)` 逐塊拉取分片送出並於 `fin` 立即 `cancel_read` 釋放 `RemoteBlob` handle；缺少 loader、單筆超過 `64 MiB`、`BlobBacking::Broken` 或讀取失敗時改送 `Abort` 並透過 `wake_local` 排送本地 `Closed(1006)`（不重入 `Dom`，也不觸發 `BadMessage`）。
+     - 下行維持守恆不變式 `remaining_net_quota + held_for_queued_tasks + inbound.held_quota == 2 MiB`：一般已完成訊息於 `ElementTaskKind::WebSocket` 派送當下回補 `AddReceiveQuota`（即使已切至 `CLOSING` 亦照常歸還並抑制 `message` 事件）；僅在 `held_for_queued_tasks == 0`、`remaining_net_quota == 0` 且單則訊息仍未收到 `fin` 時提前續補 `inbound.held_quota`，避免 `(2 MiB, 64 MiB]` 單則大訊息死鎖。
+     - 確保 `Closed` 先將 `readyState` 設為 `CLOSED`，再依序派送 `error`（若 `failed`）與 `close`（至多一次）後解除 rooting；worker 結束時呼叫 `abort_all_websockets()` 與 `websockets.borrow_mut().abort_all()`。
+
+驗收項目、WPT、情境與突變測試數據見 `progress.md`；仍成立的限制統一記於 `docs/limitations.md`，等價 mutation 守衛記於 `docs/test-gaps.md`。
 
 ### 邊界情況與安全考量
 
-- **Mixed content 時機**：`is_secure_context` 環境連往非 potentially trustworthy 的 `ws:`（`localhost`、`*.localhost` 與 loopback 例外）於第 1 段核對所釘 WPT 版本與 Chrome 行為，決定在建構期同步拋 `SecurityError` 或於連線流程非同步觸發 `error` + `close(1006)`（並於第 1 段寫入「已決定的事項」）。
+- **Mixed content 時機**：採決定 `1-1A`，當來源 `origin` 或 `top_frame_origin` 為 potentially trustworthy 且目標 `ws:` 非 potentially trustworthy（`localhost`、`*.localhost`、`127.0.0.1`、`[::1]` 放行）時，於 `net` 握手前非同步回傳 `Closed { failed: true, was_clean: false, code: 1006, reason: "" }`。
 - **惡意對端大訊息與慢消費者**：Browser 側透過 `WebSocketConfig` 拒絕超過 `64 MiB` 的單 frame／單訊息並回傳異常關閉 `1006`；renderer 慢於消費時 `receive_quota` 歸零即停止讀取 socket，避免無界緩衝。
 - **惡意 UTF-8 文字訊息**：由 `tungstenite` 依 RFC 6455 驗證有效 UTF-8，非法位元組序列立即 fail the WebSocket connection（`1006`、`wasClean = false`）。
 - **單連線關閉競態**：腳本呼叫 `close()` 時若尚在 `CONNECTING`，`readyState` 立即轉為 `CLOSING` 並通知 Browser 取消握手；最終一律只派送一次 `close` 事件。
@@ -175,10 +176,12 @@ ws.addEventListener("close", (ev) => {
 - **2-1A（2026-12-11）**：`dom` → `renderer::WebSocketManager` 的出站指令採即時推入 callback（`dom::WebSocketSubmitter` 與 `Dom::set_websocket_submitter`，比照 `CryptoSubmitter`；未安裝時退回 `dom.changes` 並提供 `take_websocket_commands()` 供 `dom_js` 測試使用），不選 `2-1B`（event-loop turn 結尾拉取佇列 `take_websocket_commands()`）。
 - **2-2A（2026-12-11）**：遠端 `Blob` 的 `send(blob)` 複用 `renderer::BlobReaderManager` 的 pull-driven `Streaming` 模式，輪到上行 FIFO 前端且連線 `OPEN` 時依 `min(剩餘上行 2 MiB 視窗, 256 KiB)` 逐塊拉取並分片送出，配合 `SendAck` 施加端對端背壓；單筆上行超過 `MAX_WEBSOCKET_MESSAGE_BYTES`（`64 MiB`）、`BlobBacking::Broken` 或讀取中途失敗時改送 `Abort` 並於本地派送 `error` + `close(1006, wasClean = false)`。不選 `2-2B`（`Buffered` 整塊讀入 `Vec<u8>`）。
 - **2-3A（2026-12-11）**：所有下行事件（`Opened`、`SendAck` 扣減 `bufferedAmount`、完整 `Message`、`Closing`、`Closed`）依序排入 `ExecutionContext` 的 `ElementTaskKind::WebSocket`，二進位資料於派送當下才依 `ws.binaryType` 物化為 `Blob` 或 `ArrayBuffer`；每連線維持 `remaining_net_quota + held_for_queued_tasks + inbound.held_quota == 2 MiB` 不變式，一般訊息於 `message` task 實際投遞時回補 `AddReceiveQuota`（`0` 位元組不送），僅在 `held_for_queued_tasks == 0`、`remaining_net_quota == 0` 且仍有未完成訊息（`fin == false`）時提前釋放 `inbound.held_quota`，避免 `(2 MiB, 64 MiB]` 單則大訊息死鎖。不選 `2-3B`（收到 `MessageChunk` 立即無條件回補）。
+- **3-1A（2026-12-11）**：全量試跑並於 `tests/wpt/include.txt` 納管經典 `websockets/`（排除 `websockets/stream/`、`?wpt_flags=h2` 與 `permessage-deflate` 等明確範圍外項目，並對未支援相依如 `serviceworker` 標記帶理由之 `.ini`），同時重跑收斂全部 8 支受影響既有 `.ini`（`cookies/` 3 支、`html/` 2 支、`workers/` 3 支）。不選 `3-1B`（僅抽樣納管 30–50 支核心檔）。
+- **3-2A（2026-12-11）**：在 `resources/demo.html` 新增英文離線自足 `#websocket-demo` 面板（自動檢查按鈕覆蓋介面與常數、無效 URL fragment／重複 subprotocol 驗證、`CloseEvent` 屬性與 `ws://127.0.0.1:22/` bad-port 非同步 `error` + `close(1006)`，另附 URL 輸入框與 `Connect`／`Send`／`Close` 按鈕供手動連線任意本機 echo server），搭配 `tests/scenarios/websocket.txt` 驗證而不擴充 `crates/shell/src/scenario.rs`（跨行程真連線 echo／Cookie／大 payload／worker／導覽中止由 `crates/shell/tests/it/websocket.rs` 覆蓋）。不選 `3-2B`（於 `scenario.rs` 新增暫時 loopback WebSocket server 指令）。
 
 ## 待決定
 
-- 第 3 段細部實作選擇（若有）將於該階段開始前確認。
+無。
 
 ## 之後的可能
 
