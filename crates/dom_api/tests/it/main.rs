@@ -139,6 +139,8 @@ pub struct Listeners {
     pub frame_hooks: Rc<RefCell<Vec<String>>>,
     /// The stack of the script running, as the tests' engine gives it.
     pub script_stack: Rc<RefCell<Option<Rc<str>>>>,
+    /// Log of internal stream transfer port delivery/drop and MessageEvent port counts.
+    pub stream_log: Rc<RefCell<Vec<String>>>,
 }
 
 /// The tests' engine's own in its frames' records: nothing.
@@ -853,6 +855,7 @@ impl<'d> Front for TestFront<'d> {
             bytes,
             transferred: None,
             ports: Vec::new(),
+            internal_port_count: 0,
             agent_cluster: None,
         };
         Some((message, ports))
@@ -1423,7 +1426,65 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
     }
 
     fn call_listener(&mut self, event: &elise::Persistent<dom::Event>, index: usize) {
+        let msg_entry = self.read(|cx| {
+            let ev = event.get(cx.gc);
+            let data = cx.message_event_data(ev)?;
+            let name = if cx.event_type(ev) == dom::names::event::MESSAGE {
+                "message"
+            } else {
+                "messageerror"
+            };
+            let count = cx.message_ports(data).len();
+            Some(format!("event:{name}:ports={count}"))
+        });
+        if let Some(entry) = msg_entry {
+            self.0.listeners.stream_log.borrow_mut().push(entry);
+        }
         self.0.call_listener(event, index);
+    }
+
+    fn deserialize_message(
+        &mut self,
+        _global: &dom::GlobalRoot,
+        payload: dom::SerializedMessage,
+        ports: &[elise::Persistent<dom::EventTargetImpl>],
+    ) -> Option<u64> {
+        if payload.bytes != b"claim-hidden-1" {
+            return None;
+        }
+        self.0.listeners.stream_log.borrow_mut().push(format!(
+            "deserialize:ports={}:internal={}",
+            ports.len(),
+            payload.internal_port_count
+        ));
+        let attached = self.mutate(|cx| cx.attach_stream_port(ports[1].get(cx.gc), 303));
+        assert!(attached);
+        Some(1)
+    }
+
+    fn deliver_stream_port_message(
+        &mut self,
+        _global: &dom::GlobalRoot,
+        callback_id: u64,
+        payload: Option<dom::SerializedMessage>,
+    ) {
+        let desc = match payload {
+            Some(msg) => format!("Some({:?})", msg.bytes),
+            None => "None".to_owned(),
+        };
+        self.0
+            .listeners
+            .stream_log
+            .borrow_mut()
+            .push(format!("deliver:{callback_id}:{desc}"));
+    }
+
+    fn drop_stream_port(&mut self, callback_id: u64) {
+        self.0
+            .listeners
+            .stream_log
+            .borrow_mut()
+            .push(format!("drop:{callback_id}"));
     }
 
     fn perform_microtask_checkpoint(&mut self) {

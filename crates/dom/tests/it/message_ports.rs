@@ -20,6 +20,7 @@ fn message(byte: u8, ports: Vec<PortEnd>) -> SerializedMessage {
         bytes: vec![byte],
         transferred: None,
         ports,
+        internal_port_count: 0,
         agent_cluster: None,
     }
 }
@@ -342,5 +343,72 @@ fn a_message_on_its_port_s_thread_is_numbered_as_it_is_posted() {
             .map(|taken| taken.payload.unwrap().bytes[0])
             .collect();
         assert_eq!(order, [1, 2]);
+    });
+}
+
+#[test]
+fn hidden_stream_port_lifecycle_fifo_and_drain() {
+    let mut dom = crate::run::dom();
+    dom.mutate(|cx| {
+        let context = context(cx);
+        assert!(cx.create_stream_port_pair(Some(context), 0).is_none());
+
+        let (local, remote_end) = cx
+            .create_stream_port_pair(Some(context), 42)
+            .expect("non-zero callback id");
+        assert_eq!(cx.stream_port_callback_id(local), 42);
+
+        let received = cx.receive_message_ports(context, vec![remote_end])[0];
+        assert!(!cx.attach_stream_port(received, 0));
+        assert!(cx.attach_stream_port(received, 77));
+        assert!(!cx.attach_stream_port(received, 88));
+
+        // Closed and shipped ports cannot be attached as stream ports.
+        let (closed_port, shipped_port) =
+            cx.message_channel_ports(cx.create_message_channel(Some(context)));
+        cx.close_message_port(closed_port);
+        let _ = cx.ship_message_port(shipped_port);
+        assert!(!cx.attach_stream_port(closed_port, 90));
+        assert!(!cx.attach_stream_port(shipped_port, 91));
+
+        // FIFO delivery preserves stream_callback_id and flags stream_port_done on final drained frame.
+        cx.post_stream_port_message(received, message(10, Vec::new()));
+        cx.post_stream_port_message(received, message(20, Vec::new()));
+        cx.close_stream_port(received);
+        assert_eq!(cx.stream_port_callback_id(received), 0);
+
+        let delivered = crate::run::take_messages(cx, &[context]);
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[0].stream_callback_id, 42);
+        assert!(!delivered[0].stream_port_done);
+        assert_eq!(delivered[0].payload.as_ref().unwrap().bytes, [10]);
+        assert_eq!(delivered[1].stream_callback_id, 42);
+        assert!(delivered[1].stream_port_done);
+        assert_eq!(delivered[1].payload.as_ref().unwrap().bytes, [20]);
+        assert_eq!(cx.stream_port_callback_id(local), 0);
+
+        // `port_messages_arrived` reports callback ids for silent peer closure without queued frames.
+        let (silent_local, silent_remote) = cx
+            .create_stream_port_pair(Some(context), 55)
+            .expect("stream pair");
+        drop(silent_remote);
+        assert_eq!(cx.port_messages_arrived(context), vec![55]);
+        assert_eq!(cx.stream_port_callback_id(silent_local), 0);
+
+        // `drain_stream_ports` closes active hidden stream ports while keeping user ports open.
+        let (user_a, user_b) = cx.message_channel_ports(cx.create_message_channel(Some(context)));
+        cx.start_message_port(user_a);
+        let (active_a, _peer_a) = cx.create_stream_port_pair(Some(context), 101).unwrap();
+        let (active_b, _peer_b) = cx.create_stream_port_pair(Some(context), 102).unwrap();
+        assert_eq!(cx.drain_stream_ports(context), vec![101, 102]);
+        assert!(cx.message_port_unusable(active_a));
+        assert!(cx.message_port_unusable(active_b));
+        assert_eq!(cx.stream_port_callback_id(active_a), 0);
+        assert!(!cx.message_port_unusable(user_a));
+        cx.post_port_message(user_b, message(99, Vec::new()));
+        let user_msgs = crate::run::take_messages(cx, &[context]);
+        assert_eq!(user_msgs.len(), 1);
+        assert_eq!(user_msgs[0].stream_callback_id, 0);
+        assert_eq!(user_msgs[0].payload.as_ref().unwrap().bytes, [99]);
     });
 }

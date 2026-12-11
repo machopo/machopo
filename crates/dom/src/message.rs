@@ -36,6 +36,9 @@ pub struct SerializedMessage {
     pub bytes: Vec<u8>,
     pub transferred: Option<Box<dyn Any + Send>>,
     pub ports: Vec<PortEnd>,
+    /// Number of trailing entries in `ports` backing internal hidden stream
+    /// transfer channels (kept out of `MessageEvent.ports`).
+    pub internal_port_count: usize,
     pub agent_cluster: Option<Box<crate::AgentCluster>>,
 }
 
@@ -98,6 +101,9 @@ pub struct MessagePort {
     end: External<Cell<Option<PortEnd>>>,
     /// `ENABLED`, `CLOSED`, `SHIPPED`.
     state: Cell<u8>,
+    /// Non-zero when this port is a hidden internal stream transfer endpoint
+    /// dispatched directly through the script host instead of `MessageEvent`.
+    stream_callback_id: Cell<u64>,
 }
 
 /// A `MessageEvent`'s data (HTML's).
@@ -247,6 +253,7 @@ impl<'gc> Cx<'_, 'gc> {
                 owner,
                 end: External::new(Cell::new(Some(end))),
                 state: Cell::new(0),
+                stream_callback_id: Cell::new(0),
             },
         );
         target.port.set(self.gc, Some(port));
@@ -271,6 +278,81 @@ impl<'gc> Cx<'_, 'gc> {
                 wrapper: (),
             },
         )
+    }
+
+    /// Creates an entangled channel for an internal stream transfer endpoint:
+    /// the local hidden port is registered under `callback_id`, enabled on
+    /// `owner` immediately (without a JS wrapper), and returned alongside the
+    /// detached remote `PortEnd` to travel in `SerializedMessage.ports`.
+    /// Returns `None` when `callback_id` is `0`.
+    pub fn create_stream_port_pair(
+        &self,
+        owner: Option<Gc<'gc, crate::ExecutionContext>>,
+        callback_id: u64,
+    ) -> Option<(Gc<'gc, EventTargetImpl>, PortEnd)> {
+        if callback_id == 0 {
+            return None;
+        }
+        let (local_end, remote_end) = PortEnd::pair();
+        let local_port = self.new_message_port(owner, local_end);
+        let data = self.port_data(local_port)?;
+        data.stream_callback_id.set(callback_id);
+        self.start_message_port(local_port);
+        Some((local_port, remote_end))
+    }
+
+    /// Claims an unattached, open hidden `MessagePort` for direct stream
+    /// control delivery under `callback_id` and starts its queue. Returns
+    /// `false` if `callback_id` is `0`, `port` is unusable, or it was already
+    /// attached.
+    pub fn attach_stream_port(&self, port: Gc<'gc, EventTargetImpl>, callback_id: u64) -> bool {
+        if callback_id == 0 {
+            return false;
+        }
+        let Some(data) = self.port_data(port) else {
+            return false;
+        };
+        if data.state.get() & (SHIPPED | CLOSED) != 0 || data.stream_callback_id.get() != 0 {
+            return false;
+        }
+        data.stream_callback_id.set(callback_id);
+        self.start_message_port(port);
+        true
+    }
+
+    /// Non-zero callback identifier if `port` is bound as a hidden internal
+    /// stream transfer endpoint.
+    pub fn stream_port_callback_id(&self, port: Gc<'gc, EventTargetImpl>) -> u64 {
+        self.port_data(port)
+            .map_or(0, |data| data.stream_callback_id.get())
+    }
+
+    /// Posts an internal control frame through a hidden stream port.
+    pub fn post_stream_port_message(
+        &self,
+        port: Gc<'gc, EventTargetImpl>,
+        payload: SerializedMessage,
+    ) {
+        self.post_port_message(port, payload);
+    }
+
+    /// Closes a hidden stream port and clears its callback binding.
+    pub fn close_stream_port(&self, port: Gc<'gc, EventTargetImpl>) {
+        self.close_message_port(port);
+    }
+
+    /// Closes every active hidden stream port owned by `context` and returns
+    /// their callback identifiers so the script host can drop its side entries.
+    pub fn drain_stream_ports(&self, context: Gc<'gc, crate::ExecutionContext>) -> Vec<u64> {
+        let mut dropped = Vec::new();
+        for port in list_items(self, context.message_ports.get(self.gc)) {
+            let callback_id = self.stream_port_callback_id(port);
+            if callback_id != 0 {
+                dropped.push(callback_id);
+                self.close_message_port(port);
+            }
+        }
+        dropped
     }
 
     /// `channel`'s `port1` and `port2`.
@@ -397,6 +479,7 @@ impl<'gc> Cx<'_, 'gc> {
         let Some(data) = self.port_data(port) else {
             return;
         };
+        data.stream_callback_id.set(0);
         data.state.set(data.state.get() | CLOSED);
         self.forget_port(port);
         drop(data.into_ref().end.get().take());
@@ -596,6 +679,8 @@ impl<'gc> Cx<'_, 'gc> {
         let port = self.find_message(context, number)?;
         let mut remote_source = None;
         let mut forward = None;
+        let mut stream_callback_id = 0;
+        let mut stream_port_done = false;
         let (mut payload, origin, source, target) = match port {
             None => {
                 let queue = context.posted_messages.get(self.gc)?;
@@ -623,11 +708,16 @@ impl<'gc> Cx<'_, 'gc> {
             }
             Some(port) => {
                 let data = self.port_data(port)?;
+                stream_callback_id = data.stream_callback_id.get();
                 let (payload, done) =
                     self.with_port_end(data, |end| (end.take(), end.is_done()))?;
                 // Let go once it has no more to come (else as its other
                 // end closes: `port_messages_arrived`).
                 if done {
+                    if stream_callback_id != 0 {
+                        data.stream_callback_id.set(0);
+                        stream_port_done = true;
+                    }
                     self.forget_port(port);
                 }
                 (
@@ -655,6 +745,8 @@ impl<'gc> Cx<'_, 'gc> {
             remote_source,
             forward,
             ports: self.receive_message_ports(context, ends),
+            stream_callback_id,
+            stream_port_done,
         })
     }
 }
@@ -663,8 +755,10 @@ impl<'gc> Cx<'_, 'gc> {
     /// The messages that came to `context`'s enabled ports from other
     /// threads, numbered now, each a token (the host's task for its port
     /// waker, `Dom::set_port_waker`); its ports that get no message again
-    /// go out of its list.
-    pub fn port_messages_arrived(&self, context: Gc<'gc, crate::ExecutionContext>) {
+    /// go out of its list, returning callback ids for any completed hidden
+    /// stream ports so the host can release their endpoint records.
+    pub fn port_messages_arrived(&self, context: Gc<'gc, crate::ExecutionContext>) -> Vec<u64> {
+        let mut dropped_stream_ports = Vec::new();
         for port in list_items(self, context.message_ports.get(self.gc)) {
             let Some(data) = self.port_data(port) else {
                 continue;
@@ -674,9 +768,14 @@ impl<'gc> Cx<'_, 'gc> {
                 end.is_done()
             });
             if done != Some(false) {
+                let callback_id = data.stream_callback_id.replace(0);
+                if callback_id != 0 {
+                    dropped_stream_ports.push(callback_id);
+                }
                 self.forget_port(port);
             }
         }
+        dropped_stream_ports
     }
 
     /// Whether one of `context`'s messages was queued by `by` (the DOM's
@@ -741,6 +840,11 @@ pub struct TakenMessage<'gc> {
     /// be handed to the host, not dispatched (`source` is its poster).
     pub forward: Option<(Gc<'gc, crate::RemoteWindow>, Option<String>)>,
     pub ports: Vec<Gc<'gc, EventTargetImpl>>,
+    /// Non-zero when the message targets a hidden internal stream transfer port.
+    pub stream_callback_id: u64,
+    /// Whether the targeted hidden stream port has also drained its peer's
+    /// closed pipe and was removed from its execution context.
+    pub stream_port_done: bool,
 }
 
 fn list_items<'gc, T: elise::GcObject + 'static>(

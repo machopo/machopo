@@ -383,3 +383,126 @@ fn a_worker_s_global_s_own_members() {
         ]
     );
 }
+
+#[test]
+fn hidden_stream_port_dispatch_slicing_and_unload() {
+    let mut dom = page(true);
+    let win_root = dom.1.current_window.borrow().as_ref().unwrap().clone();
+    let (document, global) = dom.mutate(|cx| {
+        let window = win_root.get(cx.gc);
+        let doc = cx.root(cx.window_document(window));
+        let target = dom::TargetRef::Window(window);
+        let _ = cx.add_listener(
+            target,
+            dom::names::event::MESSAGE,
+            dom::ListenerFlags::default(),
+        );
+        (
+            doc,
+            dom::GlobalRoot::Window(elise::Persistent::new(cx.gc, window)),
+        )
+    });
+
+    let (user_peer, user_end) = dom::PortEnd::pair();
+    let (claimed_peer, claimed_end) = dom::PortEnd::pair();
+    let (unclaimed_peer, unclaimed_end) = dom::PortEnd::pair();
+    let claimed_sender = dom.mutate(|cx| {
+        let dom::GlobalRoot::Window(window) = &global else {
+            unreachable!();
+        };
+        let context = cx.window_context(window.get(cx.gc));
+        let sender = cx.receive_message_ports(context, vec![claimed_peer])[0];
+        cx.post_window_message(
+            window.get(cx.gc),
+            dom::SerializedMessage {
+                bytes: b"claim-hidden-1".to_vec(),
+                transferred: None,
+                ports: vec![user_end, claimed_end, unclaimed_end],
+                internal_port_count: 2,
+                agent_cluster: None,
+            },
+            dom::DomString::new("https://example.test"),
+            None,
+        );
+        elise::Persistent::new(cx.gc, sender)
+    });
+    crate::run_due(&dom, &global, 1000.0);
+    assert!(!user_peer.is_peer_closed(), "user port stays entangled");
+    assert!(
+        unclaimed_peer.is_peer_closed(),
+        "unclaimed hidden stream port is eagerly closed"
+    );
+
+    // Valid control frame bypasses MessageEvent; a forged frame carrying a port
+    // closes that port and arrives as `None` (`messageerror`).
+    let (forged_peer, forged_end) = dom::PortEnd::pair();
+    dom.mutate(|cx| {
+        let sender = claimed_sender.get(cx.gc);
+        cx.post_stream_port_message(
+            sender,
+            dom::SerializedMessage {
+                bytes: vec![7, 8],
+                transferred: None,
+                ports: Vec::new(),
+                internal_port_count: 0,
+                agent_cluster: None,
+            },
+        );
+        cx.post_stream_port_message(
+            sender,
+            dom::SerializedMessage {
+                bytes: vec![9],
+                transferred: None,
+                ports: vec![forged_end],
+                internal_port_count: 0,
+                agent_cluster: None,
+            },
+        );
+    });
+    crate::run_due(&dom, &global, 1000.0);
+    assert!(
+        forged_peer.is_peer_closed(),
+        "forged port on control frame is closed"
+    );
+
+    // A stream port whose peer sends one frame and closes triggers `drop_stream_port`.
+    dom.mutate(|cx| {
+        let context = cx.global_context(global.get(cx.gc));
+        let (_local, peer_end) = cx.create_stream_port_pair(Some(context), 404).unwrap();
+        let peer_port = cx.receive_message_ports(context, vec![peer_end])[0];
+        cx.post_stream_port_message(
+            peer_port,
+            dom::SerializedMessage {
+                bytes: vec![5],
+                transferred: None,
+                ports: Vec::new(),
+                internal_port_count: 0,
+                agent_cluster: None,
+            },
+        );
+        cx.close_stream_port(peer_port);
+    });
+    crate::run_due(&dom, &global, 1000.0);
+
+    // Unloading the document drains remaining active hidden stream port `303`.
+    crate::with_host(&dom, |host| {
+        dom_api::unload_document(host, &document);
+    });
+    let claimed_peer_after = dom.mutate(|cx| cx.ship_message_port(claimed_sender.get(cx.gc)));
+    assert!(
+        claimed_peer_after.is_peer_closed(),
+        "unload closes active hidden stream port"
+    );
+    assert_eq!(
+        *dom.1.stream_log.borrow(),
+        vec![
+            "deserialize:ports=3:internal=2",
+            "event:message:ports=1",
+            "deliver:303:Some([7, 8])",
+            "deliver:303:None",
+            "deliver:404:Some([5])",
+            "drop:404",
+            "drop:303",
+        ]
+    );
+}

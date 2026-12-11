@@ -663,6 +663,9 @@ pub struct TransferableMessage {
     /// The ports it ships, by the ids their ends have outside this
     /// process (`PortBridge`).
     pub ports: Vec<crate::PortId>,
+    /// Number of trailing entries in `ports` carrying internal hidden stream
+    /// transfer channels omitted from `MessageEvent.ports`.
+    pub internal_port_count: u32,
     pub locked_to_agent_cluster: bool,
 }
 

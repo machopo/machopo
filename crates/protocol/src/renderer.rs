@@ -365,6 +365,9 @@ pub struct TransferableMessage {
     /// leave this `None`.
     pub resolved_blobs_token: Option<u64>,
     pub ports: Vec<crate::PortId>,
+    /// Number of trailing entries in `ports` carrying internal hidden stream
+    /// transfer channels that must stay omitted from `MessageEvent.ports`.
+    pub internal_port_count: u32,
     pub locked_to_agent_cluster: bool,
 }
 
@@ -402,7 +405,8 @@ impl TransferableMessage {
     ///   [`MAX_TRANSFERRED_IMAGE_BITMAP_SIDE`], `data.len() == width * height * 4`,
     ///   and combined pixel bytes within [`MAX_TRANSFERRED_IMAGE_BITMAP_BYTES`];
     /// - every `OffscreenCanvas` dimension is within
-    ///   [`MAX_OFFSCREEN_CANVAS_DIMENSION`].
+    ///   [`MAX_OFFSCREEN_CANVAS_DIMENSION`];
+    /// - `internal_port_count` does not exceed `ports.len()`.
     pub fn check(&self) -> bool {
         let mut total_max: u64 = 0;
         for buffer in &self.array_buffers {
@@ -459,7 +463,11 @@ impl TransferableMessage {
                 return false;
             }
         }
-        self.resolved_blobs_token.is_none()
+        let Ok(internal_ports) = usize::try_from(self.internal_port_count) else {
+            return false;
+        };
+        internal_ports <= self.ports.len()
+            && self.resolved_blobs_token.is_none()
             && crate::blob::serialized_blobs_valid(
                 &self.blobs,
                 crate::blob::MAX_INLINE_BLOB_UPLOAD_BYTES,
@@ -2330,5 +2338,17 @@ mod tests {
         );
         assert!(!with_canvas(MAX_OFFSCREEN_CANVAS_DIMENSION + 1, 1).check());
         assert!(!with_canvas(1, MAX_OFFSCREEN_CANVAS_DIMENSION + 1).check());
+
+        let with_ports = |count, internal_port_count| TransferableMessage {
+            ports: (0..count).map(|i| crate::PortId([i; 16])).collect(),
+            internal_port_count,
+            ..Default::default()
+        };
+        assert!(with_ports(0, 0).check());
+        assert!(with_ports(2, 1).check());
+        assert!(with_ports(2, 2).check());
+        assert!(!with_ports(0, 1).check());
+        assert!(!with_ports(2, 3).check());
+        assert!(!with_ports(2, u32::MAX).check());
     }
 }

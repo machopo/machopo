@@ -301,6 +301,7 @@ pub fn unload_document<H: ScriptHost>(
     // It shuts down: the images it used go, but those others use.
     host.mutate(|cx| cx.release_document_images(document.get(cx.gc)));
     crate::indexed_db::unload_document(host, document);
+    crate::message::unload_document_stream_ports(host, document);
     Some((start, end))
 }
 

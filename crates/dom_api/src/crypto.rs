@@ -489,15 +489,16 @@ fn clone<'gc>(
     context: Gc<'gc, dom::ExecutionContext>,
     value: CloneParam<'_, 'gc>,
 ) -> Result<(SerializedMessage, Vec<Gc<'gc, dom::EventTargetImpl>>), ApiError> {
-    let ends: Vec<_> = value
+    let mut ends: Vec<_> = value
         .ports
         .iter()
         .map(|&port| cx.ship_message_port(port))
         .collect();
-    let payload = value
+    let mut payload = value
         .payload
         .take()
         .ok_or_else(|| ApiError::type_error("structuredClone: its value is taken"))?;
+    ends.append(&mut payload.ports);
     // Received at once, where it was called.
     Ok((payload, cx.receive_message_ports(context, ends)))
 }
@@ -505,6 +506,39 @@ fn clone<'gc>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_appends_trailing_internal_stream_ports_after_user_ports() {
+        let mut dom = dom::Dom::new();
+        dom.mutate(|cx| {
+            let api = ApiCx::new(cx);
+            let window = cx.create_window(cx.create_document(true));
+            let context = cx.window_context(window);
+            let (user_peer, user_port) =
+                cx.message_channel_ports(cx.create_message_channel(Some(context)));
+            let (_stream_local, stream_remote) =
+                cx.create_stream_port_pair(Some(context), 19).unwrap();
+            let payload = std::cell::Cell::new(Some(SerializedMessage {
+                bytes: vec![3, 4],
+                transferred: None,
+                ports: vec![stream_remote],
+                internal_port_count: 1,
+                agent_cluster: None,
+            }));
+            let param = CloneParam {
+                payload: &payload,
+                ports: vec![user_port],
+            };
+            let (cloned, received) = clone(&api, context, param).expect("cloned");
+            assert_eq!(cloned.internal_port_count, 1);
+            assert_eq!(received.len(), 2);
+            // Index 0 stays the user port (entangled with `user_peer`), index 1 is the hidden stream port.
+            let shipped_user = cx.ship_message_port(received[0]);
+            assert!(!shipped_user.is_peer_closed());
+            cx.close_message_port(user_peer);
+            assert!(shipped_user.is_peer_closed());
+        });
+    }
 
     #[test]
     fn uuids() {

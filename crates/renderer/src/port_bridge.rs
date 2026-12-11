@@ -95,6 +95,14 @@ const _: () = assert!(
     protocol::renderer::MAX_OFFSCREEN_CANVAS_DIMENSION == dom_api::MAX_OFFSCREEN_CANVAS_DIMENSION
 );
 
+fn degraded_internal_port_count(count: u32, port_len: usize) -> u32 {
+    if usize::try_from(count).is_ok_and(|n| n <= port_len) {
+        count
+    } else {
+        0
+    }
+}
+
 /// A message as the engine has it outside the process, for the channel,
 /// together with keep-alive [`RemoteBlob`] handles that must stay alive until
 /// the wire message has been enqueued onto the browser channel.
@@ -106,24 +114,27 @@ const _: () = assert!(
 /// terminating the sender as a bad message (exported ports stay attached so
 /// the browser router accounts for them cleanly).
 pub(crate) fn to_protocol(message: dom_api::TransferableMessage) -> GuardedWireMessage {
-    let degraded = |ports| {
+    let degraded = |ports: Vec<protocol::PortId>, count: u32| {
+        let internal_port_count = degraded_internal_port_count(count, ports.len());
         (
             TransferableMessage {
                 ports,
+                internal_port_count,
                 locked_to_agent_cluster: true,
                 ..Default::default()
             },
             Vec::new(),
         )
     };
-    if !dom_api::resizable_buffers_within_limit(&message.array_buffers)
+    if !usize::try_from(message.internal_port_count).is_ok_and(|n| n <= message.ports.len())
+        || !dom_api::resizable_buffers_within_limit(&message.array_buffers)
         || !dom_api::image_bitmaps_within_limit(&message.image_bitmaps)
         || !dom_api::offscreen_canvases_within_limit(&message.offscreen_canvases)
     {
-        return degraded(message.ports);
+        return degraded(message.ports, message.internal_port_count);
     }
     let Some((blobs, guards)) = crate::blob::to_serialized_blobs(&message.blobs) else {
-        return degraded(message.ports);
+        return degraded(message.ports, message.internal_port_count);
     };
     (
         TransferableMessage {
@@ -157,6 +168,7 @@ pub(crate) fn to_protocol(message: dom_api::TransferableMessage) -> GuardedWireM
             blobs,
             resolved_blobs_token: None,
             ports: message.ports,
+            internal_port_count: message.internal_port_count,
             locked_to_agent_cluster: message.locked_to_agent_cluster,
         },
         guards,
@@ -199,6 +211,7 @@ pub(crate) fn from_protocol(
             .collect(),
         blobs: crate::blob::from_serialized_blobs(transport, message.blobs),
         ports: message.ports,
+        internal_port_count: message.internal_port_count,
         locked_to_agent_cluster: message.locked_to_agent_cluster,
     }
 }
@@ -559,6 +572,7 @@ mod tests {
                     .into_iter()
                     .map(|end| bridge.export(end))
                     .collect(),
+                internal_port_count: u32::try_from(message.internal_port_count).unwrap_or(u32::MAX),
                 ..Default::default()
             }
         }
@@ -576,6 +590,7 @@ mod tests {
                     .into_iter()
                     .map(|id| bridge.import(id))
                     .collect(),
+                internal_port_count: usize::try_from(message.internal_port_count).unwrap_or(0),
                 agent_cluster: None,
             }
         }
@@ -586,6 +601,7 @@ mod tests {
             bytes: text.as_bytes().to_vec(),
             transferred: None,
             ports,
+            internal_port_count: 0,
             agent_cluster: None,
         }
     }
@@ -1073,6 +1089,7 @@ mod tests {
             }],
             blobs: Vec::new(),
             ports: vec![port],
+            internal_port_count: 0,
             locked_to_agent_cluster: false,
         };
         let (wire, guards) = to_protocol(ok.clone());
@@ -1212,5 +1229,55 @@ mod tests {
             rx.try_recv(),
             Err(crossbeam_channel::TryRecvError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn internal_port_count_roundtrip_and_degraded_handling() {
+        let p1 = PortId([1; 16]);
+        let p2 = PortId([2; 16]);
+        let valid = dom_api::TransferableMessage {
+            data: b"ok".to_vec(),
+            ports: vec![p1, p2],
+            internal_port_count: 1,
+            ..Default::default()
+        };
+        let (wire_msg, guards) = to_protocol(valid);
+        assert!(guards.is_empty());
+        assert!(wire_msg.check());
+        assert!(!wire_msg.locked_to_agent_cluster);
+        assert_eq!(wire_msg.internal_port_count, 1);
+        let roundtripped = from_protocol(wire_msg, None);
+        assert_eq!(roundtripped.ports, vec![p1, p2]);
+        assert_eq!(roundtripped.internal_port_count, 1);
+
+        // Degrading on payload limits preserves a valid `internal_port_count`
+        // so `messageerror` still hides internal stream ports from `MessageEvent.ports`.
+        let over_blobs = dom_api::TransferableMessage {
+            blobs: vec![
+                dom::BlobData::new(Vec::new(), String::new());
+                protocol::blob::MAX_BLOB_ITEMS + 1
+            ],
+            ports: vec![p1, p2],
+            internal_port_count: 1,
+            ..Default::default()
+        };
+        let (degraded, _) = to_protocol(over_blobs);
+        assert!(degraded.check());
+        assert!(degraded.locked_to_agent_cluster);
+        assert_eq!(degraded.ports, vec![p1, p2]);
+        assert_eq!(degraded.internal_port_count, 1);
+
+        // An out-of-range `internal_port_count` degrades safely to 0 so the wire
+        // message remains valid rather than tripping the browser's bad-message check.
+        let bad_count = dom_api::TransferableMessage {
+            ports: vec![p1],
+            internal_port_count: 2,
+            ..Default::default()
+        };
+        let (degraded_bad, _) = to_protocol(bad_count);
+        assert!(degraded_bad.check());
+        assert!(degraded_bad.locked_to_agent_cluster);
+        assert_eq!(degraded_bad.ports, vec![p1]);
+        assert_eq!(degraded_bad.internal_port_count, 0);
     }
 }

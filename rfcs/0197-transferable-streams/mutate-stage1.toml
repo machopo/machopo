@@ -1,0 +1,190 @@
+timeout = 300
+
+[[mutant]]
+name = "protocol_internal_port_count_bound"
+file = "crates/protocol/src/renderer.rs"
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "--", "renderer::tests::transferable_message_check_enforces_bitmap"]
+from = '''internal_ports <= self.ports.len()'''
+to = '''true'''
+
+[[mutant]]
+name = "dom_create_stream_port_pair_allows_zero"
+file = "crates/dom/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "message_ports::hidden_stream_port_"]
+from = '''    pub fn create_stream_port_pair(
+        &self,
+        owner: Option<Gc<'gc, crate::ExecutionContext>>,
+        callback_id: u64,
+    ) -> Option<(Gc<'gc, EventTargetImpl>, PortEnd)> {
+        if callback_id == 0 {
+            return None;
+        }'''
+to = '''    pub fn create_stream_port_pair(
+        &self,
+        owner: Option<Gc<'gc, crate::ExecutionContext>>,
+        callback_id: u64,
+    ) -> Option<(Gc<'gc, EventTargetImpl>, PortEnd)> {
+        if false {
+            return None;
+        }'''
+
+[[mutant]]
+name = "dom_attach_stream_port_allows_zero"
+file = "crates/dom/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "message_ports::hidden_stream_port_"]
+from = '''    pub fn attach_stream_port(&self, port: Gc<'gc, EventTargetImpl>, callback_id: u64) -> bool {
+        if callback_id == 0 {
+            return false;
+        }'''
+to = '''    pub fn attach_stream_port(&self, port: Gc<'gc, EventTargetImpl>, callback_id: u64) -> bool {
+        if false {
+            return false;
+        }'''
+
+[[mutant]]
+name = "dom_attach_stream_port_allows_shipped_or_closed"
+file = "crates/dom/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "message_ports::hidden_stream_port_"]
+from = '''if data.state.get() & (SHIPPED | CLOSED) != 0 || data.stream_callback_id.get() != 0 {'''
+to = '''if data.stream_callback_id.get() != 0 {'''
+
+[[mutant]]
+name = "dom_attach_stream_port_allows_reattach"
+file = "crates/dom/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "message_ports::hidden_stream_port_"]
+from = '''if data.state.get() & (SHIPPED | CLOSED) != 0 || data.stream_callback_id.get() != 0 {'''
+to = '''if data.state.get() & (SHIPPED | CLOSED) != 0 {'''
+
+[[mutant]]
+name = "dom_take_posted_message_skips_stream_port_done"
+file = "crates/dom/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "message_ports::hidden_stream_port_"]
+from = '''stream_port_done = true;'''
+to = '''stream_port_done = false;'''
+
+[[mutant]]
+name = "dom_port_messages_arrived_skips_dropped_id"
+file = "crates/dom/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "message_ports::hidden_stream_port_"]
+from = '''dropped_stream_ports.push(callback_id);'''
+to = '''let _ = callback_id;'''
+
+[[mutant]]
+name = "dom_drain_stream_ports_closes_user_ports"
+file = "crates/dom/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "message_ports::hidden_stream_port_"]
+from = '''            if callback_id != 0 {
+                dropped.push(callback_id);
+                self.close_message_port(port);
+            }'''
+to = '''            if callback_id != 0 {
+                dropped.push(callback_id);
+            }
+            self.close_message_port(port);'''
+
+[[mutant]]
+name = "dom_api_ship_drops_trailing_stream_ports"
+file = "crates/dom_api/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "--", "internal_stream_ports"]
+from = '''        ends.append(&mut payload.ports);
+        payload.ports = ends;'''
+to = '''        let _ = &mut payload.ports;
+        payload.ports = ends;'''
+
+[[mutant]]
+name = "dom_api_clone_drops_trailing_stream_ports"
+file = "crates/dom_api/src/crypto.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "--", "internal_stream_ports"]
+from = '''    ends.append(&mut payload.ports);
+    // Received at once, where it was called.'''
+to = '''    let _ = &mut payload.ports;
+    // Received at once, where it was called.'''
+
+[[mutant]]
+name = "dom_api_run_posted_message_skips_stream_hook"
+file = "crates/dom_api/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "--", "worker::hidden_stream_port_"]
+from = '''        if stream_callback_id != 0 {'''
+to = '''        if false {'''
+
+[[mutant]]
+name = "dom_api_run_posted_message_accepts_forged_stream_ports"
+file = "crates/dom_api/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "--", "worker::hidden_stream_port_"]
+from = '''            let control_payload = if ports.is_empty() {'''
+to = '''            let control_payload = if true {'''
+
+[[mutant]]
+name = "dom_api_run_posted_message_leaves_forged_stream_port_open"
+file = "crates/dom_api/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "--", "worker::hidden_stream_port_"]
+from = '''                host.mutate(|cx| {
+                    for port in &ports {
+                        cx.close_message_port(port.get(cx.gc));
+                    }
+                });
+                None'''
+to = '''                let _ = &host;
+                None'''
+
+[[mutant]]
+name = "dom_api_run_posted_message_skips_drop_on_done"
+file = "crates/dom_api/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "--", "worker::hidden_stream_port_"]
+from = '''            if stream_port_done {
+                host.drop_stream_port(stream_callback_id);
+            }'''
+to = '''            if false {
+                host.drop_stream_port(stream_callback_id);
+            }'''
+
+[[mutant]]
+name = "dom_api_run_posted_message_exposes_hidden_ports"
+file = "crates/dom_api/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "--", "worker::hidden_stream_port_"]
+from = '''                    ports: ports[..user_port_count]'''
+to = '''                    ports: ports[..]'''
+
+[[mutant]]
+name = "dom_api_run_posted_message_leaves_unclaimed_hidden_port_open"
+file = "crates/dom_api/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "--", "worker::hidden_stream_port_"]
+from = '''                if cx.stream_port_callback_id(port) == 0 {
+                    cx.close_message_port(port);
+                }'''
+to = '''                let _ = port;'''
+
+[[mutant]]
+name = "dom_api_run_posted_message_closes_claimed_hidden_port"
+file = "crates/dom_api/src/message.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "--", "worker::hidden_stream_port_"]
+from = '''                if cx.stream_port_callback_id(port) == 0 {
+                    cx.close_message_port(port);
+                }'''
+to = '''                cx.close_message_port(port);'''
+
+[[mutant]]
+name = "dom_api_unload_document_skips_stream_ports"
+file = "crates/dom_api/src/lifecycle.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "--", "worker::hidden_stream_port_"]
+from = '''    crate::message::unload_document_stream_ports(host, document);'''
+to = '''    let _ = (&host, &document);'''
+
+[[mutant]]
+name = "renderer_degraded_internal_port_count_zeroes_valid"
+file = "crates/renderer/src/port_bridge.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "port_bridge::tests::internal_port_count_"]
+from = '''    if usize::try_from(count).is_ok_and(|n| n <= port_len) {
+        count
+    } else {
+        0
+    }'''
+to = '''    let _ = (count, port_len);
+    0'''
+
+[[mutant]]
+name = "renderer_to_protocol_skips_internal_port_count_check"
+file = "crates/renderer/src/port_bridge.rs"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "port_bridge::tests::internal_port_count_"]
+from = '''    if !usize::try_from(message.internal_port_count).is_ok_and(|n| n <= message.ports.len())'''
+to = '''    if false'''

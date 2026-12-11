@@ -282,9 +282,21 @@ fn encode_image_bitmaps(
     Some(out)
 }
 
-fn locked_message(ports: Vec<dom_api::PortId>) -> dom_api::TransferableMessage {
+fn clamp_wire_internal_port_count(count: usize, port_len: usize) -> u32 {
+    u32::try_from(count.min(port_len)).unwrap_or(u32::MAX)
+}
+
+fn clamp_local_internal_port_count(count: u32, port_len: usize) -> usize {
+    usize::try_from(count).unwrap_or(port_len).min(port_len)
+}
+
+fn locked_message(
+    ports: Vec<dom_api::PortId>,
+    internal_port_count: u32,
+) -> dom_api::TransferableMessage {
     dom_api::TransferableMessage {
         ports,
+        internal_port_count,
         locked_to_agent_cluster: true,
         ..Default::default()
     }
@@ -352,6 +364,8 @@ pub(crate) fn into_transferable(
         .into_iter()
         .map(|end| bridge.export(end))
         .collect();
+    let internal_port_count =
+        clamp_wire_internal_port_count(payload.internal_port_count, ports.len());
     if !transferred_resizable_within_limit(&buffers)
         || offscreen_canvases.iter().any(|canvas| {
             canvas.placeholder.is_some()
@@ -359,10 +373,10 @@ pub(crate) fn into_transferable(
                 || canvas.height > dom_api::MAX_OFFSCREEN_CANVAS_DIMENSION
         })
     {
-        return locked_message(ports);
+        return locked_message(ports, internal_port_count);
     }
     let Some(image_bitmaps) = encode_image_bitmaps(bitmaps) else {
-        return locked_message(ports);
+        return locked_message(ports, internal_port_count);
     };
     let wire_canvases: Vec<_> = offscreen_canvases
         .into_iter()
@@ -395,6 +409,7 @@ pub(crate) fn into_transferable(
         offscreen_canvases: wire_canvases,
         blobs,
         ports,
+        internal_port_count,
         locked_to_agent_cluster: !shared.is_empty()
             || !wasm_modules.is_empty()
             || payload.agent_cluster.is_some(),
@@ -417,6 +432,8 @@ pub(crate) fn from_transferable(
         .into_iter()
         .map(|id| bridge.import(id))
         .collect();
+    let internal_port_count =
+        clamp_local_internal_port_count(message.internal_port_count, ports.len());
     if message.locked_to_agent_cluster
         || !dom_api::image_bitmaps_within_limit(&message.image_bitmaps)
         || !dom_api::offscreen_canvases_within_limit(&message.offscreen_canvases)
@@ -425,6 +442,7 @@ pub(crate) fn from_transferable(
             bytes: Vec::new(),
             transferred: None,
             ports,
+            internal_port_count,
             agent_cluster: Some(Box::new(dom::AgentCluster::unique())),
         };
     }
@@ -473,6 +491,7 @@ pub(crate) fn from_transferable(
             }) as Box<dyn std::any::Any + Send>
         }),
         ports,
+        internal_port_count,
         agent_cluster: None,
     }
 }
@@ -1230,6 +1249,7 @@ pub(crate) fn serialize_message<'s>(
             bytes,
             transferred,
             ports: Vec::new(),
+            internal_port_count: 0,
             agent_cluster,
         },
         ports.into_iter().map(|(_, port)| port).collect(),
@@ -1292,6 +1312,7 @@ pub(crate) fn deserialize_stored<'s>(
             bytes: stored.bytes,
             transferred,
             ports: Vec::new(),
+            internal_port_count: 0,
             agent_cluster: None,
         },
         Vec::new(),

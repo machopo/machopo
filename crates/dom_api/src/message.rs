@@ -57,12 +57,15 @@ impl<'gc> MessageParam<'_, 'gc> {
     /// are shipped (detached) whether or not it goes anywhere (HTML's
     /// transfer steps come with its serialization).
     pub(crate) fn ship(&self, cx: &ApiCx<'_, 'gc>) -> Option<SerializedMessage> {
-        let ends: Vec<_> = self
+        let mut ends: Vec<_> = self
             .ports
             .iter()
             .map(|&port| cx.ship_message_port(port))
             .collect();
         let mut payload = self.payload.take()?;
+        // Preserve any trailing internal hidden stream port ends prepared
+        // during serialization behind the author-transferred `MessagePort`s.
+        ends.append(&mut payload.ports);
         payload.ports = ends;
         Some(payload)
     }
@@ -457,6 +460,21 @@ pub(crate) fn init_message_event<'gc, O: OpFront>(
     Ok(())
 }
 
+/// Closes an unloading document's active hidden stream transfer ports and
+/// notifies the script host to release their endpoint state.
+pub(crate) fn unload_document_stream_ports<H: ScriptHost>(host: &mut H, document: &dom::NodeRoot) {
+    let dropped = host.mutate(|cx| {
+        let Some(window) = cx.window_of(document.get(cx.gc)) else {
+            return Vec::new();
+        };
+        let context = cx.window_context(window);
+        cx.drain_stream_ports(context)
+    });
+    for callback_id in dropped {
+        host.drop_stream_port(callback_id);
+    }
+}
+
 /// Delivers `global`'s message numbered `number` (a task of the posted
 /// message task source): deserialized in its realm (`ScriptHost::
 /// deserialize_message`) as a trusted `message` event's `data` (a
@@ -489,11 +507,45 @@ pub(crate) fn run_posted_message<H: ScriptHost>(
                     .forward
                     .map(|(to, target_origin)| (Persistent::new(cx.gc, to), target_origin)),
                 ports,
+                taken.stream_callback_id,
+                taken.stream_port_done,
             ))
         });
-        let Some((target, payload, origin, source, remote_source, forward, ports)) = taken else {
+        let Some((
+            target,
+            payload,
+            origin,
+            source,
+            remote_source,
+            forward,
+            ports,
+            stream_callback_id,
+            stream_port_done,
+        )) = taken
+        else {
             return false;
         };
+        if stream_callback_id != 0 {
+            // Stream control frames always serialize with an empty transfer
+            // list; close any unexpected ports (e.g. from an untrusted peer)
+            // and surface the frame as `messageerror` (`None`).
+            let control_payload = if ports.is_empty() {
+                payload
+            } else {
+                host.mutate(|cx| {
+                    for port in &ports {
+                        cx.close_message_port(port.get(cx.gc));
+                    }
+                });
+                None
+            };
+            host.deliver_stream_port_message(global, stream_callback_id, control_payload);
+            if stream_port_done {
+                host.drop_stream_port(stream_callback_id);
+            }
+            host.perform_microtask_checkpoint();
+            return true;
+        }
         // For a window of another process: the host's to send on, from
         // its poster's window if that still has a browsing context.
         if let Some((to, target_origin)) = forward {
@@ -521,11 +573,32 @@ pub(crate) fn run_posted_message<H: ScriptHost>(
             _ => false,
         });
         if terminated {
+            if !ports.is_empty() {
+                host.mutate(|cx| {
+                    for port in &ports {
+                        cx.close_message_port(port.get(cx.gc));
+                    }
+                });
+            }
             return true;
         }
+        let internal_port_count = payload
+            .as_ref()
+            .map_or(0, |payload| payload.internal_port_count);
+        let user_port_count = ports.len().saturating_sub(internal_port_count);
         let value = payload.and_then(|payload| host.deserialize_message(global, payload, &ports));
         let error = value.is_none();
         let event = host.mutate_storing(|cx, store| {
+            // Any trailing hidden stream port left unclaimed after
+            // deserialization (e.g. `messageerror` or a transferred stream
+            // omitted from `data`) is closed eagerly and never exposed in
+            // `MessageEvent.ports`.
+            for hidden in &ports[user_port_count..] {
+                let port = hidden.get(cx.gc);
+                if cx.stream_port_callback_id(port) == 0 {
+                    cx.close_message_port(port);
+                }
+            }
             let event = cx.create_message_event(
                 if error {
                     names::event::MESSAGEERROR
@@ -542,7 +615,10 @@ pub(crate) fn run_posted_message<H: ScriptHost>(
                     origin,
                     last_event_id: DomString::new(""),
                     source: source.map(|source| TargetRef::Window(source.get(cx.gc))),
-                    ports: ports.iter().map(|port| port.get(cx.gc)).collect(),
+                    ports: ports[..user_port_count]
+                        .iter()
+                        .map(|port| port.get(cx.gc))
+                        .collect(),
                 },
             );
             if let Some(value) = value {
@@ -553,5 +629,40 @@ pub(crate) fn run_posted_message<H: ScriptHost>(
         dispatch(host, &target, &event);
         host.perform_microtask_checkpoint();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ship_appends_trailing_internal_stream_ports_after_user_ports() {
+        let mut dom = dom::Dom::new();
+        dom.mutate(|cx| {
+            let api = ApiCx::new(cx);
+            let window = cx.create_window(cx.create_document(true));
+            let context = cx.window_context(window);
+            let (_user_peer, user_port) =
+                cx.message_channel_ports(cx.create_message_channel(Some(context)));
+            let (_stream_local, stream_remote) =
+                cx.create_stream_port_pair(Some(context), 17).unwrap();
+            let payload = Cell::new(Some(SerializedMessage {
+                bytes: vec![1, 2],
+                transferred: None,
+                ports: vec![stream_remote],
+                internal_port_count: 1,
+                agent_cluster: None,
+            }));
+            let param = MessageParam {
+                payload: &payload,
+                ports: vec![user_port],
+                target_origin: None,
+            };
+            let shipped = param.ship(&api).expect("shipped message");
+            assert!(cx.message_port_unusable(user_port));
+            assert_eq!(shipped.ports.len(), 2);
+            assert_eq!(shipped.internal_port_count, 1);
+        });
     }
 }

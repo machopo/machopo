@@ -2999,6 +2999,26 @@ pub trait ScriptHost {
         None
     }
 
+    /// Delivers a control frame arriving on an internal hidden stream transfer
+    /// port (`callback_id != 0`), bypassing `MessageEvent` allocation and DOM
+    /// event dispatch. `payload` is `None` when the frame must be handled as a
+    /// deserialization failure (`messageerror`).
+    fn deliver_stream_port_message(
+        &mut self,
+        global: &dom::GlobalRoot,
+        callback_id: u64,
+        payload: Option<dom::SerializedMessage>,
+    ) {
+        let _ = (global, callback_id, payload);
+    }
+
+    /// Releases engine state associated with hidden stream transfer port
+    /// `callback_id` once its pipe completes after peer closure or its owning
+    /// document unloads.
+    fn drop_stream_port(&mut self, callback_id: u64) {
+        let _ = callback_id;
+    }
+
     /// HTML's "perform a microtask checkpoint" between the events the user
     /// agent dispatches one after another (its "clean up after running
     /// script", the stack empty after each), which a host that runs none

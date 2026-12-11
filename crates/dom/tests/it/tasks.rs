@@ -25,6 +25,7 @@ fn message() -> SerializedMessage {
         bytes: Vec::new(),
         transferred: None,
         ports: Vec::new(),
+        internal_port_count: 0,
         agent_cluster: None,
     }
 }

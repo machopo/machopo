@@ -1,7 +1,7 @@
 # RFC 0197：Transferable Streams（`ReadableStream`、`WritableStream` 與 `TransformStream` 跨 realm／worker／行程轉移）
 
 - 開始日期：2026-12-11
-- 狀態：👍 已接受：2026-12-11
+- 狀態：🚧 已排程：2026-12-11
 - 細節：無（設計與選項比較均收錄於本檔）
 
 ## 摘要
@@ -74,7 +74,7 @@ Sender realm / process                        Receiver realm / process
   - 投遞 `MessageEvent` 時：`dom` 仍將全部 `payload.ports` 接收為屬於目標 `ExecutionContext` 的 `EventTargetImpl` 並傳入反序列化路徑（確保隱藏 port 立即取得正確的 `owner` 與 `Home`），但 `MessageEventData.ports` **僅**填入前 `user_len` 個使用者 port。
   - 若 `deserialize_message()` 失敗（例如 `locked_to_agent_cluster` 觸發 `messageerror`）或訊息內未引用部分隱藏 port（例如 `postMessage({}, "*", [stream])`），任何未被串流認領的隱藏 port 立即呼叫 `close_message_port()` 釋放，絕不暴露給腳本或遺留於 `context.message_ports`。
 - **`dom_api::TransferableMessage` 與 `protocol::renderer::TransferableMessage`（[crates/protocol/src/renderer.rs](../../crates/protocol/src/renderer.rs)）**：各自新增 `pub internal_port_count: u32`（`Default` 為 `0`）。
-  - `protocol::renderer::TransferableMessage::within_limits()` 新增嚴格檢查：`usize::try_from(self.internal_port_count).is_ok_and(|n| n <= self.ports.len())`；越界時 Browser 拒收整筆訊息並依既有 `port_router` 路徑關閉所有 `ports`（不 panic、不 underflow）。
+  - `protocol::renderer::TransferableMessage::check()` 新增嚴格檢查：`usize::try_from(self.internal_port_count).is_ok_and(|n| n <= self.ports.len())`；越界時 Browser 拒收整筆訊息並依既有 `port_router` 路徑關閉所有 `ports`（不 panic、不 underflow）。
   - [crates/renderer/src/port_bridge.rs](../../crates/renderer/src/port_bridge.rs) 原樣轉發 `internal_port_count`（若訊息因超限或 `placeholder` `OffscreenCanvas` 降級為 `locked_to_agent_cluster = true`，重設 `internal_port_count = 0` 或交由接收端一律關閉未認領隱藏 port）。
   - `browser::port_router` 與 `browser::web_contents` 既有針對 `message.ports` 的 `ships()`、`deliver_and_arrive()`、`close_all()`、`dropped()` 皆無須複製第二份清單即可覆蓋所有隱藏 port。
 
@@ -148,10 +148,10 @@ Sender realm / process                        Receiver realm / process
 ### 5. 測試
 
 - **第 1 階段測試**：
-  - `crates/protocol`：`TransferableMessage::within_limits()` 接受 `internal_port_count == 0` 與 `== ports.len()`、拒絕 `internal_port_count > ports.len()`（含 `u32::MAX`）。
+  - `crates/protocol`：`TransferableMessage::check()` 接受 `internal_port_count == 0` 與 `== ports.len()`、拒絕 `internal_port_count > ports.len()`（含 `u32::MAX`）。
   - `crates/dom`：`create_stream_port_pair`／`attach_stream_port`／`post_stream_port_message`／`close_stream_port`、FIFO 順序、`MessageEvent.ports` 只暴露 `ports[0..user_len]`、隱藏 port 繞過 `MessageEvent`，以及 `ExecutionContext` 清理回傳待回收的 `stream_callback_id`。
   - `crates/renderer`（`port_bridge`）：`internal_port_count` 往返保留，以及超限／`placeholder` 降級時正確清零並交由關閉路徑處置。
-  - 第 1 階段暫存 mutation spec，覆蓋 `within_limits()` 上界、`MessageEvent.ports` 切片、隱藏 port 分流與 teardown 回收。
+  - 第 1 階段暫存 mutation spec，覆蓋 `check()` 上界、`MessageEvent.ports` 切片、隱藏 port 分流與 teardown 回收。
 - **第 2 階段測試**：
   - `crates/dom_js/tests/it/streams.rs`：`structuredClone` 轉移 `ReadableStream`／`WritableStream`／`TransformStream`、未列 `transfer`／重複／已鎖定／`[ts, ts.readable]`／`[ts.writable, ts]` 原子 `DataCloneError`（驗證另一端保持未鎖定）、`TextDecoderStream`／`CompressionStream` 拒收與 `serialize_for_storage` 拒收、與 `MessagePort` 交錯順序不污染 `MessageEvent.ports`、背壓與循環參照／`Symbol` 失敗 `reason`、`Object.prototype`／`MessagePort.prototype`／`Promise.prototype.then` 竄改免疫、未被 `data` 引用的 transferred stream 立即釋放隱藏 port，以及終止／取消／error／context teardown 後 `active_stream_ports() == 0`。
   - `crates/shell/tests/it/`：跨行程（跨站 iframe）`ReadableStream`／`WritableStream`／`TransformStream` 傳輸（含傳送 `WebAssembly.Module` 觸發 `messageerror` 雙向報錯）、`DedicatedWorker`（含 `worker.terminate()` 不對存活端報錯）與 `SharedWorker` 端對端測試。
@@ -197,7 +197,7 @@ Sender realm / process                        Receiver realm / process
 
 ## 已決定的事項
 
-- **2026-12-11（`0-1A`）**：複用既有 `PortEnd`、`port_bridge` 與 `browser::port_router`，使用者轉移的 `MessagePort` 維持排在 `ports[0..user_len]`，串流內部隱藏 `PortEnd` 附加於 `ports` 尾端並以 `internal_port_count` 區隔（Browser `within_limits()` 嚴格驗證 `internal_port_count <= ports.len()`，`MessageEvent.ports` 只暴露前段）。不選新增獨立 `stream_ports` `Vec`（`0-1B`）或另建 `StreamTransferRouter`／`ipc::data_pipe`（`0-1C`）。
+- **2026-12-11（`0-1A`）**：複用既有 `PortEnd`、`port_bridge` 與 `browser::port_router`，使用者轉移的 `MessagePort` 維持排在 `ports[0..user_len]`，串流內部隱藏 `PortEnd` 附加於 `ports` 尾端並以 `internal_port_count` 區隔（Browser `check()` 嚴格驗證 `internal_port_count <= ports.len()`，`MessageEvent.ports` 只暴露前段）。不選新增獨立 `stream_ports` `Vec`（`0-1B`）或另建 `StreamTransferRouter`／`ipc::data_pipe`（`0-1C`）。
 - **2026-12-11（`0-2A`）**：複用隱藏 `dom::MessagePort`（不建 JS wrapper），於 `PortData` 新增 `stream_callback_id: Cell<u64>`，沿用既有 `context.message_ports` 排程與 FIFO 順序，透過 `dom_api::ScriptHost` 預設 no-op hook 派送至 `dom_js/src/streams/` 的 `transfer.rs`（跳過 `MessageEvent`、以 `serialize.rs` 內部控制包封裝 `pull`/`chunk`/`close`/`error` 免疫 prototype 竄改，端點存於 `StreamsCache::stream_ports` 並於終止／teardown／`Caches::drop` 同步關閉移除，零新增 `elise` `GcObject`／`JsEdge`／`unsafe`）。不選加 `JsEdge` 派發真實 `MessageEvent`（`0-2B`）或另管裸 `PortEnd` 佇列（`0-2C`）。
 - **2026-12-11（`0-3A`）**：完整支援 `ReadableStream`、`WritableStream`、`TransformStream` 之同行程與跨行程轉移（`GenericTransformStream` 與 `serialize_for_storage` 維持拋 `DataCloneError`，`worker.terminate()` 不對存活端偽造 error），並納管 `streams/transferable/` 11 支非 ServiceWorker 測試＋3 支自足 `streams/` crashtest（共 14 支）。不選略過 3 支 crashtest（`0-3B`）或先限縮同行程（`0-3C`）。
 - **2026-12-11（`0-4A`）**：分 2 階段實作（1. `protocol`／`dom`／`dom_api`／`renderer`／`browser` 隱藏 port 承載與回呼底座；2. `dom_js` `CrossRealmTransform`、`serialize.rs` 轉移接線、跨行程 E2E、14 支 WPT、刪除暫存 spec 與文件收尾）。不選 1 階段合併（`0-4B`）或強拆 3 階段（`0-4C`）。
