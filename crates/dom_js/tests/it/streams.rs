@@ -2583,3 +2583,330 @@ fn encoding_streams_cross_realm_detached_and_codec_cleanup() {
         "abandoned encoding transform codecs should be pruned by GC finalizers"
     );
 }
+
+#[test]
+fn compression_streams_roundtrip_gzip_headers_and_descriptors() {
+    let out = run(
+        "var log = [];
+         function errName(fn) {
+             try { fn(); return 'none'; } catch (e) { return e.constructor.name; }
+         }
+         async function runStream(stream, chunks) {
+             var reader = stream.readable.getReader();
+             var writer = stream.writable.getWriter();
+             var reading = (async () => {
+                 var parts = [];
+                 while (true) {
+                     var step = await reader.read();
+                     if (step.done) break;
+                     if (!(step.value instanceof Uint8Array) || step.value.byteLength === 0) {
+                         throw new Error('invalid emitted chunk');
+                     }
+                     parts.push(step.value);
+                 }
+                 var total = parts.reduce((n, p) => n + p.byteLength, 0);
+                 var out = new Uint8Array(total);
+                 var off = 0;
+                 for (var p of parts) { out.set(p, off); off += p.byteLength; }
+                 return out;
+             })();
+             for (var c of chunks) {
+                 writer.write(c);
+             }
+             await writer.close();
+             return await reading;
+         }
+         function crc32(bytes) {
+             var c = 0xFFFFFFFF;
+             for (var b of bytes) {
+                 c ^= b;
+                 for (var k = 0; k < 8; k++) {
+                     c = (c >>> 1) ^ (0xEDB88320 & (-(c & 1)));
+                 }
+             }
+             return (c ^ 0xFFFFFFFF) >>> 0;
+         }
+         function buildGzipWithOptions(extraBytes, nameStr, commentStr, flagsOverride, flipHcrc) {
+             var header = [0x1F, 0x8B, 0x08, flagsOverride, 1, 2, 3, 4, 0, 3];
+             if (extraBytes !== null) {
+                 header.push(extraBytes.length & 0xFF, (extraBytes.length >>> 8) & 0xFF);
+                 for (var b of extraBytes) header.push(b);
+             }
+             if (nameStr !== null) {
+                 for (var i = 0; i < nameStr.length; i++) header.push(nameStr.charCodeAt(i));
+                 header.push(0);
+             }
+             if (commentStr !== null) {
+                 for (var i = 0; i < commentStr.length; i++) header.push(commentStr.charCodeAt(i));
+                 header.push(0);
+             }
+             if (flagsOverride & 0x02) {
+                 var hc = crc32(header) & 0xFFFF;
+                 if (flipHcrc) hc ^= 1;
+                 header.push(hc & 0xFF, (hc >>> 8) & 0xFF);
+             }
+             var body = [0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00]; // raw deflate('hello')
+             var sum = crc32([104, 101, 108, 108, 111]);
+             var trailer = [
+                 sum & 0xFF, (sum >>> 8) & 0xFF, (sum >>> 16) & 0xFF, (sum >>> 24) & 0xFF,
+                 5, 0, 0, 0,
+             ];
+             return new Uint8Array([...header, ...body, ...trailer]);
+         }
+         async function expectTypeError(stream, chunks) {
+             var reader = stream.readable.getReader();
+             var writer = stream.writable.getWriter();
+             for (var c of chunks) {
+                 writer.write(c).catch(() => {});
+             }
+             writer.close().catch(() => {});
+             try {
+                 while (!(await reader.read()).done) {}
+                 return 'ok';
+             } catch (e) {
+                 return e instanceof TypeError ? 'TypeError' : e.constructor.name;
+             }
+         }
+         (async () => {
+             log.push(
+                 CompressionStream.length,
+                 DecompressionStream.length,
+                 CompressionStream.prototype[Symbol.toStringTag],
+                 DecompressionStream.prototype[Symbol.toStringTag]
+             );
+             var csInst = new CompressionStream('gzip');
+             var dsInst = new DecompressionStream('gzip');
+             var customErr = { tag: 'fmt' };
+             var gotCustom = false;
+             try { new CompressionStream({ toString() { throw customErr; } }); } catch (e) { gotCustom = e === customErr; }
+             log.push([
+                 errName(() => CompressionStream('gzip')),
+                 errName(() => DecompressionStream('gzip')),
+                 errName(() => new CompressionStream()),
+                 errName(() => new DecompressionStream()),
+                 errName(() => new CompressionStream('zstd')),
+                 errName(() => new DecompressionStream('zstd')),
+                 errName(() => Object.getOwnPropertyDescriptor(CompressionStream.prototype, 'readable').get.call(dsInst)),
+                 errName(() => Object.getOwnPropertyDescriptor(DecompressionStream.prototype, 'writable').get.call(csInst)),
+                 gotCustom,
+             ].join(','));
+             await csInst.readable.cancel();
+             await dsInst.readable.cancel();
+
+             var formats = ['deflate', 'deflate-raw', 'gzip', 'brotli'];
+             var big = new Uint8Array(80000);
+             for (var i = 0; i < big.length; i++) big[i] = (i * 31) & 0x3F;
+             var sample = new TextEncoder().encode('hello streaming compression!');
+             var results = [];
+             for (var fmt of formats) {
+                 var emptyC = await runStream(new CompressionStream(fmt), []);
+                 var emptyD = await runStream(new DecompressionStream(fmt), [emptyC]);
+                 var multiC = await runStream(new CompressionStream(fmt), [
+                     new Uint8Array(0),
+                     sample.subarray(0, 10),
+                     new Uint8Array(0),
+                     sample.subarray(10),
+                 ]);
+                 var ones = [];
+                 for (var j = 0; j < multiC.length; j++) ones.push(multiC.subarray(j, j + 1));
+                 var splitD = await runStream(new DecompressionStream(fmt), ones);
+                 var bigC = await runStream(new CompressionStream(fmt), [big]);
+                 var bigD = await runStream(new DecompressionStream(fmt), [bigC]);
+                 var ok = emptyD.length === 0
+                     && splitD.length === sample.length
+                     && splitD.every((v, idx) => v === sample[idx])
+                     && bigC.length < big.length
+                     && bigD.length === big.length
+                     && bigD.every((v, idx) => v === big[idx]);
+                 results.push(fmt + ':' + ok);
+             }
+             log.push(results.join(','));
+
+             // Gzip optional RFC 1952 fields: FEXTRA + FNAME + FCOMMENT + valid FHCRC split 1 byte at a time.
+             var fullGzip = buildGzipWithOptions([1, 2, 3], 'a.txt', 'note', 0x1E, false);
+             var gzipOnes = Array.from(fullGzip, b => new Uint8Array([b]));
+             var decOpt = new TextDecoder().decode(await runStream(new DecompressionStream('gzip'), gzipOnes));
+             // Zero-length FEXTRA with FHCRC also transitions cleanly.
+             var zeroExtra = buildGzipWithOptions([], null, null, 0x06, false);
+             var decZeroExtra = new TextDecoder().decode(await runStream(new DecompressionStream('gzip'), [zeroExtra]));
+             // Bad FHCRC, reserved flag bits, bad CRC32, bad ISIZE, and concatenated second member must reject.
+             var badHcrc = buildGzipWithOptions([1, 2, 3], 'a.txt', 'note', 0x1E, true);
+             var badReserved = buildGzipWithOptions(null, null, null, 0x20, false);
+             var badCrc = fullGzip.slice();
+             badCrc[badCrc.length - 8] ^= 0xFF;
+             var badIsize = fullGzip.slice();
+             badIsize[badIsize.length - 1] ^= 0x01;
+             var concatTwo = new Uint8Array(zeroExtra.length * 2);
+             concatTwo.set(zeroExtra, 0);
+             concatTwo.set(zeroExtra, zeroExtra.length);
+             var gzipChecks = [
+                 decOpt,
+                 decZeroExtra,
+                 await expectTypeError(new DecompressionStream('gzip'), [badHcrc]),
+                 await expectTypeError(new DecompressionStream('gzip'), [badReserved]),
+                 await expectTypeError(new DecompressionStream('gzip'), [badCrc]),
+                 await expectTypeError(new DecompressionStream('gzip'), [badIsize]),
+                 await expectTypeError(new DecompressionStream('gzip'), [concatTwo]),
+             ];
+             log.push(gzipChecks.join(','));
+
+             // Tampering with TransformStream and its controller prototype cannot hijack compression streams.
+             var origTs = globalThis.TransformStream;
+             var origEnq = TransformStreamDefaultController.prototype.enqueue;
+             globalThis.TransformStream = function() { throw new Error('hijacked'); };
+             TransformStreamDefaultController.prototype.enqueue = function() { throw new Error('hijacked'); };
+             var cTamper = await runStream(new CompressionStream('deflate'), [sample]);
+             var dTamper = await runStream(new DecompressionStream('deflate'), [cTamper]);
+             globalThis.TransformStream = origTs;
+             TransformStreamDefaultController.prototype.enqueue = origEnq;
+             log.push(new TextDecoder().decode(dTamper));
+         })().catch(e => log.push('ERR:' + e));",
+    );
+    assert_eq!(
+        out,
+        "1 / 1 / CompressionStream / DecompressionStream / \
+         TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,true / \
+         deflate:true,deflate-raw:true,gzip:true,brotli:true / \
+         hello,hello,TypeError,TypeError,TypeError,TypeError,TypeError / \
+         hello streaming compression!"
+    );
+}
+
+#[test]
+fn compression_streams_strict_errors_shared_reject_and_cleanup() {
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let top = engine.top_frame();
+    engine
+        .create_window(top, "https://example.test/", Instant::now())
+        .expect("a window");
+    let exec = |engine: &mut crate::TestEngine, source: &str| {
+        engine.run_classic_script(
+            top,
+            &ClassicScript {
+                source,
+                url: "https://example.test/",
+                base_url: None,
+                line: 1,
+                muted: false,
+                use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
+            },
+        );
+        engine.perform_microtask_checkpoint();
+        engine.run_all_due_tasks();
+        engine.perform_microtask_checkpoint();
+    };
+    assert_eq!(engine.active_transform_codecs(), 0);
+    exec(
+        &mut engine,
+        "var f = document.createElement('iframe');
+         document.appendChild(document.createElement('html'))
+             .appendChild(document.createElement('body'))
+             .appendChild(f);
+         var cw = f.contentWindow;
+         var sab = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer;
+         var kept = [new CompressionStream('brotli'), new DecompressionStream('brotli')];
+         async function compressOne(fmt, text) {
+             var cs = new CompressionStream(fmt);
+             var r = cs.readable.getReader();
+             var w = cs.writable.getWriter();
+             var parts = [];
+             var reading = (async () => {
+                 while (true) {
+                     var s = await r.read();
+                     if (s.done) break;
+                     parts.push(...s.value);
+                 }
+                 return new Uint8Array(parts);
+             })();
+             w.write(new TextEncoder().encode(text));
+             await w.close();
+             return await reading;
+         }
+         async function failsTypeError(ctor, fmt, chunks, errCtor) {
+             var s = new ctor(fmt);
+             var r = s.readable.getReader();
+             var w = s.writable.getWriter();
+             for (var c of chunks) w.write(c).catch(() => {});
+             w.close().catch(() => {});
+             try {
+                 while (!(await r.read()).done) {}
+                 return false;
+             } catch (e) {
+                 return e instanceof errCtor;
+             }
+         }
+         (async () => {
+             var formats = ['deflate', 'deflate-raw', 'gzip', 'brotli'];
+             var badSharedOk = true;
+             var emptyTruncOk = true;
+             var extraSameChunkOk = true;
+             var extraNextChunkOk = true;
+             for (var fmt of formats) {
+                 var valid = await compressOne(fmt, 'payload');
+                 var sharedValid = new Uint8Array(sab, 0, valid.length);
+                 sharedValid.set(valid);
+                 badSharedOk &&= await failsTypeError(DecompressionStream, fmt, [sharedValid], TypeError);
+                 for (var bad of [sab, new Uint8Array(sab), 'text']) {
+                     badSharedOk &&= await failsTypeError(CompressionStream, fmt, [bad], TypeError);
+                     badSharedOk &&= await failsTypeError(DecompressionStream, fmt, [bad], TypeError);
+                 }
+                 emptyTruncOk &&= await failsTypeError(DecompressionStream, fmt, [], TypeError);
+                 emptyTruncOk &&= await failsTypeError(DecompressionStream, fmt, [new Uint8Array(0)], TypeError);
+                 emptyTruncOk &&= await failsTypeError(DecompressionStream, fmt, [valid.subarray(0, valid.length - 1)], TypeError);
+
+                 // Same-chunk trailing junk emits valid decoded payload before rejecting with TypeError.
+                 var withPad = new Uint8Array([...valid, 0]);
+                 var ds1 = new DecompressionStream(fmt);
+                 var r1 = ds1.readable.getReader();
+                 var w1 = ds1.writable.getWriter();
+                 w1.write(withPad).catch(() => {});
+                 var first = await r1.read();
+                 var secondErr = await r1.read().then(() => false, e => e instanceof TypeError);
+                 extraSameChunkOk &&= !first.done && new TextDecoder().decode(first.value) === 'payload' && secondErr;
+
+                 // Separate-chunk trailing byte and concatenated second member after completion also reject with TypeError.
+                 extraNextChunkOk &&= await failsTypeError(DecompressionStream, fmt, [valid, new Uint8Array(0), new Uint8Array([0])], TypeError);
+                 extraNextChunkOk &&= await failsTypeError(DecompressionStream, fmt, [valid, valid], TypeError);
+             }
+             // Raw deflate fed into zlib 'deflate' must reject.
+             var rawHello = new Uint8Array([0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00]);
+             var rawInZlib = await failsTypeError(DecompressionStream, 'deflate', [rawHello], TypeError);
+             // Zlib stream with FDICT flag set (single chunk and split across first 2 bytes) must reject.
+             var fdict = new Uint8Array([0x78, 0xBB, 0x74, 0xEE, 0x09, 0x59, 0x2B, 0xC1, 0x2E, 0x0C, 0x00, 0x74, 0xEE, 0x09, 0x59]);
+             var fdictSingle = await failsTypeError(DecompressionStream, 'deflate', [fdict], TypeError);
+             var dsFdict = new DecompressionStream('deflate');
+             var rFdict = dsFdict.readable.getReader();
+             var wFdict = dsFdict.writable.getWriter();
+             wFdict.write(fdict.subarray(0, 1)).catch(() => {});
+             var fdictWriteErr = wFdict.write(fdict.subarray(1, 2)).then(() => false, e => e instanceof TypeError);
+             var fdictReadErr = rFdict.read().then(() => false, e => e instanceof TypeError);
+             var fdictSplit = (await fdictWriteErr) && (await fdictReadErr);
+             // Standard RFC 7932 brotli rejects non-standard large window (lgwin = 25).
+             var largeWinBr = new Uint8Array([17, 25, 20, 0, 2, 72, 101, 108, 108, 111, 32, 87, 111, 114, 108, 100, 3]);
+             var rejectLargeWin = await failsTypeError(DecompressionStream, 'brotli', [largeWinBr], TypeError);
+             // Cross-realm errors come from the stream's creation realm.
+             var crossCsErr = await failsTypeError(cw.CompressionStream, 'gzip', [{}], cw.TypeError);
+             var crossDsErr = await failsTypeError(cw.DecompressionStream, 'gzip', [new Uint8Array([0])], cw.TypeError);
+             var crossFlushErr = await failsTypeError(cw.DecompressionStream, 'brotli', [], cw.TypeError);
+             await new CompressionStream('gzip').readable.cancel();
+             await new DecompressionStream('deflate').writable.abort();
+             testRunner.reportHarnessResults([
+                 badSharedOk, emptyTruncOk, extraSameChunkOk, extraNextChunkOk,
+                 rawInZlib, fdictSingle, fdictSplit, rejectLargeWin,
+                 crossCsErr, crossDsErr, crossFlushErr,
+             ].join(','));
+         })();",
+    );
+    assert_eq!(
+        engine.take_harness_results().expect("reported"),
+        "true,true,true,true,true,true,true,true,true,true,true"
+    );
+    assert_eq!(engine.active_transform_codecs(), 2);
+    exec(&mut engine, "kept = null; gc(); gc(); gc();");
+    assert_eq!(
+        engine.active_transform_codecs(),
+        0,
+        "abandoned compression transform codecs should be pruned by GC finalizers"
+    );
+}

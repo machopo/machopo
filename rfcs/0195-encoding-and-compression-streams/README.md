@@ -1,7 +1,7 @@
 # RFC 0195：`TextDecoderStream`、`TextEncoderStream`、`CompressionStream` 與 `DecompressionStream`
 
 - 開始日期：2026-12-11
-- 狀態：🚧 已排程：2026-12-11
+- 狀態：✅ 已完成：2026-12-11（驗收與實測紀錄見 [progress.md](progress.md)）
 - 細節：無（設計與選項比較均收錄於本檔）
 
 ## 摘要
@@ -77,7 +77,7 @@ const restored = compressed.pipeThrough(new DecompressionStream("gzip"));
 
 ### 2. `TransformStream` 內部建構器（`crates/dom_js/src/streams/transform.rs`）
 
-- 抽出 `pub(super) fn create_transform_stream_internal(scope, start_promise, transform_fn, flush_fn, cancel_fn) -> Option<v8::Local<v8::Object>>`：
+- 抽出 `pub(super) fn create_transform_stream_internal(scope, transform_fn, flush_fn, cancel_fn) -> Option<v8::Local<v8::Object>>`：
   - 以預設 `writableStrategy`（`highWaterMark = 1`，`size = 1`）與 `readableStrategy`（`highWaterMark = 0`，`size = 1`）直接呼叫既有內部初始化流程，符合 WHATWG Streams `SetUpTransformStreamDefaultController`（Encoding §6.4／§6.5 與 Compression §4／§5 均採此預設背壓：下游未 `read()` 時 `writer.desiredSize` 於佇列滿 1 後降為 `0`，對齊 `encoding/streams/backpressure.any.js`）。
   - `transform_fn`、`flush_fn`（與釋放資源用的 `cancel_fn`）透過 `make_closure(scope, token_rec, callback)` 綁定，內部以 `v8::ContextScope` 切回串流建立時的 realm 再建立 `Uint8Array`／字串／`TypeError`，並直接透過內部 `default_controller_enqueue`（不碰可被覆寫的 `TransformStreamDefaultController.prototype.enqueue`）送出非空結果，回傳已 resolve（或帶 realm `TypeError` 之 rejected）原生 `%Promise%`。
 
@@ -96,7 +96,7 @@ const restored = compressed.pipeThrough(new DecompressionStream("gzip"));
 
 ### 4. Encoding Streams（`encoding_streams.rs`，第 1 階段）
 
-- **共用解碼 helper（`crates/dom_api/src/text_encoding.rs`）**：抽出 `pub fn decode_text_chunk(decoder: &mut encoding_rs::Decoder, encoding: &'static encoding_rs::Encoding, fatal: bool, bytes: &[u8], last: bool) -> Result<String, ()>`，供既有 `TextDecoder.prototype.decode()` 與 `TextDecoderStream` 共用；緩衝擴充改以 `try_reserve` 防禦配置失敗。
+- **共用解碼 helper（`crates/dom_api/src/text_encoding.rs`）**：抽出並重匯出 `DecodeChunkError { Malformed, Allocation }` 與 `pub fn decode_text_chunk(decoder: &mut encoding_rs::Decoder, fatal: bool, bytes: &[u8], last: bool) -> Result<String, DecodeChunkError>`，供既有 `TextDecoder.prototype.decode()` 與 `TextDecoderStream` 共用；緩衝擴充改以 `try_reserve` 防禦配置失敗。
 - **`TextDecoderStream`**：
   - 建構子依 WebIDL 將 `label` 預設為 `"utf-8"` 並轉 `DOMString`，以 `Encoding::for_label_no_replacement(label.as_bytes())` 查表，失敗拋 `RangeError`；`options` 讀取 `fatal`（預設 `false`）與 `ignoreBOM`（預設 `false`），以 `dom::new_text_decoder(encoding, ignore_bom)` 初始化。
   - `transform(chunk)`：依 WHATWG Encoding §6.4 轉換 `AllowSharedBufferSource`（複用 `bindings` 分類／複製 helper，支援 `ArrayBuffer`、`SharedArrayBuffer` 及其 view；detached buffer 視為 0-byte；非合法物件一律以串流 realm 的 `TypeError` reject）。先拷貝位元組後呼叫 `decode_text_chunk(..., last = false)`；僅當輸出字串非空（`!out.is_empty()`）才轉為 V8 `String` 並 enqueue。
@@ -114,8 +114,8 @@ const restored = compressed.pipeThrough(new DecompressionStream("gzip"));
 ### 5. Compression Streams（`compression_streams.rs`，第 2 階段）
 
 - **依賴接線**：
-  - 於根 `Cargo.toml` 的 `[workspace.dependencies]` 新增純 Rust 上游 `brotli`（關閉多餘預設 feature，僅啟用 `std`；實作第 2 階段時確認 crates.io 版本，優先對齊 `Cargo.lock` 既有的 `brotli-decompressor 6`）。
-  - 於 `crates/dom_js/Cargo.toml` 加入 `flate2.workspace = true`、`brotli.workspace = true` 與 `brotli-decompressor.workspace = true`。
+  - 於根 `Cargo.toml` 的 `[workspace.dependencies]` 新增純 Rust 上游 `brotli = { version = "9", default-features = false, features = ["std"] }`（對齊 `brotli-decompressor` 主版本 `6`，`Cargo.lock` 就地由 `6.0.1` 更新為 `6.4.2`，無重複版本）。
+  - 於 `crates/dom_js/Cargo.toml` 加入 `flate2.workspace = true` 與 `brotli.workspace = true`（直接透過 `brotli` 重匯出的 `BrotliDecompressStream`、`BrotliResult`、`BrotliState`、`CompressorWriter`、`HeapAlloc`，無須重複宣告 `brotli-decompressor` 直接依賴）。
 - **建構子與格式列舉**：
   - 必填 1 個參數 `format`（缺省拋 `TypeError`；透過 `to_string` 轉字串並保留其例外）；僅接受 `"deflate"`、`"deflate-raw"`、`"gzip"`、`"brotli"`，其餘拋 `TypeError`。
 - **輸入處理與分塊輸出**：
@@ -125,13 +125,13 @@ const restored = compressed.pipeThrough(new DecompressionStream("gzip"));
   - `"deflate"`：`flate2::Compress::new(Compression::default(), true)`，`transform` 使用 `FlushCompress::Sync` 或 `FlushCompress::None`（依 `compression-stream.any.js`／`compression-multiple-chunks.any.js` 與 Chromium 一致使用 `FlushCompress::None`，`flush()` 迴圈呼叫 `FlushCompress::Finish` 至 `Status::StreamEnd`）。
   - `"deflate-raw"`：`flate2::Compress::new(Compression::default(), false)`，同上。
   - `"gzip"`：首次輸出或建構時寫出標準 10-byte RFC 1952 header（`[0x1F, 0x8B, 0x08, 0, 0, 0, 0, 0, 0, 0xFF]`），搭配 `flate2::Compress::new(Compression::default(), false)` 與 `flate2::Crc` 更新 CRC32 及 mod-`2^32` 長度；`flush()` 完成 deflate 後附加 8-byte little-endian `crc32` 與 `isize`。
-  - `"brotli"`：使用 `brotli` crate 低階串流壓縮狀態（標準 RFC 7932 `lgwin = 22`，選用平衡速度與壓縮率的串流 quality［預設 `5` 或 `6`，避免純 Rust `quality = 11` 造成大輸入逾時］），`flush()` 執行 `BROTLI_OPERATION_FINISH` 迴圈直至 `is_finished` 且無待輸出位元組。
+  - `"brotli"`：使用 `brotli::CompressorWriter<TryReserveVec>`（`BROTLI_BUFFER_SIZE = 16 KiB`、`BROTLI_QUALITY = 5`、`BROTLI_LGWIN = 22`，避免純 Rust `quality = 11` 造成大輸入逾時並以 `try_reserve` 回報配置失敗），`flush()` 呼叫 `writer.finish()` 完成輸出。
 - **解壓端（`Decompressor`，嚴格拒絕）**：
-  - 追蹤 `saw_input` 與 `finished` 狀態；若 `finished == true` 時再收到任何非空位元組（即使只有 1 byte 零值或第二段合法 gzip member），立即釋放 codec 並以 `TypeError` reject；若 `flush()` 時 `!finished`（含從未寫入任何資料或僅寫入空 chunk），同樣以 `TypeError` reject。
-  - `"deflate"`：`flate2::Decompress::new(true)`，首 2 bytes 先檢查 zlib header 的 `FDICT` bit（`byte1 & 0x20 != 0` 立即 reject `TypeError`），`Status::NeedDict`／`DataError` 一律轉 `TypeError`；觸及 `Status::StreamEnd` 若仍有未消費輸入 bytes 立即 reject `TypeError`。
+  - 所有格式在完成後若於同一個 chunk 或後續 chunk 收到任何非空尾端位元組（即使只有 1 byte 零值或第二段合法串流），皆依 WHATWG Compression §5.2 先 `enqueue` 已驗證的解壓前綴，再立即移除 codec 並以 `TypeError` reject；若 `flush()` 時尚未完成（含從未寫入任何資料或僅寫入空 chunk），同樣以 `TypeError` reject。
+  - `"deflate"`：`flate2::Decompress::new(true)`，於 zlib 第 2 byte 遇到 `FDICT` 時即回傳 `DecompressError`（mutation test 實測即使拆為 1-byte chunk 且未呼叫 `close()` 亦立即拒收，因此不保留重複的前置 bit 旗標檢查）；觸及 `Status::StreamEnd` 後 `flate2::Decompress` 維持鎖定狀態且不再消費位元組，故同 chunk 與後續 chunk 的殘餘輸入均由 `outcome.consumed < input.len()` 統一轉為 `TypeError`。
   - `"deflate-raw"`：`flate2::Decompress::new(false)`，同上嚴格檢查 `StreamEnd` 後無殘餘輸入。
-  - `"gzip"`：逐 byte 增量狀態機解析 RFC 1952 header（`ID1 = 0x1F`、`ID2 = 0x8B`、`CM = 8`、`FLG & 0xE0 == 0` 拒絕保留位元、`MTIME`/`XFL`/`OS`、選配 `FEXTRA`、`FNAME`、`FCOMMENT`、選配 `FHCRC` 嚴格比對 header CRC16 低 16 bits），再交 `flate2::Decompress::new(false)` 同時累計 `flate2::Crc`；`StreamEnd` 後收集恰 8 bytes trailer 比對 `crc32` 與 `isize`，多出任何 1 byte 立即 reject `TypeError`。
-  - `"brotli"`：使用 `brotli_decompressor::BrotliDecompressStream`（維持標準 RFC 7932 視窗 `large_window_size_bits = 0`，不接受 `lgwin > 24`）；`BrotliResult::ResultSuccess` 時檢查 `available_in == 0`，若有剩餘 bytes 立即 reject `TypeError`；`ResultFailure` 或 `flush()` 時仍為 `NeedsMoreInput` 一律 reject `TypeError`。
+  - `"gzip"`：常數記憶體增量狀態機依 RFC 1952 明確線序編號（因 `FHCRC = 0x02` 數值小於 `FEXTRA`/`FNAME`/`FCOMMENT`，不直接比較 flag bit 值）解析 header（`ID1 = 0x1F`、`ID2 = 0x8B`、`CM = 8`、`FLG & 0xE0 == 0` 拒絕保留位元、`MTIME`/`XFL`/`OS`、選配 `FEXTRA`、`FNAME`、`FCOMMENT`、選配 `FHCRC` 嚴格比對 header CRC16 低 16 bits），再交 `flate2::Decompress::new(false)` 同時累計 `flate2::Crc`；`StreamEnd` 後收集恰 8 bytes trailer 比對 `crc32` 與 `isize`，多出任何 1 byte 立即 reject `TypeError`。
+  - `"brotli"`：使用 `brotli::BrotliDecompressStream`；因 `BrotliState::new` 預設開啟 `large_window = true`，建構時明確設 `state.large_window = false` 以限制為標準 RFC 7932 視窗（`lgwin <= 24`）。`BrotliResult::ResultSuccess` 後維持鎖定狀態，同 chunk 與後續 chunk 的剩餘輸入均由 `available_in > 0` 統一轉為 `TypeError`；`ResultFailure` 或 `flush()` 時仍未完成一律 reject `TypeError`。
 
 ### 測試
 

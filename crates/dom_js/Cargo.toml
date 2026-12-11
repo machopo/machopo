@@ -22,11 +22,15 @@ census = ["bindings/census"]
 animation.workspace = true
 base.workspace = true
 bindings.workspace = true
+# Streaming brotli encoding and strict RFC 7932 decoding for Compression Streams.
+brotli.workspace = true
 dom_api.workspace = true
 dom.workspace = true
 elise.workspace = true
-# Streaming UTF-8 decoding with BOM stripping for `Blob.prototype.textStream()`.
+# Streaming decoding with BOM stripping for `Blob.prototype.textStream()` and `TextDecoderStream`.
 encoding_rs.workspace = true
+# Streaming zlib, raw deflate, and CRC32 for Compression Streams.
+flate2.workspace = true
 # Shared IndexedDB key types and wire messages forwarded to the browser.
 protocol.workspace = true
 # The string cache's map, by a string's address: no attacker chooses it.

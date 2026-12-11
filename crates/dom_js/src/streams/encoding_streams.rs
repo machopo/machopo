@@ -52,6 +52,8 @@ pub(super) enum NativeCodec {
     TextEncoder {
         pending_high_surrogate: Option<u16>,
     },
+    Compress(Box<super::compression_streams::Compressor>),
+    Decompress(Box<super::compression_streams::Decompressor>),
 }
 
 struct CodecEntry {
@@ -481,7 +483,9 @@ fn tds_transform_cb(
             encoding,
             fatal,
         } => Some((decode_text_chunk(decoder, *fatal, &bytes, false), *encoding)),
-        NativeCodec::TextEncoder { .. } => None,
+        NativeCodec::TextEncoder { .. } | NativeCodec::Compress(_) | NativeCodec::Decompress(_) => {
+            None
+        }
     })
     .flatten();
     let Some((result, encoding)) = decoded else {
@@ -589,7 +593,9 @@ fn tes_transform_cb(
         NativeCodec::TextEncoder {
             pending_high_surrogate,
         } => Some(encode_utf16_stream_chunk(&units, pending_high_surrogate)),
-        NativeCodec::TextDecoder { .. } => None,
+        NativeCodec::TextDecoder { .. } | NativeCodec::Compress(_) | NativeCodec::Decompress(_) => {
+            None
+        }
     })
     .flatten();
     let Some(result) = encoded else {
@@ -640,7 +646,7 @@ fn tes_flush_cb(
 /// Converts `value` via `ToString` in `scope`'s current realm and reads raw
 /// UTF-16 code units without replacing unpaired surrogates. Returns `Ok(None)`
 /// when conversion throws or execution is terminating, and `Err(())` on OOM.
-fn try_read_utf16(
+pub(super) fn try_read_utf16(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
 ) -> Result<Option<Vec<u16>>, ()> {

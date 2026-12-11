@@ -30,10 +30,12 @@ pub(crate) enum InterfaceId {
     ReadableStreamBYOBRequest = 12,
     TextDecoderStream = 13,
     TextEncoderStream = 14,
+    CompressionStream = 15,
+    DecompressionStream = 16,
 }
 
 impl InterfaceId {
-    pub(crate) const COUNT: usize = 15;
+    pub(crate) const COUNT: usize = 17;
 
     pub(crate) const ALL: [(Self, &'static str); Self::COUNT] = [
         (Self::ByteLengthQueuingStrategy, "ByteLengthQueuingStrategy"),
@@ -69,6 +71,8 @@ impl InterfaceId {
         (Self::ReadableStreamBYOBRequest, "ReadableStreamBYOBRequest"),
         (Self::TextDecoderStream, "TextDecoderStream"),
         (Self::TextEncoderStream, "TextEncoderStream"),
+        (Self::CompressionStream, "CompressionStream"),
+        (Self::DecompressionStream, "DecompressionStream"),
     ];
 
     fn from_index(index: usize) -> Option<Self> {
@@ -96,6 +100,8 @@ pub(crate) enum Brand {
     ReadableStreamBYOBRequest = 14,
     TextDecoderStream = 15,
     TextEncoderStream = 16,
+    CompressionStream = 17,
+    DecompressionStream = 18,
 }
 
 /// Internal field indices on the hidden per-realm registry stored inside
@@ -424,6 +430,12 @@ fn ctor_template<'s>(
         InterfaceId::TextEncoderStream => {
             super::encoding_streams::make_text_encoder_stream_template(scope)
         }
+        InterfaceId::CompressionStream => {
+            super::compression_streams::make_compression_stream_template(scope)
+        }
+        InterfaceId::DecompressionStream => {
+            super::compression_streams::make_decompression_stream_template(scope)
+        }
     };
     let global = v8::Global::new(scope, tmpl);
     if let Some(st) = bindings::isolate_state_mut::<crate::state::State>(scope)
@@ -504,6 +516,12 @@ pub(crate) fn ensure_interface<'s>(
         }
         InterfaceId::TextEncoderStream => {
             super::encoding_streams::populate_text_encoder_stream_proto(scope, proto);
+        }
+        InterfaceId::CompressionStream => {
+            super::compression_streams::populate_compression_stream_proto(scope, proto);
+        }
+        InterfaceId::DecompressionStream => {
+            super::compression_streams::populate_decompression_stream_proto(scope, proto);
         }
     }
     Some((ctor, proto))
@@ -1585,6 +1603,14 @@ pub(super) fn define_generic_transform_getters(
             define_getter(scope, proto, "readable", generic_get_readable_tes);
             define_getter(scope, proto, "writable", generic_get_writable_tes);
         }
+        Brand::CompressionStream => {
+            define_getter(scope, proto, "readable", generic_get_readable_cs);
+            define_getter(scope, proto, "writable", generic_get_writable_cs);
+        }
+        Brand::DecompressionStream => {
+            define_getter(scope, proto, "readable", generic_get_readable_ds);
+            define_getter(scope, proto, "writable", generic_get_writable_ds);
+        }
         _ => debug_assert!(false, "unexpected GenericTransformStream brand"),
     }
 }
@@ -1651,4 +1677,36 @@ fn generic_get_writable_tes(
     rv: v8::ReturnValue<v8::Value>,
 ) {
     generic_get_writable_impl(scope, args.this().into(), Brand::TextEncoderStream, rv);
+}
+
+fn generic_get_readable_cs(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    generic_get_readable_impl(scope, args.this().into(), Brand::CompressionStream, rv);
+}
+
+fn generic_get_writable_cs(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    generic_get_writable_impl(scope, args.this().into(), Brand::CompressionStream, rv);
+}
+
+fn generic_get_readable_ds(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    generic_get_readable_impl(scope, args.this().into(), Brand::DecompressionStream, rv);
+}
+
+fn generic_get_writable_ds(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    generic_get_writable_impl(scope, args.this().into(), Brand::DecompressionStream, rv);
 }

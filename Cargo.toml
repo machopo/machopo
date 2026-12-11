@@ -277,8 +277,10 @@ tracing-log = "0.2"
 # is its decompression: `net` decodes the body itself, to know how many
 # bytes came and to keep `Content-Encoding` and `Content-Length`.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
-# `net`'s decoders of `Content-Encoding` (gzip and deflate, brotli).
+# `net`'s decoders of `Content-Encoding` (gzip, deflate, brotli) and `dom_js`'s
+# `CompressionStream` / `DecompressionStream` (strict RFC 1950/1951/1952/7932).
 flate2 = "1"
+brotli = { version = "9", default-features = false, features = ["std"] }
 brotli-decompressor = "6"
 tokio = { version = "1", features = ["rt", "sync"] }
 url = "2"

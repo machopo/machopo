@@ -11,6 +11,7 @@
 
 mod byte;
 pub(crate) mod common;
+mod compression_streams;
 mod encoding_streams;
 mod fetch_body;
 mod pipe;
