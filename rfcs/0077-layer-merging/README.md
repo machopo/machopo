@@ -1,12 +1,18 @@
 # RFC 0077：不重疊的內容併回下面的 layer
 
 - 開始日期：2026-10-23
-- 狀態：📝 草稿
+- 狀態：❌ 否決：2026-12-11（現在不值得做：量得到的只剩 4 個 WPT 差 1 個色階，layer 變少的好處沒有量過，一個 layer 的 chunk 不再連續是一段做完的大改動；草稿是 2026-10-23 的，沒有照之後的現況改寫；還沒做的列在「之後的可能」）
 - 細節：無（設計確認時再補 `details.md`：Blink 的 `Layerizer` 逐項對照、量測）
 
 ## 摘要
 
 照 Blink 的 `PaintArtifactCompositor`（`Layerizer::LayerizeGroup`），paint chunk 不再一律依序切段：一個 chunk 落在 canvas 或捲動容器的 layer「之後」時，往回找它可以合併的 layer，中間的 layer 都不可能和它重疊時，就併進那一個。和 canvas、捲動容器不重疊的內容因此留在原本的 layer（多半是 document 的不透明 layer），不再自己成為一個透明的 layer。
+
+**2026-12-11 否決**：現在不值得做（理由在「已決定的事項」），還沒做的列在「之後的可能」。這份是 2026-10-23 的草稿，下面各節沒有照之後的現況改寫；之後變了的有三件：
+
+- **使用者捲不動的容器不再成為 layer**（[RFC 0177](../0177-paint-costs/README.md)，2026-12-08）。「動機」舉的照平台分預期結果的五個 reftest（`margin-collapse-009` 等），容器全部是 `overflow: hidden`（2026-12-11 讀測試的原始碼）：它們的文字應該不再落到「之後」的 layer。這是推論，macOS 上沒有重跑；它們的 `.ini` 和 `docs/limitations.md` 的那一條還是原本的寫法。「不在範圍內」的第一條也就是這件事。
+- **raster 從 Skia 換成 vello_cpu**（[RFC 0007](../0007-gpu-raster/README.md)，2026-11-11）。canvas「之後」的內容照樣差 1：2026-12-11 在 Linux 上（Fedora 45、Radeon 890M、Vulkan）把那 4 個 `object-fit` 的 `fuzzy` 暫時拿掉再跑，4 個都失敗，各 297 個像素差 1（草稿當時是 552 個）。
+- **成為 layer 的東西變多了**：交給 compositor 的 effect（opacity、`filter`、`clip-path`……，[RFC 0138](../0138-render-surfaces/README.md)）和別的 process 的 `<iframe>`（[RFC 0144](../0144-oopif-compositing/README.md)）。「不在範圍內」寫的「transform 和 opacity 不成為 layer」不成立了，「詳細設計」的相容條件沒有算它們。
 
 ## 動機
 
@@ -96,22 +102,35 @@
 
 ## 已決定的事項
 
-無。
+1. **否決：現在不做**（2026-12-11，使用者）。
+   - 量得到的好處只剩很小一塊：4 個 WPT 各 297 個像素差 1 個色階，肉眼看不出來，`fuzzy` 已經容許；照平台分的那五個的原因應該已經不在了（摘要）。
+   - 另外兩個好處沒有量過：多出來的 layer 佔多少記憶體、Viz 多疊多少，layer 的 key 抖動造成多少重新 raster。
+   - 成本不小：一個 layer 的 chunk 不再連續，raster invalidation 和 layer 的沿用都要改，只能一段做完。
+   - 草稿過時了（摘要列的三件），相容的條件要連 effect 和別的 process 的 `<iframe>` 一起重寫。要做的話另開一份 RFC，不接著這份改。
+   - 和否決的 RFC 0049 不同的一點：這份做了是拿掉工作（layer 變少），不是加機制，所以重新開之前值得先量一次（「之後的可能」第 1 條）。
+   - `docs/limitations.md` 的那一條照舊留著，只把 Skia 的說法改成現況、註明五個 reftest 還沒有在 macOS 上重新確認。
 
 ## 待決定
 
-1. **合併到哪裡**：
-   - 甲：照 Blink，往回找任何相容的 layer（有距離上限）。
-   - 乙：只併回 document 的 layer（第一個），其他的照舊。
-   - 2026-10-23 的看法：甲。乙比較簡單，但捲動容器裡的 canvas 之後的內容（同一個容器的 layer）就併不回去。
-2. **fixed 和 sticky 的 layer 的重疊**：
-   - 甲：保守，一律當作可能重疊（往回找碰到就停）。
-   - 乙：照 Blink 算它們隨捲動可能到的範圍（`scroll_range_dependent`）。
-   - 2026-10-23 的看法：甲，之後量了再看要不要乙。
-3. **layer 的 key**：現在是（捲動容器、sticky、同一個容器下的第幾個）。合併之後要不要改成以 layer 的第一個 chunk 的身分為 key（Blink 的 `PendingLayer` 用第一個 chunk 的 id 對應上一次的 cc layer），讓前面多一個 chunk 時不換 layer。
-4. **距離上限的值**：Blink 的 `kLayerMergeDistanceLimit` 的預設值，實作前查。
+沒有（否決）。原本的四題在「之後的可能」第 3 條。
 
 ## 之後的可能
 
-- 使用者捲不動的容器不成為 layer（同一條限制的後半）。
-- transform、opacity 的動畫成為 layer 之後（compositor 的動畫），它們也照同一套合併。
+重新開這件事時，另開一份 RFC。
+
+1. **先量**：幾個真實的頁面上「之後」的 layer 有幾個、它們的 tile 佔多少記憶體、Viz 多疊多少；layer 的 key 跟著內容變時重新 raster 多少。量到的數字夠大才值得做。
+2. **macOS 上確認那五個 reftest**（不管做不做合併都該做）：`margin-collapse-009`、`css/CSS2/floats/new-fc-beside-adjoining-float`、`new-fc-separates-from-float-2`、`css/CSS2/floats-clear/clear-on-parent-and-child`、`css/css-overflow/text-overflow-020`。通過的話拿掉它們 `.ini` 的 `expected`，並更新 `docs/limitations.md` 的那一條。
+3. **合併本身**，原本待決定的四題照那時的 `layerize` 重新比，相容的條件加上 effect 和別的 process 的 `<iframe>`：
+
+   1. **合併到哪裡**：
+      - 甲：照 Blink，往回找任何相容的 layer（有距離上限）。
+      - 乙：只併回 document 的 layer（第一個），其他的照舊。
+      - 2026-10-23 的看法：甲。乙比較簡單，但捲動容器裡的 canvas 之後的內容（同一個容器的 layer）就併不回去。
+   2. **fixed 和 sticky 的 layer 的重疊**：
+      - 甲：保守，一律當作可能重疊（往回找碰到就停）。
+      - 乙：照 Blink 算它們隨捲動可能到的範圍（`scroll_range_dependent`）。
+      - 2026-10-23 的看法：甲，之後量了再看要不要乙。
+   3. **layer 的 key**：現在是（捲動容器、sticky、同一個容器下的第幾個）。合併之後要不要改成以 layer 的第一個 chunk 的身分為 key（Blink 的 `PendingLayer` 用第一個 chunk 的 id 對應上一次的 cc layer），讓前面多一個 chunk 時不換 layer。
+   4. **距離上限的值**：Blink 的 `kLayerMergeDistanceLimit` 的預設值，實作前查。
+
+4. transform、opacity 的動畫成為 layer 之後（compositor 的動畫），它們也照同一套合併。
