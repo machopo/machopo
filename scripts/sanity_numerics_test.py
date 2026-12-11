@@ -165,6 +165,8 @@ class ForkPaths(unittest.TestCase):
                 self.assertTrue(sanity.path_exists("../third_party/taffy/README.machopo.md", doc))
                 self.assertTrue(sanity.path_exists("../third_party/vello", doc))
                 self.assertTrue(sanity.path_exists("../third_party/rusty_v8/README.machopo.md", doc))
+                self.assertTrue(sanity.forks_missing())
+                self.assertTrue(sanity.path_exists("../third_party/*/README.machopo.md", doc))
                 # Not a fork Cargo fetches: it has to be there.
                 self.assertFalse(sanity.path_exists("../third_party/speedometer/README.md", doc))
                 self.assertFalse(sanity.path_exists("../third_party/wpt/missing.html", doc))
@@ -173,6 +175,12 @@ class ForkPaths(unittest.TestCase):
                 (third_party / "taffy" / "README.machopo.md").write_text("", encoding="utf-8")
                 self.assertTrue(sanity.path_exists("../third_party/taffy/README.machopo.md", doc))
                 self.assertFalse(sanity.path_exists("../third_party/taffy/missing.md", doc))
+                # Every fork checked out: a pattern has to match.
+                for fork in sanity.FORK_CHECKOUTS:
+                    (third_party / fork).mkdir(exist_ok=True)
+                self.assertFalse(sanity.forks_missing())
+                self.assertTrue(sanity.path_exists("../third_party/*/README.machopo.md", doc))
+                self.assertFalse(sanity.path_exists("../third_party/*/missing.md", doc))
 
 
 if __name__ == "__main__":

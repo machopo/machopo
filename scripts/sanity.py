@@ -894,6 +894,13 @@ def check_cargo_test(args: str) -> list[str]:
     return problems
 
 
+def forks_missing() -> bool:
+    """Whether a fork Cargo fetches has no checkout in `../third_party`:
+    what the docs cite of one (a path, a `README.machopo.md`'s section)
+    can't be checked then."""
+    return any(not (THIRD_PARTY / fork).exists() for fork in FORK_CHECKOUTS)
+
+
 def path_exists(token: str, doc: Path) -> bool:
     token = re.sub(r":\d+(?:-\d+)?$", "", token).rstrip("/")
     bases = [ROOT, doc.parent]
@@ -909,6 +916,10 @@ def path_exists(token: str, doc: Path) -> bool:
             checkout = (THIRD_PARTY / fork).resolve()
             if not checkout.exists() and (candidate.resolve() == checkout or checkout in candidate.resolve().parents):
                 return True
+        # A pattern over ../third_party's projects (`*/README.machopo.md`)
+        # matches the fork checkouts that aren't there too.
+        if "*" in token and forks_missing() and THIRD_PARTY.resolve() in candidate.resolve().parents:
+            return True
         if "*" in token:
             if list(base.glob(token)):
                 return True
@@ -1007,6 +1018,9 @@ def cmd_docs(args: argparse.Namespace) -> int:
                 # `README.md` and `details.md` cite each other).
                 found = [base / name for base in (ROOT, doc.parent) if (base / name).exists()]
                 targets = found or by_name.get(Path(name).name, [])
+                # A fork's, whose checkout may be the one that isn't there.
+                if not found and Path(name).name == "README.machopo.md" and forks_missing():
+                    continue
                 if not targets:
                     problems.append(f"{where}: `{name}` isn't a doc")
                 elif not any(title.strip() in titles(t) for t in targets):
