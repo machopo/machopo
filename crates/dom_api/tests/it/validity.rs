@@ -10,7 +10,8 @@ use dom::{
 use dom_api::{ApiError, MemberKind};
 use elise::Gc;
 
-use crate::{Arg, Ret, TestDom, This, call_on, get};
+use crate::geometry::{append, block_box, fake, id, page};
+use crate::{Action, Arg, Ret, TestDom, This, call_on, get};
 
 fn validity_object(dom: &mut TestDom, node: &Rc<NodeRoot>, interface: &str) -> Rc<ObjectRoot> {
     match get(dom, node, interface, "validity") {
@@ -481,4 +482,361 @@ fn selector_queries_flush_pending_patterns_only_for_validity_selectors() {
         _ => panic!("expected NodeList"),
     });
     assert_eq!(dom.1.pattern_log.borrow().len(), 4);
+
+    // `:user-invalid` / `:user-valid` queries also flush queued patterns.
+    dom.mutate(|cx| {
+        let node = input.get(cx.gc);
+        cx.set_user_validity(node, true);
+        cx.set_input_value(node, "bad").unwrap();
+    });
+    let (user_invalid, _) = call_on(
+        &mut dom,
+        This::Node(input),
+        "Element",
+        "matches",
+        MemberKind::Method,
+        &[Arg::Str(":user-invalid")],
+    );
+    assert!(matches!(user_invalid, Ok(Ret::Bool(true))));
+    assert_eq!(dom.1.pattern_log.borrow().len(), 5);
+}
+
+fn listen_event(dom: &mut TestDom, node: &Rc<NodeRoot>, event_name: &'static str, callback: u64) {
+    let (result, _) = call_on(
+        dom,
+        This::Node(node.clone()),
+        "EventTarget",
+        "addEventListener",
+        MemberKind::Method,
+        &[
+            Arg::Str(event_name),
+            Arg::Callback(callback),
+            Arg::Undefined,
+        ],
+    );
+    assert!(result.is_ok());
+}
+
+fn attach_focused_window(
+    dom: &mut TestDom,
+    document: &Rc<NodeRoot>,
+) -> elise::Persistent<dom::Window> {
+    dom.mutate(|cx| {
+        let doc = document.get(cx.gc);
+        let window = cx.create_window(doc);
+        if cx.document_page(doc).is_none() {
+            let p = cx.create_page(None, false, false);
+            cx.set_frame_document(cx.create_frame(Some(p)), doc);
+        }
+        cx.set_page_focused(window, true);
+        cx.set_focused_frame(doc, doc);
+        elise::Persistent::new(cx.gc, window)
+    })
+}
+
+fn give_box(dom: &TestDom, node: &Rc<NodeRoot>) {
+    let node_id = id(dom, node);
+    fake(dom, |f| {
+        f.boxes.insert(node_id, block_box(node_id));
+    });
+}
+
+#[test]
+fn report_validity_focuses_scrolls_and_logs_unfocusable() {
+    let (mut dom, nodes, layout_log) = page(false, &["form"]);
+    let [document, _, _, form] = nodes.as_slice() else {
+        unreachable!()
+    };
+    let _window = attach_focused_window(&mut dom, document);
+    let canceled = append(&mut dom, form, "input");
+    let hidden_req = append(&mut dom, form, "input");
+    let vis_hidden = append(&mut dom, form, "input");
+    let first_ok = append(&mut dom, form, "input");
+    let second_ok = append(&mut dom, form, "input");
+    let pat = append(&mut dom, form, "input");
+    let fieldset = append(&mut dom, form, "fieldset");
+    dom.mutate(|cx| {
+        for input in [&canceled, &hidden_req, &vis_hidden, &first_ok, &second_ok] {
+            cx.set_attribute(input.get(cx.gc), "required", "");
+        }
+        cx.set_attribute(hidden_req.get(cx.gc), "name", "secret");
+        cx.set_attribute(vis_hidden.get(cx.gc), "name", "ghost");
+        cx.set_attribute(pat.get(cx.gc), "pattern", "ok");
+        cx.set_input_value(pat.get(cx.gc), "bad").unwrap();
+        cx.set_custom_validity(fieldset.get(cx.gc), "ignored");
+    });
+    give_box(&dom, &canceled);
+    give_box(&dom, &vis_hidden);
+    let vis_id = id(&dom, &vis_hidden);
+    fake(&dom, |f| f.hidden.push(vis_id));
+    give_box(&dom, &first_ok);
+    give_box(&dom, &second_ok);
+    give_box(&dom, &pat);
+    *dom.1.pattern_matcher.borrow_mut() = Some(Rc::new(|pending: &PendingPattern| {
+        if pending.subjects == ["ok"] {
+            PatternOutcome::Matched
+        } else {
+            PatternOutcome::Mismatched
+        }
+    }));
+
+    dom.1.actions.borrow_mut().insert(1, Action::Cancel);
+    listen_invalid(&mut dom, &canceled, 1);
+    listen_invalid(&mut dom, &hidden_req, 2);
+    listen_invalid(&mut dom, &vis_hidden, 3);
+    listen_invalid(&mut dom, &first_ok, 4);
+    listen_invalid(&mut dom, &second_ok, 5);
+    listen_invalid(&mut dom, &pat, 6);
+
+    let (ok, _) = call_on(
+        &mut dom,
+        This::Node(form.clone()),
+        "HTMLFormElement",
+        "reportValidity",
+        MemberKind::Method,
+        &[],
+    );
+    assert!(matches!(ok, Ok(Ret::Bool(false))));
+    assert_eq!(dom.1.pattern_log.borrow().len(), 1);
+    let fired: Vec<u64> = dom.1.log.borrow().iter().map(|c| c.callback).collect();
+    assert_eq!(fired, vec![1, 2, 3, 4, 5, 6]);
+    dom.read(|cx| {
+        let focused = cx.focused_element(document.get(cx.gc)).expect("focused");
+        assert!(Gc::ptr_eq(focused, first_ok.get(cx.gc)));
+        // `reportValidity()` alone does not set HTML user validity.
+        assert!(!cx.user_validity(first_ok.get(cx.gc)));
+    });
+    let first_scroll = format!("into view {} CenterIfNeeded", id(&dom, &first_ok).get());
+    assert!(
+        layout_log
+            .borrow()
+            .iter()
+            .any(|entry| entry.starts_with(&first_scroll))
+    );
+    let notes = dom.0.borrow().take_console_notes();
+    let texts: Vec<&str> = notes.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "An invalid form control with name='secret' is not focusable.",
+            "An invalid form control with name='ghost' is not focusable.",
+        ]
+    );
+    assert!(notes.iter().all(|n| n.level == ConsoleLevel::Error));
+    assert!(notes.iter().all(|n| n.source == ConsoleSource::Other));
+
+    // Calling `reportValidity()` on an already-focused invalid control still scrolls it into view.
+    layout_log.borrow_mut().clear();
+    let (single_ok, _) = call_on(
+        &mut dom,
+        This::Node(first_ok.clone()),
+        "HTMLInputElement",
+        "reportValidity",
+        MemberKind::Method,
+        &[],
+    );
+    assert!(matches!(single_ok, Ok(Ret::Bool(false))));
+    assert!(
+        layout_log
+            .borrow()
+            .iter()
+            .any(|entry| entry.starts_with(&first_scroll))
+    );
+
+    // Canceling `invalid` or detaching the control suppresses reporting and console notes.
+    dom.1.actions.borrow_mut().insert(2, Action::Cancel);
+    let _ = call_on(
+        &mut dom,
+        This::Node(hidden_req.clone()),
+        "HTMLInputElement",
+        "reportValidity",
+        MemberKind::Method,
+        &[],
+    );
+    assert!(dom.0.borrow().take_console_notes().is_empty());
+    dom.1.actions.borrow_mut().remove(&2);
+    dom.mutate(|cx| cx.remove(hidden_req.get(cx.gc)));
+    let _ = call_on(
+        &mut dom,
+        This::Node(hidden_req),
+        "HTMLInputElement",
+        "reportValidity",
+        MemberKind::Method,
+        &[],
+    );
+    assert!(dom.0.borrow().take_console_notes().is_empty());
+
+    // Non-candidate fieldset and valid input return `true`.
+    let (fs_ok, _) = call_on(
+        &mut dom,
+        This::Node(fieldset),
+        "HTMLFieldSetElement",
+        "reportValidity",
+        MemberKind::Method,
+        &[],
+    );
+    assert!(matches!(fs_ok, Ok(Ret::Bool(true))));
+    dom.mutate(|cx| cx.set_input_value(first_ok.get(cx.gc), "ok").unwrap());
+    let (valid_ok, _) = call_on(
+        &mut dom,
+        This::Node(first_ok),
+        "HTMLInputElement",
+        "reportValidity",
+        MemberKind::Method,
+        &[],
+    );
+    assert!(matches!(valid_ok, Ok(Ret::Bool(true))));
+}
+
+#[test]
+fn submit_form_validates_unless_bypassed_and_marks_user_valid() {
+    let (mut dom, nodes, _) = page(false, &["form"]);
+    let [document, _, _, form] = nodes.as_slice() else {
+        unreachable!()
+    };
+    let _window = attach_focused_window(&mut dom, document);
+    let req = append(&mut dom, form, "input");
+    let bypass = append(&mut dom, form, "button");
+    let checkbox = append(&mut dom, form, "input");
+    let radio_a = append(&mut dom, form, "input");
+    let radio_b = append(&mut dom, form, "input");
+    dom.mutate(|cx| {
+        cx.set_attribute(req.get(cx.gc), "required", "");
+        cx.set_attribute(bypass.get(cx.gc), "type", "submit");
+        cx.set_attribute(bypass.get(cx.gc), "formnovalidate", "");
+        cx.set_attribute(checkbox.get(cx.gc), "type", "checkbox");
+        cx.set_attribute(radio_a.get(cx.gc), "type", "radio");
+        cx.set_attribute(radio_a.get(cx.gc), "name", "grp");
+        cx.set_attribute(radio_b.get(cx.gc), "type", "radio");
+        cx.set_attribute(radio_b.get(cx.gc), "name", "grp");
+    });
+    give_box(&dom, &req);
+    listen_invalid(&mut dom, &req, 10);
+    listen_event(&mut dom, form, "submit", 20);
+    dom.1.actions.borrow_mut().insert(20, Action::Cancel);
+
+    // Invalid `requestSubmit()` blocks `submit`, focuses `req`, and marks controls user-valid.
+    let _ = call_on(
+        &mut dom,
+        This::Node(form.clone()),
+        "HTMLFormElement",
+        "requestSubmit",
+        MemberKind::Method,
+        &[],
+    );
+    let fired: Vec<u64> = dom.1.log.borrow().iter().map(|c| c.callback).collect();
+    assert_eq!(fired, vec![10]);
+    dom.read(|cx| {
+        assert!(cx.user_validity(req.get(cx.gc)));
+        assert!(cx.user_validity(checkbox.get(cx.gc)));
+        assert!(!cx.form_firing_submission_events(form.get(cx.gc)));
+        let focused = cx.focused_element(document.get(cx.gc)).expect("focused");
+        assert!(Gc::ptr_eq(focused, req.get(cx.gc)));
+    });
+
+    // `reset()` clears user validity.
+    let _ = call_on(
+        &mut dom,
+        This::Node(form.clone()),
+        "HTMLFormElement",
+        "reset",
+        MemberKind::Method,
+        &[],
+    );
+    dom.read(|cx| assert!(!cx.user_validity(req.get(cx.gc))));
+
+    // Bypass 1: `formnovalidate` on submitter.
+    dom.1.log.borrow_mut().clear();
+    let _ = call_on(
+        &mut dom,
+        This::Node(form.clone()),
+        "HTMLFormElement",
+        "requestSubmit",
+        MemberKind::Method,
+        &[Arg::Node(bypass.clone())],
+    );
+    let fired: Vec<u64> = dom.1.log.borrow().iter().map(|c| c.callback).collect();
+    assert_eq!(fired, vec![20]);
+    dom.read(|cx| assert!(!cx.user_validity(req.get(cx.gc))));
+
+    // Bypass 2: `novalidate` on `<form>`.
+    dom.1.log.borrow_mut().clear();
+    dom.mutate(|cx| cx.set_attribute(form.get(cx.gc), "novalidate", ""));
+    let _ = call_on(
+        &mut dom,
+        This::Node(form.clone()),
+        "HTMLFormElement",
+        "requestSubmit",
+        MemberKind::Method,
+        &[],
+    );
+    let fired: Vec<u64> = dom.1.log.borrow().iter().map(|c| c.callback).collect();
+    assert_eq!(fired, vec![20]);
+    dom.read(|cx| assert!(!cx.user_validity(req.get(cx.gc))));
+    // `form.reportValidity()` still validates even when `novalidate` is present.
+    dom.1.log.borrow_mut().clear();
+    let (report_ok, _) = call_on(
+        &mut dom,
+        This::Node(form.clone()),
+        "HTMLFormElement",
+        "reportValidity",
+        MemberKind::Method,
+        &[],
+    );
+    assert!(matches!(report_ok, Ok(Ret::Bool(false))));
+    dom.mutate(|cx| cx.remove_attribute(form.get(cx.gc), "novalidate"));
+
+    // Bypass 3: `form.submit()`.
+    dom.1.log.borrow_mut().clear();
+    let _ = call_on(
+        &mut dom,
+        This::Node(form.clone()),
+        "HTMLFormElement",
+        "submit",
+        MemberKind::Method,
+        &[],
+    );
+    assert!(dom.1.log.borrow().is_empty());
+    dom.read(|cx| assert!(!cx.user_validity(req.get(cx.gc))));
+
+    // Activating a checkbox marks it user-valid; clicking a radio marks only that radio, not its sibling.
+    let _ = call_on(
+        &mut dom,
+        This::Node(checkbox.clone()),
+        "HTMLElement",
+        "click",
+        MemberKind::Method,
+        &[],
+    );
+    let _ = call_on(
+        &mut dom,
+        This::Node(radio_a.clone()),
+        "HTMLElement",
+        "click",
+        MemberKind::Method,
+        &[],
+    );
+    dom.read(|cx| {
+        assert!(cx.user_validity(checkbox.get(cx.gc)));
+        assert!(cx.user_validity(radio_a.get(cx.gc)));
+        assert!(!cx.user_validity(radio_b.get(cx.gc)));
+    });
+
+    // Valid `requestSubmit()` marks listed controls user-valid and dispatches `submit`.
+    dom.1.log.borrow_mut().clear();
+    dom.mutate(|cx| cx.set_input_value(req.get(cx.gc), "ready").unwrap());
+    let _ = call_on(
+        &mut dom,
+        This::Node(form.clone()),
+        "HTMLFormElement",
+        "requestSubmit",
+        MemberKind::Method,
+        &[],
+    );
+    let fired: Vec<u64> = dom.1.log.borrow().iter().map(|c| c.callback).collect();
+    assert_eq!(fired, vec![20]);
+    dom.read(|cx| {
+        assert!(cx.user_validity(req.get(cx.gc)));
+        assert!(cx.user_validity(radio_b.get(cx.gc)));
+    });
 }

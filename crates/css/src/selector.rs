@@ -172,6 +172,8 @@ pub enum PseudoClass {
     Optional,
     Valid,
     Invalid,
+    UserValid,
+    UserInvalid,
     InRange,
     OutOfRange,
     Defined,
@@ -198,7 +200,7 @@ pub enum PseudoClass {
 }
 
 impl PseudoClass {
-    const ALL: [(Self, &'static str); 26] = [
+    const ALL: [(Self, &'static str); 28] = [
         (Self::Link, "link"),
         (Self::AnyLink, "any-link"),
         (Self::Visited, "visited"),
@@ -219,6 +221,8 @@ impl PseudoClass {
         (Self::Optional, "optional"),
         (Self::Valid, "valid"),
         (Self::Invalid, "invalid"),
+        (Self::UserValid, "user-valid"),
+        (Self::UserInvalid, "user-invalid"),
         (Self::InRange, "in-range"),
         (Self::OutOfRange, "out-of-range"),
         (Self::Defined, "defined"),

@@ -97,14 +97,14 @@ impl ForcedPseudoClasses {
         "read-only",
         "read-write",
         "open",
-        // Taken, nothing to match: no rule has them (selectors with them
-        // don't parse).
         "valid",
         "invalid",
         "user-valid",
         "user-invalid",
         "in-range",
         "out-of-range",
+        // Taken, nothing to match: no rule has it (selectors with it don't
+        // parse).
         "autofill",
     ];
 
@@ -152,6 +152,8 @@ impl ForcedPseudoClasses {
             PseudoClass::Optional => ("optional", Some("required")),
             PseudoClass::Valid => ("valid", Some("invalid")),
             PseudoClass::Invalid => ("invalid", Some("valid")),
+            PseudoClass::UserValid => ("user-valid", Some("user-invalid")),
+            PseudoClass::UserInvalid => ("user-invalid", Some("user-valid")),
             PseudoClass::InRange => ("in-range", Some("out-of-range")),
             PseudoClass::OutOfRange => ("out-of-range", Some("in-range")),
             PseudoClass::ReadOnly => ("read-only", Some("read-write")),
@@ -164,7 +166,7 @@ impl ForcedPseudoClasses {
     /// The states (`AttributeChanges` bits) of its pseudo-classes, whose
     /// rules match otherwise once they are forced or not.
     fn states(self) -> u32 {
-        const STATES: [(&str, u32); 20] = [
+        const STATES: [(&str, u32); 22] = [
             ("active", AttributeChanges::ACTIVE),
             ("hover", AttributeChanges::HOVER),
             ("focus", AttributeChanges::FOCUS),
@@ -180,6 +182,8 @@ impl ForcedPseudoClasses {
             ("optional", AttributeChanges::REQUIRED),
             ("valid", AttributeChanges::VALIDITY),
             ("invalid", AttributeChanges::VALIDITY),
+            ("user-valid", AttributeChanges::USER_VALIDITY),
+            ("user-invalid", AttributeChanges::USER_VALIDITY),
             ("in-range", AttributeChanges::RANGE),
             ("out-of-range", AttributeChanges::RANGE),
             ("read-only", AttributeChanges::DISABLED),

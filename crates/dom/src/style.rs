@@ -308,6 +308,9 @@ impl AttributeChanges {
     /// `:in-range`, `:out-of-range`: a candidate numeric `<input>`'s range
     /// limitations, candidacy, or bounds check may have changed.
     pub const RANGE: u32 = 1 << 17;
+    /// `:user-valid`, `:user-invalid`: a candidate control's user validity
+    /// flag flipped, or its validity (or candidacy) changed while interacted.
+    pub const USER_VALIDITY: u32 = 1 << 18;
     /// The states a form control's native look shows (`ControlState`'s:
     /// hovered, pressed and focused as itself, checked, indeterminate,
     /// disabled as its control).

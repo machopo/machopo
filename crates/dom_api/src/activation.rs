@@ -204,6 +204,7 @@ fn activation_behavior<H: ScriptHost>(
             {
                 return;
             }
+            host.mutate(|cx| cx.set_user_validity(element.get(cx.gc), true));
             let target = TargetRoot::Node(element.clone());
             fire_input_event(host, &target, event::INPUT, true);
             fire_input_event(host, &target, event::CHANGE, false);

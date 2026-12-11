@@ -69,9 +69,9 @@ pub struct SelectorQuery {
     /// `(with_classes, without_classes)` across all non-pseudo-element selectors
     /// in `list` (used by the general walk when `compounds` is `None`).
     list_bloom: (u32, u32),
-    /// Whether any selector in `list` references `:valid` or `:invalid`
-    /// (including nested selector lists), so selector APIs flush pending
-    /// `<input pattern>` checks before matching.
+    /// Whether any selector in `list` references `:valid`, `:invalid`,
+    /// `:user-valid`, or `:user-invalid` (including nested selector lists), so
+    /// selector APIs flush pending `<input pattern>` checks before matching.
     uses_validity: bool,
     /// How many evaluations of this query fell back to `selectors::matching`
     /// on bytecode overflow (expected 0; for tests).
@@ -172,6 +172,8 @@ impl SelectorQuery {
                             selectors::parser::Component::NonTSPseudoClass(
                                 css::selector::PseudoClass::Valid
                                     | css::selector::PseudoClass::Invalid
+                                    | css::selector::PseudoClass::UserValid
+                                    | css::selector::PseudoClass::UserInvalid
                             )
                         )
                     })

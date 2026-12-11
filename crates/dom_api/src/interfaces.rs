@@ -3712,6 +3712,8 @@ crate::declare! {
         method reset() = forms::reset;
         #[calls_script]
         method checkValidity() -> bool = validity::form_check_validity;
+        #[calls_script]
+        method reportValidity() -> bool = validity::form_report_validity;
     }
 
     interface HTMLInputElement : HTMLElement [element html input] {
@@ -3798,6 +3800,8 @@ crate::declare! {
         attribute validationMessage: DomString, get = validity::input_validation_message;
         #[calls_script]
         method checkValidity() -> bool = validity::check_validity;
+        #[calls_script]
+        method reportValidity() -> bool = validity::report_validity;
         method setCustomValidity(error: DomString) = validity::set_custom_validity;
     }
 
@@ -3827,6 +3831,8 @@ crate::declare! {
         attribute validationMessage: DomString, get = validity::validation_message;
         #[calls_script]
         method checkValidity() -> bool = validity::check_validity;
+        #[calls_script]
+        method reportValidity() -> bool = validity::report_validity;
         method setCustomValidity(error: DomString) = validity::set_custom_validity;
     }
 
@@ -3871,6 +3877,8 @@ crate::declare! {
         attribute validationMessage: DomString, get = validity::validation_message;
         #[calls_script]
         method checkValidity() -> bool = validity::check_validity;
+        #[calls_script]
+        method reportValidity() -> bool = validity::report_validity;
         method setCustomValidity(error: DomString) = validity::set_custom_validity;
     }
 
@@ -3955,6 +3963,8 @@ crate::declare! {
         attribute validationMessage: DomString, get = validity::validation_message;
         #[calls_script]
         method checkValidity() -> bool = validity::check_validity;
+        #[calls_script]
+        method reportValidity() -> bool = validity::report_validity;
         method setCustomValidity(error: DomString) = validity::set_custom_validity;
     }
 
@@ -3978,6 +3988,8 @@ crate::declare! {
         attribute validationMessage: DomString, get = validity::validation_message;
         #[calls_script]
         method checkValidity() -> bool = validity::check_validity;
+        #[calls_script]
+        method reportValidity() -> bool = validity::report_validity;
         method setCustomValidity(error: DomString) = validity::set_custom_validity;
     }
 
@@ -4003,6 +4015,8 @@ crate::declare! {
         attribute validationMessage: DomString, get = validity::validation_message;
         #[calls_script]
         method checkValidity() -> bool = validity::check_validity;
+        #[calls_script]
+        method reportValidity() -> bool = validity::report_validity;
         method setCustomValidity(error: DomString) = validity::set_custom_validity;
     }
 

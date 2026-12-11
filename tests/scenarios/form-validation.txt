@@ -1,0 +1,21 @@
+# about:demo's constraint validation form: clicking submit while the required
+# field is empty blocks submission, marks the control `:user-invalid` (changing
+# its border and background), and focuses it; typing a value matching `pattern`
+# switches it to `:user-valid` and allows submit to run.
+window size=800x600
+navigate about:demo
+wait-loaded
+scroll-to #form-validation-demo
+capture initial
+click #validate-submit
+wait-text #validate-note "Blocked & focused: Please fill out this field."
+expect-differs initial #validate-code
+screenshot invalid
+capture invalid
+type "ABC"
+click #validate-submit
+wait-text #validate-note "Valid submit: ABC"
+expect-differs invalid #validate-code
+screenshot valid
+click #validate-reset
+wait-text #validate-note "Not validated yet."

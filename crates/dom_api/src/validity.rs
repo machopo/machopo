@@ -103,16 +103,36 @@ pub(crate) fn check_validity<H: ScriptHost>(
     host: &mut H,
     this: NodeRoot,
 ) -> Result<bool, ApiError> {
-    if !host.read(|cx| cx.will_validate(this.get(cx.gc))) {
+    if !is_invalid_candidate(host, &this) {
         return Ok(true);
     }
-    ensure_pattern_evaluated(host, &this);
-    let invalid = host.read(|cx| !cx.validity_valid(this.get(cx.gc)));
-    if !invalid {
-        return Ok(true);
-    }
-    fire_invalid_event(host, &this);
+    let _ = fire_invalid_event(host, &this);
     Ok(false)
+}
+
+/// `element.reportValidity()`: runs the same check and `invalid` dispatch as
+/// `checkValidity()`, then focuses and scrolls `this` into view when the event
+/// was not canceled (or logs Chrome's non-focusable error to the console).
+pub(crate) fn report_validity<H: ScriptHost>(
+    host: &mut H,
+    this: NodeRoot,
+) -> Result<bool, ApiError> {
+    if !is_invalid_candidate(host, &this) {
+        return Ok(true);
+    }
+    let document = host.read(|cx| cx.root(cx.document_of(this.get(cx.gc))));
+    if fire_invalid_event(host, &this) {
+        report_unhandled_invalid_controls(host, &document, &[this]);
+    }
+    Ok(false)
+}
+
+fn is_invalid_candidate<H: ScriptHost>(host: &mut H, control: &NodeRoot) -> bool {
+    if !host.read(|cx| cx.will_validate(control.get(cx.gc))) {
+        return false;
+    }
+    ensure_pattern_evaluated(host, control);
+    host.read(|cx| !cx.validity_valid(control.get(cx.gc)))
 }
 
 /// `HTMLFormElement.prototype.checkValidity()`: HTML's "statically validate the
@@ -122,8 +142,38 @@ pub(crate) fn form_check_validity<H: ScriptHost>(
     host: &mut H,
     this: NodeRoot,
 ) -> Result<bool, ApiError> {
+    Ok(statically_validate_form(host, &this).is_none())
+}
+
+/// `HTMLFormElement.prototype.reportValidity()`: HTML's "interactively validate
+/// the constraints" (ignores `novalidate`).
+pub(crate) fn form_report_validity<H: ScriptHost>(
+    host: &mut H,
+    this: NodeRoot,
+) -> Result<bool, ApiError> {
+    Ok(interactively_validate_form(host, &this))
+}
+
+/// HTML's "interactively validate the constraints" for `form` (Blink's
+/// `HTMLFormElement::ValidateInteractively`): returns `true` when every
+/// candidate control owned by `form` satisfies its constraints; otherwise fires
+/// `invalid` on each and focuses/scrolls the first unhandled focusable control
+/// still connected to `form`'s original document, logging non-focusable ones.
+pub(crate) fn interactively_validate_form<H: ScriptHost>(host: &mut H, form: &NodeRoot) -> bool {
+    let document = host.read(|cx| cx.root(cx.document_of(form.get(cx.gc))));
+    let Some(unhandled) = statically_validate_form(host, form) else {
+        return true;
+    };
+    report_unhandled_invalid_controls(host, &document, &unhandled);
+    false
+}
+
+/// Returns `None` when `form` has no invalid candidate controls; otherwise
+/// dispatches `invalid` to each snapshot control in tree order and returns the
+/// controls whose event was not canceled.
+fn statically_validate_form<H: ScriptHost>(host: &mut H, form: &NodeRoot) -> Option<Vec<NodeRoot>> {
     let pending_controls = host.read(|cx| {
-        cx.form_controls_needing_pattern(this.get(cx.gc))
+        cx.form_controls_needing_pattern(form.get(cx.gc))
             .into_iter()
             .map(|node| Persistent::new(cx.gc, node))
             .collect::<Vec<_>>()
@@ -132,21 +182,82 @@ pub(crate) fn form_check_validity<H: ScriptHost>(
         ensure_pattern_evaluated(host, control);
     }
     let invalid_controls = host.read(|cx| {
-        cx.form_invalid_controls(this.get(cx.gc))
+        cx.form_invalid_controls(form.get(cx.gc))
             .into_iter()
             .map(|node| Persistent::new(cx.gc, node))
             .collect::<Vec<_>>()
     });
     if invalid_controls.is_empty() {
-        return Ok(true);
+        return None;
     }
-    for control in &invalid_controls {
-        fire_invalid_event(host, control);
+    let mut unhandled = Vec::new();
+    for control in invalid_controls {
+        if fire_invalid_event(host, &control) {
+            unhandled.push(control);
+        }
     }
-    Ok(false)
+    Some(unhandled)
 }
 
-fn fire_invalid_event<H: ScriptHost>(host: &mut H, control: &NodeRoot) {
+enum ReportTarget {
+    Skip,
+    Focusable,
+    NotFocusable(String),
+}
+
+fn report_unhandled_invalid_controls<H: ScriptHost>(
+    host: &mut H,
+    document: &NodeRoot,
+    unhandled: &[NodeRoot],
+) {
+    for control in unhandled {
+        let target = host.mutate(|cx| {
+            let node = control.get(cx.gc);
+            let doc = document.get(cx.gc);
+            if !cx.is_connected(node) || !Gc::ptr_eq(cx.document_of(node), doc) {
+                return ReportTarget::Skip;
+            }
+            if crate::focus::is_focusable_area(cx, node) {
+                return ReportTarget::Focusable;
+            }
+            let name = cx
+                .attribute_value_by_id(node, names::local::NAME)
+                .map(|value| value.borrow().to_str().into_owned())
+                .unwrap_or_default();
+            ReportTarget::NotFocusable(name)
+        });
+        match target {
+            ReportTarget::Skip => {}
+            ReportTarget::Focusable => {
+                crate::focus::focus_and_scroll_into_view(host, document, control);
+                break;
+            }
+            ReportTarget::NotFocusable(name) => {
+                host.mutate(|cx| {
+                    let doc = document.get(cx.gc);
+                    let url = cx
+                        .document_url(doc)
+                        .map(|url| url.to_string())
+                        .unwrap_or_default();
+                    cx.add_console_note_at_script(dom::ConsoleNote {
+                        document: Some(cx.node_id(doc)),
+                        source: dom::ConsoleSource::Other,
+                        level: dom::ConsoleLevel::Error,
+                        text: format!(
+                            "An invalid form control with name='{name}' is not focusable."
+                        ),
+                        url,
+                        line: None,
+                    });
+                });
+            }
+        }
+    }
+}
+
+/// Fires a trusted, cancelable, non-bubbling `invalid` event at `control` and
+/// returns `true` when listeners did not cancel it.
+fn fire_invalid_event<H: ScriptHost>(host: &mut H, control: &NodeRoot) -> bool {
     let target = TargetRoot::Node(control.clone());
     let event = host.mutate(|cx| {
         let node = control.get(cx.gc);
@@ -163,7 +274,7 @@ fn fire_invalid_event<H: ScriptHost>(host: &mut H, control: &NodeRoot) {
         );
         Persistent::new(cx.gc, event)
     });
-    dispatch(host, &target, &event);
+    dispatch(host, &target, &event)
 }
 
 pub(crate) fn value_missing<'gc>(

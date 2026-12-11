@@ -1299,6 +1299,8 @@ impl<'gc> Cx<'_, 'gc> {
             .filter_map(|index| elements.get(self.gc, index))
             .collect();
         for element in elements {
+            self.forget_edit(element);
+            self.set_user_validity(element, false);
             self.input_reset(element);
             self.textarea_reset(element);
             self.select_reset(element);

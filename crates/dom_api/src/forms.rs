@@ -561,10 +561,35 @@ pub(crate) fn submit_form<H: ScriptHost>(
     }
 
     if !submitted_from_submit_method {
+        let should_validate = host.mutate(|cx| {
+            let form_node = form.get(cx.gc);
+            cx.set_form_firing_submission_events(form_node, true);
+            cx.attribute_value_by_id(form_node, names::local::NOVALIDATE)
+                .is_none()
+                && !submitter.is_some_and(|sub| {
+                    cx.attribute_value_by_id(sub.get(cx.gc), names::local::FORMNOVALIDATE)
+                        .is_some()
+                })
+        });
+        if should_validate {
+            host.mutate(|cx| cx.mark_form_controls_user_valid(form.get(cx.gc)));
+            let valid = crate::validity::interactively_validate_form(host, form);
+            let can_continue = host.mutate(|cx| {
+                let form_node = form.get(cx.gc);
+                if valid && form_can_submit(cx, form_node) {
+                    true
+                } else {
+                    cx.set_form_firing_submission_events(form_node, false);
+                    false
+                }
+            });
+            if !can_continue {
+                return;
+            }
+        }
         let target = TargetRoot::Node(form.clone());
         let event = host.mutate(|cx| {
             let form_node = form.get(cx.gc);
-            cx.set_form_firing_submission_events(form_node, true);
             let window = cx.target_window(dom::TargetRef::Node(form_node));
             let event = cx.create_event(
                 names::event::SUBMIT,

@@ -700,13 +700,39 @@ pub(crate) fn focus<H: ScriptHost>(
     {
         return Ok(());
     }
+    scroll_focused_into_view(host, &document, &this);
+    Ok(())
+}
+
+/// Focuses `element` (unless it is already the active element in the focused
+/// frame) and scrolls it or its caret into view with `CenterIfNeeded` for
+/// interactive constraint validation (Blink's `ShowValidationMessage`).
+pub(crate) fn focus_and_scroll_into_view<H: ScriptHost>(
+    host: &mut H,
+    document: &NodeRoot,
+    element: &NodeRoot,
+) {
+    let already_focused = host.read(|cx| {
+        let doc = document.get(cx.gc);
+        cx.is_focused_frame_document(doc)
+            && cx
+                .focused_element(doc)
+                .is_some_and(|focused| Gc::ptr_eq(focused, element.get(cx.gc)))
+    });
+    if !already_focused && !focusing_steps(host, document, Some(element), None) {
+        return;
+    }
+    scroll_focused_into_view(host, document, element);
+}
+
+fn scroll_focused_into_view<H: ScriptHost>(host: &mut H, document: &NodeRoot, element: &NodeRoot) {
     let params = gfx::ScrollIntoViewParams {
         block: gfx::ScrollAlignment::CenterIfNeeded,
         inline: gfx::ScrollAlignment::CenterIfNeeded,
         nearest_only: false,
     };
     host.mutate(|cx| {
-        let (element, document) = (this.get(cx.gc), document.get(cx.gc));
+        let (element, document) = (element.get(cx.gc), document.get(cx.gc));
         let reveals_caret =
             crate::editing::is_text_field(cx, element) || cx.is_editing_host(element);
         cx.with_layout(element, |layout| {
@@ -716,7 +742,6 @@ pub(crate) fn focus<H: ScriptHost>(
             }
         });
     });
-    Ok(())
 }
 
 /// `blur()`: HTML's unfocusing steps: if it is its document's focused

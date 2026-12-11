@@ -814,3 +814,74 @@ fn validity_and_range_pseudo_classes_in_parallel_recalc() {
     assert_eq!(width(&mut page, "pi"), px(11.0));
     assert_eq!(page.style("pn").box_data.height, px(33.0));
 }
+
+#[test]
+fn user_valid_and_user_invalid_invalidation_and_parallel_recalc() {
+    let mut markup = String::from(
+        "<!doctype html><style>\
+         input, form, fieldset { appearance: none }\
+         :user-valid { width: 12px }\
+         :user-invalid { width: 24px }\
+         </style><div id=wrap><form id=f><fieldset id=fs>",
+    );
+    for i in 0..80 {
+        markup.push_str(&format!("<span id=s{i}>x</span>"));
+    }
+    markup.push_str(
+        "<input id=req required><input id=pat pattern='[0-9]+' value='abc'></fieldset></form></div>",
+    );
+    let mut page = Page::parsed(&markup);
+    page.recalc();
+    assert_eq!(width(&mut page, "f"), Size::Auto);
+    assert_eq!(width(&mut page, "fs"), Size::Auto);
+    assert_eq!(width(&mut page, "req"), Size::Auto);
+    assert_eq!(width(&mut page, "pat"), Size::Auto);
+
+    // Flipping user validity invalidates `:user-invalid` / `:user-valid` without matching `<form>` or `<fieldset>`.
+    page.with("f", |cx, f| cx.mark_form_controls_user_valid(f));
+    page.recalc();
+    assert_eq!(width(&mut page, "f"), Size::Auto);
+    assert_eq!(width(&mut page, "fs"), Size::Auto);
+    assert_eq!(width(&mut page, "req"), px(24.0));
+    assert_eq!(width(&mut page, "pat"), px(12.0));
+
+    // Value and pattern updates invalidate `USER_VALIDITY` directly when no `:valid` / `:invalid` rule exists.
+    page.with("req", |cx, el| cx.set_input_value(el, "ok").unwrap());
+    page.with("pat", |cx, el| cx.set_pattern_result(el, true));
+    page.recalc();
+    assert_eq!(width(&mut page, "req"), px(12.0));
+    assert_eq!(width(&mut page, "pat"), px(24.0));
+
+    // Reset clears user validity and drops matching styles.
+    page.with("f", |cx, f| cx.reset_form_controls(f));
+    page.recalc();
+    assert_eq!(width(&mut page, "req"), Size::Auto);
+    assert_eq!(width(&mut page, "pat"), Size::Auto);
+
+    // Parallel initial recalc snapshots `PSEUDO_USER_VALID` and `PSEUDO_USER_INVALID`.
+    drop(page);
+    let mut parallel = Page::parsed(&markup);
+    parallel.with("f", |cx, f| cx.mark_form_controls_user_valid(f));
+    parallel
+        .engine
+        .set_pool(Some(std::sync::Arc::new(style::StylePool::new(4))));
+    parallel.engine.set_parallel_threshold_for_testing(10);
+    parallel.recalc();
+    assert!(parallel.engine.parallel_walks_for_testing() >= 1);
+    assert_eq!(width(&mut parallel, "req"), px(24.0));
+    assert_eq!(width(&mut parallel, "pat"), px(12.0));
+
+    // Repeated user edits in a `<textarea>` continue invalidating `:invalid` once `last_change_was_user_edit` is already true.
+    drop(parallel);
+    let mut ta_page = Page::new(
+        "<!doctype html><style>textarea { appearance: none } textarea:invalid { width: 25px }</style>\
+         <textarea id=ta minlength=5 required></textarea>",
+    );
+    assert_eq!(width(&mut ta_page, "ta"), px(25.0));
+    ta_page.with("ta", |cx, el| cx.replace_by_user(el, 0, 0, "abc"));
+    ta_page.recalc();
+    assert_eq!(width(&mut ta_page, "ta"), px(25.0));
+    ta_page.with("ta", |cx, el| cx.replace_by_user(el, 3, 3, "de"));
+    ta_page.recalc();
+    assert_eq!(width(&mut ta_page, "ta"), Size::Auto);
+}

@@ -1241,3 +1241,78 @@ fn pending_pattern_queue_retains_disconnected_when_only_styled() {
         assert!(Gc::ptr_eq(all[0], second));
     });
 }
+
+#[test]
+fn user_validity_tracks_commit_form_submit_and_reset() {
+    let (mut dom, doc, body) = new_doc();
+    let (form, input, external, fieldset) = dom.mutate(|cx| {
+        let doc = doc.get(cx.gc);
+        let body = body.get(cx.gc);
+        let form = el(cx, doc, "form");
+        cx.set_attribute(form, "id", "uv-form");
+        let fieldset = el(cx, doc, "fieldset");
+        let input = input_of(cx, doc, "text");
+        cx.set_attribute(input, "required", "");
+        let external = input_of(cx, doc, "text");
+        cx.set_attribute(external, "form", "uv-form");
+        cx.append_child(fieldset, input).unwrap();
+        cx.append_child(form, fieldset).unwrap();
+        cx.append_child(body, form).unwrap();
+        cx.append_child(body, external).unwrap();
+
+        // Starts false; non-listed `<form>` and `<fieldset>` never match `:user-*`.
+        assert!(!cx.user_validity(input));
+        assert_eq!(cx.matches_user_valid(input), None);
+        cx.set_user_validity(form, true);
+        cx.set_user_validity(fieldset, true);
+        assert_eq!(cx.matches_user_valid(form), None);
+        assert_eq!(cx.matches_user_valid(fieldset), None);
+
+        // Committing without a user edit leaves user validity false.
+        assert!(!cx.commit_edit(input));
+        assert!(!cx.user_validity(input));
+
+        // Typing and deleting back to empty still marks user validity on commit without firing `change`.
+        cx.replace_by_user(input, 0, 0, "a");
+        assert!(!cx.user_validity(input));
+        cx.replace_by_user(input, 0, 1, "");
+        assert!(!cx.commit_edit(input));
+        assert!(cx.user_validity(input));
+        assert_eq!(cx.matches_user_valid(input), Some(false));
+
+        // Filling a valid value flips `:user-invalid` to `:user-valid`; disabling matches neither.
+        cx.set_input_value(input, "ok").unwrap();
+        assert_eq!(cx.matches_user_valid(input), Some(true));
+        cx.set_attribute(input, "disabled", "");
+        assert_eq!(cx.matches_user_valid(input), None);
+        cx.remove_attribute(input, "disabled");
+        assert_eq!(cx.matches_user_valid(input), Some(true));
+
+        // Reset clears user validity and drops any pending edit so a later commit stays false.
+        cx.replace_by_user(input, 0, 2, "draft");
+        cx.reset_form_controls(form);
+        assert!(!cx.user_validity(input));
+        assert_eq!(cx.matches_user_valid(input), None);
+        assert!(!cx.commit_edit(input));
+        assert!(!cx.user_validity(input));
+
+        // Setting user validity with a queued pattern schedules `Microtasks::PATTERNS`.
+        cx.set_attribute(external, "pattern", "[0-9]+");
+        cx.set_input_value(external, "abc").unwrap();
+        (
+            cx.root(form),
+            cx.root(input),
+            cx.root(external),
+            cx.root(fieldset),
+        )
+    });
+    let _ = dom.take_microtasks();
+    dom.mutate(|cx| {
+        cx.mark_form_controls_user_valid(form.get(cx.gc));
+        assert_eq!(cx.matches_user_valid(input.get(cx.gc)), Some(false));
+        assert_eq!(cx.matches_user_valid(external.get(cx.gc)), Some(true));
+        assert_eq!(cx.matches_user_valid(form.get(cx.gc)), None);
+        assert_eq!(cx.matches_user_valid(fieldset.get(cx.gc)), None);
+    });
+    assert!(dom.take_microtasks().patterns());
+}

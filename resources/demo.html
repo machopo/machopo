@@ -124,6 +124,9 @@
   .form-demo label { margin-right: 16px; }
   .form-demo fieldset { margin: 8px 0; padding: 4px 12px; border: 1px solid #c0c0c0; }
   .form-demo form button { padding: 4px 12px; border: 1px solid #1a73e8; background-color: #e8f0fe; }
+  .validation-demo input { padding: 4px 6px; border: 2px solid #9aa0a6; }
+  .validation-demo input:user-invalid { border-color: #ea4335; background-color: #fce8e6; }
+  .validation-demo input:user-valid { border-color: #34a853; background-color: #e6f4ea; }
   #dot { width: 12px; height: 12px; background-color: #1a73e8; }
   .wheel-pad { width: 320px; height: 60px; padding: 8px; box-sizing: border-box;
                background-color: #e8f0fe; border: 1px solid #1a73e8; }
@@ -1369,6 +1372,40 @@
         });
         document.getElementById("ws-close-btn").addEventListener("click", () => {
           if (active) active.close(1000, "demo");
+        });
+      })();
+    </script>
+    <div class="script form-demo validation-demo" id="form-validation-demo">
+      <p>Constraint validation: submit while empty to block submission, focus the required field,
+         and apply <code>:user-invalid</code>; enter three uppercase letters to match
+         <code>:user-valid</code> and submit.</p>
+      <form id="demo-validation-form" action="#validated">
+        <p><label for="validate-code">Code (3 uppercase letters):</label>
+           <input id="validate-code" name="code" required pattern="[A-Z]{3}">
+           <button type="submit" id="validate-submit">Validate &amp; submit</button>
+           <button type="reset" id="validate-reset">Reset</button></p>
+      </form>
+      <p id="validate-note">Not validated yet.</p>
+    </div>
+    <script>
+      (() => {
+        const form = document.getElementById("demo-validation-form");
+        const code = document.getElementById("validate-code");
+        const note = document.getElementById("validate-note");
+        code.addEventListener("invalid", () => {
+          note.textContent = `Blocked: ${code.validationMessage}`;
+        });
+        code.addEventListener("focus", () => {
+          if (code.matches(":user-invalid")) {
+            note.textContent = `Blocked & focused: ${code.validationMessage}`;
+          }
+        });
+        form.addEventListener("submit", (event) => {
+          event.preventDefault();
+          note.textContent = `Valid submit: ${code.value}`;
+        });
+        form.addEventListener("reset", () => {
+          note.textContent = "Not validated yet.";
         });
       })();
     </script>

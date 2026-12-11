@@ -39,6 +39,10 @@ const PATTERN_COMPILED_OK: u8 = 1 << 5;
 /// `FormAssociation::validity_flags`: the current `pattern` attribute failed to
 /// compile (already logged to the console; treated as matched until changed).
 const PATTERN_COMPILED_INVALID: u8 = 1 << 6;
+/// `FormAssociation::validity_flags`: HTML's user validity flag (set once the
+/// user commits a change to the control or attempts interactive submission of
+/// its owning form, and cleared on form reset).
+const USER_VALID: u8 = 1 << 7;
 /// `FormAssociation::validity_flags`: bits cleared when the `pattern` attribute
 /// itself changes or is removed.
 const PATTERN_COMPILED_MASK: u8 = PATTERN_COMPILED_OK | PATTERN_COMPILED_INVALID;
@@ -253,6 +257,9 @@ impl<'gc> Cx<'_, 'gc> {
             return;
         }
         self.state_changed(element, AttributeChanges::VALIDITY);
+        if self.user_validity(element) {
+            self.state_changed(element, AttributeChanges::USER_VALIDITY);
+        }
         if self.input_kind(element).is_some() {
             self.state_changed(element, AttributeChanges::RANGE);
         }
@@ -269,6 +276,9 @@ impl<'gc> Cx<'_, 'gc> {
             return;
         }
         self.state_changed(element, AttributeChanges::VALIDITY);
+        if self.user_validity(element) {
+            self.state_changed(element, AttributeChanges::USER_VALIDITY);
+        }
         if let Some(form) = self.form_owner(element) {
             self.state_changed(form, AttributeChanges::VALIDITY);
         }
@@ -365,7 +375,11 @@ impl<'gc> Cx<'_, 'gc> {
             return true;
         }
         match self.style_names(element) {
-            Some(names) => names.everything || names.states & AttributeChanges::VALIDITY != 0,
+            Some(names) => {
+                names.everything
+                    || names.states & (AttributeChanges::VALIDITY | AttributeChanges::USER_VALIDITY)
+                        != 0
+            }
             None => true,
         }
     }
@@ -618,6 +632,53 @@ impl<'gc> Cx<'_, 'gc> {
             .is_some_and(|a| a.validity_flags.get() & LAST_CHANGE_WAS_USER_EDIT != 0)
     }
 
+    /// Whether HTML's user validity flag is currently set on `element`.
+    pub fn user_validity(&self, element: NodeRef<'gc>) -> bool {
+        self.association(element)
+            .is_some_and(|a| a.validity_flags.get() & USER_VALID != 0)
+    }
+
+    /// Sets or clears HTML's user validity flag on a listed form element and
+    /// notifies `:user-valid` / `:user-invalid` style dependencies when it
+    /// flips.
+    pub fn set_user_validity(&self, element: NodeRef<'gc>, value: bool) {
+        if self.form_kind(element) & LISTED == 0 {
+            return;
+        }
+        if !value {
+            if let Some(association) = self.association(element) {
+                let flags = association.validity_flags.get();
+                if flags & USER_VALID != 0 {
+                    association.validity_flags.set(flags & !USER_VALID);
+                    if self.is_connected(element) {
+                        self.state_changed(element, AttributeChanges::USER_VALIDITY);
+                    }
+                }
+            }
+            return;
+        }
+        let association = self.association_or_new(element);
+        let flags = association.validity_flags.get();
+        if flags & USER_VALID == 0 {
+            association.validity_flags.set(flags | USER_VALID);
+            if self.is_connected(element) {
+                self.state_changed(element, AttributeChanges::USER_VALIDITY);
+            }
+            self.schedule_pending_patterns_flush();
+        }
+    }
+
+    /// Marks every listed element owned by `form` as user-interacted prior to
+    /// interactive form submission validation (Blink's `ForceUserValid`).
+    pub fn mark_form_controls_user_valid(&self, form: NodeRef<'gc>) {
+        let elements = self.form_listed_elements(form);
+        for index in 0..elements.len() {
+            if let Some(control) = elements.get(self.gc, index) {
+                self.set_user_validity(control, true);
+            }
+        }
+    }
+
     /// Whether `element` is barred from constraint validation by a `<datalist>`
     /// tree ancestor (HTML §4.10.8). Skips walking until a `<datalist>` exists.
     fn has_datalist_ancestor(&self, element: NodeRef<'gc>) -> bool {
@@ -687,6 +748,19 @@ impl<'gc> Cx<'_, 'gc> {
             at = self.following_within(node, fieldset);
         }
         true
+    }
+
+    /// Whether `element` matches `:user-valid` (`Some(true)`), `:user-invalid`
+    /// (`Some(false)`), or neither (`None`) per HTML §4.15.3. Unlike `:valid`
+    /// and `:invalid`, `<form>` and `<fieldset>` never match.
+    pub fn matches_user_valid(&self, element: NodeRef<'gc>) -> Option<bool> {
+        if self.form_kind(element) & LISTED != 0
+            && self.will_validate(element)
+            && self.user_validity(element)
+        {
+            return Some(self.validity_valid(element));
+        }
+        None
     }
 
     /// Whether `element` matches `:in-range` (`Some(true)`), `:out-of-range`

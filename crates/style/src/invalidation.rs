@@ -44,6 +44,7 @@ pub(crate) fn pseudo_class_state(class: &PseudoClass) -> u32 {
         // DevTools forcing them (the DOM's changes are of attributes).
         PseudoClass::Required | PseudoClass::Optional => AttributeChanges::REQUIRED,
         PseudoClass::Valid | PseudoClass::Invalid => AttributeChanges::VALIDITY,
+        PseudoClass::UserValid | PseudoClass::UserInvalid => AttributeChanges::USER_VALIDITY,
         PseudoClass::InRange | PseudoClass::OutOfRange => AttributeChanges::RANGE,
         _ => 0,
     }

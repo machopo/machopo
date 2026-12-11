@@ -253,6 +253,7 @@ fn fire_text_input<H: ScriptHost>(host: &mut H, element: &NodeRoot, data: &str) 
 /// A trusted `change` at `element`: bubbling, not cancelable, not
 /// composed.
 pub(crate) fn fire_change<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
+    host.mutate(|cx| cx.set_user_validity(element.get(cx.gc), true));
     fire_plain(host, element, event::CHANGE, false);
 }
 

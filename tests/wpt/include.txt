@@ -6987,3 +6987,19 @@ compression/idlharness.https.any.js
 # Excludes `stream/` (`WebSocketStream`), `?wpt_flags=h2` (RFC 8441), and
 # service worker variants via metadata.
 websockets/
+
+# HTML form constraint validation (`ValidityState`, `willValidate`,
+# `validationMessage`, `setCustomValidity`, `checkValidity`, `reportValidity`,
+# `pattern`, submission validation, and `:valid` / `:invalid` / `:in-range` /
+# `:out-of-range` / `:user-valid` / `:user-invalid`).
+html/semantics/forms/constraints/
+html/semantics/selectors/pseudo-classes/valid-invalid.html
+html/semantics/selectors/pseudo-classes/valid-invalid-fieldset-disconnected.html
+html/semantics/selectors/pseudo-classes/inrange-outofrange.html
+html/semantics/selectors/pseudo-classes/inrange-outofrange-type-change.html
+html/semantics/selectors/pseudo-classes/invalid-after-clone.html
+css/selectors/valid-invalid-pseudo.html
+css/selectors/valid-invalid-form-fieldset.html
+css/selectors/user-valid.html
+css/selectors/user-invalid.html
+css/selectors/user-invalid-form-submission-invalidation.html

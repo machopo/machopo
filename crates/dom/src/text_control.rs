@@ -555,6 +555,7 @@ impl<'gc> Cx<'_, 'gc> {
                 .value
                 .get()
                 .set(Some(DomString::from(new)));
+            self.mark_validity_dirty(element);
             self.state_changed(element, AttributeChanges::VALUE);
             self.shadow_tree_changed(element);
         } else {
@@ -582,6 +583,9 @@ impl<'gc> Cx<'_, 'gc> {
         let Some(before) = self.before_edit_cell(element).and_then(Cell::take) else {
             return false;
         };
+        // Any user edit session marks the control interacted once committed,
+        // even when deleting text restores the pre-edit value (no `change`).
+        self.set_user_validity(element, true);
         *before.to_str() != *self.text_control_value(element).to_str()
     }
 

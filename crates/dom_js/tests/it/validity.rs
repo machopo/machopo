@@ -32,19 +32,12 @@ fn validity_interface_and_members_on_form_elements() {
         out.join(',');
         "#,
     );
-    let mut expected = vec!["function", "TypeError", "function", "undefined"];
+    let mut expected = vec!["function", "TypeError", "function", "function"];
     for tag in [
         "input", "button", "select", "textarea", "fieldset", "output",
     ] {
         expected.extend([
-            tag,
-            "true",
-            "true",
-            "boolean",
-            "string",
-            "function",
-            "function",
-            "undefined",
+            tag, "true", "true", "boolean", "string", "function", "function", "function",
         ]);
     }
     assert_eq!(result, expected.join(","));
@@ -403,4 +396,95 @@ fn validity_and_range_selectors_flush_pattern_lazily() {
         r#"{"s1":true,"s2":true,"s3":true,"s4":true,"s5":true,"s6":2,"r1":true,"r2":true,"r3":true}"#
     );
     assert_eq!(compiles(&mut env), cfg!(debug_assertions).then_some(2));
+}
+
+#[test]
+fn report_validity_and_user_validity_end_to_end() {
+    let mut env = Env::window("https://example.test/validate");
+    let result = env.eval(
+        r#"
+        const root = document.createElement('html');
+        const body = document.createElement('body');
+        document.appendChild(root);
+        root.appendChild(body);
+
+        const form = document.createElement('form');
+        const fs = document.createElement('fieldset');
+        const input = document.createElement('input');
+        input.name = 'code';
+        input.required = true;
+        input.pattern = '[A-Z]{3}';
+        const submitBtn = document.createElement('button');
+        submitBtn.type = 'submit';
+        const bypassBtn = document.createElement('button');
+        bypassBtn.type = 'submit';
+        bypassBtn.formNoValidate = true;
+        fs.appendChild(input);
+        form.appendChild(fs);
+        form.appendChild(submitBtn);
+        form.appendChild(bypassBtn);
+        body.appendChild(form);
+
+        let submits = 0;
+        let invalids = 0;
+        let inSubmit = false;
+        let reentrantRan = false;
+        form.addEventListener('submit', (e) => {
+          e.preventDefault();
+          submits += 1;
+        });
+        input.addEventListener('invalid', () => {
+          invalids += 1;
+          if (inSubmit && !reentrantRan) {
+            reentrantRan = true;
+            form.requestSubmit();
+          }
+        });
+
+        const before = input.matches(':user-invalid');
+        const reportRes = form.reportValidity();
+        const afterReport = input.matches(':user-invalid');
+        inSubmit = true;
+        form.requestSubmit();
+        inSubmit = false;
+        const afterBlockedSubmit = [
+          submits,
+          invalids,
+          input.matches(':user-invalid'),
+          form.matches(':user-invalid'),
+          fs.matches(':user-invalid'),
+        ];
+        // Changing to a non-matching pattern value lazily flushes when queried via `:user-invalid`.
+        input.value = 'abc';
+        const patternUserInvalid = input.matches(':user-invalid');
+        input.value = 'ABC';
+        const patternUserValid = input.matches(':user-valid');
+        form.reset();
+        const afterReset = input.matches(':user-valid') || input.matches(':user-invalid');
+        form.requestSubmit(bypassBtn);
+        const afterBypass = [submits, input.matches(':user-invalid')];
+        input.value = 'XYZ';
+        submitBtn.click();
+        const afterValid = [submits, input.matches(':user-valid')];
+        JSON.stringify({
+          before,
+          reportRes,
+          afterReport,
+          afterBlockedSubmit,
+          patternUserInvalid,
+          patternUserValid,
+          afterReset,
+          afterBypass,
+          afterValid,
+        });
+        "#,
+    );
+    assert_eq!(
+        result,
+        r#"{"before":false,"reportRes":false,"afterReport":false,"afterBlockedSubmit":[0,2,true,false,false],"patternUserInvalid":true,"patternUserValid":true,"afterReset":false,"afterBypass":[1,false],"afterValid":[2,true]}"#
+    );
+    assert_eq!(
+        env.dom().read(|cx| cx.pattern_compiles_for_testing()),
+        cfg!(debug_assertions).then_some(1)
+    );
 }

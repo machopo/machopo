@@ -107,6 +107,8 @@ const PSEUDO_VALID: u32 = 1 << 22;
 const PSEUDO_INVALID: u32 = 1 << 23;
 const PSEUDO_IN_RANGE: u32 = 1 << 24;
 const PSEUDO_OUT_OF_RANGE: u32 = 1 << 25;
+const PSEUDO_USER_VALID: u32 = 1 << 26;
+const PSEUDO_USER_INVALID: u32 = 1 << 27;
 
 // Per-node output flags written by workers (`StyleOutput::Styled::out_flags`).
 pub(crate) const OUT_STYLE_CHANGED: u8 = 1 << 0;
@@ -775,6 +777,8 @@ impl MatchElement for FlatMatchElement<'_> {
             P::Optional => PSEUDO_OPTIONAL,
             P::Valid => PSEUDO_VALID,
             P::Invalid => PSEUDO_INVALID,
+            P::UserValid => PSEUDO_USER_VALID,
+            P::UserInvalid => PSEUDO_USER_INVALID,
             P::InRange => PSEUDO_IN_RANGE,
             P::OutOfRange => PSEUDO_OUT_OF_RANGE,
             P::Defined => PSEUDO_DEFINED,
@@ -1010,6 +1014,7 @@ struct FlattenInfo<'s> {
     uses_class_attr: bool,
     uses_id_attr: bool,
     uses_validity_state: bool,
+    uses_user_validity_state: bool,
     uses_range_state: bool,
     seen_dir: bool,
     seen_editing: bool,
@@ -1079,6 +1084,7 @@ pub(crate) fn flatten_for_parallel<'gc>(
         uses_class_attr: uses_attr(names::CLASS),
         uses_id_attr: uses_attr(names::ID),
         uses_validity_state: uses_state(dom::AttributeChanges::VALIDITY),
+        uses_user_validity_state: uses_state(dom::AttributeChanges::USER_VALIDITY),
         uses_range_state: uses_state(dom::AttributeChanges::RANGE),
         seen_dir: cx.has_seen_dir(),
         seen_editing: cx.has_seen_content_editable(),
@@ -1767,6 +1773,13 @@ fn push_node_record<'gc>(
             match cx.matches_valid(element) {
                 Some(true) => pseudo_bits |= PSEUDO_VALID,
                 Some(false) => pseudo_bits |= PSEUDO_INVALID,
+                None => {}
+            }
+        }
+        if info.uses_user_validity_state {
+            match cx.matches_user_valid(element) {
+                Some(true) => pseudo_bits |= PSEUDO_USER_VALID,
+                Some(false) => pseudo_bits |= PSEUDO_USER_INVALID,
                 None => {}
             }
         }

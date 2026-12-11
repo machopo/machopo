@@ -1,7 +1,7 @@
 # RFC 0198：表單的 constraint validation
 
 - 開始日期：2026-12-11
-- 狀態：🚧 已排程：2026-12-11
+- 狀態：✅ 已完成：2026-12-12（驗收結果見 `progress.md`，剩餘限制見 `docs/limitations.md`）
 - 細節：`details.md`
 
 ## 摘要
@@ -85,21 +85,23 @@ HTML 規定 `pattern` 是 JavaScript 的 regexp、帶 `v` 旗標、要符合整�
 
 ### 什麼時候重算
 
-照 Blink：值、相關的屬性（`required`、`pattern`、`min`、`max`、`step`、`minlength`、`maxlength`、`type`、`disabled`、`readonly`、`multiple`）、checkedness、選到的 option、custom validity 改變時，只把控制項的結果標成過期，並通知 style「這個控制項、它的 form owner、它的 fieldset 祖先的 `:valid` / `:invalid` 可能變了」；已經過期的不再通知。真的問到（script 讀、style 比對、送出）才算。
+照 Blink：值、相關的屬性（`required`、`pattern`、`min`、`max`、`step`、`minlength`、`maxlength`、`type`、`disabled`、`readonly`、`multiple`）、checkedness、選到的 option、custom validity 改變時，將控制項的彙總快取標成過期（`VALIDITY_DIRTY`），並通知 style「這個控制項、它的 form owner、已連線的 fieldset 祖先的 `:valid` / `:invalid`（以及 `<input>` 的 `:in-range` / `:out-of-range`，與已互動控制項的 `:user-valid` / `:user-invalid`）可能變了」（即使尚未配置 `FormAssociation` 或已經過期也照常通知，避免初始 `disabled`／`readonly` 解除等候選身分切換或 `:in-range`／`:out-of-range` 漏掉失效）。真的問到（script 讀、style 比對、送出）才重算彙總結果。
 
-表單和 fieldset 的 `:valid` / `:invalid`：問到時走過它的控制項，碰到第一個不通過的就停（Blink 的做法；WebKit 記一個不通過的集合，Firefox 記個數，比較見「理由和其他做法」）。
+表單和 fieldset 的 `:valid` / `:invalid`：問到時走過它的控制項，碰到第一個不通過的就停（Blink 的做法；WebKit 記一個不通過的集合，Firefox 記個數，比較見「理由和其他做法」）。`:user-valid` / `:user-invalid` 依 HTML 僅匹配候選 listed 控制項，`<form>` 與 `<fieldset>` 不匹配。
 
-`AttributeChanges`（`dom` 通知 style 的 16 個 bit）已經用滿：這份要再加一個「validity 可能變了」，得加寬成 32 bit，或和現有的某一個合用。排到那一階段時量過再定。
+`AttributeChanges::states`、`StyleNames::states`、`ElementData::state_dependencies` 與 `style` 對應 mask 已由 `u16` 加寬為 `u32`，配置獨立的 `VALIDITY = 1 << 16`、 `RANGE = 1 << 17` 與 `USER_VALIDITY = 1 << 18`。待求值的 `<input pattern>`（同時帶 `pattern` 且值非空）記於 `FormState::pending_patterns`（搭 `PATTERNS_SEEN` 與 `Microtasks::PATTERNS`）：`dom_js` 於 microtask 及 `ScriptEngine::flush_pending_validity_patterns()`（`renderer` 的 `after_task` 與 `begin_main_frame`）僅沖刷已連線且樣式表可能讀取 `VALIDITY`／`USER_VALIDITY`（或 `everything`）或尚未同步／剛變動的控制項；`querySelector`、`querySelectorAll`、`matches`、`webkitMatchesSelector`、`closest` 採 `#[calls_script]` 搭配 `#[first(path)]`，只在 `has_pending_patterns() && SelectorQuery::uses_validity()` 成立時離開單次操作快路徑並完整沖刷（`dom_wasm` 則將 `pattern` 一律視為符合並以 `WitArgs::read_owned` 支援含字串參數的 `#[calls_script]` 成員）。
+
+另外，`cloneNode()` 於 `<input>` 與 `<textarea>` 上會隨 dirty value 一併複製 `last_change_was_user_edit`（dirty `<input pattern>` 重新排入 `pending_patterns`，`customError` 與 `user_validity` 皆不複製），對齊上游 `invalid-after-clone.html`。
 
 ### 送出和 `reportValidity()`
 
-`submit_form` 在分派 `submit` 之前（不是 `form.submit()` 來的、表單沒有 `novalidate`、送出的按鈕沒有 `formnovalidate` 時）：
+`submit_form` 在分派 `submit` 之前（不是 `form.submit()` 來的、表單沒有 `novalidate`、送出的按鈕沒有 `formnovalidate` 時），於 `form_firing_submission_events` 重入鎖內：
 
-1. 表單的每個控制項標成「使用者動過」（`:user-invalid` 在試過送出之後就套用；Blink 的 `ForceUserValid`、Firefox 的 `SetUserInteracted`）。
-2. 照樹的順序，對每個不通過的控制項分派 `invalid`（不 bubble、可取消），沒被取消、還在同一份文件裡的記下來。
-3. 都通過就繼續送出。否則不送出：做一次 layout，把焦點移到第一個記下來、能 focus 的控制項並捲進畫面；不能 focus 的照 Chrome 在 console 寫「An invalid form control with name='…' is not focusable.」。
+1. 表單的每個 listed 控制項標成「使用者動過」（`FormAssociation::validity_flags` 的 `USER_VALID = 1 << 7`；Blink 的 `ForceUserValid`、Firefox 的 `SetUserInteracted`）。使用者提交文字編輯（`commit_edit`，即使刪回原值不發 `change` 亦然）、觸發 `change` 或點選 checkbox／radio（僅點選的控制項本身）時同樣置位；`reset_form_controls()` 清除 `USER_VALID` 並丟棄尚未提交的 `before_edit`。
+2. 照樹的順序，對每個不通過的控制項分派 `invalid`（trusted、不 bubble、可取消、不 composed），沒被取消的記下來。
+3. 都通過且表單仍可送出就繼續送出。否則解除重入鎖並中止送出：依序檢查仍連線於原文件的未取消控制項，對前方不可聚焦者在 console 寫入 `An invalid form control with name='…' is not focusable.`（`ConsoleSource::Other`、`ConsoleLevel::Error`），對第一個可聚焦者移焦點（若已聚焦仍捲動）並以 `CenterIfNeeded` 捲進畫面後結束。
 
-`reportValidity()` 對一個控制項（或表單）做同樣的 2、3 步。`checkValidity()` 只做第 2 步。
+`reportValidity()`（掛在 `HTMLFormElement` 與六個表單元素介面上，無視 `novalidate`）做同樣的 2、3 步（不強制置位 `USER_VALID`）。`checkValidity()` 只做第 2 步。
 
 ### `validationMessage`
 
