@@ -142,3 +142,20 @@ fn an_opaque_origins_site_is_its_own() {
         (None, None, "null")
     );
 }
+
+/// WebSocket schemes collapse to their HTTP(S) counterparts, matching
+/// Chromium's `net::SchemefulSite`.
+#[test]
+fn ws_and_wss_normalize_to_http_and_https_sites() {
+    assert_eq!(
+        site("ws://a.b.example:8080/chat"),
+        site("http://b.example/")
+    );
+    assert_eq!(
+        site("wss://a.b.example:8443/chat"),
+        site("https://b.example/")
+    );
+    assert_ne!(site("ws://b.example/"), site("wss://b.example/"));
+    assert_eq!(site("ws://a.b.example/").scheme(), Some("http"));
+    assert_eq!(site("wss://a.b.example/").scheme(), Some("https"));
+}

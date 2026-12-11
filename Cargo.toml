@@ -318,6 +318,8 @@ http-body-util = "0.1"
 # clients), on hyper's upgraded connections; a page's `WebSocket` is to use
 # the same. Without its client (`connect`): machopo only answers there.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+tokio-rustls = { version = "0.26", default-features = false }
+rustls-platform-verifier = "0.7"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # `/json/new?<url>`'s URL, escaped as a query (`url` brings it), and a CSP
 # source's path, decoded (`net`).

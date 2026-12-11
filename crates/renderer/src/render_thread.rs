@@ -2580,6 +2580,7 @@ impl RenderThread {
             | RendererMsg::Blob {
                 worker: Some(_), ..
             }
+            | RendererMsg::WebSocket { .. }
             | RendererMsg::DedicatedWorkerScript { .. }
             | RendererMsg::SharedWorkerConnect { .. } => {}
             RendererMsg::IndexedDb {

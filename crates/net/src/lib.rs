@@ -83,6 +83,7 @@ pub mod referrer;
 mod sec_fetch;
 pub mod test_server;
 mod url_loader;
+mod websocket;
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -111,6 +112,9 @@ pub use corp::blocks_navigation;
 pub use file::{file_path, file_url};
 pub use host_mapping::{HostMapping, HostMappingRules};
 pub use url_loader::concat;
+pub use websocket::{
+    WebSocketHandle, WebSocketOpenParams, is_blocked_port, is_mixed_content_websocket,
+};
 
 /// The most of a response's body written and not yet read: Chromium's
 /// default (`network::features::GetDataPipeDefaultAllocationSize`).
@@ -171,6 +175,8 @@ enum Job {
     /// Drop every stored response (`NetworkContext::ClearHttpCache`), then
     /// tell `done`.
     ClearHttpCache(Box<dyn FnOnce() + Send>),
+    /// Open a client WebSocket connection (`NetworkContext::CreateWebSocket`).
+    WebSocket(websocket::WebSocketJob),
 }
 
 struct Load {
@@ -371,12 +377,21 @@ impl NetworkContext {
                 let _ = handle_tx.send(runtime.handle().clone());
                 runtime.block_on(async move {
                     let transport = http::HttpTransport::new(&params);
+                    let websockets = websocket::WebSocketContext::new(&params);
                     // The context's cookies and HTTP cache, which its
                     // loads share.
                     let cookies = cookies::CookieJar::new(store);
                     while let Some(job) = rx.recv().await {
                         let job = match job {
                             Job::Load(load) => load,
+                            Job::WebSocket(ws_job) => {
+                                let websockets = websockets.clone();
+                                let cookies = cookies.clone();
+                                tokio::spawn(websocket::run_connection(
+                                    websockets, cookies, ws_job,
+                                ));
+                                continue;
+                            }
                             // Script's cookies here, in the order they
                             // came with the loads: a load after a write
                             // sends it, as the page expects. Until the
@@ -696,6 +711,40 @@ impl NetworkContext {
         if self.jobs.send(Job::Manager(call)).is_err() {
             tracing::warn!("network service is gone; dropping the browser's cookie call");
         }
+    }
+
+    /// Opens an RFC 6455 WebSocket connection on the `NetworkService` thread,
+    /// delivering ordered [`protocol::websocket::WebSocketClientEvent`] values
+    /// to `on_event`.
+    pub fn connect_websocket(
+        &self,
+        open: WebSocketOpenParams,
+        on_event: Box<dyn FnMut(protocol::websocket::WebSocketClientEvent) + Send>,
+    ) -> WebSocketHandle {
+        let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        let flow = Arc::new(Default::default());
+        let handle = WebSocketHandle::new(commands_tx, Arc::clone(&flow));
+        let socket_id = open.socket_id;
+        let job = websocket::WebSocketJob {
+            open,
+            commands: commands_rx,
+            flow,
+            on_event,
+        };
+        if let Err(mpsc::error::SendError(Job::WebSocket(mut rejected))) =
+            self.jobs.send(Job::WebSocket(job))
+        {
+            websocket::emit_closed(
+                &rejected.flow,
+                &mut *rejected.on_event,
+                socket_id,
+                true,
+                false,
+                1006,
+                String::new(),
+            );
+        }
+        handle
     }
 
     fn send_cookies(&self, call: cookies::ScriptCookies) {

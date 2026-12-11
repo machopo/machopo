@@ -19,6 +19,7 @@
 //! | [`indexed_db`] | `blink/public/common/indexeddb/` shared keys, key ranges, key paths, and metadata |
 //! | [`input`] | `blink.mojom.WidgetInputHandler`, `blink::WebInputEvent` |
 //! | [`webdriver`] | (chromedriver's injected JS) WebDriver's work in the renderer |
+//! | [`websocket`] | `services/network/public/mojom/websocket.mojom` chunked WebSocket messages and flow-control credits |
 
 #![cfg_attr(
     test,
@@ -47,6 +48,7 @@ pub mod renderer;
 pub mod sandbox;
 pub mod viz;
 pub mod webdriver;
+pub mod websocket;
 
 pub use big_buffer::BigBuffer;
 pub use ipc::shared_buffer::{SharedBuffer, Writer as SharedBufferWriter};

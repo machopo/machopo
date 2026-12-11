@@ -68,6 +68,13 @@ impl Site {
         match origin {
             Origin::Opaque(opaque) => Self(Repr::Opaque(opaque.clone())),
             Origin::Tuple(scheme, host, _) => {
+                // Fold WebSocket schemes to HTTP(S) before forming the site,
+                // matching Chromium's `net::SchemefulSite`.
+                let scheme = match scheme.as_str() {
+                    "ws" => "http",
+                    "wss" => "https",
+                    other => other,
+                };
                 let host = match host {
                     Host::Domain(name) => registrable_domain(&Host::Domain(name.as_str()))
                         .unwrap_or(name)
@@ -75,7 +82,7 @@ impl Site {
                     address => address.to_string().into_boxed_str(),
                 };
                 Self(Repr::Tuple {
-                    scheme: scheme.as_str().into(),
+                    scheme: scheme.into(),
                     host,
                 })
             }
@@ -282,17 +289,7 @@ impl SiteForCookies {
         let Some(site) = &self.0 else {
             return false;
         };
-        let mut url = url.clone();
-        let http = match url.scheme() {
-            "ws" => Some("http"),
-            "wss" => Some("https"),
-            _ => None,
-        };
-        if let Some(http) = http {
-            // Always a scheme a URL with a host takes.
-            let _ = url.set_scheme(http);
-        }
-        Site::of_url(&url) == *site
+        Site::of_url(url) == *site
     }
 }
 

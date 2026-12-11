@@ -79,6 +79,10 @@ pub enum BadMessageReason {
     /// A Blob registry request carrying an invalid, unauthorized, duplicate,
     /// out-of-range, or oversized inline payload.
     InvalidBlobRequest,
+    /// A WebSocket request carrying a malformed URL/subprotocol list, unknown
+    /// or duplicate socket ID, invalid close parameters, mid-message opcode
+    /// switch, invalid UTF-8 text bytes, or flow-control window violation.
+    InvalidWebSocketRequest,
     /// A dedicated worker created with a token already live in the renderer.
     WorkerTokenInUse,
     /// A request with no initiator (Chromium's `kNoInitiator`, which its

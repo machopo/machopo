@@ -965,6 +965,13 @@ pub enum RendererMsg {
         worker: Option<crate::WorkerToken>,
         event: crate::blob::BlobClientEvent,
     },
+    /// Asynchronous WebSocket lifecycle event or inbound chunk routed directly
+    /// to the worker thread when `worker` is `Some`, or to the renderer main
+    /// thread otherwise.
+    WebSocket {
+        worker: Option<crate::WorkerToken>,
+        event: crate::websocket::WebSocketClientEvent,
+    },
     /// The answer to `RendererHostMsg::FetchResourceSync` (a renderer main
     /// thread synchronous `XMLHttpRequest`; Blink's `SyncLoadContext`).
     /// Redirects are followed on the browser side so the blocked main thread
@@ -2105,6 +2112,10 @@ pub enum RendererHostMsg {
     /// validated against this renderer's capability table on the IO thread
     /// without hopping through the UI thread.
     Blob(crate::blob::BlobHostRequest),
+    /// Renderer-to-browser WebSocket command authorized on the IO thread
+    /// against the renderer's trusted `(loader, worker)` binding without
+    /// hopping through the UI thread.
+    WebSocket(crate::websocket::WebSocketHostRequest),
     /// `BlobURLStore::Revoke`: `url`, within the partition of `loader` (and
     /// `worker`, if a worker asked), no longer stands for its blob. Sent
     /// after the loads asked for before it. Handled on the IO thread and

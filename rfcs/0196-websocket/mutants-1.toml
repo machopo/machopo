@@ -1,0 +1,232 @@
+# Stage 1 mutation spec for RFC 0196 (deleted once RFC 0196 completes).
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "websocket::"]
+timeout = 180
+
+[[mutant]]
+name = "site_does_not_fold_ws_to_http"
+file = "crates/site/src/lib.rs"
+from = '''                    "ws" => "http",'''
+to = '''                    "ws" => "ws",'''
+test = ["cargo", "test", "-q", "-p", "site"]
+
+[[mutant]]
+name = "site_does_not_fold_wss_to_https"
+file = "crates/site/src/lib.rs"
+from = '''                    "wss" => "https",'''
+to = '''                    "wss" => "wss",'''
+test = ["cargo", "test", "-q", "-p", "site"]
+
+[[mutant]]
+name = "protocol_subprotocol_allows_duplicate"
+file = "crates/protocol/src/websocket.rs"
+from = '''        if !is_valid_subprotocol(protocol) || !seen.insert(protocol.as_str()) {'''
+to = '''        let _ = seen.insert(protocol.as_str());
+        if !is_valid_subprotocol(protocol) {'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "websocket::"]
+
+[[mutant]]
+name = "protocol_client_close_allows_reason_without_code"
+file = "crates/protocol/src/websocket.rs"
+from = '''        None => reason.is_empty(),'''
+to = '''        None => true,'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "websocket::"]
+
+[[mutant]]
+name = "protocol_client_close_allows_1001"
+file = "crates/protocol/src/websocket.rs"
+from = '''        Some(value) => value == 1000 || (3000..=4999).contains(&value),'''
+to = '''        Some(value) => value == 1000 || value == 1001 || (3000..=4999).contains(&value),'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "websocket::"]
+
+[[mutant]]
+name = "protocol_client_close_allows_124_byte_reason"
+file = "crates/protocol/src/websocket.rs"
+from = '''    code_ok && reason.len() <= MAX_WEBSOCKET_CLOSE_REASON_BYTES'''
+to = '''    code_ok && reason.len() <= MAX_WEBSOCKET_CLOSE_REASON_BYTES.saturating_add(1)'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "websocket::"]
+
+[[mutant]]
+name = "net_blocked_port_disabled"
+file = "crates/net/src/websocket.rs"
+from = '''    BLOCKED_PORTS.binary_search(&port).is_ok()'''
+to = '''    false'''
+
+[[mutant]]
+name = "net_mixed_content_ignores_top_frame_ancestor"
+file = "crates/net/src/websocket.rs"
+from = '''    let caller_trustworthy = site::is_potentially_trustworthy_origin(origin)
+        || top_frame_origin.is_some_and(site::is_potentially_trustworthy_origin);'''
+to = '''    let caller_trustworthy = site::is_potentially_trustworthy_origin(origin);'''
+
+[[mutant]]
+name = "net_mixed_content_blocks_trustworthy_ws"
+file = "crates/net/src/websocket.rs"
+from = '''    caller_trustworthy && !site::is_potentially_trustworthy_url(target)'''
+to = '''    caller_trustworthy && target.scheme() == "ws"'''
+
+[[mutant]]
+name = "net_handshake_allows_unsolicited_extensions"
+file = "crates/net/src/websocket.rs"
+from = '''    if headers
+        .get_all("sec-websocket-extensions")
+        .iter()
+        .next()
+        .is_some()
+    {'''
+to = '''    if false
+        && headers
+            .get_all("sec-websocket-extensions")
+            .iter()
+            .next()
+            .is_some()
+    {'''
+
+[[mutant]]
+name = "net_handshake_allows_missing_requested_subprotocol"
+file = "crates/net/src/websocket.rs"
+from = '''        (true, Some(_), _) | (false, None, _) | (false, Some(_), Some(_)) => Err(()),'''
+to = '''        (false, None, _) => Ok(String::new()),
+        (true, Some(_), _) | (false, Some(_), Some(_)) => Err(()),'''
+
+[[mutant]]
+name = "net_handshake_allows_unsolicited_subprotocol"
+file = "crates/net/src/websocket.rs"
+from = '''        (true, Some(_), _) | (false, None, _) | (false, Some(_), Some(_)) => Err(()),'''
+to = '''        (true, Some(_), _) => Ok(String::new()),
+        (false, None, _) | (false, Some(_), Some(_)) => Err(()),'''
+
+[[mutant]]
+name = "net_handshake_allows_duplicate_subprotocol"
+file = "crates/net/src/websocket.rs"
+from = '''        (true, Some(_), _) | (false, None, _) | (false, Some(_), Some(_)) => Err(()),'''
+to = '''        (false, Some(_), Some(_)) => Ok("chat".to_owned()),
+        (true, Some(_), _) | (false, None, _) => Err(()),'''
+
+[[mutant]]
+name = "net_handshake_matches_subprotocol_case_insensitively"
+file = "crates/net/src/websocket.rs"
+from = '''            if requested_protocols
+                .iter()
+                .any(|candidate| candidate == text)
+            {'''
+to = '''            if requested_protocols
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(text))
+            {'''
+
+[[mutant]]
+name = "net_non_101_skips_set_cookie"
+file = "crates/net/src/websocket.rs"
+from = '''        Ok(Err(Some(headers))) => {
+            let pairs = header_pairs(&headers);
+            cookies.set_from_response(&http_url, Some(&job.open.trusted), &pairs);'''
+to = '''        Ok(Err(Some(headers))) => {
+            let _pairs = header_pairs(&headers);'''
+
+[[mutant]]
+name = "net_send_quota_allows_overflow"
+file = "crates/net/src/websocket.rs"
+from = '''                    (next <= WEBSOCKET_FLOW_WINDOW_BYTES).then_some(next)'''
+to = '''                    Some(next)'''
+
+[[mutant]]
+name = "net_receive_quota_allows_zero"
+file = "crates/net/src/websocket.rs"
+from = '''        if bytes == 0 {
+            return false;
+        }'''
+to = '''        if false && bytes == 0 {
+            return false;
+        }'''
+
+[[mutant]]
+name = "net_receive_loop_ignores_quota_gate"
+file = "crates/net/src/websocket.rs"
+from = '''        let can_read = pending_inbound.is_none() && receive_quota > 0;'''
+to = '''        let can_read = true;'''
+
+[[mutant]]
+name = "net_sec_fetch_ws_wrong_mode"
+file = "crates/net/src/sec_fetch.rs"
+from = '''    headers.push(("Sec-Fetch-Mode".to_owned(), "websocket".to_owned()));'''
+to = '''    headers.push(("Sec-Fetch-Mode".to_owned(), "cors".to_owned()));'''
+
+[[mutant]]
+name = "browser_utf8_accepts_dangling_tail_on_fin"
+file = "crates/browser/src/websocket.rs"
+from = '''            Err(err) if err.error_len().is_none() => {
+                if fin {
+                    return false;
+                }'''
+to = '''            Err(err) if err.error_len().is_none() => {
+                if false && fin {
+                    return false;
+                }'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "websocket"]
+
+[[mutant]]
+name = "browser_ws_allows_fragment_in_url"
+file = "crates/browser/src/websocket.rs"
+from = '''            || url.fragment().is_some()'''
+to = '''            || false'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "websocket"]
+
+[[mutant]]
+name = "browser_ws_allows_duplicate_socket_id"
+file = "crates/browser/src/websocket.rs"
+from = '''            || self.active.contains_key(&socket_id)'''
+to = '''            || false'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "websocket"]
+
+[[mutant]]
+name = "browser_ws_skips_255_connection_cap"
+file = "crates/browser/src/websocket.rs"
+from = '''        if self.active.len() >= MAX_WEBSOCKETS_PER_RENDERER {'''
+to = '''        if false && self.active.len() >= MAX_WEBSOCKETS_PER_RENDERER {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "websocket"]
+
+[[mutant]]
+name = "browser_ws_allows_send_before_opened"
+file = "crates/browser/src/websocket.rs"
+from = '''                    || !entry.handle.is_opened()'''
+to = '''                    || false'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "websocket"]
+
+[[mutant]]
+name = "browser_ws_allows_mid_message_opcode_switch"
+file = "crates/browser/src/websocket.rs"
+from = '''                        if current.kind != kind {'''
+to = '''                        if false && current.kind != kind {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "websocket"]
+
+[[mutant]]
+name = "browser_ws_allows_close_with_open_fragment"
+file = "crates/browser/src/websocket.rs"
+from = '''                if entry.client_closed || entry.outbound.is_some() {'''
+to = '''                if entry.client_closed {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "websocket"]
+
+[[mutant]]
+name = "browser_rph_skips_worker_abort_on_gone"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                cancel_worker_loads(&self.loads, token);
+                self.websockets.abort_worker(token);
+            }
+            RendererHostMsg::SharedWorkerScriptFailed'''
+to = '''                cancel_worker_loads(&self.loads, token);
+            }
+            RendererHostMsg::SharedWorkerScriptFailed'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "websocket"]
+
+[[mutant]]
+name = "browser_rph_skips_abort_all_on_drop"
+file = "crates/browser/src/render_process_host.rs"
+from = '''impl Drop for IoThreadHost {
+    fn drop(&mut self) {
+        self.websockets.abort_all();
+    }
+}'''
+to = '''impl Drop for IoThreadHost {
+    fn drop(&mut self) {}
+}'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "websocket"]

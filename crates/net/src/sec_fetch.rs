@@ -136,6 +136,27 @@ pub(crate) fn add_headers(
     }
 }
 
+/// Appends the Fetch Metadata headers for a WebSocket opening handshake whose
+/// URL has already been mapped from `ws:`/`wss:` to `http:`/`https:`, when
+/// `http_target` is potentially trustworthy.
+pub(crate) fn add_websocket_headers(
+    initiator: &Origin,
+    http_target: &Url,
+    headers: &mut Vec<(String, String)>,
+) {
+    if !is_potentially_trustworthy(http_target) {
+        return;
+    }
+    let site = match relation(initiator, &http_target.origin()) {
+        SiteRelation::SameOrigin => "same-origin",
+        SiteRelation::SameSite => "same-site",
+        SiteRelation::CrossSite => "cross-site",
+    };
+    headers.push(("Sec-Fetch-Dest".to_owned(), "websocket".to_owned()));
+    headers.push(("Sec-Fetch-Mode".to_owned(), "websocket".to_owned()));
+    headers.push(("Sec-Fetch-Site".to_owned(), site.to_owned()));
+}
+
 /// Appends the `Sec-Fetch-*` headers for a CORS preflight `OPTIONS` request to
 /// `target` (`PreflightController::CreatePreflightRequest` +
 /// `SetFetchMetadataHeaders`): `Sec-Fetch-Dest: empty`, `Sec-Fetch-Mode: cors`,

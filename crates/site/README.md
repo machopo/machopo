@@ -30,7 +30,7 @@ site.serialize();                         // "https://example.com"，opaque 的�
 
 - tuple origin 的網站是 scheme 加 registrable domain；沒有 registrable domain 的（IP 位址、`localhost`、public suffix 本身）是 scheme 加 host。不看 port。
 - opaque 的 origin 的網站就是那個 origin：只和自己相等。`serialize()` 分不出兩個 opaque 的網站，不能拿來比。
-- `url` crate 只給 http、https、ftp、ws、wss 的網址 tuple origin，正好是 Chromium 會查 registrable domain 的那幾種 scheme；`file:` 的 origin 是 opaque 的。WebSocket 的 scheme 沒有換成 http、https（Chromium 在算網站之前先換）：machopo 還沒有 WebSocket。
+- `url` crate 只給 http、https、ftp、ws、wss 的網址 tuple origin，正好是 Chromium 會查 registrable domain 的那幾種 scheme；`file:` 的 origin 是 opaque 的。`ws`、`wss` 在算網站之前先摺疊成 `http`、`https`（與 Chromium 的 `net::SchemefulSite` 一致）。
 
 ## `StorageKey`
 

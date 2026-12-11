@@ -21,6 +21,7 @@ bytes.workspace = true
 # Waiting for the databases' threads with a deadline as machopo ends.
 crossbeam-channel.workspace = true
 flate2.workspace = true
+futures-util.workspace = true
 # Only to tell its error for a connection that closed before answering
 # (reqwest's error doesn't say), whose request goes out again.
 hyper.workspace = true
@@ -36,6 +37,7 @@ reqwest.workspace = true
 # `Cross-Origin-Opener-Policy`, a structured field.
 sfv.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+rustls-platform-verifier.workspace = true
 # The HTTP cache's `Vary` on disk: a SHA-256 of the values.
 sha2.workspace = true
 # The public suffix list, for which domains a cookie can't be set on.
@@ -43,6 +45,8 @@ site.workspace = true
 # The profile's `Cookies` database.
 sql.workspace = true
 tokio = { workspace = true, features = ["net", "time"] }
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
 tower-layer.workspace = true
 tower-service.workspace = true
 url.workspace = true
@@ -50,3 +54,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true
+futures-util.workspace = true

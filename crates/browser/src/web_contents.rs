@@ -8524,6 +8524,7 @@ impl WebContents {
             | RendererHostMsg::ForgetStorageAreas
             | RendererHostMsg::IndexedDb(_)
             | RendererHostMsg::Blob(_)
+            | RendererHostMsg::WebSocket(_)
             | RendererHostMsg::GetCookies { .. }
             | RendererHostMsg::SetCookie { .. }
             | RendererHostMsg::CookiesEnabled { .. }

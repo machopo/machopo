@@ -1136,6 +1136,10 @@ impl RendererSender {
             | RendererMsg::Blob {
                 worker: Some(worker),
                 ..
+            }
+            | RendererMsg::WebSocket {
+                worker: Some(worker),
+                ..
             } => Some(*worker),
             RendererMsg::DedicatedWorkerScript { worker, .. } => {
                 Some(WorkerToken::Dedicated(*worker))

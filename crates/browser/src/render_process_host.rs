@@ -611,6 +611,10 @@ pub struct RenderProcessHost {
     /// so UI-thread `SharedWorker` termination can cancel/detach them without
     /// waiting for an IPC round-trip.
     loads: Loads,
+    /// The renderer's live WebSocket connections, shared with `IoThreadHost`
+    /// so UI-thread `SharedWorker` termination can abort worker sockets
+    /// without waiting for an IPC round-trip.
+    websockets: crate::websocket::WebSockets,
     /// The `FrameSinkId`s granted to this renderer process (`Process` mode).
     view_sinks: Option<ViewSinks>,
     /// The site of the documents it holds, from the first one with one
@@ -1393,6 +1397,7 @@ impl RenderProcessHost {
         let renderer_id = RENDERER_IDS.get_next();
         let loaders = Arc::new(Mutex::new(Loaders::default()));
         let loads: Loads = Loads::default();
+        let websockets = crate::websocket::WebSockets::default();
         // The system's fonts, which the renderer's text (including lazy worker
         // `OffscreenCanvas` text) asks the browser for via the singleton
         // `FontDataService`, never scanning font files inside the sandbox.
@@ -1437,6 +1442,7 @@ impl RenderProcessHost {
                     }
                 }),
                 loads: loads.clone(),
+                websockets: websockets.clone(),
                 workers: HashMap::new(),
             }
         };
@@ -1581,6 +1587,7 @@ impl RenderProcessHost {
             clear_forward,
             loaders,
             loads,
+            websockets,
             view_sinks,
             site_info: None,
             script_engine: None,
@@ -1874,6 +1881,7 @@ impl RenderProcessHost {
         self.indexed_db
             .forget_shared_worker(self.renderer_id, token);
         cancel_worker_loads(&self.loads, worker_token);
+        self.websockets.abort_worker(worker_token);
     }
 
     /// Resolves the [`BlobPartition`] of `(worker, loader, url)` for this
@@ -2667,10 +2675,18 @@ struct IoThreadHost {
     forward: Box<dyn Fn(Result<Routed<RendererHostMsg>, BadMessageReason>) + Send>,
     /// The renderer's loads still loading.
     loads: Loads,
+    /// Per-renderer WebSocket host (`services/network/websocket.cc`).
+    websockets: crate::websocket::WebSockets,
     /// Its workers, which may load (Chromium's `DedicatedWorkerHost`s, each
     /// with its own `LoaderParams`). Each worker's blob URLs are tracked by
     /// `(renderer_id, worker_token)` inside `BlobUrlRegistry`.
     workers: HashMap<WorkerToken, Worker>,
+}
+
+impl Drop for IoThreadHost {
+    fn drop(&mut self) {
+        self.websockets.abort_all();
+    }
 }
 
 impl IoThreadHost {
@@ -2951,6 +2967,7 @@ impl IoThreadHost {
                     self.indexed_db.forget_client(client);
                 }
                 cancel_worker_loads(&self.loads, token);
+                self.websockets.abort_worker(token);
             }
             RendererHostMsg::SharedWorkerScriptFailed { worker }
             | RendererHostMsg::SharedWorkerGone { worker } => {
@@ -2977,6 +2994,7 @@ impl IoThreadHost {
                 self.indexed_db
                     .forget_shared_worker(self.renderer_id, worker);
                 cancel_worker_loads(&self.loads, token);
+                self.websockets.abort_worker(token);
                 self.forward_on(Routed { local_root, msg });
             }
             // Here, before any load that comes after it on
@@ -3101,9 +3119,11 @@ impl IoThreadHost {
                 self.dom_storage.forget(self.renderer_id);
                 self.idb_scopes.clear();
                 self.indexed_db.forget_renderer(self.renderer_id);
+                self.websockets.abort_all();
             }
             RendererHostMsg::IndexedDb(request) => self.handle_indexed_db(request),
             RendererHostMsg::Blob(request) => self.handle_blob(request),
+            RendererHostMsg::WebSocket(request) => self.handle_websocket(request),
             // Script's cookies, to the network service at
             // once, in order (the frame's
             // `RestrictedCookieManager`); a bad one answered
@@ -3517,6 +3537,86 @@ impl IoThreadHost {
             staged_blobs,
             &(worker, scope_id, &self.to_renderer),
         );
+    }
+
+    fn handle_websocket(&self, request: protocol::websocket::WebSocketHostRequest) {
+        use protocol::websocket::WebSocketHostRequest;
+
+        let result = match request {
+            WebSocketHostRequest::Open {
+                socket_id,
+                loader,
+                worker,
+                url,
+                protocols,
+            } => {
+                let authorized = {
+                    let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(worker_token) = worker {
+                        if let Some(known) = lookup_worker(&loaders, &self.workers, worker_token) {
+                            if known.creator_loader != loader {
+                                Err(BadMessageReason::WorkerLoaderMismatch)
+                            } else {
+                                let params = known.effective_params();
+                                let origin = if known.opaque {
+                                    url::Origin::new_opaque()
+                                } else {
+                                    params.origin.clone()
+                                };
+                                let mut trusted = if known.opaque && params.origin.is_tuple() {
+                                    opaque_context(&params.trusted)
+                                } else {
+                                    params.trusted.clone()
+                                };
+                                trusted.initiator = Some(origin_lock(&origin));
+                                Ok(Some((origin, trusted)))
+                            }
+                        } else if loader != 0 && !loaders.params.contains_key(&loader) {
+                            Err(BadMessageReason::UnknownLoader)
+                        } else {
+                            // Worker terminated while its Open raced over IPC.
+                            Ok(None)
+                        }
+                    } else if let Some(params) = loaders.params.get(&loader) {
+                        let origin = params.origin.clone();
+                        let mut trusted = params.trusted.clone();
+                        trusted.initiator = Some(origin_lock(&origin));
+                        Ok(Some((origin, trusted)))
+                    } else {
+                        Err(BadMessageReason::UnknownLoader)
+                    }
+                };
+                match authorized {
+                    Ok(None) => {
+                        crate::websocket::send_failed_closed(&self.to_renderer, worker, socket_id);
+                        Ok(())
+                    }
+                    Ok(Some((origin, trusted))) => {
+                        let top_frame_origin = trusted
+                            .top_frame_site
+                            .as_deref()
+                            .and_then(|serialized| url::Url::parse(serialized).ok())
+                            .map(|parsed| parsed.origin());
+                        self.websockets.open(
+                            &self.network,
+                            &self.to_renderer,
+                            socket_id,
+                            worker,
+                            &url,
+                            protocols,
+                            origin,
+                            top_frame_origin,
+                            trusted,
+                        )
+                    }
+                    Err(reason) => Err(reason),
+                }
+            }
+            other => self.websockets.handle_existing(other),
+        };
+        if let Err(reason) = result {
+            (self.forward)(Err(reason));
+        }
     }
 
     fn handle_blob(&self, request: protocol::blob::BlobHostRequest) {
@@ -4938,6 +5038,423 @@ pub(crate) mod tests {
         host.blobs.close();
     }
 
+    #[test]
+    fn websocket_host_enforces_loader_authority_limits_utf8_and_bad_messages() {
+        use protocol::websocket::{
+            MAX_WEBSOCKETS_PER_RENDERER, WEBSOCKET_CHUNK_BYTES, WebSocketClientEvent,
+            WebSocketHostRequest, WebSocketMessageKind,
+        };
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let (mut host, forwarded, to_renderer) = io_thread_host();
+        let next_bad = || {
+            forwarded
+                .recv_timeout(Duration::from_secs(1))
+                .ok()
+                .and_then(Result::err)
+        };
+        let mut pending_ws = std::collections::VecDeque::new();
+        let mut recv_ws = || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(item) = pending_ws.pop_front() {
+                    return item;
+                }
+                for (_, msg) in to_renderer.drain_browser_messages_for_testing() {
+                    if let RendererMsg::WebSocket { worker, event } = msg {
+                        pending_ws.push_back((worker, event));
+                    }
+                }
+                if let Some(item) = pending_ws.pop_front() {
+                    return item;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for WebSocket event"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Unknown loader is rejected with UnknownLoader.
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Open {
+                socket_id: 1,
+                loader: 999,
+                worker: None,
+                url: "ws://127.0.0.1:9999/".to_owned(),
+                protocols: Vec::new(),
+            },
+        )));
+        assert_eq!(next_bad(), Some(BadMessageReason::UnknownLoader));
+
+        // Malformed scheme, fragment, and duplicate subprotocol report InvalidWebSocketRequest.
+        for (url, protocols) in [
+            ("http://127.0.0.1:9999/", vec![]),
+            ("ws://127.0.0.1:9999/#frag", vec![]),
+            (
+                "ws://127.0.0.1:9999/",
+                vec!["dup".to_owned(), "dup".to_owned()],
+            ),
+        ] {
+            host.on_message(routed(RendererHostMsg::WebSocket(
+                WebSocketHostRequest::Open {
+                    socket_id: 2,
+                    loader: 1,
+                    worker: None,
+                    url: url.to_owned(),
+                    protocols,
+                },
+            )));
+            assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
+        }
+
+        // Operations targeting an unknown socket ID report InvalidWebSocketRequest.
+        for req in [
+            WebSocketHostRequest::SendChunk {
+                socket_id: 404,
+                kind: WebSocketMessageKind::Text,
+                fin: true,
+                data: protocol::BigBuffer::default(),
+            },
+            WebSocketHostRequest::Close {
+                socket_id: 404,
+                code: Some(1000),
+                reason: String::new(),
+            },
+            WebSocketHostRequest::AddReceiveQuota {
+                socket_id: 404,
+                bytes: 16,
+            },
+            WebSocketHostRequest::Abort { socket_id: 404 },
+        ] {
+            host.on_message(routed(RendererHostMsg::WebSocket(req)));
+            assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
+        }
+
+        // Spin up a raw RFC 6455 loopback server that records the Origin header
+        // injected by the browser and keeps the socket open.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (origin_tx, origin_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+            let mut key = String::new();
+            let mut origin = String::new();
+            for line in req.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("sec-websocket-key") {
+                        key = v.trim().to_owned();
+                    } else if k.eq_ignore_ascii_case("origin") {
+                        origin = v.trim().to_owned();
+                    }
+                }
+            }
+            let _ = origin_tx.send(origin);
+            let accept = tungstenite_accept_for_test(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        // Open socket 10 on loader 1 (`https://a.example/`) targeting loopback `ws://127.0.0.1`.
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Open {
+                socket_id: 10,
+                loader: 1,
+                worker: None,
+                url: format!("ws://{addr}/chat"),
+                protocols: Vec::new(),
+            },
+        )));
+        assert_eq!(
+            origin_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "https://a.example"
+        );
+        match recv_ws() {
+            (None, WebSocketClientEvent::Opened { socket_id: 10, .. }) => {}
+            other => panic!("expected Opened for socket 10, got {other:?}"),
+        }
+
+        // Duplicate live socket ID, oversized chunk, invalid close arguments, and
+        // zero/excess receive quota all trigger InvalidWebSocketRequest.
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Open {
+                socket_id: 10,
+                loader: 1,
+                worker: None,
+                url: format!("ws://{addr}/dup"),
+                protocols: Vec::new(),
+            },
+        )));
+        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
+
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::SendChunk {
+                socket_id: 10,
+                kind: WebSocketMessageKind::Binary,
+                fin: true,
+                data: protocol::BigBuffer::from(vec![0u8; WEBSOCKET_CHUNK_BYTES + 1]),
+            },
+        )));
+        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
+
+        for (code, reason) in [
+            (Some(1001), String::new()),
+            (None, "no-code".to_owned()),
+            (Some(1000), "x".repeat(124)),
+        ] {
+            host.on_message(routed(RendererHostMsg::WebSocket(
+                WebSocketHostRequest::Close {
+                    socket_id: 10,
+                    code,
+                    reason,
+                },
+            )));
+            assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
+        }
+
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::AddReceiveQuota {
+                socket_id: 10,
+                bytes: 0,
+            },
+        )));
+        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::AddReceiveQuota {
+                socket_id: 10,
+                bytes: 1,
+            },
+        )));
+        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
+
+        // Start a fragmented Text frame, then verify opcode switch, invalid UTF-8,
+        // and Close before `fin` all report InvalidWebSocketRequest.
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::SendChunk {
+                socket_id: 10,
+                kind: WebSocketMessageKind::Text,
+                fin: false,
+                data: protocol::BigBuffer::from(vec![0xE2]),
+            },
+        )));
+        assert!(forwarded.try_recv().is_err());
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::SendChunk {
+                socket_id: 10,
+                kind: WebSocketMessageKind::Binary,
+                fin: true,
+                data: protocol::BigBuffer::default(),
+            },
+        )));
+        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::SendChunk {
+                socket_id: 10,
+                kind: WebSocketMessageKind::Text,
+                fin: true,
+                data: protocol::BigBuffer::from(vec![0xFF]),
+            },
+        )));
+        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Close {
+                socket_id: 10,
+                code: Some(1000),
+                reason: String::new(),
+            },
+        )));
+        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
+
+        // Abort socket 10; a subsequent racing SendChunk is dropped silently without BadMessage.
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Abort { socket_id: 10 },
+        )));
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::SendChunk {
+                socket_id: 10,
+                kind: WebSocketMessageKind::Text,
+                fin: true,
+                data: protocol::BigBuffer::from(b"late".to_vec()),
+            },
+        )));
+        assert!(forwarded.try_recv().is_err());
+
+        // Enforce `MAX_WEBSOCKETS_PER_RENDERER`: the 256th socket receives a
+        // failed Closed event instead of terminating the renderer.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        // Sending before `Opened` on socket 100 triggers InvalidWebSocketRequest.
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Open {
+                socket_id: 100,
+                loader: 1,
+                worker: None,
+                url: format!("ws://{silent_addr}/hold"),
+                protocols: Vec::new(),
+            },
+        )));
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::SendChunk {
+                socket_id: 100,
+                kind: WebSocketMessageKind::Binary,
+                fin: true,
+                data: protocol::BigBuffer::from(vec![1u8; 4]),
+            },
+        )));
+        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
+
+        let mut _guards = Vec::new();
+        for offset in 1..MAX_WEBSOCKETS_PER_RENDERER {
+            let (pending, guard) = net::WebSocketHandle::pending_for_test();
+            let worker = (offset == 1).then_some(WorkerToken::Dedicated(dedicated(77)));
+            host.websockets
+                .insert_pending_for_test(100 + offset as u64, worker, pending);
+            _guards.push(guard);
+        }
+        assert_eq!(host.websockets.active_count(), MAX_WEBSOCKETS_PER_RENDERER);
+        let overflow_id = 100 + MAX_WEBSOCKETS_PER_RENDERER as u64;
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Open {
+                socket_id: overflow_id,
+                loader: 1,
+                worker: None,
+                url: format!("ws://{silent_addr}/overflow"),
+                protocols: Vec::new(),
+            },
+        )));
+        loop {
+            if let (
+                None,
+                WebSocketClientEvent::Closed {
+                    socket_id,
+                    failed: true,
+                    was_clean: false,
+                    code: 1006,
+                    ..
+                },
+            ) = recv_ws()
+                && socket_id == overflow_id
+            {
+                break;
+            }
+        }
+        assert!(forwarded.try_recv().is_err());
+
+        // `DedicatedWorkerGone` drops sockets owned by that worker alone.
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerGone {
+            worker: dedicated(77),
+        }));
+        assert_eq!(
+            host.websockets.active_count(),
+            MAX_WEBSOCKETS_PER_RENDERER - 1
+        );
+
+        // Sending a racing Close for the rejected overflow socket does not report BadMessage.
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Close {
+                socket_id: overflow_id,
+                code: Some(1000),
+                reason: String::new(),
+            },
+        )));
+        assert!(forwarded.try_recv().is_err());
+
+        // Dropping `IoThreadHost` aborts every remaining socket immediately.
+        let shared_ws = host.websockets.clone();
+        drop(host);
+        assert_eq!(shared_ws.active_count(), 0);
+        let _ = release_tx.send(());
+        let _ = server.join();
+    }
+
+    fn tungstenite_accept_for_test(key: &str) -> String {
+        // RFC 6455 §4.2.2 test-only SHA-1 + base64 computation without pulling extra crates.
+        let mut msg = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").into_bytes();
+        let bit_len = (msg.len() as u64) * 8;
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        let mut h = [
+            0x6745_2301u32,
+            0xEFCD_AB89,
+            0x98BA_DCFE,
+            0x1032_5476,
+            0xC3D2_E1F0,
+        ];
+        let (blocks, _) = msg.as_chunks::<64>();
+        for chunk in blocks {
+            let mut w = [0u32; 80];
+            let (words, _) = chunk.as_chunks::<4>();
+            for (i, &word) in words.iter().enumerate() {
+                w[i] = u32::from_be_bytes(word);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                    _ => (b ^ c ^ d, 0xCA62_C1D6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            for (slot, delta) in h.iter_mut().zip([a, b, c, d, e]) {
+                *slot = slot.wrapping_add(delta);
+            }
+        }
+        let mut digest = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(28);
+        for chunk in digest.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+            let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
     /// An `IoThreadHost` with no renderer and no thread: what it passes
     /// on, and the renderer's end of its queue (kept, so sends reach it).
     fn io_thread_host() -> (
@@ -4991,6 +5508,7 @@ pub(crate) mod tests {
                 let _ = forward.send(msg);
             }),
             loads: Loads::default(),
+            websockets: crate::websocket::WebSockets::default(),
             workers: HashMap::new(),
         };
         (host, forwarded, from_browser)

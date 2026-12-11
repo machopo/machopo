@@ -2265,6 +2265,7 @@ fn run_worker_loop(
                     let adopted = crate::blob::adopt_idb_client_event(Some(&transport), event);
                     engine.indexed_db_event(adopted);
                 }
+                RendererMsg::WebSocket { .. } => {}
                 RendererMsg::Blob { event, .. } => {
                     match crate::blob::BlobReaderManager::on_client_event(blob_readers, event) {
                         crate::blob::BlobDispatch::None => {}

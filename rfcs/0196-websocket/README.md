@@ -1,7 +1,7 @@
 # RFC 0196：WebSocket（`WebSocket` 與 `CloseEvent`）
 
 - 開始日期：2026-12-11
-- 狀態：👍 已接受：2026-12-11
+- 狀態：🚧 已排程：2026-12-11
 - 細節：無（主要設計選項與取捨目前收錄於本檔，實作期間若有實測補充再拆出）
 
 ## 摘要
@@ -170,11 +170,12 @@ ws.addEventListener("close", (ev) => {
 - **3A（2026-12-11）**：跨行程傳輸複用既有 per-renderer `control_channel`（`protocol::websocket` 掛入 `RendererHostMsg`／`RendererMsg`），不改動 `crates/ipc`；單 renderer 同時連線上限 `255` 條、單 chunk 上限 `256 KiB`、單則訊息組裝上限 `64 MiB`、雙向 byte-quota 視窗 `2 MiB`（`AddReceiveQuota` 施加 TCP 背壓、`SendAck` 於 task 內非同步扣減 `bufferedAmount`），違規一律 `BadMessage` 且 zero panic。不選 `3B`（雙向 `ipc::data_pipe`）與 `3C`（每連線獨立 `ipc::Endpoint`）。
 - **4A（2026-12-11）**：`WebSocket` 與 `CloseEvent` 僅對 JS 暴露於 `Window`、`DedicatedWorker`、`SharedWorker`（`[Exposed=(Window, Worker)]`，不擴充 `dom_wasm` WIT），`dom`／`dom_api` 維持與 V8 及 IPC 無關；活躍連線比照 `XMLHttpRequest` 與 `Worker` 由 `ExecutionContext` 的強參考 `HeapVector` 保活，於 `close` 派送完畢或文件／worker 銷毀時移除。不選 `4B`（條件式弱參考 GC）與 `4C`（擴充 WIT）。
 - **5A（2026-12-11）**：分 3 個階段實作（第 1 段網路核心與 Browser／IPC 邊界、第 2 段 DOM／JS 與 `renderer` 端到端整合、第 3 段 WPT 納管／示範情境／文件收尾），每段各自驗證並執行 mutation test。不選 `5B`（2 段）與 `5C`（4 段）。
+- **1-1A（2026-12-11）**：Mixed content 與 Fetch §2.9 bad port 均於 Browser／`net` 握手前統一非同步拒絕（當來源 `origin` 或 `top_frame_origin` 為 potentially trustworthy 且目標 `ws:` 非 potentially trustworthy 時阻擋，`localhost`、`*.localhost`、`127.0.0.1`、`[::1]` 放行），直接回覆異常關閉 `Closed { failed: true, was_clean: false, code: 1006, reason: "" }`（對齊現行 WHATWG Mixed Content Level 2、Fetch §2.9、Chrome 與所釘 WPT `websockets/mixed-content.https.any.js`、`websockets/Create-blocked-port.any.js`）。不選 `1-1B`（建構期同步拋 `SecurityError`）。
+- **1-2A（2026-12-11）**：Browser 端複用 `crates/browser/src/render_process_host.rs` 既有的 `(loader: u64, worker: Option<WorkerToken>)` → `LoaderParams` 權威查表，並將 `WebSocketHost` 作為 per-renderer 狀態掛在 `IoThreadHost` 上（各自維護 `socket_id -> ActiveSocket`、上限 `255` 與雙向 `2 MiB` quota，於 `IoThreadHost` 釋放或 worker 停止時中止對應連線）；`rustls` 設定在 `crates/net` 透過既有 `rustls-platform-verifier` 合併 `additional_trust_anchors` 並將 ALPN 固定為 `["http/1.1"]`。不選 `1-2B`（`StoragePartition` 集中式 `WebSocketHost`）。
 
 ## 待決定
 
-- 第 1 段實作前核對所釘 WPT 版本與 Chrome 行為：`is_secure_context` 環境連往非 potentially trustworthy 的 `ws:` 時採建構期同步拋 `SecurityError` 或連線流程非同步失敗關閉（`error` + `close(1006)`）。
-- 各階段細部實作選擇（若有）將於該階段開始前逐段確認。
+- 第 2、3 段細部實作選擇（若有）將於該階段開始前逐段確認。
 
 ## 之後的可能
 

@@ -57,6 +57,7 @@ mod unique_name;
 mod user_agent;
 mod web_contents;
 mod webdriver_router;
+mod websocket;
 
 pub use bad_message::BadMessageReason;
 pub use content_settings::ContentSettings;
