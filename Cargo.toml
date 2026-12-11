@@ -301,7 +301,9 @@ getrandom = "0.3"
 # `crypto.subtle` (`webcrypto`): safe API over the AWS-LC (BoringSSL fork)
 # version already brought into `Cargo.lock` by `reqwest`/`rustls`, avoiding
 # duplicate crypto stacks and keeping `unsafe` out of the crate.
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+# Enable `prebuilt-nasm` (already unified in workspace builds via `rustls`) so
+# single-crate Windows x86-64 builds succeed without `nasm` on `PATH`.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
 # Wiping secret key bytes inside `webcrypto::KeyData` on drop (already in
 # `Cargo.lock` through `aws-lc-rs`).
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
