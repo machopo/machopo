@@ -1,7 +1,7 @@
 # RFC 0096：tile 的 raster 的速度：建場景那一段量到的，和可以做的
 
 - 開始日期：2026-11-11
-- 狀態：📝 草稿
+- 狀態：❌ 否決：2026-12-11（量了之後，唯一值得做的是 raster thread 的預設改成多條；它改善改視窗大小時準備 tile 的時間，不改善 Speedometer，每個畫過的 renderer 閒置時也多 12 到 17 MB。現在不做，留在「之後的可能」）
 - 細節：`details.md`
 
 ## 摘要
@@ -12,7 +12,13 @@ RFC 0095 改完上傳之後，一次 `PrepareTiles` 最大的一塊是建場景�
 - **量測本身不可靠**：這台機器是大小核的 CPU，compositor thread 落在節能核心上時每個 tile 慢 1.7 倍，同一個執行檔前後兩次可以差一倍。
 - **多條 raster thread 是現成、最大的一項**：固定在效能核心上量，2 條每個 tile 少 43%，4 條少 57%，8 條沒有更多。
 
-要做什麼還沒有決定（「待決定」）。2026-11-11 的看法：先修量測（把 benchmark 固定在效能核心上），再把 raster thread 的預設改成 4，並讓 compositor 和 raster 的 thread 在大小核的機器上不被排到節能核心。
+要做什麼沒有決定。2026-11-11 的看法：先修量測（把 benchmark 固定在效能核心上），再把 raster thread 的預設改成 4，並讓 compositor 和 raster 的 thread 在大小核的機器上不被排到節能核心。
+
+**2026-12-11 否決**（理由在「已決定的事項」，還沒做的在「之後的可能」）。下面各節是 2026-11-11 的草稿，沒有照之後的現況改寫。否決前重新看過「理由和其他做法」的四件：
+
+- A（量測固定在效能核心）已經做了：`bench.py` 在 Windows 上把瀏覽器固定在最快的核心（`scripts/bench/common.py` 的 `fastest_windows_cpus`、`browser_affinity`，RFC 0066），`bench.py raster` 從 2026-11-26 起經過同一段啟動（`start_with_pipe`，RFC 0116）。讀程式確認，沒有在 Windows 上重跑。
+- B（raster thread 的預設改成多條）在 Linux 上重量了（`details.md` 的「2026-12-11 重量」）：改視窗大小時每一輪 `PrepareTiles` 的平均，2 條少 32% 到 43%、4 條少 52% 到 63%，headless 和真的視窗、三個頁面都是。
+- C（thread 的 QoS）和 D（過濾 glyph、tile 的大小）沒有新的數字。
 
 ## 動機
 
@@ -109,16 +115,29 @@ Chromium 的部分照記得的寫的，2026-11-11 沒有對過原始碼；接受
 
 ## 已決定的事項
 
-無（草稿）。
+1. **否決：現在不做**（2026-12-11，使用者）。唯一值得做的是 B，它的好處和代價（`details.md` 的「2026-12-11 重量」）：
+   - 好處只在改視窗大小（和 tile 多的捲動）：每一輪準備 tile 的時間少三到四成（2 條）。這台機器（Ryzen AI 9 HX 370）上 1 條時最長的一輪是 9.3 ms，還在一個 frame 以內，看得到差別的只有 NewsSite-Next：改大小時 frame 不再晚一拍。
+   - 不改善 Speedometer：Speedometer 只計時 main thread，main thread 交出 commit 之後不等 raster（`rfcs/0012-speedometer/progress.md` 的 trace 分析：計時的區間裡 main thread 等 raster 的時間合計 1.3 ms）。多的 raster thread 反而和 main thread 搶核心：headless 下 renderer 的 main frame 合計多 4% 到 12%，`docs/architecture.md` 記著多條 raster thread 時 Speedometer 約多 1%（這次沒有重量）。現在和 Chromium 差的是 bindings、JS 和 GC（`docs/performance-gaps.md`），先做那些。
+   - 代價留著：每條 raster thread 自己的 Vello context 和 tile 的 buffer 是 thread-local，pool 建了不拆；一頁第一次畫出來時 pool 多半就建了，所以每個畫過的 renderer 閒置之後還多 12 到 17 MB（2 條對 1 條）；raster 的 CPU 多 9% 到 24%。
+   - 不選做 B 再量 Speedometer：好處使用者在這台機器上幾乎看不到，代價每個分頁都要付。
+   - A 已經做了（摘要）；C 不做：要平台的 FFI（`unsafe` 只在 `bindings` 和 `ipc`），而瀏覽器平常會不會被排到節能核心一直沒有量過；D 不做：估計 5% 上下，沒有量。
 
 ## 待決定
 
-- 做 A、B、C 的哪一個（看法：B；C 等量過瀏覽器平常落在哪種核心再決定）。
-- raster thread 的預設值怎麼算（固定 4、照核心數、照效能核心數），少核心的機器上是多少。
-- QoS 的 FFI 放在哪裡（現成的 crate，或 `ipc`）。
+沒有（否決）。原本的三題：做哪一件（只有 B 值得做，見「已決定的事項」）；raster thread 的預設值怎麼算、compositor thread 要不要自己也畫，在「之後的可能」第 1 條；QoS 的 FFI 放在哪裡，C 不做之後不需要。
 
 ## 之後的可能
 
-- async raster（tile 的優先順序、checkerboard）：raster 不擋 frame。
-- GPU raster（RFC 0095 的「GPU raster 的設計」）：拿走 render 和上傳。
-- 上游的 glyph 快取能用時（RFC 0007 第 46 條）：文字的 strip 不用每個 tile 重算，這是文字這一塊真正的解法。
+重新開這件事時，另開一份 RFC。
+
+1. **raster thread 的預設改成多條**（B）。`--num-raster-threads` 現成，改的是預設值。2026-12-11 想過的設計：
+   - 預設 `(邏輯 CPU 數 / 2).clamp(1, 2)`：照 `style::StylePool::default_num_threads_for` 的寫法，上限 2。2 條拿到 4 條大半的好處，CPU 和記憶體的代價約一半；1 到 3 個邏輯 CPU 的機器照舊一條，CI 的 4 個 CPU 是 2 條。
+   - 對照 Chromium（2026-12-11 讀 `content/browser/gpu/compositor_util.cc` 的 `NumberOfRendererRasterThreads`，`main`）：`NumberOfProcessors() / 2` 夾在 1 和 4 之間，Android 一律 1。它的 renderer 用 GPU raster、不自己畫像素，每多一條便宜得多（這一句照記得的寫）。`LayerTreeSettings::num_raster_threads` 的註解寫「Chromium's renderer has 1 too」，和讀到的不符。
+   - 要先量的：Speedometer 會不會變慢；`cargo test --workspace` 在 4 個 CPU 上的時間。
+   - compositor thread 要不要自己也畫：現在有 pool 時它交出 tile 之後只是等（`ThreadPool::install`），但只有一個 tile 的一輪還是它畫，所以它也有一份 context，兩條 worker 時一個 renderer 最多三份。照 style 的 pool 讓它也下去畫（`ThreadPool::in_place_scope`），「2 條」就是它加一條 worker，多的 context 只有一份，估計閒置的記憶體減半（沒有量）；`--num-raster-threads` 的意思會變成「一共幾條在畫」，和 Chromium 的不同。不建議閒置時放掉 context（多一套機制）。
+   - style 和 raster 不共用一個 pool：兩邊的工作會同時來（main thread 算下一個 frame 的 style 時，compositor thread 在畫這一個的 tile），rayon 沒有優先權，大的 style 重算會讓擋 frame 的 raster 排隊。
+   - 什麼時候值得重新開：慢的機器上量到 1 條時改大小的一輪超過一個 frame，或 raster thread 變便宜（GPU raster）。
+2. **量到瀏覽器平常會被排到節能核心時**，再看 thread 的 QoS（C）。
+3. async raster（tile 的優先順序、checkerboard）：raster 不擋 frame。
+4. GPU raster（RFC 0095 的「GPU raster 的設計」）：拿走 render 和上傳。
+5. 上游的 glyph 快取能用時（RFC 0007 第 46 條）：文字的 strip 不用每個 tile 重算，這是文字這一塊真正的解法。
