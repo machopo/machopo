@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Web Crypto Scenario</title>
+<p id="result">pending</p>
+<script>
+  const hex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+  const reqP = (req) => new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  (async () => {
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    if (!isSecureContext || !(crypto.subtle instanceof SubtleCrypto)) {
+      throw new Error("crypto.subtle unavailable on loopback origin");
+    }
+
+    const digestHex = hex(await crypto.subtle.digest("SHA-256", enc.encode("abc"))).slice(0, 16);
+
+    const iv = new Uint8Array(12);
+    iv[0] = 42;
+    const aes = await crypto.subtle.generateKey(
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"],
+    );
+    const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aes, enc.encode("hello"));
+    const pt = dec.decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aes, ct));
+
+    const ed = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+    const sig = await crypto.subtle.sign("Ed25519", ed.privateKey, enc.encode("msg"));
+    const edOk = await crypto.subtle.verify("Ed25519", ed.publicKey, sig, enc.encode("msg"));
+
+    const alice = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+    const bob = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+    const s1 = hex(await crypto.subtle.deriveBits({ name: "ECDH", public: bob.publicKey }, alice.privateKey, 256));
+    const s2 = hex(await crypto.subtle.deriveBits({ name: "ECDH", public: alice.publicKey }, bob.privateKey, 256));
+
+    const cloned = structuredClone(aes);
+    if (!(cloned instanceof CryptoKey) || cloned === aes) {
+      throw new Error("structuredClone did not return a distinct CryptoKey");
+    }
+    const clonePt = dec.decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, cloned, ct));
+
+    const fromPort = await new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port2.onmessage = (ev) => resolve(ev.data);
+      ch.port1.postMessage(aes);
+    });
+    if (!(fromPort instanceof CryptoKey) || fromPort === aes) {
+      throw new Error("MessageChannel did not deliver a distinct CryptoKey");
+    }
+    const portPt = dec.decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, fromPort, ct));
+
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open("scenario-webcrypto", 1);
+      req.onupgradeneeded = () => {
+        req.result.createObjectStore("keys");
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const wtx = db.transaction("keys", "readwrite");
+    wtx.objectStore("keys").put(aes, "primary");
+    await new Promise((resolve, reject) => {
+      wtx.oncomplete = resolve;
+      wtx.onabort = () => reject(wtx.error || new Error("write aborted"));
+    });
+    const stored = await reqP(db.transaction("keys", "readonly").objectStore("keys").get("primary"));
+    db.close();
+    if (!(stored instanceof CryptoKey) || stored === aes) {
+      throw new Error("IndexedDB did not return a distinct CryptoKey");
+    }
+    const idbPt = dec.decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, stored, ct));
+
+    document.getElementById("result").textContent =
+      `digest=${digestHex} gcm=${pt} ed=${edOk} ecdh=${s1 === s2} clone=${cloned.extractable}:${clonePt} port=${fromPort.extractable}:${portPt} idb=${stored.extractable}:${idbPt}`;
+  })().catch((err) => {
+    document.getElementById("result").textContent = `ERR:${err.name}:${err.message}`;
+  });
+</script>

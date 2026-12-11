@@ -1,0 +1,14 @@
+# about:demo's inline Web Crypto panel (getRandomValues and opaque-origin
+# withholding of crypto.subtle) plus a loopback HTTP page (potentially
+# trustworthy tuple origin) exercising digest, AES-GCM, Ed25519, ECDH, and
+# non-extractable CryptoKey round-trips via structuredClone, MessageChannel,
+# and IndexedDB.
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #crypto-demo
+click #crypto-check-btn
+wait-text #crypto-note "random=16B, secure=false, subtle=false"
+navigate-paused pages/web-crypto.html 65536 0
+wait-loaded
+wait-text #result "digest=ba7816bf8f01cfea gcm=hello ed=true ecdh=true clone=false:hello port=false:hello idb=false:hello"

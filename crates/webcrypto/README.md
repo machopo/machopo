@@ -10,6 +10,7 @@
 - `symmetric`：實作 `AES-GCM`（12-byte IV、128-bit tag）、`AES-CBC`、`AES-CTR`（兩段切分實作 1–128 bit 右側 counter wrap）、`AES-KW`（Key Wrap）、`HMAC`（任意正整數 bit `length`，產生上限 1 MiB）、`HKDF` 與 `PBKDF2`，並作為 `encrypt`／`decrypt`／`sign`／`verify`／`generate_key`／`derive_bits`／`derive_key`／`import_key`／`export_key`／`wrap_key`／`unwrap_key` 的統一分派入口。刻意拒絕 192-bit AES（`OperationError`）。
 - `asymmetric`：實作 `RSASSA-PKCS1-v1_5`、`RSA-PSS`、`RSA-OAEP`（統一模數範圍 `2048..=8192` bits）、`ECDSA`（5／12 簽章、經 DER 轉碼支援 11／12 驗簽）、`ECDH`（含非位元組對齊 bit 截斷遮罩與 SEC1 壓縮公鑰正規化）、`Ed25519`（拒絕 8 個小階扭轉點、JWK 匯出附 `alg: "Ed25519"`）與 `X25519`（拒絕全零共享密鑰）。
 - `jwk`：完整 18 欄位的 `JsonWebKey`（含 `RsaOtherPrimesInfo`）、嚴格無 padding base64url（及 `Base64urlUInt`／定長）編解碼、`use`／`key_ops`（含重複項檢查）／`ext` 共通驗證，以及僅供 `wrapKey`／`unwrapKey` 使用的 UTF-8 JSON（無 BOM、嚴格型別）序列化與解析。
+- `serialize`：版本 1 的緊湊 little-endian `CryptoKey` 二進位編解碼器（`EncodedKey` 於 `Drop` 時以 `zeroize` 清除並在 `Debug` 輸出中遮蔽，`encode_key_data`／`decode_key_data`），供 HTML structured serialization 與 IndexedDB 複用；解碼端嚴格重驗版本、欄位範圍、演算法與金鑰材料一致性並拒絕尾端殘餘 bytes。
 - `CryptoOp`、`CryptoResult`、`CryptoError`、`CryptoErrorKind`、`CryptoJob`：呼叫端同步依 WebIDL 字典順序正規化並複製輸入快照後交給背景執行緒 `CryptoWorker` 的純資料訊息。
 - `execute(op)`：於背景執行緒呼叫 `aws-lc-rs` 執行全部 12 個 `SubtleCrypto` 操作。
 

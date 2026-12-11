@@ -11,8 +11,10 @@
 //! cluster reads (another's: a `messageerror`), as a new
 //! `SharedArrayBuffer` of the same memory. A `DOMException` (WebIDL's `[Serializable]`) is
 //! written as its name and message, a `QuotaExceededError` as its message,
-//! quota and amount requested, each read back as a new one of the realm
-//! where it is read (Blink's). Any other platform object is
+//! quota and amount requested, and a `CryptoKey` as a length-prefixed versioned
+//! binary payload produced by `webcrypto::encode_key_data` (re-validated on
+//! read by `webcrypto::decode_key_data`), each read back as a new one of the
+//! realm where it is read (Blink's). Any other platform object is
 //! a `DataCloneError`.
 
 use std::any::Any;
@@ -24,12 +26,14 @@ use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 use crate::state::{self, Scope};
 
 /// The tags host objects are written after: a transferred port, a
-/// `DOMException`, a `QuotaExceededError`, a serialized `Blob` or `File`
-/// (indexed into the out-of-band side table), a serialized or transferred
-/// `ImageBitmap`, and a transferred `OffscreenCanvas`.
+/// `DOMException`, a `QuotaExceededError`, an inline serialized `CryptoKey`, a
+/// serialized `Blob` or `File` (indexed into the out-of-band side table), a
+/// serialized or transferred `ImageBitmap`, and a transferred
+/// `OffscreenCanvas`.
 const PORT_TAG: u32 = b'M' as u32;
 const DOM_EXCEPTION_TAG: u32 = b'x' as u32;
 const QUOTA_EXCEEDED_ERROR_TAG: u32 = b'q' as u32;
+const CRYPTO_KEY_TAG: u32 = b'K' as u32;
 const BLOB_INDEX_TAG: u32 = b'b' as u32;
 const IMAGE_BITMAP_TAG: u32 = b'B' as u32;
 const OFFSCREEN_CANVAS_TAG: u32 = b'O' as u32;
@@ -115,6 +119,57 @@ fn read_dom_exception<'s>(
         let requested = read_number(input)?;
         crate::exception::new_quota_exceeded_error(&mut scope, &message, quota, requested)
     }
+}
+
+/// Writes `object` if it is a `CryptoKey` (`[Serializable]`), returning
+/// `Some(true)` on success, `Some(false)` for any other object, or `None`
+/// after throwing `DataCloneError` when encoding fails.
+fn write_crypto_key(
+    scope: &mut v8::PinScope<'_, '_>,
+    object: v8::Local<'_, v8::Object>,
+    out: &dyn ValueSerializerHelper,
+) -> Option<bool> {
+    if !bindings::is_wrapper::<dom::CryptoKey>(scope, object.into()) {
+        return Some(false);
+    }
+    let data = state::scope(scope).and_then(|mut dom_scope| {
+        let (state, mut no_gc) = dom_scope.state();
+        state.dom.read(|cx| {
+            let key = no_gc.unwrap::<dom::CryptoKey>(cx.gc, object)?;
+            Some(cx.crypto_key_data(key))
+        })
+    });
+    let Some(encoded) = data.as_deref().and_then(webcrypto::encode_key_data) else {
+        throw_data_clone_error(scope, "A CryptoKey object could not be cloned.");
+        return None;
+    };
+    let Ok(length) = u32::try_from(encoded.as_ref().len()) else {
+        throw_data_clone_error(scope, "A CryptoKey object is too large to clone.");
+        return None;
+    };
+    out.write_uint32(CRYPTO_KEY_TAG);
+    out.write_uint32(length);
+    out.write_raw_bytes(encoded.as_ref());
+    Some(true)
+}
+
+/// Reads an inline serialized `CryptoKey`, rejecting truncated or tampered
+/// payloads with `None` and wrapping valid keys in the current realm.
+fn read_crypto_key<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    input: &dyn ValueDeserializerHelper,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let mut length = 0;
+    if !input.read_uint32(&mut length) {
+        return None;
+    }
+    let bytes = input.read_raw_bytes(usize::try_from(length).ok()?)?;
+    let data = webcrypto::decode_key_data(bytes)?;
+    let mut scope = state::scope(scope)?;
+    Some(crate::crypto::wrap_key_data(
+        &mut scope,
+        std::sync::Arc::new(data),
+    ))
 }
 
 /// One transferred `ArrayBuffer` held inside a [`SerializedMessage`]:
@@ -503,6 +558,9 @@ impl v8::ValueSerializerImpl for ForMessage<'_> {
         if write_dom_exception(scope, object, value_serializer) {
             return Some(true);
         }
+        if write_crypto_key(scope, object, value_serializer)? {
+            return Some(true);
+        }
         let place = self
             .ports
             .iter()
@@ -746,6 +804,9 @@ impl v8::ValueDeserializerImpl for FromMessage {
         }
         if tag == DOM_EXCEPTION_TAG || tag == QUOTA_EXCEEDED_ERROR_TAG {
             return read_dom_exception(scope, tag, value_deserializer);
+        }
+        if tag == CRYPTO_KEY_TAG {
+            return read_crypto_key(scope, value_deserializer);
         }
         if !value_deserializer.read_uint32(&mut place) {
             return None;

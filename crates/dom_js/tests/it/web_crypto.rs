@@ -1,8 +1,7 @@
 //! Web Cryptography API (`crypto.subtle`, `SubtleCrypto`, `CryptoKey`) surface,
-//! `[SecureContext]` exposure across windows and workers, `digest()` semantics
-//! (including argument-order mutations/detaches and immediate submission),
-//! placeholder rejection for remaining methods, and lazy cached `CryptoKey`
-//! attributes.
+//! `[SecureContext]` exposure across windows and workers, argument-order
+//! mutations/detaches, immediate job submission, symmetric/asymmetric flows,
+//! lazy cached `CryptoKey` attributes, and `[Serializable]` cloning.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -629,5 +628,57 @@ fn asymmetric_rsa_ec_okp_and_webidl_dictionary_order() {
     assert_eq!(
         read_log(&mut engine),
         "rsaOrder:name,modulusLength,publicExponent,hash / rsa:true:false:true:ok / checks:TypeError:NotSupportedError:TypeError:true:Ed25519:6 / allJwk:alg,crv,d,dp,dq,e,ext,k,key_ops,kty,n,oth,p,q,qi,use,x,y"
+    );
+}
+
+#[test]
+fn crypto_key_structured_clone_and_message_channel_preserve_metadata_and_reject_transfer() {
+    let mut engine = new_window(true, true);
+    eval_script(
+        &mut engine,
+        "(async () => {
+           const msg = new TextEncoder().encode('clone secret');
+           const iv = new Uint8Array(12);
+           iv[3] = 9;
+           const aes = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['decrypt', 'encrypt']);
+           const clonedAes = structuredClone(aes);
+           const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aes, msg);
+           const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, clonedAes, ct);
+           const pair = structuredClone([aes, aes]);
+           log.push('aes:' + (clonedAes instanceof CryptoKey) + ':' + (clonedAes !== aes) + ':' + clonedAes.type + ':' + clonedAes.extractable + ':' + (clonedAes.algorithm !== aes.algorithm) + ':' + clonedAes.algorithm.name + ':' + clonedAes.algorithm.length + ':' + Object.isFrozen(clonedAes.usages) + ':' + clonedAes.usages.join(',') + ':' + (pair[0] === pair[1]) + ':' + new TextDecoder().decode(pt));
+
+           const hmac = await crypto.subtle.importKey('raw', new Uint8Array([0x12, 0x34]), { name: 'HMAC', hash: 'SHA-256', length: 12 }, true, ['sign', 'verify']);
+           const clonedHmac = structuredClone(hmac);
+           const sig = await crypto.subtle.sign('HMAC', hmac, msg);
+           const hmacOk = await crypto.subtle.verify('HMAC', clonedHmac, sig, msg);
+           log.push('hmac:' + clonedHmac.extractable + ':' + clonedHmac.algorithm.length + ':' + hmacOk);
+
+           const ed = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+           const clonedEd = structuredClone(ed);
+           const edSig = await crypto.subtle.sign('Ed25519', clonedEd.privateKey, msg);
+           const edOk = await crypto.subtle.verify('Ed25519', ed.publicKey, edSig, msg);
+           log.push('ed:' + edOk);
+
+           const received = await new Promise((resolve) => {
+             const ch = new MessageChannel();
+             ch.port2.onmessage = (ev) => resolve(ev.data);
+             ch.port1.postMessage(aes);
+           });
+           const ptPort = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, received, ct);
+           log.push('port:' + (received !== aes) + ':' + received.extractable + ':' + new TextDecoder().decode(ptPort));
+
+           let transferErr = 'none';
+           try {
+             structuredClone(aes, { transfer: [aes] });
+           } catch (e) {
+             transferErr = e.name;
+           }
+           log.push('transfer:' + transferErr);
+         })().catch((e) => log.push('ERR:' + e.name + ':' + e.message));",
+    );
+    drain_crypto_and_tasks(&mut engine);
+    assert_eq!(
+        read_log(&mut engine),
+        "aes:true:true:secret:false:true:AES-GCM:256:true:encrypt,decrypt:true:clone secret / hmac:true:12:true / ed:true / port:true:false:clone secret / transfer:DataCloneError"
     );
 }

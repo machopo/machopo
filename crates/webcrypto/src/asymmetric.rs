@@ -42,14 +42,14 @@ const RSA_OAEP_PRIVATE_USAGES: KeyUsages = KeyUsages::DECRYPT.union(KeyUsages::U
 const ECDH_PRIVATE_USAGES: KeyUsages = KeyUsages::DERIVE_KEY.union(KeyUsages::DERIVE_BITS);
 
 impl RsaAlgorithm {
-    const fn public_usages(self) -> KeyUsages {
+    pub(crate) const fn public_usages(self) -> KeyUsages {
         match self {
             Self::RsassaPkcs1v15 | Self::RsaPss => KeyUsages::VERIFY,
             Self::RsaOaep => RSA_OAEP_PUBLIC_USAGES,
         }
     }
 
-    const fn private_usages(self) -> KeyUsages {
+    pub(crate) const fn private_usages(self) -> KeyUsages {
         match self {
             Self::RsassaPkcs1v15 | Self::RsaPss => KeyUsages::SIGN,
             Self::RsaOaep => RSA_OAEP_PRIVATE_USAGES,
@@ -166,14 +166,14 @@ impl EcCurve {
 }
 
 impl EcAlgorithm {
-    const fn public_usages(self) -> KeyUsages {
+    pub(crate) const fn public_usages(self) -> KeyUsages {
         match self {
             Self::Ecdsa => KeyUsages::VERIFY,
             Self::Ecdh => KeyUsages::EMPTY,
         }
     }
 
-    const fn private_usages(self) -> KeyUsages {
+    pub(crate) const fn private_usages(self) -> KeyUsages {
         match self {
             Self::Ecdsa => KeyUsages::SIGN,
             Self::Ecdh => ECDH_PRIVATE_USAGES,
@@ -196,14 +196,14 @@ impl OkpAlgorithm {
         }
     }
 
-    const fn public_usages(self) -> KeyUsages {
+    pub(crate) const fn public_usages(self) -> KeyUsages {
         match self {
             Self::Ed25519 => KeyUsages::VERIFY,
             Self::X25519 => KeyUsages::EMPTY,
         }
     }
 
-    const fn private_usages(self) -> KeyUsages {
+    pub(crate) const fn private_usages(self) -> KeyUsages {
         match self {
             Self::Ed25519 => KeyUsages::SIGN,
             Self::X25519 => ECDH_PRIVATE_USAGES,
@@ -348,7 +348,7 @@ fn parse_curve(name: &str) -> Result<EcCurve, CryptoError> {
 /// Validates a SEC1 uncompressed (`0x04 || x || y`) or compressed
 /// (`0x02`/`0x03 || x`) elliptic-curve point on `curve` and normalizes it to
 /// the canonical uncompressed form via `aws-lc-rs`.
-fn canonicalize_ec_point(curve: EcCurve, point: &[u8]) -> Result<Vec<u8>, CryptoError> {
+pub(crate) fn canonicalize_ec_point(curve: EcCurve, point: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let coord = curve.coord_len();
     let uncompressed_len = coord.saturating_mul(2).saturating_add(1);
     let compressed_len = coord.saturating_add(1);
@@ -388,7 +388,10 @@ fn left_pad_scalar(bytes: &[u8], width: usize) -> Result<Vec<u8>, CryptoError> {
     Ok(out)
 }
 
-fn derive_ec_public_point(curve: EcCurve, scalar: &[u8]) -> Result<Vec<u8>, CryptoError> {
+pub(crate) fn derive_ec_public_point(
+    curve: EcCurve,
+    scalar: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
     let priv_key = agreement::PrivateKey::from_private_key(curve.aws_lc_agreement(), scalar)
         .map_err(|_| CryptoError::data("Invalid EC private key scalar."))?;
     let pub_key = priv_key
@@ -399,7 +402,10 @@ fn derive_ec_public_point(curve: EcCurve, scalar: &[u8]) -> Result<Vec<u8>, Cryp
     Ok(raw.as_ref().to_vec())
 }
 
-fn derive_okp_public(algorithm: OkpAlgorithm, seed: &[u8; 32]) -> Result<[u8; 32], CryptoError> {
+pub(crate) fn derive_okp_public(
+    algorithm: OkpAlgorithm,
+    seed: &[u8; 32],
+) -> Result<[u8; 32], CryptoError> {
     match algorithm {
         OkpAlgorithm::Ed25519 => {
             let pair = Ed25519KeyPair::from_seed_unchecked(seed)
@@ -980,7 +986,7 @@ pub fn generate_okp(
     ))
 }
 
-fn build_rsa_public_key(
+pub(crate) fn build_rsa_public_key(
     algorithm: RsaAlgorithm,
     hash: HashAlgorithm,
     n: &[u8],
@@ -1008,7 +1014,7 @@ fn build_rsa_public_key(
     ))
 }
 
-fn build_rsa_private_key(
+pub(crate) fn build_rsa_private_key(
     algorithm: RsaAlgorithm,
     hash: HashAlgorithm,
     parts: &RsaPrivateDer<'_>,

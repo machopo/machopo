@@ -9,7 +9,7 @@
 | 第 1 段：骨架、背景執行緒 `CryptoWorker` 與 `digest()` | ✅ 已完成 | 2026-12-11 |
 | 第 2 段：對稱演算法與 KDF | ✅ 已完成 | 2026-12-11 |
 | 第 3 段：非對稱演算法 | ✅ 已完成 | 2026-12-11 |
-| 第 4 段：`CryptoKey` 序列化、示範／情境、WPT 納管與收尾 | 待開始 | |
+| 第 4 段：`CryptoKey` 序列化、示範／情境、WPT 納管與收尾 | ✅ 已完成 | 2026-12-11 |
 
 ## 驗收
 
@@ -25,6 +25,10 @@
 | 嚴格 DER 拒絕 indefinite／非最短／前導零長度、負數與冗餘前導零 `INTEGER`、非零 unused-bits `BIT STRING`、trailing bytes、Ed25519 `NULL` 參數、PKCS#8 v1 `[1]` publicKey、RSA SPKI 缺 `NULL` 與 ECDSA P1363 轉 DER；`ECDSA` 跨雜湊驗簽（11／12）、`ECDH` 壓縮公鑰正規化與非位元組對齊 bit 截斷遮罩、`Ed25519` 拒絕 8 個小階扭轉點（`A` 與 `R`）與 JWK `alg: "Ed25519"`、`X25519` 拒絕全零共享密鑰；`RSA-OAEP`（含 `label`）、`RSA-PSS`（`saltLength` 超限先於 `NotSupportedError`）、`RSASSA-PKCS1-v1_5`（2048–8192 bits，`SHA-1` 可匯入、簽章回 `NotSupportedError`）、`Base64urlUInt` 前導零與 `oth` 拒絕 | `cargo test -p webcrypto` |
 | 端對端 `RSA-OAEP`（驗證 `RsaHashedKeyGenParams` 繼承字典序與 `publicExponent` 延後複製及 `Uint8Array` 型別檢查）、`ECDSA`（`namedCurve` 區分大小寫）、`ECDH`（非 `CryptoKey` `public` 拒絕 `TypeError`）、`Ed25519` 簽驗與 JWK 匯出（`alg: "Ed25519"`），以及完整 18 個 `JsonWebKey` 成員 WebIDL 字典序 | `cargo test -p dom_js --test it web_crypto::` |
 | 上游 `WebCryptoAPI/` 第 3 段已納管 39 個測試檔（120 tests，Window／Worker） | `python3 scripts/test.py wpt --processes 8 WebCryptoAPI/` |
+| 版本 1 `CryptoKey` 二進位編解碼往返（`AES-GCM` 非匯出、非位元組對齊 12-bit `HMAC`、`HKDF`、`RSA-2048` 公私鑰、`ECDSA` `P-256` 公私鑰、`Ed25519`、`X25519`）、`EncodedKey` 除錯輸出遮蔽與 `Drop` 清零，以及版本錯誤、非法 `key_type`／`extractable`、可匯出 `HKDF`、空用途、長度不符、RSA 模數／公鑰指數不符與損毀 PKCS#8、EC 非 `0x04` 前綴／離曲線點／衍伸公鑰不符、OKP 衍伸公鑰不符、所有截斷前綴與尾端殘餘 byte 拒絕 | `cargo test -p webcrypto` |
+| `CryptoKey` 經 `structuredClone`（含非匯出 `AES-GCM`、12-bit `HMAC`、`Ed25519` 金鑰對、獨立 `algorithm` 快取與凍結 `usages`、共享參照 `[aes, aes]` 身分保留及跨複本互通）與 `MessageChannel` 傳遞，並確認 `{ transfer: [aes] }` 丟出 `DataCloneError` | `cargo test -p dom_js --test it web_crypto::` |
+| `about:demo` `#crypto-demo` 面板（驗證 `crypto.getRandomValues()` 與 opaque origin 隱藏 `crypto.subtle`）與 loopback HTTP 頁面端對端執行 `digest`、`AES-GCM`、`Ed25519`、`ECDH` 及非匯出 `CryptoKey` 經 `structuredClone`、`MessageChannel`、IndexedDB 往返（同時回歸 `demo-script`） | `python3 scripts/test.py scenarios web-crypto demo-script` |
+| 上游 `WebCryptoAPI/` 第 4 段最終納管 60 個核心測試檔（184 tests，含 12 支核心 `serialization/` 與 9 支具永久 `AES-192`／`1A`／`3-3A` baseline 之核心功能檔，Window／Worker） | `python3 scripts/test.py wpt --no-build --processes 8 WebCryptoAPI/` |
 
 ## 做過的檢查
 
@@ -113,3 +117,32 @@
   - 修補上述 2 處 `Ed25519` 問題後，新納管 **20 支零 `.ini` 全過檔案**至 `tests/wpt/include.txt`：`derive_bits_keys/{cfrg_curves_bits_curve25519,cfrg_curves_keys_curve25519,derive_key_and_encrypt,derived_bits_length,ecdh_bits,ecdh_keys}`、`encrypt_decrypt/rsa_oaep`、`generateKey/successes_{ECDH,ECDSA,Ed25519,RSA-OAEP,RSA-PSS,RSASSA-PKCS1-v1_5,X25519}`、`import_export/{ec_importKey,okp_importKey_Ed25519,okp_importKey_X25519}`、`sign_verify/{eddsa_curve25519,eddsa_small_order_points,hmac}`。
   - 重跑已納管的 `WebCryptoAPI/` 全目錄（39 支檔案、`python3 scripts/test.py wpt --processes 8 WebCryptoAPI/`）：**7,683 checks（7,563 subtests、120 tests）、7,683 expected、0 unexpected**（10.42s）。
 - **備註**：本段未動到視窗層；其餘具既定 `1A`／`AES-192`／KEM baseline 的檔案與 `serialization/*` 留待第 4 段收尾時統一整理納管，並一併移除 `mutants-1.toml`、`mutants-2.toml`、`mutants-3.toml`。
+
+### 第 4 段（2026-12-11，macOS Apple Silicon）
+
+- **依賴與邊界確認**：未更動 `Cargo.toml`、`Cargo.lock`、`crates/dom_api`、`crates/dom`、`crates/renderer`、`crates/protocol`、`crates/browser`、`crates/net`、`crates/ipc`、`crates/bindings` 或 `crates/viz`（IndexedDB 與跨行程 `SerializedMessage` 直接複用 `crates/dom_js/src/serialize.rs` 的 inline `CRYPTO_KEY_TAG = b'K'`）；零新增 `unsafe`。
+- **實作重點**：
+  - 新增 `crates/webcrypto/src/serialize.rs`（`EncodedKey`、`encode_key_data`、`decode_key_data`）：版本 1 緊湊 little-endian 格式，編碼緩衝自建立即包入 `EncodedKey` 確保提早失敗與正常釋放時皆以 `zeroize` 清零並遮蔽 `Debug` 輸出；解碼端複用 `symmetric` 與 `asymmetric` 既有驗證函式嚴格重驗 `(key_type, extractable, usages, algorithm, material)` 並拒絕尾端殘餘 bytes，保留 `extractable: false` 與 `usages`。
+  - `crates/dom_js/src/serialize.rs` 於 `ForMessage::write_host_object`／`FromMessage::read_host_object`（緊接 `DOM_EXCEPTION_TAG` 旁，不限於訊息模式以同時涵蓋 `serialize_for_storage`／IndexedDB）接上 `CRYPTO_KEY_TAG`，並將 `crates/dom_js/src/crypto.rs` 的 `wrap_key_data` 開放為 `pub(crate)`。
+  - `resources/demo.html` 新增 `#crypto-demo` 面板（沿用無 `class="button"` 寫法，不影響 `demo-script` 的 `TreeWalker` 按鈕清單），並新增 `tests/scenarios/web-crypto.txt` 與 `tests/scenarios/pages/web-crypto.html`（以 `navigate-paused pages/web-crypto.html 65536 0` 透過 `http://127.0.0.1:<port>/` 取得 potentially trustworthy tuple origin，涵蓋 `digest`、`AES-GCM`、`Ed25519`、`ECDH` 與非匯出 `CryptoKey` 經 `structuredClone`、`MessageChannel`、IndexedDB 往返）。
+- **新測試**：
+  - `crates/webcrypto/src/lib.rs`：新增 `key_data_binary_serialization_round_trips_and_rejects_corruption`（累計 12/12 passed，0.07s）。
+  - `crates/dom_js/tests/it/web_crypto.rs`：新增 `crypto_key_structured_clone_and_message_channel_preserve_metadata_and_reject_transfer`（累計 12/12 passed，0.06s）。
+- **情境測試**（`python3 scripts/test.py scenarios web-crypto demo-script`）：**2 runs, 0 failed**（`demo-script`、`web-crypto` 均通過）。
+- **WPT**：
+  - 先以 `python3 scripts/test.py wpt --all --processes 8` 試跑 21 支新檔（12 支核心 `serialization/`＋9 支核心功能檔；64 tests、30,626 subtests、30,690 checks）：全部 8 支非 AES 的 `serialization/` 檔（`ecdh`、`ecdsa`、`ed25519`、`hmac`、`rsa-oaep`、`rsa-pss`、`rsassa-pkcs1-v1_5`、`x25519`）零 `.ini` 全過；4 支 AES 的 `serialization/` 檔僅失敗 `{length: 192, name: AES-*}`（每檔 HTML／Worker 各 1 項）；9 支核心功能檔共計其餘失敗全數經逐條比對確認為 0 項未歸類失敗（3,984/3,984 皆屬既定 `AES-192` 或 `aws-lc-rs` safe API 邊角）。
+  - 將 21 支檔案依字母序加入 `tests/wpt/include.txt`（`WebCryptoAPI/` 累計 **60 支核心測試檔**：40 支零 `.ini`、20 支附原因標頭 `.ini`），16 支僅餘 KEM `KeyUsage` enum 失敗的 `failures_*` 檔與 `.tentative`／`Ed448`／`X448` 檔依決定 `4-2A` 不納管並記錄於 `tests/wpt/README.md`。
+  - 重跑已納管的 `WebCryptoAPI/` 全目錄（`python3 scripts/test.py wpt --no-build --processes 8 WebCryptoAPI/`）：**38,373 checks（38,189 subtests、184 tests）、38,373 expected、0 unexpected**（12.49s）。
+- **Mutation test**（`python3 scripts/test.py mutate rfcs/0193-web-crypto/mutants-4.toml --keep-going`）：**17 / 17 非等價變異 caught**（18 項中唯一 `missed` 的 `serialize_allows_empty_rsa_private_usages` 為等價變異——`crates/webcrypto/src/asymmetric.rs` 的 `build_rsa_private_key` 內部已強制呼叫 `validate_non_empty_usages(usages)?`），跑完後確認 `target/mutate` 已清空、檔案全數還原，並已刪除暫存的 `mutants-1.toml`、`mutants-2.toml`、`mutants-3.toml` 與 `mutants-4.toml`：
+  - `webcrypto::serialize`（15/15 非等價）：`serialize_skips_version_check`、`serialize_accepts_invalid_extractable_byte`、`serialize_drops_extractable_flag_on_encode`、`serialize_allows_extractable_kdf`、`serialize_allows_empty_aes_usages`、`serialize_allows_aes_secret_length_mismatch`、`serialize_skips_hmac_bit_length_validation`、`serialize_allows_rsa_public_modulus_mismatch`、`serialize_allows_rsa_public_exponent_mismatch`、`serialize_allows_rsa_private_modulus_mismatch`、`serialize_allows_rsa_private_exponent_mismatch`、`serialize_skips_ec_public_curve_check`、`serialize_allows_ec_private_mismatched_public_point`、`serialize_allows_okp_private_mismatched_public_key`、`serialize_allows_trailing_bytes`。
+  - `dom_js::serialize`（2/2）：`dom_js_skips_write_crypto_key`、`dom_js_skips_read_crypto_key`。
+- **靜態檢查與格式**：
+  - `cargo fmt` 套用完成並以 `cargo fmt --check` 確認乾淨。
+  - `cargo clippy --workspace --all-targets -- -D warnings`：0 warnings（17.07s）。
+  - `scripts/sanity.py`：`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`（615 docs）全數通過。
+- **Workspace 測試**：
+  - `cargo test --workspace --no-fail-fast`：68 suites，**7,102 passed、2 failed、2 ignored**（`webcrypto` 12/12、`dom_js` 全過；2 項失敗均在 `shell --test it`）：
+    - `blob_registry::indexed_db_blobs_persist_across_reopen_self_copy_delete_and_keypaths`（`open profile 2: InUse`）：單獨重跑通過。
+    - `webdriver::frames_of_another_site_are_worked_in`（`crates/shell/tests/it/webdriver.rs:76:5`，HTTP 400 `element not interactable: the element isn't in view`）：重跑 2 次亦重現；該測頁為靜態跨站 `iframe`＋`<button>`、與 Web Crypto 無關，屬本 repo 既有跨行程 `SynchronizeChildVisualProperties` 時序競態（曾記於 RFC 0154、0157、0162、0163、0166、0172、0178、0183、0184、0186、0189）。
+- **文件同步與備註**：已更新 `docs/limitations.md`、`crates/webcrypto/README.md`、`tests/wpt/README.md`、`rfcs/0193-web-crypto/README.md` 與 `rfcs/README.md`（標記 ✅ 已完成：`2026-12-11`）。本段未動到視窗層；未執行 `bench.py speedometer`。
+- **Rebase 至最新 `main`（`687f1e66`，含 RFC 0192、RFC 0194、RFC 0195 草稿與 `sanity.py docs` 更新）後補跑驗證**：僅解決 `crates/dom_api/src/interfaces.rs` 匯入清單與 `rfcs/README.md` 索引列衝突；`cargo fmt --check` 通過、`scripts/sanity.py` 全部 7 項通過（619 docs）、`cargo clippy --workspace --all-targets -- -D warnings` 0 warnings（40.86s）、受影響與交集 6 個 crate（`webcrypto`、`dom`、`dom_api`、`dom_js`、`dom_wasm`、`renderer`，11 suites）全數通過（1,835 passed、1 ignored，另 `collections::testharness_runs` 因讀取外部 WPT 路徑補跑後 1/1 passed）。

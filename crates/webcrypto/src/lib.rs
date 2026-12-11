@@ -18,6 +18,7 @@
 mod asn1;
 mod asymmetric;
 mod jwk;
+mod serialize;
 mod symmetric;
 
 use std::sync::Arc;
@@ -29,6 +30,7 @@ pub use jwk::{
     JsonWebKey, RsaOtherPrimesInfo, decode_base64url, encode_base64url, parse_jwk_bytes,
     serialize_jwk_bytes,
 };
+pub use serialize::{EncodedKey, decode_key_data, encode_key_data};
 pub use symmetric::MAX_GENERATED_HMAC_KEY_BITS;
 
 /// Canonical hash algorithms recognized by Web Crypto (`SHA-1`, `SHA-256`,
@@ -2418,5 +2420,208 @@ mod tests {
             .kind,
             CryptoErrorKind::Data
         );
+    }
+
+    #[test]
+    fn key_data_binary_serialization_round_trips_and_rejects_corruption() {
+        let assert_round_trip = |key: &KeyData| -> Vec<u8> {
+            let encoded = encode_key_data(key).expect("encode key");
+            let debug = format!("{encoded:?}");
+            assert!(debug.contains("EncodedKey"));
+            assert!(debug.contains(&encoded.as_ref().len().to_string()));
+            let decoded = decode_key_data(encoded.as_ref()).expect("decode key");
+            assert_eq!(decoded.key_type(), key.key_type());
+            assert_eq!(decoded.extractable(), key.extractable());
+            assert_eq!(decoded.usages(), key.usages());
+            assert_eq!(decoded.algorithm(), key.algorithm());
+            assert_eq!(
+                encode_key_data(&decoded).expect("re-encode").as_ref(),
+                encoded.as_ref()
+            );
+            encoded.as_ref().to_vec()
+        };
+
+        let CryptoResult::Key(aes_key) = execute(CryptoOp::ImportKey {
+            format: KeyFormat::Raw,
+            data: ImportKeyData::Bytes(vec![0x42; 16]),
+            algorithm: ImportAlgorithm::Aes(AesAlgorithm::Gcm),
+            extractable: false,
+            usages: KeyUsages::ENCRYPT.union(KeyUsages::DECRYPT),
+        })
+        .unwrap() else {
+            panic!("expected AES key");
+        };
+        let aes_bytes = assert_round_trip(&aes_key);
+        // Debug formatting must never leak raw secret bytes (0x42 = 66).
+        let encoded_aes = encode_key_data(&aes_key).unwrap();
+        assert!(!format!("{encoded_aes:?}").contains("66, 66"));
+
+        // Every truncated prefix and any trailing byte must fail decoding.
+        for prefix_len in 0..aes_bytes.len() {
+            assert!(decode_key_data(&aes_bytes[..prefix_len]).is_none());
+        }
+        let mut with_trailing = aes_bytes.clone();
+        with_trailing.push(0);
+        assert!(decode_key_data(&with_trailing).is_none());
+
+        // Header field mutations on AES key: [version, key_type, extractable, usages, alg, len_lo, len_hi, mat, secret_len(4), secret(16)].
+        for (idx, bad) in [
+            (0, 2u8),
+            (1, 0),
+            (1, 4),
+            (1, 1),
+            (2, 2),
+            (3, 0),
+            (3, KeyUsages::SIGN.bits()),
+            (4, 99),
+            (5, 192),
+            (7, 2),
+        ] {
+            let mut mutated = aes_bytes.clone();
+            mutated[idx] = bad;
+            assert!(
+                decode_key_data(&mutated).is_none(),
+                "expected rejection at byte {idx} = {bad}"
+            );
+        }
+        // AES secret length mismatch (header says 128 bits = 16 bytes, payload says 15 bytes).
+        let mut short_aes_secret = aes_bytes[..aes_bytes.len() - 1].to_vec();
+        short_aes_secret[8..12].copy_from_slice(&15u32.to_le_bytes());
+        assert!(decode_key_data(&short_aes_secret).is_none());
+
+        // HMAC with non-byte-aligned explicit bit length (12 bits stored in 2 bytes).
+        let CryptoResult::Key(hmac_key) = execute(CryptoOp::ImportKey {
+            format: KeyFormat::Raw,
+            data: ImportKeyData::Bytes(vec![0xAB, 0xCD]),
+            algorithm: ImportAlgorithm::Hmac {
+                hash: HashAlgorithm::Sha256,
+                length: Some(12),
+            },
+            extractable: true,
+            usages: KeyUsages::SIGN,
+        })
+        .unwrap() else {
+            panic!("expected HMAC key");
+        };
+        let hmac_bytes = assert_round_trip(&hmac_key);
+        // [version(0), type(1), ext(2), usages(3), alg(4), hash(5), length(6..10), ...]
+        let mut bad_hmac_len = hmac_bytes;
+        bad_hmac_len[6..10].copy_from_slice(&8u32.to_le_bytes());
+        assert!(decode_key_data(&bad_hmac_len).is_none());
+
+        // HKDF must remain non-extractable.
+        let CryptoResult::Key(hkdf_key) = execute(CryptoOp::ImportKey {
+            format: KeyFormat::Raw,
+            data: ImportKeyData::Bytes(vec![1, 2, 3, 4]),
+            algorithm: ImportAlgorithm::Hkdf,
+            extractable: false,
+            usages: KeyUsages::DERIVE_BITS,
+        })
+        .unwrap() else {
+            panic!("expected HKDF key");
+        };
+        let mut hkdf_bytes = assert_round_trip(&hkdf_key);
+        hkdf_bytes[2] = 1;
+        assert!(decode_key_data(&hkdf_bytes).is_none());
+
+        // RSA-2048 public (empty usages allowed) and private (empty usages rejected).
+        let CryptoResult::KeyPair {
+            public_key: rsa_pub,
+            private_key: rsa_priv,
+        } = execute(CryptoOp::GenerateKey {
+            algorithm: GenerateAlgorithm::RsaHashed {
+                algorithm: RsaAlgorithm::RsassaPkcs1v15,
+                modulus_length: 2048,
+                public_exponent: vec![0x01, 0x00, 0x01],
+                hash: HashAlgorithm::Sha256,
+            },
+            extractable: true,
+            usages: KeyUsages::SIGN,
+        })
+        .unwrap()
+        else {
+            panic!("expected RSA key pair");
+        };
+        let rsa_pub_bytes = assert_round_trip(&rsa_pub);
+        // [version(0), type(1), ext(2), usages(3), alg(4), hash(5), mod_bits(6..10), exp_len(10..14), exp(14..17), ...]
+        let mut bad_rsa_pub_bits = rsa_pub_bytes.clone();
+        bad_rsa_pub_bits[6..10].copy_from_slice(&2047u32.to_le_bytes());
+        assert!(decode_key_data(&bad_rsa_pub_bits).is_none());
+        let mut bad_rsa_pub_exp = rsa_pub_bytes;
+        bad_rsa_pub_exp[16] = 0x03;
+        assert!(decode_key_data(&bad_rsa_pub_exp).is_none());
+
+        let rsa_priv_bytes = assert_round_trip(&rsa_priv);
+        let mut empty_rsa_priv_usages = rsa_priv_bytes.clone();
+        empty_rsa_priv_usages[3] = 0;
+        assert!(decode_key_data(&empty_rsa_priv_usages).is_none());
+        let mut bad_rsa_priv_bits = rsa_priv_bytes.clone();
+        bad_rsa_priv_bits[6..10].copy_from_slice(&2047u32.to_le_bytes());
+        assert!(decode_key_data(&bad_rsa_priv_bits).is_none());
+        let mut bad_rsa_priv_exp = rsa_priv_bytes.clone();
+        bad_rsa_priv_exp[16] = 0x03;
+        assert!(decode_key_data(&bad_rsa_priv_exp).is_none());
+        let mut corrupt_rsa_pkcs8 = rsa_priv_bytes;
+        let last = corrupt_rsa_pkcs8.len() - 1;
+        corrupt_rsa_pkcs8[last] ^= 0xFF;
+        assert!(decode_key_data(&corrupt_rsa_pkcs8).is_none());
+
+        // ECDSA P-256 public and private.
+        let CryptoResult::KeyPair {
+            public_key: ec_pub,
+            private_key: ec_priv,
+        } = execute(CryptoOp::GenerateKey {
+            algorithm: GenerateAlgorithm::Ec {
+                algorithm: EcAlgorithm::Ecdsa,
+                named_curve: "P-256".to_owned(),
+            },
+            extractable: false,
+            usages: KeyUsages::SIGN.union(KeyUsages::VERIFY),
+        })
+        .unwrap()
+        else {
+            panic!("expected EC key pair");
+        };
+        let ec_pub_bytes = assert_round_trip(&ec_pub);
+        // [version(0), type(1), ext(2), usages(3), alg(4), curve(5), mat(6), len(7..11), 0x04(11), x(32), y(32)]
+        let mut bad_ec_prefix = ec_pub_bytes.clone();
+        bad_ec_prefix[11] = 0x02;
+        assert!(decode_key_data(&bad_ec_prefix).is_none());
+        let mut off_curve_ec = ec_pub_bytes;
+        let last = off_curve_ec.len() - 1;
+        off_curve_ec[last] ^= 0x01;
+        assert!(decode_key_data(&off_curve_ec).is_none());
+
+        let mut bad_ec_priv_pub = assert_round_trip(&ec_priv);
+        let last = bad_ec_priv_pub.len() - 1;
+        bad_ec_priv_pub[last] ^= 0x01;
+        assert!(decode_key_data(&bad_ec_priv_pub).is_none());
+
+        // Ed25519 and X25519 public and private.
+        for (okp, usages) in [
+            (
+                OkpAlgorithm::Ed25519,
+                KeyUsages::SIGN.union(KeyUsages::VERIFY),
+            ),
+            (OkpAlgorithm::X25519, KeyUsages::DERIVE_BITS),
+        ] {
+            let CryptoResult::KeyPair {
+                public_key,
+                private_key,
+            } = execute(CryptoOp::GenerateKey {
+                algorithm: GenerateAlgorithm::Okp(okp),
+                extractable: false,
+                usages,
+            })
+            .unwrap()
+            else {
+                panic!("expected OKP key pair");
+            };
+            assert_round_trip(&public_key);
+            let mut bad_priv = assert_round_trip(&private_key);
+            let last = bad_priv.len() - 1;
+            bad_priv[last] ^= 0x01;
+            assert!(decode_key_data(&bad_priv).is_none());
+        }
     }
 }

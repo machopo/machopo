@@ -34,14 +34,14 @@ const MAX_PBKDF2_DERIVED_BYTES: usize = 16 * 1024 * 1024;
 
 const AES_BLOCK_BYTES: usize = 16;
 
-const AES_CIPHER_USAGES: KeyUsages = KeyUsages::ENCRYPT
+pub(crate) const AES_CIPHER_USAGES: KeyUsages = KeyUsages::ENCRYPT
     .union(KeyUsages::DECRYPT)
     .union(KeyUsages::WRAP_KEY)
     .union(KeyUsages::UNWRAP_KEY);
 
-const AES_KW_USAGES: KeyUsages = KeyUsages::WRAP_KEY.union(KeyUsages::UNWRAP_KEY);
-const HMAC_USAGES: KeyUsages = KeyUsages::SIGN.union(KeyUsages::VERIFY);
-const KDF_USAGES: KeyUsages = KeyUsages::DERIVE_KEY.union(KeyUsages::DERIVE_BITS);
+pub(crate) const AES_KW_USAGES: KeyUsages = KeyUsages::WRAP_KEY.union(KeyUsages::UNWRAP_KEY);
+pub(crate) const HMAC_USAGES: KeyUsages = KeyUsages::SIGN.union(KeyUsages::VERIFY);
+pub(crate) const KDF_USAGES: KeyUsages = KeyUsages::DERIVE_KEY.union(KeyUsages::DERIVE_BITS);
 
 fn random_bytes(len: usize) -> Result<Vec<u8>, CryptoError> {
     let mut bytes = vec![0u8; len];
@@ -120,7 +120,10 @@ fn validate_aes_import_bytes(len: usize) -> Result<u16, CryptoError> {
     }
 }
 
-fn validate_hmac_import_length(byte_len: usize, explicit: Option<u32>) -> Result<u32, CryptoError> {
+pub(crate) fn validate_hmac_import_length(
+    byte_len: usize,
+    explicit: Option<u32>,
+) -> Result<u32, CryptoError> {
     if byte_len == 0 {
         return Err(CryptoError::data("HMAC key data must not be empty."));
     }

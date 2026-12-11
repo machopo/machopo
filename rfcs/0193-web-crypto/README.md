@@ -1,7 +1,7 @@
 # RFC 0193：Web Crypto API（`crypto.subtle`）
 
 - 開始日期：2026-12-11
-- 狀態：🚧 已排程：2026-12-11
+- 狀態：✅ 已完成：2026-12-11
 - 細節：無（主要設計選項與取捨目前收錄於本檔，實作期間若有實測補充再拆出）
 
 ## 摘要
@@ -81,7 +81,7 @@ const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, dat
    - 於 `crates/dom/src/window.rs` 新增 crypto 完成用的 `ElementTaskKind` 變體（第 1 段依最新 `main` 遞增常數）。
 3. **`crates/dom_api`**
    - 於 `crates/dom_api/src/interfaces.rs` 宣告 `#[secure_context]` 的 `Crypto.subtle`、`SubtleCrypto`（12 個回傳 `Promise` 的方法）與 `CryptoKey`（`type`、`extractable`、`algorithm`、`usages`）。
-   - 新增引擎無關的窄 host trait（供 `Window` 與 `Worker` 引擎共用於提交 `CryptoOp` 並回傳結果），複用既有 `BufferSourceArg` 延後快照複製底座（確保拒絕 resizable／`SharedArrayBuffer` 並反映前序參數 getter 的副作用）。
+   - 直接複用 `dom` 的 `Dom::set_crypto_submitter` 即時推入回呼（搭配 `Dom::when_defined` 與 `ElementTaskKind::Crypto`，供 `Window` 與 `Worker` 引擎共用於提交 `CryptoOp` 並回傳結果，詳見決定 `1-2A2`），並複用既有 `BufferSourceArg` 延後快照複製底座（確保拒絕 resizable／`SharedArrayBuffer` 並反映前序參數 getter 的副作用）。
    - 同步驗證 `CryptoKey` 權限、複製輸入 bytes，產生 pending request id 並透過 host 交給背景執行緒；待背景完成回呼時排入對應 execution context 的 task 以 settle Promise。
 4. **`crates/dom_js`（決定 5A）**
    - 實作 `AlgorithmIdentifier` 與 `JsonWebKey` 字典／union 的讀取與轉送，並將 `SubtleCrypto` 呼叫期間的所有同步轉換錯誤轉成 rejected `Promise`（依 WebIDL promise-returning operation 語意）。
@@ -156,11 +156,12 @@ const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, dat
 - **3-1A**（2026-12-11）：自寫嚴格最小長度 DER 模組 `crates/webcrypto/src/asn1.rs`（definite 最短 length、最短二補數 `INTEGER`、`BIT STRING` unused-bits 為 `0`、拒絕 trailing bytes、固定巢狀深度上限、嚴格比對 `AlgorithmIdentifier` OID 與參數：RSA 須帶 `NULL`、EC 須帶 namedCurve OID、Ed25519／X25519 禁止帶 `NULL`；格式錯誤一律回 `DataError`），對齊 Chromium／BoringSSL 的 `CBS` 嚴格 DER 解析。不選寬鬆 BER（3-1B），也不引入外部 `der`／`pkcs8`／`spki` crate（3-1C）。
 - **3-2A**（2026-12-11）：維持 `1A` 零 `unsafe` 邊界；`ECDSA` 驗簽將 Web Crypto 的 IEEE P1363 固定寬度簽章 `r || s`（長度不符直接 resolve `false`）經 `asn1.rs` 轉為最小長度 DER，呼叫 `aws-lc-rs` 的 `ECDSA_*_ASN1` 常數覆蓋 **11／12** 組 `(curve, hash)` 驗簽（僅缺 `P-384`＋`SHA-1`，回 `NotSupportedError`）；簽章維持 `ECDSA_*_FIXED_SIGNING`（5／12，其餘回 `NotSupportedError`）。不選直接走 `ECDSA_*_FIXED` 放棄 5 組既有驗簽常數（3-2B），也不翻案改用 `unsafe` 直呼 `aws-lc-sys`。
 - **3-3A**（2026-12-11）：全 RSA 演算法（`RSASSA-PKCS1-v1_5`、`RSA-PSS`、`RSA-OAEP`）統一模數匯入範圍為 `2048..=8192` bits（對齊 `aws-lc-rs` `validate_rsa_key`；結構／數學合法但超出範圍回 `NotSupportedError`，畸形編碼、偶數或 `<= 1` 指數、缺漏或不一致 CRT 參數、非空 multi-prime `oth` 回 `DataError`）。`generateKey`／`importKey`／`exportKey` 不提前擋 `SHA-1`，僅於實際 `sign`/`verify` 遇到 `aws-lc-rs 1.18.1` 無常數的組合（`RSASSA-PKCS1-v1_5`＋`SHA-1` 簽章、`RSA-PSS`＋`SHA-1` 簽驗）時回 `NotSupportedError`（`RSA-OAEP` 四種雜湊皆支援）。不選僅替 `RSASSA-PKCS1-v1_5`＋`SHA-1`/`256`/`512` 公鑰驗簽開 1024-bit 零碎特例（3-3B），也不選於金鑰建立／匯入階段即拒收 `SHA-1`（3-3C）。
+- **4-1A**（2026-12-11）：比照 `DOM_EXCEPTION_TAG`，於 `crates/dom_js/src/serialize.rs` 新增 inline `CRYPTO_KEY_TAG = b'K'`，後接 `u32` 長度與版本化緊湊二進位 payload（由 `crates/webcrypto` 提供 `encode_key_data`／`decode_key_data`，`version = 1`），涵蓋 `structuredClone`、`postMessage`、`MessagePort`、worker 與 IndexedDB（零 IPC 與 SQLite schema 改動，保留 `extractable: false` 與 `usages`）；反序列化嚴格檢查版本、tag、`extractable ∈ {0, 1}`、`key_type`／`algorithm`／`material` 一致性、長度上限與 DER／RSA／EC／OKP 結構且拒絕 trailing bytes，失敗一律回傳 `None`（絕不 panic），暫存編碼緩衝區於送出後 `zeroize`。不選新增 out-of-band side table（4-1B），也不選以 `serde_json` 編碼（4-1C）。
+- **4-2A**（2026-12-11）：於 `tests/wpt/include.txt` 追加納管 `WebCryptoAPI/serialization/` 核心 12 支檔案，以及帶既定 `AES-192`／`1A`／`3-3A` baseline 的 9 支核心功能測試（`sign_verify/{rsa_pkcs,ecdsa,rsa_pss}`、`wrapKey_unwrapKey/wrapKey_unwrapKey`、`encrypt_decrypt/{aes_gcm,aes_gcm_256_iv}`、`import_export/rsa_importKey`、`derive_bits_keys/{hkdf,pbkdf2}`），合計 60 支核心測試；不納管 16 支僅因 Modern Algorithms 4 個 KEM `KeyUsage` enum 產生大量重複 `TypeError != SyntaxError` 的 `failures_*` 檔案與 `.tentative`／`Ed448`／`X448` 測試（記錄於 `tests/wpt/README.md`）。不選納管全部 76 支（4-2B），也不選略過上述 9 支核心功能回歸檔（4-2C）。
 
 ## 待決定
 
-高層架構與第 1–3 段細部決定已於 2026-12-11 確認；僅餘第 4 段細部實作決定於開工前確認：
-- 第 4 段開工前：`CRYPTO_KEY_TAG` 版本化二進位格式與無效 payload 反序列化處理。
+無（所有高層與第 1–4 段設計決定均已於 2026-12-11 確認）。
 
 ## 之後的可能
 

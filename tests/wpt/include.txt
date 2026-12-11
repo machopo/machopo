@@ -2364,9 +2364,13 @@ WebCryptoAPI/derive_bits_keys/derive_key_and_encrypt.https.any.js
 WebCryptoAPI/derive_bits_keys/derived_bits_length.https.any.js
 WebCryptoAPI/derive_bits_keys/ecdh_bits.https.any.js
 WebCryptoAPI/derive_bits_keys/ecdh_keys.https.any.js
+WebCryptoAPI/derive_bits_keys/hkdf.https.any.js
+WebCryptoAPI/derive_bits_keys/pbkdf2.https.any.js
 WebCryptoAPI/digest/digest.https.any.js
 WebCryptoAPI/encrypt_decrypt/aes_cbc.https.any.js
 WebCryptoAPI/encrypt_decrypt/aes_ctr.https.any.js
+WebCryptoAPI/encrypt_decrypt/aes_gcm.https.any.js
+WebCryptoAPI/encrypt_decrypt/aes_gcm_256_iv.https.any.js
 WebCryptoAPI/encrypt_decrypt/rsa_oaep.https.any.js
 WebCryptoAPI/export-key-error-order.https.any.js
 WebCryptoAPI/generateKey/failures_bad_algorithm.https.any.js
@@ -2388,14 +2392,31 @@ WebCryptoAPI/idlharness.https.any.js
 WebCryptoAPI/import_export/ec_importKey.https.any.js
 WebCryptoAPI/import_export/okp_importKey_Ed25519.https.any.js
 WebCryptoAPI/import_export/okp_importKey_X25519.https.any.js
+WebCryptoAPI/import_export/rsa_importKey.https.any.js
 WebCryptoAPI/import_export/symmetric_importKey.https.any.js
 WebCryptoAPI/normalize-algorithm-name.https.any.js
 WebCryptoAPI/randomUUID.https.any.js
 WebCryptoAPI/secure_context/crypto-subtle-secure-context-available.https.sub.html
+WebCryptoAPI/serialization/aes-cbc.https.any.js
+WebCryptoAPI/serialization/aes-ctr.https.any.js
+WebCryptoAPI/serialization/aes-gcm.https.any.js
+WebCryptoAPI/serialization/aes-kw.https.any.js
+WebCryptoAPI/serialization/ecdh.https.any.js
+WebCryptoAPI/serialization/ecdsa.https.any.js
+WebCryptoAPI/serialization/ed25519.https.any.js
+WebCryptoAPI/serialization/hmac.https.any.js
+WebCryptoAPI/serialization/rsa-oaep.https.any.js
+WebCryptoAPI/serialization/rsa-pss.https.any.js
+WebCryptoAPI/serialization/rsassa-pkcs1-v1_5.https.any.js
+WebCryptoAPI/serialization/x25519.https.any.js
 WebCryptoAPI/sharedarraybuffer.https.any.js
+WebCryptoAPI/sign_verify/ecdsa.https.any.js
 WebCryptoAPI/sign_verify/eddsa_curve25519.https.any.js
 WebCryptoAPI/sign_verify/eddsa_small_order_points.https.any.js
 WebCryptoAPI/sign_verify/hmac.https.any.js
+WebCryptoAPI/sign_verify/rsa_pkcs.https.any.js
+WebCryptoAPI/sign_verify/rsa_pss.https.any.js
+WebCryptoAPI/wrapKey_unwrapKey/wrapKey_unwrapKey.https.any.js
 
 # requestIdleCallback's idle periods and timeouts.
 requestidlecallback/

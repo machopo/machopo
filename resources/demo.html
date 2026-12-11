@@ -1272,6 +1272,27 @@
         });
       })();
     </script>
+    <div class="script" id="crypto-demo">
+      <p>Web Crypto API (<code>crypto.getRandomValues()</code> and secure-context gating of
+         <code>crypto.subtle</code>): click to verify random byte generation and that
+         <code>crypto.subtle</code> is withheld on this opaque <code>about:demo</code> origin
+         (available on HTTPS and loopback origins, including structured cloning and IndexedDB
+         storage of <code>CryptoKey</code>).</p>
+      <p>
+        <button id="crypto-check-btn" type="button">Check crypto surface</button>
+      </p>
+      <p id="crypto-note">Web Crypto not checked yet.</p>
+    </div>
+    <script>
+      (() => {
+        const note = document.getElementById("crypto-note");
+        document.getElementById("crypto-check-btn").addEventListener("click", () => {
+          const buf = new Uint8Array(16);
+          crypto.getRandomValues(buf);
+          note.textContent = `random=${buf.byteLength}B, secure=${isSecureContext}, subtle=${"subtle" in crypto}`;
+        });
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

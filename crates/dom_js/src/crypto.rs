@@ -1102,7 +1102,7 @@ fn build_jwk_object<'s>(
     Some(obj)
 }
 
-fn wrap_key_data<'s>(
+pub(crate) fn wrap_key_data<'s>(
     scope: &mut Scope<'_, 's, '_>,
     data: std::sync::Arc<webcrypto::KeyData>,
 ) -> v8::Local<'s, v8::Object> {
