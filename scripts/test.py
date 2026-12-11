@@ -8,11 +8,9 @@
                                        # the scenarios without the platform's window (cargo test skips them);
                                        # --window: in a real one (machopo --remote-debugging-pipe), and
                                        # the pipe's test with one
-    python scripts/test.py wpt [TEST ...] [--processes N] [--chunk I/N] [--profile NAME] [--no-build]
+    python scripts/test.py wpt [TEST ...] [--processes N] [--profile NAME] [--no-build]
                                        # WPT's testharness.js tests, reftests and crashtests, against
                                        # machopodriver and machopo (wptrunner)
-    python scripts/test.py wpt-check RAW_LOG ...
-                                       # wpt's checks of the whole list over the logs of a run in chunks
     python scripts/test.py reftest [TEST ...] [--processes N] [--profile NAME] [--no-build]
                                        # our own reftests (wptrunner)
     python scripts/test.py wdspec [TEST ...] [--profile NAME] [--no-build]
@@ -1010,8 +1008,7 @@ def stale_wpt_entries(include: list[str], root: TestRoot) -> list[str]:
 
 def started_tests(raw_logs: list[Path]) -> set[str]:
     """The ids of the tests that started in wptrunner's raw logs (each test,
-    `disabled` ones too, starts; a log a chunk of the run), without their
-    variants' queries."""
+    `disabled` ones too, starts), without their variants' queries."""
     ids = set()
     for raw_log in raw_logs:
         with open(raw_log, encoding="utf-8") as log:
@@ -1117,7 +1114,7 @@ def uncommented_intermittents(root: TestRoot) -> list[str]:
 
 
 def intermittent_results(raw_logs: list[Path]) -> list[str]:
-    """The tests of the run (its chunks' logs) that took one of their known
+    """The tests of the run (its raw log) that took one of their known
     intermittent statuses, not the first one their expectations list:
     wptrunner counts those as expected and says nothing of them. A line a
     test: its own status if it was one, and how many of its subtests' were."""
@@ -1212,7 +1209,6 @@ def run_wptrunner(
     extra: list[str],
     build: Build,
     root: TestRoot = WPT_ROOT,
-    chunk: tuple[int, int] | None = None,
 ) -> int:
     """`python -m wptrunner_machopo.run` in the venv, against the `machopo` and
     `machopodriver` of `build`'s profile, built first unless it says not to:
@@ -1229,10 +1225,7 @@ def run_wptrunner(
     line or an expectation names a test that isn't there, or an `.ini`
     lists known intermittent statuses without a comment; and after a run
     of the include list, if a line brought no test or an expectation's test
-    didn't run. Names the tests that took a known intermittent status.
-    `chunk`, (I, N), runs the I-th of N chunks of the tests (wptrunner's,
-    by directory): then the checks of the whole list are left to
-    `wpt-check`, over every chunk's log."""
+    didn't run. Names the tests that took a known intermittent status."""
     if stale := stale_wpt_entries(include or [], root):
         print(f"these no longer fit {root.tests} (see tests/wpt/README.md, Updating):")
         for entry in stale:
@@ -1287,8 +1280,6 @@ def run_wptrunner(
             newline="\n",
         )
         cmd += ["--include-file", str(include_file)]
-    if chunk:
-        cmd += ["--this-chunk", str(chunk[0]), "--total-chunks", str(chunk[1])]
     # The tests first: `--test-types` takes a list.
     cmd += ["--test-types", *test_types]
     if os.environ.get("MACHOPO_UPDATE_EXPECTATIONS"):
@@ -1304,11 +1295,8 @@ def run_wptrunner(
         return 1
     raw_logs = [out_dir / "raw.log"] if (out_dir / "raw.log").exists() else []
     print_intermittent_results(raw_logs)
-    if include is not None and not tests:
-        if chunk:
-            print(f"chunk {chunk[0]} of {chunk[1]}: `wpt-check` checks the include list against every chunk's log")
-        elif include_list_unmet(include, raw_logs, root):
-            return 1
+    if include is not None and not tests and include_list_unmet(include, raw_logs, root):
+        return 1
     return status
 
 
@@ -1320,7 +1308,7 @@ def print_intermittent_results(raw_logs: list[Path]) -> None:
 
 
 def include_list_unmet(include: list[str], raw_logs: list[Path], root: TestRoot) -> bool:
-    """Whether a run of the include list (its chunks' logs) left a line
+    """Whether a run of the include list (its raw log) left a line
     without a test, or an expectation's test unrun, saying which."""
     if unmatched := unmatched_includes(include, raw_logs, root):
         print("no test ran for these include lines:")
@@ -1389,46 +1377,7 @@ def cmd_wpt(args: argparse.Namespace) -> int:
         tests = listed_paths(tests, include, "include.txt")
         if not tests:
             return 1
-    if args.chunk and tests:
-        print("--chunk is for a run of the whole list, not of TEST paths")
-        return 1
-    return run_wptrunner(
-        "wpt-results", ["testharness", "reftest", "crashtest"], include, tests, extra, Build.of(args), chunk=args.chunk
-    )
-
-
-def cmd_wpt_check(args: argparse.Namespace) -> int:
-    """The checks `wpt` makes after a run of `tests/wpt/include.txt`, over
-    the raw logs of a run in chunks (`wpt --chunk I/N`, each chunk's
-    `target/wpt-results/raw.log`), which skips them: every log ended (a
-    chunk cut off by a cancel or a timeout leaves a log without its end),
-    every include line brought a test, every expectation's test ran. Names
-    the tests that took a known intermittent status, as `wpt` does."""
-    unended = [str(log) for log in args.raw_logs if not run_ended(log)]
-    if unended:
-        print("these logs are of runs that didn't end:")
-        for log in unended:
-            print(f"  {log}")
-    print_intermittent_results(args.raw_logs)
-    unmet = include_list_unmet(include_list("include.txt"), args.raw_logs, WPT_ROOT)
-    return 1 if unended or unmet else 0
-
-
-def run_ended(raw_log: Path) -> bool:
-    """Whether wptrunner's raw log has the run's end (`suite_end`)."""
-    with open(raw_log, encoding="utf-8") as log:
-        return any(json.loads(line)["action"] == "suite_end" for line in log if line.strip())
-
-
-def chunk_argument(value: str) -> tuple[int, int]:
-    """`I/N`: the I-th of N chunks, from 1."""
-    try:
-        this, total = (int(part) for part in value.split("/"))
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"{value!r} isn't I/N") from None
-    if not 1 <= this <= total:
-        raise argparse.ArgumentTypeError(f"{value!r}: I must be from 1 to N")
-    return this, total
+    return run_wptrunner("wpt-results", ["testharness", "reftest", "crashtest"], include, tests, extra, Build.of(args))
 
 
 # Our reftests that don't run in the default subsuite: those at another scale
@@ -2109,16 +2058,7 @@ def main() -> int:
         metavar="N",
         help="tests at a time (default: 4 per CPU, at most 32)",
     )
-    wpt.add_argument(
-        "--chunk",
-        type=chunk_argument,
-        metavar="I/N",
-        help="run the I-th of N chunks of the list (by directory), leaving the checks of the whole list to wpt-check",
-    )
     build_arguments(wpt)
-
-    wpt_check = command("wpt-check", cmd_wpt_check, "the checks of a wpt run of the whole list, over its chunks' logs")
-    wpt_check.add_argument("raw_logs", nargs="+", type=Path, metavar="RAW_LOG", help="each chunk's raw.log")
 
     reftest = command("reftest", cmd_reftest, "our own reftests (wptrunner)")
     reftest.add_argument(

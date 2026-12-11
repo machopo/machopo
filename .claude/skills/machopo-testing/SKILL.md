@@ -26,7 +26,7 @@ description: >-
 
 ## 本機 vs. CI 要跑什麼
 
-**整套測試由 CI 跑**：每天跑 `test.py` 的 `wpt`、`wdspec`、`reftest`、`scenarios` 和 `cargo test --workspace`，每週跑 `matrix`、`fuzz`。做 RFC 時本機只跑與改動相關的部分，**不跑 `matrix`、`fuzz`、`wdspec` 和整套 `wpt`**；要重現 CI 失敗時才跑那一項。merge 不等 CI，CI 壞掉看到就修。
+**整套測試由 CI 跑**：每天跑 `test.py` 的 `wdspec`、`reftest`、`scenarios`、`matrix`、`fuzz` 和 `cargo test --workspace`。WPT 不在 CI 上：它看的是覆蓋率，整個上游的 WPT 每天在專案自己的機器上跑（machopo.org），改動相關的 WPT 目錄由做改動的人在本機跑，沒跑到的目錄退步了沒有東西會告訴你。做 RFC 時本機只跑與改動相關的部分，**不跑 `matrix`、`fuzz`、`wdspec` 和整套 `wpt`**；要重現 CI 失敗時才跑那一項。merge 不等 CI，CI 壞掉看到就修。
 
 ### 完成一段工作前
 
@@ -64,7 +64,7 @@ cargo clippy --workspace --all-targets -- -D warnings
   - `crates/shell/src/window.rs`、`crates/shell/src/browser_window.rs`、`crates/shell/src/automation.rs`、`crates/shell/src/windowless.rs`、`crates/shell/src/scenario.rs`
   - `viz` 的 `WgpuRenderer` 與 Viz thread
 - **WebDriver / automation pipe**：改了 `crates/driver`、`shell` 的 `automation_pipe` / `automation_session`、`protocol::automation` 或 `tests/wpt/wptrunner_machopo/` 時，用 `python3 scripts/test.py wpt` 跑一個小目錄確認整條路沒壞。`python3 scripts/test.py wdspec` 本機只在改了 wdspec 清單或預期結果時跑那幾個。
-- **GC 的 `matrix` / `fuzz`**：由 CI 跑，動到 GC 的 RFC 也不在本機跑；merge 後在 Actions 網頁手動開始 `gc.yml`。本機重現時用 debug V8（帶 DCHECK）和獨立目錄 `target/v8-debug`（`fuzz` 用 `--iterations 20`）。
+- **GC 的 `matrix` / `fuzz`**：由 CI 跑，動到 GC 的 RFC 也不在本機跑；merge 後在 Actions 網頁手動開始 `nightly.yml`（選 `gc`）。本機重現時用 debug V8（帶 DCHECK）和獨立目錄 `target/v8-debug`（`fuzz` 用 `--iterations 20`）。
 
 ## 環境與清理
 

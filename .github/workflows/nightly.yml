@@ -1,19 +1,26 @@
 # The suites too slow for every push, every day: the scenarios, machopo's
-# reftests, WPT and its WebDriver tests (the GC's, slower still, are in
-# gc.yml, every week). Each is a job of its own, so they run side by side,
-# each in a runner's 6 hours, and wptserve's fixed port is never wanted by
-# two at once. Any of them can also be started by hand (Actions → this
-# workflow → Run workflow); started so, reftest, wpt and wdspec can be run
-# with each tab's renderer in machopo's own process (machopo
-# --single-process); the daily run has each in a process of its own,
-# machopo's default. The scenarios here run in the test's own process
+# reftests, WPT's WebDriver tests and the GC's suites. WPT's own tests are
+# not here: they say how much of the web platform machopo covers, the whole
+# of WPT runs every day on the project's own machine for that
+# (machopo.org), and a change runs the directories it touches. So many
+# tests are never all stable on a runner, and a run that always has some
+# unexpected result checks nothing.
+#
+# Each suite is a job of its own, so they run side by side, each in a
+# runner's 6 hours, and wptserve's fixed port is never wanted by two at
+# once. Any of them can also be started by hand (Actions → this workflow →
+# Run workflow), as `gc` after a change to the GC; started so, reftest and
+# wdspec can be run with each tab's renderer in machopo's own process
+# (machopo --single-process); the daily run has each in a process of its
+# own, machopo's default. The scenarios here run in the test's own process
 # either way.
 #
 # The runners as ci.yml's: 4 CPUs, no GPU (wgpu draws with lavapipe), the
 # same Ubuntu release. The scenarios are a `cargo test` of the debug build,
-# as ci.yml's tests; reftest, wpt and wdspec run the `ci` profile's machopo
-# and machopodriver (release, with the debug build's checks), built once by
-# `build` and handed to each.
+# as ci.yml's tests; reftest and wdspec run the `ci` profile's machopo and
+# machopodriver (release, with the debug build's checks), built once by
+# `build` and handed to each. The GC's suites build their own tests, with
+# the debug V8.
 name: Nightly
 
 on:
@@ -24,10 +31,10 @@ on:
       run:
         description: Which suites
         type: choice
-        options: [all, scenarios, reftest, wpt, wdspec]
+        options: [all, scenarios, reftest, wdspec, gc]
         default: all
       single_process:
-        description: Each tab's renderer in machopo's own process (reftest, wpt, wdspec)
+        description: Each tab's renderer in machopo's own process (reftest, wdspec)
         type: boolean
         default: false
 
@@ -40,7 +47,7 @@ env:
 
 jobs:
   build:
-    if: contains(fromJSON('["all", "reftest", "wpt", "wdspec"]'), inputs.run || 'all')
+    if: contains(fromJSON('["all", "reftest", "wdspec"]'), inputs.run || 'all')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -108,71 +115,12 @@ jobs:
             target/reftest-results/wptreport.json
             target/reftest-results/screenshots/
 
-  # In chunks side by side, a runner each: one, on lavapipe's single
-  # process (test.py runs a quarter of the CPUs' processes, as every process
-  # draws on the CPU too), takes some 70 minutes. `wpt-check` then checks the
-  # chunks together.
-  wpt:
-    if: contains(fromJSON('["all", "wpt"]'), inputs.run || 'all')
-    needs: build
-    runs-on: ubuntu-24.04
-    # A warning, not a failure: the run passes with the rest green.
-    continue-on-error: true
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        chunk: [1, 2, 3, 4]
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/setup
-        with:
-          gpu: "true"
-      - uses: actions/download-artifact@v4
-        with:
-          name: machopo-ci
-          path: target/ci
-      - run: chmod +x target/ci/machopo target/ci/machopodriver
-      - run: python3 scripts/test.py wpt --chunk ${{ matrix.chunk }}/4 --profile ci --no-build $SINGLE_PROCESS
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: wpt-results-${{ matrix.chunk }}
-          path: |
-            target/wpt-results/raw.log
-            target/wpt-results/wptreport.json
-            target/wpt-results/screenshots/
-
-  # The checks of the whole include list, which a chunk leaves out, over
-  # every chunk's log; then the chunks' results as one artifact.
-  wpt-check:
-    if: ${{ !cancelled() && contains(fromJSON('["all", "wpt"]'), inputs.run || 'all') }}
-    needs: wpt
-    runs-on: ubuntu-24.04
-    continue-on-error: true # as wpt's
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      # For ../third_party/wpt, where the include lines' directories are.
-      - uses: ./.github/actions/setup
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: wpt-results-*
-          path: target/wpt-chunks
-      - run: python3 scripts/test.py wpt-check target/wpt-chunks/*/raw.log
-      - if: always()
-        uses: actions/upload-artifact/merge@v4
-        with:
-          name: wpt-results
-          pattern: wpt-results-*
-          separate-directories: true
-          delete-merged: true
-
   wdspec:
     if: contains(fromJSON('["all", "wdspec"]'), inputs.run || 'all')
     needs: build
     runs-on: ubuntu-24.04
-    continue-on-error: true # as wpt's
+    # A warning, not a failure: the run passes with the rest green.
+    continue-on-error: true
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
@@ -193,3 +141,43 @@ jobs:
             target/wdspec-results/raw.log
             target/wdspec-results/wptreport.json
             target/wdspec-results/screenshots/
+
+  # The GC's suites: `test.py matrix` and `fuzz` run the `bindings` and
+  # `dom_js` tests (the two heaps marking together: V8's and the DOM's,
+  # elise) with the debug V8, which has DCHECKs, under V8's GC flags and the
+  # DOM's heap's own stress; the three jobs side by side take some 25
+  # minutes. No build cache: the repository's 10 GB hold the three the
+  # other jobs save, and a build of the debug V8's tests is some 10 minutes.
+  matrix:
+    if: contains(fromJSON('["all", "gc"]'), inputs.run || 'all')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - run: python3 scripts/test.py matrix
+
+  # The 20 configurations of a fuzz run, split between two runners, each
+  # with a seed of its own; `--minutes` stops one starting new
+  # configurations before the runner's 6 hours are up.
+  fuzz:
+    name: fuzz (${{ matrix.part }}/2)
+    if: contains(fromJSON('["all", "gc"]'), inputs.run || 'all')
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - run: python3 scripts/test.py fuzz --iterations 10 --minutes 270
+      # The failures (with the seed that replays each) and their logs.
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gc-fuzz-failures-${{ matrix.part }}
+          path: |
+            target/gc-fuzz-failures.jsonl
+            target/gc-fuzz-failures/

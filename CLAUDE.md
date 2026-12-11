@@ -40,7 +40,7 @@
 
 ## 測試
 
-- 新的行為都要有測試並跑 **mutation test**；完成一段工作前跑改到的 crate 的測試和 `scripts/sanity.py`，整個階段做完再跑一次 `cargo test --workspace`、`cargo fmt --check` 和 clippy；整套 WPT / reftest / scenarios / matrix / fuzz 由 CI 跑。
+- 新的行為都要有測試並跑 **mutation test**；完成一段工作前跑改到的 crate 的測試和 `scripts/sanity.py`，整個階段做完再跑一次 `cargo test --workspace`、`cargo fmt --check` 和 clippy；reftest / scenarios / wdspec / matrix / fuzz 由 CI 跑；WPT 不在 CI 上，改動相關的 WPT 目錄自己在本機跑（整套的由每天的全量量測跑，只看覆蓋率）。
 - 完整規則、視窗層與各類測試觸發條件見 `.claude/skills/machopo-testing/SKILL.md` 與 `docs/testing.md`。
 
 ## 程式碼
