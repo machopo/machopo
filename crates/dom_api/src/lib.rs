@@ -280,6 +280,7 @@ pub use script::{
     uses_credentials,
 };
 pub use storage::{OpenedStorageArea, StorageHost, open_for_listeners};
+pub use text_encoding::{DecodeChunkError, decode_text_chunk};
 pub use time_clamper::{clamp_time, coarsen_since};
 pub use timer::{Reported, next_due, report_exception, run_task, until_next_due};
 pub use typed::RemoteWindowMessage;

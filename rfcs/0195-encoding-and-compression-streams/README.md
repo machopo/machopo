@@ -1,7 +1,7 @@
 # RFC 0195：`TextDecoderStream`、`TextEncoderStream`、`CompressionStream` 與 `DecompressionStream`
 
 - 開始日期：2026-12-11
-- 狀態：👍 已接受：2026-12-11
+- 狀態：🚧 已排程：2026-12-11
 - 細節：無（設計與選項比較均收錄於本檔）
 
 ## 摘要
@@ -15,7 +15,7 @@
 ## 動機
 
 1. **實戰串流管線缺最後一哩**：完成 [RFC 0190](../0190-web-streams/README.md) 與 [RFC 0192](../0192-fetch-streaming/README.md) 後，腳本雖已能透過 `response.body` 取得網路位元組流，仍無法使用最常見的 `response.body.pipeThrough(new TextDecoderStream())`（逐段解碼文字、NDJSON、SSE）與 `pipeThrough(new DecompressionStream(...))`／`pipeThrough(new CompressionStream(...))`。
-2. **既已納管之 `encoding/idlharness.any.js` 仍缺串流介面**：[encoding/idlharness.any.js.ini](../../tests/wpt/metadata/encoding/idlharness.any.js.ini) 仍因缺少 `TextDecoderStream` 與 `TextEncoderStream` 留有失敗項目；上游 WPT 的 `encoding/streams/`（15 支）與 `compression/`（19 支標準測試）亦尚未納管。
+2. **既已納管之 `encoding/idlharness.any.js` 仍缺串流介面**：[encoding/idlharness.any.js.ini](../../tests/wpt/metadata/encoding/idlharness.any.js.ini) 仍因缺少 `TextDecoderStream` 與 `TextEncoderStream` 留有失敗項目；上游 WPT 的 `encoding/streams/`（14 支）與 `compression/`（19 支標準測試）亦尚未納管。
 3. **純安全 Rust 實作成本低**：核心 `TransformStream`、`encoding_rs`、`flate2` 與 `brotli-decompressor` 均已在 workspace 中就緒，僅需補上 `brotli` encoder crate 即可將四種格式一次補齊。
 
 ### 目標
@@ -26,7 +26,7 @@
 - `CompressionStream(format)` 與 `DecompressionStream(format)` 支援 `"deflate"`、`"deflate-raw"`、`"gzip"` 與 `"brotli"`（其他值或缺省拋 `TypeError`）；輸入依 WebIDL `BufferSource` 規則驗證並即時處理（相容 detach 情境），輸出皆為全新 `Uint8Array` 且空輸出不 `enqueue`。
 - `DecompressionStream` 嚴格遵循 WHATWG Compression Standard：拒絕空輸入、截斷、raw deflate 混入 `"deflate"`、zlib `FDICT` 預設字典、損毀 RFC 1952 header（含保留旗標位元、FHCRC）／CRC32／ISIZE、串流結束後的任何尾端位元組（含第二段串接 gzip member）與超出 RFC 7932 標準視窗（`lgwin > 24`）的輸入，一律以 `TypeError` error 串流。
 - 原生 codec 狀態在 `flush()`、`cancel()` 或錯誤路徑立即釋放；未完成即棄置的實例由 `v8::Weak::with_finalizer`＋`dead` 佇列回收，無跨 GC 循環洩漏。
-- 於 `tests/wpt/include.txt` 納管 `encoding/streams/` 15 支測試與 `compression/` 19 支標準測試，並收斂 [encoding/idlharness.any.js.ini](../../tests/wpt/metadata/encoding/idlharness.any.js.ini)。
+- 於 `tests/wpt/include.txt` 納管 `encoding/streams/` 14 支測試與 `compression/` 19 支標準測試，並收斂 [encoding/idlharness.any.js.ini](../../tests/wpt/metadata/encoding/idlharness.any.js.ini)。
 
 ### 明確不在範圍內
 
@@ -99,7 +99,7 @@ const restored = compressed.pipeThrough(new DecompressionStream("gzip"));
 - **共用解碼 helper（`crates/dom_api/src/text_encoding.rs`）**：抽出 `pub fn decode_text_chunk(decoder: &mut encoding_rs::Decoder, encoding: &'static encoding_rs::Encoding, fatal: bool, bytes: &[u8], last: bool) -> Result<String, ()>`，供既有 `TextDecoder.prototype.decode()` 與 `TextDecoderStream` 共用；緩衝擴充改以 `try_reserve` 防禦配置失敗。
 - **`TextDecoderStream`**：
   - 建構子依 WebIDL 將 `label` 預設為 `"utf-8"` 並轉 `DOMString`，以 `Encoding::for_label_no_replacement(label.as_bytes())` 查表，失敗拋 `RangeError`；`options` 讀取 `fatal`（預設 `false`）與 `ignoreBOM`（預設 `false`），以 `dom::new_text_decoder(encoding, ignore_bom)` 初始化。
-  - `transform(chunk)`：依 WHATWG Encoding §6.4 轉換 `BufferSource`（複用 `bindings::buffer` 分類／讀取 helper；非 `ArrayBuffer`/`ArrayBufferView`、或依規範不接受之 `SharedArrayBuffer`／非合法物件一律以串流 realm 的 `TypeError` reject；detached buffer 視為 0-byte 並依 `decode-utf8.any.js`／`decode-bad-chunks.any.js` 核對實際規範語意）。先拷貝或安全切片位元組後呼叫 `decode_text_chunk(..., last = false)`；僅當輸出字串非空（`!out.is_empty()`）才轉為 V8 `String` 並 enqueue。
+  - `transform(chunk)`：依 WHATWG Encoding §6.4 轉換 `AllowSharedBufferSource`（複用 `bindings` 分類／複製 helper，支援 `ArrayBuffer`、`SharedArrayBuffer` 及其 view；detached buffer 視為 0-byte；非合法物件一律以串流 realm 的 `TypeError` reject）。先拷貝位元組後呼叫 `decode_text_chunk(..., last = false)`；僅當輸出字串非空（`!out.is_empty()`）才轉為 V8 `String` 並 enqueue。
   - `flush()`：以 `remove(&codec_id)` 取出狀態並呼叫 `decode_text_chunk(..., &[], last = true)`，非空則 enqueue；若 `fatal` 模式遇到殘留不完整位元組序列則以串流 realm 的 `TypeError` reject。
 - **`TextEncoderStream`**：
   - 建構子無參數，`encoding` 固定回傳 `"utf-8"`，初始 `pending_high_surrogate = None`。
@@ -139,7 +139,7 @@ const restored = compressed.pipeThrough(new DecompressionStream("gzip"));
   - `TextDecoderStream`／`TextEncoderStream`：WebIDL 描述子、brand check、非法與 `"replacement"` label `RangeError`、BOM 處理（`utf-8`／`utf-16le`／`utf-16be` 與 `ignoreBOM`）、`fatal` 錯誤與跨 chunk 不完整序列、跨 chunk 高低 UTF-16 surrogate pair 合併與孤立 surrogate 補 `U+FFFD`、空輸出不 `enqueue`、prototype 竄改免疫（覆寫 `globalThis.TransformStream`／`Promise.prototype.then`）、cross-realm 物件／錯誤所屬、以及棄置實例經 `full_gc()` 回收側表。
   - `CompressionStream`／`DecompressionStream`：4 種格式（`deflate`、`deflate-raw`、`gzip`、`brotli`）的建構子驗證、round-trip（單塊、逐 1-byte 切分、空 chunk、大輸出 flush）、嚴格錯誤拒絶（空輸入、截斷、raw deflate 餵給 `"deflate"`、zlib `FDICT`、gzip 保留 flag／FHCRC／CRC32／ISIZE 錯誤、串接第二段 gzip member、4 種格式結尾多 1 byte、brotli large window `lgwin = 25`）、detach 後 buffer 行為、以及 `flush()`／錯誤／GC 後側表立即清空。
 - **WPT（本機執行 `python scripts/test.py wpt --processes 8 encoding/ compression/`）**：
-  - 第 1 階段納管 `encoding/streams/` 全部 15 支測試並收斂 [encoding/idlharness.any.js.ini](../../tests/wpt/metadata/encoding/idlharness.any.js.ini)。
+  - 第 1 階段納管 `encoding/streams/` 全部 14 支測試並收斂 [encoding/idlharness.any.js.ini](../../tests/wpt/metadata/encoding/idlharness.any.js.ini)。
   - 第 2 階段納管 `compression/` 全部 19 支標準測試（排除 `decompression-brotli-large-window.tentative.any.js`）。
 - **Mutation test**：兩階段各自建立暫存 mutation spec 執行 `python scripts/test.py mutate`，結果記錄於 `progress.md`，第 2 階段完成時刪除暫存 spec。
 - **只能靠審查補齊的部分**：`v8::Weak::with_finalizer` 在非顯式 GC 下的回收時機（本機以 `full_gc()` 驗證釋放，且正常終止／取消／錯誤路徑已在當下同步移出，不依賴 GC）。
@@ -149,7 +149,7 @@ const restored = compressed.pipeThrough(new DecompressionStream("gzip"));
 1. **第 1 階段：`TransformStream` 內部建構與 `TextDecoderStream`／`TextEncoderStream`**
    - 抽出 `transform::create_transform_stream_internal()`、`dom_api::text_encoding::decode_text_chunk()` 與 `StreamsCache::transform_codecs` 弱參考側表。
    - 於 `crates/dom_js/src/streams/` 新增 `encoding_streams.rs` 並於 `common.rs` 註冊 `TextDecoderStream` 與 `TextEncoderStream`。
-   - 補 `dom_js` 整合測試、納管 `encoding/streams/` 15 支 WPT 並收斂 [encoding/idlharness.any.js.ini](../../tests/wpt/metadata/encoding/idlharness.any.js.ini)，跑第 1 階段 mutation test、`fmt`、`clippy`、`sanity.py` 與 `cargo test --workspace`。
+   - 補 `dom_js` 整合測試、納管 `encoding/streams/` 14 支 WPT 並收斂 [encoding/idlharness.any.js.ini](../../tests/wpt/metadata/encoding/idlharness.any.js.ini)，跑第 1 階段 mutation test、`fmt`、`clippy`、`sanity.py` 與 `cargo test --workspace`。
 2. **第 2 階段：`CompressionStream`／`DecompressionStream` 與收尾**
    - 於根 `Cargo.toml` 加入純 Rust 上游 `brotli` crate，並於 `crates/dom_js/Cargo.toml` 接上 `flate2`、`brotli` 與 `brotli-decompressor`。
    - 於 `crates/dom_js/src/streams/` 新增 `compression_streams.rs` 並註冊 `CompressionStream` 與 `DecompressionStream`（支援 `deflate`、`deflate-raw`、`gzip`、`brotli`）。
@@ -184,7 +184,7 @@ const restored = compressed.pipeThrough(new DecompressionStream("gzip"));
 - **2026-12-11（`0-1B`）**：`CompressionStream` 與 `DecompressionStream` 支援 `"deflate"`、`"deflate-raw"`、`"gzip"` 與 `"brotli"` 全部 4 種格式（引入純 Rust 上游 `brotli` crate，優先選用與既有 `brotli-decompressor` 相容之版本；維持標準 RFC 7932 視窗上限 `lgwin <= 24`，排除 `decompression-brotli-large-window.tentative.any.js`）。不選先省略 `"brotli"`（`0-1A`）或僅支援單向解壓（`0-1C`）。
 - **2026-12-11（`0-2A`）**：四個介面以純 safe Rust 實作於 `crates/dom_js/src/streams/`（`encoding_streams.rs`、`compression_streams.rs`），於 `common.rs` 註冊為 lazy interface（`Window`／`DedicatedWorker`／`SharedWorker`，零新增 `elise` `GcObject`／`JsEdge`／`unsafe`、`dom_wasm` WIT 零擴張）；抽出 `transform::create_transform_stream_internal()` 委派 `GenericTransformStream`；原生 codec 狀態存於 `StreamsCache` 弱參考側表並於 `flush()`／`cancel()`／錯誤立即釋放。不選新增 `dom` `GcObject` 與 `JsEdge`（`0-2B`）。
 - **2026-12-11（`0-3A`）**：`TextDecoderStream` 複用 `dom::new_text_decoder` 與從 `crates/dom_api/src/text_encoding.rs` 抽出的 `decode_text_chunk()`；`TextEncoderStream` 直接讀 V8 UTF-16 code units 並保留 `pending_high_surrogate: Option<u16>`；Compression Streams 嚴格串流包裝獨立寫於 `crates/dom_js/src/streams/`，不改動 `crates/net/src/content_encoding.rs`。不選新建共用 `compression` leaf crate（`0-3B`）。
-- **2026-12-11（`0-4A`）**：分 2 階段實作（1. `TransformStream` 內部建構、`decode_text_chunk()`、弱參考 codec 側表、`TextDecoderStream`／`TextEncoderStream` 與 15 支 `encoding/streams/` WPT；2. 引入 `brotli`／掛載 `flate2`、`CompressionStream`／`DecompressionStream`、19 支標準 `compression/` WPT、刪除暫存 spec 與文件收尾）。不選單階段合併（`0-4B`）。
+- **2026-12-11（`0-4A`）**：分 2 階段實作（1. `TransformStream` 內部建構、`decode_text_chunk()`、弱參考 codec 側表、`TextDecoderStream`／`TextEncoderStream` 與 14 支 `encoding/streams/` WPT；2. 引入 `brotli`／掛載 `flate2`、`CompressionStream`／`DecompressionStream`、19 支標準 `compression/` WPT、刪除暫存 spec 與文件收尾）。不選單階段合併（`0-4B`）。
 
 ## 待決定
 

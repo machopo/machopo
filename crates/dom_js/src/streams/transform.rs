@@ -591,6 +591,129 @@ fn source_cancel_rejected_cb(
     }
 }
 
+/// Creates an internal `TransformStream` wired to native `transform`, `flush`,
+/// and `cancel` callbacks with default strategies (`writableHwm = 1`,
+/// `readableHwm = 0`, `size = 1`) and an already-fulfilled `startPromise`
+/// (WHATWG Streams `CreateTransformStream`, corresponding to Blink's
+/// `TransformStream::InitInternal`).
+pub(super) fn create_transform_stream_internal<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    transform_fn: v8::Local<'_, v8::Function>,
+    flush_fn: v8::Local<'_, v8::Function>,
+    cancel_fn: v8::Local<'_, v8::Function>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let stream = new_branded_instance(
+        scope,
+        InterfaceId::TransformStream,
+        Brand::TransformStream,
+        TS_FIELDS,
+    )?;
+    let start_promise = promise_resolved_undefined(scope)?;
+    let undef: v8::Local<'_, v8::Value> = v8::undefined(scope).into();
+    init_transform_stream(
+        scope,
+        stream,
+        undef,
+        start_promise,
+        1.0,
+        None,
+        0.0,
+        None,
+        Some(transform_fn),
+        Some(flush_fn),
+        Some(cancel_fn),
+    )?;
+    Some(stream)
+}
+
+/// Reads the internal `[[readable]]` slot of a `TransformStream` without
+/// touching `TransformStream.prototype.readable`.
+pub(super) fn transform_stream_readable<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    get_opt_field(scope, stream, TS_READABLE)
+}
+
+/// Reads the internal `[[writable]]` slot of a `TransformStream` without
+/// touching `TransformStream.prototype.writable`.
+pub(super) fn transform_stream_writable<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    get_opt_field(scope, stream, TS_WRITABLE)
+}
+
+/// Enqueues `chunk` directly through a `TransformStreamDefaultController`'s
+/// internal enqueue algorithm (bypassing JS prototype properties).
+pub(super) fn transform_controller_enqueue(
+    scope: &mut v8::PinScope<'_, '_>,
+    controller: v8::Local<'_, v8::Object>,
+    chunk: v8::Local<'_, v8::Value>,
+) -> Option<()> {
+    tctrl_enqueue_impl(scope, controller, chunk)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors WHATWG Streams InitializeTransformStream + SetUpTransformStreamDefaultController inputs"
+)]
+fn init_transform_stream<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: v8::Local<'s, v8::Object>,
+    transformer: v8::Local<'_, v8::Value>,
+    start_promise: v8::Local<'_, v8::Promise>,
+    writable_hwm: f64,
+    writable_size: Option<v8::Local<'_, v8::Function>>,
+    readable_hwm: f64,
+    readable_size: Option<v8::Local<'_, v8::Function>>,
+    transform_fn: Option<v8::Local<'_, v8::Function>>,
+    flush_fn: Option<v8::Local<'_, v8::Function>>,
+    cancel_fn: Option<v8::Local<'_, v8::Function>>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let undef: v8::Local<'_, v8::Value> = v8::undefined(scope).into();
+    for idx in 0..TS_FIELDS {
+        stream.set_internal_field(idx, undef.into());
+    }
+    set_brand(scope, stream, Brand::TransformStream);
+    let writable = create_transform_writable_stream(
+        scope,
+        stream,
+        start_promise,
+        writable_hwm,
+        writable_size,
+    )?;
+    let readable = create_transform_readable_stream(
+        scope,
+        stream,
+        start_promise,
+        readable_hwm,
+        readable_size,
+    )?;
+    set_field(stream, TS_WRITABLE, writable.into());
+    set_field(stream, TS_READABLE, readable.into());
+    set_backpressure(scope, stream, true)?;
+    let controller = new_branded_instance(
+        scope,
+        InterfaceId::TransformStreamDefaultController,
+        Brand::TransformStreamDefaultController,
+        TCTRL_FIELDS,
+    )?;
+    set_field(controller, TCTRL_STREAM, stream.into());
+    set_field(controller, TCTRL_TRANSFORMER, transformer);
+    if let Some(f) = transform_fn {
+        set_field(controller, TCTRL_TRANSFORM_FN, f.into());
+    }
+    if let Some(f) = flush_fn {
+        set_field(controller, TCTRL_FLUSH_FN, f.into());
+    }
+    if let Some(f) = cancel_fn {
+        set_field(controller, TCTRL_CANCEL_FN, f.into());
+    }
+    set_field(stream, TS_CONTROLLER, controller.into());
+    Some(controller)
+}
+
 // ============================================================================
 // JS constructors, getters, and methods
 // ============================================================================
@@ -685,54 +808,21 @@ fn construct_ts(
         return;
     };
     let stream = v8::Local::new(scope, args.this());
-    let undef: v8::Local<'_, v8::Value> = v8::undefined(scope).into();
-    for idx in 0..TS_FIELDS {
-        stream.set_internal_field(idx, undef.into());
-    }
-    set_brand(scope, stream, Brand::TransformStream);
-    let Some(writable) = create_transform_writable_stream(
+    let Some(controller) = init_transform_stream(
         scope,
         stream,
+        transformer.into(),
         start_promise,
         writable_hwm,
         writable_strategy.size,
-    ) else {
-        return;
-    };
-    let Some(readable) = create_transform_readable_stream(
-        scope,
-        stream,
-        start_promise,
         readable_hwm,
         readable_strategy.size,
+        transform_fn,
+        flush_fn,
+        cancel_fn,
     ) else {
         return;
     };
-    set_field(stream, TS_WRITABLE, writable.into());
-    set_field(stream, TS_READABLE, readable.into());
-    if set_backpressure(scope, stream, true).is_none() {
-        return;
-    }
-    let Some(controller) = new_branded_instance(
-        scope,
-        InterfaceId::TransformStreamDefaultController,
-        Brand::TransformStreamDefaultController,
-        TCTRL_FIELDS,
-    ) else {
-        return;
-    };
-    set_field(controller, TCTRL_STREAM, stream.into());
-    set_field(controller, TCTRL_TRANSFORMER, transformer.into());
-    if let Some(f) = transform_fn {
-        set_field(controller, TCTRL_TRANSFORM_FN, f.into());
-    }
-    if let Some(f) = flush_fn {
-        set_field(controller, TCTRL_FLUSH_FN, f.into());
-    }
-    if let Some(f) = cancel_fn {
-        set_field(controller, TCTRL_CANCEL_FN, f.into());
-    }
-    set_field(stream, TS_CONTROLLER, controller.into());
     let start_result: v8::Local<'_, v8::Value> = if let Some(func) = start_fn {
         let Some(ret) = func.call(scope, transformer.into(), &[controller.into()]) else {
             return;

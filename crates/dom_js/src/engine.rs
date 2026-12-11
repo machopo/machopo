@@ -72,6 +72,11 @@ impl V8Engine {
         Box::new(Self::new(settings))
     }
 
+    #[doc(hidden)]
+    pub fn active_transform_codecs(&mut self) -> usize {
+        self.state().caches.streams.active_transform_codecs()
+    }
+
     fn state(&mut self) -> &mut State {
         bindings::isolate_state_mut::<State>(self.data.isolate()).expect("the engine's DOM")
     }

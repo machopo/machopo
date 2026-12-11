@@ -52,6 +52,70 @@ pub(crate) fn decoder_ignore_bom<'gc>(
     Ok(cx.text_decoder_ignore_bom(this))
 }
 
+/// Failure reported by [`decode_text_chunk`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeChunkError {
+    /// Input bytes were invalid for the active encoding in `fatal` mode.
+    Malformed,
+    /// Output string buffer allocation failed.
+    Allocation,
+}
+
+/// Incrementally decodes `bytes` through `decoder` (flushing pending trailing
+/// state when `last` is `true`), shared between `TextDecoder.prototype.decode`
+/// and `TextDecoderStream`.
+pub fn decode_text_chunk(
+    decoder: &mut encoding_rs::Decoder,
+    fatal: bool,
+    bytes: &[u8],
+    last: bool,
+) -> Result<String, DecodeChunkError> {
+    let mut rest = bytes;
+    let mut out = String::new();
+    let mut min_room = 16usize;
+
+    if fatal {
+        loop {
+            let room = decoder
+                .max_utf8_buffer_length_without_replacement(rest.len())
+                .unwrap_or(rest.len())
+                .max(min_room);
+            out.try_reserve(room)
+                .map_err(|_| DecodeChunkError::Allocation)?;
+            let (result, read) = decoder.decode_to_string_without_replacement(rest, &mut out, last);
+            rest = &rest[read..];
+            match result {
+                DecoderResult::InputEmpty => return Ok(out),
+                DecoderResult::OutputFull => {
+                    if read == 0 {
+                        min_room = min_room.saturating_mul(2);
+                    }
+                }
+                DecoderResult::Malformed(_, _) => return Err(DecodeChunkError::Malformed),
+            }
+        }
+    } else {
+        loop {
+            let room = decoder
+                .max_utf8_buffer_length(rest.len())
+                .unwrap_or(rest.len())
+                .max(min_room);
+            out.try_reserve(room)
+                .map_err(|_| DecodeChunkError::Allocation)?;
+            let (result, read, _) = decoder.decode_to_string(rest, &mut out, last);
+            rest = &rest[read..];
+            match result {
+                CoderResult::InputEmpty => return Ok(out),
+                CoderResult::OutputFull => {
+                    if read == 0 {
+                        min_room = min_room.saturating_mul(2);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `TextDecoder.prototype.decode(input, options = {})`.
 pub(crate) fn decode<'gc>(
     cx: &ApiCx<'_, 'gc>,
@@ -72,57 +136,17 @@ pub(crate) fn decode<'gc>(
         }
         state.do_not_flush = stream;
 
-        let mut rest = bytes;
-        let mut out = String::new();
-        let mut min_room = 16usize;
-
-        if fatal {
-            loop {
-                let room = state
-                    .decoder
-                    .max_utf8_buffer_length_without_replacement(rest.len())
-                    .unwrap_or(rest.len())
-                    .max(min_room);
-                out.reserve(room);
-                let (result, read) = state
-                    .decoder
-                    .decode_to_string_without_replacement(rest, &mut out, last);
-                rest = &rest[read..];
-                match result {
-                    DecoderResult::InputEmpty => return Ok(DomStr::fresh(out)),
-                    DecoderResult::OutputFull => {
-                        if read == 0 {
-                            min_room = min_room.saturating_mul(2);
-                        }
-                    }
-                    DecoderResult::Malformed(_, _) => {
-                        return Err(ApiError::Type(format!(
-                            "Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid for encoding {}.",
-                            encoding.name().to_ascii_lowercase()
-                        )));
-                    }
-                }
-            }
-        } else {
-            loop {
-                let room = state
-                    .decoder
-                    .max_utf8_buffer_length(rest.len())
-                    .unwrap_or(rest.len())
-                    .max(min_room);
-                out.reserve(room);
-                let (result, read, _) = state.decoder.decode_to_string(rest, &mut out, last);
-                rest = &rest[read..];
-                match result {
-                    CoderResult::InputEmpty => return Ok(DomStr::fresh(out)),
-                    CoderResult::OutputFull => {
-                        if read == 0 {
-                            min_room = min_room.saturating_mul(2);
-                        }
-                    }
-                }
-            }
-        }
+        decode_text_chunk(&mut state.decoder, fatal, bytes, last)
+            .map(DomStr::fresh)
+            .map_err(|err| match err {
+                DecodeChunkError::Malformed => ApiError::Type(format!(
+                    "Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid for encoding {}.",
+                    encoding.name().to_ascii_lowercase()
+                )),
+                DecodeChunkError::Allocation => ApiError::Range(
+                    "Failed to execute 'decode' on 'TextDecoder': Decoded output exceeds available memory.".to_owned(),
+                ),
+            })
     })
 }
 

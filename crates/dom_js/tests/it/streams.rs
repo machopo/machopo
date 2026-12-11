@@ -2302,3 +2302,284 @@ fn fetch_stream_source_sync_async_byob_abort_gc_and_drop() {
     drop(engine);
     assert!(stream_state.borrow().cancels.contains(&111));
 }
+
+#[test]
+fn encoding_streams_decode_encode_surrogates_bom_and_tamper_resistance() {
+    let out = run(
+        "(async () => {
+         async function collect(rs) {
+             var out = [];
+             var r = rs.getReader();
+             while (true) {
+                 var step = await r.read();
+                 if (step.done) break;
+                 out.push(step.value);
+             }
+             return out;
+         }
+         async function feed(ts, chunks) {
+             var p = collect(ts.readable);
+             var w = ts.writable.getWriter();
+             for (var c of chunks) {
+                 w.write(c);
+             }
+             w.close();
+             return p;
+         }
+         // Descriptors, lengths, tags, non-construct calls, and constructor validation.
+         log.push(
+             TextDecoderStream.length,
+             TextEncoderStream.length,
+             TextDecoderStream.prototype[Symbol.toStringTag],
+             TextEncoderStream.prototype[Symbol.toStringTag]
+         );
+         var ctorErrs = [];
+         for (var fn of [
+             () => TextDecoderStream(),
+             () => TextEncoderStream(),
+             () => new TextDecoderStream('replacement'),
+             () => new TextDecoderStream('no-such-label'),
+             () => new TextDecoderStream('utf-8', 42),
+             () => new TextDecoderStream({ toString() { return {}; } }),
+         ]) {
+             try { fn(); ctorErrs.push('ok'); } catch (e) { ctorErrs.push(e.constructor.name); }
+         }
+         log.push(ctorErrs.join(','));
+         // Getter attributes and WebIDL brand checks.
+         var d0 = new TextDecoderStream();
+         var d1 = new TextDecoderStream('UTF-16', { fatal: 1, ignoreBOM: 'yes' });
+         var e0 = new TextEncoderStream();
+         log.push(d0.encoding, d0.fatal, d0.ignoreBOM, d1.encoding, d1.fatal, d1.ignoreBOM, e0.encoding);
+         var brandErrs = 0;
+         for (var [proto, prop] of [
+             [TextDecoderStream.prototype, 'encoding'],
+             [TextDecoderStream.prototype, 'fatal'],
+             [TextDecoderStream.prototype, 'ignoreBOM'],
+             [TextDecoderStream.prototype, 'readable'],
+             [TextDecoderStream.prototype, 'writable'],
+             [TextEncoderStream.prototype, 'encoding'],
+             [TextEncoderStream.prototype, 'readable'],
+             [TextEncoderStream.prototype, 'writable'],
+         ]) {
+             var get = Object.getOwnPropertyDescriptor(proto, prop).get;
+             try { get.call({}); } catch (e) { if (e instanceof TypeError) brandErrs++; }
+         }
+         log.push(brandErrs);
+         // Split 3-byte UTF-8 BOM stripped once when ignoreBOM is false, preserved when true.
+         var bomStrip = await feed(new TextDecoderStream(), [
+             new Uint8Array([0xEF]),
+             new Uint8Array([0xBB]),
+             new Uint8Array([]),
+             new Uint8Array([0xBF, 0xEF, 0xBB, 0xBF, 0x41]),
+         ]);
+         var bomKeep = await feed(new TextDecoderStream('utf-8', { ignoreBOM: true }), [
+             new Uint8Array([0xEF, 0xBB, 0xBF, 0x42]),
+         ]);
+         var bomOnly = await feed(new TextDecoderStream(), [
+             new Uint8Array([0xEF, 0xBB, 0xBF]),
+         ]);
+         log.push(bomStrip.length + ':' + bomStrip[0].codePointAt(0) + ':' + bomStrip[0][1]);
+         log.push(bomKeep.length + ':' + bomKeep[0].codePointAt(0) + ':' + bomKeep[0][1]);
+         log.push(bomOnly.length);
+         // SharedArrayBuffer view and split 4-byte UTF-8 + fatal errors (chunk and EOF).
+         var sab = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer;
+         new Uint8Array(sab, 0, 4).set([0xF0, 0x9F, 0x98, 0x80]);
+         var fromSab = await feed(new TextDecoderStream(), [
+             new Uint8Array(sab, 0, 2),
+             new Uint8Array(sab, 2, 2),
+         ]);
+         log.push(fromSab.join('') === '\\u{1F600}');
+         // Detached ArrayBuffer and view yield zero chunks without throwing.
+         var ab = new ArrayBuffer(2);
+         new Uint8Array(ab).set([65, 66]);
+         var detachedView = new Uint8Array(ab);
+         structuredClone(ab, { transfer: [ab] });
+         var fromDetached = await feed(new TextDecoderStream(), [ab, detachedView]);
+         log.push(fromDetached.length);
+         // Non-buffer chunk, fatal malformed chunk, and fatal incomplete trailing bytes.
+         var tdBad = new TextDecoderStream();
+         var tdBadW = tdBad.writable.getWriter();
+         var tdBadR = tdBad.readable.getReader();
+         var badChunkErr = await Promise.all([
+             tdBadW.write('not-bytes').then(() => 'ok', e => e.constructor.name),
+             tdBadR.read().then(() => 'ok', e => e.constructor.name),
+         ]);
+         var tdFatal = new TextDecoderStream('utf-8', { fatal: true });
+         var tdFatalR = tdFatal.readable.getReader();
+         var tdFatalW = tdFatal.writable.getWriter();
+         var fatalChunkErr = await Promise.all([
+             tdFatalW.write(new Uint8Array([0xFF])).then(() => 'ok', e => e.constructor.name),
+             tdFatalR.read().then(() => 'ok', e => e.constructor.name),
+         ]);
+         var tdEof = new TextDecoderStream('utf-8', { fatal: true });
+         var tdEofR = tdEof.readable.getReader();
+         var tdEofW = tdEof.writable.getWriter();
+         tdEofW.write(new Uint8Array([0xF0, 0x9F]));
+         var fatalEofErr = await Promise.all([
+             tdEofW.close().then(() => 'ok', e => e.constructor.name),
+             tdEofR.read().then(() => 'ok', e => e.constructor.name),
+         ]);
+         log.push(badChunkErr.join('+'), fatalChunkErr.join('+'), fatalEofErr.join('+'));
+         // TextEncoderStream: split surrogate across empty chunk, unpaired high+ASCII, lone low, trailing high at flush.
+         var encChunks = await feed(new TextEncoderStream(), [
+             '',
+             '\\uD83D',
+             '',
+             '\\uDE00',
+             '\\uD83DA',
+             '\\uDC00',
+             '\\uD800',
+         ]);
+         var flat = [];
+         for (var u of encChunks) {
+             if (!(u instanceof Uint8Array) || u.length === 0) throw new Error('bad output chunk');
+             flat.push(...u);
+         }
+         log.push(encChunks.length, flat.join(','));
+         // Prototype tampering on TransformStream and Promise.prototype.then must not hijack internals.
+         var origTs = globalThis.TransformStream;
+         var origEnq = TransformStreamDefaultController.prototype.enqueue;
+         var origThen = Promise.prototype.then;
+         globalThis.TransformStream = function() { throw new Error('hijacked'); };
+         TransformStreamDefaultController.prototype.enqueue = function() { throw new Error('hijacked'); };
+         var tamperTd = new TextDecoderStream();
+         var tamperTe = new TextEncoderStream();
+         var rStream = tamperTe.readable.pipeThrough(tamperTd);
+         var tamperedOut = collect(rStream);
+         var tw = tamperTe.writable.getWriter();
+         tw.write('ok');
+         tw.close();
+         var tamperedResult = await tamperedOut;
+         globalThis.TransformStream = origTs;
+         TransformStreamDefaultController.prototype.enqueue = origEnq;
+         Promise.prototype.then = origThen;
+         log.push(tamperedResult.join(''));
+         // Throwing toString() preserves exact error identity; re-entrant cancel inside toString() is safe.
+         var sentinel = { tag: 'boom' };
+         var teErr = new TextEncoderStream();
+         var teErrR = teErr.readable.getReader();
+         var teErrW = teErr.writable.getWriter();
+         var sameSentinel = await Promise.all([
+             teErrW.write({ toString() { throw sentinel; } }).then(() => false, e => e === sentinel),
+             teErrR.read().then(() => false, e => e === sentinel),
+         ]);
+         var teReent = new TextEncoderStream();
+         var teReentR = teReent.readable.getReader();
+         var teReentW = teReent.writable.getWriter();
+         var reentRead = teReentR.read();
+         await teReentW.write({ toString() { teReentR.cancel('stop').catch(() => {}); return 'after'; } }).catch(() => {});
+         await reentRead.catch(() => {});
+         log.push(sameSentinel.join('+'));
+         })().catch(e => log.push('ERR:' + e));",
+    );
+    assert_eq!(
+        out,
+        "0 / 0 / TextDecoderStream / TextEncoderStream / \
+         TypeError,TypeError,RangeError,RangeError,TypeError,TypeError / \
+         utf-8 / false / false / utf-16le / true / true / utf-8 / 8 / \
+         1:65279:A / 1:65279:B / 0 / true / 0 / \
+         TypeError+TypeError / TypeError+TypeError / TypeError+TypeError / \
+         4 / 240,159,152,128,239,191,189,65,239,191,189,239,191,189 / ok / true+true"
+    );
+}
+
+#[test]
+fn encoding_streams_cross_realm_detached_and_codec_cleanup() {
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let top = engine.top_frame();
+    engine
+        .create_window(top, "https://example.test/", Instant::now())
+        .expect("a window");
+    let exec = |engine: &mut crate::TestEngine, source: &str| {
+        engine.run_classic_script(
+            top,
+            &ClassicScript {
+                source,
+                url: "https://example.test/",
+                base_url: None,
+                line: 1,
+                muted: false,
+                use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
+            },
+        );
+        engine.perform_microtask_checkpoint();
+        engine.run_all_due_tasks();
+        engine.perform_microtask_checkpoint();
+    };
+    assert_eq!(engine.active_transform_codecs(), 0);
+    exec(
+        &mut engine,
+        "var log = [];
+         var f = document.createElement('iframe');
+         document.appendChild(document.createElement('html'))
+             .appendChild(document.createElement('body'))
+             .appendChild(f);
+         var cw = f.contentWindow;
+         var te = new cw.TextEncoderStream();
+         var td = new cw.TextDecoderStream();
+         var tdErr = new cw.TextDecoderStream('utf-8', { fatal: true });
+         var tdBad = new cw.TextDecoderStream();
+         var teErr = new cw.TextEncoderStream();
+         var cancelStream = new TextDecoderStream();
+         var abortStream = new TextEncoderStream();
+         var kept = [new TextDecoderStream(), new TextEncoderStream()];
+         var pTe = (async () => {
+             var w = te.writable.getWriter();
+             var wp = w.write('A');
+             var res = await te.readable.getReader().read();
+             await wp;
+             await w.close();
+             return (res.constructor === cw.Object) + '/' + (res.value.constructor === cw.Uint8Array);
+         })();
+         var pTd = (async () => {
+             var r = td.readable.getReader();
+             var w = td.writable.getWriter();
+             var wp = w.write(new Uint8Array([66]));
+             f.remove();
+             var res = await r.read();
+             await wp;
+             await w.close();
+             return (res.constructor === cw.Object) + '/' + res.value;
+         })();
+         var pTdErr = (async () => {
+             var r = tdErr.readable.getReader();
+             var w = tdErr.writable.getWriter();
+             var wp = w.write(new Uint8Array([0xFF])).then(() => false, e => e instanceof cw.TypeError);
+             await r.read().catch(() => {});
+             return await wp;
+         })();
+         var pTdBad = (async () => {
+             var r = tdBad.readable.getReader();
+             var w = tdBad.writable.getWriter();
+             var wp = w.write({}).then(() => false, e => e instanceof cw.TypeError);
+             await r.read().catch(() => {});
+             return await wp;
+         })();
+         var pTeErr = (async () => {
+             var r = teErr.readable.getReader();
+             var w = teErr.writable.getWriter();
+             var wp = w.write({ toString() { return {}; } }).then(() => false, e => e instanceof cw.TypeError);
+             await r.read().catch(() => {});
+             return await wp;
+         })();
+         var pCancel = cancelStream.readable.cancel('done');
+         var pAbort = abortStream.writable.abort('done');
+         var done = Promise.all([pTe, pTd, pTdErr, pTdBad, pTeErr, pCancel, pAbort]).then(vals => {
+             testRunner.reportHarnessResults(vals.slice(0, 5).join(' / '));
+         });",
+    );
+    assert_eq!(
+        engine.take_harness_results().expect("reported"),
+        "true/true / true/B / true / true / true"
+    );
+    // All flushed, cancelled, aborted, and errored codecs were removed eagerly
+    // even while their wrappers remain strongly referenced; only `kept` stays live.
+    assert_eq!(engine.active_transform_codecs(), 2);
+    exec(&mut engine, "kept = null; gc(); gc(); gc();");
+    assert_eq!(
+        engine.active_transform_codecs(),
+        0,
+        "abandoned encoding transform codecs should be pruned by GC finalizers"
+    );
+}

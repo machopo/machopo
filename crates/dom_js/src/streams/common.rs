@@ -28,10 +28,12 @@ pub(crate) enum InterfaceId {
     ReadableByteStreamController = 10,
     ReadableStreamBYOBReader = 11,
     ReadableStreamBYOBRequest = 12,
+    TextDecoderStream = 13,
+    TextEncoderStream = 14,
 }
 
 impl InterfaceId {
-    pub(crate) const COUNT: usize = 13;
+    pub(crate) const COUNT: usize = 15;
 
     pub(crate) const ALL: [(Self, &'static str); Self::COUNT] = [
         (Self::ByteLengthQueuingStrategy, "ByteLengthQueuingStrategy"),
@@ -65,6 +67,8 @@ impl InterfaceId {
         ),
         (Self::ReadableStreamBYOBReader, "ReadableStreamBYOBReader"),
         (Self::ReadableStreamBYOBRequest, "ReadableStreamBYOBRequest"),
+        (Self::TextDecoderStream, "TextDecoderStream"),
+        (Self::TextEncoderStream, "TextEncoderStream"),
     ];
 
     fn from_index(index: usize) -> Option<Self> {
@@ -90,6 +94,8 @@ pub(crate) enum Brand {
     ReadableByteStreamController = 12,
     ReadableStreamBYOBReader = 13,
     ReadableStreamBYOBRequest = 14,
+    TextDecoderStream = 15,
+    TextEncoderStream = 16,
 }
 
 /// Internal field indices on the hidden per-realm registry stored inside
@@ -118,6 +124,7 @@ pub(crate) struct StreamsCache {
     next_abort_callback_id: u64,
     pub(super) host_sources: super::source::HostByteSources,
     pub(super) body_collectors: super::fetch_body::BodyCollectors,
+    pub(super) transform_codecs: super::encoding_streams::TransformCodecs,
 }
 
 impl Default for StreamsCache {
@@ -128,6 +135,7 @@ impl Default for StreamsCache {
             next_abort_callback_id: 1,
             host_sources: super::source::HostByteSources::default(),
             body_collectors: super::fetch_body::BodyCollectors::default(),
+            transform_codecs: super::encoding_streams::TransformCodecs::default(),
         }
     }
 }
@@ -147,6 +155,10 @@ impl StreamsCache {
         self.host_sources.take_in_flight_fetch(stream_id)
     }
 
+    pub(crate) fn active_transform_codecs(&mut self) -> usize {
+        self.transform_codecs.len_after_prune()
+    }
+
     pub(crate) fn cancel_all_remote(
         &mut self,
         blob_sink: Option<&dyn dom_api::BlobReadSink>,
@@ -154,6 +166,7 @@ impl StreamsCache {
     ) {
         self.host_sources.cancel_all(blob_sink, fetch_sink);
         self.body_collectors.clear();
+        self.transform_codecs.clear();
     }
 }
 
@@ -405,6 +418,12 @@ fn ctor_template<'s>(
         }
         InterfaceId::ReadableStreamBYOBReader => super::byte::make_byob_reader_template(scope),
         InterfaceId::ReadableStreamBYOBRequest => super::byte::make_byob_request_template(scope),
+        InterfaceId::TextDecoderStream => {
+            super::encoding_streams::make_text_decoder_stream_template(scope)
+        }
+        InterfaceId::TextEncoderStream => {
+            super::encoding_streams::make_text_encoder_stream_template(scope)
+        }
     };
     let global = v8::Global::new(scope, tmpl);
     if let Some(st) = bindings::isolate_state_mut::<crate::state::State>(scope)
@@ -479,6 +498,12 @@ pub(crate) fn ensure_interface<'s>(
         }
         InterfaceId::ReadableStreamBYOBRequest => {
             super::byte::populate_byob_request_proto(scope, proto);
+        }
+        InterfaceId::TextDecoderStream => {
+            super::encoding_streams::populate_text_decoder_stream_proto(scope, proto);
+        }
+        InterfaceId::TextEncoderStream => {
+            super::encoding_streams::populate_text_encoder_stream_proto(scope, proto);
         }
     }
     Some((ctor, proto))
@@ -1475,4 +1500,155 @@ pub(super) fn remove_abort_callback_target(
             cx.remove_callback_abort_algorithm(target, callback_id);
         }
     });
+}
+
+/// Copies bytes from a WebIDL `BufferSource` (or `AllowSharedBufferSource` when
+/// `allow_shared` is `true`). Detached buffers yield an empty `Vec`; non-buffer
+/// values (or shared buffers when `!allow_shared`) return `Err(())`.
+pub(super) fn copy_buffer_source(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+    allow_shared: bool,
+) -> Result<Vec<u8>, ()> {
+    if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) {
+        let kind = bindings::classify_view(scope, &view);
+        if kind.shared && !allow_shared {
+            return Err(());
+        }
+        if kind.detached {
+            return Ok(Vec::new());
+        }
+        let len = view.byte_length();
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if !view.has_buffer() {
+            return bindings::with_view_bytes(&view, |slice| {
+                let mut out = Vec::new();
+                out.try_reserve_exact(slice.len()).map_err(|_| ())?;
+                out.extend_from_slice(slice);
+                Ok(out)
+            });
+        }
+        let Some(store) = view.get_backing_store() else {
+            return Ok(Vec::new());
+        };
+        return bindings::copy_backing_store_bytes(&store, view.byte_offset(), len).ok_or(());
+    }
+    if let Ok(shared) = v8::Local::<v8::SharedArrayBuffer>::try_from(value) {
+        if !allow_shared {
+            return Err(());
+        }
+        let store = shared.get_backing_store();
+        return bindings::copy_backing_store_bytes(&store, 0, shared.byte_length()).ok_or(());
+    }
+    if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(value) {
+        let kind = bindings::classify_array_buffer(ab);
+        if kind.shared && !allow_shared {
+            return Err(());
+        }
+        if kind.detached {
+            return Ok(Vec::new());
+        }
+        let store = ab.get_backing_store();
+        return bindings::copy_backing_store_bytes(&store, 0, ab.byte_length()).ok_or(());
+    }
+    Err(())
+}
+
+/// Wraps `bytes` in a freshly allocated `Uint8Array` belonging to `scope`'s
+/// current realm without copying the vector payload.
+pub(super) fn make_uint8_array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: Vec<u8>,
+) -> Option<v8::Local<'s, v8::Uint8Array>> {
+    let len = bytes.len();
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    let ab = v8::ArrayBuffer::with_backing_store(scope, &store);
+    v8::Uint8Array::new(scope, ab, 0, len)
+}
+
+/// Installs the `GenericTransformStream` mixin's `readable` and `writable`
+/// read-only accessors on `proto`, reading the wrapped `TransformStream` from
+/// internal field slot `0` after checking `brand`.
+pub(super) fn define_generic_transform_getters(
+    scope: &mut v8::PinScope<'_, '_>,
+    proto: v8::Local<'_, v8::Object>,
+    brand: Brand,
+) {
+    match brand {
+        Brand::TextDecoderStream => {
+            define_getter(scope, proto, "readable", generic_get_readable_tds);
+            define_getter(scope, proto, "writable", generic_get_writable_tds);
+        }
+        Brand::TextEncoderStream => {
+            define_getter(scope, proto, "readable", generic_get_readable_tes);
+            define_getter(scope, proto, "writable", generic_get_writable_tes);
+        }
+        _ => debug_assert!(false, "unexpected GenericTransformStream brand"),
+    }
+}
+
+fn generic_get_readable_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this_val: v8::Local<'_, v8::Value>,
+    brand: Brand,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(obj) = require_brand(scope, this_val, brand, "Illegal invocation") else {
+        return;
+    };
+    if let Some(ts) = get_opt_obj(scope, obj, 0)
+        && let Some(readable) = super::transform::transform_stream_readable(scope, ts)
+    {
+        rv.set(readable);
+    }
+}
+
+fn generic_get_writable_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this_val: v8::Local<'_, v8::Value>,
+    brand: Brand,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(obj) = require_brand(scope, this_val, brand, "Illegal invocation") else {
+        return;
+    };
+    if let Some(ts) = get_opt_obj(scope, obj, 0)
+        && let Some(writable) = super::transform::transform_stream_writable(scope, ts)
+    {
+        rv.set(writable);
+    }
+}
+
+fn generic_get_readable_tds(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    generic_get_readable_impl(scope, args.this().into(), Brand::TextDecoderStream, rv);
+}
+
+fn generic_get_writable_tds(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    generic_get_writable_impl(scope, args.this().into(), Brand::TextDecoderStream, rv);
+}
+
+fn generic_get_readable_tes(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    generic_get_readable_impl(scope, args.this().into(), Brand::TextEncoderStream, rv);
+}
+
+fn generic_get_writable_tes(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    generic_get_writable_impl(scope, args.this().into(), Brand::TextEncoderStream, rv);
 }
