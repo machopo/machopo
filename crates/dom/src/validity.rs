@@ -8,13 +8,16 @@
 //! a dirty flag (`VALIDITY_DIRTY`) and cleared lazily on read; mutations only
 //! mark the flag dirty (stopping immediately once dirty).
 
-use elise::{Gc, GcObject, JsEdge, Member};
+use elise::{Gc, GcObject, JsEdge, LocalExternal, Member};
 use url::Url;
 
 use crate::form::DATALISTS_SEEN;
 use crate::form_state::takes_readonly;
 use crate::numbers::{number_to_string, parse_non_negative};
-use crate::{Cx, DomString, InputKind, Node, NodeRef, QualifiedName, names, sites};
+use crate::{
+    ConsoleLevel, ConsoleNote, ConsoleSource, Cx, DomString, InputKind, Node, NodeRef,
+    QualifiedName, names, sites,
+};
 
 /// `FormAssociation::validity_flags`: cached `VALIDITY_VALID` is absent or stale.
 pub(crate) const VALIDITY_DIRTY: u8 = 1 << 0;
@@ -24,6 +27,53 @@ const VALIDITY_VALID: u8 = 1 << 1;
 /// by a user edit rather than by script or reset (Blink's
 /// `last_change_was_user_edit_`), required for `tooLong` and `tooShort`.
 const LAST_CHANGE_WAS_USER_EDIT: u8 = 1 << 2;
+/// `FormAssociation::validity_flags`: cached `PATTERN_MISMATCH` reflects the
+/// control's current `pattern`, value, type, and `multiple` attribute.
+const PATTERN_RESULT_CACHED: u8 = 1 << 3;
+/// `FormAssociation::validity_flags`: last `patternMismatch` outcome (meaningful
+/// only while `PATTERN_RESULT_CACHED` is set).
+const PATTERN_MISMATCH: u8 = 1 << 4;
+/// `FormAssociation::validity_flags`: `FormAssociation::compiled_pattern` holds
+/// the compiled engine regexp for the current `pattern` attribute value.
+const PATTERN_COMPILED_OK: u8 = 1 << 5;
+/// `FormAssociation::validity_flags`: the current `pattern` attribute failed to
+/// compile (already logged to the console; treated as matched until changed).
+const PATTERN_COMPILED_INVALID: u8 = 1 << 6;
+/// `FormAssociation::validity_flags`: bits cleared when the `pattern` attribute
+/// itself changes or is removed.
+const PATTERN_COMPILED_MASK: u8 = PATTERN_COMPILED_OK | PATTERN_COMPILED_INVALID;
+
+/// An `<input>`'s cached compiled `pattern` regexp (engine-opaque `JsEdge`),
+/// allocated only once a valid `pattern` is actually evaluated.
+#[derive(GcObject)]
+pub struct CompiledPattern {
+    source: LocalExternal<DomString>,
+    regexp: JsEdge,
+}
+
+/// Inputs passed to the script engine's regexp hook when evaluating an
+/// `<input pattern>` constraint whose result is not yet cached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPattern {
+    /// Raw value of the element's `pattern` attribute.
+    pub pattern: String,
+    /// Full-string subjects that must each match `pattern` (a single value, or
+    /// the comma-separated items for `<input type="email" multiple>`).
+    pub subjects: Vec<String>,
+    /// `true` when no compiled regexp is cached for `pattern` yet.
+    pub compile: bool,
+}
+
+/// Result returned by the script engine when evaluating a `PendingPattern`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatternOutcome {
+    /// Every subject matched (or the engine has no JS regexp evaluator).
+    Matched,
+    /// At least one subject failed to match the full anchored pattern.
+    Mismatched,
+    /// The raw `pattern` is not a valid Unicode-sets JS regular expression.
+    InvalidPattern(String),
+}
 
 /// A form element's `validity` object (Blink's `ValidityState`).
 #[derive(GcObject)]
@@ -83,6 +133,12 @@ impl<'gc> Cx<'_, 'gc> {
     /// builds (`None` in release builds). Exposed for cache tests.
     pub fn validity_recomputations_for_testing(&self) -> Option<u64> {
         cfg!(debug_assertions).then(|| self.changes.forms.validity_recomputations.get())
+    }
+
+    /// Number of `<input pattern>` regexp compilations (valid or invalid)
+    /// performed on this `Dom` in debug builds (`None` in release builds).
+    pub fn pattern_compiles_for_testing(&self) -> Option<u64> {
+        cfg!(debug_assertions).then(|| self.changes.forms.pattern_compiles.get())
     }
 
     /// `element`'s `validity` object, allocated lazily so repeat reads return
@@ -161,6 +217,182 @@ impl<'gc> Cx<'_, 'gc> {
             return;
         }
         association.validity_flags.set(flags | VALIDITY_DIRTY);
+    }
+
+    /// Marks `element`'s cached `patternMismatch` result and aggregate validity
+    /// stale. Clears the compiled regexp and invalid-pattern latch only when
+    /// `clear_compiled` is `true` (the `pattern` attribute changed or was
+    /// removed).
+    pub(crate) fn mark_pattern_dirty(&self, element: NodeRef<'gc>, clear_compiled: bool) {
+        let Some(association) = self.association(element) else {
+            return;
+        };
+        let clear_mask = if clear_compiled {
+            association.compiled_pattern.set(self.gc, None);
+            PATTERN_RESULT_CACHED | PATTERN_MISMATCH | PATTERN_COMPILED_MASK
+        } else {
+            PATTERN_RESULT_CACHED | PATTERN_MISMATCH
+        };
+        let flags = association.validity_flags.get();
+        let next = (flags & !clear_mask) | VALIDITY_DIRTY;
+        if next != flags {
+            association.validity_flags.set(next);
+        }
+    }
+
+    /// Returns the `pattern` and subject string(s) that the script engine must
+    /// match for `element`, or `None` when `pattern` does not apply, the value
+    /// is empty, the current pattern already failed to compile, or the result
+    /// is already cached.
+    pub fn pending_pattern_check(&self, element: NodeRef<'gc>) -> Option<PendingPattern> {
+        let (kind, pattern, value, compile) = self.pattern_check_inputs(element)?;
+        let text = value.to_str();
+        let subjects = if kind == InputKind::Email
+            && self
+                .attribute_value_by_id(element, names::local::MULTIPLE)
+                .is_some()
+        {
+            text.split(',').map(str::to_owned).collect()
+        } else {
+            vec![text.into_owned()]
+        };
+        Some(PendingPattern {
+            pattern,
+            subjects,
+            compile,
+        })
+    }
+
+    fn pattern_check_inputs(
+        &self,
+        element: NodeRef<'gc>,
+    ) -> Option<(InputKind, String, DomString, bool)> {
+        let kind = self.input_kind(element)?;
+        if !supports_pattern_kind(kind) {
+            return None;
+        }
+        let attr = self.attribute_value_by_id(element, names::local::PATTERN)?;
+        let value = self.input_value(element);
+        if value.to_str().is_empty() {
+            return None;
+        }
+        let association = self.association(element);
+        let flags = association.map_or(VALIDITY_DIRTY, |a| a.validity_flags.get());
+        if flags & (PATTERN_RESULT_CACHED | PATTERN_COMPILED_INVALID) != 0 {
+            return None;
+        }
+        let pattern = attr.borrow().to_str().into_owned();
+        let compile = flags & PATTERN_COMPILED_OK == 0;
+        if !compile {
+            debug_assert!(
+                association
+                    .and_then(|a| a.compiled_pattern.get(self.gc))
+                    .is_some_and(|compiled| *compiled.source.to_str() == *pattern),
+                "stale cached compiled pattern"
+            );
+        }
+        Some((kind, pattern, value, compile))
+    }
+
+    /// Listed candidate controls owned by `form`, in tree order, whose
+    /// `pattern` constraint needs evaluation through the script host before
+    /// reading aggregate validity.
+    pub fn form_controls_needing_pattern(&self, form: NodeRef<'gc>) -> Vec<NodeRef<'gc>> {
+        let elements = self.form_listed_elements(form);
+        let mut pending = Vec::new();
+        for index in 0..elements.len() {
+            if let Some(control) = elements.get(self.gc, index)
+                && self.will_validate(control)
+                && self.pattern_check_inputs(control).is_some()
+            {
+                pending.push(control);
+            }
+        }
+        pending
+    }
+
+    /// Strong JS edge holding `element`'s cached compiled `pattern` regexp, if
+    /// one has been stored.
+    pub fn compiled_pattern_edge(&self, element: NodeRef<'gc>) -> Option<&'gc JsEdge> {
+        let compiled = self.association(element)?.compiled_pattern.get(self.gc)?;
+        Some(&compiled.into_ref().regexp)
+    }
+
+    /// Allocates and caches a `CompiledPattern` slot for `source` on `element`
+    /// and returns its `JsEdge` so the script engine can attach the compiled
+    /// regexp handle.
+    pub fn store_compiled_pattern(&self, element: NodeRef<'gc>, source: &str) -> &'gc JsEdge {
+        if cfg!(debug_assertions) {
+            let count = &self.changes.forms.pattern_compiles;
+            count.set(count.get().wrapping_add(1));
+        }
+        let compiled = self.gc.alloc_beside(
+            element,
+            &sites::OTHER,
+            CompiledPatternInit {
+                source: LocalExternal::new(DomString::new(source)),
+                regexp: (),
+            },
+        );
+        let association = self.association_or_new(element);
+        association.compiled_pattern.set(self.gc, Some(compiled));
+        let flags = association.validity_flags.get();
+        association
+            .validity_flags
+            .set((flags & !PATTERN_COMPILED_INVALID) | PATTERN_COMPILED_OK);
+        &compiled.into_ref().regexp
+    }
+
+    /// Latches `element`'s current `pattern` as syntactically invalid (treated
+    /// as matched until the attribute changes) and queues a single console
+    /// error matching Chrome's message wording.
+    pub fn store_invalid_pattern(&self, element: NodeRef<'gc>, pattern: &str, error: &str) {
+        if cfg!(debug_assertions) {
+            let count = &self.changes.forms.pattern_compiles;
+            count.set(count.get().wrapping_add(1));
+        }
+        let association = self.association_or_new(element);
+        association.compiled_pattern.set(self.gc, None);
+        let flags = association.validity_flags.get();
+        let next = (flags & !(PATTERN_COMPILED_OK | PATTERN_MISMATCH))
+            | PATTERN_COMPILED_INVALID
+            | PATTERN_RESULT_CACHED
+            | VALIDITY_DIRTY;
+        association.validity_flags.set(next);
+        let document = self.owner_document(element);
+        let url = document
+            .and_then(|doc| self.document_url(doc))
+            .map(|url| url.to_string())
+            .unwrap_or_default();
+        self.add_console_note_at_script(ConsoleNote {
+            document: document.map(|doc| self.node_id(doc)),
+            source: ConsoleSource::JavaScript,
+            level: ConsoleLevel::Error,
+            text: format!(
+                "Pattern attribute value {pattern} is not a valid regular expression: {error}"
+            ),
+            url,
+            line: None,
+        });
+    }
+
+    /// Stores the evaluated `patternMismatch` outcome for `element`'s current
+    /// attribute and value state and marks cached aggregate validity dirty.
+    pub fn set_pattern_result(&self, element: NodeRef<'gc>, mismatched: bool) {
+        let association = self.association_or_new(element);
+        let flags = association.validity_flags.get();
+        let next = (flags & !PATTERN_MISMATCH)
+            | PATTERN_RESULT_CACHED
+            | VALIDITY_DIRTY
+            | if mismatched { PATTERN_MISMATCH } else { 0 };
+        association.validity_flags.set(next);
+    }
+
+    fn cached_pattern_mismatch(&self, element: NodeRef<'gc>) -> bool {
+        self.association(element).is_some_and(|association| {
+            association.validity_flags.get() & (PATTERN_RESULT_CACHED | PATTERN_MISMATCH)
+                == (PATTERN_RESULT_CACHED | PATTERN_MISMATCH)
+        })
     }
 
     /// Marks `element` and every other radio button in its current group dirty.
@@ -341,6 +573,9 @@ impl<'gc> Cx<'_, 'gc> {
             }
             .to_owned();
         }
+        if detail.flags.pattern_mismatch {
+            return "Please match the requested format.".to_owned();
+        }
         if let Some((max, len)) = detail.too_long {
             let unit = if max == 1 { "character" } else { "characters" };
             let current_unit = if len == 1 { "character" } else { "characters" };
@@ -391,6 +626,7 @@ impl<'gc> Cx<'_, 'gc> {
         if let Some(kind) = self.input_kind(element) {
             detail.flags.value_missing = self.input_value_missing(element, kind);
             detail.flags.type_mismatch = self.input_type_mismatch(element, kind);
+            detail.flags.pattern_mismatch = self.cached_pattern_mismatch(element);
             let numeric = self.numeric_validity(element);
             detail.flags.range_underflow = numeric.underflow.is_some();
             detail.flags.range_overflow = numeric.overflow.is_some();
@@ -529,18 +765,7 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     fn supports_length_constraints(&self, element: NodeRef<'gc>) -> bool {
-        self.is_textarea(element)
-            || matches!(
-                self.input_kind(element),
-                Some(
-                    InputKind::Text
-                        | InputKind::Search
-                        | InputKind::Url
-                        | InputKind::Tel
-                        | InputKind::Email
-                        | InputKind::Password
-                )
-            )
+        self.is_textarea(element) || self.input_kind(element).is_some_and(supports_pattern_kind)
     }
 
     fn has_dirty_value(&self, element: NodeRef<'gc>) -> bool {
@@ -572,6 +797,20 @@ impl<'gc> Cx<'_, 'gc> {
         let too_short = min.filter(|limit| len < *limit).map(|limit| (limit, len));
         (too_long, too_short)
     }
+}
+
+/// `<input>` states to which HTML's `pattern`, `minlength`, and `maxlength`
+/// constraints apply.
+const fn supports_pattern_kind(kind: InputKind) -> bool {
+    matches!(
+        kind,
+        InputKind::Text
+            | InputKind::Search
+            | InputKind::Url
+            | InputKind::Tel
+            | InputKind::Email
+            | InputKind::Password
+    )
 }
 
 /// HTML's "valid e-mail address" production (ASCII local part of `atext` and

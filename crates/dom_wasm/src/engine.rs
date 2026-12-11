@@ -207,6 +207,16 @@ impl ScriptHost for Host<'_> {
     ) {
     }
 
+    /// Wasm-driven documents without JS treat `<input pattern>` as matched to
+    /// keep V8 out of the wasm script engine.
+    fn match_validity_pattern(
+        &mut self,
+        _: &dom::NodeRoot,
+        _: &dom::PendingPattern,
+    ) -> dom::PatternOutcome {
+        dom::PatternOutcome::Matched
+    }
+
     /// A wasm document opens no window (`OPENS_WINDOWS`): not asked.
     fn new_root_realms(&mut self) -> Option<()> {
         None

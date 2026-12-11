@@ -3,7 +3,10 @@
 
 use std::rc::Rc;
 
-use dom::{NodeRoot, ObjectRef, ObjectRoot, QualName};
+use dom::{
+    ConsoleLevel, ConsoleSource, NodeRoot, ObjectRef, ObjectRoot, PatternOutcome, PendingPattern,
+    QualName,
+};
 use dom_api::{ApiError, MemberKind};
 use elise::Gc;
 
@@ -218,4 +221,152 @@ fn check_validity_dispatches_trusted_cancelable_non_bubbling_invalid() {
     );
     assert!(matches!(first_ok, Ok(Ret::Bool(true))));
     assert!(dom.1.log.borrow().is_empty());
+}
+
+#[test]
+fn pattern_hook_routes_through_script_host_and_reuses_compiled() {
+    let mut dom = TestDom::new();
+    *dom.1.pattern_matcher.borrow_mut() = Some(Rc::new(|pending: &PendingPattern| {
+        if pending.pattern == "INVALID" {
+            PatternOutcome::InvalidPattern("bad syntax".to_owned())
+        } else if pending.subjects.iter().all(|s| *s == pending.pattern) {
+            PatternOutcome::Matched
+        } else {
+            PatternOutcome::Mismatched
+        }
+    }));
+
+    let (form, input, valid_entry, disabled) = dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let form = cx.create_element(doc, QualName::html("form"));
+        let input = cx.create_element(doc, QualName::html("input"));
+        cx.set_attribute(input, "pattern", "ok");
+        cx.set_input_value(input, "nope").unwrap();
+        let valid_entry = cx.create_element(doc, QualName::html("input"));
+        cx.set_attribute(valid_entry, "pattern", "yes");
+        cx.set_input_value(valid_entry, "no").unwrap();
+        let disabled = cx.create_element(doc, QualName::html("input"));
+        cx.set_attribute(disabled, "pattern", "ok");
+        cx.set_attribute(disabled, "disabled", "");
+        cx.set_input_value(disabled, "nope").unwrap();
+        cx.append_child(form, input).unwrap();
+        cx.append_child(form, valid_entry).unwrap();
+        cx.append_child(form, disabled).unwrap();
+        (
+            Rc::new(cx.root(form)),
+            Rc::new(cx.root(input)),
+            Rc::new(cx.root(valid_entry)),
+            Rc::new(cx.root(disabled)),
+        )
+    });
+
+    // `ValidityState.patternMismatch` evaluates once with `compile = true`, then caches.
+    let state = validity_object(&mut dom, &input, "HTMLInputElement");
+    assert!(flag(&mut dom, &state, "patternMismatch"));
+    assert!(flag(&mut dom, &state, "patternMismatch"));
+    assert_eq!(
+        *dom.1.pattern_log.borrow(),
+        vec![PendingPattern {
+            pattern: "ok".to_owned(),
+            subjects: vec!["nope".to_owned()],
+            compile: true,
+        }]
+    );
+
+    // Changing the value reuses the compiled regexp (`compile = false`) via `ValidityState.valid`.
+    dom.1.pattern_log.borrow_mut().clear();
+    dom.mutate(|cx| cx.set_input_value(input.get(cx.gc), "ok").unwrap());
+    assert!(flag(&mut dom, &state, "valid"));
+    assert_eq!(
+        *dom.1.pattern_log.borrow(),
+        vec![PendingPattern {
+            pattern: "ok".to_owned(),
+            subjects: vec!["ok".to_owned()],
+            compile: false,
+        }]
+    );
+
+    // Disabled input skips the hook for `validationMessage` and `checkValidity()`.
+    dom.1.pattern_log.borrow_mut().clear();
+    assert!(matches!(
+        get(&mut dom, &disabled, "HTMLInputElement", "validationMessage"),
+        Ret::Str(msg) if msg.to_str().is_empty()
+    ));
+    let (disabled_ok, _) = call_on(
+        &mut dom,
+        This::Node(disabled.clone()),
+        "HTMLInputElement",
+        "checkValidity",
+        MemberKind::Method,
+        &[],
+    );
+    assert!(matches!(disabled_ok, Ok(Ret::Bool(true))));
+    assert!(dom.1.pattern_log.borrow().is_empty());
+
+    // Enabled input evaluates `pattern` on `validationMessage`.
+    dom.mutate(|cx| cx.set_input_value(input.get(cx.gc), "bad").unwrap());
+    assert!(matches!(
+        get(&mut dom, &input, "HTMLInputElement", "validationMessage"),
+        Ret::Str(msg) if msg.to_str() == "Please match the requested format."
+    ));
+    assert_eq!(dom.1.pattern_log.borrow().len(), 1);
+
+    // Enabled input evaluates `pattern` on `checkValidity()` when dirty and dispatches `invalid`.
+    listen_invalid(&mut dom, &input, 10);
+    listen_invalid(&mut dom, &valid_entry, 11);
+    dom.1.pattern_log.borrow_mut().clear();
+    dom.1.log.borrow_mut().clear();
+    dom.mutate(|cx| cx.set_input_value(input.get(cx.gc), "still-bad").unwrap());
+    let (input_ok, _) = call_on(
+        &mut dom,
+        This::Node(input.clone()),
+        "HTMLInputElement",
+        "checkValidity",
+        MemberKind::Method,
+        &[],
+    );
+    assert!(matches!(input_ok, Ok(Ret::Bool(false))));
+    assert_eq!(dom.1.pattern_log.borrow().len(), 1);
+    assert_eq!(dom.1.log.borrow().len(), 1);
+
+    // `form.checkValidity()` evaluates pending candidate controls (skipping disabled).
+    dom.1.pattern_log.borrow_mut().clear();
+    dom.1.log.borrow_mut().clear();
+    let (form_ok, _) = call_on(
+        &mut dom,
+        This::Node(form),
+        "HTMLFormElement",
+        "checkValidity",
+        MemberKind::Method,
+        &[],
+    );
+    assert!(matches!(form_ok, Ok(Ret::Bool(false))));
+    assert_eq!(
+        *dom.1.pattern_log.borrow(),
+        vec![PendingPattern {
+            pattern: "yes".to_owned(),
+            subjects: vec!["no".to_owned()],
+            compile: true,
+        }]
+    );
+    let ids: Vec<u64> = dom.1.log.borrow().iter().map(|c| c.callback).collect();
+    assert_eq!(ids, vec![10, 11]);
+
+    // `InvalidPattern` treats the control as valid and logs one console error until `pattern` changes.
+    dom.1.pattern_log.borrow_mut().clear();
+    let _ = dom.0.borrow().take_console_notes();
+    dom.mutate(|cx| cx.set_attribute(input.get(cx.gc), "pattern", "INVALID"));
+    assert!(!flag(&mut dom, &state, "patternMismatch"));
+    assert!(flag(&mut dom, &state, "valid"));
+    dom.mutate(|cx| cx.set_input_value(input.get(cx.gc), "another").unwrap());
+    assert!(!flag(&mut dom, &state, "patternMismatch"));
+    assert_eq!(dom.1.pattern_log.borrow().len(), 1);
+    let notes = dom.0.borrow().take_console_notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].source, ConsoleSource::JavaScript);
+    assert_eq!(notes[0].level, ConsoleLevel::Error);
+    assert_eq!(
+        notes[0].text,
+        "Pattern attribute value INVALID is not a valid regular expression: bad syntax"
+    );
 }

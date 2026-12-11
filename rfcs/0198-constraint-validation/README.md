@@ -159,11 +159,11 @@ HTML 規定 `pattern` 是 JavaScript 的 regexp、帶 `v` 旗標、要符合整�
 4. **`validationMessage` 的內建訊息用 Chrome 英文版**（如 `"Please fill out this field."`、含 `min`/`max`/長度等數值；第 1 階段前確認）。不選一律回空字串（違反 HTML 規範、會讓以訊息是否非空判斷有效性的頁面誤判）或過於簡略的固定字串（與 Chrome 落差大且日後加提示泡泡仍需重寫）；只在讀取時格式化，熱路徑零成本。
 5. **先只開放給 JS，不擴充 `dom_wasm` 的 WIT**（第 1 階段前確認）。目前沒有 wasm 頁面需求，可避免手寫 WIT、升版與 guest 測試的額外維護；狀態與演算法仍在 `dom` / `dom_api`，之後需要時再補接。
 6. **`reportValidity()` 留在第 4 階段**（第 1 階段前確認）。與送出檢查、捲動、移焦點及 console 警告一次做齊，不在第 1 階段暴露只分派 `invalid` 事件的半套版本，避免誤導 feature detection。
+7. **由 wasm 驅動、沒有 JS 的文件的 `pattern` 一律當成符合**（`patternMismatch = false`；第 2 階段前確認，選 A）。不選為 wasm 文件另起或共用 V8 isolate：維持 V8 只存在於 `bindings`、`dom_js` 與 `gc_bench` 的邊界，避免沒有 JS 的頁面付出 V8 成本，且 `dom_wasm` 的 WIT 本來就尚未暴露 constraint validation API；此限制記於 `docs/limitations.md`。
 
 ## 待決定
 
-1. **由 wasm 驅動、沒有 JS 的文件的 `pattern` 怎麼回答**：排到第 2 階段時決定（選項：一樣呼叫 V8、一律當成符合）。
-2. **`AttributeChanges` 加寬或合用**：排到第 3 階段時量過再定。
+1. **`AttributeChanges` 加寬或合用**：排到第 3 階段時量過再定。
 
 ## 之後的可能
 

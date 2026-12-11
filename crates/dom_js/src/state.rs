@@ -149,6 +149,11 @@ pub(crate) struct State {
     /// A worker's isolate's realm, for its modules (`modules`); none in a
     /// page's. Before the DOM, as `frames`.
     pub(crate) worker_realm: Option<crate::modules::WorkerRealm>,
+    /// Isolated, lazily created context used to compile and execute HTML
+    /// `<input pattern>` regular expressions without exposing or depending on
+    /// author-mutable `RegExp` intrinsics (Blink's
+    /// `V8PerIsolateData::EnsureScriptRegexpContext`). Dropped before `dom`.
+    pub(crate) script_regexp_context: Option<v8::Global<v8::Context>>,
     /// The DOM: each operation borrows it from the isolate (`Front::read`,
     /// `Front::mutate`); V8's major GCs between them (`EmbedderHeapState`).
     /// Last, as fields drop in order: the roots above (the frames', in
@@ -387,6 +392,7 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
             context_groups: base::SequenceNumber::starting_at(1),
             opaque_origins: 0,
             worker_realm: None,
+            script_regexp_context: None,
         },
     );
     // A delete, a define or a prototype set across origins: a

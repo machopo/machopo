@@ -322,11 +322,11 @@ impl<'gc> Cx<'_, 'gc> {
                 self.mark_all_radios_validity_dirty(element);
             }
             // What its UA shadow tree shows and what constraint validation reads.
-            names::local::VALUE
-            | names::local::MIN
-            | names::local::MAX
-            | names::local::STEP
-            | names::local::MULTIPLE => {
+            names::local::VALUE | names::local::MULTIPLE => {
+                self.mark_pattern_dirty(element, false);
+                self.shadow_tree_changed(element);
+            }
+            names::local::MIN | names::local::MAX | names::local::STEP => {
                 self.mark_validity_dirty(element);
                 self.shadow_tree_changed(element);
             }
@@ -380,11 +380,10 @@ impl<'gc> Cx<'_, 'gc> {
         let was = InputKind::from_raw(input.kind.get());
         let was_selectable = self.selection_applies(element);
         input.kind.set(kind as u8);
+        self.mark_pattern_dirty(element, false);
         if was == InputKind::Radio || kind == InputKind::Radio {
             self.radio_groups_changed(element);
             self.mark_all_radios_validity_dirty(element);
-        } else {
-            self.mark_validity_dirty(element);
         }
         if let Some(form) = self.form_owner(element)
             && (matches!(was, InputKind::Submit | InputKind::Image)
@@ -616,7 +615,7 @@ impl<'gc> Cx<'_, 'gc> {
             .get()
             .set(Some(DomString::new(&sanitized)));
         self.set_last_change_was_user_edit(element, false);
-        self.mark_validity_dirty(element);
+        self.mark_pattern_dirty(element, false);
         self.state_changed(element, AttributeChanges::VALUE);
         self.shadow_tree_changed(element);
         sanitized
@@ -682,7 +681,7 @@ impl<'gc> Cx<'_, 'gc> {
         };
         input.into_ref().value.get().set(None);
         self.set_last_change_was_user_edit(element, false);
-        self.mark_validity_dirty(element);
+        self.mark_pattern_dirty(element, false);
         self.state_changed(element, AttributeChanges::VALUE);
         self.shadow_tree_changed(element);
         input.dirty_checked.set(false);

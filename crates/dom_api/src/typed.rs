@@ -622,6 +622,18 @@ pub trait ScriptFront: Front {
         let _ = (algorithm, signal);
     }
 
+    /// `ScriptHost::match_validity_pattern`, for HTML `<input pattern>`
+    /// constraint validation.
+    fn match_validity_pattern(
+        &mut self,
+        control: &NodeRoot,
+        pending: &dom::PendingPattern,
+    ) -> dom::PatternOutcome {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (control, pending);
+        dom::PatternOutcome::Matched
+    }
+
     /// `ScriptHost::pending_input`, for `isInputPending()`.
     fn pending_input(&mut self, include_continuous: bool) -> Vec<crate::PendingInput> {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
@@ -3316,6 +3328,15 @@ pub trait ScriptHost {
         let _ = (algorithm, signal);
     }
 
+    /// Compiles (when `pending.compile` is set) and evaluates an HTML
+    /// `<input pattern>` against `pending.subjects` using Unicode-sets JS
+    /// regular expression semantics anchored to the entire input string.
+    fn match_validity_pattern(
+        &mut self,
+        control: &NodeRoot,
+        pending: &dom::PendingPattern,
+    ) -> dom::PatternOutcome;
+
     /// `signal`'s abort reason a new `DOMException` of `name` and
     /// `message`, of its realm (an `AbortSignal.timeout()`'s, as it fires).
     fn set_abort_reason(
@@ -3736,6 +3757,14 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
         signal: &Persistent<EventTargetImpl>,
     ) {
         self.0.run_abort_callback(algorithm, signal);
+    }
+
+    fn match_validity_pattern(
+        &mut self,
+        control: &NodeRoot,
+        pending: &dom::PendingPattern,
+    ) -> dom::PatternOutcome {
+        self.0.match_validity_pattern(control, pending)
     }
 
     fn start_remote_blob_read(

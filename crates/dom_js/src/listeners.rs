@@ -869,6 +869,16 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         });
     }
 
+    fn match_validity_pattern(
+        &mut self,
+        control: &dom::NodeRoot,
+        pending: &dom::PendingPattern,
+    ) -> dom::PatternOutcome {
+        in_script(self.scope, |scope| {
+            match_validity_pattern(scope, control, pending)
+        })
+    }
+
     fn settle_animation_notices(&mut self, object: &Persistent<dom::EventTargetImpl>) {
         in_script(self.scope, |scope| {
             crate::front::settle_animation_notices(scope, object)
@@ -1741,6 +1751,153 @@ pub(crate) fn reject_promise_with_reason(
     let resolver = v8::Local::new(scope, resolver);
     let reason = reason.unwrap_or_else(|| v8::undefined(scope).into());
     resolver.reject(scope, reason);
+}
+
+enum CompiledRegexp<'s> {
+    Ok(v8::Local<'s, v8::RegExp>),
+    Invalid(String),
+    Terminated,
+}
+
+fn ensure_script_regexp_context<'s>(scope: &mut Scope<'_, 's, '_>) -> v8::Local<'s, v8::Context> {
+    if let Some(existing) = scope.state().0.script_regexp_context.clone() {
+        return v8::Local::new(scope.scope(), &existing);
+    }
+    let context = v8::Context::new(scope.scope(), Default::default());
+    let global = v8::Global::new(scope.scope(), context);
+    scope.state_mut().0.script_regexp_context = Some(global);
+    context
+}
+
+fn regexp_error_message(
+    tc: &mut v8::PinScope<'_, '_>,
+    exception: Option<v8::Local<'_, v8::Value>>,
+) -> String {
+    exception.map_or_else(
+        || "Invalid regular expression".to_owned(),
+        |value| value.to_rust_string_lossy(tc),
+    )
+}
+
+fn compile_validity_pattern<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    pattern: &str,
+) -> CompiledRegexp<'s> {
+    let flags = v8::RegExpCreationFlags::UNICODE_SETS;
+    // Compile the raw pattern first so unbalanced syntax such as `a)(b` cannot
+    // escape the `^(?:...)$` full-match wrapper below.
+    {
+        v8::tc_scope!(let tc, scope);
+        let Some(raw) = v8::String::new(tc, pattern) else {
+            return if tc.has_terminated() {
+                tc.rethrow();
+                CompiledRegexp::Terminated
+            } else {
+                CompiledRegexp::Invalid("Pattern string exceeds engine length limit".to_owned())
+            };
+        };
+        if v8::RegExp::new(tc, raw, flags).is_none() {
+            return if tc.has_terminated() {
+                tc.rethrow();
+                CompiledRegexp::Terminated
+            } else {
+                let exception = tc.exception();
+                CompiledRegexp::Invalid(regexp_error_message(tc, exception))
+            };
+        }
+    }
+    let wrapped_source = format!("^(?:{pattern})$");
+    v8::tc_scope!(let tc, scope);
+    let Some(wrapped) = v8::String::new(tc, &wrapped_source) else {
+        return if tc.has_terminated() {
+            tc.rethrow();
+            CompiledRegexp::Terminated
+        } else {
+            CompiledRegexp::Invalid("Pattern string exceeds engine length limit".to_owned())
+        };
+    };
+    match v8::RegExp::new(tc, wrapped, flags) {
+        Some(regexp) => CompiledRegexp::Ok(regexp),
+        None if tc.has_terminated() => {
+            tc.rethrow();
+            CompiledRegexp::Terminated
+        }
+        None => {
+            let exception = tc.exception();
+            CompiledRegexp::Invalid(regexp_error_message(tc, exception))
+        }
+    }
+}
+
+/// Compiles (when uncached on `control`) and matches an HTML `<input pattern>`
+/// with V8's Unicode-sets (`v` flag) regexp engine inside the isolate's private
+/// regexp context (Blink's `V8PerIsolateData::EnsureScriptRegexpContext`), so
+/// matching is unaffected by author edits to `RegExp.prototype` and does not
+/// update legacy `RegExp.$*` properties on page realms.
+pub(crate) fn match_validity_pattern(
+    scope: &mut Scope<'_, '_, '_>,
+    control: &dom::NodeRoot,
+    pending: &dom::PendingPattern,
+) -> dom::PatternOutcome {
+    if stopped(scope.scope()) {
+        return dom::PatternOutcome::Matched;
+    }
+    let context = ensure_script_regexp_context(scope);
+    let ctx_scope = &mut v8::ContextScope::new(scope.scope(), context);
+    let cached = if pending.compile {
+        None
+    } else {
+        let Some(mut dom_scope) = state::scope(ctx_scope) else {
+            return dom::PatternOutcome::Matched;
+        };
+        let (st, mut no_gc) = dom_scope.state();
+        st.dom.read(|cx| {
+            cx.compiled_pattern_edge(control.get(cx.gc))
+                .and_then(|edge| no_gc.strong_value(edge))
+                .and_then(|value| v8::Local::<v8::RegExp>::try_from(value).ok())
+        })
+    };
+    let regexp = match cached {
+        Some(regexp) => regexp,
+        None => match compile_validity_pattern(ctx_scope, &pending.pattern) {
+            CompiledRegexp::Ok(regexp) => {
+                let stored: v8::Local<'_, v8::Object> = regexp.into();
+                let Some(mut dom_scope) = state::scope(ctx_scope) else {
+                    return dom::PatternOutcome::Matched;
+                };
+                let (st, mut no_gc) = dom_scope.state_mut();
+                st.dom.mutate(|cx| {
+                    let edge = cx.store_compiled_pattern(control.get(cx.gc), &pending.pattern);
+                    no_gc.set_strong(edge, stored);
+                });
+                regexp
+            }
+            CompiledRegexp::Invalid(message) => {
+                return dom::PatternOutcome::InvalidPattern(message);
+            }
+            CompiledRegexp::Terminated => return dom::PatternOutcome::Matched,
+        },
+    };
+    for subject in &pending.subjects {
+        v8::tc_scope!(let tc, ctx_scope);
+        let Some(subject) = v8::String::new(tc, subject) else {
+            if tc.has_terminated() {
+                tc.rethrow();
+            }
+            return dom::PatternOutcome::Matched;
+        };
+        match regexp.exec(tc, subject) {
+            Some(result) if result.is_null() => return dom::PatternOutcome::Mismatched,
+            Some(_) => {}
+            None => {
+                if tc.has_terminated() {
+                    tc.rethrow();
+                }
+                return dom::PatternOutcome::Matched;
+            }
+        }
+    }
+    dom::PatternOutcome::Matched
 }
 
 /// Invokes an engine-owned internal abort callback registered on `signal` with

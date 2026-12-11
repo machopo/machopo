@@ -1,0 +1,355 @@
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "validity::"]
+timeout = 300
+
+[[mutant]]
+name = "pattern-attr-change-keeps-compiled"
+file = "crates/dom/src/form.rs"
+from = '''            names::local::PATTERN if kind & INPUT != 0 => {
+                if old != new {
+                    self.mark_pattern_dirty(element, true);
+                }
+            }'''
+to = '''            names::local::PATTERN if kind & INPUT != 0 => {
+                if old != new {
+                    self.mark_pattern_dirty(element, false);
+                }
+            }'''
+
+[[mutant]]
+name = "pattern-attr-same-value-clears-cache"
+file = "crates/dom/src/form.rs"
+from = '''            names::local::PATTERN if kind & INPUT != 0 => {
+                if old != new {
+                    self.mark_pattern_dirty(element, true);
+                }
+            }'''
+to = '''            names::local::PATTERN if kind & INPUT != 0 => {
+                let _ = (old, new);
+                self.mark_pattern_dirty(element, true);
+            }'''
+
+[[mutant]]
+name = "value-attr-change-skips-pattern-dirty"
+file = "crates/dom/src/input.rs"
+from = '''            names::local::VALUE | names::local::MULTIPLE => {
+                self.mark_pattern_dirty(element, false);
+                self.shadow_tree_changed(element);
+            }'''
+to = '''            names::local::VALUE => {
+                self.mark_validity_dirty(element);
+                self.shadow_tree_changed(element);
+            }
+            names::local::MULTIPLE => {
+                self.mark_pattern_dirty(element, false);
+                self.shadow_tree_changed(element);
+            }'''
+
+[[mutant]]
+name = "multiple-attr-change-skips-pattern-dirty"
+file = "crates/dom/src/input.rs"
+from = '''            names::local::VALUE | names::local::MULTIPLE => {
+                self.mark_pattern_dirty(element, false);
+                self.shadow_tree_changed(element);
+            }'''
+to = '''            names::local::VALUE => {
+                self.mark_pattern_dirty(element, false);
+                self.shadow_tree_changed(element);
+            }
+            names::local::MULTIPLE => {
+                self.mark_validity_dirty(element);
+                self.shadow_tree_changed(element);
+            }'''
+
+[[mutant]]
+name = "type-change-skips-pattern-dirty"
+file = "crates/dom/src/input.rs"
+from = '''        self.mark_pattern_dirty(element, false);
+        if was == InputKind::Radio || kind == InputKind::Radio {'''
+to = '''        self.mark_validity_dirty(element);
+        if was == InputKind::Radio || kind == InputKind::Radio {'''
+
+[[mutant]]
+name = "set-input-value-skips-pattern-dirty"
+file = "crates/dom/src/input.rs"
+from = '''            .set(Some(DomString::new(&sanitized)));
+        self.set_last_change_was_user_edit(element, false);
+        self.mark_pattern_dirty(element, false);'''
+to = '''            .set(Some(DomString::new(&sanitized)));
+        self.set_last_change_was_user_edit(element, false);
+        self.mark_validity_dirty(element);'''
+
+[[mutant]]
+name = "input-reset-skips-pattern-dirty"
+file = "crates/dom/src/input.rs"
+from = '''        input.into_ref().value.get().set(None);
+        self.set_last_change_was_user_edit(element, false);
+        self.mark_pattern_dirty(element, false);'''
+to = '''        input.into_ref().value.get().set(None);
+        self.set_last_change_was_user_edit(element, false);
+        self.mark_validity_dirty(element);'''
+
+[[mutant]]
+name = "mark-pattern-dirty-always-drops-compiled"
+file = "crates/dom/src/validity.rs"
+from = '''        let clear_mask = if clear_compiled {
+            association.compiled_pattern.set(self.gc, None);
+            PATTERN_RESULT_CACHED | PATTERN_MISMATCH | PATTERN_COMPILED_MASK
+        } else {
+            PATTERN_RESULT_CACHED | PATTERN_MISMATCH
+        };'''
+to = '''        let _ = clear_compiled;
+        association.compiled_pattern.set(self.gc, None);
+        let clear_mask = PATTERN_RESULT_CACHED | PATTERN_MISMATCH | PATTERN_COMPILED_MASK;'''
+
+[[mutant]]
+name = "mark-pattern-dirty-keeps-cached-result"
+file = "crates/dom/src/validity.rs"
+from = '''        } else {
+            PATTERN_RESULT_CACHED | PATTERN_MISMATCH
+        };'''
+to = '''        } else {
+            0
+        };'''
+
+[[mutant]]
+name = "pending-pattern-allows-unsupported-kind"
+file = "crates/dom/src/validity.rs"
+from = '''        if !supports_pattern_kind(kind) {
+            return None;
+        }'''
+to = '''        let _ = supports_pattern_kind(kind);'''
+
+[[mutant]]
+name = "pending-pattern-evaluates-empty-value"
+file = "crates/dom/src/validity.rs"
+from = '''        let value = self.input_value(element);
+        if value.to_str().is_empty() {
+            return None;
+        }'''
+to = '''        let value = self.input_value(element);'''
+
+[[mutant]]
+name = "pending-pattern-ignores-cached-result"
+file = "crates/dom/src/validity.rs"
+from = '''        if flags & (PATTERN_RESULT_CACHED | PATTERN_COMPILED_INVALID) != 0 {
+            return None;
+        }'''
+to = '''        if flags & PATTERN_COMPILED_INVALID != 0 {
+            return None;
+        }'''
+
+[[mutant]]
+name = "pending-pattern-ignores-invalid-latch"
+file = "crates/dom/src/validity.rs"
+from = '''        if flags & (PATTERN_RESULT_CACHED | PATTERN_COMPILED_INVALID) != 0 {
+            return None;
+        }'''
+to = '''        if flags & PATTERN_RESULT_CACHED != 0 {
+            return None;
+        }'''
+
+[[mutant]]
+name = "pending-pattern-always-recompiles"
+file = "crates/dom/src/validity.rs"
+from = '''        let compile = flags & PATTERN_COMPILED_OK == 0;'''
+to = '''        let compile = true;'''
+
+[[mutant]]
+name = "pending-pattern-skips-email-multiple-split"
+file = "crates/dom/src/validity.rs"
+from = '''        let subjects = if kind == InputKind::Email
+            && self
+                .attribute_value_by_id(element, names::local::MULTIPLE)
+                .is_some()
+        {'''
+to = '''        let subjects = if false && kind == InputKind::Email {'''
+
+[[mutant]]
+name = "pending-pattern-splits-non-email-multiple"
+file = "crates/dom/src/validity.rs"
+from = '''        let subjects = if kind == InputKind::Email
+            && self
+                .attribute_value_by_id(element, names::local::MULTIPLE)
+                .is_some()
+        {'''
+to = '''        let subjects = if self
+            .attribute_value_by_id(element, names::local::MULTIPLE)
+            .is_some()
+        {'''
+
+[[mutant]]
+name = "form-controls-needing-pattern-includes-barred"
+file = "crates/dom/src/validity.rs"
+from = '''            if let Some(control) = elements.get(self.gc, index)
+                && self.will_validate(control)
+                && self.pattern_check_inputs(control).is_some()'''
+to = '''            if let Some(control) = elements.get(self.gc, index)
+                && self.pattern_check_inputs(control).is_some()'''
+
+[[mutant]]
+name = "form-controls-needing-pattern-includes-cached"
+file = "crates/dom/src/validity.rs"
+from = '''            if let Some(control) = elements.get(self.gc, index)
+                && self.will_validate(control)
+                && self.pattern_check_inputs(control).is_some()'''
+to = '''            if let Some(control) = elements.get(self.gc, index)
+                && self.will_validate(control)'''
+
+[[mutant]]
+name = "set-pattern-result-omits-validity-dirty"
+file = "crates/dom/src/validity.rs"
+from = '''        let next = (flags & !PATTERN_MISMATCH)
+            | PATTERN_RESULT_CACHED
+            | VALIDITY_DIRTY
+            | if mismatched { PATTERN_MISMATCH } else { 0 };'''
+to = '''        let next = (flags & !PATTERN_MISMATCH)
+            | PATTERN_RESULT_CACHED
+            | if mismatched { PATTERN_MISMATCH } else { 0 };'''
+
+[[mutant]]
+name = "store-invalid-pattern-omits-console-note"
+file = "crates/dom/src/validity.rs"
+from = '''        self.add_console_note_at_script(ConsoleNote {
+            document: document.map(|doc| self.node_id(doc)),
+            source: ConsoleSource::JavaScript,
+            level: ConsoleLevel::Error,
+            text: format!(
+                "Pattern attribute value {pattern} is not a valid regular expression: {error}"
+            ),
+            url,
+            line: None,
+        });'''
+to = '''        let _ = (document, pattern, error, url);'''
+
+[[mutant]]
+name = "store-invalid-pattern-sets-mismatch"
+file = "crates/dom/src/validity.rs"
+from = '''        let next = (flags & !(PATTERN_COMPILED_OK | PATTERN_MISMATCH))
+            | PATTERN_COMPILED_INVALID
+            | PATTERN_RESULT_CACHED
+            | VALIDITY_DIRTY;'''
+to = '''        let next = (flags & !PATTERN_COMPILED_OK)
+            | PATTERN_MISMATCH
+            | PATTERN_COMPILED_INVALID
+            | PATTERN_RESULT_CACHED
+            | VALIDITY_DIRTY;'''
+
+[[mutant]]
+name = "validation-message-omits-pattern"
+file = "crates/dom/src/validity.rs"
+from = '''        if detail.flags.pattern_mismatch {
+            return "Please match the requested format.".to_owned();
+        }'''
+to = '''        if false && detail.flags.pattern_mismatch {
+            return "Please match the requested format.".to_owned();
+        }'''
+
+[[mutant]]
+name = "detailed-validity-drops-pattern-mismatch"
+file = "crates/dom/src/validity.rs"
+from = '''            detail.flags.pattern_mismatch = self.cached_pattern_mismatch(element);'''
+to = '''            detail.flags.pattern_mismatch = false;'''
+
+[[mutant]]
+name = "api-input-validation-message-skips-will-validate"
+file = "crates/dom_api/src/validity.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "validity::"]
+from = '''pub(crate) fn input_validation_message<H: ScriptHost>(
+    host: &mut H,
+    this: NodeRoot,
+) -> Result<DomStr<'static>, ApiError> {
+    if !host.read(|cx| cx.will_validate(this.get(cx.gc))) {
+        return Ok(DomStr::Owned(dom::DomString::new("")));
+    }'''
+to = '''pub(crate) fn input_validation_message<H: ScriptHost>(
+    host: &mut H,
+    this: NodeRoot,
+) -> Result<DomStr<'static>, ApiError> {'''
+
+[[mutant]]
+name = "api-input-validation-message-skips-eval"
+file = "crates/dom_api/src/validity.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "validity::"]
+from = '''    ensure_pattern_evaluated(host, &this);
+    let message = host.read(|cx| cx.validation_message(this.get(cx.gc)));'''
+to = '''    let message = host.read(|cx| cx.validation_message(this.get(cx.gc)));'''
+
+[[mutant]]
+name = "api-check-validity-skips-eval"
+file = "crates/dom_api/src/validity.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "validity::"]
+from = '''    ensure_pattern_evaluated(host, &this);
+    let invalid = host.read(|cx| !cx.validity_valid(this.get(cx.gc)));'''
+to = '''    let invalid = host.read(|cx| !cx.validity_valid(this.get(cx.gc)));'''
+
+[[mutant]]
+name = "api-form-check-validity-skips-eval"
+file = "crates/dom_api/src/validity.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "validity::"]
+from = '''    for control in &pending_controls {
+        ensure_pattern_evaluated(host, control);
+    }'''
+to = '''    let _ = pending_controls;'''
+
+[[mutant]]
+name = "api-pattern-mismatch-skips-eval"
+file = "crates/dom_api/src/validity.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "validity::"]
+from = '''    ensure_pattern_evaluated(host, &element);
+    Ok(host.read(|cx| cx.validity_flags(element.get(cx.gc)).pattern_mismatch))'''
+to = '''    Ok(host.read(|cx| cx.validity_flags(element.get(cx.gc)).pattern_mismatch))'''
+
+[[mutant]]
+name = "api-valid-skips-eval"
+file = "crates/dom_api/src/validity.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "validity::"]
+from = '''    ensure_pattern_evaluated(host, &element);
+    Ok(host.read(|cx| cx.validity_valid(element.get(cx.gc))))'''
+to = '''    Ok(host.read(|cx| cx.validity_valid(element.get(cx.gc))))'''
+
+[[mutant]]
+name = "api-invalid-pattern-treated-as-mismatch"
+file = "crates/dom_api/src/validity.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "validity::"]
+from = '''            dom::PatternOutcome::InvalidPattern(error) => {
+                cx.store_invalid_pattern(node, &pending.pattern, &error);
+            }'''
+to = '''            dom::PatternOutcome::InvalidPattern(_) => {
+                cx.set_pattern_result(node, true);
+            }'''
+
+[[mutant]]
+name = "js-pattern-uses-unicode-flag-not-unicode-sets"
+file = "crates/dom_js/src/listeners.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "validity::"]
+from = '''    let flags = v8::RegExpCreationFlags::UNICODE_SETS;'''
+to = '''    let flags = v8::RegExpCreationFlags::UNICODE;'''
+
+[[mutant]]
+name = "js-pattern-skips-raw-compile"
+file = "crates/dom_js/src/listeners.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "validity::"]
+from = '''        if v8::RegExp::new(tc, raw, flags).is_none() {'''
+to = '''        let _ = raw;
+        if false {'''
+
+[[mutant]]
+name = "js-pattern-unanchored-wrapper"
+file = "crates/dom_js/src/listeners.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "validity::"]
+from = '''    let wrapped_source = format!("^(?:{pattern})$");'''
+to = '''    let wrapped_source = pattern.to_owned();'''
+
+[[mutant]]
+name = "js-pattern-ignores-cached-regexp"
+file = "crates/dom_js/src/listeners.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "validity::"]
+from = '''    let cached = if pending.compile {'''
+to = '''    let cached = if true || pending.compile {'''
+
+[[mutant]]
+name = "js-pattern-inverts-exec-null-check"
+file = "crates/dom_js/src/listeners.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "validity::"]
+from = '''            Some(result) if result.is_null() => return dom::PatternOutcome::Mismatched,'''
+to = '''            Some(result) if !result.is_null() => return dom::PatternOutcome::Mismatched,'''

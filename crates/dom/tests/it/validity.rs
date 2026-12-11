@@ -3,7 +3,7 @@
 //! across attribute, value, selection, radio group, fieldset, and datalist
 //! mutations.
 
-use dom::{Dom, QualName, SelectionMode};
+use dom::{ConsoleLevel, ConsoleSource, Dom, PendingPattern, QualName, SelectionMode};
 use elise::Gc;
 
 fn el<'gc>(cx: &dom::Cx<'_, 'gc>, doc: dom::NodeRef<'gc>, tag: &str) -> dom::NodeRef<'gc> {
@@ -771,10 +771,261 @@ fn cached_validity_recomputes_lazily_and_same_object_identity() {
             );
         }
 
-        // `patternMismatch` and `badInput` remain false without pattern/bad-input support.
+        // `patternMismatch` stays false until populated via the script hook; `badInput` is always false.
         cx.set_attribute(input, "pattern", "[0-9]+");
         let flags = cx.validity_flags(input);
         assert!(!flags.pattern_mismatch);
         assert!(!flags.bad_input);
+    });
+}
+
+#[test]
+fn pattern_pending_check_gating_and_email_multiple() {
+    let (mut dom, doc, _) = new_doc();
+    dom.mutate(|cx| {
+        let doc = doc.get(cx.gc);
+        for kind in ["text", "search", "url", "tel", "email", "password"] {
+            let input = input_of(cx, doc, kind);
+            cx.set_input_value(input, "abc").unwrap();
+            assert_eq!(cx.pending_pattern_check(input), None, "no attr {kind}");
+            cx.set_attribute(input, "pattern", "[a-z]+");
+            assert_eq!(
+                cx.pending_pattern_check(input),
+                Some(PendingPattern {
+                    pattern: "[a-z]+".to_owned(),
+                    subjects: vec!["abc".to_owned()],
+                    compile: true,
+                }),
+                "kind={kind}"
+            );
+            cx.set_input_value(input, "").unwrap();
+            assert_eq!(cx.pending_pattern_check(input), None, "empty {kind}");
+        }
+
+        // Present empty `pattern=""` still requests evaluation when the value is non-empty.
+        let empty_pat = input_of(cx, doc, "text");
+        cx.set_attribute(empty_pat, "pattern", "");
+        cx.set_input_value(empty_pat, "x").unwrap();
+        assert_eq!(
+            cx.pending_pattern_check(empty_pat),
+            Some(PendingPattern {
+                pattern: String::new(),
+                subjects: vec!["x".to_owned()],
+                compile: true,
+            })
+        );
+
+        for kind in [
+            "hidden", "number", "range", "color", "checkbox", "radio", "file", "date", "submit",
+            "image", "reset", "button",
+        ] {
+            let input = input_of(cx, doc, kind);
+            cx.set_attribute(input, "pattern", "[a-z]+");
+            cx.set_attribute(input, "value", "123");
+            assert_eq!(cx.pending_pattern_check(input), None, "unsupported {kind}");
+        }
+        for tag in ["textarea", "select"] {
+            let control = el(cx, doc, tag);
+            cx.set_attribute(control, "pattern", "[a-z]+");
+            assert_eq!(cx.pending_pattern_check(control), None, "tag={tag}");
+        }
+
+        // `email` splits on `,` only when `multiple` is specified, preserving empty tokens.
+        let email = input_of(cx, doc, "email");
+        cx.set_attribute(email, "pattern", ".*");
+        cx.set_input_value(email, "a@b, c@d").unwrap();
+        assert_eq!(
+            cx.pending_pattern_check(email).unwrap().subjects,
+            vec!["a@b, c@d".to_owned()]
+        );
+        cx.set_attribute(email, "multiple", "");
+        assert_eq!(
+            cx.pending_pattern_check(email).unwrap().subjects,
+            vec!["a@b".to_owned(), "c@d".to_owned()]
+        );
+        cx.set_input_value(email, "a@b, ").unwrap();
+        assert_eq!(
+            cx.pending_pattern_check(email).unwrap().subjects,
+            vec!["a@b".to_owned(), String::new()]
+        );
+
+        // Non-email input ignores `multiple` for `pattern` splitting.
+        let text = input_of(cx, doc, "text");
+        cx.set_attribute(text, "pattern", ".*");
+        cx.set_attribute(text, "multiple", "");
+        cx.set_input_value(text, "a,b").unwrap();
+        assert_eq!(
+            cx.pending_pattern_check(text).unwrap().subjects,
+            vec!["a,b".to_owned()]
+        );
+    });
+}
+
+#[test]
+fn pattern_cache_invalidation_and_invalid_pattern_note() {
+    let (mut dom, doc, body) = new_doc();
+    dom.mutate(|cx| {
+        let doc = doc.get(cx.gc);
+        let form = el(cx, doc, "form");
+        let input = input_of(cx, doc, "email");
+        cx.set_attribute(input, "pattern", "[a-z]+");
+        cx.set_attribute(input, "value", "bad");
+        cx.append_child(form, input).unwrap();
+        cx.append_child(body.get(cx.gc), form).unwrap();
+
+        assert!(cx.pending_pattern_check(input).unwrap().compile);
+        assert!(cx.compiled_pattern_edge(input).is_none());
+        let _ = cx.store_compiled_pattern(input, "[a-z]+");
+        assert!(cx.compiled_pattern_edge(input).is_some());
+        assert_eq!(
+            cx.pattern_compiles_for_testing(),
+            cfg!(debug_assertions).then_some(1)
+        );
+        assert!(!cx.pending_pattern_check(input).unwrap().compile);
+
+        // Populate the clean aggregate cache before storing a mismatch so
+        // `set_pattern_result` must re-mark `VALIDITY_DIRTY`.
+        cx.set_attribute(input, "value", "a@b");
+        assert!(cx.validity_valid(input));
+        cx.set_pattern_result(input, true);
+        assert_eq!(cx.pending_pattern_check(input), None);
+        assert!(cx.validity_flags(input).pattern_mismatch);
+        assert!(!cx.validity_valid(input));
+
+        // Attribute value, property value, reset, `multiple`, and `type` changes drop
+        // only the cached match outcome while retaining the compiled regexp.
+        cx.set_attribute(input, "value", "other");
+        assert!(!cx.validity_flags(input).pattern_mismatch);
+        assert!(!cx.pending_pattern_check(input).unwrap().compile);
+
+        cx.set_pattern_result(input, true);
+        cx.set_input_value(input, "dirty").unwrap();
+        assert!(!cx.validity_flags(input).pattern_mismatch);
+        assert!(!cx.pending_pattern_check(input).unwrap().compile);
+
+        cx.set_pattern_result(input, true);
+        cx.reset_form_controls(form);
+        assert!(!cx.validity_flags(input).pattern_mismatch);
+        assert!(!cx.pending_pattern_check(input).unwrap().compile);
+
+        cx.set_pattern_result(input, true);
+        cx.set_attribute(input, "multiple", "");
+        assert!(!cx.validity_flags(input).pattern_mismatch);
+        assert!(!cx.pending_pattern_check(input).unwrap().compile);
+
+        // Switching between two `ValueMode::Value` types does not rewrite the
+        // `value` attribute, so `input_type_changed` itself must clear the result.
+        cx.set_pattern_result(input, true);
+        cx.set_attribute(input, "type", "text");
+        assert!(!cx.validity_flags(input).pattern_mismatch);
+        assert!(!cx.pending_pattern_check(input).unwrap().compile);
+
+        cx.set_pattern_result(input, true);
+        cx.set_attribute(input, "type", "radio");
+        assert!(!cx.validity_flags(input).pattern_mismatch);
+        assert_eq!(cx.pending_pattern_check(input), None);
+        cx.set_attribute(input, "type", "text");
+        assert!(!cx.pending_pattern_check(input).unwrap().compile);
+
+        // Re-setting the identical `pattern` value keeps both result and compiled regexp.
+        cx.set_pattern_result(input, true);
+        cx.set_attribute(input, "pattern", "[a-z]+");
+        assert_eq!(cx.pending_pattern_check(input), None);
+        assert!(cx.validity_flags(input).pattern_mismatch);
+
+        // Changing `pattern` drops both the cached result and compiled regexp edge.
+        cx.set_attribute(input, "pattern", "[");
+        assert!(cx.compiled_pattern_edge(input).is_none());
+        assert!(!cx.validity_flags(input).pattern_mismatch);
+        assert!(cx.pending_pattern_check(input).unwrap().compile);
+
+        // Invalid pattern latches to matched across value edits and queues one console error.
+        cx.store_invalid_pattern(input, "[", "unterminated");
+        assert_eq!(
+            cx.pattern_compiles_for_testing(),
+            cfg!(debug_assertions).then_some(2)
+        );
+        assert_eq!(cx.pending_pattern_check(input), None);
+        assert!(!cx.validity_flags(input).pattern_mismatch);
+        assert!(cx.validity_valid(input));
+        cx.set_input_value(input, "changed").unwrap();
+        assert_eq!(cx.pending_pattern_check(input), None);
+
+        // Updating `pattern` again resets the invalid latch.
+        cx.set_attribute(input, "pattern", "ok");
+        assert!(cx.pending_pattern_check(input).unwrap().compile);
+        cx.set_pattern_result(input, true);
+        cx.remove_attribute(input, "pattern");
+        assert!(!cx.validity_flags(input).pattern_mismatch);
+        assert_eq!(cx.pending_pattern_check(input), None);
+    });
+    let notes = dom.take_console_notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].source, ConsoleSource::JavaScript);
+    assert_eq!(notes[0].level, ConsoleLevel::Error);
+    assert_eq!(
+        notes[0].text,
+        "Pattern attribute value [ is not a valid regular expression: unterminated"
+    );
+}
+
+#[test]
+fn pattern_validation_message_and_precedence() {
+    let (mut dom, doc, _) = new_doc();
+    dom.mutate(|cx| {
+        let doc = doc.get(cx.gc);
+        let input = input_of(cx, doc, "email");
+        cx.set_attribute(input, "required", "");
+        cx.set_attribute(input, "minlength", "10");
+        cx.set_attribute(input, "pattern", "a@example\\.com");
+        cx.replace_by_user(input, 0, 0, "a@b.c");
+        cx.set_pattern_result(input, true);
+        assert!(cx.validity_flags(input).too_short);
+        assert_eq!(
+            cx.validation_message(input),
+            "Please match the requested format."
+        );
+
+        // `typeMismatch` takes precedence over `patternMismatch`.
+        cx.set_input_value(input, "not-an-email").unwrap();
+        cx.set_pattern_result(input, true);
+        assert_eq!(
+            cx.validation_message(input),
+            "Please enter an email address."
+        );
+
+        // `customError` overrides both.
+        cx.set_custom_validity(input, "custom");
+        assert_eq!(cx.validation_message(input), "custom");
+    });
+}
+
+#[test]
+fn form_controls_needing_pattern_filters_candidates() {
+    let (mut dom, doc, _) = new_doc();
+    dom.mutate(|cx| {
+        let doc = doc.get(cx.gc);
+        let form = el(cx, doc, "form");
+        let a = input_of(cx, doc, "text");
+        cx.set_attribute(a, "pattern", "x");
+        cx.set_input_value(a, "y").unwrap();
+        let cached = input_of(cx, doc, "text");
+        cx.set_attribute(cached, "pattern", "x");
+        cx.set_input_value(cached, "y").unwrap();
+        cx.set_pattern_result(cached, false);
+        let disabled = input_of(cx, doc, "text");
+        cx.set_attribute(disabled, "pattern", "x");
+        cx.set_attribute(disabled, "disabled", "");
+        cx.set_input_value(disabled, "y").unwrap();
+        let b = input_of(cx, doc, "password");
+        cx.set_attribute(b, "pattern", "x");
+        cx.set_input_value(b, "y").unwrap();
+        for child in [a, cached, disabled, b] {
+            cx.append_child(form, child).unwrap();
+        }
+        let pending = cx.form_controls_needing_pattern(form);
+        assert_eq!(pending.len(), 2);
+        assert!(Gc::ptr_eq(pending[0], a));
+        assert!(Gc::ptr_eq(pending[1], b));
     });
 }

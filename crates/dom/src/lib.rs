@@ -279,7 +279,7 @@ pub use url::{Url, UrlSearchParams};
 pub use user_action::{
     MOUSE_POINTER_ID, PointerCaptureError, PointerCaptureState, PointerCaptureStep,
 };
-pub use validity::{ValidityFlags, ValidityState};
+pub use validity::{CompiledPattern, PatternOutcome, PendingPattern, ValidityFlags, ValidityState};
 pub use wake_lock::{WakeLock, WakeLockSentinelData};
 pub use websocket::{
     CloseEventData, CloseEventFields, WebSocketBinaryType, WebSocketCommand, WebSocketData,

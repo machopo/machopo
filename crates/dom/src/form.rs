@@ -257,6 +257,9 @@ pub struct FormAssociation {
     past_names: Member<PastNames>,
     /// A form element's `validity` object (`validity`), made on first access.
     pub(crate) validity: Member<crate::ValidityState>,
+    /// Cached compiled `<input pattern>` regexp owned by the script engine
+    /// (`validity`), allocated lazily when a valid pattern is compiled.
+    pub(crate) compiled_pattern: Member<crate::CompiledPattern>,
     /// Custom validation message from `setCustomValidity()`; `None` when empty.
     pub(crate) custom_validity: LocalExternal<Cell<Option<DomString>>>,
     /// Bitmask of lazy constraint validation state (`validity`).
@@ -316,6 +319,9 @@ pub(crate) struct FormState {
     /// How many times this `Dom` recomputed a form element's cached aggregate
     /// constraint validity after being dirty (incremented in debug builds).
     pub(crate) validity_recomputations: Cell<u64>,
+    /// How many times this `Dom` compiled an `<input pattern>` regular
+    /// expression (valid or invalid; incremented in debug builds).
+    pub(crate) pattern_compiles: Cell<u64>,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -399,6 +405,7 @@ impl<'gc> Cx<'_, 'gc> {
                 default_button: None,
                 past_names: None,
                 validity: None,
+                compiled_pattern: None,
                 custom_validity: LocalExternal::new(Cell::new(None)),
                 validity_flags: Cell::new(crate::validity::VALIDITY_DIRTY),
             },
@@ -882,9 +889,12 @@ impl<'gc> Cx<'_, 'gc> {
                     self.mark_validity_dirty(element);
                 }
             }
-            names::local::PATTERN | names::local::MINLENGTH | names::local::MAXLENGTH
-                if kind & (INPUT | TEXTAREA) != 0 =>
-            {
+            names::local::PATTERN if kind & INPUT != 0 => {
+                if old != new {
+                    self.mark_pattern_dirty(element, true);
+                }
+            }
+            names::local::MINLENGTH | names::local::MAXLENGTH if kind & (INPUT | TEXTAREA) != 0 => {
                 self.mark_validity_dirty(element);
             }
             names::local::VALUE if self.is_option(element) => {

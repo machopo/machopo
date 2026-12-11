@@ -90,6 +90,9 @@ pub type MutationLog = Rc<RefCell<Vec<(u64, Vec<String>)>>>;
 /// boundingClientRect intersectionRect` (rects `x,y,width,height`).
 pub type IntersectionLog = Rc<RefCell<Vec<(u64, Vec<String>)>>>;
 
+/// The mock hook callback for `ScriptHost::match_validity_pattern`.
+pub type PatternMatcher = Rc<dyn Fn(&dom::PendingPattern) -> dom::PatternOutcome>;
+
 /// The tests' callbacks: each a number, which a call logs with the event's
 /// phase and current target, then does its action.
 #[derive(Clone, Default)]
@@ -111,6 +114,10 @@ pub struct Listeners {
     pub checkpoints: Rc<std::cell::Cell<usize>>,
     /// The node `Action::MoveFocus` and `Action::DetachNode` act on.
     pub action_node: Rc<RefCell<Option<Rc<NodeRoot>>>>,
+    /// Optional evaluator invoked by `match_validity_pattern`.
+    pub pattern_matcher: Rc<RefCell<Option<PatternMatcher>>>,
+    /// Pending pattern checks dispatched to `match_validity_pattern`, in order.
+    pub pattern_log: Rc<RefCell<Vec<dom::PendingPattern>>>,
     /// The animation frame callbacks called: their callback numbers and
     /// the time each was given.
     pub frame_log: Rc<RefCell<Vec<(u64, f64)>>>,
@@ -507,6 +514,25 @@ impl<'d> dom_api::typed::ScriptFront for TestFront<'d> {
 
     fn script_stack(&mut self) -> Option<Rc<str>> {
         self.listeners.script_stack.borrow().clone()
+    }
+
+    fn match_validity_pattern(
+        &mut self,
+        control: &NodeRoot,
+        pending: &dom::PendingPattern,
+    ) -> dom::PatternOutcome {
+        self.listeners
+            .pattern_log
+            .borrow_mut()
+            .push(pending.clone());
+        let matcher = self.listeners.pattern_matcher.borrow().clone();
+        let outcome = matcher.map_or(dom::PatternOutcome::Matched, |matcher| matcher(pending));
+        if pending.compile && !matches!(outcome, dom::PatternOutcome::InvalidPattern(_)) {
+            self.dom.borrow_mut().mutate(|cx| {
+                let _ = cx.store_compiled_pattern(control.get(cx.gc), &pending.pattern);
+            });
+        }
+        outcome
     }
 
     /// No window is opened through a member here: the tests open theirs through the host.
@@ -1354,6 +1380,14 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
 
     fn script_stack(&mut self) -> Option<Rc<str>> {
         dom_api::typed::ScriptFront::script_stack(self.0)
+    }
+
+    fn match_validity_pattern(
+        &mut self,
+        control: &NodeRoot,
+        pending: &dom::PendingPattern,
+    ) -> dom::PatternOutcome {
+        dom_api::typed::ScriptFront::match_validity_pattern(self.0, control, pending)
     }
 
     fn new_root_realms(&mut self) -> Option<()> {

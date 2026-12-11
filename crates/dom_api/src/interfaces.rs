@@ -3776,7 +3776,8 @@ crate::declare! {
         method stepDown(n?: LongDefaultOne) = forms::step_down;
         attribute willValidate: bool, get = validity::will_validate;
         attribute validity: ValidityState, get = validity::validity;
-        attribute validationMessage: DomString, get = validity::validation_message;
+        #[calls_script]
+        attribute validationMessage: DomString, get = validity::input_validation_message;
         #[calls_script]
         method checkValidity() -> bool = validity::check_validity;
         method setCustomValidity(error: DomString) = validity::set_custom_validity;
@@ -3991,6 +3992,7 @@ crate::declare! {
     interface ValidityState [type = dom::ValidityState] {
         attribute valueMissing: bool, get = validity::value_missing;
         attribute typeMismatch: bool, get = validity::type_mismatch;
+        #[calls_script]
         attribute patternMismatch: bool, get = validity::pattern_mismatch;
         attribute tooLong: bool, get = validity::too_long;
         attribute tooShort: bool, get = validity::too_short;
@@ -3999,6 +4001,7 @@ crate::declare! {
         attribute stepMismatch: bool, get = validity::step_mismatch;
         attribute badInput: bool, get = validity::bad_input;
         attribute customError: bool, get = validity::custom_error;
+        #[calls_script]
         attribute valid: bool, get = validity::valid;
     }
 

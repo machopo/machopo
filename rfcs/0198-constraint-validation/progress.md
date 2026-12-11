@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. API 的骨架和不靠 regexp 的旗標 | 已完成 | 2026-12-11 |
-| 2. `pattern` | 待辦 | |
+| 2. `pattern` | 已完成 | 2026-12-11 |
 | 3. pseudo-class（`:valid`、`:invalid`、`:in-range`、`:out-of-range`）與 invalidation | 待辦 | |
 | 4. 送出時的檢查、`reportValidity()`、焦點與捲動、`:user-valid` / `:user-invalid` | 待辦 | |
 
@@ -20,6 +20,10 @@
 | V8／JS 暴露（`ValidityState` 不可直接 `new`、`instanceof`、`oninvalid`、`novalidate` 不影響 `form.checkValidity()`、snapshot 派發順序、`setCustomValidity(null)` 轉字串、`reportValidity` 維持未定義） | `cargo test -p dom_js --test it validity::` |
 | 打字時於 `input` 事件讀取 `e.target.validity.badInput` 回傳 `false` 且不丟未捕捉例外 | `cargo test -p shell --test it forms::typing_reading_validity_bad_input_throws_no_error` |
 | 既有表單 WPT 無退步並同步移除已完全通過的 `.ini` 預期檔 | `python3 scripts/test.py wpt html/semantics/forms/` |
+| `pattern` 適用型別與空值閘門、`email[multiple]` 逗號切分、`CompiledPattern` 與無效語法快取／失效規則、Chrome 英文 `validationMessage` 與優先序、無效語法單次 console 錯誤訊息、`form_controls_needing_pattern` | `cargo test -p dom --test it validity::` |
+| `ScriptHost::match_validity_pattern` 經由 `ValidityState.{patternMismatch,valid}`、`HTMLInputElement.validationMessage`、控制項與 `<form>` 的 `checkValidity()` 路由、編譯旗標重用、`disabled` 略過與 `InvalidPattern` console 記錄 | `cargo test -p dom_api --test it validity::` |
+| V8 `v` 旗標（`UNICODE_SETS`）全字串錨定、`a)(b` 逃逸拒絕、隔離 `script_regexp_context`（抗 `RegExp.prototype.exec` 竄改且不污染 `RegExp.$1`）、未掛載文件、跨越 `full_gc()` 的編譯快取重用（`pattern_compiles_for_testing`）與無效語法僅記一次 console 錯誤 | `cargo test -p dom_js --test it validity::` |
+| 上游 `patternMismatch` WPT 全數通過 | `python3 scripts/test.py wpt --all html/semantics/forms/constraints/form-validation-validity-patternMismatch.html` |
 
 ## 做過的檢查
 
@@ -49,4 +53,31 @@
   - `cargo test --workspace` 在預設 24 執行緒併發下兩度於 `browser` 隨機多程序測試逾時停住（`Last progress` 超過 3 分鐘，未留殘留行程）；`cargo test -p browser --test it -- --test-threads=8` 14.30 秒通過（362 passed）。
   - `cargo test --workspace --no-fail-fast -- --test-threads=8`：7,109 passed、30 failed、2 ignored；其中 29 筆為沙盒內無法讀取 `../third_party/wpt` 或行程沙盒檢查，直接於沙盒外執行對應預編譯測試檔全數通過（`dom_js` 1、`html` 2、`layout` 1+7、`net` 4、`raster` 2、`shell` 10、`text` 2，共 29/29 passed），另 1 筆 `dom_wasm` 的 `wit::a_guest_gets_the_plain_members` 補上 `ValidityState` 後重跑 `cargo test -p dom_wasm --test it wit::` 通過（3/3 passed）。
   - 為消除 `clippy::type_complexity` 在 `crates/dom/src/validity.rs` 抽取 `type LengthBounds` 別名（純型別整理）後，執行 `cargo clippy --workspace --all-targets -- -D warnings` 通過，並重跑 `cargo test -q -p dom --test it validity::`（9/9 passed）。
+  - `cargo fmt --check` 與 `python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）全部通過。
+
+### 第 2 階段（2026-12-11，Linux）
+
+- **實作重點**：
+  - 記錄決定 #7：由 wasm 驅動、沒有 JS 的文件（`dom_wasm`）一律將 `pattern` 視為符合（`PatternOutcome::Matched`），維持 V8 只存在於 `bindings`、`dom_js` 與 `gc_bench`。
+  - `crates/dom`：新增惰性 `GcObject` `CompiledPattern`（含 `source` 供 debug 交叉斷言與引擎不透明 `JsEdge`）、`PendingPattern`、`PatternOutcome` 與 `FormState::pattern_compiles`（`Cx::pattern_compiles_for_testing`），複用 `FormAssociation::validity_flags` 剩餘 bit（`PATTERN_RESULT_CACHED`、`PATTERN_MISMATCH`、`PATTERN_COMPILED_OK`、`PATTERN_COMPILED_INVALID`），並於 `validation_message()` 依優先序（`typeMismatch` 與 `tooLong` 之間）回傳 `"Please match the requested format."`。無效 `pattern` 鎖定為符合並透過 `add_console_note_at_script` 寫入單次 Chrome 文案錯誤（`"Pattern attribute value {pattern} is not a valid regular expression: {error}"`）。`pattern` 實際異動或移除時以 `mark_pattern_dirty(..., true)` 清除編譯快取與無效鎖定；`value` 屬性／設值／reset、`multiple` 與 `type` 變更只以 `mark_pattern_dirty(..., false)` 清除結果快取並保留編譯好的 regexp。
+  - `crates/dom_api`：於 `ScriptFront` 與 `ScriptHost` 新增 `match_validity_pattern`（`ScriptHost` 無預設實作，`FrontHost` 明確轉送），將 `HTMLInputElement.validationMessage`（改走 `validity::input_validation_message`）、`ValidityState.patternMismatch` 與 `ValidityState.valid` 標記 `#[calls_script]`，並於 `input_validation_message`（`will_validate` 為真時）、`check_validity`（`will_validate` 為真時）、`form_check_validity`（先評估 `form_controls_needing_pattern`）及 `ValidityState.{patternMismatch,valid}` 呼叫 `ensure_pattern_evaluated`。
+  - `crates/dom_js`：於 `State` 惰性建立隔離的 `script_regexp_context`（對應 Blink 的 `V8PerIsolateData::EnsureScriptRegexpContext`，置於 `dom` 之前以確保先釋放），以 `v8::RegExpCreationFlags::UNICODE_SETS`（`v` 旗標）先編譯原始 `pattern` 擋下如 `a)(b` 的括號逃逸，再編譯 `^(?:{pattern})$` 並將 `v8::RegExp` 強參考存入 `CompiledPattern` 的 `JsEdge`；`v8::tc_scope!` 攔截例外（`tc.has_terminated()` 時重新 `rethrow()`），全程零 `unsafe`、不改動 `rusty_v8` fork。
+  - `crates/dom_wasm`：於 `WasmFront` 與 `engine::Host` 明確回傳 `dom::PatternOutcome::Matched`。
+- **新增與調整的測試**：
+  - `crates/dom/tests/it/validity.rs`：新增 4 個整合測試（共 13 個：`pattern_pending_check_gating_and_email_multiple`、`pattern_cache_invalidation_and_invalid_pattern_note`、`pattern_validation_message_and_precedence`、`form_controls_needing_pattern_filters_candidates`）。
+  - `crates/dom_api/tests/it/validity.rs` 與 `crates/dom_api/tests/it/main.rs`：為 `TestFront`／`TestHost` 加入可設定 `pattern_matcher` 與 `pattern_log`，新增 `pattern_hook_routes_through_script_host_and_reuses_compiled`（共 3 個）。
+  - `crates/dom_js/tests/it/validity.rs`：新增 2 個整合測試（共 4 個：`pattern_matching_v_flag_anchoring_and_isolation`、`pattern_compile_cache_survives_gc_and_logs_invalid_once`）。
+  - 視窗示範與情境：`about:demo` 表單與情境依賴 `:invalid` 樣式與送出攔截／移焦點，維持留待第 4 階段。
+- **Mutation test**（`rfcs/0198-constraint-validation/mutate-stage2.toml`，累計 35 筆，全數 caught，已確認 `target/mutate/originals` 清除）：
+  - 首輪 33 / 35 caught（`dom` 21/23、`dom_api` 7/7、`dom_js` 5/5）。
+  - 針對漏掉的 2 筆補測試（`crates/dom/tests/it/validity.rs` 的 `pattern_cache_invalidation_and_invalid_pattern_note`：補測 `email` → `text` 同 `ValueMode::Value` 切換以防改寫 `value` 屬性遮蔽 `input_type_changed`，並在 `set_pattern_result(input, true)` 前先讀 `validity_valid(input)` 清掉 `VALIDITY_DIRTY`）後重跑 `--only type-change-skips-pattern-dirty set-pattern-result-omits-validity-dirty`，2 / 2 caught（baseline `cargo test -q -p dom --test it validity::` 通過）。
+- **WPT**：
+  - `python3 scripts/test.py wpt --no-build --all` 試跑 3 份 `html/semantics/forms/constraints/`：`form-validation-validity-patternMismatch.html` 85/85（第 1 階段 63/85）、`form-validation-validity-valid.html` 26/35（第 1 階段 20/35，剩餘 9 項皆為日期／時間範圍與 step）、`form-validation-checkValidity.html` 100/130（第 1 階段 88/130，剩餘 30 項皆為日期／時間範圍與 step）。另試跑 `html/semantics/forms/constraints/input-pattern-dynamic-value.html`（0/1，待第 3 階段支援 `:invalid` selector）。
+  - `python3 scripts/test.py wpt --no-build html/semantics/forms/`：268 檔、3,841 checks（3,573 subtests），3,837 expected、4 skipped、0 unexpected（無退步）。
+- **其他檢查與測試數字**：
+  - `cargo test -p dom -p dom_api -p dom_js --test it validity::`：20 passed（`dom` 13、`dom_api` 3、`dom_js` 4）。
+  - `cargo test -p dom_api --test it table::`：13 passed。
+  - `cargo build -p shell --bin machopo -p driver --bin machopodriver` 通過。
+  - `cargo test --workspace --no-fail-fast -- --test-threads=8`：7,117 passed、29 failed、2 ignored；該 29 筆皆為沙盒內無法讀取 `../third_party/wpt` 或行程沙盒檢查，直接於沙盒外執行對應預編譯測試檔全數通過（`dom_js` 1、`html` 2、`layout` 1+7、`net` 4、`raster` 2、`shell` 10、`text` 2，共 29/29 passed，合計 7,146 passed）。
+  - `cargo clippy --workspace --all-targets -- -D warnings` 通過（零警告；之後僅於 `crates/dom/tests/it/validity.rs` 補入 11 行斷言以抓出上述 2 筆變異，並已通過 `cargo fmt --check` 與 `dom` `validity::` 測試）。
   - `cargo fmt --check` 與 `python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）全部通過。

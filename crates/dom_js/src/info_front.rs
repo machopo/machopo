@@ -2774,6 +2774,16 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
         });
     }
 
+    fn match_validity_pattern(
+        &mut self,
+        control: &NodeRoot,
+        pending: &dom::PendingPattern,
+    ) -> dom::PatternOutcome {
+        self.info.with_scope(|mut scope, _| {
+            crate::listeners::match_validity_pattern(&mut scope, control, pending)
+        })
+    }
+
     fn resolve_when_defined(
         &mut self,
         pending: &[u64],

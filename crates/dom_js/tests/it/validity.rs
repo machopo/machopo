@@ -111,3 +111,241 @@ fn check_validity_events_and_custom_validity_coercion() {
         r#"{"formOk":false,"afterFix":true,"log":["a:false:true:false:true","b"],"missingArg":"TypeError","nullMsg":"null","nullFlag":true,"cleared":true}"#
     );
 }
+
+#[test]
+fn pattern_matching_v_flag_anchoring_and_isolation() {
+    let mut env = Env::window("https://example.test/form");
+    let result = env.eval(
+        r#"
+        const check = (attrs, value) => {
+          const input = document.createElement('input');
+          for (const [k, v] of Object.entries(attrs)) {
+            input.setAttribute(k, v);
+          }
+          input.value = value;
+          return {
+            mismatch: input.validity.patternMismatch,
+            valid: input.validity.valid,
+            msg: input.validationMessage,
+          };
+        };
+
+        // Full-match anchoring.
+        const exact = check({ pattern: '[0-9]{3}' }, '123');
+        const prefix = check({ pattern: '[0-9]{3}' }, '123x');
+        const suffix = check({ pattern: '[0-9]{3}' }, 'x123');
+        const emptyVal = check({ pattern: '[0-9]{3}' }, '');
+        const emptyPatNonEmpty = check({ pattern: '' }, 'abc');
+        const emptyPatEmpty = check({ pattern: '' }, '');
+
+        // Unbalanced parentheses must fail raw compilation instead of escaping `^(?:...)$`.
+        const escape = check({ pattern: 'a)(b' }, 'a');
+
+        // Unicode-sets (`v` flag) syntax and stricter class-character escaping.
+        const vUnescapedParen = check({ pattern: '[(]' }, '(');
+        const vDiffMatch = check({ pattern: '[\\w--[0-9]]+' }, 'abc');
+        const vDiffMismatch = check({ pattern: '[\\w--[0-9]]+' }, 'a1');
+        const vEmojiMatch = check({ pattern: '\\p{RGI_Emoji}' }, '👨\u200d👩\u200d👧\u200d👦');
+        const vEmojiMismatch = check({ pattern: '\\p{RGI_Emoji}' }, 'a');
+
+        // `email` with `multiple` matches each comma-separated item, including empty tokens.
+        const multiOk = check({ type: 'email', multiple: '', pattern: '[a-z]@[a-z]' }, 'a@b, c@d');
+        const multiTrailingComma = check({ type: 'email', multiple: '', pattern: '[a-z]@[a-z]' }, 'a@b, ');
+        const multiBadSecond = check({ type: 'email', multiple: '', pattern: '[a-z]@[a-z]' }, 'a@b, 1@2');
+
+        // Barred (`disabled`) input still surfaces `validity.patternMismatch`.
+        const disabled = document.createElement('input');
+        disabled.pattern = '[0-9]+';
+        disabled.value = 'abc';
+        disabled.disabled = true;
+        const disabledState = {
+          willValidate: disabled.willValidate,
+          mismatch: disabled.validity.patternMismatch,
+          valid: disabled.validity.valid,
+          msg: disabled.validationMessage,
+          checked: disabled.checkValidity(),
+        };
+
+        // Detached document without a browsing context still evaluates `pattern`.
+        const detachedDoc = document.implementation.createHTMLDocument('detached');
+        const detached = detachedDoc.createElement('input');
+        detached.pattern = 'xyz';
+        detached.value = 'nope';
+        const detachedMismatch = detached.validity.patternMismatch;
+
+        // Author tampering with `RegExp.prototype.exec` does not break validation,
+        // and capturing groups in `pattern` do not clobber the page realm's `RegExp.$1`.
+        /(outer)/.exec('outer');
+        const origExec = RegExp.prototype.exec;
+        RegExp.prototype.exec = () => { throw new Error('tampered'); };
+        const isolated = check({ pattern: '(inner)' }, 'inner');
+        RegExp.prototype.exec = origExec;
+        const dollar1 = RegExp.$1;
+
+        // `form.checkValidity()` evaluates patterned controls before firing `invalid`.
+        const form = document.createElement('form');
+        const fi = document.createElement('input');
+        fi.pattern = 'ok';
+        fi.value = 'bad';
+        let fired = 0;
+        fi.addEventListener('invalid', () => { fired += 1; });
+        form.appendChild(fi);
+        const formOk = form.checkValidity();
+
+        JSON.stringify({
+          exact,
+          prefix,
+          suffix,
+          emptyVal,
+          emptyPatNonEmpty,
+          emptyPatEmpty,
+          escape,
+          vUnescapedParen,
+          vDiffMatch,
+          vDiffMismatch,
+          vEmojiMatch,
+          vEmojiMismatch,
+          multiOk,
+          multiTrailingComma,
+          multiBadSecond,
+          disabledState,
+          detachedMismatch,
+          isolated,
+          dollar1,
+          formOk,
+          fired,
+        });
+        "#,
+    );
+    assert_eq!(
+        result,
+        concat!(
+            r#"{"exact":{"mismatch":false,"valid":true,"msg":""},"#,
+            r#""prefix":{"mismatch":true,"valid":false,"msg":"Please match the requested format."},"#,
+            r#""suffix":{"mismatch":true,"valid":false,"msg":"Please match the requested format."},"#,
+            r#""emptyVal":{"mismatch":false,"valid":true,"msg":""},"#,
+            r#""emptyPatNonEmpty":{"mismatch":true,"valid":false,"msg":"Please match the requested format."},"#,
+            r#""emptyPatEmpty":{"mismatch":false,"valid":true,"msg":""},"#,
+            r#""escape":{"mismatch":false,"valid":true,"msg":""},"#,
+            r#""vUnescapedParen":{"mismatch":false,"valid":true,"msg":""},"#,
+            r#""vDiffMatch":{"mismatch":false,"valid":true,"msg":""},"#,
+            r#""vDiffMismatch":{"mismatch":true,"valid":false,"msg":"Please match the requested format."},"#,
+            r#""vEmojiMatch":{"mismatch":false,"valid":true,"msg":""},"#,
+            r#""vEmojiMismatch":{"mismatch":true,"valid":false,"msg":"Please match the requested format."},"#,
+            r#""multiOk":{"mismatch":false,"valid":true,"msg":""},"#,
+            r#""multiTrailingComma":{"mismatch":true,"valid":false,"msg":"Please enter an email address."},"#,
+            r#""multiBadSecond":{"mismatch":true,"valid":false,"msg":"Please match the requested format."},"#,
+            r#""disabledState":{"willValidate":false,"mismatch":true,"valid":false,"msg":"","checked":true},"#,
+            r#""detachedMismatch":true,"#,
+            r#""isolated":{"mismatch":false,"valid":true,"msg":""},"#,
+            r#""dollar1":"outer","formOk":false,"fired":1}"#,
+        )
+    );
+}
+
+#[test]
+fn pattern_compile_cache_survives_gc_and_logs_invalid_once() {
+    let mut env = Env::window("https://example.test/form");
+    let compiles = |env: &mut Env| env.dom().read(|cx| cx.pattern_compiles_for_testing());
+
+    env.eval(
+        r#"
+        globalThis.input = document.createElement('input');
+        input.pattern = '[a-z]{3}';
+        input.validity.patternMismatch;
+        "#,
+    );
+    assert_eq!(compiles(&mut env), cfg!(debug_assertions).then_some(0));
+
+    let first = env.eval(
+        r#"
+        input.value = 'abc';
+        [
+          input.validity.patternMismatch,
+          input.validity.valid,
+          input.validationMessage,
+          input.checkValidity(),
+        ].join(',');
+        "#,
+    );
+    assert_eq!(first, "false,true,,true");
+    assert_eq!(compiles(&mut env), cfg!(debug_assertions).then_some(1));
+
+    env.full_gc();
+    let reused = env.eval(
+        r#"
+        const bad = [];
+        for (let i = 0; i < 10; i++) {
+          input.value = 'ab1';
+          if (!input.validity.patternMismatch) bad.push('expected-mismatch');
+          input.value = 'xyz';
+          if (input.validity.patternMismatch) bad.push('expected-match');
+        }
+        // Re-assigning the identical attribute value keeps the compiled regexp.
+        input.setAttribute('pattern', '[a-z]{3}');
+        if (input.validity.patternMismatch) bad.push('expected-same-pattern-match');
+        bad.length;
+        "#,
+    );
+    assert_eq!(reused, "0");
+    assert_eq!(compiles(&mut env), cfg!(debug_assertions).then_some(1));
+
+    let changed = env.eval(
+        r#"
+        input.pattern = '[0-9]{3}';
+        [input.validity.patternMismatch, (input.value = '987', input.validity.patternMismatch)].join(',');
+        "#,
+    );
+    assert_eq!(changed, "true,false");
+    assert_eq!(compiles(&mut env), cfg!(debug_assertions).then_some(2));
+    assert!(env.dom().take_console_notes().is_empty());
+
+    let invalid = env.eval(
+        r#"
+        input.pattern = '[';
+        const a = input.validity.patternMismatch;
+        input.value = 'other';
+        const b = input.validity.patternMismatch;
+        input.value = 'third';
+        const c = input.validity.valid;
+        [a, b, c].join(',');
+        "#,
+    );
+    assert_eq!(invalid, "false,false,true");
+    assert_eq!(compiles(&mut env), cfg!(debug_assertions).then_some(3));
+    let notes = env.dom().take_console_notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].source, dom::ConsoleSource::JavaScript);
+    assert_eq!(notes[0].level, dom::ConsoleLevel::Error);
+    assert!(
+        notes[0]
+            .text
+            .starts_with("Pattern attribute value [ is not a valid regular expression: "),
+        "unexpected console note: {}",
+        notes[0].text
+    );
+
+    // Changing to another invalid pattern (wrapper escape) compiles and logs once more.
+    assert_eq!(
+        env.eval("input.pattern = 'a)(b'; String(input.validity.patternMismatch);"),
+        "false"
+    );
+    assert_eq!(compiles(&mut env), cfg!(debug_assertions).then_some(4));
+    let notes = env.dom().take_console_notes();
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0]
+            .text
+            .starts_with("Pattern attribute value a)(b is not a valid regular expression: "),
+        "unexpected console note: {}",
+        notes[0].text
+    );
+
+    // Removing `pattern` leaves a previously mismatching control valid.
+    assert_eq!(
+        env.eval(
+            "input.pattern = 'only'; input.value = 'no'; const before = input.validity.patternMismatch; input.removeAttribute('pattern'); `${before},${input.validity.patternMismatch}`;",
+        ),
+        "true,false"
+    );
+}

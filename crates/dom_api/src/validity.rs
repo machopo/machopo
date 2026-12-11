@@ -38,6 +38,39 @@ pub(crate) fn validation_message<'gc>(
     )))
 }
 
+/// `HTMLInputElement.prototype.validationMessage`: evaluates any pending
+/// `pattern` check through the script host when the input is a candidate for
+/// constraint validation.
+pub(crate) fn input_validation_message<H: ScriptHost>(
+    host: &mut H,
+    this: NodeRoot,
+) -> Result<DomStr<'static>, ApiError> {
+    if !host.read(|cx| cx.will_validate(this.get(cx.gc))) {
+        return Ok(DomStr::Owned(dom::DomString::new("")));
+    }
+    ensure_pattern_evaluated(host, &this);
+    let message = host.read(|cx| cx.validation_message(this.get(cx.gc)));
+    Ok(DomStr::Owned(dom::DomString::from(message)))
+}
+
+fn ensure_pattern_evaluated<H: ScriptHost>(host: &mut H, control: &NodeRoot) {
+    let pending = host.read(|cx| cx.pending_pattern_check(control.get(cx.gc)));
+    let Some(pending) = pending else {
+        return;
+    };
+    let outcome = host.match_validity_pattern(control, &pending);
+    host.mutate(|cx| {
+        let node = control.get(cx.gc);
+        match outcome {
+            dom::PatternOutcome::Matched => cx.set_pattern_result(node, false),
+            dom::PatternOutcome::Mismatched => cx.set_pattern_result(node, true),
+            dom::PatternOutcome::InvalidPattern(error) => {
+                cx.store_invalid_pattern(node, &pending.pattern, &error);
+            }
+        }
+    });
+}
+
 /// `element.setCustomValidity(error)`.
 pub(crate) fn set_custom_validity<'gc>(
     cx: &ApiCx<'_, 'gc>,
@@ -55,10 +88,11 @@ pub(crate) fn check_validity<H: ScriptHost>(
     host: &mut H,
     this: NodeRoot,
 ) -> Result<bool, ApiError> {
-    let invalid = host.read(|cx| {
-        let node = this.get(cx.gc);
-        cx.will_validate(node) && !cx.validity_valid(node)
-    });
+    if !host.read(|cx| cx.will_validate(this.get(cx.gc))) {
+        return Ok(true);
+    }
+    ensure_pattern_evaluated(host, &this);
+    let invalid = host.read(|cx| !cx.validity_valid(this.get(cx.gc)));
     if !invalid {
         return Ok(true);
     }
@@ -73,6 +107,15 @@ pub(crate) fn form_check_validity<H: ScriptHost>(
     host: &mut H,
     this: NodeRoot,
 ) -> Result<bool, ApiError> {
+    let pending_controls = host.read(|cx| {
+        cx.form_controls_needing_pattern(this.get(cx.gc))
+            .into_iter()
+            .map(|node| Persistent::new(cx.gc, node))
+            .collect::<Vec<_>>()
+    });
+    for control in &pending_controls {
+        ensure_pattern_evaluated(host, control);
+    }
     let invalid_controls = host.read(|cx| {
         cx.form_invalid_controls(this.get(cx.gc))
             .into_iter()
@@ -126,13 +169,14 @@ pub(crate) fn type_mismatch<'gc>(
         .type_mismatch)
 }
 
-pub(crate) fn pattern_mismatch<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, ValidityState>,
+pub(crate) fn pattern_mismatch<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<ValidityState>,
 ) -> Result<bool, ApiError> {
-    Ok(cx
-        .validity_flags(cx.validity_state_element(this))
-        .pattern_mismatch)
+    let element =
+        host.read(|cx| Persistent::new(cx.gc, cx.validity_state_element(this.get(cx.gc))));
+    ensure_pattern_evaluated(host, &element);
+    Ok(host.read(|cx| cx.validity_flags(element.get(cx.gc)).pattern_mismatch))
 }
 
 pub(crate) fn too_long<'gc>(
@@ -192,9 +236,12 @@ pub(crate) fn custom_error<'gc>(
         .custom_error)
 }
 
-pub(crate) fn valid<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, ValidityState>,
+pub(crate) fn valid<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<ValidityState>,
 ) -> Result<bool, ApiError> {
-    Ok(cx.validity_valid(cx.validity_state_element(this)))
+    let element =
+        host.read(|cx| Persistent::new(cx.gc, cx.validity_state_element(this.get(cx.gc))));
+    ensure_pattern_evaluated(host, &element);
+    Ok(host.read(|cx| cx.validity_valid(element.get(cx.gc))))
 }
