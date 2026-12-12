@@ -654,6 +654,11 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
         .set_websocket_submitter(crate::websocket::WebSocketManager::submitter(
             &thread.websockets,
         ));
+    engine
+        .dom_mut()
+        .set_event_source_submitter(crate::eventsource::EventSourceManager::submitter(
+            &thread.event_sources,
+        ));
     engine.set_cookie_host(Box::new(super::documents::RendererCookieHost {
         to_browser: thread.process_to_browser.clone(),
         scheduler: thread.scheduler.clone(),

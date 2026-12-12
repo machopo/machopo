@@ -161,6 +161,8 @@ pub struct EventTargetImpl {
     pub(crate) font_face_set: Member<crate::FontFaceSetData>,
     /// A `WebSocket`'s payload (`websocket`).
     pub(crate) websocket: Member<crate::WebSocketData>,
+    /// An `EventSource`'s payload (`eventsource`).
+    pub(crate) event_source: Member<crate::EventSourceData>,
     /// `new EventTarget()`'s: the execution context of the realm whose
     /// script made it, its relevant global's.
     context: Member<crate::ExecutionContext>,
@@ -1755,6 +1757,7 @@ impl<'gc> Cx<'_, 'gc> {
                 idb: None,
                 font_face_set: None,
                 websocket: None,
+                event_source: None,
                 context: None,
                 wrapper: (),
             },
@@ -2800,6 +2803,7 @@ impl<'gc> Cx<'_, 'gc> {
                 .or_else(|| self.file_reader_context(target))
                 .or_else(|| self.xhr_context(target))
                 .or_else(|| self.websocket_context(target))
+                .or_else(|| self.event_source_context(target))
                 .or_else(|| self.idb_target_context(target))
                 .or_else(|| {
                     self.wake_lock_sentinel_window(target)

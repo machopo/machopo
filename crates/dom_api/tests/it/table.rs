@@ -334,6 +334,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "FontFaceSetLoadEvent",
             "CloseEvent",
             "WebSocket",
+            "EventSource",
         ]
     );
     for (index, desc) in INTERFACES.iter().enumerate() {
@@ -524,6 +525,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "FontFaceSetLoadEvent"
                 | "CloseEvent"
                 | "WebSocket"
+                | "EventSource"
                 | "ValidityState"
         );
         assert_eq!(desc.node, node, "{}", desc.name);
@@ -562,6 +564,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "DedicatedWorkerGlobalScope",
             "ErrorEvent",
             "Event",
+            "EventSource",
             "EventTarget",
             "File",
             "FileReader",

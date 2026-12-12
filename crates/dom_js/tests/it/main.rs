@@ -31,6 +31,7 @@ mod engine;
 mod env;
 mod event_interfaces;
 mod events;
+mod eventsource;
 mod exceptions;
 mod fetch;
 mod files;

@@ -81,6 +81,7 @@ pub mod origin_agent_cluster;
 pub mod policy_container;
 pub mod referrer;
 mod sec_fetch;
+mod security;
 pub mod test_server;
 mod url_loader;
 mod websocket;

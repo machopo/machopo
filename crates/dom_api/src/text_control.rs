@@ -308,6 +308,11 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                     crate::websocket::run_task(host, ws);
                 }
             }
+            (ElementTaskKind::EventSource, _) => {
+                if let Some(es) = &target {
+                    crate::eventsource::run_task(host, es);
+                }
+            }
             (ElementTaskKind::FileRead(read, step), _) => {
                 if let Some(reader) = &target {
                     crate::file_reader::run_read_task(host, reader, read, step);

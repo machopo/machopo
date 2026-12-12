@@ -3075,6 +3075,17 @@ pub trait ScriptHost {
         None
     }
 
+    /// Materializes an `EventSource` `MessageEvent.data` string in `global`'s
+    /// realm at dispatch time.
+    fn event_source_message_value(
+        &mut self,
+        global: &dom::GlobalRoot,
+        data: String,
+    ) -> Option<Self::Value> {
+        let _ = (global, data);
+        None
+    }
+
     /// HTML's "perform a microtask checkpoint" between the events the user
     /// agent dispatches one after another (its "clean up after running
     /// script", the stack empty after each), which a host that runs none
@@ -6927,6 +6938,29 @@ impl ObjectType for CloseEventObject {
     }
 }
 
+/// `EventSource`'s objects: event targets carrying `EventSourceData`.
+pub struct EventSourceObject;
+
+impl ObjectType for EventSourceObject {
+    type Ref<'gc> = Gc<'gc, dom::EventTargetImpl>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let es = op
+            .this_as::<dom::EventTargetImpl>(cx)
+            .expect("the front end's checks: `this` is an event target");
+        debug_assert!(
+            cx.is_event_source(es),
+            "the front end's checks: `this` is an EventSource"
+        );
+        es
+    }
+
+    fn object<'gc>(es: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::EventTarget(es)
+    }
+}
+
 /// `WebSocket`'s objects: event targets carrying `WebSocketData`.
 pub struct WebSocketObject;
 
@@ -10033,6 +10067,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::EventTarget(target) if cx.is_websocket(target) => {
             const { crate::declare::interface_index("WebSocket") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_event_source(target) => {
+            const { crate::declare::interface_index("EventSource") }
         }
         ObjectRef::EventTarget(target) if cx.is_abort_signal(target) => {
             const { crate::declare::interface_index("AbortSignal") }

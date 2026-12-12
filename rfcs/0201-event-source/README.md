@@ -1,7 +1,7 @@
 # RFC 0201：`EventSource`（Server-Sent Events）
 
 - 開始日期：2026-12-12
-- 狀態：👍 已接受：2026-12-12
+- 狀態：🚧 已排程：2026-12-12
 - 細節：無
 
 ## 摘要
@@ -111,9 +111,9 @@ es.onerror = () => {
 - **WebIDL 介面與 cross-realm 行為（`crates/dom_api/src/interfaces.rs`、`crates/dom_js`）**：
   - 宣告 `interface EventSource : EventTarget`（`[Exposed=(Window, Worker)]`，JS-only），建構子 `constructor(url: USVString, eventSourceInitDict?: EventSourceInit)`；以 `this` 的 relevant settings object 解析相對 URL，並於 `EventSource` 自身 realm 建立事件物件（滿足 `eventsource-constructor-url-multi-window.htm` 與 `eventsource-onmessage-realm.htm`）。
   - `Content-Type` 驗證：以 `parse_mime_type` 解析回應標頭的 `Content-Type`，檢查 essence（`type/subtype`）為 `text/event-stream`（ASCII 不分大小寫）；無 `Content-Type` 或無法解析或非 `text/event-stream` 一律 fail connection。
-  - 錯誤／重連分流：
-    - 尚未開通（`readyState == Connecting`）且遭遇網路錯誤／CORS／非 `200`／錯誤 MIME／不支援 scheme：依 HTML §9.2.2，若為 HTTP 非 `200`、錯誤 MIME、CORS 或無法連線（依規範：僅 HTTP `200` 且 MIME 合法後的中斷、或網路錯誤時是否重連——待第 1 段確認具體細節，詳見「待決定」）。
-    - 開通後收到 EOF 或串流錯誤：若未呼叫 `close()`，轉 `Connecting`、派發 `error` 事件，並在 `reconnection_time_ms` 後啟動下一次連線。
+  - **永久失敗（`CLOSED` + `error`，不重連）**：HTTP 非 `200`（含 `204`/`205`/`4xx`/`5xx`）、無效或非 `text/event-stream` MIME、`window.stop()`／`Aborted`、`NetError.is_cors_error`、`NetErrorCode::BlockedByClient`（Mixed Content／Fetch §2.9 bad port）、`AccessDenied`、`UnknownUrlScheme`、`InvalidUrl`、`UnsafeRedirect`、`InvalidRedirect`、`TooManyRedirects`、`FileNotFound`、`BlockedByResponse`、`BlockedByOrb`，以及未開通階段的 `SslProtocolError`／`Cert*` 與通用 `Failed`（涵蓋 revoked／broken `blob:` URL）。
+  - **自動重連（`CONNECTING` + `error` + `retry` 計時器）**：（1）已開通（`OPEN`）之後的正常 EOF 或任何非 `Aborted` 串流中斷；（2）連線／重連階段遭遇暫時性傳輸錯誤（`NameNotResolved`、`ConnectionRefused`、`ConnectionReset`、`ConnectionFailed`、`TimedOut`）。
+  - **安全與記憶體上限**：`Last-Event-ID` 上限 `64 KiB`（`65,536` bytes），Browser `check_request` 驗證超限或含 `\r`/`\n`/`\0` 一律判 `BadMessage`，合法 renderer 亦於收到超過 `64 KiB` 的 `id:` 時立即本地失敗關閉（`CLOSED` + `error`）而不送超限請求；`EventSourceParser` 單行與單事件累加緩衝上限 `64 MiB`，超限即中止串流並轉 `CLOSED` + `error`。
 - **Renderer 串流整合（`crates/renderer`）**：
   - 主執行緒（[crates/renderer/src/render_thread/documents.rs](../../crates/renderer/src/render_thread/documents.rs)）與 worker（[crates/renderer/src/worker_thread.rs](../../crates/renderer/src/worker_thread.rs)）透過即時推入 callback（比照 `WebSocketSubmitter`）發送 `RendererHostMsg::FetchResource { stream_response: true, event_source: Some(...) }` 與 `CancelResource`，收到 `ResourceResponseHead` 後以 `ipc::data_pipe::Consumer` 依 `BYTES_PER_TASK` 分批讀取並送入 `EventSource` 串流處理（`Consumer::watch` 非同步喚醒），`ResourceComplete` 與 `Read::Done` 會合後觸發 EOF／錯誤處理。
   - `window.stop()`：於 [crates/dom_api/src/frame_ops.rs](../../crates/dom_api/src/frame_ops.rs) 的 `stop_local_subtree` 中止該文件所有活躍 `EventSource`（取消請求與重連計時器、設為 `CLOSED`、派發 `error`）；換頁／`discard_one_document`／top-level `set_frame_document` 與 worker 銷毀則靜默取消並清理。
@@ -166,13 +166,13 @@ es.onerror = () => {
 4. **4A（功能範圍與暴露邊界）**：完整經典 WHATWG HTML §9.2 `EventSource`（僅對 JS 暴露於 `Window`、`DedicatedWorker`、`SharedWorker`，不擴充 `dom_wasm` WIT，不限 `[SecureContext]`），共用 Mixed Content Level 2 與 Fetch §2.9 bad-port 檢查，接通 `window.stop()` 與換頁／worker 中止，採 `ExecutionContext` 強參考保活至 `CLOSED` 或環境銷毀。不選 4B（同步實作 `Network.eventSourceMessageReceived` CDP／條件式 GC／WIT 匯出）。
 5. **5A（分階段規劃）**：分 2 段完成（第 1 段：網路微調與 `dom`／`dom_api`／`dom_js`／`renderer` 端到端實作及測試；第 2 段：WPT 納管、示範／情境與文件收尾）。不選 5B（拆成 3 段）。
 
+6. **1-1A（網路錯誤重連 vs 永久失敗）**：於 `NetError` 保留 `NetErrorCode::Failed` 並新增 `pub is_cors_error: bool`，另增 `NetErrorCode::BlockedByClient` 供 Mixed Content 與 bad port 使用；非 `200`／錯 MIME／`Aborted`（`window.stop()`）／CORS／policy block／不支援 scheme／redirect 結構錯誤與未開通階段的憑證或通用錯誤一律永久 `CLOSED` 不重連；已開通後的 EOF／非 `Aborted` 中斷，以及未開通階段的暫時性傳輸錯誤（`NameNotResolved`、`ConnectionRefused`、`ConnectionReset`、`ConnectionFailed`、`TimedOut`）排程自動重連。不選 1-1B（未開通前一切網路錯誤永久關閉），避免伺服器重啟時重連首跳即永久死亡。
+7. **1-2A（`dom` ↔ `renderer` 交握方式）**：於 `dom` 新增即時推入 `EventSourceSubmitter`（未安裝時回退至內部佇列供 `dom_js` 測試），並於 `renderer` 新增主執行緒與 worker 共用的 `EventSourceManager`（底層直發既有 `FetchResource { stream_response: true }`／`CancelResource`、共用 `ipc::data_pipe::Consumer` 與 `NetworkAgent`）。不選 1-2B（擴充 `FetchHostRequest`／`LoadSink` 與 `xhr_streams` 為三向分支），避免重連計時器／`window.stop()`／換頁漏排空及狀態糾纏。
+8. **1-3A（`Last-Event-ID` 與解析緩衝上限）**：`Last-Event-ID` 上限 `64 KiB`（Browser `check_request` 違規判 `BadMessage`，合法 renderer 端同步拒收超限 `id:` 並本地關閉以免觸發 `BadMessage`）；`EventSourceParser` 單行／單事件累加緩衝上限 `64 MiB`（超限中止並轉 `CLOSED` + `error`，對齊 `WebSocket` 防護無 commit limit 平台的 OOM）。不選 1-3B（解析器不設上限）。
+
 ## 待決定
 
-第 1 段開始前須確認的實作細節（每段開始前逐項討論）：
-
-1. **第 1 段網路錯誤重連 vs 永久失敗的判定細節**：對照 HTML §9.2.2 與 Chromium，區分「非 `200`／錯 MIME／CORS／Mixed Content／bad port／不支援 scheme／`window.stop()` → 立即 `CLOSED` 不重連」與「已開通後 EOF／連線中斷、以及初始連線遭瞬斷／逾時（非 CORS／非禁止 scheme）」的重連策略。
-2. **第 1 段 `dom` ↔ `renderer` 交握方式**：採用獨立即時推入 `EventSourceSubmitter` + per-thread `EventSourceManager`（比照 `WebSocketSubmitter`），或擴充既有 `FetchHostRequest`／`LoadSink` 管線。
-3. **第 1 段 `Last-Event-ID` 長度上限與事件／行緩衝上限**：決定 Browser `check_request` 對 `last_event_id` 的安全上限，以及 `EventSourceParser` 在異常無換行巨量輸入時的記憶體防護策略。
+第 2 段開始前須確認的 WPT 納管與示範頁範圍，將於第 1 段完成後列出。
 
 ## 之後的可能
 

@@ -1062,6 +1062,9 @@ fn check_request(
     {
         return Err(BadMessageReason::DocumentRequest);
     }
+    if !request.is_valid_event_source_request() {
+        return Err(BadMessageReason::InvalidEventSourceRequest);
+    }
     if let Some(worker) = worker {
         let Some(known) = lookup_worker(loaders, workers, worker) else {
             return if loader != 0 && !loaders.params.contains_key(&loader) {
@@ -3973,10 +3976,15 @@ fn fetch_for_renderer(
     let over = loads.clone();
     let answered = to_renderer.clone();
     let handle = if let Some((worker, request_id)) = streaming {
+        let redirects = if request.event_source.is_some() {
+            AtRedirects::Follow
+        } else {
+            AtRedirects::Wait
+        };
         network.load_with_body(
             request,
             upload_body,
-            AtRedirects::Wait,
+            redirects,
             StreamingResourceClient {
                 request_id,
                 worker,
@@ -4341,6 +4349,7 @@ pub(crate) mod tests {
                     encoded_headers_length: 0,
                     was_fetched_via_cache: false,
                     effective_referrer: None,
+                    permanent_redirect_url: None,
                 },
                 encoded_body_length: 0,
                 body: Vec::new().into(),
@@ -4424,6 +4433,61 @@ pub(crate) mod tests {
                 protocol::network::BlockedByResponseReason::CoepFrameResourceNeedsCoepHeader
             )),
             "blob: a maker's of none, which its owner refuses"
+        );
+    }
+
+    #[test]
+    fn check_request_enforces_event_source_invariants() {
+        use protocol::network::{EventSourceRequest, MAX_LAST_EVENT_ID_BYTES, RequestMode};
+        let loaders = loaders();
+        let workers = HashMap::new();
+
+        let valid = || {
+            let mut req =
+                ResourceRequest::new("https://b.example/events", RequestDestination::Empty);
+            req.initiator = Some("https://a.example".to_owned());
+            req.mode = RequestMode::Cors;
+            req.stream_response = true;
+            req.headers = vec![("Accept".to_owned(), "text/event-stream".to_owned())];
+            req.event_source = Some(EventSourceRequest {
+                last_event_id: Some("id-1-…".to_owned()),
+            });
+            req
+        };
+        assert!(check_request(7, &loaders, &workers, None, 1, &valid()).is_ok());
+
+        let mut extra_header = valid();
+        extra_header
+            .headers
+            .push(("X-Smuggled".to_owned(), "1".to_owned()));
+        assert_eq!(
+            check_request(7, &loaders, &workers, None, 1, &extra_header),
+            Err(BadMessageReason::InvalidEventSourceRequest)
+        );
+
+        let mut bad_method = valid();
+        bad_method.method = "POST".to_owned();
+        assert_eq!(
+            check_request(7, &loaders, &workers, None, 1, &bad_method),
+            Err(BadMessageReason::InvalidEventSourceRequest)
+        );
+
+        let mut bad_id = valid();
+        bad_id.event_source = Some(EventSourceRequest {
+            last_event_id: Some("bad\r\nheader".to_owned()),
+        });
+        assert_eq!(
+            check_request(7, &loaders, &workers, None, 1, &bad_id),
+            Err(BadMessageReason::InvalidEventSourceRequest)
+        );
+
+        let mut oversized_id = valid();
+        oversized_id.event_source = Some(EventSourceRequest {
+            last_event_id: Some("x".repeat(MAX_LAST_EVENT_ID_BYTES + 1)),
+        });
+        assert_eq!(
+            check_request(7, &loaders, &workers, None, 1, &oversized_id),
+            Err(BadMessageReason::InvalidEventSourceRequest)
         );
     }
 

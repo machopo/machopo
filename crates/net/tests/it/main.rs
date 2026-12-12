@@ -15,6 +15,7 @@ mod cookie_loads;
 mod cookie_monster;
 mod cookies;
 mod embedder_policy;
+mod event_source;
 mod http_cache;
 mod load;
 mod redirects;

@@ -687,6 +687,46 @@ impl WorkerEngine for V8WorkerEngine {
         });
     }
 
+    fn set_event_source_submitter(&mut self, submitter: dom::EventSourceSubmitter) {
+        self.state().dom.set_event_source_submitter(submitter);
+    }
+
+    fn event_source_response_head(
+        &mut self,
+        connection_id: u64,
+        head: protocol::network::ResponseHead,
+    ) -> bool {
+        self.state()
+            .dom
+            .mutate(|cx| dom_api::event_source_response_head(cx, connection_id, head))
+    }
+
+    fn event_source_chunk(&mut self, connection_id: u64, bytes: &[u8]) -> bool {
+        self.state()
+            .dom
+            .mutate(|cx| dom_api::event_source_chunk(cx, connection_id, bytes))
+    }
+
+    fn event_source_complete(
+        &mut self,
+        connection_id: u64,
+        error: Option<protocol::network::NetError>,
+    ) {
+        self.state()
+            .dom
+            .mutate(|cx| dom_api::event_source_complete(cx, connection_id, error));
+    }
+
+    fn abort_all_event_sources(&mut self) {
+        let Some(global) = self.global.clone() else {
+            return;
+        };
+        self.state().dom.mutate(|cx| {
+            let context = cx.worker_global_context(global.get(cx.gc));
+            cx.abort_context_event_sources(context);
+        });
+    }
+
     fn run_dom_task(&mut self, number: u64) -> bool {
         let Some(global) = self.global.clone() else {
             return false;

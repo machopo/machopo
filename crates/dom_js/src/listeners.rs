@@ -493,6 +493,14 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         }
     }
 
+    fn event_source_message_value(
+        &mut self,
+        global: &dom::GlobalRoot,
+        data: String,
+    ) -> Option<Self::Value> {
+        self.websocket_message_value(global, dom_api::typed::WebSocketMessageData::Text(data))
+    }
+
     fn call_animation_frame(
         &mut self,
         _: &dom::GlobalRoot,

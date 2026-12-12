@@ -325,8 +325,11 @@ pub fn run_native_timer<H: ScriptHost>(
     match action {
         NativeAction::SpinRepeat => repeat(host, element, data, now),
         NativeAction::OwnerLoad => crate::frame::owner_load_due(host, element, data),
-        // Target-scoped native timers (`AbortSignal` / `XMLHttpRequest`), handled in `timer::run_task`.
-        NativeAction::AbortTimeout | NativeAction::XhrTimeout => {}
+        // Target-scoped native timers (`AbortSignal` / `XMLHttpRequest` / `EventSource`),
+        // handled in `timer::run_task`.
+        NativeAction::AbortTimeout
+        | NativeAction::XhrTimeout
+        | NativeAction::EventSourceReconnect => {}
     }
 }
 

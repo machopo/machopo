@@ -83,6 +83,9 @@ pub enum BadMessageReason {
     /// or duplicate socket ID, invalid close parameters, mid-message opcode
     /// switch, invalid UTF-8 text bytes, or flow-control window violation.
     InvalidWebSocketRequest,
+    /// An `EventSource` request violating the strict `GET` CORS stream
+    /// invariants or carrying an invalid/oversized `Last-Event-ID`.
+    InvalidEventSourceRequest,
     /// A dedicated worker created with a token already live in the renderer.
     WorkerTokenInUse,
     /// A request with no initiator (Chromium's `kNoInitiator`, which its

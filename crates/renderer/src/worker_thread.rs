@@ -269,6 +269,10 @@ pub(crate) enum WorkerTask {
     FetchStreamReadable { stream_id: u64 },
     /// Synthetic local `WebSocket` failure events buffered during a DOM call.
     WebSocketLocalEvents,
+    /// A streaming `EventSource` `ipc::data_pipe` became readable or closed.
+    EventSourceReadable { connection_id: u64 },
+    /// Synthetic local `EventSource` completion events buffered during a DOM call.
+    EventSourceLocalEvents,
 }
 
 impl WorkerTask {
@@ -281,7 +285,9 @@ impl WorkerTask {
             | Self::XhrBody { .. }
             | Self::BlobPipeReadable { .. }
             | Self::FetchStreamReadable { .. }
-            | Self::WebSocketLocalEvents => WorkerQueue::Browser,
+            | Self::WebSocketLocalEvents
+            | Self::EventSourceReadable { .. }
+            | Self::EventSourceLocalEvents => WorkerQueue::Browser,
             Self::DomTask { .. } => WorkerQueue::Dom,
             Self::PortMessages
             | Self::CanvasEncoded { .. }
@@ -1012,8 +1018,8 @@ struct GlobalHost {
     /// (`outside == true`).
     owner_referrer_policy: protocol::network::ReferrerPolicy,
     /// The last of its loads' request ids, from 1 (the browser knows them
-    /// as the worker's).
-    last_request: Cell<u64>,
+    /// as the worker's). Shared with the worker's `EventSourceManager`.
+    last_request: Rc<Cell<u64>>,
     /// Its `fetch()`es on their way: each one's number by its request id.
     /// Shared with its loop, which hands their answers to its engine.
     fetches: Rc<RefCell<HashMap<u64, WorkerFetch>>>,
@@ -1120,13 +1126,7 @@ impl GlobalHost {
     }
 
     fn next_request_id(&self) -> u64 {
-        let request_id = self
-            .last_request
-            .get()
-            .checked_add(1)
-            .expect("fewer than 2^64 loads");
-        self.last_request.set(request_id);
-        request_id
+        allocate_worker_request_id(&self.last_request)
     }
 }
 
@@ -1447,6 +1447,7 @@ fn run(thread: WorkerThread) {
         start.owner_origin.clone().unwrap_or_else(|| url.origin())
     };
     let closing = Rc::new(Cell::new(false));
+    let last_request = Rc::new(Cell::new(0));
     let fetches = Rc::new(RefCell::new(HashMap::new()));
     let module_fetches = Rc::new(RefCell::new(HashSet::new()));
     let xhr_streams = Rc::new(RefCell::new(HashMap::new()));
@@ -1478,7 +1479,7 @@ fn run(thread: WorkerThread) {
             .map_or_else(|| "null".to_owned(), url::Origin::ascii_serialization),
         script_url,
         owner_referrer_policy: start.owner_referrer_policy,
-        last_request: Cell::new(0),
+        last_request: Rc::clone(&last_request),
         fetches: fetches.clone(),
         xhr_streams: xhr_streams.clone(),
         module_fetches: module_fetches.clone(),
@@ -1510,6 +1511,27 @@ fn run(thread: WorkerThread) {
     );
     engine.set_websocket_id_counter(blob_transport.websocket_ids());
     engine.set_websocket_submitter(crate::websocket::WebSocketManager::submitter(&websockets));
+    let es_readable_tasks = Arc::downgrade(&tasks);
+    let es_local_tasks = Arc::downgrade(&tasks);
+    let es_req_ids = Rc::clone(&last_request);
+    let event_sources = crate::eventsource::EventSourceManager::new(
+        to_browser.clone(),
+        Some((WorkerToken::Dedicated(token), loader)),
+        Box::new(move || allocate_worker_request_id(&es_req_ids)),
+        Arc::new(move |connection_id| {
+            if let Some(tasks) = es_readable_tasks.upgrade() {
+                post_task(&tasks, WorkerTask::EventSourceReadable { connection_id });
+            }
+        }),
+        Box::new(move || {
+            if let Some(tasks) = es_local_tasks.upgrade() {
+                post_task(&tasks, WorkerTask::EventSourceLocalEvents);
+            }
+        }),
+    );
+    engine.set_event_source_submitter(crate::eventsource::EventSourceManager::submitter(
+        &event_sources,
+    ));
     let fetch_streams =
         new_worker_fetch_streams(&tasks, to_browser.clone(), WorkerToken::Dedicated(token));
     engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
@@ -1598,6 +1620,7 @@ fn run(thread: WorkerThread) {
         &canvas_encoder,
         &blob_readers,
         &websockets,
+        &event_sources,
         &fetch_streams,
         &fetches,
         &xhr_streams,
@@ -1609,6 +1632,8 @@ fn run(thread: WorkerThread) {
     );
     engine.abort_all_websockets();
     websockets.borrow_mut().abort_all();
+    engine.abort_all_event_sources();
+    event_sources.borrow_mut().abort_all();
     // Drop the `BeginFrame` subscription immediately so the compositor stops
     // asking Viz for frames without waiting for child worker joins.
     drop(begin_frame_sub);
@@ -1689,6 +1714,7 @@ fn run_shared(thread: SharedWorkerThread) {
         origin.ascii_serialization()
     };
     let closing = Rc::new(Cell::new(false));
+    let last_request = Rc::new(Cell::new(0));
     let fetches = Rc::new(RefCell::new(HashMap::new()));
     let xhr_streams = Rc::new(RefCell::new(HashMap::new()));
     let module_fetches = Rc::new(RefCell::new(HashSet::new()));
@@ -1706,7 +1732,7 @@ fn run_shared(thread: SharedWorkerThread) {
         owner_origin: init.owner_origin,
         script_url,
         owner_referrer_policy: init.owner_referrer_policy,
-        last_request: Cell::new(0),
+        last_request: Rc::clone(&last_request),
         fetches: fetches.clone(),
         xhr_streams: xhr_streams.clone(),
         module_fetches: module_fetches.clone(),
@@ -1738,6 +1764,27 @@ fn run_shared(thread: SharedWorkerThread) {
     );
     engine.set_websocket_id_counter(blob_transport.websocket_ids());
     engine.set_websocket_submitter(crate::websocket::WebSocketManager::submitter(&websockets));
+    let es_readable_tasks = Arc::downgrade(&tasks);
+    let es_local_tasks = Arc::downgrade(&tasks);
+    let es_req_ids = Rc::clone(&last_request);
+    let event_sources = crate::eventsource::EventSourceManager::new(
+        to_browser.clone(),
+        Some((WorkerToken::Shared(token), 0)),
+        Box::new(move || allocate_worker_request_id(&es_req_ids)),
+        Arc::new(move |connection_id| {
+            if let Some(tasks) = es_readable_tasks.upgrade() {
+                post_task(&tasks, WorkerTask::EventSourceReadable { connection_id });
+            }
+        }),
+        Box::new(move || {
+            if let Some(tasks) = es_local_tasks.upgrade() {
+                post_task(&tasks, WorkerTask::EventSourceLocalEvents);
+            }
+        }),
+    );
+    engine.set_event_source_submitter(crate::eventsource::EventSourceManager::submitter(
+        &event_sources,
+    ));
     let fetch_streams =
         new_worker_fetch_streams(&tasks, to_browser.clone(), WorkerToken::Shared(token));
     engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
@@ -1831,6 +1878,7 @@ fn run_shared(thread: SharedWorkerThread) {
         &canvas_encoder,
         &blob_readers,
         &websockets,
+        &event_sources,
         &fetch_streams,
         &fetches,
         &xhr_streams,
@@ -1842,6 +1890,8 @@ fn run_shared(thread: SharedWorkerThread) {
     );
     engine.abort_all_websockets();
     websockets.borrow_mut().abort_all();
+    engine.abort_all_event_sources();
+    event_sources.borrow_mut().abort_all();
     workers.terminate_all();
     if failed && !shared.stopping() {
         scheduler.remove_worker_route(worker_token);
@@ -2026,6 +2076,15 @@ fn maybe_finish_worker_xhr_stream(
     engine.xhr_response_complete(stream.fetch_id, ok);
 }
 
+fn allocate_worker_request_id(last_request: &Cell<u64>) -> u64 {
+    let request_id = last_request
+        .get()
+        .checked_add(1)
+        .expect("fewer than 2^64 loads");
+    last_request.set(request_id);
+    request_id
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "shared worker event loop takes the thread-owned engine, queues, fetch tables, and child worker registry"
@@ -2040,6 +2099,7 @@ fn run_worker_loop(
     canvas_encoder: &CanvasEncoder,
     blob_readers: &Rc<RefCell<crate::blob::BlobReaderManager>>,
     websockets: &Rc<RefCell<crate::websocket::WebSocketManager>>,
+    event_sources: &Rc<RefCell<crate::eventsource::EventSourceManager>>,
     fetch_streams: &Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
     fetches: &RefCell<HashMap<u64, WorkerFetch>>,
     xhr_streams: &RefCell<HashMap<u64, WorkerXhrStream>>,
@@ -2163,6 +2223,30 @@ fn run_worker_loop(
                     engine.queue_websocket_event(socket_id, ev);
                 }
             }
+            WorkerTask::EventSourceReadable { connection_id } => {
+                let drained = event_sources.borrow_mut().drain_step(connection_id);
+                match drained {
+                    crate::eventsource::EventSourceDrainEvent::Chunk {
+                        connection_id,
+                        bytes,
+                    } => {
+                        let _ = engine.event_source_chunk(connection_id, &bytes);
+                    }
+                    crate::eventsource::EventSourceDrainEvent::Complete {
+                        connection_id,
+                        status,
+                    } => {
+                        engine.event_source_complete(connection_id, status.error);
+                    }
+                    crate::eventsource::EventSourceDrainEvent::Pending => {}
+                }
+            }
+            WorkerTask::EventSourceLocalEvents => {
+                let completions = event_sources.borrow_mut().take_local_completions();
+                for (connection_id, status) in completions {
+                    engine.event_source_complete(connection_id, status.error);
+                }
+            }
             WorkerTask::FetchStreamReadable { stream_id } => {
                 if let Some(event) =
                     crate::fetch_stream::FetchStreamManager::drain(fetch_streams, stream_id)
@@ -2178,6 +2262,20 @@ fn run_worker_loop(
                     body_pipe,
                     ..
                 } => {
+                    let es_conn = event_sources.borrow().connection_for_request(request_id);
+                    if let Some(connection_id) = es_conn {
+                        let accepted = engine.event_source_response_head(connection_id, *head)
+                            && (body.is_empty() || engine.event_source_chunk(connection_id, &body));
+                        if accepted {
+                            let completed = event_sources
+                                .borrow_mut()
+                                .attach_pipe(connection_id, body_pipe);
+                            if let Some(status) = completed {
+                                engine.event_source_complete(connection_id, status.error);
+                            }
+                        }
+                        continue;
+                    }
                     let entry = fetches.borrow().get(&request_id).copied();
                     let Some(entry) = entry else {
                         continue;
@@ -2232,6 +2330,13 @@ fn run_worker_loop(
                 RendererMsg::ResourceComplete {
                     request_id, status, ..
                 } => {
+                    if event_sources.borrow().owns_request(request_id) {
+                        let completed = event_sources.borrow_mut().on_complete(request_id, status);
+                        if let Some((connection_id, status)) = completed {
+                            engine.event_source_complete(connection_id, status.error);
+                        }
+                        continue;
+                    }
                     let unmatched = {
                         let mut streams = xhr_streams.borrow_mut();
                         if let Some(stream) = streams.get_mut(&request_id) {
@@ -2503,6 +2608,24 @@ mod tests {
         }
 
         fn abort_all_websockets(&mut self) {}
+
+        fn set_event_source_submitter(&mut self, _: dom::EventSourceSubmitter) {}
+
+        fn event_source_response_head(
+            &mut self,
+            _: u64,
+            _: protocol::network::ResponseHead,
+        ) -> bool {
+            false
+        }
+
+        fn event_source_chunk(&mut self, _: u64, _: &[u8]) -> bool {
+            false
+        }
+
+        fn event_source_complete(&mut self, _: u64, _: Option<protocol::network::NetError>) {}
+
+        fn abort_all_event_sources(&mut self) {}
 
         fn run_dom_task(&mut self, _: u64) -> bool {
             false

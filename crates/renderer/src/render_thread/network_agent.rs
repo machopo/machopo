@@ -807,6 +807,7 @@ mod tests {
                 encoded_headers_length: 10,
                 was_fetched_via_cache: false,
                 effective_referrer: None,
+                permanent_redirect_url: None,
             },
             encoded_body_length: 3,
             body: protocol::BigBuffer::copy_from_slice(body),

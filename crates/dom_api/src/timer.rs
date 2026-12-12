@@ -177,6 +177,9 @@ fn run_native_timer<H: ScriptHost>(
             (dom::NativeAction::XhrTimeout, Some(xhr), _) => {
                 crate::xhr::timeout_fired(host, &xhr, data);
             }
+            (dom::NativeAction::EventSourceReconnect, Some(es), _) => {
+                crate::eventsource::reconnect_fired(host, &es, data);
+            }
             (_, _, Some(element)) => {
                 crate::controls::run_native_timer(host, &element, action, data, now);
             }

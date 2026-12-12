@@ -459,6 +459,7 @@ impl BlobUrlRegistry {
                 encoded_headers_length: 0,
                 was_fetched_via_cache: false,
                 effective_referrer,
+                permanent_redirect_url: None,
             },
             expected_len: slice_len,
             body,

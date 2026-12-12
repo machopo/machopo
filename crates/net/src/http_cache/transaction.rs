@@ -29,6 +29,8 @@
 //!   key waits until it is over, then looks again: what it stored, if it
 //!   could store it.
 
+use std::time::Duration;
+
 use protocol::network::{LoadFlags, NetError, NetErrorCode, ResourceRequest};
 use url::Url;
 
@@ -39,7 +41,9 @@ use super::request_headers::{ExternalValidation, HeaderFlag, header_flag};
 use super::vary::VaryData;
 use super::{HttpCache, Recorder, Slot};
 use crate::cookies::Time;
-use crate::http::{HttpBody, HttpTransport, OutgoingBody, RawResponse, headers_value};
+use crate::http::{
+    DEFAULT_READ_TIMEOUT, HttpBody, HttpTransport, OutgoingBody, RawResponse, headers_value,
+};
 use crate::url_loader::local_timing;
 
 /// What a hop sends: its request's method, URL, `Accept` (unless the
@@ -63,6 +67,10 @@ pub(crate) async fn send(
     request: &ResourceRequest,
     hop: Hop<'_>,
 ) -> Result<RawResponse, NetError> {
+    let body_read_timeout = request
+        .event_source
+        .is_none()
+        .then_some(DEFAULT_READ_TIMEOUT);
     let asked = request.load_flags;
     let mut flags = asked;
     match header_flag(hop.headers) {
@@ -89,7 +97,7 @@ pub(crate) async fn send(
         return if flags.only_from_cache {
             miss()
         } else {
-            network(transport, &hop, hop.headers, asked).await
+            network(transport, &hop, hop.headers, asked, body_read_timeout).await
         };
     };
     // Until the disk's index is in, nothing is known of what it has.
@@ -101,13 +109,13 @@ pub(crate) async fn send(
         // A change to the resource: what was kept of it is gone, if it
         // worked (`NonErrorResponse`).
         "POST" | "PUT" | "DELETE" | "PATCH" => {
-            let response = network(transport, &hop, hop.headers, asked).await?;
+            let response = network(transport, &hop, hop.headers, asked, body_read_timeout).await?;
             if (200..400).contains(&response.status) {
                 cache.remove(&key);
             }
             return Ok(response);
         }
-        _ => return network(transport, &hop, hop.headers, asked).await,
+        _ => return network(transport, &hop, hop.headers, asked, body_read_timeout).await,
     };
     // The caller's own validation is never answered from the cache.
     if external.is_some() && flags.only_from_cache {
@@ -137,10 +145,10 @@ pub(crate) async fn send(
             .as_ref()
             .is_some_and(|stored| stored.status == 200 && external.matches(&stored.headers));
         if !validating {
-            return network(transport, &hop, hop.headers, asked).await;
+            return network(transport, &hop, hop.headers, asked, body_read_timeout).await;
         }
         let request_time = Time::now();
-        let response = network(transport, &hop, hop.headers, asked).await?;
+        let response = network(transport, &hop, hop.headers, asked, body_read_timeout).await?;
         let response_time = Time::now();
         if response.status == 304 {
             if let Some(stored) = stored {
@@ -171,10 +179,10 @@ pub(crate) async fn send(
         // Chromium's words): a miss either way.
         _ if flags.only_from_cache => return miss(),
         // Nothing to use: a `HEAD` makes no entry.
-        _ if head => return network(transport, &hop, hop.headers, asked).await,
+        _ if head => return network(transport, &hop, hop.headers, asked, body_read_timeout).await,
         _ => {
             let request_time = Time::now();
-            let response = network(transport, &hop, hop.headers, asked).await?;
+            let response = network(transport, &hop, hop.headers, asked, body_read_timeout).await?;
             let response_time = Time::now();
             return Ok(keep(
                 slot,
@@ -223,7 +231,7 @@ pub(crate) async fn send(
         sent.extend(validators.iter().cloned());
     }
     let request_time = Time::now();
-    let response = network(transport, &hop, &sent, asked).await?;
+    let response = network(transport, &hop, &sent, asked, body_read_timeout).await?;
     let response_time = Time::now();
     if validators.is_some() && response.status == 304 {
         let updated = update(
@@ -258,6 +266,7 @@ async fn network(
     hop: &Hop<'_>,
     headers: &[(String, String)],
     flags: LoadFlags,
+    body_read_timeout: Option<Duration>,
 ) -> Result<RawResponse, NetError> {
     let added: &[(&str, &str)] = if flags.bypass_cache {
         &[("pragma", "no-cache"), ("cache-control", "no-cache")]
@@ -268,7 +277,14 @@ async fn network(
     };
     if added.is_empty() {
         return transport
-            .send(hop.method, hop.url, hop.accept, headers, hop.body)
+            .send(
+                hop.method,
+                hop.url,
+                hop.accept,
+                headers,
+                hop.body,
+                body_read_timeout,
+            )
             .await;
     }
     let mut sent = headers.to_vec();
@@ -283,7 +299,14 @@ async fn network(
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
     );
     transport
-        .send(hop.method, hop.url, hop.accept, &sent, hop.body)
+        .send(
+            hop.method,
+            hop.url,
+            hop.accept,
+            &sent,
+            hop.body,
+            body_read_timeout,
+        )
         .await
 }
 

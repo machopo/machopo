@@ -21,6 +21,11 @@ use crate::content_encoding;
 use crate::host_mapping::{HostMapping, HostMappingRules};
 use crate::http_cache;
 
+/// Default idle read timeout applied to response headers and non-EventSource
+/// response body chunks (long-lived `EventSource` streams waive body idle
+/// timeouts while still enforcing connect and header timeouts).
+pub(crate) const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Request body passed into [`HttpTransport::send`].
 #[derive(Clone, Copy)]
 pub(crate) enum OutgoingBody<'a> {
@@ -79,8 +84,7 @@ impl HttpTransport {
             // takes it, as its `HttpResponseHeaders` are lenient, and its
             // users (cookies) refuse what they can't use.
             .http1_ignore_invalid_headers_in_responses(true)
-            .connect_timeout(Duration::from_secs(30))
-            .read_timeout(Duration::from_secs(60));
+            .connect_timeout(Duration::from_secs(30));
         if !params.user_agent.is_empty() {
             builder = builder.user_agent(params.user_agent.as_str());
         }
@@ -185,6 +189,7 @@ impl HttpTransport {
         accept: &str,
         headers: &[(String, String)],
         body: Option<OutgoingBody<'_>>,
+        body_read_timeout: Option<Duration>,
     ) -> Result<RawResponse, NetError> {
         let client = self
             .client
@@ -210,7 +215,16 @@ impl HttpTransport {
                 loop {
                     let request =
                         Self::build_request(client, method.clone(), url, accept, headers, body);
-                    let response = request.send().await;
+                    let response =
+                        match tokio::time::timeout(DEFAULT_READ_TIMEOUT, request.send()).await {
+                            Ok(response) => response,
+                            Err(_) => {
+                                return Err(NetError::new(
+                                    NetErrorCode::TimedOut,
+                                    format!("{url}: timed out waiting for response headers"),
+                                ));
+                            }
+                        };
                     let connecting = CONNECTING.with(|connecting| *connecting.borrow());
                     // A connection kept alive that the server closed as the
                     // request went out on it: sent again, on another from
@@ -229,11 +243,11 @@ impl HttpTransport {
                         {
                             tracing::debug!(%url, error = %error_chain(&err), "sent again");
                         }
-                        response => break (response, connecting),
+                        response => break Ok((response, connecting)),
                     }
                 }
             })
-            .await;
+            .await?;
         let response = response.map_err(|e| net_error(url, &e))?;
         let receive_headers_end = TimeTicks::now();
         let remote_address = response.remote_addr();
@@ -283,6 +297,7 @@ impl HttpTransport {
             decoder,
             encoded_length: 0,
             recorder: None,
+            read_timeout: body_read_timeout,
         };
         let encoded_headers_length = head_length(&status_text, &headers);
         let (dns, connect) = connection_timing(connecting);
@@ -325,6 +340,8 @@ pub(crate) struct HttpBody {
     encoded_length: u64,
     /// What keeps the pieces as they come, for the HTTP cache.
     recorder: Option<http_cache::Recorder>,
+    /// Per-chunk idle read timeout (`None` for long-lived `EventSource` streams).
+    read_timeout: Option<Duration>,
 }
 
 enum Source {
@@ -343,6 +360,7 @@ impl HttpBody {
             decoder: content_encoding::Decoder::new(content_encoding),
             encoded_length: 0,
             recorder: None,
+            read_timeout: None,
         }
     }
 
@@ -365,20 +383,35 @@ impl HttpBody {
         while let Some(source) = &mut self.source {
             let wire = matches!(source, Source::Wire(_));
             let chunk = match source {
-                Source::Wire(response) => match response.chunk().await {
-                    Ok(chunk) => chunk,
-                    // Servers that end such a body by closing the connection
-                    // without TLS's close_notify (Python's `ssl`, so wptserve)
-                    // are common; Chromium takes the body as complete, and so
-                    // do we. A body with a length still has to have all of it.
-                    Err(e) if self.close_delimited && is_unexpected_eof(&e) => None,
-                    // Not all of it: the recorder never finishes, and stores
-                    // nothing.
-                    Err(e) => {
-                        self.source = None;
-                        return Err(net_error(&self.url, &e));
+                Source::Wire(response) => {
+                    let next = match self.read_timeout {
+                        Some(limit) => match tokio::time::timeout(limit, response.chunk()).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                self.source = None;
+                                return Err(NetError::new(
+                                    NetErrorCode::TimedOut,
+                                    format!("{}: timed out reading response body", self.url),
+                                ));
+                            }
+                        },
+                        None => response.chunk().await,
+                    };
+                    match next {
+                        Ok(chunk) => chunk,
+                        // Servers that end such a body by closing the connection
+                        // without TLS's close_notify (Python's `ssl`, so wptserve)
+                        // are common; Chromium takes the body as complete, and so
+                        // do we. A body with a length still has to have all of it.
+                        Err(e) if self.close_delimited && is_unexpected_eof(&e) => None,
+                        // Not all of it: the recorder never finishes, and stores
+                        // nothing.
+                        Err(e) => {
+                            self.source = None;
+                            return Err(net_error(&self.url, &e));
+                        }
                     }
-                },
+                }
                 Source::Stored(pieces) => pieces.pop_front(),
             };
             let decoded = match chunk {

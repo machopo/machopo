@@ -83,6 +83,35 @@ pub enum ResponseTainting {
     Opaque,
 }
 
+/// Maximum UTF-8 byte length accepted for an `EventSource` `Last-Event-ID`
+/// header (enforced identically in both the renderer and browser
+/// `check_request`).
+pub const MAX_LAST_EVENT_ID_BYTES: usize = 64 * 1024;
+
+/// Extra metadata attached to a `ResourceRequest` originated by WHATWG HTML's
+/// `EventSource` (`CorsPreflightPolicy::kPreventPreflight` in Chromium): the
+/// browser validates that the request is a strict `GET` CORS stream carrying
+/// only `Accept: text/event-stream`, and the network service appends
+/// `last_event_id` (raw UTF-8 bytes) after CORS preflight evaluation and waives
+/// the default body idle read timeout.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventSourceRequest {
+    /// Reconnection `Last-Event-ID` value (UTF-8; `None` or empty omits the
+    /// header). Must not contain `\r`, `\n`, or `\0` and must not exceed
+    /// [`MAX_LAST_EVENT_ID_BYTES`].
+    pub last_event_id: Option<String>,
+}
+
+impl EventSourceRequest {
+    /// Whether `id` is a valid `Last-Event-ID` wire value (no CR, LF, or NUL
+    /// and within [`MAX_LAST_EVENT_ID_BYTES`]).
+    #[must_use]
+    pub fn is_valid_last_event_id(id: &str) -> bool {
+        id.len() <= MAX_LAST_EVENT_ID_BYTES
+            && !id.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+    }
+}
+
 /// `network::ResourceRequest`, trimmed to what we use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceRequest {
@@ -134,6 +163,10 @@ pub struct ResourceRequest {
     /// (with an `ipc::data_pipe::Consumer`) and `RendererMsg::ResourceComplete`
     /// instead of a single whole-body `RendererMsg::ResourceResponse`.
     pub stream_response: bool,
+    /// Set for WHATWG HTML `EventSource` requests; validated strictly by the
+    /// browser before allowing CORS-preflight-exempt `Last-Event-ID` delivery
+    /// and long-lived idle streaming.
+    pub event_source: Option<EventSourceRequest>,
     /// What only the browser gives a request (Chromium's
     /// `ResourceRequest::TrustedParams`): none from a renderer, whose
     /// requests the browser gives their document's loader's (one a
@@ -370,8 +403,38 @@ impl ResourceRequest {
             keepalive: false,
             use_cors_preflight: false,
             stream_response: false,
+            event_source: None,
             trusted: None,
         }
+    }
+
+    /// Validates untrusted renderer fields when [`Self::event_source`] is set,
+    /// preventing a compromised renderer from abusing the CORS-preflight
+    /// exemption for arbitrary methods, headers, or bodies.
+    #[must_use]
+    pub fn is_valid_event_source_request(&self) -> bool {
+        let Some(es) = &self.event_source else {
+            return true;
+        };
+        let valid_headers = self.headers.len() == 1
+            && self.headers.first().is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("accept")
+                    && value.eq_ignore_ascii_case("text/event-stream")
+            });
+        self.method == "GET"
+            && self.body.is_none()
+            && self.body_parts.is_none()
+            && self.stream_response
+            && self.mode == RequestMode::Cors
+            && self.destination == RequestDestination::Empty
+            && self.redirect == RedirectMode::Follow
+            && !self.keepalive
+            && !self.use_cors_preflight
+            && valid_headers
+            && es
+                .last_event_id
+                .as_deref()
+                .is_none_or(EventSourceRequest::is_valid_last_event_id)
     }
 }
 
@@ -667,6 +730,10 @@ pub struct ResponseHead {
     /// and redirect overrides), `None` when omitted. Single source of truth
     /// for `Document.referrer` on committed navigations.
     pub effective_referrer: Option<String>,
+    /// Target URL of the last leading permanent redirect (`301` or `308`)
+    /// before any temporary redirect (`302`/`303`/`307`), used by
+    /// `EventSource` to update its reconnection target URL per HTML §9.2.2.
+    pub permanent_redirect_url: Option<String>,
 }
 
 /// A response with the whole of its body, for those who take it in one
@@ -776,6 +843,9 @@ pub enum NetErrorCode {
     /// A renderer's opaque response that is plainly HTML, XML or JSON,
     /// which it may not have (opaque response blocking).
     BlockedByOrb,
+    /// Blocked locally by a client security policy such as Mixed Content Level 2
+    /// or Fetch §2.9 bad-port restrictions (Chromium's `ERR_BLOCKED_BY_CLIENT`).
+    BlockedByClient,
 }
 
 impl NetErrorCode {
@@ -801,6 +871,7 @@ impl NetErrorCode {
             Self::CertDateInvalid => "ERR_CERT_DATE_INVALID",
             Self::BlockedByResponse => "ERR_BLOCKED_BY_RESPONSE",
             Self::BlockedByOrb => "ERR_BLOCKED_BY_ORB",
+            Self::BlockedByClient => "ERR_BLOCKED_BY_CLIENT",
             Self::CertCommonNameInvalid => "ERR_CERT_COMMON_NAME_INVALID",
             Self::CertInvalid => "ERR_CERT_INVALID",
             Self::ContentDecodingFailed => "ERR_CONTENT_DECODING_FAILED",
@@ -874,6 +945,11 @@ pub struct NetError {
     /// `URLLoaderCompletionStatus::blocked_by_response_reason`): none for
     /// what the browser blocked of a navigation (`X-Frame-Options`, CSP).
     pub blocked_by_response: Option<BlockedByResponseReason>,
+    /// Whether this failure came from CORS validation (Chromium's
+    /// `URLLoaderCompletionStatus::cors_error_status`): keeps `code == Failed`
+    /// (`ERR_FAILED`) while letting `EventSource` distinguish CORS rejections
+    /// (fatal) from transient transport errors.
+    pub is_cors_error: bool,
 }
 
 impl NetError {
@@ -882,6 +958,15 @@ impl NetError {
             code,
             detail: detail.into(),
             blocked_by_response: None,
+            is_cors_error: false,
+        }
+    }
+
+    /// `ERR_FAILED` caused by CORS validation.
+    pub fn cors_blocked(detail: impl Into<String>) -> Self {
+        Self {
+            is_cors_error: true,
+            ..Self::new(NetErrorCode::Failed, detail)
         }
     }
 
@@ -969,5 +1054,75 @@ mod post_data_tests {
         assert!(!PostData::check_for_url("data:text/html,hi", Some(&valid)));
         assert!(!PostData::check_for_url("file:///etc/passwd", Some(&valid)));
         assert!(PostData::check_for_url("data:text/html,hi", None));
+    }
+
+    #[test]
+    fn validates_event_source_request_constraints() {
+        let valid = || {
+            let mut req =
+                ResourceRequest::new("https://example.test/events", RequestDestination::Empty);
+            req.mode = RequestMode::Cors;
+            req.stream_response = true;
+            req.headers = vec![("Accept".to_owned(), "text/event-stream".to_owned())];
+            req.event_source = Some(EventSourceRequest {
+                last_event_id: Some("evt-42-…".to_owned()),
+            });
+            req
+        };
+        assert!(valid().is_valid_event_source_request());
+
+        let mut bad_method = valid();
+        bad_method.method = "POST".to_owned();
+        assert!(!bad_method.is_valid_event_source_request());
+
+        let mut with_body = valid();
+        with_body.body = Some(BigBuffer::copy_from_slice(b"x"));
+        assert!(!with_body.is_valid_event_source_request());
+
+        let mut extra_header = valid();
+        extra_header
+            .headers
+            .push(("X-Custom".to_owned(), "1".to_owned()));
+        assert!(!extra_header.is_valid_event_source_request());
+
+        let mut bad_accept = valid();
+        bad_accept.headers = vec![("Accept".to_owned(), "*/*".to_owned())];
+        assert!(!bad_accept.is_valid_event_source_request());
+
+        let mut bad_mode = valid();
+        bad_mode.mode = RequestMode::NoCors;
+        assert!(!bad_mode.is_valid_event_source_request());
+
+        let mut bad_dest = valid();
+        bad_dest.destination = RequestDestination::Script;
+        assert!(!bad_dest.is_valid_event_source_request());
+
+        let mut not_stream = valid();
+        not_stream.stream_response = false;
+        assert!(!not_stream.is_valid_event_source_request());
+
+        let mut keepalive = valid();
+        keepalive.keepalive = true;
+        assert!(!keepalive.is_valid_event_source_request());
+
+        for bad_id in ["a\rb", "a\nb", "a\0b"] {
+            let mut req = valid();
+            req.event_source = Some(EventSourceRequest {
+                last_event_id: Some(bad_id.to_owned()),
+            });
+            assert!(!req.is_valid_event_source_request(), "id={bad_id:?}");
+        }
+
+        let mut max_id = valid();
+        max_id.event_source = Some(EventSourceRequest {
+            last_event_id: Some("a".repeat(MAX_LAST_EVENT_ID_BYTES)),
+        });
+        assert!(max_id.is_valid_event_source_request());
+
+        let mut over_id = valid();
+        over_id.event_source = Some(EventSourceRequest {
+            last_event_id: Some("a".repeat(MAX_LAST_EVENT_ID_BYTES + 1)),
+        });
+        assert!(!over_id.is_valid_event_source_request());
     }
 }

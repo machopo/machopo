@@ -1,0 +1,210 @@
+# Stage 1 mutation test spec for RFC 0201 (`EventSource`).
+# Run with: python3 scripts/test.py mutate rfcs/0201-event-source/mutants-1.toml --keep-going
+
+timeout = 300
+
+[[mutant]]
+name = "protocol: EventSource allows non-GET method"
+file = "crates/protocol/src/network.rs"
+from = '''        self.method == "GET"'''
+to = '''        true'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "validates_event_source_request_constraints"]
+
+[[mutant]]
+name = "protocol: EventSource allows stream_response=false"
+file = "crates/protocol/src/network.rs"
+from = '''            && self.stream_response'''
+to = '''            && true'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "validates_event_source_request_constraints"]
+
+[[mutant]]
+name = "protocol: EventSource ignores 64 KiB Last-Event-ID cap"
+file = "crates/protocol/src/network.rs"
+from = '''        id.len() <= MAX_LAST_EVENT_ID_BYTES'''
+to = '''        true'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "validates_event_source_request_constraints"]
+
+[[mutant]]
+name = "protocol: EventSource allows CRLF/NUL in Last-Event-ID"
+file = "crates/protocol/src/network.rs"
+from = '''            && !id.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))'''
+to = '''            && true'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "validates_event_source_request_constraints"]
+
+[[mutant]]
+name = "browser: check_request skips EventSource validation"
+file = "crates/browser/src/render_process_host.rs"
+from = '''    if !request.is_valid_event_source_request() {'''
+to = '''    if false {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "check_request_enforces_event_source_invariants"]
+
+[[mutant]]
+name = "browser: EventSource uses AtRedirects::Wait instead of AtRedirects::Follow"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        let redirects = if request.event_source.is_some() {
+            AtRedirects::Follow
+        } else {
+            AtRedirects::Wait
+        };'''
+to = '''        let redirects = if false && request.event_source.is_some() {
+            AtRedirects::Follow
+        } else {
+            AtRedirects::Wait
+        };'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "eventsource::window_eventsource_streams_reconnects_with_utf8_last_event_id_and_tracks_301"]
+
+[[mutant]]
+name = "net: cors::blocked drops is_cors_error flag"
+file = "crates/net/src/cors.rs"
+from = '''    NetError::cors_blocked(format!("CORS: {what}"))'''
+to = '''    NetError::new(protocol::network::NetErrorCode::Failed, format!("CORS: {what}"))'''
+test = ["cargo", "test", "-q", "-p", "net", "--test", "it", "event_source::"]
+
+[[mutant]]
+name = "net: url_loader skips bad-port and mixed-content EventSource check"
+file = "crates/net/src/url_loader.rs"
+from = '''        if is_event_source {
+            check_event_source_security(request, &url)?;
+        }'''
+to = '''        if false {
+            check_event_source_security(request, &url)?;
+        }'''
+test = ["cargo", "test", "-q", "-p", "net", "--test", "it", "event_source::"]
+
+[[mutant]]
+name = "net: url_loader omits post-preflight Last-Event-ID header"
+file = "crates/net/src/url_loader.rs"
+from = '''            sent.push(("last-event-id".to_owned(), encoded));'''
+to = '''            let _ = encoded;'''
+test = ["cargo", "test", "-q", "-p", "net", "--test", "it", "event_source::"]
+
+[[mutant]]
+name = "net: url_loader keeps updating permanent_redirect_url after temporary redirect"
+file = "crates/net/src/url_loader.rs"
+from = '''                } else {
+                    still_permanent = false;
+                }'''
+to = '''                } else {
+                    let _ = still_permanent;
+                }'''
+test = ["cargo", "test", "-q", "-p", "net", "--test", "it", "event_source::"]
+
+[[mutant]]
+name = "net: url_loader sniffs EventSource response missing Content-Type"
+file = "crates/net/src/url_loader.rs"
+from = '''        None if skip_sniff => (String::new(), None),'''
+to = '''        None if false && skip_sniff => (String::new(), None),'''
+test = ["cargo", "test", "-q", "-p", "net", "--test", "it", "event_source::"]
+
+[[mutant]]
+name = "dom: EventSourceParser skips leading BOM removal"
+file = "crates/dom/src/eventsource.rs"
+from = '''            decoder: UTF_8.new_decoder_with_bom_removal(),'''
+to = '''            decoder: UTF_8.new_decoder_without_bom_handling(),'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "eventsource::"]
+
+[[mutant]]
+name = "dom: EventSourceParser accepts NUL in id field"
+file = "crates/dom/src/eventsource.rs"
+from = '''                if value.contains('\0') {'''
+to = '''                if false {'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "eventsource::"]
+
+[[mutant]]
+name = "dom: EventSourceParser skips 64 KiB id limit"
+file = "crates/dom/src/eventsource.rs"
+from = '''                } else if value.len() > self.max_last_event_id_bytes {'''
+to = '''                } else if false {'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "eventsource::"]
+
+[[mutant]]
+name = "dom: EventSourceParser skips line buffer limit"
+file = "crates/dom/src/eventsource.rs"
+from = '''                if self.buffered_bytes().saturating_add(segment.len()) > self.max_buffer_bytes {'''
+to = '''                if false {'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "eventsource::"]
+
+[[mutant]]
+name = "dom: EventSourceParser fails to commit last_event_id when data is empty"
+file = "crates/dom/src/eventsource.rs"
+from = '''            out.push(EventSourceParsed::LastEventId(last_event_id));'''
+to = '''            let _ = last_event_id;'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "eventsource::"]
+
+[[mutant]]
+name = "dom: EventSourceParser strips all leading spaces instead of one"
+file = "crates/dom/src/eventsource.rs"
+from = '''            Some((name, rest)) => (name, rest.strip_prefix(' ').unwrap_or(rest)),'''
+to = '''            Some((name, rest)) => (name, rest.trim_start()),'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "eventsource::"]
+
+[[mutant]]
+name = "dom: EventSourceParser accepts non-digit retry values"
+file = "crates/dom/src/eventsource.rs"
+from = '''    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {'''
+to = '''    if value.is_empty() {'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "eventsource::"]
+
+[[mutant]]
+name = "dom_api: should_reconnect treats CORS errors as retryable"
+file = "crates/dom_api/src/eventsource.rs"
+from = '''    if err.is_cors_error {
+        return false;
+    }'''
+to = '''    if false && err.is_cors_error {
+        return false;
+    }'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "eventsource::"]
+
+[[mutant]]
+name = "dom_api: should_reconnect retries mid-stream Aborted"
+file = "crates/dom_api/src/eventsource.rs"
+from = '''        return err.code != NetErrorCode::Aborted;'''
+to = '''        return true;'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "eventsource::"]
+
+[[mutant]]
+name = "dom_api: is_event_stream_mime accepts non-event-stream MIME"
+file = "crates/dom_api/src/eventsource.rs"
+from = '''        .is_some_and(|mime| mime.essence == "text/event-stream")'''
+to = '''        .is_some()'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "eventsource::"]
+
+[[mutant]]
+name = "renderer: EventSourceManager omits bypass_cache flag"
+file = "crates/renderer/src/eventsource.rs"
+from = '''                    bypass_cache: true,'''
+to = '''                    bypass_cache: false,'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "eventsource::"]
+
+[[mutant]]
+name = "renderer: EventSourceManager finishes early while pipe still open"
+file = "crates/renderer/src/eventsource.rs"
+from = '''        if entry.body_pipe.is_none() {'''
+to = '''        if true {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "eventsource::"]
+
+[[mutant]]
+name = "renderer: EventSourceManager forgets to drop open pipe on error completion"
+file = "crates/renderer/src/eventsource.rs"
+from = '''        if status.error.is_some() {
+            entry.body_pipe = None;
+        }'''
+to = '''        if false {
+            entry.body_pipe = None;
+        }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "eventsource::"]
+
+[[mutant]]
+name = "dom_api: window.stop() skips stopping active EventSources"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        crate::eventsource::stop_document_event_sources(host, document);'''
+to = '''        let _ = document;'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "eventsource::fatal_errors_close_in_listener_window_stop_and_id_limit"]
+
+[[mutant]]
+name = "dom: top-level navigation skips aborting active EventSources"
+file = "crates/dom/src/frame_tree.rs"
+from = '''                self.abort_document_event_sources(old);'''
+to = '''                let _ = old;'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "eventsource::gc_rooting_survives_collection_and_navigation_aborts_active_sources"]

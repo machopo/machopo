@@ -24,14 +24,14 @@ use crate::typed::{
     CryptoKeyUsages, CryptoKeyUsagesArg, CryptoSignAlgorithm, CryptoWrapAlgorithm,
     CustomElementConstructor, CustomEventObject, DictOrBool, DictionaryOut, Doubles, EffectOptions,
     ElementLocalName, EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64,
-    EntryDetail, ErrorEventObject, EventHandler, EventOrUndefined, FetchPromise, FetchRequestInit,
-    FetchResponseInit, FileObject, FileReaderObject, FilledView, FiniteDouble, FocusEventObject,
-    FontFaceListArg, FontFaceSetLoadEventObject, FontFaceSetObject, FontFaceSourceArg,
-    FormControlsCollectionObject, FormDataEntryValue, FormDataEntryValues, FormDataEventObject,
-    FormDataObject, FrameRequestCallback, FrozenArray, FrozenStrings, GetHtmlOptionsArg,
-    HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs, HeadersMember, Hidden,
-    IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource, IdbCursorUpdateInput, IdbCursorValue,
-    IdbCursorWithValueObject, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError,
+    EntryDetail, ErrorEventObject, EventHandler, EventOrUndefined, EventSourceObject, FetchPromise,
+    FetchRequestInit, FetchResponseInit, FileObject, FileReaderObject, FilledView, FiniteDouble,
+    FocusEventObject, FontFaceListArg, FontFaceSetLoadEventObject, FontFaceSetObject,
+    FontFaceSourceArg, FormControlsCollectionObject, FormDataEntryValue, FormDataEntryValues,
+    FormDataEventObject, FormDataObject, FrameRequestCallback, FrozenArray, FrozenStrings,
+    GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs, HeadersMember,
+    Hidden, IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource, IdbCursorUpdateInput,
+    IdbCursorValue, IdbCursorWithValueObject, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError,
     IdbEnforceRangeU32, IdbEnforceRangeU64, IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet,
     IdbKeyRangeBound, IdbOpenDbRequestObject, IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16,
     IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32, IdbReqKeyPathArg, IdbRequestObject,
@@ -70,10 +70,10 @@ use crate::{
     abort, activation, animation, animation_frame, animations, attr, blob, canvas, character_data,
     child_node, collection, computed_style, cookie, crypto, css_namespace, css_style,
     css_style_sheet, cssom, custom_elements, dataset, document, document_loader, document_type,
-    dom_implementation, effect, element, event, event_target, fetch, file_reader, focus,
-    font_loading, form_data, forms, frame, frame_ops, geolocation, geometry, handlers, headers,
-    history, html, hyperlink, idle, image, indexed_db, intersection_observer, location, markup,
-    media_query_list, menu_list, message, mutation_observer, navigator, node, parent_node,
+    dom_implementation, effect, element, event, event_target, eventsource, fetch, file_reader,
+    focus, font_loading, form_data, forms, frame, frame_ops, geolocation, geometry, handlers,
+    headers, history, html, hyperlink, idle, image, indexed_db, intersection_observer, location,
+    markup, media_query_list, menu_list, message, mutation_observer, navigator, node, parent_node,
     performance, query, range, reflect, request, resize_observer, response, screen, script, scroll,
     select, selection, shadow_root, slot, storage, svg, svg_geometry, table, text_control,
     text_encoding, timer, token_list, traversal, ui_event, url, validity, wake_lock, websocket,
@@ -6436,5 +6436,30 @@ crate::declare! {
         attribute binaryType: DomString, get = websocket::binary_type, set = websocket::set_binary_type;
         #[front]
         method send(data: WebSocketSendData) = websocket::send;
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary EventSourceInit {
+        withCredentials: bool = false,
+    }
+
+    #[exposed(Window, Worker)]
+    interface EventSource : EventTarget [type = EventSourceObject] {
+        #[front]
+        constructor(url: DomString, eventSourceInitDict?: EventSourceInit) =
+            eventsource::construct;
+        attribute url: DomString, get = eventsource::url;
+        attribute withCredentials: bool, get = eventsource::with_credentials;
+        const CONNECTING: u32 = 0;
+        const OPEN: u32 = 1;
+        const CLOSED: u32 = 2;
+        attribute readyState: u16, get = eventsource::ready_state;
+        #[front]
+        attribute onopen: EventHandler, get = handlers::port_handler::<{ event_type::OPEN }>, set = handlers::set_port_handler::<_, { event_type::OPEN }>;
+        #[front]
+        attribute onmessage: EventHandler, get = handlers::port_handler::<{ event_type::MESSAGE }>, set = handlers::set_port_handler::<_, { event_type::MESSAGE }>;
+        #[front]
+        attribute onerror: EventHandler, get = handlers::port_handler::<{ event_type::ERROR }>, set = handlers::set_port_handler::<_, { event_type::ERROR }>;
+        method close() = eventsource::close;
     }
 }

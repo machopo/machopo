@@ -209,6 +209,7 @@ fn stop_local_subtree<H: ScriptHost>(host: &mut H, root_frame: FrameId, notify_b
     });
     for document in &documents {
         crate::document_loader::abort_for_navigation(host, document);
+        crate::eventsource::stop_document_event_sources(host, document);
     }
 }
 

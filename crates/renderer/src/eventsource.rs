@@ -1,0 +1,562 @@
+//! Per-thread renderer `EventSource` stream manager (analogous to Blink's
+//! `EventSource` resource client paired with `DataPipeBytesConsumer`).
+//!
+//! Shared between `CrRendererMain` (`Window` realms) and dedicated/shared
+//! worker threads. Drives `RendererHostMsg::FetchResource` with
+//! `stream_response: true`, reads bounded chunks (`BYTES_PER_TASK`) from each
+//! `ipc::data_pipe::Consumer` so SSE floods cannot starve the thread's event
+//! loop, and rendezvous `Read::Done` with `RendererMsg::ResourceComplete` so
+//! transport errors are never mistaken for clean EOF.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use dom::EventSourceCommand;
+use ipc::data_pipe::{Consumer, Read};
+use protocol::WorkerToken;
+use protocol::control_channel::BrowserSender;
+use protocol::network::{
+    CompletionStatus, CredentialsMode, EventSourceRequest, LoadFlags, NetError, NetErrorCode,
+    RedirectMode, RequestDestination, RequestMode, ResourceRequest,
+};
+use protocol::renderer::RendererHostMsg;
+
+/// Maximum bytes drained per `EventSourceReadable` turn so a high-throughput
+/// stream yields between chunks instead of starving timers and UI tasks.
+const BYTES_PER_TASK: usize = 64 * 1024;
+
+/// Single step produced by [`EventSourceManager::drain_step`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EventSourceDrainEvent {
+    Chunk {
+        connection_id: u64,
+        bytes: Bytes,
+    },
+    Complete {
+        connection_id: u64,
+        status: CompletionStatus,
+    },
+    Pending,
+}
+
+struct ActiveEventSource {
+    request_id: u64,
+    body_pipe: Option<Consumer>,
+    completion: Option<CompletionStatus>,
+}
+
+/// Manages active `EventSource` streams for a single renderer thread (either
+/// the main thread or one worker thread). Wrapped in `Rc<RefCell<Self>>` so
+/// the synchronous [`dom::EventSourceSubmitter`] installed on the same thread
+/// can start and cancel fetches immediately without touching `Dom`
+/// re-entrantly.
+pub(crate) struct EventSourceManager {
+    to_browser: BrowserSender,
+    /// `None` on the main thread; `Some((token, creator_loader))` inside workers.
+    worker: Option<(WorkerToken, u64)>,
+    next_request_id: Box<dyn Fn() -> u64>,
+    wake_readable: Arc<dyn Fn(u64) + Send + Sync>,
+    wake_local: Box<dyn Fn()>,
+    by_connection: HashMap<u64, ActiveEventSource>,
+    by_request: HashMap<u64, u64>,
+    local_completions: Vec<(u64, CompletionStatus)>,
+    local_wake_pending: bool,
+}
+
+impl EventSourceManager {
+    pub(crate) fn new(
+        to_browser: BrowserSender,
+        worker: Option<(WorkerToken, u64)>,
+        next_request_id: Box<dyn Fn() -> u64>,
+        wake_readable: Arc<dyn Fn(u64) + Send + Sync>,
+        wake_local: Box<dyn Fn()>,
+    ) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Self {
+            to_browser,
+            worker,
+            next_request_id,
+            wake_readable,
+            wake_local,
+            by_connection: HashMap::new(),
+            by_request: HashMap::new(),
+            local_completions: Vec::new(),
+            local_wake_pending: false,
+        }))
+    }
+
+    /// Builds the thread-local [`dom::EventSourceSubmitter`] wired into `Dom`.
+    pub(crate) fn submitter(this: &Rc<RefCell<Self>>) -> dom::EventSourceSubmitter {
+        let manager = Rc::clone(this);
+        Box::new(move |command| {
+            manager.borrow_mut().handle_command(command);
+        })
+    }
+
+    /// Handles an immediate command emitted by the DOM layer. Never re-enters
+    /// `Dom`; synthetic local failures are buffered in `local_completions` and
+    /// drained via `wake_local`.
+    pub(crate) fn handle_command(&mut self, command: EventSourceCommand) {
+        match command {
+            EventSourceCommand::Connect {
+                connection_id,
+                document: _,
+                loader,
+                url,
+                with_credentials,
+                last_event_id,
+                initiator,
+                referrer,
+                referrer_policy,
+            } => {
+                let Some((resolved_loader, worker)) = (match self.worker {
+                    Some((token, worker_loader)) => Some((worker_loader, Some(token))),
+                    None => loader.map(|doc_loader| (doc_loader, None)),
+                }) else {
+                    self.push_local_abort(connection_id);
+                    return;
+                };
+                let request_id = (self.next_request_id)();
+                let mut request = ResourceRequest::new(&url, RequestDestination::Empty);
+                request.method = "GET".to_owned();
+                request.mode = RequestMode::Cors;
+                request.credentials = if with_credentials {
+                    CredentialsMode::Include
+                } else {
+                    CredentialsMode::SameOrigin
+                };
+                request.redirect = RedirectMode::Follow;
+                request.headers = vec![("Accept".to_owned(), "text/event-stream".to_owned())];
+                request.initiator = Some(initiator);
+                request.referrer = referrer;
+                request.referrer_policy = referrer_policy;
+                request.load_flags = LoadFlags {
+                    disable_cache: true,
+                    bypass_cache: true,
+                    ..LoadFlags::default()
+                };
+                request.stream_response = true;
+                request.event_source = Some(EventSourceRequest {
+                    last_event_id: (!last_event_id.is_empty()).then_some(last_event_id),
+                });
+                self.by_connection.insert(
+                    connection_id,
+                    ActiveEventSource {
+                        request_id,
+                        body_pipe: None,
+                        completion: None,
+                    },
+                );
+                self.by_request.insert(request_id, connection_id);
+                let _ = self.to_browser.send(RendererHostMsg::FetchResource {
+                    request_id,
+                    worker,
+                    loader: resolved_loader,
+                    request,
+                });
+            }
+            EventSourceCommand::Cancel { connection_id } => {
+                if let Some(entry) = self.by_connection.remove(&connection_id) {
+                    self.by_request.remove(&entry.request_id);
+                    if entry.completion.is_none() {
+                        let _ = self.to_browser.send(RendererHostMsg::CancelResource {
+                            request_id: entry.request_id,
+                            worker: self.worker.map(|(token, _)| token),
+                            client_gone: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_local_abort(&mut self, connection_id: u64) {
+        self.local_completions.push((
+            connection_id,
+            CompletionStatus {
+                error: Some(NetError::new(
+                    NetErrorCode::Aborted,
+                    "EventSource has no active loader",
+                )),
+                encoded_body_length: 0,
+                completion_time: ipc::TimeTicks::now(),
+            },
+        ));
+        if !self.local_wake_pending {
+            self.local_wake_pending = true;
+            (self.wake_local)();
+        }
+    }
+
+    /// Drains buffered synthetic local completions (scheduled via `wake_local`).
+    pub(crate) fn take_local_completions(&mut self) -> Vec<(u64, CompletionStatus)> {
+        self.local_wake_pending = false;
+        std::mem::take(&mut self.local_completions)
+    }
+
+    /// Whether `request_id` belongs to an active `EventSource` fetch.
+    pub(crate) fn owns_request(&self, request_id: u64) -> bool {
+        self.by_request.contains_key(&request_id)
+    }
+
+    /// Looks up the `connection_id` associated with `request_id` for delivering
+    /// `ResourceResponseHead` outside any `RefCell` borrow.
+    pub(crate) fn connection_for_request(&self, request_id: u64) -> Option<u64> {
+        self.by_request.get(&request_id).copied()
+    }
+
+    /// Attaches the response `body_pipe` once `event_source_response_head`
+    /// accepts a `200 text/event-stream` response, registers its readable
+    /// waker, and schedules an initial drain pass. Returns a terminal
+    /// [`CompletionStatus`] immediately if `body_pipe` is `None` and
+    /// `ResourceComplete` had already arrived.
+    pub(crate) fn attach_pipe(
+        &mut self,
+        connection_id: u64,
+        body_pipe: Option<Consumer>,
+    ) -> Option<CompletionStatus> {
+        let entry = self.by_connection.get_mut(&connection_id)?;
+        if let Some(mut pipe) = body_pipe {
+            let wake = Arc::clone(&self.wake_readable);
+            pipe.watch(move || wake(connection_id));
+            entry.body_pipe = Some(pipe);
+            (self.wake_readable)(connection_id);
+            return None;
+        }
+        if let Some(status) = entry.completion.take() {
+            let request_id = entry.request_id;
+            self.by_connection.remove(&connection_id);
+            self.by_request.remove(&request_id);
+            return Some(status);
+        }
+        None
+    }
+
+    /// Reads at most [`BYTES_PER_TASK`] bytes from `connection_id`'s pipe (or
+    /// resolves a completed stream once `Read::Done` and `ResourceComplete`
+    /// have both arrived).
+    pub(crate) fn drain_step(&mut self, connection_id: u64) -> EventSourceDrainEvent {
+        let Some(entry) = self.by_connection.get_mut(&connection_id) else {
+            return EventSourceDrainEvent::Pending;
+        };
+        if let Some(pipe) = entry.body_pipe.as_mut() {
+            match pipe.read(BYTES_PER_TASK) {
+                Read::Data(bytes) => {
+                    // Re-arm a follow-up drain task so buffered bytes or EOF
+                    // remaining in the pipe continue draining without needing
+                    // another producer write edge.
+                    (self.wake_readable)(connection_id);
+                    if bytes.is_empty() {
+                        EventSourceDrainEvent::Pending
+                    } else {
+                        EventSourceDrainEvent::Chunk {
+                            connection_id,
+                            bytes,
+                        }
+                    }
+                }
+                Read::Empty => {
+                    if entry
+                        .completion
+                        .as_ref()
+                        .is_some_and(|status| status.error.is_some())
+                    {
+                        let request_id = entry.request_id;
+                        let status = entry.completion.take();
+                        self.by_connection.remove(&connection_id);
+                        self.by_request.remove(&request_id);
+                        if let Some(status) = status {
+                            return EventSourceDrainEvent::Complete {
+                                connection_id,
+                                status,
+                            };
+                        }
+                    }
+                    EventSourceDrainEvent::Pending
+                }
+                Read::Done => {
+                    entry.body_pipe = None;
+                    if let Some(status) = entry.completion.take() {
+                        let request_id = entry.request_id;
+                        self.by_connection.remove(&connection_id);
+                        self.by_request.remove(&request_id);
+                        EventSourceDrainEvent::Complete {
+                            connection_id,
+                            status,
+                        }
+                    } else {
+                        EventSourceDrainEvent::Pending
+                    }
+                }
+            }
+        } else if let Some(status) = entry.completion.take() {
+            let request_id = entry.request_id;
+            self.by_connection.remove(&connection_id);
+            self.by_request.remove(&request_id);
+            EventSourceDrainEvent::Complete {
+                connection_id,
+                status,
+            }
+        } else {
+            EventSourceDrainEvent::Pending
+        }
+    }
+
+    /// Records `RendererMsg::ResourceComplete` for `request_id`. Error
+    /// completions tear down any open pipe immediately and return
+    /// `Some((connection_id, status))`; clean completions with an active pipe
+    /// defer until `drain_step` observes `Read::Done`.
+    pub(crate) fn on_complete(
+        &mut self,
+        request_id: u64,
+        status: CompletionStatus,
+    ) -> Option<(u64, CompletionStatus)> {
+        let connection_id = *self.by_request.get(&request_id)?;
+        let entry = self.by_connection.get_mut(&connection_id)?;
+        if status.error.is_some() {
+            entry.body_pipe = None;
+        }
+        if entry.body_pipe.is_none() {
+            self.by_connection.remove(&connection_id);
+            self.by_request.remove(&request_id);
+            return Some((connection_id, status));
+        }
+        entry.completion = Some(status);
+        (self.wake_readable)(connection_id);
+        None
+    }
+
+    /// Cancels every remaining active `EventSource` fetch (called on worker or
+    /// renderer shutdown).
+    pub(crate) fn abort_all(&mut self) {
+        let worker = self.worker.map(|(token, _)| token);
+        for (_, entry) in self.by_connection.drain() {
+            if entry.completion.is_none() {
+                let _ = self.to_browser.send(RendererHostMsg::CancelResource {
+                    request_id: entry.request_id,
+                    worker,
+                    client_gone: true,
+                });
+            }
+        }
+        self.by_request.clear();
+        self.local_completions.clear();
+        self.local_wake_pending = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    use dom::{EventSourceCommand, ReferrerPolicy};
+    use protocol::network::{
+        CompletionStatus, CredentialsMode, NetError, NetErrorCode, RedirectMode,
+        RequestDestination, RequestMode,
+    };
+    use protocol::renderer::RendererHostMsg;
+
+    use super::{BYTES_PER_TASK, EventSourceDrainEvent, EventSourceManager};
+
+    struct Harness {
+        mgr: Rc<RefCell<EventSourceManager>>,
+        rx: crossbeam_channel::Receiver<protocol::renderer::Routed<RendererHostMsg>>,
+        readable_wakes: Arc<Mutex<Vec<u64>>>,
+        local_wakes: Rc<Cell<usize>>,
+    }
+
+    impl Harness {
+        fn new(worker: Option<(protocol::WorkerToken, u64)>) -> Self {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let readable_wakes = Arc::new(Mutex::new(Vec::new()));
+            let wakes_bg = Arc::clone(&readable_wakes);
+            let local_wakes = Rc::new(Cell::new(0usize));
+            let local_bg = Rc::clone(&local_wakes);
+            let seq = Cell::new(100u64);
+            let mgr = EventSourceManager::new(
+                tx.into(),
+                worker,
+                Box::new(move || {
+                    let next = seq.get();
+                    seq.set(next.saturating_add(1));
+                    next
+                }),
+                Arc::new(move |id| wakes_bg.lock().unwrap().push(id)),
+                Box::new(move || local_bg.set(local_bg.get().saturating_add(1))),
+            );
+            Self {
+                mgr,
+                rx,
+                readable_wakes,
+                local_wakes,
+            }
+        }
+    }
+
+    fn connect_cmd(
+        connection_id: u64,
+        loader: Option<u64>,
+        last_event_id: &str,
+    ) -> EventSourceCommand {
+        EventSourceCommand::Connect {
+            connection_id,
+            document: None,
+            loader,
+            url: "https://example.test/events".to_owned(),
+            with_credentials: true,
+            last_event_id: last_event_id.to_owned(),
+            initiator: "https://example.test".to_owned(),
+            referrer: Some("https://example.test/index.html".to_owned()),
+            referrer_policy: ReferrerPolicy::Default,
+        }
+    }
+
+    fn ok_status() -> CompletionStatus {
+        CompletionStatus {
+            error: None,
+            encoded_body_length: 0,
+            completion_time: ipc::TimeTicks::now(),
+        }
+    }
+
+    #[test]
+    fn builds_valid_event_source_fetch_request_and_handles_missing_loader() {
+        let h = Harness::new(None);
+        h.mgr
+            .borrow_mut()
+            .handle_command(connect_cmd(1, Some(7), "evt-9"));
+        let msg = h.rx.try_recv().expect("FetchResource").msg;
+        match msg {
+            RendererHostMsg::FetchResource {
+                request_id,
+                worker,
+                loader,
+                request,
+            } => {
+                assert_eq!(request_id, 100);
+                assert_eq!(worker, None);
+                assert_eq!(loader, 7);
+                assert_eq!(request.method, "GET");
+                assert_eq!(request.mode, RequestMode::Cors);
+                assert_eq!(request.credentials, CredentialsMode::Include);
+                assert_eq!(request.destination, RequestDestination::Empty);
+                assert_eq!(request.redirect, RedirectMode::Follow);
+                assert!(request.stream_response);
+                assert!(request.load_flags.disable_cache);
+                assert!(request.load_flags.bypass_cache);
+                assert_eq!(
+                    request.headers,
+                    vec![("Accept".to_owned(), "text/event-stream".to_owned())]
+                );
+                assert_eq!(
+                    request
+                        .event_source
+                        .as_ref()
+                        .and_then(|e| e.last_event_id.as_deref()),
+                    Some("evt-9")
+                );
+                assert!(request.is_valid_event_source_request());
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+
+        // Missing loader on main thread buffers a local Aborted completion.
+        h.mgr.borrow_mut().handle_command(connect_cmd(2, None, ""));
+        assert_eq!(h.local_wakes.get(), 1);
+        let local = h.mgr.borrow_mut().take_local_completions();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].0, 2);
+        assert_eq!(
+            local[0].1.error.as_ref().map(|e| e.code),
+            Some(NetErrorCode::Aborted)
+        );
+    }
+
+    #[test]
+    fn drains_bounded_chunks_and_rendezvous_eof_with_complete() {
+        let h = Harness::new(None);
+        h.mgr
+            .borrow_mut()
+            .handle_command(connect_cmd(1, Some(7), ""));
+        let _ = h.rx.try_recv().unwrap();
+
+        let (mut producer, consumer) = ipc::data_pipe::create(BYTES_PER_TASK * 2);
+        let payload = vec![b'x'; BYTES_PER_TASK + 16];
+        producer.try_write(bytes::Bytes::from(payload)).unwrap();
+        drop(producer);
+
+        assert!(h.mgr.borrow_mut().attach_pipe(1, Some(consumer)).is_none());
+        // `ResourceComplete` arriving early defers until the pipe is fully drained.
+        assert!(h.mgr.borrow_mut().on_complete(100, ok_status()).is_none());
+
+        let first = h.mgr.borrow_mut().drain_step(1);
+        match first {
+            EventSourceDrainEvent::Chunk {
+                connection_id: 1,
+                bytes,
+            } => assert_eq!(bytes.len(), BYTES_PER_TASK),
+            other => panic!("expected first 64K chunk, got {other:?}"),
+        }
+        let second = h.mgr.borrow_mut().drain_step(1);
+        match second {
+            EventSourceDrainEvent::Chunk {
+                connection_id: 1,
+                bytes,
+            } => assert_eq!(bytes.len(), 16),
+            other => panic!("expected trailing 16B chunk, got {other:?}"),
+        }
+        let third = h.mgr.borrow_mut().drain_step(1);
+        assert!(matches!(
+            third,
+            EventSourceDrainEvent::Complete {
+                connection_id: 1,
+                status: CompletionStatus { error: None, .. },
+            }
+        ));
+        assert!(!h.mgr.borrow().owns_request(100));
+        assert!(!h.readable_wakes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn error_completion_drops_open_pipe_immediately_and_cancel_sends_ipc() {
+        let h = Harness::new(None);
+        h.mgr
+            .borrow_mut()
+            .handle_command(connect_cmd(1, Some(7), ""));
+        let _ = h.rx.try_recv().unwrap();
+        let (_producer, consumer) = ipc::data_pipe::create(1024);
+        assert!(h.mgr.borrow_mut().attach_pipe(1, Some(consumer)).is_none());
+
+        let err_status = CompletionStatus {
+            error: Some(NetError::new(NetErrorCode::ConnectionReset, "reset")),
+            encoded_body_length: 0,
+            completion_time: ipc::TimeTicks::now(),
+        };
+        assert_eq!(
+            h.mgr.borrow_mut().on_complete(100, err_status.clone()),
+            Some((1, err_status))
+        );
+        assert!(!h.mgr.borrow().owns_request(100));
+
+        // Cancel on an active request emits `CancelResource`.
+        h.mgr
+            .borrow_mut()
+            .handle_command(connect_cmd(2, Some(7), ""));
+        let _ = h.rx.try_recv().unwrap();
+        h.mgr
+            .borrow_mut()
+            .handle_command(EventSourceCommand::Cancel { connection_id: 2 });
+        assert!(matches!(
+            h.rx.try_recv().unwrap().msg,
+            RendererHostMsg::CancelResource {
+                request_id: 101,
+                worker: None,
+                client_gone: false,
+            }
+        ));
+    }
+}

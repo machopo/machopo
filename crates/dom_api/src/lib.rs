@@ -81,6 +81,7 @@ mod effect;
 mod element;
 mod event;
 mod event_target;
+mod eventsource;
 mod fetch;
 mod file_reader;
 mod focus;
@@ -188,6 +189,10 @@ pub use engine::{
 };
 pub use event::cancel as cancel_event;
 pub use event_target::{dispatch, fire_event};
+pub use eventsource::{
+    on_chunk as event_source_chunk, on_complete as event_source_complete,
+    on_response_head as event_source_response_head,
+};
 pub use exception::{ApiError, DomException, ExceptionName, LEGACY_CODES, legacy_code};
 pub use fetch::{
     FetchStreamSink, FetchedResponse, FetchedResponseBody, StreamPullResult, StreamReadEvent,

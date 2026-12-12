@@ -613,6 +613,7 @@ struct ThreadState {
     blob_readers: Rc<RefCell<crate::blob::BlobReaderManager>>,
     /// Per-thread manager multiplexing window-realm WebSocket IPC streams.
     websockets: Rc<RefCell<crate::websocket::WebSocketManager>>,
+    event_sources: Rc<RefCell<crate::eventsource::EventSourceManager>>,
     /// Per-thread pull-driven manager draining streaming `fetch()` response pipes.
     fetch_streams: Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
     /// Per-request DevTools `NetworkAgent` handles for active streaming `fetch()`es
@@ -901,6 +902,23 @@ impl RenderThread {
                 }
             }),
         );
+        let es_readable_scheduler = Arc::downgrade(&scheduler);
+        let es_local_scheduler = Arc::downgrade(&scheduler);
+        let event_sources = crate::eventsource::EventSourceManager::new(
+            to_browser.clone(),
+            None,
+            Box::new(crate::loader::next_request_id),
+            Arc::new(move |connection_id| {
+                if let Some(scheduler) = es_readable_scheduler.upgrade() {
+                    scheduler.post_event_source_readable(connection_id);
+                }
+            }),
+            Box::new(move || {
+                if let Some(scheduler) = es_local_scheduler.upgrade() {
+                    scheduler.post_event_source_local_events();
+                }
+            }),
+        );
         let fetch_stream_agents = documents::FetchStreamAgents::default();
         let inline_fetch_heads = documents::InlineFetchHeads::default();
         let fetch_wake_scheduler = Arc::downgrade(&scheduler);
@@ -974,6 +992,7 @@ impl RenderThread {
                 blob_transport,
                 blob_readers,
                 websockets,
+                event_sources,
                 fetch_streams,
                 fetch_stream_agents,
                 inline_fetch_heads,
@@ -1415,6 +1434,57 @@ impl RenderThread {
                             cx.queue_websocket_event(socket_id, ev);
                         }
                     });
+                }
+                true
+            }
+            MainThreadTask::EventSourceReadable { connection_id } => {
+                let drained = self
+                    .thread
+                    .event_sources
+                    .borrow_mut()
+                    .drain_step(connection_id);
+                match drained {
+                    crate::eventsource::EventSourceDrainEvent::Chunk {
+                        connection_id,
+                        bytes,
+                    } => {
+                        if let Some(engine) = self.engine.as_mut() {
+                            engine.dom_mut().mutate(|cx| {
+                                let _ = dom_api::event_source_chunk(cx, connection_id, &bytes);
+                            });
+                            self.send_harness_results();
+                        }
+                    }
+                    crate::eventsource::EventSourceDrainEvent::Complete {
+                        connection_id,
+                        status,
+                    } => {
+                        if let Some(engine) = self.engine.as_mut() {
+                            engine.dom_mut().mutate(|cx| {
+                                dom_api::event_source_complete(cx, connection_id, status.error);
+                            });
+                            self.send_harness_results();
+                        }
+                    }
+                    crate::eventsource::EventSourceDrainEvent::Pending => {}
+                }
+                true
+            }
+            MainThreadTask::EventSourceLocalEvents => {
+                let completions = self
+                    .thread
+                    .event_sources
+                    .borrow_mut()
+                    .take_local_completions();
+                if let Some(engine) = self.engine.as_mut()
+                    && !completions.is_empty()
+                {
+                    engine.dom_mut().mutate(|cx| {
+                        for (connection_id, status) in completions {
+                            dom_api::event_source_complete(cx, connection_id, status.error);
+                        }
+                    });
+                    self.send_harness_results();
                 }
                 true
             }
@@ -2574,7 +2644,44 @@ impl RenderThread {
                 body,
                 body_pipe,
             } => {
-                if let Some(owner) = self.thread.request_urls.owner(request_id)
+                let es_conn = self
+                    .thread
+                    .event_sources
+                    .borrow()
+                    .connection_for_request(request_id);
+                if let Some(connection_id) = es_conn {
+                    if let Some(engine) = self.engine.as_mut() {
+                        let accepted = engine.dom_mut().mutate(|cx| {
+                            if !dom_api::event_source_response_head(cx, connection_id, *head) {
+                                return false;
+                            }
+                            if !body.is_empty()
+                                && !dom_api::event_source_chunk(cx, connection_id, &body)
+                            {
+                                return false;
+                            }
+                            true
+                        });
+                        if accepted {
+                            let completed = self
+                                .thread
+                                .event_sources
+                                .borrow_mut()
+                                .attach_pipe(connection_id, body_pipe);
+                            if let Some(status) = completed {
+                                engine.dom_mut().mutate(|cx| {
+                                    dom_api::event_source_complete(cx, connection_id, status.error);
+                                });
+                            }
+                        }
+                        self.send_harness_results();
+                    } else {
+                        self.thread
+                            .event_sources
+                            .borrow_mut()
+                            .handle_command(dom::EventSourceCommand::Cancel { connection_id });
+                    }
+                } else if let Some(owner) = self.thread.request_urls.owner(request_id)
                     && let Some(mut active) = self.active_root(owner)
                 {
                     active.did_receive_resource_head(request_id, head, body, body_pipe);
@@ -2585,7 +2692,21 @@ impl RenderThread {
                 worker: None,
                 status,
             } => {
-                if let Some(owner) = self.thread.request_urls.owner(request_id) {
+                if self.thread.event_sources.borrow().owns_request(request_id) {
+                    let completed = self
+                        .thread
+                        .event_sources
+                        .borrow_mut()
+                        .on_complete(request_id, status);
+                    if let Some((connection_id, status)) = completed
+                        && let Some(engine) = self.engine.as_mut()
+                    {
+                        engine.dom_mut().mutate(|cx| {
+                            dom_api::event_source_complete(cx, connection_id, status.error);
+                        });
+                        self.send_harness_results();
+                    }
+                } else if let Some(owner) = self.thread.request_urls.owner(request_id) {
                     if let Some(mut active) = self.active_root(owner) {
                         active.did_receive_resource_complete(request_id, status);
                     } else {

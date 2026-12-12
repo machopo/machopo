@@ -39,6 +39,7 @@ mod clock;
 mod compositing;
 mod crypto_worker;
 mod document;
+mod eventsource;
 mod fetch_stream;
 mod font_data;
 mod font_decoder;

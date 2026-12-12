@@ -164,6 +164,7 @@ const DOCUMENT_END: u8 = 21;
 pub(crate) const FONT_LOADING: u8 = 22;
 pub(crate) const CRYPTO: u8 = 23;
 pub(crate) const WEBSOCKET: u8 = 24;
+pub(crate) const EVENT_SOURCE: u8 = 25;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +200,8 @@ pub enum ElementTaskKind {
     Crypto(u64),
     /// A queued `WebSocket` event (`Cx::pop_websocket_event`) on its target.
     WebSocket,
+    /// A queued `EventSource` task (`Cx::pop_event_source_task_event`) on its target.
+    EventSource,
     /// A step of the window's `navigator.geolocation`'s.
     Geolocation(crate::GeolocationStep),
     /// The window's `navigator.wakeLock`'s permission asked for the
@@ -278,6 +281,9 @@ pub enum NativeAction {
     /// An `XMLHttpRequest`'s `timeout` fired (its `data` holds the generation
     /// token `XhrState::timeout_token`).
     XhrTimeout,
+    /// An `EventSource`'s reconnection delay elapsed (its `data` holds
+    /// `EventSourceState::reconnect_token`).
+    EventSourceReconnect,
 }
 
 impl NativeAction {
@@ -287,6 +293,7 @@ impl NativeAction {
             Self::AbortTimeout => 1,
             Self::OwnerLoad => 2,
             Self::XhrTimeout => 3,
+            Self::EventSourceReconnect => 4,
         }
     }
 
@@ -295,7 +302,8 @@ impl NativeAction {
             0 => Self::SpinRepeat,
             1 => Self::AbortTimeout,
             2 => Self::OwnerLoad,
-            _ => Self::XhrTimeout,
+            3 => Self::XhrTimeout,
+            _ => Self::EventSourceReconnect,
         }
     }
 }
@@ -934,6 +942,7 @@ impl<'gc> Cx<'_, 'gc> {
             FONT_LOADING => ElementTaskKind::FontLoading,
             CRYPTO => ElementTaskKind::Crypto(data),
             WEBSOCKET => ElementTaskKind::WebSocket,
+            EVENT_SOURCE => ElementTaskKind::EventSource,
             GEOLOCATION => ElementTaskKind::Geolocation(match data & 3 {
                 0 => {
                     crate::GeolocationStep::Timer(u32::try_from(data >> 2).expect("a request's id"))

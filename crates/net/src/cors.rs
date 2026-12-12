@@ -9,9 +9,8 @@
 //! the tainted origin) and the CORS-filtered and opaque responses.
 
 use protocol::network::{
-    CredentialsMode, NetError, NetErrorCode, RedirectMode, ReferrerPolicy, RequestDestination,
-    RequestMode, ResourceRequest, ResponseTainting, cors_unsafe_request_header_names,
-    is_cors_safelisted_method,
+    CredentialsMode, NetError, RedirectMode, ReferrerPolicy, RequestDestination, RequestMode,
+    ResourceRequest, ResponseTainting, cors_unsafe_request_header_names, is_cors_safelisted_method,
 };
 use url::Url;
 
@@ -32,7 +31,7 @@ pub(crate) struct Cors<'r> {
 /// A network error of CORS's (Chromium's `net::ERR_FAILED` with a CORS
 /// error status).
 fn blocked(what: impl std::fmt::Display) -> NetError {
-    NetError::new(NetErrorCode::Failed, format!("CORS: {what}"))
+    NetError::cors_blocked(format!("CORS: {what}"))
 }
 
 /// Whether `url` is of the origin serialized as `origin` (never, for an

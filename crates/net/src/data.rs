@@ -35,6 +35,7 @@ pub(crate) fn load(url: &Url) -> LoadResult {
             encoded_headers_length: 0,
             was_fetched_via_cache: false,
             effective_referrer: None,
+            permanent_redirect_url: None,
         },
         encoded_body_length: 0,
         body: body.into(),

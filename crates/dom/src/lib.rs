@@ -59,6 +59,7 @@ mod directionality;
 mod editing;
 pub mod encoding;
 mod event;
+mod eventsource;
 mod execution_context;
 mod fetch;
 mod file_reader;
@@ -171,6 +172,12 @@ pub use event::{
     CustomEventData, ErrorEventData, ErrorInfo, Event, EventFlags, EventState, EventTargetImpl,
     Listener, ListenerFlags, ObjectRef, ObjectRoot, PromiseRejectionEventData, ShadowEntry,
     ShadowPath, TargetRef, TargetRoot,
+};
+pub use eventsource::{
+    DEFAULT_EVENT_SOURCE_RECONNECTION_TIME_MS, EventSourceCommand, EventSourceData,
+    EventSourceParseError, EventSourceParsed, EventSourceParser, EventSourceReadyState,
+    EventSourceState, EventSourceSubmitter, EventSourceTaskEvent, MAX_EVENT_SOURCE_BUFFER_BYTES,
+    MAX_EVENT_SOURCE_LAST_EVENT_ID_BYTES,
 };
 pub use execution_context::ExecutionContext;
 pub use fetch::{
@@ -1267,6 +1274,14 @@ struct Changes {
     websockets_active: std::cell::RefCell<rustc_hash::FxHashMap<u64, Persistent<EventTargetImpl>>>,
     websocket_commands: Cell<Vec<websocket::WebSocketCommand>>,
     websocket_submitter: Option<websocket::WebSocketSubmitter>,
+    /// Active `EventSource` targets keyed by per-`Dom` `connection_id`,
+    /// mirroring each `ExecutionContext::event_sources` strong list for O(1)
+    /// inbound response/chunk delivery.
+    event_source_ids: eventsource::EventSourceIdSource,
+    event_sources_by_connection:
+        std::cell::RefCell<rustc_hash::FxHashMap<u64, Persistent<EventTargetImpl>>>,
+    event_source_commands: Cell<Vec<eventsource::EventSourceCommand>>,
+    event_source_submitter: Option<eventsource::EventSourceSubmitter>,
     /// Placeholder-linked `OffscreenCanvas` objects modified during the current
     /// task that need to commit their latest frame to their `<canvas>`.
     dirty_placeholders: Cell<Option<Persistent<HeapVector<EventTargetImpl>>>>,

@@ -2457,6 +2457,30 @@ pub trait WorkerEngine {
     /// Marks every active `WebSocket` in the worker closed and emits `Abort`.
     fn abort_all_websockets(&mut self);
 
+    /// Installs the callback forwarding validated `EventSource` commands
+    /// immediately to the worker thread's `EventSourceManager`.
+    fn set_event_source_submitter(&mut self, submitter: dom::EventSourceSubmitter);
+
+    /// Delivers `EventSource` response headers onto the worker's DOM.
+    fn event_source_response_head(
+        &mut self,
+        connection_id: u64,
+        head: protocol::network::ResponseHead,
+    ) -> bool;
+
+    /// Delivers a streamed `EventSource` body chunk onto the worker's DOM.
+    fn event_source_chunk(&mut self, connection_id: u64, bytes: &[u8]) -> bool;
+
+    /// Delivers `EventSource` completion (EOF or error) onto the worker's DOM.
+    fn event_source_complete(
+        &mut self,
+        connection_id: u64,
+        error: Option<protocol::network::NetError>,
+    );
+
+    /// Marks every active `EventSource` in the worker closed and emits `Cancel`.
+    fn abort_all_event_sources(&mut self);
+
     /// Runs the DOM task numbered `number` alone, wherever it is in its
     /// queue (a token of its thread's scheduler's), with its microtask
     /// checkpoint: whether it ran (none if it has gone: cancelled, or run).

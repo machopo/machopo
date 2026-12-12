@@ -257,9 +257,15 @@ pub(crate) async fn load(
         .trusted
         .as_ref()
         .map_or_else(Default::default, |trusted| trusted.embedder_policy);
+    let is_event_source = request.event_source.is_some();
+    let mut still_permanent = true;
+    let mut permanent_redirect_url: Option<String> = None;
     // Following redirects here, not in the transport, keeps every hop in
     // one place whatever the transport is.
     for hops in 0..=MAX_REDIRECTS {
+        if is_event_source {
+            check_event_source_security(request, &url)?;
+        }
         // Extract URL userinfo for a single HTTP Basic 401 challenge retry on
         // this hop, then strip it from the URL passed to caches, cookies, the
         // HTTP transport, and `ResponseHead.url` so credentials never leak.
@@ -315,7 +321,14 @@ pub(crate) async fn load(
                 // Its body isn't read (Chromium's isn't either): one that
                 // never ends mustn't stall the request.
                 let answer = transport
-                    .send("OPTIONS", &wire_url, "*/*", &preflight, None)
+                    .send(
+                        "OPTIONS",
+                        &wire_url,
+                        "*/*",
+                        &preflight,
+                        None,
+                        Some(crate::http::DEFAULT_READ_TIMEOUT),
+                    )
                     .await?;
                 cors.check_preflight(&wire_url, &answer, &method, &headers)?;
             }
@@ -344,6 +357,18 @@ pub(crate) async fn load(
             sent.push(("referer".to_owned(), referer.clone()));
         }
         crate::sec_fetch::add_headers(request, &url_chain, &wire_url, &mut sent);
+        if let Some(id) = request
+            .event_source
+            .as_ref()
+            .and_then(|es| es.last_event_id.as_deref())
+            .filter(|id| !id.is_empty())
+        {
+            // Appended after CORS preflight evaluation per HTML §9.2.2
+            // (Chromium's `CorsPreflightPolicy::kPreventPreflight`); UTF-8
+            // octets are isomorphic-encoded as a `ByteString` for wire output.
+            let encoded: String = id.as_bytes().iter().map(|&b| char::from(b)).collect();
+            sent.push(("last-event-id".to_owned(), encoded));
+        }
         let hop_body = upload_body
             .as_ref()
             .map(crate::http::OutgoingBody::Stream)
@@ -434,7 +459,10 @@ pub(crate) async fn load(
                 }
                 // The redirect itself, which the renderer filters.
                 RedirectMode::Manual => {
-                    return Ok(filter(&cors, respond(url, raw, false, hop_referer).await?));
+                    return Ok(filter(
+                        &cors,
+                        respond(url, raw, false, hop_referer, None, false).await?,
+                    ));
                 }
             }
         }
@@ -443,6 +471,11 @@ pub(crate) async fn load(
                 // Followed, so its body isn't read: the cache keeps it as it
                 // is (`DoneReading`).
                 raw.body.done_reading();
+                if still_permanent && matches!(raw.status, 301 | 308) {
+                    permanent_redirect_url = Some(next.to_string());
+                } else {
+                    still_permanent = false;
+                }
                 if let Some(cors) = &mut cors {
                     cors.redirect(&url, &next)?;
                 }
@@ -487,7 +520,18 @@ pub(crate) async fn load(
                 }
             }
             None => {
-                let response = filter(&cors, respond(url, raw, hops > 0, hop_referer).await?);
+                let response = filter(
+                    &cors,
+                    respond(
+                        url,
+                        raw,
+                        hops > 0,
+                        hop_referer,
+                        permanent_redirect_url,
+                        is_event_source,
+                    )
+                    .await?,
+                );
                 return crate::orb::check(request, response).await;
             }
         }
@@ -801,6 +845,42 @@ fn content_type(headers: &[(String, String)]) -> Option<(String, Option<String>)
     found
 }
 
+/// Enforces Fetch §2.9 bad-port blocking and Mixed Content Level 2 for an
+/// `EventSource` hop (initial URL and each redirect target).
+fn check_event_source_security(request: &ResourceRequest, target: &Url) -> Result<(), NetError> {
+    if target
+        .port_or_known_default()
+        .is_some_and(crate::security::is_blocked_port)
+    {
+        return Err(NetError::new(
+            NetErrorCode::BlockedByClient,
+            format!("{target}: blocked port"),
+        ));
+    }
+    let initiator_origin = request.initiator.as_deref().and_then(|s| {
+        if s == "null" {
+            Some(url::Origin::new_opaque())
+        } else {
+            Url::parse(s).ok().map(|u| u.origin())
+        }
+    });
+    let top_frame_origin = request
+        .trusted
+        .as_ref()
+        .and_then(|t| t.top_frame_site.as_deref())
+        .and_then(|s| Url::parse(s).ok())
+        .map(|u| u.origin());
+    if let Some(origin) = initiator_origin
+        && crate::security::is_mixed_content(&origin, top_frame_origin.as_ref(), target)
+    {
+        return Err(NetError::new(
+            NetErrorCode::BlockedByClient,
+            format!("{target}: mixed content"),
+        ));
+    }
+    Ok(())
+}
+
 /// The final response: its head, once its type is known: from
 /// `Content-Type`, or sniffed from the start of its body (Chromium's
 /// `network::URLLoader` sniffs before it gives the head too).
@@ -809,6 +889,8 @@ async fn respond(
     raw: RawResponse,
     redirected: bool,
     effective_referrer: Option<String>,
+    permanent_redirect_url: Option<String>,
+    skip_sniff: bool,
 ) -> Result<Response, NetError> {
     let content_type = content_type(&raw.headers);
     let (mut head, body) = split(
@@ -821,12 +903,14 @@ async fn respond(
     let mut body = Body::http(body);
     (head.mime_type, head.charset) = match content_type {
         Some(parsed) => parsed,
+        None if skip_sniff => (String::new(), None),
         None => {
             let start = body.read_ahead(SNIFF_LENGTH).await?;
             let sniffed = start.get(..SNIFF_LENGTH).unwrap_or(&start);
             (mime::sniff(sniffed).to_owned(), None)
         }
     };
+    head.permanent_redirect_url = permanent_redirect_url;
     Ok(Response {
         head,
         body,
@@ -861,6 +945,7 @@ fn split(
         encoded_headers_length: raw.encoded_headers_length,
         was_fetched_via_cache: raw.from_cache,
         effective_referrer,
+        permanent_redirect_url: None,
     };
     (head, raw.body)
 }

@@ -57,6 +57,10 @@ pub(crate) enum MainThreadTask {
     FetchStreamReadable { stream_id: u64 },
     /// Synthetic local `WebSocket` failure events buffered during a DOM call.
     WebSocketLocalEvents,
+    /// A streaming `EventSource` `ipc::data_pipe` became readable or closed.
+    EventSourceReadable { connection_id: u64 },
+    /// Synthetic local `EventSource` completion events buffered during a DOM call.
+    EventSourceLocalEvents,
     /// From the lazy web font decoder thread: decoded SFNT/TTC bytes for job
     /// `id` (`None` when decoding or validation rejected the payload).
     FontDecoded { id: u64, bytes: Option<Vec<u8>> },
@@ -762,6 +766,22 @@ impl MainThreadScheduler {
         );
     }
 
+    pub(crate) fn post_event_source_readable(&self, connection_id: u64) {
+        let _ = self.post(
+            TaskQueue::Browser,
+            MainThreadTask::EventSourceReadable { connection_id },
+            false,
+        );
+    }
+
+    pub(crate) fn post_event_source_local_events(&self) {
+        let _ = self.post(
+            TaskQueue::Browser,
+            MainThreadTask::EventSourceLocalEvents,
+            false,
+        );
+    }
+
     pub(crate) fn post_font_decoded(&self, id: u64, bytes: Option<Vec<u8>>) {
         let _ = self.post(
             TaskQueue::Browser,
@@ -1348,6 +1368,10 @@ mod tests {
                 format!("fetch stream {stream_id}")
             }
             MainThreadTask::WebSocketLocalEvents => "websocket local events".to_owned(),
+            MainThreadTask::EventSourceReadable { connection_id } => {
+                format!("event source {connection_id}")
+            }
+            MainThreadTask::EventSourceLocalEvents => "event source local events".to_owned(),
             MainThreadTask::FontDecoded { id, .. } => format!("font decoded {id}"),
             MainThreadTask::FontDisplayTimeout { face_id, .. } => {
                 format!("font display timeout {face_id}")
