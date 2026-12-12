@@ -166,6 +166,7 @@ pub(crate) const CRYPTO: u8 = 23;
 pub(crate) const WEBSOCKET: u8 = 24;
 pub(crate) const EVENT_SOURCE: u8 = 25;
 pub(crate) const BROADCAST_CHANNEL: u8 = 26;
+pub(crate) const TOGGLE_EVENT: u8 = 27;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,6 +241,10 @@ pub enum ElementTaskKind {
     /// source), tagged with the form's generation counter so superseded
     /// submissions become no-ops.
     FormNavigation(u64),
+    /// A coalesced `ToggleEvent("toggle", ...)` task (HTML §6.1.3 / `<dialog>`
+    /// & Popover API), tagged with the element's toggle-task generation so
+    /// superseded tasks become no-ops.
+    Toggle(u64),
 }
 
 /// A timer of the UA's own for an element (Blink's `TaskRunnerTimer`s of
@@ -502,6 +507,8 @@ impl<'gc> Cx<'_, 'gc> {
     /// last activation is now, by its own clock.
     pub fn notify_activation(&self, window: Gc<'gc, Window>) {
         window.last_activation.set(self.now_since(Some(window)));
+        let doc = self.window_document(window);
+        self.notify_close_watcher_user_activation(doc);
     }
 
     /// Whether `window` has transient activation (HTML's: activated less
@@ -966,6 +973,7 @@ impl<'gc> Cx<'_, 'gc> {
             PARSE_ON => ElementTaskKind::ParseOn,
             DOCUMENT_END => ElementTaskKind::DocumentEnd,
             FORM_NAVIGATION => ElementTaskKind::FormNavigation(data),
+            TOGGLE_EVENT => ElementTaskKind::Toggle(data),
             INTERSECTION_OBSERVERS => ElementTaskKind::IntersectionObservers,
             STORAGE_EVENT => ElementTaskKind::Storage(
                 self.context_window(context)
@@ -2206,6 +2214,9 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         top_layer: None,
         top_layer_version: Cell::new(0),
         modal_dialog: None,
+        close_watchers: LocalExternal::new(
+            RefCell::new(crate::top_layer::CloseWatcherStack::new()),
+        ),
     }
 }
 

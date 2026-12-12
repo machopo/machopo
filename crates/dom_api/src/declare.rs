@@ -661,7 +661,6 @@ const HTML_ELEMENTS: &[&str] = &[
     "del",
     "details",
     "dfn",
-    "dialog",
     "dir",
     "div",
     "dl",

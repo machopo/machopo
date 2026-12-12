@@ -125,12 +125,15 @@ const TYPE_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::TYPE);
 const LINK_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::LINK);
 const ALINK_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::ALINK);
 const INERT_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::INERT);
+const OPEN_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::OPEN);
+const CLOSEDBY_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::CLOSEDBY);
 
 /// The elements whose sheets are their document's: HTML's and SVG's
 /// `<style>`, and `<link>`.
 const STYLE_ELEMENT: QualifiedName = QualifiedName::html(names::local::STYLE);
 const SVG_STYLE_ELEMENT: QualifiedName = QualifiedName::svg(names::local::STYLE);
 const LINK_ELEMENT: QualifiedName = QualifiedName::html(names::local::LINK);
+const HTML_DIALOG: QualifiedName = QualifiedName::html(names::local::DIALOG);
 
 /// What changed of a node for style since the style phase last looked
 /// (Blink's `NodeFlags` for style recalc), a bit each. A node whose flags
@@ -1611,11 +1614,19 @@ impl<'gc> Cx<'_, 'gc> {
         }
         let autofocus = self.autofocus_bloom();
         let names = self.has_seen(crate::form::NAMES_SEEN);
+        let top_layer = self.has_seen_top_layer();
         // Through its hosts' shadow trees too (DOM's "shadow-including"):
         // they are connected; their ids and sheets are their shadow
         // roots', not the document's.
         self.for_each_shadow_including_inclusive_descendant(node, |at, in_shadow| {
             self.set_flags(at, CONNECTED);
+            if top_layer
+                && self.kind(at) == NodeKind::Element
+                && self.qualified_name(at) == Some(HTML_DIALOG)
+                && self.attribute_value_by_id(at, names::local::OPEN).is_some()
+            {
+                self.ensure_dialog_close_watcher(at);
+            }
             if controls {
                 self.schedule_control_tree(at);
             }
@@ -1859,6 +1870,25 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if name == INERT_ATTRIBUTE && new.is_some() {
             self.see(crate::form::INERT_SEEN);
+        }
+        if element.qualified_name() == HTML_DIALOG {
+            if name == OPEN_ATTRIBUTE {
+                if old.is_some() && new.is_none() {
+                    self.dialog_open_attribute_removed(element);
+                } else if old.is_none() && new.is_some() {
+                    self.see(crate::form::TOP_LAYER_SEEN);
+                    if self.is_connected(element) {
+                        self.ensure_dialog_close_watcher(element);
+                    }
+                }
+            } else if name == CLOSEDBY_ATTRIBUTE
+                && self.is_connected(element)
+                && self
+                    .attribute_value_by_id(element, names::local::OPEN)
+                    .is_some()
+            {
+                self.sync_dialog_close_watcher_enabled(element);
+            }
         }
         if name == DIR_ATTRIBUTE {
             self.dir_changed(element, new);
@@ -2124,6 +2154,8 @@ impl<'gc> Cx<'_, 'gc> {
             self.see(crate::form::LINK_COLORS_SEEN);
         } else if name == INERT_ATTRIBUTE {
             self.see(crate::form::INERT_SEEN);
+        } else if name == OPEN_ATTRIBUTE && element.qualified_name() == HTML_DIALOG {
+            self.see(crate::form::TOP_LAYER_SEEN);
         }
     }
 

@@ -435,12 +435,31 @@ fn is_top_layer_visible<'gc>(dom: Reader<'_, 'gc>, element: NodeRef<'gc>) -> boo
     while let Some(node) = cur {
         match dom.dom.kind(node) {
             NodeKind::Document => return true,
-            NodeKind::Element
-                if dom
-                    .style(node)
-                    .is_none_or(|style| style.display == Display::None) =>
-            {
-                return false;
+            NodeKind::Element => {
+                let Some(style) = dom.style(node) else {
+                    return false;
+                };
+                if style.display == Display::None {
+                    return false;
+                }
+                // Descendants of non-SVG replaced elements (`<img>`, `<canvas>`,
+                // `<iframe>`) or table columns do not generate layout boxes
+                // even when promoted to the top layer. `<svg>` is excluded
+                // because `<svg><foreignObject><dialog>` still renders.
+                if dom.id(node) != dom.id(element)
+                    && (dom.dom.is_img(node)
+                        || dom.dom.is_canvas(node)
+                        || dom.dom.is_iframe(node)
+                        || matches!(
+                            style.display,
+                            Display::Table(
+                                computed_style::TableDisplay::Column
+                                    | computed_style::TableDisplay::ColumnGroup
+                            )
+                        ))
+                {
+                    return false;
+                }
             }
             _ => {}
         }

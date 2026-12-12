@@ -7051,8 +7051,8 @@ eventsource/
 webmessaging/broadcastchannel/
 
 # HTML `inert` attribute (hit-testing, focus, sequential focus navigation,
-# shadow DOM / slots, SVG, form controls, `<label>`, resize handles, and
-# `Selection.toString()`). Excludes tests requiring `<dialog>.showModal()`,
+# shadow DOM / slots, SVG, form controls, `<label>`, resize handles, modal
+# `<dialog>` inertness, and `Selection.toString()`). Excludes tests requiring
 # `requestFullscreen()`, `document.execCommand()`, `window.find()`,
 # `contenteditable` typing, `<frameset>`, `<canvas>` fallback focusability, or
 # interactive scrollbars.
@@ -7071,4 +7071,144 @@ inert/inert-on-slots.html
 inert/inert-pseudo-element-hittest.html
 inert/inert-resize-handle.html
 inert/inert-svg-hittest.html
+inert/inert-with-modal-dialog-001.html
+inert/inert-with-modal-dialog-002.html
 inert/nested-inert-unfocusable.html
+
+# HTML `<dialog>` (`HTMLDialogElement`, top layer, `::backdrop`, `:modal`,
+# `<form method="dialog">`, `ToggleEvent`, `closedBy`, `Escape` / light dismiss,
+# and dialog focus management). Excludes tests requiring Popover API, CSS
+# `overlay`, Invoker Commands (`commandfor`/`command`), `moveBefore()`, touch
+# pointer actions, mouse-drag selection / `document.execCommand()` /
+# `contenteditable` typing, `<object>` / non-pseudo `content: url(...)`
+# replaced elements, `<frameset>`, the cross-frame focus restoration tentative
+# test, or the non-standard `dialog-close-via-attribute.tentative.html`.
+html/semantics/interactive-elements/the-dialog-element/abspos-dialog-layout.html
+html/semantics/interactive-elements/the-dialog-element/backdrop-descendant-selector.html
+html/semantics/interactive-elements/the-dialog-element/backdrop-dynamic-display-none.html
+html/semantics/interactive-elements/the-dialog-element/backdrop-dynamic-style-change.html
+html/semantics/interactive-elements/the-dialog-element/backdrop-in-flow.html
+html/semantics/interactive-elements/the-dialog-element/backdrop-inherits.html
+html/semantics/interactive-elements/the-dialog-element/backdrop-receives-element-events.html
+html/semantics/interactive-elements/the-dialog-element/backdrop-stacking-order.html
+html/semantics/interactive-elements/the-dialog-element/centering.html
+html/semantics/interactive-elements/the-dialog-element/child-sequential-focus.html
+html/semantics/interactive-elements/the-dialog-element/closed-dialog-does-not-block-mouse-events.html
+html/semantics/interactive-elements/the-dialog-element/default-color.html
+html/semantics/interactive-elements/the-dialog-element/dialog-active-document.html
+html/semantics/interactive-elements/the-dialog-element/dialog-audio-video-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-autofocus-just-once.html
+html/semantics/interactive-elements/the-dialog-element/dialog-autofocus-multiple-times.html
+html/semantics/interactive-elements/the-dialog-element/dialog-autofocus.html
+html/semantics/interactive-elements/the-dialog-element/dialog-cancel-events.html
+html/semantics/interactive-elements/the-dialog-element/dialog-cancel-preventDefault.html
+html/semantics/interactive-elements/the-dialog-element/dialog-cancel-with-input.html
+html/semantics/interactive-elements/the-dialog-element/dialog-cancel-with-select.html
+html/semantics/interactive-elements/the-dialog-element/dialog-canceling.html
+html/semantics/interactive-elements/the-dialog-element/dialog-close-event-async.html
+html/semantics/interactive-elements/the-dialog-element/dialog-close-event.html
+html/semantics/interactive-elements/the-dialog-element/dialog-close.html
+html/semantics/interactive-elements/the-dialog-element/dialog-closedby-bounds-clicking.html
+html/semantics/interactive-elements/the-dialog-element/dialog-closedby-corner-cases.html
+html/semantics/interactive-elements/the-dialog-element/dialog-closedby-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-closedby-show-stacked.html
+html/semantics/interactive-elements/the-dialog-element/dialog-closedby-start-open.html
+html/semantics/interactive-elements/the-dialog-element/dialog-closedby.html
+html/semantics/interactive-elements/the-dialog-element/dialog-closewatcher-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-enabled.html
+html/semantics/interactive-elements/the-dialog-element/dialog-focus-previous-outside.html
+html/semantics/interactive-elements/the-dialog-element/dialog-focus-shadow-double-nested.html
+html/semantics/interactive-elements/the-dialog-element/dialog-focus-shadow.html
+html/semantics/interactive-elements/the-dialog-element/dialog-focusability.html
+html/semantics/interactive-elements/the-dialog-element/dialog-focusing-steps-disconnected.html
+html/semantics/interactive-elements/the-dialog-element/dialog-focusing-steps-inert.html
+html/semantics/interactive-elements/the-dialog-element/dialog-focusing-steps-prevent-autofocus.html
+html/semantics/interactive-elements/the-dialog-element/dialog-form-submission-unusual.html
+html/semantics/interactive-elements/the-dialog-element/dialog-form-submission.html
+html/semantics/interactive-elements/the-dialog-element/dialog-inert.html
+html/semantics/interactive-elements/the-dialog-element/dialog-insert-disconnected-node-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-keydown-preventDefault.html
+html/semantics/interactive-elements/the-dialog-element/dialog-light-dismiss-drag.html
+html/semantics/interactive-elements/the-dialog-element/dialog-light-dismiss-pointer-capture.html
+html/semantics/interactive-elements/the-dialog-element/dialog-no-throw-requested-state.html
+html/semantics/interactive-elements/the-dialog-element/dialog-not-in-tree-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-open-2.html
+html/semantics/interactive-elements/the-dialog-element/dialog-open-add-closedby-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-open-pseudo-invalidation.html
+html/semantics/interactive-elements/the-dialog-element/dialog-open.html
+html/semantics/interactive-elements/the-dialog-element/dialog-overlay-re-add-during-transition.html
+html/semantics/interactive-elements/the-dialog-element/dialog-remove-open-attr-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-requestclose-2-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-requestclose-2.html
+html/semantics/interactive-elements/the-dialog-element/dialog-requestclose-3-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-requestclose-3.html
+html/semantics/interactive-elements/the-dialog-element/dialog-requestclose-4-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-requestclose-5-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-requestclose-6-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-requestclose-closedby.tentative.html
+html/semantics/interactive-elements/the-dialog-element/dialog-requestclose-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-requestclose-recurse.html
+html/semantics/interactive-elements/the-dialog-element/dialog-requestclose.html
+html/semantics/interactive-elements/the-dialog-element/dialog-return-value.html
+html/semantics/interactive-elements/the-dialog-element/dialog-setup-cleanup-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-showModal-inert-crash.html
+html/semantics/interactive-elements/the-dialog-element/dialog-showModal-remove.html
+html/semantics/interactive-elements/the-dialog-element/dialog-showModal.html
+html/semantics/interactive-elements/the-dialog-element/dialog-synthetic-keydown.html
+html/semantics/interactive-elements/the-dialog-element/dialogs-with-no-backdrop.html
+html/semantics/interactive-elements/the-dialog-element/dont-share-style-to-top-layer.html
+html/semantics/interactive-elements/the-dialog-element/element-removed-from-top-layer-has-original-position.html
+html/semantics/interactive-elements/the-dialog-element/fixed-position-child-with-contain-ancestor.html
+html/semantics/interactive-elements/the-dialog-element/fixed-position-child-with-fo-ancestor.html
+html/semantics/interactive-elements/the-dialog-element/fixed-position-child-with-transformed-ancestor.tentative.html
+html/semantics/interactive-elements/the-dialog-element/fixed-position-child-with-will-change-ancestor.tentative.html
+html/semantics/interactive-elements/the-dialog-element/focus-after-close.html
+html/semantics/interactive-elements/the-dialog-element/form-submit-dialog-shadow.html
+html/semantics/interactive-elements/the-dialog-element/inert-does-not-match-disabled-selector.html
+html/semantics/interactive-elements/the-dialog-element/inert-inlines.html
+html/semantics/interactive-elements/the-dialog-element/inert-label-focus.html
+html/semantics/interactive-elements/the-dialog-element/inert-node-is-unfocusable.html
+html/semantics/interactive-elements/the-dialog-element/inert-svg-hittest.html
+html/semantics/interactive-elements/the-dialog-element/inertness-with-modal-dialogs-and-iframes.html
+html/semantics/interactive-elements/the-dialog-element/modal-dialog-ancestor-is-inert.html
+html/semantics/interactive-elements/the-dialog-element/modal-dialog-backdrop-opacity.html
+html/semantics/interactive-elements/the-dialog-element/modal-dialog-backdrop.html
+html/semantics/interactive-elements/the-dialog-element/modal-dialog-blocks-mouse-events.html
+html/semantics/interactive-elements/the-dialog-element/modal-dialog-display-contents.html
+html/semantics/interactive-elements/the-dialog-element/modal-dialog-generated-content.html
+html/semantics/interactive-elements/the-dialog-element/modal-dialog-in-iframe.html
+html/semantics/interactive-elements/the-dialog-element/modal-dialog-in-table-column.html
+html/semantics/interactive-elements/the-dialog-element/modal-dialog-in-visibility-hidden.html
+html/semantics/interactive-elements/the-dialog-element/modal-dialog-scroll-height.html
+html/semantics/interactive-elements/the-dialog-element/modal-dialog-sibling.html
+html/semantics/interactive-elements/the-dialog-element/multiple-centered-dialogs.html
+html/semantics/interactive-elements/the-dialog-element/non-modal-canceling.html
+html/semantics/interactive-elements/the-dialog-element/non-modal-dialog-does-not-block-mouse-events.html
+html/semantics/interactive-elements/the-dialog-element/non-modal-dialog-layout.html
+html/semantics/interactive-elements/the-dialog-element/remove-dialog-should-unblock-document.html
+html/semantics/interactive-elements/the-dialog-element/removed-element-is-removed-from-top-layer.html
+html/semantics/interactive-elements/the-dialog-element/show-modal-focusing-steps.html
+html/semantics/interactive-elements/the-dialog-element/showmodal-in-shadow-crash.html
+html/semantics/interactive-elements/the-dialog-element/showmodal-shadow-sibling-frame-crash.html
+html/semantics/interactive-elements/the-dialog-element/simulated-click-inert.html
+html/semantics/interactive-elements/the-dialog-element/submit-dialog-close-event.html
+html/semantics/interactive-elements/the-dialog-element/synthetic-click-inert.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-containing-block.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-display-none.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-nesting.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-parent-clip.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-parent-filter.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-parent-mask.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-parent-opacity.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-parent-overflow-clip.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-parent-overflow-hidden.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-parent-overflow-scroll.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-parent-transform.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-position-relative.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-position-static.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-position.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-removal-invalidates-ua-styles.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-remove-popover-attribute.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-stacking-correct-order-remove-readd.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-stacking-dynamic.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-stacking.tentative.html

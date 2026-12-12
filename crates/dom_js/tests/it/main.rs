@@ -21,6 +21,7 @@ mod cross_origin;
 mod css_style;
 mod custom_elements;
 mod devtools;
+mod dialog;
 mod document_all;
 mod document_domain;
 mod document_write;

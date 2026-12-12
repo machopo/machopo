@@ -182,13 +182,23 @@ fn top_layer_paints_and_hit_tests_above_root_stacking_context_and_respects_inert
                     .find_map(|(k, v)| (v == id).then_some(k))
             })
     };
+    let d1_hit = paint::hit_test(&view, &pre, gfx::PointF::new(50.0, 50.0));
     assert_eq!(
         hit_name(50.0, 50.0).as_deref(),
         Some("d1"),
         "modal dialog escapes ancestor inert; non-modal popover outside modal is inert"
     );
-    // - `(150, 150)`: hits `#d1::backdrop` -> originating element `#d1`!
+    assert!(
+        !d1_hit.hit_backdrop,
+        "hitting #d1's own box must not report hit_backdrop"
+    );
+    // - `(150, 150)`: hits `#d1::backdrop` -> originating element `#d1` with `hit_backdrop: true`!
+    let backdrop_hit = paint::hit_test(&view, &pre, gfx::PointF::new(150.0, 150.0));
     assert_eq!(hit_name(150.0, 150.0).as_deref(), Some("d1"));
+    assert!(
+        backdrop_hit.hit_backdrop,
+        "hitting #d1::backdrop must report hit_backdrop"
+    );
 
     // Close modal `#d1` (leaving `#p2` in top layer): now `#p2` is interactive,
     // `#p2::backdrop` has `pointer-events: none !important`, and `#inert-cover`
@@ -233,4 +243,59 @@ fn top_layer_paints_and_hit_tests_above_root_stacking_context_and_respects_inert
         );
     });
     assert!(!inc.full);
+}
+
+#[test]
+fn top_layer_visibility_skips_iframe_and_table_column_but_keeps_svg_foreign_object() {
+    let mut page = Page::new(
+        r#"<!doctype html>
+        <style>
+          #col { display: table-column; }
+          dialog { display: block; width: 40px; height: 40px; margin: 0; border: 0; padding: 0; }
+        </style>
+        <iframe id="fr"></iframe>
+        <div id="col"><dialog id="d-col" open></dialog></div>
+        <svg width="100" height="100">
+          <foreignObject width="100" height="100">
+            <dialog id="d-fo" open></dialog>
+          </foreignObject>
+        </svg>"#,
+    );
+    let d_col_id = page.id("d-col");
+    let d_fo_id = page.id("d-fo");
+    let fr_id = page.id("fr");
+    let mut d_iframe_id = None;
+    page.change(|cx, doc| {
+        // Insert a `<dialog>` child directly inside `<iframe>` via DOM API
+        // (HTML parser treats iframe contents as raw text).
+        let fr = cx.node_by_id(fr_id).unwrap();
+        let d_iframe = cx.create_element(doc, dom::QualName::html("dialog"));
+        cx.set_attribute(d_iframe, "open", "");
+        cx.append_child(fr, d_iframe).unwrap();
+        d_iframe_id = Some(cx.node_id(d_iframe));
+
+        let d_col = cx.node_by_id(d_col_id).unwrap();
+        let d_fo = cx.node_by_id(d_fo_id).unwrap();
+        cx.add_to_top_layer(doc, d_iframe);
+        cx.set_modal_dialog(doc, d_iframe, true);
+        cx.add_to_top_layer(doc, d_col);
+        cx.set_modal_dialog(doc, d_col, true);
+        cx.add_to_top_layer(doc, d_fo);
+        cx.set_modal_dialog(doc, d_fo, true);
+    });
+    let d_iframe_id = d_iframe_id.unwrap();
+    let view = page.lay_out(VIEWPORT);
+    let top_ids: Vec<_> = view.top_layer.iter().filter_map(|f| f.node).collect();
+    assert!(
+        !top_ids.contains(&d_iframe_id),
+        "top-layer dialog inside <iframe> must not generate a layout box"
+    );
+    assert!(
+        !top_ids.contains(&d_col_id),
+        "top-layer dialog inside display:table-column must not generate a layout box"
+    );
+    assert!(
+        top_ids.contains(&d_fo_id),
+        "top-layer dialog inside <svg><foreignObject> must still generate a layout box"
+    );
 }

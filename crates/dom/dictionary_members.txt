@@ -122,9 +122,11 @@ movementX
 movementY
 multiEntry
 name
+newState
 newURL
 newValue
 newVersion
+oldState
 oldURL
 oldValue
 oldVersion
@@ -157,6 +159,7 @@ serializable
 shiftKey
 signal
 slotAssignment
+source
 start
 startTime
 state

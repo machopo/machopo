@@ -165,6 +165,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "HTMLDataListElement",
             "HTMLProgressElement",
             "HTMLMeterElement",
+            "HTMLDialogElement",
             "CustomElementRegistry",
             "StyleSheet",
             "CSSStyleSheet",
@@ -317,6 +318,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "FormDataEvent",
             "FormData",
             "SubmitEvent",
+            "ToggleEvent",
             "DOMStringList",
             "IDBVersionChangeEvent",
             "IDBKeyRange",
@@ -496,6 +498,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "FormDataEvent"
                 | "FormData"
                 | "SubmitEvent"
+                | "ToggleEvent"
                 | "AbstractRange"
                 | "StaticRange"
                 | "Range"

@@ -2482,6 +2482,7 @@ impl FrameView {
         dom_api::Hit {
             element: hit.node,
             text: hit.text,
+            hit_backdrop: hit.hit_backdrop,
         }
     }
 

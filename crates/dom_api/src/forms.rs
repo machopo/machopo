@@ -630,6 +630,33 @@ pub(crate) fn submit_form<H: ScriptHost>(
     };
 
     let document = host.read(|cx| cx.root(cx.document_of(form.get(cx.gc))));
+
+    // HTML §4.10.21.3: `<form method="dialog">` closes its nearest same-tree
+    // ancestor `<dialog>` synchronously without triggering navigation.
+    let dialog_submit = host.read(|cx| {
+        let form_node = form.get(cx.gc);
+        if !form_can_submit(cx, form_node) {
+            return None;
+        }
+        let sub_node = submitter.map(|s| s.get(cx.gc));
+        let method = sub_node
+            .and_then(|sub| enumerated_keyword(cx, sub, names::local::FORMMETHOD, METHODS, "get"))
+            .or_else(|| enumerated_keyword(cx, form_node, names::local::METHOD, METHODS, "get"))
+            .unwrap_or("get");
+        if method != "dialog" {
+            return None;
+        }
+        let dialog = crate::dialog::ancestor_dialog_for_form(cx, form_node).map(|d| cx.root(d));
+        let result = crate::dialog::form_dialog_return_value(cx, sub_node);
+        Some((dialog, result))
+    });
+    if let Some((dialog, result)) = dialog_submit {
+        if let Some(dialog) = dialog {
+            crate::dialog::close_dialog(host, &dialog, result, None);
+        }
+        return;
+    }
+
     let related = host.related_top_documents(&document);
     let related_remote = host.related_remote_windows(&document);
 

@@ -1,14 +1,197 @@
 //! Document top layer stack (Fullscreen / CSS Position 4 / HTML `<dialog>` and
-//! Popover API, Blink's `Document::top_layer_elements_`) and per-document
+//! Popover API, Blink's `Document::top_layer_elements_`), per-document
 //! inertness (`inert` attribute and modal dialog blocking, Blink's
-//! `Document::ActiveModalDialog`).
+//! `Document::ActiveModalDialog`), `ToggleEventData`, and the internal close
+//! request stack (HTML §6.6.7 close watcher manager, Blink's
+//! `CloseWatcher::WatcherStack`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
-use elise::{Gc, GcObject, HeapVector};
+use elise::{Gc, GcObject, HeapVector, LocalExternal, Member};
 
 use crate::style::AttributeChanges;
-use crate::{Cx, Node, NodeKind, NodeRef, names, sites};
+use crate::{Cx, DomString, Event, Node, NodeId, NodeKind, NodeRef, names, sites};
+
+/// Toggle state reported by `ToggleEvent` (`"closed"` / `"open"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToggleState {
+    Closed,
+    Open,
+}
+
+impl ToggleState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Open => "open",
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Closed => 1,
+            Self::Open => 2,
+        }
+    }
+
+    fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Closed),
+            2 => Some(Self::Open),
+            _ => None,
+        }
+    }
+}
+
+/// Computed `closedby` state of an HTML `<dialog>` element (HTML §4.11.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogClosedBy {
+    Any,
+    CloseRequest,
+    None,
+}
+
+impl DialogClosedBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::CloseRequest => "closerequest",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Readonly payload attached to `Event::data` for `ToggleEvent` (HTML §6.1.3 /
+/// Blink's `ToggleEvent`).
+#[derive(GcObject)]
+pub struct ToggleEventData {
+    old_state: LocalExternal<DomString>,
+    new_state: LocalExternal<DomString>,
+    source: Member<Node>,
+}
+
+/// Element kind tracked by an entry in [`CloseWatcherStack`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseWatcherTarget {
+    Dialog(NodeId),
+    Popover(NodeId),
+}
+
+/// Snapshot of a single close-watcher entry: `(watcher_id, target, enabled)`.
+pub type CloseWatcherEntryInfo = (u64, CloseWatcherTarget, bool);
+
+#[derive(Debug, Clone, Copy)]
+struct CloseWatcherEntry {
+    id: u64,
+    target: CloseWatcherTarget,
+    enabled: bool,
+}
+
+/// Per-document internal close-request stack implementing HTML §6.6.7 close
+/// watcher grouping and user-activation abuse prevention without exposing
+/// `window.CloseWatcher` to script.
+pub(crate) struct CloseWatcherStack {
+    groups: Vec<Vec<CloseWatcherEntry>>,
+    allowed_groups: usize,
+    next_user_interaction_allows_group: bool,
+    next_id: u64,
+}
+
+impl CloseWatcherStack {
+    pub(crate) fn new() -> Self {
+        Self {
+            groups: Vec::new(),
+            allowed_groups: 1,
+            next_user_interaction_allows_group: true,
+            next_id: 0,
+        }
+    }
+
+    fn notify_user_activation(&mut self) {
+        if self.next_user_interaction_allows_group {
+            self.allowed_groups = self.allowed_groups.saturating_add(1);
+            self.next_user_interaction_allows_group = false;
+        }
+    }
+
+    fn establish(&mut self, target: CloseWatcherTarget, enabled: bool) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        let id = self.next_id;
+        let entry = CloseWatcherEntry {
+            id,
+            target,
+            enabled,
+        };
+        if self.groups.len() < self.allowed_groups {
+            self.groups.push(vec![entry]);
+        } else if let Some(last) = self.groups.last_mut() {
+            last.push(entry);
+        } else {
+            self.groups.push(vec![entry]);
+        }
+        self.next_user_interaction_allows_group = true;
+        id
+    }
+
+    fn set_enabled(&mut self, id: u64, enabled: bool) {
+        for group in &mut self.groups {
+            for entry in group {
+                if entry.id == id {
+                    entry.enabled = enabled;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn destroy(&mut self, id: u64) {
+        for group_idx in 0..self.groups.len() {
+            if let Some(pos) = self.groups[group_idx].iter().position(|e| e.id == id) {
+                self.groups[group_idx].remove(pos);
+                if self.groups[group_idx].is_empty() {
+                    self.groups.remove(group_idx);
+                }
+                return;
+            }
+        }
+    }
+
+    fn is_live(&self, id: u64) -> bool {
+        self.groups
+            .iter()
+            .any(|group| group.iter().any(|entry| entry.id == id))
+    }
+
+    /// Consumes a user close request (`Escape` or light dismiss) against the
+    /// topmost group, returning `(entries_in_reverse_order, can_prevent_close)`.
+    fn begin_close_request(&mut self) -> Option<(Vec<CloseWatcherEntryInfo>, bool)> {
+        let top = self.groups.last()?;
+        let can_prevent_close = self.groups.len() < self.allowed_groups;
+        let entries: Vec<CloseWatcherEntryInfo> = top
+            .iter()
+            .rev()
+            .map(|entry| (entry.id, entry.target, entry.enabled))
+            .collect();
+        if self.allowed_groups > 1 {
+            self.allowed_groups = self.allowed_groups.saturating_sub(1);
+        }
+        self.next_user_interaction_allows_group = true;
+        Some((entries, can_prevent_close))
+    }
+
+    /// Returns the topmost dialog entry in the topmost group if there is one
+    /// (used by `<dialog closedby="any">` light dismiss so an inner
+    /// `closedby="none"` dialog blocks an outer `closedby="any"` dialog).
+    fn topmost_entry(&self) -> Option<CloseWatcherEntryInfo> {
+        self.groups
+            .last()
+            .and_then(|group| group.last())
+            .map(|entry| (entry.id, entry.target, entry.enabled))
+    }
+}
 
 /// Lazily allocated per-element top layer / dialog / popover state attached to
 /// `ElementData::top_layer`.
@@ -17,6 +200,25 @@ pub(crate) struct TopLayerData {
     pub(crate) in_top_layer: Cell<bool>,
     pub(crate) is_modal: Cell<bool>,
     pub(crate) popover_open: Cell<bool>,
+    /// `<dialog>`'s `returnValue` (HTML §4.11.4).
+    pub(crate) return_value: LocalExternal<RefCell<DomString>>,
+    /// Element focused before `<dialog>` / popover opened (cleared on close or
+    /// disconnect).
+    pub(crate) previously_focused: Member<Node>,
+    /// Original `oldState` of a queued coalesced `toggle` event task
+    /// (0 = none, 1 = Closed, 2 = Open).
+    pub(crate) pending_toggle_old_state: Cell<u8>,
+    /// Latest `newState` of a queued coalesced `toggle` event task
+    /// (0 = none, 1 = Closed, 2 = Open).
+    pub(crate) pending_toggle_new_state: Cell<u8>,
+    /// Latest `source` element of a queued coalesced `toggle` event task.
+    pub(crate) pending_toggle_source: Member<Node>,
+    /// Monotonic generation identifying the latest queued `toggle` task.
+    pub(crate) pending_toggle_generation: Cell<u64>,
+    /// Active close-watcher entry ID in `DocumentData::close_watchers` (0 = none).
+    pub(crate) close_watcher_id: Cell<u64>,
+    /// Re-entrancy guard while `<dialog>.requestClose()` is dispatching `cancel`.
+    pub(crate) requesting_close: Cell<bool>,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -32,6 +234,14 @@ impl<'gc> Cx<'_, 'gc> {
                 in_top_layer: Cell::new(false),
                 is_modal: Cell::new(false),
                 popover_open: Cell::new(false),
+                return_value: LocalExternal::new(RefCell::new(DomString::new(""))),
+                previously_focused: None,
+                pending_toggle_old_state: Cell::new(0),
+                pending_toggle_new_state: Cell::new(0),
+                pending_toggle_source: None,
+                pending_toggle_generation: Cell::new(0),
+                close_watcher_id: Cell::new(0),
+                requesting_close: Cell::new(false),
             },
         );
         ed.top_layer.set(self.gc, Some(data));
@@ -42,13 +252,354 @@ impl<'gc> Cx<'_, 'gc> {
         self.existing_element_data(element)?.top_layer.get(self.gc)
     }
 
+    // --- ToggleEvent ---------------------------------------------------------
+
+    /// Attaches `ToggleEvent` readonly fields to `event`.
+    pub fn set_toggle_event_data(
+        &self,
+        event: Gc<'gc, Event>,
+        old_state: DomString,
+        new_state: DomString,
+        source: Option<NodeRef<'gc>>,
+    ) {
+        let data = self.gc.alloc_in(
+            &sites::OTHER,
+            ToggleEventDataInit {
+                old_state: LocalExternal::new(old_state),
+                new_state: LocalExternal::new(new_state),
+                source,
+            },
+        );
+        event.data.set(self.gc, Some(data.erase()));
+    }
+
+    /// Whether `event` carries [`ToggleEventData`].
+    pub fn is_toggle_event(&self, event: Gc<'gc, Event>) -> bool {
+        event
+            .data
+            .get(self.gc)
+            .and_then(|data| data.downcast::<ToggleEventData>())
+            .is_some()
+    }
+
+    /// `ToggleEvent.oldState`.
+    pub fn toggle_event_old_state(&self, event: Gc<'gc, Event>) -> Option<DomString> {
+        let data = event.data.get(self.gc)?.downcast::<ToggleEventData>()?;
+        Some(data.into_ref().old_state.clone())
+    }
+
+    /// `ToggleEvent.newState`.
+    pub fn toggle_event_new_state(&self, event: Gc<'gc, Event>) -> Option<DomString> {
+        let data = event.data.get(self.gc)?.downcast::<ToggleEventData>()?;
+        Some(data.into_ref().new_state.clone())
+    }
+
+    /// `ToggleEvent.source` (before shadow retargeting).
+    pub fn toggle_event_source(&self, event: Gc<'gc, Event>) -> Option<NodeRef<'gc>> {
+        let data = event.data.get(self.gc)?.downcast::<ToggleEventData>()?;
+        data.source.get(self.gc)
+    }
+
+    // --- Dialog / Popover per-element state ----------------------------------
+
+    /// `<dialog>.returnValue` (empty string if never set).
+    pub fn dialog_return_value(&self, element: NodeRef<'gc>) -> DomString {
+        self.existing_top_layer_data(element).map_or_else(
+            || DomString::new(""),
+            |data| data.return_value.borrow().clone(),
+        )
+    }
+
+    /// Sets `<dialog>.returnValue`.
+    pub fn set_dialog_return_value(&self, element: NodeRef<'gc>, value: DomString) {
+        let data = self.top_layer_data(element);
+        *data.return_value.borrow_mut() = value;
+    }
+
+    /// Whether `element` is currently dispatching `cancel` inside `requestClose`.
+    pub fn is_requesting_close(&self, element: NodeRef<'gc>) -> bool {
+        self.existing_top_layer_data(element)
+            .is_some_and(|data| data.requesting_close.get())
+    }
+
+    /// Updates the `requestClose` re-entrancy guard for `element`.
+    pub fn set_requesting_close(&self, element: NodeRef<'gc>, requesting: bool) {
+        if !requesting && self.existing_top_layer_data(element).is_none() {
+            return;
+        }
+        self.top_layer_data(element)
+            .requesting_close
+            .set(requesting);
+    }
+
+    /// Returns the live previously-focused element stored on `element`, if any.
+    pub fn previously_focused(&self, element: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        self.existing_top_layer_data(element)?
+            .previously_focused
+            .get(self.gc)
+    }
+
+    /// Stores (or clears) the previously-focused element for `element`.
+    pub fn set_previously_focused(&self, element: NodeRef<'gc>, target: Option<NodeRef<'gc>>) {
+        if target.is_none() && self.existing_top_layer_data(element).is_none() {
+            return;
+        }
+        self.top_layer_data(element)
+            .previously_focused
+            .set(self.gc, target);
+    }
+
+    /// Starts or coalesces a queued `toggle` task for `element`. If a task is
+    /// already pending, preserves its original `oldState`, updates `newState`
+    /// and `source`, and bumps generation so earlier queued tasks become no-ops.
+    pub fn begin_toggle_task(
+        &self,
+        element: NodeRef<'gc>,
+        old_state: ToggleState,
+        new_state: ToggleState,
+        source: Option<NodeRef<'gc>>,
+    ) -> (ToggleState, u64) {
+        let data = self.top_layer_data(element);
+        let effective_old = match ToggleState::from_u8(data.pending_toggle_old_state.get()) {
+            Some(existing) => existing,
+            None => {
+                data.pending_toggle_old_state.set(old_state.to_u8());
+                old_state
+            }
+        };
+        data.pending_toggle_new_state.set(new_state.to_u8());
+        data.pending_toggle_source.set(self.gc, source);
+        let generation = data.pending_toggle_generation.get().wrapping_add(1);
+        data.pending_toggle_generation.set(generation);
+        (effective_old, generation)
+    }
+
+    /// Queues (or coalesces) an element task to fire a `ToggleEvent("toggle")`
+    /// on `element` in its document's window.
+    pub fn queue_toggle_event_task(
+        &self,
+        element: NodeRef<'gc>,
+        old_state: ToggleState,
+        new_state: ToggleState,
+        source: Option<NodeRef<'gc>>,
+    ) {
+        let (_, generation) = self.begin_toggle_task(element, old_state, new_state, source);
+        let Some(window) = self.window_of(self.document_of(element)) else {
+            return;
+        };
+        self.push_element_task(
+            window,
+            element,
+            names::event::TOGGLE,
+            crate::window::TOGGLE_EVENT,
+            generation,
+        );
+    }
+
+    /// Claims a queued `toggle` task if `generation` is still the latest one
+    /// for `element`, returning `(oldState, newState, source)`.
+    pub fn take_toggle_task(
+        &self,
+        element: NodeRef<'gc>,
+        generation: u64,
+    ) -> Option<(ToggleState, ToggleState, Option<NodeRef<'gc>>)> {
+        let data = self.existing_top_layer_data(element)?;
+        if data.pending_toggle_generation.get() != generation {
+            return None;
+        }
+        let old = ToggleState::from_u8(data.pending_toggle_old_state.replace(0))?;
+        let new = ToggleState::from_u8(data.pending_toggle_new_state.replace(0))?;
+        let source = data.pending_toggle_source.get(self.gc);
+        data.pending_toggle_source.set(self.gc, None);
+        Some((old, new, source))
+    }
+
+    /// Cancels any pending queued `toggle` task for `element`.
+    pub fn clear_toggle_task(&self, element: NodeRef<'gc>) {
+        if let Some(data) = self.existing_top_layer_data(element) {
+            data.pending_toggle_old_state.set(0);
+            data.pending_toggle_new_state.set(0);
+            data.pending_toggle_source.set(self.gc, None);
+            data.pending_toggle_generation
+                .set(data.pending_toggle_generation.get().wrapping_add(1));
+        }
+    }
+
+    /// Computes `<dialog>`'s effective `closedby` state (HTML §4.11.4):
+    /// explicit `"any"` / `"closerequest"` / `"none"` (ASCII case-insensitive),
+    /// otherwise Auto -> `CloseRequest` while modal and `None` otherwise.
+    pub fn dialog_closed_by_state(&self, element: NodeRef<'gc>) -> DialogClosedBy {
+        if let Some(raw) = self.attribute_value_by_id(element, names::local::CLOSEDBY) {
+            let value = raw.borrow();
+            let s = value.to_str();
+            if s.eq_ignore_ascii_case("any") {
+                return DialogClosedBy::Any;
+            }
+            if s.eq_ignore_ascii_case("closerequest") {
+                return DialogClosedBy::CloseRequest;
+            }
+            if s.eq_ignore_ascii_case("none") {
+                return DialogClosedBy::None;
+            }
+        }
+        if self.is_modal_dialog(element) {
+            DialogClosedBy::CloseRequest
+        } else {
+            DialogClosedBy::None
+        }
+    }
+
+    // --- Internal CloseWatcherStack ------------------------------------------
+
+    /// Notifies `document`'s internal close-request stack of a user activation
+    /// (HTML §6.6.7 "notify close watcher manager about user activation").
+    pub(crate) fn notify_close_watcher_user_activation(&self, document: NodeRef<'gc>) {
+        if let Some(doc_data) = self.document_data(document) {
+            doc_data
+                .close_watchers
+                .borrow_mut()
+                .notify_user_activation();
+        }
+    }
+
+    /// Establishes a close watcher for `element` in `document` (destroying any
+    /// previous one held by `element`).
+    pub fn establish_close_watcher(
+        &self,
+        document: NodeRef<'gc>,
+        element: NodeRef<'gc>,
+        target: CloseWatcherTarget,
+        enabled: bool,
+    ) -> u64 {
+        self.destroy_close_watcher(document, element);
+        let doc_data = self.ensure_document_data(document);
+        let id = doc_data
+            .close_watchers
+            .borrow_mut()
+            .establish(target, enabled);
+        self.top_layer_data(element).close_watcher_id.set(id);
+        self.see(crate::form::TOP_LAYER_SEEN);
+        id
+    }
+
+    /// Updates the `enabled` state of `element`'s active close watcher, if any.
+    pub fn set_close_watcher_enabled(
+        &self,
+        document: NodeRef<'gc>,
+        element: NodeRef<'gc>,
+        enabled: bool,
+    ) {
+        let Some(data) = self.existing_top_layer_data(element) else {
+            return;
+        };
+        let id = data.close_watcher_id.get();
+        if id == 0 {
+            return;
+        }
+        if let Some(doc_data) = self.document_data(document) {
+            doc_data
+                .close_watchers
+                .borrow_mut()
+                .set_enabled(id, enabled);
+        }
+    }
+
+    /// Destroys `element`'s active close watcher in `document`, if any.
+    pub fn destroy_close_watcher(&self, document: NodeRef<'gc>, element: NodeRef<'gc>) {
+        let Some(data) = self.existing_top_layer_data(element) else {
+            return;
+        };
+        let id = data.close_watcher_id.replace(0);
+        if id == 0 {
+            return;
+        }
+        if let Some(doc_data) = self.document_data(document) {
+            doc_data.close_watchers.borrow_mut().destroy(id);
+        }
+    }
+
+    /// Whether close watcher `id` is still live in `document`.
+    pub fn is_close_watcher_live(&self, document: NodeRef<'gc>, id: u64) -> bool {
+        if id == 0 {
+            return false;
+        }
+        self.document_data(document)
+            .is_some_and(|doc_data| doc_data.close_watchers.borrow().is_live(id))
+    }
+
+    /// Consumes a close request against `document`'s topmost close-watcher
+    /// group, returning `(entries_in_reverse_order, can_prevent_close)`.
+    pub fn begin_close_watcher_request(
+        &self,
+        document: NodeRef<'gc>,
+    ) -> Option<(Vec<CloseWatcherEntryInfo>, bool)> {
+        let doc_data = self.document_data(document)?;
+        doc_data.close_watchers.borrow_mut().begin_close_request()
+    }
+
+    /// Returns the topmost close-watcher entry in `document`, if any (without
+    /// consuming user activation).
+    pub fn topmost_close_watcher(&self, document: NodeRef<'gc>) -> Option<CloseWatcherEntryInfo> {
+        let doc_data = self.document_data(document)?;
+        doc_data.close_watchers.borrow().topmost_entry()
+    }
+
+    /// Ensures a connected open `<dialog>` has an active close watcher matching
+    /// its computed `closedby` state.
+    pub fn ensure_dialog_close_watcher(&self, dialog: NodeRef<'gc>) {
+        if !self.is_connected(dialog) {
+            return;
+        }
+        let document = self.document_of(dialog);
+        let enabled = self.dialog_closed_by_state(dialog) != DialogClosedBy::None;
+        let existing_id = self
+            .existing_top_layer_data(dialog)
+            .map_or(0, |data| data.close_watcher_id.get());
+        if existing_id != 0 && self.is_close_watcher_live(document, existing_id) {
+            self.set_close_watcher_enabled(document, dialog, enabled);
+            return;
+        }
+        let target = CloseWatcherTarget::Dialog(self.node_id(dialog));
+        self.establish_close_watcher(document, dialog, target, enabled);
+    }
+
+    /// Synchronizes an open `<dialog>`'s close watcher `enabled` flag after its
+    /// `closedby` attribute or modal state changed.
+    pub fn sync_dialog_close_watcher_enabled(&self, dialog: NodeRef<'gc>) {
+        let document = self.document_of(dialog);
+        let enabled = self.dialog_closed_by_state(dialog) != DialogClosedBy::None;
+        self.set_close_watcher_enabled(document, dialog, enabled);
+    }
+
+    /// Cleans up modal / top-layer / close-watcher state when `<dialog>`'s
+    /// `open` attribute is removed directly (`dialog.open = false` /
+    /// `removeAttribute("open")` / `close()`). Does not fire events.
+    pub(crate) fn dialog_open_attribute_removed(&self, dialog: NodeRef<'gc>) {
+        let document = self.document_of(dialog);
+        self.destroy_close_watcher(document, dialog);
+        if let Some(data) = self.existing_top_layer_data(dialog) {
+            data.previously_focused.set(self.gc, None);
+            data.requesting_close.set(false);
+            if data.in_top_layer.get() {
+                let _ = self.remove_from_top_layer(document, dialog);
+            } else if data.is_modal.get() {
+                data.is_modal.set(false);
+                self.state_changed(dialog, AttributeChanges::MODAL);
+                self.sync_topmost_modal_dialog(document);
+            }
+        }
+    }
+
+    // --- Top Layer stack -----------------------------------------------------
+
     /// Whether any element in this DOM has ever carried an `inert` attribute.
     #[inline]
     pub fn has_seen_inert(&self) -> bool {
         self.has_seen(crate::form::INERT_SEEN)
     }
 
-    /// Whether any element in this DOM has ever entered a document's top layer.
+    /// Whether any element in this DOM has ever entered a document's top layer
+    /// or established a `<dialog>` close watcher.
     #[inline]
     pub fn has_seen_top_layer(&self) -> bool {
         self.has_seen(crate::form::TOP_LAYER_SEEN)
@@ -226,6 +777,7 @@ impl<'gc> Cx<'_, 'gc> {
         }
         self.state_changed(element, AttributeChanges::MODAL);
         self.sync_topmost_modal_dialog(document);
+        self.sync_dialog_close_watcher_enabled(element);
     }
 
     /// Updates `element`'s `:popover-open` (and `:open`) state.
@@ -291,12 +843,15 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// Cleans up top-layer / modal / popover state when a connected node is
-    /// removed from `document`.
+    /// Cleans up top-layer / modal / popover / close-watcher state when a
+    /// connected node is removed from `document`.
     pub(crate) fn top_layer_node_removed(&self, document: NodeRef<'gc>, node: NodeRef<'gc>) {
         let Some(data) = self.existing_top_layer_data(node) else {
             return;
         };
+        self.destroy_close_watcher(document, node);
+        data.previously_focused.set(self.gc, None);
+        data.requesting_close.set(false);
         if data.popover_open.get() {
             data.popover_open.set(false);
         }
@@ -304,6 +859,7 @@ impl<'gc> Cx<'_, 'gc> {
             let _ = self.remove_from_top_layer(document, node);
         } else if data.is_modal.get() {
             data.is_modal.set(false);
+            self.state_changed(node, AttributeChanges::MODAL);
             self.sync_topmost_modal_dialog(document);
         }
     }
@@ -367,7 +923,11 @@ impl<'gc> Cx<'_, 'gc> {
 mod tests {
     use elise::Gc;
 
-    use crate::{Dom, QualName, ShadowRootInit, ShadowRootMode, SlotAssignmentMode, StyleFlags};
+    use super::{CloseWatcherTarget, DialogClosedBy, ToggleState};
+    use crate::{
+        Dom, DomString, EventFlags, QualName, ShadowRootInit, ShadowRootMode, SlotAssignmentMode,
+        StyleFlags, names,
+    };
 
     fn svg_name(local: &str) -> QualName<'_> {
         QualName {
@@ -564,6 +1124,130 @@ mod tests {
             assert!(cx.topmost_modal_dialog(doc).is_none());
             assert!(!cx.is_inert(outside));
             assert!(cx.is_inert(dialog1)); // still under `wrapper[inert]`
+        });
+    }
+
+    #[test]
+    fn close_watcher_grouping_abuse_prevention_and_dialog_state() {
+        let mut dom = Dom::new();
+        dom.mutate(|cx| {
+            let doc = cx.create_document(true);
+            let window = cx.create_window(doc);
+            let html = cx.create_element(doc, QualName::html("html"));
+            let body = cx.create_element(doc, QualName::html("body"));
+            let d1 = cx.create_element(doc, QualName::html("dialog"));
+            let d2 = cx.create_element(doc, QualName::html("dialog"));
+            let btn = cx.create_element(doc, QualName::html("button"));
+            cx.append_child(doc, html).unwrap();
+            cx.append_child(html, body).unwrap();
+            cx.append_child(body, d1).unwrap();
+            cx.append_child(body, d2).unwrap();
+            cx.append_child(body, btn).unwrap();
+
+            // `closedby` computation: auto is `none` while non-modal, `closerequest` while modal.
+            assert_eq!(cx.dialog_closed_by_state(d1), DialogClosedBy::None);
+            cx.add_to_top_layer(doc, d1);
+            cx.set_modal_dialog(doc, d1, true);
+            assert_eq!(cx.dialog_closed_by_state(d1), DialogClosedBy::CloseRequest);
+            cx.set_attribute(d1, "closedby", "AnY");
+            assert_eq!(cx.dialog_closed_by_state(d1), DialogClosedBy::Any);
+            cx.set_attribute(d1, "closedby", "NoNe");
+            assert_eq!(cx.dialog_closed_by_state(d1), DialogClosedBy::None);
+            cx.remove_attribute(d1, "closedby");
+            cx.remove_from_top_layer(doc, d1);
+
+            // ToggleEventData round-trip and toggle task coalescing.
+            let event = cx.create_event(names::event::TOGGLE, EventFlags::default(), None);
+            assert!(!cx.is_toggle_event(event));
+            cx.set_toggle_event_data(
+                event,
+                DomString::new("closed"),
+                DomString::new("open"),
+                Some(btn),
+            );
+            assert!(cx.is_toggle_event(event));
+            assert_eq!(cx.toggle_event_old_state(event).unwrap().to_str(), "closed");
+            assert_eq!(cx.toggle_event_new_state(event).unwrap().to_str(), "open");
+            assert!(
+                cx.toggle_event_source(event)
+                    .is_some_and(|src| Gc::ptr_eq(src, btn))
+            );
+            let (old1, gen1) =
+                cx.begin_toggle_task(d1, ToggleState::Closed, ToggleState::Open, Some(btn));
+            let (old2, gen2) =
+                cx.begin_toggle_task(d1, ToggleState::Open, ToggleState::Closed, None);
+            assert_eq!(old1, ToggleState::Closed);
+            assert_eq!(
+                old2,
+                ToggleState::Closed,
+                "coalesced task preserves initial oldState"
+            );
+            assert!(cx.take_toggle_task(d1, gen1).is_none());
+            let (old, new, source) = cx.take_toggle_task(d1, gen2).unwrap();
+            assert_eq!(old, ToggleState::Closed);
+            assert_eq!(new, ToggleState::Closed);
+            assert!(source.is_none());
+
+            // Without user activation, two watchers merge into 1 group and cannot prevent close.
+            let w1 = cx.establish_close_watcher(
+                doc,
+                d1,
+                CloseWatcherTarget::Dialog(cx.node_id(d1)),
+                true,
+            );
+            let w2 = cx.establish_close_watcher(
+                doc,
+                d2,
+                CloseWatcherTarget::Dialog(cx.node_id(d2)),
+                true,
+            );
+            let (entries, can_prevent) = cx.begin_close_watcher_request(doc).unwrap();
+            assert!(!can_prevent);
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].0, w2);
+            assert_eq!(entries[1].0, w1);
+            cx.destroy_close_watcher(doc, d1);
+            cx.destroy_close_watcher(doc, d2);
+
+            // With user activation between opens, each gets its own group and can prevent close.
+            cx.notify_activation(window);
+            let w1 = cx.establish_close_watcher(
+                doc,
+                d1,
+                CloseWatcherTarget::Dialog(cx.node_id(d1)),
+                true,
+            );
+            cx.notify_activation(window);
+            let w2 = cx.establish_close_watcher(
+                doc,
+                d2,
+                CloseWatcherTarget::Dialog(cx.node_id(d2)),
+                false,
+            );
+            let (entries, can_prevent) = cx.begin_close_watcher_request(doc).unwrap();
+            assert!(can_prevent);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(
+                entries[0],
+                (w2, CloseWatcherTarget::Dialog(cx.node_id(d2)), false)
+            );
+            // Destroying `d2`'s watcher exposes `d1` again.
+            cx.destroy_close_watcher(doc, d2);
+            assert_eq!(
+                cx.topmost_close_watcher(doc),
+                Some((w1, CloseWatcherTarget::Dialog(cx.node_id(d1)), true))
+            );
+
+            // Removing `[open]` cleans up modal/top-layer/close-watcher state.
+            cx.set_attribute(d1, "open", "");
+            cx.add_to_top_layer(doc, d1);
+            cx.set_modal_dialog(doc, d1, true);
+            cx.set_previously_focused(d1, Some(btn));
+            cx.remove_attribute(d1, "open");
+            assert!(!cx.is_in_top_layer(d1));
+            assert!(!cx.is_modal_dialog(d1));
+            assert!(cx.previously_focused(d1).is_none());
+            assert!(cx.topmost_close_watcher(doc).is_none());
         });
     }
 }

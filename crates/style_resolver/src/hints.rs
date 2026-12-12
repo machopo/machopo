@@ -385,7 +385,7 @@ pub fn html_hints(element: HintElement, source: &impl HintSource) -> Vec<Declara
         }
         return out;
     }
-    if !img && !iframe {
+    if !img && !iframe && !image_input {
         return out;
     }
     // Blink's `HTMLIFrameElement::CollectStyleForPresentationAttribute`:
@@ -2142,5 +2142,56 @@ mod tests {
         l1.reset_entries();
         assert_eq!(l1.len_for_testing(), 0);
         assert!(l1.get_readonly(&1, "7 4").is_none());
+    }
+
+    #[test]
+    fn image_input_maps_width_and_height_dimensions() {
+        struct MockSource<'a>(&'a [(super::HintAttribute, &'a str)]);
+        impl super::HintSource for MockSource<'_> {
+            fn attribute(&self, name: super::HintAttribute) -> Option<String> {
+                self.0
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+            fn in_order(
+                &self,
+                names: &[super::HintAttribute],
+            ) -> Vec<(super::HintAttribute, String)> {
+                self.0
+                    .iter()
+                    .filter(|(k, _)| names.contains(k))
+                    .map(|(k, v)| (*k, (*v).to_owned()))
+                    .collect()
+            }
+            fn cell_table(&self) -> Option<Self> {
+                None
+            }
+        }
+
+        let source = MockSource(&[
+            (super::HintAttribute::Type, "image"),
+            (super::HintAttribute::Width, "41"),
+            (super::HintAttribute::Height, "23"),
+        ]);
+        let decls = super::html_hints(super::HintElement::Input, &source);
+        assert!(
+            decls
+                .iter()
+                .any(|d| d.id == css::properties::LonghandId::Width),
+            "input type=image must map HTML width attribute to CSS width"
+        );
+        assert!(
+            decls
+                .iter()
+                .any(|d| d.id == css::properties::LonghandId::Height),
+            "input type=image must map HTML height attribute to CSS height"
+        );
+        assert!(
+            decls
+                .iter()
+                .any(|d| d.id == css::properties::LonghandId::AspectRatio),
+            "input type=image must map HTML width/height to aspect-ratio"
+        );
     }
 }

@@ -211,11 +211,12 @@
 - **`0-3A`（`::backdrop` 設計）**：實作完整 `PseudoId::Backdrop`、專用延遲 bucket `RuleIndex::backdrop`、originating element 繼承、5-slot 動畫表、`getComputedStyle` 與 DevTools 支援。不選無動畫精簡版（`0-3B`）。
 - **`0-4B`（`inert` 架構）**：比照 `ComputedStyle::inside_blocking_wheel_event_handler`，在 `ComputedStyle` 既有 padding 內放 1-byte inline 繼承 `inert` 旗標（0 bytes 成本，區分 `[inert]` 屬性與 modal 阻隔），驅動 `hit_test::hittable`、`Painter::push_hit` 與 `StyleDifference::Paint`，並搭配 `dom::Cx::is_inert()` 供 `focus.rs`／`editing.rs` 在未 layout 或 `display: none` 時直接判斷。不選純 `dom` 查詢（`0-4A`），以避免破壞 `paint` 只讀 `ComputedStyle` 與 hit-test 穿透／快取失效的一致性。
 - **`0-5A`（`dom_wasm` 與分階段）**：僅對 JS 暴露（`dom_wasm` WIT 零擴張），零新增 `unsafe` 與外部 crate，分 3 階段實作（1：Top Layer／`::backdrop`／`inert`／CSS／compositor／DevTools；2：`<dialog>`／`ToggleEvent`／`<form method="dialog">`／焦點；3：Popover API／light dismiss／invoker／demo 情境與收尾）。不選拆為 4 段（`0-5B`）。
+- **`2-1A`（內部關閉堆疊與濫用防護）**：在 `dom::DocumentData` 實作精簡的內部關閉請求堆疊（HTML §6.6.7 的 groups 堆疊 + user activation 濫用防護，不對 JS 暴露 `window.CloseWatcher`），同時服務第 2 階段 `<dialog>`（含 non-modal `closedby` 與 `closedby="none"` 擋下層）與第 3 階段 Popover `auto`。不選無群組／無濫用防護的簡易清單（`2-1B`）。
+- **`2-2A`（`closedBy="any"` 的 `::backdrop` 判定）**：在 `paint::HitTestResult`、`dom_api::Hit` 與 `renderer::Frame::hit_test` 加入 `hit_backdrop: bool`（對齊 Blink `HitTestResult::InnerPossiblyPseudoNode()->IsBackdropPseudoElement()`），精準區分點擊 `::backdrop` 與點擊 `<dialog>` 自身／突出子元素。不選用 `bounding_client_rect` 幾何反推（`2-2B`）。
+- **`2-3A`（第 2 階段 WPT 納管範圍）**：本階段納管 `html/semantics/interactive-elements/the-dialog-element/` 中不依賴範圍外功能之行為測試與 top-layer／`::backdrop`／centering reftest，補納 `inert/inert-with-modal-dialog-001/002/003.html`，並收斂既有 `.ini`（`interfaces.html`、`reflection-misc.html`、`autofocus-dialog.html`、`dialog-animation.html`、`dialog-backdrop-animation.html`）；排除依賴 Popover API（第 3 階段）、`overlay`、`CloseWatcher` JS API、`commandfor`、`moveBefore` 與未實作元素之測試。不將 reftest 延至第 3 階段（`2-3B`）。
 
 ## 待決定
 
-- 第 1 階段開始前確認 `html.css` 新增 `[popover]`／`dialog` 規則與 `RuleIndex` 的 `ua_stylesheet_empties_other_and_uses_only_known_subject_attrs` 互動細節，以及 `BoxTree::update` 增量更新的實作邊界。
-- 第 2 階段開始前確認 `closedBy`／`requestClose()` 細節與 WPT `the-dialog-element/` 的納管與排除清單。
 - 第 3 階段開始前確認 `popovers/` WPT 的納管與排除清單，以及 `about:demo` 展示互動細節。
 
 ## 之後的可能

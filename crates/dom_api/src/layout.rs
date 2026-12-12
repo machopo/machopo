@@ -23,6 +23,8 @@ pub struct Hit {
     /// The text node, if a run of the element's text was hit (`element`
     /// is the element whose style it has, its parent in the flat tree).
     pub text: Option<NodeId>,
+    /// Whether the hit landed on `element`'s `::backdrop` pseudo-element box.
+    pub hit_backdrop: bool,
 }
 
 /// Renderer-side face status delta reported back into `dom::FontFace` and
@@ -329,6 +331,7 @@ pub trait FrameLayout: Any {
         Hit {
             element: self.element_at(point),
             text: None,
+            hit_backdrop: false,
         }
     }
 

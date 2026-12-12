@@ -73,6 +73,7 @@ pub use abort::signal_abort;
 mod body;
 mod crypto;
 mod dataset;
+mod dialog;
 mod document;
 pub mod document_loader;
 mod document_type;

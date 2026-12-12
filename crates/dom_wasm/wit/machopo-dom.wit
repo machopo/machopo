@@ -75,6 +75,7 @@ interface dom {
   type html-data-list-element = node;
   type html-progress-element = node;
   type html-meter-element = node;
+  type html-dialog-element = node;
   type svg-element = node;
   type svg-graphics-element = node;
   type svg-geometry-element = node;

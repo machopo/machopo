@@ -172,6 +172,13 @@ pub struct EventHandler {
     last_mouse: Option<MouseInput>,
 }
 
+/// Target element of a pointer hit-test and whether the hit landed on a
+/// `::backdrop` pseudo-element box.
+struct PointerHit {
+    node: Option<NodeRoot>,
+    hit_backdrop: bool,
+}
+
 /// A frame's pointer and mouse state between inputs (Blink's
 /// `PointerEventManager` per-frame tracking and `MouseEventManager`).
 #[derive(Default)]
@@ -208,6 +215,10 @@ struct FrameMouse {
     /// and the releases go to until none is down (Blink's
     /// `capturing_mouse_events_frame_`).
     subframe: Option<NodeRoot>,
+    /// `<dialog closedby="any">` candidate recorded on `pointerdown` for
+    /// matching on `pointerup` (HTML §4.11.4.2; Blink's
+    /// `dialog_pointerdown_target_`).
+    dialog_light_dismiss: Option<NodeRoot>,
 }
 
 impl EventHandler {
@@ -309,7 +320,8 @@ impl EventHandler {
         // The topmost element at the point in the frame tree, and whether
         // it is a run of its text there.
         let dragging = input.buttons != 0 || matches!(input.action, MouseAction::Up { .. });
-        let (deep, over_text) = mouse_target(host, document, input.point, dragging);
+        let (deep, over_text, deep_hit_backdrop) =
+            mouse_target(host, document, input.point, dragging);
         let cursor = select_cursor(host, deep.as_ref(), over_text);
         // The frames it goes through, decided first (Blink picks the
         // subframe before the events): each with its point, what it is over
@@ -357,7 +369,18 @@ impl EventHandler {
                 }),
             };
             let next = child.as_ref().map(|(_, child)| child.clone());
-            steps.push((index, MouseInput { point, ..*input }, target, child));
+            let hit_backdrop = deep_hit_backdrop
+                && deep
+                    .as_ref()
+                    .zip(target.as_ref())
+                    .is_some_and(|(d, t)| host.read(|cx| Gc::ptr_eq(d.get(cx.gc), t.get(cx.gc))));
+            steps.push((
+                index,
+                MouseInput { point, ..*input },
+                target,
+                hit_backdrop,
+                child,
+            ));
             match next {
                 Some(child) => at = child,
                 None => break,
@@ -379,14 +402,14 @@ impl EventHandler {
                     .update_under_pointer_and_mouse(host, &left, None, &left_input);
             }
         }
-        for (index, input, target, child) in steps {
+        for (index, input, target, hit_backdrop, child) in steps {
             let (document, frame) = &mut self.frames[index];
             let document = document.clone();
             match child {
                 Some((iframe, child)) => {
                     frame.pass_to_subframe(host, &document, &input, &iframe, &child)
                 }
-                None => frame.handle_mouse(host, &document, &input, target, moves),
+                None => frame.handle_mouse(host, &document, &input, target, hit_backdrop, moves),
             }
         }
         cursor
@@ -442,7 +465,7 @@ impl EventHandler {
         if !host.read(|cx| cx.may_have_wheel_listeners()) {
             return true;
         }
-        let (Some(target), _) = mouse_target(host, document, input.point, false) else {
+        let (Some(target), _, _) = mouse_target(host, document, input.point, false) else {
             return true;
         };
         // Its point in the viewport of the frame it is in.
@@ -575,6 +598,16 @@ impl EventHandler {
             && not_canceled
             && (crate::menu_list::keydown(host, &target, &input.key, input.modifiers)
                 || crate::list_box::keydown(host, &target, &input.key, input.modifiers))
+        {
+            return KeyResult::Done;
+        }
+        // Internal close-watcher stack (`<dialog>` / Popover `Escape` close
+        // request, HTML §6.6.7).
+        if input.down
+            && not_canceled
+            && !shortcut
+            && input.key == "Escape"
+            && crate::dialog::handle_escape_close_request(host, document)
         {
             return KeyResult::Done;
         }
@@ -775,6 +808,7 @@ impl FrameMouse {
         document: &NodeRoot,
         input: &MouseInput,
         target: Option<NodeRoot>,
+        hit_backdrop: bool,
         moves: bool,
     ) {
         if moves {
@@ -784,20 +818,42 @@ impl FrameMouse {
         // and release go to it, wherever the pointer is (Blink's
         // `SpinButtonElement` captures the mouse events), and the page
         // sees them at its field.
-        let target = match (&self.spin, input.action) {
-            (Some((_, part)), MouseAction::Move | MouseAction::Up { .. }) => Some(part.clone()),
-            _ => target,
+        let (target, hit_backdrop) = match (&self.spin, input.action) {
+            (Some((_, part)), MouseAction::Move | MouseAction::Up { .. }) => {
+                (Some(part.clone()), false)
+            }
+            _ => (target, hit_backdrop),
         };
         match input.action {
             MouseAction::Move => self.mouse_move(host, document, input, target, moves),
             MouseAction::Down {
                 button,
                 click_count,
-            } => self.mouse_down(host, document, input, button, click_count, target),
+            } => self.mouse_down(
+                host,
+                document,
+                input,
+                button,
+                click_count,
+                PointerHit {
+                    node: target,
+                    hit_backdrop,
+                },
+            ),
             MouseAction::Up {
                 button,
                 click_count,
-            } => self.mouse_up(host, document, input, button, click_count, target),
+            } => self.mouse_up(
+                host,
+                document,
+                input,
+                button,
+                click_count,
+                PointerHit {
+                    node: target,
+                    hit_backdrop,
+                },
+            ),
         }
         self.last_point = Some(input.point);
     }
@@ -818,14 +874,42 @@ impl FrameMouse {
     ) {
         match input.action {
             MouseAction::Down { .. } => {
+                let was_down = self.last_buttons != 0;
+                self.last_buttons = input.buttons;
+                if !was_down {
+                    self.dialog_light_dismiss = host.read(|cx| {
+                        crate::dialog::light_dismiss_target(
+                            cx,
+                            document.get(cx.gc),
+                            Some(iframe.get(cx.gc)),
+                            false,
+                        )
+                        .map(|d| cx.root(d))
+                    });
+                }
                 host.mutate(|cx| {
                     cx.set_active_element(document.get(cx.gc), Some(iframe.get(cx.gc)))
                 });
                 self.subframe = Some(child.clone());
             }
             MouseAction::Up { .. } if input.buttons == 0 => {
+                self.last_buttons = 0;
                 host.mutate(|cx| cx.set_active_element(document.get(cx.gc), None));
                 self.subframe = None;
+                if let Some(down_dialog) = self.dialog_light_dismiss.take() {
+                    let matches = host.read(|cx| {
+                        crate::dialog::light_dismiss_target(
+                            cx,
+                            document.get(cx.gc),
+                            Some(iframe.get(cx.gc)),
+                            false,
+                        )
+                        .is_some_and(|up| Gc::ptr_eq(up, down_dialog.get(cx.gc)))
+                    });
+                    if matches {
+                        crate::dialog::light_dismiss_dialog(host, document, &down_dialog);
+                    }
+                }
             }
             _ => {}
         }
@@ -837,6 +921,7 @@ impl FrameMouse {
         self.last_point = None;
         self.last_buttons = 0;
         self.prevent_mouse_event = false;
+        self.dialog_light_dismiss = None;
     }
 
     fn mouse_move<H: ScriptHost>(
@@ -904,8 +989,13 @@ impl FrameMouse {
         input: &MouseInput,
         button: MouseButton,
         click_count: i32,
-        target: Option<NodeRoot>,
+        hit: PointerHit,
     ) {
+        let PointerHit {
+            node: target,
+            hit_backdrop,
+        } = hit;
+        let hit_target = target.clone();
         let target = self.process_pending_pointer_capture(host, document, input, target.as_ref());
         if let Some(target) = &target {
             host.mutate(|cx| cx.set_active_element(document.get(cx.gc), Some(target.get(cx.gc))));
@@ -913,6 +1003,22 @@ impl FrameMouse {
         self.update_under_pointer_and_mouse(host, document, target.as_ref(), input);
         let was_down = self.last_buttons != 0;
         self.last_buttons = input.buttons;
+        if !was_down {
+            // Record light-dismiss candidate even if `target` is `None` (e.g.
+            // when `dialog::backdrop` has `display: none` or `pointer-events: none`).
+            self.dialog_light_dismiss = host.read(|cx| {
+                let raw = hit_target.as_ref().map(|t| t.get(cx.gc));
+                crate::dialog::light_dismiss_target(cx, document.get(cx.gc), raw, hit_backdrop)
+                    .map(|d| cx.root(d))
+            });
+            if target.is_none() && self.dialog_light_dismiss.is_some() {
+                host.mutate(|cx| {
+                    if let Some(window) = cx.window_of(document.get(cx.gc)) {
+                        cx.notify_activation(window);
+                    }
+                });
+            }
+        }
         let Some(target) = target else {
             return;
         };
@@ -983,8 +1089,12 @@ impl FrameMouse {
         input: &MouseInput,
         button: MouseButton,
         click_count: i32,
-        released: Option<NodeRoot>,
+        hit: PointerHit,
     ) {
+        let PointerHit {
+            node: released,
+            hit_backdrop,
+        } = hit;
         let last_release = input.buttons == 0;
         if last_release {
             host.mutate(|cx| cx.set_active_element(document.get(cx.gc), None));
@@ -1016,6 +1126,21 @@ impl FrameMouse {
                 &pointer_data,
                 None,
             );
+        }
+        if last_release && let Some(down_dialog) = self.dialog_light_dismiss.take() {
+            let matches = host.read(|cx| {
+                let raw = effective.as_ref().map(|t| t.get(cx.gc));
+                crate::dialog::light_dismiss_target(
+                    cx,
+                    document.get(cx.gc),
+                    raw,
+                    hit_backdrop && capture_at_up.is_none(),
+                )
+                .is_some_and(|up| Gc::ptr_eq(up, down_dialog.get(cx.gc)))
+            });
+            if matches {
+                crate::dialog::light_dismiss_dialog(host, document, &down_dialog);
+            }
         }
         if last_release {
             host.mutate(|cx| cx.clear_pending_pointer_capture(document.get(cx.gc)));
@@ -1379,11 +1504,11 @@ fn mouse_target<H: ScriptHost>(
     document: &NodeRoot,
     point: PointF,
     dragging: bool,
-) -> (Option<NodeRoot>, bool) {
+) -> (Option<NodeRoot>, bool, bool) {
     host.mutate(|cx| {
-        let (element, text) =
+        let (element, text, hit_backdrop) =
             crate::geometry::deepest_hit_at(cx, document.get(cx.gc), point, !dragging);
-        (element.map(|node| cx.root(node)), text)
+        (element.map(|node| cx.root(node)), text, hit_backdrop)
     })
 }
 

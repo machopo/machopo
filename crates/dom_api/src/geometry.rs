@@ -663,29 +663,35 @@ pub(crate) fn deepest_element_at<'gc>(
     document: NodeRef<'gc>,
     point: PointF,
 ) -> Option<NodeRef<'gc>> {
-    deepest_hit_at(cx, document, point, true).0
+    deepest_hit_at(cx, document, point, true)
+        .0
+        .filter(|&node| cx.kind(node) == NodeKind::Element)
 }
 
-/// `deepest_element_at`, and whether what it hit is a run of the
-/// element's text (`FrameLayout::hit_test`): what the mouse is over, and
-/// its cursor's I-beam. Outside the viewport only if `in_viewport_only`
+/// `deepest_element_at`, whether what it hit is a run of the element's text,
+/// and whether the hit landed on a `::backdrop` pseudo-element box
+/// (`FrameLayout::hit_test`). Outside the viewport only if `in_viewport_only`
 /// isn't set: the mouse's events still hit what is laid out there while a
-/// button pressed in the frame drags out of it.
+/// button pressed in the frame drags out of it. When all elements under the
+/// point (including the root element) are inert, mouse events target the
+/// `Document` itself (Blink's `EventHandler::HitTestResultAtLocation`).
 pub(crate) fn deepest_hit_at<'gc>(
     cx: &ApiCx<'_, 'gc>,
     document: NodeRef<'gc>,
     point: PointF,
     in_viewport_only: bool,
-) -> (Option<NodeRef<'gc>>, bool) {
+) -> (Option<NodeRef<'gc>>, bool, bool) {
     match hit_at(cx, document, point, in_viewport_only) {
         Some(hit) => match hit.element {
-            Some(element) => (cx.node_by_id(element), hit.text.is_some()),
+            Some(element) => (cx.node_by_id(element), hit.text.is_some(), hit.hit_backdrop),
             None => (
-                document_element(cx, document).filter(|&root| !cx.is_inert(root)),
+                document_element(cx, document)
+                    .map(|root| if cx.is_inert(root) { document } else { root }),
+                false,
                 false,
             ),
         },
-        None => (None, false),
+        None => (None, false, false),
     }
 }
 

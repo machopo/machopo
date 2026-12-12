@@ -129,7 +129,7 @@ fn has_focus_listeners<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool 
 
 /// Whether `element` is being rendered for focus: has a layout box (or SVG
 /// client rect) and isn't `visibility: hidden` (Blink's `IsFocusableStyle`).
-fn is_rendered_for_focus<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
+pub(crate) fn is_rendered_for_focus<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     let svg = cx
         .qualified_name(element)
         .is_some_and(|name| name.namespace() == names::SVG_NAMESPACE);
@@ -150,6 +150,26 @@ fn is_rendered_for_focus<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> boo
 /// (`<defs>`) has a client rect.
 pub(crate) fn is_focusable_area<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     supports_focus(cx, element) && is_rendered_for_focus(cx, element)
+}
+
+/// Whether `element` is a sequentially focusable area (reachable by `Tab` /
+/// dialog default focus delegation): a focusable area whose `tabindex` is
+/// non-negative (or absent on a default-focusable element or iframe).
+pub(crate) fn is_sequentially_focusable_area<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    element: NodeRef<'gc>,
+) -> bool {
+    if !is_focusable_area(cx, element) {
+        return false;
+    }
+    match tabindex(cx, element) {
+        Some(index) => index >= 0,
+        None => {
+            focusable_by_default(cx, element)
+                || cx.content_document(element).is_some()
+                || cx.is_remote_frame(element)
+        }
+    }
 }
 
 /// A trusted focus event of `event_type` at `target` (HTML's "fire a focus
@@ -951,6 +971,15 @@ pub fn focus_fixup<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
         if is_focusable_area(cx, el) {
             return true;
         }
+        // An open non-inert `<dialog>` focused by the dialog focusing steps
+        // stays focused as long as it remains rendered (HTML §4.11.4.1).
+        if is_html(cx, el, &[local::DIALOG])
+            && !cx.is_inert(el)
+            && cx.attribute_value_by_id(el, local::OPEN).is_some()
+            && is_rendered_for_focus(cx, el)
+        {
+            return true;
+        }
         // HTML's focus fixup does not blur an `<iframe>` whose child frame
         // currently holds focus merely because the `<iframe>` became `inert`
         // (inertness does not cross into child documents); losing its box or
@@ -976,6 +1005,11 @@ pub(crate) fn autofocus_inserted<H: ScriptHost>(host: &mut H, element: dom::Node
             return;
         };
         let document = cx.document_of(element);
+        // HTML §6.6.6: autofocus candidates inside a `<dialog>` are handled by
+        // the dialog focusing steps, not document autofocus flushing.
+        if has_ancestor_dialog(cx, element) {
+            return;
+        }
         if !cx.is_connected(element)
             || !crate::history::is_fully_active(cx, document)
             || crate::frame::document_sandbox(cx, document)
@@ -1017,6 +1051,9 @@ pub fn flush_autofocus_candidates<H: ScriptHost>(host: &mut H, top: &NodeRoot) {
     for candidate in candidates {
         let target = host.mutate(|cx| {
             let candidate = cx.node_by_id(candidate)?;
+            if has_ancestor_dialog(cx, candidate) {
+                return None;
+            }
             let document = cx.document_of(candidate);
             (cx.is_connected(candidate)
                 && crate::history::is_fully_active(cx, document)
@@ -1030,6 +1067,11 @@ pub fn flush_autofocus_candidates<H: ScriptHost>(host: &mut H, top: &NodeRoot) {
         focusing_steps(host, &document, Some(&candidate), None);
         return;
     }
+}
+
+fn has_ancestor_dialog<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
+    std::iter::successors(cx.parent(element), |&node| cx.parent(node))
+        .any(|node| is_html(cx, node, &[local::DIALOG]))
 }
 
 /// Whether `element` is focusable and in sequential navigation without a

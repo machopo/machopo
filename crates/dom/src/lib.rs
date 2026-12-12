@@ -116,6 +116,9 @@ mod tasks;
 mod text_control;
 pub mod time_clamper;
 mod top_layer;
+pub use top_layer::{
+    CloseWatcherEntryInfo, CloseWatcherTarget, DialogClosedBy, ToggleEventData, ToggleState,
+};
 mod traversal;
 mod tree;
 mod ua_shadow;
@@ -886,6 +889,9 @@ pub struct DocumentData {
     /// The topmost active modal `<dialog>` in `top_layer` (Blink's
     /// `Document::ActiveModalDialog`), cached for O(1) inertness checks.
     pub(crate) modal_dialog: Member<Node>,
+    /// Internal close-request stack (HTML §6.6.7 close watcher manager) shared
+    /// by `<dialog>` (`Escape` / `closedBy`) and `auto` popovers.
+    pub(crate) close_watchers: LocalExternal<RefCell<top_layer::CloseWatcherStack>>,
 }
 
 /// A document's readiness (HTML's "current document readiness",

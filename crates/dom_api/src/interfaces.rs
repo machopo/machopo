@@ -61,16 +61,17 @@ use crate::typed::{
     Serialized, SharedWorkerObject, SharedWorkerOptionsArg, SignalMember, SignalObject, Slottables,
     StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
     Strings, SubmitEventObject, SubmitterObject, TargetObject, TextEventObject, TimelineArg,
-    TimerHandler, TransitionEventObject, U16Default302, UiEventObject, Uint8ClampedArray,
-    UnrestrictedDouble, ViewObject, VisualViewportObject, WakeLockSentinelObject, WebIdlFloat,
-    WebSocketObject, WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject,
-    WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
+    TimerHandler, ToggleEventObject, ToggleSourceObject, TransitionEventObject, U16Default302,
+    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
+    WakeLockSentinelObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
+    WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
+    XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
     abort, activation, animation, animation_frame, animations, attr, blob, broadcast_channel,
     canvas, character_data, child_node, collection, computed_style, cookie, crypto, css_namespace,
-    css_style, css_style_sheet, cssom, custom_elements, dataset, document, document_loader,
+    css_style, css_style_sheet, cssom, custom_elements, dataset, dialog, document, document_loader,
     document_type, dom_implementation, effect, element, event, event_target, eventsource, fetch,
     file_reader, focus, font_loading, form_data, forms, frame, frame_ops, geolocation, geometry,
     handlers, headers, history, html, hyperlink, idle, image, indexed_db, intersection_observer,
@@ -4124,6 +4125,29 @@ crate::declare! {
         attribute optimum: f64, get = select::meter_optimum, set = select::set_meter_optimum;
         attribute labels: NodeList, get = forms::labels;
     }
+
+    interface HTMLDialogElement : HTMLElement [element html dialog] {
+        #[ce_reactions]
+        attribute open: bool, get = reflect::boolean::<{ local::OPEN }>,
+            set = reflect::set_boolean::<{ local::OPEN }>;
+        attribute returnValue: DomString, get = dialog::return_value,
+            set = dialog::set_return_value;
+        #[ce_reactions]
+        attribute closedBy: DomString, get = dialog::closed_by,
+            set = reflect::set_string::<{ local::CLOSEDBY }>;
+        #[ce_reactions]
+        #[calls_script]
+        method show() = dialog::show;
+        #[ce_reactions]
+        #[calls_script]
+        method showModal() = dialog::show_modal;
+        #[ce_reactions]
+        #[calls_script]
+        method close(returnValue?: OptionalString) = dialog::close;
+        #[ce_reactions]
+        #[calls_script]
+        method requestClose(returnValue?: OptionalString) = dialog::request_close;
+    }
     // A document's `implementation`.
     interface CustomElementRegistry [type = dom::CustomElementRegistry] {
         #[ce_reactions]
@@ -6045,6 +6069,25 @@ crate::declare! {
         constructor(r#type: DomString, eventInitDict?: SubmitEventInit) =
             forms::construct_submit_event;
         attribute submitter: Option<HTMLElement>, get = forms::submit_event_submitter;
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary ToggleEventInit {
+        bubbles: bool = false,
+        cancelable: bool = false,
+        composed: bool = false,
+        oldState: String = String::new(),
+        newState: String = String::new(),
+        source: Option<ToggleSourceObject<T::Node>> = None,
+    }
+
+    interface ToggleEvent : Event [type = ToggleEventObject] {
+        #[front]
+        constructor(r#type: DomString, eventInitDict?: ToggleEventInit) =
+            dialog::construct_toggle_event;
+        attribute oldState: DomString, get = dialog::toggle_event_old_state;
+        attribute newState: DomString, get = dialog::toggle_event_new_state;
+        attribute source: Option<Element>, get = dialog::toggle_event_source;
     }
 
     #[exposed(Window, Worker)]

@@ -2529,6 +2529,22 @@ impl<F: DictFront> DictHandle<F> for Option<SubmitterObject<F::Node>> {
     }
 }
 
+/// A dictionary's `source` (`ToggleEventInit`: `Element?`, null by default),
+/// validated as a `dom::Node` wrapper here and narrowed to `NodeKind::Element`
+/// inside `construct_toggle_event`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToggleSourceObject<N>(pub N);
+
+impl<F: DictFront> DictHandle<F> for Option<ToggleSourceObject<F::Node>> {
+    fn read(front: &mut F, dict: &F::Dict, member: MemberName) -> Option<Option<Self>> {
+        Some(Some(
+            front
+                .dict_nullable_object::<dom::Node>(dict, member, "Element")?
+                .map(ToggleSourceObject),
+        ))
+    }
+}
+
 /// An init dictionary's `sequence<PointerEvent>` (`coalescedEvents` and
 /// `predictedEvents`), validated to hold `dom::Event` wrappers here and
 /// narrowed to `PointerEvent` via `Cx::pointer_event_data` inside the op.
@@ -7365,6 +7381,29 @@ impl ObjectType for FocusEventObject {
     }
 }
 
+/// `ToggleEvent`'s objects: events carrying `dom::ToggleEventData`.
+pub struct ToggleEventObject;
+
+impl ObjectType for ToggleEventObject {
+    type Ref<'gc> = Gc<'gc, dom::Event>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let event = op
+            .this_as::<dom::Event>(cx)
+            .expect("the front end's checks: `this` is an event");
+        debug_assert!(
+            cx.is_toggle_event(event),
+            "the front end's checks: `this` is a toggle event"
+        );
+        event
+    }
+
+    fn object<'gc>(event: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Event(event)
+    }
+}
+
 /// `KeyboardEvent`'s objects: events with a keyboard event's data.
 pub struct KeyboardEventObject;
 
@@ -10105,6 +10144,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 const { crate::declare::interface_index("FontFaceSetLoadEvent") }
             } else if cx.is_close_event(event) {
                 const { crate::declare::interface_index("CloseEvent") }
+            } else if cx.is_toggle_event(event) {
+                const { crate::declare::interface_index("ToggleEvent") }
             } else if cx.submit_event_data(event).is_some() {
                 const { crate::declare::interface_index("SubmitEvent") }
             } else if cx.idb_version_change_event_data(event).is_some() {

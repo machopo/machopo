@@ -176,6 +176,7 @@ impl FrameLayout for Fake {
             // Only whether there is one is read (the cursor's).
             element: self.element_at(point),
             text: self.over_text.then_some(self.at).flatten(),
+            hit_backdrop: false,
         }
     }
 

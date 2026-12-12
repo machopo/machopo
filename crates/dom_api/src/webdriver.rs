@@ -462,7 +462,7 @@ pub fn send_keys<H: ScriptHost>(
             .map(|node| cx.root(node))
             .map_err(WebDriverActionError::Query)
     })?;
-    let (file, interactable, had_focus) = host.mutate(|cx| {
+    let (file, interactable, focusable, had_focus) = host.mutate(|cx| {
         let node = element.get(cx.gc);
         let file = cx.input_kind(node) == Some(dom::InputKind::File);
         let root = cx
@@ -470,11 +470,12 @@ pub fn send_keys<H: ScriptHost>(
             .is_some_and(|parent| cx.kind(parent) == NodeKind::Document);
         let body =
             cx.qualified_name(node) == Some(dom::QualifiedName::html(dom::names::local::BODY));
-        let interactable = body || root || crate::focus::is_focusable_area(cx, node);
+        let focusable = crate::focus::is_focusable_area(cx, node);
+        let interactable = body || root || focusable;
         let had_focus = cx
             .focused_element(cx.document_of(node))
             .is_some_and(|focused| elise::Gc::ptr_eq(focused, node));
-        (file, interactable, had_focus)
+        (file, interactable, focusable, had_focus)
     });
     if file {
         return Err(WebDriverActionError::Unsupported(
@@ -487,7 +488,10 @@ pub fn send_keys<H: ScriptHost>(
             "the element can't take the keys",
         ));
     }
-    if !had_focus {
+    // W3C WebDriver §12.5.4.3: focusing `<body>` or `<html>` when they are not
+    // focusable areas is a no-op and must not steal focus from the active
+    // element (e.g. `test_driver.send_keys(document.body, Tab/Escape)`).
+    if !had_focus && focusable {
         crate::focus::focusing_steps(host, document, Some(&element), None);
     }
     let non_typeable = host.read(|cx| is_non_typeable(cx, element.get(cx.gc)));

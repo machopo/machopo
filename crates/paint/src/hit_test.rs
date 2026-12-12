@@ -37,6 +37,9 @@ pub struct HitTestResult {
     /// The innermost scroll container there (the box hit, if it is one):
     /// where a wheel starts scrolling. `None` if only the viewport.
     pub scroll: Option<ScrollNodeId>,
+    /// Whether the hit landed on a `::backdrop` pseudo-element box (Blink's
+    /// `HitTestResult::InnerPossiblyPseudoNode()->IsBackdropPseudoElement()`).
+    pub hit_backdrop: bool,
 }
 
 /// Where a wheel needs the main thread to pick the scroller (cc's
@@ -1583,6 +1586,8 @@ struct Target<'a> {
     /// Inside a blocking `wheel` listener, as its style says.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     wheel: bool,
+    /// Whether this target is a `::backdrop` pseudo-element box.
+    hit_backdrop: bool,
 }
 
 /// Callback passed to [`Walker`]: receives every hittable target in reverse
@@ -1644,6 +1649,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
             node: target.node,
             text: target.text,
             scroll: target.scroll,
+            hit_backdrop: target.hit_backdrop,
         })
     }
 
@@ -1811,6 +1817,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
                         svg: None,
                         cell: None,
                         wheel: style.inside_blocking_wheel_event_handler,
+                        hit_backdrop: false,
                     }),
                     (LinePart::Atomic(child), None) => {
                         let atomic = &fragment.children[child].fragment;
@@ -1876,6 +1883,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
                         svg: Some(node),
                         cell: Some(cell),
                         wheel: node.style.inside_blocking_wheel_event_handler,
+                        hit_backdrop: false,
                     });
                     if hit.is_some() {
                         return hit;
@@ -1895,6 +1903,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
             svg: Some(node),
             cell: None,
             wheel: node.style.inside_blocking_wheel_event_handler,
+            hit_backdrop: false,
         })
     }
 
@@ -1926,6 +1935,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
             svg: None,
             cell: None,
             wheel: frame.root_in_blocking_wheel(),
+            hit_backdrop: false,
         })
     }
 
@@ -2025,6 +2035,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
             svg: None,
             cell: None,
             wheel: fragment.style.inside_blocking_wheel_event_handler,
+            hit_backdrop: fragment.pseudo == Some(computed_style::PseudoId::Backdrop),
         })
     }
 }

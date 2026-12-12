@@ -397,6 +397,9 @@ pub(crate) fn run_element_task<H: ScriptHost>(
             (ElementTaskKind::FormNavigation(generation), Some(form)) => {
                 crate::forms::run_planned_navigation(host, &form, generation);
             }
+            (ElementTaskKind::Toggle(generation), Some(element)) => {
+                crate::dialog::run_toggle_task(host, &element, generation);
+            }
             // An element's, in a worker: none is queued there (its global
             // has no document).
             (
@@ -409,7 +412,8 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                 | ElementTaskKind::DocumentEnd
                 | ElementTaskKind::JavaScriptUrls
                 | ElementTaskKind::IntersectionObservers
-                | ElementTaskKind::FormNavigation(_),
+                | ElementTaskKind::FormNavigation(_)
+                | ElementTaskKind::Toggle(_),
                 None,
             ) => {}
         }
