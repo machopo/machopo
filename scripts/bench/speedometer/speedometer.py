@@ -474,18 +474,40 @@ def compare(names: list[str], chrome: dict | None, machopo: dict | None, referen
     return rows
 
 
+def probe_chrome_binary(binary: Path) -> tuple[str, str, bool]:
+    """Queries `<binary> --version` and returns `(chrome_name, version, has_pgo)`.
+    Distro Chromium builds are assumed to lack Google's PGO (`chrome_pgo_phase=0`)."""
+    proc = subprocess.run([str(binary), "--version"], capture_output=True, text=True, timeout=15)
+    raw = (proc.stdout or proc.stderr or "").strip()
+    if proc.returncode != 0 or not raw:
+        raise RuntimeError(f"failed to read version from {binary}: {raw or f'rc={proc.returncode}'}")
+    match = re.search(r"\b(\d+\.\d+\.\d+\.\d+)\b", raw)
+    version = match.group(1) if match else raw
+    lower = raw.lower()
+    if "chromium" in lower and "google chrome" not in lower:
+        return "Chromium", version, False
+    if "chrome for testing" in lower:
+        return "Chrome for Testing", version, True
+    if "chrome" in lower:
+        return "Chrome", version, True
+    return binary.name, version, False
+
+
 def write_measure_report(rows: list[dict], env: dict, iterations: int) -> Path:
     """`measure.md`: each suite's times in each browser, and each test's."""
+    chrome_name = env.get("chrome_name", "Chrome for Testing")
+    chrome_short = "Chromium" if "chromium" in chrome_name.lower() else "Chrome"
+    pgo_note = "ThinLTO and PGO" if env.get("chrome_pgo", True) else "ThinLTO, no PGO"
     lines = [
-        f"# Speedometer 3.1 in machopo and Chrome ({env['date']})",
+        f"# Speedometer 3.1 in machopo and {chrome_short} ({env['date']})",
         "",
-        f"machopo `{env['machopo']}` (the `{env['profile']}` profile: ThinLTO, no PGO), Chrome for Testing {env['chrome']} "
-        f"(ThinLTO and PGO); {env['os']}, {env['cpu']} (the browsers on CPUs: {env.get('cpus', 'all')}), {env['cores']} cores, power: {env['power']}, "
+        f"machopo `{env['machopo']}` (the `{env['profile']}` profile: ThinLTO, no PGO), {chrome_name} {env['chrome']} "
+        f"({pgo_note}); {env['os']}, {env['cpu']} (the browsers on CPUs: {env.get('cpus', 'all')}), {env['cores']} cores, power: {env['power']}, "
         f"machopo's GPU: {env.get('gpu', 'unknown')}, machopo's renderers: {env.get('renderers', 'unknown')}. "
         f"Each suite in a new browser, {iterations} iterations, the browsers one after the other. "
         "Median ms of the suite's total in each iteration (95% interval); the first iteration's alone.",
         "",
-        "| Suite | machopo | Chrome | machopo / Chrome | First iteration: machopo, Chrome |",
+        f"| Suite | machopo | {chrome_short} | machopo / {chrome_short} | First iteration: machopo, {chrome_short} |",
         "| --- | --- | --- | --- | --- |",
     ]
     for row in rows:
@@ -1355,7 +1377,20 @@ def cmd_measure(args, all_suites: list[tuple[str, bool]], chosen: list[str] | No
             print(f"no Chrome runs to check machopo's against ({chrome_file}): its summaries aren't compared")
         if args.reuse_chrome:
             browsers = [b for b in browsers if b != "Chrome"]
+    chrome_bin = Path(args.chrome_binary) if getattr(args, "chrome_binary", None) else None
+    if chrome_bin is not None and "Chrome" in browsers and not chrome_bin.exists():
+        print(f"no Chrome/Chromium binary at {chrome_bin}")
+        return 1
     env = environment(MACHOPO_PROFILE)
+    if chrome_bin is not None and "Chrome" in browsers:
+        chrome_name, chrome_ver, chrome_pgo = probe_chrome_binary(chrome_bin)
+        env["chrome"] = chrome_ver
+        env["chrome_name"] = chrome_name
+        env["chrome_pgo"] = chrome_pgo
+        env["chrome_binary"] = str(chrome_bin)
+    else:
+        env["chrome_name"] = "Chrome for Testing"
+        env["chrome_pgo"] = True
     if env["power"] == "battery":
         print("warning: on battery power, the times may not be comparable")
     binary = machopo_binary(MACHOPO_PROFILE) if "machopo" in browsers else None
@@ -1379,7 +1414,7 @@ def cmd_measure(args, all_suites: list[tuple[str, bool]], chosen: list[str] | No
                 if browser == "machopo":
                     result = run_in_machopo(server, binary, url, timeout, log)
                 else:
-                    result = run_in_chrome(server, url, timeout)
+                    result = run_in_chrome(server, url, timeout, binary=chrome_bin)
                 run = parse_run(result)
                 if browser == "machopo" and "error" not in run and result.get("memory_by_process") is not None:
                     run["memory_by_process"] = result["memory_by_process"]

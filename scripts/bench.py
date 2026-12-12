@@ -70,8 +70,8 @@ def main() -> int:
     speedometer.add_argument(
         "--chrome-binary",
         metavar="PATH",
-        help="with --sample --browser chrome: the Chromium sampled (default Fedora's "
-        "/usr/lib64/chromium-browser/chromium-browser, its symbols from `dnf debuginfo-install chromium`)",
+        help="use this Chrome/Chromium binary instead of Chrome for Testing when measuring or sampling "
+        "(with --sample --browser chrome, defaults to Fedora's /usr/lib64/chromium-browser/chromium-browser)",
     )
     speedometer.add_argument(
         "--against",

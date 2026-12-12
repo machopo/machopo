@@ -2781,5 +2781,66 @@ class ChromeSampleTests(unittest.TestCase):
                               "frames-chrome.pftrace"])
 
 
+class CustomChromeBinaryTests(unittest.TestCase):
+    def test_probe_chrome_binary_identifies_chromium_and_chrome_variants(self):
+        cases = [
+            ("Chromium 158.0.8127.107 Fedora Project\n", ("Chromium", "158.0.8127.107", False)),
+            ("Google Chrome for Testing 152.0.7977.82 \n", ("Chrome for Testing", "152.0.7977.82", True)),
+            ("Google Chrome 158.0.8100.5 \n", ("Chrome", "158.0.8100.5", True)),
+        ]
+        for stdout, expected in cases:
+            fake_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr="")
+            with mock.patch.object(speedometer.subprocess, "run", return_value=fake_proc):
+                self.assertEqual(speedometer.probe_chrome_binary(Path("/usr/bin/chromium")), expected)
+
+        bad_proc = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="broken")
+        with mock.patch.object(speedometer.subprocess, "run", return_value=bad_proc):
+            with self.assertRaises(RuntimeError):
+                speedometer.probe_chrome_binary(Path("/usr/bin/chromium"))
+
+    def test_cmd_measure_passes_custom_chrome_binary_and_records_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            missing = root / "no-such-chromium"
+            args_missing = argparse.Namespace(
+                iterations=1, browser="chrome", chrome_binary=str(missing), reuse_chrome=False
+            )
+            with open(os.devnull, "w", encoding="utf-8") as quiet, mock.patch("sys.stdout", new=quiet):
+                self.assertEqual(speedometer.cmd_measure(args_missing, [("frames", True)], None), 1)
+
+            fake_bin = root / "chromium-browser"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_run = {
+                "body": json.dumps({
+                    "status": "done",
+                    "summaries": [{"step": summary({"div": 1}, {}, 2)}],
+                    "errors": [],
+                    "iterations": [{"frames": {"total": 25.0, "tests": {}}}],
+                })
+            }
+            fake_proc = subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="Chromium 158.0.8127.107 \n", stderr=""
+            )
+            args = argparse.Namespace(
+                iterations=1, browser="chrome", chrome_binary=str(fake_bin), reuse_chrome=False
+            )
+            with mock.patch.object(speedometer, "RESULTS", root / "out"), \
+                    mock.patch.object(speedometer, "SPEEDOMETER", FAKE), \
+                    mock.patch.object(speedometer.subprocess, "run", return_value=fake_proc), \
+                    mock.patch.object(speedometer, "run_in_chrome", return_value=fake_run) as run_mock, \
+                    open(os.devnull, "w", encoding="utf-8") as quiet, mock.patch("sys.stdout", new=quiet):
+                self.assertEqual(speedometer.cmd_measure(args, [("frames", True)], None), 0)
+
+            run_mock.assert_called_once()
+            self.assertEqual(run_mock.call_args.kwargs.get("binary"), fake_bin)
+            saved = json.loads((root / "out" / "chrome-runs.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["environment"]["chrome"], "158.0.8127.107")
+            self.assertEqual(saved["environment"]["chrome_name"], "Chromium")
+            self.assertFalse(saved["environment"]["chrome_pgo"])
+            md = (root / "out" / "measure.md").read_text(encoding="utf-8")
+            self.assertIn("Chromium 158.0.8127.107 (ThinLTO, no PGO)", md)
+            self.assertIn("| Suite | machopo | Chromium | machopo / Chromium |", md)
+
+
 if __name__ == "__main__":
     unittest.main()

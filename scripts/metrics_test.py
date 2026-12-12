@@ -1311,6 +1311,92 @@ class RunEndedAndHelperContractTests(unittest.TestCase):
                     f"scripts/metrics.py references `{var_name}.{attr}`, which does not exist on {mod.__name__}",
                 )
 
+    def test_chromium_baseline_metadata_and_cross_baseline_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "staging"
+            hist_path = out_dir / "data" / "benchmarks" / "history.json"
+            latest_path = out_dir / "data" / "benchmarks" / "latest.json"
+
+            # First run: historical Chrome for Testing 152 (PGO), no chrome_name/chrome_pgo keys.
+            base_env = {
+                "os": "Linux-6.12-x86_64",
+                "cpu": "AMD Custom CPU",
+                "gpu": "RADV NAVI33",
+                "machopo": "aaaa1111aaaa1111",
+                "profile": "perf",
+                "chrome": "152.0.7977.82",
+            }
+            suites_m1 = {
+                "SuiteA": {"status": "done", "errors": [], "summaries": [], "iterations": [{"SuiteA": {"total": 50.0, "tests": {}}}]},
+                "SuiteB": {"status": "done", "errors": [], "summaries": [], "iterations": [{"SuiteB": {"total": 40.0, "tests": {}}}]},
+            }
+            suites_c1 = {
+                "SuiteA": {"status": "done", "errors": [], "summaries": [], "iterations": [{"SuiteA": {"total": 40.0, "tests": {}}}]},
+                "SuiteB": {"status": "done", "errors": [], "summaries": [], "iterations": [{"SuiteB": {"total": 40.0, "tests": {}}}]},
+            }
+            m1_path = root / "m1.json"
+            c1_path = root / "c1.json"
+            m1_path.write_text(json.dumps({"environment": base_env, "iterations": 1, "suites": suites_m1}), encoding="utf-8")
+            c1_path.write_text(json.dumps({"environment": base_env, "iterations": 1, "suites": suites_c1}), encoding="utf-8")
+            metrics.export_speedometer(
+                m1_path, c1_path, out_dir,
+                machine_id="steam-machine", machine_label="Steam Machine",
+                timestamp="2026-12-11T00:00:00Z", default_suite_count=2,
+            )
+
+            # Second run: switch baseline to Chromium 158 (no PGO).
+            # SuiteA: machopo unchanged (50ms), Chromium faster (30ms -> ratio +33%) -> MUST NOT flag ratio regression across baselines.
+            # SuiteB: machopo slowed >5% (40ms -> 44ms, +10%) -> MUST STILL flag machopo median regression.
+            # Also verify chrome_data env overrides machopo_data chrome fields (for --reuse-chrome).
+            m2_env = {**base_env, "machopo": "bbbb2222bbbb2222"}
+            c2_env = {
+                **m2_env,
+                "chrome": "158.0.8127.107",
+                "chrome_name": "Chromium",
+                "chrome_pgo": False,
+            }
+            suites_m2 = {
+                "SuiteA": {"status": "done", "errors": [], "summaries": [], "iterations": [{"SuiteA": {"total": 50.0, "tests": {}}}]},
+                "SuiteB": {"status": "done", "errors": [], "summaries": [], "iterations": [{"SuiteB": {"total": 44.0, "tests": {}}}]},
+            }
+            suites_c2 = {
+                "SuiteA": {"status": "done", "errors": [], "summaries": [], "iterations": [{"SuiteA": {"total": 30.0, "tests": {}}}]},
+                "SuiteB": {"status": "done", "errors": [], "summaries": [], "iterations": [{"SuiteB": {"total": 48.0, "tests": {}}}]},
+            }
+            m2_path = root / "m2.json"
+            c2_path = root / "c2.json"
+            m2_path.write_text(json.dumps({"environment": m2_env, "iterations": 1, "suites": suites_m2}), encoding="utf-8")
+            c2_path.write_text(json.dumps({"environment": c2_env, "iterations": 1, "suites": suites_c2}), encoding="utf-8")
+            res2 = metrics.export_speedometer(
+                m2_path, c2_path, out_dir,
+                history_path=hist_path, latest_path=latest_path,
+                machine_id="steam-machine", machine_label="Steam Machine",
+                timestamp="2026-12-12T00:00:00Z", default_suite_count=2,
+            )
+
+            entry2 = res2["by_machine"]["steam-machine"]
+            self.assertEqual(entry2["chrome_name"], "Chromium")
+            self.assertEqual(entry2["chrome_version"], "158.0.8127.107")
+            self.assertFalse(entry2["chrome_pgo"])
+            self.assertFalse(entry2["chrome_baseline_drift"])
+            self.assertEqual([r["suite"] for r in entry2["regressions"]], ["SuiteB"])
+            self.assertIn("machopo median", entry2["regressions"][0]["reason"])
+            self.assertNotIn("ratio", entry2["regressions"][0]["reason"])
+
+            md = (out_dir / "data" / "benchmarks" / "latest.md").read_text(encoding="utf-8")
+            self.assertIn("Chromium: `158.0.8127.107` (no PGO)", md)
+            self.assertIn("vs Chromium", md)
+            self.assertIn("| Chromium median (ms) |", md)
+
+            # Same version number with different PGO flag must also suppress drift.
+            same_ver_diff_pgo = {**entry2, "chrome_pgo": True, "score_chrome": entry2["score_chrome"] * 1.2}
+            drifted, _ = metrics.detect_chrome_drift(same_ver_diff_pgo, entry2)
+            self.assertFalse(drifted)
+            same_ver_diff_name = {**entry2, "chrome_name": "Chrome for Testing", "score_chrome": entry2["score_chrome"] * 1.2}
+            drifted2, _ = metrics.detect_chrome_drift(same_ver_diff_name, entry2)
+            self.assertFalse(drifted2)
+
 
 if __name__ == "__main__":
     unittest.main()

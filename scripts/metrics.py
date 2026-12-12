@@ -1566,14 +1566,30 @@ def _extract_subtests(
     return rows
 
 
+def baseline_short_name(chrome_name: str | None) -> str:
+    """Short display label for the comparison browser (`Chromium` or `Chrome`)."""
+    name = (chrome_name or "").strip()
+    if "chromium" in name.lower():
+        return "Chromium"
+    return "Chrome"
+
+
 def detect_chrome_drift(
     cur_run: dict[str, Any],
     prev_run: dict[str, Any] | None,
     threshold: float = DEFAULT_DRIFT_THRESHOLD,
 ) -> tuple[bool, float | None]:
-    """Detects whether Chrome's baseline drifted beyond `threshold` between two
-    runs on the same machine and same Chrome version."""
+    """Detects whether the comparison browser's baseline drifted beyond
+    `threshold` between two runs on the same machine, browser, PGO mode, and version."""
     if prev_run is None:
+        return False, None
+    cur_name = cur_run.get("chrome_name") or "Chrome for Testing"
+    prev_name = prev_run.get("chrome_name") or "Chrome for Testing"
+    if cur_name != prev_name:
+        return False, None
+    cur_pgo = bool(cur_run.get("chrome_pgo")) if "chrome_pgo" in cur_run else True
+    prev_pgo = bool(prev_run.get("chrome_pgo")) if "chrome_pgo" in prev_run else True
+    if cur_pgo != prev_pgo:
         return False, None
     cur_ver = cur_run.get("chrome_version")
     if not cur_ver or cur_ver != prev_run.get("chrome_version"):
@@ -1610,9 +1626,13 @@ def detect_bench_regressions(
     cur_suites: dict[str, dict[str, Any]],
     prev_suites: dict[str, dict[str, Any]] | None,
     threshold: float = DEFAULT_REGRESSION_THRESHOLD,
+    *,
+    compare_ratio: bool = True,
 ) -> list[dict[str, Any]]:
     """Detects per-suite regressions (> `threshold` slowdown in machopo median
-    or machopo/Chrome ratio, or a previously valid suite turning invalid)."""
+    or machopo/baseline ratio, or a previously valid suite turning invalid).
+    When `compare_ratio` is False (e.g. baseline browser or version changed),
+    only machopo median and validity regressions are checked."""
     if not prev_suites:
         return []
     regressions: list[dict[str, Any]] = []
@@ -1642,7 +1662,7 @@ def detect_bench_regressions(
         m_pct = ((cur_m - prev_m) / prev_m) if (prev_m and cur_m is not None) else None
         r_pct = ((cur_r - prev_r) / prev_r) if (prev_r and cur_r is not None) else None
         m_regressed = m_pct is not None and m_pct > threshold
-        r_regressed = r_pct is not None and r_pct > threshold
+        r_regressed = compare_ratio and r_pct is not None and r_pct > threshold
         if m_regressed or r_regressed:
             reasons = []
             if m_regressed:
@@ -1674,16 +1694,21 @@ def render_benchmarks_markdown(latest_entry: dict[str, Any], machine_info: dict[
     score_c = latest_entry["score_chrome"]
     ratio_gm = latest_entry["ratio_geomean"]
     mem = latest_entry["peak_memory_mib"]
+    chrome_name = latest_entry.get("chrome_name") or "Chrome for Testing"
+    chrome_short = baseline_short_name(chrome_name)
+    chrome_pgo = bool(latest_entry.get("chrome_pgo")) if "chrome_pgo" in latest_entry else True
+    pgo_tag = "PGO" if chrome_pgo else "no PGO"
     lines = [
         "# Speedometer 3.1 Benchmark Summary",
         "",
         f"- Run ID: `{latest_entry['id']}`",
         f"- Timestamp: `{latest_entry['timestamp']}`",
         f"- Machine: `{latest_entry['machine_id']}` — {machine_info['label']} ({machine_info['cpu']}, {machine_info['gpu']})",
-        f"- machopo: `{latest_entry['machopo_rev']}` (`{latest_entry['profile']}` profile), Chrome: `{latest_entry['chrome_version']}`",
+        f"- machopo: `{latest_entry['machopo_rev']}` (`{latest_entry['profile']}` profile, ThinLTO, no PGO), "
+        f"{chrome_name}: `{latest_entry['chrome_version']}` ({pgo_tag})",
         f"- Iterations: {latest_entry['iterations']}, Valid suites: {latest_entry['valid_suites']}/{latest_entry['total_suites']}",
-        f"- Speedometer 3.1 score: machopo `{score_m if score_m is not None else 'N/A'}` vs Chrome `{score_c if score_c is not None else 'N/A'}`",
-        f"- Geometric mean (`machopo / Chrome`): `{f'{ratio_gm:.2f}x' if ratio_gm is not None else 'N/A'}`",
+        f"- Speedometer 3.1 score: machopo `{score_m if score_m is not None else 'N/A'}` vs {chrome_short} `{score_c if score_c is not None else 'N/A'}`",
+        f"- Geometric mean (`machopo / {chrome_short}`): `{f'{ratio_gm:.2f}x' if ratio_gm is not None else 'N/A'}`",
     ]
     if mem is not None:
         lines.append(f"- Peak memory (max suite): `{mem:.1f} MiB`")
@@ -1692,9 +1717,9 @@ def render_benchmarks_markdown(latest_entry: dict[str, Any], machine_info: dict[
         drift = latest_entry.get("chrome_drift_pct")
         lines += [
             "",
-            f"> WARNING: Chrome baseline drifted by {drift:+.2f}% on the same machine and Chrome version."
+            f"> WARNING: {chrome_short} baseline drifted by {drift:+.2f}% on the same machine and {chrome_short} version."
             if drift is not None
-            else "> WARNING: Chrome baseline drifted on the same machine and Chrome version.",
+            else f"> WARNING: {chrome_short} baseline drifted on the same machine and {chrome_short} version.",
         ]
 
     regressions = latest_entry.get("regressions", [])
@@ -1707,7 +1732,7 @@ def render_benchmarks_markdown(latest_entry: dict[str, Any], machine_info: dict[
         "",
         "## Suites",
         "",
-        "| Suite | machopo median (ms) | p95 (ms) | min (ms) | first (ms) | Chrome median (ms) | Ratio |",
+        f"| Suite | machopo median (ms) | p95 (ms) | min (ms) | first (ms) | {chrome_short} median (ms) | Ratio |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for name, s in latest_entry["suites"].items():
@@ -1750,14 +1775,20 @@ def export_speedometer(
 
     env = dict(machopo_data.get("environment") or {})
     if chrome_data and chrome_data.get("environment"):
-        for k, v in chrome_data["environment"].items():
-            env.setdefault(k, v)
+        chrome_env = chrome_data["environment"]
+        for k, v in chrome_env.items():
+            if k in ("chrome", "chrome_name", "chrome_pgo", "chrome_binary"):
+                env[k] = v
+            else:
+                env.setdefault(k, v)
 
     resolved_machine = machine_id or normalize_machine_id(env)
     mach_info = machine_metadata(env, label=machine_label)
     machopo_rev = str(env.get("machopo") or git_rev(ROOT))
     profile = str(env.get("profile") or "perf")
     chrome_version = str(env.get("chrome") or "")
+    chrome_name = str(env.get("chrome_name") or "Chrome for Testing")
+    chrome_pgo = bool(env.get("chrome_pgo")) if "chrome_pgo" in env else True
     iterations = int(machopo_data.get("iterations") or 0)
 
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -1890,7 +1921,9 @@ def export_speedometer(
         "machine_id": resolved_machine,
         "machopo_rev": machopo_rev,
         "profile": profile,
+        "chrome_name": chrome_name,
         "chrome_version": chrome_version,
+        "chrome_pgo": chrome_pgo,
         "iterations": iterations,
         "valid_suites": valid_suites,
         "total_suites": total_suites,
@@ -1904,10 +1937,18 @@ def export_speedometer(
 
     drifted, drift_pct = detect_chrome_drift(run_entry, prev_same_machine, threshold=drift_threshold)
     run_entry["chrome_baseline_drift"] = drifted
+    same_baseline = (
+        prev_same_machine is not None
+        and (prev_same_machine.get("chrome_name") or "Chrome for Testing") == chrome_name
+        and (bool(prev_same_machine.get("chrome_pgo")) if "chrome_pgo" in prev_same_machine else True) == chrome_pgo
+        and bool(chrome_version)
+        and prev_same_machine.get("chrome_version") == chrome_version
+    )
     regressions = detect_bench_regressions(
         history_suites,
         prev_same_machine.get("suites") if prev_same_machine else None,
         threshold=regression_threshold,
+        compare_ratio=same_baseline,
     )
 
     history_runs.append(run_entry)
@@ -1956,13 +1997,14 @@ def print_bench_summary(latest: dict[str, Any], out_dir: Path) -> None:
     score_m = entry["score_machopo"]
     score_c = entry["score_chrome"]
     ratio = entry["ratio_geomean"]
+    base_short = baseline_short_name(entry.get("chrome_name")).lower()
     print(
         f"\nSpeedometer export ({entry['id']} on {machine_id}):\n"
         f"  Valid suites: {entry['valid_suites']}/{entry['total_suites']} ({entry['iterations']} iterations)\n"
         f"  Score:        machopo={score_m if score_m is not None else 'N/A'} "
-        f"chrome={score_c if score_c is not None else 'N/A'} "
+        f"{base_short}={score_c if score_c is not None else 'N/A'} "
         f"ratio_geomean={f'{ratio:.3f}x' if ratio is not None else 'N/A'}\n"
-        f"  Alerts:       chrome_drift={entry['chrome_baseline_drift']} regressions={len(entry['regressions'])}\n"
+        f"  Alerts:       baseline_drift={entry['chrome_baseline_drift']} regressions={len(entry['regressions'])}\n"
         f"  Output:       {out_dir / 'data' / 'benchmarks'}"
     )
 
