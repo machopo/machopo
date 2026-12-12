@@ -1,7 +1,7 @@
 # RFC 0201：`EventSource`（Server-Sent Events）
 
 - 開始日期：2026-12-12
-- 狀態：🚧 已排程：2026-12-12
+- 狀態：✅ 已完成：2026-12-12
 - 細節：無
 
 ## 摘要
@@ -31,12 +31,11 @@ Server-Sent Events（`EventSource`）是現代網頁即時單向推播的標準�
 - CSP `connect-src` 強制攔截（machopo 目前 CSP 僅執行 `frame-ancestors`）。
 - HTTP/1.1 每 host 6 條連線上限（屬全站網路層既有限制）。
 
-### 要解決或調整的 `docs/limitations.md` 條目
+### 已更新的 `docs/limitations.md` 條目
 
-完成後更新 [docs/limitations.md](../../docs/limitations.md)：
+完成時已更新 [docs/limitations.md](../../docs/limitations.md)：
 
-- **網路**：新增 `EventSource` 支援範圍與剩餘限制（無 DevTools `Network.eventSourceMessageReceived` CDP 事件、無 CSP `connect-src`、活躍連線以強參考保活至 `CLOSED` 或執行環境銷毀、僅對 JS 暴露）；同步更新 bad-port 條目，註明 `EventSource` 與 `WebSocket` 均已封鎖 Fetch §2.9 bad port（`fetch()` 與 `XMLHttpRequest` 仍未封鎖）。
-- **Bindings 和 DOM API**：若有任何過時或關聯敘述同步校正；其餘既有不相關條目不動。
+- **網路**：新增 `EventSource` 支援範圍與剩餘限制（無 `dom_wasm` WIT、無 DevTools `Network.eventSourceMessageReceived` CDP 事件、無 CSP `connect-src` 與 Service Worker 攔截、`64 KiB` `Last-Event-ID` 與 `64 MiB` 解析緩衝上限、活躍連線以強參考保活至 `CLOSED` 或執行環境銷毀）；同步更新 bad-port 與 CORS 條目，反映 `EventSource` 已納入封鎖與 CORS 範圍。驗收與測試結果見 [progress.md](progress.md)。
 
 ## 設計概要
 
@@ -77,7 +76,8 @@ es.onerror = () => {
     2. `request.mode == RequestMode::Cors`、`request.destination == RequestDestination::Empty`、`request.redirect == RedirectMode::Follow`、`!request.keepalive`、`!request.use_cors_preflight`。
     3. `request.headers` 僅允許單一 `("accept", "text/event-stream")`（名稱與值 ASCII 不分大小寫比對），不可夾帶任何其他 header。
     4. 若 `es.last_event_id` 為 `Some(id)`，驗證長度在上限內且不含 `\r`、`\n`、`\0`。
-  - 違反任一條件即視為被攻破 renderer，回傳網路拒絕並通報 `BadMessage`（確保 `fetch()` 與惡意 renderer 永遠無法藉此繞過 CORS preflight）。
+  - 違反任一條件即視為被攻破 renderer，回傳網路拒絕並通報 `BadMessageReason::InvalidEventSourceRequest`（確保 `fetch()` 與惡意 renderer 永遠無法藉此繞過 CORS preflight）。
+  - Browser 側對串流 `FetchResource`（`StreamingResourceClient`）預設採 `AtRedirects::Wait` 供 `fetch()`／`XHR` 走 `ReceivedRedirect` → `FollowRedirect`；當 `request.event_source.is_some()` 時改傳 `AtRedirects::Follow`（實作期間由 `shell` 跨行程 `301` 測試抓出此問題並補上對應 mutation test），讓 `net::url_loader` 直接跟隨重導並計算 `permanent_redirect_url`。
 
 ### 2. 網路層微調（`net`）
 
@@ -95,27 +95,27 @@ es.onerror = () => {
   - `EventSource` 寄宿於 `EventTargetImpl` 的 `event_source: Member<EventSourceData>`（`elise::GcObject`），plain 狀態放在 `LocalExternal<Cell<Option<Box<EventSourceState>>>>`（與 `WebSocketData` 同模式，操作期間取出再放回，零額外 `RefCell`）。
   - 活躍連線（`readyState != Closed`）以 `ExecutionContext::event_sources: Member<HeapVector<EventTargetImpl>>` 強參考保活；轉入 `Closed` 或環境銷毀時立即移出。
   - 新增 `ElementTaskKind::EventSource` 與 `NativeAction::EventSourceReconnect`，確保事件派送與重連計時器嚴格歸屬所屬 `ExecutionContext` 的 event loop。
-- **WHATWG §9.2.6 增量解析器（`crates/dom_api/src/eventsource.rs`）**：
-  - 內含 `encoding_rs::Decoder`（`UTF_8.new_decoder_with_bom_removal()`，自動僅剝除串流最開頭單一 UTF-8 BOM，第二個 BOM 依規範保留，非法 UTF-8 序列轉 U+FFFD）。
-  - 行狀態機跨任意 chunk 邊界切分 `\r`、`\n`、`\r\n`（記住前一個 chunk 尾端是否為 `\r` 以便吞掉下一個 chunk 開頭的 `\n`）。
+- **WHATWG §9.2.6 增量解析器（[crates/dom/src/eventsource.rs](../../crates/dom/src/eventsource.rs)）**：
+  - 內含 `encoding_rs::Decoder`（`UTF_8.new_decoder_with_bom_removal()`，自動僅剝除串流最開頭單一 UTF-8 BOM，第二個 BOM 依規範保留，非法 UTF-8 序列轉 U+FFFD），以 `8 KiB` 切片逐段解碼以限制暫態記憶體。
+  - 行狀態機跨任意 chunk 邊界切分 `\r`、`\n`、`\r\n`（記住前一個 chunk 尾端是否為 `\r` 以便吞掉下一個 chunk 開頭的 `\n`，單獨 `\r` 立即送行不等待後續 chunk）。
   - 欄位處理：
-    - 空行：觸發 dispatch（先將 `last_event_id_buffer` 寫入 `last_event_id`；若 `data_buffer` 為空則只清空 `event_type_buffer` 不派發；否則移除尾端單一 `\n`，建構 `MessageEvent`［`type` 預設 `"message"`，`data`，`origin = event_stream_origin`，`lastEventId = last_event_id`，`isTrusted = true`］，清空 `data_buffer` 與 `event_type_buffer`）。
+    - 空行：觸發 dispatch（先將 `last_event_id_buffer` 寫入 `last_event_id`；若 `data_buffer` 為空則清空 `event_type_buffer` 並透過 `EventSourceParsed::LastEventId` 仍提交最新 `last_event_id` 而不派發 `MessageEvent`；否則移除尾端單一 `\n`，建構 `MessageEvent`［`type` 預設 `"message"`，`data`，`origin = event_stream_origin`，`lastEventId = last_event_id`，`isTrusted = true`］，清空 `data_buffer` 與 `event_type_buffer`）。
     - `:` 開頭：註解，忽略。
     - 其餘行切第一個 `:` 得分欄位名與值（無冒號則整行為欄位名、值為空字串），若值開頭是單一 `U+0020` 空白則剝除一個：
       - `event`：覆寫 `event_type_buffer`。
       - `data`：附加值與一個 `\n` 至 `data_buffer`。
-      - `id`：若值不含 `U+0000` NUL 才覆寫 `last_event_id_buffer`（含 NUL 則整個欄位忽略，保留前值；空值與無冒號 `id` 會將 buffer 設為空字串）。
+      - `id`：若值不含 `U+0000` NUL 才覆寫 `last_event_id_buffer`（含 NUL 則整個欄位忽略，保留前值；空值與無冒號 `id` 會將 buffer 設為空字串；超 `64 KiB` 回傳 `EventSourceParseError::LastEventIdTooLong`）。
       - `retry`：僅當值非空且全為 ASCII 數字（`0..=9`）時飽和解析為毫秒數更新 `reconnection_time_ms`（其餘忽略）。
       - 其他欄位名：忽略。
-  - 串流結束（EOF）時沖刷 UTF-8 decoder（不模擬尾端空行，未結尾的緩衝依規範丟棄）。
-- **WebIDL 介面與 cross-realm 行為（`crates/dom_api/src/interfaces.rs`、`crates/dom_js`）**：
-  - 宣告 `interface EventSource : EventTarget`（`[Exposed=(Window, Worker)]`，JS-only），建構子 `constructor(url: USVString, eventSourceInitDict?: EventSourceInit)`；以 `this` 的 relevant settings object 解析相對 URL，並於 `EventSource` 自身 realm 建立事件物件（滿足 `eventsource-constructor-url-multi-window.htm` 與 `eventsource-onmessage-realm.htm`）。
-  - `Content-Type` 驗證：以 `parse_mime_type` 解析回應標頭的 `Content-Type`，檢查 essence（`type/subtype`）為 `text/event-stream`（ASCII 不分大小寫）；無 `Content-Type` 或無法解析或非 `text/event-stream` 一律 fail connection。
+  - 串流結束（EOF）時丟棄未結尾行與未派發緩衝（不模擬尾端空行，未提交的 `id:` 不覆寫 `last_event_id`）。
+- **WebIDL 介面與 cross-realm 行為（[crates/dom_api/src/interfaces.rs](../../crates/dom_api/src/interfaces.rs)、[crates/dom_api/src/eventsource.rs](../../crates/dom_api/src/eventsource.rs)、`crates/dom_js`）**：
+  - 宣告 `interface EventSource : EventTarget`（`[Exposed=(Window, Worker)]`，JS-only），建構子 `constructor(url: DomString, eventSourceInitDict?: EventSourceInit)`；以 `this` 的 relevant settings object 解析相對 URL，並於 `EventSource` 自身 realm 建立事件物件（滿足 `eventsource-constructor-url-multi-window.htm` 與 `eventsource-onmessage-realm.htm`）。
+  - `Content-Type` 驗證：複用 `form_data::extract_mime_type` 解析回應標頭的 `Content-Type`，檢查 essence（`type/subtype`）為 `text/event-stream`（ASCII 不分大小寫）；無 `Content-Type` 或無法解析或非 `text/event-stream` 一律 fail connection。
   - **永久失敗（`CLOSED` + `error`，不重連）**：HTTP 非 `200`（含 `204`/`205`/`4xx`/`5xx`）、無效或非 `text/event-stream` MIME、`window.stop()`／`Aborted`、`NetError.is_cors_error`、`NetErrorCode::BlockedByClient`（Mixed Content／Fetch §2.9 bad port）、`AccessDenied`、`UnknownUrlScheme`、`InvalidUrl`、`UnsafeRedirect`、`InvalidRedirect`、`TooManyRedirects`、`FileNotFound`、`BlockedByResponse`、`BlockedByOrb`，以及未開通階段的 `SslProtocolError`／`Cert*` 與通用 `Failed`（涵蓋 revoked／broken `blob:` URL）。
   - **自動重連（`CONNECTING` + `error` + `retry` 計時器）**：（1）已開通（`OPEN`）之後的正常 EOF 或任何非 `Aborted` 串流中斷；（2）連線／重連階段遭遇暫時性傳輸錯誤（`NameNotResolved`、`ConnectionRefused`、`ConnectionReset`、`ConnectionFailed`、`TimedOut`）。
   - **安全與記憶體上限**：`Last-Event-ID` 上限 `64 KiB`（`65,536` bytes），Browser `check_request` 驗證超限或含 `\r`/`\n`/`\0` 一律判 `BadMessage`，合法 renderer 亦於收到超過 `64 KiB` 的 `id:` 時立即本地失敗關閉（`CLOSED` + `error`）而不送超限請求；`EventSourceParser` 單行與單事件累加緩衝上限 `64 MiB`，超限即中止串流並轉 `CLOSED` + `error`。
-- **Renderer 串流整合（`crates/renderer`）**：
-  - 主執行緒（[crates/renderer/src/render_thread/documents.rs](../../crates/renderer/src/render_thread/documents.rs)）與 worker（[crates/renderer/src/worker_thread.rs](../../crates/renderer/src/worker_thread.rs)）透過即時推入 callback（比照 `WebSocketSubmitter`）發送 `RendererHostMsg::FetchResource { stream_response: true, event_source: Some(...) }` 與 `CancelResource`，收到 `ResourceResponseHead` 後以 `ipc::data_pipe::Consumer` 依 `BYTES_PER_TASK` 分批讀取並送入 `EventSource` 串流處理（`Consumer::watch` 非同步喚醒），`ResourceComplete` 與 `Read::Done` 會合後觸發 EOF／錯誤處理。
+- **Renderer 串流整合（[crates/renderer/src/eventsource.rs](../../crates/renderer/src/eventsource.rs)、[crates/renderer/src/render_thread.rs](../../crates/renderer/src/render_thread.rs)、[crates/renderer/src/worker_thread.rs](../../crates/renderer/src/worker_thread.rs)）**：
+  - 主執行緒與 worker 共用 `EventSourceManager`，透過即時推入 `EventSourceSubmitter` 發送 `RendererHostMsg::FetchResource { stream_response: true, event_source: Some(...) }` 與 `CancelResource`，收到 `ResourceResponseHead` 後以 `ipc::data_pipe::Consumer` 依 `64 KiB`（`BYTES_PER_TASK`）分批讀取並送入 `dom_api::event_source_chunk`（`Consumer::watch` 非同步喚醒），`ResourceComplete` 與 `Read::Done` 會合後只把 `Option<NetError>` 交給 `dom_api::event_source_complete`（不暴露 `ipc::TimeTicks` 至 `dom_js`）。
   - `window.stop()`：於 [crates/dom_api/src/frame_ops.rs](../../crates/dom_api/src/frame_ops.rs) 的 `stop_local_subtree` 中止該文件所有活躍 `EventSource`（取消請求與重連計時器、設為 `CLOSED`、派發 `error`）；換頁／`discard_one_document`／top-level `set_frame_document` 與 worker 銷毀則靜默取消並清理。
 
 ### 測試
@@ -169,10 +169,12 @@ es.onerror = () => {
 6. **1-1A（網路錯誤重連 vs 永久失敗）**：於 `NetError` 保留 `NetErrorCode::Failed` 並新增 `pub is_cors_error: bool`，另增 `NetErrorCode::BlockedByClient` 供 Mixed Content 與 bad port 使用；非 `200`／錯 MIME／`Aborted`（`window.stop()`）／CORS／policy block／不支援 scheme／redirect 結構錯誤與未開通階段的憑證或通用錯誤一律永久 `CLOSED` 不重連；已開通後的 EOF／非 `Aborted` 中斷，以及未開通階段的暫時性傳輸錯誤（`NameNotResolved`、`ConnectionRefused`、`ConnectionReset`、`ConnectionFailed`、`TimedOut`）排程自動重連。不選 1-1B（未開通前一切網路錯誤永久關閉），避免伺服器重啟時重連首跳即永久死亡。
 7. **1-2A（`dom` ↔ `renderer` 交握方式）**：於 `dom` 新增即時推入 `EventSourceSubmitter`（未安裝時回退至內部佇列供 `dom_js` 測試），並於 `renderer` 新增主執行緒與 worker 共用的 `EventSourceManager`（底層直發既有 `FetchResource { stream_response: true }`／`CancelResource`、共用 `ipc::data_pipe::Consumer` 與 `NetworkAgent`）。不選 1-2B（擴充 `FetchHostRequest`／`LoadSink` 與 `xhr_streams` 為三向分支），避免重連計時器／`window.stop()`／換頁漏排空及狀態糾纏。
 8. **1-3A（`Last-Event-ID` 與解析緩衝上限）**：`Last-Event-ID` 上限 `64 KiB`（Browser `check_request` 違規判 `BadMessage`，合法 renderer 端同步拒收超限 `id:` 並本地關閉以免觸發 `BadMessage`）；`EventSourceParser` 單行／單事件累加緩衝上限 `64 MiB`（超限中止並轉 `CLOSED` + `error`，對齊 `WebSocket` 防護無 commit limit 平台的 OOM）。不選 1-3B（解析器不設上限）。
+9. **2-1A（WPT `eventsource/` 納管與既有 `.ini` 收斂）**：於 `tests/wpt/include.txt` 整目錄納管 `eventsource/`（逐一排查修正實作問題，僅對不支援前置能力如 `serviceworker` 留精準 `.ini` 並附註解），同時收斂受 `EventSource` 暴露影響的 4 份既有 `.ini`（`expected-self-properties.worker.js.ini`、`001.worker.js.ini`、`003.any.js.ini`、`fetch-destination.https.html.ini`）。不選 2-1B（只挑少數檔案納管）。
+10. **2-2A（`about:demo` 區塊、情境與文件收尾）**：於 `resources/demo.html` 新增離線自足 `#eventsource-demo`（驗證暴露、常數、無效網址 `SyntaxError`、離線 `data:text/event-stream` 真實 `open`／`message`／`lastEventId`／自訂事件／`close()` 與 port 22 非同步封鎖失敗），新增 `tests/scenarios/eventsource.txt` 自動驗證，收尾時移除暫存 mutation spec 並更新 `docs/limitations.md`、`docs/architecture.md` 與改到 crate 的 `README.md`。不選 2-2B（僅驗證建構子與封鎖埠）。
 
 ## 待決定
 
-第 2 段開始前須確認的 WPT 納管與示範頁範圍，將於第 1 段完成後列出。
+無（全數設計與分階段項目皆已確認）。
 
 ## 之後的可能
 

@@ -1375,6 +1375,79 @@
         });
       })();
     </script>
+    <div class="script" id="eventsource-demo">
+      <p>Server-Sent Events (<code>EventSource</code>): click to verify constructor exposure,
+         readyState constants, synchronous invalid-URL validation, an offline
+         <code>data:text/event-stream</code> stream (<code>open</code>, <code>message</code>,
+         <code>lastEventId</code>, custom <code>ping</code> event, and <code>close()</code>), and
+         asynchronous blocked-port failure (<code>http://127.0.0.1:22/</code>), or connect to a
+         local SSE endpoint below.</p>
+      <p>
+        <button id="es-check-btn" type="button">Check EventSource API</button>
+      </p>
+      <p id="es-note">EventSource not checked yet.</p>
+      <p>
+        <input id="es-url" type="text" value="http://127.0.0.1:8765/events" aria-label="EventSource URL">
+        <button id="es-connect-btn" type="button">Connect</button>
+        <button id="es-close-btn" type="button">Close</button>
+      </p>
+      <p id="es-live-note">Not connected.</p>
+    </div>
+    <script>
+      (() => {
+        const note = document.getElementById("es-note");
+        document.getElementById("es-check-btn").addEventListener("click", () => {
+          const api = typeof EventSource === "function";
+          const consts = [
+            EventSource.CONNECTING,
+            EventSource.OPEN,
+            EventSource.CLOSED,
+          ].join(",");
+          let errName = "ok";
+          try {
+            new EventSource("http://this is invalid/");
+          } catch (e) {
+            errName = e.name;
+          }
+          const streamEvents = [];
+          const dataUrl = "data:text/event-stream," + encodeURIComponent(
+            "id: 1\ndata: hello\n\nevent: ping\ndata: pong\n\n"
+          );
+          const stream = new EventSource(dataUrl);
+          stream.onopen = () => streamEvents.push(`open(${stream.readyState})`);
+          stream.onmessage = (ev) => streamEvents.push(`msg(${ev.data},${ev.lastEventId})`);
+          stream.addEventListener("ping", (ev) => {
+            streamEvents.push(`ping(${ev.data},${ev.lastEventId})`);
+            stream.close();
+            streamEvents.push(`closed(${stream.readyState})`);
+            const blocked = new EventSource("http://127.0.0.1:22/blocked");
+            blocked.onerror = () => {
+              note.textContent = `api=${api}, consts=${consts}, err=${errName}, stream=${streamEvents.join(",")}, blocked=error(${blocked.readyState})`;
+            };
+          });
+        });
+        const liveNote = document.getElementById("es-live-note");
+        let active = null;
+        document.getElementById("es-connect-btn").addEventListener("click", () => {
+          if (active) active.close();
+          try {
+            active = new EventSource(document.getElementById("es-url").value);
+            liveNote.textContent = `Connecting to ${active.url}...`;
+            active.onopen = () => { liveNote.textContent = "Connected."; };
+            active.onmessage = (ev) => { liveNote.textContent = `Message (${ev.lastEventId}): ${ev.data}`; };
+            active.onerror = () => { liveNote.textContent = `Error (readyState=${active.readyState}).`; };
+          } catch (e) {
+            liveNote.textContent = `${e.name}: ${e.message}`;
+          }
+        });
+        document.getElementById("es-close-btn").addEventListener("click", () => {
+          if (active) {
+            active.close();
+            liveNote.textContent = "Closed.";
+          }
+        });
+      })();
+    </script>
     <div class="script form-demo validation-demo" id="form-validation-demo">
       <p>Constraint validation: submit while empty to block submission, focus the required field,
          and apply <code>:user-invalid</code>; enter three uppercase letters to match

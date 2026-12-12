@@ -7041,3 +7041,7 @@ css/selectors/valid-invalid-form-fieldset.html
 css/selectors/user-valid.html
 css/selectors/user-invalid.html
 css/selectors/user-invalid-form-submission-invalidation.html
+
+# WHATWG HTML Server-Sent Events (`EventSource` on Window, DedicatedWorker,
+# and SharedWorker).
+eventsource/

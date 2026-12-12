@@ -1,0 +1,10 @@
+# about:demo's inline EventSource panel: verifies EventSource exposure,
+# readyState constants, synchronous invalid-URL SyntaxError, offline
+# data:text/event-stream open/message/custom-event/lastEventId/close flow, and
+# asynchronous failure closure for blocked port 22.
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #eventsource-demo
+click #es-check-btn
+wait-text #es-note "api=true, consts=0,1,2, err=SyntaxError, stream=open(1),msg(hello,1),ping(pong,1),closed(2), blocked=error(2)"
