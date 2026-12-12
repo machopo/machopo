@@ -1,0 +1,154 @@
+# Lifecycle and ordering audit: renderer process, compositing / Viz, input
+
+All paths are relative to `the repository root`. Nothing was built or run: every "what happens" below is from reading; timing feasibility of a crossing is always inferred.
+
+## Orientation
+
+- Browser: UI thread; one IO thread for all renderer channels; Viz in-process (`VizCompositorThread` + `CrGpuMain`, `crates/viz/src/thread.rs:353-769`, `173-300`).
+- Renderer: main thread, one compositor thread multiplexing `ProxyImpl`s by `LocalFrameToken` (`crates/compositor/src/proxy_main.rs:204-361`), raster/worker threads.
+- One OS channel per renderer process. Renderer -> Browser has two destinations on it: `to_browser::HOST` (decoded on IO, forwarded to UI) and `to_browser::FRAME_SINK` (checked by `SinkAuth` on IO, then pushed to the Viz crossbeam channel) (`crates/browser/src/render_process_host.rs:312-347`). So renderer main-thread and compositor-thread sends are ordered on the wire but fan out to two receivers (UI thread, Viz thread) with no mutual order.
+- Browser -> renderer: `to_renderer::MAIN` (main thread) and `to_renderer::COMPOSITOR` (compositor thread): again no mutual order after the renderer's IO thread.
+- UI thread -> Viz is a third path (crossbeam `Sender<VizMsg>`), and UI thread -> IO thread `SinkAuth` is a shared mutex written directly (`render_process_host.rs:1661-1690`).
+- In-process renderers (`RendererLauncher::InProcess`) send compositor messages straight to Viz with no `SinkAuth` (`render_process_host.rs:1384-1613`); findings about `SinkAuth` apply to process mode only.
+- `Forwarding::{All, Gone, Nothing}` filters IO -> UI forwarding (`render_process_host.rs:126-154`): after `kill`/`crash` only `RendererGone` passes; after `unload`/`abandon` nothing passes.
+- UI routing of a forwarded message: `RenderProcessHosts::route` -> `LocalRoot | Renderer | Retired | Bad(UnknownLocalRoot) | Gone` (`crates/browser/src/site_instance.rs:973-1001`).
+- Ids are never reused: `RendererId` (`AtomicSequenceNumber`, `render_process_host.rs:1340`), `LocalFrameToken` / `EmbedToken` (fresh 128-bit), `FrameSinkId{client_id = tab+1, sink_id}` (`sink_ids` monotonic per tab; `TabId` monotonic, `crates/shell/src/browser_view.rs:719-722`), `Mailbox` (`crates/compositor/src/shared_image.rs:115`).
+
+## Lifecycles
+
+| object | id: who allocates / scope / reuse | ends initiated by | referring messages | on_unknown (per message) | waiters resolved? | test | verdict |
+|---|---|---|---|---|---|---|---|
+| Renderer process | `RendererId` u64, Browser, global, never reused (`render_process_host.rs:1340`) | Browser (`kill` 1990, `crash` 2019, `unload` 2057, `abandon` 2039, `shutdown` 2122); renderer (exit/crash -> channel `gone` 349-360) | every `Routed<RendererHostMsg>`; `RendererGone` synthesized on IO (3855-3858) | host missing -> `Route::Gone`, dropped (`site_instance.rs:979-981`); sends to gone host warn+drop | yes for tab state (list below); partition stores not always (F6) | `renderer_process.rs:748, 867, 945`; `multi_local_root.rs:717`; `site_instance.rs:1533` | T-OK; T-STALE (F6) |
+| Renderer bootstrap | none; `ChildInit` is first on `MAIN` (`render_process_host.rs:1538-1544`) | n/a | `RendererReady` (no-op, `web_contents.rs:8688`); Browser sends before ready are queued on the channel | n/a | no waiter on `RendererReady` | `render_process_host.rs:7600` (forwarding) | T-OK |
+| Local root + its compositor | `LocalFrameToken` 128-bit, Browser, per process, never reused (`site_instance.rs:109-121`) | Browser only (`DestroyLocalRoot` via `release_local_root_swapping` 928-964); renderer death | envelope `local_root` of every HOST message; `CompositorMsg` routed by token | Browser: retired -> dropped, sync calls refused (994-999); never known -> `UnknownLocalRoot`. Renderer: early -> buffered, retired -> dropped (`proxy_main.rs:290-324`) | yes (`on_local_root_gone`, `web_contents.rs:6763-6816`) | `site_instance.rs:1044, 1099` | T-OK |
+| Frame sink registration with Viz | `FrameSinkId`, Browser (`web_contents.rs` `sink_ids`), per tab, never reused | Browser (`InvalidateFrameSinkId`: 3353, 3436, 4576, 5454, 9192, 9247, 9303) | all `CompositorFrameSinkMsg`; `VizMsg::{Register,Invalidate}FrameSinkId` | Viz: unknown sink -> message ignored / frame dropped (`begin_frame_source.rs:62-65`, `display.rs:261-264`, `304-307`, `372-376`) | BeginFrame owed by a removed client blocks nobody (`begin_frame_source.rs:53-57`) | `web_contents.rs:9574`; `site_per_process.rs:2482` | T-ORDER (F5, first tab only) |
+| `SinkAuth.owned` (IO thread) | same `FrameSinkId`; inserted before `CreateLocalRoot` (`render_process_host.rs:1618-1657`) | never removed; dropped with the host | `ToSink.frame_sink_id` | not owned -> `UnknownFrameSink` kill (223-225) | n/a | `render_process_host.rs:6957`; `renderer_process.rs:1174` | T-OK |
+| Paint-holding fallback sink | old main `FrameSinkId` kept in `fallback_sink` (`web_contents.rs:3433-3437`) | Browser on `FirstFrame(new sink)` (5441-5447), next swap (3432), main crash (9279) | `ContentsEvent::FirstFrame(sink)` from Viz thread | stale `FirstFrame` of a non-current sink ignored (5442-5444) | no timeout found if the new sink never draws (grep `fallback_sink`) | `process_swap.rs:299`; `web_contents.rs:9819` | T-OK |
+| Frame-sink hierarchy edge | `(parent sink, child sink)`, Browser | Browser (`UnregisterFrameSinkHierarchy` 4571, 9187; implied by `remove`, `surface_aggregator.rs:483-489`) | surface quads / activation deps naming child | no edge -> dependency not waited on, surface not resolved (`surface_aggregator.rs:156-159`, `439-441`) | pending embedders unblocked on unregister/remove (356-390, 490-513) | `site_per_process.rs:1754, 1835` | T-OK |
+| Embed authorization `(child sink, EmbedToken)` | `EmbedToken` 128-bit, Browser; scope: one parent sink in `SinkAuth.embeds` | Browser (`revoke_embed` / `revoke_all_embeds`: `web_contents.rs:3345, 3352, 4568-4570, 9184-9186`) | `SubmitCompositorFrame`: surface quads, hit-test regions, activation deps | active -> ok; revoked -> ok once; neither -> `FrameSink(EmbedsSurface)` kill (`render_process_host.rs:229-247`) | n/a | `render_process_host.rs:7008` asserts prune-then-refuse | T-KILL (F1) (inferred) |
+| Child `LocalSurfaceId` | parent renderer allocates sequence, Browser owns token (`web_contents.rs:6304-6393`) | follows child local root | `SynchronizeChildVisualProperties`, `UpdateVisualProperties`, `SetRemoteFrameSurface` | unknown remote / other token / older id -> ignored (6283-6291, 6331-6347) | n/a | `web_contents.rs:9888` | T-OK |
+| Main surface id / resize ack | Browser `local_surface_id_allocator`; `resize_ack_pending` | cleared on activation, swap (3423), crash (9269), hide (6483) | `FrameTokenChanged(sink, token, lsid)` | other sink or older lsid -> no ack (`web_contents.rs:7308-7314`) | bounded by `MAX_RESIZE_BACKPRESSURE_FRAMES` (483) | `web_contents.rs:10156, 10272` | T-OK |
+| `viz_frame_tokens` entry | key `FrameSinkId`, Browser UI | removed at release (4577, 9193) / cleared (3428, 9277) | `FrameTokenChanged` posted from Viz thread | inserted unconditionally (7304-7307) | n/a | not found | T-STALE (F8) |
+| Shared image | `Mailbox` u64, compositor, per sink, never reused; Viz adds `SharedImageId` (`thread.rs:42-46`) | compositor (`DestroySharedImage` on last holder drop, `shared_image.rs:238-246`); Viz on sink removal (`display.rs:410-419`) | `CreateSharedImage`, frame resources, `SharedImagePixelsReturned` | Viz: unknown sink/duplicate -> refused, pixels returned if client known (`thread.rs:582-587`); compositor: unknown mailbox returned -> no-op (`shared_image.rs:208-213`) | frames hold leases past destroy (`thread.rs:48-62`) | `shared_image.rs:266` | T-OK |
+| BeginFrame | `sequence` Viz; not echoed in the answer | Viz issues; client answers `SubmitCompositorFrame` / `DidNotProduceFrame` | `SetNeedsBeginFrame`, the two answers | unknown sink ignored; any answer clears `pending` (`begin_frame_source.rs:62-70`) | unanswered client blocks only itself (78-80); 1 s log only (`thread.rs:750-756`) | `begin_frame_source.rs:136` | T-OK (double answer: `?`) |
+| Context loss | GPU `generation` u64 (`gpu_context.rs:352-361`) | Viz / GPU | `DisplayMsg::LoseContext`, `CompositorMsg::ContextLost` (`local_root: None`, `render_process_host.rs:1345-1351`) | compositor drops resources and re-rasters (`layer_tree_host_impl.rs:927-949`) | n/a | `display.rs:927` | T-OK |
+| Visual-state request | caller id (embedder) + internal id from `1<<62` (`web_contents.rs:7256-7287`) | renderer reply + Viz token; main crash; local root gone; renderer swap | `RequestVisualState`, `VisualStateReady`, `FrameTokenChanged` | unmatched `(internal_id, renderer)` ignored (7326-7344) | crash -> `None` posted (7384-7387); swap -> silently cleared (3425-3427) | `site_per_process.rs:1936` | T-HANG (F7) (inferred) |
+| Idle-frame request | none; matched by sender root (`web_contents.rs:7519-7542`) | renderer reply; crash; swap (`cancel_idle_frames` 7579-7584) | `RequestIdleFrame`, `IdleFrameReady` | unmatched root ignored | yes (7544-7584) | not found | T-OK |
+| Copy-output request | none (closure) | Viz draw; "dropped unanswered if Viz goes first" (`crates/protocol/src/viz.rs:1034`) | `DisplayMsg::RequestCopyOfOutput` | n/a | retried until a frame is drawn (`display.rs:399-402`); caller side not read | not searched | ? |
+| Input event / ack | no id; FIFO position per local root (`input_router.rs:716-729`, `509-521`) | renderer ack (three sites); root gone; swap/crash | `HandleInputEvent`, `InputEventAck` | ack with empty queue ignored (519-521); sender root not live ignored (`web_contents.rs:8481-8484`) | drained on root gone / all gone (`input_router.rs:639-705`) | `input_router.rs:1857, 2111, 2390` | T-ORDER (F3) |
+| Hit-test ask | `request_id` u64 wrapping, skips 0 (`input_router.rs:707-714`); one pending | reply; timeout if configured (465-491); queried root gone (669-680) | `HitTestAt`, `HitTestResult` | id or root mismatch ignored (357-363); unknown remote -> fall back to queried root (383-396) | interactive 200 ms; automation/headless none | `input_router.rs:1832, 1917, 1978` | T-OK |
+| Pointer capture / hover | target `LocalFrameToken` in router | buttons released; root gone (645-654); swap (`reset_input_router`) | mouse events | target not live -> fallback (`dispatch_ask_head` 934-963) | n/a | `input_router.rs:1596` | T-OK |
+| Hit-test region snapshot | none; latest wins (`web_contents.rs:6686-6688`) | replaced by next snapshot | `ContentsEvent::HitTestRegions` | sink no longer in tree -> `local_root_for_sink` None -> fallback | n/a | `input_router.rs:1350` | T-OK |
+| Popup menu | no id; `popup_root` per tab (Browser), `root.popup` per root (renderer) | renderer (`HidePopupMenu`), Browser (`PopupMenuClosed`), root gone (6784-6788) | `ShowPopupMenu`, `HidePopupMenu`, `PopupMenuClosed` | Browser: hide from non-owner ignored (8449-8458); renderer: applies result to whatever is open (`render_thread.rs:2992-3001`) | canceled when owner root goes | not found | T-STALE (F4) |
+| Cursor | per sender root in `CursorManager` | root gone (`input_router.rs:655`) | `SetCursor` | sender root not live ignored (`web_contents.rs:8400-8407`) | n/a | `input_router.rs:1540, 2050` | T-OK |
+| Title | none | n/a | `UpdateTitle` | accepted only from current main renderer id (`web_contents.rs:8021-8027`) | n/a | `render_thread.rs:4921-5189` (subframe suppresses) | T-OK |
+| Focus advance | `request_id` from `focus_advance_ids`; one pending (`web_contents.rs:6604-6634`) | reply; target root gone (6799-6815); swap (6819) | `AdvanceFocus`, `DidAdvanceFocus`, `AdvanceFocusIntoRemote`, `TakeFocus` | id / root mismatch ignored (8994-9005) | no timeout; input queues meanwhile (`input_router.rs:314-318`) | `site_per_process.rs:3232`; `input_router.rs:2493` | T-OK (reply paths: `?`) |
+| Frame tokens named by focus messages | `RemoteFrameToken` / child `LocalFrameToken`, Browser, per renderer | Browser removes subtree at a cross-process commit (`web_contents.rs:5009-5010`) | `FocusRemoteFrame`, `AdvanceFocusIntoRemote`, `DidFocusFrame` | unknown and not retired -> `FocusUnknownFrame` kill (8831-8857, 8860-8873, 8911-8926) | n/a | `site_per_process.rs:2755` covers `SwapRemoteToLocal` only | T-KILL (F2) (inferred) |
+| Visibility | none; `hidden` in `LocalRootInit` (3280, 4933) | n/a | `WasHidden`, `WasShown` to every current + speculative local root (6487-6501, `frame_tree.rs:880-893`) | renderer: unknown root ignored (`render_thread.rs:2927-2936`) | n/a | not searched | T-OK |
+| Resolved post body / blob set | token; stored with `renderer_id` on IO (`render_process_host.rs:2798, 3314, 3354`) | UI `take(token)`; `forget_renderer` (`web_contents.rs:8662-8665`) | navigation / `RouteMessageEvent` carrying the token | n/a | n/a | not found | T-STALE (F6) (inferred) |
+
+### Renderer death: Browser tables keyed by the renderer, and waiters
+
+Cleaned on the IO thread when the channel closes (`render_process_host.rs:3844-3859`): ports (`ports.renderer_gone`), broadcast channels, in-flight `loads` (each `client_gone`), blob URLs, live-renderer gate + blob capabilities, DOM storage, IndexedDB; websockets by `Drop` (2709-2713); `workers`, `loaders`, `idb_scopes` go with the `IoThreadHost` value (inferred from ownership, fields 2669-2707).
+
+Cleaned on the UI thread: `RenderProcessHosts.hosts` entry (removed in `handle_process_message` when it has no local roots, else when tabs release, `site_instance.rs:565-582`), shared workers (`shared_workers.renderer_gone`), per tab in `renderer_gone_for` (`web_contents.rs:9095-9226`): frame hosts, proxies, retired tokens, `entries_heard`, Viz sinks + hierarchy + embed grants of each crashed child root, `viz_frame_tokens`, visual-state and idle waits, input router state, DevTools sessions, `webdriver_asked`, popup, focus advance; main crash in `renderer_gone` (9235-9290).
+
+Not cleaned by the death itself: `SinkAuth.owned/embeds` (dropped with the host value); the main root's Viz sink after a main-frame crash (stays registered until the next `replace_renderer`, 3433-3437; `renderer_gone` invalidates child sinks only, 9242-9248); `ResolvedPostBodies` / `ResolvedBlobStore` unless a tab handles `RendererGone` (F6).
+
+Waiters on a dead renderer, all found resolved: parent renderer (`ChildFrameCrashed`, 9210), Viz embedders waiting on its surface (`surface_aggregator.rs:490-513`), input acks / pending ASK / focus advance (`on_local_root_gone`), visual-state and idle waits, WebDriver commands (`webdriver_dropped`), other tabs sharing the host (`Route::Renderer` -> `RendererGone`; bad-message kills go to every tab of the host, `crates/shell/src/browser_view.rs:2159-2168`, `2267-2292`).
+
+## Findings
+
+1. **T-KILL (inferred: timing; both code paths READ) — a parent compositor that culls an iframe's surface layer for one frame is killed when it draws it again after the embed pair was revoked.**
+   Object: `(child FrameSinkId, EmbedToken)` in `SinkAuth.embeds[parent]`.
+   Events: (a) Browser UI thread revokes the pair by writing the shared mutex (`revoke_embed`, `web_contents.rs:4570` on child swap/detach/navigate-back, `9186` on child crash) and only then tells the parent's main thread (`SetRemoteFrameSurface` 5075, `ChildFrameCrashed` 9210); (b) the parent's compositor thread keeps submitting frames on `FRAME_SINK` from its last committed tree. Both orders are possible because (b) changes only after the parent's main thread processes (a)'s follow-up message and commits (`crates/renderer/src/render_thread.rs:2440-2445`, `crates/renderer/src/frame_view.rs:640-687`, `4082-4124`).
+   READ: a revoked pair is accepted, then forgotten as soon as one frame from that parent does not reference it (`render_process_host.rs:249-255`, doc 162-167); a later reference is `FrameSink(EmbedsSurface)` (238-247). The compositor omits the surface quad and its activation dependency whenever the layer does not intersect the visible rect (`crates/compositor/src/layer_tree_host_impl.rs:2724-2741`) and omits the hit-test region when clipped out of the viewport (2033-2041); `embedded_surfaces()` only sees quads present (`crates/protocol/src/viz.rs:895-909`).
+   Inferred: iframe below the fold, child crashes or swaps process, user is compositor-scrolling; a frame with the iframe out of view prunes the pair, the next frame with it in view (still the old surface id, no commit yet) kills the parent renderer. Process mode only.
+   Test: `render_process_host.rs:7008` asserts the prune-then-refuse behaviour itself (its lines ~7167-7218); no test of a culled-then-revealed surface found.
+
+2. **T-KILL (inferred: timing; handlers READ) — focus messages naming a frame that the Browser removed at a cross-process subframe commit kill the still-running old renderer with `FocusUnknownFrame`.**
+   Object: remote/local frame tokens of the descendants of a frame P that is a same-process, non-local-root child in renderer R.
+   Events: (a) Browser UI thread handles the new renderer's `DidCommitNavigation` for P: `finish_speculative_promotion` removes P's children from the tree (`web_contents.rs:5009-5010`; `frame_tree.rs` `detach_nodes` clears `by_local` / `by_remote`, 2279-2300) and sends R `SwapLocalToRemote` (5046-5050); (b) R's main thread, before it has processed that message, sends `FocusRemoteFrame{target}` (`crates/renderer/src/render_thread/documents.rs:5580-5584`), `AdvanceFocusIntoRemote` or `DidFocusFrame` for a child of P's old document. Independent senders, opposite directions on R's channel.
+   READ: the envelope's local root is P's ancestor root, still active, so `route` delivers it (`site_instance.rs:987-992`); unknown token is a kill unless `is_retired_remote_token`, which is only ever set for `SwapRemoteToLocal` (`web_contents.rs:4812`, `frame_tree.rs:731-751`); kills at `web_contents.rs:8851-8856`, `8869-8873`, `8922-8926`.
+   Not traced (outside this area): other handlers using the same lookups for removed descendants (`CommitOfUnknownFrame` ~8040, `resolve_owner_child_token` callers 8710, 8758, 8806).
+   Test: `site_per_process.rs:2755` covers the `SwapRemoteToLocal` retired-token case only.
+
+3. **T-ORDER (pairing READ; consequence inferred) — `InputEventAck` is paired with in-flight events by FIFO position per local root, but one renderer acks out of send order.**
+   Events: ack of event N from the renderer main thread vs ack of event N+1 from the compositor thread, both on `HOST`. READ: mouse-move acks are deferred to the next main frame (`render_thread.rs:3666-3677`, flushed 3769-3776); main-thread acks otherwise go at once or with a frame (3680-3698); the compositor acks a wheel at once (`DropEvent`) or with its next frame (`crates/compositor/src/proxy_impl.rs:408-430`, `crates/compositor/src/input_handler.rs:53-92`). Browser pops the queue head on every ack (`input_router.rs:509-521`).
+   Inferred: MouseMove then MouseWheel over a child frame at its scroll limit: the wheel's `Unconsumed` ack pops the move's entry (no `BubbleContext`), so the scroll is not bubbled to the parent; the move's later ack pops the wheel entry with `wheel_outcome: None`. `synthetic` is mis-attributed the same way. Counts stay balanced (no hang).
+   Test: not found (the wheel-bubbling tests at `input_router.rs:2111-2447` send one event at a time).
+
+4. **T-STALE (READ), T-DIVERGE (inferred) — `PopupMenuClosed` carries no menu identity.**
+   Events: UI thread sends `PopupMenuClosed(Accepted{index})` for menu A (`web_contents.rs:6583-6591`) vs renderer main thread sends `HidePopupMenu` + `ShowPopupMenu(B)` for the same root. Opposite directions, independent.
+   READ: the renderer applies the result to whatever popup the root has open (`render_thread.rs:2992-3001`); the Browser ignores the late hide because `popup_root` was already taken (8449-8458) and then shows B (8411-8448).
+   Inferred: A's index is applied to select B; the Browser shows B's menu while the renderer has none open, and B's later answer is ignored.
+   Test: not found.
+
+5. **T-ORDER (READ), T-HANG (inferred) — the first tab's `RegisterFrameSinkId` is sent after `CreateLocalRoot`.**
+   Events: UI thread `viz.send(RegisterFrameSinkId)` at `crates/shell/src/browser_window.rs:367-370`, after `WebContents::new` already sent `CreateLocalRoot` (`web_contents.rs:1196`) vs the new compositor's first `SetNeedsBeginFrame` / frame reaching the Viz channel (via IO thread, or directly in-process).
+   READ: Viz ignores messages of an unregistered sink (`begin_frame_source.rs:62-65`, `display.rs:261-264`), `add_client` starts with `needs: false` (42-51), and the compositor sends `SetNeedsBeginFrame` only on change (`proxy_impl.rs:616-628`). Every other sink is registered first on purpose (`web_contents.rs:3439-3449`, `4914-4915`; `browser_window.rs:399` precedes the `Created` reply).
+   Inferred: if the renderer wins, that sink gets no `BeginFrame` until `needs` toggles. Requires the UI thread to stall for the whole renderer start-up. Headless is not affected (same-thread loop, `crates/shell/src/headless.rs:505-525`).
+   Test: `web_contents.rs:9574` and `site_per_process.rs:2482` cover swap and subframe sinks, not this site.
+
+6. **T-STALE (inferred) — `ResolvedPostBodies` / `ResolvedBlobStore` entries outlive the renderer when no tab handles the carrying message or `RendererGone`.**
+   Events: IO thread inserts the entry, then forwards the message (`render_process_host.rs:2798`, `3314`, `3354`) vs UI thread drops that message (`Route::Retired | Gone`, `browser_view.rs:2163`; `Forwarding::Gone/Nothing` after kill/unload) or never sees `RendererGone` in a tab (`unload`/`abandon` forward nothing; host already removed -> `Route::Gone`).
+   READ: entries leave only by `take(token)` or `forget_renderer`, called only at `web_contents.rs:8662-8665`; `on_channel_closed` does not touch them (3844-3859).
+   Test: not found.
+
+7. **T-HANG (inferred; headless harness only) — a visual-state request pending across a renderer swap gets no answer.**
+   Events: `request_visual_state` waiting vs `replace_renderer` (`web_contents.rs:3425-3427` clears `visual_states` without posting `VisualStateReady`; crash and idle paths do post, 7384-7387, 7579-7584).
+   READ: automation re-sends its own (`crates/shell/src/automation_session.rs:2347-2358`); headless keeps `post_input_state_asked` set and never re-asks (`headless.rs:634-641`, `815-819`).
+   Test: not found.
+
+8. **T-STALE (READ, minor) — a late `FrameTokenChanged` re-creates a `viz_frame_tokens` entry for a released sink.**
+   Events: Viz thread posts `FrameTokenChanged(sink, ..)` (`web_contents.rs:1586-1592`) vs UI thread removes the entry and sends `InvalidateFrameSinkId` (4576-4577, 9192-9193). The handler inserts unconditionally (7304-7307). Sink ids are never reused, so the entry is only unreclaimed until the next main swap/crash clear.
+   Test: not found.
+
+## Bad-message reasons reachable by a correct renderer through a crossing
+
+- `FrameSink(InvalidFrameSinkMsg::EmbedsSurface)` — Finding 1 (inferred timing; process mode).
+- `FocusUnknownFrame` — Finding 2 (inferred timing).
+- `UnknownFrameSink` — not reachable: `owned` is filled before `CreateLocalRoot` / the `Created` reply and never shrinks (`render_process_host.rs:1618-1657`; grep finds no removal).
+- `UnknownLocalRoot` — not reachable for main/compositor-thread senders: released roots are retired or their host is removed (`site_instance.rs:948-963`), roots are added before the renderer is told. Worker-thread senders: see Could not determine.
+- `Channel` — only undecodable bytes, an unknown destination or a full queue (`render_process_host.rs:343-345`, `355-357`); no ordering path found.
+- `ProcessLockMismatch` — sites `web_contents.rs:4344, 4769, 4981` (script-engine lock at commit) and `7649` (`OpenStorageArea` naming another renderer's or a speculative frame); order not established, see Could not determine.
+- Panics: `render_process_host.rs` lines 1-4183 (non-test) contain no `panic!` / `unreachable!` / `expect` / `unwrap` / `assert`. `crates/viz/src` non-test: `gpu_context.rs:197` (debug-only assert on a wgpu validation error), `wgpu_renderer.rs:1089, 1252` (`expect("an output")`, guarded by `failed`); none shown reachable by message order.
+
+## Cross-channel order assumptions
+
+1. UI -> Viz `RegisterFrameSinkId` precedes UI -> renderer `CreateLocalRoot` (so it precedes the compositor's first message to Viz). Enforced at `web_contents.rs:3439-3449`, `4914-4915`; not at `browser_window.rs:350-370` (F5).
+2. UI `grant_embed` (mutex) and `RegisterFrameSinkHierarchy` (Viz) precede `SetRemoteFrameSurface` (renderer) — enforced, `web_contents.rs:5063-5078`.
+3. "A parent that submitted one frame without a revoked pair never names it again" (`render_process_host.rs:162-167`, `249-255`) — not guaranteed by the compositor (F1).
+4. `InputEventAck`s of one local root arrive in the order the events were sent (`input_router.rs:509-521`) — not guaranteed (F3).
+5. `VisualStateReady{frame_token}` (HOST -> UI) vs the frame itself (FRAME_SINK -> Viz -> `FrameTokenChanged` -> UI): no order assumed; the wait compares tokens (`web_contents.rs:7392-7398`).
+6. Browser `MAIN` vs `COMPOSITOR` destinations in the renderer: compositor messages for a root not yet initialized are buffered and replayed (`proxy_main.rs:290-294`, `320-324`); for a retired root dropped (296-301).
+7. IO-thread side effects precede the UI's handling of the same message and assume the UI will handle it (`resolved_post_bodies`, `resolved_blobs`) (F6).
+8. Viz thread -> UI events (`FirstFrame`, `FrameTokenChanged`) vs UI sink swaps: guarded by sink comparison for the main sink (`web_contents.rs:5442-5444`, `7308`), not for the token map (F8).
+9. Viz treats any `SubmitCompositorFrame` / `DidNotProduceFrame` as the answer to the outstanding BeginFrame (`begin_frame_source.rs:67-70`): assumes exactly one answer per BeginFrame; the renderer has `debug_assert!(!self.begin_frame_pending)` on the other side (`proxy_impl.rs:317-320`).
+10. `PopupMenuClosed` (UI -> renderer) is assumed to meet the menu it was sent for (F4).
+
+## Could not determine
+
+- Whether a compositor can answer one BeginFrame twice or submit unsolicited (would let Viz issue the next BeginFrame early and hit `proxy_impl.rs:317-320` in debug builds); only `draw_or_answer` (596-611) was read.
+- Whether `gpu_context.rs:197` or the `wgpu_renderer.rs` `output()` expects are reachable by ordering around device loss (frames or shared images from an older GPU generation); callers not traced.
+- `CopyOutputRequest`: whether the automation caller is resolved when Viz ends first or the window never draws (`automation_session.rs:3538-3608` not read).
+- Whether a worker-thread sender with no bound local root sends a non-process-level message that the IO thread forwards to the UI (`ConnectSharedWorker`, `DedicatedWorkerCreated/Gone` in `crates/renderer/src/worker_thread.rs`), which `route` would answer with `UnknownLocalRoot`.
+- `ProcessLockMismatch` at `web_contents.rs:7649`: whether a correct renderer can send `OpenStorageArea` for a frame still speculative at the Browser (depends on lane ordering in `send_in_lane` and on commit ordering); and the three script-engine-lock sites, which depend on navigation ordering.
+- Whether every renderer path for `AdvanceFocus` replies (entry of `advance_focus` not read); the Browser has no timeout while `focus_advance_queue` holds input.
+- `CompositorRunner.early` entries for a token that is never initialized: whether that can happen and whether they are freed.
+- Whether the paint-holding fallback sink is ever released if the new renderer never draws a first frame while staying alive.
+- In-process (`Way::Local`) ordering between HOST messages and the in-process IO loop; `headless.rs` outside lines 425-900.
+- Real-time feasibility of the windows in Findings 1, 2, 3 and 5 (nothing was run).
+- `docs/architecture.md` "Process 的邊界" was not read in full (file too large for the reader); code was read instead.
+
+## Tally
+
+- Lifecycles enumerated: 28 rows.
+- T-OK: 19 (two of them with a `?` sub-question: BeginFrame double answer, focus-advance reply paths; one also carries T-STALE via F6: renderer process).
+- T-KILL: 2 (F1, F2; both inferred as to timing).
+- T-ORDER: 2 (F3; F5 with inferred T-HANG).
+- T-STALE: 3 (F4 with inferred T-DIVERGE; F6 inferred; F8 minor).
+- T-HANG: 1 (F7, inferred, headless harness only).
+- T-DIVERGE: 0 standalone (inferred consequence of F3 and F4).
+- `?`: 1 (copy-output request).
+- Findings: 8. Tests found for the crossing itself: 0 of 8 (F1's unit test asserts the behaviour that causes it).

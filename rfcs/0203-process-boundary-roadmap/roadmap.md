@@ -1,0 +1,271 @@
+# RFC 0203 的路線圖：要開哪些 RFC、誰先誰後
+
+這份放「把 process 的邊界改到符合 `README.md` 的五個性質和九條規則，要切成哪些 RFC、規模、相依、順序，和每一份開始前要定的事」。為什麼這樣切、路線圖層級的選項在 `README.md`；盤點的實測和各瀏覽器的對照在 `details.md`，每一種訊息的判定在 `inventory.md`，這裡不重複。
+
+切法、層次和順序在 2026-12-12 確認（`README.md` 的「已決定的事項」）。「每一份開始時要定的」裡的做法還是 2026-12-12 的看法，各份開始時再定。
+
+## 先後的層次
+
+這份的範圍是從「改善子資源的載入」一路查出來的；判斷留不留的基準是「這是不是 `ipc` 的使用（訊息怎麼送、怎麼收、收了之後留什麼）正確、安全、高效的一部分」。15 份分成三層，2026-12-12 確認三層都留、照層的先後做；之後要縮小時可以整層延後或另外開，層和層之間不互相卡住（除了都要 K1、K2）。
+
+| 層 | 哪幾份 | 合計 | 做完得到什麼 |
+| --- | --- | --- | --- |
+| **一：原本的目的** | K1、K2、A1、B1 | 約 3.25 | 子資源的載入不再由 Browser 收齊、太大的有結果；規則 1、2 有東西守著，新的違反進不來 |
+| **二：一般的頁面實測會出事的** | A4、A2、A3、B2、B4、B5、B3、E3，加上 E1 的「IndexedDB 的編號」那一項 | 約 4.25 | `details.md` 裡每一個實測到的情況（renderer 被結束、Browser 的記憶體沒有上限、資料給了別的網站）都修掉 |
+| **三：要攻破 renderer 才碰得到的** | E1 其餘的部分、C2、B6 | 約 1.25 | 性質 5 剩下的缺口，性質 3 的「個數」那一半 |
+
+**這份之後不再加新的盤點，也不再加新的子 RFC**。之後找到的問題：記進 `docs/limitations.md`，在 K2 的壓力測試加一個情境，排進已有的那一份；只有放不進任何一個性質的才回頭改這份。不夠好但不重要的留在 `docs/limitations.md`，不排進來。
+
+### 審核時移出去的
+
+2026-12-12 照上面的基準審過一次，下面四樣不是 `ipc` 的使用，移出這份（都還記著：在 `docs/limitations.md` 裡，或在 `README.md` 的「之後的可能」裡；要放回來時各是一份）：
+
+| 原本的 | 為什麼移出去 | 現在記在哪裡 |
+| --- | --- | --- |
+| `ipc` 分成獨立的專案 | 是專案怎麼包裝，和訊息處理得對不對無關 | `README.md` 的「之後的可能」 |
+| DevTools 和 WebDriver 對外的通道（client 不讀時的佇列、`machopodriver` 的 HTTP body） | 對端是外部的 client，不是 renderer；renderer 送的 DevTools 訊息留在 E1 | `docs/limitations.md` 的「WebDriver 和自動化」 |
+| 每個 host 和合計的連線數、排隊 | 是 `net` 的連線池，不經過 `ipc`；「每個 renderer 沒完成的載入數」留下來，併進 C2 | `docs/limitations.md` 的「網路」 |
+| user activation 改由 Browser 自己記、popup blocker 和 sandbox 的政策搬到 Browser | 要在 Browser 加一套新的狀態，是一個功能，不是修訊息的處理；性質 5 在這一點上有寫明的例外 | `docs/limitations.md` 的「隔離」和「iframe」 |
+
+另外 E3 裡「不透明的回應要擋到什麼程度」只留下記錄（`docs/limitations.md` 的「隔離」），不在 E3 做：那是擋跨來源內容的檢查完不完整的問題，要另外設計。
+
+## 規模
+
+沿用 [RFC 0122](../0122-site-isolation/roadmap.md) 的基準（以 renderer 拆 process 的 RFC 0004 為 1）：**S** 是 0.25 以下，**S–M** 0.25 到 0.4，**M** 約 0.5，**M–L** 0.65 到 0.85，**L** 約 1。
+
+## 要開的 RFC
+
+代號只在這份裡用，建立時再取編號、換成連結。「規則」那一欄是 `README.md` 的規則編號。
+
+### 軌道 K：讓規則可以檢查
+
+這兩份不修任何現有的問題。它們讓之後的每一份有東西可以對，也讓修的期間不會再多出新的違反。
+
+| 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 規則 |
+| --- | --- | --- | --- | --- | --- |
+| **K1** 規則的檢查 | `protocol` 的帶上限的型別（字串、陣列、位元組），和每一種訊息最大大小的編譯時檢查；`sanity.py` 不准訊息裡有裸的 `String`、`Vec`，現有的違反列成一張只能變短的清單；送的結果不能丟掉（`#[must_use]` 加 clippy 的 `let_underscore_must_use`，同樣先列清單）；壞訊息的每一種理由登記「送的一方在哪裡先檢查」；每個 renderer 的預算表的型別（先只有架子）；等回答的請求用同一個型別，還沒回答就被丟掉時自動送出失敗（不靠每一處記得回答）；Browser 這一側沒有上限的佇列和通道的建立也列進只能變短的清單；renderer 的宣稱（來源、URL、「使用者點了」）用一個型別包起來，要用就得經過檢查的函式，Browser 送出去、帶著別的來源的資料的欄位也在型別上標出來；盤點問的那幾題（大小誰決定、誰等回答、Browser 留什麼算誰的預算、檢查了什麼、它提到的物件誰能結束）變成寫在每一種訊息旁邊的標註，`sanity.py` 檢查每一種都有填，`inventory.md` 那張表改成從程式產生；五個性質和九條規則寫進 `docs/architecture.md` 的「Process 的邊界」、`protocol` 這個 crate 的 README（現在沒有，新增一份）和 process 邊界的 skill（這份 RFC 做完就不再更新，之後改程式的人要在那裡看得到）；不可信輸入的 panic lint 補上還沒涵蓋的地方（`shell` 解析 DevTools 輸入的部分、`protocol` 其餘的模組） | M–L | 無 | `protocol`、`scripts`、`browser`、`renderer` | 1、2、3、4、8、9（檢查的部分） |
+| **K2** 壓力測試和基準 | 盤點用的頁面和伺服器整理成固定的套件（`scripts/` 底下，本機和每天的 CI 都能跑）：每個情境斷言相關的性質、記 Browser 的 RSS 和 fd；「守規矩的對端」和「被攻破的對端」兩種 fuzz 的對端，和一個可以照表送違反訊息的假的 renderer（授權的反面測試用）；**熱路徑的清單**（第一個交付物，「高效」的定義就是它）：renderer 同步等 Browser 的每一個地方，每個畫面、每個輸入事件、每個子資源各送幾則訊息、過幾條 thread，大內容每一條路複製幾次，各自和 Chromium 的做法對照；基準的數字：小子資源的訊息數和 main thread 的 task 數、大子資源和串流的吞吐量、WebSocket 的吞吐量（接上 blink_perf 的 `websocket/`）、Browser 的 IO thread 的佔用；效能分兩種守：數得出來的（一個小子資源幾則訊息、幾次複製、main thread 幾個 task）寫成會失敗的測試，量出來的（吞吐量）每天記錄、不當門檻；這份路線圖的檢查（`sanity.py` 的清單、模型、壓力測試、兩種 fuzz）放上每天的 CI | M–L | 無（和 K1 可以同時做） | `scripts`、`docs/testing.md`、`docs/benchmarks.md` | 全部（量的部分） |
+
+### 軌道 A：把結果做對（不改資料怎麼走）
+
+| 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 規則 |
+| --- | --- | --- | --- | --- | --- |
+| **A1** 送不出去的要有結果 | 送的函式不再把「被拒絕」回報成功；每一種等回答的請求在訊息送不出去時得到失敗，同步的等待也收得到；沒有逾時的等待補上期限或失敗的路（commit、跨 process 的焦點交接、`BeginFrame` 的回答、port 的交接）；`net` 收齊的 body 一超過送得出去的大小就停，收齊而還沒送的合計算進每個 renderer 的預算；佇列滿仍然關掉通道，但記成「沒有回應」；renderer 因為通道斷掉而結束時留下原因 | M–L | K1 | `protocol`、`ipc`、`browser`、`renderer`、`net`、`viz` | 2 |
+| **A2** 頁面的狀態加上限 | URL 的長度；session history 的筆數、`history.state` 的大小、`pushState` 的次數；`window.name`、frame 的名字、`srcdoc`；標題由 renderer 先截；`localStorage` 的寫入批次照 key 合併；被擋下的彈出視窗不留 POST body；先查清楚很長的 URL 在 Browser 裡為什麼放大約 100 倍 | M | K1 | `browser`、`renderer`、`dom_api`、`protocol` | 1、3、4 |
+| **A3** 跟著主人結束 | 文件離開、元素移除時取消不走串流的子資源；`blob:` URL 的載入可以取消；WebSocket 中止之後不留著連線；renderer 結束時它的 frame sink 從 Viz 拿掉；送不出去的訊息帶著的 port 和 blob 的授權收回；停在啟動中的 shared worker、每個 worker 的紀錄、晚到的同步回答清掉；`keepalive` 的請求有配額 | M | K1 | `renderer`、`browser`、`net`、`viz` | 5 |
+| **A4** 壞訊息的理由逐一對過 | 48 種理由每一種確認守規矩的 renderer 碰不到，包含訊息在路上交錯的情況（frame 被換掉或移除之後的編號、worker 結束之後的 WebSocket、embed 被換掉之後的 surface）：referrer 由 renderer 先縮短；compositor 送之前照 render pass 的上限處理；port 排著的量超過時讓送的一方知道，不是之後當成壞訊息；blob 的段數、表單的檔案數、WebSocket 的 URL、IndexedDB 的名字在 renderer 先檢查；每一種各有「頁面碰不到」的測試 | M–L | K1（和 A1、A2、A3 可以同時做） | `renderer`、`compositor`、`dom_api`、`browser` | 4 |
+
+### 軌道 B：大的資料怎麼走
+
+| 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 規則 |
+| --- | --- | --- | --- | --- | --- |
+| **B1** 子資源的回應 | 不走串流的載入（`<script>`、module、stylesheet、`<img>`、CSS 的圖、字型、wasm、同步 XHR、worker 的主 script、`importScripts`、shared worker 的主 script、`fetch(blob:)`、`blob:` 的導覽）不再由 Browser 無上限地收齊、塞進一則訊息；renderer 這一側收齊時的上限；三個同步的等待怎麼收 | L | A1、K2 | `net`、`browser`、`renderer`、`protocol`，可能有 `ipc` | 1、3 |
+| **B2** renderer 送給 Browser 的大內容 | `fetch()`、XHR 上傳的 body；`createObjectURL()` 的內容；對端開的 data pipe 在 `ipc` 裡加上限（容量、條數），連同 IO thread 對全部的 pipe 每輪掃一次的成本 | M–L | A1 | `ipc`、`protocol`、`renderer`、`net`、`browser` | 1、3、7 |
+| **B3** WebSocket 收訊息 | Browser 替每條連線留的大小有界：逐 frame 轉送、由 renderer 組訊息，或留在 Browser 組但每條連線和合計都有預算；每個 renderer 合計的額度 | M | K2 | `net`、`browser`、`renderer`、`dom_api` | 3、6 |
+| **B4** renderer 之間的訊息 | `BroadcastChannel` 的扇出；跨 process 的 `window.postMessage` 和 `MessagePort` 超過一則的內容；連續好幾則大的 `window.postMessage`；port 在 transfer 途中排著的訊息；`window.name` 和 frame 的狀態複製給每個 proxy；`storage` 事件的扇出 | M | A1 | `browser`、`renderer`、`protocol` | 1、6 |
+| **B5** 給 Viz 的像素 | canvas 的快照和 tile 的像素超過一則訊息或排滿佇列的情況（很大的 canvas、很多 canvas 同時重畫、沒有 GPU 的 shared image 時帶在 frame 裡的像素）；canvas 算進 tile 的預算；shared image 的上限照 process 算、一個 client 用不完大家共用的合計；超過時頁面看得到的結果 | M | A1、K2 | `compositor`、`viz`、`protocol`、`browser` | 1、3、6 |
+| **B6** IndexedDB 和 storage 的大值 | IndexedDB 的結果有額度（不是做好就送）；名字的合計和 `databases()` 的清單有界；開著的資料庫和連線有上限；DOM storage 的工作佇列有界 | S–M | A1 | `indexed_db`、`browser`、`dom_api` | 1、6、7 |
+
+### 軌道 C：個數
+
+| 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 規則 |
+| --- | --- | --- | --- | --- | --- |
+| **C2** Browser 裡的佇列和每個 renderer 的物件數 | IO thread 交給 UI thread、`net`、Viz 的佇列，和 Viz 交給 GPU thread 的，有界或有來源的節流；輸入事件在等待時的合併；frame、worker、port 的個數；每個 renderer 沒完成的載入數；佇列裡跟著訊息的 fd 算進上限；字型的 thread 不讓一個 renderer 擋住別人；共用的 IO thread 和 Viz thread 上，一個 renderer 一輪能佔的時間有上限；被攻破的 renderer 一直開分頁的節流 | M | K1（預算表） | `browser`、`viz`、`ipc`、`renderer` | 3、7 |
+
+### 軌道 E：授權
+
+| 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 規則 |
+| --- | --- | --- | --- | --- | --- |
+| **E1** 編號和宣稱由 Browser 查 | IndexedDB 的 transaction 編號照 client 分開（一般的頁面就碰得到）；導覽的編號要屬於送的 frame；DevTools 的 session 狀態和訊息只收 session 接著的那個 renderer 送的；`StorageEvent.url`、hit test 的座標、referrer、選單的位置對照 Browser 知道的；換網站時舊的 frame sink 有期限；現有的檢查裡沒有測試的每一個補上「假的 renderer 違反它」的測試 | M | K1（型別）、K2（假的 renderer） | `browser`、`indexed_db`、`shell`、`protocol` | 8 |
+| **E3** 只給該看的 | 歷史紀錄的 `history.state` 和 blob 只送給和那筆紀錄同來源的文件（一般的頁面就碰得到）；frame 的名字和來源複製給誰、換網站時清不清；導覽每一次轉址的 URL 送不送給 commit 的 renderer；字型檔的編號和 `BeginFrame` 的計數照 renderer 分開 | S–M | K1 | `browser`、`protocol`、`viz` | 9 |
+
+合計約 9。
+
+## 相依和順序
+
+```
+K1 ─┬─ A1 ─┬─ B1
+    │      ├─ B2
+    │      ├─ B4
+    │      ├─ B5
+    │      └─ B6
+    ├─ A2
+    ├─ A3
+    ├─ A4
+    ├─ C2
+    ├─ E1（也要 K2）
+    └─ E3
+K2 ─┬─ B1
+    ├─ B3
+    └─ B5
+```
+
+圖畫的是「一定要先做完誰」，不是「同一層的都同時做」。接在同一份後面的分支，相依上可以同時開始，但有兩個圖上沒畫的限制：
+
+- **B1 和 B2 都改 data pipe 的介面**，同時做會互相衝突，所以排先後（B1 先）。
+- **B5 用 B2 定下來的做法**（renderer 送給 Browser 的大內容怎麼走），排在 B2 後面。
+
+所以 B 軌道實際上是 **B1 → B2 → B5** 一條線，**B3、B4、B6** 互相獨立，可以和那條線、也可以彼此同時做。A2、A3、A4 之間，E1、E3 之間，K1、K2 之間也都可以同時做。
+
+預設的順序：**K1、K2 → A1 → B1 → E3、E1 的 IndexedDB 那一項 → A4、A2、A3 → B2 → B5 → B4 → B3 → E1 其餘 → C2 → B6**。
+
+- **K 軌道最先**：K1 的清單一上線，新的違反就進不來；K2 讓之後每一份有固定的情境和數字可以對。兩份互不相依。
+- **A1 接著，然後是 B1**：這四份（K1、K2、A1、B1）是原本的目的，做完子資源的載入就是對的。
+- **A 軌道其餘三份**都不改資料走的路。A 軌道做完之後性質 2（每個請求都會結束）成立，性質 1 裡「上限只有一邊檢查」和「訊息交錯」造成的那些結束沒有了；因為佇列排滿而結束的要等 B 軌道（大的內容不再排在佇列裡）。A1 裡「收齊的 body 超過送得出去的大小就停」和「算進每個 renderer 的預算」讓 Browser 替一個載入留的量先有個界。
+- **E3 和 E1 的 IndexedDB 那一項排在前面**：一般的頁面就碰得到，而且 E3 是資料給了不該給的網站；兩項都小。
+- **B1 是最大的一份**，也是最需要 K2 的熱路徑清單和基準的（小的回應不能變慢）。
+- **B2 排在 B1 後面**是因為兩份都動 data pipe 的介面；B2 自己只依賴 A1，B1 卡住時可以先做。
+- **B5 排在 B2 後面**：它用到「renderer 送給 Browser 的大內容怎麼走」定下來的做法。
+- **C2** 是性質 3 和 4 的「個數」那一半，和 B 軌道大致獨立。
+- **B4、B3、B6** 互相獨立，排在後面是因為碰到的情況比較少見。
+
+可以同時做的：K1 和 K2；E1、E3 互相之間和任何一份；A2、A3、A4 互相之間和任何一份；B3、B4、B6。
+
+每做完一個軌道，對照五個性質成立到哪裡：
+
+| 做完 | 成立的 |
+| --- | --- |
+| K 軌道 | 還沒有性質成立，但違反不會再增加，而且量得到 |
+| A 軌道 | 性質 2；性質 1 裡不是因為佇列排滿的那些 |
+| B 軌道 | 性質 1 剩下的（佇列排滿而結束的），性質 3 的「大小」那一半，性質 4 的大部分；大的內容從「明確地失敗」變成成功 |
+| C2 | 性質 3 的「個數」那一半，性質 4 |
+| E 軌道 | 性質 5，除了寫明的例外（user activation 和幾個政策信 renderer 的；不透明的回應）。讀程式找到的缺口補上；「沒有別的缺口」靠 K1 的型別和每一個檢查的反面測試 |
+
+## 接手一份子 RFC 時
+
+每一份由誰做都可以（不同的人、不同的 session）；需要的東西都在這個資料夾裡，不靠做盤點的那一次對話。
+
+1. **讀**：`README.md` 的「已決定的事項」和「詳細設計」（性質、規則、路線圖這一層的選擇）；這份裡那一份的那一列、它的相依、「哪幾份需要模型或證明」和「每一份開始時要定的」。
+2. **找它要處理的東西**：`inventory.md` 裡判定或授權那一欄有它的規則編號的列；`details.md` 對應的那幾節（實測的表）。
+3. **找依據**：`audit/` 是三輪盤點讀程式的原始報告（英文，照訊息或照物件一列一列，附檔名和行號，都是 2026-12-12 在 `5df1f78d` 上讀的）。`out-` 開頭的是大小、結果、預算和個數那一輪，`auth-` 是授權，`order-` 是順序；兩份 `-questions.txt` 是後兩輪問的題目。裡面的判定是候選，行號會隨程式移動：開始前先對現在的程式確認，一般的頁面碰得到的要先實測。
+4. **重現**：`probes/run.sh <machopo|chromium> <情境>` 跑實測用的頁面（情境是 `probes/probe4.py` 裡 `PAGES` 的 key；更早的幾支是第一輪用的）。只在 Linux 上用過，要 systemd 和 Chromium。K2 做完之後改用它的套件，這幾支就不再需要。
+5. **照 RFC 的流程**：從範本開一份新的 RFC（取下一個編號，把這份裡的代號換成連結），列選項、對照三個瀏覽器的原始碼、確認之後才做；不在 `main` 上實作。
+6. **不擴大**：做的時候發現的新問題照 `README.md`「已決定的事項」第 5 條處理（記進 `docs/limitations.md`、加一個情境），不加進這一份的範圍。
+
+同時有幾份在做時要注意的：K1 只把型別、檢查和現有違反的清單放上去，**不**一次改完所有的訊息；每一種訊息由處理它的那一份改，這樣幾份同時做時不會都去動 `protocol` 的同一批定義。動到同一個協定的兩份（上面的 B1 和 B2）不同時做。
+
+## 每一份共同的要求
+
+- 它處理的訊息從 `sanity.py` 的清單上劃掉；`inventory.md` 裡相關的列如果只讀了程式，先實測確認再改。
+- 下面「哪幾份需要模型或證明」列到的，帶著它的模型，把相關的性質寫成模型裡的不變式；沒列到的如果做的時候多出有狀態的協定，也一樣。
+- 它的情境進 K2 的壓力測試；有模型的，模型裡的不變式同時寫成壓力測試和 debug build 的斷言（模型證明的是協定，這一步把它和程式接起來）。
+- 它改到的訊息的標註跟著改；它解決的 `docs/limitations.md` 項目刪掉或更新。
+- 對照 Chromium、Firefox 和 WebKit 的做法（`details.md` 已經有的直接引用，沒有的從原始碼讀）。
+
+## 哪幾份需要模型或證明
+
+15 份裡 8 份需要；模型放在哪裡、怎麼跑，由第一份用到的（A1）開始時定。
+
+| 代號 | 要驗證的 | 用什麼 |
+| --- | --- | --- |
+| **A1** | 每一個請求都會結束：送不出去、佇列滿、對方不在時，等的一方都收得到結果 | TLA+（新的「請求和回答」的模型） |
+| **A4** | 兩邊都能結束的物件（frame、導覽、WebSocket、port、嵌入的 surface）：結束和提到它的訊息在路上交錯時，守規矩的 renderer 不會被當成壞訊息；路上沒有訊息時，兩邊對它的認知一致。讀程式判成碰得到的壞訊息理由有 15 種，測試列不完 | TLA+（一個通用的「結束的握手」的模型，加 frame 和導覽自己的模型） |
+| **A3** | 主人（文件、worker、renderer）不在之後，它的載入、port 和授權最後都被收掉 | TLA+（生命週期的模型） |
+| **B1** | body 走 data pipe 時，回應的開頭、body、結束和取消怎麼交錯都不會卡住或漏掉 | TLA+（延伸 `ipc` 的 data pipe 的模型） |
+| **B2** | 對端開的 data pipe 有了容量和條數的上限之後，額度不會超發、算術不會溢位 | Verus（延伸 `ipc` 的額度的證明）和 TLA+ |
+| **B4** | 扇出時一個接收端來不及收，不影響別的接收端和送的一方；port 在 transfer 途中的訊息不漏、不重複 | TLA+（扇出的模型、port router 的模型） |
+| **C2** | 在來源節流（先不讀某個 renderer 的通道）不會變成互相等 | TLA+ |
+| **K1** | 預算表的算術：加、減不溢位，記的量不超過上限、不變成負的 | Verus（和 `ipc` 的額度同樣的做法） |
+
+其他的：
+
+- **K1** 其餘的部分是型別和編譯時的檢查，涵蓋全部的訊息，不是模型。
+- **B3** 選逐 frame 轉送的話沿用 `ipc` 已有的額度的證明，不需要新的模型。
+- **K2、A2、B5、B6** 沒有新的有狀態的協定，靠 K1 的型別和 K2 的情境。
+- **E1、E3** 是「誰可以」的檢查，不是協定：靠 K1 的型別和每一個檢查的反面測試，沒有模型。
+
+不打算做的：對 `browser`、`renderer` 的程式本身做證明；用模型證明授權（「讀不到別人的資料」這一類性質的模型很貴，型別加反面測試划算得多）；把測試跑出來的訊息順序拿去對模型（做得到，等模型穩定之後再看值不值得）。
+
+模型證明的是協定，不是 `browser` 和 `renderer` 的程式；程式有沒有照模型寫，靠「模型的不變式同時是測試和 debug build 的斷言」、測試和 mutation test。模型和證明都在 CI 上跑（K2）；模型沒跟著改的協定修改，由 `sanity.py` 照「改了這幾個檔案就要動到對應的模型」的對照表擋。
+
+## 每一份開始時要定的
+
+每一份自己的 RFC 草稿裡再列選項、確認。這裡只先記題目和 2026-12-12 的看法。
+
+**K1**
+
+- 訊息的最大大小怎麼在編譯時算出來：看 `postcard` 有沒有現成的做法、或自己寫一個 derive；算不出來的型別（外部 crate 的）怎麼處理。先在一個模組上做原型。
+- 帶上限的型別超過上限時是建不出來（送的一方就知道）、還是截短。看法：建不出來，由呼叫的地方決定怎麼回報給頁面。
+- 清單用什麼形式（`sanity.py` 裡的一張表、還是程式裡的標記），怎麼確保它只變短。
+
+**K2**
+
+- 套件放在哪一層：`cargo test` 裡（本機的伺服器加 headless 的 Browser）還是 `scripts/` 底下另外跑。看法：會吃幾 GiB 記憶體的放 `scripts/`，在有記憶體上限的環境裡跑；其他的進 `cargo test`。
+- 「Browser 長了多少」用什麼量（RSS 會被 allocator 留著的部分影響）。
+
+**A1**
+
+- 一則訊息和佇列的上限要不要留。三個瀏覽器都沒有佇列的上限，Chromium 連訊息的大小也沒有（`details.md` 的「訊息和佇列」）；它們大的內容不在佇列裡，剩下的不防。選項：(a) 照它們拿掉；(b) 留著當最後的防線，改「誰會碰到」和「碰到之後怎麼辦」；(c) 佇列滿時讓送的一方等。看法：(b)。一則的上限防的是被攻破的 renderer 寫一個很大的長度讓 Browser 照著配置，佇列的上限防的是 renderer 不讀時 Browser 替它排的沒有上限；(c) 不行，Browser 的 IO thread 和 UI thread 不能等。
+- 佇列滿之後怎麼辦。看法：照樣關掉那條通道（通道上的訊息有先後，中間丟一則，後面的狀態就錯了），但記成「沒有回應」，不記成壞訊息。丟掉一則而不動通道只用在有自己預算的來源上。
+- 每一個沒有逾時的等待，期限是多少、到了之後頁面看到什麼。
+- `--single-process` 時這三個上限不適用，要不要讓它適用（看法：要，至少在測試裡，否則同一個頁面在兩種模式下結果不一樣）。
+
+**A2**
+
+- 每一個上限的數字和超過時的行為，三家不一樣（`details.md` 的「頁面的狀態」）。看法：照 Chromium 的數字和行為，Chromium 沒有而另外兩家有的（`history.state` 的大小）照比較嚴的那一家。
+- `window.name` 三家都沒有上限，machopo 要不要有（看法：要，Browser 會把它複製給每個 proxy）。
+
+**A3**
+
+- Browser 要不要自己知道哪個載入屬於哪份文件（Chromium 的 loader factory 跟著 frame 走），還是只靠 renderer 送取消。看法：兩個都要，renderer 送的是快的那條路，Browser 的是保底。
+
+**A4**
+
+- 兩邊都能結束的物件，「結束之後晚到的訊息」現在各做各的而且各有漏洞：frame 是一張剛退役的編號的表（只有兩則訊息會查），WebSocket 是最近關閉的 1,024 個，port 和嵌入的 surface 又各是一套。選項：(a) 各自補；(b) 用同一套「結束的握手」（一邊說結束、另一邊確認之前，提到它的訊息都被容忍；一個型別、一個模型），每一種物件都改用它。看法：(b)，只要證明一次，之後新增的有編號的物件直接用，不會再各自發明。
+- render pass 超過上限時 compositor 怎麼辦：合併、不畫超過的、還是把上限調大。Chromium 實測 1,100 個正常。
+- 「守規矩的對端」的 fuzzer 怎麼產生輸入（要是合法的頁面，不是位元組的變異）。
+
+**B1**
+
+- body 由誰收齊。選項：(a) 全部走 data pipe，renderer 收齊（Chromium）；(b) 同 (a)，但小而且已經到齊的 body 跟著回應的開頭一起送（Firefox 對小的回應不做流量控制是同一個想法）；(c) 留在 Browser 收齊，加上大小的上限，分成幾則訊息送（WebKit 的做法，只是它收在另一個 process）。看法：(b)。成本的分析在 `details.md` 的「改走 data pipe 的成本」。
+- renderer 這一側誰讀 pipe（看法：IO thread 收齊才交給 main thread）；收齊時的上限，和超過時是 `error` 還是結束 renderer。
+- data pipe 要不要換成共用記憶體的 ring：等 K2 的數字。
+
+**B2**
+
+- 上傳的 body 多大開始走 data pipe（Chromium 沒有門檻、位元組一律 `BigBuffer`；Firefox 是 1 MiB）。
+- renderer 能開的 data pipe 的容量和條數上限。
+- `createObjectURL()`：改成只登記、內容留在 renderer，還是照樣送內容但算進 blob 的預算。
+
+**B3**
+
+- 逐 frame 轉送（Chromium）還是留在 Browser 組（Firefox、WebKit）。看法：逐 frame 轉送；留在 Browser 組的話，64 MiB 這個網頁看得到的上限拿不掉。
+- `tungstenite` 的 frame 層夠不夠用。
+
+**B4**
+
+- `BroadcastChannel` 給別的 renderer：每個 renderer 一份、由收的 renderer 自己分給它的 channel（WebKit 照連線分），還是放進通道讓每個收的 renderer 唯讀地映射同一塊。
+- 收的一方來不及收時怎麼辦：規範沒有給送的一方錯誤的管道，只能丟掉那一則（收的一方看到 `messageerror`）或讓 Browser 排著但有預算。
+- `window.postMessage` 要不要像 port 一樣有額度。
+
+**B5**
+
+- canvas 的像素怎麼交給 Viz 才不會超過一則訊息：照 tile 切、專用的 region、還是限制 canvas 的大小（Chromium 的 canvas 上限）。
+- shared image 的上限從「每個 frame sink」改成「每個 process」之後，一個分頁有很多子 frame 時夠不夠用。
+
+**B6**
+
+- IndexedDB 的結果用什麼當額度：位元組的視窗，還是大的值改走 data pipe。
+
+**C2**
+
+- 每一個佇列是加上限（滿了怎麼辦）、還是在來源節流。看法：IO thread 交給 UI thread 的那一個在來源節流（每個 renderer 還沒被處理的訊息有上限，超過就先不讀它的通道），這樣背壓會回到 renderer 自己的佇列。
+- frame、worker、process 的個數上限各是多少（Chromium 的數字要從原始碼讀）；每個 renderer 沒完成的載入數（Chromium 是 2,700，超過的失敗）。
+
+**E1**
+
+- 編號怎麼做到「提不到別人的」：Browser 的表照 `(renderer, 編號)` 查（現在 frame、loader、storage 是這樣），還是由 Browser 發猜不到的編號（Chromium 的 token）。看法：前者，renderer 自己數的編號不用改。
+- DevTools 的 session 狀態要不要讓 Browser 讀得懂（現在是原樣轉交），還是只限制誰能寫。
+
+**E3**
+
+- frame 的名字：Chromium 也把名字複製給 proxy（憑記憶，沒有對原始碼），要先確認再決定是不是缺口。
+- `history.state` 轉址到別的來源時清掉，照 HTML 規範的哪一步。
+
+## 做完之後還留著的
+
+- 很大的 `postMessage`、IndexedDB 的值：做完是「有界、超過的明確地失敗」，不是「多大都送得到」。
+- macOS、Windows 和視窗模式：盤點只在 Linux 的 headless 上測；每一份各自在它驗收的平台上重跑相關的情境。
+- renderer 自己的記憶體用量不在這份的範圍。
+- 性質 5 寫明的例外：user activation 和幾個政策信 renderer 說的；不透明的回應的標頭和一部分內容送到 renderer。
+- 連線數沒有上限；DevTools 和 WebDriver 對外的通道沒有上限。

@@ -1,0 +1,71 @@
+# Brief: lifecycle and message-ordering audit of one area of machopo's process boundary
+
+You are auditing, READ-ONLY, a Rust browser project at `the repository root` (Chromium-like architecture: one Browser process with a UI thread, one IO thread shared by all renderers, `net` on its own thread and Viz in-process; sandboxed renderer processes, each with a main thread, an IO thread, a compositor thread and worker threads; by default one renderer per site, so cross-site iframes and tabs are other renderers). Messages between the processes are Rust enums in `crates/protocol/src/`; a mechanical list of all 249 of them is in `messages.md` (headings in Chinese: 訊息 = message). The Browser handles renderer messages mostly in `crates/browser/src/web_contents.rs`, `render_process_host.rs`, `frame_tree.rs`, `navigation_controller.rs`, `port_router.rs`; bad-message reasons (a renderer is killed for these) are in `crates/browser/src/bad_message.rs`; the renderer side is `crates/renderer/src/`.
+
+Two earlier audits looked at each message **on its own** (sizes, lost replies, budgets, authorization). **Do not repeat them.** They could not see problems that only exist across **several messages**: two sides acting at the same time, messages crossing in flight, an object destroyed on one side while the other still refers to it, ordering across different channels or threads. This audit covers that, by enumerating **object lifecycles**, which are finite.
+
+## Rules for you
+
+- Read-only. Do not modify, create or delete anything in the repository. Do not run builds, tests or the browser. Do not use git to change anything. Do not contact any outside service.
+- Write exactly one output file (path given in your task) and nothing else.
+- Cite `file:line` for every non-trivial claim. Distinguish strictly what you READ from what you INFER; mark inferred consequences "(inferred)". A race you describe must name the two concrete events and why both orders are possible (which thread / process sends each, on which channel). If you cannot establish that both orders are possible, say "order not established" rather than calling it a race. Put anything you could not determine in "Could not determine"; do not guess.
+- Be precise and unexcited: a wrong finding costs as much as a missed one.
+
+## Unit of enumeration: an identified object with a lifecycle
+
+Within your area, list every kind of object that (a) both a renderer and the Browser (or Viz) keep state for, and (b) is referred to in messages by an id, token, number or implicit "current" state. Find them from the id/token types in `crates/protocol/src/` and the tables (maps) on each side. Examples of what counts: a frame (local root, child frame, remote proxy), a navigation (pending, committed), a session-history entry, a loader / resource request, a data pipe used by a load, a blob or blob URL, a WebSocket, an EventSource, a dedicated worker, a shared worker and its connections, a message port, a BroadcastChannel registration, a storage area, an IndexedDB connection / transaction / request / cursor, a sync wait, a hit-test or focus request, a popup menu, a DevTools session, a WebDriver command, a frame sink, a surface / embed token, a shared image, a BeginFrame. Also the renderer process itself (launch, ready, crash, kill, shutdown) if it is in your area.
+
+## Fixed questions per lifecycle
+
+1. **id**: type, who allocates it (Browser or renderer), namespace scope (per renderer? per tab? per profile? global?), and whether a value can ever be reused (counter restart after a process swap, wrap-around, renderer-chosen numbers) so that a late message could hit a different, newer object.
+2. **tables**: where each side keeps it (`file:line` of the map / field).
+3. **create**: which message(s) create it, sent by whom; is there a window in which one side has it and the other not yet?
+4. **destroy**: every way it ends, on each side: explicit message, and implicit ends (navigation commit, frame detach, document unload, tab close, worker termination, renderer crash or kill, channel close, GC, timeout). **Which sides can initiate its end?** If both can, or if the receiver's side can end it without the sender having asked, messages about it can cross in flight.
+5. **refs**: every message that refers to it (names from messages.md), with direction.
+6. **on_unknown**: for each referring message, what the receiver does when the id is unknown or already ended: ignored, error reply, renderer killed (which `BadMessageReason`), panic / `unreachable!` / `expect` (cite), or state silently created / applied to something else.
+7. **crossing**: for each referring message where the end can be initiated by the *receiver's* side (or by a third party such as another renderer, the user, the network, a crash): can a correct, uncompromised sender have that message in flight when the receiver ends the object? State the two events and the channels.
+8. **cross-channel order**: does correctness rely on the relative order of two messages that travel on different channels, threads or to/from different processes (renderer main thread vs its IO thread vs its compositor thread; control channel vs data pipe vs lane (direct renderer-to-renderer region) vs Viz; Browser UI thread vs IO thread vs `net` thread; messages to renderer A vs renderer B)? What guarantees the order, if anything?
+9. **waiters**: who can be waiting on this object when it ends (a promise, a sync wait, a Browser-side pending request, another renderer); is each waiter resolved on every way it can end (cite), especially renderer crash and navigation?
+10. **test**: is there a test of the crossing / stale-id / end-while-waiting case? (grep `crates/browser/tests`, `crates/browser/src/**` test modules, `crates/renderer`, `tests/`). yes (cite) / not found.
+
+## Verdict codes per lifecycle (several may apply)
+
+- `T-OK`   : every referring message tolerates an ended/unknown object where a correct sender could have it in flight; ids are not reused; waiters are resolved on every end.
+- `T-KILL` : a correct renderer can be killed as a bad message (or the Browser / a thread can panic) because a message crossed with the object's end. Name the reason and the two events.
+- `T-STALE`: a late message can be applied to a different object (id reuse) or silently re-creates / leaks state after the end.
+- `T-HANG` : some waiter is not resolved on some way the object can end.
+- `T-ORDER`: correctness relies on an order across channels / threads / processes that nothing guarantees.
+- `T-DIVERGE`: after some interleaving the Browser's and the renderer's views of the object differ permanently (e.g. Browser thinks a navigation is pending, renderer has dropped it).
+- `?`      : could not determine.
+
+Add `(inferred)` to a code whose consequence you did not read directly; add `(needs compromised renderer)` if a correct renderer can never produce the interleaving (those are not the subject here; list them briefly at the end only).
+
+## Output format (English, Markdown)
+
+```
+# Lifecycle and ordering audit: <area>
+
+## Orientation
+(≤ 20 lines: the threads and channels involved in this area, and any generic rule the code states, e.g. "messages for a frame the Browser no longer knows are ignored", with file:line)
+
+## Lifecycles
+| object | id: who allocates / scope / reuse | ends initiated by | referring messages | on_unknown (per message) | waiters resolved? | test | verdict |
+(one row per lifecycle; keep cells short, ≤ 35 words; detail goes in Findings)
+
+## Findings
+(numbered; only non-T-OK items; each: the object, the two events, the channels/threads that make both orders possible, what happens, file:line, READ vs inferred, whether a test exists)
+
+## Bad-message reasons reachable by a correct renderer through a crossing
+(list of `BadMessageReason` variants in your area, each: reachable / not reachable / order not established, one line why)
+
+## Cross-channel order assumptions
+(list: the two messages, the two channels, what guarantees the order or "nothing found")
+
+## Could not determine
+(list)
+
+## Tally
+(lifecycles enumerated; count per verdict code)
+```
+
+Your final reply to the caller: the Tally, the numbered Findings titles (one line each, with their verdict code and whether inferred), the reachable bad-message reasons, and the Could-not-determine list. Nothing else.

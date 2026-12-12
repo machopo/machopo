@@ -1,0 +1,164 @@
+# Lifecycle and ordering audit: renderer-to-renderer messaging, storage and tooling
+
+All paths are relative to `the repository root`. Nothing was built or run: every statement is from reading the source. "READ" means the cited lines say it; "(inferred)" means it follows from several READ pieces and was not observed running.
+
+## Orientation
+
+- Each renderer has one control channel to the Browser, FIFO for all of the renderer's threads (`crates/protocol/src/control_channel.rs`; `BrowserSender` clones share the link). The port bridge and the render thread share it, so `ExportPort` / `ReleasePort` reach the Browser before the message that ships the port.
+- The Browser reads every renderer channel on the IO thread (`IoThreadHost::on_message`, `crates/browser/src/render_process_host.rs:2804` onward). Port, IndexedDB, BroadcastChannel and `ChangeStorage` messages are handled there. Everything else, including `RouteMessageEvent`, `OpenStorageArea`, `ConnectSharedWorker`, `WebDriverReply`, `DevToolsSessionState` and `RendererGone`, is forwarded to the UI thread, one FIFO queue per renderer.
+- So the same renderer's messages are handled on two threads. The IO thread is ahead of the UI thread by whatever the UI queue holds. Most findings below come from that.
+- Port router: `PortRouter` behind one mutex per storage partition (`crates/browser/src/port_router.rs:639-751`). It has no `panic` / `expect` / `unreachable` / indexing outside tests (grep). Its only fault path is `Action::Bad`, which the callers turn into `BadMessageReason::InvalidPortMessage` (`render_process_host.rs:3463-3471`).
+- DOM storage runs on its own thread (`crates/browser/src/dom_storage.rs`), IndexedDB on an "indexed-db" thread behind `IndexedDbHost` (`crates/browser/src/indexed_db.rs`).
+- A message from a local root that was replaced is dropped by routing (`Route::Retired` / `Route::Gone`, `crates/browser/src/site_instance.rs:973-1001`, `crates/shell/src/browser_view.rs:2163`).
+- A bad message is forwarded as `Err(reason)` and the UI thread ends the renderer (`crates/browser/src/web_contents.rs:9069-9084`).
+- Renderer ids are never reused (`render_process_host.rs:1412`).
+
+## Lifecycles
+
+| object | id: who allocates / scope / reuse | ends initiated by | referring messages | on_unknown (per message) | waiters resolved? | test | verdict |
+|---|---|---|---|---|---|---|---|
+| Message port, as the router has it (`Port`: `home`, `carrier`, `held`, `pending_releases`, `queue`, `told`, `leaving`) | `PortId`, 128 random bits, chosen by the exporting renderer (`crates/dom_api/src/frame.rs:33-44`); per partition; `export` refuses ids that exist (`port_router.rs:156-172`) | Renderer `ClosePort`; Browser on `renderer_gone` (`:565-586`), over-limit queue (`:275-285`), `dropped` (`:409-413`) | `ExportPort`, `PostPortMessage`, `ReleasePort`, `PortReleaseDone`, `ClosePort`, `PortLaneLeft`; ports inside `RouteMessageEvent`, `ConnectSharedWorker`; out: `PortMessage`, `PortLane`, `PortReleased`, `PortClosed` | `PostPortMessage` from unknown end: accepted unless it ships a port the sender does not carry (`:231-233`). `ReleasePort` unknown: answered `PortReleased` (`:418-422`). `PortReleaseDone` unknown: its shipped ports closed, or Bad if not owned (`:499-505`). `ClosePort` unknown: ignored (`:552-562`). `PortLaneLeft` unknown serial: ignored (`:355-368`). Arrival of an unknown port: `PortClosed` to the receiver (`:304-311`) | No reply waiters. `PortReleased` always follows `ReleasePort` unless the lane writer never answers; a gone writer is handled (test `an_end_waits_for_no_answer_from_a_renderer_that_is_gone`, `:1285`) | Unit tests in `port_router.rs` (`:1024`, `:1125`, `:1285`, `:1318`, `:1341`, `:1403`, `:1451`, `:1504`). None for findings 1 to 6 | T-KILL (findings 1, 2, 3, 5), T-STALE (4, 6, 9) |
+| Writer lane handshake of a port (`told`, `leaving` serial) | Serial from the router's counter (`telling()`), per partition, not reused | Router on `ReleasePort`; ended by `PortLaneLeft` or the writer's `renderer_gone` | `PortLane{lane: None, serial}`, `PortLaneLeft{serial}` | Bridge answers `PortLaneLeft` even for a port it does not have (`crates/renderer/src/port_bridge.rs:401-459`); router ignores an unknown serial | Yes (`:1285`) | `port_router.rs:1285`, `:1318` | T-OK |
+| ipc shared-memory lane (the region a `PortLane` names) | Lane number from the endpoint, used once (`crates/ipc/src/endpoint.rs:840-1065`; `Routing::lane`, `port_router.rs:764-780`) | Either endpoint (`LaneClosed`, answered by the peer); Browser at `renderer_gone` (`:688-706`) | `Mapped`, `LaneClosed`, lane data | `Mapped` for a closing lane tolerated (`endpoint.rs`, read at handler and comment level only) | n/a | not looked for | T-OK (inferred) |
+| Port end in a renderer's bridge (`bridged`, `arriving`, `releasing`) | Same `PortId` | Local port closed or collected (`ClosePort`); `PortClosed`; re-export (`ReleasePort`) | `PortMessage`, `PortClosed`, `PortLane`, `PortReleased`, ports in `PostMessageEvent` / `SharedWorkerConnect` | `PortMessage` for unknown port: `ClosePort` for each port it ships (`port_bridge.rs:482-490`). `PortClosed` unknown: nothing. `PortReleased` with nothing releasing: nothing | n/a | Unit tests in `port_bridge.rs` (`:742`, `:798`); none for finding 7 | T-STALE (finding 7) |
+| Cross-process `window.postMessage` (one-shot, no id) | none | n/a | `RouteMessageEvent` (UI thread) to `PostMessageEvent` | Target frame gone in the Browser: ports `dropped` (`web_contents.rs:7915-7922`). Target frame gone in the renderer: message dropped before its ports are imported (`crates/dom_js/src/engine.rs:636-643`). Sender's root retired: dropped by routing | No waiter | `crates/browser/tests/it/site_per_process.rs`; none found for the crossings in findings 7, 8 | T-STALE (findings 7, 8); T-KILL, harmless (10) |
+| BroadcastChannel registration | `channel_id` from a per-renderer counter (`crates/renderer/src/broadcast_channel.rs`); scope (renderer, channel id); not reused | Renderer `Unregister` (close or GC hook); Browser `forget_worker`, `forget_renderer` | `Register`, `Unregister`, `PostMessage`; out: delivery, `ReleaseLocalAttachment` | Register from a renderer the registry does not know: accepted silently. Duplicate id: `InvalidBroadcastChannelRequest` (`crates/browser/src/broadcast_channel.rs:135-137`). Post on unknown channel: only `ReleaseLocalAttachment`. Request for a worker the Browser no longer has: tolerated (`render_process_host.rs:3652-3723`) | No waiter | `tests/scenarios/broadcast-channel.txt`; unit tests in `broadcast_channel.rs` | T-OK (inferred; the renderer's handling of a delivery that crosses its own `Unregister` was not read) |
+| BroadcastChannel local attachment token | Renderer (`LocalBroadcastAttachments`) | `ReleaseLocalAttachment` from the Browser | `PostMessage`, `ReleaseLocalAttachment` | not traced | not traced | not looked for | ? |
+| DOM storage area | Area id from a `SequenceNumber` on the storage thread, from 1, not reused (`dom_storage.rs:469-507`); per renderer | Browser only: `Forget(renderer)` at channel close (`render_process_host.rs:3853`) or `ForgetStorageAreas` (`:3146-3152`) | `OpenStorageArea` (UI) and `StorageAreaOpened`; `ChangeStorage` (IO); `StorageAreaChanged`, `StorageAreaChangeFailed` | `ChangeStorage` for an unknown area: ignored (`dom_storage.rs:509-579`). `OpenStorageArea` for a gone frame: `area: None` (`web_contents.rs:7630-7700`); from a retired root: `refusal()` (`crates/protocol/src/renderer.rs:2334-2346`) | The synchronous open is answered on every path read except one judged unreachable (see Could not determine) | `crates/browser/tests/it/dom_storage.rs` (`:288`, `:638`, `:215`); no test of two renderers writing one key at once found | T-OK for convergence; T-STALE (finding 11) |
+| sessionStorage namespace of a tab | Tab id, Browser | Browser `forget_namespace` at tab end (`web_contents.rs:9404`), `clone_namespace` at window creation | `Task::CloneNamespace`, `Task::ForgetNamespace` | Changes for a forgotten namespace: area unknown, ignored | n/a | `dom_storage.rs:990` (test file) | T-OK (inferred) |
+| IndexedDB client scope (`ClientId`) | Browser `RouterState::next_client_id` (`crates/browser/src/indexed_db.rs:296-439`), not reused; the renderer names it by (scope id, loader), scope ids from a per-isolate counter from 1 (`crates/dom_js/src/indexed_db.rs:29-68`) | Renderer `ForgetScope` (unload, frame removal); Browser `forget_renderer` at channel close, `forget_shared_worker`, `forget_client` | every `IdbHostRequest` | Scope unknown on the IO thread: a new client is registered (`render_process_host.rs:3533-3549`). Events for an unknown client: dropped (`indexed_db.rs:365-372`) | Engine `forget_client` aborts its upgrade and transactions, closes its connections, clears its pending acks (`crates/indexed_db/src/engine.rs:1067-1186`) | `crates/indexed_db/tests/it/main.rs:2362` | T-STALE (findings 12, 13) |
+| IndexedDB connection | `ConnectionId` from the engine (`alloc_conn_id`, `engine.rs:2711`), global, monotonic | Renderer `CloseConnection`; engine at `forget_client`, forced close on delete or version change | `AckVersionChange`, `CloseConnection`, `BeginTransaction`; out: `VersionChange`, `ConnectionClosed` | Unknown or another client's: `CloseConnection` ignored (`:728-751`), `BeginTransaction` answered `TransactionAbort(InvalidState)` (`:753-891`), ack ignored (`:705-726`). Renderer: unknown connection in an event is skipped (`crates/dom_api/src/indexed_db.rs:3436-3445`, `:3797-3800`) | Waiting openers advance on close and on forget (`:1781-1804`, `:1806-2100`) | `main.rs:510`, `:2230` | T-OK |
+| IndexedDB open / delete request | `RequestId` from the per-isolate `next_id` counter, from 1 (`crates/dom_js/src/indexed_db.rs:29-68`); the engine queues them per database | Engine (success, error); opener's `forget_client` | `Open`, `DeleteDatabase`, `AckVersionChange{request_id}`; out: `UpgradeNeeded`, `Blocked`, `OpenSuccess`, `OpenError`, `DeleteSuccess`, `DeleteError` | Ack whose `request_id` is not the front request's: ignored; the comparison does not include the client (`engine.rs:718-724`) | Yes on the paths read | `main.rs:2230` | T-ORDER (inferred, finding 14) |
+| IndexedDB transaction | `TransactionId` chosen by the renderer from the same counter; the engine indexes it globally (`tx_index`, `engine.rs:283-284`). The collision across clients is already known and is not reported here | Renderer `Commit` / `Abort`; engine abort; `forget_client` | `BeginTransaction`, `SubmitOp`, `Commit`, `Abort`; out: `OpResult`, `TransactionComplete`, `TransactionAbort` | `SubmitOp` unknown: `OpResult Err(TransactionInactive)` (`:893-1019`). `Commit` / `Abort` unknown: ignored, no answer (`:1021-1062`). Stale storage key: `abort_stale_request`, which answers nothing for Ack, Close, Commit, Abort (`indexed_db.rs:614-655`) | Yes, apart from the known collision | `main.rs:2362` | T-OK |
+| IndexedDB upgrade transaction | Engine, ids from `UPGRADE_TX_ID_BASE = 1 << 63` (`engine.rs:28`) | Engine; renderer abort; opener's `forget_client` | `UpgradeNeeded`, ops, `Commit`, `Abort` | as a transaction | `forget_client` handles the active upgrade (`:1067-1186`) | `main.rs:510`; a test of the opener forgotten in mid-upgrade was not found | T-OK |
+| IndexedDB cursor | `CursorId`; allocator not determined; kept in the transaction's `cursors` map (`engine.rs:88`) | Ends with its transaction | ops within `SubmitOp` | not traced | n/a | not looked for | ? |
+| IndexedDB staging queue (browser host) | Key (client, transaction id), with generation and sequence (`indexed_db.rs:444-610`) | Commit, abort, `forget_client` (`:833-843`) | `SubmitOp`, `Commit` | not traced in detail | n/a | not looked for | T-OK (inferred) |
+| DevTools session | Session id string from the shell's counter (`crates/shell/src/automation_session.rs:1219`), not reused; kept per `WebContents` (`web_contents.rs:876-883`) | Browser or embedder (`devtools_detach`, `:7106-7113`); moves at a renderer swap (`:3457-3465`) and when a local root goes (`:7169-7195`) | `DevToolsAttach`, `DevToolsDetach`, `DevToolsMessage` both ways, `DevToolsSessionState` | `DevToolsMessage` from a renderer the session is not at: dropped (`browser_view.rs:2085-2175`, `web_contents.rs:7131-7149`). `DevToolsSessionState` is stored by session id with no check of the sender (`:8671-8687`); a replaced root's are dropped by routing before that | The shell re-sends commands that were on their way to a replaced renderer, and fails those that may run script with `TARGET_CLOSED` (`automation_session.rs:2134-2172`) | `crates/browser/tests/it/devtools_session.rs:105`, `:140`, `:183`, `:241`, `:351`, `:417` | T-OK (inferred) |
+| DevTools command forwarded to a renderer | Client's command id, with the shell's `forward_order` (`automation_session.rs:2861`) | Answer; renderer replaced; frame session moved (`:900-935`); tab crashed (`:2835-2866`) | `DevToolsMessage` | Answer for a command no longer forwarded: passed to the client only if the session is at that renderer | Yes on the paths read | `devtools_session.rs:351` | T-OK |
+| WebDriver command | `request_id` from the shell's `webdriver_ids` (`automation_session.rs:3048`, `:3147`), not reused; the Browser's own questions from `webdriver_own_ids`, at or above `1 << 63` (`crates/browser/src/webdriver_router.rs:67`) | Reply; Browser when the asked local root goes (`web_contents.rs:6763-6782`); shell when the tab's renderer is replaced (`automation_session.rs:2347-2388`) | `WebDriver`, `WebDriverReply` | Reply with an unknown id, or from a renderer or root other than the one asked: ignored (`web_contents.rs:6901-6910`). Reply from a retired root: dropped by routing | Child frame's commands: `webdriver_dropped`, then re-sent or failed (`automation_session.rs:2302-2333`). Main frame's: re-sent or failed by the shell. A script whose document went is answered with an error by the renderer (`crates/renderer/src/render_thread/webdriver_commands.rs:726-750`) | `crates/browser/tests/it/site_per_process.rs` (uses `take_webdriver_dropped`) | T-STALE (minor, finding 15) |
+
+## Findings
+
+1. **A port transferred again while it holds an undelivered message that carries another port ends its renderer.** T-KILL. Each step READ, the whole chain inferred.
+   - Object: port X bridged in renderer R; a message for X that ships port N has reached R and no script has taken it.
+   - Events: R transfers X in a message that leaves the process; later R's `PortReleaseDone{X}` reaches the router. No race: the order is fixed.
+   - What happens: a `PortMessage` is decoded on arrival, so N becomes a bridged port of R (`port_bridge.rs:491-496`). Exporting X drains its pipe through `codec.encode(message, self)` (`port_bridge.rs:516-522`), which exports every nested port (`crates/dom_js/src/serialize.rs:354-420`). N is bridged, so the bridge sends `ReleasePort{N}` (`port_bridge.rs:512-530`), and the router sets `N.home = None` (`port_router.rs:436-438`). `PortReleaseDone{X, pending}` then ships N, and the router requires `N.home == Some(R) && N.held.is_none()` for every shipped port (`port_router.rs:495-510`). That is false whether or not N's own `PortReleaseDone` has been handled, so the router returns `Action::Bad(R)` and R gets `InvalidPortMessage`.
+   - Test: `a_port_in_a_message_given_back_travels_on_with_it` (`port_router.rs:1024`) covers only a nested port the renderer never imported (still `home == R`). The bridge test at `port_bridge.rs:798` drains a message without ports. No test of this case found.
+
+2. **`PortReleaseDone` that gives back a raw message shipping a port a previous holder has not finished releasing.** T-KILL (inferred, race).
+   - Object: port N shipped in a message that reached R for port X after R sent `ReleasePort{X}` (pushed raw, `port_bridge.rs:472-480`).
+   - Events: (a) R's `PortReleaseDone{X}`, on R's channel; (b) the earlier holder Q's `PortReleaseDone{N}`, on Q's channel, which itself may wait for a third renderer's `PortLaneLeft`. Two processes, two channels: both orders are possible.
+   - What happens: if (a) is first, `N.held == Some(Q)`, the `owned` test fails (`port_router.rs:495-510`) and R is ended.
+   - Test: none found.
+
+3. **A port closed for its queue limit while in transit makes its carrier message a bad message.** T-KILL (inferred).
+   - Object: port P, exported by R and on its way in a carrier message.
+   - Events: (a) a `PostPortMessage` that takes P's queue past `PORT_QUEUE_LIMIT` (64 MiB, `port_router.rs:24`) or the sender's past `SENDER_QUEUE_LIMIT` (`:27`); (b) validation of the carrier.
+   - What happens at (a): the router closes P and its peer (`:275-285`). At (b) the port is unknown, so `ships` is false (`:177-184`) and the carrier is refused: `PostPortMessage` (`:231-240`), `RouteMessageEvent` (`web_contents.rs:7824-7830`), `ConnectSharedWorker` through `claim` (`crates/browser/src/shared_worker.rs:216-217`).
+   - Orders: one case has a fixed order. A page posts more than 64 MiB to the entangled end and then transfers the port; the bridge sends `ExportPort`, then the backlog (`port_bridge.rs:535-538`), then the carrier. The others are races: another renderer S fills the queue on its own channel; or the carrier is validated on the UI thread while port messages are handled on the IO thread.
+   - Test: `a_pipe_filled_with_what_nobody_takes_is_closed` (`port_router.rs:1125`) covers the close, not a carrier that follows.
+
+4. **The Browser closes a port without telling the renderer the port is with.** T-STALE, then T-KILL if the port is transferred again (inferred; the missing notice is READ).
+   - Object: port P with `home == R`, while an earlier holder Q is still `held` or in `pending_releases`.
+   - Events: Q's channel closing (IO thread, `renderer_gone(Q)`), or an over-limit close; against R using P.
+   - What happens: `renderer_gone` closes every port that concerns Q, including those it only holds (`port_router.rs:565-586`). `close_end` tells the home of the peer, not the home of the port (`:597-624`). The test `rapid_re_release_rejects_past_cap_and_handles_renderer_gone` expects only `Closed(A, id(1))` (`:1519-1522`). R keeps a bridged port that no longer exists. If R later transfers it, `ReleasePort` on the unknown port is tolerated (`:418-422`) but the carrier's `ships` is false, so R gets `InvalidPortMessage` as in finding 3.
+   - Test: the expectation above; none for the follow-on.
+
+5. **More than 64 releases of one port while its first holder has not answered.** T-KILL (inferred, narrow).
+   - Events: correct renderers passing one port back and forth (each `ReleasePort` on its own channel) while the first holder, or the lane writer it waits for, has not sent `PortReleaseDone` / `PortLaneLeft`.
+   - What happens: `pending_releases.len() >= MAX_PENDING_RELEASES` returns `Action::Bad` for the renderer that sent the 65th (`port_router.rs:30`, `:426-429`).
+   - Test: `rapid_re_release_rejects_past_cap_and_handles_renderer_gone` (`:1504`) asserts this outcome as intended.
+
+6. **A window message with ports delivered to a renderer whose channel has already closed leaves the ports with the dead renderer.** T-STALE (inferred).
+   - Object: port P in a `RouteMessageEvent` from S for a frame in renderer T.
+   - Events: (a) T's channel closing, handled on the IO thread: `ports.renderer_gone(T)` (`render_process_host.rs:3845`), then `RendererGone` is queued for the UI thread; (b) the UI thread handling S's `RouteMessageEvent`. The UI thread still has T's frame as current until it reaches `RendererGone`, so (b) can follow (a).
+   - What happens: `deliver_and_arrive` records `home = T` (`port_router.rs:729-739`, `:304-321`). `sent` reflects only whether blobs were exported, not whether the send reached anything (`web_contents.rs:7886-7904`), so `dropped` is not called. `renderer_gone(T)` has already run and renderer ids are not reused, so P stays, and the holder of P's peer never gets `PortClosed`.
+   - The same pattern may apply to a shared worker's connect port; that path was not read.
+   - Test: none found.
+
+7. **`PostMessageEvent` with ports for a frame the renderer no longer has leaks the port ends.** T-STALE (READ per step, chain inferred).
+   - Events: (a) the Browser sends `PostMessageEvent` to T; (b) T detaches or navigates the target frame. The Browser's send and T's main thread are not ordered.
+   - What happens: T's IO thread calls `bridge.expect(&message.ports)` at receipt (`crates/renderer/src/task_queue.rs:1193-1194`), creating `bridged` and `arriving` entries (`port_bridge.rs:376-386`). `post_message_event` returns before `from_transferable` when the frame is unknown (`crates/dom_js/src/engine.rs:636-643`), and the message is skipped when there is no engine (`crates/renderer/src/render_thread.rs:2448-2467`). The arriving ends are never imported (`port_bridge.rs:543-546`) and never dropped, so no `ClosePort` is sent. The router keeps the port at T and the sender's end never hears it closed.
+   - Test: none found.
+
+8. **`RouteMessageEvent` with ports from a local root that was just replaced is dropped without closing its ports.** T-STALE (inferred).
+   - Events: (a) R sends `ExportPort` then `RouteMessageEvent`; (b) the Browser retires R's local root (navigation commit elsewhere). `ExportPort` is handled on the IO thread; the carrier is dropped on the UI side as `Route::Retired` (`site_instance.rs:973-1001`, `browser_view.rs:2163`) and never reaches `route_message_event`, whose `dropped` calls (`web_contents.rs:7915-7922`) are the only cleanup.
+   - What happens: the port stays in transit with `carrier == R`, queueing up to 64 MiB, until R's process ends.
+   - Test: none found.
+
+9. **The router keeps a port whose peer closed until the port's renderer exits.** T-STALE (READ, small).
+   - The bridge removes its end on `PortClosed` and sends nothing back (`port_bridge.rs:406-412`; test at `:742-744`). The router's entry for that end (`home == R`, `peer_gone`) is removed only by `ClosePort` or `renderer_gone`.
+
+10. **The last `RouteMessageEvent` with ports from a renderer that is exiting is judged a bad message.** T-KILL against a renderer that is already gone (inferred, no effect beyond the log).
+    - Events: the IO thread's `ports.renderer_gone(R)` at channel close; the UI thread validating R's earlier `RouteMessageEvent`. `ships` is false (`web_contents.rs:7824-7830`).
+
+11. **A storage area opened after its renderer was forgotten.** T-STALE (inferred, narrow).
+    - Events: (a) the IO thread posts `Forget(R)` to the storage thread at channel close (`render_process_host.rs:3853`), the only place it is posted for a renderer that ended (grep); (b) the UI thread handles R's earlier `OpenStorageArea` and posts `Open`. R's `OpenStorageArea` is ahead of `RendererGone` in the UI queue, so (b) can follow (a).
+    - What happens: `open` re-creates R's entry (`dom_storage.rs:478-486`). Nothing forgets it again; later changes to that key are sent to a sink nobody reads.
+    - Test: none found.
+
+12. **An IndexedDB request after `ForgetScope` registers a new client for the dead scope.** T-STALE (inferred, small).
+    - Events: `ForgetScope` at document unload (`crates/dom_api/src/indexed_db.rs:3948-3959`), then a request that still names that scope, for example `close()` on an `IDBDatabase` of the unloaded document held by another document (`database_close` uses the stored scope and loader; no check of the document's state was seen there).
+    - What happens: the IO thread finds no client for the scope and registers one (`render_process_host.rs:3526-3549`). The request itself is harmless (the connection was closed by the forget). The client entry stays until the renderer exits.
+    - Test: none found.
+
+13. **A shared worker's IndexedDB client forgotten on the UI thread while the IO thread handles a request of that worker.** T-STALE, possibly T-HANG for other openers (inferred, narrow).
+    - Events: (a) UI thread `unregister_shared_worker` (`render_process_host.rs:1886-1905`), which forgets the worker's client (`indexed_db.rs:846-858`); (b) IO thread `handle_indexed_db` for the same worker, using its own `idb_scopes` map (`render_process_host.rs:3473-3572`). Two threads, no common lock across the whole handler.
+    - What happens: a request handled after (a) goes to the engine under the forgotten `ClientId`, or under a newly registered one. `open_database` does not check that the client is known (`engine.rs:597-641`), so a connection can be opened that nothing closes until the renderer exits; it holds back version changes and deletes of that database.
+    - Test: none found.
+
+14. **`AckVersionChange` is matched to the front request by request id alone.** T-ORDER (inferred, low consequence).
+    - Object: an open or delete request at the front of a database's queue. Request ids come from per-isolate counters that start at 1, so two clients' requests often share a number.
+    - Events: connection C's ack for opener O's request, on C's channel; O being forgotten and the next request P (same number) reaching the front, on the engine thread.
+    - What happens: the engine checks that the acking connection belongs to the sender, then only `front.request_id == request_id` (`engine.rs:705-726`). C's late ack for O counts for P, so P can be told `Blocked` before C has handled P's own `VersionChange`.
+    - Test: none found.
+
+15. **WebDriver commands asked of the main local root stay in the Browser's table after that renderer is replaced.** T-STALE (inferred, small).
+    - `webdriver_asked` and `webdriver_placing` are cleared only in `on_local_root_gone` (`web_contents.rs:6763-6782`), which is called for child local roots (`:4581`, `:9197`); `replace_renderer` and the main renderer's `renderer_gone` do not call it (grep). The shell fails page-changing commands with `TARGET_CLOSED` without sending them again (`automation_session.rs:2347-2388`), so their entries are never overwritten. Ids are not reused and a reply is accepted only from the renderer and root asked, so the effect is a table that grows by one entry for each such command.
+
+## Bad-message reasons reachable by a correct renderer through a crossing
+
+- `InvalidPortMessage`: reachable. Findings 1 (fixed order), 2, 3 (one fixed-order case), 4 (follow-on), 5, 10.
+- `PostMessageInvalidSourceOrigin`: no crossing found. The process lock is set once (`render_process_host.rs:1754`) and an opaque origin is always allowed (`crates/browser/src/site_info.rs:214-246`).
+- `InvalidBroadcastChannelRequest`: no crossing found for register, unregister or delivery. A duplicate channel id cannot come from the renderer's counter. The blob-resolution failure path (`broadcast_channel.rs:208-213`) was not settled; see below.
+- `DevToolsSessionStateTooLarge`: a size check only (`web_contents.rs:8671-8687`); no ordering reaches it. The renderer has no cap of its own before sending (grep for `MAX_BYTES` in `crates/renderer`, `crates/dom_js`, `crates/bindings`: none), which is a size question, not an ordering one.
+- `UnknownLoader` (BroadcastChannel, shared worker connect): no crossing found; loader parameters are kept for the renderer's lifetime (`render_process_host.rs:672-680`).
+- `IndexedDbLoaderMismatch` (`render_process_host.rs:3527-3530`): no crossing found.
+- `UnknownLocalRoot`: no crossing found; a replaced root is answered as `Retired`, not as unknown (`site_instance.rs:973-1001`). How long a retired root is remembered was not determined.
+
+## Cross-channel order assumptions
+
+- `ExportPort` / `ReleasePort` / `PostPortMessage` are handled on the IO thread; `RouteMessageEvent` and `ConnectSharedWorker`, which carry the same ports, on the UI thread. The UI side assumes the port is still as the IO side left it (findings 3, 8, 10).
+- Channel close runs its cleanup on the IO thread (`render_process_host.rs:3844-3859`) before the UI thread has handled that renderer's earlier forwarded messages, or other renderers' messages aimed at it (findings 6, 10, 11).
+- `OpenStorageArea` goes IO to UI to storage thread; `ChangeStorage` and `Forget` go IO to storage thread directly. A renderer's own open and changes stay ordered because the open is synchronous (`crates/renderer/src/render_thread/documents.rs:6427-6480`).
+- Two renderers writing one localStorage key: the storage thread orders the two changes and tells every renderer, the writer included, with the source named (`dom_storage.rs:509-579`). The renderer keeps a queue of its own pending changes per key and ignores remote changes to a key while one is pending (`crates/dom/src/storage.rs:380-530`). Both converge on the value the storage thread applied last. READ; no test of the concurrent case found.
+- `ReleasePort` answered by `PortReleased` assumes the lane writer (another renderer) answers `PortLaneLeft` or goes; both are handled.
+- A port's bytes in a shared-memory lane and its control message travel separately; the control message always goes through the Browser.
+- UI-thread `unregister_shared_worker` against IO-thread IndexedDB handling for that worker (finding 13).
+- DevTools: a session's state is told before the answer of the command that changed it (`devtools_session.rs:183`, `:306`), on one channel. At a swap both are dropped together, and the shell sends the command again or fails it, so the new renderer does not go on from a state the client believes was applied.
+- WebDriver: a reply is accepted only from the renderer and local root asked (`web_contents.rs:6901-6906`), so a reply from the renderer before does not answer the command sent again.
+
+## Could not determine
+
+- Whether `end.drain()` in the bridge's export can be non-empty in practice for common pages (finding 1 needs a message that reached the bridge and was not yet dispatched when the port is transferred). The code path exists; how often it is hit was not measured.
+- Whether ports transferred between threads of one renderer (dedicated workers) go through the bridge's export, and so whether finding 1 applies there.
+- The shared worker connect path after `claim`: what happens to the port if the worker's renderer is gone when the UI thread delivers it.
+- Renderer handling of a BroadcastChannel delivery for a channel id it has already unregistered, and the life of local attachment tokens.
+- Whether a correct renderer can reach the blob-resolution failure in `broadcast_channel.rs:208-213` (depends on when blob grants are revoked relative to a queued post).
+- `CursorId`: who allocates it and what the engine does with an unknown one.
+- The early `return` without a reply in `open_storage_area` when `frame_tree.host(node)` is `None` (`web_contents.rs:7667-7673`): judged unreachable after `lookup_local` returned a current frame, not proven.
+- Whether `ForgetStorageAreas` is ever sent: no sender was found in `crates/` (grep). Its handler also removes the renderer's BroadcastChannel sink (`render_process_host.rs:3146-3152`), which would matter only if something sends it.
+- How long a retired local root stays known to routing, which decides between `Retired` and `UnknownLocalRoot` for a very late message.
+- Whether a main-frame swap can land in the same renderer under a new local root; the shell's re-send test compares renderer ids only (`automation_session.rs:2353`).
+- The shell's `sent` and `forwarded` entries when a tab closes.
+- The ipc lane open and close handshake was read at handler and comment level only.
+- How `PostMessageInvalidSourceOrigin` treats a `file:` origin's serialization.
+
+## Tally
+
+- Lifecycles enumerated: 19.
+- By verdict: T-OK 10 (5 of them inferred), T-KILL 1, T-STALE 5, T-ORDER 1, `?` 2, T-HANG 0, T-DIVERGE 0.
+- Findings: 15. T-KILL 5 (1, 2, 3, 5, 10); T-STALE 9 (4, 6, 7, 8, 9, 11, 12, 13, 15), of which 4 leads to a kill and 13 may hold back other openers; T-ORDER 1 (14).
+- Fixed-order (not a race): 1, 9, 15, and one case of 3. The rest are races between a renderer channel and another renderer's channel, or between the Browser's IO and UI threads.
+- `panic` / `expect` / `unreachable` reachable by ordering: none found. `port_router.rs` and `crates/browser/src/indexed_db.rs` have none outside tests; the engine's three `expect`s (`engine.rs:2617`, `:2697`, `:2707`) are a slot just inserted and two counter exhaustions.
+- Tests found for the findings: none, except the unit tests that assert the outcome of 5 and the Browser-side notice in 4.

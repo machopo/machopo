@@ -1,0 +1,226 @@
+# Viz-side IPC audit (machopo)
+
+Scope: `CompositorMsg` (Browser/Viz -> renderer compositor), `CompositorFrameSinkMsg` (renderer -> Viz, in `ToSink`), `VizMsg` / `DisplayMsg` (inside the Browser process). Read-only; nothing was built or run. Every claim is from reading source unless marked INFERRED.
+
+Path shorthands:
+
+| Short | File |
+| --- | --- |
+| `pv` | `crates/protocol/src/viz.rs` |
+| `rph` | `crates/browser/src/render_process_host.rs` |
+| `wc` | `crates/browser/src/web_contents.rs` |
+| `vt` | `crates/viz/src/thread.rs` |
+| `vd` | `crates/viz/src/display.rs` |
+| `sa` | `crates/viz/src/surface_aggregator.rs` |
+| `bfs` | `crates/viz/src/begin_frame_source.rs` |
+| `lthi` | `crates/compositor/src/layer_tree_host_impl.rs` |
+| `pi` | `crates/compositor/src/proxy_impl.rs` |
+| `si` | `crates/compositor/src/shared_image.rs` |
+| `rc` | `crates/renderer/src/compositing.rs` |
+| `fv` | `crates/renderer/src/frame_view.rs` |
+| `lz` | `crates/paint/src/layerize.rs` |
+
+How the path works (needed to read the tables):
+
+- A process renderer writes `ToSink { frame_sink_id, msg }` to destination `to_browser::FRAME_SINK` (`pv:1282-1303`). The Browser IO thread decodes it, runs `msg.check(true)` and then `SinkAuth::validate_message`, and forwards `VizMsg::FrameSink` to Viz (`rph:270-283`, `rph:325-343`). A failure is forwarded as `Err(BadMessageReason::FrameSink(..))` or `UnknownFrameSink`, which ends the renderer.
+- `check` is called with `may_embed = true`, so the `!may_embed` branches of `CompositorFrame::check` never fire for a process renderer; embedding is policed by `SinkAuth` only (`rph:218-258`).
+- The Viz queue is an unbounded crossbeam channel (`crates/shell/src/browser_window.rs:114`). So are Viz -> CrGpuMain and back (`vt:369-370`).
+- Viz does not re-check frames. A `--single-process` renderer and the Browser's own UI skip the IO thread, so their frames are unchecked in release builds (`lthi:1977` is a `debug_assert`; `docs/limitations.md:297`).
+- The renderer's compositor only draws in answer to a `BeginFrame` (`pi:596-611`). Viz sends a sink its next `BeginFrame` only after that sink answered the last one (`bfs:62-75`, `bfs:105-121`).
+
+## Part A
+
+Columns: size = who decides the size; limit = constant and where it is checked; bad = what happens when too big or invalid; reply = who waits, and any deadline; holds = what the receiver keeps; count = whether a page can cause unboundedly many.
+
+### `CompositorMsg` (Browser/Viz -> renderer compositor; crosses processes)
+
+| # | Message | What | Size | Limit | Bad | Reply | Holds | Count | Verdict | Evidence |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `SharedImagePixelsReturned` | Viz no longer holds the pixel buffer of `mailbox` | fixed (u64) | none needed | send result ignored; a full Browser->renderer queue closes the channel and the renderer is killed | none | renderer returns the pooled buffer (pool <= 64) | one per `CreateSharedImage` the renderer sent, including refused ones | OK | `rph:462-473`, `vt:199-201`, `vt:582-587`, `si:207-213` |
+| 2 | `BeginFrame` | a frame is due | fixed (u64 + 2 f64) | none needed | as row 1 | Viz waits for `SubmitCompositorFrame` or `DidNotProduceFrame` from that sink. No deadline: one warning after 1 s, then the sink gets no more `BeginFrame`s until it answers or is invalidated. Other sinks are unaffected | renderer: one pending flag | at most one outstanding per sink; paced by vsync and global GPU backpressure | R2 | `rph:452-458`, `bfs:78-80`, `bfs:105-121`, `vt:40`, `vt:750-756`, `pi:316-345` |
+| 3 | `HandleInputEvent` (umbrella) | input for the compositor thread | see variants | none | as row 1 | `InputRouter::in_flight` waits for `InputEventAck` per local root, no timeout; drained when the local root goes | renderer queue | user or automation rate | OK | `rph:438-449`, `crates/browser/src/input_router.rs:716-729`, `:500-521` |
+| 4 | -> `MouseMove` | pointer moved | fixed | none | as row 1 | as row 3 | - | user rate | OK | `crates/protocol/src/input.rs:9-17` |
+| 5 | -> `MouseDown` | button down | fixed | none | as row 1 | as row 3 | - | user rate | OK | `input.rs:21-28` |
+| 6 | -> `MouseUp` | button up | fixed | none | as row 1 | as row 3 | - | user rate | OK | `input.rs:31-38` |
+| 7 | -> `MouseWheel` | wheel or touchpad | fixed | none | as row 1 | as row 3 | - | user rate | OK | `input.rs:42-48` |
+| 8 | -> `BubbledScroll` | unconsumed wheel delta from a child local root | fixed | Browser clamps the delta against its tracked budget | as row 1 | as row 3 | - | one per unconsumed child ack | OK | `input.rs:54`, `input_router.rs:522-531` |
+| 9 | -> `MouseLeave` | pointer left this local root | fixed | none | as row 1 | as row 3 | - | user rate | OK | `input.rs:59` |
+| 10 | -> `Key` | key down or up; `key`, `code`, `text` are strings | user, or the automation client (`Input.dispatchKeyEvent` copies `key`, `code`, `text` unchanged) | none found | over 128 MiB the send helper drops it and returns Ok; the `in_flight` entry was already pushed, so it never drains | as row 3 | - | user or automation rate | R1, R2 | `input.rs:173-191`, `crates/shell/src/automation_session.rs:3404-3429`, `input_router.rs:724-728` |
+| 11 | -> `BubbledKeyScroll` | unconsumed key scroll from a child local root | fixed | none | as row 1 | as row 3 | - | one per child ack | OK | `input.rs:67-71` |
+| 12 | `ContextLost` | GPU device lost; the compositor remakes its shared images | fixed | none | as row 1 | none | - | one per device loss | OK | `rph:1349`, `rph:1581-1586`, `pi:225-232` |
+
+### `CompositorFrameSinkMsg` (renderer -> Browser IO thread -> Viz; crosses processes as `ToSink`)
+
+| # | Message | What | Size | Limit | Bad | Reply | Holds | Count | Verdict | Evidence |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 13 | `SubmitCompositorFrame` | a frame: metadata, resources, render passes, hit-test regions | page content. `resource_list` length has no cap; inline resource pixels have only the per-resource `pixels_fit` | receiver only, `pv:771-892` via `rph:270-283`: `MAX_RENDER_PASSES` 1024, `MAX_QUADS` 262,144, states <= `MAX_QUADS`+1, `MAX_FILTERS` 32, `MAX_HIT_TEST_REGIONS` 1024, `MAX_ACTIVATION_DEPENDENCIES` 64, deadline <= 16, `MAX_TEXTURE_SIZE` 8192. Sender clamps most but not all (Part B) | check or `SinkAuth` failure: renderer killed with `BadMessageReason::FrameSink(<variant>)` or `UnknownFrameSink`. Over 128 MiB: dropped at the sender with a log line, Ok returned. Unknown sink in Viz: dropped. Missing shared image: that quad draws nothing | It is itself the answer to `BeginFrame`. No ack, no `ReturnResources`. If it is dropped, Viz is never told and the sink stalls (row 2) | Viz: up to 4 active surfaces plus 1 pending per sink (`MAX_ACTIVE_SURFACES_PER_SINK`), each with its shared-image leases; no byte budget for frames. Inline-pixel resources become GPU textures outside the shared-image budget. Released on `InvalidateFrameSinkId` | Viz accepts frames that answer no `BeginFrame`; an honest compositor sends one per `BeginFrame` | R1, R2, R3, R4, R6 | `pv:771-892`, `rph:218-283`, `rph:325-343`, `vd:255-293`, `sa:32`, `sa:120-201`, `sa:245-247`, `crates/viz/src/wgpu_renderer.rs:1192-1220`, `lthi:1958`, `lthi:1977` |
+| 14 | `SetNeedsBeginFrame(bool)` | subscribe or unsubscribe | fixed | none | unknown sink: ignored | none | one flag per sink | sent on change by an honest compositor | OK | `bfs:62-67`, `pi:616-628` |
+| 15 | `DidNotProduceFrame` | answer to a `BeginFrame` without a frame | fixed | none | unknown sink: ignored | answers row 2 | - | one per `BeginFrame` | OK | `bfs:68-71`, `pi:610` |
+| 16 | `CreateSharedImage` | RGBA pixels to put on the GPU under the client's `mailbox` | page content: a tile (256 px) or a canvas snapshot | IO thread `check_shared_image` (`pv:967-973`): size non-empty, each side <= 8192, bytes == w*h*4, so up to 256 MiB is valid. Viz then applies per-client bytes, per-client count and total bytes (`vd:297-332`) | invalid size: renderer killed (`SharedImagePixels`). Past a Viz limit, a duplicate mailbox or an unknown sink: not made, error logged, `on_pixels_returned` sent, client not told it failed. Pixels over 128 MiB: dropped at the sender. Several large ones in one frame can pass the 256 MiB send queue and close the channel (INFERRED) | Renderer gets `SharedImagePixelsReturned` (buffer free, not "image made"). No deadline. A frame naming a missing mailbox draws nothing | Viz: lease and byte count until `DestroySharedImage` or sink removal; the GPU texture lives while any held frame draws it. The pixel buffer sits in the unbounded Viz -> CrGpuMain queue until uploaded: a channel region, or a Browser heap copy when sent inline | one per non-solid tile and per canvas change; paced by `BeginFrame` for an honest compositor | R2, R4 (suspected), R5, R6 | `pv:954-973`, `vt:551-588`, `vt:179-202`, `vd:79-95`, `vd:297-332`, `si:172-204`, `lthi:1455-1489`, `lthi:1656-1688`, `crates/ipc/src/shared_buffer.rs:413-417`, `:457-459` |
+| 17 | `DestroySharedImage` | the client is done with `mailbox` | fixed | none | unknown mailbox: ignored | none | Viz subtracts the bytes at once; the texture stays while frames hold its lease | one per image | OK | `vt:589-594`, `vd:372-376`, `si:233-241` |
+
+### `VizMsg` (inside the Browser process; never serialized)
+
+`VizMsg` and `DisplayMsg` derive `Serialize`, but nothing sends them over a channel: the `BeginFrameObserver` and `CopyOutputRequest` closures are `#[serde(skip)]` (`pv:1036-1039`, `pv:1069-1078`). The inner `CompositorFrameSinkMsg` of `VizMsg::FrameSink` did cross a process (as `ToSink`) when the client is a process renderer.
+
+| # | Message | What | Crosses | Size | Limit | Bad | Reply | Holds | Count | Verdict | Evidence |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 18 | `FrameSink(sink, msg)` | wrapper the IO thread (or an in-process client) puts on Viz's queue | no | as inner | none on the wrapper | a failed send means Viz is gone; ignored | - | unbounded queue | no rate limit: a renderer can queue frames faster than Viz drains | R7 | `rph:334`, `pv:1284-1289`, `crates/shell/src/browser_window.rs:114` |
+| 19 | -> `SubmitCompositorFrame` | as row 13 | inner did | as 13 | as 13 | as 13 | as 13 | as 13 | as 13 | R1, R2, R3, R4, R6 | `vt:535-548` |
+| 20 | -> `SetNeedsBeginFrame` | as row 14 | inner did | fixed | - | - | - | - | - | OK | `vt:549-550` |
+| 21 | -> `DidNotProduceFrame` | as row 15 | inner did | fixed | - | - | - | - | - | OK | `vt:549-550` |
+| 22 | -> `CreateSharedImage` | as row 16 | inner did | as 16 | as 16 | as 16 | as 16 | as 16 | as 16 | R2, R4 (suspected), R5, R6 | `vt:551-588` |
+| 23 | -> `DestroySharedImage` | as row 17 | inner did | fixed | - | - | - | - | - | OK | `vt:589-594` |
+| 24 | `Display(msg)` | wrapper for Browser UI -> Viz display control | no | as inner | - | - | - | - | Browser-driven | OK | `vt:595-616` |
+| 25 | -> `DisplayMsg::Resize` | output size in physical px | no | user (window size) | none in Viz; automation clamps to 8192; a window past the GPU's texture limit ends the program | - | none | `output_size` | coalesced per Viz loop | OK | `vt:595-600`, `docs/limitations.md:296` |
+| 26 | -> `SetBackgroundColor` | backdrop color | no | fixed | - | - | none | - | Browser | OK | `vt:601-605` |
+| 27 | -> `ForceRedraw` | draw again | no | fixed | - | - | none | a flag | Browser, gated | OK | `vt:606` |
+| 28 | -> `LoseContext` | lose the GPU device (`about:gpucrash`, Browser-initiated navigation only) | no | fixed | - | - | none | - | user | OK | `vt:607-612`, `wc:1716-1723` |
+| 29 | -> `RequestCopyOfOutput` | copy of the next frame drawn, handed to a closure | no | result is output width x height x 4 in a `Vec<u8>`, cloned per request | none | GPU can't read back: `None`. Not drawn (hidden window): re-queued indefinitely | The automation `Reply` waits in the closure; no deadline; dropped unanswered if Viz ends first | Viz: `copy_requests` Vec, unbounded | automation or DevTools only; a page cannot request one | R2 | `pv:1031-1055`, `vd:390-408`, `vt:260-279`, `automation_session.rs:3538-3608` |
+| 30 | -> `Shutdown` | end Viz | no | fixed | - | - | Browser joins the thread | - | once | OK | `vt:616`, `vt:759-767` |
+| 31 | `RegisterFrameSinkId` | a new client and its closures | no | fixed | none | - | none | sink entry and observer | one per local root | OK | `vt:617-624`, `wc:3443`, `wc:4915` |
+| 32 | `InvalidateFrameSinkId` | the client has gone: drop its surfaces, shared images, pending `BeginFrame` | no | fixed | none | unknown sink: no-op | none | - | one per local root | R5 | `vt:625-636`, `vd:410-419`, `wc:9235-9290`, `wc:3433-3437`, `wc:5450-5456` |
+| 33 | `RegisterFrameSinkHierarchy` | parent may embed child | no | fixed | none | - | none | an edge | one per embedded child | OK | `vt:637-640`, `wc:5063-5078` |
+| 34 | `UnregisterFrameSinkHierarchy` | revoke the edge | no | fixed | none | - | none | - | one per embedded child | OK | `vt:641-649`, `wc:4567-4576` |
+
+Row 32 is R5 because the message is not sent when it should be: when the main renderer dies, `renderer_gone` invalidates the child sinks and the fallback sink but not the main sink (`wc:9235-9290`). The dead renderer's surfaces and shared images stay in Viz until the tab is reloaded, navigated or closed. Likewise a fallback sink kept for paint holding is only forgotten on the new sink's first frame, on renderer-gone or on the next swap; no Browser-side timer was found.
+
+### `DisplayMsg` (listed separately in the inventory; same messages as rows 25-30)
+
+| # | Message | Crosses | Verdict | Notes |
+| --- | --- | --- | --- | --- |
+| 35 | `Resize` | no | OK | as row 25 |
+| 36 | `SetBackgroundColor` | no | OK | as row 26 |
+| 37 | `ForceRedraw` | no | OK | as row 27 |
+| 38 | `LoseContext` | no | OK | as row 28 |
+| 39 | `RequestCopyOfOutput` | no | R2 | as row 29 |
+| 40 | `Shutdown` | no | OK | as row 30 |
+
+### Verdict counts (40 rows; a row can carry several codes)
+
+| Code | Rows | Which |
+| --- | --- | --- |
+| OK | 30 | 1, 3-9, 11, 12, 14, 15, 17, 20, 21, 23-28, 30, 31, 33-38, 40 |
+| R1 | 3 | 10, 13, 19 |
+| R2 | 8 | 2, 10, 13, 16, 19, 22, 29, 39 |
+| R3 | 2 | 13, 19 |
+| R4 | 2 confirmed by reading, 2 suspected | 13, 19; suspected 16, 22 |
+| R5 | 3 | 16, 22, 32 |
+| R6 | 4 | 13, 16, 19, 22 |
+| R7 | 1 | 18 |
+| ? | 0 | - |
+
+Rows 19, 22 and 35-40 repeat rows 13, 16 and 25-30 under their wrappers. Counting distinct messages: R1 2, R2 5, R3 1, R4 1 (+1 suspected), R5 2, R6 2, R7 1.
+
+## Part B
+
+"Kill" means the Browser IO thread reports `BadMessageReason::FrameSink(<variant>)` and the tab ends the renderer. READ = both sides were read. INFERRED = the code path was read but the end result was reasoned, not run.
+
+### Limits with no sender-side enforcement, or an incomplete one
+
+| # | Limit | Receiver check | Sender enforcement | Page that could exceed it | Basis |
+| --- | --- | --- | --- | --- | --- |
+| B1 | `MAX_RENDER_PASSES` = 1024 (`TooManyRenderPasses`) -> kill | `pv:778-780` | None. `fit_to_limits` only trims quads and shared quad states (`lthi:2972-3013`). `draw_surface` pushes one pass per render surface (`lthi:2878`). The only pre-send check is a `debug_assert` (`lthi:1977`) | More than 1023 elements with `backdrop-filter` in or near the viewport, e.g. 1100 `<div style="float:left;width:20px;height:20px;background:#0001;backdrop-filter:blur(1px)">`. A `backdrop-filter` effect is always handed to the compositor (`lz:440-442`) and always gets a render surface (`rc:702-703`); its pass exists even with no visible quad, because the content rect is unioned with the backdrop bounds (`lthi:2859-2874`). Variants: 1100 small drawn `<canvas style="filter:blur(1px)">` (canvas layers hand their effects, `lz:436-438`), or 1100 `<div style="opacity:.9">` each holding two drawn canvases | READ that nothing enforces it; the kill is INFERRED |
+| B2 | `EmbedsSurface` via `SinkAuth`: every embedded, hit-test and activation-dependency surface must be an `active` `(child, token)` or one still in `revoked` -> kill | `rph:218-258` | None possible: the compositor draws the `SurfaceLayer` of its last commit and cannot know the Browser revoked it. `revoked` is pruned by the first frame that does not reference the pair (`rph:249-255`); a later frame that references it again is killed. The test at `rph:7183-7217` asserts exactly this | A cross-site iframe below the fold. Its process is killed, or it navigates to another site (token rotates, `rph:194-198`), while the embedding page's main thread is in a long task. The parent's compositor keeps submitting frames without the iframe (pruned), then a wheel scroll on the compositor thread brings the iframe into view before the main thread commits the new surface | INFERRED (logic READ, race not run) |
+| B3 | `MAX_TEXTURE_SIZE` = 8192 a side for a canvas's shared image (`SharedImagePixels`) or frame resource (`ResourcePixels`) -> kill | `pv:967-973`, `pv:810-826` | Partial. Whether a canvas is a texture layer is decided at layerize time from the display item's image size (`lz:141-161`, `rc:160`). The snapshot actually sent is the canvas's current one, with no size re-check: `rc:248` and the no-repaint path `fv:2014-2028` -> `fv:4021-4060` -> `lthi:1458-1469` | `<canvas id=c width=100 height=100 style="width:100px;height:100px">`, draw, wait a frame so it is a texture layer, then `c.width = 9000; c.getContext('2d').fillRect(0,0,9000,100)`. Whether the attribute change forces a repaint that re-runs `canvas_layer` was not determined | INFERRED |
+| B4 | One message <= 128 MiB (`MAX_PAYLOAD_LEN`) -> dropped at the sender, logged, Ok returned; not a kill | `crates/ipc/src/core/frame.rs:25`; `crates/ipc/src/endpoint.rs:682`; `crates/protocol/src/control_channel.rs:193-200` | None. A canvas up to 8192 x 8192 (256 MiB) is a valid texture layer, and its snapshot goes as plain bytes (`si:188-191`, `shared_buffer.rs:413-417`): into a region only if one fits (regions total 64 MiB per channel), otherwise inline | `<canvas width=6000 height=6000>` with something drawn (137 MiB): `CreateSharedImage` is never delivered, the frame names a mailbox Viz does not have, and the canvas stays blank. In no-GPU process mode (headless with a process launcher, `crates/shell/src/headless.rs:432-435`) tile and canvas pixels travel inside `SubmitCompositorFrame` (`lthi:1475`, `lthi:1700-1708`); a frame over 128 MiB is dropped and the sink never gets another `BeginFrame` | READ path, INFERRED outcome |
+| B5 | Channel send queue <= 256 MiB (`MAX_QUEUED_BYTES`) -> channel closes, renderer gone | `crates/ipc/src/core/channel.rs:19` | None: all `CreateSharedImage` of one `prepare_tiles` pass are sent back to back on the compositor thread (`lthi:1441-1489`) | Four `<canvas width=5000 height=5000>` (95 MiB each) all redrawn in one `requestAnimationFrame`: at most 64 MiB can use regions, the rest is queued inline | INFERRED (depends on how fast the IO thread drains) |
+| B6 | Viz per-client shared-image bytes = 2 x tile budget (>= 1 GiB) -> image silently not made, drawn blank | `vd:79-95`, `vd:322-330`; `crates/browser/src/gpu_memory.rs:41-50` | Tiles only: `assign_tile_memory` keeps tiles within `tile_memory_limit` (`lthi:3050-3143`). Canvas snapshots are not counted (`docs/limitations.md:290`) | Twelve drawn `<canvas width=5000 height=5000>` on a machine with the 512 MB budget (1.1 GiB against a 1 GiB cap): the last ones never appear | READ |
+| B7 | Viz per-client image count = 65,536 (`SHARED_IMAGES_PER_CLIENT`) -> silently not made | `vd:86-87` | None. One image per non-solid tile and per canvas layer; texture layers get a resource whether visible or not (`lthi:1455-1489`) | 65,537 small drawn canvases (2 x 2 CSS px) inside the painted area | READ, outcome INFERRED |
+| B8 | Viz total shared-image bytes = half of physical memory, shared by all clients including the Browser UI -> silently not made, for every client | `vd:90-91`; `gpu_memory.rs:48`; the UI uses the same path (`crates/shell/src/browser_view.rs:410-414`) | None: each renderer only knows its own budget; budgets are per sink, so a process with N local roots gets N budgets | A page with several cross-site iframes of one site, each holding close to its per-client cap in canvases (about ten 5000 x 5000 canvases each); once the total is reached, other tabs' new tiles and the toolbar's are refused | READ, outcome INFERRED |
+| B9 | Render pass area per client = 8 x its root pass (`PASS_AREA_PER_ROOT`) -> pass not drawn, its quad draws nothing | `sa:578`, `sa:835-845`, `sa:1142` | None. `pass_rect` clamps each pass to 8192 a side, not the total (`lthi:2421-2440`) | Nine stacked full-viewport `backdrop-filter` elements (each pass is about one viewport, rounded out to tiles): the last ones are missing. Documented in `docs/limitations.md:281` | READ |
+| B10 | Filter numbers finite, sigma >= 0 (`Filters`) -> kill | `pv:465-475`, `pv:785-794` | Mostly. Color matrix entries and shadow offsets go through `finite`; sigma goes through `f32::clamp`, which keeps NaN (`lthi:2450-2456`). Blur is safe upstream (`.max(0.0)` drops NaN, `crates/css/src/filter.rs:154`). Drop-shadow blur upstream (`shadow.compute`) was not read | `backdrop-filter: drop-shadow(0 0 calc(NaN * 1px) red)` on a painted element, if the computed blur can be NaN | INFERRED, undetermined |
+
+### Limits the sender does enforce (or that hold by construction)
+
+| # | Limit | Receiver check | Sender enforcement | Page that would exceed it otherwise | Basis |
+| --- | --- | --- | --- | --- | --- |
+| B11 | `MAX_QUADS` = 262,144 (`TooManyQuads`) | `pv:796-798` | `fit_to_limits` drops the quads furthest back and warns (`lthi:2972-3013`, called at `lthi:1958`) | About 6,500 overlapping full-viewport composited layers with opaque solid tiles at 1080p (40 tiles each); solid tiles use no tile memory but still make quads | READ |
+| B12 | Shared quad states <= `MAX_QUADS` + 1 (`TooManySharedQuadStates`) | `pv:799-801` | Same function rebuilds each pass's states from the quads kept (`lthi:2990-3012`) | 262,146 composited layers (one state per layer drawn) | READ |
+| B13 | `MAX_FILTERS` = 32 per pass, for `filters` and for `backdrop_filters` | `pv:785-794` | `filter_operations` stops pushing at 32 (`lthi:2478-2480`) | An element with 40 filter functions: the last 8 are not applied | READ |
+| B14 | `MAX_HIT_TEST_REGIONS` = 1024; flags, finite rects and transforms (`HitTestRegions`) | `pv:869-890` | Stops at 1024 (`lthi:2009-2011`); skips non-finite transforms and rects (`lthi:2021-2023`, `lthi:2077-2084`) | 1,100 visible cross-site iframes: those past 1024 are not hit-testable through Viz | READ |
+| B15 | `MAX_ACTIVATION_DEPENDENCIES` = 64, `MAX_ACTIVATION_DEADLINE_IN_FRAMES` = 16 (`InvalidActivationSync`) | `pv:861-865` | `ActivationSync::record` and `merge` clamp both (`lthi:2276-2306`) | 65 visible cross-site iframes resized in one frame | READ |
+| B16 | `InvalidSurfaceRange` (end not older than start in one allocation) | `pv:851-853`, `pv:883-885` | `same_token_surface_range` always starts at sequence (0, 0) (`rc:26-38`) | none | READ |
+| B17 | `NoRenderPass`, `EmptyOutput` | `pv:772-777` | Root pass always pushed (`lthi:1948-1957`); no frame for an empty viewport (`lthi:1899-1901`) | none | READ |
+| B18 | `SharedQuadStateOutOfRange`, `UnknownResource`, `DuplicateResource` | `pv:809-846` | Index taken as the state is pushed (`lthi:2664`, `:2706`, `:2739`, `:2758`); a resource is pushed with each texture quad (`lthi:2707`, `:2771`); ids come from one sequence (`lthi:1461`, `:1773`) and each layer is in one group | none | READ |
+| B19 | `DuplicateRenderPass`, `RenderPassNotDrawnBefore` | `pv:829-859` | Pass id = effect index + 2, root = 1 (`lthi:2876-2877`, `:1952`); one compositor effect node per run of layers (`rc:675-769`); the pass is pushed before the quad that draws it (`lthi:2878`, `:2917`). The "one run" invariant is only a `debug_assert` in the compositor (`lthi:2193-2196`) | none found | READ |
+| B20 | `RootBlendMode` (root pass quads `SrcOver`) | `pv:802-808` | Only mask layers are `DstIn` (`rc:415`), and a mask layer's effect always has a render surface (`rc:740-749`, `lthi:2150-2154`) | none | READ |
+| B21 | Tile size and tile memory | Viz re-checks at 2 x the budget (row B6) | Tiles are 256 px (`crates/compositor/src/layer_tree_host.rs:81`); `assign_tile_memory` drops tiles past the budget and draws them as the layer's color (`lthi:3128-3140`) | A 20,000 px wide element: drawn in tiles, over-budget ones as flat color | READ |
+| B22 | Canvas larger than 8192 a side at paint time | - | Not a texture layer; drawn into its layer's tiles (`lz:141-161`) | `<canvas width=20000 height=100>` | READ |
+| B23 | Render pass output <= 8192 a side | not in `check`; Viz clamps the texture (`wgpu_renderer.rs:913-919`) | `pass_rect` clamps (`lthi:2421-2440`) | A filtered element 20,000 px wide inside a wide viewport | READ |
+| B24 | `UnknownFrameSink` | `rph:223-225` | The sink comes from `CreateLocalRoot`; `SinkAuth.owned` is never shrunk, so a frame in flight after `DestroyLocalRoot` passes and Viz drops it (`vd:261-264`) | none | READ |
+| B25 | Zero-size shared image | `pv:968` | A canvas of a size that can have no pixels has no snapshot (`crates/canvas/src/lib.rs:415-433`, `:475-485`); `pixels_mut` itself was not read | `<canvas width=0>` | INFERRED |
+| B26 | Subframe size <= 8192 | Browser sanitizes the parent's report by clamping, no kill (`wc:821-822`) | Renderer clamps the same way (`fv:265-281`) | An iframe 20,000 px tall | READ |
+
+Not renderer-submitted, so no sender to enforce: copy-output requests (Browser and automation only), `MAX_AGGREGATED_REGIONS` = 4096 (`crates/viz/src/hit_test.rs:22`, `:110`; regions past it are dropped), `MAX_ACTIVE_SURFACES_PER_SINK` = 4 (`sa:32`).
+
+## Part C
+
+### Shared images
+
+- **Caps.** `browser::tile_memory_limit` is 1152 MB scaled by screen pixels, at most a quarter of physical memory, otherwise at least 512 MB (`gpu_memory.rs:20-34`). `shared_image_limits` gives Viz: bytes per client = 2 x that, images per client = 65,536, total bytes = half of physical memory, or no total when memory is unknown (`gpu_memory.rs:41-50`, `pv:668-678`).
+- **"Client" is a `FrameSinkId`, not a process** (`vd:70-72`). Each local root's compositor also gets the full tile budget (`render_thread.rs:1865-1869`). A renderer process with N local roots therefore has N per-client caps; only the total bounds it.
+- **At a cap** the `CreateSharedImage` is not made: an error is logged, the pixel buffer is released and `SharedImagePixelsReturned` is sent (`vt:582-587`, `vd:322-330`). The client is not told the image failed; its quad draws nothing until the tile is rastered again.
+- **The total is shared with every tab and with the Browser's own UI.** One client (or one process with several sinks) that fills it makes every other client's new images fail. Existing images keep drawing.
+- **Accounting is ahead of the GPU.** Bytes are subtracted at `DestroySharedImage` (`vd:372-376`), but the texture lives until the last lease is dropped (`vt:53-62`). Leases are held by up to 4 active surfaces and 1 pending per sink, plus the frame in flight to CrGpuMain. A client that bumps its `LocalSurfaceId` sequence between create / submit / destroy rounds can keep several times its cap alive. The submitting client's own `local_surface_id` is not checked on the IO thread (`rph:218-258` only checks sink ownership and embedded surfaces).
+- **Inline-pixel frame resources bypass the budget.** A resource without a shared image is uploaded to a GPU texture per frame, uncounted (`wgpu_renderer.rs:1213-1218`). The message size bounds it to roughly 128 MiB per frame, plus whatever went through regions.
+- **After the renderer dies** the main sink is not invalidated (row 32), so its images and textures stay until reload, navigation or close.
+- **Texture pool** in Viz: 32 MiB and 256 textures at most (`crates/viz/src/gpu_context.rs:236-300`).
+
+### Pixel buffers in transit
+
+- A tile is drawn into a channel region when one is free: 16 regions of 256 KiB are granted at start, more on request, 64 MiB per channel (`rph:1549-1553`, `rph:2231-2232`, `control_channel.rs:50`). The region stays held until CrGpuMain has uploaded it (`vt:187-192`), which naturally bounds region-backed uploads.
+- With no region free the pixels go inline. The IO thread copies them onto the Browser heap (`shared_buffer.rs:457-459`), and the copy waits in two unbounded queues (Viz, then CrGpuMain). Create-then-destroy in a loop keeps the accounted bytes low while the queued buffers grow if CrGpuMain is slower than the socket. An honest compositor is paced by `BeginFrame`; a compromised one is not.
+
+### Frames held
+
+- Per sink: up to 4 active surfaces of one `EmbedToken` plus 1 pending (`sa:32`, `sa:81-93`, `sa:245-247`). A pending frame waits at most `deadline_in_frames` <= 16 ticks (`sa:294-331`).
+- In flight: one aggregated frame at a time to CrGpuMain (`DEFAULT_MAX_PENDING_SWAPS` = 1, `crates/viz/src/display_scheduler.rs:7`).
+- No byte budget on frames. `resource_list` has no length cap in `check` (`pv:809-826`): a resource is about 9 bytes on the wire and about 72 in memory (estimate), so a 128 MiB message of resources is over 1 GB once decoded, and `check` pre-sizes a `HashSet` to that length on the IO thread (`pv:809`).
+- There is no `ReturnResources`; nothing is "awaiting return" (`docs/limitations.md:283`).
+
+### Copy-output and hit-test
+
+- Copy-output is requested only by the Browser (automation, DevTools, headless). The result is output width x height x 4 bytes, cloned per request, then PNG and base64 in the callback on CrGpuMain (`automation_session.rs:3538-3608`). There is no timeout; requests re-queue while the window is not drawn.
+- Hit-test: at most 1024 regions per frame, 4096 after aggregation. Each change posts one `ContentsEvent::HitTestRegions` to the UI (`browser_window.rs:167-170`), and each activated frame posts one `FrameTokenChanged` (`wc:1586-1592`); a renderer submitting unsolicited frames drives UI events at its own rate.
+
+### Pacing
+
+- The compositor draws only inside `draw_or_answer`, i.e. for a `BeginFrame` (`pi:596-611`). There is no frame ack message; the next `BeginFrame` is the ack.
+- Viz issues a `BeginFrame` to a sink when it asked, has answered the last one, a vsync tick is due, and `should_issue_begin_frame` allows it (`vt:700-731`). That last condition is global: once a draw is waiting behind a swap in flight, no sink gets a `BeginFrame` (`display_scheduler.rs:65-71`). A CrGpuMain blocked in present stalls every tab's frame production, with no timeout on either side.
+- If the renderer never answers, only its own sink stalls: one warning after 1 s, nothing else (`vt:750-756`). The comment at `vt:413-416` says it stops every frame, but `wants_begin_frame` and `issue_with_interval` are per client (`bfs:78-80`, `bfs:112`).
+- If the answer is lost (a `SubmitCompositorFrame` the channel refused as too long), the effect is the same and permanent: neither side is told.
+- In windowed mode a slow main thread does not hold the answer: the commit deadline expires and the compositor answers (`pi:331-345`, `pi:358-363`). With `wait_for_all_pipeline_stages_before_draw` (headless, web tests) it waits indefinitely for the main thread (`pi:328-330`).
+- All frames are aggregated on one Viz thread and drawn on one GPU thread, and all renderers' messages are decoded and checked on one IO thread (`rph:314-317`). A 262,144-quad frame from one visible client costs every tab.
+
+### How big a `CompositorFrame` message can get
+
+The codec is postcard (`crates/ipc/src/codec.rs:1-19`): f32 is 4 bytes, integers are varints, an enum tag is 1 byte. Sizes below are computed from the struct fields, not measured.
+
+| Part | Per item on the wire | Cap | Largest total |
+| --- | --- | --- | --- |
+| `DrawQuad` | 22-24 B solid color; 36-47 B texture; up to 97 B surface | 262,144 | about 24 MiB (about 10 MiB for honest texture quads) |
+| `SharedQuadState` | up to 112 B | 262,145 | about 28 MiB |
+| `CompositorRenderPass` header and filters | up to about 5.3 kB (2 x 32 filters of 81 B) | 1024 | about 5 MiB |
+| `HitTestRegion` | up to 114 B | 1024 | about 0.1 MiB |
+| `activation_dependencies` | up to 36 B | 64 | negligible |
+| `resource_list` entry without pixels | about 6-30 B | **none** | unbounded |
+| inline resource pixels | w x h x 4, at most 256 MiB each by `pixels_fit` | **none on the count** | unbounded |
+
+- The capped parts add up to about 57 MiB, under the 128 MiB message limit. Only `resource_list` and inline pixels can push a frame past it.
+- With GPU shared images (the window), an honest frame has one small resource entry per visible non-solid tile or canvas and stays in the low megabytes.
+- Without them (headless with a process renderer), every frame carries every visible tile's pixels at 256 KiB a tile. About 64 MiB can go through regions; past roughly 770 visible non-solid tiles, or with one large canvas layer, the frame exceeds 128 MiB and is dropped (B4).
+- In memory a quad is about 104 B and a state about 124 B (estimates), so a maximal frame is about 60 MB in Viz, times up to 5 held per sink.
+
+## Could not determine
+
+- **B3:** whether changing a canvas's `width`/`height` attribute while its CSS box is fixed invalidates the cached canvas display item. If it does not, the texture layer takes a snapshot larger than 8192 and the renderer is killed.
+- **B10:** whether a drop-shadow's computed blur can be NaN (`shadow.compute` in `crates/css` was not read), and whether filter interpolation can produce NaN.
+- **B5:** whether several inline `CreateSharedImage` of about 95 MiB each in one frame really pass 256 MiB of queued bytes; it depends on how fast the renderer's IO thread writes.
+- **B2:** the exact order in which the Browser sends `SetRemoteFrameSurface` to the parent relative to `revoke_embed` on child crash, and whether a parent-renderer swap re-grants every child before the new parent's first frame. Only the grant path at `wc:5063-5078` was read.
+- **B1:** how far outside the viewport paint still records chunks (the cull rect). The test pages keep everything inside the viewport for that reason.
+- **Row 10:** whether any producer of `InputEvent::Key` other than automation can pass long strings; only `automation_session.rs:3404-3429` was traced.
+- **Row 3:** the full `InputEventAck` wait (timeouts on the automation side) belongs to the renderer-host slice and was only skimmed.
+- **Sizes:** in-memory struct sizes are estimates from field lists; `size_of` was not run.
+- **Headless:** `crates/shell/src/headless.rs` drives a `Display` directly instead of the Viz thread; its handling of each `VizMsg` was not audited beyond the GPU / no-GPU choice at `:432-435`.
+- **`raster::playback_size`:** assumed to return the tile's raster rect (at most 256 x 256, non-empty); not read.

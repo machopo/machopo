@@ -1,0 +1,74 @@
+# Brief: authorization audit of one slice of machopo's process-boundary messages
+
+You are auditing, READ-ONLY, a Rust browser project at `the repository root` (Chromium-like architecture: one Browser process; sandboxed renderer processes, by default one per site ("site-per-process"), cross-site iframes and separate tabs in separate renderers; `net` and Viz live inside the Browser process). Messages between the processes are Rust enums in `crates/protocol/src/`. The Browser handles renderer messages mostly in `crates/browser/src/web_contents.rs` and `crates/browser/src/render_process_host.rs`; bad-message reasons are in `crates/browser/src/bad_message.rs`; the renderer side is `crates/renderer/src/`.
+
+A previous audit already covered size limits, lost replies, budgets and counts. **Do not repeat that.** This audit asks one different question per message:
+
+> **Assume the sending renderer is fully compromised (arbitrary code, can send any well-formed message with any field values). Can this message let it read, change or act on anything that belongs to another site / another renderer / the user / the Browser, beyond what a renderer locked to its own site is entitled to?** And in the other direction: **does the Browser ever send a renderer data that a renderer locked to that site should not see?**
+
+## Rules for you
+
+- Read-only. Do not modify, create or delete anything in the repository. Do not run builds, tests or the browser. Do not use git to change anything. Do not contact any outside service.
+- Write exactly one output file (path given in your task) and nothing else.
+- Start by reading, to orient yourself: `docs/architecture.md` sections on processes and 「Process 的邊界」 (the docs are in Traditional Chinese; the code and comments are English); `docs/limitations.md` section 「隔離」 (known, accepted gaps: note when a finding is already listed there); `crates/browser/src/bad_message.rs`; and how a renderer's process lock / site / allowed origins are represented and checked (grep `ProcessLock`, `process_lock`, `site`, `origin` in `crates/browser/src/render_process_host.rs`, `web_contents.rs`, `frame_tree.rs`).
+- For every row of your slice, find the place the message is **received and handled** and read it. Follow identifiers to where they are resolved. Cite `file:line` evidence for every non-trivial claim.
+- Distinguish strictly between what you READ in the code and what you INFER. Mark inferred consequences with "(inferred)". If you could not find the handler or could not determine something, say so in "Could not determine"; do not guess.
+- Do not report size/DoS/lost-reply issues (already audited) unless they are needed to explain an authorization issue.
+
+## Fixed questions per message
+
+For messages a **renderer sends** (to the Browser or to Viz):
+
+1. **names**: which objects does the message name or claim? (frame token / routing id, another frame, origin, URL, storage key or area, database, blob id or `blob:` URL, port id, worker token, loader / request id, channel name, sink / surface id, file, cookie URL, user gesture / activation flag, initiator, headers, "trusted" flags, etc.) Write "nothing" if it only concerns the sender's own fixed state.
+2. **check**: for each named object / claim, what does the receiver check before acting: that the object exists AND belongs to this renderer (or to a frame hosted in it)? that the claimed origin / URL is one this renderer's process lock allows? that the claim is derived by the Browser rather than trusted? Cite the check.
+3. **on_fail**: what happens when the check fails: renderer killed as bad message (which reason), request refused with an error, silently ignored, or served anyway.
+4. **effect**: what the Browser does on behalf of the renderer (network request with credentials, cookie read/write, storage read/write, navigation of which frame, window creation, message delivery to whom, file access, clipboard, pixels shown where...). Whose data can flow back in the reply.
+5. **test**: is there a test in which a renderer (or fake renderer) sends a violating message and the test asserts the refusal/kill? Grep `crates/browser/tests`, `crates/browser/src/**/tests`, `crates/protocol`, `tests/` for the bad-message reason or handler. Answer yes (cite) / no / not found.
+
+For messages the **Browser sends to a renderer** (or Viz/Browser send to a renderer's compositor):
+
+1. **carries**: what data does it carry that originates outside the receiving renderer's own site: other frames' URLs / origins / names / titles, history entries, cookies (HttpOnly?), response headers (`Set-Cookie`?), response bodies of cross-origin no-cors requests (is there any CORB/ORB-like blocking?), redirect URLs, referrers, another origin's storage / IndexedDB / BroadcastChannel / port messages, blob contents, pixels of other frames, hit-test or input data meant for other frames, file paths or fds, font data, DevTools / automation data.
+2. **gate**: what decides that this renderer may receive it (same storage key? process lock matches target origin? the frame is hosted there? opaque-response filtering?). Cite.
+3. **test**: as above.
+
+## Verdict codes (a row may have several)
+
+- `NA`  : names nothing beyond the sender's own state; no authority involved.
+- `OK`  : every named object and claim is checked against what the Browser itself knows about the sender, and violations are refused or killed (or, for Browser→renderer, the data is gated correctly).
+- `Z1`  : an identifier naming an object the sender does not own is accepted without an ownership check (can act on or read another renderer's object).
+- `Z2`  : a claim from the renderer (origin, URL, site, initiator, user gesture, headers, mode/credentials flags, "trusted" params) is trusted without Browser-side verification against the process lock or Browser state.
+- `Z3`  : data belonging to another site can flow to the renderer (in a reply or in a Browser→renderer message) without a gate.
+- `Z4`  : the Browser performs a privileged action for the renderer without a policy check (e.g. navigating or opening `file:` / internal URLs, navigating a frame it may not navigate, opening windows without activation, reading local files, bypassing sandbox flags, CSP or CORS decisions made only in the renderer where they must be enforced by the Browser).
+- `Z5`  : the check exists and looks right, but no test guards it (so a later change could remove it unnoticed). Use together with `OK`.
+- `?`   : could not determine.
+
+Add `(known)` after a code if `docs/limitations.md` already lists the gap. Add `(low)` if exploiting it needs conditions that make it of little consequence, and say why.
+
+## Output format (English, Markdown)
+
+```
+# Authorization audit: <slice name>
+
+## Orientation
+(≤ 15 lines: how a renderer's site / process lock is represented, where the generic checks live, any check applied to ALL messages of this kind before dispatch, e.g. frame-token-belongs-to-renderer)
+
+## Table
+| message | names / carries | check / gate | on_fail | effect / whose data | test | verdict | evidence |
+(one row per row of the slice, in the slice's order, same message names; nested sub-messages included)
+
+## Findings
+(numbered; only Z1–Z4 and `?` items; each: what a compromised renderer can do, concretely, in 2–5 lines, with file:line, READ vs inferred, and whether docs/limitations.md already lists it)
+
+## Checks with no test (Z5)
+(list)
+
+## Could not determine
+(list)
+
+## Tally
+(count of rows per verdict code; total rows must equal the slice's row count)
+```
+
+Keep table cells short (aim ≤ 30 words per cell); put detail in Findings. Be precise and unexcited: a wrong "Z" wastes as much time as a missed one. If a check is done generically before dispatch (for all messages), say so once in Orientation and refer to it.
+
+Your final reply to the caller: the Tally, the numbered Findings titles (one line each), and the Could-not-determine list. Nothing else.
