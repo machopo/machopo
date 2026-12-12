@@ -878,11 +878,11 @@ struct FromMessage<'a> {
     ports: Vec<v8::Global<v8::Object>>,
     hidden_ports: &'a Cell<Vec<Option<Persistent<EventTargetImpl>>>>,
     pending_streams: &'a Cell<Vec<PendingReceiveStream>>,
-    shared: Vec<v8::SharedRef<v8::BackingStore>>,
-    wasm_modules: Vec<v8::CompiledWasmModule>,
+    shared: &'a [v8::SharedRef<v8::BackingStore>],
+    wasm_modules: &'a [v8::CompiledWasmModule],
     bitmaps: Cell<Vec<Option<dom::ImageBitmapData>>>,
     offscreen_canvases: Cell<Vec<Option<dom::TransferredOffscreenCanvas>>>,
-    blobs: Vec<dom::BlobData>,
+    blobs: &'a [dom::BlobData],
 }
 
 impl FromMessage<'_> {
@@ -1905,11 +1905,11 @@ fn deserialize_message_bytes<'s>(
             ports,
             hidden_ports: &hidden_ports,
             pending_streams: &pending_streams,
-            shared,
-            wasm_modules,
+            shared: &shared,
+            wasm_modules: &wasm_modules,
             bitmaps: Cell::new(bitmaps.into_iter().map(Some).collect()),
             offscreen_canvases: Cell::new(offscreen_canvases.into_iter().map(Some).collect()),
-            blobs,
+            blobs: &blobs,
         }),
         bytes,
     );
@@ -1979,5 +1979,124 @@ fn deserialize_message_bytes<'s>(
             crate::streams::teardown_stream_port(tc, callback_id);
         }
     }
+    value.map(|value| v8::Local::new(tc, value))
+}
+
+struct BroadcastSharedObjects {
+    shared: Vec<v8::SharedRef<v8::BackingStore>>,
+    wasm_modules: Vec<v8::CompiledWasmModule>,
+}
+
+/// Serializes `value` for `BroadcastChannel.prototype.postMessage` (HTML §9.5
+/// `StructuredSerialize`, no transfer list): supports plain JS values,
+/// `DOMException`, `QuotaExceededError`, `CryptoKey`, cloned `Blob`/`File`,
+/// cloned origin-clean `ImageBitmap`, and same-agent-cluster
+/// `SharedArrayBuffer` / `WebAssembly.Module`. Returns `None` if it threw.
+pub(crate) fn serialize_broadcast_message(
+    scope: &mut Scope<'_, '_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> Option<dom::BroadcastMessageData> {
+    let raw = scope.scope();
+    let context = raw.get_current_context();
+    let cloned_bitmaps = Cell::new(Vec::new());
+    let cloned_blobs = Cell::new(Vec::new());
+    let shared = Cell::new(Vec::new());
+    let wasm_modules = Cell::new(Vec::new());
+    let serializer = v8::ValueSerializer::new(
+        raw,
+        Box::new(ForMessage {
+            ports: Vec::new(),
+            transferred_bitmaps: Vec::new(),
+            offscreen_canvases: Vec::new(),
+            streams: Vec::new(),
+            cloned_bitmaps: Some(&cloned_bitmaps),
+            cloned_blobs: Some(&cloned_blobs),
+            shared: Some(&shared),
+            wasm_modules: Some(&wasm_modules),
+        }),
+    );
+    serializer.write_header();
+    let bytes = match serializer.write_value(context, value) {
+        Some(true) => serializer.release(),
+        _ => return None,
+    };
+    drop(serializer);
+    let shared = shared.into_inner();
+    let wasm_modules = wasm_modules.into_inner();
+    let has_shared = !shared.is_empty() || !wasm_modules.is_empty();
+    let agent_cluster = has_shared.then(|| std::sync::Arc::new(agent_cluster_of(raw, context)));
+    let engine_shared = has_shared.then(|| {
+        std::sync::Arc::new(std::sync::Mutex::new(BroadcastSharedObjects {
+            shared,
+            wasm_modules,
+        })) as std::sync::Arc<dyn Any + Send + Sync>
+    });
+    Some(dom::BroadcastMessageData {
+        bytes: std::sync::Arc::from(bytes),
+        blobs: std::sync::Arc::from(cloned_blobs.into_inner()),
+        image_bitmaps: std::sync::Arc::from(cloned_bitmaps.into_inner()),
+        engine_shared,
+        agent_cluster,
+        message_error: false,
+    })
+}
+
+/// Deserializes a shared [`dom::BroadcastMessageData`] in `scope`'s current
+/// context without mutating or consuming `payload`, so one serialization can
+/// fan out to multiple same-process targets. Returns `None` (`messageerror`)
+/// if `payload.message_error` is set, if its agent cluster differs from the
+/// receiver realm's, or if V8 deserialization fails.
+pub(crate) fn deserialize_broadcast_message<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    payload: &dom::BroadcastMessageData,
+) -> Option<v8::Local<'s, v8::Value>> {
+    if payload.message_error {
+        return None;
+    }
+    let context = scope.get_current_context();
+    if let Some(cluster) = &payload.agent_cluster
+        && agent_cluster_of(scope, context) != **cluster
+    {
+        return None;
+    }
+    let shared_lock = payload
+        .engine_shared
+        .as_ref()
+        .and_then(|any| any.downcast_ref::<std::sync::Mutex<BroadcastSharedObjects>>());
+    let shared_guard = shared_lock.map(|mutex| {
+        mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
+    let (shared, wasm_modules): (
+        &[v8::SharedRef<v8::BackingStore>],
+        &[v8::CompiledWasmModule],
+    ) = match shared_guard.as_deref() {
+        Some(objects) => (&objects.shared, &objects.wasm_modules),
+        None => (&[], &[]),
+    };
+    let hidden_ports = Cell::new(Vec::new());
+    let pending_streams = Cell::new(Vec::new());
+    v8::tc_scope!(let tc, scope);
+    let deserializer = v8::ValueDeserializer::new(
+        tc,
+        Box::new(FromMessage {
+            ports: Vec::new(),
+            hidden_ports: &hidden_ports,
+            pending_streams: &pending_streams,
+            shared,
+            wasm_modules,
+            bitmaps: Cell::new(payload.image_bitmaps.iter().cloned().map(Some).collect()),
+            offscreen_canvases: Cell::new(Vec::new()),
+            blobs: &payload.blobs,
+        }),
+        &payload.bytes,
+    );
+    let value = match deserializer.read_header(context) {
+        Some(true) => deserializer.read_value(context),
+        _ => None,
+    };
+    drop(deserializer);
+    drop(shared_guard);
     value.map(|value| v8::Local::new(tc, value))
 }

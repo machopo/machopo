@@ -11,6 +11,7 @@
 //! | [`control_channel`] | the pipe a `mojo::core::Channel` is, and its `mojo::Remote`s |
 //! | [`automation`] | the DevTools protocol (`browser_protocol.pdl`), between the browser and what drives it |
 //! | [`blob`] | `third_party/blink/public/mojom/blob/` shared blob handle IDs, part descriptors, and errors |
+//! | [`broadcast_channel`] | `third_party/blink/public/mojom/broadcastchannel/` same-storage-key channel registration and message delivery |
 //! | [`prescan`] | HTML `<meta>` prescan for charset and script engine kind |
 //! | [`renderer`] | `content/common/{widget,frame}.mojom`, `blink.mojom.Widget` |
 //! | [`viz`] | `services/viz/public/mojom/compositing/*.mojom` |
@@ -35,6 +36,7 @@
 pub mod automation;
 mod big_buffer;
 pub mod blob;
+pub mod broadcast_channel;
 pub mod control_channel;
 pub mod devtools_network;
 pub mod font;

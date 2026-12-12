@@ -727,6 +727,42 @@ impl WorkerEngine for V8WorkerEngine {
         });
     }
 
+    fn set_broadcast_channel_id_counter(
+        &mut self,
+        ids: std::sync::Arc<base::AtomicSequenceNumber<u64>>,
+    ) {
+        self.state().dom.set_broadcast_channel_id_counter(ids);
+    }
+
+    fn set_broadcast_channel_submitter(&mut self, submitter: dom::BroadcastChannelSubmitter) {
+        self.state().dom.set_broadcast_channel_submitter(submitter);
+    }
+
+    fn set_broadcast_channel_close_hook(&mut self, hook: dom::BroadcastChannelCloseHook) {
+        self.state().dom.set_broadcast_channel_close_hook(hook);
+    }
+
+    fn queue_broadcast_channel_delivery(
+        &mut self,
+        channel_id: u64,
+        origin: String,
+        payload: std::sync::Arc<dom::BroadcastMessageData>,
+    ) -> bool {
+        self.state()
+            .dom
+            .mutate(|cx| cx.queue_broadcast_channel_delivery(channel_id, origin, payload))
+    }
+
+    fn abort_all_broadcast_channels(&mut self) {
+        let Some(global) = self.global.clone() else {
+            return;
+        };
+        self.state().dom.mutate(|cx| {
+            let context = cx.worker_global_context(global.get(cx.gc));
+            cx.abort_context_broadcast_channels(context);
+        });
+    }
+
     fn run_dom_task(&mut self, number: u64) -> bool {
         let Some(global) = self.global.clone() else {
             return false;

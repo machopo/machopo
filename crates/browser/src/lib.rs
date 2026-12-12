@@ -33,6 +33,7 @@
 )]
 
 mod bad_message;
+mod broadcast_channel;
 mod content_settings;
 mod cross_origin_opener_policy;
 mod debug_urls;

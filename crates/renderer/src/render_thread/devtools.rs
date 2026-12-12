@@ -659,6 +659,21 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
         .set_event_source_submitter(crate::eventsource::EventSourceManager::submitter(
             &thread.event_sources,
         ));
+    engine
+        .dom_mut()
+        .set_broadcast_channel_id_counter(thread.blob_transport.broadcast_channel_ids());
+    engine
+        .dom_mut()
+        .set_broadcast_channel_submitter(crate::broadcast_channel::submitter(
+            thread.process_to_browser.clone(),
+            Arc::clone(&thread.blob_transport),
+            None,
+        ));
+    engine
+        .dom_mut()
+        .set_broadcast_channel_close_hook(crate::broadcast_channel::close_hook(
+            thread.process_to_browser.clone(),
+        ));
     engine.set_cookie_host(Box::new(super::documents::RendererCookieHost {
         to_browser: thread.process_to_browser.clone(),
         scheduler: thread.scheduler.clone(),

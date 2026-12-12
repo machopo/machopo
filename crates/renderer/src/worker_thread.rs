@@ -273,6 +273,8 @@ pub(crate) enum WorkerTask {
     EventSourceReadable { connection_id: u64 },
     /// Synthetic local `EventSource` completion events buffered during a DOM call.
     EventSourceLocalEvents,
+    /// Decoded `BroadcastChannel` message targeting a channel in this worker.
+    BroadcastChannel(crate::broadcast_channel::DeliveredBroadcast),
 }
 
 impl WorkerTask {
@@ -287,7 +289,8 @@ impl WorkerTask {
             | Self::FetchStreamReadable { .. }
             | Self::WebSocketLocalEvents
             | Self::EventSourceReadable { .. }
-            | Self::EventSourceLocalEvents => WorkerQueue::Browser,
+            | Self::EventSourceLocalEvents
+            | Self::BroadcastChannel(_) => WorkerQueue::Browser,
             Self::DomTask { .. } => WorkerQueue::Dom,
             Self::PortMessages
             | Self::CanvasEncoded { .. }
@@ -1532,6 +1535,14 @@ fn run(thread: WorkerThread) {
     engine.set_event_source_submitter(crate::eventsource::EventSourceManager::submitter(
         &event_sources,
     ));
+    engine.set_broadcast_channel_id_counter(blob_transport.broadcast_channel_ids());
+    engine.set_broadcast_channel_submitter(crate::broadcast_channel::submitter(
+        to_browser.clone(),
+        Arc::clone(&blob_transport),
+        Some((WorkerToken::Dedicated(token), loader)),
+    ));
+    engine
+        .set_broadcast_channel_close_hook(crate::broadcast_channel::close_hook(to_browser.clone()));
     let fetch_streams =
         new_worker_fetch_streams(&tasks, to_browser.clone(), WorkerToken::Dedicated(token));
     engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
@@ -1634,6 +1645,7 @@ fn run(thread: WorkerThread) {
     websockets.borrow_mut().abort_all();
     engine.abort_all_event_sources();
     event_sources.borrow_mut().abort_all();
+    engine.abort_all_broadcast_channels();
     // Drop the `BeginFrame` subscription immediately so the compositor stops
     // asking Viz for frames without waiting for child worker joins.
     drop(begin_frame_sub);
@@ -1785,6 +1797,14 @@ fn run_shared(thread: SharedWorkerThread) {
     engine.set_event_source_submitter(crate::eventsource::EventSourceManager::submitter(
         &event_sources,
     ));
+    engine.set_broadcast_channel_id_counter(blob_transport.broadcast_channel_ids());
+    engine.set_broadcast_channel_submitter(crate::broadcast_channel::submitter(
+        to_browser.clone(),
+        Arc::clone(&blob_transport),
+        Some((WorkerToken::Shared(token), 0)),
+    ));
+    engine
+        .set_broadcast_channel_close_hook(crate::broadcast_channel::close_hook(to_browser.clone()));
     let fetch_streams =
         new_worker_fetch_streams(&tasks, to_browser.clone(), WorkerToken::Shared(token));
     engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
@@ -1892,6 +1912,7 @@ fn run_shared(thread: SharedWorkerThread) {
     websockets.borrow_mut().abort_all();
     engine.abort_all_event_sources();
     event_sources.borrow_mut().abort_all();
+    engine.abort_all_broadcast_channels();
     workers.terminate_all();
     if failed && !shared.stopping() {
         scheduler.remove_worker_route(worker_token);
@@ -2246,6 +2267,13 @@ fn run_worker_loop(
                 for (connection_id, status) in completions {
                     engine.event_source_complete(connection_id, status.error);
                 }
+            }
+            WorkerTask::BroadcastChannel(delivered) => {
+                let _ = engine.queue_broadcast_channel_delivery(
+                    delivered.target_channel_id,
+                    delivered.origin,
+                    delivered.payload,
+                );
             }
             WorkerTask::FetchStreamReadable { stream_id } => {
                 if let Some(event) =
@@ -2626,6 +2654,27 @@ mod tests {
         fn event_source_complete(&mut self, _: u64, _: Option<protocol::network::NetError>) {}
 
         fn abort_all_event_sources(&mut self) {}
+
+        fn set_broadcast_channel_id_counter(
+            &mut self,
+            _: std::sync::Arc<base::AtomicSequenceNumber<u64>>,
+        ) {
+        }
+
+        fn set_broadcast_channel_submitter(&mut self, _: dom::BroadcastChannelSubmitter) {}
+
+        fn set_broadcast_channel_close_hook(&mut self, _: dom::BroadcastChannelCloseHook) {}
+
+        fn queue_broadcast_channel_delivery(
+            &mut self,
+            _: u64,
+            _: String,
+            _: std::sync::Arc<dom::BroadcastMessageData>,
+        ) -> bool {
+            false
+        }
+
+        fn abort_all_broadcast_channels(&mut self) {}
 
         fn run_dom_task(&mut self, _: u64) -> bool {
             false

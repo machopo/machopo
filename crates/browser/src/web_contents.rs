@@ -8576,6 +8576,7 @@ impl WebContents {
             | RendererHostMsg::IndexedDb(_)
             | RendererHostMsg::Blob(_)
             | RendererHostMsg::WebSocket(_)
+            | RendererHostMsg::BroadcastChannel(_)
             | RendererHostMsg::GetCookies { .. }
             | RendererHostMsg::SetCookie { .. }
             | RendererHostMsg::CookiesEnabled { .. }

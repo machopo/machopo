@@ -379,6 +379,13 @@ pub(crate) struct RendererBlobTransport {
     /// Shared across the main thread and every worker thread in one renderer
     /// so `WebSocket` ids never collide on the single browser control channel.
     next_websocket_id: Arc<AtomicSequenceNumber<u64>>,
+    /// Shared across the main thread and every worker thread in one renderer
+    /// so `BroadcastChannel` ids never collide on the single browser control
+    /// channel.
+    next_broadcast_channel_id: Arc<AtomicSequenceNumber<u64>>,
+    /// Shared process-local attachment table keeping in-flight same-renderer
+    /// `BroadcastChannel` payloads alive until `ReleaseLocalAttachment`.
+    broadcast_attachments: Arc<crate::broadcast_channel::LocalBroadcastAttachments>,
 }
 
 impl RendererBlobTransport {
@@ -390,12 +397,28 @@ impl RendererBlobTransport {
             next_client_id: AtomicSequenceNumber::<u64>::starting_at(1),
             next_read_id: AtomicSequenceNumber::<u64>::starting_at(1),
             next_websocket_id: Arc::new(AtomicSequenceNumber::<u64>::starting_at(1)),
+            next_broadcast_channel_id: Arc::new(AtomicSequenceNumber::<u64>::starting_at(1)),
+            broadcast_attachments: Arc::new(
+                crate::broadcast_channel::LocalBroadcastAttachments::default(),
+            ),
         }
     }
 
     /// Returns this renderer's shared `WebSocket` socket identifier allocator.
     pub(crate) fn websocket_ids(&self) -> Arc<AtomicSequenceNumber<u64>> {
         Arc::clone(&self.next_websocket_id)
+    }
+
+    /// Returns this renderer's shared `BroadcastChannel` identifier allocator.
+    pub(crate) fn broadcast_channel_ids(&self) -> Arc<AtomicSequenceNumber<u64>> {
+        Arc::clone(&self.next_broadcast_channel_id)
+    }
+
+    /// Returns this renderer's shared local `BroadcastChannel` attachment table.
+    pub(crate) fn broadcast_attachments(
+        &self,
+    ) -> &Arc<crate::broadcast_channel::LocalBroadcastAttachments> {
+        &self.broadcast_attachments
     }
 
     /// Adopts one browser-exported capability grant into a [`BlobData`].

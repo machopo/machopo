@@ -1,0 +1,116 @@
+# Stage 1 mutation test specification for RFC 0202 (BroadcastChannel).
+# Run with: python3 scripts/test.py mutate rfcs/0202-broadcast-channel/mutants-1.toml
+
+timeout = 600
+
+[[mutant]]
+name = "protocol_channel_name_limit"
+file = "crates/protocol/src/broadcast_channel.rs"
+from = "&& name.len() <= MAX_CHANNEL_NAME_BYTES"
+to = "&& true"
+test = ["cargo", "test", "-p", "protocol", "--lib", "broadcast_channel::"]
+
+[[mutant]]
+name = "protocol_message_byte_limit"
+file = "crates/protocol/src/broadcast_channel.rs"
+from = "if self.data.len() > MAX_BROADCAST_MESSAGE_BYTES {"
+to = "if false {"
+test = ["cargo", "test", "-p", "protocol", "--lib", "broadcast_channel::"]
+
+[[mutant]]
+name = "protocol_locked_attachments_must_be_empty"
+file = "crates/protocol/src/broadcast_channel.rs"
+from = "if self.locked_to_agent_cluster\n            && (!self.data.is_empty() || !self.blobs.is_empty() || !self.image_bitmaps.is_empty())"
+to = "if false\n            && (!self.data.is_empty() || !self.blobs.is_empty() || !self.image_bitmaps.is_empty())"
+test = ["cargo", "test", "-p", "protocol", "--lib", "broadcast_channel::"]
+
+[[mutant]]
+name = "protocol_bitmap_total_cap"
+file = "crates/protocol/src/broadcast_channel.rs"
+from = "if sum > MAX_TRANSFERRED_IMAGE_BITMAP_BYTES {"
+to = "if false {"
+test = ["cargo", "test", "-p", "protocol", "--lib", "broadcast_channel::"]
+
+[[mutant]]
+name = "browser_self_exclusion"
+file = "crates/browser/src/broadcast_channel.rs"
+from = "if subscriber.renderer_id == sender_renderer_id\n                    && subscriber.channel_id == channel_id\n                {\n                    continue;\n                }"
+to = "if false\n                    && subscriber.channel_id == channel_id\n                {\n                    continue;\n                }"
+test = ["cargo", "test", "-p", "browser", "--lib", "broadcast_channel::"]
+
+[[mutant]]
+name = "browser_creation_order_delivery"
+file = "crates/browser/src/broadcast_channel.rs"
+from = "for &subscriber in subscribers {"
+to = "for &subscriber in subscribers.iter().rev() {"
+test = ["cargo", "test", "-p", "browser", "--lib", "broadcast_channel::"]
+
+[[mutant]]
+name = "browser_opaque_scope_mints_unique_key"
+file = "crates/browser/src/broadcast_channel.rs"
+from = "let minted = StorageKey::first_party(&url::Origin::new_opaque());"
+to = "let minted = storage_key.clone();"
+test = ["cargo", "test", "-p", "browser", "--lib", "broadcast_channel::"]
+
+[[mutant]]
+name = "browser_release_local_attachment_on_unregistered"
+file = "crates/browser/src/broadcast_channel.rs"
+from = "            if let Some(local_token) = local_token {\n                sender_sink.send(\n                    None,\n                    BroadcastChannelEvent::ReleaseLocalAttachment { local_token },\n                );\n            }\n            return Ok(());"
+to = "            let _ = local_token;\n            return Ok(());"
+test = ["cargo", "test", "-p", "browser", "--lib", "broadcast_channel::"]
+
+[[mutant]]
+name = "browser_opaque_blob_worker_inherits_origin"
+file = "crates/browser/src/render_process_host.rs"
+from = "let params = if opaque && (fresh_opaque || owner.origin.is_tuple()) {"
+to = "let params = if opaque {"
+test = ["cargo", "test", "-p", "browser", "--lib", "broadcast_channel_host_authorizes"]
+
+[[mutant]]
+name = "dom_gc_drop_invokes_close_hook"
+file = "crates/dom/src/broadcast_channel.rs"
+from = "            if let Some(hook) = self.close_hook.as_ref() {\n                hook(self.channel_id);\n            }"
+to = "            let _ = &self.close_hook;"
+test = ["cargo", "test", "-p", "dom", "--lib", "broadcast_channel::"]
+
+[[mutant]]
+name = "dom_conditional_rooting_keeps_listeners_alive"
+file = "crates/dom/src/broadcast_channel.rs"
+from = "ty == names::event::MESSAGE || ty == names::event::MESSAGEERROR"
+to = "false"
+test = ["cargo", "test", "-p", "dom", "--lib", "broadcast_channel::"]
+
+[[mutant]]
+name = "dom_conditional_rooting_collects_listenerless"
+file = "crates/dom/src/broadcast_channel.rs"
+from = "let keep = self.broadcast_channel_must_be_kept(bc);"
+to = "let keep = { let _ = self.broadcast_channel_must_be_kept(bc); true };"
+test = ["cargo", "test", "-p", "dom", "--lib", "broadcast_channel::"]
+
+[[mutant]]
+name = "dom_js_eligibility_before_closed"
+file = "crates/dom_js/src/front.rs"
+from = "                if !active {\n                    return PreCheck::Inactive;\n                }"
+to = "                if false && !active {\n                    return PreCheck::Inactive;\n                }"
+test = ["cargo", "test", "-p", "dom_js", "--test", "it", "broadcast_channel::detached_iframe_and_closing_worker_eligibility"]
+
+[[mutant]]
+name = "dom_js_closed_before_serialize"
+file = "crates/dom_js/src/front.rs"
+from = "                if cx.broadcast_channel_closed(bc) {\n                    PreCheck::Closed"
+to = "                if false && cx.broadcast_channel_closed(bc) {\n                    PreCheck::Closed"
+test = ["cargo", "test", "-p", "dom_js", "--test", "it", "broadcast_channel::interface_surface_coercion_arity_error_precedence_and_oversized_name"]
+
+[[mutant]]
+name = "dom_js_cross_agent_cluster_sab_fails"
+file = "crates/dom_js/src/serialize.rs"
+from = "    if let Some(cluster) = &payload.agent_cluster\n        && agent_cluster_of(scope, context) != **cluster"
+to = "    if let Some(cluster) = &payload.agent_cluster\n        && false && agent_cluster_of(scope, context) != **cluster"
+test = ["cargo", "test", "-p", "dom_js", "--test", "it", "broadcast_channel::structured_clone_blobs_sab_wasm_and_cross_agent_cluster_messageerror"]
+
+[[mutant]]
+name = "renderer_locked_payload_downgrades_on_wire"
+file = "crates/renderer/src/broadcast_channel.rs"
+from = "if payload.is_locked_to_agent_cluster() || payload.bytes.len() > MAX_BROADCAST_MESSAGE_BYTES {"
+to = "if payload.bytes.len() > MAX_BROADCAST_MESSAGE_BYTES {"
+test = ["cargo", "test", "-p", "renderer", "--lib", "broadcast_channel::"]

@@ -61,6 +61,8 @@ pub(crate) enum MainThreadTask {
     EventSourceReadable { connection_id: u64 },
     /// Synthetic local `EventSource` completion events buffered during a DOM call.
     EventSourceLocalEvents,
+    /// Decoded `BroadcastChannel` delivery ready to queue on its DOM target.
+    BroadcastChannel(crate::broadcast_channel::DeliveredBroadcast),
     /// From the lazy web font decoder thread: decoded SFNT/TTC bytes for job
     /// `id` (`None` when decoding or validation rejected the payload).
     FontDecoded { id: u64, bytes: Option<Vec<u8>> },
@@ -1131,6 +1133,57 @@ impl RendererSender {
                 }
                 return Ok(());
             }
+            (RendererMsg::BroadcastChannel { worker, event }, bridge_opt) => {
+                let transport = bridge_opt.and_then(|b| b.blob_transport());
+                match event {
+                    protocol::broadcast_channel::BroadcastChannelEvent::ReleaseLocalAttachment {
+                        local_token,
+                    } => {
+                        if let Some(transport) = transport {
+                            transport.broadcast_attachments().release(local_token);
+                        }
+                    }
+                    protocol::broadcast_channel::BroadcastChannelEvent::Deliver {
+                        target_channel_id,
+                        origin,
+                        local_token,
+                        message,
+                    } => {
+                        let payload = if let Some(token) = local_token {
+                            transport
+                                .as_ref()
+                                .and_then(|t| t.broadcast_attachments().get(token))
+                        } else {
+                            message.map(|wire| {
+                                Arc::new(crate::broadcast_channel::from_wire_message(
+                                    transport.as_ref(),
+                                    wire,
+                                ))
+                            })
+                        };
+                        if let Some(payload) = payload {
+                            let delivered = crate::broadcast_channel::DeliveredBroadcast {
+                                target_channel_id,
+                                origin,
+                                payload,
+                            };
+                            if let Some(worker) = worker {
+                                scheduler.send_worker_task(
+                                    worker,
+                                    crate::worker_thread::WorkerTask::BroadcastChannel(delivered),
+                                );
+                            } else {
+                                let _ = scheduler.post(
+                                    TaskQueue::Browser,
+                                    MainThreadTask::BroadcastChannel(delivered),
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
             (msg, _) => msg,
         };
         if let Some(bridge) = bridge {
@@ -1372,6 +1425,9 @@ mod tests {
                 format!("event source {connection_id}")
             }
             MainThreadTask::EventSourceLocalEvents => "event source local events".to_owned(),
+            MainThreadTask::BroadcastChannel(delivered) => {
+                format!("broadcast channel {}", delivered.target_channel_id)
+            }
             MainThreadTask::FontDecoded { id, .. } => format!("font decoded {id}"),
             MainThreadTask::FontDisplayTimeout { face_id, .. } => {
                 format!("font display timeout {face_id}")

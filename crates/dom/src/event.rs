@@ -163,6 +163,8 @@ pub struct EventTargetImpl {
     pub(crate) websocket: Member<crate::WebSocketData>,
     /// An `EventSource`'s payload (`eventsource`).
     pub(crate) event_source: Member<crate::EventSourceData>,
+    /// A `BroadcastChannel`'s payload (`broadcast_channel`).
+    pub(crate) broadcast_channel: Member<crate::BroadcastChannelData>,
     /// `new EventTarget()`'s: the execution context of the realm whose
     /// script made it, its relevant global's.
     context: Member<crate::ExecutionContext>,
@@ -1758,6 +1760,7 @@ impl<'gc> Cx<'_, 'gc> {
                 font_face_set: None,
                 websocket: None,
                 event_source: None,
+                broadcast_channel: None,
                 context: None,
                 wrapper: (),
             },
@@ -1943,6 +1946,7 @@ impl<'gc> Cx<'_, 'gc> {
         );
         self.ensure_listeners(target).push(self.gc, listener);
         self.abort_listeners_changed(target, event_type);
+        self.broadcast_channel_listeners_changed(target, event_type);
         if event_type == crate::names::event::STORAGE
             && let TargetRef::Window(window) = target
         {
@@ -2154,6 +2158,7 @@ impl<'gc> Cx<'_, 'gc> {
                 self.wheel_listeners_changed(target, -1);
             }
             self.abort_listeners_changed(target, bits & LISTENER_TYPE);
+            self.broadcast_channel_listeners_changed(target, bits & LISTENER_TYPE);
         }
     }
 
@@ -2804,6 +2809,7 @@ impl<'gc> Cx<'_, 'gc> {
                 .or_else(|| self.xhr_context(target))
                 .or_else(|| self.websocket_context(target))
                 .or_else(|| self.event_source_context(target))
+                .or_else(|| self.broadcast_channel_context(target))
                 .or_else(|| self.idb_target_context(target))
                 .or_else(|| {
                     self.wake_lock_sentinel_window(target)

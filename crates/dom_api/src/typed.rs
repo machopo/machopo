@@ -1105,6 +1105,20 @@ pub trait Front: DictFront {
         unreachable!("a front end binding `postMessage` serializes its message")
     }
 
+    /// Argument `index` serialized for `BroadcastChannel.prototype.postMessage`
+    /// (HTML §9.5 `StructuredSerialize`, no transfer list). The front end
+    /// checks `this`'s closed flag and throws `InvalidStateError` *before*
+    /// running `StructuredSerialize` so closed channels reject uncloneable
+    /// arguments with `InvalidStateError` rather than `DataCloneError`.
+    fn broadcast_message_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<std::sync::Arc<dom::BroadcastMessageData>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `BroadcastChannel.postMessage` serializes its message")
+    }
+
     /// Argument `index` as `roundRect`'s optional `radii` (WebIDL's
     /// `(unrestricted double or DOMPointInit or sequence<(unrestricted
     /// double or DOMPointInit)>)`, default 0): undefined one radius of 0;
@@ -3041,6 +3055,18 @@ pub trait ScriptHost {
         ports: &[Persistent<dom::EventTargetImpl>],
     ) -> Option<Self::Value> {
         let _ = (global, payload, ports);
+        None
+    }
+
+    /// Deserializes a `BroadcastChannel` message (`StructuredDeserialize`,
+    /// HTML §9.5) in `global`'s realm, returning `None` when deserialization
+    /// fails or `payload` is locked to another agent cluster (`messageerror`).
+    fn deserialize_broadcast_message(
+        &mut self,
+        global: &dom::GlobalRoot,
+        payload: &dom::BroadcastMessageData,
+    ) -> Option<Self::Value> {
+        let _ = (global, payload);
         None
     }
 
@@ -6961,6 +6987,56 @@ impl ObjectType for EventSourceObject {
     }
 }
 
+/// `BroadcastChannel`'s objects: event targets carrying `BroadcastChannelData`.
+pub struct BroadcastChannelObject;
+
+impl ObjectType for BroadcastChannelObject {
+    type Ref<'gc> = Gc<'gc, dom::EventTargetImpl>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let bc = op
+            .this_as::<dom::EventTargetImpl>(cx)
+            .expect("the front end's checks: `this` is an event target");
+        debug_assert!(
+            cx.is_broadcast_channel(bc),
+            "the front end's checks: `this` is a BroadcastChannel"
+        );
+        bc
+    }
+
+    fn object<'gc>(bc: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::EventTarget(bc)
+    }
+}
+
+/// Required `any` serialized via HTML §9.5 `StructuredSerialize` for
+/// `BroadcastChannel.prototype.postMessage(message)`.
+pub struct BroadcastMessage;
+
+impl ArgType for BroadcastMessage {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = std::sync::Arc<dom::BroadcastMessageData>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a std::sync::Arc<dom::BroadcastMessageData>;
+
+    fn take<F: Front>(
+        front: &mut F,
+        index: usize,
+    ) -> Option<std::sync::Arc<dom::BroadcastMessageData>> {
+        front.broadcast_message_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a std::sync::Arc<dom::BroadcastMessageData>,
+        _: usize,
+    ) -> Result<&'a std::sync::Arc<dom::BroadcastMessageData>, ApiError> {
+        Ok(taken)
+    }
+}
+
 /// `WebSocket`'s objects: event targets carrying `WebSocketData`.
 pub struct WebSocketObject;
 
@@ -10070,6 +10146,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::EventTarget(target) if cx.is_event_source(target) => {
             const { crate::declare::interface_index("EventSource") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_broadcast_channel(target) => {
+            const { crate::declare::interface_index("BroadcastChannel") }
         }
         ObjectRef::EventTarget(target) if cx.is_abort_signal(target) => {
             const { crate::declare::interface_index("AbortSignal") }

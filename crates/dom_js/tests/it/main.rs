@@ -12,6 +12,7 @@ mod abort;
 mod activation;
 mod bench;
 mod blobs;
+mod broadcast_channel;
 mod buffers;
 mod canvas;
 mod collections;

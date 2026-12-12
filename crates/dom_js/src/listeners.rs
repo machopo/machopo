@@ -434,6 +434,33 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         )
     }
 
+    fn deserialize_broadcast_message(
+        &mut self,
+        global: &dom::GlobalRoot,
+        payload: &dom::BroadcastMessageData,
+    ) -> Option<Self::Value> {
+        let realm = match global {
+            dom::GlobalRoot::Window(window) => {
+                let (state, _) = self.scope.state();
+                let document = state
+                    .dom
+                    .read(|cx| cx.node_id(cx.window_document(window.get(cx.gc))));
+                state
+                    .frames
+                    .of_document(&state.dom, document)
+                    .map(|frame| frame.engine.context.clone())
+            }
+            dom::GlobalRoot::WorkerGlobal(_) => None,
+        };
+        let scope = self.scope.scope();
+        let context = match &realm {
+            Some(realm) => v8::Local::new(scope, realm),
+            None => scope.get_current_context(),
+        };
+        let scope = &mut v8::ContextScope::new(scope, context);
+        crate::serialize::deserialize_broadcast_message(scope, payload)
+    }
+
     fn deliver_stream_port_message(
         &mut self,
         _: &dom::GlobalRoot,

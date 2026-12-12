@@ -2481,6 +2481,33 @@ pub trait WorkerEngine {
     /// Marks every active `EventSource` in the worker closed and emits `Cancel`.
     fn abort_all_event_sources(&mut self);
 
+    /// Installs the per-renderer `BroadcastChannel` id allocator shared with
+    /// the main thread and sibling worker threads on the same control channel.
+    fn set_broadcast_channel_id_counter(
+        &mut self,
+        ids: std::sync::Arc<base::AtomicSequenceNumber<u64>>,
+    );
+
+    /// Installs the callback forwarding validated `BroadcastChannel` commands
+    /// immediately to the worker thread's `BroadcastChannelManager`.
+    fn set_broadcast_channel_submitter(&mut self, submitter: dom::BroadcastChannelSubmitter);
+
+    /// Installs the GC-free unregister hook for listener-less `BroadcastChannel`
+    /// instances collected in this worker.
+    fn set_broadcast_channel_close_hook(&mut self, hook: dom::BroadcastChannelCloseHook);
+
+    /// Enqueues an inbound `BroadcastChannel` delivery onto the worker's
+    /// execution context.
+    fn queue_broadcast_channel_delivery(
+        &mut self,
+        channel_id: u64,
+        origin: String,
+        payload: std::sync::Arc<dom::BroadcastMessageData>,
+    ) -> bool;
+
+    /// Unregisters and unroots every `BroadcastChannel` in the worker.
+    fn abort_all_broadcast_channels(&mut self);
+
     /// Runs the DOM task numbered `number` alone, wherever it is in its
     /// queue (a token of its thread's scheduler's), with its microtask
     /// checkpoint: whether it ran (none if it has gone: cancelled, or run).

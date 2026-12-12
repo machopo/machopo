@@ -599,6 +599,10 @@ pub struct RenderProcessHost {
     /// IndexedDB service of the `StoragePartition` that launched this host,
     /// used on the UI thread when `unregister_shared_worker` drops a worker.
     indexed_db: crate::indexed_db::IndexedDbHost,
+    /// `BroadcastChannel` broker of the `StoragePartition` that launched this
+    /// host, used on the UI thread when `unregister_shared_worker` drops a
+    /// worker.
+    broadcast_channels: crate::broadcast_channel::BroadcastChannelService,
     /// What the IO thread forwards (`Forwarding` as `u8`).
     forwarding: Arc<AtomicU8>,
     /// Handle to clear the IO thread's forward callback when this host itself
@@ -744,9 +748,15 @@ impl Worker {
         creator_loader: u64,
         owner: &LoaderParams,
         opaque: bool,
+        fresh_opaque: bool,
         blob_opaque_owner: Option<WorkerToken>,
     ) -> Self {
-        let params = if opaque {
+        // HTML's "set up a worker environment settings object": a `data:` URL
+        // worker (or an opaque worker whose creator's loader is a parent's
+        // tuple loader) gets a fresh unique opaque origin; a non-`data:`
+        // worker (e.g. `blob:`) created by an already-opaque owner inherits
+        // that exact opaque origin and `StorageKey`.
+        let params = if opaque && (fresh_opaque || owner.origin.is_tuple()) {
             let origin = url::Origin::new_opaque();
             let trusted = if owner.origin.is_tuple() {
                 opaque_context(&owner.trusted)
@@ -1391,6 +1401,8 @@ impl RenderProcessHost {
         let web_tests = flags.web_tests;
         let indexed_db = partition.indexed_db().clone();
         let host_indexed_db = indexed_db.clone();
+        let broadcast_channels = partition.broadcast_channels().clone();
+        let host_broadcast_channels = broadcast_channels.clone();
         let file_access = Arc::new(AtomicBool::new(false));
         let devtools_commanded = Arc::new(AtomicBool::new(false));
         let forwarding = Arc::new(AtomicU8::new(Forwarding::All as u8));
@@ -1418,9 +1430,11 @@ impl RenderProcessHost {
             let forwarding = forwarding.clone();
             let forward_cb = forward_cb.clone();
             ports.renderer_started(RendererId(renderer_id), to_renderer.clone());
+            broadcast_channels.renderer_started(renderer_id, to_renderer.clone());
             live_renderers.register(renderer_id);
             IoThreadHost {
                 ports: ports.clone(),
+                broadcast_channels: broadcast_channels.clone(),
                 renderer_id,
                 network,
                 blobs,
@@ -1586,6 +1600,7 @@ impl RenderProcessHost {
             renderer_id,
             network: host_network,
             indexed_db: host_indexed_db,
+            broadcast_channels: host_broadcast_channels,
             forwarding,
             clear_forward,
             loaders,
@@ -1883,6 +1898,8 @@ impl RenderProcessHost {
         }
         self.indexed_db
             .forget_shared_worker(self.renderer_id, token);
+        self.broadcast_channels
+            .forget_worker(self.renderer_id, worker_token);
         cancel_worker_loads(&self.loads, worker_token);
         self.websockets.abort_worker(worker_token);
     }
@@ -2674,6 +2691,9 @@ struct IoThreadHost {
     /// The router of the message pipes between renderers, which the
     /// renderer's port messages stop at (no hop to the UI thread).
     ports: crate::port_router::PortRouting,
+    /// The partition's `BroadcastChannel` broker, handled directly on the IO
+    /// thread without hopping through the UI thread.
+    broadcast_channels: crate::broadcast_channel::BroadcastChannelService,
     /// To the UI thread: a message, or why one was bad.
     forward: Box<dyn Fn(Result<Routed<RendererHostMsg>, BadMessageReason>) + Send>,
     /// The renderer's loads still loading.
@@ -2911,6 +2931,7 @@ impl IoThreadHost {
                             loader,
                             &created.owner_params,
                             opaque,
+                            is_data_url,
                             blob_opaque_owner,
                         );
                         let child_partition = known.blob_partition(self.renderer_id);
@@ -2971,6 +2992,8 @@ impl IoThreadHost {
                 }
                 cancel_worker_loads(&self.loads, token);
                 self.websockets.abort_worker(token);
+                self.broadcast_channels
+                    .forget_worker(self.renderer_id, token);
             }
             RendererHostMsg::SharedWorkerScriptFailed { worker }
             | RendererHostMsg::SharedWorkerGone { worker } => {
@@ -2998,6 +3021,8 @@ impl IoThreadHost {
                     .forget_shared_worker(self.renderer_id, worker);
                 cancel_worker_loads(&self.loads, token);
                 self.websockets.abort_worker(token);
+                self.broadcast_channels
+                    .forget_worker(self.renderer_id, token);
                 self.forward_on(Routed { local_root, msg });
             }
             // Here, before any load that comes after it on
@@ -3123,10 +3148,12 @@ impl IoThreadHost {
                 self.idb_scopes.clear();
                 self.indexed_db.forget_renderer(self.renderer_id);
                 self.websockets.abort_all();
+                self.broadcast_channels.forget_renderer(self.renderer_id);
             }
             RendererHostMsg::IndexedDb(request) => self.handle_indexed_db(request),
             RendererHostMsg::Blob(request) => self.handle_blob(request),
             RendererHostMsg::WebSocket(request) => self.handle_websocket(request),
+            RendererHostMsg::BroadcastChannel(request) => self.handle_broadcast_channel(request),
             // Script's cookies, to the network service at
             // once, in order (the frame's
             // `RestrictedCookieManager`); a bad one answered
@@ -3622,6 +3649,79 @@ impl IoThreadHost {
         }
     }
 
+    fn handle_broadcast_channel(
+        &self,
+        request: protocol::broadcast_channel::BroadcastChannelHostRequest,
+    ) {
+        use protocol::broadcast_channel::BroadcastChannelHostRequest;
+
+        if !request.check() {
+            (self.forward)(Err(BadMessageReason::InvalidBroadcastChannelRequest));
+            return;
+        }
+        let result = match request {
+            BroadcastChannelHostRequest::Register {
+                channel_id,
+                loader,
+                worker,
+                opaque_scope,
+                name,
+            } => {
+                let authorized = {
+                    let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(worker_token) = worker {
+                        if let Some(known) = lookup_worker(&loaders, &self.workers, worker_token) {
+                            if known.creator_loader != loader {
+                                Err(BadMessageReason::WorkerLoaderMismatch)
+                            } else {
+                                Ok(Some(known.params.storage_key.clone()))
+                            }
+                        } else if loader != 0 && !loaders.params.contains_key(&loader) {
+                            Err(BadMessageReason::UnknownLoader)
+                        } else {
+                            // Worker terminated while its Register raced over IPC.
+                            Ok(None)
+                        }
+                    } else if let Some(params) = loaders.params.get(&loader) {
+                        Ok(Some(params.storage_key.clone()))
+                    } else {
+                        Err(BadMessageReason::UnknownLoader)
+                    }
+                };
+                match authorized {
+                    Ok(None) => Ok(()),
+                    Ok(Some(storage_key)) => self.broadcast_channels.register(
+                        self.renderer_id,
+                        channel_id,
+                        worker,
+                        storage_key,
+                        opaque_scope,
+                        name,
+                    ),
+                    Err(reason) => Err(reason),
+                }
+            }
+            BroadcastChannelHostRequest::PostMessage {
+                channel_id,
+                local_token,
+                message,
+            } => self.broadcast_channels.post_message(
+                self.renderer_id,
+                channel_id,
+                local_token,
+                message,
+            ),
+            BroadcastChannelHostRequest::Unregister { channel_id } => {
+                self.broadcast_channels
+                    .unregister(self.renderer_id, channel_id);
+                Ok(())
+            }
+        };
+        if let Err(reason) = result {
+            (self.forward)(Err(reason));
+        }
+    }
+
     fn handle_blob(&self, request: protocol::blob::BlobHostRequest) {
         use ::blob_storage::{ReadError, RendererId as BlobRendererId};
         use protocol::blob::{BlobClientEvent, BlobError, BlobHostRequest};
@@ -3743,6 +3843,7 @@ impl IoThreadHost {
 
     fn on_channel_closed(self) {
         self.ports.renderer_gone(RendererId(self.renderer_id));
+        self.broadcast_channels.forget_renderer(self.renderer_id);
         for (_, load) in self.loads.lock().unwrap_or_else(|e| e.into_inner()).drain() {
             load.client_gone();
         }
@@ -4221,8 +4322,8 @@ pub(crate) mod tests {
         let w8 = worker_token(8);
         let w9 = worker_token(9);
         let workers = HashMap::from([
-            (w7, Worker::for_child(1, owner, false, None)),
-            (w9, Worker::for_child(1, owner, true, Some(w9))),
+            (w7, Worker::for_child(1, owner, false, false, None)),
+            (w9, Worker::for_child(1, owner, true, true, Some(w9))),
         ]);
         let ok = request(Some("https://a.example"));
         let embedding = |trusted: TrustedParams| TrustedParams {
@@ -4273,10 +4374,13 @@ pub(crate) mod tests {
         let w7 = worker_token(7);
         let w_data = worker_token(10);
         let workers = HashMap::from([
-            (w7, Worker::for_child(1, &loaders.params[&1], false, None)),
+            (
+                w7,
+                Worker::for_child(1, &loaders.params[&1], false, false, None),
+            ),
             (
                 w_data,
-                Worker::for_child(1, &loaders.params[&1], true, Some(w_data)),
+                Worker::for_child(1, &loaders.params[&1], true, true, Some(w_data)),
             ),
         ]);
         let url = "blob:https://a.example/0f5c";
@@ -5441,6 +5545,127 @@ pub(crate) mod tests {
         let _ = server.join();
     }
 
+    #[test]
+    fn broadcast_channel_host_authorizes_loaders_workers_and_opaque_worker_inheritance() {
+        use protocol::broadcast_channel::{BroadcastChannelHostRequest, BroadcastWireMessage};
+
+        let (mut host, forwarded, _renderer) = io_thread_host();
+        let opaque_origin = url::Origin::new_opaque();
+        let opaque_loader = LoaderParams {
+            origin: opaque_origin.clone(),
+            storage_key: site::StorageKey::first_party(&opaque_origin),
+            trusted: opaque_context(&host.loaders.lock().unwrap().params[&1].trusted),
+            policy_container: net::policy_container::PolicyContainer::default(),
+            isolation: None,
+        };
+        host.loaders
+            .lock()
+            .unwrap()
+            .params
+            .insert(50, opaque_loader.clone());
+
+        // Non-data (`blob:`) child worker created by an opaque document
+        // inherits the exact same `Origin::Opaque` and `StorageKey`.
+        let w_blob = worker_token(80);
+        let blob_worker = Worker::for_child(50, &opaque_loader, true, false, None);
+        assert_eq!(blob_worker.params.storage_key, opaque_loader.storage_key);
+        assert_eq!(blob_worker.params.origin, opaque_loader.origin);
+        assert!(blob_worker.opaque);
+
+        // A `data:` child worker gets a fresh distinct `Origin::Opaque`.
+        let w_data = worker_token(81);
+        let data_worker = Worker::for_child(50, &opaque_loader, true, true, Some(w_data));
+        assert_ne!(data_worker.params.storage_key, opaque_loader.storage_key);
+        assert_ne!(data_worker.params.origin, opaque_loader.origin);
+        assert!(data_worker.opaque);
+
+        // An opaque child worker whose owner has a tuple loader (e.g. a
+        // sandboxed initial `about:blank` borrowing its parent's tuple loader)
+        // must never inherit the tuple origin even when `fresh_opaque == false`.
+        let tuple_owner = host.loaders.lock().unwrap().params[&1].clone();
+        let sandboxed_child = Worker::for_child(1, &tuple_owner, true, false, None);
+        assert!(!sandboxed_child.params.origin.is_tuple());
+        assert_ne!(sandboxed_child.params.storage_key, tuple_owner.storage_key);
+
+        host.workers.insert(w_blob, blob_worker);
+
+        // Invalid wire check (`channel_id == 0`) reports InvalidBroadcastChannelRequest.
+        host.on_message(routed(RendererHostMsg::BroadcastChannel(
+            BroadcastChannelHostRequest::Register {
+                channel_id: 0,
+                loader: 1,
+                worker: None,
+                opaque_scope: None,
+                name: "x".to_owned(),
+            },
+        )));
+        assert_eq!(
+            forwarded.try_recv().unwrap().err(),
+            Some(BadMessageReason::InvalidBroadcastChannelRequest)
+        );
+
+        // Unknown loader reports UnknownLoader.
+        host.on_message(routed(RendererHostMsg::BroadcastChannel(
+            BroadcastChannelHostRequest::Register {
+                channel_id: 1,
+                loader: 999,
+                worker: None,
+                opaque_scope: None,
+                name: "x".to_owned(),
+            },
+        )));
+        assert_eq!(
+            forwarded.try_recv().unwrap().err(),
+            Some(BadMessageReason::UnknownLoader)
+        );
+
+        // Worker with mismatched creator_loader reports WorkerLoaderMismatch.
+        host.on_message(routed(RendererHostMsg::BroadcastChannel(
+            BroadcastChannelHostRequest::Register {
+                channel_id: 2,
+                loader: 1,
+                worker: Some(w_blob),
+                opaque_scope: None,
+                name: "x".to_owned(),
+            },
+        )));
+        assert_eq!(
+            forwarded.try_recv().unwrap().err(),
+            Some(BadMessageReason::WorkerLoaderMismatch)
+        );
+
+        // Authorized register + post + unregister succeeds cleanly with no BadMessage.
+        host.on_message(routed(RendererHostMsg::BroadcastChannel(
+            BroadcastChannelHostRequest::Register {
+                channel_id: 10,
+                loader: 50,
+                worker: None,
+                opaque_scope: None,
+                name: "opaque-room".to_owned(),
+            },
+        )));
+        host.on_message(routed(RendererHostMsg::BroadcastChannel(
+            BroadcastChannelHostRequest::Register {
+                channel_id: 11,
+                loader: 50,
+                worker: Some(w_blob),
+                opaque_scope: None,
+                name: "opaque-room".to_owned(),
+            },
+        )));
+        host.on_message(routed(RendererHostMsg::BroadcastChannel(
+            BroadcastChannelHostRequest::PostMessage {
+                channel_id: 10,
+                local_token: Some(1),
+                message: BroadcastWireMessage::default(),
+            },
+        )));
+        host.on_message(routed(RendererHostMsg::BroadcastChannel(
+            BroadcastChannelHostRequest::Unregister { channel_id: 10 },
+        )));
+        assert!(forwarded.try_recv().is_err());
+    }
+
     fn tungstenite_accept_for_test(key: &str) -> String {
         // RFC 6455 §4.2.2 test-only SHA-1 + base64 computation without pulling extra crates.
         let mut msg = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").into_bytes();
@@ -5545,6 +5770,11 @@ pub(crate) mod tests {
         let blobs = ::blob_storage::BlobStorageContext::new(network.runtime_handle());
         let live_renderers = crate::storage_partition::LiveRendererGate::default();
         live_renderers.register(renderer_id);
+        let broadcast_channels = crate::broadcast_channel::BroadcastChannelService::new(
+            blobs.clone(),
+            live_renderers.clone(),
+        );
+        broadcast_channels.renderer_started(renderer_id, to_renderer.clone());
         let indexed_db = crate::indexed_db::IndexedDbHost::new(
             &crate::Profile::in_memory(),
             blobs.clone(),
@@ -5552,6 +5782,7 @@ pub(crate) mod tests {
         );
         let host = IoThreadHost {
             ports,
+            broadcast_channels,
             renderer_id,
             network,
             blobs,

@@ -77,6 +77,12 @@ pub struct ExecutionContext {
     /// Its active `EventSource`s (`eventsource`): alive until `CLOSED` or the
     /// execution context is discarded.
     pub(crate) event_sources: Member<HeapVector<crate::EventTargetImpl>>,
+    /// Weak list of open registered `BroadcastChannel`s owned by this context
+    /// (`broadcast_channel`), pruned as dead entries are encountered.
+    pub(crate) broadcast_channels: Member<HeapVector<crate::BroadcastChannelRef>>,
+    /// Strong keep-alive list of `BroadcastChannel`s owned by this context
+    /// that are open and have `message` or `messageerror` listeners (HTML §9.5).
+    pub(crate) kept_broadcast_channels: Member<HeapVector<crate::EventTargetImpl>>,
     /// Lazily allocated IndexedDB factory and GC roots (`indexed_db`).
     pub(crate) indexed_db: Member<crate::IdbContextData>,
     /// The blob reads queued (`text()`, `arrayBuffer()`, `bytes()`), by
@@ -132,6 +138,8 @@ impl<'gc> Cx<'_, 'gc> {
                 xhrs: None,
                 websockets: None,
                 event_sources: None,
+                broadcast_channels: None,
+                kept_broadcast_channels: None,
                 indexed_db: None,
                 blob_reads: LocalExternal::new(Cell::new(Vec::new())),
                 crypto: None,

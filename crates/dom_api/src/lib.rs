@@ -47,6 +47,7 @@ mod animation_frame;
 mod animations;
 mod attr;
 mod blob;
+mod broadcast_channel;
 mod canvas;
 mod character_data;
 mod child_node;

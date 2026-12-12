@@ -165,6 +165,7 @@ pub(crate) const FONT_LOADING: u8 = 22;
 pub(crate) const CRYPTO: u8 = 23;
 pub(crate) const WEBSOCKET: u8 = 24;
 pub(crate) const EVENT_SOURCE: u8 = 25;
+pub(crate) const BROADCAST_CHANNEL: u8 = 26;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +203,8 @@ pub enum ElementTaskKind {
     WebSocket,
     /// A queued `EventSource` task (`Cx::pop_event_source_task_event`) on its target.
     EventSource,
+    /// A queued `BroadcastChannel` delivery (`Cx::pop_broadcast_channel_delivery`) on its target.
+    BroadcastChannel,
     /// A step of the window's `navigator.geolocation`'s.
     Geolocation(crate::GeolocationStep),
     /// The window's `navigator.wakeLock`'s permission asked for the
@@ -943,6 +946,7 @@ impl<'gc> Cx<'_, 'gc> {
             CRYPTO => ElementTaskKind::Crypto(data),
             WEBSOCKET => ElementTaskKind::WebSocket,
             EVENT_SOURCE => ElementTaskKind::EventSource,
+            BROADCAST_CHANNEL => ElementTaskKind::BroadcastChannel,
             GEOLOCATION => ElementTaskKind::Geolocation(match data & 3 {
                 0 => {
                     crate::GeolocationStep::Timer(u32::try_from(data >> 2).expect("a request's id"))

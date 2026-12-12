@@ -31,6 +31,7 @@
 )]
 
 mod blob;
+mod broadcast_channel;
 mod canvas;
 mod canvas_encoder;
 mod canvas_raster;

@@ -17,14 +17,15 @@ use crate::typed::{
     AnimationPlaybackEventObject, Any, AnyArg, AnyOrNull, AnyOrUndefined, ArrayView,
     AttributeQualifiedName, BitmapRendererOwner, BlobCallback, BlobParts, BodyMember,
     BodyPromiseArrayBuffer, BodyPromiseBlob, BodyPromiseFormData, BodyPromiseJson,
-    BodyPromiseString, BodyPromiseUint8Array, BufferSource, ByteString, CanvasImageSource,
-    CanvasStyleValue, CloneValue, Cloned, CloseEventObject, ConfidenceObject, CryptoAlgorithmName,
-    CryptoCipherAlgorithm, CryptoDeriveAlgorithm, CryptoDerivedKeyAlgorithm,
-    CryptoGenerateAlgorithm, CryptoImportAlgorithm, CryptoKeyAlgorithm, CryptoKeyDataArg,
-    CryptoKeyUsages, CryptoKeyUsagesArg, CryptoSignAlgorithm, CryptoWrapAlgorithm,
-    CustomElementConstructor, CustomEventObject, DictOrBool, DictionaryOut, Doubles, EffectOptions,
-    ElementLocalName, EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64,
-    EntryDetail, ErrorEventObject, EventHandler, EventOrUndefined, EventSourceObject, FetchPromise,
+    BodyPromiseString, BodyPromiseUint8Array, BroadcastChannelObject, BroadcastMessage,
+    BufferSource, ByteString, CanvasImageSource, CanvasStyleValue, CloneValue, Cloned,
+    CloseEventObject, ConfidenceObject, CryptoAlgorithmName, CryptoCipherAlgorithm,
+    CryptoDeriveAlgorithm, CryptoDerivedKeyAlgorithm, CryptoGenerateAlgorithm,
+    CryptoImportAlgorithm, CryptoKeyAlgorithm, CryptoKeyDataArg, CryptoKeyUsages,
+    CryptoKeyUsagesArg, CryptoSignAlgorithm, CryptoWrapAlgorithm, CustomElementConstructor,
+    CustomEventObject, DictOrBool, DictionaryOut, Doubles, EffectOptions, ElementLocalName,
+    EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64, EntryDetail,
+    ErrorEventObject, EventHandler, EventOrUndefined, EventSourceObject, FetchPromise,
     FetchRequestInit, FetchResponseInit, FileObject, FileReaderObject, FilledView, FiniteDouble,
     FocusEventObject, FontFaceListArg, FontFaceSetLoadEventObject, FontFaceSetObject,
     FontFaceSourceArg, FormControlsCollectionObject, FormDataEntryValue, FormDataEntryValues,
@@ -67,17 +68,17 @@ use crate::typed::{
 };
 use crate::window::NavigationUrl;
 use crate::{
-    abort, activation, animation, animation_frame, animations, attr, blob, canvas, character_data,
-    child_node, collection, computed_style, cookie, crypto, css_namespace, css_style,
-    css_style_sheet, cssom, custom_elements, dataset, document, document_loader, document_type,
-    dom_implementation, effect, element, event, event_target, eventsource, fetch, file_reader,
-    focus, font_loading, form_data, forms, frame, frame_ops, geolocation, geometry, handlers,
-    headers, history, html, hyperlink, idle, image, indexed_db, intersection_observer, location,
-    markup, media_query_list, menu_list, message, mutation_observer, navigator, node, parent_node,
-    performance, query, range, reflect, request, resize_observer, response, screen, script, scroll,
-    select, selection, shadow_root, slot, storage, svg, svg_geometry, table, text_control,
-    text_encoding, timer, token_list, traversal, ui_event, url, validity, wake_lock, websocket,
-    window, window_or_worker_global_scope, worker, xhr,
+    abort, activation, animation, animation_frame, animations, attr, blob, broadcast_channel,
+    canvas, character_data, child_node, collection, computed_style, cookie, crypto, css_namespace,
+    css_style, css_style_sheet, cssom, custom_elements, dataset, document, document_loader,
+    document_type, dom_implementation, effect, element, event, event_target, eventsource, fetch,
+    file_reader, focus, font_loading, form_data, forms, frame, frame_ops, geolocation, geometry,
+    handlers, headers, history, html, hyperlink, idle, image, indexed_db, intersection_observer,
+    location, markup, media_query_list, menu_list, message, mutation_observer, navigator, node,
+    parent_node, performance, query, range, reflect, request, resize_observer, response, screen,
+    script, scroll, select, selection, shadow_root, slot, storage, svg, svg_geometry, table,
+    text_control, text_encoding, timer, token_list, traversal, ui_event, url, validity, wake_lock,
+    websocket, window, window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -6461,5 +6462,18 @@ crate::declare! {
         #[front]
         attribute onerror: EventHandler, get = handlers::port_handler::<{ event_type::ERROR }>, set = handlers::set_port_handler::<_, { event_type::ERROR }>;
         method close() = eventsource::close;
+    }
+
+    #[exposed(Window, Worker)]
+    interface BroadcastChannel : EventTarget [type = BroadcastChannelObject] {
+        #[front]
+        constructor(name: DomString) = broadcast_channel::construct;
+        attribute name: DomString, get = broadcast_channel::name;
+        method postMessage(message: BroadcastMessage) = broadcast_channel::post_message;
+        method close() = broadcast_channel::close;
+        #[front]
+        attribute onmessage: EventHandler, get = handlers::port_handler::<{ event_type::MESSAGE }>, set = handlers::set_port_handler::<_, { event_type::MESSAGE }>;
+        #[front]
+        attribute onmessageerror: EventHandler, get = handlers::port_handler::<{ event_type::MESSAGEERROR }>, set = handlers::set_port_handler::<_, { event_type::MESSAGEERROR }>;
     }
 }

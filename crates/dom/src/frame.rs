@@ -1100,6 +1100,7 @@ impl<'gc> Cx<'_, 'gc> {
         self.release_document_images(document);
         self.abort_document_websockets(document);
         self.abort_document_event_sources(document);
+        self.abort_document_broadcast_channels(document);
     }
 
     /// Whether a document was ever discarded (`is_discarded`).

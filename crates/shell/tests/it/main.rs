@@ -12,6 +12,7 @@
 
 mod automation_pipe;
 mod blob_registry;
+mod broadcast_channel;
 mod browser_view;
 mod canvas;
 mod css_animations;

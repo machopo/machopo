@@ -1119,6 +1119,65 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         crate::serialize::serialize_message(&mut self.scope, value, transfer, form, source)
     }
 
+    pub(crate) fn broadcast_message_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<std::sync::Arc<dom::BroadcastMessageData>> {
+        let this = self.args.this();
+        // HTML §9.5 `postMessage`: step 1 checks messaging eligibility before
+        // step 2 (`closed` -> `InvalidStateError`) and step 3
+        // (`StructuredSerialize`).
+        enum PreCheck {
+            ActiveOpen,
+            Inactive,
+            Closed,
+        }
+        let pre = {
+            let (state, mut no_gc) = self.scope.state();
+            state.dom.read(|cx| {
+                let Some(bc) = no_gc
+                    .unwrap::<dom::EventTargetImpl>(cx.gc, this)
+                    .filter(|&target| cx.is_broadcast_channel(target))
+                else {
+                    return PreCheck::ActiveOpen;
+                };
+                let active = cx
+                    .broadcast_channel_context(bc)
+                    .is_some_and(|context| cx.context_active_for_broadcast_channel(context));
+                if !active {
+                    return PreCheck::Inactive;
+                }
+                if cx.broadcast_channel_closed(bc) {
+                    PreCheck::Closed
+                } else {
+                    PreCheck::ActiveOpen
+                }
+            })
+        };
+        match pre {
+            PreCheck::Inactive => {
+                // Skip `StructuredSerialize` on an ineligible channel;
+                // `dom_api::broadcast_channel::post_message` drops silently
+                // after seeing the same inactive context.
+                return Some(std::sync::Arc::new(
+                    dom::BroadcastMessageData::message_error(),
+                ));
+            }
+            PreCheck::Closed => {
+                crate::exception::throw_dom_exception(
+                    &mut self.scope,
+                    "InvalidStateError",
+                    "Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed",
+                );
+                return None;
+            }
+            PreCheck::ActiveOpen => {}
+        }
+        let value = arg(self.args, index);
+        crate::serialize::serialize_broadcast_message(&mut self.scope, value)
+            .map(std::sync::Arc::new)
+    }
+
     pub(crate) fn serialized_state_arg(
         &mut self,
         index: usize,

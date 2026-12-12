@@ -1,7 +1,7 @@
 # RFC 0202：`BroadcastChannel`
 
 - 開始日期：2026-12-12
-- 狀態：👍 已接受：2026-12-12
+- 狀態：🚧 已排程：2026-12-12
 - 細節：無
 
 ## 摘要
@@ -155,6 +155,8 @@ RendererSender::send (task_queue.rs)
 - **3A（2026-12-12）**：依 HTML §9.5 與 Blink `HasPendingActivity()` 實作條件式強參考 GC 保活（`ExecutionContext` 弱參考清單＋僅在 `!closed && (has_message_listener || has_messageerror_listener)` 時加入強參考清單，被回收時透過 `LocalExternal` `Drop` 鉤子補送 `Unregister`）。不選無條件強參考（3B，會導致 fire-and-forget 單向廣播洩漏）。
 - **4A（2026-12-12）**：跨進程支援 `ClonedImageBitmap`（`BigBuffer`，沿用 `64 MiB` 上限，超限降級 `messageerror`），並於 `protocol::broadcast_channel` 訂定 Browser 防禦上限（`MAX_CHANNEL_NAME_BYTES = 64 KiB`、`MAX_BROADCAST_MESSAGE_BYTES = 64 MiB`、`MAX_CHANNELS_PER_RENDERER = 4_096`、`blobs` 沿用 `serialized_blobs_valid`，惡意違反 wire `check()` 判 `BadMessageReason::InvalidBroadcastChannelRequest`）。不選省略跨進程 `ImageBitmap`（4B）。
 - **5A（2026-12-12）**：僅對 JS 暴露於 `Window`、`DedicatedWorker`、`SharedWorker`（`dom_wasm` WIT 零擴張），拆分為第 1 段（協議＋Browser＋DOM／renderer 端到端實作、測試與 mutation test）與第 2 段（WPT 納管、19 份既有 `.ini` 收斂、`about:demo`／情境與文件收尾）。不選同步擴充 WIT 或合併單段（5B）。
+- **1-1A（2026-12-12，第 1 段）**：所有合法 `postMessage` 均將可共享本機封包（`bytes`、`blobs`、`bitmaps`、`shared`、`wasm_modules`、`agent_cluster`）放入進程共用的 `LocalBroadcastAttachments` 側表並傳 `local_token: Some(tok)`；Browser 對與發送端同 `RendererId` 的收件者僅回帶 `local_token`（省略重複 `data`／`blobs`／`image_bitmaps` 與 `export_to_renderer` 配額往返），並於該次 fan-out 結尾在同一 FIFO 通道送出 `ReleaseLocalAttachment(tok)`。不選僅對 SAB／WasmModule 使用側表（1-1B）。
+- **1-2A（2026-12-12，第 1 段）**：`BroadcastChannelState` 持有不碰 GC heap 的輕量 thread-safe 關閉鉤子（共用 `Arc`），於無 listener 實例遭 GC 回收執行 `LocalExternal` `Drop` 時，若 `registered && !unregistered` 直接同步送出 `Unregister`（已由 `close()` 或 `abort_context` 取消者跳過）。不選 `dead` 佇列延後沖刷（1-2B）。
 
 ## 待決定
 

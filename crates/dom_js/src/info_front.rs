@@ -2401,6 +2401,13 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.websocket_send_arg(index))
     }
 
+    fn broadcast_message_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<std::sync::Arc<dom::BroadcastMessageData>> {
+        self.with_scoped(|scoped| scoped.broadcast_message_arg(index))
+    }
+
     /// Live unshared, fixed-length `Uint8ClampedArray`s are accepted with no
     /// scope (`fixed_unshared_view_byte_length` checks the backing store
     /// without allocating on V8's heap). Zero-length (possibly detached or

@@ -322,6 +322,7 @@ fn a_guest_gets_the_plain_members() {
             "CloseEvent",
             "WebSocket",
             "EventSource",
+            "BroadcastChannel",
         ]
     );
     for interface in interfaces {

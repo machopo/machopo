@@ -1488,6 +1488,18 @@ impl RenderThread {
                 }
                 true
             }
+            MainThreadTask::BroadcastChannel(delivered) => {
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.dom_mut().mutate(|cx| {
+                        cx.queue_broadcast_channel_delivery(
+                            delivered.target_channel_id,
+                            delivered.origin,
+                            delivered.payload,
+                        );
+                    });
+                }
+                true
+            }
             MainThreadTask::FetchStreamReadable { stream_id } => {
                 if let Some(event) = crate::fetch_stream::FetchStreamManager::drain(
                     &self.thread.fetch_streams,
@@ -2751,6 +2763,7 @@ impl RenderThread {
             | RendererMsg::WebSocket {
                 worker: Some(_), ..
             }
+            | RendererMsg::BroadcastChannel { .. }
             | RendererMsg::DedicatedWorkerScript { .. }
             | RendererMsg::SharedWorkerConnect { .. } => {}
             RendererMsg::IndexedDb {

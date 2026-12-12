@@ -669,9 +669,12 @@ pub(crate) fn global_post_message<'gc, O: OpFront>(
 /// (HTML's closing flag, which its host keeps).
 pub(crate) fn close<'gc, O: OpFront>(
     op: &mut O,
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, WorkerGlobalScope>,
+    cx: &ApiCx<'_, 'gc>,
+    global: Gc<'gc, WorkerGlobalScope>,
 ) -> Result<(), ApiError> {
+    cx.set_worker_global_closing(global);
+    let context = cx.worker_global_context(global);
+    cx.abort_context_broadcast_channels(context);
     if let Some(host) = op.worker_global_host() {
         host.close();
     }

@@ -86,6 +86,10 @@ pub enum BadMessageReason {
     /// An `EventSource` request violating the strict `GET` CORS stream
     /// invariants or carrying an invalid/oversized `Last-Event-ID`.
     InvalidEventSourceRequest,
+    /// A `BroadcastChannel` request carrying an invalid or duplicate channel
+    /// ID, oversized channel name/payload, invalid opaque scope or local token,
+    /// unauthorized blob handle, or invalid cloned `ImageBitmap` dimensions.
+    InvalidBroadcastChannelRequest,
     /// A dedicated worker created with a token already live in the renderer.
     WorkerTokenInUse,
     /// A request with no initiator (Chromium's `kNoInitiator`, which its

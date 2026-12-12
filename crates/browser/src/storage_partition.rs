@@ -372,7 +372,8 @@ impl ResolvedBlobStore {
 /// with `IoThreadHost::on_channel_closed` so background or UI threads can never
 /// recreate capability entries for a renderer after `forget_renderer` ran.
 ///
-/// Global lock order: `PortRouting` -> `LiveRendererGate` -> `BlobStorageContext`.
+/// Global lock order: `PortRouting` / `BroadcastChannelService` ->
+/// `LiveRendererGate` -> `BlobStorageContext`.
 #[derive(Clone, Default)]
 pub(crate) struct LiveRendererGate(Arc<RwLock<HashSet<u64>>>);
 
@@ -532,6 +533,8 @@ pub struct StoragePartition {
     indexed_db: IndexedDbHost,
     /// The router of the message pipes between its renderers.
     ports: crate::port_router::PortRouting,
+    /// The partition-scoped `BroadcastChannel` broker shared by its renderers.
+    broadcast_channels: crate::broadcast_channel::BroadcastChannelService,
     content_settings: ContentSettings,
 }
 
@@ -549,6 +552,10 @@ impl StoragePartition {
         let blobs = BlobStorageContext::new(network.runtime_handle());
         let live_renderers = LiveRendererGate::default();
         let ports = crate::port_router::PortRouting::new(blobs.clone(), live_renderers.clone());
+        let broadcast_channels = crate::broadcast_channel::BroadcastChannelService::new(
+            blobs.clone(),
+            live_renderers.clone(),
+        );
         let indexed_db = IndexedDbHost::new(profile, blobs.clone(), live_renderers.clone());
         Ok(Self {
             id: StoragePartitionId(STORAGE_PARTITION_IDS.get_next()),
@@ -561,6 +568,7 @@ impl StoragePartition {
             dom_storage: DomStorageContext::new(profile)?,
             indexed_db,
             ports,
+            broadcast_channels,
             content_settings: ContentSettings::new(profile)?,
         })
     }
@@ -660,6 +668,10 @@ impl StoragePartition {
         &self.ports
     }
 
+    pub(crate) fn broadcast_channels(&self) -> &crate::broadcast_channel::BroadcastChannelService {
+        &self.broadcast_channels
+    }
+
     pub fn content_settings(&self) -> &ContentSettings {
         &self.content_settings
     }
@@ -689,6 +701,7 @@ impl StoragePartition {
         self.resolved_post_bodies.clear();
         self.resolved_blobs.clear();
         self.ports.clear();
+        self.broadcast_channels.clear();
         self.indexed_db.clear_staging();
         self.blobs.close();
         self.content_settings.close();

@@ -313,6 +313,11 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                     crate::eventsource::run_task(host, es);
                 }
             }
+            (ElementTaskKind::BroadcastChannel, _) => {
+                if let Some(bc) = &target {
+                    crate::broadcast_channel::run_task(host, bc);
+                }
+            }
             (ElementTaskKind::FileRead(read, step), _) => {
                 if let Some(reader) = &target {
                     crate::file_reader::run_read_task(host, reader, read, step);

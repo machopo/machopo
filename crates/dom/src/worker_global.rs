@@ -41,6 +41,8 @@ pub struct WorkerGlobalScope {
     name: LocalExternal<DomString>,
     /// A module worker's (HTML's worker global scope's type `module`).
     module: Cell<bool>,
+    /// HTML's worker closing flag (`WorkerGlobalScope.close()`).
+    closing: Cell<bool>,
     /// Policy container referrer policy of this worker global scope.
     referrer_policy: LocalExternal<Cell<crate::ReferrerPolicy>>,
     /// Parsed `OffscreenCanvas` 2D `font` strings cached per worker
@@ -86,6 +88,7 @@ impl<'gc> Cx<'_, 'gc> {
                 origin: LocalExternal::new(origin),
                 name: LocalExternal::new(name),
                 module: Cell::new(false),
+                closing: Cell::new(false),
                 referrer_policy: LocalExternal::new(Cell::new(crate::ReferrerPolicy::Default)),
                 canvas_fonts: External::new(Cell::new(None)),
                 location: None,
@@ -158,6 +161,16 @@ impl<'gc> Cx<'_, 'gc> {
         policy: crate::ReferrerPolicy,
     ) {
         global.into_ref().referrer_policy.get().set(policy);
+    }
+
+    /// Whether `WorkerGlobalScope.close()` has set HTML's closing flag.
+    pub fn worker_global_closing(&self, global: Gc<'gc, WorkerGlobalScope>) -> bool {
+        global.closing.get()
+    }
+
+    /// Sets HTML's worker closing flag (`WorkerGlobalScope.close()`).
+    pub fn set_worker_global_closing(&self, global: Gc<'gc, WorkerGlobalScope>) {
+        global.closing.set(true);
     }
 
     pub(crate) fn worker_global_wrapper_edge(

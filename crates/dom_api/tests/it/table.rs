@@ -335,6 +335,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "CloseEvent",
             "WebSocket",
             "EventSource",
+            "BroadcastChannel",
         ]
     );
     for (index, desc) in INTERFACES.iter().enumerate() {
@@ -526,6 +527,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "CloseEvent"
                 | "WebSocket"
                 | "EventSource"
+                | "BroadcastChannel"
                 | "ValidityState"
         );
         assert_eq!(desc.node, node, "{}", desc.name);
@@ -552,6 +554,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "AbortController",
             "AbortSignal",
             "Blob",
+            "BroadcastChannel",
             "CanvasGradient",
             "CanvasPattern",
             "CloseEvent",

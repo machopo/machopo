@@ -48,6 +48,7 @@ mod base;
 pub use attr::{DomParser, NamedNodeMap};
 mod blob;
 mod bloom;
+mod broadcast_channel;
 mod canvas;
 mod collection;
 mod console;
@@ -144,6 +145,11 @@ pub use blob::{
     RemoteBlobPart, RemoteBlobTransport,
 };
 pub use bloom::{attribute_bloom, class_bloom};
+pub use broadcast_channel::{
+    BroadcastChannelCloseHook, BroadcastChannelCommand, BroadcastChannelData,
+    BroadcastChannelDelivery, BroadcastChannelRef, BroadcastChannelState,
+    BroadcastChannelSubmitter, BroadcastMessageData,
+};
 pub use canvas::{
     BitmapRendererCanvas, CanvasBlobCallback, CanvasContext2dRef, CanvasEncode, CanvasGradient,
     CanvasGradientData, CanvasPattern, CanvasPlaceholder, CanvasRenderingContext2d,
@@ -1282,6 +1288,15 @@ struct Changes {
         std::cell::RefCell<rustc_hash::FxHashMap<u64, Persistent<EventTargetImpl>>>,
     event_source_commands: Cell<Vec<eventsource::EventSourceCommand>>,
     event_source_submitter: Option<eventsource::EventSourceSubmitter>,
+    /// Live `BroadcastChannel` targets keyed weakly (`WeakMember`) so
+    /// listener-less instances remain GC-collectible per HTML §9.5 while still
+    /// reachable by per-renderer `channel_id`.
+    broadcast_channel_ids: broadcast_channel::BroadcastChannelIdSource,
+    broadcast_channels_live:
+        std::cell::RefCell<Option<Persistent<HeapVector<broadcast_channel::BroadcastChannelRef>>>>,
+    broadcast_channel_commands: Cell<Vec<broadcast_channel::BroadcastChannelCommand>>,
+    broadcast_channel_submitter: Option<broadcast_channel::BroadcastChannelSubmitter>,
+    broadcast_channel_close_hook: Option<broadcast_channel::BroadcastChannelCloseHook>,
     /// Placeholder-linked `OffscreenCanvas` objects modified during the current
     /// task that need to commit their latest frame to their `<canvas>`.
     dirty_placeholders: Cell<Option<Persistent<HeapVector<EventTargetImpl>>>>,
