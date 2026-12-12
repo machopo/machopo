@@ -14,6 +14,7 @@ use protocol::renderer::ScreenInfo;
 #[derive(Clone, Default)]
 struct DisplayState {
     viewport: SizeF,
+    scroll: gfx::PointF,
     window_rect: Option<RectF>,
     screen_info: Option<ScreenInfo>,
     layout_updates: u32,
@@ -39,12 +40,12 @@ impl dom_api::FrameLayout for DisplayLayout {
         Vec::new()
     }
     fn viewport(&self) -> gfx::Viewport {
-        let size = self.state.borrow().viewport;
+        let state = self.state.borrow();
         gfx::Viewport {
-            size,
+            size: state.viewport,
             device_scale_factor: 1.0,
-            scroll: gfx::PointF::new(0.0, 0.0),
-            content_size: size,
+            scroll: state.scroll,
+            content_size: state.viewport,
         }
     }
     fn window_screen_rect(&self) -> Option<RectF> {
@@ -151,6 +152,7 @@ impl ScreenPage {
 fn screen_precedence_sanitization_and_orientation_change() {
     let mut page = ScreenPage::new(DisplayState {
         viewport: SizeF::new(640.0, 480.0),
+        scroll: gfx::PointF::new(0.0, 0.0),
         window_rect: Some(RectF::new(10.0, 20.0, 500.0, 900.0)),
         screen_info: Some(ScreenInfo {
             rect: RectF::new(0.0, 0.0, 1920.0, 1080.0),
@@ -428,4 +430,213 @@ fn report_error_semantics_cross_realm_reentrancy_and_detached() {
         ),
         "false|true:true"
     );
+}
+
+#[test]
+fn visual_viewport_metrics_resize_scroll_order_and_detached() {
+    let mut page = ScreenPage::new(DisplayState {
+        viewport: SizeF::new(640.5, 480.25),
+        scroll: gfx::PointF::new(12.5, 34.75),
+        window_rect: None,
+        screen_info: None,
+        layout_updates: 0,
+    });
+    let top = page.engine.top_frame();
+    let doc_id = page
+        .engine
+        .dom_mut()
+        .read(|cx| cx.node_id(page.document.get(cx.gc)));
+
+    // Resize before `visualViewport` is materialized still fires on `window` without allocating `visualViewport`.
+    page.run(
+        "globalThis.log = []; \
+         window.onresize = (e) => { log.push('win-pre:' + e.bubbles + ':' + e.cancelable); };",
+        "https://example.test/app.js",
+    );
+    page.engine.fire_resize_event(top);
+    let materialized = page.engine.dom_mut().read(|cx| {
+        let win = cx.window_of(page.document.get(cx.gc)).expect("top window");
+        cx.existing_visual_viewport(win).is_some()
+    });
+    assert!(!materialized);
+    assert_eq!(page.eval("log.join('|')"), "win-pre:false:false");
+
+    // Materializing `visualViewport` and attaching `onresize` inside `window.onresize` delivers in the same step.
+    page.run(
+        "log = []; \
+         window.onresize = () => { \
+           log.push('win-attr'); \
+           if (!globalThis.boundVv) { \
+             globalThis.boundVv = true; \
+             visualViewport.onresize = (e) => log.push('vv-attr:' + e.bubbles + ':' + e.cancelable); \
+             visualViewport.addEventListener('resize', () => log.push('vv-listener')); \
+           } \
+         }; \
+         window.addEventListener('resize', () => log.push('win-listener'));",
+        "https://example.test/app.js",
+    );
+    page.engine.fire_resize_event(top);
+    assert_eq!(
+        page.eval("log.join(',')"),
+        "win-attr,win-listener,vv-attr:false:false,vv-listener"
+    );
+
+    // Metrics retain fractional CSS pixel coordinates and identity.
+    assert_eq!(
+        page.eval(
+            "[visualViewport === window.visualViewport, visualViewport instanceof VisualViewport, \
+              visualViewport instanceof EventTarget, visualViewport.toString(), \
+              visualViewport.offsetLeft, visualViewport.offsetTop, \
+              visualViewport.pageLeft, visualViewport.pageTop, \
+              visualViewport.width, visualViewport.height, visualViewport.scale].join(',')"
+        ),
+        "true,true,true,[object VisualViewport],0,0,12.5,34.75,640.5,480.25,1"
+    );
+
+    // Document scroll fires window (bubbled) then visualViewport (non-bubbling); element scroll skips visualViewport.
+    page.run(
+        "log = []; \
+         const root = document.createElement('html'); \
+         const body = document.createElement('body'); \
+         root.appendChild(body); \
+         document.appendChild(root); \
+         const div = document.createElement('div'); \
+         body.appendChild(div); \
+         globalThis.div = div; \
+         div.addEventListener('scroll', () => log.push('div')); \
+         window.onscroll = () => log.push('win-scroll'); \
+         visualViewport.onscroll = (e) => log.push('vv-scroll:' + e.bubbles + ':' + e.cancelable);",
+        "https://example.test/app.js",
+    );
+    let div_id = page.engine.dom_mut().read(|cx| {
+        let body = cx.body(page.document.get(cx.gc)).expect("body");
+        cx.node_id(cx.first_child(body).expect("div"))
+    });
+    page.engine.fire_scroll_event(div_id);
+    page.engine.fire_scroll_event(doc_id);
+    assert_eq!(
+        page.eval("log.join(',')"),
+        "div,win-scroll,vv-scroll:false:false"
+    );
+
+    // Detached layout zeroes all metrics including `scale`, and `window.visualViewport` is `[Replaceable]`.
+    page.attached.set(false);
+    assert_eq!(
+        page.eval(
+            "[visualViewport.offsetLeft, visualViewport.offsetTop, \
+              visualViewport.pageLeft, visualViewport.pageTop, \
+              visualViewport.width, visualViewport.height, visualViewport.scale].join(',')"
+        ),
+        "0,0,0,0,0,0,0"
+    );
+    assert_eq!(
+        page.eval("(() => { const orig = window.visualViewport; window.visualViewport = 7; return (window.visualViewport === 7) + ':' + (orig instanceof VisualViewport); })()"),
+        "true:true"
+    );
+}
+
+#[test]
+fn window_stop_scopes_to_local_subtree_and_cancels_planned_form_navigation() {
+    struct StopRecorder {
+        stopped: Rc<RefCell<Vec<dom_api::LocalFrameToken>>>,
+        next_begin: Cell<u64>,
+    }
+
+    impl dom_api::FrameClient for StopRecorder {
+        fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {}
+
+        fn child_document_created(&mut self, _: dom_api::DevToolsFrameToken, _: dom::NodeId) {}
+
+        fn frame_detached(&mut self, _: dom_api::FrameToken) {}
+
+        fn navigate(&mut self, _: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
+            let id = self.next_begin.get() + 1;
+            self.next_begin.set(id);
+            Some(id)
+        }
+
+        fn navigate_child(
+            &mut self,
+            asked: &dom_api::ChildNavigationAsked<'_>,
+            _dom: &dom::Dom,
+        ) -> Option<u64> {
+            match asked.navigation {
+                dom_api::ChildNavigation::Src(src) if src.starts_with("javascript:") => None,
+                _ => {
+                    let id = self.next_begin.get() + 1;
+                    self.next_begin.set(id);
+                    Some(id)
+                }
+            }
+        }
+
+        fn stop_loading(&mut self, frame: dom_api::LocalFrameToken) {
+            self.stopped.borrow_mut().push(frame);
+        }
+    }
+
+    let mut page = crate::history::Page::new("https://example.test/");
+    let stopped = Rc::new(RefCell::new(Vec::new()));
+    let top = page.engine.top_frame();
+    page.engine
+        .local_root(top)
+        .expect("local root")
+        .set_frame_client(Box::new(StopRecorder {
+            stopped: Rc::clone(&stopped),
+            next_begin: Cell::new(0),
+        }));
+
+    page.eval(
+        "const a = document.createElement('iframe'); \
+         const b = document.createElement('iframe'); \
+         document.body.append(a, b); \
+         const grand = a.contentDocument.createElement('iframe'); \
+         a.contentDocument.body.appendChild(grand); \
+         globalThis.a = a; globalThis.b = b; globalThis.grand = grand; \
+         a.src = 'https://example.test/slow-a'; \
+         grand.src = 'https://example.test/slow-grand'; \
+         b.src = 'https://example.test/slow-b'; \
+         const fa = a.contentDocument.createElement('form'); \
+         fa.action = 'https://example.test/form-a'; \
+         a.contentDocument.body.appendChild(fa); \
+         const fb = b.contentDocument.createElement('form'); \
+         fb.action = 'https://example.test/form-b'; \
+         b.contentDocument.body.appendChild(fb); \
+         fa.submit(); fb.submit(); 0",
+    );
+
+    let frames = page
+        .engine
+        .local_root(top)
+        .expect("local root")
+        .frames_in_tree_order();
+    assert_eq!(frames.len(), 4);
+    let (frame_a, frame_grand, frame_b) = (frames[1], frames[2], frames[3]);
+    let token_a = page.engine.frame_token(frame_a).expect("token a");
+    let token_b = page.engine.frame_token(frame_b).expect("token b");
+    assert!(page.engine.navigation(frame_a).is_some());
+    assert!(page.engine.navigation(frame_grand).is_some());
+    assert!(page.engine.navigation(frame_b).is_some());
+
+    // Stopping iframe A clears A and its grandchild and notifies browser for A only; sibling B remains pending.
+    page.eval("a.contentWindow.stop(); 0");
+    assert_eq!(*stopped.borrow(), vec![token_a]);
+    assert!(page.engine.navigation(frame_a).is_none());
+    assert!(page.engine.navigation(frame_grand).is_none());
+    assert!(page.engine.navigation(frame_b).is_some());
+
+    // Stopping iframe B via `stop_frame_loading` (ancestor in another process) clears B without echoing `stop_loading`.
+    page.engine.stop_frame_loading(token_b);
+    assert_eq!(*stopped.borrow(), vec![token_a]);
+    assert!(page.engine.navigation(frame_b).is_none());
+
+    // Re-submit form on B only (not stopped again), then drain tasks: A's queued form submission stays cancelled while B's submits.
+    page.eval("const fb2 = b.contentDocument.querySelector('form'); fb2.submit(); 0");
+    while page.engine.run_due_tasks() {}
+    assert!(page.engine.navigation(frame_a).is_none());
+    assert!(page.engine.navigation(frame_b).is_some());
+
+    // Detached iframe `stop()` is a silent no-op and never reports to the browser.
+    page.eval("const w = a.contentWindow; a.remove(); w.stop(); 0");
+    assert_eq!(*stopped.borrow(), vec![token_a]);
 }

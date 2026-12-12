@@ -1,7 +1,7 @@
 # RFC 0199：補齊高價值 Window API（`reportError`、`screen`、`visualViewport` 與 `window.stop`）
 
 - 開始日期：2026-12-11
-- 狀態：🚧 已排程：2026-12-11
+- 狀態：✅ 已完成：2026-12-11
 - 細節：無
 
 ## 摘要
@@ -75,21 +75,20 @@ iframe.contentWindow.stop();
 
 ### 1. `self.reportError(error)`
 
-- 介面位置：`Window` 與 `WorkerGlobalScope`（涵蓋 `DedicatedWorkerGlobalScope` 與 `SharedWorkerGlobalScope`）。
-- 語意：沿用 HTML Living Standard 的 *report an exception*，複用 [crates/dom_js/src/listeners.rs](../../crates/dom_js/src/listeners.rs) 的 `report_value()` 與 [crates/dom_api/src/timer.rs](../../crates/dom_api/src/timer.rs) 的 `report_exception()`。
-- 跨 realm 與邊界細節（第 1 階段實作時以 WPT 逐項核對）：
-  - 以 WebIDL receiver（`this` global）作為回報目標，而非呼叫方 realm（對應跨 realm 借用 `otherWindow.reportError.call(win, err)`）。
-  - 呼叫 `reportError()` 傳入的 `error` 值（包含 `Error` 實例、原始值、`null`、`undefined`）為腳本顯式提供；實作前須確認 `Thrown::of()` 的 cross-origin mute 條件不會誤把同源腳本透過 `reportError()` 傳入的無位置或跨 realm 物件清成 `"Script error."`。
-  - Detached window（已脫離瀏覽上下文或 realm 正在拆卸）呼叫時不得 panic，若仍在 reporting mode 中則靜默忽略。
+- 介面位置：`Window` 與 `WorkerGlobalScope`（涵蓋 `DedicatedWorkerGlobalScope` 與 `SharedWorkerGlobalScope`），由 [crates/dom_js/src/window.rs](../../crates/dom_js/src/window.rs) 的 `install_report_error()` 安裝。
+- 語意：沿用 HTML Living Standard 的 *report an exception*，於 [crates/dom_js/src/listeners.rs](../../crates/dom_js/src/listeners.rs) 新增 `report_explicit_error()` 並複用 `report()` 與 [crates/dom_api/src/timer.rs](../../crates/dom_api/src/timer.rs) 的 `report_exception()`。
+- 跨 realm 與邊界細節：
+  - 先於呼叫端 context 呼叫 `v8::Exception::create_message()` 並直接讀取 `message.get(scope)`（不呼叫傳入物件的 `name`、`message`、`fileName`、`lineNumber` 或 `toString` getter，也不對顯式傳入值套用 cross-origin mute），再進入 `global.get_creation_context(scope)` 派發 `error` 事件，使 `otherWindow.reportError.call(win, err)` 產生的 `ErrorEvent` 屬於接收者 `win` 的 realm（`report_value()` 亦同步採用相同的 `get_creation_context(scope)` 切換）。
+  - Detached window（已脫離瀏覽上下文或 realm 正在拆卸）呼叫時靜默返回、不 panic；若仍在 reporting mode 中則不重入派發。
   - Dedicated worker 上若 `error` 事件未被 `preventDefault()`，維持既有往 owner `Worker` 派送的行為；Shared worker 的錯誤維持只派發於自身 global。
 
 ### 2. `window.screen`、`ScreenOrientation` 與 `ScreenInfo` 管線
 
 - **Protocol（[crates/protocol/src/renderer.rs](../../crates/protocol/src/renderer.rs)）**：
   - 新增精簡、可序列化的 `ScreenInfo` 結構（`rect: RectF` 以 CSS px 表示、`color_depth: u8`），隨既有 `RendererMsg::UpdateScreenRects` 一併傳送，不新增額外 IPC 訊息與同步查詢。
-  - `rect` 的座標與尺寸在 browser 與 renderer 邊界皆須為有限數值且寬高非負（不合法時忽略或 clamp 至 `0.0`，零 panic）；`color_depth` 為 `0` 時回退至 `24`。
+  - `rect` 的座標與尺寸透過 `ScreenInfo::sanitized()` 驗證為有限數值且寬高非負（不合法時 clamp 至 `0.0`，零 panic）；`normalize_screen_color_depth()` 將 `0`、`32`（8-bit RGBA 顯示器常見 `winit` 回報值）及超出 `u8` 範圍的值正規化為 `24`（`DEFAULT_SCREEN_COLOR_DEPTH`）。
 - **Shell 與 Browser（[crates/shell/src/browser_view.rs](../../crates/shell/src/browser_view.rs)、[crates/shell/src/window.rs](../../crates/shell/src/window.rs)、[crates/browser/src/web_contents.rs](../../crates/browser/src/web_contents.rs)）**：
-  - 視窗建立、移動、縮放或更換螢幕時，從 `winit` 的 `window.current_monitor()` 換算邏輯 CSS px 的 `rect`（使用該 monitor 或視窗的 scale factor，並避免除以 `0` 或非有限值）；色深優先取目前 video mode 的 bit depth（若無則預設 `24`）。
+  - 視窗建立、移動、縮放或更換螢幕時，`window.rs` 的 `sync_screen_info()` 從 `winit` 的 `window.current_monitor()` 換算邏輯 CSS px 的 `rect`（以 `(MonitorHandle, scale.to_bits())` 去重，並避免除以 `0` 或非有限值）；色深優先取目前 video mode 的 bit depth 並經 `normalize_screen_color_depth()` 換算。
   - `WebContents` 快取最新 `Option<ScreenInfo>`，於視窗更新與新 renderer 掛載時隨 `UpdateScreenRects` 下發（值未變時去重不重送）。
   - Headless 或尚未回報 monitor 的環境，`Screen` getter 依序回退至 `window_screen_rect`、再回退至當前 frame 的 layout viewport size；detached window（無 frame）回傳寬高 `0` 與色深 `24`。
 - **Renderer 與 DOM（`crates/renderer`、`crates/dom`、`crates/dom_api`、`crates/dom_js`）**：
@@ -99,8 +98,8 @@ iframe.contentWindow.stop();
     - `type`：當有效螢幕尺寸滿足 `height > width` 時為 `"portrait-primary"`，否則為 `"landscape-primary"`。
     - `angle`：固定 `0`。
     - `onchange`：`EventHandler`（事件名稱 `change`）。當 `UpdateScreenRects` 使已初始化且仍活躍的文件之推導方向在 `landscape-primary` 與 `portrait-primary` 間切換時，於 `screen.orientation`（若已建立且有監聽者或物件已物化）派發不冒泡、不可取消的 `change` 事件。
-    - `lock(orientation)`：驗證 `OrientationLockType` enum 後回傳立即以 `DOMException("NotSupportedError")` reject 的 `Promise`。
-    - `unlock()`：no-op。
+    - `lock(orientation)`：驗證 `OrientationLockType` enum；若文件非 fully active（`history::is_fully_active()`）則回傳以 `DOMException("InvalidStateError")` reject 的 `Promise`，否則回傳以 `DOMException("NotSupportedError")` reject 的 `Promise`。
+    - `unlock()`：若文件非 fully active 則同步拋出 `DOMException("InvalidStateError")`，否則為 no-op。
 
 ### 3. 舊相容屬性
 
@@ -110,14 +109,14 @@ iframe.contentWindow.stop();
 
 ### 4. `window.visualViewport` 與 viewport `resize`／`scroll` 步驟
 
-- `VisualViewport`（`[Exposed=Window] interface VisualViewport : EventTarget`）：由 `Window` 惰性持有並快取（`[SameObject, Replaceable] readonly attribute VisualViewport? visualViewport;`），對具關聯文件的視窗回傳同一物件。
+- `VisualViewport`（`[Exposed=Window] interface VisualViewport : EventTarget`）：複用 `dom::EventTargetImpl`（`Window::visual_viewport` 與 `EventTargetImpl::visual_viewport`，不新增 `GcObject`），由 `Window` 惰性持有並快取（`[SameObject, Replaceable] readonly attribute VisualViewport? visualViewport;`），對具關聯文件的視窗回傳同一物件。
 - 屬性（不觸發多餘工作，捲動位移與 `scrollX`／`scrollY` 一致在讀取時依既有規則同步 layout）：
   - 若視窗對應的文件仍活躍（具 frame）：`offsetLeft = 0.0`、`offsetTop = 0.0`、`scale = 1.0`、`width`／`height` 回傳 layout viewport CSS 尺寸的 `f64` 值（保留次像素，不四捨五入為 `i32`）、`pageLeft`／`pageTop` 回傳 layout viewport 的捲動位移 `f64` 值。
   - 若已 detached（無 frame）：`offsetLeft`、`offsetTop`、`pageLeft`、`pageTop`、`width`、`height`、`scale` 皆回傳 `0.0`。
   - 事件處理器：`onresize` 與 `onscroll`。
 - **Viewport `resize` 步驟**：
-  - 在 `FrameView` 記錄上次已通知（或首次初始化）的 viewport CSS 尺寸；僅在「已有初始尺寸且新尺寸不同」時將該 frame（包含主 frame 與同 process `<iframe>`）標記為 pending resize，避免初始 commit 誤發多餘 `resize`。
-  - 於 rendering update 的 lifecycle 中執行 *run the resize steps*（先於 `run_scroll_steps()` 與 `ResizeObserver` 步驟，對齊 HTML event loop 處理模型）：對每個待派發 frame，依序在 `window` 派發不冒泡、不可取消的 `resize` 事件，再於該 `window` 的 `visualViewport`（若已存在）派發不冒泡、不可取消的 `resize` 事件，並在派發後執行 microtask checkpoint。
+  - 主 frame 於 `Frame::update_root_viewport_resize()` 忽略 `0×0`、首次非空尺寸指派與未變動尺寸；子 frame 於 `FrameView::record_child_viewport_change()` 搭配 `child_viewport_initialized` 避免可見 `<iframe>` 在首次 layout 查詢時誤發 `0×0 -> 初始尺寸` 的 `resize`，同時保留 `display: none` `<iframe>` 顯示時的 `0×0 -> 實際尺寸` 通知。
+  - 於 `BeginMainFrame` 中在 `run_scroll_steps()` 與 `ResizeObserver` 步驟之前執行 `ActiveRoot::run_resize_steps()`：對每個待派發 frame，呼叫 `ScriptEngine::fire_resize_event()` 先在 `window` 派發不冒泡、不可取消的 `resize` 事件，再重新查詢 `existing_visual_viewport()`（確保在 `window.onresize` 內首次讀取並掛上監聽者的 `visualViewport` 仍於同一步收到事件）並派發不冒泡、不可取消的 `resize` 事件，最後執行 microtask checkpoint。`set_viewport()` 與 `update_document_rendering()` 在 `has_resize_events()` 成立時排程 main frame。
 - **Viewport `scroll` 連動**：
   - 沿用既有 [crates/renderer/src/render_thread/documents.rs](../../crates/renderer/src/render_thread/documents.rs) 的 `run_scroll_steps()`；當捲動目標為 `Document`（亦即 viewport 捲動，非一般 overflow 元素）時，在派發既有冒泡的 `document` `scroll` 事件後，緊接著於該 `window` 的 `visualViewport` 派發不冒泡、不可取消的 `scroll` 事件。
 
@@ -125,14 +124,14 @@ iframe.contentWindow.stop();
 
 - **Renderer 端（[crates/dom_api/src/frame_ops.rs](../../crates/dom_api/src/frame_ops.rs)、[crates/dom_api/src/document_loader.rs](../../crates/dom_api/src/document_loader.rs)、`crates/renderer`）**：
   - `window.stop()` 若呼叫於 detached window（無對應 frame），為 no-op。
-  - 否則依樹序收集 `this` 對應的 local frame 及其所有本地子孫 frame（遞迴前快照，避免 `readystatechange` handler 動態增刪 iframe 導致借用或遍歷失序）：
-    - 清除各 frame 上尚未 commit 的 renderer 端 `Pending` 導覽狀態（含 `Pending::Sent` 與 `Pending::Here`）並重設 `frame_navigating`。
-    - 呼叫既有 [abort_for_navigation](../../crates/dom_api/src/document_loader.rs) 中止該文件的 active parser、取消待執行與 deferred script 以及排程中的 `javascript:` URL，推進 `interactive`／`complete` readiness 並標記 load ended。
-  - 透過 `FrameClient` 新增 `stop_loading(token: LocalFrameToken)`，送出 `RendererHostMsg::StopLoading { frame: LocalFrameToken }` 至 browser。
-- **Browser 端（[crates/protocol/src/renderer.rs](../../crates/protocol/src/renderer.rs)、[crates/browser/src/web_contents.rs](../../crates/browser/src/web_contents.rs)）**：
-  - 將既有 `WebContents::stop_loading()` 抽為 `stop_loading_subtree(&mut self, root: FrameNodeId)`；原有的整頁停止改傳 `self.frame_tree.root()`。
-  - 收到 `RendererHostMsg::StopLoading { frame }` 時，驗證 `frame` 屬於發送訊息的 renderer process（找不到或已因競態移除時靜默忽略，零 panic；跨 process 偽造依既有 frame lookup 規則處理），僅對 `frame` 及其所有子孫 `FrameNodeId` 取消待決 `NavigationRequest`（同步呼叫 `controller.did_stop()` 與 `replaced()`）並丟棄進行中的 document body load。
-  - 若子樹中存在位於其他 renderer process 的 remote 子孫 frame，新增 `RendererMsg::StopFrameLoading { frame: LocalFrameToken }` 下發給該子孫 local root／frame，讓 OOP `<iframe>` 同樣執行本地子樹的 `Pending` 清理與 `abort_for_navigation()`（不回傳第二次 `RendererHostMsg::StopLoading` 以免形成訊息迴圈）。
+  - 否則由 `dom_api::frame_ops::stop_local_subtree()` 依樹序快照 `this` 對應的 local frame 及其所有本地子孫 frame（避免 `readystatechange` handler 動態增刪 iframe 導致借用或遍歷失序）：
+    - 清除各 frame 上尚未 commit 的 renderer 端 `Pending` 導覽狀態並重設 `frame_navigating`。
+    - 遞增各文件之 `DocumentData::stop_generation`（`wrapping_add(1)`），於 `FormAssociation::take_form_planned_navigation()` 比對 `planned_target_stop_generation`，取消已排入佇列但尚未執行之 `<form>` planned navigation。
+    - 當呼叫源自腳本（`notify_browser = true`）時，**先**透過 `FrameClient::stop_loading(token)` 送出 `RendererHostMsg::StopLoading { frame: LocalFrameToken }` 至 browser，**再**對快照中的各文件同步呼叫既有 [abort_for_navigation](../../crates/dom_api/src/document_loader.rs)，確保 `readystatechange` handler 內新發起的導覽在 FIFO 通道上嚴格排在 `StopLoading` 之後。
+- **Browser 端（[crates/protocol/src/renderer.rs](../../crates/protocol/src/renderer.rs)、[crates/browser/src/frame_tree.rs](../../crates/browser/src/frame_tree.rs)、[crates/browser/src/web_contents.rs](../../crates/browser/src/web_contents.rs)）**：
+  - 於 `FrameTree` 新增 `subtree(root)`（BFS 前序遍歷，不存在時回傳空 `Vec`）與 `take_non_traversal_navigation(frame)`（保留 `FrameLoadType::BackForward` 歷史遍歷）。
+  - 將既有 `WebContents::stop_loading()` 抽為 `stop_loading_subtree(&mut self, root, stop_traversals, notify_remote_descendants)`；原有的整頁停止傳入 `(self.frame_tree.root(), true, false)`。
+  - 收到 `RendererHostMsg::StopLoading { frame }` 時，經 `lookup_local(renderer, *frame)` 驗證歸屬（找不到或已因競態移除時靜默忽略，零 panic），呼叫 `stop_loading_subtree(node, false, true)`：依 HTML 規範保留 `FrameLoadType::BackForward` 歷史遍歷，取消子樹內其餘待決 `NavigationRequest` 並丟棄進行中的 document body load，再向子樹內每個未當機且 `frame != root && host.is_local_root()` 的跨行程子孫 frame 下發 `RendererMsg::StopFrameLoading { frame: host.local_token }`（涵蓋 `A -> B -> C` 跨行程巢狀），接收端以 `notify_browser = false` 呼叫 `stop_local_subtree()` 以避免訊息迴圈。
 
 ### 6. `dom_wasm` 邊界與安全性
 
@@ -140,17 +139,18 @@ iframe.contentWindow.stop();
 - 零新增 `unsafe`；若新增 `elise` `GcObject` 或 `Window` GC 邊，遵循既有的 `Trace` 欄位註冊規則並在整份 RFC merge 後於 CI 手動觸發 GC 檢查。
 - Browser 與 protocol 端所有 `ScreenInfo` 數值檢查與 frame 查找嚴格遵守不 panic 與安全整數轉型規則（`saturated_cast` / `try_from` / `checked_*`）。
 
-### 7. 預計觸及檔案
+### 7. 觸及檔案
 
 - `crates/protocol/src/renderer.rs`
-- `crates/shell/src/window.rs`、`crates/shell/src/browser_view.rs`
-- `crates/browser/src/web_contents.rs`、`crates/browser/src/render_process_host.rs`
-- `crates/dom/src/window.rs`、`crates/dom/src/lib.rs`（及新物件模組）
-- `crates/dom_api/src/interfaces.rs`、`crates/dom_api/src/geometry.rs`、`crates/dom_api/src/frame_ops.rs`、`crates/dom_api/src/document_loader.rs`、`crates/dom_api/src/layout.rs`、`crates/dom_api/src/engine.rs`
-- `crates/dom_js/src/listeners.rs`、`crates/dom_js/src/window.rs`、`crates/dom_js/src/worker.rs`、`crates/dom_js/src/engine.rs`
-- `crates/renderer/src/frame_view.rs`、`crates/renderer/src/render_thread.rs`、`crates/renderer/src/render_thread/documents.rs`
-- `tests/wpt/include.txt`（及視實測結果新增／移除的 `tests/wpt/metadata/`）
-- `docs/limitations.md`、`crates/dom/README.md`、`crates/dom_api/README.md`、`crates/dom_js/README.md`
+- `crates/shell/src/window.rs`、`crates/shell/src/browser_view.rs`、`crates/shell/tests/it/main.rs`、`crates/shell/tests/it/window_apis.rs`
+- `crates/browser/src/frame_tree.rs`、`crates/browser/src/web_contents.rs`
+- `crates/dom/src/screen.rs`、`crates/dom/src/window.rs`、`crates/dom/src/event.rs`、`crates/dom/src/form.rs`、`crates/dom/src/lib.rs`
+- `crates/dom_api/src/screen.rs`、`crates/dom_api/src/interfaces.rs`、`crates/dom_api/src/frame_ops.rs`、`crates/dom_api/src/layout.rs`、`crates/dom_api/src/engine.rs`、`crates/dom_api/src/typed.rs`、`crates/dom_api/src/lib.rs`、`crates/dom_api/tests/it/main.rs`、`crates/dom_api/tests/it/table.rs`
+- `crates/dom_js/src/listeners.rs`、`crates/dom_js/src/window.rs`、`crates/dom_js/src/worker.rs`、`crates/dom_js/src/engine.rs`、`crates/dom_js/tests/it/screen.rs`
+- `crates/dom_wasm/src/engine.rs`、`crates/dom_wasm/tests/it/wit.rs`
+- `crates/renderer/src/frame_view.rs`、`crates/renderer/src/render_thread.rs`、`crates/renderer/src/render_thread/documents.rs`、`crates/renderer/src/worker_thread.rs`
+- `tests/wpt/include.txt` 及對應之 `tests/wpt/metadata/`
+- `docs/limitations.md`、`docs/test-gaps.md`、`crates/dom/README.md`、`crates/dom_api/README.md`、`crates/dom_js/README.md`
 
 ### 測試
 
@@ -219,8 +219,7 @@ iframe.contentWindow.stop();
 
 ## 待決定
 
-- 第 1 階段開始前若有 `ScreenOrientation` detached 預設值或 `reportError()` 跨 realm mute 邊界等實作層級細節分歧，依各階段開始前原則再確認並補寫進「已決定的事項」。
-- 第 2 階段開始前若有 `visualViewport` `resize` 觸發時機與既有渲染步驟排序之細部選擇，屆時再確認。
+無。
 
 ## 之後的可能
 

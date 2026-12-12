@@ -860,6 +860,9 @@ pub struct DocumentData {
     /// Lazy per-local-root mouse pointer capture state (`user_action`), stored
     /// on the root document of a local frame tree.
     pub(crate) pointer_capture: Member<user_action::PointerCaptureState>,
+    /// Incremented whenever `window.stop()` stops this document's navigable so
+    /// queued `<form>` planned navigations targeting it are dropped cleanly.
+    pub(crate) stop_generation: Cell<u64>,
 }
 
 /// A document's readiness (HTML's "current document readiness",

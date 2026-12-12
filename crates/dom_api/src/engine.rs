@@ -409,6 +409,14 @@ pub trait FrameClient {
     fn commit_here(&mut self, frame: crate::LocalFrameToken) {
         let _ = frame;
     }
+
+    /// Script called `window.stop()` on `frame`: asks the browser to stop
+    /// non-traversal pending navigations and active document body streams in
+    /// `frame`'s subtree (and forward `StopFrameLoading` to descendant OOP
+    /// local roots). Nothing by default.
+    fn stop_loading(&mut self, frame: crate::LocalFrameToken) {
+        let _ = frame;
+    }
 }
 
 /// A new window script asked for (`FrameClient::create_new_window`).
@@ -1642,6 +1650,16 @@ pub trait ScriptEngine: ParserHost {
     /// doesn't), in its frame's realm, then a microtask checkpoint; none at
     /// one no longer in its document.
     fn fire_scroll_event(&mut self, target: dom::NodeId);
+
+    /// Fires a non-bubbling, non-cancelable `resize` event at `frame`'s
+    /// `Window` followed by its materialized `window.visualViewport` (HTML's
+    /// "run the resize steps"), then performs a microtask checkpoint.
+    fn fire_resize_event(&mut self, frame: crate::FrameId);
+
+    /// Stops loading the local frame subtree identified by `frame` after an
+    /// ancestor called `window.stop()` in another process (without notifying
+    /// the browser again).
+    fn stop_frame_loading(&mut self, frame: crate::LocalFrameToken);
 
     /// Fires a non-bubbling, non-cancelable `change` event at `frame`'s
     /// `window.screen.orientation` when it has already been materialized and

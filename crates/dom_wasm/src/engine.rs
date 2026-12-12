@@ -1243,6 +1243,15 @@ impl ScriptEngine for WasmEngine {
         self.perform_microtask_checkpoint();
     }
 
+    fn fire_resize_event(&mut self, _frame: dom_api::FrameId) {
+        // `VisualViewport` and viewport resize event delivery target `dom_js`.
+    }
+
+    fn stop_frame_loading(&mut self, frame: dom_api::LocalFrameToken) {
+        dom_api::stop_frame_loading(&mut self.host(), frame);
+        self.perform_microtask_checkpoint();
+    }
+
     fn fire_screen_orientation_change(&mut self, _frame: dom_api::FrameId) {
         // `Screen` and `ScreenOrientation` are exposed only to JS (`dom_js`).
     }

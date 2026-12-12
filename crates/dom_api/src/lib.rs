@@ -217,8 +217,8 @@ pub use frame::{call_remote_window_ask, new_port_id};
 pub use frame_ops::{
     RealmOrigin, WindowRoot, create_child, create_remote_frame, destroy_local_root, discard_child,
     discard_descendants, frames_gone, inherits_owners_origin, install_new_document, navigate_child,
-    open_window, replicated_origin, swap_local_root_to_remote, swap_local_to_remote,
-    swap_remote_to_local, unload_child,
+    open_window, replicated_origin, stop_frame_loading, swap_local_root_to_remote,
+    swap_local_to_remote, swap_remote_to_local, unload_child,
 };
 pub use frames::{FrameEngine, Frames, LocalFrame, LocalRootData, Pending, RemoteFrame};
 pub use history::{

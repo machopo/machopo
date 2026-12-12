@@ -3690,9 +3690,13 @@ impl ActiveRoot<'_> {
         frame.set_window_screen_rect(window);
         frame.set_screen_info(screen_info);
         let orientation_changed = frame.update_screen_orientation();
+        let has_resize = frame.has_resize_events();
         // Its `<img>`s with `srcset` or in a `<picture>` select again.
         if changed && let (Some(engine), Some(top)) = (self.engine.as_mut(), self.root.root_frame) {
             engine.react_to_environment_changes(top);
+        }
+        if has_resize {
+            self.request_main_frame();
         }
         orientation_changed
     }
@@ -3832,7 +3836,7 @@ impl ActiveRoot<'_> {
         // Layout clamping a scroll offset moved it: its `scroll` event goes
         // in the next frame's scroll steps.
         if engine_frame(self.engine, self.root.root_frame)
-            .is_some_and(|(_, frame)| frame.view.has_scroll_events())
+            .is_some_and(|(_, frame)| frame.view.has_scroll_events() || frame.has_resize_events())
         {
             self.request_main_frame();
         }
@@ -3998,6 +4002,29 @@ impl ActiveRoot<'_> {
                     local_surface_id: update.local_surface_id,
                 });
         }
+    }
+
+    /// HTML's "run the resize steps": fires non-bubbling `resize` at each
+    /// resized frame's `Window` followed by its materialized `VisualViewport`.
+    pub(super) fn run_resize_steps(&mut self) {
+        let Some(root) = self.root.root_frame else {
+            return;
+        };
+        let Some((_, frame)) = engine_frame(self.engine, Some(root)) else {
+            return;
+        };
+        let due = frame.take_resize_events(root);
+        if due.is_empty() {
+            return;
+        }
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        for target in due {
+            engine.fire_resize_event(target);
+        }
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
     }
 
     /// `run_scroll_steps` for the DOM's documents (HTML's "run the
@@ -5760,6 +5787,10 @@ impl dom_api::FrameClient for RendererFrameClient {
     fn commit_here(&mut self, frame: LocalFrameToken) {
         self.scheduler
             .post_internal(InternalTask::ChildCommit(self.local_root, frame));
+    }
+
+    fn stop_loading(&mut self, frame: LocalFrameToken) {
+        let _ = self.to_browser.send(RendererHostMsg::StopLoading { frame });
     }
 
     fn create_new_window(&mut self, asked: &dom_api::NewWindowAsked<'_>) -> dom_api::NewWindow {

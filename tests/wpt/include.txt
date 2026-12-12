@@ -96,6 +96,28 @@ screen-orientation/non-fully-active.html
 screen-orientation/orientation-reading.html
 screen-orientation/unlock.html
 
+# Automated unscaled `VisualViewport` tests (`-manual.html`, the three touch
+# pinch-zoom tests `page-and-offset-in-iframe.html`, `scroll-event-order.html`,
+# and `viewport-scale-clamped.html`, and `resize-event-order.html` whose first
+# subtest leaves an unclosed popup after failing on missing `window.resizeTo()`
+# are omitted; iframe resize and viewport scroll ordering are covered by
+# `shell` integration tests).
+visual-viewport/viewport-no-resize-event-on-overflow-recalc.html
+visual-viewport/viewport-read-size-causes-layout.html
+visual-viewport/viewport-read-size-in-iframe-causes-layout.html
+visual-viewport/viewport-resize-event-on-iframe-show.html
+visual-viewport/viewport-resize-event-on-iframe-size-change.html
+visual-viewport/viewport-resize-event-on-load-overflowing-page.html
+visual-viewport/viewport-scrollbars-cause-resize.html
+visual-viewport/viewport-scrollbars-cause-resize-in-iframe.html
+visual-viewport/viewport-type.html
+visual-viewport/viewport-unscaled-scale.html
+visual-viewport/viewport-unscaled-scale-iframe.html
+visual-viewport/viewport-unscaled-scroll.html
+visual-viewport/viewport-unscaled-scroll-iframe.html
+visual-viewport/viewport-unscaled-size.html
+visual-viewport/viewport-unscaled-size-iframe.html
+
 # `navigator.scheduling.isInputPending()`: input sent through testdriver
 # while a frame is busy, seen from that frame. The cross-origin frames'
 # tests answer through `postMessage`, which a cross-origin window doesn't

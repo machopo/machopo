@@ -148,6 +148,70 @@ pub fn navigate_child<H: ScriptHost>(
     fragment
 }
 
+/// `window.stop()` (HTML's "stop document loading", Blink's
+/// `LocalDOMWindow::stop`): clears pending renderer-side navigations and
+/// queued `<form>` planned navigations across `this`'s local subtree, informs
+/// the browser before firing any synchronous `readystatechange` events (so a
+/// navigation started inside `readystatechange` is not canceled by this stop),
+/// and aborts each snapshotted document's active load/parser.
+pub(crate) fn window_stop<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<dom::Window>,
+) -> Result<(), crate::ApiError> {
+    let root_frame = host.with_frames(|frames, dom| {
+        let doc_id = dom.read(|cx| cx.node_id(cx.window_document(this.get(cx.gc))));
+        frames.of_document(dom, doc_id).map(|frame| frame.id)
+    });
+    if let Some(root_frame) = root_frame {
+        stop_local_subtree(host, root_frame, true);
+    }
+    Ok(())
+}
+
+/// Stops loading the local frame subtree rooted at `token` in response to an
+/// ancestor stopping in another process (`RendererMsg::StopFrameLoading`).
+/// Does not echo `FrameClient::stop_loading` back to the browser.
+pub fn stop_frame_loading<H: ScriptHost>(host: &mut H, token: LocalFrameToken) {
+    let root_frame = host.with_frames(|_, dom| dom.read(|cx| frame_tree::of_token(cx, token)));
+    if let Some(root_frame) = root_frame {
+        stop_local_subtree(host, root_frame, false);
+    }
+}
+
+fn stop_local_subtree<H: ScriptHost>(host: &mut H, root_frame: FrameId, notify_browser: bool) {
+    let documents = host.with_frames(|frames, dom| {
+        let subtree = dom.read(|cx| frame_tree::with_below(cx, root_frame));
+        let mut documents = Vec::with_capacity(subtree.len());
+        for frame_id in subtree {
+            if let Some(frame) = frames.get_mut(frame_id) {
+                frame.navigation = None;
+                let doc = frame.document.clone();
+                dom.mutate(|cx| {
+                    let node = doc.get(cx.gc);
+                    cx.set_frame_navigating(node, false);
+                    cx.bump_document_stop_generation(node);
+                });
+                documents.push(doc);
+            }
+        }
+        if notify_browser
+            && let (Some(token), Some(local_root)) = (
+                frames.token(dom, root_frame),
+                frames.local_root_of(dom, root_frame),
+            )
+            && let Some(client) = frames
+                .local_root_data_mut(local_root)
+                .and_then(|data| data.client.as_mut())
+        {
+            client.stop_loading(token);
+        }
+        documents
+    });
+    for document in &documents {
+        crate::document_loader::abort_for_navigation(host, document);
+    }
+}
+
 /// Child frame `document`'s, its iframe removed, unloads, then those in it
 /// (Blink's `LocalFrame::DetachImpl` unloads, then detaches its
 /// children): each in its realm, in the order they were made; an initial

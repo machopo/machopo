@@ -214,3 +214,100 @@ pub(crate) fn bar_prop_visible<'gc>(
         cx.window_document(window),
     ))
 }
+
+/// `window.visualViewport` (CSSOM View / Visual Viewport, Blink's
+/// `LocalDOMWindow::visualViewport`): returns the cached per-window
+/// `VisualViewport` event target.
+pub(crate) fn window_visual_viewport<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Window>,
+) -> Result<Option<Gc<'gc, EventTargetImpl>>, ApiError> {
+    Ok(Some(cx.window_visual_viewport(this)))
+}
+
+pub(crate) fn visual_viewport_offset_left<'gc>(
+    _cx: &ApiCx<'_, 'gc>,
+    _this: Gc<'gc, EventTargetImpl>,
+) -> Result<f64, ApiError> {
+    Ok(0.0)
+}
+
+pub(crate) fn visual_viewport_offset_top<'gc>(
+    _cx: &ApiCx<'_, 'gc>,
+    _this: Gc<'gc, EventTargetImpl>,
+) -> Result<f64, ApiError> {
+    Ok(0.0)
+}
+
+fn active_visual_viewport_doc<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+) -> Option<dom::NodeRef<'gc>> {
+    let window = cx
+        .visual_viewport_window(this)
+        .expect("a visual viewport's window");
+    let document = cx.window_document(window);
+    crate::history::is_fully_active(cx, document).then_some(document)
+}
+
+pub(crate) fn visual_viewport_width<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+) -> Result<f64, ApiError> {
+    let Some(document) = active_visual_viewport_doc(cx, this) else {
+        return Ok(0.0);
+    };
+    Ok(cx
+        .viewport_size(document)
+        .map_or(0.0, |size| f64::from(size.width)))
+}
+
+pub(crate) fn visual_viewport_height<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+) -> Result<f64, ApiError> {
+    let Some(document) = active_visual_viewport_doc(cx, this) else {
+        return Ok(0.0);
+    };
+    Ok(cx
+        .viewport_size(document)
+        .map_or(0.0, |size| f64::from(size.height)))
+}
+
+pub(crate) fn visual_viewport_page_left<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+) -> Result<f64, ApiError> {
+    let Some(document) = active_visual_viewport_doc(cx, this) else {
+        return Ok(0.0);
+    };
+    Ok(cx
+        .with_layout(document, |layout| f64::from(layout.viewport().scroll.x))
+        .unwrap_or(0.0))
+}
+
+pub(crate) fn visual_viewport_page_top<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+) -> Result<f64, ApiError> {
+    let Some(document) = active_visual_viewport_doc(cx, this) else {
+        return Ok(0.0);
+    };
+    Ok(cx
+        .with_layout(document, |layout| f64::from(layout.viewport().scroll.y))
+        .unwrap_or(0.0))
+}
+
+pub(crate) fn visual_viewport_scale<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+) -> Result<f64, ApiError> {
+    let Some(document) = active_visual_viewport_doc(cx, this) else {
+        return Ok(0.0);
+    };
+    Ok(if cx.peek_layout(document, |_| ()).is_some() {
+        1.0
+    } else {
+        0.0
+    })
+}

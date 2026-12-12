@@ -2745,6 +2745,11 @@ impl RenderThread {
                     }
                 }
             }
+            RendererMsg::StopFrameLoading { frame } => {
+                if let Some(engine) = &mut self.engine {
+                    engine.stop_frame_loading(frame);
+                }
+            }
             RendererMsg::UpdateScreenRects {
                 window_screen_rect,
                 screen_info,
@@ -3707,6 +3712,7 @@ impl ActiveRoot<'_> {
                 lr.begin_rendering_update();
             }
             self.flush_autofocus_candidates();
+            self.run_resize_steps();
             self.run_scroll_steps();
             let _ = args.frame_time;
             self.report_media_query_changes();
@@ -4279,6 +4285,8 @@ mod tests {
         }
         fn fire_event(&mut self, _: &dom::NodeRoot, _: dom::NameId) {}
         fn fire_scroll_event(&mut self, _: dom::NodeId) {}
+        fn fire_resize_event(&mut self, _: dom_api::FrameId) {}
+        fn stop_frame_loading(&mut self, _: dom_api::LocalFrameToken) {}
         fn fire_screen_orientation_change(&mut self, _: dom_api::FrameId) {}
         fn local_root_handle_mouse(
             &mut self,

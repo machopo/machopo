@@ -61,9 +61,9 @@ use crate::typed::{
     StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
     Strings, SubmitEventObject, SubmitterObject, TargetObject, TextEventObject, TimelineArg,
     TimerHandler, TransitionEventObject, U16Default302, UiEventObject, Uint8ClampedArray,
-    UnrestrictedDouble, ViewObject, WakeLockSentinelObject, WebIdlFloat, WebSocketObject,
-    WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy,
-    WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
+    UnrestrictedDouble, ViewObject, VisualViewportObject, WakeLockSentinelObject, WebIdlFloat,
+    WebSocketObject, WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject,
+    WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -71,13 +71,13 @@ use crate::{
     child_node, collection, computed_style, cookie, crypto, css_namespace, css_style,
     css_style_sheet, cssom, custom_elements, dataset, document, document_loader, document_type,
     dom_implementation, effect, element, event, event_target, fetch, file_reader, focus,
-    font_loading, form_data, forms, frame, geolocation, geometry, handlers, headers, history, html,
-    hyperlink, idle, image, indexed_db, intersection_observer, location, markup, media_query_list,
-    menu_list, message, mutation_observer, navigator, node, parent_node, performance, query, range,
-    reflect, request, resize_observer, response, screen, script, scroll, select, selection,
-    shadow_root, slot, storage, svg, svg_geometry, table, text_control, text_encoding, timer,
-    token_list, traversal, ui_event, url, validity, wake_lock, websocket, window,
-    window_or_worker_global_scope, worker, xhr,
+    font_loading, form_data, forms, frame, frame_ops, geolocation, geometry, handlers, headers,
+    history, html, hyperlink, idle, image, indexed_db, intersection_observer, location, markup,
+    media_query_list, menu_list, message, mutation_observer, navigator, node, parent_node,
+    performance, query, range, reflect, request, resize_observer, response, screen, script, scroll,
+    select, selection, shadow_root, slot, storage, svg, svg_geometry, table, text_control,
+    text_encoding, timer, token_list, traversal, ui_event, url, validity, wake_lock, websocket,
+    window, window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -1295,6 +1295,8 @@ crate::declare! {
         attribute statusbar: BarProp, get = screen::statusbar;
         #[replaceable]
         attribute toolbar: BarProp, get = screen::toolbar;
+        #[calls_script]
+        method stop() = frame_ops::window_stop;
         // Opened by the host, waiting for the browser, the first time.
         #[calls_script]
         attribute localStorage: Option<Storage>, get = storage::local_storage;
@@ -1384,6 +1386,8 @@ crate::declare! {
         #[replaceable]
         attribute screen: Screen, get = screen::window_screen;
         #[replaceable]
+        attribute visualViewport: Option<VisualViewport>, get = screen::window_visual_viewport;
+        #[replaceable]
         attribute screenX: i32, get = geometry::screen_x;
         #[replaceable]
         attribute screenLeft: i32, get = geometry::screen_x;
@@ -1434,6 +1438,20 @@ crate::declare! {
 
     interface BarProp [type = dom::BarProp] {
         attribute visible: bool, get = screen::bar_prop_visible;
+    }
+
+    interface VisualViewport : EventTarget [type = VisualViewportObject] {
+        attribute offsetLeft: f64, get = screen::visual_viewport_offset_left;
+        attribute offsetTop: f64, get = screen::visual_viewport_offset_top;
+        attribute pageLeft: f64, get = screen::visual_viewport_page_left;
+        attribute pageTop: f64, get = screen::visual_viewport_page_top;
+        attribute width: f64, get = screen::visual_viewport_width;
+        attribute height: f64, get = screen::visual_viewport_height;
+        attribute scale: f64, get = screen::visual_viewport_scale;
+        #[front]
+        attribute onresize: EventHandler, get = handlers::port_handler::<{ event_type::RESIZE }>, set = handlers::set_port_handler::<_, { event_type::RESIZE }>;
+        #[front]
+        attribute onscroll: EventHandler, get = handlers::port_handler::<{ event_type::SCROLL }>, set = handlers::set_port_handler::<_, { event_type::SCROLL }>;
     }
 
     interface Location [type = dom::Location] {

@@ -238,6 +238,9 @@ pub struct FormAssociation {
     /// this `<form>`; incremented whenever a new submission supersedes an old
     /// one so stale `ElementTaskKind::FormNavigation` tasks are skipped.
     planned_navigation_generation: Cell<u64>,
+    /// Snapshot of the target local document's `stop_generation` when
+    /// `planned_navigation` was queued; mismatch cancels the submission.
+    planned_target_stop_generation: Cell<u64>,
     /// Non-GC payload of this `<form>`'s pending planned navigation (`Cell`,
     /// zero heap allocation when `None`).
     planned_navigation: LocalExternal<Cell<Option<Box<PlannedFormNavigation>>>>,
@@ -407,6 +410,7 @@ impl<'gc> Cx<'_, 'gc> {
                 constructing_entry_list: Cell::new(false),
                 firing_submission_events: Cell::new(false),
                 planned_navigation_generation: Cell::new(0),
+                planned_target_stop_generation: Cell::new(0),
                 planned_navigation: LocalExternal::new(Cell::new(None)),
                 planned_source_document: None,
                 planned_target_document: None,
@@ -1370,6 +1374,8 @@ impl<'gc> Cx<'_, 'gc> {
         association
             .planned_target_document
             .set(self.gc, target_document);
+        let stop_gen = target_document.map_or(0, |doc| self.document_stop_generation(doc));
+        association.planned_target_stop_generation.set(stop_gen);
         association
             .planned_target_remote
             .set(self.gc, target_remote);
@@ -1404,6 +1410,11 @@ impl<'gc> Cx<'_, 'gc> {
         association.planned_source_document.set(self.gc, None);
         association.planned_target_document.set(self.gc, None);
         association.planned_target_remote.set(self.gc, None);
+        if target_doc.is_some_and(|doc| {
+            self.document_stop_generation(doc) != association.planned_target_stop_generation.get()
+        }) {
+            return None;
+        }
         Some((*plan, source?, target_doc, target_remote))
     }
 

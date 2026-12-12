@@ -1175,6 +1175,21 @@ impl FrameTree {
         self.all_nodes().map(|(id, _)| id).collect()
     }
 
+    /// Returns `root` followed by all of its descendants in breadth-first
+    /// order, or an empty vector if `root` is no longer in the tree.
+    pub(crate) fn subtree(&self, root: FrameTreeNodeId) -> Vec<FrameTreeNodeId> {
+        if self.node(root).is_none() {
+            return Vec::new();
+        }
+        let mut nodes = vec![root];
+        let mut index = 0;
+        while let Some(&frame) = nodes.get(index) {
+            index = index.saturating_add(1);
+            nodes.extend_from_slice(self.children(frame));
+        }
+        nodes
+    }
+
     /// Records that `DidFinishLoad` arrived for `navigation_id`, marking the
     /// matching frame's latest committed document as loaded.
     /// The frame it is, if `renderer` has that document: another's word of
@@ -2049,6 +2064,19 @@ impl FrameTree {
         self.node_mut(frame)?
             .navigation
             .take_if(|navigation| navigation.renderer_initiated)
+    }
+
+    /// Takes `frame`'s pending navigation unless it is a session-history
+    /// traversal (`FrameLoadType::BackForward`), matching HTML's
+    /// `window.stop()` semantics.
+    pub(crate) fn take_non_traversal_navigation(
+        &mut self,
+        frame: FrameTreeNodeId,
+    ) -> Option<NavigationRequest> {
+        self.node_mut(frame)?.navigation.take_if(|navigation| {
+            navigation.commit_params.navigation_type()
+                != protocol::renderer::FrameLoadType::BackForward
+        })
     }
 
     /// How many frames there are, the main frame's included.
@@ -3970,5 +3998,73 @@ mod tests {
         );
         tree.did_commit(sandboxed, 5, "about:srcdoc").unwrap();
         assert_eq!(tree.referrer_url(sandboxed), None);
+    }
+
+    #[test]
+    fn subtree_and_non_traversal_navigation() {
+        let (mut tree, root) = tree();
+        let child_a = add(&mut tree, root, 1, "a", false, SandboxFlags::NONE).unwrap();
+        let child_b = add(&mut tree, root, 2, "b", false, SandboxFlags::NONE).unwrap();
+        let grand = add(&mut tree, child_a, 3, "g", false, SandboxFlags::NONE).unwrap();
+        assert_eq!(tree.subtree(root), vec![root, child_a, child_b, grand]);
+        assert_eq!(tree.subtree(child_a), vec![child_a, grand]);
+        assert_eq!(tree.subtree(child_b), vec![child_b]);
+        assert!(tree.subtree(FrameTreeNodeId(999_999)).is_empty());
+
+        let make_nav = |id, load_type| NavigationRequest {
+            id,
+            begin: None,
+            url: format!("https://example.test/{id}"),
+            redirects: Vec::new(),
+            commit_params: crate::render_process_host::CommitParams::new(
+                None,
+                protocol::renderer::HistoryEntryParams::default(),
+                ipc::TimeTicks::now(),
+                load_type,
+                SandboxFlags::NONE,
+            ),
+            renderer_initiated: true,
+            initiator_renderer: None,
+            load: crate::navigation_request::Loading::default(),
+            response: None,
+            end: None,
+            opener_policy: None,
+            blob_policy_container: PolicyContainer::default(),
+            initiator_policy_container: None,
+            request_referrer_policy: protocol::network::ReferrerPolicy::Default,
+            is_post: false,
+            post_data: None,
+            post_initiator: None,
+            cancellation_window: false,
+            held: None,
+        };
+
+        tree.set_navigation(
+            root,
+            make_nav(1, protocol::renderer::FrameLoadType::Standard),
+        )
+        .unwrap();
+        tree.set_navigation(
+            child_a,
+            make_nav(2, protocol::renderer::FrameLoadType::Reload),
+        )
+        .unwrap();
+        tree.set_navigation(
+            child_b,
+            make_nav(3, protocol::renderer::FrameLoadType::BackForward),
+        )
+        .unwrap();
+
+        assert_eq!(
+            tree.take_non_traversal_navigation(root).map(|n| n.id),
+            Some(1)
+        );
+        assert_eq!(
+            tree.take_non_traversal_navigation(child_a).map(|n| n.id),
+            Some(2)
+        );
+        assert!(tree.take_non_traversal_navigation(child_b).is_none());
+        assert_eq!(tree.navigation(child_b).map(|n| n.id), Some(3));
+        assert_eq!(tree.take_any_navigation(child_b).map(|n| n.id), Some(3));
     }
 }

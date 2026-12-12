@@ -10046,6 +10046,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::EventTarget(target) if cx.is_screen_orientation(target) => {
             const { crate::declare::interface_index("ScreenOrientation") }
         }
+        ObjectRef::EventTarget(target) if cx.is_visual_viewport(target) => {
+            const { crate::declare::interface_index("VisualViewport") }
+        }
         ObjectRef::EventTarget(target) if cx.is_worker(target) => {
             const { crate::declare::interface_index("Worker") }
         }
@@ -11990,6 +11993,8 @@ marked_objects! {
     NetworkInformationObject: dom::EventTargetImpl, is_network_information, "a network information", EventTarget;
     /// A screen's `orientation`: an event target of its window's.
     ScreenOrientationObject: dom::EventTargetImpl, is_screen_orientation, "a screen orientation", EventTarget;
+    /// A window's `visualViewport`: an event target of its window's.
+    VisualViewportObject: dom::EventTargetImpl, is_visual_viewport, "a visual viewport", EventTarget;
     /// An `OffscreenCanvas`: an event target with its bitmap dimensions and context mode.
     OffscreenCanvasObject: dom::EventTargetImpl, is_offscreen_canvas, "an OffscreenCanvas", EventTarget;
     /// A document's `FontFaceSet` (`document.fonts`).
@@ -12017,6 +12022,10 @@ fn is_network_information<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTa
 
 fn is_screen_orientation<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
     cx.is_screen_orientation(target)
+}
+
+fn is_visual_viewport<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
+    cx.is_visual_viewport(target)
 }
 
 fn is_offscreen_canvas<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {

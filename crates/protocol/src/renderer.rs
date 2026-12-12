@@ -1137,6 +1137,10 @@ pub enum RendererMsg {
     },
     /// `UpdateVisualProperties`.
     UpdateVisualProperties(VisualProperties),
+    /// Instructs an out-of-process descendant local root to stop loading its
+    /// local subtree after an ancestor frame called `window.stop()`. Must not
+    /// echo `RendererHostMsg::StopLoading` back to the browser.
+    StopFrameLoading { frame: crate::LocalFrameToken },
     /// `blink.mojom.Widget::UpdateScreenRects`: where the browser window
     /// is on the screen and how big, CSS px (Chromium's
     /// `window_screen_rect`, in DIPs), paired with compact display metrics
@@ -1703,6 +1707,13 @@ pub enum RendererHostMsg {
     UpdateState {
         frame: crate::LocalFrameToken,
         manual_scroll_restoration: bool,
+    },
+    /// `blink.mojom.LocalFrameHost::Stop`: script called `window.stop()` on
+    /// `frame`, requesting that non-traversal pending navigations and active
+    /// document body loads in `frame`'s subtree be stopped (and that any
+    /// out-of-process descendant local roots stop their own local subtrees).
+    StopLoading {
+        frame: crate::LocalFrameToken,
     },
     /// `FrameHost::BeginNavigation`: a frame of the page is to have
     /// another document, as script or a link in frame `initiator` asked

@@ -30,6 +30,8 @@ pub struct Window {
     pub(crate) navigator: Member<crate::Navigator>,
     /// Its `screen`, once asked for.
     pub(crate) screen: Member<crate::Screen>,
+    /// Its `visualViewport` event target, once asked for.
+    pub(crate) visual_viewport: Member<crate::EventTargetImpl>,
     /// Its legacy `BarProp` visibility reflectors, allocated lazily per slot.
     pub(crate) locationbar: Member<crate::BarProp>,
     pub(crate) menubar: Member<crate::BarProp>,
@@ -350,6 +352,7 @@ impl<'gc> Cx<'_, 'gc> {
                 history: None,
                 navigator: None,
                 screen: None,
+                visual_viewport: None,
                 locationbar: None,
                 menubar: None,
                 personalbar: None,
@@ -1300,6 +1303,20 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// Current `window.stop()` generation for `document` (starts at `0`).
+    pub fn document_stop_generation(&self, document: NodeRef<'gc>) -> u64 {
+        self.document_data(document)
+            .map_or(0, |data| data.stop_generation.get())
+    }
+
+    /// Advances `document`'s `window.stop()` generation to invalidate queued
+    /// `<form>` planned navigations targeting `document`.
+    pub fn bump_document_stop_generation(&self, document: NodeRef<'gc>) {
+        let data = self.ensure_document_data(document);
+        data.stop_generation
+            .set(data.stop_generation.get().wrapping_add(1));
+    }
+
     /// Whether `document` is unloading (HTML's unload counter above 0):
     /// its `pagehide` or `unload` is being fired. It makes no child frame
     /// and navigates nowhere meanwhile (Blink's `SubframeLoadingDisabler`
@@ -2172,6 +2189,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         autofocus_candidates: elise::External::new(Cell::new(Vec::new())),
         autofocus_processed: Cell::new(false),
         pointer_capture: None,
+        stop_generation: Cell::new(0),
     }
 }
 

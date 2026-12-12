@@ -4176,16 +4176,42 @@ impl WebContents {
     /// forgets them; and every frame's document whose body still comes
     /// stops loading.
     fn stop_loading(&mut self) {
-        for frame in self.frame_tree.frames() {
-            if let Some(navigation) = self.frame_tree.take_any_navigation(frame) {
+        self.stop_loading_subtree(self.frame_tree.root(), true, false);
+    }
+
+    /// Stops pending navigations and ongoing document body streams for `root`
+    /// and every frame beneath it. History traversals are stopped only when
+    /// `stop_traversals` is `true` (browser-driven stop); `window.stop()`
+    /// passes `false` per HTML and sets `notify_descendant_local_roots` so
+    /// out-of-process subframes (including same-process frames nested beneath
+    /// a remote frame) abort their own local subtrees.
+    fn stop_loading_subtree(
+        &mut self,
+        root: FrameTreeNodeId,
+        stop_traversals: bool,
+        notify_descendant_local_roots: bool,
+    ) {
+        for frame in self.frame_tree.subtree(root) {
+            let navigation = if stop_traversals {
+                self.frame_tree.take_any_navigation(frame)
+            } else {
+                self.frame_tree.take_non_traversal_navigation(frame)
+            };
+            if let Some(navigation) = navigation {
                 self.controller.did_stop(navigation.id);
                 self.replaced(navigation);
             }
-            // Its document's body, if it still comes, stops too: the
-            // renderer hears its load was aborted (Chromium's main frame's
-            // `RenderFrameHostManager::Stop`, which stops every frame's
-            // loading in the renderer).
             drop(self.frame_tree.take_any_document_load(frame));
+            if notify_descendant_local_roots
+                && frame != root
+                && let Some(host) = self.frame_tree.host(frame)
+                && !host.crashed
+                && host.is_local_root()
+            {
+                host.handle.send(RendererMsg::StopFrameLoading {
+                    frame: host.local_token,
+                });
+            }
         }
     }
 
@@ -8238,6 +8264,13 @@ impl WebContents {
                     node,
                     *manual_scroll_restoration,
                 );
+            }
+            RendererHostMsg::StopLoading { frame } => {
+                if let Some(LocalLookup::Current(node)) =
+                    self.frame_tree.lookup_local(renderer, *frame)
+                {
+                    self.stop_loading_subtree(node, false, true);
+                }
             }
             RendererHostMsg::BeginNavigation {
                 frame,

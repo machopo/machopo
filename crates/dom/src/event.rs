@@ -143,6 +143,8 @@ pub struct EventTargetImpl {
     pub(crate) connection: Member<crate::Navigator>,
     /// A screen's `orientation`'s screen (`screen`).
     pub(crate) screen_orientation: Member<crate::Screen>,
+    /// A window's `visualViewport`'s window (`screen`).
+    pub(crate) visual_viewport: Member<crate::Window>,
     /// An `AbortSignal`'s state (`abort`).
     pub(crate) abort: Member<crate::AbortSignalData>,
     /// A `Worker`'s data (`worker`).
@@ -1744,6 +1746,7 @@ impl<'gc> Cx<'_, 'gc> {
                 wake_lock: None,
                 connection: None,
                 screen_orientation: None,
+                visual_viewport: None,
                 abort: None,
                 worker: None,
                 offscreen_canvas: None,

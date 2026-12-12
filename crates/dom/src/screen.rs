@@ -125,6 +125,39 @@ impl<'gc> Cx<'_, 'gc> {
         bar_prop.window.get(self.gc).expect("a bar prop's window")
     }
 
+    /// `window`'s `VisualViewport` event target, allocated on first access.
+    pub fn window_visual_viewport(&self, window: Gc<'gc, Window>) -> Gc<'gc, EventTargetImpl> {
+        if let Some(viewport) = window.visual_viewport.get(self.gc) {
+            return viewport;
+        }
+        let viewport = self.create_event_target();
+        self.set_event_target_context(viewport, Some(self.window_context(window)));
+        viewport.visual_viewport.set(self.gc, Some(window));
+        window.visual_viewport.set(self.gc, Some(viewport));
+        viewport
+    }
+
+    /// Returns `window.visualViewport` only if script has already created it.
+    pub fn existing_visual_viewport(
+        &self,
+        window: Gc<'gc, Window>,
+    ) -> Option<Gc<'gc, EventTargetImpl>> {
+        window.visual_viewport.get(self.gc)
+    }
+
+    /// Whether `target` backs a `VisualViewport` wrapper.
+    pub fn is_visual_viewport(&self, target: Gc<'gc, EventTargetImpl>) -> bool {
+        target.visual_viewport.get(self.gc).is_some()
+    }
+
+    /// The owning window of `target` when it is a `VisualViewport`.
+    pub fn visual_viewport_window(
+        &self,
+        target: Gc<'gc, EventTargetImpl>,
+    ) -> Option<Gc<'gc, Window>> {
+        target.visual_viewport.get(self.gc)
+    }
+
     pub(crate) fn screen_wrapper_edge(&self, screen: Gc<'gc, Screen>) -> &'gc JsEdge {
         &screen.into_ref().wrapper
     }

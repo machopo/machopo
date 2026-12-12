@@ -1337,12 +1337,81 @@ impl ScriptEngine for V8Engine {
             let mut scope = state::scope(scope).expect("the engine's DOM");
             dom_api::fire_event(
                 &mut Host { scope: &mut scope },
-                &dom::TargetRoot::Node(target),
+                &dom::TargetRoot::Node(target.clone()),
                 dom::names::event::SCROLL,
                 document,
                 false,
             );
+            if document {
+                let visual_viewport = scope.state().0.dom.read(|cx| {
+                    let node = target.get(cx.gc);
+                    if !cx.is_connected(node) {
+                        return None;
+                    }
+                    let window = cx.window_of(node)?;
+                    let viewport = cx.existing_visual_viewport(window)?;
+                    Some(cx.root_target(dom::TargetRef::EventTarget(viewport)))
+                });
+                if let Some(visual_viewport) = visual_viewport {
+                    dom_api::fire_event(
+                        &mut Host { scope: &mut scope },
+                        &visual_viewport,
+                        dom::names::event::SCROLL,
+                        false,
+                        false,
+                    );
+                }
+            }
         });
+        self.perform_microtask_checkpoint();
+    }
+
+    fn fire_resize_event(&mut self, frame: FrameId) {
+        let Some((context, document)) = self.frame_context_and_document(frame) else {
+            return;
+        };
+        let Some(window_target) = self.dom_mut().read(|cx| {
+            let window = cx.window_of(document.get(cx.gc))?;
+            Some(cx.root_target(dom::TargetRef::Window(window)))
+        }) else {
+            return;
+        };
+        self.in_context(&context, |scope| {
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::fire_event(
+                &mut Host { scope: &mut scope },
+                &window_target,
+                dom::names::event::RESIZE,
+                false,
+                false,
+            );
+            let visual_viewport = scope.state().0.dom.read(|cx| {
+                let window = cx.window_of(document.get(cx.gc))?;
+                let viewport = cx.existing_visual_viewport(window)?;
+                Some(cx.root_target(dom::TargetRef::EventTarget(viewport)))
+            });
+            if let Some(visual_viewport) = visual_viewport {
+                dom_api::fire_event(
+                    &mut Host { scope: &mut scope },
+                    &visual_viewport,
+                    dom::names::event::RESIZE,
+                    false,
+                    false,
+                );
+            }
+        });
+        self.perform_microtask_checkpoint();
+    }
+
+    fn stop_frame_loading(&mut self, frame: dom_api::LocalFrameToken) {
+        {
+            let isolate = self.data.isolate();
+            v8::scope!(let scope, isolate);
+            let bootstrap = v8::Local::new(scope, &self.bootstrap);
+            let scope = &mut v8::ContextScope::new(scope, bootstrap);
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::stop_frame_loading(&mut Host { scope: &mut scope }, frame);
+        }
         self.perform_microtask_checkpoint();
     }
 

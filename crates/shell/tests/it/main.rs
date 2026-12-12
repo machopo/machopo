@@ -71,6 +71,7 @@ mod web_fonts;
 mod webdriver;
 mod websocket;
 mod wheel;
+mod window_apis;
 mod window_open;
 mod windowless;
 mod workers;

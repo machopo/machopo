@@ -71,9 +71,17 @@ pub(crate) struct FrameView {
     /// The child frames below it laid out at another size since they were
     /// last taken (`take_resized_frames`): their environment changed.
     resized: Vec<dom_api::FrameId>,
+    /// Deduplicated child frames whose layout viewport CSS size changed and
+    /// still owe `window` / `visualViewport` `resize` events on the next
+    /// rendering update.
+    pending_resize_events: Vec<dom_api::FrameId>,
     style: style::StyleEngine,
     box_tree: Option<BoxTree>,
     viewport: SizeF,
+    /// Whether this child `FrameView` has completed its first layout pass so
+    /// initial `0x0 -> initial` sizing does not emit a spurious `resize` event,
+    /// while later showing a `display: none` iframe (`0x0 -> shown`) still does.
+    child_viewport_initialized: bool,
     /// Device pixels per CSS px: what pre-paint and paint snap to.
     device_scale_factor: f32,
     /// The last layout, and the pre-paint of it.
@@ -450,9 +458,11 @@ impl FrameView {
             needs_layout: false,
             children: Vec::new(),
             resized: Vec::new(),
+            pending_resize_events: Vec::new(),
             style,
             box_tree: None,
             viewport: SizeF::default(),
+            child_viewport_initialized: false,
             device_scale_factor: 1.0,
             fragment: None,
             pre: None,
@@ -873,6 +883,20 @@ impl FrameView {
     /// documents changed.
     pub(crate) fn take_resized_frames(&mut self) -> Vec<dom_api::FrameId> {
         std::mem::take(&mut self.resized)
+    }
+
+    fn record_resize_event(&mut self, frame: dom_api::FrameId) {
+        if !self.pending_resize_events.contains(&frame) {
+            self.pending_resize_events.push(frame);
+        }
+    }
+
+    fn take_pending_resize_events(&mut self) -> Vec<dom_api::FrameId> {
+        std::mem::take(&mut self.pending_resize_events)
+    }
+
+    fn has_pending_resize_events(&self) -> bool {
+        !self.pending_resize_events.is_empty()
     }
 
     /// This view as `frame`'s, the child frame of iframe `owner`.
@@ -1375,6 +1399,14 @@ impl FrameView {
                 {
                     self.resized.push(frame);
                 }
+                if record_child_viewport_change(
+                    &mut child.child_viewport_initialized,
+                    child.viewport,
+                    child_viewport,
+                ) && let Some((_, frame)) = child.owner
+                {
+                    self.record_resize_event(frame);
+                }
                 // A child frame whose document isn't to be rendered yet (a sheet
                 // that blocks its rendering loads, or its parser hasn't made its
                 // body: `Cx::render_blocked`, asked now) is neither styled nor
@@ -1506,6 +1538,15 @@ impl FrameView {
             && let Some((_, frame)) = child.owner
         {
             self.resized.push(frame);
+        }
+        let prev_viewport = self.children[index].viewport;
+        if record_child_viewport_change(
+            &mut self.children[index].child_viewport_initialized,
+            prev_viewport,
+            child_viewport,
+        ) && let Some((_, frame)) = self.children[index].owner
+        {
+            self.record_resize_event(frame);
         }
         let child = &mut self.children[index];
         if child.document_node == document {
@@ -2928,6 +2969,11 @@ pub(crate) struct Frame {
     document: NodeId,
     pub(crate) shared: Rc<ThreadShared>,
     viewport: SizeF,
+    /// Last non-empty CSS viewport size observed for the root frame, so the
+    /// initial size establishes a baseline without firing a spurious `resize`.
+    last_viewport_size: Option<SizeF>,
+    /// Whether the root frame owes a `window` / `visualViewport` `resize`.
+    root_resize_pending: bool,
     device_scale_factor: f32,
     window_screen_rect: Option<RectF>,
     screen_info: Option<protocol::renderer::ScreenInfo>,
@@ -2959,6 +3005,8 @@ impl Frame {
             shared,
             widget,
             viewport: SizeF::default(),
+            last_viewport_size: None,
+            root_resize_pending: false,
             device_scale_factor: 1.0,
             window_screen_rect: None,
             screen_info: None,
@@ -3112,6 +3160,9 @@ impl Frame {
 
     pub(crate) fn set_viewport(&mut self, viewport: SizeF, device_scale_factor: f32) -> bool {
         let changed = (viewport, device_scale_factor) != (self.viewport, self.device_scale_factor);
+        if update_root_viewport_resize(&mut self.last_viewport_size, viewport) {
+            self.root_resize_pending = true;
+        }
         self.viewport = viewport;
         self.device_scale_factor = device_scale_factor;
         changed
@@ -3121,6 +3172,28 @@ impl Frame {
     /// it (`RendererMsg::UpdateScreenRects`).
     pub(crate) fn set_window_screen_rect(&mut self, rect: Option<RectF>) {
         self.window_screen_rect = rect;
+    }
+
+    /// Whether the root frame or any same-process child frame has a queued
+    /// viewport `resize` event waiting for the next rendering update.
+    pub(crate) fn has_resize_events(&self) -> bool {
+        self.root_resize_pending || self.view.has_pending_resize_events()
+    }
+
+    /// Drains pending resize targets for HTML's "run the resize steps",
+    /// placing `root` before any deduplicated descendant frames.
+    pub(crate) fn take_resize_events(&mut self, root: dom_api::FrameId) -> Vec<dom_api::FrameId> {
+        let mut due = Vec::new();
+        let include_root = std::mem::take(&mut self.root_resize_pending);
+        if include_root {
+            due.push(root);
+        }
+        for frame in self.view.take_pending_resize_events() {
+            if !include_root || frame != root {
+                due.push(frame);
+            }
+        }
+        due
     }
 
     /// Updates hosting monitor metrics (`RendererMsg::UpdateScreenRects`).
@@ -3454,6 +3527,35 @@ impl dom_api::FontLoadingHost for Frame {
             .web_fonts()
             .borrow_mut()
             .take_loading_status_changes(document)
+    }
+}
+
+/// Marks a child frame's initial viewport established on its first layout pass
+/// (including `0x0` for a `display: none` iframe), returning `true` only when
+/// a subsequent layout observes a different CSS viewport size.
+fn record_child_viewport_change(initialized: &mut bool, prev: SizeF, next: SizeF) -> bool {
+    if !*initialized {
+        *initialized = true;
+        return false;
+    }
+    prev != next
+}
+
+/// Tracks the root frame's CSS viewport size and returns `true` only when a
+/// previously established non-empty size changes (ignoring the initial
+/// `0x0 -> initial` assignment and pure scale-factor changes).
+fn update_root_viewport_resize(last: &mut Option<SizeF>, next: SizeF) -> bool {
+    match *last {
+        Some(prev) => {
+            let changed = prev != next;
+            *last = Some(next);
+            changed
+        }
+        None if next.width > 0.0 || next.height > 0.0 => {
+            *last = Some(next);
+            false
+        }
+        None => false,
     }
 }
 
@@ -7143,5 +7245,62 @@ mod tests {
         assert_eq!(last, Some(true));
         assert!(advance_screen_portrait(&mut last, Some(false)));
         assert_eq!(last, Some(false));
+    }
+
+    #[test]
+    fn root_viewport_resize_ignores_initial_and_unchanged_sizes() {
+        let mut last = None;
+        assert!(!update_root_viewport_resize(&mut last, SizeF::default()));
+        assert_eq!(last, None);
+        assert!(!update_root_viewport_resize(
+            &mut last,
+            SizeF::new(800.0, 600.0)
+        ));
+        assert_eq!(last, Some(SizeF::new(800.0, 600.0)));
+        assert!(!update_root_viewport_resize(
+            &mut last,
+            SizeF::new(800.0, 600.0)
+        ));
+        assert!(update_root_viewport_resize(
+            &mut last,
+            SizeF::new(1024.0, 600.0)
+        ));
+        assert_eq!(last, Some(SizeF::new(1024.0, 600.0)));
+        assert!(update_root_viewport_resize(
+            &mut last,
+            SizeF::new(1024.0, 768.0)
+        ));
+        assert_eq!(last, Some(SizeF::new(1024.0, 768.0)));
+
+        let mut child_init = false;
+        assert!(!record_child_viewport_change(
+            &mut child_init,
+            SizeF::default(),
+            SizeF::new(300.0, 150.0)
+        ));
+        assert!(child_init);
+        assert!(!record_child_viewport_change(
+            &mut child_init,
+            SizeF::new(300.0, 150.0),
+            SizeF::new(300.0, 150.0)
+        ));
+        assert!(record_child_viewport_change(
+            &mut child_init,
+            SizeF::new(300.0, 150.0),
+            SizeF::new(200.0, 150.0)
+        ));
+
+        // A `display: none` iframe establishes `0x0` on its first layout, so showing it emits `resize`.
+        let mut hidden_init = false;
+        assert!(!record_child_viewport_change(
+            &mut hidden_init,
+            SizeF::default(),
+            SizeF::default()
+        ));
+        assert!(record_child_viewport_change(
+            &mut hidden_init,
+            SizeF::default(),
+            SizeF::new(300.0, 150.0)
+        ));
     }
 }
