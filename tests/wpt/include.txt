@@ -7045,3 +7045,7 @@ css/selectors/user-invalid-form-submission-invalidation.html
 # WHATWG HTML Server-Sent Events (`EventSource` on Window, DedicatedWorker,
 # and SharedWorker).
 eventsource/
+
+# WHATWG HTML BroadcastChannel (`Window`, `DedicatedWorker`, and `SharedWorker`,
+# partitioned by `StorageKey`). Service worker variants are disabled in metadata.
+webmessaging/broadcastchannel/

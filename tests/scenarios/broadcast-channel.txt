@@ -1,0 +1,22 @@
+# Cross-tab BroadcastChannel delivery across two same-origin tabs, origin
+# verification, and continued operation after the second tab closes; followed
+# by about:demo's inline BroadcastChannel self-check (name coercion, ordering,
+# blob: worker opaque-origin inheritance, and close() error precedence).
+window size=800x1000
+navigate-site a.test pages/broadcast-channel.html
+wait-loaded
+wait-text #state "ready"
+click #open
+wait-loaded
+wait-text #state "ready"
+click #send
+wait-text #state "sent=ping-1"
+key primary+w
+wait-text #state "rx=ping-1, originOk=true"
+click #self-check
+wait-text #state "rx=ping-1, originOk=true, local=ok"
+navigate about:demo
+wait-loaded
+scroll-to #broadcast-channel-demo
+click #bc-check-btn
+wait-text #bc-note "api=true, names=null/123, order=c1:hi:null,c3:hi:null, worker=pong:null, closed=InvalidStateError/InvalidStateError"

@@ -1448,6 +1448,100 @@
         });
       })();
     </script>
+    <div class="script" id="broadcast-channel-demo">
+      <p>Broadcast Channel (<code>BroadcastChannel</code>): click to verify constructor exposure,
+         channel name coercion, creation-order delivery without self-delivery, a
+         <code>blob:</code> dedicated worker round-trip sharing the page's opaque origin, and
+         <code>InvalidStateError</code> precedence over <code>DataCloneError</code> after
+         <code>close()</code>, or send messages between two live local channels below.</p>
+      <p>
+        <button id="bc-check-btn" type="button">Check BroadcastChannel API</button>
+      </p>
+      <p id="bc-note">BroadcastChannel not checked yet.</p>
+      <p>
+        <input id="bc-msg" type="text" value="hello from channel A" aria-label="Broadcast message">
+        <button id="bc-send-btn" type="button">Broadcast</button>
+      </p>
+      <p id="bc-live-note">No live broadcasts yet.</p>
+    </div>
+    <script>
+      (() => {
+        const note = document.getElementById("bc-note");
+        document.getElementById("bc-check-btn").addEventListener("click", () => {
+          const api = typeof BroadcastChannel === "function";
+          const cNull = new BroadcastChannel(null);
+          const cNum = new BroadcastChannel(123);
+          const names = `${cNull.name}/${cNum.name}`;
+          cNull.close();
+          cNum.close();
+
+          const closedErrs = [];
+          for (const v of ["", Symbol()]) {
+            try {
+              cNull.postMessage(v);
+              closedErrs.push("ok");
+            } catch (e) {
+              closedErrs.push(e.name);
+            }
+          }
+
+          const order = [];
+          const c1 = new BroadcastChannel("demo-order");
+          const c2 = new BroadcastChannel("demo-order");
+          const c3 = new BroadcastChannel("demo-order");
+          c1.onmessage = (ev) => order.push(`c1:${ev.data}:${ev.origin}`);
+          c2.onmessage = () => order.push("c2-self!");
+          c3.onmessage = (ev) => {
+            order.push(`c3:${ev.data}:${ev.origin}`);
+            c1.close();
+            c2.close();
+            c3.close();
+
+            const wb = new BroadcastChannel("demo-worker");
+            const workerSrc = `
+              const wbc = new BroadcastChannel("demo-worker");
+              wbc.onmessage = (e) => {
+                if (e.data === "ping") wbc.postMessage("pong:" + e.origin);
+              };
+              wbc.postMessage("up");
+            `;
+            const blobUrl = URL.createObjectURL(
+              new Blob([workerSrc], { type: "application/javascript" })
+            );
+            const worker = new Worker(blobUrl);
+            wb.onmessage = (wev) => {
+              if (wev.data === "up") {
+                wb.postMessage("ping");
+              } else {
+                const workerResult = `${wev.data}`;
+                wb.close();
+                worker.terminate();
+                URL.revokeObjectURL(blobUrl);
+                note.textContent =
+                  `api=${api}, names=${names}, order=${order.join(",")}, worker=${workerResult}, closed=${closedErrs.join("/")}`;
+              }
+            };
+          };
+          c2.postMessage("hi");
+        });
+
+        const liveNote = document.getElementById("bc-live-note");
+        let liveSender = null;
+        let liveReceiver = null;
+        let count = 0;
+        document.getElementById("bc-send-btn").addEventListener("click", () => {
+          if (!liveSender) {
+            liveReceiver = new BroadcastChannel("demo-live");
+            liveSender = new BroadcastChannel("demo-live");
+            liveReceiver.onmessage = (ev) => {
+              count += 1;
+              liveNote.textContent = `Received #${count}: ${ev.data} (origin=${ev.origin})`;
+            };
+          }
+          liveSender.postMessage(document.getElementById("bc-msg").value);
+        });
+      })();
+    </script>
     <div class="script form-demo validation-demo" id="form-validation-demo">
       <p>Constraint validation: submit while empty to block submission, focus the required field,
          and apply <code>:user-invalid</code>; enter three uppercase letters to match

@@ -1,12 +1,12 @@
 # RFC 0202：`BroadcastChannel`
 
 - 開始日期：2026-12-12
-- 狀態：🚧 已排程：2026-12-12
+- 狀態：✅ 已完成：2026-12-12
 - 細節：無
 
 ## 摘要
 
-為 machopo 實作 WHATWG HTML §9.5 的 `BroadcastChannel` 介面，僅對 JavaScript 暴露於 `Window`、`DedicatedWorker` 與 `SharedWorker`（`[Exposed=(Window, Worker)]`，不限 `[SecureContext]`，不擴充 `dom_wasm` WIT），全程純 safe Rust、零新增 `unsafe` 與外部 crate、不動 `crates/ipc` 與 `crates/bindings`。核心設計採 Browser 端 `StoragePartition` 持有的 `BroadcastChannelService`（於 `IoThreadHost` 直接路由、不繞經 UI thread），以 3-tuple `site::StorageKey`（含第三方 storage partitioning 與 `Origin::Opaque` 唯一識別）及 `name` 分區並依註冊順序廣播；複用既有控制通道、`protocol::blob`（`ResolvedBlobs` + `LiveRendererGate::export_blobs_and_send` 1 對 N fan-out）與 `BigBuffer`（含跨進程 `ClonedImageBitmap` 支援），另於 renderer 進程內以 `LocalBroadcastAttachments` 側表搭配同 FIFO 通道 `ReleaseLocalAttachment` 保留不可跨進程的 `SharedArrayBuffer`／`WebAssembly.Module`（以及零拷貝 `ImageBitmap`／`BlobData`），確保同 `AgentCluster`（Window ↔ 同源 iframe ↔ DedicatedWorker）正確共享、跨 `AgentCluster`（跨分頁／SharedWorker）觸發 `messageerror`；同步修正 `Worker::for_child` 對非 `data:` opaque owner 的 origin 繼承、隔離借用父 loader 的沙盒初始 `about:blank`，並補上 `WorkerGlobalScope.close()` 的同步關閉旗標；GC 保活依 HTML §9.5 採條件式強參考（僅在未關閉且有 `message`／`messageerror` listener 時由 `ExecutionContext` 保活），分 2 段完成並納管上游 `webmessaging/broadcastchannel/` 與收斂 19 份既有受影響 WPT metadata。
+為 machopo 實作 WHATWG HTML §9.5 的 `BroadcastChannel` 介面，僅對 JavaScript 暴露於 `Window`、`DedicatedWorker` 與 `SharedWorker`（`[Exposed=(Window, Worker)]`，不限 `[SecureContext]`，不擴充 `dom_wasm` WIT），全程純 safe Rust、零新增 `unsafe` 與外部 crate、不動 `crates/ipc` 與 `crates/bindings`。核心設計採 Browser 端 `StoragePartition` 持有的 `BroadcastChannelService`（於 `IoThreadHost` 直接路由、不繞經 UI thread），以 3-tuple `site::StorageKey`（含第三方 storage partitioning 與 `Origin::Opaque` 唯一識別）及 `name` 分區並依註冊順序廣播；複用既有控制通道、`protocol::blob`（`ResolvedBlobs` + `LiveRendererGate::export_blobs_and_send` 1 對 N fan-out）與 `BigBuffer`（含跨進程 `ClonedImageBitmap` 支援），另於 renderer 進程內以 `LocalBroadcastAttachments` 側表搭配同 FIFO 通道 `ReleaseLocalAttachment` 保留不可跨進程的 `SharedArrayBuffer`／`WebAssembly.Module`（以及零拷貝 `ImageBitmap`／`BlobData`），確保同 `AgentCluster`（Window ↔ 同源 iframe ↔ DedicatedWorker）正確共享、跨 `AgentCluster`（跨分頁／SharedWorker）觸發 `messageerror`；同步修正 `Worker::for_child` 對非 `data:` opaque owner 的 origin 繼承、隔離借用父 loader 的沙盒初始 `about:blank`，並補上 `WorkerGlobalScope.close()` 的同步關閉旗標；GC 保活依 HTML §9.5 採條件式強參考（僅在未關閉且有 `message`／`messageerror` listener 時由 `ExecutionContext` 保活）。驗收與測試結果見 [progress.md](progress.md)，剩餘限制記於 [docs/limitations.md](../../docs/limitations.md)。
 
 ## 動機
 
@@ -120,8 +120,8 @@ RendererSender::send (task_queue.rs)
   - `browser`：`BroadcastChannelService` 的 `(StorageKey, name)` 隔離、建立順序 fan-out、排除發送端、opaque origin 隔離、`Worker::for_child` 繼承、`ResolvedBlobs` 1 對 N export refcount 守恆、`BadMessage` 與斷線／worker 清理。
   - `dom_api`／`dom_js`：建構子參數轉換、關閉後 `InvalidStateError`（優先於 `DataCloneError`）、`close()` 抑制已排隊任務、條件式 GC 回收與保活、`StructuredSerialize`（含 `Blob`/`File`/`CryptoKey`/`ImageBitmap`/`SharedArrayBuffer`/`WebAssembly.Module`）、跨 `AgentCluster` `messageerror`、detached iframe 與 worker `self.close()`。
   - `shell` 真跨行程整合測試：多 tab 跨行程廣播、DedicatedWorker／SharedWorker 跨行程廣播、`SharedArrayBuffer` 同 `AgentCluster` 成功＋跨 `AgentCluster` `messageerror`、跨行程大 `Blob`（`> 64 KiB`）與 `ImageBitmap`、第三方 storage partitioning（含 A→B→A）與 opaque origin（`data:` iframe + `blob:` worker）。
-- **Mutation test**：針對 `protocol`、`browser`、`dom`、`dom_api`、`dom_js`、`renderer` 關鍵不變式撰寫暫存 `mutants-1.toml` 並達成 100% 抓到（完成時刪除）。
-- **上游 WPT 與情境**：納管 `webmessaging/broadcastchannel/`、收斂既有 19 份受影響 `.ini`，並補上 `about:demo` `#broadcast-channel-demo` 與 `broadcast-channel` 情境測試。
+- **Mutation test**：針對 `protocol`、`browser`、`dom`、`dom_js`、`renderer` 關鍵不變式執行突變測試（結果記於 [progress.md](progress.md)，暫存 spec 已於收尾時移除）。
+- **上游 WPT 與情境**：納管 `webmessaging/broadcastchannel/`、收斂受影響的既有 `.ini`，並補上 `about:demo` `#broadcast-channel-demo` 與 `broadcast-channel` 情境測試（含雙分頁跨視窗廣播）。
 
 ### 分階段
 
@@ -157,10 +157,12 @@ RendererSender::send (task_queue.rs)
 - **5A（2026-12-12）**：僅對 JS 暴露於 `Window`、`DedicatedWorker`、`SharedWorker`（`dom_wasm` WIT 零擴張），拆分為第 1 段（協議＋Browser＋DOM／renderer 端到端實作、測試與 mutation test）與第 2 段（WPT 納管、19 份既有 `.ini` 收斂、`about:demo`／情境與文件收尾）。不選同步擴充 WIT 或合併單段（5B）。
 - **1-1A（2026-12-12，第 1 段）**：所有合法 `postMessage` 均將可共享本機封包（`bytes`、`blobs`、`bitmaps`、`shared`、`wasm_modules`、`agent_cluster`）放入進程共用的 `LocalBroadcastAttachments` 側表並傳 `local_token: Some(tok)`；Browser 對與發送端同 `RendererId` 的收件者僅回帶 `local_token`（省略重複 `data`／`blobs`／`image_bitmaps` 與 `export_to_renderer` 配額往返），並於該次 fan-out 結尾在同一 FIFO 通道送出 `ReleaseLocalAttachment(tok)`。不選僅對 SAB／WasmModule 使用側表（1-1B）。
 - **1-2A（2026-12-12，第 1 段）**：`BroadcastChannelState` 持有不碰 GC heap 的輕量 thread-safe 關閉鉤子（共用 `Arc`），於無 listener 實例遭 GC 回收執行 `LocalExternal` `Drop` 時，若 `registered && !unregistered` 直接同步送出 `Unregister`（已由 `close()` 或 `abort_context` 取消者跳過）。不選 `dead` 佇列延後沖刷（1-2B）。
+- **2-1A（2026-12-12，第 2 段）**：在 `tests/wpt/include.txt` 整目錄納管 `webmessaging/broadcastchannel/`，對無 Service Worker 的 `.any.serviceworker.html` 與 `service-worker.https.html` 於 `tests/wpt/metadata/` 標 `disabled: service workers, which machopo doesn't have`；`cross-partition.https.tentative.html` 依實測決定（若第 5 子測於 iframe 內呼叫 `navigator.serviceWorker.register` 拋錯導致 long timeout 則標 `disabled`，前 4 種分區情境已由多行程整合測試守護），並實跑收斂所有既有受影響 `.ini`。不選放任 long timeout 空等（2-1B）或逐檔條列（2-1C）。
+- **2-2A（2026-12-12，第 2 段）**：於 `resources/demo.html` 新增離線自足 `#broadcast-channel-demo` 面板，並新增 `tests/scenarios/pages/broadcast-channel.html` 與 `tests/scenarios/broadcast-channel.txt` 驗證真實雙分頁跨視窗廣播、`e.origin`、關分頁清理與 `about:demo` 離線面板；收尾時移除暫存 mutation spec 並更新 `docs/` 與相關 crate `README.md`。不選僅測單頁 `about:demo`（2-2B）。
 
 ## 待決定
 
-各階段開始前視需要確認該段細部實作選擇（核心設計 1–5 已全部確認）。
+無（設計決定 `1A`–`5A`、`1-1A`–`1-2A` 與 `2-1A`–`2-2A` 皆已確認並完成實作）。
 
 ## 之後的可能
 

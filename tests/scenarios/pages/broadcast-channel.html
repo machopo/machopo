@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>BroadcastChannel Demo</title>
+<p id="state">connecting...</p>
+<p>
+  <button id="send" type="button">Send broadcast</button>
+  <button id="self-check" type="button">Local check</button>
+  <a id="open" href="broadcast-channel.html" target="_blank">Open second tab</a>
+</p>
+<script>
+  const state = document.getElementById("state");
+  const bc = new BroadcastChannel("scenario-tabs");
+  const barrier = new BroadcastChannel("scenario-tabs");
+  let lastRx = "";
+  let sent = 0;
+
+  bc.onmessage = (event) => {
+    if (String(event.data).startsWith("barrier:")) return;
+    if (event.data === "local-ok") {
+      state.textContent = `${lastRx}, local=ok`;
+      return;
+    }
+    lastRx = `rx=${event.data}, originOk=${event.origin === location.origin}`;
+    state.textContent = lastRx;
+  };
+
+  barrier.onmessage = (event) => {
+    if (event.data === "barrier:ready") {
+      barrier.close();
+      state.textContent = "ready";
+    }
+  };
+  bc.postMessage("barrier:ready");
+
+  document.getElementById("send").addEventListener("click", () => {
+    sent += 1;
+    bc.postMessage(`ping-${sent}`);
+    state.textContent = `sent=ping-${sent}`;
+  });
+
+  document.getElementById("self-check").addEventListener("click", () => {
+    const peer = new BroadcastChannel("scenario-tabs");
+    peer.postMessage("local-ok");
+    peer.close();
+  });
+</script>
