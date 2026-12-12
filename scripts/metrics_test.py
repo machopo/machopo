@@ -10,6 +10,7 @@ validation, chunk resume checks, and wptrunner CLI flag wiring.
 
 from __future__ import annotations
 
+import ast
 import gzip
 import http.client
 import importlib.util
@@ -1260,6 +1261,55 @@ sys.exit(2)
             self.assertFalse(res4["pushed"])
             self.assertIsNone(res4["release_action"])
             self.assertEqual(self._git(bare, "rev-parse", "refs/heads/main"), head_before_nopush)
+
+
+class RunEndedAndHelperContractTests(unittest.TestCase):
+    def test_run_ended_handles_complete_incomplete_and_truncated_logs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertFalse(metrics.run_ended(root / "missing.log"))
+
+            empty = root / "empty.log"
+            empty.write_text("\n  \n", encoding="utf-8")
+            self.assertFalse(metrics.run_ended(empty))
+
+            incomplete = root / "incomplete.log"
+            incomplete.write_text(
+                '{"action": "suite_start"}\n{"action": "test_start", "test": "/a.html"}\n{"action": "trun',
+                encoding="utf-8",
+            )
+            self.assertFalse(metrics.run_ended(incomplete))
+
+            complete = root / "complete.log"
+            complete.write_text(
+                '[1, 2, 3]\n{"action": "suite_start"}\n{"action": "suite_end"}\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(metrics.run_ended(complete))
+
+    def test_dynamically_loaded_script_attributes_exist(self):
+        tree = ast.parse((ROOT / "scripts" / "metrics.py").read_text(encoding="utf-8"))
+        loaders = {
+            "test_py": metrics.load_test_py(),
+            "ci_py": metrics.load_ci_py(),
+            "speedometer": metrics.load_speedometer_py(),
+        }
+        referenced: dict[str, set[str]] = {name: set() for name in loaders}
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in referenced
+            ):
+                referenced[node.value.id].add(node.attr)
+
+        for var_name, mod in loaders.items():
+            self.assertTrue(referenced[var_name], f"expected at least one attribute reference on {var_name}")
+            for attr in sorted(referenced[var_name]):
+                self.assertTrue(
+                    hasattr(mod, attr),
+                    f"scripts/metrics.py references `{var_name}.{attr}`, which does not exist on {mod.__name__}",
+                )
 
 
 if __name__ == "__main__":

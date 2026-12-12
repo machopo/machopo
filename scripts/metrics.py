@@ -1143,6 +1143,23 @@ def chunk_is_complete(
         return False
 
 
+def run_ended(raw_log: Path) -> bool:
+    """Whether wptrunner's raw log has the run's end (`suite_end`)."""
+    if not raw_log.is_file():
+        return False
+    with open(raw_log, encoding="utf-8") as log:
+        for line in log:
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(entry, dict) and entry.get("action") == "suite_end":
+                return True
+    return False
+
+
 def wpt_full_runner_cmd(
     *,
     python: Path,
@@ -1317,7 +1334,7 @@ def cmd_wpt_full(args: argparse.Namespace) -> int:
 
         raw_log = chunk_out / "raw.log"
         chunk_report = chunk_out / "wptreport.json"
-        ended = raw_log.is_file() and test_py.run_ended(raw_log)
+        ended = run_ended(raw_log)
         if rc != 0 or not ended or not chunk_report.is_file():
             print(
                 f"chunk {idx}/{total_chunks}: failed (rc={rc}, suite_end={ended}, "
