@@ -557,10 +557,25 @@ fn shadow_dispatched<'gc>(cx: &dom::Cx<'_, 'gc>, event: Gc<'gc, Event>, len: usi
     if clear {
         cx.set_event_target(event, None);
         cx.set_event_related_target(event, None);
+        // HTML §6.1.3: `ToggleEvent.source` retains legacy retargeting after
+        // dispatch inside a shadow tree even when `event.target` is cleared.
+        if let Some(src) = cx.toggle_event_source(event) {
+            let retargeted = cx.retarget(src, None);
+            cx.set_toggle_event_source(event, Some(retargeted));
+        }
     } else {
         cx.set_event_target(event, Some(last.target));
         if last.related.is_some() {
             cx.set_event_related_target(event, last.related);
+        }
+        if let Some(src) = cx.toggle_event_source(event) {
+            let retargeted = match last.target {
+                TargetRef::Node(against) => cx.retarget(src, Some(against)),
+                TargetRef::Window(_) | TargetRef::EventTarget(_) | TargetRef::WorkerGlobal(_) => {
+                    cx.retarget(src, None)
+                }
+            };
+            cx.set_toggle_event_source(event, Some(retargeted));
         }
     }
 }

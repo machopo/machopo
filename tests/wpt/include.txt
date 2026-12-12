@@ -7077,12 +7077,13 @@ inert/nested-inert-unfocusable.html
 
 # HTML `<dialog>` (`HTMLDialogElement`, top layer, `::backdrop`, `:modal`,
 # `<form method="dialog">`, `ToggleEvent`, `closedBy`, `Escape` / light dismiss,
-# and dialog focus management). Excludes tests requiring Popover API, CSS
-# `overlay`, Invoker Commands (`commandfor`/`command`), `moveBefore()`, touch
-# pointer actions, mouse-drag selection / `document.execCommand()` /
-# `contenteditable` typing, `<object>` / non-pseudo `content: url(...)`
-# replaced elements, `<frameset>`, the cross-frame focus restoration tentative
-# test, or the non-standard `dialog-close-via-attribute.tentative.html`.
+# dialog+popover interaction, and dialog focus management). Excludes tests
+# requiring CSS `overlay`, Invoker Commands (`commandfor`/`command`),
+# `moveBefore()`, touch pointer actions, mouse-drag selection /
+# `document.execCommand()` / `contenteditable` typing, `<object>` / non-pseudo
+# `content: url(...)` replaced elements, `<frameset>`, the cross-frame focus
+# restoration tentative test, or the non-standard
+# `dialog-close-via-attribute.tentative.html`.
 html/semantics/interactive-elements/the-dialog-element/abspos-dialog-layout.html
 html/semantics/interactive-elements/the-dialog-element/backdrop-descendant-selector.html
 html/semantics/interactive-elements/the-dialog-element/backdrop-dynamic-display-none.html
@@ -7137,6 +7138,8 @@ html/semantics/interactive-elements/the-dialog-element/dialog-open-add-closedby-
 html/semantics/interactive-elements/the-dialog-element/dialog-open-pseudo-invalidation.html
 html/semantics/interactive-elements/the-dialog-element/dialog-open.html
 html/semantics/interactive-elements/the-dialog-element/dialog-overlay-re-add-during-transition.html
+html/semantics/interactive-elements/the-dialog-element/dialog-popover-closedby-complex.html
+html/semantics/interactive-elements/the-dialog-element/dialog-popover-closedby-simple.html
 html/semantics/interactive-elements/the-dialog-element/dialog-remove-open-attr-crash.html
 html/semantics/interactive-elements/the-dialog-element/dialog-requestclose-2-crash.html
 html/semantics/interactive-elements/the-dialog-element/dialog-requestclose-2.html
@@ -7185,6 +7188,7 @@ html/semantics/interactive-elements/the-dialog-element/multiple-centered-dialogs
 html/semantics/interactive-elements/the-dialog-element/non-modal-canceling.html
 html/semantics/interactive-elements/the-dialog-element/non-modal-dialog-does-not-block-mouse-events.html
 html/semantics/interactive-elements/the-dialog-element/non-modal-dialog-layout.html
+html/semantics/interactive-elements/the-dialog-element/popover-dialog-does-not-block-mouse-events.html
 html/semantics/interactive-elements/the-dialog-element/remove-dialog-should-unblock-document.html
 html/semantics/interactive-elements/the-dialog-element/removed-element-is-removed-from-top-layer.html
 html/semantics/interactive-elements/the-dialog-element/show-modal-focusing-steps.html
@@ -7193,6 +7197,8 @@ html/semantics/interactive-elements/the-dialog-element/showmodal-shadow-sibling-
 html/semantics/interactive-elements/the-dialog-element/simulated-click-inert.html
 html/semantics/interactive-elements/the-dialog-element/submit-dialog-close-event.html
 html/semantics/interactive-elements/the-dialog-element/synthetic-click-inert.html
+html/semantics/interactive-elements/the-dialog-element/toggle-events.html
+html/semantics/interactive-elements/the-dialog-element/top-layer-backdrop-remove-add-ordering.html
 html/semantics/interactive-elements/the-dialog-element/top-layer-containing-block.html
 html/semantics/interactive-elements/the-dialog-element/top-layer-display-none.html
 html/semantics/interactive-elements/the-dialog-element/top-layer-nesting.html
@@ -7212,3 +7218,106 @@ html/semantics/interactive-elements/the-dialog-element/top-layer-remove-popover-
 html/semantics/interactive-elements/the-dialog-element/top-layer-stacking-correct-order-remove-readd.html
 html/semantics/interactive-elements/the-dialog-element/top-layer-stacking-dynamic.html
 html/semantics/interactive-elements/the-dialog-element/top-layer-stacking.tentative.html
+
+# HTML Popover API (`popover="auto"` / `"manual"`, `showPopover()` /
+# `hidePopover()` / `togglePopover()`, `popovertarget` / `popovertargetaction`
+# / `popoverTargetElement`, `:popover-open`, `::backdrop`, light dismiss,
+# `Escape` close requests, `beforetoggle` / `toggle` events, and invoker-scoped
+# sequential focus navigation). Excludes tests requiring `popover="hint"` /
+# `interestfor`, CSS Anchor Positioning, Invoker Commands
+# (`command`/`commandfor`), CSS `overlay`, WebDriver touch scroll / ARIA
+# `get_computed_role`, empty-inline `getClientRects()` boxes, or the tentative
+# post-`mouseup` ordering in `light-dismiss-event-ordering.tentative.html`.
+html/semantics/popovers/button-type-popovertarget.html
+html/semantics/popovers/chrome-392042073-crash.html
+html/semantics/popovers/hide-other-popover-side-effects.html
+html/semantics/popovers/imperative-invokers.html
+html/semantics/popovers/input-type-popovertarget.html
+html/semantics/popovers/invoker-show-crash.html
+html/semantics/popovers/label-in-invoker.html
+html/semantics/popovers/light-dismiss-event-ordering.html
+html/semantics/popovers/light-dismiss-remove-target.html
+html/semantics/popovers/popover-active-document.html
+html/semantics/popovers/popover-alignment-001.html
+html/semantics/popovers/popover-and-svg.html
+html/semantics/popovers/popover-appearance.html
+html/semantics/popovers/popover-auto-reentrant-crash.html
+html/semantics/popovers/popover-backdrop-appearance.html
+html/semantics/popovers/popover-beforetoggle-change-type-crash.html
+html/semantics/popovers/popover-beforetoggle-opening-event.html
+html/semantics/popovers/popover-change-type.html
+html/semantics/popovers/popover-checkbox-backdrop.html
+html/semantics/popovers/popover-close-request.html
+html/semantics/popovers/popover-dialog-appearance.html
+html/semantics/popovers/popover-document-open.html
+html/semantics/popovers/popover-events.html
+html/semantics/popovers/popover-focus-2.html
+html/semantics/popovers/popover-focus-3.html
+html/semantics/popovers/popover-focus-4.html
+html/semantics/popovers/popover-focus-5.html
+html/semantics/popovers/popover-focus-across-slot.html
+html/semantics/popovers/popover-focus-blur-crash.html
+html/semantics/popovers/popover-focus-form-control.html
+html/semantics/popovers/popover-focus-harness.html
+html/semantics/popovers/popover-focus-inert-invoker.html
+html/semantics/popovers/popover-focus-inside-shadow-dom.html
+html/semantics/popovers/popover-focus-inside-slot.html
+html/semantics/popovers/popover-focus-invoker-inside-popover.html
+html/semantics/popovers/popover-focus-invoker-with-children.tentative.html
+html/semantics/popovers/popover-focus-overflow-visible.html
+html/semantics/popovers/popover-focus-previous-crash.html
+html/semantics/popovers/popover-focus-slotted.html
+html/semantics/popovers/popover-focus-tabindex.html
+html/semantics/popovers/popover-focus.html
+html/semantics/popovers/popover-hidden-appearance.html
+html/semantics/popovers/popover-hidden-display.html
+html/semantics/popovers/popover-hover-active-ancestors.html
+html/semantics/popovers/popover-iframe-backdrop.html
+html/semantics/popovers/popover-img-backdrop.html
+html/semantics/popovers/popover-inside-display-none.html
+html/semantics/popovers/popover-invoker-reset.html
+html/semantics/popovers/popover-invoking-attribute.html
+html/semantics/popovers/popover-light-dismiss-contextmenu.html
+html/semantics/popovers/popover-light-dismiss-disabled-button.html
+html/semantics/popovers/popover-light-dismiss-flat-tree-nested.html
+html/semantics/popovers/popover-light-dismiss-flat-tree.html
+html/semantics/popovers/popover-light-dismiss-input-button.html
+html/semantics/popovers/popover-light-dismiss-input-text.html
+html/semantics/popovers/popover-light-dismiss-on-scroll.html
+html/semantics/popovers/popover-light-dismiss-scroll-within.html
+html/semantics/popovers/popover-light-dismiss.html
+html/semantics/popovers/popover-manual-hide-does-not-close-auto.html
+html/semantics/popovers/popover-manual-reentrant-crash.html
+html/semantics/popovers/popover-move-documents.html
+html/semantics/popovers/popover-nested-in-button.html
+html/semantics/popovers/popover-not-keyboard-focusable.html
+html/semantics/popovers/popover-open-display.html
+html/semantics/popovers/popover-open-in-beforetoggle.html
+html/semantics/popovers/popover-open-overflow-display-2.html
+html/semantics/popovers/popover-open-overflow-display.tentative.html
+html/semantics/popovers/popover-progress-backdrop.html
+html/semantics/popovers/popover-removal-2.html
+html/semantics/popovers/popover-removal.html
+html/semantics/popovers/popover-remove-attribute-during-focusing-steps.html
+html/semantics/popovers/popover-remove-reentrant-crash.html
+html/semantics/popovers/popover-root-crash.html
+html/semantics/popovers/popover-self-invoke.html
+html/semantics/popovers/popover-shadow-dom.html
+html/semantics/popovers/popover-shadowhost-focus-navigation.html
+html/semantics/popovers/popover-shadowhost-focus.html
+html/semantics/popovers/popover-show-after-show-crash.html
+html/semantics/popovers/popover-source-crash.html
+html/semantics/popovers/popover-stacking-context.html
+html/semantics/popovers/popover-stacking.html
+html/semantics/popovers/popover-synthetic-keydown.html
+html/semantics/popovers/popover-target-element-disabled.html
+html/semantics/popovers/popover-textarea-backdrop.html
+html/semantics/popovers/popover-toggle-source.html
+html/semantics/popovers/popover-top-layer-combinations.html
+html/semantics/popovers/popover-top-layer-interactions.html
+html/semantics/popovers/popover-top-layer-nesting.html
+html/semantics/popovers/popover-types.html
+html/semantics/popovers/popover-undefined-remove-crash.html
+html/semantics/popovers/popovertarget-reflection.html
+html/semantics/popovers/togglePopover.html
+html/semantics/popovers/toggleevent-interface.html

@@ -365,6 +365,11 @@ pub struct BrowserView {
     /// Window-wide popup blocker override set by automation
     /// (`Machopo.setBlockPopups`), applied to existing and newly opened tabs.
     block_popups_override: Option<bool>,
+    /// One-shot hint from `AutomationSession` when direct page key injection
+    /// (`Input.dispatchKeyEvent` or WebDriver `ElementSendKeys`) bypassed
+    /// `BrowserView::key`: wrap the next `TakeFocus` back into this tab
+    /// instead of moving focus to the address field.
+    wrap_next_take_focus: Option<TabId>,
 }
 
 impl BrowserView {
@@ -491,6 +496,7 @@ impl BrowserView {
             pressed_in_popup: false,
             popup_bubble: None,
             block_popups_override: None,
+            wrap_next_take_focus: None,
         }
     }
 
@@ -1044,6 +1050,9 @@ impl BrowserView {
         if self.hovered_web_view == Some(tab) {
             self.hovered_web_view = None;
         }
+        if self.wrap_next_take_focus == Some(tab) {
+            self.wrap_next_take_focus = None;
+        }
         // Back to the tab it was opened from, if it still is
         // (`DetermineNewSelectedIndex`); the tabs it opened forget it.
         let opener = self.openers.remove(&tab);
@@ -1161,6 +1170,9 @@ impl BrowserView {
         let contents = self.others.remove(index);
         if self.hovered_web_view == Some(tab) {
             self.hovered_web_view = None;
+        }
+        if self.wrap_next_take_focus == Some(tab) {
+            self.wrap_next_take_focus = None;
         }
         if self.captured == Some(Target::WebView(tab)) {
             self.captured = None;
@@ -1993,6 +2005,14 @@ impl BrowserView {
         self.keys_down_in_page.insert(input.physical);
     }
 
+    /// Marks `tab`'s next `TakeFocus` as originating from direct page key
+    /// injection (`Input.dispatchKeyEvent` or WebDriver `ElementSendKeys`),
+    /// which bypasses browser chrome, so sequential focus traversal wraps
+    /// within the page instead of trapping focus in the address field.
+    pub fn wrap_next_take_focus(&mut self, tab: TabId) {
+        self.wrap_next_take_focus = Some(tab);
+    }
+
     /// The page gave the focus back (`RendererHostMsg::TakeFocus`, Tab
     /// past its last or first focusable element): the address field takes
     /// it, as Chrome's toolbar does.
@@ -2216,6 +2236,13 @@ impl BrowserView {
             // (directly from main frame or bubbled out of an OOPIF).
             ContentsEvent::TakeFocus { reverse } => {
                 if let Some(tab) = tab {
+                    if self.wrap_next_take_focus == Some(tab) {
+                        self.wrap_next_take_focus = None;
+                        if let Some(contents) = self.contents_mut(tab) {
+                            contents.set_initial_focus(reverse);
+                        }
+                        return vec![(tab, RendererHostMsg::TakeFocus { reverse })];
+                    }
                     self.take_focus(tab);
                     self.sync_ui();
                     self.update();

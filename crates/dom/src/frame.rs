@@ -45,6 +45,10 @@ pub enum ElementChange {
     /// during post-insertion steps (HTML §4.2.5.1, Blink's
     /// `HTMLMetaElement::ProcessReferrerPolicyData`).
     MetaReferrer(NodeId),
+    /// An open popover's `popover` content attribute changed state or was
+    /// removed: HTML §6.12.1 runs the hide popover algorithm (with `beforetoggle`
+    /// and focus restoration) once the attribute mutation completes.
+    PopoverAttributeChanged(NodeId),
 }
 
 /// What happened to an `<iframe>`.

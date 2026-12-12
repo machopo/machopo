@@ -46,8 +46,9 @@ pub(crate) enum Activation {
     },
     /// A label, and the node the event was dispatched at.
     Label { target: NodeRoot },
-    /// A button that submits or resets its form owner.
-    Button,
+    /// A button that submits/resets its form owner or invokes a popover, plus
+    /// the original click target.
+    Button { target: NodeRoot },
     /// An `<a>` or `<area>` with an `href`.
     Hyperlink,
 }
@@ -64,7 +65,8 @@ pub(crate) fn has_activation_behavior<'gc>(cx: &ApiCx<'_, 'gc>, target: TargetRe
     };
     cx.input_has_activation_behavior(node)
         || cx.button_has_activation_behavior(node)
-        || cx.qualified_name(node) == Some(QualifiedName::html(local::LABEL))
+        || (cx.qualified_name(node) == Some(QualifiedName::html(local::LABEL))
+            && cx.label_control(node).is_some())
         || crate::hyperlink::is_hyperlink(cx, node)
 }
 
@@ -160,7 +162,9 @@ fn legacy_pre_activation<H: ScriptHost>(
                 indeterminate: state.indeterminate,
                 checked_radio: state.checked_radio.map(|radio| cx.root(radio)),
             },
-            _ => Activation::Button,
+            _ => Activation::Button {
+                target: target.clone(),
+            },
         }
     })
 }
@@ -215,7 +219,9 @@ fn activation_behavior<H: ScriptHost>(
         // it (capturing the `<input type=image>` click coordinate during
         // submission so `submit` listeners calling `new FormData(form, sub)`
         // observe it too).
-        Activation::Button => {
+        Activation::Button {
+            target: orig_target,
+        } => {
             enum ButtonAction {
                 None,
                 Reset(NodeRoot),
@@ -224,38 +230,56 @@ fn activation_behavior<H: ScriptHost>(
                     trusted: bool,
                     prev_coords: Option<(i32, i32)>,
                 },
+                Popover {
+                    target: NodeRoot,
+                    action: dom::PopoverTargetAction,
+                },
             }
             let action = host.mutate(|cx| {
                 let node = element.get(cx.gc);
                 if cx.is_disabled_form_control(node) {
                     return ButtonAction::None;
                 }
-                let Some(form) = cx.form_owner(node) else {
-                    return ButtonAction::None;
-                };
-                if cx.resets_form(node) {
-                    return if cx.window_of(cx.document_of(node)).is_some() {
-                        ButtonAction::Reset(cx.root(form))
-                    } else {
-                        ButtonAction::None
-                    };
+                if let Some(form) = cx.form_owner(node) {
+                    if cx.resets_form(node) {
+                        return if cx.window_of(cx.document_of(node)).is_some() {
+                            ButtonAction::Reset(cx.root(form))
+                        } else {
+                            ButtonAction::None
+                        };
+                    }
+                    if cx.is_submit_button(node) {
+                        let ev = event.get(cx.gc);
+                        let trusted = cx.event_flags(ev).trusted;
+                        let prev_coords = if cx.input_kind(node) == Some(InputKind::Image) {
+                            let prev = cx.input_selected_coordinate(node);
+                            let coords = image_button_coordinate(cx, node, ev);
+                            cx.set_input_selected_coordinate(node, coords);
+                            Some(prev)
+                        } else {
+                            None
+                        };
+                        return ButtonAction::Submit {
+                            form: cx.root(form),
+                            trusted,
+                            prev_coords,
+                        };
+                    }
                 }
-                if cx.is_submit_button(node) {
-                    let ev = event.get(cx.gc);
-                    let trusted = cx.event_flags(ev).trusted;
-                    let prev_coords = if cx.input_kind(node) == Some(InputKind::Image) {
-                        let prev = cx.input_selected_coordinate(node);
-                        let coords = image_button_coordinate(cx, node, ev);
-                        cx.set_input_selected_coordinate(node, coords);
-                        Some(prev)
-                    } else {
-                        None
-                    };
-                    return ButtonAction::Submit {
-                        form: cx.root(form),
-                        trusted,
-                        prev_coords,
-                    };
+                if let Some(target) = cx.popover_invoker_target(node) {
+                    let orig = orig_target.get(cx.gc);
+                    // HTML §4.10.6: if the target popover is nested inside the
+                    // invoker button and the click originated inside that
+                    // popover, do not re-invoke it.
+                    let click_inside_nested_popover = !Gc::ptr_eq(node, target)
+                        && crate::dialog::is_flat_tree_inclusive_descendant(cx, target, node)
+                        && crate::dialog::is_flat_tree_inclusive_descendant(cx, orig, target);
+                    if !click_inside_nested_popover {
+                        return ButtonAction::Popover {
+                            target: cx.root(target),
+                            action: cx.popover_target_action(node),
+                        };
+                    }
                 }
                 ButtonAction::None
             });
@@ -273,6 +297,9 @@ fn activation_behavior<H: ScriptHost>(
                             cx.set_input_selected_coordinate(element.get(cx.gc), prev);
                         });
                     }
+                }
+                ButtonAction::Popover { target, action } => {
+                    crate::popover::invoke_popover_target(host, element, &target, action);
                 }
             }
         }

@@ -61,6 +61,59 @@ impl DialogClosedBy {
     }
 }
 
+/// Computed `popover` attribute state of an HTML element (HTML §6.12.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopoverState {
+    None,
+    Auto,
+    Manual,
+}
+
+impl PopoverState {
+    pub fn from_attribute(value: Option<&str>) -> Self {
+        match value {
+            None => Self::None,
+            Some(v) if v.is_empty() || v.eq_ignore_ascii_case("auto") => Self::Auto,
+            // Invalid value default is "manual" (HTML §6.12.1).
+            Some(_) => Self::Manual,
+        }
+    }
+
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Auto => Some("auto"),
+            Self::Manual => Some("manual"),
+        }
+    }
+}
+
+/// Computed `popovertargetaction` attribute state (HTML §6.12.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopoverTargetAction {
+    Toggle,
+    Show,
+    Hide,
+}
+
+impl PopoverTargetAction {
+    pub fn from_attribute(value: Option<&str>) -> Self {
+        match value {
+            Some(v) if v.eq_ignore_ascii_case("show") => Self::Show,
+            Some(v) if v.eq_ignore_ascii_case("hide") => Self::Hide,
+            _ => Self::Toggle,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Toggle => "toggle",
+            Self::Show => "show",
+            Self::Hide => "hide",
+        }
+    }
+}
+
 /// Readonly payload attached to `Event::data` for `ToggleEvent` (HTML §6.1.3 /
 /// Blink's `ToggleEvent`).
 #[derive(GcObject)]
@@ -191,6 +244,22 @@ impl CloseWatcherStack {
             .and_then(|group| group.last())
             .map(|entry| (entry.id, entry.target, entry.enabled))
     }
+
+    /// Returns the topmost `Dialog` entry in the stack, skipping over any
+    /// `Popover` entries above it (used on `pointerdown` so a dialog under an
+    /// auto popover can still be light-dismissed once that popover dismisses
+    /// on `pointerup`, while an inner `closedby="none"` dialog still blocks an
+    /// outer `closedby="any"` dialog).
+    fn topmost_dialog_entry(&self) -> Option<CloseWatcherEntryInfo> {
+        for group in self.groups.iter().rev() {
+            for entry in group.iter().rev() {
+                if matches!(entry.target, CloseWatcherTarget::Dialog(_)) {
+                    return Some((entry.id, entry.target, entry.enabled));
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Lazily allocated per-element top layer / dialog / popover state attached to
@@ -200,26 +269,63 @@ pub(crate) struct TopLayerData {
     pub(crate) in_top_layer: Cell<bool>,
     pub(crate) is_modal: Cell<bool>,
     pub(crate) popover_open: Cell<bool>,
+    /// Whether the currently open popover was opened in `"auto"` state (tracked
+    /// independently of live attribute value so attribute mutations still hide
+    /// from `DocumentData::auto_popover_list`).
+    pub(crate) popover_opened_as_auto: Cell<bool>,
+    /// Re-entrancy guard while a popover is running `showPopover`/`hidePopover`
+    /// `beforetoggle` steps.
+    pub(crate) popover_showing_or_hiding: Cell<bool>,
+    /// Invoker element (`source` or button) that opened this popover.
+    pub(crate) popover_invoker: Member<Node>,
+    /// Explicitly set IDL `popoverTargetElement` reference (HTML §2.6.1.1).
+    pub(crate) explicit_popover_target: Member<Node>,
+    /// Guard so setting `popovertarget=""` from `set_explicit_popover_target`
+    /// does not clear `explicit_popover_target`.
+    pub(crate) setting_explicit_popover_target: Cell<bool>,
     /// `<dialog>`'s `returnValue` (HTML §4.11.4).
     pub(crate) return_value: LocalExternal<RefCell<DomString>>,
-    /// Element focused before `<dialog>` / popover opened (cleared on close or
+    /// Element focused before `<dialog>` opened (cleared on close or
     /// disconnect).
     pub(crate) previously_focused: Member<Node>,
-    /// Original `oldState` of a queued coalesced `toggle` event task
+    /// Element focused before popover opened (kept separate from `<dialog>` so
+    /// a `<dialog popover>` does not clobber its dialog focus target).
+    pub(crate) popover_previously_focused: Member<Node>,
+    /// Original `oldState` of a queued coalesced `<dialog>` `toggle` event task
     /// (0 = none, 1 = Closed, 2 = Open).
     pub(crate) pending_toggle_old_state: Cell<u8>,
-    /// Latest `newState` of a queued coalesced `toggle` event task
+    /// Latest `newState` of a queued coalesced `<dialog>` `toggle` event task
     /// (0 = none, 1 = Closed, 2 = Open).
     pub(crate) pending_toggle_new_state: Cell<u8>,
-    /// Latest `source` element of a queued coalesced `toggle` event task.
+    /// Latest `source` element of a queued coalesced `<dialog>` `toggle` task.
     pub(crate) pending_toggle_source: Member<Node>,
-    /// Monotonic generation identifying the latest queued `toggle` task.
+    /// Monotonic generation identifying the latest queued `<dialog>` `toggle` task.
     pub(crate) pending_toggle_generation: Cell<u64>,
-    /// Active close-watcher entry ID in `DocumentData::close_watchers` (0 = none).
+    /// Original `oldState` of a queued coalesced popover `toggle` event task
+    /// (kept separate from `<dialog>` per HTML §6.12.2 / §4.11.4).
+    pub(crate) pending_popover_toggle_old_state: Cell<u8>,
+    /// Latest `newState` of a queued coalesced popover `toggle` event task.
+    pub(crate) pending_popover_toggle_new_state: Cell<u8>,
+    /// Latest `source` element of a queued coalesced popover `toggle` task.
+    pub(crate) pending_popover_toggle_source: Member<Node>,
+    /// Monotonic generation identifying the latest queued popover `toggle` task.
+    pub(crate) pending_popover_toggle_generation: Cell<u64>,
+    /// Active `<dialog>` close-watcher entry ID in `DocumentData::close_watchers` (0 = none).
     pub(crate) close_watcher_id: Cell<u64>,
+    /// Active popover close-watcher entry ID in `DocumentData::close_watchers` (0 = none).
+    pub(crate) popover_close_watcher_id: Cell<u64>,
     /// Re-entrancy guard while `<dialog>.requestClose()` is dispatching `cancel`.
     pub(crate) requesting_close: Cell<bool>,
 }
+
+/// High-bit tag distinguishing popover `toggle` task tokens from `<dialog>`
+/// `toggle` task tokens in `ElementTaskKind::Toggle(u64)`.
+const POPOVER_TOGGLE_BIT: u64 = 1 << 63;
+/// Secondary tag for a non-coalesced popover `toggle` task queued after the
+/// `popover` attribute was removed (carries `(old, new)` inline so a
+/// subsequent `showPopover()` task does not overwrite it).
+const DETACHED_TOGGLE_BIT: u64 = 1 << 62;
+const TOGGLE_GEN_MASK: u64 = !(POPOVER_TOGGLE_BIT | DETACHED_TOGGLE_BIT);
 
 impl<'gc> Cx<'_, 'gc> {
     fn top_layer_data(&self, element: NodeRef<'gc>) -> Gc<'gc, TopLayerData> {
@@ -234,13 +340,24 @@ impl<'gc> Cx<'_, 'gc> {
                 in_top_layer: Cell::new(false),
                 is_modal: Cell::new(false),
                 popover_open: Cell::new(false),
+                popover_opened_as_auto: Cell::new(false),
+                popover_showing_or_hiding: Cell::new(false),
+                popover_invoker: None,
+                explicit_popover_target: None,
+                setting_explicit_popover_target: Cell::new(false),
                 return_value: LocalExternal::new(RefCell::new(DomString::new(""))),
                 previously_focused: None,
+                popover_previously_focused: None,
                 pending_toggle_old_state: Cell::new(0),
                 pending_toggle_new_state: Cell::new(0),
                 pending_toggle_source: None,
                 pending_toggle_generation: Cell::new(0),
+                pending_popover_toggle_old_state: Cell::new(0),
+                pending_popover_toggle_new_state: Cell::new(0),
+                pending_popover_toggle_source: None,
+                pending_popover_toggle_generation: Cell::new(0),
                 close_watcher_id: Cell::new(0),
+                popover_close_watcher_id: Cell::new(0),
                 requesting_close: Cell::new(false),
             },
         );
@@ -300,6 +417,18 @@ impl<'gc> Cx<'_, 'gc> {
         data.source.get(self.gc)
     }
 
+    /// Updates `ToggleEvent.source` (used for legacy post-dispatch shadow
+    /// retargeting).
+    pub fn set_toggle_event_source(&self, event: Gc<'gc, Event>, source: Option<NodeRef<'gc>>) {
+        if let Some(data) = event
+            .data
+            .get(self.gc)
+            .and_then(|d| d.downcast::<ToggleEventData>())
+        {
+            data.source.set(self.gc, source);
+        }
+    }
+
     // --- Dialog / Popover per-element state ----------------------------------
 
     /// `<dialog>.returnValue` (empty string if never set).
@@ -339,7 +468,7 @@ impl<'gc> Cx<'_, 'gc> {
             .get(self.gc)
     }
 
-    /// Stores (or clears) the previously-focused element for `element`.
+    /// Stores (or clears) the previously-focused element for `<dialog>`.
     pub fn set_previously_focused(&self, element: NodeRef<'gc>, target: Option<NodeRef<'gc>>) {
         if target.is_none() && self.existing_top_layer_data(element).is_none() {
             return;
@@ -349,9 +478,31 @@ impl<'gc> Cx<'_, 'gc> {
             .set(self.gc, target);
     }
 
-    /// Starts or coalesces a queued `toggle` task for `element`. If a task is
-    /// already pending, preserves its original `oldState`, updates `newState`
-    /// and `source`, and bumps generation so earlier queued tasks become no-ops.
+    /// Returns the live previously-focused element stored for a popover, if any.
+    pub fn popover_previously_focused(&self, element: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        self.existing_top_layer_data(element)?
+            .popover_previously_focused
+            .get(self.gc)
+    }
+
+    /// Stores (or clears) the previously-focused element for a popover.
+    pub fn set_popover_previously_focused(
+        &self,
+        element: NodeRef<'gc>,
+        target: Option<NodeRef<'gc>>,
+    ) {
+        if target.is_none() && self.existing_top_layer_data(element).is_none() {
+            return;
+        }
+        self.top_layer_data(element)
+            .popover_previously_focused
+            .set(self.gc, target);
+    }
+
+    /// Starts or coalesces a queued `<dialog>` `toggle` task for `element`. If a
+    /// task is already pending, preserves its original `oldState`, updates
+    /// `newState` and `source`, and bumps generation so earlier queued tasks
+    /// become no-ops.
     pub fn begin_toggle_task(
         &self,
         element: NodeRef<'gc>,
@@ -369,13 +520,13 @@ impl<'gc> Cx<'_, 'gc> {
         };
         data.pending_toggle_new_state.set(new_state.to_u8());
         data.pending_toggle_source.set(self.gc, source);
-        let generation = data.pending_toggle_generation.get().wrapping_add(1);
+        let generation = data.pending_toggle_generation.get().wrapping_add(1) & !POPOVER_TOGGLE_BIT;
         data.pending_toggle_generation.set(generation);
         (effective_old, generation)
     }
 
-    /// Queues (or coalesces) an element task to fire a `ToggleEvent("toggle")`
-    /// on `element` in its document's window.
+    /// Queues (or coalesces) a `<dialog>` element task to fire a
+    /// `ToggleEvent("toggle")` on `element` in its document's window.
     pub fn queue_toggle_event_task(
         &self,
         element: NodeRef<'gc>,
@@ -396,15 +547,110 @@ impl<'gc> Cx<'_, 'gc> {
         );
     }
 
-    /// Claims a queued `toggle` task if `generation` is still the latest one
-    /// for `element`, returning `(oldState, newState, source)`.
+    /// Increments `document`'s active popover-hide `beforetoggle` nesting depth.
+    pub fn enter_popover_hide(&self, document: NodeRef<'gc>) {
+        let doc_data = self.ensure_document_data(document);
+        doc_data
+            .popover_hide_depth
+            .set(doc_data.popover_hide_depth.get().saturating_add(1));
+    }
+
+    /// Decrements `document`'s active popover-hide `beforetoggle` nesting depth.
+    pub fn leave_popover_hide(&self, document: NodeRef<'gc>) {
+        if let Some(doc_data) = self.document_data(document) {
+            doc_data
+                .popover_hide_depth
+                .set(doc_data.popover_hide_depth.get().saturating_sub(1));
+        }
+    }
+
+    /// Whether `document` is currently firing a closing popover `beforetoggle`.
+    pub fn is_hiding_popover(&self, document: NodeRef<'gc>) -> bool {
+        self.document_data(document)
+            .is_some_and(|doc_data| doc_data.popover_hide_depth.get() > 0)
+    }
+
+    /// Queues (or coalesces) a popover element task to fire a
+    /// `ToggleEvent("toggle")` on `element` in its document's window (tracked
+    /// separately from `<dialog>`'s toggle task tracker).
+    pub fn queue_popover_toggle_event_task(
+        &self,
+        element: NodeRef<'gc>,
+        old_state: ToggleState,
+        new_state: ToggleState,
+        source: Option<NodeRef<'gc>>,
+    ) {
+        let Some(window) = self.window_of(self.document_of(element)) else {
+            return;
+        };
+        let data = self.top_layer_data(element);
+        if self.popover_state(element) == PopoverState::None {
+            // Once the `popover` attribute is gone, detach this task from the
+            // coalescing tracker so an outer `showPopover()` step finishing
+            // after `focus_popover` still fires its own toggle event second.
+            let effective_old =
+                ToggleState::from_u8(data.pending_popover_toggle_old_state.replace(0))
+                    .unwrap_or(old_state);
+            data.pending_popover_toggle_new_state.set(0);
+            data.pending_popover_toggle_source.set(self.gc, None);
+            let generation =
+                data.pending_popover_toggle_generation.get().wrapping_add(1) & TOGGLE_GEN_MASK;
+            data.pending_popover_toggle_generation.set(generation);
+            let token = POPOVER_TOGGLE_BIT
+                | DETACHED_TOGGLE_BIT
+                | u64::from(effective_old.to_u8())
+                | (u64::from(new_state.to_u8()) << 4);
+            self.push_element_task(
+                window,
+                element,
+                names::event::TOGGLE,
+                crate::window::TOGGLE_EVENT,
+                token,
+            );
+            return;
+        }
+        if ToggleState::from_u8(data.pending_popover_toggle_old_state.get()).is_none() {
+            data.pending_popover_toggle_old_state.set(old_state.to_u8());
+        }
+        data.pending_popover_toggle_new_state.set(new_state.to_u8());
+        data.pending_popover_toggle_source.set(self.gc, source);
+        let generation =
+            data.pending_popover_toggle_generation.get().wrapping_add(1) & TOGGLE_GEN_MASK;
+        data.pending_popover_toggle_generation.set(generation);
+        self.push_element_task(
+            window,
+            element,
+            names::event::TOGGLE,
+            crate::window::TOGGLE_EVENT,
+            generation | POPOVER_TOGGLE_BIT,
+        );
+    }
+
+    /// Claims a queued `toggle` task (dialog or popover) if `token` is still
+    /// the latest one for `element`, returning `(oldState, newState, source)`.
     pub fn take_toggle_task(
         &self,
         element: NodeRef<'gc>,
-        generation: u64,
+        token: u64,
     ) -> Option<(ToggleState, ToggleState, Option<NodeRef<'gc>>)> {
+        if token & DETACHED_TOGGLE_BIT != 0 {
+            let old = ToggleState::from_u8(u8::try_from(token & 0xF).ok()?)?;
+            let new = ToggleState::from_u8(u8::try_from((token >> 4) & 0xF).ok()?)?;
+            return Some((old, new, None));
+        }
         let data = self.existing_top_layer_data(element)?;
-        if data.pending_toggle_generation.get() != generation {
+        if token & POPOVER_TOGGLE_BIT != 0 {
+            let generation = token & TOGGLE_GEN_MASK;
+            if data.pending_popover_toggle_generation.get() != generation {
+                return None;
+            }
+            let old = ToggleState::from_u8(data.pending_popover_toggle_old_state.replace(0))?;
+            let new = ToggleState::from_u8(data.pending_popover_toggle_new_state.replace(0))?;
+            let source = data.pending_popover_toggle_source.get(self.gc);
+            data.pending_popover_toggle_source.set(self.gc, None);
+            return Some((old, new, source));
+        }
+        if data.pending_toggle_generation.get() != token {
             return None;
         }
         let old = ToggleState::from_u8(data.pending_toggle_old_state.replace(0))?;
@@ -504,12 +750,44 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// Destroys `element`'s active close watcher in `document`, if any.
+    /// Destroys `element`'s active `<dialog>` close watcher in `document`, if any.
     pub fn destroy_close_watcher(&self, document: NodeRef<'gc>, element: NodeRef<'gc>) {
         let Some(data) = self.existing_top_layer_data(element) else {
             return;
         };
         let id = data.close_watcher_id.replace(0);
+        if id == 0 {
+            return;
+        }
+        if let Some(doc_data) = self.document_data(document) {
+            doc_data.close_watchers.borrow_mut().destroy(id);
+        }
+    }
+
+    /// Establishes a popover close watcher for `element` in `document` (kept
+    /// separate from `<dialog>`'s close watcher on `<dialog popover>`).
+    pub fn establish_popover_close_watcher(
+        &self,
+        document: NodeRef<'gc>,
+        element: NodeRef<'gc>,
+    ) -> u64 {
+        self.destroy_popover_close_watcher(document, element);
+        let doc_data = self.ensure_document_data(document);
+        let target = CloseWatcherTarget::Popover(self.node_id(element));
+        let id = doc_data.close_watchers.borrow_mut().establish(target, true);
+        self.top_layer_data(element)
+            .popover_close_watcher_id
+            .set(id);
+        self.see(crate::form::TOP_LAYER_SEEN);
+        id
+    }
+
+    /// Destroys `element`'s active popover close watcher in `document`, if any.
+    pub fn destroy_popover_close_watcher(&self, document: NodeRef<'gc>, element: NodeRef<'gc>) {
+        let Some(data) = self.existing_top_layer_data(element) else {
+            return;
+        };
+        let id = data.popover_close_watcher_id.replace(0);
         if id == 0 {
             return;
         }
@@ -542,6 +820,16 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn topmost_close_watcher(&self, document: NodeRef<'gc>) -> Option<CloseWatcherEntryInfo> {
         let doc_data = self.document_data(document)?;
         doc_data.close_watchers.borrow().topmost_entry()
+    }
+
+    /// Returns the topmost `Dialog` close-watcher entry in `document` (skipping
+    /// any `Popover` watchers above it).
+    pub fn topmost_dialog_close_watcher(
+        &self,
+        document: NodeRef<'gc>,
+    ) -> Option<CloseWatcherEntryInfo> {
+        let doc_data = self.document_data(document)?;
+        doc_data.close_watchers.borrow().topmost_dialog_entry()
     }
 
     /// Ensures a connected open `<dialog>` has an active close watcher matching
@@ -580,12 +868,14 @@ impl<'gc> Cx<'_, 'gc> {
         if let Some(data) = self.existing_top_layer_data(dialog) {
             data.previously_focused.set(self.gc, None);
             data.requesting_close.set(false);
-            if data.in_top_layer.get() {
-                let _ = self.remove_from_top_layer(document, dialog);
-            } else if data.is_modal.get() {
-                data.is_modal.set(false);
-                self.state_changed(dialog, AttributeChanges::MODAL);
-                self.sync_topmost_modal_dialog(document);
+            if data.is_modal.get() {
+                if data.popover_open.get() {
+                    data.is_modal.set(false);
+                    self.state_changed(dialog, AttributeChanges::MODAL);
+                    self.sync_topmost_modal_dialog(document);
+                } else {
+                    let _ = self.remove_from_top_layer(document, dialog);
+                }
             }
         }
     }
@@ -713,6 +1003,7 @@ impl<'gc> Cx<'_, 'gc> {
             self.mark_local_style_recalc(element);
             self.set_needs_reattach(element);
         }
+        self.refresh_hover_chain(document);
         true
     }
 
@@ -761,6 +1052,7 @@ impl<'gc> Cx<'_, 'gc> {
             self.mark_local_style_recalc(element);
             self.set_needs_reattach(element);
         }
+        self.refresh_hover_chain(document);
         true
     }
 
@@ -794,6 +1086,341 @@ impl<'gc> Cx<'_, 'gc> {
             element,
             AttributeChanges::POPOVER_OPEN | AttributeChanges::OPEN,
         );
+    }
+
+    // --- Popover state, auto stack, and invoker reflection -------------------
+
+    /// Computed `popover` attribute state for an HTML element (non-HTML
+    /// elements always return [`PopoverState::None`]).
+    pub fn popover_state(&self, element: NodeRef<'gc>) -> PopoverState {
+        if self.kind(element) != NodeKind::Element
+            || element.qualified_name().namespace() != names::HTML_NAMESPACE
+        {
+            return PopoverState::None;
+        }
+        let raw = self.attribute_value_by_id(element, names::local::POPOVER);
+        let value = raw.map(|v| v.to_owned());
+        let text = value.as_ref().map(|v| v.to_str());
+        PopoverState::from_attribute(text.as_deref())
+    }
+
+    /// Computed `popovertargetaction` attribute state for `element`.
+    pub fn popover_target_action(&self, element: NodeRef<'gc>) -> PopoverTargetAction {
+        let raw = self.attribute_value_by_id(element, names::local::POPOVERTARGETACTION);
+        let value = raw.map(|v| v.to_owned());
+        let text = value.as_ref().map(|v| v.to_str());
+        PopoverTargetAction::from_attribute(text.as_deref())
+    }
+
+    /// Whether `element` is currently inside a popover `beforetoggle` transition.
+    pub fn is_popover_showing_or_hiding(&self, element: NodeRef<'gc>) -> bool {
+        self.existing_top_layer_data(element)
+            .is_some_and(|data| data.popover_showing_or_hiding.get())
+    }
+
+    /// Sets the popover `beforetoggle` re-entrancy guard for `element`.
+    pub fn set_popover_showing_or_hiding(&self, element: NodeRef<'gc>, active: bool) {
+        if !active && self.existing_top_layer_data(element).is_none() {
+            return;
+        }
+        self.top_layer_data(element)
+            .popover_showing_or_hiding
+            .set(active);
+    }
+
+    /// Whether `element` was opened as an `"auto"` popover.
+    pub fn popover_opened_as_auto(&self, element: NodeRef<'gc>) -> bool {
+        self.existing_top_layer_data(element)
+            .is_some_and(|data| data.popover_opened_as_auto.get())
+    }
+
+    /// Records whether `element` was opened as an `"auto"` popover.
+    pub fn set_popover_opened_as_auto(&self, element: NodeRef<'gc>, auto: bool) {
+        if !auto && self.existing_top_layer_data(element).is_none() {
+            return;
+        }
+        self.top_layer_data(element)
+            .popover_opened_as_auto
+            .set(auto);
+    }
+
+    /// The invoker element (`source` or invoker button) that opened `element`.
+    pub fn popover_invoker(&self, element: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        self.existing_top_layer_data(element)?
+            .popover_invoker
+            .get(self.gc)
+    }
+
+    /// Records (or clears) the invoker element that opened `element`.
+    pub fn set_popover_invoker(&self, element: NodeRef<'gc>, invoker: Option<NodeRef<'gc>>) {
+        if invoker.is_none() && self.existing_top_layer_data(element).is_none() {
+            return;
+        }
+        self.top_layer_data(element)
+            .popover_invoker
+            .set(self.gc, invoker);
+    }
+
+    /// Returns currently open popovers in `document` whose `popover_invoker` is
+    /// `invoker`, in top-layer order.
+    pub fn popovers_invoked_by(
+        &self,
+        document: NodeRef<'gc>,
+        invoker: NodeRef<'gc>,
+    ) -> Vec<NodeRef<'gc>> {
+        if !self.has_seen_top_layer() {
+            return Vec::new();
+        }
+        let Some(list) = self
+            .document_data(document)
+            .and_then(|data| data.top_layer.get(self.gc))
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for index in 0..list.len() {
+            if let Some(node) = list.get(self.gc, index)
+                && self.is_popover_open(node)
+                && self
+                    .popover_invoker(node)
+                    .is_some_and(|inv| Gc::ptr_eq(inv, invoker))
+            {
+                out.push(node);
+            }
+        }
+        out
+    }
+
+    /// Sets `element.popoverTargetElement` (HTML §2.6.1.1 element reflection):
+    /// assigning `Some(target)` stores `explicit_popover_target` and sets
+    /// `popovertarget=""`; assigning `None` clears `explicit_popover_target`
+    /// and removes the `popovertarget` attribute.
+    pub fn set_explicit_popover_target(&self, element: NodeRef<'gc>, target: Option<NodeRef<'gc>>) {
+        match target {
+            Some(target) => {
+                let data = self.top_layer_data(element);
+                data.explicit_popover_target.set(self.gc, Some(target));
+                data.setting_explicit_popover_target.set(true);
+                self.set_attribute(element, "popovertarget", "");
+                data.setting_explicit_popover_target.set(false);
+            }
+            None => {
+                if let Some(data) = self.existing_top_layer_data(element) {
+                    data.explicit_popover_target.set(self.gc, None);
+                }
+                self.remove_attribute(element, "popovertarget");
+            }
+        }
+    }
+
+    /// Resolves `element.popoverTargetElement` per HTML §2.6.1.1 ("get the
+    /// attr-associated element"): returns the explicitly set element if its
+    /// tree root is a shadow-including inclusive ancestor of `element`, else
+    /// resolves the `popovertarget` ID within `element`'s `Document` or
+    /// `ShadowRoot`.
+    pub fn resolve_popover_target_element(&self, element: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        if let Some(explicit) = self
+            .existing_top_layer_data(element)
+            .and_then(|data| data.explicit_popover_target.get(self.gc))
+        {
+            if self.kind(explicit) != NodeKind::Element {
+                return None;
+            }
+            let target_root = self.tree_root_uncomposed(explicit);
+            if self.is_shadow_including_inclusive_ancestor(target_root, element) {
+                return Some(explicit);
+            }
+            return None;
+        }
+        let raw = self.attribute_value_by_id(element, names::local::POPOVERTARGET)?;
+        let id = raw.to_owned();
+        let id_str = id.to_str();
+        if id_str.is_empty() {
+            return None;
+        }
+        let root = self.tree_root_uncomposed(element);
+        if self.kind(root) == NodeKind::Document || self.is_shadow_root(root) {
+            return self.element_by_id(root, &id_str);
+        }
+        None
+    }
+
+    /// Resolves the popover element that `element` would invoke on activation
+    /// (HTML §6.12.3 "get the popover target element"), returning `None` if
+    /// `element` is not an eligible button/input, is disabled, submits/resets a
+    /// form owner, or its target does not have a valid `popover` state.
+    pub fn popover_invoker_target(&self, element: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        let is_eligible = match self.qualified_name(element) {
+            Some(q) if q == crate::QualifiedName::html(names::local::BUTTON) => true,
+            Some(q) if q == crate::QualifiedName::html(names::local::INPUT) => matches!(
+                self.input_kind(element),
+                Some(
+                    crate::InputKind::Button
+                        | crate::InputKind::Submit
+                        | crate::InputKind::Reset
+                        | crate::InputKind::Image
+                )
+            ),
+            _ => false,
+        };
+        if !is_eligible || self.is_disabled_form_control(element) {
+            return None;
+        }
+        // Form reset/submit takes precedence when associated with a form owner.
+        if self.form_owner(element).is_some()
+            && (self.resets_form(element) || self.is_submit_button(element))
+        {
+            return None;
+        }
+        let target = self.resolve_popover_target_element(element)?;
+        (self.popover_state(target) != PopoverState::None).then_some(target)
+    }
+
+    /// Elements currently in `document`'s `auto popover list`, in stack order.
+    pub fn auto_popover_list(&self, document: NodeRef<'gc>) -> Vec<NodeRef<'gc>> {
+        if !self.has_seen_top_layer() {
+            return Vec::new();
+        }
+        let Some(list) = self
+            .document_data(document)
+            .and_then(|data| data.auto_popover_list.get(self.gc))
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(list.len());
+        for index in 0..list.len() {
+            if let Some(node) = list.get(self.gc, index) {
+                out.push(node);
+            }
+        }
+        out
+    }
+
+    /// Whether `document` currently has any open `"auto"` popover.
+    #[inline]
+    pub fn has_open_auto_popovers(&self, document: NodeRef<'gc>) -> bool {
+        if !self.has_seen_top_layer() {
+            return false;
+        }
+        self.document_data(document)
+            .and_then(|data| data.auto_popover_list.get(self.gc))
+            .is_some_and(|list| !list.is_empty())
+    }
+
+    /// Pushes `element` onto `document`'s `auto popover list` if not already
+    /// present.
+    pub fn push_auto_popover(&self, document: NodeRef<'gc>, element: NodeRef<'gc>) {
+        let doc_data = self.ensure_document_data(document);
+        let list = match doc_data.auto_popover_list.get(self.gc) {
+            Some(list) => list,
+            None => {
+                let list = HeapVector::<Node>::new(self.gc, 2);
+                doc_data.auto_popover_list.set(self.gc, Some(list));
+                list
+            }
+        };
+        for index in 0..list.len() {
+            if list
+                .get(self.gc, index)
+                .is_some_and(|node| Gc::ptr_eq(node, element))
+            {
+                return;
+            }
+        }
+        list.push(self.gc, element);
+        self.see(crate::form::TOP_LAYER_SEEN);
+    }
+
+    /// Removes `element` from `document`'s `auto popover list` if present.
+    pub fn remove_auto_popover(&self, document: NodeRef<'gc>, element: NodeRef<'gc>) -> bool {
+        let Some(list) = self
+            .document_data(document)
+            .and_then(|data| data.auto_popover_list.get(self.gc))
+        else {
+            return false;
+        };
+        for index in 0..list.len() {
+            if list
+                .get(self.gc, index)
+                .is_some_and(|node| Gc::ptr_eq(node, element))
+            {
+                let _ = list.remove(self.gc, index);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Records a pending `PopoverAttributeChanged` element change when an open
+    /// popover's `popover` attribute transitions to a different state (HTML
+    /// §6.12.1).
+    pub(crate) fn popover_attribute_changed(
+        &self,
+        element: NodeRef<'gc>,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) {
+        if !self.is_popover_open(element) {
+            return;
+        }
+        if PopoverState::from_attribute(old) != PopoverState::from_attribute(new) {
+            self.record_element_change(crate::ElementChange::PopoverAttributeChanged(
+                self.node_id(element),
+            ));
+        }
+    }
+
+    /// Clears `explicit_popover_target` when the `popovertarget` content
+    /// attribute is mutated directly by script (HTML §2.6.1.1).
+    pub(crate) fn popovertarget_attribute_changed(&self, element: NodeRef<'gc>) {
+        if let Some(data) = self.existing_top_layer_data(element)
+            && !data.setting_explicit_popover_target.get()
+        {
+            data.explicit_popover_target.set(self.gc, None);
+        }
+    }
+
+    fn tree_root_uncomposed(&self, node: NodeRef<'gc>) -> NodeRef<'gc> {
+        let mut cur = node;
+        while let Some(parent) = self.parent(cur) {
+            cur = parent;
+        }
+        cur
+    }
+
+    fn is_shadow_including_inclusive_ancestor(
+        &self,
+        ancestor: NodeRef<'gc>,
+        node: NodeRef<'gc>,
+    ) -> bool {
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            if Gc::ptr_eq(n, ancestor) {
+                return true;
+            }
+            cur = self.parent(n).or_else(|| self.shadow_host(n));
+        }
+        false
+    }
+
+    fn hide_popover_silently_on_disconnect(&self, document: NodeRef<'gc>, node: NodeRef<'gc>) {
+        self.destroy_popover_close_watcher(document, node);
+        let _ = self.remove_auto_popover(document, node);
+        if let Some(data) = self.existing_top_layer_data(node) {
+            data.popover_previously_focused.set(self.gc, None);
+            data.popover_invoker.set(self.gc, None);
+            data.popover_opened_as_auto.set(false);
+            data.popover_showing_or_hiding.set(false);
+            if data.popover_open.replace(false) {
+                self.state_changed(
+                    node,
+                    AttributeChanges::POPOVER_OPEN | AttributeChanges::OPEN,
+                );
+            }
+            if data.in_top_layer.get() && !data.is_modal.get() {
+                let _ = self.remove_from_top_layer(document, node);
+            }
+        }
     }
 
     fn sync_topmost_modal_dialog(&self, document: NodeRef<'gc>) {
@@ -849,12 +1476,24 @@ impl<'gc> Cx<'_, 'gc> {
         let Some(data) = self.existing_top_layer_data(node) else {
             return;
         };
+        // HTML §6.12.1 removing steps: disconnecting an open `auto` popover
+        // silently hides it and every `auto` popover stacked above it (without
+        // firing `beforetoggle` or restoring focus).
+        if data.popover_open.get() {
+            let auto_list = self.auto_popover_list(document);
+            if let Some(pos) = auto_list.iter().position(|&p| Gc::ptr_eq(p, node)) {
+                for &above in auto_list[pos.saturating_add(1)..].iter().rev() {
+                    self.hide_popover_silently_on_disconnect(document, above);
+                }
+            }
+            self.hide_popover_silently_on_disconnect(document, node);
+        }
         self.destroy_close_watcher(document, node);
         data.previously_focused.set(self.gc, None);
+        data.popover_invoker.set(self.gc, None);
+        data.popover_opened_as_auto.set(false);
+        data.popover_showing_or_hiding.set(false);
         data.requesting_close.set(false);
-        if data.popover_open.get() {
-            data.popover_open.set(false);
-        }
         if data.in_top_layer.get() {
             let _ = self.remove_from_top_layer(document, node);
         } else if data.is_modal.get() {
@@ -1248,6 +1887,154 @@ mod tests {
             assert!(!cx.is_modal_dialog(d1));
             assert!(cx.previously_focused(d1).is_none());
             assert!(cx.topmost_close_watcher(doc).is_none());
+        });
+    }
+
+    #[test]
+    fn popover_state_auto_stack_invoker_reflection_and_disconnect_cascade() {
+        let mut dom = Dom::new();
+        dom.mutate(|cx| {
+            let doc = cx.create_document(true);
+            let html = cx.create_element(doc, QualName::html("html"));
+            let body = cx.create_element(doc, QualName::html("body"));
+            let p1 = cx.create_element(doc, QualName::html("div"));
+            let p2 = cx.create_element(doc, QualName::html("div"));
+            let btn = cx.create_element(doc, QualName::html("button"));
+            let svg = cx.create_element(doc, svg_name("rect"));
+            cx.append_child(doc, html).unwrap();
+            cx.append_child(html, body).unwrap();
+            cx.append_child(body, p1).unwrap();
+            cx.append_child(body, p2).unwrap();
+            cx.append_child(body, btn).unwrap();
+            cx.append_child(body, svg).unwrap();
+
+            // `popover` state parsing & non-HTML rejection.
+            assert_eq!(cx.popover_state(p1), super::PopoverState::None);
+            cx.set_attribute(p1, "popover", "");
+            assert_eq!(cx.popover_state(p1), super::PopoverState::Auto);
+            cx.set_attribute(p1, "popover", "AuTo");
+            assert_eq!(cx.popover_state(p1), super::PopoverState::Auto);
+            cx.set_attribute(p1, "popover", "manual");
+            assert_eq!(cx.popover_state(p1), super::PopoverState::Manual);
+            cx.set_attribute(p1, "popover", "bogus");
+            assert_eq!(cx.popover_state(p1), super::PopoverState::Manual);
+            cx.set_attribute(svg, "popover", "auto");
+            assert_eq!(cx.popover_state(svg), super::PopoverState::None);
+
+            // `popoverTargetElement` IDL reflection vs `popovertarget` content attribute.
+            cx.set_attribute(p1, "id", "pop1");
+            cx.set_attribute(btn, "popovertarget", "pop1");
+            assert!(
+                cx.resolve_popover_target_element(btn)
+                    .is_some_and(|n| Gc::ptr_eq(n, p1))
+            );
+            assert!(
+                cx.popover_invoker_target(btn)
+                    .is_some_and(|n| Gc::ptr_eq(n, p1))
+            );
+            assert!(cx.button_has_activation_behavior(btn));
+
+            // Explicit element reflection sets `popovertarget=""` and is cleared by setAttribute.
+            cx.set_attribute(p2, "popover", "auto");
+            cx.set_explicit_popover_target(btn, Some(p2));
+            assert_eq!(
+                cx.attribute_value_by_id(btn, names::local::POPOVERTARGET)
+                    .map(|v| v.to_owned().to_str().into_owned()),
+                Some(String::new())
+            );
+            assert!(
+                cx.resolve_popover_target_element(btn)
+                    .is_some_and(|n| Gc::ptr_eq(n, p2))
+            );
+            cx.set_attribute(btn, "popovertarget", "");
+            assert!(cx.resolve_popover_target_element(btn).is_none());
+
+            // Shadow scoping: outer button cannot see explicit target inside shadow root,
+            // while inner shadow button CAN see explicit target in outer document.
+            let host = cx.create_element(doc, QualName::html("div"));
+            cx.append_child(body, host).unwrap();
+            let sr = cx.attach_shadow(
+                host,
+                ShadowRootInit {
+                    mode: ShadowRootMode::Open,
+                    delegates_focus: false,
+                    slot_assignment: SlotAssignmentMode::Named,
+                    clonable: false,
+                    serializable: false,
+                },
+            );
+            let shadow_pop = cx.create_element(doc, QualName::html("div"));
+            let shadow_btn = cx.create_element(doc, QualName::html("button"));
+            cx.set_attribute(shadow_pop, "popover", "auto");
+            cx.append_child(sr, shadow_pop).unwrap();
+            cx.append_child(sr, shadow_btn).unwrap();
+            cx.set_explicit_popover_target(btn, Some(shadow_pop));
+            assert!(cx.resolve_popover_target_element(btn).is_none());
+            cx.set_explicit_popover_target(shadow_btn, Some(p2));
+            assert!(
+                cx.resolve_popover_target_element(shadow_btn)
+                    .is_some_and(|n| Gc::ptr_eq(n, p2))
+            );
+
+            // Form submit/reset takes precedence over `popovertarget` inside a `<form>`.
+            cx.set_attribute(p2, "id", "pop2");
+            let form = cx.create_element(doc, QualName::html("form"));
+            let submit_btn = cx.create_element(doc, QualName::html("button"));
+            let plain_btn = cx.create_element(doc, QualName::html("button"));
+            cx.set_attribute(submit_btn, "popovertarget", "pop2");
+            cx.set_attribute(plain_btn, "type", "button");
+            cx.set_attribute(plain_btn, "popovertarget", "pop2");
+            cx.append_child(form, submit_btn).unwrap();
+            cx.append_child(form, plain_btn).unwrap();
+            cx.append_child(body, form).unwrap();
+            assert!(cx.popover_invoker_target(submit_btn).is_none());
+            assert!(
+                cx.popover_invoker_target(plain_btn)
+                    .is_some_and(|n| Gc::ptr_eq(n, p2))
+            );
+
+            // Auto stack + attribute change recording + disconnect cascade.
+            cx.set_attribute(p1, "popover", "auto");
+            cx.add_to_top_layer(doc, p1);
+            cx.set_popover_open(p1, true);
+            cx.set_popover_opened_as_auto(p1, true);
+            cx.push_auto_popover(doc, p1);
+            cx.add_to_top_layer(doc, p2);
+            cx.set_popover_open(p2, true);
+            cx.set_popover_opened_as_auto(p2, true);
+            cx.push_auto_popover(doc, p2);
+            cx.set_popover_invoker(p2, Some(btn));
+            assert_eq!(cx.popovers_invoked_by(doc, btn).len(), 1);
+
+            // Changing `popover` state on open popover records `PopoverAttributeChanged`.
+            cx.set_attribute(p2, "popover", "manual");
+            let changes = cx.take_element_changes();
+            assert!(
+                changes.contains(&crate::ElementChange::PopoverAttributeChanged(
+                    cx.node_id(p2)
+                ))
+            );
+
+            // `:hover` stops inclusively at top-layer elements and propagates
+            // to outer ancestors immediately upon leaving the top layer.
+            let inner = cx.create_element(doc, QualName::html("span"));
+            cx.append_child(p2, inner).unwrap();
+            cx.set_hover_element(doc, Some(inner));
+            assert!(cx.is_hovered(inner));
+            assert!(cx.is_hovered(p2));
+            assert!(!cx.is_hovered(body));
+            cx.remove_from_top_layer(doc, p2);
+            assert!(cx.is_hovered(body));
+            cx.add_to_top_layer(doc, p2);
+            assert!(!cx.is_hovered(body));
+
+            // Disconnecting `p1` silently hides `p1` AND `p2` stacked above it.
+            cx.remove(p1);
+            assert!(!cx.is_popover_open(p1));
+            assert!(!cx.is_popover_open(p2));
+            assert!(!cx.is_in_top_layer(p1));
+            assert!(!cx.is_in_top_layer(p2));
+            assert!(!cx.has_open_auto_popovers(doc));
         });
     }
 }

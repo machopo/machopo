@@ -117,7 +117,8 @@ mod text_control;
 pub mod time_clamper;
 mod top_layer;
 pub use top_layer::{
-    CloseWatcherEntryInfo, CloseWatcherTarget, DialogClosedBy, ToggleEventData, ToggleState,
+    CloseWatcherEntryInfo, CloseWatcherTarget, DialogClosedBy, PopoverState, PopoverTargetAction,
+    ToggleEventData, ToggleState,
 };
 mod traversal;
 mod tree;
@@ -688,6 +689,9 @@ pub struct DocumentData {
     active: Member<Node>,
     /// Its focused element (`user_action`), none: its viewport.
     focused: Member<Node>,
+    /// HTML §6.6.3 sequential focus navigation starting point (Blink's
+    /// `Document::sequential_focus_navigation_starting_point_`).
+    sequential_focus_starting_point: Member<Node>,
     /// Its `implementation`, once script asked for it.
     pub(crate) implementation: Member<DomImplementation>,
     /// What style reads of its elements (`style::StyleNames`), none until
@@ -889,6 +893,13 @@ pub struct DocumentData {
     /// The topmost active modal `<dialog>` in `top_layer` (Blink's
     /// `Document::ActiveModalDialog`), cached for O(1) inertness checks.
     pub(crate) modal_dialog: Member<Node>,
+    /// Open `"auto"` popovers in this document, in stack order (HTML §6.12.2
+    /// `auto popover list`; Blink's `Document::popover_stack_`).
+    pub(crate) auto_popover_list: Member<HeapVector<Node>>,
+    /// Nesting depth of active popover hide `beforetoggle` dispatches in this
+    /// document (used to reject re-entrant `showPopover()` calls per HTML
+    /// §6.12.2).
+    pub(crate) popover_hide_depth: Cell<u32>,
     /// Internal close-request stack (HTML §6.6.7 close watcher manager) shared
     /// by `<dialog>` (`Escape` / `closedBy`) and `auto` popovers.
     pub(crate) close_watchers: LocalExternal<RefCell<top_layer::CloseWatcherStack>>,
@@ -2882,10 +2893,14 @@ impl<'gc> Cx<'_, 'gc> {
         {
             first.previous_sibling.set(self.gc, ring);
         }
+        let user_action_parent =
+            (node.flags.get() & (style::HOVERED | style::ACTIVE | style::FOCUS_CHAIN) != 0)
+                .then(|| self.flat_tree_parent(node))
+                .flatten();
         node.parent.set(self.gc, None);
         node.previous_sibling.set(self.gc, None);
         node.next_sibling.set(self.gc, None);
-        self.removed(parent, node, previous, next);
+        self.removed(parent, node, previous, next, user_action_parent);
         // Out of a shadow tree: into its document's.
         self.set_shadow_scope(node, None);
         if parent.scope.get() & CHILDREN_HOOKS != 0 {

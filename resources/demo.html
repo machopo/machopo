@@ -1576,6 +1576,75 @@
         });
       })();
     </script>
+    <style>
+      #demo-dialog {
+        padding: 16px;
+        border: 2px solid #1a73e8;
+        border-radius: 8px;
+        background: #fff;
+      }
+      #demo-dialog::backdrop {
+        background: rgb(0 0 0 / 0.35);
+        backdrop-filter: blur(4px);
+      }
+      #demo-popover-clip {
+        overflow: hidden;
+        border: 1px solid #c4cdd5;
+        padding: 8px;
+        height: 44px;
+        background: #f8fafc;
+      }
+      #demo-popover {
+        padding: 12px 16px;
+        border: 2px solid #188038;
+        border-radius: 6px;
+        background: #e6f4ea;
+        color: #137333;
+      }
+    </style>
+    <div class="script form-demo" id="dialog-popover-demo">
+      <p>Top layer: open a modal <code>&lt;dialog&gt;</code> with a blurred
+         <code>::backdrop</code>, <code>&lt;form method="dialog"&gt;</code>, and
+         <code>closedby="any"</code>, or toggle an <code>auto</code> popover inside an
+         <code>overflow: hidden</code> container that escapes its clip into the top layer.</p>
+      <p><button type="button" id="demo-dialog-open">Open modal dialog</button>
+         <span id="demo-dialog-note">Dialog closed.</span></p>
+      <dialog id="demo-dialog" closedby="any">
+        <form method="dialog">
+          <p><label for="demo-dialog-input">Confirm note:</label>
+             <input id="demo-dialog-input" autofocus value="ready"></p>
+          <p><button type="submit" id="demo-dialog-confirm" value="confirmed">Confirm</button>
+             <button type="submit" id="demo-dialog-cancel" value="canceled">Cancel</button></p>
+        </form>
+      </dialog>
+      <div id="demo-popover-clip">
+        <button type="button" id="demo-popover-btn" popovertarget="demo-popover">Toggle popover</button>
+        <span id="demo-popover-note">Popover closed.</span>
+        <div id="demo-popover" popover="auto">Top-layer popover escaping overflow: hidden.</div>
+      </div>
+    </div>
+    <script>
+      (() => {
+        const openBtn = document.getElementById("demo-dialog-open");
+        const dialog = document.getElementById("demo-dialog");
+        const input = document.getElementById("demo-dialog-input");
+        const dialogNote = document.getElementById("demo-dialog-note");
+        const popover = document.getElementById("demo-popover");
+        const popoverNote = document.getElementById("demo-popover-note");
+        openBtn.addEventListener("click", () => {
+          dialog.showModal();
+          const focused = document.activeElement === input ? input.id : "other";
+          dialogNote.textContent = `Dialog open (focused: ${focused}).`;
+        });
+        dialog.addEventListener("close", () => {
+          const val = dialog.returnValue || "none";
+          dialogNote.textContent = `Dialog closed (returnValue: ${val}).`;
+        });
+        popover.addEventListener("toggle", (event) => {
+          popoverNote.textContent = `Popover ${event.newState}.`;
+        });
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

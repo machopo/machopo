@@ -79,6 +79,9 @@ fn supports_focus<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
         && !cx.is_disabled_form_control(element)
         && (tabindex(cx, element).is_some()
             || focusable_by_default(cx, element)
+            || (is_html(cx, element, &[local::DIALOG])
+                && (cx.attribute_value_by_id(element, local::OPEN).is_some()
+                    || cx.is_popover_open(element)))
             || cx.content_document(element).is_some()
             || cx.is_remote_frame(element)
             || has_focus_listeners(cx, element))
@@ -661,6 +664,7 @@ fn set_focused_element<H: ScriptHost>(
     }
     host.mutate(|cx| {
         cx.set_focused_element(document.get(cx.gc), Some(element.get(cx.gc)), visible);
+        cx.set_sequential_focus_starting_point(document.get(cx.gc), None);
         if selection == SelectionOnFocus::Restore {
             crate::selection::focused(cx, element.get(cx.gc));
         }
@@ -975,7 +979,7 @@ pub fn focus_fixup<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
         // stays focused as long as it remains rendered (HTML §4.11.4.1).
         if is_html(cx, el, &[local::DIALOG])
             && !cx.is_inert(el)
-            && cx.attribute_value_by_id(el, local::OPEN).is_some()
+            && (cx.attribute_value_by_id(el, local::OPEN).is_some() || cx.is_popover_open(el))
             && is_rendered_for_focus(cx, el)
         {
             return true;
@@ -1005,9 +1009,10 @@ pub(crate) fn autofocus_inserted<H: ScriptHost>(host: &mut H, element: dom::Node
             return;
         };
         let document = cx.document_of(element);
-        // HTML §6.6.6: autofocus candidates inside a `<dialog>` are handled by
-        // the dialog focusing steps, not document autofocus flushing.
-        if has_ancestor_dialog(cx, element) {
+        // HTML §6.6.6: autofocus candidates inside a `<dialog>` or `[popover]`
+        // are handled by the dialog / popover focusing steps, not document
+        // autofocus flushing.
+        if has_ancestor_dialog_or_popover(cx, element) {
             return;
         }
         if !cx.is_connected(element)
@@ -1051,7 +1056,7 @@ pub fn flush_autofocus_candidates<H: ScriptHost>(host: &mut H, top: &NodeRoot) {
     for candidate in candidates {
         let target = host.mutate(|cx| {
             let candidate = cx.node_by_id(candidate)?;
-            if has_ancestor_dialog(cx, candidate) {
+            if has_ancestor_dialog_or_popover(cx, candidate) {
                 return None;
             }
             let document = cx.document_of(candidate);
@@ -1069,9 +1074,10 @@ pub fn flush_autofocus_candidates<H: ScriptHost>(host: &mut H, top: &NodeRoot) {
     }
 }
 
-fn has_ancestor_dialog<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
-    std::iter::successors(cx.parent(element), |&node| cx.parent(node))
-        .any(|node| is_html(cx, node, &[local::DIALOG]))
+fn has_ancestor_dialog_or_popover<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
+    std::iter::successors(Some(element), |&node| cx.parent(node)).any(|node| {
+        is_html(cx, node, &[local::DIALOG]) || cx.popover_state(node) != dom::PopoverState::None
+    })
 }
 
 /// Whether `element` is focusable and in sequential navigation without a
@@ -1115,41 +1121,175 @@ pub enum AdvanceOutcome {
     Exited,
 }
 
+fn is_externally_invoked_popover<'gc>(cx: &ApiCx<'_, 'gc>, popover: NodeRef<'gc>) -> bool {
+    let Some(invoker) = cx.popover_invoker(popover) else {
+        return false;
+    };
+    cx.is_connected(invoker)
+        && !cx.is_inert(invoker)
+        && Gc::ptr_eq(cx.document_of(invoker), cx.document_of(popover))
+        && !crate::dialog::is_flat_tree_inclusive_descendant(cx, invoker, popover)
+}
+
+fn contains_in_flat_or_shadow_tree<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    ancestor: NodeRef<'gc>,
+    target: NodeRef<'gc>,
+) -> bool {
+    crate::dialog::is_flat_tree_inclusive_descendant(cx, target, ancestor)
+        || crate::dialog::is_shadow_including_inclusive_descendant(cx, target, ancestor)
+}
+
 fn navigation_order<'gc>(
     cx: &ApiCx<'_, 'gc>,
     document: NodeRef<'gc>,
     active_iframes: &[NodeRef<'gc>],
+    from: Option<NodeRef<'gc>>,
+    from_is_starting_point: bool,
 ) -> Vec<NodeRef<'gc>> {
-    let modal = cx.topmost_modal_dialog(document);
-    let mut entries: Vec<(i32, NodeRef<'gc>)> = Vec::new();
-    let mut stack: Vec<NodeRef<'gc>> =
+    let mut visited_popovers: Vec<dom::NodeId> = Vec::new();
+    let roots: Vec<NodeRef<'gc>> =
         std::iter::successors(cx.first_child(document), |&node| cx.next_sibling(node)).collect();
-    stack.reverse();
+    collect_focus_scope(
+        cx,
+        document,
+        &roots,
+        None,
+        active_iframes,
+        from,
+        from_is_starting_point,
+        &mut visited_popovers,
+    )
+}
+
+/// Collects sequential focus navigation order for one focus navigation scope
+/// (Document, ShadowRoot, `<slot>`, or invoker-owned open popover; HTML §6.6.3
+/// / Blink's `ScopedFocusNavigation`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive focus scope traversal passes read-only traversal state alongside visited guard"
+)]
+fn collect_focus_scope<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    initial_nodes: &[NodeRef<'gc>],
+    scope_popover: Option<NodeRef<'gc>>,
+    active_iframes: &[NodeRef<'gc>],
+    from: Option<NodeRef<'gc>>,
+    from_is_starting_point: bool,
+    visited_popovers: &mut Vec<dom::NodeId>,
+) -> Vec<NodeRef<'gc>> {
+    struct Entry<'gc> {
+        sort_index: i32,
+        element: NodeRef<'gc>,
+        include_self: bool,
+        shadow: Option<NodeRef<'gc>>,
+        is_slot: bool,
+        invoked_popovers: Vec<NodeRef<'gc>>,
+    }
+
+    let modal = cx.topmost_modal_dialog(document);
+    let check_popovers = cx.has_seen_top_layer();
+    let mut entries: Vec<Entry<'gc>> = Vec::new();
+    let mut stack: Vec<NodeRef<'gc>> = initial_nodes.iter().copied().rev().collect();
+
     while let Some(node) = stack.pop() {
-        let mut inert_prunable = false;
+        let mut descend_children = true;
         if cx.kind(node) == NodeKind::Element {
+            let is_scope_popover = scope_popover.is_some_and(|p| Gc::ptr_eq(p, node));
+            // Skip open popovers owned by an external invoker at their DOM
+            // location: they are expanded at their invoker's scope position.
+            if check_popovers
+                && !is_scope_popover
+                && cx.is_popover_open(node)
+                && is_externally_invoked_popover(cx, node)
+            {
+                continue;
+            }
+
             let active_iframe = active_iframes.iter().any(|&owner| Gc::ptr_eq(owner, node));
             let inert = cx.is_inert(node);
-            if !inert || active_iframe {
-                let frame = cx.content_document(node).is_some() || cx.is_remote_frame(node);
-                let index = tabindex(cx, node)
-                    .or_else(|| (frame || focusable_by_default(cx, node)).then_some(0));
-                if let Some(index) = index.filter(|&index| index >= 0) {
-                    // An inert iframe whose subtree already holds focus still
-                    // participates so Tab can traverse within and leave it,
-                    // without letting Tab enter inert iframes from outside.
-                    if !inert || cx.content_document(node).is_some() {
-                        entries.push((index, node));
-                    }
+            if inert && !active_iframe {
+                if modal.is_none() && active_iframes.is_empty() {
+                    continue;
                 }
-            } else if modal.is_none() && active_iframes.is_empty() {
-                // Without an active modal dialog (which escapes ancestor
-                // `inert`) or an active descendant iframe, an inert subtree
-                // contains no sequentially focusable elements.
-                inert_prunable = true;
+            } else {
+                let is_from = from.is_some_and(|f| Gc::ptr_eq(f, node));
+                let frame = cx.content_document(node).is_some() || cx.is_remote_frame(node);
+                let shadow = cx.shadow_root(node);
+                let delegates_focus = shadow
+                    .and_then(|sr| cx.shadow_root_init(sr))
+                    .is_some_and(|init| init.delegates_focus);
+                let is_slot = cx.is_slot(node) && cx.containing_shadow_root(node).is_some();
+
+                let raw_tabindex = tabindex(cx, node);
+                let negative_tabindex = raw_tabindex.is_some_and(|i| i < 0);
+
+                let mut invoked_popovers = if check_popovers {
+                    cx.popovers_invoked_by(document, node)
+                        .into_iter()
+                        .filter(|&pop| {
+                            !visited_popovers.contains(&cx.node_id(pop))
+                                && !cx.is_inert(pop)
+                                && !crate::dialog::is_flat_tree_inclusive_descendant(cx, node, pop)
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+
+                // If an invoker has negative tabindex, only expand its owned
+                // popover when `from` currently sits inside that popover so
+                // Tab / Shift+Tab can exit cleanly.
+                if negative_tabindex {
+                    invoked_popovers.retain(|&pop| {
+                        from.is_some_and(|f| contains_in_flat_or_shadow_tree(cx, pop, f))
+                    });
+                }
+
+                // Shadow host with negative tabindex skips its shadow tree
+                // unless `from` is currently inside that shadow tree.
+                let expand_shadow = shadow.filter(|&sr| {
+                    !negative_tabindex
+                        || from.is_some_and(|f| contains_in_flat_or_shadow_tree(cx, sr, f))
+                });
+
+                let sort_index = raw_tabindex.filter(|&i| i >= 0).unwrap_or(0);
+                let seq_focusable = !inert
+                    && !negative_tabindex
+                    && !delegates_focus
+                    && (raw_tabindex.is_some() || frame || focusable_by_default(cx, node));
+                let include_from = is_from
+                    && (from_is_starting_point
+                        || scope_popover.is_some()
+                        || !invoked_popovers.is_empty()
+                        || expand_shadow.is_some());
+                let include_self = seq_focusable || include_from || (frame && active_iframe);
+
+                if include_self
+                    || expand_shadow.is_some()
+                    || is_slot
+                    || !invoked_popovers.is_empty()
+                {
+                    entries.push(Entry {
+                        sort_index,
+                        element: node,
+                        include_self,
+                        shadow: expand_shadow,
+                        is_slot,
+                        invoked_popovers,
+                    });
+                }
+
+                // Shadow hosts' light children are visited through `<slot>`s
+                // inside their shadow root; `<slot>` children are visited in
+                // the slot's own scope; iframes do not walk fallback markup.
+                if shadow.is_some() || is_slot || frame {
+                    descend_children = false;
+                }
             }
         }
-        if inert_prunable {
+        if !descend_children {
             continue;
         }
         let first = stack.len();
@@ -1158,13 +1298,83 @@ fn navigation_order<'gc>(
         }));
         stack[first..].reverse();
     }
+
     // Stable: tree order within each `tabindex`; 0 goes last.
-    entries.sort_by_key(|&(index, _)| if index == 0 { i32::MAX } else { index });
+    entries.sort_by_key(|entry| {
+        if entry.sort_index == 0 {
+            i32::MAX
+        } else {
+            entry.sort_index
+        }
+    });
+
     let mut order = Vec::new();
-    for (_, element) in entries {
-        match cx.content_document(element) {
-            Some(child) => order.extend(navigation_order(cx, child, active_iframes)),
-            None => order.push(element),
+    for entry in entries {
+        if let Some(child_doc) = cx.content_document(entry.element) {
+            order.extend(navigation_order(
+                cx,
+                child_doc,
+                active_iframes,
+                from,
+                from_is_starting_point,
+            ));
+        } else if entry.include_self {
+            order.push(entry.element);
+        }
+
+        // Invoked popovers come immediately after their invoker before any
+        // shadow-tree descendants of that invoker (HTML §6.6.3).
+        for pop in entry.invoked_popovers {
+            let pop_id = cx.node_id(pop);
+            if visited_popovers.contains(&pop_id) {
+                continue;
+            }
+            visited_popovers.push(pop_id);
+            order.extend(collect_focus_scope(
+                cx,
+                document,
+                &[pop],
+                Some(pop),
+                active_iframes,
+                from,
+                from_is_starting_point,
+                visited_popovers,
+            ));
+        }
+
+        if let Some(sr) = entry.shadow {
+            let sr_children: Vec<NodeRef<'gc>> =
+                std::iter::successors(cx.first_child(sr), |&c| cx.next_sibling(c)).collect();
+            order.extend(collect_focus_scope(
+                cx,
+                document,
+                &sr_children,
+                None,
+                active_iframes,
+                from,
+                from_is_starting_point,
+                visited_popovers,
+            ));
+        }
+
+        if entry.is_slot {
+            let assigned = cx.assigned_nodes(entry.element);
+            let slot_nodes = if assigned.is_empty() {
+                std::iter::successors(cx.first_child(entry.element), |&c| cx.next_sibling(c))
+                    .collect()
+            } else {
+                assigned
+            };
+            order.extend(collect_focus_scope(
+                cx,
+                document,
+                &slot_nodes,
+                None,
+                active_iframes,
+                from,
+                from_is_starting_point,
+                visited_popovers,
+            ));
         }
     }
     order
@@ -1182,17 +1392,28 @@ pub(crate) fn sequential_navigation<H: ScriptHost>(
     document: &NodeRoot,
     reverse: bool,
 ) -> AdvanceOutcome {
-    let (top, from) = host.read(|cx| {
+    let (top, from, from_is_starting_point) = host.read(|cx| {
         let top = cx.top_document(document.get(cx.gc));
-        let from = match cx.focused_frame_state(top) {
+        let (from, is_starting_point) = match cx.focused_frame_state(top) {
             FocusedFrameState::Local(frame) => {
-                cx.focused_element(frame).map(|element| cx.root(element))
+                if let Some(focused) = cx.focused_element(frame) {
+                    (Some(cx.root(focused)), false)
+                } else {
+                    let start = cx
+                        .sequential_focus_starting_point(frame)
+                        .filter(|&node| {
+                            cx.is_connected(node) && Gc::ptr_eq(cx.document_of(node), frame)
+                        })
+                        .map(|node| cx.root(node));
+                    let has_start = start.is_some();
+                    (start, has_start)
+                }
             }
-            FocusedFrameState::Remote(_) | FocusedFrameState::Elsewhere => None,
+            FocusedFrameState::Remote(_) | FocusedFrameState::Elsewhere => (None, false),
         };
-        (cx.root(top), from)
+        (cx.root(top), from, is_starting_point)
     });
-    advance(host, &top, from.as_ref(), reverse)
+    advance(host, &top, from.as_ref(), from_is_starting_point, reverse)
 }
 
 /// `SetInitialFocus` / `AdvanceFocus(Parent)` (Blink's
@@ -1204,7 +1425,7 @@ pub fn advance_focus_from_parent<H: ScriptHost>(
     reverse: bool,
 ) -> AdvanceOutcome {
     let top = host.read(|cx| cx.root(cx.top_document(document.get(cx.gc))));
-    advance(host, &top, None, reverse)
+    advance(host, &top, None, false, reverse)
 }
 
 /// `AdvanceFocus(Child(remote))`: resumes sequential focus traversal in
@@ -1217,7 +1438,7 @@ pub fn advance_focus_from_child<H: ScriptHost>(
     reverse: bool,
 ) -> AdvanceOutcome {
     let top = host.read(|cx| cx.root(cx.top_document(document.get(cx.gc))));
-    advance(host, &top, Some(remote_owner), reverse)
+    advance(host, &top, Some(remote_owner), false, reverse)
 }
 
 /// `SetInitialFocus` (Blink's `WebViewImpl::SetInitialFocus`): Tab from
@@ -1231,6 +1452,7 @@ fn advance<H: ScriptHost>(
     host: &mut H,
     document: &NodeRoot,
     from: Option<&NodeRoot>,
+    from_is_starting_point: bool,
     reverse: bool,
 ) -> AdvanceOutcome {
     enum Pick {
@@ -1243,7 +1465,13 @@ fn advance<H: ScriptHost>(
         let active_iframes = from
             .map(|from| frame_owners(cx, cx.document_of(from)))
             .unwrap_or_default();
-        let mut order = navigation_order(cx, document.get(cx.gc), &active_iframes);
+        let mut order = navigation_order(
+            cx,
+            document.get(cx.gc),
+            &active_iframes,
+            from,
+            from_is_starting_point,
+        );
         if reverse {
             order.reverse();
         }
@@ -1286,12 +1514,21 @@ fn advance<H: ScriptHost>(
 /// heuristic).
 pub(crate) fn mouse_focus<H: ScriptHost>(host: &mut H, document: &NodeRoot, target: &NodeRoot) {
     let element = host.mutate(|cx| {
-        if let Some(window) = cx.window_of(document.get(cx.gc)) {
+        let doc = document.get(cx.gc);
+        if let Some(window) = cx.window_of(doc) {
             cx.set_focus_visible(window, false);
         }
+        let target_node = target.get(cx.gc);
+        let starting = if cx.kind(target_node) == NodeKind::Element {
+            Some(target_node)
+        } else {
+            cx.flat_tree_parent(target_node)
+                .filter(|&n| cx.kind(n) == NodeKind::Element)
+        };
+        cx.set_sequential_focus_starting_point(doc, starting);
         // Out of a shadow tree to its host (a text control's, whose UA
         // shadow tree's inner editor is what the mouse hits).
-        std::iter::successors(Some(target.get(cx.gc)), |&node| cx.flat_tree_parent(node))
+        std::iter::successors(Some(target_node), |&node| cx.flat_tree_parent(node))
             .find(|&node| cx.kind(node) == NodeKind::Element && is_focusable_area(cx, node))
             .map(|element| cx.root(element))
     });

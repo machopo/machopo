@@ -1,7 +1,7 @@
 # RFC 0200：`<dialog>`、Top Layer、`::backdrop`、`inert` 與 Popover API
 
 - 開始日期：2026-12-12
-- 狀態：🚧 已排程：2026-12-12
+- 狀態：✅ 已完成：2026-12-12
 - 細節：無
 
 ## 摘要
@@ -85,12 +85,13 @@
 ### 1. DOM 狀態與生命週期（`crates/dom`）
 
 - **守住 `Node == 56 bytes`**：不增加 `Node` 欄位；利用 `FormState::seen: Cell<u32>` 剩餘位元新增單調快取旗標 `INERT_SEEN`（與必要時之 `TOP_LAYER_SEEN`），讓無 `inert`／無 Top Layer 的頁面維持 O(1) 早退。
-- **`DocumentData`（[crates/dom/src/lib.rs](../../crates/dom/src/lib.rs)）**：
-  - `top_layer: HeapVector<Node>`（依進入順序保存目前位於 Top Layer 的元素，同時記錄版本或變動旗標供 `BoxTree` 與 DevTools 偵測）。
-  - `open_popovers: HeapVector<Node>`（追蹤開啟中的 `auto` popover 堆疊，供 ancestor popover 與 light dismiss 判斷）。
-  - `topmost_modal_dialog` 可直接由 `top_layer` 反序找最後一個 `is_modal == true` 的 `<dialog>`（避免多份狀態不同步；Top Layer 元素數量極少）。
-- **`ElementData`（[crates/dom/src/style.rs](../../crates/dom/src/style.rs)）**：
-  - 惰性掛載 `DialogData`（`is_modal: Cell<bool>`、`return_value`、`previously_focused: Weak`、`toggle_task_pending` 等）與 `PopoverData`（`state: Closed | Showing`、`invoker: Weak`、`previously_focused: Weak`、`toggle_task_pending`、`popover_target_element: Weak` 等），對未曾作為 dialog／popover／invoker 的元素零記憶體配置。
+- **`DocumentData`（[crates/dom/src/lib.rs](../../crates/dom/src/lib.rs)、[crates/dom/src/window.rs](../../crates/dom/src/window.rs)）**：
+  - `top_layer: HeapVector<Node>`、`top_layer_version: Cell<u64>` 與 `modal_dialog: Member<Node>`（依進入順序保存目前位於 Top Layer 的元素與最上層 modal `<dialog>`，並提供版本號供 `BoxTree` 與 DevTools 偵測）。
+  - `auto_popover_list: HeapVector<Node>` 與 `popover_hide_depth: Cell<u32>`（追蹤開啟中的 `auto` popover 堆疊，供 ancestor popover、light dismiss 與關閉中重入保護判斷）。
+  - `close_watchers: LocalExternal<RefCell<CloseWatcherStack>>`（實作 HTML §6.6.7 內部關閉堆疊與 user activation 防濫用，共用服務 `<dialog>` 與 `popover="auto"`）。
+  - `sequential_focus_starting_point: Member<Node>`（實作 HTML §6.6.3 循序焦點導覽起點）。
+- **`ElementData`（[crates/dom/src/style.rs](../../crates/dom/src/style.rs)、[crates/dom/src/top_layer.rs](../../crates/dom/src/top_layer.rs)）**：
+  - 惰性掛載統一的 `TopLayerData`（整合 `<dialog>` 的 `is_modal`、`return_value`、`previously_focused`、合併 `toggle` 任務狀態、`close_watcher_id`、`requesting_close`，與 Popover 的 `PopoverState`、`invoker`、`popover_previously_focused`、獨立合併 `toggle` 任務［含 `DETACHED_TOGGLE_BIT` 保留聚焦期間移除 `popover` 屬性時的雙任務順序］與 `popover_target_element`），對未曾作為 dialog／popover／invoker 的元素零記憶體配置。
 - **事件與狀態失效**：
   - `AttributeChanges::states: u32` 新增 `MODAL` 與 `POPOVER_OPEN` 位元；`open`／`popover`／`inert` 屬性與 Top Layer 狀態變更時同步透過既有 `state_changed`／`style.rs` 路徑標記失效。
   - 新增 `ToggleEventData`（`old_state`、`new_state`、`source: Member<Node>`）掛於 `Event::data`，並於 [crates/dom/dictionary_members.txt](../../crates/dom/dictionary_members.txt) 補上 `force`、`newState`、`oldState`（`source` 與 `onbeforetoggle`/`oncancel`/`onclose`/`ontoggle`、`beforetoggle`/`cancel`/`close`/`toggle` 事件名稱皆已存在）。
@@ -100,8 +101,8 @@
 ### 2. CSS、ComputedStyle 與 Style 管線（`crates/css`、`crates/computed_style`、`crates/style_resolver`、`crates/style`）
 
 - **`ComputedStyle` 1-byte inline 繼承 `inert` 旗標（0 bytes 成長）**：
-  - 比照 [crates/computed_style/src/lib.rs](../../crates/computed_style/src/lib.rs) 既有的 `inside_blocking_wheel_event_handler: bool`，於其緊鄰的 1-byte padding 位置放入 `inert_flags: u8`（區分「因 `[inert]` 屬性」與「因 modal dialog 阻隔」兩個位元，讓 `<div inert><dialog>` 在 `showModal()` 時仍正確維持 inert，而未受 `[inert]` 祖先包住的 `topmost_modal_dialog` 清除 modal-blocked 位元並向下繼承）。
-  - 同步納入 `inherited!`、`PartialEq`、`from_inherited_and_non_inherited`、`hash_inherited_summary`（`word3` 尚有 26 bits 空位）、`StyleDifference::between`（歸類為 `Paint` 級，不觸發 layout 重排）以及 `style/src/parallel.rs` 的 `FlatTree` 快照；`getComputedStyle().pointerEvents` 與 `userSelect` 維持原值不變。
+  - 比照 [crates/computed_style/src/lib.rs](../../crates/computed_style/src/lib.rs) 既有的 `inside_blocking_wheel_event_handler: bool`，於其緊鄰的 1-byte padding 位置放入 `is_inert: bool`（由 `style/src/lib.rs` 與 `style/src/parallel.rs` 結合 DOM `[inert]` 屬性與 `modal_dialog` 狀態往下傳遞，使 `<div inert><dialog>` 在 `showModal()` 時仍正確維持 inert，而未受 `[inert]` 祖先包住的 `modal_dialog` 清除 modal 阻隔並向下繼承）。
+  - 同步納入 `inherited!`、`PartialEq`、`from_inherited_and_non_inherited`、`hash_inherited_summary`（`word3` 尚有空位）、`StyleDifference::between`（歸類為 `Paint` 級，不觸發 layout 重排）以及 `style/src/parallel.rs` 的 `FlatTree` 快照；`getComputedStyle().pointerEvents` 與 `userSelect` 維持原值不變。
 - **偽類與偽元素**：
   - 新增 `:modal` 與 `:popover-open`（同步更新 `css::selector::PseudoClass`、`style::matcher::SimplePseudoClass`、`StyleElement`、`DomMatchElement`、`FlatTree::pseudo_bits`［30/32 bits，仍落在 `u32` 內］、`invalidation.rs` 與 `dom/src/probe.rs`）。
   - 擴充 `:open` 讓開啟中的 `<dialog>` 與 `popover`（不限 `is_form_or_disclosure`）皆正確匹配。
@@ -130,24 +131,24 @@
 
 ### 4. `<dialog>`、Popover API、焦點與輸入（`crates/dom_api`、`crates/dom_js`、`crates/dom_wasm`）
 
-- **`HTMLDialogElement`（[crates/dom_api/src/interfaces.rs](../../crates/dom_api/src/interfaces.rs)）**：
+- **`HTMLDialogElement`（[crates/dom_api/src/dialog.rs](../../crates/dom_api/src/dialog.rs)、[crates/dom_api/src/interfaces.rs](../../crates/dom_api/src/interfaces.rs)）**：
   - 實作 `open`、`returnValue`、`closedBy`（`"any"`／`"closerequest"`／`"none"`，預設自動對應 modal→`closerequest`、non-modal→`none`）、`show()`、`showModal()`、`close(returnValue?)`、`requestClose(returnValue?)`。
-  - `showModal()` 檢查連線狀態、不可已為 `open`（否則 `InvalidStateError`）、不可正處於開放 popover 狀態（否則 `InvalidStateError`），進入 Top Layer、設為 modal、派發 `beforetoggle`／排程 `toggle`、更新 inertness、移除已開啟的 `auto` popovers 並執行 dialog focusing steps（優先選 `<dialog>` 內第一個 `autofocus` 候選，否則選第一個可聚焦後代或 `<dialog>` 本身；記錄原焦點元素供關閉時還原）。
-  - `close()` 移出 Top Layer、移除 `open` 屬性、還原 inertness、選擇性設定 `returnValue`、還原焦點、排程 `close` 事件與 `toggle` 事件；移除出 DOM 樹時同步退出 Top Layer 與清理狀態。
-  - `requestClose()` 與 `Escape` 鍵／`closedBy="any"` 點擊外部（`::backdrop` 或非後代）先派發可取消的 `cancel` 事件（依 user activation 規則決定是否允許取消），未取消時呼叫 `close()`。
+  - `show()` 與 `showModal()` 皆檢查連線與狀態條件，同步隱藏非祖先開啟中 `"auto"` popovers；`showModal()` 進入 Top Layer、設為 modal、派發 `beforetoggle`／排程合併 `toggle`、更新 inertness、註冊內部 `CloseWatcherStack` 並執行 dialog focusing steps（優先選 `<dialog>` 內第一個 `autofocus` 候選，否則選第一個可聚焦後代或 `<dialog>` 本身，支援 `delegatesFocus`；記錄原焦點元素供關閉時不捲動還原）。
+  - `close()` 移出 Top Layer（若同時為開啟中 popover 則保留 Top Layer 直到 popover 關閉）、移除 `open` 屬性、還原 inertness、選擇性設定 `returnValue`、還原焦點、排程 `close` 事件與 `toggle` 事件；移除出 DOM 樹時同步退出 Top Layer 與清理狀態。
+  - `requestClose()` 與 `Escape` 鍵／`closedBy="any"` 點擊外部（經 `paint::HitTestResult::hit_backdrop` 精準區分 `::backdrop` 與 `<dialog>` 本體／溢位子元素）先派發可取消的 `cancel` 事件（依 user activation 規則決定是否允許取消），未取消時呼叫 `close()`。
 - **`<form method="dialog">`（[crates/dom_api/src/forms.rs](../../crates/dom_api/src/forms.rs)）**：
   - `submit_form` 在偵測 `method == "dialog"` 時，於 `host.mutate` 外找尋最近的祖先 `<dialog>`，依 submitter 取得 `returnValue`（按鈕 `value` 或 `<input type=image>` 座標／值）並執行關閉流程。
-- **Popover API（`HTMLElement`、`HTMLButtonElement`、`HTMLInputElement`、`ToggleEvent`）**：
+- **Popover API（[crates/dom_api/src/popover.rs](../../crates/dom_api/src/popover.rs)、`HTMLElement`、`HTMLButtonElement`、`HTMLInputElement`、`ToggleEvent`）**：
   - `HTMLElement.popover` 屬性反射（無屬性為 `null`；空字串與 `"auto"` 正規化為 `"auto"`；`"manual"` 為 `"manual"`；其餘無效值反映為 `"manual"`），`showPopover(options?)`、`hidePopover()`、`togglePopover(options?)`（支援 boolean 或 `TogglePopoverOptions { source, force }`）。
-  - `popoverTargetElement`（element reference 反射，於 `dom_api/src/reflect.rs` 新增 helper，遵守 shadow tree scope 規則）與 `popoverTargetAction`（`"toggle"`／`"show"`／`"hide"`，預設 `"toggle"`）。
-  - 放寬 [crates/dom/src/input.rs](../../crates/dom/src/input.rs) 與 [crates/dom_api/src/activation.rs](../../crates/dom_api/src/activation.rs)，讓具 `popovertarget` 的 `<button>` 與 `<input type="button|submit|reset|image">` 具備活化行為並觸發對應動作。
-  - 開啟 `"auto"` popover 時計算 topmost popover ancestor，自動收合所有非祖先開啟中 `"auto"` popovers；於 `beforetoggle`（可取消，開啟時 `oldState="closed", newState="open"`）後進入 Top Layer、合併排程 `toggle` 事件（含 `source`）。
-  - Light dismiss：於 [crates/dom_api/src/input.rs](../../crates/dom_api/src/input.rs) 的 `FrameMouse::mouse_down` 記錄 `pointerdown` 時對應的 topmost clicked popover，於 `mouse_up` 時檢查若兩者相同且位於開啟中 `"auto"` popover 之外，收合至共同祖先；`Escape` 鍵在 `EventHandler::handle_key` 中優先檢查最上層關閉目標（最上層 modal `<dialog>` 或最上層 `"auto"` popover，在 `<input type=search>` 清空之外依規範順序處理）。
+  - `popoverTargetElement`（element reference 反射，遵守 shadow tree scope 規則）與 `popoverTargetAction`（`"toggle"`／`"show"`／`"hide"`，預設 `"toggle"`）。
+  - 放寬 [crates/dom/src/input.rs](../../crates/dom/src/input.rs) 與 [crates/dom_api/src/activation.rs](../../crates/dom_api/src/activation.rs)，讓具 `popovertarget` 的 `<button>` 與 `<input type="button|submit|reset|image">` 具備活化行為並觸發對應動作（同時阻止位於 invoker 按鈕內的巢狀 popover 再次觸發父按鈕）。
+  - 依現代 HTML §6.12.2 順序執行開啟流程（`beforetoggle` → 重檢連線與狀態並防重入關閉中開啟 `"auto"` → 計算 topmost popover ancestor 並隱藏非祖先 `"auto"` popovers → 再次重檢 → 進入 Top Layer 與 `auto_popover_list`／`CloseWatcherStack` → `focus_popover` → 排程合併 `toggle` 並處理 `ToggleEvent.source` 的 legacy shadow retargeting）。
+  - Light dismiss：於 [crates/dom_api/src/input.rs](../../crates/dom_api/src/input.rs) 的 `FrameMouse::mouse_down` 於 `pointerdown` 後記錄仍連線的點擊目標，於 `mouse_up` 的 `pointerup` 前依序執行 popover light dismiss 與 `<dialog closedby="any">` light dismiss；`Escape` 鍵統一由 `CloseWatcherStack` 處理最上層關閉目標。
 - **焦點與 `autofocus`（[crates/dom_api/src/focus.rs](../../crates/dom_api/src/focus.rs)）**：
-  - `is_focusable_area`、`focus()`、`mouse_focus`、`navigation_order`（遍歷時向下傳遞 inert 狀態並直接從 `topmost_modal_dialog` 開始掃描，維持 O(N)）、`focus_fixup`（元素成為 inert 時自動失焦）皆尊重 `Cx::is_inert()`。
+  - `is_focusable_area`、`focus()`、`mouse_focus`、`focus_fixup`（元素成為 inert 或 `visibility: hidden` 時自動失焦）皆尊重 `Cx::is_inert()`；`collect_focus_scope` 實作遞迴的 invoker-scoped popover 焦點導覽、shadow root／`<slot>` scope、`delegatesFocus` 與 `sequential_focus_starting_point`。
   - `autofocus_inserted` 排除位於 `<dialog>` 內的候選（交由 dialog 開啟時的 focusing steps 處理）。
 - **`dom_wasm` 邊界**：
-  - 所有新介面與成員僅對 JS 暴露，不改動 `machopo:dom` WIT；於 [crates/dom_wasm/tests/it/wit.rs](../../crates/dom_wasm/tests/it/wit.rs) 按 `INTERFACES` 順序加入 `HTMLDialogElement` 與 `ToggleEvent`。
+  - 所有新介面與成員僅對 JS 暴露，`machopo:dom` WIT 僅補齊 1 行型別別名 `type html-dialog-element = node;`（零新增 WIT 函式），於 [crates/dom_wasm/tests/it/wit.rs](../../crates/dom_wasm/tests/it/wit.rs) 按 `INTERFACES` 順序加入 `HTMLDialogElement` 與 `ToggleEvent`。
 
 ### 測試
 
@@ -214,10 +215,13 @@
 - **`2-1A`（內部關閉堆疊與濫用防護）**：在 `dom::DocumentData` 實作精簡的內部關閉請求堆疊（HTML §6.6.7 的 groups 堆疊 + user activation 濫用防護，不對 JS 暴露 `window.CloseWatcher`），同時服務第 2 階段 `<dialog>`（含 non-modal `closedby` 與 `closedby="none"` 擋下層）與第 3 階段 Popover `auto`。不選無群組／無濫用防護的簡易清單（`2-1B`）。
 - **`2-2A`（`closedBy="any"` 的 `::backdrop` 判定）**：在 `paint::HitTestResult`、`dom_api::Hit` 與 `renderer::Frame::hit_test` 加入 `hit_backdrop: bool`（對齊 Blink `HitTestResult::InnerPossiblyPseudoNode()->IsBackdropPseudoElement()`），精準區分點擊 `::backdrop` 與點擊 `<dialog>` 自身／突出子元素。不選用 `bounding_client_rect` 幾何反推（`2-2B`）。
 - **`2-3A`（第 2 階段 WPT 納管範圍）**：本階段納管 `html/semantics/interactive-elements/the-dialog-element/` 中不依賴範圍外功能之行為測試與 top-layer／`::backdrop`／centering reftest，補納 `inert/inert-with-modal-dialog-001/002/003.html`，並收斂既有 `.ini`（`interfaces.html`、`reflection-misc.html`、`autofocus-dialog.html`、`dialog-animation.html`、`dialog-backdrop-animation.html`）；排除依賴 Popover API（第 3 階段）、`overlay`、`CloseWatcher` JS API、`commandfor`、`moveBefore` 與未實作元素之測試。不將 reftest 延至第 3 階段（`2-3B`）。
+- **`3-1A`（Popover Invoker-Scoped 焦點導覽）**：將 `dom_api::focus::navigation_order` 重構為遞迴的焦點導覽 scope（對應 Blink `ScopedFocusNavigation::OwnedByPopoverInvoker`）：在原 DOM 位置略過由 invoker 開啟的 popover，走訪到 invoker 後立即展開該 popover 子 scope（支援巢狀、disabled invoker 佔位與防環狀），並一併補齊 shadow root／`<slot>` 焦點 scope；無 Top Layer 頁面採 O(1) 早退零額外成本。不選僅做 `[autofocus]`／焦點復原而維持平鋪 DOM 順序（`3-1B`）。
+- **`3-2A`（`popover="auto"` 關閉堆疊與 Light Dismiss 整合）**：於 `dom::DocumentData` 維護 `auto_popover_list` 處理 `auto` popover 階層與共同祖先，同時讓每個開啟中的 `auto` popover 註冊 `CloseWatcherTarget::Popover` 進共用 `CloseWatcherStack`（`manual` 不註冊），並於 `FrameMouse` 統一協調 popover 與 `<dialog closedby="any">` 的 `Escape`／light dismiss；`showModal()` 同步呼叫 `hide_all_popovers_until(None)`。不選與 `CloseWatcherStack` 分離的獨立清單（`3-2B`）。
+- **`3-3A`（第 3 階段 WPT、情境測試與文件收尾）**：納管 `html/semantics/popovers/` 適用行為測試與 reftest（排除 `popover="hint"`／`interestfor`、Anchor Positioning、`command`/`commandfor`、`overlay`、touch／`contextmenu` 與 ARIA `minimum-role`），並補納第 2 階段延後的 5 份 `<dialog>`+Popover 測試；於 `resources/demo.html` 加入 `#dialog-popover-demo` 並新增 `tests/scenarios/dialog-popover.txt` 實跑驗證；收尾移除暫存 `mutate-stage*.toml` 並同步更新 `docs/limitations.md`、`docs/architecture.md` 與相關 crate README。不選精簡納管並略過 reftest 與 demo 情境（`3-3B`）。
 
 ## 待決定
 
-- 第 3 階段開始前確認 `popovers/` WPT 的納管與排除清單，以及 `about:demo` 展示互動細節。
+無。
 
 ## 之後的可能
 

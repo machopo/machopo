@@ -1,0 +1,27 @@
+# about:demo's modal `<dialog>` and Popover API section: opening a modal dialog
+# renders it centered with a blurred `::backdrop` in the top layer and focuses
+# its `[autofocus]` input, `Escape` closes it, `<form method="dialog">` submits
+# its `returnValue`, and a `popover="auto"` button toggles a top-layer popover
+# escaping an `overflow: hidden` container and light-dismisses on outside click.
+window size=800x600
+navigate about:demo
+wait-loaded
+scroll-to #dialog-popover-demo
+capture initial
+click #demo-dialog-open
+wait-text #demo-dialog-note "Dialog open (focused: demo-dialog-input)."
+expect-differs initial #demo-dialog
+screenshot dialog-open
+key Escape
+wait-text #demo-dialog-note "Dialog closed (returnValue: none)."
+click #demo-dialog-open
+wait-text #demo-dialog-note "Dialog open (focused: demo-dialog-input)."
+click #demo-dialog-confirm
+wait-text #demo-dialog-note "Dialog closed (returnValue: confirmed)."
+capture before-popover
+click #demo-popover-btn
+wait-text #demo-popover-note "Popover open."
+expect-differs before-popover #demo-popover
+screenshot popover-open
+click #demo-dialog-note
+wait-text #demo-popover-note "Popover closed."

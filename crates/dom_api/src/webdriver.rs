@@ -471,10 +471,10 @@ pub fn send_keys<H: ScriptHost>(
         let body =
             cx.qualified_name(node) == Some(dom::QualifiedName::html(dom::names::local::BODY));
         let focusable = crate::focus::is_focusable_area(cx, node);
-        let interactable = body || root || focusable;
         let had_focus = cx
             .focused_element(cx.document_of(node))
-            .is_some_and(|focused| elise::Gc::ptr_eq(focused, node));
+            .is_some_and(|focused| elise::Gc::ptr_eq(cx.retarget(focused, Some(node)), node));
+        let interactable = body || root || focusable || had_focus;
         (file, interactable, focusable, had_focus)
     });
     if file {

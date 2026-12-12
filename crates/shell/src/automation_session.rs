@@ -456,6 +456,11 @@ pub struct AutomationSession {
     scrolls: HashMap<u64, (TabId, Reply)>,
     /// `Machopo.waitForInputHandled`s, by tab.
     input_handled: Vec<(TabId, Reply)>,
+    /// Tabs whose latest keyboard input arrived via direct page injection
+    /// (`Input.dispatchKeyEvent` or WebDriver `ElementSendKeys`, bypassing
+    /// `BrowserView::key`): `TakeFocus` wraps within the page instead of
+    /// moving focus to the address field.
+    direct_key_tabs: HashSet<TabId>,
     /// From 1.
     webdriver_ids: SequenceNumber<u64>,
     /// The `Machopo` domain's WebDriver methods, by request.
@@ -645,6 +650,7 @@ impl AutomationSession {
             element_captures: HashSet::new(),
             scrolls: HashMap::new(),
             input_handled: Vec::new(),
+            direct_key_tabs: HashSet::new(),
             webdriver_ids: SequenceNumber::starting_at(1),
             webdriver: HashMap::new(),
             sent: Vec::new(),
@@ -1670,8 +1676,17 @@ impl AutomationSession {
             | ContentsEvent::VisualStateReady { .. }
             | ContentsEvent::InputEventAck { .. }
             | ContentsEvent::IdleFrameReady { .. }
-            | ContentsEvent::HitTestRegions(_)
-            | ContentsEvent::TakeFocus { .. } => {}
+            | ContentsEvent::HitTestRegions(_) => {}
+            ContentsEvent::TakeFocus { .. } => {
+                // Direct page key injection (`Input.dispatchKeyEvent` /
+                // WebDriver `ElementSendKeys`) bypasses `BrowserView::key` and
+                // cannot leave the address field once focus moves there, so
+                // wrap sequential navigation back into the page (matching
+                // Chromium's `Shell::TakeFocus`).
+                if self.direct_key_tabs.contains(&tab) {
+                    browser.view_mut().wrap_next_take_focus(tab);
+                }
+            }
             // The main frame's as the session sees its loader change
             // (`changes`), in order with what started it.
             ContentsEvent::NavigationStarted(started) if started.main_frame => {}
@@ -2083,6 +2098,7 @@ impl AutomationSession {
             self.committed.retain(|(tab, _), _| tab != gone);
             self.responded.retain(|(tab, _)| tab != gone);
             self.crashed.retain(|known| known != gone);
+            self.direct_key_tabs.remove(gone);
         }
         // A tab's own connection ends with the tab, as Chrome's does.
         let detached: Vec<ClientId> =
@@ -2941,6 +2957,9 @@ impl AutomationSession {
                         "the tab's renderer has gone",
                     )));
                 }
+                if matches!(command.method, Method::InputDispatchKeyEvent(_)) {
+                    self.direct_key_tabs.insert(tab);
+                }
                 contents.forward_input_event(event);
                 if contents.input_in_flight() == 0 {
                     return Dispatched::Now(Ok(json!({})));
@@ -3016,7 +3035,12 @@ impl AutomationSession {
                 Dispatched::Later
             }
             Method::MachopoDispatchWindowInput(params) => match window_input(params) {
-                Ok(input) => Dispatched::Input(input),
+                Ok(input) => {
+                    if matches!(input, Input::Key { .. }) {
+                        self.direct_key_tabs.remove(&tab);
+                    }
+                    Dispatched::Input(input)
+                }
                 Err(e) => Dispatched::Now(Err(e)),
             },
             Method::MachopoGetTitle => {
@@ -3149,6 +3173,9 @@ impl AutomationSession {
         // The frame has gone: nothing was sent.
         if let Err(e) = contents.webdriver(request_id, frame.as_deref(), request.clone()) {
             return Dispatched::Now(Err(e.into()));
+        }
+        if matches!(request, WebDriverCommand::ElementSendKeys { .. }) {
+            self.direct_key_tabs.insert(tab);
         }
         self.webdriver
             .insert(request_id, (tab, self.reply(client, command)));

@@ -61,6 +61,7 @@ mod css_style_sheet;
 mod cssom;
 mod custom_elements;
 mod indexed_db;
+mod popover;
 /// The document parser's host, which `ScriptEngine` is.
 pub use ::html::parser::ParserHost;
 pub use custom_elements::{

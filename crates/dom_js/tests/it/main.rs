@@ -67,6 +67,7 @@ mod node_tree;
 mod origin_agent_cluster;
 mod origins;
 mod performance;
+mod popover;
 mod queries;
 mod ranges;
 mod remote_frame;

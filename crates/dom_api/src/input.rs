@@ -219,6 +219,11 @@ struct FrameMouse {
     /// matching on `pointerup` (HTML §4.11.4.2; Blink's
     /// `dialog_pointerdown_target_`).
     dialog_light_dismiss: Option<NodeRoot>,
+    /// Open `"auto"` popover ancestor recorded on `pointerdown` for matching
+    /// on `pointerup` (`None` = no active press, `Some(None)` = outside all
+    /// open `"auto"` popovers, `Some(Some(p))` = inside/invoking `p`; HTML
+    /// §6.12.2 / Blink's `popover_pointerdown_target_`).
+    popover_light_dismiss: Option<Option<NodeRoot>>,
 }
 
 impl EventHandler {
@@ -877,6 +882,20 @@ impl FrameMouse {
                 let was_down = self.last_buttons != 0;
                 self.last_buttons = input.buttons;
                 if !was_down {
+                    self.popover_light_dismiss = host.read(|cx| {
+                        let doc = document.get(cx.gc);
+                        if !cx.has_open_auto_popovers(doc) {
+                            return None;
+                        }
+                        Some(
+                            crate::popover::light_dismiss_popover_ancestor(
+                                cx,
+                                doc,
+                                Some(iframe.get(cx.gc)),
+                            )
+                            .map(|p| cx.root(p)),
+                        )
+                    });
                     self.dialog_light_dismiss = host.read(|cx| {
                         crate::dialog::light_dismiss_target(
                             cx,
@@ -896,6 +915,14 @@ impl FrameMouse {
                 self.last_buttons = 0;
                 host.mutate(|cx| cx.set_active_element(document.get(cx.gc), None));
                 self.subframe = None;
+                if let Some(down_popover) = self.popover_light_dismiss.take() {
+                    crate::popover::light_dismiss_popovers(
+                        host,
+                        document,
+                        down_popover.as_ref(),
+                        Some(iframe),
+                    );
+                }
                 if let Some(down_dialog) = self.dialog_light_dismiss.take() {
                     let matches = host.read(|cx| {
                         crate::dialog::light_dismiss_target(
@@ -922,6 +949,7 @@ impl FrameMouse {
         self.last_buttons = 0;
         self.prevent_mouse_event = false;
         self.dialog_light_dismiss = None;
+        self.popover_light_dismiss = None;
     }
 
     fn mouse_move<H: ScriptHost>(
@@ -1004,14 +1032,25 @@ impl FrameMouse {
         let was_down = self.last_buttons != 0;
         self.last_buttons = input.buttons;
         if !was_down {
-            // Record light-dismiss candidate even if `target` is `None` (e.g.
-            // when `dialog::backdrop` has `display: none` or `pointer-events: none`).
+            // Record light-dismiss candidates when `target` is `None` (e.g.
+            // `dialog::backdrop` with `display: none` or `pointer-events: none`);
+            // when a target element is present, popover light-dismiss target is
+            // recorded after `pointerdown` so removing the target during
+            // `pointerdown` suppresses light dismiss (HTML §6.12.2).
+            if target.is_none() {
+                self.popover_light_dismiss = host.read(|cx| {
+                    let doc = document.get(cx.gc);
+                    cx.has_open_auto_popovers(doc).then_some(None)
+                });
+            }
             self.dialog_light_dismiss = host.read(|cx| {
                 let raw = hit_target.as_ref().map(|t| t.get(cx.gc));
                 crate::dialog::light_dismiss_target(cx, document.get(cx.gc), raw, hit_backdrop)
                     .map(|d| cx.root(d))
             });
-            if target.is_none() && self.dialog_light_dismiss.is_some() {
+            if target.is_none()
+                && (self.dialog_light_dismiss.is_some() || self.popover_light_dismiss.is_some())
+            {
                 host.mutate(|cx| {
                     if let Some(window) = cx.window_of(document.get(cx.gc)) {
                         cx.notify_activation(window);
@@ -1038,6 +1077,20 @@ impl FrameMouse {
                 None,
             );
             self.prevent_mouse_event = !not_canceled;
+            self.popover_light_dismiss = host.read(|cx| {
+                let doc = document.get(cx.gc);
+                if !cx.has_open_auto_popovers(doc) {
+                    return None;
+                }
+                let node = hit_target.as_ref().unwrap_or(&target).get(cx.gc);
+                if !cx.is_connected(node) || !Gc::ptr_eq(cx.document_of(node), doc) {
+                    return None;
+                }
+                Some(
+                    crate::popover::light_dismiss_popover_ancestor(cx, doc, Some(node))
+                        .map(|p| cx.root(p)),
+                )
+            });
         } else {
             fire_pointer(
                 host,
@@ -1112,6 +1165,36 @@ impl FrameMouse {
         let info = event_info(input, button.dom(), click_count);
         let pointer_info = event_info(input, button.dom(), 0);
         let pointer_data = PointerEventInfo::mouse(input.buttons);
+        // HTML §6.12.2 / §4.11.4.2: light dismiss runs on `pointerup` before
+        // `pointerup` event listeners observe the release (`pointerdown` ->
+        // `mousedown` -> `beforetoggle` -> `pointerup` -> `mouseup` -> `click`),
+        // with popovers dismissed before `<dialog closedby="any">` so closing
+        // an inner popover exposes an outer `closedby="any"` dialog.
+        if last_release {
+            if let Some(down_popover) = self.popover_light_dismiss.take() {
+                crate::popover::light_dismiss_popovers(
+                    host,
+                    document,
+                    down_popover.as_ref(),
+                    effective.as_ref(),
+                );
+            }
+            if let Some(down_dialog) = self.dialog_light_dismiss.take() {
+                let matches = host.read(|cx| {
+                    let raw = effective.as_ref().map(|t| t.get(cx.gc));
+                    crate::dialog::light_dismiss_target(
+                        cx,
+                        document.get(cx.gc),
+                        raw,
+                        hit_backdrop && capture_at_up.is_none(),
+                    )
+                    .is_some_and(|up| Gc::ptr_eq(up, down_dialog.get(cx.gc)))
+                });
+                if matches {
+                    crate::dialog::light_dismiss_dialog(host, document, &down_dialog);
+                }
+            }
+        }
         if let Some(pointer_target) = &effective {
             let pointer_type = if last_release {
                 event::POINTERUP
@@ -1126,21 +1209,6 @@ impl FrameMouse {
                 &pointer_data,
                 None,
             );
-        }
-        if last_release && let Some(down_dialog) = self.dialog_light_dismiss.take() {
-            let matches = host.read(|cx| {
-                let raw = effective.as_ref().map(|t| t.get(cx.gc));
-                crate::dialog::light_dismiss_target(
-                    cx,
-                    document.get(cx.gc),
-                    raw,
-                    hit_backdrop && capture_at_up.is_none(),
-                )
-                .is_some_and(|up| Gc::ptr_eq(up, down_dialog.get(cx.gc)))
-            });
-            if matches {
-                crate::dialog::light_dismiss_dialog(host, document, &down_dialog);
-            }
         }
         if last_release {
             host.mutate(|cx| cx.clear_pending_pointer_capture(document.get(cx.gc)));

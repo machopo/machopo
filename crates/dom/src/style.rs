@@ -127,6 +127,8 @@ const ALINK_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::ALINK)
 const INERT_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::INERT);
 const OPEN_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::OPEN);
 const CLOSEDBY_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::CLOSEDBY);
+const POPOVER_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::POPOVER);
+const POPOVERTARGET_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::POPOVERTARGET);
 
 /// The elements whose sheets are their document's: HTML's and SVG's
 /// `<style>`, and `<link>`.
@@ -1695,6 +1697,7 @@ impl<'gc> Cx<'_, 'gc> {
         node: NodeRef<'gc>,
         previous: Option<NodeRef<'gc>>,
         next: Option<NodeRef<'gc>>,
+        user_action_parent: Option<NodeRef<'gc>>,
     ) {
         self.tree_changed();
         self.collections_children_changed();
@@ -1704,7 +1707,7 @@ impl<'gc> Cx<'_, 'gc> {
         self.animations_removed(node);
         let connected = self.is_connected(node);
         if connected {
-            self.removed_connected(parent, node, previous, next);
+            self.removed_connected(parent, node, previous, next, user_action_parent);
         }
         self.form_removed(parent, node, next, connected);
         self.directionality_removed(parent, node);
@@ -1716,6 +1719,7 @@ impl<'gc> Cx<'_, 'gc> {
         node: NodeRef<'gc>,
         previous: Option<NodeRef<'gc>>,
         next: Option<NodeRef<'gc>>,
+        user_action_parent: Option<NodeRef<'gc>>,
     ) {
         let mut sheets = self.owns_style_sheets(parent);
         if sheets {
@@ -1801,8 +1805,9 @@ impl<'gc> Cx<'_, 'gc> {
             self.forced_focus_left(parent);
         }
         if states != 0 {
-            self.user_action_element_removed(parent, states);
+            self.user_action_element_removed(parent, user_action_parent.unwrap_or(parent), states);
         }
+        self.clear_disconnected_focus_starting_point(self.document_of(parent));
         if uses {
             self.svg_use_subtree_changed(parent);
         }
@@ -1889,6 +1894,14 @@ impl<'gc> Cx<'_, 'gc> {
             {
                 self.sync_dialog_close_watcher_enabled(element);
             }
+        }
+        if name == POPOVER_ATTRIBUTE
+            && element.qualified_name().namespace() == names::HTML_NAMESPACE
+        {
+            self.popover_attribute_changed(element, old, new);
+        }
+        if name == POPOVERTARGET_ATTRIBUTE {
+            self.popovertarget_attribute_changed(element);
         }
         if name == DIR_ATTRIBUTE {
             self.dir_changed(element, new);

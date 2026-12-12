@@ -85,7 +85,67 @@ impl<'gc> Cx<'_, 'gc> {
         };
         let old = data.hover.get(self.gc);
         data.hover.set(self.gc, element);
-        self.move_chain(old, element, HOVERED, AttributeChanges::HOVER);
+        let old_chain = self.hover_chain(old);
+        let new_chain = self.hover_chain(element);
+        self.move_chains(&old_chain, &new_chain, HOVERED, AttributeChanges::HOVER);
+    }
+
+    /// Recomputes `:hover` flags along `document`'s current hover chain after
+    /// an element enters or leaves the top layer (where `:hover` stops).
+    pub(crate) fn refresh_hover_chain(&self, document: NodeRef<'gc>) {
+        let Some(hover) = self.hover_element(document) else {
+            return;
+        };
+        let full = self.element_chain(Some(hover));
+        let desired = self.hover_chain(Some(hover));
+        for &element in &desired {
+            let flags = element.flags.get();
+            if flags & HOVERED == 0 {
+                element.flags.set(flags | HOVERED);
+                self.state_changed(element, AttributeChanges::HOVER);
+            }
+        }
+        for &element in &full[desired.len().min(full.len())..] {
+            let flags = element.flags.get();
+            if flags & HOVERED != 0 {
+                element.flags.set(flags & !HOVERED);
+                self.state_changed(element, AttributeChanges::HOVER);
+            }
+        }
+    }
+
+    /// HTML §6.6.3 sequential focus navigation starting point of `document`.
+    pub fn sequential_focus_starting_point(&self, document: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        self.document_data(document)?
+            .sequential_focus_starting_point
+            .get(self.gc)
+    }
+
+    /// Sets `document`'s sequential focus navigation starting point.
+    pub fn set_sequential_focus_starting_point(
+        &self,
+        document: NodeRef<'gc>,
+        node: Option<NodeRef<'gc>>,
+    ) {
+        let Some(data) = self.user_action_data(document, node.is_some()) else {
+            return;
+        };
+        data.sequential_focus_starting_point.set(self.gc, node);
+    }
+
+    /// Clears `document`'s sequential focus navigation starting point if it is
+    /// no longer connected.
+    pub(crate) fn clear_disconnected_focus_starting_point(&self, document: NodeRef<'gc>) {
+        let Some(data) = self.document_data(document) else {
+            return;
+        };
+        if data
+            .sequential_focus_starting_point
+            .get(self.gc)
+            .is_some_and(|node| !self.is_connected(node))
+        {
+            data.sequential_focus_starting_point.set(self.gc, None);
+        }
     }
 
     /// `document`'s active element is `element` (one in its tree), or none.
@@ -249,6 +309,10 @@ impl<'gc> Cx<'_, 'gc> {
     ) {
         let old = self.element_chain(old);
         let new = self.element_chain(new);
+        self.move_chains(&old, &new, bit, state);
+    }
+
+    fn move_chains(&self, old: &[NodeRef<'gc>], new: &[NodeRef<'gc>], bit: u32, state: u32) {
         // What both chains end with: the ancestors that keep the state.
         let shared = old
             .iter()
@@ -266,6 +330,27 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// `element` and its flat-tree element ancestors for `:hover`, stopping
+    /// inclusively at any top-layer element (Selectors 4 / HTML top layer).
+    fn hover_chain(&self, element: Option<NodeRef<'gc>>) -> Vec<NodeRef<'gc>> {
+        if !self.has_seen_top_layer() {
+            return self.element_chain(element);
+        }
+        let mut chain = Vec::new();
+        let mut cur = element;
+        while let Some(node) = cur {
+            if self.kind(node) != NodeKind::Element {
+                break;
+            }
+            chain.push(node);
+            if self.is_in_top_layer(node) {
+                break;
+            }
+            cur = self.flat_tree_parent(node);
+        }
+        chain
+    }
+
     /// `element` and its ancestors that are elements, `element` first: in
     /// the flat tree (a host's `:hover` with what is in its shadow tree, a
     /// slot's with what is assigned to it), as Blink's chains are.
@@ -276,12 +361,17 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// The bottom of a chain of `states` (`HOVERED`, `ACTIVE`) went with a
-    /// subtree taken out of `parent`, whose bits are cleared: the chain
-    /// ends at `parent` now, if it is an element (Blink's
-    /// `Document::HoveredElementDetached`, which moves it to the parent
-    /// until the mouse is looked at again).
-    pub(crate) fn user_action_element_removed(&self, parent: NodeRef<'gc>, states: u32) {
-        let Some(data) = self.document_data(self.document_of(parent)) else {
+    /// subtree taken out of `light_parent` (whose flat-tree parent prior to
+    /// detachment was `flat_parent`), whose bits are cleared: the chain ends
+    /// at `flat_parent` now if it is an element holding the state (Blink's
+    /// `Document::HoveredElementDetached`).
+    pub(crate) fn user_action_element_removed(
+        &self,
+        light_parent: NodeRef<'gc>,
+        flat_parent: NodeRef<'gc>,
+        states: u32,
+    ) {
+        let Some(data) = self.document_data(self.document_of(light_parent)) else {
             return;
         };
         // The focused element went: the viewport has the focus, with no
@@ -290,7 +380,7 @@ impl<'gc> Cx<'_, 'gc> {
         // loses its bits.
         if states & FOCUS_CHAIN != 0 {
             data.focused.set(self.gc, None);
-            let above: Vec<NodeRef<'gc>> = self.element_chain(Some(parent));
+            let above: Vec<NodeRef<'gc>> = self.element_chain(Some(flat_parent));
             for element in above {
                 let flags = element.flags.get();
                 if flags & FOCUS_BITS == 0 {
@@ -302,12 +392,14 @@ impl<'gc> Cx<'_, 'gc> {
                 }
             }
         }
-        let parent = (self.kind(parent) == NodeKind::Element).then_some(parent);
+        let parent_el = (self.kind(flat_parent) == NodeKind::Element).then_some(flat_parent);
         if states & HOVERED != 0 {
-            data.hover.set(self.gc, parent);
+            let next = parent_el.filter(|&el| el.flags.get() & HOVERED != 0);
+            data.hover.set(self.gc, next);
         }
         if states & ACTIVE != 0 {
-            data.active.set(self.gc, parent);
+            let next = parent_el.filter(|&el| el.flags.get() & ACTIVE != 0);
+            data.active.set(self.gc, next);
         }
     }
 

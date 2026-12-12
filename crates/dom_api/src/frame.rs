@@ -272,6 +272,10 @@ fn update_element_changes<H: FrameHost>(host: &mut H) {
                 crate::focus::autofocus_inserted(host, element);
                 continue;
             }
+            ElementChange::PopoverAttributeChanged(element) => {
+                crate::popover::hide_popover_on_attribute_change(host, element);
+                continue;
+            }
             ElementChange::MetaReferrer(meta) => {
                 // HTML §4.2.5.1 ("referrer"): re-check connectedness, document
                 // tree membership, `name="referrer"`, and current `content` at

@@ -240,6 +240,10 @@ pub(crate) fn show_dialog<H: ScriptHost>(
         return Ok(());
     }
 
+    // HTML §4.11.4: opening a non-modal `<dialog>` hides open `"auto"` popovers
+    // (preserving any strict ancestor popover).
+    crate::popover::hide_popovers_for_dialog(host, dialog, true);
+
     let opened = host.mutate(|cx| {
         let el = dialog.get(cx.gc);
         if has_open_attribute(cx, el) {
@@ -318,12 +322,33 @@ pub(crate) fn show_modal_dialog<H: ScriptHost>(
         return Ok(());
     }
 
+    // Re-check post-`beforetoggle` invariants before hiding popovers.
     let opened = host.mutate(|cx| {
         let el = dialog.get(cx.gc);
         let document = cx.document_of(el);
         // Re-check post-`beforetoggle` invariants: if script opened, removed,
         // deactivated, or opened the dialog as a popover during `beforetoggle`,
         // silently abort (HTML §4.11.4).
+        if has_open_attribute(cx, el)
+            || !cx.is_connected(el)
+            || !crate::history::is_fully_active(cx, document)
+            || cx.is_popover_open(el)
+        {
+            return false;
+        }
+        true
+    });
+    if !opened {
+        return Ok(());
+    }
+
+    // HTML §4.11.4 step 10: hide non-ancestor open `auto` popovers silently
+    // before promoting this modal dialog to the top layer.
+    crate::popover::hide_popovers_for_dialog(host, dialog, false);
+
+    let opened = host.mutate(|cx| {
+        let el = dialog.get(cx.gc);
+        let document = cx.document_of(el);
         if has_open_attribute(cx, el)
             || !cx.is_connected(el)
             || !crate::history::is_fully_active(cx, document)
@@ -575,8 +600,10 @@ pub(crate) fn handle_escape_close_request<H: ScriptHost>(
                     break;
                 }
             }
-            CloseWatcherTarget::Popover(_) => {
-                // Handled once Popover API is wired to the close watcher stack.
+            CloseWatcherTarget::Popover(node_id) => {
+                crate::popover::close_popover_from_close_request(
+                    host, document, watcher_id, node_id,
+                );
             }
         }
     }
@@ -597,7 +624,8 @@ pub(crate) fn light_dismiss_target<'gc>(
     target: Option<NodeRef<'gc>>,
     is_backdrop: bool,
 ) -> Option<NodeRef<'gc>> {
-    let (_, CloseWatcherTarget::Dialog(node_id), _) = cx.topmost_close_watcher(document)? else {
+    let (_, CloseWatcherTarget::Dialog(node_id), _) = cx.topmost_dialog_close_watcher(document)?
+    else {
         return None;
     };
     let dialog = cx.node_by_id(node_id)?;
@@ -682,7 +710,7 @@ pub(crate) fn form_dialog_return_value<'gc>(
 // --- Dialog focusing steps (HTML §4.11.4.1) ----------------------------------
 
 /// Runs HTML §4.11.4.1 "dialog focusing steps" for `dialog`.
-fn focus_dialog<H: ScriptHost>(host: &mut H, dialog: &NodeRoot) {
+pub(crate) fn focus_dialog<H: ScriptHost>(host: &mut H, dialog: &NodeRoot) {
     enum Action {
         Focus {
             document: NodeRoot,
@@ -831,7 +859,7 @@ fn resolve_shadow_focus_delegate<'gc>(
     scan_tree_for_focus(cx, shadow, true).or_else(|| scan_tree_for_focus(cx, shadow, false))
 }
 
-fn is_shadow_including_inclusive_descendant<'gc>(
+pub(crate) fn is_shadow_including_inclusive_descendant<'gc>(
     cx: &ApiCx<'_, 'gc>,
     node: NodeRef<'gc>,
     ancestor: NodeRef<'gc>,
@@ -846,7 +874,7 @@ fn is_shadow_including_inclusive_descendant<'gc>(
     false
 }
 
-fn is_flat_tree_inclusive_descendant<'gc>(
+pub(crate) fn is_flat_tree_inclusive_descendant<'gc>(
     cx: &ApiCx<'_, 'gc>,
     node: NodeRef<'gc>,
     ancestor: NodeRef<'gc>,

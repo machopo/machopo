@@ -2545,6 +2545,135 @@ impl<F: DictFront> DictHandle<F> for Option<ToggleSourceObject<F::Node>> {
     }
 }
 
+/// A dictionary's `source` (`ShowPopoverOptions` / `TogglePopoverOptions`:
+/// non-nullable `HTMLElement`, omitted by default), validated as a `dom::Node`
+/// wrapper here and narrowed to an HTML element in `ArgType::param`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopoverSourceObject<N>(pub N);
+
+impl<F: DictFront> DictHandle<F> for Option<PopoverSourceObject<F::Node>> {
+    fn read(front: &mut F, dict: &F::Dict, member: MemberName) -> Option<Option<Self>> {
+        Some(
+            front
+                .dict_object::<dom::Node>(dict, member, "HTMLElement")?
+                .map(|object| Some(PopoverSourceObject(object))),
+        )
+    }
+}
+
+/// `ShowPopoverOptions` argument (`showPopover(options?)`), rooting its
+/// optional `source: HTMLElement` across `#[calls_script]`.
+pub struct ShowPopoverOptionsArg;
+
+impl ArgType for ShowPopoverOptionsArg {
+    const DESC: TypeDesc = TypeDesc::Dictionary("ShowPopoverOptions");
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = crate::interfaces::ShowPopoverOptions<T::Node>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<NodeRef<'gc>>;
+
+    fn take<F: Front>(
+        front: &mut F,
+        index: usize,
+    ) -> Option<crate::interfaces::ShowPopoverOptions<F::Node>> {
+        <crate::interfaces::ShowPopoverOptions as Dictionary>::read(front, index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        taken: &'a crate::interfaces::ShowPopoverOptions<O::Node>,
+        _: usize,
+    ) -> Result<Option<NodeRef<'gc>>, ApiError> {
+        let Some(PopoverSourceObject(handle)) = &taken.source else {
+            return Ok(None);
+        };
+        let node = op.object::<dom::Node>(cx, handle);
+        if !crate::popover::is_html_element(cx, node) {
+            return Err(ApiError::type_error(
+                "member source is not of type HTMLElement.",
+            ));
+        }
+        Ok(Some(node))
+    }
+}
+
+/// Resolved `togglePopover` options inside the operation (before rooting).
+pub struct TogglePopoverInput<'gc> {
+    pub(crate) force: Option<bool>,
+    pub(crate) source: Option<NodeRef<'gc>>,
+}
+
+/// Rooted `togglePopover` options passed into `#[calls_script]`.
+pub struct TogglePopoverInputRoot {
+    pub(crate) force: Option<bool>,
+    pub(crate) source: Option<NodeRoot>,
+}
+
+impl<'gc> Root<'gc> for TogglePopoverInput<'gc> {
+    type Rooted = TogglePopoverInputRoot;
+
+    fn root(self, cx: &ApiCx<'_, 'gc>) -> TogglePopoverInputRoot {
+        TogglePopoverInputRoot {
+            force: self.force,
+            source: self.source.map(|n| cx.root(n)),
+        }
+    }
+}
+
+/// `(TogglePopoverOptions or boolean)` argument (`togglePopover(options?)`).
+pub struct TogglePopoverOptionsArg;
+
+impl ArgType for TogglePopoverOptionsArg {
+    const DESC: TypeDesc = TypeDesc::DictOrBool("TogglePopoverOptions");
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = DictOrBool<crate::interfaces::TogglePopoverOptions<T::Node>>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = TogglePopoverInput<'gc>;
+
+    fn take<F: Front>(
+        front: &mut F,
+        index: usize,
+    ) -> Option<DictOrBool<crate::interfaces::TogglePopoverOptions<F::Node>>> {
+        if front.is_dictionary_like(index) {
+            <crate::interfaces::TogglePopoverOptions as Dictionary>::read(front, index)
+                .map(DictOrBool::Dict)
+        } else {
+            Some(DictOrBool::Bool(front.bool_arg(index)))
+        }
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        taken: &'a DictOrBool<crate::interfaces::TogglePopoverOptions<O::Node>>,
+        _: usize,
+    ) -> Result<TogglePopoverInput<'gc>, ApiError> {
+        match taken {
+            DictOrBool::Bool(force) => Ok(TogglePopoverInput {
+                force: Some(*force),
+                source: None,
+            }),
+            DictOrBool::Dict(dict) => {
+                let source = match &dict.source {
+                    Some(PopoverSourceObject(handle)) => {
+                        let node = op.object::<dom::Node>(cx, handle);
+                        if !crate::popover::is_html_element(cx, node) {
+                            return Err(ApiError::type_error(
+                                "member source is not of type HTMLElement.",
+                            ));
+                        }
+                        Some(node)
+                    }
+                    None => None,
+                };
+                Ok(TogglePopoverInput {
+                    force: dict.force,
+                    source,
+                })
+            }
+        }
+    }
+}
+
 /// An init dictionary's `sequence<PointerEvent>` (`coalescedEvents` and
 /// `predictedEvents`), validated to hold `dom::Event` wrappers here and
 /// narrowed to `PointerEvent` via `Cx::pointer_event_data` inside the op.

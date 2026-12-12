@@ -701,26 +701,25 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// Whether `element` has an activation behavior of its type's: a
     /// checkbox's and a radio button's; a submit, image or reset button's
-    /// with a form owner (Blink's: the other inputs' leave a click to an
-    /// ancestor's, a link's).
+    /// with a form owner; or a button/submit/reset/image input invoking a
+    /// popover target (HTML §6.12.3).
     pub fn input_has_activation_behavior(&self, element: NodeRef<'gc>) -> bool {
         match self.input_kind(element) {
             Some(InputKind::Checkbox | InputKind::Radio) => true,
             Some(InputKind::Submit | InputKind::Image | InputKind::Reset) => {
-                self.form_owner(element).is_some()
+                self.form_owner(element).is_some() || self.popover_invoker_target(element).is_some()
             }
+            Some(InputKind::Button) => self.popover_invoker_target(element).is_some(),
             _ => false,
         }
     }
 
     /// Whether `element` is a `<button>` that submits or resets its form
-    /// owner, which its activation behavior does (its `type` a submit
-    /// button's, `reset`'s; not `button`'s; Blink's
-    /// `HTMLFormControlElement` with no form has none).
+    /// owner, or invokes a popover target (HTML §6.12.3).
     pub fn button_has_activation_behavior(&self, element: NodeRef<'gc>) -> bool {
         self.qualified_name(element) == Some(crate::QualifiedName::html(names::local::BUTTON))
-            && self.form_owner(element).is_some()
-            && self.button_type(element) != "button"
+            && ((self.form_owner(element).is_some() && self.button_type(element) != "button")
+                || self.popover_invoker_target(element).is_some())
     }
 
     /// A `<button>`'s type (`type`'s keyword: `submit`, `reset` or

@@ -53,15 +53,16 @@ use crate::typed::{
     PendingPromise, PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
     PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
     PerformanceTimingObject, PointerEventListArg, PointerEventObject, PointerEventSequence,
-    PopStateEventObject, PositionCallback, PositionErrorCallback, ProgressEventObject, Promise,
-    PromiseEdge, PromiseOfAnimation, PromiseOfAny, PromiseOfFontFace, PromiseOfFontFaceSet,
-    PromiseOfFontFaces, PromiseOfUndefined, PromiseRejectionEventObject, RadioNodeListObject,
-    RadioNodeListOrElement, ReaderError, ReaderResult, Records, RelatedTarget, RenderingContext,
-    RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii, ScreenOrientationObject, Sequence,
-    Serialized, SharedWorkerObject, SharedWorkerOptionsArg, SignalMember, SignalObject, Slottables,
-    StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
-    Strings, SubmitEventObject, SubmitterObject, TargetObject, TextEventObject, TimelineArg,
-    TimerHandler, ToggleEventObject, ToggleSourceObject, TransitionEventObject, U16Default302,
+    PopStateEventObject, PopoverSourceObject, PositionCallback, PositionErrorCallback,
+    ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny, PromiseOfFontFace,
+    PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined, PromiseRejectionEventObject,
+    RadioNodeListObject, RadioNodeListOrElement, ReaderError, ReaderResult, Records, RelatedTarget,
+    RenderingContext, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii,
+    ScreenOrientationObject, Sequence, Serialized, SharedWorkerObject, SharedWorkerOptionsArg,
+    ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables, StaticRangeInitArg,
+    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, Strings, SubmitEventObject,
+    SubmitterObject, TargetObject, TextEventObject, TimelineArg, TimerHandler, ToggleEventObject,
+    TogglePopoverOptionsArg, ToggleSourceObject, TransitionEventObject, U16Default302,
     UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
     WakeLockSentinelObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
     WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
@@ -76,10 +77,10 @@ use crate::{
     file_reader, focus, font_loading, form_data, forms, frame, frame_ops, geolocation, geometry,
     handlers, headers, history, html, hyperlink, idle, image, indexed_db, intersection_observer,
     location, markup, media_query_list, menu_list, message, mutation_observer, navigator, node,
-    parent_node, performance, query, range, reflect, request, resize_observer, response, screen,
-    script, scroll, select, selection, shadow_root, slot, storage, svg, svg_geometry, table,
-    text_control, text_encoding, timer, token_list, traversal, ui_event, url, validity, wake_lock,
-    websocket, window, window_or_worker_global_scope, worker, xhr,
+    parent_node, performance, popover, query, range, reflect, request, resize_observer, response,
+    screen, script, scroll, select, selection, shadow_root, slot, storage, svg, svg_geometry,
+    table, text_control, text_encoding, timer, token_list, traversal, ui_event, url, validity,
+    wake_lock, websocket, window, window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -2778,6 +2779,15 @@ crate::declare! {
         method hasPointerCapture(pointerId: i32) -> bool = element::has_pointer_capture;
     }
 
+    dictionary ShowPopoverOptions {
+        source: Option<PopoverSourceObject<T::Node>> = None,
+    }
+
+    dictionary TogglePopoverOptions {
+        force: Option<bool> = None,
+        source: Option<PopoverSourceObject<T::Node>> = None,
+    }
+
     // HTML's elements: an HTML element's interface by its local name.
     interface HTMLElement : Element [element html] {
         // `ElementCSSInlineStyle`'s; `[PutForwards=cssText]`.
@@ -2993,6 +3003,14 @@ crate::declare! {
         attribute hidden: Hidden, get = html::hidden, set = html::set_hidden;
         #[ce_reactions]
         attribute inert: bool, get = reflect::boolean::<{ local::INERT }>, set = reflect::set_boolean::<{ local::INERT }>;
+        #[ce_reactions]
+        attribute popover: Option<DomString>, get = popover::popover, set = popover::set_popover;
+        #[calls_script]
+        method showPopover(options?: ShowPopoverOptionsArg) = popover::show_popover;
+        #[calls_script]
+        method hidePopover() = popover::hide_popover;
+        #[calls_script]
+        method togglePopover(options?: TogglePopoverOptionsArg) -> bool = popover::toggle_popover;
         // HTML's user interaction.
         #[calls_script]
         method click() = activation::click;
@@ -3863,6 +3881,10 @@ crate::declare! {
         #[calls_script]
         method reportValidity() -> bool = validity::report_validity;
         method setCustomValidity(error: DomString) = validity::set_custom_validity;
+        #[ce_reactions]
+        attribute popoverTargetElement: Option<Element>, get = popover::popover_target_element, set = popover::set_popover_target_element;
+        #[ce_reactions]
+        attribute popoverTargetAction: DomString, get = popover::popover_target_action, set = reflect::set_string::<{ local::POPOVERTARGETACTION }>;
     }
 
     interface HTMLButtonElement : HTMLElement [element html button] {
@@ -3894,6 +3916,10 @@ crate::declare! {
         #[calls_script]
         method reportValidity() -> bool = validity::report_validity;
         method setCustomValidity(error: DomString) = validity::set_custom_validity;
+        #[ce_reactions]
+        attribute popoverTargetElement: Option<Element>, get = popover::popover_target_element, set = popover::set_popover_target_element;
+        #[ce_reactions]
+        attribute popoverTargetAction: DomString, get = popover::popover_target_action, set = reflect::set_string::<{ local::POPOVERTARGETACTION }>;
     }
 
     interface HTMLSelectElement : HTMLElement [element html select] {
