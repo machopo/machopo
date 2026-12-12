@@ -9,9 +9,9 @@
 # Our forks (rusty_v8, taffy, vello, wasmtime) are git dependencies, pinned by
 # their `rev` in Cargo.toml (`python scripts/ci.py fork <name>` checks one
 # out to work on). A fork here with `upstream_rev` is that upstream commit and
-# the patches in `patches/<name>/`, which `ci.py third-party` checks give the
-# pinned commit's tree and `python scripts/ci.py patches <name>` exports from
-# the checkout. machopo's own projects, elise and sunaba, aren't here: they
+# the patches in `patches/<name>/`, which `python scripts/ci.py patches --check`
+# checks give the pinned commit's tree and `python scripts/ci.py patches <name>`
+# exports from the checkout. machopo's own projects, elise and sunaba, aren't here: they
 # are crates.io releases, which Cargo.lock pins.
 
 [taffy]

@@ -44,6 +44,7 @@ jobs:
       # After the build, which doesn't need it: `sanity.py docs` reads
       # ../third_party.
       - run: python3 scripts/ci.py third-party
+      - run: python3 scripts/ci.py patches --check
       - run: python3 scripts/sanity.py unsafe
       - run: python3 scripts/sanity.py deps
       - run: python3 scripts/sanity.py spans

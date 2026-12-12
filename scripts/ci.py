@@ -8,6 +8,8 @@ wasm guests.
                                       # check out a fork (rusty_v8, taffy, vello, wasmtime) to work on, and build
                                       # machopo against it; --off: against the commit Cargo.toml pins again
     python scripts/ci.py patches NAME # export a fork's commits since its upstream to patches/NAME
+    python scripts/ci.py patches --check [NAME]
+                                      # check that patches/<name>/ on upstream_rev gives the commit Cargo.toml pins
     python scripts/ci.py guests    # rebuild the wasm guests (C) with wasi-sdk and wit-bindgen
 
 Everything runs against the V8 that `.cargo/config.toml` names: the prebuilt
@@ -46,9 +48,6 @@ THIRD_PARTY = ROOT.parent / "third_party"
 # format-patch` file each, in `patches/<name>/`: machopo's history keeps
 # each version of each change, and its reviews see them.
 PATCHES = ROOT / "patches"
-# Where `third-party` fetches a fork's pinned and upstream commits to check
-# its patches when there is no checkout of it (`fork`) to check them in.
-FORK_CACHE = ROOT / "target" / "forks"
 # The repo's parent's Cargo configuration, which `fork` patches a fork's
 # crates in with: it isn't machopo's, so the patch can't be committed by
 # mistake, and it holds elise's and sunaba's when they are tried out too.
@@ -500,11 +499,35 @@ def export_patches(path: Path, base: str, head: str, directory: Path) -> list[Pa
 
 
 def cmd_patches(args: argparse.Namespace) -> int:
-    """Exports a fork's commits since its upstream (`upstream_rev`) to
-    `patches/<name>/`, from its checkout (`fork`), which must be at the
-    commit machopo pins (`rev` in Cargo.toml): move the pin first, so that the patches and the pin go in the same
-    change. Then checks them, as `third-party` does."""
+    """With `--check`, checks that each fork's (or `args.name`'s) patches in
+    `patches/<name>/` on `upstream_rev` give the commit `Cargo.toml` pins.
+    Without `--check`, exports `args.name`'s commits since its upstream
+    (`upstream_rev`) to `patches/<name>/`, from its checkout (`fork`), which
+    must be at the commit machopo pins (`rev` in Cargo.toml): move the pin
+    first, so that the patches and the pin go in the same change. Then checks
+    them."""
+    if getattr(args, "check", False):
+        pins = fork_pins()
+        if args.name:
+            pin = pins.get(args.name)
+            if not pin:
+                print(f"{args.name}: not a fork Cargo fetches ({', '.join(pins)})")
+                return 1
+            selected = {args.name: pin}
+        else:
+            selected = pins
+        problems = []
+        for name, pin in selected.items():
+            problems += fork_patch_problems(name, pin)
+        for problem in problems:
+            print(problem)
+        if not problems:
+            print("the forks' patches match the commits Cargo.toml pins")
+        return 1 if problems else 0
     name = args.name
+    if not name:
+        print("patches: give a fork name to export, or --check to verify")
+        return 1
     pin = fork_pins().get(name)
     if not pin or not pin.upstream_rev:
         print(f"{name}: third_party.toml gives it no upstream_rev")
@@ -540,9 +563,7 @@ def cmd_third_party(args: argparse.Namespace) -> int:
     commit), and switches one at another commit to it, fetching it first.
     A checkout that holds work of its own (changes not committed, or a
     commit its `origin` doesn't have) is left as it is, with why; push the
-    work and move machopo's pin to it, or put it aside. Then checks that a
-    git dependency's fork with an `upstream_rev` is that commit and its
-    patches in `patches/<name>/` (`fork_patch_problems`). Names the forks
+    work and move machopo's pin to it, or put it aside. Names the forks
     `fork` patched in. Every `test.py` command runs this first: the tests
     read WPT."""
     problems = []
@@ -591,43 +612,45 @@ def cmd_third_party(args: argparse.Namespace) -> int:
                     f"{name}: submodule {submodule} is empty; "
                     f"`git -C {path} submodule update --init --depth 1 {submodule}`"
                 )
-    for name, pin in fork_pins().items():
-        problems += fork_patch_problems(name, pin)
     patched = patched_forks()
     if patched:
         print(f"built against the checkouts in {THIRD_PARTY} of {', '.join(patched)} (`ci.py fork --off <name>` undoes it)")
     for problem in problems:
         print(problem)
     if not problems:
-        print("third_party matches third_party.toml, and the forks' patches the commits Cargo.toml pins")
+        print("third_party matches third_party.toml")
     return 1 if problems else 0
 
 
 def fork_patch_problems(name: str, pin: Pin) -> list[str]:
     """`patch_problems` for a fork, in its checkout (`fork`) when there is
-    one, else in a bare repository in `FORK_CACHE` that the pinned and
-    upstream commits are fetched into, shallowly: the check reads their
-    trees alone."""
+    one, else in a scratch bare repository that the pinned and upstream
+    commits are fetched into, shallowly: the check reads their trees alone,
+    and keeping it out of `target/` avoids CI's Cargo cache cleaning or
+    saving it."""
     directory = PATCHES / name
     if not pin.upstream_rev and not patch_files(directory):
         return []
-    path = THIRD_PARTY / name
-    try:
-        if (path / ".git").exists():
-            if not has_commit(path, pin.ref):
-                fetch_commit(path, pin.ref)
-        else:
-            path = FORK_CACHE / f"{name}.git"
-            if not path.exists():
-                path.mkdir(parents=True)
-                git(path, "init", "--quiet", "--bare")
-                git(path, "remote", "add", "origin", pin.repository)
-            wanted = [rev for rev in (pin.ref, pin.upstream_rev) if rev and not has_commit(path, rev)]
+    checkout = THIRD_PARTY / name
+    if (checkout / ".git").exists():
+        try:
+            if not has_commit(checkout, pin.ref):
+                fetch_commit(checkout, pin.ref)
+        except SystemExit as error:
+            return [f"{name}: couldn't fetch {pin.ref[:12]} from {pin.repository} into {checkout}: {error}"]
+        return patch_problems(name, checkout, pin, directory)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
+        path = Path(scratch) / f"{name}.git"
+        path.mkdir()
+        try:
+            git(path, "init", "--quiet", "--bare")
+            git(path, "remote", "add", "origin", pin.repository)
+            wanted = list(dict.fromkeys(rev for rev in (pin.ref, pin.upstream_rev) if rev))
             if wanted:
                 git(path, "fetch", "--quiet", "--depth", "1", "origin", *wanted)
-    except SystemExit as error:
-        return [f"{name}: couldn't fetch {pin.ref[:12]} from {pin.repository} into {path}: {error}"]
-    return patch_problems(name, path, pin, directory)
+        except SystemExit as error:
+            return [f"{name}: couldn't fetch {pin.ref[:12]} from {pin.repository} into {path}: {error}"]
+        return patch_problems(name, path, pin, directory)
 
 
 # --- fork ---------------------------------------------------------------------
@@ -983,9 +1006,18 @@ def main() -> int:
     fork.set_defaults(func=cmd_fork)
     patches = sub.add_parser(
         "patches",
-        help="export a fork's commits since its upstream_rev to patches/NAME, from its checkout at the pinned commit",
+        help="export a fork's commits since its upstream_rev to patches/NAME, or --check them against Cargo.toml",
     )
-    patches.add_argument("name", help="the fork, as third_party.toml names it (taffy, vello), checked out by `fork`")
+    patches.add_argument(
+        "name",
+        nargs="?",
+        help="the fork, as third_party.toml names it (taffy, vello); omit with --check to verify every fork",
+    )
+    patches.add_argument(
+        "--check",
+        action="store_true",
+        help="check that patches/<name>/ on upstream_rev gives the commit Cargo.toml pins",
+    )
     patches.set_defaults(func=cmd_patches)
     guests = sub.add_parser("guests", help="rebuild dom_wasm's test guests (C) with wasi-sdk and wit-bindgen")
     guests.set_defaults(func=cmd_guests)

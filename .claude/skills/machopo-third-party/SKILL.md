@@ -14,13 +14,13 @@ description: >-
 - **改 fork 要盡量小**：程式裡用 `machopo:` 註解標出來，並記在該 fork 的 `README.machopo.md` 的「Local modifications」。fork 用自己 `rust-toolchain.toml` 釘住的版本也要能編（有釘的話）。
 - **不要對上游開 issue、PR 或留言**（rusty_v8、taffy、vello、web-platform-tests、html5ever……）：要回報的事先在本地寫好草稿給人審核。
 - **怎麼在本機改 fork**：rusty_v8、taffy、vello、wasmtime 是 Cargo 的 git 依賴，平常沒有 checkout。要改時 `python3 scripts/ci.py fork <名稱>`：完整 clone 到 `../third_party` 底下，並在 repo 上一層的 `.cargo/config.toml` 寫 `[patch]` 讓 machopo 用它（這段期間 `Cargo.lock` 的變動**不要 commit**）；改完 `python3 scripts/ci.py fork --off <名稱>`。不帶名稱的 `ci.py fork` 列出哪些 fork 正被 patch。
-- **更新 pin 與 push 順序**：fork 每多一個 commit（只改 `README.machopo.md` 的也算），在同一次改動裡更新 machopo 的 pin：`Cargo.toml` 裡那個 fork 每個依賴的 `rev`（和 `Cargo.lock`）；rusty_v8 釘的是 fork 的 CI 從 `machopo` 的 commit 做出的精簡 commit（`machopo-crate` 分支），要等它做好。**先 push fork、再 push machopo**：Cargo 只抓得到 push 過的 commit，`python3 scripts/ci.py third-party` 與 `test.py` 也會檢查 patch 和 pin 是否對得上。
+- **更新 pin 與 push 順序**：fork 每多一個 commit（只改 `README.machopo.md` 的也算），在同一次改動裡更新 machopo 的 pin：`Cargo.toml` 裡那個 fork 每個依賴的 `rev`（和 `Cargo.lock`）；rusty_v8 釘的是 fork 的 CI 從 `machopo` 的 commit 做出的精簡 commit（`machopo-crate` 分支），要等它做好。**先 push fork、再 push machopo**：Cargo 只抓得到 push 過的 commit，`python3 scripts/ci.py patches --check`（CI 的 `lint` job）也會檢查 patch 和 pin 是否對得上。
 - **`../third_party/wpt` 是上游原樣，不要改它**：要跑哪些測試、預期結果、怎麼換 commit 都在 `tests/wpt/`（見 `tests/wpt/README.md`）。
 
 ## `taffy`、`vello`
 
 - 緊跟上游 `main`，上游優先：fork 上每個 commit 只做一件事、帶 fork 自己的測試，寫成可以直接送上游的樣子，並在 `README.machopo.md` 的「Local modifications」標明上游狀態（只在 fork 的寫理由）。`README.machopo.md` 是最後一個、只改它的 commit。
-- 每個 commit 對應 `patches/<名稱>/` 底下的一個 patch：fork 多 commit 時更新 `Cargo.toml` 的 `rev`（rebase 到上游新 commit 時連同 `third_party.toml` 的 `upstream_rev`），再用 `python3 scripts/ci.py patches <名稱>` 從 `ci.py fork` 的 checkout 匯出；`ci.py third-party` 會檢查 patch 套在 `upstream_rev` 上是否與 `rev` 一致（沒有 checkout 時把兩個 commit 抓進 `target/forks/`）。
+- 每個 commit 對應 `patches/<名稱>/` 底下的一個 patch：fork 多 commit 時更新 `Cargo.toml` 的 `rev`（rebase 到上游新 commit 時連同 `third_party.toml` 的 `upstream_rev`），再用 `python3 scripts/ci.py patches <名稱>` 從 `ci.py fork` 的 checkout 匯出；`ci.py patches --check` 會檢查 patch 套在 `upstream_rev` 上是否與 `rev` 一致（沒有 checkout 時在暫時的 bare repo 裡 shallow 抓這兩個 commit 檢查）。
 - rebase 之前在舊頂端打 tag（`machopo-<日期>`），確保 machopo 舊 commit 釘的 rev 拿得到：Cargo 照 `rev` 抓 commit，rebase 掉、沒有 tag 的 commit GitHub 不一定給。
 - 修改時跑 fork 自己的測試（其 `README.machopo.md` 的「Tests」）和 machopo 相關測試。
 - 升級 `vello` 時若 `raster` 的 `upstream_*` 測試失敗，表示上游已補上功能：照 `docs/render-gaps.md` 拿掉 playback 裡補的那段。

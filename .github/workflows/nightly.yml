@@ -58,6 +58,7 @@ jobs:
         with:
           cache: linux-ci
           save-cache: "true"
+          third-party: "false"
       - run: cargo build --profile ci -p shell --bin machopo -p driver --bin machopodriver
       - uses: actions/upload-artifact@v4
         with:

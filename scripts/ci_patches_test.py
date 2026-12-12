@@ -1,5 +1,5 @@
 """Tests of `ci.py`'s forks: `patches` exports a fork's commits since its
-upstream (`upstream_rev`), `third-party` checks that those patches on that
+upstream (`upstream_rev`), `patches --check` checks that those patches on that
 commit give the pinned commit's files, and `fork` checks a fork out to work
 on and patches it in, in small repositories made for each test (an
 upstream, a fork of it, and a checkout of the fork).
@@ -176,8 +176,8 @@ class Patches(unittest.TestCase):
 
 
 class Commands(unittest.TestCase):
-    """`ci.py patches` and `ci.py third-party` on a fork checked out in
-    `third_party/`, as Cargo.toml would pin it."""
+    """`ci.py patches` (export and `--check`) and `ci.py third-party` on a fork
+    checked out in `third_party/`, as Cargo.toml would pin it."""
 
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -194,7 +194,6 @@ class Commands(unittest.TestCase):
         values = {
             "THIRD_PARTY": self.third_party,
             "PATCHES": self.patches,
-            "FORK_CACHE": root / "cache",
             "PARENT_CONFIG": root / ".cargo" / "config.toml",
             "third_party_pins": lambda: {},
         }
@@ -214,28 +213,47 @@ class Commands(unittest.TestCase):
 
     def test_patches_exports_at_the_pinned_commit(self) -> None:
         with self.pins(self.head):
-            code, out = self.run_command(ci.cmd_patches, name="fork")
+            code, out = self.run_command(ci.cmd_patches, name="fork", check=False)
         self.assertEqual(code, 0, out)
         self.assertEqual([file.name for file in ci.patch_files(self.patches / "fork")], ["0001-Change-a.patch"])
         self.assertIn("1 patch in", out)
 
     def test_patches_wants_the_checkout_at_the_pin(self) -> None:
         with self.pins(self.base):
-            code, out = self.run_command(ci.cmd_patches, name="fork")
+            code, out = self.run_command(ci.cmd_patches, name="fork", check=False)
         self.assertEqual(code, 1)
         self.assertIn("move the pin", out)
         self.assertFalse((self.patches / "fork").exists())
 
-    def test_third_party_checks_the_patches(self) -> None:
+    def test_patches_without_name_or_check_is_told(self) -> None:
         with self.pins(self.head):
-            self.assertEqual(self.run_command(ci.cmd_patches, name="fork")[0], 0)
-            code, out = self.run_command(ci.cmd_third_party)
-        self.assertEqual(code, 0, out)
+            code, out = self.run_command(ci.cmd_patches, name=None, check=False)
+        self.assertEqual(code, 1)
+        self.assertIn("--check", out)
+
+    def test_patches_check_verifies_the_patches(self) -> None:
+        with self.pins(self.head):
+            self.assertEqual(self.run_command(ci.cmd_patches, name="fork", check=False)[0], 0)
+            code, out = self.run_command(ci.cmd_patches, name=None, check=True)
+            self.assertEqual(code, 0, out)
+            self.assertIn("match", out)
+            code, out = self.run_command(ci.cmd_patches, name="fork", check=True)
+            self.assertEqual(code, 0, out)
+            code, out = self.run_command(ci.cmd_patches, name="other", check=True)
+            self.assertEqual(code, 1)
+            self.assertIn("not a fork", out)
         newer = commit(self.fork, {"src/lib.rs": b"fn a() { /* newer */ }\n"}, "Change a again")
         with self.pins(newer):
-            code, out = self.run_command(ci.cmd_third_party)
+            code, out = self.run_command(ci.cmd_patches, name=None, check=True)
         self.assertEqual(code, 1)
         self.assertIn("ci.py patches fork", out)
+
+    def test_third_party_does_not_check_fork_patches(self) -> None:
+        newer = commit(self.fork, {"src/lib.rs": b"fn a() { /* unexported */ }\n"}, "Unexported")
+        with self.pins(newer):
+            code, out = self.run_command(ci.cmd_third_party)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.strip(), "third_party matches third_party.toml")
 
 
 class Forks(unittest.TestCase):
@@ -260,7 +278,6 @@ class Forks(unittest.TestCase):
         values = {
             "THIRD_PARTY": self.third_party,
             "PATCHES": self.patches,
-            "FORK_CACHE": self.root / "machopo" / "target" / "forks",
             "PARENT_CONFIG": self.config,
             "FORKS": {"fork": ci.Fork("fork", {"fork": ".", "fork-sub": "sub"})},
             "third_party_pins": lambda: {},
@@ -297,21 +314,36 @@ class Forks(unittest.TestCase):
 
     def test_patches_are_checked_with_no_checkout(self) -> None:
         ci.export_patches(self.remote, self.base, self.head, self.patches / "fork")
-        problems = ci.fork_patch_problems("fork", ci.Pin(self.url, self.head, upstream_rev=self.base))
+        seen_paths: list[Path] = []
+        real_patch_problems = ci.patch_problems
+
+        def inspect_repo(name: str, path: Path, fork_pin: ci.Pin, directory: Path) -> list[str]:
+            seen_paths.append(path)
+            self.assertEqual(git(path, "rev-parse", "--is-bare-repository"), "true")
+            # The two commits alone, not the history between or before.
+            self.assertEqual(git(path, "rev-parse", "--is-shallow-repository"), "true")
+            return real_patch_problems(name, path, fork_pin, directory)
+
+        with mock.patch.object(ci, "patch_problems", side_effect=inspect_repo):
+            problems = ci.fork_patch_problems("fork", ci.Pin(self.url, self.head, upstream_rev=self.base))
         self.assertEqual(problems, [])
-        cache = ci.FORK_CACHE / "fork.git"
-        self.assertEqual(git(cache, "rev-parse", "--is-bare-repository"), "true")
-        # The two commits alone, not the history between or before.
-        self.assertEqual(git(cache, "rev-parse", "--is-shallow-repository"), "true")
+        self.assertEqual(len(seen_paths), 1)
+        # Scratch bare repo is cleaned up and never placed under target/.
+        self.assertFalse(seen_paths[0].exists())
+        self.assertFalse((self.root / "machopo" / "target").exists())
         self.assertFalse((self.third_party / "fork").exists())
         newer = commit(self.remote, {"src/lib.rs": b"fn a() { /* newer */ }\n"}, "Change a again")
         problems = ci.fork_patch_problems("fork", ci.Pin(self.url, newer, upstream_rev=self.base))
         self.assertEqual(len(problems), 1)
         self.assertIn("ci.py patches fork", problems[0])
+        # Same ref as upstream_rev with no patches also checks cleanly.
+        for file in ci.patch_files(self.patches / "fork"):
+            file.unlink()
+        self.assertEqual(ci.fork_patch_problems("fork", ci.Pin(self.url, self.base, upstream_rev=self.base)), [])
 
     def test_a_fork_with_no_patches_isnt_fetched(self) -> None:
-        self.assertEqual(ci.fork_patch_problems("fork", ci.Pin(self.url, self.head)), [])
-        self.assertFalse(ci.FORK_CACHE.exists())
+        with mock.patch.object(ci, "git", side_effect=AssertionError("git should not be called")):
+            self.assertEqual(ci.fork_patch_problems("fork", ci.Pin(self.url, self.head)), [])
 
     def test_fork_checks_out_and_patches_in(self) -> None:
         self.config.parent.mkdir()
