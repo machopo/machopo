@@ -176,6 +176,10 @@ pub struct BoxTree {
     /// Each element's box, block-level or an atomic inline (Blink's
     /// `Node::GetLayoutObject`): what an update keeps or changes in place.
     elements: NodeIdHashMap<usize>,
+    /// Each top-layer element's `::backdrop` box index under `LAYOUT_VIEW`,
+    /// keyed by the originating element's `NodeId` (so backdrop style changes
+    /// can repaint/relayout in place without rebuilding the tree).
+    top_layer_backdrops: NodeIdHashMap<usize>,
     /// The box whose inline content each text node with text left after
     /// white space processing, and each `<br>`, is in (Blink's
     /// `Node::GetLayoutObject` for a `LayoutText`): what a selection goes
@@ -235,6 +239,9 @@ struct DocumentBoxes {
     /// `Document::PropagateStyleToViewport`): the root element's box is
     /// placed from the viewport's right in `rtl`.
     viewport_direction: computed_style::Direction,
+    /// Document's top layer version (`dom::Cx::top_layer_version`): a top
+    /// layer add/remove rebuilds `LAYOUT_VIEW`'s top-layer boxes.
+    top_layer_version: u64,
 }
 
 struct LayoutBox {
@@ -356,6 +363,9 @@ struct LayoutBox {
     /// climbs from an element, as Blink's `LayoutObject::Container()`;
     /// stale once that fragment goes, which the climb sees.
     link: Option<(u32, u32)>,
+    /// Whether this box is a top-layer element or its `::backdrop` mounted
+    /// directly under `LAYOUT_VIEW`.
+    top_layer: bool,
     /// The `<clipPath>` its `clip-path: url()` names, as captured when the
     /// box was built (a change to it builds the box again).
     clip_source: Option<Arc<svg::ClipSource>>,
@@ -428,6 +438,7 @@ impl LayoutBox {
             needs_fragment: true,
             fragment: None,
             link: None,
+            top_layer: false,
             clip_source: None,
         }
     }
@@ -837,6 +848,7 @@ fn layout_equal(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         explicit_inheritance: _,
         color: _,
         inside_blocking_wheel_event_handler: _,
+        is_inert: _,
         effects: _,
         backgrounds: _,
     } = old;
@@ -1100,6 +1112,7 @@ impl BoxTree {
             unused: Vec::new(),
             vacant_style: Arc::new(ComputedStyle::initial()),
             elements: NodeIdHashMap::default(),
+            top_layer_backdrops: NodeIdHashMap::default(),
             texts: NodeIdHashMap::default(),
             inlines: BTreeSet::new(),
             document,
@@ -1269,10 +1282,13 @@ impl BoxTree {
         let vacant = LayoutBox::vacant(self.vacant_style.clone());
         let b = std::mem::replace(&mut self.boxes[index], vacant);
         // Its element may have a new box already.
-        if let Some(node) = b.node
-            && self.elements.get(&node) == Some(&index)
-        {
-            self.elements.remove(&node);
+        if let Some(node) = b.node {
+            if self.elements.get(&node) == Some(&index) {
+                self.elements.remove(&node);
+            }
+            if self.top_layer_backdrops.get(&node) == Some(&index) {
+                self.top_layer_backdrops.remove(&node);
+            }
         }
         if let Some(marker) = b.marker {
             self.release(marker.into());
@@ -1763,6 +1779,16 @@ impl BoxTree {
             .iter()
             .any(|child| child.fragment.sticky_below || sticky::sticks(&child.fragment));
         let stacked_below = fragment::stacked_below(&children, &out_of_flow);
+        let top_layer = if index == LAYOUT_VIEW {
+            self.boxes[LAYOUT_VIEW]
+                .children
+                .iter()
+                .filter(|&&child| self.boxes[usize::from(child)].top_layer)
+                .filter_map(|&child| self.boxes[usize::from(child)].fragment.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let b = &mut self.boxes[usize::from(id)];
         let size = SizeF::new(b.layout.size.width, b.layout.size.height);
         let mut fragment = BoxFragment {
@@ -1826,6 +1852,8 @@ impl BoxTree {
             margin: sides(b.layout.margin),
             children,
             out_of_flow,
+            top_layer,
+            top_layer_box: b.top_layer,
             inline_lines: fragment::InlineLines::new(&lines),
             lines,
         };
@@ -1855,8 +1883,8 @@ impl BoxTree {
         for i in 0..self.layout_children(index).len() {
             let child = self.layout_children(index)[i];
             let b = &self.boxes[usize::from(child)];
-            if !b.style.is_out_of_flow() {
-                if in_flow.get(before) == Some(&child) {
+            if b.top_layer || !b.style.is_out_of_flow() {
+                if !b.top_layer && in_flow.get(before) == Some(&child) {
                     #[expect(clippy::arithmetic_side_effects, reason = "in_flow[before] is there")]
                     {
                         before += 1;
@@ -5190,6 +5218,7 @@ mod style_difference_tests {
             diff_after(|s| s.inside_blocking_wheel_event_handler = true),
             StyleDifference::Paint
         );
+        assert_eq!(diff_after(|s| s.is_inert = true), StyleDifference::Paint);
         assert_eq!(
             diff_after(|s| s.has_viewport_units = true),
             StyleDifference::Paint
@@ -5451,6 +5480,8 @@ mod reach_tests {
             margin: none,
             children,
             out_of_flow: Vec::new(),
+            top_layer: Vec::new(),
+            top_layer_box: false,
             lines: Vec::new(),
             inline_lines: Default::default(),
             image: None,

@@ -131,6 +131,9 @@ pub struct TransformNode {
     /// A sticky box's translation: it also moves by how far the box sticks
     /// (cc's `StickyPositionNodeData`).
     pub sticky: Option<StickyPositionConstraint>,
+    /// Fixed to the main frame's viewport (`paint::TransformNode::fixed`):
+    /// stays pinned to the viewport when the root viewport scrolls.
+    pub fixed: bool,
 }
 
 /// cc's `StickyPositionConstraint`, with what moves it: a sticky box's
@@ -331,6 +334,7 @@ impl Default for PropertyTrees {
                 matrix: Transform::IDENTITY,
                 scroll: None,
                 sticky: None,
+                fixed: false,
             }],
             clip: vec![ClipNode {
                 parent: None,
@@ -360,6 +364,21 @@ impl Default for PropertyTrees {
 }
 
 impl PropertyTrees {
+    /// Whether `node` or any ancestor transform node is fixed to the main
+    /// frame's viewport.
+    pub(crate) fn is_fixed(&self, mut node: TransformNodeId) -> bool {
+        loop {
+            let n = &self.transform[node.0];
+            if n.fixed {
+                return true;
+            }
+            match n.parent {
+                Some(parent) => node = parent,
+                None => return false,
+            }
+        }
+    }
+
     /// What maps `node`'s space into the document's, CSS px, each
     /// container scrolled by its offset in `offsets` and each sticky box
     /// stuck (cc's `TransformTree::ToScreen`, before the device scale):
@@ -639,7 +658,13 @@ impl PropertyTrees {
         while clip != stop {
             let node = &self.clip[clip.0];
             if let Some(rect) = node.rect {
-                let to_space = self.to_space(node.transform, space, offsets);
+                let mut to_space = self.to_space(node.transform, space, offsets);
+                if space == ClipSpace::Document
+                    && self.is_fixed(node.transform)
+                    && let Some(&viewport) = offsets.get(&ElementId::VIEWPORT)
+                {
+                    to_space = Transform::translate(viewport.x, viewport.y).then(&to_space);
+                }
                 // Only moved, as most are: moved exactly, its size kept.
                 let moved = to_space.as_translation();
                 let in_space = || match moved {
@@ -785,12 +810,14 @@ mod tests {
             matrix: Transform::translate(10.0, 20.0),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(1)),
             matrix: Transform::IDENTITY,
             scroll: Some(ElementId(7)),
             sticky: None,
+            fixed: false,
         });
         trees.clip.push(ClipNode {
             parent: Some(ClipNodeId(0)),
@@ -1016,6 +1043,7 @@ mod tests {
                 pixel_snap_offset: PointF::new(sticky_box.x, sticky_box.y),
                 device_scale_factor: 1.0,
             }),
+            fixed: false,
         });
         TransformNodeId(trees.transform.len() - 1)
     }
@@ -1372,12 +1400,14 @@ mod tests {
             matrix: Transform::translate(10.0, 0.0).then(&Transform::scale(2.0, 2.0)),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(1)),
             matrix: Transform::IDENTITY,
             scroll: Some(ElementId(7)),
             sticky: None,
+            fixed: false,
         });
         let offsets = ScrollOffsets::from([(ElementId(7), PointF::new(0.0, 5.0))]);
         let to = trees.to_document(TransformNodeId(2), &offsets);
@@ -1411,18 +1441,21 @@ mod tests {
             matrix: turned,
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(1)),
             matrix: Transform::IDENTITY,
             scroll: Some(ElementId(7)),
             sticky: None,
+            fixed: false,
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(0)),
             matrix: Transform::scale(2.0, 2.0),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         // The document's, the container's (turned), a rounded one scaled.
         for (parent, transform, rect, radius) in [
@@ -1511,12 +1544,14 @@ mod tests {
             matrix: about_the_middle,
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(1)),
             matrix: Transform::IDENTITY,
             scroll: Some(ElementId(7)),
             sticky: None,
+            fixed: false,
         });
         trees.clip.push(ClipNode {
             parent: Some(ClipNodeId(0)),

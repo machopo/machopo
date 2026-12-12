@@ -195,6 +195,7 @@ pub fn update_animations<H: ScriptHost>(
                     Some(::computed_style::PseudoId::Before) => "::before",
                     Some(::computed_style::PseudoId::After) => "::after",
                     Some(::computed_style::PseudoId::Marker) => "::marker",
+                    Some(::computed_style::PseudoId::Backdrop) => "::backdrop",
                 };
                 cx.set_animation_event_data(
                     event,
@@ -264,6 +265,7 @@ fn sort_events<'gc>(
             Some(::computed_style::PseudoId::Marker) => 1,
             Some(::computed_style::PseudoId::Before) => 2,
             Some(::computed_style::PseudoId::After) => 3,
+            Some(::computed_style::PseudoId::Backdrop) => 4,
         };
         let place = pending
             .element

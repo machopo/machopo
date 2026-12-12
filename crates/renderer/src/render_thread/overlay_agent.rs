@@ -670,6 +670,7 @@ fn highlight<'gc>(
                 PseudoId::Before => "::before",
                 PseudoId::After => "::after",
                 PseudoId::Marker => "::marker",
+                PseudoId::Backdrop => "::backdrop",
             });
         }
         if !class_name.is_empty() {

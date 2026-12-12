@@ -37,8 +37,10 @@ pub(crate) fn pseudo_class_state(class: &PseudoClass) -> u32 {
         | PseudoClass::ReadWrite => AttributeChanges::DISABLED,
         PseudoClass::PlaceholderShown => AttributeChanges::VALUE,
         PseudoClass::Default => AttributeChanges::DEFAULT,
-        // A select's popup.
+        // A select's popup or open popover.
         PseudoClass::Open => AttributeChanges::OPEN,
+        PseudoClass::Modal => AttributeChanges::MODAL,
+        PseudoClass::PopoverOpen => AttributeChanges::POPOVER_OPEN,
         PseudoClass::InternalMultiSelectFocus => AttributeChanges::MULTI_SELECT_FOCUS,
         PseudoClass::Target => AttributeChanges::TARGET,
         // DevTools forcing them (the DOM's changes are of attributes).

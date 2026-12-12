@@ -75,6 +75,7 @@ fn tabindex<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> Option<i32> {
 /// `HTMLFormControlElement`'s too).
 fn supports_focus<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     cx.kind(element) == NodeKind::Element
+        && !cx.is_inert(element)
         && !cx.is_disabled_form_control(element)
         && (tabindex(cx, element).is_some()
             || focusable_by_default(cx, element)
@@ -126,25 +127,29 @@ fn has_focus_listeners<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool 
             })
 }
 
+/// Whether `element` is being rendered for focus: has a layout box (or SVG
+/// client rect) and isn't `visibility: hidden` (Blink's `IsFocusableStyle`).
+fn is_rendered_for_focus<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
+    let svg = cx
+        .qualified_name(element)
+        .is_some_and(|name| name.namespace() == names::SVG_NAMESPACE);
+    cx.with_layout(element, |layout| {
+        (layout.element_box(cx.node_id(element)).is_some()
+            || (svg && layout.svg_geometry(cx, element).client_rect.is_some()))
+            && layout
+                .computed_style(cx, element)
+                .is_none_or(|style| style.is_visible())
+    })
+    .unwrap_or(false)
+}
+
 /// HTML's "focusable area": focusable, in the document a frame shows, and
 /// being rendered: it has a box (its frame laid out first) that isn't
 /// `visibility: hidden` (Blink's `IsFocusableStyle`). An SVG element has
 /// no CSS box; one that is rendered and not in a hidden container
 /// (`<defs>`) has a client rect.
 pub(crate) fn is_focusable_area<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
-    let svg = cx
-        .qualified_name(element)
-        .is_some_and(|name| name.namespace() == names::SVG_NAMESPACE);
-    supports_focus(cx, element)
-        && cx
-            .with_layout(element, |layout| {
-                (layout.element_box(cx.node_id(element)).is_some()
-                    || (svg && layout.svg_geometry(cx, element).client_rect.is_some()))
-                    && layout
-                        .computed_style(cx, element)
-                        .is_none_or(|style| style.is_visible())
-            })
-            .unwrap_or(false)
+    supports_focus(cx, element) && is_rendered_for_focus(cx, element)
 }
 
 /// A trusted focus event of `event_type` at `target` (HTML's "fire a focus
@@ -682,25 +687,48 @@ pub(crate) fn focus<H: ScriptHost>(
     this: NodeRoot,
     options: FocusOptions,
 ) -> Result<(), ApiError> {
-    let document = host.mutate(|cx| cx.root(cx.document_of(this.get(cx.gc))));
-    let already_focused = host.read(|cx| {
-        let doc = document.get(cx.gc);
-        cx.is_focused_frame_document(doc)
-            && cx
-                .focused_element(doc)
-                .is_some_and(|focused| Gc::ptr_eq(focused, this.get(cx.gc)))
+    let is_already = |host: &mut H, node: &NodeRoot| {
+        host.read(|cx| {
+            let el = node.get(cx.gc);
+            let doc = cx.document_of(el);
+            cx.is_focused_frame_document(doc)
+                && cx
+                    .focused_element(doc)
+                    .is_some_and(|focused| Gc::ptr_eq(focused, el))
+        })
+    };
+    if is_already(host, &this) {
+        return Ok(());
+    }
+    // HTML's `<label>` focus delegation (Blink's `HTMLLabelElement::Focus`):
+    // when a label itself isn't focusable (including when it is inert),
+    // `label.focus()` forwards to its associated control if focusable.
+    let target = host.mutate(|cx| {
+        let el = this.get(cx.gc);
+        if is_focusable_area(cx, el) {
+            return Some(this.clone());
+        }
+        if is_html(cx, el, &[local::LABEL])
+            && let Some(control) = cx.label_control(el)
+            && is_focusable_area(cx, control)
+        {
+            return Some(cx.root(control));
+        }
+        None
     });
-    if already_focused {
+    let Some(target) = target else {
+        return Ok(());
+    };
+    if is_already(host, &target) {
         return Ok(());
     }
-    if !host.mutate(|cx| is_focusable_area(cx, this.get(cx.gc))) {
-        return Ok(());
-    }
-    if !focusing_steps(host, &document, Some(&this), options.focusVisible) || options.preventScroll
+    let document = host.mutate(|cx| cx.root(cx.document_of(target.get(cx.gc))));
+    if !focusing_steps(host, &document, Some(&target), options.focusVisible)
+        || options.preventScroll
     {
         return Ok(());
     }
-    scroll_focused_into_view(host, &document, &this);
+    scroll_focused_into_view(host, &document, &target);
     Ok(())
 }
 
@@ -918,7 +946,19 @@ pub fn focus_fixup<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
     let Some(element) = focused_element(host, document) else {
         return;
     };
-    if host.mutate(|cx| is_focusable_area(cx, element.get(cx.gc))) {
+    let keep = host.mutate(|cx| {
+        let el = element.get(cx.gc);
+        if is_focusable_area(cx, el) {
+            return true;
+        }
+        // HTML's focus fixup does not blur an `<iframe>` whose child frame
+        // currently holds focus merely because the `<iframe>` became `inert`
+        // (inertness does not cross into child documents); losing its box or
+        // visibility still triggers fixup.
+        let is_frame_owner = cx.content_document(el).is_some() || cx.is_remote_frame(el);
+        is_frame_owner && is_rendered_for_focus(cx, el)
+    });
+    if keep {
         return;
     }
     focusing_steps(host, document, None, None);
@@ -1033,19 +1073,42 @@ pub enum AdvanceOutcome {
     Exited,
 }
 
-fn navigation_order<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> Vec<NodeRef<'gc>> {
+fn navigation_order<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    active_iframes: &[NodeRef<'gc>],
+) -> Vec<NodeRef<'gc>> {
+    let modal = cx.topmost_modal_dialog(document);
     let mut entries: Vec<(i32, NodeRef<'gc>)> = Vec::new();
     let mut stack: Vec<NodeRef<'gc>> =
         std::iter::successors(cx.first_child(document), |&node| cx.next_sibling(node)).collect();
     stack.reverse();
     while let Some(node) = stack.pop() {
+        let mut inert_prunable = false;
         if cx.kind(node) == NodeKind::Element {
-            let frame = cx.content_document(node).is_some() || cx.is_remote_frame(node);
-            let index = tabindex(cx, node)
-                .or_else(|| (frame || focusable_by_default(cx, node)).then_some(0));
-            if let Some(index) = index.filter(|&index| index >= 0) {
-                entries.push((index, node));
+            let active_iframe = active_iframes.iter().any(|&owner| Gc::ptr_eq(owner, node));
+            let inert = cx.is_inert(node);
+            if !inert || active_iframe {
+                let frame = cx.content_document(node).is_some() || cx.is_remote_frame(node);
+                let index = tabindex(cx, node)
+                    .or_else(|| (frame || focusable_by_default(cx, node)).then_some(0));
+                if let Some(index) = index.filter(|&index| index >= 0) {
+                    // An inert iframe whose subtree already holds focus still
+                    // participates so Tab can traverse within and leave it,
+                    // without letting Tab enter inert iframes from outside.
+                    if !inert || cx.content_document(node).is_some() {
+                        entries.push((index, node));
+                    }
+                }
+            } else if modal.is_none() && active_iframes.is_empty() {
+                // Without an active modal dialog (which escapes ancestor
+                // `inert`) or an active descendant iframe, an inert subtree
+                // contains no sequentially focusable elements.
+                inert_prunable = true;
             }
+        }
+        if inert_prunable {
+            continue;
         }
         let first = stack.len();
         stack.extend(std::iter::successors(cx.first_child(node), |&child| {
@@ -1058,7 +1121,7 @@ fn navigation_order<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> Vec<Nod
     let mut order = Vec::new();
     for (_, element) in entries {
         match cx.content_document(element) {
-            Some(child) => order.extend(navigation_order(cx, child)),
+            Some(child) => order.extend(navigation_order(cx, child, active_iframes)),
             None => order.push(element),
         }
     }
@@ -1134,11 +1197,14 @@ fn advance<H: ScriptHost>(
         None,
     }
     let pick = host.mutate(|cx| {
-        let mut order = navigation_order(cx, document.get(cx.gc));
+        let from = from.map(|from| from.get(cx.gc));
+        let active_iframes = from
+            .map(|from| frame_owners(cx, cx.document_of(from)))
+            .unwrap_or_default();
+        let mut order = navigation_order(cx, document.get(cx.gc), &active_iframes);
         if reverse {
             order.reverse();
         }
-        let from = from.map(|from| from.get(cx.gc));
         let start = from
             .and_then(|from| order.iter().position(|&element| Gc::ptr_eq(element, from)))
             // Past it: `index` < `order.len()`, so this is at most the length.

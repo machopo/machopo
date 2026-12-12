@@ -661,6 +661,7 @@ impl<'a> PropertyTreeManager<'a> {
             matrix: node.matrix,
             scroll: self.scrolls.get(&id).copied(),
             sticky,
+            fixed: node.fixed,
         });
         self.transforms.insert(id, out);
         out

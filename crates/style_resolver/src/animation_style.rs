@@ -64,6 +64,10 @@ pub struct Recascade<'a, 'b> {
     /// pseudo-element inherits its element's): what it adds to what it
     /// inherits of `inside_blocking_wheel_event_handler`.
     pub blocking_wheel: bool,
+    /// Forced inertness override (`Position::inert`).
+    pub inert: Option<bool>,
+    /// Whether this element is in its document's top layer (`Position::in_top_layer`).
+    pub in_top_layer: bool,
     /// The pseudo-element it is of its parent, if it is one.
     pub pseudo: Option<PseudoId>,
 }
@@ -83,6 +87,8 @@ impl Recascade<'_, '_> {
             in_webkit_box: self.layout_parent.display.is_webkit_box(),
             control: self.control,
             blocking_wheel: self.blocking_wheel,
+            inert: self.inert,
+            in_top_layer: self.in_top_layer,
             pseudo: self.pseudo,
         };
         let Some(block) = keyframe else {

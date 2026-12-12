@@ -2366,12 +2366,20 @@ impl Target {
     /// is flattened.
     fn surface(drawing: &Drawing<'_>, effect: &EffectNode) -> Option<Self> {
         let scale = drawing.tree.device_scale_factor;
+        let fixed = if drawing.tree.property_trees.is_fixed(effect.transform) {
+            drawing.scroll
+        } else {
+            PointF::new(0.0, 0.0)
+        };
         let to_document = drawing
             .tree
             .property_trees
             .to_document(effect.transform, drawing.offsets);
         if let Some(at) = to_document.as_translation() {
-            let offset = PointF::new((at.x * scale).round(), (at.y * scale).round());
+            let offset = PointF::new(
+                (at.x * scale).round() + fixed.x,
+                (at.y * scale).round() + fixed.y,
+            );
             return Some(Self {
                 to_document: Transform::translate(offset.x, offset.y),
                 from_document: Transform::translate(-offset.x, -offset.y),
@@ -2380,7 +2388,9 @@ impl Target {
                 offset,
             });
         }
-        let screen = Transform::scale(scale, scale).then(&to_document);
+        let screen = Transform::translate(fixed.x, fixed.y)
+            .then(&Transform::scale(scale, scale))
+            .then(&to_document);
         let contents = screen.scale_components_2d();
         if !(contents.x > 0.0 && contents.y > 0.0) {
             return None;
@@ -2834,8 +2844,14 @@ impl Drawing<'_> {
             .map(|filter| filter_operations(filter, surface.scale))
             .unwrap_or_default();
         // Those that keep its axes but not the target's: in its pixels.
+        let effect_fixed = if trees.is_fixed(effect.transform) {
+            self.scroll
+        } else {
+            PointF::new(0.0, 0.0)
+        };
         let effect_to_surface = surface
             .from_document
+            .then(&Transform::translate(effect_fixed.x, effect_fixed.y))
             .then(&Transform::scale(
                 self.tree.device_scale_factor,
                 self.tree.device_scale_factor,
@@ -4070,12 +4086,14 @@ mod tests {
             matrix: gfx::Transform::IDENTITY,
             scroll: Some(ElementId(7)),
             sticky: None,
+            fixed: false,
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(0)),
             matrix: gfx::Transform::translate(clip_at.x, clip_at.y),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         trees.clip.push(ClipNode {
             parent: Some(ClipNodeId(0)),
@@ -4458,6 +4476,7 @@ mod tests {
             matrix: gfx::Transform::translate(x, 0.0),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         // The same display list each time, with what an earlier paint said
         // changed: a layer the main thread didn't paint again keeps that,
@@ -4677,6 +4696,7 @@ mod tests {
                 pixel_snap_offset: gfx::PointF::new(0.0, 50.0),
                 device_scale_factor: 1.0,
             }),
+            fixed: false,
         });
         let bar = PictureLayer {
             id: LayerId(2),
@@ -5647,6 +5667,7 @@ mod tests {
             matrix,
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         host.set_layers(
             vec![PictureLayer {
@@ -5784,6 +5805,7 @@ mod tests {
                 matrix,
                 scroll: None,
                 sticky: None,
+                fixed: false,
             });
             let properties = LayerProperties {
                 transform: TransformNodeId(1),
@@ -5958,12 +5980,14 @@ mod tests {
             matrix: gfx::Transform::translate(100.0, 20.0).then(&gfx::Transform::rotate(30.0)),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(1)),
             matrix: gfx::Transform::IDENTITY,
             scroll: Some(ElementId(7)),
             sticky: None,
+            fixed: false,
         });
         trees.clip.push(ClipNode {
             parent: Some(ClipNodeId(0)),
@@ -6151,6 +6175,7 @@ mod tests {
             matrix: gfx::Transform::translate(x, 0.0),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         PictureLayer {
             id: LayerId(id),
@@ -6336,6 +6361,7 @@ mod tests {
             matrix: gfx::Transform::scale(2.0, 1.0),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         trees.effect.push(crate::EffectNode {
             transform: TransformNodeId(1),
@@ -6378,6 +6404,7 @@ mod tests {
             matrix: gfx::Transform::scale(2.0, 1.0),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         let bounds = gfx::RRectF {
             rect: RectF::new(5.0, 10.0, 40.0, 30.0),
@@ -6436,6 +6463,7 @@ mod tests {
             matrix: gfx::Transform::translate(20.25, 10.0),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         trees.effect.push(crate::EffectNode {
             transform: TransformNodeId(1),
@@ -6455,6 +6483,62 @@ mod tests {
             Some(gfx::RRectF::uniform(RectF::new(4.25, 6.0, 20.0, 12.0), 3.0,))
         );
         assert_eq!(pass.output_rect, RectF::new(4.0, 6.0, 21.0, 12.0));
+    }
+
+    #[test]
+    fn fixed_backdrop_filter_stays_pinned_to_viewport_when_scrolled() {
+        use compositor_paint::ImageFilter;
+        let mut trees = PropertyTrees::default();
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: gfx::Transform::IDENTITY,
+            scroll: None,
+            sticky: None,
+            fixed: true,
+        });
+        trees.effect.push(crate::EffectNode {
+            transform: TransformNodeId(1),
+            backdrop_filter: Some(ImageFilter::Blur { sigma: 4.0 }),
+            backdrop_filter_bounds: Some(gfx::RRectF::uniform(
+                RectF::new(0.0, 0.0, 100.0, 100.0),
+                0.0,
+            )),
+            ..effect(0, 1.0, Some(crate::RenderSurfaceReason::BackdropFilter))
+        });
+        let mut backdrop_layer = empty_layer_in(1, 1);
+        backdrop_layer.properties.transform = TransformNodeId(1);
+        backdrop_layer.properties.fixed = true;
+
+        let (mut host, frames) = tall_layer();
+        host.set_layers(vec![backdrop_layer], trees);
+        host.composite();
+        host.set_root_scroll_offset(gfx::PointF::new(0.0, 400.0));
+        host.composite();
+
+        let frames = frames.lock().unwrap();
+        let frame = &frames[1];
+        assert_eq!(frame.render_pass_list.len(), 2);
+        let backdrop_pass = &frame.render_pass_list[0];
+        assert_eq!(
+            backdrop_pass.backdrop_filter_bounds,
+            Some(gfx::RRectF::uniform(
+                RectF::new(0.0, 0.0, 100.0, 100.0),
+                0.0
+            ))
+        );
+        assert_eq!(
+            backdrop_pass.output_rect,
+            RectF::new(0.0, 0.0, 100.0, 100.0)
+        );
+        let root_pass = &frame.render_pass_list[1];
+        let rp_quad = root_pass
+            .quad_list
+            .iter()
+            .find(|q| pass_drawn(q).is_some())
+            .expect("backdrop render pass quad in root pass");
+        let sqs = &root_pass.shared_quad_state_list[rp_quad.shared_quad_state];
+        // Pinned to screen `(0, 0)` despite `scroll.y = 400`.
+        assert_eq!(sqs.quad_to_target_transform, gfx::Transform::IDENTITY);
     }
 
     #[test]
@@ -6609,6 +6693,7 @@ mod tests {
             matrix: gfx::Transform::rotate(30.0),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         trees.effect.push(crate::EffectNode {
             transform: TransformNodeId(1),
@@ -6902,6 +6987,7 @@ mod tests {
             matrix: turned,
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         let clip = RectF::new(0.0, 0.0, 50.0, 50.0);
         trees.clip.push(ClipNode {
@@ -6921,6 +7007,7 @@ mod tests {
             matrix: gfx::Transform::rotate(-60.0),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         let layer = PictureLayer {
             properties: LayerProperties {
@@ -6968,6 +7055,7 @@ mod tests {
             matrix: gfx::Transform::translate(10.5, 20.25),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         let mut faded = effect(0, 0.5, Some(Opacity));
         faded.transform = TransformNodeId(1);
@@ -7052,6 +7140,7 @@ mod tests {
             matrix: gfx::Transform::translate(100.0, 20.0).then(&gfx::Transform::rotate(30.0)),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
         let cut = RectF::new(0.0, 0.0, 40.0, 30.0);
         trees.clip.push(ClipNode {
@@ -7186,6 +7275,7 @@ mod tests {
             matrix: Transform::scale(0.0, 1.0),
             scroll: None,
             sticky: None,
+            fixed: false,
         });
 
         let zero_layer = SurfaceLayer {
@@ -7325,6 +7415,7 @@ mod tests {
             matrix: Transform::IDENTITY,
             scroll: Some(scroller_el),
             sticky: None,
+            fixed: false,
         });
         trees.scroll.push(ScrollTreeNode {
             parent: None,

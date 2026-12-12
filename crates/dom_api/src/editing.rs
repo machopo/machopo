@@ -59,9 +59,10 @@ pub(crate) fn is_text_field<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> 
     cx.selection_applies(element)
 }
 
-/// Whether the user may change its value: not read-only, not disabled.
+/// Whether the user may change its value: not inert, not read-only, not disabled.
 pub(crate) fn is_mutable<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
-    cx.attribute_value_by_id(element, local::READONLY).is_none()
+    !cx.is_inert(element)
+        && cx.attribute_value_by_id(element, local::READONLY).is_none()
         && !cx.is_disabled_form_control(element)
 }
 

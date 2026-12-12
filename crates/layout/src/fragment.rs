@@ -51,6 +51,15 @@ pub struct BoxFragment {
     /// children they are (Blink paints by its `PaintLayer` tree, which
     /// follows the layout tree, not the containing blocks).
     pub out_of_flow: Vec<OutOfFlowPlace>,
+    /// On the `LayoutView` fragment, the visible top-layer boxes (each
+    /// element's `::backdrop`, if any, followed by the element itself) in top
+    /// layer rendering order. Empty on all other fragments. Painted after the
+    /// root stacking context and hit-tested in reverse before it.
+    pub top_layer: Vec<Arc<BoxFragment>>,
+    /// Whether this fragment is a top-layer element or `::backdrop` mounted
+    /// directly under `LayoutView` (establishes an isolated stacking context
+    /// painted via `LayoutView::top_layer`, outside `stacking_children`).
+    pub top_layer_box: bool,
     /// The line boxes, if this box is an inline formatting context's root.
     pub lines: Vec<LineFragment>,
     /// Which of `lines` each inline element has boxes on.
@@ -1179,7 +1188,9 @@ pub struct FragmentLink {
 /// where their parents place them, count here too: their parents are it
 /// or below it, so that changes nothing.
 pub(crate) fn stacked_below(children: &[FragmentLink], out_of_flow: &[OutOfFlowPlace]) -> bool {
-    let leads = |fragment: &BoxFragment| fragment.stacked || fragment.stacked_below;
+    let leads = |fragment: &BoxFragment| {
+        !fragment.top_layer_box && (fragment.stacked || fragment.stacked_below)
+    };
     children.iter().any(|child| leads(&child.fragment))
         || out_of_flow.iter().any(|place| leads(&place.fragment))
 }

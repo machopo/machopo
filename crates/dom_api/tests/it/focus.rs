@@ -1788,3 +1788,196 @@ fn set_content_document<'gc>(
         .unwrap_or_else(|| cx.create_child_frame(iframe));
     cx.set_frame_document(frame, document);
 }
+
+/// `inert` blocks `focus()`, triggers `focus_fixup`, delegates `<label>.focus()`
+/// to a non-inert control, skips inert elements and inert `<iframe>`s on Tab
+/// unless focus is already inside the inert `<iframe>`, and yields to a modal
+/// dialog inside an inert ancestor.
+#[test]
+fn inert_focus_tabbing_and_iframe_escape() {
+    let mut page = focus_page(true);
+    let [iframe, child_doc, c, d] = frame_page(&mut page);
+    let (before, inert_btn, after, modal_host, modal_btn, inert_label, label_target) =
+        page.dom.mutate(|cx| {
+            let body = page.body.get(cx.gc);
+            let doc = page.document.get(cx.gc);
+            // Put `before`, `inert_btn`, `iframe`, `after` in deterministic order.
+            let before = cx.create_element(doc, dom::QualName::html("button"));
+            let inert_btn = cx.create_element(doc, dom::QualName::html("button"));
+            cx.set_attribute(inert_btn, "inert", "");
+            let after = cx.create_element(doc, dom::QualName::html("button"));
+            let modal_host = cx.create_element(doc, dom::QualName::html("div"));
+            cx.set_attribute(modal_host, "inert", "");
+            let modal_dialog = cx.create_element(doc, dom::QualName::html("dialog"));
+            let modal_btn = cx.create_element(doc, dom::QualName::html("button"));
+            let inert_label = cx.create_element(doc, dom::QualName::html("label"));
+            cx.set_attribute(inert_label, "inert", "");
+            cx.set_attribute(inert_label, "for", "lbl-target");
+            let label_target = cx.create_element(doc, dom::QualName::html("input"));
+            cx.set_attribute(label_target, "id", "lbl-target");
+
+            // Make `d` inside the iframe focusable via `tabindex=0` too so we have 2 items inside.
+            cx.set_attribute(d.get(cx.gc), "tabindex", "0");
+            cx.set_attribute(iframe.get(cx.gc), "inert", "");
+
+            // Remove default `a`, `b`, `link` from `focus_page` so order is purely ours.
+            for old in [&page.a, &page.b, &page.link] {
+                cx.remove(old.get(cx.gc));
+            }
+            cx.append_child(body, before).unwrap();
+            cx.append_child(body, inert_btn).unwrap();
+            cx.append_child(body, iframe.get(cx.gc)).unwrap();
+            cx.append_child(body, after).unwrap();
+            cx.append_child(modal_dialog, modal_btn).unwrap();
+            cx.append_child(modal_host, modal_dialog).unwrap();
+            cx.append_child(body, modal_host).unwrap();
+            cx.append_child(body, inert_label).unwrap();
+            cx.append_child(body, label_target).unwrap();
+            (
+                Rc::new(cx.root(before)),
+                Rc::new(cx.root(inert_btn)),
+                Rc::new(cx.root(after)),
+                Rc::new(cx.root(modal_dialog)),
+                Rc::new(cx.root(modal_btn)),
+                Rc::new(cx.root(inert_label)),
+                Rc::new(cx.root(label_target)),
+            )
+        });
+    let extra_ids: Vec<NodeId> = [
+        &before,
+        &inert_btn,
+        &after,
+        &modal_host,
+        &modal_btn,
+        &inert_label,
+        &label_target,
+    ]
+    .iter()
+    .map(|n| id(&page.dom, n))
+    .collect();
+    fake(&page.dom, |fake| {
+        for &nid in &extra_ids {
+            fake.boxes.insert(nid, crate::geometry::block_box(nid));
+        }
+    });
+
+    let active_in = |dom: &mut TestDom, doc: &Rc<NodeRoot>| -> NodeId {
+        match crate::get(dom, doc, "Document", "activeElement") {
+            Ret::Node(node) => dom.read(|cx| cx.node_id(node.get(cx.gc))),
+            other => panic!("{other:?}"),
+        }
+    };
+    let focus_el = |dom: &mut TestDom, el: &Rc<NodeRoot>| {
+        call(
+            dom,
+            el,
+            "HTMLElement",
+            "focus",
+            MemberKind::Method,
+            &[Arg::Dict(vec![])],
+        )
+        .unwrap();
+    };
+
+    // 1. Inert element cannot be focused.
+    focus_el(&mut page.dom, &inert_btn);
+    assert_eq!(
+        active_in(&mut page.dom, &page.document),
+        id(&page.dom, &page.body)
+    );
+
+    // 2. Inert `<label for="lbl-target">.focus()` still forwards to non-inert control,
+    //    and once the target becomes inert `focus_fixup` blurs it.
+    focus_el(&mut page.dom, &inert_label);
+    assert_eq!(
+        active_in(&mut page.dom, &page.document),
+        id(&page.dom, &label_target)
+    );
+    page.dom
+        .mutate(|cx| cx.set_attribute(label_target.get(cx.gc), "inert", ""));
+    let top_doc = page.document.clone();
+    with_host(&page.dom, |host| dom_api::focus_fixup(host, &top_doc));
+    assert_eq!(
+        active_in(&mut page.dom, &page.document),
+        id(&page.dom, &page.body)
+    );
+    // Focusing `<label>` for an inert control does nothing.
+    focus_el(&mut page.dom, &inert_label);
+    assert_eq!(
+        active_in(&mut page.dom, &page.document),
+        id(&page.dom, &page.body)
+    );
+
+    // 3. Tab from `before` skips `inert_btn` and the inert `iframe`, landing on `after`.
+    focus_el(&mut page.dom, &before);
+    assert_eq!(
+        active_in(&mut page.dom, &page.document),
+        id(&page.dom, &before)
+    );
+    let mut handler = dom_api::EventHandler::default();
+    let press_tab = |page: &mut Page, handler: &mut dom_api::EventHandler, shift: bool| {
+        let doc = page.document.clone();
+        let mods = if shift { dom::modifiers::SHIFT } else { 0 };
+        with_host(&page.dom, |host| {
+            handler.handle_key(host, &doc, &key(true, "Tab", mods))
+        })
+    };
+    assert_eq!(
+        press_tab(&mut page, &mut handler, false),
+        dom_api::KeyResult::Done
+    );
+    assert_eq!(
+        active_in(&mut page.dom, &page.document),
+        id(&page.dom, &after)
+    );
+
+    // 4. Programmatically focusing `c` inside the inert `iframe` succeeds, survives
+    //    `focus_fixup` on the outer document, and Tab moves `c -> d -> after`.
+    focus_el(&mut page.dom, &c);
+    assert_eq!(active_in(&mut page.dom, &child_doc), id(&page.dom, &c));
+    with_host(&page.dom, |host| dom_api::focus_fixup(host, &top_doc));
+    assert_eq!(
+        active_in(&mut page.dom, &page.document),
+        id(&page.dom, &iframe),
+        "focus_fixup on outer doc must preserve focus inside an inert iframe"
+    );
+    assert_eq!(active_in(&mut page.dom, &child_doc), id(&page.dom, &c));
+    assert_eq!(
+        press_tab(&mut page, &mut handler, false),
+        dom_api::KeyResult::Done
+    );
+    assert_eq!(active_in(&mut page.dom, &child_doc), id(&page.dom, &d));
+    assert_eq!(
+        press_tab(&mut page, &mut handler, false),
+        dom_api::KeyResult::Done
+    );
+    assert_eq!(
+        active_in(&mut page.dom, &page.document),
+        id(&page.dom, &after)
+    );
+
+    // 5. Modal dialog inside an inert ancestor escapes `inert` and traps Tab.
+    page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let dialog = modal_host.get(cx.gc);
+        cx.add_to_top_layer(doc, dialog);
+        cx.set_modal_dialog(doc, dialog, true);
+    });
+    focus_el(&mut page.dom, &before);
+    assert_ne!(
+        active_in(&mut page.dom, &page.document),
+        id(&page.dom, &before),
+        "outside element is inert while modal dialog is open"
+    );
+    focus_el(&mut page.dom, &modal_btn);
+    assert_eq!(
+        active_in(&mut page.dom, &page.document),
+        id(&page.dom, &modal_btn),
+        "modal dialog escapes ancestor inert"
+    );
+    assert_eq!(
+        press_tab(&mut page, &mut handler, false),
+        dom_api::KeyResult::TakeFocus { reverse: false },
+        "Tab exits after the last focusable inside modal dialog"
+    );
+}

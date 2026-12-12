@@ -79,6 +79,9 @@ const NODE_EDITABLE_WRAP: u16 = 1 << 4;
 const NODE_BLOCKING_WHEEL: u16 = 1 << 5;
 const NODE_CHILD_HAS_EXPLICIT_INHERITANCE: u16 = 1 << 6;
 pub(crate) const NODE_CAN_CACHE_PRESENTATION: u16 = 1 << 7;
+const NODE_IN_TOP_LAYER: u16 = 1 << 8;
+const NODE_INERT_FORCE_TRUE: u16 = 1 << 9;
+const NODE_INERT_FORCE_FALSE: u16 = 1 << 10;
 
 // Packed pseudo-class snapshot bits (`FlatTree::pseudo_bits`).
 const PSEUDO_IS_LINK: u32 = 1 << 0;
@@ -109,6 +112,8 @@ const PSEUDO_IN_RANGE: u32 = 1 << 24;
 const PSEUDO_OUT_OF_RANGE: u32 = 1 << 25;
 const PSEUDO_USER_VALID: u32 = 1 << 26;
 const PSEUDO_USER_INVALID: u32 = 1 << 27;
+const PSEUDO_MODAL: u32 = 1 << 28;
+const PSEUDO_POPOVER_OPEN: u32 = 1 << 29;
 
 // Per-node output flags written by workers (`StyleOutput::Styled::out_flags`).
 pub(crate) const OUT_STYLE_CHANGED: u8 = 1 << 0;
@@ -784,6 +789,8 @@ impl MatchElement for FlatMatchElement<'_> {
             P::Defined => PSEUDO_DEFINED,
             P::Target => PSEUDO_TARGET,
             P::Open => PSEUDO_OPEN,
+            P::Modal => PSEUDO_MODAL,
+            P::PopoverOpen => PSEUDO_POPOVER_OPEN,
             P::WindowInactive => return self.tree.window_inactive,
             P::InternalListBox => PSEUDO_INTERNAL_LIST_BOX,
             P::InternalMultiSelectFocus => PSEUDO_INTERNAL_MULTI_SELECT_FOCUS,
@@ -1005,7 +1012,7 @@ pub(crate) struct FlattenConfig<'s> {
     pub(crate) moved: bool,
 }
 
-struct FlattenInfo<'s> {
+struct FlattenInfo<'s, 'gc> {
     ua: &'s RuleIndex,
     author: &'s [ScopedIndex],
     svg_table: Option<&'s SvgHintTable>,
@@ -1020,9 +1027,10 @@ struct FlattenInfo<'s> {
     seen_editing: bool,
     has_seen_animations: bool,
     moved: bool,
+    modal_dialog: Option<NodeRef<'gc>>,
 }
 
-impl FlattenInfo<'_> {
+impl FlattenInfo<'_, '_> {
     #[inline]
     fn selector_reads_attr(&self, local: NameId) -> bool {
         self.ua.names.attributes.contains(&local)
@@ -1090,6 +1098,7 @@ pub(crate) fn flatten_for_parallel<'gc>(
         seen_editing: cx.has_seen_content_editable(),
         has_seen_animations: cfg.has_seen_animations,
         moved: cfg.moved,
+        modal_dialog: cx.topmost_modal_dialog(document),
     };
 
     let tree = &mut arena.tree;
@@ -1246,7 +1255,7 @@ fn push_context_node<'gc>(
     element: NodeRef<'gc>,
     parent_idx: u32,
     sib_index: (i32, i32),
-    info: &FlattenInfo<'_>,
+    info: &FlattenInfo<'_, 'gc>,
 ) -> u32 {
     let is_empty = node_is_empty(cx, element);
     push_node_record(
@@ -1276,7 +1285,7 @@ fn flatten_children<'gc>(
     parent: NodeRef<'gc>,
     parent_idx: u32,
     mode: Mode,
-    info: &FlattenInfo<'_>,
+    info: &FlattenInfo<'_, 'gc>,
 ) {
     // Collect direct element children first while clearing non-element style
     // flags (`Text`, `Comment`, etc.) so `assert_tree_style_clean` holds.
@@ -1338,7 +1347,7 @@ fn flatten_element<'gc>(
     parent_idx: u32,
     sib_index: (i32, i32),
     mode: Mode,
-    info: &FlattenInfo<'_>,
+    info: &FlattenInfo<'_, 'gc>,
 ) -> u32 {
     let flags = cx.style_flags(element);
     let has_existing_style = cx.computed_style(element, token).is_some();
@@ -1486,7 +1495,7 @@ fn push_node_record<'gc>(
     work_mode: WorkMode,
     is_empty: bool,
     will_restyle: bool,
-    info: &FlattenInfo<'_>,
+    info: &FlattenInfo<'_, 'gc>,
 ) -> u32 {
     let idx = u32::try_from(tree.len()).expect("FlatTree under 2^32 nodes");
     nodes.push(element);
@@ -1580,6 +1589,21 @@ fn push_node_record<'gc>(
     if will_restyle && cx.has_own_blocking_wheel_listener(element) {
         node_flags |= NODE_BLOCKING_WHEEL;
     }
+    if will_restyle {
+        if cx.is_in_top_layer(element) {
+            node_flags |= NODE_IN_TOP_LAYER;
+        }
+        match crate::inert_override(
+            cx,
+            element,
+            node_flags & NODE_IS_ROOT != 0,
+            info.modal_dialog,
+        ) {
+            Some(true) => node_flags |= NODE_INERT_FORCE_TRUE,
+            Some(false) => node_flags |= NODE_INERT_FORCE_FALSE,
+            None => {}
+        }
+    }
 
     // Single-pass raw attribute extraction: simultaneously computes `id`,
     // `attr_bloom`/`attr_bits`, `class` presence, `:link` href presence, and
@@ -1617,7 +1641,10 @@ fn push_node_record<'gc>(
             if info.any_author_attr
                 || matches!(
                     attr_local,
-                    names::local::HIDDEN | names::local::DIR | names::local::TYPE
+                    names::local::HIDDEN
+                        | names::local::DIR
+                        | names::local::TYPE
+                        | names::local::POPOVER
                 )
             {
                 let hash = names::lower_hash(attr_local);
@@ -1722,6 +1749,14 @@ fn push_node_record<'gc>(
     }
     if info.seen_dir && matches!(cx.directionality(element), computed_style::Direction::Rtl) {
         pseudo_bits |= PSEUDO_DIR_RTL;
+    }
+    if cx.has_seen_top_layer() {
+        if cx.is_modal_dialog(element) {
+            pseudo_bits |= PSEUDO_MODAL;
+        }
+        if cx.is_popover_open(element) {
+            pseudo_bits |= PSEUDO_POPOVER_OPEN | PSEUDO_OPEN;
+        }
     }
 
     let is_form_or_disclosure = is_html_ns
@@ -1863,6 +1898,7 @@ pub(crate) struct ParallelShared<'s> {
     pub(crate) ua: &'s RuleIndex,
     pub(crate) author: &'s [ParallelAuthorIndex<'s>],
     pub(crate) env: Environment,
+    pub(crate) initial: &'s ComputedStyle,
     pub(crate) root_font_size: f32,
     pub(crate) is_html_document: bool,
     pub(crate) quirks: bool,
@@ -2030,7 +2066,14 @@ fn parallel_restyle_children_on_main(
         let mut guard = acquire_scratch(scratches);
         guard.touched = true;
         guard.sync_bloom_to(tree, parent_idx);
-        let mut matched_rules = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut matched_rules = [
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ];
         restyle_siblings_sequential(
             tree,
             shared,
@@ -2122,7 +2165,14 @@ fn parallel_restyle_single_large_on_main(
         let mut guard = acquire_scratch(scratches);
         guard.touched = true;
         guard.sync_bloom_to(tree, parent_idx);
-        let mut matched_rules = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut matched_rules = [
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ];
         style_single_node(
             tree,
             shared,
@@ -2165,7 +2215,14 @@ fn drain_chunk_queue_main<'o>(
     parents: &ParallelParents,
     mode: Mode,
 ) {
-    let mut matched_rules = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut matched_rules = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
     loop {
         let Some(chunk) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
             break;
@@ -2213,7 +2270,14 @@ fn drain_chunk_queue_worker<'o>(
     parents: &ParallelParents,
     mode: Mode,
 ) {
-    let mut matched_rules = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut matched_rules = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
     loop {
         let Some(chunk) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
             break;
@@ -2273,7 +2337,14 @@ fn parallel_restyle_children(
         let mut guard = acquire_scratch(scratches);
         guard.touched = true;
         guard.sync_bloom_to(tree, parent_idx);
-        let mut matched_rules = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut matched_rules = [
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ];
         restyle_siblings_sequential(
             tree,
             shared,
@@ -2326,7 +2397,14 @@ fn parallel_restyle_children(
             let mut guard = acquire_scratch(scratches);
             guard.touched = true;
             guard.sync_bloom_to(tree, parent_idx);
-            let mut matched_rules = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            let mut matched_rules = [
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ];
             restyle_siblings_sequential(
                 tree,
                 shared,
@@ -2366,7 +2444,14 @@ fn parallel_restyle_single_large(
         let mut guard = acquire_scratch(scratches);
         guard.touched = true;
         guard.sync_bloom_to(tree, parent_idx);
-        let mut matched_rules = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut matched_rules = [
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ];
         style_single_node(
             tree,
             shared,
@@ -2419,7 +2504,7 @@ fn restyle_siblings_sequential<'s>(
     tree: &FlatTree,
     shared: &ParallelShared<'s>,
     scratch: &mut WorkerScratch,
-    matched_rules: &mut [Vec<Block<'s>>; 5],
+    matched_rules: &mut [Vec<Block<'s>>; 6],
     first_child: u32,
     max_siblings: usize,
     parents: &ParallelParents,
@@ -2456,7 +2541,7 @@ fn restyle_subtree_sequential<'s>(
     tree: &FlatTree,
     shared: &ParallelShared<'s>,
     scratch: &mut WorkerScratch,
-    matched_rules: &mut [Vec<Block<'s>>; 5],
+    matched_rules: &mut [Vec<Block<'s>>; 6],
     idx: u32,
     parents: &ParallelParents,
     mode: Mode,
@@ -2506,7 +2591,7 @@ fn style_single_node<'s>(
     tree: &FlatTree,
     shared: &ParallelShared<'s>,
     scratch: &mut WorkerScratch,
-    matched_rules: &mut [Vec<Block<'s>>; 5],
+    matched_rules: &mut [Vec<Block<'s>>; 6],
     idx: u32,
     parents: &ParallelParents,
     mode: Mode,
@@ -2597,12 +2682,22 @@ fn style_single_node<'s>(
     // `matched_rules[0]`) and cascade own style in an inner scope so borrows
     // of `presentation` end before moving it into `StyleOutput::Styled`.
     let blocking_wheel = node_flags & NODE_BLOCKING_WHEEL != 0;
+    let in_top_layer = node_flags & NODE_IN_TOP_LAYER != 0;
+    let inert = if node_flags & NODE_INERT_FORCE_TRUE != 0 {
+        Some(true)
+    } else if node_flags & NODE_INERT_FORCE_FALSE != 0 {
+        Some(false)
+    } else {
+        None
+    };
     let position = Position {
         is_root: false,
         in_flex_or_grid: parents.layout.display.blockifies_children(),
         in_webkit_box: parents.layout.display.is_webkit_box(),
         control: tree.control[i],
         blocking_wheel,
+        inert,
+        in_top_layer,
         pseudo: None,
     };
     let mut style = {
@@ -2673,10 +2768,10 @@ fn style_single_node<'s>(
     }
 
     // `::selection` highlight cascade.
-    if !matched_rules[4].is_empty() {
+    if !matched_rules[5].is_empty() {
         let inherited = style.rare_inherited.highlight.clone();
         let (highlight, variables) = cascade_highlight(
-            &matched_rules[4],
+            &matched_rules[5],
             &style,
             inherited.as_deref(),
             shared.root_font_size,
@@ -2708,10 +2803,14 @@ fn style_single_node<'s>(
         (PseudoId::Before, matched_rules[1].as_slice()),
         (PseudoId::After, matched_rules[2].as_slice()),
         (PseudoId::Marker, matched_rules[3].as_slice()),
+        (PseudoId::Backdrop, matched_rules[4].as_slice()),
     ] {
         let marker = pseudo == PseudoId::Marker;
+        let backdrop = pseudo == PseudoId::Backdrop;
         if if marker {
             !list_item
+        } else if backdrop {
+            !in_top_layer
         } else {
             blocks.is_empty()
         } {
@@ -2722,18 +2821,25 @@ fn style_single_node<'s>(
         } else {
             all_longhands
         };
+        let this_layout_parent = if backdrop {
+            shared.initial
+        } else {
+            pseudo_layout_parent
+        };
         let pseudo_pos = Position {
             is_root: false,
-            in_flex_or_grid: pseudo_layout_parent.display.blockifies_children(),
-            in_webkit_box: pseudo_layout_parent.display.is_webkit_box(),
+            in_flex_or_grid: this_layout_parent.display.blockifies_children(),
+            in_webkit_box: this_layout_parent.display.is_webkit_box(),
             control: None,
             blocking_wheel,
+            inert: None,
+            in_top_layer: backdrop,
             pseudo: Some(pseudo),
         };
         let pseudo_style = cascade_blocks_l1_l2(
             blocks,
             &style,
-            pseudo_layout_parent,
+            this_layout_parent,
             pseudo_pos,
             shared.root_font_size,
             shared.env,
@@ -2744,7 +2850,7 @@ fn style_single_node<'s>(
         );
         let pseudo_rendered = element_rendered
             && pseudo_style.display != Display::None
-            && (marker || pseudo_style.rare.content != Content::None);
+            && (marker || backdrop || pseudo_style.rare.content != Content::None);
         if pseudo_rendered && animation_style::may_start(&pseudo_style) {
             *out_slot = StyleOutput::Delegate {
                 parent_style: parents.style.clone(),
@@ -2767,6 +2873,7 @@ fn style_single_node<'s>(
             PseudoId::Before => &mut pseudo_styles.before,
             PseudoId::After => &mut pseudo_styles.after,
             PseudoId::Marker => &mut pseudo_styles.marker,
+            PseudoId::Backdrop => &mut pseudo_styles.backdrop,
         };
         *slot = Some(pseudo_style);
     }
@@ -2981,7 +3088,7 @@ fn collect_flat_rule_blocks<'t, 's>(
     shared: &ParallelShared<'s>,
     scratch: &mut WorkerScratch,
     idx: u32,
-    matched_rules: &mut [Vec<Block<'s>>; 5],
+    matched_rules: &mut [Vec<Block<'s>>; 6],
 ) -> ElementKeys<'t> {
     for target in matched_rules.iter_mut() {
         target.clear();
@@ -3001,6 +3108,7 @@ fn collect_flat_rule_blocks<'t, 's>(
     let ua_rules = shared.ua.set.rules().len();
     let mut sink = FlatSink::new(tree, idx);
 
+    let include_backdrop = tree.node_flags[i] & NODE_IN_TOP_LAYER != 0;
     match_flat_index(
         tree,
         shared,
@@ -3012,6 +3120,7 @@ fn collect_flat_rule_blocks<'t, 's>(
         0,
         None,
         false,
+        include_backdrop,
         &mut sink,
         matched_rules,
     );
@@ -3027,6 +3136,7 @@ fn collect_flat_rule_blocks<'t, 's>(
             ua_rules.saturating_add(*first),
             *layer_map,
             false,
+            include_backdrop,
             &mut sink,
             matched_rules,
         );
@@ -3104,8 +3214,9 @@ fn match_flat_index<'t, 's>(
     first: usize,
     layer_map: Option<&'s [u16]>,
     include_marker: bool,
+    include_backdrop: bool,
     sink: &mut FlatSink<'t>,
-    matched_rules: &mut [Vec<Block<'s>>; 5],
+    matched_rules: &mut [Vec<Block<'s>>; 6],
 ) {
     let rules = index.set.rules();
     let is_quirks = shared.quirks;
@@ -3226,6 +3337,9 @@ fn match_flat_index<'t, 's>(
     }
     if include_marker && !index.marker.is_empty() {
         offer_bucket(&index.marker, BucketProbe::Other);
+    }
+    if include_backdrop && !index.backdrop.is_empty() {
+        offer_bucket(&index.backdrop, BucketProbe::Other);
     }
 
     if !matched_multi.is_empty() {

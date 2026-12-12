@@ -2712,6 +2712,104 @@ fn open_matches_and_styles_again() {
     }
 }
 
+/// `:modal`, `:popover-open`, `:open` on open popovers, `::backdrop`, and
+/// `ComputedStyle::is_inert` propagation / modal dialog escape work in both
+/// sequential and parallel style walks.
+#[test]
+fn top_layer_pseudos_backdrop_and_inert_style_propagation() {
+    let mut page = Page::new(
+        "<!DOCTYPE html><style>
+            dialog:modal { font-size: 9px }
+            [popover]:popover-open { font-size: 11px }
+            [popover]:open > span { font-size: 5px }
+            #d::backdrop { color: rgb(1, 2, 3); }
+        </style>
+        <div id=wrap inert>
+            <dialog id=d><span id=ds></span></dialog>
+        </div>
+        <div id=out><span id=os></span></div>
+        <div id=p popover><span id=ps></span></div>",
+    );
+    // Initial: `wrap` and its subtree are inert; `out` is not; `d` and `p` are hidden.
+    let styles = page.styles();
+    assert!(styles["wrap"].is_inert);
+    assert!(styles["d"].is_inert);
+    assert!(styles["ds"].is_inert);
+    assert!(!styles["out"].is_inert);
+    assert!(!styles["os"].is_inert);
+    assert_eq!(styles["d"].display, computed_style::Display::None);
+    assert_eq!(styles["p"].display, computed_style::Display::None);
+
+    // Non-top-layer `d` has no stored `::backdrop`, but on-demand `backdrop_style_for`
+    // resolves `#d::backdrop` + UA `position: fixed`.
+    let on_demand = page.dom.mutate(|cx| {
+        let d = crate::by_id(cx, page.document.get(cx.gc), "d").unwrap();
+        assert!(
+            cx.element_style(d, &page.token)
+                .and_then(|s| s.pseudo.as_ref())
+                .and_then(|p| p.backdrop.as_ref())
+                .is_none()
+        );
+        page.engine.backdrop_style_for(cx, d, &page.token).unwrap()
+    });
+    assert_eq!(on_demand.position, computed_style::Position::Fixed);
+    assert_eq!(
+        on_demand.color,
+        computed_style::ComputedColor::Rgba(gfx::Color::rgb(1, 2, 3))
+    );
+
+    // Opening `d` as a modal dialog in top layer makes `out` inert, lets `d`
+    // escape `wrap[inert]`, matches `:modal`, and cascades `::backdrop`.
+    page.change(|cx, doc| {
+        let d = crate::by_id(cx, doc, "d").unwrap();
+        cx.set_attribute(d, "open", "");
+        cx.add_to_top_layer(doc, d);
+        cx.set_modal_dialog(doc, d, true);
+    });
+    let styles = page.styles();
+    assert_eq!(styles["d"].font.size, 9.0);
+    assert_eq!(styles["d"].position, computed_style::Position::Fixed);
+    assert!(!styles["d"].is_inert, "modal dialog escapes ancestor inert");
+    assert!(!styles["ds"].is_inert);
+    assert!(styles["out"].is_inert, "document outside modal is inert");
+    assert!(styles["os"].is_inert);
+    let stored_backdrop = page.dom.mutate(|cx| {
+        let d = crate::by_id(cx, page.document.get(cx.gc), "d").unwrap();
+        cx.element_style(d, &page.token)
+            .unwrap()
+            .pseudo
+            .as_ref()
+            .unwrap()
+            .backdrop
+            .clone()
+            .unwrap()
+    });
+    assert_eq!(stored_backdrop.position, computed_style::Position::Fixed);
+    assert!(!stored_backdrop.is_inert);
+
+    // Opening `p` as a popover matches `:popover-open` and `:open` on any HTML element.
+    page.change(|cx, doc| {
+        let p = crate::by_id(cx, doc, "p").unwrap();
+        cx.add_to_top_layer(doc, p);
+        cx.set_popover_open(p, true);
+    });
+    let styles = page.styles();
+    assert_eq!(styles["p"].display, computed_style::Display::Block);
+    assert_eq!(styles["p"].font.size, 11.0);
+    assert_eq!(styles["ps"].font.size, 5.0);
+
+    // Closing modal `d` restores `out` to non-inert and `d` back to `wrap`'s inertness.
+    page.change(|cx, doc| {
+        let d = crate::by_id(cx, doc, "d").unwrap();
+        cx.remove_from_top_layer(doc, d);
+    });
+    let styles = page.styles();
+    assert!(!styles["out"].is_inert);
+    assert!(!styles["os"].is_inert);
+    assert!(styles["d"].is_inert);
+    assert!(styles["ds"].is_inert);
+}
+
 /// A `<details>` opening or closing styles again what rules below it use
 /// its `:open` for, though it doesn't change itself: its attribute is a
 /// feature of those rules, as `[open]` would be.

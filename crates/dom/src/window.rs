@@ -2203,6 +2203,9 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         autofocus_processed: Cell::new(false),
         pointer_capture: None,
         stop_generation: Cell::new(0),
+        top_layer: None,
+        top_layer_version: Cell::new(0),
+        modal_dialog: None,
     }
 }
 

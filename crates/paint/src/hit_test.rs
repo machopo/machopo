@@ -1657,6 +1657,11 @@ impl<V: WalkVisitor> Walker<'_, V> {
         root: &BoxFragment,
         around: Option<NodeId>,
     ) -> Option<HitTestResult> {
+        for top in root.top_layer.iter().rev() {
+            if let Some(hit) = self.stacking_context(top, None) {
+                return Some(hit);
+            }
+        }
         let children = stacking_children(root, around);
         let negative = children.partition_point(|&(level, ..)| level < 0);
         let node = root.node.or(around);
@@ -1748,6 +1753,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
             return self.child_frame(frame);
         } else if let Some(node) = fragment.node
             && fragment.svg.is_none()
+            && self.finds(&fragment.style)
             && self.visit.remote_frame(node)
         {
             return Some(HitTestResult::default());
@@ -1839,16 +1845,24 @@ impl<V: WalkVisitor> Walker<'_, V> {
                 if let Some(hit) = children.iter().rev().find_map(|n| self.svg_node(n, scroll)) {
                     return Some(hit);
                 }
-                if node.style.pointer_events != PointerEvents::BoundingBox {
+                if node.style.is_inert || node.style.pointer_events != PointerEvents::BoundingBox {
                     return None;
                 }
                 RectF::default()
             }
-            SvgNodeKind::Shape(shape) => shape_bounds(node, shape),
+            SvgNodeKind::Shape(shape) => {
+                if node.style.is_inert {
+                    return None;
+                }
+                shape_bounds(node, shape)
+            }
             SvgNodeKind::Hidden(_) => return None,
             // Each character, from the last, as the element it is in; the
             // `<text>` is found by its own characters only.
             SvgNodeKind::Text(text) => {
+                if node.style.is_inert {
+                    return None;
+                }
                 let state = self.pre.svg_states[&(node as *const SvgNode)];
                 for cell in text.cells.iter().rev() {
                     let hit = self.found(Target {
@@ -2016,8 +2030,8 @@ impl<V: WalkVisitor> Walker<'_, V> {
 }
 
 /// Whether hit testing finds what a box or a run with `style` paints:
-/// not where it is `visibility: hidden` or `pointer-events: none` (an
-/// HTML box's other values are `auto`).
+/// not where it is `visibility: hidden`, `pointer-events: none`, or inert
+/// (an HTML box's other `pointer-events` values are `auto`).
 pub(crate) fn hittable(style: &computed_style::ComputedStyle) -> bool {
-    style.is_visible() && style.pointer_events != PointerEvents::None
+    style.is_visible() && style.pointer_events != PointerEvents::None && !style.is_inert
 }

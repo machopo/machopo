@@ -295,6 +295,18 @@ pub trait FrameLayout: Any {
         None
     }
 
+    /// Computes `element`'s `::backdrop` style on demand when it is not in
+    /// the top layer (so normal style recalc skipped `::backdrop`). `None` by
+    /// default.
+    fn compute_backdrop_style<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+    ) -> Option<Arc<ComputedStyle>> {
+        let _ = (cx, element);
+        None
+    }
+
     /// The element at `point` (CSS px of the viewport) as laid out, the
     /// topmost: pre-painted first if it isn't; none outside the document.
     fn element_at(&mut self, point: PointF) -> Option<NodeId>;

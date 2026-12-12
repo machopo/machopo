@@ -2316,6 +2316,17 @@ impl FrameView {
         self.style.explain(cx, element)
     }
 
+    /// Computes `element`'s `::backdrop` style on demand
+    /// (`style::StyleEngine::backdrop_style_for`).
+    pub(crate) fn backdrop_style_for<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        token: &dom::LocalToken,
+    ) -> Option<Arc<computed_style::ComputedStyle>> {
+        self.style.backdrop_style_for(cx, element, token)
+    }
+
     /// The `@keyframes` named `name` that `element`'s animations find
     /// (`style::StyleEngine::keyframes_rule`).
     pub(crate) fn keyframes_rule<'gc>(
@@ -3867,6 +3878,26 @@ impl dom_api::FrameLayout for Frame {
                 .as_ref()?
                 .get(pseudo)
                 .cloned()
+        })
+    }
+
+    fn compute_backdrop_style<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+    ) -> Option<Arc<computed_style::ComputedStyle>> {
+        let Self {
+            view,
+            shared,
+            selected,
+            ..
+        } = self;
+        shared.with_token(|token| {
+            if let Some(sub) = view.view_of_mut(*selected) {
+                sub.backdrop_style_for(cx, element, token)
+            } else {
+                view.backdrop_style_for(cx, element, token)
+            }
         })
     }
 

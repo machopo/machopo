@@ -640,7 +640,7 @@ pub(crate) fn element_at<'gc>(
         .filter(|&parent| cx.kind(parent) == NodeKind::Element);
     let mut node = text_parent
         .or_else(|| hit.element.and_then(|element| cx.node_by_id(element)))
-        .or_else(|| document_element(cx, document))?;
+        .or_else(|| document_element(cx, document).filter(|&root| !cx.is_inert(root)))?;
     // A frame tree is fewer than u16::MAX deep.
     for _ in 0..u16::MAX {
         if Gc::ptr_eq(cx.document_of(node), document) {
@@ -680,7 +680,10 @@ pub(crate) fn deepest_hit_at<'gc>(
     match hit_at(cx, document, point, in_viewport_only) {
         Some(hit) => match hit.element {
             Some(element) => (cx.node_by_id(element), hit.text.is_some()),
-            None => (document_element(cx, document), false),
+            None => (
+                document_element(cx, document).filter(|&root| !cx.is_inert(root)),
+                false,
+            ),
         },
         None => (None, false),
     }
@@ -846,6 +849,7 @@ fn elements_at<'gc>(
     // In the viewport, the root element last, below the content too
     // (Blink's `TreeScope::ElementsFromHitTestResult`).
     if let Some(root) = document_element(cx, document)
+        && !cx.is_inert(root)
         && !found.iter().any(|&seen| Gc::ptr_eq(seen, root))
     {
         found.push(root);

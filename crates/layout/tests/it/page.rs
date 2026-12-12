@@ -304,6 +304,11 @@ fn unnumbered(fragment: &BoxFragment) -> BoxFragment {
             fragment: Arc::new(unnumbered(&place.fragment)),
         })
         .collect();
+    copy.top_layer = fragment
+        .top_layer
+        .iter()
+        .map(|top| Arc::new(unnumbered(top)))
+        .collect();
     copy
 }
 

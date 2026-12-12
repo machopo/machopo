@@ -115,6 +115,7 @@ mod task_tokens;
 mod tasks;
 mod text_control;
 pub mod time_clamper;
+mod top_layer;
 mod traversal;
 mod tree;
 mod ua_shadow;
@@ -876,6 +877,15 @@ pub struct DocumentData {
     /// Incremented whenever `window.stop()` stops this document's navigable so
     /// queued `<form>` planned navigations targeting it are dropped cleanly.
     pub(crate) stop_generation: Cell<u64>,
+    /// Elements currently in this document's top layer, in rendering order
+    /// (first is lowest, last is highest; Blink's `Document::top_layer_elements_`).
+    pub(crate) top_layer: Member<HeapVector<Node>>,
+    /// Monotonic version bumped whenever `top_layer` changes so layout and
+    /// DevTools can detect top-layer updates in O(1).
+    pub(crate) top_layer_version: Cell<u64>,
+    /// The topmost active modal `<dialog>` in `top_layer` (Blink's
+    /// `Document::ActiveModalDialog`), cached for O(1) inertness checks.
+    pub(crate) modal_dialog: Member<Node>,
 }
 
 /// A document's readiness (HTML's "current document readiness",

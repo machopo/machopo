@@ -1590,6 +1590,7 @@ mod tests {
             matrix: gfx::Transform::IDENTITY,
             scroll: Some(CONTAINER),
             sticky: None,
+            fixed: false,
         });
         trees.clip.push(ClipNode {
             parent: Some(ClipNodeId(0)),
@@ -2240,6 +2241,7 @@ mod tests {
             matrix: gfx::Transform::IDENTITY,
             scroll: Some(INNER),
             sticky: None,
+            fixed: false,
         });
         trees.clip.push(ClipNode {
             parent: Some(ClipNodeId(1)),

@@ -249,13 +249,13 @@ fn the_pseudo_element_argument() {
             "{pseudo:?}"
         );
     }
-    for pseudo in ["::before", ":before", "::AFTER", "::marker"] {
+    for pseudo in ["::before", ":before", "::AFTER", "::marker", "::backdrop"] {
         let style = computed(&mut dom, &window, &div, Some(pseudo)).unwrap();
         // A pseudo-element no rule matches: what cascading nothing gives
         // it (`position` doesn't inherit: static).
         assert_eq!(value(&mut dom, &style, "position"), "static", "{pseudo}");
     }
-    for pseudo in ["::first-line", ":marker", ":selection", "::backdrop"] {
+    for pseudo in ["::first-line", ":marker", ":selection", ":backdrop"] {
         let style = computed(&mut dom, &window, &div, Some(pseudo)).unwrap();
         assert_eq!(value(&mut dom, &style, "position"), "", "{pseudo}");
         let length = member(&mut dom, &style, "length", MemberKind::Getter, &[]).unwrap();

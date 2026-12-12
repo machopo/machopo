@@ -1005,6 +1005,10 @@ impl CssAgent {
                 // `BuildPseudoElementMatches`).
                 let list_item = current_style(page, node)
                     .is_some_and(|style| style.display == computed_style::Display::ListItem);
+                let in_top_layer = page.dom().read(|cx| {
+                    cx.node_by_id(node)
+                        .is_some_and(|element| cx.is_in_top_layer(element))
+                });
                 let pseudo_elements = |explained: &style::Explained, highlights_only: bool| {
                     PSEUDO_TYPES
                         .iter()
@@ -1013,6 +1017,7 @@ impl CssAgent {
                             !rules.is_empty()
                                 && (!highlights_only || *kind == "selection")
                                 && (*kind != "marker" || list_item)
+                                && (*kind != "backdrop" || in_top_layer)
                         })
                         .map(|((kind, _), rules)| {
                             json!({ "pseudoType": kind, "matches": matches(rules) })
@@ -1367,6 +1372,7 @@ fn animated_styles<'gc>(
         Some(computed_style::PseudoId::Before) => 1,
         Some(computed_style::PseudoId::After) => 2,
         Some(computed_style::PseudoId::Marker) => 3,
+        Some(computed_style::PseudoId::Backdrop) => 4,
     };
     let sampled = cx
         .read_animations(element, |targets| {
@@ -1411,10 +1417,11 @@ fn animated_styles<'gc>(
 
 /// DevTools' names of the pseudo-elements `style::Explained::pseudo` has
 /// rules of, in its order, and their kinds.
-const PSEUDO_TYPES: [(&str, Option<computed_style::PseudoId>); 4] = [
+const PSEUDO_TYPES: [(&str, Option<computed_style::PseudoId>); 5] = [
     ("before", Some(computed_style::PseudoId::Before)),
     ("after", Some(computed_style::PseudoId::After)),
     ("marker", Some(computed_style::PseudoId::Marker)),
+    ("backdrop", Some(computed_style::PseudoId::Backdrop)),
     ("selection", None),
 ];
 

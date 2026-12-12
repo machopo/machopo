@@ -121,6 +121,12 @@ pub(crate) const DATALISTS_SEEN: u32 = 1 << 17;
 /// An `<input>` was given a `pattern` attribute: inserted subtrees and value
 /// mutations enqueue non-empty candidates for deferred regexp evaluation.
 pub(crate) const PATTERNS_SEEN: u32 = 1 << 18;
+/// An element was given an `inert` attribute: until then no element carries
+/// the HTML `inert` attribute.
+pub(crate) const INERT_SEEN: u32 = 1 << 19;
+/// An element has entered a document's top layer (modal `<dialog>` or popover):
+/// until then no element is in the top layer, modal, or popover-open.
+pub(crate) const TOP_LAYER_SEEN: u32 = 1 << 20;
 
 /// Bits in `FormState::seen` that require walking inserted/removed subtrees
 /// for form ownership, fieldset disabled state, datalist ancestry, radio

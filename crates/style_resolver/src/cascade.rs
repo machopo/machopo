@@ -457,17 +457,24 @@ pub fn cascade_highlight(
 /// `EnsureComputedStyle` computes it when asked), with no `content` (a
 /// marker's `normal`).
 pub fn pseudo_style_without_rules(element: &ComputedStyle, pseudo: PseudoId) -> ComputedStyle {
+    // `::backdrop` lives directly in the top layer (initial containing block),
+    // not inside its originating element's flex/grid container, though it still
+    // inherits from its originating element.
+    let initial = (pseudo == PseudoId::Backdrop).then(ComputedStyle::initial);
+    let layout_parent = initial.as_ref().unwrap_or(element);
     // No declaration uses a font size, the viewport or a system color.
     let mut style = Arc::unwrap_or_clone(cascade_blocks(
         &[],
         element,
-        element,
+        layout_parent,
         Position {
             is_root: false,
-            in_flex_or_grid: element.display.blockifies_children(),
-            in_webkit_box: element.display.is_webkit_box(),
+            in_flex_or_grid: layout_parent.display.blockifies_children(),
+            in_webkit_box: layout_parent.display.is_webkit_box(),
             control: None,
             blocking_wheel: false,
+            inert: None,
+            in_top_layer: false,
             pseudo: None,
         },
         element.font.size,
@@ -481,7 +488,7 @@ pub fn pseudo_style_without_rules(element: &ComputedStyle, pseudo: PseudoId) -> 
         None,
         None,
     ));
-    if pseudo != PseudoId::Marker {
+    if !matches!(pseudo, PseudoId::Marker | PseudoId::Backdrop) {
         style.rare_mut().content = Content::None;
     }
     style
@@ -684,6 +691,15 @@ pub struct Position {
     /// inherits its element's): what it adds to what it inherits of
     /// `inside_blocking_wheel_event_handler`.
     pub blocking_wheel: bool,
+    /// Forced inertness override: `Some(true)` on an HTML element with `inert`
+    /// or the document root while a modal dialog is active; `Some(false)` on
+    /// the active topmost modal dialog without its own `inert` attribute (so it
+    /// escapes an inert ancestor); `None` inherits `parent.is_inert`.
+    pub inert: Option<bool>,
+    /// Whether this element (or `::backdrop`) is currently in the document's
+    /// top layer (CSS Position 4: `static`/`relative`/`sticky` -> `absolute`,
+    /// `float: none`, blockified, `contents` -> `block`).
+    pub in_top_layer: bool,
     /// The pseudo-element it is of its parent, if it is one.
     pub pseudo: Option<PseudoId>,
 }
@@ -1315,12 +1331,17 @@ fn adjust_with_flags(
         in_webkit_box,
         control,
         blocking_wheel,
+        inert,
+        in_top_layer,
         pseudo,
     } = position;
     debug_assert_eq!(in_flex_or_grid, layout_parent.display.blockifies_children());
     debug_assert_eq!(in_webkit_box, layout_parent.display.is_webkit_box());
     let Cascaded { mut style, author } = cascaded;
     style.inside_blocking_wheel_event_handler |= blocking_wheel;
+    if let Some(inert) = inert {
+        style.is_inert = inert;
+    }
     style.effective_appearance = theme::effective_appearance(control, style.appearance, author);
     if control.is_some_and(theme::Control::is_menu_list_inner) {
         theme::adjust_menu_list_inner(&mut style, parent);
@@ -1330,6 +1351,20 @@ fn adjust_with_flags(
     let mut display = style.display;
     theme::adjust_style(&mut style);
     style.original_display = style.display;
+    // Top-layer boxes are always out of flow (CSS Position 4 "Top Layer",
+    // Blink's `StyleAdjuster::AdjustComputedStyle`): `static`, `relative`, and
+    // `sticky` compute to `absolute`, which also forces `float: none`,
+    // blockification, and text-decoration stopping below.
+    if in_top_layer
+        && matches!(
+            style.position,
+            computed_style::Position::Static
+                | computed_style::Position::Relative
+                | computed_style::Position::Sticky
+        )
+    {
+        style.position = computed_style::Position::Absolute;
+    }
     // An out-of-flow box doesn't float (CSS 2 § 9.7; Blink's
     // `StyleAdjuster::AdjustComputedStyle`).
     if style.is_out_of_flow() {
@@ -1356,9 +1391,9 @@ fn adjust_with_flags(
             style.rare_inherited_mut().applied_text_decorations = decorations;
         }
     }
-    // `contents` isn't blockified, but the root element has a box
-    // (css-display 3).
-    if is_root && style.display == Display::Contents {
+    // `contents` isn't blockified, but the root element and top-layer boxes
+    // always generate a box (css-display 3 / css-position 4).
+    if (is_root || in_top_layer) && style.display == Display::Contents {
         style.display = Display::Block;
     }
     // A `-webkit-box` with a vertical `-webkit-line-clamp` is a line clamp
@@ -1404,6 +1439,9 @@ fn adjust_with_flags(
                 style.rare_inherited_mut().text_indent = LengthPercentage::Px(0.0);
             }
         }
+        // `::backdrop` generates a box without requiring `content` (CSS
+        // Position 4).
+        Some(PseudoId::Backdrop) => {}
         // `normal` is `none` on `::before` and `::after` (css-content 3).
         Some(_) if style.rare.content == Content::Normal => {
             style.rare_mut().content = Content::None
@@ -1870,6 +1908,8 @@ impl MatchedPropertiesCache {
             in_webkit_box,
             control,
             blocking_wheel,
+            inert,
+            in_top_layer,
             pseudo,
         } = key.position;
         (
@@ -1878,6 +1918,8 @@ impl MatchedPropertiesCache {
             in_webkit_box,
             control,
             blocking_wheel,
+            inert,
+            in_top_layer,
             pseudo,
         )
             .hash(&mut hasher);
@@ -2401,6 +2443,9 @@ fn try_partial_hit(
     }
 
     style.inside_blocking_wheel_event_handler |= key.position.blocking_wheel;
+    if let Some(inert) = key.position.inert {
+        style.is_inert = inert;
+    }
     if matches!(
         style.effective_appearance,
         computed_style::EffectiveAppearance::Menulist
@@ -2534,6 +2579,8 @@ mod tests {
             in_webkit_box: false,
             control: None,
             blocking_wheel: false,
+            inert: None,
+            in_top_layer: false,
             pseudo: None,
         }
     }
@@ -4423,5 +4470,131 @@ mod tests {
         assert_ne!(h_same, MatchedPropertiesCache::hash(&k_diff_tree));
         assert!(cache.find_hashed(&k_diff_layer, h_same).is_none());
         assert!(cache.find_hashed(&k_diff_tree, h_same).is_none());
+    }
+
+    #[test]
+    fn top_layer_backdrop_and_inert_adjustments_and_partial_cache_hits() {
+        let mut cache = MatchedPropertiesCache::default();
+        let env = test_env();
+        cache.sync_environment(env);
+        let all_apply: fn(LonghandId) -> bool = |_| true;
+        let p_inert = Arc::new({
+            let mut s = ComputedStyle::initial();
+            s.is_inert = true;
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(1, 2, 3));
+            s
+        });
+        let p_inert2 = Arc::new({
+            let mut s = ComputedStyle::initial();
+            s.is_inert = true;
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(4, 5, 6));
+            s
+        });
+        let p_flex = Arc::new({
+            let mut s = ComputedStyle::initial();
+            s.display = Display::Flex;
+            s
+        });
+
+        let parse_block = |decls: &str| Arc::new(CssPropertyValueSet::parse(decls));
+        fn rule_block(block: &Arc<CssPropertyValueSet>, order: usize) -> Block<'_> {
+            (
+                CascadePriority {
+                    level: CascadePriority::LEVEL_AUTHOR_NORMAL,
+                    tree: CascadePriority::tree(0, false),
+                    style_attribute: false,
+                    layer: CascadePriority::UNLAYERED_LAYER,
+                    specificity: 1,
+                    order,
+                },
+                block.as_ref(),
+                false,
+                BlockSource::Rule(block),
+            )
+        }
+
+        // Top-layer coercion: static/relative/sticky -> absolute, float -> none,
+        // inline & contents -> block; fixed preserved.
+        let r_inline = parse_block("display: inline; float: left; position: relative;");
+        let b_inline = [rule_block(&r_inline, 1)];
+        let tl_pos = Position {
+            in_top_layer: true,
+            ..test_position()
+        };
+        let s_tl = cascade_blocks(
+            &b_inline,
+            &p_inert,
+            &p_inert,
+            tl_pos,
+            16.0,
+            env,
+            all_apply,
+            None,
+            Some(&p_inert),
+            Some(&mut cache),
+        );
+        assert_eq!(s_tl.position, computed_style::Position::Absolute);
+        assert_eq!(s_tl.float, Float::None);
+        assert_eq!(s_tl.display, Display::Block);
+
+        let r_contents = parse_block("display: contents; position: fixed;");
+        let b_contents = [rule_block(&r_contents, 2)];
+        let s_contents = cascade_blocks(
+            &b_contents,
+            &p_inert,
+            &p_inert,
+            tl_pos,
+            16.0,
+            env,
+            all_apply,
+            None,
+            Some(&p_inert),
+            Some(&mut cache),
+        );
+        assert_eq!(s_contents.position, computed_style::Position::Fixed);
+        assert_eq!(s_contents.display, Display::Block);
+
+        // `Position::inert = Some(false)` escapes an inert parent on both full
+        // cascade and partial cache hit.
+        let r_box = parse_block("padding: 4px;");
+        let b_box = [rule_block(&r_box, 3)];
+        let escape_pos = Position {
+            inert: Some(false),
+            ..test_position()
+        };
+        let s1 = cascade_blocks(
+            &b_box,
+            &p_inert,
+            &p_inert,
+            escape_pos,
+            16.0,
+            env,
+            all_apply,
+            None,
+            Some(&p_inert),
+            Some(&mut cache),
+        );
+        assert!(!s1.is_inert);
+        let partial_before = cache.partial_hits;
+        let s2 = cascade_blocks(
+            &b_box,
+            &p_inert2,
+            &p_inert2,
+            escape_pos,
+            16.0,
+            env,
+            all_apply,
+            None,
+            Some(&p_inert2),
+            Some(&mut cache),
+        );
+        assert_eq!(cache.partial_hits, partial_before + 1);
+        assert!(!s2.is_inert);
+
+        // `::backdrop` keeps `content: normal` (unlike `::before`) and is not
+        // blockified by a flex originating element in `pseudo_style_without_rules`.
+        let backdrop_no_rules = pseudo_style_without_rules(&p_flex, PseudoId::Backdrop);
+        assert_eq!(backdrop_no_rules.rare.content, Content::Normal);
+        assert_eq!(backdrop_no_rules.display, Display::Inline);
     }
 }

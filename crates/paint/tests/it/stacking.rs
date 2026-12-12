@@ -89,3 +89,148 @@ fn finding_them_walks_only_the_way_to_them() {
         (Vec::new(), 0)
     );
 }
+
+/// Top-layer elements and their `::backdrop` boxes escape ancestor
+/// `overflow: hidden` / `transform` / `opacity` / `z-index`, paint after the
+/// entire root stacking context in top-layer order, hit-test in reverse order,
+/// and let inert background elements pass hits through while the modal dialog
+/// escapes ancestor `inert`.
+#[test]
+fn top_layer_paints_and_hit_tests_above_root_stacking_context_and_respects_inert() {
+    let mut page = Page::with(
+        "<style>
+            html, body { margin: 0; }
+            #behind { position: fixed; left: 0; top: 0; width: 200px; height: 200px; z-index: 2147483647; background: red; }
+            #clip { width: 10px; height: 10px; overflow: hidden; opacity: 0.2; transform: translate(50px, 50px); }
+            #d1 { position: fixed; inset: auto; left: 20px; top: 20px; width: 100px; height: 100px; margin: 0; padding: 0; border: 0; background: green; z-index: -100; }
+            #d1::backdrop { background: rgba(0, 0, 255, 0.5); }
+            #p2 { position: fixed; inset: auto; left: 40px; top: 40px; width: 40px; height: 40px; margin: 0; padding: 0; border: 0; background: yellow; z-index: -200; }
+            #inert-cover { position: fixed; left: 300px; top: 0; width: 100px; height: 100px; background: purple; }
+            #under-inert { position: fixed; left: 300px; top: 0; width: 100px; height: 100px; background: orange; }
+        </style>
+        <div id=behind></div>
+        <div id=under-inert></div>
+        <div id=inert-cover inert></div>
+        <div id=clip inert>
+            <dialog id=d1 open></dialog>
+        </div>
+        <div id=p2 popover></div>",
+        |cx, doc| {
+            let d1 = crate::page::find(cx, doc, "d1");
+            let p2 = crate::page::find(cx, doc, "p2");
+            cx.add_to_top_layer(doc, d1);
+            cx.set_modal_dialog(doc, d1, true);
+            cx.add_to_top_layer(doc, p2);
+            cx.set_popover_open(p2, true);
+        },
+    );
+    let view = page.lay_out(VIEWPORT);
+    // `top_layer` holds `[d1::backdrop, d1, p2::backdrop, p2]` in order.
+    assert_eq!(view.top_layer.len(), 4);
+    assert_eq!(view.top_layer[0].node, Some(page.id("d1")));
+    assert_eq!(
+        view.top_layer[0].pseudo,
+        Some(computed_style::PseudoId::Backdrop)
+    );
+    assert_eq!(view.top_layer[1].node, Some(page.id("d1")));
+    assert_eq!(view.top_layer[1].pseudo, None);
+    assert_eq!(view.top_layer[2].node, Some(page.id("p2")));
+    assert_eq!(
+        view.top_layer[2].pseudo,
+        Some(computed_style::PseudoId::Backdrop)
+    );
+    assert_eq!(view.top_layer[3].node, Some(page.id("p2")));
+    assert_eq!(view.top_layer[3].pseudo, None);
+
+    // Top layer elements are completely outside `stacking_children(view)`.
+    let (found, _) = paint::stacking_children_walked_for_testing(&view);
+    let found_names = named(&found, &page.ids());
+    assert!(!found_names.contains(&"d1".to_owned()));
+    assert!(!found_names.contains(&"p2".to_owned()));
+
+    let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &());
+    // Paint order: `#behind` (z-index: 2147483647) comes BEFORE `#d1::backdrop`, `#d1`, `#p2`.
+    let pos_of = |name: &str| {
+        let id = page.id(name);
+        artifact
+            .items
+            .iter()
+            .position(|item| item.client == Some(id))
+            .unwrap_or_else(|| panic!("painted item for #{name}"))
+    };
+    let last_pos_of = |name: &str| {
+        let id = page.id(name);
+        artifact
+            .items
+            .iter()
+            .rposition(|item| item.client == Some(id))
+            .unwrap_or_else(|| panic!("painted item for #{name}"))
+    };
+    assert!(pos_of("behind") < pos_of("d1"));
+    assert!(last_pos_of("d1") < pos_of("p2"));
+
+    // Hit testing:
+    // - `(50, 50)`: `#p2` sits above `#d1` (even though `#p2` has lower `z-index`),
+    //   Wait: `#p2` is inert because `#d1` is modal, so `#p2` is skipped and `#d1` is hit!
+    let hit_name = |x: f32, y: f32| {
+        paint::hit_test(&view, &pre, gfx::PointF::new(x, y))
+            .node
+            .and_then(|id| {
+                page.ids()
+                    .into_iter()
+                    .find_map(|(k, v)| (v == id).then_some(k))
+            })
+    };
+    assert_eq!(
+        hit_name(50.0, 50.0).as_deref(),
+        Some("d1"),
+        "modal dialog escapes ancestor inert; non-modal popover outside modal is inert"
+    );
+    // - `(150, 150)`: hits `#d1::backdrop` -> originating element `#d1`!
+    assert_eq!(hit_name(150.0, 150.0).as_deref(), Some("d1"));
+
+    // Close modal `#d1` (leaving `#p2` in top layer): now `#p2` is interactive,
+    // `#p2::backdrop` has `pointer-events: none !important`, and `#inert-cover`
+    // passes clicks through to `#under-inert`!
+    let d1_id = page.id("d1");
+    let update = page.change(|cx, doc| {
+        let d1 = cx.node_by_id(d1_id).unwrap();
+        cx.remove_from_top_layer(doc, d1);
+    });
+    assert!(update.full);
+    let view = page.lay_out(VIEWPORT);
+    let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+    let hit_name2 = |x: f32, y: f32| {
+        paint::hit_test(&view, &pre, gfx::PointF::new(x, y))
+            .node
+            .and_then(|id| {
+                page.ids()
+                    .into_iter()
+                    .find_map(|(k, v)| (v == id).then_some(k))
+            })
+    };
+    assert_eq!(hit_name2(50.0, 50.0).as_deref(), Some("p2"));
+    assert_eq!(
+        hit_name2(150.0, 150.0).as_deref(),
+        Some("behind"),
+        "popover ::backdrop has pointer-events: none !important"
+    );
+    assert_eq!(
+        hit_name2(350.0, 50.0).as_deref(),
+        Some("under-inert"),
+        "inert element is hit-test transparent"
+    );
+
+    // Incremental update: changing `#p2`'s background repaints in place (not full rebuild).
+    let p2_id = page.id("p2");
+    let inc = page.change(|cx, _| {
+        let p2 = cx.node_by_id(p2_id).unwrap();
+        cx.set_attribute(
+            p2,
+            "style",
+            "background: cyan; position: fixed; left: 40px; top: 40px; width: 40px; height: 40px;",
+        );
+    });
+    assert!(!inc.full);
+}

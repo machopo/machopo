@@ -181,7 +181,7 @@ impl Painter<'_> {
         let wheel = node.style.inside_blocking_wheel_event_handler;
         match &node.kind {
             SvgNodeKind::Container(children) => {
-                if node.style.pointer_events == PointerEvents::BoundingBox {
+                if !node.style.is_inert && node.style.pointer_events == PointerEvents::BoundingBox {
                     self.push_hit(RectF::default(), state(), scroll, None, wheel);
                 }
                 for child in children {
@@ -189,12 +189,16 @@ impl Painter<'_> {
                 }
             }
             SvgNodeKind::Shape(shape) => {
-                self.push_hit(shape_bounds(node, shape), state(), scroll, None, wheel);
+                if !node.style.is_inert {
+                    self.push_hit(shape_bounds(node, shape), state(), scroll, None, wheel);
+                }
                 self.svg_shape(node, shape);
             }
             SvgNodeKind::Text(text) => {
-                for cell in &text.cells {
-                    self.push_hit(cell_bounds(cell), state(), scroll, None, wheel);
+                if !node.style.is_inert {
+                    for cell in &text.cells {
+                        self.push_hit(cell_bounds(cell), state(), scroll, None, wheel);
+                    }
                 }
                 self.svg_text(node, text);
             }
@@ -473,6 +477,9 @@ fn stroke_bounds(bounds: RectF, flags: &PaintFlags) -> RectF {
 /// (`visiblePainted`), only while it is `visibility: visible`.
 pub(crate) fn shape_hit(node: &SvgNode, shape: &SvgShape, point: PointF) -> bool {
     let style = &node.style;
+    if style.is_inert {
+        return false;
+    }
     let Some(path) = &shape.path else {
         return false;
     };
@@ -548,6 +555,9 @@ fn stroke_contains(style: &ComputedStyle, shape: &SvgShape, path: &Path, point: 
 /// `NodeAtPoint`), painted if its `fill` or `stroke` isn't `none`.
 pub(crate) fn text_cell_hit(cell: &SvgTextCell, point: PointF) -> bool {
     let style = &cell.style;
+    if style.is_inert {
+        return false;
+    }
     let painted =
         !matches!(style.svg.fill, SvgPaint::None) || !matches!(style.svg.stroke, SvgPaint::None);
     let (visible_only, counts) = match style.pointer_events {

@@ -595,8 +595,13 @@ pub(crate) fn to_string<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Selection>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    match range_of(cx, this) {
-        Some(range) => crate::range::to_string(cx, range),
-        None => Ok(DomStr::fresh("")),
+    let Some(range) = range_of(cx, this) else {
+        return Ok(DomStr::fresh(""));
+    };
+    let doc = cx.document_of(cx.range_start(range).0);
+    if !cx.has_seen_inert() && cx.topmost_modal_dialog(doc).is_none() {
+        crate::range::to_string(cx, range)
+    } else {
+        crate::range::to_string_excluding_inert(cx, range)
     }
 }

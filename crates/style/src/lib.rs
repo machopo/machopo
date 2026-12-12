@@ -124,8 +124,8 @@ pub struct Explained {
     /// each by specificity, then where it comes; the winner last.
     pub rules: Vec<ExplainedRule>,
     /// The rules its pseudo-elements match, the same way: its `::before`,
-    /// `::after`, `::marker` and `::selection`, in that order.
-    pub pseudo: [Vec<ExplainedRule>; 4],
+    /// `::after`, `::marker`, `::backdrop` and `::selection`, in that order.
+    pub pseudo: [Vec<ExplainedRule>; 5],
     /// Its presentational hints (HTML's attributes and SVG's presentation
     /// attributes, one block, as Blink's `attributesStyle`).
     pub presentation: Option<Arc<CssPropertyValueSet>>,
@@ -948,11 +948,19 @@ impl StyleEngine {
             parallel_elements: 0,
             cache,
             matched_multi,
-            matched_rules: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            matched_rules: [
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
             bloom,
             match_caches,
             fallback_caches: None,
             root_font_size,
+            initial,
             initial_font_size: initial.font.size,
             attr_names: Vec::new(),
             device_pixel_ratio: self.device_pixel_ratio,
@@ -1201,11 +1209,19 @@ impl StyleEngine {
             parallel_elements: 0,
             cache,
             matched_multi,
-            matched_rules: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            matched_rules: [
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
             bloom,
             match_caches: MatchCaches::default(),
             fallback_caches: None,
             root_font_size: initial.font.size,
+            initial,
             initial_font_size: initial.font.size,
             attr_names: Vec::new(),
             device_pixel_ratio: self.device_pixel_ratio,
@@ -1256,7 +1272,7 @@ impl StyleEngine {
             &mut walk.whole_presentation,
         );
         let mut provenance = Vec::new();
-        walk.collect_rule_blocks(element, Some(&mut provenance), true);
+        walk.collect_rule_blocks(element, Some(&mut provenance), true, true);
         let matched = walk.matched_selectors.take().unwrap_or_default();
         self.presentation_attributes = std::mem::take(&mut walk.presentation);
         self.whole_presentation = std::mem::take(&mut walk.whole_presentation);
@@ -1321,7 +1337,7 @@ impl StyleEngine {
                     .collect::<Vec<_>>()
             });
         let rules = explained.next().unwrap_or_default();
-        let pseudo = [(); 4].map(|()| explained.next().unwrap_or_default());
+        let pseudo = [(); 5].map(|()| explained.next().unwrap_or_default());
         drop(explained);
         walk.bloom.clear();
         self.bloom = Some(walk.bloom);
@@ -1332,6 +1348,151 @@ impl StyleEngine {
             presentation: presentation.map(|(hints, _)| hints),
             inline,
         })
+    }
+
+    /// Computes `element`'s `::backdrop` style on demand (for
+    /// `getComputedStyle(element, "::backdrop")` on elements not currently in
+    /// the top layer, whose `::backdrop` is skipped during normal style recalc).
+    pub fn backdrop_style_for<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        token: &LocalToken,
+    ) -> Option<Arc<ComputedStyle>> {
+        let document = cx.document_of(element);
+        if cx.kind(element) != NodeKind::Element
+            || self.document != Some(cx.node_id(document))
+            || !cx.is_connected(element)
+        {
+            return None;
+        }
+        let existing = cx.element_style(element, token)?;
+        if let Some(backdrop) = existing
+            .pseudo
+            .as_ref()
+            .and_then(|pseudo| pseudo.backdrop.as_ref())
+        {
+            return Some(backdrop.clone());
+        }
+        let parent = existing.computed.as_ref()?;
+        let initial = &self.initial;
+        let env = Environment {
+            viewport: self.viewport,
+            system_colors: self.system_colors,
+            link_colors: self.link_colors,
+        };
+        let mut cache = MatchedPropertiesCache::default();
+        cache.sync_environment(env);
+        let shadow_changes = rustc_hash::FxHashMap::default();
+        let bloom = self.bloom.take().unwrap_or_else(StyleBloom::new);
+        debug_assert!(bloom.is_empty());
+        let matched_multi = std::mem::take(&mut self.matched_multi);
+        let root_font_size =
+            std::iter::successors(cx.first_child(document), |node| cx.next_sibling(*node))
+                .find_map(|node| cx.computed_style(node, token).map(|style| style.font.size))
+                .unwrap_or(initial.font.size);
+        let mut walk = Walk {
+            cx,
+            document,
+            serial: self.serial,
+            ua: &self.ua,
+            author: self
+                .author
+                .as_ref()
+                .map_or(&[][..], |author| &author.indexes[..]),
+            author_features: self.author.as_ref().map(|author| &author.features),
+            shadow: &self.shadow,
+            shadow_changes: &shadow_changes,
+            rules: None,
+            env,
+            quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
+            is_html_document: cx.is_html_document(document),
+            has_forced_pseudo_classes: cx.has_forced_pseudo_classes(),
+            has_has_selector: false,
+            has_fallback_selectors: false,
+            pool: None,
+            flat_arena: parallel::FlatTreeArena::default(),
+            parallel_threshold: usize::MAX,
+            parallel_walks: 0,
+            parallel_elements: 0,
+            cache,
+            matched_multi,
+            matched_rules: [
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
+            bloom,
+            match_caches: MatchCaches::default(),
+            fallback_caches: None,
+            root_font_size,
+            initial,
+            initial_font_size: initial.font.size,
+            attr_names: Vec::new(),
+            device_pixel_ratio: self.device_pixel_ratio,
+            background_image_urls: Vec::new(),
+            url_context: self.url_context.as_ref(),
+            presentation: std::mem::take(&mut self.presentation_attributes),
+            whole_presentation: std::mem::take(&mut self.whole_presentation),
+            now: 0.0,
+            has_animated_elements: false,
+            met: Vec::new(),
+            linear: self.testing.linear_matching,
+            matched: 0,
+            fallback_matched: 0,
+            selector_flags: NeedsSelectorFlags::No,
+            matched_selectors: None,
+            #[cfg(debug_assertions)]
+            restyled: Vec::new(),
+            #[cfg(debug_assertions)]
+            verify: false,
+            #[cfg(debug_assertions)]
+            passed_over: Vec::new(),
+            #[cfg(debug_assertions)]
+            verify_nodes: NodeIdHashSet::default(),
+            #[cfg(debug_assertions)]
+            verify_ancestors: NodeIdHashSet::default(),
+            pass1_root: None,
+            pass1_earlier_at_root: false,
+            pass1_marked_outside: false,
+            viewport_changed: false,
+            viewport_used: false,
+        };
+        let ancestors: Vec<NodeRef<'gc>> =
+            std::iter::successors(cx.flat_tree_parent(element), |&node| {
+                cx.flat_tree_parent(node)
+            })
+            .filter(|&node| cx.kind(node) == NodeKind::Element)
+            .collect();
+        for &ancestor in ancestors.iter().rev() {
+            walk.bloom.push(cx, ancestor);
+        }
+        walk.collect_rule_blocks(element, None, false, true);
+        let backdrop_cascade = Recascade {
+            blocks: &walk.matched_rules[4],
+            parent,
+            layout_parent: initial,
+            is_root: false,
+            root_font_size,
+            env,
+            control: None,
+            applies: |_| true,
+            shared_parent: None,
+            blocking_wheel: cx.has_own_blocking_wheel_listener(element),
+            inert: None,
+            in_top_layer: cx.is_in_top_layer(element),
+            pseudo: Some(PseudoId::Backdrop),
+        };
+        let style = backdrop_cascade.cascade(None, None, Some(&mut walk.cache));
+        self.presentation_attributes = std::mem::take(&mut walk.presentation);
+        self.whole_presentation = std::mem::take(&mut walk.whole_presentation);
+        walk.bloom.clear();
+        self.bloom = Some(walk.bloom);
+        self.matched_multi = return_matched_multi(walk.matched_multi);
+        Some(style)
     }
 
     /// The id of the sheet (`dom::Cx::style_sheet_id`) the rule matched from
@@ -1473,6 +1634,7 @@ impl StyleEngine {
             names::local::DIR,
             names::local::LINK,
             names::local::ALINK,
+            names::local::INERT,
         ]);
         given.attributes.extend(self.attr_names.iter().copied());
         cx.set_style_names(document, given);
@@ -2128,17 +2290,40 @@ fn target_index(target: Target) -> usize {
         Target::Pseudo(PseudoId::Before) => 1,
         Target::Pseudo(PseudoId::After) => 2,
         Target::Pseudo(PseudoId::Marker) => 3,
-        Target::Selection => 4,
+        Target::Pseudo(PseudoId::Backdrop) => 4,
+        Target::Selection => 5,
     }
 }
 
-const TARGETS: [Target; 5] = [
+const TARGETS: [Target; 6] = [
     Target::Element,
     Target::Pseudo(PseudoId::Before),
     Target::Pseudo(PseudoId::After),
     Target::Pseudo(PseudoId::Marker),
+    Target::Pseudo(PseudoId::Backdrop),
     Target::Selection,
 ];
+
+/// Computes the per-element `Position::inert` override for `element` given the
+/// document's active topmost modal `<dialog>`.
+#[inline]
+pub(crate) fn inert_override<'gc>(
+    cx: &Cx<'_, 'gc>,
+    element: NodeRef<'gc>,
+    is_root: bool,
+    modal: Option<NodeRef<'gc>>,
+) -> Option<bool> {
+    if !cx.has_seen_inert() && modal.is_none() {
+        return None;
+    }
+    if modal.is_some_and(|m| ::elise::Gc::ptr_eq(m, element)) {
+        return Some(cx.has_html_inert_attribute(element));
+    }
+    if (is_root && modal.is_some()) || cx.has_html_inert_attribute(element) {
+        return Some(true);
+    }
+    None
+}
 
 /// One recalc's walk down the tree: what every element's cascade shares.
 struct Walk<'s, 'a, 'gc> {
@@ -2171,9 +2356,9 @@ struct Walk<'s, 'a, 'gc> {
     /// `RuleIndex` (`(target_index, rule, specificity)`).
     matched_multi: Vec<(u8, u32, u32)>,
     /// Matched rule blocks per target (`TARGETS` order), reused across every
-    /// element in this walk so cascading avoids moving `[Blocks; 5]` (~4.5 KiB)
-    /// by value on the stack.
-    matched_rules: [Vec<Block<'s>>; 5],
+    /// element in this walk so cascading avoids moving `[Blocks; 6]` by value
+    /// on the stack.
+    matched_rules: [Vec<Block<'s>>; 6],
     bloom: StyleBloom,
     match_caches: MatchCaches<usize>,
     /// Lazily allocated `selectors` caches used only in linear testing mode or
@@ -2182,6 +2367,9 @@ struct Walk<'s, 'a, 'gc> {
     /// What `rem` is: the root's font size, once styled (this walk's or
     /// the last one's).
     root_font_size: f32,
+    /// Document's initial style (used as `::backdrop`'s layout parent, since
+    /// backdrops lay out directly in the initial containing block).
+    initial: &'s ComputedStyle,
     /// What `rem` is for the root itself: the initial font size.
     initial_font_size: f32,
     /// The attributes `attr()` read of the elements it styled (what the
@@ -2986,6 +3174,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             ua: self.ua,
             author: &author_refs,
             env: self.env,
+            initial: self.initial,
             root_font_size: self.root_font_size,
             is_html_document: self.is_html_document,
             quirks: self.quirks,
@@ -3104,7 +3293,12 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     if out_flags & parallel::OUT_NEEDS_CONTENT_ATTR != 0
                         && let Some(ps) = pseudo.as_deref_mut()
                     {
-                        for slot in [&mut ps.before, &mut ps.after, &mut ps.marker] {
+                        for slot in [
+                            &mut ps.before,
+                            &mut ps.after,
+                            &mut ps.marker,
+                            &mut ps.backdrop,
+                        ] {
                             if let Some(p_style) = slot.as_mut() {
                                 self.resolve_pseudo_content_attr(node, p_style);
                             }
@@ -4361,7 +4555,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         }) else {
             return old;
         };
-        let [own, before, after, marker] = sampled;
+        let [own, before, after, marker, backdrop] = sampled;
         let written = self.cx.element_style_mut(element, token);
         let style = match own {
             Some(style) if style != *old => {
@@ -4377,6 +4571,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 (&mut pseudo.before, before),
                 (&mut pseudo.after, after),
                 (&mut pseudo.marker, marker),
+                (&mut pseudo.backdrop, backdrop),
             ] {
                 if let (Some(old), Some(new)) = (slot.as_ref(), new)
                     && **old != new
@@ -4415,6 +4610,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         element: NodeRef<'gc>,
         mut provenance: Option<&mut Vec<Provenance<'s>>>,
         include_marker: bool,
+        include_backdrop: bool,
     ) -> (ElementKeys<'gc>, smallvec::SmallVec<[Source<'s, 'gc>; 4]>) {
         let mut matched_rules = std::mem::take(&mut self.matched_rules);
         for target in &mut matched_rules {
@@ -4442,12 +4638,16 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let mut attr_bits = 0u64;
         self.cx.for_each_attribute_local(element, |local| {
             // UA `html.css` only has subject attribute selectors on `hidden`,
-            // `dir`, and `type`; skip hashing dynamic `data-*`/`aria-*`/etc.
-            // attributes when no author/shadow index has subject attribute rules.
+            // `dir`, `type`, and `popover`; skip hashing dynamic
+            // `data-*`/`aria-*`/etc. attributes when no author/shadow index
+            // has subject attribute rules.
             if any_author_attr
                 || matches!(
                     local,
-                    names::local::HIDDEN | names::local::DIR | names::local::TYPE
+                    names::local::HIDDEN
+                        | names::local::DIR
+                        | names::local::TYPE
+                        | names::local::POPOVER
                 )
             {
                 let hash = names::lower_hash(local);
@@ -4495,6 +4695,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     which,
                     host,
                     include_marker,
+                    include_backdrop,
                     &mut sink,
                     |target, order, specificity, active| {
                         let target_blocks = &mut matched_rules[target_index(target)];
@@ -4552,6 +4753,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     which,
                     host,
                     include_marker,
+                    include_backdrop,
                     &mut sink,
                     |target, order, specificity, active| {
                         let target_blocks = &mut matched_rules[target_index(target)];
@@ -4623,6 +4825,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     Which::MarkerOnly,
                     source.host,
                     true,
+                    false,
                     &mut sink,
                     |_target, order, specificity, active| {
                         let layer_order =
@@ -4665,6 +4868,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     Which::MarkerOnly,
                     source.host,
                     true,
+                    false,
                     &mut sink,
                     |_target, order, specificity, active| {
                         let layer_order =
@@ -4702,7 +4906,14 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         change: Option<StyleChangeOf<'_>>,
     ) -> (Arc<ComputedStyle>, PseudoStyles) {
         let (parent, layout_parent) = (parents.style, &**parents.layout);
-        let (keys, sources) = self.collect_rule_blocks(element, None, false);
+        let in_top_layer = self.cx.is_in_top_layer(element);
+        let inert = inert_override(
+            self.cx,
+            element,
+            is_root,
+            self.cx.topmost_modal_dialog(self.document),
+        );
+        let (keys, sources) = self.collect_rule_blocks(element, None, false, in_top_layer);
         let mut matched = std::mem::take(&mut self.matched_rules);
         let mut merged_own: Blocks<'_>;
         let own_blocks: &[Block<'_>] = if inline.is_some() || presentation.is_some() {
@@ -4769,6 +4980,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             applies: |_| true,
             shared_parent: Some(parent),
             blocking_wheel,
+            inert,
+            in_top_layer,
             pseudo: None,
         };
         // With its animations' values, which its pseudo-elements inherit.
@@ -4805,7 +5018,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         // has inherited); one no rule matches shares the parent's (Blink's
         // `ResolveHighlightStyles`).
         let mut style = style;
-        let selection = &matched[4];
+        let selection = &matched[5];
         if !selection.is_empty() {
             let inherited = style.rare_inherited.highlight.clone();
             let (highlight, variables) =
@@ -4825,10 +5038,14 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             (PseudoId::Before, matched[1].as_slice()),
             (PseudoId::After, matched[2].as_slice()),
             (PseudoId::Marker, matched[3].as_slice()),
+            (PseudoId::Backdrop, matched[4].as_slice()),
         ] {
             let marker = pseudo == PseudoId::Marker;
+            let backdrop = pseudo == PseudoId::Backdrop;
             if if marker {
                 !list_item
+            } else if backdrop {
+                !in_top_layer
             } else {
                 blocks.is_empty()
             } {
@@ -4839,9 +5056,13 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             } else {
                 |_| true
             };
-            // A `display: contents` element's pseudo-elements' boxes go
-            // where its own would.
-            let pseudo_layout_parent = if style.display == Display::Contents {
+            // A `display: contents` element's pseudo-elements' boxes go where
+            // its own would; `::backdrop` lives directly in the initial
+            // containing block rather than its originating element's flex/grid
+            // container.
+            let pseudo_layout_parent = if backdrop {
+                self.initial
+            } else if style.display == Display::Contents {
                 layout_parent
             } else {
                 &*style
@@ -4862,6 +5083,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 applies,
                 shared_parent: None,
                 blocking_wheel,
+                inert: None,
+                in_top_layer: backdrop,
                 pseudo: Some(pseudo),
             };
             let mut pseudo_style = pseudo_cascade.cascade(None, None, Some(&mut self.cache));
@@ -4893,7 +5116,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             if let Some(change) = &change {
                 let rendered = element_rendered
                     && pseudo_style.display != Display::None
-                    && (marker || pseudo_style.rare.content != Content::None);
+                    && (marker || backdrop || pseudo_style.rare.content != Content::None);
                 let old = change.old_pseudo.and_then(|old| old.get(pseudo));
                 if self.cx.element_has_pseudo_animations(element)
                     || animation_style::may_start_change(old, &pseudo_style, rendered, change.moved)
@@ -4915,12 +5138,18 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 PseudoId::Before => &mut pseudo_styles.before,
                 PseudoId::After => &mut pseudo_styles.after,
                 PseudoId::Marker => &mut pseudo_styles.marker,
+                PseudoId::Backdrop => &mut pseudo_styles.backdrop,
             };
             *slot = Some(pseudo_style);
         }
         // A pseudo-element no longer there: its animations are canceled.
         if change.is_some() && self.cx.element_has_pseudo_animations(element) {
-            for pseudo in [PseudoId::Before, PseudoId::After, PseudoId::Marker] {
+            for pseudo in [
+                PseudoId::Before,
+                PseudoId::After,
+                PseudoId::Marker,
+                PseudoId::Backdrop,
+            ] {
                 if pseudo_styles.get(pseudo).is_none() {
                     self.forget_pseudo_animations(element, pseudo);
                 }
@@ -5116,6 +5345,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         which: Which,
         host: Option<NodeRef<'gc>>,
         include_marker: bool,
+        include_backdrop: bool,
         sink: &mut S,
         mut found: impl FnMut(Target, usize, u32, &'s ActiveRule),
     ) {
@@ -5163,7 +5393,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 context.featureless = false;
             }
             for (rule_index, active) in rules.iter().enumerate() {
-                let mut specificity: [Option<u32>; 5] = [None; 5];
+                let mut specificity: [Option<u32>; 6] = [None; 6];
                 for (at, selector) in index
                     .set
                     .rule_selectors(rule_index)
@@ -5456,6 +5686,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 }
                 if include_marker && !index.marker.is_empty() {
                     offer_bucket(&index.marker, BucketProbe::Other);
+                }
+                if include_backdrop && !index.backdrop.is_empty() {
+                    offer_bucket(&index.backdrop, BucketProbe::Other);
                 }
             }
             Which::MarkerOnly => {

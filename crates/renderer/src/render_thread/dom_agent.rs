@@ -46,10 +46,11 @@ pub(crate) type Id = i64;
 
 /// The pseudo-elements that are nodes to DevTools, in the order they are
 /// sent (Blink's: `::marker` first), with their names.
-const PSEUDO_ELEMENTS: [(PseudoId, &str); 3] = [
+const PSEUDO_ELEMENTS: [(PseudoId, &str); 4] = [
     (PseudoId::Marker, "marker"),
     (PseudoId::Before, "before"),
     (PseudoId::After, "after"),
+    (PseudoId::Backdrop, "backdrop"),
 ];
 
 /// The `backendNodeId` of `element`'s pseudo-element `pseudo`: past every
@@ -59,6 +60,7 @@ pub(crate) fn pseudo_backend_id(element: NodeId, pseudo: PseudoId) -> u64 {
         PseudoId::Before => 1,
         PseudoId::After => 2,
         PseudoId::Marker => 3,
+        PseudoId::Backdrop => 4,
     };
     (kind << 32) | u64::from(element.get())
 }
@@ -70,6 +72,7 @@ pub(crate) fn pseudo_of_backend_id(id: u64) -> Option<(NodeId, PseudoId)> {
         1 => PseudoId::Before,
         2 => PseudoId::After,
         3 => PseudoId::Marker,
+        4 => PseudoId::Backdrop,
         _ => return None,
     };
     let element = u32::try_from(id & u64::from(u32::MAX)).ok()?;
@@ -974,11 +977,14 @@ impl<'gc> Tree<'_, '_, 'gc> {
                 Ok(json!({}))
             }
             "getTopLayerElements" => {
-                if document.is_none() {
-                    return Err("DOM agent hasn't been enabled".to_owned());
-                }
-                // machopo has no top layer (no modal dialog, no popover).
-                Ok(json!({ "nodeIds": [] }))
+                let document = document.ok_or("DOM agent hasn't been enabled")?;
+                let ids: Vec<Value> = self
+                    .cx
+                    .top_layer_elements(document)
+                    .into_iter()
+                    .map(|node| self.push_path(node, document, events).into())
+                    .collect();
+                Ok(json!({ "nodeIds": ids }))
             }
             "collectClassNamesFromSubtree" => {
                 let id = params["nodeId"].as_i64().unwrap_or(0);
@@ -998,23 +1004,28 @@ impl<'gc> Tree<'_, '_, 'gc> {
     }
 
     /// `element`'s pseudo-elements with boxes, in the order they are sent:
-    /// `::before` and `::after` with content, a list item's `::marker`
-    /// (Blink's `PseudoElement::CanCreate`). None without the layout.
+    /// `::before` and `::after` with content, a list item's `::marker`, and a
+    /// top-layer element's `::backdrop` (Blink's `PseudoElement::CanCreate`).
+    /// None without the layout.
     fn pseudo_elements(&self, element: NodeRef<'gc>) -> Vec<PseudoId> {
         let Some(layout) = self.layout else {
             return Vec::new();
         };
+        let in_top_layer = self.cx.is_in_top_layer(element);
         PSEUDO_ELEMENTS
             .iter()
             .map(|&(pseudo, _)| pseudo)
             .filter(|&pseudo| {
-                dom_api::FrameLayout::pseudo_style(layout, self.cx, element, pseudo).is_some_and(
-                    |style| {
-                        style.display != computed_style::Display::None
-                            && (pseudo == PseudoId::Marker
-                                || !matches!(style.rare.content, Content::Normal | Content::None))
-                    },
-                )
+                (pseudo != PseudoId::Backdrop || in_top_layer)
+                    && dom_api::FrameLayout::pseudo_style(layout, self.cx, element, pseudo)
+                        .is_some_and(|style| {
+                            style.display != computed_style::Display::None
+                                && (matches!(pseudo, PseudoId::Marker | PseudoId::Backdrop)
+                                    || !matches!(
+                                        style.rare.content,
+                                        Content::Normal | Content::None
+                                    ))
+                        })
             })
             .collect()
     }
@@ -2268,5 +2279,60 @@ mod tests {
         drop(body_b);
         drop(doc_a);
         drop(doc_b);
+    }
+
+    /// `DOM.getTopLayerElements` returns bound node IDs in top-layer order, and
+    /// `::backdrop` round-trips through `pseudo_backend_id`.
+    #[test]
+    fn get_top_layer_elements_and_backdrop_backend_id() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let agent = DomAgent::new(tx.into());
+        let (mut dom, doc) = page(&agent);
+        let (d1, d2, d1_id) = dom.mutate(|cx| {
+            let document = doc.get(cx.gc);
+            let html = cx.first_child(document).unwrap();
+            let body = cx.first_child(html).unwrap();
+            let d1 = cx.create_element(document, dom::QualName::html("dialog"));
+            let d2 = cx.create_element(document, dom::QualName::html("div"));
+            cx.append_child(body, d1).unwrap();
+            cx.append_child(body, d2).unwrap();
+            cx.add_to_top_layer(document, d1);
+            cx.add_to_top_layer(document, d2);
+            (cx.root(d1), cx.root(d2), cx.node_id(d1))
+        });
+        assert_eq!(
+            pseudo_of_backend_id(pseudo_backend_id(d1_id, PseudoId::Backdrop)),
+            Some((d1_id, PseudoId::Backdrop))
+        );
+        {
+            let page = &mut Lent(&mut dom);
+            assert!(agent.handle("s", &command("DOM.enable"), page));
+            assert!(agent.handle("s", &command("DOM.getDocument"), page));
+            while rx.try_recv().is_ok() {}
+            assert!(agent.handle("s", &command("DOM.getTopLayerElements"), page));
+        }
+        let replies: Vec<Value> = rx
+            .try_iter()
+            .filter_map(|msg| match msg.msg {
+                RendererHostMsg::DevToolsMessage { message, .. } => {
+                    serde_json::from_str(&message).ok()
+                }
+                _ => None,
+            })
+            .collect();
+        let answer = replies
+            .iter()
+            .find(|v| v.get("id").is_some())
+            .expect("getTopLayerElements response");
+        let node_ids = answer["result"]["nodeIds"]
+            .as_array()
+            .expect("nodeIds array");
+        assert_eq!(node_ids.len(), 2);
+        assert!(node_ids[0].as_i64().unwrap() > 0);
+        assert!(node_ids[1].as_i64().unwrap() > 0);
+        assert_ne!(node_ids[0], node_ids[1]);
+        drop(d1);
+        drop(d2);
+        drop(doc);
     }
 }

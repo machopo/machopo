@@ -7049,3 +7049,26 @@ eventsource/
 # WHATWG HTML BroadcastChannel (`Window`, `DedicatedWorker`, and `SharedWorker`,
 # partitioned by `StorageKey`). Service worker variants are disabled in metadata.
 webmessaging/broadcastchannel/
+
+# HTML `inert` attribute (hit-testing, focus, sequential focus navigation,
+# shadow DOM / slots, SVG, form controls, `<label>`, resize handles, and
+# `Selection.toString()`). Excludes tests requiring `<dialog>.showModal()`,
+# `requestFullscreen()`, `document.execCommand()`, `window.find()`,
+# `contenteditable` typing, `<frameset>`, `<canvas>` fallback focusability, or
+# interactive scrollbars.
+inert/dynamic-inert-on-focused-element.html
+inert/inert-computed-style.html
+inert/inert-does-not-match-disabled-selector.html
+inert/inert-form-control.html
+inert/inert-iframe-hittest.html
+inert/inert-iframe-tabbing.html
+inert/inert-in-shadow-dom.html
+inert/inert-inlines.html
+inert/inert-label-focus.html
+inert/inert-node-is-unfocusable.html
+inert/inert-on-non-html.html
+inert/inert-on-slots.html
+inert/inert-pseudo-element-hittest.html
+inert/inert-resize-handle.html
+inert/inert-svg-hittest.html
+inert/nested-inert-unfocusable.html

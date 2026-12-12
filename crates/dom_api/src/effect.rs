@@ -391,6 +391,7 @@ fn pseudo_text(pseudo: PseudoId) -> &'static str {
         PseudoId::Before => "::before",
         PseudoId::After => "::after",
         PseudoId::Marker => "::marker",
+        PseudoId::Backdrop => "::backdrop",
     }
 }
 

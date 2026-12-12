@@ -170,6 +170,7 @@ fn slot(pseudo: Option<PseudoId>) -> usize {
         Some(PseudoId::Before) => 1,
         Some(PseudoId::After) => 2,
         Some(PseudoId::Marker) => 3,
+        Some(PseudoId::Backdrop) => 4,
     }
 }
 
@@ -664,6 +665,7 @@ pub(crate) fn parse_pseudo(value: Option<&str>) -> Result<Option<PseudoId>, ApiE
         "::before" | ":before" => Some(PseudoId::Before),
         "::after" | ":after" => Some(PseudoId::After),
         "::marker" => Some(PseudoId::Marker),
+        "::backdrop" => Some(PseudoId::Backdrop),
         _ => {
             return Err(ApiError::Dom(DomException {
                 name: ExceptionName::Syntax,

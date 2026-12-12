@@ -441,6 +441,10 @@ pub(crate) struct RuleIndex {
     /// Dedicated `::marker` bucket (from tree buckets): only scanned when an
     /// element has `display: list-item` (or during `StyleEngine::explain`).
     pub(crate) marker: Vec<HotEntry>,
+    /// Dedicated `::backdrop` bucket (from tree buckets): only scanned when an
+    /// element is in its document's top layer (or during `StyleEngine::explain`
+    /// / `backdrop_style_for`).
+    pub(crate) backdrop: Vec<HotEntry>,
     /// Dedicated `::selection` bucket (from tree buckets): skipped in O(1)
     /// when empty.
     pub(crate) selection: Vec<HotEntry>,
@@ -699,7 +703,7 @@ fn add_names(names: &mut dom::StyleNames, selector: &Selector<Impl>) {
     }
 }
 
-/// Maps a selector's pseudo-element to `TARGETS`' index (`0..=4`), or
+/// Maps a selector's pseudo-element to `TARGETS`' index (`0..=5`), or
 /// `TARGET_SKIP` for shadow-part pseudo-elements matched outside `Which::Part`.
 fn selector_target(selector: &Selector<Impl>, is_part_bucket: bool) -> u8 {
     match selector.pseudo_element() {
@@ -711,11 +715,12 @@ fn selector_target(selector: &Selector<Impl>, is_part_bucket: bool) -> u8 {
                 TARGET_SKIP
             }
         }
-        Some(PseudoElement::Selection) => 4,
+        Some(PseudoElement::Selection) => 5,
         Some(pseudo) => match pseudo.id() {
             Some(computed_style::PseudoId::Before) => 1,
             Some(computed_style::PseudoId::After) => 2,
             Some(computed_style::PseudoId::Marker) => 3,
+            Some(computed_style::PseudoId::Backdrop) => 4,
             None => TARGET_SKIP,
         },
     }
@@ -804,6 +809,7 @@ impl RuleIndex {
             tag_bits: 0,
             attr_bits: 0,
             marker: Vec::new(),
+            backdrop: Vec::new(),
             selection: Vec::new(),
             host: Vec::new(),
             slotted: Vec::new(),
@@ -894,7 +900,8 @@ impl RuleIndex {
                 Bucket::Slotted => index.slotted.push(entry),
                 Bucket::ShadowPart => index.parts.push(entry),
                 _ if target == 3 => index.marker.push(entry),
-                _ if target == 4 => index.selection.push(entry),
+                _ if target == 4 => index.backdrop.push(entry),
+                _ if target == 5 => index.selection.push(entry),
                 Bucket::Id(addr) => {
                     index.id_bits |= id_key_bit(addr);
                     index.ids.entry(addr).or_default().push(entry);
@@ -1524,7 +1531,7 @@ fn analyze(
     }
 
     let is_tree_bucket = !matches!(bucket, Bucket::Host | Bucket::Slotted | Bucket::ShadowPart);
-    let strip_stateless_pseudo = has_pseudo && matches!(target, 1..=3);
+    let strip_stateless_pseudo = has_pseudo && matches!(target, 1..=4);
     if !is_tree_bucket {
         // Compile bytecode for `:host`, `::slotted()`, and UA shadow parts too.
         let compiled = bytecode.compile_selector(
@@ -1557,11 +1564,12 @@ fn analyze(
         };
     }
 
-    // `::marker` (target 3) and `::selection` (target 4) live in flat pseudo
-    // buckets rather than keyed id/class/tag buckets, so only bare `::marker`
-    // (`Bucket::Other`) can be `Covered::Universal` and none can skip a bucket key.
-    let in_keyed_bucket = !matches!(target, 3 | 4);
-    let plain_target = !has_pseudo || matches!(target, 1..=3);
+    // `::marker` (target 3), `::backdrop` (target 4), and `::selection`
+    // (target 5) live in flat pseudo buckets rather than keyed id/class/tag
+    // buckets, so only bare `::marker` / `::backdrop` (`Bucket::Other`) can be
+    // `Covered::Universal` and none can skip a bucket key.
+    let in_keyed_bucket = !matches!(target, 3..=5);
+    let plain_target = !has_pseudo || matches!(target, 1..=4);
     let can_cover = !has_left_combinator && !subject_has_extra && !pseudo_has_extra && plain_target;
 
     let (covered, covered_name) = if !can_cover {
@@ -1843,7 +1851,7 @@ mod tests {
         // `.card::selection` lives in dedicated `selection` bucket with bytecode.
         assert_eq!(idx.selection.len(), 1);
         let sel_cold = idx.cold(idx.selection[0]);
-        assert_eq!(sel_cold.target, 4);
+        assert_eq!(sel_cold.target, 5);
         assert!(sel_cold.has_bytecode());
         assert_eq!(sel_cold.skip_key(), SkipKey::None);
 
@@ -2047,9 +2055,15 @@ mod tests {
         );
         let ua = PinnedRuleIndex::new(set, 1);
 
-        // `::marker` lives in its own bucket, not `other`.
+        // `::marker` and `::backdrop` live in their own buckets, not `other`.
         assert_eq!(ua.marker.len(), 1);
         assert_eq!(ua.cold(ua.marker[0]).covered(), Covered::Universal);
+        assert!(
+            ua.backdrop
+                .iter()
+                .any(|h| ua.cold(*h).covered() == Covered::Universal),
+            "bare `::backdrop` rule must live in ua.backdrop with Covered::Universal"
+        );
 
         // `:visited` skipped, `:link` in `a`/`area`, `[hidden]`/`[dir]` in `attrs`,
         // `:is(dir, menu, ...)` in tag buckets: only `:focus-visible` (HTML),
@@ -2072,8 +2086,13 @@ mod tests {
         assert!(ua.other.iter().any(|h| !ua.cold(*h).is_multi_selector()));
 
         // Verify `collect_rule_blocks`'s UA-only attribute fast filter: every
-        // subject attribute in `html.css` must be in {HIDDEN, DIR, TYPE}.
-        let allowed = [names::local::HIDDEN, names::local::DIR, names::local::TYPE];
+        // subject attribute in `html.css` must be in {HIDDEN, DIR, TYPE, POPOVER}.
+        let allowed = [
+            names::local::HIDDEN,
+            names::local::DIR,
+            names::local::TYPE,
+            names::local::POPOVER,
+        ];
         for &attr_key in ua.attrs.keys() {
             assert!(
                 allowed.contains(&attr_key),

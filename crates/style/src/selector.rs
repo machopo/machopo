@@ -283,9 +283,13 @@ impl Element for StyleElement<'_, '_> {
             PseudoClass::Open
                 if self.is_html(names::local::DETAILS) || self.is_html(names::local::DIALOG) =>
             {
-                self.has_attr(names::local::OPEN)
+                self.has_attr(names::local::OPEN) || self.cx.is_popover_open(self.node)
             }
-            PseudoClass::Open => self.cx.select_popup_open(self.node),
+            PseudoClass::Open => {
+                self.cx.select_popup_open(self.node) || self.cx.is_popover_open(self.node)
+            }
+            PseudoClass::Modal => self.cx.is_modal_dialog(self.node),
+            PseudoClass::PopoverOpen => self.cx.is_popover_open(self.node),
             PseudoClass::InternalMultiSelectFocus => self.cx.matches_multi_select_focus(self.node),
             PseudoClass::Lang(ranges) => {
                 let language = self.language();
@@ -747,8 +751,13 @@ impl MatchElement for DomMatchElement<'_, '_> {
                 self.cx
                     .attribute_value_by_id(self.node, names::local::OPEN)
                     .is_some()
+                    || self.cx.is_popover_open(self.node)
             }
-            SimplePseudoClass::Open => self.cx.select_popup_open(self.node),
+            SimplePseudoClass::Open => {
+                self.cx.select_popup_open(self.node) || self.cx.is_popover_open(self.node)
+            }
+            SimplePseudoClass::Modal => self.cx.is_modal_dialog(self.node),
+            SimplePseudoClass::PopoverOpen => self.cx.is_popover_open(self.node),
             SimplePseudoClass::WindowInactive => !self
                 .cx
                 .window_of(self.cx.document_of(self.node))

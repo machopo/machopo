@@ -229,3 +229,95 @@ fn a_contextual_fragments_scripts_arent_already_started() {
     assert_eq!(contextual, dom::ScriptFlags::default());
     assert!(inner.already_started && inner.parser_inserted);
 }
+
+#[test]
+fn selection_to_string_omits_inert_text_while_range_keeps_it() {
+    let (mut dom, nodes, _) = page(false, &["div"]);
+    let (document, root) = (&nodes[0], &nodes[3]);
+    let (inert_span, dialog, window) = dom.mutate(|cx| {
+        let doc = document.get(cx.gc);
+        let window = cx.create_window(doc);
+        let a = cx.create_element(doc, dom::QualName::html("span"));
+        cx.append_child(a, cx.create_text(doc, "keep-")).unwrap();
+        let inert_span = cx.create_element(doc, dom::QualName::html("span"));
+        cx.set_attribute(inert_span, "inert", "");
+        cx.append_child(inert_span, cx.create_text(doc, "hidden-"))
+            .unwrap();
+        let dialog = cx.create_element(doc, dom::QualName::html("dialog"));
+        cx.append_child(dialog, cx.create_text(doc, "modal"))
+            .unwrap();
+        cx.append_child(root.get(cx.gc), a).unwrap();
+        cx.append_child(root.get(cx.gc), inert_span).unwrap();
+        cx.append_child(root.get(cx.gc), dialog).unwrap();
+        (
+            Rc::new(cx.root(inert_span)),
+            Rc::new(cx.root(dialog)),
+            Rc::new(cx.root_object(dom::ObjectRef::Window(window))),
+        )
+    });
+    let selection = match call_on(
+        &mut dom,
+        This::Object(window),
+        "Window",
+        "getSelection",
+        MemberKind::Method,
+        &[],
+    )
+    .0
+    .unwrap()
+    {
+        Ret::Object(s) => Rc::new(s),
+        other => panic!("{other:?}"),
+    };
+    let r = range(&mut dom, document);
+    on(
+        &mut dom,
+        &r,
+        "selectNodeContents",
+        &[Arg::Node(root.clone())],
+    );
+    dom.mutate(|cx| {
+        let dom::ObjectRoot::Selection(sel) = &*selection else {
+            unreachable!()
+        };
+        let dom::ObjectRoot::Range(range) = &*r else {
+            unreachable!()
+        };
+        cx.set_selection(sel.get(cx.gc), Some(range.get(cx.gc)), false);
+    });
+    let sel_text = |dom: &mut TestDom| match call_on(
+        dom,
+        This::Object(selection.clone()),
+        "Selection",
+        "toString",
+        MemberKind::Method,
+        &[],
+    )
+    .0
+    .unwrap()
+    {
+        Ret::Str(s) => s,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(sel_text(&mut dom), "keep-modal");
+    // Range.toString() still returns the full DOM text.
+    match on(&mut dom, &r, "toString", &[]) {
+        Ret::Str(s) => assert_eq!(s, "keep-hidden-modal"),
+        other => panic!("{other:?}"),
+    }
+    // Making `dialog` modal leaves only `dialog`'s text selectable.
+    dom.mutate(|cx| {
+        let doc = document.get(cx.gc);
+        let d = dialog.get(cx.gc);
+        cx.add_to_top_layer(doc, d);
+        cx.set_modal_dialog(doc, d, true);
+    });
+    assert_eq!(sel_text(&mut dom), "modal");
+    // Removing `inert` from `inert_span` after closing modal exposes all text again.
+    dom.mutate(|cx| {
+        let doc = document.get(cx.gc);
+        cx.remove_from_top_layer(doc, dialog.get(cx.gc));
+        cx.remove_attribute(inert_span.get(cx.gc), "inert");
+    });
+    assert_eq!(sel_text(&mut dom), "keep-hidden-modal");
+}

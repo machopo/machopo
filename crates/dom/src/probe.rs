@@ -159,6 +159,8 @@ impl ForcedPseudoClasses {
             PseudoClass::ReadOnly => ("read-only", Some("read-write")),
             PseudoClass::ReadWrite => ("read-write", Some("read-only")),
             PseudoClass::Open => ("open", None),
+            PseudoClass::Modal => ("modal", None),
+            PseudoClass::PopoverOpen => ("popover-open", None),
             _ => return None,
         })
     }
@@ -166,7 +168,7 @@ impl ForcedPseudoClasses {
     /// The states (`AttributeChanges` bits) of its pseudo-classes, whose
     /// rules match otherwise once they are forced or not.
     fn states(self) -> u32 {
-        const STATES: [(&str, u32); 22] = [
+        const STATES: [(&str, u32); 24] = [
             ("active", AttributeChanges::ACTIVE),
             ("hover", AttributeChanges::HOVER),
             ("focus", AttributeChanges::FOCUS),
@@ -189,6 +191,8 @@ impl ForcedPseudoClasses {
             ("read-only", AttributeChanges::DISABLED),
             ("read-write", AttributeChanges::DISABLED),
             ("open", AttributeChanges::OPEN),
+            ("modal", AttributeChanges::MODAL),
+            ("popover-open", AttributeChanges::POPOVER_OPEN),
         ];
         STATES
             .iter()

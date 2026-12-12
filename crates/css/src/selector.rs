@@ -178,9 +178,13 @@ pub enum PseudoClass {
     OutOfRange,
     Defined,
     Target,
-    /// `:open`: an open `<details>` or `<dialog>`, a select whose dropdown
-    /// is shown.
+    /// `:open`: an open `<details>`, `<dialog>`, `<select>` dropdown, or popover.
     Open,
+    /// `:modal`: a modal `<dialog>` (selectors-4; Blink's `kPseudoModal`).
+    Modal,
+    /// `:popover-open`: an element showing as a popover (HTML; Blink's
+    /// `kPseudoPopoverOpen`).
+    PopoverOpen,
     /// `:window-inactive`: the page doesn't have the focus. Chrome's, on
     /// any element and after `::selection` (Blink's `kPseudoWindowInactive`).
     WindowInactive,
@@ -200,7 +204,7 @@ pub enum PseudoClass {
 }
 
 impl PseudoClass {
-    const ALL: [(Self, &'static str); 28] = [
+    const ALL: [(Self, &'static str); 30] = [
         (Self::Link, "link"),
         (Self::AnyLink, "any-link"),
         (Self::Visited, "visited"),
@@ -228,6 +232,8 @@ impl PseudoClass {
         (Self::Defined, "defined"),
         (Self::Target, "target"),
         (Self::Open, "open"),
+        (Self::Modal, "modal"),
+        (Self::PopoverOpen, "popover-open"),
         (Self::WindowInactive, "window-inactive"),
     ];
 }
@@ -364,6 +370,7 @@ pub enum PseudoElement {
     Before,
     After,
     Marker,
+    Backdrop,
     Selection,
     Placeholder,
     Webkit(Box<str>),
@@ -377,6 +384,7 @@ impl PseudoElement {
             Self::Before => Some(computed_style::PseudoId::Before),
             Self::After => Some(computed_style::PseudoId::After),
             Self::Marker => Some(computed_style::PseudoId::Marker),
+            Self::Backdrop => Some(computed_style::PseudoId::Backdrop),
             Self::Selection | Self::Placeholder | Self::Webkit(_) => None,
         }
     }
@@ -387,7 +395,7 @@ impl PseudoElement {
         match self {
             Self::Placeholder => Some(PLACEHOLDER_PSEUDO_ID),
             Self::Webkit(name) => Some(name),
-            Self::Before | Self::After | Self::Marker | Self::Selection => None,
+            Self::Before | Self::After | Self::Marker | Self::Backdrop | Self::Selection => None,
         }
     }
 }
@@ -460,6 +468,7 @@ impl ToCss for PseudoElement {
             Self::Before => "::before",
             Self::After => "::after",
             Self::Marker => "::marker",
+            Self::Backdrop => "::backdrop",
             Self::Selection => "::selection",
             Self::Placeholder => "::placeholder",
             Self::Webkit(name) => return write!(dest, "::{name}"),
@@ -565,6 +574,8 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
             Ok(PseudoElement::After)
         } else if name.eq_ignore_ascii_case("marker") {
             Ok(PseudoElement::Marker)
+        } else if name.eq_ignore_ascii_case("backdrop") {
+            Ok(PseudoElement::Backdrop)
         } else if name.eq_ignore_ascii_case("selection") {
             Ok(PseudoElement::Selection)
         } else if name.eq_ignore_ascii_case("placeholder") {

@@ -29,6 +29,14 @@ noframes, param, rp, script, style, template, title {
   display: none;
 }
 
+dialog:not([open]):not(:popover-open) {
+  display: none;
+}
+
+[popover]:not(:popover-open):not(dialog[open]) {
+  display: none;
+}
+
 /* A slot has no box: what is assigned to it (or its fallback) is laid
    out in its place. */
 slot {
@@ -737,6 +745,57 @@ svg|foreignObject {
    outermost `<svg>`'s, which is a CSS box's (Chrome's `svg.css`) */
 svg|*:not(svg|svg), svg|*:not(svg|foreignObject) > svg|svg {
   transform-origin: 0 0;
+}
+
+/* Dialogs, popovers, and top-layer backdrops */
+dialog {
+  position: absolute;
+  inset-inline-start: 0;
+  inset-inline-end: 0;
+  color: CanvasText;
+  margin: auto;
+  border: solid;
+  padding: 1em;
+  background-color: Canvas;
+  width: fit-content;
+  height: fit-content;
+}
+
+dialog:modal {
+  position: fixed;
+  overflow: auto;
+  inset-block-start: 0;
+  inset-block-end: 0;
+  max-width: calc(100% - 6px - 2em);
+  max-height: calc(100% - 6px - 2em);
+  user-select: text;
+}
+
+[popover] {
+  position: fixed;
+  inset: 0;
+  width: fit-content;
+  height: fit-content;
+  margin: auto;
+  border: solid;
+  padding: 0.25em;
+  overflow: auto;
+  color: CanvasText;
+  background-color: Canvas;
+}
+
+::backdrop {
+  position: fixed;
+  inset: 0;
+}
+
+dialog::backdrop {
+  background: rgba(0, 0, 0, 0.1);
+}
+
+[popover]:popover-open::backdrop {
+  pointer-events: none !important;
+  background-color: transparent;
 }
 
 /* Focus: the platform's focus ring on what has keyboard focus (Chrome's

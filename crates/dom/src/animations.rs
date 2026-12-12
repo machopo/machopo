@@ -31,7 +31,7 @@ use crate::{Cx, DomString, Event, NodeId, NodeIdHashSet, NodeRef, sites};
 /// whether they moved on since it was last styled.
 #[derive(GcObject)]
 pub struct ElementAnimationsData {
-    targets: External<RefCell<[Option<AnimatedStyle>; 4]>>,
+    targets: External<RefCell<[Option<AnimatedStyle>; 5]>>,
     /// They moved on since style last looked (`animations_moved_on`).
     moved_on: Cell<bool>,
     /// It is in its document's list (`DocumentData::animated`).
@@ -39,21 +39,24 @@ pub struct ElementAnimationsData {
 }
 
 /// Where a target's animations are in [`ElementAnimationsData`]: the
-/// element's own, then its `::before`'s, `::after`'s, `::marker`'s.
+/// element's own, then its `::before`'s, `::after`'s, `::marker`'s,
+/// `::backdrop`'s.
 fn slot(pseudo: Option<PseudoId>) -> usize {
     match pseudo {
         None => 0,
         Some(PseudoId::Before) => 1,
         Some(PseudoId::After) => 2,
         Some(PseudoId::Marker) => 3,
+        Some(PseudoId::Backdrop) => 4,
     }
 }
 
-const PSEUDOS: [Option<PseudoId>; 4] = [
+const PSEUDOS: [Option<PseudoId>; 5] = [
     None,
     Some(PseudoId::Before),
     Some(PseudoId::After),
     Some(PseudoId::Marker),
+    Some(PseudoId::Backdrop),
 ];
 
 /// An event an animation sent, waiting for the rendering update to
@@ -205,7 +208,7 @@ impl<'gc> Cx<'_, 'gc> {
             (Some(data), _) => data,
             (None, None) => return result,
             (None, Some(target)) => {
-                let mut targets: [Option<AnimatedStyle>; 4] = Default::default();
+                let mut targets: [Option<AnimatedStyle>; 5] = Default::default();
                 targets[slot(pseudo)] = Some(target);
                 let data = self.gc.alloc_in(
                     &crate::sites::OTHER,
@@ -246,7 +249,7 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn read_animations<R>(
         &self,
         element: NodeRef<'gc>,
-        read: impl FnOnce(&[Option<AnimatedStyle>; 4]) -> R,
+        read: impl FnOnce(&[Option<AnimatedStyle>; 5]) -> R,
     ) -> Option<R> {
         if !self.element_has_animations(element) {
             return None;

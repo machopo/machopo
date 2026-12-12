@@ -585,3 +585,18 @@ fn state_value(page: &Page, element: &Rc<NodeRoot>) -> String {
             .into_owned()
     })
 }
+
+#[test]
+fn inert_text_control_is_not_mutable() {
+    let mut page = editing_page();
+    let field = page.field.clone();
+    focus(&mut page, &field);
+    set_value(&mut page, &field, "ab");
+    page.dom
+        .mutate(|cx| cx.set_attribute(field.get(cx.gc), "inert", ""));
+    events(&page);
+    type_text(&mut page, "x");
+    press(&mut page, "Backspace", 0);
+    assert_eq!(state(&page, &field).0, "ab");
+    assert_eq!(events(&page), ["keydown", "keypress", "keydown"]);
+}

@@ -2087,6 +2087,9 @@ impl Painter<'_> {
             self.skip_background = source.node;
         }
         self.stacking_context(layout_view);
+        for top in &layout_view.top_layer {
+            self.stacking_context(top);
+        }
         self.skip_background = outer;
     }
 
@@ -5159,7 +5162,9 @@ fn stacking_children_counting<'f>(
         places.for_each(|place| take(&place.fragment));
     }
     let mut out = Vec::new();
-    if (root.role == BoxRole::LayoutView || root.stacking_context) && root.stacked_below {
+    if (root.role == BoxRole::LayoutView || root.stacking_context || root.top_layer_box)
+        && root.stacked_below
+    {
         collect(root, around, &mut out, entered);
     }
     // A stable sort.
@@ -5217,7 +5222,7 @@ fn assert_stacking_children_as_walked(
         places.for_each(|place| take(&place.fragment));
     }
     let mut walked = Vec::new();
-    if root.role == BoxRole::LayoutView || root.style.is_stacking_context() {
+    if root.role == BoxRole::LayoutView || root.style.is_stacking_context() || root.top_layer_box {
         walk(root, around, &mut walked);
     }
     walked.sort_by_key(|&(level, ..)| level);

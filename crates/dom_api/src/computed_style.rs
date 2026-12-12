@@ -71,6 +71,7 @@ pub(crate) fn get_computed_style<'gc>(
                 "before" => StyleTarget::Pseudo(PseudoId::Before),
                 "after" => StyleTarget::Pseudo(PseudoId::After),
                 "marker" => StyleTarget::Pseudo(PseudoId::Marker),
+                "backdrop" => StyleTarget::Pseudo(PseudoId::Backdrop),
                 "placeholder" => StyleTarget::Placeholder,
                 "selection" => StyleTarget::Selection,
                 other if PSEUDO_ELEMENTS.contains(&other) => StyleTarget::OtherPseudo,
@@ -343,11 +344,16 @@ fn style_of_target<'gc>(
         let style = layout.computed_style(cx, element)?;
         Some(match target {
             StyleTarget::Element | StyleTarget::OtherPseudo => style,
-            StyleTarget::Pseudo(pseudo) => {
-                layout.pseudo_style(cx, element, pseudo).unwrap_or_else(|| {
-                    Arc::new(style_resolver::pseudo_style_without_rules(&style, pseudo))
+            StyleTarget::Pseudo(pseudo) => layout
+                .pseudo_style(cx, element, pseudo)
+                .or_else(|| {
+                    (pseudo == PseudoId::Backdrop)
+                        .then(|| layout.compute_backdrop_style(cx, element))
+                        .flatten()
                 })
-            }
+                .unwrap_or_else(|| {
+                    Arc::new(style_resolver::pseudo_style_without_rules(&style, pseudo))
+                }),
             // The placeholder element's, or (a control without one) what
             // cascading nothing gives it, as Chrome.
             StyleTarget::Placeholder => cx

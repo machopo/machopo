@@ -111,6 +111,7 @@ impl StyleTarget {
             Self::Placeholder => 5,
             Self::Selection => 6,
             Self::OtherPseudo => 7,
+            Self::Pseudo(PseudoId::Backdrop) => 8,
         }
     }
 
@@ -124,6 +125,7 @@ impl StyleTarget {
             5 => Self::Placeholder,
             6 => Self::Selection,
             7 => Self::OtherPseudo,
+            8 => Self::Pseudo(PseudoId::Backdrop),
             _ => return None,
         })
     }

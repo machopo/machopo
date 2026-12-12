@@ -519,20 +519,42 @@ pub(crate) fn to_string<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Range>,
 ) -> Result<DomStr<'gc>, ApiError> {
+    to_string_filtered(cx, this, false)
+}
+
+/// Like [`to_string`], but omits text nodes that are inert (used by
+/// `Selection.toString()`, which must not expose text from inert subtrees).
+pub(crate) fn to_string_excluding_inert<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Range>,
+) -> Result<DomStr<'gc>, ApiError> {
+    to_string_filtered(cx, this, true)
+}
+
+fn to_string_filtered<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Range>,
+    exclude_inert: bool,
+) -> Result<DomStr<'gc>, ApiError> {
     let (start, end) = (cx.range_start(this), cx.range_end(this));
+    let include = |node: NodeRef<'gc>| !exclude_inert || !cx.is_inert(node);
     if Gc::ptr_eq(start.0, end.0) && is_text(cx, start.0) {
-        return Ok(DomStr::fresh(substring(cx, start.0, start.1, end.1)));
+        return Ok(DomStr::fresh(if include(start.0) {
+            substring(cx, start.0, start.1, end.1)
+        } else {
+            String::new()
+        }));
     }
     let mut text = String::new();
-    if is_text(cx, start.0) {
+    if is_text(cx, start.0) && include(start.0) {
         text.push_str(&substring(cx, start.0, start.1, u32::MAX));
     }
     for_each_descendant(cx, common_ancestor(cx, start.0, end.0), |node| {
-        if is_text(cx, node) && is_contained(cx, node, start, end) {
+        if is_text(cx, node) && is_contained(cx, node, start, end) && include(node) {
             text.push_str(&cx.text_data(node).expect("a text's data").borrow().to_str());
         }
     });
-    if is_text(cx, end.0) {
+    if is_text(cx, end.0) && include(end.0) {
         text.push_str(&substring(cx, end.0, 0, end.1));
     }
     Ok(DomStr::fresh(text))

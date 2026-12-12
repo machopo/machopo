@@ -614,18 +614,22 @@ pub enum PseudoId {
     After,
     /// A list item's marker.
     Marker,
+    /// A top-layer element's backdrop (`::backdrop`, css-position 4).
+    Backdrop,
 }
 
 /// The computed styles of an element's pseudo-elements, stored with the
 /// element's (Stylo's `EagerPseudoStyles`): one for each that a rule
-/// matches, and a list item's `::marker`'s (the user-agent stylesheet's
-/// rule always matches it). Only a `::before` or `::after` with `content`
-/// generates a box, and a marker with something to show.
+/// matches, a list item's `::marker`'s (the user-agent stylesheet's
+/// rule always matches it), and a top-layer element's `::backdrop`'s.
+/// Only a `::before` or `::after` with `content` generates a box, a marker
+/// with something to show, and a `::backdrop` on an element in the top layer.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PseudoStyles {
     pub before: Option<Arc<ComputedStyle>>,
     pub after: Option<Arc<ComputedStyle>>,
     pub marker: Option<Arc<ComputedStyle>>,
+    pub backdrop: Option<Arc<ComputedStyle>>,
 }
 
 impl PseudoStyles {
@@ -634,11 +638,15 @@ impl PseudoStyles {
             PseudoId::Before => self.before.as_ref(),
             PseudoId::After => self.after.as_ref(),
             PseudoId::Marker => self.marker.as_ref(),
+            PseudoId::Backdrop => self.backdrop.as_ref(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.before.is_none() && self.after.is_none() && self.marker.is_none()
+        self.before.is_none()
+            && self.after.is_none()
+            && self.marker.is_none()
+            && self.backdrop.is_none()
     }
 }
 
@@ -2829,6 +2837,7 @@ macro_rules! inherited {
             visibility,
             pointer_events,
             inside_blocking_wheel_event_handler,
+            is_inert,
             variables
         )
     };
@@ -3392,6 +3401,13 @@ pub struct ComputedStyle {
     /// updates down the layout tree; machopo's pre-paint walks fragments by
     /// their containing block.
     pub inside_blocking_wheel_event_handler: bool,
+    /// Whether this element is inert (HTML's `inert` attribute on an inclusive
+    /// flat-tree HTML ancestor, or blocked by an active modal `<dialog>`; the
+    /// topmost modal `<dialog>` itself escapes ancestor inertness unless it
+    /// carries `inert` itself). Not a CSS property: inherited as one so hit
+    /// testing and `Painter::push_hit` can skip inert boxes without altering
+    /// `getComputedStyle(el).pointerEvents` (Blink's `ComputedStyle::IsInert`).
+    pub is_inert: bool,
     /// Custom properties, with `var()` substituted; they all inherit.
     pub variables: StyleVariables,
 
@@ -3459,6 +3475,7 @@ impl PartialEq for ComputedStyle {
             visibility,
             pointer_events,
             inside_blocking_wheel_event_handler,
+            is_inert,
             variables,
             font,
             rare_inherited,
@@ -3499,6 +3516,7 @@ impl PartialEq for ComputedStyle {
             && *visibility == other.visibility
             && *pointer_events == other.pointer_events
             && *inside_blocking_wheel_event_handler == other.inside_blocking_wheel_event_handler
+            && *is_inert == other.is_inert
             && *variables == other.variables
             && arc_eq(font, &other.font)
             && arc_eq(rare_inherited, &other.rare_inherited)
@@ -3562,6 +3580,7 @@ impl ComputedStyle {
             visibility: Visibility::Visible,
             pointer_events: PointerEvents::Auto,
             inside_blocking_wheel_event_handler: false,
+            is_inert: false,
             variables: StyleVariables::new(),
 
             font: Arc::new(FontDescription {
@@ -3764,6 +3783,7 @@ impl ComputedStyle {
             visibility: _,
             pointer_events: _,
             inside_blocking_wheel_event_handler: _,
+            is_inert: _,
             variables: _,
             font: _,
             rare_inherited: _,
@@ -3971,7 +3991,8 @@ impl ComputedStyle {
             | u64::from(self.pointer_events as u8).wrapping_shl(28)
             | u64::from(self.rare_inherited.direction as u8).wrapping_shl(32)
             | u64::from(self.inside_blocking_wheel_event_handler).wrapping_shl(36)
-            | u64::from(self.used_color_scheme() as u8).wrapping_shl(37);
+            | u64::from(self.used_color_scheme() as u8).wrapping_shl(37)
+            | u64::from(self.is_inert).wrapping_shl(39);
         hasher.write_u64(word1);
         hasher.write_u64(word2);
         hasher.write_u64(word3);
@@ -4629,6 +4650,7 @@ mod tests {
         parent.color = ComputedColor::Rgba(Color::rgb(1, 2, 3));
         parent.line_height = LineHeight::Px(22.0);
         parent.inside_blocking_wheel_event_handler = true;
+        parent.is_inert = true;
         parent.variables.set("--p".into(), Some("1".into()));
         parent.font_mut().size = 20.0;
         parent.rare_inherited_mut().direction = Direction::Rtl;
@@ -4654,6 +4676,7 @@ mod tests {
         assert_eq!(combined.color, parent.color);
         assert_eq!(combined.line_height, parent.line_height);
         assert!(combined.inside_blocking_wheel_event_handler);
+        assert!(combined.is_inert);
         assert!(combined.variables.same_map(&parent.variables));
         assert!(Arc::ptr_eq(&combined.font, &parent.font));
         assert!(Arc::ptr_eq(

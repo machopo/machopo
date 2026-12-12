@@ -124,6 +124,7 @@ const VALUE_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::VALUE)
 const TYPE_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::TYPE);
 const LINK_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::LINK);
 const ALINK_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::ALINK);
+const INERT_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::INERT);
 
 /// The elements whose sheets are their document's: HTML's and SVG's
 /// `<style>`, and `<link>`.
@@ -311,6 +312,10 @@ impl AttributeChanges {
     /// `:user-valid`, `:user-invalid`: a candidate control's user validity
     /// flag flipped, or its validity (or candidacy) changed while interacted.
     pub const USER_VALIDITY: u32 = 1 << 18;
+    /// `:modal`: a `<dialog>` entered or left modal top-layer state.
+    pub const MODAL: u32 = 1 << 19;
+    /// `:popover-open`: an element opened or closed as a popover.
+    pub const POPOVER_OPEN: u32 = 1 << 20;
     /// The states a form control's native look shows (`ControlState`'s:
     /// hovered, pressed and focused as itself, checked, indeterminate,
     /// disabled as its control).
@@ -522,6 +527,8 @@ pub struct ElementData {
     /// A `<style>`'s or `<link>`'s sheet, the one made for it last
     /// (`cssom`).
     pub(crate) sheet: Member<crate::CssStyleSheet>,
+    /// Lazy per-element top layer / dialog / popover state (`top_layer`).
+    pub(crate) top_layer: Member<crate::top_layer::TopLayerData>,
     /// The `Attr`s made for its attributes, and its `attributes`, once
     /// script asked for them (`attr`).
     pub(crate) attr_nodes: Member<HeapVector<Node>>,
@@ -584,6 +591,7 @@ impl<'gc> Cx<'_, 'gc> {
                 canvas_placeholder: None,
                 script: None,
                 sheet: None,
+                top_layer: None,
                 rare: None,
                 classes: None,
                 class_list: None,
@@ -1222,7 +1230,16 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    fn mark_style(&self, node: NodeRef<'gc>, flags: StyleFlags) {
+    /// Marks `node` for a local style recalculation (`LOCAL_STYLE_RECALC`,
+    /// Blink's `kLocalStyleChange`) and marks its `style_parent` ancestor
+    /// chain up to `Document`, updating `style_recalc_root`.
+    pub(crate) fn mark_local_style_recalc(&self, node: NodeRef<'gc>) {
+        let node = self.flagged_for(node);
+        node.recalc.set(node.recalc.get() | LOCAL_RECALC);
+        self.mark_style_path(node);
+    }
+
+    pub(crate) fn mark_style(&self, node: NodeRef<'gc>, flags: StyleFlags) {
         let node = self.flagged_for(node);
         let had_own_dirty = node.flags.get() & OWN_DIRTY_STYLE_MASK != 0;
         self.set_flags(node, flags.0 << STYLE_SHIFT);
@@ -1703,9 +1720,13 @@ impl<'gc> Cx<'_, 'gc> {
         let uses = self.has_seen_uses();
         let iframes = self.has_seen_removal_steps();
         let names = self.has_seen(crate::form::NAMES_SEEN);
+        let top_layer = self.has_seen_top_layer();
         let forced = self.has_forced_pseudo_classes();
         let mut forced_focus = false;
         self.for_each_shadow_including_inclusive_descendant(node, |at, in_shadow| {
+            if top_layer {
+                self.top_layer_node_removed(self.document_of(parent), at);
+            }
             if forced {
                 forced_focus |= self.forced_pseudo_classes_removed(at);
             }
@@ -1835,6 +1856,9 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if name == AUTOFOCUS_ATTRIBUTE && new.is_some() {
             self.see(crate::form::AUTOFOCUS_SEEN);
+        }
+        if name == INERT_ATTRIBUTE && new.is_some() {
+            self.see(crate::form::INERT_SEEN);
         }
         if name == DIR_ATTRIBUTE {
             self.dir_changed(element, new);
@@ -2098,6 +2122,8 @@ impl<'gc> Cx<'_, 'gc> {
             self.see(crate::form::EDITING_SEEN);
         } else if name == LINK_ATTRIBUTE || name == ALINK_ATTRIBUTE {
             self.see(crate::form::LINK_COLORS_SEEN);
+        } else if name == INERT_ATTRIBUTE {
+            self.see(crate::form::INERT_SEEN);
         }
     }
 

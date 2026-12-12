@@ -423,7 +423,51 @@ fn document_boxes<'gc>(dom: Reader<'_, 'gc>, document: NodeRef<'gc>) -> Document
         viewport_direction: root
             .and_then(style)
             .map_or(Default::default(), |style| style.rare_inherited.direction),
+        top_layer_version: cx.top_layer_version(document),
     }
+}
+
+/// Whether `element` (in its document's top layer) generates a box: neither it
+/// nor any flat-tree ancestor has `display: none`, and it lies in the flat tree
+/// rooted at its `Document`.
+fn is_top_layer_visible<'gc>(dom: Reader<'_, 'gc>, element: NodeRef<'gc>) -> bool {
+    let mut cur = Some(element);
+    while let Some(node) = cur {
+        match dom.dom.kind(node) {
+            NodeKind::Document => return true,
+            NodeKind::Element
+                if dom
+                    .style(node)
+                    .is_none_or(|style| style.display == Display::None) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        cur = dom.dom.flat_tree_parent(node);
+    }
+    false
+}
+
+/// Whether any element currently in `element`'s document's top layer has
+/// `element` as a strict flat-tree ancestor (so reattaching `element` may toggle
+/// that top-layer element's visibility).
+fn has_top_layer_descendant<'gc>(dom: Reader<'_, 'gc>, element: NodeRef<'gc>) -> bool {
+    let document = dom.dom.document_of(element);
+    if !dom.dom.has_top_layer(document) {
+        return false;
+    }
+    let target = dom.id(element);
+    dom.dom.top_layer_elements(document).into_iter().any(|tl| {
+        let mut cur = dom.dom.flat_tree_parent(tl);
+        while let Some(node) = cur {
+            if dom.id(node) == target {
+                return true;
+            }
+            cur = dom.dom.flat_tree_parent(node);
+        }
+        false
+    })
 }
 
 /// Clears the layout tree flags of `node` and of everything flagged below
@@ -573,6 +617,32 @@ impl BoxTree {
             b.boxes[LAYOUT_VIEW].children.push(root_box);
             b.boxes[usize::from(root_box)].parent = Some(LAYOUT_VIEW);
         }
+        if dom.dom.has_top_layer(document) {
+            for top_el in dom.dom.top_layer_elements(document) {
+                if b.document.root == Some(dom.id(top_el)) || !is_top_layer_visible(dom, top_el) {
+                    continue;
+                }
+                if let Some(backdrop_style) = dom.pseudo_style(top_el, PseudoId::Backdrop)
+                    && backdrop_style.display != Display::None
+                {
+                    let id = dom.id(top_el);
+                    let mut backdrop_box =
+                        LayoutBox::new(Some(id), BoxRole::Other, backdrop_style, &b.calcs);
+                    backdrop_box.pseudo = Some(PseudoId::Backdrop);
+                    backdrop_box.top_layer = true;
+                    let backdrop_idx = b.allocate(backdrop_box);
+                    b.top_layer_backdrops.insert(id, backdrop_idx);
+                    b.boxes[LAYOUT_VIEW].children.push(backdrop_idx.into());
+                    b.boxes[backdrop_idx].parent = Some(LAYOUT_VIEW);
+                }
+                if let Some(top_box) = b.build_block(&mut cx, top_el, BoxRole::Other) {
+                    let top_idx = usize::from(top_box);
+                    b.boxes[top_idx].top_layer = true;
+                    b.boxes[LAYOUT_VIEW].children.push(top_box);
+                    b.boxes[top_idx].parent = Some(LAYOUT_VIEW);
+                }
+            }
+        }
         clear_layout_tree_flags(dom.dom, document);
         let stats = BoxTreeUpdate {
             full: true,
@@ -631,6 +701,7 @@ impl BoxTree {
             propagated: self.document.propagated,
             viewport_overflow: self.document.viewport_overflow,
             viewport_direction: self.document.viewport_direction,
+            top_layer_version: self.document.top_layer_version,
         };
         let mut cx = BuildContext::new(dom, &document_boxes, text, &walk.rebuild);
         // Outer boxes first: one collected again keeps the inner ones,
@@ -994,11 +1065,17 @@ impl BoxTree {
             return Some(container);
         }
         let id = dom.id(element);
+        let in_top_layer = dom.dom.is_in_top_layer(element);
+        let effective_container = if in_top_layer {
+            Container::View
+        } else {
+            container
+        };
         let block = self.elements.get(&id).copied();
         let style_changed = flags.contains(LayoutTreeFlags::STYLE_CHANGED);
         let pseudo_styles_changed = flags.contains(LayoutTreeFlags::PSEUDO_STYLES_CHANGED);
         let reattach = flags.contains(LayoutTreeFlags::NEEDS_REATTACH)
-            || (style_changed && !self.restyle(walk, element, block, container));
+            || (style_changed && !self.restyle(walk, element, block, effective_container));
         // A state its native look shows changed, or its style, which may
         // have given it a native look or taken it: painted again.
         if (style_changed || flags.contains(LayoutTreeFlags::CONTROL_STATE_CHANGED)) && !reattach {
@@ -1008,7 +1085,10 @@ impl BoxTree {
         if reattach {
             walk.rebuild.insert(id);
             self.scroll_anchoring.rebuilt.push(id);
-            walk.collect(container);
+            walk.collect(effective_container);
+            if has_top_layer_descendant(dom, element) {
+                walk.full = true;
+            }
             // Built again: what takes part in the counters in it counts
             // again (what took part and no longer does, `update_counters`
             // finds).
@@ -1023,6 +1103,52 @@ impl BoxTree {
                 walk.lists_changed.push(element);
             }
             return None;
+        }
+        // Keep a top-layer element's `::backdrop` box in sync in place when its
+        // style changes (e.g. animations / transitions), falling back to a full
+        // rebuild only if the backdrop box needs reattach or came/went.
+        if in_top_layer && pseudo_styles_changed {
+            let existing_backdrop = self.top_layer_backdrops.get(&id).copied();
+            let next_backdrop = dom
+                .pseudo_style(element, PseudoId::Backdrop)
+                .filter(|s| s.display != Display::None);
+            match (existing_backdrop, next_backdrop) {
+                (Some(b_idx), Some(next_style)) => {
+                    if self.boxes[b_idx].style != next_style {
+                        match StyleDifference::between(&self.boxes[b_idx].style, &next_style) {
+                            StyleDifference::Paint => {
+                                self.boxes[b_idx].style = next_style;
+                                self.mark_needs_fragment(b_idx);
+                                walk.restyled = walk.restyled.wrapping_add(1);
+                            }
+                            StyleDifference::Layout => {
+                                let taffy =
+                                    role_taffy_style(&next_style, BoxRole::Other, &self.calcs);
+                                let block_item = block_item_style(&next_style, &taffy);
+                                let b = &mut self.boxes[b_idx];
+                                b.taffy_style = taffy;
+                                b.block_item_style = block_item;
+                                b.style = next_style;
+                                self.mark_needs_layout(b_idx);
+                                walk.restyled = walk.restyled.wrapping_add(1);
+                            }
+                            StyleDifference::Reattach => {
+                                walk.full = true;
+                            }
+                        }
+                    }
+                }
+                (None, None) => {}
+                _ => {
+                    walk.full = true;
+                }
+            }
+        }
+        if flags.contains(LayoutTreeFlags::CHILDREN_CHANGED)
+            && (dom.dom.is_slot(element) || dom.dom.is_shadow_host(element))
+            && has_top_layer_descendant(dom, element)
+        {
+            walk.full = true;
         }
         // Its part in the counters, or its pseudo-elements', may be
         // another. (Its own part in `list-item`, `restyle` looks at.)
@@ -1530,6 +1656,9 @@ impl BoxTree {
             Display::Table(TableDisplay::Column) => return,
             Display::Table(TableDisplay::ColumnGroup) => {
                 for child in dom.children(parent) {
+                    if dom.dom.is_in_top_layer(child) {
+                        continue;
+                    }
                     let column = dom
                         .style(child)
                         .is_some_and(|s| s.display == Display::Table(TableDisplay::Column));
@@ -1576,6 +1705,11 @@ impl BoxTree {
                     )));
                 }
                 NodeKind::Element => {
+                    // Top-layer elements are mounted directly under `LAYOUT_VIEW`,
+                    // not inside their DOM ancestor's box.
+                    if dom.dom.is_in_top_layer(child) {
+                        continue;
+                    }
                     let Some(style) = dom.style(child) else {
                         continue;
                     };

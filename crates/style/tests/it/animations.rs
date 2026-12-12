@@ -53,6 +53,7 @@ impl Page {
                         Some(computed_style::PseudoId::Before) => "::before",
                         Some(computed_style::PseudoId::After) => "::after",
                         Some(computed_style::PseudoId::Marker) => "::marker",
+                        Some(computed_style::PseudoId::Backdrop) => "::backdrop",
                     };
                     Some(format!("{name} #{}{pseudo}", id_of(cx, element)))
                 })
@@ -348,6 +349,7 @@ impl Page {
             Some(PseudoId::Before) => 1,
             Some(PseudoId::After) => 2,
             Some(PseudoId::Marker) => 3,
+            Some(PseudoId::Backdrop) => 4,
         };
         self.with(id, |cx, element| {
             cx.read_animations(element, |targets| targets[slot].as_ref().map(read))

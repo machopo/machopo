@@ -432,7 +432,7 @@ fn pseudo_elements_rules_are_apart() {
         author(&explained.rules),
         [("div::after, .a::before, .a".to_owned(), vec![2], true)]
     );
-    let [before, after, marker, selection] = &explained.pseudo;
+    let [before, after, marker, backdrop, selection] = &explained.pseudo;
     assert_eq!(
         author(before),
         [
@@ -445,6 +445,7 @@ fn pseudo_elements_rules_are_apart() {
         [("div::after, .a::before, .a".to_owned(), vec![0], true)]
     );
     assert_eq!(author(marker), [(".a::marker".to_owned(), vec![0], true)]);
+    assert!(author(backdrop).is_empty());
     assert_eq!(
         author(selection),
         [(".a::selection".to_owned(), vec![0], true)]
