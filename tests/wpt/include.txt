@@ -168,9 +168,15 @@ html/cross-origin-opener-policy/
 # `Cross-Origin-Embedder-Policy` and cross-origin isolation: the whole
 # directory, what needs what machopo doesn't have (reports, service and
 # shared workers, Cache Storage, `BroadcastChannel`, `<iframe
-# credentialless>`, an iframe's `allow`) expected to fail, or `disabled`
-# where it would time out.
+# credentialless>`) expected to fail, or `disabled` where it would time out.
 html/cross-origin-embedder-policy/
+# `Permissions-Policy` IDL and historical tests (other `permissions-policy/`
+# files hardcode unimplemented features such as `fullscreen`; feature-specific
+# policy tests live in `geolocation/`, `screen-wake-lock/`, `xhr/`, and
+# `html/cross-origin-embedder-policy/`).
+permissions-policy/idlharness.window.js
+permissions-policy/historical.html
+permissions-policy/historical-feature-policy-header.html
 # `SharedArrayBuffer`s posted within an agent cluster and across one.
 html/infrastructure/safe-passing-of-structured-data/shared-array-buffers/
 # The base URL of an `about:blank` or srcdoc document: its creator's, its

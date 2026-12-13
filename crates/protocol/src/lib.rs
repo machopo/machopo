@@ -63,6 +63,7 @@ pub mod indexed_db;
 pub mod input;
 pub mod message_name;
 pub mod network;
+pub mod permissions_policy;
 pub mod prescan;
 mod relay_buffer;
 pub mod renderer;

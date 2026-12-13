@@ -575,6 +575,7 @@ impl RendererHandle {
             origin_source,
             referrer: document.referrer,
             referrer_policy: document.policy_container.referrer_policy,
+            permissions_policy: params.permissions_policy,
         });
         completer
     }
@@ -2392,6 +2393,11 @@ pub(crate) struct CommitParams {
     /// What the document is sandboxed by: its frame's pending flags as the
     /// navigation started (Chromium's `commit_params_->frame_policy`).
     sandbox_flags: protocol::sandbox::SandboxFlags,
+    /// Snapshotted container permissions policy (`<iframe allow>`) as the
+    /// navigation started (Chromium's `commit_params_->frame_policy.container_policy`).
+    container_policy: Vec<site::permissions_policy::ParsedDeclaration>,
+    /// Browser-authoritative Permissions Policy serialized for `CommitNavigation`.
+    permissions_policy: protocol::permissions_policy::WirePermissionsPolicy,
     /// The script engine the browser selected for this document.
     script_engine: ScriptEngineKind,
     /// The main frame's browsing context's name (`window.name`), for its new
@@ -2435,6 +2441,9 @@ pub(crate) struct CommittedDocument {
     /// Parsed `Origin-Agent-Cluster` header of the final HTTP response
     /// (`Absent` for local schemes, blobs, built-ins, and error pages).
     pub(crate) origin_agent_cluster_header: net::origin_agent_cluster::OriginAgentClusterValue,
+    /// Combined `Permissions-Policy` HTTP response header value (`None` for
+    /// local schemes, blobs, built-ins, error pages, or absent headers).
+    pub(crate) permissions_policy_header: Option<String>,
     /// Committed `Document.referrer` string (empty when omitted).
     pub(crate) referrer: String,
     /// Request referrer policy used on the final hop (stored in session history
@@ -2463,6 +2472,7 @@ impl CommittedDocument {
             error_page: false,
             policy_container: net::policy_container::PolicyContainer::default(),
             origin_agent_cluster_header: net::origin_agent_cluster::OriginAgentClusterValue::Absent,
+            permissions_policy_header: None,
             referrer: String::new(),
             request_referrer_policy: protocol::network::ReferrerPolicy::Default,
             is_post: false,
@@ -2546,6 +2556,8 @@ impl CommitParams {
             is_secure_context: false,
             origin_agent_cluster: true,
             sandbox_flags,
+            container_policy: Vec::new(),
+            permissions_policy: protocol::permissions_policy::WirePermissionsPolicy::default(),
             script_engine: ScriptEngineKind::JavaScript,
             frame_name: None,
             browser_initiated: false,
@@ -2629,6 +2641,27 @@ impl CommitParams {
     /// What the document is sandboxed by.
     pub(crate) fn sandbox_flags(&self) -> protocol::sandbox::SandboxFlags {
         self.sandbox_flags
+    }
+
+    /// Snapshotted container permissions policy (`<iframe allow>`) for this navigation.
+    pub(crate) fn set_container_policy(
+        &mut self,
+        container_policy: Vec<site::permissions_policy::ParsedDeclaration>,
+    ) {
+        self.container_policy = container_policy;
+    }
+
+    /// Snapshotted container permissions policy (`<iframe allow>`) for this navigation.
+    pub(crate) fn container_policy(&self) -> &[site::permissions_policy::ParsedDeclaration] {
+        &self.container_policy
+    }
+
+    /// Browser-authoritative Permissions Policy for `CommitNavigation`.
+    pub(crate) fn set_permissions_policy(
+        &mut self,
+        permissions_policy: protocol::permissions_policy::WirePermissionsPolicy,
+    ) {
+        self.permissions_policy = permissions_policy;
     }
 
     /// Where its entry is in the session history as it commits, and how

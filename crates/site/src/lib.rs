@@ -16,8 +16,11 @@
     )
 )]
 
+pub mod permissions_policy;
 mod referrer_policy;
+pub mod structured_headers;
 
+pub use permissions_policy::{PermissionsPolicy, PermissionsPolicyFeature};
 pub use referrer_policy::ReferrerPolicy;
 
 use url::{Host, Origin, Url};

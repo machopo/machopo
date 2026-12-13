@@ -198,12 +198,23 @@ pub(super) struct ChildCommit<'a> {
     pub(super) referrer: &'a str,
     /// Initial `PolicyContainer` referrer policy of the committed document.
     pub(super) referrer_policy: protocol::network::ReferrerPolicy,
+    /// Browser-authoritative Permissions Policy of the committed document.
+    pub(super) permissions_policy: &'a protocol::permissions_policy::WirePermissionsPolicy,
+}
+
+enum DocumentPermissionsPolicy<'a> {
+    Wire(&'a protocol::permissions_policy::WirePermissionsPolicy),
+    Preserved(site::PermissionsPolicy),
 }
 
 /// A committed document's content type (its MIME type's essence: the
 /// type and subtype, lowercased), the encoding its bytes were decoded as
 /// (`contentType`, `characterSet`), and its response's `Content-Language`
 /// (its content language: `:lang()`'s, with no `lang` around).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies all committed document metadata fields in one DOM mutation"
+)]
 fn set_document_metadata(
     dom: &mut Dom,
     document: &NodeRoot,
@@ -212,6 +223,7 @@ fn set_document_metadata(
     content_language: Option<&str>,
     referrer: &str,
     referrer_policy: protocol::network::ReferrerPolicy,
+    permissions_policy: DocumentPermissionsPolicy<'_>,
 ) {
     let essence = mime_type
         .split(';')
@@ -228,6 +240,16 @@ fn set_document_metadata(
         cx.set_content_language(document, content_language);
         cx.set_document_referrer(document, referrer);
         cx.set_document_referrer_policy(document, referrer_policy);
+        let policy = match permissions_policy {
+            DocumentPermissionsPolicy::Wire(wire) => {
+                let origin = cx
+                    .document_origin(document)
+                    .unwrap_or_else(url::Origin::new_opaque);
+                wire.to_site(origin)
+            }
+            DocumentPermissionsPolicy::Preserved(policy) => policy,
+        };
+        cx.set_document_permissions_policy(document, policy);
     });
 }
 
@@ -434,6 +456,7 @@ impl ActiveRoot<'_> {
         frame_name: Option<&str>,
         referrer: &str,
         referrer_policy: protocol::network::ReferrerPolicy,
+        permissions_policy: &protocol::permissions_policy::WirePermissionsPolicy,
     ) {
         let _span = trace_event::info_event!("commit_navigation", %url);
         let document_id = crate::frame_view::next_document_id();
@@ -581,6 +604,7 @@ impl ActiveRoot<'_> {
             content_language,
             referrer,
             referrer_policy,
+            DocumentPermissionsPolicy::Wire(permissions_policy),
         );
         // Where its entry is in the session history, and its state.
         engine.set_session_history(
@@ -1660,9 +1684,14 @@ impl ActiveRoot<'_> {
         };
         let previous = self.document_url(frame);
         // A renderer-committed `javascript:` URL preserves the outgoing
-        // document's referrer and referrer policy (HTML navigate-to-javascript).
-        let (child_referrer, child_referrer_policy) = match &navigation {
-            Some(navigation) => (navigation.referrer.to_owned(), navigation.referrer_policy),
+        // document's referrer, referrer policy, and permissions policy
+        // (HTML navigate-to-javascript).
+        let (child_referrer, child_referrer_policy, child_permissions_policy) = match &navigation {
+            Some(navigation) => (
+                navigation.referrer.to_owned(),
+                navigation.referrer_policy,
+                DocumentPermissionsPolicy::Wire(navigation.permissions_policy),
+            ),
             None => self
                 .root
                 .render_frames
@@ -1675,10 +1704,21 @@ impl ActiveRoot<'_> {
                         (
                             cx.document_referrer(doc).to_string(),
                             cx.document_referrer_policy(doc),
+                            DocumentPermissionsPolicy::Preserved(
+                                cx.document_permissions_policy(doc),
+                            ),
                         )
                     })
                 })
-                .unwrap_or_default(),
+                .unwrap_or_else(|| {
+                    (
+                        String::new(),
+                        protocol::network::ReferrerPolicy::Default,
+                        DocumentPermissionsPolicy::Preserved(
+                            site::PermissionsPolicy::default_for_opaque(),
+                        ),
+                    )
+                }),
         };
         // What it is sandboxed by: the browser's say; a document the
         // renderer commits itself (a `javascript:` URL's), as the one it
@@ -1790,6 +1830,7 @@ impl ActiveRoot<'_> {
             content_language,
             &child_referrer,
             child_referrer_policy,
+            child_permissions_policy,
         );
         // Where its entry is in the session history (every frame's), and
         // its item's state.
@@ -5625,14 +5666,17 @@ impl dom_api::FrameClient for RendererFrameClient {
         &mut self,
         frame: protocol::FrameToken,
         sandbox: protocol::sandbox::SandboxFlags,
+        container_policy: protocol::permissions_policy::WireContainerPolicy,
     ) {
         #[expect(
             clippy::let_underscore_must_use,
             reason = "legacy unhandled send result"
         )]
-        let _ = self
-            .to_browser
-            .send(RendererHostMsg::DidChangeFramePolicy { frame, sandbox });
+        let _ = self.to_browser.send(RendererHostMsg::DidChangeFramePolicy {
+            frame,
+            sandbox,
+            container_policy,
+        });
     }
 
     fn did_update_referrer_policy(
@@ -5785,6 +5829,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             created_by_script,
             stack,
             sandbox,
+            container_policy,
         } = *made;
         #[expect(
             clippy::let_underscore_must_use,
@@ -5796,6 +5841,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             name: name.to_owned(),
             created_by_script,
             sandbox,
+            container_policy: container_policy.clone(),
         });
         // DevTools' queued events first (its iframe's `childNodeInserted`),
         // as Blink's `frameAttached` flushes the session's queue.

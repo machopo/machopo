@@ -57,3 +57,5 @@ css.workspace = true
 gfx.workspace = true
 # Markup parsed into a window's document: its event handlers' lines.
 html.workspace = true
+# Permissions policy values installed directly on test documents.
+site.workspace = true

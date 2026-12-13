@@ -1786,6 +1786,7 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::DomTokenList(list) => list.erase(),
         ObjectRef::DomStringMap(map) => map.erase(),
         ObjectRef::ValidityState(state) => state.erase(),
+        ObjectRef::PermissionsPolicy(policy) => policy.erase(),
         ObjectRef::CssStyleDeclaration(declaration) => declaration.erase(),
         ObjectRef::MutationObserver(observer) => observer.erase(),
         ObjectRef::MutationRecord(record) => record.erase(),

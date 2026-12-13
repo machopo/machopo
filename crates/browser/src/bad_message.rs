@@ -41,6 +41,11 @@ pub enum BadMessageReason {
     /// Sandbox flags of a frame the tab doesn't have as a child frame
     /// (Chromium's `RFH_SANDBOX_FLAGS`: only a frame's parent sets them).
     FramePolicyOfUnknownFrame,
+    /// A `DidCreateChildFrame` or `DidChangeFramePolicy` container permissions
+    /// policy carrying an unknown feature discriminant, duplicate feature
+    /// declaration, subdomain wildcard origin, malformed origin, or
+    /// non-canonical `matches_all` declaration.
+    InvalidFramePolicy,
     /// A new tab asked for by a frame sandboxed without `allow-popups`
     /// (Chromium's `RFH_CREATE_NEW_WINDOW_FROM_SANDBOXED_FRAME`: its
     /// renderer is to refuse it first).
@@ -255,6 +260,10 @@ impl BadMessageReason {
             Self::FramePolicyOfUnknownFrame => BadMessageGuard::LegacyPending {
                 note: "interleaving when child frame is replaced without retired-token tracking",
             },
+            Self::InvalidFramePolicy => BadMessageGuard::SenderChecked {
+                check: "renderer builds WireContainerPolicy via WireContainerPolicy::from_site on site::permissions_policy::parse_allow_attribute output",
+                test: "crates/browser/tests/it/navigation.rs",
+            },
             Self::NewTabOfSandboxedFrame => BadMessageGuard::LegacyPending {
                 note: "sender-side sandbox allow-popups check and regression test pending",
             },
@@ -383,6 +392,7 @@ impl BadMessageReason {
             Self::SameDocumentToAnotherUrl => "SameDocumentToAnotherUrl",
             Self::SrcdocOfUnknownFrame => "SrcdocOfUnknownFrame",
             Self::FramePolicyOfUnknownFrame => "FramePolicyOfUnknownFrame",
+            Self::InvalidFramePolicy => "InvalidFramePolicy",
             Self::NewTabOfSandboxedFrame => "NewTabOfSandboxedFrame",
             Self::StateOfUnknownFrame => "StateOfUnknownFrame",
             Self::FocusUnknownFrame => "FocusUnknownFrame",
@@ -443,6 +453,7 @@ mod tests {
         BadMessageReason::SameDocumentToAnotherUrl,
         BadMessageReason::SrcdocOfUnknownFrame,
         BadMessageReason::FramePolicyOfUnknownFrame,
+        BadMessageReason::InvalidFramePolicy,
         BadMessageReason::NewTabOfSandboxedFrame,
         BadMessageReason::StateOfUnknownFrame,
         BadMessageReason::FocusUnknownFrame,

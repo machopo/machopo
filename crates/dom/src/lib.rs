@@ -94,6 +94,7 @@ mod navigator;
 mod numbers;
 mod page;
 mod performance;
+mod permissions_policy;
 mod probe;
 mod range;
 mod reactions;
@@ -261,6 +262,7 @@ pub use performance::{
     PerformanceEntryType, PerformanceObserver, PerformanceObserverEntryList,
     PerformanceObserverMode, PerformanceTiming, PerformanceTimingKind,
 };
+pub use permissions_policy::PermissionsPolicy;
 pub use range::{BoundaryPoint, Range};
 pub use reactions::{Callback, CallbackArgs, CeReactionsScope, Reaction, ReactionRef};
 pub use remote_window::{DomWindow, RemoteWindow, RemoteWindowParent};
@@ -677,6 +679,13 @@ pub struct DocumentData {
     referrer: LocalExternal<RefCell<Box<str>>>,
     /// Its policy container's referrer policy (`Default` when unspecified).
     referrer_policy: LocalExternal<Cell<ReferrerPolicy>>,
+    /// Its evaluated Permissions Policy (W3C Permissions Policy §7, Blink's
+    /// `ExecutionContext::permissions_policy_`). `None` until set on commit or
+    /// initial child document creation.
+    permissions_policy: LocalExternal<RefCell<Option<site::PermissionsPolicy>>>,
+    /// Its `[SameObject]` `document.permissionsPolicy` JS reflector, lazily
+    /// allocated on first access.
+    pub(crate) permissions_policy_object: Member<crate::PermissionsPolicy>,
     /// HTML's "currently executing script": the classic script element its
     /// host runs now (`set_current_script`).
     current_script: Member<Node>,

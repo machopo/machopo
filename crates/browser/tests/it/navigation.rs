@@ -6097,6 +6097,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 name: String::new(),
                 created_by_script: false,
                 sandbox: protocol::sandbox::SandboxFlags::NONE,
+                container_policy: protocol::permissions_policy::WireContainerPolicy::empty(),
             },
             |main, child| RendererHostMsg::DidCreateChildFrame {
                 parent: main,
@@ -6104,6 +6105,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 name: String::new(),
                 created_by_script: false,
                 sandbox: protocol::sandbox::SandboxFlags::NONE,
+                container_policy: protocol::permissions_policy::WireContainerPolicy::empty(),
             },
             |_, _| RendererHostMsg::DidDetachFrame {
                 frame: protocol::FrameToken::Local(LocalFrameToken([0xEE; 16])),
@@ -6170,10 +6172,12 @@ document.querySelector('base').setAttribute('href', '/later/');
             |_, _| RendererHostMsg::DidChangeFramePolicy {
                 frame: protocol::FrameToken::Local(LocalFrameToken([0xEE; 16])),
                 sandbox: protocol::sandbox::SandboxFlags::ALL,
+                container_policy: protocol::permissions_policy::WireContainerPolicy::empty(),
             },
             |main, _| RendererHostMsg::DidChangeFramePolicy {
                 frame: protocol::FrameToken::Local(main),
                 sandbox: protocol::sandbox::SandboxFlags::ALL,
+                container_policy: protocol::permissions_policy::WireContainerPolicy::empty(),
             },
             // A navigation within a document of a frame not there, or to a
             // URL of another origin.
@@ -9281,5 +9285,373 @@ document.addEventListener('readystatechange', () => {
             ),
         ]);
         assert_eq!(title_of(&server.url("/")), "child");
+    }
+}
+
+mod permissions_policy {
+    use super::*;
+
+    fn wait_for<T>(
+        web_contents: &mut TestTab,
+        host_rx: &Receiver<ContentsEvent>,
+        mut wanted: impl FnMut(&RendererHostMsg) -> Option<T>,
+    ) -> T {
+        loop {
+            let msg = next_message(web_contents, host_rx, TIMEOUT).expect("renderer answers");
+            web_contents.on_renderer_message(&msg);
+            if let Some(found) = wanted(&msg) {
+                return found;
+            }
+        }
+    }
+
+    /// Invalid container permissions policies on `DidCreateChildFrame` or
+    /// `DidChangeFramePolicy` terminate the renderer as `InvalidFramePolicy`
+    /// while valid container policies are accepted and stored.
+    #[test]
+    fn invalid_container_permissions_policy_is_bad_message() {
+        use protocol::permissions_policy::{WireContainerPolicy, WirePolicyDeclaration};
+        use protocol::{BoundedString, BoundedVec};
+        use site::PermissionsPolicyFeature;
+
+        let server = server(&[("/", Route::ok("text/html", "<iframe></iframe>"))]);
+        let (mut web_contents, host_rx) = tab();
+        web_contents.navigate(server.url("/"));
+        let mut child = wait_for(&mut web_contents, &host_rx, |msg| match msg {
+            RendererHostMsg::DidCreateChildFrame { frame, .. } => Some(*frame),
+            _ => None,
+        });
+
+        // Conforming `WireContainerPolicy` from `parse_allow_attribute` succeeds.
+        let root_origin = web_contents
+            .frame_tree()
+            .origin(web_contents.frame_tree().root())
+            .unwrap()
+            .clone();
+        let parsed = site::permissions_policy::parse_allow_attribute(
+            "geolocation 'self'; sync-xhr 'none'",
+            &root_origin,
+            Some(&root_origin),
+        );
+        let valid_wire = WireContainerPolicy::from_site(&parsed);
+        web_contents.on_renderer_message(&RendererHostMsg::DidChangeFramePolicy {
+            frame: protocol::FrameToken::Local(child),
+            sandbox: protocol::sandbox::SandboxFlags::NONE,
+            container_policy: valid_wire,
+        });
+        assert!(!web_contents.is_crashed());
+
+        // Rogue policies: unknown feature, wildcard origin, duplicate feature, non-canonical `*`.
+        let mut unknown_feature = WireContainerPolicy::empty();
+        unknown_feature
+            .declarations
+            .try_push(WirePolicyDeclaration {
+                feature: 250,
+                matches_all: false,
+                matches_opaque_src: false,
+                matches_self: false,
+                allowed_origins: BoundedVec::new(),
+            })
+            .unwrap();
+
+        let mut wildcard_origin = WireContainerPolicy::empty();
+        let mut origins = BoundedVec::new();
+        origins
+            .try_push(BoundedString::try_new("https://*.example.com".to_owned()).unwrap())
+            .unwrap();
+        wildcard_origin
+            .declarations
+            .try_push(WirePolicyDeclaration {
+                feature: PermissionsPolicyFeature::Geolocation as u8,
+                matches_all: false,
+                matches_opaque_src: false,
+                matches_self: false,
+                allowed_origins: origins,
+            })
+            .unwrap();
+
+        let mut duplicate_feature = WireContainerPolicy::empty();
+        for _ in 0..2 {
+            duplicate_feature
+                .declarations
+                .try_push(WirePolicyDeclaration {
+                    feature: PermissionsPolicyFeature::SyncXhr as u8,
+                    matches_all: false,
+                    matches_opaque_src: false,
+                    matches_self: false,
+                    allowed_origins: BoundedVec::new(),
+                })
+                .unwrap();
+        }
+
+        let mut non_canonical = WireContainerPolicy::empty();
+        non_canonical
+            .declarations
+            .try_push(WirePolicyDeclaration {
+                feature: PermissionsPolicyFeature::Geolocation as u8,
+                matches_all: true,
+                matches_opaque_src: true,
+                matches_self: false,
+                allowed_origins: BoundedVec::new(),
+            })
+            .unwrap();
+
+        let bad_messages: [Box<dyn Fn(LocalFrameToken, LocalFrameToken) -> RendererHostMsg>; 4] = [
+            Box::new(move |main, _| RendererHostMsg::DidCreateChildFrame {
+                parent: main,
+                frame: LocalFrameToken([0xCA; 16]),
+                name: String::new(),
+                created_by_script: false,
+                sandbox: protocol::sandbox::SandboxFlags::NONE,
+                container_policy: unknown_feature.clone(),
+            }),
+            Box::new(move |_, c| RendererHostMsg::DidChangeFramePolicy {
+                frame: protocol::FrameToken::Local(c),
+                sandbox: protocol::sandbox::SandboxFlags::NONE,
+                container_policy: wildcard_origin.clone(),
+            }),
+            Box::new(move |_, c| RendererHostMsg::DidChangeFramePolicy {
+                frame: protocol::FrameToken::Local(c),
+                sandbox: protocol::sandbox::SandboxFlags::NONE,
+                container_policy: duplicate_feature.clone(),
+            }),
+            Box::new(move |_, c| RendererHostMsg::DidChangeFramePolicy {
+                frame: protocol::FrameToken::Local(c),
+                sandbox: protocol::sandbox::SandboxFlags::NONE,
+                container_policy: non_canonical.clone(),
+            }),
+        ];
+
+        for make_bad in bad_messages {
+            let main = web_contents.frame_tree().root_local_token();
+            let bad = make_bad(main, child);
+            web_contents.on_renderer_message(&bad);
+            assert!(web_contents.is_crashed(), "expected crash for {bad:?}");
+            web_contents.reload();
+            child = wait_for(&mut web_contents, &host_rx, |msg| match msg {
+                RendererHostMsg::DidCreateChildFrame { frame, .. } => Some(*frame),
+                _ => None,
+            });
+        }
+        web_contents.shutdown();
+    }
+
+    /// HTTP `Permissions-Policy` header is parsed authoritatively in the
+    /// browser, stored on `FrameTree`, and controls `crossOriginIsolated`
+    /// alongside COOP+COEP.
+    #[test]
+    fn http_permissions_policy_controls_cross_origin_isolated_and_frame_tree() {
+        use site::PermissionsPolicyFeature;
+
+        let isolated_disabled = Route::ok(
+            "text/html",
+            "<script>document.title = 'coi=' + crossOriginIsolated</script>",
+        )
+        .with_header("Cross-Origin-Opener-Policy", "same-origin")
+        .with_header("Cross-Origin-Embedder-Policy", "require-corp")
+        .with_header(
+            "Permissions-Policy",
+            "cross-origin-isolated=(), geolocation=()",
+        );
+
+        let isolated_enabled = Route::ok(
+            "text/html",
+            "<script>document.title = 'coi=' + crossOriginIsolated</script>",
+        )
+        .with_header("Cross-Origin-Opener-Policy", "same-origin")
+        .with_header("Cross-Origin-Embedder-Policy", "require-corp");
+
+        let server = server(&[
+            ("/disabled", isolated_disabled),
+            ("/enabled", isolated_enabled),
+        ]);
+
+        let (mut web_contents, host_rx) = tab();
+        web_contents.navigate(server.url("/disabled"));
+        let title = wait_for(&mut web_contents, &host_rx, |msg| match msg {
+            RendererHostMsg::UpdateTitle(t) if t.starts_with("coi=") => Some(t.clone()),
+            _ => None,
+        });
+        assert_eq!(title, "coi=false");
+        let root = web_contents.frame_tree().root();
+        let policy = web_contents.frame_tree().permissions_policy(root).unwrap();
+        assert!(!policy.is_feature_enabled(PermissionsPolicyFeature::CrossOriginIsolated));
+        assert!(!policy.is_feature_enabled(PermissionsPolicyFeature::Geolocation));
+        assert!(policy.is_feature_enabled(PermissionsPolicyFeature::SyncXhr));
+
+        web_contents.navigate(server.url("/enabled"));
+        let title = wait_for(&mut web_contents, &host_rx, |msg| match msg {
+            RendererHostMsg::UpdateTitle(t) if t.starts_with("coi=") => Some(t.clone()),
+            _ => None,
+        });
+        assert_eq!(title, "coi=true");
+        let policy = web_contents.frame_tree().permissions_policy(root).unwrap();
+        assert!(policy.is_feature_enabled(PermissionsPolicyFeature::CrossOriginIsolated));
+        assert!(policy.is_feature_enabled(PermissionsPolicyFeature::Geolocation));
+        web_contents.shutdown();
+    }
+
+    /// Child frame `PermissionsPolicy` inherits from parent's HTTP header and
+    /// snapshotted container policy; mutating `DidChangeFramePolicy` after
+    /// commit does not alter the committed document until its next navigation;
+    /// and a sandboxed frame's self-navigation clears `matches_opaque_src`.
+    #[test]
+    fn subframe_permissions_policy_timing_and_opaque_src_self_navigation() {
+        use protocol::permissions_policy::WireContainerPolicy;
+        use site::PermissionsPolicyFeature;
+
+        let server = server(&[
+            (
+                "/",
+                Route::ok("text/html", "<iframe id=f src=/child1></iframe>"),
+            ),
+            (
+                "/child1",
+                Route::ok("text/html", "<script>location.assign('/child2');</script>"),
+            ),
+            ("/child2", Route::ok("text/html", "<p>child2</p>")),
+            (
+                "/opaque-host",
+                Route::ok("text/html", "<iframe id=o src=/opaque1></iframe>"),
+            ),
+            (
+                "/opaque1",
+                Route::ok("text/html", "<script>location.assign('/opaque2');</script>"),
+            ),
+            ("/opaque2", Route::ok("text/html", "<p>opaque2</p>")),
+        ]);
+        let (mut web_contents, host_rx) = tab();
+        web_contents.navigate(server.url("/"));
+        let child_token = wait_for(&mut web_contents, &host_rx, |msg| match msg {
+            RendererHostMsg::DidCreateChildFrame { frame, .. } => Some(*frame),
+            _ => None,
+        });
+
+        let root_origin = web_contents
+            .frame_tree()
+            .origin(web_contents.frame_tree().root())
+            .unwrap()
+            .clone();
+        // Apply `sync-xhr 'none'` before the iframe's own `BeginNavigation("/child1")`
+        // is processed by the browser.
+        let disallow_sync_xhr =
+            WireContainerPolicy::from_site(&site::permissions_policy::parse_allow_attribute(
+                "sync-xhr 'none'",
+                &root_origin,
+                Some(&root_origin),
+            ));
+        web_contents.on_renderer_message(&RendererHostMsg::DidChangeFramePolicy {
+            frame: protocol::FrameToken::Local(child_token),
+            sandbox: protocol::sandbox::SandboxFlags::NONE,
+            container_policy: disallow_sync_xhr,
+        });
+        wait_for(&mut web_contents, &host_rx, |msg| match msg {
+            RendererHostMsg::DidCommitNavigation { frame, url, .. }
+                if *frame == child_token && url.ends_with("/child1") =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+        let child_node = web_contents
+            .frame_tree()
+            .node_of_local(child_token)
+            .unwrap();
+        assert!(
+            !web_contents
+                .frame_tree()
+                .permissions_policy(child_node)
+                .unwrap()
+                .is_feature_enabled(PermissionsPolicyFeature::SyncXhr)
+        );
+
+        // Mutate pending frame policy AFTER `/child1` committed (before pumping
+        // `/child1`'s `BeginNavigation("/child2")`): committed `/child1` must
+        // stay disabled, while `/child2` picks up the new policy.
+        let allow_sync_xhr =
+            WireContainerPolicy::from_site(&site::permissions_policy::parse_allow_attribute(
+                "sync-xhr *",
+                &root_origin,
+                Some(&root_origin),
+            ));
+        web_contents.on_renderer_message(&RendererHostMsg::DidChangeFramePolicy {
+            frame: protocol::FrameToken::Local(child_token),
+            sandbox: protocol::sandbox::SandboxFlags::NONE,
+            container_policy: allow_sync_xhr,
+        });
+        assert!(
+            !web_contents
+                .frame_tree()
+                .permissions_policy(child_node)
+                .unwrap()
+                .is_feature_enabled(PermissionsPolicyFeature::SyncXhr)
+        );
+        wait_for(&mut web_contents, &host_rx, |msg| match msg {
+            RendererHostMsg::DidCommitNavigation { frame, url, .. }
+                if *frame == child_token && url.ends_with("/child2") =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+        assert!(
+            web_contents
+                .frame_tree()
+                .permissions_policy(child_node)
+                .unwrap()
+                .is_feature_enabled(PermissionsPolicyFeature::SyncXhr)
+        );
+
+        // Sandboxed child with `allow="geolocation"` (`matches_opaque_src = true`):
+        // parent-initiated `/opaque1` gets `geolocation`, then `/opaque1` calls
+        // `location.assign('/opaque2')` which strips `matches_opaque_src`.
+        web_contents.navigate(server.url("/opaque-host"));
+        let opaque_child = wait_for(&mut web_contents, &host_rx, |msg| match msg {
+            RendererHostMsg::DidCreateChildFrame { frame, .. } => Some(*frame),
+            _ => None,
+        });
+        let opaque_allow = WireContainerPolicy::from_site(
+            &site::permissions_policy::parse_allow_attribute("geolocation", &root_origin, None),
+        );
+        web_contents.on_renderer_message(&RendererHostMsg::DidChangeFramePolicy {
+            frame: protocol::FrameToken::Local(opaque_child),
+            sandbox: protocol::sandbox::SandboxFlags::ORIGIN,
+            container_policy: opaque_allow,
+        });
+        wait_for(&mut web_contents, &host_rx, |msg| match msg {
+            RendererHostMsg::DidCommitNavigation { frame, url, .. }
+                if *frame == opaque_child && url.ends_with("/opaque1") =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+        let opaque_node = web_contents
+            .frame_tree()
+            .node_of_local(opaque_child)
+            .unwrap();
+        assert!(
+            web_contents
+                .frame_tree()
+                .permissions_policy(opaque_node)
+                .unwrap()
+                .is_feature_enabled(PermissionsPolicyFeature::Geolocation)
+        );
+        wait_for(&mut web_contents, &host_rx, |msg| match msg {
+            RendererHostMsg::DidCommitNavigation { frame, url, .. }
+                if *frame == opaque_child && url.ends_with("/opaque2") =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+        assert!(
+            !web_contents
+                .frame_tree()
+                .permissions_policy(opaque_node)
+                .unwrap()
+                .is_feature_enabled(PermissionsPolicyFeature::Geolocation)
+        );
+        web_contents.shutdown();
     }
 }

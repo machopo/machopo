@@ -64,6 +64,8 @@ pub enum FrameOwnerChange {
     SrcdocChanged(NodeId),
     /// Its `sandbox` changed, connected.
     SandboxChanged(NodeId),
+    /// Its `allow` changed, connected.
+    AllowChanged(NodeId),
 }
 
 #[derive(Default)]
@@ -406,6 +408,8 @@ impl<'gc> Cx<'_, 'gc> {
             self.record_element_change(ElementChange::Frame(FrameOwnerChange::SrcdocChanged(id)));
         } else if name == QualifiedName::plain(names::local::SANDBOX) {
             self.record_element_change(ElementChange::Frame(FrameOwnerChange::SandboxChanged(id)));
+        } else if name == QualifiedName::plain(names::local::ALLOW) {
+            self.record_element_change(ElementChange::Frame(FrameOwnerChange::AllowChanged(id)));
         }
     }
 

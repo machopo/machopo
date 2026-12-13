@@ -15,10 +15,12 @@ use std::rc::Rc;
 use base::AtomicSequenceNumber;
 use net::cross_origin_opener_policy::CrossOriginOpenerPolicy;
 use net::policy_container::PolicyContainer;
+use protocol::permissions_policy::WireContainerPolicy;
 use protocol::renderer::{FocusedFrameTarget, FrameReplicationState, VisualProperties};
 use protocol::sandbox::SandboxFlags;
 use protocol::viz::{FrameSinkId, SurfaceId};
 use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, RemoteFrameToken};
+use site::permissions_policy::{ParsedDeclaration, PermissionsPolicy};
 use site::{Site, SiteForCookies, StorageKey};
 
 use crate::bad_message::BadMessageReason;
@@ -257,6 +259,13 @@ struct FrameTreeNode {
     /// What its document is sandboxed by, as it last committed one (its
     /// initial `about:blank`: `pending_sandbox` as it was made).
     sandbox: SandboxFlags,
+    /// Pending container permissions policy parsed from `<iframe allow>`
+    /// (Chromium's `pending_frame_policy_.container_policy`), snapshotted when
+    /// a navigation begins and applied to the next committed document.
+    pending_container_policy: Vec<ParsedDeclaration>,
+    /// Authoritative Permissions Policy of the currently committed document
+    /// (W3C Permissions Policy §7, Chromium's `RenderFrameHostImpl::permissions_policy_`).
+    permissions_policy: PermissionsPolicy,
     /// Its document's policy container, as it last committed one
     /// (Chromium's `RenderFrameHostImpl::policy_container_host`): its
     /// opener policy a main frame's only, a child frame's always none. A
@@ -300,6 +309,7 @@ struct Committing {
     origin: CommittedOrigin,
     sandbox: SandboxFlags,
     policy_container: PolicyContainer,
+    permissions_policy: PermissionsPolicy,
     loader: Option<(RendererId, u64)>,
 }
 
@@ -343,6 +353,8 @@ impl FrameTreeNode {
         origin: CommittedOrigin,
         storage_key: StorageKey,
     ) -> Self {
+        let permissions_policy =
+            PermissionsPolicy::create_from_parent(None, &[], Vec::new(), origin.origin.clone());
         Self {
             parent,
             children: Vec::new(),
@@ -361,6 +373,8 @@ impl FrameTreeNode {
             srcdoc: String::new(),
             pending_sandbox: SandboxFlags::NONE,
             sandbox: SandboxFlags::NONE,
+            pending_container_policy: Vec::new(),
+            permissions_policy,
             policy_container: PolicyContainer::default(),
             committing: Vec::new(),
             navigation: None,
@@ -1570,26 +1584,32 @@ impl FrameTree {
         }
     }
 
-    /// `frame`'s iframe's `sandbox` flags are `sandbox` now
+    /// `frame`'s iframe's `sandbox` flags and parsed `<iframe allow>` container
+    /// policy are now `sandbox` and `container_policy`
     /// (`DidChangeFramePolicy`; Chromium's `SetPendingFramePolicy`): with
-    /// its parent's document's, what its next document is sandboxed by. A
-    /// frame the tree doesn't have, or the main frame (which has no
-    /// iframe), is a bad message.
+    /// its parent's document's sandbox flags, what its next document commits
+    /// with. A frame the tree doesn't have, the main frame (which has no
+    /// iframe), or an invalid container policy is a bad message.
     pub(crate) fn set_frame_policy(
         &mut self,
         frame: FrameTreeNodeId,
         sandbox: SandboxFlags,
+        container_policy: &WireContainerPolicy,
     ) -> Result<(), BadMessageReason> {
-        let parent = self
+        let (parent_sandbox, parent_origin) = self
             .node(frame)
             .and_then(|node| node.parent)
             .and_then(|parent| self.node(parent))
-            .ok_or(BadMessageReason::FramePolicyOfUnknownFrame)?
-            .sandbox;
+            .map(|parent| (parent.sandbox, parent.origin.clone()))
+            .ok_or(BadMessageReason::FramePolicyOfUnknownFrame)?;
+        let parsed_container_policy = container_policy
+            .to_site(&parent_origin)
+            .map_err(|_| BadMessageReason::InvalidFramePolicy)?;
         let node = self
             .node_mut(frame)
             .ok_or(BadMessageReason::FramePolicyOfUnknownFrame)?;
-        node.pending_sandbox = sandbox | parent;
+        node.pending_sandbox = sandbox | parent_sandbox;
+        node.pending_container_policy = parsed_container_policy;
         Ok(())
     }
 
@@ -1612,6 +1632,19 @@ impl FrameTree {
     pub(crate) fn pending_sandbox(&self, frame: FrameTreeNodeId) -> SandboxFlags {
         self.node(frame)
             .map_or(SandboxFlags::NONE, |node| node.pending_sandbox)
+    }
+
+    /// Pending container permissions policy (`<iframe allow>`) for `frame`'s
+    /// next navigation.
+    pub(crate) fn pending_container_policy(&self, frame: FrameTreeNodeId) -> &[ParsedDeclaration] {
+        self.node(frame)
+            .map_or(&[], |node| node.pending_container_policy.as_slice())
+    }
+
+    /// Authoritative Permissions Policy of `frame`'s currently committed
+    /// document.
+    pub fn permissions_policy(&self, frame: FrameTreeNodeId) -> Option<&PermissionsPolicy> {
+        self.node(frame).map(|node| &node.permissions_policy)
     }
 
     /// What `frame`'s document is sandboxed by, as it last committed; none
@@ -1744,6 +1777,20 @@ impl FrameTree {
         sandbox: SandboxFlags,
         policy_container: PolicyContainer,
     ) {
+        let default_policy = {
+            let parent_policy = self
+                .node(frame)
+                .and_then(|node| node.parent)
+                .and_then(|parent| self.node(parent))
+                .map(|parent| &parent.permissions_policy);
+            let container = self.pending_container_policy(frame);
+            PermissionsPolicy::create_from_parent(
+                parent_policy,
+                container,
+                Vec::new(),
+                origin.origin.clone(),
+            )
+        };
         if let Some(node) = self.node_mut(frame) {
             node.committing.push(Committing {
                 navigation_id,
@@ -1752,8 +1799,28 @@ impl FrameTree {
                 origin,
                 sandbox,
                 policy_container,
+                permissions_policy: default_policy,
                 loader: None,
             });
+        }
+    }
+
+    /// Records the browser-computed [`PermissionsPolicy`] for an already
+    /// recorded committing navigation entry on `frame`.
+    pub(crate) fn set_committing_permissions_policy(
+        &mut self,
+        frame: FrameTreeNodeId,
+        local_token: LocalFrameToken,
+        navigation_id: u64,
+        permissions_policy: PermissionsPolicy,
+    ) {
+        if let Some(node) = self.node_mut(frame)
+            && let Some(entry) =
+                node.committing.iter_mut().rev().find(|sent| {
+                    sent.navigation_id == navigation_id && sent.local_token == local_token
+                })
+        {
+            entry.permissions_policy = permissions_policy;
         }
     }
 
@@ -1876,11 +1943,11 @@ impl FrameTree {
             }
         };
 
-        let (origin, sandbox, policy_container, committed_loader, parent) = {
+        let (origin, sandbox, policy_container, permissions_policy, committed_loader, parent) = {
             let Some(node) = self.node_mut(frame) else {
                 return Err(BadMessageReason::CommitOfUnknownFrame);
             };
-            let (origin, sandbox, policy_container, committed_loader) =
+            let (origin, sandbox, policy_container, permissions_policy, committed_loader) =
                 if navigation_id == protocol::renderer::RENDERER_COMMIT {
                     let javascript = url
                         .split_once(':')
@@ -1889,13 +1956,13 @@ impl FrameTree {
                         return Err(BadMessageReason::CommitOfNoNavigation);
                     }
                     // A `javascript:` URL's document is sandboxed as the one it
-                    // replaces, and has its policy container (Chromium's
-                    // frame keeps its `PolicyContainerHost`): its opener
-                    // policy, its top-level document's if of its origin.
+                    // replaces, and has its policy container and permissions
+                    // policy (Chromium's frame keeps its `PolicyContainerHost`).
                     (
                         CommittedOrigin::opaque(),
                         node.sandbox,
                         node.policy_container,
+                        node.permissions_policy.clone(),
                         None,
                     )
                 } else {
@@ -1926,6 +1993,7 @@ impl FrameTree {
                         sent.origin,
                         sent.sandbox,
                         sent.policy_container,
+                        sent.permissions_policy,
                         sent.loader,
                     )
                 };
@@ -1933,6 +2001,7 @@ impl FrameTree {
                 origin,
                 sandbox,
                 policy_container,
+                permissions_policy,
                 committed_loader,
                 node.parent,
             )
@@ -1955,6 +2024,7 @@ impl FrameTree {
             node.local = origin.local;
             node.sandbox = sandbox;
             node.policy_container = policy_container;
+            node.permissions_policy = permissions_policy;
             node.url = Some(url.to_owned());
             node.committed_real_load |= crate::loader::about_path(url) != Some("blank");
             node.current_loader = committed_loader;
@@ -2086,6 +2156,10 @@ impl FrameTree {
     /// Returns `Ok(None)` if `parent` was just swapped out (`LocalLookup::Retired`),
     /// `Err(FrameParentUnknown)` if `parent` is unknown or owned by another
     /// renderer, or `Err(FrameTokenInUse)` if `frame` is already in use.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "creating a child frame carries renderer, parent, token, name, script flag, sandbox, and container policy"
+    )]
     pub(crate) fn add_child_from(
         &mut self,
         renderer: RendererId,
@@ -2094,6 +2168,7 @@ impl FrameTree {
         name: &str,
         created_by_script: bool,
         sandbox: SandboxFlags,
+        container_policy: &WireContainerPolicy,
     ) -> Result<Option<FrameTreeNodeId>, BadMessageReason> {
         if self.by_local.contains_key(&frame) || self.retired_child_tokens.contains_key(&frame) {
             return Err(BadMessageReason::FrameTokenInUse);
@@ -2105,11 +2180,19 @@ impl FrameTree {
                 return Err(BadMessageReason::FrameParentUnknown);
             }
         };
+        let parsed_container_policy = {
+            let Some(parent_node) = self.node(parent_id) else {
+                return Err(BadMessageReason::FrameParentUnknown);
+            };
+            container_policy
+                .to_site(&parent_node.origin)
+                .map_err(|_| BadMessageReason::InvalidFramePolicy)?
+        };
         let unique_name =
             crate::unique_name::for_new_child(self, parent_id, name, created_by_script);
         let id = FrameTreeNodeId::new();
         let top = (self.root_node.origin.clone(), self.opener_policy(self.root));
-        let (child_host, origin, sandbox, policy_container) = {
+        let (child_host, origin, sandbox, policy_container, permissions_policy) = {
             let Some(node) = self.node_mut(parent_id) else {
                 return Err(BadMessageReason::FrameParentUnknown);
             };
@@ -2141,7 +2224,19 @@ impl FrameTree {
                 },
                 ..node.policy_container
             };
-            (child_host, origin, sandbox, policy_container)
+            let permissions_policy = PermissionsPolicy::create_from_parent(
+                Some(&node.permissions_policy),
+                &parsed_container_policy,
+                Vec::new(),
+                origin.origin.clone(),
+            );
+            (
+                child_host,
+                origin,
+                sandbox,
+                policy_container,
+                permissions_policy,
+            )
         };
         let storage_key = self.storage_key_in(Some(parent_id), &origin.origin);
         // Same-process child frames share the same 128-bit identity for DevTools.
@@ -2160,6 +2255,8 @@ impl FrameTree {
         name.clone_into(&mut child.name);
         child.pending_sandbox = sandbox;
         child.sandbox = sandbox;
+        child.pending_container_policy = parsed_container_policy;
+        child.permissions_policy = permissions_policy;
         child.policy_container = policy_container;
         self.descendants.insert(id, child);
         self.by_local.insert(frame, id);
@@ -2184,7 +2281,15 @@ impl FrameTree {
             .node_of_local(parent)
             .and_then(|id| self.host(id))
             .map_or_else(|| self.root_host().renderer_id(), FrameHost::renderer_id);
-        match self.add_child_from(renderer, parent, frame, name, created_by_script, sandbox)? {
+        match self.add_child_from(
+            renderer,
+            parent,
+            frame,
+            name,
+            created_by_script,
+            sandbox,
+            &WireContainerPolicy::empty(),
+        )? {
             Some(id) => Ok(id),
             None => Err(BadMessageReason::FrameParentUnknown),
         }
@@ -2373,6 +2478,8 @@ impl FrameTree {
             origin
         };
         node.storage_key = StorageKey::first_party(&origin.origin);
+        node.permissions_policy =
+            PermissionsPolicy::create_from_parent(None, &[], Vec::new(), origin.origin.clone());
         node.origin = origin.origin;
         node.local = origin.local;
     }
@@ -2610,17 +2717,19 @@ mod tests {
         let f3 = add(&mut tree, f1, 3, "", false, SandboxFlags::NONE).unwrap();
         assert_eq!(tree.sandbox(f3), scripts);
         let forms = parse("allow-same-origin allow-scripts").flags;
-        tree.set_frame_policy(f3, forms).unwrap();
+        let empty = WireContainerPolicy::empty();
+        tree.set_frame_policy(f3, forms, &empty).unwrap();
         assert_eq!(tree.pending_sandbox(f3), forms | scripts);
         assert_eq!(tree.sandbox(f3), scripts, "the next document's");
-        tree.set_frame_policy(f1, SandboxFlags::NONE).unwrap();
+        tree.set_frame_policy(f1, SandboxFlags::NONE, &empty)
+            .unwrap();
         assert_eq!(tree.pending_sandbox(f1), SandboxFlags::NONE);
         assert_eq!(
-            tree.set_frame_policy(root, all),
+            tree.set_frame_policy(root, all, &empty),
             Err(BadMessageReason::FramePolicyOfUnknownFrame)
         );
         assert_eq!(
-            tree.set_frame_policy(FrameTreeNodeId(999_999), all),
+            tree.set_frame_policy(FrameTreeNodeId(999_999), all, &empty),
             Err(BadMessageReason::FramePolicyOfUnknownFrame)
         );
     }
@@ -3247,7 +3356,15 @@ mod tests {
         assert_eq!(tree.lookup_local(r1, l1), Some(LocalLookup::Retired));
         assert_eq!(tree.lookup_local(r2, l1), None);
         assert_eq!(
-            tree.add_child_from(r1, local(0), l1, "dup", false, SandboxFlags::NONE),
+            tree.add_child_from(
+                r1,
+                local(0),
+                l1,
+                "dup",
+                false,
+                SandboxFlags::NONE,
+                &WireContainerPolicy::empty(),
+            ),
             Err(BadMessageReason::FrameTokenInUse)
         );
         tree.clear_retired_tokens_for(r1);
@@ -3715,7 +3832,15 @@ mod tests {
 
         // A-B-A grandchild A2 (`lr_a2` back in r1!) with proxy in r2.
         let child_a2 = tree
-            .add_child_from(r2, lr_b, local(21), "a2", false, SandboxFlags::NONE)
+            .add_child_from(
+                r2,
+                lr_b,
+                local(21),
+                "a2",
+                false,
+                SandboxFlags::NONE,
+                &WireContainerPolicy::empty(),
+            )
             .unwrap()
             .unwrap();
         let lr_a2 = local(30);

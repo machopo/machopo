@@ -526,6 +526,9 @@ pub struct ElementData {
     /// browsing context's window (`contentDocument` is null then, while
     /// attribute changes and removal still tell the frame client).
     pub(crate) content_frame: Member<crate::frame_tree::Frame>,
+    /// An `<iframe>`'s `[SameObject]` `permissionsPolicy` JS reflector, lazily
+    /// allocated on first access.
+    pub(crate) permissions_policy: Member<crate::PermissionsPolicy>,
     /// A script element's external script waiting for its turn, if it
     /// waits for no parser (`script`).
     pub(crate) script: Member<crate::script::PendingScript>,
@@ -604,6 +607,7 @@ impl<'gc> Cx<'_, 'gc> {
                 style_declaration: None,
                 svg_class_name: None,
                 content_frame: None,
+                permissions_policy: None,
                 attr_nodes: None,
                 attribute_map: None,
                 inline_style: External::new(Cell::new(None)),

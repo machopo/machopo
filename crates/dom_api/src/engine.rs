@@ -217,16 +217,18 @@ pub trait FrameClient {
     /// for what DevTools has queued of it to go first.
     fn child_frame_created(&mut self, made: &ChildFrameMade<'_>, dom: &dom::Dom);
 
-    /// Child frame `frame`'s iframe's `sandbox` flags are `sandbox` now
-    /// (Blink's `LocalFrameClient`'s frame policy changing, which content
-    /// tells the browser as `DidChangeFramePolicy`): for its next
-    /// navigation. Nothing by default.
+    /// Child frame `frame`'s iframe's `sandbox` flags and parsed `<iframe allow>`
+    /// container policy are `sandbox` and `container_policy` now (Blink's
+    /// `LocalFrameClient`'s frame policy changing, which content tells the
+    /// browser as `DidChangeFramePolicy`): for its next navigation. Nothing by
+    /// default.
     fn frame_policy_changed(
         &mut self,
         frame: crate::FrameToken,
         sandbox: protocol::sandbox::SandboxFlags,
+        container_policy: protocol::permissions_policy::WireContainerPolicy,
     ) {
-        let _ = (frame, sandbox);
+        let _ = (frame, sandbox, container_policy);
     }
 
     /// Local frame `frame`'s active document updated its referrer policy via
@@ -496,6 +498,8 @@ pub struct ChildFrameMade<'a> {
     pub stack: Option<&'a str>,
     /// Its iframe's `sandbox` flags then (its own, not its parent's).
     pub sandbox: protocol::sandbox::SandboxFlags,
+    /// Its iframe's parsed `<iframe allow>` container policy then.
+    pub container_policy: &'a protocol::permissions_policy::WireContainerPolicy,
 }
 
 /// An iframe's navigation of its frame, as the engine tells its host's

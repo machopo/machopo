@@ -1817,6 +1817,48 @@
         }
       })();
     </script>
+    <div class="script" id="permissions-policy-demo">
+      <p>Permissions Policy: <code>document.permissionsPolicy</code>,
+         <code>HTMLIFrameElement.allow</code>, and <code>iframe.permissionsPolicy</code>
+         control feature delegation across frames (<code>geolocation</code>,
+         <code>screen-wake-lock</code>, <code>cross-origin-isolated</code>, and
+         <code>sync-xhr</code>).</p>
+      <p><button id="pp-check-btn" type="button">Check permissions policy</button></p>
+      <p id="pp-note">Permissions policy not checked yet.</p>
+    </div>
+    <script>
+      (() => {
+        const note = document.getElementById("pp-note");
+        document.getElementById("pp-check-btn").addEventListener("click", () => {
+          const feats = document.permissionsPolicy.features().join(",");
+          const f = document.createElement("iframe");
+          f.style.display = "none";
+          f.allow = "sync-xhr 'none'";
+          const allowRefl = f.allow === f.getAttribute("allow");
+          const framePol = f.permissionsPolicy.allowsFeature("sync-xhr");
+          const onMsg = (event) => {
+            if (event.source !== f.contentWindow || !event.data || event.data.type !== "pp-demo") {
+              return;
+            }
+            window.removeEventListener("message", onMsg);
+            f.remove();
+            note.textContent =
+              `features=${feats}, allowRefl=${allowRefl}, framePol=${framePol}, ` +
+              `child=${event.data.sx}:${event.data.err}`;
+          };
+          window.addEventListener("message", onMsg);
+          f.srcdoc =
+            "<script>" +
+            "let err = 'none';" +
+            "const x = new XMLHttpRequest();" +
+            "x.open('GET', 'data:text/plain,ok', false);" +
+            "try { x.send(); } catch (e) { err = e.name; }" +
+            "parent.postMessage({ type: 'pp-demo', sx: document.permissionsPolicy.allowsFeature('sync-xhr'), err }, '*');" +
+            "</scr" + "ipt>";
+          document.body.appendChild(f);
+        });
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

@@ -435,10 +435,12 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
             name: "evil".into(),
             created_by_script: true,
             sandbox: SandboxFlags::NONE,
+            container_policy: protocol::permissions_policy::WireContainerPolicy::empty(),
         },
         RendererHostMsg::DidChangeFramePolicy {
             frame: FrameToken::Local(child_token),
             sandbox: SandboxFlags::ALL,
+            container_policy: protocol::permissions_policy::WireContainerPolicy::empty(),
         },
         RendererHostMsg::DidChangeSrcDoc {
             frame: FrameToken::Local(child_token),
@@ -2407,6 +2409,7 @@ fn parent_navigation_and_owner_ops_using_retired_child_token_succeed_while_swap_
         &RendererHostMsg::DidChangeFramePolicy {
             frame: FrameToken::Local(old_local_two),
             sandbox: SandboxFlags::SCRIPTS,
+            container_policy: protocol::permissions_policy::WireContainerPolicy::empty(),
         },
     );
 

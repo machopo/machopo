@@ -1045,6 +1045,11 @@ pub enum RendererMsg {
         /// The committed document's initial referrer policy from its
         /// `PolicyContainer` (Chromium's `PolicyContainerPolicies::referrer_policy`).
         referrer_policy: crate::network::ReferrerPolicy,
+        /// The committed document's browser-authoritative Permissions Policy
+        /// (`inherited_bits` + document's own parsed HTTP `Permissions-Policy`
+        /// header declarations; Chromium's `PolicyContainerPolicies` /
+        /// `CommitNavigationParams`).
+        permissions_policy: crate::permissions_policy::WirePermissionsPolicy,
     },
     /// `URLLoaderClient::OnComplete` of the load of the document navigation
     /// `navigation_id` committed in `frame`, which hadn't ended when it
@@ -2067,14 +2072,22 @@ pub enum RendererHostMsg {
         /// `CreateChildFrame`): what its documents are sandboxed by, with
         /// its parent's.
         sandbox: crate::sandbox::SandboxFlags,
+        /// Its iframe's parsed `<iframe allow>` container policy then
+        /// (Chromium's `FramePolicy::container_policy`), bounded and validated
+        /// by the browser (`BadMessageReason::InvalidFramePolicy` on violation).
+        container_policy: crate::permissions_policy::WireContainerPolicy,
     },
     /// `FrameHost::DidChangeFramePolicy`: child frame `frame`'s iframe's
-    /// `sandbox` flags are `sandbox` now; the browser keeps them for the
+    /// `sandbox` flags and parsed `<iframe allow>` container policy are now
+    /// `sandbox` and `container_policy`; the browser keeps them for the
     /// frame's next navigation (HTML: a change counts from then on). A
-    /// frame not in the browser's tree is a bad message.
+    /// frame not in the browser's tree or an invalid container policy is a
+    /// bad message.
+    /// @boundary size=bounded; retain=frame-tree; auth=frame-owner
     DidChangeFramePolicy {
         frame: crate::FrameToken,
         sandbox: crate::sandbox::SandboxFlags,
+        container_policy: crate::permissions_policy::WireContainerPolicy,
     },
     /// `PolicyContainerHost::SetReferrerPolicy`: `frame`'s active document
     /// applied a `<meta name="referrer">` element; the browser updates the

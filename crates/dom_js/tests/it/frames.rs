@@ -1735,6 +1735,7 @@ impl dom_api::FrameClient for Client {
             created_by_script,
             stack,
             sandbox,
+            container_policy: _,
         } = *made;
         let stack = if stack.is_some() {
             " with its stack"
@@ -1751,7 +1752,12 @@ impl dom_api::FrameClient for Client {
         ));
     }
 
-    fn frame_policy_changed(&mut self, frame: dom_api::FrameToken, sandbox: dom_api::SandboxFlags) {
+    fn frame_policy_changed(
+        &mut self,
+        frame: dom_api::FrameToken,
+        sandbox: dom_api::SandboxFlags,
+        _container_policy: protocol::permissions_policy::WireContainerPolicy,
+    ) {
         let frame = match frame {
             dom_api::FrameToken::Local(token) => token.to_string(),
             dom_api::FrameToken::Remote(token) => format!("remote:{token}"),

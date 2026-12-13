@@ -3760,6 +3760,16 @@ impl WebContents {
             navigation_type,
             sandbox,
         );
+        let mut container_policy = self.frame_tree.pending_container_policy(frame).to_vec();
+        // Per W3C Permissions Policy §7.3, `'src'` on an opaque-origin iframe
+        // (`matches_opaque_src`) applies only to container-initiated loads or
+        // reloads of the same URL, not after the frame navigates itself elsewhere.
+        if asked.initiator == Some(frame) && self.frame_tree.url(frame) != Some(url.as_str()) {
+            for decl in &mut container_policy {
+                decl.allowlist.matches_opaque_src = false;
+            }
+        }
+        commit_params.set_container_policy(container_policy);
         commit_params.set_saved_history(saved_history);
         commit_params.set_browser_initiated(!asked.renderer_initiated && asked.elsewhere.is_none());
         if let Some(host) = asked.initiator.and_then(|node| self.frame_tree.host(node)) {
@@ -5371,18 +5381,37 @@ impl WebContents {
         // is its own, not the one before's.
         let mut loader_params = self.frame_tree.loader_params(frame, &origin.origin);
         loader_params.isolation = self.isolation_of(frame, &document, &origin);
+        // Browser-authoritative Permissions Policy for this document (W3C §7.3,
+        // Chromium's `RenderFrameHostImpl::CommitNavigation`): computed from
+        // its parent's committed policy, its snapshotted `<iframe allow>`
+        // container policy, its own HTTP `Permissions-Policy` header, and its
+        // final committed origin (including sandboxed opaque origins).
+        let header_policy = document
+            .permissions_policy_header
+            .as_deref()
+            .map_or_else(Vec::new, |raw| {
+                site::permissions_policy::parse_header_value(raw, &origin.origin)
+            });
+        let parent_policy = self
+            .frame_tree
+            .parent(frame)
+            .and_then(|parent| self.frame_tree.permissions_policy(parent));
+        let permissions_policy = site::PermissionsPolicy::create_from_parent(
+            parent_policy,
+            params.container_policy(),
+            header_policy,
+            origin.origin.clone(),
+        );
         // Its realm's cross-origin isolated capability: of an isolated
-        // group, and allowed `cross-origin-isolated` by its default
-        // allowlist (`self`): it and each frame above it of one origin
-        // (Chromium's `LocalDOMWindow::CrossOriginIsolatedCapability`, by
-        // the permissions policy a frame without `allow` has).
+        // group, and allowed `cross-origin-isolated` by its Permissions Policy
+        // (Chromium's `LocalDOMWindow::CrossOriginIsolatedCapability`).
         params.set_cross_origin_isolated(
             loader_params.isolation.is_some()
-                && self
-                    .frame_tree
-                    .ancestor_origins(frame)
-                    .iter()
-                    .all(|(_, ancestor)| *ancestor == origin.origin),
+                && permissions_policy
+                    .is_feature_enabled(site::PermissionsPolicyFeature::CrossOriginIsolated),
+        );
+        params.set_permissions_policy(
+            protocol::permissions_policy::WirePermissionsPolicy::from_site(&permissions_policy),
         );
         params.set_is_secure_context(document.policy_container.is_web_secure_context);
         loader_params.policy_container = document.policy_container;
@@ -5423,6 +5452,12 @@ impl WebContents {
             navigation_id,
             target_handle.id(),
             loader,
+        );
+        self.frame_tree.set_committing_permissions_policy(
+            frame,
+            local_frame,
+            navigation_id,
+            permissions_policy,
         );
         let before = self.frame_tree.take_any_document_load(frame);
         let place = self.controller.commit_place(navigation_id);
@@ -6082,6 +6117,20 @@ impl WebContents {
         } else {
             net::origin_agent_cluster::parse(&head.headers)
         };
+        let permissions_policy_header = if inherited_policy_container.is_some() {
+            None
+        } else {
+            let values = head.headers.iter().filter_map(|(name, value)| {
+                if name.eq_ignore_ascii_case("permissions-policy") {
+                    let trimmed = value.trim();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                } else {
+                    None
+                }
+            });
+            let combined = site::structured_headers::join_header_values(values);
+            (!combined.is_empty()).then_some(combined)
+        };
         let document = CommittedDocument {
             url: head.url,
             mime_type: head.mime_type,
@@ -6094,6 +6143,7 @@ impl WebContents {
             error_page: false,
             policy_container,
             origin_agent_cluster_header,
+            permissions_policy_header,
             referrer: head.effective_referrer.unwrap_or_default(),
             request_referrer_policy,
             is_post,
@@ -6246,6 +6296,7 @@ impl WebContents {
                     },
                     origin_agent_cluster_header:
                         net::origin_agent_cluster::OriginAgentClusterValue::Absent,
+                    permissions_policy_header: None,
                     referrer: head.effective_referrer.unwrap_or_default(),
                     request_referrer_policy,
                     is_post: false,
@@ -8967,6 +9018,7 @@ impl WebContents {
                 name,
                 created_by_script,
                 sandbox,
+                container_policy,
             } => {
                 match self.frame_tree.add_child_from(
                     renderer,
@@ -8975,13 +9027,18 @@ impl WebContents {
                     name,
                     *created_by_script,
                     *sandbox,
+                    container_policy,
                 ) {
                     Ok(Some(node)) => self.create_proxies_for_child_frame(hosts, node),
                     Ok(None) => {}
                     Err(reason) => self.received_bad_message_from(hosts, renderer, reason),
                 }
             }
-            RendererHostMsg::DidChangeFramePolicy { frame, sandbox } => {
+            RendererHostMsg::DidChangeFramePolicy {
+                frame,
+                sandbox,
+                container_policy,
+            } => {
                 let node = match self.frame_tree.resolve_owner_child_token(
                     renderer,
                     *frame,
@@ -8991,7 +9048,10 @@ impl WebContents {
                     Ok(None) => return,
                     Err(reason) => return self.received_bad_message_from(hosts, renderer, reason),
                 };
-                if let Err(reason) = self.frame_tree.set_frame_policy(node, *sandbox) {
+                if let Err(reason) =
+                    self.frame_tree
+                        .set_frame_policy(node, *sandbox, container_policy)
+                {
                     self.received_bad_message_from(hosts, renderer, reason);
                 }
             }
@@ -9945,6 +10005,7 @@ mod tests {
                 "one",
                 false,
                 SandboxFlags::NONE,
+                &protocol::permissions_policy::WireContainerPolicy::empty(),
             )
             .unwrap()
             .unwrap();
@@ -9981,6 +10042,7 @@ mod tests {
                 "two",
                 false,
                 SandboxFlags::NONE,
+                &protocol::permissions_policy::WireContainerPolicy::empty(),
             )
             .unwrap()
             .unwrap();
@@ -10078,6 +10140,7 @@ mod tests {
                 "child",
                 false,
                 SandboxFlags::NONE,
+                &protocol::permissions_policy::WireContainerPolicy::empty(),
             )
             .unwrap()
             .unwrap();
@@ -10220,6 +10283,7 @@ mod tests {
                 "child",
                 false,
                 SandboxFlags::NONE,
+                &protocol::permissions_policy::WireContainerPolicy::empty(),
             )
             .unwrap()
             .unwrap();

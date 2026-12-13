@@ -8029,6 +8029,20 @@ impl ObjectType for dom::ValidityState {
     }
 }
 
+impl ObjectType for dom::PermissionsPolicy {
+    type Ref<'gc> = Gc<'gc, dom::PermissionsPolicy>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::PermissionsPolicy>(cx)
+            .expect("the front end's checks: `this` is a PermissionsPolicy")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::PermissionsPolicy(object)
+    }
+}
+
 impl ObjectType for dom::CssStyleDeclaration {
     type Ref<'gc> = Gc<'gc, dom::CssStyleDeclaration>;
 
@@ -10283,6 +10297,7 @@ pub fn realm_document<'gc>(cx: &dom::Cx<'_, 'gc>, object: ObjectRef<'gc>) -> Opt
         ObjectRef::DomTokenList(list) => cx.token_list_element(list),
         ObjectRef::DomStringMap(map) => cx.dataset_element(map),
         ObjectRef::ValidityState(state) => cx.validity_state_element(state),
+        ObjectRef::PermissionsPolicy(policy) => cx.permissions_policy_owner(policy),
         ObjectRef::CssStyleDeclaration(declaration) => {
             match cx.style_declaration_owner(declaration) {
                 dom::DeclarationOwner::Element(element)
@@ -10561,6 +10576,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::DomTokenList(_) => const { crate::declare::interface_index("DOMTokenList") },
         ObjectRef::DomStringMap(_) => const { crate::declare::interface_index("DOMStringMap") },
         ObjectRef::ValidityState(_) => const { crate::declare::interface_index("ValidityState") },
+        ObjectRef::PermissionsPolicy(_) => {
+            const { crate::declare::interface_index("PermissionsPolicy") }
+        }
         ObjectRef::NamedNodeMap(_) => const { crate::declare::interface_index("NamedNodeMap") },
         ObjectRef::DomParser(_) => const { crate::declare::interface_index("DOMParser") },
         ObjectRef::TextDecoder(_) => const { crate::declare::interface_index("TextDecoder") },

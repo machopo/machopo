@@ -78,10 +78,10 @@ use crate::{
     eventsource, fetch, file_reader, focus, font_loading, form_data, forms, frame, frame_ops,
     geolocation, geometry, handlers, headers, history, html, hyperlink, idle, image, indexed_db,
     intersection_observer, location, markup, media_query_list, menu_list, message,
-    mutation_observer, navigator, node, parent_node, performance, popover, query, range, reflect,
-    request, resize_observer, response, screen, script, scroll, select, selection, shadow_root,
-    slot, storage, svg, svg_geometry, table, text_control, text_encoding, timer, token_list,
-    traversal, ui_event, url, validity, wake_lock, websocket, window,
+    mutation_observer, navigator, node, parent_node, performance, permissions_policy, popover,
+    query, range, reflect, request, resize_observer, response, screen, script, scroll, select,
+    selection, shadow_root, slot, storage, svg, svg_geometry, table, text_control, text_encoding,
+    timer, token_list, traversal, ui_event, url, validity, wake_lock, websocket, window,
     window_or_worker_global_scope, worker, xhr,
 };
 
@@ -2251,6 +2251,7 @@ crate::declare! {
         #[window]
         method parseHTMLUnsafe(html: DomString) -> NewObject<Document> = markup::parse_html_unsafe;
         attribute implementation: DOMImplementation, get = document::implementation;
+        attribute permissionsPolicy: PermissionsPolicy, get = permissions_policy::document_permissions_policy;
         attribute URL: DomString, get = document::url;
         attribute documentURI: DomString, get = document::url;
         attribute referrer: DomString, get = document::referrer;
@@ -3662,8 +3663,7 @@ crate::declare! {
     interface HTMLUnknownElement : HTMLElement [element html] {
     }
 
-    // HTML's embedded content (`core/html/`): `<img>`.
-    // No `loading`, `sandbox` or `allow`.
+    // HTML's embedded content (`core/html/`): `<iframe>`, `<img>`.
     interface HTMLIFrameElement : HTMLElement [element html iframe] {
         #[ce_reactions]
         attribute src: DomString, get = reflect::url::<{ local::SRC }>, set = reflect::set_string::<{ local::SRC }>;
@@ -3674,6 +3674,8 @@ crate::declare! {
         #[ce_reactions]
         attribute sandbox: DOMTokenList, get = token_list::sandbox, set: DomString = token_list::set_sandbox;
         #[ce_reactions]
+        attribute allow: DomString, get = reflect::string::<{ local::ALLOW }>, set = reflect::set_string::<{ local::ALLOW }>;
+        #[ce_reactions]
         attribute width: DomString, get = reflect::string::<{ local::WIDTH }>, set = reflect::set_string::<{ local::WIDTH }>;
         #[ce_reactions]
         attribute height: DomString, get = reflect::string::<{ local::HEIGHT }>, set = reflect::set_string::<{ local::HEIGHT }>;
@@ -3682,6 +3684,17 @@ crate::declare! {
         attribute referrerPolicy: DomString, get = image::referrer_policy, set = reflect::set_string::<{ local::REFERRERPOLICY }>;
         attribute contentDocument: Option<Document>, get = frame::content_document;
         attribute contentWindow: Option<WindowProxy>, get = frame::content_window;
+        attribute permissionsPolicy: PermissionsPolicy, get = permissions_policy::iframe_permissions_policy;
+    }
+
+    // W3C Permissions Policy §9.1 (Blink's `DOMFeaturePolicy`).
+    interface PermissionsPolicy [type = dom::PermissionsPolicy] {
+        method allowsFeature(feature: DomString, origin?: OptionalString) -> bool =
+            permissions_policy::allows_feature;
+        method features() -> Strings = permissions_policy::features;
+        method allowedFeatures() -> Strings = permissions_policy::allowed_features;
+        method getAllowlistForFeature(feature: DomString) -> Strings =
+            permissions_policy::get_allowlist_for_feature;
     }
 
     interface HTMLImageElement : HTMLElement [element html img] {

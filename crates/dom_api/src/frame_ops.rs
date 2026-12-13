@@ -714,25 +714,58 @@ pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<Node
     // Sandboxed by its iframe's flags and its parent's document's, its
     // initial `about:blank` too (the browser adds the parent's to what it
     // is told: the iframe's alone).
-    let (own_sandbox, sandbox, parent_has_domain, parent_referrer_policy) =
-        host.with_frames(|_, dom| {
-            dom.read(|cx| {
-                let owner = owner.get(cx.gc);
-                let parent = cx.document_of(owner);
-                let own = crate::iframe_sandbox(cx, owner);
-                (
-                    own,
-                    own | crate::document_sandbox(cx, parent),
-                    cx.has_document_domain(parent),
-                    cx.document_referrer_policy(parent),
-                )
-            })
-        });
+    let (
+        owner_id,
+        own_sandbox,
+        sandbox,
+        parent_has_domain,
+        parent_referrer_policy,
+        parsed_container_policy,
+        wire_container_policy,
+        initial_coi_allowed,
+    ) = host.with_frames(|_, dom| {
+        dom.read(|cx| {
+            let owner = owner.get(cx.gc);
+            let parent = cx.document_of(owner);
+            let own = crate::iframe_sandbox(cx, owner);
+            let sandbox = own | crate::document_sandbox(cx, parent);
+            let parsed_container = crate::permissions_policy::iframe_container_policy(cx, owner);
+            let wire_container = if parsed_container.is_empty() {
+                protocol::permissions_policy::WireContainerPolicy::empty()
+            } else {
+                protocol::permissions_policy::WireContainerPolicy::from_site(&parsed_container)
+            };
+            let parent_policy = cx.document_permissions_policy(parent);
+            let initial_origin = if sandbox.contains(crate::SandboxFlags::ORIGIN) {
+                url::Origin::new_opaque()
+            } else {
+                cx.document_origin(parent)
+                    .unwrap_or_else(url::Origin::new_opaque)
+            };
+            let initial_policy = site::PermissionsPolicy::create_from_parent(
+                Some(&parent_policy),
+                &parsed_container,
+                Vec::new(),
+                initial_origin,
+            );
+            (
+                cx.node_id(owner),
+                own,
+                sandbox,
+                cx.has_document_domain(parent),
+                cx.document_referrer_policy(parent),
+                parsed_container,
+                wire_container,
+                initial_policy
+                    .is_feature_enabled(site::PermissionsPolicyFeature::CrossOriginIsolated),
+            )
+        })
+    });
     let opaque = sandbox.contains(crate::SandboxFlags::ORIGIN);
     // Its initial `about:blank`'s origin, its parent's; a new opaque one
     // sandboxed so.
     let (realm, document) = host.create_window_realm(
-        cross_origin_isolated,
+        cross_origin_isolated && initial_coi_allowed,
         is_secure_context,
         None,
         RealmOrigin::inherited(opaque, parent_has_domain, parent),
@@ -765,6 +798,7 @@ pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<Node
         });
         let parent_token = frames.token(dom, parent);
         let parent_devtools = frames.devtools_token(dom, parent);
+        frames.record_sent_frame_policy(owner_id, own_sandbox, wire_container_policy.clone());
         if let (Some(parent_token), Some(parent_devtools)) = (parent_token, parent_devtools)
             && let Some(client) = frames
                 .local_root_data_mut(local_root)
@@ -779,6 +813,7 @@ pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<Node
                     created_by_script,
                     stack: stack.as_deref(),
                     sandbox: own_sandbox,
+                    container_policy: &wire_container_policy,
                 },
                 dom,
             );
@@ -800,6 +835,17 @@ pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<Node
             // own has no other's.
             crate::frame::commit_document(cx, doc, Some("about:blank"), sandbox, Some(parent_doc));
             cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(parent_doc));
+            let parent_policy = cx.document_permissions_policy(parent_doc);
+            let child_origin = cx
+                .document_origin(doc)
+                .unwrap_or_else(url::Origin::new_opaque);
+            let child_policy = site::PermissionsPolicy::create_from_parent(
+                Some(&parent_policy),
+                &parsed_container_policy,
+                Vec::new(),
+                child_origin,
+            );
+            cx.set_document_permissions_policy(doc, child_policy);
             // Its browsing context's name: its iframe's `name` attribute
             // as made.
             if let Some(frame) = cx.frame(id.0) {
@@ -1042,6 +1088,17 @@ pub fn swap_remote_to_local<H: FrameHost>(
             // own has no other's.
             crate::frame::commit_document(cx, doc, Some("about:blank"), sandbox, Some(parent_doc));
             cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(parent_doc));
+            let parent_policy = cx.document_permissions_policy(parent_doc);
+            let child_origin = cx
+                .document_origin(doc)
+                .unwrap_or_else(url::Origin::new_opaque);
+            let child_policy = site::PermissionsPolicy::create_from_parent(
+                Some(&parent_policy),
+                &[],
+                Vec::new(),
+                child_origin,
+            );
+            cx.set_document_permissions_policy(doc, child_policy);
             crate::fill_initial_about_blank(cx, doc);
             if let Some(shown) = cx.frame(id.0) {
                 cx.set_frame_document(shown, doc);
@@ -1220,13 +1277,15 @@ impl WindowRoot {
 }
 
 impl<E: FrameEngine> Frames<E> {
-    /// `owner`'s iframe's `sandbox` flags are `sandbox` now: the host told
-    /// of its local or remote frame, if it has one.
+    /// `owner`'s iframe's `sandbox` flags and container permissions policy are
+    /// now `sandbox` and `container_policy`: the host told of its local or
+    /// remote frame, if it has one.
     pub fn frame_policy_changed(
         &mut self,
         dom: &Dom,
         owner: &NodeRoot,
         sandbox: crate::SandboxFlags,
+        container_policy: protocol::permissions_policy::WireContainerPolicy,
     ) {
         let (owner_id, document) = dom.read(|cx| {
             let owner = owner.get(cx.gc);
@@ -1247,7 +1306,7 @@ impl<E: FrameEngine> Frames<E> {
                 .local_root_data_mut(local_root)
                 .and_then(|data| data.client.as_mut())
             {
-                client.frame_policy_changed(FrameToken::Local(token), sandbox);
+                client.frame_policy_changed(FrameToken::Local(token), sandbox, container_policy);
             }
             return;
         }
@@ -1256,7 +1315,11 @@ impl<E: FrameEngine> Frames<E> {
                 .local_root_data_mut(local_root)
                 .and_then(|data| data.client.as_mut())
         {
-            client.frame_policy_changed(FrameToken::Remote(remote_token), sandbox);
+            client.frame_policy_changed(
+                FrameToken::Remote(remote_token),
+                sandbox,
+                container_policy,
+            );
         }
     }
 

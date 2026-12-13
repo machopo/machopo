@@ -1,7 +1,7 @@
 # RFC 0210：Permissions Policy 與 RFC 8941 Structured Headers 底座
 
 - 開始日期：2026-12-13
-- 狀態：👍 已接受：2026-12-13
+- 狀態：✅ 已完成：2026-12-13
 - 細節：無
 
 ## 摘要
@@ -90,12 +90,12 @@
 - **W3C §7 繼承與查詢演算法（`PermissionsPolicy`）**：
   - `PermissionsPolicy { origin: url::Origin, inherited_bits: u64, header_policy: Vec<ParsedDeclaration> }`。
   - `create_from_parent(parent: Option<&PermissionsPolicy>, container_policy: &[ParsedDeclaration], header_policy: Vec<ParsedDeclaration>, origin: url::Origin) -> PermissionsPolicy`：
-    - 對每個 `feature` 計算 `inherited_for_feature`：
+    - 對每個 `feature` 計算 `inherited_for_feature`（對齊 W3C §7.3 與 Chromium `PermissionsPolicy::InheritedValueForFeature`）：
       - 無 `parent`（頂層文件／popup）→ `true`。
-      - 有 `parent`：先檢查 `parent.is_feature_enabled_for_origin(feature, &parent.origin)` 為假時直接 `false`（父本身被禁，子絕不可擴權）。
-      - 再看 `container_policy` 中有無該 `feature`：
-        - 有宣告 `decl`：若 `!decl.matches(&origin)` 則 `false`；否則若 `origin` 為 opaque（因 `matches_opaque_src` 或 `*` 通過），看父端是否對該 feature 允許 `*` 或父自身允許（符合 Chromium `CreateFromParentPolicy`：若 `decl.matches_opaque_src` 成立且父本身啟用該 feature，則允許；若 `origin` 為 tuple origin 則看 `parent.is_feature_enabled_for_origin(feature, &origin)`）。
-        - 無宣告：若 `origin == parent.origin`（同源）看 `parent.is_feature_enabled_for_origin(feature, &origin)`；若跨源（含 opaque），僅在 `feature.default_allowlist() == DefaultAllowlist::All` 且 `parent.is_feature_enabled_for_origin(feature, &origin)` 時為 `true`（`SelfOnly` 跨源預設 `false`）。
+      - 有 `parent`：若 `!parent.inherited_enabled(feature)` 直接 `false`（祖先已禁用，子樹絕不可擴權）。
+      - 若 `parent` 有顯式 `header_policy` 宣告該 `feature` 且該宣告不匹配 `origin` → `false`（包含父端顯式 `self` 拒絕跨源／opaque，以及父端顯式只列出跨源而略過 `self` 時仍允許該跨源子 frame）。
+      - 若 `container_policy` 有宣告該 `feature`，回傳 `container_decl.matches(&origin)`（其中 opaque origin 須靠 `*` 或 `matches_opaque_src` 匹配）。
+      - 若 `container_policy` 無宣告：依 `feature.default_allowlist()`，`All` → `true`、`SelfOnly` → `origin == parent.origin`。
   - `is_feature_enabled(feature) -> bool`：等同 `is_feature_enabled_for_origin(feature, &self.origin)`。
   - `is_feature_enabled_for_origin(feature, target_origin) -> bool`：
     - 若 `inherited_bits` 對應位元為 `0` → `false`。
@@ -111,8 +111,7 @@
     - `MAX_POLICY_DECLARATIONS: usize = 32`（足敷目前 4 個與未來數十個 feature）
     - `MAX_ALLOWLIST_ORIGINS: usize = 64`（單一 feature allowlist 上限；超限時送端截斷或於解析期截斷，守規矩 renderer 永不觸發 `BadMessage`）
     - `MAX_ORIGIN_PATTERN_BYTES: usize = 256`（單一 origin 序列化字串上限）
-  - `WireOriginPattern { pattern: BoundedString<MAX_ORIGIN_PATTERN_BYTES> }`（或結構化 `scheme`/`host`/`port`/`has_subdomain_wildcard`，送收兩端均以 `OriginWithPossibleWildcards::parse` 驗證，不信任非法字串）
-  - `WirePolicyDeclaration { feature: u8, matches_all: bool, matches_opaque_src: bool, include_self: bool, origins: BoundedVec<WireOriginPattern, MAX_ALLOWLIST_ORIGINS> }`
+  - `WirePolicyDeclaration { feature: u8, matches_all: bool, matches_opaque_src: bool, matches_self: bool, allowed_origins: BoundedVec<BoundedString<MAX_ORIGIN_PATTERN_BYTES>, MAX_ALLOWLIST_ORIGINS> }`（送收兩端均以 `OriginWithPossibleWildcards::parse` 驗證，不信任非法字串）
   - `WireContainerPolicy { declarations: BoundedVec<WirePolicyDeclaration, MAX_POLICY_DECLARATIONS> }`
   - `WirePermissionsPolicy { inherited_bits: u64, header_declarations: BoundedVec<WirePolicyDeclaration, MAX_POLICY_DECLARATIONS> }`
     - 嚴格遵守規則 9（[RFC 0206](../0206-cross-origin-data-filtering/README.md)）：`CommitNavigation` 下發給子 renderer 的 `WirePermissionsPolicy` 僅含 `inherited_bits`（布林位元）與該文件自己的 `header_declarations`，絕不包含任何父／祖先 frame 的 allowlist origin。
@@ -134,15 +133,15 @@
 ### 3. DOM、JS 介面與 4 項首批功能接線（`crates/dom`、`crates/dom_api`、`crates/dom_js`、`crates/renderer`）
 
 - **`crates/dom`**：
-  - 在 `crates/dom/build.rs` 確認 `allow` 為固定屬性 atom（`local::ALLOW`）。
-  - `DocumentData`（`crates/dom/src/lib.rs`）新增 `permissions_policy: RefCell<site::PermissionsPolicy>`（不放熱路徑，僅在 commit 與查詢權限政策時讀取）與惰性 `permissions_policy_object: Option<Member<PermissionsPolicyObject>>`。
-  - 新增小型 GC 物件 `dom::PermissionsPolicyObject`（持有來源參照：`Document(Member<Node>)` 或 `IFrame(Member<Node>)`，零額外 heap 樹拷貝；僅對 JS 暴露，不擴充 `dom_wasm` WIT）。
-  - 記錄 `HTMLIFrameElement` 上一次送給 Browser 的 `WireContainerPolicy` 雜湊／快照，確保只在 `allow`、`src`、`srcdoc` 或 `sandbox` 改變且實際解析結果異動時才發送 `DidChangeFramePolicy`。
+  - 在 `crates/dom/fixed_names.txt` 複用既有固定屬性 atom `local::ALLOW`，並在 `crates/dom/src/frame.rs` 新增 `FrameOwnerChange::AllowChanged`。
+  - `DocumentData`（`crates/dom/src/window.rs`）新增 `permissions_policy: site::PermissionsPolicy` 與惰性 `permissions_policy_object: Member<PermissionsPolicy>`，`ElementData` 新增惰性 `permissions_policy: Member<PermissionsPolicy>`。
+  - 新增小型 GC 物件 `dom::PermissionsPolicy`（`crates/dom/src/permissions_policy.rs`，持有 `owner: Member<Node>` 與 `wrapper: JsEdge`，零額外 heap 樹拷貝；僅對 JS 暴露，不擴充 `dom_wasm` WIT）。
+  - 在 `dom_api::Frames::sent_frame_policies` 記錄每個 `<iframe>` 上一次送給 Browser 的 `(SandboxFlags, WireContainerPolicy)` 快照，確保只在 `allow`、`src`、`srcdoc` 或 `sandbox` 改變且實際解析結果異動時才發送 `DidChangeFramePolicy`，並保證於 `SrcChanged`/`SrcdocChanged` 時排在 `BeginNavigation` 之前送出。
 - **`crates/dom_api` 與 `crates/dom_js`**：
   - `HTMLIFrameElement` 新增 `#[ce_reactions] attribute allow: DomString`（標準字串屬性反射）與 `[SameObject] readonly attribute permissionsPolicy: PermissionsPolicy`（JS-only）。
   - `Document` 新增 `[SameObject] readonly attribute permissionsPolicy: PermissionsPolicy`（JS-only）。
   - `interface PermissionsPolicy`（JS-only，依 W3C WebIDL）：
-    - `boolean allowsFeature(DOMString feature, optional DOMString origin)`（若提供 `origin` 且為無效 URL 拋 `TypeError`；未知 `feature` 回 `false`）
+    - `boolean allowsFeature(DOMString feature, optional DOMString origin)`（依 W3C §9.1，若提供 `origin` 且無法解析為 URL，或 `feature` 為未知功能，皆回傳 `false`）
     - `sequence<DOMString> features()`（回傳已註冊的 4 個 feature 名稱）
     - `sequence<DOMString> allowedFeatures()`（回傳對該文件／容器目前允許的 feature 名稱）
     - `sequence<DOMString> getAllowlistForFeature(DOMString feature)`（未知 feature 回空陣列）
@@ -166,7 +165,7 @@
   - 收斂既有 `screen-wake-lock/`（6 支 `wakelock-*-permissions-policy*`）、`xhr/`（2 支 `sync-xhr`）與 `html/cross-origin-embedder-policy/` `.ini`；
   - 納管 `permissions-policy/idlharness.window.js`、`permissions-policy/historical*.html` 與 `geolocation/*permissions-policy*.https.sub.html`。
 - **Demo 與情境測試**：在 `resources/demo.html` 加入 `#permissions-policy-demo` 展示區，並於 `tests/scenarios/` 新增 `permissions-policy.txt`（驗證 `document.permissionsPolicy`、同源與 `srcdoc` `<iframe>` `allow` 委派與 `sync-xhr` 阻擋）。
-- **Mutation test**：三階段各跑針對性 mutation test（涵蓋解析器、繼承單調不擴權、線材檢查、`BadMessage`、以及 4 項功能的政策檢查）；因新增 `dom::PermissionsPolicyObject` GC 物件，merge 回 `main` 後於 CI 手動觸發 `nightly.yml` 驗證 GC。
+- **Mutation test**：三階段各跑針對性 mutation test（涵蓋解析器、繼承單調不擴權、線材檢查、`BadMessage`、以及 4 項功能的政策檢查）；因新增 `dom::PermissionsPolicy` GC 物件，merge 回 `main` 後於 CI 手動觸發 `nightly.yml` 驗證 GC。驗收與測試結果見 [`progress.md`](progress.md)。
 
 ### 分階段
 
@@ -179,7 +178,7 @@
 
 ## 缺點
 
-- 新增一個小型 GC 物件型別 `dom::PermissionsPolicyObject`（僅於腳本存取 `.permissionsPolicy` 時惰性建立，對未存取的頁面零記憶體開銷）。
+- 新增一個小型 GC 物件型別 `dom::PermissionsPolicy`（僅於腳本存取 `.permissionsPolicy` 時惰性建立，對未存取的頁面零記憶體開銷）。
 - `DidCreateChildFrame`、`DidChangeFramePolicy` 與 `CommitNavigation` 線材略微增大（無宣告時各只多 1 個 0 長度 `BoundedVec`／8-byte `u64`）。
 - 由於首批僅註冊真正實作的 4 個 feature，WPT `permissions-policy/` 裡以尚未實作的 `fullscreen`／`camera`／`payment`／`bluetooth` 作為受測 feature 的檔案目前無法直接納管，其核心語義改由 `site`／`browser`／`dom_js`／`shell` 單元與跨行程整合測試及已實作 4 項功能的 WPT 覆蓋。
 - 尚未支援 `Permissions-Policy-Report-Only`、`<iframe allowfullscreen>` 舊布林屬性與已廢棄的 `Feature-Policy` 舊語法。
@@ -217,7 +216,7 @@
 
 ## 待決定
 
-無（核心設計已於 2026-12-13 全數確認；各階段實作時若遇細節分歧再行確認）。
+無。
 
 ## 之後的可能
 

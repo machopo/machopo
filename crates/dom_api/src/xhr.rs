@@ -825,6 +825,15 @@ pub(crate) fn send<'gc, O: OpFront>(
             "Failed to execute 'send' on 'XMLHttpRequest': The object's document is not fully active.",
         ));
     }
+    if synchronous
+        && let Some(doc) = owner_doc
+        && !cx.document_allows_feature(doc, site::PermissionsPolicyFeature::SyncXhr)
+    {
+        return Err(dom_error(
+            ExceptionName::Network,
+            "Failed to execute 'send' on 'XMLHttpRequest': Synchronous requests are disabled by permissions policy.",
+        ));
+    }
     let document_id = owner_doc.map(|doc| cx.node_id(doc));
     let origin = match owner_doc {
         Some(doc) => crate::frame::origin(cx, doc),

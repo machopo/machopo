@@ -33,10 +33,9 @@ pub(crate) fn navigator_wake_lock<'gc>(
 
 /// `request(type)` (Blink's `WakeLock::request`): only `screen` (Chrome's
 /// `system` is behind a flag, a `TypeError` without it, as a value no enum
-/// has); rejected at once in a document no browsing context shows, or a
-/// hidden page; else granted, a task after the permission's request. (machopo
-/// has no permissions policy: Chrome's `screen-wake-lock` one rejects a
-/// cross-origin iframe's without `allow`.)
+/// has); rejected at once in a document no browsing context shows, when
+/// `screen-wake-lock` is disallowed by permissions policy, or in a hidden page;
+/// else granted, a task after the permission's request.
 pub(crate) fn request<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, WakeLock>,
@@ -48,9 +47,15 @@ pub(crate) fn request<'gc>(
         )));
     }
     let window = cx.wake_lock_window(this);
-    if !crate::history::is_fully_active(cx, cx.window_document(window)) {
+    let document = cx.window_document(window);
+    if !crate::history::is_fully_active(cx, document) {
         return Err(not_allowed(
             "The document has no associated browsing context",
+        ));
+    }
+    if !cx.document_allows_feature(document, site::PermissionsPolicyFeature::ScreenWakeLock) {
+        return Err(not_allowed(
+            "Access to Screen Wake Lock features is disallowed by permissions policy",
         ));
     }
     if cx.page_hidden(window) {

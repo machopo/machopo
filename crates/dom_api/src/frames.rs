@@ -129,6 +129,16 @@ pub struct Frames<E: FrameEngine> {
     frames: BTreeMap<FrameId, LocalFrame<E>>,
     remote_frames: BTreeMap<FrameId, RemoteFrame>,
     local_roots: BTreeMap<FrameId, LocalRootData<E>>,
+    /// Last `(sandbox, container_policy)` sent to the browser per `<iframe>`
+    /// owner node so `DidChangeFramePolicy` is emitted only when the parsed
+    /// frame policy actually changes.
+    sent_frame_policies: BTreeMap<
+        NodeId,
+        (
+            crate::SandboxFlags,
+            protocol::permissions_policy::WireContainerPolicy,
+        ),
+    >,
 }
 
 impl<E: FrameEngine> Default for Frames<E> {
@@ -143,7 +153,32 @@ impl<E: FrameEngine> Frames<E> {
             frames: BTreeMap::new(),
             remote_frames: BTreeMap::new(),
             local_roots: BTreeMap::new(),
+            sent_frame_policies: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn sent_frame_policy(
+        &self,
+        owner: NodeId,
+    ) -> Option<&(
+        crate::SandboxFlags,
+        protocol::permissions_policy::WireContainerPolicy,
+    )> {
+        self.sent_frame_policies.get(&owner)
+    }
+
+    pub(crate) fn record_sent_frame_policy(
+        &mut self,
+        owner: NodeId,
+        sandbox: crate::SandboxFlags,
+        container_policy: protocol::permissions_policy::WireContainerPolicy,
+    ) {
+        self.sent_frame_policies
+            .insert(owner, (sandbox, container_policy));
+    }
+
+    pub(crate) fn forget_sent_frame_policy(&mut self, owner: NodeId) {
+        self.sent_frame_policies.remove(&owner);
     }
 
     /// The documents of the main frames here of `pages`, in that order.

@@ -54,14 +54,21 @@ pub enum GeolocationStep {
     /// The request was started from a non-secure context and fails immediately
     /// with `PERMISSION_DENIED`.
     InsecureContext(u32),
+    /// The request was disallowed by the document's `geolocation` permissions
+    /// policy and fails immediately with `PERMISSION_DENIED`.
+    PermissionsPolicyDisabled(u32),
 }
+
+const ERROR_REASON_DEFAULT: u8 = 0;
+const ERROR_REASON_INSECURE: u8 = 1;
+const ERROR_REASON_PERMISSIONS_POLICY: u8 = 2;
 
 /// What an error callback gets: its code (`GeolocationPositionError`'s
 /// constants), which its message goes by.
 #[derive(GcObject)]
 pub struct GeolocationPositionError {
     code: Cell<u16>,
-    insecure: Cell<bool>,
+    reason: Cell<u8>,
     wrapper: JsEdge,
 }
 
@@ -264,9 +271,11 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn queue_geolocation_task(&self, geolocation: Gc<'gc, Geolocation>, step: GeolocationStep) {
         let window = self.geolocation_window(geolocation);
         let data = match step {
-            GeolocationStep::Timer(id) => u64::from(id).wrapping_shl(2),
-            GeolocationStep::Permission { answered } => 1 | (u64::from(answered) << 1),
-            GeolocationStep::InsecureContext(id) => 2 | u64::from(id).wrapping_shl(2),
+            GeolocationStep::Timer(id) => u64::from(id).wrapping_shl(3),
+            GeolocationStep::Permission { answered: false } => 1,
+            GeolocationStep::Permission { answered: true } => 2,
+            GeolocationStep::InsecureContext(id) => 3 | u64::from(id).wrapping_shl(3),
+            GeolocationStep::PermissionsPolicyDisabled(id) => 4 | u64::from(id).wrapping_shl(3),
         };
         let document = self.window_document(window);
         self.push_element_task(
@@ -287,7 +296,7 @@ impl<'gc> Cx<'_, 'gc> {
             &sites::OTHER,
             GeolocationPositionErrorInit {
                 code: Cell::new(code),
-                insecure: Cell::new(false),
+                reason: Cell::new(ERROR_REASON_DEFAULT),
                 wrapper: (),
             },
         )
@@ -302,7 +311,22 @@ impl<'gc> Cx<'_, 'gc> {
             &sites::OTHER,
             GeolocationPositionErrorInit {
                 code: Cell::new(code),
-                insecure: Cell::new(true),
+                reason: Cell::new(ERROR_REASON_INSECURE),
+                wrapper: (),
+            },
+        )
+    }
+
+    /// A new `GeolocationPositionError` for a Permissions Policy denial.
+    pub fn create_geolocation_permissions_policy_error(
+        &self,
+        code: u16,
+    ) -> Gc<'gc, GeolocationPositionError> {
+        self.gc.alloc_in(
+            &sites::OTHER,
+            GeolocationPositionErrorInit {
+                code: Cell::new(code),
+                reason: Cell::new(ERROR_REASON_PERMISSIONS_POLICY),
                 wrapper: (),
             },
         )
@@ -316,7 +340,14 @@ impl<'gc> Cx<'_, 'gc> {
         &self,
         error: Gc<'gc, GeolocationPositionError>,
     ) -> bool {
-        error.insecure.get()
+        error.reason.get() == ERROR_REASON_INSECURE
+    }
+
+    pub fn geolocation_position_error_permissions_policy_disabled(
+        &self,
+        error: Gc<'gc, GeolocationPositionError>,
+    ) -> bool {
+        error.reason.get() == ERROR_REASON_PERMISSIONS_POLICY
     }
 
     pub(crate) fn geolocation_wrapper_edge(

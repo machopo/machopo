@@ -8422,3 +8422,103 @@ fn oopif_pixel_nested_aba_resize_and_crash_early_unblock_in_process() {
 fn oopif_pixel_nested_aba_resize_and_crash_early_unblock_multi_process() {
     run_oopif_nested_aba_resize_and_crash_early_unblock(multi_process());
 }
+
+/// Cross-site OOPIF (`a.test` -> `b.test`) Permissions Policy end-to-end:
+/// verifies HTTP `Permissions-Policy` header parsing, `<iframe allow>`
+/// cross-process delegation, monotonic non-escalation (`screen-wake-lock=()`
+/// cannot be re-enabled by `allow="screen-wake-lock *"`), and `sync-xhr`
+/// enforcement across separate renderer processes.
+fn run_oopif_permissions_policy(launcher: RendererLauncher) {
+    let b_srv = server(&[
+        ("/ping", Route::ok("text/plain", "pong")),
+        (
+            "/check",
+            Route::ok(
+                "text/html",
+                r#"<!doctype html><script>
+                const id = new URLSearchParams(location.search).get('id');
+                const pp = document.permissionsPolicy;
+                let syncXhr = 'ok';
+                try {
+                    const x = new XMLHttpRequest();
+                    x.open('GET', '/ping', false);
+                    x.send();
+                    syncXhr = 'status:' + x.status;
+                } catch (e) {
+                    syncXhr = e.name;
+                }
+                parent.postMessage({
+                    id,
+                    geo: pp.allowsFeature('geolocation'),
+                    wl: pp.allowsFeature('screen-wake-lock'),
+                    sx: pp.allowsFeature('sync-xhr'),
+                    syncXhr,
+                }, '*');
+                </script>"#,
+            ),
+        ),
+    ]);
+    let b_origin = b_srv.url_for_host("b.test", "");
+    let b_origin = b_origin.trim_end_matches('/');
+    let b_check_1 = b_srv.url_for_host("b.test", "/check?id=f1");
+    let b_check_2 = b_srv.url_for_host("b.test", "/check?id=f2");
+
+    let top_html = format!(
+        r#"<!doctype html>
+        <iframe id="f1" src="{b_check_1}" allow="geolocation; screen-wake-lock *; sync-xhr 'none'"></iframe>
+        <iframe id="f2" src="{b_check_2}"></iframe>
+        <script>
+        const got = {{}};
+        window.addEventListener('message', (e) => {{
+            got[e.data.id] = `${{e.data.geo}},${{e.data.wl}},${{e.data.sx}},${{e.data.syncXhr}}`;
+            if (got.f1 && got.f2) {{
+                document.title = `DONE:${{got.f1}}|${{got.f2}}`;
+            }}
+        }});
+        </script>"#
+    );
+    let a_srv = server(&[(
+        "/",
+        Route::ok("text/html", top_html).with_header(
+            "Permissions-Policy",
+            &format!(r#"geolocation=(self "{b_origin}"), screen-wake-lock=()"#),
+        ),
+    )]);
+    let a_url = a_srv.url_for_host("a.test", "/");
+
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&a_url);
+    h.until(|view| view.web_contents().title().starts_with("DONE:"));
+
+    assert_eq!(
+        h.view.web_contents().title(),
+        "DONE:true,false,false,NetworkError|false,false,true,status:200"
+    );
+
+    // Confirm both `b.test` iframes live out-of-process from `a.test`.
+    assert_eq!(h.view.hosts().len(), 2);
+    let tree = h.view.web_contents().frame_tree();
+    let root = tree.root();
+    let root_r = tree.renderer_id(root).expect("root renderer");
+    let children = tree.children(root);
+    assert_eq!(children.len(), 2);
+    let child0_r = tree.renderer_id(children[0]).expect("child 0 renderer");
+    let child1_r = tree.renderer_id(children[1]).expect("child 1 renderer");
+    assert_ne!(child0_r, root_r, "b.test child 0 must run out-of-process");
+    assert_eq!(
+        child0_r, child1_r,
+        "same-site b.test children share Process B"
+    );
+
+    h.shutdown();
+}
+
+#[test]
+fn oopif_permissions_policy_in_process() {
+    run_oopif_permissions_policy(in_process());
+}
+
+#[test]
+fn oopif_permissions_policy_multi_process() {
+    run_oopif_permissions_policy(multi_process());
+}

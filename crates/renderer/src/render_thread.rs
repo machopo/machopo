@@ -2532,6 +2532,7 @@ impl RenderThread {
                 origin_source,
                 referrer,
                 referrer_policy,
+                permissions_policy,
             } => {
                 // Adopt browser-exported blob grants before any early return so
                 // detached-root or stale commits release them cleanly.
@@ -2584,6 +2585,7 @@ impl RenderThread {
                     frame_name,
                     referrer,
                     referrer_policy,
+                    permissions_policy,
                 };
                 if let Some(mut active) = self.active_root(target) {
                     active.commit_navigation_body(commit, body.into_bytes(), body_pipe);
@@ -3330,6 +3332,7 @@ impl ActiveRoot<'_> {
             frame_name,
             referrer,
             referrer_policy,
+            permissions_policy,
         } = commit;
         let time_origin = self
             .thread
@@ -3391,6 +3394,7 @@ impl ActiveRoot<'_> {
                 frame_name.as_deref(),
                 &referrer,
                 referrer_policy,
+                &permissions_policy,
             )
         } else {
             let Ok(document_url) = Url::parse(&document_url) else {
@@ -3422,6 +3426,7 @@ impl ActiveRoot<'_> {
                     origin_agent_cluster,
                     referrer: &referrer,
                     referrer_policy,
+                    permissions_policy: &permissions_policy,
                 },
             )
         };
@@ -3503,6 +3508,7 @@ impl ActiveRoot<'_> {
         frame_name: Option<&str>,
         referrer: &str,
         referrer_policy: protocol::network::ReferrerPolicy,
+        permissions_policy: &protocol::permissions_policy::WirePermissionsPolicy,
     ) -> bool {
         if self
             .root
@@ -3538,6 +3544,7 @@ impl ActiveRoot<'_> {
             frame_name,
             referrer,
             referrer_policy,
+            permissions_policy,
         );
         true
     }
@@ -4838,6 +4845,7 @@ mod tests {
             origin_source: None,
             referrer: String::new(),
             referrer_policy: protocol::network::ReferrerPolicy::Default,
+            permissions_policy: protocol::permissions_policy::WirePermissionsPolicy::default(),
         }
     }
 
@@ -5169,6 +5177,7 @@ mod tests {
         sub_client.frame_policy_changed(
             FrameToken::Remote(remote),
             protocol::sandbox::SandboxFlags::SCRIPTS,
+            protocol::permissions_policy::WireContainerPolicy::empty(),
         );
         let nav = dom_api::ChildNavigation::Src("https://c.test/".to_owned());
         let _ = sub_client.navigate_child(
@@ -5200,6 +5209,7 @@ mod tests {
             Some(RendererHostMsg::DidChangeFramePolicy {
                 frame,
                 sandbox,
+                ..
             }) if *frame == FrameToken::Remote(remote)
                 && *sandbox == protocol::sandbox::SandboxFlags::SCRIPTS
         ));

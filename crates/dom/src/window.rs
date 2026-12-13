@@ -954,15 +954,18 @@ impl<'gc> Cx<'_, 'gc> {
             WEBSOCKET => ElementTaskKind::WebSocket,
             EVENT_SOURCE => ElementTaskKind::EventSource,
             BROADCAST_CHANNEL => ElementTaskKind::BroadcastChannel,
-            GEOLOCATION => ElementTaskKind::Geolocation(match data & 3 {
+            GEOLOCATION => ElementTaskKind::Geolocation(match data & 7 {
                 0 => {
-                    crate::GeolocationStep::Timer(u32::try_from(data >> 2).expect("a request's id"))
+                    crate::GeolocationStep::Timer(u32::try_from(data >> 3).expect("a request's id"))
                 }
                 1 => crate::GeolocationStep::Permission { answered: false },
-                2 => crate::GeolocationStep::InsecureContext(
-                    u32::try_from(data >> 2).expect("a request's id"),
+                2 => crate::GeolocationStep::Permission { answered: true },
+                3 => crate::GeolocationStep::InsecureContext(
+                    u32::try_from(data >> 3).expect("a request's id"),
                 ),
-                _ => crate::GeolocationStep::Permission { answered: true },
+                _ => crate::GeolocationStep::PermissionsPolicyDisabled(
+                    u32::try_from(data >> 3).expect("a request's id"),
+                ),
             }),
             WAKE_LOCK => ElementTaskKind::WakeLockPermission {
                 promise: data >> 1,
@@ -1653,6 +1656,46 @@ impl<'gc> Cx<'_, 'gc> {
         data.into_ref().referrer_policy.get().set(policy);
     }
 
+    /// `document`'s evaluated Permissions Policy (defaults to a top-level
+    /// policy with no header restrictions for `document`'s origin).
+    pub fn document_permissions_policy(&self, document: NodeRef<'gc>) -> site::PermissionsPolicy {
+        if let Some(policy) = self
+            .document_data(document)
+            .and_then(|data| data.into_ref().permissions_policy.get().borrow().clone())
+        {
+            return policy;
+        }
+        let origin = self
+            .document_origin(document)
+            .unwrap_or_else(url::Origin::new_opaque);
+        site::PermissionsPolicy::create_from_parent(None, &[], Vec::new(), origin)
+    }
+
+    /// Sets `document`'s evaluated Permissions Policy.
+    pub fn set_document_permissions_policy(
+        &self,
+        document: NodeRef<'gc>,
+        policy: site::PermissionsPolicy,
+    ) {
+        let data = self.ensure_document_data(document);
+        *data.into_ref().permissions_policy.get().borrow_mut() = Some(policy);
+    }
+
+    /// Whether `feature` is enabled in `document`'s Permissions Policy without
+    /// cloning the policy structure.
+    pub fn document_allows_feature(
+        &self,
+        document: NodeRef<'gc>,
+        feature: site::PermissionsPolicyFeature,
+    ) -> bool {
+        if let Some(data) = self.document_data(document)
+            && let Some(policy) = data.into_ref().permissions_policy.get().borrow().as_ref()
+        {
+            return policy.is_feature_enabled(feature);
+        }
+        true
+    }
+
     /// `document.currentScript`.
     pub fn current_script(&self, document: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
         self.document_data(document)?.current_script.get(self.gc)
@@ -2135,6 +2178,8 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         encoding: LocalExternal::new(Cell::new(encoding_rs::UTF_8)),
         referrer: LocalExternal::new(RefCell::new(Box::from(""))),
         referrer_policy: LocalExternal::new(Cell::new(crate::ReferrerPolicy::Default)),
+        permissions_policy: LocalExternal::new(RefCell::new(None)),
+        permissions_policy_object: None,
         current_script: None,
         ready_state: Cell::new(ready_state_bits(DocumentReadyState::Complete)),
         frame: None,

@@ -76,16 +76,22 @@ fn request<'gc, O: OpFront>(
     watch: bool,
 ) -> i32 {
     let window = cx.geolocation_window(geolocation);
-    if !crate::history::is_fully_active(cx, cx.window_document(window)) {
+    let document = cx.window_document(window);
+    if !crate::history::is_fully_active(cx, document) {
         return 0;
     }
     let secure = cx.context_is_secure_context(cx.window_context(window));
+    let policy_allowed =
+        cx.document_allows_feature(document, site::PermissionsPolicyFeature::Geolocation);
     // Blink's `StartRequest`: one made while the page is hidden waits
-    // until it shows, except an insecure-context request which fails
-    // immediately with `PERMISSION_DENIED` (ignoring `hidden` and `timeout: 0`).
+    // until it shows, except an insecure-context or permissions-policy-blocked
+    // request which fails immediately with `PERMISSION_DENIED` (ignoring
+    // `hidden` and `timeout: 0`).
     let visible = !cx.page_hidden(window);
+    let immediate_failure = !secure || !policy_allowed;
     let timeout = clamp(options.timeout);
-    let request = cx.add_geolocation_request(geolocation, watch, timeout, !secure || visible);
+    let request =
+        cx.add_geolocation_request(geolocation, watch, timeout, immediate_failure || visible);
     let (success_edge, error_edge) = cx.geolocation_request_edges(request);
     op.store_callback(cx, success_edge, success);
     if let Some(error) = error {
@@ -94,6 +100,8 @@ fn request<'gc, O: OpFront>(
     let (id, watch_id, _) = cx.geolocation_request(request);
     if !secure {
         cx.queue_geolocation_task(geolocation, GeolocationStep::InsecureContext(id));
+    } else if !policy_allowed {
+        cx.queue_geolocation_task(geolocation, GeolocationStep::PermissionsPolicyDisabled(id));
     } else if visible {
         start(cx, geolocation, request);
     }
@@ -163,6 +171,30 @@ pub(crate) fn run_task<H: ScriptHost>(
         }
         GeolocationStep::Permission { answered: true } => answer_permission(host, &geolocation),
         GeolocationStep::InsecureContext(id) => insecure_context_failed(host, &geolocation, id),
+        GeolocationStep::PermissionsPolicyDisabled(id) => {
+            permissions_policy_failed(host, &geolocation, id);
+        }
+    }
+}
+
+/// Request `id` was disallowed by the document's `geolocation` permissions
+/// policy (Geolocation API §5; Blink's `Geolocation::GetCurrentPosition` /
+/// `WatchPosition`).
+fn permissions_policy_failed<H: ScriptHost>(
+    host: &mut H,
+    geolocation: &Persistent<Geolocation>,
+    id: u32,
+) {
+    let failed = host.mutate(|cx| {
+        let request = cx.geolocation_take_request(geolocation.get(cx.gc), id)?;
+        let error = cx.create_geolocation_permissions_policy_error(PERMISSION_DENIED);
+        Some((
+            Persistent::new(cx.gc, request),
+            Persistent::new(cx.gc, error),
+        ))
+    });
+    if let Some((request, error)) = failed {
+        host.call_geolocation_error(&request, &error);
     }
 }
 
@@ -247,6 +279,8 @@ pub(crate) fn error_message<'gc>(
 ) -> Result<crate::typed::DomStr<'gc>, ApiError> {
     let message = if cx.geolocation_position_error_insecure(this) {
         "Only secure origins are allowed (see: https://goo.gl/Y0ZkNV)."
+    } else if cx.geolocation_position_error_permissions_policy_disabled(this) {
+        "Geolocation has been disabled in this document by permissions policy."
     } else {
         match cx.geolocation_position_error_code(this) {
             PERMISSION_DENIED => "User denied Geolocation",

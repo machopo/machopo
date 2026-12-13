@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Permissions Policy Scenario</title>
+<p id="state">loading...</p>
+<div id="frames"></div>
+<script>
+  const state = document.getElementById("state");
+  const host = document.getElementById("frames");
+  const childBase = `http://b.test:${location.port}/permissions-policy-child.html`;
+
+  const f1 = document.createElement("iframe");
+  f1.id = "f1";
+  f1.allow = "geolocation; sync-xhr 'none'";
+  f1.src = `${childBase}?id=f1`;
+
+  const f2 = document.createElement("iframe");
+  f2.id = "f2";
+  f2.src = `${childBase}?id=f2`;
+
+  host.append(f1, f2);
+
+  const parentSummary = [
+    f1.permissionsPolicy.allowsFeature("geolocation"),
+    f2.permissionsPolicy.allowsFeature("geolocation"),
+    f1.permissionsPolicy.allowsFeature("sync-xhr"),
+  ].join(",");
+
+  const got = {};
+  window.addEventListener("message", (event) => {
+    if (!event.data || !event.data.id) return;
+    got[event.data.id] = `${event.data.geo},${event.data.wl},${event.data.sx},${event.data.syncXhr}`;
+    if (got.f1 && got.f2) {
+      state.textContent = `parent=${parentSummary}; f1=${got.f1}; f2=${got.f2}`;
+    }
+  });
+</script>

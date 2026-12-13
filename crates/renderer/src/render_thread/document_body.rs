@@ -56,6 +56,8 @@ pub(super) struct NavigationCommit {
     pub(super) referrer: String,
     /// Initial `PolicyContainer` referrer policy of the committed document.
     pub(super) referrer_policy: protocol::network::ReferrerPolicy,
+    /// Browser-authoritative Permissions Policy of the committed document.
+    pub(super) permissions_policy: protocol::permissions_policy::WirePermissionsPolicy,
 }
 
 /// A document's body as a commit brings it: its start (all of it, for one

@@ -122,7 +122,12 @@ impl FrameClient for RecordingClient {
 
     fn child_document_created(&mut self, _: DevToolsFrameToken, _: NodeId) {}
 
-    fn frame_policy_changed(&mut self, frame: FrameToken, sandbox: SandboxFlags) {
+    fn frame_policy_changed(
+        &mut self,
+        frame: FrameToken,
+        sandbox: SandboxFlags,
+        _container_policy: protocol::permissions_policy::WireContainerPolicy,
+    ) {
         self.events
             .borrow_mut()
             .push(ClientEvent::Policy(frame, sandbox));

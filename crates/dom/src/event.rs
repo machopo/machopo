@@ -367,6 +367,7 @@ pub enum ObjectRef<'gc> {
     DomTokenList(Gc<'gc, DomTokenList>),
     DomStringMap(Gc<'gc, DomStringMap>),
     ValidityState(Gc<'gc, crate::ValidityState>),
+    PermissionsPolicy(Gc<'gc, crate::PermissionsPolicy>),
     NamedNodeMap(Gc<'gc, crate::NamedNodeMap>),
     DomParser(Gc<'gc, crate::DomParser>),
     TextDecoder(Gc<'gc, crate::TextDecoder>),
@@ -460,6 +461,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::DomTokenList(object) => object.erase(),
             Self::DomStringMap(object) => object.erase(),
             Self::ValidityState(object) => object.erase(),
+            Self::PermissionsPolicy(object) => object.erase(),
             Self::NamedNodeMap(object) => object.erase(),
             Self::DomParser(object) => object.erase(),
             Self::TextDecoder(object) => object.erase(),
@@ -1039,6 +1041,12 @@ impl<'gc> From<Gc<'gc, crate::ValidityState>> for ObjectRef<'gc> {
     }
 }
 
+impl<'gc> From<Gc<'gc, crate::PermissionsPolicy>> for ObjectRef<'gc> {
+    fn from(policy: Gc<'gc, crate::PermissionsPolicy>) -> Self {
+        Self::PermissionsPolicy(policy)
+    }
+}
+
 /// A root of an `ObjectRef`, kept past the operation (`Cx::root_object`).
 #[derive(Debug)]
 pub enum ObjectRoot {
@@ -1078,6 +1086,7 @@ pub enum ObjectRoot {
     DomTokenList(Persistent<DomTokenList>),
     DomStringMap(Persistent<DomStringMap>),
     ValidityState(Persistent<crate::ValidityState>),
+    PermissionsPolicy(Persistent<crate::PermissionsPolicy>),
     NamedNodeMap(Persistent<crate::NamedNodeMap>),
     DomParser(Persistent<crate::DomParser>),
     TextDecoder(Persistent<crate::TextDecoder>),
@@ -1174,6 +1183,7 @@ impl ObjectRoot {
             Self::DomTokenList(root) => ObjectRef::DomTokenList(root.get(cx)),
             Self::DomStringMap(root) => ObjectRef::DomStringMap(root.get(cx)),
             Self::ValidityState(root) => ObjectRef::ValidityState(root.get(cx)),
+            Self::PermissionsPolicy(root) => ObjectRef::PermissionsPolicy(root.get(cx)),
             Self::NamedNodeMap(root) => ObjectRef::NamedNodeMap(root.get(cx)),
             Self::DomParser(root) => ObjectRef::DomParser(root.get(cx)),
             Self::TextDecoder(root) => ObjectRef::TextDecoder(root.get(cx)),
@@ -2483,6 +2493,7 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::DomTokenList(list) => self.token_list_wrapper_edge(list),
             ObjectRef::DomStringMap(map) => self.string_map_wrapper_edge(map),
             ObjectRef::ValidityState(state) => self.validity_state_wrapper_edge(state),
+            ObjectRef::PermissionsPolicy(policy) => self.permissions_policy_wrapper_edge(policy),
             ObjectRef::NamedNodeMap(map) => self.attribute_map_wrapper_edge(map),
             ObjectRef::DomParser(parser) => self.dom_parser_wrapper_edge(parser),
             ObjectRef::TextDecoder(decoder) => self.text_decoder_wrapper_edge(decoder),
@@ -2637,6 +2648,9 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::DomStringMap(map) => ObjectRoot::DomStringMap(Persistent::new(self.gc, map)),
             ObjectRef::ValidityState(state) => {
                 ObjectRoot::ValidityState(Persistent::new(self.gc, state))
+            }
+            ObjectRef::PermissionsPolicy(policy) => {
+                ObjectRoot::PermissionsPolicy(Persistent::new(self.gc, policy))
             }
             ObjectRef::NamedNodeMap(map) => ObjectRoot::NamedNodeMap(Persistent::new(self.gc, map)),
             ObjectRef::DomParser(parser) => ObjectRoot::DomParser(Persistent::new(self.gc, parser)),

@@ -330,8 +330,12 @@ fn update_element_changes<H: FrameHost>(host: &mut H) {
             }
             FrameOwnerChange::Removed(owner) => remove_child_frame(host, owner),
             // HTML's attribute change steps: `src` counts only without a
-            // `srcdoc`.
+            // `srcdoc`. Recompute and send `DidChangeFramePolicy` first when
+            // the parsed container policy changed (e.g. `allow="geolocation"`
+            // targeting `'src'`) so the browser sees the updated policy before
+            // `BeginNavigation`.
             FrameOwnerChange::SrcChanged(owner) | FrameOwnerChange::SrcdocChanged(owner) => {
+                sync_iframe_frame_policy(host, owner);
                 let owner = host.read(|cx| {
                     let owner = cx.node_by_id(owner)?;
                     let has_frame =
@@ -346,21 +350,41 @@ fn update_element_changes<H: FrameHost>(host: &mut H) {
                     process_iframe_attributes(host, &owner, false);
                 }
             }
-            // Its frame's host told, for the frame's next navigation (HTML:
-            // the flags count from then on).
-            FrameOwnerChange::SandboxChanged(owner) => {
-                let changed = host.read(|cx| {
-                    let owner = cx.node_by_id(owner)?;
-                    (cx.content_document(owner).is_some() || cx.is_remote_frame(owner))
-                        .then(|| (cx.root(owner), iframe_sandbox(cx, owner)))
-                });
-                if let Some((owner, sandbox)) = changed {
-                    host.with_frames(|frames, dom| {
-                        frames.frame_policy_changed(dom, &owner, sandbox);
-                    });
-                }
+            // Its frame's host told when sandbox or parsed container policy
+            // changes, for the frame's next navigation.
+            FrameOwnerChange::SandboxChanged(owner) | FrameOwnerChange::AllowChanged(owner) => {
+                sync_iframe_frame_policy(host, owner);
             }
         }
+    }
+}
+
+fn sync_iframe_frame_policy<H: FrameHost>(host: &mut H, owner_id: dom::NodeId) {
+    let current = host.read(|cx| {
+        let owner = cx.node_by_id(owner_id)?;
+        let has_frame = cx.content_document(owner).is_some() || cx.is_remote_frame(owner);
+        has_frame.then(|| {
+            (
+                cx.root(owner),
+                iframe_sandbox(cx, owner),
+                crate::permissions_policy::iframe_wire_container_policy(cx, owner),
+            )
+        })
+    });
+    if let Some((owner, sandbox, container_policy)) = current {
+        host.with_frames(|frames, dom| {
+            let unchanged =
+                frames
+                    .sent_frame_policy(owner_id)
+                    .is_some_and(|(prev_sandbox, prev_policy)| {
+                        *prev_sandbox == sandbox && *prev_policy == container_policy
+                    });
+            if unchanged {
+                return;
+            }
+            frames.record_sent_frame_policy(owner_id, sandbox, container_policy.clone());
+            frames.frame_policy_changed(dom, &owner, sandbox, container_policy);
+        });
     }
 }
 
@@ -373,6 +397,9 @@ fn update_element_changes<H: FrameHost>(host: &mut H) {
 /// the child goes). The unload's handlers may have changed anything: its
 /// content document is looked for again.
 fn remove_child_frame<H: FrameHost>(host: &mut H, owner: dom::NodeId) {
+    host.with_frames(|frames, _| {
+        frames.forget_sent_frame_policy(owner);
+    });
     let found = host.read(|cx| {
         let owner = cx.node_by_id(owner)?;
         if let Some(frame) = cx.content_frame(owner)

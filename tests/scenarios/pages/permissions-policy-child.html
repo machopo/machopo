@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Permissions Policy Child</title>
+<script>
+  const id = new URLSearchParams(location.search).get("id");
+  const pp = document.permissionsPolicy;
+  let syncXhr = "none";
+  try {
+    const x = new XMLHttpRequest();
+    x.open("GET", "/permissions-policy-child.html", false);
+    x.send();
+    syncXhr = String(x.status);
+  } catch (e) {
+    syncXhr = e.name;
+  }
+  parent.postMessage(
+    {
+      id,
+      geo: pp.allowsFeature("geolocation"),
+      wl: pp.allowsFeature("screen-wake-lock"),
+      sx: pp.allowsFeature("sync-xhr"),
+      syncXhr,
+    },
+    "*",
+  );
+</script>

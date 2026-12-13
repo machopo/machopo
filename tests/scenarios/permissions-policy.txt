@@ -1,0 +1,13 @@
+# Cross-site OOPIF Permissions Policy delegation (`a.test` -> `b.test` with and
+# without `<iframe allow>`, including live `sync-xhr` enforcement and parent
+# `iframe.permissionsPolicy` inspection), followed by `about:demo`'s inline
+# Permissions Policy self-check.
+window size=800x600
+navigate-site a.test pages/permissions-policy.html
+wait-loaded
+wait-text #state "parent=true,false,false; f1=true,false,false,NetworkError; f2=false,false,true,200"
+navigate about:demo
+wait-loaded
+scroll-to #permissions-policy-demo
+click #pp-check-btn
+wait-text #pp-note "features=geolocation,screen-wake-lock,cross-origin-isolated,sync-xhr, allowRefl=true, framePol=false, child=false:NetworkError"

@@ -147,6 +147,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "HTMLScriptElement",
             "HTMLUnknownElement",
             "HTMLIFrameElement",
+            "PermissionsPolicy",
             "HTMLImageElement",
             "HTMLPictureElement",
             "HTMLSourceElement",
@@ -538,6 +539,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "ClipboardEvent"
                 | "CompositionEvent"
                 | "ValidityState"
+                | "PermissionsPolicy"
         );
         assert_eq!(desc.node, node, "{}", desc.name);
         assert!(node || desc.kinds.is_empty(), "{}", desc.name);

@@ -122,6 +122,7 @@ mod navigator;
 mod node;
 mod parent_node;
 mod performance;
+mod permissions_policy;
 mod query;
 mod range;
 mod reflect;

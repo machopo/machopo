@@ -872,6 +872,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
             origin_source: None,
             referrer: String::new(),
             referrer_policy: Default::default(),
+            permissions_policy: protocol::permissions_policy::WirePermissionsPolicy::default(),
         });
     };
 

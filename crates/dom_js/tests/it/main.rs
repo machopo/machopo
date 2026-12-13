@@ -69,6 +69,7 @@ mod node_tree;
 mod origin_agent_cluster;
 mod origins;
 mod performance;
+mod permissions_policy;
 mod popover;
 mod queries;
 mod ranges;

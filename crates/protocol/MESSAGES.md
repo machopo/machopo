@@ -10,7 +10,7 @@
 | --- | --- | ---: | ---: | ---: |
 | `RendererMsg` | Browser -> Renderer | 70 | 40 | 33 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 86 | 50 | 36 |
+| `RendererHostMsg` | Renderer -> Browser | 86 | 51 | 36 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 10 | 7 |
@@ -142,7 +142,7 @@
 | `RequestClose` | `fixed` | — | — | — |
 | `RequestFocus` | `fixed` | — | — | — |
 | `DidCreateChildFrame` | `legacy-unbounded` | — | frame-tree | frame-owner |
-| `DidChangeFramePolicy` | `fixed` | — | — | — |
+| `DidChangeFramePolicy` | `bounded` | — | frame-tree | frame-owner |
 | `DidUpdateReferrerPolicy` | `fixed` | — | — | — |
 | `DidChangeSrcDoc` | `legacy-unbounded` | — | frame-tree | frame-owner |
 | `RouteMessageEvent` | `legacy-unbounded` | — | — | frame-owner |
