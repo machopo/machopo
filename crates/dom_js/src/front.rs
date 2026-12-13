@@ -3938,6 +3938,7 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::IdbObjectStore(store) => no_gc.wrap(cx.gc, wrapper, store),
         ObjectRef::IdbIndex(index) => no_gc.wrap(cx.gc, wrapper, index),
         ObjectRef::IdbCursor(cursor) => no_gc.wrap(cx.gc, wrapper, cursor),
+        ObjectRef::DataTransfer(dt) => no_gc.wrap(cx.gc, wrapper, dt),
     }
     no_gc.set_wrapper(cx.object_wrapper_edge(object), wrapper);
 }

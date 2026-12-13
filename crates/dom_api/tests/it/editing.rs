@@ -148,6 +148,8 @@ fn key(name: &str, text: &str, modifiers: u16) -> KeyInput {
         location: 0,
         repeat: false,
         modifiers,
+        clipboard_token: None,
+        mac: cfg!(target_os = "macos"),
     }
 }
 
@@ -228,9 +230,9 @@ fn typing_inserts_at_the_selection() {
         ("a\u{1F600}c".to_owned(), "3,3,none".to_owned()),
         "in place of the selection"
     );
-    // With Ctrl, nothing is typed (a shortcut's); with Ctrl+Alt (AltGr) it is.
+    // With a non-editing Ctrl shortcut, nothing is typed; with Ctrl+Alt (AltGr) it is.
     events(&page);
-    press_key(&mut page, key("z", "z", dom::modifiers::CTRL));
+    press_key(&mut page, key("r", "r", dom::modifiers::CTRL));
     assert_eq!(state(&page, &field).0, "a\u{1F600}c");
     press_key(
         &mut page,
@@ -323,10 +325,18 @@ fn deleting_and_moving_by_grapheme_cluster() {
         .mutate(|cx| cx.set_selection_range(field.get(cx.gc), 1, 1, dom::SelectionDirection::None));
     press(&mut page, "Delete", 0);
     assert_eq!(state(&page, &field).0, "a");
-    // With Ctrl, an edit key does nothing (no moves by word yet).
+    // With unhandled modifier combinations (Ctrl+Alt), edit keys do nothing.
     set_value(&mut page, &field, "ab");
-    press(&mut page, "Backspace", dom::modifiers::CTRL);
-    press(&mut page, "ArrowLeft", dom::modifiers::CTRL);
+    press(
+        &mut page,
+        "Backspace",
+        dom::modifiers::CTRL | dom::modifiers::ALT,
+    );
+    press(
+        &mut page,
+        "ArrowLeft",
+        dom::modifiers::CTRL | dom::modifiers::ALT,
+    );
     assert_eq!(
         state(&page, &field),
         ("ab".to_owned(), "2,2,none".to_owned())
@@ -599,4 +609,647 @@ fn inert_text_control_is_not_mutable() {
     press(&mut page, "Backspace", 0);
     assert_eq!(state(&page, &field).0, "ab");
     assert_eq!(events(&page), ["keydown", "keypress", "keydown"]);
+}
+
+fn primary_mod() -> u16 {
+    if cfg!(target_os = "macos") {
+        dom::modifiers::META
+    } else {
+        dom::modifiers::CTRL
+    }
+}
+
+fn word_mod() -> u16 {
+    if cfg!(target_os = "macos") {
+        dom::modifiers::ALT
+    } else {
+        dom::modifiers::CTRL
+    }
+}
+
+fn editable_state(page: &Page, element: &Rc<NodeRoot>) -> (String, String, String) {
+    page.dom.read(|cx| {
+        let element = element.get(cx.gc);
+        let selection = cx.editable_text_selection(element).unwrap();
+        (
+            cx.text_control_value(element).to_str().into_owned(),
+            cx.text_control_display_value(element).to_str().into_owned(),
+            format!(
+                "{},{},{}",
+                selection.start,
+                selection.end,
+                selection.direction.keyword()
+            ),
+        )
+    })
+}
+
+#[test]
+fn email_and_number_inputs_are_editable_with_bad_input_and_webdriver_clear() {
+    let mut page = editing_page();
+    let (field, other, document) = (
+        page.field.clone(),
+        page.other.clone(),
+        page.document.clone(),
+    );
+
+    // `<input type=email>`: WebIDL selection API stays inapplicable, while user
+    // typing, internal selection, and blur whitespace collapse all work.
+    page.dom
+        .mutate(|cx| cx.set_attribute(field.get(cx.gc), "type", "email"));
+    focus(&mut page, &field);
+    assert!(
+        page.dom
+            .read(|cx| cx.text_selection(field.get(cx.gc)).is_none()),
+        "email does not expose WebIDL selectionStart/End"
+    );
+    type_text(&mut page, "  a@b.co  ");
+    assert_eq!(
+        editable_state(&page, &field),
+        (
+            "a@b.co".to_owned(),
+            "  a@b.co  ".to_owned(),
+            "10,10,none".to_owned(),
+        )
+    );
+    // Select all and edit within email field.
+    press(&mut page, "a", primary_mod());
+    assert_eq!(editable_state(&page, &field).2, "0,10,forward");
+    press(&mut page, "ArrowLeft", 0);
+    assert_eq!(editable_state(&page, &field).2, "0,0,none");
+    // Blurring commits and collapses unsanitized surrounding whitespace.
+    events(&page);
+    call(
+        &mut page.dom,
+        &other,
+        "HTMLElement",
+        "focus",
+        MemberKind::Method,
+        &[Arg::Dict(vec![])],
+    )
+    .unwrap();
+    assert_eq!(editable_state(&page, &field).1, "a@b.co");
+    assert!(events(&page).contains(&"change".to_owned()));
+
+    // `<input type=number>`: supports intermediate "-", "1e", badInput, and
+    // unmodified ArrowUp stepping without editing swallowing ArrowUp.
+    page.dom.mutate(|cx| {
+        let node = field.get(cx.gc);
+        cx.set_attribute(node, "type", "number");
+        cx.set_attribute(node, "required", "");
+        cx.set_attribute(node, "placeholder", "num");
+        cx.set_input_value(node, "").unwrap();
+    });
+    focus(&mut page, &field);
+    type_text(&mut page, "-");
+    assert_eq!(
+        editable_state(&page, &field),
+        ("".to_owned(), "-".to_owned(), "1,1,none".to_owned())
+    );
+    page.dom.read(|cx| {
+        let node = field.get(cx.gc);
+        let flags = cx.validity_flags(node);
+        assert!(flags.bad_input);
+        assert!(!flags.value_missing);
+        assert_eq!(cx.validation_message(node), "Please enter a number.");
+        assert!(!cx.matches_placeholder_shown(node));
+    });
+    type_text(&mut page, "1e");
+    assert_eq!(editable_state(&page, &field).0, "");
+    assert!(
+        page.dom
+            .read(|cx| cx.validity_flags(field.get(cx.gc)).bad_input)
+    );
+    type_text(&mut page, "3");
+    assert_eq!(editable_state(&page, &field).0, "-1e3");
+    assert!(
+        !page
+            .dom
+            .read(|cx| cx.validity_flags(field.get(cx.gc)).bad_input)
+    );
+
+    // Unmodified ArrowUp still steps `<input type=number>` via controls::keydown.
+    press(&mut page, "ArrowUp", 0);
+    assert_eq!(editable_state(&page, &field).0, "-999");
+
+    // Enter invalid text, blur keeps it visible with badInput, and WebDriver
+    // Element Clear still recognizes the non-empty display value and clears it.
+    type_text(&mut page, "x");
+    assert!(
+        page.dom
+            .read(|cx| cx.validity_flags(field.get(cx.gc)).bad_input)
+    );
+    focus(&mut page, &other);
+    assert_eq!(editable_state(&page, &field).1, "-999x");
+    assert!(
+        page.dom
+            .read(|cx| cx.validity_flags(field.get(cx.gc)).bad_input)
+    );
+
+    let field_id = id(&page.dom, &field);
+    fake(&page.dom, |fake| {
+        fake.rects
+            .insert(field_id, vec![gfx::RectF::new(0.0, 0.0, 100.0, 20.0)]);
+    });
+    events(&page);
+    let cleared = with_host(&page.dom, |host| {
+        dom_api::webdriver_clear(host, &document, field_id)
+    });
+    assert_eq!(cleared, Ok(()));
+    assert_eq!(editable_state(&page, &field).1, "");
+    assert!(
+        !page
+            .dom
+            .read(|cx| cx.validity_flags(field.get(cx.gc)).bad_input)
+    );
+    assert!(events(&page).contains(&"input".to_owned()));
+}
+
+#[test]
+fn select_all_word_navigation_and_word_deletion() {
+    let mut page = editing_page();
+    let (field, area) = (page.field.clone(), page.area.clone());
+    focus(&mut page, &field);
+    set_value(&mut page, &field, "hello   world \u{1F600} end");
+
+    // Primary+A selects all.
+    press(&mut page, "a", primary_mod());
+    assert_eq!(state(&page, &field).1, "0,20,forward");
+
+    // Word left / right and Shift+word extend.
+    press(&mut page, "ArrowLeft", 0);
+    assert_eq!(state(&page, &field).1, "0,0,none");
+    press(&mut page, "ArrowRight", word_mod());
+    assert_eq!(state(&page, &field).1, "5,5,none");
+    press(&mut page, "ArrowRight", word_mod() | dom::modifiers::SHIFT);
+    assert_eq!(state(&page, &field).1, "5,13,forward");
+    press(&mut page, "ArrowLeft", word_mod());
+    assert_eq!(state(&page, &field).1, "8,8,none");
+
+    // Word delete forward / backward fire expected inputTypes.
+    events(&page);
+    press(&mut page, "Delete", word_mod());
+    assert_eq!(
+        state(&page, &field),
+        ("hello    \u{1F600} end".to_owned(), "8,8,none".to_owned())
+    );
+    assert_eq!(
+        events(&page),
+        [
+            "keydown",
+            "beforeinput deleteWordForward null",
+            "input deleteWordForward null",
+        ]
+    );
+
+    events(&page);
+    press(&mut page, "Backspace", word_mod());
+    assert_eq!(
+        state(&page, &field),
+        (" \u{1F600} end".to_owned(), "0,0,none".to_owned())
+    );
+    assert_eq!(
+        events(&page),
+        [
+            "keydown",
+            "beforeinput deleteWordBackward null",
+            "input deleteWordBackward null",
+        ]
+    );
+
+    // Readonly still allows SelectAll and word navigation, but blocks deletion.
+    page.dom
+        .mutate(|cx| cx.set_attribute(field.get(cx.gc), "readonly", ""));
+    press(&mut page, "a", primary_mod());
+    assert_eq!(state(&page, &field).1, "0,7,forward");
+    press(&mut page, "Backspace", word_mod());
+    assert_eq!(state(&page, &field).0, " \u{1F600} end");
+
+    // Document start/end on a multi-line textarea.
+    focus(&mut page, &area);
+    set_value(&mut page, &area, "first\nsecond\nthird");
+    if cfg!(target_os = "macos") {
+        press(&mut page, "ArrowUp", dom::modifiers::META);
+        assert_eq!(state(&page, &area).1, "0,0,none");
+        press(
+            &mut page,
+            "ArrowDown",
+            dom::modifiers::META | dom::modifiers::SHIFT,
+        );
+        assert_eq!(state(&page, &area).1, "0,18,forward");
+    } else {
+        press(&mut page, "Home", dom::modifiers::CTRL);
+        assert_eq!(state(&page, &area).1, "0,0,none");
+        press(
+            &mut page,
+            "End",
+            dom::modifiers::CTRL | dom::modifiers::SHIFT,
+        );
+        assert_eq!(state(&page, &area).1, "0,18,forward");
+    }
+}
+
+#[test]
+fn undo_and_redo_coalesce_cancel_and_reset_on_script_value() {
+    let mut page = editing_page();
+    let field = page.field.clone();
+    focus(&mut page, &field);
+
+    // Consecutive non-whitespace typing coalesces; space starts a separate step.
+    type_text(&mut page, "hello");
+    type_text(&mut page, " ");
+    type_text(&mut page, "world");
+    assert_eq!(
+        state(&page, &field),
+        ("hello world".to_owned(), "11,11,none".to_owned())
+    );
+
+    events(&page);
+    press(&mut page, "z", primary_mod());
+    assert_eq!(
+        state(&page, &field),
+        ("hello ".to_owned(), "6,6,none".to_owned())
+    );
+    assert_eq!(
+        events(&page),
+        [
+            "keydown",
+            "beforeinput historyUndo null",
+            "input historyUndo null",
+        ]
+    );
+
+    press(&mut page, "z", primary_mod());
+    assert_eq!(
+        state(&page, &field),
+        ("hello".to_owned(), "5,5,none".to_owned())
+    );
+    press(&mut page, "z", primary_mod());
+    assert_eq!(state(&page, &field), ("".to_owned(), "0,0,none".to_owned()));
+
+    // Redo with Primary+Shift+Z (and Ctrl+Y on non-mac).
+    events(&page);
+    press(&mut page, "z", primary_mod() | dom::modifiers::SHIFT);
+    assert_eq!(
+        state(&page, &field),
+        ("hello".to_owned(), "5,5,none".to_owned())
+    );
+    assert_eq!(
+        events(&page),
+        [
+            "keydown",
+            "beforeinput historyRedo null",
+            "input historyRedo null",
+        ]
+    );
+    if !cfg!(target_os = "macos") {
+        press(&mut page, "y", dom::modifiers::CTRL);
+        assert_eq!(
+            state(&page, &field),
+            ("hello ".to_owned(), "6,6,none".to_owned())
+        );
+    } else {
+        press(&mut page, "z", primary_mod() | dom::modifiers::SHIFT);
+        assert_eq!(
+            state(&page, &field),
+            ("hello ".to_owned(), "6,6,none".to_owned())
+        );
+    }
+
+    // Canceling `beforeinput("historyUndo")` preserves both value and history.
+    cancel(&mut page, "beforeinput", 30);
+    press(&mut page, "z", primary_mod());
+    assert_eq!(state(&page, &field).0, "hello ");
+    page.dom.1.actions.borrow_mut().insert(30, Action::Nothing);
+
+    // New typing invalidates remaining redo entries ("world").
+    type_text(&mut page, "rust");
+    assert_eq!(state(&page, &field).0, "hello rust");
+    press(&mut page, "z", primary_mod() | dom::modifiers::SHIFT);
+    assert_eq!(state(&page, &field).0, "hello rust");
+
+    // Consecutive collapsed Backspaces coalesce into a single undo step.
+    press(&mut page, "Backspace", 0);
+    press(&mut page, "Backspace", 0);
+    assert_eq!(state(&page, &field).0, "hello ru");
+    press(&mut page, "z", primary_mod());
+    assert_eq!(state(&page, &field).0, "hello rust");
+
+    // Script `.value = ...` clears the undo/redo stack.
+    set_value(&mut page, &field, "script");
+    press(&mut page, "z", primary_mod());
+    assert_eq!(state(&page, &field).0, "script");
+}
+
+fn mouse_event(
+    page: &mut Page,
+    target_id: NodeId,
+    action: dom_api::MouseAction,
+    point: gfx::PointF,
+    buttons: u16,
+    modifiers: u16,
+) {
+    fake(&page.dom, |fake| {
+        fake.at = Some(target_id);
+    });
+    let document = page.document.clone();
+    let handler = &mut page.handler;
+    let input = dom_api::MouseInput {
+        action,
+        point,
+        buttons,
+        modifiers,
+    };
+    with_host(&page.dom, |host| {
+        handler.handle_mouse(host, &document, &input)
+    });
+}
+
+#[test]
+fn mouse_click_drag_shift_double_and_triple_click_in_text_controls() {
+    use dom_api::{MouseAction, MouseButton};
+    use gfx::PointF;
+
+    let mut page = editing_page();
+    let (field, area) = (page.field.clone(), page.area.clone());
+    let field_id = id(&page.dom, &field);
+    let area_id = id(&page.dom, &area);
+    set_value(&mut page, &field, "hello world end");
+    set_value(&mut page, &area, "first line\nsecond line\nthird");
+    fake(&page.dom, |fake| {
+        fake.text_lines.insert(field_id, vec![(0, 15)]);
+        fake.text_lines
+            .insert(area_id, vec![(0, 10), (11, 22), (23, 28)]);
+    });
+
+    // Single click places caret at offset 3 (30px / 10px).
+    mouse_event(
+        &mut page,
+        field_id,
+        MouseAction::Down {
+            button: MouseButton::Primary,
+            click_count: 1,
+        },
+        PointF::new(30.0, 5.0),
+        1,
+        0,
+    );
+    assert_eq!(state(&page, &field).1, "3,3,none");
+
+    // Drag right to offset 9 (90px) extends selection forward and reveals caret.
+    mouse_event(
+        &mut page,
+        field_id,
+        MouseAction::Move,
+        PointF::new(90.0, 5.0),
+        1,
+        0,
+    );
+    assert_eq!(state(&page, &field).1, "3,9,forward");
+    mouse_event(
+        &mut page,
+        field_id,
+        MouseAction::Up {
+            button: MouseButton::Primary,
+            click_count: 1,
+        },
+        PointF::new(90.0, 5.0),
+        0,
+        0,
+    );
+    fake(&page.dom, |fake| {
+        assert!(fake.revealed_offsets.contains(&(field_id, 9)));
+    });
+
+    // Shift+click extends from existing anchor (3) backward to offset 1 (10px).
+    mouse_event(
+        &mut page,
+        field_id,
+        MouseAction::Down {
+            button: MouseButton::Primary,
+            click_count: 1,
+        },
+        PointF::new(10.0, 5.0),
+        1,
+        dom::modifiers::SHIFT,
+    );
+    assert_eq!(state(&page, &field).1, "1,3,backward");
+    mouse_event(
+        &mut page,
+        field_id,
+        MouseAction::Up {
+            button: MouseButton::Primary,
+            click_count: 1,
+        },
+        PointF::new(10.0, 5.0),
+        0,
+        dom::modifiers::SHIFT,
+    );
+
+    // Double-click selects word "world" (6..11), and dragging by word extends to "end" (6..15).
+    mouse_event(
+        &mut page,
+        field_id,
+        MouseAction::Down {
+            button: MouseButton::Primary,
+            click_count: 2,
+        },
+        PointF::new(80.0, 5.0),
+        1,
+        0,
+    );
+    assert_eq!(state(&page, &field).1, "6,11,forward");
+    mouse_event(
+        &mut page,
+        field_id,
+        MouseAction::Move,
+        PointF::new(130.0, 5.0),
+        1,
+        0,
+    );
+    assert_eq!(state(&page, &field).1, "6,15,forward");
+    mouse_event(
+        &mut page,
+        field_id,
+        MouseAction::Up {
+            button: MouseButton::Primary,
+            click_count: 2,
+        },
+        PointF::new(130.0, 5.0),
+        0,
+        0,
+    );
+
+    // Triple-click on `<input>` selects all (0..15).
+    mouse_event(
+        &mut page,
+        field_id,
+        MouseAction::Down {
+            button: MouseButton::Primary,
+            click_count: 3,
+        },
+        PointF::new(20.0, 5.0),
+        1,
+        0,
+    );
+    assert_eq!(state(&page, &field).1, "0,15,forward");
+    mouse_event(
+        &mut page,
+        field_id,
+        MouseAction::Up {
+            button: MouseButton::Primary,
+            click_count: 3,
+        },
+        PointF::new(20.0, 5.0),
+        0,
+        0,
+    );
+
+    // Triple-click on `<textarea>` line 1 selects only line 1 (11..22), and
+    // dragging up to line 0 extends by line to (0..22).
+    mouse_event(
+        &mut page,
+        area_id,
+        MouseAction::Down {
+            button: MouseButton::Primary,
+            click_count: 3,
+        },
+        PointF::new(20.0, 25.0),
+        1,
+        0,
+    );
+    assert_eq!(state(&page, &area).1, "11,22,forward");
+    mouse_event(
+        &mut page,
+        area_id,
+        MouseAction::Move,
+        PointF::new(20.0, 5.0),
+        1,
+        0,
+    );
+    assert_eq!(state(&page, &area).1, "0,22,backward");
+    mouse_event(
+        &mut page,
+        area_id,
+        MouseAction::Up {
+            button: MouseButton::Primary,
+            click_count: 3,
+        },
+        PointF::new(20.0, 5.0),
+        0,
+        0,
+    );
+
+    // Canceled `mousedown` suppresses caret repositioning and drag.
+    cancel(&mut page, "mousedown", 40);
+    mouse_event(
+        &mut page,
+        area_id,
+        MouseAction::Down {
+            button: MouseButton::Primary,
+            click_count: 1,
+        },
+        PointF::new(10.0, 5.0),
+        1,
+        0,
+    );
+    assert_eq!(state(&page, &area).1, "0,22,backward");
+    page.dom.1.actions.borrow_mut().insert(40, Action::Nothing);
+
+    // Clicking a `<input type=search>` cancel button does NOT move selection.
+    page.dom.mutate(|cx| {
+        let node = field.get(cx.gc);
+        cx.set_attribute(node, "type", "search");
+        cx.set_input_value(node, "query").unwrap();
+        cx.set_selection_range(node, 1, 4, dom::SelectionDirection::Forward);
+        cx.ensure_shadow_tree(node);
+    });
+    let cancel_btn_id = page.dom.read(|cx| {
+        let node = field.get(cx.gc);
+        let root = cx.user_agent_shadow_root(node).unwrap();
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if cx.cancel_button_field(cur).is_some() {
+                return cx.node_id(cur);
+            }
+            let mut ch = cx.first_child(cur);
+            while let Some(c) = ch {
+                stack.push(c);
+                ch = cx.next_sibling(c);
+            }
+        }
+        panic!("search cancel button missing");
+    });
+    mouse_event(
+        &mut page,
+        cancel_btn_id,
+        MouseAction::Down {
+            button: MouseButton::Primary,
+            click_count: 1,
+        },
+        PointF::new(0.0, 5.0),
+        1,
+        0,
+    );
+    assert_eq!(state(&page, &field).1, "1,4,forward");
+}
+
+#[test]
+fn textarea_vertical_navigation_preserves_preferred_x_and_visual_home_end() {
+    let mut page = editing_page();
+    let area = page.area.clone();
+    let area_id = id(&page.dom, &area);
+    focus(&mut page, &area);
+    // Soft-wrapped layout: line 0 = 0..6 ("abcdef"), line 1 = 6..8 ("xy"), line 2 = 8..14 ("ghijkl").
+    set_value(&mut page, &area, "abcdefxyghijkl");
+    fake(&page.dom, |fake| {
+        fake.text_lines
+            .insert(area_id, vec![(0, 6), (6, 8), (8, 14)]);
+    });
+
+    // Place caret at col 5 on line 0 (`offset = 5`).
+    page.dom
+        .mutate(|cx| cx.set_selection_range(area.get(cx.gc), 5, 5, dom::SelectionDirection::None));
+    // ArrowDown -> line 1 clamps to end of short line (offset 8, Upstream), remembering preferred_x = 50px.
+    press(&mut page, "ArrowDown", 0);
+    assert_eq!(state(&page, &area).1, "8,8,none");
+    assert_eq!(
+        page.dom
+            .read(|cx| cx.editable_caret_affinity(area.get(cx.gc))),
+        gfx::CaretAffinity::Upstream
+    );
+    // Second ArrowDown -> line 2 restores col 5 (`8 + 5 = 13`) using preferred_x!
+    press(&mut page, "ArrowDown", 0);
+    assert_eq!(state(&page, &area).1, "13,13,none");
+
+    // Horizontal move resets preferred_x: ArrowLeft -> 12 (col 4), then ArrowUp -> line 1 -> line 0 col 4 (`4`).
+    press(&mut page, "ArrowLeft", 0);
+    assert_eq!(state(&page, &area).1, "12,12,none");
+    press(&mut page, "ArrowUp", 0);
+    assert_eq!(state(&page, &area).1, "8,8,none");
+    press(&mut page, "ArrowUp", 0);
+    assert_eq!(state(&page, &area).1, "4,4,none");
+
+    // Visual End on soft-wrapped line 0 goes to 6 with Upstream affinity;
+    // visual Home on line 0 goes to 0 with Downstream affinity.
+    press(&mut page, "End", 0);
+    assert_eq!(state(&page, &area).1, "6,6,none");
+    assert_eq!(
+        page.dom
+            .read(|cx| cx.editable_caret_affinity(area.get(cx.gc))),
+        gfx::CaretAffinity::Upstream
+    );
+    press(&mut page, "Home", 0);
+    assert_eq!(state(&page, &area).1, "0,0,none");
+    assert_eq!(
+        page.dom
+            .read(|cx| cx.editable_caret_affinity(area.get(cx.gc))),
+        gfx::CaretAffinity::Downstream
+    );
+
+    // PageDown jumps by page (2 lines in Fake) from line 0 to line 2; Shift+PageUp extends back.
+    press(&mut page, "PageDown", 0);
+    assert_eq!(state(&page, &area).1, "8,8,none");
+    press(&mut page, "PageUp", dom::modifiers::SHIFT);
+    assert_eq!(state(&page, &area).1, "0,8,backward");
 }

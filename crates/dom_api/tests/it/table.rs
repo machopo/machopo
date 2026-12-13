@@ -53,6 +53,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "KeyboardEvent",
             "InputEvent",
             "TextEvent",
+            "CompositionEvent",
             "ErrorEvent",
             "PromiseRejectionEvent",
             "Window",
@@ -338,6 +339,8 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "WebSocket",
             "EventSource",
             "BroadcastChannel",
+            "DataTransfer",
+            "ClipboardEvent",
         ]
     );
     for (index, desc) in INTERFACES.iter().enumerate() {
@@ -531,6 +534,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "WebSocket"
                 | "EventSource"
                 | "BroadcastChannel"
+                | "DataTransfer"
+                | "ClipboardEvent"
+                | "CompositionEvent"
                 | "ValidityState"
         );
         assert_eq!(desc.node, node, "{}", desc.name);

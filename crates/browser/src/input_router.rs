@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gfx::{PointF, RectF, Transform};
-use protocol::input::{InputEvent, KeyScrollKey};
+use protocol::input::{
+    ClipboardAction, ClipboardToken, InputEvent, KeyScrollKey, clipboard_shortcut,
+};
 use protocol::renderer::{CursorType, KeyScrollBubble, RemoteHitTestResult, WheelScrollOutcome};
 use protocol::viz::{AggregatedHitTestRegion, FrameSinkId};
 use protocol::{LocalFrameToken, RemoteFrameToken};
@@ -22,6 +24,11 @@ use protocol::{LocalFrameToken, RemoteFrameToken};
 /// falling back to the queried local root. Headless and automation modes leave
 /// `ask_timeout` disabled (`None`) for deterministic synchronization.
 pub(crate) const INTERACTIVE_ASK_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Timeout for an unresolved paste round-trip (`KeyDown` -> `RequestClipboardPaste`
+/// -> `DeliverClipboardPaste` -> `ClipboardPasteAck`) in interactive window mode,
+/// preventing a stalled renderer from blocking trailing inputs indefinitely.
+const INTERACTIVE_PASTE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum recursive `ASK` hops (`A -> B -> C -> ...`) for a single event,
 /// guarding against cyclic or self-referential tokens from a misbehaving
@@ -132,6 +139,27 @@ struct InFlightEvent {
     /// Present for wheel events whose unconsumed delta may bubble to an
     /// ancestor local root.
     bubble: Option<BubbleContext>,
+    /// Single-use write token minted for a `Copy` or `Cut` keydown; revoked
+    /// when this event is acked or drained if not already consumed.
+    clipboard_write_token: Option<ClipboardToken>,
+    /// Single-use paste token minted for a `Paste` keydown; if this event is
+    /// acked before `RequestClipboardPaste` arrives, the `keydown` was
+    /// canceled and `pending_paste` can release immediately without touching
+    /// the clipboard.
+    paste_keydown_token: Option<ClipboardToken>,
+}
+
+#[derive(Debug)]
+struct PendingPaste {
+    token: ClipboardToken,
+    target_root: LocalFrameToken,
+    /// `true` once `RequestClipboardPaste` has been validated and consumed.
+    requested: bool,
+    /// `true` once `DeliverClipboardPaste` has been sent to `target_root`.
+    delivered: bool,
+    started_at: Instant,
+    held_acks: Vec<(Option<u64>, bool)>,
+    queue: VecDeque<QueuedEvent>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +198,17 @@ pub(crate) struct InputRouter {
     focus_advance_active: bool,
     focus_advance_held_acks: Vec<(Option<u64>, bool)>,
     focus_advance_queue: VecDeque<QueuedEvent>,
+    /// Whether macOS clipboard shortcuts (`Cmd+C/X/V`) are used instead of
+    /// Windows/Linux (`Ctrl+C/X/V`, `Ctrl/Shift+Insert`, `Shift+Delete`).
+    mac: bool,
+    next_clipboard_token: u64,
+    /// Live single-use `Copy`/`Cut` write tokens bound to the local root that
+    /// received the trusted shortcut `keydown`.
+    pending_write_tokens: HashMap<ClipboardToken, LocalFrameToken>,
+    /// Active trusted `Paste` shortcut awaiting `RequestClipboardPaste` ->
+    /// `DeliverClipboardPaste` -> `ClipboardPasteAck`, queuing subsequent
+    /// inputs (`keyup`, `Enter`) so event order stays deterministic.
+    pending_paste: Option<PendingPaste>,
 }
 
 impl Default for InputRouter {
@@ -186,27 +225,142 @@ impl Default for InputRouter {
             focus_advance_active: false,
             focus_advance_held_acks: Vec::new(),
             focus_advance_queue: VecDeque::new(),
+            mac: cfg!(target_os = "macos"),
+            next_clipboard_token: 1,
+            pending_write_tokens: HashMap::new(),
+            pending_paste: None,
         }
     }
 }
 
 impl InputRouter {
+    /// Sets whether macOS shortcut conventions (`Cmd`) are active.
+    pub(crate) fn set_mac(&mut self, mac: bool) {
+        self.mac = mac;
+    }
+
     /// Replaces the Viz aggregated hit-test snapshot.
     pub(crate) fn set_hit_test_regions(&mut self, regions: Arc<[AggregatedHitTestRegion]>) {
         self.hit_test.set_regions(regions);
     }
 
-    /// Configures the optional timeout for `ASK` hit-test round-trips.
+    /// Configures the optional timeout for `ASK` hit-test round-trips (and
+    /// enables [`INTERACTIVE_PASTE_TIMEOUT`] for pending clipboard pastes).
     pub(crate) fn set_ask_timeout(&mut self, timeout: Option<Duration>) {
         self.ask_timeout = timeout;
     }
 
-    /// Deadline of the active `ASK` round-trip when a timeout is configured.
+    /// Earliest deadline of an active `ASK` or pending-paste round-trip when
+    /// interactive timeouts are configured.
     pub(crate) fn next_ask_deadline(&self) -> Option<Instant> {
-        let limit = self.ask_timeout?;
-        self.pending_ask
+        let ask_limit = self.ask_timeout?;
+        let ask_deadline = self
+            .pending_ask
             .as_ref()
-            .and_then(|ask| ask.sent_at.checked_add(limit))
+            .and_then(|ask| ask.sent_at.checked_add(ask_limit));
+        let paste_limit = ask_limit.max(INTERACTIVE_PASTE_TIMEOUT);
+        let paste_deadline = self
+            .pending_paste
+            .as_ref()
+            .and_then(|paste| paste.started_at.checked_add(paste_limit));
+        match (ask_deadline, paste_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Validates and consumes a single-use `Copy`/`Cut` write token sent by
+    /// `sender_root`. Returns `true` iff `token` was minted for `sender_root`
+    /// and has not yet been consumed or revoked.
+    pub(crate) fn consume_write_token(
+        &mut self,
+        sender_root: LocalFrameToken,
+        token: ClipboardToken,
+    ) -> bool {
+        if self.pending_write_tokens.get(&token) == Some(&sender_root) {
+            self.pending_write_tokens.remove(&token);
+            return true;
+        }
+        false
+    }
+
+    /// Validates `RendererHostMsg::RequestClipboardPaste { token }` from
+    /// `sender_root`. Marks the active pending paste as requested (single-use)
+    /// and returns `true` iff the browser should read the clipboard and reply
+    /// via `deliver_clipboard_paste`.
+    pub(crate) fn on_request_clipboard_paste(
+        &mut self,
+        sender_root: LocalFrameToken,
+        token: ClipboardToken,
+    ) -> bool {
+        if let Some(paste) = self.pending_paste.as_mut()
+            && paste.target_root == sender_root
+            && paste.token == token
+            && !paste.requested
+        {
+            paste.requested = true;
+            return true;
+        }
+        false
+    }
+
+    /// Resolves the target local root for `WebContents::deliver_clipboard_paste`
+    /// once the embedder has read the clipboard for `token`. Returns `None` if
+    /// the pending paste expired, was canceled, or was already delivered.
+    pub(crate) fn take_paste_delivery_target(
+        &mut self,
+        token: ClipboardToken,
+        now: Instant,
+    ) -> Option<LocalFrameToken> {
+        let paste = self.pending_paste.as_mut()?;
+        if paste.token == token && paste.requested && !paste.delivered {
+            paste.delivered = true;
+            paste.started_at = now;
+            return Some(paste.target_root);
+        }
+        None
+    }
+
+    /// Handles `RendererHostMsg::ClipboardPasteAck { token }` from
+    /// `sender_root`, releasing held acks and replaying inputs queued behind
+    /// the paste round-trip.
+    pub(crate) fn on_clipboard_paste_ack(
+        &mut self,
+        host: &mut impl InputHost,
+        sender_root: LocalFrameToken,
+        token: ClipboardToken,
+        now: Instant,
+    ) {
+        let matches = self.pending_paste.as_ref().is_some_and(|paste| {
+            paste.target_root == sender_root && paste.token == token && paste.delivered
+        });
+        if !matches {
+            return;
+        }
+        let Some(paste) = self.pending_paste.take() else {
+            return;
+        };
+        self.finish_pending_paste(host, paste, now);
+    }
+
+    fn finish_pending_paste(
+        &mut self,
+        host: &mut impl InputHost,
+        paste: PendingPaste,
+        now: Instant,
+    ) {
+        for (frame_token, synthetic) in paste.held_acks {
+            if self.focus_advance_active {
+                self.focus_advance_held_acks.push((frame_token, synthetic));
+            } else {
+                host.post_input_ack(frame_token, synthetic);
+            }
+        }
+        if host.is_main_crashed() {
+            drain_queued_as_acked(host, paste.queue);
+        } else {
+            self.replay_queued(host, paste.queue, now);
+        }
     }
 
     /// Marks the start of a cross-process sequential focus handoff so
@@ -257,11 +411,24 @@ impl InputRouter {
             .focus_advance_held_acks
             .len()
             .max(usize::from(self.focus_advance_active));
+        let queued_paste = self.pending_paste.as_ref().map_or(0usize, |paste| {
+            paste
+                .queue
+                .iter()
+                .filter(|ev| matches!(ev, QueuedEvent::Input(_)))
+                .count()
+        });
+        let held_paste = self
+            .pending_paste
+            .as_ref()
+            .map_or(0usize, |paste| paste.held_acks.len());
         u32::try_from(
             dispatched
                 .saturating_add(queued_ask)
                 .saturating_add(queued_focus)
-                .saturating_add(active_focus),
+                .saturating_add(active_focus)
+                .saturating_add(queued_paste)
+                .saturating_add(held_paste),
         )
         .unwrap_or(u32::MAX)
     }
@@ -316,6 +483,10 @@ impl InputRouter {
                 .push_back(QueuedEvent::Input(event));
             return;
         }
+        if let Some(paste) = &mut self.pending_paste {
+            paste.queue.push_back(QueuedEvent::Input(event));
+            return;
+        }
         self.route_event(host, event, now);
     }
 
@@ -339,6 +510,12 @@ impl InputRouter {
             ) {
                 self.focus_advance_queue
                     .push_back(QueuedEvent::SyntheticLeave);
+            }
+            return;
+        }
+        if let Some(paste) = &mut self.pending_paste {
+            if !matches!(paste.queue.back(), Some(QueuedEvent::SyntheticLeave)) {
+                paste.queue.push_back(QueuedEvent::SyntheticLeave);
             }
             return;
         }
@@ -460,34 +637,40 @@ impl InputRouter {
         }
     }
 
-    /// Expires an overdue `ASK` round-trip in interactive mode by falling back
-    /// to the queried local root.
+    /// Expires an overdue `ASK` or pending-paste round-trip in interactive
+    /// mode so a stalled renderer cannot block trailing input indefinitely.
     pub(crate) fn tick_timeout(&mut self, host: &mut impl InputHost, now: Instant) {
         let Some(limit) = self.ask_timeout else {
             return;
         };
-        let expired = self
+        if self
             .pending_ask
             .as_ref()
-            .is_some_and(|ask| now.saturating_duration_since(ask.sent_at) >= limit);
-        if !expired {
-            return;
+            .is_some_and(|ask| now.saturating_duration_since(ask.sent_at) >= limit)
+            && let Some(mut ask) = self.pending_ask.take()
+        {
+            if host.is_main_crashed() {
+                drain_queued_as_acked(host, ask.events);
+            } else {
+                self.dispatch_ask_head(
+                    host,
+                    &mut ask.events,
+                    ask.queried_root,
+                    ask.queried_point,
+                    ask.queried_tab_to_target,
+                );
+                self.replay_queued(host, ask.events, now);
+            }
         }
-        let Some(mut ask) = self.pending_ask.take() else {
-            return;
-        };
-        if host.is_main_crashed() {
-            drain_queued_as_acked(host, ask.events);
-            return;
+        let paste_limit = limit.max(INTERACTIVE_PASTE_TIMEOUT);
+        if self
+            .pending_paste
+            .as_ref()
+            .is_some_and(|paste| now.saturating_duration_since(paste.started_at) >= paste_limit)
+            && let Some(paste) = self.pending_paste.take()
+        {
+            self.finish_pending_paste(host, paste, now);
         }
-        self.dispatch_ask_head(
-            host,
-            &mut ask.events,
-            ask.queried_root,
-            ask.queried_point,
-            ask.queried_tab_to_target,
-        );
-        self.replay_queued(host, ask.events, now);
     }
 
     /// Records `RendererHostMsg::InputEventAck` from `sender_root`, validating
@@ -519,6 +702,9 @@ impl InputRouter {
             // Unsolicited ack from a renderer with nothing in flight: ignore.
             return;
         };
+        if let Some(write_token) = entry.clipboard_write_token {
+            self.pending_write_tokens.remove(&write_token);
+        }
         if !host.is_main_crashed() {
             match entry.bubble {
                 Some(BubbleContext::Wheel {
@@ -582,6 +768,32 @@ impl InputRouter {
         let main_frame_token = (sender_root == host.main_local_root())
             .then_some(frame_token)
             .flatten();
+        if let Some(paste_token) = entry.paste_keydown_token
+            && self
+                .pending_paste
+                .as_ref()
+                .is_some_and(|paste| paste.token == paste_token)
+        {
+            if self
+                .pending_paste
+                .as_ref()
+                .is_some_and(|paste| paste.requested)
+            {
+                if let Some(paste) = self.pending_paste.as_mut() {
+                    paste.held_acks.push((main_frame_token, entry.synthetic));
+                }
+                return;
+            }
+            // The paste keydown finished without sending `RequestClipboardPaste`
+            // (e.g. `keydown.preventDefault()`): release the paste queue
+            // immediately without ever reading the clipboard.
+            if let Some(mut paste) = self.pending_paste.take() {
+                let started_at = paste.started_at;
+                paste.held_acks.push((main_frame_token, entry.synthetic));
+                self.finish_pending_paste(host, paste, started_at);
+            }
+            return;
+        }
         if self.focus_advance_active {
             self.focus_advance_held_acks
                 .push((main_frame_token, entry.synthetic));
@@ -653,13 +865,36 @@ impl InputRouter {
             self.hovered_target = None;
         }
         self.cursor.remove(dead);
+        self.pending_write_tokens.retain(|_, root| *root != dead);
         if let Some(queue) = self.in_flight.remove(&dead) {
             for entry in queue {
+                if let Some(write_token) = entry.clipboard_write_token {
+                    self.pending_write_tokens.remove(&write_token);
+                }
                 if self.focus_advance_active {
                     self.focus_advance_held_acks.push((None, entry.synthetic));
                 } else {
                     host.post_input_ack(None, entry.synthetic);
                 }
+            }
+        }
+        if self
+            .pending_paste
+            .as_ref()
+            .is_some_and(|paste| paste.target_root == dead)
+            && let Some(paste) = self.pending_paste.take()
+        {
+            for (frame_token, synthetic) in paste.held_acks {
+                if self.focus_advance_active {
+                    self.focus_advance_held_acks.push((frame_token, synthetic));
+                } else {
+                    host.post_input_ack(frame_token, synthetic);
+                }
+            }
+            if host.is_main_crashed() || dead == host.main_local_root() {
+                drain_queued_as_acked(host, paste.queue);
+            } else {
+                self.replay_queued(host, paste.queue, now);
             }
         }
         if self
@@ -685,9 +920,16 @@ impl InputRouter {
         self.mouse_capture = None;
         self.hovered_target = None;
         self.cursor.clear();
+        self.pending_write_tokens.clear();
         self.focus_advance_active = false;
         for (frame_token, synthetic) in self.focus_advance_held_acks.drain(..) {
             host.post_input_ack(frame_token, synthetic);
+        }
+        if let Some(paste) = self.pending_paste.take() {
+            for (frame_token, synthetic) in paste.held_acks {
+                host.post_input_ack(frame_token, synthetic);
+            }
+            drain_queued_as_acked(host, paste.queue);
         }
         let drained: Vec<InFlightEvent> = self
             .in_flight
@@ -713,6 +955,15 @@ impl InputRouter {
         id
     }
 
+    fn next_clipboard_token(&mut self) -> ClipboardToken {
+        let id = self.next_clipboard_token;
+        self.next_clipboard_token = id.wrapping_add(1);
+        if self.next_clipboard_token == 0 {
+            self.next_clipboard_token = 1;
+        }
+        ClipboardToken(id)
+    }
+
     fn send_tracked(
         &mut self,
         host: &mut impl InputHost,
@@ -721,10 +972,32 @@ impl InputRouter {
         synthetic: bool,
         bubble: Option<BubbleContext>,
     ) {
+        self.send_tracked_with_clipboard(host, target, event, synthetic, bubble, None, None);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper tracking per-event bubble and clipboard capability metadata"
+    )]
+    fn send_tracked_with_clipboard(
+        &mut self,
+        host: &mut impl InputHost,
+        target: LocalFrameToken,
+        event: InputEvent,
+        synthetic: bool,
+        bubble: Option<BubbleContext>,
+        clipboard_write_token: Option<ClipboardToken>,
+        paste_keydown_token: Option<ClipboardToken>,
+    ) {
         self.in_flight
             .entry(target)
             .or_default()
-            .push_back(InFlightEvent { synthetic, bubble });
+            .push_back(InFlightEvent {
+                synthetic,
+                bubble,
+                clipboard_write_token,
+                paste_keydown_token,
+            });
         host.send_input_event(target, event);
     }
 
@@ -746,10 +1019,13 @@ impl InputRouter {
         self.hovered_target = Some(target);
     }
 
-    fn route_event(&mut self, host: &mut impl InputHost, event: InputEvent, now: Instant) {
+    fn route_event(&mut self, host: &mut impl InputHost, mut event: InputEvent, now: Instant) {
         let main_root = host.main_local_root();
-        match &event {
+        match &mut event {
             InputEvent::Key(key) => {
+                // Always clear any pre-populated token; only `InputRouter`
+                // mints single-use clipboard tokens for trusted keydowns.
+                key.clipboard_token = None;
                 let shortcut = key.modifiers.ctrl || key.modifiers.alt || key.modifiers.meta;
                 let bubble = (key.down && !shortcut)
                     .then(|| KeyScrollKey::from_dom_key(&key.key))
@@ -759,11 +1035,51 @@ impl InputRouter {
                         expected_shift: key.modifiers.shift,
                     });
                 let target = host.focused_local_root();
-                self.send_tracked(host, target, event, false, bubble);
+                key.mac_shortcuts = self.mac;
+                let mut write_token = None;
+                let mut paste_token = None;
+                if key.down
+                    && let Some(action) = clipboard_shortcut(&key.key, key.modifiers, self.mac)
+                {
+                    let token = self.next_clipboard_token();
+                    key.clipboard_token = Some(token);
+                    match action {
+                        ClipboardAction::Copy | ClipboardAction::Cut => {
+                            self.pending_write_tokens.insert(token, target);
+                            write_token = Some(token);
+                        }
+                        ClipboardAction::Paste => {
+                            self.pending_paste = Some(PendingPaste {
+                                token,
+                                target_root: target,
+                                requested: false,
+                                delivered: false,
+                                started_at: now,
+                                held_acks: Vec::new(),
+                                queue: VecDeque::new(),
+                            });
+                            paste_token = Some(token);
+                        }
+                    }
+                }
+                self.send_tracked_with_clipboard(
+                    host,
+                    target,
+                    event,
+                    false,
+                    bubble,
+                    write_token,
+                    paste_token,
+                );
                 return;
             }
             InputEvent::BubbledScroll { .. } | InputEvent::BubbledKeyScroll { .. } => {
                 self.send_tracked(host, main_root, event, false, None);
+                return;
+            }
+            InputEvent::ImePreedit { .. } | InputEvent::ImeCommit { .. } => {
+                let target = host.focused_local_root();
+                self.send_tracked(host, target, event, false, None);
                 return;
             }
             InputEvent::MouseLeave => {
@@ -904,7 +1220,9 @@ impl InputRouter {
             | InputEvent::BubbledScroll { .. }
             | InputEvent::BubbledKeyScroll { .. }
             | InputEvent::MouseLeave
-            | InputEvent::Key(_) => None,
+            | InputEvent::Key(_)
+            | InputEvent::ImePreedit { .. }
+            | InputEvent::ImeCommit { .. } => None,
         };
         match event {
             InputEvent::MouseMove { .. } => {
@@ -929,7 +1247,9 @@ impl InputRouter {
             | InputEvent::BubbledScroll { .. }
             | InputEvent::BubbledKeyScroll { .. }
             | InputEvent::MouseLeave
-            | InputEvent::Key(_) => {}
+            | InputEvent::Key(_)
+            | InputEvent::ImePreedit { .. }
+            | InputEvent::ImeCommit { .. } => {}
         }
         self.send_tracked(host, target, with_point(event, local_pt), false, bubble);
     }
@@ -1038,7 +1358,11 @@ fn event_point(event: &InputEvent) -> Option<PointF> {
         | InputEvent::MouseUp { x, y, .. }
         | InputEvent::MouseWheel { x, y, .. }
         | InputEvent::BubbledScroll { x, y, .. } => Some(PointF::new(x, y)),
-        InputEvent::MouseLeave | InputEvent::Key(_) | InputEvent::BubbledKeyScroll { .. } => None,
+        InputEvent::MouseLeave
+        | InputEvent::Key(_)
+        | InputEvent::BubbledKeyScroll { .. }
+        | InputEvent::ImePreedit { .. }
+        | InputEvent::ImeCommit { .. } => None,
     }
 }
 
@@ -1099,7 +1423,9 @@ fn with_point(event: InputEvent, pt: PointF) -> InputEvent {
         },
         other @ (InputEvent::MouseLeave
         | InputEvent::Key(_)
-        | InputEvent::BubbledKeyScroll { .. }) => other,
+        | InputEvent::BubbledKeyScroll { .. }
+        | InputEvent::ImePreedit { .. }
+        | InputEvent::ImeCommit { .. }) => other,
     }
 }
 
@@ -2462,6 +2788,8 @@ mod tests {
             key_code: 65,
             repeat: false,
             modifiers: Modifiers::NONE,
+            clipboard_token: None,
+            mac_shortcuts: cfg!(target_os = "macos"),
         });
 
         // Default focused root is main root A.
@@ -2515,6 +2843,8 @@ mod tests {
                 key_code: 0,
                 repeat: false,
                 modifiers,
+                clipboard_token: None,
+                mac_shortcuts: cfg!(target_os = "macos"),
             })
         };
 
@@ -2734,5 +3064,154 @@ mod tests {
                 && (in_tab.height - expected.height).abs() < 1e-2,
             "got {in_tab:?}, expected {expected:?}"
         );
+    }
+
+    #[test]
+    fn clipboard_paste_queue_ordering_cancel_timeout_and_tokens() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.set_focused_root(ROOT_A);
+        let mut router = InputRouter::default();
+        router.set_mac(false);
+        let t0 = Instant::now();
+
+        let make_key = |down: bool, key: &str, modifiers: Modifiers| {
+            InputEvent::Key(protocol::input::KeyboardEvent {
+                down,
+                key: key.to_owned(),
+                code: String::new(),
+                text: String::new(),
+                location: 0,
+                key_code: 0,
+                repeat: false,
+                modifiers,
+                clipboard_token: None,
+                mac_shortcuts: false,
+            })
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let cmd = Modifiers {
+            meta: true,
+            ..Modifiers::NONE
+        };
+
+        // 1. Ctrl+V mints non-zero token and queues trailing KeyUp + Enter until
+        //    ClipboardPasteAck arrives; token is single-use.
+        router.forward_input_event(&mut host, make_key(true, "v", ctrl), t0);
+        assert_eq!(host.sent_input.len(), 1);
+        let paste_token = match &host.sent_input[0].1 {
+            InputEvent::Key(k) => k.clipboard_token.expect("paste token minted"),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_ne!(paste_token.0, 0);
+        host.sent_input.clear();
+
+        // Trailing KeyUp + Enter arrive 0 ms later -> queued, NOT sent yet!
+        router.forward_input_event(&mut host, make_key(false, "v", ctrl), t0);
+        router.forward_input_event(&mut host, make_key(true, "Enter", Modifiers::NONE), t0);
+        assert!(host.sent_input.is_empty());
+        assert_eq!(router.input_in_flight(), 3);
+
+        // Wrong root or wrong token is rejected.
+        assert!(!router.on_request_clipboard_paste(ROOT_B, paste_token));
+        assert!(!router.on_request_clipboard_paste(ROOT_A, ClipboardToken(paste_token.0 + 99)));
+        // Valid root + token succeeds ONCE (single-use).
+        assert!(router.on_request_clipboard_paste(ROOT_A, paste_token));
+        assert!(!router.on_request_clipboard_paste(ROOT_A, paste_token));
+
+        // KeyDown ack is held while paste delivery is in flight so input_in_flight stays > 0.
+        router.on_input_event_ack(&mut host, ROOT_A, Some(11), None, None);
+        assert!(host.posted_acks.is_empty());
+        assert_eq!(router.input_in_flight(), 3);
+
+        // Browser delivers clipboard -> target resolved once, then ClipboardPasteAck releases queue.
+        assert_eq!(
+            router.take_paste_delivery_target(paste_token, t0),
+            Some(ROOT_A)
+        );
+        assert_eq!(router.take_paste_delivery_target(paste_token, t0), None);
+        router.on_clipboard_paste_ack(&mut host, ROOT_A, paste_token, t0);
+        assert_eq!(host.posted_acks, vec![(Some(11), false)]);
+        assert_eq!(host.sent_input.len(), 2);
+        assert!(matches!(&host.sent_input[0].1, InputEvent::Key(k) if !k.down && k.key == "v"));
+        assert!(matches!(&host.sent_input[1].1, InputEvent::Key(k) if k.down && k.key == "Enter"));
+        assert_eq!(router.input_in_flight(), 2);
+        router.on_input_event_ack(&mut host, ROOT_A, None, None, None);
+        router.on_input_event_ack(&mut host, ROOT_A, None, None, None);
+        assert_eq!(router.input_in_flight(), 0);
+
+        // 2. keydown.preventDefault(): KeyDown ack arrives WITHOUT RequestClipboardPaste ->
+        //    paste token is revoked immediately and trailing keys replay right away.
+        host.sent_input.clear();
+        host.posted_acks.clear();
+        router.forward_input_event(&mut host, make_key(true, "v", ctrl), t0);
+        let canceled_token = match &host.sent_input[0].1 {
+            InputEvent::Key(k) => k.clipboard_token.expect("paste token minted"),
+            other => panic!("unexpected {other:?}"),
+        };
+        host.sent_input.clear();
+        router.forward_input_event(&mut host, make_key(false, "v", ctrl), t0);
+        assert!(host.sent_input.is_empty());
+        router.on_input_event_ack(&mut host, ROOT_A, Some(22), None, None);
+        assert_eq!(host.posted_acks, vec![(Some(22), false)]);
+        assert_eq!(host.sent_input.len(), 1);
+        assert!(!router.on_request_clipboard_paste(ROOT_A, canceled_token));
+        router.on_input_event_ack(&mut host, ROOT_A, None, None, None);
+        assert_eq!(router.input_in_flight(), 0);
+
+        // 3. Copy write token is bound to target root, single-use, and revoked on InputEventAck.
+        host.sent_input.clear();
+        router.forward_input_event(&mut host, make_key(true, "c", ctrl), t0);
+        let copy_token = match &host.sent_input[0].1 {
+            InputEvent::Key(k) => k.clipboard_token.expect("copy token minted"),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(!router.consume_write_token(ROOT_B, copy_token));
+        assert!(router.consume_write_token(ROOT_A, copy_token));
+        assert!(!router.consume_write_token(ROOT_A, copy_token));
+        router.on_input_event_ack(&mut host, ROOT_A, None, None, None);
+
+        // Unused write token revoked on ack.
+        host.sent_input.clear();
+        router.forward_input_event(&mut host, make_key(true, "x", ctrl), t0);
+        let cut_token = match &host.sent_input[0].1 {
+            InputEvent::Key(k) => k.clipboard_token.expect("cut token minted"),
+            other => panic!("unexpected {other:?}"),
+        };
+        router.on_input_event_ack(&mut host, ROOT_A, None, None, None);
+        assert!(!router.consume_write_token(ROOT_A, cut_token));
+
+        // 4. macOS mode mints for Cmd+V and NOT Ctrl+V; interactive timeout unsticks stalled paste.
+        router.set_mac(true);
+        router.set_ask_timeout(Some(INTERACTIVE_ASK_TIMEOUT));
+        host.sent_input.clear();
+        host.posted_acks.clear();
+        router.forward_input_event(&mut host, make_key(true, "v", ctrl), t0);
+        assert!(matches!(
+            &host.sent_input[0].1,
+            InputEvent::Key(k) if k.clipboard_token.is_none()
+        ));
+        router.on_input_event_ack(&mut host, ROOT_A, None, None, None);
+
+        host.sent_input.clear();
+        host.posted_acks.clear();
+        router.forward_input_event(&mut host, make_key(true, "v", cmd), t0);
+        let mac_token = match &host.sent_input[0].1 {
+            InputEvent::Key(k) => k.clipboard_token.expect("Cmd+V token minted"),
+            other => panic!("unexpected {other:?}"),
+        };
+        host.sent_input.clear();
+        router.forward_input_event(&mut host, make_key(false, "v", cmd), t0);
+        assert!(router.on_request_clipboard_paste(ROOT_A, mac_token));
+        router.on_input_event_ack(&mut host, ROOT_A, Some(33), None, None);
+        assert!(router.next_ask_deadline().is_some());
+        router.tick_timeout(&mut host, t0 + INTERACTIVE_PASTE_TIMEOUT);
+        assert_eq!(host.posted_acks, vec![(Some(33), false)]);
+        assert_eq!(host.sent_input.len(), 1);
+        router.on_input_event_ack(&mut host, ROOT_A, None, None, None);
+        assert_eq!(router.input_in_flight(), 0);
     }
 }

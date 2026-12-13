@@ -567,6 +567,8 @@ fn key(down: bool, name: &str, modifiers: u16) -> dom_api::KeyInput {
         location: 0,
         repeat: false,
         modifiers,
+        clipboard_token: None,
+        mac: cfg!(target_os = "macos"),
     }
 }
 

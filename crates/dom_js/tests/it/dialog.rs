@@ -132,6 +132,8 @@ fn key_event(key: &str, down: bool) -> KeyInput {
         modifiers: 0,
         key_code: if key == "Escape" { 27 } else { 65 },
         text: String::new(),
+        clipboard_token: None,
+        mac: cfg!(target_os = "macos"),
     }
 }
 

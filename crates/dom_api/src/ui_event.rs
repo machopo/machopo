@@ -16,8 +16,8 @@ use elise::Gc;
 use gfx::{ElementBox, PointF};
 
 use crate::interfaces::{
-    InputEventInit, KeyboardEventInit, MouseEventInit, PointerEventInit, UIEventInit,
-    WheelEventInit,
+    CompositionEventInit, InputEventInit, KeyboardEventInit, MouseEventInit, PointerEventInit,
+    UIEventInit, WheelEventInit,
 };
 use crate::typed::{
     DomStr, FiniteDouble, NullableStr, OpFront, PointerEventListArg, RelatedTarget, ViewObject,
@@ -1174,5 +1174,65 @@ pub(crate) fn init_text_event<'gc>(
     cx.set_ui_event_view_and_detail(this, view, 0);
     let text = cx.text_event_data(this).expect("`this` is a text event");
     cx.set_text_event_text(text, data.unwrap_or("undefined"));
+    Ok(())
+}
+
+/// `new CompositionEvent(type, eventInitDict)` (UI Events' `CompositionEvent`).
+pub(crate) fn construct_composition_event<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    event_type: &str,
+    init: &CompositionEventInit<O::Node>,
+) -> Result<Gc<'gc, Event>, ApiError> {
+    let event = cx.create_event(
+        names::intern(event_type),
+        EventFlags {
+            bubbles: init.bubbles,
+            cancelable: init.cancelable,
+            composed: init.composed,
+            trusted: false,
+        },
+        op.current_context(cx),
+    );
+    cx.set_composition_event_data(
+        event,
+        init_view(op, cx, &init.view),
+        init.detail,
+        &init.data,
+    );
+    Ok(event)
+}
+
+/// A `CompositionEvent`'s `data`.
+pub(crate) fn composition_data<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<DomStr<'gc>, ApiError> {
+    let data = cx
+        .composition_event_data(this)
+        .expect("`this` is a composition event");
+    Ok(DomStr::Owned(cx.composition_event_text(data)))
+}
+
+/// `initCompositionEvent(type, bubbles, cancelable, view, data)`: nothing while
+/// dispatching; else initializes event type/flags, view, and `data`.
+pub(crate) fn init_composition_event<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+    event_type: &str,
+    bubbles: bool,
+    cancelable: bool,
+    view: Option<Gc<'gc, Window>>,
+    data: &str,
+) -> Result<(), ApiError> {
+    if cx.event_state(this).dispatching {
+        return Ok(());
+    }
+    cx.init_event(this, names::intern(event_type), bubbles, cancelable);
+    cx.set_ui_event_view_and_detail(this, view, 0);
+    let comp = cx
+        .composition_event_data(this)
+        .expect("`this` is a composition event");
+    cx.set_composition_event_text(comp, data);
     Ok(())
 }

@@ -540,6 +540,10 @@ input::-internal-inner-editor {
   text-overflow: inherit;
 }
 
+input:focus::-internal-inner-editor {
+  text-overflow: clip;
+}
+
 textarea::-internal-inner-editor {
   display: block;
 }

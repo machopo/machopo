@@ -70,7 +70,8 @@ use layout::{
 use smallvec::SmallVec;
 
 pub use background::{
-    BackgroundImages, Caret, CaretPosition, RemoteFramePaint, SelectionColors, TextSelection,
+    BackgroundImages, Caret, CaretPosition, CompositionUnderline, RemoteFramePaint,
+    SelectionColors, TextSelection,
 };
 use cull_rect::LineCull;
 pub use cull_rect::Viewport;
@@ -3502,7 +3503,7 @@ impl Painter<'_> {
         if !in_block {
             return;
         }
-        let Some((x, top, bottom, style)) = caret_place(fragment, caret.at) else {
+        let Some((x, top, bottom, color)) = caret_place(fragment, caret.at) else {
             return;
         };
         let dsf = self.pre.device_scale_factor;
@@ -3510,7 +3511,6 @@ impl Painter<'_> {
         let (left, top) = (snap_to(origin.x + x, dsf), snap_to(origin.y + top, dsf));
         let bottom = snap_to(origin.y + bottom, dsf);
         let rect = RectF::new(left, top, 1.0, bottom - top);
-        let color = style.rare_inherited.caret_color.resolve(&style.color);
         let op = PaintOp::DrawRect {
             rect,
             flags: PaintFlags::fill(color),
@@ -4079,6 +4079,44 @@ impl Painter<'_> {
                 }
                 for (op, visual_rect) in ops {
                     self.text_item(item, kind, op, visual_rect);
+                }
+            }
+        }
+        // Active IME composition underline (1 CSS px solid across the preedit
+        // span, 2 CSS px thick under the active clause subrange if any).
+        if let Some((text, _)) = run.source.as_ref()
+            && let Some(comp) = self.images.composition(*text)
+        {
+            let (left, right) = run.x_range(comp.range.start, comp.range.end);
+            if right > left {
+                let underline_y = snap_to(baseline + (run.descent() - 1.0).max(1.0), dsf);
+                let thickness = snap_to(1.0, dsf).max(1.0 / dsf);
+                let x0 = snap_to(origin.x + left, dsf);
+                let x1 = snap_to(origin.x + right, dsf);
+                let rect = RectF::new(x0, underline_y, (x1 - x0).max(thickness), thickness);
+                let op = PaintOp::DrawRect {
+                    rect,
+                    flags: PaintFlags::fill(fill),
+                };
+                self.text_item(item, DisplayItemKind::TextDecoration, op, rect);
+                if let Some(thick) = comp.thick {
+                    let (t_left, t_right) = run.x_range(thick.start, thick.end);
+                    if t_right > t_left {
+                        let thick_h = snap_to(2.0, dsf).max(2.0 / dsf);
+                        let tx0 = snap_to(origin.x + t_left, dsf);
+                        let tx1 = snap_to(origin.x + t_right, dsf);
+                        let t_rect = RectF::new(
+                            tx0,
+                            snap_to(underline_y - (thick_h - thickness), dsf),
+                            (tx1 - tx0).max(thickness),
+                            thick_h,
+                        );
+                        let t_op = PaintOp::DrawRect {
+                            rect: t_rect,
+                            flags: PaintFlags::fill(fill),
+                        };
+                        self.text_item(item, DisplayItemKind::TextDecoration, t_op, t_rect);
+                    }
                 }
             }
         }
@@ -5676,17 +5714,20 @@ pub fn caret_rect(fragment: &BoxFragment, at: CaretPosition) -> Option<RectF> {
 }
 
 /// Where in `fragment` (its own space) a caret at `at` is: its x, the
-/// top and bottom of the font there, and the style it is drawn in; `None`
-/// if it isn't on `fragment`'s lines. Downstream: at a soft wrap, at the
-/// start of the next line; after a newline kept at a line's end, on the
+/// top and bottom of the font there, and the resolved color it is drawn in;
+/// `None` if it isn't on `fragment`'s lines. Downstream: at a soft wrap, at
+/// the start of the next line; after a newline kept at a line's end, on the
 /// line after.
-fn caret_place(
-    fragment: &BoxFragment,
-    at: CaretPosition,
-) -> Option<(f32, f32, f32, &Arc<ComputedStyle>)> {
+fn caret_place(fragment: &BoxFragment, at: CaretPosition) -> Option<(f32, f32, f32, Color)> {
     let font = |run: &TextFragment| (run.baseline - run.ascent(), run.baseline + run.descent());
+    let resolve_color =
+        |style: &Arc<ComputedStyle>| style.rare_inherited.caret_color.resolve(&style.color);
     match at {
-        CaretPosition::Text { text, offset } => {
+        CaretPosition::Text {
+            text,
+            offset,
+            affinity,
+        } => {
             // The run that ends at it, if none has it.
             let mut ending = None;
             for (index, line) in fragment.lines.iter().enumerate() {
@@ -5702,9 +5743,30 @@ fn caret_place(
                     }
                     if source.start <= offset && offset < source.end {
                         let (top, bottom) = font(run);
-                        return Some((run.x_range(offset, offset).0, top, bottom, run.style()));
+                        return Some((
+                            run.x_range(offset, offset).0,
+                            top,
+                            bottom,
+                            resolve_color(run.style()),
+                        ));
                     }
                     if offset == source.end {
+                        let after_newline = line.end.as_ref().is_some_and(|end| {
+                            end.kind(&line.runs)
+                                == LineEndKind::Newline {
+                                    text,
+                                    offset: offset.wrapping_sub(1),
+                                }
+                        });
+                        if affinity == gfx::CaretAffinity::Upstream && !after_newline {
+                            let (top, bottom) = font(run);
+                            return Some((
+                                run.x_range(offset, offset).0,
+                                top,
+                                bottom,
+                                resolve_color(run.style()),
+                            ));
+                        }
                         ending = Some((index, run));
                     }
                 }
@@ -5728,11 +5790,16 @@ fn caret_place(
                 Some(next) => {
                     let height = run.ascent() + run.descent();
                     let top = next.rect.y + (next.rect.height - height) / 2.0;
-                    Some((next.rect.x, top, top + height, run.style()))
+                    Some((next.rect.x, top, top + height, resolve_color(run.style())))
                 }
                 None => {
                     let (top, bottom) = font(run);
-                    Some((run.x_range(offset, offset).0, top, bottom, run.style()))
+                    Some((
+                        run.x_range(offset, offset).0,
+                        top,
+                        bottom,
+                        resolve_color(run.style()),
+                    ))
                 }
             }
         }
@@ -5750,7 +5817,7 @@ fn caret_place(
                 end.x(&line.runs),
                 top,
                 end.baseline + end.descent,
-                &end.style,
+                resolve_color(&end.style),
             ))
         }
         CaretPosition::Empty {
@@ -5758,8 +5825,10 @@ fn caret_place(
             ascent,
             descent,
             line_height,
+            color,
+            allow_lines,
         } => {
-            if fragment.node != Some(element) || !fragment.lines.is_empty() {
+            if fragment.node != Some(element) || (!allow_lines && !fragment.lines.is_empty()) {
                 return None;
             }
             let style = &fragment.style;
@@ -5777,7 +5846,12 @@ fn caret_place(
             };
             let height = ascent + descent;
             let top = b.top + p.top + (line_height - height) / 2.0;
-            Some((x, top, top + height, style))
+            Some((
+                x,
+                top,
+                top + height,
+                color.unwrap_or_else(|| resolve_color(style)),
+            ))
         }
     }
 }

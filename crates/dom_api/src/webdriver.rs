@@ -517,9 +517,9 @@ pub fn send_keys<H: ScriptHost>(
         host.mutate(|cx| {
             let node = element.get(cx.gc);
             if crate::editing::is_text_field(cx, node) {
-                let end =
-                    u32::try_from(cx.text_control_value(node).utf16_len()).unwrap_or(u32::MAX);
-                cx.set_selection_range(node, end, end, dom::SelectionDirection::None);
+                let end = u32::try_from(cx.text_control_display_value(node).utf16_len())
+                    .unwrap_or(u32::MAX);
+                cx.set_editable_selection_range(node, end, end, dom::SelectionDirection::None);
             }
         });
     }
@@ -588,7 +588,8 @@ pub fn clear<H: ScriptHost>(
     })?;
     let empty = host.read(|cx| {
         let node = element.get(cx.gc);
-        cx.input_kind(node) == Some(dom::InputKind::File) || cx.text_control_value(node).is_empty()
+        cx.input_kind(node) == Some(dom::InputKind::File)
+            || cx.text_control_display_value(node).is_empty()
     });
     if empty {
         return Ok(());

@@ -13,8 +13,11 @@
 
 use computed_style::{Display, TableDisplay};
 use dom::{Cx, NodeKind, NodeRef, names};
+use gfx::{CaretAffinity, NodeId, PointF};
 
-use crate::{BoxFragment, BoxTree, NodeIdHashMap, NodeIdHashSet};
+use crate::{
+    BoxFragment, BoxTree, LineEndKind, LineFragment, NodeIdHashMap, NodeIdHashSet, TextFragment,
+};
 
 /// A text of the host as laid out: its first character on a line, and
 /// whether it is visible and keeps its line breaks.
@@ -218,4 +221,238 @@ fn first_newline<'gc>(cx: &Cx<'_, 'gc>, text: NodeRef<'gc>) -> Option<u32> {
     let data = data.to_str();
     let byte = data.find('\n')?;
     Some(u32::try_from(data[..byte].encode_utf16().count()).unwrap_or(u32::MAX))
+}
+
+/// Visual line UTF-16 span of `text_node` on `line`: `(start, end, ends_with_newline)`,
+/// where `end` stops before a trailing preserved `\n` so `Home`/`End` and clicks
+/// on a newline-terminated line stay on that line.
+fn line_span(line: &LineFragment, text_node: NodeId, text_len: u32) -> (u32, u32, bool) {
+    let mut start = u32::MAX;
+    let mut end = 0u32;
+    let mut any = false;
+    for run in &line.runs {
+        if let Some((node, source)) = &run.source
+            && *node == text_node
+        {
+            start = start.min(source.start);
+            end = end.max(source.end);
+            any = true;
+        }
+    }
+    if !any {
+        return (text_len, text_len, false);
+    }
+    if let Some(LineEndKind::Newline { text, offset }) =
+        line.end.as_ref().map(|e| e.kind(&line.runs))
+        && text == text_node
+    {
+        return (start.min(offset), offset.min(text_len), true);
+    }
+    (start.min(text_len), end.min(text_len), false)
+}
+
+/// Horizontal hit-test on `line` for `text_node` at border-box local X `x`.
+fn line_offset_for_x(
+    line: &LineFragment,
+    text_node: NodeId,
+    text_len: u32,
+    x: f32,
+) -> (u32, CaretAffinity) {
+    let runs: Vec<&TextFragment> = line
+        .runs
+        .iter()
+        .filter(|run| run.source.as_ref().is_some_and(|(n, _)| *n == text_node))
+        .collect();
+    if runs.is_empty() {
+        return (text_len, CaretAffinity::Downstream);
+    }
+    let chosen = runs
+        .iter()
+        .copied()
+        .find(|run| x >= run.x && x <= run.x + run.advance)
+        .unwrap_or_else(|| {
+            if x <= runs[0].x {
+                runs[0]
+            } else if let Some(&last) = runs.last()
+                && x >= last.x + last.advance
+            {
+                last
+            } else {
+                runs.iter()
+                    .copied()
+                    .min_by(|a, b| {
+                        let dist = |run: &TextFragment| {
+                            let end = run.x + run.advance;
+                            if x < run.x {
+                                run.x - x
+                            } else if x > end {
+                                x - end
+                            } else {
+                                0.0
+                            }
+                        };
+                        dist(a).total_cmp(&dist(b))
+                    })
+                    .unwrap_or(runs[0])
+            }
+        });
+    let (mut offset, mut affinity) = chosen
+        .offset_for_x(x)
+        .unwrap_or((0, CaretAffinity::Downstream));
+    if let Some(LineEndKind::Newline { text, offset: nl }) =
+        line.end.as_ref().map(|e| e.kind(&line.runs))
+        && text == text_node
+        && offset > nl
+    {
+        offset = nl;
+        affinity = CaretAffinity::Upstream;
+    }
+    (offset.min(text_len), affinity)
+}
+
+/// Border-box local X coordinate of `offset` on `line` for `text_node`.
+fn caret_x_on_line(line: &LineFragment, text_node: NodeId, offset: u32) -> f32 {
+    let mut ending: Option<&TextFragment> = None;
+    let mut last: Option<&TextFragment> = None;
+    for run in &line.runs {
+        let Some((node, source)) = &run.source else {
+            continue;
+        };
+        if *node != text_node {
+            continue;
+        }
+        last = Some(run);
+        if source.start <= offset && offset < source.end {
+            return run.x_range(offset, offset).0;
+        }
+        if offset == source.end {
+            ending = Some(run);
+        }
+    }
+    if let Some(run) = ending.or(last) {
+        return run.x_range(offset, offset).0;
+    }
+    line.rect.x
+}
+
+/// Finds which visible visual line `(index, start, end)` contains `(offset, affinity)`.
+fn find_visual_line(
+    lines: &[&LineFragment],
+    text_node: NodeId,
+    text_len: u32,
+    offset: u32,
+    affinity: CaretAffinity,
+) -> Option<(usize, u32, u32)> {
+    let last_idx = lines.len().checked_sub(1)?;
+    let offset = offset.min(text_len);
+    for (idx, line) in lines.iter().enumerate() {
+        let (start, end, ends_with_newline) = line_span(line, text_node, text_len);
+        let matches = match affinity {
+            CaretAffinity::Upstream => start <= offset && offset <= end,
+            CaretAffinity::Downstream => {
+                start <= offset
+                    && (offset < end || (offset == end && (ends_with_newline || idx == last_idx)))
+            }
+        };
+        if matches {
+            return Some((idx, start, end));
+        }
+    }
+    let (start, end, _) = line_span(lines[last_idx], text_node, text_len);
+    Some((last_idx, start, end))
+}
+
+/// Maps `local_point` (in a text control's inner-editor border-box coordinates)
+/// to the nearest UTF-16 offset and [`CaretAffinity`] in `text_node` (Blink's
+/// `PositionForPoint` on a text control).
+pub fn text_control_offset_for_local_point(
+    fragment: &BoxFragment,
+    text_node: NodeId,
+    text_len: u32,
+    local_point: PointF,
+    single_line: bool,
+) -> (u32, CaretAffinity) {
+    let lines: Vec<&LineFragment> = fragment.lines.iter().filter(|l| !l.hidden).collect();
+    if lines.is_empty() {
+        return (0, CaretAffinity::Downstream);
+    }
+    if single_line {
+        return line_offset_for_x(lines[0], text_node, text_len, local_point.x);
+    }
+    if local_point.y < lines[0].rect.y {
+        return (0, CaretAffinity::Downstream);
+    }
+    if let Some(last) = lines.last()
+        && local_point.y >= last.rect.bottom()
+    {
+        return (text_len, CaretAffinity::Upstream);
+    }
+    let line = lines
+        .iter()
+        .copied()
+        .find(|line| local_point.y >= line.rect.y && local_point.y < line.rect.bottom())
+        .unwrap_or_else(|| {
+            lines
+                .iter()
+                .copied()
+                .min_by(|a, b| {
+                    let dist = |l: &LineFragment| {
+                        let center = l.rect.y + l.rect.height / 2.0;
+                        (local_point.y - center).abs()
+                    };
+                    dist(a).total_cmp(&dist(b))
+                })
+                .unwrap_or(lines[0])
+        });
+    line_offset_for_x(line, text_node, text_len, local_point.x)
+}
+
+/// Returns the visual line's UTF-16 `[start, end)` bounds (excluding any
+/// trailing `\n`) containing `(offset, affinity)` in `fragment`.
+pub fn text_control_visual_line_bounds(
+    fragment: &BoxFragment,
+    text_node: NodeId,
+    text_len: u32,
+    offset: u32,
+    affinity: CaretAffinity,
+) -> Option<(u32, u32)> {
+    let lines: Vec<&LineFragment> = fragment.lines.iter().filter(|l| !l.hidden).collect();
+    let (_, start, end) = find_visual_line(&lines, text_node, text_len, offset, affinity)?;
+    Some((start, end))
+}
+
+/// Moves vertically by `line_delta` visual lines (negative = up, positive =
+/// down) from `(offset, affinity)` inside `fragment`, preserving `preferred_x`
+/// across consecutive vertical moves (Blink's `SelectionModifier::Modify`).
+///
+/// Returns `Some((new_offset, new_affinity, target_x))` when movement lands on
+/// a different visual line, or `None` when already at the first/last line.
+pub fn text_control_move_vertical(
+    fragment: &BoxFragment,
+    text_node: NodeId,
+    text_len: u32,
+    offset: u32,
+    affinity: CaretAffinity,
+    preferred_x: Option<f32>,
+    line_delta: i32,
+) -> Option<(u32, CaretAffinity, f32)> {
+    if line_delta == 0 {
+        return None;
+    }
+    let lines: Vec<&LineFragment> = fragment.lines.iter().filter(|l| !l.hidden).collect();
+    let last_idx = lines.len().checked_sub(1)?;
+    let (cur_idx, _, _) = find_visual_line(&lines, text_node, text_len, offset, affinity)?;
+    let steps = usize::try_from(line_delta.unsigned_abs()).unwrap_or(usize::MAX);
+    let dest = if line_delta < 0 {
+        cur_idx.saturating_sub(steps)
+    } else {
+        cur_idx.saturating_add(steps).min(last_idx)
+    };
+    if dest == cur_idx {
+        return None;
+    }
+    let target_x =
+        preferred_x.unwrap_or_else(|| caret_x_on_line(lines[cur_idx], text_node, offset));
+    let (new_offset, new_affinity) = line_offset_for_x(lines[dest], text_node, text_len, target_x);
+    Some((new_offset, new_affinity, target_x))
 }

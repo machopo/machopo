@@ -50,6 +50,7 @@ mod blob;
 mod bloom;
 mod broadcast_channel;
 mod canvas;
+mod clipboard;
 mod collection;
 mod console;
 pub use console::{ConsoleLevel, ConsoleNote, ConsoleSource};
@@ -162,6 +163,7 @@ pub use canvas::{
     MAX_CACHED_FONTS, OffscreenCanvasData, OffscreenCanvasMode, OffscreenCanvasRenderingContext2d,
     Path2d, PlaceholderFrame, PlaceholderSink, TextMetrics, TransferredOffscreenCanvas,
 };
+pub use clipboard::{ClipboardEventData, DataTransfer, DataTransferMode};
 pub use collection::HtmlCollection;
 pub use collection::KeptCollection;
 pub use collection::collection_steps_for_testing;
@@ -287,13 +289,15 @@ pub use svg::{SvgAnimatedString, SvgMatrix, SvgPoint, SvgRect};
 pub use svg_use::MAX_COPIES;
 pub use task_tokens::TaskTokens;
 pub use tasks::{TaskQueue, TaskWaker};
-pub use text_control::{SelectionDirection, SelectionMode, TextArea, TextSelection};
+pub use text_control::{
+    CompositionState, SelectionDirection, SelectionMode, TextArea, TextSelection, UndoEditKind,
+};
 pub use traversal::{NodeIterator, Traversal, TraversalRoot, TreeWalker};
 pub use tree::DOCUMENT_POSITION_FOLLOWING;
 pub use ui_event::{
-    FocusEventData, InputEventData, InputEventInfo, KeyboardEventData, KeyboardEventInfo,
-    MouseEventData, MouseEventInfo, PointerEventData, PointerEventInfo, PointerEventLists,
-    TextEventData, UiEventData, WheelEventData, WheelEventInfo, modifiers,
+    CompositionEventData, FocusEventData, InputEventData, InputEventInfo, KeyboardEventData,
+    KeyboardEventInfo, MouseEventData, MouseEventInfo, PointerEventData, PointerEventInfo,
+    PointerEventLists, TextEventData, UiEventData, WheelEventData, WheelEventInfo, modifiers,
 };
 pub use url::{Url, UrlSearchParams};
 pub use user_action::{

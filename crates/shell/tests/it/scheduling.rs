@@ -65,6 +65,8 @@ fn key(key: &str, code: &str, key_code: u16) -> InputEvent {
         location: 0,
         repeat: false,
         modifiers: Modifiers::NONE,
+        clipboard_token: None,
+        mac_shortcuts: cfg!(target_os = "macos"),
     })
 }
 

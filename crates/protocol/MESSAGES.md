@@ -8,9 +8,9 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 69 | 39 | 33 |
+| `RendererMsg` | Browser -> Renderer | 70 | 40 | 33 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 82 | 46 | 36 |
+| `RendererHostMsg` | Renderer -> Browser | 86 | 50 | 36 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 10 | 7 |
@@ -94,6 +94,7 @@
 | `AdvanceFocus` | `fixed` | RendererHostMsg::DidAdvanceFocus/AdvanceFocusIntoRemote | — | browser->renderer |
 | `PopupMenuClosed` | `fixed` | — | — | — |
 | `HitTestAt` | `fixed` | RendererHostMsg::HitTestResult | — | browser->renderer |
+| `DeliverClipboardPaste` | `bounded` | RendererHostMsg::ClipboardPasteAck | — | browser->renderer |
 | `Shutdown` | `fixed` | — | — | — |
 | `Unload` | `fixed` | — | — | — |
 | `Crash` | `fixed` | — | — | — |
@@ -190,6 +191,10 @@
 | `ReftestWaitEnded` | `fixed` | — | — | — |
 | `TestharnessResults` | `legacy-unbounded` | — | — | web-tests-only |
 | `HitTestResult` | `fixed` | for RendererMsg::HitTestAt | — | renderer-scope |
+| `RequestClipboardPaste` | `fixed` | RendererMsg::DeliverClipboardPaste | — | clipboard-token |
+| `ClipboardPasteAck` | `fixed` | for RendererMsg::DeliverClipboardPaste | — | clipboard-token |
+| `WriteClipboard` | `bounded` | — | — | clipboard-token |
+| `UpdateTextInputState` | `fixed` | — | tab-input-state | renderer-scope |
 | `IdleFrameReady` | `fixed` | — | — | — |
 | `VisualStateReady` | `fixed` | for RendererMsg::RequestVisualState | — | renderer-scope |
 | `WebDriverReply` | `legacy-unbounded` | for RendererMsg::WebDriver | — | renderer-scope |

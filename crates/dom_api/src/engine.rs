@@ -16,7 +16,7 @@ use crate::{
 
 /// Result of handling a key event at the engine / local-root boundary, with
 /// any remote `<iframe>` target already resolved to its [`crate::RemoteFrameToken`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineKeyResult {
     Done,
     TakeFocus {
@@ -29,6 +29,11 @@ pub enum EngineKeyResult {
     UnconsumedScroll {
         key: crate::KeyScrollKey,
         shift: bool,
+    },
+    RequestClipboardPaste(protocol::input::ClipboardToken),
+    WriteClipboard {
+        token: protocol::input::ClipboardToken,
+        text: String,
     },
 }
 
@@ -1036,6 +1041,24 @@ impl<'a> EngineLocalRoot<'a> {
         self.engine.local_root_handle_key(self.root, input)
     }
 
+    /// Plain-text clipboard delivery for a validated `Paste` shortcut
+    /// (`RendererMsg::DeliverClipboardPaste`).
+    pub fn handle_clipboard_paste(&mut self, text: Option<&str>) {
+        self.engine
+            .local_root_handle_clipboard_paste(self.root, text);
+    }
+
+    /// OS IME preedit update (`InputEvent::ImePreedit`).
+    pub fn handle_ime_preedit(&mut self, text: &str, cursor: Option<(u32, u32)>) {
+        self.engine
+            .local_root_handle_ime_preedit(self.root, text, cursor);
+    }
+
+    /// OS IME commit (`InputEvent::ImeCommit`).
+    pub fn handle_ime_commit(&mut self, text: &str) {
+        self.engine.local_root_handle_ime_commit(self.root, text);
+    }
+
     /// Unconsumed keyboard scroll bubbled from a cross-process child `<iframe>`.
     pub fn handle_bubbled_key_scroll(
         &mut self,
@@ -1698,6 +1721,27 @@ pub trait ScriptEngine: ParserHost {
     /// (`EventHandler::handle_key`), then a microtask checkpoint: what it
     /// left the host to do.
     fn local_root_handle_key(&mut self, root: crate::FrameId, input: &KeyInput) -> EngineKeyResult;
+
+    /// Plain-text clipboard delivery for a validated `Paste` shortcut on local
+    /// root `root`. Defaults to a no-op.
+    fn local_root_handle_clipboard_paste(&mut self, root: crate::FrameId, text: Option<&str>) {
+        let _ = (root, text);
+    }
+
+    /// OS IME preedit update on local root `root`. Defaults to a no-op.
+    fn local_root_handle_ime_preedit(
+        &mut self,
+        root: crate::FrameId,
+        text: &str,
+        cursor: Option<(u32, u32)>,
+    ) {
+        let _ = (root, text, cursor);
+    }
+
+    /// OS IME commit on local root `root`. Defaults to a no-op.
+    fn local_root_handle_ime_commit(&mut self, root: crate::FrameId, text: &str) {
+        let _ = (root, text);
+    }
 
     /// Unconsumed keyboard scroll bubbled from the cross-process child
     /// `<iframe>` identified by `source` in local root `root`. Returns whether

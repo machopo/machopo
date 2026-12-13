@@ -486,6 +486,7 @@ pub fn svg_image_fragment(
         background_inside_border: false,
         collapsed_borders: None,
         control_state: None,
+        is_inner_editor: false,
     };
     crate::ink::set(&mut svg);
     let children = vec![FragmentLink {
@@ -530,6 +531,7 @@ pub fn svg_image_fragment(
         background_inside_border: false,
         collapsed_borders: None,
         control_state: None,
+        is_inner_editor: false,
     };
     crate::ink::set(&mut view);
     Arc::new(view)

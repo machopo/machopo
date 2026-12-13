@@ -269,6 +269,11 @@ impl<A: App> ViewTree<A> {
         self.shared.clipboard = Some(clipboard);
     }
 
+    /// Borrows the clipboard attached to this tree, if any.
+    pub fn clipboard_mut(&mut self) -> Option<&mut (dyn Clipboard + 'static)> {
+        self.shared.clipboard.as_deref_mut()
+    }
+
     /// What the views sent since the last call, in order.
     pub fn take_messages(&mut self) -> Vec<A::Message> {
         std::mem::take(&mut self.shared.messages)

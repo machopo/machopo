@@ -417,6 +417,7 @@ pub enum ObjectRef<'gc> {
     IdbObjectStore(Gc<'gc, crate::IdbObjectStore>),
     IdbIndex(Gc<'gc, crate::IdbIndex>),
     IdbCursor(Gc<'gc, crate::IdbCursor>),
+    DataTransfer(Gc<'gc, crate::DataTransfer>),
 }
 
 impl<'gc> ObjectRef<'gc> {
@@ -509,6 +510,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::IdbObjectStore(object) => object.erase(),
             Self::IdbIndex(object) => object.erase(),
             Self::IdbCursor(object) => object.erase(),
+            Self::DataTransfer(object) => object.erase(),
         }
     }
 }
@@ -546,6 +548,12 @@ impl<'gc> From<Gc<'gc, crate::IdbIndex>> for ObjectRef<'gc> {
 impl<'gc> From<Gc<'gc, crate::IdbCursor>> for ObjectRef<'gc> {
     fn from(object: Gc<'gc, crate::IdbCursor>) -> Self {
         Self::IdbCursor(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::DataTransfer>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::DataTransfer>) -> Self {
+        Self::DataTransfer(object)
     }
 }
 
@@ -1120,6 +1128,7 @@ pub enum ObjectRoot {
     IdbObjectStore(Persistent<crate::IdbObjectStore>),
     IdbIndex(Persistent<crate::IdbIndex>),
     IdbCursor(Persistent<crate::IdbCursor>),
+    DataTransfer(Persistent<crate::DataTransfer>),
 }
 
 impl ObjectRoot {
@@ -1223,6 +1232,7 @@ impl ObjectRoot {
             Self::IdbObjectStore(root) => ObjectRef::IdbObjectStore(root.get(cx)),
             Self::IdbIndex(root) => ObjectRef::IdbIndex(root.get(cx)),
             Self::IdbCursor(root) => ObjectRef::IdbCursor(root.get(cx)),
+            Self::DataTransfer(root) => ObjectRef::DataTransfer(root.get(cx)),
         }
     }
 }
@@ -2541,6 +2551,7 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::IdbObjectStore(store) => self.idb_object_store_wrapper_edge(store),
             ObjectRef::IdbIndex(index) => self.idb_index_wrapper_edge(index),
             ObjectRef::IdbCursor(cursor) => self.idb_cursor_wrapper_edge(cursor),
+            ObjectRef::DataTransfer(dt) => self.data_transfer_wrapper_edge(dt),
         }
     }
 
@@ -2747,6 +2758,7 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::IdbIndex(index) => ObjectRoot::IdbIndex(Persistent::new(self.gc, index)),
             ObjectRef::IdbCursor(cursor) => ObjectRoot::IdbCursor(Persistent::new(self.gc, cursor)),
+            ObjectRef::DataTransfer(dt) => ObjectRoot::DataTransfer(Persistent::new(self.gc, dt)),
         }
     }
 

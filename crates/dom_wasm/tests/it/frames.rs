@@ -373,6 +373,8 @@ impl Framed {
                 location: 0,
                 repeat: false,
                 modifiers: if reverse { dom::modifiers::SHIFT } else { 0 },
+                clipboard_token: None,
+                mac: cfg!(target_os = "macos"),
             },
         )
     }

@@ -51,6 +51,7 @@ mod broadcast_channel;
 mod canvas;
 mod character_data;
 mod child_node;
+mod clipboard;
 mod collection;
 mod computed_style;
 mod controls;
@@ -254,7 +255,7 @@ pub use intersection_observer::{
 };
 pub use layout::{
     FontFaceStatusChange, FontLoadingHost, FontLoadingUpdates, FontMatchQuery, FrameLayout, Hit,
-    LayoutCell, Layouts,
+    LayoutCell, Layouts, VerticalStep,
 };
 pub use lifecycle::{
     DocumentReadiness, LoadCheck, check_completed, dispatch_remote_frame_load, document_ready,

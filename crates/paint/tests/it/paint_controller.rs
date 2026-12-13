@@ -1233,7 +1233,11 @@ fn a_blinking_caret_paints_only_itself_again() {
     let (a_text, a) = page.text_of("a");
     let (b_text, b) = page.text_of("b");
     let caret = |text, block| paint::Caret {
-        at: paint::CaretPosition::Text { text, offset: 2 },
+        at: paint::CaretPosition::Text {
+            text,
+            offset: 2,
+            affinity: gfx::CaretAffinity::Downstream,
+        },
         block,
     };
     let caret_items = |painted: &Painted| {

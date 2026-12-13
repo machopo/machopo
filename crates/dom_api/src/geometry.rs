@@ -555,11 +555,19 @@ pub(crate) fn is_scrolling_element<'gc>(
 }
 
 /// How far `element` is scrolled: the viewport's for the scrolling
-/// element; 0 for one that isn't a scroll container.
+/// element; for a single-line text `<input>`, its UA shadow inner editor's
+/// horizontal scroll offset; 0 for one that isn't a scroll container.
 fn scroll_offset<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> PointF {
     cx.with_layout(element, |layout| {
         if is_scrolling_element(cx, layout, element) {
             return Some(layout.viewport().scroll);
+        }
+        if cx.is_text_editable(element)
+            && !cx.is_textarea(element)
+            && let Some(editor) = cx.inner_editor(element)
+            && let Some(scroll) = box_of(cx, layout, editor).and_then(|b| b.block?.scroll)
+        {
+            return Some(PointF::new(scroll.x, 0.0));
         }
         box_of(cx, layout, element)?.block?.scroll
     })
@@ -583,9 +591,24 @@ pub(crate) fn scroll_width<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Resu
             if is_scrolling_element(cx, layout, this) {
                 return round(layout.viewport().content_size.width);
             }
-            layout
+            let base = layout
                 .scroll_size(cx.node_id(this))
-                .map_or(0, |size| round(size.width))
+                .map_or(0.0, |size| size.width);
+            if cx.is_text_editable(this)
+                && !cx.is_textarea(this)
+                && let Some(editor) = cx.inner_editor(this)
+                && let Some(editor_scroll) = layout.scroll_size(cx.node_id(editor))
+                && let Some(ElementBox {
+                    border_box,
+                    block: Some(block),
+                    ..
+                }) = layout.element_box(cx.node_id(editor))
+            {
+                let editor_client = border_box.width - block.border[1] - block.border[3];
+                let extra = (editor_scroll.width - editor_client).max(0.0);
+                return round(base + extra);
+            }
+            round(base)
         })
         .unwrap_or(0))
 }

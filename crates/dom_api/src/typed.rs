@@ -2513,6 +2513,21 @@ pub struct SignalObject<N>(pub N);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormDataObject<N>(pub N);
 
+/// A dictionary's `clipboardData` (`ClipboardEventInit`: `DataTransfer?`, null
+/// by default) as the front end took it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataTransferObject<N>(pub N);
+
+impl<F: DictFront> DictHandle<F> for Option<DataTransferObject<F::Node>> {
+    fn read(front: &mut F, dict: &F::Dict, member: MemberName) -> Option<Option<Self>> {
+        Some(Some(
+            front
+                .dict_nullable_object::<dom::DataTransfer>(dict, member, "DataTransfer")?
+                .map(DataTransferObject),
+        ))
+    }
+}
+
 /// A dictionary's `submitter` (`SubmitEventInit`': `HTMLElement?`, null by
 /// default) as the front end took it: a `Node`'s wrapper (`FrontTypes::Node`),
 /// checked to be an `HTMLElement` inside the constructor.
@@ -6881,6 +6896,29 @@ impl ObjectType for TextEventObject {
     }
 }
 
+/// `CompositionEvent`'s objects: events with a composition event's data.
+pub struct CompositionEventObject;
+
+impl ObjectType for CompositionEventObject {
+    type Ref<'gc> = Gc<'gc, dom::Event>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let event = op
+            .this_as::<dom::Event>(cx)
+            .expect("the front end's checks: `this` is an event");
+        debug_assert!(
+            cx.composition_event_data(event).is_some(),
+            "the front end's checks: `this` is a composition event"
+        );
+        event
+    }
+
+    fn object<'gc>(event: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Event(event)
+    }
+}
+
 /// `InputEvent`'s objects: events with an input event's data.
 pub struct InputEventObject;
 
@@ -8490,6 +8528,51 @@ impl ObjectType for dom::Blob {
 
     fn arg<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, taken: &O::Node) -> Self::Ref<'gc> {
         op.object::<dom::Blob>(cx, taken)
+    }
+}
+
+/// `ClipboardEvent`'s objects: events with clipboard event data.
+pub struct ClipboardEventObject;
+
+impl ObjectType for ClipboardEventObject {
+    type Ref<'gc> = Gc<'gc, dom::Event>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let event = op
+            .this_as::<dom::Event>(cx)
+            .expect("the front end's checks: `this` is an event");
+        debug_assert!(
+            cx.is_clipboard_event(event),
+            "the front end's checks: `this` is a ClipboardEvent"
+        );
+        event
+    }
+
+    fn object<'gc>(event: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Event(event)
+    }
+}
+
+impl ObjectType for dom::DataTransfer {
+    type Ref<'gc> = Gc<'gc, dom::DataTransfer>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::DataTransfer>(cx)
+            .expect("the front end's checks: `this` is a DataTransfer")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::DataTransfer(object)
+    }
+
+    fn take_arg<F: Front>(front: &mut F, index: usize, interface: &str) -> Option<Option<F::Node>> {
+        front.object_arg::<dom::DataTransfer>(index, interface)
+    }
+
+    fn arg<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, taken: &O::Node) -> Self::Ref<'gc> {
+        op.object::<dom::DataTransfer>(cx, taken)
     }
 }
 
@@ -10269,6 +10352,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 const { crate::declare::interface_index("PopStateEvent") }
             } else if cx.form_data_event_data(event).is_some() {
                 const { crate::declare::interface_index("FormDataEvent") }
+            } else if cx.is_clipboard_event(event) {
+                const { crate::declare::interface_index("ClipboardEvent") }
             } else if cx.font_face_set_load_event_faces(event).is_some() {
                 const { crate::declare::interface_index("FontFaceSetLoadEvent") }
             } else if cx.is_close_event(event) {
@@ -10293,6 +10378,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 }
             } else if cx.text_event_data(event).is_some() {
                 const { crate::declare::interface_index("TextEvent") }
+            } else if cx.composition_event_data(event).is_some() {
+                const { crate::declare::interface_index("CompositionEvent") }
             } else if cx.is_ui_event(event) {
                 const { crate::declare::interface_index("UIEvent") }
             } else {
@@ -10591,6 +10678,7 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 const { crate::declare::interface_index("IDBCursorWithValue") }
             }
         }
+        ObjectRef::DataTransfer(_) => const { crate::declare::interface_index("DataTransfer") },
     }
 }
 

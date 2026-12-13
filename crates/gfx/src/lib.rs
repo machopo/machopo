@@ -34,7 +34,7 @@ use base::numerics::{clamp_ceil, f32_from_f64, saturated_cast};
 use serde::{Deserialize, Serialize};
 
 pub use crate::element_box::{
-    BlockBox, ElementBox, ScrollAlignment, ScrollIntoViewParams, Viewport,
+    BlockBox, CaretAffinity, ElementBox, ScrollAlignment, ScrollIntoViewParams, Viewport,
 };
 pub use crate::node_id::{NodeId, NodeIdHashMap, NodeIdHashSet};
 pub use crate::path_hit::{LineCap, LineJoin, StrokeStyle};

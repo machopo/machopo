@@ -150,6 +150,8 @@ document.addEventListener('keyup', () => document.getElementById('g').focus());
             location: 0,
             repeat: false,
             modifiers: Modifiers::NONE,
+            clipboard_token: None,
+            mac_shortcuts: cfg!(target_os = "macos"),
         }));
     }
     let frame = after(&url, &input);
@@ -254,6 +256,8 @@ document.addEventListener('keyup', () => {
             location: 0,
             repeat: false,
             modifiers: Modifiers::NONE,
+            clipboard_token: None,
+            mac_shortcuts: cfg!(target_os = "macos"),
         }));
     }
     let frame = after(&url, &input);
@@ -299,6 +303,8 @@ onload = () => frames[0].document.addEventListener('keyup', () => {
             location: 0,
             repeat: false,
             modifiers: Modifiers::NONE,
+            clipboard_token: None,
+            mac_shortcuts: cfg!(target_os = "macos"),
         }));
     }
     let frame = after(&url, &input);

@@ -67,6 +67,8 @@ fn press(key: &str, key_code: u16, text: &str, modifiers: Modifiers) -> [InputEv
             location: 0,
             repeat: false,
             modifiers,
+            clipboard_token: None,
+            mac_shortcuts: cfg!(target_os = "macos"),
         })
     };
     [event(true), event(false)]

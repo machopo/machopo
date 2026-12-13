@@ -142,6 +142,8 @@ fn key_event(key: &str, down: bool, shift: bool) -> KeyInput {
             _ => 65,
         },
         text: String::new(),
+        clipboard_token: None,
+        mac: cfg!(target_os = "macos"),
     }
 }
 

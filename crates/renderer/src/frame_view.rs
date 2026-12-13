@@ -127,6 +127,9 @@ pub(crate) struct FrameView {
     /// in its inner editor's text, or else the document's selection
     /// (`selection`).
     selected: HashMap<NodeId, paint::TextSelection>,
+    /// Active IME composition underline on the focused text control's inner
+    /// editor text node, if any.
+    composition: Option<(NodeId, paint::CompositionUnderline)>,
     /// The focused text control's caret while the page has the focus, and
     /// whether it is shown now (it blinks) and came or moved since asked.
     caret: Option<paint::Caret>,
@@ -365,6 +368,7 @@ struct FrameImages<'a> {
     remote_frames: &'a HashMap<NodeId, RemoteFramePaintState>,
     /// Each frame's selected text, the tree's.
     selected: Vec<&'a HashMap<NodeId, paint::TextSelection>>,
+    composition: Option<(NodeId, paint::CompositionUnderline)>,
     caret: Option<paint::Caret>,
     system_colors: gfx::SystemColors,
 }
@@ -424,6 +428,13 @@ impl paint::BackgroundImages for FrameImages<'_> {
             .cloned()
     }
 
+    fn composition(&self, text: NodeId) -> Option<paint::CompositionUnderline> {
+        self.composition
+            .as_ref()
+            .filter(|(node, _)| *node == text)
+            .map(|(_, underline)| underline.clone())
+    }
+
     fn caret(&self) -> Option<paint::Caret> {
         self.caret
     }
@@ -479,6 +490,7 @@ impl FrameView {
             scrolled_by_script: false,
             container_scrolls: Vec::new(),
             selected: HashMap::new(),
+            composition: None,
             background_images: HashMap::new(),
             awaited_backgrounds: HashMap::new(),
             images_came: false,
@@ -1924,6 +1936,7 @@ impl FrameView {
             canvases: &self.canvases,
             remote_frames: &self.remote_frames,
             selected: selection_tables(&self.selected, &self.children),
+            composition: self.composition.clone(),
             caret: self.caret.filter(|_| self.caret_shown),
             system_colors: self.style.system_colors(),
         };
@@ -2058,10 +2071,11 @@ impl FrameView {
         // colors and caret appear only in the focused frame of a focused page.
         let frame_focused = page && cx.is_focused_frame_document(document);
         let mut selected = HashMap::new();
+        let mut composition = None;
         let mut caret = None;
         let control = cx
             .focused_element(document)
-            .filter(|control| cx.selection_applies(*control));
+            .filter(|control| cx.is_text_editable(*control));
         if control.is_none() {
             // The document's selection, in the active colors in the
             // focused frame of a page with the focus, and its caret
@@ -2078,9 +2092,27 @@ impl FrameView {
             }
         }
         if let Some(control) = control
-            && let Some(selection) = cx.text_selection(control)
+            && let Some(selection) = cx.editable_text_selection(control)
         {
             let editor_text = cx.inner_editor_text(control);
+            if frame_focused
+                && let Some(comp) = cx.composition_state(control)
+                && comp.range_start < comp.range_end
+                && let Some(node) = editor_text
+            {
+                let thick = comp.preedit_cursor.and_then(|(s, e)| {
+                    (s < e).then(|| {
+                        comp.range_start.saturating_add(s)..comp.range_start.saturating_add(e)
+                    })
+                });
+                composition = Some((
+                    cx.node_id(node),
+                    paint::CompositionUnderline {
+                        range: comp.range_start..comp.range_end,
+                        thick,
+                    },
+                ));
+            }
             if selection.start < selection.end {
                 if let Some(node) = editor_text {
                     selected.insert(
@@ -2101,6 +2133,24 @@ impl FrameView {
         }
         let mut changed = selection_changes(cx, &self.selected, &selected);
         self.selected = selected;
+        if composition != self.composition {
+            for node_id in [
+                self.composition.as_ref().map(|(id, _)| *id),
+                composition.as_ref().map(|(id, _)| *id),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(node) = cx.node_by_id(node_id) {
+                    if cx.kind(node) == dom::NodeKind::Element {
+                        changed.push(cx.node_id(node));
+                    } else if let Some(parent) = cx.parent(node) {
+                        changed.push(cx.node_id(parent));
+                    }
+                }
+            }
+            self.composition = composition;
+        }
         // The child frames' document selections, painted with this frame.
         let mut children = std::mem::take(&mut self.children);
         for child in &mut children {
@@ -2172,6 +2222,102 @@ impl FrameView {
         self.caret_shown = !self.caret_shown;
         self.paint_controller.invalidate_caret([caret.block]);
         self.paint_dirty = true;
+    }
+
+    /// Returns `(editable, ime_enabled)` for this local root's focused text
+    /// control without touching `TextContext` (so non-editable frames never
+    /// force lazy font initialization).
+    pub(crate) fn text_input_flags(&self, cx: &Cx<'_, '_>) -> (bool, bool) {
+        self.focused_editable_control(cx)
+            .map_or((false, false), |(_, el)| {
+                let ime_enabled = cx.input_kind(el) != Some(dom::InputKind::Password);
+                (true, ime_enabled)
+            })
+    }
+
+    /// Computes this local root's [`protocol::renderer::TextInputState`]
+    /// (`editable`, `ime_enabled`, and `caret_rect` in this local root's
+    /// viewport CSS px) for OS IME cursor placement and browser shortcut
+    /// routing.
+    pub(crate) fn text_input_state(
+        &self,
+        cx: &Cx<'_, '_>,
+        token: &LocalToken,
+        text: &mut TextContext,
+    ) -> protocol::renderer::TextInputState {
+        let Some((focused_doc_id, control)) = self.focused_editable_control(cx) else {
+            return protocol::renderer::TextInputState::default();
+        };
+        let ime_enabled = cx.input_kind(control) != Some(dom::InputKind::Password);
+        let caret_rect = self.view_of(focused_doc_id).and_then(|focused_view| {
+            let (box_tree, fragment) = (
+                focused_view.box_tree.as_ref()?,
+                focused_view.fragment.as_ref()?,
+            );
+            let selection = cx.editable_text_selection(control)?;
+            let offset = match selection.direction {
+                dom::SelectionDirection::Backward => selection.start,
+                _ => selection.end,
+            };
+            let caret = control_caret(cx, token, control, offset, box_tree, text)?;
+            let block_fragment = box_tree.fragment_of(fragment, caret.block)?;
+            let local_rect = in_anonymous_blocks(block_fragment, caret.at)?;
+            let view_rect = focused_view
+                .geometry()?
+                .map_content_rect(caret.block, local_rect)?;
+            self.map_rect_from_descendant(focused_doc_id, view_rect)
+        });
+        protocol::renderer::TextInputState {
+            editable: true,
+            ime_enabled,
+            caret_rect,
+        }
+        .sanitized()
+    }
+
+    fn focused_editable_control<'gc>(&self, cx: &Cx<'_, 'gc>) -> Option<(NodeId, NodeRef<'gc>)> {
+        let root_doc = self.document.get(cx.gc);
+        let page = cx
+            .window_of(root_doc)
+            .is_some_and(|window| cx.page_focused(window));
+        if !page {
+            return None;
+        }
+        let focused_doc = match cx.focused_frame_state(cx.top_document(root_doc)) {
+            dom::FocusedFrameState::Local(doc) => doc,
+            dom::FocusedFrameState::Remote(_) | dom::FocusedFrameState::Elsewhere => return None,
+        };
+        let focused_doc_id = cx.node_id(focused_doc);
+        let _ = self.view_of(focused_doc_id)?;
+        let focused_el = cx.focused_element(focused_doc)?;
+        let editable = cx.is_text_editable(focused_el)
+            && cx.is_connected(focused_el)
+            && !cx.is_inert(focused_el)
+            && cx
+                .attribute_value_by_id(focused_el, dom::names::local::READONLY)
+                .is_none()
+            && !cx.is_disabled_form_control(focused_el);
+        editable.then_some((focused_doc_id, focused_el))
+    }
+
+    fn map_rect_from_descendant(&self, target_doc: NodeId, rect: RectF) -> Option<RectF> {
+        if self.document_node == target_doc {
+            return Some(rect);
+        }
+        for child in &self.children {
+            if let Some(child_rect) = child.map_rect_from_descendant(target_doc, rect) {
+                let (iframe_id, _) = child.owner?;
+                let fragment = self.fragment.as_ref()?;
+                let box_tree = self.box_tree.as_ref()?;
+                let iframe_frag = box_tree.fragment_of(fragment, iframe_id)?;
+                let (b, p) = (&iframe_frag.border, &iframe_frag.padding);
+                return self.geometry()?.map_content_rect(
+                    iframe_id,
+                    child_rect.offset(b.left + p.left, b.top + p.top),
+                );
+            }
+        }
+        None
     }
 
     /// The sticky boxes as layout has them, for the compositor's nodes.
@@ -2851,19 +2997,45 @@ fn control_caret<'gc>(
     let id = cx.node_id(cx.inner_editor_text(control)?);
     if let Some(block) = box_tree.block_of(id) {
         return Some(paint::Caret {
-            at: paint::CaretPosition::Text { text: id, offset },
+            at: paint::CaretPosition::Text {
+                text: id,
+                offset,
+                affinity: cx.editable_caret_affinity(control),
+            },
             block,
         });
     }
     let editor = cx.inner_editor(control)?;
     let style = cx.computed_style(editor, token)?;
     let (ascent, descent, line_height) = layout::empty_caret_metrics(text, style);
+    // When a placeholder is shown in an empty control, layout collapses the
+    // empty inner editor below the placeholder; paint the caret at the start of
+    // the rendered placeholder using the editor's `caret-color` (Chrome).
+    if let Some(holder) = cx.placeholder_element(control)
+        && box_tree.has_element_box(cx.node_id(holder))
+    {
+        let color = style.rare_inherited.caret_color.resolve(&style.color);
+        let holder_id = cx.node_id(holder);
+        return Some(paint::Caret {
+            at: paint::CaretPosition::Empty {
+                element: holder_id,
+                ascent,
+                descent,
+                line_height,
+                color: Some(color),
+                allow_lines: true,
+            },
+            block: holder_id,
+        });
+    }
     Some(paint::Caret {
         at: paint::CaretPosition::Empty {
             element: cx.node_id(editor),
             ascent,
             descent,
             line_height,
+            color: None,
+            allow_lines: false,
         },
         block: cx.node_id(editor),
     })
@@ -2882,11 +3054,11 @@ fn focused_caret<'gc>(
 ) -> Option<paint::Caret> {
     let control = cx
         .focused_element(document)
-        .filter(|control| cx.selection_applies(*control));
+        .filter(|control| cx.is_text_editable(*control));
     let Some(control) = control else {
         return crate::selection::caret(cx, token, document, box_tree, text);
     };
-    let selection = cx.text_selection(control)?;
+    let selection = cx.editable_text_selection(control)?;
     if selection.start < selection.end
         || cx
             .attribute_value_by_id(control, dom::names::local::READONLY)
@@ -4041,6 +4213,133 @@ impl dom_api::FrameLayout for Frame {
         self.view
             .scroll_rect_into_view(caret.block, Some(rect), &document_of, params);
         true
+    }
+
+    fn scroll_text_control_offset_into_view<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        offset: u32,
+        params: gfx::ScrollIntoViewParams,
+    ) -> bool {
+        let document = cx.document_of(element);
+        let Some(view) = self.view.view_of(cx.node_id(document)) else {
+            return false;
+        };
+        let (Some(box_tree), Some(fragment)) = (view.box_tree.as_ref(), view.fragment.as_ref())
+        else {
+            return false;
+        };
+        let Some(caret) = self
+            .shared
+            .with_both(|token, text| control_caret(cx, token, element, offset, box_tree, text))
+        else {
+            return false;
+        };
+        let Some(rect) = caret_rect(box_tree, fragment, caret) else {
+            return false;
+        };
+        let document_of = |node: NodeId| {
+            cx.node_by_id(node)
+                .map(|node| cx.node_id(cx.document_of(node)))
+        };
+        self.view
+            .scroll_rect_into_view(caret.block, Some(rect), &document_of, params);
+        true
+    }
+
+    fn text_control_offset_for_point<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        point: PointF,
+    ) -> Option<(u32, gfx::CaretAffinity)> {
+        let document = cx.document_of(element);
+        let view = self.view.view_of(cx.node_id(document))?;
+        let editor = cx.inner_editor(element)?;
+        let text = cx.inner_editor_text(element)?;
+        let (fragment, local_point) = view.geometry()?.content_point(cx.node_id(editor), point)?;
+        let text_len =
+            u32::try_from(cx.text_control_display_value(element).utf16_len()).unwrap_or(u32::MAX);
+        Some(layout::text_control_offset_for_local_point(
+            fragment,
+            cx.node_id(text),
+            text_len,
+            local_point,
+            !cx.is_textarea(element),
+        ))
+    }
+
+    fn text_control_visual_line_bounds<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        offset: u32,
+        affinity: gfx::CaretAffinity,
+    ) -> Option<(u32, u32)> {
+        let document = cx.document_of(element);
+        let view = self.view.view_of(cx.node_id(document))?;
+        let editor = cx.inner_editor(element)?;
+        let text = cx.inner_editor_text(element)?;
+        let (box_tree, root) = (view.box_tree.as_ref()?, view.fragment.as_ref()?);
+        let fragment = box_tree.fragment_of(root, cx.node_id(editor))?;
+        let text_len =
+            u32::try_from(cx.text_control_display_value(element).utf16_len()).unwrap_or(u32::MAX);
+        layout::text_control_visual_line_bounds(
+            fragment,
+            cx.node_id(text),
+            text_len,
+            offset,
+            affinity,
+        )
+    }
+
+    fn text_control_move_vertical<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        offset: u32,
+        affinity: gfx::CaretAffinity,
+        preferred_x: Option<f32>,
+        step: dom_api::VerticalStep,
+    ) -> Option<(u32, gfx::CaretAffinity, f32)> {
+        let document = cx.document_of(element);
+        let view = self.view.view_of(cx.node_id(document))?;
+        let editor = cx.inner_editor(element)?;
+        let text = cx.inner_editor_text(element)?;
+        let (box_tree, root) = (view.box_tree.as_ref()?, view.fragment.as_ref()?);
+        let fragment = box_tree.fragment_of(root, cx.node_id(editor))?;
+        let line_delta = match step {
+            dom_api::VerticalStep::Lines(n) => n,
+            dom_api::VerticalStep::Pages(dir) => {
+                let line_height = fragment
+                    .lines
+                    .iter()
+                    .find(|l| !l.hidden && l.rect.height > 0.0)
+                    .map_or(16.0, |l| l.rect.height);
+                let visible_height = view
+                    .element_box(cx.node_id(element))
+                    .and_then(|b| {
+                        let block = b.block?;
+                        Some((b.border_box.height - block.border[0] - block.border[2]).max(1.0))
+                    })
+                    .unwrap_or(line_height);
+                let per_page =
+                    base::numerics::clamp_floor::<i32>(visible_height / line_height).max(1);
+                per_page.saturating_mul(dir)
+            }
+        };
+        let text_len =
+            u32::try_from(cx.text_control_display_value(element).utf16_len()).unwrap_or(u32::MAX);
+        layout::text_control_move_vertical(
+            fragment,
+            cx.node_id(text),
+            text_len,
+            offset,
+            affinity,
+            preferred_x,
+            line_delta,
+        )
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
@@ -7334,5 +7633,627 @@ mod tests {
             SizeF::default(),
             SizeF::new(300.0, 150.0)
         ));
+    }
+
+    #[test]
+    fn placeholder_email_and_number_inputs_paint_visible_caret() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <input id=p placeholder='Search' style='caret-color: rgb(255, 0, 0); color: rgb(0, 0, 0)'>\
+             <input id=e type=email value='a@b.co'>\
+             <input id=n type=number value='42'>\
+             </body>",
+        );
+        let document = page.view.document.clone();
+        let (p_id, e_id, n_id) = page.dom.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            let win = cx.create_window(doc);
+            if cx.document_page(cx.window_document(win)).is_none() {
+                let p = cx.create_page(None, false, false);
+                cx.set_frame_document(cx.create_frame(Some(p)), cx.window_document(win));
+            }
+            cx.set_page_focused(win, true);
+            let body = cx.last_child(cx.last_child(doc).unwrap()).unwrap();
+            let p = cx.first_child(body).unwrap();
+            let e = cx.next_sibling(p).unwrap();
+            let n = cx.next_sibling(e).unwrap();
+            cx.set_focused_element(doc, Some(p), false);
+            (cx.node_id(p), cx.node_id(e), cx.node_id(n))
+        });
+
+        // Placeholder input: caret is active and painted in editor's red `caret-color`.
+        page.update(SIZE, 1.0);
+        assert!(
+            page.view.has_caret(),
+            "focused empty input with placeholder must show a caret"
+        );
+        let artifact = page.view.paint_controller.last_artifact().expect("painted");
+        let red = gfx::Color::rgb(255, 0, 0);
+        let red_caret_rect = artifact.items.iter().find_map(|item| match &item.op {
+            compositor_paint::PaintOp::DrawRect { rect, flags }
+                if flags.color == red
+                    && rect.width > 0.0
+                    && rect.width <= 2.0
+                    && rect.height > 4.0 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        });
+        let input_box = page.view.element_box(p_id).expect("input box").border_box;
+        let holder_box = page.dom.read(|cx| {
+            let p = cx.node_by_id(p_id).unwrap();
+            let holder = cx.placeholder_element(p).expect("placeholder element");
+            page.view
+                .element_box(cx.node_id(holder))
+                .expect("placeholder box")
+                .border_box
+        });
+        let caret = red_caret_rect
+            .expect("placeholder caret must be drawn with the input's red caret-color");
+        assert!(
+            caret.y >= input_box.y
+                && caret.y + caret.height <= input_box.y + input_box.height + 1.0,
+            "placeholder caret {caret:?} must sit inside visible input box {input_box:?}"
+        );
+        assert!(
+            (caret.y - holder_box.y).abs() <= 4.0,
+            "placeholder caret {caret:?} must align vertically with placeholder {holder_box:?}"
+        );
+
+        // `<input type=email>` and `<input type=number>` also paint carets when focused.
+        for (label, id) in [("email", e_id), ("number", n_id)] {
+            page.dom.mutate(|cx| {
+                let doc = document.get(cx.gc);
+                let node = cx.node_by_id(id).unwrap();
+                cx.set_focused_element(doc, Some(node), false);
+            });
+            page.update(SIZE, 1.0);
+            assert!(
+                page.view.has_caret(),
+                "focused <input type={label}> must paint a caret"
+            );
+        }
+        let _ = p_id;
+    }
+
+    #[test]
+    fn single_line_input_scrolls_inner_editor_and_hides_ellipsis_on_focus() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <input id=i style='width: 60px; font-size: 16px; text-overflow: ellipsis' \
+                    value='abcdefghijklmnopqrstuvwxyz0123456789'>\
+             </body>",
+        );
+        let document = page.view.document.clone();
+        let input_id = page.dom.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            let win = cx.create_window(doc);
+            if cx.document_page(cx.window_document(win)).is_none() {
+                let p = cx.create_page(None, false, false);
+                cx.set_frame_document(cx.create_frame(Some(p)), cx.window_document(win));
+            }
+            cx.set_page_focused(win, true);
+            let body = cx.last_child(cx.last_child(doc).unwrap()).unwrap();
+            let input = cx.first_child(body).unwrap();
+            cx.node_id(input)
+        });
+
+        // Unfocused: `text-overflow: ellipsis` inherited into inner editor, scroll_x == 0.
+        page.update(SIZE, 1.0);
+        let editor_id = page.dom.read(|cx| {
+            let input = cx.node_by_id(input_id).unwrap();
+            cx.node_id(cx.inner_editor(input).expect("UA inner editor"))
+        });
+        let unfocused_overflow = page.dom.read(|cx| {
+            let editor = cx.node_by_id(editor_id).unwrap();
+            cx.computed_style(editor, &page.token)
+                .expect("editor style")
+                .text_overflow
+        });
+        assert_eq!(unfocused_overflow, computed_style::TextOverflow::Ellipsis);
+        assert_eq!(
+            page.view
+                .element_box(editor_id)
+                .and_then(|b| b.block)
+                .and_then(|b| b.scroll)
+                .map(|s| s.x),
+            Some(0.0)
+        );
+        let editor_scroll_w = page.view.scroll_size(editor_id).expect("scroll size").width;
+        let editor_client_w = page
+            .view
+            .element_box(editor_id)
+            .expect("editor box")
+            .border_box
+            .width;
+        assert!(
+            editor_scroll_w > editor_client_w,
+            "long input text must overflow inner editor horizontally: {editor_scroll_w} vs {editor_client_w}"
+        );
+
+        // Focused: `text-overflow` flips to `clip`, and revealing offset at end scrolls right.
+        page.dom.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            let input = cx.node_by_id(input_id).unwrap();
+            cx.set_focused_element(doc, Some(input), false);
+        });
+        page.update(SIZE, 1.0);
+        let focused_overflow = page.dom.read(|cx| {
+            let editor = cx.node_by_id(editor_id).unwrap();
+            cx.computed_style(editor, &page.token)
+                .expect("editor style")
+                .text_overflow
+        });
+        assert_eq!(focused_overflow, computed_style::TextOverflow::Clip);
+
+        let params = gfx::ScrollIntoViewParams {
+            block: gfx::ScrollAlignment::Nearest,
+            inline: gfx::ScrollAlignment::Nearest,
+            nearest_only: false,
+        };
+        let scrolled = page.dom.read(|cx| {
+            let input = cx.node_by_id(input_id).unwrap();
+            let len = u32::try_from(cx.text_control_display_value(input).utf16_len()).unwrap();
+            let caret = control_caret(
+                cx,
+                &page.token,
+                input,
+                len,
+                page.view.box_tree.as_ref().unwrap(),
+                &mut page.text,
+            )
+            .expect("end caret");
+            let rect = caret_rect(
+                page.view.box_tree.as_ref().unwrap(),
+                page.view.fragment.as_ref().unwrap(),
+                caret,
+            )
+            .expect("end caret rect");
+            let doc_of = |node: NodeId| {
+                cx.node_by_id(node)
+                    .map(|node| cx.node_id(cx.document_of(node)))
+            };
+            page.view
+                .scroll_rect_into_view(caret.block, Some(rect), &doc_of, params);
+            page.view
+                .element_box(editor_id)
+                .and_then(|b| b.block)
+                .and_then(|b| b.scroll)
+                .map(|s| s.x)
+                .unwrap_or(0.0)
+        });
+        assert!(
+            scrolled > 10.0,
+            "revealing end caret must scroll inner editor right (got {scrolled})"
+        );
+
+        // Revealing offset 0 scrolls inner editor back to 0.
+        let back_to_start = page.dom.read(|cx| {
+            let input = cx.node_by_id(input_id).unwrap();
+            let caret = control_caret(
+                cx,
+                &page.token,
+                input,
+                0,
+                page.view.box_tree.as_ref().unwrap(),
+                &mut page.text,
+            )
+            .expect("start caret");
+            let rect = caret_rect(
+                page.view.box_tree.as_ref().unwrap(),
+                page.view.fragment.as_ref().unwrap(),
+                caret,
+            )
+            .expect("start caret rect");
+            let doc_of = |node: NodeId| {
+                cx.node_by_id(node)
+                    .map(|node| cx.node_id(cx.document_of(node)))
+            };
+            page.view
+                .scroll_rect_into_view(caret.block, Some(rect), &doc_of, params);
+            page.view
+                .element_box(editor_id)
+                .and_then(|b| b.block)
+                .and_then(|b| b.scroll)
+                .map(|s| s.x)
+                .unwrap_or(-1.0)
+        });
+        assert_eq!(back_to_start, 0.0);
+    }
+
+    #[test]
+    fn text_fragment_offset_for_x_handles_ascii_surrogates_and_rtl() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0; font-size: 16px'>\
+             <div id=ltr>abcd</div>\
+             <div id=sur>a\u{1F600}b</div>\
+             <div id=rtl dir=rtl>\u{05D0}\u{05D1}\u{05D2}</div>\
+             </body>",
+        );
+        page.update(SIZE, 1.0);
+        let root = page.view.fragment.as_ref().expect("fragment");
+        let box_tree = page.view.box_tree.as_ref().expect("box tree");
+        let (ltr_id, sur_id, rtl_id) = page.dom.read(|cx| {
+            let doc = page.view.document.get(cx.gc);
+            let body = cx.last_child(cx.last_child(doc).unwrap()).unwrap();
+            let ltr = cx.first_child(body).unwrap();
+            let sur = cx.next_sibling(ltr).unwrap();
+            let rtl = cx.next_sibling(sur).unwrap();
+            (cx.node_id(ltr), cx.node_id(sur), cx.node_id(rtl))
+        });
+
+        // LTR ASCII: left edge -> 0, right edge -> 4, cluster midpoints round cleanly.
+        let ltr_run = &box_tree.fragment_of(root, ltr_id).unwrap().lines[0].runs[0];
+        assert_eq!(
+            ltr_run.offset_for_x(ltr_run.x - 5.0),
+            Some((0, gfx::CaretAffinity::Downstream))
+        );
+        assert_eq!(
+            ltr_run.offset_for_x(ltr_run.x + ltr_run.advance + 5.0),
+            Some((4, gfx::CaretAffinity::Upstream))
+        );
+        let (x1, _) = ltr_run.x_range(1, 1);
+        let (x2, _) = ltr_run.x_range(2, 2);
+        assert_eq!(ltr_run.offset_for_x(x1 + (x2 - x1) * 0.2).unwrap().0, 1);
+        assert_eq!(ltr_run.offset_for_x(x1 + (x2 - x1) * 0.8).unwrap().0, 2);
+
+        // Surrogate-pair emoji (UTF-16 offsets: 'a'=0..1, emoji=1..3, 'b'=3..4):
+        // sweeping across the run must never produce the lone-surrogate offset 2.
+        let sur_frag = box_tree.fragment_of(root, sur_id).unwrap();
+        let sur_line = &sur_frag.lines[0];
+        for step in 0..=40 {
+            let x = sur_line.rect.x + (step as f32 / 40.0) * sur_line.rect.width;
+            for run in &sur_line.runs {
+                if x >= run.x && x <= run.x + run.advance {
+                    let (offset, _) = run.offset_for_x(x).unwrap();
+                    assert_ne!(
+                        offset, 2,
+                        "offset_for_x must never split a UTF-16 surrogate pair"
+                    );
+                }
+            }
+        }
+
+        // RTL Hebrew ("\u{05D0}\u{05D1}\u{05D2}"): visual left edge is logical end (3),
+        // visual right edge is logical start (0).
+        let rtl_run = &box_tree.fragment_of(root, rtl_id).unwrap().lines[0].runs[0];
+        assert_eq!(
+            rtl_run.offset_for_x(rtl_run.x - 5.0),
+            Some((3, gfx::CaretAffinity::Upstream))
+        );
+        assert_eq!(
+            rtl_run.offset_for_x(rtl_run.x + rtl_run.advance + 5.0),
+            Some((0, gfx::CaretAffinity::Downstream))
+        );
+    }
+
+    #[test]
+    fn textarea_wrapped_visual_lines_vertical_move_and_upstream_caret_paint() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <textarea id=ta style='width: 75px; height: 90px; font-size: 16px; padding: 0; border: 0'>\
+             hello world foo bar\n\
+             </textarea>\
+             </body>",
+        );
+        let document = page.view.document.clone();
+        let ta_id = page.dom.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            let win = cx.create_window(doc);
+            if cx.document_page(cx.window_document(win)).is_none() {
+                let p = cx.create_page(None, false, false);
+                cx.set_frame_document(cx.create_frame(Some(p)), cx.window_document(win));
+            }
+            cx.set_page_focused(win, true);
+            let body = cx.last_child(cx.last_child(doc).unwrap()).unwrap();
+            let ta = cx.first_child(body).unwrap();
+            cx.set_focused_element(doc, Some(ta), false);
+            cx.node_id(ta)
+        });
+        page.update(SIZE, 1.0);
+
+        let (editor_id, text_id, text_len) = page.dom.read(|cx| {
+            let ta = cx.node_by_id(ta_id).unwrap();
+            let ed = cx.inner_editor(ta).unwrap();
+            let txt = cx.inner_editor_text(ta).unwrap();
+            let len = u32::try_from(cx.text_control_display_value(ta).utf16_len()).unwrap();
+            (cx.node_id(ed), cx.node_id(txt), len)
+        });
+        let root = page.view.fragment.as_ref().unwrap();
+        let box_tree = page.view.box_tree.as_ref().unwrap();
+        let editor_frag = box_tree.fragment_of(root, editor_id).unwrap();
+        assert!(
+            editor_frag.lines.len() >= 3,
+            "narrow textarea must soft-wrap into >= 3 visual lines (plus trailing empty line), got {}",
+            editor_frag.lines.len()
+        );
+
+        // Visual bounds of line 0 vs line 1 split at the soft-wrap offset.
+        let (l0_start, l0_end) = layout::text_control_visual_line_bounds(
+            editor_frag,
+            text_id,
+            text_len,
+            0,
+            gfx::CaretAffinity::Downstream,
+        )
+        .expect("line 0 bounds");
+        assert_eq!(l0_start, 0);
+        assert!(l0_end > 0 && l0_end < text_len);
+        let (l1_start, l1_end) = layout::text_control_visual_line_bounds(
+            editor_frag,
+            text_id,
+            text_len,
+            l0_end,
+            gfx::CaretAffinity::Downstream,
+        )
+        .expect("line 1 bounds");
+        assert_eq!(l1_start, l0_end);
+        assert!(l1_end > l1_start);
+
+        // At the soft-wrap boundary `l0_end`, Upstream caret paints on line 0 while
+        // Downstream caret paints on line 1 (strictly lower Y).
+        let up_rect = paint::caret_rect(
+            editor_frag,
+            paint::CaretPosition::Text {
+                text: text_id,
+                offset: l0_end,
+                affinity: gfx::CaretAffinity::Upstream,
+            },
+        )
+        .expect("upstream caret rect");
+        let down_rect = paint::caret_rect(
+            editor_frag,
+            paint::CaretPosition::Text {
+                text: text_id,
+                offset: l0_end,
+                affinity: gfx::CaretAffinity::Downstream,
+            },
+        )
+        .expect("downstream caret rect");
+        assert!(
+            down_rect.y > up_rect.y + 4.0,
+            "Downstream caret {down_rect:?} must paint on the next line below Upstream caret {up_rect:?}"
+        );
+
+        // Vertical navigation down from line 0 lands inside line 1 and returns preferred_x,
+        // and moving back up lands back on line 0.
+        let (o1, a1, px) = layout::text_control_move_vertical(
+            editor_frag,
+            text_id,
+            text_len,
+            2,
+            gfx::CaretAffinity::Downstream,
+            None,
+            1,
+        )
+        .expect("move down to line 1");
+        assert!(
+            o1 >= l1_start && o1 <= l1_end,
+            "o1={o1} not in {l1_start}..={l1_end}"
+        );
+        assert!(px > 0.0);
+        let (o0, _, _) = layout::text_control_move_vertical(
+            editor_frag,
+            text_id,
+            text_len,
+            o1,
+            a1,
+            Some(px),
+            -1,
+        )
+        .expect("move back up to line 0");
+        assert!(
+            o0 <= l0_end,
+            "o0={o0} should return to line 0 (<= {l0_end})"
+        );
+
+        // Clicking above line 0 clamps to 0; clicking below the last line clamps to text_len.
+        assert_eq!(
+            layout::text_control_offset_for_local_point(
+                editor_frag,
+                text_id,
+                text_len,
+                PointF::new(20.0, -5.0),
+                false,
+            ),
+            (0, gfx::CaretAffinity::Downstream)
+        );
+        assert_eq!(
+            layout::text_control_offset_for_local_point(
+                editor_frag,
+                text_id,
+                text_len,
+                PointF::new(20.0, 500.0),
+                false,
+            ),
+            (text_len, gfx::CaretAffinity::Upstream)
+        );
+
+        // Hard newlines with a short middle line: preferred_x survives moving
+        // across the short line from col 5 on line 0 -> end of line 1 -> col 5 on line 2.
+        page.dom.mutate(|cx| {
+            let ta = cx.node_by_id(ta_id).unwrap();
+            cx.set_textarea_value(ta, "abcdef\nx\nabcdef");
+        });
+        page.update(SIZE, 1.0);
+        let root = page.view.fragment.as_ref().unwrap();
+        let box_tree = page.view.box_tree.as_ref().unwrap();
+        let editor_frag = box_tree.fragment_of(root, editor_id).unwrap();
+        let (s1, sa1, saved_x) = layout::text_control_move_vertical(
+            editor_frag,
+            text_id,
+            15,
+            5,
+            gfx::CaretAffinity::Downstream,
+            None,
+            1,
+        )
+        .expect("down to short line");
+        assert_eq!(s1, 8, "short middle line 'x' ends at offset 8");
+        let (s2, _, _) =
+            layout::text_control_move_vertical(editor_frag, text_id, 15, s1, sa1, Some(saved_x), 1)
+                .expect("down past short line");
+        assert!(
+            s2 >= 13,
+            "preferred_x must restore column ~5 on line 2 (offset >= 13), got {s2}"
+        );
+    }
+
+    #[test]
+    fn composition_underline_and_text_input_state() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <input id=t value='ab' style='margin: 10px'>\
+             <input id=pw type=password value='sec'>\
+             <input id=ro readonly value='lock'>\
+             <textarea id=ta>hi</textarea>\
+             </body>",
+        );
+        let document = page.view.document.clone();
+        let (t_id, pw_id, ro_id, ta_id) = page.dom.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            let win = cx.create_window(doc);
+            if cx.document_page(cx.window_document(win)).is_none() {
+                let p = cx.create_page(None, false, false);
+                cx.set_frame_document(cx.create_frame(Some(p)), cx.window_document(win));
+            }
+            cx.set_page_focused(win, true);
+            let body = cx.last_child(cx.last_child(doc).unwrap()).unwrap();
+            let t = cx.first_child(body).unwrap();
+            let pw = cx.next_sibling(t).unwrap();
+            let ro = cx.next_sibling(pw).unwrap();
+            let ta = cx.next_sibling(ro).unwrap();
+            (
+                cx.node_id(t),
+                cx.node_id(pw),
+                cx.node_id(ro),
+                cx.node_id(ta),
+            )
+        });
+
+        // Unfocused: not editable, IME disabled, no caret rect.
+        page.update(SIZE, 1.0);
+        let state = page
+            .dom
+            .read(|cx| page.view.text_input_state(cx, &page.token, &mut page.text));
+        assert_eq!(state, protocol::renderer::TextInputState::default());
+
+        // Focus `<input id=t>`: editable, IME enabled, caret rect sits inside input box.
+        page.dom.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            let t = cx.node_by_id(t_id).unwrap();
+            cx.set_focused_element(doc, Some(t), false);
+            cx.set_editable_selection_range(t, 2, 2, dom::SelectionDirection::None);
+        });
+        page.update(SIZE, 1.0);
+        let state = page
+            .dom
+            .read(|cx| page.view.text_input_state(cx, &page.token, &mut page.text));
+        assert!(state.editable);
+        assert!(state.ime_enabled);
+        let caret_rect = state.caret_rect.expect("focused text input caret rect");
+        let input_box = page.view.element_box(t_id).expect("input box").border_box;
+        assert!(
+            caret_rect.x >= input_box.x
+                && caret_rect.x <= input_box.x + input_box.width
+                && caret_rect.y >= input_box.y
+                && caret_rect.y + caret_rect.height <= input_box.y + input_box.height + 2.0,
+            "caret rect {caret_rect:?} must fall inside input box {input_box:?}"
+        );
+
+        // Active IME composition draws both a 1 CSS px solid underline covering the
+        // preedit span and a 2 CSS px thick underline covering the active clause.
+        let text_decorations = |page: &Page| -> Vec<RectF> {
+            page.view
+                .paint_controller
+                .last_artifact()
+                .expect("painted")
+                .items
+                .iter()
+                .filter(|item| item.kind == paint::DisplayItemKind::TextDecoration)
+                .filter_map(|item| match &item.op {
+                    compositor_paint::PaintOp::DrawRect { rect, .. } => Some(*rect),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(
+            text_decorations(&page).is_empty(),
+            "no composition underline before composing"
+        );
+        page.dom.mutate(|cx| {
+            let t = cx.node_by_id(t_id).unwrap();
+            let _ = cx.update_composition_text(t, "hello", Some((0, 2)));
+        });
+        page.update(SIZE, 1.0);
+        let decos = text_decorations(&page);
+        let thin = decos
+            .iter()
+            .find(|r| (r.height - 1.0).abs() < 0.1 && r.width > 4.0)
+            .copied()
+            .expect("1px composition underline");
+        let thick = decos
+            .iter()
+            .find(|r| (r.height - 2.0).abs() < 0.1 && r.width > 1.0)
+            .copied()
+            .expect("2px active clause underline");
+        assert!(
+            thick.width < thin.width,
+            "active clause underline {thick:?} must be narrower than full preedit {thin:?}"
+        );
+
+        // Committing removes both underlines.
+        page.dom.mutate(|cx| {
+            let t = cx.node_by_id(t_id).unwrap();
+            assert!(cx.commit_composition(t, "world"));
+        });
+        page.update(SIZE, 1.0);
+        assert!(
+            text_decorations(&page).is_empty(),
+            "composition underline must clear after commit"
+        );
+
+        // `<input type=password>`: editable is true, but IME is disabled.
+        page.dom.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            let pw = cx.node_by_id(pw_id).unwrap();
+            cx.set_focused_element(doc, Some(pw), false);
+        });
+        page.update(SIZE, 1.0);
+        let pw_state = page
+            .dom
+            .read(|cx| page.view.text_input_state(cx, &page.token, &mut page.text));
+        assert!(pw_state.editable);
+        assert!(!pw_state.ime_enabled);
+        assert!(pw_state.caret_rect.is_some());
+
+        // `<input readonly>`: not editable, IME disabled.
+        page.dom.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            let ro = cx.node_by_id(ro_id).unwrap();
+            cx.set_focused_element(doc, Some(ro), false);
+        });
+        page.update(SIZE, 1.0);
+        let ro_state = page
+            .dom
+            .read(|cx| page.view.text_input_state(cx, &page.token, &mut page.text));
+        assert!(!ro_state.editable);
+        assert!(!ro_state.ime_enabled);
+        assert_eq!(ro_state.caret_rect, None);
+
+        // `<textarea>`: editable, IME enabled, caret rect present.
+        page.dom.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            let ta = cx.node_by_id(ta_id).unwrap();
+            cx.set_focused_element(doc, Some(ta), false);
+        });
+        page.update(SIZE, 1.0);
+        let ta_state = page
+            .dom
+            .read(|cx| page.view.text_input_state(cx, &page.token, &mut page.text));
+        assert!(ta_state.editable);
+        assert!(ta_state.ime_enabled);
+        assert!(ta_state.caret_rect.is_some());
     }
 }

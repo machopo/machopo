@@ -1838,6 +1838,7 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::FontFace(face) => face.erase(),
         ObjectRef::Screen(screen) => screen.erase(),
         ObjectRef::BarProp(bar_prop) => bar_prop.erase(),
+        ObjectRef::DataTransfer(dt) => dt.erase(),
     }
 }
 

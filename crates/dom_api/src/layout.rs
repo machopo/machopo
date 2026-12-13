@@ -27,6 +27,16 @@ pub struct Hit {
     pub hit_backdrop: bool,
 }
 
+/// Vertical caret navigation step in a multi-line text control
+/// ([`FrameLayout::text_control_move_vertical`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerticalStep {
+    /// Move by a fixed number of visual lines (negative = up, positive = down).
+    Lines(i32),
+    /// Move up (`-1`) or down (`+1`) by one page of the control's visible height.
+    Pages(i32),
+}
+
 /// Renderer-side face status delta reported back into `dom::FontFace` and
 /// `dom::FontFaceSetData`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,6 +428,68 @@ pub trait FrameLayout: Any {
     ) -> bool {
         let _ = (cx, document, params);
         false
+    }
+
+    /// Scrolls the caret position at UTF-16 `offset` of text control `element`
+    /// into view through its inner editor, the control itself (e.g. a
+    /// `<textarea>`), and any ancestor scrollers (`FrameSelection::
+    /// RevealSelection`). Works even when the control's selection is
+    /// non-collapsed or read-only so Shift-selection and navigation keep the
+    /// moving focus endpoint visible. Nothing by default.
+    fn scroll_text_control_offset_into_view<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        offset: u32,
+        params: gfx::ScrollIntoViewParams,
+    ) -> bool {
+        let _ = (cx, element, offset, params);
+        false
+    }
+
+    /// Maps `point` (CSS px of the frame's viewport) to the nearest UTF-16
+    /// offset and [`gfx::CaretAffinity`] inside text control `element`.
+    /// Returns `None` without a laid-out inner editor.
+    fn text_control_offset_for_point<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        point: PointF,
+    ) -> Option<(u32, gfx::CaretAffinity)> {
+        let _ = (cx, element, point);
+        None
+    }
+
+    /// Returns the UTF-16 `[start, end)` bounds (excluding trailing `\n`) of
+    /// the visual line containing `(offset, affinity)` inside text control
+    /// `element`. Returns `None` without laid-out lines.
+    fn text_control_visual_line_bounds<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        offset: u32,
+        affinity: gfx::CaretAffinity,
+    ) -> Option<(u32, u32)> {
+        let _ = (cx, element, offset, affinity);
+        None
+    }
+
+    /// Moves the caret vertically in text control `element` by `step` visual
+    /// lines or pages, preserving `preferred_x` across consecutive vertical
+    /// moves. Returns `(new_offset, new_affinity, preferred_x)` when movement
+    /// reaches a different visual line, or `None` at the first/last line or
+    /// without layout.
+    fn text_control_move_vertical<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        offset: u32,
+        affinity: gfx::CaretAffinity,
+        preferred_x: Option<f32>,
+        step: VerticalStep,
+    ) -> Option<(u32, gfx::CaretAffinity, f32)> {
+        let _ = (cx, element, offset, affinity, preferred_x, step);
+        None
     }
 
     /// A scrolling `key` (the DOM's `key`: an arrow, PageUp, PageDown,

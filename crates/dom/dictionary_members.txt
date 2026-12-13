@@ -32,6 +32,7 @@ characterDataOldValue
 childList
 clientX
 clientY
+clipboardData
 clonable
 coalescedEvents
 code

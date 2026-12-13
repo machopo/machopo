@@ -690,6 +690,8 @@ mod scrolling {
                 location: 0,
                 repeat: false,
                 modifiers: Modifiers::NONE,
+                clipboard_token: None,
+                mac_shortcuts: cfg!(target_os = "macos"),
             })
         };
         let frame = scrolled(&[end(true), end(false)]);

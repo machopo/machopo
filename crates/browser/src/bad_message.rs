@@ -169,6 +169,10 @@ pub enum BadMessageReason {
     /// `PostData::check_for_url` (oversized body, disallowed/malformed
     /// `Content-Type`, or non-HTTP(S) target URL).
     InvalidPostData,
+    /// A clipboard request carrying a forged zero `ClipboardToken(0)` (never
+    /// minted by the browser) or a `WriteClipboard` payload containing invalid
+    /// UTF-8 bytes.
+    InvalidClipboardRequest,
     /// What the channel to a renderer process itself refused: bytes that
     /// are no message, a message that is none of its kind, a handle or a
     /// pipe a renderer may not send, more queued than may wait (Mojo's
@@ -353,6 +357,10 @@ impl BadMessageReason {
             Self::InvalidPostData => BadMessageGuard::LegacyPending {
                 note: "sender-side multipart file count and PostData size check pending",
             },
+            Self::InvalidClipboardRequest => BadMessageGuard::SenderChecked {
+                check: "renderer only echoes browser-minted non-zero ClipboardToken and constructs WriteClipboard via ClipboardPayload::from_utf8_capped",
+                test: "crates/shell/tests/it/clipboard.rs",
+            },
             Self::Channel => BadMessageGuard::LegacyPending {
                 note: "sender-side message wire-size and nesting-depth bounds pending across legacy messages",
             },
@@ -409,6 +417,7 @@ impl BadMessageReason {
             Self::RemoteMainFrameRequestOfSubframe => "RemoteMainFrameRequestOfSubframe",
             Self::DevToolsSessionStateTooLarge => "DevToolsSessionStateTooLarge",
             Self::InvalidPostData => "InvalidPostData",
+            Self::InvalidClipboardRequest => "InvalidClipboardRequest",
             Self::Channel => "Channel",
         }
     }
@@ -468,6 +477,7 @@ mod tests {
         BadMessageReason::RemoteMainFrameRequestOfSubframe,
         BadMessageReason::DevToolsSessionStateTooLarge,
         BadMessageReason::InvalidPostData,
+        BadMessageReason::InvalidClipboardRequest,
         BadMessageReason::Channel,
     ];
 

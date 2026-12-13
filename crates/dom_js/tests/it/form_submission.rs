@@ -239,6 +239,8 @@ fn enter_key() -> KeyInput {
         location: 0,
         repeat: false,
         modifiers: 0,
+        clipboard_token: None,
+        mac: cfg!(target_os = "macos"),
     }
 }
 

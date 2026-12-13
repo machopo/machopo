@@ -1495,7 +1495,36 @@ impl ScriptEngine for V8Engine {
             dom_api::KeyResult::UnconsumedScroll { key, shift } => {
                 dom_api::EngineKeyResult::UnconsumedScroll { key, shift }
             }
+            dom_api::KeyResult::RequestClipboardPaste(token) => {
+                dom_api::EngineKeyResult::RequestClipboardPaste(token)
+            }
+            dom_api::KeyResult::WriteClipboard { token, text } => {
+                dom_api::EngineKeyResult::WriteClipboard { token, text }
+            }
         }
+    }
+
+    fn local_root_handle_clipboard_paste(&mut self, root: FrameId, text: Option<&str>) {
+        self.with_event_handler(root, (), |handler, host, document| {
+            handler.handle_clipboard_paste(host, document, text);
+        });
+    }
+
+    fn local_root_handle_ime_preedit(
+        &mut self,
+        root: FrameId,
+        text: &str,
+        cursor: Option<(u32, u32)>,
+    ) {
+        self.with_event_handler(root, (), |handler, host, document| {
+            handler.handle_ime_preedit(host, document, text, cursor);
+        });
+    }
+
+    fn local_root_handle_ime_commit(&mut self, root: FrameId, text: &str) {
+        self.with_event_handler(root, (), |handler, host, document| {
+            handler.handle_ime_commit(host, document, text);
+        });
     }
 
     fn local_root_handle_bubbled_key_scroll(

@@ -117,6 +117,7 @@ fn a_guest_gets_the_plain_members() {
             "KeyboardEvent",
             "InputEvent",
             "TextEvent",
+            "CompositionEvent",
             "ErrorEvent",
             "PromiseRejectionEvent",
             "Window",
@@ -325,6 +326,8 @@ fn a_guest_gets_the_plain_members() {
             "WebSocket",
             "EventSource",
             "BroadcastChannel",
+            "DataTransfer",
+            "ClipboardEvent",
         ]
     );
     for interface in interfaces {

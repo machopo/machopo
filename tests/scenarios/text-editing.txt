@@ -1,0 +1,53 @@
+# about:demo's text control editing section: typing in `<input type="email">`
+# and `<input type="number">` (including `validity.badInput` for incomplete
+# numbers), macOS Cmd+ArrowLeft / other Home caret move, Undo/Redo,
+# double-click word selection on an ellipsis input, cross-process clipboard
+# copy/paste (with copy blocked on `<input type="password">`), and multiline
+# `<textarea>` vertical navigation and word selection.
+navigate about:demo
+wait-loaded
+scroll-to #text-editing-demo
+click #te-email
+type "user@ex.org"
+wait-text #te-note "email=user@ex.org; number=empty (badInput=false); scroll=0-0; area=first line|second line [0-0:]; clip=none"
+platform mac
+key cmd+ArrowLeft
+platform other
+key Home
+platform all
+type "me."
+key primary+a
+key primary+c
+wait-text #te-note "email=me.user@ex.org; number=empty (badInput=false); scroll=0-0; area=first line|second line [0-0:]; clip=copy:te-email"
+key primary+z
+wait-text #te-note "email=user@ex.org; number=empty (badInput=false); scroll=0-0; area=first line|second line [0-0:]; clip=copy:te-email"
+key primary+shift+z
+wait-text #te-note "email=me.user@ex.org; number=empty (badInput=false); scroll=0-0; area=first line|second line [0-0:]; clip=copy:te-email"
+click #te-number
+type "1e"
+wait-text #te-note "email=me.user@ex.org; number=empty (badInput=true); scroll=0-0; area=first line|second line [0-0:]; clip=copy:te-email"
+type "3"
+wait-text #te-note "email=me.user@ex.org; number=1e3 (badInput=false); scroll=0-0; area=first line|second line [0-0:]; clip=copy:te-email"
+click #te-password
+key primary+a
+key primary+c
+dblclick #te-scroll
+wait-text #te-note "email=me.user@ex.org; number=1e3 (badInput=false); scroll=0-36; area=first line|second line [0-0:]; clip=copy:te-email"
+click #te-area
+key primary+a
+key primary+v
+wait-text #te-note "email=me.user@ex.org; number=1e3 (badInput=false); scroll=0-36; area=me.user@ex.org [14-14:]; clip=paste:te-area:me.user@ex.org"
+key primary+z
+platform mac
+key cmd+ArrowUp
+platform other
+key ctrl+Home
+platform all
+key ArrowDown
+platform mac
+key alt+shift+ArrowRight
+platform other
+key ctrl+shift+ArrowRight
+platform all
+wait-text #te-note "email=me.user@ex.org; number=1e3 (badInput=false); scroll=0-36; area=first line|second line [11-17:second]; clip=paste:te-area:me.user@ex.org"
+screenshot text-editing

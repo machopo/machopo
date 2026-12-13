@@ -94,6 +94,10 @@ enum Event {
     IdleFrameReady {
         frame_token: Option<u64>,
     },
+    /// Validated clipboard read from a renderer paste shortcut.
+    ReadClipboard(protocol::input::ClipboardToken),
+    /// Validated clipboard write from a renderer copy/cut shortcut.
+    WriteClipboard(String),
     /// What headless doesn't look at.
     Other,
 }
@@ -490,9 +494,12 @@ fn drive_with_partition(
                 ContentsEvent::IdleFrameReady { frame_token } => {
                     Event::IdleFrameReady { frame_token }
                 }
+                ContentsEvent::ReadClipboard { token } => Event::ReadClipboard(token),
+                ContentsEvent::WriteClipboard { text } => Event::WriteClipboard(text),
                 ContentsEvent::NavigationStarted(_)
                 | ContentsEvent::HitTestRegions(_)
-                | ContentsEvent::TakeFocus { .. } => Event::Other,
+                | ContentsEvent::TakeFocus { .. }
+                | ContentsEvent::TextInputStateChanged(_) => Event::Other,
                 event => Event::Navigation(Box::new(event)),
             });
         }),
@@ -564,6 +571,8 @@ fn drive_with_partition(
     let mut post_input_synced = false;
     let mut pending_deadline_at: Option<Instant> = None;
     let mut last_event = Instant::now();
+    // In-memory clipboard so headless runs never touch the OS clipboard.
+    let mut clipboard: Option<String> = None;
     let result = loop {
         if let Some(deadline) = deadline
             && Instant::now() >= deadline
@@ -837,6 +846,12 @@ fn drive_with_partition(
                 if web_contents.has_renderer(renderer) {
                     web_contents.received_bad_message_from(&mut hosts, renderer, reason);
                 }
+            }
+            Ok(Event::ReadClipboard(token)) => {
+                web_contents.deliver_clipboard_paste(token, clipboard.clone());
+            }
+            Ok(Event::WriteClipboard(text)) => {
+                clipboard = Some(text);
             }
             Ok(Event::Other) => {}
             Ok(Event::Host(renderer, local_root, msg)) => {

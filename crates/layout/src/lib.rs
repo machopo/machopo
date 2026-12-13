@@ -110,7 +110,10 @@ pub use ::text::{
     FontNames, SystemFontManager, SystemFonts,
 };
 pub use canvas_text::shape_canvas_text;
-pub use caret::first_caret_position;
+pub use caret::{
+    first_caret_position, text_control_move_vertical, text_control_offset_for_local_point,
+    text_control_visual_line_bounds,
+};
 pub use clip_path::ClipPaths;
 pub use control::empty_caret_metrics;
 pub use fragment::{
@@ -1648,6 +1651,12 @@ impl BoxTree {
             .is_some_and(|&index| self.boxes[index].replaced.is_some())
     }
 
+    /// Whether element `node` currently owns a laid-out box in the box tree
+    /// (i.e. it is not `display: none`).
+    pub fn has_element_box(&self, node: NodeId) -> bool {
+        self.elements.contains_key(&node)
+    }
+
     pub fn last_layout(&self) -> LayoutUpdate {
         self.last_layout
     }
@@ -1853,6 +1862,7 @@ impl BoxTree {
             background_inside_border: b.background_inside_border,
             collapsed_borders: b.collapsed_borders.clone(),
             control_state: b.control_state,
+            is_inner_editor: b.empty_line.is_some(),
             style: b.style.clone(),
             size,
             padding: sides(padding),
@@ -4072,9 +4082,15 @@ pub fn scrollable_overflow(fragment: &BoxFragment) -> gfx::RectF {
         None => inflow = Some(reach),
     };
     for line in &fragment.lines {
+        let mut size = line.rect.size();
+        if fragment.is_inner_editor {
+            // Reserve 1 CSS px for a caret painted at the end of the line so
+            // horizontal scrolling in `<input>` reveals the trailing caret.
+            size.width += 1.0;
+        }
         add_inflow(Reach::of(
             PointF::new(origin.x + line.rect.x, origin.y + line.rect.y),
-            line.rect.size(),
+            size,
         ));
     }
     for child in &fragment.children {
@@ -5541,6 +5557,7 @@ mod reach_tests {
             background_inside_border: false,
             collapsed_borders: None,
             control_state: None,
+            is_inner_editor: false,
         })
     }
 

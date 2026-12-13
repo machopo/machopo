@@ -583,6 +583,8 @@ pub(crate) fn key(down: bool, key: &str, text: &str, modifiers: u16) -> KeyInput
         location: 0,
         repeat: false,
         modifiers,
+        clipboard_token: None,
+        mac: cfg!(target_os = "macos"),
     }
 }
 

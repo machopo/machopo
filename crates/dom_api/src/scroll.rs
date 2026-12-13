@@ -107,6 +107,14 @@ fn scroll_element<'gc>(
         if crate::geometry::is_scrolling_element(cx, layout, element) {
             return Some((document, layout.viewport().scroll));
         }
+        if cx.is_text_editable(element)
+            && !cx.is_textarea(element)
+            && left.is_some()
+            && let Some(editor) = cx.inner_editor(element)
+            && let Some(scroll) = layout.element_box(cx.node_id(editor))?.block?.scroll
+        {
+            return Some((editor, scroll));
+        }
         Some((element, layout.element_box(id)?.block?.scroll?))
     });
     if let Some((scroller, current)) = found.flatten() {

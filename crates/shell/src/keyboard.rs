@@ -113,6 +113,8 @@ pub fn keyboard_event(input: &KeyInput, modifiers: ModifiersState) -> KeyboardEv
             alt: modifiers.alt_key(),
             meta: modifiers.super_key(),
         },
+        clipboard_token: None,
+        mac_shortcuts: cfg!(target_os = "macos"),
     }
 }
 

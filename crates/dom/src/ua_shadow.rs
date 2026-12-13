@@ -579,7 +579,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// (there while the control has a `placeholder` attribute) show while
     /// the value is empty, and a search field's clear button too.
     fn sync_text(&self, element: NodeRef<'gc>, root: NodeRef<'gc>, tree: Tree) {
-        let value = self.text_control_value(element);
+        let value = self.text_control_display_value(element);
         let value = value.to_str();
         let parent = self.editor_parent(root);
         let editor = self

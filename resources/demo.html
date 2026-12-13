@@ -1703,6 +1703,55 @@
         });
       })();
     </script>
+    <div class="script form-demo" id="text-editing-demo">
+      <p>Text control editing: <code>&lt;input type="email"&gt;</code> and
+         <code>&lt;input type="number"&gt;</code> (including <code>validity.badInput</code>
+         for intermediate text), horizontal scrolling with <code>text-overflow: ellipsis</code>,
+         wrapped <code>&lt;textarea&gt;</code> navigation, word selection, clipboard
+         (<code>copy</code>/<code>cut</code>/<code>paste</code>; copy blocked on passwords),
+         Undo/Redo, and system IME composition.</p>
+      <p><label for="te-email">Email:</label>
+         <input id="te-email" type="email" placeholder="user@example.com">
+         <label for="te-number">Number:</label>
+         <input id="te-number" type="number" placeholder="42">
+         <label for="te-password">Password:</label>
+         <input id="te-password" type="password" value="secret"></p>
+      <p><label for="te-scroll">Ellipsis:</label>
+         <input id="te-scroll" type="text" style="width: 90px; text-overflow: ellipsis"
+                value="abcdefghijklmnopqrstuvwxyz0123456789"></p>
+      <p><label for="te-area">Multiline:</label><br>
+         <textarea id="te-area" rows="3" cols="24">first line&#10;second line</textarea></p>
+      <p id="te-note">Ready.</p>
+    </div>
+    <script>
+      (() => {
+        const email = document.getElementById("te-email");
+        const num = document.getElementById("te-number");
+        const pw = document.getElementById("te-password");
+        const scroll = document.getElementById("te-scroll");
+        const area = document.getElementById("te-area");
+        const note = document.getElementById("te-note");
+        let lastClip = "none";
+        const update = () => {
+          const sel = area.value.slice(area.selectionStart, area.selectionEnd);
+          const ssel = `${scroll.selectionStart}-${scroll.selectionEnd}`;
+          note.textContent =
+            `email=${email.value}; number=${num.value || "empty"} (badInput=${num.validity.badInput}); ` +
+            `scroll=${ssel}; area=${area.value.replace(/\n/g, "|")} [${area.selectionStart}-${area.selectionEnd}:${sel}]; ` +
+            `clip=${lastClip}`;
+        };
+        for (const el of [email, num, pw, scroll, area]) {
+          el.addEventListener("input", update);
+          el.addEventListener("copy", () => { lastClip = `copy:${el.id}`; update(); });
+          el.addEventListener("cut", () => { lastClip = `cut:${el.id}`; update(); });
+          el.addEventListener("paste", (e) => {
+            lastClip = `paste:${el.id}:${e.clipboardData.getData("text/plain")}`;
+            update();
+          });
+          el.addEventListener("selectionchange", update);
+        }
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

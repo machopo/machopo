@@ -1,11 +1,12 @@
 //! UI Events' events' data (Blink's `UIEvent`, `MouseEvent`, `WheelEvent`,
-//! `KeyboardEvent`, `InputEvent` and `TextEvent`): a `UIEvent`'s view and
-//! detail; a `MouseEvent`'s besides, its coordinates, buttons, modifier
-//! keys and related target; a `WheelEvent`'s, its mouse event's and its
-//! deltas; a `KeyboardEvent`'s, its key, code, location, modifier keys and
-//! legacy codes; an `InputEvent`'s, what it inserts and how; a
-//! `TextEvent`'s, the text (the legacy `textInput`'s). An event's subclass
-//! data (`Event::data`): plain events stay as small as they are.
+//! `KeyboardEvent`, `InputEvent`, `CompositionEvent` and `TextEvent`): a
+//! `UIEvent`'s view and detail; a `MouseEvent`'s besides, its coordinates,
+//! buttons, modifier keys and related target; a `WheelEvent`'s, its mouse
+//! event's and its deltas; a `KeyboardEvent`'s, its key, code, location,
+//! modifier keys and legacy codes; an `InputEvent`'s, what it inserts and how;
+//! a `CompositionEvent`'s, its composed text; a `TextEvent`'s, the text (the
+//! legacy `textInput`'s). An event's subclass data (`Event::data`): plain
+//! events stay as small as they are.
 
 use std::cell::Cell;
 
@@ -108,6 +109,15 @@ pub struct InputEventData {
 /// A `TextEvent`'s data (the legacy `textInput`'s), its `UIEvent`'s too.
 #[derive(GcObject)]
 pub struct TextEventData {
+    view: Member<Window>,
+    detail: Cell<i32>,
+    data: LocalExternal<Cell<Option<DomString>>>,
+}
+
+/// A `CompositionEvent`'s data (UI Events' `CompositionEvent`, Blink's
+/// `CompositionEvent`), its `UIEvent`'s too.
+#[derive(GcObject)]
+pub struct CompositionEventData {
     view: Member<Window>,
     detail: Cell<i32>,
     data: LocalExternal<Cell<Option<DomString>>>,
@@ -526,6 +536,46 @@ impl<'gc> Cx<'_, 'gc> {
         data.into_ref().data.get().set(Some(DomString::new(text)));
     }
 
+    /// Makes `event` a `CompositionEvent` of `view`, `detail` and `data`.
+    pub fn set_composition_event_data(
+        &self,
+        event: Gc<'gc, Event>,
+        view: Option<Gc<'gc, Window>>,
+        detail: i32,
+        data: &str,
+    ) {
+        let data = self.gc.alloc_in(
+            &sites::OTHER,
+            CompositionEventDataInit {
+                view,
+                detail: Cell::new(detail),
+                data: LocalExternal::new(Cell::new(Some(DomString::new(data)))),
+            },
+        );
+        event.data.set(self.gc, Some(data.erase()));
+    }
+
+    /// `event`'s `CompositionEvent` data, if it is one.
+    pub fn composition_event_data(
+        &self,
+        event: Gc<'gc, Event>,
+    ) -> Option<Gc<'gc, CompositionEventData>> {
+        event.data.get(self.gc)?.downcast::<CompositionEventData>()
+    }
+
+    /// A composition event's `data`.
+    pub fn composition_event_text(&self, data: Gc<'gc, CompositionEventData>) -> DomString {
+        let cell = data.into_ref().data.get();
+        let text = cell.take();
+        cell.set(text.clone());
+        text.unwrap_or_else(|| DomString::new(""))
+    }
+
+    /// A composition event's `data` set (`initCompositionEvent`).
+    pub fn set_composition_event_text(&self, data: Gc<'gc, CompositionEventData>, text: &str) {
+        data.into_ref().data.get().set(Some(DomString::new(text)));
+    }
+
     /// `event`'s `InputEvent` data, if it is one.
     pub fn input_event_data(&self, event: Gc<'gc, Event>) -> Option<Gc<'gc, InputEventData>> {
         event.data.get(self.gc)?.downcast::<InputEventData>()
@@ -642,6 +692,7 @@ impl<'gc> Cx<'_, 'gc> {
                 || data.downcast::<FocusEventData>().is_some()
                 || data.downcast::<InputEventData>().is_some()
                 || data.downcast::<TextEventData>().is_some()
+                || data.downcast::<CompositionEventData>().is_some()
         })
     }
 
@@ -667,6 +718,9 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if let Some(text) = data.downcast::<TextEventData>() {
             return (text.view.get(self.gc), text.detail.get());
+        }
+        if let Some(comp) = data.downcast::<CompositionEventData>() {
+            return (comp.view.get(self.gc), comp.detail.get());
         }
         match data.downcast::<FocusEventData>() {
             Some(focus) => (focus.view.get(self.gc), focus.detail.get()),
@@ -700,6 +754,9 @@ impl<'gc> Cx<'_, 'gc> {
         } else if let Some(text) = data.downcast::<TextEventData>() {
             let text = text.into_ref();
             (&text.view, &text.detail)
+        } else if let Some(comp) = data.downcast::<CompositionEventData>() {
+            let comp = comp.into_ref();
+            (&comp.view, &comp.detail)
         } else if let Some(focus) = data.downcast::<FocusEventData>() {
             let focus = focus.into_ref();
             (&focus.view, &focus.detail)

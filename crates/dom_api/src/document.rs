@@ -316,6 +316,7 @@ enum CreatedEvent {
     Focus,
     Custom,
     Text,
+    Composition,
     Message,
     Storage,
 }
@@ -337,6 +338,7 @@ pub(crate) fn create_event<'gc>(
         "focusevent" => CreatedEvent::Focus,
         "customevent" => CreatedEvent::Custom,
         "textevent" => CreatedEvent::Text,
+        "compositionevent" => CreatedEvent::Composition,
         "messageevent" => CreatedEvent::Message,
         "storageevent" => CreatedEvent::Storage,
         _ => return Err(ApiError::dom(ExceptionName::NotSupported)),
@@ -367,6 +369,7 @@ pub(crate) fn create_event<'gc>(
         CreatedEvent::Focus => cx.set_focus_event_data(event, None, 0, None),
         CreatedEvent::Custom => cx.set_custom_event_data(event),
         CreatedEvent::Text => cx.set_text_event_data(event, None, ""),
+        CreatedEvent::Composition => cx.set_composition_event_data(event, None, 0, ""),
         CreatedEvent::Message => cx.set_message_event_data(
             event,
             dom::MessageEventInit {

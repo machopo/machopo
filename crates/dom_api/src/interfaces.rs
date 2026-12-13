@@ -18,39 +18,40 @@ use crate::typed::{
     AttributeQualifiedName, BitmapRendererOwner, BlobCallback, BlobParts, BodyMember,
     BodyPromiseArrayBuffer, BodyPromiseBlob, BodyPromiseFormData, BodyPromiseJson,
     BodyPromiseString, BodyPromiseUint8Array, BroadcastChannelObject, BroadcastMessage,
-    BufferSource, ByteString, CanvasImageSource, CanvasStyleValue, CloneValue, Cloned,
-    CloseEventObject, ConfidenceObject, CryptoAlgorithmName, CryptoCipherAlgorithm,
-    CryptoDeriveAlgorithm, CryptoDerivedKeyAlgorithm, CryptoGenerateAlgorithm,
-    CryptoImportAlgorithm, CryptoKeyAlgorithm, CryptoKeyDataArg, CryptoKeyUsages,
-    CryptoKeyUsagesArg, CryptoSignAlgorithm, CryptoWrapAlgorithm, CustomElementConstructor,
-    CustomEventObject, DictOrBool, DictionaryOut, Doubles, EffectOptions, ElementLocalName,
-    EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64, EntryDetail,
-    ErrorEventObject, EventHandler, EventOrUndefined, EventSourceObject, FetchPromise,
-    FetchRequestInit, FetchResponseInit, FileObject, FileReaderObject, FilledView, FiniteDouble,
-    FocusEventObject, FontFaceListArg, FontFaceSetLoadEventObject, FontFaceSetObject,
-    FontFaceSourceArg, FormControlsCollectionObject, FormDataEntryValue, FormDataEntryValues,
-    FormDataEventObject, FormDataObject, FrameRequestCallback, FrozenArray, FrozenStrings,
-    GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs, HeadersMember,
-    Hidden, IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource, IdbCursorUpdateInput,
-    IdbCursorValue, IdbCursorWithValueObject, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError,
-    IdbEnforceRangeU32, IdbEnforceRangeU64, IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet,
-    IdbKeyRangeBound, IdbOpenDbRequestObject, IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16,
-    IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32, IdbReqKeyPathArg, IdbRequestObject,
-    IdbRequestResult, IdbRequestSource, IdbStoreNames, IdbTransactionObject, IdbUtf16,
-    IdbVersionChangeEventObject, IdleRequestCallback, ImageBitmapSource, InputEventObject,
-    IntersectionObserverCallback, IntersectionObserverEntryInitArg, IntersectionObserverInitArg,
-    IsNull, JsonData, KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne,
-    LongDefaultOne, MeasureStart, MediaQueryListEventObject, MediaQueryListObject,
-    MessageEventObject, MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject,
-    MutationCallback, Names, NamespaceObject, NavigationTimingObject, NetworkInformationObject,
-    NewElement, NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject,
-    NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap,
-    NullableNumber, NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray,
-    OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContext,
-    OffscreenRenderingContextId, OptionOrOptGroup, OptionalClampedI64, OptionalClampedU16,
-    OptionalInterface, OptionalNullableU32, OptionalPath2dOrString, OptionalString,
-    OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise,
-    PendingPromise, PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
+    BufferSource, ByteString, CanvasImageSource, CanvasStyleValue, ClipboardEventObject,
+    CloneValue, Cloned, CloseEventObject, CompositionEventObject, ConfidenceObject,
+    CryptoAlgorithmName, CryptoCipherAlgorithm, CryptoDeriveAlgorithm, CryptoDerivedKeyAlgorithm,
+    CryptoGenerateAlgorithm, CryptoImportAlgorithm, CryptoKeyAlgorithm, CryptoKeyDataArg,
+    CryptoKeyUsages, CryptoKeyUsagesArg, CryptoSignAlgorithm, CryptoWrapAlgorithm,
+    CustomElementConstructor, CustomEventObject, DataTransferObject, DictOrBool, DictionaryOut,
+    Doubles, EffectOptions, ElementLocalName, EmptyStringDefault, EncodeIntoWritten, EnforcedI32,
+    EnforcedU32, EnforcedU64, EntryDetail, ErrorEventObject, EventHandler, EventOrUndefined,
+    EventSourceObject, FetchPromise, FetchRequestInit, FetchResponseInit, FileObject,
+    FileReaderObject, FilledView, FiniteDouble, FocusEventObject, FontFaceListArg,
+    FontFaceSetLoadEventObject, FontFaceSetObject, FontFaceSourceArg, FormControlsCollectionObject,
+    FormDataEntryValue, FormDataEntryValues, FormDataEventObject, FormDataObject,
+    FrameRequestCallback, FrozenArray, FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement,
+    HashChangeEventObject, HeaderPairs, HeadersMember, Hidden, IdbCursorKey, IdbCursorPrimaryKey,
+    IdbCursorSource, IdbCursorUpdateInput, IdbCursorValue, IdbCursorWithValueObject,
+    IdbDatabaseObject, IdbDatabasesPromise, IdbDomError, IdbEnforceRangeU32, IdbEnforceRangeU64,
+    IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet, IdbKeyRangeBound, IdbOpenDbRequestObject,
+    IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16, IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32,
+    IdbReqKeyPathArg, IdbRequestObject, IdbRequestResult, IdbRequestSource, IdbStoreNames,
+    IdbTransactionObject, IdbUtf16, IdbVersionChangeEventObject, IdleRequestCallback,
+    ImageBitmapSource, InputEventObject, IntersectionObserverCallback,
+    IntersectionObserverEntryInitArg, IntersectionObserverInitArg, IsNull, JsonData,
+    KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne,
+    MeasureStart, MediaQueryListEventObject, MediaQueryListObject, MessageEventObject,
+    MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names,
+    NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewHtmlElement,
+    NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject, NoPositionObject,
+    NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap, NullableNumber,
+    NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray, OffscreenCanvasObject,
+    OffscreenContextOptions, OffscreenRenderingContext, OffscreenRenderingContextId,
+    OptionOrOptGroup, OptionalClampedI64, OptionalClampedU16, OptionalInterface,
+    OptionalNullableU32, OptionalPath2dOrString, OptionalString, OptionalTimingArg,
+    OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise, PendingPromise,
+    PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
     PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
     PerformanceTimingObject, PointerEventListArg, PointerEventObject, PointerEventSequence,
     PopStateEventObject, PopoverSourceObject, PositionCallback, PositionErrorCallback,
@@ -71,16 +72,17 @@ use crate::typed::{
 use crate::window::NavigationUrl;
 use crate::{
     abort, activation, animation, animation_frame, animations, attr, blob, broadcast_channel,
-    canvas, character_data, child_node, collection, computed_style, cookie, crypto, css_namespace,
-    css_style, css_style_sheet, cssom, custom_elements, dataset, dialog, document, document_loader,
-    document_type, dom_implementation, effect, element, event, event_target, eventsource, fetch,
-    file_reader, focus, font_loading, form_data, forms, frame, frame_ops, geolocation, geometry,
-    handlers, headers, history, html, hyperlink, idle, image, indexed_db, intersection_observer,
-    location, markup, media_query_list, menu_list, message, mutation_observer, navigator, node,
-    parent_node, performance, popover, query, range, reflect, request, resize_observer, response,
-    screen, script, scroll, select, selection, shadow_root, slot, storage, svg, svg_geometry,
-    table, text_control, text_encoding, timer, token_list, traversal, ui_event, url, validity,
-    wake_lock, websocket, window, window_or_worker_global_scope, worker, xhr,
+    canvas, character_data, child_node, clipboard, collection, computed_style, cookie, crypto,
+    css_namespace, css_style, css_style_sheet, cssom, custom_elements, dataset, dialog, document,
+    document_loader, document_type, dom_implementation, effect, element, event, event_target,
+    eventsource, fetch, file_reader, focus, font_loading, form_data, forms, frame, frame_ops,
+    geolocation, geometry, handlers, headers, history, html, hyperlink, idle, image, indexed_db,
+    intersection_observer, location, markup, media_query_list, menu_list, message,
+    mutation_observer, navigator, node, parent_node, performance, popover, query, range, reflect,
+    request, resize_observer, response, screen, script, scroll, select, selection, shadow_root,
+    slot, storage, svg, svg_geometry, table, text_control, text_encoding, timer, token_list,
+    traversal, ui_event, url, validity, wake_lock, websocket, window,
+    window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -958,6 +960,31 @@ crate::declare! {
         ) = ui_event::init_text_event;
     }
 
+    // UI Events' `CompositionEvent` (Blink's `CompositionEvent`): IME
+    // compositionstart / compositionupdate / compositionend.
+    interface CompositionEvent : UIEvent [type = CompositionEventObject] {
+        #[front]
+        constructor(r#type: DomString, eventInitDict?: CompositionEventInit) = ui_event::construct_composition_event;
+        attribute data: DomString, get = ui_event::composition_data;
+        method initCompositionEvent(
+            r#type: DomString,
+            bubbles?: bool,
+            cancelable?: bool,
+            view?: Option<Window>,
+            data?: EmptyStringDefault
+        ) = ui_event::init_composition_event;
+    }
+
+    dictionary CompositionEventInit {
+        bubbles: bool = false,
+        cancelable: bool = false,
+        composed: bool = false,
+        detail: i32 = 0,
+        view: Option<ViewObject<T::Node>> = None,
+        which: u32 = 0,
+        data: String = String::new(),
+    }
+
     // No `dataTransfer` or `targetRanges` yet.
     #[expect(non_snake_case, reason = "WebIDL's member names")]
     dictionary InputEventInit {
@@ -1091,7 +1118,11 @@ crate::declare! {
         #[front]
         attribute oncontextrestored: EventHandler, get = handlers::window_handler::<{ event_type::CONTEXTRESTORED }>, set = handlers::set_window_handler::<_, { event_type::CONTEXTRESTORED }>;
         #[front]
+        attribute oncopy: EventHandler, get = handlers::window_handler::<{ event_type::COPY }>, set = handlers::set_window_handler::<_, { event_type::COPY }>;
+        #[front]
         attribute oncuechange: EventHandler, get = handlers::window_handler::<{ event_type::CUECHANGE }>, set = handlers::set_window_handler::<_, { event_type::CUECHANGE }>;
+        #[front]
+        attribute oncut: EventHandler, get = handlers::window_handler::<{ event_type::CUT }>, set = handlers::set_window_handler::<_, { event_type::CUT }>;
         #[front]
         attribute ondblclick: EventHandler, get = handlers::window_handler::<{ event_type::DBLCLICK }>, set = handlers::set_window_handler::<_, { event_type::DBLCLICK }>;
         #[front]
@@ -1158,6 +1189,8 @@ crate::declare! {
         attribute onmouseup: EventHandler, get = handlers::window_handler::<{ event_type::MOUSEUP }>, set = handlers::set_window_handler::<_, { event_type::MOUSEUP }>;
         #[front]
         attribute onmousewheel: EventHandler, get = handlers::window_handler::<{ event_type::MOUSEWHEEL }>, set = handlers::set_window_handler::<_, { event_type::MOUSEWHEEL }>;
+        #[front]
+        attribute onpaste: EventHandler, get = handlers::window_handler::<{ event_type::PASTE }>, set = handlers::set_window_handler::<_, { event_type::PASTE }>;
         #[front]
         attribute onpause: EventHandler, get = handlers::window_handler::<{ event_type::PAUSE }>, set = handlers::set_window_handler::<_, { event_type::PAUSE }>;
         #[front]
@@ -2326,7 +2359,11 @@ crate::declare! {
         #[front]
         attribute oncontextrestored: EventHandler, get = handlers::document_handler::<{ event_type::CONTEXTRESTORED }>, set = handlers::set_document_handler::<_, { event_type::CONTEXTRESTORED }>;
         #[front]
+        attribute oncopy: EventHandler, get = handlers::document_handler::<{ event_type::COPY }>, set = handlers::set_document_handler::<_, { event_type::COPY }>;
+        #[front]
         attribute oncuechange: EventHandler, get = handlers::document_handler::<{ event_type::CUECHANGE }>, set = handlers::set_document_handler::<_, { event_type::CUECHANGE }>;
+        #[front]
+        attribute oncut: EventHandler, get = handlers::document_handler::<{ event_type::CUT }>, set = handlers::set_document_handler::<_, { event_type::CUT }>;
         #[front]
         attribute ondblclick: EventHandler, get = handlers::document_handler::<{ event_type::DBLCLICK }>, set = handlers::set_document_handler::<_, { event_type::DBLCLICK }>;
         #[front]
@@ -2393,6 +2430,8 @@ crate::declare! {
         attribute onmouseup: EventHandler, get = handlers::document_handler::<{ event_type::MOUSEUP }>, set = handlers::set_document_handler::<_, { event_type::MOUSEUP }>;
         #[front]
         attribute onmousewheel: EventHandler, get = handlers::document_handler::<{ event_type::MOUSEWHEEL }>, set = handlers::set_document_handler::<_, { event_type::MOUSEWHEEL }>;
+        #[front]
+        attribute onpaste: EventHandler, get = handlers::document_handler::<{ event_type::PASTE }>, set = handlers::set_document_handler::<_, { event_type::PASTE }>;
         #[front]
         attribute onpause: EventHandler, get = handlers::document_handler::<{ event_type::PAUSE }>, set = handlers::set_document_handler::<_, { event_type::PAUSE }>;
         #[front]
@@ -2844,7 +2883,11 @@ crate::declare! {
         #[front]
         attribute oncontextrestored: EventHandler, get = handlers::element_handler::<{ event_type::CONTEXTRESTORED }>, set = handlers::set_element_handler::<_, { event_type::CONTEXTRESTORED }>;
         #[front]
+        attribute oncopy: EventHandler, get = handlers::element_handler::<{ event_type::COPY }>, set = handlers::set_element_handler::<_, { event_type::COPY }>;
+        #[front]
         attribute oncuechange: EventHandler, get = handlers::element_handler::<{ event_type::CUECHANGE }>, set = handlers::set_element_handler::<_, { event_type::CUECHANGE }>;
+        #[front]
+        attribute oncut: EventHandler, get = handlers::element_handler::<{ event_type::CUT }>, set = handlers::set_element_handler::<_, { event_type::CUT }>;
         #[front]
         attribute ondblclick: EventHandler, get = handlers::element_handler::<{ event_type::DBLCLICK }>, set = handlers::set_element_handler::<_, { event_type::DBLCLICK }>;
         #[front]
@@ -2911,6 +2954,8 @@ crate::declare! {
         attribute onmouseup: EventHandler, get = handlers::element_handler::<{ event_type::MOUSEUP }>, set = handlers::set_element_handler::<_, { event_type::MOUSEUP }>;
         #[front]
         attribute onmousewheel: EventHandler, get = handlers::element_handler::<{ event_type::MOUSEWHEEL }>, set = handlers::set_element_handler::<_, { event_type::MOUSEWHEEL }>;
+        #[front]
+        attribute onpaste: EventHandler, get = handlers::element_handler::<{ event_type::PASTE }>, set = handlers::set_element_handler::<_, { event_type::PASTE }>;
         #[front]
         attribute onpause: EventHandler, get = handlers::element_handler::<{ event_type::PAUSE }>, set = handlers::set_element_handler::<_, { event_type::PAUSE }>;
         #[front]
@@ -5122,7 +5167,11 @@ crate::declare! {
         #[front]
         attribute oncontextrestored: EventHandler, get = handlers::element_handler::<{ event_type::CONTEXTRESTORED }>, set = handlers::set_element_handler::<_, { event_type::CONTEXTRESTORED }>;
         #[front]
+        attribute oncopy: EventHandler, get = handlers::element_handler::<{ event_type::COPY }>, set = handlers::set_element_handler::<_, { event_type::COPY }>;
+        #[front]
         attribute oncuechange: EventHandler, get = handlers::element_handler::<{ event_type::CUECHANGE }>, set = handlers::set_element_handler::<_, { event_type::CUECHANGE }>;
+        #[front]
+        attribute oncut: EventHandler, get = handlers::element_handler::<{ event_type::CUT }>, set = handlers::set_element_handler::<_, { event_type::CUT }>;
         #[front]
         attribute ondblclick: EventHandler, get = handlers::element_handler::<{ event_type::DBLCLICK }>, set = handlers::set_element_handler::<_, { event_type::DBLCLICK }>;
         #[front]
@@ -5189,6 +5238,8 @@ crate::declare! {
         attribute onmouseup: EventHandler, get = handlers::element_handler::<{ event_type::MOUSEUP }>, set = handlers::set_element_handler::<_, { event_type::MOUSEUP }>;
         #[front]
         attribute onmousewheel: EventHandler, get = handlers::element_handler::<{ event_type::MOUSEWHEEL }>, set = handlers::set_element_handler::<_, { event_type::MOUSEWHEEL }>;
+        #[front]
+        attribute onpaste: EventHandler, get = handlers::element_handler::<{ event_type::PASTE }>, set = handlers::set_element_handler::<_, { event_type::PASTE }>;
         #[front]
         attribute onpause: EventHandler, get = handlers::element_handler::<{ event_type::PAUSE }>, set = handlers::set_element_handler::<_, { event_type::PAUSE }>;
         #[front]
@@ -6544,5 +6595,30 @@ crate::declare! {
         attribute onmessage: EventHandler, get = handlers::port_handler::<{ event_type::MESSAGE }>, set = handlers::set_port_handler::<_, { event_type::MESSAGE }>;
         #[front]
         attribute onmessageerror: EventHandler, get = handlers::port_handler::<{ event_type::MESSAGEERROR }>, set = handlers::set_port_handler::<_, { event_type::MESSAGEERROR }>;
+    }
+
+    interface DataTransfer [type = dom::DataTransfer] {
+        constructor() = clipboard::construct_data_transfer;
+        attribute dropEffect: DomString, get = clipboard::drop_effect, set = clipboard::set_drop_effect;
+        attribute effectAllowed: DomString, get = clipboard::effect_allowed, set = clipboard::set_effect_allowed;
+        attribute types: FrozenStrings, get = clipboard::types;
+        method getData(format: DomString) -> DomString = clipboard::get_data;
+        method setData(format: DomString, data: DomString) = clipboard::set_data;
+        method clearData(format?: OptionalString) = clipboard::clear_data;
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary ClipboardEventInit {
+        bubbles: bool = false,
+        cancelable: bool = false,
+        composed: bool = false,
+        clipboardData: Option<DataTransferObject<T::Node>> = None,
+    }
+
+    interface ClipboardEvent : Event [type = ClipboardEventObject] {
+        #[front]
+        constructor(r#type: DomString, eventInitDict?: ClipboardEventInit) =
+            clipboard::construct_event;
+        attribute clipboardData: Option<DataTransfer>, get = clipboard::event_clipboard_data;
     }
 }

@@ -3027,6 +3027,8 @@ fn oopif_focus_lifecycle_fallbacks_detach_crash_and_navigation() {
                 key_code: code_pt,
                 repeat: false,
                 modifiers: Modifiers::NONE,
+                clipboard_token: None,
+                mac_shortcuts: cfg!(target_os = "macos"),
             }),
             InputEvent::Key(KeyboardEvent {
                 down: false,
@@ -3037,6 +3039,8 @@ fn oopif_focus_lifecycle_fallbacks_detach_crash_and_navigation() {
                 key_code: code_pt,
                 repeat: false,
                 modifiers: Modifiers::NONE,
+                clipboard_token: None,
+                mac_shortcuts: cfg!(target_os = "macos"),
             }),
         ]
     };

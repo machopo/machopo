@@ -592,6 +592,9 @@ impl BrowserView {
     /// default.
     pub fn set_mac(&mut self, mac: bool) {
         self.mac = mac;
+        for contents in self.tabs.iter_mut().chain(&mut self.others) {
+            contents.set_mac(mac);
+        }
         self.sync_ui();
     }
 
@@ -745,6 +748,7 @@ impl BrowserView {
         };
         contents.set_opens_windows(true);
         contents.set_block_popups_override(self.block_popups_override);
+        contents.set_mac(self.mac);
         contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         contents.navigate(&mut self.hosts, "about:blank");
         let index = self.tabs.append(contents);
@@ -927,6 +931,7 @@ impl BrowserView {
         let Some(opener_index) = self.tabs.position(|c| c.tab() == opener) else {
             return;
         };
+        contents.set_mac(self.mac);
         contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         let tab = contents.tab();
         #[expect(
@@ -989,6 +994,7 @@ impl BrowserView {
         };
         contents.set_opens_windows(true);
         contents.set_block_popups_override(self.block_popups_override);
+        contents.set_mac(self.mac);
         contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         // Hidden before it shows anything, as `open_from`'s.
         if background {
@@ -1156,6 +1162,7 @@ impl BrowserView {
     /// `BeginFrame`s.
     pub fn add_web_view(&mut self, mut web_contents: WebContents) {
         web_contents.set_block_popups_override(self.block_popups_override);
+        web_contents.set_mac(self.mac);
         web_contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         self.others.push(web_contents);
         self.relayout();
@@ -1961,12 +1968,17 @@ impl BrowserView {
             return;
         }
         let key = &input.logical;
-        let in_field = self.chrome.omnibox_focused();
+        let omnibox_focused = self.chrome.omnibox_focused();
+        let page_editable = !omnibox_focused
+            && self
+                .contents(self.focused)
+                .is_some_and(|c| !c.is_crashed() && c.text_input_state().editable);
+        let in_field = omnibox_focused || page_editable;
         if let Some(command) = command_for(key, self.modifiers, self.mac, in_field) {
             self.run(command);
             return;
         }
-        if in_field {
+        if omnibox_focused {
             let m = self.modifiers;
             if *key == Key::Named(NamedKey::Tab)
                 && !(m.super_key() || m.control_key() || m.alt_key())
@@ -2022,7 +2034,8 @@ impl BrowserView {
         }
     }
 
-    /// `Ime::Preedit`, for the address field.
+    /// `Ime::Preedit`, routed to the address field when focused or to the
+    /// focused web view's active local root otherwise.
     pub fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
         if self.chrome.omnibox_focused() {
             self.chrome.tree.ime(&ui::ImeEvent::Preedit {
@@ -2030,14 +2043,34 @@ impl BrowserView {
                 cursor,
             });
             self.update();
+            return;
+        }
+        if let Some(contents) = self.contents_mut(self.focused).filter(|c| !c.is_crashed()) {
+            let bounded = protocol::input::bounded_ime_text(text);
+            let max_len = u32::try_from(bounded.len()).unwrap_or(u32::MAX);
+            let cursor = cursor.map(|(start, end)| {
+                let s = u32::try_from(start).unwrap_or(u32::MAX).min(max_len);
+                let e = u32::try_from(end).unwrap_or(u32::MAX).min(max_len);
+                (s.min(e), s.max(e))
+            });
+            contents.forward_input_event(InputEvent::ImePreedit {
+                text: bounded,
+                cursor,
+            });
         }
     }
 
-    /// `Ime::Commit`, for the address field.
+    /// `Ime::Commit`, routed to the address field when focused or to the
+    /// focused web view's active local root otherwise.
     pub fn ime_commit(&mut self, text: &str) {
         if self.chrome.omnibox_focused() {
             self.chrome.tree.ime(&ui::ImeEvent::Commit(text.to_owned()));
             self.update();
+            return;
+        }
+        if let Some(contents) = self.contents_mut(self.focused).filter(|c| !c.is_crashed()) {
+            let bounded = protocol::input::bounded_ime_text(text);
+            contents.forward_input_event(InputEvent::ImeCommit { text: bounded });
         }
     }
 
@@ -2123,6 +2156,10 @@ impl BrowserView {
                                 | RendererHostMsg::InputEventAck { .. }
                                 | RendererHostMsg::IdleFrameReady { .. }
                                 | RendererHostMsg::HitTestResult { .. }
+                                | RendererHostMsg::RequestClipboardPaste { .. }
+                                | RendererHostMsg::ClipboardPasteAck { .. }
+                                | RendererHostMsg::WriteClipboard { .. }
+                                | RendererHostMsg::UpdateTextInputState(_)
                                 | RendererHostMsg::TakeFocus { .. }
                                 | RendererHostMsg::AdvanceFocusIntoRemote { .. }
                                 | RendererHostMsg::DidAdvanceFocus { .. }
@@ -2250,6 +2287,20 @@ impl BrowserView {
                 }
                 Vec::new()
             }
+            ContentsEvent::ReadClipboard { token } => {
+                if let Some(tab) = tab {
+                    let text = self.chrome.read_clipboard();
+                    if let Some(contents) = self.contents_mut(tab) {
+                        contents.deliver_clipboard_paste(token, text);
+                    }
+                }
+                Vec::new()
+            }
+            ContentsEvent::WriteClipboard { text } => {
+                self.chrome.write_clipboard(&text);
+                Vec::new()
+            }
+            ContentsEvent::TextInputStateChanged(_) => Vec::new(),
             // A navigation's (or FirstFrame / FrameTokenChanged): its commit
             // may be in another renderer.
             event => {
@@ -2640,26 +2691,50 @@ impl BrowserView {
         tab_title(self.tabs.active())
     }
 
-    /// While the address field has focus, where the IME's candidate window
-    /// should avoid (CSS px of the window); `None` turns the IME off, so
-    /// keys go to the page as they are.
+    /// While the address field or a web text control (other than password) has
+    /// focus, where the IME's candidate window should avoid (CSS px of the
+    /// window); `None` turns the IME off, so keys go to the page as they are.
     pub fn ime_area(&mut self) -> Option<RectF> {
-        if !self.chrome.omnibox_focused() {
+        if self.chrome.omnibox_focused() {
+            // In the field's text: the field's padding in.
+            let field = self.omnibox_rect();
+            let padding = self.chrome.tree.theme().size(SizeToken::FieldPadding);
+            let chrome = &mut self.chrome;
+            let area = chrome.tree.update(chrome.omnibox, |omnibox, ctx| {
+                omnibox.ime_cursor_area(ctx.text())
+            })?;
+            let top = field.y + (field.height - area.height) / 2.0;
+            return Some(RectF::new(
+                field.x + padding + area.x,
+                top,
+                area.width,
+                area.height,
+            ));
+        }
+        let state = self
+            .contents(self.focused)
+            .filter(|c| !c.is_crashed())?
+            .text_input_state();
+        if !state.ime_enabled {
             return None;
         }
-        // In the field's text: the field's padding in.
-        let field = self.omnibox_rect();
-        let padding = self.chrome.tree.theme().size(SizeToken::FieldPadding);
-        let chrome = &mut self.chrome;
-        let area = chrome.tree.update(chrome.omnibox, |omnibox, ctx| {
-            omnibox.ime_cursor_area(ctx.text())
-        })?;
-        let top = field.y + (field.height - area.height) / 2.0;
+        let scale = if self.scale > 0.0 && self.scale.is_finite() {
+            self.scale
+        } else {
+            1.0
+        };
+        let slot = self
+            .web_view(self.focused)
+            .map(|view| view.bounds.to_f32().scale(1.0 / scale))
+            .unwrap_or_default();
+        let caret = state
+            .caret_rect
+            .unwrap_or_else(|| RectF::new(0.0, 0.0, 1.0, 16.0));
         Some(RectF::new(
-            field.x + padding + area.x,
-            top,
-            area.width,
-            area.height,
+            slot.x + caret.x,
+            slot.y + caret.y,
+            caret.width.max(1.0),
+            caret.height.max(1.0),
         ))
     }
 

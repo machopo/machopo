@@ -545,6 +545,20 @@ impl Chrome {
         self.omnibox = found(tree, "omnibox");
     }
 
+    /// Reads plain text from the window's clipboard, if attached.
+    pub fn read_clipboard(&mut self) -> Option<String> {
+        self.tree
+            .clipboard_mut()
+            .and_then(|clipboard| clipboard.read())
+    }
+
+    /// Writes plain text to the window's clipboard, if attached.
+    pub fn write_clipboard(&mut self, text: &str) {
+        if let Some(clipboard) = self.tree.clipboard_mut() {
+            clipboard.write(text);
+        }
+    }
+
     /// Paints the UI light or dark from now on: all of it again, if that's
     /// a change. The sizes are the same, so nothing moves.
     pub fn set_color_mode(&mut self, mode: ColorMode) {

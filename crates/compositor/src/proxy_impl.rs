@@ -68,7 +68,10 @@ impl InputAttribution {
     /// under them, as `host_impl` finds it.
     pub(crate) fn of(event: &InputEvent, host_impl: &LayerTreeHostImpl) -> Self {
         match *event {
-            InputEvent::Key(_) | InputEvent::BubbledKeyScroll { .. } => Self::FocusedFrame,
+            InputEvent::Key(_)
+            | InputEvent::BubbledKeyScroll { .. }
+            | InputEvent::ImePreedit { .. }
+            | InputEvent::ImeCommit { .. } => Self::FocusedFrame,
             InputEvent::MouseLeave | InputEvent::BubbledScroll { .. } => Self::Unknown,
             InputEvent::MouseMove { x, y, .. }
             | InputEvent::MouseDown { x, y, .. }
@@ -1852,6 +1855,8 @@ mod tests {
             location: 0,
             repeat: false,
             modifiers: protocol::input::Modifiers::NONE,
+            clipboard_token: None,
+            mac_shortcuts: cfg!(target_os = "macos"),
         })
     }
 

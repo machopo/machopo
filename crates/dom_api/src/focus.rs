@@ -632,8 +632,13 @@ fn set_focused_element<H: ScriptHost>(
     let mut element = element;
     if let Some(old) = &old {
         // HTML's focus update steps: a text control commits the user's
-        // change (`change`) before its `blur`.
+        // Finalize any active IME composition before committing the control's
+        // change (`change`) and resetting single-line `<input>` horizontal
+        // inner-editor scroll back to the start so its beginning (and any
+        // `text-overflow: ellipsis`) shows while unfocused.
+        crate::editing::finalize_composition(host, old);
         crate::editing::commit(host, old);
+        crate::editing::did_blur(host, old);
         crate::controls::did_blur(host, old);
         crate::menu_list::hide_popup(host, old);
         crate::list_box::did_blur(host, old);

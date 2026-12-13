@@ -60,6 +60,11 @@ pub(crate) struct Fake {
     /// Distinguishes full-tree (`"all"`) vs selected-chain (`"selected"`)
     /// layout flushes.
     pub(crate) flush_kinds: Vec<&'static str>,
+    /// Synthetic visual lines `(start, end)` (10 CSS px per UTF-16 unit, 20 CSS
+    /// px per line) for text-control pointer hit-testing and vertical navigation.
+    pub(crate) text_lines: HashMap<NodeId, Vec<(u32, u32)>>,
+    /// Recorded `scroll_text_control_offset_into_view` calls `(node, offset)`.
+    pub(crate) revealed_offsets: Vec<(NodeId, u32)>,
 }
 
 impl FrameLayout for Fake {
@@ -237,6 +242,122 @@ impl FrameLayout for Fake {
         ));
     }
 
+    fn scroll_text_control_offset_into_view<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        offset: u32,
+        _params: gfx::ScrollIntoViewParams,
+    ) -> bool {
+        self.revealed_offsets.push((cx.node_id(element), offset));
+        true
+    }
+
+    fn text_control_offset_for_point<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        point: PointF,
+    ) -> Option<(u32, gfx::CaretAffinity)> {
+        let lines = self.text_lines.get(&cx.node_id(element))?;
+        if lines.is_empty() {
+            return Some((0, gfx::CaretAffinity::Downstream));
+        }
+        let line_idx = if !cx.is_textarea(element) {
+            0
+        } else if point.y < 0.0 {
+            return Some((0, gfx::CaretAffinity::Downstream));
+        } else {
+            let idx = (point.y / 20.0).floor() as isize;
+            if idx >= lines.len() as isize {
+                let end = lines.last().map_or(0, |&(_, e)| e);
+                return Some((end, gfx::CaretAffinity::Upstream));
+            }
+            idx.max(0) as usize
+        };
+        let (start, end) = lines[line_idx];
+        let col = if point.x <= 0.0 {
+            0
+        } else {
+            (point.x / 10.0).round() as u32
+        };
+        let offset = start.saturating_add(col).min(end);
+        let affinity = if offset == end && end > start {
+            gfx::CaretAffinity::Upstream
+        } else {
+            gfx::CaretAffinity::Downstream
+        };
+        Some((offset, affinity))
+    }
+
+    fn text_control_visual_line_bounds<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        offset: u32,
+        affinity: gfx::CaretAffinity,
+    ) -> Option<(u32, u32)> {
+        let lines = self.text_lines.get(&cx.node_id(element))?;
+        let last = lines.len().checked_sub(1)?;
+        for (i, &(s, e)) in lines.iter().enumerate() {
+            let matches = match affinity {
+                gfx::CaretAffinity::Upstream => s <= offset && offset <= e,
+                gfx::CaretAffinity::Downstream => s <= offset && (offset < e || i == last),
+            };
+            if matches {
+                return Some((s, e));
+            }
+        }
+        lines.last().copied()
+    }
+
+    fn text_control_move_vertical<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        offset: u32,
+        affinity: gfx::CaretAffinity,
+        preferred_x: Option<f32>,
+        step: dom_api::VerticalStep,
+    ) -> Option<(u32, gfx::CaretAffinity, f32)> {
+        let lines = self.text_lines.get(&cx.node_id(element))?;
+        let last = lines.len().checked_sub(1)?;
+        let cur = lines
+            .iter()
+            .enumerate()
+            .find_map(|(i, &(s, e))| {
+                let matches = match affinity {
+                    gfx::CaretAffinity::Upstream => s <= offset && offset <= e,
+                    gfx::CaretAffinity::Downstream => s <= offset && (offset < e || i == last),
+                };
+                matches.then_some(i)
+            })
+            .unwrap_or(last);
+        let delta = match step {
+            dom_api::VerticalStep::Lines(n) => n,
+            dom_api::VerticalStep::Pages(dir) => dir * 2,
+        };
+        let dest = if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs() as usize)
+        } else {
+            cur.saturating_add(delta.unsigned_abs() as usize).min(last)
+        };
+        if dest == cur {
+            return None;
+        }
+        let target_x =
+            preferred_x.unwrap_or_else(|| (offset.saturating_sub(lines[cur].0) as f32) * 10.0);
+        let (ds, de) = lines[dest];
+        let col = (target_x / 10.0).round().max(0.0) as u32;
+        let new_offset = ds.saturating_add(col).min(de);
+        let new_affinity = if new_offset == de && de > ds {
+            gfx::CaretAffinity::Upstream
+        } else {
+            gfx::CaretAffinity::Downstream
+        };
+        Some((new_offset, new_affinity, target_x))
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
@@ -303,6 +424,8 @@ pub(crate) fn page(quirks: bool, children: &[&str]) -> (TestDom, Vec<Rc<NodeRoot
         over_text: false,
         key_scrolls: true,
         flush_kinds: Vec::new(),
+        text_lines: HashMap::new(),
+        revealed_offsets: Vec::new(),
     })));
     (dom, nodes, log)
 }

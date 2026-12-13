@@ -13,9 +13,11 @@ use protocol::blob::{BlobClientEvent, BlobHostRequest};
 use protocol::bounded::{MAX_MESSAGE_WIRE_LEN, ROUTED_ENVELOPE_MAX_LEN};
 use protocol::broadcast_channel::{BroadcastChannelEvent, BroadcastChannelHostRequest};
 use protocol::indexed_db::{IdbClientEvent, IdbHostRequest};
+use protocol::input::{ClipboardToken, MAX_IME_TEXT_BYTES, bounded_ime_text};
 use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{
-    CompositorMsg, FrameReplicationState, RendererHostMsg, RendererMsg, Routed,
+    ClipboardPayload, CompositorMsg, FrameReplicationState, MAX_CLIPBOARD_INLINE_BYTES,
+    MAX_CLIPBOARD_TOTAL_BYTES, RendererHostMsg, RendererMsg, Routed, TextInputState,
 };
 use protocol::viz::{BeginFrameArgs, CompositorFrameSinkMsg, FrameSinkId, ToSink, VizMsg};
 use protocol::webdriver::WebDriverCommand;
@@ -93,7 +95,57 @@ fn routed_and_to_sink_envelopes_fit_within_reserved_budget() {
         assert!(LocalFrameToken::IS_FULLY_BOUNDED);
         assert!(FrameSinkId::IS_FULLY_BOUNDED);
         assert!(BeginFrameArgs::IS_FULLY_BOUNDED);
+        assert!(ClipboardToken::IS_FULLY_BOUNDED);
+        assert!(ClipboardPayload::IS_FULLY_BOUNDED);
+        assert!(ClipboardPayload::MAX_WIRE_LEN <= MAX_MESSAGE_WIRE_LEN);
+        assert!(TextInputState::IS_FULLY_BOUNDED);
         assert!(!Routed::<RendererMsg>::IS_FULLY_BOUNDED);
         assert!(!Routed::<RendererHostMsg>::IS_FULLY_BOUNDED);
     }
+}
+
+#[test]
+fn clipboard_payload_splits_inline_and_large_and_caps_utf8() {
+    let small = "a".repeat(MAX_CLIPBOARD_INLINE_BYTES);
+    let inline = ClipboardPayload::from_utf8_capped(&small);
+    assert!(matches!(inline, ClipboardPayload::Inline(_)));
+    assert_eq!(inline.into_utf8().unwrap(), small);
+
+    let big = "b".repeat(MAX_CLIPBOARD_INLINE_BYTES + 1);
+    let large = ClipboardPayload::from_utf8_capped(&big);
+    assert!(matches!(large, ClipboardPayload::Large(_)));
+    assert_eq!(large.into_utf8().unwrap(), big);
+
+    // Multi-byte UTF-8 boundary truncation never splits a scalar value.
+    let over = format!("{}é", "c".repeat(MAX_CLIPBOARD_TOTAL_BYTES - 1));
+    let capped = ClipboardPayload::from_utf8_capped(&over);
+    assert_eq!(capped.len(), MAX_CLIPBOARD_TOTAL_BYTES - 1);
+    assert_eq!(
+        capped.into_utf8().unwrap().len(),
+        MAX_CLIPBOARD_TOTAL_BYTES - 1
+    );
+
+    // Bounded IME text caps at UTF-8 char boundaries without splitting.
+    let over_ime = format!("{}中", "x".repeat(MAX_IME_TEXT_BYTES - 1));
+    let capped_ime = bounded_ime_text(&over_ime);
+    assert_eq!(capped_ime.len(), MAX_IME_TEXT_BYTES - 1);
+
+    // TextInputState::sanitized drops non-finite/negative caret rects and enforces ime_enabled <= editable.
+    let dirty = TextInputState {
+        editable: false,
+        ime_enabled: true,
+        caret_rect: Some(gfx::RectF::new(1.0, 2.0, 1.0, 16.0)),
+    }
+    .sanitized();
+    assert!(!dirty.ime_enabled);
+    assert_eq!(dirty.caret_rect, None);
+
+    let nan_rect = TextInputState {
+        editable: true,
+        ime_enabled: true,
+        caret_rect: Some(gfx::RectF::new(f32::NAN, 0.0, 1.0, 16.0)),
+    }
+    .sanitized();
+    assert!(nan_rect.editable && nan_rect.ime_enabled);
+    assert_eq!(nan_rect.caret_rect, None);
 }

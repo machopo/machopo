@@ -30,6 +30,17 @@ pub struct TextSelection {
     pub active: bool,
 }
 
+/// Active IME composition underline on a text node (Blink's
+/// `DocumentMarker::kComposition` / `ImeTextSpan`), in UTF-16 code-unit
+/// offsets into the text node's data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositionUnderline {
+    /// Full preedit range drawn with a 1 CSS px solid underline.
+    pub range: std::ops::Range<u32>,
+    /// Optional active clause subrange drawn with a 2 CSS px thick underline.
+    pub thick: Option<std::ops::Range<u32>>,
+}
+
 /// The colors selected text with no `::selection` style is drawn in, its
 /// background and its text (Blink's `LayoutTheme::
 /// ActiveSelectionBackgroundColor` and the like): the active ones while
@@ -68,22 +79,31 @@ pub struct Caret {
     pub block: gfx::NodeId,
 }
 
-/// Where a caret is (Blink's `PositionWithAffinity`, downstream).
+/// Where a caret is (Blink's `PositionWithAffinity`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CaretPosition {
     /// Before the UTF-16 code unit `offset` of text node `text`'s data
-    /// (at its end: after it).
-    Text { text: gfx::NodeId, offset: u32 },
+    /// (at its end: after it), with `affinity` breaking soft-wrap ties.
+    Text {
+        text: gfx::NodeId,
+        offset: u32,
+        affinity: gfx::CaretAffinity,
+    },
     /// At a `<br>`, where its line's text ends.
     Break(gfx::NodeId),
     /// In an empty editable element, where its line would start (Blink's
     /// `LocalCaretRectForEmptyElement`): its first available font's
-    /// ascent and descent, in a line `line_height` high.
+    /// ascent and descent, in a line `line_height` high. When painting over a
+    /// text control's visible placeholder, `allow_lines` lets the caret land on
+    /// the placeholder fragment's first line and `color` overrides the
+    /// placeholder's color with the editor's `caret-color`.
     Empty {
         element: gfx::NodeId,
         ascent: f32,
         descent: f32,
         line_height: f32,
+        color: Option<gfx::Color>,
+        allow_lines: bool,
     },
 }
 
@@ -149,6 +169,13 @@ pub trait BackgroundImages {
     /// What of text node `text` is drawn as selected, if any. None by
     /// default.
     fn selection(&self, text: gfx::NodeId) -> Option<TextSelection> {
+        let _ = text;
+        None
+    }
+
+    /// Active IME composition underline on text node `text`, if any. None by
+    /// default.
+    fn composition(&self, text: gfx::NodeId) -> Option<CompositionUnderline> {
         let _ = text;
         None
     }

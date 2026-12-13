@@ -164,6 +164,11 @@ pub struct BoxFragment {
     pub collapsed_borders: Option<Arc<CollapsedBorders>>,
     /// For a box with a native look, the states it shows.
     pub control_state: Option<ControlState>,
+    /// Whether this fragment is a text control's UA shadow inner editor, which
+    /// reserves 1 CSS px at the inline end of its scrollable overflow so a
+    /// trailing caret remains visible when scrolled to the end (Blink's
+    /// `kCaretWidth`).
+    pub is_inner_editor: bool,
 }
 
 /// The states a box's native look shows, as its element has them (Blink's
@@ -1080,6 +1085,96 @@ impl TextFragment {
             next(end.min(source.end)).max(left)
         };
         (left, right)
+    }
+
+    /// Maps a visual X coordinate (in the containing block's border-box space,
+    /// matching [`Self::x`] and [`Self::x_range`]) to the nearest UTF-16 offset
+    /// and [`gfx::CaretAffinity`] in this fragment's source text node (Blink's
+    /// `ShapeResultView::OffsetForPosition`).
+    ///
+    /// Supports LTR and RTL runs, cluster midpoint rounding, and uniform
+    /// character-boundary subdivision across multi-character ligature clusters
+    /// without splitting UTF-16 surrogate pairs. Returns `None` for generated
+    /// runs without a DOM text node (ellipses, soft hyphens).
+    pub fn offset_for_x(&self, x: f32) -> Option<(u32, gfx::CaretAffinity)> {
+        let (TextGlyphs::Shaped(span), Some(text_source)) = (&self.glyphs, &self.run.text) else {
+            return None;
+        };
+        let local_x = x - self.x;
+        let is_rtl = span.is_rtl;
+        let mut cx = 0.0_f32;
+        let mut hint = 0_usize;
+        let mut first: Option<(u32, u32)> = None;
+        let mut last: Option<(u32, u32)> = None;
+        let mut hit: Option<(u32, gfx::CaretAffinity)> = None;
+
+        span.for_each_cluster(&self.run.shaped, |cluster| {
+            if hit.is_some() {
+                return;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "byte offsets into the text: past u32 only past 4 GB of it"
+            )]
+            let (b_start, b_end) = (
+                cluster.text_range.start as u32,
+                cluster.text_range.end as u32,
+            );
+            let c_start = text_source.start_at(b_start, &mut hint);
+            let c_end = text_source.end_before(b_end, &mut hint);
+            if first.is_none() {
+                first = Some((c_start, c_end));
+            }
+            last = Some((c_start, c_end));
+            let end_x = cx + cluster.advance;
+            if local_x > 0.0 && local_x <= end_x && cluster.advance > 0.0 {
+                let frac = ((local_x - cx) / cluster.advance).clamp(0.0, 1.0);
+                let logical_frac = if is_rtl { 1.0 - frac } else { frac };
+                let offsets = text_source.char_offsets_in(b_start, b_end);
+                let chars = offsets.len().saturating_sub(1);
+                let resolved = if chars <= 1 {
+                    if logical_frac >= 0.5 {
+                        (c_end, gfx::CaretAffinity::Upstream)
+                    } else {
+                        (c_start, gfx::CaretAffinity::Downstream)
+                    }
+                } else {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "cluster character counts are tiny (<= a few dozen)"
+                    )]
+                    let idx = base::numerics::clamp_round::<usize>(logical_frac * (chars as f32))
+                        .min(chars);
+                    let offset = offsets[idx];
+                    let affinity = if idx == chars {
+                        gfx::CaretAffinity::Upstream
+                    } else {
+                        gfx::CaretAffinity::Downstream
+                    };
+                    (offset, affinity)
+                };
+                hit = Some(resolved);
+            }
+            cx = end_x;
+        });
+
+        if let Some(found) = hit {
+            return Some(found);
+        }
+        if local_x <= 0.0 {
+            let (c_start, c_end) = first?;
+            return Some(if is_rtl {
+                (c_end, gfx::CaretAffinity::Upstream)
+            } else {
+                (c_start, gfx::CaretAffinity::Downstream)
+            });
+        }
+        let (c_start, c_end) = last?;
+        Some(if is_rtl {
+            (c_start, gfx::CaretAffinity::Downstream)
+        } else {
+            (c_end, gfx::CaretAffinity::Upstream)
+        })
     }
 }
 

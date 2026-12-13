@@ -248,6 +248,8 @@ fn a_caret_is_not_checked() {
             ascent: 16.0,
             descent: 4.0,
             line_height: 20.0,
+            color: None,
+            allow_lines: false,
         },
         block: e,
     });

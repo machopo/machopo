@@ -7,17 +7,17 @@ use base::{AtomicSequenceNumber, SequenceNumber};
 use crossbeam_channel::Sender;
 use gfx::{PointF, RectF, Size, SizeF};
 use ipc::TimeTicks;
-use protocol::input::InputEvent;
+use protocol::input::{ClipboardToken, InputEvent};
 use protocol::network::{
     BlockedByResponseReason, CompletionStatus, LoadFlags, LoadResult, NetError, NetErrorCode,
     RedirectInfo, RequestDestination, ResourceRequest, ResponseHead,
 };
 use protocol::prescan::{PRESCAN_BYTES, ScriptEngineKind};
 use protocol::renderer::{
-    AdvanceFocusFrom, BeginNavigationKind, CreateNewWindowReply, CursorType, DevToolsSessionState,
-    FocusedFrameTarget, FrameLoadType, FrameReplicationState, HistoryEntryParams, NavigationLoad,
-    RedirectSummary, RendererHostMsg, RendererMsg, Routed, StorageKind, VisualProperties,
-    WindowOpenDisposition,
+    AdvanceFocusFrom, BeginNavigationKind, ClipboardPayload, CreateNewWindowReply, CursorType,
+    DevToolsSessionState, FocusedFrameTarget, FrameLoadType, FrameReplicationState,
+    HistoryEntryParams, NavigationLoad, RedirectSummary, RendererHostMsg, RendererMsg, Routed,
+    StorageKind, TextInputState, VisualProperties, WindowOpenDisposition,
 };
 use protocol::viz::{
     AggregatedHitTestRegion, BeginFrameArgs, BeginFrameObserver, ContextProvider, DisplayMsg,
@@ -196,6 +196,15 @@ pub enum ContentsEvent {
     /// first, `reverse`) focusable element of the entire tab's frame tree:
     /// the embedder should return focus to browser chrome (`TakeFocus`).
     TakeFocus { reverse: bool },
+    /// A validated paste shortcut (`RequestClipboardPaste`) needs the
+    /// embedder's plain-text clipboard; the embedder answers via
+    /// [`WebContents::deliver_clipboard_paste`].
+    ReadClipboard { token: ClipboardToken },
+    /// A validated copy/cut shortcut (`WriteClipboard`) produced plain text
+    /// for the embedder's clipboard.
+    WriteClipboard { text: String },
+    /// The focused local root's text input / IME state changed (in tab CSS px).
+    TextInputStateChanged(TextInputState),
 }
 
 /// A navigation's load's client (`NavigationURLLoaderImpl`), on the network
@@ -487,6 +496,10 @@ pub struct WebContents {
     /// guarding hop limits and keeping `InputRouter` synchronized until the
     /// traversal lands or exits the page.
     pending_focus_advance: Option<PendingFocusAdvance>,
+    /// Per-local-root text input and IME state (`UpdateTextInputState`),
+    /// stored in each root's own viewport CSS coordinates and mapped into tab
+    /// coordinates when queried for the focused local root.
+    text_input_states: HashMap<LocalFrameToken, TextInputState>,
 }
 
 /// Maximum UI `BeginFrame` ticks to hold interactive resize backpressure
@@ -1287,6 +1300,7 @@ impl WebContents {
             idle_frames: Vec::new(),
             focus_advance_ids: SequenceNumber::starting_at(1),
             pending_focus_advance: None,
+            text_input_states: HashMap::new(),
         })
     }
 
@@ -1476,6 +1490,7 @@ impl WebContents {
             idle_frames: Vec::new(),
             focus_advance_ids: SequenceNumber::starting_at(1),
             pending_focus_advance: None,
+            text_input_states: HashMap::new(),
         };
         Some((contents, initial_loader))
     }
@@ -5491,6 +5506,9 @@ impl WebContents {
             | ContentsEvent::InputEventAck { .. }
             | ContentsEvent::IdleFrameReady { .. }
             | ContentsEvent::TakeFocus { .. }
+            | ContentsEvent::ReadClipboard { .. }
+            | ContentsEvent::WriteClipboard { .. }
+            | ContentsEvent::TextInputStateChanged(_)
             | ContentsEvent::Renderer { .. }
             | ContentsEvent::BadMessage { .. }
             | ContentsEvent::NavigationStarted(_)
@@ -6757,6 +6775,35 @@ impl WebContents {
         self.input_router.set_hit_test_regions(regions);
     }
 
+    /// Configures whether macOS clipboard shortcuts (`Cmd`) are used when
+    /// minting single-use clipboard tokens in `InputRouter`.
+    pub fn set_mac(&mut self, mac: bool) {
+        self.input_router.set_mac(mac);
+    }
+
+    /// Delivers the embedder's plain-text clipboard contents in response to
+    /// [`ContentsEvent::ReadClipboard`].
+    pub fn deliver_clipboard_paste(&mut self, token: ClipboardToken, text: Option<String>) {
+        let now = Instant::now();
+        let Some(target_root) = self.input_router.take_paste_delivery_target(token, now) else {
+            return;
+        };
+        if let Some(host) = self.frame_tree.live_local_root_host(target_root) {
+            let payload = text.as_deref().map(ClipboardPayload::from_utf8_capped);
+            host.handle
+                .send(RendererMsg::DeliverClipboardPaste { token, payload });
+        } else {
+            let mut host = WebContentsInputHost {
+                tab: self.tab,
+                frame_sink_client_id: self.frame_sink_client_id,
+                frame_tree: &self.frame_tree,
+                on_event: &self.launch.on_event,
+            };
+            self.input_router
+                .on_clipboard_paste_ack(&mut host, target_root, token, now);
+        }
+    }
+
     /// Configures the `ASK` hit-test round-trip timeout (`None` disables the
     /// timeout, as used in headless and automation modes).
     pub fn set_ask_timeout(&mut self, timeout: Option<Duration>) {
@@ -6809,6 +6856,37 @@ impl WebContents {
         self.input_router.cursor(self.frame_tree.root_local_token())
     }
 
+    /// Current focused local root's text input and IME state, with `caret_rect`
+    /// mapped into this tab's CSS coordinates (for OOPIFs as well as the main
+    /// frame). Returns default (not editable, IME disabled) when crashed.
+    pub fn text_input_state(&self) -> TextInputState {
+        if self.is_crashed() {
+            return TextInputState::default();
+        }
+        let focused = self.frame_tree.focused_local_root();
+        let state = self
+            .text_input_states
+            .get(&focused)
+            .copied()
+            .unwrap_or_default()
+            .sanitized();
+        let caret_rect = state.caret_rect.and_then(|rect| {
+            let host = WebContentsInputHost {
+                tab: self.tab,
+                frame_sink_client_id: self.frame_sink_client_id,
+                frame_tree: &self.frame_tree,
+                on_event: &self.launch.on_event,
+            };
+            self.input_router
+                .local_root_rect_in_tab(&host, focused, rect)
+        });
+        TextInputState {
+            editable: state.editable,
+            ime_enabled: state.ime_enabled,
+            caret_rect,
+        }
+    }
+
     /// `RenderWidgetHostInputEventRouter` / `RenderWidgetHostImpl`: routes an
     /// input event from tab CSS coordinates to the target local root (via
     /// Viz's hit-test snapshot or an async `HitTestAt` round-trip when `ASK`
@@ -6832,6 +6910,7 @@ impl WebContents {
 
     fn on_local_root_gone(&mut self, dead: LocalFrameToken) {
         self.devtools_sessions_after(dead);
+        self.text_input_states.remove(&dead);
         // What WebDriver asked it goes unanswered. The main frame's the
         // embedder sends again as it sees the renderer replaced.
         let main = dead == self.frame_tree.root_local_token();
@@ -6887,6 +6966,7 @@ impl WebContents {
 
     fn reset_input_router(&mut self) {
         self.pending_focus_advance = None;
+        self.text_input_states.clear();
         let mut host = WebContentsInputHost {
             tab: self.tab,
             frame_sink_client_id: self.frame_sink_client_id,
@@ -8589,6 +8669,86 @@ impl WebContents {
                         *result,
                         Instant::now(),
                     );
+                }
+            }
+            RendererHostMsg::RequestClipboardPaste { token } => {
+                if token.0 == 0 {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::InvalidClipboardRequest,
+                    );
+                }
+                if let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                    && self
+                        .input_router
+                        .on_request_clipboard_paste(sender_root, *token)
+                {
+                    self.post(ContentsEvent::ReadClipboard { token: *token });
+                }
+            }
+            RendererHostMsg::ClipboardPasteAck { token } => {
+                if token.0 == 0 {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::InvalidClipboardRequest,
+                    );
+                }
+                if let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                {
+                    let mut host = WebContentsInputHost {
+                        tab: self.tab,
+                        frame_sink_client_id: self.frame_sink_client_id,
+                        frame_tree: &self.frame_tree,
+                        on_event: &self.launch.on_event,
+                    };
+                    self.input_router.on_clipboard_paste_ack(
+                        &mut host,
+                        sender_root,
+                        *token,
+                        Instant::now(),
+                    );
+                }
+            }
+            RendererHostMsg::WriteClipboard { token, payload } => {
+                if token.0 == 0 {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::InvalidClipboardRequest,
+                    );
+                }
+                let Ok(text) = payload.clone().into_utf8() else {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::InvalidClipboardRequest,
+                    );
+                };
+                if let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                    && self.input_router.consume_write_token(sender_root, *token)
+                {
+                    self.post(ContentsEvent::WriteClipboard { text });
+                }
+            }
+            RendererHostMsg::UpdateTextInputState(state) => {
+                if let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                {
+                    let sanitized = state.sanitized();
+                    self.text_input_states.insert(sender_root, sanitized);
+                    if sender_root == self.frame_tree.focused_local_root() {
+                        let mapped = self.text_input_state();
+                        self.post(ContentsEvent::TextInputStateChanged(mapped));
+                    }
                 }
             }
             RendererHostMsg::ConnectSharedWorker {

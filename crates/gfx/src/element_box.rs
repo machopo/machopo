@@ -85,3 +85,16 @@ pub struct ScrollIntoViewParams {
     /// one around the element.
     pub nearest_only: bool,
 }
+
+/// Which side of a line-wrap or bidi boundary a caret attaches to (Blink's
+/// `TextAffinity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum CaretAffinity {
+    /// Attached to the character starting at the offset (start of the next
+    /// visual line at a soft wrap).
+    #[default]
+    Downstream,
+    /// Attached to the character ending at the offset (end of the previous
+    /// visual line at a soft wrap).
+    Upstream,
+}

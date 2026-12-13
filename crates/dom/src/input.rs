@@ -179,16 +179,29 @@ pub struct InputType {
     /// none while it is the `value` attribute's. In a `Cell`, taken and put
     /// back.
     value: LocalExternal<Cell<Option<DomString>>>,
+    /// Unsanitized inner-editor text while the user is editing an `email`,
+    /// `url`, or `number` input whose display text differs from its sanitized
+    /// `.value` (Blink's `TextFieldInputType::InnerEditorValue`); `None` when
+    /// equal or untouched.
+    pub(crate) editing_value: LocalExternal<Cell<Option<DomString>>>,
     /// Its selection (`text_control`'s), if its type has one: Blink's
     /// `TextControlElement::cached_selection_start_` and its kin.
     pub(crate) selection_start: Cell<u32>,
     pub(crate) selection_end: Cell<u32>,
     pub(crate) selection_direction: Cell<u8>,
+    /// Whether the caret attaches upstream at a soft-wrap boundary (`CaretAffinity::Upstream`).
+    pub(crate) selection_upstream: Cell<bool>,
     /// Whether `selectionchange` is scheduled at it (`selection`).
     pub(crate) selectionchange_scheduled: Cell<bool>,
     /// Its value before the user's first change since the last commit
     /// (`text_control`'s `note_edit`): what a commit compares with.
     pub(crate) before_edit: LocalExternal<Cell<Option<DomString>>>,
+    /// Bounded per-control undo/redo history (`text_control::UndoStack`),
+    /// allocated lazily on the first user edit.
+    pub(crate) undo: LocalExternal<Cell<Option<Box<crate::text_control::UndoStack>>>>,
+    /// Active IME composition range and pre-composition undo snapshot
+    /// (`text_control::CompositionData`), allocated lazily only while composing.
+    pub(crate) composition: LocalExternal<Cell<Option<Box<crate::text_control::CompositionData>>>>,
     /// A number's spin button's press (`SpinState`'s: its number, the half
     /// it began in, the half the pointer is in now).
     spin_press: Cell<u64>,
@@ -251,11 +264,15 @@ impl<'gc> Cx<'_, 'gc> {
                 dirty_checked: Cell::new(false),
                 indeterminate: Cell::new(false),
                 value: LocalExternal::new(Cell::new(None)),
+                editing_value: LocalExternal::new(Cell::new(None)),
                 selection_start: Cell::new(0),
                 selection_end: Cell::new(0),
                 selection_direction: Cell::new(0),
+                selection_upstream: Cell::new(false),
                 selectionchange_scheduled: Cell::new(false),
                 before_edit: LocalExternal::new(Cell::new(None)),
+                undo: LocalExternal::new(Cell::new(None)),
+                composition: LocalExternal::new(Cell::new(None)),
                 spin_press: Cell::new(0),
                 spin_halves: Cell::new([0, 0]),
                 selected_coordinate: Cell::new([0, 0]),
@@ -379,7 +396,11 @@ impl<'gc> Cx<'_, 'gc> {
         .filter(|value| !value.to_str().is_empty());
         let was = InputKind::from_raw(input.kind.get());
         let was_selectable = self.selection_applies(element);
+        let was_editable = self.is_text_editable(element);
         input.kind.set(kind as u8);
+        input.into_ref().editing_value.get().set(None);
+        input.into_ref().undo.get().set(None);
+        input.into_ref().composition.get().set(None);
         self.mark_pattern_dirty(element, false);
         if was == InputKind::Radio || kind == InputKind::Radio {
             self.radio_groups_changed(element);
@@ -401,7 +422,9 @@ impl<'gc> Cx<'_, 'gc> {
         if let Some(value) = value {
             self.set_attribute(element, "value", &value.to_str());
         }
-        if !was_selectable && self.selection_applies(element) {
+        if (!was_selectable && self.selection_applies(element))
+            || (!was_editable && self.is_text_editable(element))
+        {
             self.cursor_to_start(element);
         }
         if kind == InputKind::Radio {
@@ -604,9 +627,34 @@ impl<'gc> Cx<'_, 'gc> {
         Ok(())
     }
 
+    /// Returns the unsanitized editing text of an `<input>` when its display
+    /// text differs from its sanitized `.value` (for example, an in-progress
+    /// `<input type=number>` entry or trailing spaces in `<input type=email>`).
+    pub(crate) fn input_editing_value(&self, element: NodeRef<'gc>) -> Option<DomString> {
+        let cell = self.input(element)?.into_ref().editing_value.get();
+        let kept = cell.take();
+        cell.set(kept.clone());
+        kept
+    }
+
+    /// Sets or clears the unsanitized editing text of an `<input>`.
+    pub(crate) fn set_input_editing_value(&self, element: NodeRef<'gc>, value: Option<DomString>) {
+        if let Some(input) = self.input(element) {
+            input.into_ref().editing_value.get().set(value);
+        }
+    }
+
+    /// Whether `element` is an `<input>` currently holding non-empty
+    /// unsanitized editing text.
+    pub(crate) fn input_has_non_empty_editing_value(&self, element: NodeRef<'gc>) -> bool {
+        self.input_editing_value(element)
+            .is_some_and(|value| !value.is_empty())
+    }
+
     /// An input's value (its type's value mode the element's value) set to
     /// `value` sanitized, dirty now, the selection as it is: what the value
-    /// is now.
+    /// is now. Clears any in-progress editing text and undo history because
+    /// script or stepping replaced the value.
     pub(crate) fn set_input_value_keeping_selection(
         &self,
         element: NodeRef<'gc>,
@@ -621,11 +669,36 @@ impl<'gc> Cx<'_, 'gc> {
             .value
             .get()
             .set(Some(DomString::new(&sanitized)));
+        input.into_ref().editing_value.get().set(None);
+        input.into_ref().undo.get().set(None);
+        input.into_ref().composition.get().set(None);
         self.set_last_change_was_user_edit(element, false);
         self.mark_pattern_dirty(element, false);
         self.state_changed(element, AttributeChanges::VALUE);
         self.shadow_tree_changed(element);
         sanitized
+    }
+
+    /// Updates an `<input>` from a user edit (typing, deletion, undo/redo) with
+    /// raw display string `raw`: stores the sanitized value in `value`, keeps
+    /// `editing_value` only when `raw` differs from the sanitized value, and
+    /// preserves the undo stack.
+    pub(crate) fn set_input_user_display_value(&self, element: NodeRef<'gc>, raw: &str) {
+        let Some(input) = self.input(element) else {
+            return;
+        };
+        let kind = InputKind::from_raw(input.kind.get());
+        let sanitized = self.sanitize(element, kind, raw);
+        input
+            .into_ref()
+            .value
+            .get()
+            .set(Some(DomString::new(&sanitized)));
+        let editing = (sanitized != raw).then(|| DomString::new(raw));
+        input.into_ref().editing_value.get().set(editing);
+        self.mark_pattern_dirty(element, false);
+        self.state_changed(element, AttributeChanges::VALUE);
+        self.shadow_tree_changed(element);
     }
 
     /// HTML's value sanitization algorithm of `kind` for `element`'s
@@ -687,6 +760,9 @@ impl<'gc> Cx<'_, 'gc> {
             return;
         };
         input.into_ref().value.get().set(None);
+        input.into_ref().editing_value.get().set(None);
+        input.into_ref().undo.get().set(None);
+        input.into_ref().composition.get().set(None);
         self.set_last_change_was_user_edit(element, false);
         self.mark_pattern_dirty(element, false);
         self.state_changed(element, AttributeChanges::VALUE);

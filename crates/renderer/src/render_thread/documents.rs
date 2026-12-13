@@ -3027,7 +3027,9 @@ impl ActiveRoot<'_> {
             InputEvent::MouseWheel { .. }
             | InputEvent::BubbledScroll { .. }
             | InputEvent::Key(_)
-            | InputEvent::BubbledKeyScroll { .. } => return,
+            | InputEvent::BubbledKeyScroll { .. }
+            | InputEvent::ImePreedit { .. }
+            | InputEvent::ImeCommit { .. } => return,
         };
         // A press on the page closes the popup (the browser hands it on
         // from outside the list), before it is dispatched; the press
@@ -3063,6 +3065,7 @@ impl ActiveRoot<'_> {
         self.note_under_mouse();
         self.set_cursor(cursor_type(cursor));
         self.request_next_frame_if_dom_changed();
+        self.sync_text_input_state();
         self.send_harness_results();
     }
 
@@ -3548,6 +3551,8 @@ impl ActiveRoot<'_> {
                     location: key.location.into(),
                     repeat: key.repeat,
                     modifiers: dom_modifiers(key.modifiers),
+                    clipboard_token: key.clipboard_token,
+                    mac: key.mac_shortcuts,
                 });
                 match result {
                     EngineKeyResult::Done => None,
@@ -3580,6 +3585,29 @@ impl ActiveRoot<'_> {
                     EngineKeyResult::UnconsumedScroll { key, shift } => {
                         Some(KeyScrollBubble { key, shift })
                     }
+                    EngineKeyResult::RequestClipboardPaste(token) => {
+                        if self
+                            .root
+                            .to_browser
+                            .send(RendererHostMsg::RequestClipboardPaste { token })
+                            .is_err()
+                        {
+                            tracing::debug!("browser channel closed before RequestClipboardPaste");
+                        }
+                        None
+                    }
+                    EngineKeyResult::WriteClipboard { token, text } => {
+                        let payload = protocol::renderer::ClipboardPayload::from_utf8_capped(&text);
+                        if self
+                            .root
+                            .to_browser
+                            .send(RendererHostMsg::WriteClipboard { token, payload })
+                            .is_err()
+                        {
+                            tracing::debug!("browser channel closed before WriteClipboard");
+                        }
+                        None
+                    }
                 }
             }
             InputEvent::BubbledKeyScroll { source, key, shift } => {
@@ -3598,7 +3626,91 @@ impl ActiveRoot<'_> {
         };
         self.request_next_frame_if_dom_changed();
         self.send_harness_results();
+        self.sync_text_input_state();
         bubble
+    }
+
+    /// Handles `InputEvent::ImePreedit` and `InputEvent::ImeCommit` on this
+    /// local root, dispatching `CompositionEvent` / `InputEvent` updates and
+    /// scheduling a rendering update if the DOM changed.
+    pub(super) fn handle_ime(&mut self, event: &InputEvent) {
+        if let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame)
+            && let Some(mut lr) = engine.local_root(root)
+        {
+            match event {
+                InputEvent::ImePreedit { text, cursor } => {
+                    lr.handle_ime_preedit(text.as_str(), *cursor);
+                }
+                InputEvent::ImeCommit { text } => {
+                    lr.handle_ime_commit(text.as_str());
+                }
+                _ => return,
+            }
+        }
+        self.handle_popup_requests();
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+        self.sync_text_input_state();
+    }
+
+    /// Recomputes this local root's focused text-input state (`editable`,
+    /// `ime_enabled`, `caret_rect`) and notifies the browser via
+    /// `RendererHostMsg::UpdateTextInputState` only when it changed.
+    pub(super) fn sync_text_input_state(&mut self) {
+        let state = match engine_frame(self.engine, self.root.root_frame) {
+            Some((dom, frame)) => {
+                let (editable, _) = dom.read(|cx| frame.view.text_input_flags(cx));
+                if !editable {
+                    protocol::renderer::TextInputState::default()
+                } else {
+                    let shared = Rc::clone(&frame.shared);
+                    shared.with_both(|token, text| {
+                        dom.read(|cx| frame.view.text_input_state(cx, token, text))
+                    })
+                }
+            }
+            None => protocol::renderer::TextInputState::default(),
+        };
+        if state != self.root.last_text_input_state {
+            self.root.last_text_input_state = state;
+            if self
+                .root
+                .to_browser
+                .send(RendererHostMsg::UpdateTextInputState(state))
+                .is_err()
+            {
+                tracing::debug!("browser channel closed before UpdateTextInputState");
+            }
+        }
+    }
+
+    /// Handles `RendererMsg::DeliverClipboardPaste`: dispatches `paste` and
+    /// any text-control insertion, updates rendering/popup/activation state,
+    /// and always replies with `RendererHostMsg::ClipboardPasteAck { token }`.
+    pub(super) fn handle_clipboard_paste(
+        &mut self,
+        token: protocol::input::ClipboardToken,
+        text: Option<&str>,
+    ) {
+        if let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame)
+            && let Some(mut lr) = engine.local_root(root)
+        {
+            lr.handle_clipboard_paste(text);
+        }
+        self.handle_popup_requests();
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+        self.sync_text_input_state();
+        self.tell_user_activation();
+        self.tell_activation_consumed();
+        if self
+            .root
+            .to_browser
+            .send(RendererHostMsg::ClipboardPasteAck { token })
+            .is_err()
+        {
+            tracing::debug!("browser channel closed before ClipboardPasteAck");
+        }
     }
 
     /// `RendererMsg::AdvanceFocus` on the DOM: sequential focus navigation
@@ -3916,6 +4028,7 @@ impl ActiveRoot<'_> {
         // them in `RunPostLifecycleSteps`), the entries queued now, the
         // task that delivers them run between tasks.
         self.update_intersections();
+        self.sync_text_input_state();
         self.recompute_under_mouse();
         // What the layout scrolled into view (a fragment, an automated
         // check's element).

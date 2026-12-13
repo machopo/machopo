@@ -3525,6 +3525,8 @@ impl OopifDisplayHarness {
                     key_code,
                     repeat: false,
                     modifiers: Modifiers::NONE,
+                    clipboard_token: None,
+                    mac_shortcuts: cfg!(target_os = "macos"),
                 }));
             self.view
                 .contents_mut(TabId(0))
@@ -3538,6 +3540,8 @@ impl OopifDisplayHarness {
                     key_code,
                     repeat: false,
                     modifiers: Modifiers::NONE,
+                    clipboard_token: None,
+                    mac_shortcuts: cfg!(target_os = "macos"),
                 }));
         }
         self.wait_for(|view| view.web_contents().input_in_flight() == 0);
@@ -3584,6 +3588,8 @@ impl OopifDisplayHarness {
                 key_code: 0,
                 repeat: false,
                 modifiers,
+                clipboard_token: None,
+                mac_shortcuts: cfg!(target_os = "macos"),
             }));
         self.view
             .contents_mut(TabId(0))
@@ -3597,6 +3603,8 @@ impl OopifDisplayHarness {
                 key_code: 0,
                 repeat: false,
                 modifiers,
+                clipboard_token: None,
+                mac_shortcuts: cfg!(target_os = "macos"),
             }));
         self.wait_for(|view| view.web_contents().input_in_flight() == 0);
     }

@@ -1324,7 +1324,45 @@ impl ScriptEngine for WasmEngine {
             dom_api::KeyResult::UnconsumedScroll { key, shift } => {
                 dom_api::EngineKeyResult::UnconsumedScroll { key, shift }
             }
+            dom_api::KeyResult::RequestClipboardPaste(token) => {
+                dom_api::EngineKeyResult::RequestClipboardPaste(token)
+            }
+            dom_api::KeyResult::WriteClipboard { token, text } => {
+                dom_api::EngineKeyResult::WriteClipboard { token, text }
+            }
         }
+    }
+
+    fn local_root_handle_clipboard_paste(&mut self, root: FrameId, text: Option<&str>) {
+        let Some(()) = self.with_event_handler(root, |host, handler, document| {
+            handler.handle_clipboard_paste(host, document, text);
+        }) else {
+            return;
+        };
+        self.perform_microtask_checkpoint();
+    }
+
+    fn local_root_handle_ime_preedit(
+        &mut self,
+        root: FrameId,
+        text: &str,
+        cursor: Option<(u32, u32)>,
+    ) {
+        let Some(()) = self.with_event_handler(root, |host, handler, document| {
+            handler.handle_ime_preedit(host, document, text, cursor);
+        }) else {
+            return;
+        };
+        self.perform_microtask_checkpoint();
+    }
+
+    fn local_root_handle_ime_commit(&mut self, root: FrameId, text: &str) {
+        let Some(()) = self.with_event_handler(root, |host, handler, document| {
+            handler.handle_ime_commit(host, document, text);
+        }) else {
+            return;
+        };
+        self.perform_microtask_checkpoint();
     }
 
     fn local_root_advance_focus(

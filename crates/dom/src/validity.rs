@@ -858,6 +858,9 @@ impl<'gc> Cx<'_, 'gc> {
                 .custom_validity(element)
                 .map_or_else(String::new, |msg| msg.to_str().into_owned());
         }
+        if detail.flags.bad_input {
+            return "Please enter a number.".to_owned();
+        }
         if detail.flags.value_missing {
             return match self.input_kind(element) {
                 Some(InputKind::Checkbox) => "Please check this box if you want to proceed.",
@@ -927,6 +930,7 @@ impl<'gc> Cx<'_, 'gc> {
         detail.flags.custom_error = self.custom_validity(element).is_some();
 
         if let Some(kind) = self.input_kind(element) {
+            detail.flags.bad_input = self.input_bad_input(element, kind);
             detail.flags.value_missing = self.input_value_missing(element, kind);
             detail.flags.type_mismatch = self.input_type_mismatch(element, kind);
             detail.flags.pattern_mismatch = self.cached_pattern_mismatch(element);
@@ -972,10 +976,18 @@ impl<'gc> Cx<'_, 'gc> {
             InputKind::File => true,
             _ if takes_readonly(kind) => {
                 self.is_value_input_mutable(element)
+                    && !self.input_bad_input(element, kind)
                     && self.input_value(element).to_str().is_empty()
             }
             _ => false,
         }
+    }
+
+    /// HTML's "suffering from bad input": an `<input type=number>` whose
+    /// user-entered inner editor text is non-empty yet not a valid
+    /// floating-point number (Blink's `NumberInputType::HasBadInput`).
+    fn input_bad_input(&self, element: NodeRef<'gc>, kind: InputKind) -> bool {
+        kind == InputKind::Number && self.input_has_non_empty_editing_value(element)
     }
 
     fn radio_value_missing(&self, element: NodeRef<'gc>) -> bool {

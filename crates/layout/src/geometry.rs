@@ -151,6 +151,11 @@ impl Mapping {
         let rect = self.space.to_root.map_rect(rect);
         rect.offset(-self.scrolled.x, -self.scrolled.y)
     }
+
+    fn unmap_point(&self, point: PointF) -> Option<PointF> {
+        let in_root = PointF::new(point.x + self.scrolled.x, point.y + self.scrolled.y);
+        self.space.to_root.project_point_2d(in_root)
+    }
 }
 
 /// `fragment`'s transform reference box (`transform-box`: the content box for
@@ -1204,6 +1209,33 @@ impl<'a> Geometry<'a> {
             }
         }
         rects
+    }
+
+    /// Maps `viewport_point` (CSS px of the viewport) into `element`'s local
+    /// content space (border-box origin, accounting for `element`'s own scroll
+    /// offset and all ancestor scrolls, sticky offsets, and transforms) and
+    /// returns `(fragment, local_point)`.
+    pub fn content_point(
+        &self,
+        element: NodeId,
+        viewport_point: PointF,
+    ) -> Option<(&'a BoxFragment, PointF)> {
+        let path = self.tree.own_path(self.layout_view, element)?;
+        let (fragment, offset, _, contents) = self.mapped(&path)?;
+        let unmapped = contents.unmap_point(viewport_point)?;
+        Some((
+            fragment,
+            PointF::new(unmapped.x - offset.x, unmapped.y - offset.y),
+        ))
+    }
+
+    /// Maps `local_rect` (in `element`'s local content space, relative to its
+    /// border-box origin, accounting for `element`'s own scroll offset and all
+    /// ancestor scrolls, sticky offsets, and transforms) into viewport CSS px.
+    pub fn map_content_rect(&self, element: NodeId, local_rect: RectF) -> Option<RectF> {
+        let path = self.tree.own_path(self.layout_view, element)?;
+        let (_, offset, _, contents) = self.mapped(&path)?;
+        Some(contents.map_rect(local_rect.offset(offset.x, offset.y)))
     }
 
     /// `border_quads`.

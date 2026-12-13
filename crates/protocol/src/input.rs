@@ -7,6 +7,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::MaxWireLen;
 
+/// Maximum UTF-8 byte length of a single IME preedit or commit string sent from
+/// browser to renderer (`InputEvent::ImePreedit` / `InputEvent::ImeCommit`).
+pub const MAX_IME_TEXT_BYTES: usize = 4_096;
+
+/// Packs `text` into a [`crate::BoundedString<MAX_IME_TEXT_BYTES>`], truncating
+/// cleanly at a UTF-8 character boundary if it exceeds [`MAX_IME_TEXT_BYTES`].
+pub fn bounded_ime_text(text: &str) -> crate::BoundedString<MAX_IME_TEXT_BYTES> {
+    if let Ok(bounded) = crate::BoundedString::<MAX_IME_TEXT_BYTES>::try_new(text) {
+        return bounded;
+    }
+    let mut end = text.len().min(MAX_IME_TEXT_BYTES);
+    while end > 0 && !text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    let capped = text.get(..end).unwrap_or("");
+    crate::BoundedString::<MAX_IME_TEXT_BYTES>::try_new(capped)
+        .unwrap_or_else(|_| crate::BoundedString::new())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub enum InputEvent {
     /// `WebMouseEvent` of type `kMouseMove`: the pointer moved to `x`, `y`,
@@ -70,6 +89,19 @@ pub enum InputEvent {
         source: crate::RemoteFrameToken,
         key: KeyScrollKey,
         shift: bool,
+    },
+    /// Ongoing OS IME composition update (`Ime::Preedit`): `text` is the
+    /// current preedit string (empty cancels active composition), and `cursor`
+    /// is the optional UTF-8 byte range `(start, end)` within `text` marking
+    /// the active clause or caret.
+    ImePreedit {
+        text: crate::BoundedString<MAX_IME_TEXT_BYTES>,
+        cursor: Option<(u32, u32)>,
+    },
+    /// Finalized OS IME text (`Ime::Commit`): commits an active composition or
+    /// inserts text directly when no composition is active.
+    ImeCommit {
+        text: crate::BoundedString<MAX_IME_TEXT_BYTES>,
     },
 }
 
@@ -168,6 +200,69 @@ impl InputEvent {
     }
 }
 
+/// Single-use capability token minted by the browser for one trusted
+/// clipboard shortcut (`Copy`, `Cut`, or `Paste`), bound in the browser's
+/// `InputRouter` to the target `(RendererId, LocalFrameToken)` and revoked on
+/// acknowledgment, consumption, timeout, or renderer loss. `0` is never minted
+/// by the browser and is rejected as `BadMessageReason::InvalidClipboardRequest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub struct ClipboardToken(pub u64);
+
+/// Trusted clipboard shortcut recognized by both the browser (`InputRouter`)
+/// and the renderer (`dom_api::editing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardAction {
+    Copy,
+    Cut,
+    Paste,
+}
+
+/// Maps a DOM `keydown` (`key`, `modifiers`) to a clipboard shortcut for the
+/// target platform (`mac`: macOS `Cmd` shortcuts vs Windows/Linux `Ctrl`/CUA
+/// shortcuts). Shared across browser and renderer so token minting and
+/// consumption always agree.
+pub fn clipboard_shortcut(key: &str, modifiers: Modifiers, mac: bool) -> Option<ClipboardAction> {
+    if mac {
+        if modifiers.meta && !modifiers.ctrl && !modifiers.alt {
+            if !modifiers.shift {
+                if key.eq_ignore_ascii_case("c") {
+                    return Some(ClipboardAction::Copy);
+                }
+                if key.eq_ignore_ascii_case("x") {
+                    return Some(ClipboardAction::Cut);
+                }
+            }
+            if key.eq_ignore_ascii_case("v") {
+                return Some(ClipboardAction::Paste);
+            }
+        }
+        return None;
+    }
+
+    if modifiers.ctrl && !modifiers.alt && !modifiers.meta {
+        if !modifiers.shift {
+            if key.eq_ignore_ascii_case("c") || key == "Insert" {
+                return Some(ClipboardAction::Copy);
+            }
+            if key.eq_ignore_ascii_case("x") {
+                return Some(ClipboardAction::Cut);
+            }
+        }
+        if key.eq_ignore_ascii_case("v") {
+            return Some(ClipboardAction::Paste);
+        }
+    }
+    if modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.meta {
+        if key == "Delete" {
+            return Some(ClipboardAction::Cut);
+        }
+        if key == "Insert" {
+            return Some(ClipboardAction::Paste);
+        }
+    }
+    None
+}
+
 /// `blink::WebKeyboardEvent` (Chromium's `NativeWebKeyboardEvent`, which the
 /// platform layer fills in the browser process): what the page's
 /// `KeyboardEvent` has, worked out from the platform's key.
@@ -193,6 +288,14 @@ pub struct KeyboardEvent {
     /// Held down and repeating.
     pub repeat: bool,
     pub modifiers: Modifiers,
+    /// Single-use capability token minted by `browser::InputRouter` when this
+    /// trusted `keydown` matches a clipboard shortcut (`Copy`/`Cut`/`Paste`);
+    /// always `None` on non-clipboard keys and `keyup`.
+    pub clipboard_token: Option<ClipboardToken>,
+    /// Whether macOS shortcut conventions (`Cmd` primary / `Option` word)
+    /// apply to this key event (stamped by `browser::InputRouter` from
+    /// `BrowserView::set_mac`, defaulting to the host OS).
+    pub mac_shortcuts: bool,
 }
 
 /// `WebInputEvent::Modifiers`: the keys held, as the platform reports

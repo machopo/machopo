@@ -5,10 +5,113 @@ use crate::MaxWireLen;
 use gfx::{Color, PointF, RectF, Size, SizeF};
 use serde::{Deserialize, Serialize};
 
-use crate::input::InputEvent;
+use crate::input::{ClipboardToken, InputEvent};
 use crate::network::{
     CompletionStatus, LoadResult, LoadTiming, RedirectInfo, ResourceRequest, ResponseHead,
 };
+
+/// Text input and IME state reported by a local root (`ui::TextInputState` /
+/// `WidgetHost::TextInputStateChanged`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, MaxWireLen)]
+pub struct TextInputState {
+    /// `true` when focus is inside a mutable text control (`<input>` text types
+    /// including `password`, `email`, `number`, or `<textarea>`).
+    pub editable: bool,
+    /// `true` when OS IME input should be allowed (`false` for
+    /// `<input type="password">` and non-editable elements).
+    pub ime_enabled: bool,
+    /// Caret bounding rect in the reporting local root's viewport CSS px.
+    pub caret_rect: Option<RectF>,
+}
+
+impl TextInputState {
+    /// Returns a copy with `ime_enabled` forced off when `!editable` and any
+    /// non-finite or negative `caret_rect` extents sanitized away.
+    pub fn sanitized(self) -> Self {
+        let ime_enabled = self.editable && self.ime_enabled;
+        let caret_rect = if self.editable {
+            self.caret_rect.and_then(|rect| {
+                let finite = rect.x.is_finite()
+                    && rect.y.is_finite()
+                    && rect.width.is_finite()
+                    && rect.height.is_finite();
+                (finite && rect.width >= 0.0 && rect.height >= 0.0).then_some(rect)
+            })
+        } else {
+            None
+        };
+        Self {
+            editable: self.editable,
+            ime_enabled,
+            caret_rect,
+        }
+    }
+}
+
+/// Inline threshold for plain-text clipboard payloads (64 KiB): payloads up to
+/// this byte length ride inline in a [`crate::BoundedString`].
+pub const MAX_CLIPBOARD_INLINE_BYTES: usize = 64 * 1024;
+
+/// Hard upper bound for plain-text clipboard payloads crossing IPC (16 MiB):
+/// payloads above [`MAX_CLIPBOARD_INLINE_BYTES`] ride in a
+/// [`crate::BoundedBigBuffer`] (transferred via zero-copy `ipc::shared_buffer`
+/// when shared-memory regions are available).
+pub const MAX_CLIPBOARD_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bounded plain-text clipboard payload shared across Browser <-> Renderer IPC
+/// (`RendererMsg::DeliverClipboardPaste` and `RendererHostMsg::WriteClipboard`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum ClipboardPayload {
+    /// UTF-8 text of at most [`MAX_CLIPBOARD_INLINE_BYTES`] bytes carried
+    /// inline on the control channel.
+    Inline(crate::BoundedString<MAX_CLIPBOARD_INLINE_BYTES>),
+    /// UTF-8 bytes of at most [`MAX_CLIPBOARD_TOTAL_BYTES`] bytes carried in a
+    /// `BigBuffer` (shared memory above the codec's region threshold).
+    Large(crate::BoundedBigBuffer<MAX_CLIPBOARD_TOTAL_BYTES>),
+}
+
+impl ClipboardPayload {
+    /// Packs `text` into a bounded [`ClipboardPayload`], truncating cleanly at
+    /// a UTF-8 character boundary if `text` exceeds [`MAX_CLIPBOARD_TOTAL_BYTES`].
+    pub fn from_utf8_capped(text: &str) -> Self {
+        if let Ok(inline) = crate::BoundedString::<MAX_CLIPBOARD_INLINE_BYTES>::try_new(text) {
+            return Self::Inline(inline);
+        }
+        let mut end = text.len().min(MAX_CLIPBOARD_TOTAL_BYTES);
+        while end > 0 && !text.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        let capped = text.get(..end).unwrap_or("");
+        if let Ok(large) = crate::BoundedBigBuffer::<MAX_CLIPBOARD_TOTAL_BYTES>::try_copy_from_slice(
+            capped.as_bytes(),
+        ) {
+            return Self::Large(large);
+        }
+        Self::Inline(crate::BoundedString::new())
+    }
+
+    /// Extracts the UTF-8 string, returning `Err` if a [`Self::Large`] payload
+    /// from an untrusted peer contains invalid UTF-8.
+    pub fn into_utf8(self) -> Result<String, std::string::FromUtf8Error> {
+        match self {
+            Self::Inline(text) => Ok(text.into_inner()),
+            Self::Large(bytes) => String::from_utf8(bytes.as_bytes().to_vec()),
+        }
+    }
+
+    /// Length in bytes of the carried UTF-8 payload.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Inline(text) => text.len(),
+            Self::Large(bytes) => bytes.len(),
+        }
+    }
+
+    /// Whether the carried payload is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 /// What a navigation's load took, as far as its head (Chromium's
 /// `URLResponseHead`, the part DevTools' `Network.responseReceived` tells):
@@ -1360,6 +1463,16 @@ pub enum RendererMsg {
     /// Answered with `RendererHostMsg::HitTestResult`.
     /// @boundary size=fixed; reply=RendererHostMsg::HitTestResult; auth=browser->renderer
     HitTestAt { request_id: u64, point: PointF },
+    /// Delivers plain-text clipboard contents in response to a validated
+    /// `RendererHostMsg::RequestClipboardPaste { token }`. Answered with
+    /// `RendererHostMsg::ClipboardPasteAck { token }` once the `paste` event
+    /// and any default text-control insertion finish so the browser's
+    /// `InputRouter` can release queued trailing inputs (`keyup`, `Enter`).
+    /// @boundary size=bounded; reply=RendererHostMsg::ClipboardPasteAck; auth=browser->renderer
+    DeliverClipboardPaste {
+        token: ClipboardToken,
+        payload: Option<ClipboardPayload>,
+    },
     /// Orderly shutdown of the renderer main thread.
     Shutdown,
     /// The tab's next document commits in another renderer (a navigation
@@ -2389,6 +2502,30 @@ pub enum RendererHostMsg {
         request_id: u64,
         result: RemoteHitTestResult,
     },
+    /// Requests the browser's plain-text clipboard after a trusted paste
+    /// shortcut `keydown` was not canceled by script. `token` is the
+    /// single-use [`ClipboardToken`] attached by `InputRouter` to that
+    /// `keydown`. Answered with `RendererMsg::DeliverClipboardPaste`.
+    /// @boundary size=fixed; reply=RendererMsg::DeliverClipboardPaste; auth=clipboard-token
+    RequestClipboardPaste { token: ClipboardToken },
+    /// Acknowledges completion of `RendererMsg::DeliverClipboardPaste` (both
+    /// `paste` dispatch and any default text insertion) so `InputRouter` can
+    /// flush queued inputs (`keyup`, `Enter`).
+    /// @boundary size=fixed; reply=for RendererMsg::DeliverClipboardPaste; auth=clipboard-token
+    ClipboardPasteAck { token: ClipboardToken },
+    /// Writes plain text to the browser's clipboard after a trusted `Copy` or
+    /// `Cut` shortcut, authorized by the single-use [`ClipboardToken`]
+    /// attached by `InputRouter` to that `keydown`.
+    /// @boundary size=bounded; auth=clipboard-token
+    WriteClipboard {
+        token: ClipboardToken,
+        payload: ClipboardPayload,
+    },
+    /// Reports the local root's current focused text-control editability, IME
+    /// availability, and caret rectangle (`WidgetHost::TextInputStateChanged`),
+    /// sent only when the state changes after a task or rendering update.
+    /// @boundary size=fixed; retain=tab-input-state; auth=renderer-scope
+    UpdateTextInputState(TextInputState),
     /// The answer to `RendererMsg::RequestIdleFrame`: the frame that went
     /// to Viz, if one did (its token, as an input's ack names its frame).
     IdleFrameReady { frame_token: Option<u64> },

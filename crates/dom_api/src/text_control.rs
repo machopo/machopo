@@ -178,8 +178,16 @@ pub(crate) fn select<H: ScriptHost>(host: &mut H, this: NodeRoot) -> Result<(), 
     host.mutate(|cx| {
         let element = this.get(cx.gc);
         if cx.selection_applies(element) {
-            set_selection_range(cx, element, 0, u32::MAX, SelectionDirection::None);
+            if cx.set_selection_range(element, 0, u32::MAX, SelectionDirection::None) {
+                cx.queue_element_task(element, names::event::SELECT);
+            }
         } else if cx.select_applies(element) {
+            if cx.is_text_editable(element) {
+                // Keep internal visual selection covering the displayed text
+                // (e.g. `email`/`number`) while still queuing `select` even
+                // when empty, matching HTML's non-selection-API controls.
+                cx.set_editable_selection_range(element, 0, u32::MAX, SelectionDirection::None);
+            }
             cx.queue_element_task(element, names::event::SELECT);
         }
     });

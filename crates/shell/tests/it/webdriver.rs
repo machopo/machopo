@@ -1066,10 +1066,12 @@ fn not_scrolled_to(addr: SocketAddr) {
         error(click("#clipped")),
         (400, "element not interactable".into())
     );
-    // Partly in view after the page scrolled a little: typed in where it is.
-    ok(session.execute("scrollTo(0, 0); scrollTo(0, 5)"));
+    // Partly in view after the page scrolled a little: typed in where it is
+    // (top border clipped above the viewport while the caret stays in view so
+    // typing's RevealSelection does not pull the page back up).
+    ok(session.execute("scrollTo(0, 0); scrollTo(0, 2)"));
     ok(session.send_keys("#text", "a"));
-    assert_eq!(scrolled(), 5);
+    assert_eq!(scrolled(), 2);
     assert_eq!(
         ok(session.execute("return document.getElementById('text').value")),
         "a"

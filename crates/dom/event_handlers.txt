@@ -26,7 +26,9 @@ global oncontentvisibilityautostatechange contentvisibilityautostatechange
 global oncontextlost contextlost
 global oncontextmenu contextmenu
 global oncontextrestored contextrestored
+global oncopy copy
 global oncuechange cuechange
+global oncut cut
 global ondblclick dblclick
 global ondrag drag
 global ondragend dragend
@@ -60,6 +62,7 @@ global onmouseout mouseout
 global onmouseover mouseover
 global onmouseup mouseup
 global onmousewheel mousewheel
+global onpaste paste
 global onpause pause
 global onplay play
 global onplaying playing

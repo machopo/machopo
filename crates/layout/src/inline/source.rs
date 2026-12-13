@@ -232,7 +232,7 @@ impl TextSource {
     /// Where the first character kept at or after `byte` starts in the
     /// data: the data's end past the last. Looked for from `hint`
     /// ([`Self::place_from`]).
-    fn start_at(&self, byte: u32, hint: &mut usize) -> u32 {
+    pub(crate) fn start_at(&self, byte: u32, hint: &mut usize) -> u32 {
         let (stretch, index) = self.place_from(byte, hint);
         self.kept
             .get(stretch)
@@ -242,7 +242,7 @@ impl TextSource {
     /// Where the last character kept before `byte` ends in the data: the
     /// data's end when none is. Looked for from `hint`
     /// ([`Self::place_from`]).
-    fn end_before(&self, byte: u32, hint: &mut usize) -> u32 {
+    pub(crate) fn end_before(&self, byte: u32, hint: &mut usize) -> u32 {
         let (stretch, index) = self.place_from(byte, hint);
         match self.kept.get(stretch) {
             Some(of) if index > 0 => of.start_of(index),
@@ -251,6 +251,45 @@ impl TextSource {
                 .and_then(|before| self.kept.get(before))
                 .map_or(self.length, Kept::end),
         }
+    }
+
+    /// UTF-16 boundary offsets of every kept character whose processed-text byte
+    /// lies in `byte_start..byte_end`, followed by the cluster's ending UTF-16
+    /// offset (used to subdivide multi-character ligature clusters without
+    /// splitting UTF-16 surrogate pairs).
+    pub(crate) fn char_offsets_in(
+        &self,
+        byte_start: u32,
+        byte_end: u32,
+    ) -> smallvec::SmallVec<[u32; 4]> {
+        let mut offsets = smallvec::SmallVec::new();
+        let mut hint = 0;
+        let (mut stretch, mut idx) = self.place_from(byte_start, &mut hint);
+        while let Some(of) = self.kept.get(stretch) {
+            while idx < of.count {
+                let ch_byte = of
+                    .byte
+                    .saturating_add(idx.saturating_mul(u32::from(of.stride)));
+                if ch_byte >= byte_end {
+                    break;
+                }
+                offsets.push(of.start_of(idx));
+                idx = idx.saturating_add(1);
+            }
+            if idx < of.count {
+                break;
+            }
+            stretch = stretch.saturating_add(1);
+            idx = 0;
+        }
+        let end = self.end_before(byte_end, &mut hint);
+        if offsets.is_empty() {
+            offsets.push(self.start_at(byte_start, &mut 0));
+        }
+        if offsets.last().copied() != Some(end) {
+            offsets.push(end);
+        }
+        offsets
     }
 
     /// The first character kept at or after `byte`: the stretch it is in
@@ -587,5 +626,23 @@ mod tests {
         assert_eq!(source.place_and_searched(31, 0), ((3, 0), 2));
         assert_eq!(source.place_and_searched(99, 0), ((4, 0), 2));
         assert_eq!(source.place_and_searched(99, 99), ((4, 0), 0));
+    }
+
+    #[test]
+    fn char_offsets_in_subdivides_ligatures_without_splitting_surrogates() {
+        // ASCII "fi" (bytes 0..2, UTF-16 0..2), then emoji (bytes 2..6, UTF-16 2..4),
+        // then ASCII 'x' (bytes 6..7, UTF-16 4..5).
+        let mut source = TextSource::new(NodeId::from_raw(1), 5);
+        source.push(0, 0, 1);
+        source.push(1, 1, 2);
+        source.push(2, 2, 4);
+        source.push(6, 4, 5);
+
+        // 2-char ligature "fi" exposes the inner UTF-16 boundary at 1.
+        assert_eq!(source.char_offsets_in(0, 2).as_slice(), &[0, 1, 2]);
+        // Single emoji cluster keeps surrogate pair atomic (0 boundaries inside 2..4).
+        assert_eq!(source.char_offsets_in(2, 6).as_slice(), &[2, 4]);
+        // Multi-char stretch spanning ASCII + emoji + ASCII keeps every char boundary intact.
+        assert_eq!(source.char_offsets_in(0, 7).as_slice(), &[0, 1, 2, 4, 5]);
     }
 }

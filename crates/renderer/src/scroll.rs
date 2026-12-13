@@ -507,12 +507,23 @@ impl ScrollState {
         scrolls: &mut bool,
     ) -> Option<RectF> {
         let found = if fragment.node == Some(target) {
-            // The target itself: not scrolled for its own sake.
             let (b, p) = (&fragment.border, &fragment.padding);
-            return Some(match inner {
+            match inner {
+                // An inner rect inside the target (e.g., a text control caret
+                // inside its `inner-editor` scroll container): fall through so
+                // the target scrolls itself to reveal `rect` before propagating
+                // upward.
                 Some(rect) => rect.offset(b.left + p.left, b.top + p.top),
-                None => RectF::new(0.0, 0.0, fragment.size.width, fragment.size.height),
-            });
+                // The target itself: not scrolled for its own sake.
+                None => {
+                    return Some(RectF::new(
+                        0.0,
+                        0.0,
+                        fragment.size.width,
+                        fragment.size.height,
+                    ));
+                }
+            }
         } else if let Some(rect) = in_lines(fragment, target) {
             rect
         } else {

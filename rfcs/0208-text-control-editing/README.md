@@ -1,14 +1,14 @@
 # RFC 0208：文字控制項編輯（`<input>` 與 `<textarea>`）
 
 - 開始日期：2026-12-13
-- 狀態：👍 已接受：2026-12-13
+- 狀態：✅ 已完成：2026-12-13（驗收與實測紀錄見 [progress.md](progress.md)）
 - 細節：無
 
 ## 摘要
 
 本 RFC 將 machopo 的文字控制項（`<input type=text|search|url|tel|password|email|number>` 與 `<textarea>`）從目前的最小編輯子集補齊為可日常填表、登入與中／日／英文輸入的完整編輯體驗。
 
-2026-12-13 逐條確認採用 **`1A`、`2A`、`3A+`、`4A`、`5A`**（見「已決定的事項」）：
+2026-12-13 逐條確認採用 **`1A`、`2A`、`3A+`、`4A`、`5A`**，並於分段推進時確認實作細節 **`1B`、`2A`、`3A`**（見「已決定的事項」）：
 
 1. **範圍邊界（`1A`）**：專注文字控制項編輯，不含 `contenteditable` 編輯、`document.execCommand` 與一般頁面文字拖曳選取；但底層 `TextFragment::offset_for_x`、剪貼簿通道與 IME 協議設計為通用介面，供後續 RFC 複用。
 2. **`email` 與 `number` 可編輯與 `badInput`（`2A`）**：分離「可編輯與繪製游標（`is_text_editable`）」與 WebIDL `selection_applies`；在 `InputType` 保留惰性編輯中顯示字串（`editing_value`），讓 `email`/`url` 編輯中保留空白、`number` 保留中間輸入（如 `"-"`、`"1e"`）並在無效非空時正確回報 `.value === ""`、`:placeholder-shown` 為 `false` 與 `validity.badInput === true`。
@@ -28,7 +28,7 @@
 **目標**
 
 1. 讓全部文字類 `<input>`（含 `email`、`number`）與 `<textarea>` 具備與 Chrome 一致的日常鍵盤、滑鼠、捲動、Undo/Redo、剪貼簿與 IME 編輯能力。
-2. 所有新增跨行程訊息皆以 `#[derive(MaxWireLen)]`、有界容器或 `ipc::data_pipe` 實作，零新增 `legacy_unbounded`、零新增 `unsafe`、零新增外部 crate，且嚴守 Browser 邊界授權（一次性 `ClipboardToken`、不可信輸入 panic lint）。
+2. 所有新增跨行程訊息皆以 `#[derive(MaxWireLen)]` 與有界容器（`BoundedString`／`BoundedBigBuffer`）實作，零新增 `legacy_unbounded`、零新增 `unsafe`、零新增外部 crate，且嚴守 Browser 邊界授權（一次性 `ClipboardToken`、不可信輸入 panic lint）。
 3. 讓 `TextFragment::offset_for_x`、剪貼簿通道與 IME 協定保持通用設計，方便未來一般頁面文字選取與 `contenteditable` 複用。
 4. 維持 `dom_wasm` WIT 零擴張（新增 DOM 介面 `ClipboardEvent`、`DataTransfer`、`CompositionEvent` 僅對 JS 暴露）。
 
@@ -82,9 +82,9 @@
 - **`<input>` 橫向捲動與 `RevealSelection`**：
   - 單行 `<input>` 的 `::-internal-inner-editor` 已是 `overflow: hidden` 捲動容器；編輯、刪除、移動游標、延伸選取、貼上與 IME 更新後，皆呼叫 `FrameLayout::reveal_text_control_caret`：
     1. 更新至 layout 後取得游標矩形（相對於 inner editor 內容座標）；
-    2. 單行 `<input>`：調整 inner editor 的 `scroll_x` 使游標維持在內容可見寬度內（保留 1 px 游標寬度與與 Chrome 一致的邊緣露出量），且失焦時將 `scroll_x` 重設回 `0`（除非選取保持或捲動位置有保留規則，照 Chrome 實測對齊）；聚焦時暫停 `text-overflow: ellipsis` 裁切符號。
+    2. 單行 `<input>`：調整 inner editor 的 `scroll_x` 使游標維持在內容可見寬度內（保留 1 px 游標寬度與與 Chrome 一致的邊緣露出量），且失焦時僅在 `<input>` 套用 `text-overflow: ellipsis` 時重設 `scroll_x` 回 `0`（一般 `text-overflow: clip` 保留 `scrollLeft`，對齊 Chrome；決定 `1B`）；聚焦時暫停 `text-overflow: ellipsis` 裁切符號。
     3. `<textarea>`：調整 `<textarea>` 自身的 `scroll_x`/`scroll_y` 使游標落入可見 scrollport，並依 `scrollIntoView` 的 minimal scroll 讓控制項游標落入外層視口。
-  - `crates/dom_api/src/scroll.rs` 對單行文字 `<input>` 的 `scrollLeft`／`scrollWidth` 視規範對齊或保持與 Chrome 一致行為（實作第 1 段時以 Chrome 實測確認）。
+  - `crates/dom_api/src/geometry.rs` 與 `crates/dom_api/src/scroll.rs` 將單行文字 `<input>` 的 `scrollLeft`、`scrollWidth`、`scrollTo`/`scrollBy` 直接代理至 UA shadow `::-internal-inner-editor`（對齊 Chrome；決定 `1B`）。
 
 ### 3. 進階鍵盤導覽與有界 Undo / Redo（決定 `5A`）
 
@@ -121,16 +121,16 @@
 
 - **協定與 `MaxWireLen`（`crates/protocol/src/input.rs`、`crates/protocol/src/renderer.rs`）**：
   - 新增 `ClipboardToken(pub u64)`（`0` 表示無效；`#[derive(MaxWireLen)]`）與 `ClipboardAction { Copy, Cut, Paste }`。
-  - `InputEvent::Key` 改為固定大小附帶可選 `clipboard_token: Option<ClipboardToken>`（或於 `RendererMsg::DispatchInput` 旁附帶，僅在 Browser 辨識到使用者按下 `Cmd/Ctrl+C/X/V` 時由 Browser 填入非零隨機／單調不可猜測 token，絕不新增 `legacy_unbounded`）。
+  - `InputEvent::Key`（`protocol::input::KeyboardEvent`）附帶固定大小 `clipboard_token: Option<ClipboardToken>`（僅在 Browser 辨識到使用者按下 `Cmd/Ctrl+C/X/V` 時由 Browser 填入非零單調 token）與 `mac_shortcuts: bool`（1 byte，由 `InputRouter` 依 `BrowserView::set_mac` 填寫，讓雙平台情境在任意主機 OS 上皆能完整覆蓋 macOS／非 macOS 快捷鍵；決定 `3A`），絕不新增 `legacy_unbounded`。
   - 定義常數：`MAX_CLIPBOARD_INLINE_BYTES: usize = 65_536`（64 KiB）、`MAX_CLIPBOARD_TOTAL_BYTES: usize = 16 * 1024 * 1024`（16 MiB）。
-  - 新增有界 `ClipboardPayload`：
-    - `Inline(BoundedString<MAX_CLIPBOARD_INLINE_BYTES>)`（64 KiB 以內零額外管道直接內聯）
-    - `Pipe { consumer: ipc::data_pipe::Consumer, byte_len: u32 }`（64 KiB～16 MiB 走 `ipc::data_pipe`，超 16 MiB 拒絕或截斷報警，完全守住規則 1 與規則 3）。
+  - 新增有界 `ClipboardPayload`（決定 `2A`：原本規劃 64 KiB 以上走 `ipc::data_pipe`，因 `ipc::endpoint` 禁止未受信任 renderer 開啟 `data_pipe`［`peer_may_open_pipes = false`］且 `RendererHostMsg` 需 `Clone`，改採既有有界 `BoundedBigBuffer<MAX_CLIPBOARD_TOTAL_BYTES>`，對齊 RFC 0203 `<= 64 MiB` 完整資料塊規則）：
+    - `Inline(BoundedString<MAX_CLIPBOARD_INLINE_BYTES>)`（64 KiB 以內零額外記憶體區直接內聯）
+    - `Large(BoundedBigBuffer<MAX_CLIPBOARD_TOTAL_BYTES>)`（64 KiB～16 MiB 經 `ipc::shared_buffer` 零拷貝傳輸，超 16 MiB 於建構與反序列化兩端截斷／拒收，完全守住 `IS_FULLY_BOUNDED == true` 與零 `legacy_unbounded`）。
   - 新增訊息（皆附 `#[derive(MaxWireLen)]` 與 `/// @boundary` 標註，更新 `crates/protocol/MESSAGES.md`）：
     - `RendererHostMsg::RequestClipboardPaste { token: ClipboardToken }`
     - `RendererMsg::DeliverClipboardPaste { token: ClipboardToken, payload: Option<ClipboardPayload> }`
     - `RendererHostMsg::WriteClipboard { token: ClipboardToken, payload: ClipboardPayload }`
-  - `BadMessageReason` 新增 `InvalidClipboardRequest`（並於 `crates/browser/src/bad_message.rs` 的 `sender_guard()` 登記送端檢查）：非法／重用／過期／超過 16 MiB 的 `ClipboardToken` 或無授權讀寫一律拒絕（考慮正常競態如分頁剛換行程／快速連按可寬容忽略舊 token，越界 payload 則記為壞訊息，詳細條目於第 3 段開始前對照規則 4 確認）。
+  - `BadMessageReason` 新增 `InvalidClipboardRequest`（於 `crates/browser/src/bad_message.rs` 的 `sender_guard()` 登記為 `BadMessageGuard::SenderChecked`；決定 `2A`）：偽造 `ClipboardToken(0)`、無效 UTF-8 `WriteClipboard` 或超過 16 MiB 的線材反序列化一律觸發 `BadMessage`；已過期／已消費／換行程競態的非零 token 寬容忽略；`InputRouter` 於互動模式設 `INTERACTIVE_PASTE_TIMEOUT = 2s`（headless／自動化模式不設短逾時以保確定性）。
 - **Browser 保序排隊與授權（`crates/browser/src/input_router.rs`、`crates/browser/src/web_contents.rs`）**：
   - `InputRouter` 複用與 `focus_advance` 同構的排隊機制：送出帶 `Paste` `ClipboardToken` 的 `KeyDown` 時進入 `pending_paste` 狀態，扣留該 `KeyDown` 的 `InputEventAck` 並暫存後續輸入（如 `KeyUp('v')`、`KeyDown('Enter')`），附安全逾時與分頁切換／崩潰排空保護。
   - 若 renderer 處理 `KeyDown` 後未呼叫 `RequestClipboardPaste`（例如頁面 `keydown.preventDefault()` 或焦點不可貼上），收到該 `KeyDown` 的 `InputEventAck` 時立刻作廢 token 並放行排隊事件，**剪貼簿從未離開 Browser**。
@@ -162,10 +162,10 @@
 - **DOM `CompositionEvent`、組合區狀態與底線繪製（`crates/dom/`、`crates/dom_api/`、`crates/dom_js/`、`crates/paint/`）**：
   - 僅對 JS 暴露 `CompositionEvent`（繼承 `UIEvent`）：建構子 `new CompositionEvent(type, init?)`、getter `data: String`、`initCompositionEvent(...)`；在 `KeyboardEvent` 與 `InputEvent` 的 `isComposing` 於組合進行中回傳 `true`。
   - 在 `crates/dom/src/text_control.rs` 記錄活躍組合區 `CompositionState { range_start_utf16, range_end_utf16, preedit_cursor }`（僅活躍組合時存在）：
-    - 收到非空 `ImePreedit`：若尚未開始組合，先刪除既有選取並派發 `compositionstart`（`data` 為原選取文字）；接著派發 `beforeinput("insertCompositionText", data, isComposing: true)`、將組合文字寫入控制項顯示值並更新 `CompositionState`、派發 `compositionupdate` 與 `input("insertCompositionText", data, isComposing: true)`。
+    - 收到非空 `ImePreedit`：若尚未開始組合，先刪除既有選取並派發 `compositionstart`（`data` 為原選取文字）；接著派發 `beforeinput("insertCompositionText", data, isComposing: true, cancelable: false)`、將組合文字寫入控制項顯示值（不於 preedit 階段套用 `maxlength` 以免截斷注音／拼音中間字元；決定 `3A`）並更新 `CompositionState`、派發 `compositionupdate` 與 `input("insertCompositionText", data, isComposing: true)`。
     - 收到空 `ImePreedit`（取消組合）：移除組合文字、清除 `CompositionState`、派發 `compositionend`（`data: ""`）。
-    - 收到 `ImeCommit`：若組合進行中，取代組合區為定稿文字、清除 `CompositionState`、記入單筆 Undo 步、派發 `beforeinput("insertCompositionText")` → `input("insertCompositionText")` → `compositionend`（`data` 為定稿文字）；若未先有 preedit 而直接收到 `ImeCommit`（如部分輸入法／符號面板），照 Chromium 走 `insertText` 直接插入。
-    - 失焦、點擊別處或 script 修改 `.value` 時，若仍有活躍組合，依規範確認或收尾並派發 `compositionend`。
+    - 收到 `ImeCommit`：若組合進行中，依扣除組合區後的剩餘 `maxlength` 空間截斷（決定 `3A`）並取代組合區為定稿文字、清除 `CompositionState`、記入單筆 Undo 步、派發 `beforeinput("insertCompositionText", cancelable: false)` → `input("insertCompositionText")` → `compositionend`（`data` 為定稿文字）；若未先有 preedit 而直接收到 `ImeCommit`（如部分輸入法／符號面板），照 Chromium 走 `insertText` 直接插入。
+    - 失焦（在 `commit`／`change`／`blur` 之前）或滑鼠按下時，若仍有活躍組合，就地定稿並派發 `compositionend`（決定 `3A`）；script 修改 `.value` 或觸發重設時清除 `CompositionState`。
   - `crates/paint/src/lib.rs` 與 `crates/renderer/src/frame_view.rs`：為 `CompositionState` 區間繪製組合底線（1 CSS px 實線，有子區段 `cursor` 時加粗或區分，風格對齊 `crates/shell/src/omnibox.rs` 的 preedit 底線）。
 
 ### 測試
@@ -175,7 +175,7 @@
   - `layout`／`paint`：`TextFragment::offset_for_x`（ASCII、多字節 UTF-8/UTF-16 surrogate pair、連字平分、RTL）、`<textarea>` 視覺折行上下移與 `preferred_x`、placeholder 顯示時游標位置、`inner-editor` 橫向捲動與 `RevealSelection`。
   - `browser`／`protocol`／`shell`：
     - `MaxWireLen` 編譯期驗證與 `protocol/tests/it/boundary.rs`、`sanity.py boundary`；
-    - 跨行程剪貼簿整合測試（使用注入的 `MemoryClipboard`，覆蓋 `keydown.preventDefault()` 不洩漏剪貼簿、`Ctrl+V` 後 0 ms 緊接 `KeyUp` 與 `Enter` 嚴格保序、64 KiB 以上走 `data_pipe`、`<input type="password">` 禁複製／剪下、重用／偽造 `ClipboardToken` 被拒絕）；
+    - 跨行程剪貼簿整合測試（使用注入的 `MemoryClipboard`，覆蓋 `keydown.preventDefault()` 不洩漏剪貼簿、`Ctrl+V` 後 0 ms 緊接 `KeyUp` 與 `Enter` 嚴格保序、64 KiB 以上走 `BoundedBigBuffer` 共用記憶體、`<input type="password">` 禁複製／剪下、重用／偽造 `ClipboardToken` 檢查）；
     - 跨行程滑鼠點擊定位、拖曳選取（含 OOPIF）、雙擊選詞、三擊選行／全選與自動捲動；
     - 跨行程 IME 合成事件整合測試（`UpdateTextInputState` 回報、`password` 欄關閉 IME、`ImePreedit`/`ImeCommit` 派發 `CompositionEvent` 與 preedit 繪製、macOS `Cmd+←/→` 不誤觸上一頁）。
 - **WPT 與情境測試**：
@@ -200,7 +200,7 @@
    - 實作 `<textarea>` 視覺折行 `ArrowUp`/`ArrowDown`（含 `preferred_x`）、`PageUp`/`PageDown`、視覺 `Home`/`End`、`Cmd+↑/↓` 與 `Ctrl+Home/End`。
    - 單元／整合測試與第 2 段 mutation test。
 3. **第 3 段（跨行程剪貼簿 `3A+`、`ClipboardEvent` 與最小純文字 `DataTransfer`）**：
-   - 在 `protocol`/`browser`/`shell` 實作一次性 `ClipboardToken`、`InputRouter` 待貼上排隊保序、有界 `ClipboardPayload`（64 KiB inline／`ipc::data_pipe` 上限 16 MiB）與 `MemoryClipboard` 測試底座。
+   - 在 `protocol`/`browser`/`shell` 實作一次性 `ClipboardToken`、`InputRouter` 待貼上排隊保序、有界 `ClipboardPayload`（64 KiB inline／16 MiB `BoundedBigBuffer`）與 `MemoryClipboard` 測試底座。
    - 僅對 JS 暴露 `ClipboardEvent`、`DataTransfer` 與 `oncopy`/`oncut`/`onpaste`，實作 `Cmd/Ctrl+C/V/X`（`password` 禁複製／剪下）。
    - 跨行程整合測試與第 3 段 mutation test。
 4. **第 4 段（系統 IME `4A`、`CompositionEvent`、快捷鍵修正與全案收尾）**：
@@ -233,14 +233,19 @@
 
 1. **範圍邊界（`1A`）**：專注文字控制項（`<input type=text|search|url|tel|password|email|number>` 與 `<textarea>`）的完整編輯體驗，底層 `TextFragment::offset_for_x`、剪貼簿通道與 IME 協議設計為通用介面。不選 `1B`（同時做一般頁面文字滑鼠選取）與 `1C`（同時做 `contenteditable`）：避免混入 `user-select`/`innerText`/DOM 編輯命令樹使 RFC 過大。
 2. **`email`/`number` 可編輯與 `badInput`（`2A`）**：拆出 `is_text_editable`（維持 `selection_applies` 符合 HTML WebIDL），在 `InputType` 增設惰性 `editing_value` 保留編輯中顯示字串並實作 `<input type="number">` 的 `validity.badInput`（含 `:placeholder-shown` 與 WebDriver `Element Clear` 對齊）。不選 `2B`（只開 `email` 或不做 `badInput`）：無法輸入負數／小數／科學記號與多信箱空白。
-3. **跨行程剪貼簿與 `ClipboardEvent`（`3A+`）**：採非同步一次性 `ClipboardToken`（綁定 `(RendererId, LocalFrameToken)`）加上 `InputRouter` 排隊保序（與 `focus_advance` 同構）、64 KiB inline / 16 MiB `ipc::data_pipe` 有界負載、僅對 JS 暴露 `ClipboardEvent` 與最小純文字 `DataTransfer`（含 `oncopy`/`oncut`/`onpaste`），`<input type="password">` 禁止複製／剪下。不選 `3B`（同步 IPC，易在 X11/Wayland 凍住 renderer）與 `3C`（無 `ClipboardEvent`，破壞監聽 `onpaste` 的 2FA 輸入框）。
+3. **跨行程剪貼簿與 `ClipboardEvent`（`3A+`）**：採非同步一次性 `ClipboardToken`（綁定 `(RendererId, LocalFrameToken)`）加上 `InputRouter` 排隊保序（與 `focus_advance` 同構）、64 KiB inline / 16 MiB `BoundedBigBuffer` 有界負載、僅對 JS 暴露 `ClipboardEvent` 與最小純文字 `DataTransfer`（含 `oncopy`/`oncut`/`onpaste`），`<input type="password">` 禁止複製／剪下。不選 `3B`（同步 IPC，易在 X11/Wayland 凍住 renderer）與 `3C`（無 `ClipboardEvent`，破壞監聽 `onpaste` 的 2FA 輸入框）。
 4. **系統 IME 與 `CompositionEvent`（`4A`）**：納入為第 4 段，以固定大小 `UpdateTextInputState`（含 `password` 欄關閉 IME 與解決 macOS `Cmd+←/→` 衝突）＋ 有界 `ImePreedit`/`ImeCommit` 接通 `shell/window.rs` 既有 winit IME，僅對 JS 暴露 `CompositionEvent` 並繪製 preedit 底線。不選 `4B`（延後 IME）。
 5. **完整編輯體驗與四段切分（`5A`）**：納入 placeholder 游標修復、`<input>` 橫向捲動與 `RevealSelection`、字詞移動／刪除、Mac 編輯組合鍵、`<textarea>` 視覺折行上下移（含 `preferred_x`）與每控制項有界 Undo/Redo，並切分為 4 個邊界獨立的階段實作。不選 `5B`（精簡版省略折行上下移與 Undo/Redo）。
 
+2026-12-13 分段實作細節確認：
+
+6. **單行 `<input>` `scrollLeft` 代理與失焦捲動歸零（`1B`）**：單行 `<input>` 的 `scrollLeft`、`scrollWidth`、`scrollTo`/`scrollBy` 直接代理至 UA shadow `::-internal-inner-editor`；失焦時（`editing::did_blur`）僅在 `<input>` 套用 `text-overflow: ellipsis` 時重設 `inner-editor` 橫向捲動回 `0`，一般 `text-overflow: clip` 保留捲動位置，對齊 Chrome。不選 `1A`（無條件失焦歸零）。
+7. **剪貼簿大負載型別、`BadMessage` 分界與待貼上逾時（`2A`）**：超過 64 KiB 的剪貼簿純文字採既有有界 `BoundedBigBuffer<16 MiB>`（自動經 `ipc::shared_buffer` 零拷貝傳輸、`IS_FULLY_BOUNDED == true`、零 `legacy_unbounded`、維持 `ipc::endpoint` 的 `peer_may_open_pipes = false` 並對齊 RFC 0203 `<= 64 MiB` 完整資料塊規則）；偽造 `ClipboardToken(0)`、無效 UTF-8 `WriteClipboard` 或超過 16 MiB 的線材反序列化判 `BadMessageReason::InvalidClipboardRequest`（`BadMessageGuard::SenderChecked`），已過期／已消費／競態的非零 token 寬容忽略；`InputRouter` 於互動模式啟用 `INTERACTIVE_PASTE_TIMEOUT = 2s`（headless／自動化模式不設短逾時）。不選放寬 `peer_may_open_pipes` 或將過期非零 token 判為 `BadMessage`。
+8. **跨平台快捷鍵旗標與 IME `maxlength`／收尾規則（`3A`）**：`protocol::input::KeyboardEvent` 新增 1-byte `mac_shortcuts: bool`（由 `InputRouter` 依 `BrowserView::set_mac` 填寫並透傳至 `dom_api::KeyInput::mac`），使雙平台情境在任意主機 OS 都能測到兩套快捷鍵；`ImePreedit` 不依 `maxlength` 截斷以保留注音／拼音中間字元，`ImeCommit` 則依扣除組合區後的剩餘 `maxlength` 空間截斷；`beforeinput("insertCompositionText")` 採 `cancelable: false`；失焦（於 `commit`/`change`/`blur` 之前）與滑鼠按下時就地確認活躍組合並派發 `compositionend`。不選 `cfg!(target_os = "macos")` 寫死（會使非 macOS 主機的 macOS 情境失敗）或在 preedit 階段硬截斷。
+
 ## 待決定
 
-- 第 1 段實作細節（開工前快速核對）：單行 `<input>` 的 `scrollLeft`／`scrollWidth` 是否直接代理 `inner-editor`（對照 Chrome 158 實測），以及失焦時 `inner-editor` 橫向捲動位置歸零條件。
-- 第 3 段實作細節（進入第 3 段前確認）：重用／過期 `ClipboardToken` 的寬容忽略與惡意越界 `BadMessage` 分界，以及 `InputRouter` 待貼上狀態的逾時保護。
+無。
 
 ## 之後的可能
 

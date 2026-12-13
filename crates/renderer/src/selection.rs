@@ -250,7 +250,11 @@ fn in_text<'gc>(
     let id = cx.node_id(node);
     match box_tree.block_of(id) {
         Some(block) => Some(paint::Caret {
-            at: paint::CaretPosition::Text { text: id, offset },
+            at: paint::CaretPosition::Text {
+                text: id,
+                offset,
+                affinity: gfx::CaretAffinity::Downstream,
+            },
             block,
         }),
         None if cx.node_length(node) == 0 => empty(cx, token, cx.parent(node)?, text),
@@ -274,6 +278,8 @@ fn empty<'gc>(
             ascent,
             descent,
             line_height,
+            color: None,
+            allow_lines: false,
         },
         block: id,
     })

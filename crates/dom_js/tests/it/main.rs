@@ -15,6 +15,7 @@ mod blobs;
 mod broadcast_channel;
 mod buffers;
 mod canvas;
+mod clipboard;
 mod collections;
 mod conditional_features;
 mod cross_origin;
@@ -50,6 +51,7 @@ mod history;
 mod html_elements;
 mod idle;
 mod images;
+mod ime;
 mod indexed_query;
 mod info_front;
 mod intersection_observers;
@@ -252,6 +254,12 @@ impl TestEngine {
         dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
             .expect("local root")
             .handle_key(input)
+    }
+
+    pub(crate) fn handle_clipboard_paste(&mut self, text: Option<&str>) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .handle_clipboard_paste(text);
     }
 
     pub(crate) fn set_initial_focus(&mut self, reverse: bool) {

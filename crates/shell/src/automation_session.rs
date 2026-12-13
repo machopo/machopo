@@ -1808,7 +1808,10 @@ impl AutomationSession {
             | ContentsEvent::VisualStateReady { .. }
             | ContentsEvent::InputEventAck { .. }
             | ContentsEvent::IdleFrameReady { .. }
-            | ContentsEvent::HitTestRegions(_) => {}
+            | ContentsEvent::HitTestRegions(_)
+            | ContentsEvent::ReadClipboard { .. }
+            | ContentsEvent::WriteClipboard { .. }
+            | ContentsEvent::TextInputStateChanged(_) => {}
             ContentsEvent::TakeFocus { .. } => {
                 // Direct page key injection (`Input.dispatchKeyEvent` /
                 // WebDriver `ElementSendKeys`) bypasses `BrowserView::key` and
@@ -3654,6 +3657,8 @@ fn key_event(params: &DispatchKeyEvent) -> Result<InputEvent, Error> {
         location: params.location,
         repeat: params.auto_repeat,
         modifiers: modifiers(params.modifiers),
+        clipboard_token: None,
+        mac_shortcuts: cfg!(target_os = "macos"),
     }))
 }
 

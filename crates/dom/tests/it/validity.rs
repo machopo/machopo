@@ -1316,3 +1316,78 @@ fn user_validity_tracks_commit_form_submit_and_reset() {
     });
     assert!(dom.take_microtasks().patterns());
 }
+
+#[test]
+fn number_input_bad_input_editing_value_and_reset() {
+    let (mut dom, doc, body) = new_doc();
+    dom.mutate(|cx| {
+        let (doc, body) = (doc.get(cx.gc), body.get(cx.gc));
+        let form = el(cx, doc, "form");
+        let num = input_of(cx, doc, "number");
+        cx.set_attribute(num, "required", "");
+        cx.set_attribute(num, "placeholder", "0");
+        cx.append_child(form, num).unwrap();
+        cx.append_child(body, form).unwrap();
+
+        // Empty required number: valueMissing is true, badInput is false, placeholder shown.
+        assert!(!cx.validity_flags(num).bad_input);
+        assert!(cx.validity_flags(num).value_missing);
+        assert!(cx.matches_placeholder_shown(num));
+
+        // Incomplete user input "-" sets badInput, suppresses valueMissing and placeholder.
+        cx.replace_by_user(num, 0, 0, "-");
+        assert_eq!(cx.input_value(num).to_str(), "");
+        assert_eq!(cx.text_control_display_value(num).to_str(), "-");
+        let flags = cx.validity_flags(num);
+        assert!(flags.bad_input);
+        assert!(!flags.value_missing);
+        assert!(!cx.validity_valid(num));
+        assert_eq!(cx.validation_message(num), "Please enter a number.");
+        assert!(!cx.matches_placeholder_shown(num));
+
+        // Completing "-5" resolves badInput and collapses editing_value.
+        cx.replace_by_user(num, 1, 1, "5");
+        assert_eq!(cx.input_value(num).to_str(), "-5");
+        assert_eq!(cx.text_control_display_value(num).to_str(), "-5");
+        assert!(!cx.validity_flags(num).bad_input);
+        assert!(cx.validity_valid(num));
+
+        // Incomplete scientific notation "-5e" enters badInput again; "-5e2" exits.
+        cx.replace_by_user(num, 2, 2, "e");
+        assert_eq!(cx.input_value(num).to_str(), "");
+        assert!(cx.validity_flags(num).bad_input);
+        cx.replace_by_user(num, 3, 3, "2");
+        assert_eq!(cx.input_value(num).to_str(), "-5e2");
+        assert!(!cx.validity_flags(num).bad_input);
+
+        // Clearing by user removes badInput and restores valueMissing + placeholder.
+        cx.replace_by_user(num, 0, 4, "");
+        assert!(!cx.validity_flags(num).bad_input);
+        assert!(cx.validity_flags(num).value_missing);
+        assert!(cx.matches_placeholder_shown(num));
+
+        // Script `.value = ...` clears editing_value and badInput.
+        cx.replace_by_user(num, 0, 0, "abc");
+        assert!(cx.validity_flags(num).bad_input);
+        cx.set_input_value(num, "12").unwrap();
+        assert!(!cx.validity_flags(num).bad_input);
+        assert_eq!(cx.text_control_display_value(num).to_str(), "12");
+        assert!(!cx.can_undo(num));
+
+        // Form reset clears editing_value, badInput, and undo stack.
+        cx.replace_by_user(num, 2, 2, "x");
+        assert!(cx.validity_flags(num).bad_input);
+        assert!(cx.can_undo(num));
+        cx.reset_form_controls(form);
+        assert!(!cx.validity_flags(num).bad_input);
+        assert_eq!(cx.text_control_display_value(num).to_str(), "");
+        assert!(!cx.can_undo(num));
+
+        // Changing type clears editing_value and badInput.
+        cx.replace_by_user(num, 0, 0, "bad");
+        assert!(cx.validity_flags(num).bad_input);
+        cx.set_attribute(num, "type", "text");
+        assert!(!cx.validity_flags(num).bad_input);
+        assert!(!cx.can_undo(num));
+    });
+}

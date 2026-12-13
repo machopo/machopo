@@ -138,6 +138,8 @@ fn key_with(page: &mut Page, down: bool, name: &str, text: &str, modifiers: u16)
         location: 0,
         repeat: false,
         modifiers,
+        clipboard_token: None,
+        mac: cfg!(target_os = "macos"),
     };
     let document = page.document.clone();
     let handler = &mut page.handler;

@@ -96,7 +96,8 @@ pub struct WheelInput {
 /// A key going down or up: the DOM's `key` and `code`, the platform's
 /// legacy key code (Windows'), what it types (none: empty), its
 /// `location`, whether it repeats, the modifier keys held
-/// (`dom::modifiers`).
+/// (`dom::modifiers`), and an optional browser-minted single-use clipboard
+/// capability token when the browser recognized a clipboard shortcut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyInput {
     pub down: bool,
@@ -107,6 +108,8 @@ pub struct KeyInput {
     pub location: u32,
     pub repeat: bool,
     pub modifiers: u16,
+    pub clipboard_token: Option<protocol::input::ClipboardToken>,
+    pub mac: bool,
 }
 
 impl KeyInput {
@@ -123,7 +126,7 @@ impl KeyInput {
 }
 
 /// What a key left for the host to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyResult {
     Done,
     /// Tab went past the page's last (or, `reverse`, first) element that
@@ -144,6 +147,15 @@ pub enum KeyResult {
     UnconsumedScroll {
         key: crate::KeyScrollKey,
         shift: bool,
+    },
+    /// A trusted `Paste` shortcut was not canceled by `keydown`: ask the
+    /// browser to read the clipboard and reply with `DeliverClipboardPaste`.
+    RequestClipboardPaste(protocol::input::ClipboardToken),
+    /// A trusted `Copy` or `Cut` shortcut produced plain text to write to the
+    /// browser's clipboard using the browser-minted single-use `token`.
+    WriteClipboard {
+        token: protocol::input::ClipboardToken,
+        text: String,
     },
 }
 
@@ -170,6 +182,10 @@ pub struct EventHandler {
     /// keys held (a key changes those): what is under it is found again
     /// from there after a layout (`recompute_under_mouse`).
     last_mouse: Option<MouseInput>,
+    /// Remembered horizontal target X (inner-editor local CSS px) for
+    /// consecutive vertical navigation (`ArrowUp`/`ArrowDown`/`PageUp`/`PageDown`)
+    /// inside a `<textarea>`.
+    preferred_x: Option<(NodeRoot, f32)>,
 }
 
 /// Target element of a pointer hit-test and whether the hit landed on a
@@ -211,6 +227,9 @@ struct FrameMouse {
     /// A number field and its spin button the primary button is holding
     /// (`controls`: its moves and release go to the press).
     spin: Option<(NodeRoot, NodeRoot)>,
+    /// Active primary-button text-selection drag inside a text control
+    /// (`editing`: its moves extend the selection and auto-scroll).
+    text_drag: Option<crate::editing::TextControlDrag>,
     /// The child frame's document a button went down in, which the moves
     /// and the releases go to until none is down (Blink's
     /// `capturing_mouse_events_frame_`).
@@ -244,6 +263,9 @@ impl EventHandler {
         document: &NodeRoot,
         input: &MouseInput,
     ) -> CursorKeyword {
+        if matches!(input.action, MouseAction::Down { .. }) {
+            self.preferred_x = None;
+        }
         self.last_mouse = Some(MouseInput {
             action: MouseAction::Move,
             ..*input
@@ -566,19 +588,20 @@ impl EventHandler {
         } else {
             event::KEYUP
         };
+        let Some(target) = key_target(host, document) else {
+            return KeyResult::Done;
+        };
+        let is_composing = host.read(|cx| cx.composition_state(target.get(cx.gc)).is_some());
         let info = KeyboardEventInfo {
             detail: 0,
             key: DomString::new(&input.key),
             code: DomString::new(&input.code),
             location: input.location,
             repeat: input.repeat,
-            is_composing: false,
+            is_composing,
             modifiers: input.modifiers,
             char_code: 0,
             key_code: input.key_code,
-        };
-        let Some(target) = key_target(host, document) else {
-            return KeyResult::Done;
         };
         // HTML's activation-triggering input event: a `keydown` but Esc's.
         if input.down && input.key != "Escape" {
@@ -633,13 +656,46 @@ impl EventHandler {
             crate::activation::simulated_click(host, &target, true, input.modifiers);
             return KeyResult::Done;
         }
-        if input.down && not_canceled && !shortcut {
-            if let Some(key) = crate::editing::EditKey::of(&input.key) {
-                let extend = input.modifiers & dom::modifiers::SHIFT != 0;
-                if crate::editing::edit_key(host, &target, key, extend) {
-                    return KeyResult::Done;
+        if input.down
+            && not_canceled
+            && let Some(token) = input.clipboard_token
+            && let Some(action) = clipboard_action_for(&input.key, input.modifiers, input.mac)
+        {
+            // Re-resolve the active target in case a `keydown` listener moved
+            // focus before the clipboard default action runs.
+            let Some(clip_target) = key_target(host, document) else {
+                return KeyResult::Done;
+            };
+            return match action {
+                protocol::input::ClipboardAction::Copy => {
+                    match crate::editing::handle_copy(host, &clip_target) {
+                        Some(text) => KeyResult::WriteClipboard { token, text },
+                        None => KeyResult::Done,
+                    }
                 }
-            }
+                protocol::input::ClipboardAction::Cut => {
+                    match crate::editing::handle_cut(host, &clip_target, &mut self.preferred_x) {
+                        Some(text) => KeyResult::WriteClipboard { token, text },
+                        None => KeyResult::Done,
+                    }
+                }
+                protocol::input::ClipboardAction::Paste => KeyResult::RequestClipboardPaste(token),
+            };
+        }
+        if input.down
+            && not_canceled
+            && crate::editing::handle_keydown(
+                host,
+                &target,
+                &input.key,
+                input.modifiers,
+                input.mac,
+                &mut self.preferred_x,
+            )
+        {
+            return KeyResult::Done;
+        }
+        if input.down && not_canceled && !shortcut {
             if crate::controls::keydown(host, &target, &input.key) {
                 return KeyResult::Done;
             }
@@ -685,7 +741,13 @@ impl EventHandler {
             let handled = !fire_key(host, &target, event::KEYPRESS, &info)
                 || crate::menu_list::keypress(host, &target, &input.text)
                 || crate::list_box::keypress(host, &target, &input.text)
-                || crate::editing::type_text(host, &target, &input.text)
+                || {
+                    let typed = crate::editing::type_text(host, &target, &input.text);
+                    if typed {
+                        self.preferred_x = None;
+                    }
+                    typed
+                }
                 || (input.text == "\r" && {
                     let button = host.read(|cx| {
                         crate::controls::key_clicked(cx, target.get(cx.gc), true)
@@ -703,6 +765,80 @@ impl EventHandler {
             return KeyResult::UnconsumedScroll { key, shift };
         }
         KeyResult::Done
+    }
+
+    /// Delivers browser-supplied plain text for a validated `Paste` shortcut
+    /// (`RendererMsg::DeliverClipboardPaste`) to the focused frame's active
+    /// element (or `body` / document element).
+    pub fn handle_clipboard_paste<H: ScriptHost>(
+        &mut self,
+        host: &mut H,
+        document: &NodeRoot,
+        text: Option<&str>,
+    ) {
+        let Some(focused_doc) =
+            host.read(
+                |cx| match cx.focused_frame_state(cx.top_document(document.get(cx.gc))) {
+                    dom::FocusedFrameState::Local(frame) => Some(cx.root(frame)),
+                    dom::FocusedFrameState::Remote(_) | dom::FocusedFrameState::Elsewhere => None,
+                },
+            )
+        else {
+            return;
+        };
+        let Some(target) = key_target(host, &focused_doc) else {
+            return;
+        };
+        crate::editing::handle_paste(host, &target, text, &mut self.preferred_x);
+    }
+
+    /// Dispatches an OS IME preedit update (`InputEvent::ImePreedit`) to the
+    /// focused frame's active element.
+    pub fn handle_ime_preedit<H: ScriptHost>(
+        &mut self,
+        host: &mut H,
+        document: &NodeRoot,
+        text: &str,
+        cursor: Option<(u32, u32)>,
+    ) {
+        let Some(focused_doc) =
+            host.read(
+                |cx| match cx.focused_frame_state(cx.top_document(document.get(cx.gc))) {
+                    dom::FocusedFrameState::Local(frame) => Some(cx.root(frame)),
+                    dom::FocusedFrameState::Remote(_) | dom::FocusedFrameState::Elsewhere => None,
+                },
+            )
+        else {
+            return;
+        };
+        let Some(target) = key_target(host, &focused_doc) else {
+            return;
+        };
+        crate::editing::handle_ime_preedit(host, &target, text, cursor, &mut self.preferred_x);
+    }
+
+    /// Dispatches an OS IME commit (`InputEvent::ImeCommit`) to the focused
+    /// frame's active element.
+    pub fn handle_ime_commit<H: ScriptHost>(
+        &mut self,
+        host: &mut H,
+        document: &NodeRoot,
+        text: &str,
+    ) {
+        let Some(focused_doc) =
+            host.read(
+                |cx| match cx.focused_frame_state(cx.top_document(document.get(cx.gc))) {
+                    dom::FocusedFrameState::Local(frame) => Some(cx.root(frame)),
+                    dom::FocusedFrameState::Remote(_) | dom::FocusedFrameState::Elsewhere => None,
+                },
+            )
+        else {
+            return;
+        };
+        let Some(target) = key_target(host, &focused_doc) else {
+            return;
+        };
+        crate::editing::handle_ime_commit(host, &target, text, &mut self.preferred_x);
     }
 
     /// A scrolling key nobody took (Blink's `KeyboardEventManager::
@@ -950,6 +1086,7 @@ impl FrameMouse {
         self.prevent_mouse_event = false;
         self.dialog_light_dismiss = None;
         self.popover_light_dismiss = None;
+        self.text_drag = None;
     }
 
     fn mouse_move<H: ScriptHost>(
@@ -1001,6 +1138,11 @@ impl FrameMouse {
         }
         if let Some((field, part)) = &self.spin {
             crate::controls::spin_moved(host, field, part, input.point);
+        }
+        if input.buttons & 1 == 0 {
+            self.text_drag = None;
+        } else if let Some(drag) = &self.text_drag {
+            crate::editing::mouse_drag(host, drag, input.point);
         }
     }
 
@@ -1119,6 +1261,15 @@ impl FrameMouse {
                 && !crate::list_box::mouse_down(host, &target, input.modifiers)
             {
                 self.spin = crate::controls::mouse_down(host, &target, input.point);
+                if self.spin.is_none() {
+                    self.text_drag = crate::editing::mouse_down(
+                        host,
+                        &target,
+                        input.point,
+                        click_count,
+                        input.modifiers,
+                    );
+                }
             }
         }
         if button == MouseButton::Secondary && CONTEXT_MENU_ON_PRESS {
@@ -1229,10 +1380,11 @@ impl FrameMouse {
         if last_release && capture_at_up.is_some() {
             self.update_under_mouse(host, document, released.as_ref(), input);
         }
-        if button == MouseButton::Primary
-            && let Some((field, _)) = self.spin.take()
-        {
-            crate::controls::spin_released(host, &field);
+        if button == MouseButton::Primary {
+            self.text_drag = None;
+            if let Some((field, _)) = self.spin.take() {
+                crate::controls::spin_released(host, &field);
+            }
         }
         let click = match (&pressed, &capture_at_up, &released) {
             (Some(_), Some(captured), _) => Some(captured.clone()),
@@ -1480,6 +1632,25 @@ fn flat_tree_chain<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> Vec<NodeRoot
     std::iter::successors(Some(node), |&node| cx.flat_tree_parent(node))
         .map(|node| cx.root(node))
         .collect()
+}
+
+/// Matches a browser-tokenized `keydown` against clipboard shortcuts. Because
+/// the browser's `InputRouter` only mints a `ClipboardToken` when the shortcut
+/// matches the window's active platform convention (`mac` or non-`mac`), both
+/// tables are checked so platform-override tests (`BrowserView::set_mac`) work
+/// on any host OS.
+fn clipboard_action_for(
+    key: &str,
+    modifiers: u16,
+    mac: bool,
+) -> Option<protocol::input::ClipboardAction> {
+    let mods = protocol::input::Modifiers {
+        shift: modifiers & dom::modifiers::SHIFT != 0,
+        ctrl: modifiers & dom::modifiers::CTRL != 0,
+        alt: modifiers & dom::modifiers::ALT != 0,
+        meta: modifiers & dom::modifiers::META != 0,
+    };
+    protocol::input::clipboard_shortcut(key, mods, mac)
 }
 
 /// Where a key's events go (Blink's `EventTargetNodeForDocument`): the

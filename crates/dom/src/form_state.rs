@@ -137,7 +137,7 @@ impl<'gc> Cx<'_, 'gc> {
         ) && self
             .attribute_value_by_id(element, names::local::PLACEHOLDER)
             .is_some()
-            && self.input_value(element).to_str().is_empty()
+            && self.text_control_display_value(element).to_str().is_empty()
     }
 
     /// `:default`: a checkbox or a radio button with a `checked` attribute,

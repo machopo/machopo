@@ -734,6 +734,7 @@ struct LocalRootWidget {
     popup_closed_by_press: Option<dom::NodeId>,
     pending_mouse_move: Option<MouseMove>,
     cursor: protocol::renderer::CursorType,
+    last_text_input_state: protocol::renderer::TextInputState,
     under_mouse_pre_paints: Option<(DocumentId, u64)>,
     mouse_move_acks: u32,
     pending_move_input: Option<Pending>,
@@ -1219,6 +1220,7 @@ impl RenderThread {
                 active.request_main_frame();
             }
             active.request_next_frame_if_dom_changed();
+            active.sync_text_input_state();
             active.tell_load();
         });
         self.drain_remaining_console_notes();
@@ -1751,6 +1753,7 @@ impl RenderThread {
             popup_closed_by_press: None,
             pending_mouse_move: None,
             cursor: protocol::renderer::CursorType::Pointer,
+            last_text_input_state: protocol::renderer::TextInputState::default(),
             under_mouse_pre_paints: None,
             mouse_move_acks: 0,
             pending_move_input: None,
@@ -1997,6 +2000,7 @@ impl RenderThread {
                 popup_closed_by_press: None,
                 pending_mouse_move: None,
                 cursor: protocol::renderer::CursorType::Pointer,
+                last_text_input_state: protocol::renderer::TextInputState::default(),
                 under_mouse_pre_paints: None,
                 mouse_move_acks: 0,
                 pending_move_input: None,
@@ -3019,6 +3023,12 @@ impl RenderThread {
                     active.run_hit_test_at(request_id, point);
                 }
             }
+            RendererMsg::DeliverClipboardPaste { token, payload } => {
+                let text = payload.and_then(|p| p.into_utf8().ok());
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.handle_clipboard_paste(token, text.as_deref());
+                }
+            }
             // The sender puts it aside for the call waiting for it.
             RendererMsg::StorageAreaOpened { .. }
             | RendererMsg::Cookies { .. }
@@ -3759,6 +3769,10 @@ impl ActiveRoot<'_> {
             }
             InputEvent::Key(_) | InputEvent::BubbledKeyScroll { .. } => {
                 (None, self.handle_key_or_bubbled_scroll(&event))
+            }
+            InputEvent::ImePreedit { .. } | InputEvent::ImeCommit { .. } => {
+                self.handle_ime(&event);
+                (None, None)
             }
             _ => {
                 self.handle_input(&event);
