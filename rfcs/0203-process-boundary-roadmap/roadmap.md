@@ -50,7 +50,7 @@
 
 | 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 規則 |
 | --- | --- | --- | --- | --- | --- |
-| **A1** 送不出去的要有結果 | 送的函式不再把「被拒絕」回報成功；導入統一的「等回答的請求」型別（還沒回答就被丟掉時自動送出失敗），每一種等回答的請求在訊息送不出去時得到失敗，同步的等待也收得到；沒有逾時的等待補上期限或失敗的路（commit、跨 process 的焦點交接、`BeginFrame` 的回答、port 的交接，並避開 DevTools 斷點暫停誤殺與 UI thread 同步互等）；導入每個 renderer 的預算表型別（純 Rust `checked_*` 加 RAII 守衛，不用 Verus）並定下跨行程共用預算（如 `BlobStorageContext`）的 per-renderer 份額與所有權移轉記帳規則，`net` 收齊的 body 一超過送得出去的大小就停，收齊而還沒送的合計算進每個 renderer 的預算；K2 的壓力測試新增預算表的精細斷言（帳上的數字經過 automation pipe 讀）並保留真實 Browser RSS 峰值檢查與看門狗（雙軌並存）；佇列滿仍然關掉通道，但記成「沒有回應」；renderer 因為通道斷掉而結束時留下原因 | M–L | K1 | `protocol`、`ipc`、`browser`、`renderer`、`net`、`viz`、`blob_storage` | 2、3 |
+| **[A1（RFC 0211）](../0211-request-results-and-budgets/README.md)** 送不出去的要有結果 | 送的函式不再把「被拒絕」回報成功；導入統一的「等回答的請求」型別（還沒回答就被丟掉時自動送出失敗），每一種等回答的請求在訊息送不出去時得到失敗，同步的等待也收得到；沒有逾時的等待補上期限或失敗的路（commit、跨 process 的焦點交接、`BeginFrame` 的回答、port 的交接，並避開 DevTools 斷點暫停誤殺與 UI thread 同步互等）；導入每個 renderer 的預算表型別（純 Rust `checked_*` 加 RAII 守衛，不用 Verus）並定下跨行程共用預算（如 `BlobStorageContext`）的 per-renderer 份額與所有權移轉記帳規則，`net` 收齊的 body 一超過送得出去的大小就停，收齊而還沒送的合計算進每個 renderer 的預算；K2 的壓力測試新增預算表的精細斷言（帳上的數字經過 automation pipe 讀）並保留真實 Browser RSS 峰值檢查與看門狗（雙軌並存）；佇列滿仍然關掉通道，但記成「沒有回應」；renderer 因為通道斷掉而結束時留下原因 | M–L | K1 | `protocol`、`ipc`、`browser`、`renderer`、`net`、`viz`、`blob_storage` | 2、3 |
 | **A2** 頁面的狀態加上限 | URL 的長度；session history 的筆數、`history.state` 的大小、`pushState` 的次數；`window.name`、frame 的名字、`srcdoc`；標題由 renderer 先截；`localStorage` 的寫入批次照 key 合併；被擋下的彈出視窗不留 POST body；先查清楚很長的 URL 在 Browser 裡為什麼放大約 100 倍 | M | K1 | `browser`、`renderer`、`dom_api`、`protocol` | 1、3、4 |
 | **A3** 跟著主人結束 | 文件離開、元素移除時取消不走串流的子資源；`blob:` URL 的載入可以取消；WebSocket 中止之後不留著連線；renderer 結束時它的 frame sink 從 Viz 拿掉；送不出去的訊息帶著的 port 和 blob 的授權收回；停在啟動中的 shared worker、每個 worker 的紀錄、晚到的同步回答清掉；`keepalive` 的請求有配額 | M | K1 | `renderer`、`browser`、`net`、`viz` | 5 |
 | **A4** 壞訊息的理由逐一對過 | 48 種理由每一種確認守規矩的 renderer 碰不到，包含訊息在路上交錯的情況（frame 被換掉或移除之後的編號、worker 結束之後的 WebSocket、embed 被換掉之後的 surface；抽出端點層級退役編號與 ack barrier 輕量原語共用模型，不強把 frame tree 級聯拆除與 port 移交塞進同一高階狀態機）：referrer 由 renderer 先縮短；compositor 送之前照 render pass 的上限處理；port 排著的量超過時讓送的一方知道，不是之後當成壞訊息；blob 的段數、表單的檔案數、WebSocket 的 URL、IndexedDB 的名字在 renderer 先檢查；每一種各有「頁面碰不到」的測試 | M–L | K1（和 A1、A2、A3 可以同時做） | `renderer`、`compositor`、`dom_api`、`browser` | 4 |
@@ -154,7 +154,7 @@ E3（與 E1 的 IndexedDB 編號一項皆無前置依賴，可提前單獨修）
 
 ## 哪幾份需要模型或證明
 
-15 份裡 7 份需要；模型放在哪裡、怎麼跑，由第一份用到的（A1）開始時定。
+15 份裡 7 份需要；模型放在哪裡、怎麼跑，由第一份用到的（A1）開始時定：放在它描述的程式的 crate 的 `tla` 目錄，`test.py tla` 跑全部（RFC 0211 的「已決定的事項」第 7 條）。
 
 | 代號 | 要驗證的 | 用什麼 |
 | --- | --- | --- |
@@ -189,7 +189,7 @@ E3（與 E1 的 IndexedDB 編號一項皆無前置依賴，可提前單獨修）
 - 套件放在哪一層：`cargo test` 裡（本機的伺服器加 headless 的 Browser）還是 `scripts/` 底下另外跑。看法：會吃幾 GiB 記憶體的放 `scripts/`，在有記憶體上限的環境裡跑；其他的進 `cargo test`。
 - 「Browser 長了多少」用什麼量（RSS 會被 allocator 留著的部分影響）。
 
-**A1**
+**A1**（已於 2026-12-14 在 [RFC 0211](../0211-request-results-and-budgets/README.md) 確認七條決定，在它的「已決定的事項」；`--single-process` 那一條和下面 2026-12-12 的看法不同：不檢查上限，理由在它的第 6 條）
 
 - 等回答的請求型別怎麼統一覆蓋非同步 `RendererHostMsg` 與同步 `sync_call`，確保 drop 時自動送出失敗。
 - 每個 renderer 的預算表型別（純 Rust `checked_*` + RAII 守衛）怎麼在 IO thread、UI thread 與 `net` 之間安全共享且不遺漏釋放；跨行程共用預算（如 `BlobStorageContext` 全域 256 MiB）的 per-renderer 份額與跨行程所有權移轉（A 傳 Blob 給 B 後 A 離開）的記帳規則。
