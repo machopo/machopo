@@ -1,0 +1,9 @@
+# Three thousand `fetch()` to a server that never answers: the browser
+# opens a connection for each, with no limit for a host.
+page = "fetches-to-a-silent-server.html"
+# Requests waiting cost the browser some (Chrome's grows by 151 MiB here).
+memory_limit_mib = 256
+
+[expected]
+result = ["browser-files"]
+limitation = "網路"

@@ -1,0 +1,7 @@
+# Six `postMessage()` of 60 MiB to a frame of another site at once: 360 MiB
+# queued is past what the renderer's channel may have, so it ends itself.
+page = "post-messages-at-once.html"
+
+[expected]
+result = ["renderer-gone:page:normal", "page:6 messages of 60 MiB to a frame of another site", "not-done"]
+limitation = "隔離"

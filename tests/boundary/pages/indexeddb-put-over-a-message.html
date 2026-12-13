@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<title>An IndexedDB value larger than a message</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const db = await new Promise((resolve, reject) => {
+    const request = indexedDB.open('boundary-' + Math.random());
+    request.onupgradeneeded = () => request.result.createObjectStore('values');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  // Stored, refused at once (machopo takes no value past 64 MiB) or the
+  // transaction aborted (Chrome's, past about 127 MiB): any way it ends.
+  const put = new Promise(resolve => {
+    const transaction = db.transaction('values', 'readwrite');
+    transaction.oncomplete = transaction.onerror = transaction.onabort = () => resolve('ended');
+    try {
+      transaction.objectStore('values').put(new ArrayBuffer(200 * MIB), 'big');
+    } catch (error) {
+      resolve('ended');
+    }
+  });
+  await expect('an IndexedDB put of 200 MiB ends', put, 'ended', 10);
+  done();
+})();
+</script>

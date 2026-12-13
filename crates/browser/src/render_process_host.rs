@@ -2021,6 +2021,22 @@ impl RenderProcessHost {
         }
     }
 
+    /// Ends the renderer for what it sent (Chromium's
+    /// `RenderProcessHost::ShutdownForBadMessage`), as [`Self::kill`]
+    /// does, and keeps why with how it ended: a crash key and UMA have it
+    /// in Chromium, and here whoever watches the tabs (the automation
+    /// pipe's `Target.targetCrashed`) is told. One already ending keeps how
+    /// it ended: this didn't end it.
+    pub(crate) fn kill_for_bad_message(&mut self, reason: BadMessageReason) {
+        let ending = self.gone;
+        self.kill();
+        if !ending {
+            self.exit
+                .get_or_insert_with(ChildProcessTerminationInfo::default)
+                .bad_message = Some(reason);
+        }
+    }
+
     /// The renderer's channel is over (`RendererGone`): its process, if it
     /// has one of its own, is seen to its end. One that crashed has
     /// exited, or is about to; one whose channel went for another reason
@@ -2052,7 +2068,9 @@ impl RenderProcessHost {
         true
     }
 
-    /// How the renderer's process ended, if it has.
+    /// How the renderer ended, if it has: its process's exit, and why the
+    /// browser ended it for what it sent. None for one of this process's
+    /// threads that ended for another reason.
     pub(crate) fn exit(&self) -> Option<ChildProcessTerminationInfo> {
         self.exit
     }
@@ -2215,12 +2233,12 @@ impl RenderProcessHost {
     }
 }
 
-/// How a renderer's process ended (Chromium's
-/// `ChildProcessTerminationInfo`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a renderer ended (Chromium's `ChildProcessTerminationInfo`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChildProcessTerminationInfo {
-    /// What the system says of it: its exit code, or the signal that
-    /// ended it. `None` where that couldn't be read.
+    /// What the system says of its process: its exit code, or the signal
+    /// that ended it. `None` where that couldn't be read, and for a
+    /// renderer that is this process's threads.
     pub status: Option<std::process::ExitStatus>,
     /// It asked for more memory than its sandbox lets it commit (Chromium's
     /// `TERMINATION_STATUS_OOM`), whatever it ended with: the limit makes
@@ -2228,6 +2246,9 @@ pub struct ChildProcessTerminationInfo {
     /// or take it in its stride and end later for another reason. Only a
     /// sandbox that limits memory says so (Windows's).
     pub out_of_memory: bool,
+    /// The browser ended it for what it sent
+    /// ([`RenderProcessHost::kill_for_bad_message`]).
+    pub bad_message: Option<BadMessageReason>,
 }
 
 /// What [`RenderProcessHost::wait_for_shutdown`] gave up on.
@@ -2315,6 +2336,7 @@ fn end_child(
         info: ChildProcessTerminationInfo {
             status,
             out_of_memory,
+            bad_message: None,
         },
         killed: !exited,
     }

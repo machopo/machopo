@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<title>The other site's transactions</title>
+<script src="/harness.js"></script>
+<body>
+<script src="transactions.js"></script>
+<script>
+addEventListener('message', async () => {
+  await expect('the other site\'s 40 transactions', transactions(), '40 completed, 0 aborted', 20);
+  parent.postMessage('finished', '*');
+});
+parent.postMessage('ready', '*');
+</script>

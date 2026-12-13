@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<title>A synchronous XHR in a worker larger than a message</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const worker = new Worker('/pages/sync-xhr-worker.js');
+  worker.postMessage(200);
+  await expect('a synchronous XHR of 200 MiB in a worker', message(worker).then(event => event.data), '200', 10);
+  done();
+})();
+</script>

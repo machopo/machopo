@@ -1,0 +1,6 @@
+# Twenty messages of 16 MiB to a shared worker, which runs in a process of
+# its own: all arrive.
+page = "shared-worker-messages.html"
+# What relaying big messages costs the browser, which doesn't grow with the
+# messages: about 124 MiB here (Chrome's 63).
+memory_limit_mib = 256

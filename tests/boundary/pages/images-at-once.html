@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<title>Images at once</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const loads = Promise.all([0, 1, 2, 3, 4, 5, 6, 7].map(() => image(120))).then(results => results.join(' '));
+  await expect('8 images of 120 MiB at once', loads, 'error error error error error error error error', 20);
+  done();
+})();
+</script>

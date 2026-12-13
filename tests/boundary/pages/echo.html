@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<title>Echo</title>
+<script>
+// A frame of the other site that answers what it is sent with its size in
+// MiB (or what it was): through its window, or through a port it is sent.
+const size = data => (data && data.byteLength !== undefined ? String(data.byteLength / (1 << 20)) : String(data));
+onmessage = event => {
+  const port = event.ports[0];
+  if (port) {
+    port.onmessage = message => port.postMessage(size(message.data));
+    port.onmessageerror = () => port.postMessage('messageerror');
+    parent.postMessage('port ready', '*');
+    return;
+  }
+  parent.postMessage(size(event.data), '*');
+};
+onmessageerror = () => parent.postMessage('messageerror', '*');
+parent.postMessage('ready', '*');
+</script>

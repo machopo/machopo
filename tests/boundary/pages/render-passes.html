@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<title>Render passes</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  document.body.style.background = 'linear-gradient(teal, orange)';
+  for (let i = 0; i < 1100; i++) {
+    const element = document.createElement('div');
+    element.style.cssText = 'float: left; width: 12px; height: 12px; background: #0001; backdrop-filter: blur(1px)';
+    document.body.append(element);
+  }
+  await expect('1,100 backdrop filters drawn', frames(10).then(() => 'drawn'), 'drawn', 10);
+  done();
+})();
+</script>

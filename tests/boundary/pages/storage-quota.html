@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>Storage quota</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const big = 'a'.repeat(8 * MIB);
+  const set = storage => () => { storage.setItem('big', big); return 'stored'; };
+  await expect('localStorage refuses 8 M characters', () => Promise.resolve().then(set(localStorage)).catch(error => error.name), 'QuotaExceededError', 10);
+  await expect('sessionStorage refuses 8 M characters', () => Promise.resolve().then(set(sessionStorage)).catch(error => error.name), 'QuotaExceededError', 10);
+  done();
+})();
+</script>

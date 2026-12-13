@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<title>Fetches to a silent server</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // The other site: the page's reports to its own aren't to wait behind
+  // these (Chrome has six connections to a host).
+  const controller = new AbortController();
+  for (let i = 0; i < 3000; i++) fetch(OTHER + '/hang?n=' + i, { signal: controller.signal }).catch(() => {});
+  await sleep(3000);
+  // Ended, and a moment for the network to hear it, so that the page's
+  // reports go on: Chrome refuses a renderer's requests past what it may
+  // have waiting.
+  controller.abort();
+  await sleep(1000);
+  done();
+})();
+</script>

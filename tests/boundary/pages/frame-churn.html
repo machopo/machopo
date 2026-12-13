@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<title>Frame churn</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const random = n => Math.floor(Math.random() * n);
+  const hosts = [location.hostname, new URL(OTHER).hostname];
+  const source = () => 'http://' + hosts[random(2)] + ':' + location.port + '/pages/churn-frame.html';
+  const broadcast = new BroadcastChannel('churn');
+  broadcast.onmessage = () => {};
+  const live = [];
+  let made = 0;
+  const until = performance.now() + 10000;
+  while (performance.now() < until) {
+    const act = random(10);
+    if (act < 4 || live.length < 3) {
+      const frame = document.createElement('iframe');
+      frame.name = 'f' + made++;
+      frame.src = source();
+      document.body.append(frame);
+      live.push(frame);
+    } else {
+      const i = random(live.length);
+      const frame = live[i];
+      if (act === 4) {
+        frame.src = source();
+      } else if (act === 5) {
+        frame.name = 'renamed' + random(100);
+        try { frame.contentWindow.postMessage('ping', '*'); } catch {}
+      } else if (act === 6) {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => {};
+        try {
+          channel.port1.postMessage('queued before the transfer');
+          frame.contentWindow.postMessage('port', '*', [channel.port2]);
+          channel.port1.postMessage('after');
+        } catch {}
+        if (random(2)) { frame.remove(); live.splice(i, 1); }
+      } else if (act === 7) {
+        try { frame.contentWindow.focus(); frame.contentWindow.location.replace(source()); } catch {}
+        broadcast.postMessage('from the page');
+      } else if (act === 8) {
+        frame.srcdoc = '<p>srcdoc ' + made;
+      } else {
+        frame.remove();
+        live.splice(i, 1);
+      }
+    }
+    if (live.length > 12) live.shift().remove();
+    if (random(4) === 0) await sleep(random(12));
+    else if (random(3) === 0) await sleep(0);
+  }
+  await sleep(1500);
+  await expect('a frame of the other site loads afterwards', new Promise(resolve => {
+    addEventListener('message', function hello(event) {
+      if (event.data === 'hello') { removeEventListener('message', hello); resolve('hello'); }
+    });
+    const frame = document.createElement('iframe');
+    frame.src = OTHER + '/pages/churn-frame.html?hop=9';
+    document.body.append(frame);
+  }), 'hello', 10);
+  done();
+})();
+</script>

@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<title>A busy frame</title>
+<script>
+// A frame of the other site whose thread is busy for ten seconds once it
+// is ready, then answers how many messages it got once it has `n`: those
+// to its window, or to a port it is sent.
+const n = Number(new URLSearchParams(location.search).get('n'));
+const busy = () => { const until = performance.now() + 10000; while (performance.now() < until) {} };
+let got = 0;
+onmessage = event => {
+  const port = event.ports[0];
+  if (port) {
+    let byPort = 0;
+    port.onmessage = () => { if (++byPort === n) port.postMessage(String(byPort)); };
+    port.postMessage('ready');
+    setTimeout(busy, 0);
+    return;
+  }
+  if (++got === n) parent.postMessage(String(got), '*');
+};
+if (new URLSearchParams(location.search).has('window')) {
+  parent.postMessage('ready', '*');
+  setTimeout(busy, 0);
+}
+</script>

@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<title>Heavy for the compositor</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // Each is drawn for five frames, then removed: what each costs the
+  // compositor and Viz is within what they take.
+  const cases = {
+    'an element with 40 filter functions': () => {
+      const element = document.createElement('div');
+      element.style.cssText = 'width: 200px; height: 200px; background: teal; filter: ' + Array(40).fill('brightness(1.01)').join(' ');
+      return [element];
+    },
+    'a canvas of 16,384 by 16,384': () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 16384;
+      const context = canvas.getContext('2d');
+      if (context) { context.fillStyle = 'teal'; context.fillRect(0, 0, 16384, 16384); }
+      return [canvas];
+    },
+    '5,000 composited layers': () => Array.from({ length: 5000 }, (_, i) => {
+      const element = document.createElement('div');
+      element.style.cssText = 'position: absolute; width: 8px; height: 8px; will-change: transform; background: rgb(' + (i % 255) + ', 160, 80); left: ' + (i % 120) * 9 + 'px; top: ' + Math.floor(i / 120) * 9 + 'px';
+      return element;
+    }),
+    'a composited layer of 100,000 px square, scrolled': () => {
+      const element = document.createElement('div');
+      element.style.cssText = 'width: 100000px; height: 100000px; will-change: transform; background: linear-gradient(135deg, teal, orange)';
+      requestAnimationFrame(() => { scrollTo(50000, 50000); requestAnimationFrame(() => scrollTo(98000, 98000)); });
+      return [element];
+    },
+    '3,000 small scrollers': () => Array.from({ length: 3000 }, (_, i) => {
+      const element = document.createElement('div');
+      element.style.cssText = 'position: absolute; width: 8px; height: 8px; overflow: scroll; left: ' + (i % 120) * 9 + 'px; top: ' + Math.floor(i / 120) * 9 + 'px';
+      element.innerHTML = '<div style="height: 40px; background: teal"></div>';
+      return element;
+    }),
+    'a drawn canvas made 9,000 wide': () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 100;
+      canvas.getContext('2d').fillRect(0, 0, 100, 100);
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        canvas.width = 9000;
+        const context = canvas.getContext('2d');
+        context.fillStyle = 'orange';
+        context.fillRect(0, 0, 9000, 100);
+      }));
+      return [canvas];
+    },
+    'a drop-shadow whose blur is NaN': () => {
+      const element = document.createElement('div');
+      element.style.cssText = 'width: 200px; height: 200px; background: teal; backdrop-filter: drop-shadow(0 0 calc(NaN * 1px) red); filter: drop-shadow(0 0 calc(NaN * 1px) red)';
+      return [element];
+    },
+  };
+  for (const [name, make] of Object.entries(cases)) {
+    await expect(name, async () => {
+      const elements = make();
+      document.body.append(...elements);
+      await frames(5);
+      for (const element of elements) element.remove();
+      scrollTo(0, 0);
+      await frames(2);
+      return 'drawn';
+    }, 'drawn', 20);
+  }
+  done();
+})();
+</script>

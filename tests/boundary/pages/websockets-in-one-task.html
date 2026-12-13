@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<title>WebSockets in one task</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  for (let i = 0; i < 1400; i++) {
+    const socket = new WebSocket('ws://' + location.host + '/ws?count=0&n=' + i);
+    socket.close();
+  }
+  await sleep(3000);
+  await expect('a small fetch afterwards', fetch('/tiny').then(response => response.text()), 'ok', 10);
+  done();
+})();
+</script>

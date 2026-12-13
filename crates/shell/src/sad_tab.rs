@@ -329,6 +329,7 @@ mod tests {
             Reason::of(Some(browser::ChildProcessTerminationInfo {
                 status: code.map(exited_with),
                 out_of_memory,
+                bad_message: None,
             }))
         };
         // Crashed, killed, or exited of what an allocation that failed

@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>Messages to a shared worker</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const worker = new SharedWorker('shared-echo.js');
+  const all = message(worker.port, data => data === 20).then(event => String(event.data));
+  for (let i = 0; i < 20; i++) worker.port.postMessage(new ArrayBuffer(16 * MIB));
+  await expect('20 messages of 16 MiB to a shared worker', all, '20', 30);
+  done();
+})();
+</script>

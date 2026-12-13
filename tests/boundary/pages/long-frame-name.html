@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<title>A long frame name</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  await expect('a frame named with 130 M characters loads its srcdoc', () => new Promise(resolve => {
+    const element = document.createElement('iframe');
+    element.name = 'a'.repeat(130 * MIB);
+    element.srcdoc = '<body>srcdoc';
+    element.onload = () => resolve(element.contentDocument.body.textContent);
+    document.body.append(element);
+  }), 'srcdoc', 10);
+  done();
+})();
+</script>

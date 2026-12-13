@@ -1,0 +1,8 @@
+# An `<img>` of 200 MiB, more than one message may carry (128 MiB): the
+# browser takes the whole body before it hands it to the renderer in one
+# message, which is then refused.
+page = "image-over-a-message.html"
+
+[expected]
+result = ["page:an image of 200 MiB settles", "browser-memory"]
+limitation = "網路"

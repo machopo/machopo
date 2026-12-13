@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<title>WebSocket messages that stall</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // Four connections, each one message of 60 MiB but its last byte.
+  window.kept = [0, 1, 2, 3].map(() => new WebSocket(OTHER.replace('http', 'ws') + '/ws?mib=60&stall'));
+  await sleep(3000);
+  done();
+})();
+</script>

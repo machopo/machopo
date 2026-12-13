@@ -57,6 +57,11 @@ pub(crate) struct FrameHost {
     /// `parent_sequence_number`).
     pub(crate) visual_properties: Option<VisualProperties>,
     pub(crate) crashed: bool,
+    /// How its renderer ended, once `crashed`: kept here, as the renderer's
+    /// host may be gone by the time the frame's DevTools target is told
+    /// of it (Chromium hands the frame's agent host the
+    /// `ChildProcessTerminationInfo` as the process exits).
+    pub(crate) exit: Option<crate::ChildProcessTerminationInfo>,
 }
 
 impl FrameHost {
@@ -74,6 +79,7 @@ impl FrameHost {
             frame_sink_id: Some(frame_sink_id),
             visual_properties: None,
             crashed: false,
+            exit: None,
         }
     }
 
@@ -99,6 +105,7 @@ impl FrameHost {
             frame_sink_id: None,
             visual_properties: None,
             crashed: false,
+            exit: None,
         }
     }
 
@@ -133,6 +140,7 @@ impl FrameHost {
                 }),
                 visual_properties: None,
                 crashed: false,
+                exit: None,
             },
             receiver,
         )

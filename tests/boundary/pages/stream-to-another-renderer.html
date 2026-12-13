@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<title>A stream to another renderer</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const ready = message(window, data => data === 'ready');
+  const reader = await frame(OTHER + '/pages/unread-frame.html?read');
+  await ready;
+  const { readable, writable } = new TransformStream();
+  const total = message(window, data => data !== 'ready').then(event => event.data);
+  reader.contentWindow.postMessage(readable, '*', [readable]);
+  const writer = writable.getWriter();
+  for (let i = 0; i < 40; i++) await writer.write(new Uint8Array(16 * MIB));
+  await writer.close();
+  await expect('640 MiB through a stream to a frame of the other site', total, '640', 40);
+  done();
+})();
+</script>

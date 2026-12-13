@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<title>A blob: URL larger than a message</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const url = URL.createObjectURL(new Blob([new Uint8Array(200 * MIB)]));
+  const read = fetch(url).then(response => response.arrayBuffer()).then(body => body.byteLength / MIB);
+  await expect('a fetch of a blob: URL of 200 MiB', read, '200', 10);
+  done();
+})();
+</script>

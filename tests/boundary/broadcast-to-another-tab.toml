@@ -1,0 +1,8 @@
+# A `BroadcastChannel` message of 60 MiB, with six receivers in another
+# tab's renderer: the browser sends that renderer a copy for each, past
+# the 256 MiB a channel may have queued, and ends it.
+page = "broadcast-to-another-tab.html"
+
+[expected]
+result = ["renderer-gone:page:killed:Channel", "page:6 receivers in another tab get 60 MiB", "browser-memory"]
+limitation = "隔離"

@@ -1,0 +1,7 @@
+# Four WebSockets, each sent a message of 60 MiB while the page's thread is
+# busy: the browser holds them, whole, until the renderer takes them.
+page = "websocket-messages-unread.html"
+
+[expected]
+result = ["browser-memory"]
+limitation = "網路"

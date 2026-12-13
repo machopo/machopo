@@ -1,0 +1,11 @@
+# Eight seconds of workers that open and close WebSockets, ended at random:
+# the browser refuses a worker's WebSocket opened as the worker is ended,
+# and takes the worker's closing it next for a bad message.
+page = "websocket-workers-churn.html"
+# Thousands of workers and WebSockets cost the browser some (Chrome's grows
+# by 220 MiB here).
+memory_limit_mib = 384
+
+[expected]
+result = ["renderer-gone:page:killed:InvalidWebSocketRequest", "not-done"]
+limitation = "隔離"

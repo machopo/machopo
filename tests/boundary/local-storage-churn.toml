@@ -1,0 +1,7 @@
+# One `localStorage` key written a hundred times with 1 M characters: the
+# browser's batch of writes keeps each, not the key's last.
+page = "local-storage-churn.html"
+
+[expected]
+result = ["browser-memory"]
+limitation = "隔離"

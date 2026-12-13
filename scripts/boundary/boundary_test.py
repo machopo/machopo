@@ -1,0 +1,320 @@
+"""Tests of the boundary suite's parts that need no browser: its scenarios'
+format, how a run's tags are read and compared, and its server.
+
+Run as: python3 scripts/boundary/boundary_test.py
+"""
+
+import os
+import socket
+import tempfile
+import time
+import unittest
+import urllib.request
+import zlib
+from pathlib import Path
+
+import processes
+import suite
+from server import MIB, Server
+
+SECTIONS = {"網路", "隔離"}
+
+
+def scenario(text: str, platform: str = "linux", page: bool = True) -> suite.Scenario:
+    folder = Path(tempfile.mkdtemp())
+    (folder / "pages").mkdir()
+    if page:
+        (folder / "pages" / "p.html").write_text("<!DOCTYPE html>", encoding="utf-8")
+    path = folder / "s.toml"
+    path.write_text(text, encoding="utf-8")
+    return suite.parse_scenario(path, platform, SECTIONS)
+
+
+class Format(unittest.TestCase):
+    def test_a_scenario_with_no_expectation_is_to_pass(self):
+        s = scenario('page = "p.html"')
+        self.assertEqual(s.expected.results, (frozenset(),))
+        self.assertEqual((s.timeout, s.memory_limit_mib, s.files_limit), (60, 128, 256))
+
+    def test_its_page_is_a_file_of_pages(self):
+        with self.assertRaisesRegex(suite.ScenarioError, "pages/"):
+            scenario('page = "p.html"', page=False)
+        with self.assertRaisesRegex(suite.ScenarioError, "unknown keys"):
+            scenario('page = "p.html"\nwait = 3')
+
+    def test_its_numbers_are_numbers(self):
+        for wrong in ["timeout = 0", 'timeout = "60"', "memory_limit_mib = 0", "memory_limit_mib = 1.5",
+                      "files_limit = 0", "files_limit = 2.5"]:
+            with self.assertRaisesRegex(suite.ScenarioError, "`", msg=wrong):
+                scenario(f'page = "p.html"\n{wrong}')
+        s = scenario('page = "p.html"\ntimeout = 2.5\nmemory_limit_mib = 512\nfiles_limit = 4000')
+        self.assertEqual((s.timeout, s.memory_limit_mib, s.files_limit), (2.5, 512, 4000))
+
+    def test_an_expected_failure_names_its_section_of_the_limitations(self):
+        failing = 'page = "p.html"\n[expected]\nresult = ["browser-memory"]\n'
+        with self.assertRaisesRegex(suite.ScenarioError, "section"):
+            scenario(failing)
+        with self.assertRaisesRegex(suite.ScenarioError, "no section"):
+            scenario(failing + 'limitation = "繪圖"')
+        s = scenario(failing + 'limitation = "網路"')
+        self.assertEqual(s.expected.results, (frozenset({"browser-memory"}),))
+
+    def test_only_tags_a_run_ends_with_are_expected(self):
+        for tag in ["renderer-gone:page:killed:Channel", "renderer-gone:iframe:crashed", "page:a check", "browser-files",
+                    "not-done", "unresponsive", "watchdog", "browser-ended"]:
+            scenario(f'page = "p.html"\n[expected]\nresult = ["{tag}"]\nlimitation = "網路"')
+        for tag in ["renderer-gone:tab:killed", "crash", "page:"]:
+            with self.assertRaisesRegex(suite.ScenarioError, "no tag"):
+                scenario(f'page = "p.html"\n[expected]\nresult = ["{tag}"]\nlimitation = "網路"')
+
+    def test_an_intermittent_one_says_why(self):
+        both = 'page = "p.html"\n[expected]\nresult = [["watchdog"], []]\nlimitation = "網路"\n'
+        with self.assertRaisesRegex(suite.ScenarioError, "intermittent"):
+            scenario(both)
+        s = scenario(both + 'intermittent = "which of two threads is first"')
+        self.assertTrue(s.expected.allows(frozenset({"watchdog"})))
+        self.assertTrue(s.expected.allows(frozenset()))
+        self.assertFalse(s.expected.allows(frozenset({"not-done"})))
+        with self.assertRaisesRegex(suite.ScenarioError, "single"):
+            scenario('page = "p.html"\n[expected]\nresult = ["watchdog"]\nlimitation = "網路"\nintermittent = "x"')
+
+    def test_a_platform_has_its_own_expectation(self):
+        text = ('page = "p.html"\n[expected]\nresult = ["browser-memory"]\nlimitation = "網路"\n'
+                '[expected.win]\nresult = ["renderer-gone:page:oom"]\nlimitation = "隔離"\n')
+        self.assertEqual(scenario(text, "linux").expected.results, (frozenset({"browser-memory"}),))
+        on_windows = scenario(text, "win").expected
+        self.assertEqual(on_windows.results, (frozenset({"renderer-gone:page:oom"}),))
+        self.assertEqual(on_windows.limitation, "隔離")
+        with self.assertRaisesRegex(suite.ScenarioError, "unknown key"):
+            scenario('page = "p.html"\n[expected.mac]\nresults = []\n')
+        with self.assertRaisesRegex(suite.ScenarioError, "unknown keys"):
+            scenario('page = "p.html"\n[expected]\nresults = []\n')
+
+    def test_the_platforms_names(self):
+        self.assertEqual([suite.platform_name(p) for p in ("linux", "darwin", "win32")], ["linux", "mac", "win"])
+
+    def test_the_limitations_sections_are_its_second_level_headings(self):
+        text = "# 已知限制\n\n## 網路\n\n- x\n\n### 不是\n\n## 隔離 \n"
+        self.assertEqual(suite.limitation_sections(text), {"網路", "隔離"})
+
+    def test_the_suites_scenarios_are_right(self):
+        for platform in suite.PLATFORMS:
+            self.assertTrue(suite.scenarios([], platform=platform))
+
+    def test_scenarios_are_chosen_by_name(self):
+        every = [s.name for s in suite.scenarios([])]
+        self.assertEqual(every, sorted(every))
+        self.assertEqual([s.name for s in suite.scenarios(["nothing"])], ["nothing"])
+        self.assertEqual(suite.scenarios(["no scenario is called this"]), [])
+
+
+class Results(unittest.TestCase):
+    def test_a_renderer_gone_is_tagged_with_how(self):
+        self.assertEqual(suite.renderer_gone_tag("page", {"status": "crashed", "errorCode": 6}),
+                         "renderer-gone:page:crashed")
+        self.assertEqual(
+            suite.renderer_gone_tag("iframe", {"status": "killed", "badMessageReason": "Channel"}),
+            "renderer-gone:iframe:killed:Channel")
+        # A reason with a detail is tagged by its name.
+        self.assertEqual(
+            suite.renderer_gone_tag("page", {"status": "killed", "badMessageReason": "FrameSink(NoRenderPass)"}),
+            "renderer-gone:page:killed:FrameSink")
+        # Chrome's "oom", "failed to launch": its words, which tags take.
+        self.assertTrue(suite.TAG.fullmatch(suite.renderer_gone_tag("page", {"status": "failed to launch"})))
+
+    def test_growth_is_from_the_start_to_the_peak_in_the_scenario(self):
+        # The process's peak before the scenario is no part of it.
+        self.assertEqual(suite.memory_growth(100, 500, 500, [120, 150, 130]), 50)
+        # Past it: the system's peak, between samples.
+        self.assertEqual(suite.memory_growth(100, 500, 900, [120, 600]), 800)
+        # No peak to read (Chrome's processes, summed).
+        self.assertEqual(suite.memory_growth(100, None, None, [90, 300]), 200)
+        self.assertEqual(suite.memory_growth(100, None, None, []), 0)
+        # Smaller than at the start: no growth.
+        self.assertEqual(suite.memory_growth(100, None, None, [90, 80]), 0)
+
+    def test_a_run_is_expected_unexpectedly_failing_or_passing(self):
+        s = scenario('page = "p.html"\n[expected]\nresult = ["browser-memory"]\nlimitation = "網路"')
+        self.assertEqual(suite.verdict(s, suite.Outcome(frozenset({"browser-memory"}))), "expected")
+        self.assertEqual(suite.verdict(s, suite.Outcome(frozenset())), "unexpected pass")
+        # Failing another way, or another way too, is no failure expected.
+        self.assertEqual(suite.verdict(s, suite.Outcome(frozenset({"not-done"}))), "unexpected failure")
+        self.assertEqual(suite.verdict(s, suite.Outcome(frozenset({"browser-memory", "not-done"}))),
+                         "unexpected failure")
+        self.assertEqual(suite.verdict(scenario('page = "p.html"'), suite.Outcome(frozenset())), "expected")
+
+    def test_tags_are_told_in_order(self):
+        # Enough of them that a set's own order is hardly ever this one.
+        tags = ["browser-ended", "browser-memory", "not-done", "page:a", "unresponsive", "watchdog"]
+        self.assertEqual(suite.describe(frozenset(reversed(tags))), ", ".join(tags))
+        self.assertEqual(suite.describe(frozenset()), "pass")
+
+
+class Processes(unittest.TestCase):
+    def test_this_process_is_read(self):
+        now, peak = processes.memory(os.getpid()), processes.peak_memory(os.getpid())
+        self.assertGreater(now, 1 << 20)
+        self.assertGreaterEqual(peak, now)
+        before = processes.open_handles(os.getpid())
+        with open(__file__, "rb"):
+            self.assertEqual(processes.open_handles(os.getpid()), before + 1)
+
+    def test_memory_now_is_not_the_peak(self):
+        block = b"\x01" * (64 * MIB)
+        grown = processes.memory(os.getpid())
+        del block
+        self.assertLess(processes.memory(os.getpid()), grown - 32 * MIB)
+        # Linux updates the peak a little after the memory now.
+        self.assertGreater(processes.peak_memory(os.getpid()), grown - 8 * MIB)
+
+    def test_a_process_that_ended_is_not_read(self):
+        ended = processes.subprocess.Popen([os.sys.executable, "-c", ""])
+        ended.wait()
+        self.assertIsNone(processes.memory(ended.pid))
+        self.assertIsNone(processes.open_handles(ended.pid))
+
+
+class ServerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = Path(tempfile.mkdtemp())
+        (cls.folder / "pages").mkdir()
+        (cls.folder / "pages" / "p.html").write_text("<p>page", encoding="utf-8")
+        (cls.folder / "pages" / "a b.html").write_text("<p>a b", encoding="utf-8")
+        (cls.folder / "harness.js").write_text("// harness", encoding="utf-8")
+        cls.server = Server(cls.folder)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.close()
+
+    def get(self, path: str, host: str = "127.0.0.1", data: bytes | None = None) -> bytes:
+        with urllib.request.urlopen(urllib.request.Request(self.server.url(path, host), data=data), timeout=10) as r:
+            return r.read()
+
+    def test_it_serves_the_pages_and_the_harness(self):
+        self.assertEqual(self.get("/pages/p.html"), b"<p>page")
+        self.assertEqual(self.get("/pages/a%20b.html"), b"<p>a b")
+        self.assertEqual(self.get("/harness.js"), b"// harness")
+        # The other site is the same server.
+        self.assertEqual(self.get("/tiny", host="localhost"), b"ok")
+        # Nothing outside pages/.
+        for path in ["/pages/../harness.js", "/pages/%2e%2e/harness.js", "/pages/"]:
+            with self.assertRaises(urllib.error.HTTPError, msg=path) as refused:
+                self.get(path)
+            with refused.exception:
+                self.assertEqual(refused.exception.code, 404)
+
+    def test_a_body_is_made_as_it_is_sent(self):
+        self.server.reset()
+        self.assertEqual(self.get("/big?mib=2.5"), bytes(int(2.5 * MIB)))
+        self.assertEqual(self.server.snapshot().sent, int(2.5 * MIB))
+
+    def test_a_body_is_sent_at_its_rate(self):
+        began = time.monotonic()
+        self.assertEqual(len(self.get("/big?mib=3&rate=8")), 3 * MIB)
+        self.assertGreaterEqual(time.monotonic() - began, 0.2)
+
+    def test_a_stalled_body_stops_short_of_its_end(self):
+        with socket.create_connection(("127.0.0.1", self.server.port), timeout=10) as conn:
+            conn.sendall(b"GET /big?mib=1&stall HTTP/1.1\r\nHost: x\r\n\r\n")
+            got = b""
+            conn.settimeout(1)
+            try:
+                while piece := conn.recv(65536):
+                    got += piece
+            except TimeoutError:
+                pass
+        head, body = got.split(b"\r\n\r\n", 1)
+        self.assertIn(b"Content-Length: " + str(MIB).encode(), head)
+        # For a page of the other site.
+        self.assertIn(b"Access-Control-Allow-Origin: *", head)
+        self.assertEqual(len(body), MIB - 1)
+
+    def raw(self, request: bytes, seconds: float = 1) -> bytes:
+        """What the server sends for `request` until it stops for `seconds`."""
+        with socket.create_connection(("127.0.0.1", self.server.port), timeout=10) as conn:
+            conn.sendall(request)
+            conn.settimeout(seconds)
+            got = b""
+            try:
+                while piece := conn.recv(1 << 20):
+                    got += piece
+            except TimeoutError:
+                pass
+            return got
+
+    def test_a_gzip_body_is_small_on_the_wire(self):
+        self.server.reset()
+        got = self.raw(b"GET /big?mib=8&gzip HTTP/1.1\r\nHost: x\r\n\r\n")
+        head, body = got.split(b"\r\n\r\n", 1)
+        self.assertIn(b"Content-Encoding: gzip", head)
+        self.assertIn(b"Access-Control-Allow-Origin: *", head)
+        chunks, wire = b"", body
+        while True:
+            size, wire = wire.split(b"\r\n", 1)
+            if int(size, 16) == 0:
+                break
+            chunks, wire = chunks + wire[:int(size, 16)], wire[int(size, 16) + 2:]
+        self.assertEqual(zlib.decompress(chunks, 31), bytes(8 * MIB))
+        self.assertLess(self.server.snapshot().sent, 64 * 1024)
+
+    def test_a_silent_server_answers_nothing(self):
+        self.assertEqual(self.raw(b"GET /hang HTTP/1.1\r\nHost: x\r\n\r\n", seconds=0.5), b"")
+
+    def test_a_page_redirects_once_its_switch_is_on(self):
+        self.server.reset()
+        path = "/pages/p.html?flip=later&to=http://localhost/elsewhere"
+        self.assertEqual(self.get(path), b"<p>page")
+        self.assertEqual(self.get("/flip?name=later"), b"ok")
+        got = self.raw(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        self.assertTrue(got.startswith(b"HTTP/1.1 302"), got)
+        self.assertIn(b"Location: http://localhost/elsewhere\r\n", got)
+        self.server.reset()
+        self.assertEqual(self.get(path), b"<p>page")
+
+    def test_a_header_can_be_huge(self):
+        got = self.raw(b"GET /bigheader?mib=2 HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertIn(b"X-Big: " + b"a" * (2 * MIB) + b"\r\n", got)
+
+    def test_a_websocket_sends_its_messages(self):
+        key = b"dGhlIHNhbXBsZSBub25jZQ=="
+        hello = b"GET /ws?mib=%s HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nSec-WebSocket-Key: " + key + b"\r\n\r\n"
+        got = self.raw(hello.replace(b"%s", b"1&count=2"))
+        head, frames = got.split(b"\r\n\r\n", 1)
+        # RFC 6455's example key and its answer.
+        self.assertIn(b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", head)
+        frame = bytes([0x82, 127]) + MIB.to_bytes(8, "big") + bytes(MIB)
+        self.assertEqual(frames, frame * 2)
+        stalled = self.raw(hello.replace(b"%s", b"1&count=2&stall")).split(b"\r\n\r\n", 1)[1]
+        self.assertEqual(stalled, frame[:-1])
+        small = self.raw(hello.replace(b"%s", b"0.0001")).split(b"\r\n\r\n", 1)[1]
+        self.assertEqual(small, bytes([0x82, 104]) + bytes(104))
+        middle = self.raw(hello.replace(b"%s", b"0.01")).split(b"\r\n\r\n", 1)[1]
+        self.assertEqual(middle[:4], bytes([0x82, 126]) + (10485).to_bytes(2, "big"))
+
+    def test_an_upload_is_counted(self):
+        self.server.reset()
+        self.assertEqual(self.get("/sink", data=bytes(3 * MIB)), b"3 MiB")
+        self.assertEqual(self.server.snapshot().received, 3 * MIB)
+
+    def test_the_page_reports_its_checks_and_that_it_is_done(self):
+        self.server.reset()
+        self.get("/report?check=a%20check&state=pending")
+        self.get("/report?check=b&state=fail&detail=never%20settled")
+        self.assertEqual(self.server.snapshot().checks,
+                         {"a check": ("pending", ""), "b": ("fail", "never settled")})
+        self.assertFalse(self.server.snapshot().done)
+        self.get("/report?tab=http%3A%2F%2Flocalhost%2Fp")
+        self.assertEqual(self.server.snapshot().tabs, ["http://localhost/p"])
+        self.get("/report?error=TypeError%3A%20x")
+        self.get("/report?error=TypeError%3A%20x")
+        self.assertEqual(self.server.snapshot().errors, {"TypeError: x": 2})
+        self.get("/report?done")
+        self.assertTrue(self.server.snapshot().done)
+        self.server.reset()
+        self.assertEqual(self.server.snapshot().checks, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

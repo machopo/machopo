@@ -1,0 +1,7 @@
+# Two hundred `fetch()` of 8 MiB answered and not read: each holds what its
+# data pipe and the browser's buffer have room for.
+page = "fetches-unread-at-once.html"
+
+[expected]
+result = ["browser-memory"]
+limitation = "網路"

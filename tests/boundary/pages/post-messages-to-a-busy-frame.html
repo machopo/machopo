@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<title>Messages to a busy frame</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const ready = message(window, data => data === 'ready');
+  const busy = await frame(OTHER + '/pages/busy-frame.html?window&n=12');
+  await ready;
+  const all = message(window, data => data !== 'ready').then(event => event.data);
+  for (let i = 0; i < 12; i++) busy.contentWindow.postMessage(new ArrayBuffer(16 * MIB), '*');
+  await expect('12 messages of 16 MiB to a frame busy for 10 s', all, '12', 40);
+  done();
+})();
+</script>

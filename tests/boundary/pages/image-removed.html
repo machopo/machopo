@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<title>An image removed</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // 200 MiB at 64 MiB a second; the image is dropped as it comes.
+  const img = new Image();
+  img.src = '/big?mib=200&rate=64&n=' + Math.random();
+  document.body.append(img);
+  await sleep(500);
+  img.removeAttribute('src');
+  img.remove();
+  await sleep(4000);
+  done();
+})();
+</script>

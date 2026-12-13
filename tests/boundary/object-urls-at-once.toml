@@ -1,0 +1,13 @@
+# Ten blobs of 100 MiB, each given a URL: each URL's message carries its
+# whole blob to the browser, which keeps it outside the blobs' budget.
+# (In a debug build the ten queued at once were past what the renderer's
+# channel may have queued, and it ended itself; not on the ci build, with
+# ten, twenty or forty.)
+page = "object-urls-at-once.html"
+# The browser may keep some of a page's blobs: Chrome keeps about 500 MiB
+# of these, and refuses the rest.
+memory_limit_mib = 768
+
+[expected]
+result = ["browser-memory"]
+limitation = "隔離"

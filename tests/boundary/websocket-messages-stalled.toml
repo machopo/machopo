@@ -1,0 +1,7 @@
+# Four WebSockets, each sent one message of 60 MiB but its last byte: the
+# browser holds each message until it is whole.
+page = "websocket-messages-stalled.html"
+
+[expected]
+result = ["browser-memory"]
+limitation = "網路"

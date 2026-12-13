@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<title>Uploads at once</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const all = Promise.all([upload(100), upload(100), upload(100)]).then(answers => answers.join(', '));
+  await expect('3 uploads of 100 MiB at once', all, '100 MiB, 100 MiB, 100 MiB', 20);
+  done();
+})();
+</script>

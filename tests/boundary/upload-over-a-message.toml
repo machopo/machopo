@@ -1,0 +1,7 @@
+# A `fetch()` upload of 200 MiB, from the page and from a worker: the whole
+# body is in the one message that asks for the request, which is refused.
+page = "upload-over-a-message.html"
+
+[expected]
+result = ["page:an upload of 200 MiB", "page:an upload of 200 MiB from a worker"]
+limitation = "網路"

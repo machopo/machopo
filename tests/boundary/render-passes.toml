@@ -1,0 +1,10 @@
+# Eleven hundred small elements with `backdrop-filter`: a render pass each,
+# past the 1,024 the browser's Viz takes from a renderer. On the ci build
+# (debug assertions) the compositor's own check of the frame panics before
+# it is sent, and the page has no frames after; a release build's renderer
+# sends it and is ended for it (`FrameSink(TooManyRenderPasses)`).
+page = "render-passes.html"
+
+[expected]
+result = ["page:1,100 backdrop filters drawn"]
+limitation = "隔離"

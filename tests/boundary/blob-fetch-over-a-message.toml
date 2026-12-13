@@ -1,0 +1,10 @@
+# `fetch()` of a `blob:` URL of 200 MiB: the browser answers with the whole
+# blob in one message.
+page = "blob-fetch-over-a-message.html"
+# A blob given a URL is the browser's to keep (as Chrome's blob storage,
+# which grows by 270 MiB here): its 200 MiB, and some.
+memory_limit_mib = 512
+
+[expected]
+result = ["page:a fetch of a blob: URL of 200 MiB"]
+limitation = "網路"

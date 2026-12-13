@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<title>A long window.name</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  window.name = 'a'.repeat(25 * MIB);
+  await expect('a window.name of 25 M characters reads back', window.name.length / MIB, '25', 10);
+  await sleep(2000);
+  done();
+})();
+</script>

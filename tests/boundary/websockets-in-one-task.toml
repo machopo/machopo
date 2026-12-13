@@ -1,0 +1,3 @@
+# Fourteen hundred WebSockets opened and closed in one task: each is closed
+# before it opens, and the page goes on.
+page = "websockets-in-one-task.html"

@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>A long hash as the referrer</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  await expect('a fetch from a URL of 16 MiB', () => {
+    location.hash = 'a'.repeat(16 * MIB);
+    return fetch('/tiny').then(response => response.text());
+  }, 'ok', 10);
+  done();
+})();
+</script>

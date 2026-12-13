@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<title>Object churn</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const random = n => Math.floor(Math.random() * n);
+  const frame = document.createElement('iframe');
+  frame.src = OTHER + '/pages/object-churn-frame.html';
+  document.body.append(frame);
+  await new Promise(resolve => { frame.onload = resolve; });
+  const until = performance.now() + 10000;
+  let n = 0;
+  const churn = async () => {
+    while (performance.now() < until) {
+      n++;
+      const act = random(8);
+      try {
+        if (act === 0) {
+          const worker = new Worker('quiet-worker.js');
+          worker.onmessage = () => {};
+          setTimeout(() => worker.terminate(), random(15));
+        } else if (act === 1) {
+          const worker = new SharedWorker('shared-echo.js');
+          worker.port.onmessage = () => {};
+          worker.port.postMessage(new Uint8Array(1024));
+          setTimeout(() => worker.port.close(), random(15));
+        } else if (act === 2) {
+          const controller = new AbortController();
+          fetch('/big?mib=4&n=' + n, { signal: controller.signal })
+            .then(response => random(2) ? response.arrayBuffer() : response.body.cancel()).catch(() => {});
+          setTimeout(() => controller.abort(), random(20));
+        } else if (act === 3) {
+          const request = new XMLHttpRequest();
+          request.open('GET', '/tiny?n=' + n);
+          request.send();
+          setTimeout(() => request.abort(), random(5));
+        } else if (act === 4) {
+          const url = URL.createObjectURL(new Blob([new Uint8Array(65536)]));
+          fetch(url).then(response => response.arrayBuffer()).catch(() => {});
+          if (random(2)) URL.revokeObjectURL(url);
+          else setTimeout(() => URL.revokeObjectURL(url), random(5));
+        } else if (act === 5) {
+          const request = indexedDB.open('churn' + random(3), random(2) + 1);
+          request.onupgradeneeded = () => { try { request.result.createObjectStore('s' + n); } catch {} };
+          request.onsuccess = () => {
+            const db = request.result;
+            db.onversionchange = () => db.close();
+            try {
+              const store = db.objectStoreNames[0];
+              const transaction = db.transaction(store, 'readwrite');
+              transaction.objectStore(store).put(n, 'k');
+              if (random(3) === 0) transaction.abort();
+            } catch {}
+            setTimeout(() => db.close(), random(10));
+          };
+          request.onerror = event => event.preventDefault();
+          request.onblocked = () => {};
+        } else if (act === 6) {
+          const channel = new MessageChannel();
+          channel.port1.postMessage('a');
+          frame.contentWindow.postMessage('port', '*', [channel.port2]);
+          channel.port1.postMessage('b');
+          if (random(2)) channel.port1.close();
+        } else {
+          const broadcast = new BroadcastChannel('objects');
+          broadcast.postMessage(new Uint8Array(random(4096)));
+          broadcast.close();
+          localStorage.setItem('k' + random(5), 'v' + n);
+        }
+      } catch {}
+      if (random(3) === 0) await sleep(random(6));
+      else await sleep(0);
+    }
+  };
+  await Promise.all([churn(), churn(), churn()]);
+  await sleep(2000);
+  await expect('a fetch and a database afterwards', fetch('/tiny').then(response => response.text()).then(() => new Promise(resolve => {
+    const request = indexedDB.open('after');
+    request.onsuccess = () => resolve('both');
+    request.onerror = () => resolve('the database: ' + request.error);
+  })), 'both', 10);
+  done();
+})();
+</script>

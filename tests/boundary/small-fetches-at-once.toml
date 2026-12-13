@@ -1,0 +1,10 @@
+# Ten thousand small `fetch()` at once: the browser opens a connection for
+# each.
+page = "small-fetches-at-once.html"
+timeout = 90
+# Requests cost the browser some (Chrome's grows by 136 MiB here).
+memory_limit_mib = 256
+
+[expected]
+result = ["browser-memory", "browser-files"]
+limitation = "網路"

@@ -1,0 +1,8 @@
+# Fifteen hundred small elements with `filter` and `opacity`, drawn for five
+# frames: each such element costs the renderer some milliseconds a frame,
+# and five frames take far longer than ten seconds.
+page = "filtered-elements.html"
+
+[expected]
+result = ["page:1,500 elements with a filter and opacity drawn"]
+limitation = "Compositor、layer 和 input"

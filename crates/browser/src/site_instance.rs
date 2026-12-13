@@ -599,7 +599,7 @@ impl RenderProcessHosts {
                 ?renderer,
                 "a renderer sent a bad message; ending it"
             );
-            hosted.host.kill();
+            hosted.host.kill_for_bad_message(reason);
         }
         hosted.worker_ref_count = 0;
         if hosted.local_roots.is_empty() {
@@ -1530,6 +1530,40 @@ mod tests {
         assert!(hosts.host_by_id(shared_id).is_some());
         assert!(hosts.decrement_worker_ref(shared_id).is_some());
         assert!(hosts.is_empty());
+    }
+
+    /// A renderer ended for a bad message keeps why, for the tab tearing
+    /// down its frames to tell; one already ending (it crashed, or was
+    /// ended for another reason) keeps how it ended.
+    #[test]
+    fn a_renderer_killed_for_a_bad_message_keeps_why() {
+        let mut hosts = RenderProcessHosts::new();
+        let host = detached();
+        let renderer = host.id();
+        let instance = hosts.add(
+            BrowsingInstanceId::new(),
+            host,
+            ROOT_A,
+            TabId(4),
+            FrameTreeNodeId::new(),
+        );
+        assert!(hosts.kill_renderer(renderer, BadMessageReason::UnknownLoader));
+        let exit = |hosts: &RenderProcessHosts| hosts.host(&instance).unwrap().exit();
+        assert_eq!(
+            exit(&hosts).and_then(|exit| exit.bad_message),
+            Some(BadMessageReason::UnknownLoader)
+        );
+        // The first reason stays.
+        assert!(hosts.kill_renderer(renderer, BadMessageReason::Channel));
+        assert_eq!(
+            exit(&hosts).and_then(|exit| exit.bad_message),
+            Some(BadMessageReason::UnknownLoader)
+        );
+
+        let mut ended = detached();
+        ended.kill();
+        ended.kill_for_bad_message(BadMessageReason::Channel);
+        assert_eq!(ended.exit().and_then(|exit| exit.bad_message), None);
     }
 
     #[test]

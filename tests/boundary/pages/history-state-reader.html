@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<title>The other site</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  await expect('the other site reads no state', JSON.stringify(history.state), 'null', 10);
+  done();
+})();
+</script>

@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<title>A stream to another renderer, not read</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const ready = message(window, data => data === 'ready');
+  const unread = await frame(OTHER + '/pages/unread-frame.html');
+  await ready;
+  const { readable, writable } = new TransformStream();
+  unread.contentWindow.postMessage(readable, '*', [readable]);
+  const writer = writable.getWriter();
+  for (let i = 0; i < 40; i++) writer.write(new Uint8Array(16 * MIB)).catch(() => {});
+  await sleep(3000);
+  done();
+})();
+</script>

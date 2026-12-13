@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>An upload larger than a message</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  await expect('an upload of 200 MiB', upload(200), '200 MiB', 10);
+  const worker = new Worker('/pages/upload-worker.js');
+  worker.postMessage(200);
+  await expect('an upload of 200 MiB from a worker', message(worker).then(event => event.data), '200 MiB', 10);
+  done();
+})();
+</script>

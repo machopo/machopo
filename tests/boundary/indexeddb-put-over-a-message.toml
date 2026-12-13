@@ -1,0 +1,4 @@
+# An IndexedDB `put()` of 200 MiB is to end: stored, refused at once, or
+# its transaction aborted. A value past what one message carries in the
+# request would leave the transaction waiting for good.
+page = "indexeddb-put-over-a-message.html"

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<title>A frame of the object churn</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+// Opens databases and shared workers and writes to storage every few
+// milliseconds, and takes the ports its parent sends.
+const random = n => Math.floor(Math.random() * n);
+const broadcast = new BroadcastChannel('objects');
+broadcast.onmessage = () => {};
+addEventListener('storage', () => {});
+addEventListener('message', event => {
+  const port = event.ports && event.ports[0];
+  if (port) { port.onmessage = () => {}; if (random(2)) port.close(); }
+});
+setInterval(() => {
+  const request = indexedDB.open('churn' + random(3), random(2) + 1);
+  request.onsuccess = () => {
+    request.result.onversionchange = () => request.result.close();
+    setTimeout(() => request.result.close(), random(10));
+  };
+  request.onerror = event => event.preventDefault();
+  const worker = new SharedWorker('shared-echo.js');
+  worker.port.postMessage('x');
+  setTimeout(() => worker.port.close(), random(10));
+  localStorage.setItem('p' + random(5), 'x');
+}, 7);
+</script>

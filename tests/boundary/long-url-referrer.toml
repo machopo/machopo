@@ -1,0 +1,7 @@
+# A URL made 100 KiB long with `history.pushState()`, then a `fetch()`: the
+# browser takes a referrer past 64 KiB for a renderer's lie, and ends it.
+page = "long-url-referrer.html"
+
+[expected]
+result = ["renderer-gone:page:killed:InvalidReferrer", "page:a fetch from a URL of 100 KiB", "not-done"]
+limitation = "隔離"

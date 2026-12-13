@@ -1,0 +1,4 @@
+# Seven things heavy for the compositor and Viz (many filter functions,
+# layers and scrollers, big canvases and layers, a NaN blur), one after
+# another: each is drawn.
+page = "compositor-heavy.html"

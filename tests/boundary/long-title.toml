@@ -1,0 +1,5 @@
+# `document.title` set four times to 25 M characters: the browser keeps
+# the first 4,096 characters.
+page = "long-title.html"
+# The title is the browser's too (Chrome's grows by 312 MiB here).
+memory_limit_mib = 512

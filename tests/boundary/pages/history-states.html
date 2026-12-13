@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<title>History states</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const state = 'a'.repeat(2 * MIB);
+  const before = history.length;
+  for (let i = 0; i < 300; i++) history.pushState(state + i, '', '?s=' + i);
+  // Chrome keeps the last 50 entries.
+  await expect('300 entries of 2 M characters of state', history.length > before ? 'pushed' : history.length, 'pushed', 10);
+  await sleep(2000);
+  done();
+})();
+</script>

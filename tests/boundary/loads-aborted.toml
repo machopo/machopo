@@ -1,0 +1,3 @@
+# A `fetch()` and an XHR of 200 MiB aborted as they come: the browser stops
+# taking them.
+page = "loads-aborted.html"

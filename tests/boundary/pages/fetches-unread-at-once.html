@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>Fetches not read, at once</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // The other site, as the page's reports are to go on (Chrome has six
+  // connections to a host, which these keep).
+  window.kept = Array.from({ length: 200 }, (_, i) => fetch(OTHER + '/big?mib=8&n=' + i));
+  await sleep(3000);
+  done();
+})();
+</script>

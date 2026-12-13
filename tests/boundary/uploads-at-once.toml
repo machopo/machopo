@@ -1,0 +1,7 @@
+# Three `fetch()` uploads of 100 MiB at once: each fits a message, and the
+# renderer's queue to the browser takes them; the browser holds the bodies.
+page = "uploads-at-once.html"
+
+[expected]
+result = ["browser-memory"]
+limitation = "網路"

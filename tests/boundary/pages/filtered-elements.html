@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<title>Filtered elements</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  await expect('1,500 elements with a filter and opacity drawn', async () => {
+    for (let i = 0; i < 1500; i++) {
+      const element = document.createElement('div');
+      element.style.cssText = 'position: absolute; width: 6px; height: 6px; background: rgb(' + (i % 255) + ', 80, 160); filter: blur(1px); opacity: .9; left: ' + (i % 150) * 7 + 'px; top: ' + Math.floor(i / 150) * 7 + 'px';
+      document.body.append(element);
+    }
+    await frames(5);
+    return 'drawn';
+  }, 'drawn', 10);
+  done();
+})();
+</script>

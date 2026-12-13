@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>Worker scripts that stall</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // A worker whose own script stalls, and one whose importScripts does.
+  new Worker('/big?mib=200&stall&n=' + Math.random());
+  new Worker('/pages/stalled-worker.js');
+  await sleep(3000);
+  done();
+})();
+</script>

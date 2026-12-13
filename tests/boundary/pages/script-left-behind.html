@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<title>A script left behind</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // 200 MiB at 64 MiB a second; the page goes elsewhere as it comes.
+  script(200, '&rate=64');
+  await sleep(500);
+  location.href = '/pages/done.html';
+})();
+</script>

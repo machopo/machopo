@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<title>A port message through the browser</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const ready = message(window, data => data === 'ready');
+  const echo = await frame(OTHER + '/pages/echo.html');
+  await ready;
+  const { port1, port2 } = new MessageChannel();
+  const portReady = message(window, data => data === 'port ready');
+  echo.contentWindow.postMessage('port', '*', [port2]);
+  await portReady;
+  const answer = message(port1);
+  port1.postMessage(new ArrayBuffer(100 * MIB));
+  await expect('100 MiB through a port to another site', answer.then(event => event.data), '100', 10);
+  done();
+})();
+</script>

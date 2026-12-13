@@ -1,0 +1,8 @@
+# Ten seconds of workers, shared workers, fetches and XHRs aborted, blob
+# URLs, databases, ports and broadcasts made and ended at random, with a
+# frame of the other site doing the same: what the browser hears of each
+# comes in order.
+page = "object-churn.html"
+# Thousands of workers, databases and requests cost the browser some
+# (Chrome's grows by 105 to 179 MiB here).
+memory_limit_mib = 256

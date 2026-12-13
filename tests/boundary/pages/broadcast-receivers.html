@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<title>Broadcast receivers</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+// Six receivers of the channel `boundary`, in this tab's renderer: each says
+// it got a message on the channel `boundary-got`.
+const got = new BroadcastChannel('boundary-got');
+for (let i = 0; i < 6; i++) {
+  const channel = new BroadcastChannel('boundary');
+  channel.onmessage = event => got.postMessage(event.data.byteLength);
+  channel.onmessageerror = () => got.postMessage('messageerror');
+}
+got.postMessage('ready');
+</script>

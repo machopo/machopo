@@ -1791,6 +1791,30 @@ def cmd_browser(args: argparse.Namespace) -> int:
     return run_fuzzers("browser", BROWSER_FUZZ, ["renderer_message"], args.minutes)
 
 
+def cmd_boundary(args: argparse.Namespace) -> int:
+    """The boundary suite: what pages do to the browser through their
+    renderers (bodies larger than a message, many objects at once, frames
+    and workers coming and going), each scenario in a machopo of its own as
+    the `ci` profile builds it (built first), its memory watched. A
+    scenario is a file in tests/boundary/ (its README has the format), with
+    what it is expected to end with, as WPT's are: each run is expected, an
+    unexpected failure, or an unexpected pass, and anything unexpected
+    fails the run (update the scenario's expectation in the change that
+    makes it pass). With `--browser chrome`, Chrome for Testing (the
+    version `bench.py` pins) runs them as a reference: a new scenario is to
+    pass there. Results and the browsers' logs in target/boundary-results/.
+
+    Not in CI: run it at the end of each stage of a change to the boundary
+    between the browser and its renderers, and the scenarios a change to
+    how the browser takes a renderer's messages touches.
+
+    Non-zero if anything was unexpected (in Chrome: if a scenario fails)."""
+    sys.path.insert(0, str(ROOT / "scripts" / "boundary"))
+    import boundary
+
+    return boundary.main(args.scenarios, args.browser, not args.no_build)
+
+
 def cmd_cdp(args: argparse.Namespace) -> int:
     """Sends the same DevTools commands to machopo and to Chrome for Testing
     (the version `bench.py` pins, downloaded the first time), on the same
@@ -2099,6 +2123,14 @@ def main() -> int:
     )
     build_arguments(wdspec)
 
+
+    boundary = command("boundary", cmd_boundary, "what pages do to the browser through their renderers, its memory watched")
+    boundary.add_argument("scenarios", nargs="*", metavar="SCENARIO",
+                          help="run only the scenarios whose names contain one of these (default: all)")
+    boundary.add_argument("--browser", choices=["machopo", "chrome"], default="machopo",
+                          help="the browser to run them in (default: machopo; chrome is a reference)")
+    boundary.add_argument("--no-build", action="store_true",
+                          help="run the machopo already in target/ci/, without cargo")
 
     cdp = command("cdp", cmd_cdp, "machopo's answers to DevTools' domains against Chrome's")
     cdp.add_argument("cases", nargs="*", metavar="CASE", help="run only these cases (default: all)")

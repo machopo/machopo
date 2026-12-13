@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<title>Object URLs at once</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  for (let i = 0; i < 10; i++) URL.createObjectURL(new Blob([new Uint8Array(100 * MIB)]));
+  // What the browser does with them, as the page goes on.
+  await sleep(2000);
+  done();
+})();
+</script>

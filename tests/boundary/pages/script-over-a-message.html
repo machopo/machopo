@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<title>A script larger than a message</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  await expect('a script of 200 MiB loads', script(200), 'load', 10);
+  done();
+})();
+</script>

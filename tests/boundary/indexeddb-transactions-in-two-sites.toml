@@ -1,0 +1,11 @@
+# A page and its frame of another site each run forty transactions of
+# 100 ms at once: the browser keeps every site's transactions in one table
+# by the number its renderer gave, and takes a second with the same number
+# for the first one again.
+page = "indexeddb-transactions-in-two-sites.html"
+# Thousands of writes cost the browser some (Chrome's grows by 336 MiB here).
+memory_limit_mib = 512
+
+[expected]
+result = ["page:the other site's 40 transactions"]
+limitation = "隔離"

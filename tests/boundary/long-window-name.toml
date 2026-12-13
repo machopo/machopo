@@ -1,0 +1,6 @@
+# `window.name` of 25 M characters: the browser keeps it, with no limit.
+page = "long-window-name.html"
+
+[expected]
+result = ["browser-memory"]
+limitation = "隔離"

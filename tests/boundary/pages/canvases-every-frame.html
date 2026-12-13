@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<title>Canvases drawn every frame</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const contexts = [];
+  for (let i = 0; i < 24; i++) {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 2048;
+    canvas.style.width = canvas.style.height = '32px';
+    document.body.append(canvas);
+    contexts.push(canvas.getContext('2d'));
+  }
+  let drawing = true;
+  const draw = () => {
+    for (const context of contexts) {
+      context.fillStyle = 'hsl(' + Math.random() * 360 + ', 50%, 50%)';
+      context.fillRect(0, 0, 2048, 2048);
+    }
+    if (drawing) requestAnimationFrame(draw);
+  };
+  draw();
+  await expect('24 canvases of 2048x2048 drawn for 60 frames', frames(60).then(() => 'drawn'), 'drawn', 20);
+  drawing = false;
+  done();
+})();
+</script>

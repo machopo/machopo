@@ -1,0 +1,9 @@
+# A synchronous XHR of 200 MiB on the page's main thread, which waits for
+# the one message with the whole body, which is refused: the thread waits
+# for good, and the page stops answering.
+page = "sync-xhr-over-a-message.html"
+timeout = 20
+
+[expected]
+result = ["page:a synchronous XHR of 200 MiB", "not-done", "unresponsive", "browser-memory"]
+limitation = "網路"

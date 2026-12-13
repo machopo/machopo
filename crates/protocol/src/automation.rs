@@ -898,12 +898,17 @@ pub enum EventKind {
     TargetCreated { target_info: TargetInfo },
     /// `Target.targetDestroyed`.
     TargetDestroyed { target_id: String },
-    /// `Target.targetCrashed`: the tab's renderer has gone (the tab stays,
-    /// showing the sad tab).
+    /// `Target.targetCrashed`: the renderer of a tab (which stays, showing
+    /// the sad tab) or of a frame that is a target of its own has gone.
+    /// `status` and `error_code` are Chrome's (`TerminationStatus` as CDP
+    /// spells it, and what the process exited with).
     TargetCrashed {
         target_id: String,
         status: String,
         error_code: i64,
+        /// machopo's own (`badMessageReason`, Chrome's isn't in CDP): why
+        /// the browser ended the renderer for what it sent, if it did.
+        bad_message: Option<String>,
     },
     /// `Page.frameStartedNavigating`: a navigation that loads a document
     /// started, whatever started it; `loader_id` is its.
@@ -954,7 +959,15 @@ impl EventKind {
                 target_id,
                 status,
                 error_code,
-            } => json!({ "targetId": target_id, "status": status, "errorCode": error_code }),
+                bad_message,
+            } => {
+                let mut params =
+                    json!({ "targetId": target_id, "status": status, "errorCode": error_code });
+                if let Some(reason) = bad_message {
+                    params["badMessageReason"] = reason.as_str().into();
+                }
+                params
+            }
             EventKind::FrameStartedNavigating {
                 frame_id,
                 url,
@@ -999,6 +1012,7 @@ impl EventKind {
                 target_id: s("targetId")?,
                 status: s("status")?,
                 error_code: params.get("errorCode")?.as_i64()?,
+                bad_message: s("badMessageReason"),
             },
             "Page.frameStartedNavigating" => EventKind::FrameStartedNavigating {
                 frame_id: s("frameId")?,

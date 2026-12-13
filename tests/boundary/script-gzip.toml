@@ -1,0 +1,7 @@
+# A `<script>` of 120 MiB, gzip (about 120 KiB on the wire): the browser
+# decodes all of it and holds it, whatever its size on the wire.
+page = "script-gzip.html"
+
+[expected]
+result = ["browser-memory"]
+limitation = "網路"

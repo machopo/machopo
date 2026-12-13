@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<title>History state, then a redirect</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // At this URL again, after the server has been told to, the server
+  // redirects to the other site.
+  const reader = OTHER + '/pages/history-state-reader.html';
+  if (!location.search) {
+    location.replace('?flip=redirect&to=' + encodeURIComponent(reader));
+    return;
+  }
+  history.replaceState({ secret: 'written by ' + location.origin }, '');
+  await fetch('/flip?name=redirect');
+  // After the load event: a document not yet loaded replaces its entry
+  // when it navigates, and there would be no entry to go back to.
+  if (document.readyState !== 'complete') await new Promise(resolve => addEventListener('load', resolve));
+  await sleep(0);
+  location.href = 'history-back.html';
+})();
+</script>

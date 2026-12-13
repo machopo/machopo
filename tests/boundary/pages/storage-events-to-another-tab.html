@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<title>Storage events to another tab</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  localStorage.clear();
+  const ready = new Promise(resolve => addEventListener('storage', event => { if (event.key === 'ready') resolve(); }));
+  tab('storage-tab.html');
+  await ready;
+  const value = 'a'.repeat(64 * 1024);
+  for (let i = 0; i < 100; i++) localStorage.setItem('k', value + i);
+  // The other tab says it is done.
+})();
+</script>

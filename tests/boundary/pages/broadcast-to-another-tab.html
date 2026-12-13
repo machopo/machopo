@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<title>A broadcast to another tab</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const got = new BroadcastChannel('boundary-got');
+  const ready = message(got, data => data === 'ready');
+  tab('/pages/broadcast-receivers.html');
+  await expect('the other tab is ready', ready.then(() => 'ready'), 'ready', 10);
+  const all = answers(got, 6);
+  new BroadcastChannel('boundary').postMessage(new ArrayBuffer(60 * MIB));
+  await expect('6 receivers in another tab get 60 MiB', all, '6', 10);
+  done();
+})();
+</script>

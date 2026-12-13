@@ -1,0 +1,6 @@
+# A `ReadableStream` transferred to a frame of another site, with forty
+# chunks of 16 MiB written to it and read there: all arrive.
+page = "stream-to-another-renderer.html"
+# What relaying big messages costs the browser, which doesn't grow with the
+# messages: about 116 MiB here (Chrome's 67).
+memory_limit_mib = 256

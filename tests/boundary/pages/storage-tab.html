@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<title>Another tab</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+// Counts the other tab's writes while its thread is busy for ten seconds,
+// then waits for all hundred.
+(async () => {
+  let got = 0;
+  let all;
+  const hundred = new Promise(resolve => { all = resolve; });
+  addEventListener('storage', event => {
+    if (event.key === 'k' && ++got === 100) all('100');
+  });
+  localStorage.setItem('ready', String(Math.random()));
+  await sleep(0);
+  const until = performance.now() + 10000;
+  while (performance.now() < until) {}
+  await expect('another tab gets 100 storage events after 10 s busy', hundred, '100', 30);
+  done();
+})();
+</script>

@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<title>Port messages queued</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const ready = message(window, data => data === 'ready');
+  const echo = await frame(OTHER + '/pages/echo.html');
+  await ready;
+  const { port1, port2 } = new MessageChannel();
+  // Queued for a port still in this renderer, then the port goes to another.
+  for (let i = 0; i < 40; i++) port1.postMessage(new ArrayBuffer(16 * MIB));
+  const all = answers(port1, 40);
+  echo.contentWindow.postMessage('port', '*', [port2]);
+  await expect('40 messages of 16 MiB queued for a port that goes to another site', all, '40', 10);
+  done();
+})();
+</script>

@@ -1,0 +1,11 @@
+# An iframe named with 130 M characters, with a `srcdoc`: the message that
+# makes the frame in the browser is past what a message carries and is
+# dropped, and the browser ends the renderer for the `srcdoc` of a frame it
+# doesn't know.
+page = "long-frame-name.html"
+# The frame's name is the browser's too (Chrome's grows by 320 MiB here).
+memory_limit_mib = 512
+
+[expected]
+result = ["renderer-gone:page:killed:SrcdocOfUnknownFrame", "page:a frame named with 130 M characters loads its srcdoc", "not-done"]
+limitation = "隔離"

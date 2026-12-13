@@ -1,0 +1,11 @@
+# Twenty-four canvases of 2048x2048 drawn every frame: about 256 MiB of
+# pixels a frame for the browser's Viz, past what the renderer's channel
+# may have queued, so the renderer ends itself.
+page = "canvases-every-frame.html"
+# The pixels the browser's Viz is sent are the browser's (Chrome's browser
+# and GPU process grow by 208 MiB here).
+memory_limit_mib = 512
+
+[expected]
+result = ["renderer-gone:page:normal", "page:24 canvases of 2048x2048 drawn for 60 frames", "not-done"]
+limitation = "隔離"

@@ -1,0 +1,4 @@
+# Frames of both sites made and removed in seven ways, two hundred each,
+# with frames that don't navigate themselves and that stay in the process
+# they start in: what the browser hears of each frame comes in order.
+page = "frame-churn-quiet.html"

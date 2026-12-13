@@ -1,0 +1,6 @@
+# Ten `BroadcastChannel` messages of 60 MiB, to six frames and four
+# workers in the page's own renderer: their contents don't cross a process.
+page = "broadcast-in-one-renderer.html"
+# Each message passes through the browser, as Chrome's do (whose browser
+# grows by 173 MiB here).
+memory_limit_mib = 384

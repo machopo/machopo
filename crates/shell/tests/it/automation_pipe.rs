@@ -1012,14 +1012,155 @@ fn discovery_tells_of_the_tabs() {
             json!({ "url": "about:crash" }),
         )
         .unwrap();
-    let crashed = browser.wait_for(|event| match &event.event {
-        EventKind::TargetCrashed { target_id, .. } => Some(target_id.clone()),
+    let (crashed, status, error_code, bad_message) = browser.wait_for(|event| match &event.event {
+        EventKind::TargetCrashed {
+            target_id,
+            status,
+            error_code,
+            bad_message,
+        } => Some((
+            target_id.clone(),
+            status.clone(),
+            *error_code,
+            bad_message.clone(),
+        )),
         _ => None,
     });
     assert_eq!(crashed, first.target_id);
+    // How it crashed, as Chrome tells it: it aborted.
+    assert_eq!(status, "crashed");
+    assert_eq!(bad_message, None);
+    #[cfg(unix)]
+    assert_eq!(error_code & 0x7F, 6, "SIGABRT: {error_code:#x}");
+    #[cfg(windows)]
+    assert_eq!(error_code, i64::from(0xC000_0409_u32.cast_signed()));
     // The tab stays, with its sad tab.
     let targets = browser.call(None, "Target.getTargets", json!({})).unwrap();
     assert_eq!(targets["targetInfos"].as_array().unwrap().len(), 1);
+    assert!(browser.end().success());
+}
+
+/// A frame of another site whose renderer has gone is told of as Chrome
+/// tells of it, with how it ended: `targetCrashed` while it is a target,
+/// then `targetDestroyed` (here it is no target any more). The tab goes
+/// on. Its renderer is killed from outside, as the system's out-of-memory
+/// killer or a person would. One that stops being a target for another
+/// reason (its document went to its parent's renderer) isn't said to have
+/// crashed.
+#[test]
+fn a_frames_renderer_that_goes_is_told_of_with_how() {
+    let server = server(&[
+        (
+            "/",
+            Route::ok("text/html", "<!DOCTYPE html><title>Top</title>"),
+        ),
+        (
+            "/child",
+            Route::ok("text/html", "<!DOCTYPE html><title>Child</title>"),
+        ),
+    ]);
+    let mut browser = Browser::start();
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let before = renderer_pids(&mut browser);
+    assert_eq!(before.len(), 1, "{before:?}");
+    browser
+        .call(
+            None,
+            "Target.setDiscoverTargets",
+            json!({ "discover": true }),
+        )
+        .unwrap();
+    // Two frames of the other site, in one renderer of theirs.
+    let child = other_site(&server, "/child");
+    browser
+        .call(
+            Some(&session),
+            "Runtime.evaluate",
+            json!({ "expression": format!(
+                "for (const id of ['a', 'b']) {{ const f = document.createElement('iframe'); \
+                 f.id = id; f.src = '{child}'; document.body.append(f); }}"
+            ) }),
+        )
+        .unwrap();
+    let mut created = Vec::new();
+    while created.len() < 2 {
+        created.push(browser.wait_for(|event| match &event.event {
+            EventKind::TargetCreated { target_info } if target_info.kind == "iframe" => {
+                Some(target_info.target_id.clone())
+            }
+            _ => None,
+        }));
+    }
+    let others: Vec<u64> = renderer_pids(&mut browser)
+        .into_iter()
+        .filter(|pid| !before.contains(pid))
+        .collect();
+    assert_eq!(others.len(), 1, "{others:?}");
+    let pid = others[0];
+    // One goes to the top's site, and so to its renderer.
+    let home = server.url("/child");
+    browser
+        .call(
+            Some(&session),
+            "Runtime.evaluate",
+            json!({ "expression": format!("b.src = '{home}'") }),
+        )
+        .unwrap();
+    let left = browser.wait_for(|event| match &event.event {
+        EventKind::TargetDestroyed { target_id } => Some(target_id.clone()),
+        EventKind::TargetCrashed { .. } => panic!("it didn't crash"),
+        _ => None,
+    });
+    let frame = created
+        .into_iter()
+        .find(|id| *id != left)
+        .expect("the other frame");
+    #[cfg(unix)]
+    let killed = Process::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+    #[cfg(windows)]
+    let killed = Process::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .status();
+    assert!(killed.unwrap().success());
+    let (status, error_code, bad_message) = browser.wait_for(|event| match &event.event {
+        EventKind::TargetCrashed {
+            target_id,
+            status,
+            error_code,
+            bad_message,
+        } => {
+            assert_eq!(*target_id, frame, "only the frame's renderer has gone");
+            Some((status.clone(), *error_code, bad_message.clone()))
+        }
+        EventKind::TargetDestroyed { target_id } if *target_id == frame => {
+            panic!("destroyed before it was told it crashed")
+        }
+        _ => None,
+    });
+    assert_eq!(status, "killed");
+    assert_eq!(bad_message, None);
+    // SIGKILL's, or what `taskkill` ends a process with.
+    #[cfg(unix)]
+    assert_eq!(error_code, 9);
+    #[cfg(windows)]
+    assert_eq!(error_code, 1);
+    browser.wait_for(|event| match &event.event {
+        EventKind::TargetDestroyed { target_id } if *target_id == frame => Some(()),
+        _ => None,
+    });
+    // The tab's renderer answers.
+    let answer = browser
+        .call(
+            Some(&session),
+            "Runtime.evaluate",
+            json!({ "expression": "document.title" }),
+        )
+        .unwrap();
+    assert_eq!(answer["result"]["value"], "Top");
     assert!(browser.end().success());
 }
 

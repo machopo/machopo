@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>A long URL as the referrer</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  await expect('a fetch from a URL of 100 KiB', () => {
+    history.pushState(null, '', '?q=' + 'a'.repeat(100 * 1024));
+    return fetch('/tiny').then(response => response.text());
+  }, 'ok', 10);
+  done();
+})();
+</script>

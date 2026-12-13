@@ -1,0 +1,4 @@
+# A `ReadableStream` transferred to a frame of another site that never
+# reads it, with forty chunks of 16 MiB written: they stay with the writer,
+# not in the browser.
+page = "stream-to-another-renderer-unread.html"

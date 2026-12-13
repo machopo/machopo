@@ -1,0 +1,9 @@
+# `location.hash` of 16 MiB: the URL has no limit in the browser, which
+# holds it in several places, about 100 times over.
+page = "long-hash.html"
+# The page's URL is the browser's too (Chrome's grows by 136 MiB here).
+memory_limit_mib = 256
+
+[expected]
+result = ["browser-memory"]
+limitation = "隔離"

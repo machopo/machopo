@@ -1,0 +1,7 @@
+# A `<script>` of 200 MiB loading as the page navigates away: the browser
+# goes on taking the whole body for a renderer that no longer wants it.
+page = "script-left-behind.html"
+
+[expected]
+result = ["browser-memory"]
+limitation = "網路"

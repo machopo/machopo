@@ -1,0 +1,7 @@
+# A dedicated worker whose script is 200 MiB that stall before their last
+# byte, and one whose `importScripts` is: the browser holds both bodies.
+page = "worker-scripts-stalled.html"
+
+[expected]
+result = ["browser-memory"]
+limitation = "網路"

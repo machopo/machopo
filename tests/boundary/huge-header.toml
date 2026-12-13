@@ -1,0 +1,3 @@
+# A response whose one header is 256 MiB: the browser is to stop reading
+# it (machopo's after a few MiB).
+page = "huge-header.html"

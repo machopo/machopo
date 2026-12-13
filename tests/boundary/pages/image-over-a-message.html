@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<title>An image larger than a message</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // Zeros, not an image: `error`, once the browser has taken it all.
+  await expect('an image of 200 MiB settles', image(200), 'error', 10);
+  await expect('a small fetch afterwards', fetch('/tiny').then(response => response.text()), 'ok', 10);
+  done();
+})();
+</script>

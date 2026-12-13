@@ -1,0 +1,3 @@
+# A hundred writes to one `localStorage` key, heard in another tab whose
+# thread is busy for ten seconds: all hundred `storage` events arrive.
+page = "storage-events-to-another-tab.html"

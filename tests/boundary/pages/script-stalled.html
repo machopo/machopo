@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>A script that stalls</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // All but its last byte, and then nothing: it never loads, here or in
+  // Chrome; the browser is not to hold what came.
+  script(200, '&stall');
+  await sleep(3000);
+  done();
+})();
+</script>

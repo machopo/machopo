@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<title>Loads aborted</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // 200 MiB at 64 MiB a second, read; aborted as they come.
+  const controller = new AbortController();
+  const fetched = fetch('/big?mib=200&rate=64&n=' + Math.random(), { signal: controller.signal })
+    .then(response => response.arrayBuffer());
+  const xhr = new XMLHttpRequest();
+  xhr.responseType = 'arraybuffer';
+  const sent = new Promise(resolve => { xhr.onabort = () => resolve('abort'); xhr.onload = () => resolve('load'); });
+  xhr.open('GET', '/big?mib=200&rate=64&n=' + Math.random());
+  xhr.send();
+  await sleep(500);
+  controller.abort();
+  xhr.abort();
+  await expect('a fetch is aborted', fetched.then(() => 'read', error => error.name), 'AbortError', 5);
+  await expect('an XHR is aborted', sent, 'abort', 5);
+  await sleep(3000);
+  done();
+})();
+</script>

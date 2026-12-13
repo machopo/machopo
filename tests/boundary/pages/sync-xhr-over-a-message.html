@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<title>A synchronous XHR larger than a message</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  await expect('a synchronous XHR of 200 MiB', () => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', '/big?mib=200', false);
+    xhr.send();
+    return xhr.status;
+  }, '200', 10);
+  done();
+})();
+</script>

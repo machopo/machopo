@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>A long title</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const big = 'a'.repeat(25 * MIB);
+  for (let i = 0; i < 4; i++) document.title = big + i;
+  await expect('a title of 25 M characters reads back', document.title.length - 1, String(25 * MIB), 10);
+  await sleep(2000);
+  done();
+})();
+</script>

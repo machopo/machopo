@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<title>WebSocket messages not read</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  let got = 0;
+  const all = new Promise(resolve => {
+    for (let i = 0; i < 4; i++) {
+      const socket = new WebSocket(OTHER.replace('http', 'ws') + '/ws?mib=60');
+      socket.binaryType = 'arraybuffer';
+      socket.onmessage = () => { if (++got === 4) resolve('4'); };
+    }
+  });
+  // The page's thread busy while the messages come.
+  const until = performance.now() + 4000;
+  while (performance.now() < until);
+  await expect('4 WebSocket messages of 60 MiB', all, '4', 20);
+  done();
+})();
+</script>

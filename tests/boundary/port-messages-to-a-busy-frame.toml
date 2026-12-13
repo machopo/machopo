@@ -1,0 +1,6 @@
+# Forty `MessagePort` messages of 16 MiB to a frame of another site whose
+# thread is busy for ten seconds: they wait in its renderer, and all arrive.
+page = "port-messages-to-a-busy-frame.html"
+# What relaying big messages costs the browser, which doesn't grow with the
+# messages: about 134 MiB here (Chrome's 74).
+memory_limit_mib = 256

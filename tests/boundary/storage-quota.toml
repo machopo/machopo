@@ -1,0 +1,3 @@
+# A value of 8 M characters in `localStorage` and `sessionStorage`: each
+# area's quota refuses it.
+page = "storage-quota.html"

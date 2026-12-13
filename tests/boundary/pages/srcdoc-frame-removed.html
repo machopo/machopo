@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<title>A srcdoc frame removed</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const random = n => Math.floor(Math.random() * n);
+  await expect('frames of the other site given a srcdoc, then removed', async () => {
+    for (let i = 0; i < 1000; i++) {
+      const frame = document.createElement('iframe');
+      frame.src = OTHER + '/pages/quiet.html';
+      document.body.append(frame);
+      await sleep(random(15));
+      frame.srcdoc = '<p>srcdoc';
+      await sleep(random(30));
+      frame.remove();
+    }
+    return 'done';
+  }, 'done', 60);
+  done();
+})();
+</script>

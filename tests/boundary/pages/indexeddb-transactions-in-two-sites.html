@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<title>Transactions in two sites</title>
+<script src="/harness.js"></script>
+<body>
+<script src="transactions.js"></script>
+<script>
+(async () => {
+  const frame = document.createElement('iframe');
+  const message = want => new Promise(resolve => {
+    addEventListener('message', function heard(event) {
+      if (event.data === want) { removeEventListener('message', heard); resolve(); }
+    });
+  });
+  const ready = message('ready');
+  frame.src = OTHER + '/pages/indexeddb-transactions-frame.html';
+  document.body.append(frame);
+  await ready;
+  const finished = message('finished');
+  frame.contentWindow.postMessage('go', '*');
+  await expect('this site\'s 40 transactions', transactions(), '40 completed, 0 aborted', 20);
+  await finished;
+  done();
+})();
+</script>

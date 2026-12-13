@@ -1,0 +1,7 @@
+# A synchronous XHR of 200 MiB on a dedicated worker's thread: the worker
+# waits for good for the refused message; the page goes on.
+page = "worker-sync-xhr-over-a-message.html"
+
+[expected]
+result = ["page:a synchronous XHR of 200 MiB in a worker", "browser-memory"]
+limitation = "網路"

@@ -1,0 +1,7 @@
+# Forty `MessagePort` messages of 16 MiB to a frame of another site that
+# has the port and never starts it: what isn't read stays with the sender,
+# not in the browser.
+page = "port-messages-unread.html"
+# What relaying big messages costs the browser, which doesn't grow with the
+# messages: about 132 MiB here, and as much with eighty (Chrome's 73).
+memory_limit_mib = 256

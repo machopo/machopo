@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<title>Workers with WebSockets, ended at random</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const random = n => Math.floor(Math.random() * n);
+  const until = performance.now() + 8000;
+  while (performance.now() < until) {
+    const worker = new Worker('websocket-worker.js');
+    if (random(3) === 0) worker.onmessage = () => worker.terminate();
+    else setTimeout(() => worker.terminate(), random(12));
+    if (random(2)) await sleep(random(6));
+    else await sleep(0);
+  }
+  await sleep(1500);
+  await expect('a small fetch afterwards', fetch('/tiny').then(response => response.text()), 'ok', 10);
+  done();
+})();
+</script>

@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<title>localStorage churn</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const value = 'a'.repeat(1024 * 1024);
+  for (let i = 0; i < 100; i++) {
+    localStorage.setItem('k', value + i);
+    if (i % 25 === 24) await sleep(100);
+  }
+  await expect('one key written 100 times', localStorage.getItem('k').endsWith('99'), 'true', 10);
+  await sleep(2000);
+  done();
+})();
+</script>

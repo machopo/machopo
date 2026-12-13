@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<title>A long hash</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  location.hash = 'a'.repeat(16 * MIB);
+  const read = (location.hash.length - 1) / MIB;
+  await sleep(2000);
+  // A short URL again before the page reports: a request from a URL past
+  // 64 KiB is what another scenario is about.
+  location.hash = '';
+  await expect('a hash of 16 MiB reads back', read, '16', 10);
+  done();
+})();
+</script>

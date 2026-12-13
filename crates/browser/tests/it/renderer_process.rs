@@ -967,6 +967,10 @@ fn a_process_that_sends_what_no_renderer_does_is_killed() {
         );
         assert!(web_contents.is_crashed(), "{role}");
         assert_eq!(ended_by(&web_contents), Some(KILLED), "{role}");
+        // Why, for whoever watches the tab, kept with how it ended.
+        let exit = web_contents.crashed_info().expect("crashed");
+        assert_eq!(exit.bad_message, Some(reason), "{role}");
+        assert_eq!(Some(exit), web_contents.renderer_exit(), "{role}");
         assert_eq!(state_of(pid), None, "{role}: still there");
         assert_eq!(web_contents.renderer_pid(), None, "{role}");
         web_contents.shutdown();

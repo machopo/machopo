@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<title>Frame churn, the frames quiet</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const random = n => Math.floor(Math.random() * n);
+  const other = OTHER + '/pages/quiet.html';
+  const same = '/pages/quiet.html';
+  // Each way of making and removing a frame, two hundred times, with frames
+  // that don't navigate themselves.
+  const ways = {
+    'other site, removed at once': async frame => { frame.src = other; document.body.append(frame); frame.remove(); },
+    'same site, removed at once': async frame => { frame.src = same; document.body.append(frame); frame.remove(); },
+    'other site, removed soon': async frame => { frame.src = other; document.body.append(frame); await sleep(random(30)); frame.remove(); },
+    'same site, removed soon': async frame => { frame.src = same; document.body.append(frame); await sleep(random(30)); frame.remove(); },
+    'to the other site, then removed': async frame => {
+      frame.src = same; document.body.append(frame); await sleep(random(15));
+      frame.src = other; await sleep(random(30)); frame.remove();
+    },
+    'no source, removed at once': async frame => { document.body.append(frame); frame.remove(); },
+    'frames in a frame': async frame => {
+      frame.srcdoc = '<iframe src="' + other + '"></iframe><iframe src="' + same + '"></iframe>';
+      document.body.append(frame); await sleep(random(30)); frame.remove();
+    },
+  };
+  for (const [way, make] of Object.entries(ways)) {
+    await expect(way, async () => {
+      for (let i = 0; i < 200; i++) {
+        await make(document.createElement('iframe'));
+        if (i % 20 === 19) await sleep(5);
+      }
+      return 'done';
+    }, 'done', 60);
+  }
+  await sleep(1500);
+  await expect('a frame of the other site loads afterwards', new Promise(resolve => {
+    const frame = document.createElement('iframe');
+    frame.onload = () => resolve('load');
+    frame.src = other;
+    document.body.append(frame);
+  }), 'load', 10);
+  done();
+})();
+</script>

@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<title>A postMessage larger than a message</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const ready = message(window, data => data === 'ready');
+  const echo = await frame(OTHER + '/pages/echo.html');
+  await ready;
+  const answer = message(window, data => data !== 'ready');
+  echo.contentWindow.postMessage(new ArrayBuffer(200 * MIB), '*');
+  await expect('200 MiB posted to a frame of another site', answer.then(event => event.data), '200', 10);
+  done();
+})();
+</script>

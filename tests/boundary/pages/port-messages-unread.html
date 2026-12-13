@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<title>Port messages not read</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const unread = await frame(OTHER + '/pages/unread-frame.html');
+  const { port1, port2 } = new MessageChannel();
+  const ready = message(port1, data => data === 'ready');
+  unread.contentWindow.postMessage('port', '*', [port2]);
+  await ready;
+  for (let i = 0; i < 40; i++) port1.postMessage(new ArrayBuffer(16 * MIB));
+  await sleep(3000);
+  done();
+})();
+</script>

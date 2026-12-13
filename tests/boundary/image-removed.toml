@@ -1,0 +1,7 @@
+# An `<img>` of 200 MiB loading as the page drops it: the browser goes on
+# taking the whole body.
+page = "image-removed.html"
+
+[expected]
+result = ["browser-memory"]
+limitation = "網路"

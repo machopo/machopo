@@ -1,0 +1,8 @@
+# Forty `MessagePort` messages of 16 MiB queued for a port that then goes to
+# a frame of another site: 640 MiB at once is past what the renderer's
+# channel may have queued, so the renderer ends itself.
+page = "port-messages-queued.html"
+
+[expected]
+result = ["renderer-gone:page:normal", "page:40 messages of 16 MiB queued for a port that goes to another site", "not-done"]
+limitation = "隔離"

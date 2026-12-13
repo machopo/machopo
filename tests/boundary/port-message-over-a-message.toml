@@ -1,0 +1,8 @@
+# A `MessagePort` message of 200 MiB to a frame of another site: one past
+# 64 MiB stays in the message to the browser's port router, which is
+# refused as the renderer sends it.
+page = "port-message-over-a-message.html"
+
+[expected]
+result = ["page:200 MiB through a port to another site"]
+limitation = "網路"

@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<title>Many cookies</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const value = 'v'.repeat(4000);
+  for (let i = 0; i < 3000; i++) document.cookie = 'c' + i + '=' + value + '; path=/';
+  const big = 'a'.repeat(4 * MIB);
+  for (let i = 0; i < 10; i++) document.cookie = 'big' + i + '=' + big;
+  const kept = document.cookie.split('; ').length;
+  await expect('at most 180 cookies are kept', kept <= 180 ? 'bounded' : kept + ' kept', 'bounded', 10);
+  await sleep(2000);
+  done();
+})();
+</script>

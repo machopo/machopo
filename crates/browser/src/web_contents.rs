@@ -3173,6 +3173,25 @@ impl WebContents {
         self.frame_tree.root_host().crashed
     }
 
+    /// How the main frame's renderer ended, once it has (Chromium's
+    /// `WebContents::GetCrashedStatus` and `GetCrashedErrorCode`).
+    pub fn crashed_info(&self) -> Option<crate::ChildProcessTerminationInfo> {
+        let host = self.frame_tree.root_host();
+        host.crashed.then(|| host.exit.unwrap_or_default())
+    }
+
+    /// How the renderer of `frame` (a [`FrameTarget`]'s id) ended, once
+    /// it has and the frame shows that it is gone: what its DevTools target
+    /// is told as it stops being one (Chromium's
+    /// `RenderFrameDevToolsAgentHost::RenderProcessExited`). None for a
+    /// frame that is gone, or whose renderer is.
+    pub fn frame_crashed_info(&self, frame: &str) -> Option<crate::ChildProcessTerminationInfo> {
+        let node = DevToolsFrameToken::parse(frame)
+            .and_then(|token| self.frame_tree.node_of_devtools(token))?;
+        let host = self.frame_tree.host(node)?;
+        host.crashed.then(|| host.exit.unwrap_or_default())
+    }
+
     /// Whether another renderer has taken the tab's place since this was
     /// last asked (a navigation to another site, or the next after one
     /// had gone): the UI's state of the one before (its cursor, the
@@ -9312,7 +9331,7 @@ impl WebContents {
             "a renderer sent a bad message; ending it"
         );
         if let Some(host) = hosts.host_by_id_mut(renderer) {
-            host.kill();
+            host.kill_for_bad_message(reason);
         }
         self.renderer_gone_for(hosts, renderer);
     }
@@ -9377,6 +9396,11 @@ impl WebContents {
             })
             .collect();
 
+        // Read before any frame lets go of the host, which may then go.
+        let exit = hosts
+            .host_by_id(renderer)
+            .and_then(RenderProcessHost::exit)
+            .unwrap_or_default();
         let focused_before = self.frame_tree.focused_frame();
         let focused_crashed_ancestor = crashed_roots
             .iter()
@@ -9401,6 +9425,7 @@ impl WebContents {
                 .and_then(|parent| self.frame_tree.local_root_sink_of(parent));
             let release = if let Some(host) = self.frame_tree.host_mut(node) {
                 host.crashed = true;
+                host.exit = Some(exit);
                 let sink = host.frame_sink_id.take();
                 let local_token = host.local_token;
                 let is_local_root = host.is_local_root();
@@ -9478,6 +9503,10 @@ impl WebContents {
         let root = self.frame_tree.root();
         let root_local = self.frame_tree.root_local_token();
         let main_renderer = self.main_handle().id();
+        let exit = hosts
+            .host_by_id(main_renderer)
+            .and_then(RenderProcessHost::exit)
+            .unwrap_or_default();
         let remaining_proxies = self.frame_tree.all_proxies();
         let removed_children = self.frame_tree.remove_children_of(root);
         self.teardown_removed_nodes(hosts, removed_children);
@@ -9511,7 +9540,9 @@ impl WebContents {
                 });
             }
         }
-        self.frame_tree.root_host_mut().crashed = true;
+        let root_host = self.frame_tree.root_host_mut();
+        root_host.crashed = true;
+        root_host.exit = Some(exit);
         self.resize_ack_pending = None;
         if let Some((viewport_size, device_scale_factor)) = self.desired_resize.take() {
             self.visual_properties.viewport_size = viewport_size;

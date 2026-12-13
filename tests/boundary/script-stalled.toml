@@ -1,0 +1,7 @@
+# A `<script>` of 200 MiB whose server stops before its last byte: the
+# browser holds what came, waiting for the whole body.
+page = "script-stalled.html"
+
+[expected]
+result = ["browser-memory"]
+limitation = "網路"

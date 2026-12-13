@@ -105,7 +105,7 @@
 | 對跨網站的 iframe `postMessage` 200 MiB | `message`、`messageerror` 都不觸發 | iframe 收到 | 測 |
 | 經過 `MessagePort` 送 200 MiB 給別的 renderer | 兩邊的 `message`、`messageerror` 都不觸發（60、100 MiB 送得到） | 收到 | 測 |
 | 一個約 137 MiB 的 canvas（6,000×6,000，headless） | 帶著它的那則給 Viz 的訊息被丟掉（`a message the channel refused was dropped`，`kind` 是 `ToSink`），頁面照常跑 | — | 測 |
-| IndexedDB `put` 200 MiB | transaction 的 `complete`、`error`、`abort` 都不觸發（兩邊都有 64 MiB 的檢查，為什麼沒有報錯沒查） | 存進去 | 測 |
+| IndexedDB `put` 200 MiB | `put()` 當場丟出 `QuotaExceededError`（renderer 這一側 64 MiB 的檢查），請求有結果。盤點時記成「transaction 的 `complete`、`error`、`abort` 都不觸發」是測試頁面的錯：它在 `put()` 之後才設 transaction 的 handler，`put()` 一丟例外就沒設上（2026-12-13 照 RFC 0205 的壓力測試更正） | 存進去 | 測 |
 | `importScripts` 128 MiB 以上 | 沒測到（測試在前一步就卡住）；程式上那個等待沒有逾時 | 丟出 `NetworkError` | 讀 |
 | `blob:` 導覽 128 到 256 MiB | frame 永遠不 commit | — | 推 |
 | shared worker 的主 script 超過 128 MiB | worker 不啟動，也沒有 `error` | — | 推 |
@@ -315,7 +315,7 @@ renderer 送的是完整的文件 URL，沒有先截或先檢查。port 的那�
 
 renderer 的 compositor 把 frame 和像素交給 Browser 的 process 裡的 Viz。這一側原本就有檢查（`protocol::viz` 的 `check`、每個 client 和合計的 shared image 上限、tile 的記憶體由 Browser 分），40 種訊息裡 30 種沒有問題。
 
-**測過正常的**（debug build，headless）：1,500 個各有 `filter` 和 `opacity` 的元素、40 個 filter 函式、16,384×16,384 的 canvas、5,000 個合成層、100,000 px 見方的合成層、3,000 個小捲動區、把畫過的 canvas 的寬改成 9,000、blur 是 NaN 的 `drop-shadow`（算出來的值是 0）。
+**測過正常的**（debug build，headless）：1,500 個各有 `filter` 和 `opacity` 的元素（renderer 沒有被結束；之後在 ci build 上重跑（2026-12-13）時 5 個畫面 10 秒內畫不完，記進 `docs/limitations.md` 的「Compositor、layer 和 input」）、40 個 filter 函式、16,384×16,384 的 canvas、5,000 個合成層、100,000 px 見方的合成層、3,000 個小捲動區、把畫過的 canvas 的寬改成 9,000、blur 是 NaN 的 `drop-shadow`（算出來的值是 0）。
 
 **測到的問題**（已經列在上面各節）：
 
@@ -406,7 +406,7 @@ renderer 的 compositor 把 frame 和像素交給 Browser 的 process 裡的 Viz
 | 情況 | machopo | Chromium 158 |
 | --- | --- | --- |
 | 迴圈裡建立跨網站的 iframe、隨機移除，iframe 裡的頁面同時自己在兩個網站之間導覽（6 到 12 秒） | 14 次裡 10 次，主頁面的 renderer 在幾秒內被殺；理由看到 `DetachUnknownFrame`、`SrcdocOfUnknownFrame`、`CommitOfNoNavigation` | 12 秒建立 1,506 個，正常 |
-| 同樣的迴圈，iframe 裡的頁面不自己導覽（8 種變化，各 200 個） | 都正常 | — |
+| 同樣的迴圈，iframe 裡的頁面不自己導覽（8 種變化，各 200 個） | 都正常；之後在 ci build 上重跑（2026-12-13）：「把跨網站的 iframe 改成 `srcdoc` 再移除」那一種 11 次裡 2 次被殺（`DetachUnknownFrame`），改成 1,000 個是 4 次裡 3 次，另外 7 種都正常 | — |
 | 迴圈裡建立會開關 WebSocket 的 worker，隨機終止（8 秒） | 2 次裡 2 次，renderer 被殺，`InvalidWebSocketRequest` | 8 秒 1,909 個，正常 |
 | worker、shared worker、`fetch()` 加中止、blob URL、IndexedDB、port、`BroadcastChannel` 隨機建立和結束（10 秒，約一萬個操作） | 2 次都正常 | 正常 |
 
@@ -573,7 +573,6 @@ Firefox 現在的 `main` 已經沒有 socket process（process 的種類裡沒�
 - Firefox 和 WebKit 沒有實際跑（只讀了原始碼）。
 - 吞吐量和 IO thread 的佔用。
 - 很長的 URL 在 Browser 裡被複製到哪些地方；`window.name` 為什麼比 Chromium 多一倍。
-- IndexedDB 的 200 MiB 為什麼沒有報錯。
 - `localStorage` 的批次寫入之後 Browser 的記憶體會不會降（只看了 11 秒）。
 - 255 條 WebSocket 同時各拿一則訊息。
 - renderer 之間沒有測的：transfer 的 `ArrayBuffer`、`ImageBitmap`、`OffscreenCanvas`（跨 process 時是複製，另有 64 MiB 的檢查）；訊息裡帶著 blob；`window.name` 和 frame 的狀態複製給每個 proxy；對別的 process 的 frame 設很長的 `location`；shared worker 有很多個 client 時。

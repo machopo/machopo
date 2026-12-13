@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<title>A huge header</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // A response whose one header is 256 MiB: the browser is to give up on it.
+  const element = document.createElement('script');
+  const settled = new Promise(resolve => { element.onload = () => resolve('load'); element.onerror = () => resolve('error'); });
+  element.src = '/bigheader?mib=256';
+  document.body.append(element);
+  await expect('a script whose header is 256 MiB fails', settled, 'error', 20);
+  done();
+})();
+</script>

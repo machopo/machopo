@@ -1,0 +1,9 @@
+# Ten seconds of frames of both sites made, navigated, renamed, messaged
+# and removed at random, while half of them navigate themselves: messages
+# about a frame cross on the way, and the browser no longer knows the frame
+# one names when it gets it, and takes it for a bad message.
+page = "frame-churn.html"
+
+[expected]
+result = ["renderer-gone:page:killed:DetachUnknownFrame", "not-done"]
+limitation = "隔離"

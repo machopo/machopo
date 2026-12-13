@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<title>Fetches not read</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // Answered, but their bodies not read: what the browser holds is what a
+  // data pipe has room for, of the plain one and of the gzip one.
+  const plain = await fetch('/big?mib=200&n=' + Math.random());
+  const gzip = await fetch('/big?mib=200&gzip&n=' + Math.random());
+  window.kept = [plain, gzip];
+  await sleep(3000);
+  done();
+})();
+</script>
