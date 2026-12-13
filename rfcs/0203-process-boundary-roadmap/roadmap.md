@@ -77,7 +77,7 @@
 | 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 規則 |
 | --- | --- | --- | --- | --- | --- |
 | **E1** 編號和宣稱由 Browser 查 | 導入 renderer 宣稱（來源、URL、位置等）的包裝型別，要用就得經過檢查函式；IndexedDB 的 transaction 編號照 client 分開（一般的頁面就碰得到，不依賴前層，可提前單獨修）；導覽的編號要屬於送的 frame；DevTools 的 session 狀態和訊息只收 session 接著的那個 renderer 送的；`StorageEvent.url`、hit test 的座標、referrer、選單的位置對照 Browser 知道的；換網站時舊的 frame sink 有期限；現有的檢查裡沒有測試的每一個補上「假的 renderer 違反它」的測試 | M | K2（假的 renderer；IndexedDB 編號一項無依賴） | `browser`、`indexed_db`、`shell`、`protocol` | 8 |
-| **E3** 只給該看的 | 導入帶著別的來源資料的欄位包裝型別，送出前經過鎖過濾函式；歷史紀錄的 `history.state` 和 blob 只送給和那筆紀錄同來源的文件（一般的頁面就碰得到，不依賴前層，可提前單獨修）；frame 的名字和來源複製給誰、換網站時清不清；導覽每一次轉址的 URL 送不送給 commit 的 renderer；字型檔的編號和 `BeginFrame` 的計數照 renderer 分開 | S–M | 無 | `browser`、`protocol`、`viz` | 9 |
+| **[E3（RFC 0206）](../0206-cross-origin-data-filtering/README.md)** 只給該看的 | 導入帶著別的來源資料的欄位包裝型別（`OriginBound<T>`、`RedirectChain`），送出前經過來源／鎖過濾函式；歷史紀錄的 `history.state` 和 blob 只送給和那筆紀錄同來源的文件（含修復 `loaded_again` 與 `loaded_back` 二次外洩）；`CreateLocalRoot` 去前站 `origin`、COOP 與 `BrowsingInstanceSwap::Security` 先清 `window.name`，從 `FrameReplicationState` 移除他站 `origin` 與未用 `sandbox`（同 `BrowsingInstance` proxy 保留 `name`）；導覽轉址改於 Browser 計算固定大小 `RedirectSummary`（不送轉址 URL）；`frame-ancestors` 違規改由 Browser 直發 DevTools `Log.entryAdded`（移除 `ReportCspViolation`）；字型檔編號與 `BeginFrame` 等共用遞增計數器屬低度側通道，不拆表、記於 `docs/limitations.md` | S–M | 無 | `browser`、`protocol`、`renderer`、`dom`、`dom_api`、`shell` | 9 |
 
 合計約 9。
 
@@ -257,10 +257,7 @@ E3（與 E1 的 IndexedDB 編號一項皆無前置依賴，可提前單獨修）
 - 編號怎麼做到「提不到別人的」：Browser 的表照 `(renderer, 編號)` 查（現在 frame、loader、storage 是這樣），還是由 Browser 發猜不到的編號（Chromium 的 token）。看法：前者，renderer 自己數的編號不用改。
 - DevTools 的 session 狀態要不要讓 Browser 讀得懂（現在是原樣轉交），還是只限制誰能寫。
 
-**E3**
-
-- frame 的名字：Chromium 也把名字複製給 proxy（憑記憶，沒有對原始碼），要先確認再決定是不是缺口。
-- `history.state` 轉址到別的來源時清掉，照 HTML 規範的哪一步。
+**E3**（已於 2026-12-13 在 [RFC 0206](../0206-cross-origin-data-filtering/README.md) 確認全部決定：`1A`、`2A`、`3A+`、`4A`、`5A`、`6D`）
 
 ## 做完之後還留著的
 
