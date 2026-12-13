@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Tests of `bench.py ipc` (`ipc.py`): the cases' pages and bodies, what it
+makes of what a page posted, its reports, and each case run in machopo (the
+dev profile, headless; its renderers processes and threads) and Chrome for
+Testing, small.
+
+    python3 scripts/bench/ipc/ipc_test.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ipc  # noqa: E402
+import common  # noqa: E402  (beside ipc's folder: on the path ipc made)
+
+
+class PageTests(unittest.TestCase):
+    """What the server serves: each case's page, the frame, the bodies."""
+
+    def setUp(self):
+        self.server = ipc.Server()
+        self.addCleanup(self.server.close)
+
+    def get(self, path: str) -> tuple[int, bytes, str]:
+        try:
+            with urllib.request.urlopen(self.server.url(path)) as response:
+                return response.status, response.read(), response.headers["Content-Type"]
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, b"", ""
+
+    def test_each_case_is_a_page_of_its_own(self):
+        for case in ipc.CASES:
+            status, body, kind = self.get(f"/case/{case}")
+            self.assertEqual((status, kind), (200, "text/html; charset=utf-8"), case)
+            text = body.decode()
+            # Its own script, the harness, the place it posts to.
+            self.assertIn(f"<title>{case}</title>", text)
+            self.assertIn("async function main()", text)
+            self.assertIn(ipc.RESULTS_PATH, text)
+            self.assertNotIn("%(", text, case)
+        # The frame is another site's: the same server at `localhost`.
+        self.assertIn(f'"http://localhost:{self.server.port}/frame"',
+                      self.get("/case/post-message")[1].decode())
+        self.assertIn('parent.postMessage("ready", "*")', self.get("/frame")[1].decode())
+
+    def test_the_sizes_are_the_pages(self):
+        with mock.patch.object(ipc, "FETCH_BYTES", 1234), mock.patch.object(ipc, "ITERATIONS", 7), \
+                mock.patch.object(ipc, "WARMUP", 3):
+            text = self.get("/case/fetch-body")[1].decode()
+        self.assertIn("const N = 1234;", text)
+        self.assertIn("i < 3 + 7", text)
+        self.assertIn("if (i >= 3)", text)
+
+    def test_the_bodies_are_as_long_as_their_paths_say(self):
+        status, body, kind = self.get("/bytes/1000")
+        self.assertEqual((status, len(body), kind), (200, 1000, "application/octet-stream"))
+        status, body, kind = self.get("/script/1000?3")
+        self.assertEqual((status, len(body), kind), (200, 1000, "text/javascript"))
+        self.assertTrue(body.startswith(b"globalThis.ran = (globalThis.ran || 0) + 1;/*"), body[:60])
+        self.assertTrue(body.endswith(b"*/\n"))
+        self.assertEqual(body.count(b"*/"), 1)
+
+    def test_what_isnt_there(self):
+        for path in ("/case/nothing", "/bytes/many", "/script/", "/other", "/case/fetch-body/more"):
+            self.assertEqual(self.get(path)[0], 404, path)
+
+    def test_a_script_too_short_for_its_count(self):
+        with self.assertRaises(ValueError):
+            ipc.script_body(10)
+
+
+class ResultTests(unittest.TestCase):
+    """What a run gave, from what its page posted."""
+
+    def posted(self, value) -> dict:
+        return {"body": json.dumps(value).encode()}
+
+    def test_the_pages_values(self):
+        values = [float(i + 1) for i in range(ipc.ITERATIONS)]
+        self.assertEqual(ipc.result(self.posted({"values": values})), {"values": values})
+
+    def test_what_isnt_a_result(self):
+        n = ipc.ITERATIONS
+        for posted, error in (
+            ({"error": "Error: the frame got 0 bytes"}, "Error: the frame got 0 bytes"),
+            ({"values": [1.0] * (n - 1)}, f"not {n} values"),
+            # A value of 0: a time under the timer's resolution.
+            ({"values": [0] + [1.0] * (n - 1)}, f"not {n} values"),
+            ({"values": ["1"] * n}, f"not {n} values"),
+            ({}, f"not {n} values"),
+        ):
+            self.assertTrue(ipc.result(self.posted(posted))["error"].startswith(error), posted)
+        self.assertTrue(ipc.result({"body": b"<html>"})["error"].startswith("not JSON"))
+        self.assertEqual(ipc.result({"error": "no report in 120 s"}), {"error": "no report in 120 s"})
+
+
+class ReportTests(unittest.TestCase):
+    """The reports' tables."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        patch = mock.patch.object(ipc, "RESULTS", Path(folder.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.env = {"date": "2026-12-13", "machopo": "abc", "profile": "perf", "chrome": "152", "os": "Linux",
+                    "cpu": "a CPU", "power": "AC", "renderers": "processes of their own"}
+
+    def test_machopo_against_chrome(self):
+        by_case = {
+            # A rate: machopo half Chrome's, its time twice.
+            "fetch-body": {"machopo": [{"values": [100.0, 100.0]}, {"values": [100.0]}],
+                           "Chrome": [{"values": [200.0, 200.0, 200.0]}]},
+            # A time: machopo's a quarter of Chrome's.
+            "frame-round-trip": {"machopo": [{"values": [10.0]}], "Chrome": [{"values": [40.0]}]},
+            "post-message": {"machopo": [{"values": [1.0]}], "Chrome": [{"error": "no report in 120 s\nmore"}]},
+            "script": {"machopo": [], "Chrome": [{"values": [1.0]}]},
+        }
+        text = ipc.write_report(by_case, self.env, 2).read_text(encoding="utf-8")
+        self.assertIn("| Case | Unit | machopo | Chrome | machopo's time ÷ Chrome's |", text)
+        self.assertIn("| `fetch-body` | MiB/s | 100.0 | 200.0 | 2.00 |", text)
+        self.assertIn("| `frame-round-trip` | µs | 10.0 | 40.0 | 0.25 |", text)
+        self.assertIn("## Not compared\n\n- `post-message`: Chrome: no report in 120 s\n- `script`: machopo: not run",
+                      text)
+        self.assertIn("2 runs each", text)
+
+    def test_two_versions(self):
+        by_case = {"cookie-round-trip": {"against": [{"values": [20.0]}], "current": [{"values": [30.0]}]}}
+        with mock.patch.object(common, "versions_text", lambda rev: f"`against` is {rev}"):
+            text = ipc.write_compare_report("main", by_case, self.env, 1).read_text(encoding="utf-8")
+        self.assertIn("`against` is main", text)
+        self.assertIn("| Case | Unit | against | current | current's time ÷ against's |", text)
+        self.assertIn("| `cookie-round-trip` | µs | 20.0 | 30.0 | 1.50 |", text)
+
+    def test_a_median_and_its_interval(self):
+        values = [float(v) for v in range(1, 31)]
+        low, high = common.median_interval(values)
+        self.assertEqual(ipc.interval_text(values), f"15.5 ({ipc.number(low)}–{ipc.number(high)})")
+        self.assertEqual(ipc.interval_text([0.5]), "0.50")
+
+
+class CommandTests(unittest.TestCase):
+
+    def test_a_case_that_failed_fails_the_command(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        env = {"date": "2026-12-13", "machopo": "abc", "profile": "perf", "chrome": "152", "os": "Linux",
+               "cpu": "a CPU", "power": "AC", "renderers": "processes of their own"}
+        args = argparse.Namespace(cases="script", runs=1, timeout=1, against=None, single_process=False)
+        for got, status in (({"values": [1.0]}, 0), ({"error": "no report in 1 s"}, 1)):
+            by_case = {"script": {"machopo": [{"values": [1.0]}], "Chrome": [got]}}
+            with mock.patch.object(ipc, "RESULTS", Path(folder.name)), \
+                    mock.patch.object(common, "environment", lambda profile: dict(env)), \
+                    mock.patch.object(common, "chrome_binary", lambda: Path("chrome")), \
+                    mock.patch.object(common, "machopo_binary", lambda profile: Path("machopo")), \
+                    mock.patch.object(ipc, "run_cases", lambda *_: by_case), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ipc.cmd_ipc(args), status, got)
+            # Its runs are kept, whichever.
+            saved = json.loads((Path(folder.name) / "ipc.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["cases"], by_case)
+
+    def test_an_unknown_case(self):
+        args = argparse.Namespace(cases="fetch-body,nothing", runs=1, timeout=1, against=None, single_process=False)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(ipc.cmd_ipc(args), 2)
+        self.assertIn("no case nothing", out.getvalue())
+
+
+class RunTests(unittest.TestCase):
+    """Each case, small, in machopo (the dev build; its renderers processes
+    of their own, then threads) and Chrome for Testing."""
+
+    # Each iteration a millisecond or more: one of 0.1 ms (the timer's
+    # resolution) can be timed 0, which isn't a value.
+    SIZES = {"FETCH_BYTES": 1024 * 1024, "SCRIPT_BYTES": 1024 * 1024, "MESSAGE_BYTES": 4 * 1024 * 1024,
+             "ROUND_TRIPS": 50, "WAITS": 100, "WARMUP": 1, "ITERATIONS": 2}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.stack = contextlib.ExitStack()
+        folder = tempfile.mkdtemp(prefix="machopo-ipc-test-")
+        cls.stack.callback(shutil.rmtree, folder, ignore_errors=True)
+        cls.stack.enter_context(mock.patch.object(ipc, "RESULTS", Path(folder)))
+        for name, value in cls.SIZES.items():
+            cls.stack.enter_context(mock.patch.object(ipc, name, value))
+        cls.binary = common.machopo_binary("dev")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stack.close()
+
+    def run_all(self, sides: dict) -> dict:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return ipc.run_cases(list(ipc.CASES), sides, 1, 60)
+
+    def assert_values(self, by_case: dict, side: str):
+        for case, runs in by_case.items():
+            got = runs[side][0]
+            self.assertEqual(len(got.get("values", [])), 2, (case, side, got))
+
+    def test_each_case_in_machopo(self):
+        self.assert_values(self.run_all({"machopo": self.binary}), "machopo")
+
+    def test_each_case_with_machopos_renderers_threads(self):
+        with mock.patch.object(common, "SINGLE_PROCESS", True):
+            self.assert_values(self.run_all({"machopo": self.binary}), "machopo")
+
+    def test_each_case_in_chrome(self):
+        if not common.chrome_path().exists():
+            self.skipTest("no Chrome for Testing yet: `bench.py speedometer` downloads it")
+        self.assert_values(self.run_all({"Chrome": None}), "Chrome")
+
+    def test_a_crossing_gone_wrong_is_an_error(self):
+        # The frame answers -1 to everything, the bodies are a byte short,
+        # the script doesn't count its run: each case says so, not a number.
+        frame = ('<!DOCTYPE html><script>addEventListener("message", () => parent.postMessage(-1, "*")); '
+                 'parent.postMessage("ready", "*")</script>')
+        get = ipc.Server.get
+
+        def wrong(server, path):
+            body, kind = get(server, path)
+            if path.startswith("/bytes/"):
+                body = body[:-1]
+            elif path.startswith("/script/"):
+                body = body.replace(b"+ 1;", b"+ 0;", 1)
+            return body, kind
+
+        cases = ["fetch-body", "script", "frame-round-trip", "post-message"]
+        with mock.patch.object(ipc, "FRAME", frame), mock.patch.object(ipc.Server, "get", wrong), \
+                contextlib.redirect_stdout(io.StringIO()):
+            by_case = ipc.run_cases(cases, {"machopo": self.binary}, 1, 60)
+        n = self.SIZES["FETCH_BYTES"]
+        for case, error in (("fetch-body", f"Error: {n - 1} bytes, not {n}"),
+                            ("script", "Error: the script ran 0 times, not 1"),
+                            ("frame-round-trip", "Error: answered -1, not 0"),
+                            ("post-message", f"Error: the frame got -1 bytes, not {self.SIZES['MESSAGE_BYTES']}")):
+            got = by_case[case]["machopo"][0]
+            self.assertTrue(got.get("error", "").startswith(error), (case, got))
+
+    def test_a_cookie_read_back_otherwise_is_an_error(self):
+        # Another cookie the page has: what it reads isn't what it wrote.
+        script = ipc.SCRIPTS["cookie-round-trip"].replace(
+            "async function setup() {}", "async function setup() { document.cookie = 'other=1'; }")
+        with mock.patch.dict(ipc.SCRIPTS, {"cookie-round-trip": script}), contextlib.redirect_stdout(io.StringIO()):
+            by_case = ipc.run_cases(["cookie-round-trip"], {"machopo": self.binary}, 1, 60)
+        got = by_case["cookie-round-trip"]["machopo"][0]
+        self.assertTrue(got.get("error", "").startswith("Error: read other=1; ipc=0-0, not ipc=0-0"), got)
+
+if __name__ == "__main__":
+    unittest.main()

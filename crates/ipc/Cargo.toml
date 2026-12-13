@@ -26,6 +26,9 @@ memmap2.workspace = true
 postcard.workspace = true
 serde.workspace = true
 tokio.workspace = true
+# Each copy of a message's bytes is a span of the trace, when one is
+# taken (`src/trace.rs`).
+tracing.workspace = true
 # Verus's `verus!` and its specs, erased in a plain build: `src/core/fit.rs`
 # is proved (`python3 scripts/test.py ipc verus`).
 vstd.workspace = true

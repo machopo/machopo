@@ -23,3 +23,5 @@ serde_json.workspace = true
 site.workspace = true
 # A message its channel refused is said so where it is dropped.
 tracing.workspace = true
+# Each message sent is a span of the trace, named by it.
+trace_event.workspace = true

@@ -11,6 +11,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use gfx::PointF;
 use protocol::LocalFrameToken;
 use protocol::control_channel::{BrowserSender, ChannelLink, send_over, to_renderer};
+use protocol::message_name::Named;
 use protocol::renderer::{CompositorMsg, Routed};
 
 use crate::begin_frame_observers::{BeginFrameRegistrar, ObserverOp};
@@ -83,6 +84,18 @@ impl CompositorSender {
     /// Fails once the compositor thread has gone, or the way to it; the
     /// message is dropped.
     pub fn send(
+        &self,
+        local_root: Option<LocalFrameToken>,
+        msg: CompositorMsg,
+    ) -> Result<(), CompositorGone> {
+        let _span = trace_event::trace_event!("Send", message = %Named(&msg));
+        self.deliver(local_root, msg)
+    }
+
+    /// [`send`](Self::send), for the renderer's IO thread: a message the
+    /// browser or Viz sent, which has crossed already (its trace has it
+    /// sent once), to the compositor thread.
+    pub fn deliver(
         &self,
         local_root: Option<LocalFrameToken>,
         msg: CompositorMsg,
@@ -278,6 +291,13 @@ impl CompositorRunner {
                         },
                     }
                 }
+            };
+            // A message from the browser or Viz, as the thread takes it.
+            let _span = match &task {
+                CompositorTask::External(routed) => {
+                    trace_event::trace_event!("Receive", message = %Named(&routed.msg))
+                }
+                _ => None,
             };
             match task {
                 CompositorTask::Initialize(token, impl_side) => {

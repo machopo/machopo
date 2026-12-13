@@ -14,6 +14,7 @@ use ipc::platform::Channel;
 use net::{AtRedirects, BlobPartition, LoadHandle, NetworkContext, UrlLoaderClient};
 use protocol::control_channel::{self, ChannelLink, send_over, to_browser, to_renderer};
 use protocol::input::InputEvent;
+use protocol::message_name::Named;
 use protocol::network::{
     CompletionStatus, LoadResult, NetError, NetErrorCode, RedirectInfo, RequestDestination,
     ResourceRequest, ResponseHead, TrustedParams,
@@ -326,6 +327,7 @@ impl Handler<Channel> for ChannelHost {
             }
             to_browser::FRAME_SINK => {
                 let to_sink = message.decode::<ToSink>()?;
+                let _span = trace_event::trace_event!("Receive", message = %Named(&to_sink.msg));
                 // Checked here, as it is read, as Chromium's mojo traits
                 // check a frame: what can't be right is the renderer's bad
                 // message, and Viz never has it. Embedded child surfaces must
@@ -2875,6 +2877,9 @@ impl IoThreadHost {
 
     /// A message from the renderer.
     fn on_message(&mut self, routed: Routed<RendererHostMsg>) {
+        // Each of the renderer's messages, as this thread takes it (the
+        // first thread of the browser's to).
+        let _span = trace_event::trace_event!("Receive", message = %Named(&routed.msg));
         let Routed { local_root, msg } = routed;
         let renderer = RendererId(self.renderer_id);
         let msg = match msg {

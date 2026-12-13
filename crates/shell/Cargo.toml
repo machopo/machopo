@@ -53,6 +53,7 @@ winit.workspace = true
 wgpu.workspace = true
 png.workspace = true
 tracing.workspace = true
+trace_event.workspace = true
 crossbeam-channel.workspace = true
 tracing-subscriber.workspace = true
 tracing-log.workspace = true
@@ -99,3 +100,6 @@ base.workspace = true
 # (only test builds have the feature).
 mimalloc = { workspace = true, features = ["extended"] }
 driver.workspace = true
+# The system's fonts as the browser has them, for the test that counts what
+# a renderer asks of them.
+text.workspace = true

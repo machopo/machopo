@@ -20,6 +20,7 @@ use base::sequence_manager::{QueuePriority, SequenceManager, Spec};
 use compositor::{CompositorReceiver, CompositorSender, ToMainThread};
 use dom_api::{DevToolsInterrupter, DevToolsQueued, PlatformTaskPriority};
 use protocol::control_channel::{ChannelLink, send_over, to_renderer};
+use protocol::message_name::Named;
 use protocol::renderer::{RendererMsg, Routed};
 use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerToken};
 
@@ -866,6 +867,9 @@ impl MainThreadScheduler {
         local_root: Option<LocalFrameToken>,
         send: impl FnOnce(u64),
     ) -> Option<RendererMsg> {
+        // The whole of the wait, with the message sent in it: what the
+        // tests that count the main thread's waits for the browser count.
+        let _span = trace_event::trace_event!("SyncCall");
         let id = self.call_ids.0.get_next();
         send(id);
         self.state.sync_wait(id, |extra| {
@@ -1078,6 +1082,18 @@ impl RendererSender {
     /// Fails once the main thread has gone, or the way to it; the message
     /// is dropped.
     pub fn send(
+        &self,
+        local_root: Option<LocalFrameToken>,
+        msg: RendererMsg,
+    ) -> Result<(), RendererGone> {
+        let _span = trace_event::trace_event!("Send", message = %Named(&msg));
+        self.deliver(local_root, msg)
+    }
+
+    /// [`send`](Self::send), for the renderer's IO thread: a message the
+    /// browser sent, which has crossed already (its trace has it sent
+    /// once), to the thread it is for.
+    pub(crate) fn deliver(
         &self,
         local_root: Option<LocalFrameToken>,
         msg: RendererMsg,

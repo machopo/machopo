@@ -206,6 +206,7 @@ impl SharedBuffer {
         if !within {
             return false;
         }
+        let _copy = crate::trace::copy_span!("ipc::CopyFromSharedBuffer", into.len());
         match &self.0 {
             Repr::Own(bytes) => {
                 let from = bytes.get(offset..).and_then(|rest| rest.get(..into.len()));
@@ -255,10 +256,14 @@ impl SharedBuffer {
     /// written (a GPU's mapped buffer, which gives no slice to copy
     /// into). `None` wherever [`SharedBuffer::copy_to`] copies nothing.
     pub fn chunks<const N: usize>(&self, offset: usize, count: usize) -> Option<Chunks<'_, N>> {
-        let end = count.checked_mul(N)?.checked_add(offset)?;
+        let len = count.checked_mul(N)?;
+        let end = len.checked_add(offset)?;
         if end > self.len() {
             return None;
         }
+        // Copied as the runs are taken, after this: the span counts the
+        // copy, not its time.
+        let _copy = crate::trace::copy_span!("ipc::CopyFromSharedBuffer", len);
         match &self.0 {
             Repr::Own(bytes) => {
                 let (chunks, _) = bytes.get(offset..end)?.as_chunks::<N>();

@@ -9,6 +9,7 @@ its results in `target/bench/<name>/`.
     python scripts/bench.py calls [--cases firstChild,...]  # what one DOM call costs from JS, in instructions
     python scripts/bench.py census blink-perf [--dirs bindings,dom] | speedometer  # what each binding call makes: scopes, roots, operations, counted
     python scripts/bench.py gc [--heaps gc,gc-parallel,v8]  # the GC microbenchmarks on the gc crate's heap and V8's: pauses, GC time, memory
+    python scripts/bench.py ipc [--cases fetch-body,...] [--against REV]  # what crosses machopo's process boundary, how fast: against Chrome (or another machopo)
 
 Standard library only. Every command exits non-zero on failure.
 """
@@ -199,6 +200,28 @@ def main() -> int:
                     "this run leaves out go in the report next to this run's, marked (baseline)")
     gc.set_defaults(func=cmd_gc)
 
+    ipc = sub.add_parser(
+        "ipc",
+        help="how fast what crosses machopo's process boundary crosses it, in machopo and Chrome for Testing: "
+        "a large fetch() body, a script (not streamed), a small message's round trip to a frame of another site, "
+        "a cookie written and read back, a large postMessage (target/bench/ipc/ipc.md)",
+    )
+    ipc.add_argument("--cases", help="only these (comma-separated): fetch-body, script, frame-round-trip, "
+                     "cookie-round-trip, post-message")
+    ipc.add_argument("--runs", type=int, default=3, help="how many times each browser runs each case, taking turns "
+                     "(default 3)")
+    ipc.add_argument("--timeout", type=float, default=120, help="how long a case may take, s (default 120)")
+    ipc.add_argument(
+        "--against",
+        metavar="REV",
+        help="machopo at this commit (checked out in ../machopo-against, built into target/against; it must pin "
+        "../third_party alike) and the working tree's, instead of Chrome: target/bench/ipc/compare.md",
+    )
+    ipc.add_argument("--single-process", action="store_true",
+                     help="each tab's renderer threads of machopo's own process (machopo's --single-process), not "
+                     "the process of its own it is by default; with --against, for a version that takes it")
+    ipc.set_defaults(func=cmd_ipc)
+
     args = parser.parse_args()
     return args.func(args)
 
@@ -236,6 +259,13 @@ def cmd_gc(args: argparse.Namespace) -> int:
     import gc_bench
 
     return gc_bench.cmd_gc(args)
+
+
+def cmd_ipc(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(BENCH / "ipc"))
+    import ipc
+
+    return ipc.cmd_ipc(args)
 
 
 def cmd_raster(args: argparse.Namespace) -> int:

@@ -1,7 +1,7 @@
 ---
 name: machopo-benchmarks
 description: >-
-  執行或解讀 Speedometer、blink-perf、raster、calls、census、gc 等效能基準測試，
+  執行或解讀 Speedometer、blink-perf、raster、ipc、calls、census、gc 等效能基準測試，
   或修改 renderer 啟動、`MACHOPO_TRACE`、`base::census`、automation pipe 的 CDP 方法時使用。
 ---
 
@@ -13,6 +13,7 @@ description: >-
 
 - **Speedometer（`bench.py speedometer`）與 `blink-perf` 平常不量，只在使用者明確要求時跑**：RFC 的測試計畫也不排量測。
 - 動到 binding 或每次呼叫 DOM 都會走到的路時，該段結束跑一次 `python3 scripts/bench.py calls`（Linux）比對每次呼叫的指令數。
+- 改動 process 邊界的傳輸（`ipc`、`protocol` 的送和收、loader 怎麼把 body 交給 renderer）的 RFC，驗收時跑一次 `python3 scripts/bench.py ipc --against <改之前的 commit>`，在同一台機器上和改之前比吞吐量和延遲。
 - 比較兩個版本（`--against REV`）時，確保 `REV` 的 `third_party.toml` 和工作目錄一致，且不要共用同一個 `target/` 目錄。
 - Windows 上跑 Speedometer 完要先核對 Chrome 的總時間，排除 Chrome 偶發整段變慢的異常（見 `docs/benchmarks.md`）。
 - 量到的正式數字記在對應 RFC 的 `progress.md`。
@@ -32,4 +33,5 @@ python3 scripts/bench/speedometer/speedometer_test.py
 python3 scripts/bench/blink_perf/blink_perf_test.py
 python3 scripts/bench/raster/raster_test.py
 python3 scripts/bench/census/census_test.py
+python3 scripts/bench/ipc/ipc_test.py
 ```

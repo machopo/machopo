@@ -12,6 +12,7 @@
 | `docs/testing.md` | 測試的種類和跑法、寫測試時避開不穩定、CI、快取和增量的交叉檢查、mutation test 的做法、工具和跑法、測試和建置用的環境變數 | 某次工作的測試結果和數字、守不住的地方（`docs/test-gaps.md`）、效能的量測（`docs/benchmarks.md`） |
 | `docs/test-gaps.md` | **測試守不住的地方**：只靠審查、只做過手動確認、缺少的工具、還沒補的測試空缺、沒有計數守著的優化（各附之後怎麼處理），等價的 mutation。只放目前仍然成立的 | 解決了的、某次工作當時發生了什麼 |
 | `docs/benchmarks.md` | 效能的量測：benchmark 工具（`bench.py`）的用法、雜訊、怎麼讀數字、比較兩個版本 | 某次量到的數字（寫在那份 RFC 的 `progress.md`） |
+| `docs/hot-paths.md` | 熱路徑：renderer 和 Browser、Viz、network service 之間常走的每一條路（子資源、畫面、輸入事件、renderer 之間的訊息、renderer 停下來等 Browser 的每一個地方）送幾則訊息、經過哪幾條 thread、大的內容複製幾次、會不會同步等，Chromium 怎麼走同一條路，哪個測試數著 | 吞吐量和時間（`docs/benchmarks.md` 的工具，數字在 RFC 的 `progress.md`）、架構的其他部分（`docs/architecture.md`） |
 | `docs/performance-gaps.md` | 和 Chrome 的效能差在哪：最近一次分析的快照（日期、量法、各類工作多花多少、最熱的函式、對應的 blink_perf 頁）和可以開 RFC 的方向。重量時整份照新的結果改寫；某個方向做完時重量、改寫那一節 | 每次量測的紀錄（寫在 Speedometer 量測工具那份 RFC 的 `progress.md`）、怎麼量（`docs/benchmarks.md`） |
 | `rfcs/` 底下的 RFC（每份一個資料夾，範本是 `rfcs/0000-template/`） | 一個功能或一個要先比較選項的設計：目標、比較過的做法和理由、架構、已決定的事項。`README.md` 是 RFC 本身，`details.md` 放細節，開始實作之後加上 `progress.md`。流程、狀態和索引見 `rfcs/README.md` | `README.md` 和 `details.md` 不放進度和測試結果 |
 | RFC 的 `progress.md` | 實作的進度：每一步的狀態、驗收（測了什麼、怎麼驗證）、做過的檢查（mutation test、手動確認、找到的 bug、不穩定的測試）、測試數字 | 設計理由、目前仍然成立的限制（寫在 `docs/limitations.md`） |

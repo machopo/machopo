@@ -99,7 +99,7 @@ impl Browser {
         Self::start_headless_or_not(true, true, wrapper, args, &[], stderr)
     }
 
-    fn start_headless_or_not(
+    pub(crate) fn start_headless_or_not(
         headless: bool,
         test_fonts: bool,
         wrapper: &[&str],

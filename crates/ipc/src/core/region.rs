@@ -296,6 +296,7 @@ impl<M: Memory> Pool<M> {
     /// no free one is long enough.
     pub fn put(&mut self, bytes: &[u8]) -> Option<u32> {
         let i = best_fit(&self.slots, bytes.len())?;
+        let _copy = crate::trace::copy_span!("ipc::CopyToRegion", bytes.len());
         let (number, memory) = self.regions.get(i)?;
         debug_assert!(bytes.len() <= memory.len());
         // SAFETY: `best_fit` returns a slot whose length, the region's, is
@@ -315,6 +316,7 @@ impl<M: Memory> Pool<M> {
             return None;
         }
         let i = best_fit(&self.slots, len)?;
+        let _copy = crate::trace::copy_span!("ipc::CopyToRegion", len);
         let (number, memory) = self.regions.get(i)?;
         debug_assert!(len <= memory.len());
         // SAFETY: `best_fit` returns a slot whose length, the region's, is
@@ -445,6 +447,7 @@ impl<M: Memory> Table<M> {
         let memory = self.named(number, len)?;
         // `named` checked it against the region's length, a `usize`.
         let count = usize::try_from(len).unwrap_or(0);
+        let _copy = crate::trace::copy_span!("ipc::CopyFromRegion", count);
         into.reserve(count);
         let spare = into.spare_capacity_mut();
         debug_assert!(count <= spare.len());

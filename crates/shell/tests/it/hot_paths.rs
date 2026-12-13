@@ -1,0 +1,1018 @@
+//! The hot paths' numbers, counted in the trace: how many messages cross
+//! between the browser and a renderer, how many threads take each, how
+//! many times the renderer waits for the browser, and how many bytes are
+//! copied, for one load, frame or input event. Each test does one thing
+//! between two marks of the page's and counts what the traces of every
+//! process have between them (one clock: a renderer's marks and the
+//! browser's slices are on the same time line).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Stdio;
+
+use net::test_server::Route;
+use serde_json::json;
+
+use crate::automation_pipe::{Browser, script, server};
+use crate::trace::{BEGIN, INSTANT, Trace, renderer_files, trace_file};
+
+/// What one run counted between two marks: each slice of the counted
+/// kinds (`Send`, `Receive`, `SyncCall`, `ipc::Copy…`), by name, and on
+/// which thread.
+#[derive(Debug, Default)]
+struct Counted {
+    /// Each name and thread, with how many slices.
+    slices: BTreeMap<(String, String), usize>,
+}
+
+/// What a path's copies are counted in: `bytes`, called `name`.
+#[derive(Clone, Copy)]
+struct Unit(u64, &'static str);
+
+const KIB: Unit = Unit(1024, "KiB");
+const MIB: Unit = Unit(1024 * 1024, "MiB");
+/// A tile's pixels: 256 by 256, 4 bytes each.
+const TILES: Unit = Unit(256 * 256 * 4, "tiles");
+
+impl Counted {
+    /// The path's slices, each as `count name [thread]`, in order, but
+    /// the frame pipeline's messages unless `frames` (what a change on
+    /// the page shows costs a frame, which the frame's own test counts).
+    /// A copy is `n unit name [thread]`: how many `unit`s the thread
+    /// copied that way, to the nearest, of the copies of 1 KiB or more.
+    /// Every message's own bytes are copied into its frame (a few dozen
+    /// bytes, left out), a message around a body is longer or shorter as
+    /// its headers are, and a streamed body comes in as many pieces as
+    /// the network read it in.
+    fn lines(&self, frames: bool, unit: Unit) -> Vec<String> {
+        let Unit(size, unit) = unit;
+        let mut messages = BTreeMap::<String, usize>::new();
+        let mut copied = BTreeMap::<String, u64>::new();
+        for ((name, thread), &count) in &self.slices {
+            let frame = name.contains("CompositorFrameSinkMsg::")
+                || name.contains("CompositorMsg::BeginFrame")
+                || name.contains("CompositorMsg::SharedImagePixelsReturned");
+            if frame && !frames {
+                continue;
+            }
+            let Some((copy, bytes)) = name
+                .strip_prefix("ipc::Copy")
+                .and_then(|copy| copy.rsplit_once(' '))
+            else {
+                *messages.entry(format!("{name} [{thread}]")).or_default() += count;
+                continue;
+            };
+            let bytes: u64 = bytes.parse().unwrap();
+            if bytes >= 1024 {
+                *copied
+                    .entry(format!("ipc::Copy{copy} [{thread}]"))
+                    .or_default() += bytes * count as u64;
+            }
+        }
+        let messages = messages
+            .into_iter()
+            .map(|(line, count)| (line.clone(), format!("{count} {line}")));
+        let copied = copied.into_iter().filter_map(|(line, bytes)| {
+            let units = (bytes + size / 2) / size;
+            (units > 0).then(|| (line.clone(), format!("{units} {unit} {line}")))
+        });
+        let mut lines: Vec<(String, String)> = messages.chain(copied).collect();
+        lines.sort();
+        lines.into_iter().map(|(_, line)| line).collect()
+    }
+}
+
+/// Where a page's mark is on the trace's time line. A mark's time is
+/// the page's (`performance.now()`, coarsened to 100 µs with jitter, as
+/// the spec has it), not exact: a test either leaves a few quiet
+/// milliseconds between a mark and what it counts, or has the mark
+/// stand for the start of the slice named `snap` it was made in, on the
+/// same thread (the main frame whose `requestAnimationFrame` made it).
+#[derive(Clone, Copy)]
+enum Edge<'a> {
+    Mark(&'a str),
+    Snapped { mark: &'a str, snap: &'a str },
+}
+
+/// What the traces machopo wrote beside `file` (the browser's, and each
+/// renderer process's) have between `from` and `to`: each counted slice
+/// that begins there. The automation's own messages (`WebDriver…`,
+/// `DevTools…`), which drive the test, are no path's and aren't counted.
+fn between(file: &Path, from: Edge<'_>, to: Edge<'_>) -> Counted {
+    let mut traces = vec![Trace::read(
+        &std::fs::read(file).expect("the browser's trace"),
+    )];
+    for renderer in renderer_files(file) {
+        traces.push(Trace::read(&std::fs::read(renderer).unwrap()));
+    }
+    let time = |edge: Edge<'_>| {
+        let name = match edge {
+            Edge::Mark(name) | Edge::Snapped { mark: name, .. } => name,
+        };
+        let (trace, mark) = traces
+            .iter()
+            .flat_map(|trace| trace.events.iter().map(move |event| (trace, event)))
+            .filter(|(_, event)| event.kind == INSTANT && event.name == name)
+            .max_by_key(|(_, event)| event.time)
+            .unwrap_or_else(|| panic!("no mark {name}"));
+        let Edge::Snapped { snap, .. } = edge else {
+            return mark.time;
+        };
+        // The last such slice on the mark's thread to begin before it: a
+        // mark is at most a resolution off, and the slices are a frame
+        // apart.
+        trace
+            .events
+            .iter()
+            .filter(|event| event.kind == BEGIN && event.name == snap && event.track == mark.track)
+            .map(|event| event.time)
+            .filter(|&time| time <= mark.time + 100_000)
+            .max()
+            .unwrap_or_else(|| panic!("no {snap} before the mark {name}"))
+    };
+    let (from, to) = (time(from), time(to));
+    assert!(from <= to);
+    let mut counted = Counted::default();
+    for trace in &traces {
+        for event in &trace.events {
+            let counts = ["Send ", "Receive ", "SyncCall", "ipc::Copy"]
+                .iter()
+                .any(|kind| event.name.starts_with(kind));
+            let automation = event.name.contains("WebDriver") || event.name.contains("DevTools");
+            if event.kind != BEGIN || !counts || automation || event.time < from || event.time >= to
+            {
+                continue;
+            }
+            let thread = event
+                .track
+                .and_then(|track| trace.tracks.get(&track))
+                .and_then(|track| track.thread.clone())
+                .unwrap_or_default();
+            *counted
+                .slices
+                .entry((event.name.clone(), thread))
+                .or_default() += 1;
+        }
+    }
+    counted
+}
+
+/// Which fonts machopo has: the built-in test fonts (every other test's,
+/// which the renderer has itself), or the system's, which it asks the
+/// browser for.
+#[derive(Clone, Copy, PartialEq)]
+enum Fonts {
+    Test,
+    System,
+}
+
+/// Runs machopo with `args`, traced, on a page of `routes` at `path`,
+/// and has `run` drive it once the page has loaded: what is counted
+/// between the page's marks `before` and `after`.
+fn count_with(
+    name: &str,
+    args: &[&str],
+    routes: &[(&str, Route)],
+    path: &str,
+    edges: (Edge<'_>, Edge<'_>),
+    run: impl FnOnce(&mut Browser, &str),
+) -> Counted {
+    count_in(Fonts::Test, name, args, routes, path, edges, run)
+}
+
+/// [`count_with`], with `fonts`.
+fn count_in(
+    fonts: Fonts,
+    name: &str,
+    args: &[&str],
+    routes: &[(&str, Route)],
+    path: &str,
+    edges: (Edge<'_>, Edge<'_>),
+    run: impl FnOnce(&mut Browser, &str),
+) -> Counted {
+    let server = server(routes);
+    let file = trace_file(name);
+    let mut browser = Browser::start_headless_or_not(
+        true,
+        fonts == Fonts::Test,
+        &[],
+        args,
+        &[("MACHOPO_TRACE", file.as_os_str())],
+        Stdio::null(),
+    );
+    let session = browser.attach();
+    browser.navigate(&session, &server.url(path));
+    // The page's first frames are drawn: none of them is counted.
+    browser.drawn(&session);
+    run(&mut browser, &session);
+    assert!(browser.end().success());
+    between(&file, edges.0, edges.1)
+}
+
+/// [`count_with`], running `body` (a promise, waited for) in the page.
+fn count(
+    name: &str,
+    args: &[&str],
+    routes: &[(&str, Route)],
+    path: &str,
+    edges: (Edge<'_>, Edge<'_>),
+    body: &str,
+) -> Counted {
+    count_with(name, args, routes, path, edges, |browser, session| {
+        script(browser, session, body, json!([])).expect("the page's part ran");
+    })
+}
+
+/// The renderer as a process of its own (`machopo`'s default), and as
+/// threads of the browser's.
+const PROCESS: &[&str] = &["--process-per-tab"];
+const THREADS: &[&str] = &["--single-process"];
+
+/// A page's part (`body`, which may `await`) between the marks `before`
+/// and `after`, with a few quiet milliseconds between each mark and it.
+fn between_marks(body: &str) -> String {
+    between_marks_after("", body)
+}
+
+/// [`between_marks`], after `setup` (which may `await`, and declare what
+/// `body` uses).
+fn between_marks_after(setup: &str, body: &str) -> String {
+    format!(
+        "return new Promise(async resolve => {{
+            {setup};
+            performance.mark('before');
+            setTimeout(async () => {{
+                {body};
+                setTimeout(() => {{
+                    performance.mark('after');
+                    resolve(true);
+                }}, 5);
+            }}, 5);
+        }});"
+    )
+}
+
+/// The page's marks `before` and `after`.
+const MARKS: (Edge<'_>, Edge<'_>) = (Edge::Mark("before"), Edge::Mark("after"));
+
+/// A classic script of 1 KiB the page adds: a request, and its answer
+/// with the whole body (a script's isn't streamed). The request stops at
+/// the browser's IO thread; the answer comes from the network service's
+/// thread, and the renderer's IO thread hands it to the main thread.
+/// Across processes the body is copied three times: into the message,
+/// into its frame, and out of the frame; within one, not at all.
+#[test]
+fn a_small_script() {
+    let routes = [
+        ("/", Route::ok("text/html", "<!DOCTYPE html>")),
+        (
+            "/one-kib.js",
+            Route::ok("text/javascript", format!("//{}", "a".repeat(1022))),
+        ),
+    ];
+    let body = between_marks(&added_script("/one-kib.js"));
+    let counted = count("small-script", PROCESS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+            "1 Receive RendererMsg::ResourceResponse [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::ResourceResponse [CrRendererMain]",
+            "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
+            "1 Send RendererMsg::ResourceResponse [NetworkService]",
+            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOT]",
+            "1 KiB ipc::CopyToFrame [NetworkService]",
+            "1 KiB ipc::CopyToMessage [NetworkService]",
+        ]
+    );
+    let counted = count("small-script", THREADS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+            "1 Receive RendererMsg::ResourceResponse [CrRendererMain]",
+            "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
+            "1 Send RendererMsg::ResourceResponse [NetworkService]",
+        ]
+    );
+}
+
+/// A classic script at `url` added to the page, and loaded.
+fn added_script(url: &str) -> String {
+    format!(
+        "await new Promise(loaded => {{
+            const script = document.createElement('script');
+            script.src = '{url}';
+            script.onload = loaded;
+            document.head.append(script);
+        }})"
+    )
+}
+
+/// A classic script of 1 MiB: as one of 1 KiB, but for its body, which
+/// goes in a region of shared memory the message names (no frame takes
+/// it), and is copied twice: into the region, and out of it.
+#[test]
+fn a_large_script() {
+    let routes = [
+        ("/", Route::ok("text/html", "<!DOCTYPE html>")),
+        (
+            "/one-mib.js",
+            Route::ok(
+                "text/javascript",
+                format!("//{}", "a".repeat(1024 * 1024 - 2)),
+            ),
+        ),
+    ];
+    let body = between_marks(&added_script("/one-mib.js"));
+    let counted = count("large-script", PROCESS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, MIB),
+        [
+            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+            "1 Receive RendererMsg::ResourceResponse [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::ResourceResponse [CrRendererMain]",
+            "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
+            "1 Send RendererMsg::ResourceResponse [NetworkService]",
+            "1 MiB ipc::CopyFromRegion [Chrome_ChildIOT]",
+            "1 MiB ipc::CopyToRegion [NetworkService]",
+        ]
+    );
+    let counted = count("large-script", THREADS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, MIB),
+        [
+            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+            "1 Receive RendererMsg::ResourceResponse [CrRendererMain]",
+            "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
+            "1 Send RendererMsg::ResourceResponse [NetworkService]",
+        ]
+    );
+}
+
+/// A body of 1 MiB the page fetches and reads: the head and the end
+/// are messages, and the body is streamed in a data pipe, which the
+/// browser's IO thread sends on in pieces. Across processes each piece
+/// is copied three times: into its message, into the message's frame,
+/// and out of it.
+#[test]
+fn a_streamed_body() {
+    let routes = [
+        ("/", Route::ok("text/html", "<!DOCTYPE html>")),
+        (
+            "/one-mib",
+            Route::ok("application/octet-stream", vec![7u8; 1024 * 1024]),
+        ),
+    ];
+    let body = between_marks("await (await fetch('/one-mib')).arrayBuffer()");
+    let counted = count("streamed-body", PROCESS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, MIB),
+        [
+            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+            "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::ResourceComplete [CrRendererMain]",
+            "1 Receive RendererMsg::ResourceResponseHead [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::ResourceResponseHead [CrRendererMain]",
+            "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
+            "1 MiB ipc::CopyFromMessage [Chrome_ChildIOT]",
+            "1 MiB ipc::CopyToFrame [Chrome_IOThread]",
+            "1 MiB ipc::CopyToMessage [Chrome_IOThread]",
+        ]
+    );
+    let counted = count("streamed-body", THREADS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, MIB),
+        [
+            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+            "1 Receive RendererMsg::ResourceComplete [CrRendererMain]",
+            "1 Receive RendererMsg::ResourceResponseHead [CrRendererMain]",
+            "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
+        ]
+    );
+}
+
+/// `document.cookie` read: the main thread waits for the browser's
+/// answer, which the network service's thread gives, every time (nothing
+/// is kept in the renderer). The browser's IO thread takes the question;
+/// across processes the renderer's IO thread takes the answer and wakes
+/// the main thread, which hasn't a task for it. Written, it is a message
+/// the main thread doesn't wait for.
+#[test]
+fn a_cookie_read_and_written() {
+    let routes = [("/", Route::ok("text/html", "<!DOCTYPE html>"))];
+    let body = between_marks("document.cookie");
+    let counted = count("cookie-read", PROCESS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive RendererHostMsg::GetCookies [Chrome_IOThread]",
+            "1 Receive RendererMsg::Cookies [Chrome_ChildIOT]",
+            "1 Send RendererHostMsg::GetCookies [CrRendererMain]",
+            "1 Send RendererMsg::Cookies [NetworkService]",
+            "1 SyncCall [CrRendererMain]",
+        ]
+    );
+    let counted = count("cookie-read", THREADS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive RendererHostMsg::GetCookies [Chrome_IOThread]",
+            "1 Send RendererHostMsg::GetCookies [CrRendererMain]",
+            "1 Send RendererMsg::Cookies [NetworkService]",
+            "1 SyncCall [CrRendererMain]",
+        ]
+    );
+    let body = between_marks("document.cookie = 'a=1'");
+    for args in [PROCESS, THREADS] {
+        let counted = count("cookie-written", args, &routes, "/", MARKS, &body);
+        assert_eq!(
+            counted.lines(false, KIB),
+            [
+                "1 Receive RendererHostMsg::SetCookie [Chrome_IOThread]",
+                "1 Send RendererHostMsg::SetCookie [CrRendererMain]",
+            ],
+            "{args:?}"
+        );
+    }
+}
+
+/// `navigator.cookieEnabled`: as a cookie read, every time.
+#[test]
+fn cookies_enabled() {
+    let routes = [("/", Route::ok("text/html", "<!DOCTYPE html>"))];
+    let body = between_marks("navigator.cookieEnabled");
+    let counted = count("cookies-enabled", PROCESS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive RendererHostMsg::CookiesEnabled [Chrome_IOThread]",
+            "1 Receive RendererMsg::CookiesEnabled [Chrome_ChildIOT]",
+            "1 Send RendererHostMsg::CookiesEnabled [CrRendererMain]",
+            "1 Send RendererMsg::CookiesEnabled [NetworkService]",
+            "1 SyncCall [CrRendererMain]",
+        ]
+    );
+    let counted = count("cookies-enabled", THREADS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive RendererHostMsg::CookiesEnabled [Chrome_IOThread]",
+            "1 Send RendererHostMsg::CookiesEnabled [CrRendererMain]",
+            "1 Send RendererMsg::CookiesEnabled [NetworkService]",
+            "1 SyncCall [CrRendererMain]",
+        ]
+    );
+}
+
+/// `localStorage` used the first time: the main thread waits for its
+/// area, which the browser's UI thread opens and its storage thread
+/// answers; the second read is the renderer's own.
+#[test]
+fn a_storage_areas_first_use() {
+    let routes = [("/", Route::ok("text/html", "<!DOCTYPE html>"))];
+    let body = between_marks("localStorage.getItem('a'); localStorage.getItem('b')");
+    let counted = count("storage-area", PROCESS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive RendererHostMsg::OpenStorageArea [Chrome_IOThread]",
+            "1 Receive RendererHostMsg::OpenStorageArea [machopo]",
+            "1 Receive RendererMsg::StorageAreaOpened [Chrome_ChildIOT]",
+            "1 Send RendererHostMsg::OpenStorageArea [CrRendererMain]",
+            "1 Send RendererMsg::StorageAreaOpened [LocalStorage]",
+            "1 SyncCall [CrRendererMain]",
+        ]
+    );
+    let counted = count("storage-area", THREADS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive RendererHostMsg::OpenStorageArea [Chrome_IOThread]",
+            "1 Receive RendererHostMsg::OpenStorageArea [machopo]",
+            "1 Send RendererHostMsg::OpenStorageArea [CrRendererMain]",
+            "1 Send RendererMsg::StorageAreaOpened [LocalStorage]",
+            "1 SyncCall [CrRendererMain]",
+        ]
+    );
+}
+
+/// A synchronous `XMLHttpRequest` of 1 KiB on the main thread: as a
+/// script's load, but the main thread waits for the answer, which it
+/// takes as it waits.
+#[test]
+fn a_sync_xhr() {
+    let routes = [
+        ("/", Route::ok("text/html", "<!DOCTYPE html>")),
+        ("/one-kib", Route::ok("text/plain", "a".repeat(1024))),
+    ];
+    let body = between_marks(
+        "const xhr = new XMLHttpRequest(); xhr.open('GET', '/one-kib', false); xhr.send()",
+    );
+    let counted = count("sync-xhr", PROCESS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive RendererHostMsg::FetchResourceSync [Chrome_IOThread]",
+            "1 Receive RendererMsg::SyncResourceResponse [Chrome_ChildIOT]",
+            "1 Send RendererHostMsg::FetchResourceSync [CrRendererMain]",
+            "1 Send RendererMsg::SyncResourceResponse [NetworkService]",
+            "1 SyncCall [CrRendererMain]",
+            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOT]",
+            "1 KiB ipc::CopyToFrame [NetworkService]",
+            "1 KiB ipc::CopyToMessage [NetworkService]",
+        ]
+    );
+    let counted = count("sync-xhr", THREADS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive RendererHostMsg::FetchResourceSync [Chrome_IOThread]",
+            "1 Send RendererHostMsg::FetchResourceSync [CrRendererMain]",
+            "1 Send RendererMsg::SyncResourceResponse [NetworkService]",
+            "1 SyncCall [CrRendererMain]",
+        ]
+    );
+}
+
+/// `window.open()` of a page of the same site: the main thread waits
+/// for the browser's UI thread to make the window. Only the wait is
+/// counted: the new window's navigation goes on after it, and the
+/// browser's part of it may come after the mark.
+#[test]
+fn a_window_opened() {
+    let routes = [
+        ("/", Route::ok("text/html", "<!DOCTYPE html>")),
+        ("/blank", Route::ok("text/html", "<!DOCTYPE html>")),
+    ];
+    let body = between_marks("window.open('/blank')");
+    let waited = |counted: Counted| -> Vec<String> {
+        counted
+            .lines(false, KIB)
+            .into_iter()
+            .filter(|line| {
+                ["CreateNewWindow", "NewWindowCreated", "SyncCall"]
+                    .iter()
+                    .any(|name| line.contains(name))
+            })
+            .collect()
+    };
+    let counted = count("window-open", PROCESS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        waited(counted),
+        [
+            "1 Receive RendererHostMsg::CreateNewWindow [Chrome_IOThread]",
+            "1 Receive RendererHostMsg::CreateNewWindow [machopo]",
+            "1 Receive RendererMsg::NewWindowCreated [Chrome_ChildIOT]",
+            "1 Send RendererHostMsg::CreateNewWindow [CrRendererMain]",
+            "1 Send RendererMsg::NewWindowCreated [machopo]",
+            "1 SyncCall [CrRendererMain]",
+        ]
+    );
+    let counted = count("window-open", THREADS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        waited(counted),
+        [
+            "1 Receive RendererHostMsg::CreateNewWindow [Chrome_IOThread]",
+            "1 Receive RendererHostMsg::CreateNewWindow [machopo]",
+            "1 Send RendererHostMsg::CreateNewWindow [CrRendererMain]",
+            "1 Send RendererMsg::NewWindowCreated [machopo]",
+            "1 SyncCall [CrRendererMain]",
+        ]
+    );
+}
+
+/// A family of the system's fonts used the first time (with the
+/// system's fonts, not the test fonts): each family the generic family
+/// stands for, and its files, are questions the main thread waits for,
+/// which the browser's font thread answers. How many depends on the
+/// machine's fonts, so the test counts what each is: every question a
+/// wait, each answered. The family used again asks nothing, nor does one
+/// reached another way first (Thai text's fallback, then its name).
+#[test]
+fn a_font_familys_first_use() {
+    let routes = [(
+        "/",
+        Route::ok("text/html", "<!DOCTYPE html><p id=a>a</p><p id=b>b</p>"),
+    )];
+    let first = between_marks(
+        "const a = document.getElementById('a'); a.style.fontFamily = 'monospace'; a.offsetWidth",
+    );
+    let again = between_marks_after(
+        "const a = document.getElementById('a'); a.style.fontFamily = 'monospace'; a.offsetWidth",
+        "const b = document.getElementById('b'); b.style.fontFamily = 'monospace'; b.offsetWidth",
+    );
+    // The first family Thai text falls back to, as the browser has it: the
+    // renderer asks for it as the text's fallback, then knows it by name.
+    let mut system = text::SystemFontManager::new(text::SystemFonts::find());
+    let thai_family = system
+        .fallback(*b"Thai")
+        .first()
+        .and_then(|&family| system.family(family))
+        .map(|family| family.name);
+    let thai_then_named = |name: &str| {
+        between_marks_after(
+            "const a = document.getElementById('a'); a.textContent = '\\u0e2a\\u0e27\\u0e31\\u0e2a\\u0e14\\u0e35'; \
+             a.offsetWidth",
+            &format!(
+                "const b = document.getElementById('b'); b.style.fontFamily = {}; b.offsetWidth",
+                json!(name)
+            ),
+        )
+    };
+    for args in [PROCESS, THREADS] {
+        // What is counted, and how wide the paragraph is (after the
+        // marks).
+        let run = |body: &str| {
+            let mut width = None;
+            let counted = count_in(
+                Fonts::System,
+                "font",
+                args,
+                &routes,
+                "/",
+                MARKS,
+                |browser, session| {
+                    script(browser, session, body, json!([])).expect("the page's part ran");
+                    let read = "return document.getElementById('a').offsetWidth";
+                    width = script(browser, session, read, json!([])).unwrap().as_f64();
+                },
+            );
+            (counted, width.expect("a width"))
+        };
+        let (counted, width) = run(&first);
+        if width == 0.0 {
+            // A machine with no fonts has none to ask for.
+            return;
+        }
+        let count = |name: &str, thread: &str| {
+            counted
+                .slices
+                .get(&(name.to_owned(), thread.to_owned()))
+                .copied()
+                .unwrap_or(0)
+        };
+        let families = count("Send RendererHostMsg::GetFontFamily", "CrRendererMain");
+        let files = count("Send RendererHostMsg::GetFontFiles", "CrRendererMain");
+        assert!(families > 0 && files > 0, "{args:?} {counted:?}");
+        assert_eq!(
+            count("SyncCall", "CrRendererMain"),
+            families + files,
+            "{args:?}"
+        );
+        for (asked, answered) in [
+            ("GetFontFamily", "FontFamily"),
+            ("GetFontFiles", "FontFiles"),
+        ] {
+            let asks = count(&format!("Send RendererHostMsg::{asked}"), "CrRendererMain");
+            let ask = format!("Receive RendererHostMsg::{asked}");
+            assert_eq!(count(&ask, "Chrome_IOThread"), asks, "{args:?}");
+            let answer = format!("Send RendererMsg::{answered}");
+            assert_eq!(count(&answer, "FontDataService"), asks, "{args:?}");
+        }
+        // Nothing else: the font messages (and the frame the page drew).
+        for line in counted.lines(false, KIB) {
+            assert!(
+                line.contains("Font") || line.contains("SyncCall") || line.contains("ipc::Copy"),
+                "{args:?} {line}"
+            );
+        }
+        // Used again: no question (the page draws again, its tile's
+        // pixels copied as ever).
+        let asked = |counted: Counted| -> Vec<String> {
+            counted
+                .lines(false, KIB)
+                .into_iter()
+                .filter(|line| line.contains("Font") || line.contains("SyncCall"))
+                .collect()
+        };
+        assert_eq!(asked(run(&again).0), [""; 0], "{args:?}");
+        if let Some(thai) = &thai_family {
+            assert_eq!(asked(run(&thai_then_named(thai)).0), [""; 0], "{args:?}");
+        }
+    }
+}
+
+/// A dedicated worker that imports a script of 1 KiB as it starts: the
+/// browser fetches the worker's script, which the worker's thread takes;
+/// the import is a load the worker's thread waits for, its answer taken
+/// as it waits (not a task).
+#[test]
+fn a_workers_imported_script() {
+    let routes = [
+        ("/", Route::ok("text/html", "<!DOCTYPE html>")),
+        (
+            "/worker.js",
+            Route::ok(
+                "text/javascript",
+                "importScripts('/one-kib.js'); postMessage(1);",
+            ),
+        ),
+        (
+            "/one-kib.js",
+            Route::ok("text/javascript", format!("//{}", "a".repeat(1022))),
+        ),
+    ];
+    let body =
+        between_marks("await new Promise(done => { new Worker('/worker.js').onmessage = done; })");
+    let counted = count("worker-import", PROCESS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive RendererHostMsg::DedicatedWorkerCreated [Chrome_IOThread]",
+            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+            "1 Receive RendererMsg::DedicatedWorkerScript [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::DedicatedWorkerScript [DedicatedWorker]",
+            "1 Receive RendererMsg::ResourceResponse [Chrome_ChildIOT]",
+            "1 Send RendererHostMsg::DedicatedWorkerCreated [CrRendererMain]",
+            "1 Send RendererHostMsg::FetchResource [DedicatedWorker]",
+            "1 Send RendererMsg::DedicatedWorkerScript [NetworkService]",
+            "1 Send RendererMsg::ResourceResponse [NetworkService]",
+            "1 SyncCall [DedicatedWorker]",
+            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOT]",
+            "1 KiB ipc::CopyToFrame [NetworkService]",
+            "1 KiB ipc::CopyToMessage [NetworkService]",
+        ]
+    );
+    let counted = count("worker-import", THREADS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive RendererHostMsg::DedicatedWorkerCreated [Chrome_IOThread]",
+            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+            "1 Receive RendererMsg::DedicatedWorkerScript [DedicatedWorker]",
+            "1 Send RendererHostMsg::DedicatedWorkerCreated [CrRendererMain]",
+            "1 Send RendererHostMsg::FetchResource [DedicatedWorker]",
+            "1 Send RendererMsg::DedicatedWorkerScript [NetworkService]",
+            "1 Send RendererMsg::ResourceResponse [NetworkService]",
+            "1 SyncCall [DedicatedWorker]",
+        ]
+    );
+}
+
+/// A dedicated worker's `fetch()` of 1 KiB, read whole: the worker's
+/// thread sends the request, and takes the head and the end as tasks;
+/// the body streams in a data pipe (one piece). The worker's own script
+/// is loaded before the marks.
+#[test]
+fn a_workers_fetch() {
+    let routes = [
+        ("/", Route::ok("text/html", "<!DOCTYPE html>")),
+        (
+            "/worker.js",
+            Route::ok(
+                "text/javascript",
+                "onmessage = async () => {
+                    await (await fetch('/one-kib')).arrayBuffer();
+                    postMessage('fetched');
+                };
+                postMessage('ready');",
+            ),
+        ),
+        (
+            "/one-kib",
+            Route::ok("application/octet-stream", vec![7u8; 1024]),
+        ),
+    ];
+    let setup = "const worker = new Worker('/worker.js');
+        await new Promise(ready => { worker.onmessage = ready; })";
+    let body = "await new Promise(fetched => {
+            worker.onmessage = fetched;
+            worker.postMessage('fetch');
+        })";
+    let body = between_marks_after(setup, body);
+    let counted = count("worker-fetch", PROCESS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+            "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::ResourceComplete [DedicatedWorker]",
+            "1 Receive RendererMsg::ResourceResponseHead [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::ResourceResponseHead [DedicatedWorker]",
+            "1 Send RendererHostMsg::FetchResource [DedicatedWorker]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
+            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOT]",
+            "1 KiB ipc::CopyToFrame [Chrome_IOThread]",
+            "1 KiB ipc::CopyToMessage [Chrome_IOThread]",
+        ]
+    );
+    let counted = count("worker-fetch", THREADS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+            "1 Receive RendererMsg::ResourceComplete [DedicatedWorker]",
+            "1 Receive RendererMsg::ResourceResponseHead [DedicatedWorker]",
+            "1 Send RendererHostMsg::FetchResource [DedicatedWorker]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
+        ]
+    );
+}
+
+/// A message of 1 MiB the page posts a frame of another site's, which
+/// answers with how long it was: each goes from one renderer's main
+/// thread through the browser's IO and UI threads to the other's (as
+/// Chromium's `RouteMessageEvent` does). The large one crosses in shared
+/// memory: written into a region of the sender's channel, copied by the
+/// browser into one of the receiver's, and copied out by the receiver;
+/// within one process only the last.
+#[test]
+fn a_large_message_to_another_sites_frame() {
+    let child = "<!DOCTYPE html><script>
+        addEventListener('message', event => parent.postMessage(event.data.byteLength, '*'));
+        addEventListener('load', () => parent.postMessage('ready', '*'));
+    </script>";
+    let routes = [
+        ("/", Route::ok("text/html", "<!DOCTYPE html>")),
+        ("/child", Route::ok("text/html", child)),
+    ];
+    // The frame on the server's other name: another site, so another
+    // renderer. Once it has loaded and been laid out, one message goes
+    // first: the first large one of a renderer's goes in the message, as
+    // it hasn't a region yet (it asks for one then).
+    let setup = "const frame = document.createElement('iframe');
+        const url = new URL('/child', location.href);
+        url.hostname = 'localhost';
+        frame.src = url;
+        await new Promise(ready => {
+            addEventListener('message', ready, { once: true });
+            document.body.append(frame);
+        });
+        const post = () => new Promise(answered => {
+            addEventListener('message', answered, { once: true });
+            frame.contentWindow.postMessage(new ArrayBuffer(1024 * 1024), '*');
+        });
+        await post();
+        await new Promise(drawn => requestAnimationFrame(() => requestAnimationFrame(drawn)))";
+    let body = "await post()";
+    let body = between_marks_after(setup, body);
+    let counted = count("large-message", PROCESS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, MIB),
+        [
+            "2 Receive RendererHostMsg::RouteMessageEvent [Chrome_IOThread]",
+            "2 Receive RendererHostMsg::RouteMessageEvent [machopo]",
+            "2 Receive RendererMsg::PostMessageEvent [Chrome_ChildIOT]",
+            "2 Receive RendererMsg::PostMessageEvent [CrRendererMain]",
+            "2 Send RendererHostMsg::RouteMessageEvent [CrRendererMain]",
+            "2 Send RendererMsg::PostMessageEvent [machopo]",
+            "1 MiB ipc::CopyFromSharedBuffer [CrRendererMain]",
+            "1 MiB ipc::CopyToRegion [CrRendererMain]",
+            "1 MiB ipc::CopyToRegion [machopo]",
+        ]
+    );
+    let counted = count("large-message", THREADS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, MIB),
+        [
+            "2 Receive RendererHostMsg::RouteMessageEvent [Chrome_IOThread]",
+            "2 Receive RendererHostMsg::RouteMessageEvent [machopo]",
+            "2 Receive RendererMsg::PostMessageEvent [CrRendererMain]",
+            "2 Send RendererHostMsg::RouteMessageEvent [CrRendererMain]",
+            "2 Send RendererMsg::PostMessageEvent [machopo]",
+            "1 MiB ipc::CopyFromSharedBuffer [CrRendererMain]",
+        ]
+    );
+}
+
+/// Ten frames of an animation the page drives by `requestAnimationFrame`
+/// (a box moved each frame, so one tile drawn again): from the main frame
+/// of one to that of the tenth after. Each frame is five messages: Viz's
+/// `BeginFrame`; the compositor's new tile, the old one let go, and the
+/// frame; and Viz handing the tile's memory back. The tile's pixels are
+/// copied once, out of the memory the compositor drew them in, onto the
+/// GPU.
+#[test]
+fn ten_frames() {
+    let page = "<!DOCTYPE html><div id=box \
+        style='width: 100px; height: 100px; background: red'></div>";
+    let routes = [("/", Route::ok("text/html", page))];
+    let body = r"return new Promise(resolve => {
+        let n = 0;
+        const box = document.getElementById('box');
+        function frame() {
+            box.style.marginLeft = n + 'px';
+            if (n == 5) performance.mark('before');
+            if (n == 15) { performance.mark('after'); resolve(true); return; }
+            n++;
+            requestAnimationFrame(frame);
+        }
+        requestAnimationFrame(frame);
+    });";
+    let main_frame = "ProxyMain::BeginMainFrame";
+    let edges = (
+        Edge::Snapped {
+            mark: "before",
+            snap: main_frame,
+        },
+        Edge::Snapped {
+            mark: "after",
+            snap: main_frame,
+        },
+    );
+    let counted = count("ten-frames", PROCESS, &routes, "/", edges, body);
+    assert_eq!(
+        counted.lines(true, TILES),
+        [
+            "10 Receive CompositorFrameSinkMsg::CreateSharedImage [Chrome_IOThread]",
+            "10 Receive CompositorFrameSinkMsg::CreateSharedImage [VizCompositorTh]",
+            "10 Receive CompositorFrameSinkMsg::DestroySharedImage [Chrome_IOThread]",
+            "10 Receive CompositorFrameSinkMsg::DestroySharedImage [VizCompositorTh]",
+            "10 Receive CompositorFrameSinkMsg::SubmitCompositorFrame [Chrome_IOThread]",
+            "10 Receive CompositorFrameSinkMsg::SubmitCompositorFrame [VizCompositorTh]",
+            "10 Receive CompositorMsg::BeginFrame [Chrome_ChildIOT]",
+            "10 Receive CompositorMsg::BeginFrame [Compositor]",
+            "10 Receive CompositorMsg::SharedImagePixelsReturned [Chrome_ChildIOT]",
+            "10 Receive CompositorMsg::SharedImagePixelsReturned [Compositor]",
+            "10 Send CompositorFrameSinkMsg::CreateSharedImage [Compositor]",
+            "10 Send CompositorFrameSinkMsg::DestroySharedImage [Compositor]",
+            "10 Send CompositorFrameSinkMsg::SubmitCompositorFrame [Compositor]",
+            "10 Send CompositorMsg::BeginFrame [VizCompositorTh]",
+            "10 Send CompositorMsg::SharedImagePixelsReturned [CrGpuMain]",
+            "10 tiles ipc::CopyFromSharedBuffer [CrGpuMain]",
+        ]
+    );
+    let counted = count("ten-frames", THREADS, &routes, "/", edges, body);
+    assert_eq!(
+        counted.lines(true, TILES),
+        [
+            "10 Receive CompositorFrameSinkMsg::CreateSharedImage [VizCompositorTh]",
+            "10 Receive CompositorFrameSinkMsg::DestroySharedImage [VizCompositorTh]",
+            "10 Receive CompositorFrameSinkMsg::SubmitCompositorFrame [VizCompositorTh]",
+            "10 Receive CompositorMsg::BeginFrame [Compositor]",
+            "10 Receive CompositorMsg::SharedImagePixelsReturned [Compositor]",
+            "10 Send CompositorFrameSinkMsg::CreateSharedImage [Compositor]",
+            "10 Send CompositorFrameSinkMsg::DestroySharedImage [Compositor]",
+            "10 Send CompositorFrameSinkMsg::SubmitCompositorFrame [Compositor]",
+            "10 Send CompositorMsg::BeginFrame [VizCompositorTh]",
+            "10 Send CompositorMsg::SharedImagePixelsReturned [CrGpuMain]",
+        ]
+    );
+}
+
+/// A mouse press the browser's UI thread sends the page, which listens
+/// for it: the event to the compositor, which hands it to the main thread
+/// and answers; the main thread tells the browser of the user's
+/// activation, twice. Each answer goes through the browser's IO thread to
+/// its UI thread.
+#[test]
+fn a_mouse_press() {
+    let page = "<!DOCTYPE html><script>addEventListener('mousedown', () => {});</script>";
+    let routes = [("/", Route::ok("text/html", page))];
+    let press = |browser: &mut Browser, session: &str| {
+        let mark = |browser: &mut Browser, name: &str| {
+            let body = format!("performance.mark('{name}')");
+            script(browser, session, &body, json!([])).unwrap();
+        };
+        mark(browser, "before");
+        let press = json!({
+            "type": "mousePressed", "x": 10, "y": 10, "button": "left", "clickCount": 1,
+        });
+        browser
+            .call(Some(session), "Input.dispatchMouseEvent", press)
+            .unwrap();
+        mark(browser, "after");
+    };
+    let counted = count_with("mouse-press", PROCESS, &routes, "/", MARKS, press);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive CompositorMsg::HandleInputEvent [Chrome_ChildIOT]",
+            "1 Receive CompositorMsg::HandleInputEvent [Compositor]",
+            "1 Receive RendererHostMsg::DidReceiveUserActivation [Chrome_IOThread]",
+            "1 Receive RendererHostMsg::DidReceiveUserActivation [machopo]",
+            "1 Receive RendererHostMsg::InputEventAck [Chrome_IOThread]",
+            "1 Receive RendererHostMsg::InputEventAck [machopo]",
+            "1 Receive RendererHostMsg::UpdateUserActivationState [Chrome_IOThread]",
+            "1 Receive RendererHostMsg::UpdateUserActivationState [machopo]",
+            "1 Send CompositorMsg::HandleInputEvent [machopo]",
+            "1 Send RendererHostMsg::DidReceiveUserActivation [CrRendererMain]",
+            "1 Send RendererHostMsg::InputEventAck [Compositor]",
+            "1 Send RendererHostMsg::UpdateUserActivationState [CrRendererMain]",
+        ]
+    );
+    let counted = count_with("mouse-press", THREADS, &routes, "/", MARKS, press);
+    assert_eq!(
+        counted.lines(false, KIB),
+        [
+            "1 Receive CompositorMsg::HandleInputEvent [Compositor]",
+            "1 Receive RendererHostMsg::DidReceiveUserActivation [Chrome_IOThread]",
+            "1 Receive RendererHostMsg::DidReceiveUserActivation [machopo]",
+            "1 Receive RendererHostMsg::InputEventAck [Chrome_IOThread]",
+            "1 Receive RendererHostMsg::InputEventAck [machopo]",
+            "1 Receive RendererHostMsg::UpdateUserActivationState [Chrome_IOThread]",
+            "1 Receive RendererHostMsg::UpdateUserActivationState [machopo]",
+            "1 Send CompositorMsg::HandleInputEvent [machopo]",
+            "1 Send RendererHostMsg::DidReceiveUserActivation [CrRendererMain]",
+            "1 Send RendererHostMsg::InputEventAck [Compositor]",
+            "1 Send RendererHostMsg::UpdateUserActivationState [CrRendererMain]",
+        ]
+    );
+}

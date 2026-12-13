@@ -2418,6 +2418,7 @@ dependencies = [
  "shuttle",
  "sunaba",
  "tokio",
+ "tracing",
  "vstd",
  "windows-sys 0.61.2",
 ]
@@ -3771,6 +3772,7 @@ dependencies = [
  "serde",
  "serde_json",
  "site",
+ "trace_event",
  "tracing",
 ]
 
@@ -4679,8 +4681,10 @@ dependencies = [
  "protocol",
  "serde_json",
  "sunaba",
+ "text",
  "tokio",
  "tokio-tungstenite",
+ "trace_event",
  "tracing",
  "tracing-log",
  "tracing-subscriber",

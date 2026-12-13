@@ -35,6 +35,7 @@ mod focus;
 mod forms;
 mod geometry;
 mod history;
+mod hot_paths;
 mod images;
 mod ime;
 mod indexed_db;

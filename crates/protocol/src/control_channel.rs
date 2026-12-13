@@ -12,6 +12,7 @@ use ipc::core::channel::MAX_QUEUED_BYTES;
 use ipc::endpoint::{Config, Link, SendError};
 
 use crate::LocalFrameToken;
+use crate::message_name::Named;
 use crate::renderer::{RendererHostMsg, Routed};
 
 /// The channel's end, as a process's threads send by it.
@@ -126,6 +127,7 @@ impl BrowserSender {
     /// that is for that renderer and nobody else (the browser says which
     /// lane a port's messages go in: `RendererMsg::PortLane`).
     pub fn send_in_lane(&self, msg: RendererHostMsg, lane: Option<u32>) -> Result<(), BrowserGone> {
+        let _span = trace_event::trace_event!("Send", message = %Named(&msg));
         let routed = Routed {
             local_root: self.local_root,
             msg,

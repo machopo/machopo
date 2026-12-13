@@ -1,0 +1,48 @@
+# Step 2c's mutants: what the renderer keeps so that it doesn't wait for
+# the browser again (a storage area, a font family), and the waits the
+# counting tests say are there or aren't (`navigator.cookieEnabled`, a
+# cookie written). The counting points themselves are 2a's mutants.
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "hot_paths::"]
+timeout = 1500
+
+[[mutant]]
+name = "storage: a window's area isn't kept, each use opens it again"
+file = "crates/dom_api/src/storage.rs"
+from = '''    if storage.is_some() {
+        return Ok(storage);
+    }'''
+to = '''    if storage.is_some() && false {
+        return Ok(storage);
+    }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "hot_paths::a_storage_areas_first_use"]
+
+[[mutant]]
+name = "fonts: a family asked for isn't kept, each use asks again"
+file = "crates/text/src/font_service.rs"
+from = '''        if let Some(&known) = self.loaded.get(&family) {'''
+to = '''        if let Some(&known) = self.loaded.get(&family).filter(|_| false) {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "hot_paths::a_font_familys_first_use"]
+
+[[mutant]]
+name = "cookies: a cookie written is read back, a wait"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''            line: line.to_owned(),
+        });
+    }'''
+to = '''            line: line.to_owned(),
+        });
+        let _ = dom_api::CookieHost::cookies(self, loader, url);
+    }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "hot_paths::a_cookie_read_and_written"]
+
+[[mutant]]
+name = "cookies: navigator.cookieEnabled answered without asking"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''    fn cookies_enabled(&self, loader: u64, url: &str) -> bool {
+'''
+to = '''    fn cookies_enabled(&self, loader: u64, url: &str) -> bool {
+        if !url.is_empty() {
+            return true;
+        }
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "hot_paths::cookies_enabled"]

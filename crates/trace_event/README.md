@@ -22,7 +22,8 @@ let _span = trace_event::info_event!("commit_navigation", %url);
 
 - `trace_event!` 是 TRACE level，`info_event!` 是 INFO level，參數和 `tracing::trace_span!`、`info_span!` 一樣（名字，再來是欄位）。回傳 `Option<EnteredSpan>`，`None` 時沒有 span。
 - 要提早結束就 `drop` 它；要在 span 外面做的事（例如交給 compositor 的步驟不算在 paint 裡）放在 `drop` 之後。
-- **machopo 的程式不直接用 `tracing` 的 span macro 和 `#[instrument]`**：`python3 scripts/sanity.py spans` 檢查。例外只有這個 crate 和 `shell` 的 trace layer 自己的測試（它要測 `tracing` 的 span）。`tracing::trace!` 這類 event（例如 User Timing 的 mark）不受影響。
+- **兩個欄位是 slice 名字的一部分**（`shell` 的 trace layer）：`message`（一則訊息的名字，`protocol::message_name::Named`）和 `bytes`（複製了幾個位元組，一個整數）。`trace_event!("Send", message = %Named(&msg))` 在 trace 裡是 `Send RendererHostMsg::FetchResource`，一種訊息一個名字，數得出每一種送了幾次（Chrome 的 mojo 的 trace event 也是一個 method 一個名字）；其他欄位不進名字。
+- **machopo 的程式不直接用 `tracing` 的 span macro 和 `#[instrument]`**：`python3 scripts/sanity.py spans` 檢查。例外只有這個 crate、`shell` 的 trace layer 自己的測試（它要測 `tracing` 的 span），和 `ipc` 的複製的 span（`ipc` 不依賴 machopo 的其他 crate 的 span，用自己的 macro 做同樣的檢查）。`tracing::trace!` 這類 event（例如 User Timing 的 mark）不受影響。
 
 ## 測試
 

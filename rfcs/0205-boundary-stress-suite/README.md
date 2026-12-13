@@ -71,7 +71,7 @@ automation pipe 已經有 `Target.targetCrashed`，欄位也照 Chrome 有 `stat
 
 清單是 RFC 0203「高效的定義」的第 1 條：renderer 同步等 Browser 的每一個地方，每個畫面、每個輸入事件、每個子資源各送幾則訊息、過幾條 thread，大內容每一條路複製幾次，各自對照 Chromium 的做法。
 
-數的方法在第 2 階段定。現有的有 `MACHOPO_TRACE`（每個 span 是一則 trace 事件）和 `base::census`（feature 打開時才數，平常的 build 裡是空的函式）；也可以在 `ipc` 的通道上加一個測試用的計數。
+用 trace 數（「已決定的事項」第 8 條）：訊息的出口和入口、跨 thread 交給別人的地方、複製大內容的地方各有一個 trace event，`shell` 的整合測試開 `MACHOPO_TRACE` 載頁面，數兩個 mark 之間的 event。清單在 `docs/hot-paths.md`（第 10 條），吞吐量用 `bench.py ipc` 量（第 9 條）。
 
 ### 兩種 fuzz 的對端和假的 renderer
 
@@ -146,11 +146,16 @@ automation pipe 已經有 `Target.targetCrashed`，欄位也照 Chrome 有 `stat
 6. **Linux、macOS、Windows 都支援**：RFC 在三個平台上都有人做（`rfcs/README.md` 的索引裡，最近的 macOS 和 Windows 11 各有十份上下），套件少一個平台，在那個平台上做的子 RFC 就沒辦法照 RFC 0203 的「已決定的事項」第 16 條在每段結束時跑。草稿原本不支援 Windows 的兩個理由不成立：`ci` profile 以 release 為底；`scripts/bench/common.py` 已經讀得到 Windows 的記憶體峰值，renderer 的 pid 由 `SystemInfo.getProcessInfo` 給，三個平台一樣。要補的都用 `ctypes`、不加套件：每秒的目前值（Linux 的 `VmRSS`、macOS 的 `proc_pid_rusage`、Windows 的 `GetProcessMemoryInfo`），硬上限（Linux 的 cgroup、Windows 的 Job object 的記憶體上限，machopo 自己也用 Job 管 renderer，Windows 允許巢狀；macOS 沒有，只有取樣），fd 和 handle 的數目（`/proc/<pid>/fd`、libproc 的 `PROC_PIDLISTFDS`、`GetProcessHandleCount`）。盤點只在 Linux 的 headless 上測過，三個平台的 `ipc` 平台層不同，結果可能不同：因平台而不同的預期照 WPT 的 `.ini` 寫條件（例如 `if os == "win"`）；第 1 階段驗收時在三個平台上各跑一次、記下各自的預期，在某個平台上第一次跑出不同的結果時，查清楚是平台本來就不同還是 bug。不選只支援 Linux 和 macOS（草稿原本的），也不選先只做 Linux。
 7. **保留本機的 Chrome 模式，只當參考**：`test.py boundary` 可以在 Chrome for Testing（`bench.py` 釘的版本，三個平台都有）上跑同樣的情境，報告裡和 machopo 並排，不當預期。不用系統的 Chromium（`probe4.py` 用的是 Fedora 的，只有 Linux 有）。記憶體拿 machopo 的 Browser 和 Chrome 所有不是 renderer 的 process 的加總比（照 Chrome 的 `SystemInfo.getProcessInfo` 給的種類分）：machopo 的 `net` 和 Viz 在 Browser 的 process 裡，Chrome 的網路和 GPU 各在自己的 process（憑記憶），只看 Chrome 的 browser process 會少算。新增情境時在 Chrome 上跑一次、它要過，證明情境本身合理，結果記進 `progress.md`；Chrome 沒過的情境，在情境裡寫明為什麼還留著。不選不做 Chrome 模式：情境和門檻合不合理就沒有東西對照。不選每次都跑 Chrome、拿它的結果當預期：時間加倍，兩邊的 process 分法不同，記憶體的數字不能直接當預期。
 
+2026-12-13 確認（第 2 階段）：
+
+8. **熱路徑用 trace 數**：在訊息的出口和入口（`protocol::control_channel` 的送和收、renderer 是 Browser 的 thread 時直接搬過去的那條路）、跨 thread 交給別人的地方、複製大內容的地方各加一個 trace event，訊息的帶著它的種類（serde 的 variant 名，不加套件，只在開 trace 時算）；`shell` 的整合測試開 `MACHOPO_TRACE` 載頁面，數兩個 mark 之間的 event，多了就失敗。`ipc` 裡面的複製用 `tracing` 的 span（`ipc` 之後要獨立，不依賴 machopo 的 `trace_event`；做的時候從 event 改成 span，和 `trace_event!` 一樣先看 level，複製花的時間也看得到）。理由：每個 process 一份的 trace 和讀它的測試都已經有，process 和 thread 兩種 renderer 都數得到；沒開 trace 時每個點只多一次讀取；Firefox 的測試也是這樣數（profiler 的 IPC marker：`browser_startup_syncIPC.js` 的同步 IPC 白名單和 `maxCount`、IME 的 `SetInputContext` 數到 0 則），Chromium 的 trace 也有每則收到的訊息（`interface_endpoint_client.cc` 的 `"toplevel,mojom"`）和每次 post task 的 event，但沒有測試去數（2026-12-13 讀三家的原始碼，見 `progress.md`）。不選計數器加 machopo 自己的 CDP 方法：每則訊息都付一次 atomic 的加法，renderer 的計數器要經過通道問、問的訊息本身改了計數，thread 和複製一樣要加點；三家都沒有這樣做。不選每個介面放 mock 的單元測試當主要的做法（Chromium 的，例如 `input_router_impl_unittest.cc` 斷言 6 個 wheel 合成 1 則；WebKit 各功能的 `ForTesting` 計數器）：只看得到一個介面，看不到整條路上的 thread 和複製，每條路要一套假的對端；一條路剛好只經過一個已經有假的對端的介面時照樣可以用。不選 `base::census`：要另外編一份帶 feature 的，`cargo test` 裡沒有。
+9. **吞吐量用新的 `bench.py ipc` 在本機量，基準記在 `progress.md`**：量大的 `fetch()` body 從網路到頁面、不走串流的子資源、跨 process 的小訊息來回的延遲（兩種：對別的網站的 iframe `postMessage` 來回，和寫一個 cookie 再讀回來的同步等）、大的 `postMessage`；和 Chrome for Testing 並列，`--against REV` 換成比兩個版本，用法寫在 `docs/benchmarks.md`。這份記下基準，之後每份子 RFC 驗收時在同一台機器上對它。做的時候改的（2026-12-13）：加了和 Chrome 並列（其他的 bench 工具都和 Chrome 比；只有 machopo 自己的基準，看不出哪一個 case 比 Chrome 差多少、子 RFC 該先改哪一條路），小訊息分成兩種（renderer 之間經過 Browser 的來回，和 renderer 等 Browser 的來回）；同步等原本打算量 `navigator.cookieEnabled`，Chrome 讀它不經過 IPC（只讀 frame 的設定），改成寫了再讀的 cookie，兩邊都要問一次。理由：RFC 0203 的「已決定的事項」第 16 條定了吞吐量在本機手動量；數字只能和同一台機器比；三家的 IPC 量測也都是本機手動、沒有 gate（Chromium 的 `ipc_perftests`、`mojo_perftests` 不在 perf bot 的清單裡，WebKit 的 `ConnectionSendBenchmark` 預設關閉、只印到 stdout，Firefox 沒有 IPC 的 microbenchmark），上 dashboard 的只有端到端的 benchmark。不選經過 `metrics.py` 放上 machopo.org：要一台固定的機器定期跑，現在沒有。
+10. **熱路徑的清單放在新的 `docs/hot-paths.md`**：每一列是一條路（幾則訊息、經過幾條 thread、大內容複製幾次、會不會同步等）、Chromium 怎麼做、哪個測試守著；`docs/README.md` 的「每份文件放什麼」加一列。理由：表有幾十列，之後每份子 RFC 都會改到，放在自己的文件裡 `docs/architecture.md` 不用一直跟著改。不選 `docs/architecture.md` 的新的一節：同一個理由。不選 `crates/protocol/` 裡、和之後由程式產生的訊息總覽放在一起：熱路徑跨好幾個 crate（renderer 的 thread、`net`、Viz），那份總覽是一則訊息一列。三家都沒有這樣的文件（Chromium 的 `life_of_a_frame.md`、Firefox 的 `Silk.md` 只寫步驟和 thread 的順序，WebKit 沒有）。
+
 ## 待決定
 
 **之後各階段要定的**（到時候再列選項）：
 
-- 第 2 階段：計數的方法（trace、census、通道上的計數）；吞吐量的基準記在哪裡（`progress.md`，或 `metrics.py` 和 machopo.org）；清單放在哪份文件。
 - 第 3 階段：被攻破的對端怎麼產生訊息（`arbitrary` 的 derive 放在 `protocol` 的 feature 後面，或自己寫產生器）；守規矩的對端是一個 fuzzer 還是固定 seed 的壓力測試；假的 renderer 的表的格式。
 - 第 4 階段：Browser 的 fuzzer 每天跑多久、語料的快取的鍵。
 

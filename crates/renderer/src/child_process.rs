@@ -14,6 +14,7 @@ use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Received};
 use ipc::platform::Channel;
 use protocol::control_channel::{self, BrowserSender, to_renderer};
+use protocol::message_name::Named;
 use protocol::renderer::{CompositorMsg, RendererMsg, Routed};
 use protocol::viz::CompositorFrameSinkSender;
 use serde::{Deserialize, Serialize};
@@ -78,6 +79,7 @@ impl Handler<Channel> for ChildHandler {
                     let _ = init.send(message.decode::<ChildInit>()?);
                 } else {
                     let routed = message.decode::<Routed<RendererMsg>>()?;
+                    let _span = trace_event::trace_event!("Receive", message = %Named(&routed.msg));
                     if matches!(routed.msg, RendererMsg::Crash) {
                         // Here, not on the main thread: a renderer that
                         // hangs crashes too.
@@ -87,16 +89,17 @@ impl Handler<Channel> for ChildHandler {
                         clippy::let_underscore_must_use,
                         reason = "legacy unhandled send result"
                     )]
-                    let _ = self.to_main.send(routed.local_root, routed.msg);
+                    let _ = self.to_main.deliver(routed.local_root, routed.msg);
                 }
             }
             to_renderer::COMPOSITOR => {
                 let routed = message.decode::<Routed<CompositorMsg>>()?;
+                let _span = trace_event::trace_event!("Receive", message = %Named(&routed.msg));
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "legacy unhandled send result"
                 )]
-                let _ = self.to_compositor.send(routed.local_root, routed.msg);
+                let _ = self.to_compositor.deliver(routed.local_root, routed.msg);
             }
             _ => return Err(BadMessage::Rejected),
         }

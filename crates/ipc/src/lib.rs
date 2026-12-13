@@ -50,5 +50,6 @@ pub mod local;
 pub mod platform;
 pub mod shared_buffer;
 mod time_ticks;
+mod trace;
 
 pub use time_ticks::TimeTicks;

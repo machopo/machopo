@@ -30,6 +30,7 @@ use compositor::{
 use crossbeam_channel::Sender;
 use gfx::{Color, PointF, Rect, RectF, Size, SizeF};
 use protocol::input::{InputEvent, Modifiers, MouseButton, ScrollDelta};
+use protocol::message_name::Named;
 use protocol::renderer::{CursorType, PopupMenuResult, RendererHostMsg, WindowOpenDisposition};
 use protocol::viz::{
     AggregatedHitTestRegion, CompositorFrameSinkSender, ContextProvider,
@@ -2127,45 +2128,53 @@ impl BrowserView {
                 renderer,
                 local_root,
                 msg,
-            } => match self.hosts.route(renderer, local_root, &msg) {
-                Route::LocalRoot {
-                    tab,
-                    local_root: routed_root,
-                    ..
-                } => {
-                    let is_main_root = self.contents(tab).is_some_and(|contents| {
-                        contents.frame_tree().root_local_token() == routed_root
-                    });
-                    if self
-                        .contents(tab)
-                        .is_some_and(|contents| contents.has_renderer(renderer))
-                    {
-                        self.on_renderer_message_for_root(tab, renderer, Some(routed_root), &msg);
-                        self.forget_replaced_renderer(tab);
-                        // Forward main local-root messages plus frame commit
-                        // updates (which carry explicit `LocalFrameToken`s);
-                        // keep subframe local-root `DidFinishLoad` /
-                        // `ReftestWaitEnded` from resolving tab-level load
-                        // waits, and fold raw `VisualStateReady`,
-                        // `InputEventAck`, `IdleFrameReady`, and internal
-                        // `HitTestResult` replies into `WebContents`'s
-                        // aggregated `ContentsEvent`s.
-                        if matches!(
-                            msg,
-                            RendererHostMsg::VisualStateReady { .. }
-                                | RendererHostMsg::InputEventAck { .. }
-                                | RendererHostMsg::IdleFrameReady { .. }
-                                | RendererHostMsg::HitTestResult { .. }
-                                | RendererHostMsg::RequestClipboardPaste { .. }
-                                | RendererHostMsg::ClipboardPasteAck { .. }
-                                | RendererHostMsg::WriteClipboard { .. }
-                                | RendererHostMsg::UpdateTextInputState(_)
-                                | RendererHostMsg::TakeFocus { .. }
-                                | RendererHostMsg::AdvanceFocusIntoRemote { .. }
-                                | RendererHostMsg::DidAdvanceFocus { .. }
-                        ) {
-                            Vec::new()
-                        } else if is_main_root
+            } => {
+                // A renderer's message the IO thread posted here.
+                let _span = trace_event::trace_event!("Receive", message = %Named(&msg));
+                match self.hosts.route(renderer, local_root, &msg) {
+                    Route::LocalRoot {
+                        tab,
+                        local_root: routed_root,
+                        ..
+                    } => {
+                        let is_main_root = self.contents(tab).is_some_and(|contents| {
+                            contents.frame_tree().root_local_token() == routed_root
+                        });
+                        if self
+                            .contents(tab)
+                            .is_some_and(|contents| contents.has_renderer(renderer))
+                        {
+                            self.on_renderer_message_for_root(
+                                tab,
+                                renderer,
+                                Some(routed_root),
+                                &msg,
+                            );
+                            self.forget_replaced_renderer(tab);
+                            // Forward main local-root messages plus frame commit
+                            // updates (which carry explicit `LocalFrameToken`s);
+                            // keep subframe local-root `DidFinishLoad` /
+                            // `ReftestWaitEnded` from resolving tab-level load
+                            // waits, and fold raw `VisualStateReady`,
+                            // `InputEventAck`, `IdleFrameReady`, and internal
+                            // `HitTestResult` replies into `WebContents`'s
+                            // aggregated `ContentsEvent`s.
+                            if matches!(
+                                msg,
+                                RendererHostMsg::VisualStateReady { .. }
+                                    | RendererHostMsg::InputEventAck { .. }
+                                    | RendererHostMsg::IdleFrameReady { .. }
+                                    | RendererHostMsg::HitTestResult { .. }
+                                    | RendererHostMsg::RequestClipboardPaste { .. }
+                                    | RendererHostMsg::ClipboardPasteAck { .. }
+                                    | RendererHostMsg::WriteClipboard { .. }
+                                    | RendererHostMsg::UpdateTextInputState(_)
+                                    | RendererHostMsg::TakeFocus { .. }
+                                    | RendererHostMsg::AdvanceFocusIntoRemote { .. }
+                                    | RendererHostMsg::DidAdvanceFocus { .. }
+                            ) {
+                                Vec::new()
+                            } else if is_main_root
                             || matches!(
                                 msg,
                                 RendererHostMsg::DidCommitNavigation { .. }
@@ -2183,42 +2192,44 @@ impl BrowserView {
                                             Some(routed_root),
                                         )
                                     })
-                            )
-                        {
-                            vec![(tab, msg)]
+                            ) {
+                                vec![(tab, msg)]
+                            } else {
+                                Vec::new()
+                            }
                         } else {
                             Vec::new()
                         }
-                    } else {
-                        Vec::new()
                     }
-                }
-                Route::Renderer(tabs) => {
-                    self.hosts.handle_process_message(renderer, &msg);
-                    let mut delivered = Vec::new();
-                    for tab in tabs {
-                        if self
-                            .contents(tab)
-                            .is_some_and(|contents| contents.has_renderer(renderer))
-                        {
-                            self.on_renderer_message_from(tab, renderer, &msg);
-                            self.forget_replaced_renderer(tab);
-                            // A child OOPIF renderer crashing leaves the main
-                            // tab alive; only forward `RendererGone` to
-                            // automation observers when the main frame crashed.
-                            if !matches!(msg, RendererHostMsg::RendererGone) || self.crashed(tab) {
-                                delivered.push((tab, msg.clone()));
+                    Route::Renderer(tabs) => {
+                        self.hosts.handle_process_message(renderer, &msg);
+                        let mut delivered = Vec::new();
+                        for tab in tabs {
+                            if self
+                                .contents(tab)
+                                .is_some_and(|contents| contents.has_renderer(renderer))
+                            {
+                                self.on_renderer_message_from(tab, renderer, &msg);
+                                self.forget_replaced_renderer(tab);
+                                // A child OOPIF renderer crashing leaves the main
+                                // tab alive; only forward `RendererGone` to
+                                // automation observers when the main frame crashed.
+                                if !matches!(msg, RendererHostMsg::RendererGone)
+                                    || self.crashed(tab)
+                                {
+                                    delivered.push((tab, msg.clone()));
+                                }
                             }
                         }
+                        delivered
                     }
-                    delivered
+                    Route::Bad(tabs, reason) => {
+                        self.bad_message_on(tabs, renderer, reason);
+                        Vec::new()
+                    }
+                    Route::Retired | Route::Gone => Vec::new(),
                 }
-                Route::Bad(tabs, reason) => {
-                    self.bad_message_on(tabs, renderer, reason);
-                    Vec::new()
-                }
-                Route::Retired | Route::Gone => Vec::new(),
-            },
+            }
             ContentsEvent::BadMessage { renderer, reason } => {
                 let tabs = self.hosts.tabs_of(renderer);
                 self.bad_message_on(tabs, renderer, reason);

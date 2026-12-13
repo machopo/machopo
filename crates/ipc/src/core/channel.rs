@@ -211,10 +211,13 @@ impl<T: Transport> Sender<T> {
         }
         let mut bytes = std::mem::take(&mut outgoing.scratch);
         bytes.clear();
-        if let Err(error) = outgoing
-            .encoder
-            .encode(destination, payload, handles.len(), &mut bytes)
-        {
+        let encoded = {
+            let _copy = crate::trace::copy_span!("ipc::CopyToFrame", payload.len());
+            outgoing
+                .encoder
+                .encode(destination, payload, handles.len(), &mut bytes)
+        };
+        if let Err(error) = encoded {
             outgoing.scratch = bytes;
             return Err(SendError::Encode(error));
         }

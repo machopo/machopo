@@ -228,6 +228,7 @@ TRACING_SPAN = re.compile(
 SPANS_ALLOWED = {
     "crates/trace_event/src/lib.rs": "its macros wrap them",
     "crates/shell/src/trace.rs": "the trace's own tests make tracing's spans, entered by hand too",
+    "crates/ipc/src/trace.rs": "ipc stands alone, without trace_event: its own macro, behind the same check",
 }
 
 

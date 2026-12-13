@@ -19,6 +19,7 @@
 //! | [`header_list`] | HTTP header list shared between browser and renderer |
 //! | [`indexed_db`] | `blink/public/common/indexeddb/` shared keys, key ranges, key paths, and metadata |
 //! | [`input`] | `blink.mojom.WidgetInputHandler`, `blink::WebInputEvent` |
+//! | [`message_name`] | a mojo message's name in the trace (its interface and method) |
 //! | [`webdriver`] | (chromedriver's injected JS) WebDriver's work in the renderer |
 //! | [`websocket`] | `services/network/public/mojom/websocket.mojom` chunked WebSocket messages and flow-control credits |
 
@@ -60,6 +61,7 @@ pub mod font;
 pub mod header_list;
 pub mod indexed_db;
 pub mod input;
+pub mod message_name;
 pub mod network;
 pub mod prescan;
 mod relay_buffer;

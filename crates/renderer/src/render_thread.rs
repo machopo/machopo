@@ -13,6 +13,7 @@ use dom::NavigationType;
 use gfx::{PointF, RectF, SizeF};
 use protocol::control_channel::BrowserSender;
 use protocol::input::{InputEvent, Modifiers};
+use protocol::message_name::Named;
 use protocol::network::{LoadResult, RedirectInfo};
 use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{
@@ -1386,7 +1387,10 @@ impl RenderThread {
     /// Returns false on shutdown.
     fn run_task(&mut self, task: MainThreadTask) -> bool {
         match task {
-            MainThreadTask::Browser { local_root, msg } => self.handle_message(local_root, *msg),
+            MainThreadTask::Browser { local_root, msg } => {
+                let _span = trace_event::trace_event!("Receive", message = %Named(&*msg));
+                self.handle_message(local_root, *msg)
+            }
             MainThreadTask::CanvasEncoded { id, file } => {
                 self.canvas_encoded(id, file);
                 true

@@ -51,6 +51,7 @@ use dom_api::{
     WorkerStart,
 };
 use protocol::control_channel::BrowserSender;
+use protocol::message_name::Named;
 use protocol::network::{
     CredentialsMode, LoadResult, RequestDestination, RequestMode, ResourceRequest, ResponseTainting,
 };
@@ -1090,6 +1091,9 @@ impl GlobalHost {
         request: ResourceRequest,
         timeout: Option<std::time::Duration>,
     ) -> SyncLoad {
+        // The worker's thread waits for the browser, as the main thread's
+        // calls do.
+        let _span = trace_event::trace_event!("SyncCall");
         let request_id = self.next_request_id();
         let worker = Some(self.token);
         let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
@@ -1476,6 +1480,7 @@ fn run(thread: WorkerThread) {
     let result = loop {
         match tasks.next(script, None) {
             Some(WorkerTask::Browser(msg)) => {
+                let _span = trace_event::trace_event!("Receive", message = %Named(&*msg));
                 // It asked nothing else yet.
                 if let RendererMsg::DedicatedWorkerScript { result, .. } = *msg {
                     break result;
@@ -2265,6 +2270,13 @@ fn run_worker_loop(
         );
         let Some(task) = tasks.next(wanted, None) else {
             continue;
+        };
+        // A message from the browser, as the worker's thread takes it.
+        let _span = match &task {
+            WorkerTask::Browser(msg) => {
+                trace_event::trace_event!("Receive", message = %Named(&**msg))
+            }
+            _ => None,
         };
         match task {
             WorkerTask::Message(message) => engine.post_message(message),

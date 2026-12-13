@@ -24,6 +24,7 @@ use base::SequenceNumber;
 use crossbeam_channel::{Receiver, Select, SelectTimeoutError, Sender, TryRecvError, unbounded};
 use gfx::Size;
 use protocol::SharedBuffer;
+use protocol::message_name::Named;
 use protocol::viz::{
     BeginFrameObserver, CompositorFrameSinkMsg, CopyOutputRequest, DisplayMsg, FrameSinkId,
     Mailbox, ResourceId, TransferableResource, VizMsg,
@@ -536,6 +537,13 @@ where
                     Err(TryRecvError::Disconnected) => Some(VizMsg::Display(DisplayMsg::Shutdown)),
                 });
                 while let Some(msg) = next.take() {
+                    // A client's message, as this thread takes it.
+                    let _span = match &msg {
+                        VizMsg::FrameSink(_, msg) => {
+                            trace_event::trace_event!("Receive", message = %Named(msg))
+                        }
+                        _ => None,
+                    };
                     if let VizMsg::FrameSink(sink, msg) = &msg {
                         begin_frames.did_receive(*sink, msg);
                     }

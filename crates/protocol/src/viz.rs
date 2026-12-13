@@ -10,6 +10,7 @@ use std::sync::{Arc, Weak};
 use crate::BigBuffer;
 use crate::MaxWireLen;
 use crate::control_channel::{ChannelLink, send_over, to_browser};
+use crate::message_name::Named;
 use base::numerics::saturated_cast;
 use gfx::{Color, RRectF, RectF, Size, Transform, Vector2dF};
 use serde::{Deserialize, Serialize};
@@ -1288,6 +1289,7 @@ impl CompositorFrameSinkSender {
     /// way to it (or before [`for_sink`](Self::for_sink) binds a sink); the
     /// message is dropped.
     pub fn send(&self, msg: CompositorFrameSinkMsg) -> Result<(), VizGone> {
+        let _span = trace_event::trace_event!("Send", message = %Named(&msg));
         match &self.0 {
             Way::Local {
                 frame_sink_id: Some(frame_sink_id),

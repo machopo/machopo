@@ -560,6 +560,21 @@ let child = Channel::child(client);                 // 在 child 裡
 - **child 不比 host 活得久**（`platform/windows/job.rs`；Chromium 的 `sandbox_win.cc` 的 `CreateUnsandboxedJob`）：在 sandbox 裡的 child 有自己的 job，`Child` 丟掉時結束；其餘的 `spawn` 把 child 放進這個 process 的 job（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），job 唯一的 handle 一直不關、不被繼承，所以 host 不管怎麼結束，kernel 都把 child 結束掉（結束的代碼是 0），不需要 child 配合。不經過 `spawn` 啟動的 process 不在裡面。通常只有一個 job；host 在第一個 child 之後被別人放進另一個 job 時，原本的收不了新的 child，這時再建一個，舊的留著。child 已經結束或正在結束時不算錯（被拒絕時最多等 1 秒）；還在跑而放不進去的，`spawn` 結束它、回報錯誤。
 - **pipe 的兩端**（`pipe()`）：名字是 pid、序號和亂數，只在函式裡；名字第一次用、只有一個 instance、不收別台機器的、client 那一端沒有再建 instance 的權限、server 不能冒用 client，建好後確認 client 連著；失敗就換名字，最多試 8 次。兩端都不被 child 繼承。
 
+## 複製在 trace 裡
+
+每一處複製訊息的位元組的地方，trace 收 `TRACE` 的 span 時是一個 span，名字是往哪裡複製、`bytes` 欄位是幾個位元組（`src/trace.rs` 的 `copy_span!`：沒開 trace 時只有一次讀取和一個分支，什麼都不建，和 `trace_event` 一樣）。這個 crate 直接用 `tracing`，不依賴 `trace_event`：它將來是自己的 repo（`sanity.py spans` 只放行這一個檔案）。數一條路複製了幾次、複製了多少，就數這些 span。
+
+| span | 在哪裡 |
+| --- | --- |
+| `ipc::CopyToFrame` | 訊息的位元組放進 frame（`core::channel` 的送出）：每一則訊息都有，多半只有幾十個位元組 |
+| `ipc::CopyToMessage` | 值裡的位元組寫進訊息（`codec` 的 inline 的位元組；轉送時從 region 讀出來的；過通道的 data pipe 的一段放進控制訊息） |
+| `ipc::CopyFromMessage` | 訊息裡的位元組讀進值（`codec`）；過通道的 data pipe 的一段從訊息拿出來 |
+| `ipc::CopyToRegion` | 位元組放進 region（`core::region` 的 `put`、`put_from`） |
+| `ipc::CopyFromRegion` | region 裡的讀出來（`Table::read`；轉送時） |
+| `ipc::CopyFromSharedBuffer` | `SharedBuffer` 的內容複製出來（`copy_to`、`chunks`） |
+
+一段大的位元組過通道的路是兩次複製（放進 region、讀出來），留在訊息裡的是三次（放進訊息、放進 frame、讀出來）；`SharedBuffer` 是寫的一端直接寫進 region，讀的一端要的時候才複製。
+
 ## `unsafe` 的論證
 
 在 `crates/ipc/soundness.md`：要保證的性質、信任誰、對 kernel 的假設、不變式、每一處 `unsafe` 為什麼安全、修改時要審查什麼。新增或改動一處 `unsafe` 時，程式裡的 `// SAFETY:` 和那份文件一起改。

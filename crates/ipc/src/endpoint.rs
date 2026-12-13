@@ -1360,6 +1360,9 @@ impl<P: Platform> Endpoint<P> {
                             pipe,
                             bytes: &bytes,
                         };
+                        // Copied into the message, and from there into
+                        // its frame (`ipc::CopyToFrame`, within).
+                        let _copy = crate::trace::copy_span!("ipc::CopyToMessage", bytes.len());
                         if self.inner.control(&data, Vec::new()).is_err() {
                             return false;
                         }
@@ -1818,7 +1821,11 @@ fn control<P: Platform>(
             let Some(producer) = incoming.get(pipe)? else {
                 return Ok(());
             };
-            match producer.try_write(Bytes::copy_from_slice(bytes)) {
+            let copied = {
+                let _copy = crate::trace::copy_span!("ipc::CopyFromMessage", bytes.len());
+                Bytes::copy_from_slice(bytes)
+            };
+            match producer.try_write(copied) {
                 Ok(()) => Ok(()),
                 Err(TryWriteError::Full) => Err(BadMessage::PipeOverrun { pipe }),
                 // Its reader went: the cancel is on its way to the peer.

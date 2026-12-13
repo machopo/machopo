@@ -344,6 +344,7 @@ impl<'a, 'r, S: Serializer> Serializer for Ser<'a, 'r, S> {
                 return ser::SerializeTupleVariant::end(region);
             }
         }
+        let _copy = crate::trace::copy_span!("ipc::CopyToMessage", v.len());
         self.inner
             .serialize_newtype_variant(NAME, INLINE, "Inline", &Raw(v))
     }
@@ -428,9 +429,14 @@ impl<'a, 'r, S: Serializer> Serializer for Ser<'a, 'r, S> {
             drop(placing);
             let Some(number) = number else {
                 let mut bytes = vec![0; relaying.len()];
-                if !crate::core::region::copy_out(&**relaying.memory(), 0, &mut bytes) {
+                let copied = {
+                    let _copy = crate::trace::copy_span!("ipc::CopyFromRegion", bytes.len());
+                    crate::core::region::copy_out(&**relaying.memory(), 0, &mut bytes)
+                };
+                if !copied {
                     return Err(ser::Error::custom("a region shorter than it said"));
                 }
+                let _copy = crate::trace::copy_span!("ipc::CopyToMessage", bytes.len());
                 return self
                     .inner
                     .serialize_newtype_variant(NAME, INLINE, "Inline", &Raw(&bytes));
@@ -1187,6 +1193,32 @@ impl<'de, V: Visitor<'de>> DeserializeSeed<'de> for Inline<V> {
     type Value = V::Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<V::Value, D::Error> {
-        deserializer.deserialize_bytes(self.0)
+        deserializer.deserialize_bytes(CopiedOut(self.0))
+    }
+}
+
+/// A visitor of bytes in the message, which copies them out (a message
+/// is read into values of its own): each copy is in the trace.
+struct CopiedOut<V>(V);
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for CopiedOut<V> {
+    type Value = V::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.expecting(f)
+    }
+
+    fn visit_borrowed_bytes<E: de::Error>(self, v: &'de [u8]) -> Result<V::Value, E> {
+        let _copy = crate::trace::copy_span!("ipc::CopyFromMessage", v.len());
+        self.0.visit_borrowed_bytes(v)
+    }
+
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<V::Value, E> {
+        let _copy = crate::trace::copy_span!("ipc::CopyFromMessage", v.len());
+        self.0.visit_bytes(v)
+    }
+
+    fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<V::Value, E> {
+        self.0.visit_byte_buf(v)
     }
 }

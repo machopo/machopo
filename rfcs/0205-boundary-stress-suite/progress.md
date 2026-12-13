@@ -10,7 +10,10 @@
 | 1b 套件：`scripts/` 底下的 `boundary/`、`test.py boundary`、情境的格式、伺服器、量記憶體和看門狗、預期的比對、第一個情境 | ✅ | 2026-12-13 |
 | 1c 盤點的情境：RFC 0203 `details.md` 裡標「測」的情況，各平台的預期 | ✅ | 2026-12-13 |
 | 1d 什麼時候跑：`docs/testing.md`、testing 的 skill、`docs/test-gaps.md` | ✅ | 2026-12-13 |
-| 2 熱路徑的清單和計數 | | |
+| 2a 計數的點：訊息的送和收、交給別的 thread、複製大內容的地方的 trace event（帶訊息的種類），測試裡數兩個 mark 之間的 event 的工具，第一個計數的測試 | ✅ | 2026-12-13 |
+| 2b 清單：`docs/hot-paths.md`，每一條路的數字由 2a 量，對照 Chromium 的原始碼 | ✅ | 2026-12-13 |
+| 2c 計數的測試：清單裡數得出來的每一列一個，mutation test | ✅ | 2026-12-13 |
+| 2d 吞吐量：`bench.py ipc`，基準記在這裡 | ✅ | 2026-12-13 |
 | 3 fuzz 的對端和假的 renderer | | |
 | 4 Browser 的 fuzzer 上 CI | | |
 
@@ -29,6 +32,12 @@
 | `details.md` 裡標「測」的每一列有情境（沒做的寫了原因），machopo 上照預期，預期的失敗指到寫了這個行為的 `docs/limitations.md` 的節 | `python3 scripts/test.py boundary`；對應表和沒做的在下面 1c 的一段 |
 | 同樣的情境在 Chrome 上都通過 | `python3 scripts/test.py boundary --browser chrome` |
 | 什麼時候跑、為什麼不在 CI 上寫在 `docs/testing.md`、testing 的 skill 和 `docs/test-gaps.md` | `python3 scripts/sanity.py docs`；讀那三處 |
+| 一則訊息的名字是它的 enum 和 variant（unit、newtype、tuple、struct 四種），不讀它的欄位；包著訊息的 newtype 是那則訊息；不是 enum 的沒有名字 | `cargo test -p protocol --lib -- message_name` |
+| span 的 `message` 和 `bytes` 欄位是 slice 名字的一部分，每次 enter 都是；別的欄位、型別不對的不是 | `cargo test -p shell --lib -- trace::tests::a_message_or_a_byte_count_names_a_slice` |
+| 數得到每一則訊息的送和收（在哪條 thread）、renderer 的 thread 同步等 Browser、`ipc` 的每一種大的複製：1 KiB 和 1 MiB 的 script、串流的 1 MiB body、worker 的 `fetch()` 和 `importScripts`、`document.cookie`、對別的網站的 iframe `postMessage` 1 MiB、十個畫面、一次按下滑鼠，renderer 是 process 和 thread 兩種都數 | `cargo test -p shell --test it -- hot_paths` |
+| `docs/hot-paths.md` 的同步等的表每一列都有計數的測試：`document.cookie` 的讀和寫、`navigator.cookieEnabled`、第一次用 `localStorage`（第二次不問）、`window.open()`、main thread 的同步 XHR、第一次用系統字型的 family（每一次都是同步等、經過哪幾條 thread，再用不問，經過 fallback 拿到的 family 用名字再用也不問）、worker 的 `importScripts`；renderer 留著不再問的拿掉時測試失敗 | `cargo test -p shell --test it -- hot_paths`；`python3 scripts/test.py mutate rfcs/0205-boundary-stress-suite/mutate-2c.toml` |
+| `bench.py ipc` 的五個 case 在 machopo（renderer 是 process 和 thread）和 Chrome for Testing 裡都量得出數值；跨過邊界的錯了（body 少一個位元組、script 沒跑、iframe 答錯、讀回來的 cookie 不一樣）時那一次是錯誤，不交出數字，結束碼是 1；報告的比值方向、沒比的 case、`--against` 的報告 | `python3 scripts/bench/ipc/ipc_test.py`；`python3 scripts/test.py mutate rfcs/0205-boundary-stress-suite/mutate-2d.toml` |
+| 吞吐量和延遲的基準記下來（machopo 和 Chrome，renderer 是 process 和 thread） | `python3 scripts/bench.py ipc`、`--single-process`；數字在下面 2d 的一段 |
 
 ## 做過的檢查
 
@@ -105,3 +114,72 @@
 - **1d**：什麼時候跑在 1b 時已經寫進 `docs/testing.md`（「測試的種類」）、testing 的 skill 和 `docs/test-gaps.md`（「缺少的工具和檢查」）；這一步補了 Browser 開著的檔案的上限，test-gaps 那一列改成 `ci` profile（原本寫 release）。`tests/boundary/README.md` 的頁面一節補上新的 helper、開分頁和伺服器的路徑（細節指到 `harness.js` 和 `server.py` 的說明）。
 - **第 1 階段做完時的檢查**：`cargo test --workspace` 7,271 個通過、2 個 ignored；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 的 `docs`、`tests`、`unsafe`、`deps`、`spans`、`boundary`、`numerics`；`boundary_test.py` 29 個測試通過。
 - **macOS 和 Windows 沒有跑**：預期都是 Linux 上量的，沒有平台的覆寫；第一次在那兩個平台跑時照量到的補。
+
+### 2a 計數的點（2026-12-13，Fedora 45）
+
+- **計數的點**：`protocol` 的四個送訊息的地方是 `Send <訊息>`；拿訊息來做事的每一條 thread 是 `Receive <訊息>`（Browser 的 IO thread 的 `IoThreadHost` 和 process 的通道的 `ChannelHost`、UI thread 的 `BrowserView`、Viz 的 thread；renderer 的 IO thread、main thread、compositor thread、worker 的 thread 的兩處：等自己的 script 時和 task 的迴圈）；`sync_call_of` 和 worker 的 `load_with_timeout` 是 `SyncCall`；`ipc` 的 13 處複製是 `ipc::Copy…`（`bytes` 是位元組數）。訊息的名字由 `protocol::message_name` 照 serde 的 variant 讀出來（一個只認 variant 的 `Serializer`，讀到就以錯誤停下，欄位不讀）；`shell` 的 trace layer 把 `message`、`bytes` 兩個欄位接在 slice 的名字後面。renderer 的 IO thread 交給 main thread 和 compositor 的改走新的 `deliver`（不經過 `send`，不然多算一次 `Send`）。
+- **做的時候改的設計**：`ipc` 的複製從 event 改成 span（和 `trace_event!` 一樣先看 level，複製花的時間也看得到），「已決定的事項」第 8 條照改了。測試裡的 `shell::headless`（測試用的整條 pipeline）原本也加了 `Receive`，mutation test 發現它從來不在 trace 裡（machopo 的 `--headless` 走的是沒有視窗的 `BrowserView`），拿掉了。
+- **計數的工具**（`crates/shell/tests/it/hot_paths.rs`）：讀 Browser 和每個 renderer process 的 trace，數兩個 mark 之間開始的 slice，一種一行（`次數 名字 [thread]`；複製是 `量 單位 名字 [thread]`：照 thread 加起來、取最近的 KiB、MiB 或 tile，1 KiB 以下的不算，每則訊息放進 frame 的那幾十個位元組就不在裡面），和寫死的清單比。和 Chromium 一樣的 Perfetto 的時鐘，Browser 和 renderer 的 trace 在同一條時間線上。
+  - **trace 的讀法的 bug**：測試讀 trace 的程式只在 track event 的 packet 往前推 incremental clock，Perfetto 的 SDK 是每個帶時間的 packet 都推（track 的 descriptor 也是），main thread 的 slice 因此早了 0.4～5 ms。改成和 `scripts/bench/common.py` 一樣（它早就這樣讀）。
+  - **mark 不準**：`performance.mark` 照規格粗化到 100 µs、加上 jitter，`WebDriverReply` 看起來在 mark 前 22 µs。測試在 mark 和要數的事之間留 5 ms 的空檔；畫面的測試把 mark 對齊到它所在的 `ProxyMain::BeginMainFrame` 的開頭；自動化自己的訊息（`WebDriver…`、`DevTools…`）不算；開始之前等頁面畫好（`drawn`）。
+  - **數字會變的地方**：一則帶 body 的訊息的長度跟著 header 差幾個位元組（1243 或 1248），串流的 body 段數看網路一次讀到多少，所以複製比總量不比次數；跨 process 的 `postMessage`，renderer 的第一則大訊息還沒有 region（放在訊息裡），測試先送一則再數第二則；剛加進去的 iframe 的 visual properties 的同步會落在區間裡，setup 等兩個畫面。
+- **新的測試**：`protocol` 的 `message_name` 兩個（四種 variant、欄位不讀、newtype、不是 enum 的；協定裡的訊息有名字）；`shell` 的 trace layer 一個（`a_message_or_a_byte_count_names_a_slice`）；`hot_paths` 9 個：1 KiB 和 1 MiB 的 script、串流的 1 MiB body、worker 的 `fetch()` 和 `importScripts`、`document.cookie`、對別的網站的 iframe `postMessage` 1 MiB、十個畫面、一次按下滑鼠，每個都跑 process 和 thread 兩種 renderer。各連跑 3 次以上，數字都一樣。
+- **mutation test**（`mutate-2a.toml`，37 條）：第一輪 27 條抓到、5 條沒抓到、5 條編不過（三條 `None` 推不出型別、兩條把 visitor 的呼叫一起拿掉了，修了 mutant）。沒抓到的：headless 的 `Receive`（見上，改成弄壞 `BrowserView` 的）；`put_from` 和 `SharedBuffer::copy_to`（加了跨網站的 `postMessage` 測試）；worker 的 task 迴圈的 `Receive`（`importScripts` 的回答在等的迴圈裡拿，加了 worker 的 `fetch()` 測試）；轉送時放進訊息的兩個複製（池子沒有空的 region 時才走，記進 `docs/test-gaps.md` 的「只靠審查」）；`visit_bytes` 的 span（postcard 從 slice 讀只呼叫 `visit_borrowed_bytes`，記成等價）。補跑之後 37 條裡 34 條抓到。有幾條 6 秒就結束（只重編下游的 crate），手動套了一條（`CompositorSender::send` 不數），確認是少了 `Send CompositorMsg::HandleInputEvent [machopo]` 那一行而失敗。
+- **順便守住的**：`docs/test-gaps.md` 的「沒有計數守著的優化」有兩項現在有計數：分頁的「shared image 的像素用完了」的轉告（拿掉 `with_pixels_returned` 時 `ten_frames` 失敗）、compositor 把 tile 直接畫在通道的共用記憶體裡的接線（拿掉時多了 `10 tiles ipc::CopyToRegion [Compositor]`）。那兩項改寫成剩下守不住的部分（headless 的那一處、Viz 寫進 GPU 的那一次）。
+- **和 Chromium 不同的地方**（讀原始碼，對照寫在 `docs/hot-paths.md`）：每個畫面重畫的 tile 建一個新的 shared image、放掉舊的（Chromium 的 `ResourcePool` 重複用），用完的像素另外一則訊息（Chromium 跟著 ack）；`BeginFrame` 和輸入事件經過 renderer 的 IO thread（Chromium 的 compositor thread 直接收）；按下滑鼠多一則 `DidReceiveUserActivation`；`document.cookie` 每讀一次都同步等（Chromium 用共用記憶體的版本號跳過）；不串流的 body 複製 3 次（Chromium 2 次）。這些是之後的子 RFC 的材料，這一步只記下來；不是使用者看得到的限制，不寫進 `docs/limitations.md`。
+- **量測工具的測試**（動到 `MACHOPO_TRACE`）：`blink_perf_test.py`、`census_test.py` 通過；`raster_test.py` 的兩個、`speedometer_test.py` 的 `test_the_probe_posts_what_machopo_lacks` 失敗，和 1a 記下的一樣，在不含這一步的 `main` 上也失敗。
+- **不穩定的測試**：整套跑 `cargo test -p shell` 時 `trace::marks_and_measures_are_chromes_user_timing_events` 失敗過一次（第 120 行，`past` 和第一個 measure 差超過 50 µs），之後整套連跑兩次、單獨跑 5 次、所有核心都忙時跑 15 次都過。它比的兩個時間都是過去的、在 trace 裡是絕對的時間，和這一步改的 incremental clock 的讀法無關；每個時間是頁面的時鐘和 trace 的時鐘各讀一次換算的，兩次讀之間被搶走 CPU 就差得比 50 µs 多。沒有改。
+- **`browser` 的 `dom_storage::a_pages_local_storage_lasts_in_the_profiles_folder`**：整個 `browser` 的 binary 跑 7 次失敗 2 次（重開同一個 profile 的資料夾時 `InUse`，占用的是自己）。`docs/test-gaps.md` 已經有這一項（關閉不等背景 thread 放掉鎖的推測），這一步沒有動 profile 和 storage，只把這次重現的次數補進那一列。
+- **跑過的檢查**：`cargo test -p protocol -p ipc -p trace_event -p compositor -p viz -p renderer -p browser -p shell` 除了上面那一個都通過（`shell` 的整合測試 1022 個、`browser` 的 362 和 181 個、`renderer` 的 210 個）；這些 crate 的 `cargo clippy --all-targets -- -D warnings`；`cargo fmt --check`；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`。
+
+### 2c 計數的測試（2026-12-13，Fedora 45）
+
+- **新的測試**（`hot_paths`，每個都跑 process 和 thread 兩種 renderer）：`cookies_enabled`；`a_storage_areas_first_use`（第一次用 `localStorage` 等一次，同一個 task 裡第二次讀不問）；`a_window_opened`（只比等的那幾則：新視窗的導覽在等完之後，它的訊息可能落在 mark 之後）；`a_sync_xhr`（1 KiB）；`a_font_familys_first_use`；`a_cookie_read` 改名 `a_cookie_read_and_written`（寫是一則不等的 `SetCookie`）。`docs/hot-paths.md` 的同步等的表每一列都有測試了。14 個連跑 3 次都過。
+- **字型的測試**：用系統的字型（`--test-fonts` 的字型在 renderer 自己裡面，不問 Browser）。次數看機器（這台第一次用 `monospace` 是 24 個 family、23 次字型檔，47 次等），所以不比次數，比的是每一次都是同步等、經過 Browser 的 IO thread、由字型的 thread 回答，此外沒有別的訊息；同一個 generic family 再用不問；先經過泰文的 fallback 拿到的 family，用它的名字再用也不問。名字在測試裡用 `text::SystemFontManager` 問（`shell` 的 dev-dependencies 加了 `text`）。沒有字型的機器（段落的寬是 0）跳過：本來用「沒問到 family」判斷，可是不小心用成測試字型時也會這樣而空過，改成看寬度，並手動把字型換成測試字型，確認測試失敗。
+- **mutation test**（`mutate-2c.toml`，4 條）：storage area 不留、family 不留、寫 cookie 之後讀回來（多一次等）、`cookieEnabled` 不問就回答。第一輪 family 那條沒抓到：同一個 generic family 再用走的是 generic 自己的快取（`generics_set`），碰不到 family 的那一層；加了「fallback 拿到、再用名字」那一段之後 4 條都抓到。計數的點本身是 2a 的 mutant；`window.open` 和同步 XHR 兩列數的就是那些點（拿掉 `Send`、`Receive`、`SyncCall` 時這兩個測試也失敗），沒有另外加。
+- **更正 Chromium 那一欄**：`navigator.cookieEnabled` 原本寫 Chromium 每次都問 `CookiesEnabledFor`（2a 時讀的是 `CookieJar::CookiesEnabled`，沒有往上看是誰呼叫它）。2d 量的時候 Chrome 讀 50 次加起來不到 0.1 ms，回頭讀 Chrome for Testing 152（`152.0.7977.82` 的 tag）的原始碼：`Navigator::cookieEnabled` 只讀 frame 的 `Settings::GetCookieEnabled()`，不問；`CookiesEnabledFor` 只剩 `Document::CookiesEnabled` 在用。`docs/hot-paths.md` 改了那一列。「和 Chromium 不同的地方」（2a 那一段）多一項：machopo 每讀一次 `cookieEnabled` 都同步等，Chromium 不問；和那幾項一樣，留給之後的子 RFC。
+
+### 2d 吞吐量（2026-12-13，Fedora 45，Ryzen AI 9 HX 370，接電源）
+
+- **工具**（`scripts/bench/ipc/`，`bench.py ipc`）：五個 case 各一頁，每一次在新的瀏覽器裡跑（machopo 的 `perf` profile，Chrome for Testing `152.0.7977.82`，都是 headless，綁在最快的 CPU 上）。頁面先跑 2 次不計時，再跑 10 次、每次計時；兩個瀏覽器輪流各跑 3 次。用法在 `docs/benchmarks.md`。
+- **做的時候改的**（「已決定的事項」第 9 條照改了）：
+  - 和 Chrome 並列。
+  - 小訊息的來回分成兩種。
+  - 同步等從 `navigator.cookieEnabled` 改成寫了再讀的 cookie：Chrome 讀 `cookieEnabled` 不問（見 2c 的更正）。Chrome 寫了 cookie 之後讀，`required_committed_writes_` 和共用記憶體的版本都變了，一定要問一次（`CookieJar::IPCNeeded`），兩邊做的事對得上：一則不等的寫，加上一次同步等的讀。
+  - 兩邊的 `performance.now()` 都是 0.1 ms 的解析度，每次的大小調到至少十幾 ms：32 MiB 的 body，8 MiB 的 script，32 MiB 的訊息，500 次來回，1,000 次 cookie。
+- **核對過的前提**：
+  - 兩邊別的網站的 iframe 都在自己的 process：跑著的時候問 `Target.getTargets`，Chrome 有那個 iframe 的 `iframe` target（只有 process 外的 frame 才有），machopo 有兩個 renderer process。
+  - 同網站（同一個 process）的 iframe 拿來比（只當參考，工具沒有這個 case；renderer 是 process，2 次）：
+    - Chrome：來回 8.6 µs，大訊息 2353 MiB/s。所以 Chrome 慢的是跨 process 的那一段：每次來回多約 74 µs，32 MiB 多約 100 ms（讀的：它的 `postMessage` 經過 Browser 的 UI thread 轉送，2a 的 Chromium 對照）。
+    - machopo：來回 9.2 µs，大訊息 3335 MiB/s。跨 process 讓每次來回多約 21 µs，32 MiB 多約 10 ms。
+  - `fetch()` 和 cookie 這兩項，machopo 的 network service 是 Browser 裡的一條 thread，Chrome 的是一個自己的 process：同樣是到 network service，Chrome 多跨一次 process。
+  - machopo 五項都比 Chrome 快，原因沒有再往下分析（沒有取樣）。
+- **基準**（`python3 scripts/bench.py ipc`；machopo 是 `771569b3` 加上這個階段還沒 commit 的改動）。每格是 3 次、每次 10 個值的中位數（95% 區間）；最後一欄是 machopo 的時間 ÷ Chrome 的時間：
+
+  | case | 單位 | machopo（renderer 是 process） | Chrome | 比 | machopo（`--single-process`） | Chrome（同一次） | 比 |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | `fetch-body` | MiB/s | 2612.3（2442.7–2735.0） | 1720.5（1616.2–1797.8） | 0.66 | 2819.4（2666.7–2935.8） | 1675.4（1592.0–1768.0） | 0.59 |
+  | `script` | MiB/s | 987.7（952.4–1012.7） | 557.5（544.2–575.5） | 0.56 | 1066.7（1039.0–1111.1） | 547.9（526.3–555.6） | 0.51 |
+  | `frame-round-trip` | µs | 30.2（29.4–31.0） | 82.5（61.2–99.2） | 0.37 | 21.2（20.0–22.0） | 72.0（66.8–93.4） | 0.29 |
+  | `cookie-round-trip` | µs | 12.4（12.1–12.5） | 38.1（35.9–39.8） | 0.33 | 8.45（8.10–9.00） | 39.2（36.1–45.3） | 0.22 |
+  | `post-message` | MiB/s | 1604.0（1568.6–1616.2） | 288.4（279.0–308.6） | 0.18 | 2935.8（2857.1–3018.9） | 296.4（286.7–311.3） | 0.10 |
+
+  之後的子 RFC 在這台機器上用 `bench.py ipc --against <改之前的 commit>` 對這張表。
+- **新的測試**（`scripts/bench/ipc/ipc_test.py`，17 個）：
+  - 每個 case 的頁面、iframe、body 和 script 的長度、沒有的路徑。
+  - 從頁面送回的拿數值，和報告。
+  - 有 case 失敗時結束碼是 1。
+  - 用 dev profile 的 machopo（renderer 是 process 和 thread 兩種）和 Chrome 各跑每個 case 一次（小的大小）。
+  - 跨過邊界的錯了時那一次是錯誤：body 少一個位元組、script 沒跑、iframe 答錯、讀回來的 cookie 不一樣。
+- **mutation test**（`mutate-2d.toml`，17 條）：第一輪 15 條抓到；沒抓到的兩條是讀回來的 cookie 的檢查和結束碼，各補了一個測試，之後 17 條都抓到。
+- **不穩定的測試**：第一次跑整套時失敗一次，之後 18 次都過（其中 6 次所有核心都忙）。
+  - 原因：測試的訊息只有 256 KiB，machopo 一次大約 0.1 ms，剛好是一格，有時量成 0，速率變成 `Infinity`，送回的 JSON 裡是 `null`，於是被當成錯誤。用 256 KiB 重現了：3 次、共 30 個值，其中一個是 `null`。
+  - 修法：測試的大小調到每次 1 ms 以上（body 和 script 1 MiB，訊息 4 MiB），之後 5 次都過。正式的大小每次至少十幾 ms，不會碰到這個問題。
+- **量測工具的測試**：`ipc_test.py` 17 個通過（含 Chrome for Testing 的）。這一段沒有動 `MACHOPO_TRACE`、renderer 的啟動和 CDP，其他四個工具的測試沒有重跑（2a 的結果見上）。
+
+### 第 2 階段結束的檢查（2026-12-13，Fedora 45）
+
+- `cargo test --workspace`：68 個 test binary，7288 個通過、2 個 ignored、沒有失敗。`bindings` 的 `gc_platform` 在 log 裡印的兩個 panic 是測試自己讓 worker 和 posted job panic，看 panic 有沒有被接住。
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通過。
+- `sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 通過。
+- `hot_paths` 的 14 個計數測試在整套裡也通過。

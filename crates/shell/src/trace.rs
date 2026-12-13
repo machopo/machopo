@@ -8,6 +8,14 @@
 //! two read alike. The page's `performance.mark()` and `measure()`, which
 //! `dom_api` sends as events of the target `blink.user_timing`, are
 //! Chrome's User Timing events. Other log events stay the log's.
+//!
+//! A span with a `message` field (a message's name, where it crosses
+//! between the browser and a renderer, or a thread takes it) or a `bytes`
+//! one (how many bytes a copy copied) has the field's value in its slice's
+//! name: `Send RendererHostMsg::FetchResource`, `ipc::CopyToFrame 1024`.
+//! Those are what the tests that count the hot paths' messages, thread
+//! hops and copies count (as Chromium's trace names a mojo message's
+//! slices by its method); Perfetto's own arguments aren't written.
 
 use std::path::Path;
 
@@ -15,7 +23,7 @@ use dom_js::trace;
 use tracing::Event;
 use tracing::Subscriber;
 use tracing::field::{Field, Visit};
-use tracing::span::Id;
+use tracing::span::{Attributes, Id};
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::Context;
@@ -94,9 +102,21 @@ impl<S> Layer<S> for TraceWriter
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        let mut named = NamedBy::default();
+        attrs.record(&mut named);
+        if let (Some(value), Some(span)) = (named.0, ctx.span(id)) {
+            let name = format!("{} {value}", attrs.metadata().name());
+            span.extensions_mut().insert(SliceName(name));
+        }
+    }
+
     fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
         if let Some(span) = ctx.span(id) {
-            (self.begin)(span.name());
+            match span.extensions().get::<SliceName>() {
+                Some(SliceName(name)) => (self.begin)(name),
+                None => (self.begin)(span.name()),
+            }
         }
     }
 
@@ -123,6 +143,34 @@ where
                 ..
             } => (self.measure)(&name, start, end),
             _ => {}
+        }
+    }
+}
+
+/// A span's slice's name, when a field is part of it (`NamedBy`).
+struct SliceName(String);
+
+/// The value of a span's `message` or `bytes` field, which goes in its
+/// slice's name.
+#[derive(Default)]
+struct NamedBy(Option<String>);
+
+impl Visit for NamedBy {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == "bytes" {
+            self.0 = Some(value.to_string());
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.0 = Some(value.to_owned());
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = Some(format!("{value:?}"));
         }
     }
 }
@@ -220,6 +268,41 @@ mod tests {
             assert_eq!(
                 *recorded.borrow(),
                 ["B FunctionCall", "B Layout", "E", "B Layout", "E", "E"]
+            );
+        });
+    }
+
+    /// A span's `message` (shown, or a string) or `bytes` is in its
+    /// slice's name, each time it is entered; no other field is, nor a
+    /// field of either name that is something else.
+    #[test]
+    fn a_message_or_a_byte_count_names_a_slice() {
+        let subscriber =
+            tracing_subscriber::registry().with(writer().with_filter(filter_fn(is_traced)));
+        tracing::subscriber::with_default(subscriber, || {
+            let name = "RendererHostMsg::FetchResource";
+            let send = tracing::trace_span!("Send", message = %name);
+            send.in_scope(|| {});
+            send.in_scope(|| {});
+            tracing::trace_span!("Receive", message = "RendererMsg::Shutdown").in_scope(|| {});
+            tracing::trace_span!("ipc::CopyToFrame", bytes = 1024u64).in_scope(|| {});
+            tracing::trace_span!("Layout", nodes = 3u64, bytes = "not a count").in_scope(|| {});
+        });
+        RECORDED.with(|recorded| {
+            assert_eq!(
+                *recorded.borrow(),
+                [
+                    "B Send RendererHostMsg::FetchResource",
+                    "E",
+                    "B Send RendererHostMsg::FetchResource",
+                    "E",
+                    "B Receive RendererMsg::Shutdown",
+                    "E",
+                    "B ipc::CopyToFrame 1024",
+                    "E",
+                    "B Layout",
+                    "E"
+                ]
             );
         });
     }

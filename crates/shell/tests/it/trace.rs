@@ -190,7 +190,7 @@ fn traced(
 
 /// Where a run of machopo is to write its trace: alone in a folder of its
 /// own, with nothing an earlier run left.
-fn trace_file(name: &str) -> PathBuf {
+pub(crate) fn trace_file(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("shell-trace")
         .join(name);
@@ -201,7 +201,7 @@ fn trace_file(name: &str) -> PathBuf {
 
 /// The traces renderer processes wrote beside the browser's `file`: its
 /// name with each one's process id after it.
-fn renderer_files(file: &std::path::Path) -> Vec<PathBuf> {
+pub(crate) fn renderer_files(file: &std::path::Path) -> Vec<PathBuf> {
     let name = file.file_name().unwrap().to_str().unwrap();
     let mut files: Vec<PathBuf> = std::fs::read_dir(file.parent().unwrap())
         .unwrap()
@@ -306,31 +306,31 @@ fn main_thread_cppgc_phases(trace: &Trace) -> Vec<&str> {
     names
 }
 
-const BEGIN: u64 = 1;
+pub(crate) const BEGIN: u64 = 1;
 const END: u64 = 2;
-const INSTANT: u64 = 3;
+pub(crate) const INSTANT: u64 = 3;
 
 /// The track events of a Perfetto trace as Perfetto's SDK writes them,
 /// and its tracks.
-struct Trace {
-    events: Vec<TrackEvent>,
-    tracks: HashMap<u64, Track>,
+pub(crate) struct Trace {
+    pub(crate) events: Vec<TrackEvent>,
+    pub(crate) tracks: HashMap<u64, Track>,
 }
 
-struct TrackEvent {
+pub(crate) struct TrackEvent {
     /// `TrackEvent.type`: [`BEGIN`], [`END`], [`INSTANT`].
-    kind: u64,
-    name: String,
-    categories: Vec<String>,
+    pub(crate) kind: u64,
+    pub(crate) name: String,
+    pub(crate) categories: Vec<String>,
     /// Its own, or its sequence's default (its thread's).
-    track: Option<u64>,
+    pub(crate) track: Option<u64>,
     /// ns, on the clock it was written with.
-    time: u64,
+    pub(crate) time: u64,
 }
 
-struct Track {
+pub(crate) struct Track {
     parent: Option<u64>,
-    thread: Option<String>,
+    pub(crate) thread: Option<String>,
 }
 
 /// A sequence's state: what it interned, its default track, and where its
@@ -348,7 +348,7 @@ struct Sequence {
 const INCREMENTAL_CLOCK: u64 = 64;
 
 impl Trace {
-    fn read(bytes: &[u8]) -> Self {
+    pub(crate) fn read(bytes: &[u8]) -> Self {
         let mut sequences: HashMap<u64, Sequence> = HashMap::new();
         let mut events = Vec::new();
         let mut tracks = HashMap::new();
@@ -401,13 +401,20 @@ impl Trace {
                     },
                 );
             }
+            // Every packet of a sequence moves its incremental clock, not
+            // the track events alone: Perfetto writes each as its time
+            // since the sequence's last (`TrackEventInternal::
+            // NewTracePacket`), a track's descriptor too, which comes
+            // before the first event on that track.
+            let mut time = first(8).map_or(0, Value::int);
+            if first(8).is_some()
+                && first(58).map(Value::int).or(sequence.clock) == Some(INCREMENTAL_CLOCK)
+            {
+                sequence.time += time;
+                time = sequence.time;
+            }
             if let Some(event) = first(11) {
                 let event = fields(event.bytes());
-                let mut time = first(8).map_or(0, Value::int);
-                if first(58).map(Value::int).or(sequence.clock) == Some(INCREMENTAL_CLOCK) {
-                    sequence.time += time;
-                    time = sequence.time;
-                }
                 let name = match field(&event, 23) {
                     Some(name) => name.string(),
                     None => field(&event, 10)
@@ -435,7 +442,7 @@ impl Trace {
     }
 
     /// The track of the thread named `name`.
-    fn thread_track(&self, name: &str) -> u64 {
+    pub(crate) fn thread_track(&self, name: &str) -> u64 {
         *self
             .tracks
             .iter()
