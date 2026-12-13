@@ -2112,6 +2112,7 @@ impl LayerTreeHostImpl {
                 flags,
                 rect,
                 transform: to_surface,
+                sorting_context_id: 0,
             });
         }
         (!regions.is_empty()).then(|| {
@@ -2751,6 +2752,7 @@ impl Drawing<'_> {
             rounded_clip: clips.rounded.map(|r| target.rrect(r)),
             opacity: self.opacity_between(properties.effect, group.effect),
             blend_mode: properties.blend_mode,
+            sorting_context_id: 0,
         };
         let layer = match layer {
             LayerImpl::Picture(layer) => layer,
@@ -3033,6 +3035,7 @@ impl Drawing<'_> {
                     .parent
                     .map_or(1.0, |p| self.opacity_between(p, parent.effect)),
             blend_mode: BlendMode::SrcOver,
+            sorting_context_id: 0,
         });
         out.quads.push(DrawQuad {
             rect,

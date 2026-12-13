@@ -1356,6 +1356,7 @@ mod tests {
                 flags: HitTestFlags::CHILD_SURFACE,
                 rect: RectF::new(0.0, 0.0, 100.0, 100.0),
                 transform: Transform::translate(10.0, 20.0),
+                sorting_context_id: 0,
             }],
         }));
         display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), root_frame.clone());
@@ -1379,6 +1380,7 @@ mod tests {
                 flags: HitTestFlags::CHILD_SURFACE,
                 rect: RectF::new(0.0, 0.0, 40.0, 40.0),
                 transform: Transform::translate(5.0, 5.0),
+                sorting_context_id: 0,
             }],
         }));
         display.submit_compositor_frame(child, child_sid.local_surface_id, child_frame);

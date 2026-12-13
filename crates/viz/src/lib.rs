@@ -42,8 +42,10 @@
 )]
 
 mod begin_frame_source;
+mod bsp_tree;
 mod display;
 mod display_scheduler;
+mod draw_polygon;
 mod filters;
 pub mod gpu_context;
 pub mod hit_test;

@@ -32,7 +32,9 @@ pub use viz_platform::MakeSurface;
 use viz_platform::swap_chain_format;
 use viz_platform::{FrameTarget, PlatformPresenter, SurfacePresenter};
 
+use crate::bsp_tree::BspTree;
 use crate::display::{CopyFailure, DirectRenderer, Pixels, SharedImageHandle};
+use crate::draw_polygon::{DrawPolygon, NEAR_W_EPS};
 use crate::filters::{
     BackdropUniform, BackdropVertex, EdgeMode, FilterPipelines, FilterTextures, QuadMatrices,
     filter_outset, quad_matrices_at,
@@ -131,10 +133,6 @@ const NO_EDGE: f32 = 1.0e6;
 /// finds a quad's edges on its layer's).
 const AA_EPSILON: f32 = 1.0 / 1024.0;
 
-/// Homogeneous `w` near-plane clipping threshold: keeps 3 orders of magnitude
-/// margin above WGSL `f32` precision so `1 / w` cannot overflow or flip.
-const NEAR_W_EPS: f64 = 1e-4;
-
 /// Maximum screen-space miter outset (in output pixels) for an AA corner under
 /// perspective.
 const MAX_AA_MITER: f64 = 2.0;
@@ -191,23 +189,7 @@ fn project_quad(
     {
         return None;
     }
-    let aligned = transform.as_translation().is_some()
-        && [
-            transform.map_point_2d(PointF::new(rect.x, rect.y)),
-            transform.map_point_2d(PointF::new(rect.right(), rect.bottom())),
-        ]
-        .iter()
-        .all(|p| p.is_some_and(|p| p.x.fract() == 0.0 && p.y.fract() == 0.0));
-    let on = |a: f32, b: f32| (a - b).abs() < AA_EPSILON;
-    let aa = match layer_rect {
-        Some(layer) if !aligned => [
-            on(rect.x, layer.x),
-            on(rect.y, layer.y),
-            on(rect.right(), layer.right()),
-            on(rect.bottom(), layer.bottom()),
-        ],
-        _ => [false; 4],
-    };
+    let aa = quad_aa_flags(rect, transform, layer_rect);
 
     let (rx0, ry0) = (f64::from(rect.x), f64::from(rect.y));
     let (rx1, ry1) = (f64::from(rect.right()), f64::from(rect.bottom()));
@@ -508,6 +490,210 @@ fn project_quad(
         };
     }
     Some((out, count))
+}
+
+/// Computes per-edge anti-aliasing flags for the four edges of `rect`
+/// (`[left, top, right, bottom]`) relative to its layer's `layer_rect`.
+fn quad_aa_flags(rect: RectF, transform: &Transform, layer_rect: Option<RectF>) -> [bool; 4] {
+    let aligned = transform.as_translation().is_some()
+        && [
+            transform.map_point_2d(PointF::new(rect.x, rect.y)),
+            transform.map_point_2d(PointF::new(rect.right(), rect.bottom())),
+        ]
+        .iter()
+        .all(|p| p.is_some_and(|p| p.x.fract() == 0.0 && p.y.fract() == 0.0));
+    let on = |a: f32, b: f32| (a - b).abs() < AA_EPSILON;
+    match layer_rect {
+        Some(layer) if !aligned => [
+            on(rect.x, layer.x),
+            on(rect.y, layer.y),
+            on(rect.right(), layer.right()),
+            on(rect.bottom(), layer.bottom()),
+        ],
+        _ => [false; 4],
+    }
+}
+
+/// Converts a BSP-output [`DrawPolygon`] into [`ProjectedVertex`]es ready for
+/// fan triangulation, applying 0.5 px per-edge anti-aliasing ONLY to edges
+/// that still carry an original outer quad edge tag (`out_edge == Some(k)`
+/// with `aa[k]`). BSP split edges and near-plane clip edges stay un-outset
+/// and carry [`NO_EDGE`] so adjacent split halves meet seamlessly.
+fn project_polygon(
+    poly: &DrawPolygon,
+    rect: RectF,
+    to_target: &Transform,
+    layer_rect: Option<RectF>,
+) -> Option<Vec<ProjectedVertex>> {
+    let verts = poly.vertices();
+    let count = verts.len();
+    if count < 3 {
+        return None;
+    }
+    let aa = quad_aa_flags(rect, to_target, layer_rect);
+
+    let (mut sum_x, mut sum_y) = (0.0_f64, 0.0_f64);
+    for v in verts {
+        if !(v.sx.is_finite() && v.sy.is_finite()) {
+            return None;
+        }
+        sum_x += v.sx;
+        sum_y += v.sy;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "polygon vertex count is small relative to 2^53 mantissa"
+    )]
+    let inv_n = 1.0 / (count as f64);
+    let (cx, cy) = (sum_x * inv_n, sum_y * inv_n);
+
+    let mut poly_edges: Vec<Option<(f64, f64, f64, f64)>> = vec![None; count];
+    let mut aa_lines: [Option<(f64, f64, f64, f64)>; 4] = [None; 4];
+    for i in 0..count {
+        let next_i = if i.saturating_add(1) == count {
+            0
+        } else {
+            i.saturating_add(1)
+        };
+        let (Some(a), Some(b)) = (verts.get(i), verts.get(next_i)) else {
+            return None;
+        };
+        let (ex, ey) = (b.sx - a.sx, b.sy - a.sy);
+        let len = ex.hypot(ey);
+        if len > 1e-6 && len.is_finite() {
+            let (mut nx, mut ny) = (-ey / len, ex / len);
+            if nx * (cx - a.sx) + ny * (cy - a.sy) < 0.0 {
+                nx = -nx;
+                ny = -ny;
+            }
+            if let Some(slot) = poly_edges.get_mut(i) {
+                *slot = Some((nx, ny, a.sx, a.sy));
+            }
+            if let Some(k) = a.out_edge.map(usize::from)
+                && aa.get(k).copied().unwrap_or(false)
+                && let Some(line_slot) = aa_lines.get_mut(k)
+            {
+                *line_slot = Some((nx, ny, a.sx, a.sy));
+            }
+        }
+    }
+
+    let mut working = verts.to_vec();
+    if aa_lines.iter().any(Option::is_some)
+        && let Some(inv_h) = to_target.inverse_2d_projection()
+    {
+        for i in 0..count {
+            let prev_i = i.checked_sub(1).unwrap_or(count.saturating_sub(1));
+            let (Some(prev_v), Some(curr_v)) = (verts.get(prev_i), verts.get(i)) else {
+                continue;
+            };
+            let s_prev = if prev_v
+                .out_edge
+                .is_some_and(|k| aa.get(usize::from(k)).copied().unwrap_or(false))
+            {
+                0.5
+            } else {
+                0.0
+            };
+            let s_curr = if curr_v
+                .out_edge
+                .is_some_and(|k| aa.get(usize::from(k)).copied().unwrap_or(false))
+            {
+                0.5
+            } else {
+                0.0
+            };
+            if s_prev == 0.0 && s_curr == 0.0 {
+                continue;
+            }
+            let delta = match (
+                poly_edges.get(prev_i).copied().flatten(),
+                poly_edges.get(i).copied().flatten(),
+            ) {
+                (Some((nx0, ny0, ..)), Some((nx1, ny1, ..))) => {
+                    let det = nx0 * ny1 - ny0 * nx1;
+                    if det.abs() > 0.1 {
+                        // When one adjacent edge is a non-AA BSP split edge
+                        // (`s = 0`), this solves `n_split · delta = 0`, sliding
+                        // the vertex strictly along the split line with zero bleed.
+                        let mut dx_s = (-s_prev * ny1 + s_curr * ny0) / det;
+                        let mut dy_s = (-nx0 * s_curr + nx1 * s_prev) / det;
+                        let len = dx_s.hypot(dy_s);
+                        if len > MAX_AA_MITER && len.is_finite() {
+                            let scale = MAX_AA_MITER / len;
+                            dx_s *= scale;
+                            dy_s *= scale;
+                        }
+                        Some((dx_s, dy_s))
+                    } else if s_prev > 0.0 && s_curr > 0.0 {
+                        let bx = -(nx0 + nx1);
+                        let by = -(ny0 + ny1);
+                        let blen = bx.hypot(by);
+                        let shift = s_prev.max(s_curr);
+                        (blen > 1e-6).then(|| (bx / blen * shift, by / blen * shift))
+                    } else {
+                        // Grazing split seam nearly parallel to an AA edge:
+                        // skip outset so the split edge never shifts across the cut.
+                        None
+                    }
+                }
+                (Some((nx, ny, ..)), None) if s_prev > 0.0 => Some((-nx * s_prev, -ny * s_prev)),
+                (None, Some((nx, ny, ..))) if s_curr > 0.0 => Some((-nx * s_curr, -ny * s_curr)),
+                _ => None,
+            };
+            let Some((dx_s, dy_s)) = delta else {
+                continue;
+            };
+            let (nsx, nsy) = (curr_v.sx + dx_s, curr_v.sy + dy_s);
+            let [lx_h, ly_h, _, lw_h] = inv_h.map_point_4d([nsx, nsy, 0.0, 1.0]);
+            if lw_h > NEAR_W_EPS && lw_h.is_finite() {
+                let (nlx, nly) = (lx_h / lw_h, ly_h / lw_h);
+                let [nx, ny, nz, nw] = to_target.map_point_4d([nlx, nly, 0.0, 1.0]);
+                if nw >= NEAR_W_EPS
+                    && nx.is_finite()
+                    && ny.is_finite()
+                    && nz.is_finite()
+                    && nw.is_finite()
+                    && let Some(slot) = working.get_mut(i)
+                {
+                    slot.x = nx;
+                    slot.y = ny;
+                    slot.z = nz;
+                    slot.w = nw;
+                    slot.sx = nx / nw;
+                    slot.sy = ny / nw;
+                    slot.sz = nz / nw;
+                    slot.lx = nlx;
+                    slot.ly = nly;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for v in &working {
+        if !(v.sx.is_finite() && v.sy.is_finite()) {
+            return None;
+        }
+        let eval = |line: Option<(f64, f64, f64, f64)>| match line {
+            Some((nx, ny, px, py)) => f32_from_f64(nx * (v.sx - px) + ny * (v.sy - py)),
+            None => NO_EDGE,
+        };
+        out.push(ProjectedVertex {
+            x: v.x,
+            y: v.y,
+            w: v.w,
+            lx: v.lx,
+            ly: v.ly,
+            edges: [
+                eval(aa_lines[0]),
+                eval(aa_lines[1]),
+                eval(aa_lines[2]),
+                eval(aa_lines[3]),
+            ],
+        });
+    }
+    Some(out)
 }
 
 /// Converts homogeneous target pixel coordinates `(x, y, w)` into normalized
@@ -911,6 +1097,50 @@ fn clamp_pixel_rect(
     (w > 0 && h > 0).then_some((ix0, iy0, w, h))
 }
 
+/// Builds the triangulated vertices of a backdrop polygon from an already
+/// projected convex ring `poly`, sampling `snapshot` and writing into a target
+/// of `draw_size` whose origin sits at `draw_origin` in the parent target.
+fn backdrop_vertices_from_ring(
+    poly: &[ProjectedVertex],
+    snapshot: (u32, u32, u32, u32),
+    draw_origin: (f32, f32),
+    draw_size: Size,
+) -> Option<Vec<BackdropVertex>> {
+    if poly.len() < 3 {
+        return None;
+    }
+    let max_w = poly.iter().fold(0.0_f64, |acc, v| acc.max(v.w));
+    let (sx, sy, sw, sh) = (
+        f64::from(snapshot.0),
+        f64::from(snapshot.1),
+        f64::from(snapshot.2),
+        f64::from(snapshot.3),
+    );
+    let (ox, oy) = (f64::from(draw_origin.0), f64::from(draw_origin.1));
+    let mut ring = Vec::with_capacity(poly.len());
+    for v in poly {
+        let px = v.x / v.w;
+        let py = v.y / v.w;
+        let position = to_clip_space(draw_size, v.x - ox * v.w, v.y - oy * v.w, v.w, max_w)?;
+        ring.push(BackdropVertex {
+            position,
+            uv: [f32_from_f64((px - sx) / sw), f32_from_f64((py - sy) / sh)],
+            local: [f32_from_f64(v.lx), f32_from_f64(v.ly)],
+        });
+    }
+    let first = *ring.first()?;
+    let mut out = Vec::with_capacity(poly.len().saturating_sub(2).saturating_mul(3));
+    for pair in ring.get(1..)?.windows(2) {
+        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        out.push(first);
+        out.push(a);
+        out.push(b);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Builds the triangulated vertices of the backdrop quad for `rect` mapped by
 /// `to_target` (clipped against `w >= NEAR_W_EPS`), sampling `snapshot` and
 /// writing into a target of `draw_size` whose origin sits at `draw_origin` in
@@ -924,36 +1154,7 @@ fn backdrop_vertices(
     draw_size: Size,
 ) -> Option<Vec<BackdropVertex>> {
     let (poly, count) = project_quad(rect, to_target, anti_alias.then_some(rect))?;
-    let max_w = poly.iter().take(count).fold(0.0_f64, |acc, v| acc.max(v.w));
-    let (sx, sy, sw, sh) = (
-        f64::from(snapshot.0),
-        f64::from(snapshot.1),
-        f64::from(snapshot.2),
-        f64::from(snapshot.3),
-    );
-    let (ox, oy) = (f64::from(draw_origin.0), f64::from(draw_origin.1));
-    let mut ring = Vec::with_capacity(count);
-    for v in poly.iter().take(count) {
-        let px = v.x / v.w;
-        let py = v.y / v.w;
-        let position = to_clip_space(draw_size, v.x - ox * v.w, v.y - oy * v.w, v.w, max_w)?;
-        ring.push(BackdropVertex {
-            position,
-            uv: [f32_from_f64((px - sx) / sw), f32_from_f64((py - sy) / sh)],
-            local: [f32_from_f64(v.lx), f32_from_f64(v.ly)],
-        });
-    }
-    let first = *ring.first()?;
-    let mut out = Vec::with_capacity(count.saturating_sub(2).saturating_mul(3));
-    for pair in ring.get(1..)?.windows(2) {
-        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
-            continue;
-        };
-        out.push(first);
-        out.push(a);
-        out.push(b);
-    }
-    (!out.is_empty()).then_some(out)
+    backdrop_vertices_from_ring(poly.get(..count)?, snapshot, draw_origin, draw_size)
 }
 
 /// Encodes an optional rounded clip rect into the shader's `(rect, rx, ry)`
@@ -977,9 +1178,9 @@ fn encode_rounded_clip(
 }
 
 /// Builds the [`BackdropDraw`] step for one `Material::RenderPass` quad whose
-/// child pass has active `backdrop_filters`. Returns `None` if the backdrop
-/// bounds are invisible under `scissor` or `content_limit`, or if the quad's
-/// transform is singular.
+/// child pass has active `backdrop_filters`. When `split_poly` is `Some`,
+/// clips both the backdrop draw and any grouped foreground to that BSP-split
+/// polygon; otherwise draws the full quad.
 #[expect(clippy::too_many_arguments, reason = "backdrop quad geometry inputs")]
 fn build_backdrop_draw<'a>(
     spec: BackdropSpec<'a>,
@@ -994,6 +1195,7 @@ fn build_backdrop_draw<'a>(
     dx: f32,
     dy: f32,
     scissor: Option<(u32, u32, u32, u32)>,
+    split_poly: Option<&DrawPolygon>,
     vertices: &mut Vec<Vec<Vertex>>,
 ) -> Option<BackdropDraw<'a>> {
     let vis_rect = scissor.unwrap_or((0, 0, target_size.width, target_size.height));
@@ -1045,15 +1247,20 @@ fn build_backdrop_draw<'a>(
     let backdrop_rx = spec.bounds.radii.map(|rad| rad.width);
     let backdrop_ry = spec.bounds.radii.map(|rad| rad.height);
     let flags = [u32::from(anti_alias), 0, 0, 0];
+    let split_ring = split_poly
+        .and_then(|poly| project_polygon(poly, rect, &to_target, anti_alias.then_some(rect)));
     if sqs.opacity >= 1.0 && spec.fg_filters.is_empty() {
-        let bd_verts = backdrop_vertices(
-            rect,
-            &to_target,
-            anti_alias,
-            snapshot,
-            (0.0, 0.0),
-            target_size,
-        )?;
+        let bd_verts = match &split_ring {
+            Some(ring) => backdrop_vertices_from_ring(ring, snapshot, (0.0, 0.0), target_size)?,
+            None => backdrop_vertices(
+                rect,
+                &to_target,
+                anti_alias,
+                snapshot,
+                (0.0, 0.0),
+                target_size,
+            )?,
+        };
         let (clip_r, clip_rx, clip_ry) = encode_rounded_clip(sqs.rounded_clip, dx, dy);
         return Some(BackdropDraw {
             snapshot,
@@ -1104,17 +1311,48 @@ fn build_backdrop_draw<'a>(
         reason = "group coordinates fit in MAX_TEXTURE_SIZE"
     )]
     let (gfx, gfy, gfw, gfh) = (gx as f32, gy as f32, gw as f32, gh as f32);
-    let bd_verts = backdrop_vertices(
-        rect,
-        &to_target,
-        anti_alias,
-        snapshot,
-        (gfx, gfy),
-        group_size,
-    )?;
+    let bd_verts = match &split_ring {
+        Some(ring) => backdrop_vertices_from_ring(ring, snapshot, (gfx, gfy), group_size)?,
+        None => backdrop_vertices(
+            rect,
+            &to_target,
+            anti_alias,
+            snapshot,
+            (gfx, gfy),
+            group_size,
+        )?,
+    };
     let fg = has_fg
-        .then(|| {
-            push_quad(
+        .then(|| match split_poly {
+            Some(poly) => {
+                let fg_ring = project_polygon(poly, quad_rect, &to_target, sqs.quad_layer_rect)?;
+                let shifted: Vec<ProjectedVertex> = fg_ring
+                    .into_iter()
+                    .map(|v| ProjectedVertex {
+                        x: v.x - f64::from(gfx) * v.w,
+                        y: v.y - f64::from(gfy) * v.w,
+                        ..v
+                    })
+                    .collect();
+                push_projected_ring(
+                    vertices,
+                    group_size,
+                    0.0,
+                    0.0,
+                    quad_rect,
+                    texels,
+                    texture_size,
+                    &shifted,
+                    None,
+                    None,
+                    source,
+                    false,
+                    [1.0; 4],
+                    fg_matrices,
+                    BlendMode::SrcOver,
+                )
+            }
+            None => push_quad(
                 vertices,
                 group_size,
                 dx - gfx,
@@ -1131,7 +1369,7 @@ fn build_backdrop_draw<'a>(
                 [1.0; 4],
                 fg_matrices,
                 BlendMode::SrcOver,
-            )
+            ),
         })
         .flatten();
     let local_full = RectF::new(0.0, 0.0, gfw, gfh);
@@ -1178,8 +1416,116 @@ fn build_backdrop_draw<'a>(
     })
 }
 
-/// Appends one textured/colored quad (6 vertices) to `vertices` and returns
-/// its [`DrawCmd`].
+/// Appends one textured/colored convex polygon (triangulated as a fan from
+/// `poly`) to `vertices` and returns its [`DrawCmd`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "polygon draw attributes kept explicit"
+)]
+fn push_projected_ring(
+    vertices: &mut Vec<Vec<Vertex>>,
+    target_size: Size,
+    dx: f32,
+    dy: f32,
+    rect: RectF,
+    texels: RectF,
+    texture_size: Size,
+    poly: &[ProjectedVertex],
+    rounded_clip: Option<RRectF>,
+    scissor: Option<(u32, u32, u32, u32)>,
+    source: Source,
+    linear: bool,
+    color: [f32; 4],
+    matrices: u32,
+    blend: BlendMode,
+) -> Option<DrawCmd> {
+    let count = poly.len();
+    if count < 3 || !(rect.width > 0.0 && rect.height > 0.0) {
+        return None;
+    }
+    let tri_count = count.saturating_sub(2);
+    let vert_count = tri_count.saturating_mul(3);
+    if vert_count == 0 || vert_count > VERTICES_PER_BUFFER {
+        return None;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "texture dimensions fit in MAX_TEXTURE_SIZE"
+    )]
+    let (w, h) = (texture_size.width as f32, texture_size.height as f32);
+    let uv = RectF::new(
+        texels.x / w,
+        texels.y / h,
+        texels.width / w,
+        texels.height / h,
+    );
+    let max_w = poly.iter().fold(0.0_f64, |acc, v| acc.max(v.w));
+    let (clip, clip_rx, clip_ry) = encode_rounded_clip(rounded_clip, dx, dy);
+    let (rx0, ry0, rw, rh) = (
+        f64::from(rect.x),
+        f64::from(rect.y),
+        f64::from(rect.width),
+        f64::from(rect.height),
+    );
+    let (uvx, uvy, uvw, uvh) = (
+        f64::from(uv.x),
+        f64::from(uv.y),
+        f64::from(uv.width),
+        f64::from(uv.height),
+    );
+    let mut ring = Vec::with_capacity(count);
+    for v in poly {
+        let position = to_clip_space(target_size, v.x, v.y, v.w, max_w)?;
+        ring.push(Vertex {
+            position,
+            uv: [
+                f32_from_f64(uvx + (v.lx - rx0) / rw * uvw),
+                f32_from_f64(uvy + (v.ly - ry0) / rh * uvh),
+            ],
+            color,
+            clip,
+            clip_rx,
+            clip_ry,
+            edges: v.edges,
+        });
+    }
+    if vertices
+        .last()
+        .is_none_or(|v| v.len().saturating_add(vert_count) > VERTICES_PER_BUFFER)
+    {
+        vertices.push(Vec::with_capacity(vert_count));
+    }
+    let buffer = vertices.len().saturating_sub(1);
+    let target_buf = vertices.last_mut()?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "fewer than VERTICES_PER_BUFFER (1.5 million) in a buffer"
+    )]
+    let first_vertex = target_buf.len() as u32;
+    let vertex_count = u32::try_from(vert_count).ok()?;
+    let first = *ring.first()?;
+    for pair in ring.get(1..)?.windows(2) {
+        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
+            return None;
+        };
+        target_buf.push(first);
+        target_buf.push(a);
+        target_buf.push(b);
+    }
+    Some(DrawCmd {
+        source,
+        linear,
+        scissor,
+        buffer,
+        first_vertex,
+        vertex_count,
+        matrices,
+        blend,
+    })
+}
+
+/// Appends one textured/colored quad (up to 5 clipped vertices) to `vertices`
+/// and returns its [`DrawCmd`].
 #[expect(clippy::too_many_arguments, reason = "quad attributes kept explicit")]
 fn push_quad(
     vertices: &mut Vec<Vec<Vertex>>,
@@ -1200,89 +1546,73 @@ fn push_quad(
     blend: BlendMode,
 ) -> Option<DrawCmd> {
     let linear = !nearest && !filter_has_no_effect(rect, texels, transform);
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "texture dimensions fit in MAX_TEXTURE_SIZE"
-    )]
-    let (w, h) = (texture_size.width as f32, texture_size.height as f32);
-    let uv = RectF::new(
-        texels.x / w,
-        texels.y / h,
-        texels.width / w,
-        texels.height / h,
-    );
     let to_target = Transform::translate(f64::from(dx), f64::from(dy)).then(transform);
     let (poly, count) = project_quad(rect, &to_target, layer_rect)?;
-    let max_w = poly.iter().take(count).fold(0.0_f64, |acc, v| acc.max(v.w));
-    let (clip, clip_rx, clip_ry) = encode_rounded_clip(rounded_clip, dx, dy);
-    let (rx0, ry0, rw, rh) = (
-        f64::from(rect.x),
-        f64::from(rect.y),
-        f64::from(rect.width),
-        f64::from(rect.height),
-    );
-    let (uvx, uvy, uvw, uvh) = (
-        f64::from(uv.x),
-        f64::from(uv.y),
-        f64::from(uv.width),
-        f64::from(uv.height),
-    );
-    let mut ring = [Vertex {
-        position: [0.0; 4],
-        uv: [0.0; 2],
-        color,
-        clip,
-        clip_rx,
-        clip_ry,
-        edges: [NO_EDGE; 4],
-    }; 5];
-    for (slot, v) in ring.iter_mut().zip(poly.iter()).take(count) {
-        let position = to_clip_space(target_size, v.x, v.y, v.w, max_w)?;
-        slot.position = position;
-        slot.uv = [
-            f32_from_f64(uvx + (v.lx - rx0) / rw * uvw),
-            f32_from_f64(uvy + (v.ly - ry0) / rh * uvh),
-        ];
-        slot.edges = v.edges;
-    }
-    let tri_count = count.saturating_sub(2);
-    let vert_count = tri_count.saturating_mul(3);
-    if vert_count == 0 {
-        return None;
-    }
-    if vertices
-        .last()
-        .is_none_or(|v| v.len().saturating_add(vert_count) > VERTICES_PER_BUFFER)
-    {
-        vertices.push(Vec::with_capacity(vert_count));
-    }
-    let buffer = vertices.len().saturating_sub(1);
-    let target_buf = vertices.last_mut()?;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "fewer than VERTICES_PER_BUFFER (1.5 million) in a buffer"
-    )]
-    let first_vertex = target_buf.len() as u32;
-    let vertex_count = u32::try_from(vert_count).ok()?;
-    let first = *ring.first()?;
-    for pair in ring.get(1..count)?.windows(2) {
-        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
-            return None;
-        };
-        target_buf.push(first);
-        target_buf.push(a);
-        target_buf.push(b);
-    }
-    Some(DrawCmd {
+    push_projected_ring(
+        vertices,
+        target_size,
+        dx,
+        dy,
+        rect,
+        texels,
+        texture_size,
+        poly.get(..count)?,
+        rounded_clip,
+        scissor,
         source,
         linear,
-        scissor,
-        buffer,
-        first_vertex,
-        vertex_count,
+        color,
         matrices,
         blend,
-    })
+    )
+}
+
+/// Appends one BSP-sorted convex polygon to `vertices` and returns its
+/// [`DrawCmd`], preserving per-edge AA on original outer quad edges and
+/// disabling AA on split edges.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "polygon draw attributes kept explicit"
+)]
+fn push_polygon(
+    vertices: &mut Vec<Vec<Vertex>>,
+    target_size: Size,
+    dx: f32,
+    dy: f32,
+    rect: RectF,
+    texels: RectF,
+    texture_size: Size,
+    transform: &Transform,
+    to_target: &Transform,
+    poly: &DrawPolygon,
+    layer_rect: Option<RectF>,
+    rounded_clip: Option<RRectF>,
+    scissor: Option<(u32, u32, u32, u32)>,
+    source: Source,
+    nearest: bool,
+    color: [f32; 4],
+    matrices: u32,
+    blend: BlendMode,
+) -> Option<DrawCmd> {
+    let linear = !nearest && !filter_has_no_effect(rect, texels, transform);
+    let projected = project_polygon(poly, rect, to_target, layer_rect)?;
+    push_projected_ring(
+        vertices,
+        target_size,
+        dx,
+        dy,
+        rect,
+        texels,
+        texture_size,
+        &projected,
+        rounded_clip,
+        scissor,
+        source,
+        linear,
+        color,
+        matrices,
+        blend,
+    )
 }
 
 /// Where a pass other than the root draws in its own space: the whole
@@ -2459,6 +2789,11 @@ impl WgpuRenderer {
     /// The draw steps of `pass`'s quads into `target`, their vertices appended
     /// to `vertices`. A quad drawing a pass draws one of `drawn` (by id, where
     /// its texture starts), else nothing.
+    ///
+    /// Consecutive quads sharing a non-zero `sorting_context_id` are collected
+    /// as [`DrawPolygon`]s, depth-sorted and split along plane intersections
+    /// via [`BspTree`], and emitted back-to-front. Quads with
+    /// `sorting_context_id == 0` stay on the zero-overhead 2D/perspective path.
     fn quads_of<'a>(
         &self,
         pass: &CompositorRenderPass,
@@ -2468,101 +2803,256 @@ impl WgpuRenderer {
         backdrops: &HashMap<RenderPassId, BackdropSpec<'a>>,
         vertices: &mut Vec<Vec<Vertex>>,
     ) -> Vec<PassStep<'a>> {
+        struct ResolvedQuad<'a> {
+            rect: RectF,
+            sqs: SharedQuadState,
+            scissor: Option<(u32, u32, u32, u32)>,
+            source: Source,
+            texels: RectF,
+            texture_size: Size,
+            nearest: bool,
+            color: [f32; 4],
+            matrices: u32,
+            backdrop: Option<BackdropSpec<'a>>,
+        }
+
         let mut steps = Vec::new();
         // Into the target's pixels: what is drawn, clipped and rounded.
         let (dx, dy) = (-target.origin.x, -target.origin.y);
         let content_limit = (0, 0, target.content_size.width, target.content_size.height);
-        for quad in pass.quad_list.iter().rev() {
+
+        let resolve =
+            |quad: &protocol::viz::DrawQuad, sqs: SharedQuadState| -> Option<ResolvedQuad<'a>> {
+                let scissor = Self::scissor(target.size, sqs.clip_rect.map(|c| c.offset(dx, dy)));
+                let mut matrices = 0;
+                let mut backdrop = None;
+                let (source, texels, texture_size, nearest, color) = match quad.material {
+                    Material::SolidColor { color } => {
+                        let c = color.premultiplied_f32().map(|v| v * sqs.opacity);
+                        let unit = RectF::new(0.0, 0.0, 1.0, 1.0);
+                        (Source::White, unit, Size::new(1, 1), true, c)
+                    }
+                    Material::Texture {
+                        resource_id,
+                        tex_coord_rect,
+                        nearest_neighbor,
+                    } => {
+                        let res = self.resources.get(&resource_id)?;
+                        (
+                            Source::Resource(resource_id),
+                            tex_coord_rect,
+                            res.size,
+                            nearest_neighbor,
+                            [sqs.opacity; 4],
+                        )
+                    }
+                    // Its rect is in that pass's space, where its texture starts at
+                    // the pass's origin.
+                    Material::RenderPass { render_pass_id } => {
+                        let origin = drawn.get(&render_pass_id)?;
+                        let texture = self.render_passes.get(&render_pass_id)?;
+                        let texels = quad.rect.offset(-origin.x, -origin.y);
+                        matrices = matrices_of.get(&render_pass_id).copied().unwrap_or(0);
+                        if let Some(&spec) = backdrops.get(&render_pass_id) {
+                            if !(sqs.opacity > 0.0 && sqs.opacity.is_finite()) {
+                                return None;
+                            }
+                            backdrop = Some(spec);
+                        }
+                        (
+                            Source::RenderPass(render_pass_id),
+                            texels,
+                            texture.size,
+                            false,
+                            [sqs.opacity; 4],
+                        )
+                    }
+                    // The aggregator has replaced it with the surface's quads.
+                    Material::Surface { .. } => return None,
+                };
+                Some(ResolvedQuad {
+                    rect: quad.rect,
+                    sqs,
+                    scissor,
+                    source,
+                    texels,
+                    texture_size,
+                    nearest,
+                    color,
+                    matrices,
+                    backdrop,
+                })
+            };
+
+        // Walk `pass.quad_list` from back to front (`len - 1` down to `0`).
+        let mut cursor = pass.quad_list.len();
+        while cursor > 0 {
+            cursor = cursor.saturating_sub(1);
+            let Some(quad) = pass.quad_list.get(cursor) else {
+                break;
+            };
             let sqs = pass
                 .shared_quad_state_list
                 .get(quad.shared_quad_state)
                 .copied()
                 .unwrap_or_default();
-            let transform = sqs.quad_to_target_transform;
-            let scissor = Self::scissor(target.size, sqs.clip_rect.map(|c| c.offset(dx, dy)));
-            // What the quad samples, over which texels, of a texture of
-            // what size, and whether it asks for the nearest.
-            let mut matrices = 0;
-            let (source, texels, texture_size, nearest, color) = match quad.material {
-                Material::SolidColor { color } => {
-                    let c = color.premultiplied_f32().map(|v| v * sqs.opacity);
-                    let unit = RectF::new(0.0, 0.0, 1.0, 1.0);
-                    (Source::White, unit, Size::new(1, 1), true, c)
-                }
-                Material::Texture {
-                    resource_id,
-                    tex_coord_rect,
-                    nearest_neighbor,
-                } => {
-                    let Some(res) = self.resources.get(&resource_id) else {
+            if sqs.sorting_context_id == 0 {
+                let Some(item) = resolve(quad, sqs) else {
+                    continue;
+                };
+                if let Some(spec) = item.backdrop
+                    && let Some(step) = build_backdrop_draw(
+                        spec,
+                        item.rect,
+                        item.texels,
+                        item.texture_size,
+                        item.source,
+                        item.matrices,
+                        &item.sqs,
+                        target.size,
+                        content_limit,
+                        dx,
+                        dy,
+                        item.scissor,
+                        None,
+                        vertices,
+                    )
+                {
+                    let grouped = step.group.is_some();
+                    steps.push(PassStep::Backdrop(Box::new(step)));
+                    if grouped {
                         continue;
-                    };
-                    let source = Source::Resource(resource_id);
-                    let color = [sqs.opacity; 4];
-                    (source, tex_coord_rect, res.size, nearest_neighbor, color)
+                    }
                 }
-                // Its rect is in that pass's space, where its texture
-                // starts at the pass's origin.
-                Material::RenderPass { render_pass_id } => {
-                    let (Some(origin), Some(texture)) = (
-                        drawn.get(&render_pass_id),
-                        self.render_passes.get(&render_pass_id),
-                    ) else {
-                        continue;
+                if let Some(cmd) = push_quad(
+                    vertices,
+                    target.size,
+                    dx,
+                    dy,
+                    item.rect,
+                    item.texels,
+                    item.texture_size,
+                    &item.sqs.quad_to_target_transform,
+                    item.sqs.quad_layer_rect,
+                    item.sqs.rounded_clip,
+                    item.scissor,
+                    item.source,
+                    item.nearest,
+                    item.color,
+                    item.matrices,
+                    item.sqs.blend_mode,
+                ) {
+                    steps.push(PassStep::Quad(cmd));
+                }
+                continue;
+            }
+
+            // Collect the entire contiguous back-to-front run sharing `ctx_id`.
+            let ctx_id = sqs.sorting_context_id;
+            let mut items: Vec<(ResolvedQuad<'a>, Transform)> = Vec::new();
+            let mut polygons: Vec<DrawPolygon> = Vec::new();
+            let mut run_cursor = cursor;
+            while let Some(q) = pass.quad_list.get(run_cursor) {
+                let q_sqs = pass
+                    .shared_quad_state_list
+                    .get(q.shared_quad_state)
+                    .copied()
+                    .unwrap_or_default();
+                if q_sqs.sorting_context_id != ctx_id {
+                    break;
+                }
+                cursor = run_cursor;
+                if let Some(item) = resolve(q, q_sqs) {
+                    let to_target = Transform::translate(f64::from(dx), f64::from(dy))
+                        .then(&item.sqs.quad_to_target_transform);
+                    // A `backdrop-filter`-only pass may have an empty foreground
+                    // rect while its backdrop bounds remain visible.
+                    let poly_rect = if item.rect.width > 0.0 && item.rect.height > 0.0 {
+                        item.rect
+                    } else if let Some(spec) = item.backdrop {
+                        spec.bounds.rect
+                    } else {
+                        item.rect
                     };
-                    let texels = quad.rect.offset(-origin.x, -origin.y);
-                    let source = Source::RenderPass(render_pass_id);
-                    matrices = matrices_of.get(&render_pass_id).copied().unwrap_or(0);
-                    if let Some(&spec) = backdrops.get(&render_pass_id) {
-                        if !(sqs.opacity > 0.0 && sqs.opacity.is_finite()) {
-                            continue;
-                        }
-                        if let Some(step) = build_backdrop_draw(
-                            spec,
-                            quad.rect,
-                            texels,
-                            texture.size,
-                            source,
-                            matrices,
-                            &sqs,
-                            target.size,
-                            content_limit,
-                            dx,
-                            dy,
-                            scissor,
-                            vertices,
-                        ) {
-                            let grouped = step.group.is_some();
-                            steps.push(PassStep::Backdrop(Box::new(step)));
-                            if grouped {
-                                continue;
-                            }
+                    let item_index = items.len();
+                    if let Some(poly) =
+                        DrawPolygon::from_quad(poly_rect, &to_target, item_index, item_index)
+                    {
+                        items.push((item, to_target));
+                        polygons.push(poly);
+                    }
+                }
+                if run_cursor == 0 {
+                    break;
+                }
+                run_cursor = run_cursor.saturating_sub(1);
+            }
+
+            if polygons.is_empty() {
+                continue;
+            }
+            let emit = |poly: &DrawPolygon,
+                        steps: &mut Vec<PassStep<'a>>,
+                        vertices: &mut Vec<Vec<Vertex>>| {
+                let Some((item, to_target)) = items.get(poly.quad_index()) else {
+                    return;
+                };
+                if let Some(spec) = item.backdrop {
+                    let split_arg = poly.is_split().then_some(poly);
+                    if let Some(step) = build_backdrop_draw(
+                        spec,
+                        item.rect,
+                        item.texels,
+                        item.texture_size,
+                        item.source,
+                        item.matrices,
+                        &item.sqs,
+                        target.size,
+                        content_limit,
+                        dx,
+                        dy,
+                        item.scissor,
+                        split_arg,
+                        vertices,
+                    ) {
+                        let grouped = step.group.is_some();
+                        steps.push(PassStep::Backdrop(Box::new(step)));
+                        if grouped {
+                            return;
                         }
                     }
-                    (source, texels, texture.size, false, [sqs.opacity; 4])
                 }
-                // The aggregator has replaced it with the surface's quads.
-                Material::Surface { .. } => continue,
+                if let Some(cmd) = push_polygon(
+                    vertices,
+                    target.size,
+                    dx,
+                    dy,
+                    item.rect,
+                    item.texels,
+                    item.texture_size,
+                    &item.sqs.quad_to_target_transform,
+                    to_target,
+                    poly,
+                    item.sqs.quad_layer_rect,
+                    item.sqs.rounded_clip,
+                    item.scissor,
+                    item.source,
+                    item.nearest,
+                    item.color,
+                    item.matrices,
+                    item.sqs.blend_mode,
+                ) {
+                    steps.push(PassStep::Quad(cmd));
+                }
             };
-            if let Some(cmd) = push_quad(
-                vertices,
-                target.size,
-                dx,
-                dy,
-                quad.rect,
-                texels,
-                texture_size,
-                &transform,
-                sqs.quad_layer_rect,
-                sqs.rounded_clip,
-                scissor,
-                source,
-                nearest,
-                color,
-                matrices,
-                sqs.blend_mode,
-            ) {
-                steps.push(PassStep::Quad(cmd));
+
+            if polygons.len() == 1 {
+                if let Some(poly) = polygons.first() {
+                    emit(poly, &mut steps, vertices);
+                }
+            } else {
+                let tree = BspTree::new(polygons);
+                tree.traverse_back_to_front(|poly| emit(poly, &mut steps, vertices));
             }
         }
         steps
@@ -6399,6 +6889,317 @@ mod drawing_tests {
         assert_eq!(px(&copy, 34, 32), [255, 255, 0, 255]);
         // Far side top outside trapezoid: stays blue [0, 0, 255, 255].
         assert_eq!(px(&copy, 36, 19), [0, 0, 255, 255]);
+        renderer.shutdown();
+    }
+
+    /// Two intersecting opaque 3D planes in the same sorting context split
+    /// cleanly along their intersection line with zero hairline gap and keep
+    /// per-edge AA on original outer edges.
+    #[test]
+    fn bsp_intersecting_x_planes_split_seamlessly_and_preserve_outer_aa() {
+        let _gpu = gpu();
+        let size = Size::new(96, 96);
+        let rect = RectF::new(-30.0, -20.0, 60.0, 40.0);
+        let tilt = |deg: f64| {
+            Transform::translate(48.0, 48.0)
+                .then(&Transform::perspective(300.0))
+                .then(&Transform::rotate_y(deg))
+        };
+        let red_sqs = SharedQuadState {
+            quad_to_target_transform: tilt(45.0),
+            quad_layer_rect: Some(rect),
+            sorting_context_id: 1,
+            ..SharedQuadState::default()
+        };
+        let green_sqs = SharedQuadState {
+            quad_to_target_transform: tilt(-45.0),
+            quad_layer_rect: Some(rect),
+            sorting_context_id: 1,
+            ..SharedQuadState::default()
+        };
+        let green = Color::rgb(0, 255, 0);
+        // Submit red first (front in paint order), green second: on the right
+        // side (x > 48), green is closer in 3D and must occlude red!
+        let f = frame_of(
+            size,
+            vec![(red_sqs, solid(RED, rect)), (green_sqs, solid(green, rect))],
+        );
+        let mut disp = display(size);
+        disp.submit_compositor_frame(SINK, LocalSurfaceId::default(), f);
+        let copy = draw(&mut disp);
+
+        // Left half: red (+45deg) is in front; right half: green (-45deg) is in front.
+        assert_eq!(px(&copy, 34, 48), [255, 0, 0, 255], "left half red");
+        assert_eq!(px(&copy, 62, 48), [0, 255, 0, 255], "right half green");
+
+        // Seamless split across x = 46..=50: zero white background bleed through the cut.
+        for x in 46..=50 {
+            let p = px(&copy, x, 48);
+            assert_eq!(
+                p[2], 0,
+                "unexpected background blue bleed at seam x={x}: {p:?}"
+            );
+            assert!(
+                u16::from(p[0]) + u16::from(p[1]) >= 250,
+                "dark/gap pixel at BSP seam x={x}: {p:?}"
+            );
+        }
+
+        // Original sloped outer top edge of the red half keeps per-edge AA.
+        let has_outer_aa = (20..36).any(|y| {
+            let p = px(&copy, 34, y);
+            p[0] == 255 && p[1] > 10 && p[1] < 245 && p[2] == p[1]
+        });
+        assert!(
+            has_outer_aa,
+            "original outer edge must remain anti-aliased after BSP split"
+        );
+    }
+
+    /// Two intersecting semi-transparent 3D planes blend back-to-front cleanly
+    /// on both sides of the intersection (impossible with a plain GPU depth buffer).
+    #[test]
+    fn bsp_semitransparent_intersecting_planes_blend_back_to_front_accurately() {
+        let _gpu = gpu();
+        let size = Size::new(96, 96);
+        let rect = RectF::new(-30.0, -20.0, 60.0, 40.0);
+        let tilt = |deg: f64| {
+            Transform::translate(48.0, 48.0)
+                .then(&Transform::perspective(300.0))
+                .then(&Transform::rotate_y(deg))
+        };
+        let red_sqs = SharedQuadState {
+            quad_to_target_transform: tilt(45.0),
+            opacity: 0.5,
+            sorting_context_id: 1,
+            ..SharedQuadState::default()
+        };
+        let blue_sqs = SharedQuadState {
+            quad_to_target_transform: tilt(-45.0),
+            opacity: 0.5,
+            sorting_context_id: 1,
+            ..SharedQuadState::default()
+        };
+        let f = frame_of(
+            size,
+            vec![(red_sqs, solid(RED, rect)), (blue_sqs, solid(BLUE, rect))],
+        );
+        let mut disp = display(size);
+        disp.submit_compositor_frame(SINK, LocalSurfaceId::default(), f);
+        let copy = draw(&mut disp);
+
+        // Left side: 50% red over 50% blue over white -> ~(191, 64, 128).
+        let left = px(&copy, 38, 48);
+        assert!(
+            (i16::from(left[0]) - 191).abs() <= 4
+                && (i16::from(left[1]) - 64).abs() <= 4
+                && (i16::from(left[2]) - 128).abs() <= 4,
+            "left blend mismatch: {left:?}"
+        );
+        // Right side: 50% blue over 50% red over white -> ~(128, 64, 191).
+        let right = px(&copy, 58, 48);
+        assert!(
+            (i16::from(right[0]) - 128).abs() <= 4
+                && (i16::from(right[1]) - 64).abs() <= 4
+                && (i16::from(right[2]) - 191).abs() <= 4,
+            "right blend mismatch: {right:?}"
+        );
+    }
+
+    /// A 3D rotated cube submitted in reverse paint order sorts all faces by
+    /// 3D depth, and a textured card split by an intersecting plane retains
+    /// perspective-correct UV coordinates across both halves.
+    #[test]
+    fn bsp_3d_cube_and_split_textured_plane_render_accurately() {
+        let _gpu = gpu();
+        let size = Size::new(96, 96);
+        let face = RectF::new(-20.0, -20.0, 40.0, 40.0);
+        let view = Transform::translate(48.0, 48.0)
+            .then(&Transform::perspective(300.0))
+            .then(&Transform::rotate_x(-25.0))
+            .then(&Transform::rotate_y(-30.0));
+        let face_sqs = |tf: Transform| SharedQuadState {
+            quad_to_target_transform: view.then(&tf),
+            sorting_context_id: 1,
+            ..SharedQuadState::default()
+        };
+        let back_tf = Transform::translate_3d(0.0, 0.0, -20.0);
+        let front_tf = Transform::translate_3d(0.0, 0.0, 20.0);
+        let right_tf = Transform::translate_3d(20.0, 0.0, 0.0).then(&Transform::rotate_y(90.0));
+        let top_tf = Transform::translate_3d(0.0, -20.0, 0.0).then(&Transform::rotate_x(90.0));
+        let green = Color::rgb(0, 255, 0);
+        let yellow = Color::rgba(255, 255, 0, 255);
+        // Put the back face FIRST in front-to-back quad_list so naive paint order
+        // would paint yellow over the entire cube.
+        let cube = frame_of(
+            size,
+            vec![
+                (face_sqs(back_tf), solid(yellow, face)),
+                (face_sqs(right_tf), solid(green, face)),
+                (face_sqs(top_tf), solid(BLUE, face)),
+                (face_sqs(front_tf), solid(RED, face)),
+            ],
+        );
+        let mut disp = display(size);
+        disp.submit_compositor_frame(SINK, LocalSurfaceId::default(), cube);
+        let copy = draw(&mut disp);
+
+        let sample_center = |tf: Transform| {
+            let p = view.then(&tf).map_point_2d(PointF::new(0.0, 0.0)).unwrap();
+            px(&copy, p.x.round() as u32, p.y.round() as u32)
+        };
+        assert_eq!(sample_center(front_tf), [255, 0, 0, 255], "front face red");
+        assert_eq!(
+            sample_center(right_tf),
+            [0, 255, 0, 255],
+            "right face green"
+        );
+        assert_eq!(sample_center(top_tf), [0, 0, 255, 255], "top face blue");
+
+        // Now intersect a textured card (left half red, right half blue) tilted +45deg
+        // with a narrow horizontal green bar tilted -45deg across y in [-6, +6].
+        let tex_size = Size::new(4, 1);
+        let pixels: Vec<u8> = [
+            [255, 0, 0, 255],
+            [255, 0, 0, 255],
+            [0, 0, 255, 255],
+            [0, 0, 255, 255],
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let card_rect = RectF::new(-24.0, -20.0, 48.0, 40.0);
+        let bar_rect = RectF::new(-24.0, -6.0, 48.0, 12.0);
+        let card_sqs = SharedQuadState {
+            quad_to_target_transform: Transform::translate(48.0, 48.0)
+                .then(&Transform::perspective(200.0))
+                .then(&Transform::rotate_y(45.0)),
+            sorting_context_id: 2,
+            ..SharedQuadState::default()
+        };
+        let bar_sqs = SharedQuadState {
+            quad_to_target_transform: Transform::translate(48.0, 48.0)
+                .then(&Transform::perspective(200.0))
+                .then(&Transform::rotate_y(-45.0)),
+            sorting_context_id: 2,
+            ..SharedQuadState::default()
+        };
+        let mut tex_frame = frame_of(
+            size,
+            vec![
+                (
+                    card_sqs,
+                    DrawQuad {
+                        rect: card_rect,
+                        shared_quad_state: 0,
+                        material: Material::Texture {
+                            resource_id: ResourceId(1),
+                            tex_coord_rect: RectF::new(0.0, 0.0, 4.0, 1.0),
+                            nearest_neighbor: true,
+                        },
+                    },
+                ),
+                (bar_sqs, solid(green, bar_rect)),
+            ],
+        );
+        tex_frame.resource_list.push(TransferableResource {
+            id: ResourceId(1),
+            size: tex_size,
+            format: ResourceFormat::Rgba8Premul,
+            pixels: protocol::BigBuffer::from([]),
+            shared_image: Some(SharedImage::from_mailbox(Mailbox(92))),
+        });
+        disp.create_shared_image(SINK, Mailbox(92), tex_size, &pixels);
+        disp.flush_shared_images();
+        disp.submit_compositor_frame(SINK, LocalSurfaceId::default(), tex_frame);
+        let tex_copy = draw(&mut disp);
+
+        // Above the bar (y = 34): left of x = 48 is red, right of x = 48 is blue (exact perspective UV).
+        assert_eq!(
+            px(&tex_copy, 40, 34),
+            [255, 0, 0, 255],
+            "textured left half"
+        );
+        assert_eq!(
+            px(&tex_copy, 54, 34),
+            [0, 0, 255, 255],
+            "textured right half"
+        );
+        // Along y = 48: left of x = 48 card is in front (red), right of x = 48 bar is in front (green).
+        assert_eq!(
+            px(&tex_copy, 40, 48),
+            [255, 0, 0, 255],
+            "card front of bar on left"
+        );
+        assert_eq!(
+            px(&tex_copy, 56, 48),
+            [0, 255, 0, 255],
+            "bar front of card on right"
+        );
+    }
+
+    /// A `backdrop-filter` quad participating in a 3D sorting context sorts by
+    /// 3D depth and splits cleanly when intersected by another 3D plane.
+    #[test]
+    fn bsp_backdrop_filter_sorts_and_splits_in_3d_context() {
+        let _gpu = gpu();
+        let size = Size::new(96, 96);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let full = RectF::new(0.0, 0.0, 96.0, 96.0);
+        let rect = RectF::new(-30.0, -20.0, 60.0, 40.0);
+        let tilt = |deg: f64| {
+            Transform::translate(48.0, 48.0)
+                .then(&Transform::perspective(300.0))
+                .then(&Transform::rotate_y(deg))
+        };
+        let mut glass_pass = render_pass(2, rect, vec![], vec![]);
+        glass_pass.backdrop_filters = vec![invert_filter()];
+        glass_pass.backdrop_filter_bounds = Some(RRectF::from_rect(rect));
+
+        let glass_sqs = SharedQuadState {
+            quad_to_target_transform: tilt(-45.0),
+            sorting_context_id: 1,
+            ..SharedQuadState::default()
+        };
+        let red_sqs = SharedQuadState {
+            quad_to_target_transform: tilt(45.0),
+            sorting_context_id: 1,
+            ..SharedQuadState::default()
+        };
+        let copy = draw_passes(
+            &mut renderer,
+            size,
+            vec![
+                glass_pass,
+                render_pass(
+                    1,
+                    full,
+                    vec![SharedQuadState::default(), glass_sqs, red_sqs],
+                    vec![
+                        // Glass is listed FIRST (top in paint order), red second, white bg last.
+                        draws(2, rect, 1),
+                        DrawQuad {
+                            rect,
+                            shared_quad_state: 2,
+                            material: Material::SolidColor { color: RED },
+                        },
+                        solid(Color::WHITE, full),
+                    ],
+                ),
+            ],
+        );
+        // Left side (x = 34, y = 48): red (+45deg) is IN FRONT of glass (-45deg) -> solid RED.
+        assert_eq!(
+            px(&copy, 34, 48),
+            [255, 0, 0, 255],
+            "red occludes glass on left half"
+        );
+        // Right side (x = 62, y = 48): glass (-45deg) is IN FRONT of red (+45deg) -> inverts red to CYAN!
+        assert_eq!(
+            px(&copy, 62, 48),
+            [0, 255, 255, 255],
+            "glass inverts red behind it on right half"
+        );
         renderer.shutdown();
     }
 }

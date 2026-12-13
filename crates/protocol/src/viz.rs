@@ -320,6 +320,11 @@ pub struct SharedQuadState {
     /// How the quads are combined with what is under them in the pass
     /// (`viz::SharedQuadState::blend_mode`).
     pub blend_mode: BlendMode,
+    /// Non-zero id of the 3D rendering context (`transform-style: preserve-3d`)
+    /// this quad participates in (`viz::SharedQuadState::sorting_context_id`).
+    /// `0` means normal paint order; consecutive quads sharing a non-zero id
+    /// are depth-sorted and split along plane intersections in Viz.
+    pub sorting_context_id: u32,
 }
 
 impl Default for SharedQuadState {
@@ -331,6 +336,7 @@ impl Default for SharedQuadState {
             rounded_clip: None,
             opacity: 1.0,
             blend_mode: BlendMode::SrcOver,
+            sorting_context_id: 0,
         }
     }
 }
@@ -551,6 +557,9 @@ pub struct HitTestRegion {
     pub flags: HitTestFlags,
     pub rect: RectF,
     pub transform: Transform,
+    /// Non-zero 3D rendering context id among siblings in this parent frame
+    /// (`0` means standard front-to-back paint order).
+    pub sorting_context_id: u32,
 }
 
 /// Per-frame hit-test data submitted alongside a [`CompositorFrame`]
@@ -586,6 +595,9 @@ pub struct AggregatedHitTestRegion {
     pub child_count: u32,
     pub transform: Transform,
     pub device_scale_factor: f32,
+    /// Non-zero 3D rendering context id shared among sibling child regions
+    /// under the same parent (`0` means standard front-to-back paint order).
+    pub sorting_context_id: u32,
 }
 
 /// `viz::CompositorFrame`. The last render pass is the root.
@@ -1963,6 +1975,7 @@ mod tests {
             flags: HitTestFlags::CHILD_SURFACE.union(HitTestFlags::ASK),
             rect: RectF::new(0.0, 10.0, 100.0, 80.0),
             transform: Transform::translate(50.0, 20.0),
+            sorting_context_id: 0,
         };
         let mut frame = page();
         frame.hit_test = Some(Box::new(HitTestRegionList {
@@ -2162,6 +2175,7 @@ mod tests {
                 flags: HitTestFlags::CHILD_SURFACE,
                 rect: RectF::new(0.0, 0.0, 50.0, 50.0),
                 transform: Transform::IDENTITY,
+                sorting_context_id: 0,
             }],
         }));
         assert_eq!(

@@ -21,6 +21,11 @@ use crate::surface_aggregator::SurfaceManager;
 /// bounded and prevents `u32` `child_count` overflow even under deep nesting.
 const MAX_AGGREGATED_REGIONS: usize = MAX_HIT_TEST_REGIONS.saturating_mul(4);
 
+/// Projected depth tie-breaking tolerance (in parent physical pixel units)
+/// within which coplanar sibling hit-test regions in the same 3D sorting
+/// context preserve front-to-back paint order.
+const DEPTH_EPS: f64 = 1e-4;
+
 fn valid_dsf(dsf: f32) -> f32 {
     if dsf.is_finite() && dsf > 0.0 {
         dsf
@@ -73,6 +78,7 @@ impl HitTestAggregator {
             child_count: 0,
             transform: Transform::IDENTITY,
             device_scale_factor: dsf,
+            sorting_context_id: 0,
         }];
         let mut embedded = HashSet::new();
         let mut visited = vec![root_sink];
@@ -141,6 +147,7 @@ impl HitTestAggregator {
                 child_count: 0,
                 transform: region.transform,
                 device_scale_factor: child_dsf,
+                sorting_context_id: region.sorting_context_id,
             });
             if let Some(child_frame) = child_frame {
                 visited.push(child_sink);
@@ -250,6 +257,64 @@ impl HitTestQuery {
             let Some(child) = self.regions.get(idx).copied() else {
                 break;
             };
+            if child.sorting_context_id != 0 {
+                // Evaluate the contiguous run of direct siblings sharing this
+                // 3D sorting context and pick the candidate nearest to the
+                // camera along the ray through `cur_phys` (preserving earlier
+                // front-to-back paint order within `DEPTH_EPS`).
+                let ctx = child.sorting_context_id;
+                let mut best: Option<(usize, AggregatedHitTestRegion, PointF, f64)> = None;
+                while idx < subtree_end {
+                    let Some(sibling) = self.regions.get(idx).copied() else {
+                        break;
+                    };
+                    if sibling.sorting_context_id != ctx {
+                        break;
+                    }
+                    let skip = usize::try_from(sibling.child_count).unwrap_or(usize::MAX);
+                    let next_idx = idx.saturating_add(1).saturating_add(skip);
+                    if sibling.transform.is_invertible()
+                        && let Some((child_phys, depth_z)) =
+                            sibling.transform.project_point_3d(cur_phys)
+                        && depth_z.is_finite()
+                        && sibling.rect.contains(child_phys)
+                    {
+                        let beats_best = match best {
+                            None => true,
+                            Some((_, _, _, best_depth)) => depth_z > best_depth + DEPTH_EPS,
+                        };
+                        if beats_best {
+                            best = Some((idx, sibling, child_phys, depth_z));
+                        }
+                    }
+                    if next_idx <= idx {
+                        idx = subtree_end;
+                        break;
+                    }
+                    idx = next_idx;
+                }
+                if let Some((win_idx, win_child, win_phys, _)) = best {
+                    if win_child.flags.contains(HitTestFlags::ASK) {
+                        let inv_dsf = 1.0 / f64::from(node_dsf);
+                        let tab_css_to_target_css =
+                            Transform::scale(inv_dsf, inv_dsf).then(&tab_to_cur_phys);
+                        return Some(HitTestTarget {
+                            frame_sink_id: node.frame_sink_id,
+                            local_css_point: PointF::new(
+                                cur_phys.x / node_dsf,
+                                cur_phys.y / node_dsf,
+                            ),
+                            ask: true,
+                            tab_css_to_target_css,
+                        });
+                    }
+                    if let Some(parent_to_child) = win_child.transform.inverse_2d_projection() {
+                        let next_tab_to_phys = parent_to_child.then(&tab_to_cur_phys);
+                        return self.find_in_subtree(win_idx, win_phys, next_tab_to_phys);
+                    }
+                }
+                continue;
+            }
             let skip = usize::try_from(child.child_count).unwrap_or(usize::MAX);
             let next_idx = idx.saturating_add(1).saturating_add(skip);
             if child.transform.is_invertible()
@@ -463,6 +528,7 @@ mod tests {
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 800.0, 500.0),
                     transform: Transform::translate(0.0, 100.0),
+                    sorting_context_id: 0,
                 }]),
             ),
             HashMap::new(),
@@ -479,6 +545,7 @@ mod tests {
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 200.0, 160.0),
                     transform: Transform::translate(40.0, 60.0),
+                    sorting_context_id: 0,
                 }]),
             ),
             HashMap::new(),
@@ -559,6 +626,7 @@ mod tests {
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 200.0, 200.0),
                     transform: Transform::translate(50.0, 50.0),
+                    sorting_context_id: 0,
                 }]),
             ),
             HashMap::new(),
@@ -574,6 +642,7 @@ mod tests {
                     flags: HitTestFlags::CHILD_SURFACE.union(HitTestFlags::ASK),
                     rect: RectF::new(0.0, 0.0, 80.0, 80.0),
                     transform: Transform::translate(20.0, 30.0),
+                    sorting_context_id: 0,
                 }]),
             ),
             HashMap::new(),
@@ -618,6 +687,7 @@ mod tests {
                     flags: HitTestFlags::CHILD_SURFACE.union(HitTestFlags::ASK),
                     rect: RectF::new(0.0, 0.0, 200.0, 200.0),
                     transform: Transform::translate(50.0, 50.0),
+                    sorting_context_id: 0,
                 }]),
             ),
             HashMap::new(),
@@ -633,6 +703,7 @@ mod tests {
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 80.0, 80.0),
                     transform: Transform::translate(20.0, 30.0),
+                    sorting_context_id: 0,
                 }]),
             ),
             HashMap::new(),
@@ -686,18 +757,21 @@ mod tests {
                         flags: HitTestFlags::CHILD_SURFACE,
                         rect: RectF::new(0.0, 0.0, 400.0, 400.0),
                         transform: Transform::scale(0.0, 1.0),
+                        sorting_context_id: 0,
                     },
                     HitTestRegion {
                         surface_range: SurfaceRange::single(sid(top, 2)),
                         flags: HitTestFlags::CHILD_SURFACE,
                         rect: RectF::new(0.0, 30.0, 40.0, 50.0),
                         transform: Transform::translate(10.0, 0.0),
+                        sorting_context_id: 0,
                     },
                     HitTestRegion {
                         surface_range: SurfaceRange::single(sid(rotated, 3)),
                         flags: HitTestFlags::CHILD_SURFACE,
                         rect: RectF::new(0.0, 0.0, 50.0, 50.0),
                         transform: rot_scale,
+                        sorting_context_id: 0,
                     },
                 ]),
             ),
@@ -766,12 +840,14 @@ mod tests {
                         flags: HitTestFlags::CHILD_SURFACE,
                         rect: RectF::new(0.0, 0.0, 200.0, 200.0),
                         transform: Transform::IDENTITY,
+                        sorting_context_id: 0,
                     },
                     HitTestRegion {
                         surface_range: SurfaceRange::new(Some(c_sid), b_sid),
                         flags: HitTestFlags::CHILD_SURFACE,
                         rect: RectF::new(0.0, 0.0, 100.0, 100.0),
                         transform: Transform::translate(10.0, 10.0),
+                        sorting_context_id: 0,
                     },
                 ]),
             ),
@@ -789,6 +865,7 @@ mod tests {
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 100.0, 100.0),
                     transform: Transform::IDENTITY,
+                    sorting_context_id: 0,
                 }]),
             ),
             HashMap::new(),
@@ -819,6 +896,7 @@ mod tests {
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 100.0, 100.0),
                     transform: Transform::IDENTITY,
+                    sorting_context_id: 0,
                 }]),
             ),
             HashMap::new(),
@@ -876,6 +954,7 @@ mod tests {
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 100.0, 100.0),
                     transform: Transform::IDENTITY,
+                    sorting_context_id: 0,
                 }]),
             ),
             HashMap::new(),
@@ -891,6 +970,7 @@ mod tests {
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 100.0, 100.0),
                     transform: Transform::IDENTITY,
+                    sorting_context_id: 0,
                 }]),
             ),
             HashMap::new(),
@@ -908,6 +988,7 @@ mod tests {
                         flags: HitTestFlags::CHILD_SURFACE,
                         rect: RectF::new(0.0, 0.0, 100.0, 100.0),
                         transform: Transform::IDENTITY,
+                        sorting_context_id: 0,
                     }]),
                 ),
                 HashMap::new(),
@@ -977,18 +1058,21 @@ mod tests {
                         flags: HitTestFlags::CHILD_SURFACE,
                         rect: RectF::new(0.0, 0.0, 100.0, 100.0),
                         transform: persp_tx,
+                        sorting_context_id: 0,
                     },
                     HitTestRegion {
                         surface_range: SurfaceRange::single(sid(ortho_rot_child, 2)),
                         flags: HitTestFlags::CHILD_SURFACE,
                         rect: RectF::new(0.0, 0.0, 100.0, 100.0),
                         transform: ortho_tx,
+                        sorting_context_id: 0,
                     },
                     HitTestRegion {
                         surface_range: SurfaceRange::single(sid(flat_z_child, 3)),
                         flags: HitTestFlags::CHILD_SURFACE,
                         rect: RectF::new(0.0, 0.0, 80.0, 80.0),
                         transform: flat_z_tx,
+                        sorting_context_id: 0,
                     },
                 ]),
             ),
@@ -1005,6 +1089,7 @@ mod tests {
                     flags: HitTestFlags::CHILD_SURFACE,
                     rect: RectF::new(0.0, 0.0, 40.0, 40.0),
                     transform: Transform::translate(30.0, 20.0),
+                    sorting_context_id: 0,
                 }]),
             ),
             HashMap::new(),
@@ -1068,5 +1153,121 @@ mod tests {
             .find_target_for_location(tab, PointF::new(35.0, 290.0))
             .expect("falls through to tab root");
         assert_eq!(flat_hit.frame_sink_id, tab);
+    }
+
+    #[test]
+    fn sorting_context_3d_depth_ordering_for_oopif_hit_testing() {
+        let tab = sink(1, 1);
+        let plane_a = sink(2, 1);
+        let plane_b = sink(3, 1);
+        let coplanar_top = sink(4, 1);
+        let coplanar_bot = sink(5, 1);
+        let ask_front = sink(6, 1);
+
+        let mut manager = SurfaceManager::default();
+        for c in [plane_a, plane_b, coplanar_top, coplanar_bot, ask_front] {
+            manager.register_hierarchy(tab, c);
+            manager.submit(
+                c,
+                sid(c, c.client_id as u8).local_surface_id,
+                frame_with_hit_test(1.0, (100.0, 100.0), None),
+                HashMap::new(),
+            );
+        }
+
+        // Two intersecting 100x100 OOPIFs centered at (100, 100) tilted +45deg and -45deg:
+        // plane_a (+45deg around Y): x < 100 has z > 0 (closer), x > 100 has z < 0 (farther).
+        // plane_b (-45deg around Y): x > 100 has z > 0 (closer), x < 100 has z < 0 (farther).
+        let tilted = |deg: f64| {
+            Transform::translate(100.0, 100.0)
+                .then(&Transform::perspective(500.0))
+                .then(&Transform::rotate_y(deg))
+                .then(&Transform::translate(-50.0, -50.0))
+        };
+        let a_tx = tilted(45.0);
+        let b_tx = tilted(-45.0);
+
+        // Front-to-back in paint order:
+        // - Context 1: plane_a (listed first) and plane_b (listed second) intersect in an X.
+        // - Context 2: coplanar_top and coplanar_bot at z = 20 (coplanar -> paint order wins),
+        //   plus ask_front at z = 40 (listed LAST in paint order, but closer in 3D -> ASK wins!).
+        manager.submit(
+            tab,
+            LocalSurfaceId::default(),
+            frame_with_hit_test(
+                1.0,
+                (400.0, 400.0),
+                Some(vec![
+                    HitTestRegion {
+                        surface_range: SurfaceRange::single(sid(plane_a, 2)),
+                        flags: HitTestFlags::CHILD_SURFACE,
+                        rect: RectF::new(0.0, 0.0, 100.0, 100.0),
+                        transform: a_tx,
+                        sorting_context_id: 1,
+                    },
+                    HitTestRegion {
+                        surface_range: SurfaceRange::single(sid(plane_b, 3)),
+                        flags: HitTestFlags::CHILD_SURFACE,
+                        rect: RectF::new(0.0, 0.0, 100.0, 100.0),
+                        transform: b_tx,
+                        sorting_context_id: 1,
+                    },
+                    HitTestRegion {
+                        surface_range: SurfaceRange::single(sid(coplanar_top, 4)),
+                        flags: HitTestFlags::CHILD_SURFACE,
+                        rect: RectF::new(0.0, 0.0, 80.0, 80.0),
+                        transform: Transform::translate_3d(250.0, 50.0, 20.0),
+                        sorting_context_id: 2,
+                    },
+                    HitTestRegion {
+                        surface_range: SurfaceRange::single(sid(coplanar_bot, 5)),
+                        flags: HitTestFlags::CHILD_SURFACE,
+                        rect: RectF::new(0.0, 0.0, 80.0, 80.0),
+                        transform: Transform::translate_3d(250.0, 50.0, 20.0),
+                        sorting_context_id: 2,
+                    },
+                    HitTestRegion {
+                        surface_range: SurfaceRange::single(sid(ask_front, 6)),
+                        flags: HitTestFlags::CHILD_SURFACE.union(HitTestFlags::ASK),
+                        rect: RectF::new(0.0, 0.0, 40.0, 40.0),
+                        transform: Transform::translate_3d(250.0, 50.0, 40.0),
+                        sorting_context_id: 2,
+                    },
+                ]),
+            ),
+            HashMap::new(),
+        );
+
+        let (regions, _) = HitTestAggregator::aggregate(&manager, tab);
+        let query = HitTestQuery::new(Arc::from(regions));
+
+        // Left of X intersection (x = 80, y = 100): plane_a is closer -> hits plane_a.
+        let left_hit = query
+            .find_target_for_location(tab, PointF::new(80.0, 100.0))
+            .expect("hits left half");
+        assert_eq!(left_hit.frame_sink_id, plane_a);
+        assert!(!left_hit.ask);
+
+        // Right of X intersection (x = 120, y = 100): plane_b is closer -> hits plane_b despite
+        // plane_a being earlier in front-to-back paint order!
+        let right_hit = query
+            .find_target_for_location(tab, PointF::new(120.0, 100.0))
+            .expect("hits right half");
+        assert_eq!(right_hit.frame_sink_id, plane_b);
+        assert!(!right_hit.ask);
+
+        // Context 2 outside ask_front (x = 310, y = 110): coplanar -> earlier paint order wins.
+        let coplanar_hit = query
+            .find_target_for_location(tab, PointF::new(310.0, 110.0))
+            .expect("hits coplanar top");
+        assert_eq!(coplanar_hit.frame_sink_id, coplanar_top);
+        assert!(!coplanar_hit.ask);
+
+        // Context 2 inside ask_front (x = 265, y = 65): ask_front is at z = 40 > 20 -> asks tab!
+        let ask_hit = query
+            .find_target_for_location(tab, PointF::new(265.0, 65.0))
+            .expect("hits ask front");
+        assert_eq!(ask_hit.frame_sink_id, tab);
+        assert!(ask_hit.ask);
     }
 }

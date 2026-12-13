@@ -638,6 +638,9 @@ struct Output<'a> {
     /// The area each client's passes may still cover this time
     /// ([`PASS_AREA_PER_ROOT`]).
     budgets: HashMap<FrameSinkId, f32>,
+    /// Next globally unique non-zero `sorting_context_id` handed out to
+    /// isolate each surface/pass's 3D rendering contexts during aggregation.
+    next_sorting_context_id: u32,
 }
 
 impl Output<'_> {
@@ -694,6 +697,7 @@ struct Embedding {
     clip: Option<RectF>,
     rounded: Option<RRectF>,
     opacity: f32,
+    sorting_context_id: u32,
 }
 
 impl Embedding {
@@ -703,6 +707,7 @@ impl Embedding {
         clip: None,
         rounded: None,
         opacity: 1.0,
+        sorting_context_id: 0,
     };
 }
 
@@ -738,7 +743,12 @@ fn draws_backdrop_filter(frame: &CompositorFrame, root: &CompositorRenderPass) -
 /// clip of its own has it inside the embedder's, which then cuts nothing of
 /// that quad (a quad takes one rounded clip).
 fn merges(frame: &CompositorFrame, pass: &CompositorRenderPass, embedding: &Embedding) -> bool {
+    // An embedded surface inside a parent 3D sorting context must flatten into
+    // its own offscreen pass so the whole child surface sorts as a single 3D
+    // leaf plane in the parent's BSP tree (matching Chromium's SurfaceAggregator
+    // and CSS Transforms 2 iframe flattening).
     if embedding.opacity < 1.0 - OPACITY_EPSILON
+        || embedding.sorting_context_id != 0
         || !embedding.to_target.preserves_2d_axis_alignment()
         || draws_backdrop_filter(frame, pass)
     {
@@ -780,6 +790,7 @@ impl SurfaceAggregator {
             used_ids: HashMap::new(),
             used_pass_ids: HashMap::new(),
             budgets: HashMap::new(),
+            next_sorting_context_id: 1,
         };
         let mut into = PassOut::default();
         let mut path = vec![root];
@@ -904,12 +915,28 @@ impl SurfaceAggregator {
         let offset = to_target.as_translation();
         // This pass's shared quad states, as added to the output.
         let mut states: HashMap<usize, usize> = HashMap::new();
+        // Remap non-zero `sorting_context_id`s locally within this pass copy
+        // so separate surfaces (or separate embeddings of the same surface)
+        // never accidentally share a 3D sorting context in a merged pass.
+        let mut sorting_ids: HashMap<u32, u32> = HashMap::new();
         for quad in &pass.quad_list {
             let state = pass
                 .shared_quad_state_list
                 .get(quad.shared_quad_state)
                 .copied()
                 .unwrap_or_default();
+            let quad_sorting_context = if state.sorting_context_id == 0 {
+                0
+            } else {
+                *sorting_ids
+                    .entry(state.sorting_context_id)
+                    .or_insert_with(|| {
+                        let id = out.next_sorting_context_id;
+                        out.next_sorting_context_id =
+                            out.next_sorting_context_id.saturating_add(1).max(1);
+                        id
+                    })
+            };
             let quad_clip = intersect(
                 embedding.clip,
                 state.clip_rect.map(|r| to_target.map_rect(r)),
@@ -930,6 +957,7 @@ impl SurfaceAggregator {
                 rounded_clip: quad_rounded,
                 opacity: quad_opacity,
                 blend_mode: state.blend_mode,
+                sorting_context_id: quad_sorting_context,
             };
             match quad.material {
                 Material::Surface {
@@ -955,6 +983,7 @@ impl SurfaceAggregator {
                         clip: surface_clip,
                         rounded: quad_rounded,
                         opacity: quad_opacity,
+                        sorting_context_id: quad_sorting_context,
                     };
                     let behind = SharedQuadState {
                         quad_to_target_transform: quad_to_target,
@@ -963,6 +992,7 @@ impl SurfaceAggregator {
                         rounded_clip: quad_rounded,
                         opacity: quad_opacity,
                         blend_mode: BlendMode::SrcOver,
+                        sorting_context_id: quad_sorting_context,
                     };
                     let child = resolved.and_then(|(child_sink, child_surface)| {
                         Some((
@@ -3528,6 +3558,148 @@ mod tests {
         assert_eq!(
             pass_drawn(aggregated.render_pass_list[2].quad_list[0].material),
             aggregated.render_pass_list[1].id
+        );
+    }
+
+    /// Non-zero `sorting_context_id`s from separate surfaces are remapped to
+    /// disjoint aggregated IDs so merged surfaces never collide, and a surface
+    /// embedded inside a parent 3D sorting context (`sorting_context_id != 0`)
+    /// is forced into its own offscreen pass and tagged with the parent's
+    /// remapped sorting context ID.
+    #[test]
+    fn sorting_context_id_isolated_across_surfaces_and_flattened_when_embedded_in_3d() {
+        let mut manager = manager_with_tab();
+        let full = RectF::new(0.0, 0.0, 16.0, 16.0);
+        let half = RectF::new(0.0, 0.0, 8.0, 8.0);
+
+        // Part A: BROWSER merges TAB (embedding sorting_context_id == 0), while
+        // both BROWSER and TAB independently use local sorting_context_id == 1.
+        let mut browser_frame = frame(
+            vec![
+                solid(RED, half),
+                DrawQuad {
+                    rect: full,
+                    shared_quad_state: 1,
+                    material: surface(TAB, full).material,
+                },
+            ],
+            vec![],
+            Color::WHITE,
+        );
+        browser_frame.render_pass_list[0].shared_quad_state_list = vec![
+            SharedQuadState {
+                sorting_context_id: 1,
+                ..SharedQuadState::default()
+            },
+            SharedQuadState::default(),
+        ];
+        submit(&mut manager, BROWSER, browser_frame);
+
+        let mut tab_frame = frame(
+            vec![
+                DrawQuad {
+                    rect: half,
+                    shared_quad_state: 0,
+                    material: Material::SolidColor { color: GREEN },
+                },
+                DrawQuad {
+                    rect: half,
+                    shared_quad_state: 1,
+                    material: Material::SolidColor {
+                        color: Color::rgb(0, 0, 255),
+                    },
+                },
+                DrawQuad {
+                    rect: half,
+                    shared_quad_state: 2,
+                    material: Material::SolidColor { color: RED },
+                },
+            ],
+            vec![],
+            Color::TRANSPARENT,
+        );
+        tab_frame.render_pass_list[0].shared_quad_state_list = vec![
+            SharedQuadState {
+                sorting_context_id: 1,
+                ..SharedQuadState::default()
+            },
+            SharedQuadState {
+                sorting_context_id: 1,
+                ..SharedQuadState::default()
+            },
+            SharedQuadState {
+                sorting_context_id: 2,
+                ..SharedQuadState::default()
+            },
+        ];
+        submit(&mut manager, TAB, tab_frame);
+
+        let mut aggregator = SurfaceAggregator::default();
+        let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(
+            aggregated.render_pass_list.len(),
+            1,
+            "axis-aligned 2D embed merges"
+        );
+        let states = root_states(&aggregated);
+        assert_eq!(states.len(), 4);
+        let browser_id = states[0].1.sorting_context_id;
+        let tab_id_a = states[1].1.sorting_context_id;
+        let tab_id_b = states[2].1.sorting_context_id;
+        let tab_id_c = states[3].1.sorting_context_id;
+        assert_ne!(browser_id, 0);
+        assert_ne!(tab_id_a, 0);
+        assert_ne!(tab_id_c, 0);
+        // Same client pass keeps matching IDs identical, different passes/clients get disjoint IDs.
+        assert_eq!(tab_id_a, tab_id_b);
+        assert_ne!(browser_id, tab_id_a);
+        assert_ne!(tab_id_a, tab_id_c);
+        assert_ne!(browser_id, tab_id_c);
+
+        // Part B: BROWSER embeds TAB inside a 3D sorting context (even with an
+        // axis-aligned translate_3d(0, 0, 50)!): TAB must flatten into its own
+        // surface pass whose RenderPassDrawQuad shares BROWSER's sorting context.
+        let mut browser_3d = frame(
+            vec![
+                solid(RED, half),
+                DrawQuad {
+                    rect: full,
+                    shared_quad_state: 1,
+                    material: surface(TAB, full).material,
+                },
+            ],
+            vec![],
+            Color::WHITE,
+        );
+        browser_3d.render_pass_list[0].shared_quad_state_list = vec![
+            SharedQuadState {
+                sorting_context_id: 7,
+                ..SharedQuadState::default()
+            },
+            SharedQuadState {
+                quad_to_target_transform: Transform::translate_3d(0.0, 0.0, 50.0),
+                sorting_context_id: 7,
+                ..SharedQuadState::default()
+            },
+        ];
+        submit(&mut manager, BROWSER, browser_3d);
+
+        let aggregated_3d = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(
+            aggregated_3d.render_pass_list.len(),
+            2,
+            "surface embedded in sorting_context_id != 0 must flatten into its own pass"
+        );
+        let root_3d = root_states(&aggregated_3d);
+        assert_eq!(root_3d.len(), 2);
+        assert_eq!(
+            pass_drawn(root_3d[1].0.material),
+            aggregated_3d.render_pass_list[0].id
+        );
+        assert_ne!(root_3d[0].1.sorting_context_id, 0);
+        assert_eq!(
+            root_3d[0].1.sorting_context_id, root_3d[1].1.sorting_context_id,
+            "flattened child RenderPassDrawQuad must join the embedder's sorting context"
         );
     }
 }

@@ -7430,6 +7430,7 @@ pub(crate) mod tests {
             flags: HitTestFlags::CHILD_SURFACE,
             rect: gfx::RectF::new(0.0, 0.0, 50.0, 50.0),
             transform: gfx::Transform::IDENTITY,
+            sorting_context_id: 0,
         };
 
         let mut auth = SinkAuth::default();

@@ -1649,6 +1649,7 @@ mod tests {
             child_count,
             transform,
             device_scale_factor: 1.0,
+            sorting_context_id: 0,
         }
     }
 

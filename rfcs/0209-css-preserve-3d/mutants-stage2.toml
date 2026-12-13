@@ -1,0 +1,175 @@
+# RFC 0209 Stage 2 mutation test spec (deleted when RFC 0209 finishes).
+timeout = 180
+
+[[mutant]]
+name = "draw_polygon_lerp_uses_naive_screen_t_instead_of_homogeneous_s"
+file = "crates/viz/src/draw_polygon.rs"
+from = '''        let s = (t * a.w / denom).clamp(0.0, 1.0);'''
+to = '''        let s = t;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "split_by_plane_divides_intersecting_quads_with_exact_perspective_uvs_and_edge_tags"]
+
+[[mutant]]
+name = "draw_polygon_near_plane_clip_keeps_aa_edge"
+file = "crates/viz/src/draw_polygon.rs"
+from = '''                    out_edge: if a_in { None } else { a.out_edge },'''
+to = '''                    out_edge: a.out_edge,'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "from_quad_clips_near_plane_and_clears_aa_on_clip_edge"]
+
+[[mutant]]
+name = "draw_polygon_split_front_to_back_marks_cut_edge_aa"
+file = "crates/viz/src/draw_polygon.rs"
+from = '''                        if let Some(inter_f) = PolyVertex::lerp_projected(a, b, t, None) {'''
+to = '''                        if let Some(inter_f) = PolyVertex::lerp_projected(a, b, t, a.out_edge) {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "split_by_plane_divides_intersecting_quads_with_exact_perspective_uvs_and_edge_tags"]
+
+[[mutant]]
+name = "draw_polygon_split_on_vertex_exit_keeps_original_aa_edge"
+file = "crates/viz/src/draw_polygon.rs"
+from = '''                    if last_non_on == Side::Back {
+                        back_verts.push(PolyVertex {
+                            out_edge: None,
+                            ..a
+                        });
+                    }'''
+to = '''                    if last_non_on == Side::Back {
+                        back_verts.push(a);
+                    }'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "split_through_existing_vertices_marks_diagonal_cut_non_aa"]
+
+[[mutant]]
+name = "draw_polygon_compute_plane_omits_positive_z_canonicalization"
+file = "crates/viz/src/draw_polygon.rs"
+from = '''    if nz < 0.0 {
+        nx = -nx;
+        ny = -ny;
+        nz = -nz;
+    }'''
+to = '''    if false {
+        nx = -nx;
+        ny = -ny;
+        nz = -nz;
+    }'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "from_quad_computes_canonical_normal_and_preserves_outer_edges"]
+
+[[mutant]]
+name = "bsp_tree_traverse_reverses_front_and_back"
+file = "crates/viz/src/bsp_tree.rs"
+from = '''                    let (far, near) = if node.normal[2] >= 0.0 {
+                        (node.back, node.front)
+                    } else {
+                        (node.front, node.back)
+                    };'''
+to = '''                    let (far, near) = if node.normal[2] >= 0.0 {
+                        (node.front, node.back)
+                    } else {
+                        (node.back, node.front)
+                    };'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "bsp_tree::tests::"]
+
+[[mutant]]
+name = "bsp_tree_drops_coplanar_paint_order_sort"
+file = "crates/viz/src/bsp_tree.rs"
+from = '''            coplanar.sort_by_key(DrawPolygon::order_index);'''
+to = '''            let _ = &mut coplanar;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "coplanar_polygons_preserve_original_paint_order"]
+
+[[mutant]]
+name = "bsp_tree_choose_pivot_always_picks_first"
+file = "crates/viz/src/bsp_tree.rs"
+from = '''    if n <= 2 {
+        return 0;
+    }'''
+to = '''    if n > 0 {
+        return 0;
+    }'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "parallel_stack_sorts_strictly_back_to_front_with_logarithmic_depth"]
+
+[[mutant]]
+name = "bsp_tree_disables_polygon_cap_split_guard"
+file = "crates/viz/src/bsp_tree.rs"
+from = '''                        if total_polygons < max_polygons {'''
+to = '''                        if true {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "adversarial_intersecting_quads_respect_polygon_and_depth_caps_without_panic"]
+
+[[mutant]]
+name = "bsp_tree_disables_depth_cap"
+file = "crates/viz/src/bsp_tree.rs"
+from = '''            if polys.len() == 1 || task.depth >= max_depth || total_polygons >= max_polygons {'''
+to = '''            if polys.len() == 1 || total_polygons >= max_polygons {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "adversarial_intersecting_quads_respect_polygon_and_depth_caps_without_panic"]
+
+[[mutant]]
+name = "wgpu_renderer_bypasses_bsp_for_sorting_context"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''            if sqs.sorting_context_id == 0 {'''
+to = '''            if true {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "bsp_intersecting_x_planes_split_seamlessly_and_preserve_outer_aa"]
+
+[[mutant]]
+name = "wgpu_renderer_project_polygon_drops_outer_edge_aa"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''            if let Some(k) = a.out_edge.map(usize::from)
+                && aa.get(k).copied().unwrap_or(false)
+                && let Some(line_slot) = aa_lines.get_mut(k)
+            {
+                *line_slot = Some((nx, ny, a.sx, a.sy));
+            }'''
+to = '''            let _ = (&a.out_edge, &aa, &mut aa_lines);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "bsp_intersecting_x_planes_split_seamlessly_and_preserve_outer_aa"]
+
+[[mutant]]
+name = "wgpu_renderer_backdrop_ignores_bsp_split_polygon"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                    let split_arg = poly.is_split().then_some(poly);'''
+to = '''                    let split_arg: Option<&DrawPolygon> = None;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "bsp_backdrop_filter_sorts_and_splits_in_3d_context"]
+
+[[mutant]]
+name = "surface_aggregator_merges_ignores_sorting_context_id"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''    if embedding.opacity < 1.0 - OPACITY_EPSILON
+        || embedding.sorting_context_id != 0'''
+to = '''    if embedding.opacity < 1.0 - OPACITY_EPSILON'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "sorting_context_id_isolated_across_surfaces_and_flattened_when_embedded_in_3d"]
+
+[[mutant]]
+name = "surface_aggregator_skips_sorting_context_remapping"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''            let quad_sorting_context = if state.sorting_context_id == 0 {
+                0
+            } else {
+                *sorting_ids
+                    .entry(state.sorting_context_id)
+                    .or_insert_with(|| {
+                        let id = out.next_sorting_context_id;
+                        out.next_sorting_context_id =
+                            out.next_sorting_context_id.saturating_add(1).max(1);
+                        id
+                    })
+            };'''
+to = '''            let _ = (&mut sorting_ids, &mut out.next_sorting_context_id);
+            let quad_sorting_context = state.sorting_context_id;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "sorting_context_id_isolated_across_surfaces_and_flattened_when_embedded_in_3d"]
+
+[[mutant]]
+name = "hit_test_query_bypasses_3d_sorting_context"
+file = "crates/viz/src/hit_test.rs"
+from = '''            if child.sorting_context_id != 0 {'''
+to = '''            if false {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "sorting_context_3d_depth_ordering_for_oopif_hit_testing"]
+
+[[mutant]]
+name = "hit_test_query_breaks_coplanar_paint_order_tiebreak"
+file = "crates/viz/src/hit_test.rs"
+from = '''                            Some((_, _, _, best_depth)) => depth_z > best_depth + DEPTH_EPS,'''
+to = '''                            Some((_, _, _, best_depth)) => depth_z >= best_depth - DEPTH_EPS,'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "sorting_context_3d_depth_ordering_for_oopif_hit_testing"]
+
+[[mutant]]
+name = "hit_test_aggregator_drops_sorting_context_id"
+file = "crates/viz/src/hit_test.rs"
+from = '''                device_scale_factor: child_dsf,
+                sorting_context_id: region.sorting_context_id,'''
+to = '''                device_scale_factor: child_dsf,
+                sorting_context_id: 0,'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "sorting_context_3d_depth_ordering_for_oopif_hit_testing"]
