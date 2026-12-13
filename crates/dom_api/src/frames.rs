@@ -314,7 +314,6 @@ impl<E: FrameEngine> Frames<E> {
         self.remote_frames.get_mut(&id)?.crashed = false;
         dom.mutate(|cx| {
             crate::frame_tree::set_tokens(cx, id, init.token.0, init.devtools_token);
-            crate::frame_tree::set_replicated_sandbox(cx, id, init.replication.sandbox);
             if init.is_main_frame {
                 crate::frame_tree::set_main_frame(cx, id);
             }
@@ -402,10 +401,8 @@ impl<E: FrameEngine> Frames<E> {
     }
 
     /// What the browser tells of proxy `token` now (Blink's
-    /// `RemoteFrame::DidUpdateFramePolicy` and its name's and origin's
-    /// updates): its sandbox flags, and its window's name (what its
-    /// parent's window finds it by) and origin. Whether there is such a
-    /// proxy.
+    /// Updates proxy `token`'s replicated browsing context target name.
+    /// Returns whether such a proxy exists.
     pub fn update_replication_state(
         &mut self,
         dom: &mut Dom,
@@ -419,12 +416,9 @@ impl<E: FrameEngine> Frames<E> {
             return false;
         };
         remote.crashed = false;
-        let origin = crate::replicated_origin(replication);
         dom.mutate(|cx| {
-            crate::frame_tree::set_replicated_sandbox(cx, id, replication.sandbox);
             if let Some(window) = crate::frame_tree::remote_window(cx, id) {
                 cx.set_remote_window_name(window, replication.name.clone());
-                cx.set_remote_window_origin(window, origin);
             }
         });
         true

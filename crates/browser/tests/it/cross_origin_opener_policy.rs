@@ -589,9 +589,9 @@ fn a_blob_urls_document_has_its_makers_opener_policy() {
 
 /// A navigation the browser starts to another site than the tab shows
 /// takes the tab to a browsing instance of its own (Chromium's
-/// `kSecuritySwap`), its name kept; one to the same site, a reload, a
-/// traversal, a new tab's first navigation, an error page's, and one to a
-/// `data:` URL keep it.
+/// `kSecuritySwap`), clearing `window.name` per HTML `#resetBCName`; one to
+/// the same site, a reload, a traversal, a new tab's first navigation, an
+/// error page's, and one to a `data:` URL keep it.
 #[test]
 fn a_navigation_the_browser_starts_to_another_site_swaps() {
     let server = server(&[
@@ -614,7 +614,11 @@ fn a_navigation_the_browser_starts_to_another_site_swaps() {
     tabs.load(0, &mut [&mut tab], &b);
     let swapped = tab.browsing_instance();
     assert_ne!(swapped, opened);
-    assert_eq!(name(&tab), "kept", "a security swap keeps the name");
+    assert_eq!(
+        name(&tab),
+        "",
+        "a browsing instance swap clears window.name"
+    );
     tabs.load(0, &mut [&mut tab], &b2);
     assert_eq!(tab.browsing_instance(), swapped, "the same site");
     let reloaded = tab.latest_navigation_id();

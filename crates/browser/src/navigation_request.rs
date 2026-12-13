@@ -7,9 +7,9 @@ use ipc::data_pipe::Consumer;
 use net::LoadHandle;
 use protocol::FrameToken;
 use protocol::network::{CompletionStatus, NetError, NetErrorCode, ResponseHead};
-use protocol::renderer::RedirectHop;
 
 use crate::cross_origin_opener_policy::CrossOriginOpenerPolicyStatus;
+use crate::origin_bound::RedirectChain;
 use crate::render_process_host::{CommitParams, LoadCompleter, RendererHandle, RendererId};
 
 /// Which renderer asked for a navigation (`BeginNavigation`), the token
@@ -31,8 +31,9 @@ pub(crate) struct NavigationRequest {
     pub(crate) id: u64,
     pub(crate) begin: Option<BeginSource>,
     pub(crate) url: String,
-    /// The redirects it followed, for Navigation Timing.
-    pub(crate) redirects: Vec<RedirectHop>,
+    /// The redirects it followed, kept browser-side until commit summarizes
+    /// them for the final committed origin.
+    pub(crate) redirects: RedirectChain,
     /// What it commits with: in the renderer the tab has as it commits.
     pub(crate) commit_params: CommitParams,
     /// A page asked for it (Chromium's `IsRendererInitiated`): it goes if

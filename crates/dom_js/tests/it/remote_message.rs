@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use dom_api::{
     ClassicScript, DevToolsFrameToken, EngineSettings, FrameClient, FrameId, FrameReplicationState,
-    FrameToken, LocalFrameToken, RemoteFrameInit, RemoteFrameToken, ReplicatedOrigin,
-    RoutedMessage, SandboxFlags, ScriptEngine, TransferableMessage,
+    FrameToken, LocalFrameToken, RemoteFrameInit, RemoteFrameToken, RoutedMessage, ScriptEngine,
+    TransferableMessage,
 };
 
 /// A navigation of a frame of another process a client was asked for: the
@@ -98,8 +98,6 @@ pub(crate) fn subframe() -> (crate::TestEngine, FrameId, LocalFrameToken, Router
             is_main_frame: parent.is_none(),
             replication: FrameReplicationState {
                 name: name.to_owned(),
-                origin: ReplicatedOrigin::Opaque,
-                sandbox: SandboxFlags::NONE,
             },
         });
     }

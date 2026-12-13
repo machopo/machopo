@@ -1014,7 +1014,7 @@ mod tests {
             status_text: "OK".into(),
             encoded_headers_length: 10,
             timing: None,
-            redirects: Vec::new(),
+            redirects: protocol::renderer::RedirectSummary::default(),
             protocol: "http/1.1".into(),
             content_encoding: None,
             end: Some(protocol::network::CompletionStatus {

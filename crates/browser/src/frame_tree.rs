@@ -15,9 +15,7 @@ use std::rc::Rc;
 use base::AtomicSequenceNumber;
 use net::cross_origin_opener_policy::CrossOriginOpenerPolicy;
 use net::policy_container::PolicyContainer;
-use protocol::renderer::{
-    FocusedFrameTarget, FrameReplicationState, ReplicatedOrigin, VisualProperties,
-};
+use protocol::renderer::{FocusedFrameTarget, FrameReplicationState, VisualProperties};
 use protocol::sandbox::SandboxFlags;
 use protocol::viz::{FrameSinkId, SurfaceId};
 use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, RemoteFrameToken};
@@ -188,18 +186,6 @@ pub(crate) struct RemovedNode {
     /// The browser-assigned `(renderer, loader)` of the node's committed
     /// document, if one was registered on this node.
     pub(crate) current_loader: Option<(RendererId, u64)>,
-}
-
-/// Converts a browser `url::Origin` into a serializable [`ReplicatedOrigin`].
-pub(crate) fn replicated_origin(origin: &url::Origin) -> ReplicatedOrigin {
-    match origin {
-        url::Origin::Tuple(scheme, host, port) => ReplicatedOrigin::Tuple {
-            scheme: scheme.clone(),
-            host: host.to_string(),
-            port: *port,
-        },
-        url::Origin::Opaque(_) => ReplicatedOrigin::Opaque,
-    }
 }
 
 /// A frame of the tree: its parent (none for the main frame) and its
@@ -394,8 +380,6 @@ impl FrameTreeNode {
     fn replication_state(&self) -> FrameReplicationState {
         FrameReplicationState {
             name: self.name.clone(),
-            origin: replicated_origin(&self.origin),
-            sandbox: self.sandbox,
         }
     }
 }
@@ -3098,7 +3082,7 @@ mod tests {
             id: 42,
             begin: None,
             url: "https://example.test/".into(),
-            redirects: Vec::new(),
+            redirects: crate::origin_bound::RedirectChain::default(),
             commit_params: crate::render_process_host::CommitParams::new(
                 None,
                 protocol::renderer::HistoryEntryParams::default(),
@@ -3245,12 +3229,6 @@ mod tests {
             Some(FrameReplicationState {
                 // Its container's `name`, as it was made.
                 name: "sub".to_owned(),
-                origin: ReplicatedOrigin::Tuple {
-                    scheme: "https".to_owned(),
-                    host: "b.example".to_owned(),
-                    port: 443,
-                },
-                sandbox: SandboxFlags::NONE,
             })
         );
 
@@ -3369,7 +3347,7 @@ mod tests {
                     handle: RendererHandle::detached_for_testing(renderer, frame),
                 }),
                 url: "https://example.test/".into(),
-                redirects: Vec::new(),
+                redirects: crate::origin_bound::RedirectChain::default(),
                 commit_params: crate::render_process_host::CommitParams::new(
                     Some(begin_id),
                     protocol::renderer::HistoryEntryParams::default(),
@@ -4015,7 +3993,7 @@ mod tests {
             id,
             begin: None,
             url: format!("https://example.test/{id}"),
-            redirects: Vec::new(),
+            redirects: crate::origin_bound::RedirectChain::default(),
             commit_params: crate::render_process_host::CommitParams::new(
                 None,
                 protocol::renderer::HistoryEntryParams::default(),

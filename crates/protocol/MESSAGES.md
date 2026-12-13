@@ -8,7 +8,7 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 70 | 40 | 34 |
+| `RendererMsg` | Browser -> Renderer | 69 | 39 | 33 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 82 | 46 | 36 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
@@ -50,7 +50,6 @@
 | `NavigationLoadCompleted` | `legacy-unbounded` | — | — | browser->renderer |
 | `NavigationDropped` | `fixed` | — | — | — |
 | `AddMessageToConsole` | `legacy-unbounded` | — | — | browser->renderer |
-| `ReportCspViolation` | `legacy-unbounded` | — | — | browser->renderer |
 | `CommitSameDocumentNavigation` | `legacy-unbounded` | RendererHostMsg::DidCommitSameDocumentNavigation/SameDocumentNavigationFailed | — | browser->renderer |
 | `SetHistoryOffsetAndLength` | `fixed` | — | — | — |
 | `ReceivedRedirect` | `legacy-unbounded` | RendererHostMsg::FollowRedirect | — | browser->renderer |

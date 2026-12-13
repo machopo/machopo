@@ -212,7 +212,7 @@ pub use font_loading::apply_font_loading_updates;
 pub use frame::{
     ChildNavigation, DevToolsFrameToken, FrameId, FrameReplicationState, FrameRequest, FrameToken,
     LocalFrameToken, NavigationHere, NavigationRequest, OpenedWindow, PortId, RemoteFrameToken,
-    ReplicatedOrigin, SurfaceId, WindowOpen, child_navigation_here, child_windows, commit_document,
+    SurfaceId, WindowOpen, child_navigation_here, child_windows, commit_document,
     document_cross_origin_isolated, document_is_secure_context, document_sandbox,
     documents_in_tree_order, fill_initial_about_blank, frame_tree_walks_for_testing,
     iframe_sandbox, is_url_potentially_trustworthy, named_child_windows,
@@ -225,8 +225,8 @@ pub use frame::{call_remote_window_ask, new_port_id};
 pub use frame_ops::{
     RealmOrigin, WindowRoot, create_child, create_remote_frame, destroy_local_root, discard_child,
     discard_descendants, frames_gone, inherits_owners_origin, install_new_document, navigate_child,
-    open_window, replicated_origin, stop_frame_loading, swap_local_root_to_remote,
-    swap_local_to_remote, swap_remote_to_local, unload_child,
+    open_window, stop_frame_loading, swap_local_root_to_remote, swap_local_to_remote,
+    swap_remote_to_local, unload_child,
 };
 pub use frames::{FrameEngine, Frames, LocalFrame, LocalRootData, Pending, RemoteFrame};
 pub use history::{

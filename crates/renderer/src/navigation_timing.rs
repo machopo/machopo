@@ -7,7 +7,7 @@
 use dom::NavigationType;
 use ipc::TimeTicks;
 use protocol::network::LoadTiming;
-use protocol::renderer::RedirectHop;
+use protocol::renderer::RedirectSummary;
 use url::Url;
 
 /// What the renderer knows of a document's navigation (Blink's
@@ -94,11 +94,9 @@ pub(crate) struct DocumentLoad<'a> {
     /// When its body ended, once it has all come (`responseEnd` is none
     /// till then).
     pub(crate) response_end: Option<TimeTicks>,
-    pub(crate) redirects: &'a [RedirectHop],
-    /// Whether its request's referrer policy is `no-referrer`: its origin
-    /// then serializes as `null` (Fetch's "serializing a request origin"),
-    /// which no redirect's `Timing-Allow-Origin` names but `*`.
-    pub(crate) no_referrer: bool,
+    /// Filtered Navigation Timing redirect summary computed by the browser
+    /// for the committing origin.
+    pub(crate) redirects: RedirectSummary,
     pub(crate) protocol: &'a str,
     pub(crate) status: u16,
     pub(crate) mime_type: &'a str,
@@ -175,30 +173,11 @@ pub(crate) fn network_timing(
         |t| at(t.receive_headers_end),
     ));
     timing.response_end = load.response_end.map(&at);
-    let destination = load.url.origin();
-    let same_origin =
-        |hop: &RedirectHop| Url::parse(&hop.url).is_ok_and(|url| url.origin() == destination);
-    let opted_in = |hop: &RedirectHop| {
-        hop.timing_allow_origin.as_deref().is_some_and(|values| {
-            values.split(',').map(str::trim).any(|value| {
-                value == "*" || (!load.no_referrer && value == destination.ascii_serialization())
-            })
-        })
-    };
-    timing.has_cross_origin_redirects = !load.redirects.iter().all(same_origin);
-    let exposed = load.redirects.iter().all(same_origin) || load.redirects.iter().all(opted_in);
-    if !load.redirects.is_empty() && exposed {
-        timing.redirect_count = u32::try_from(load.redirects.len()).unwrap_or(u32::MAX);
-        timing.redirect_start = load
-            .redirects
-            .first()
-            .and_then(|hop| hop.timing)
-            .map(|t| at(t.request_start));
-        timing.redirect_end = load
-            .redirects
-            .last()
-            .and_then(|hop| hop.timing)
-            .map(|t| at(t.response_end));
+    timing.has_cross_origin_redirects = load.redirects.has_cross_origin_redirects;
+    if load.redirects.count > 0 {
+        timing.redirect_count = load.redirects.count;
+        timing.redirect_start = load.redirects.start.map(&at);
+        timing.redirect_end = load.redirects.end.map(&at);
     }
     timing.next_hop_protocol = load.protocol.to_owned();
     timing.transferred = load.timing.is_some();
@@ -312,29 +291,20 @@ mod tests {
         assert_eq!(told(Some(&other), false), (None, None));
         assert_eq!(told(Some(&same), true), (None, None));
         assert_eq!(told(None, false), (None, None));
-        // Fetch's "has cross-origin redirects": one of another origin.
+        // Fetch's "has cross-origin redirects": propagated from the browser's
+        // filtered redirect summary.
         let base = TimeTicks::now();
-        let hops = |url: &str| {
-            vec![RedirectHop {
-                url: url.into(),
-                timing: Some(LoadTiming {
-                    request_start: base,
-                    dns: None,
-                    connect: None,
-                    receive_headers_end: base,
-                    response_end: base,
-                }),
-                timing_allow_origin: None,
-            }]
-        };
-        for (hop, cross) in [("https://a.test/hop", false), ("https://b.test/hop", true)] {
-            let hops = hops(hop);
+        for cross in [false, true] {
             let load = DocumentLoad {
                 url: &url,
                 timing: None,
                 response_end: Some(base),
-                redirects: &hops,
-                no_referrer: false,
+                redirects: RedirectSummary {
+                    has_cross_origin_redirects: cross,
+                    count: 0,
+                    start: None,
+                    end: None,
+                },
                 protocol: "h2",
                 status: 200,
                 mime_type: "text/html",
@@ -343,7 +313,7 @@ mod tests {
                 decoded_body_size: 0,
             };
             let timing = network_timing(Some(load), NavigationType::Navigate, 0.0, |_| 1.0, true);
-            assert_eq!(timing.has_cross_origin_redirects, cross, "{hop}");
+            assert_eq!(timing.has_cross_origin_redirects, cross);
         }
     }
 
@@ -388,24 +358,17 @@ mod tests {
             receive_headers_end: tick(base, headers),
             response_end: tick(base, end),
         };
-        let redirects = [
-            RedirectHop {
-                url: "https://a.test/one".into(),
-                timing: Some(load_timing(10, true, true, 18, 19)),
-                timing_allow_origin: None,
-            },
-            RedirectHop {
-                url: "https://a.test/two".into(),
-                timing: Some(load_timing(20, false, false, 24, 25)),
-                timing_allow_origin: None,
-            },
-        ];
+        let redirects = RedirectSummary {
+            has_cross_origin_redirects: false,
+            count: 2,
+            start: Some(tick(base, 10)),
+            end: Some(tick(base, 25)),
+        };
         let load = |redirects| DocumentLoad {
             url: &url,
             timing: Some(load_timing(30, true, true, 40, 50)),
             response_end: Some(tick(base, 50)),
             redirects,
-            no_referrer: false,
             protocol: "h2",
             status: 200,
             mime_type: "text/html",
@@ -413,13 +376,7 @@ mod tests {
             encoded_body_size: 100,
             decoded_body_size: 400,
         };
-        let timing = network_timing(
-            Some(load(&redirects)),
-            NavigationType::Reload,
-            5.0,
-            at,
-            true,
-        );
+        let timing = network_timing(Some(load(redirects)), NavigationType::Reload, 5.0, at, true);
         assert_eq!(timing.navigation_type, NavigationType::Reload);
         assert_eq!(timing.fetch_start, Some(30.0));
         assert_eq!(
@@ -448,60 +405,25 @@ mod tests {
             (100, 400)
         );
         assert_eq!(timing.content_encoding, "gzip");
-        // A redirect of another origin: none counted, unless it opted in
-        // to the document's origin, or to any (only to any if the request's
-        // origin is `null`: its referrer policy `no-referrer`).
-        let elsewhere = |tao: Option<&str>| {
-            vec![RedirectHop {
-                url: "https://b.test/".into(),
-                timing: Some(load_timing(10, true, true, 18, 19)),
-                timing_allow_origin: tao.map(String::from),
-            }]
-        };
-        for (tao, no_referrer, count) in [
-            (None, false, 0),
-            (Some("https://c.test"), false, 0),
-            (Some("https://c.test, https://a.test"), false, 1),
-            (Some("*"), false, 1),
-            (Some("https://a.test"), true, 0),
-            (Some("*"), true, 1),
-        ] {
-            let hops = elsewhere(tao);
-            let redirected = DocumentLoad {
-                redirects: &hops,
-                no_referrer,
-                ..load(&[])
-            };
-            let timing = network_timing(Some(redirected), NavigationType::Navigate, 5.0, at, true);
-            assert_eq!(timing.redirect_count, count, "{tao:?}");
-            assert_eq!(timing.redirect_start.is_some(), count > 0, "{tao:?}");
-        }
-        // With one of another origin, every one must opt in: one of the
-        // document's own before it that didn't hides them all.
-        let mut chain = redirects.to_vec();
-        chain.extend(elsewhere(Some("*")));
-        let redirected = DocumentLoad {
-            redirects: &chain,
-            ..load(&[])
-        };
-        let timing = network_timing(Some(redirected), NavigationType::Navigate, 5.0, at, true);
+        // Hidden cross-origin redirects leave count 0 and timestamps None
+        // while keeping `has_cross_origin_redirects` set.
+        let hidden = load(RedirectSummary {
+            has_cross_origin_redirects: true,
+            count: 0,
+            start: None,
+            end: None,
+        });
+        let timing = network_timing(Some(hidden), NavigationType::Navigate, 5.0, at, true);
+        assert!(timing.has_cross_origin_redirects);
         assert_eq!(timing.redirect_count, 0);
-        for hop in &mut chain {
-            hop.timing_allow_origin = Some("https://a.test".into());
-        }
-        let redirected = DocumentLoad {
-            redirects: &chain,
-            ..load(&[])
-        };
-        let timing = network_timing(Some(redirected), NavigationType::Navigate, 5.0, at, true);
-        assert_eq!(timing.redirect_count, 3);
+        assert_eq!((timing.redirect_start, timing.redirect_end), (None, None));
         // A reused connection, a name not resolved: at the fetch's start,
         // the request sent then; HTTP has no secure connection.
         let http = Url::parse("http://a.test/").unwrap();
         let reused = DocumentLoad {
             url: &http,
             timing: Some(load_timing(30, false, false, 40, 50)),
-            ..load(&[])
+            ..load(RedirectSummary::default())
         };
         let timing = network_timing(Some(reused), NavigationType::Navigate, 5.0, at, false);
         assert_eq!(

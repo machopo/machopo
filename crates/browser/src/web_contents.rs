@@ -16,7 +16,7 @@ use protocol::prescan::{PRESCAN_BYTES, ScriptEngineKind};
 use protocol::renderer::{
     AdvanceFocusFrom, BeginNavigationKind, CreateNewWindowReply, CursorType, DevToolsSessionState,
     FocusedFrameTarget, FrameLoadType, FrameReplicationState, HistoryEntryParams, NavigationLoad,
-    RedirectHop, RendererHostMsg, RendererMsg, Routed, StorageKind, VisualProperties,
+    RedirectSummary, RendererHostMsg, RendererMsg, Routed, StorageKind, VisualProperties,
     WindowOpenDisposition,
 };
 use protocol::viz::{
@@ -38,10 +38,13 @@ use crate::frame_tree::{
     RemoteFrameProxy,
 };
 use crate::input_router::{INTERACTIVE_ASK_TIMEOUT, InputHost, InputRouter};
-use crate::navigation_controller::{HistoryLoad, NavigationController, NavigationType};
+use crate::navigation_controller::{
+    HistoryLoad, NavigationController, NavigationType, SavedHistoryState,
+};
 use crate::navigation_request::{
     BeginSource, DocumentLoad, HeldCommit, Loading, NavigationRequest, NavigationResponse,
 };
+use crate::origin_bound::{OriginBound, RedirectChain};
 use crate::render_process_host::{
     CommitParams, CommittedDocument, LocalRootInit, RendererHandle, is_file_url,
 };
@@ -146,6 +149,15 @@ pub enum ContentsEvent {
         frame: DevToolsFrameToken,
         navigation_id: u64,
         error: NetError,
+    },
+    /// A `frame-ancestors` CSP violation detected by the browser against an
+    /// ancestor whose DevTools target local root is `target`. Delivered
+    /// directly from browser to DevTools rather than sent to the ancestor's
+    /// renderer process so cross-origin redirected response origins and CSP
+    /// source lists never cross into an untrusted renderer.
+    CspViolation {
+        target: DevToolsFrameToken,
+        message: String,
     },
     /// Viz has the first frame of the tab's renderer's frame sink `sink`
     /// (`DelegatedFrameHost::OnFirstSurfaceActivation`), from Viz's thread:
@@ -1930,9 +1942,18 @@ impl WebContents {
             };
             let kind = NavigationType::HistoryIndex(index);
             let navigation_id = self.navigation_ids.get_next();
-            let (mut history, history_blobs) =
+            let (mut history, saved_history) =
                 self.controller
-                    .entry_params_with_blobs(&self.frame_tree, frame, kind);
+                    .entry_params_with_saved(&self.frame_tree, frame, kind);
+            let history_blobs = self
+                .frame_tree
+                .origin(frame)
+                .and_then(|origin| saved_history.and_then(|bound| bound.into_for_origin(origin)))
+                .and_then(|saved| {
+                    history.state = saved.state;
+                    history.manual_scroll_restoration = saved.manual_scroll_restoration;
+                    saved.blobs
+                });
             self.controller.did_start(navigation_id, frame, kind);
             tracing::info!(%url, navigation_id, "navigate within the document");
             let _ = self.partition.export_blobs_and_send(
@@ -1972,7 +1993,7 @@ impl WebContents {
         let navigation_id = self.navigation_ids.get_next();
         let history = self
             .controller
-            .entry_params_with_blobs(&self.frame_tree, frame, kind);
+            .entry_params_with_saved(&self.frame_tree, frame, kind);
         self.controller.did_start(navigation_id, frame, kind);
         self.start_navigation(
             hosts,
@@ -2421,7 +2442,7 @@ impl WebContents {
         let navigation_id = self.navigation_ids.get_next();
         let history = self
             .controller
-            .entry_params_with_blobs(&self.frame_tree, frame, kind);
+            .entry_params_with_saved(&self.frame_tree, frame, kind);
         self.controller.did_start(navigation_id, frame, kind);
         self.start_navigation(
             hosts,
@@ -3502,7 +3523,7 @@ impl WebContents {
         let root = self.frame_tree.root();
         let history = self
             .controller
-            .entry_params_with_blobs(&self.frame_tree, root, kind);
+            .entry_params_with_saved(&self.frame_tree, root, kind);
         self.controller.did_start(navigation_id, root, kind);
         tracing::info!(%url, navigation_id, ?kind, "navigate");
         self.document_navigation_url = Some(url.clone());
@@ -3552,10 +3573,7 @@ impl WebContents {
         navigation_id: u64,
         url: String,
         asked: Asked,
-        history: (
-            HistoryEntryParams,
-            Option<crate::storage_partition::ResolvedBlobs>,
-        ),
+        history: (HistoryEntryParams, Option<OriginBound<SavedHistoryState>>),
         navigation_type: FrameLoadType,
         navigation_start: TimeTicks,
     ) {
@@ -3678,7 +3696,7 @@ impl WebContents {
                 sandbox = sandbox | elsewhere.sandbox;
             }
         }
-        let (history, history_blobs) = history;
+        let (history, saved_history) = history;
         let mut commit_params = CommitParams::new(
             asked.begin.as_ref().map(|begin| begin.id),
             history,
@@ -3686,7 +3704,7 @@ impl WebContents {
             navigation_type,
             sandbox,
         );
-        commit_params.set_history_blobs(history_blobs);
+        commit_params.set_saved_history(saved_history);
         commit_params.set_browser_initiated(!asked.renderer_initiated && asked.elsewhere.is_none());
         if let Some(host) = asked.initiator.and_then(|node| self.frame_tree.host(node)) {
             commit_params.set_initiator(host.renderer_id(), host.local_token);
@@ -3704,7 +3722,7 @@ impl WebContents {
                     id: navigation_id,
                     begin: asked.begin,
                     url,
-                    redirects: Vec::new(),
+                    redirects: RedirectChain::default(),
                     commit_params,
                     renderer_initiated,
                     initiator_renderer,
@@ -3809,7 +3827,7 @@ impl WebContents {
             id: navigation_id,
             begin: asked.begin,
             url,
-            redirects: Vec::new(),
+            redirects: RedirectChain::default(),
             commit_params,
             renderer_initiated,
             initiator_renderer,
@@ -4309,6 +4327,12 @@ impl WebContents {
                 !site_info::admits(host.site_info(), site.as_ref())
                     || !host.admits_script_engine(script_engine)
             });
+        // Clear `window.name` before `swap_renderer` so `CreateLocalRoot` in
+        // the new browsing instance never receives the previous group's name
+        // (HTML `#resetBCName`).
+        if swap.is_some_and(BrowsingInstanceSwap::clears_name) {
+            self.frame_tree.set_name(root, String::new());
+        }
         if needs_swap {
             if let Some(swap) = swap {
                 tracing::info!(?swap, url = %document.url, "a new browsing instance");
@@ -4320,11 +4344,6 @@ impl WebContents {
             // The new renderer asked for nothing: the number was the
             // one before's.
             params.forget_begin_id();
-        }
-        // An opener policy's swap leaves the name behind too: a page of
-        // the group it left named it.
-        if swap.is_some_and(BrowsingInstanceSwap::clears_name) {
-            self.frame_tree.set_name(root, String::new());
         }
         self.controller.committing_site(navigation_id, site.clone());
         let main_site = Rc::clone(self.main_site_instance());
@@ -5175,12 +5194,23 @@ impl WebContents {
         } else {
             origin
         };
+        let committed_origin = origin.origin.clone();
+        self.controller
+            .committing_origin(navigation_id, committed_origin.clone());
+        let root = self.frame_tree.root();
+        if let Some(loaded) = document.loaded.as_mut() {
+            let no_referrer = frame != root
+                && document.request_referrer_policy
+                    == protocol::network::ReferrerPolicy::NoReferrer;
+            loaded.redirects = document
+                .redirects
+                .summarize_for(&committed_origin, no_referrer);
+        }
         // A child frame's document has its top-level document's opener
         // policy if of its origin, else none, whatever it inherits
         // (Chromium's "Set embedded documents' cross-origin-opener-policy
         // from their top level"): what an `about:blank` it navigates a
         // window to inherits.
-        let root = self.frame_tree.root();
         if frame != root {
             document.policy_container.opener_policy =
                 if self.frame_tree.origin(root) == Some(&origin.origin) {
@@ -5346,7 +5376,7 @@ impl WebContents {
             .copied()
             .unwrap_or(0);
         params.set_history_place(place, heard);
-        let history_blobs = params.take_history_blobs();
+        let history_blobs = params.apply_saved_history_for_origin(&committed_origin);
         let completer = self.partition.export_blobs_and_send(
             target_handle.id().0,
             history_blobs.as_ref(),
@@ -5464,7 +5494,8 @@ impl WebContents {
             | ContentsEvent::Renderer { .. }
             | ContentsEvent::BadMessage { .. }
             | ContentsEvent::NavigationStarted(_)
-            | ContentsEvent::NavigationRefused { .. } => {}
+            | ContentsEvent::NavigationRefused { .. }
+            | ContentsEvent::CspViolation { .. } => {}
         }
     }
 
@@ -5512,7 +5543,7 @@ impl WebContents {
         let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) else {
             return;
         };
-        navigation.redirects.push(RedirectHop::of(redirect));
+        navigation.redirects.push(redirect);
         if navigation.is_post && !redirect.new_method.eq_ignore_ascii_case("POST") {
             navigation.is_post = false;
             navigation.post_data = None;
@@ -5733,9 +5764,10 @@ impl WebContents {
     /// final response alone and one that is rendered: not a 204 or 205),
     /// and the messages for the frame's console once it commits
     /// (`X-Frame-Options`', deferred as Chromium's
-    /// `AddDeferredConsoleMessage`). `frame-ancestors`' violations are told
-    /// now, each to the ancestor that isn't allowed (through its CSP
-    /// context, as Chromium's).
+    /// `AddDeferredConsoleMessage`). `frame-ancestors` violations are emitted
+    /// straight from the browser (`ContentsEvent::CspViolation`) and logged to
+    /// stderr without sending cross-origin response metadata to any ancestor
+    /// renderer process.
     fn check_ancestors(
         &self,
         frame: FrameTreeNodeId,
@@ -5754,11 +5786,11 @@ impl WebContents {
         for (at, message) in checked.violations {
             if let Some((ancestor, _)) = ancestors.get(at)
                 && let Some(host) = self.frame_tree.host(*ancestor)
+                && let Some(target) = self.frame_tree.devtools_token_of_local(host.local_root)
             {
-                host.handle.send(RendererMsg::ReportCspViolation {
-                    frame: host.local_token,
-                    message,
-                });
+                let line = message.trim_end_matches('\n');
+                eprintln!("[console] {line}");
+                self.post(ContentsEvent::CspViolation { target, message });
             }
         }
         (checked.refused, checked.deferred)
@@ -5974,7 +6006,7 @@ impl WebContents {
             status_text: head.status_text.clone(),
             encoded_headers_length: head.encoded_headers_length,
             timing: head.timing,
-            redirects,
+            redirects: RedirectSummary::default(),
             protocol: head.protocol.clone(),
             content_encoding,
             end,
@@ -5999,6 +6031,7 @@ impl WebContents {
             body: net::concat(start),
             body_pipe: (!done).then_some(body),
             loaded: Some(loaded),
+            redirects,
             error_page: false,
             policy_container,
             origin_agent_cluster_header,
@@ -6123,7 +6156,7 @@ impl WebContents {
                     status_text: head.status_text.clone(),
                     encoded_headers_length: head.encoded_headers_length,
                     timing: head.timing,
-                    redirects,
+                    redirects: RedirectSummary::default(),
                     protocol: head.protocol.clone(),
                     content_encoding: None,
                     end: Some(CompletionStatus {
@@ -6142,6 +6175,7 @@ impl WebContents {
                     body: response.body.into_bytes(),
                     body_pipe: None,
                     loaded: Some(loaded),
+                    redirects,
                     error_page: false,
                     policy_container: net::policy_container::PolicyContainer {
                         opener_policy: if main_frame {
@@ -9658,7 +9692,8 @@ mod tests {
         let registered_cb = Arc::clone(&registered);
         let events_cb = Arc::clone(&viz_events);
         let observed_cb = Arc::clone(&observed);
-        let _guard = CreateLocalRootObserverGuard::install(move |sink| {
+        let _guard = CreateLocalRootObserverGuard::install(move |init| {
+            let sink = init.frame_sink_id;
             let mut reg = registered_cb.lock().unwrap();
             let mut ev = events_cb.lock().unwrap();
             for msg in viz_rx.try_iter() {
@@ -10438,6 +10473,126 @@ mod tests {
         assert_eq!(contents.visual_properties.device_scale_factor, 1.5);
         assert!(contents.resize_interactive(Size::new(840, 460), 1.5));
         assert!(!contents.is_resize_ack_pending());
+
+        contents.shutdown(&mut hosts);
+    }
+
+    #[test]
+    fn create_local_root_clears_window_name_before_swap_on_browsing_instance_switch() {
+        let mut hosts = RenderProcessHosts::new();
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        let root = contents.frame_tree.root();
+        let origin_a = CommittedOrigin {
+            origin: url::Url::parse("https://a.example/").unwrap().origin(),
+            local: false,
+        };
+        let origin_b = CommittedOrigin {
+            origin: url::Url::parse("https://b.example/").unwrap().origin(),
+            local: false,
+        };
+        let origin_c = CommittedOrigin {
+            origin: url::Url::parse("https://c.example/").unwrap().origin(),
+            local: false,
+        };
+
+        // Initial commit locks the main host to a.example.
+        let doc_a = CommittedDocument::page("https://a.example/".to_owned(), "<p>a</p>".to_owned());
+        let mut params_a = test_commit_params();
+        assert!(contents.prepare_main_frame_commit(
+            &mut hosts,
+            &mut Peers::none(),
+            1,
+            &mut params_a,
+            &doc_a,
+            &origin_a,
+        ));
+        contents.frame_tree.committing_on(
+            root,
+            contents.frame_tree.root_host().local_token,
+            1,
+            &doc_a.url,
+            origin_a.clone(),
+            SandboxFlags::NONE,
+            doc_a.policy_container,
+        );
+        let _ = contents.frame_tree.did_commit(root, 1, &doc_a.url);
+
+        let seen_names = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_cb = Arc::clone(&seen_names);
+        let _guard = CreateLocalRootObserverGuard::install(move |init| {
+            seen_cb.lock().unwrap().push(init.replication.name.clone());
+        });
+
+        // 1. Same-BrowsingInstance cross-site swap (renderer-initiated, no COOP)
+        //    preserves `window.name` in `CreateLocalRoot`.
+        assert!(contents.frame_tree.set_name(root, "carry-me".to_owned()));
+        let doc_b = CommittedDocument::page("https://b.example/".to_owned(), "<p>b</p>".to_owned());
+        let mut params_same_bi = test_commit_params();
+        assert!(contents.prepare_main_frame_commit(
+            &mut hosts,
+            &mut Peers::none(),
+            2,
+            &mut params_same_bi,
+            &doc_b,
+            &origin_b,
+        ));
+        assert_eq!(seen_names.lock().unwrap().as_slice(), ["carry-me"]);
+        assert_eq!(contents.frame_tree.name(root), Some("carry-me"));
+        contents.frame_tree.committing_on(
+            root,
+            contents.frame_tree.root_host().local_token,
+            2,
+            &doc_b.url,
+            origin_b.clone(),
+            SandboxFlags::NONE,
+            doc_b.policy_container,
+        );
+        let _ = contents.frame_tree.did_commit(root, 2, &doc_b.url);
+
+        // 2. Browser-initiated cross-site swap (`BrowsingInstanceSwap::Security`)
+        //    clears `window.name` BEFORE `CreateLocalRoot` is sent.
+        seen_names.lock().unwrap().clear();
+        let doc_c = CommittedDocument::page("https://c.example/".to_owned(), "<p>c</p>".to_owned());
+        let mut params_security = test_commit_params();
+        params_security.set_browser_initiated(true);
+        assert!(contents.prepare_main_frame_commit(
+            &mut hosts,
+            &mut Peers::none(),
+            3,
+            &mut params_security,
+            &doc_c,
+            &origin_c,
+        ));
+        assert_eq!(seen_names.lock().unwrap().as_slice(), [""]);
+        assert_eq!(contents.frame_tree.name(root), Some(""));
+
+        // 3. COOP swap (`BrowsingInstanceSwap::OpenerPolicy`) also clears
+        //    `window.name` BEFORE `CreateLocalRoot` is sent.
+        seen_names.lock().unwrap().clear();
+        assert!(contents.frame_tree.set_name(root, "coop-secret".to_owned()));
+        let mut params_coop = test_commit_params();
+        params_coop.set_opener_policy_swap(true);
+        assert!(contents.prepare_main_frame_commit(
+            &mut hosts,
+            &mut Peers::none(),
+            4,
+            &mut params_coop,
+            &doc_a,
+            &origin_a,
+        ));
+        assert_eq!(seen_names.lock().unwrap().as_slice(), [""]);
+        assert_eq!(contents.frame_tree.name(root), Some(""));
 
         contents.shutdown(&mut hosts);
     }

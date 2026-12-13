@@ -1222,16 +1222,6 @@ impl ActiveRoot<'_> {
             ));
     }
 
-    /// A CSP violation the browser found in `token`'s context: its message
-    /// in the page's log; dropped if the frame isn't there.
-    pub(super) fn report_csp_violation(&mut self, token: LocalFrameToken, message: String) {
-        if self.frame_of_token(token).is_some() {
-            self.root
-                .log_agent
-                .add(super::log_agent::LogEntry::csp_violation(message));
-        }
-    }
-
     /// The child frame whose token is `token`, if the engine has it.
     pub(super) fn child_of_token(&mut self, token: LocalFrameToken) -> Option<FrameId> {
         let frame = self.engine.as_mut()?.frame_of_token(token)?;
@@ -1531,21 +1521,6 @@ impl ActiveRoot<'_> {
             Some(navigation),
         );
         true
-    }
-
-    /// Whether the browser's commit of child frame `token` for the
-    /// renderer's `begin_id` reads its response's timing with a
-    /// `no-referrer` policy (its iframe's, as it asked).
-    pub(super) fn child_no_referrer_of(
-        &mut self,
-        token: LocalFrameToken,
-        begin_id: Option<u64>,
-    ) -> bool {
-        let frame = self.child_of_token(token);
-        frame
-            .zip(self.engine.as_mut())
-            .and_then(|(frame, engine)| engine.navigation(frame))
-            .is_some_and(|asked| Some(asked.begin_id) == begin_id && asked.no_referrer)
     }
 
     /// The browser dropped navigation `id` of child frame `token`

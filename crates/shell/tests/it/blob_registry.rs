@@ -1165,3 +1165,112 @@ fn blob_stream_and_text_stream_multi_process() {
     let _ = barrier_thread.join();
     assert_eq!(result, "PASS");
 }
+
+/// Cross-origin redirects on `history.back()`, subsequent reload, and
+/// `history.forward()` to a `pushState` sibling must never expose the prior
+/// site's `history.state`, `scrollRestoration`, or `Blob` capabilities to the
+/// new site's renderer process.
+#[test]
+fn cross_origin_redirect_does_not_leak_history_state_or_blobs() {
+    let bounce_page = r#"<!DOCTYPE html><script>
+        if (history.length !== 3) {
+            testRunner.reportHarnessResults("FAIL:bounce expected history.length=3, got " + history.length);
+        } else {
+            history.go(-2);
+        }
+    </script>"#;
+    let landed_page = r#"<!DOCTYPE html><script>
+        const report = t => testRunner.reportHarnessResults(String(t));
+        try {
+            if (history.state !== null) {
+                report("FAIL:landed state leaked: " + JSON.stringify(history.state));
+            } else if (history.scrollRestoration !== "auto") {
+                report("FAIL:landed scrollRestoration leaked: " + history.scrollRestoration);
+            } else if (!sessionStorage.getItem("step")) {
+                sessionStorage.setItem("step", "reloaded");
+                location.reload();
+            } else if (sessionStorage.getItem("step") === "reloaded") {
+                sessionStorage.setItem("step", "forwarded");
+                history.forward();
+            } else {
+                report("FAIL:unexpected landed step " + sessionStorage.getItem("step"));
+            }
+        } catch (e) {
+            report("FAIL:landed exception " + e);
+        }
+    </script>"#;
+    let sibling_landed_page = r#"<!DOCTYPE html><script>
+        const report = t => testRunner.reportHarnessResults(String(t));
+        if (history.state !== null) {
+            report("FAIL:sibling state leaked: " + JSON.stringify(history.state));
+        } else if (history.scrollRestoration !== "auto") {
+            report("FAIL:sibling scrollRestoration leaked: " + history.scrollRestoration);
+        } else {
+            report("PASS");
+        }
+    </script>"#;
+
+    let mut routes_b = HashMap::new();
+    routes_b.insert(
+        "/bounce".to_owned(),
+        Route::ok("text/html", bounce_page).with_header("Cache-Control", "no-store"),
+    );
+    routes_b.insert(
+        "/landed".to_owned(),
+        Route::ok("text/html", landed_page).with_header("Cache-Control", "no-store"),
+    );
+    routes_b.insert(
+        "/sibling-landed".to_owned(),
+        Route::ok("text/html", sibling_landed_page).with_header("Cache-Control", "no-store"),
+    );
+    let server_b = TestServer::start(routes_b).expect("server_b starts");
+    let site_b_bounce = server_b.url("/bounce").replace("127.0.0.1", "localhost");
+    let site_b_landed = server_b.url("/landed").replace("127.0.0.1", "localhost");
+    let site_b_sibling = server_b
+        .url("/sibling-landed")
+        .replace("127.0.0.1", "localhost");
+
+    let start_page = format!(
+        r#"<!DOCTYPE html><script>
+        addEventListener("load", () => setTimeout(async () => {{
+            try {{
+                const small = new Blob(["secret-inline"], {{ type: "text/plain" }});
+                const remote = await testRunner.createTestRemoteBlob("secret");
+                history.scrollRestoration = "manual";
+                history.replaceState({{ tag: "start", small, remote }}, "", "/start");
+                history.pushState({{ tag: "sibling", small, remote }}, "", "/sibling");
+                location.href = {site_b_bounce:?};
+            }} catch (e) {{
+                testRunner.reportHarnessResults("FAIL:start " + e);
+            }}
+        }}, 0));
+    </script>"#
+    );
+
+    let mut routes_a = HashMap::new();
+    routes_a.insert(
+        "/start".to_owned(),
+        Route::ok("text/html", start_page)
+            .with_header("Cache-Control", "no-store")
+            .then(Route::redirect(302, &site_b_landed).with_header("Cache-Control", "no-store")),
+    );
+    routes_a.insert(
+        "/sibling".to_owned(),
+        Route::redirect(302, &site_b_sibling).with_header("Cache-Control", "no-store"),
+    );
+    let server_a = TestServer::start(routes_a).expect("server_a starts");
+
+    let result = headless::run_testharness_with_partition(
+        &server_a.url("/start"),
+        Duration::from_secs(30),
+        Default::default(),
+        Some(multi_process()),
+        |partition| {
+            partition
+                .register_test_blob_bytes("secret", b"top-secret-remote".as_slice(), "text/plain")
+                .expect("register secret blob");
+        },
+    )
+    .expect("testharness reports");
+    assert_eq!(result, "PASS");
+}

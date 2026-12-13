@@ -48,6 +48,7 @@ mod input_router;
 pub mod loader;
 mod navigation_controller;
 mod navigation_request;
+mod origin_bound;
 mod port_router;
 mod profile;
 mod render_process_host;

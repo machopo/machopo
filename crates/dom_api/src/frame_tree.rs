@@ -130,13 +130,6 @@ pub fn set_tokens(
     }
 }
 
-/// Remote frame `frame`'s sandbox flags are these, as the browser told.
-pub fn set_replicated_sandbox(cx: &Cx<'_, '_>, frame: FrameId, flags: crate::SandboxFlags) {
-    if let Some(frame) = cx.frame(frame.0) {
-        cx.set_frame_replicated_sandbox(frame, flags.bits());
-    }
-}
-
 /// The frame of this process the browser knows by `token`.
 pub fn of_token(cx: &Cx<'_, '_>, token: LocalFrameToken) -> Option<FrameId> {
     cx.frame_of_token(token.0, false)

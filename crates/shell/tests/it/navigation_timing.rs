@@ -244,3 +244,62 @@ testRunner.reportHarnessResults(`${e.unloadEventStart > 0} ${e.unloadEventEnd >=
     );
     assert_eq!(results.as_deref(), Ok("true true"));
 }
+
+/// A cross-site OOPIF redirect summary computed by the browser respects
+/// `Timing-Allow-Origin` and `referrerPolicy="no-referrer"` without sending
+/// cross-origin redirect hops to the child renderer process.
+#[test]
+fn cross_site_oopif_redirect_timing_respects_tao_and_no_referrer() {
+    let child = r#"<!DOCTYPE html>
+<script>
+const e = performance.getEntriesByType('navigation')[0];
+parent.postMessage(`${location.hash.slice(1)}:${e.redirectCount}:${performance.timing.redirectStart > 0}`, '*');
+</script>"#;
+    let destination = server(&[("/child", Route::ok("text/html", child))]);
+    let child_url = destination.url("/child").replace("127.0.0.1", "localhost");
+    let dest_origin = child_url.trim_end_matches("/child").to_owned();
+    let top = r#"<!DOCTYPE html>
+<body>
+<script>
+const seen = [];
+addEventListener('message', (m) => {
+  seen.push(m.data);
+  if (seen.length === 4) testRunner.reportHarnessResults(seen.sort().join(' / '));
+});
+for (const [policy, path] of [
+  ['', '/hop-none#none'],
+  ['', '/hop-named#named'],
+  ['no-referrer', '/hop-named#named-nr'],
+  ['no-referrer', '/hop-any#any-nr'],
+]) {
+  const frame = document.createElement('iframe');
+  frame.referrerPolicy = policy;
+  frame.src = path;
+  document.body.append(frame);
+}
+</script>"#;
+    let origin_a = server(&[
+        ("/top", Route::ok("text/html", top)),
+        (
+            "/hop-none",
+            Route::redirect(302, &format!("{child_url}#none")),
+        ),
+        (
+            "/hop-named",
+            Route::redirect(302, &child_url).with_header("Timing-Allow-Origin", &dest_origin),
+        ),
+        (
+            "/hop-any",
+            Route::redirect(302, &child_url).with_header("Timing-Allow-Origin", "*"),
+        ),
+    ]);
+    let results = headless::run_testharness(
+        &origin_a.url("/top"),
+        Duration::from_secs(30),
+        Default::default(),
+    );
+    assert_eq!(
+        results.as_deref(),
+        Ok("any-nr:1:true / named-nr:0:false / named:1:true / none:0:false"),
+    );
+}

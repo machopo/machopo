@@ -54,7 +54,7 @@
     )
 )]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use base::SequenceNumber;
@@ -285,6 +285,32 @@ const MAY_RUN_SCRIPT: &[&str] = &[
 const TARGET_CLOSED: &str = "Inspected target navigated or closed";
 const TARGET_CRASHED: &str = "Target crashed";
 
+/// Maximum browser-emitted DevTools `Log.entryAdded` entries retained per
+/// target for replay when a client calls `Log.enable` after the event fired.
+const MAX_BROWSER_LOG_ENTRIES_PER_TARGET: usize = 64;
+
+/// Browser-generated `Log.entryAdded` payload (such as `frame-ancestors` CSP
+/// violations) buffered per target so late `Log.enable` still observes it
+/// without forwarding cross-origin response metadata to any renderer process.
+#[derive(Clone)]
+struct BrowserLogEntry {
+    source: &'static str,
+    level: &'static str,
+    text: String,
+    timestamp: f64,
+}
+
+impl BrowserLogEntry {
+    fn to_entry_json(&self) -> Value {
+        json!({
+            "source": self.source,
+            "level": self.level,
+            "text": self.text,
+            "timestamp": self.timestamp,
+        })
+    }
+}
+
 /// The largest DevTools message a renderer may send: room for the largest
 /// answers (`Debugger.getScriptSource` of a bundle of megabytes, a CPU
 /// profile), the size Chromium's IPC takes in one message (mojo's 256 MB).
@@ -487,6 +513,9 @@ pub struct AutomationSession {
     /// Commands for a tab's renderer, by session and id, until it answers
     /// (Chromium's `DevToolsSession`'s pending messages).
     forwarded: HashMap<(String, i32), Forwarded>,
+    /// Browser-emitted `Log.entryAdded` entries buffered per `(tab, target_id)`
+    /// (capped at [`MAX_BROWSER_LOG_ENTRIES_PER_TARGET`]) for late `Log.enable`.
+    browser_logs: HashMap<(TabId, String), VecDeque<BrowserLogEntry>>,
     /// Numbers the commands forwarded from 1, in the order they came.
     forward_order: SequenceNumber<u64>,
     /// The automation's own requests for tabs' renderers, waiting for
@@ -676,6 +705,7 @@ impl AutomationSession {
             webdriver: HashMap::new(),
             sent: Vec::new(),
             forwarded: HashMap::new(),
+            browser_logs: HashMap::new(),
             forward_order: SequenceNumber::starting_at(1),
             close: false,
             windowed: false,
@@ -976,6 +1006,15 @@ impl AutomationSession {
             .cloned()
             .collect();
         self.frame_targets = now;
+        self.browser_logs.retain(|(tab, target_id), _| {
+            self.targets
+                .get(tab)
+                .is_some_and(|main_id| main_id == target_id)
+                || self
+                    .frame_targets
+                    .iter()
+                    .any(|(ftab, ft)| ftab == tab && ft.id == *target_id)
+        });
         for (tab, target) in new {
             self.auto_attach_to(browser, tab, &target);
         }
@@ -1412,6 +1451,7 @@ impl AutomationSession {
                     .and_then(|contents| contents.frame_tree().devtools_token_of_local(*frame))
                 {
                     self.committed.insert((tab, devtools_frame), url.clone());
+                    self.browser_logs.remove(&(tab, devtools_frame.to_string()));
                 }
             }
             RendererHostMsg::DidFinishLoad { navigation_id, .. } => {
@@ -1695,6 +1735,58 @@ impl AutomationSession {
         );
     }
 
+    fn send_browser_log_entry(&self, client: ClientId, session: &str, entry: &BrowserLogEntry) {
+        let mut object = serde_json::Map::new();
+        object.insert("method".into(), "Log.entryAdded".into());
+        object.insert("params".into(), json!({ "entry": entry.to_entry_json() }));
+        self.send(
+            client,
+            Message::Raw {
+                session_id: Some(session.to_owned()),
+                object,
+            },
+        );
+    }
+
+    /// Buffers a browser-emitted log entry for `(tab, target_id)` and delivers
+    /// `Log.entryAdded` immediately to every session attached to that target
+    /// with `Log.enable` turned on.
+    fn emit_browser_log(
+        &mut self,
+        tab: TabId,
+        target_id: String,
+        main_frame_id: &str,
+        entry: BrowserLogEntry,
+    ) {
+        let buffer = self
+            .browser_logs
+            .entry((tab, target_id.clone()))
+            .or_default();
+        while buffer.len() >= MAX_BROWSER_LOG_ENTRIES_PER_TARGET {
+            buffer.pop_front();
+        }
+        buffer.push_back(entry.clone());
+
+        let is_main_target = target_id == main_frame_id;
+        let mut sessions: Vec<(String, ClientId)> = self
+            .sessions
+            .iter()
+            .filter(|(_, attached)| {
+                attached.tab == tab
+                    && attached.log
+                    && match attached.frame.as_deref() {
+                        None => is_main_target,
+                        Some(frame) => frame == target_id,
+                    }
+            })
+            .map(|(id, attached)| (id.clone(), attached.client))
+            .collect();
+        sessions.sort();
+        for (session_id, client) in sessions {
+            self.send_browser_log_entry(client, &session_id, &entry);
+        }
+    }
+
     /// A navigation of `tab`'s reached a redirect or ended, on the UI
     /// thread before the tab follows it or commits: its request's
     /// `Network` events (Chromium's `NetworkHandler`). The renderer's
@@ -1883,6 +1975,16 @@ impl AutomationSession {
                     "Network.loadingFailed",
                     loading_failed(*navigation_id, error),
                 );
+            }
+            ContentsEvent::CspViolation { target, message } => {
+                let target_id = target.to_string();
+                let entry = BrowserLogEntry {
+                    source: "security",
+                    level: "error",
+                    text: message.clone(),
+                    timestamp: wall_time() * 1000.0,
+                };
+                self.emit_browser_log(tab, target_id, &main_frame_id, entry);
             }
             ContentsEvent::NavigationCompleted { navigation_id, .. } => {
                 self.responded.remove(&(tab, *navigation_id));
@@ -2143,6 +2245,7 @@ impl AutomationSession {
             self.end_waits(*gone, None, TARGET_CLOSED, TARGET_CLOSED);
             self.loaders.remove(gone);
             self.committed.retain(|(tab, _), _| tab != gone);
+            self.browser_logs.retain(|(tab, _), _| tab != gone);
             self.responded.retain(|(tab, _)| tab != gone);
             self.crashed.retain(|known| known != gone);
             self.direct_key_tabs.remove(gone);
@@ -2825,16 +2928,44 @@ impl AutomationSession {
                 let tab = attached.tab;
                 self.update_cache_disabled(browser, tab);
             }
-            // Noted for the warnings above, and passed on: the renderer
-            // keeps the page's log.
-            if matches!(name.as_str(), "Log.enable" | "Log.disable")
+            // Track `Log` domain state for browser-emitted entries (warnings
+            // and `frame-ancestors` CSP violations) and forward to the renderer.
+            if matches!(name.as_str(), "Log.enable" | "Log.disable" | "Log.clear")
                 && let Some(session) = &command.session_id
                 && let Some(attached) = self
                     .sessions
                     .get_mut(session)
                     .filter(|attached| attached.client == client)
             {
-                attached.log = name == "Log.enable";
+                let tab = attached.tab;
+                let target_id = attached
+                    .frame
+                    .clone()
+                    .or_else(|| self.targets.get(&tab).cloned());
+                match name.as_str() {
+                    "Log.enable" => {
+                        let was_enabled = attached.log;
+                        attached.log = true;
+                        if !was_enabled
+                            && let Some(target_id) = target_id
+                            && let Some(buffered) = self.browser_logs.get(&(tab, target_id))
+                        {
+                            let entries: Vec<BrowserLogEntry> = buffered.iter().cloned().collect();
+                            for entry in &entries {
+                                self.send_browser_log_entry(client, session, entry);
+                            }
+                        }
+                    }
+                    "Log.disable" => {
+                        attached.log = false;
+                    }
+                    "Log.clear" => {
+                        if let Some(target_id) = target_id {
+                            self.browser_logs.remove(&(tab, target_id));
+                        }
+                    }
+                    _ => {}
+                }
             }
             return self.forward(client, command, name, params, browser);
         }

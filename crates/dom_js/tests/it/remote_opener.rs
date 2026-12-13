@@ -7,8 +7,7 @@ use std::time::Instant;
 
 use dom_api::{
     ClassicScript, DevToolsFrameToken, EngineSettings, FrameId, FrameReplicationState, FrameToken,
-    LocalFrameToken, PageId, RemoteFrameInit, RemoteFrameToken, ReplicatedOrigin, SandboxFlags,
-    ScriptEngine,
+    LocalFrameToken, PageId, RemoteFrameInit, RemoteFrameToken, ScriptEngine,
 };
 use dom_js::V8Engine;
 
@@ -32,15 +31,9 @@ fn eval(engine: &mut V8Engine, frame: FrameId, expr: &str) -> String {
     engine.take_harness_results().expect("reported")
 }
 
-fn replication(name: &str, host: &str) -> FrameReplicationState {
+fn replication(name: &str, _host: &str) -> FrameReplicationState {
     FrameReplicationState {
         name: name.to_owned(),
-        origin: ReplicatedOrigin::Tuple {
-            scheme: "https".to_owned(),
-            host: host.to_owned(),
-            port: 443,
-        },
-        sandbox: SandboxFlags::NONE,
     }
 }
 

@@ -63,10 +63,13 @@ pub(crate) enum BrowsingInstanceSwap {
 }
 
 impl BrowsingInstanceSwap {
-    /// Whether the main frame's name goes too (Chromium's
-    /// `ShouldClearWindowName`): an opener policy's swap only.
+    /// Whether the main frame's name goes too (HTML `#resetBCName`): every
+    /// browsing context group switch clears `window.name` (both COOP swaps and
+    /// browser-initiated cross-site swaps, where no related window remains).
     pub(crate) fn clears_name(self) -> bool {
-        self == Self::OpenerPolicy
+        match self {
+            Self::OpenerPolicy | Self::Security => true,
+        }
     }
 }
 

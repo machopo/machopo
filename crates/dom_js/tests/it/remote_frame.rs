@@ -12,8 +12,8 @@ use dom::NodeId;
 use dom_api::{
     ChildNavigation, ClassicScript, DevToolsFrameToken, DocumentLifecycle, EngineSettings,
     FrameClient, FrameId, FrameLayout, FrameReplicationState, FrameToken, LocalFrameToken,
-    NewWindow, NewWindowAsked, OpenedPage, RemoteFrameInit, RemoteFrameToken, ReplicatedOrigin,
-    SandboxFlags, ScriptEngine,
+    NewWindow, NewWindowAsked, OpenedPage, RemoteFrameInit, RemoteFrameToken, SandboxFlags,
+    ScriptEngine,
 };
 use dom_js::V8Engine;
 use gfx::{ElementBox, PointF, RectF, SizeF, Viewport};
@@ -293,29 +293,19 @@ impl FrameLayout for RecordingLayout {
     }
 }
 
-fn replication(name: &str, host: &str, sandbox: SandboxFlags) -> FrameReplicationState {
+fn replication(name: &str, _host: &str, _sandbox: SandboxFlags) -> FrameReplicationState {
     FrameReplicationState {
         name: name.to_owned(),
-        origin: ReplicatedOrigin::Tuple {
-            scheme: "https".to_owned(),
-            host: host.to_owned(),
-            port: 443,
-        },
-        sandbox,
     }
 }
 
 /// What the browser told of proxy `token`, as the DOM has it: its window's
-/// name and origin, and its frame's sandbox flags.
-fn told(engine: &mut V8Engine, token: RemoteFrameToken) -> (String, String, SandboxFlags) {
+/// browsing context target name.
+fn told(engine: &mut V8Engine, token: RemoteFrameToken) -> String {
     engine.dom_mut().read(|cx| {
         let frame = cx.frame_of_token(token.0, true).expect("the proxy's frame");
         let window = cx.frame_remote_window(frame).expect("its window");
-        (
-            cx.remote_window_name(window),
-            cx.remote_window_origin(window),
-            SandboxFlags::from_bits(cx.frame_replicated_sandbox(frame)),
-        )
+        cx.remote_window_name(window)
     })
 }
 
@@ -356,15 +346,8 @@ fn create_update_crash_delete_and_close_page_for_remote_frames() {
     assert_eq!(info_a.owner, None);
     assert!(info_a.is_main_frame);
     assert!(!info_a.crashed);
-    assert_eq!(
-        told(&mut engine, remote_a),
-        (
-            "main-a".to_owned(),
-            "https://a.test".to_owned(),
-            SandboxFlags::NONE
-        )
-    );
-    assert_eq!(told(&mut engine, remote_b).2, SandboxFlags::ORIGIN);
+    assert_eq!(told(&mut engine, remote_a), "main-a");
+    assert_eq!(told(&mut engine, remote_b), "main-b");
 
     // Marking crashed sets crashed=true; updating replication clears it.
     assert!(engine.child_frame_crashed(remote_a));
@@ -375,14 +358,7 @@ fn create_update_crash_delete_and_close_page_for_remote_frames() {
     assert!(engine.update_replication_state(remote_a, updated.clone()));
     let info_a = engine.remote_frame_info(remote_a).unwrap();
     assert!(!info_a.crashed);
-    assert_eq!(
-        told(&mut engine, remote_a),
-        (
-            "renamed-a".to_owned(),
-            "https://a2.test".to_owned(),
-            SandboxFlags::SCRIPTS
-        )
-    );
+    assert_eq!(told(&mut engine, remote_a), "renamed-a");
     assert!(!engine.update_replication_state(RemoteFrameToken([0xFF; 16]), updated));
 
     // Closing page_a drops remote_a while leaving page_b's remote_b intact.
@@ -466,14 +442,7 @@ fn swap_local_to_remote_preserves_iframe_and_routes_owner_changes_with_remote_to
         replication("sub", "b.test", SandboxFlags::POPUPS),
     );
     assert_eq!(swapped, Some(child_id));
-    assert_eq!(
-        told(&mut engine, remote),
-        (
-            "sub".to_owned(),
-            "https://b.test".to_owned(),
-            SandboxFlags::POPUPS
-        )
-    );
+    assert_eq!(told(&mut engine, remote), "sub");
 
     // Old document ran unload; browser was NOT told DidDetachFrame; layout removed child view.
     assert_eq!(eval_str(&mut engine, root, url, "window.unloaded"), "true");
@@ -1110,14 +1079,7 @@ fn a_proxy_told_of_again_takes_what_the_browser_says_now() {
     let info = engine.remote_frame_info(token).unwrap();
     assert_eq!(info.devtools_token, DevToolsFrameToken([0x42; 16]));
     assert!(!info.crashed);
-    assert_eq!(
-        told(&mut engine, token),
-        (
-            "again".to_owned(),
-            "https://b.test".to_owned(),
-            SandboxFlags::SCRIPTS
-        )
-    );
+    assert_eq!(told(&mut engine, token), "again");
 }
 
 /// A page has one main frame: its first local root until the browser says
@@ -1191,7 +1153,7 @@ fn a_local_root_in_the_main_proxys_place_is_the_main_frame() {
     // frame.
     let back = RemoteFrameToken([0x33; 16]);
     let mut init = proxy(page, back, None, true);
-    init.replication.sandbox = SandboxFlags::SCRIPTS;
+    init.replication.name = "returned".to_owned();
     engine
         .local_root(root)
         .unwrap()
@@ -1202,7 +1164,7 @@ fn a_local_root_in_the_main_proxys_place_is_the_main_frame() {
     assert!(engine.swap_local_root_to_remote(root, init).is_some());
     assert!(!engine.is_main_frame_root(root));
     assert!(engine.remote_frame_info(back).unwrap().is_main_frame);
-    assert_eq!(told(&mut engine, back).2, SandboxFlags::SCRIPTS);
+    assert_eq!(told(&mut engine, back), "returned");
 }
 
 /// Where a proxy is comes from the tree: its page, its parent, and that it

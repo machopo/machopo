@@ -504,3 +504,52 @@ fn a_new_window_a_click_doesnt_open_is_logged_at_the_document() {
         })
     );
 }
+
+/// A cross-site iframe refused by `Content-Security-Policy: frame-ancestors`
+/// is emitted directly by the browser to DevTools `Log.entryAdded`, buffered
+/// for late `Log.enable`, and cleared by `Log.clear` without forwarding the
+/// cross-origin response metadata to the ancestor's renderer process.
+#[test]
+fn frame_ancestors_violation_replays_on_late_log_enable_and_clears() {
+    let blocked = server(&[(
+        "/secret",
+        Route::ok("text/html", "secret")
+            .with_header("Content-Security-Policy", "frame-ancestors 'none'"),
+    )]);
+    let blocked_url = blocked.url("/secret").replace("127.0.0.1", "localhost");
+    let blocked_origin = format!("{}/", blocked_url.trim_end_matches("/secret"));
+    let top_html = format!("<!DOCTYPE html><iframe src=\"{blocked_url}\"></iframe>");
+    let top = server(&[("/", Route::ok("text/html", top_html))]);
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+
+    // Load BEFORE enabling Log so the violation must be buffered browser-side
+    // and replayed when Log.enable arrives later.
+    load(&mut page, &top.url("/"));
+    assert!(!page.came("Log.entryAdded"));
+    let expected_text = format!(
+        "Framing '{blocked_origin}' violates the following Content Security Policy directive: \"frame-ancestors 'none'\". The request has been blocked.\n"
+    );
+    assert_eq!(
+        machopo.error_line("[console]"),
+        format!("[console] {}", expected_text.trim_end_matches('\n'))
+    );
+
+    page.call(None, "Log.enable", json!({}));
+    assert_eq!(
+        timeless(next_entry(&mut page)),
+        json!({
+            "source": "security",
+            "level": "error",
+            "text": expected_text,
+        })
+    );
+
+    // Log.clear drops the buffered browser log so disabling and re-enabling
+    // Log does not replay it again.
+    page.call(None, "Log.clear", json!({}));
+    page.call(None, "Log.disable", json!({}));
+    page.call(None, "Log.enable", json!({}));
+    evaluate(&mut page, "0", None);
+    assert_eq!(entries(&mut page), Vec::<Value>::new());
+}

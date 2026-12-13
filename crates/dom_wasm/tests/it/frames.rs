@@ -166,12 +166,6 @@ impl dom_api::FrameLayout for Views {
 fn told(name: &str) -> dom_api::FrameReplicationState {
     dom_api::FrameReplicationState {
         name: name.to_owned(),
-        origin: dom_api::ReplicatedOrigin::Tuple {
-            scheme: "https".to_owned(),
-            host: "b.test".to_owned(),
-            port: 443,
-        },
-        sandbox: dom_api::SandboxFlags::NONE,
     }
 }
 

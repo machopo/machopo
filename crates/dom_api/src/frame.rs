@@ -13,7 +13,7 @@
 
 use dom::{ElementChange, FrameOwnerChange, NodeRoot, QualName, QuirksMode, names};
 
-pub use protocol::renderer::{FrameReplicationState, ReplicatedOrigin};
+pub use protocol::renderer::FrameReplicationState;
 pub use protocol::viz::SurfaceId;
 pub use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, PortId, RemoteFrameToken};
 
@@ -1590,7 +1590,7 @@ pub(crate) fn sandbox_allows_navigation<'gc>(
     let target_origin = cx
         .document_origin(target)
         .map_or_else(|| "null".to_owned(), |origin| origin.ascii_serialization());
-    refuse_sandboxed_navigation(cx, source, flags, top, target_origin)
+    refuse_sandboxed_navigation(cx, source, flags, top, Some(target_origin))
 }
 
 /// Whether `source`'s frame may navigate the frame of `target`, a window
@@ -1621,20 +1621,21 @@ pub(crate) fn sandbox_allows_remote_navigation<'gc>(
         at = parent;
     }
     let top = cx.remote_window_parent(target).is_none();
-    refuse_sandboxed_navigation(cx, source, flags, top, cx.remote_window_origin(target))
+    refuse_sandboxed_navigation(cx, source, flags, top, None)
 }
 
 /// Whether a navigation by `source`'s sandboxed frame (`flags`) of a frame
 /// that is neither its own nor below it goes: only the top-level one's
 /// (`top`), with `allow-top-navigation` (or `-by-user-activation` and the
 /// user's activation). What doesn't the console is told of, with the
-/// origin of the frame it was for.
+/// origin of a local target frame (cross-process remote targets do not
+/// replicate their origin to this process).
 fn refuse_sandboxed_navigation<'gc>(
     cx: &dom::Cx<'_, 'gc>,
     source: dom::NodeRef<'gc>,
     flags: protocol::sandbox::SandboxFlags,
     top: bool,
-    target_origin: String,
+    target_origin: Option<String>,
 ) -> bool {
     use protocol::sandbox::SandboxFlags;
     let reason = if !top {
@@ -1656,13 +1657,19 @@ fn refuse_sandboxed_navigation<'gc>(
         .document_url(source)
         .map(|url| url.to_string())
         .unwrap_or_default();
+    let text = match target_origin {
+        Some(origin) => format!(
+            "Unsafe attempt to initiate navigation for frame with origin '{origin}' from frame with URL '{source_url}'. {reason}\n"
+        ),
+        None => format!(
+            "Unsafe attempt to initiate navigation for remote frame from frame with URL '{source_url}'. {reason}\n"
+        ),
+    };
     cx.add_console_note_at_script(dom::ConsoleNote {
         document: Some(cx.node_id(source)),
         source: dom::ConsoleSource::JavaScript,
         level: dom::ConsoleLevel::Error,
-        text: format!(
-            "Unsafe attempt to initiate navigation for frame with origin '{target_origin}' from frame with URL '{source_url}'. {reason}\n"
-        ),
+        text,
         url: source_url,
         line: None,
     });

@@ -70,20 +70,6 @@ impl LogEntry {
         }
     }
 
-    /// A CSP violation the browser found (`source` `security`, `error`, of
-    /// no URL), now.
-    pub(crate) fn csp_violation(text: String) -> Self {
-        Self {
-            source: "security",
-            level: "error",
-            text,
-            url: String::new(),
-            network_request_id: None,
-            line_number: None,
-            timestamp: wall_time() * 1000.0,
-        }
-    }
-
     /// A message the DOM's operations left (a warning about what script
     /// asked, what a sandbox blocked), now.
     pub(crate) fn of_dom(note: dom::ConsoleNote) -> Self {

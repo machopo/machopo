@@ -62,9 +62,6 @@ pub struct Frame {
     /// said: the DOM only compares them.
     pub(crate) token: Cell<Option<[u8; 16]>>,
     devtools_token: Cell<Option<[u8; 16]>>,
-    /// A remote one's sandbox flags, as the browser last told (its bits,
-    /// as a document's `sandbox_flags`).
-    replicated_sandbox: Cell<u32>,
     /// Its browsing context's name (`window.name`, HTML's navigable's
     /// target name; Blink's `FrameTree::GetName`): an iframe's `name` as
     /// it was made, a new window's as `window.open` named it, what script
@@ -121,7 +118,6 @@ impl<'gc> Cx<'_, 'gc> {
                 loading: Cell::new(false),
                 token: Cell::new(None),
                 devtools_token: Cell::new(None),
-                replicated_sandbox: Cell::new(0),
                 name: LocalExternal::new(Cell::new(String::new())),
                 opener: None,
                 opened_by_script: Cell::new(false),
@@ -444,15 +440,6 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub fn set_frame_closing(&self, frame: Gc<'gc, Frame>, closing: bool) {
         frame.closing.set(closing);
-    }
-
-    /// A remote frame's sandbox flags, as the browser last told.
-    pub fn frame_replicated_sandbox(&self, frame: Gc<'gc, Frame>) -> u32 {
-        frame.replicated_sandbox.get()
-    }
-
-    pub fn set_frame_replicated_sandbox(&self, frame: Gc<'gc, Frame>, flags: u32) {
-        frame.replicated_sandbox.set(flags);
     }
 
     /// Whether `frame`'s document is in another process.

@@ -601,12 +601,6 @@ fn a_frame_is_known_by_what_its_host_says() {
         assert_eq!(cx.frame_devtools_token(remote_frame), Some([6; 16]));
         assert_eq!(found([1; 16], true), None);
 
-        // Its sandbox flags, as told: its own only.
-        assert_eq!(cx.frame_replicated_sandbox(remote_frame), 0);
-        cx.set_frame_replicated_sandbox(remote_frame, 9);
-        assert_eq!(cx.frame_replicated_sandbox(remote_frame), 9);
-        assert_eq!(cx.frame_replicated_sandbox(root), 0);
-
         // Out of the tree: found by nothing, and its window known by
         // nothing (the frame still says what it was known by).
         cx.detach_frame(inner);

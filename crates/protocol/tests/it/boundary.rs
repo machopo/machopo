@@ -15,7 +15,7 @@ use protocol::broadcast_channel::{BroadcastChannelEvent, BroadcastChannelHostReq
 use protocol::indexed_db::{IdbClientEvent, IdbHostRequest};
 use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{
-    CompositorMsg, FrameReplicationState, RendererHostMsg, RendererMsg, ReplicatedOrigin, Routed,
+    CompositorMsg, FrameReplicationState, RendererHostMsg, RendererMsg, Routed,
 };
 use protocol::viz::{BeginFrameArgs, CompositorFrameSinkMsg, FrameSinkId, ToSink, VizMsg};
 use protocol::webdriver::WebDriverCommand;
@@ -38,7 +38,6 @@ fn the_messages_across_the_boundary_can_be_serialized() {
     crosses_wire::<FrameToken>();
     crosses_wire::<DevToolsFrameToken>();
     crosses_wire::<PageToken>();
-    crosses_wire::<ReplicatedOrigin>();
     crosses_wire::<FrameReplicationState>();
     crosses_wire::<ScriptEngineKind>();
     // Browser -> renderer's main thread, and back (routed envelopes).

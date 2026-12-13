@@ -25,9 +25,8 @@ pub struct NavigationLoad {
     pub encoded_headers_length: u64,
     /// When the parts of the last request happened (after the redirects).
     pub timing: Option<LoadTiming>,
-    /// The redirects it followed, in order.
-    #[wire_len(legacy_unbounded)]
-    pub redirects: Vec<RedirectHop>,
+    /// Filtered Navigation Timing summary of redirects followed before commit.
+    pub redirects: RedirectSummary,
     /// How it came (`ResourceResponse::protocol`): `http/1.1`, `h2`...
     #[wire_len(legacy_unbounded)]
     pub protocol: String,
@@ -40,32 +39,24 @@ pub struct NavigationLoad {
     pub end: Option<CompletionStatus>,
 }
 
-/// One redirect of a navigation: the URL it was the response to, when the
-/// parts of that request happened, and the redirect's
-/// `Timing-Allow-Origin`, as sent (Resource Timing's TAO check reads it).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
-pub struct RedirectHop {
-    #[wire_len(legacy_unbounded)]
-    pub url: String,
-    pub timing: Option<LoadTiming>,
-    #[wire_len(legacy_unbounded)]
-    pub timing_allow_origin: Option<String>,
-}
-
-impl RedirectHop {
-    /// `redirect`'s hop.
-    pub fn of(redirect: &RedirectInfo) -> Self {
-        Self {
-            url: redirect.response.url.clone(),
-            timing: redirect.response.timing,
-            timing_allow_origin: redirect
-                .response
-                .headers
-                .iter()
-                .find(|(name, _)| name == "timing-allow-origin")
-                .map(|(_, value)| value.clone()),
-        }
-    }
+/// Navigation Timing redirect summary computed by the browser for the
+/// committing document's origin (`PerformanceNavigationTiming.redirectCount`,
+/// `redirectStart`, `redirectEnd`, and Fetch's `has_cross_origin_redirects`).
+/// Cross-origin redirect URLs, intermediate timings, and `Timing-Allow-Origin`
+/// headers are filtered out before crossing into the renderer process.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct RedirectSummary {
+    /// Whether any redirect hop had an origin different from the committing
+    /// document's origin (hides the previous document's `unload` timing even
+    /// when `Timing-Allow-Origin` opts in).
+    pub has_cross_origin_redirects: bool,
+    /// Exposed redirect count (`0` when there were no redirects or when a
+    /// cross-origin redirect chain did not opt in via `Timing-Allow-Origin`).
+    pub count: u32,
+    /// `request_start` of the first redirect hop when redirects are exposed.
+    pub start: Option<ipc::TimeTicks>,
+    /// `response_end` of the last redirect hop when redirects are exposed.
+    pub end: Option<ipc::TimeTicks>,
 }
 
 /// Default display color depth reported when the platform does not expose one,
@@ -317,31 +308,15 @@ pub enum StorageChange {
 /// session history keep the URL that failed.
 pub const ERROR_PAGE_URL: &str = "chrome-error://chromewebdata/";
 
-/// Serialized document origin replicated to remote frame proxies
-/// (Chromium's `url::Origin` in `FrameReplicationState`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
-pub enum ReplicatedOrigin {
-    #[default]
-    Opaque,
-    Tuple {
-        #[wire_len(legacy_unbounded)]
-        scheme: String,
-        #[wire_len(legacy_unbounded)]
-        host: String,
-        port: u16,
-    },
-}
-
 /// Frame state replicated by the browser to every process that holds a
-/// remote proxy for the frame (Chromium's
-/// `blink::mojom::FrameReplicationState`).
+/// remote proxy for the frame (subset of Chromium's
+/// `blink::mojom::FrameReplicationState`): carries only the browsing context
+/// target name required for synchronous `frames[name]` / named-target lookups
+/// within the same browsing instance, never another site's origin or sandbox.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct FrameReplicationState {
     #[wire_len(legacy_unbounded)]
     pub name: String,
-    #[wire_len(legacy_unbounded)]
-    pub origin: ReplicatedOrigin,
-    pub sandbox: crate::sandbox::SandboxFlags,
 }
 
 /// The proxy a main frame leaves in a renderer process as its document
@@ -998,18 +973,6 @@ pub enum RendererMsg {
         level: ConsoleMessageLevel,
         #[wire_len(legacy_unbounded)]
         text: String,
-    },
-    /// A CSP violation the browser found, told to `frame`, the one whose
-    /// context it is of (Chromium's `ReportCSPViolation` on the frame's
-    /// outside-context reporter, as the browser tells a
-    /// `frame-ancestors` violation to the ancestor that isn't allowed):
-    /// its message, in the page's log (`source` `security`, `error`, of no
-    /// URL). One for a frame the renderer no longer has is dropped.
-    /// @boundary size=legacy-unbounded; auth=browser->renderer
-    ReportCspViolation {
-        frame: crate::LocalFrameToken,
-        #[wire_len(legacy_unbounded)]
-        message: String,
     },
     /// `CommitSameDocumentNavigation` of a history traversal: back or
     /// forward to an entry of the document `frame` shows, `document` (the

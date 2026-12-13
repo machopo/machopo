@@ -586,24 +586,12 @@ fn a_proxy_told_of_is_made_once() {
         is_main_frame: false,
         replication: dom_api::FrameReplicationState {
             name: name.to_owned(),
-            origin: dom_api::ReplicatedOrigin::Tuple {
-                scheme: "https".to_owned(),
-                host: "b.test".to_owned(),
-                port: 443,
-            },
-            ..Default::default()
         },
     };
     let named = |dom: &crate::TestDom| {
         let frames = dom.1.frames.borrow();
         let window = frames.remote_window(&dom.dom(), RemoteFrameToken([8; 16]))?;
-        Some(dom.read(|cx| {
-            let window = window.get(cx.gc);
-            (
-                cx.remote_window_name(window),
-                cx.remote_window_origin(window),
-            )
-        }))
+        Some(dom.read(|cx| cx.remote_window_name(window.get(cx.gc))))
     };
     let proxies = |dom: &crate::TestDom| dom.1.frames.borrow().remote_frames().count();
     assert_eq!(proxies(&dom), 1);
@@ -611,15 +599,12 @@ fn a_proxy_told_of_is_made_once() {
     crate::with_host(&dom, |host| dom_api::create_remote_frame(host, init("one")));
     assert_eq!(proxies(&dom), 2);
     assert_eq!(hooks(&dom), ["proxy false"]);
-    assert_eq!(
-        named(&dom),
-        Some(("one".to_owned(), "https://b.test".to_owned()))
-    );
+    assert_eq!(named(&dom), Some("one".to_owned()));
 
     crate::with_host(&dom, |host| dom_api::create_remote_frame(host, init("two")));
     assert_eq!(proxies(&dom), 2);
     assert!(hooks(&dom).is_empty());
-    assert_eq!(named(&dom).unwrap().0, "two");
+    assert_eq!(named(&dom).as_deref(), Some("two"));
     drop(tree);
 }
 
@@ -644,7 +629,6 @@ fn a_child_swapped_for_a_proxy_hands_its_realm_on() {
                 RemoteFrameToken([9; 16]),
                 dom_api::FrameReplicationState {
                     name: "swapped".to_owned(),
-                    ..Default::default()
                 },
             )
         })
@@ -1323,12 +1307,6 @@ fn what_the_browser_tells_of_a_proxy_is_its_windows() {
     let tree = make_tree(&mut dom, &mut frames, false);
     let told = dom_api::FrameReplicationState {
         name: "far".to_owned(),
-        origin: dom_api::ReplicatedOrigin::Tuple {
-            scheme: "https".to_owned(),
-            host: "b.test".to_owned(),
-            port: 443,
-        },
-        sandbox: SandboxFlags::FORMS,
     };
     assert!(!frames.update_replication_state(&mut dom, RemoteFrameToken([77; 16]), &told));
     assert!(frames.mark_remote_crashed(&dom, RemoteFrameToken(REMOTE)));
@@ -1336,18 +1314,14 @@ fn what_the_browser_tells_of_a_proxy_is_its_windows() {
     assert!(frames.remote_frames().all(|remote| !remote.crashed));
     frames.set_remote_page_state(&mut dom, RemoteFrameToken(REMOTE), true, 4);
     frames.set_remote_page_state(&mut dom, RemoteFrameToken([77; 16]), false, 9);
-    let (name, origin, sandbox, page) = dom.read(|cx| {
+    let (name, page) = dom.read(|cx| {
         let window = tree.remote_window.get(cx.gc);
         (
             cx.remote_window_name(window),
-            cx.remote_window_origin(window),
-            cx.frame_replicated_sandbox(cx.frame(tree.remote.0).unwrap()),
             cx.remote_window_page_state(window),
         )
     });
     assert_eq!(name, "far");
-    assert_eq!(origin, dom_api::replicated_origin(&told));
-    assert_eq!(sandbox, SandboxFlags::FORMS.bits());
     assert_eq!(page, (true, 4));
     drop((tree, frames));
 }
@@ -1575,12 +1549,6 @@ fn a_main_frame_gone_to_another_process_leaves_a_proxy() {
         is_main_frame: true,
         replication: dom_api::FrameReplicationState {
             name: "moved".to_owned(),
-            origin: dom_api::ReplicatedOrigin::Tuple {
-                scheme: "https".to_owned(),
-                host: "b.test".to_owned(),
-                port: 443,
-            },
-            sandbox: SandboxFlags::FORMS,
         },
     };
 
@@ -1610,15 +1578,13 @@ fn a_main_frame_gone_to_another_process_leaves_a_proxy() {
             "proxy true".to_owned(),
         ]
     );
-    let (main, devtools, name, origin, sandbox, opener_is_proxy) = dom.read(|cx| {
+    let (main, devtools, name, opener_is_proxy) = dom.read(|cx| {
         let id = dom_api::frame_tree::remote_of_token(cx, RemoteFrameToken(NEW)).unwrap();
         let window = dom_api::frame_tree::remote_window(cx, id).unwrap();
         (
             dom_api::frame_tree::is_main_frame(cx, id),
             dom_api::frame_tree::devtools_token(cx, id),
             cx.remote_window_name(window),
-            cx.remote_window_origin(window),
-            cx.frame_replicated_sandbox(cx.frame(id.0).unwrap()),
             matches!(
                 cx.remote_window_opener(other.1.get(cx.gc)),
                 Some(dom::DomWindow::Remote(opener)) if elise::Gc::ptr_eq(opener, window)
@@ -1628,8 +1594,6 @@ fn a_main_frame_gone_to_another_process_leaves_a_proxy() {
     assert!(main && opener_is_proxy);
     assert_eq!(devtools, Some(dom_api::DevToolsFrameToken([7; 16])));
     assert_eq!(name, "moved");
-    assert_eq!(origin, "https://b.test");
-    assert_eq!(sandbox, SandboxFlags::FORMS.bits());
     let frames = dom.1.frames.borrow();
     assert!(!frames.has_local_root(tree.root));
     assert!(
@@ -1749,7 +1713,6 @@ fn a_local_roots_first_document_takes_its_place_in_the_tree() {
     );
     let named = |name: &str| dom_api::FrameReplicationState {
         name: name.to_owned(),
-        ..Default::default()
     };
     frames.configure_local_root(
         &mut dom,

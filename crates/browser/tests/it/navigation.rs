@@ -405,7 +405,9 @@ pub(crate) fn renderer_message(
             }
             None
         }
-        ContentsEvent::NavigationStarted(_) | ContentsEvent::NavigationRefused { .. } => None,
+        ContentsEvent::NavigationStarted(_)
+        | ContentsEvent::NavigationRefused { .. }
+        | ContentsEvent::CspViolation { .. } => None,
         event => {
             web_contents.on_navigation_event(event);
             None
@@ -6754,11 +6756,12 @@ document.querySelector('base').setAttribute('href', '/later/');
             &host_rx,
             "popstate-null-/-true_mode-manual",
         );
+        let origin = url::Url::parse(&server.url("/")).expect("url").origin();
         let controller = web_contents.controller();
         let manual = |index| {
             controller
                 .entry(index)
-                .is_some_and(|entry| entry.root().manual_scroll_restoration)
+                .is_some_and(|entry| entry.root().manual_scroll_restoration_for(&origin))
         };
         assert!(manual(0) && !manual(1));
         web_contents.shutdown();
@@ -7107,18 +7110,25 @@ document.querySelector('base').setAttribute('href', '/later/');
                 (Some(a3.as_str()), Some("about:blank"))
             ]
         );
+        let origin = url::Url::parse(&server.url("/")).expect("url").origin();
         let entry = controller.entry(1).expect("there");
         let states: Vec<bool> = [&names[0], &names[1]]
             .iter()
-            .map(|name| entry.frame(name).is_some_and(|item| item.state.is_some()))
+            .map(|name| {
+                entry
+                    .frame(name)
+                    .is_some_and(|item| item.state_for(&origin).is_some())
+            })
             .collect();
         assert_eq!(states, [true, true]);
         assert_ne!(
-            entry.frame(&names[0]).map(|item| item.state.clone()),
+            entry
+                .frame(&names[0])
+                .and_then(|item| item.state_for(&origin).cloned()),
             controller
                 .entry(0)
                 .and_then(|entry| entry.frame(&names[0]))
-                .map(|item| item.state.clone())
+                .and_then(|item| item.state_for(&origin).cloned())
         );
         web_contents.shutdown();
     }
@@ -7528,9 +7538,115 @@ document.querySelector('base').setAttribute('href', '/later/');
             ]
         );
         assert_eq!(controller.current_index(), Some(1));
+        let origin = url::Url::parse(&server.url("/")).expect("url").origin();
         let entry = controller.entry(1).expect("there");
         let child_item = entry.frame(&name).expect("there");
-        assert!(child_item.manual_scroll_restoration && !entry.root().manual_scroll_restoration);
+        assert!(
+            child_item.manual_scroll_restoration_for(&origin)
+                && !entry.root().manual_scroll_restoration_for(&origin)
+        );
+        web_contents.shutdown();
+    }
+
+    /// Reloading into an error page (fresh opaque origin) or reloading an
+    /// iframe after removing `allow-same-origin` from its `sandbox` must not
+    /// restore the previous origin's `history.state` or `scrollRestoration`.
+    #[test]
+    fn error_page_and_newly_sandboxed_iframe_clear_history_state() {
+        let mut fail_after_first = Route::ok(
+            "text/html",
+            logging(
+                "history.scrollRestoration = 'manual';
+                 history.replaceState({ secret: 'top' }, '', '/err');
+                 report('initial');",
+            ),
+        )
+        .with_header("Cache-Control", "no-store");
+        let mut unanswered = Route::ok("text/html", "");
+        unanswered.unanswered = net::test_server::Unanswered::Always;
+        fail_after_first = fail_after_first.then(unanswered);
+
+        let iframe_page = r#"<!DOCTYPE html><script>
+            if (location.search === '?set') {
+                history.scrollRestoration = 'manual';
+                history.replaceState({ secret: 'child' }, '');
+                parent.postMessage('child-set', '*');
+            } else {
+                parent.postMessage(
+                    `child-after:${history.state === null}:${history.scrollRestoration}`,
+                    '*'
+                );
+            }
+        </script>"#;
+        let iframe_reloaded = r#"<!DOCTYPE html><script>
+            parent.postMessage(
+                `child-reloaded:${history.state === null}:${history.scrollRestoration}`,
+                '*'
+            );
+        </script>"#;
+        let parent_page = r#"<!DOCTYPE html><body>
+        <iframe id="f" sandbox="allow-scripts allow-same-origin" src="/child?set"></iframe>
+        <script>
+            addEventListener('message', (e) => {
+                if (e.data === 'child-set') {
+                    const f = document.getElementById('f');
+                    f.setAttribute('sandbox', 'allow-scripts');
+                    f.contentWindow.location.reload();
+                } else {
+                    location.href = 'machoporeport:' + e.data;
+                }
+            });
+        </script></body>"#;
+
+        let server = server(&[
+            ("/err", fail_after_first),
+            ("/parent", Route::ok("text/html", parent_page)),
+            (
+                "/child",
+                Route::ok("text/html", iframe_page)
+                    .with_header("Cache-Control", "no-store")
+                    .then(
+                        Route::ok("text/html", iframe_reloaded)
+                            .with_header("Cache-Control", "no-store"),
+                    ),
+            ),
+        ]);
+        let origin = url::Url::parse(&server.url("/")).expect("url").origin();
+
+        // 1. Error page reload clears saved state and records an opaque origin.
+        let (mut web_contents, host_rx) = tab();
+        web_contents.navigate(server.url("/err"));
+        assert_eq!(logged(&mut web_contents, &host_rx), "initial");
+        assert!(
+            web_contents
+                .controller()
+                .entry(0)
+                .expect("entry 0")
+                .root()
+                .state_for(&origin)
+                .is_some()
+        );
+        web_contents.reload();
+        wait_for(&mut web_contents, &host_rx, |msg| {
+            matches!(msg, RendererHostMsg::DidCommitNavigation { .. }).then_some(())
+        });
+        let entry0 = web_contents.controller().entry(0).expect("entry 0").root();
+        assert!(
+            entry0.origin().is_some_and(|o| !o.is_tuple()),
+            "error page reload must record an opaque origin"
+        );
+        assert_eq!(entry0.state_for(&origin), None);
+        assert!(!entry0.manual_scroll_restoration_for(&origin));
+        web_contents.shutdown();
+
+        // 2. Sandboxed iframe losing `allow-same-origin` before reload must not
+        // receive the prior tuple origin's `history.state` or `scrollRestoration`.
+        let (mut web_contents, host_rx) = tab();
+        web_contents.navigate(server.url("/parent"));
+        assert_eq!(
+            logged(&mut web_contents, &host_rx),
+            "child-reloaded:true:auto"
+        );
         web_contents.shutdown();
     }
 }

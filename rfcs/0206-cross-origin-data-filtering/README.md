@@ -1,7 +1,7 @@
 # RFC 0206：只給該看的——Browser 到 Renderer 跨來源資料過濾與隔離（E3）
 
 - 開始日期：2026-12-13
-- 狀態：👍 已接受：2026-12-13
+- 狀態：✅ 已完成：2026-12-13
 - 上層路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md)（[roadmap.md](../0203-process-boundary-roadmap/roadmap.md) 的 **E3**）
 - 細節：無
 
@@ -14,8 +14,8 @@
 1. **過濾包裝型別（`1A`）**：在 `crates/browser` 新增零執行期開銷的 `OriginBound<T>`（私有 `(origin, value)`，無 `Deref`／裸 getter）與 `RedirectChain`，強制送訊前以目標 `url::Origin` 或 `SiteInfo` 顯式過濾解包，讓「忘記檢查就送出去」變成編譯錯誤。
 2. **`history.state` 與附帶 Blob 跨源保護（`2A`）**：在 `FrameNavigationEntry` 紀錄權威 committed `url::Origin` 並以 `OriginBound<SavedHistoryState>` 封裝 `state`、`state_blobs` 與 `manual_scroll_restoration`；`CommitNavigation` 與 `CommitSameDocumentNavigation` 送出前強制同源解包（不合則送 `None` 且絕不呼叫 `export_blobs_and_send`）；同步修復 `NavigationController::loaded_back` 與 `loaded_again` 在跨源轉址後未清空舊 state 與誤改寫同文件兄弟項目序號的二次外洩。
 3. **`FrameReplicationState` 與 `window.name` 隔離（`3A+`）**：`CreateLocalRoot` 不再帶前一份文件的 `origin`；COOP（`BrowsingInstanceSwap::OpenerPolicy`）與無關聯視窗之網址列跨站（`BrowsingInstanceSwap::Security`，對齊 HTML `#resetBCName`）均在 `swap_renderer` **之前**清除 `window.name`；從 `FrameReplicationState` 移除跨站他源 `origin` 與未使用的 `sandbox`，僅對同 `BrowsingInstance` 內的 proxy 保留 HTML 同步語意所需的 `name`。
-4. **導覽轉址摘要（`4A`）**：將 Navigation Timing 所需的 4 個純量欄位（`has_cross_origin_redirects`、`redirect_count`、`redirect_start`、`redirect_end`）移至 Browser 端由 `RedirectChain::summarize_for` 計算，以固定大小的 `RedirectSummary` 取代 `NavigationLoad.redirects: Vec<RedirectHop>`（徹底不送任何跨源轉址 URL／中間時間戳／`Timing-Allow-Origin` 標頭，順帶修正 OOPIF `no-referrer` TAO 判斷並清掉 1 筆 `legacy_unbounded`）。
-5. **`frame-ancestors` 違規通知改走 Browser → DevTools（`5A`）**：不再把跨源子回應的最終轉址 origin 與 `frame-ancestors` 標頭清單送進祖先 renderer process；改透過 `ContentsEvent::CspViolation` 由 Browser 直接印 stderr 並交由 `AutomationSession` 送出 DevTools `Log.entryAdded`（附每 target 有界緩衝供事後 `Log.enable` 補送），並移除 `RendererMsg::ReportCspViolation`（再清掉 1 筆 `legacy_unbounded`）。
+4. **導覽轉址摘要（`4A`）**：將 Navigation Timing 所需的 4 個純量欄位（`has_cross_origin_redirects`、`count`、`start`、`end`）移至 Browser 端由 `RedirectChain::summarize_for` 計算，以固定大小的 `RedirectSummary` 取代 `NavigationLoad.redirects: Vec<RedirectHop>`（徹底不送任何跨源轉址 URL／中間時間戳／`Timing-Allow-Origin` 標頭，順帶修正 OOPIF `no-referrer` TAO 判斷並清掉 3 筆 `legacy_unbounded`）。
+5. **`frame-ancestors` 違規通知改走 Browser → DevTools（`5A`）**：不再把跨源子回應的最終轉址 origin 與 `frame-ancestors` 標頭清單送進祖先 renderer process；改透過 `ContentsEvent::CspViolation` 由 Browser 直接印 stderr 並交由 `AutomationSession` 送出 DevTools `Log.entryAdded`（附每 target 64 筆有界緩衝供事後 `Log.enable` 補送），並移除 `RendererMsg::ReportCspViolation`（再清掉 1 筆 `legacy_unbounded`；連同移除 `ReplicatedOrigin`／`FrameReplicationState.origin` 的 3 筆，合計從 `crates/protocol/src/renderer.rs` 削減 7 筆 `legacy_unbounded` 舊債）。
 6. **共用遞增計數器（`6D`）**：字型檔編號、`BeginFrameArgs.sequence` 與盤點時額外查到的 7 個跨 renderer／跨分頁遞增計數器皆屬極弱活動量側通道（不涉及他站資料或越權，且 Chrome 本身亦多採共用計數器），不做拆分，集中記錄於 `docs/limitations.md` 的「隔離」節。
 
 ## 動機
@@ -40,7 +40,7 @@
 1. 在 `crates/browser` 建立型別層級防線（`OriginBound<T>`、`RedirectChain`），確保跨來源資料未經來源過濾即無法取出送線或匯出 Blob 授權。
 2. 徹底消除跨源轉址／錯誤頁／sandbox 變更下的 `history.state`、`state_blobs` 與 `CommitSameDocumentNavigation` 外洩。
 3. 消除 `CreateLocalRoot` 前站 `origin` 外洩、COOP／瀏覽器跨站 swap 的 `window.name` 外洩，以及跨站 proxy 的他站 `origin` 廣播。
-4. 以固定大小的 `RedirectSummary` 取代 `NavigationLoad.redirects: Vec<RedirectHop>`，以 Browser 直發 DevTools `Log.entryAdded` 取代 `RendererMsg::ReportCspViolation`，順手清掉 2 筆 `#[wire_len(legacy_unbounded)]`。
+4. 以固定大小的 `RedirectSummary` 取代 `NavigationLoad.redirects: Vec<RedirectHop>`，以 Browser 直發 DevTools `Log.entryAdded` 取代 `RendererMsg::ReportCspViolation`，連同移除 `ReplicatedOrigin` 合計清掉 7 筆 `#[wire_len(legacy_unbounded)]`。
 5. 為每一項檢查補上雙網站整合測試與 mutation test。
 
 **不在範圍內**
@@ -70,7 +70,7 @@
 
 ## 詳細設計
 
-### 1. 規則 9 包裝型別：`browser` 的 `origin_bound` 模組（決定 `1A`）
+### 1. 規則 9 包裝型別：`crates/browser/src/origin_bound.rs`（決定 `1A`）
 
 ```rust
 /// Value authored by `origin` that must not cross into another renderer
@@ -84,19 +84,19 @@ pub(crate) struct OriginBound<T> {
 
 - **不可繞過**：`origin` 與 `value` 均為私有，**不實作** `Deref`、`AsRef` 或無條件 `into_inner()`。
 - **唯二解包介面**：
-  - `pub(crate) fn into_for_origin(self, target: &url::Origin) -> Option<T>`（與 `as_for_origin`）：僅當 `self.origin == *target` 時回傳 `Some`。在 `url::Origin` 中，tuple origin 嚴格比對 `(scheme, host, port)`，而每次新產生的不透明 origin（錯誤頁、新 sandbox、`data:` 重新載入）各自持有唯一 ID，自然與舊 origin 不相等；同一個 `Origin::Opaque` 實例的 clone（例如同文件 `about:blank` 內的狀態）則仍相等。
-  - `pub(crate) fn into_for_lock(self, lock: &SiteInfo) -> Option<T>`（與 `as_for_lock`）：僅當 `lock.allows_origin(&self.origin)` 時回傳 `Some`，供未來站點層級欄位使用。
+  - `pub(crate) fn into_for_origin(self, target: &url::Origin) -> Option<T>`（以及 `as_for_origin`、`as_mut_for_origin`）：僅當 `self.origin == *target` 時回傳 `Some`。在 `url::Origin` 中，tuple origin 嚴格比對 `(scheme, host, port)`，而每次新產生的不透明 origin（錯誤頁、新 sandbox、`data:` 重新載入）各自持有唯一 ID，自然與舊 origin 不相等；同一個 `Origin::Opaque` 實例的 clone（例如同文件 `about:blank` 內的狀態）則仍相等。
+  - `pub(crate) fn into_for_lock(self, lock: &SiteInfo) -> Option<T>`（與 `as_for_lock`）：僅當 `self.origin.is_tuple() && crate::site_info::allows_origin(Some(lock), &self.origin)` 時回傳 `Some`（明確拒絕不透明 origin 以免跨越 site lock 界線），供未來站點層級欄位使用。
   - `pub(crate) fn origin(&self) -> &url::Origin`：僅允許檢查擁有者來源（例如 `NavigationController` 判定是否同源），不暴露 `value`。
 
 ### 2. `history.state`、`state_blobs` 與 `NavigationController` 修復（決定 `2A`）
 
 - **`SavedHistoryState` 與 `FrameNavigationEntry`**（`crates/browser/src/navigation_controller.rs`）：
   - 新增 `SavedHistoryState { pub state: Option<protocol::BigBuffer>, pub blobs: Option<ResolvedBlobs>, pub manual_scroll_restoration: bool }`。
-  - `FrameNavigationEntry` 新增 `pub(crate) origin: Option<url::Origin>`（記錄該項目最後一次合法 commit 的權威 origin），並將原本三個裸欄位收斂為 `saved: Option<OriginBound<SavedHistoryState>>`。
+  - `FrameNavigationEntry` 新增私有 `origin: Option<url::Origin>`（透過 `origin()` 讀取，記錄該項目最後一次合法 commit 的權威 origin），並將原本三個裸欄位收斂為私有 `saved: Option<OriginBound<SavedHistoryState>>`（透過 `state_for(&url::Origin)`、`manual_scroll_restoration_for(&url::Origin)` 顯式按來源讀取）。
   - 寫入點：`did_commit_main_frame`、`did_commit_subframe`、`did_commit_same_document_with_blobs`、`update_state_with_blobs` 皆傳入該次 commit／frame 的權威 `url::Origin` 並建構 `OriginBound::new(origin, saved)`。
 - **導覽開始與送訊過濾**：
-  - `entry_params_with_blobs` 回傳 `Option<OriginBound<SavedHistoryState>>`，存入 `CommitParams::history: Option<OriginBound<SavedHistoryState>>`。
-  - `WebContents::commit`（`crates/browser/src/web_contents.rs`）算出最終 `committed_origin`（含錯誤頁與 sandbox 計算後結果）之後，**只**透過 `history.and_then(|bound| bound.into_for_origin(&committed_origin))` 解包；若回 `None`，`HistoryEntryParams` 填預設空值（`state: None, blobs: Vec::new(), manual_scroll_restoration: false`）且**完全不呼叫 `export_blobs_and_send`**（原 `ResolvedBlobs` 隨 `OriginBound` drop 釋放，絕不把 Blob 能力匯出給新 renderer）。
+  - `entry_params_with_saved` 回傳 `Option<OriginBound<SavedHistoryState>>`，透過 `CommitParams::set_saved_history` 存入私有 `CommitParams::saved_history: Option<OriginBound<SavedHistoryState>>`。
+  - `WebContents::commit`（`crates/browser/src/web_contents.rs`）算出最終 `committed_origin`（含錯誤頁與 sandbox 計算後結果）之後，**只**透過 `params.apply_saved_history_for_origin(&committed_origin)` 內部呼叫 `into_for_origin(&committed_origin)` 解包；若回 `None`，`HistoryEntryParams` 維持預設空值（`state: None, blobs: Vec::new(), manual_scroll_restoration: false`）且**完全不呼叫 `export_blobs_and_send`**（原 `ResolvedBlobs` 隨 `OriginBound` drop 釋放，絕不把 Blob 能力匯出給新 renderer）。
   - `WebContents::go_to_entry` 的同文件遍歷（`CommitSameDocumentNavigation`）同樣以當前 frame 的權威 `origin` 經 `as_for_origin` 解包（雙重保險）。
 - **`loaded_back` 與 `loaded_again` 修復**（`navigation_controller.rs`）：
   - 傳入新 commit 的 `committed_origin: url::Origin`。
@@ -114,7 +114,7 @@ pub(crate) struct OriginBound<T> {
   - 在 `prepare_main_frame_commit` 中，先於 `swap_renderer` 之前就依 `BrowsingInstanceSwap::clears_name` 呼叫 `self.frame_tree.set_name(root, String::new())`，確保被攻破的新 renderer 連 `CreateLocalRoot` 也收不到前一個 browsing instance 的 `window.name`。
 - **精簡 `FrameReplicationState`**（`crates/protocol/src/renderer.rs`、`crates/dom/`、`crates/dom_api/`、`crates/renderer/`）：
   - 從 `FrameReplicationState` 移除 `origin: ReplicatedOrigin` 與未使用的 `sandbox: SandboxFlags`（同時移除僅為它存在的 `ReplicatedOrigin` 型別與 `dom::RemoteWindow`／`Frame` 對應欄位），僅保留 `pub name: String`。
-  - `crates/dom_api/src/frame.rs` 的 `sandbox_allows_remote_navigation` 在拒絕跨行程沙盒導覽遠端 frame 時，不再拼入他站 origin（改印不洩漏他站 origin 的錯誤訊息，例如 `"Unsafe attempt to initiate navigation for frame with origin 'null' from frame with URL '{source_url}'. {reason}\n"` 或省略跨站 origin；同行程 `about:srcdoc` 走本地 frame 路徑、`devtools_log.rs` 測試不受影響）。
+  - `crates/dom_api/src/frame.rs` 的 `sandbox_allows_remote_navigation` 在拒絕跨行程沙盒導覽遠端 frame 時，不再拼入他站 origin（改印 `"Unsafe attempt to initiate navigation for remote frame from frame with URL '{source_url}'. {reason}\n"`；同行程 `about:srcdoc` 走本地 frame 路徑、`devtools_log.rs` 測試不受影響）。
   - 同 `BrowsingInstance` 內的跨站 proxy 繼續經由 `CreateRemoteFrame`、`SwapLocalToRemote`、`DidUpdateReplicationState` 複製 `name`（維持 HTML 同步 `frames[name]`、具名導覽與 `SwapRemoteToLocal` 語意）。
 
 ### 4. 導覽轉址摘要：`RedirectChain` → `RedirectSummary`（決定 `4A`）
@@ -130,8 +130,8 @@ pub(crate) struct OriginBound<T> {
         pub end: Option<ipc::TimeTicks>,
     }
     ```
-  - `NavigationLoad` 以 `pub redirects: RedirectSummary` 取代 `#[wire_len(legacy_unbounded)] pub redirects: Vec<RedirectHop>`，並移除不再需要的 `RedirectHop` 型別與 `scripts/sanity.py` 對應的 1 筆 `legacy_unbounded` 舊債。
-- **`browser` 的 `origin_bound` 模組（`RedirectChain`）**：
+  - `NavigationLoad` 以 `pub redirects: RedirectSummary` 取代 `#[wire_len(legacy_unbounded)] pub redirects: Vec<RedirectHop>`，並移除不再需要的 `RedirectHop` 型別與 `scripts/sanity.py` 對應的 3 筆 `legacy_unbounded` 舊債。
+- **`crates/browser/src/origin_bound.rs`（`RedirectChain`）**：
   - 導覽進行中由 `NavigationRequest` 將每一跳的 `(url, timing, timing_allow_origin)` 推入私有 `RedirectChain`（無裸 getter）。
   - commit 時透過 `chain.summarize_for(&committed_origin, no_referrer) -> RedirectSummary` 依與原 `navigation_timing.rs:178-202` 完全一致的規則（全同源或每跳通過 `Timing-Allow-Origin`，並直接使用 Browser 端已知的子 frame `effective_nav_policy == ReferrerPolicy::NoReferrer`）算出 4 欄摘要。
   - `crates/renderer/src/navigation_timing.rs` 直接消費 `RedirectSummary`（`NavigationLoad` 不再攜帶任何跳次的 URL、中間時間戳或 `Timing-Allow-Origin` 字串）。

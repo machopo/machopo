@@ -128,7 +128,9 @@ fn handle(
                 web_contents.received_bad_message_from(hosts, renderer, reason);
             }
         }
-        ContentsEvent::NavigationStarted(_) | ContentsEvent::NavigationRefused { .. } => {}
+        ContentsEvent::NavigationStarted(_)
+        | ContentsEvent::NavigationRefused { .. }
+        | ContentsEvent::CspViolation { .. } => {}
         event => web_contents.on_navigation_event(hosts, event),
     }
 }

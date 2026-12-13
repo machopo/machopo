@@ -2602,11 +2602,6 @@ impl RenderThread {
                     active.add_message_to_console(frame, level, text);
                 }
             }
-            RendererMsg::ReportCspViolation { frame, message } => {
-                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
-                    active.report_csp_violation(frame, message);
-                }
-            }
             RendererMsg::CommitSameDocumentNavigation {
                 frame,
                 navigation_id,
@@ -3239,27 +3234,24 @@ impl ActiveRoot<'_> {
         &self,
         url: &str,
         mime_type: &str,
-        loaded: Option<(&protocol::renderer::NavigationLoad, bool)>,
+        loaded: Option<&protocol::renderer::NavigationLoad>,
         navigation_type: protocol::renderer::FrameLoadType,
         time_origin: f64,
     ) -> NavigationTiming {
         use protocol::renderer::FrameLoadType;
         let url = Url::parse(url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
-        let load = loaded.map(
-            |(loaded, no_referrer)| crate::navigation_timing::DocumentLoad {
-                url: &url,
-                timing: loaded.timing,
-                response_end: None,
-                redirects: &loaded.redirects,
-                no_referrer,
-                protocol: &loaded.protocol,
-                status: loaded.status,
-                mime_type,
-                content_encoding: loaded.content_encoding.as_deref(),
-                encoded_body_size: 0,
-                decoded_body_size: 0,
-            },
-        );
+        let load = loaded.map(|loaded| crate::navigation_timing::DocumentLoad {
+            url: &url,
+            timing: loaded.timing,
+            response_end: None,
+            redirects: loaded.redirects,
+            protocol: &loaded.protocol,
+            status: loaded.status,
+            mime_type,
+            content_encoding: loaded.content_encoding.as_deref(),
+            encoded_body_size: 0,
+            decoded_body_size: 0,
+        });
         let navigation_type = match navigation_type {
             FrameLoadType::Standard => NavigationType::Navigate,
             FrameLoadType::Reload | FrameLoadType::ReloadBypassingCache => NavigationType::Reload,
@@ -3338,11 +3330,10 @@ impl ActiveRoot<'_> {
         };
         let is_local_root = Some(frame) == self.root.render_frames.top_local_token();
         let is_main_frame = is_local_root && self.root.is_main_frame;
-        let no_referrer = !is_local_root && self.child_no_referrer_of(frame, begin_id);
         let timing = self.commit_timing(
             &document_url,
             &mime_type,
-            loaded.as_deref().map(|loaded| (loaded, no_referrer)),
+            loaded.as_deref(),
             navigation_type,
             time_origin,
         );
@@ -4853,7 +4844,6 @@ mod tests {
                 is_main_frame: true,
                 replication: FrameReplicationState {
                     name: "initial".to_owned(),
-                    ..FrameReplicationState::default()
                 },
             },
         ));
@@ -4863,7 +4853,6 @@ mod tests {
                 remote: parent_remote,
                 replication: FrameReplicationState {
                     name: "updated-parent".to_owned(),
-                    ..FrameReplicationState::default()
                 },
             },
         ));
@@ -4914,7 +4903,6 @@ mod tests {
                 parent: Some(parent_remote),
                 replication: FrameReplicationState {
                     name: "oopif-child".to_owned(),
-                    ..FrameReplicationState::default()
                 },
                 replaces: None,
                 frame_sink_id: FrameSinkId {
@@ -5030,7 +5018,6 @@ mod tests {
                 remote: child_remote,
                 replication: FrameReplicationState {
                     name: "swapped".to_owned(),
-                    ..FrameReplicationState::default()
                 },
             },
         ));
@@ -5040,7 +5027,6 @@ mod tests {
                 remote: child_remote,
                 replication: FrameReplicationState {
                     name: "swapped-2".to_owned(),
-                    ..FrameReplicationState::default()
                 },
             },
         ));

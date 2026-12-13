@@ -319,10 +319,9 @@ pub fn destroy_local_root<H: FrameHost>(
 }
 
 /// A new proxy at `parent` (Blink's `RemoteFrame`, with what the browser
-/// replicated to it): its window, of the name and origin `replication`
-/// tells, and its frame, which the browser knows by `token` and DevTools
-/// by `devtools_token`, sandboxed as told. The window and its frame's
-/// number.
+/// replicated to it): its window, of the name `replication` tells, and its
+/// frame, which the browser knows by `token` and DevTools by
+/// `devtools_token`. Returns the window and its frame's number.
 fn new_proxy<'gc>(
     cx: &dom::Cx<'_, 'gc>,
     token: RemoteFrameToken,
@@ -331,10 +330,8 @@ fn new_proxy<'gc>(
     parent: dom::RemoteWindowParent<'gc>,
 ) -> (Persistent<dom::RemoteWindow>, FrameId) {
     let window = cx.create_remote_window(token.0, replication.name.clone(), parent);
-    cx.set_remote_window_origin(window, replicated_origin(replication));
     let id = frame_tree::of_remote_window(cx, window).expect("a new remote window's frame");
     frame_tree::set_tokens(cx, id, token.0, devtools_token);
-    frame_tree::set_replicated_sandbox(cx, id, replication.sandbox);
     (Persistent::new(cx.gc, window), id)
 }
 
@@ -461,20 +458,6 @@ pub fn discard_descendants<H: FrameHost>(host: &mut H, frame: FrameId) {
     frames_gone(host, local_root, &direct, &gone);
 }
 
-/// A replicated origin as its serialization: `null` for an opaque one, or
-/// one that isn't an origin's parts.
-pub fn replicated_origin(replication: &FrameReplicationState) -> String {
-    match &replication.origin {
-        crate::ReplicatedOrigin::Opaque => "null".to_owned(),
-        crate::ReplicatedOrigin::Tuple { scheme, host, port } => {
-            match url::Url::parse(&format!("{scheme}://{host}:{port}")).map(|url| url.origin()) {
-                Ok(origin @ url::Origin::Tuple(..)) => origin.ascii_serialization(),
-                _ => "null".to_owned(),
-            }
-        }
-    }
-}
-
 /// A proxy for a frame of another process the browser tells of
 /// (`CreateRemoteFrame`; Blink's `RemoteFrame` made by
 /// `WebRemoteFrameImpl::CreateForPortalOrFencedFrame` and its kin): its
@@ -485,10 +468,8 @@ pub fn create_remote_frame<H: FrameHost>(host: &mut H, init: RemoteFrameInit) {
     let made = host.with_frames(|frames, dom| {
         if let Some(window) = frames.update_remote_frame(dom, &init) {
             let name = init.replication.name.clone();
-            let origin = replicated_origin(&init.replication);
             dom.mutate(|cx| {
                 cx.set_remote_window_name(window.get(cx.gc), name);
-                cx.set_remote_window_origin(window.get(cx.gc), origin);
             });
             return None;
         }

@@ -10,7 +10,7 @@
 
 use std::cell::Cell;
 
-use elise::{Gc, GcObject, JsEdge, LocalExternal, Member};
+use elise::{Gc, GcObject, JsEdge, Member};
 
 use crate::{Cx, Frame, NodeRef, Page, Window, sites};
 
@@ -20,10 +20,6 @@ pub struct RemoteWindow {
     /// Its frame, until that is gone: then it has no browsing context
     /// (its members answer as a discarded document's window's).
     pub(crate) frame: Member<Frame>,
-    /// Its document's origin, serialized, as the browser last told (`null`
-    /// till it does, and for an opaque one): for what is said of it (a
-    /// console message), never compared.
-    origin: LocalExternal<Cell<String>>,
     /// How long its page's session history is, as the browser last told
     /// of a top-level one (Blink's `BackForwardLength` of a remote main
     /// frame's page): with whether script opened it, whether script may
@@ -101,7 +97,6 @@ impl<'gc> Cx<'_, 'gc> {
             &sites::OTHER,
             RemoteWindowInit {
                 frame: None,
-                origin: LocalExternal::new(Cell::new("null".to_owned())),
                 history_length: Cell::new(0),
                 wrapper: (),
                 location_wrapper: (),
@@ -133,17 +128,6 @@ impl<'gc> Cx<'_, 'gc> {
         if let Some(frame) = window.frame.get(self.gc) {
             self.set_frame_name(frame, name);
         }
-    }
-
-    /// `window`'s document's origin, serialized, as the browser last told.
-    pub fn remote_window_origin(&self, window: Gc<'gc, RemoteWindow>) -> String {
-        let origin = window.origin.take();
-        window.origin.set(origin.clone());
-        origin
-    }
-
-    pub fn set_remote_window_origin(&self, window: Gc<'gc, RemoteWindow>, origin: String) {
-        window.origin.set(origin);
     }
 
     /// Whether `window`'s frame is loading, as the browser last told; not

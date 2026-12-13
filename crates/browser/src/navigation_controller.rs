@@ -19,8 +19,42 @@ use protocol::renderer::HistoryEntryParams;
 pub const MAX_HISTORY_POST_BODY_BYTES: usize = 4 << 20;
 
 use crate::frame_tree::{FrameTree, FrameTreeNodeId};
+use crate::origin_bound::OriginBound;
 use crate::site_info::SiteInfo;
 use net::policy_container::PolicyContainer;
+
+/// Renderer-authored history entry state stored behind [`OriginBound`] so it
+/// cannot be sent over IPC or have its blobs exported to a document of another
+/// origin.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SavedHistoryState {
+    pub(crate) state: Option<protocol::BigBuffer>,
+    pub(crate) blobs: Option<crate::storage_partition::ResolvedBlobs>,
+    pub(crate) manual_scroll_restoration: bool,
+}
+
+impl SavedHistoryState {
+    fn is_empty(&self) -> bool {
+        self.state.is_none() && self.blobs.is_none() && !self.manual_scroll_restoration
+    }
+}
+
+fn build_saved_history(
+    origin: Option<url::Origin>,
+    state: Option<protocol::BigBuffer>,
+    blobs: Option<crate::storage_partition::ResolvedBlobs>,
+    manual_scroll_restoration: bool,
+) -> Option<OriginBound<SavedHistoryState>> {
+    let saved = SavedHistoryState {
+        state,
+        blobs,
+        manual_scroll_restoration,
+    };
+    if saved.is_empty() {
+        return None;
+    }
+    origin.map(|origin| OriginBound::new(origin, saved))
+}
 
 /// `content::FrameNavigationEntry`: a frame's history item, which the
 /// entries it is in share.
@@ -35,14 +69,14 @@ pub struct FrameNavigationEntry {
     /// Items a document made of itself (a fragment, `pushState`) share it;
     /// back and forward between them don't load anything.
     pub document: u64,
-    /// The classic history API's state, as the renderer serialized it;
-    /// `None` is `null` (part of Chromium's `PageState`).
-    pub state: Option<protocol::BigBuffer>,
-    /// Browser-resolved `Blob`/`File` side table paired with `state`
-    /// (`blobs[i]` matches `BLOB_INDEX_TAG` index `i`).
-    pub(crate) state_blobs: Option<crate::storage_partition::ResolvedBlobs>,
-    /// Its scroll restoration mode is `"manual"`.
-    pub manual_scroll_restoration: bool,
+    /// Authoritative origin of the document that last committed into this
+    /// item (used to decide whether a reload or back/forward commit stayed
+    /// same-origin).
+    pub(crate) origin: Option<url::Origin>,
+    /// Origin-bound `history.state`, resolved blob side table, and scroll
+    /// restoration mode (`PageState`). Kept private behind [`OriginBound`] so
+    /// callers must filter against the committing origin before sending.
+    saved: Option<OriginBound<SavedHistoryState>>,
     /// A main frame's: the site of the document it committed, which a
     /// reload or a traversal to it goes by while its URL is the same
     /// (Chromium's `NavigationEntry` keeps its `SiteInstance`): a `data:`
@@ -67,6 +101,30 @@ pub struct FrameNavigationEntry {
     pub(crate) post_data: Option<PostData>,
     /// Serialized initiator origin paired with `post_data` for replay `Origin`.
     pub(crate) post_initiator: Option<String>,
+}
+
+impl FrameNavigationEntry {
+    /// Returns the authoritative origin that last committed into this item.
+    pub fn origin(&self) -> Option<&url::Origin> {
+        self.origin.as_ref()
+    }
+
+    /// Returns the serialized `history.state` iff it was authored by `origin`.
+    pub fn state_for(&self, origin: &url::Origin) -> Option<&protocol::BigBuffer> {
+        self.saved.as_ref()?.as_for_origin(origin)?.state.as_ref()
+    }
+
+    /// Returns whether scroll restoration is `"manual"` for `origin`.
+    pub fn manual_scroll_restoration_for(&self, origin: &url::Origin) -> bool {
+        self.saved
+            .as_ref()
+            .and_then(|saved| saved.as_for_origin(origin))
+            .is_some_and(|saved| saved.manual_scroll_restoration)
+    }
+
+    pub(crate) fn saved_clone(&self) -> Option<OriginBound<SavedHistoryState>> {
+        self.saved.clone()
+    }
 }
 
 /// A frame's place in an entry: its item, and its child frames' places.
@@ -284,6 +342,9 @@ pub(crate) enum HistoryLoad {
 struct Pending {
     frame: FrameTreeNodeId,
     kind: NavigationType,
+    /// Authoritative origin resolved when the navigation commits
+    /// (`committing_origin`).
+    origin: Option<url::Origin>,
     /// A main frame's, as it commits: the site of its document, for the
     /// item it commits to (`committing_site`).
     site: Option<SiteInfo>,
@@ -408,6 +469,7 @@ impl NavigationController {
             Pending {
                 frame,
                 kind,
+                origin: None,
                 site: None,
                 policy_container: None,
                 referrer: None,
@@ -426,27 +488,33 @@ impl NavigationController {
         frame: FrameTreeNodeId,
         kind: NavigationType,
     ) -> HistoryEntryParams {
-        self.entry_params_with_blobs(tree, frame, kind).0
+        let (mut params, saved) = self.entry_params_with_saved(tree, frame, kind);
+        if let Some(origin) = tree.origin(frame)
+            && let Some(saved) = saved.and_then(|bound| bound.into_for_origin(origin))
+        {
+            params.state = saved.state;
+            params.manual_scroll_restoration = saved.manual_scroll_restoration;
+        }
+        params
     }
 
     /// What the renderer is told of the item `frame`'s navigation of
-    /// `kind` will commit to, as things are now: its state, resolved blob
-    /// side table, and its entry's place.
+    /// `kind` will commit to, as things are now: its entry's place (`index`
+    /// and `length`, with empty state/blobs) plus the item's origin-bound
+    /// saved history state, which must be filtered against the committing
+    /// origin before sending or exporting blobs.
     #[expect(
         clippy::indexing_slicing,
         reason = "`current` is one of `entries`' indices (`push` sets it to the one it pushes and \
                   keeps those up to it; a history navigation sets it to one it checked is there), \
                   and so is a history navigation's checked above"
     )]
-    pub(crate) fn entry_params_with_blobs(
+    pub(crate) fn entry_params_with_saved(
         &self,
         tree: &FrameTree,
         frame: FrameTreeNodeId,
         kind: NavigationType,
-    ) -> (
-        HistoryEntryParams,
-        Option<crate::storage_partition::ResolvedBlobs>,
-    ) {
+    ) -> (HistoryEntryParams, Option<OriginBound<SavedHistoryState>>) {
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         let len = self.entries.len();
         let item_in = |index: usize| {
@@ -462,15 +530,15 @@ impl NavigationController {
         let (index, length) = self.place(kind);
         (
             HistoryEntryParams {
-                state: item.and_then(|item| item.state.clone()),
+                state: None,
                 blobs: Vec::new(),
-                manual_scroll_restoration: item.is_some_and(|item| item.manual_scroll_restoration),
+                manual_scroll_restoration: false,
                 index: count(index),
                 length: count(length),
                 // `WebContents`'s, which goes in as it commits.
                 entries_heard: 0,
             },
-            item.and_then(|item| item.state_blobs.clone()),
+            item.and_then(FrameNavigationEntry::saved_clone),
         )
     }
 
@@ -569,6 +637,14 @@ impl NavigationController {
             return None;
         }
         Some(item)
+    }
+
+    /// Records the authoritative committed origin for `navigation_id` (after
+    /// error-page and sandbox adjustments).
+    pub(crate) fn committing_origin(&mut self, navigation_id: u64, origin: url::Origin) {
+        if let Some(pending) = self.pending.get_mut(&navigation_id) {
+            pending.origin = Some(origin);
+        }
     }
 
     /// `frame`'s navigation `navigation_id` commits its document as of `site`:
@@ -680,12 +756,16 @@ impl NavigationController {
         let main_frame = frame == tree.root();
         let pending = self.pending.remove(&navigation_id);
         let kind = pending.as_ref().map(|p| p.kind);
+        let committed_origin = pending
+            .as_ref()
+            .and_then(|p| p.origin.clone())
+            .or_else(|| tree.origin(frame).cloned());
         self.pending
             .retain(|id, pending| *id > navigation_id || !(main_frame || pending.frame == frame));
         if main_frame {
-            self.did_commit_main_frame(kind, navigation_id, url);
+            self.did_commit_main_frame(kind, navigation_id, url, committed_origin);
         } else {
-            self.did_commit_child_frame(tree, frame, kind, navigation_id, url);
+            self.did_commit_child_frame(tree, frame, kind, navigation_id, url, committed_origin);
         }
         if let Some(current) = self.current
             && let Some(path) = path(tree, frame)
@@ -728,15 +808,16 @@ impl NavigationController {
         kind: Option<NavigationType>,
         navigation_id: u64,
         url: String,
+        committed_origin: Option<url::Origin>,
     ) {
         // A new document: the entry it commits to is its, keeping its
-        // state (a reload, a traversal).
+        // state only when the committed origin matches (a reload, a traversal).
         match (kind, self.current) {
             (Some(NavigationType::HistoryIndex(index)), _) if index < self.entries.len() => {
                 // Its frames' places stay: what its new document's frames
                 // are restored from.
                 let item = self.entries[index].root.item;
-                self.loaded_back(item, url, navigation_id);
+                self.loaded_back(item, url, navigation_id, committed_origin);
                 self.current = Some(index);
             }
             (Some(NavigationType::Reload), Some(current)) => {
@@ -745,25 +826,25 @@ impl NavigationController {
                 let root = &mut self.entries[current].root;
                 root.children.clear();
                 let item = root.item;
-                self.loaded_again(item, url, navigation_id);
+                self.loaded_again(item, url, navigation_id, committed_origin);
             }
             (Some(NavigationType::Replace), Some(current)) => {
-                self.entries[current] = self.new_entry(url, navigation_id, false);
+                self.entries[current] = self.new_entry(url, navigation_id, false, committed_origin);
             }
             (Some(NavigationType::NewEntry), Some(current)) if self.entries[current].initial => {
-                self.entries[current] = self.new_entry(url, navigation_id, false);
+                self.entries[current] = self.new_entry(url, navigation_id, false, committed_origin);
             }
             (Some(NavigationType::Initial), _) => {
-                let entry = self.new_entry(url, navigation_id, true);
+                let entry = self.new_entry(url, navigation_id, true, committed_origin);
                 self.push(entry);
             }
             (None, _) => {
                 tracing::warn!(navigation_id, %url, "a commit for no navigation the browser started");
-                let entry = self.new_entry(url, navigation_id, false);
+                let entry = self.new_entry(url, navigation_id, false, committed_origin);
                 self.push(entry);
             }
             _ => {
-                let entry = self.new_entry(url, navigation_id, false);
+                let entry = self.new_entry(url, navigation_id, false, committed_origin);
                 self.push(entry);
             }
         }
@@ -790,13 +871,14 @@ impl NavigationController {
         kind: Option<NavigationType>,
         navigation_id: u64,
         url: String,
+        committed_origin: Option<url::Origin>,
     ) {
         let (Some(current), Some(path)) = (self.current, path(tree, frame)) else {
             return;
         };
         match kind {
             Some(NavigationType::NewEntry) => {
-                let item = self.new_item(url, navigation_id);
+                let item = self.new_item(url, navigation_id, committed_origin);
                 let base = &self.entries[current];
                 let mut root = base.root.clone_live(tree, tree.root());
                 if !root.place(&path, item) {
@@ -825,7 +907,7 @@ impl NavigationController {
                     .find(&path)
                     .expect("found above")
                     .item;
-                self.loaded_back(item, url, navigation_id);
+                self.loaded_back(item, url, navigation_id, committed_origin);
                 self.current = Some(index);
             }
             // Its document loaded again: its item has it.
@@ -836,12 +918,12 @@ impl NavigationController {
                     .expect("found above");
                 node.children.clear();
                 let item = node.item;
-                self.loaded_again(item, url, navigation_id);
+                self.loaded_again(item, url, navigation_id, committed_origin);
             }
             // A replacement, the frame's first document, its renderer's own
             // (a `javascript:` URL's).
             _ => {
-                let item = self.new_item(url, navigation_id);
+                let item = self.new_item(url, navigation_id, committed_origin);
                 self.entries[current].root.place(&path, item);
             }
         }
@@ -911,12 +993,12 @@ impl NavigationController {
         let Some(path) = path(tree, frame) else {
             return;
         };
+        let origin = tree.origin(frame).cloned();
         let Some(current) = self.current else {
             if path.is_empty() {
-                let entry = self.new_entry(url, 0, false);
+                let entry = self.new_entry(url, 0, false, origin.clone());
                 let item = self.items.get_mut(&entry.root.item).expect("just made");
-                item.state = state;
-                item.state_blobs = state_blobs;
+                item.saved = build_saved_history(origin, state, state_blobs, false);
                 self.push(entry);
             }
             return;
@@ -926,19 +1008,24 @@ impl NavigationController {
             .root
             .find(&path)
             .map(|node| self.item(node.item).clone());
+        let prev_manual = origin
+            .as_ref()
+            .and_then(|origin| before.as_ref()?.saved.as_ref()?.as_for_origin(origin))
+            .is_some_and(|saved| saved.manual_scroll_restoration);
         match before {
             Some(before) if replace => {
                 let item = self.items.get_mut(&before.item).expect("an entry's");
                 item.url = url;
-                item.state = state;
-                item.state_blobs = state_blobs;
+                if origin.is_some() {
+                    item.origin = origin.clone();
+                }
+                item.saved = build_saved_history(origin, state, state_blobs, prev_manual);
                 return;
             }
             None if replace => {
-                let item = self.new_item(url, 0);
+                let item = self.new_item(url, 0, origin.clone());
                 let entry_item = self.items.get_mut(&item).expect("just made");
-                entry_item.state = state;
-                entry_item.state_blobs = state_blobs;
+                entry_item.saved = build_saved_history(origin, state, state_blobs, false);
                 self.entries[current].root.place(&path, item);
                 return self.sweep();
             }
@@ -948,15 +1035,15 @@ impl NavigationController {
         let mut root = base.root.clone_live(tree, tree.root());
         let title = base.title.clone();
         let item = self.item_numbers.get_next();
+        let saved = build_saved_history(origin.clone(), state, state_blobs, prev_manual);
         self.items.insert(
             item,
             FrameNavigationEntry {
                 item,
                 url,
                 document: before.document,
-                state,
-                state_blobs,
-                manual_scroll_restoration: before.manual_scroll_restoration,
+                origin: origin.or(before.origin),
+                saved,
                 // The same document's.
                 site_info: before.site_info,
                 policy_container: before.policy_container,
@@ -1160,15 +1247,38 @@ impl NavigationController {
         let Some(current) = self.current else {
             return;
         };
+        let Some(origin) = tree.origin(frame).cloned() else {
+            return;
+        };
         let Some(node) = path(tree, frame)
             .and_then(|path| self.entries[current].root.find(&path).map(|node| node.item))
         else {
             return;
         };
-        self.items
-            .get_mut(&node)
-            .expect("an entry's")
-            .manual_scroll_restoration = manual;
+        let item = self.items.get_mut(&node).expect("an entry's");
+        match item
+            .saved
+            .as_mut()
+            .and_then(|saved| saved.as_mut_for_origin(&origin))
+        {
+            Some(saved) => {
+                saved.manual_scroll_restoration = manual;
+                if saved.is_empty() {
+                    item.saved = None;
+                }
+            }
+            None if manual => {
+                item.saved = Some(OriginBound::new(
+                    origin,
+                    SavedHistoryState {
+                        state: None,
+                        blobs: None,
+                        manual_scroll_restoration: true,
+                    },
+                ));
+            }
+            None => {}
+        }
     }
 
     /// The title of the entry shown.
@@ -1182,7 +1292,7 @@ impl NavigationController {
     }
 
     /// A new item of a new document.
-    fn new_item(&mut self, url: String, document: u64) -> u64 {
+    fn new_item(&mut self, url: String, document: u64, origin: Option<url::Origin>) -> u64 {
         let item = self.item_numbers.get_next();
         self.items.insert(
             item,
@@ -1190,6 +1300,7 @@ impl NavigationController {
                 item,
                 url,
                 document,
+                origin,
                 ..FrameNavigationEntry::default()
             },
         );
@@ -1197,8 +1308,14 @@ impl NavigationController {
     }
 
     /// An entry of the main frame's new document alone.
-    fn new_entry(&mut self, url: String, document: u64, initial: bool) -> Entry {
-        let item = self.new_item(url, document);
+    fn new_entry(
+        &mut self,
+        url: String,
+        document: u64,
+        initial: bool,
+        origin: Option<url::Origin>,
+    ) -> Entry {
+        let item = self.new_item(url, document, origin);
         Entry {
             id: self.entry_ids.get_next(),
             title: String::new(),
@@ -1211,30 +1328,64 @@ impl NavigationController {
     /// has of its item (its document sequence number) is the new one's, so
     /// the items of the document it was are of this one, traversals within
     /// it (Chromium's history load restoring the `HistoryItem`). Not those
-    /// of no document the browser committed (0), which are no one document.
-    fn loaded_back(&mut self, item: u64, url: String, document: u64) {
-        let before = self.item(item).document;
-        if before != 0 {
+    /// of no document the browser committed (0), which are no one document,
+    /// and never when the committed origin changed (a cross-origin redirect,
+    /// error page, or newly sandboxed opaque origin must not stitch prior
+    /// origin sibling entries onto the new document).
+    fn loaded_back(
+        &mut self,
+        item: u64,
+        url: String,
+        document: u64,
+        committed_origin: Option<url::Origin>,
+    ) {
+        let (before_document, same_origin) = {
+            let entry = self.item(item);
+            let same = entry
+                .origin
+                .as_ref()
+                .zip(committed_origin.as_ref())
+                .is_some_and(|(previous, current)| previous == current);
+            (entry.document, same)
+        };
+        if same_origin && before_document != 0 {
             for other in self.items.values_mut() {
-                if other.document == before {
+                if other.document == before_document {
                     other.document = document;
                 }
             }
         }
-        self.loaded_again(item, url, document);
+        self.loaded_again(item, url, document, committed_origin);
     }
 
     /// `item`'s frame has its document again, a new one: the entries that
-    /// have it have it.
+    /// have it have it. When the committed origin changed, prior
+    /// origin-bound history state is cleared and the item adopts the new
+    /// authoritative origin.
     #[expect(
         clippy::expect_used,
         reason = "every item an entry's place names is in `items` (`new_item` puts it there, \
                   `sweep` drops only those no place names)"
     )]
-    fn loaded_again(&mut self, item: u64, url: String, document: u64) {
+    fn loaded_again(
+        &mut self,
+        item: u64,
+        url: String,
+        document: u64,
+        committed_origin: Option<url::Origin>,
+    ) {
         let item = self.items.get_mut(&item).expect("an entry's");
+        let same_origin = item
+            .origin
+            .as_ref()
+            .zip(committed_origin.as_ref())
+            .is_some_and(|(previous, current)| previous == current);
         item.url = url;
         item.document = document;
+        if !same_origin {
+            item.saved = None;
+            item.origin = committed_origin;
+        }
     }
 
     /// A new entry after the current one; the ones forward of it go.
@@ -1485,6 +1636,7 @@ mod tests {
             false,
             Some(vec![1].into()),
         );
+        let root_origin = tree.origin(root_node).cloned().expect("root origin");
         let root = |controller: &NavigationController, index| {
             controller.entry(index).expect("an entry").root().clone()
         };
@@ -1492,8 +1644,11 @@ mod tests {
             (root(&controller, 0).document, root(&controller, 1).document),
             (1, 1)
         );
-        assert_eq!(root(&controller, 1).state, Some(vec![1].into()));
-        assert!(root(&controller, 1).manual_scroll_restoration);
+        assert_eq!(
+            root(&controller, 1).state_for(&root_origin),
+            Some(&vec![1].into())
+        );
+        assert!(root(&controller, 1).manual_scroll_restoration_for(&root_origin));
         assert_eq!(document(&controller, 0), document(&controller, 1));
         controller.did_commit_same_document(
             &tree,
@@ -1503,10 +1658,16 @@ mod tests {
             Some(vec![2].into()),
         );
         assert_eq!(urls(&controller), ["a", "a#y"]);
-        assert_eq!(root(&controller, 1).state, Some(vec![2].into()));
+        assert_eq!(
+            root(&controller, 1).state_for(&root_origin),
+            Some(&vec![2].into())
+        );
         commit(&mut controller, &tree, 2, NavigationType::Reload, "a#y");
         assert_eq!(root(&controller, 1).document, 2);
-        assert_eq!(root(&controller, 1).state, Some(vec![2].into()));
+        assert_eq!(
+            root(&controller, 1).state_for(&root_origin),
+            Some(&vec![2].into())
+        );
         assert_ne!(document(&controller, 0), document(&controller, 1));
         assert_eq!(document(&controller, 1), 2);
         assert_eq!(controller.offset_and_length(), (1, 2));
@@ -1525,7 +1686,11 @@ mod tests {
         commit(&mut controller, &tree, 3, NavigationType::NewEntry, "b");
         let b = root(&controller, 2);
         assert_eq!(
-            (b.document, b.state.clone(), b.manual_scroll_restoration),
+            (
+                b.document,
+                b.state_for(&root_origin).cloned(),
+                b.manual_scroll_restoration_for(&root_origin)
+            ),
             (3, None, false)
         );
     }
@@ -1721,20 +1886,25 @@ mod tests {
         assert_eq!(item(&controller, 0, "two"), item(&controller, 1, "two"));
         assert_eq!(item(&controller, 0, ""), item(&controller, 1, ""));
         // Frame 2's state changes in both.
+        let n2_origin = tree.origin(n2).cloned().expect("n2 origin");
+        let root_origin = tree.origin(tree.root()).cloned().expect("root origin");
         controller.set_manual_scroll_restoration(&tree, n2, true);
-        let manual = |controller: &NavigationController, index: usize, name| {
-            controller
-                .entry(index)
-                .and_then(|e| e.frame(name))
-                .is_some_and(|i| i.manual_scroll_restoration)
-        };
-        assert!(manual(&controller, 0, "two") && manual(&controller, 1, "two"));
-        assert!(!manual(&controller, 1, ""));
+        let manual =
+            |controller: &NavigationController, index: usize, name, origin: &url::Origin| {
+                controller
+                    .entry(index)
+                    .and_then(|e| e.frame(name))
+                    .is_some_and(|i| i.manual_scroll_restoration_for(origin))
+            };
+        assert!(
+            manual(&controller, 0, "two", &n2_origin) && manual(&controller, 1, "two", &n2_origin)
+        );
+        assert!(!manual(&controller, 1, "", &root_origin));
         // A replacement, and a reload: the place, the entry kept. A reload
         // keeps the item and its state.
         commit_child(&mut controller, &tree, n2, 7, NavigationType::Reload, "two");
         assert_eq!(item(&controller, 1, "two"), item(&controller, 0, "two"));
-        assert!(manual(&controller, 1, "two"));
+        assert!(manual(&controller, 1, "two", &n2_origin));
         // Frame 1's reload: frame 3's place goes with its document.
         commit_child(
             &mut controller,
@@ -1808,9 +1978,15 @@ mod tests {
         let frame = |controller: &NavigationController, index: usize, name: &str| {
             controller.entry(index).and_then(|e| e.frame(name).cloned())
         };
+        let n1_origin = tree.origin(n1).cloned().expect("n1 origin");
+        let n2_origin = tree.origin(n2).cloned().expect("n2 origin");
         let two = frame(&controller, 0, "two").expect("placed");
         assert_eq!(
-            (two.url.as_str(), two.document, two.state),
+            (
+                two.url.as_str(),
+                two.document,
+                two.state_for(&n2_origin).cloned()
+            ),
             ("about:blank#x", 0, Some(vec![2].into()))
         );
         commit_child(
@@ -1838,8 +2014,8 @@ mod tests {
             (
                 one.url.as_str(),
                 one.document,
-                one.state,
-                one.manual_scroll_restoration
+                one.state_for(&n1_origin).cloned(),
+                one.manual_scroll_restoration_for(&n1_origin)
             ),
             ("one#y", 2, Some(vec![1].into()), true)
         );
@@ -2311,5 +2487,194 @@ mod tests {
             controller.kept_post_data(&tree, root, 8, "https://a.test/post"),
             Some((small, Some("https://a.test".to_owned())))
         );
+    }
+
+    fn commit_origin(
+        controller: &mut NavigationController,
+        tree: &mut FrameTree,
+        frame: FrameTreeNodeId,
+        id: u64,
+        kind: NavigationType,
+        url: &str,
+        origin: url::Origin,
+    ) {
+        let local = tree.host(frame).expect("host").local_token;
+        tree.committing_on(
+            frame,
+            local,
+            id,
+            url,
+            crate::frame_tree::CommittedOrigin {
+                origin: origin.clone(),
+                local: false,
+            },
+            protocol::sandbox::SandboxFlags::NONE,
+            PolicyContainer::default(),
+        );
+        let _ = tree.did_commit(frame, id, url);
+        controller.did_start(id, frame, kind);
+        controller.committing_origin(id, origin);
+        controller.did_commit(tree, frame, id, url.into());
+    }
+
+    #[test]
+    fn cross_origin_redirect_on_back_and_reload_clears_state_and_splits_siblings() {
+        let mut tree = new_tree();
+        let root = tree.root();
+        let mut controller = NavigationController::default();
+        let origin_a = url::Url::parse("https://a.test/").unwrap().origin();
+        let origin_b = url::Url::parse("https://b.test/").unwrap().origin();
+        let origin_c = url::Url::parse("https://c.test/").unwrap().origin();
+
+        // Site A commits entry 0, sets manual scroll restoration and state,
+        // then pushes a sibling same-document entry 1 with secret state.
+        commit_origin(
+            &mut controller,
+            &mut tree,
+            root,
+            1,
+            NavigationType::NewEntry,
+            "https://a.test/start",
+            origin_a.clone(),
+        );
+        controller.set_manual_scroll_restoration(&tree, root, true);
+        controller.did_commit_same_document(
+            &tree,
+            root,
+            "https://a.test/start".into(),
+            true,
+            Some(vec![10].into()),
+        );
+        controller.did_commit_same_document(
+            &tree,
+            root,
+            "https://a.test/pushed".into(),
+            false,
+            Some(vec![20].into()),
+        );
+        assert_eq!(document(&controller, 0), 1);
+        assert_eq!(document(&controller, 1), 1);
+
+        // Navigate away to Site C (entry 2).
+        commit_origin(
+            &mut controller,
+            &mut tree,
+            root,
+            2,
+            NavigationType::NewEntry,
+            "https://c.test/",
+            origin_c,
+        );
+
+        // Starting history.go(-2) to entry 0 wraps state inside OriginBound(A):
+        // HistoryEntryParams itself carries no state, and unwrapping for B yields None.
+        let (wire_params, saved) =
+            controller.entry_params_with_saved(&tree, root, NavigationType::HistoryIndex(0));
+        assert_eq!(wire_params.state, None);
+        assert!(!wire_params.manual_scroll_restoration);
+        let saved = saved.expect("entry 0 has origin-bound state");
+        assert!(saved.as_for_origin(&origin_b).is_none());
+        assert_eq!(
+            saved.as_for_origin(&origin_a).and_then(|s| s.state.clone()),
+            Some(vec![10].into())
+        );
+
+        // Entry 0 redirects cross-origin to Site B on back traversal.
+        commit_origin(
+            &mut controller,
+            &mut tree,
+            root,
+            3,
+            NavigationType::HistoryIndex(0),
+            "https://b.test/landed",
+            origin_b.clone(),
+        );
+        // Entry 0's old state is cleared and its origin becomes B.
+        let entry0 = controller.entry(0).expect("entry 0").root();
+        assert_eq!(entry0.origin(), Some(&origin_b));
+        assert_eq!(entry0.state_for(&origin_a), None);
+        assert_eq!(entry0.state_for(&origin_b), None);
+        assert!(!entry0.manual_scroll_restoration_for(&origin_a));
+        assert!(!entry0.manual_scroll_restoration_for(&origin_b));
+        // Sibling entry 1 MUST keep its old document sequence number (1), NOT
+        // be rewritten to B's document (3), so forward() cannot run as
+        // CommitSameDocumentNavigation inside B's renderer.
+        assert_eq!(document(&controller, 0), 3);
+        assert_eq!(document(&controller, 1), 1);
+        assert_eq!(
+            controller.frames_to_navigate(&tree, 1, |_| None),
+            vec![(root, HistoryLoad::DifferentDocument)]
+        );
+        // Reloading Site B at entry 0 sees no state.
+        let (_, reload_saved) =
+            controller.entry_params_with_saved(&tree, root, NavigationType::Reload);
+        assert!(reload_saved.is_none());
+
+        // Also test direct reload redirecting cross-origin (entry 1 -> origin B).
+        commit_origin(
+            &mut controller,
+            &mut tree,
+            root,
+            4,
+            NavigationType::HistoryIndex(1),
+            "https://a.test/pushed",
+            origin_a.clone(),
+        );
+        assert_eq!(
+            controller
+                .entry(1)
+                .unwrap()
+                .root()
+                .state_for(&origin_a)
+                .cloned(),
+            Some(vec![20].into())
+        );
+        commit_origin(
+            &mut controller,
+            &mut tree,
+            root,
+            5,
+            NavigationType::Reload,
+            "https://b.test/reloaded",
+            origin_b.clone(),
+        );
+        let entry1 = controller.entry(1).expect("entry 1").root();
+        assert_eq!(entry1.origin(), Some(&origin_b));
+        assert_eq!(entry1.state_for(&origin_a), None);
+        assert_eq!(entry1.state_for(&origin_b), None);
+        assert!(!entry1.manual_scroll_restoration_for(&origin_b));
+
+        // Reloading into a fresh opaque origin (error page / sandboxed frame)
+        // also clears prior state.
+        commit_origin(
+            &mut controller,
+            &mut tree,
+            root,
+            6,
+            NavigationType::NewEntry,
+            "https://a.test/err",
+            origin_a.clone(),
+        );
+        controller.did_commit_same_document(
+            &tree,
+            root,
+            "https://a.test/err".into(),
+            true,
+            Some(vec![30].into()),
+        );
+        let opaque = url::Origin::new_opaque();
+        commit_origin(
+            &mut controller,
+            &mut tree,
+            root,
+            7,
+            NavigationType::Reload,
+            "https://a.test/err",
+            opaque.clone(),
+        );
+        let err_entry = controller.entry(2).expect("entry 2").root();
+        assert_eq!(err_entry.origin(), Some(&opaque));
+        assert_eq!(err_entry.state_for(&origin_a), None);
+        assert_eq!(err_entry.state_for(&opaque), None);
     }
 }

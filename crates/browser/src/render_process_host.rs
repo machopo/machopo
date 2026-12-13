@@ -39,6 +39,8 @@ use renderer::{
 use crate::StoragePartition;
 use crate::bad_message::BadMessageReason;
 use crate::font_data_service::{FontDataService, FontRequest, SERVES_SYSTEM_FONTS};
+use crate::navigation_controller::SavedHistoryState;
+use crate::origin_bound::{OriginBound, RedirectChain};
 use crate::site_info::SiteInfo;
 
 /// A renderer process to start: its command, and what its starter gives
@@ -1639,7 +1641,7 @@ impl RenderProcessHost {
     /// to `init.local_root`.
     pub fn create_local_root(&self, init: LocalRootInit) -> RendererHandle {
         #[cfg(test)]
-        notify_create_local_root_for_testing(init.frame_sink_id);
+        notify_create_local_root_for_testing(&init);
         let handle = self.add_local_root_sink(init.local_root, init.frame_sink_id);
         self.send_process(RendererMsg::CreateLocalRoot {
             local_root: init.local_root,
@@ -2330,7 +2332,7 @@ impl Drop for RenderProcessHost {
 pub(crate) struct CommitParams {
     begin_id: Option<u64>,
     history: HistoryEntryParams,
-    history_blobs: Option<crate::storage_partition::ResolvedBlobs>,
+    saved_history: Option<OriginBound<SavedHistoryState>>,
     /// When the navigation started (`NavigationRequest`'s
     /// `navigation_start`).
     navigation_start: ipc::TimeTicks,
@@ -2379,6 +2381,9 @@ pub(crate) struct CommittedDocument {
     /// What its load took; none for a page of the browser's own or an
     /// error page.
     pub(crate) loaded: Option<NavigationLoad>,
+    /// Redirect chain followed before this document's response, summarized
+    /// against the final committed origin inside `WebContents::commit`.
+    pub(crate) redirects: RedirectChain,
     /// The browser's error page for `url`.
     pub(crate) error_page: bool,
     /// Its policy container: its response's (a top-level document's
@@ -2414,6 +2419,7 @@ impl CommittedDocument {
             body: markup.into(),
             body_pipe: None,
             loaded: None,
+            redirects: RedirectChain::default(),
             error_page: false,
             policy_container: net::policy_container::PolicyContainer::default(),
             origin_agent_cluster_header: net::origin_agent_cluster::OriginAgentClusterValue::Absent,
@@ -2492,7 +2498,7 @@ impl CommitParams {
         Self {
             begin_id,
             history,
-            history_blobs: None,
+            saved_history: None,
             navigation_start,
             navigation_type,
             paint_holding: true,
@@ -2508,17 +2514,32 @@ impl CommitParams {
         }
     }
 
-    /// Attaches browser-owned `Blob` / `File` entries for `self.history` until
-    /// commit exports them to the chosen target renderer.
-    pub(crate) fn set_history_blobs(
-        &mut self,
-        blobs: Option<crate::storage_partition::ResolvedBlobs>,
-    ) {
-        self.history_blobs = blobs;
+    /// Attaches origin-bound saved history state (`history.state`, resolved
+    /// `Blob` / `File` entries, and scroll restoration mode) until commit
+    /// filters it against the final authoritative committed origin.
+    pub(crate) fn set_saved_history(&mut self, saved: Option<OriginBound<SavedHistoryState>>) {
+        self.saved_history = saved;
     }
 
-    pub(crate) fn take_history_blobs(&mut self) -> Option<crate::storage_partition::ResolvedBlobs> {
-        self.history_blobs.take()
+    /// Unwraps and applies `saved_history` onto `self.history` iff its
+    /// authoring origin matches `origin`, returning any resolved blobs to
+    /// export. On mismatch (cross-origin redirect, error page, newly sandboxed
+    /// opaque origin), resets `history.state`, `history.blobs`, and
+    /// `manual_scroll_restoration` to defaults and returns `None`.
+    pub(crate) fn apply_saved_history_for_origin(
+        &mut self,
+        origin: &url::Origin,
+    ) -> Option<crate::storage_partition::ResolvedBlobs> {
+        self.history.state = None;
+        self.history.blobs.clear();
+        self.history.manual_scroll_restoration = false;
+        let saved = self
+            .saved_history
+            .take()
+            .and_then(|bound| bound.into_for_origin(origin))?;
+        self.history.state = saved.state;
+        self.history.manual_scroll_restoration = saved.manual_scroll_restoration;
+        saved.blobs
     }
 
     pub(crate) fn set_history_blobs_wire(&mut self, blobs: Vec<protocol::blob::SerializedBlob>) {
@@ -7934,7 +7955,7 @@ pub(crate) mod tests {
 }
 
 #[cfg(test)]
-type CreateLocalRootObserver = Box<dyn FnMut(FrameSinkId)>;
+type CreateLocalRootObserver = Box<dyn FnMut(&LocalRootInit)>;
 
 #[cfg(test)]
 thread_local! {
@@ -7943,25 +7964,25 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn notify_create_local_root_for_testing(sink: FrameSinkId) {
+fn notify_create_local_root_for_testing(init: &LocalRootInit) {
     ON_CREATE_LOCAL_ROOT_FOR_TESTING.with(|slot| {
         if let Ok(mut guard) = slot.try_borrow_mut()
             && let Some(cb) = guard.as_mut()
         {
-            cb(sink);
+            cb(init);
         }
     });
 }
 
 /// Thread-local observer fired immediately before [`RenderProcessHost::create_local_root`]
 /// sends `RendererMsg::CreateLocalRoot`, allowing unit tests to verify causal
-/// ordering against prior `VizMsg` sends without timing races.
+/// ordering against prior `VizMsg` sends and inspect replicated init fields.
 #[cfg(test)]
 pub(crate) struct CreateLocalRootObserverGuard;
 
 #[cfg(test)]
 impl CreateLocalRootObserverGuard {
-    pub(crate) fn install(cb: impl FnMut(FrameSinkId) + 'static) -> Self {
+    pub(crate) fn install(cb: impl FnMut(&LocalRootInit) + 'static) -> Self {
         ON_CREATE_LOCAL_ROOT_FOR_TESTING.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(cb));
         });
