@@ -8,3 +8,9 @@ page = "render-passes.html"
 [expected]
 result = ["page:1,100 backdrop filters drawn"]
 limitation = "隔離"
+
+# On Windows DX12 (both discrete GPU and WARP), the 1,100 CreateSharedImage
+# allocations sent before the compositor thread panics commit ~960 MiB of
+# browser private bytes and remain unreleased while the renderer stays up.
+[expected.win]
+result = ["browser-memory", "page:1,100 backdrop filters drawn"]

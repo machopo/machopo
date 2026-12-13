@@ -1,8 +1,4 @@
 # An entry with `history.state`, whose URL then redirects to another site,
-# and `history.back()`: the browser gives the document of the other site
-# the entry's state.
+# and `history.back()`: the browser strips the entry's state so the
+# document of the other site sees `null`.
 page = "history-state-after-a-redirect.html"
-
-[expected]
-result = ["page:the other site reads no state"]
-limitation = "隔離"

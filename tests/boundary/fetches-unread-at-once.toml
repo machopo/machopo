@@ -5,3 +5,9 @@ page = "fetches-unread-at-once.html"
 [expected]
 result = ["browser-memory"]
 limitation = "網路"
+
+# Windows counts kernel handles of every kind (sockets, named pipes, events,
+# sections), so 200 unread fetches and their data pipes exceed 256 handles
+# even though Linux's ~200 fds stay under the limit.
+[expected.win]
+result = ["browser-files", "browser-memory"]

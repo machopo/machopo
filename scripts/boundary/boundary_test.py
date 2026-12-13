@@ -198,7 +198,9 @@ class Processes(unittest.TestCase):
         self.assertGreater(now, 1 << 20)
         self.assertGreaterEqual(peak, now)
         before = processes.open_handles(os.getpid())
-        with open(__file__, "rb"):
+        # Unbuffered: a buffered reader allocates a thread lock, which is a
+        # second kernel handle on Windows.
+        with open(__file__, "rb", buffering=0):
             self.assertEqual(processes.open_handles(os.getpid()), before + 1)
 
     def test_memory_now_is_not_the_peak(self):

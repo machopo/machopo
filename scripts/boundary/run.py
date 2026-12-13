@@ -161,6 +161,11 @@ def run(scenario: suite.Scenario, kind: str, binary: Path | None, server: Server
 
             pipe.call("Target.setDiscoverTargets", {"discover": True})
             tab, session = attach_to_tab(pipe)
+            # Draw the initial empty tab once before taking the baseline: Viz
+            # initializes the process-wide GPU device (and platform driver, e.g.
+            # DX12 on Windows) lazily on the first frame, which is one-time
+            # startup cost rather than growth caused by the scenario.
+            pipe.call("Page.captureScreenshot", {}, session, timeout=15)
             pids, renderers = browser.processes(([browser.pid], []))
             start = browser.memory(pids) or 0
             start_files = browser.open_files(pids)

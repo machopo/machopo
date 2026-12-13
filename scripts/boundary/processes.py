@@ -94,8 +94,23 @@ def windows_open_process(pid: int):
     from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
-    return kernel32, kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+    process = kernel32.OpenProcess(0x1000 | 0x0010_0000, False, pid)
+    if not process:
+        return kernel32, None
+    # Windows keeps an exited process's counters readable while any handle to
+    # it (such as a parent's Popen) stays open; treat exited processes as gone.
+    wait_timeout = 0x0000_0102
+    if kernel32.WaitForSingleObject(process, 0) != wait_timeout:
+        kernel32.CloseHandle(process)
+        return kernel32, None
+    return kernel32, process
 
 
 def windows_memory_counter(pid: int, name: str) -> int | None:
@@ -112,6 +127,10 @@ def windows_memory_counter(pid: int, name: str) -> int | None:
     if not process:
         return None
     try:
+        kernel32.K32GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCounters), wintypes.DWORD,
+        ]
+        kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
         counters = ProcessMemoryCounters()
         counters.cb = ctypes.sizeof(counters)
         if not kernel32.K32GetProcessMemoryInfo(process, ctypes.byref(counters), counters.cb):
@@ -128,6 +147,8 @@ def windows_handle_count(pid: int) -> int | None:
     if not process:
         return None
     try:
+        kernel32.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetProcessHandleCount.restype = wintypes.BOOL
         count = wintypes.DWORD()
         if not kernel32.GetProcessHandleCount(process, ctypes.byref(count)):
             return None
@@ -180,8 +201,18 @@ class Job:
         job_memory, kill_on_close = 0x200, 0x2000  # JOB_OBJECT_LIMIT_JOB_MEMORY, ..._KILL_ON_JOB_CLOSE
         extended_limit_information = 9
         self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         self.kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        self.kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         self.kernel32.OpenProcess.restype = wintypes.HANDLE
+        self.kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        self.kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        self.kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        self.kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        self.kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.kernel32.CloseHandle.restype = wintypes.BOOL
         self.handle = self.kernel32.CreateJobObjectW(None, None)
         if not self.handle:
             raise OSError(ctypes.get_last_error(), "CreateJobObjectW")

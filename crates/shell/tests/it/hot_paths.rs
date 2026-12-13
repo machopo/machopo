@@ -94,6 +94,21 @@ enum Edge<'a> {
     Snapped { mark: &'a str, snap: &'a str },
 }
 
+/// Normalizes platform-dependent OS thread names reported by Perfetto:
+/// Linux truncates thread names to 15 bytes (`TASK_COMM_LEN - 1`) and names
+/// the unnamed browser main thread after the executable (`machopo`), whereas
+/// Windows and macOS keep full names (and report `main` or an empty name for
+/// the browser's main thread).
+fn canonical_thread(name: &str) -> &str {
+    match name {
+        "Chrome_ChildIOT" => "Chrome_ChildIOThread",
+        "DedicatedWorker" => "DedicatedWorker thread",
+        "VizCompositorTh" => "VizCompositorThread",
+        "" | "machopo" => "main",
+        other => other,
+    }
+}
+
 /// What the traces machopo wrote beside `file` (the browser's, and each
 /// renderer process's) have between `from` and `to`: each counted slice
 /// that begins there. The automation's own messages (`WebDriver…`,
@@ -146,8 +161,10 @@ fn between(file: &Path, from: Edge<'_>, to: Edge<'_>) -> Counted {
             let thread = event
                 .track
                 .and_then(|track| trace.tracks.get(&track))
-                .and_then(|track| track.thread.clone())
-                .unwrap_or_default();
+                .and_then(|track| track.thread.as_deref())
+                .map(canonical_thread)
+                .unwrap_or("main")
+                .to_owned();
             *counted
                 .slices
                 .entry((event.name.clone(), thread))
@@ -276,11 +293,11 @@ fn a_small_script() {
         counted.lines(false, KIB),
         [
             "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
-            "1 Receive RendererMsg::ResourceResponse [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::ResourceResponse [Chrome_ChildIOThread]",
             "1 Receive RendererMsg::ResourceResponse [CrRendererMain]",
             "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
             "1 Send RendererMsg::ResourceResponse [NetworkService]",
-            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOT]",
+            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
             "1 KiB ipc::CopyToFrame [NetworkService]",
             "1 KiB ipc::CopyToMessage [NetworkService]",
         ]
@@ -330,11 +347,11 @@ fn a_large_script() {
         counted.lines(false, MIB),
         [
             "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
-            "1 Receive RendererMsg::ResourceResponse [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::ResourceResponse [Chrome_ChildIOThread]",
             "1 Receive RendererMsg::ResourceResponse [CrRendererMain]",
             "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
             "1 Send RendererMsg::ResourceResponse [NetworkService]",
-            "1 MiB ipc::CopyFromRegion [Chrome_ChildIOT]",
+            "1 MiB ipc::CopyFromRegion [Chrome_ChildIOThread]",
             "1 MiB ipc::CopyToRegion [NetworkService]",
         ]
     );
@@ -370,14 +387,14 @@ fn a_streamed_body() {
         counted.lines(false, MIB),
         [
             "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
-            "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOThread]",
             "1 Receive RendererMsg::ResourceComplete [CrRendererMain]",
-            "1 Receive RendererMsg::ResourceResponseHead [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::ResourceResponseHead [Chrome_ChildIOThread]",
             "1 Receive RendererMsg::ResourceResponseHead [CrRendererMain]",
             "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
             "1 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
-            "1 MiB ipc::CopyFromMessage [Chrome_ChildIOT]",
+            "1 MiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
             "1 MiB ipc::CopyToFrame [Chrome_IOThread]",
             "1 MiB ipc::CopyToMessage [Chrome_IOThread]",
         ]
@@ -411,7 +428,7 @@ fn a_cookie_read_and_written() {
         counted.lines(false, KIB),
         [
             "1 Receive RendererHostMsg::GetCookies [Chrome_IOThread]",
-            "1 Receive RendererMsg::Cookies [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::Cookies [Chrome_ChildIOThread]",
             "1 Send RendererHostMsg::GetCookies [CrRendererMain]",
             "1 Send RendererMsg::Cookies [NetworkService]",
             "1 SyncCall [CrRendererMain]",
@@ -451,7 +468,7 @@ fn cookies_enabled() {
         counted.lines(false, KIB),
         [
             "1 Receive RendererHostMsg::CookiesEnabled [Chrome_IOThread]",
-            "1 Receive RendererMsg::CookiesEnabled [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::CookiesEnabled [Chrome_ChildIOThread]",
             "1 Send RendererHostMsg::CookiesEnabled [CrRendererMain]",
             "1 Send RendererMsg::CookiesEnabled [NetworkService]",
             "1 SyncCall [CrRendererMain]",
@@ -481,8 +498,8 @@ fn a_storage_areas_first_use() {
         counted.lines(false, KIB),
         [
             "1 Receive RendererHostMsg::OpenStorageArea [Chrome_IOThread]",
-            "1 Receive RendererHostMsg::OpenStorageArea [machopo]",
-            "1 Receive RendererMsg::StorageAreaOpened [Chrome_ChildIOT]",
+            "1 Receive RendererHostMsg::OpenStorageArea [main]",
+            "1 Receive RendererMsg::StorageAreaOpened [Chrome_ChildIOThread]",
             "1 Send RendererHostMsg::OpenStorageArea [CrRendererMain]",
             "1 Send RendererMsg::StorageAreaOpened [LocalStorage]",
             "1 SyncCall [CrRendererMain]",
@@ -493,7 +510,7 @@ fn a_storage_areas_first_use() {
         counted.lines(false, KIB),
         [
             "1 Receive RendererHostMsg::OpenStorageArea [Chrome_IOThread]",
-            "1 Receive RendererHostMsg::OpenStorageArea [machopo]",
+            "1 Receive RendererHostMsg::OpenStorageArea [main]",
             "1 Send RendererHostMsg::OpenStorageArea [CrRendererMain]",
             "1 Send RendererMsg::StorageAreaOpened [LocalStorage]",
             "1 SyncCall [CrRendererMain]",
@@ -518,11 +535,11 @@ fn a_sync_xhr() {
         counted.lines(false, KIB),
         [
             "1 Receive RendererHostMsg::FetchResourceSync [Chrome_IOThread]",
-            "1 Receive RendererMsg::SyncResourceResponse [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::SyncResourceResponse [Chrome_ChildIOThread]",
             "1 Send RendererHostMsg::FetchResourceSync [CrRendererMain]",
             "1 Send RendererMsg::SyncResourceResponse [NetworkService]",
             "1 SyncCall [CrRendererMain]",
-            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOT]",
+            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
             "1 KiB ipc::CopyToFrame [NetworkService]",
             "1 KiB ipc::CopyToMessage [NetworkService]",
         ]
@@ -566,10 +583,10 @@ fn a_window_opened() {
         waited(counted),
         [
             "1 Receive RendererHostMsg::CreateNewWindow [Chrome_IOThread]",
-            "1 Receive RendererHostMsg::CreateNewWindow [machopo]",
-            "1 Receive RendererMsg::NewWindowCreated [Chrome_ChildIOT]",
+            "1 Receive RendererHostMsg::CreateNewWindow [main]",
+            "1 Receive RendererMsg::NewWindowCreated [Chrome_ChildIOThread]",
             "1 Send RendererHostMsg::CreateNewWindow [CrRendererMain]",
-            "1 Send RendererMsg::NewWindowCreated [machopo]",
+            "1 Send RendererMsg::NewWindowCreated [main]",
             "1 SyncCall [CrRendererMain]",
         ]
     );
@@ -578,9 +595,9 @@ fn a_window_opened() {
         waited(counted),
         [
             "1 Receive RendererHostMsg::CreateNewWindow [Chrome_IOThread]",
-            "1 Receive RendererHostMsg::CreateNewWindow [machopo]",
+            "1 Receive RendererHostMsg::CreateNewWindow [main]",
             "1 Send RendererHostMsg::CreateNewWindow [CrRendererMain]",
-            "1 Send RendererMsg::NewWindowCreated [machopo]",
+            "1 Send RendererMsg::NewWindowCreated [main]",
             "1 SyncCall [CrRendererMain]",
         ]
     );
@@ -728,15 +745,15 @@ fn a_workers_imported_script() {
         [
             "1 Receive RendererHostMsg::DedicatedWorkerCreated [Chrome_IOThread]",
             "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
-            "1 Receive RendererMsg::DedicatedWorkerScript [Chrome_ChildIOT]",
-            "1 Receive RendererMsg::DedicatedWorkerScript [DedicatedWorker]",
-            "1 Receive RendererMsg::ResourceResponse [Chrome_ChildIOT]",
+            "1 Receive RendererMsg::DedicatedWorkerScript [Chrome_ChildIOThread]",
+            "1 Receive RendererMsg::DedicatedWorkerScript [DedicatedWorker thread]",
+            "1 Receive RendererMsg::ResourceResponse [Chrome_ChildIOThread]",
             "1 Send RendererHostMsg::DedicatedWorkerCreated [CrRendererMain]",
-            "1 Send RendererHostMsg::FetchResource [DedicatedWorker]",
+            "1 Send RendererHostMsg::FetchResource [DedicatedWorker thread]",
             "1 Send RendererMsg::DedicatedWorkerScript [NetworkService]",
             "1 Send RendererMsg::ResourceResponse [NetworkService]",
-            "1 SyncCall [DedicatedWorker]",
-            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOT]",
+            "1 SyncCall [DedicatedWorker thread]",
+            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
             "1 KiB ipc::CopyToFrame [NetworkService]",
             "1 KiB ipc::CopyToMessage [NetworkService]",
         ]
@@ -747,12 +764,12 @@ fn a_workers_imported_script() {
         [
             "1 Receive RendererHostMsg::DedicatedWorkerCreated [Chrome_IOThread]",
             "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
-            "1 Receive RendererMsg::DedicatedWorkerScript [DedicatedWorker]",
+            "1 Receive RendererMsg::DedicatedWorkerScript [DedicatedWorker thread]",
             "1 Send RendererHostMsg::DedicatedWorkerCreated [CrRendererMain]",
-            "1 Send RendererHostMsg::FetchResource [DedicatedWorker]",
+            "1 Send RendererHostMsg::FetchResource [DedicatedWorker thread]",
             "1 Send RendererMsg::DedicatedWorkerScript [NetworkService]",
             "1 Send RendererMsg::ResourceResponse [NetworkService]",
-            "1 SyncCall [DedicatedWorker]",
+            "1 SyncCall [DedicatedWorker thread]",
         ]
     );
 }
@@ -793,14 +810,14 @@ fn a_workers_fetch() {
         counted.lines(false, KIB),
         [
             "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
-            "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOT]",
-            "1 Receive RendererMsg::ResourceComplete [DedicatedWorker]",
-            "1 Receive RendererMsg::ResourceResponseHead [Chrome_ChildIOT]",
-            "1 Receive RendererMsg::ResourceResponseHead [DedicatedWorker]",
-            "1 Send RendererHostMsg::FetchResource [DedicatedWorker]",
+            "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOThread]",
+            "1 Receive RendererMsg::ResourceComplete [DedicatedWorker thread]",
+            "1 Receive RendererMsg::ResourceResponseHead [Chrome_ChildIOThread]",
+            "1 Receive RendererMsg::ResourceResponseHead [DedicatedWorker thread]",
+            "1 Send RendererHostMsg::FetchResource [DedicatedWorker thread]",
             "1 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
-            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOT]",
+            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
             "1 KiB ipc::CopyToFrame [Chrome_IOThread]",
             "1 KiB ipc::CopyToMessage [Chrome_IOThread]",
         ]
@@ -810,9 +827,9 @@ fn a_workers_fetch() {
         counted.lines(false, KIB),
         [
             "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
-            "1 Receive RendererMsg::ResourceComplete [DedicatedWorker]",
-            "1 Receive RendererMsg::ResourceResponseHead [DedicatedWorker]",
-            "1 Send RendererHostMsg::FetchResource [DedicatedWorker]",
+            "1 Receive RendererMsg::ResourceComplete [DedicatedWorker thread]",
+            "1 Receive RendererMsg::ResourceResponseHead [DedicatedWorker thread]",
+            "1 Send RendererHostMsg::FetchResource [DedicatedWorker thread]",
             "1 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
         ]
@@ -861,14 +878,14 @@ fn a_large_message_to_another_sites_frame() {
         counted.lines(false, MIB),
         [
             "2 Receive RendererHostMsg::RouteMessageEvent [Chrome_IOThread]",
-            "2 Receive RendererHostMsg::RouteMessageEvent [machopo]",
-            "2 Receive RendererMsg::PostMessageEvent [Chrome_ChildIOT]",
+            "2 Receive RendererHostMsg::RouteMessageEvent [main]",
+            "2 Receive RendererMsg::PostMessageEvent [Chrome_ChildIOThread]",
             "2 Receive RendererMsg::PostMessageEvent [CrRendererMain]",
             "2 Send RendererHostMsg::RouteMessageEvent [CrRendererMain]",
-            "2 Send RendererMsg::PostMessageEvent [machopo]",
+            "2 Send RendererMsg::PostMessageEvent [main]",
             "1 MiB ipc::CopyFromSharedBuffer [CrRendererMain]",
             "1 MiB ipc::CopyToRegion [CrRendererMain]",
-            "1 MiB ipc::CopyToRegion [machopo]",
+            "1 MiB ipc::CopyToRegion [main]",
         ]
     );
     let counted = count("large-message", THREADS, &routes, "/", MARKS, &body);
@@ -876,10 +893,10 @@ fn a_large_message_to_another_sites_frame() {
         counted.lines(false, MIB),
         [
             "2 Receive RendererHostMsg::RouteMessageEvent [Chrome_IOThread]",
-            "2 Receive RendererHostMsg::RouteMessageEvent [machopo]",
+            "2 Receive RendererHostMsg::RouteMessageEvent [main]",
             "2 Receive RendererMsg::PostMessageEvent [CrRendererMain]",
             "2 Send RendererHostMsg::RouteMessageEvent [CrRendererMain]",
-            "2 Send RendererMsg::PostMessageEvent [machopo]",
+            "2 Send RendererMsg::PostMessageEvent [main]",
             "1 MiB ipc::CopyFromSharedBuffer [CrRendererMain]",
         ]
     );
@@ -925,19 +942,19 @@ fn ten_frames() {
         counted.lines(true, TILES),
         [
             "10 Receive CompositorFrameSinkMsg::CreateSharedImage [Chrome_IOThread]",
-            "10 Receive CompositorFrameSinkMsg::CreateSharedImage [VizCompositorTh]",
+            "10 Receive CompositorFrameSinkMsg::CreateSharedImage [VizCompositorThread]",
             "10 Receive CompositorFrameSinkMsg::DestroySharedImage [Chrome_IOThread]",
-            "10 Receive CompositorFrameSinkMsg::DestroySharedImage [VizCompositorTh]",
+            "10 Receive CompositorFrameSinkMsg::DestroySharedImage [VizCompositorThread]",
             "10 Receive CompositorFrameSinkMsg::SubmitCompositorFrame [Chrome_IOThread]",
-            "10 Receive CompositorFrameSinkMsg::SubmitCompositorFrame [VizCompositorTh]",
-            "10 Receive CompositorMsg::BeginFrame [Chrome_ChildIOT]",
+            "10 Receive CompositorFrameSinkMsg::SubmitCompositorFrame [VizCompositorThread]",
+            "10 Receive CompositorMsg::BeginFrame [Chrome_ChildIOThread]",
             "10 Receive CompositorMsg::BeginFrame [Compositor]",
-            "10 Receive CompositorMsg::SharedImagePixelsReturned [Chrome_ChildIOT]",
+            "10 Receive CompositorMsg::SharedImagePixelsReturned [Chrome_ChildIOThread]",
             "10 Receive CompositorMsg::SharedImagePixelsReturned [Compositor]",
             "10 Send CompositorFrameSinkMsg::CreateSharedImage [Compositor]",
             "10 Send CompositorFrameSinkMsg::DestroySharedImage [Compositor]",
             "10 Send CompositorFrameSinkMsg::SubmitCompositorFrame [Compositor]",
-            "10 Send CompositorMsg::BeginFrame [VizCompositorTh]",
+            "10 Send CompositorMsg::BeginFrame [VizCompositorThread]",
             "10 Send CompositorMsg::SharedImagePixelsReturned [CrGpuMain]",
             "10 tiles ipc::CopyFromSharedBuffer [CrGpuMain]",
         ]
@@ -946,15 +963,15 @@ fn ten_frames() {
     assert_eq!(
         counted.lines(true, TILES),
         [
-            "10 Receive CompositorFrameSinkMsg::CreateSharedImage [VizCompositorTh]",
-            "10 Receive CompositorFrameSinkMsg::DestroySharedImage [VizCompositorTh]",
-            "10 Receive CompositorFrameSinkMsg::SubmitCompositorFrame [VizCompositorTh]",
+            "10 Receive CompositorFrameSinkMsg::CreateSharedImage [VizCompositorThread]",
+            "10 Receive CompositorFrameSinkMsg::DestroySharedImage [VizCompositorThread]",
+            "10 Receive CompositorFrameSinkMsg::SubmitCompositorFrame [VizCompositorThread]",
             "10 Receive CompositorMsg::BeginFrame [Compositor]",
             "10 Receive CompositorMsg::SharedImagePixelsReturned [Compositor]",
             "10 Send CompositorFrameSinkMsg::CreateSharedImage [Compositor]",
             "10 Send CompositorFrameSinkMsg::DestroySharedImage [Compositor]",
             "10 Send CompositorFrameSinkMsg::SubmitCompositorFrame [Compositor]",
-            "10 Send CompositorMsg::BeginFrame [VizCompositorTh]",
+            "10 Send CompositorMsg::BeginFrame [VizCompositorThread]",
             "10 Send CompositorMsg::SharedImagePixelsReturned [CrGpuMain]",
         ]
     );
@@ -987,15 +1004,15 @@ fn a_mouse_press() {
     assert_eq!(
         counted.lines(false, KIB),
         [
-            "1 Receive CompositorMsg::HandleInputEvent [Chrome_ChildIOT]",
+            "1 Receive CompositorMsg::HandleInputEvent [Chrome_ChildIOThread]",
             "1 Receive CompositorMsg::HandleInputEvent [Compositor]",
             "1 Receive RendererHostMsg::DidReceiveUserActivation [Chrome_IOThread]",
-            "1 Receive RendererHostMsg::DidReceiveUserActivation [machopo]",
+            "1 Receive RendererHostMsg::DidReceiveUserActivation [main]",
             "1 Receive RendererHostMsg::InputEventAck [Chrome_IOThread]",
-            "1 Receive RendererHostMsg::InputEventAck [machopo]",
+            "1 Receive RendererHostMsg::InputEventAck [main]",
             "1 Receive RendererHostMsg::UpdateUserActivationState [Chrome_IOThread]",
-            "1 Receive RendererHostMsg::UpdateUserActivationState [machopo]",
-            "1 Send CompositorMsg::HandleInputEvent [machopo]",
+            "1 Receive RendererHostMsg::UpdateUserActivationState [main]",
+            "1 Send CompositorMsg::HandleInputEvent [main]",
             "1 Send RendererHostMsg::DidReceiveUserActivation [CrRendererMain]",
             "1 Send RendererHostMsg::InputEventAck [Compositor]",
             "1 Send RendererHostMsg::UpdateUserActivationState [CrRendererMain]",
@@ -1007,15 +1024,41 @@ fn a_mouse_press() {
         [
             "1 Receive CompositorMsg::HandleInputEvent [Compositor]",
             "1 Receive RendererHostMsg::DidReceiveUserActivation [Chrome_IOThread]",
-            "1 Receive RendererHostMsg::DidReceiveUserActivation [machopo]",
+            "1 Receive RendererHostMsg::DidReceiveUserActivation [main]",
             "1 Receive RendererHostMsg::InputEventAck [Chrome_IOThread]",
-            "1 Receive RendererHostMsg::InputEventAck [machopo]",
+            "1 Receive RendererHostMsg::InputEventAck [main]",
             "1 Receive RendererHostMsg::UpdateUserActivationState [Chrome_IOThread]",
-            "1 Receive RendererHostMsg::UpdateUserActivationState [machopo]",
-            "1 Send CompositorMsg::HandleInputEvent [machopo]",
+            "1 Receive RendererHostMsg::UpdateUserActivationState [main]",
+            "1 Send CompositorMsg::HandleInputEvent [main]",
             "1 Send RendererHostMsg::DidReceiveUserActivation [CrRendererMain]",
             "1 Send RendererHostMsg::InputEventAck [Compositor]",
             "1 Send RendererHostMsg::UpdateUserActivationState [CrRendererMain]",
         ]
     );
+}
+
+#[test]
+fn canonical_thread_normalizes_platform_names() {
+    assert_eq!(canonical_thread("Chrome_ChildIOT"), "Chrome_ChildIOThread");
+    assert_eq!(
+        canonical_thread("Chrome_ChildIOThread"),
+        "Chrome_ChildIOThread"
+    );
+    assert_eq!(
+        canonical_thread("DedicatedWorker"),
+        "DedicatedWorker thread"
+    );
+    assert_eq!(
+        canonical_thread("DedicatedWorker thread"),
+        "DedicatedWorker thread"
+    );
+    assert_eq!(canonical_thread("VizCompositorTh"), "VizCompositorThread");
+    assert_eq!(
+        canonical_thread("VizCompositorThread"),
+        "VizCompositorThread"
+    );
+    assert_eq!(canonical_thread("machopo"), "main");
+    assert_eq!(canonical_thread("main"), "main");
+    assert_eq!(canonical_thread(""), "main");
+    assert_eq!(canonical_thread("CrRendererMain"), "CrRendererMain");
 }
