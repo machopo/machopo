@@ -100,7 +100,9 @@ pub fn delete(list: &mut HeaderList, name: &str) {
 pub fn set(list: &mut HeaderList, name: &str, value: &str) {
     match list.iter().position(|entry| matches_name(entry, name)) {
         Some(first) => {
-            value.clone_into(&mut list[first].1);
+            if let Some(entry) = list.get_mut(first) {
+                value.clone_into(&mut entry.1);
+            }
             let mut index = 0;
             list.retain(|entry| {
                 let keep = index <= first || !matches_name(entry, name);
@@ -133,8 +135,7 @@ pub fn sort_and_combine(list: &HeaderList) -> HeaderList {
             for value in values(list, &name) {
                 combined.push((name.clone(), value));
             }
-        } else {
-            let value = get(list, &name).expect("a name of the list");
+        } else if let Some(value) = get(list, &name) {
             combined.push((name, value));
         }
     }

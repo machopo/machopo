@@ -7,28 +7,9 @@
 //! one engine; the nearest is the browser's own MIME sniffing of a
 //! response's start (`net/base/mime_sniffer.cc`).
 
-// The browser's UI thread reads a response's start off the network with
-// this module's code: a panic in it ends every tab. Nothing here indexes.
-#![warn(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unreachable
-)]
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::indexing_slicing,
-        clippy::panic,
-        clippy::unreachable,
-        reason = "tests"
-    )
-)]
-
 use serde::{Deserialize, Serialize};
+
+use crate::MaxWireLen;
 
 /// How far `<meta charset>` and `<meta name="script">` are looked for.
 pub const PRESCAN_BYTES: usize = 1024;
@@ -36,7 +17,7 @@ pub const PRESCAN_BYTES: usize = 1024;
 /// The engine a renderer's documents' scripts run in. A renderer has one,
 /// made at its first document: a document of the other kind goes to
 /// another renderer, as one of another site does.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub enum ScriptEngineKind {
     #[default]
     JavaScript,

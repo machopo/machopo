@@ -863,6 +863,10 @@ fn deliver_connect(
 ) {
     if let Some(to_renderer) = to_renderer {
         let _ = ports.deliver_and_arrive(worker_renderer, &[port], || {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_renderer.send(
                 None,
                 RendererMsg::SharedWorkerConnect {

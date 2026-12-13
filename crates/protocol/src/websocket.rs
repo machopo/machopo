@@ -12,7 +12,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BigBuffer, WorkerToken};
+use crate::{BigBuffer, MaxWireLen, WorkerToken};
 
 /// Maximum live WebSocket connections permitted concurrently for a single
 /// renderer process (matches Chromium's `kMaxWebSocketsPerRenderProcess`).
@@ -40,7 +40,7 @@ pub const MAX_WEBSOCKET_CLOSE_REASON_BYTES: usize = 123;
 pub const MAX_WEBSOCKET_PROTOCOLS_BYTES: usize = 64 * 1024;
 
 /// RFC 6455 data message opcode exposed across IPC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub enum WebSocketMessageKind {
     Text,
     Binary,
@@ -49,31 +49,39 @@ pub enum WebSocketMessageKind {
 /// Renderer-to-browser WebSocket command authorized on the IO thread against
 /// the renderer's trusted `(loader, worker)` binding. Note that `Origin` is
 /// intentionally absent: the browser always supplies the authoritative origin.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
+#[wire_len(check_message_limit)]
 pub enum WebSocketHostRequest {
     /// Starts a WebSocket connection using the trusted security state bound to
     /// `(loader, worker)`.
+    /// @boundary size=legacy-unbounded; retain=ws-conn; auth=loader-origin
     Open {
         socket_id: u64,
         loader: u64,
         worker: Option<WorkerToken>,
+        #[wire_len(legacy_unbounded)]
         url: String,
+        #[wire_len(legacy_unbounded)]
         protocols: Vec<String>,
     },
     /// Appends a payload chunk (`data.len() <= WEBSOCKET_CHUNK_BYTES`) to the
     /// current outbound message. Every chunk consumes `data.len()` bytes from
     /// the outbound flow window until released by [`WebSocketClientEvent::SendAck`].
+    /// @boundary size=legacy-unbounded; retain=ws-conn; auth=renderer-scope
     SendChunk {
         socket_id: u64,
         kind: WebSocketMessageKind,
         fin: bool,
+        #[wire_len(legacy_unbounded)]
         data: BigBuffer,
     },
     /// Initiates the RFC 6455 closing handshake after previously queued
     /// outbound messages finish transmitting.
+    /// @boundary size=legacy-unbounded; retain=ws-conn; auth=renderer-scope
     Close {
         socket_id: u64,
         code: Option<u16>,
+        #[wire_len(legacy_unbounded)]
         reason: String,
     },
     /// Returns `bytes` of consumed inbound flow-control budget to the browser.
@@ -86,20 +94,26 @@ pub enum WebSocketHostRequest {
 
 /// Browser-to-renderer WebSocket lifecycle notification or inbound payload
 /// chunk.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
+#[wire_len(check_message_limit)]
 pub enum WebSocketClientEvent {
     /// The opening handshake succeeded (`101 Switching Protocols`).
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
     Opened {
         socket_id: u64,
+        #[wire_len(legacy_unbounded)]
         protocol: String,
+        #[wire_len(legacy_unbounded)]
         extensions: String,
     },
     /// Delivers a slice (`data.len() <= WEBSOCKET_CHUNK_BYTES`) of an inbound
     /// data message; `fin` marks the final slice of the message.
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
     MessageChunk {
         socket_id: u64,
         kind: WebSocketMessageKind,
         fin: bool,
+        #[wire_len(legacy_unbounded)]
         data: BigBuffer,
     },
     /// Acknowledges that `bytes` of outbound payload were written to the
@@ -108,19 +122,23 @@ pub enum WebSocketClientEvent {
     SendAck { socket_id: u64, bytes: u32 },
     /// The peer sent a valid Close frame and the connection has entered the
     /// closing state.
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
     Closing {
         socket_id: u64,
         code: u16,
+        #[wire_len(legacy_unbounded)]
         reason: String,
     },
     /// Terminal notification for `socket_id`. When `failed` is `true`, the
     /// renderer transitions `readyState` to `CLOSED`, dispatches `error`, and
     /// then dispatches `close`.
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
     Closed {
         socket_id: u64,
         failed: bool,
         was_clean: bool,
         code: u16,
+        #[wire_len(legacy_unbounded)]
         reason: String,
     },
 }

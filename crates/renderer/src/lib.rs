@@ -19,6 +19,7 @@
 //! the browser's input ([`CompositorSender`]), asks the main thread for
 //! main frames, and passes the input on.
 
+#![warn(clippy::let_underscore_must_use)]
 #![cfg_attr(
     test,
     allow(
@@ -26,6 +27,7 @@
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_possible_wrap,
+        clippy::let_underscore_must_use,
         reason = "tests"
     )
 )]

@@ -233,6 +233,10 @@ pub(crate) fn submitter(
                     None => return,
                 },
             };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_browser.send(RendererHostMsg::BroadcastChannel(
                 BroadcastChannelHostRequest::Register {
                     channel_id,
@@ -266,6 +270,10 @@ pub(crate) fn submitter(
             }
         }
         BroadcastChannelCommand::Unregister { channel_id } => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_browser.send(RendererHostMsg::BroadcastChannel(
                 BroadcastChannelHostRequest::Unregister { channel_id },
             ));
@@ -277,6 +285,10 @@ pub(crate) fn submitter(
 /// `BroadcastChannelState::drop` when a listener-less channel is collected.
 pub(crate) fn close_hook(to_browser: BrowserSender) -> BroadcastChannelCloseHook {
     Arc::new(move |channel_id| {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = to_browser.send(RendererHostMsg::BroadcastChannel(
             BroadcastChannelHostRequest::Unregister { channel_id },
         ));

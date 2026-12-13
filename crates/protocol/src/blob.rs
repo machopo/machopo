@@ -7,30 +7,11 @@
 //! renderer-minted fire-and-forget composite registrations
 //! ([`WireBlobId::Client`]). Zero is reserved as invalid in both variants.
 
-#![warn(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unreachable
-)]
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::indexing_slicing,
-        clippy::panic,
-        clippy::unreachable,
-        reason = "tests"
-    )
-)]
-
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BigBuffer, WorkerToken};
+use crate::{BigBuffer, MaxWireLen, WorkerToken};
 
 /// Maximum number of flattened items allowed in a single registered blob
 /// (guards against exponential `new Blob([b, b])` expansion).
@@ -64,7 +45,7 @@ pub const BLOB_READ_CHUNK_BYTES: usize = 64 * 1024;
 /// Separating `Host` and `Client` grants prevents renderer-allocated
 /// fire-and-forget registration IDs from colliding with browser-exported IDs
 /// and stops a renderer from dropping one namespace's grant through the other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub enum WireBlobId {
     /// Grant exported by the browser to this renderer.
     Host(u64),
@@ -83,10 +64,10 @@ impl WireBlobId {
 }
 
 /// One element supplied by a renderer when composing a new blob asynchronously.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum BlobPartWire {
     /// Fresh inline bytes uploaded with the registration message.
-    Data(BigBuffer),
+    Data(#[wire_len(legacy_unbounded)] BigBuffer),
     /// Slice of an existing blob already granted to the calling renderer.
     Blob {
         id: WireBlobId,
@@ -113,7 +94,7 @@ pub fn inline_bytes_total(parts: &[BlobPartWire], limit: usize) -> Option<usize>
 /// Operational (non-protocol-violation) error recorded on a broken blob entry
 /// or returned when starting a streaming read (analogous to Chromium's
 /// `BlobStatus` failure states).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum BlobError {
     /// Requested `offset..offset + len` falls outside the blob's logical size.
     OutOfRange,
@@ -148,17 +129,21 @@ impl fmt::Display for BlobError {
 impl std::error::Error for BlobError {}
 
 /// Renderer-to-browser Blob registry message handled directly on the IO thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[wire_len(check_message_limit)]
 pub enum BlobHostRequest {
     /// Fire-and-forget registration of a composite blob under the calling
     /// renderer's [`WireBlobId::Client`] namespace.
+    /// @boundary size=legacy-unbounded; retain=blob-registry; auth=renderer-scope
     Register {
         client_id: u64,
+        #[wire_len(legacy_unbounded)]
         parts: Vec<BlobPartWire>,
     },
     /// Starts streaming `offset..offset + len` of `id` over a fresh
     /// `ipc::data_pipe`. When `worker` is `Some`, the reply is posted straight
     /// to that worker thread bypassing the renderer main thread.
+    /// @boundary size=fixed; reply=BlobClientEvent::ReadStarted; auth=renderer-scope
     Read {
         request_id: u64,
         worker: Option<WorkerToken>,
@@ -173,9 +158,11 @@ pub enum BlobHostRequest {
     /// `web_tests` enabled) exporting a pre-registered browser fixture blob by
     /// name so cross-process integration tests exercise the real remote path
     /// without letting renderers specify filesystem paths.
+    /// @boundary size=legacy-unbounded; reply=BlobClientEvent::TestBlobAcquired; auth=web-tests-only
     AcquireTestBlob {
         request_id: u64,
         worker: Option<WorkerToken>,
+        #[wire_len(legacy_unbounded)]
         name: String,
     },
 }
@@ -183,10 +170,10 @@ pub enum BlobHostRequest {
 /// Wire representation of a `Blob`'s immutable byte backing when passed across
 /// the process boundary (blob URL registration, structured-cloned messages,
 /// history state, and IndexedDB records).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum BlobDataWire {
     /// Purely renderer-local bytes uploaded inline.
-    Data(BigBuffer),
+    Data(#[wire_len(legacy_unbounded)] BigBuffer),
     /// Slice of an existing browser-managed blob granted to the caller.
     Blob {
         id: WireBlobId,
@@ -202,18 +189,22 @@ pub enum BlobDataWire {
 pub type BlobUrlData = BlobDataWire;
 
 /// `File`-specific metadata attached to a [`SerializedBlob`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct WireFileInfo {
+    #[wire_len(legacy_unbounded)]
     pub name: String,
     pub last_modified: i64,
 }
 
 /// Out-of-band wire entry matching one blob index inside a V8 serialized value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct SerializedBlob {
     pub size: u64,
+    #[wire_len(legacy_unbounded)]
     pub content_type: String,
+    #[wire_len(legacy_unbounded)]
     pub file: Option<WireFileInfo>,
+    #[wire_len(legacy_unbounded)]
     pub data: BlobDataWire,
 }
 
@@ -263,11 +254,13 @@ pub fn serialized_blobs_valid(blobs: &[SerializedBlob], inline_limit: usize) -> 
 }
 
 /// Browser-to-renderer reply emitted in response to [`BlobHostRequest`].
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, MaxWireLen)]
+#[wire_len(check_message_limit)]
 pub enum BlobClientEvent {
     /// Outcome of initiating a streaming read. On `Ok(expected_len)`, `pipe`
     /// carries the stream consumer; the read succeeds iff strictly
     /// `expected_len` bytes arrive before `Read::Done`.
+    /// @boundary size=pipe; reply=for BlobHostRequest::Read; auth=browser->renderer
     ReadStarted {
         request_id: u64,
         result: Result<u64, BlobError>,
@@ -275,8 +268,10 @@ pub enum BlobClientEvent {
     },
     /// Outcome of [`BlobHostRequest::AcquireTestBlob`]: `Some((id, size, mime))`
     /// when a matching fixture exists in the partition, or `None` otherwise.
+    /// @boundary size=legacy-unbounded; reply=for BlobHostRequest::AcquireTestBlob; auth=browser->renderer
     TestBlobAcquired {
         request_id: u64,
+        #[wire_len(legacy_unbounded)]
         result: Option<(WireBlobId, u64, String)>,
     },
 }

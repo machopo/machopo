@@ -6,8 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::MaxWireLen;
+
 /// A set of sandbox flags: each restricts what a document may do.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct SandboxFlags(u32);
 
 impl SandboxFlags {

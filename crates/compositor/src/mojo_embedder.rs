@@ -35,12 +35,20 @@ impl LayerTreeFrameSink for ChannelLayerTreeFrameSink {
     }
 
     fn set_needs_begin_frame(&mut self, needs: bool) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .sink
             .send(CompositorFrameSinkMsg::SetNeedsBeginFrame(needs));
     }
 
     fn did_not_produce_frame(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.sink.send(CompositorFrameSinkMsg::DidNotProduceFrame);
     }
 }

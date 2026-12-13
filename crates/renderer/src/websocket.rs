@@ -159,6 +159,10 @@ impl WebSocketManager {
                     return;
                 };
                 self.sockets.insert(socket_id, SocketEntry::new());
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ =
                     self.to_browser
                         .send(RendererHostMsg::WebSocket(WebSocketHostRequest::Open {
@@ -249,6 +253,10 @@ impl WebSocketManager {
                 }
                 entry.close_queued = true;
                 if !entry.opened {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = self.to_browser.send(RendererHostMsg::WebSocket(
                         WebSocketHostRequest::Close {
                             socket_id,
@@ -276,6 +284,10 @@ impl WebSocketManager {
                 }
                 entry.held_for_queued_tasks = entry.held_for_queued_tasks.saturating_sub(release);
                 entry.remaining_net_quota = entry.remaining_net_quota.saturating_add(release);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.to_browser.send(RendererHostMsg::WebSocket(
                     WebSocketHostRequest::AddReceiveQuota {
                         socket_id,
@@ -286,6 +298,10 @@ impl WebSocketManager {
             WebSocketCommand::Abort { socket_id } => {
                 if let Some(entry) = self.sockets.remove(&socket_id) {
                     self.cancel_entry_blob_read(&entry);
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = self.to_browser.send(RendererHostMsg::WebSocket(
                         WebSocketHostRequest::Abort { socket_id },
                     ));
@@ -383,6 +399,10 @@ impl WebSocketManager {
                                 assembly.held_quota = 0;
                                 entry.remaining_net_quota =
                                     entry.remaining_net_quota.saturating_add(release);
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "legacy unhandled send result"
+                                )]
                                 let _ = self.to_browser.send(RendererHostMsg::WebSocket(
                                     WebSocketHostRequest::AddReceiveQuota {
                                         socket_id,
@@ -527,6 +547,10 @@ impl WebSocketManager {
         let entries: Vec<(u64, SocketEntry)> = self.sockets.drain().collect();
         for (socket_id, entry) in entries {
             self.cancel_entry_blob_read(&entry);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .to_browser
                 .send(RendererHostMsg::WebSocket(WebSocketHostRequest::Abort {
@@ -566,6 +590,10 @@ impl WebSocketManager {
                         else {
                             return;
                         };
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = self.to_browser.send(RendererHostMsg::WebSocket(
                             WebSocketHostRequest::Close {
                                 socket_id,
@@ -579,6 +607,10 @@ impl WebSocketManager {
                         if data.is_empty() {
                             let kind = *kind;
                             entry.outbound.pop_front();
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "legacy unhandled send result"
+                            )]
                             let _ = self.to_browser.send(RendererHostMsg::WebSocket(
                                 WebSocketHostRequest::SendChunk {
                                     socket_id,
@@ -604,6 +636,10 @@ impl WebSocketManager {
                             if fin {
                                 entry.outbound.pop_front();
                             }
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "legacy unhandled send result"
+                            )]
                             let _ = self.to_browser.send(RendererHostMsg::WebSocket(
                                 WebSocketHostRequest::SendChunk {
                                     socket_id,
@@ -793,6 +829,10 @@ impl WebSocketManager {
             // waiting for an extra trailing `Read::Done` poll.
             self.blob_readers.borrow_mut().cancel_read(read_id);
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::WebSocket(
             WebSocketHostRequest::SendChunk {
                 socket_id,
@@ -814,6 +854,10 @@ impl WebSocketManager {
     fn fail_locally(&mut self, socket_id: u64) {
         if let Some(entry) = self.sockets.remove(&socket_id) {
             self.cancel_entry_blob_read(&entry);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .to_browser
                 .send(RendererHostMsg::WebSocket(WebSocketHostRequest::Abort {

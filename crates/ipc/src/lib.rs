@@ -14,6 +14,13 @@
 //! the clock reads is FFI, and shared memory is read and written through
 //! pointers. Each use says why it is sound; the crate's README lists them.
 
+#![warn(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unreachable
+)]
 #![cfg_attr(
     test,
     allow(
@@ -21,6 +28,11 @@
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_possible_wrap,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
         reason = "tests"
     )
 )]

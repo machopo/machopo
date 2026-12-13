@@ -36,6 +36,10 @@ impl DeliverySink {
     fn send(&self, worker: Option<WorkerToken>, event: BroadcastChannelEvent) {
         match self {
             Self::Renderer(sender) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = sender.send(None, RendererMsg::BroadcastChannel { worker, event });
             }
             #[cfg(test)]

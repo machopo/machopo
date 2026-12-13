@@ -589,6 +589,10 @@ impl ActiveRoot<'_> {
                 "message": format!("'{method}' wasn't found"),
             },
         });
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.root.to_browser.send(RendererHostMsg::DevToolsMessage {
             session: session.to_owned(),
             message: answer.to_string(),
@@ -766,6 +770,10 @@ fn send_answer(to_browser: &BrowserSender, session: &str, answer: &serde_json::V
     if answer.is_null() {
         return;
     }
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy unhandled send result"
+    )]
     let _ = to_browser.send(RendererHostMsg::DevToolsMessage {
         session: session.to_owned(),
         message: answer.to_string(),
@@ -791,6 +799,10 @@ fn devtools_send(
         if let Some(engine) = state {
             states.tell_engine(&session, engine);
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = to_browser.send(RendererHostMsg::DevToolsMessage {
             session: session.clone(),
             message,
@@ -1127,6 +1139,10 @@ impl SessionStates {
         if told.get(session) == Some(&state) {
             return;
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::DevToolsSessionState {
             session: session.to_owned(),
             state: state.clone(),

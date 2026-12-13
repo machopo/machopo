@@ -13,6 +13,25 @@
 //!
 //! [`windowless`]: crate::windowless
 
+#![warn(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unreachable
+)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        reason = "tests"
+    )
+)]
+
 use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Read as _, Write};
 use std::thread::JoinHandle;
 

@@ -176,3 +176,386 @@ pub enum BadMessageReason {
     /// by then.
     Channel,
 }
+
+/// How a [`BadMessageReason`] is prevented on the sending side so a
+/// well-behaved renderer never triggers termination under normal page activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadMessageGuard {
+    /// Checked on the sender (or prevented by bounded construction) and
+    /// covered by a test showing a conforming page never hits this path.
+    SenderChecked {
+        /// Where the sender enforces the invariant before transmitting.
+        check: &'static str,
+        /// Regression test proving a conforming page never triggers this reason.
+        test: &'static str,
+    },
+    /// Unreachable from any well-behaved renderer: only a compromised renderer
+    /// forging wire IDs, populating browser-only fields, or breaking codec
+    /// framing can produce it.
+    CompromisedOnly {
+        /// Why no conforming renderer can send a message triggering this reason.
+        note: &'static str,
+    },
+    /// Existing bad-message reason whose sender-side check, interleaving
+    /// tolerance, or conforming-page regression test is still pending. New
+    /// variants must not use this state; unit tests and sanity checks enforce
+    /// that this set only shrinks.
+    LegacyPending {
+        /// What remains to be checked or tested.
+        note: &'static str,
+    },
+}
+
+impl BadMessageReason {
+    /// Compile-time exhaustive registry recording how each bad-message reason
+    /// is guarded on the sending side. Adding a new [`BadMessageReason`]
+    /// variant without classifying it here fails to compile.
+    pub const fn sender_guard(self) -> BadMessageGuard {
+        match self {
+            Self::FrameParentUnknown => BadMessageGuard::LegacyPending {
+                note: "interleaving when parent frame is swapped out cross-process",
+            },
+            Self::FrameTokenInUse => BadMessageGuard::CompromisedOnly {
+                note: "renderer mints fresh 128-bit CSPRNG LocalFrameToken per child frame",
+            },
+            Self::DetachUnknownFrame => BadMessageGuard::LegacyPending {
+                note: "interleaving when child frame is removed during cross-process navigation",
+            },
+            Self::DetachMainFrame => BadMessageGuard::CompromisedOnly {
+                note: "renderer never sends DidDetachFrame for a main frame token",
+            },
+            Self::NavigationOfUnknownFrame => BadMessageGuard::LegacyPending {
+                note: "interleaving when target frame is swapped out cross-process",
+            },
+            Self::NavigationByUnknownFrame => BadMessageGuard::LegacyPending {
+                note: "interleaving when initiator frame is swapped out cross-process",
+            },
+            Self::CommitOfUnknownFrame => BadMessageGuard::LegacyPending {
+                note: "interleaving when frame is removed during cross-process navigation",
+            },
+            Self::SameDocumentOfUnknownFrame => BadMessageGuard::LegacyPending {
+                note: "interleaving when frame is removed during cross-process navigation",
+            },
+            Self::DocumentOpenedInUnknownFrame => BadMessageGuard::LegacyPending {
+                note: "interleaving when frame is removed during cross-process navigation",
+            },
+            Self::DocumentOpenedAtAnotherOrigin => BadMessageGuard::LegacyPending {
+                note: "sender-side check audit and conforming-page regression test pending",
+            },
+            Self::SameDocumentToAnotherUrl => BadMessageGuard::LegacyPending {
+                note: "sender-side URL-rewrite check audit and regression test pending",
+            },
+            Self::SrcdocOfUnknownFrame => BadMessageGuard::LegacyPending {
+                note: "interleaving when child frame is replaced without retired-token tracking",
+            },
+            Self::FramePolicyOfUnknownFrame => BadMessageGuard::LegacyPending {
+                note: "interleaving when child frame is replaced without retired-token tracking",
+            },
+            Self::NewTabOfSandboxedFrame => BadMessageGuard::LegacyPending {
+                note: "sender-side sandbox allow-popups check and regression test pending",
+            },
+            Self::StateOfUnknownFrame => BadMessageGuard::LegacyPending {
+                note: "interleaving when frame is removed during cross-process navigation",
+            },
+            Self::FocusUnknownFrame => BadMessageGuard::LegacyPending {
+                note: "interleaving when frame is replaced cross-process",
+            },
+            Self::ReferrerPolicyOfUnknownFrame => BadMessageGuard::LegacyPending {
+                note: "interleaving when frame is removed during cross-process navigation",
+            },
+            Self::CommitOfNoNavigation => BadMessageGuard::LegacyPending {
+                note: "interleaving between concurrent cross-process navigation and commit",
+            },
+            Self::CommitOfAnotherUrl => BadMessageGuard::LegacyPending {
+                note: "sender-side commit URL agreement audit and regression test pending",
+            },
+            Self::DocumentRequest => BadMessageGuard::CompromisedOnly {
+                note: "subresource/worker loader never constructs Document/Iframe destination or Navigate mode",
+            },
+            Self::UnknownLoader => BadMessageGuard::LegacyPending {
+                note: "interleaving when loader is retired while subresource messages are in flight",
+            },
+            Self::WorkerLoaderMismatch => BadMessageGuard::CompromisedOnly {
+                note: "each worker thread holds only its own browser-assigned loader id",
+            },
+            Self::IndexedDbLoaderMismatch => BadMessageGuard::CompromisedOnly {
+                note: "each document IndexedDB scope binds one immutable loader id at creation",
+            },
+            Self::InvalidBlobRequest => BadMessageGuard::LegacyPending {
+                note: "sender-side multipart/inline blob part-count and size caps pending",
+            },
+            Self::InvalidWebSocketRequest => BadMessageGuard::LegacyPending {
+                note: "sender-side URL cap and worker-termination interleaving tolerance pending",
+            },
+            Self::InvalidEventSourceRequest => BadMessageGuard::LegacyPending {
+                note: "sender-side Last-Event-ID limit check and regression test pending",
+            },
+            Self::InvalidBroadcastChannelRequest => BadMessageGuard::LegacyPending {
+                note: "sender-side channel count, name length, and payload caps pending",
+            },
+            Self::WorkerTokenInUse => BadMessageGuard::CompromisedOnly {
+                note: "renderer mints fresh 128-bit CSPRNG DedicatedWorkerToken per worker",
+            },
+            Self::NoInitiator => BadMessageGuard::CompromisedOnly {
+                note: "renderer always sets ResourceRequest.initiator on every subresource/worker load",
+            },
+            Self::InitiatorMismatch => BadMessageGuard::LegacyPending {
+                note: "sender-side initiator origin lock audit and regression test pending",
+            },
+            Self::TrustedParamsFromRenderer => BadMessageGuard::CompromisedOnly {
+                note: "renderer never populates browser-only ResourceRequest.trusted_params",
+            },
+            Self::ReferrerHeaderFromRenderer => BadMessageGuard::CompromisedOnly {
+                note: "Fetch forbidden-request-header filter strips Referer before ResourceRequest creation",
+            },
+            Self::InvalidReferrer => BadMessageGuard::LegacyPending {
+                note: "sender-side referrer URL truncation to MAX_REFERRER_URL pending",
+            },
+            Self::CookiesOfOpaqueOrigin => BadMessageGuard::LegacyPending {
+                note: "sender-side opaque-origin cookie guard audit and regression test pending",
+            },
+            Self::CookieUrlMismatch => BadMessageGuard::LegacyPending {
+                note: "sender-side cookie URL origin guard audit and regression test pending",
+            },
+            Self::BlobUrlOriginMismatch => BadMessageGuard::LegacyPending {
+                note: "sender-side blob URL origin guard audit and regression test pending",
+            },
+            Self::BlobUrlTaken => BadMessageGuard::CompromisedOnly {
+                note: "renderer generates a random UUIDv4 per created blob URL",
+            },
+            Self::FontRequest => BadMessageGuard::LegacyPending {
+                note: "conforming-page regression test for font lookup limits pending",
+            },
+            Self::FrameSink(_) => BadMessageGuard::LegacyPending {
+                note: "compositor render-pass limit and surface embedding lifecycle tolerance pending",
+            },
+            Self::UnknownFrameSink => BadMessageGuard::LegacyPending {
+                note: "interleaving when frame sink is invalidated while frames are in flight",
+            },
+            Self::UnknownLocalRoot => BadMessageGuard::LegacyPending {
+                note: "interleaving when local root is destroyed while messages are in flight",
+            },
+            Self::ProcessLockMismatch => BadMessageGuard::LegacyPending {
+                note: "origin-lock agreement audit and regression test pending",
+            },
+            Self::PostMessageInvalidSourceOrigin => BadMessageGuard::LegacyPending {
+                note: "sender-side source-origin lock audit and regression test pending",
+            },
+            Self::InvalidPortMessage => BadMessageGuard::LegacyPending {
+                note: "port queue overflow close-notification and transfer interleaving pending",
+            },
+            Self::RemoteMainFrameRequestOfSubframe => BadMessageGuard::CompromisedOnly {
+                note: "renderer only sends RouteCloseEvent/FocusPage for remote main-frame proxies",
+            },
+            Self::DevToolsSessionStateTooLarge => BadMessageGuard::LegacyPending {
+                note: "sender-side DevToolsSessionState::MAX_BYTES check pending",
+            },
+            Self::InvalidPostData => BadMessageGuard::LegacyPending {
+                note: "sender-side multipart file count and PostData size check pending",
+            },
+            Self::Channel => BadMessageGuard::LegacyPending {
+                note: "sender-side message wire-size and nesting-depth bounds pending across legacy messages",
+            },
+        }
+    }
+
+    /// Stable identifier for test and diagnostics output.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::FrameParentUnknown => "FrameParentUnknown",
+            Self::FrameTokenInUse => "FrameTokenInUse",
+            Self::DetachUnknownFrame => "DetachUnknownFrame",
+            Self::DetachMainFrame => "DetachMainFrame",
+            Self::NavigationOfUnknownFrame => "NavigationOfUnknownFrame",
+            Self::NavigationByUnknownFrame => "NavigationByUnknownFrame",
+            Self::CommitOfUnknownFrame => "CommitOfUnknownFrame",
+            Self::SameDocumentOfUnknownFrame => "SameDocumentOfUnknownFrame",
+            Self::DocumentOpenedInUnknownFrame => "DocumentOpenedInUnknownFrame",
+            Self::DocumentOpenedAtAnotherOrigin => "DocumentOpenedAtAnotherOrigin",
+            Self::SameDocumentToAnotherUrl => "SameDocumentToAnotherUrl",
+            Self::SrcdocOfUnknownFrame => "SrcdocOfUnknownFrame",
+            Self::FramePolicyOfUnknownFrame => "FramePolicyOfUnknownFrame",
+            Self::NewTabOfSandboxedFrame => "NewTabOfSandboxedFrame",
+            Self::StateOfUnknownFrame => "StateOfUnknownFrame",
+            Self::FocusUnknownFrame => "FocusUnknownFrame",
+            Self::ReferrerPolicyOfUnknownFrame => "ReferrerPolicyOfUnknownFrame",
+            Self::CommitOfNoNavigation => "CommitOfNoNavigation",
+            Self::CommitOfAnotherUrl => "CommitOfAnotherUrl",
+            Self::DocumentRequest => "DocumentRequest",
+            Self::UnknownLoader => "UnknownLoader",
+            Self::WorkerLoaderMismatch => "WorkerLoaderMismatch",
+            Self::IndexedDbLoaderMismatch => "IndexedDbLoaderMismatch",
+            Self::InvalidBlobRequest => "InvalidBlobRequest",
+            Self::InvalidWebSocketRequest => "InvalidWebSocketRequest",
+            Self::InvalidEventSourceRequest => "InvalidEventSourceRequest",
+            Self::InvalidBroadcastChannelRequest => "InvalidBroadcastChannelRequest",
+            Self::WorkerTokenInUse => "WorkerTokenInUse",
+            Self::NoInitiator => "NoInitiator",
+            Self::InitiatorMismatch => "InitiatorMismatch",
+            Self::TrustedParamsFromRenderer => "TrustedParamsFromRenderer",
+            Self::ReferrerHeaderFromRenderer => "ReferrerHeaderFromRenderer",
+            Self::InvalidReferrer => "InvalidReferrer",
+            Self::CookiesOfOpaqueOrigin => "CookiesOfOpaqueOrigin",
+            Self::CookieUrlMismatch => "CookieUrlMismatch",
+            Self::BlobUrlOriginMismatch => "BlobUrlOriginMismatch",
+            Self::BlobUrlTaken => "BlobUrlTaken",
+            Self::FontRequest => "FontRequest",
+            Self::FrameSink(_) => "FrameSink",
+            Self::UnknownFrameSink => "UnknownFrameSink",
+            Self::UnknownLocalRoot => "UnknownLocalRoot",
+            Self::ProcessLockMismatch => "ProcessLockMismatch",
+            Self::PostMessageInvalidSourceOrigin => "PostMessageInvalidSourceOrigin",
+            Self::InvalidPortMessage => "InvalidPortMessage",
+            Self::RemoteMainFrameRequestOfSubframe => "RemoteMainFrameRequestOfSubframe",
+            Self::DevToolsSessionStateTooLarge => "DevToolsSessionStateTooLarge",
+            Self::InvalidPostData => "InvalidPostData",
+            Self::Channel => "Channel",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{BadMessageGuard, BadMessageReason};
+
+    const ALL_REASONS: &[BadMessageReason] = &[
+        BadMessageReason::FrameParentUnknown,
+        BadMessageReason::FrameTokenInUse,
+        BadMessageReason::DetachUnknownFrame,
+        BadMessageReason::DetachMainFrame,
+        BadMessageReason::NavigationOfUnknownFrame,
+        BadMessageReason::NavigationByUnknownFrame,
+        BadMessageReason::CommitOfUnknownFrame,
+        BadMessageReason::SameDocumentOfUnknownFrame,
+        BadMessageReason::DocumentOpenedInUnknownFrame,
+        BadMessageReason::DocumentOpenedAtAnotherOrigin,
+        BadMessageReason::SameDocumentToAnotherUrl,
+        BadMessageReason::SrcdocOfUnknownFrame,
+        BadMessageReason::FramePolicyOfUnknownFrame,
+        BadMessageReason::NewTabOfSandboxedFrame,
+        BadMessageReason::StateOfUnknownFrame,
+        BadMessageReason::FocusUnknownFrame,
+        BadMessageReason::ReferrerPolicyOfUnknownFrame,
+        BadMessageReason::CommitOfNoNavigation,
+        BadMessageReason::CommitOfAnotherUrl,
+        BadMessageReason::DocumentRequest,
+        BadMessageReason::UnknownLoader,
+        BadMessageReason::WorkerLoaderMismatch,
+        BadMessageReason::IndexedDbLoaderMismatch,
+        BadMessageReason::InvalidBlobRequest,
+        BadMessageReason::InvalidWebSocketRequest,
+        BadMessageReason::InvalidEventSourceRequest,
+        BadMessageReason::InvalidBroadcastChannelRequest,
+        BadMessageReason::WorkerTokenInUse,
+        BadMessageReason::NoInitiator,
+        BadMessageReason::InitiatorMismatch,
+        BadMessageReason::TrustedParamsFromRenderer,
+        BadMessageReason::ReferrerHeaderFromRenderer,
+        BadMessageReason::InvalidReferrer,
+        BadMessageReason::CookiesOfOpaqueOrigin,
+        BadMessageReason::CookieUrlMismatch,
+        BadMessageReason::BlobUrlOriginMismatch,
+        BadMessageReason::BlobUrlTaken,
+        BadMessageReason::FontRequest,
+        BadMessageReason::FrameSink(protocol::viz::InvalidFrameSinkMsg::NoRenderPass),
+        BadMessageReason::UnknownFrameSink,
+        BadMessageReason::UnknownLocalRoot,
+        BadMessageReason::ProcessLockMismatch,
+        BadMessageReason::PostMessageInvalidSourceOrigin,
+        BadMessageReason::InvalidPortMessage,
+        BadMessageReason::RemoteMainFrameRequestOfSubframe,
+        BadMessageReason::DevToolsSessionStateTooLarge,
+        BadMessageReason::InvalidPostData,
+        BadMessageReason::Channel,
+    ];
+
+    /// Shrink-only set of legacy reasons awaiting sender-side guards or
+    /// interleaving tolerance. New `BadMessageReason` variants must never be
+    /// added here; remove entries as each reason is fixed and tested.
+    const LEGACY_PENDING_ALLOWED: &[&str] = &[
+        "BlobUrlOriginMismatch",
+        "Channel",
+        "CommitOfAnotherUrl",
+        "CommitOfNoNavigation",
+        "CommitOfUnknownFrame",
+        "CookieUrlMismatch",
+        "CookiesOfOpaqueOrigin",
+        "DetachUnknownFrame",
+        "DevToolsSessionStateTooLarge",
+        "DocumentOpenedAtAnotherOrigin",
+        "DocumentOpenedInUnknownFrame",
+        "FocusUnknownFrame",
+        "FontRequest",
+        "FrameParentUnknown",
+        "FramePolicyOfUnknownFrame",
+        "FrameSink",
+        "InitiatorMismatch",
+        "InvalidBlobRequest",
+        "InvalidBroadcastChannelRequest",
+        "InvalidEventSourceRequest",
+        "InvalidPortMessage",
+        "InvalidPostData",
+        "InvalidReferrer",
+        "InvalidWebSocketRequest",
+        "NavigationByUnknownFrame",
+        "NavigationOfUnknownFrame",
+        "NewTabOfSandboxedFrame",
+        "PostMessageInvalidSourceOrigin",
+        "ProcessLockMismatch",
+        "ReferrerPolicyOfUnknownFrame",
+        "SameDocumentOfUnknownFrame",
+        "SameDocumentToAnotherUrl",
+        "SrcdocOfUnknownFrame",
+        "StateOfUnknownFrame",
+        "UnknownFrameSink",
+        "UnknownLoader",
+        "UnknownLocalRoot",
+    ];
+
+    #[test]
+    fn sender_guard_entries_are_populated_and_legacy_set_is_locked() {
+        let mut seen_names = BTreeSet::new();
+        let mut actual_legacy = BTreeSet::new();
+
+        for &reason in ALL_REASONS {
+            let name = reason.name();
+            assert!(
+                seen_names.insert(name),
+                "duplicate entry `{name}` in ALL_REASONS"
+            );
+            match reason.sender_guard() {
+                BadMessageGuard::SenderChecked { check, test } => {
+                    assert!(
+                        !check.trim().is_empty(),
+                        "{name}: SenderChecked.check must be non-empty"
+                    );
+                    assert!(
+                        !test.trim().is_empty(),
+                        "{name}: SenderChecked.test must be non-empty"
+                    );
+                }
+                BadMessageGuard::CompromisedOnly { note } => {
+                    assert!(
+                        !note.trim().is_empty(),
+                        "{name}: CompromisedOnly.note must be non-empty"
+                    );
+                }
+                BadMessageGuard::LegacyPending { note } => {
+                    assert!(
+                        !note.trim().is_empty(),
+                        "{name}: LegacyPending.note must be non-empty"
+                    );
+                    actual_legacy.insert(name);
+                }
+            }
+        }
+
+        let expected_legacy: BTreeSet<&str> = LEGACY_PENDING_ALLOWED.iter().copied().collect();
+        assert_eq!(
+            actual_legacy, expected_legacy,
+            "LegacyPending set changed: never add new variants to LegacyPending, and remove migrated entries from LEGACY_PENDING_ALLOWED"
+        );
+    }
+}

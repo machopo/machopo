@@ -1,0 +1,333 @@
+# 跨行程訊息總覽
+
+本表由 `scripts/protocol_overview.py` 直接從 `crates/protocol/src/` 的頂層跨行程訊息 enum 與 `/// @boundary` 標註產生；修改訊息後執行 `python3 scripts/protocol_overview.py` 更新（CI 以 `--check` 驗證同步）。
+
+大小為固定且不帶等待回答或狀態保留的訊息不需額外標註（表中顯示為預設 `fixed`）；帶變長欄位、`request_id` 或 IPC pipe／file handle 的訊息皆須具 `/// @boundary` 標註。
+
+## 摘要
+
+| 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
+| --- | --- | ---: | ---: | ---: |
+| `RendererMsg` | Browser -> Renderer | 70 | 40 | 34 |
+| `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
+| `RendererHostMsg` | Renderer -> Browser | 82 | 46 | 36 |
+| `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
+| `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
+| `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 10 | 7 |
+| `BlobHostRequest` | Renderer -> Browser (Blob) | 4 | 3 | 2 |
+| `BlobClientEvent` | Browser -> Renderer (Blob) | 2 | 2 | 1 |
+| `WebSocketHostRequest` | Renderer -> Browser (WebSocket) | 5 | 3 | 3 |
+| `WebSocketClientEvent` | Browser -> Renderer (WebSocket) | 5 | 4 | 4 |
+| `BroadcastChannelHostRequest` | Renderer -> Browser (BroadcastChannel) | 3 | 2 | 2 |
+| `BroadcastChannelEvent` | Browser -> Renderer (BroadcastChannel) | 2 | 1 | 1 |
+| `WebDriverCommand` | Browser -> Renderer (WebDriver) | 15 | 14 | 14 |
+
+## `RendererMsg`（Browser -> Renderer）
+
+定義於 `crates/protocol/src/renderer.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `CreateLocalRoot` | `legacy-unbounded` | — | renderer-root | browser->renderer |
+| `DestroyLocalRoot` | `legacy-unbounded` | — | — | browser->renderer |
+| `CreateRemoteFrame` | `legacy-unbounded` | — | renderer-proxy | browser->renderer |
+| `SwapLocalToRemote` | `legacy-unbounded` | — | renderer-proxy | browser->renderer |
+| `SwapRemoteToLocal` | `fixed` | — | — | — |
+| `PortMessage` | `legacy-unbounded` | — | — | browser->renderer |
+| `PortClosed` | `fixed` | — | — | — |
+| `PortReleased` | `fixed` | — | — | — |
+| `PortLane` | `fixed` | — | — | — |
+| `UpdateOpener` | `fixed` | — | — | — |
+| `RemoteMainFrameState` | `fixed` | — | — | — |
+| `DeleteRemoteFrame` | `fixed` | — | — | — |
+| `DidUpdateReplicationState` | `legacy-unbounded` | — | renderer-proxy | browser->renderer |
+| `ChildFrameCrashed` | `fixed` | — | — | — |
+| `PostMessageEvent` | `legacy-unbounded` | — | — | browser->renderer |
+| `RemoteFrameLoading` | `fixed` | — | — | — |
+| `DispatchLoadEventForFrameOwner` | `fixed` | — | — | — |
+| `SetRemoteFrameSurface` | `fixed` | — | — | — |
+| `CommitNavigation` | `legacy-unbounded+pipe` | RendererHostMsg::DidCommitNavigation | — | browser->renderer |
+| `NavigationLoadCompleted` | `legacy-unbounded` | — | — | browser->renderer |
+| `NavigationDropped` | `fixed` | — | — | — |
+| `AddMessageToConsole` | `legacy-unbounded` | — | — | browser->renderer |
+| `ReportCspViolation` | `legacy-unbounded` | — | — | browser->renderer |
+| `CommitSameDocumentNavigation` | `legacy-unbounded` | RendererHostMsg::DidCommitSameDocumentNavigation/SameDocumentNavigationFailed | — | browser->renderer |
+| `SetHistoryOffsetAndLength` | `fixed` | — | — | — |
+| `ReceivedRedirect` | `legacy-unbounded` | RendererHostMsg::FollowRedirect | — | browser->renderer |
+| `ResourceResponse` | `legacy-unbounded` | for RendererHostMsg::FetchResource | — | browser->renderer |
+| `ResourceResponseHead` | `legacy-unbounded+pipe` | for RendererHostMsg::FetchResource | — | browser->renderer |
+| `ResourceComplete` | `legacy-unbounded` | for RendererHostMsg::FetchResource | — | browser->renderer |
+| `IndexedDb` | `legacy-unbounded` | — | — | sub-protocol |
+| `Blob` | `legacy-unbounded` | — | — | sub-protocol |
+| `WebSocket` | `legacy-unbounded` | — | — | sub-protocol |
+| `BroadcastChannel` | `legacy-unbounded` | — | — | sub-protocol |
+| `SyncResourceResponse` | `legacy-unbounded` | for RendererHostMsg::FetchResourceSync (sync) | — | browser->renderer |
+| `DedicatedWorkerScript` | `legacy-unbounded` | for RendererHostMsg::DedicatedWorkerCreated | — | browser->renderer |
+| `CreateSharedWorker` | `legacy-unbounded` | RendererHostMsg::SharedWorkerStarted/SharedWorkerScriptFailed | — | browser->renderer |
+| `SharedWorkerConnect` | `fixed` | — | — | — |
+| `TerminateSharedWorker` | `fixed` | — | — | — |
+| `SharedWorkerError` | `fixed` | — | — | — |
+| `StorageAreaOpened` | `legacy-unbounded` | for RendererHostMsg::OpenStorageArea (sync) | — | browser->renderer |
+| `NewWindowCreated` | `fixed` | for RendererHostMsg::CreateNewWindow (sync) | — | browser->renderer |
+| `Cookies` | `legacy-unbounded` | for RendererHostMsg::GetCookies (sync) | — | browser->renderer |
+| `CookiesEnabled` | `fixed` | for RendererHostMsg::CookiesEnabled (sync) | — | browser->renderer |
+| `FontFamily` | `legacy-unbounded` | for RendererHostMsg::GetFontFamily (sync) | — | browser->renderer |
+| `FontFallback` | `legacy-unbounded` | for RendererHostMsg::GetFontFallback (sync) | — | browser->renderer |
+| `FontFiles` | `legacy-unbounded+files` | for RendererHostMsg::GetFontFiles (sync) | — | browser->renderer |
+| `FontUniqueName` | `fixed` | for RendererHostMsg::GetFontUniqueName (sync) | — | browser->renderer |
+| `StorageAreaChanged` | `legacy-unbounded` | — | — | browser->renderer |
+| `StorageAreaChangeFailed` | `legacy-unbounded` | — | — | browser->renderer |
+| `UpdateVisualProperties` | `fixed` | — | — | — |
+| `StopFrameLoading` | `fixed` | — | — | — |
+| `UpdateScreenRects` | `fixed` | — | — | — |
+| `RequestVisualState` | `fixed` | RendererHostMsg::VisualStateReady | — | browser->renderer |
+| `RequestIdleFrame` | `fixed` | — | — | — |
+| `WebDriver` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
+| `DevToolsAttach` | `legacy-unbounded` | — | — | browser->renderer |
+| `DevToolsDetach` | `legacy-unbounded` | — | — | browser->renderer |
+| `DevToolsMessage` | `legacy-unbounded` | — | — | browser->renderer |
+| `WasHidden` | `fixed` | — | — | — |
+| `WasShown` | `fixed` | — | — | — |
+| `SetFocus` | `fixed` | — | — | — |
+| `ScrollRectToVisible` | `fixed` | — | — | — |
+| `UpdateUserActivationState` | `fixed` | — | — | — |
+| `SetFocusedFrame` | `fixed` | — | — | — |
+| `AdvanceFocus` | `fixed` | RendererHostMsg::DidAdvanceFocus/AdvanceFocusIntoRemote | — | browser->renderer |
+| `PopupMenuClosed` | `fixed` | — | — | — |
+| `HitTestAt` | `fixed` | RendererHostMsg::HitTestResult | — | browser->renderer |
+| `Shutdown` | `fixed` | — | — | — |
+| `Unload` | `fixed` | — | — | — |
+| `Crash` | `fixed` | — | — | — |
+
+## `CompositorMsg`（Browser/Viz -> Compositor）
+
+定義於 `crates/protocol/src/renderer.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `SharedImagePixelsReturned` | `fixed` | — | — | — |
+| `BeginFrame` | `fixed` | — | — | — |
+| `HandleInputEvent` | `legacy-unbounded` | RendererHostMsg::InputEventAck | — | browser->renderer |
+| `ContextLost` | `fixed` | — | — | — |
+
+## `RendererHostMsg`（Renderer -> Browser）
+
+定義於 `crates/protocol/src/renderer.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `RendererReady` | `fixed` | — | — | — |
+| `DidCommitNavigation` | `legacy-unbounded` | for RendererMsg::CommitNavigation | frame-tree | frame-owner |
+| `DidCommitSameDocumentNavigation` | `legacy-unbounded` | — | session-history | frame-owner |
+| `DidOpenDocumentInputStream` | `legacy-unbounded` | — | session-history | frame-owner |
+| `SameDocumentNavigationFailed` | `fixed` | — | — | — |
+| `GoToEntryAtOffset` | `fixed` | — | — | — |
+| `NavigationCancellationWindowEnded` | `legacy-unbounded` | — | — | renderer-scope |
+| `ExportPort` | `fixed` | — | — | — |
+| `PostPortMessage` | `legacy-unbounded` | — | port-router | port-owner |
+| `ReleasePort` | `fixed` | — | — | — |
+| `PortLaneLeft` | `fixed` | — | — | — |
+| `PortReleaseDone` | `legacy-unbounded` | for RendererMsg::PortReleased | port-router | port-owner |
+| `ClosePort` | `fixed` | — | — | — |
+| `DidChangeOpener` | `fixed` | — | — | — |
+| `RouteCloseEvent` | `fixed` | — | — | — |
+| `FocusPage` | `fixed` | — | — | — |
+| `DidFocusRemoteFrame` | `fixed` | — | — | — |
+| `DidChangeName` | `legacy-unbounded` | — | frame-tree | frame-owner |
+| `UpdateState` | `fixed` | — | — | — |
+| `StopLoading` | `fixed` | — | — | — |
+| `BeginNavigation` | `legacy-unbounded` | RendererMsg::CommitNavigation/NavigationDropped | nav-request | frame-owner |
+| `OpenUrl` | `legacy-unbounded` | — | — | frame-owner |
+| `CreateNewWindow` | `legacy-unbounded` | RendererMsg::NewWindowCreated (sync) | popup-blocker | frame-owner |
+| `RequestClose` | `fixed` | — | — | — |
+| `RequestFocus` | `fixed` | — | — | — |
+| `DidCreateChildFrame` | `legacy-unbounded` | — | frame-tree | frame-owner |
+| `DidChangeFramePolicy` | `fixed` | — | — | — |
+| `DidUpdateReferrerPolicy` | `fixed` | — | — | — |
+| `DidChangeSrcDoc` | `legacy-unbounded` | — | frame-tree | frame-owner |
+| `RouteMessageEvent` | `legacy-unbounded` | — | — | frame-owner |
+| `DidDetachFrame` | `fixed` | — | — | — |
+| `SetCursor` | `fixed` | — | — | — |
+| `ShowPopupMenu` | `legacy-unbounded` | RendererMsg::PopupMenuClosed | popup-menu | renderer-scope |
+| `HidePopupMenu` | `fixed` | — | — | — |
+| `TakeFocus` | `fixed` | — | — | — |
+| `DidFocusFrame` | `fixed` | — | — | — |
+| `FocusRemoteFrame` | `fixed` | — | — | — |
+| `AdvanceFocusIntoRemote` | `fixed` | for RendererMsg::AdvanceFocus | — | frame-owner |
+| `DidAdvanceFocus` | `fixed` | for RendererMsg::AdvanceFocus | — | renderer-scope |
+| `InputEventAck` | `fixed` | — | — | — |
+| `ScrollRectToVisibleInParent` | `fixed` | — | — | — |
+| `UpdateUserActivationState` | `fixed` | — | — | — |
+| `DidReceiveUserActivation` | `fixed` | — | — | — |
+| `UpdateTitle` | `legacy-unbounded` | — | frame-tree | renderer-scope |
+| `FetchResource` | `legacy-unbounded` | RendererMsg::ResourceResponse/ResourceResponseHead | loader-table | loader-origin |
+| `CancelResource` | `fixed` | none | — | renderer-scope |
+| `FollowRedirect` | `fixed` | for RendererMsg::ReceivedRedirect | — | renderer-scope |
+| `FetchResourceSync` | `legacy-unbounded` | RendererMsg::SyncResourceResponse (sync) | loader-table | loader-origin |
+| `CancelSyncResource` | `fixed` | none | — | renderer-scope |
+| `DedicatedWorkerCreated` | `legacy-unbounded` | RendererMsg::DedicatedWorkerScript | worker-table | loader-origin |
+| `DedicatedWorkerGone` | `fixed` | — | — | — |
+| `ConnectSharedWorker` | `legacy-unbounded` | — | worker-table | loader-origin |
+| `SharedWorkerStarted` | `fixed` | — | — | — |
+| `SharedWorkerScriptFailed` | `fixed` | — | — | — |
+| `SharedWorkerGone` | `fixed` | — | — | — |
+| `RegisterBlobUrl` | `legacy-unbounded` | — | blob-registry | loader-origin |
+| `OpenStorageArea` | `fixed` | RendererMsg::StorageAreaOpened (sync) | dom-storage | frame-owner |
+| `GetCookies` | `legacy-unbounded` | RendererMsg::Cookies (sync) | — | loader-origin |
+| `SetCookie` | `legacy-unbounded` | — | cookie-jar | loader-origin |
+| `CookiesEnabled` | `legacy-unbounded` | RendererMsg::CookiesEnabled (sync) | — | loader-origin |
+| `GetFontFamily` | `fixed` | RendererMsg::FontFamily (sync) | — | renderer-scope |
+| `GetFontFallback` | `fixed` | RendererMsg::FontFallback (sync) | — | renderer-scope |
+| `GetFontFiles` | `legacy-unbounded` | RendererMsg::FontFiles (sync) | — | renderer-scope |
+| `GetFontUniqueName` | `legacy-unbounded` | RendererMsg::FontUniqueName (sync) | — | renderer-scope |
+| `ChangeStorage` | `legacy-unbounded` | — | dom-storage | renderer-scope |
+| `ForgetStorageAreas` | `fixed` | — | — | — |
+| `IndexedDb` | `legacy-unbounded` | — | — | sub-protocol |
+| `Blob` | `legacy-unbounded` | — | — | sub-protocol |
+| `WebSocket` | `legacy-unbounded` | — | — | sub-protocol |
+| `BroadcastChannel` | `legacy-unbounded` | — | — | sub-protocol |
+| `RevokeBlobUrl` | `legacy-unbounded` | — | — | loader-origin |
+| `DidFinishLoad` | `legacy-unbounded` | — | — | renderer-scope |
+| `ReftestWaitEnded` | `fixed` | — | — | — |
+| `TestharnessResults` | `legacy-unbounded` | — | — | web-tests-only |
+| `HitTestResult` | `fixed` | for RendererMsg::HitTestAt | — | renderer-scope |
+| `IdleFrameReady` | `fixed` | — | — | — |
+| `VisualStateReady` | `fixed` | for RendererMsg::RequestVisualState | — | renderer-scope |
+| `WebDriverReply` | `legacy-unbounded` | for RendererMsg::WebDriver | — | renderer-scope |
+| `DevToolsMessage` | `legacy-unbounded` | — | — | devtools-session |
+| `DevToolsSessionState` | `legacy-unbounded` | — | devtools-session | devtools-session |
+| `SynchronizeChildVisualProperties` | `fixed` | — | — | — |
+| `RendererGone` | `fixed` | — | — | — |
+
+## `CompositorFrameSinkMsg`（Compositor -> Viz）
+
+定義於 `crates/protocol/src/viz.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `SubmitCompositorFrame` | `legacy-unbounded` | — | viz-surface | view-sinks |
+| `SetNeedsBeginFrame` | `fixed` | — | — | — |
+| `DidNotProduceFrame` | `fixed` | — | — | — |
+| `CreateSharedImage` | `shared-buffer` | — | viz-surface | view-sinks |
+| `DestroySharedImage` | `fixed` | — | — | — |
+
+## `IdbHostRequest`（Renderer -> Browser (IndexedDB)）
+
+定義於 `crates/protocol/src/indexed_db.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `Databases` | `fixed` | IdbClientEvent::DatabasesResult | — | loader-origin |
+| `Open` | `legacy-unbounded` | IdbClientEvent::OpenSuccess/OpenError/UpgradeNeeded | idb-conn | loader-origin |
+| `DeleteDatabase` | `legacy-unbounded` | IdbClientEvent::DeleteSuccess/DeleteError | — | loader-origin |
+| `AckVersionChange` | `fixed` | for IdbClientEvent::VersionChange | — | loader-origin |
+| `CloseConnection` | `fixed` | — | — | — |
+| `BeginTransaction` | `legacy-unbounded` | — | idb-tx | loader-origin |
+| `SubmitOp` | `legacy-unbounded` | IdbClientEvent::OpResult | idb-tx | loader-origin |
+| `CommitTransaction` | `fixed` | — | — | — |
+| `AbortTransaction` | `legacy-unbounded` | — | — | loader-origin |
+| `ForgetScope` | `fixed` | — | — | — |
+
+## `IdbClientEvent`（Browser -> Renderer (IndexedDB)）
+
+定義於 `crates/protocol/src/indexed_db.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `DatabasesResult` | `legacy-unbounded` | for IdbHostRequest::Databases | — | browser->renderer |
+| `VersionChange` | `fixed` | IdbHostRequest::AckVersionChange | — | browser->renderer |
+| `Blocked` | `fixed` | for IdbHostRequest::Open/DeleteDatabase | — | browser->renderer |
+| `UpgradeNeeded` | `legacy-unbounded` | for IdbHostRequest::Open | — | browser->renderer |
+| `OpenSuccess` | `legacy-unbounded` | for IdbHostRequest::Open | — | browser->renderer |
+| `OpenError` | `legacy-unbounded` | for IdbHostRequest::Open | — | browser->renderer |
+| `DeleteSuccess` | `fixed` | for IdbHostRequest::DeleteDatabase | — | browser->renderer |
+| `DeleteError` | `legacy-unbounded` | for IdbHostRequest::DeleteDatabase | — | browser->renderer |
+| `OpResult` | `legacy-unbounded` | for IdbHostRequest::SubmitOp | — | browser->renderer |
+| `TransactionComplete` | `fixed` | — | — | — |
+| `TransactionAbort` | `legacy-unbounded` | — | — | browser->renderer |
+| `ConnectionClosed` | `fixed` | — | — | — |
+
+## `BlobHostRequest`（Renderer -> Browser (Blob)）
+
+定義於 `crates/protocol/src/blob.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `Register` | `legacy-unbounded` | — | blob-registry | renderer-scope |
+| `Read` | `fixed` | BlobClientEvent::ReadStarted | — | renderer-scope |
+| `Drop` | `fixed` | — | — | — |
+| `AcquireTestBlob` | `legacy-unbounded` | BlobClientEvent::TestBlobAcquired | — | web-tests-only |
+
+## `BlobClientEvent`（Browser -> Renderer (Blob)）
+
+定義於 `crates/protocol/src/blob.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `ReadStarted` | `pipe` | for BlobHostRequest::Read | — | browser->renderer |
+| `TestBlobAcquired` | `legacy-unbounded` | for BlobHostRequest::AcquireTestBlob | — | browser->renderer |
+
+## `WebSocketHostRequest`（Renderer -> Browser (WebSocket)）
+
+定義於 `crates/protocol/src/websocket.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `Open` | `legacy-unbounded` | — | ws-conn | loader-origin |
+| `SendChunk` | `legacy-unbounded` | — | ws-conn | renderer-scope |
+| `Close` | `legacy-unbounded` | — | ws-conn | renderer-scope |
+| `AddReceiveQuota` | `fixed` | — | — | — |
+| `Abort` | `fixed` | — | — | — |
+
+## `WebSocketClientEvent`（Browser -> Renderer (WebSocket)）
+
+定義於 `crates/protocol/src/websocket.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `Opened` | `legacy-unbounded` | — | — | browser->renderer |
+| `MessageChunk` | `legacy-unbounded` | — | — | browser->renderer |
+| `SendAck` | `fixed` | — | — | — |
+| `Closing` | `legacy-unbounded` | — | — | browser->renderer |
+| `Closed` | `legacy-unbounded` | — | — | browser->renderer |
+
+## `BroadcastChannelHostRequest`（Renderer -> Browser (BroadcastChannel)）
+
+定義於 `crates/protocol/src/broadcast_channel.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `Register` | `legacy-unbounded` | — | bc-registry | loader-origin |
+| `PostMessage` | `legacy-unbounded` | — | none | renderer-scope |
+| `Unregister` | `fixed` | — | — | — |
+
+## `BroadcastChannelEvent`（Browser -> Renderer (BroadcastChannel)）
+
+定義於 `crates/protocol/src/broadcast_channel.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `Deliver` | `legacy-unbounded` | — | none | browser->renderer |
+| `ReleaseLocalAttachment` | `fixed` | — | — | — |
+
+## `WebDriverCommand`（Browser -> Renderer (WebDriver)）
+
+定義於 `crates/protocol/src/webdriver.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `ExecuteScript` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
+| `FindElements` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
+| `ElementRect` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
+| `ElementTagName` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
+| `ElementAttribute` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
+| `ElementProperty` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
+| `SwitchToFrame` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
+| `ElementClickPoint` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
+| `ElementScreenshotRect` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
+| `FrameViewport` | `fixed` | — | — | — |
+| `ElementSendKeys` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
+| `Probe` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
+| `ScrollIntoViewIfNeeded` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
+| `RemoteFrameViewport` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
+| `ElementClear` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |

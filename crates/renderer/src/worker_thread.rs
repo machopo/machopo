@@ -369,7 +369,9 @@ pub(crate) type WorkerScheduler = SequenceManager<WorkerSpec>;
 /// Posts `task` to the worker whose scheduler `tasks` is, in its queue;
 /// dropped once its thread has gone.
 pub(crate) fn post_task(tasks: &WorkerScheduler, task: WorkerTask) {
-    let _ = tasks.post(task.queue(), task);
+    if tasks.post(task.queue(), task).is_err() {
+        // Worker thread already exited; task is dropped.
+    }
 }
 
 /// What wakes the worker whose scheduler `tasks` is for its engine's
@@ -390,7 +392,9 @@ fn platform_task_waker(
         let task = WorkerTask::PlatformTasks(priority);
         match at {
             Some(at) => {
-                let _ = tasks.post_at(task.queue(), task, at);
+                if tasks.post_at(task.queue(), task, at).is_err() {
+                    // Worker thread already exited; delayed task is dropped.
+                }
             }
             None => {
                 if !posted.of(priority).swap(true, Ordering::AcqRel) {
@@ -623,6 +627,10 @@ impl Workers {
     fn gone(&self, token: DedicatedWorkerToken) {
         self.scheduler
             .remove_worker_route(WorkerToken::Dedicated(token));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .send(RendererHostMsg::DedicatedWorkerGone { worker: token });
@@ -641,7 +649,7 @@ impl Workers {
     pub(crate) fn terminate_all(&self) {
         self.terminate_running();
         for thread in self.threads.borrow_mut().drain(..) {
-            let _ = thread.join();
+            drop(thread.join());
         }
     }
 
@@ -724,6 +732,10 @@ impl Workers {
                         shared,
                     },
                 );
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self
                     .to_browser
                     .send(RendererHostMsg::DedicatedWorkerCreated {
@@ -764,6 +776,10 @@ impl Workers {
         // before `ConnectSharedWorker`.
         let port = dom_api::PortBridge::export(bridge.as_ref(), start.port);
         let client_id = self.scheduler.next_worker_id();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .bound(local_root)
@@ -837,6 +853,10 @@ impl SharedWorkers {
         self.reap_finished();
         let token = init.worker;
         let Some(engine) = self.engine else {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .to_browser
                 .send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
@@ -893,6 +913,10 @@ impl SharedWorkers {
                 tracing::warn!(%error, "no thread for a shared worker");
                 self.scheduler
                     .remove_worker_route(WorkerToken::Shared(token));
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self
                     .to_browser
                     .send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
@@ -904,7 +928,9 @@ impl SharedWorkers {
     /// fallback queue; dropping `port` if `worker` is no longer running causes
     /// `PortBridge` to send `ClosePort`.
     pub(crate) fn connect(&self, worker: SharedWorkerToken, port: dom::PortEnd) {
-        let _ = self.scheduler.try_send_worker_connect(worker, port);
+        if let Err(port) = self.scheduler.try_send_worker_connect(worker, port) {
+            drop(port);
+        }
     }
 
     /// Stops `worker` immediately when commanded by the browser
@@ -931,7 +957,7 @@ impl SharedWorkers {
             }
         }
         for thread in self.threads.drain(..) {
-            let _ = thread.join();
+            drop(thread.join());
         }
     }
 
@@ -939,7 +965,7 @@ impl SharedWorkers {
         let mut i = 0;
         while i < self.threads.len() {
             if self.threads[i].is_finished() {
-                let _ = self.threads.swap_remove(i).join();
+                drop(self.threads.swap_remove(i).join());
             } else {
                 i = i.saturating_add(1);
             }
@@ -1067,6 +1093,10 @@ impl GlobalHost {
         let request_id = self.next_request_id();
         let worker = Some(self.token);
         let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker,
@@ -1099,6 +1129,10 @@ impl GlobalHost {
                         request_id: redirected,
                         ..
                     } if redirected == request_id => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = self
                             .to_browser
                             .send(RendererHostMsg::FollowRedirect { request_id, worker });
@@ -1119,6 +1153,10 @@ impl GlobalHost {
         };
         self.tasks.put_back(WorkerQueue::Browser, others);
         if !matches!(outcome, SyncLoad::Done(_)) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.to_browser.send(RendererHostMsg::CancelResource {
                 request_id,
                 worker,
@@ -1180,6 +1218,10 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
                 is_xhr: request.is_xhr,
             },
         );
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: Some(self.token),
@@ -1250,6 +1292,10 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             referrer_policy
         };
         self.module_fetches.borrow_mut().insert(request_id);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: Some(self.token),
@@ -1273,6 +1319,10 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             request_id
         };
         self.xhr_streams.borrow_mut().remove(&request_id);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::CancelResource {
             request_id,
             worker: Some(self.token),
@@ -1283,6 +1333,10 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
     /// Before any load of it, on the same channel.
     fn register_blob_url(&self, url: &str, data: &dom::BlobData) {
         self.blob_urls.borrow_mut().insert(url.to_owned());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::RegisterBlobUrl {
             worker: Some(self.token),
             loader: self.loader,
@@ -1303,6 +1357,10 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             return;
         }
         self.blob_urls.borrow_mut().remove(url);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::RevokeBlobUrl {
             worker: Some(self.token),
             loader: self.loader,
@@ -1324,6 +1382,10 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         blobs: Vec<dom::BlobData>,
     ) {
         let guards = crate::blob::encode_idb_request_blobs(&mut request, &blobs);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::IndexedDb(request));
         drop(guards);
     }
@@ -1710,6 +1772,10 @@ fn run_shared(thread: SharedWorkerThread) {
     }
     let Ok(url) = url::Url::parse(&init.url) else {
         scheduler.remove_worker_route(worker_token);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = to_browser.send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
         return;
     };
@@ -1874,6 +1940,10 @@ fn run_shared(thread: SharedWorkerThread) {
     if ran == Some(false) {
         workers.terminate_all();
         scheduler.remove_worker_route(worker_token);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = to_browser.send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
         return;
     }
@@ -1882,9 +1952,17 @@ fn run_shared(thread: SharedWorkerThread) {
             tasks.close();
             workers.terminate_all();
             scheduler.remove_worker_route(worker_token);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_browser.send(RendererHostMsg::SharedWorkerGone { worker: token });
             return;
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = to_browser.send(RendererHostMsg::SharedWorkerStarted { worker: token });
     }
     let mut no_begin_frame = None;
@@ -1916,9 +1994,17 @@ fn run_shared(thread: SharedWorkerThread) {
     workers.terminate_all();
     if failed && !shared.stopping() {
         scheduler.remove_worker_route(worker_token);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = to_browser.send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
     } else if closing.get() && !shared.stopping() {
         scheduler.remove_worker_route(worker_token);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = to_browser.send(RendererHostMsg::SharedWorkerGone { worker: token });
     }
 }
@@ -1956,7 +2042,9 @@ fn setup_worker_engine(
             let task = WorkerTask::DomTask { number };
             match at {
                 Some(at) => {
-                    let _ = tasks.post_at(WorkerQueue::Dom, task, at);
+                    if tasks.post_at(WorkerQueue::Dom, task, at).is_err() {
+                        // Worker thread already exited; delayed task is dropped.
+                    }
                 }
                 None => post_task(&tasks, task),
             }
@@ -2015,6 +2103,10 @@ fn new_worker_fetch_streams(
             }
         }),
         move |request_id| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_browser.send(RendererHostMsg::CancelResource {
                 request_id,
                 worker: Some(worker_token),
@@ -2422,6 +2514,10 @@ fn run_worker_loop(
                                     if !closing.get()
                                         && let WorkerToken::Shared(token) = worker_token
                                     {
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "legacy unhandled send result"
+                                        )]
                                         let _ =
                                             to_browser.send(RendererHostMsg::SharedWorkerStarted {
                                                 worker: token,
@@ -2441,6 +2537,10 @@ fn run_worker_loop(
                     if fetches.borrow().contains_key(&request_id)
                         || module_fetches.borrow().contains(&request_id) =>
                 {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = to_browser.send(RendererHostMsg::FollowRedirect {
                         request_id,
                         worker: Some(worker_token),

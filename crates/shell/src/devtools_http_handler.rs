@@ -19,6 +19,25 @@
 //! which opens a tab, takes only `PUT` (a page's `<img>` can make a GET).
 //! The target ids, which `/json/close/<id>` takes from a GET, are random.
 
+#![warn(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unreachable
+)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        reason = "tests"
+    )
+)]
+
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
@@ -218,28 +237,50 @@ impl Drop for DevToolsHttpHandler {
 /// form of a UUID.
 fn browser_id() -> String {
     let mut bytes = [0u8; 16];
+    #[expect(
+        clippy::expect_used,
+        reason = "OS CSPRNG failure is unrecoverable at DevTools HTTP listener startup"
+    )]
     getrandom::fill(&mut bytes).expect("the operating system gives random numbers");
-    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = bytes;
     format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
+        "{b0:02x}{b1:02x}{b2:02x}{b3:02x}-{b4:02x}{b5:02x}-{b6:02x}{b7:02x}-{b8:02x}{b9:02x}-{b10:02x}{b11:02x}{b12:02x}{b13:02x}{b14:02x}{b15:02x}"
     )
 }
 
 /// Accepts connections until `stopped`, then lets the websockets send what
 /// they have left.
 fn serve(listener: TcpListener, context: Arc<Context>, mut stopped: oneshot::Receiver<()>) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()
-        .expect("a tokio runtime");
+    else {
+        tracing::error!("devtools_http_handler: failed to create tokio runtime");
+        return;
+    };
     runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::from_std(listener).expect("a nonblocking listener");
+        let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+            tracing::error!("devtools_http_handler: failed to adopt nonblocking listener");
+            return;
+        };
         loop {
             let stream = tokio::select! {
                 _ = &mut stopped => break,
@@ -280,7 +321,7 @@ fn respond(status: StatusCode, content_type: &str, body: String) -> Response<Ful
         .status(status)
         .header(CONTENT_TYPE, content_type)
         .body(Full::new(Bytes::from(body)))
-        .expect("a response")
+        .unwrap_or_else(|_| Response::new(Full::default()))
 }
 
 fn text(status: StatusCode, body: impl Into<String>) -> Response<Full<Bytes>> {
@@ -516,7 +557,7 @@ async fn upgrade(
         .header(CONNECTION, HeaderValue::from_static("Upgrade"))
         .header(SEC_WEBSOCKET_ACCEPT, accept)
         .body(Full::default())
-        .expect("a response")
+        .unwrap_or_else(|_| Response::new(Full::default()))
 }
 
 /// A client's websocket, until either end closes it: its messages to the

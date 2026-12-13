@@ -75,7 +75,7 @@ impl Drop for Shared {
             return;
         }
         if let Some(thread) = writer.thread.take() {
-            let _ = thread.join();
+            drop(thread.join());
         }
     }
 }
@@ -188,6 +188,10 @@ impl ContentSettings {
             && let Some(writer) = &self.shared.writer
             && let Some(to_thread) = &writer.to_thread
         {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_thread.send(WriteTask::Set {
                 origin: serialized,
                 setting: SETTING_POPUPS,
@@ -205,6 +209,10 @@ impl ContentSettings {
         };
         writer.closed.store(true, Ordering::Relaxed);
         if let Some(to_thread) = &writer.to_thread {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_thread.send(WriteTask::Close);
         }
     }

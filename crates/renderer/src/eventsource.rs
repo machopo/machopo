@@ -150,6 +150,10 @@ impl EventSourceManager {
                     },
                 );
                 self.by_request.insert(request_id, connection_id);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.to_browser.send(RendererHostMsg::FetchResource {
                     request_id,
                     worker,
@@ -161,6 +165,10 @@ impl EventSourceManager {
                 if let Some(entry) = self.by_connection.remove(&connection_id) {
                     self.by_request.remove(&entry.request_id);
                     if entry.completion.is_none() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = self.to_browser.send(RendererHostMsg::CancelResource {
                             request_id: entry.request_id,
                             worker: self.worker.map(|(token, _)| token),
@@ -334,6 +342,10 @@ impl EventSourceManager {
         let worker = self.worker.map(|(token, _)| token);
         for (_, entry) in self.by_connection.drain() {
             if entry.completion.is_none() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.to_browser.send(RendererHostMsg::CancelResource {
                     request_id: entry.request_id,
                     worker,

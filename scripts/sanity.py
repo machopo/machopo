@@ -289,6 +289,10 @@ PROTOCOL_NOT_SERIALIZABLE = re.compile(
     r"serde\(skip\)|\bArc<dyn\b|\bBox<dyn\b|\bRc<|\bWeak<|\bfn\(|\bimpl\s+Fn|\bdyn\s+Fn"
 )
 PROTOCOL_ALLOWED = {
+    "crates/protocol/src/bounded.rs": {
+        "_marker: PhantomData<fn() -> T>,":
+            "zero-sized type marker for `BoundedWire`, not a runtime function pointer",
+    },
     "crates/protocol/src/viz.rs": {
         # Between the browser and Viz, which stays in the browser process.
         "#[serde(skip)]": "`CopyOutputRequest`'s and `BeginFrameObserver`'s callbacks",
@@ -321,7 +325,11 @@ PROTOCOL_ALLOWED = {
 # them). The files of those two types themselves are skipped. Lines
 # (trimmed) allowed, by file, with why.
 PROTOCOL_RAW_BYTES = re.compile(r"\bVec<u8>|\[u8\]>|\bBytes\b")
-PROTOCOL_BIG_BUFFER = ("crates/protocol/src/big_buffer.rs", "crates/protocol/src/relay_buffer.rs")
+PROTOCOL_BIG_BUFFER = (
+    "crates/protocol/src/big_buffer.rs",
+    "crates/protocol/src/bounded.rs",
+    "crates/protocol/src/relay_buffer.rs",
+)
 PROTOCOL_BYTES_ALLOWED = {
     "crates/protocol/src/viz.rs": {
         "pub pixels: Vec<u8>,": "`CopyOutputResult`'s: Viz to the browser, in one process",
@@ -451,6 +459,771 @@ STATICS_ALLOWED = {
 }
 
 
+# --- protocol MaxWireLen & legacy_unbounded ratchet ---------------------------
+
+# Files under `crates/protocol/src/` that define non-cross-process protocols
+# (browser <-> automation CDP JSON) or the wire container primitives themselves.
+PROTOCOL_WIRE_LEN_SKIP_FILES = (
+    "crates/protocol/src/automation.rs",
+    "crates/protocol/src/big_buffer.rs",
+    "crates/protocol/src/bounded.rs",
+    "crates/protocol/src/relay_buffer.rs",
+)
+
+# `Serialize` structs/enums in cross-process protocol modules that do not cross
+# a process boundary (in-process browser <-> Viz only) and therefore omit
+# `MaxWireLen`. Shrink-only: stale entries fail.
+PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED = {
+    "crates/protocol/src/viz.rs": {
+        "DisplayMsg": "in-process browser -> Viz control messages",
+        "CopyOutputRequest": "in-process browser -> Viz callback request",
+        "BeginFrameObserver": "in-process browser -> Viz observer callbacks",
+        "CopyOutputResult": "in-process Viz -> browser screenshot pixels",
+        "VizMsg": "in-process browser <-> Viz thread queue",
+    },
+}
+
+# Root cross-process message enums that must carry `#[wire_len(check_message_limit)]`
+# so every non-legacy variant is statically asserted to fit inside
+# `ipc::core::frame::MAX_PAYLOAD_LEN` (minus the `Routed` / `ToSink` envelope).
+PROTOCOL_ROOT_MESSAGE_LIMIT = {
+    "crates/protocol/src/blob.rs": ("BlobHostRequest", "BlobClientEvent"),
+    "crates/protocol/src/broadcast_channel.rs": ("BroadcastChannelHostRequest", "BroadcastChannelEvent"),
+    "crates/protocol/src/indexed_db.rs": ("IdbHostRequest", "IdbClientEvent"),
+    "crates/protocol/src/renderer.rs": ("RendererMsg", "CompositorMsg", "RendererHostMsg"),
+    "crates/protocol/src/viz.rs": ("CompositorFrameSinkMsg",),
+    "crates/protocol/src/webdriver.rs": ("WebDriverCommand",),
+    "crates/protocol/src/websocket.rs": ("WebSocketHostRequest", "WebSocketClientEvent"),
+}
+
+# Shrink-only per-file count of `#[wire_len(legacy_unbounded)]` attributes in
+# non-test `crates/protocol/src/` code. Adding any new unbounded field fails;
+# migrating legacy fields requires lowering or removing the count here.
+PROTOCOL_LEGACY_UNBOUNDED = {
+    "crates/protocol/src/blob.rs": 9,
+    "crates/protocol/src/broadcast_channel.rs": 8,
+    "crates/protocol/src/font.rs": 4,
+    "crates/protocol/src/indexed_db.rs": 73,
+    "crates/protocol/src/input.rs": 4,
+    "crates/protocol/src/network.rs": 33,
+    "crates/protocol/src/renderer.rs": 142,
+    "crates/protocol/src/viz.rs": 14,
+    "crates/protocol/src/webdriver.rs": 26,
+    "crates/protocol/src/websocket.rs": 9,
+}
+
+# Audited Track 2b manual `impl MaxWireLen` outside `bounded.rs`:
+# maps `(relative_path, TypeName)` to audit note + worst-case unit test name.
+PROTOCOL_MANUAL_MAX_WIRE_LEN: dict[tuple[str, str], str] = {}
+
+CFG_TEST_MOD = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+ITEM_DECL = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(struct|enum|fn|impl|const|static|type|trait|mod|use)\b(?:\s+(\w+))?")
+MANUAL_MAX_WIRE_LEN = re.compile(r"\bimpl\b[^{]*\bMaxWireLen\s+for\s+(\w+)")
+MANUAL_SERIALIZE = re.compile(r"\bimpl\b[^{]*\bSerialize\s+for\s+(\w+)")
+
+
+def strip_cfg_test_modules(text: str) -> str:
+    """Replaces `#[cfg(test)] mod ... { ... }` bodies with blank lines,
+    preserving line numbers of non-test code."""
+    out = list(text)
+    pos = 0
+    while m := CFG_TEST_MOD.search(text, pos):
+        start = m.start()
+        i = m.end()  # right after the opening `{`
+        depth = 1
+        in_string = False
+        in_line_comment = False
+        while i < len(text) and depth > 0:
+            c = text[i]
+            if in_line_comment:
+                if c == "\n":
+                    in_line_comment = False
+            elif in_string:
+                if c == "\\" and i + 1 < len(text):
+                    i += 1
+                elif c == '"':
+                    in_string = False
+            else:
+                if c == "/" and i + 1 < len(text) and text[i + 1] == "/":
+                    in_line_comment = True
+                    i += 1
+                elif c == '"':
+                    in_string = True
+                elif c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+            i += 1
+        for k in range(start, i):
+            if out[k] != "\n":
+                out[k] = " "
+        pos = i
+    return "".join(out)
+
+
+def _protocol_items_with_attrs(text: str):
+    """Yields `(line, kind, name, attrs)` for every top-level `struct`/`enum`
+    declaration in `text`, where `attrs` is the list of attribute bodies
+    attached directly above it."""
+    # Strip line comments while preserving newlines so positions map cleanly.
+    code = re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), text)
+    # Collect `(start_offset, end_offset, line, inner, body)` for all attributes.
+    attrs_by_end: list[tuple[int, int, int, bool, str]] = []
+    for match in ATTRIBUTE_START.finditer(code):
+        depth, i, in_string = 1, match.end(), False
+        while i < len(code) and depth:
+            c = code[i]
+            if in_string:
+                if c == "\\":
+                    i += 1
+                elif c == '"':
+                    in_string = False
+            elif c == '"':
+                in_string = True
+            elif c == "[":
+                depth += 1
+            elif c == "]":
+                depth -= 1
+            i += 1
+        line = code.count("\n", 0, match.start()) + 1
+        attrs_by_end.append((match.start(), i, line, match.group(1) == "!", code[match.end() : i - 1]))
+
+    # Track attributes immediately preceding each top-level item.
+    lines = code.splitlines(keepends=True)
+    line_starts = []
+    offset = 0
+    for ln in lines:
+        line_starts.append(offset)
+        offset += len(ln)
+
+    attr_idx = 0
+    pending: list[str] = []
+    brace_depth = 0
+    for line_no, raw_line in enumerate(lines, 1):
+        start_off = line_starts[line_no - 1]
+        end_off = start_off + len(raw_line)
+        # Advance brace depth only after checking declarations at depth 0.
+        if brace_depth == 0:
+            while attr_idx < len(attrs_by_end) and attrs_by_end[attr_idx][0] < end_off:
+                a_start, a_end, _, inner, body = attrs_by_end[attr_idx]
+                if not inner and a_start >= start_off:
+                    pending.append(body)
+                attr_idx += 1
+            stripped = raw_line.strip()
+            if stripped and not stripped.startswith("#") and not stripped.startswith("]"):
+                m = ITEM_DECL.match(raw_line)
+                if m:
+                    kind, name = m.group(1), m.group(2)
+                    if kind in ("struct", "enum") and name:
+                        yield line_no, kind, name, list(pending)
+                    pending.clear()
+        # Update brace depth ignoring string literals on this line.
+        in_str = False
+        i = 0
+        while i < len(raw_line):
+            c = raw_line[i]
+            if in_str:
+                if c == "\\":
+                    i += 1
+                elif c == '"':
+                    in_str = False
+            elif c == '"':
+                in_str = True
+            elif c == "{":
+                brace_depth += 1
+            elif c == "}":
+                brace_depth = max(0, brace_depth - 1)
+                if brace_depth == 0:
+                    pending.clear()
+            i += 1
+
+
+def protocol_wire_len_problems(
+    root: Path = ROOT,
+    *,
+    legacy_counts: dict[str, int] = PROTOCOL_LEGACY_UNBOUNDED,
+    manual_impls: dict[tuple[str, str], str] = PROTOCOL_MANUAL_MAX_WIRE_LEN,
+    no_mwl_allowed: dict[str, dict[str, str]] = PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED,
+    root_limits: dict[str, tuple[str, ...]] = PROTOCOL_ROOT_MESSAGE_LIMIT,
+    skip_files: tuple[str, ...] = PROTOCOL_WIRE_LEN_SKIP_FILES,
+) -> list[str]:
+    """Enforces compile-time `MaxWireLen` rules on `crates/protocol/src/`:
+    - No new `#[wire_len(legacy_unbounded)]` attributes (shrink-only per-file count).
+    - Every `Serialize` struct/enum in cross-process protocol modules derives
+      `MaxWireLen` (or is in the audited Track 2b manual list or in-process list).
+    - Every manual `impl MaxWireLen` outside `bounded.rs` is registered in the
+      audited list.
+    - Every root cross-process message enum carries `#[wire_len(check_message_limit)]`.
+    """
+    problems: list[str] = []
+    proto_dir = root / "crates" / "protocol" / "src"
+    if not proto_dir.is_dir():
+        return problems
+
+    seen_files: set[str] = set()
+    seen_manual: set[tuple[str, str]] = set()
+    seen_no_mwl: set[tuple[str, str]] = set()
+    seen_roots: set[tuple[str, str]] = set()
+
+    for path in sorted(proto_dir.rglob("*.rs")):
+        rel = path.relative_to(root).as_posix()
+        seen_files.add(rel)
+        text = strip_cfg_test_modules(path.read_text(encoding="utf-8"))
+
+        # 1. Count `#[wire_len(legacy_unbounded)]` attributes.
+        legacy_count = 0
+        for _line, inner, body in rust_attributes(text):
+            if not inner and re.fullmatch(r"\s*wire_len\s*\(\s*legacy_unbounded\s*\)\s*", body):
+                legacy_count += 1
+        allowed_legacy = legacy_counts.get(rel, 0)
+        if legacy_count > allowed_legacy:
+            problems.append(
+                f"{rel}: has {legacy_count} `#[wire_len(legacy_unbounded)]` attributes "
+                f"(allowed {allowed_legacy}): use a bounded type (`BoundedString`, `BoundedVec`, "
+                "`BoundedBigBuffer`, `BoundedRelayBuffer`, or `BoundedWire`) instead"
+            )
+        elif legacy_count < allowed_legacy:
+            problems.append(
+                f"{rel}: `#[wire_len(legacy_unbounded)]` dropped to {legacy_count} "
+                f"(listed {allowed_legacy}): lower or remove its entry in PROTOCOL_LEGACY_UNBOUNDED"
+            )
+
+        # 2. Audited manual `impl MaxWireLen` outside `bounded.rs`.
+        if rel != "crates/protocol/src/bounded.rs":
+            for number, line in enumerate(text.splitlines(), 1):
+                code = line.split("//", 1)[0]
+                if m := MANUAL_MAX_WIRE_LEN.search(code):
+                    key = (rel, m.group(1))
+                    seen_manual.add(key)
+                    if key not in manual_impls:
+                        problems.append(
+                            f"{rel}:{number}: manual `impl MaxWireLen for {m.group(1)}` outside bounded.rs: "
+                            "use `#[derive(MaxWireLen)]`, or register in PROTOCOL_MANUAL_MAX_WIRE_LEN with a worst-case test"
+                        )
+
+        if rel in skip_files:
+            continue
+
+        # 3. Every `Serialize` struct/enum must have `MaxWireLen`, and root enums
+        #    must carry `#[wire_len(check_message_limit)]`.
+        allowed_types = no_mwl_allowed.get(rel, {})
+        expected_roots = set(root_limits.get(rel, ()))
+        for line_no, _kind, name, attrs in _protocol_items_with_attrs(text):
+            derive_text = " ".join(a for a in attrs if re.match(r"\s*derive\s*\(", a))
+            has_serialize = bool(re.search(r"\bSerialize\b", derive_text))
+            has_max_wire_len = bool(re.search(r"\bMaxWireLen\b", derive_text)) or (rel, name) in manual_impls
+            if has_serialize and not has_max_wire_len:
+                if name in allowed_types:
+                    seen_no_mwl.add((rel, name))
+                else:
+                    problems.append(
+                        f"{rel}:{line_no}: `{name}` derives `Serialize` without `MaxWireLen`: "
+                        "add `#[derive(MaxWireLen)]` (or list in PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED if strictly in-process)"
+                    )
+            if name in expected_roots:
+                seen_roots.add((rel, name))
+                has_limit = any(
+                    re.fullmatch(r"\s*wire_len\s*\(\s*check_message_limit\s*\)\s*", a)
+                    for a in attrs
+                )
+                if not has_limit:
+                    problems.append(
+                        f"{rel}:{line_no}: root message `{name}` is missing `#[wire_len(check_message_limit)]`"
+                    )
+
+        for number, line in enumerate(text.splitlines(), 1):
+            code = line.split("//", 1)[0]
+            if m := MANUAL_SERIALIZE.search(code):
+                name = m.group(1)
+                if (rel, name) not in manual_impls and name not in allowed_types:
+                    problems.append(
+                        f"{rel}:{number}: manual `impl Serialize for {name}` without audited `MaxWireLen` entry"
+                    )
+
+    for rel, allowed in sorted(legacy_counts.items()):
+        if rel not in seen_files and allowed > 0:
+            problems.append(
+                f"{rel}: listed in PROTOCOL_LEGACY_UNBOUNDED ({allowed}) but file does not exist: remove it"
+            )
+    for key in sorted(set(manual_impls) - seen_manual):
+        problems.append(
+            f"{key[0]}: `{key[1]}` in PROTOCOL_MANUAL_MAX_WIRE_LEN isn't there any more: remove it"
+        )
+    for rel, types in sorted(no_mwl_allowed.items()):
+        for name in sorted(types):
+            if (rel, name) not in seen_no_mwl:
+                problems.append(
+                    f"{rel}: `{name}` in PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED isn't there any more: remove it"
+                )
+    for rel, names in sorted(root_limits.items()):
+        for name in names:
+            if (rel, name) not in seen_roots:
+                problems.append(
+                    f"{rel}: root message `{name}` in PROTOCOL_ROOT_MESSAGE_LIMIT not found"
+                )
+
+    return problems
+
+
+# --- let_underscore_must_use ratchet (Rule 2: never discard send results) -----
+
+# Boundary crates that enable `#![warn(clippy::let_underscore_must_use)]`
+# (test-allowed at crate root) so discarding `.send()` results fails clippy.
+MUST_USE_BOUNDARY_CRATES = ("browser", "compositor", "protocol", "renderer", "viz")
+
+# Shrink-only per-file count of `#[expect(clippy::let_underscore_must_use, ...)]`
+# attributes in non-test code of `MUST_USE_BOUNDARY_CRATES`. Adding a new
+# `#[expect]` fails; fixing legacy sends requires lowering or removing the entry.
+LET_UNDERSCORE_EXPECT_ALLOWED = {
+    "crates/browser/src/broadcast_channel.rs": 1,
+    "crates/browser/src/content_settings.rs": 2,
+    "crates/browser/src/dom_storage.rs": 1,
+    "crates/browser/src/font_data_service.rs": 3,
+    "crates/browser/src/indexed_db.rs": 3,
+    "crates/browser/src/port_router.rs": 1,
+    "crates/browser/src/render_process_host.rs": 30,
+    "crates/browser/src/shared_worker.rs": 1,
+    "crates/browser/src/web_contents.rs": 15,
+    "crates/browser/src/websocket.rs": 2,
+    "crates/compositor/src/begin_frame_observers.rs": 4,
+    "crates/compositor/src/mojo_embedder.rs": 2,
+    "crates/compositor/src/proxy_impl.rs": 2,
+    "crates/compositor/src/proxy_main.rs": 1,
+    "crates/renderer/src/blob.rs": 4,
+    "crates/renderer/src/broadcast_channel.rs": 3,
+    "crates/renderer/src/child_process.rs": 4,
+    "crates/renderer/src/eventsource.rs": 3,
+    "crates/renderer/src/font_data.rs": 4,
+    "crates/renderer/src/loader.rs": 3,
+    "crates/renderer/src/port_bridge.rs": 1,
+    "crates/renderer/src/render_thread.rs": 12,
+    "crates/renderer/src/render_thread/css_agent.rs": 1,
+    "crates/renderer/src/render_thread/devtools.rs": 4,
+    "crates/renderer/src/render_thread/documents.rs": 66,
+    "crates/renderer/src/render_thread/dom_agent.rs": 1,
+    "crates/renderer/src/render_thread/log_agent.rs": 1,
+    "crates/renderer/src/render_thread/network_agent.rs": 1,
+    "crates/renderer/src/render_thread/overlay_agent.rs": 1,
+    "crates/renderer/src/render_thread/page_agent.rs": 1,
+    "crates/renderer/src/render_thread/webdriver.rs": 1,
+    "crates/renderer/src/websocket.rs": 11,
+    "crates/renderer/src/worker_thread.rs": 23,
+    "crates/viz/src/thread.rs": 3,
+    "crates/viz/src/wgpu_renderer.rs": 1,
+}
+
+LET_UNDERSCORE_LINT = re.compile(r"\bclippy::let_underscore_must_use\b")
+LINT_WARN_LEVEL = re.compile(r"\b(warn|deny|forbid)\s*\(")
+
+
+def let_underscore_must_use_problems(
+    root: Path = ROOT,
+    *,
+    crates: tuple[str, ...] = MUST_USE_BOUNDARY_CRATES,
+    expect_allowed: dict[str, int] = LET_UNDERSCORE_EXPECT_ALLOWED,
+) -> list[str]:
+    """Enforces `clippy::let_underscore_must_use` across the 5 boundary crates:
+    - Each crate root enables `#![warn(clippy::let_underscore_must_use)]`.
+    - No `#[allow(clippy::let_underscore_must_use)]` outside crate-root
+      `#![cfg_attr(test, allow(..., reason = "tests"))]`.
+    - Every `#[expect(clippy::let_underscore_must_use, ...)]` in non-test code
+      carries a non-empty `reason = "..."` and obeys the shrink-only ratchet.
+    """
+    problems: list[str] = []
+    seen_files: set[str] = set()
+
+    for crate in crates:
+        crate_dir = root / "crates" / crate / "src"
+        if not crate_dir.is_dir():
+            problems.append(f"crates/{crate}/src: boundary crate missing")
+            continue
+        lib_rs = crate_dir / "lib.rs"
+        has_warn = False
+
+        for path in sorted(crate_dir.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            seen_files.add(rel)
+            text = strip_cfg_test_modules(path.read_text(encoding="utf-8"))
+            expect_count = 0
+            for line, inner, body in rust_attributes(text):
+                if not LET_UNDERSCORE_LINT.search(body):
+                    continue
+                is_cfg_test = re.match(r"\s*cfg_attr\s*\(\s*test\s*,", body) is not None
+                if inner and path == lib_rs and not is_cfg_test and LINT_WARN_LEVEL.search(body):
+                    has_warn = True
+                    continue
+                level = LINT_LEVEL.search(body)
+                reason = REASON.search(body)
+                reason_text = reason.group(1) if reason else None
+                where = f"{rel}:{line}"
+                if inner and path == lib_rs and is_cfg_test and level and level.group(1) == "allow" and reason_text == TESTS_REASON:
+                    continue
+                if level and level.group(1) == "expect" and not is_cfg_test:
+                    if not reason_text or not reason_text.strip():
+                        problems.append(
+                            f"{where}: #[expect(clippy::let_underscore_must_use)] without a reason"
+                        )
+                    expect_count += 1
+                else:
+                    problems.append(
+                        f"{where}: allows clippy::let_underscore_must_use: handle the send/must_use result instead"
+                    )
+
+            allowed = expect_allowed.get(rel, 0)
+            if expect_count > allowed:
+                problems.append(
+                    f"{rel}: has {expect_count} `#[expect(clippy::let_underscore_must_use)]` "
+                    f"(allowed {allowed}): handle the Result instead of adding new legacy debt"
+                )
+            elif expect_count < allowed:
+                problems.append(
+                    f"{rel}: `#[expect(clippy::let_underscore_must_use)]` dropped to {expect_count} "
+                    f"(listed {allowed}): lower or remove its entry in LET_UNDERSCORE_EXPECT_ALLOWED"
+                )
+
+        if not has_warn:
+            problems.append(
+                f"crates/{crate}/src/lib.rs: boundary crate must enable `#![warn(clippy::let_underscore_must_use)]`"
+            )
+
+    for rel, allowed in sorted(expect_allowed.items()):
+        if rel not in seen_files and allowed > 0:
+            problems.append(
+                f"{rel}: listed in LET_UNDERSCORE_EXPECT_ALLOWED ({allowed}) but file does not exist: remove it"
+            )
+
+    return problems
+
+
+# --- Browser unbounded channels, cross-process channels, and BadMessage -------
+
+# Shrink-only per-file count of unbounded channels in non-test `BROWSER_SIDE`
+# code (`crossbeam_channel::unbounded()`, `tokio::sync::mpsc::unbounded_channel()`,
+# `std::sync::mpsc::channel()`). New browser-side queues must be bounded.
+BROWSER_UNBOUNDED_CHANNELS_ALLOWED = {
+    "crates/browser/src/content_settings.rs": 1,
+    "crates/browser/src/dom_storage.rs": 1,
+    "crates/browser/src/font_data_service.rs": 1,
+    "crates/browser/src/render_process_host.rs": 1,
+    "crates/indexed_db/src/context.rs": 1,
+    "crates/net/src/cookies/sqlite_persistent_cookie_store.rs": 1,
+    "crates/net/src/http_cache/sql_store.rs": 1,
+    "crates/net/src/lib.rs": 2,
+    "crates/net/src/websocket.rs": 1,
+    "crates/shell/src/browser_window.rs": 1,
+    "crates/shell/src/devtools_http_handler.rs": 1,
+    "crates/shell/src/devtools_pipe_handler.rs": 5,
+    "crates/shell/src/headless.rs": 2,
+    "crates/shell/src/window.rs": 1,
+    "crates/shell/src/windowless.rs": 7,
+    "crates/viz/src/thread.rs": 2,
+    "crates/viz/src/wgpu_renderer.rs": 1,
+}
+
+# Matches zero-argument unbounded channel constructors (never matches bounded
+# `tokio::sync::mpsc::channel(capacity)`, `crossbeam_channel::bounded(cap)`,
+# `oneshot::channel()`, or `renderer::channel()`).
+UNBOUNDED_CHANNEL_CALL = re.compile(
+    r"(?<![.\w:])(?:(?:crossbeam_channel|tokio::sync::mpsc|mpsc)::)?(?:unbounded_channel|unbounded)\s*(?:::<[^>]*>)?\s*\(\s*\)"
+    r"|(?<![.\w:])(?:std::sync::mpsc|mpsc)::channel\s*(?:::<[^>]*>)?\s*\(\s*\)"
+)
+
+# Known cross-process channel / endpoint creation sites outside `crates/ipc/`.
+# New cross-process channels must go through review and be registered here.
+CROSS_PROCESS_CHANNELS_ALLOWED = {
+    "crates/browser/src/render_process_host.rs": 4,
+    "crates/renderer/src/child_process.rs": 2,
+    "crates/shell/src/lib.rs": 1,
+}
+
+CROSS_PROCESS_CHANNEL_CALL = re.compile(
+    r"\b(?:(?:ipc::)?endpoint::endpoint|ipc::platform::(?:spawn_handing|spawn_in|spawn_reading_errors|inherited|Channel::pair)|Channel::pair|IoLoop::new)\s*\("
+)
+
+# Shrink-only count of `BadMessageGuard::LegacyPending` entries in
+# `crates/browser/src/bad_message.rs` (excluding its `#[cfg(test)]` module).
+BAD_MESSAGE_LEGACY_PENDING_ALLOWED = 37
+
+
+def browser_unbounded_channel_problems(
+    root: Path = ROOT,
+    *,
+    crates: set[str] = BROWSER_SIDE,
+    allowed_counts: dict[str, int] = BROWSER_UNBOUNDED_CHANNELS_ALLOWED,
+) -> list[str]:
+    """Ratchets unbounded channels in non-test `BROWSER_SIDE` code."""
+    problems: list[str] = []
+    seen_files: set[str] = set()
+    for crate in sorted(crates):
+        src_dir = root / "crates" / crate / "src"
+        if not src_dir.is_dir():
+            continue
+        for path in sorted(src_dir.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            seen_files.add(rel)
+            text = strip_cfg_test_modules(path.read_text(encoding="utf-8"))
+            count = 0
+            for line in text.splitlines():
+                code = line.split("//", 1)[0]
+                count += len(UNBOUNDED_CHANNEL_CALL.findall(code))
+            allowed = allowed_counts.get(rel, 0)
+            if count > allowed:
+                problems.append(
+                    f"{rel}: has {count} unbounded browser-side channels (allowed {allowed}): "
+                    "use a bounded channel (`crossbeam_channel::bounded` or `tokio::sync::mpsc::channel(cap)`)"
+                )
+            elif count < allowed:
+                problems.append(
+                    f"{rel}: unbounded channels dropped to {count} (listed {allowed}): "
+                    "lower or remove its entry in BROWSER_UNBOUNDED_CHANNELS_ALLOWED"
+                )
+    for rel, allowed in sorted(allowed_counts.items()):
+        if rel not in seen_files and allowed > 0:
+            problems.append(
+                f"{rel}: listed in BROWSER_UNBOUNDED_CHANNELS_ALLOWED ({allowed}) but file does not exist: remove it"
+            )
+    return problems
+
+
+def cross_process_channel_problems(
+    root: Path = ROOT,
+    *,
+    allowed_counts: dict[str, int] = CROSS_PROCESS_CHANNELS_ALLOWED,
+) -> list[str]:
+    """Locks cross-process IPC channel / endpoint creation sites outside `crates/ipc/`."""
+    problems: list[str] = []
+    seen_files: set[str] = set()
+    crates_dir = root / "crates"
+    if not crates_dir.is_dir():
+        return problems
+    for path in sorted(crates_dir.glob("*/src/**/*.rs")):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith("crates/ipc/"):
+            continue
+        seen_files.add(rel)
+        text = strip_cfg_test_modules(path.read_text(encoding="utf-8"))
+        count = 0
+        for line in text.splitlines():
+            code = line.split("//", 1)[0]
+            count += len(CROSS_PROCESS_CHANNEL_CALL.findall(code))
+        allowed = allowed_counts.get(rel, 0)
+        if count > allowed:
+            problems.append(
+                f"{rel}: has {count} cross-process channel creation sites (allowed {allowed}): "
+                "reuse the existing control channel or register in CROSS_PROCESS_CHANNELS_ALLOWED"
+            )
+        elif count < allowed:
+            problems.append(
+                f"{rel}: cross-process channel sites dropped to {count} (listed {allowed}): "
+                "lower or remove its entry in CROSS_PROCESS_CHANNELS_ALLOWED"
+            )
+    for rel, allowed in sorted(allowed_counts.items()):
+        if rel not in seen_files and allowed > 0:
+            problems.append(
+                f"{rel}: listed in CROSS_PROCESS_CHANNELS_ALLOWED ({allowed}) but file does not exist: remove it"
+            )
+    return problems
+
+
+def bad_message_legacy_problems(
+    root: Path = ROOT,
+    *,
+    allowed: int = BAD_MESSAGE_LEGACY_PENDING_ALLOWED,
+) -> list[str]:
+    """Ratchets `BadMessageGuard::LegacyPending` entries in `crates/browser/src/bad_message.rs`."""
+    rel = "crates/browser/src/bad_message.rs"
+    path = root / rel
+    if not path.is_file():
+        return []
+    text = strip_cfg_test_modules(path.read_text(encoding="utf-8"))
+    count = 0
+    for line in text.splitlines():
+        code = line.split("//", 1)[0]
+        count += len(re.findall(r"\bBadMessageGuard::LegacyPending\b", code))
+    if count > allowed:
+        return [
+            f"{rel}: has {count} `BadMessageGuard::LegacyPending` entries (allowed {allowed}): "
+            "new BadMessageReason variants must be SenderChecked or CompromisedOnly"
+        ]
+    if count < allowed:
+        return [
+            f"{rel}: `BadMessageGuard::LegacyPending` dropped to {count} (listed {allowed}): "
+            "lower BAD_MESSAGE_LEGACY_PENDING_ALLOWED"
+        ]
+    return []
+
+
+# --- Concise @boundary annotations on non-default root messages ---------------
+
+PROTOCOL_ROOT_MESSAGE_ENUMS = (
+    ("crates/protocol/src/renderer.rs", "RendererMsg", "Browser -> Renderer"),
+    ("crates/protocol/src/renderer.rs", "CompositorMsg", "Browser/Viz -> Compositor"),
+    ("crates/protocol/src/renderer.rs", "RendererHostMsg", "Renderer -> Browser"),
+    ("crates/protocol/src/viz.rs", "CompositorFrameSinkMsg", "Compositor -> Viz"),
+    ("crates/protocol/src/indexed_db.rs", "IdbHostRequest", "Renderer -> Browser (IndexedDB)"),
+    ("crates/protocol/src/indexed_db.rs", "IdbClientEvent", "Browser -> Renderer (IndexedDB)"),
+    ("crates/protocol/src/blob.rs", "BlobHostRequest", "Renderer -> Browser (Blob)"),
+    ("crates/protocol/src/blob.rs", "BlobClientEvent", "Browser -> Renderer (Blob)"),
+    ("crates/protocol/src/websocket.rs", "WebSocketHostRequest", "Renderer -> Browser (WebSocket)"),
+    ("crates/protocol/src/websocket.rs", "WebSocketClientEvent", "Browser -> Renderer (WebSocket)"),
+    ("crates/protocol/src/broadcast_channel.rs", "BroadcastChannelHostRequest", "Renderer -> Browser (BroadcastChannel)"),
+    ("crates/protocol/src/broadcast_channel.rs", "BroadcastChannelEvent", "Browser -> Renderer (BroadcastChannel)"),
+    ("crates/protocol/src/webdriver.rs", "WebDriverCommand", "Browser -> Renderer (WebDriver)"),
+)
+
+BOUNDARY_ANNOTATION_KEYS = frozenset({"size", "reply", "retain", "auth"})
+
+
+def parse_enum_variants(text: str, enum_name: str) -> list[dict]:
+    """Parses top-level variants of `pub enum <enum_name>` from `text`."""
+    m = re.search(rf"(?m)^\s*pub\s+enum\s+{enum_name}\s*\{{", text)
+    if not m:
+        return []
+    i = m.end()
+    depth = 1
+    while i < len(text) and depth > 0:
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+        i += 1
+    body = text[m.end() : i - 1]
+    start_line = text[: m.end()].count("\n") + 1
+
+    variants: list[dict] = []
+    lines = body.splitlines()
+    brace_depth = 0
+    cur_doc: list[str] = []
+    cur_lines: list[str] = []
+    cur_name: str | None = None
+    cur_line = 0
+    for idx, line in enumerate(lines):
+        ln = start_line + idx
+        s = line.strip()
+        if brace_depth == 0:
+            if cur_name is None:
+                if s.startswith("///"):
+                    cur_doc.append(s[3:].strip())
+                    continue
+                if s.startswith("//") or not s or s.startswith("#["):
+                    continue
+                vm = re.match(r"([A-Z]\w*)\b", s)
+                if vm:
+                    cur_name = vm.group(1)
+                    cur_line = ln
+                    cur_lines = [line]
+                    brace_depth += line.count("{") + line.count("(") - line.count("}") - line.count(")")
+                    if brace_depth == 0 and s.endswith(","):
+                        variants.append({
+                            "name": cur_name,
+                            "line": cur_line,
+                            "doc": list(cur_doc),
+                            "body": "\n".join(cur_lines),
+                        })
+                        cur_doc, cur_lines, cur_name = [], [], None
+            else:
+                cur_lines.append(line)
+                brace_depth += line.count("{") + line.count("(") - line.count("}") - line.count(")")
+                if brace_depth == 0 and s.endswith(","):
+                    variants.append({
+                        "name": cur_name,
+                        "line": cur_line,
+                        "doc": list(cur_doc),
+                        "body": "\n".join(cur_lines),
+                    })
+                    cur_doc, cur_lines, cur_name = [], [], None
+        else:
+            cur_lines.append(line)
+            brace_depth += line.count("{") + line.count("(") - line.count("}") - line.count(")")
+            if brace_depth == 0 and s.endswith(","):
+                variants.append({
+                    "name": cur_name,
+                    "line": cur_line,
+                    "doc": list(cur_doc),
+                    "body": "\n".join(cur_lines),
+                })
+                cur_doc, cur_lines, cur_name = [], [], None
+    if cur_name is not None:
+        variants.append({
+            "name": cur_name,
+            "line": cur_line,
+            "doc": list(cur_doc),
+            "body": "\n".join(cur_lines),
+        })
+    return variants
+
+
+def parse_boundary_tags(doc_lines: list[str]) -> tuple[dict[str, str] | None, list[str]]:
+    """Parses `/// @boundary key=value; ...` lines from a variant's doc comments."""
+    ann_lines = [line[len("@boundary") :].strip() for line in doc_lines if line.startswith("@boundary")]
+    if not ann_lines:
+        return None, []
+    errors: list[str] = []
+    if len(ann_lines) > 1:
+        errors.append("multiple `@boundary` lines on one variant")
+    tags: dict[str, str] = {}
+    for part in ann_lines[0].split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            errors.append(f"malformed `@boundary` entry `{part}` (expected `key=value`)")
+            continue
+        key, val = (p.strip() for p in part.split("=", 1))
+        if key not in BOUNDARY_ANNOTATION_KEYS:
+            errors.append(f"unknown `@boundary` key `{key}` (expected one of {', '.join(sorted(BOUNDARY_ANNOTATION_KEYS))})")
+        elif not val:
+            errors.append(f"empty value for `@boundary` key `{key}`")
+        else:
+            tags[key] = val
+    return tags, errors
+
+
+def protocol_boundary_annotation_problems(
+    root: Path = ROOT,
+    *,
+    root_enums: tuple[tuple[str, str, str], ...] = PROTOCOL_ROOT_MESSAGE_ENUMS,
+) -> list[str]:
+    """Ensures every non-default cross-process message variant (variable-length,
+    carrying `request_id`, or carrying an IPC pipe/file handle) carries a valid
+    concise `/// @boundary ...` annotation."""
+    problems: list[str] = []
+    cache: dict[str, str] = {}
+    for rel, enum_name, _direction in root_enums:
+        path = root / rel
+        if not path.is_file():
+            continue
+        if rel not in cache:
+            cache[rel] = strip_cfg_test_modules(path.read_text(encoding="utf-8"))
+        for variant in parse_enum_variants(cache[rel], enum_name):
+            name = variant["name"]
+            line = variant["line"]
+            body = variant["body"]
+            where = f"{rel}:{line} ({enum_name}::{name})"
+
+            has_legacy = "legacy_unbounded" in body
+            has_bounded = bool(re.search(r"\bBounded(?:String|Vec|BigBuffer|RelayBuffer|Wire)\b", body))
+            has_req_id = bool(re.search(r"\brequest_id\s*:", body))
+            has_handle = bool(re.search(r"\b(?:Consumer|ReadOnlyFile)\b", body))
+            needs_size = has_legacy or has_bounded or has_handle
+            needs_ann = needs_size or has_req_id
+
+            tags, parse_errors = parse_boundary_tags(variant["doc"])
+            for err in parse_errors:
+                problems.append(f"{where}: {err}")
+            if needs_ann and tags is None:
+                problems.append(
+                    f"{where}: non-default message is missing `/// @boundary ...` annotation"
+                )
+                continue
+            if tags is not None:
+                if needs_size and "size" not in tags:
+                    problems.append(f"{where}: `@boundary` is missing `size=...`")
+                if has_req_id and "reply" not in tags:
+                    problems.append(f"{where}: `@boundary` is missing `reply=...`")
+    return problems
+
+
 def cmd_boundary(args: argparse.Namespace) -> int:
     """The renderer stays behind the process boundary: its crates don't
     depend on the browser's nor reach Viz but through their frame sink and
@@ -525,6 +1298,13 @@ def cmd_boundary(args: argparse.Namespace) -> int:
                     problems.append(f"{rel}:{number}: `static {m.group(1)}` is shared by every renderer in the process; see docs/architecture.md, \"process 的邊界\"")
     for key in sorted(set(STATICS_ALLOWED) - found):
         problems.append(f"{key[0]}: allowed `static {key[1]}` isn't there any more: take it off STATICS_ALLOWED")
+
+    problems += protocol_wire_len_problems(ROOT)
+    problems += let_underscore_must_use_problems(ROOT)
+    problems += browser_unbounded_channel_problems(ROOT)
+    problems += cross_process_channel_problems(ROOT)
+    problems += bad_message_legacy_problems(ROOT)
+    problems += protocol_boundary_annotation_problems(ROOT)
 
     for problem in problems:
         print(problem)

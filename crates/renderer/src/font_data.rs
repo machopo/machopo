@@ -25,6 +25,10 @@ pub(crate) struct BrowserFontDataService {
 impl text::FontDataService for BrowserFontDataService {
     fn family(&mut self, family: u32) -> Option<text::FontFamilyFaces> {
         let reply = self.scheduler.sync_call(|request_id| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .to_browser
                 .send(RendererHostMsg::GetFontFamily { family, request_id });
@@ -37,6 +41,10 @@ impl text::FontDataService for BrowserFontDataService {
 
     fn fallback(&mut self, script: [u8; 4]) -> Vec<u32> {
         let reply = self.scheduler.sync_call(|request_id| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .to_browser
                 .send(RendererHostMsg::GetFontFallback { script, request_id });
@@ -49,6 +57,10 @@ impl text::FontDataService for BrowserFontDataService {
 
     fn files(&mut self, files: &[u32]) -> Vec<Option<text::FontFileBytes>> {
         let reply = self.scheduler.sync_call(|request_id| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.to_browser.send(RendererHostMsg::GetFontFiles {
                 files: files.to_vec(),
                 request_id,
@@ -74,6 +86,10 @@ impl text::FontDataService for BrowserFontDataService {
             return None;
         }
         let reply = self.scheduler.sync_call(|request_id| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.to_browser.send(RendererHostMsg::GetFontUniqueName {
                 name: name.to_owned(),
                 request_id,

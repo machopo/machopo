@@ -129,6 +129,10 @@ impl ActiveRoot<'_> {
         request_id: u64,
         result: Result<WebDriverValue, WebDriverError>,
     ) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .root
             .to_browser

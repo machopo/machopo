@@ -177,6 +177,10 @@ impl CompositorHandle {
     }
 
     fn stop_and_join(&mut self) -> bool {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.tx.send(CompositorTask::Exit);
         self.thread
             .take()

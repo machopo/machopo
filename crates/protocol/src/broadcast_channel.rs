@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::blob::{MAX_INLINE_BLOB_UPLOAD_BYTES, SerializedBlob, serialized_blobs_valid};
 use crate::renderer::{MAX_TRANSFERRED_IMAGE_BITMAP_BYTES, MAX_TRANSFERRED_IMAGE_BITMAP_SIDE};
-use crate::{BigBuffer, WorkerToken};
+use crate::{BigBuffer, MaxWireLen, WorkerToken};
 
 /// Maximum concurrently registered `BroadcastChannel` instances accepted for a
 /// single renderer process.
@@ -29,11 +29,12 @@ pub const MAX_BROADCAST_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// One serialized (cloned) `ImageBitmap` carried across processes by a
 /// `BroadcastChannel` message (always origin-clean: tainted bitmaps fail
 /// `StructuredSerialize` with `DataCloneError`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct ClonedImageBitmap {
     pub width: u32,
     pub height: u32,
     pub premultiplied: bool,
+    #[wire_len(legacy_unbounded)]
     pub pixels: BigBuffer,
 }
 
@@ -45,17 +46,20 @@ pub struct ClonedImageBitmap {
 /// `SharedArrayBuffer` and `WebAssembly.Module` stay in-process via the
 /// sender renderer's local attachment table and set
 /// `locked_to_agent_cluster = true` so other processes dispatch `messageerror`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct BroadcastWireMessage {
     /// Serialized V8 payload bytes (`<= MAX_BROADCAST_MESSAGE_BYTES`). Empty
     /// when `locked_to_agent_cluster` is `true` because no other process can
     /// deserialize it.
+    #[wire_len(legacy_unbounded)]
     pub data: BigBuffer,
     /// Serialized `Blob` / `File` side-table entries matching the blob indices
     /// written into `data`.
+    #[wire_len(legacy_unbounded)]
     pub blobs: Vec<SerializedBlob>,
     /// Cloned `ImageBitmap` side-table entries matching the bitmap indices
     /// written into `data`.
+    #[wire_len(legacy_unbounded)]
     pub image_bitmaps: Vec<ClonedImageBitmap>,
     /// Whether any recipient outside the sender's agent cluster (in particular
     /// every other renderer process) must fail deserialization with
@@ -124,10 +128,12 @@ impl BroadcastWireMessage {
 /// the browser derives both authoritatively from `(loader, worker)` (or a
 /// browser-minted unique opaque `StorageKey` for an opaque initial
 /// `about:blank` document carrying `opaque_scope`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[wire_len(check_message_limit)]
 pub enum BroadcastChannelHostRequest {
     /// Registers an active `BroadcastChannel` instance with the partition's
     /// `BroadcastChannelService`.
+    /// @boundary size=legacy-unbounded; retain=bc-registry; auth=loader-origin
     Register {
         channel_id: u64,
         loader: u64,
@@ -137,10 +143,12 @@ pub enum BroadcastChannelHostRequest {
         /// its parent's tuple loader). Must be `None` when `worker.is_some()`.
         /// Non-zero when present (`0` is invalid).
         opaque_scope: Option<u64>,
+        #[wire_len(legacy_unbounded)]
         name: String,
     },
     /// Broadcasts `message` from `channel_id` to all other channels registered
     /// under the same `(StorageKey, name)` in creation order.
+    /// @boundary size=legacy-unbounded; retain=none; auth=renderer-scope
     PostMessage {
         channel_id: u64,
         /// Renderer-local attachment token echoed back to same-renderer
@@ -148,6 +156,7 @@ pub enum BroadcastChannelHostRequest {
         /// [`BroadcastChannelEvent::ReleaseLocalAttachment`] on the same FIFO
         /// control channel. Must be non-zero when present.
         local_token: Option<u64>,
+        #[wire_len(legacy_unbounded)]
         message: BroadcastWireMessage,
     },
     /// Removes `channel_id` from the service (explicit `close()`, GC
@@ -185,7 +194,8 @@ impl BroadcastChannelHostRequest {
 }
 
 /// Browser-to-renderer `BroadcastChannel` delivery or local-attachment release.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[wire_len(check_message_limit)]
 pub enum BroadcastChannelEvent {
     /// Delivers a broadcast message to `target_channel_id`.
     ///
@@ -194,12 +204,15 @@ pub enum BroadcastChannelEvent {
     /// its control-channel receiver before forwarding to main or worker
     /// threads. For cross-process deliveries, `local_token` is `None` and
     /// `message` is `Some`.
+    /// @boundary size=legacy-unbounded; retain=none; auth=browser->renderer
     Deliver {
         target_channel_id: u64,
         /// Authoritative ASCII serialization of the sender's origin (`"null"`
         /// for opaque origins), supplied by the browser.
+        #[wire_len(legacy_unbounded)]
         origin: String,
         local_token: Option<u64>,
+        #[wire_len(legacy_unbounded)]
         message: Option<BroadcastWireMessage>,
     },
     /// Releases `local_token` from the sender renderer's local attachment

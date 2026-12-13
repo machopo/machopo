@@ -8,19 +8,23 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::MaxWireLen;
+
 /// Every name a family of the system's goes by, and the family's number;
 /// the families each generic family stands for, in the order the
 /// renderer's text knows the generic families in. Every family's number is
 /// below `families`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct FontNames {
+    #[wire_len(legacy_unbounded)]
     pub names: Vec<(String, u32)>,
     pub families: u32,
+    #[wire_len(legacy_unbounded)]
     pub generics: Vec<Vec<u32>>,
 }
 
 /// A face's slant.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub enum FaceStyle {
     Normal,
     Italic,
@@ -29,7 +33,7 @@ pub enum FaceStyle {
 
 /// One face of a family: its file's number, which of the file's faces it
 /// is, and what the system says of it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct FontFace {
     pub file: u32,
     pub index: u32,
@@ -39,9 +43,11 @@ pub struct FontFace {
 }
 
 /// A family's name as the system has it, and its faces.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct FontFamilyFaces {
+    #[wire_len(legacy_unbounded)]
     pub name: String,
+    #[wire_len(legacy_unbounded)]
     pub faces: Vec<FontFace>,
 }
 

@@ -17,6 +17,7 @@ trace_event = { path = "crates/trace_event" }
 gfx = { path = "crates/gfx" }
 text = { path = "crates/text" }
 protocol = { path = "crates/protocol" }
+protocol_macros = { path = "crates/protocol_macros" }
 compositor_paint = { path = "crates/compositor_paint" }
 raster = { path = "crates/raster" }
 compositor = { path = "crates/compositor" }

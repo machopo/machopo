@@ -113,8 +113,8 @@ struct Shared {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         // Nothing panics while holding it (the watcher is called after it
-        // is let go).
-        self.state.lock().expect("a data pipe's state")
+        // is let go); recover cleanly if poisoned.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -310,7 +310,7 @@ impl Consumer {
         };
         let part = {
             let mut state = ends.shared.lock();
-            let Some(front) = state.chunks.front_mut() else {
+            let Some(mut front) = state.chunks.pop_front() else {
                 if state.producer_closed {
                     drop(state);
                     if let Some(observer) = &mut ends.observer {
@@ -322,9 +322,11 @@ impl Consumer {
                 return Read::Empty;
             };
             let part = if front.len() > max {
-                front.split_to(max)
+                let head = front.split_to(max);
+                state.chunks.push_front(front);
+                head
             } else {
-                state.chunks.pop_front().expect("the front, just looked at")
+                front
             };
             state.taken(&part);
             part
@@ -468,5 +470,22 @@ impl<'de> Deserialize<'de> for Consumer {
 impl fmt::Debug for Consumer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Consumer").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_read_preserves_remaining_chunk_bytes() {
+        let (mut producer, mut consumer) = create(16);
+        producer.try_write(Bytes::from_static(b"abcdef")).unwrap();
+        drop(producer);
+
+        assert_eq!(consumer.read(2), Read::Data(Bytes::from_static(b"ab")));
+        assert_eq!(consumer.read(3), Read::Data(Bytes::from_static(b"cde")));
+        assert_eq!(consumer.read(10), Read::Data(Bytes::from_static(b"f")));
+        assert_eq!(consumer.read(10), Read::Done);
     }
 }

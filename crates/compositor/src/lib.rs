@@ -21,6 +21,7 @@
 //! The impl side builds each commit into a pending tree, rasters it and
 //! activates it.
 
+#![warn(clippy::let_underscore_must_use)]
 #![cfg_attr(
     test,
     allow(
@@ -28,6 +29,7 @@
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_possible_wrap,
+        clippy::let_underscore_must_use,
         reason = "tests"
     )
 )]

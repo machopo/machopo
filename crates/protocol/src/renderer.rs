@@ -1,6 +1,7 @@
 //! Browser <-> Renderer messages.
 
 use crate::BigBuffer;
+use crate::MaxWireLen;
 use gfx::{Color, PointF, RectF, Size, SizeF};
 use serde::{Deserialize, Serialize};
 
@@ -16,31 +17,38 @@ use crate::network::{
 /// of it (Chromium's `NavigationTiming` in `CommitNavigationParams`). The
 /// bytes its body took and when it ended come once it has
 /// ([`CompletionStatus`], `URLLoaderCompletionStatus`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct NavigationLoad {
     pub status: u16,
+    #[wire_len(legacy_unbounded)]
     pub status_text: String,
     pub encoded_headers_length: u64,
     /// When the parts of the last request happened (after the redirects).
     pub timing: Option<LoadTiming>,
     /// The redirects it followed, in order.
+    #[wire_len(legacy_unbounded)]
     pub redirects: Vec<RedirectHop>,
     /// How it came (`ResourceResponse::protocol`): `http/1.1`, `h2`...
+    #[wire_len(legacy_unbounded)]
     pub protocol: String,
     /// The response's `Content-Encoding`, as sent, if any.
+    #[wire_len(legacy_unbounded)]
     pub content_encoding: Option<String>,
     /// How it ended, if it had by the time it committed; else
     /// [`RendererMsg::NavigationLoadCompleted`] tells later.
+    #[wire_len(legacy_unbounded)]
     pub end: Option<CompletionStatus>,
 }
 
 /// One redirect of a navigation: the URL it was the response to, when the
 /// parts of that request happened, and the redirect's
 /// `Timing-Allow-Origin`, as sent (Resource Timing's TAO check reads it).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct RedirectHop {
+    #[wire_len(legacy_unbounded)]
     pub url: String,
     pub timing: Option<LoadTiming>,
+    #[wire_len(legacy_unbounded)]
     pub timing_allow_origin: Option<String>,
 }
 
@@ -67,7 +75,7 @@ pub const DEFAULT_SCREEN_COLOR_DEPTH: u8 = 24;
 /// Compact monitor display metrics carried alongside window screen bounds
 /// (matching the subset of Chromium's `display::ScreenInfo` exposed by
 /// `window.screen`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct ScreenInfo {
     /// Display bounds in CSS pixels (DIPs).
     pub rect: RectF,
@@ -118,7 +126,7 @@ pub fn normalize_screen_color_depth(bits: u16) -> u8 {
 /// Navigation Timing tells (`PerformanceNavigationTiming.type`: both reloads
 /// are `reload`), and how the load and the document's subresources use the
 /// HTTP cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum FrameLoadType {
     /// A new document: a link, a URL typed, `location`.
     Standard,
@@ -134,7 +142,7 @@ use crate::viz::{BeginFrameArgs, LocalSurfaceId, SurfaceId};
 use crate::webdriver::{WebDriverCommand, WebDriverError, WebDriverValue};
 
 /// Widget geometry pushed from the browser (`blink::VisualProperties`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct VisualProperties {
     /// Viewport size in physical pixels.
     pub viewport_size: Size,
@@ -174,12 +182,14 @@ impl Default for VisualProperties {
 /// What the session history has of the entry a commit shows, and where it
 /// is (Chromium's `CommitNavigationParams`: the entry's `PageState`,
 /// `current_history_list_offset` and `current_history_list_length`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct HistoryEntryParams {
     /// The classic history API's state, as the renderer's engine serialized
     /// it; `None` is `null`.
+    #[wire_len(legacy_unbounded)]
     pub state: Option<BigBuffer>,
     /// Serialized `Blob` / `File` side-table entries indexed by `state`.
+    #[wire_len(legacy_unbounded)]
     pub blobs: Vec<crate::blob::SerializedBlob>,
     /// Its scroll restoration mode is `"manual"`.
     pub manual_scroll_restoration: bool,
@@ -199,13 +209,15 @@ pub struct HistoryEntryParams {
 /// (Chromium's `blink::mojom::DevToolsSessionState`, the session's state
 /// cookie): the browser keeps it without reading it, and gives it to the
 /// next renderer the session is attached to, which goes on from there.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct DevToolsSessionState {
     /// The renderer's own agents' (`Page`, `Network`, `Log`, `DOM`, `CSS`,
     /// `Overlay`), each by its domain, as JSON.
+    #[wire_len(legacy_unbounded)]
     pub agents: Vec<(String, String)>,
     /// The script engine's inspector's, as the engine wrote it (V8's
     /// session state).
+    #[wire_len(legacy_unbounded)]
     pub engine: Option<BigBuffer>,
 }
 
@@ -227,9 +239,10 @@ impl DevToolsSessionState {
 /// A storage area as the browser opens it for a renderer: its number
 /// (each renderer's own, one for each storage key it has opened), and its
 /// items, if the renderer didn't have the area already.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct OpenedStorageArea {
     pub area: u64,
+    #[wire_len(legacy_unbounded)]
     pub items: Option<Vec<(String, String)>>,
 }
 
@@ -253,7 +266,7 @@ pub fn storage_quota_for(key: &str, value: &str) -> usize {
 }
 
 /// A console message's level (`blink::mojom::ConsoleMessageLevel`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum ConsoleMessageLevel {
     Verbose,
     Info,
@@ -275,7 +288,7 @@ impl ConsoleMessageLevel {
 
 /// Which storage an area is of: `localStorage`'s (the profile's) or
 /// `sessionStorage`'s (the tab's).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub enum StorageKind {
     Local,
     Session,
@@ -283,10 +296,18 @@ pub enum StorageKind {
 
 /// A change a renderer made to a storage area (`StorageArea::Put`,
 /// `Delete`, `DeleteAll`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum StorageChange {
-    Set { key: String, value: String },
-    Remove { key: String },
+    Set {
+        #[wire_len(legacy_unbounded)]
+        key: String,
+        #[wire_len(legacy_unbounded)]
+        value: String,
+    },
+    Remove {
+        #[wire_len(legacy_unbounded)]
+        key: String,
+    },
     Clear,
 }
 
@@ -298,12 +319,14 @@ pub const ERROR_PAGE_URL: &str = "chrome-error://chromewebdata/";
 
 /// Serialized document origin replicated to remote frame proxies
 /// (Chromium's `url::Origin` in `FrameReplicationState`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum ReplicatedOrigin {
     #[default]
     Opaque,
     Tuple {
+        #[wire_len(legacy_unbounded)]
         scheme: String,
+        #[wire_len(legacy_unbounded)]
         host: String,
         port: u16,
     },
@@ -312,9 +335,11 @@ pub enum ReplicatedOrigin {
 /// Frame state replicated by the browser to every process that holds a
 /// remote proxy for the frame (Chromium's
 /// `blink::mojom::FrameReplicationState`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct FrameReplicationState {
+    #[wire_len(legacy_unbounded)]
     pub name: String,
+    #[wire_len(legacy_unbounded)]
     pub origin: ReplicatedOrigin,
     pub sandbox: crate::sandbox::SandboxFlags,
 }
@@ -322,10 +347,11 @@ pub struct FrameReplicationState {
 /// The proxy a main frame leaves in a renderer process as its document
 /// goes to another (`RendererMsg::DestroyLocalRoot`'s `swap`): of the
 /// local root's page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct RemoteMainFrame {
     pub token: crate::RemoteFrameToken,
     pub devtools_frame_token: crate::DevToolsFrameToken,
+    #[wire_len(legacy_unbounded)]
     pub replication: FrameReplicationState,
     pub opener: Option<crate::FrameToken>,
 }
@@ -353,18 +379,19 @@ pub const MAX_OFFSCREEN_CANVAS_DIMENSION: u64 = (1u64 << 53) - 1;
 
 /// One serialized or transferred `ImageBitmap` on the wire (always
 /// origin-clean: tainted bitmaps fail serialization with `DataCloneError`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct TransferredImageBitmap {
     pub width: u32,
     pub height: u32,
     pub premultiplied: bool,
+    #[wire_len(legacy_unbounded)]
     pub data: crate::RelayBuffer,
 }
 
 /// One transferred unattached (no placeholder) `OffscreenCanvas` on the wire.
 /// Because transferable canvases have `context mode == none`, only their
 /// dimensions cross the process boundary.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct TransferredOffscreenCanvas {
     pub width: u64,
     pub height: u64,
@@ -372,8 +399,9 @@ pub struct TransferredOffscreenCanvas {
 
 /// One transferred `ArrayBuffer` on the wire (Blink's
 /// `SerializedArrayBufferContents`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct TransferredArrayBuffer {
+    #[wire_len(legacy_unbounded)]
     pub data: crate::RelayBuffer,
     /// `Some(max)` for a user-resizable `ArrayBuffer` (`max >= data.len()`),
     /// `None` for a fixed-length `ArrayBuffer`.
@@ -397,27 +425,33 @@ impl TransferredArrayBuffer {
 /// whether only its own agent cluster may deserialize it (it shares
 /// memory: `messageerror` elsewhere). The browser routes it without
 /// looking inside: what it checks is beside it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct TransferableMessage {
+    #[wire_len(legacy_unbounded)]
     pub data: crate::RelayBuffer,
+    #[wire_len(legacy_unbounded)]
     pub array_buffers: Vec<TransferredArrayBuffer>,
     /// Serialized and transferred `ImageBitmap`s (transferred first, then
     /// cloned, matching the indices written after the bitmap host-object tag).
+    #[wire_len(legacy_unbounded)]
     pub image_bitmaps: Vec<TransferredImageBitmap>,
     /// Transferred unattached `OffscreenCanvas` dimensions, in transfer-list
     /// order. Placeholder-linked canvases stay in-process (`messageerror` if
     /// they cross a process boundary).
+    #[wire_len(legacy_unbounded)]
     pub offscreen_canvases: Vec<TransferredOffscreenCanvas>,
     /// The ports it ships, by the ends the router knows: each one its
     /// sender exported (`ExportPort`) or released (`ReleasePort`) just
     /// before, the receiver's once the message reaches it.
     /// Serialized `Blob` / `File` side-table entries matching the indices
     /// written after the blob host-object tag.
+    #[wire_len(legacy_unbounded)]
     pub blobs: Vec<crate::blob::SerializedBlob>,
     /// Browser-internal handoff token assigned by the IO thread after resolving
     /// `blobs` against the sender's capability table; renderers must always
     /// leave this `None`.
     pub resolved_blobs_token: Option<u64>,
+    #[wire_len(legacy_unbounded)]
     pub ports: Vec<crate::PortId>,
     /// Number of trailing entries in `ports` carrying internal hidden stream
     /// transfer channels that must stay omitted from `MessageEvent.ports`.
@@ -531,20 +565,25 @@ impl TransferableMessage {
 
 /// Startup payload for a classic `SharedWorker` launched inside a
 /// worker-only renderer (`RendererMsg::CreateSharedWorker`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct SharedWorkerInit {
     pub worker: crate::SharedWorkerToken,
     /// Constructor request URL before redirects (used as the root key in the
     /// worker's module map for `type: "module"`).
+    #[wire_len(legacy_unbounded)]
     pub request_url: String,
     /// Final response URL after redirects (`self.location.href` and API base URL).
+    #[wire_len(legacy_unbounded)]
     pub url: String,
     /// Worker name (`self.name`).
+    #[wire_len(legacy_unbounded)]
     pub name: String,
     /// Serialized origin (`"null"` when `opaque` is `true`).
+    #[wire_len(legacy_unbounded)]
     pub origin: String,
     /// Serialized creator ("outside settings object") origin, used as the
     /// initiator for static module imports from opaque `data:` shared workers.
+    #[wire_len(legacy_unbounded)]
     pub owner_origin: String,
     /// Whether the worker executes with a unique opaque origin (`data:` URL or
     /// opaque creator context).
@@ -554,6 +593,7 @@ pub struct SharedWorkerInit {
     /// `WorkerOptions.credentials` (used for descendant static module fetches).
     pub credentials: crate::network::CredentialsMode,
     /// Decoded main script source (classic or module root).
+    #[wire_len(legacy_unbounded)]
     pub source: String,
     /// Whether the worker global scope has `crossOriginIsolated == true`.
     pub cross_origin_isolated: bool,
@@ -577,7 +617,7 @@ pub struct SharedWorkerInit {
 /// itself (`None`): the routing envelope over the fixed 2-destination
 /// control channel (`to_renderer::{MAIN, COMPOSITOR}` and
 /// `to_browser::HOST`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct Routed<M> {
     pub local_root: Option<crate::LocalFrameToken>,
     pub msg: M,
@@ -585,12 +625,14 @@ pub struct Routed<M> {
 
 /// Browser -> Renderer (`content.mojom.Frame`, `blink.mojom.Widget`).
 /// Not `Clone`: a commit carries its body's data pipe.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, MaxWireLen)]
+#[wire_len(check_message_limit)]
 pub enum RendererMsg {
     /// Creates a new local root widget inside this renderer process
     /// (Chromium's `AgentSchedulingGroup::CreateView` / `CreateFrame`): used
     /// uniformly for every local root, including the first one after launch.
     /// Process-level (`local_root: None`).
+    /// @boundary size=legacy-unbounded; retain=renderer-root; auth=browser->renderer
     CreateLocalRoot {
         /// Fresh, never-reused instance token for all IPC and compositor
         /// routing of this local root.
@@ -609,6 +651,7 @@ pub enum RendererMsg {
         parent: Option<crate::RemoteFrameToken>,
         /// Initial replicated state (`name`, `origin`, `sandbox`) for this
         /// local root.
+        #[wire_len(legacy_unbounded)]
         replication: FrameReplicationState,
         /// The proxy of this frame in this renderer process, which the local
         /// root takes the place of as its first document commits (Chromium's
@@ -645,14 +688,17 @@ pub enum RendererMsg {
     /// `new_remote_frame_token`): the windows here that reach it (what it
     /// opened, what opened it) keep the same window. Process-level
     /// (`local_root: None`).
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
     DestroyLocalRoot {
         local_root: crate::LocalFrameToken,
+        #[wire_len(legacy_unbounded)]
         swap: Option<Box<RemoteMainFrame>>,
     },
     /// Creates a remote frame proxy in this renderer process for a frame
     /// whose active document lives in another process (Chromium's
     /// `AgentSchedulingGroup::CreateRemoteMainFrame` /
     /// `CreateRemoteChildFrame`). Process-level (`local_root: None`).
+    /// @boundary size=legacy-unbounded; retain=renderer-proxy; auth=browser->renderer
     CreateRemoteFrame {
         page: crate::PageToken,
         token: crate::RemoteFrameToken,
@@ -666,6 +712,7 @@ pub enum RendererMsg {
         /// the parent's document isn't here to give its tree's order.
         previous_sibling: Option<crate::FrameToken>,
         is_main_frame: bool,
+        #[wire_len(legacy_unbounded)]
         replication: FrameReplicationState,
         /// The frame that opened its browsing context, as this renderer
         /// process knows it (Chromium's `opener_frame_token`): what its
@@ -675,9 +722,11 @@ pub enum RendererMsg {
     /// Replaces a local frame in this local root with a remote frame proxy
     /// without destroying its owning `<iframe>` element (Blink's
     /// `Frame::Swap`). Routed to the owning `local_root`.
+    /// @boundary size=legacy-unbounded; retain=renderer-proxy; auth=browser->renderer
     SwapLocalToRemote {
         frame: crate::LocalFrameToken,
         remote: crate::RemoteFrameToken,
+        #[wire_len(legacy_unbounded)]
         replication: FrameReplicationState,
     },
     /// Replaces a remote frame proxy attached to an `<iframe>` in this local
@@ -694,8 +743,10 @@ pub enum RendererMsg {
     /// entangled with in another process: the port router's. The ports it
     /// ships are this renderer's from now on. Process-level
     /// (`local_root: None`).
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
     PortMessage {
         to: crate::PortId,
+        #[wire_len(legacy_unbounded)]
         message: TransferableMessage,
     },
     /// The port entangled with the one whose end here is `port` is closed
@@ -745,8 +796,10 @@ pub enum RendererMsg {
     /// remote frame proxy in this renderer process (Chromium's `RemoteFrame`
     /// replication updates); also clears any crashed flag on the proxy when
     /// a live document commits. Process-level (`local_root: None`).
+    /// @boundary size=legacy-unbounded; retain=renderer-proxy; auth=browser->renderer
     DidUpdateReplicationState {
         remote: crate::RemoteFrameToken,
+        #[wire_len(legacy_unbounded)]
         replication: FrameReplicationState,
     },
     /// Tells the parent process that the out-of-process child frame
@@ -761,11 +814,15 @@ pub enum RendererMsg {
     /// `target_origin` the origin it is for (none: any), which the browser
     /// compared with the frame's as it routed and the renderer compares
     /// again. Routed to the target's `local_root`.
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
     PostMessageEvent {
         target: crate::LocalFrameToken,
         source: Option<crate::RemoteFrameToken>,
+        #[wire_len(legacy_unbounded)]
         source_origin: String,
+        #[wire_len(legacy_unbounded)]
         target_origin: Option<String>,
+        #[wire_len(legacy_unbounded)]
         message: TransferableMessage,
     },
     /// Tells the parent process that the out-of-process child frame `remote`
@@ -795,6 +852,7 @@ pub enum RendererMsg {
     },
     /// `CommitNavigation`: the browser has the response's head and the
     /// start of its body, and frame `frame` should show it.
+    /// @boundary size=legacy-unbounded+pipe; reply=RendererHostMsg::DidCommitNavigation; auth=browser->renderer
     CommitNavigation {
         frame: crate::LocalFrameToken,
         /// The loader the document's subresources go through (Chromium's
@@ -811,20 +869,25 @@ pub enum RendererMsg {
         begin_id: Option<u64>,
         /// The final URL, after redirects; a failed navigation's URL, for
         /// an error page.
+        #[wire_len(legacy_unbounded)]
         url: String,
         /// The document is the browser's error page for `url`: it commits
         /// at `ERROR_PAGE_URL` (an opaque origin, so that no other document
         /// may read why the load failed), and tells the browser of `url`.
         error_page: bool,
+        #[wire_len(legacy_unbounded)]
         mime_type: String,
         /// The `charset` of the response's `Content-Type`, if any.
+        #[wire_len(legacy_unbounded)]
         charset: Option<String>,
         /// The response's `Content-Language`, as sent, if any (Chromium's
         /// `ResourceResponse::HttpContentLanguage`): the document's content
         /// language comes from it.
+        #[wire_len(legacy_unbounded)]
         content_language: Option<String>,
         /// The body's first bytes (1024, or all of it if it is shorter),
         /// or the whole body if it has no `body_pipe`.
+        #[wire_len(legacy_unbounded)]
         body: BigBuffer,
         /// The rest of the body, as it comes (Chromium's `response_body`,
         /// a data pipe's consumer handle): a document that came over the
@@ -835,6 +898,7 @@ pub enum RendererMsg {
         /// of that process, whose consumer is what is read here.
         body_pipe: Option<ipc::data_pipe::Consumer>,
         /// The entry it commits to, as the navigation started.
+        #[wire_len(legacy_unbounded)]
         history: HistoryEntryParams,
         /// When the navigation started (`CommonNavigationParams::
         /// navigation_start`), on the clock both processes read, as the load's
@@ -846,6 +910,7 @@ pub enum RendererMsg {
         /// document came over the network (not a page of the browser's
         /// own, or an error page).
         /// Boxed: most messages are far smaller.
+        #[wire_len(legacy_unbounded)]
         loaded: Option<Box<NavigationLoad>>,
         /// How the navigation came about.
         navigation_type: FrameLoadType,
@@ -868,6 +933,7 @@ pub enum RendererMsg {
         /// the browser keeps it: its new window has it, in a renderer that
         /// may not know it (Chromium's `FrameReplicationState::name`).
         /// None for a child frame's document.
+        #[wire_len(legacy_unbounded)]
         frame_name: Option<String>,
         /// The document's realm has the cross-origin isolated capability
         /// (HTML's; Blink's `CrossOriginIsolatedCapability`), as the
@@ -896,6 +962,7 @@ pub enum RendererMsg {
         origin_source: Option<crate::LocalFrameToken>,
         /// The committed document's referrer (`Document.referrer`), determined
         /// by the network service / browser; empty string when omitted.
+        #[wire_len(legacy_unbounded)]
         referrer: String,
         /// The committed document's initial referrer policy from its
         /// `PolicyContainer` (Chromium's `PolicyContainerPolicies::referrer_policy`).
@@ -906,9 +973,11 @@ pub enum RendererMsg {
     /// committed: its body is all in its pipe, or stopped short with an
     /// error. Chromium's network service tells the renderer directly; here
     /// the browser, which keeps the load, passes it on.
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
     NavigationLoadCompleted {
         frame: crate::LocalFrameToken,
         navigation_id: u64,
+        #[wire_len(legacy_unbounded)]
         status: CompletionStatus,
     },
     /// `NavigationClient`'s disconnection, as Chromium's renderer hears it
@@ -923,9 +992,11 @@ pub enum RendererMsg {
     /// `source` `other`). The browser sends one about a navigation after
     /// its commit, so it is of the document that committed. One for a
     /// frame the renderer no longer has is dropped.
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
     AddMessageToConsole {
         frame: crate::LocalFrameToken,
         level: ConsoleMessageLevel,
+        #[wire_len(legacy_unbounded)]
         text: String,
     },
     /// A CSP violation the browser found, told to `frame`, the one whose
@@ -934,8 +1005,10 @@ pub enum RendererMsg {
     /// `frame-ancestors` violation to the ancestor that isn't allowed):
     /// its message, in the page's log (`source` `security`, `error`, of no
     /// URL). One for a frame the renderer no longer has is dropped.
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
     ReportCspViolation {
         frame: crate::LocalFrameToken,
+        #[wire_len(legacy_unbounded)]
         message: String,
     },
     /// `CommitSameDocumentNavigation` of a history traversal: back or
@@ -946,11 +1019,14 @@ pub enum RendererMsg {
     /// `DidCommitSameDocumentNavigation` carrying `navigation_id`, or
     /// `SameDocumentNavigationFailed` if it shows another document by then
     /// (Chromium's `CommitResult::RestartCrossDocument`).
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::DidCommitSameDocumentNavigation/SameDocumentNavigationFailed; auth=browser->renderer
     CommitSameDocumentNavigation {
         frame: crate::LocalFrameToken,
         navigation_id: u64,
         document: u64,
+        #[wire_len(legacy_unbounded)]
         url: String,
+        #[wire_len(legacy_unbounded)]
         history: HistoryEntryParams,
     },
     /// `SetHistoryOffsetAndLength`: where the document's entry is in the
@@ -969,19 +1045,23 @@ pub enum RendererMsg {
     /// A `FetchResource`'s load reached a redirect and waits there
     /// (`URLLoaderClient::OnReceiveRedirect`) until the renderer answers
     /// `FollowRedirect`.
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::FollowRedirect; auth=browser->renderer
     ReceivedRedirect {
         request_id: u64,
         /// The worker whose request it is (`FetchResource`'s);
         /// none: the main thread's.
         worker: Option<crate::WorkerToken>,
         /// Boxed: a response's head, much bigger than the other messages.
+        #[wire_len(legacy_unbounded)]
         redirect: Box<RedirectInfo>,
     },
     /// The answer to a `FetchResource` (`URLLoaderClient::OnComplete`).
+    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::FetchResource; auth=browser->renderer
     ResourceResponse {
         request_id: u64,
         /// As `ReceivedRedirect`'s.
         worker: Option<crate::WorkerToken>,
+        #[wire_len(legacy_unbounded)]
         result: LoadResult,
     },
     /// Response headers and body pipe for a streaming `FetchResource`
@@ -990,47 +1070,60 @@ pub enum RendererMsg {
     /// no `body_pipe` is needed (e.g. a `blob:` URL); otherwise the body
     /// streams through `body_pipe` until `Read::Done`. Followed by
     /// [`Self::ResourceComplete`].
+    /// @boundary size=legacy-unbounded+pipe; reply=for RendererHostMsg::FetchResource; auth=browser->renderer
     ResourceResponseHead {
         request_id: u64,
         worker: Option<crate::WorkerToken>,
+        #[wire_len(legacy_unbounded)]
         head: Box<ResponseHead>,
+        #[wire_len(legacy_unbounded)]
         body: BigBuffer,
         body_pipe: Option<ipc::data_pipe::Consumer>,
     },
     /// End of a streaming `FetchResource` (`URLLoaderClient::OnComplete`):
     /// sent after `body_pipe` is closed, or instead of
     /// [`Self::ResourceResponseHead`] if the load failed before a response.
+    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::FetchResource; auth=browser->renderer
     ResourceComplete {
         request_id: u64,
         worker: Option<crate::WorkerToken>,
+        #[wire_len(legacy_unbounded)]
         status: CompletionStatus,
     },
     /// Asynchronous IndexedDB reply or lifecycle event routed directly to the
     /// worker thread when `worker` is `Some`, or to the main thread indexed by
     /// `scope_id` otherwise.
+    /// @boundary size=legacy-unbounded; auth=sub-protocol
     IndexedDb {
         worker: Option<crate::WorkerToken>,
         scope_id: u64,
+        #[wire_len(legacy_unbounded)]
         event: crate::indexed_db::IdbClientEvent,
     },
     /// Asynchronous Blob registry stream reply routed directly to the worker
     /// thread when `worker` is `Some`, or to the renderer main thread otherwise.
+    /// @boundary size=legacy-unbounded; auth=sub-protocol
     Blob {
         worker: Option<crate::WorkerToken>,
+        #[wire_len(legacy_unbounded)]
         event: crate::blob::BlobClientEvent,
     },
     /// Asynchronous WebSocket lifecycle event or inbound chunk routed directly
     /// to the worker thread when `worker` is `Some`, or to the renderer main
     /// thread otherwise.
+    /// @boundary size=legacy-unbounded; auth=sub-protocol
     WebSocket {
         worker: Option<crate::WorkerToken>,
+        #[wire_len(legacy_unbounded)]
         event: crate::websocket::WebSocketClientEvent,
     },
     /// Asynchronous `BroadcastChannel` delivery or local-attachment release
     /// routed directly to the worker thread when `worker` is `Some`, or to the
     /// renderer main thread otherwise.
+    /// @boundary size=legacy-unbounded; auth=sub-protocol
     BroadcastChannel {
         worker: Option<crate::WorkerToken>,
+        #[wire_len(legacy_unbounded)]
         event: crate::broadcast_channel::BroadcastChannelEvent,
     },
     /// The answer to `RendererHostMsg::FetchResourceSync` (a renderer main
@@ -1039,22 +1132,28 @@ pub enum RendererMsg {
     /// never has to round-trip `FollowRedirect`, and are returned in hop order
     /// for DevTools reporting. Routed directly to the main thread's sync reply
     /// waiter rather than queued as a task.
+    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::FetchResourceSync (sync); auth=browser->renderer
     SyncResourceResponse {
         request_id: u64,
+        #[wire_len(legacy_unbounded)]
         redirects: Vec<RedirectInfo>,
+        #[wire_len(legacy_unbounded)]
         result: LoadResult,
     },
     /// The main script of the dedicated worker `worker`
     /// (`DedicatedWorkerCreated`'s), loaded, or why it wasn't (Chromium's
     /// `DedicatedWorkerHost`'s `WorkerScriptFetcher`).
+    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::DedicatedWorkerCreated; auth=browser->renderer
     DedicatedWorkerScript {
         worker: crate::DedicatedWorkerToken,
+        #[wire_len(legacy_unbounded)]
         result: LoadResult,
     },
     /// Launches a classic `SharedWorker` thread inside this renderer process
     /// (Chromium's `blink::mojom::SharedWorkerFactory::CreateSharedWorker`).
     /// Process-level (`local_root: None`).
-    CreateSharedWorker(Box<SharedWorkerInit>),
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::SharedWorkerStarted/SharedWorkerScriptFailed; auth=browser->renderer
+    CreateSharedWorker(#[wire_len(legacy_unbounded)] Box<SharedWorkerInit>),
     /// Delivers a newly connected client's `MessagePort` end to `worker`,
     /// firing a trusted `connect` `MessageEvent` on its
     /// `SharedWorkerGlobalScope`. Process-level (`local_root: None`).
@@ -1073,13 +1172,16 @@ pub enum RendererMsg {
     /// document may have none (an opaque origin's) or the frame has gone.
     /// Not a task of the main thread's: it waits for it alone, every other
     /// task left queued in order (a `[Sync]` call's reply).
+    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::OpenStorageArea (sync); auth=browser->renderer
     StorageAreaOpened {
         request_id: u64,
+        #[wire_len(legacy_unbounded)]
         area: Option<OpenedStorageArea>,
     },
-    /// The answer to `RendererHostMsg::CreateNewWindow` (`[Sync]
+    /// The answer to `RendererHostMsg::CreateNewWindow` (`[Sync]`
     /// CreateNewWindow`'s `CreateNewWindowStatus` and reply). Not a task,
     /// as `StorageAreaOpened`.
+    /// @boundary size=fixed; reply=for RendererHostMsg::CreateNewWindow (sync); auth=browser->renderer
     NewWindowCreated {
         request_id: u64,
         reply: CreateNewWindowReply,
@@ -1088,30 +1190,46 @@ pub enum RendererMsg {
     /// GetCookiesString`): the `Cookie` string script sees, empty for none.
     /// Not a task: the main thread waits for it alone, as for
     /// `StorageAreaOpened`.
-    Cookies { request_id: u64, cookies: String },
+    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::GetCookies (sync); auth=browser->renderer
+    Cookies {
+        request_id: u64,
+        #[wire_len(legacy_unbounded)]
+        cookies: String,
+    },
     /// The answer to `RendererHostMsg::CookiesEnabled` (`[Sync]
     /// CookiesEnabledFor`). Not a task, as `Cookies`.
+    /// @boundary size=fixed; reply=for RendererHostMsg::CookiesEnabled (sync); auth=browser->renderer
     CookiesEnabled { request_id: u64, enabled: bool },
     /// The answer to `RendererHostMsg::GetFontFamily`: the family's faces,
     /// none if it has none the browser could give. Not a task, as
     /// `Cookies`.
+    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::GetFontFamily (sync); auth=browser->renderer
     FontFamily {
         request_id: u64,
+        #[wire_len(legacy_unbounded)]
         faces: Option<crate::font::FontFamilyFaces>,
     },
     /// The answer to `RendererHostMsg::GetFontFallback`: the families, by
     /// number. Not a task, as `Cookies`.
-    FontFallback { request_id: u64, families: Vec<u32> },
+    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::GetFontFallback (sync); auth=browser->renderer
+    FontFallback {
+        request_id: u64,
+        #[wire_len(legacy_unbounded)]
+        families: Vec<u32>,
+    },
     /// The answer to `RendererHostMsg::GetFontFiles`: each file asked for,
     /// open to read, in order; none for one the browser couldn't open. Not
     /// a task, as `Cookies`.
+    /// @boundary size=legacy-unbounded+files; reply=for RendererHostMsg::GetFontFiles (sync); auth=browser->renderer
     FontFiles {
         request_id: u64,
+        #[wire_len(legacy_unbounded)]
         files: Vec<Option<ipc::file::ReadOnlyFile>>,
     },
     /// The answer to `RendererHostMsg::GetFontUniqueName`: `(file, index)` of
     /// the matched system face, or none if no indexed face matched. Not a task,
     /// as `Cookies`.
+    /// @boundary size=fixed; reply=for RendererHostMsg::GetFontUniqueName (sync); auth=browser->renderer
     FontUniqueName {
         request_id: u64,
         face: Option<(u32, u32)>,
@@ -1124,11 +1242,15 @@ pub enum RendererMsg {
     /// renderer's own number for the `Storage` that made it, if this
     /// renderer did (`ChangeStorage`'s, which it has made in its copy
     /// already).
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
     StorageAreaChanged {
         area: u64,
+        #[wire_len(legacy_unbounded)]
         change: StorageChange,
+        #[wire_len(legacy_unbounded)]
         old_value: Option<String>,
         changed: bool,
+        #[wire_len(legacy_unbounded)]
         url: String,
         source: Option<u64>,
     },
@@ -1137,9 +1259,12 @@ pub enum RendererMsg {
     /// item would have grown past the area's quota and allowance (another
     /// renderer filled it meanwhile). `key` is `value` in the browser's
     /// area (`StorageAreaObserver::KeyChangeFailed`).
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
     StorageAreaChangeFailed {
         area: u64,
+        #[wire_len(legacy_unbounded)]
         key: String,
+        #[wire_len(legacy_unbounded)]
         value: Option<String>,
     },
     /// `UpdateVisualProperties`.
@@ -1162,6 +1287,7 @@ pub enum RendererMsg {
     /// capture or a web test's read back). The renderer asks for a
     /// main frame and answers once it has swapped, even with nothing new to
     /// draw: the last commit may not have reached Viz yet.
+    /// @boundary size=fixed; reply=RendererHostMsg::VisualStateReady; auth=browser->renderer
     RequestVisualState { request_id: u64 },
     /// With `RendererFlags::web_tests`: once the main thread has no task
     /// and wants no frame (what the input before ran, and the tasks it
@@ -1175,9 +1301,12 @@ pub enum RendererMsg {
     /// tab (`frame`, a frame id `WebDriverCommand::SwitchToFrame` gave; the
     /// top-level one if none), answered with `WebDriverReply` (a script
     /// once it settles). Ignored otherwise, so no page can learn of it.
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
     WebDriver {
         request_id: u64,
+        #[wire_len(legacy_unbounded)]
         frame: Option<String>,
+        #[wire_len(legacy_unbounded)]
         command: WebDriverCommand,
     },
     /// A DevTools session of the browser's for the page (Blink's
@@ -1187,19 +1316,29 @@ pub enum RendererMsg {
     /// person uses has DevTools too. With `state`, the session goes on
     /// where it was in the renderer before (the tab has another: Blink's
     /// `reattach_session_state`), as that one told it.
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
     DevToolsAttach {
+        #[wire_len(legacy_unbounded)]
         session: String,
+        #[wire_len(legacy_unbounded)]
         state: Option<DevToolsSessionState>,
     },
     /// The browser's `session` has gone.
-    DevToolsDetach { session: String },
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
+    DevToolsDetach {
+        #[wire_len(legacy_unbounded)]
+        session: String,
+    },
     /// A DevTools command, as JSON, for the browser's `session`: one the
     /// browser doesn't answer itself (`Runtime.evaluate`...). With
     /// `interrupt`, the renderer takes it while script runs, as soon as it
     /// can (`Debugger.pause`; Chromium's `DevToolsSession::ShouldSendOnIO`);
     /// else once script is done, or paused.
+    /// @boundary size=legacy-unbounded; auth=browser->renderer
     DevToolsMessage {
+        #[wire_len(legacy_unbounded)]
         session: String,
+        #[wire_len(legacy_unbounded)]
         message: String,
         interrupt: bool,
     },
@@ -1242,6 +1381,7 @@ pub enum RendererMsg {
     /// its parent/browser chrome (`Parent`) or resuming past/before a remote
     /// child (`Child(remote)`). Answered with `RendererHostMsg::DidAdvanceFocus`
     /// or `RendererHostMsg::AdvanceFocusIntoRemote`.
+    /// @boundary size=fixed; reply=RendererHostMsg::DidAdvanceFocus/AdvanceFocusIntoRemote; auth=browser->renderer
     AdvanceFocus {
         request_id: u64,
         from: AdvanceFocusFrom,
@@ -1255,6 +1395,7 @@ pub enum RendererMsg {
     /// (in its viewport CSS px) because the compositor's `HitTestRegion` had
     /// `HitTestFlags::ASK` set (irregular clip or overlapping local content).
     /// Answered with `RendererHostMsg::HitTestResult`.
+    /// @boundary size=fixed; reply=RendererHostMsg::HitTestResult; auth=browser->renderer
     HitTestAt { request_id: u64, point: PointF },
     /// Orderly shutdown of the renderer main thread.
     Shutdown,
@@ -1273,7 +1414,7 @@ pub enum RendererMsg {
 
 /// How the tab's authoritative focused frame relates to a local root's
 /// subtree (`RendererMsg::SetFocusedFrame`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum FocusedFrameTarget {
     /// The focused frame is this local frame inside the receiving local root.
     Local(crate::LocalFrameToken),
@@ -1288,7 +1429,7 @@ pub enum FocusedFrameTarget {
 /// (Blink's `ExternalPopupMenu`, `PopupMenuHelper::ShowPopupMenu`'s
 /// arguments): the select's list items and where the select is. The
 /// browser draws the list itself, in the select's font size and color.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct PopupMenu {
     /// The select's border box, CSS px of the page's viewport: the list
     /// goes below it, or above.
@@ -1296,6 +1437,7 @@ pub struct PopupMenu {
     pub font_size: f32,
     /// The select's text color.
     pub color: Color,
+    #[wire_len(legacy_unbounded)]
     pub items: Vec<MenuItem>,
     /// The item of the option selected now, if any.
     pub selected: Option<u32>,
@@ -1306,8 +1448,9 @@ pub struct PopupMenu {
 
 /// One of a dropdown's items (`blink.mojom.MenuItem`): an option, an
 /// optgroup's label, or an `<hr>`'s line.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct MenuItem {
+    #[wire_len(legacy_unbounded)]
     pub label: String,
     pub kind: MenuItemKind,
     /// An option that can be picked (one disabled, or in a disabled
@@ -1320,7 +1463,7 @@ pub struct MenuItem {
 }
 
 /// `blink.mojom.MenuItem::Type`, the kinds a select's list has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum MenuItemKind {
     Option,
     /// An optgroup's label: the options after it, up to the next group,
@@ -1330,7 +1473,7 @@ pub enum MenuItemKind {
 }
 
 /// How a dropdown closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum PopupMenuResult {
     /// The user picked the item at `index`, with a key (Enter, Tab) or
     /// the mouse.
@@ -1344,7 +1487,7 @@ pub enum PopupMenuResult {
 
 /// Where cross-process sequential focus navigation (`RendererMsg::AdvanceFocus`)
 /// enters or resumes in a local root (Blink's `FocusController::AdvanceFocus`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum AdvanceFocusFrom {
     /// Entering from the browser toolbar or a parent frame: start at the first
     /// focusable element (or last if `reverse`).
@@ -1357,7 +1500,7 @@ pub enum AdvanceFocusFrom {
 /// Unconsumed keyboard scroll reported in [`RendererHostMsg::InputEventAck`]
 /// so the browser can bubble [`InputEvent::BubbledKeyScroll`] up to the parent
 /// local root.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct KeyScrollBubble {
     pub key: crate::input::KeyScrollKey,
     pub shift: bool,
@@ -1366,7 +1509,7 @@ pub struct KeyScrollBubble {
 /// Outcome of a `MouseWheel` or `BubbledScroll` event reported in
 /// [`RendererHostMsg::InputEventAck`], driving cross-process scroll bubbling
 /// (`CrossProcessFrameConnector::BubbleScrollEvent`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub enum WheelScrollOutcome {
     /// Fully consumed (scrolled the entire delta, or canceled by a blocking
     /// `wheel` listener's `preventDefault()`): do not bubble to parent.
@@ -1403,7 +1546,7 @@ impl WheelScrollOutcome {
 
 /// Result of an exact main-thread hit test (`RendererMsg::HitTestAt`) when a
 /// compositor hit-test region carried `HitTestFlags::ASK`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub enum RemoteHitTestResult {
     /// The point landed on local content of the queried frame (for example an
     /// overlapping DOM overlay, a clipped-out corner of a rounded or
@@ -1419,22 +1562,24 @@ pub enum RemoteHitTestResult {
 }
 
 /// Blink's `UserActivationUpdateType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum UserActivationUpdate {
     Notify,
     Consume,
 }
 
 /// What a renderer's navigation is (`BeginNavigation`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum BeginNavigationKind {
     /// To `url` (a link followed, `location`), its entry taking the
     /// current one's place in the session history if `replace`
     /// (`location.replace`; Chromium's `should_replace_current_entry`).
     To {
+        #[wire_len(legacy_unbounded)]
         url: String,
         replace: bool,
         /// Optional HTTP(S) `POST` body from HTML form submission.
+        #[wire_len(legacy_unbounded)]
         post_data: Option<crate::network::PostData>,
     },
     /// The frame's document loaded again (`location.reload()`), as the
@@ -1444,7 +1589,7 @@ pub enum BeginNavigationKind {
 
 /// What the browser made of a new window script asked for
 /// (`RendererHostMsg::CreateNewWindow`; content's `CreateNewWindowStatus`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub enum CreateNewWindowReply {
     /// None opens (`kBlocked`): the popup blocker's (no user activation),
     /// or an embedder that opens no tabs. `window.open` returns null.
@@ -1472,7 +1617,7 @@ pub enum CreateNewWindowReply {
 }
 
 /// `WindowOpenDisposition`: where a followed link opens, out of its tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum WindowOpenDisposition {
     /// A new tab, shown.
     NewForegroundTab,
@@ -1484,7 +1629,8 @@ pub enum WindowOpenDisposition {
 /// these interfaces' pipes on the compositor thread, so they reach it while
 /// the main thread is busy: `viz.mojom.CompositorFrameSinkClient` (here) and
 /// `blink.mojom.WidgetInputHandler` (here). One channel carries both.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
+#[wire_len(check_message_limit)]
 pub enum CompositorMsg {
     /// Viz has put the pixels of the shared image `mailbox` on the GPU and
     /// holds their buffer no more (the client's `CreateSharedImage`): the
@@ -1498,7 +1644,8 @@ pub enum CompositorMsg {
     /// `WidgetInputHandler::DispatchEvent`. The compositor handles what it
     /// can and hands the rest to the main thread; either way the renderer
     /// answers with `RendererHostMsg::InputEventAck`.
-    HandleInputEvent(InputEvent),
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::InputEventAck; auth=browser->renderer
+    HandleInputEvent(#[wire_len(legacy_unbounded)] InputEvent),
     /// The GPU the compositor's tiles were put on (`SharedImageInterface`)
     /// was lost and Viz has a new one: every shared image made before is
     /// gone, and the compositor makes new ones (cc's
@@ -1509,7 +1656,7 @@ pub enum CompositorMsg {
 
 /// `ui::mojom::CursorType`: what the pointer looks like, as CSS `cursor`
 /// asks (Blink's `EventHandler::SelectCursor`), but for custom images.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum CursorType {
     /// The arrow (Chromium's name for it): `default`.
     Pointer,
@@ -1558,7 +1705,8 @@ pub enum CursorType {
 pub const RENDERER_COMMIT: u64 = 0;
 
 /// Renderer -> Browser (`content.mojom.FrameHost`, `blink.mojom.WidgetHost`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
+#[wire_len(check_message_limit)]
 pub enum RendererHostMsg {
     /// Renderer main thread finished initialising (V8 is up).
     RendererReady,
@@ -1566,9 +1714,11 @@ pub enum RendererHostMsg {
     /// browser's navigation `navigation_id` (`CommitNavigation`'s), at
     /// `url` (a failed one's, for an error page), or of its own
     /// (`RENDERER_COMMIT`).
+    /// @boundary size=legacy-unbounded; reply=for RendererMsg::CommitNavigation; retain=frame-tree; auth=frame-owner
     DidCommitNavigation {
         frame: crate::LocalFrameToken,
         navigation_id: u64,
+        #[wire_len(legacy_unbounded)]
         url: String,
     },
     /// `DidCommitSameDocumentNavigation`: the document frame `frame` shows
@@ -1582,11 +1732,15 @@ pub enum RendererHostMsg {
     /// isn't in the session history: the browser has its URL. One neither
     /// `replace` nor a traversal is a new entry the renderer counted
     /// itself, which the browser counts too (`entries_heard`).
+    /// @boundary size=legacy-unbounded; retain=session-history; auth=frame-owner
     DidCommitSameDocumentNavigation {
         frame: crate::LocalFrameToken,
+        #[wire_len(legacy_unbounded)]
         url: String,
         replace: bool,
+        #[wire_len(legacy_unbounded)]
         state: Option<BigBuffer>,
+        #[wire_len(legacy_unbounded)]
         blobs: Vec<crate::blob::SerializedBlob>,
         /// Browser-internal handoff token assigned on the IO thread after
         /// resolving `blobs`; renderers must always leave this `None`.
@@ -1600,16 +1754,16 @@ pub enum RendererHostMsg {
     /// opened it); the session history's current entry takes it. What the
     /// frame's documents asked the browser to load and hasn't committed
     /// stops, as the user's stop does.
+    /// @boundary size=legacy-unbounded; retain=session-history; auth=frame-owner
     DidOpenDocumentInputStream {
         frame: crate::LocalFrameToken,
+        #[wire_len(legacy_unbounded)]
         url: Option<String>,
     },
     /// The renderer shows another document than the one the browser's
     /// `CommitSameDocumentNavigation` was for: the browser loads the entry
     /// instead.
-    SameDocumentNavigationFailed {
-        navigation_id: u64,
-    },
+    SameDocumentNavigationFailed { navigation_id: u64 },
     /// `FrameHost::GoToEntryAtOffset`: `history.go(offset)` (and `back`,
     /// `forward`) of `frame`'s document's `History`, within range as the
     /// renderer knew it. A frame sandboxed without `allow-top-navigation`
@@ -1628,7 +1782,9 @@ pub enum RendererHostMsg {
     /// browser may commit them now, which it holds till then (Chromium's
     /// `RendererCancellationThrottle`), so that one the same task replaced
     /// never commits.
+    /// @boundary size=legacy-unbounded; auth=renderer-scope
     NavigationCancellationWindowEnded {
+        #[wire_len(legacy_unbounded)]
         ids: Vec<u64>,
     },
     /// An end of a message pipe leaves this renderer process for the first
@@ -1643,69 +1799,60 @@ pub enum RendererHostMsg {
     },
     /// `message`, posted through the port whose end here is `from`, for
     /// the port it is entangled with, wherever that is. The port router's.
+    /// @boundary size=legacy-unbounded; retain=port-router; auth=port-owner
     PostPortMessage {
         from: crate::PortId,
+        #[wire_len(legacy_unbounded)]
         message: TransferableMessage,
     },
     /// The port whose end here is `port` leaves this renderer again, in
     /// the message it sends next: the router is to send it no more
     /// (`PortReleased` answers, after whatever it had sent).
-    ReleasePort {
-        port: crate::PortId,
-    },
+    ReleasePort { port: crate::PortId },
     /// The answer to `PortLane` with no lane and this `serial`: whatever
     /// this renderer posts through `port` after this goes in no lane.
-    PortLaneLeft {
-        port: crate::PortId,
-        serial: u64,
-    },
+    PortLaneLeft { port: crate::PortId, serial: u64 },
     /// What `PortReleased` asks for: `port`'s messages that reached this
     /// renderer and no script took, in order. They wait in the router,
     /// before any that came since, for the renderer the port goes to.
+    /// @boundary size=legacy-unbounded; reply=for RendererMsg::PortReleased; retain=port-router; auth=port-owner
     PortReleaseDone {
         port: crate::PortId,
+        #[wire_len(legacy_unbounded)]
         pending: Vec<TransferableMessage>,
     },
     /// The port whose end here is `port` is closed (`close()`, collected,
     /// its document gone): the port it is entangled with is told.
-    ClosePort {
-        port: crate::PortId,
-    },
+    ClosePort { port: crate::PortId },
     /// `FrameHost::DidChangeOpener` with no opener: script in main frame
     /// `frame` set its window's `opener` to null. The browser forgets who
     /// opened the tab and tells the renderers that have its proxy.
-    DidChangeOpener {
-        frame: crate::LocalFrameToken,
-    },
+    DidChangeOpener { frame: crate::LocalFrameToken },
     /// `RemoteMainFrameHost::RouteCloseEvent`: script closed the window of
     /// another process whose proxy here is `target`, a main frame's, which
     /// it found it may close. The browser closes that tab if the sender is
     /// of its browsing instance.
-    RouteCloseEvent {
-        target: crate::RemoteFrameToken,
-    },
+    RouteCloseEvent { target: crate::RemoteFrameToken },
     /// `RemoteMainFrameHost::FocusPage`: script that opened the window of
     /// another process whose proxy here is `target`, a main frame's,
     /// called its `focus()`. The browser brings that tab to the front if
     /// the sender is of its browsing instance.
-    FocusPage {
-        target: crate::RemoteFrameToken,
-    },
+    FocusPage { target: crate::RemoteFrameToken },
     /// `RemoteFrameHost::DidFocusFrame`: script called `focus()` on the
     /// window of another process whose proxy here is `target`. If it is a
     /// frame of the sender's tab (a child frame, `parent`, `top`), the
     /// browser makes it the focused frame of the tree and tells every
     /// renderer of the tree, the sender too, which has changed nothing of
     /// its own; a window of another tab isn't this tree's to focus.
-    DidFocusRemoteFrame {
-        target: crate::RemoteFrameToken,
-    },
+    DidFocusRemoteFrame { target: crate::RemoteFrameToken },
     /// `FrameHost::DidChangeName`: script in `frame` set its browsing
     /// context's name (`window.name`), which the browser keeps for its
     /// next documents, in this renderer or another
     /// (`FrameReplicationState::name`).
+    /// @boundary size=legacy-unbounded; retain=frame-tree; auth=frame-owner
     DidChangeName {
         frame: crate::LocalFrameToken,
+        #[wire_len(legacy_unbounded)]
         name: String,
     },
     /// `FrameHost::UpdateState`: script in `frame` changed its item's
@@ -1719,9 +1866,7 @@ pub enum RendererHostMsg {
     /// `frame`, requesting that non-traversal pending navigations and active
     /// document body loads in `frame`'s subtree be stopped (and that any
     /// out-of-process descendant local roots stop their own local subtrees).
-    StopLoading {
-        frame: crate::LocalFrameToken,
-    },
+    StopLoading { frame: crate::LocalFrameToken },
     /// `FrameHost::BeginNavigation`: a frame of the page is to have
     /// another document, as script or a link in frame `initiator` asked
     /// (HTML's source document's; `frame` itself for a reload). The
@@ -1730,11 +1875,14 @@ pub enum RendererHostMsg {
     /// who asked, as DevTools' `Network.Initiator` (JSON), while DevTools
     /// has `Network` on in the renderer (`BeginNavigationParams::
     /// devtools_initiator`); the browser tells DevTools of the request.
+    /// @boundary size=legacy-unbounded; reply=RendererMsg::CommitNavigation/NavigationDropped; retain=nav-request; auth=frame-owner
     BeginNavigation {
         frame: crate::FrameToken,
         initiator: crate::LocalFrameToken,
         id: u64,
+        #[wire_len(legacy_unbounded)]
         kind: BeginNavigationKind,
+        #[wire_len(legacy_unbounded)]
         devtools_initiator: Option<String>,
         /// A new child frame's first navigation, by its iframe, while its
         /// parent's document back or forward loaded is loading (Blink's
@@ -1767,8 +1915,10 @@ pub enum RendererHostMsg {
     /// `FrameHost::CreateNewWindow`), which a frame sandboxed without
     /// `allow-popups` may not and whose sandbox goes to it; else one the
     /// user's keys asked for, of no sandbox.
+    /// @boundary size=legacy-unbounded; auth=frame-owner
     OpenUrl {
         initiator: crate::LocalFrameToken,
+        #[wire_len(legacy_unbounded)]
         url: String,
         disposition: WindowOpenDisposition,
         new_window: bool,
@@ -1794,10 +1944,13 @@ pub enum RendererHostMsg {
     /// the main thread waits for; before it, the embedder has the new tab
     /// (`ShowCreatedWindow`). A frame sandboxed without `allow-popups` may
     /// not ask.
+    /// @boundary size=legacy-unbounded; reply=RendererMsg::NewWindowCreated (sync); retain=popup-blocker; auth=frame-owner
     CreateNewWindow {
         request_id: u64,
         opener: crate::LocalFrameToken,
+        #[wire_len(legacy_unbounded)]
         url: String,
+        #[wire_len(legacy_unbounded)]
         name: String,
         user_gesture: bool,
         noopener: bool,
@@ -1810,6 +1963,7 @@ pub enum RendererHostMsg {
         /// Optional HTTP(S) `POST` body when a `<form method="post">` targets
         /// a new window (carried even when `noopener == false` because the
         /// browser may force `noopener` on process-lock or COOP mismatch).
+        #[wire_len(legacy_unbounded)]
         post_data: Option<crate::network::PostData>,
     },
     /// `LocalMainFrameHost::ClosePage`: script called `window.close()` on a
@@ -1826,9 +1980,11 @@ pub enum RendererHostMsg {
     /// its iframe's `name` then (its name from now on; empty without one);
     /// `created_by_script`: script running inserted it (not the parser).
     /// What its place in the session history goes by comes of them.
+    /// @boundary size=legacy-unbounded; retain=frame-tree; auth=frame-owner
     DidCreateChildFrame {
         parent: crate::LocalFrameToken,
         frame: crate::LocalFrameToken,
+        #[wire_len(legacy_unbounded)]
         name: String,
         created_by_script: bool,
         /// Its iframe's `sandbox` flags then (Chromium's `FramePolicy` of
@@ -1857,8 +2013,10 @@ pub enum RendererHostMsg {
     /// is `srcdoc` now (empty without one), as the frame was made and as
     /// the attribute changes: the browser keeps it, for the frame's
     /// `about:srcdoc` documents to commit.
+    /// @boundary size=legacy-unbounded; retain=frame-tree; auth=frame-owner
     DidChangeSrcDoc {
         frame: crate::FrameToken,
+        #[wire_len(legacy_unbounded)]
         srcdoc: String,
     },
     /// `postMessage` to a window of another process, for the browser to
@@ -1868,11 +2026,15 @@ pub enum RendererHostMsg {
     /// this renderer's proxy of the frame it is for, `target_origin` the
     /// origin it is for (none: any). Sent in a task after the script that
     /// posted (Blink's `RemoteDOMWindow::SchedulePostMessage`).
+    /// @boundary size=legacy-unbounded; auth=frame-owner
     RouteMessageEvent {
         source: Option<crate::LocalFrameToken>,
+        #[wire_len(legacy_unbounded)]
         source_origin: String,
         target: crate::RemoteFrameToken,
+        #[wire_len(legacy_unbounded)]
         target_origin: Option<String>,
+        #[wire_len(legacy_unbounded)]
         message: TransferableMessage,
     },
     /// `FrameHost::Detach`: child frame `frame` has gone, and the frames in
@@ -1880,16 +2042,15 @@ pub enum RendererHostMsg {
     /// navigated from (once for each frame that document had). The only
     /// way the browser's frame tree loses a frame, but for a renderer that
     /// has gone.
-    DidDetachFrame {
-        frame: crate::FrameToken,
-    },
+    DidDetachFrame { frame: crate::FrameToken },
     /// `WidgetHost::SetCursor`: what the pointer looks like over the page.
     SetCursor(CursorType),
     /// `ChromeClient::OpenPopupMenu` with an `ExternalPopupMenu`: a
     /// collapsed select's list, which the browser shows over the page
     /// until it is closed (`RendererMsg::PopupMenuClosed`) or hidden. A
     /// new one replaces the one shown.
-    ShowPopupMenu(PopupMenu),
+    /// @boundary size=legacy-unbounded; reply=RendererMsg::PopupMenuClosed; retain=popup-menu; auth=renderer-scope
+    ShowPopupMenu(#[wire_len(legacy_unbounded)] PopupMenu),
     /// The select whose list is shown went away (lost the focus, was
     /// removed, its document went): the browser closes the list, and
     /// sends no result.
@@ -1897,25 +2058,20 @@ pub enum RendererHostMsg {
     /// `LocalFrameHost::TakeFocus` (`WebContentsDelegate::TakeFocus`): Tab
     /// went past the page's last focusable element (Shift+Tab, `reverse`,
     /// past its first): the browser takes the focus back.
-    TakeFocus {
-        reverse: bool,
-    },
+    TakeFocus { reverse: bool },
     /// `LocalFrameHost::DidFocusFrame`: a local frame inside this local root
     /// took focus (from an uncanceled `mousedown`, `element.focus()`,
     /// `window.focus()`, `autofocus`, or selection focusing an editing host).
-    DidFocusFrame {
-        frame: crate::LocalFrameToken,
-    },
+    DidFocusFrame { frame: crate::LocalFrameToken },
     /// Parent frame focused a remote `<iframe>` element (`iframe.focus()` or
     /// clicking its border): asks the browser to move the tab's focused frame
     /// to the remote child represented by `target`.
-    FocusRemoteFrame {
-        target: crate::RemoteFrameToken,
-    },
+    FocusRemoteFrame { target: crate::RemoteFrameToken },
     /// Sequential focus traversal (`Tab` / `Shift+Tab`) reached a visible
     /// remote `<iframe>` element (`blink.mojom.RemoteFrameHost::AdvanceFocus`).
     /// `request_id` is `Some` when continuing a browser-driven `AdvanceFocus`,
     /// or `None` when initiated locally by `InputEvent::Key(Tab)`.
+    /// @boundary size=fixed; reply=for RendererMsg::AdvanceFocus; auth=frame-owner
     AdvanceFocusIntoRemote {
         request_id: Option<u64>,
         remote: crate::RemoteFrameToken,
@@ -1924,10 +2080,8 @@ pub enum RendererHostMsg {
     /// Response to [`RendererMsg::AdvanceFocus`]: `landed == true` when focus
     /// landed on a local element (following `DidFocusFrame`), or `false` when
     /// traversal ran off the end of this local root.
-    DidAdvanceFocus {
-        request_id: u64,
-        landed: bool,
-    },
+    /// @boundary size=fixed; reply=for RendererMsg::AdvanceFocus; auth=renderer-scope
+    DidAdvanceFocus { request_id: u64, landed: bool },
     /// `HandleInputEvent`'s callback: the renderer has handled an input
     /// event. What it sent because of the event (a same-document
     /// navigation, a link to open) came before. `frame_token` is the first
@@ -1964,11 +2118,13 @@ pub enum RendererHostMsg {
     /// each document. The browser lets the next document show over its
     /// last frame for it.
     DidReceiveUserActivation,
-    UpdateTitle(String),
+    /// @boundary size=legacy-unbounded; retain=frame-tree; auth=renderer-scope
+    UpdateTitle(#[wire_len(legacy_unbounded)] String),
     /// A subresource load (Blink's `ResourceFetcher` through a
     /// `URLLoaderFactory`). Answered with `RendererMsg::ResourceResponse`,
     /// after a `RendererMsg::ReceivedRedirect` for each redirect.
     /// Handled on the IO thread; it never reaches the UI thread.
+    /// @boundary size=legacy-unbounded; reply=RendererMsg::ResourceResponse/ResourceResponseHead; retain=loader-table; auth=loader-origin
     FetchResource {
         request_id: u64,
         /// The worker that asks (its thread sends it, its answer goes to it:
@@ -1982,6 +2138,7 @@ pub enum RendererHostMsg {
         /// browser doesn't know as the renderer's, or that isn't the worker's,
         /// is a bad message.
         loader: u64,
+        #[wire_len(legacy_unbounded)]
         request: ResourceRequest,
     },
     /// Closing the `URLLoader` of a `FetchResource` still loading (an
@@ -1990,6 +2147,7 @@ pub enum RendererHostMsg {
     /// gone, as against script aborting the fetch; a keepalive request goes
     /// on then (the browser's to decide: Chromium's `KeepAliveURLLoader`
     /// outlives the disconnect, not an abort).
+    /// @boundary size=fixed; reply=none; auth=renderer-scope
     CancelResource {
         request_id: u64,
         worker: Option<crate::WorkerToken>,
@@ -1999,6 +2157,7 @@ pub enum RendererHostMsg {
     /// at the redirect it told of (`RendererMsg::ReceivedRedirect`) goes
     /// on. Ignored for a load that isn't there (cancelled, or answered).
     /// Handled on the IO thread too.
+    /// @boundary size=fixed; reply=for RendererMsg::ReceivedRedirect; auth=renderer-scope
     FollowRedirect {
         request_id: u64,
         worker: Option<crate::WorkerToken>,
@@ -2008,22 +2167,24 @@ pub enum RendererHostMsg {
     /// the browser side and answered with `RendererMsg::SyncResourceResponse`
     /// carrying the same `request_id`. Handled on the IO thread; it never
     /// reaches the UI thread.
+    /// @boundary size=legacy-unbounded; reply=RendererMsg::SyncResourceResponse (sync); retain=loader-table; auth=loader-origin
     FetchResourceSync {
         request_id: u64,
         loader: u64,
+        #[wire_len(legacy_unbounded)]
         request: ResourceRequest,
     },
     /// Cancels an in-flight `FetchResourceSync` after the renderer main thread
     /// stopped waiting (e.g. its local root was destroyed or the renderer is
     /// shutting down). Handled on the IO thread; ignored if already finished.
-    CancelSyncResource {
-        request_id: u64,
-    },
+    /// @boundary size=fixed; reply=none; auth=renderer-scope
+    CancelSyncResource { request_id: u64 },
     /// A dedicated worker the renderer made (`new Worker()`, Chromium's
     /// `DedicatedWorkerHostFactory::CreateWorkerHost`): the browser knows it
     /// as the renderer's from now on (its requests are let through), and
     /// loads its main script, `request`, answering
     /// `RendererMsg::DedicatedWorkerScript`. Handled on the IO thread.
+    /// @boundary size=legacy-unbounded; reply=RendererMsg::DedicatedWorkerScript; retain=worker-table; auth=loader-origin
     DedicatedWorkerCreated {
         worker: crate::DedicatedWorkerToken,
         /// If a worker created this nested dedicated worker, that parent
@@ -2033,21 +2194,23 @@ pub enum RendererHostMsg {
         parent_worker: Option<crate::WorkerToken>,
         /// The loader of the document (or parent worker) that made it.
         loader: u64,
+        #[wire_len(legacy_unbounded)]
         request: ResourceRequest,
     },
     /// The dedicated worker `worker` is no more (terminated, closed, its
     /// document gone): its loads closed, its requests refused. Handled on
     /// the IO thread.
-    DedicatedWorkerGone {
-        worker: crate::DedicatedWorkerToken,
-    },
+    DedicatedWorkerGone { worker: crate::DedicatedWorkerToken },
     /// Connects a `Window` document (`loader`, `client_id`) to a `SharedWorker`
     /// (Chromium's `blink::mojom::SharedWorkerConnector::Connect`), carrying
     /// the newly exported worker-side `port`. Routed to the owning `local_root`.
+    /// @boundary size=legacy-unbounded; retain=worker-table; auth=loader-origin
     ConnectSharedWorker {
         loader: u64,
         client_id: u64,
+        #[wire_len(legacy_unbounded)]
         url: String,
+        #[wire_len(legacy_unbounded)]
         name: String,
         module: bool,
         credentials: crate::network::CredentialsMode,
@@ -2056,20 +2219,14 @@ pub enum RendererHostMsg {
     /// Reports that classic `SharedWorker` `worker` compiled and evaluated its
     /// main script and is ready to receive `SharedWorkerConnect` ports.
     /// Process-level (`local_root: None`).
-    SharedWorkerStarted {
-        worker: crate::SharedWorkerToken,
-    },
+    SharedWorkerStarted { worker: crate::SharedWorkerToken },
     /// Reports that `SharedWorker` `worker` failed top-level classic script
     /// compilation (`ParseError`) and exited without running. Process-level
     /// (`local_root: None`).
-    SharedWorkerScriptFailed {
-        worker: crate::SharedWorkerToken,
-    },
+    SharedWorkerScriptFailed { worker: crate::SharedWorkerToken },
     /// Reports that `SharedWorker` `worker` closed itself (`self.close()`) and
     /// exited. Process-level (`local_root: None`).
-    SharedWorkerGone {
-        worker: crate::SharedWorkerToken,
-    },
+    SharedWorkerGone { worker: crate::SharedWorkerToken },
     /// `BlobURLStore::Register` (`URL.createObjectURL`): `url` stands for
     /// a blob of `bytes` and `mime_type` (its type, maybe empty), scoped to
     /// the creator's `StorageKey` (or opaque creator context) for subresources
@@ -2080,11 +2237,15 @@ pub enum RendererHostMsg {
     /// document or worker whose realm made it: `url`'s origin is to be the
     /// loader's, or opaque (`BlobURLStoreImpl`'s store is bound to its
     /// frame's origin), and no other renderer's URL.
+    /// @boundary size=legacy-unbounded; retain=blob-registry; auth=loader-origin
     RegisterBlobUrl {
         worker: Option<crate::WorkerToken>,
         loader: u64,
+        #[wire_len(legacy_unbounded)]
         url: String,
+        #[wire_len(legacy_unbounded)]
         mime_type: String,
+        #[wire_len(legacy_unbounded)]
         data: crate::blob::BlobUrlData,
     },
     /// `localStorage` or `sessionStorage` (`kind`) first used in frame
@@ -2094,6 +2255,7 @@ pub enum RendererHostMsg {
     /// document committed before this on the channel, and answers
     /// `StorageAreaOpened` with the same `request_id`, which the main
     /// thread waits for. Handled on the UI thread, which has the frames.
+    /// @boundary size=fixed; reply=RendererMsg::StorageAreaOpened (sync); retain=dom-storage; auth=frame-owner
     OpenStorageArea {
         frame: crate::LocalFrameToken,
         kind: StorageKind,
@@ -2105,24 +2267,31 @@ pub enum RendererHostMsg {
     /// the loader's trusted params. Answered with `Cookies` of the same
     /// `request_id`, which the main thread waits for. Handled on the IO
     /// thread: `url` of another origin than the loader's is a bad message.
+    /// @boundary size=legacy-unbounded; reply=RendererMsg::Cookies (sync); auth=loader-origin
     GetCookies {
         loader: u64,
+        #[wire_len(legacy_unbounded)]
         url: String,
         request_id: u64,
     },
     /// `document.cookie`'s setter (`SetCookieFromString`): `line` set as
     /// script sets it, at `url`, through `loader`, as `GetCookies`; not
     /// answered. A later `GetCookies` sees it: they go the same way.
+    /// @boundary size=legacy-unbounded; retain=cookie-jar; auth=loader-origin
     SetCookie {
         loader: u64,
+        #[wire_len(legacy_unbounded)]
         url: String,
+        #[wire_len(legacy_unbounded)]
         line: String,
     },
     /// `navigator.cookieEnabled` (`CookiesEnabledFor`): whether the cookie
     /// policy lets the document at `url` have unpartitioned cookies,
     /// through `loader`, as `GetCookies`. Answered with `CookiesEnabled`.
+    /// @boundary size=legacy-unbounded; reply=RendererMsg::CookiesEnabled (sync); auth=loader-origin
     CookiesEnabled {
         loader: u64,
+        #[wire_len(legacy_unbounded)]
         url: String,
         request_id: u64,
     },
@@ -2132,25 +2301,23 @@ pub enum RendererHostMsg {
     /// `FontFamily` of the same `request_id`, which the main thread waits
     /// for. Checked on the IO thread (a family the renderer wasn't told
     /// of is a bad message), answered by the browser's font thread.
-    GetFontFamily {
-        family: u32,
-        request_id: u64,
-    },
+    /// @boundary size=fixed; reply=RendererMsg::FontFamily (sync); auth=renderer-scope
+    GetFontFamily { family: u32, request_id: u64 },
     /// The families text of `script` (an ISO 15924 tag) falls back to, the
     /// first time the renderer's text has a character of it
     /// (`FontDataService::MatchFamilyNameCharacter`, by script). Answered
     /// with `FontFallback`, as `GetFontFamily`.
-    GetFontFallback {
-        script: [u8; 4],
-        request_id: u64,
-    },
+    /// @boundary size=fixed; reply=RendererMsg::FontFallback (sync); auth=renderer-scope
+    GetFontFallback { script: [u8; 4], request_id: u64 },
     /// The font files `files` (numbers of `FontFamily`'s faces, at most
     /// `font::FONT_FILES_PER_CALL`), each the first time a face in it is
     /// registered (Chromium's `MatchFamilyName` answers with the file).
     /// Answered with `FontFiles`, as `GetFontFamily`: a number no answer
     /// has given (to any renderer: every file is one any family's answer
     /// could give it), or more files, is a bad message.
+    /// @boundary size=legacy-unbounded; reply=RendererMsg::FontFiles (sync); auth=renderer-scope
     GetFontFiles {
+        #[wire_len(legacy_unbounded)]
         files: Vec<u32>,
         request_id: u64,
     },
@@ -2158,7 +2325,9 @@ pub enum RendererHostMsg {
     /// PostScript name (ID 6), case-insensitively, for `@font-face` `local()`.
     /// Rejected as a bad message when empty or exceeding
     /// `font::FONT_UNIQUE_NAME_MAX_BYTES`. Answered with `FontUniqueName`.
+    /// @boundary size=legacy-unbounded; reply=RendererMsg::FontUniqueName (sync); auth=renderer-scope
     GetFontUniqueName {
+        #[wire_len(legacy_unbounded)]
         name: String,
         request_id: u64,
     },
@@ -2168,10 +2337,13 @@ pub enum RendererHostMsg {
     /// renderer's number for the `Storage` that made it and its document's
     /// URL (`StorageAreaSource`), for the `storage` events. Handled on the
     /// IO thread; one of an area that isn't the renderer's changes nothing.
+    /// @boundary size=legacy-unbounded; retain=dom-storage; auth=renderer-scope
     ChangeStorage {
         area: u64,
+        #[wire_len(legacy_unbounded)]
         change: StorageChange,
         source: u64,
+        #[wire_len(legacy_unbounded)]
         url: String,
     },
     /// The renderer has none of its areas any more (its DOM replaced by
@@ -2182,26 +2354,34 @@ pub enum RendererHostMsg {
     /// Renderer-to-browser IndexedDB command authorized against trusted loader
     /// state on the IO thread and forwarded to the profile's background
     /// `indexed_db` thread without hopping through the UI thread.
-    IndexedDb(crate::indexed_db::IdbHostRequest),
+    /// @boundary size=legacy-unbounded; auth=sub-protocol
+    IndexedDb(#[wire_len(legacy_unbounded)] crate::indexed_db::IdbHostRequest),
     /// Renderer-to-browser Blob registry command (`Register`, `Read`, `Drop`)
     /// validated against this renderer's capability table on the IO thread
     /// without hopping through the UI thread.
-    Blob(crate::blob::BlobHostRequest),
+    /// @boundary size=legacy-unbounded; auth=sub-protocol
+    Blob(#[wire_len(legacy_unbounded)] crate::blob::BlobHostRequest),
     /// Renderer-to-browser WebSocket command authorized on the IO thread
     /// against the renderer's trusted `(loader, worker)` binding without
     /// hopping through the UI thread.
-    WebSocket(crate::websocket::WebSocketHostRequest),
+    /// @boundary size=legacy-unbounded; auth=sub-protocol
+    WebSocket(#[wire_len(legacy_unbounded)] crate::websocket::WebSocketHostRequest),
     /// Renderer-to-browser `BroadcastChannel` command authorized on the IO
     /// thread against the renderer's trusted `(loader, worker)` binding
     /// without hopping through the UI thread.
-    BroadcastChannel(crate::broadcast_channel::BroadcastChannelHostRequest),
+    /// @boundary size=legacy-unbounded; auth=sub-protocol
+    BroadcastChannel(
+        #[wire_len(legacy_unbounded)] crate::broadcast_channel::BroadcastChannelHostRequest,
+    ),
     /// `BlobURLStore::Revoke`: `url`, within the partition of `loader` (and
     /// `worker`, if a worker asked), no longer stands for its blob. Sent
     /// after the loads asked for before it. Handled on the IO thread and
     /// forwarded to the UI thread to forget the URL for future navigations.
+    /// @boundary size=legacy-unbounded; auth=loader-origin
     RevokeBlobUrl {
         worker: Option<crate::WorkerToken>,
         loader: u64,
+        #[wire_len(legacy_unbounded)]
         url: String,
     },
     /// `DidFinishLoad`: the document and every subresource it asked for
@@ -2209,10 +2389,12 @@ pub enum RendererHostMsg {
     /// ended the load, whatever is drawn (Chromium's, which no frame
     /// waits for): a tab hidden meanwhile draws none. Who needs the pixels
     /// asks for a frame (`RequestVisualState`).
+    /// @boundary size=legacy-unbounded; auth=renderer-scope
     DidFinishLoad {
         navigation_id: u64,
         /// The subresources that failed (URLs, or the `href` / `src` as
         /// written when it didn't resolve). For logs and tests.
+        #[wire_len(legacy_unbounded)]
         failed_subresources: Vec<String>,
         /// With `RendererFlags::web_tests`: the root element still has the
         /// `reftest-wait` class, so the test isn't ready yet;
@@ -2232,46 +2414,56 @@ pub enum RendererHostMsg {
     /// With `RendererFlags::web_tests`: what a test page reported
     /// (`testRunner.reportHarnessResults`), the text the end-to-end test
     /// that loaded it checks.
+    /// @boundary size=legacy-unbounded; auth=web-tests-only
     TestharnessResults {
         navigation_id: u64,
+        #[wire_len(legacy_unbounded)]
         results: String,
     },
     /// Answer to `RendererMsg::HitTestAt`.
+    /// @boundary size=fixed; reply=for RendererMsg::HitTestAt; auth=renderer-scope
     HitTestResult {
         request_id: u64,
         result: RemoteHitTestResult,
     },
     /// The answer to `RendererMsg::RequestIdleFrame`: the frame that went
     /// to Viz, if one did (its token, as an input's ack names its frame).
-    IdleFrameReady {
-        frame_token: Option<u64>,
-    },
+    IdleFrameReady { frame_token: Option<u64> },
     /// The answer to `RendererMsg::RequestVisualState`: the frame showing
     /// it has gone to Viz before this, by its token (`None` if none could
     /// be drawn, e.g. for an empty viewport), so a caller can wait for
     /// its pixels.
+    /// @boundary size=fixed; reply=for RendererMsg::RequestVisualState; auth=renderer-scope
     VisualStateReady {
         request_id: u64,
         frame_token: Option<u64>,
     },
     /// The answer to `RendererMsg::WebDriver`.
+    /// @boundary size=legacy-unbounded; reply=for RendererMsg::WebDriver; auth=renderer-scope
     WebDriverReply {
         request_id: u64,
+        #[wire_len(legacy_unbounded)]
         result: Result<WebDriverValue, WebDriverError>,
     },
     /// An answer or event of the browser's DevTools `session`, as JSON:
     /// the browser passes it on to the session's client as it is (it
     /// doesn't read a renderer's answers), once it checked the renderer has
     /// that session.
+    /// @boundary size=legacy-unbounded; auth=devtools-session
     DevToolsMessage {
+        #[wire_len(legacy_unbounded)]
         session: String,
+        #[wire_len(legacy_unbounded)]
         message: String,
     },
     /// What the browser's DevTools `session` has on in the renderer now, as
     /// a command changed it: the browser keeps it, for the next renderer
     /// of the tab (Blink's session state updates, sent with its answers).
+    /// @boundary size=legacy-unbounded; retain=devtools-session; auth=devtools-session
     DevToolsSessionState {
+        #[wire_len(legacy_unbounded)]
         session: String,
+        #[wire_len(legacy_unbounded)]
         state: DevToolsSessionState,
     },
     /// Reports an attached out-of-process child `<iframe>`'s content-box

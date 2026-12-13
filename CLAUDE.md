@@ -50,7 +50,7 @@
 - 型別和模組盡量對應 Chromium 的名字和分層（`FrameView`、`LayerTreeHost`、`ScriptState`……），在註解裡寫出對應的 Chromium 類別。
 - **擁有權和借用先設計好，不預設用 `Rc`、`RefCell`、`Arc`**：先想清楚誰擁有、借用能否靜態保證；執行時的計數和借用檢查只在說得出理由時用，寫明註解且不放在熱路徑上。
 - **整數運算和轉型寫明溢位時怎麼辦**：照 `crates/base/README.md` 的規則（checked / 飽和 / clamp / `SequenceNumber` / `base::numerics`），證明不會溢位的寫帶理由的 `#[expect]`，不用 `#[allow]`（clippy 和 `sanity.py numerics` 檢查）。
-- **Browser 收到不可信輸入的地方寫明為什麼不 panic**：`browser`、`viz`、`net` 和 `protocol` 的 `viz.rs` 打開 clippy 的 `unwrap_used`、`expect_used`、`indexing_slicing`、`panic`、`unreachable`，能不 panic 就改寫，改不了的寫帶理由的 `#[expect]`。renderer 這一側不打開。
+- **Browser 收到不可信輸入的地方寫明為什麼不 panic**：`browser`、`viz`、`viz_platform`、`net`、`blob_storage`、`indexed_db`、`protocol`、`ipc` 與 `shell` 的四個輸入解析檔案（`automation_session.rs`、`devtools_pipe_handler.rs`、`automation_cookies.rs`、`devtools_http_handler.rs`）打開 clippy 的 `unwrap_used`、`expect_used`、`indexing_slicing`、`panic`、`unreachable`，能不 panic 就改寫，改不了的寫帶理由的 `#[expect]`。renderer 這一側不打開。
 - **`unsafe` 只在 `bindings` 和 `ipc`**，每處必有 `// SAFETY:` 並同步更新對應的 `soundness.md`（見 `.claude/skills/machopo-soundness/SKILL.md`）。
 - **renderer 照 process 的邊界寫**：動到跨邊界項目先看 `docs/architecture.md` 的「Process 的邊界」。
 - **V8 專屬的程式只在 `bindings` 和 `dom_js`**（量測用的 `gc_bench` 例外）；`dom_api` 和 renderer 與 engine 無關（`docs/architecture.md` 的「V8 和 `unsafe` 的位置」）。

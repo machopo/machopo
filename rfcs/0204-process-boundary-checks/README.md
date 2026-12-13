@@ -1,7 +1,7 @@
 # RFC 0204：process 邊界規則的靜態與編譯期檢查（K1）
 
 - 開始日期：2026-12-13
-- 狀態：👍 已接受：2026-12-13
+- 狀態：✅ 已完成：2026-12-13（Windows 11；驗收與檢查結果見 [progress.md](progress.md)）
 - 上層路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md)（[roadmap.md](../0203-process-boundary-roadmap/roadmap.md) 的 **K1**）
 
 ## 摘要
@@ -121,7 +121,7 @@
   - `crates/ipc/src/lib.rs`：全 crate 開啟（清掉 `data_pipe.rs` 2 處與少量索引；平台層若確有不可避免處寫帶理由 `#[expect]`）。
   - `crates/shell/src/`：在 `automation_session.rs`（12 處）、`devtools_pipe_handler.rs`（0 處）、`automation_cookies.rs`（0 處）與 `devtools_http_handler.rs`（5 處）共 4 個輸入解析檔案開啟。
 - **精簡訊息標註與總覽**：
-  - 大小由 `MaxWireLen` 型別機械表達，不為固定大小無狀態訊息重複貼 5 題樣板散文；僅對帶變長欄位、等待回答、Browser 留存或物件生命週期的訊息加精簡結構化標註，由工具核對非預設訊息無遺漏，並在 `crates/protocol/` 產生總覽（不回寫已凍結的 `rfcs/0203-process-boundary-roadmap/`）。
+  - 大小由 `MaxWireLen` 型別機械表達，不為固定大小無狀態訊息重複貼 5 題樣板散文；僅對帶變長欄位、等待回答、Browser 留存或攜帶 `Consumer`／`ReadOnlyFile` 的非預設 variant 加單行 `/// @boundary` 標註，由 `scripts/sanity.py boundary` 核對無遺漏，並由 `scripts/protocol_overview.py`（`--check` 接入 CI）產出 `crates/protocol/MESSAGES.md`（不回寫已凍結的 `rfcs/0203-process-boundary-roadmap/`）。
 - **規範文件與 skill**：
   - 更新 `docs/architecture.md` 的「Process 的邊界」（整合五個性質、九條規則與既有邊界規則為單一來源，不引用 RFC 編號）；
   - 新增 `protocol` 的 README（記錄 `MaxWireLen`、有界容器、雙軌複合預算、`sanity.py` 檢查與新增訊息步驟）；
@@ -132,7 +132,7 @@
 - **單元與編譯失敗測試**：
   - `crates/protocol` 驗證每個基本型別、外部型別（`gfx`、`site`、`ipc`、`std`）與有界容器透過真實 `ipc::codec::encode(..., NoRegions)` 的最壞編碼長度 `<= MAX_WIRE_LEN`；
   - 驗證 `BoundedString`、`BoundedVec`、`BoundedBigBuffer`、`BoundedRelayBuffer`、`BoundedWire` 的建構拒收、惡意超長反序列化拒收與不預配置過大記憶體；
-  - `trybuild` compile-fail 測試驗證三類違規必編不過：單 variant 超逾 `MAX_PAYLOAD_LEN`、裸 `String`/`Vec` 未加界、偷嵌 `legacy_unbounded` struct；
+  - `crates/protocol/src/bounded.rs` 的 6 個 rustdoc `compile_fail` doctest 驗證違規必編不過：裸 `String`／`Vec`／`BigBuffer` 未加界、單 variant 超逾 `MAX_MESSAGE_WIRE_LEN`、偷嵌 `legacy_unbounded` struct、以及 `#[serde(skip)]`（原本規劃使用 `trybuild`，實作時改採 rustdoc `compile_fail` doctest，零外部新依賴、不增加額外整合測試 binary，並隨 `cargo test -p protocol` 直接執行）；
   - `BadMessageReason::sender_guard()` 單元測試驗證 `LegacyPending` 集合不膨脹且每條 `SenderChecked` 的欄位非空。
 - **`sanity.py` 單元測試**：比照 `scripts/sanity_numerics_test.py`，為新增的 `legacy_unbounded` 清單、`let_underscore_must_use` 舊債控管、無界 channel／通道建立清單與精簡標註檢查撰寫獨立 Python 單元測試並接入 `.github/workflows/ci.yml`。
 - **Mutation test**：針對有界容器邊界條件、`MaxWireLen` 溢位與上界斷言、`BadMessageReason` 測試與 `sanity.py` 檢查規則執行 `python3 scripts/test.py mutate`。
@@ -144,7 +144,7 @@
 
 1. **第 1 段（規則 1：`MaxWireLen`、雙軌有界型別與 `sanity.py` 無界清單）**：
    - 新增 `protocol_macros` 與 `protocol` 的有界型別模組，為 `crates/protocol` 全部跨行程訊息掛上 `#[derive(MaxWireLen)]`（既有無界欄位標記 `#[wire_len(legacy_unbounded)]`）。
-   - 補齊實測上界測試、`trybuild` compile-fail 測試與 `sanity.py` 檢查（禁裸 `String`/`Vec`/未加界 `BigBuffer` 與禁新增 `legacy_unbounded`）。
+   - 補齊實測上界測試、rustdoc `compile_fail` doctest 與 `sanity.py` 檢查（禁裸 `String`/`Vec`/未加界 `BigBuffer` 與禁新增 `legacy_unbounded`）。
 2. **第 2 段（規則 2、規則 4、無界佇列清單與 Panic lint）**：
    - 在 5 個邊界 crate 開啟 `#![warn(clippy::let_underscore_must_use)]`（測試放行），清理 48 處非 send、為既有 217 處 `.send()` 貼帶理由 `#[expect]`，並於 `sanity.py` 禁 `#[allow]` 與鎖定舊債數量只減不增；
    - 落地 `BadMessageReason::sender_guard()` 編譯期窮舉表與測試；

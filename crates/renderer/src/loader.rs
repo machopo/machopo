@@ -203,6 +203,10 @@ impl BlobUrls {
             .borrow_mut()
             .live
             .insert(url.to_owned(), (owner, loader));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::RegisterBlobUrl {
             worker: None,
             loader,
@@ -287,6 +291,10 @@ impl BlobUrls {
             }
         }
         for (loader, url) in matching {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.to_browser.send(RendererHostMsg::RevokeBlobUrl {
                 worker: None,
                 loader,
@@ -304,6 +312,10 @@ impl BlobUrls {
             std::mem::take(&mut state.revoked)
         };
         for (loader, url) in revoked {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.to_browser.send(RendererHostMsg::RevokeBlobUrl {
                 worker: None,
                 loader,

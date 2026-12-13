@@ -337,6 +337,10 @@ impl WebSocketHost {
                 trusted,
             },
             Box::new(move |event| {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = sender.send(None, RendererMsg::WebSocket { worker, event });
             }),
         );
@@ -470,6 +474,10 @@ pub(crate) fn send_failed_closed(
     worker: Option<WorkerToken>,
     socket_id: u64,
 ) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy unhandled send result"
+    )]
     let _ = to_renderer.send(
         None,
         RendererMsg::WebSocket {

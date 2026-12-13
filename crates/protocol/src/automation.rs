@@ -353,6 +353,10 @@ impl Method {
             | Method::MachopoGetTitle
             | Method::MachopoGetCursor => return Value::Object(Map::new()),
         };
+        #[expect(
+            clippy::expect_used,
+            reason = "CDP Method parameter structs contain only JSON-serializable primitives, strings, and sequences"
+        )]
         value.expect("parameters serialize")
     }
 
@@ -1130,6 +1134,21 @@ impl Command {
     }
 }
 
+fn error_to_value(error: &Error) -> Value {
+    let Error {
+        code,
+        message,
+        data,
+    } = error;
+    let mut object = Map::new();
+    object.insert("code".into(), (*code).into());
+    object.insert("message".into(), message.clone().into());
+    if let Some(data) = data {
+        object.insert("data".into(), data.clone().into());
+    }
+    Value::Object(object)
+}
+
 impl Message {
     /// The message as CDP's JSON.
     pub fn to_json(&self) -> String {
@@ -1139,10 +1158,7 @@ impl Message {
                 object.insert("id".into(), response.id.into());
                 match &response.result {
                     Ok(result) => object.insert("result".into(), result.clone()),
-                    Err(error) => object.insert(
-                        "error".into(),
-                        serde_json::to_value(error).expect("an error serializes"),
-                    ),
+                    Err(error) => object.insert("error".into(), error_to_value(error)),
                 };
                 with_session(object, &response.session_id).to_string()
             }
@@ -1161,10 +1177,7 @@ impl Message {
     /// that isn't a command it can tell the id of.
     pub fn error_without_id(error: Error) -> Self {
         let mut object = Map::new();
-        object.insert(
-            "error".into(),
-            serde_json::to_value(error).expect("an error serializes"),
-        );
+        object.insert("error".into(), error_to_value(&error));
         Message::Raw {
             session_id: None,
             object,

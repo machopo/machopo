@@ -21,7 +21,8 @@
     clippy::expect_used,
     clippy::indexing_slicing,
     clippy::panic,
-    clippy::unreachable
+    clippy::unreachable,
+    clippy::let_underscore_must_use
 )]
 #![cfg_attr(
     test,
@@ -35,6 +36,7 @@
         clippy::indexing_slicing,
         clippy::panic,
         clippy::unreachable,
+        clippy::let_underscore_must_use,
         reason = "tests"
     )
 )]

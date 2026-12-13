@@ -52,7 +52,9 @@ jobs:
       - run: python3 scripts/sanity.py tests
       - run: python3 scripts/sanity.py numerics
       - run: python3 scripts/sanity.py docs
+      - run: python3 scripts/protocol_overview.py --check
       - run: python3 scripts/sanity_numerics_test.py
+      - run: python3 scripts/sanity_boundary_test.py
       - run: python3 scripts/ci_patches_test.py
       - run: python3 scripts/mutate_test.py
 

@@ -191,9 +191,11 @@ pub fn best_fit(slots: &[Slot], want: usize) -> (found: Option<usize>)
             },
         decreases slots.len() - i,
     {
+        #[expect(clippy::indexing_slicing, reason = "Verus proves it: i < slots.len()")]
         let slot = &slots[i];
         if !slot.out && slot.len >= want {
             let better = match found {
+                #[expect(clippy::indexing_slicing, reason = "Verus proves it: b < i < slots.len()")]
                 Some(b) => slot.len < slots[b].len,
                 None => true,
             };

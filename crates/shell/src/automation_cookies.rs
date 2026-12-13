@@ -5,6 +5,25 @@
 //! `clearBrowserCookies`, and `Storage.getCookies`, `setCookies`,
 //! `clearCookies`. Each is answered once the network service has done it.
 
+#![warn(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unreachable
+)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        reason = "tests"
+    )
+)]
+
 use browser::WebContents;
 use net::cookies::{
     CanonicalCookie, CookieDeletionFilter, CookiePartitionKey, CookieSameSite, CookieSourceScheme,
@@ -136,17 +155,22 @@ pub(crate) fn cookie_json(cookie: &CanonicalCookie) -> Value {
         CookieSameSite::LaxMode => Some("Lax"),
         CookieSameSite::StrictMode => Some("Strict"),
     };
-    if let Some(same_site) = same_site {
-        json["sameSite"] = json!(same_site);
-    }
-    if let Some((site, has_cross_site_ancestor)) = cookie
-        .partition_key()
-        .and_then(CookiePartitionKey::serialize)
-    {
-        json["partitionKey"] = json!({
-            "topLevelSite": site,
-            "hasCrossSiteAncestor": has_cross_site_ancestor,
-        });
+    if let Some(map) = json.as_object_mut() {
+        if let Some(same_site) = same_site {
+            map.insert("sameSite".into(), json!(same_site));
+        }
+        if let Some((site, has_cross_site_ancestor)) = cookie
+            .partition_key()
+            .and_then(CookiePartitionKey::serialize)
+        {
+            map.insert(
+                "partitionKey".into(),
+                json!({
+                    "topLevelSite": site,
+                    "hasCrossSiteAncestor": has_cross_site_ancestor,
+                }),
+            );
+        }
     }
     json
 }

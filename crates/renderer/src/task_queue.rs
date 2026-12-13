@@ -413,6 +413,14 @@ impl MainThreadScheduler {
         Ok(())
     }
 
+    /// Best-effort in-process task post; silently drops the task once the main
+    /// thread has exited.
+    fn post_best_effort(&self, queue: TaskQueue, task: MainThreadTask) {
+        if self.post(queue, task, false).is_err() {
+            // Main thread already exited; queued task is dropped.
+        }
+    }
+
     /// The compositor thread's main frames and input.
     pub(crate) fn post_compositor(&self, local_root: LocalFrameToken, task: ToMainThread) {
         let queue = match task {
@@ -423,21 +431,13 @@ impl MainThreadScheduler {
             }
             ToMainThread::Input { .. } => TaskQueue::Input,
         };
-        let _ = self.post(
-            queue,
-            MainThreadTask::Compositor { local_root, task },
-            false,
-        );
+        self.post_best_effort(queue, MainThreadTask::Compositor { local_root, task });
     }
 
     /// What the dedicated worker numbered `id` sends its `Worker`, from its
     /// thread; dropped once the main thread has gone.
     pub(crate) fn post_worker(&self, id: u64, event: crate::worker_thread::WorkerEvent) {
-        let _ = self.post(
-            TaskQueue::Worker,
-            MainThreadTask::Worker { id, event },
-            false,
-        );
+        self.post_best_effort(TaskQueue::Worker, MainThreadTask::Worker { id, event });
     }
 
     /// What the pipe of the body of the document navigation
@@ -454,14 +454,13 @@ impl MainThreadScheduler {
         let scheduler = Arc::downgrade(self);
         move || {
             if let Some(scheduler) = scheduler.upgrade() {
-                let _ = scheduler.post(
+                scheduler.post_best_effort(
                     TaskQueue::Browser,
                     MainThreadTask::NavigationBody {
                         local_root,
                         frame,
                         navigation_id,
                     },
-                    false,
                 );
             }
         }
@@ -476,13 +475,12 @@ impl MainThreadScheduler {
         let scheduler = Arc::downgrade(self);
         move || {
             if let Some(scheduler) = scheduler.upgrade() {
-                let _ = scheduler.post(
+                scheduler.post_best_effort(
                     TaskQueue::Browser,
                     MainThreadTask::XhrBody {
                         local_root,
                         request_id,
                     },
-                    false,
                 );
             }
         }
@@ -494,7 +492,7 @@ impl MainThreadScheduler {
         let scheduler = Arc::downgrade(self);
         Arc::new(move || {
             if let Some(scheduler) = scheduler.upgrade() {
-                let _ = scheduler.post(TaskQueue::Worker, MainThreadTask::PortMessages, false);
+                scheduler.post_best_effort(TaskQueue::Worker, MainThreadTask::PortMessages);
             }
         })
     }
@@ -507,7 +505,7 @@ impl MainThreadScheduler {
         let scheduler = Arc::downgrade(self);
         Arc::new(move || {
             if let Some(scheduler) = scheduler.upgrade() {
-                let _ = scheduler.post(TaskQueue::Worker, MainThreadTask::PlaceholderFrames, false);
+                scheduler.post_best_effort(TaskQueue::Worker, MainThreadTask::PlaceholderFrames);
             }
         })
     }
@@ -524,9 +522,7 @@ impl MainThreadScheduler {
             let task = MainThreadTask::DomTask { number };
             match at {
                 Some(at) => scheduler.post_at(TaskQueue::Dom, task, at),
-                None => {
-                    let _ = scheduler.post(TaskQueue::Dom, task, false);
-                }
+                None => scheduler.post_best_effort(TaskQueue::Dom, task),
             }
         })
     }
@@ -537,7 +533,9 @@ impl MainThreadScheduler {
             task,
             interrupt: false,
         };
-        let _ = self.state.post_at(queue, task, at);
+        if self.state.post_at(queue, task, at).is_err() {
+            // Main thread already exited; delayed task is dropped.
+        }
     }
 
     /// What wakes the main thread for its engine's platform tasks of a
@@ -577,7 +575,7 @@ impl MainThreadScheduler {
     /// The renderer's own work, a task of its own, after every task posted
     /// before (Blink's `PostTask` to an internal task runner).
     pub(crate) fn post_internal(&self, task: InternalTask) {
-        let _ = self.post(task.queue(), MainThreadTask::Internal(task), false);
+        self.post_best_effort(task.queue(), MainThreadTask::Internal(task));
     }
 
     /// The renderer's own work, a task of its own as `at` comes (Blink's
@@ -714,10 +712,9 @@ impl MainThreadScheduler {
 
     /// The canvas encoder's file of the `toBlob` call `id`.
     pub(crate) fn post_canvas_encoded(&self, id: u64, file: Option<Vec<u8>>) {
-        let _ = self.post(
+        self.post_best_effort(
             TaskQueue::Canvas,
             MainThreadTask::CanvasEncoded { id, file },
-            false,
         );
     }
 
@@ -726,69 +723,55 @@ impl MainThreadScheduler {
         id: u64,
         bitmap: Option<Box<canvas::bitmap::ImageBitmapData>>,
     ) {
-        let _ = self.post(
+        self.post_best_effort(
             TaskQueue::Canvas,
             MainThreadTask::ImageBitmapReady { id, bitmap },
-            false,
         );
     }
 
     pub(crate) fn post_crypto_ready(&self, id: u64, outcome: dom::CryptoOutcome) {
-        let _ = self.post(
+        self.post_best_effort(
             TaskQueue::Canvas,
             MainThreadTask::CryptoReady {
                 id,
                 outcome: Box::new(outcome),
             },
-            false,
         );
     }
 
     pub(crate) fn post_blob_pipe_readable(&self, read_id: u64) {
-        let _ = self.post(
+        self.post_best_effort(
             TaskQueue::Browser,
             MainThreadTask::BlobPipeReadable { read_id },
-            false,
         );
     }
 
     pub(crate) fn post_fetch_stream_readable(&self, stream_id: u64) {
-        let _ = self.post(
+        self.post_best_effort(
             TaskQueue::Browser,
             MainThreadTask::FetchStreamReadable { stream_id },
-            false,
         );
     }
 
     pub(crate) fn post_websocket_local_events(&self) {
-        let _ = self.post(
-            TaskQueue::Browser,
-            MainThreadTask::WebSocketLocalEvents,
-            false,
-        );
+        self.post_best_effort(TaskQueue::Browser, MainThreadTask::WebSocketLocalEvents);
     }
 
     pub(crate) fn post_event_source_readable(&self, connection_id: u64) {
-        let _ = self.post(
+        self.post_best_effort(
             TaskQueue::Browser,
             MainThreadTask::EventSourceReadable { connection_id },
-            false,
         );
     }
 
     pub(crate) fn post_event_source_local_events(&self) {
-        let _ = self.post(
-            TaskQueue::Browser,
-            MainThreadTask::EventSourceLocalEvents,
-            false,
-        );
+        self.post_best_effort(TaskQueue::Browser, MainThreadTask::EventSourceLocalEvents);
     }
 
     pub(crate) fn post_font_decoded(&self, id: u64, bytes: Option<Vec<u8>>) {
-        let _ = self.post(
+        self.post_best_effort(
             TaskQueue::Browser,
             MainThreadTask::FontDecoded { id, bytes },
-            false,
         );
     }
 
@@ -813,10 +796,9 @@ impl MainThreadScheduler {
     /// went nowhere: after the browser's messages posted before, as its
     /// response would have been.
     pub(crate) fn post_fetch_failed(&self, local_root: LocalFrameToken, fetch: u64) {
-        let _ = self.post(
+        self.post_best_effort(
             TaskQueue::Browser,
             MainThreadTask::FetchFailed { local_root, fetch },
-            false,
         );
     }
 
@@ -825,7 +807,7 @@ impl MainThreadScheduler {
     /// before, as the browser's answer would have been, with its error
     /// (`ERR_FILE_NOT_FOUND`, the browser's blob registry's).
     pub(crate) fn post_request_failed(&self, request_id: u64, url: &str) {
-        let _ = self.post(
+        self.post_best_effort(
             TaskQueue::Browser,
             MainThreadTask::Browser {
                 local_root: None,
@@ -838,7 +820,6 @@ impl MainThreadScheduler {
                     )),
                 }),
             },
-            false,
         );
     }
 
@@ -975,7 +956,7 @@ impl MainThreadScheduler {
 
     /// The engine's (`ScriptEngine::set_devtools_queue`): the first one given.
     pub(crate) fn set_port_bridge(&self, bridge: Arc<crate::port_bridge::PortBridge>) {
-        let _ = self.ports.set(bridge);
+        self.ports.get_or_init(|| bridge);
     }
 
     pub(crate) fn port_bridge(&self) -> Option<&Arc<crate::port_bridge::PortBridge>> {
@@ -1125,10 +1106,9 @@ impl RendererSender {
                 // `PortRouting::deliver_and_arrive` finds it in `bridged`.
                 let end = bridge.accept(port);
                 if let Err(end) = scheduler.try_send_worker_connect(worker, end) {
-                    let _ = scheduler.post(
+                    scheduler.post_best_effort(
                         TaskQueue::Browser,
                         MainThreadTask::SharedWorkerConnect { worker, port: end },
-                        false,
                     );
                 }
                 return Ok(());
@@ -1173,10 +1153,9 @@ impl RendererSender {
                                     crate::worker_thread::WorkerTask::BroadcastChannel(delivered),
                                 );
                             } else {
-                                let _ = scheduler.post(
+                                scheduler.post_best_effort(
                                     TaskQueue::Browser,
                                     MainThreadTask::BroadcastChannel(delivered),
-                                    false,
                                 );
                             }
                         }

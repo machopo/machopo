@@ -82,13 +82,15 @@ pub fn request_json(request: &ResourceRequest, max_post_data_size: usize) -> Val
         "referrerPolicy": referrer_policy,
         "mixedContentType": "none",
     });
-    if let Some(fragment) = fragment {
-        json["urlFragment"] = fragment.into();
-    }
-    if let Some(body) = &request.body {
-        json["hasPostData"] = true.into();
-        if body.len() <= max_post_data_size {
-            json["postData"] = String::from_utf8_lossy(body).into();
+    if let Some(map) = json.as_object_mut() {
+        if let Some(fragment) = fragment {
+            map.insert("urlFragment".into(), fragment.into());
+        }
+        if let Some(body) = &request.body {
+            map.insert("hasPostData".into(), true.into());
+            if body.len() <= max_post_data_size {
+                map.insert("postData".into(), String::from_utf8_lossy(body).into());
+            }
         }
     }
     json
@@ -114,13 +116,15 @@ pub fn response_json(head: &ResponseHead) -> Value {
         "protocol": head.protocol,
         "securityState": security_state(&head.url),
     });
-    if let Some(address) = head.remote_address {
-        json["remoteIPAddress"] = address.ip().to_string().into();
-        json["remotePort"] = address.port().into();
-    }
-    if let Some(timing) = head.timing {
-        json["timing"] = timing_json(&timing);
-        json["responseTime"] = (wall_time() * 1000.0).into();
+    if let Some(map) = json.as_object_mut() {
+        if let Some(address) = head.remote_address {
+            map.insert("remoteIPAddress".into(), address.ip().to_string().into());
+            map.insert("remotePort".into(), address.port().into());
+        }
+        if let Some(timing) = head.timing {
+            map.insert("timing".into(), timing_json(&timing));
+            map.insert("responseTime".into(), (wall_time() * 1000.0).into());
+        }
     }
     json
 }

@@ -331,6 +331,10 @@ impl Handler<Channel> for ChannelHost {
                 match check_frame_sink(&self.view_sinks, to_sink) {
                     Ok((frame_sink_id, msg)) => {
                         // Viz gone: the browser is ending.
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = self.viz.send(VizMsg::FrameSink(frame_sink_id, msg));
                     }
                     Err(reason) => {
@@ -453,6 +457,10 @@ impl RendererHandle {
         let to_compositor = self.to_compositor.clone();
         let local_root = self.local_root;
         move |args| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_compositor.send(Some(local_root), CompositorMsg::BeginFrame(args));
         }
     }
@@ -465,6 +473,10 @@ impl RendererHandle {
         let to_compositor = self.to_compositor.clone();
         let local_root = self.local_root;
         move |mailbox| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_compositor.send(
                 Some(local_root),
                 CompositorMsg::SharedImagePixelsReturned { mailbox },
@@ -503,6 +515,10 @@ impl RendererHandle {
     /// Asks the renderer process to shut down without waiting (whole-browser
     /// shutdown).
     pub(crate) fn ask_to_shut_down(&self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_renderer.send(None, RendererMsg::Shutdown);
     }
 
@@ -790,10 +806,8 @@ impl Worker {
         outside_origin: url::Origin,
         opaque: bool,
     ) -> Self {
-        let embedder_policy = Arc::new(OnceLock::new());
-        let _ = embedder_policy.set(params.policy_container.embedder_policy);
-        let referrer_policy = Arc::new(OnceLock::new());
-        let _ = referrer_policy.set(params.policy_container.referrer_policy);
+        let embedder_policy = Arc::new(OnceLock::from(params.policy_container.embedder_policy));
+        let referrer_policy = Arc::new(OnceLock::from(params.policy_container.referrer_policy));
         Self {
             creator_loader: 0,
             params,
@@ -934,8 +948,8 @@ impl WorkerScriptCheck {
             self.owner,
             self.blob_maker,
         );
-        let _ = self.embedder_policy.set(policy);
-        let _ = self.referrer_policy.set(referrer_policy);
+        self.embedder_policy.get_or_init(|| policy);
+        self.referrer_policy.get_or_init(|| referrer_policy);
         Ok(response)
     }
 }
@@ -1346,6 +1360,10 @@ struct ContextLostForwarder(CompositorSender);
 
 impl ContextLostObserver for ContextLostForwarder {
     fn on_context_lost(&self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.0.send(None, CompositorMsg::ContextLost);
     }
 }
@@ -1541,6 +1559,10 @@ impl RenderProcessHost {
                         fonts: fonts.map(|fonts| fonts.names().clone()),
                         worker_only,
                     };
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = send_over(&link, to_renderer::MAIN, &init);
                     // Shared memory for the tiles it draws, so their pixels
                     // cross without being copied: enough for a frame's worth
@@ -2135,6 +2157,10 @@ impl RenderProcessHost {
     /// ([`wait_for_shutdown`](Self::wait_for_shutdown)), so that hung ones
     /// take that long however many they are.
     pub fn ask_to_shut_down(&self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_renderer.send(None, RendererMsg::Shutdown);
     }
 
@@ -2266,7 +2292,7 @@ fn end_child(
     let status = if exited {
         child.try_wait().ok().flatten()
     } else {
-        let _ = child.kill();
+        drop(child.kill());
         child.wait().ok()
     };
     // What its job said by the time it ended, all of it now.
@@ -2570,6 +2596,10 @@ pub(crate) struct LoadCompleter {
 
 impl LoadCompleter {
     pub(crate) fn complete(self, status: protocol::network::CompletionStatus) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_renderer.send(
             Some(self.local_root),
             RendererMsg::NavigationLoadCompleted {
@@ -2899,6 +2929,10 @@ impl IoThreadHost {
                 };
                 match checked {
                     Ok(None) => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = self.to_renderer.send(
                             None,
                             LoadKey::WorkerScript(worker).answer(Err(NetError::new(
@@ -3170,6 +3204,10 @@ impl IoThreadHost {
                 );
                 let answer = self.to_renderer.clone();
                 let done = move |cookies| {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = answer.send(
                         None,
                         RendererMsg::Cookies {
@@ -3213,6 +3251,10 @@ impl IoThreadHost {
                 );
                 let answer = self.to_renderer.clone();
                 let done = move |enabled| {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = answer.send(
                         None,
                         RendererMsg::CookiesEnabled {
@@ -3399,6 +3441,10 @@ impl IoThreadHost {
                 send_streaming_result(&self.to_renderer, request_id, worker, Err(err));
             }
             _ => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.to_renderer.send(None, load.answer(Err(err)));
             }
         };
@@ -3747,6 +3793,10 @@ impl IoThreadHost {
                 if let Some(token) = worker {
                     let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
                     if lookup_worker(&loaders, &self.workers, token).is_none() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = self.to_renderer.send(
                             None,
                             RendererMsg::Blob {
@@ -3763,6 +3813,10 @@ impl IoThreadHost {
                 }
                 match self.blobs.read_range_for_renderer(rid, id, offset, len) {
                     Ok(stream) => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = self.to_renderer.send(
                             None,
                             RendererMsg::Blob {
@@ -3776,6 +3830,10 @@ impl IoThreadHost {
                         );
                     }
                     Err(ReadError::Blob(err)) => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = self.to_renderer.send(
                             None,
                             RendererMsg::Blob {
@@ -3810,6 +3868,10 @@ impl IoThreadHost {
                 if let Some(token) = worker {
                     let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
                     if lookup_worker(&loaders, &self.workers, token).is_none() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = self.to_renderer.send(
                             None,
                             RendererMsg::Blob {
@@ -3830,6 +3892,10 @@ impl IoThreadHost {
                         .ok()
                         .map(|wire_id| (wire_id, size, fixture.mime_type))
                 });
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.to_renderer.send(
                     None,
                     RendererMsg::Blob {
@@ -3883,6 +3949,10 @@ struct StreamingResourceClient {
 
 impl UrlLoaderClient for StreamingResourceClient {
     fn on_receive_redirect(&mut self, redirect: RedirectInfo) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_renderer.send(
             None,
             RendererMsg::ReceivedRedirect {
@@ -3894,6 +3964,10 @@ impl UrlLoaderClient for StreamingResourceClient {
     }
 
     fn on_receive_response(&mut self, head: ResponseHead, body: ipc::data_pipe::Consumer) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_renderer.send(
             None,
             RendererMsg::ResourceResponseHead {
@@ -3911,6 +3985,10 @@ impl UrlLoaderClient for StreamingResourceClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.load);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_renderer.send(
             None,
             RendererMsg::ResourceComplete {
@@ -3931,6 +4009,10 @@ fn send_streaming_result(
     let completion_time = ipc::TimeTicks::now();
     match result {
         Ok(response) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_renderer.send(
                 None,
                 RendererMsg::ResourceResponseHead {
@@ -3941,6 +4023,10 @@ fn send_streaming_result(
                     body_pipe: None,
                 },
             );
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_renderer.send(
                 None,
                 RendererMsg::ResourceComplete {
@@ -3955,6 +4041,10 @@ fn send_streaming_result(
             );
         }
         Err(error) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_renderer.send(
                 None,
                 RendererMsg::ResourceComplete {
@@ -4001,6 +4091,10 @@ fn fetch_for_renderer(
         if let Some((worker, request_id)) = streaming {
             send_streaming_result(to_renderer, request_id, worker, err);
         } else {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_renderer.send(None, load.answer(err));
         }
         return;
@@ -4025,6 +4119,10 @@ fn fetch_for_renderer(
                     net::StreamingBlobBody::Pipe(consumer) => {
                         let (producer, out_consumer) =
                             ipc::data_pipe::create(protocol::blob::BLOB_PIPE_CAPACITY_BYTES);
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = to_renderer.send(
                             None,
                             RendererMsg::ResourceResponseHead {
@@ -4045,6 +4143,10 @@ fn fetch_for_renderer(
                                 .map(|err| {
                                     NetError::new(NetErrorCode::Failed, format!("{url}: {err}"))
                                 });
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "legacy unhandled send result"
+                            )]
                             let _ = sender.send(
                                 None,
                                 RendererMsg::ResourceComplete {
@@ -4064,6 +4166,10 @@ fn fetch_for_renderer(
         } else {
             let answered = to_renderer.clone();
             network.load_blob_url_async(&request, Some(blob_partition), move |result| {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = answered.send(None, load.answer(checked(result)));
             });
         }
@@ -4097,6 +4203,10 @@ fn fetch_for_renderer(
     } else {
         let done = move |result| {
             over.lock().unwrap_or_else(|e| e.into_inner()).remove(&load);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = answered.send(None, load.answer(checked(result)));
         };
         match load {
@@ -4106,6 +4216,10 @@ fn fetch_for_renderer(
                     request,
                     upload_body,
                     move |redirect| {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = redirected.send(
                             None,
                             RendererMsg::ReceivedRedirect {
@@ -4148,6 +4262,10 @@ fn fetch_for_renderer(
                         let hops = std::mem::take(
                             &mut *redirects.lock().unwrap_or_else(PoisonError::into_inner),
                         );
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = sync_answered.send(
                             None,
                             RendererMsg::SyncResourceResponse {

@@ -130,7 +130,7 @@ impl Drop for CryptoWorker {
         if let Some(mut worker) = slot.take() {
             worker.sender.take();
             if let Some(handle) = worker.handle.take() {
-                let _ = handle.join();
+                drop(handle.join());
             }
         }
     }

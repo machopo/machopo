@@ -371,6 +371,10 @@ impl IndexedDbHost {
                     return;
                 };
                 if resolved.is_none() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = route.to_renderer.send(
                         None,
                         RendererMsg::IndexedDb {
@@ -387,6 +391,10 @@ impl IndexedDbHost {
                     resolved.as_ref(),
                     |wire_blobs| {
                         fill_event_blobs(&mut wire_event, wire_blobs, &counts);
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = route.to_renderer.send(
                             None,
                             RendererMsg::IndexedDb {
@@ -1169,6 +1177,10 @@ fn fill_event_blobs(event: &mut IdbClientEvent, wire_blobs: Vec<SerializedBlob>,
 }
 
 fn send_event(target: &(Option<WorkerToken>, u64, &RendererSender), event: IdbClientEvent) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy unhandled send result"
+    )]
     let _ = target.2.send(
         None,
         RendererMsg::IndexedDb {

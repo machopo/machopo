@@ -749,6 +749,10 @@ impl CssAgent {
     }
 
     fn send(&self, session: &str, message: &Value) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::DevToolsMessage {
             session: session.to_owned(),
             message: message.to_string(),

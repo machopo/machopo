@@ -365,3 +365,33 @@ fn wrong_commands_get_cdps_errors() {
         assert_eq!(code(&text), (Some(1), INVALID_PARAMS), "{params}");
     }
 }
+
+#[test]
+fn error_data_is_preserved_in_json() {
+    let with_data = Error {
+        code: -32000,
+        message: "stale".into(),
+        data: Some("stale element reference".into()),
+    };
+    let response = Message::Response(Response {
+        id: 42,
+        session_id: Some("S".into()),
+        result: Err(with_data.clone()),
+    });
+    let parsed: Value = serde_json::from_str(&response.to_json()).unwrap();
+    assert_eq!(parsed["error"]["code"], -32000);
+    assert_eq!(parsed["error"]["message"], "stale");
+    assert_eq!(parsed["error"]["data"], "stale element reference");
+
+    let without_id = Message::error_without_id(with_data);
+    let parsed_no_id: Value = serde_json::from_str(&without_id.to_json()).unwrap();
+    assert_eq!(parsed_no_id["error"]["data"], "stale element reference");
+
+    let without_data = Message::Response(Response {
+        id: 43,
+        session_id: None,
+        result: Err(Error::new(INVALID_REQUEST, "bad")),
+    });
+    let parsed_plain: Value = serde_json::from_str(&without_data.to_json()).unwrap();
+    assert!(parsed_plain["error"].get("data").is_none());
+}

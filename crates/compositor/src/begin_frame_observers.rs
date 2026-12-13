@@ -210,6 +210,10 @@ impl BeginFrameSubscription {
             };
             self.registered = true;
             self.last_needs = true;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.tx.send(CompositorTask::Observer(
                 self.local_root,
                 ObserverOp::Register {
@@ -224,6 +228,10 @@ impl BeginFrameSubscription {
             return;
         }
         self.last_needs = needs;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.tx.send(CompositorTask::Observer(
             self.local_root,
             ObserverOp::SetNeeds { id: self.id, needs },
@@ -238,6 +246,10 @@ impl BeginFrameSubscription {
             return;
         }
         self.last_needs = needs_next;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.tx.send(CompositorTask::Observer(
             self.local_root,
             ObserverOp::Done {
@@ -251,6 +263,10 @@ impl BeginFrameSubscription {
 impl Drop for BeginFrameSubscription {
     fn drop(&mut self) {
         if self.registered {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.tx.send(CompositorTask::Observer(
                 self.local_root,
                 ObserverOp::Unregister { id: self.id },

@@ -22,6 +22,14 @@
 //! | [`webdriver`] | (chromedriver's injected JS) WebDriver's work in the renderer |
 //! | [`websocket`] | `services/network/public/mojom/websocket.mojom` chunked WebSocket messages and flow-control credits |
 
+#![warn(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::let_underscore_must_use
+)]
 #![cfg_attr(
     test,
     allow(
@@ -29,13 +37,22 @@
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_possible_wrap,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::let_underscore_must_use,
         reason = "tests"
     )
 )]
 
+extern crate self as protocol;
+
 pub mod automation;
 mod big_buffer;
 pub mod blob;
+pub mod bounded;
 pub mod broadcast_channel;
 pub mod control_channel;
 pub mod devtools_network;
@@ -53,17 +70,22 @@ pub mod webdriver;
 pub mod websocket;
 
 pub use big_buffer::BigBuffer;
+pub use bounded::{
+    BoundedBigBuffer, BoundedRelayBuffer, BoundedString, BoundedVec, BoundedWire, MaxWireLen,
+    TooLong, WireBudgetError,
+};
 pub use ipc::shared_buffer::{SharedBuffer, Writer as SharedBufferWriter};
+pub use protocol_macros::MaxWireLen;
 pub use relay_buffer::RelayBuffer;
 use serde::{Deserialize, Serialize};
 
 /// Identifies one tab in the browser (`WebContents`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct TabId(pub u32);
 
 /// Identifies a page (one tab's `blink::Page`) across the browser and its
 /// renderers: local roots of the same tab in one renderer share a page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct PageToken(pub u64);
 
 /// A single local frame instance's id across IPC (Chromium's
@@ -71,13 +93,13 @@ pub struct PageToken(pub u64);
 /// freshly drawn every time a local frame instance is created and never
 /// reused across crashes or process swaps. Used for all Browser <-> Renderer
 /// message routing (`Routed<M>`) and frame IPC.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct LocalFrameToken(pub [u8; 16]);
 
 /// A single remote frame proxy instance's id inside one renderer process
 /// (Chromium's `blink::RemoteFrameToken`, a `base::UnguessableToken`):
 /// 128 random bits, freshly drawn per proxy instance and never reused.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct RemoteFrameToken(pub [u8; 16]);
 
 /// One end of a message pipe that crosses renderer processes, as the
@@ -85,7 +107,7 @@ pub struct RemoteFrameToken(pub [u8; 16]);
 /// 128 random bits its renderer draws as the end first leaves its process.
 /// No capability: the router acts on one only for the renderer its table
 /// has it with.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct PortId(pub [u8; 16]);
 
 impl std::fmt::Debug for PortId {
@@ -99,20 +121,20 @@ impl std::fmt::Debug for PortId {
 /// Identifies a dedicated worker instance across IPC (Chromium's
 /// `blink::DedicatedWorkerToken`, a `base::UnguessableToken`): 128 random
 /// bits drawn by the renderer that creates it and never reused.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct DedicatedWorkerToken(pub [u8; 16]);
 
 /// Identifies a shared worker instance across IPC (Chromium's
 /// `blink::SharedWorkerToken`, a `base::UnguessableToken`): 128 random bits
 /// drawn by the browser that creates it and never reused.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct SharedWorkerToken(pub [u8; 16]);
 
 /// Identifies any worker instance across the browser and its renderers
 /// (Chromium's `blink::WorkerToken`, a tagged multi-token). Keeping dedicated
 /// and shared tokens in separate variants isolates renderer-allocated tokens
 /// from browser-allocated ones at the type level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub enum WorkerToken {
     Dedicated(DedicatedWorkerToken),
     Shared(SharedWorkerToken),
@@ -150,7 +172,7 @@ impl From<SharedWorkerToken> for WorkerToken {
 
 /// Identifies either a local frame or a remote frame proxy within a renderer
 /// process (Chromium's `blink::FrameToken`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub enum FrameToken {
     Local(LocalFrameToken),
     Remote(RemoteFrameToken),
@@ -190,7 +212,7 @@ impl From<RemoteFrameToken> for FrameToken {
 /// `devtools_frame_token`, a `base::UnguessableToken`): 128 random bits,
 /// kept across crashes and cross-site process swaps. Written as 32
 /// upper-case hex digits (`Display`), as Chrome's `frameId` and `targetId`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct DevToolsFrameToken(pub [u8; 16]);
 
 fn parse_hex_token(text: &str) -> Option<[u8; 16]> {

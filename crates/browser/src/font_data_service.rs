@@ -61,6 +61,10 @@ impl FontRequest {
 
     /// Answers nothing to `renderer`, whose question was bad.
     pub(crate) fn refuse(self, renderer: &RendererSender) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = renderer.send(None, self.nothing());
     }
 }
@@ -98,6 +102,10 @@ impl FontDataService {
             .name("FontDataService".into())
             .spawn(move || {
                 let mut fonts = fonts();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = named.send(font_names(fonts.names()));
                 while let Ok((renderer, request)) = asked.recv() {
                     let answer = answer(&mut fonts, request);
@@ -107,6 +115,10 @@ impl FontDataService {
                     if let Some(request_id) = send(&renderer, answer) {
                         // Files it couldn't be sent: it hears of none, and
                         // waits no more.
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = renderer.send(
                             None,
                             RendererMsg::FontFiles {

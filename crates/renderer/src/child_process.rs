@@ -71,6 +71,10 @@ impl Handler<Channel> for ChildHandler {
         match message.destination() {
             to_renderer::MAIN => {
                 if let Some(init) = self.init.take() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = init.send(message.decode::<ChildInit>()?);
                 } else {
                     let routed = message.decode::<Routed<RendererMsg>>()?;
@@ -79,11 +83,19 @@ impl Handler<Channel> for ChildHandler {
                         // hangs crashes too.
                         crash();
                     }
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = self.to_main.send(routed.local_root, routed.msg);
                 }
             }
             to_renderer::COMPOSITOR => {
                 let routed = message.decode::<Routed<CompositorMsg>>()?;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.to_compositor.send(routed.local_root, routed.msg);
             }
             _ => return Err(BadMessage::Rejected),
@@ -107,6 +119,10 @@ impl Handler<Channel> for ChildHandler {
             ipc::platform::terminate_current_process_immediately(0);
         }
         self.init = None;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_main.send(None, RendererMsg::Shutdown);
         self.io.stop();
     }
@@ -210,6 +226,6 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
     // The renderer is over: the browser hears it by the channel.
     link.close();
     io_handle.stop();
-    let _ = io_thread.join();
+    drop(io_thread.join());
     exit
 }

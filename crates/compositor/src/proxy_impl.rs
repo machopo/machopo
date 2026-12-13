@@ -412,6 +412,10 @@ impl ProxyImpl {
                 let to_browser = self.to_browser.clone();
                 self.host_impl
                     .queue_swap_promise(SwapPromise::input_ack(move |frame_token| {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = to_browser.send(RendererHostMsg::InputEventAck {
                             frame_token,
                             wheel_outcome,
@@ -422,6 +426,10 @@ impl ProxyImpl {
                 self.did_scroll();
             }
             EventDisposition::DropEvent { wheel_outcome } => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.to_browser.send(RendererHostMsg::InputEventAck {
                     frame_token: None,
                     wheel_outcome,

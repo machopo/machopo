@@ -441,6 +441,10 @@ impl RendererBlobTransport {
         len: u64,
     ) -> u64 {
         let request_id = self.next_read_id.get_next();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .send(RendererHostMsg::Blob(BlobHostRequest::Read {
@@ -460,6 +464,10 @@ impl RendererBlobTransport {
         request_id: u64,
         name: String,
     ) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .send(RendererHostMsg::Blob(BlobHostRequest::AcquireTestBlob {
@@ -484,6 +492,10 @@ impl RemoteBlobTransport for RendererBlobTransport {
                 },
             })
             .collect();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .send(RendererHostMsg::Blob(BlobHostRequest::Register {
@@ -494,6 +506,10 @@ impl RemoteBlobTransport for RendererBlobTransport {
     }
 
     fn drop_blob(&self, id: RemoteBlobId) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .send(RendererHostMsg::Blob(BlobHostRequest::Drop {

@@ -3767,10 +3767,20 @@ dependencies = [
  "data-url",
  "gfx",
  "ipc",
+ "protocol_macros",
  "serde",
  "serde_json",
  "site",
  "tracing",
+]
+
+[[package]]
+name = "protocol_macros"
+version = "0.0.1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

@@ -172,7 +172,7 @@ impl Drop for CanvasEncoder {
         };
         drop(thread.sender.take());
         if let Some(handle) = thread.handle.take() {
-            let _ = handle.join();
+            drop(handle.join());
         }
     }
 }

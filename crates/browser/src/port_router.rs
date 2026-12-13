@@ -754,6 +754,10 @@ impl Routing {
     fn send(&self, to: RendererId, msg: RendererMsg) {
         // One gone since: its ports are being closed.
         if let Some(to_renderer) = self.renderers.get(&to) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_renderer.send(None, msg);
         }
     }

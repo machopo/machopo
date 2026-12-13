@@ -81,7 +81,7 @@ impl Drop for Shared {
             return;
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            drop(thread.join());
         }
     }
 }
@@ -260,6 +260,10 @@ impl DomStorageContext {
 
     fn send(&self, task: Task) {
         if let Some(to_thread) = &self.shared.to_thread {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_thread.send(task);
         }
     }

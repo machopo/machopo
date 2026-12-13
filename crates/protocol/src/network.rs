@@ -4,12 +4,12 @@
 
 use std::net::SocketAddr;
 
-use crate::BigBuffer;
+use crate::{BigBuffer, MaxWireLen};
 use ipc::TimeTicks;
 use serde::{Deserialize, Serialize};
 
 /// What a request is for (`network::mojom::RequestDestination`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum RequestDestination {
     Document,
     /// An iframe's document, which the renderer loads itself.
@@ -28,7 +28,7 @@ pub enum RequestDestination {
 
 /// What a redirect does to a request (`network::mojom::RedirectMode`,
 /// Fetch's request redirect mode).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum RedirectMode {
     /// Followed, up to 20.
     Follow,
@@ -41,7 +41,7 @@ pub enum RedirectMode {
 
 /// A request's mode (`network::mojom::RequestMode`, Fetch's request mode):
 /// what it may do across origins.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum RequestMode {
     /// Only to its initiator's origin (or a `data:` URL).
     SameOrigin,
@@ -57,7 +57,7 @@ pub enum RequestMode {
 /// A request's credentials mode (`network::mojom::CredentialsMode`): whether
 /// cookies go with it and are taken from its responses (Fetch's "include
 /// credentials"), and what CORS asks of the other origin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum CredentialsMode {
     Omit,
     SameOrigin,
@@ -69,7 +69,7 @@ pub enum CredentialsMode {
 /// the network service decides; the renderer filters what script sees of
 /// the response for it (an opaque `fetch()`'s body the network service
 /// keeps back itself).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum ResponseTainting {
     /// Its own origin's, a `data:` URL's, or the browser's own request's:
     /// as it came.
@@ -94,11 +94,12 @@ pub const MAX_LAST_EVENT_ID_BYTES: usize = 64 * 1024;
 /// only `Accept: text/event-stream`, and the network service appends
 /// `last_event_id` (raw UTF-8 bytes) after CORS preflight evaluation and waives
 /// the default body idle read timeout.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct EventSourceRequest {
     /// Reconnection `Last-Event-ID` value (UTF-8; `None` or empty omits the
     /// header). Must not contain `\r`, `\n`, or `\0` and must not exceed
     /// [`MAX_LAST_EVENT_ID_BYTES`].
+    #[wire_len(legacy_unbounded)]
     pub last_event_id: Option<String>,
 }
 
@@ -113,25 +114,30 @@ impl EventSourceRequest {
 }
 
 /// `network::ResourceRequest`, trimmed to what we use.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct ResourceRequest {
+    #[wire_len(legacy_unbounded)]
     pub url: String,
     /// Normalized (`GET`, `POST`...), a token, not a forbidden method.
+    #[wire_len(legacy_unbounded)]
     pub method: String,
     pub destination: RequestDestination,
     /// The headers script gave (`fetch()`'s), in order, none of them
     /// forbidden; the transport adds its own (`Accept` unless given,
     /// `User-Agent`).
+    #[wire_len(legacy_unbounded)]
     pub headers: Vec<(String, String)>,
     /// Its initiator's origin (`request_initiator`), serialized (`null` for
     /// an opaque one); `None` for one the browser makes itself (a navigation),
     /// which goes by no CORS. A renderer's has one, or is a bad message, and
     /// goes by its `mode` and `credentials`.
+    #[wire_len(legacy_unbounded)]
     pub initiator: Option<String>,
     /// Candidate referrer URL before policy stripping (`None` represents
     /// Fetch's `"no-referrer"`). Navigations always populate this
     /// authoritatively in the browser; subresource requests from a renderer
     /// are validated in `check_request` before reaching `net`.
+    #[wire_len(legacy_unbounded)]
     pub referrer: Option<String>,
     /// Request-level referrer policy (W3C Referrer Policy, Chromium's
     /// `ResourceRequest::referrer_policy`). [`ReferrerPolicy::Default`] falls
@@ -141,9 +147,11 @@ pub struct ResourceRequest {
     pub credentials: CredentialsMode,
     /// Its body, whole inline bytes; `None` for a null body or when
     /// [`Self::body_parts`] carries a structured remote upload.
+    #[wire_len(legacy_unbounded)]
     pub body: Option<BigBuffer>,
     /// Structured upload segments mixing inline buffers and browser-managed
     /// blob slices. Mutually exclusive with [`Self::body`].
+    #[wire_len(legacy_unbounded)]
     pub body_parts: Option<Vec<RequestBodyPart>>,
     pub redirect: RedirectMode,
     /// How it uses the HTTP cache (Chromium's `load_flags`, its cache
@@ -166,11 +174,13 @@ pub struct ResourceRequest {
     /// Set for WHATWG HTML `EventSource` requests; validated strictly by the
     /// browser before allowing CORS-preflight-exempt `Last-Event-ID` delivery
     /// and long-lived idle streaming.
+    #[wire_len(legacy_unbounded)]
     pub event_source: Option<EventSourceRequest>,
     /// What only the browser gives a request (Chromium's
     /// `ResourceRequest::TrustedParams`): none from a renderer, whose
     /// requests the browser gives their document's loader's (one a
     /// renderer sends with them is a bad message).
+    #[wire_len(legacy_unbounded)]
     pub trusted: Option<TrustedParams>,
 }
 
@@ -179,15 +189,18 @@ pub struct ResourceRequest {
 /// `URLLoaderFactoryParams`'): the site it is first party to, none for a
 /// third party's (`SiteForCookies`, null), and the top-level frame's site,
 /// none for an opaque one; each serialized (`https://example.com`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct TrustedParams {
+    #[wire_len(legacy_unbounded)]
     pub site_for_cookies: Option<String>,
+    #[wire_len(legacy_unbounded)]
     pub top_frame_site: Option<String>,
     /// The site of the frame a subresource's request is for (the frame
     /// site of Chromium's `NetworkIsolationKey`), what its HTTP cache entry
     /// is kept under with `top_frame_site`; none for an opaque one, and for
     /// a navigation, whose frame site is its URL's at each hop, as the
     /// network service works out.
+    #[wire_len(legacy_unbounded)]
     pub frame_site: Option<String>,
     /// The origin of the document that started it, serialized (`null` for
     /// an opaque one): a subresource's, its loader's (the
@@ -195,6 +208,7 @@ pub struct TrustedParams {
     /// that asked for it; none for one the browser starts itself (the
     /// address typed), which is same-site with anything. Not the request's
     /// `initiator`, which also makes it go by CORS.
+    #[wire_len(legacy_unbounded)]
     pub initiator: Option<String>,
     /// A navigation of the main frame (`is_main_frame_navigation`): its
     /// site for cookies and top-level site are its URL's at each hop, and a
@@ -234,10 +248,10 @@ pub const MAX_FORM_POST_CONTENT_TYPE_BYTES: usize = 256;
 
 /// One segment of a structured request or HTML form `POST` body crossed over
 /// IPC (analogous to Chromium's `network::DataElement`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum RequestBodyPart {
     /// Inline byte slice uploaded with the request message.
-    Data(BigBuffer),
+    Data(#[wire_len(legacy_unbounded)] BigBuffer),
     /// Slice of a browser-managed blob granted to the sending renderer.
     Blob {
         id: crate::blob::WireBlobId,
@@ -268,14 +282,17 @@ pub fn request_body_inline_bytes_total(parts: &[RequestBodyPart], limit: usize) 
 /// (`BeginNavigationKind::To`, `RendererHostMsg::CreateNewWindow`) and stored
 /// on `FrameNavigationEntry` for reload / back-forward replay (Chromium's
 /// `network::ResourceRequestBody` + `content_type` equivalent).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct PostData {
+    #[wire_len(legacy_unbounded)]
     pub content_type: String,
+    #[wire_len(legacy_unbounded)]
     pub body: BigBuffer,
     /// Non-empty when a `multipart/form-data` submission includes one or more
     /// browser-managed or broken blobs (mutually exclusive with a non-empty
     /// [`Self::body`]). Entries with non-empty `parts` are streamed once and
     /// not retained for session-history replay.
+    #[wire_len(legacy_unbounded)]
     pub parts: Vec<RequestBodyPart>,
     /// Browser-internal token assigned on the IO thread when resolving
     /// [`Self::parts`] in FIFO order with `Drop`. Untrusted renderer messages
@@ -359,7 +376,7 @@ pub use site::ReferrerPolicy;
 /// `network::mojom::CrossOriginEmbedderPolicyValue`): whether what it
 /// embeds of other origins has to say it may be (`require-corp`), or comes
 /// without credentials if it doesn't (`credentialless`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, MaxWireLen)]
 pub enum CrossOriginEmbedderPolicy {
     /// None asked for.
     #[default]
@@ -440,7 +457,7 @@ impl ResourceRequest {
 
 /// How a request uses the HTTP cache: Chromium's cache load flags
 /// (`net/base/load_flags_list.h`), each its own; none is the normal use.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct LoadFlags {
     /// Validated with the server even if fresh (`LOAD_VALIDATE_CACHE`: a
     /// reload; sends `Cache-Control: max-age=0`).
@@ -683,15 +700,17 @@ pub fn is_cors_safelisted_method(method: &str) -> bool {
 
 /// A response without its body (`network::mojom::URLResponseHead`): what
 /// a load tells of first, the body following through a data pipe.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct ResponseHead {
     /// The final URL, after redirects.
+    #[wire_len(legacy_unbounded)]
     pub url: String,
     /// The HTTP status; 200 for `file:`.
     pub status: u16,
     /// The status line's reason phrase (Fetch's status message): the HTTP/1.x
     /// wire reason phrase (isomorphic-decoded) when preserved by the transport,
     /// else the status's canonical reason; `""` for HTTP/2+ and `file:`.
+    #[wire_len(legacy_unbounded)]
     pub status_text: String,
     /// Whether it followed a redirect to get here (its URL list has more
     /// than one entry).
@@ -701,11 +720,14 @@ pub struct ResponseHead {
     pub tainting: ResponseTainting,
     /// The `Content-Type` essence, lowercase (`text/html`); from the file
     /// extension for `file:`, sniffed when the server sent none.
+    #[wire_len(legacy_unbounded)]
     pub mime_type: String,
     /// The `charset` parameter of `Content-Type`, as sent.
+    #[wire_len(legacy_unbounded)]
     pub charset: Option<String>,
     /// Every response header in order, names lowercase; each byte of a
     /// value a character (Fetch's isomorphic decode).
+    #[wire_len(legacy_unbounded)]
     pub headers: Vec<(String, String)>,
     /// When the parts of the request it answers happened (the last one,
     /// after redirects); none for a response the renderer made up itself.
@@ -717,6 +739,7 @@ pub struct ResponseHead {
     /// How it came, as DevTools names it (`connection_info`): `http/1.1`,
     /// `h2`, or the scheme (`file`, `data`, `blob`); empty for a response
     /// the renderer made up itself.
+    #[wire_len(legacy_unbounded)]
     pub protocol: String,
     /// The bytes its head took on the wire (`URLResponseHead`'s
     /// `encoded_data_length`), as HTTP/1 writes it (HTTP/2's compressed
@@ -729,18 +752,21 @@ pub struct ResponseHead {
     /// The `Referer` URL determined for the final hop (after policy stripping
     /// and redirect overrides), `None` when omitted. Single source of truth
     /// for `Document.referrer` on committed navigations.
+    #[wire_len(legacy_unbounded)]
     pub effective_referrer: Option<String>,
     /// Target URL of the last leading permanent redirect (`301` or `308`)
     /// before any temporary redirect (`302`/`303`/`307`), used by
     /// `EventSource` to update its reconnection target URL per HTML §9.2.2.
+    #[wire_len(legacy_unbounded)]
     pub permanent_redirect_url: Option<String>,
 }
 
 /// A response with the whole of its body, for those who take it in one
 /// piece (subresources, `fetch()`): its head, and what
 /// [`CompletionStatus`] would tell of the body.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct ResourceResponse {
+    #[wire_len(legacy_unbounded)]
     pub head: ResponseHead,
     /// The bytes its body took on the wire, before `Content-Encoding` was
     /// undone (`encoded_body_length`); 0 when it didn't come over the
@@ -748,16 +774,18 @@ pub struct ResourceResponse {
     pub encoded_body_length: u64,
     /// Shared, not copied, with whoever else keeps it (DevTools' record of
     /// the response).
+    #[wire_len(legacy_unbounded)]
     pub body: BigBuffer,
 }
 
 /// How a load ended (`network::URLLoaderCompletionStatus`): told last,
 /// after the body's data pipe was closed, or instead of a response that
 /// never came.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct CompletionStatus {
     /// Why it stopped short: before a response (none came), or with the
     /// body only partly through.
+    #[wire_len(legacy_unbounded)]
     pub error: Option<NetError>,
     /// The bytes the body took on the wire, before `Content-Encoding` was
     /// undone (`encoded_body_length`); 0 when it didn't come over the
@@ -771,21 +799,24 @@ pub struct CompletionStatus {
 /// A redirect a load reached and waits at until told to follow it
 /// (`net::RedirectInfo`, with the redirect's `URLResponseHead`): the
 /// response that redirects, without its body, and the request it leads to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct RedirectInfo {
     /// Where the next request goes.
+    #[wire_len(legacy_unbounded)]
     pub new_url: String,
     /// The next request's method: a `POST` may become a `GET`.
+    #[wire_len(legacy_unbounded)]
     pub new_method: String,
     /// The redirect itself, as the server sent it (not filtered for the
     /// initiator); its body isn't read.
+    #[wire_len(legacy_unbounded)]
     pub response: ResponseHead,
 }
 
 /// When the parts of one request happened (`net::LoadTimingInfo`), on the
 /// clock every process reads alike (`TimeTicks`), so the renderer and the
 /// browser's DevTools session line them up with their own events.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct LoadTiming {
     /// When the request started (DevTools' `requestTime`).
     pub request_start: TimeTicks,
@@ -802,7 +833,7 @@ pub struct LoadTiming {
 }
 
 /// A stretch of time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct TimeSpan {
     pub start: TimeTicks,
     pub end: TimeTicks,
@@ -810,7 +841,7 @@ pub struct TimeSpan {
 
 /// A load that produced no response. The codes are Chromium's
 /// (`net/base/net_error_list.h`), so error pages read the same.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum NetErrorCode {
     Failed,
     /// The load was stopped: a committed document's, as another commits
@@ -883,7 +914,7 @@ impl NetErrorCode {
 /// Why a response was blocked, with `ERR_BLOCKED_BY_RESPONSE` (Chromium's
 /// `network::mojom::BlockedByResponseReason`, the ones machopo has: none
 /// of Document-Isolation-Policy's).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum BlockedByResponseReason {
     /// A sandboxed popup's navigation to a document with a
     /// `Cross-Origin-Opener-Policy` (Chromium's
@@ -937,9 +968,10 @@ impl BlockedByResponseReason {
 }
 
 /// A failed load: the code, plus a detail for logs and error pages.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct NetError {
     pub code: NetErrorCode,
+    #[wire_len(legacy_unbounded)]
     pub detail: String,
     /// Why, for `BlockedByResponse` (Chromium's
     /// `URLLoaderCompletionStatus::blocked_by_response_reason`): none for

@@ -1302,7 +1302,7 @@ impl DirectRenderer for WgpuRenderer {
     }
 
     fn draw_frame(&mut self, frame: &AggregatedFrame<'_>) {
-        let _ = self.draw(frame, false);
+        drop(self.draw(frame, false));
     }
 
     fn draw_frame_and_copy(
@@ -2321,6 +2321,10 @@ impl Readback {
         let (sender, receiver) = std::sync::mpsc::channel();
         self.buffer
             .map_async(wgpu::MapMode::Read, .., move |result| {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = sender.send(result);
             });
         if let Err(err) = device.poll(wgpu::PollType::wait_indefinitely()) {

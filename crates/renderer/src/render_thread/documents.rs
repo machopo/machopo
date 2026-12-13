@@ -657,6 +657,10 @@ impl ActiveRoot<'_> {
         );
         self.request_main_frame();
         if let Some(frame) = self.root.render_frames.top_local_token() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .root
                 .to_browser
@@ -742,6 +746,10 @@ impl ActiveRoot<'_> {
             return;
         };
         if !self.root.is_main_frame {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .root
                 .to_browser
@@ -798,6 +806,10 @@ impl ActiveRoot<'_> {
             return;
         };
         if consumed && !self.root.consumption_told {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .root
                 .to_browser
@@ -895,6 +907,10 @@ impl ActiveRoot<'_> {
         });
         if activated {
             self.root.activation_told = true;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .root
                 .to_browser
@@ -1401,6 +1417,10 @@ impl ActiveRoot<'_> {
             self.engine.as_mut(),
             self.page.page_id,
         ) else {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .root
                 .to_browser
@@ -1422,6 +1442,10 @@ impl ActiveRoot<'_> {
         let to_browser = &self.root.to_browser;
         let mut committed = || {
             if let Some(token) = token {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = to_browser.send(RendererHostMsg::DidCommitSameDocumentNavigation {
                     frame: token,
                     url: new_url.as_str().into(),
@@ -1440,6 +1464,10 @@ impl ActiveRoot<'_> {
             history.manual_scroll_restoration,
             &mut committed,
         ) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .root
                 .to_browser
@@ -1570,6 +1598,10 @@ impl ActiveRoot<'_> {
         // renderer's synchronous commit, which the browser hears of
         // after): its URL is the frame's.
         if let Some(token) = self.child_token(frame) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .root
                 .to_browser
@@ -1865,6 +1897,10 @@ impl ActiveRoot<'_> {
         self.request_main_frame();
         // The browser hears of it before of the frames it makes.
         if let Some(navigation) = navigation {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .root
                 .to_browser
@@ -2839,6 +2875,10 @@ impl ActiveRoot<'_> {
     pub(super) fn hide_popup(&mut self, select: dom::NodeId) {
         if self.root.popup == Some(select) {
             self.root.popup = None;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.root.to_browser.send(RendererHostMsg::HidePopupMenu);
         }
     }
@@ -2853,6 +2893,10 @@ impl ActiveRoot<'_> {
             })
         });
         if gone && let Some(select) = self.root.popup.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.root.to_browser.send(RendererHostMsg::HidePopupMenu);
             self.close_popup(select, PopupMenuResult::Canceled { by_press: false });
         }
@@ -2905,6 +2949,10 @@ impl ActiveRoot<'_> {
         });
         match menu {
             Some(menu) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self
                     .root
                     .to_browser
@@ -3017,6 +3065,10 @@ impl ActiveRoot<'_> {
             }
         ) && let Some(select) = self.root.popup.take()
         {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.root.to_browser.send(RendererHostMsg::HidePopupMenu);
             self.close_popup(select, PopupMenuResult::Canceled { by_press: true });
             self.root.popup_closed_by_press = Some(select);
@@ -3059,6 +3111,10 @@ impl ActiveRoot<'_> {
     /// `point` (viewport CSS px) and replies with `RendererHostMsg::HitTestResult`.
     pub(super) fn run_hit_test_at(&mut self, request_id: u64, point: PointF) {
         let result = self.hit_test_remote_at(point);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .root
             .to_browser
@@ -3164,6 +3220,10 @@ impl ActiveRoot<'_> {
     pub(super) fn set_cursor(&mut self, cursor: CursorType) {
         if cursor != self.root.cursor {
             self.root.cursor = cursor;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .root
                 .to_browser
@@ -3517,6 +3577,10 @@ impl ActiveRoot<'_> {
                 match result {
                     EngineKeyResult::Done => None,
                     EngineKeyResult::TakeFocus { reverse } => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = self
                             .root
                             .to_browser
@@ -3524,6 +3588,10 @@ impl ActiveRoot<'_> {
                         None
                     }
                     EngineKeyResult::AdvanceIntoRemote { remote, reverse } => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ =
                             self.root
                                 .to_browser
@@ -3578,6 +3646,10 @@ impl ActiveRoot<'_> {
         };
         match outcome {
             AdvanceFocusResult::Landed => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.root.to_browser.send(RendererHostMsg::DidAdvanceFocus {
                     request_id,
                     landed: true,
@@ -3585,6 +3657,10 @@ impl ActiveRoot<'_> {
                 self.request_main_frame();
             }
             AdvanceFocusResult::RemoteFrame(remote) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self
                     .root
                     .to_browser
@@ -3595,6 +3671,10 @@ impl ActiveRoot<'_> {
                     });
             }
             AdvanceFocusResult::Exited => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.root.to_browser.send(RendererHostMsg::DidAdvanceFocus {
                     request_id,
                     landed: false,
@@ -3767,6 +3847,10 @@ impl ActiveRoot<'_> {
         // browser forwards `UpdateVisualProperties` to child renderers while
         // the parent's compositor prepares Frame #1.
         for update in frame.view.take_pending_child_visual_sync() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .root
                 .to_browser
@@ -3813,6 +3897,10 @@ impl ActiveRoot<'_> {
             let to_browser = self.root.to_browser.clone();
             let navigation_id = next.navigation_id;
             promises.push(SwapPromise::new(move |frame_token| {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = to_browser.send(RendererHostMsg::ReftestWaitEnded {
                     navigation_id,
                     frame_token,
@@ -3990,6 +4078,10 @@ impl ActiveRoot<'_> {
                 .view
                 .propagate_remote_frame_intersections(dom, &remotes, parent_intersection_css)
         {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .root
                 .to_browser
@@ -4097,6 +4189,10 @@ impl ActiveRoot<'_> {
         next.waiting_for_reftest = reftest_wait;
         // The DOM's, which whoever found each noted.
         let failed_subresources = dom.read(|cx| cx.take_failed_loads(next.document.get(cx.gc)));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.root.to_browser.send(RendererHostMsg::DidFinishLoad {
             navigation_id: next.navigation_id,
             failed_subresources,
@@ -4366,8 +4462,8 @@ impl ActiveRoot<'_> {
                         return None;
                     }
                     parsed.set_fragment(None);
-                    let _ = parsed.set_username("");
-                    let _ = parsed.set_password(None);
+                    parsed.set_username("").ok()?;
+                    parsed.set_password(None).ok()?;
                     Some(String::from(parsed))
                 });
                 let referrer = match item.referrer.as_deref() {
@@ -4509,6 +4605,10 @@ impl ActiveRoot<'_> {
             .local_root(top)
             .and_then(|mut lr| lr.take_harness_results())
         {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .root
                 .to_browser
@@ -5117,6 +5217,10 @@ impl RenderThread {
             else {
                 continue;
             };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = root.to_browser.send(RendererHostMsg::TestharnessResults {
                 navigation_id: next.navigation_id,
                 results,
@@ -5190,6 +5294,10 @@ impl ActiveRoot<'_> {
         self.thread
             .request_urls
             .sent(request_id, self.root.token, &request);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.root.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: None,
@@ -5372,6 +5480,10 @@ impl dom_api::FrameClient for RendererFrameClient {
         if !self.is_main_frame {
             return;
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .send(RendererHostMsg::UpdateTitle(title.to_owned()));
@@ -5426,6 +5538,10 @@ impl dom_api::FrameClient for RendererFrameClient {
         frame: protocol::FrameToken,
         sandbox: protocol::sandbox::SandboxFlags,
     ) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .send(RendererHostMsg::DidChangeFramePolicy { frame, sandbox });
@@ -5436,6 +5552,10 @@ impl dom_api::FrameClient for RendererFrameClient {
         frame: LocalFrameToken,
         policy: protocol::network::ReferrerPolicy,
     ) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .send(RendererHostMsg::DidUpdateReferrerPolicy { frame, policy });
@@ -5451,6 +5571,10 @@ impl dom_api::FrameClient for RendererFrameClient {
         referrer_policy: protocol::network::ReferrerPolicy,
     ) {
         let id = crate::loader::next_begin_navigation_id();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
             frame: protocol::FrameToken::Remote(target),
             initiator,
@@ -5483,6 +5607,10 @@ impl dom_api::FrameClient for RendererFrameClient {
         body: &dom::BodyData,
     ) {
         let id = crate::loader::next_begin_navigation_id();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
             frame: protocol::FrameToken::Remote(target),
             initiator,
@@ -5502,16 +5630,28 @@ impl dom_api::FrameClient for RendererFrameClient {
     }
 
     fn route_close_event(&mut self, target: protocol::RemoteFrameToken) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .send(RendererHostMsg::RouteCloseEvent { target });
     }
 
     fn focus_page(&mut self, target: protocol::RemoteFrameToken) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::FocusPage { target });
     }
 
     fn focus_remote_window(&mut self, target: protocol::RemoteFrameToken) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .send(RendererHostMsg::DidFocusRemoteFrame { target });
@@ -5519,6 +5659,10 @@ impl dom_api::FrameClient for RendererFrameClient {
 
     fn route_message_event(&mut self, message: dom_api::RoutedMessage) {
         let (wire, guards) = crate::port_bridge::to_protocol(message.message);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::RouteMessageEvent {
             source: message.source,
             source_origin: message.source_origin,
@@ -5532,6 +5676,10 @@ impl dom_api::FrameClient for RendererFrameClient {
     }
 
     fn frame_detached(&mut self, frame: protocol::FrameToken) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .send(RendererHostMsg::DidDetachFrame { frame });
@@ -5550,6 +5698,10 @@ impl dom_api::FrameClient for RendererFrameClient {
             stack,
             sandbox,
         } = *made;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::DidCreateChildFrame {
             parent,
             frame,
@@ -5572,18 +5724,30 @@ impl dom_api::FrameClient for RendererFrameClient {
     }
 
     fn did_focus_frame(&mut self, frame: LocalFrameToken) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .send(RendererHostMsg::DidFocusFrame { frame });
     }
 
     fn focus_remote_frame(&mut self, target: protocol::RemoteFrameToken) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .send(RendererHostMsg::FocusRemoteFrame { target });
     }
 
     fn did_notify_user_activation(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self
             .to_browser
             .send(RendererHostMsg::UpdateUserActivationState(
@@ -5638,6 +5802,10 @@ impl dom_api::FrameClient for RendererFrameClient {
                         },
                         None => (None, Vec::new(), Vec::new()),
                     };
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ =
                         self.to_browser
                             .send(RendererHostMsg::DidCommitSameDocumentNavigation {
@@ -5661,6 +5829,10 @@ impl dom_api::FrameClient for RendererFrameClient {
             }
             FrameNavigation::DocumentOpened { url } => {
                 if let Some(frame) = asked.frame {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = self
                         .to_browser
                         .send(RendererHostMsg::DidOpenDocumentInputStream {
@@ -5686,6 +5858,10 @@ impl dom_api::FrameClient for RendererFrameClient {
                     tracing::warn!(url, "a new tab a frame the browser doesn't know asked for");
                     return None;
                 };
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.to_browser.send(RendererHostMsg::OpenUrl {
                     initiator,
                     url: url.clone(),
@@ -5701,6 +5877,10 @@ impl dom_api::FrameClient for RendererFrameClient {
             // `NavigateBackForward` of the window's frame), which asks.
             FrameNavigation::GoToOffset(delta) => {
                 if let Some(frame) = asked.frame {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = self.to_browser.send(RendererHostMsg::GoToEntryAtOffset {
                         frame,
                         offset: *delta,
@@ -5711,6 +5891,10 @@ impl dom_api::FrameClient for RendererFrameClient {
             }
             FrameNavigation::ScrollRestoration { manual } => {
                 if let Some(frame) = asked.frame {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = self.to_browser.send(RendererHostMsg::UpdateState {
                         frame,
                         manual_scroll_restoration: *manual,
@@ -5720,6 +5904,10 @@ impl dom_api::FrameClient for RendererFrameClient {
             }
             FrameNavigation::Name(name) => {
                 if let Some(frame) = asked.frame {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = self.to_browser.send(RendererHostMsg::DidChangeName {
                         frame,
                         name: name.clone(),
@@ -5729,18 +5917,30 @@ impl dom_api::FrameClient for RendererFrameClient {
             }
             FrameNavigation::Close => {
                 if asked.top && self.is_main_frame {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = self.to_browser.send(RendererHostMsg::RequestClose);
                 }
                 return None;
             }
             FrameNavigation::Focus => {
                 if asked.top && self.is_main_frame {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = self.to_browser.send(RendererHostMsg::RequestFocus);
                 }
                 return None;
             }
             FrameNavigation::Disown => {
                 if let Some(frame) = asked.frame.filter(|_| asked.top && self.is_main_frame) {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = self
                         .to_browser
                         .send(RendererHostMsg::DidChangeOpener { frame });
@@ -5758,6 +5958,10 @@ impl dom_api::FrameClient for RendererFrameClient {
             return None;
         };
         let id = crate::loader::next_begin_navigation_id();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
             frame: protocol::FrameToken::Local(frame),
             initiator,
@@ -5790,6 +5994,10 @@ impl dom_api::FrameClient for RendererFrameClient {
     }
 
     fn stop_loading(&mut self, frame: LocalFrameToken) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::StopLoading { frame });
     }
 
@@ -5798,6 +6006,10 @@ impl dom_api::FrameClient for RendererFrameClient {
         let reply = self
             .scheduler
             .sync_call_of(Some(self.local_root), |request_id| {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.to_browser.send(RendererHostMsg::CreateNewWindow {
                     request_id,
                     opener: asked.opener,
@@ -5859,6 +6071,10 @@ impl dom_api::FrameClient for RendererFrameClient {
             ChildNavigation::Src(_) | ChildNavigation::AboutBlank => String::new(),
         };
         if let Some(frame) = asked.frame {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .to_browser
                 .send(RendererHostMsg::DidChangeSrcDoc { frame, srcdoc });
@@ -5892,6 +6108,10 @@ impl dom_api::FrameClient for RendererFrameClient {
         let referrer_policy =
             dom.read(|cx| dom_api::element_referrer_policy(cx, asked.owner.get(cx.gc)));
         let id = crate::loader::next_begin_navigation_id();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
             frame,
             initiator,
@@ -6047,6 +6267,10 @@ impl RendererLoadSink {
         }
         let loader = origin.loader.map_or(0, |loader| loader.loader);
         self.request_urls.sent_by_sink(request_id, self.local_root);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: None,
@@ -6198,6 +6422,10 @@ impl dom_api::LoadSink for RendererLoadSink {
         // none, for a document it gave none.
         let loader = origin.loader.map_or(0, |loader| loader.loader);
         self.request_urls.sent_by_sink(request_id, self.local_root);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: None,
@@ -6263,6 +6491,10 @@ impl dom_api::LoadSink for RendererLoadSink {
         let mut sync_request_id = 0u64;
         let reply = self.scheduler.sync_call_of(Some(self.local_root), |id| {
             sync_request_id = id;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.to_browser.send(RendererHostMsg::FetchResourceSync {
                 request_id: id,
                 loader,
@@ -6284,6 +6516,10 @@ impl dom_api::LoadSink for RendererLoadSink {
                 crate::loader::sync_xhr_outcome(result)
             }
             _ => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.to_browser.send(RendererHostMsg::CancelSyncResource {
                     request_id: sync_request_id,
                 });
@@ -6417,6 +6653,10 @@ fn cancel_request(
 ) {
     request_urls.cancelled(request_id);
     network_agent.did_cancel(request_id);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy unhandled send result"
+    )]
     let _ = to_browser.send(RendererHostMsg::CancelResource {
         request_id,
         worker: None,
@@ -6448,6 +6688,10 @@ impl dom_api::StorageHost for RendererStorageHost {
         let reply = self
             .scheduler
             .sync_call_of(Some(self.local_root), |request_id| {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.to_browser.send(RendererHostMsg::OpenStorageArea {
                     frame,
                     kind,
@@ -6470,6 +6714,10 @@ impl dom_api::StorageHost for RendererStorageHost {
             }
             dom::StorageMutation::Clear => protocol::renderer::StorageChange::Clear,
         };
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::ChangeStorage {
             area: change.area,
             change: mutation,
@@ -6492,6 +6740,10 @@ pub(super) struct RendererIndexedDbSink {
 impl dom_api::IndexedDbSink for RendererIndexedDbSink {
     fn send(&self, mut request: protocol::indexed_db::IdbHostRequest, blobs: Vec<dom::BlobData>) {
         let guards = crate::blob::encode_idb_request_blobs(&mut request, &blobs);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::IndexedDb(request));
         drop(guards);
     }
@@ -6505,6 +6757,10 @@ pub(super) struct RendererCookieHost {
 impl dom_api::CookieHost for RendererCookieHost {
     fn cookies(&self, loader: u64, url: &str) -> String {
         let reply = self.scheduler.sync_call(|request_id| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.to_browser.send(RendererHostMsg::GetCookies {
                 loader,
                 url: url.to_owned(),
@@ -6518,6 +6774,10 @@ impl dom_api::CookieHost for RendererCookieHost {
     }
 
     fn set_cookie(&self, loader: u64, url: &str, line: &str) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.to_browser.send(RendererHostMsg::SetCookie {
             loader,
             url: url.to_owned(),
@@ -6527,6 +6787,10 @@ impl dom_api::CookieHost for RendererCookieHost {
 
     fn cookies_enabled(&self, loader: u64, url: &str) -> bool {
         let reply = self.scheduler.sync_call(|request_id| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.to_browser.send(RendererHostMsg::CookiesEnabled {
                 loader,
                 url: url.to_owned(),

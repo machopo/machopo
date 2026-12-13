@@ -35,6 +35,25 @@
 //! embedder ([`Input`]), which gives it as the platform would and then
 //! answers its [`Reply`].
 
+#![warn(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unreachable
+)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        reason = "tests"
+    )
+)]
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -531,8 +550,10 @@ fn loading_failed(navigation_id: u64, error: &protocol::network::NetError) -> Va
         "errorText": error.error_text(),
         "canceled": false,
     });
-    if let Some(reason) = error.devtools_blocked_reason() {
-        params["blockedReason"] = reason.into();
+    if let Some(reason) = error.devtools_blocked_reason()
+        && let Some(map) = params.as_object_mut()
+    {
+        map.insert("blockedReason".into(), reason.into());
     }
     params
 }
@@ -907,7 +928,11 @@ impl AutomationSession {
             .collect();
         for client in &discovering {
             for id in &gone {
-                if self.clients[client].told_frames.contains(id) {
+                if self
+                    .clients
+                    .get(client)
+                    .is_some_and(|known| known.told_frames.contains(id))
+                {
                     self.send(
                         *client,
                         Message::Event(Event {
@@ -955,7 +980,9 @@ impl AutomationSession {
             self.auto_attach_to(browser, tab, &target);
         }
         for client in discovering {
-            let told = self.clients[&client].told_frames.clone();
+            let Some(told) = self.clients.get(&client).map(|c| c.told_frames.clone()) else {
+                continue;
+            };
             let mut all = Vec::new();
             for (_, target) in self.frame_targets.clone() {
                 if !told.contains(&target.id) {
@@ -1193,6 +1220,10 @@ impl AutomationSession {
     /// `tab`'s target id: the session sees every tab before a command or a
     /// message can name it ([`Self::changes`] comes first).
     fn target(&self, tab: TabId) -> String {
+        #[expect(
+            clippy::expect_used,
+            reason = "changes() registers every live tab before commands or events query it"
+        )]
         self.target_id(tab)
             .expect("every tab the session works on has been seen")
     }
@@ -1305,10 +1336,15 @@ impl AutomationSession {
     /// Where `client`'s `command` is answered; the command is `client`'s
     /// (`command_from` checked it is there).
     fn reply(&self, client: ClientId, command: &Command) -> Reply {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "command_from checked that client is present in self.clients"
+        )]
+        let outbox = self.clients[&client].outbox.clone();
         Reply {
             id: command.id,
             session_id: command.session_id.clone(),
-            outbox: self.clients[&client].outbox.clone(),
+            outbox,
         }
     }
 
@@ -1320,6 +1356,10 @@ impl AutomationSession {
         command: Command,
         browser: &mut BrowserWindow,
     ) -> Option<(Input, Reply)> {
+        #[expect(
+            clippy::expect_used,
+            reason = "command() is only called on sessions created in automation mode"
+        )]
         let driver = self
             .driver
             .expect("only a session in automation mode has a driver");
@@ -1861,7 +1901,7 @@ impl AutomationSession {
             error_text,
             is_download: false,
         };
-        serde_json::to_value(result).expect("serializes")
+        serde_json::to_value(result).unwrap_or_else(|_| json!({}))
     }
 
     /// `tab`'s navigation `navigation_id` is about to commit (its document,
@@ -1947,7 +1987,11 @@ impl AutomationSession {
         for contents in view.tabs() {
             let tab = contents.tab();
             for client in &discovering {
-                if !self.clients[client].told.contains(&tab) {
+                if self
+                    .clients
+                    .get(client)
+                    .is_some_and(|known| !known.told.contains(&tab))
+                {
                     self.send(
                         *client,
                         Message::Event(Event {
@@ -2060,7 +2104,10 @@ impl AutomationSession {
             }
         }
         for client in &discovering {
-            let gone: Vec<TabId> = self.clients[client]
+            let Some(known) = self.clients.get(client) else {
+                continue;
+            };
+            let gone: Vec<TabId> = known
                 .told
                 .iter()
                 .filter(|tab| !now.contains(tab))
@@ -2283,7 +2330,7 @@ impl AutomationSession {
                     page: view.web_view_bounds(tab).map(rect),
                     scale: view.scale(),
                 };
-                serde_json::to_value(result).expect("serializes")
+                serde_json::to_value(result).unwrap_or_else(|_| json!({}))
             }));
         }
         // The visual state asked for after the scroll comes with the frame
@@ -2549,18 +2596,24 @@ impl AutomationSession {
                     )));
                 }
                 let bounds = Self::bounds(browser);
-                let width = params
-                    .bounds
-                    .width
-                    .unwrap_or(saturated_cast(bounds["width"].as_u64().unwrap_or_default()));
+                let width = params.bounds.width.unwrap_or(saturated_cast(
+                    bounds
+                        .get("width")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default(),
+                ));
                 let height = params.bounds.height.unwrap_or(saturated_cast(
-                    bounds["height"].as_u64().unwrap_or_default(),
+                    bounds
+                        .get("height")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default(),
                 ));
                 let (left, top) = (params.bounds.left, params.bounds.top);
                 let origin = (left.is_some() || top.is_some()).then(|| {
                     let at = |given: Option<i32>, key: &str| {
-                        given.unwrap_or(saturated_cast(bounds[key].as_i64().unwrap_or_default()))
-                            as f32
+                        given.unwrap_or(saturated_cast(
+                            bounds.get(key).and_then(Value::as_i64).unwrap_or_default(),
+                        )) as f32
                     };
                     PointF::new(at(left, "left"), at(top, "top"))
                 });
@@ -2626,7 +2679,9 @@ impl AutomationSession {
                 return Dispatched::Now(Ok(json!({ "sessionId": session_id })));
             }
             Method::TargetSetDiscoverTargets(params) => {
-                let known = self.clients.get_mut(&client).expect("dispatched for");
+                let Some(known) = self.clients.get_mut(&client) else {
+                    return Dispatched::Now(Err(Error::new(SERVER_ERROR, "unknown client")));
+                };
                 // Turned on, it tells of the targets there are.
                 if params.discover && !known.discover {
                     known.told.clear();
@@ -2942,7 +2997,12 @@ impl AutomationSession {
                 let event = match &command.method {
                     Method::InputDispatchMouseEvent(params) => mouse_event(params),
                     Method::InputDispatchKeyEvent(params) => key_event(params),
-                    _ => unreachable!(),
+                    other => {
+                        return Dispatched::Now(Err(Error::new(
+                            METHOD_NOT_FOUND,
+                            format!("unhandled input method: {}", other.name()),
+                        )));
+                    }
                 };
                 let event = match event {
                     Ok(event) => event,
@@ -2967,7 +3027,10 @@ impl AutomationSession {
                 self.input_handled.push((tab, self.reply(client, command)));
                 Dispatched::Later
             }
-            other => unreachable!("answered at once: {}", other.name()),
+            other => Dispatched::Now(Err(Error::new(
+                METHOD_NOT_FOUND,
+                format!("unhandled page method: {}", other.name()),
+            ))),
         }
     }
 
@@ -3082,7 +3145,9 @@ impl AutomationSession {
                         page: view.web_view_bounds(tab).map(rect),
                         scale: view.scale(),
                     };
-                    return Dispatched::Now(Ok(serde_json::to_value(nothing).expect("serializes")));
+                    return Dispatched::Now(Ok(
+                        serde_json::to_value(nothing).unwrap_or_else(|_| json!({}))
+                    ));
                 }
                 self.webdriver
                     .insert(id, (tab, self.reply(client, command)));
@@ -3122,7 +3187,10 @@ impl AutomationSession {
                     .set_block_popups_override(Some(params.enabled));
                 Dispatched::Now(Ok(json!({})))
             }
-            other => unreachable!("not the Machopo domain's: {}", other.name()),
+            other => Dispatched::Now(Err(Error::new(
+                METHOD_NOT_FOUND,
+                format!("not in Machopo domain: {}", other.name()),
+            ))),
         }
     }
 
@@ -3264,7 +3332,7 @@ impl AutomationSession {
                     current_index: controller.current_index().unwrap_or(0) as u64,
                     entries,
                 };
-                Ok(serde_json::to_value(history).expect("serializes"))
+                Ok(serde_json::to_value(history).unwrap_or_else(|_| json!({})))
             }
             Method::PageNavigateToHistoryEntry(params) => {
                 let contents = view.contents(tab).ok_or_else(no_target)?;
@@ -3288,7 +3356,10 @@ impl AutomationSession {
                     .ok_or_else(no_target)?;
                 Ok(json!({}))
             }
-            other => unreachable!("answered above: {}", other.name()),
+            other => Err(Error::new(
+                METHOD_NOT_FOUND,
+                format!("unhandled immediate page method: {}", other.name()),
+            )),
         }
     }
 }
@@ -3591,7 +3662,9 @@ fn copy_page(browser: &BrowserWindow, capture: PageCapture) {
                           within its pixels"
             )]
             let start = row as usize * stride + left as usize * 4;
-            pixels.extend_from_slice(&frame.pixels[start..][..row_bytes]);
+            if let Some(row_slice) = frame.pixels.get(start..).and_then(|s| s.get(..row_bytes)) {
+                pixels.extend_from_slice(row_slice);
+            }
         }
         let mut png = Vec::new();
         if let Err(e) = crate::headless::encode_png(&mut png, size, &pixels) {
@@ -3618,12 +3691,12 @@ fn copy_output(browser: &BrowserWindow, reply: Reply) {
             return;
         };
         reply.answer(match result {
-            Some(frame) => Ok(serde_json::to_value(CaptureResult {
+            Some(frame) => serde_json::to_value(CaptureResult {
                 width: frame.size.width,
                 height: frame.size.height,
                 data: base64::engine::general_purpose::STANDARD.encode(&frame.pixels),
             })
-            .expect("serializes")),
+            .map_err(|err| Error::new(SERVER_ERROR, err.to_string())),
             None => Err(Error::new(
                 SERVER_ERROR,
                 "this window can't read back what it draws",

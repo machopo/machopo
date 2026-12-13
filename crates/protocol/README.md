@@ -1,0 +1,72 @@
+# protocol
+
+對應 Chromium 的 `.mojom` 與 `browser_protocol.pdl`：定義 Browser、Renderer 與 Viz 之間跨越 process 邊界的所有訊息型別，以及共用的線材協議工具（`prescan`、`header_list`、`automation`、`webdriver` 等）。
+
+全 crate 開啟不可信輸入 panic lint（規則見 `crates/base/README.md`）與 `clippy::let_underscore_must_use`（不得靜默丟棄送訊結果）。跨行程訊息總覽由工具自動產出於 `crates/protocol/MESSAGES.md`。
+
+## 大小有界：`MaxWireLen` 與雙軌有界型別
+
+`ipc::codec` 使用 `postcard` 序列化，位元組資料（`BigBuffer`／`RelayBuffer`）在共用記憶體 region 池滿或超過上限時會退回 inline 編碼。一則跨行程訊息的最壞線材長度，就是 `NoRegions` 下的最大編碼位元組數，扣除控制通道的路由封套（`ROUTED_ENVELOPE_MAX_LEN`）後不得超過 `MAX_MESSAGE_WIRE_LEN`（`ipc::core::frame::MAX_PAYLOAD_LEN - ROUTED_ENVELOPE_MAX_LEN`）。
+
+### `#[derive(MaxWireLen)]`
+
+`crates/protocol_macros` 提供 `#[derive(MaxWireLen)]`（核心型別與常數在 `crates/protocol/src/bounded.rs`）：
+
+- 所有跨行程訊息 struct／enum 一律加上 `#[derive(MaxWireLen)]`；頂層訊息 enum 另外加上 `#[wire_len(check_message_limit)]`，對每個非 legacy variant 產生編譯期 `const` 斷言驗證其最壞線材長度 `<= MAX_MESSAGE_WIRE_LEN`。
+- 編譯期算術一律使用 `const fn` 的 `checked_add`／`checked_mul`，溢位直接編譯失敗。
+- 每個未標記 `#[wire_len(legacy_unbounded)]` 的欄位皆必須實作 `MaxWireLen` **且** `IS_FULLY_BOUNDED == true`；只要新訊息間接嵌入任何仍含未遷移無界欄位的舊 struct，就會於編譯期失敗。
+- `#[wire_len(legacy_unbounded)]` 僅保留給尚未遷移的既有欄位，由 `scripts/sanity.py boundary` 鎖定為只能變短清單，禁止在任何地方新增。
+
+### 軌道 1：獨立有界容器
+
+一般字串、陣列與位元組欄位一律使用 `crates/protocol/src/bounded.rs` 的有界容器（不直接放裸 `String`、`Vec<T>` 或未加界的 `BigBuffer`／`RelayBuffer`）：
+
+| 型別 | 用途 | 上限單位 |
+| --- | --- | --- |
+| `BoundedString<MAX_BYTES>` | 有上限 UTF-8 字串 | UTF-8 位元組數 |
+| `BoundedVec<T, MAX_LEN>` | 有上限元素列表（`T: MaxWireLen`） | 元素個數 |
+| `BoundedBigBuffer<MAX_BYTES>` | 經共用記憶體／inline 傳送的有上限位元組 | 位元組數 |
+| `BoundedRelayBuffer<MAX_BYTES>` | Browser 轉手、不檢視內容的有上限位元組 | 位元組數 |
+
+- 建構一律使用 `try_new(...) -> Result<Self, TooLong>`：超過上限就建不出來，不提供靜默截短，強迫呼叫端依規範報錯、丟例外或明確截短。
+- 反序列化時先驗證長度不超過上限，並將預配置容量夾到 `min(hint, MAX_LEN, 1024)`，避免惡意對端宣告極大長度造成記憶體耗盡。
+
+### 軌道 2：複合預算與遞迴型別
+
+當上限不在單一欄位、而在跨欄位總和或遞迴深度時，依路徑性質二選一：
+
+1. **`BoundedWire<T, MAX_WIRE>`（預編碼封裝）**：於建構時以 `postcard` 編碼並確認位元組數不超過 `MAX_WIRE`，反序列化時同樣檢查上限與巢狀深度。適合遞迴結構或中小型複合資料。
+2. **經審計的手寫 `impl MaxWireLen`**：僅保留給必須維持零複製或進入共享記憶體 region 的熱路徑複合結構；須登記於 `scripts/sanity.py` 的 `PROTOCOL_MANUAL_MAX_WIRE_LEN` 審計清單，並撰寫以真實 `ipc::codec::encode(..., NoRegions)` 驗證最壞線材長度的單元測試。
+
+## 精簡邊界標註與 `MESSAGES.md`
+
+頂層訊息 enum 的每個 variant 分成兩類：
+
+- **固定大小且無狀態的預設 variant**：由 `MaxWireLen` 型別本身完整表達，不需重複貼樣板註解。
+- **非預設 variant**（含變長欄位、攜帶 `request_id` 等待回答、或攜帶 `ipc::data_pipe::Consumer`／`ipc::file::ReadOnlyFile`）：必須在 variant 上方附單行結構化標註：
+
+```rust
+/// @boundary size=bounded(N) or legacy(...); reply=...; retain=...; auth=...
+```
+
+執行 `python3 scripts/protocol_overview.py` 會從所有頂層訊息 enum 產出 `crates/protocol/MESSAGES.md`；`python3 scripts/protocol_overview.py --check` 驗證總覽與原始碼同步（由 CI 執行）。
+
+## 新增或修改跨行程訊息的步驟
+
+1. **定義型別**：加上 `#[derive(MaxWireLen)]`（頂層訊息 enum 須帶 `#[wire_len(check_message_limit)]`），所有變長欄位改用有界容器或 `BoundedWire<T, MAX>`，不引入裸 `String`、`Vec<T>`、`Vec<u8>` 或新增 `#[wire_len(legacy_unbounded)]`。大小由頁面或伺服器決定的大內容改走 `ipc::data_pipe::Consumer` 或專用通道，不塞進單一訊息。
+2. **補上標註與總覽**：若 variant 為非預設訊息，補上 `/// @boundary` 標註並執行 `python3 scripts/protocol_overview.py` 更新 `crates/protocol/MESSAGES.md`。
+3. **兩端檢查與送訊處理**：收端檢查的上限須在送端先檢查；若新增 `BadMessageReason`，於 `crates/browser/src/bad_message.rs` 的 `BadMessageReason::sender_guard()` 補齊對應分支（漏填即編不過）。五個邊界 crate（`browser`、`renderer`、`compositor`、`viz`、`protocol`）不得以 `let _ =` 丟棄送訊結果。
+4. **執行檢查**：
+
+```sh
+cargo test -p protocol_macros -p protocol
+python3 scripts/sanity.py boundary
+python3 scripts/protocol_overview.py --check
+```
+
+## 測試
+
+- `crates/protocol/src/bounded.rs` 的單元測試：對所有基本型別、外部固定型別（`gfx`、`site`、`ipc`、`std`）與有界容器以真實 `ipc::codec::encode(..., NoRegions)` 核對最壞編碼長度 `<= MAX_WIRE_LEN`；驗證建構精確邊界、拒收超長輸入、惡意長度反序列化不預配置過大記憶體與 `BoundedWire` 深度／長度上限。
+- `MaxWireLen` 的 `compile_fail` doctest（隨 `cargo test -p protocol` 執行）：驗證裸 `String`／`Vec` 未加界、單一 variant 總長超逾 `MAX_MESSAGE_WIRE_LEN`、以及新訊息偷嵌未遷移 `legacy_unbounded` struct 皆於編譯期失敗。
+- `crates/protocol/tests/it/boundary.rs`：確認所有跨邊界訊息滿足 `Serialize + DeserializeOwned + MaxWireLen + Send + 'static` 且路由封套預算足夠。
+- `python3 scripts/sanity_boundary_test.py`：針對 `scripts/sanity.py boundary` 的各項檢查（`MaxWireLen`、`legacy_unbounded`、`let_underscore_must_use`、無界 channel、跨行程通道、`BadMessageGuard::LegacyPending` 與 `@boundary` 標註）的獨立單元測試。

@@ -243,7 +243,7 @@ impl PortBridge {
 
     /// The engine's codec, as the engine is made.
     pub(crate) fn set_codec(&self, codec: Arc<dyn MessageCodec>) {
-        let _ = self.codec.set(codec);
+        self.codec.get_or_init(|| codec);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Ports> {
@@ -267,6 +267,10 @@ impl PortBridge {
         // The browser gone, or this renderer over: so is every port's
         // other end.
         if let Some(to_browser) = to_browser {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_browser.send_in_lane(msg, lane);
         }
     }

@@ -852,6 +852,10 @@ impl RenderThread {
             },
         ));
         tracing::info!(raster = raster::BACKEND, "renderer main thread up");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = to_browser.send(RendererHostMsg::RendererReady);
         let compositor_flags = CompositorFlags {
             wait_for_all_pipeline_stages_before_draw: flags
@@ -932,6 +936,10 @@ impl RenderThread {
                 }
             }),
             move |request_id| {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = fetch_cancel_browser.send(RendererHostMsg::CancelResource {
                     request_id,
                     worker: None,
@@ -1130,6 +1138,10 @@ impl RenderThread {
             }
             InternalTask::NavigationCancellationWindowEnded(root, id) => {
                 if let Some(active) = self.active_root(root) {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = active
                         .root
                         .to_browser
@@ -1838,6 +1850,10 @@ impl RenderThread {
                     let regions = viz.clone();
                     compositor::SharedImages::with_regions(
                         move |msg| {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "legacy unhandled send result"
+                            )]
                             let _ = viz_send.send(msg);
                         },
                         move |len| regions.take_region(len),
@@ -2067,6 +2083,10 @@ impl RenderThread {
             active.release_gone_web_fonts();
             for request_id in active.thread.request_urls.take_root(local_root) {
                 active.root.network_agent.did_cancel(request_id);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = active
                     .root
                     .to_browser
@@ -3168,6 +3188,10 @@ impl ActiveRoot<'_> {
         self.widget()
             .pending_visual_states
             .push(SwapPromise::new(move |frame_token| {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = to_browser.send(RendererHostMsg::IdleFrameReady { frame_token });
             }));
         self.update_begin_main_frame();
@@ -3656,6 +3680,10 @@ impl ActiveRoot<'_> {
                 InputEvent::MouseWheel { .. } | InputEvent::BubbledScroll { .. }
             )
             .then_some(protocol::renderer::WheelScrollOutcome::Consumed);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.root.to_browser.send(RendererHostMsg::InputEventAck {
                 frame_token: None,
                 wheel_outcome,
@@ -3681,6 +3709,10 @@ impl ActiveRoot<'_> {
         if self.widget().main_frame_requests == requests
             || !self.widget().layer_tree_host.is_visible()
         {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.root.to_browser.send(RendererHostMsg::InputEventAck {
                 frame_token: None,
                 wheel_outcome,
@@ -3692,6 +3724,10 @@ impl ActiveRoot<'_> {
         self.widget()
             .pending_input_acks
             .push(SwapPromise::input_ack(move |frame_token| {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = to_browser.send(RendererHostMsg::InputEventAck {
                     frame_token,
                     wheel_outcome,
@@ -3768,6 +3804,10 @@ impl ActiveRoot<'_> {
             .dequeue(self.root.pending_move_input.take());
         self.dispatch_pending_mouse_move(point, buttons, modifiers);
         for _ in 0..std::mem::take(&mut self.root.mouse_move_acks) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.root.to_browser.send(RendererHostMsg::InputEventAck {
                 frame_token: None,
                 wheel_outcome: None,
@@ -3787,6 +3827,10 @@ impl ActiveRoot<'_> {
 
     fn did_receive_redirect(&mut self, request_id: u64, redirect: &RedirectInfo) {
         self.root.network_agent.did_redirect(request_id, redirect);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.root.to_browser.send(RendererHostMsg::FollowRedirect {
             request_id,
             worker: None,
@@ -3900,6 +3944,10 @@ impl ActiveRoot<'_> {
 fn visual_state_promise(to_browser: &BrowserSender, request_id: u64) -> SwapPromise {
     let to_browser = to_browser.clone();
     SwapPromise::new(move |frame_token| {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = to_browser.send(RendererHostMsg::VisualStateReady {
             request_id,
             frame_token,

@@ -57,6 +57,10 @@ struct SharedImageLease {
 
 impl Drop for SharedImageLease {
     fn drop(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.release_tx.send(VizToGpu::ReleaseSharedImage(self.id));
     }
 }
@@ -194,6 +198,10 @@ fn run_gpu_main<R: DirectRenderer>(mut renderer: R, rx: Receiver<VizToGpu>, tx: 
                     gpu_images.insert(id, handle);
                     images_created_since_flush = true;
                 } else {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = tx.send(GpuToViz::SharedImageFailed { sink, mailbox, id });
                 }
                 if let Some(observer) = observer {
@@ -392,7 +400,7 @@ where
             };
 
             if !matches!(from_gpu.recv(), Ok(GpuToViz::Ready)) {
-                let _ = gpu_thread.join();
+                drop(gpu_thread.join());
                 return;
             }
 
@@ -760,9 +768,13 @@ where
             // queued GPU work and run `renderer.shutdown()` before this thread
             // returns (so the OS window outlives its presenter).
             vsync.set_active(false);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = to_gpu.send(VizToGpu::Shutdown);
             drop(to_gpu);
-            let _ = gpu_thread.join();
+            drop(gpu_thread.join());
             drop(core);
             tracing::debug!("viz: thread exiting");
         })

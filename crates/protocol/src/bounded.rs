@@ -1,0 +1,1186 @@
+//! Compile-time wire-length bounds (`MaxWireLen`) and bounded containers for
+//! cross-process IPC messages.
+//!
+//! Every cross-process message in `protocol` is serialized by `ipc::codec`
+//! using `postcard`, wrapping large byte runs (`BigBuffer`, `RelayBuffer`,
+//! `SharedBuffer`) in an `enum BigBuffer { Inline(bytes), Region(u32, u32) }`
+//! and encoding `ipc::data_pipe::Consumer` / `ipc::ReadOnlyFile` as `u32` IDs.
+//! Because shared-memory regions may be exhausted (or a value may be below the
+//! region threshold), the worst-case wire length is the length written under
+//! `ipc::codec::NoRegions` where every byte run is serialized inline.
+//!
+//! Two tracks enforce message size bounds at compile time:
+//! - **Track 1 (independent per-field bounds)**: [`BoundedString`],
+//!   [`BoundedVec`], [`BoundedBigBuffer`], and [`BoundedRelayBuffer`].
+//! - **Track 2 (joint-budget or recursive values)**: [`BoundedWire`] (pre-encoded
+//!   wire payload bounded as a whole, e.g. recursive JSON/WebDriver values) or
+//!   an audited manual `impl MaxWireLen` backed by a worst-case unit test for
+//!   zero-copy region-bearing types (e.g. `CompositorFrame`).
+
+use std::fmt;
+use std::marker::PhantomData;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::ops::Deref;
+use std::time::Duration;
+
+use bytes::Bytes;
+use serde::de::{self, DeserializeOwned, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::{BigBuffer, RelayBuffer};
+
+/// Worst-case wire length of `Routed<M>`'s envelope (`Option<LocalFrameToken>`
+/// = 1-byte discriminant + 16-byte token). `ToSink`'s `FrameSinkId` (10 bytes)
+/// is strictly smaller, so reserving this envelope covers both channel wrappers.
+pub const ROUTED_ENVELOPE_MAX_LEN: usize = 1 + 16;
+
+/// Maximum wire length allowed for a root cross-process message payload before
+/// wrapping in `Routed<M>` or `ToSink`, guaranteeing the framed message fits
+/// within `ipc::core::frame::MAX_PAYLOAD_LEN` (128 MiB).
+pub const MAX_MESSAGE_WIRE_LEN: usize =
+    (ipc::core::frame::MAX_PAYLOAD_LEN as usize).saturating_sub(ROUTED_ENVELOPE_MAX_LEN);
+
+const _: () = assert!(
+    MAX_MESSAGE_WIRE_LEN.saturating_add(ROUTED_ENVELOPE_MAX_LEN)
+        == ipc::core::frame::MAX_PAYLOAD_LEN as usize
+);
+
+/// Maximum number of elements pre-allocated from an untrusted wire size hint
+/// when deserializing a [`BoundedVec`] or byte sequence.
+const DESERIALIZE_PREALLOC_CAP: usize = 1024;
+
+/// Maximum LEB128 varint byte length for an unsigned integer `<= max_value`.
+pub const fn varint_max_len(max_value: usize) -> usize {
+    if max_value == 0 {
+        return 1;
+    }
+    let bits = usize::BITS.saturating_sub(max_value.leading_zeros());
+    bits.div_ceil(7) as usize
+}
+
+/// Compile-time addition that fails compilation on overflow so a huge bound
+/// can never wrap around `MAX_MESSAGE_WIRE_LEN`.
+#[expect(
+    clippy::panic,
+    reason = "const evaluation panic intentionally aborts compilation on size overflow"
+)]
+pub const fn checked_add(a: usize, b: usize) -> usize {
+    match a.checked_add(b) {
+        Some(sum) => sum,
+        None => panic!("MaxWireLen arithmetic overflow in addition"),
+    }
+}
+
+/// Compile-time multiplication that fails compilation on overflow.
+#[expect(
+    clippy::panic,
+    reason = "const evaluation panic intentionally aborts compilation on size overflow"
+)]
+pub const fn checked_mul(a: usize, b: usize) -> usize {
+    match a.checked_mul(b) {
+        Some(product) => product,
+        None => panic!("MaxWireLen arithmetic overflow in multiplication"),
+    }
+}
+
+/// Compile-time maximum of two wire lengths.
+pub const fn const_max(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
+
+/// Compile-time upper bound on the bytes `ipc::codec::encode` can write for a
+/// value of `Self` in the worst case (`ipc::codec::NoRegions`).
+///
+/// Unbounded standard containers (`String`, `Vec<T>`, `BigBuffer`, `RelayBuffer`)
+/// intentionally do **not** implement this trait so new message fields must use
+/// a bounded type or joint-budget wrapper.
+///
+/// # Compile-time guarantees
+///
+/// A bare `String` field is rejected:
+///
+/// ```compile_fail,E0277
+/// use protocol::MaxWireLen;
+///
+/// #[derive(MaxWireLen)]
+/// struct BadString {
+///     name: String,
+/// }
+/// ```
+///
+/// A bare `Vec<T>` field is rejected:
+///
+/// ```compile_fail,E0277
+/// use protocol::MaxWireLen;
+///
+/// #[derive(MaxWireLen)]
+/// struct BadVec {
+///     ids: Vec<u32>,
+/// }
+/// ```
+///
+/// A variant whose combined worst-case fields exceed `MAX_MESSAGE_WIRE_LEN`
+/// is rejected when `#[wire_len(check_message_limit)]` is set:
+///
+/// ```compile_fail,E0080
+/// use protocol::{BoundedBigBuffer, BoundedString, MaxWireLen};
+///
+/// #[derive(MaxWireLen)]
+/// #[wire_len(check_message_limit)]
+/// enum TooBig {
+///     Pair {
+///         a: BoundedBigBuffer<{ 64 << 20 }>,
+///         b: BoundedBigBuffer<{ 64 << 20 }>,
+///         extra: BoundedString<256>,
+///     },
+/// }
+/// ```
+///
+/// Embedding a `legacy_unbounded` struct inside a new field without marking it
+/// fails the transitive `IS_FULLY_BOUNDED` check:
+///
+/// ```compile_fail,E0080
+/// use protocol::MaxWireLen;
+///
+/// #[derive(MaxWireLen)]
+/// struct LegacyInner {
+///     #[wire_len(legacy_unbounded)]
+///     raw: String,
+/// }
+///
+/// #[derive(MaxWireLen)]
+/// struct SneakyOuter {
+///     inner: LegacyInner,
+/// }
+/// ```
+///
+/// `#[serde(skip)]` fields are rejected on cross-process messages:
+///
+/// ```compile_fail
+/// use protocol::MaxWireLen;
+///
+/// #[derive(MaxWireLen)]
+/// struct SkippedField {
+///     #[serde(skip)]
+///     local: u32,
+/// }
+/// ```
+///
+/// Overflowing size arithmetic fails at compile time instead of wrapping:
+///
+/// ```compile_fail,E0080
+/// use protocol::{BoundedBigBuffer, BoundedVec, MaxWireLen};
+///
+/// #[derive(MaxWireLen)]
+/// #[wire_len(check_message_limit)]
+/// struct Overflow {
+///     huge: BoundedVec<BoundedBigBuffer<{ 64 << 20 }>, { usize::MAX }>,
+/// }
+/// ```
+pub trait MaxWireLen {
+    /// Worst-case wire byte length when serialized through `ipc::codec::encode`
+    /// with `NoRegions`.
+    const MAX_WIRE_LEN: usize;
+
+    /// `true` unless this type (or one of its fields) still carries a temporary
+    /// `#[wire_len(legacy_unbounded)]` exemption.
+    const IS_FULLY_BOUNDED: bool = true;
+}
+
+macro_rules! impl_fixed_wire_len {
+    ($($ty:ty => $bytes:expr),* $(,)?) => {
+        $(
+            impl MaxWireLen for $ty {
+                const MAX_WIRE_LEN: usize = $bytes;
+            }
+        )*
+    };
+}
+
+impl_fixed_wire_len! {
+    () => 0,
+    bool => 1,
+    u8 => 1,
+    i8 => 1,
+    u16 => 3,
+    i16 => 3,
+    u32 => 5,
+    i32 => 5,
+    u64 => 10,
+    i64 => 10,
+    u128 => 19,
+    i128 => 19,
+    usize => varint_max_len(usize::MAX),
+    isize => varint_max_len(usize::MAX),
+    NonZeroU32 => 5,
+    NonZeroU64 => 10,
+    NonZeroUsize => varint_max_len(usize::MAX),
+    f32 => 4,
+    f64 => 8,
+    // Postcard encodes `char` as a UTF-8 string: 1-byte length (1..=4) + <= 4 bytes.
+    char => 5,
+    // `std::time::Duration` serializes as `{ secs: u64 (10), nanos: u32 (5) }`.
+    Duration => 15,
+    // Non-human-readable serde encodings of std IP/socket address types.
+    Ipv4Addr => 4,
+    Ipv6Addr => 16,
+    IpAddr => 1 + 16,
+    SocketAddr => 1 + 16 + 3,
+    // Workspace external fixed-size types (verified against `ipc::codec::encode` in tests).
+    gfx::Color => 4,
+    gfx::PointF => 8,
+    gfx::Vector2dF => 8,
+    gfx::Size => 10,
+    gfx::SizeF => 8,
+    gfx::RectF => 16,
+    gfx::RRectF => 16 + 4 * 8,
+    gfx::Transform => 6 * 4,
+    gfx::ScrollAlignment => 1,
+    gfx::ScrollIntoViewParams => 3,
+    site::ReferrerPolicy => 1,
+    ipc::TimeTicks => 15,
+    ipc::data_pipe::Consumer => 5,
+    ipc::file::ReadOnlyFile => 5,
+}
+
+impl<T: MaxWireLen> MaxWireLen for Option<T> {
+    const MAX_WIRE_LEN: usize = checked_add(1, T::MAX_WIRE_LEN);
+    const IS_FULLY_BOUNDED: bool = T::IS_FULLY_BOUNDED;
+}
+
+impl<T: MaxWireLen, E: MaxWireLen> MaxWireLen for Result<T, E> {
+    const MAX_WIRE_LEN: usize = checked_add(1, const_max(T::MAX_WIRE_LEN, E::MAX_WIRE_LEN));
+    const IS_FULLY_BOUNDED: bool = T::IS_FULLY_BOUNDED && E::IS_FULLY_BOUNDED;
+}
+
+impl<T: MaxWireLen, const N: usize> MaxWireLen for [T; N] {
+    const MAX_WIRE_LEN: usize = checked_mul(N, T::MAX_WIRE_LEN);
+    const IS_FULLY_BOUNDED: bool = T::IS_FULLY_BOUNDED;
+}
+
+impl<T: MaxWireLen> MaxWireLen for Box<T> {
+    const MAX_WIRE_LEN: usize = T::MAX_WIRE_LEN;
+    const IS_FULLY_BOUNDED: bool = T::IS_FULLY_BOUNDED;
+}
+
+impl<A: MaxWireLen, B: MaxWireLen> MaxWireLen for (A, B) {
+    const MAX_WIRE_LEN: usize = checked_add(A::MAX_WIRE_LEN, B::MAX_WIRE_LEN);
+    const IS_FULLY_BOUNDED: bool = A::IS_FULLY_BOUNDED && B::IS_FULLY_BOUNDED;
+}
+
+impl<A: MaxWireLen, B: MaxWireLen, C: MaxWireLen> MaxWireLen for (A, B, C) {
+    const MAX_WIRE_LEN: usize = checked_add(
+        checked_add(A::MAX_WIRE_LEN, B::MAX_WIRE_LEN),
+        C::MAX_WIRE_LEN,
+    );
+    const IS_FULLY_BOUNDED: bool =
+        A::IS_FULLY_BOUNDED && B::IS_FULLY_BOUNDED && C::IS_FULLY_BOUNDED;
+}
+
+/// Value rejected because its length exceeds the container's compile-time bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooLong {
+    pub len: usize,
+    pub max: usize,
+}
+
+impl fmt::Display for TooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "value length {} exceeds maximum allowed {}",
+            self.len, self.max
+        )
+    }
+}
+
+impl std::error::Error for TooLong {}
+
+/// UTF-8 string whose byte length is at most `MAX_BYTES` on both construction
+/// and deserialization. Never silently truncates.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct BoundedString<const MAX_BYTES: usize>(String);
+
+impl<const MAX_BYTES: usize> BoundedString<MAX_BYTES> {
+    /// Empty bounded string.
+    pub const fn new() -> Self {
+        Self(String::new())
+    }
+
+    /// Constructs a bounded string if `s.len() <= MAX_BYTES`.
+    pub fn try_new(s: impl Into<String>) -> Result<Self, TooLong> {
+        let s = s.into();
+        if s.len() > MAX_BYTES {
+            return Err(TooLong {
+                len: s.len(),
+                max: MAX_BYTES,
+            });
+        }
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<const MAX_BYTES: usize> Deref for BoundedString<MAX_BYTES> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<const MAX_BYTES: usize> AsRef<str> for BoundedString<MAX_BYTES> {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<const MAX_BYTES: usize> fmt::Display for BoundedString<MAX_BYTES> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<const MAX_BYTES: usize> PartialEq<str> for BoundedString<MAX_BYTES> {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl<const MAX_BYTES: usize> PartialEq<&str> for BoundedString<MAX_BYTES> {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl<'de, const MAX_BYTES: usize> Deserialize<'de> for BoundedString<MAX_BYTES> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BoundedStrVisitor<const MAX_BYTES: usize>;
+
+        impl<const MAX_BYTES: usize> Visitor<'_> for BoundedStrVisitor<MAX_BYTES> {
+            type Value = BoundedString<MAX_BYTES>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "a UTF-8 string of at most {MAX_BYTES} bytes")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.len() > MAX_BYTES {
+                    return Err(E::custom(TooLong {
+                        len: v.len(),
+                        max: MAX_BYTES,
+                    }));
+                }
+                Ok(BoundedString(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                BoundedString::try_new(v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(BoundedStrVisitor::<MAX_BYTES>)
+    }
+}
+
+impl<const MAX_BYTES: usize> MaxWireLen for BoundedString<MAX_BYTES> {
+    const MAX_WIRE_LEN: usize = checked_add(varint_max_len(MAX_BYTES), MAX_BYTES);
+}
+
+/// Vector whose element count is at most `MAX_LEN` on both construction and
+/// deserialization. Never silently truncates, and caps pre-allocation from
+/// untrusted wire length hints to [`DESERIALIZE_PREALLOC_CAP`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct BoundedVec<T, const MAX_LEN: usize>(Vec<T>);
+
+impl<T, const MAX_LEN: usize> Default for BoundedVec<T, MAX_LEN> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, const MAX_LEN: usize> BoundedVec<T, MAX_LEN> {
+    /// Empty bounded vector.
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Constructs a bounded vector if `v.len() <= MAX_LEN`.
+    pub fn try_new(v: Vec<T>) -> Result<Self, TooLong> {
+        if v.len() > MAX_LEN {
+            return Err(TooLong {
+                len: v.len(),
+                max: MAX_LEN,
+            });
+        }
+        Ok(Self(v))
+    }
+
+    /// Appends `value` if doing so stays within `MAX_LEN`.
+    pub fn try_push(&mut self, value: T) -> Result<(), TooLong> {
+        if self.0.len() >= MAX_LEN {
+            return Err(TooLong {
+                len: self.0.len().saturating_add(1),
+                max: MAX_LEN,
+            });
+        }
+        self.0.push(value);
+        Ok(())
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> Vec<T> {
+        self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<T, const MAX_LEN: usize> Deref for BoundedVec<T, MAX_LEN> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T, const MAX_LEN: usize> AsRef<[T]> for BoundedVec<T, MAX_LEN> {
+    fn as_ref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T, const MAX_LEN: usize> IntoIterator for BoundedVec<T, MAX_LEN> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a, T, const MAX_LEN: usize> IntoIterator for &'a BoundedVec<T, MAX_LEN> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'de, T: Deserialize<'de>, const MAX_LEN: usize> Deserialize<'de> for BoundedVec<T, MAX_LEN> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BoundedVecVisitor<T, const MAX_LEN: usize>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>, const MAX_LEN: usize> Visitor<'de>
+            for BoundedVecVisitor<T, MAX_LEN>
+        {
+            type Value = BoundedVec<T, MAX_LEN>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "a sequence of at most {MAX_LEN} elements")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                // Never allocate up to an untrusted wire hint.
+                let cap = seq
+                    .size_hint()
+                    .unwrap_or(0)
+                    .min(MAX_LEN)
+                    .min(DESERIALIZE_PREALLOC_CAP);
+                let mut out = Vec::with_capacity(cap);
+                while let Some(elem) = seq.next_element::<T>()? {
+                    if out.len() >= MAX_LEN {
+                        return Err(de::Error::custom(TooLong {
+                            len: out.len().saturating_add(1),
+                            max: MAX_LEN,
+                        }));
+                    }
+                    out.push(elem);
+                }
+                Ok(BoundedVec(out))
+            }
+        }
+
+        deserializer.deserialize_seq(BoundedVecVisitor(PhantomData))
+    }
+}
+
+impl<T: MaxWireLen, const MAX_LEN: usize> MaxWireLen for BoundedVec<T, MAX_LEN> {
+    const MAX_WIRE_LEN: usize = checked_add(
+        varint_max_len(MAX_LEN),
+        checked_mul(MAX_LEN, T::MAX_WIRE_LEN),
+    );
+    const IS_FULLY_BOUNDED: bool = T::IS_FULLY_BOUNDED;
+}
+
+/// Worst-case wire length of a byte run wrapped by `ipc::codec`'s
+/// `enum BigBuffer { Inline(bytes), Region(u32, u32) }`.
+const fn codec_bytes_max_wire_len(max_bytes: usize) -> usize {
+    // Region variant: 1-byte tag + 5-byte region number + 5-byte length = 11.
+    // Inline variant: 1-byte tag + varint(max_bytes) + max_bytes.
+    const_max(
+        1 + 5 + 5,
+        checked_add(1, checked_add(varint_max_len(max_bytes), max_bytes)),
+    )
+}
+
+/// [`BigBuffer`] whose byte length is at most `MAX_BYTES` on both construction
+/// and deserialization. Preserves shared-memory placement in `ipc::codec`.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub struct BoundedBigBuffer<const MAX_BYTES: usize>(BigBuffer);
+
+impl<const MAX_BYTES: usize> BoundedBigBuffer<MAX_BYTES> {
+    pub const fn new() -> Self {
+        Self(BigBuffer::new())
+    }
+
+    pub fn try_new(bytes: impl Into<BigBuffer>) -> Result<Self, TooLong> {
+        let buffer = bytes.into();
+        if buffer.len() > MAX_BYTES {
+            return Err(TooLong {
+                len: buffer.len(),
+                max: MAX_BYTES,
+            });
+        }
+        Ok(Self(buffer))
+    }
+
+    pub fn try_copy_from_slice(bytes: &[u8]) -> Result<Self, TooLong> {
+        if bytes.len() > MAX_BYTES {
+            return Err(TooLong {
+                len: bytes.len(),
+                max: MAX_BYTES,
+            });
+        }
+        Ok(Self(BigBuffer::copy_from_slice(bytes)))
+    }
+
+    pub fn as_big_buffer(&self) -> &BigBuffer {
+        &self.0
+    }
+
+    pub fn into_big_buffer(self) -> BigBuffer {
+        self.0
+    }
+
+    pub fn as_bytes(&self) -> &Bytes {
+        self.0.as_bytes()
+    }
+
+    pub fn into_bytes(self) -> Bytes {
+        self.0.into_bytes()
+    }
+}
+
+impl<const MAX_BYTES: usize> Deref for BoundedBigBuffer<MAX_BYTES> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl<const MAX_BYTES: usize> AsRef<[u8]> for BoundedBigBuffer<MAX_BYTES> {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl<const MAX_BYTES: usize> fmt::Debug for BoundedBigBuffer<MAX_BYTES> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BoundedBigBuffer({}/{} bytes)", self.0.len(), MAX_BYTES)
+    }
+}
+
+impl<const MAX_BYTES: usize> Serialize for BoundedBigBuffer<MAX_BYTES> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de, const MAX_BYTES: usize> Deserialize<'de> for BoundedBigBuffer<MAX_BYTES> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BoundedBytesVisitor<const MAX_BYTES: usize>;
+
+        impl<'de, const MAX_BYTES: usize> Visitor<'de> for BoundedBytesVisitor<MAX_BYTES> {
+            type Value = BoundedBigBuffer<MAX_BYTES>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "at most {MAX_BYTES} bytes")
+            }
+
+            fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                BoundedBigBuffer::try_copy_from_slice(bytes).map_err(E::custom)
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, bytes: Vec<u8>) -> Result<Self::Value, E> {
+                BoundedBigBuffer::try_new(bytes).map_err(E::custom)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let cap = seq
+                    .size_hint()
+                    .unwrap_or(0)
+                    .min(MAX_BYTES)
+                    .min(DESERIALIZE_PREALLOC_CAP);
+                let mut bytes = Vec::with_capacity(cap);
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    if bytes.len() >= MAX_BYTES {
+                        return Err(de::Error::custom(TooLong {
+                            len: bytes.len().saturating_add(1),
+                            max: MAX_BYTES,
+                        }));
+                    }
+                    bytes.push(byte);
+                }
+                Ok(BoundedBigBuffer(BigBuffer::from(bytes)))
+            }
+        }
+
+        deserializer.deserialize_byte_buf(BoundedBytesVisitor::<MAX_BYTES>)
+    }
+}
+
+impl<const MAX_BYTES: usize> MaxWireLen for BoundedBigBuffer<MAX_BYTES> {
+    const MAX_WIRE_LEN: usize = codec_bytes_max_wire_len(MAX_BYTES);
+}
+
+/// [`RelayBuffer`] whose byte length is at most `MAX_BYTES` on both construction
+/// and deserialization. Preserves zero-copy lane relay across renderers.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct BoundedRelayBuffer<const MAX_BYTES: usize>(RelayBuffer);
+
+impl<const MAX_BYTES: usize> BoundedRelayBuffer<MAX_BYTES> {
+    pub fn try_new(buffer: RelayBuffer) -> Result<Self, TooLong> {
+        if buffer.len() > MAX_BYTES {
+            return Err(TooLong {
+                len: buffer.len(),
+                max: MAX_BYTES,
+            });
+        }
+        Ok(Self(buffer))
+    }
+
+    pub fn try_copy_from_slice(bytes: &[u8]) -> Result<Self, TooLong> {
+        if bytes.len() > MAX_BYTES {
+            return Err(TooLong {
+                len: bytes.len(),
+                max: MAX_BYTES,
+            });
+        }
+        Ok(Self(RelayBuffer::copy_from_slice(bytes)))
+    }
+
+    pub fn as_relay_buffer(&self) -> &RelayBuffer {
+        &self.0
+    }
+
+    pub fn into_relay_buffer(self) -> RelayBuffer {
+        self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+}
+
+impl<const MAX_BYTES: usize> fmt::Debug for BoundedRelayBuffer<MAX_BYTES> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "BoundedRelayBuffer({}/{} bytes)",
+            self.0.len(),
+            MAX_BYTES
+        )
+    }
+}
+
+impl<const MAX_BYTES: usize> Serialize for BoundedRelayBuffer<MAX_BYTES> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de, const MAX_BYTES: usize> Deserialize<'de> for BoundedRelayBuffer<MAX_BYTES> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let buffer = RelayBuffer::deserialize(deserializer)?;
+        Self::try_new(buffer).map_err(de::Error::custom)
+    }
+}
+
+impl<const MAX_BYTES: usize> MaxWireLen for BoundedRelayBuffer<MAX_BYTES> {
+    const MAX_WIRE_LEN: usize = codec_bytes_max_wire_len(MAX_BYTES);
+}
+
+/// Failure when encoding a value into a [`BoundedWire`] budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireBudgetError {
+    /// Underlying `ipc::codec::encode` rejected the value.
+    Encode(ipc::codec::EncodeError),
+    /// Encoded payload exceeded `MAX_WIRE`.
+    TooLong(TooLong),
+}
+
+impl fmt::Display for WireBudgetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Encode(err) => err.fmt(f),
+            Self::TooLong(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for WireBudgetError {}
+
+/// Track 2a joint-budget / recursive wrapper: holds a value pre-encoded with
+/// `ipc::codec::encode(..., NoRegions)` inside a [`BoundedBigBuffer<MAX_WIRE>`].
+///
+/// Suitable for recursive or compound pure-data types (such as `WebDriverValue`
+/// or joint-budget metadata) that cannot express a tight per-field compile-time
+/// bound. Types that carry `SharedBuffer` / `Consumer` / `ReadOnlyFile` or must
+/// avoid double serialization on hot paths use Track 2b (audited manual
+/// `MaxWireLen` implementation) instead.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct BoundedWire<T, const MAX_WIRE: usize> {
+    encoded: BoundedBigBuffer<MAX_WIRE>,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T, const MAX_WIRE: usize> fmt::Debug for BoundedWire<T, MAX_WIRE> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "BoundedWire<{}>({}/{} bytes)",
+            std::any::type_name::<T>(),
+            self.encoded.len(),
+            MAX_WIRE
+        )
+    }
+}
+
+impl<T: Serialize + DeserializeOwned, const MAX_WIRE: usize> BoundedWire<T, MAX_WIRE> {
+    /// Serializes `value` and ensures its wire representation fits in
+    /// `MAX_WIRE` bytes.
+    pub fn try_encode(value: &T) -> Result<Self, WireBudgetError> {
+        let mut out = Vec::new();
+        ipc::codec::encode(value, &mut ipc::codec::NoRegions, &mut out)
+            .map_err(WireBudgetError::Encode)?;
+        let encoded = BoundedBigBuffer::try_new(out).map_err(WireBudgetError::TooLong)?;
+        Ok(Self {
+            encoded,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Decodes the inner value (also enforcing `ipc::codec::MAX_DEPTH`).
+    pub fn decode(&self) -> Result<T, ipc::core::frame::BadMessage> {
+        ipc::codec::decode(&self.encoded, &mut ipc::codec::NoRegions)
+    }
+
+    /// Length in bytes of the pre-encoded payload.
+    pub fn wire_len(&self) -> usize {
+        self.encoded.len()
+    }
+}
+
+impl<T, const MAX_WIRE: usize> Serialize for BoundedWire<T, MAX_WIRE> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.encoded.serialize(serializer)
+    }
+}
+
+impl<'de, T, const MAX_WIRE: usize> Deserialize<'de> for BoundedWire<T, MAX_WIRE> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let encoded = BoundedBigBuffer::<MAX_WIRE>::deserialize(deserializer)?;
+        Ok(Self {
+            encoded,
+            _marker: PhantomData,
+        })
+    }
+}
+
+impl<T, const MAX_WIRE: usize> MaxWireLen for BoundedWire<T, MAX_WIRE> {
+    const MAX_WIRE_LEN: usize = BoundedBigBuffer::<MAX_WIRE>::MAX_WIRE_LEN;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded_len<T: Serialize>(value: &T) -> usize {
+        let mut out = Vec::new();
+        ipc::codec::encode(value, &mut ipc::codec::NoRegions, &mut out).expect("encode");
+        out.len()
+    }
+
+    fn assert_tight_bound<T: Serialize + MaxWireLen>(name: &str, worst: &T) {
+        let actual = encoded_len(worst);
+        assert_eq!(
+            actual,
+            T::MAX_WIRE_LEN,
+            "{name}: actual encoded length {actual} != declared MAX_WIRE_LEN {}",
+            T::MAX_WIRE_LEN
+        );
+    }
+
+    /// Destructuring checks ensure that if `gfx` adds a field to any of these
+    /// structs, `protocol` fails to compile rather than silently using a stale
+    /// `MaxWireLen` constant.
+    #[test]
+    fn external_struct_shapes_match_wire_bounds() {
+        let gfx::Color { r, g, b, a } = gfx::Color::rgba(1, 2, 3, 4);
+        let _ = (r, g, b, a);
+        let gfx::PointF { x, y } = gfx::PointF::new(1.0, 2.0);
+        let _ = (x, y);
+        let gfx::Vector2dF { x, y } = gfx::Vector2dF::new(1.0, 2.0);
+        let _ = (x, y);
+        let gfx::Size { width, height } = gfx::Size::new(1, 2);
+        let _ = (width, height);
+        let gfx::SizeF { width, height } = gfx::SizeF::new(1.0, 2.0);
+        let _ = (width, height);
+        let gfx::RectF {
+            x,
+            y,
+            width,
+            height,
+        } = gfx::RectF::new(1.0, 2.0, 3.0, 4.0);
+        let _ = (x, y, width, height);
+        let gfx::RRectF { rect, radii } = gfx::RRectF::new(
+            gfx::RectF::new(1.0, 2.0, 3.0, 4.0),
+            [gfx::SizeF::new(1.0, 1.0); 4],
+        );
+        let _ = (rect, radii);
+        let gfx::Transform(m) = gfx::Transform::IDENTITY;
+        let _ = m;
+        let gfx::ScrollIntoViewParams {
+            block,
+            inline,
+            nearest_only,
+        } = gfx::ScrollIntoViewParams {
+            block: gfx::ScrollAlignment::Start,
+            inline: gfx::ScrollAlignment::CenterIfNeeded,
+            nearest_only: true,
+        };
+        let _ = (block, inline, nearest_only);
+    }
+
+    #[test]
+    fn primitive_and_external_wire_bounds_match_ipc_codec() {
+        assert_tight_bound("()", &());
+        assert_tight_bound("bool", &true);
+        assert_tight_bound("u8", &u8::MAX);
+        assert_tight_bound("i8", &i8::MIN);
+        assert_tight_bound("u16", &u16::MAX);
+        assert_tight_bound("i16", &i16::MIN);
+        assert_tight_bound("u32", &u32::MAX);
+        assert_tight_bound("i32", &i32::MIN);
+        assert_tight_bound("u64", &u64::MAX);
+        assert_tight_bound("i64", &i64::MIN);
+        assert_tight_bound("u128", &u128::MAX);
+        assert_tight_bound("i128", &i128::MIN);
+        assert_tight_bound("usize", &usize::MAX);
+        assert_tight_bound("isize", &isize::MIN);
+        assert_tight_bound("NonZeroU32", &NonZeroU32::MAX);
+        assert_tight_bound("NonZeroU64", &NonZeroU64::MAX);
+        assert_tight_bound("NonZeroUsize", &NonZeroUsize::MAX);
+        assert_tight_bound("f32", &f32::MAX);
+        assert_tight_bound("f64", &f64::MAX);
+        assert_tight_bound("char", &'\u{10FFFF}');
+        assert_tight_bound("Duration", &Duration::MAX);
+        assert_tight_bound("Ipv4Addr", &Ipv4Addr::BROADCAST);
+        assert_tight_bound("Ipv6Addr", &Ipv6Addr::from([0xff; 16]));
+        assert_tight_bound("IpAddr::V6", &IpAddr::V6(Ipv6Addr::from([0xff; 16])));
+        assert_tight_bound(
+            "SocketAddr::V6",
+            &SocketAddr::new(IpAddr::V6(Ipv6Addr::from([0xff; 16])), u16::MAX),
+        );
+        assert!(
+            encoded_len(&SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), u16::MAX))
+                <= SocketAddr::MAX_WIRE_LEN
+        );
+        assert_tight_bound("Option<u64>", &Some(u64::MAX));
+        assert_tight_bound("Result<u64, u32>", &Ok::<u64, u32>(u64::MAX));
+        assert_tight_bound("[u8; 16]", &[0xffu8; 16]);
+        assert_tight_bound("(u64, u32)", &(u64::MAX, u32::MAX));
+        assert_tight_bound("(u64, u32, bool)", &(u64::MAX, u32::MAX, true));
+        assert_tight_bound("gfx::Color", &gfx::Color::rgba(255, 255, 255, 255));
+        assert_tight_bound("gfx::PointF", &gfx::PointF::new(1.0, 2.0));
+        assert_tight_bound("gfx::Vector2dF", &gfx::Vector2dF::new(1.0, 2.0));
+        assert_tight_bound("gfx::Size", &gfx::Size::new(u32::MAX, u32::MAX));
+        assert_tight_bound("gfx::SizeF", &gfx::SizeF::new(1.0, 2.0));
+        assert_tight_bound("gfx::RectF", &gfx::RectF::new(1.0, 2.0, 3.0, 4.0));
+        assert_tight_bound(
+            "gfx::RRectF",
+            &gfx::RRectF::new(
+                gfx::RectF::new(1.0, 2.0, 3.0, 4.0),
+                [gfx::SizeF::new(1.0, 1.0); 4],
+            ),
+        );
+        assert_tight_bound("gfx::Transform", &gfx::Transform([1.0; 6]));
+        assert_tight_bound(
+            "gfx::ScrollAlignment",
+            &gfx::ScrollAlignment::CenterIfNeeded,
+        );
+        assert_tight_bound(
+            "gfx::ScrollIntoViewParams",
+            &gfx::ScrollIntoViewParams {
+                block: gfx::ScrollAlignment::CenterIfNeeded,
+                inline: gfx::ScrollAlignment::CenterIfNeeded,
+                nearest_only: true,
+            },
+        );
+        assert_tight_bound("site::ReferrerPolicy", &site::ReferrerPolicy::UnsafeUrl);
+        assert!(encoded_len(&ipc::TimeTicks::now()) <= ipc::TimeTicks::MAX_WIRE_LEN);
+
+        // Verify IPC handle/pipe encodings match their 5-byte varint upper bound.
+        struct MaxIdPlace;
+        impl ipc::codec::Place for MaxIdPlace {
+            fn place(&mut self, _: &[u8]) -> Option<u32> {
+                None
+            }
+            fn unplace(&mut self, _: u32) {}
+            fn pipe(&mut self, _source: ipc::data_pipe::Consumer) -> Option<u32> {
+                Some(u32::MAX)
+            }
+            fn file(&mut self, _file: std::fs::File) -> Option<u32> {
+                Some(u32::MAX)
+            }
+        }
+        let (_producer, consumer) = ipc::data_pipe::create(16);
+        let mut pipe_wire = Vec::new();
+        ipc::codec::encode(&consumer, &mut MaxIdPlace, &mut pipe_wire).unwrap();
+        assert_eq!(pipe_wire.len(), ipc::data_pipe::Consumer::MAX_WIRE_LEN);
+
+        let ro = ipc::file::ReadOnlyFile::open(&std::env::current_exe().unwrap()).unwrap();
+        let mut file_wire = Vec::new();
+        ipc::codec::encode(&ro, &mut MaxIdPlace, &mut file_wire).unwrap();
+        assert_eq!(file_wire.len(), ipc::file::ReadOnlyFile::MAX_WIRE_LEN);
+    }
+
+    #[test]
+    fn varint_max_len_boundaries() {
+        assert_eq!(varint_max_len(0), 1);
+        assert_eq!(varint_max_len(127), 1);
+        assert_eq!(varint_max_len(128), 2);
+        assert_eq!(varint_max_len(16_383), 2);
+        assert_eq!(varint_max_len(16_384), 3);
+        assert_eq!(varint_max_len(u32::MAX as usize), 5);
+        assert_eq!(varint_max_len(usize::MAX), 10);
+    }
+
+    #[test]
+    fn bounded_string_enforces_limit_on_construct_and_decode() {
+        let at_limit = BoundedString::<8>::try_new("abcdefgh").unwrap();
+        assert_eq!(at_limit.as_str(), "abcdefgh");
+        assert_tight_bound("BoundedString<8>", &at_limit);
+
+        let err = BoundedString::<8>::try_new("abcdefghi").unwrap_err();
+        assert_eq!(err, TooLong { len: 9, max: 8 });
+
+        let mut wire = Vec::new();
+        ipc::codec::encode(
+            &"abcdefghi".to_owned(),
+            &mut ipc::codec::NoRegions,
+            &mut wire,
+        )
+        .unwrap();
+        assert!(ipc::codec::decode::<BoundedString<8>>(&wire, &mut ipc::codec::NoRegions).is_err());
+
+        let mut ok_wire = Vec::new();
+        ipc::codec::encode(&at_limit, &mut ipc::codec::NoRegions, &mut ok_wire).unwrap();
+        let decoded: BoundedString<8> =
+            ipc::codec::decode(&ok_wire, &mut ipc::codec::NoRegions).unwrap();
+        assert_eq!(decoded, at_limit);
+    }
+
+    #[test]
+    fn bounded_vec_enforces_limit_on_construct_push_and_decode() {
+        let mut v = BoundedVec::<u32, 3>::new();
+        v.try_push(u32::MAX).unwrap();
+        v.try_push(u32::MAX).unwrap();
+        v.try_push(u32::MAX).unwrap();
+        assert_eq!(v.try_push(1), Err(TooLong { len: 4, max: 3 }));
+        assert_tight_bound("BoundedVec<u32, 3>", &v);
+        assert_eq!(
+            BoundedVec::<u32, 3>::try_new(vec![1, 2, 3])
+                .unwrap()
+                .as_slice(),
+            &[1, 2, 3]
+        );
+        assert_eq!(
+            BoundedVec::<u32, 3>::try_new(vec![1, 2, 3, 4]),
+            Err(TooLong { len: 4, max: 3 })
+        );
+
+        let mut wire = Vec::new();
+        ipc::codec::encode(&vec![1u32, 2, 3, 4], &mut ipc::codec::NoRegions, &mut wire).unwrap();
+        assert!(
+            ipc::codec::decode::<BoundedVec<u32, 3>>(&wire, &mut ipc::codec::NoRegions).is_err()
+        );
+
+        // Malicious huge varint length hint followed by EOF must reject cleanly
+        // without trying to pre-allocate the claimed capacity.
+        let mut malicious = Vec::new();
+        ipc::codec::encode(
+            &1_000_000_000usize,
+            &mut ipc::codec::NoRegions,
+            &mut malicious,
+        )
+        .unwrap();
+        assert!(
+            ipc::codec::decode::<BoundedVec<u64, { 1 << 30 }>>(
+                &malicious,
+                &mut ipc::codec::NoRegions
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bounded_big_buffer_and_relay_buffer_enforce_limits() {
+        let bb = BoundedBigBuffer::<16>::try_copy_from_slice(&[9u8; 16]).unwrap();
+        assert_tight_bound("BoundedBigBuffer<16>", &bb);
+        assert_eq!(
+            BoundedBigBuffer::<16>::try_new(vec![9u8; 16])
+                .unwrap()
+                .len(),
+            16
+        );
+        assert_eq!(
+            BoundedBigBuffer::<16>::try_new(vec![9u8; 17]),
+            Err(TooLong { len: 17, max: 16 })
+        );
+        assert_eq!(
+            BoundedBigBuffer::<16>::try_copy_from_slice(&[9u8; 17]),
+            Err(TooLong { len: 17, max: 16 })
+        );
+
+        let mut over_wire = Vec::new();
+        ipc::codec::encode(
+            &BigBuffer::from(vec![9u8; 17]),
+            &mut ipc::codec::NoRegions,
+            &mut over_wire,
+        )
+        .unwrap();
+        assert!(
+            ipc::codec::decode::<BoundedBigBuffer<16>>(&over_wire, &mut ipc::codec::NoRegions)
+                .is_err()
+        );
+
+        // JSON sequence fallback also enforces exact and over-limit bounds.
+        let json_at = serde_json::to_string(&BigBuffer::from(vec![1u8; 16])).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BoundedBigBuffer<16>>(&json_at)
+                .unwrap()
+                .len(),
+            16
+        );
+        let json_over = serde_json::to_string(&BigBuffer::from(vec![1u8; 17])).unwrap();
+        assert!(serde_json::from_str::<BoundedBigBuffer<16>>(&json_over).is_err());
+
+        let rb = BoundedRelayBuffer::<16>::try_copy_from_slice(&[5u8; 16]).unwrap();
+        assert_eq!(rb.len(), 16);
+        assert_eq!(rb.to_vec(), vec![5u8; 16]);
+        assert!(encoded_len(&rb) <= BoundedRelayBuffer::<16>::MAX_WIRE_LEN);
+        assert_eq!(
+            BoundedRelayBuffer::<16>::try_copy_from_slice(&[5u8; 17]),
+            Err(TooLong { len: 17, max: 16 })
+        );
+
+        let mut rb_over_wire = Vec::new();
+        ipc::codec::encode(
+            &RelayBuffer::copy_from_slice(&[5u8; 17]),
+            &mut ipc::codec::NoRegions,
+            &mut rb_over_wire,
+        )
+        .unwrap();
+        assert!(
+            ipc::codec::decode::<BoundedRelayBuffer<16>>(&rb_over_wire, &mut ipc::codec::NoRegions)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn bounded_wire_enforces_joint_budget_and_depth() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        enum Tree {
+            Leaf(String),
+            Node(Vec<Tree>),
+        }
+
+        let small = Tree::Node(vec![Tree::Leaf("hi".to_owned())]);
+        let packed = BoundedWire::<Tree, 64>::try_encode(&small).unwrap();
+        assert!(encoded_len(&packed) <= BoundedWire::<Tree, 64>::MAX_WIRE_LEN);
+        assert_eq!(packed.decode().unwrap(), small);
+
+        // Round-trip across ipc::codec.
+        let mut wire = Vec::new();
+        ipc::codec::encode(&packed, &mut ipc::codec::NoRegions, &mut wire).unwrap();
+        let unpacked: BoundedWire<Tree, 64> =
+            ipc::codec::decode(&wire, &mut ipc::codec::NoRegions).unwrap();
+        assert_eq!(unpacked.decode().unwrap(), small);
+
+        // Exceeding budget fails on sender before hitting channel.
+        let big = Tree::Leaf("x".repeat(100));
+        assert!(matches!(
+            BoundedWire::<Tree, 64>::try_encode(&big),
+            Err(WireBudgetError::TooLong(TooLong { max: 64, .. }))
+        ));
+
+        // Exceeding budget fails on receiver during decode.
+        let big_packed = BoundedWire::<Tree, 256>::try_encode(&big).unwrap();
+        let mut over_wire = Vec::new();
+        ipc::codec::encode(&big_packed, &mut ipc::codec::NoRegions, &mut over_wire).unwrap();
+        assert!(
+            ipc::codec::decode::<BoundedWire<Tree, 64>>(&over_wire, &mut ipc::codec::NoRegions)
+                .is_err()
+        );
+
+        // Deeply nested tree exceeding ipc::codec::MAX_DEPTH fails decode.
+        let mut deep = Tree::Leaf(String::new());
+        for _ in 0..140 {
+            deep = Tree::Node(vec![deep]);
+        }
+        let deep_packed = BoundedWire::<Tree, 4096>::try_encode(&deep).unwrap();
+        assert_eq!(
+            deep_packed.decode(),
+            Err(ipc::core::frame::BadMessage::TooDeep)
+        );
+    }
+}

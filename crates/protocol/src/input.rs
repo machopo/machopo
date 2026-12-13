@@ -5,7 +5,9 @@
 use gfx::PointF;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+use crate::MaxWireLen;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub enum InputEvent {
     /// `WebMouseEvent` of type `kMouseMove`: the pointer moved to `x`, `y`,
     /// with `buttons` (the DOM's bits) down and `modifiers` held.
@@ -59,7 +61,7 @@ pub enum InputEvent {
     MouseLeave,
     /// A key went down or up (`WebKeyboardEvent`); the page gets it unless
     /// it is one of the browser's shortcuts.
-    Key(KeyboardEvent),
+    Key(#[wire_len(legacy_unbounded)] KeyboardEvent),
     /// Unconsumed keyboard scroll bubbled from a cross-process child local
     /// root to its ancestor (`CrossProcessFrameConnector::BubbleScrollEvent`).
     /// Skips ancestor DOM `keydown` and scrolls along the ancestor chain
@@ -73,7 +75,7 @@ pub enum InputEvent {
 
 /// A scrolling key when nothing else consumes it (Blink's
 /// `KeyboardEventManager::DefaultKeyboardEventHandler`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum KeyScrollKey {
     ArrowUp,
     ArrowDown,
@@ -169,19 +171,22 @@ impl InputEvent {
 /// `blink::WebKeyboardEvent` (Chromium's `NativeWebKeyboardEvent`, which the
 /// platform layer fills in the browser process): what the page's
 /// `KeyboardEvent` has, worked out from the platform's key.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct KeyboardEvent {
     /// Down (`kRawKeyDown`) or up (`kKeyUp`).
     pub down: bool,
     /// The DOM `key`: the character it types (`"a"`, `" "`), or the key's
     /// name (`"Enter"`, `"ArrowUp"`), `"Unidentified"` for one the platform
     /// doesn't name.
+    #[wire_len(legacy_unbounded)]
     pub key: String,
     /// The DOM `code`: the physical key (`"KeyA"`, `"Space"`).
+    #[wire_len(legacy_unbounded)]
     pub code: String,
     /// `windows_key_code`: the legacy `keyCode` (65 for A, 13 for Enter).
     pub key_code: u16,
     /// What it types, if anything (a `keypress`); empty for none.
+    #[wire_len(legacy_unbounded)]
     pub text: String,
     /// `KeyboardEvent.location`: 0 standard, 1 left, 2 right, 3 numpad.
     pub location: u8,
@@ -192,7 +197,7 @@ pub struct KeyboardEvent {
 
 /// `WebInputEvent::Modifiers`: the keys held, as the platform reports
 /// them (Cmd is `meta`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct Modifiers {
     pub shift: bool,
     pub ctrl: bool,
@@ -211,7 +216,7 @@ impl Modifiers {
 
 /// `WebPointerProperties::Button`. Back and forward are the browser's
 /// (they go through history), so they never reach the renderer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum MouseButton {
     /// The primary button, usually the left one.
     Left,
@@ -233,7 +238,7 @@ impl MouseButton {
 
 /// How far to scroll: positive is down and right, the way the content's
 /// scroll offset grows.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub enum ScrollDelta {
     /// CSS px (touchpads).
     Pixels { x: f32, y: f32 },

@@ -5,31 +5,10 @@
 //! (textures) those quads reference. Viz aggregates the frames of every
 //! surface into one and draws it.
 
-// The browser's IO thread checks what a renderer sends Viz with this
-// module's code (`CompositorFrameSinkMsg::check`): a panic in it ends every
-// tab. Each place that can says why it doesn't.
-#![warn(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unreachable
-)]
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::indexing_slicing,
-        clippy::panic,
-        clippy::unreachable,
-        reason = "tests"
-    )
-)]
-
 use std::sync::{Arc, Weak};
 
 use crate::BigBuffer;
+use crate::MaxWireLen;
 use crate::control_channel::{ChannelLink, send_over, to_browser};
 use base::numerics::saturated_cast;
 use gfx::{Color, RRectF, RectF, Size, Transform, Vector2dF};
@@ -43,7 +22,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_TEXTURE_SIZE: u32 = 8192;
 
 /// `viz::FrameSinkId`: identifies one frame producer (one cc instance).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct FrameSinkId {
     pub client_id: u32,
     pub sink_id: u32,
@@ -55,12 +34,12 @@ pub struct FrameSinkId {
 /// Allocated by the browser for each embedded surface so a compromised
 /// embedder cannot guess another client's surface or bind to a stale
 /// generation across a frame swap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, MaxWireLen)]
 pub struct EmbedToken(pub [u8; 16]);
 
 /// `viz::LocalSurfaceId`: bumped by the embedder whenever visual properties
 /// (size, scale) change, so Viz knows which frames match the current geometry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, MaxWireLen)]
 pub struct LocalSurfaceId {
     pub parent_sequence_number: u32,
     pub child_sequence_number: u32,
@@ -87,7 +66,7 @@ impl LocalSurfaceId {
 }
 
 /// `viz::SurfaceId`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct SurfaceId {
     pub frame_sink_id: FrameSinkId,
     pub local_surface_id: LocalSurfaceId,
@@ -102,7 +81,7 @@ pub struct SurfaceId {
 /// (newest preferred). When `start` names a different sink or token (such as a
 /// previous site's tab renderer kept during cross-site navigation), `start`
 /// serves as fallback while `end` has no matching active frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct SurfaceRange {
     pub start: Option<SurfaceId>,
     pub end: SurfaceId,
@@ -226,11 +205,11 @@ pub const MAX_ACTIVATION_DEADLINE_IN_FRAMES: u32 = 16;
 pub const MAX_ACTIVATION_DEPENDENCIES: usize = 64;
 
 /// `viz::ResourceId`, unique per frame sink.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct ResourceId(pub u64);
 
 /// Pixel layout of a [`TransferableResource`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum ResourceFormat {
     /// 8-bit RGBA, premultiplied alpha, sRGB-encoded (no linearisation).
     Rgba8Premul,
@@ -246,13 +225,13 @@ impl ResourceFormat {
 
 /// `gpu::Mailbox`: names a [`SharedImage`] across threads (and, once the
 /// renderer is its own process, processes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct Mailbox(pub u64);
 
 /// A GPU image its client made (`CompositorFrameSinkMsg::CreateSharedImage`;
 /// Chromium's `gpu::ClientSharedImage`), as a frame names it: by the
 /// client's number for it. Viz draws it as it is, with no pixels sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct SharedImage {
     pub mailbox: Mailbox,
 }
@@ -288,13 +267,14 @@ pub trait ContextLostObserver: Send + Sync {
 /// without one (no GPU, or software drawing) they live in CPU memory, the
 /// `Arc` standing in for the shared-memory region so handing a frame to
 /// Viz never copies them.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, MaxWireLen)]
 pub struct TransferableResource {
     pub id: ResourceId,
     pub size: Size,
     pub format: ResourceFormat,
     /// Tightly packed rows (`stride == size.width * bytes_per_pixel`);
     /// empty with a shared image.
+    #[wire_len(legacy_unbounded)]
     pub pixels: BigBuffer,
     pub shared_image: Option<SharedImage>,
 }
@@ -312,11 +292,11 @@ impl std::fmt::Debug for TransferableResource {
 }
 
 /// `viz::CompositorRenderPassId`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct RenderPassId(pub u64);
 
 /// `viz::SharedQuadState`: state shared by consecutive quads from one layer.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct SharedQuadState {
     /// Maps the quads' `rect`s, in the layer's content space, into the
     /// render pass's (target) space
@@ -357,7 +337,7 @@ impl Default for SharedQuadState {
 
 /// How a quad is combined with what is under it (`SkBlendMode`: those
 /// machopo draws with).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, MaxWireLen)]
 pub enum BlendMode {
     /// Over it (`kSrcOver`).
     #[default]
@@ -368,7 +348,7 @@ pub enum BlendMode {
 }
 
 /// `viz::DrawQuad` material.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub enum Material {
     /// `viz::SolidColorDrawQuad`.
     SolidColor { color: Color },
@@ -402,7 +382,7 @@ pub enum Material {
 /// `viz::DrawQuad`. `rect` is in its layer's content space, which its
 /// shared quad state's `quad_to_target_transform` maps into the render
 /// pass's.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct DrawQuad {
     pub rect: RectF,
     /// Index into [`CompositorRenderPass::shared_quad_state_list`].
@@ -412,23 +392,27 @@ pub struct DrawQuad {
 
 /// `viz::CompositorRenderPass`. Quads are ordered front-to-back, as in
 /// Chromium, so renderers draw them in reverse.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
 pub struct CompositorRenderPass {
     pub id: RenderPassId,
     pub output_rect: RectF,
     pub damage_rect: RectF,
+    #[wire_len(legacy_unbounded)]
     pub shared_quad_state_list: Vec<SharedQuadState>,
+    #[wire_len(legacy_unbounded)]
     pub quad_list: Vec<DrawQuad>,
     /// What the pass drew goes through these, one after the other, before
     /// a quad draws it (`CompositorRenderPass::filters`, cc's
     /// `FilterOperations`), in the pass's pixels: the compositor scales
     /// them into its space (Chromium's `filters_scale`). The root's are
     /// ignored.
+    #[wire_len(legacy_unbounded)]
     pub filters: Vec<FilterOperation>,
     /// Filters applied to what was already drawn behind a quad drawing this
     /// pass, inside [`Self::backdrop_filter_bounds`]
     /// (`CompositorRenderPass::backdrop_filters`), in the pass's pixels.
     /// The root's are ignored.
+    #[wire_len(legacy_unbounded)]
     pub backdrop_filters: Vec<FilterOperation>,
     /// The region in this pass's coordinate space where
     /// [`Self::backdrop_filters`] takes effect: the element's border box
@@ -439,7 +423,7 @@ pub struct CompositorRenderPass {
 
 /// `cc::FilterOperation`, those CSS `filter` makes: what a render pass drew
 /// (premultiplied) made into another image, the size of its texture.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub enum FilterOperation {
     /// Each color (not premultiplied, 0 to 1) through a 4×5 matrix, row by
     /// row, the last column added (`COLOR_MATRIX`: CSS's `brightness()`,
@@ -480,7 +464,7 @@ impl FilterOperation {
 pub const MAX_FILTERS: usize = 32;
 
 /// `viz::CompositorFrameMetadata`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
 pub struct CompositorFrameMetadata {
     pub device_scale_factor: f32,
     /// Monotonic per sink; lets the client match presentation feedback.
@@ -495,6 +479,7 @@ pub struct CompositorFrameMetadata {
     /// Child surfaces that must activate at or newer than the named
     /// `LocalSurfaceId` (within the same `EmbedToken`) before this frame
     /// activates (`viz::CompositorFrameMetadata::activation_dependencies`).
+    #[wire_len(legacy_unbounded)]
     pub activation_dependencies: Vec<SurfaceId>,
     /// Maximum `BeginFrame` ticks Viz waits for `activation_dependencies`
     /// before forcing activation (`0` activates immediately; default
@@ -521,7 +506,7 @@ impl Default for CompositorFrameMetadata {
 pub const MAX_HIT_TEST_REGIONS: usize = 1024;
 
 /// Bitmask of hit-test flags (`viz::HitTestRegionFlags`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct HitTestFlags(u8);
 
 impl HitTestFlags {
@@ -560,7 +545,7 @@ impl HitTestFlags {
 /// maps points from the child surface's physical pixel space into the parent
 /// surface's physical pixel space (same direction as
 /// [`SharedQuadState::quad_to_target_transform`]).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct HitTestRegion {
     pub surface_range: SurfaceRange,
     pub flags: HitTestFlags,
@@ -574,11 +559,12 @@ pub struct HitTestRegion {
 /// `regions` are ordered front-to-back (topmost child surface first). Omitted
 /// (`None` on [`CompositorFrame`]) when the frame has no hittable child
 /// surfaces.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct HitTestRegionList {
     pub flags: HitTestFlags,
     /// Bounds of this surface in its own physical pixel space.
     pub bounds: RectF,
+    #[wire_len(legacy_unbounded)]
     pub regions: Vec<HitTestRegion>,
 }
 
@@ -592,7 +578,7 @@ pub struct HitTestRegionList {
 /// `rect` is this region's visible area in its own physical pixel space;
 /// `transform` maps this region's physical pixel space to its immediate
 /// parent's physical pixel space (`Transform::IDENTITY` for the root).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct AggregatedHitTestRegion {
     pub frame_sink_id: FrameSinkId,
     pub flags: HitTestFlags,
@@ -603,14 +589,18 @@ pub struct AggregatedHitTestRegion {
 }
 
 /// `viz::CompositorFrame`. The last render pass is the root.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
 pub struct CompositorFrame {
+    #[wire_len(legacy_unbounded)]
     pub metadata: CompositorFrameMetadata,
+    #[wire_len(legacy_unbounded)]
     pub resource_list: Vec<TransferableResource>,
+    #[wire_len(legacy_unbounded)]
     pub render_pass_list: Vec<CompositorRenderPass>,
     /// Optional per-frame hit-test regions for embedded child surfaces; `None`
     /// when the frame embeds no hittable child surfaces. Boxed so frames
     /// without embedded surfaces pay only a single pointer width.
+    #[wire_len(legacy_unbounded)]
     pub hit_test: Option<Box<HitTestRegionList>>,
 }
 
@@ -925,12 +915,15 @@ impl CompositorFrame {
 }
 
 /// Client -> Viz (`viz.mojom.CompositorFrameSink`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
+#[wire_len(check_message_limit)]
 pub enum CompositorFrameSinkMsg {
     /// A frame, in answer to a `BeginFrame` (the browser's own UI submits
     /// without one).
+    /// @boundary size=legacy-unbounded; retain=viz-surface; auth=view-sinks
     SubmitCompositorFrame {
         local_surface_id: LocalSurfaceId,
+        #[wire_len(legacy_unbounded)]
         frame: CompositorFrame,
     },
     /// Whether the client wants `BeginFrame`s (`SetNeedsBeginFrame`): it has
@@ -951,9 +944,11 @@ pub enum CompositorFrameSinkMsg {
     /// into the message: the client's own buffer within a process, and a
     /// region of the channel's it drew in from a process of its own
     /// (which is its to draw in again when Viz lets the pixels go).
+    /// @boundary size=shared-buffer; retain=viz-surface; auth=view-sinks
     CreateSharedImage {
         mailbox: Mailbox,
         size: Size,
+        #[wire_len(legacy_unbounded)]
         pixels: crate::SharedBuffer,
     },
     /// The client is done with the shared image `mailbox`
@@ -993,7 +988,7 @@ pub const DEFAULT_BEGIN_FRAME_INTERVAL_MS: f64 = 1000.0 / 60.0;
 /// `viz::BeginFrameArgs`: a frame is due. Viz sends it to the clients that
 /// asked (`CompositorFrameSinkClient::OnBeginFrame`), and each answers with
 /// a frame or `DidNotProduceFrame` before it gets the next.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct BeginFrameArgs {
     /// Increases by one with every `BeginFrame` the source sends.
     pub sequence: u64,
@@ -1220,9 +1215,10 @@ enum Way {
 /// channel (`to_browser::FRAME_SINK`): the sink the browser bound that
 /// local root to, checked against the renderer's `ViewSinks` allowlist on
 /// the browser's IO thread.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
 pub struct ToSink {
     pub frame_sink_id: FrameSinkId,
+    #[wire_len(legacy_unbounded)]
     pub msg: CompositorFrameSinkMsg,
 }
 

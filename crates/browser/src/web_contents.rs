@@ -1719,6 +1719,10 @@ impl WebContents {
         match debug_url(&url) {
             Some(DebugUrl::GpuCrash) => {
                 tracing::warn!(url, "losing the GPU device");
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.viz.send(VizMsg::Display(DisplayMsg::LoseContext));
             }
             Some(DebugUrl::Crash) => {
@@ -3350,6 +3354,10 @@ impl WebContents {
             }
             if let Some(sink) = child_root.frame_sink_id {
                 hosts.revoke_all_embeds(child_root.renderer_id(), sink);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
             }
             if let Some(released) =
@@ -3433,6 +3441,10 @@ impl WebContents {
         if keep_drawn && self.sink_drawn {
             self.fallback_sink = Some(old_surface);
         } else {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(old_sink));
         }
         self.sink_drawn = false;
@@ -3440,6 +3452,10 @@ impl WebContents {
         // sink and strictly before `CreateLocalRoot` so the renderer's first
         // `SetNeedsBeginFrame` or `SubmitCompositorFrame` can never beat
         // `RegisterFrameSinkId` and be dropped by Viz.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             frame_sink_id,
             self.begin_frame_observer(),
@@ -4568,11 +4584,19 @@ impl WebContents {
             hosts.revoke_all_embeds(host.renderer_id(), sink);
             if let Some((parent_renderer, parent_sink)) = parent_embedder {
                 hosts.revoke_embed(parent_renderer, parent_sink, sink);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.viz.send(VizMsg::UnregisterFrameSinkHierarchy {
                     parent: parent_sink,
                     child: sink,
                 });
             }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
             self.viz_frame_tokens.remove(&sink);
         }
@@ -4912,6 +4936,10 @@ impl WebContents {
         // Register the subframe sink with Viz strictly before `CreateLocalRoot`
         // so the renderer's first `SetNeedsBeginFrame` or `SubmitCompositorFrame`
         // can never beat `RegisterFrameSinkId` and be dropped by Viz.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy unhandled send result"
+        )]
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             frame_sink_id,
             self.begin_frame_observer_for(&handle, frame_sink_id),
@@ -5068,6 +5096,10 @@ impl WebContents {
                     surface_id.frame_sink_id,
                     surface_id.local_surface_id.embed_token,
                 );
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.viz.send(VizMsg::RegisterFrameSinkHierarchy {
                     parent: embedder_sink,
                     child: surface_id.frame_sink_id,
@@ -5449,6 +5481,10 @@ impl WebContents {
     /// Viz forgets the sink shown in the tab's renderer's place, if one is.
     fn forget_fallback(&mut self) {
         if let Some(fallback) = self.fallback_sink.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = self
                 .viz
                 .send(VizMsg::InvalidateFrameSinkId(fallback.frame_sink_id));
@@ -7676,6 +7712,10 @@ impl WebContents {
         };
         let sender = handle.sender();
         let to_renderer: crate::ToRenderer = Arc::new(move |msg| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
             let _ = sender.send(None, msg);
         });
         let Some(key) = self.frame_tree.storage_key(node).cloned() else {
@@ -9184,11 +9224,19 @@ impl WebContents {
                     hosts.revoke_all_embeds(renderer, sink);
                     if let Some((parent_renderer, parent_sink)) = parent_embedder {
                         hosts.revoke_embed(parent_renderer, parent_sink, sink);
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
                         let _ = self.viz.send(VizMsg::UnregisterFrameSinkHierarchy {
                             parent: parent_sink,
                             child: sink,
                         });
                     }
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
                     let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
                     self.viz_frame_tokens.remove(&sink);
                 }
@@ -9244,6 +9292,10 @@ impl WebContents {
                 continue;
             }
             if let Some(sink) = child_root.frame_sink_id {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
             }
             if let Some(released) =
@@ -9300,6 +9352,10 @@ impl WebContents {
         let mut clean = true;
         for host_ref in local_roots {
             if let Some(sink) = host_ref.frame_sink_id {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
             }
             if let Some(mut host) =
@@ -9364,6 +9420,10 @@ impl WebContents {
         let proxies = self.frame_tree.all_proxies();
         for host_ref in local_roots {
             if let Some(sink) = host_ref.frame_sink_id {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
                 let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
             }
             let gave_up = hosts

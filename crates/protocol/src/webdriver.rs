@@ -28,6 +28,8 @@ use base::numerics::saturated_cast;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::MaxWireLen;
+
 /// The key of a web element reference (WebDriver's "web element
 /// identifier").
 pub const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
@@ -39,58 +41,87 @@ pub const WINDOW_KEY: &str = "window-fcc6-11e5-b4f8-330a88ab9d7f";
 pub const FRAME_KEY: &str = "frame-075b-4da1-b6ba-e579c2d3230a";
 
 /// A value in JSON's shape, with references apart.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub enum WebDriverValue {
     Null,
     Bool(bool),
     Number(f64),
-    String(String),
-    Array(Vec<WebDriverValue>),
+    String(#[wire_len(legacy_unbounded)] String),
+    Array(#[wire_len(legacy_unbounded)] Vec<WebDriverValue>),
     /// An object's properties, in order.
-    Object(Vec<(String, WebDriverValue)>),
+    Object(#[wire_len(legacy_unbounded)] Vec<(String, WebDriverValue)>),
     /// A web element reference: its id.
-    Element(String),
+    Element(#[wire_len(legacy_unbounded)] String),
     /// The tab's top-level window.
     Window,
     /// A child frame's window (a web frame reference): its frame's id.
-    Frame(String),
+    Frame(#[wire_len(legacy_unbounded)] String),
     /// From a renderer only: a child frame whose document is in another
     /// renderer, by the token its proxy has in the one that says so. The
     /// browser makes a [`WebDriverValue::Frame`] of it.
-    RemoteFrame(String),
+    RemoteFrame(#[wire_len(legacy_unbounded)] String),
 }
 
 /// What the renderer does for WebDriver, in a frame of the tab.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
+#[wire_len(check_message_limit)]
 pub enum WebDriverCommand {
     /// Execute Script (`is_async`: Execute Async Script): `body` as a
     /// function body, called with `args`; its result once it settles.
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
     ExecuteScript {
+        #[wire_len(legacy_unbounded)]
         body: String,
+        #[wire_len(legacy_unbounded)]
         args: Vec<WebDriverValue>,
         is_async: bool,
     },
     /// Find Element(s): the elements `value` picks, in tree order, among
     /// the document's descendants or `from`'s.
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
     FindElements {
         using: Locator,
+        #[wire_len(legacy_unbounded)]
         value: String,
+        #[wire_len(legacy_unbounded)]
         from: Option<String>,
     },
     /// Get Element Rect: `{x, y, width, height}`.
-    ElementRect { element: String },
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
+    ElementRect {
+        #[wire_len(legacy_unbounded)]
+        element: String,
+    },
     /// Get Element Tag Name.
-    ElementTagName { element: String },
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
+    ElementTagName {
+        #[wire_len(legacy_unbounded)]
+        element: String,
+    },
     /// Get Element Attribute: a string, or null.
-    ElementAttribute { element: String, name: String },
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
+    ElementAttribute {
+        #[wire_len(legacy_unbounded)]
+        element: String,
+        #[wire_len(legacy_unbounded)]
+        name: String,
+    },
     /// Get Element Property.
-    ElementProperty { element: String, name: String },
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
+    ElementProperty {
+        #[wire_len(legacy_unbounded)]
+        element: String,
+        #[wire_len(legacy_unbounded)]
+        name: String,
+    },
     /// Switch To Frame: the child frame `window[index]` is, or the iframe
     /// `element`'s, as a [`WebDriverValue::Frame`] (or `RemoteFrame`); with
     /// neither, the frame itself (`Window` for the renderer's top one), for
     /// checking it is still there.
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
     SwitchToFrame {
         index: Option<u16>,
+        #[wire_len(legacy_unbounded)]
         element: Option<String>,
     },
     /// Element Click's work before the click: scrolls the element into
@@ -101,14 +132,20 @@ pub enum WebDriverCommand {
     /// element's frame (outside it if the element is), the page not
     /// scrolled and what else would get a click not checked; "move target
     /// out of bounds" if the element has no box.
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
     ElementClickPoint {
+        #[wire_len(legacy_unbounded)]
         element: String,
         in_view_center_only: bool,
     },
     /// Take Element Screenshot's: scrolls the element into view;
     /// `{x, y, width, height}`, the part of it in the top-level viewport,
     /// in its CSS px.
-    ElementScreenshotRect { element: String },
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
+    ElementScreenshotRect {
+        #[wire_len(legacy_unbounded)]
+        element: String,
+    },
     /// Perform Actions' viewport: `{x, y, width, height}`, the frame's
     /// viewport, where it is in the top-level one (CSS px) and its size.
     FrameViewport,
@@ -118,14 +155,24 @@ pub enum WebDriverCommand {
     /// value). `true` if the driver types `text`'s keys; `false` if the
     /// page took it (a non-typeable control's value set to it); "unsupported
     /// operation" for a file input (machopo has no files).
-    ElementSendKeys { element: String, text: String },
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
+    ElementSendKeys {
+        #[wire_len(legacy_unbounded)]
+        element: String,
+        #[wire_len(legacy_unbounded)]
+        text: String,
+    },
     /// An automated check's (a scenario's; DevTools' `DOM.querySelector`
     /// and `DOM.getBoxModel`): the frame's document's first element
     /// matching `selector`, as `{text}` (its `textContent`) with `{x, y,
     /// width, height}`, the union of its border boxes in the top-level
     /// viewport (CSS px), if it has a box; `null` for none, or a selector
     /// that doesn't parse. Runs no script of the page's.
-    Probe { selector: String },
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
+    Probe {
+        #[wire_len(legacy_unbounded)]
+        selector: String,
+    },
     /// An automated check's: if the first element matching `selector` has
     /// a box whose center is out of the viewport, or out of an iframe
     /// around it, it is scrolled into view at the next main frame, as a
@@ -133,7 +180,11 @@ pub enum WebDriverCommand {
     /// in its frame, then each iframe around it in the frame around that,
     /// out to its renderer's top one. `null`: a `RequestVisualState` after
     /// it is answered once the frame showing the scroll has gone to Viz.
-    ScrollIntoViewIfNeeded { selector: String },
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
+    ScrollIntoViewIfNeeded {
+        #[wire_len(legacy_unbounded)]
+        selector: String,
+    },
     /// The browser's own, of the renderer a frame of another's is embedded
     /// in: `{x, y, width, height}`, where the viewport of the frame its
     /// proxy `remote` stands for is in this renderer's top one (CSS px),
@@ -141,16 +192,24 @@ pub enum WebDriverCommand {
     /// place a frame's renderer gives is in its own viewport; the browser
     /// moves it by each frame's around it (chromedriver adds up the frames'
     /// offsets likewise).
-    RemoteFrameViewport { remote: String },
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
+    RemoteFrameViewport {
+        #[wire_len(legacy_unbounded)]
+        remote: String,
+    },
     /// Element Clear: "invalid element state" unless the element is
     /// editable; scrolled into view, "element not interactable" unless its
     /// box is in the viewport then; emptied as WebDriver's "clear a
     /// resettable element" says (focus, `input`, `change`, blur).
-    ElementClear { element: String },
+    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::WebDriverReply; auth=browser->renderer
+    ElementClear {
+        #[wire_len(legacy_unbounded)]
+        element: String,
+    },
 }
 
 /// A location strategy machopo has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum Locator {
     /// `css selector`.
     Css,
@@ -176,9 +235,10 @@ impl Locator {
 }
 
 /// A WebDriver error, as the renderer or the browser answers it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct WebDriverError {
     pub kind: ErrorKind,
+    #[wire_len(legacy_unbounded)]
     pub message: String,
 }
 
@@ -192,7 +252,7 @@ impl WebDriverError {
 }
 
 /// The WebDriver errors machopo's work answers with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum ErrorKind {
     InvalidArgument,
     InvalidSelector,
