@@ -63,8 +63,8 @@ MIB = 1024 * 1024
 # The sizes and counts of the cases: large enough that an iteration takes
 # 10 ms or more (both browsers' `performance.now()` is 0.1 ms coarse)
 # and its time is the crossing's, not the page's own bookkeeping; small
-# enough that a run takes seconds (and below machopo's 64 MiB for one
-# message).
+# enough that a run takes seconds (and well below the 128 MiB a message
+# on machopo's channels may carry).
 FETCH_BYTES = 32 * MIB
 SCRIPT_BYTES = 8 * MIB
 MESSAGE_BYTES = 32 * MIB

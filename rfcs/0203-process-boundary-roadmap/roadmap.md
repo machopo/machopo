@@ -184,7 +184,7 @@ E3（與 E1 的 IndexedDB 編號一項皆無前置依賴，可提前單獨修）
 
 **K1**（已於 2026-12-13 在 [RFC 0204](../0204-process-boundary-checks/README.md) 完成，確認決定：`1A`、`2A`、`3A'`、`4A`、`5A+`）
 
-**K2**（第 1 階段的七題已於 2026-12-13 在 [RFC 0205](../0205-boundary-stress-suite/README.md) 確認；放在哪裡跑是 `README.md` 的「已決定的事項」第 16 條；第 2 到 4 階段的題目在 RFC 0205 的「待決定」；合併後或第一層結束前須於 macOS 與 Windows 各實跑一次 `test.py boundary` 補齊跨平台預期，見 `README.md` 第 21 條）
+**K2**（已於 2026-12-13 在 [RFC 0205](../0205-boundary-stress-suite/README.md) 完成，四個階段的決定在它的「已決定的事項」；放在哪裡跑是 `README.md` 的「已決定的事項」第 16 條；合併後或第一層結束前須於 macOS 與 Windows 各實跑一次 `test.py boundary` 補齊跨平台預期，見 `README.md` 第 21 條）
 
 - 套件放在哪一層：`cargo test` 裡（本機的伺服器加 headless 的 Browser）還是 `scripts/` 底下另外跑。看法：會吃幾 GiB 記憶體的放 `scripts/`，在有記憶體上限的環境裡跑；其他的進 `cargo test`。
 - 「Browser 長了多少」用什麼量（RSS 會被 allocator 留著的部分影響）。

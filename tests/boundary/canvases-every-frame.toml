@@ -1,4 +1,4 @@
-# Twenty-four canvases of 2048x2048 drawn every frame: about 256 MiB of
+# Twenty-four canvases of 2048x2048 drawn every frame: about 384 MiB of
 # pixels a frame for the browser's Viz, past what the renderer's channel
 # may have queued, so the renderer ends itself.
 page = "canvases-every-frame.html"

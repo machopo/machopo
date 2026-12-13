@@ -1,13 +1,13 @@
 # RFC 0205：process 邊界的壓力測試和基準
 
 - 開始日期：2026-12-12
-- 狀態：🚧 已排程：2026-12-13
+- 狀態：✅ 已完成：2026-12-13（驗收和做過的檢查在 [`progress.md`](progress.md)）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 K2（`roadmap.md` 的「軌道 K：讓規則可以檢查」）；和 K1（[RFC 0204](../0204-process-boundary-checks/README.md)）互不相依，可以同時做
 - 細節：無
 
 ## 摘要
 
-把 RFC 0203 盤點時用的實測頁面整理成一套固定的壓力測試，讓「守規矩的 renderer 不會被結束」「每一個請求都會結束」「Browser 替一個 renderer 留的不超過它的預算」「一個 renderer 不會讓另一個付代價」這幾個性質有會失敗的測試；寫下熱路徑的清單，把數得出來的效能寫成測試；加上兩種 fuzz 的對端和一個照表送違反訊息的假的 renderer；把 Browser 收 renderer 訊息的 fuzzer 放上每天的 CI。壓力測試和吞吐量在本機手動跑，計數和反面的測試在 `cargo test` 裡。這份不修任何一個現有的問題：現在會失敗的情境照它現在的結果記成預期，之後各份子 RFC 修好一個，就把那一筆拿掉。
+把 RFC 0203 盤點時用的實測頁面整理成一套固定的壓力測試，讓「守規矩的 renderer 不會被結束」「每一個請求都會結束」「Browser 替一個 renderer 留的不超過它的預算」「一個 renderer 不會讓另一個付代價」這幾個性質有會失敗的測試；寫下熱路徑的清單，把數得出來的效能寫成測試；加上兩種 fuzz 的對端和一個照表送違反訊息的假的 renderer；把 Browser 收 renderer 訊息的 fuzzer 放上每天的 CI。壓力測試和吞吐量在本機手動跑，計數和反面的測試在 `cargo test` 裡。這份不修任何一個現有的問題：現在會失敗的情境照它現在的結果記成預期，之後各份子 RFC 修好一個，就把那一筆拿掉。（例外是做的時候找到的兩個測試路上的記憶體增長，見「CI」。）
 
 ## 動機
 
@@ -36,7 +36,7 @@ RFC 0203 的「已決定的事項」第 7、8、9、16 條要靠這份：
 
 ### 預計解決的 `docs/limitations.md` 條目
 
-無（這份不改行為）。會更新 `docs/test-gaps.md` 的「缺少的工具和檢查」裡 Browser 的 fuzzer（上了每天的 CI）和「效能的回歸」這兩列；`ipc` 的五種檢查那一列照舊（等它分成獨立的 repo）。
+無（這份不改行為）。更新了 `docs/test-gaps.md` 的「缺少的工具和檢查」裡 Browser 的 fuzzer（上了每天的 CI）和「效能的回歸」這兩列，加了一列「Browser 裡比主人活得久的表」（第 4 階段找到的那一類，之後再查）；`ipc` 的五種檢查那一列照舊（等它分成獨立的 repo）。
 
 ## 設計概要
 
@@ -46,7 +46,8 @@ RFC 0203 的「已決定的事項」第 7、8、9、16 條要靠這份：
 - 一個情境是 `tests/` 底下新的 `boundary/` 裡的一個 TOML 檔和它的頁面：頁面向伺服器要它要的東西（很大的 body、很慢的 body、轉址、WebSocket），自己檢查頁面看得到的（「每個請求都有結果」），說它做完了；套件從外面看頁面看不到的（「沒有 renderer 被結束」「Browser 長得不超過門檻」「頁面還回答」），和情境記著的現在的結果比。
 - 熱路徑的測試像 `cargo test -p style` 裡數比對過幾個 selector 的那種：「載入一個 1 KiB 的 `<script>`，renderer 和 Browser 之間總共 N 則訊息、main thread 收到 M 個 task」，多了就失敗。
 - 什麼時候跑：RFC 0203 的每份子 RFC 每段結束時跑 `test.py boundary`；改到 Browser 處理 renderer 訊息的程式時跑相關的情境（和 WPT 一樣，改到哪裡跑哪裡）。熱路徑的計數和假的 renderer 的反面測試在 `cargo test` 裡，每次 push 的 CI 本來就跑。
-- 每天的 CI 多一個 job：Browser 收 renderer 訊息的 fuzzer。
+- `cargo test -p browser` 裡有一個假的 renderer（同一個 process 裡，替 renderer 送訊息、讀 Browser 送給它的），和一張違反檢查的表：之後的子 RFC 加一種檢查，就加一列。
+- 每天的 CI 多一個 job：Browser 收 renderer 訊息的兩個 fuzzer。
 
 ## 詳細設計
 
@@ -63,7 +64,7 @@ RFC 0203 的「已決定的事項」第 7、8、9、16 條要靠這份：
 
 ### renderer 為什麼不在了
 
-automation pipe 已經有 `Target.targetCrashed`，欄位也照 Chrome 有 `status` 和 `errorCode`，但 Browser 一律送 `"crashed"` 和 0（`shell` 的 `automation_session.rs`）。第 1 階段讓它帶上原因（「已決定的事項」第 2 條）：`status` 和 `errorCode` 照 Chrome 的 `base::GetTerminationStatus`（kill 的 `"killed"`、signal 和 Windows 上的其他結束碼是 `"crashed"`、POSIX 上非 0 結束碼的 `"abnormal"`，用完記憶體的 `"oom"`；POSIX 的 `waitpid` status 或 Windows 的結束碼），壞訊息的理由放在 machopo 才有的 `badMessageReason`；跨網站 iframe 的 target 也送（先 `targetCrashed`，再 `targetDestroyed`）。
+automation pipe 的 `Target.targetCrashed` 原本一律送 `"crashed"` 和 0（`shell` 的 `automation_session.rs`），現在帶上原因（「已決定的事項」第 2 條）：`status` 和 `errorCode` 照 Chrome 的 `base::GetTerminationStatus`（kill 的 `"killed"`、signal 和 Windows 上的其他結束碼是 `"crashed"`、POSIX 上非 0 結束碼的 `"abnormal"`，用完記憶體的 `"oom"`；POSIX 的 `waitpid` status 或 Windows 的結束碼），因為壞訊息結束的一律是 `"killed"`（renderer 看到通道被關，有時在 Browser 的 kill 之前自己先結束；Chromium 的 `ShutdownForBadMessage` 也是用 kill 的結束碼），理由放在 machopo 才有的 `badMessageReason`；跨網站 iframe 的 target 也送（先 `targetCrashed`，再 `targetDestroyed`）。
 
 這會動到 automation pipe 的 CDP 方法，所以要跑 `scripts/bench/` 底下量測工具的測試（`.claude/skills/machopo-benchmarks/SKILL.md`）。
 
@@ -75,17 +76,20 @@ automation pipe 已經有 `Target.targetCrashed`，欄位也照 Chrome 有 `stat
 
 ### 兩種 fuzz 的對端和假的 renderer
 
-- **守規矩的對端**：隨機但合法的頁面動作（建立、導覽、移除 iframe，開關 worker、port、WebSocket、IndexedDB），像 RFC 0203 順序那一輪的兩個壓力頁面；斷言沒有 renderer 被結束、頁面最後還會回答。它找的是性質 1 的反例，尤其是訊息交錯。
-- **被攻破的對端**：照 `RendererHostMsg` 的結構產生一串訊息（不是位元組的變異），從合法的開頭出發，能走到要好幾則合法訊息才到得了的狀態；斷言 Browser 不 panic、不超過預算。
-- **假的 renderer**：照一張表送「違反某個檢查」的訊息，斷言 Browser 用對的理由結束它。現在 `crates/browser/tests/it/renderer_process.rs` 已經有幾個寫死的（`rogue`），這裡改成表，讓 E1 和 A4 加反面測試時只加一列。
+- **守規矩的對端**（第 12 條）：一個頁面（`tests/boundary/pages/random-actions.html`）照 seed 排好 3000 步隨機但合法的動作（建立、導覽、移除 iframe，開關 worker、port、WebSocket、IndexedDB），斷言沒有 renderer 被結束、頁面最後還會回答。它找的是性質 1 的反例，尤其是訊息交錯。套件裡固定幾個 seed 是情境，`test.py boundary --explore N` 跑 N 個新的。做的時候找到一種新的誤殺（`SrcdocOfUnknownFrame`），留成情境。
+- **被攻破的對端**（第 11 條）：serde 的 `Deserializer` 從 fuzzer 的位元組照 `RendererHostMsg` 的定義產生訊息（不是位元組的變異），Browser 給過的 ID 大多照型別名和欄位名從表挑；每個輸入從 commit 了的一頁出發，能走到要好幾則合法訊息才到得了的狀態。第二個 cargo-fuzz 的 target `compromised_renderer`，斷言 Browser 不 panic。
+- **假的 renderer**（第 13 條）：同一個 process 裡的 harness（`crates/browser/tests/it/fake_renderer.rs`），一張表（`bad_messages.rs`）照列送「違反某個檢查」的訊息，斷言 Browser 用對的理由結束它（或回答了、之後還要成立的）。原本 `renderer_process.rs` 裡不需要真的 process 的幾個寫死的 `rogue` 搬進表，E1 和 A4 加反面測試時只加一列。
 
 ### CI
 
 只加一個：`.github/workflows/nightly.yml` 的 job 跑 `test.py browser fuzz`（第 14 條）。
 
 - 兩個 target（位元組解出來的訊息、被攻破的對端）同時跑，各用 2 核（libFuzzer 的 fork 模式）、各 30 分鐘。要的是 `crates/browser/fuzz/rust-toolchain.toml` 釘的 nightly 和 cargo-fuzz；`browser` 不依賴 V8，從頭建在開發機上 4 個 job 是 6 分鐘、在 runner 上 12 分鐘，3.6 GB，不放進快取。
-- 語料存在 Actions 的快取裡，一天天累積，不是每次從頭開始；每次存之前用 cargo-fuzz 的 `cmin` 縮。一小時的語料縮過是幾千份、合計幾百 KB（`progress.md`），比 `ci.yml` 的 debug 的快取小得多。（原本寫「長大之後用 `cmin` 縮」，2026-12-13 量了縮一次的時間，改成每次都縮。）
+- 語料存在 Actions 的快取裡，一天天累積，不是每次從頭開始；每次存之前用 cargo-fuzz 的 `cmin` 縮，縮一次兩個合計一兩分鐘以內，所以每次都縮。語料縮過是幾百到幾千份、合計幾百 KB 以內，比 `ci.yml` 的 debug 的快取小得多。
+- 成功時 log 裡印出每個 fuzzer 最後一行狀態（走到的邊、跑了幾個），看每天長多少。
 - 失敗時把輸入上傳成 artifact；修好時照現在的做法放進 `crates/browser/fuzz/regressions/`，由 `cargo test -p browser` 重放。
+
+決定跑多久之前讓兩個 fuzzer 各跑一小時，找到兩個隨輸入累積的記憶體增長，都在測試和 fuzzer 的路上：沒有通道的 renderer（`RendererLauncher::Detached`）結束時沒有像通道關掉的那樣放掉它在 partition 裡的東西（`RenderProcessHost::shutdown` 現在呼叫 `on_channel_closed`），和共用的測試伺服器記下每一個請求（`TestServer::forget_requests`）。同一類「表比主人活得久」的問題可能還有，記在 `docs/test-gaps.md`。
 
 `ci.yml` 不加 job：計數和反面的測試是 `cargo test`，跟著現有的 `cargo test --workspace` 跑。壓力測試、吞吐量和 `ipc` 的檢查不上 CI（RFC 0203 的「已決定的事項」第 16 條）。CI 的設定由使用者維護（`docs/testing.md` 的「CI」），這份只提出改動，由使用者合入。
 
@@ -93,11 +97,11 @@ automation pipe 已經有 `Target.targetCrashed`，欄位也照 Chrome 有 `stat
 
 這份本身就是測試，它自己要證明的是「測試會在該失敗的時候失敗」：
 
-- 每個情境的斷言做 mutation：把它對應的那一段程式弄壞（例如讓 Browser 不檢查 referrer 的長度），情境的結果要變。
+- 套件的工具（格式、預期的比對、標籤、記憶體、伺服器、seed）有不開瀏覽器的測試（`scripts/boundary/boundary_test.py`），並做 mutation；要開瀏覽器的部分由實際跑的情境抓。情境的預期本身是現在失敗的結果，修好時會變成意外的通過。
 - 預期結果檔：故意改錯一筆，`test.py boundary` 要報出來。
-- 看門狗：一個故意一直長的情境要在上限被結束。
-- 熱路徑的計數：每一個數字做 mutation（多送一則訊息），測試要失敗。
-- 動到 automation pipe 的 CDP，跑 `scripts/bench/` 的四個量測工具的測試。
+- 看門狗：一個故意一直長的頁面要在上限被結束。
+- 熱路徑的計數、假的 renderer 的表、產生器、`test.py` 跑 fuzzer 的方法：做 mutation（多送一則訊息、不拒絕、不從表挑、不縮語料），測試要失敗。
+- 動到 automation pipe 的 CDP 和 `MACHOPO_TRACE`，跑 `scripts/bench/` 的量測工具的測試。
 
 ### 分階段
 
@@ -106,7 +110,7 @@ automation pipe 已經有 `Target.targetCrashed`，欄位也照 Chrome 有 `stat
 3. **fuzz 的對端和假的 renderer**。
 4. **Browser 的 fuzzer 上 CI**：`nightly.yml` 的 job、語料的快取、失敗時的 artifact。
 
-第 4 階段和前三段沒有相依，可以先做或同時做。可以先做的原型：把 `probe4.py` 裡的一個情境（例如 `history.state` 那一個）改成第 1 階段的格式，看格式寫起來順不順。
+四段照順序做完（2026-12-13）。
 
 ## 缺點
 
@@ -115,6 +119,8 @@ automation pipe 已經有 `Target.targetCrashed`，欄位也照 Chrome 有 `stat
 - RSS 不等於 Browser 替 renderer 留的量：allocator 留著的、V8 的、GPU 的都在裡面，門檻只能抓大的長法；A1 做完時換成預算表的數字（「已決定的事項」第 3 條）。
 - 套件是 Python 寫的，和 `cargo test` 是兩套東西；寫情境的人要會兩邊。
 - 多一個要維護的東西：預期結果檔要跟著各份子 RFC 改。
+- 套件的預期只在 Linux 上量過；macOS 和 Windows 第一次跑時照量到的補。
+- 每天的 fuzzer 只跑 30 分鐘，runner 的核心比開發機慢（被攻破的對端兩天後走到的邊還不到開發機 10 分鐘的）；fork 模式的子 process 幾分鐘就換一個，跨輸入慢慢累積的記憶體看不出來。
 
 ## 理由和其他做法
 
@@ -157,7 +163,7 @@ automation pipe 已經有 `Target.targetCrashed`，欄位也照 Chrome 有 `stat
 12. **守規矩的對端是由 seed 決定的動作清單，固定幾個 seed 是情境，另有手動的探索模式**：頁面裡的產生器從 seed 先排好整份清單（哪個動作、對哪個物件、隔多久：建立、導覽、移除 iframe，開關 worker、port、WebSocket、IndexedDB），清單只由 seed 決定，不一定的只有它和 Browser 的交錯。套件裡 3 個 seed 是情境，照現在的格式斷言沒有 renderer 被結束、頁面最後還會回答；`test.py boundary --explore N` 跑 N 個新的 seed，印出結果和套件裡的 seed 記著的都不一樣的 seed（2026-12-13 做的時候改的：原本是印出失敗的，可是已知的 `DetachUnknownFrame` 讓三分之一的 seed 照樣失敗，新的錯會被埋在裡面）和每個 seed 做到清單的第幾個，最後是各種結果各有幾個；要留的寫成情境（`seed = …`）。探索模式不上 CI（一個 seed 十到二十秒，要啟動 machopo）。現在的 `object-churn`、`frame-churn` 不動。理由：套件的格式只多一個 `seed`，伺服器只多一種回報（做到清單的第幾步：做的時候發現頁面被結束之後問不到，只能在做的時候一路報給伺服器），失敗的 seed 就是重播要的全部，不用像 Grizzly 那樣存頁面和縮減；同一個 seed 重跑不保證再失敗（交錯和時間有關），這是隨機壓力的本質，記成限制。三家的對應（Chromium 的 Domato 和 DomatoLPM、Firefox 的 Grizzly 和不公開的 Domino；WebKit 只有 2004 年的 `Tools/mangleme`）都只看 crash，而且把收到壞訊息就結束 renderer 關掉（Chromium 的 `--disable-kill-after-bad-ipc`），沒有一家找守規矩的 renderer 被誤殺，所以沒有可照抄的。不選 coverage-guided（照 DomatoLPM 在完整的 browser 裡讓 libFuzzer 產生頁面）：machopo 沒有這個架子，renderer 在別的 process，coverage 收不回來，成本遠高。不選只有固定 seed：新的交錯只靠那 3 個碰到，探索模式只多一點程式。
 13. **假的 renderer 是同一個 process 裡、用 Rust 寫的表，和被攻破的對端共用 harness**：在 `crates/browser/tests/it/`，renderer 是 `RendererLauncher::Detached`，Browser 給過的 ID 記在第 11 條的那張表。每一列是名字、從哪個狀態開始（一開始、文件 commit 之後、有別的網站的 iframe 之後……）、一個從 Browser 給過的 ID 造出訊息的函式、預期的 `BadMessageReason`；一個測試跑完每一列，最後一起列出不對的。訊息走 `WebContents::deliver_from_renderer`，和從真的通道讀進來一樣經過 IO thread 那一層的檢查。現在子 process 的 rogue 裡不需要真的 process 的五種搬進表（另一個 loader 的 cookie、沒有 frame 的 storage area、兩種 blob URL、沒有 initiator 的請求）；通道自己拒絕的、Viz 的通道上的、記憶體用完的留在子 process，另一個 loader 的 cookie 也留一個，守「process 真的被結束、分頁顯示 renderer 不在了」那一段。理由：訊息有型別，協定改了編譯就不過；不開 process，快，機器忙時也穩；加一種反面測試是加一列。Chromium 的 `security_exploit_browsertest.cc` 幾乎一個 exploit 一個測試（144 個，只有 `BeginNavigationInvalidTransition` 在測試裡用 12 列的表），攔下真 renderer 的訊息改寫（`FrameHostInterceptor`）或直接叫 Browser 的實作（`PwnMessageHelper`），用 kill waiter 讀回 `BadMessageReason`；Firefox 沒找到這種測試；WebKit 一個 HTML 一個案例，預設不結束 process，比錯誤字串。不選子 process 的 rogue 改成表：每一列一個 process，而且每一種起始狀態要在子 process 裡寫一個等 ID 的函式（像現在的 `rogue_on_commit`）。不選一個案例一個測試：加一種要寫一個測試。不選資料檔加 `$loader` 這種預留位置：型別錯了跑起來才知道，替換要自己寫，只是換個地方寫。表只有 `RendererHostMsg`、只送到主 frame 的 local root；Viz 的通道和別的 local root 等要用的子 RFC 再加入口。
 14. **Browser 的 fuzzer 在 `nightly.yml` 的一個 job 裡，兩個 target 同時跑、各用 2 核（libFuzzer 的 fork 模式）、各 30 分鐘；語料存在 Actions 的快取，每次存之前都縮**（2026-12-13 確認）。
-    - 時間：在開發機上一個核心跑一小時（`progress.md` 的「第 4 階段之前：fuzzer 跑一小時（2026-12-13，Fedora 45，Ryzen AI 9 HX 370）」），兩個的邊到一小時都還在長（最後 30 分鐘 2.0% 和 2.6%），前 30 分鐘已經到一小時的 97% 到 98%；`ipc` 的四個幾分鐘就到頭。語料一天天累積，每天的時間疊上去。60 分鐘的話 job 約 80 分鐘，成為 nightly 最久的 job（現在最久的是 GC 的 fuzz，約 25 到 40 分鐘）；30 分鐘的 job 約 45 分鐘，看幾天 coverage 怎麼長再決定要不要加長，改的是 workflow 裡的一個數字。
+    - 時間：在開發機上一個核心跑一小時（`progress.md` 的「第 4 階段：Browser 的 fuzzer 上 CI」），兩個的邊到一小時都還在長（最後 30 分鐘 2.0% 和 2.6%），前 30 分鐘已經到一小時的 97% 到 98%；`ipc` 的四個幾分鐘就到頭。語料一天天累積，每天的時間疊上去。60 分鐘的話 job 約 80 分鐘，成為 nightly 最久的 job（現在最久的是 GC 的 fuzz，約 25 到 40 分鐘）；30 分鐘的 job 約 45 分鐘，看幾天 coverage 怎麼長再決定要不要加長，改的是 workflow 裡的一個數字。
     - fork 模式：子 process 最多跑 5 分鐘就換一個，跨輸入慢慢累積的記憶體到不了上限（這次找到的洩漏就是這種，記在 `progress.md`；這類問題之後另外查，見 `docs/test-gaps.md`）。libFuzzer 在 fork 模式預設不把記憶體用完和卡住當失敗，這裡打開（`-ignore_ooms=0`、`-ignore_timeouts=0`），單一輸入用完記憶體或卡住仍然是失敗。
     - 兩個都放：被攻破的對端走到的邊幾乎是另一個的兩倍（23.8k 比 12.8k），很多路只有從 commit 了的頁面出發才走得到。
     - 快取：一份放兩個 target 的語料（同一個 job），鍵是 `browser-fuzz-corpus-<run_id>-<run_attempt>`（重跑同一次 run 的 job 時 `run_id` 不變），用前綴 `browser-fuzz-corpus-` 讀最新存的一份；fuzzer 失敗也存；鍵裡不放程式碼的 hash：訊息的格式改了，舊的輸入照樣能當種子，縮的時候用不到的會被丟掉。7 天沒有讀被清掉時從空的開始，只是少了累積。

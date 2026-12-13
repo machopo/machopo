@@ -22,9 +22,13 @@
     python scripts/test.py ipc fuzz [--minutes M] | miri | models
                                        # the channels' core: its fuzzers (cargo-fuzz), its tests under Miri,
                                        # what its threads share under loom and shuttle
-    python scripts/test.py browser fuzz [--minutes M]
-                                       # the browser's side of a tab against whatever a renderer sends
+    python scripts/test.py browser fuzz [--minutes M] [--jobs N] [--side-by-side] [--shrink]
+                                       # the browser's side of a tab against whatever a renderer sends:
+                                       # bytes decoded, and messages made as their types say
                                        # (cargo-fuzz; nothing reaches the network)
+    python scripts/test.py boundary [SCENARIO ...] [--browser chrome] [--explore N]
+                                       # what pages do to the browser through their renderers:
+                                       # tests/boundary/'s scenarios against what each is expected to end with
 
 `matrix` and `fuzz` link the debug V8 (V8's `DCHECK`s), in a target directory
 of their own; `scenarios --window` needs a display and a GPU. `scenarios` is a

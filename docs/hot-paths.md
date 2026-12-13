@@ -12,14 +12,14 @@ renderer 和 Browser、Viz、network service 之間常走的路：一個子資�
 
 | slice | 在哪裡 | 數的是 |
 | --- | --- | --- |
-| `Send <訊息>` | `protocol` 的送訊息的地方：renderer 給 Browser 的（`BrowserSender`）、給 Viz 的（`CompositorFrameSinkSender`），Browser 給 renderer 的 main thread 的（`RendererSender`）、給 compositor 的（`CompositorSender`） | 一則訊息，在送的 thread 上 |
+| `Send <訊息>` | 送訊息的地方：renderer 給 Browser 的（`protocol` 的 `BrowserSender`）、給 Viz 的（`protocol` 的 `CompositorFrameSinkSender`），Browser 給 renderer 的 main thread 的（`renderer` 的 `RendererSender`）、給 compositor 的（`compositor` 的 `CompositorSender`） | 一則訊息，在送的 thread 上 |
 | `Receive <訊息>` | 每一條拿訊息來做事的 thread：Browser 的 IO thread（`IoThreadHost`，和 process 的通道的 `ChannelHost`）、UI thread（`BrowserView`）、Viz 的 thread；renderer 的 IO thread（`ChildHandler`）、main thread、compositor thread、worker 的 thread | 訊息經過的每一站：一則訊息有幾個 `Receive`，就交給了幾條 thread |
 | `SyncCall` | renderer 的 main thread（`MainThreadScheduler::sync_call_of`）和 worker 的 thread（`load_with_timeout`）停下來等 Browser 的回答 | 一次同步等 |
 | `ipc::Copy…` | `ipc` 複製訊息的位元組的每一處（`crates/ipc/README.md` 的「複製在 trace 裡」） | 一次複製和它的位元組數 |
 
 訊息的名字是它的 enum 和 variant（`protocol::message_name`，只在開了 trace 時算），所以 `Send RendererHostMsg::FetchResource` 一種一個名字，和 Chrome 的 trace 一個 mojo method 一個名字一樣。同步等的回答直接交給等著的 thread，不是一個 task，所以沒有 `Receive`。
 
-數不到的：`ipc` 以外的複製（renderer 把串流的 body 一段一段接起來、交給 script 的 `ArrayBuffer`，Viz 把 tile 的像素放進 GPU 的 staging buffer 的 `SharedImage::StageCopy`）；Browser 自己的 thread 之間的 task（IO thread 交給 network service 的 thread）；renderer 自己的 thread 之間不是訊息的交接（compositor 交給 main thread 的輸入事件）。mark 的時間照規格粗化到 100 µs，所以測試在 mark 和要數的事之間留幾 ms 的空檔，或把 mark 對齊到它所在的 main frame 的開頭。
+數不到的：`ipc` 以外的複製（renderer 把串流的 body 一段一段接起來、交給 script 的 `ArrayBuffer`，renderer 是 thread 時 Viz 把 tile 的像素放進 GPU 的 staging buffer 的 `SharedImage::StageCopy`：像素在 renderer 自己的記憶體裡，不經過 `ipc`；renderer 是 process 時這一次是 `ipc::CopyFromSharedBuffer`）；Browser 自己的 thread 之間的 task（IO thread 交給 network service 的 thread）；renderer 自己的 thread 之間不是訊息的交接（compositor 交給 main thread 的輸入事件）。mark 的時間照規格粗化到 100 µs，所以測試在 mark 和要數的事之間留幾 ms 的空檔，或把 mark 對齊到它所在的 main frame 的開頭。
 
 ## 子資源
 

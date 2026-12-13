@@ -11,6 +11,8 @@ README). A run of one ends with a set of tags, each a way it failed:
   `<status>` Chrome's termination status, `<reason>` machopo's
   `badMessageReason`);
 - `browser-memory`: the browser grew more than the scenario's limit;
+- `browser-files`: the browser had more files open than before the page
+  loaded, by more than the scenario's limit;
 - `browser-ended`: the browser ended before the scenario did;
 - `watchdog`: the harness ended the browser for the memory it had;
 - `page:<check>`: a check the page made failed, or never settled;

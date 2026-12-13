@@ -275,7 +275,7 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
 
 ## 待決定
 
-- 每一份子 RFC 裡面的做法（`roadmap.md` 的「每一份開始時要定的」），各份開始時列選項、確認（K1 已於 2026-12-13 在 [RFC 0204](../0204-process-boundary-checks/README.md) 完成；E3 已於 2026-12-13 在 [RFC 0206](../0206-cross-origin-data-filtering/README.md) 完成；K2 的第 1 階段同一天在 [RFC 0205](../0205-boundary-stress-suite/README.md) 確認）。
+- 每一份子 RFC 裡面的做法（`roadmap.md` 的「每一份開始時要定的」），各份開始時列選項、確認（K1 已於 2026-12-13 在 [RFC 0204](../0204-process-boundary-checks/README.md) 完成；E3 已於 2026-12-13 在 [RFC 0206](../0206-cross-origin-data-filtering/README.md) 完成；K2 同一天在 [RFC 0205](../0205-boundary-stress-suite/README.md) 完成）。
 - 盤點裡還沒查清楚的（`details.md` 的「還沒查的」）由相關的那一份開始時回答；`inventory.md` 裡只讀了程式的判定，由處理那一種訊息的那一份實測確認。
 
 ## 之後的可能

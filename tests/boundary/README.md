@@ -98,7 +98,7 @@ WebSockets and databases made, used and ended. The list is the seed's
 alone (each action, what it is done to, whether it waits after); only how
 it interleaves with the browser varies. At the end each frame of the frame
 page and each worker is to answer. The `random-actions-*` scenarios are
-three seeds of it; `--explore N` runs N new seeds, each as those run,
+four seeds of it (three chosen, one that `--explore` found); `--explore N` runs N new seeds, each as those run,
 expected to pass or to fail as one of those is expected to (a failure they
 record is no news), and prints the seeds that end otherwise, then how many
 ended each way. A seed that ends otherwise is kept as a scenario of its
