@@ -5,5 +5,11 @@
 page = "frame-churn.html"
 
 [expected]
-result = ["renderer-gone:page:killed:DetachUnknownFrame", "not-done"]
+result = [
+    ["renderer-gone:page:killed:DetachUnknownFrame", "not-done"],
+    ["renderer-gone:page:killed:SrcdocOfUnknownFrame", "not-done"],
+]
+intermittent = """which crossing comes first in the run's random page: a frame removed as
+it moves, or one its parent navigates as it moves back (4 and 3 of 7 runs
+on the ci build, 2026-12-13)"""
 limitation = "隔離"

@@ -4,6 +4,7 @@ format, how a run's tags are read and compared, and its server.
 Run as: python3 scripts/boundary/boundary_test.py
 """
 
+import dataclasses
 import os
 import socket
 import tempfile
@@ -13,6 +14,7 @@ import urllib.request
 import zlib
 from pathlib import Path
 
+import boundary
 import processes
 import suite
 from server import MIB, Server
@@ -49,6 +51,46 @@ class Format(unittest.TestCase):
                 scenario(f'page = "p.html"\n{wrong}')
         s = scenario('page = "p.html"\ntimeout = 2.5\nmemory_limit_mib = 512\nfiles_limit = 4000')
         self.assertEqual((s.timeout, s.memory_limit_mib, s.files_limit), (2.5, 512, 4000))
+
+    def test_a_seed_is_in_its_pages_url(self):
+        self.assertEqual(scenario('page = "p.html"').url_path(), "/pages/p.html")
+        s = scenario('page = "p.html"\nseed = 4294967295')
+        self.assertEqual(s.url_path(), "/pages/p.html?seed=4294967295")
+        for wrong in ["seed = -1", "seed = 4294967296", 'seed = "1"', "seed = 1.5"]:
+            with self.assertRaisesRegex(suite.ScenarioError, "`seed`", msg=wrong):
+                scenario(f'page = "p.html"\n{wrong}')
+
+    def test_new_seeds_run_as_the_scenarios_of_their_page_and_are_to_pass(self):
+        folder = Path(tempfile.mkdtemp())
+        (folder / "pages").mkdir()
+        (folder / "pages" / boundary.EXPLORED_PAGE).write_text("<!DOCTYPE html>", encoding="utf-8")
+        (folder / "pages" / "p.html").write_text("<!DOCTYPE html>", encoding="utf-8")
+        (folder / "a.toml").write_text('page = "p.html"', encoding="utf-8")
+        (folder / "b.toml").write_text(f'page = "{boundary.EXPLORED_PAGE}"\nseed = 1\ntimeout = 90\n'
+                                       'memory_limit_mib = 200\n[expected]\nresult = ["not-done"]\n'
+                                       'limitation = "網路"', encoding="utf-8")
+        kept = suite.scenarios([], folder)
+        explored = boundary.explored(2, kept, iter([7, 8, 9]))
+        self.assertEqual([(s.name, s.seed, s.page) for s in explored],
+                         [("explored-seed-7", 7, boundary.EXPLORED_PAGE), ("explored-seed-8", 8, boundary.EXPLORED_PAGE)])
+        self.assertEqual({(s.timeout, s.memory_limit_mib) for s in explored}, {(90, 200)})
+        # Each is to pass, or to fail as a kept one is expected to.
+        expected = explored[0].expected
+        self.assertEqual(expected.results, (frozenset(), frozenset({"not-done"})))
+        self.assertEqual(expected.limitation, "網路")
+        self.assertTrue(expected.intermittent)
+        self.assertFalse(expected.allows(frozenset({"browser-memory"})))
+        self.assertEqual(len({s.seed for s in boundary.explored(20, kept)}), 20)
+        with self.assertRaisesRegex(suite.ScenarioError, "no scenario of"):
+            boundary.explored(1, kept[:1])
+        # Where the kept ones pass, so are the new ones to.
+        passing = [dataclasses.replace(kept[1], expected=suite.Expectation())]
+        self.assertEqual(boundary.explored(1, passing)[0].expected, suite.Expectation())
+
+    def test_the_seeds_endings_are_counted(self):
+        outcomes = [suite.Outcome(frozenset()), suite.Outcome(frozenset({"not-done", "watchdog"})),
+                    suite.Outcome(frozenset()), suite.Outcome(frozenset({"browser-memory"}))]
+        self.assertEqual(boundary.endings(outcomes), ["2 pass", "1 browser-memory", "1 not-done, watchdog"])
 
     def test_an_expected_failure_names_its_section_of_the_limitations(self):
         failing = 'page = "p.html"\n[expected]\nresult = ["browser-memory"]\n'
@@ -314,6 +356,18 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(self.server.snapshot().done)
         self.server.reset()
         self.assertEqual(self.server.snapshot().checks, {})
+
+    def test_the_furthest_step_a_page_started_is_kept(self):
+        self.server.reset()
+        self.assertIsNone(self.server.snapshot().step)
+        self.get("/report?step=5&of=1000&action=frame")
+        # Reports may arrive out of order.
+        self.get("/report?step=3&of=1000&action=socket")
+        self.assertEqual(self.server.snapshot().step, (5, 1000, "frame"))
+        self.get("/report?step=12&of=1000&action=removeFrame")
+        self.assertEqual(self.server.snapshot().step, (12, 1000, "removeFrame"))
+        self.server.reset()
+        self.assertIsNone(self.server.snapshot().step)
 
 
 if __name__ == "__main__":

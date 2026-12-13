@@ -1,0 +1,112 @@
+# Step 3b's mutants: the generator (what it picks from what the browser
+# gave, by type and by field; the URLs and origins it makes; what it
+# leaves out; how deep it goes) and the compromised renderer's harness
+# (each step of an input).
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "message_generator::", "compromised_renderer_fuzz::"]
+timeout = 1500
+
+[[mutant]]
+name = "nothing the browser gave is picked"
+file = "crates/browser/tests/it/message_generator.rs"
+from = """        (n > 0 && !self.byte().is_multiple_of(4)).then(|| self.below(n))"""
+to = """        (n > 0 && false && !self.byte().is_multiple_of(4)).then(|| self.below(n))"""
+
+[[mutant]]
+name = "what the browser gave is picked every time"
+file = "crates/browser/tests/it/message_generator.rs"
+from = """        (n > 0 && !self.byte().is_multiple_of(4)).then(|| self.below(n))"""
+to = """        (n > 0).then(|| self.below(n))"""
+
+[[mutant]]
+name = "a token isn't picked from the browser's"
+file = "crates/browser/tests/it/message_generator.rs"
+from = """        let token = self.given(given.len()).map(|i| given[i]);"""
+to = """        let token = self.given(given.len()).map(|_| [0; 16]);"""
+
+[[mutant]]
+name = "a token picked isn't what the newtype is made of"
+file = "crates/browser/tests/it/message_generator.rs"
+from = """        if len == 16
+            && let Some(token) = self.token.take()"""
+to = """        if len == 17
+            && let Some(token) = self.token.take()"""
+
+[[mutant]]
+name = "a field named as a URL is any string"
+file = "crates/browser/tests/it/message_generator.rs"
+from = """        if name.contains("url") || ["referrer", "href", "src"].contains(&name) {"""
+to = """        if false {"""
+
+[[mutant]]
+name = "no URL is a blob URL of the page's origin"
+file = "crates/browser/tests/it/message_generator.rs"
+from = """                4 => format!("blob:{origin}/{word}"),"""
+to = """                4 => format!("blob:{word}"),"""
+
+[[mutant]]
+name = "a field named as an origin is any string"
+file = "crates/browser/tests/it/message_generator.rs"
+from = """        } else if name.contains("origin") || name == "initiator" {"""
+to = """        } else if false {"""
+
+[[mutant]]
+name = "a struct's fields are named as the struct is"
+file = "crates/browser/tests/it/message_generator.rs"
+from = """            Some(fields) => fields.get(self.at).copied(),"""
+to = """            Some(_) => self.generator.name,"""
+
+[[mutant]]
+name = "a sequence's numbers aren't named as it is"
+file = "crates/browser/tests/it/message_generator.rs"
+from = """                let name = self.name;
+                let value = self.nested(name, |generator| {
+                    visitor.visit_seq(Parts::new(generator, len, None))"""
+to = """                let name = None;
+                let value = self.nested(name, |generator| {
+                    visitor.visit_seq(Parts::new(generator, len, None))"""
+
+[[mutant]]
+name = "the choice a value failed in isn't left out"
+file = "crates/browser/tests/it/message_generator.rs"
+from = """                left_out.insert(innermost);"""
+to = """                let _ = innermost;"""
+
+[[mutant]]
+name = "a choice left out is made anyway"
+file = "crates/browser/tests/it/message_generator.rs"
+from = """        (n > 0 && self.depth < MAX_DEPTH && !self.left_out.contains(&choice)).then_some((choice, n))"""
+to = """        (n > 0 && self.depth < MAX_DEPTH).then_some((choice, n))"""
+
+[[mutant]]
+name = "values nest past the limit"
+file = "crates/browser/tests/it/message_generator.rs"
+from = """        (n > 0 && self.depth < MAX_DEPTH && !self.left_out.contains(&choice)).then_some((choice, n))"""
+to = """        (n > 0 && self.depth < MAX_DEPTH * 4 && !self.left_out.contains(&choice)).then_some((choice, n))"""
+
+[[mutant]]
+name = "the page isn't committed again"
+file = "crates/browser/tests/it/compromised_renderer_fuzz.rs"
+from = """                if renderer.commit(&page, COMMIT).is_some() {
+                    outcome.committed += 1;"""
+to = """                if renderer.web_contents.is_crashed() {
+                    outcome.committed += 1;"""
+
+[[mutant]]
+name = "the browser navigates nowhere"
+file = "crates/browser/tests/it/compromised_renderer_fuzz.rs"
+from = """                renderer.navigate(url(bytes, &context));"""
+to = """                let _ = url(bytes, &context);"""
+
+[[mutant]]
+name = "the renderer doesn't go"
+file = "crates/browser/tests/it/compromised_renderer_fuzz.rs"
+from = """            14 => renderer.gone(),"""
+to = """            14 => {}"""
+
+[[mutant]]
+name = "the renderer sends nothing"
+file = "crates/browser/tests/it/compromised_renderer_fuzz.rs"
+from = """                    outcome.sent += 1;
+                    renderer.send(msg);"""
+to = """                    outcome.sent += 1;
+                    drop(msg);"""

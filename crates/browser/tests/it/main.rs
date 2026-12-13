@@ -9,13 +9,17 @@
     reason = "tests"
 )]
 
+mod bad_messages;
+mod compromised_renderer_fuzz;
 mod cookies;
 mod cross_origin_embedder_policy;
 mod cross_origin_isolation;
 mod cross_origin_opener_policy;
 mod devtools_session;
 mod dom_storage;
+mod fake_renderer;
 mod loaders;
+mod message_generator;
 mod multi_local_root;
 mod navigation;
 mod origin_agent_cluster;

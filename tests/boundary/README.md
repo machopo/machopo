@@ -9,6 +9,7 @@ page is in `pages/`. Run them with:
 python3 scripts/test.py boundary                    # all of them
 python3 scripts/test.py boundary image              # names containing "image"
 python3 scripts/test.py boundary --browser chrome   # in Chrome for Testing, as a reference
+python3 scripts/test.py boundary --explore 20       # 20 new seeds of the random actions
 python3 scripts/boundary/boundary_test.py           # the harness's own tests
 ```
 
@@ -42,6 +43,7 @@ A run ends with a set of tags, each a way it failed; none is a pass:
 ```toml
 # What the page does, and why it is here: a comment is the place.
 page = "image-over-a-message.html"   # in pages/
+seed = 7                             # for a page that makes a list of actions from one (`?seed=7`)
 timeout = 60                         # seconds for the page to be done (default 60)
 memory_limit_mib = 128               # how much the browser may grow (default 128); say why if more
 files_limit = 256                    # how many more files it may have open (default 256)
@@ -86,6 +88,25 @@ result = ["renderer-gone:page:oom"]
 - **Passing in Chrome**: a new scenario runs in Chrome too
   (`--browser chrome`), where it is to pass: a scenario Chrome fails says
   in a comment why it stays.
+
+## Random actions
+
+`pages/random-actions.html` takes, from its seed, three thousand of the
+actions a page that keeps to the rules may take: frames of both sites
+made, navigated, removed and sent messages and ports; workers, ports,
+WebSockets and databases made, used and ended. The list is the seed's
+alone (each action, what it is done to, whether it waits after); only how
+it interleaves with the browser varies. At the end each frame of the frame
+page and each worker is to answer. The `random-actions-*` scenarios are
+three seeds of it; `--explore N` runs N new seeds, each as those run,
+expected to pass or to fail as one of those is expected to (a failure they
+record is no news), and prints the seeds that end otherwise, then how many
+ended each way. A seed that ends otherwise is kept as a scenario of its
+own, with its seed and how it fails now. A run's
+notes say how far the list got (`the page's list got to step I of N`):
+its actions' messages go on after the step that sent them, so it is where
+to look from. A seed that failed may pass when run again, as the
+interleaving is the run's.
 
 ## A page
 

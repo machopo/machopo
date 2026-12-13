@@ -165,7 +165,7 @@ def run(scenario: suite.Scenario, kind: str, binary: Path | None, server: Server
             start = browser.memory(pids) or 0
             start_files = browser.open_files(pids)
             peak_before = processes.peak_memory(browser.pid) if kind == "machopo" else None
-            pipe.call("Page.navigate", {"url": server.url(f"/pages/{scenario.page}")}, session)
+            pipe.call("Page.navigate", {"url": server.url(scenario.url_path())}, session)
             samples: list[int] = []
             renderer_samples: list[int] = []
             fds: list[int] = []
@@ -232,6 +232,9 @@ def run(scenario: suite.Scenario, kind: str, binary: Path | None, server: Server
                 if state != "pass":
                     tags.add(f"page:{name}")
                     notes.append(f"{name}: {detail or state}")
+            if reports.step is not None:
+                step, of, action = reports.step
+                notes.append(f"the page's list got to step {step} of {of} ({action})")
             notes.extend(reports.events)
             notes.extend(f"the page threw: {text}" + (f" ({count} times)" if count > 1 else "")
                          for text, count in reports.errors.items())

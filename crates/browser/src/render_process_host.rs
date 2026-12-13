@@ -1971,14 +1971,23 @@ impl RenderProcessHost {
             .and_then(|(_, receiver)| receiver.reply_for_testing(request_id))
     }
 
-    /// Drains queued browser -> renderer messages on a detached renderer.
-    #[cfg(test)]
+    /// Drains queued browser -> renderer messages on a detached renderer:
+    /// what its tests and fuzzers, which speak for it, answer.
     pub(crate) fn drain_detached_messages_for_testing(
         &self,
     ) -> Vec<(Option<LocalFrameToken>, RendererMsg)> {
         self.detached
             .as_ref()
             .map(|(_, receiver)| receiver.drain_browser_messages_for_testing())
+            .unwrap_or_default()
+    }
+
+    /// Takes the answers to sync calls queued on a detached renderer, which
+    /// no thread waited for.
+    pub(crate) fn take_detached_replies_for_testing(&self) -> Vec<RendererMsg> {
+        self.detached
+            .as_ref()
+            .map(|(_, receiver)| receiver.take_replies_for_testing())
             .unwrap_or_default()
     }
 

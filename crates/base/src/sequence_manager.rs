@@ -453,6 +453,14 @@ impl<S: Spec> SequenceManager<S> {
         }
     }
 
+    /// The answers no call has waited for yet, taken, by number: for a
+    /// test that stands in for the threads that would wait.
+    pub fn take_replies(&self) -> Vec<(u64, S::Reply)> {
+        let mut replies: Vec<_> = self.lock().replies.drain().collect();
+        replies.sort_unstable_by_key(|(id, _)| *id);
+        replies
+    }
+
     /// The answer to the call numbered `id` ([`sync_wait`](Self::sync_wait)),
     /// for that call alone.
     pub fn post_reply(&self, id: u64, reply: S::Reply) -> Result<(), Closed> {
@@ -711,6 +719,23 @@ mod tests {
         manager.with_extra(|extra| extra.give_up = false);
         manager.close();
         assert_eq!(manager.sync_wait(9, |extra| extra.give_up), None);
+    }
+
+    /// Answers no call waited for are taken all at once, by number, the
+    /// tasks staying queued; a call then has none to take.
+    #[test]
+    fn answers_no_call_waited_for_are_taken_by_number() {
+        let manager = SequenceManager::<Test>::default();
+        manager.post(Queue::A, 1).unwrap();
+        manager.post_reply(8, "eight").unwrap();
+        manager.post_reply(7, "seven").unwrap();
+        assert_eq!(manager.take_replies(), [(7, "seven"), (8, "eight")]);
+        assert_eq!(manager.take_replies(), []);
+        assert_eq!(drain(&manager), [1]);
+        manager.post_reply(7, "again").unwrap();
+        assert_eq!(manager.take_replies(), [(7, "again")]);
+        manager.close();
+        assert_eq!(manager.sync_wait(7, |extra| extra.give_up), None);
     }
 
     /// Tasks taken out of a queue come in order, the rest staying in

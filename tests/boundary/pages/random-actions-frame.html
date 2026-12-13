@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<title>A frame of the random actions</title>
+<body>
+<script>
+// Answers a ping with the step it was loaded at (its query), and each
+// message on a port it is sent; keeps a worker of its own.
+const worker = new Worker('random-actions-worker.js');
+worker.onmessage = () => {};
+addEventListener('message', event => {
+  if (event.data === 'ping') parent.postMessage('pong ' + location.search.slice(1), '*');
+  const port = event.ports && event.ports[0];
+  if (port) port.onmessage = message => port.postMessage(message.data);
+});
+</script>

@@ -1,0 +1,19 @@
+# Three thousand actions a page that keeps to the rules may take, from
+# seed 1: frames of both sites made, navigated, removed and sent messages
+# and ports, workers, ports, WebSockets and databases made, used and ended
+# (the page has the list). No renderer is ended for what it sends, and
+# each frame and worker still answers at the end. `test.py boundary
+# --explore N` runs new seeds; one that ends otherwise is kept as a
+# scenario like this, with its seed.
+page = "random-actions.html"
+seed = 1
+# Frames, workers and sockets made and ended by the hundred cost the
+# browser some files (Chrome has 740 to 790 more open here).
+files_limit = 1024
+
+# A frame navigated to the other site and removed while it moves: the
+# browser no longer knows the frame the detach names (the same as
+# frame-churn), here a little past step 1100.
+[expected]
+result = ["renderer-gone:page:killed:DetachUnknownFrame", "not-done"]
+limitation = "隔離"

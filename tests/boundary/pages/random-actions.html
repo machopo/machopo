@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<title>Random actions</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+// What a page that keeps to the rules may do, at random: frames of this
+// site and the other made, navigated, removed and sent messages (and
+// ports); workers started, sent messages and ports, ended; ports made,
+// sent, closed; WebSockets opened, sent to, closed; databases opened,
+// written, closed, deleted. The list of actions is the seed's alone
+// (`?seed=`): each step's action, what it is done to (by its place among
+// those of its kind, which only the steps before change) and whether it
+// waits after (not at all, for the next task, or some milliseconds). Only
+// how they interleave with the browser varies from run to run.
+
+const seed = Number(new URLSearchParams(location.search).get('seed'));
+const STEPS = 3000;
+
+// mulberry32: a number below `n`, the next of the seed's.
+function numbers(seed) {
+  let state = seed >>> 0;
+  return n => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) % n;
+  };
+}
+
+// Each kind's objects, in the order made; an action that removes one
+// takes it out at once, so the places are the steps', not the browser's.
+const iframes = [], workers = [], ports = [], sockets = [], databases = [];
+const MOST = { iframes: 6, workers: 8, ports: 16, sockets: 6, databases: 4 };
+const at = (list, which) => list.length ? list[which % list.length] : undefined;
+const take = (list, which) => list.length ? list.splice(which % list.length, 1)[0] : undefined;
+
+// Where a frame is made at or navigated to: the frame page, of this site
+// or the other (which answers a ping with the step it was loaded at), or
+// a page without a script.
+const FRAME = '/pages/random-actions-frame.html';
+const frameUrl = (how, step) =>
+  [FRAME, OTHER + FRAME, 'about:blank', OTHER + '/tiny'][how % 4] + (how % 4 === 2 ? '' : '?' + step);
+// The answer a frame loaded at `url` gives, if it gives one.
+const answer = (how, step) => (how % 4 < 2 ? 'pong ' + step : null);
+
+const ACTIONS = {
+  frame(which, how, step) {
+    if (iframes.length >= MOST.iframes) return;
+    const element = document.createElement('iframe');
+    element.src = frameUrl(how, step);
+    document.body.append(element);
+    iframes.push({ element, answer: answer(how, step) });
+  },
+  navigateFrame(which, how, step) {
+    const frame = at(iframes, which);
+    if (!frame) return;
+    frame.element.src = frameUrl(how, step);
+    frame.answer = answer(how, step);
+  },
+  removeFrame(which) {
+    take(iframes, which)?.element.remove();
+  },
+  messageFrame(which, how, step) {
+    const frame = at(iframes, which);
+    const port = how % 2 ? take(ports, how) : undefined;
+    frame?.element.contentWindow?.postMessage({ step }, '*', port ? [port] : []);
+  },
+  worker() {
+    if (workers.length >= MOST.workers) return;
+    const worker = new Worker('random-actions-worker.js');
+    worker.onmessage = () => {};
+    workers.push(worker);
+  },
+  endWorker(which) {
+    take(workers, which)?.terminate();
+  },
+  messageWorker(which, how) {
+    const worker = at(workers, which);
+    const port = how % 2 ? take(ports, how) : undefined;
+    worker?.postMessage(new Uint8Array(how % 4096), port ? [port] : []);
+  },
+  channel(which, how) {
+    if (ports.length + 2 > MOST.ports) return;
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => {};
+    channel.port2.onmessage = () => {};
+    channel.port1.postMessage(how);
+    ports.push(channel.port1, channel.port2);
+  },
+  messagePort(which, how) {
+    at(ports, which)?.postMessage(new Uint8Array(how % 1024));
+  },
+  closePort(which) {
+    take(ports, which)?.close();
+  },
+  socket(which, how) {
+    if (sockets.length >= MOST.sockets) return;
+    const socket = new WebSocket('ws://' + location.host + '/ws?mib=0.001&count=' + (how % 3));
+    socket.onmessage = () => {};
+    socket.onerror = () => {};
+    sockets.push(socket);
+  },
+  sendSocket(which, how) {
+    try {
+      at(sockets, which)?.send(new Uint8Array(how % 2048));
+    } catch {}
+  },
+  closeSocket(which) {
+    take(sockets, which)?.close();
+  },
+  database(which, how) {
+    if (databases.length >= MOST.databases) return;
+    const entry = { db: null, closed: false };
+    const request = indexedDB.open('random' + (how % 3));
+    request.onupgradeneeded = () => request.result.createObjectStore('s');
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => db.close();
+      if (entry.closed) db.close();
+      else entry.db = db;
+    };
+    request.onerror = event => event.preventDefault();
+    request.onblocked = () => {};
+    databases.push(entry);
+  },
+  write(which, how, step) {
+    const entry = at(databases, which);
+    try {
+      const transaction = entry?.db?.transaction('s', 'readwrite');
+      transaction?.objectStore('s').put(step, how % 8);
+      if (transaction && how % 5 === 0) transaction.abort();
+    } catch {}
+  },
+  closeDatabase(which) {
+    const entry = take(databases, which);
+    if (!entry) return;
+    entry.closed = true;
+    entry.db?.close();
+  },
+  deleteDatabase(which, how) {
+    const request = indexedDB.deleteDatabase('random' + (how % 3));
+    request.onerror = event => event.preventDefault();
+    request.onblocked = () => {};
+  },
+};
+
+// The whole list, made before the first step.
+const names = Object.keys(ACTIONS);
+const random = numbers(seed);
+// Whether to wait after a step: 0 not at all (the next is in the same
+// task), 1 and 2 for the next task, 3 some milliseconds.
+const list = Array.from({ length: STEPS }, () => ({
+  action: names[random(names.length)],
+  which: random(1 << 16),
+  how: random(1 << 16),
+  pause: random(4),
+  ms: random(20),
+}));
+
+// The step the page has got to, told to the server with one report at a
+// time: the actions' messages go on after the step that sent them, so the
+// step a renderer went at is where to look from, not exactly which.
+let current = 0;
+let reported = -1;
+let reporting = false;
+async function tellStep(step) {
+  if (reporting) return;
+  reporting = true;
+  while (reported < step) {
+    reported = step;
+    await report('step=' + step + '&of=' + list.length + '&action=' + list[step].action);
+    step = current;
+  }
+  reporting = false;
+}
+
+// Whether `target` answers a ping with `want`, asked again every 100 ms
+// (a frame still loading misses some); `answers` is where its answers
+// come (the frames': this window).
+function pinged(target, want, answers = target) {
+  return new Promise(resolve => {
+    const listener = event => {
+      if (event.data === want) {
+        answers.removeEventListener('message', listener);
+        clearInterval(timer);
+        resolve(want);
+      }
+    };
+    answers.addEventListener('message', listener);
+    const ping = () => (answers === target ? target.postMessage('ping') : target.postMessage('ping', '*'));
+    const timer = setInterval(ping, 100);
+    ping();
+  });
+}
+
+(async () => {
+  for (let step = 0; step < list.length; step++) {
+    const { action, which, how, pause, ms } = list[step];
+    current = step;
+    tellStep(step);
+    try {
+      ACTIONS[action](which, how, step);
+    } catch (error) {
+      report('error=' + encodeURIComponent(action + ': ' + error));
+    }
+    if (pause === 3) await sleep(ms);
+    else if (pause) await sleep(0);
+  }
+  await sleep(1000);
+  // Every renderer still answers: each frame of the frame page (of this
+  // site and the other), each worker.
+  const answering = iframes.filter(frame => frame.answer);
+  await expect('every frame answers',
+    Promise.all(answering.map(frame => pinged(frame.element.contentWindow, frame.answer, window)))
+      .then(answers => answers.length + ' answered'),
+    answering.length + ' answered');
+  await expect('every worker answers',
+    Promise.all(workers.map(worker => pinged(worker, 'pong'))).then(answers => answers.length + ' answered'),
+    workers.length + ' answered');
+  // And the browser's services this page uses.
+  await expect('a fetch and a database afterwards', fetch('/tiny').then(response => response.text()).then(() =>
+    new Promise(resolve => {
+      const request = indexedDB.open('afterwards');
+      request.onsuccess = () => resolve('both');
+      request.onerror = () => resolve('no database');
+    })), 'both');
+  done();
+})();
+</script>

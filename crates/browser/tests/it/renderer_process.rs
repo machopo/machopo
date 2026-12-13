@@ -56,55 +56,6 @@ fn child() {
             };
             let _ = link.send(to_browser::HOST, &cookie);
         }),
-        // A storage area of a frame the browser's tree hasn't (one it made
-        // up): the browser is to answer, as for a frame that has gone, and
-        // it ends with `ANSWERED_NONE` once it hears so (else it waits on,
-        // and ends by its timeout).
-        Some("a storage area of no frame") => rogue_answered(),
-        // Once the browser gave its page's document a loader: a blob URL of
-        // another site, which that document would be of; one of the page's
-        // origin that another renderer has (`TAKEN_BLOB_URL`).
-        Some(role @ ("another site's blob URL" | "another renderer's blob URL")) => {
-            let another_site = role == "another site's blob URL";
-            rogue_on_commit(move |link, loader, url| {
-                let origin = url::Url::parse(url).expect("a page's URL").origin();
-                let url = if another_site {
-                    "blob:https://elsewhere.test/x".to_owned()
-                } else {
-                    format!("blob:{}/{TAKEN_BLOB_URL}", origin.ascii_serialization())
-                };
-                let msg = Routed {
-                    local_root: None,
-                    msg: RendererHostMsg::RegisterBlobUrl {
-                        worker: None,
-                        loader,
-                        url,
-                        mime_type: "text/html".into(),
-                        data: protocol::blob::BlobUrlData::Data(b"<script>steal()</script>".into()),
-                    },
-                };
-                let _ = link.send(to_browser::HOST, &msg);
-            })
-        }
-        // Once the browser gave its page's document a loader: a request
-        // through it with no initiator, which would go by no CORS.
-        Some("a request with no initiator") => rogue_on_commit(|link, loader, url| {
-            let mut request = protocol::network::ResourceRequest::new(
-                url,
-                protocol::network::RequestDestination::Empty,
-            );
-            request.mode = protocol::network::RequestMode::Cors;
-            let msg = Routed {
-                local_root: None,
-                msg: RendererHostMsg::FetchResource {
-                    request_id: 1,
-                    worker: None,
-                    loader,
-                    request,
-                },
-            };
-            let _ = link.send(to_browser::HOST, &msg);
-        }),
         // What Viz would be handed, as its compositor sends it: one that
         // can't be right, and one that can.
         Some(
@@ -183,10 +134,6 @@ fn rogue(send: impl FnOnce(&ChannelLink)) -> ! {
     }
 }
 
-/// The path of the blob URL of the page's origin that another renderer
-/// registered, for the role that takes it.
-const TAKEN_BLOB_URL: &str = "taken";
-
 /// [`rogue`], that sends what `send` does once the browser creates its first
 /// local root (passing its `LocalFrameToken` and granted `FrameSinkId`).
 fn rogue_on_local_root(
@@ -219,88 +166,6 @@ fn rogue_on_local_root(
     let (link, endpoint) = endpoint::endpoint(channel, config(false));
     let (io, io_handle) = IoLoop::new().expect("a way to wait");
     io_handle.serve(endpoint, OnLocalRoot { link, send });
-    std::thread::spawn(move || io.run());
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(60));
-    }
-}
-
-/// [`rogue`], that sends what `send` does once the browser commits a
-/// document in it: with the document's loader and URL, as a renderer that
-/// was taken over has them.
-fn rogue_on_commit(send: impl Fn(&ChannelLink, u64, &str) + Send + 'static) -> ! {
-    struct OnCommit<F> {
-        link: ChannelLink,
-        send: F,
-    }
-    impl<F: Fn(&ChannelLink, u64, &str)> Handler<Channel> for OnCommit<F> {
-        fn message(&mut self, mut received: Received<'_, Channel>) -> Result<(), BadMessage> {
-            if received.destination() == to_renderer::MAIN
-                && let Ok(Routed {
-                    msg: RendererMsg::CommitNavigation { loader, url, .. },
-                    ..
-                }) = received.decode::<Routed<RendererMsg>>()
-            {
-                (self.send)(&self.link, loader, &url);
-            }
-            Ok(())
-        }
-    }
-    let channel = ipc::platform::inherited().expect("its end of the channel");
-    let (link, endpoint) = endpoint::endpoint(channel, config(false));
-    let (io, io_handle) = IoLoop::new().expect("a way to wait");
-    io_handle.serve(endpoint, OnCommit { link, send });
-    std::thread::spawn(move || io.run());
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(60));
-    }
-}
-
-/// What [`rogue_answered`] ends with once the browser answered.
-const ANSWERED_NONE: i32 = 7;
-
-/// [`rogue`], that asks for the storage area of a frame there is none of,
-/// and ends with [`ANSWERED_NONE`] once the browser answers that it has
-/// none, as a renderer's main thread waits for the answer.
-fn rogue_answered() -> ! {
-    struct Answered {
-        link: ChannelLink,
-    }
-    impl Handler<Channel> for Answered {
-        fn message(&mut self, mut received: Received<'_, Channel>) -> Result<(), BadMessage> {
-            if received.destination() == to_renderer::MAIN
-                && let Ok(Routed { msg, .. }) = received.decode::<Routed<RendererMsg>>()
-            {
-                match msg {
-                    RendererMsg::CreateLocalRoot { local_root, .. } => {
-                        let _ = self.link.send(
-                            to_browser::HOST,
-                            &Routed {
-                                local_root: Some(local_root),
-                                msg: RendererHostMsg::OpenStorageArea {
-                                    frame: LocalFrameToken([7; 16]),
-                                    kind: protocol::renderer::StorageKind::Local,
-                                    request_id: 1,
-                                },
-                            },
-                        );
-                    }
-                    RendererMsg::StorageAreaOpened {
-                        request_id: 1,
-                        area: None,
-                    } => {
-                        std::process::exit(ANSWERED_NONE);
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        }
-    }
-    let channel = ipc::platform::inherited().expect("its end of the channel");
-    let (link, endpoint) = endpoint::endpoint(channel, config(false));
-    let (io, io_handle) = IoLoop::new().expect("a way to wait");
-    io_handle.serve(endpoint, Answered { link });
     std::thread::spawn(move || io.run());
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -973,123 +838,6 @@ fn a_process_that_sends_what_no_renderer_does_is_killed() {
         assert_eq!(Some(exit), web_contents.renderer_exit(), "{role}");
         assert_eq!(state_of(pid), None, "{role}: still there");
         assert_eq!(web_contents.renderer_pid(), None, "{role}");
-        web_contents.shutdown();
-    }
-}
-
-/// The storage area of a frame the browser's tree hasn't is answered, none,
-/// as one of a frame that has gone: the renderer's main thread, which
-/// waits for it, isn't left waiting (the renderer, a rogue one, ends once
-/// it hears).
-#[test]
-fn a_storage_area_of_no_frame_is_answered() {
-    let (mut web_contents, host_rx) = tab_launched(
-        launching("a storage area of no frame"),
-        false,
-        gfx::SystemColors::DEFAULT,
-        in_memory(),
-    );
-    // What it sends the browser takes, till it is gone.
-    loop {
-        let msg = next_message(&mut web_contents, &host_rx, TIMEOUT).expect("the renderer goes");
-        web_contents.on_renderer_message(&msg);
-        if matches!(msg, RendererHostMsg::RendererGone) {
-            break;
-        }
-    }
-    let exit = web_contents.renderer_exit().expect("ended");
-    assert_eq!(
-        exit.status.and_then(|status| status.code()),
-        Some(ANSWERED_NONE),
-        "{exit:?}"
-    );
-    web_contents.shutdown();
-}
-
-/// A renderer taken over has its document's loader: a request through it
-/// with no initiator (which would go by no CORS, and be no one's to block),
-/// a blob URL of another site through it, which a document of that site
-/// would take for its own, and one another renderer has are bad; each ends
-/// it, a blob URL registered for no navigation.
-#[cfg(unix)]
-#[test]
-fn a_renderer_registers_no_blob_url_but_its_documents_own() {
-    let server = crate::navigation::server(&[("/", Route::ok("text/html", "page"))]);
-    let origin = url::Url::parse(&server.url("/")).unwrap().origin();
-    let taken = format!("blob:{}/{TAKEN_BLOB_URL}", origin.ascii_serialization());
-    for (role, reason, url) in [
-        (
-            "a request with no initiator",
-            browser::BadMessageReason::NoInitiator,
-            String::new(),
-        ),
-        (
-            "another site's blob URL",
-            browser::BadMessageReason::BlobUrlOriginMismatch,
-            "blob:https://elsewhere.test/x".to_owned(),
-        ),
-        (
-            "another renderer's blob URL",
-            browser::BadMessageReason::BlobUrlTaken,
-            taken.clone(),
-        ),
-    ] {
-        let partition = in_memory();
-        let server_origin = url::Url::parse(&server.url("/")).unwrap().origin();
-        partition
-            .network()
-            .register_blob_url(
-                u64::MAX,
-                None,
-                net::BlobPartition::StorageKey(site::StorageKey::first_party(&server_origin)),
-                &taken,
-                "text/plain".into(),
-                b"theirs"[..].into(),
-                net::policy_container::PolicyContainer::default(),
-            )
-            .unwrap();
-        let (mut web_contents, host_rx) = tab_launched(
-            launching(role),
-            false,
-            gfx::SystemColors::DEFAULT,
-            partition.clone(),
-        );
-        web_contents.navigate(server.url("/"));
-        // The navigation's events handled as they come, till it commits.
-        let bad = loop {
-            match host_rx.recv_timeout(TIMEOUT).expect("the tab hears") {
-                browser::ContentsEvent::BadMessage { reason, .. } => {
-                    web_contents.received_bad_message(reason);
-                    break reason;
-                }
-                event => {
-                    if let Some(msg) = crate::navigation::renderer_message(&mut web_contents, event)
-                    {
-                        web_contents.on_renderer_message(&msg);
-                    }
-                }
-            }
-        };
-        assert_eq!(bad, reason, "{role}");
-        assert!(web_contents.is_crashed(), "{role}");
-        assert_eq!(ended_by(&web_contents), Some(KILLED), "{role}");
-        let navigation = protocol::network::ResourceRequest::new(
-            url.clone(),
-            protocol::network::RequestDestination::Document,
-        );
-        let body = partition
-            .network()
-            .load_blob_url(&navigation, None)
-            .map(|response| response.body.to_vec());
-        match role {
-            "a request with no initiator" => {}
-            "another site's blob URL" => assert!(body.is_err(), "{role}: {url}"),
-            _ => assert_eq!(
-                body.ok().as_deref(),
-                Some(&b"theirs"[..]),
-                "{role}: still theirs"
-            ),
-        }
         web_contents.shutdown();
     }
 }

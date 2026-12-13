@@ -1,0 +1,4 @@
+# As random-actions-1, from seed 3, which passes.
+page = "random-actions.html"
+seed = 3
+files_limit = 1024

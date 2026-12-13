@@ -11,9 +11,20 @@ ends with there, not compared with an expectation.
 The results go to `target/boundary-results/<browser>.json`, the browsers'
 logs next to it. Chrome's lines are followed by machopo's last run's of
 the same scenario, from there.
+
+With `--explore N`, the scenarios are N of the random actions
+(`pages/random-actions.html`), each with a seed of its own, new, run as
+the suite's scenarios of them are (their timeout and limits), each
+expected to pass or to fail as one of those is expected to: a failure
+they record is no news. A seed that ends otherwise is printed, to be kept
+as a scenario of its own (`seed = N`); then how many ended each way. Not
+kept in the results: they are no scenario's.
 """
 
+import collections
+import dataclasses
 import json
+import random
 import sys
 from pathlib import Path
 
@@ -26,6 +37,8 @@ import common  # noqa: E402
 
 RESULTS = suite.ROOT / "target" / "boundary-results"
 PROFILE = "ci"
+# The page whose list of actions a seed makes (`--explore`).
+EXPLORED_PAGE = "random-actions.html"
 
 
 def binary(build: bool) -> Path:
@@ -71,9 +84,37 @@ def last_results(browser: str) -> dict:
 
 
 
-def main(filters: list[str], browser: str, build: bool) -> int:
+def explored(count: int, scenarios: list[suite.Scenario], seeds=None) -> list[suite.Scenario]:
+    """`count` scenarios of the random actions, each with a new seed (from
+    `seeds`, the system's randomness by default), each run as the first of
+    `scenarios` of that page is, and expected to pass or to end as any of
+    them is expected to."""
+    kept = [scenario for scenario in scenarios if scenario.page == EXPLORED_PAGE]
+    if not kept:
+        raise suite.ScenarioError(f"no scenario of {EXPLORED_PAGE} to run new seeds as")
+    results = tuple(dict.fromkeys(tags for scenario in kept for tags in (frozenset(), *scenario.expected.results)))
+    limitation = next((scenario.expected.limitation for scenario in kept if scenario.expected.limitation), None)
+    why = "a new seed may end as any of the kept ones may" if len(results) > 1 else None
+    expected = suite.Expectation(results, limitation, why)
+    seeds = seeds or (random.SystemRandom().randrange(1 << 32) for _ in range(count))
+    return [
+        dataclasses.replace(kept[0], name=f"explored-seed-{seed}", seed=seed, expected=expected)
+        for seed in list(seeds)[:count]
+    ]
+
+
+def endings(outcomes: list[suite.Outcome]) -> list[str]:
+    """How many runs ended each way, most first: `3 pass`."""
+    counted = collections.Counter(outcome.tags for outcome in outcomes)
+    return [f"{n} {suite.describe(tags)}" for tags, n in sorted(counted.items(), key=lambda item: (-item[1],
+                                                                                                    suite.describe(item[0])))]
+
+
+def main(filters: list[str], browser: str, build: bool, explore: int = 0) -> int:
     try:
         scenarios = suite.scenarios(filters)
+        if explore:
+            scenarios = explored(explore, scenarios)
     except suite.ScenarioError as error:
         print(f"a scenario isn't right: {error}")
         return 2
@@ -86,12 +127,14 @@ def main(filters: list[str], browser: str, build: bool) -> int:
     RESULTS.mkdir(parents=True, exist_ok=True)
     server = Server(suite.SCENARIOS)
     unexpected = []
+    outcomes = []
     # Kept: a run of some scenarios leaves the others' last results.
     results = last_results(browser)
     machopo_results = last_results("machopo") if browser == "chrome" else {}
     try:
         for scenario in scenarios:
             outcome = run.run(scenario, browser, machopo, server, RESULTS)
+            outcomes.append(outcome)
             if browser == "machopo":
                 verdict = suite.verdict(scenario, outcome)
             else:
@@ -114,8 +157,14 @@ def main(filters: list[str], browser: str, build: bool) -> int:
             }
     finally:
         server.close()
-        (RESULTS / f"{browser}.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        if not explore:
+            (RESULTS / f"{browser}.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     print(f"{len(scenarios)} run, {len(unexpected)} unexpected; results and logs in {RESULTS}")
+    if explore:
+        print("the seeds ended: " + "; ".join(endings(outcomes)))
+    if explore and unexpected:
+        seeds = ", ".join(str(scenario.seed) for scenario, _, _ in unexpected)
+        print(f"seeds that ended otherwise: {seeds}; keep one as a scenario with `seed = N` (tests/boundary/README.md)")
     for scenario, outcome, verdict in unexpected:
         want = " or ".join(suite.describe(tags) for tags in scenario.expected.results)
         if browser == "machopo":

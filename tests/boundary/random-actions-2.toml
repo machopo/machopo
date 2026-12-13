@@ -1,0 +1,9 @@
+# As random-actions-1, from seed 2.
+page = "random-actions.html"
+seed = 2
+files_limit = 1024
+
+# As random-actions-1, a little past step 2800.
+[expected]
+result = ["renderer-gone:page:killed:DetachUnknownFrame", "not-done"]
+limitation = "隔離"

@@ -46,3 +46,6 @@ viz.workspace = true
 dom_js.workspace = true
 # DevTools' messages, which the tests read and write.
 serde_json.workspace = true
+# The IDs in what the browser sends a renderer the tests speak for, read
+# from the messages' `Serialize`.
+serde.workspace = true

@@ -64,7 +64,7 @@ cargo clippy --workspace --all-targets -- -D warnings
   - `crates/shell/src/window.rs`、`crates/shell/src/browser_window.rs`、`crates/shell/src/automation.rs`、`crates/shell/src/windowless.rs`、`crates/shell/src/scenario.rs`
   - `viz` 的 `WgpuRenderer` 與 Viz thread
 - **WebDriver / automation pipe**：改了 `crates/driver`、`shell` 的 `automation_pipe` / `automation_session`、`protocol::automation` 或 `tests/wpt/wptrunner_machopo/` 時，用 `python3 scripts/test.py wpt` 跑一個小目錄確認整條路沒壞。`python3 scripts/test.py wdspec` 本機只在改了 wdspec 清單或預期結果時跑那幾個。
-- **process 邊界的壓力測試（`python3 scripts/test.py boundary`）**：不在 CI 上。動到 Browser 和 renderer 之間的東西（`protocol`、`ipc`、`browser` 收 renderer 訊息和轉送內容的程式、loader、`net`）時，每個階段做完跑整套（`ci` profile，第一次要編一陣子）；改到 Browser 收 renderer 訊息的程式時，跑相關的情境。結果和每個情境的預期比：非預期的通過要在同一個改動裡更新那個情境的預期；新的情境先用 `--browser chrome` 確認在 Chrome 上過。格式見 `tests/boundary/README.md`。
+- **process 邊界的壓力測試（`python3 scripts/test.py boundary`）**：不在 CI 上。動到 Browser 和 renderer 之間的東西（`protocol`、`ipc`、`browser` 收 renderer 訊息和轉送內容的程式、loader、`net`）時，每個階段做完跑整套（`ci` profile，第一次要編一陣子），再跑 `--explore 20`（新的 seed 的隨機動作，結果不一樣的 seed 留成情境）；改到 Browser 收 renderer 訊息的程式時，跑相關的情境。結果和每個情境的預期比：非預期的通過要在同一個改動裡更新那個情境的預期；新的情境先用 `--browser chrome` 確認在 Chrome 上過。格式見 `tests/boundary/README.md`。
 - **GC 的 `matrix` / `fuzz`**：由 CI 跑，動到 GC 的 RFC 也不在本機跑；merge 後在 Actions 網頁手動開始 `nightly.yml`（選 `gc`）。本機重現時用 debug V8（帶 DCHECK）和獨立目錄 `target/v8-debug`（`fuzz` 用 `--iterations 20`）。
 
 ## 環境與清理

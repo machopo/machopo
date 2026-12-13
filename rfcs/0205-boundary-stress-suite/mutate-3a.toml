@@ -1,0 +1,154 @@
+# Step 3a's mutants: the checks the table of bad messages has a row for
+# (each made to refuse for another reason, to refuse nothing, or to answer
+# nothing), the browser ending what it refuses, and the renderer the tests
+# speak for: what it reads of what the browser sends (the IDs, a sync
+# call's answer), its commit, and the table's own judgement.
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "bad_messages::", "fake_renderer::", "renderer_message_fuzz::"]
+timeout = 1500
+
+[[mutant]]
+name = "cookies through a loader never given are refused for another reason"
+file = "crates/browser/src/render_process_host.rs"
+from = """        .get(&loader)
+        .ok_or(BadMessageReason::UnknownLoader)?;
+    if !params.origin.is_tuple() {"""
+to = """        .get(&loader)
+        .ok_or(BadMessageReason::CookieUrlMismatch)?;
+    if !params.origin.is_tuple() {"""
+
+[[mutant]]
+name = "a document's request with no initiator goes"
+file = "crates/browser/src/render_process_host.rs"
+from = """        None => return Err(BadMessageReason::NoInitiator),
+        Some("null") => opaque = true,
+        Some(initiator) if initiator == lock => {}"""
+to = """        None => {}
+        Some("null") => opaque = true,
+        Some(initiator) if initiator == lock => {}"""
+
+[[mutant]]
+name = "a blob URL of another site registers nothing, without blame"
+file = "crates/browser/src/render_process_host.rs"
+from = """        url::Origin::Tuple(..) => return Err(BadMessageReason::BlobUrlOriginMismatch),"""
+to = """        url::Origin::Tuple(..) => return Ok(None),"""
+
+[[mutant]]
+name = "a blob URL another renderer has is no bad message"
+file = "crates/browser/src/render_process_host.rs"
+from = """                                if registered.is_err() {
+                                    (self.forward)(Err(BadMessageReason::BlobUrlTaken));"""
+to = """                                if registered.is_err() && false {
+                                    (self.forward)(Err(BadMessageReason::BlobUrlTaken));"""
+
+[[mutant]]
+name = "a storage area of no frame is never answered"
+file = "crates/browser/src/web_contents.rs"
+from = """            if let Some(host) = hosts.host_by_id(renderer) {
+                host.send_process(RendererMsg::StorageAreaOpened {
+                    request_id,
+                    area: None,
+                });
+            } else {"""
+to = """            if let Some(_host) = hosts.host_by_id(renderer) {
+            } else {"""
+
+[[mutant]]
+name = "a renderer that sent a bad message isn't gone from its tab"
+file = "crates/browser/src/web_contents.rs"
+from = """            host.kill_for_bad_message(reason);
+        }
+        self.renderer_gone_for(hosts, renderer);"""
+to = """            host.kill_for_bad_message(reason);
+        }"""
+
+[[mutant]]
+name = "the browser's answers to sync calls aren't read"
+file = "crates/browser/src/web_contents.rs"
+from = """        sent.extend(
+            host.take_detached_replies_for_testing()"""
+to = """        sent.extend(
+            Vec::<RendererMsg>::new()"""
+
+[[mutant]]
+name = "answers no call waited for stay where they are"
+file = "crates/base/src/sequence_manager.rs"
+from = """        let mut replies: Vec<_> = self.lock().replies.drain().collect();"""
+to = """        let mut replies: Vec<(u64, S::Reply)> = Vec::new();"""
+test = ["cargo", "test", "-q", "-p", "base", "--lib", "--", "sequence_manager::"]
+
+[[mutant]]
+name = "the fake renderer doesn't commit what the browser has it commit"
+file = "crates/browser/tests/it/fake_renderer.rs"
+from = """        self.send(RendererHostMsg::DidCommitNavigation {"""
+to = """        let _ = (RendererHostMsg::DidCommitNavigation {"""
+
+[[mutant]]
+name = "a token heard again is kept twice"
+file = "crates/browser/tests/it/fake_renderer.rs"
+from = """        if !tokens.contains(&token) {"""
+to = """        if true {"""
+
+[[mutant]]
+name = "a sequence's numbers aren't named as it is"
+file = "crates/browser/tests/it/fake_renderer.rs"
+from = """        let name = self.name;
+        self.part(name, value)"""
+to = """        self.part(None, value)"""
+
+[[mutant]]
+name = "a tuple of 16 bytes is no token"
+file = "crates/browser/tests/it/fake_renderer.rs"
+from = """        Ok(self.parts(len == 16))"""
+to = """        Ok(self.parts(len == 0))"""
+
+[[mutant]]
+name = "a tuple's parts are named as the tuple is"
+file = "crates/browser/tests/it/fake_renderer.rs"
+from = """    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Unread> {
+        self.part(None, value)
+    }"""
+to = """    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Unread> {
+        let name = self.name;
+        self.part(name, value)
+    }"""
+
+[[mutant]]
+name = "what is in a newtype is named by its field, not the newtype"
+file = "crates/browser/tests/it/fake_renderer.rs"
+from = """            name: Some(name),
+        })"""
+to = """            name: self.name,
+        })"""
+
+[[mutant]]
+name = "the table takes any refusal for the one its row says"
+file = "crates/browser/tests/it/bad_messages.rs"
+from = """            if renderer.refused != [reason] {"""
+to = """            if renderer.refused.is_empty() {"""
+
+[[mutant]]
+name = "the table takes a refusal for an answer"
+file = "crates/browser/tests/it/bad_messages.rs"
+from = """            if !renderer.refused.is_empty() {
+                return Err(format!("refused for {:?}", renderer.refused));
+            }
+            if !answered {"""
+to = """            if !answered {"""
+
+[[mutant]]
+name = "the table doesn't look at what else its row says holds"
+file = "crates/browser/tests/it/bad_messages.rs"
+from = """    (case.then)(&Context {
+        page: committed.as_ref(),
+        partition: &partition,
+    })?;"""
+to = """    let _ = (case.then)(&Context {
+        page: committed.as_ref(),
+        partition: &partition,
+    });"""
+
+[[mutant]]
+name = "the fuzzer's messages aren't counted"
+file = "crates/browser/tests/it/renderer_message_fuzz.rs"
+from = """                    delivered += 1;"""
+to = """                    delivered += 0;"""

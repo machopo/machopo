@@ -52,7 +52,7 @@ TAG = re.compile(
     r"|page:.+|not-done|unresponsive"
 )
 
-SCENARIO_KEYS = {"page", "timeout", "memory_limit_mib", "files_limit", "expected"}
+SCENARIO_KEYS = {"page", "seed", "timeout", "memory_limit_mib", "files_limit", "expected"}
 EXPECTED_KEYS = {"result", "limitation", "intermittent", *PLATFORMS}
 
 
@@ -82,6 +82,14 @@ class Scenario:
     files_limit: int
     expected: Expectation
     path: Path = field(compare=False)
+    # What the page's list of actions is made from, for a page that makes
+    # one (`?seed=` in its URL).
+    seed: int | None = None
+
+    def url_path(self) -> str:
+        """The path of its page on the suite's server."""
+        query = "" if self.seed is None else f"?seed={self.seed}"
+        return f"/pages/{self.page}{query}"
 
 
 def platform_name(platform: str = sys.platform) -> str:
@@ -157,8 +165,11 @@ def parse_scenario(path: Path, platform: str, sections: set[str]) -> Scenario:
     files = data.get("files_limit", FILES_LIMIT)
     if not isinstance(files, int) or files <= 0:
         raise ScenarioError(f"{name}: `files_limit` is a number of files")
+    seed = data.get("seed")
+    if seed is not None and (not isinstance(seed, int) or not 0 <= seed < 1 << 32):
+        raise ScenarioError(f"{name}: `seed` is a number below 2^32")
     expected = parse_expectation(name, data.get("expected", {}), platform, sections)
-    return Scenario(name, page, float(timeout), limit, files, expected, path)
+    return Scenario(name, page, float(timeout), limit, files, expected, path, seed)
 
 
 def scenarios(filters: list[str], folder: Path = SCENARIOS, platform: str | None = None) -> list[Scenario]:

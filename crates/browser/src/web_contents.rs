@@ -3111,6 +3111,28 @@ impl WebContents {
         }
     }
 
+    /// What the browser has sent the tab's renderer since last asked, for
+    /// a renderer with nothing at the other end
+    /// (`RendererLauncher::Detached`), with the local root each is for
+    /// (`None`: the process's), then its answers to the renderer's sync
+    /// calls (with `None`): what the caller, speaking for it, answers.
+    /// Nothing for any other renderer.
+    pub fn take_sent_to_renderer(
+        &self,
+        hosts: &RenderProcessHosts,
+    ) -> Vec<(Option<LocalFrameToken>, RendererMsg)> {
+        let Some(host) = hosts.host(self.main_site_instance()) else {
+            return Vec::new();
+        };
+        let mut sent = host.drain_detached_messages_for_testing();
+        sent.extend(
+            host.take_detached_replies_for_testing()
+                .into_iter()
+                .map(|reply| (None, reply)),
+        );
+        sent
+    }
+
     /// The process the tab's renderer is, if it is one of its own
     /// (Chromium's `RenderProcessHost::GetProcess`).
     pub fn renderer_pid(&self, hosts: &RenderProcessHosts) -> Option<u32> {

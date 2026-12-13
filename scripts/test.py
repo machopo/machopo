@@ -1775,20 +1775,25 @@ def run_fuzzers(crate: str, fuzz: Path, targets: list[str], minutes: float) -> i
 
 
 BROWSER_FUZZ = ROOT / "crates" / "browser" / "fuzz"
+BROWSER_FUZZ_TARGETS = ["renderer_message", "compromised_renderer"]
 
 
 def cmd_browser(args: argparse.Namespace) -> int:
-    """`fuzz`: the browser's fuzzer (`crates/browser/fuzz`, cargo-fuzz on
-    the nightly its rust-toolchain.toml pins, with ASan) for M minutes
-    (default 5): a renderer that sends whatever it likes, against the
-    browser's side of a tab, with the checks of
-    `crates/browser/tests/it/renderer_message_fuzz.rs`. Nothing it does
-    reaches the network. On a failure it prints where the input is: put it
-    in crates/browser/fuzz/regressions/ with the fix, and `cargo test -p
+    """`fuzz`: the browser's fuzzers (`crates/browser/fuzz`, cargo-fuzz on
+    the nightly its rust-toolchain.toml pins, with ASan), each for M
+    minutes (default 5), against the browser's side of a tab: a renderer
+    whose messages are bytes decoded, whatever they name
+    (`crates/browser/tests/it/renderer_message_fuzz.rs`), and one taken
+    over, which starts from a page it committed and sends messages made as
+    their types say, naming what the browser gave it
+    (`compromised_renderer_fuzz.rs`). Nothing they do reaches the network
+    (the page is a server's in the process). On a failure it prints where
+    the input is: put it in crates/browser/fuzz/regressions/ (the second's
+    in its `compromised_renderer/`) with the fix, and `cargo test -p
     browser` replays it. Needs `cargo install cargo-fuzz`.
 
     Non-zero on a failure."""
-    return run_fuzzers("browser", BROWSER_FUZZ, ["renderer_message"], args.minutes)
+    return run_fuzzers("browser", BROWSER_FUZZ, BROWSER_FUZZ_TARGETS, args.minutes)
 
 
 def cmd_boundary(args: argparse.Namespace) -> int:
@@ -1808,11 +1813,20 @@ def cmd_boundary(args: argparse.Namespace) -> int:
     between the browser and its renderers, and the scenarios a change to
     how the browser takes a renderer's messages touches.
 
+    `--explore N`: N runs of the random actions (a page that keeps to the
+    rules: frames, workers, ports, WebSockets, databases made and ended at
+    random), each with a new seed, expected to pass or to fail as the
+    suite's seeds of them are expected to; the seeds that end otherwise
+    are printed, to be kept as scenarios of their own.
+
     Non-zero if anything was unexpected (in Chrome: if a scenario fails)."""
     sys.path.insert(0, str(ROOT / "scripts" / "boundary"))
     import boundary
 
-    return boundary.main(args.scenarios, args.browser, not args.no_build)
+    if args.explore and args.scenarios:
+        print("--explore runs new seeds of the random actions, not scenarios by name")
+        return 2
+    return boundary.main(args.scenarios, args.browser, not args.no_build, args.explore)
 
 
 def cmd_cdp(args: argparse.Namespace) -> int:
@@ -2131,6 +2145,9 @@ def main() -> int:
                           help="the browser to run them in (default: machopo; chrome is a reference)")
     boundary.add_argument("--no-build", action="store_true",
                           help="run the machopo already in target/ci/, without cargo")
+    boundary.add_argument("--explore", type=int, default=0, metavar="N",
+                          help="run N new seeds of the random actions instead, each expected to pass or to fail "
+                               "as the suite's seeds are expected to")
 
     cdp = command("cdp", cmd_cdp, "machopo's answers to DevTools' domains against Chrome's")
     cdp.add_argument("cases", nargs="*", metavar="CASE", help="run only these cases (default: all)")
@@ -2141,10 +2158,10 @@ def main() -> int:
         "--minutes", type=float, default=5, metavar="M", help="fuzz: how long each fuzzer runs (default 5)"
     )
 
-    browser = command("browser", cmd_browser, "the browser's side of a tab against any renderer: its fuzzer")
+    browser = command("browser", cmd_browser, "the browser's side of a tab against any renderer: its fuzzers")
     browser.add_argument("what", choices=["fuzz"], help="which check")
     browser.add_argument(
-        "--minutes", type=float, default=5, metavar="M", help="how long the fuzzer runs (default 5)"
+        "--minutes", type=float, default=5, metavar="M", help="how long each fuzzer runs (default 5)"
     )
 
     mutate = command("mutate", cmd_mutate, "mutation testing: break the code as a spec file lists, check a test fails")

@@ -31,7 +31,9 @@ What a page can ask for (the pages' helpers are in `tests/boundary/harness.js`):
   answering stays so. `/report?error=TEXT`: what the page didn't catch,
   for the run's notes. `/report?tab=URL`: a tab the harness is to open
   (through DevTools: a page's `window.open()` without a click is blocked
-  in Chrome).
+  in Chrome). `/report?step=I&of=N&action=NAME`: a page that works
+  through a list started its step I of N (the furthest one is kept, with
+  its action), so a run that fails says how far it got.
 """
 
 import base64
@@ -67,6 +69,9 @@ class Reports:
     tabs: list[str] = field(default_factory=list)
     # What the pages didn't catch, and how many times.
     errors: dict[str, int] = field(default_factory=dict)
+    # The furthest step of its list a page started: the step, of how many,
+    # and its action (`/report?step=`).
+    step: tuple[int, int, str] | None = None
 
 
 class Server:
@@ -93,7 +98,7 @@ class Server:
             reports = self.reports
             return Reports(dict(reports.checks), reports.done, reports.open, reports.accepted, reports.sent,
                            reports.received, list(reports.events), set(reports.switches), list(reports.tabs),
-                           dict(reports.errors))
+                           dict(reports.errors), reports.step)
 
     def close(self) -> None:
         self.listener.close()
@@ -176,6 +181,10 @@ class Server:
                     self.reports.done = True
                 elif "tab" in params:
                     self.reports.tabs.append(params["tab"])
+                elif "step" in params:
+                    step = (int(params["step"]), int(params.get("of", "0")), params.get("action", ""))
+                    if self.reports.step is None or step[0] > self.reports.step[0]:
+                        self.reports.step = step
                 elif "error" in params:
                     self.reports.errors[params["error"]] = self.reports.errors.get(params["error"], 0) + 1
                 elif "check" in params:

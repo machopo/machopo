@@ -7,5 +7,11 @@ page = "canvases-every-frame.html"
 memory_limit_mib = 512
 
 [expected]
-result = ["renderer-gone:page:normal", "page:24 canvases of 2048x2048 drawn for 60 frames", "not-done"]
+result = [
+    ["renderer-gone:page:normal", "page:24 canvases of 2048x2048 drawn for 60 frames", "not-done"],
+    [],
+]
+intermittent = """whether the renderer's queue gets past its limit before Viz takes the
+frames: 6 of 7 runs on the ci build, 2026-12-13 (the one that passed was
+in the whole suite's run; its renderer reached 1.3 GiB)"""
 limitation = "隔離"

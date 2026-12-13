@@ -12,17 +12,28 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 browser = { path = ".." }
-# What the checks name besides `browser`
-# (`tests/it/renderer_message_fuzz.rs`).
+# What the checks name besides `browser` (`tests/it/renderer_message_fuzz.rs`,
+# `tests/it/compromised_renderer_fuzz.rs` and what they share).
 base = { path = "../../base" }
 gfx = { path = "../../gfx" }
 ipc = { path = "../../ipc" }
 protocol = { path = "../../protocol" }
 crossbeam-channel = "0.5"
+serde = "1"
+# The page the compromised renderer starts from, and its origin.
+net = { path = "../../net" }
+url = "2"
 
 [[bin]]
 name = "renderer_message"
 path = "fuzz_targets/renderer_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compromised_renderer"
+path = "fuzz_targets/compromised_renderer.rs"
 test = false
 doc = false
 bench = false

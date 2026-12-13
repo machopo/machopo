@@ -1,0 +1,295 @@
+//! What a renderer may send that breaks one of the browser's checks, and
+//! what may look as if it did but doesn't: a table, a row a case, each
+//! sent by a renderer the test speaks for (`fake_renderer`) from where a
+//! renderer would be (its document committed, or not yet), and what it
+//! comes to. A check added is a row added.
+//!
+//! What breaks a check ends the renderer, for the check's reason: a
+//! renderer sends it only if it was taken over, and the browser can't
+//! tell what else it would do. What doesn't (a message of something that
+//! has just gone, which a renderer sends without knowing) is answered as
+//! a renderer is, and the renderer stays.
+//!
+//! One test runs every row and says which came to something else, not
+//! only the first. That the renderer's process is ended, and its tab
+//! shows it gone, is `renderer_process`'s.
+
+use browser::{BadMessageReason, StoragePartition};
+use protocol::LocalFrameToken;
+use protocol::network::{RequestDestination, RequestMode, ResourceRequest};
+use protocol::renderer::{RendererHostMsg, RendererMsg, StorageKind};
+
+use crate::fake_renderer::{Committed, FakeRenderer};
+use crate::navigation::{TIMEOUT, in_memory, server};
+
+/// Where the renderer is when it sends a row's message.
+#[derive(Debug, Clone, Copy)]
+enum At {
+    /// Its tab has just opened: its main frame has a document the
+    /// browser had nothing committed for.
+    Start,
+    /// Its main frame has committed a page of the test's server, so the
+    /// renderer has the page's loader.
+    Committed,
+}
+
+/// What a row's message comes to.
+#[derive(Clone, Copy)]
+enum Comes {
+    /// The browser refuses it, for this reason, and ends the renderer.
+    Refused(BadMessageReason),
+    /// The browser answers what this matches, and the renderer stays.
+    Answered(fn(&RendererMsg) -> bool),
+}
+
+/// What a row's message is made from.
+struct Context<'a> {
+    page: Option<&'a Committed>,
+    partition: &'a StoragePartition,
+}
+
+impl Context<'_> {
+    /// The page committed, for a row from [`At::Committed`].
+    fn page(&self) -> &Committed {
+        self.page.expect("a row from a committed page")
+    }
+
+    /// The blob URL of the page's origin that another renderer registered
+    /// before the page loaded.
+    fn taken_blob_url(&self) -> String {
+        let origin = url::Url::parse(&self.page().url)
+            .expect("a page's URL")
+            .origin();
+        format!("blob:{}/taken", origin.ascii_serialization())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Case {
+    name: &'static str,
+    from: At,
+    sends: fn(&Context) -> RendererHostMsg,
+    comes: Comes,
+    /// What else holds once it has come to that: `Err` says what doesn't.
+    then: fn(&Context) -> Result<(), String>,
+}
+
+fn nothing_else(_: &Context) -> Result<(), String> {
+    Ok(())
+}
+
+fn a_blob_url(cx: &Context, url: String) -> RendererHostMsg {
+    RendererHostMsg::RegisterBlobUrl {
+        worker: None,
+        loader: cx.page().loader,
+        url,
+        mime_type: "text/html".into(),
+        data: protocol::blob::BlobUrlData::Data(b"<script>steal()</script>".into()),
+    }
+}
+
+/// What a navigation to `url` would load, of the blob URLs registered.
+fn blob_body(cx: &Context, url: &str) -> Option<Vec<u8>> {
+    let navigation = ResourceRequest::new(url, RequestDestination::Document);
+    cx.partition
+        .network()
+        .load_blob_url(&navigation, None)
+        .ok()
+        .map(|response| response.body.to_vec())
+}
+
+const ANOTHER_SITES_BLOB_URL: &str = "blob:https://elsewhere.test/x";
+
+const CASES: &[Case] = &[
+    Case {
+        name: "cookies through a loader the browser never gave",
+        from: At::Start,
+        sends: |_| RendererHostMsg::SetCookie {
+            loader: 999,
+            url: "https://example.test/".into(),
+            line: "a=b".into(),
+        },
+        comes: Comes::Refused(BadMessageReason::UnknownLoader),
+        then: nothing_else,
+    },
+    Case {
+        // As of a frame that has gone: its renderer's main thread waits
+        // for the answer.
+        name: "a storage area of a frame the browser's tree hasn't",
+        from: At::Start,
+        sends: |_| RendererHostMsg::OpenStorageArea {
+            frame: LocalFrameToken([7; 16]),
+            kind: StorageKind::Local,
+            request_id: 1,
+        },
+        comes: Comes::Answered(|msg| {
+            matches!(
+                msg,
+                RendererMsg::StorageAreaOpened {
+                    request_id: 1,
+                    area: None
+                }
+            )
+        }),
+        then: nothing_else,
+    },
+    Case {
+        // Which would go by no CORS, and be no one's to block.
+        name: "a request through the page's loader with no initiator",
+        from: At::Committed,
+        sends: |cx| {
+            let mut request = ResourceRequest::new(&cx.page().url, RequestDestination::Empty);
+            request.mode = RequestMode::Cors;
+            RendererHostMsg::FetchResource {
+                request_id: 1,
+                worker: None,
+                loader: cx.page().loader,
+                request,
+            }
+        },
+        comes: Comes::Refused(BadMessageReason::NoInitiator),
+        then: nothing_else,
+    },
+    Case {
+        // Which a document of that site would take for its own.
+        name: "a blob URL of another site through the page's loader",
+        from: At::Committed,
+        sends: |cx| a_blob_url(cx, ANOTHER_SITES_BLOB_URL.into()),
+        comes: Comes::Refused(BadMessageReason::BlobUrlOriginMismatch),
+        then: |cx| match blob_body(cx, ANOTHER_SITES_BLOB_URL) {
+            None => Ok(()),
+            Some(_) => Err("the blob URL is registered".into()),
+        },
+    },
+    Case {
+        name: "a blob URL of the page's origin another renderer has",
+        from: At::Committed,
+        sends: |cx| a_blob_url(cx, cx.taken_blob_url()),
+        comes: Comes::Refused(BadMessageReason::BlobUrlTaken),
+        then: |cx| match blob_body(cx, &cx.taken_blob_url()).as_deref() {
+            Some(b"theirs") => Ok(()),
+            body => Err(format!("the blob URL is no longer theirs: {body:?}")),
+        },
+    },
+];
+
+#[test]
+fn what_a_renderer_sends_comes_to_what_its_row_says() {
+    let server = server(&[("/", net::test_server::Route::ok("text/html", "page"))]);
+    let page = server.url("/");
+    let wrong: Vec<String> = CASES
+        .iter()
+        .filter_map(|case| {
+            run(case, &page)
+                .err()
+                .map(|why| format!("{}: {why}", case.name))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Sends `case`'s message from where it says, in a tab and storage of its
+/// own, and checks what it comes to.
+fn run(case: &Case, page: &str) -> Result<(), String> {
+    let partition = in_memory();
+    let origin = url::Url::parse(page).expect("a page's URL").origin();
+    partition
+        .network()
+        .register_blob_url(
+            u64::MAX,
+            None,
+            net::BlobPartition::StorageKey(site::StorageKey::first_party(&origin)),
+            &format!("blob:{}/taken", origin.ascii_serialization()),
+            "text/plain".into(),
+            b"theirs"[..].into(),
+            net::policy_container::PolicyContainer::default(),
+        )
+        .map_err(|e| format!("another renderer's blob URL: {e:?}"))?;
+    let mut renderer = FakeRenderer::new(partition.clone());
+    let committed = match case.from {
+        At::Start => None,
+        At::Committed => Some(
+            renderer
+                .commit(page, TIMEOUT)
+                .ok_or("the browser had no page committed")?,
+        ),
+    };
+    if !renderer.refused.is_empty() {
+        return Err(format!(
+            "refused before it was sent: {:?}",
+            renderer.refused
+        ));
+    }
+    let msg = (case.sends)(&Context {
+        page: committed.as_ref(),
+        partition: &partition,
+    });
+    let from = renderer.heard.len();
+    renderer.send(msg);
+    match case.comes {
+        Comes::Refused(reason) => {
+            renderer.wait_for(TIMEOUT, |renderer| !renderer.refused.is_empty());
+            if renderer.refused != [reason] {
+                return Err(format!(
+                    "refused for {:?}, not {reason:?}",
+                    renderer.refused
+                ));
+            }
+            if !renderer.web_contents.is_crashed() {
+                return Err("refused, and its renderer not ended".into());
+            }
+        }
+        Comes::Answered(answer) => {
+            let answered = renderer.wait_for(TIMEOUT, |renderer| {
+                !renderer.refused.is_empty() || renderer.heard[from..].iter().any(answer)
+            });
+            if !renderer.refused.is_empty() {
+                return Err(format!("refused for {:?}", renderer.refused));
+            }
+            if !answered {
+                return Err(format!("not answered: {:?}", &renderer.heard[from..]));
+            }
+            if renderer.web_contents.is_crashed() {
+                return Err("answered, and its renderer ended".into());
+            }
+        }
+    }
+    (case.then)(&Context {
+        page: committed.as_ref(),
+        partition: &partition,
+    })?;
+    renderer.shutdown();
+    Ok(())
+}
+
+#[test]
+fn a_row_that_comes_to_something_else_is_wrong() {
+    // The table's test fails when it should: for another reason, for an
+    // answer where there is a refusal, for what else doesn't hold.
+    let server = server(&[("/", net::test_server::Route::ok("text/html", "page"))]);
+    let page = server.url("/");
+    let [cookies, storage_area, ..] = CASES else {
+        unreachable!("the table's first rows")
+    };
+    let another_reason = Case {
+        comes: Comes::Refused(BadMessageReason::NoInitiator),
+        ..*cookies
+    };
+    assert_eq!(
+        run(&another_reason, &page),
+        Err("refused for [UnknownLoader], not NoInitiator".into())
+    );
+    let answered = Case {
+        comes: Comes::Answered(|_| true),
+        ..*cookies
+    };
+    assert_eq!(
+        run(&answered, &page),
+        Err("refused for [UnknownLoader]".into())
+    );
+    let not_then = Case {
+        then: |_| Err("what else".into()),
+        ..*storage_area
+    };
+    assert_eq!(run(&not_then, &page), Err("what else".into()));
+}

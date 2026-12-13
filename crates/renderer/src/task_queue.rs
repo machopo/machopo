@@ -1367,6 +1367,17 @@ impl RendererReceiver {
         }
         out
     }
+
+    /// Takes the browser's answers to calls no thread has waited for,
+    /// without blocking, for tests that stand in for a renderer.
+    pub fn take_replies_for_testing(&self) -> Vec<RendererMsg> {
+        self.scheduler
+            .state
+            .take_replies()
+            .into_iter()
+            .map(|(_, reply)| reply)
+            .collect()
+    }
 }
 
 #[cfg(test)]

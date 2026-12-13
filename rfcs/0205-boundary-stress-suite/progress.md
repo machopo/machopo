@@ -14,7 +14,9 @@
 | 2b 清單：`docs/hot-paths.md`，每一條路的數字由 2a 量，對照 Chromium 的原始碼 | ✅ | 2026-12-13 |
 | 2c 計數的測試：清單裡數得出來的每一列一個，mutation test | ✅ | 2026-12-13 |
 | 2d 吞吐量：`bench.py ipc`，基準記在這裡 | ✅ | 2026-12-13 |
-| 3 fuzz 的對端和假的 renderer | | |
+| 3a 假的 renderer：同一個 process 裡的 harness（從合法的開頭出發，記下 Browser 給過的 ID）、違反檢查的表，子 process 的 rogue 搬過來 | ✅ | 2026-12-13 |
+| 3b 被攻破的對端：照 serde 的定義產生訊息的 `Deserializer`、第二個 fuzz target | ✅ | 2026-12-13 |
+| 3c 守規矩的對端：seed 決定的動作清單、三個 seed 的情境、`test.py boundary --explore` | ✅ | 2026-12-13 |
 | 4 Browser 的 fuzzer 上 CI | | |
 
 ## 驗收
@@ -38,6 +40,11 @@
 | `docs/hot-paths.md` 的同步等的表每一列都有計數的測試：`document.cookie` 的讀和寫、`navigator.cookieEnabled`、第一次用 `localStorage`（第二次不問）、`window.open()`、main thread 的同步 XHR、第一次用系統字型的 family（每一次都是同步等、經過哪幾條 thread，再用不問，經過 fallback 拿到的 family 用名字再用也不問）、worker 的 `importScripts`；renderer 留著不再問的拿掉時測試失敗 | `cargo test -p shell --test it -- hot_paths`；`python3 scripts/test.py mutate rfcs/0205-boundary-stress-suite/mutate-2c.toml` |
 | `bench.py ipc` 的五個 case 在 machopo（renderer 是 process 和 thread）和 Chrome for Testing 裡都量得出數值；跨過邊界的錯了（body 少一個位元組、script 沒跑、iframe 答錯、讀回來的 cookie 不一樣）時那一次是錯誤，不交出數字，結束碼是 1；報告的比值方向、沒比的 case、`--against` 的報告 | `python3 scripts/bench/ipc/ipc_test.py`；`python3 scripts/test.py mutate rfcs/0205-boundary-stress-suite/mutate-2d.toml` |
 | 吞吐量和延遲的基準記下來（machopo 和 Chrome，renderer 是 process 和 thread） | `python3 scripts/bench.py ipc`、`--single-process`；數字在下面 2d 的一段 |
+| 假的 renderer：Browser 叫它 commit 的文件它照 renderer 那樣回報，Browser 當成 commit 了；Browser 送它的每一則（同步呼叫的回答也是）裡的 ID 照型別名和欄位名記下來，記一次 | `cargo test -p browser --test it fake_renderer::`；`cargo test -p base --lib -- sequence_manager::answers_no_call_waited_for` |
+| 違反檢查的表：每一列照它說的（拒絕和理由、renderer 被結束，或回答了、renderer 留著，再加上之後要成立的）；不對的列一起列出來，表在該失敗的時候失敗；從子 process 搬過來的五種在表裡，子 process 的測試守 process 真的被結束、通道自己拒絕的、Viz 的通道上的 | `cargo test -p browser --test it bad_messages:: renderer_process::`；`mutate-3a.toml`（下面 3a 的一段） |
+| 被攻破的對端：訊息照它的型別產生，`RendererHostMsg` 的每一種都做得出來；Browser 給過的 token 和數字大多照型別名和欄位名從表挑（`loader`、`navigation_id`、`area` 在兩個方向的訊息裡名字一樣），網址和 origin 照欄位名挑；只有通道做得出來的不放；巢狀有上限；每個輸入從 commit 了的一頁出發，每一步照做；透過這一頁的 loader 登記的 blob URL 真的登記了 | `cargo test -p browser --test it message_generator:: compromised_renderer_fuzz::`；`mutate-3b.toml`（下面 3b 的一段） |
+| 兩個 fuzzer 都跑得起來，沒有失敗 | `python3 scripts/test.py browser fuzz --minutes 2`（下面 3b 的一段） |
+| 守規矩的對端：動作清單只由 seed 決定（同一個 seed 每次在同一步附近失敗）；三個 seed 的情境在 machopo 上照預期、在 Chrome 上通過；`--explore N` 跑新的 seed，套件的 seed 記著的失敗不算新的，印出結果不一樣的 seed、做到第幾步和各種結果的個數；情境的 `seed`、伺服器記下的步數 | `python3 scripts/test.py boundary random-actions`、`--browser chrome`、`--explore 20`；`python3 scripts/boundary/boundary_test.py`；`mutate-3c.toml`（下面 3c 的一段） |
 
 ## 做過的檢查
 
@@ -106,7 +113,7 @@
   - 轉送大訊息時 Browser 固定多約 100 MiB：port、`postMessage`、shared worker、stream 送幾百 MiB 時 Browser 長 104～184 MiB（Chrome 63～77）；port 的從 40 則加到 80 則、`postMessage` 的從 12 則減到 6 則，長的量都一樣，不跟著內容長，所以不算進限制，那五個情境的上限放寬到 256 MiB。
   - Chrome 的幾個限制會讓頁面自己卡住，改了頁面：同一個 host 6 條連線（大量請求改發到另一個網站，回報才不排在後面；不回應的請求在回報前中止，等一秒讓網路那一側收到）；一個 renderer 等著的請求太多時拒絕新的（10,000 個小請求那一個只看每個都有結束）；session history 留 50 筆（`history-states` 只看推得進去）。
   - Chrome 本身就用得比較多的，照它量到的放寬上限：`long-hash`、`long-hash-referrer`（約 130 MiB）、`long-title`、`long-frame-name`（約 320 MiB）、`history-states`（340 MiB）、`fetches-to-a-silent-server`、`small-fetches-at-once`（約 140 MiB）、`indexeddb-transactions-in-two-sites`（336 MiB）、`websocket-workers-churn`（220 MiB）、`object-churn`（105～179 MiB）、`blob-fetch-over-a-message`（270 MiB）、`broadcast-in-one-renderer`、`object-urls-at-once`、`canvases-every-frame`。
-- **intermittent**（兩個，寫在情境的 `intermittent`）：`images-at-once`（8 個 120 MiB 的 `<img>`，renderer 被結束 4 次裡 3 次，12 個 120 MiB 和 16 個 100 MiB 2 次裡 1 次，24 個 60 MiB 0 次）、`srcdoc-frame-removed`（4 次裡 3 次）。`frame-churn` 8 次都是 `DetachUnknownFrame`、都在 2 秒內，盤點時看到的 `SrcdocOfUnknownFrame` 和 `CommitOfNoNavigation` 沒再出現，預期只寫一種。
+- **intermittent**（兩個，寫在情境的 `intermittent`）：`images-at-once`（8 個 120 MiB 的 `<img>`，renderer 被結束 4 次裡 3 次，12 個 120 MiB 和 16 個 100 MiB 2 次裡 1 次，24 個 60 MiB 0 次）、`srcdoc-frame-removed`（4 次裡 3 次）。`frame-churn` 8 次都是 `DetachUnknownFrame`、都在 2 秒內，盤點時看到的 `SrcdocOfUnknownFrame` 和 `CommitOfNoNavigation` 沒再出現，預期只寫一種。（第 3 階段結束時 `SrcdocOfUnknownFrame` 7 次裡有 3 次，改成兩種都預期，見下面第 3 階段結束的檢查。）
 - **格式在這一步多的**（1b 定的格式之外）：`browser-files` 標籤和情境的 `files_limit`（Browser 開著的檔案比開始時多的上限，預設 256）；頁面要另一個分頁時報 `tab=`，由套件用 `Target.createTarget` 開（Chrome 擋沒有使用者動作的 `window.open()`）；頁面沒接住的例外記進報告的附註，同樣的合併、記次數；分頁的 renderer 不在之後兩秒就結束這一次（標 `not-done`），不等到逾時；頁面的回報不帶 referrer（URL 很長的頁面一回報就被結束）；`/big` 帶 `Access-Control-Allow-Origin`；情境照名字排序（`a-b` 的檔名排在 `a` 前面）。
 - **整套接著跑一次**（machopo 約 8 分鐘，其中一個等到逾時的 60 秒）：61 個裡 60 個照預期。`history-state-after-a-redirect` 沒做完：頁面在 `load` 之前就導覽到下一頁，文件還沒完全載入時的導覽照 HTML 取代目前那一筆，沒有上一筆可以回去；單獨跑時剛好比較慢才過。改成等 `load` 之後再導覽，之後 5 次都照預期。
 - **Chrome 整套跑一次**（約 6 分鐘）：61 個裡 60 個通過，`object-churn` 的 Browser 這次長了 179 MiB（單獨跑時 105），照它放寬到 256 MiB。
@@ -183,3 +190,38 @@
 - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通過。
 - `sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 通過。
 - `hot_paths` 的 14 個計數測試在整套裡也通過。
+
+### 3a 假的 renderer（2026-12-13，Fedora 45）
+
+- **harness**（`crates/browser/tests/it/fake_renderer.rs`）：`RendererLauncher::Detached` 的分頁，測試替 renderer 送（`WebContents::deliver_from_renderer`，經過 IO thread 那一層的檢查），讀 Browser 送給它的（新的公開的 `WebContents::take_sent_to_renderer`；同步呼叫的回答放在 sequence manager 的另一張表，只有會等的 `sync_wait` 讀得到，所以 `base` 的 `SequenceManager` 加了不等的 `take_replies`，`renderer` 的 `RendererReceiver` 加了 `take_replies_for_testing`），`commit` 照 renderer 那樣回報 Browser 叫它 commit 的文件。Browser 給的 ID 照型別名（16 個位元組的 token 的 newtype，和包著數字的 newtype）和欄位名（數字）記下來，從訊息的 `Serialize` 讀（一個不寫東西的 serializer，和 `protocol::message_name` 同一個手法），協定加的訊息和欄位不用改它；3b 的產生器從這裡挑。現在的位元組 fuzzer 改用它（行為不變，只是 Browser 送的訊息會讀掉、不再堆著），fuzz target 也 include 它（`cargo check` 過）。
+- **表**（`crates/browser/tests/it/bad_messages.rs`）：一列是名字、從哪裡送（`At::Start` 分頁剛開、`At::Committed` 文件 commit 之後）、造訊息的函式、預期（`Refused(reason)` 或 `Answered(…)`）、之後還要成立的（`then`）。每一列自己的分頁和 storage，一個測試跑完、一起列出不對的；另一個測試確認表會在該失敗時失敗（別的理由、該回答的被拒絕、`then` 不成立）。整張表 0.1 秒。
+- **從子 process 搬過來的五種**：用沒給過的 loader 寫 cookie、沒有 frame 的 storage area（回答 `None`、不結束）、沒有 initiator 的請求、別的網站的 blob URL（之後沒有登記）、別的 renderer 登記過的 blob URL（之後還是那個 renderer 的）。`renderer_process.rs` 拿掉了它們的 role、`rogue_on_commit`、`rogue_answered` 和兩個測試（`a_storage_area_of_no_frame_is_answered`、`a_renderer_registers_no_blob_url_but_its_documents_own`）；留下 `garbage`（通道自己拒絕）、`another's cookies`（process 真的被結束、分頁顯示 renderer 不在了）、frame sink 那幾種（Viz 的通道）和用完記憶體。
+- **mutation test**（`mutate-3a.toml`，18 條）：五個檢查（理由換掉、不拒絕、不回答）、Browser 拒絕之後分頁沒有當成 renderer 不在、同步呼叫的回答不讀、`take_replies` 不拿、harness 的 commit 不回報、ID 的記法（重複記兩次、序列不照它的名字、16 個位元組的 tuple 不當 token、tuple 的部分照 tuple 的名字、newtype 裡的照欄位名）、表自己的判斷（任何拒絕都算、拒絕當成回答、不看 `then`）、fuzzer 不數訊息。第一輪 17 條抓到；沒抓到的是「commit 不回報」：測試比的是 `visible_url`，Browser 自己開始的導覽在 commit 之前就顯示它的網址，改比 `last_committed_url` 之後抓到。不拒絕和不回答的那幾條要等到 30 秒的期限才失敗（等條件，不等時間；通過時不等）。
+- **跑過的檢查**：`cargo test -p base -p renderer -p browser` 都過（`browser` 的整合測試 364 個）。`browser` 的整合測試另外連跑 8 次，`dom_storage::a_pages_local_storage_lasts_in_the_profiles_folder` 失敗 3 次（`docs/test-gaps.md` 已經記著的那個：重開 profile 時 `InUse`；表和 harness 不碰 profile 的資料夾），其他每次都過。`cargo clippy -p browser -p base -p renderer --all-targets -- -D warnings` 過；sanity 的七項都過；fuzz 的 crate `cargo check` 過；`test.py browser fuzz --minutes 2` 跑了 70686 個輸入，沒有失敗。
+
+### 3b 被攻破的對端（2026-12-13，Fedora 45）
+
+- **產生器**（`crates/browser/tests/it/message_generator.rs`）：serde 的 `Deserializer`，讀 fuzzer 的位元組（用完了讀 0）。token 照 newtype 的型別名、數字照欄位名，四次裡三次從 `Given`（Browser 送給假的 renderer 的）挑，一次是亂的；網址照欄位名（含 `url`、`referrer`、`href`、`src`）從這一頁、同源的路徑、fragment、別的網站、兩種 `blob:`、`data:`、`about:blank`、亂的字串裡挑，origin（含 `origin`、`initiator`）從這一頁的、別的網站的、`null`、亂的裡挑。只有通道做得出來的（data pipe 的一端、檔案；`SharedBuffer` 和 `BigBuffer` 從位元組做得出來）產生失敗時，下一次把它所在最裡面的 `Option` 換成 `None`、序列換成空的，重來（每次換掉一個沒換過的，最多 64 次）。巢狀最多 12 層，序列、map、字串最多 6 個。
+- **harness**（`compromised_renderer_fuzz.rs`）：每個輸入一個分頁，先載入 process 裡的伺服器上的一頁（`page.test` 對到 127.0.0.1，其他 host 都找不到）、假的 renderer 照常 commit；之後照位元組：再載入一次並 commit、導覽到產生的網址、renderer 不在了、等 20 ms、送一則產生的訊息。伺服器和 storage 給所有的輸入共用（和第一個 fuzzer 一樣）。第二個 fuzz target `compromised_renderer`，`test.py browser fuzz` 兩個都跑（`--minutes` 是每一個的），找到的輸入放在 `fuzz/regressions/compromised_renderer/`（照 `ipc` 的放法：第一個的在最上層）。
+- **走得多遠**：原本想用「沒被拒絕的比例」量表的效果，可是量了不是：300 則裡有表的 244 則沒被拒絕，沒有表（`Given` 是空的）的 239 則。名字是亂的 frame token 的訊息，Browser 當成已經不在的 frame 的晚到的訊息丟掉，不算壞訊息；「Browser 回了 renderer 什麼」也不行（沒有表的反而多：問不存在的 frame 的同步呼叫照樣回答 `None`）。改成直接看一種訊息走到了沒有：產生 1000 則 `RegisterBlobUrl`，透過這一頁的 loader 真的登記了、載得到的，有表 20 則，沒有表 2 則（loader 是小的數字，亂數偶爾碰到）；測試要至少 10 則。拒絕的理由也看得出差別：300 則裡 `UnknownLoader` 有表 5 次、沒有表 16 次。
+- **測試**：產生器的（從表挑的比例在一半到全部之間、序列照它的名字、各種網址和 origin、通道才做得出來的不放、`[]` 也做得出來；`RendererHostMsg` 的每一種都做得出來；`loader`、`navigation_id`、`area` 在 Browser 送的和 renderer 送回的訊息裡名字一樣，改了一邊的名字會失敗；自己包著自己的值不超過 12 層，64 KiB 的 `1` 也一樣），harness 的（輸入的每一步：一開始 commit 了、再 commit、導覽、renderer 不在了、送出、loader 0 的 cookie 被拒絕、`RegisterBlobUrl` 走到登記）。
+- **fuzz**：`test.py browser fuzz --minutes 2`，`renderer_message` 91338 個輸入（cov 10578，語料是之前留下的），`compromised_renderer` 23113 個（每秒 192 個：每個輸入都要載入、commit 一頁；cov 16366，從空的語料開始；兩個的 cov 不能直接比，第二個多了 commit、網路和伺服器的程式），都沒有失敗。
+- **mutation test**（`mutate-3b.toml`，16 條）：產生器（表裡的一次都不挑、每次都挑、token 不從表挑、挑了的 token 不是 newtype 的內容、網址和 origin 的欄位當成一般的字串、沒有同源的 `blob:`、struct 的欄位不照欄位名、序列不照它的名字、失敗的那個不換掉、換掉的照樣做、巢狀超過上限）和 harness（不再 commit、不導覽、renderer 不離開、訊息沒送）。第一輪 15 條抓到；沒抓到的是「序列不照它的名字」：測試只看有沒有一個序列含 55，亂數產生的 400 個裡也碰得到，改成看序列裡的數字一半以上是 55（照名字挑時約四分之三）之後抓到。
+
+### 3c 守規矩的對端（2026-12-13，Fedora 45，ci build 和 Chrome for Testing）
+
+- **頁面**（`tests/boundary/pages/random-actions.html`，加上它的 frame 和 worker）：17 種動作（frame 的建立、導覽、移除、送訊息和 port；worker 的開始、結束、送訊息和 port；`MessageChannel` 的建立、送、關；WebSocket 的開、送、關；資料庫的開、寫、關、刪），同時最多 6 個 frame、8 個 worker、16 個 port、6 個 WebSocket、4 個資料庫。整份清單在第一步之前由 seed（mulberry32）排好：每一步的動作、對同一種的第幾個（只有前面的步驟改變每一種的個數，所以也只由 seed 決定）、怎麼做（frame 的網址：這個網站或別的網站的 frame 頁面、`about:blank`、別的網站的 `/tiny`）、之後等不等（不等、等下一個 task、等 0 到 19 ms）。做完等 1 秒，每個 frame 頁面要回答它載入時的那一步（還沒載入新的那一頁的不算）、每個 worker 要回答，再 fetch 和開一個資料庫。做到第幾步一次只有一個回報在路上。
+- **套件多的**：情境的 `seed`（加在頁面的網址上）；伺服器的 `/report?step=`（記下最遠的一步和它的動作，結果的附註裡印出來；頁面被結束之後問不到，只能一路報）；`--explore N`：N 個新的 seed（系統的亂數），照套件裡第一個 `random-actions` 的情境的上限跑，預期是通過，或照套件的 seed 記著的任一種失敗（決定 12 改了這一點，理由寫在那裡），最後印出各種結果各有幾個。
+- **做的時候改的**：頁面的清單原本叫 `frames`，和 `harness.js` 的 `frames()` 撞名，頁面一開始就丟例外；不回答的 frame 原本用 `nothing.html`，它會報 `done`，頁面不到半秒就算做完，改成沒有 script 的 `/tiny`；原本 1000 步，一個 seed 不到 4 秒做完，改成 3000 步（10 秒左右，決定 12 估的範圍，交錯也多）；Chrome 的 Browser 開著的檔案比開始時多 738 到 790 個（machopo 70 到 160），照套件記憶體上限的慣例把這幾個情境的 `files_limit` 設成 1024，註解寫上 Chrome 的數字。
+- **三個 seed**：machopo 上 seed 1 和 2 每次都被結束（`DetachUnknownFrame`，和 `frame-churn` 同一個已知的限制，`docs/limitations.md` 的「隔離」第 8 種），各跑 5 次理由都一樣；看了步數的各 2 次都在同一步附近（seed 1 是 1107 和 1112，seed 2 兩次都是 2801），表示清單只由 seed 決定；seed 3 每次都通過。Chrome 三個都通過（長了 100 到 109 MiB，17 到 18 秒）。
+- **探索 20 個 seed**：11 個通過，5 個 `DetachUnknownFrame`（已知），4 個 `SrcdocOfUnknownFrame`（新的）。最快的一個（2272246602）在第 160 步附近：上一層把別的網站的 iframe 導覽到 `about:blank`（換回上一層的 process），下一個 task 再設它的 `src`，上一層的 renderer 每次設 `src` 都送 `DidChangeSrcDoc`（清掉 srcdoc），名字是 Browser 還不認得的 frame。用一個臨時的頁面確認：這樣做第一次就被結束（0.2 秒）；同一個 task 裡連設兩次、或兩個別的網站的網址之間，都不會；Chrome 都通過。這個 seed 留成情境 `random-actions-2272246602`（3 次都一樣，Chrome 通過），限制寫進「隔離」的第 8 種。
+- **測試**：`boundary_test.py` 多的（`seed` 的格式和網址、新的 seed 照套件的情境跑和它們預期的結果、各種結果的個數、伺服器記最遠的一步）。有一次在 ci build 同時跑的時候有一個測試失敗（輸出沒留下來），之後 14 次都通過，沒有找到是哪一個；伺服器的測試有看速度的，機器很忙時可能不準。
+- **mutation test**（`mutate-3c.toml`，13 條）：`seed` 不放進網址、不讀、什麼數字都收；新的 seed 沿用套件的 seed、只照第一個情境的預期、不預期通過、只預期通過、照任何一個情境跑、多一個；結果的個數不分；伺服器記最後一個而不是最遠的、不記、快照裡沒有。13 條都抓到。頁面本身沒有 mutation test：要在瀏覽器裡跑；清單只由 seed 決定這件事，由同一個 seed 每次在同一步附近失敗看出來。
+
+### 第 3 階段結束的檢查（2026-12-13，Fedora 45）
+
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`sanity_numerics_test.py`、`ci_patches_test.py`、`mutate_test.py`、`cargo test --workspace` 都通過（3b 時 `browser` 的整合測試跑到過一次 `dom_storage` 那個已知不穩定的測試失敗，`docs/test-gaps.md` 已有那一列；這次沒有）。
+- 整套 `test.py boundary`（65 個情境）：63 個照預期，兩個不是，都和第 3 階段的改動無關（Browser 這一階段只多了給測試用的讀取）：
+  - `frame-churn` 被結束的理由是 `SrcdocOfUnknownFrame`，不是預期的 `DetachUnknownFrame`。它的頁面每次都是新的亂數，3c 找到的那種交錯（上一層把正在換回來的 frame 再導覽）也碰得到；再跑 6 次，`DetachUnknownFrame` 4 次、`SrcdocOfUnknownFrame` 2 次。都是「隔離」的第 8 種，預期改成兩種都可以（`intermittent` 寫了原因和次數）。
+  - `canvases-every-frame` 通過了（預期 renderer 自己的佇列滿了、自己結束）：那一次 renderer 長到 1.3 GiB、跑了 8 秒，平常是 57 MiB、2 秒就結束。單獨再跑 6 次都照預期，預期改成也可以通過（`intermittent`）。
+- `boundary_test.py` 通過；`--explore 20` 的結果在 3c 的一段。
