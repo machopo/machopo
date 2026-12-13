@@ -139,12 +139,13 @@ fn crash() -> ! {
     // that is done with its memory: half a minute and more, measured on a
     // machine that pipes them to a collector. A crash that was asked for
     // has nothing in it to look at.
+    // If it can't be, the process still ends, only later.
     #[cfg(target_os = "linux")]
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "best effort: if it fails, the process still ends, only later"
-    )]
-    let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+    if let Err(error) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        tracing::warn!(%error, "the crash can't skip the core dump");
+    }
     std::process::abort()
 }
 

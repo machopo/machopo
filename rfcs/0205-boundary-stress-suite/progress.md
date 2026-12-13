@@ -109,7 +109,7 @@ mutation test 的結果在下面「做過的檢查」各段；spec 已刪，要�
 
 - **計數的點**：`protocol` 送訊息的四個地方是 `Send <訊息>`，拿訊息做事的每一條 thread 是 `Receive <訊息>`，`sync_call_of` 和 worker 的 `load_with_timeout` 是 `SyncCall`，`ipc` 的 13 處複製是 `ipc::Copy…`（span，帶位元組數）。訊息的名字由 `protocol::message_name` 照 serde 的 variant 讀。
 - **計數的工具找到的**：讀 trace 的程式只在 track event 推 incremental clock，Perfetto 是每個帶時間的 packet 都推，main thread 的 slice 早了 0.4～5 ms，改了；`performance.mark` 照規格粗化到 100 µs，測試在 mark 和要數的事之間留 5 ms；一則帶 body 的訊息的長度和串流的段數會變，複製比總量不比次數。
-- **字型的測試**：次數看機器，比的是每一次都是同步等、經過 Browser 的 IO thread、由字型的 thread 回答；沒有系統字型的機器跳過（看段落的寬，不看有沒有問到 family：用成測試字型時那樣會空過）。
+- **字型的測試**：次數看機器，比的是每一次都是同步等、經過 Browser 的 IO thread、由字型的 thread 回答；沒有系統字型的機器跳過（看段落的寬，不看有沒有問到 family：用成測試字型時那樣會空過）。merge 回 `main` 之後在 CI 的 runner 上失敗：原本量的是頁面有了文字之後第一次用 `monospace`，可是 fontconfig 的 `FcFontSort` 帶 trim，字型少的機器上每個 generic family 代表的是同一組 family，頁面載入時已經都問過，第一次用 `monospace` 就什麼都不問。只給 fontconfig 一個字型（`FONTCONFIG_FILE`）時在本機重現。改成頁面在 mark 之前沒有文字，第一段文字就是第一次用，多數到 script 的 fallback（`GetFontFallback`）。在本機的字型、只給一個、兩個、Liberation 三套下都整個跑完並通過；mutation test 3 條（family 沒記住、拉丁文的 fallback 沒記住、每個 script 的 fallback 都沒記住），本機的字型和只給一個字型時都抓到。
 - **和 Chromium 不同的地方**（讀原始碼，對照寫在 `docs/hot-paths.md`，留給之後的子 RFC）：每個畫面的 tile 建新的 shared image（Chromium 重複用）；`BeginFrame` 和輸入事件經過 renderer 的 IO thread；按下滑鼠多一則 `DidReceiveUserActivation`；`document.cookie` 和 `navigator.cookieEnabled` 每次都同步等（Chromium 用共用記憶體的版本號跳過、`cookieEnabled` 讀 frame 的設定）；不串流的 body 複製 3 次（Chromium 2 次）。`cookieEnabled` 那一列原本寫 Chromium 每次都問，2d 量了之後讀 `152.0.7977.82` 的原始碼更正。
 - **順便守住的**：`docs/test-gaps.md` 的「沒有計數守著的優化」有兩項現在有計數（分頁轉告 shared image 的像素用完了、compositor 把 tile 直接畫在通道的共用記憶體裡）。
 - **基準**（`python3 scripts/bench.py ipc`；machopo 是 `771569b3` 加上第 2 階段的改動，Chrome for Testing `152.0.7977.82`，都是 headless、綁在最快的 CPU 上，接電源）。每格是 3 次、每次 10 個值的中位數（95% 區間）；比是 machopo 的時間 ÷ Chrome 的時間。兩邊別的網站的 iframe 都在自己的 process（跑著時用 `Target.getTargets` 確認）；machopo 的 network service 是 Browser 裡的 thread，Chrome 的是自己的 process；machopo 五項都快，原因沒有往下分析。之後的子 RFC 在這台機器上用 `bench.py ipc --against <改之前的 commit>` 對這張表。
@@ -152,3 +152,8 @@ mutation test 的結果在下面「做過的檢查」各段；spec 已刪，要�
 ### 每個階段結束的檢查
 
 每個階段做完時都跑了 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`cargo test --workspace`，都通過；最後一次（第 4 階段）7300 個通過、0 個失敗、2 個略過，另外 `sanity_numerics_test.py`、`mutate_test.py`、`ci_patches_test.py`、`fuzz_runner_test.py`、`boundary_test.py` 通過。
+
+### merge 回 `main` 時（2026-12-14）
+
+- rebase 到 `main` 之後，`main` 上對 boundary 的 crate 打開的 lint 抓到這份加的兩處用索引的地方（`targetCrashed` 的 `badMessageReason`、`automation_session.rs` 找 client），改成不會 panic 的寫法；`crash()` 裡只在 Linux 編的那一行丟掉了 `set_dumpable_behavior` 的結果，`main` 的 lint 原本就因它失敗，改成失敗時記一行警告，再照樣 abort。rebase 後 `cargo test --workspace` 7420 個通過、0 個失敗、2 個略過；`browser` 的 fuzz crate 也編過。
+- CI 上 `hot_paths::a_font_familys_first_use` 失敗（第 2 階段的「字型的測試」）。`0205` 推上去時 CI 就已經失敗，當時只看了 nightly 的 `browser-fuzz`，沒有看到。

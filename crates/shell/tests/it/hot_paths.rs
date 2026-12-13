@@ -586,29 +586,33 @@ fn a_window_opened() {
     );
 }
 
-/// A family of the system's fonts used the first time (with the
-/// system's fonts, not the test fonts): each family the generic family
-/// stands for, and its files, are questions the main thread waits for,
-/// which the browser's font thread answers. How many depends on the
-/// machine's fonts, so the test counts what each is: every question a
-/// wait, each answered. The family used again asks nothing, nor does one
-/// reached another way first (Thai text's fallback, then its name).
+/// The system's families used the first time (with the system's fonts,
+/// not the test fonts): each family the page's text reaches, its files,
+/// and the families its script falls back to are questions the main
+/// thread waits for, which the browser's font thread answers. How many
+/// depends on the machine's fonts, so the test counts what each is: every
+/// question a wait, each answered. A family used again asks nothing, nor
+/// does one reached another way first (Thai text's fallback, then its
+/// name).
 #[test]
 fn a_font_familys_first_use() {
+    // No text until the marks, so the page's first is the first use of
+    // whichever families its standard font stands for on the machine. (A
+    // generic family used after it may ask nothing: where there are few
+    // fonts, every generic family stands for the same ones.)
     let routes = [(
         "/",
-        Route::ok("text/html", "<!DOCTYPE html><p id=a>a</p><p id=b>b</p>"),
+        Route::ok("text/html", "<!DOCTYPE html><p id=a></p><p id=b></p>"),
     )];
-    let first = between_marks(
-        "const a = document.getElementById('a'); a.style.fontFamily = 'monospace'; a.offsetWidth",
-    );
+    let mut system = text::SystemFontManager::new(text::SystemFonts::find());
+    let first =
+        between_marks("const a = document.getElementById('a'); a.textContent = 'a'; a.offsetWidth");
     let again = between_marks_after(
-        "const a = document.getElementById('a'); a.style.fontFamily = 'monospace'; a.offsetWidth",
-        "const b = document.getElementById('b'); b.style.fontFamily = 'monospace'; b.offsetWidth",
+        "const a = document.getElementById('a'); a.textContent = 'a'; a.offsetWidth",
+        "const b = document.getElementById('b'); b.textContent = 'b'; b.offsetWidth",
     );
     // The first family Thai text falls back to, as the browser has it: the
     // renderer asks for it as the text's fallback, then knows it by name.
-    let mut system = text::SystemFontManager::new(text::SystemFonts::find());
     let thai_family = system
         .fallback(*b"Thai")
         .first()
@@ -617,11 +621,8 @@ fn a_font_familys_first_use() {
     let thai_then_named = |name: &str| {
         between_marks_after(
             "const a = document.getElementById('a'); a.textContent = '\\u0e2a\\u0e27\\u0e31\\u0e2a\\u0e14\\u0e35'; \
-             a.offsetWidth",
-            &format!(
-                "const b = document.getElementById('b'); b.style.fontFamily = {}; b.offsetWidth",
-                json!(name)
-            ),
+             const b = document.getElementById('b'); b.textContent = 'b'; a.offsetWidth",
+            &format!("b.style.fontFamily = {}; b.offsetWidth", json!(name)),
         )
     };
     for args in [PROCESS, THREADS] {
@@ -659,14 +660,16 @@ fn a_font_familys_first_use() {
         let families = count("Send RendererHostMsg::GetFontFamily", "CrRendererMain");
         let files = count("Send RendererHostMsg::GetFontFiles", "CrRendererMain");
         assert!(families > 0 && files > 0, "{args:?} {counted:?}");
+        let fallbacks = count("Send RendererHostMsg::GetFontFallback", "CrRendererMain");
         assert_eq!(
             count("SyncCall", "CrRendererMain"),
-            families + files,
-            "{args:?}"
+            families + files + fallbacks,
+            "{args:?} {counted:?}"
         );
         for (asked, answered) in [
             ("GetFontFamily", "FontFamily"),
             ("GetFontFiles", "FontFiles"),
+            ("GetFontFallback", "FontFallback"),
         ] {
             let asks = count(&format!("Send RendererHostMsg::{asked}"), "CrRendererMain");
             let ask = format!("Receive RendererHostMsg::{asked}");
