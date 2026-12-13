@@ -91,6 +91,36 @@ Browser 看送給 renderer 的結果只有 5 處：上面 4 個包裝（只記 l
 
 **守規矩的 renderer 就會碰到的連鎖**：一個 frame 被通道拒絕時，`draw_and_submit` 照樣兌現它的 swap promise，但 Viz 那個 sink 的 `pending` 永遠不清。那個 sink 從此拿不到 `BeginFrame`，等那個畫面的輸入 ack 和 visual state 都不會來，要換一個新的 sink 才恢復。
 
+### 編號和已有的失敗的路
+
+第 2 段開始時（2026-12-14）在 `0211`（`35281a08`）上讀的，讀的人是那時開的子代理，沒有跑。每一種請求接上哪一條失敗的路在 `README.md` 的「已決定的事項」第 8 條。
+
+**編號**：今天各是各的計數，同一個數字在 Browser 那一側靠種類和 `worker` 分開（`render_process_host.rs` 的 `LoadKey`）。
+
+- `call_ids`：一個 renderer 一個，main thread 和 worker 共用。字型、cookie、storage、`CreateNewWindow`、main thread 的同步 XHR 用它。
+- `loader::next_request_id`、`next_begin_navigation_id`：每條 thread 一個（thread-local）。
+- worker 的 `last_request`：每個 worker 一個。
+- blob 的讀、WebSocket、`BroadcastChannel`：一個 renderer 一個；blob 的讀的編號和 WebSocket 送 blob 時的讀共用。
+- IndexedDB 的請求、transaction、cursor：每個 isolate 一個（`dom_js` 的 `IdbState`）。
+- dedicated worker 用隨機的 token；`SharedWorker` 的 `client_id` 用 `next_worker_id`。
+- 沒有編號的：`ShowPopupMenu`（一個 local root 一格，新的取代舊的）、`RequestIdleFrame`（照 local root）、輸入的 ack（照順序）。
+- Browser 這一側：導覽、visual state、hit test、焦點交接和剪貼簿的 token 各是每個分頁一個計數；port 交接的 serial 每個 storage partition 一個；WebDriver 的編號是 client 給的；CDP 的編號在 JSON 裡。
+
+**換過去時要注意的**：
+
+- 同步的回答不經過 task 的佇列（`post_reply`），`RequestFailed` 也要走它，等的 thread 才醒得過來。
+- worker 的同步載入（同步 XHR、`importScripts`）在 worker thread 上用 `tasks.next` 等，只認同一個編號的 `ResourceResponse`；`RequestFailed` 要放進同一個篩選。
+- `text` 把字型的回答永久記住，包括「沒有」，所以失敗之後一直是「沒有這個字型」。失敗只在 Browser 不在或被拒時發生，被拒的下次也一樣被拒，所以不改（Chromium 也把失敗的 fallback 記到 process 結束）。
+- 載入的回答可以只到一半：收到 head 之後 `fetch()` 已經 resolve、XHR 的 `readyState` 已經前進，失敗要變成「完成時出錯」。串流和不串流的載入等的訊息不一樣。
+- IndexedDB 的 `open()` 有中間的回答（`Blocked`、`UpgradeNeeded`）；`CommitTransaction` 沒有直接的回答，由 `TransactionComplete` 或 `TransactionAbort` 結束。
+- `CreateNewWindow` 回 `Created` 時，Browser 已經建好分頁和 local root，renderer 同步建 page；之後的失敗要關掉那個分頁（推）。
+- commit 之前 Browser 已經改了 frame tree、loader 和 speculative 的 host，失敗要照 `discard_speculative` 退回去（推）。
+- 好幾個 renderer 的處理只在 `active_root` 找得到時回答（`HitTestAt`、`RequestVisualState`、WebDriver、`DeliverClipboardPaste`），找不到時今天什麼都不送。
+- `NavigationCancellationWindowEnded` 不是回答：失敗時放掉扣著的 commit，不是讓導覽失敗（推）。
+- IndexedDB 的 `versionchange`：失敗當成 `close_connection`，不是當成 ack（推）。
+- WebDriver 今天的 `webdriver_dropped` 是「安全的話再送一次」，和失敗的意思不同。
+- 截圖的 `Reply` 和 Viz 的 `CopyOutputRequest` 都沒有 `Drop`；Viz 先不在時被丟掉，CDP 的命令永遠沒有回答（推）。
+
 ### Browser 的 thread 等 renderer
 
 | 等待 | thread | 逾時 |
@@ -189,6 +219,41 @@ renderer 送給 Browser 的訊息是搬過去的（crossbeam 的 unbounded），
 | 這一層在哪 | bindings，不在 Mojo 的 core | IPDL 生成的程式和 `ProtocolUtils` | `IPC::Connection` |
 
 Mojo 一個介面一條 pipe，所以「關掉回答一方的 pipe」只影響那一個介面；machopo 一個 renderer 一條控制通道，關掉就是結束整個 renderer。
+
+### 每一種請求失敗時頁面看到什麼
+
+第 2 段開始時（2026-12-14）讀的：Chromium（`98a88a4f`）、Firefox、WebKit 的 `main`，用 `gh api` 讀檔案；讀的人是那時開的三個子代理。Chromium 的三條我自己抽查過，都對：`render_frame_impl.cc` 的 `CreateNewWindow` 失敗時回 `nullptr`；`idb_factory_client.cc` 被丟掉時給 `AbortError`；`xml_http_request.cc` 把 cancellation 當成 `abort`。
+
+這裡的失敗指對方不在或通道斷掉，各家的通用規則在上一節。另外：
+- Firefox 的 PContent 斷掉時 content process 直接結束，頁面看不到；下表是單一個 actor 斷掉或送不出去的情況。
+- WebKit 在 Cocoa 上，同步送給 UI 失敗時 web process 直接結束。
+- Chromium 綁在 IPC 通道上的介面（`NavigationClient`、`LocalFrameHost`）在回答被丟掉時不關，等的一方永遠等。
+
+| 請求 | Chromium | Firefox | WebKit |
+| --- | --- | --- | --- |
+| 字型 | 退回下一個字型、最後的字型；失敗的 fallback 記到 process 結束 | 跳過那個字型；全部都不能用時當掉 | 不經過 IPC（系統字型在 web process 裡） |
+| 讀 `document.cookie` | `""`，下次重新連 | 不問（cookie 是推過來的） | `""` |
+| `navigator.cookieEnabled` | 不問（設定是推過來的）；`CookieJar::CookiesEnabled` 失敗時是 `false` | 不問 | `false`，記到文件結束 |
+| localStorage、sessionStorage | 當成空的、不丟；寫入只在本地，之後丟掉 | 丟 `NS_ERROR_FAILURE`（不是 DOMException） | 當成空的、不丟；寫入當成成功 |
+| `window.open` | `null`，不消耗 activation | `null` | `null` |
+| 同步 XHR、`importScripts` | `NetworkError` | `NetworkError` | `NetworkError`（`file://` 例外） |
+| `new Worker()` | Worker 的 `error`；Browser 回答前斷線時沒有事件 | Worker 的 `error` | Worker 的 `error` |
+| 頁面開始的導覽 | 丟掉，頁面照舊；太長的 URL 變成 `about:blank#blocked` | 頁面照舊，只有某些錯誤碼出錯誤頁 | 當成 Ignore，頁面照舊 |
+| `fetch()`、XHR、`<img>`、`<script>` | ERR_ABORTED：`fetch()` 是 `TypeError`，XHR 觸發 `abort`，`<img>`、`<script>` 觸發 `error` | `fetch()` 是 `TypeError`（body 中途是 `AbortError`），XHR、`<img>`、`<script>` 觸發 `error` | `fetch()` 是 `TypeError`，XHR、`<img>`、`<script>` 觸發 `error` |
+| blob 的讀 | 拿到大小前斷線時永遠等，之後是 `NotReadableError` | `FileReader` 是 `NotReadableError`；`blob.text()` 拿到截斷的資料 | `NotReadableError`；`blob.size` 變成 0 並記住 |
+| IndexedDB | `open()`、`deleteDatabase()` 是 `AbortError`；`databases()` 和請求永遠等 | 大多沒有事件，永遠等 | 全部 `UnknownError`，連線觸發 `close` |
+| WebSocket | `error` 再 `close`（1006） | actor 斷掉時沒有事件 | `error` 再 `close`（1006）；已經 `close()` 的只有 `error` |
+| `SharedWorker` 連線 | Browser 回報失敗時 `error`；斷線時沒有事件 | 同 Chromium | 沒有事件 |
+| `<select>` 的選單 | 停在開著，下一次點擊被吃掉 | 停在開著 | 停在開著 |
+| 讀剪貼簿 | 同步的讀是 `""`；`navigator.clipboard.readText()` 永遠等 | `NotAllowedError` | `NotAllowedError` |
+| commit | renderer 不在：ERR_ABORTED，不出錯誤頁；回答被丟掉：30 秒後「沒有回應」 | 載入丟掉；當掉的分頁或 iframe 顯示當掉的畫面 | 新的 process 不在：原本的頁面留著；原本的不在：通知 client，沒處理就重新載入 |
+| 同文件的 traversal | renderer 不在：丟掉，不改走跨文件；回答被丟掉：一直留著 | 失敗被忽略，什麼都不發生 | 照當掉的路，重新載入 |
+| 轉址等 renderer | 子資源的：renderer 不在時 ERR_FAILED；導覽的轉址不等 renderer | 沒查 | 沒查 |
+| port 交接 | 靜靜關掉（`close` 事件沒有出貨） | 靜靜關掉 | 靜靜關掉 |
+| shared worker 啟動 | 啟動前：每個 client `error`；啟動後：沒有事件 | 開不起來時 `error`；啟動前死掉：沒有事件 | 重新啟動 worker，沒有事件 |
+| `versionchange` | 連線關掉，升級繼續 | 同 Chromium | 同 Chromium |
+| DevTools、WebDriver | 當掉時 `targetCrashed`；換 process 時可能跑 script 的命令失敗，其他的再送 | 以 `AbortError` 拒絕；Marionette 最多再試 10 次 | 移除 target；`evaluateJavaScriptFunction` 報成成功、結果是空字串 |
+| 輸入的 ack、hit test | ack 沒有預設值，等 hang 的偵測；hit test 5 秒逾時後送給上一個知道的 target | 沒查 | 沒查 |
 
 ### 同步的呼叫
 

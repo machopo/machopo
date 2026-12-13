@@ -77,7 +77,10 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
 - **同步呼叫**：`sync_call(_of)` 的 `send` 回傳送的結果，被拒時當場回 `Err`；IO thread 收到 `RequestFailed` 時和回答一樣交給 `sync_wait`。呼叫的地方（字型、cookie、storage、`CreateNewWindow`、同步 XHR）各自把 `Err` 變成頁面看到的失敗。
 - **Browser 等 renderer 的**：commit、`NavigationCancellationWindowEnded`、同文件的 traversal、shared worker 啟動、`RequestVisualState`、`HitTestAt`、WebDriver 的命令放進 Browser 這一側的表；`RendererGone` 時把那個 renderer 的全部失敗，包括它在別的 frame 開始的。
 - **Browser 裡的兩個**：截圖的 `Reply` 和 `net` 的 `send_cookies` 的 `done` 用 `Responder` 的同一個保證（被丟掉時回失敗）。
-- **換過去的順序**：先從 `protocol` 窮舉每一種請求和它的回答（`request_id` 之外用別的名字的也算：導覽、IndexedDB、WebSocket、blob 的讀、shared worker），列成表，再逐一換；每一種一個反面測試。
+- **換過去的順序**：先從 `protocol` 窮舉每一種請求和它的回答（`request_id` 之外用別的名字的也算：導覽、IndexedDB、WebSocket、blob 的讀、shared worker），列成表，再逐一換；每一種一個反面測試。表和每一種失敗時頁面看到什麼在「已決定的事項」第 8 條，今天的編號和失敗的路在 `details.md` 的「編號和已有的失敗的路」。分三小段：
+  - 2a：型別、兩個方向各一個編號、模型和它的指紋、`test.py tla`；renderer 的同步呼叫（字型、cookie、storage、`window.open`、同步 XHR、worker 的同步載入）換過去。
+  - 2b：renderer 非同步等的換過去（導覽、載入、blob、IndexedDB、WebSocket、worker、`<select>` 的選單）。
+  - 2c：Browser 等 renderer 的，和 Browser 裡的兩個回答。
 - **模型**：`protocol` 的 `tla` 目錄裡的「請求和回答」：兩端、一條有上限的通道（會拒絕、會滿、會關）、回答的一方會丟掉、等的一方會放棄。不變式：每一個登記的請求最後恰好得到一個結果；放棄之後的回答不被交出；通道結束之後表是空的；Browser 的 UI 不等 renderer。每一個不變式同時是 debug build 的斷言。
 
 ### 第 3 段：期限和沒有回應
@@ -108,7 +111,7 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
 ### 分階段
 
 1. **送的結果**：決定 1。
-2. **請求和回答**：決定 2、7。先列出每一種請求（從 `protocol` 的訊息窮舉，不從情境），再逐一換過去。
+2. **請求和回答**：決定 2、7、8。先列出每一種請求（從 `protocol` 的訊息窮舉，不從情境），再逐一換過去；分成 2a、2b、2c 三小段（「詳細設計」的第 2 段）。
 3. **期限和沒有回應**：決定 3、5、6。
 4. **預算表**：決定 4。和 2、3 互不相依。
 
@@ -146,7 +149,7 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
    - Browser 這一側等 renderer 的（commit、`NavigationCancellationWindowEnded`、同文件的 traversal、shared worker 啟動）在 renderer 不在時也從表裡失敗：今天有幾個只清那個 renderer 自己的 frame，別處開始的永遠扣著。
    - Browser 裡兩個沒有 `Drop` 的回答（截圖的 `Reply`、`net` 的 `send_cookies` 的 `done`）用同一個型別。
 
-   不選只在請求的一方（Chromium）：回答的一方丟掉時 Chromium 關掉那個介面的 pipe，machopo 一個 renderer 一條通道，關掉就是結束整個 renderer。不選失敗時給預設值（WebKit）：分不出「沒有 cookie」和「沒拿到」，回答的一方丟掉在 release build 沒有結果。每一種請求失敗時頁面看到什麼，第 2 段開始時從 `protocol` 窮舉請求之後列出來。
+   不選只在請求的一方（Chromium）：回答的一方丟掉時 Chromium 關掉那個介面的 pipe，machopo 一個 renderer 一條通道，關掉就是結束整個 renderer。不選失敗時給預設值（WebKit）：分不出「沒有 cookie」和「沒拿到」，回答的一方丟掉在 release build 沒有結果。每一種請求失敗時頁面看到什麼，第 2 段開始時從 `protocol` 窮舉請求之後列出來（第 8 條）。
 3. **沒有期限的等待：期限到了不結束 renderer，焦點交接照 Chromium 不等**：
 
    | 等待 | 決定 | Chromium | Firefox | WebKit |
@@ -176,13 +179,40 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
    - **renderer 自己的佇列滿**：`ipc` 的 `Gone::QueueFull` 分得出來，renderer 以一個專門的結束碼結束（今天是 0），照 `OUT_OF_MEMORY_EXIT` 的做法；automation 報 `abnormal` 和同一個佇列滿的欄位，K2 的預期是 `renderer-gone:page:abnormal:QueueFull`，`killed` 和 `abnormal` 分得出哪一個方向。Windows 上也當場結束：今天 Windows 上不當場結束，靠的是 Browser 不在時 job 結束 process，但佇列滿時 Browser 還在，最後是 Browser 200 ms 後結束它，結束碼成了 Browser 的。Browser 不在時照舊以 0 結束（三家的 child 都是）。兩種都記 warn，不是 debug。
 6. **`--single-process` 不檢查一則訊息和佇列的上限，寫進 `docs/limitations.md`**：那時 renderer 送給 Browser 的訊息是搬過去的（crossbeam），不序列化；`bench.py` 的 Speedometer、raster、blink-perf、ipc 拿它當「不序列化」的對照，多算一次大小就改了它量的東西。壓力測試照今天只跑分開的 process。這和路線圖 2026-12-12 的看法（「要，至少在測試裡」）不同。不選一樣檢查：上面的成本，加上每則訊息多走一遍。不選只在 debug build 檢查：debug 和 release 的單 process 又不一樣。Chromium 的單 process 有正式用的地方（2026-12-14 讀的：tvOS 預設打開，`content/app/content_main.cc`；Android WebView 在一部分設定下用它，`aw_main_delegate.cc` 為它關掉 shared worker），但它本來就沒有這兩個上限，對照不到；它在單 process 時收到壞訊息是 `NOTREACHED()`，不是結束 renderer（`render_process_host_impl.cc`）。machopo 預設是分開的 process，`--single-process` 要另外加。決定 3 的 join 的期限和決定 2 的失敗的路（對方不在、回答的一方丟掉）照樣適用。
 7. **TLA+ 模型放在它描述的程式的 crate，`sanity.py` 用指紋擋「協定改了模型沒改」**：請求的模型放在 `protocol` 的 `tla` 目錄（新的），`check.py` 和 `ipc` 的同一個樣子（模型、不變式、每一部分拿掉時要找到的反例），跑 TLC 的部分（約 100 行）照抄，`ipc` 分成獨立的 repo 時本來就要拆。`test.py` 加 `tla`，跑每一個 `crates/*/tla/check.py`（`--crate` 只跑一個；`test.py ipc tla` 照舊；`test.py ipc models` 已經是 loom 和 shuttle）。照 RFC 0203 的「已決定的事項」第 16 條在本機手動跑：改到協定的那一段結束時跑。模型的開頭記它描述的 Rust 檔案和它們的 SHA-256，`sanity.py` 重算，不一樣就失敗，看過模型之後用一個命令更新；請求的型別放在自己的檔案裡，別的改動不動它的指紋。不選最上層的 `models/` 放所有子 RFC 的模型：模型離它描述的程式遠，`ipc` 的又照舊在原處，成了兩套。不選和 `ipc` 的放在一起：`ipc` 會分出去，請求的模型不屬於它。不選比 branch 和 `main` 的 git diff：新的一類檢查，在 `main` 上跑的 CI 沒有基準可比。三家的 IPC 都沒有附 TLA+ 的模型，沒有對照。
+8. **每一種請求失敗時頁面看到什麼：接上今天已有的失敗的路，沒有的補上同一種**（2026-12-14，第 2 段開始時確認）。表是從 `protocol` 的 `@boundary` 標了 `reply=` 的訊息和 RFC 0203 的 `inventory.md` 違反規則 2 的訊息的聯集列出來的；今天的路和三家逐項的做法在 `details.md` 的「編號和已有的失敗的路」和「每一種請求失敗時頁面看到什麼」。下面「失敗」包括送不出去、對方不在、回答的一方丟掉、回答被拒。
+   - **renderer 等 Browser 的**：
+     - 字型：當成沒有這個字型，用下一個。
+     - `document.cookie` 讀到 `""`，`navigator.cookieEnabled` 是 `false`。
+     - `window.open` 回 `null`，不消耗 user activation（和被擋下的彈出視窗一樣）；Browser 已經為它建好的分頁關掉，不留孤兒。
+     - 同步 XHR（main thread 和 worker）和 `importScripts` 丟 `NetworkError`。
+     - `new Worker()` 的 script：Worker 上觸發 `error`。
+     - 頁面開始的導覽：不導覽，頁面照舊、停止 loading。子 frame 照今天的 `NavigationDropped`，上一層照樣觸發 `load`；main frame 今天沒有這條路，補上同一條。
+     - blob 的讀：`NotReadableError`（`FileReader` 觸發 `error`，`blob.text()` reject）；`fetch(blob:)` 是 `TypeError`。
+     - WebSocket：先 `error` 再 `close`（1006、`wasClean` 是 false）；頁面已經呼叫 `close()` 的只有 `close`。
+     - `SharedWorker` 的連線：觸發 `error`。
+     - `<select>` 的選單：當成取消。`ShowPopupMenu` 和 `PopupMenuClosed` 加上編號（今天的結果套到當時開著的那一個）。
+   - **Browser 等 renderer 的**：
+     - commit：當成取消的導覽，照 `discard_speculative` 退回去：原本的文件留著、停止 loading、不加歷史，子 frame 的上一層照樣觸發 `load`；不出錯誤頁。
+     - 同文件的 traversal：被拒或回答的一方丟掉時照今天的 `SameDocumentNavigationFailed` 改走跨文件；對方不在時丟掉。
+     - 等 renderer 決定跟不跟轉址的：當成 `CancelResource`，頁面看到網路錯誤。
+     - port 交接：關掉那個 port，扣著的訊息丟掉；另一端沒有事件（MessagePort 沒有 `close` 事件）。
+     - shared worker 啟動：照今天的 `on_script_failed`，每個 client 觸發 `error`。
+     - IndexedDB 的 `versionchange`：當成那個連線關了，升級繼續。
+     - `HitTestAt`：照逾時的做法，送給問的那個 root。
+     - 貼上的 ack：當成到了，放掉扣著的輸入。
+     - visual state、idle frame、WebDriver、CDP、截圖：client 收到錯誤的回答（用今天各自已有的 `TARGET_CLOSED`、`NoSuchWindow` 那一類），不再永遠等。
+     - `net` 丟掉 cookie 的 `done`：照上面，`""` 和 `false`。
+   - **localStorage、sessionStorage 打不開時丟 `SecurityError`**（「Access is denied for this document.」，今天 Browser 回 `None` 時的路；規範拿不到 storage 時丟 `SecurityError`，憑記憶），不記住，下次存取再問。Firefox 也丟，只是丟的不是 DOMException。不選當成空的、寫入只留在本地（Chromium、WebKit）：寫入看起來成功，之後被丟掉，頁面不知道。
+   - **載入失敗是 `NetErrorCode::Failed`**：`fetch()` 是 `TypeError`，非同步 XHR 觸發 `error`（規範的網路錯誤，憑記憶；Firefox、WebKit 也是 `error`）。已經收到 head 的當成 body 中途失敗（stream 出錯、XHR 觸發 `error`），不再給一次回應。不選 `Aborted`（Chromium 斷線時是 ERR_ABORTED，XHR 把它當成取消、觸發 `abort`）：頁面沒有取消這個請求。
+   - **IndexedDB 是 `UnknownError`**：請求觸發 `error`，`databases()` reject，transaction 以 `UnknownError` abort（WebIDL 說它是「和資料庫本身無關的原因」，憑記憶；WebKit 全用它，Chromium 在 Browser 中止 transaction 時用它）。不選 `AbortError`（今天 Browser 對「過時的請求」用它，Chromium 的 `open()`、`deleteDatabase()` 斷線時用它）：在 IndexedDB 它的意思是 transaction 被中止，失敗的 `open()` 用它會誤導。今天「過時的請求」那條不動。Firefox 大多沒有事件。
+   - **不在第 2 段**：輸入的 ack、焦點交接和 `BeginFrame` 在第 3 段（輸入的 ack 沒有編號，只照順序對）。`DidFinishLoad`、`RegisterBlobUrl`、`BroadcastChannel` 的登記和送是沒有回答的通知（「不在範圍內」的第二條）。
+   - 三家的共同點：很多請求在對方不在時什麼都不給，頁面永遠等（Chromium 的 `indexedDB.databases()`、`navigator.clipboard.readText()`、斷線時的 `SharedWorker`；Firefox 的 IndexedDB、WebSocket；WebKit 的 `SharedWorker`）。這份的做法是每一種都有結果，所以有幾項比三家都多。
 
 
 ## 待決定
 
 開始那一段時定、不改變上面的決定的：
 
-- 每一種請求失敗時頁面看到什麼（第 2 段開始時，從 `protocol` 窮舉請求之後列出來，照規範的網路錯誤或 Chromium 對應的失敗）。
 - 靠著焦點交接扣住輸入的測試有哪些、怎麼改成等焦點落地（第 3 段開始時）。
 - 名字和數值：automation 的「沒有回應」事件和讀帳的方法、佇列滿的欄位的名字，renderer 佇列滿的結束碼（照 `OUT_OF_MEMORY_EXIT` 選一個不和別的碰撞的）。
 
