@@ -1116,7 +1116,15 @@ pub fn hit_test_remote_frame(
     let properties = pre.properties(fragment);
     let to_root = pre.trees.to_root();
     let backface_culled = pre.trees.backface_culled(&to_root);
-    let local_pt = point_in_state(pre, &to_root, &backface_culled, point, properties.contents)?;
+    let singular = pre.trees.singular_transforms(&to_root);
+    let local_pt = point_in_state(
+        pre,
+        &to_root,
+        &backface_culled,
+        &singular,
+        point,
+        properties.contents,
+    )?;
     let origin = properties.offset;
     let (b, p) = (&fragment.border, &fragment.padding);
     let content = RectF::new(
@@ -1198,10 +1206,11 @@ impl VisualOverflow {
         let trees = &pre.trees;
         let to_root = trees.to_root();
         let backface_culled = trees.backface_culled(&to_root);
+        let singular = trees.singular_transforms(&to_root);
         let mut by_element: NodeIdHashMap<Vec<RectF>> = NodeIdHashMap::default();
         for chunk in &artifact.chunks {
             let state = chunk.state;
-            if backface_culled[state.transform.0] {
+            if backface_culled[state.transform.0] || singular[state.transform.0] {
                 continue;
             }
             let clip = clip_bounds(pre, &to_root, state.clip);
@@ -1257,6 +1266,7 @@ pub(crate) fn occluded(
     let _span = trace_event::trace_event!("LayoutObject::HitTestForOcclusion");
     let to_root = pre.trees.to_root();
     let backface_culled = pre.trees.backface_culled(&to_root);
+    let singular = pre.trees.singular_transforms(&to_root);
     let mut overflow_seen = NodeIdHashSet::default();
     let hit = Walker {
         pre,
@@ -1266,7 +1276,7 @@ pub(crate) fn occluded(
             let Some(node) = found.node else {
                 return false;
             };
-            if backface_culled[found.state.transform.0] {
+            if backface_culled[found.state.transform.0] || singular[found.state.transform.0] {
                 return false;
             }
             if effects(pre, found.state.effect).any(|e| pre.trees.effect[e.0].opacity == 0.0) {
@@ -1430,10 +1440,11 @@ fn point_in_state(
     pre: &PrePaint,
     to_root: &[Transform],
     backface_culled: &[bool],
+    singular: &[bool],
     point: PointF,
     state: PropertyTreeState,
 ) -> Option<PointF> {
-    if backface_culled[state.transform.0] {
+    if backface_culled[state.transform.0] || singular[state.transform.0] {
         return None;
     }
     let trees = &pre.trees;
@@ -1446,7 +1457,11 @@ fn point_in_state(
     } else {
         point
     };
-    let at = |transform: TransformNodeId| to_root[transform.0].project_point_2d(point);
+    let at = |transform: TransformNodeId| {
+        (!singular[transform.0])
+            .then(|| to_root[transform.0].project_point_2d(point))
+            .flatten()
+    };
     let unclipped = trees.clip_chain(state.clip).iter().all(|clip| {
         let clip = &trees.clip[clip.0];
         // Inside its rounded corners too (Blink's
@@ -1471,9 +1486,10 @@ fn point_in_state(
 fn hits_at(pre: &PrePaint, point: PointF) -> impl Fn(&Target<'_>) -> bool + '_ {
     let to_root = pre.trees.to_root();
     let backface_culled = pre.trees.backface_culled(&to_root);
+    let singular = pre.trees.singular_transforms(&to_root);
     move |target: &Target<'_>| {
         let in_state = |state: PropertyTreeState| {
-            point_in_state(pre, &to_root, &backface_culled, point, state)
+            point_in_state(pre, &to_root, &backface_culled, &singular, point, state)
         };
         match (target.svg, target.cell) {
             (Some(node), Some(cell)) => in_state(pre.svg_states[&(node as *const SvgNode)])

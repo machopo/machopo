@@ -1400,6 +1400,9 @@ impl LayerTreeHostImpl {
                     || tree
                         .property_trees
                         .is_backface_culled(layer.properties().transform, &offsets)
+                    || tree
+                        .property_trees
+                        .is_singular(layer.properties().transform, &offsets)
                 {
                     return None;
                 }
@@ -2018,6 +2021,9 @@ impl LayerTreeHostImpl {
             if tree
                 .property_trees
                 .is_backface_culled(surface.properties.transform, offsets)
+                || tree
+                    .property_trees
+                    .is_singular(surface.properties.transform, offsets)
             {
                 continue;
             }
@@ -2661,6 +2667,9 @@ impl Drawing<'_> {
         if tree
             .property_trees
             .is_backface_culled(properties.transform, self.offsets)
+            || tree
+                .property_trees
+                .is_singular(properties.transform, self.offsets)
         {
             return None;
         }
@@ -7998,8 +8007,9 @@ mod tests {
         let sqs = pass.shared_quad_state_list[pass.quad_list[0].shared_quad_state];
         assert!(sqs.quad_to_target_transform.has_perspective());
 
-        // 3. `backface_hidden` layer rotated 180deg emits zero quads and zero hit-test regions;
-        // `scaleZ(0)` layer still draws and emits its hit-test region.
+        // 3. `backface_hidden` layer rotated 180deg and singular `scaleZ(0)` layer both emit
+        // zero quads and zero hit-test regions; an invertible `rotateY(45deg)` surface draws
+        // and emits its hit-test region.
         let (mut host2, frames2) = self::host();
         viewport(&mut host2);
         let mut t2 = PropertyTrees::default();
@@ -8014,9 +8024,28 @@ mod tests {
             matrix: Transform::translate(10.0, 10.0).then(&Transform::scale_3d(1.0, 1.0, 0.0)),
             ..TransformNode::default()
         });
+        t2.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: Transform::translate(10.0, 10.0).then(&Transform::rotate_y(45.0)),
+            ..TransformNode::default()
+        });
+        // Flattened descendant under `scaleZ(0)` must stay singular & hidden.
+        t2.transform.push(TransformNode {
+            parent: Some(TransformNodeId(2)),
+            matrix: Transform::translate(5.0, 5.0),
+            flattens_inherited_transform: true,
+            ..TransformNode::default()
+        });
         let child_sid = protocol::viz::SurfaceId {
             frame_sink_id: protocol::viz::FrameSinkId {
                 client_id: 2,
+                sink_id: 1,
+            },
+            local_surface_id: LocalSurfaceId::default(),
+        };
+        let singular_sid = protocol::viz::SurfaceId {
+            frame_sink_id: protocol::viz::FrameSinkId {
+                client_id: 4,
                 sink_id: 1,
             },
             local_surface_id: LocalSurfaceId::default(),
@@ -8056,13 +8085,26 @@ mod tests {
                     hit_test_ask: false,
                 }),
                 Layer::Surface(SurfaceLayer {
+                    id: LayerId(13),
+                    surface_range: protocol::viz::SurfaceRange::single(singular_sid),
+                    bounds: SizeF::new(30.0, 30.0),
+                    deadline_in_frames: None,
+                    background_color: Color::WHITE,
+                    properties: LayerProperties {
+                        transform: TransformNodeId(4),
+                        ..Default::default()
+                    },
+                    hit_testable: true,
+                    hit_test_ask: false,
+                }),
+                Layer::Surface(SurfaceLayer {
                     id: LayerId(12),
                     surface_range: protocol::viz::SurfaceRange::single(visible_sid),
                     bounds: SizeF::new(30.0, 30.0),
                     deadline_in_frames: None,
                     background_color: Color::WHITE,
                     properties: LayerProperties {
-                        transform: TransformNodeId(2),
+                        transform: TransformNodeId(3),
                         ..Default::default()
                     },
                     hit_testable: true,
@@ -8077,7 +8119,7 @@ mod tests {
         assert_eq!(
             root2.quad_list.len(),
             1,
-            "only the scaleZ(0) surface quad should be emitted, backface-culled layers skipped"
+            "only the invertible rotateY(45deg) surface quad should be emitted; backface-culled and scaleZ(0) layers skipped"
         );
         let ht = f2.hit_test.as_ref().expect("visible surface has hit test");
         assert_eq!(ht.regions.len(), 1);

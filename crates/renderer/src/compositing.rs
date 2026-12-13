@@ -44,7 +44,13 @@ pub(crate) fn same_token_surface_range(surface_id: SurfaceId) -> SurfaceRange {
 /// the same. What it starts with is its first item's element and what that
 /// paints (Blink's `PaintChunk::Id`), not where it comes: a layer coming or
 /// going before it (one with all it has culled) leaves it the same.
-type LayerKey = (Option<gfx::NodeId>, Option<StickyKey>, LayerStart, usize);
+type LayerKey = (
+    Option<gfx::NodeId>,
+    Option<StickyKey>,
+    bool,
+    LayerStart,
+    usize,
+);
 
 /// A layer's first item's element and what it paints; `None` for the
 /// document's own layer, always first whatever it starts with.
@@ -54,7 +60,7 @@ type LayerStart = Option<(Option<gfx::NodeId>, paint::DisplayItemKind)>;
 /// changed takes the last paint's in its place, if none starting the same
 /// took it, and rasters again only what changed. (Blink makes it a new
 /// layer, rastered whole.)
-type LayerPlace = (Option<gfx::NodeId>, Option<StickyKey>, usize);
+type LayerPlace = (Option<gfx::NodeId>, Option<StickyKey>, bool, usize);
 
 /// A picture layer as the next paint finds it: its id, what it painted and
 /// the display list made of it.
@@ -68,8 +74,8 @@ fn layer_keys(
     trees: &paint::PropertyTrees,
     pending: &[paint::PendingLayer],
 ) -> Vec<Option<(LayerKey, LayerPlace)>> {
-    let mut places: HashMap<(Option<gfx::NodeId>, Option<StickyKey>), usize> = HashMap::new();
-    let mut starts: HashMap<(Option<gfx::NodeId>, Option<StickyKey>, LayerStart), usize> =
+    let mut places: HashMap<(Option<gfx::NodeId>, Option<StickyKey>, bool), usize> = HashMap::new();
+    let mut starts: HashMap<(Option<gfx::NodeId>, Option<StickyKey>, bool, LayerStart), usize> =
         HashMap::new();
     pending
         .iter()
@@ -83,6 +89,7 @@ fn layer_keys(
                 .sticky
                 .and_then(|s| trees.transform[s.0].sticky)
                 .map(|s| s.key);
+            let perspective = layer.perspective.is_some();
             let start = if index == 0 {
                 None
             } else {
@@ -92,11 +99,13 @@ fn layer_keys(
                     .and_then(|chunk| artifact.items.get(chunk.items.start))
                     .map(|first| (first.client, first.kind))
             };
-            let place = places.entry((scroller, stuck)).or_default();
-            let ordinal = starts.entry((scroller, stuck, start)).or_default();
+            let place = places.entry((scroller, stuck, perspective)).or_default();
+            let ordinal = starts
+                .entry((scroller, stuck, perspective, start))
+                .or_default();
             let keyed = (
-                (scroller, stuck, start, *ordinal),
-                (scroller, stuck, *place),
+                (scroller, stuck, perspective, start, *ordinal),
+                (scroller, stuck, perspective, *place),
             );
             #[expect(
                 clippy::arithmetic_side_effects,
@@ -1686,5 +1695,99 @@ mod tests {
             })
             .unwrap();
         assert_eq!(surface2.id, first_id);
+    }
+
+    #[test]
+    fn perspective_layer_keeps_id_and_zero_invalidation_across_rotation_animation() {
+        let html_for = |deg: i32| {
+            format!(
+                "<style>html, body {{ margin: 0 }}</style>
+                 <div style='perspective: 400px; overflow: hidden; border-radius: 8px; width: 200px; height: 200px'>
+                   <div id='card' style='width: 100px; height: 80px; background: red; transform: rotateY({deg}deg)'>
+                     <div style='width: 30px; height: 20px; background: blue; transform: translate(10px, 5px)'></div>
+                   </div>
+                 </div>"
+            )
+        };
+        let viewport = SizeF::new(400.0, 300.0);
+        let mut compositor = PaintArtifactCompositor::default();
+        let mut paint_one = |deg: i32| {
+            let (mut tree, _, mut text) = crate::testing::box_tree(&html_for(deg));
+            let view = Arc::new(tree.layout(viewport, &mut text));
+            let size = layout::document_size(&view);
+            let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+            let composited = paint::composited_scrollers(&pre.trees);
+            let artifact = Arc::new(paint::paint(&view, &pre, size, &()));
+            let region = paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited);
+            let attribution = paint::frame_attribution_region(&artifact, &pre, &composited);
+            compositor.update(
+                &artifact,
+                &pre.trees,
+                size,
+                &composited,
+                &region,
+                &attribution,
+                &Default::default(),
+                &StickyBoxes::default(),
+                true,
+                &|_| None,
+                &|_| None,
+            )
+        };
+
+        let (layers1, trees1) = paint_one(20);
+        assert_eq!(layers1.len(), 2, "document + promoted perspective card");
+        let Layer::Picture(card1) = &layers1[1] else {
+            panic!("expected picture layer for perspective card");
+        };
+        let node1 = &trees1.transform[card1.properties.transform.0];
+        assert!(
+            !node1.flattens_inherited_transform,
+            "direct child of perspective container must not flatten parent perspective"
+        );
+        let mut has_perspective_ancestor = false;
+        let mut cur = Some(card1.properties.transform);
+        while let Some(id) = cur {
+            let n = &trees1.transform[id.0];
+            if n.matrix.has_perspective() {
+                has_perspective_ancestor = true;
+                break;
+            }
+            assert!(
+                !n.flattens_inherited_transform,
+                "nodes between perspective container and rotated card must not flatten"
+            );
+            cur = n.parent;
+        }
+        assert!(
+            has_perspective_ancestor,
+            "ancestor compositor transform node carries perspective matrix: {:?}",
+            trees1.transform
+        );
+        assert_ne!(
+            card1.properties.clip,
+            ClipNodeId(0),
+            "ancestor rounded clip is handed to compositor"
+        );
+
+        // Rotate card to 40deg: keeps the same LayerId, reuses the exact same
+        // DisplayItemList (zero raster invalidation), and updates the 4x4 matrix.
+        let (layers2, trees2) = paint_one(40);
+        assert_eq!(layers2.len(), 2);
+        let Layer::Picture(card2) = &layers2[1] else {
+            panic!("expected picture layer for perspective card");
+        };
+        assert_eq!(card2.id, card1.id, "LayerId stays stable across animation");
+        assert!(
+            card2
+                .invalidation
+                .as_ref()
+                .is_some_and(|rects| rects.is_empty()),
+            "pure transform rotation must produce zero raster invalidation: {:?}",
+            card2.invalidation
+        );
+        assert!(Arc::ptr_eq(&card2.display_list, &card1.display_list));
+        let node2 = &trees2.transform[card2.properties.transform.0];
+        assert_ne!(node1.matrix, node2.matrix);
     }
 }

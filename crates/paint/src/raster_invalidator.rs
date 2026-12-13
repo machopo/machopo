@@ -155,9 +155,17 @@ impl PaintedLayer {
         let from_root = to_root[space.transform.0]
             .inverse_2d_projection()
             .unwrap_or(Transform::IDENTITY);
-        let origin = Transform::translate(f64::from(-space.origin.x), f64::from(-space.origin.y))
-            .then(&from_root);
-        let matrix_of = |transform: crate::TransformNodeId| origin.then(&to_root[transform.0]);
+        let shift = Transform::translate(f64::from(-space.origin.x), f64::from(-space.origin.y));
+        let origin = shift.then(&from_root);
+        let matrix_of = |transform: crate::TransformNodeId| {
+            if transform == space.transform {
+                shift
+            } else if let Some(rel) = trees.to_ancestor(transform, space.transform) {
+                shift.then(&rel)
+            } else {
+                origin.then(&to_root[transform.0])
+            }
+        };
         for chunk in &artifact.chunks[layer.chunks.clone()] {
             if backface_culled[chunk.state.transform.0] {
                 continue;

@@ -84,6 +84,12 @@ pub(crate) fn step(
             f64::from(offset.y),
         ));
         offset = PointF::new(0.0, 0.0);
+        space.flatten_inherited = true;
+    } else if fragment.node.is_some() {
+        // `perspective` applies only to direct children (CSS Transforms 2 §3):
+        // any non-anonymous element box flattens its parent's perspective for
+        // its own descendants.
+        space.flatten_inherited = true;
     }
 
     let mut contents = space;
@@ -176,6 +182,26 @@ pub fn box_transform(fragment: &BoxFragment) -> Option<Transform> {
     fragment
         .style
         .transform_about_origin(reference_box(fragment))
+}
+
+/// Whether `child` in `parent.children` is a direct DOM child of `parent`
+/// eligible to inherit `parent`'s `perspective` (CSS Transforms 2 §3).
+/// Out-of-flow descendants hoisted from an inner DOM parent and block-in-inline
+/// children split out of an inline ancestor flatten `parent`'s perspective.
+pub fn child_inherits_perspective(
+    parent: &BoxFragment,
+    child: &std::sync::Arc<BoxFragment>,
+) -> bool {
+    if child.inside_inline {
+        return false;
+    }
+    if child.style.is_out_of_flow() {
+        return parent
+            .out_of_flow
+            .iter()
+            .any(|place| std::sync::Arc::ptr_eq(&place.fragment, child));
+    }
+    true
 }
 
 /// `fragment`'s `perspective` projection matrix about its `perspective-origin`
@@ -617,7 +643,11 @@ fn walk<'a>(
         }
         for child in &fragment.children {
             let at = PointF::new(offset.x + child.offset.x, offset.y + child.offset.y);
-            if !go(&child.fragment, at, contents, scroll, sticky, visit) {
+            let mut child_contents = contents;
+            if !child_inherits_perspective(fragment, &child.fragment) {
+                child_contents.space.flatten_inherited = true;
+            }
+            if !go(&child.fragment, at, child_contents, scroll, sticky, visit) {
                 return false;
             }
         }

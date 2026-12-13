@@ -96,6 +96,11 @@ pub struct BoxFragment {
     /// `LayoutBox::IsFixedToView`). One a box around contains scrolls with
     /// it, under it in this tree.
     pub fixed_to_viewport: bool,
+    /// Built while collecting children of a `display: inline` element (e.g.
+    /// block-in-inline or an atomic inline nested in a `<span>`). Such a box
+    /// is not a direct DOM child of its containing block fragment and must
+    /// flatten any `perspective` on that block (CSS Transforms 2 §3).
+    pub inside_inline: bool,
     /// How far it reaches for the boxes around it, from its border box's
     /// origin: its border box, with its lines and what the boxes in it
     /// reach unless it clips them; nowhere if it is fixed to the viewport

@@ -422,6 +422,32 @@ impl PropertyTrees {
         to
     }
 
+    /// Whether `node` or any ancestor has a non-invertible 4×4 transform
+    /// (e.g. `scale(0)`, `scaleZ(0)`), which hides the subtree per CSS
+    /// Transforms 1 §5 & 2 §2 even when a descendant flattens.
+    pub(crate) fn is_singular(&self, mut node: TransformNodeId, offsets: &ScrollOffsets) -> bool {
+        let mut chain = Vec::new();
+        loop {
+            chain.push(node);
+            match self.transform[node.0].parent {
+                Some(parent) => node = parent,
+                None => break,
+            }
+        }
+        let mut to = Transform::IDENTITY;
+        for id in chain.into_iter().rev() {
+            let n = &self.transform[id.0];
+            if n.parent.is_some() && n.flattens_inherited_transform {
+                to = to.flatten();
+            }
+            to = to.then(&self.local_matrix(id, offsets));
+            if !to.is_invertible() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether `node` or any ancestor along its chain has
     /// `backface-visibility: hidden` while facing away from the viewer.
     pub(crate) fn is_backface_culled(
@@ -539,7 +565,9 @@ impl PropertyTrees {
     /// where a wheel picks it: in its border box, inside the clips around
     /// it.
     fn picked(&self, node: &ScrollTreeNode, at: PointF, offsets: &ScrollOffsets) -> Option<PointF> {
-        if self.is_backface_culled(node.transform, offsets) {
+        if self.is_backface_culled(node.transform, offsets)
+            || self.is_singular(node.transform, offsets)
+        {
             return None;
         }
         let in_box = self
@@ -630,7 +658,9 @@ impl PropertyTrees {
             innermost = Some(ScrollNodeId(index));
         }
         for sticky in &self.sticky_regions {
-            if self.is_backface_culled(sticky.transform, offsets) {
+            if self.is_backface_culled(sticky.transform, offsets)
+                || self.is_singular(sticky.transform, offsets)
+            {
                 continue;
             }
             let Some(inside) = self.point_in(sticky.transform, at, offsets) else {
@@ -669,7 +699,8 @@ impl PropertyTrees {
                 AttributionSpace::Document => Some(at),
                 AttributionSpace::Scroller(id) => self.picked(&self.scroll[id.0], at, offsets),
                 AttributionSpace::Sticky(transform) => (!self
-                    .is_backface_culled(transform, offsets))
+                    .is_backface_culled(transform, offsets)
+                    && !self.is_singular(transform, offsets))
                 .then(|| self.point_in(transform, at, offsets))
                 .flatten(),
             }

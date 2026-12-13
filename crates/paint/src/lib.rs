@@ -1402,12 +1402,19 @@ impl PrePaint {
         };
         let mut local = parent;
         let mut offset = offset;
-        let mut local_flatten = flatten_inherited;
+        // `perspective` applies only to direct DOM children (CSS Transforms 2 §3):
+        // an element box flattens its parent's perspective for its own children
+        // (unless it sets its own `perspective` below), while an anonymous block
+        // wrapper lets direct children inherit the enclosing block's perspective.
+        let mut local_flatten = fragment.node.is_some() || flatten_inherited;
         let own_transform = layout::box_transform(fragment);
         let backface_hidden = style.backface_hidden();
-        if let Some(transform) = own_transform {
+        if let Some(transform) = own_transform.filter(|t| *t != Transform::IDENTITY) {
             // Into the box's own space, whose origin is its border box's:
-            // the box's position, then its combined 4×4 transform.
+            // the box's position, then its combined 4×4 transform. Skipping
+            // identity transforms (e.g. `translateZ(0)`) keeps subpixel layout
+            // offsets in `offset` so borders/backgrounds snap like untransformed
+            // boxes.
             let matrix =
                 Transform::translate(f64::from(offset.x), f64::from(offset.y)).then(&transform);
             local.transform = self.transform_node_3d(
@@ -1421,9 +1428,9 @@ impl PrePaint {
             offset = PointF::new(0.0, 0.0);
             local_flatten = true;
         } else if backface_hidden {
-            // `backface-visibility: hidden` without an own transform still
-            // needs a transform node so culling tracks its accumulated matrix
-            // (Blink's `PaintPropertyTreeBuilder::NeedsTransform`).
+            // `backface-visibility: hidden` without a non-identity transform
+            // still needs a transform node so culling tracks its accumulated
+            // matrix (Blink's `PaintPropertyTreeBuilder::NeedsTransform`).
             local.transform = self.transform_node_3d(
                 key(NodeRole::Transform),
                 parent.transform,
@@ -1827,13 +1834,15 @@ impl PrePaint {
         for (i, child) in fragment.children.iter().enumerate() {
             let at = PointF::new(offset.x + child.offset.x, offset.y + child.offset.y);
             let old = matched[i].map(|j| &old_children[j].fragment);
+            let child_flatten =
+                contents_flatten || !layout::child_inherits_perspective(fragment, &child.fragment);
             frames_below |= self.walk(
                 &child.fragment,
                 Some(&child.fragment),
                 old,
                 at,
                 contents,
-                contents_flatten,
+                child_flatten,
                 scroll_node,
                 context,
             );
@@ -5425,9 +5434,13 @@ pub(crate) struct LayerSpace {
 }
 
 impl LayerSpace {
-    /// Each transform node's matrix into the layer's space, its origin at
-    /// `origin`, projected to 2D affine for display-list rasterization.
-    pub(crate) fn to_layer(self, trees: &PropertyTrees) -> impl Fn(TransformNodeId) -> Affine {
+    /// Each transform node's 4×4 matrix into the layer's space, its origin at
+    /// `origin`. Prefers `to_ancestor` over multiplying through the root
+    /// inverse so promoted perspective layers stay free of `inv(M) * M` noise.
+    pub(crate) fn to_layer_4x4(
+        self,
+        trees: &PropertyTrees,
+    ) -> impl Fn(TransformNodeId) -> Transform + '_ {
         let to_root = trees.to_root();
         let from_root = to_root[self.transform.0]
             .inverse_2d_projection()
@@ -5436,12 +5449,13 @@ impl LayerSpace {
         let origin_from_root = shift.then(&from_root);
         let space = self.transform;
         move |transform: TransformNodeId| {
-            let relative = if transform == space {
+            if transform == space {
                 shift
+            } else if let Some(rel) = trees.to_ancestor(transform, space) {
+                shift.then(&rel)
             } else {
                 origin_from_root.then(&to_root[transform.0])
-            };
-            project_2d_affine(&relative)
+            }
         }
     }
 }
@@ -5471,9 +5485,11 @@ pub(crate) fn chunks_to_display_list(
     space: LayerSpace,
     mut list: DisplayItemList,
 ) -> DisplayItemList {
-    let to_layer = space.to_layer(trees);
+    let to_layer_4x4 = space.to_layer_4x4(trees);
+    let to_layer = |transform: TransformNodeId| project_2d_affine(&to_layer_4x4(transform));
     let to_root = trees.to_root();
     let backface_culled = trees.backface_culled(&to_root);
+    let singular = trees.singular_transforms(&to_root);
     let outside = trees.clip_chain(space.clip).len();
     let handed = trees.effect_chain(space.effect).len();
     // The clips `clips` (inside the layer's), each in its space.
@@ -5518,7 +5534,9 @@ pub(crate) fn chunks_to_display_list(
     let mut open_effects: Vec<(EffectNodeId, usize)> = Vec::new();
     for chunk in chunks {
         let state = chunk.state;
-        if backface_culled[state.transform.0] {
+        let rel = to_layer_4x4(state.transform);
+        let behind_camera = rel.0[3] == 0.0 && rel.0[7] == 0.0 && rel.0[15] <= 0.0;
+        if backface_culled[state.transform.0] || behind_camera {
             continue;
         }
         let effects = trees.effect_chain(state.effect);
@@ -5590,7 +5608,11 @@ pub(crate) fn chunks_to_display_list(
             "a chunk is under its layer's clips"
         );
         let clips = &clips[outside..];
-        let matrix = to_layer(state.transform);
+        let matrix = if singular[state.transform.0] {
+            Affine([0.0; 6])
+        } else {
+            to_layer(state.transform)
+        };
         let transformed = !matrix.is_identity() || !clips.is_empty();
         if transformed {
             list.push(PaintOp::Save, None);

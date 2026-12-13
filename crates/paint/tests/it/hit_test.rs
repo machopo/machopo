@@ -1523,12 +1523,15 @@ fn hit_testing_3d_transforms_perspective_and_backface_visibility() {
     ));
     assert_ne!(edge.at(50.0, 50.0), Some("edge"));
 
-    // `scaleZ(0)` makes the 4x4 matrix singular, but the z=0 plane is still
-    // intact and must remain hittable.
+    // `scaleZ(0)` makes the 4x4 matrix non-invertible (CSS Transforms 1 §5 / 2 §2),
+    // so neither the element nor its descendants can be hit.
     let flat_z = lay_out(&format!(
-        "{RESET}<div id=flat style='width: 100px; height: 100px; transform: scaleZ(0)'></div>"
+        "{RESET}<div id=flat style='width: 100px; height: 100px; transform: scaleZ(0)'>\
+           <div id=child style='width: 100px; height: 100px; transform: translateX(0px)'></div>\
+         </div>"
     ));
-    assert_eq!(flat_z.at(50.0, 50.0), Some("flat"));
+    assert_ne!(flat_z.at(50.0, 50.0), Some("flat"));
+    assert_ne!(flat_z.at(50.0, 50.0), Some("child"));
 
     // `perspective: 200px` + `rotateY(45deg)` produces a trapezoid: the left
     // half rotates closer (taller than 100px), while the right half rotates

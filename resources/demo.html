@@ -1046,6 +1046,64 @@
         });
       })();
     </script>
+    <div class="script" id="transforms-3d-demo">
+      <p>CSS 3D Transforms (<code>perspective</code>, <code>rotateY()</code>,
+         <code>translate3d()</code>, <code>backface-visibility: hidden</code>, and individual
+         <code>translate</code>/<code>rotate</code>/<code>scale</code>): flip the 3D card or slide
+         the <code>translate3d(-100%, 0, 0)</code> two-step carousel.</p>
+      <div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap">
+        <div style="perspective:500px;perspective-origin:50% 50%;width:180px;height:108px;position:relative">
+          <div id="t3d-front" style="position:absolute;inset:0;padding:12px;border-radius:12px;background:linear-gradient(135deg,#1a73e8,#4285f4);color:#fff;font-weight:700;backface-visibility:hidden;transform:rotateY(-24deg);transition:transform 300ms">
+            3D Front Face
+          </div>
+          <div id="t3d-back" style="position:absolute;inset:0;padding:12px;border-radius:12px;background:linear-gradient(135deg,#188038,#34a853);color:#fff;font-weight:700;backface-visibility:hidden;transform:rotateY(156deg);transition:transform 300ms">
+            3D Back Face
+          </div>
+        </div>
+        <div style="width:180px;height:108px;overflow:hidden;border-radius:12px;border:1px solid #cbd5e1">
+          <div id="t3d-track" style="display:flex;width:100%;height:100%;transform:translate3d(0,0,0);transition:transform 250ms">
+            <div style="flex:0 0 100%;padding:12px;box-sizing:border-box;background:#e8f0fe;color:#174ea6;font-weight:700">Step 1: Email</div>
+            <div style="flex:0 0 100%;padding:12px;box-sizing:border-box;background:#e6f4ea;color:#137333;font-weight:700">Step 2: Password</div>
+          </div>
+        </div>
+        <div style="width:110px;height:108px;display:flex;align-items:center;justify-content:center;border-radius:12px;background:#f8fafc;border:1px solid #cbd5e1">
+          <div id="t3d-badge" style="padding:8px 12px;border-radius:8px;background:#fbbc04;color:#202124;font-weight:700;translate:4px -2px;rotate:0 0 1 -10deg;scale:1.08">
+            TRS
+          </div>
+        </div>
+        <div>
+          <p style="margin:0 0 8px 0">
+            <button id="t3d-flip" type="button">Flip 3D card</button>
+            <button id="t3d-slide" type="button">Next step</button>
+          </p>
+          <p id="t3d-note" style="margin:0">Front face, step 1.</p>
+        </div>
+      </div>
+    </div>
+    <script>
+      (() => {
+        const front = document.getElementById("t3d-front");
+        const back = document.getElementById("t3d-back");
+        const track = document.getElementById("t3d-track");
+        const note = document.getElementById("t3d-note");
+        let flipped = false;
+        let step = 1;
+        function updateNote() {
+          note.textContent = `${flipped ? "Back" : "Front"} face, step ${step}.`;
+        }
+        document.getElementById("t3d-flip").addEventListener("click", () => {
+          flipped = !flipped;
+          front.style.transform = flipped ? "rotateY(156deg)" : "rotateY(-24deg)";
+          back.style.transform = flipped ? "rotateY(-24deg)" : "rotateY(156deg)";
+          updateNote();
+        });
+        document.getElementById("t3d-slide").addEventListener("click", () => {
+          step = step === 1 ? 2 : 1;
+          track.style.transform = step === 2 ? "translate3d(-100%, 0, 0)" : "translate3d(0, 0, 0)";
+          updateNote();
+        });
+      })();
+    </script>
     <div class="script" id="idb-demo">
       <p><code>IndexedDB</code> (keys, ranges, and origin isolation): click a button to compare
          keys with <code>indexedDB.cmp()</code> and <code>IDBKeyRange.bound()</code>, or verify

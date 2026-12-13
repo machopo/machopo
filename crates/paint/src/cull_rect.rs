@@ -273,7 +273,7 @@ fn minimum_scale_from_root(trees: &PropertyTrees, node: TransformNodeId) -> f32 
     if to_root.as_translation().is_some() {
         return 1.0;
     }
-    match to_root.inverse() {
+    match to_root.inverse_2d_projection() {
         Some(from_root) => {
             let unit = from_root.map_rect(RectF::new(0.0, 0.0, 1.0, 1.0));
             unit.width.min(unit.height)

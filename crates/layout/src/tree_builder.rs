@@ -228,6 +228,9 @@ struct BuildContext<'c, 'gc> {
     /// Inside an element built again: no box below is kept, as what
     /// changed there was not looked at.
     fresh: bool,
+    /// Currently collecting descendants of a `display: inline` element (not
+    /// direct DOM children of the enclosing block container).
+    inside_inline: bool,
     content: ContentContext<'c>,
 }
 
@@ -260,6 +263,7 @@ impl<'c, 'gc> BuildContext<'c, 'gc> {
             propagated: document.propagated,
             rebuild,
             fresh: false,
+            inside_inline: false,
             content: ContentContext {
                 text,
                 in_line_clamp: false,
@@ -1593,6 +1597,7 @@ impl BoxTree {
         }
         cx.stats.built = cx.stats.built.wrapping_add(1);
         let mut layout_box = LayoutBox::new(Some(id), role, style.clone(), &self.calcs);
+        layout_box.inside_inline = cx.inside_inline;
         let (clip, mut lookups) = crate::svg::clip_source_noting(
             SvgElement {
                 dom: cx.dom,
@@ -1645,6 +1650,8 @@ impl BoxTree {
         self.elements.insert(id, index);
         let fresh = cx.fresh;
         cx.fresh |= cx.rebuild.contains(&id);
+        let saved_inside_inline = cx.inside_inline;
+        cx.inside_inline = false;
         let in_line_clamp = cx.in_line_clamp;
         cx.in_line_clamp |= style.line_clamp().is_some();
         let mut content = Vec::new();
@@ -1652,6 +1659,7 @@ impl BoxTree {
             self.collect(cx, element, &style, &mut content);
         }
         cx.fresh = fresh;
+        cx.inside_inline = saved_inside_inline;
         self.set_content(cx, index, content);
         cx.in_line_clamp = in_line_clamp;
         self.set_marker(cx, element, index);
@@ -1810,9 +1818,12 @@ impl BoxTree {
                                     style.clone(),
                                 )));
                                 let fresh = cx.fresh;
+                                let saved_inside_inline = cx.inside_inline;
                                 cx.fresh |= cx.rebuild.contains(&id);
+                                cx.inside_inline = true;
                                 self.collect(cx, child, &style, out);
                                 cx.fresh = fresh;
+                                cx.inside_inline = saved_inside_inline;
                                 out.push(Child::Inline(InlineItem::Close(
                                     Owner::element(id),
                                     style,
@@ -2047,7 +2058,13 @@ impl BoxTree {
     ) -> Option<taffy::NodeId> {
         let id = cx.dom.id(element);
         match self.elements.get(&id) {
-            Some(&index) if !cx.fresh && !cx.rebuild.contains(&id) => Some(index.into()),
+            Some(&index) if !cx.fresh && !cx.rebuild.contains(&id) => {
+                if self.boxes[index].inside_inline != cx.inside_inline {
+                    self.boxes[index].inside_inline = cx.inside_inline;
+                    self.mark_needs_fragment(index);
+                }
+                Some(index.into())
+            }
             _ => {
                 let role = if Some(id) == cx.body {
                     BoxRole::Body

@@ -411,34 +411,101 @@ impl PropertyTrees {
     /// Each transform node's accumulated 4×4 matrix to the root space,
     /// applying `flattens_inherited_transform` at each step.
     pub fn to_root(&self) -> Vec<Transform> {
-        let mut out: Vec<Transform> = Vec::with_capacity(self.transform.len());
-        for node in &self.transform {
+        fn resolve(trees: &[TransformNode], i: usize, memo: &mut [Option<Transform>]) -> Transform {
+            if let Some(m) = memo[i] {
+                return m;
+            }
+            let node = &trees[i];
             let matrix = match node.parent {
                 Some(parent) => {
+                    let p = resolve(trees, parent.0, memo);
                     let base = if node.flattens_inherited_transform {
-                        out[parent.0].flatten()
+                        p.flatten()
                     } else {
-                        out[parent.0]
+                        p
                     };
                     base.then(&node.matrix)
                 }
                 None => node.matrix,
             };
-            out.push(matrix);
+            memo[i] = Some(matrix);
+            matrix
         }
-        out
+        let mut memo = vec![None; self.transform.len()];
+        (0..self.transform.len())
+            .map(|i| resolve(&self.transform, i, &mut memo))
+            .collect()
     }
 
     /// For each transform node, whether it or any ancestor has
     /// `backface-visibility: hidden` while facing away from the viewer.
     pub fn backface_culled(&self, to_root: &[Transform]) -> Vec<bool> {
-        let mut culled = Vec::with_capacity(self.transform.len());
-        for (i, node) in self.transform.iter().enumerate() {
-            let parent_culled = node.parent.is_some_and(|p| culled[p.0]);
+        fn resolve(
+            trees: &[TransformNode],
+            to_root: &[Transform],
+            i: usize,
+            memo: &mut [Option<bool>],
+        ) -> bool {
+            if let Some(v) = memo[i] {
+                return v;
+            }
+            let node = &trees[i];
+            let parent_culled = node
+                .parent
+                .is_some_and(|p| resolve(trees, to_root, p.0, memo));
             let self_culled = node.backface_hidden && to_root[i].is_back_face_visible();
-            culled.push(parent_culled || self_culled);
+            let v = parent_culled || self_culled;
+            memo[i] = Some(v);
+            v
         }
-        culled
+        let mut memo = vec![None; self.transform.len()];
+        (0..self.transform.len())
+            .map(|i| resolve(&self.transform, to_root, i, &mut memo))
+            .collect()
+    }
+
+    /// For each transform node, whether it or any ancestor has a non-invertible
+    /// 4×4 transform (e.g. `scale(0)`, `scaleZ(0)`, `scale: 1 1 0`). Per CSS
+    /// Transforms 1 §5 & 2 §2, a non-invertible transform hides the element
+    /// and its subtree even if a descendant later flattens the inherited matrix.
+    pub fn singular_transforms(&self, to_root: &[Transform]) -> Vec<bool> {
+        fn resolve(
+            trees: &[TransformNode],
+            to_root: &[Transform],
+            i: usize,
+            memo: &mut [Option<bool>],
+        ) -> bool {
+            if let Some(v) = memo[i] {
+                return v;
+            }
+            let node = &trees[i];
+            let parent_singular = node
+                .parent
+                .is_some_and(|p| resolve(trees, to_root, p.0, memo));
+            let self_singular = !node.matrix.is_invertible() || !to_root[i].is_invertible();
+            let v = parent_singular || self_singular;
+            memo[i] = Some(v);
+            v
+        }
+        let mut memo = vec![None; self.transform.len()];
+        (0..self.transform.len())
+            .map(|i| resolve(&self.transform, to_root, i, &mut memo))
+            .collect()
+    }
+
+    /// Whether a single transform node (or any ancestor) has a non-invertible
+    /// 4×4 transform.
+    pub fn is_singular(&self, node: TransformNodeId) -> bool {
+        let to_root = self.to_root();
+        let mut at = Some(node);
+        while let Some(id) = at {
+            let current = &self.transform[id.0];
+            if !current.matrix.is_invertible() || !to_root[id.0].is_invertible() {
+                return true;
+            }
+            at = current.parent;
+        }
+        false
     }
 
     /// Whether a single transform node is hidden by `backface-visibility:

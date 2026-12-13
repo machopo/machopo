@@ -108,6 +108,8 @@ fn scrollers_with_nothing_to_scroll_or_scaled_to_nothing_stay_painted() {
             [PendingLayer {
                 scroller: None,
                 sticky: None,
+                perspective: None,
+                perspective_clip: None,
                 fixed: false,
                 chunks: 0..p.artifact.chunks.len(),
                 effect: EffectNodeId(0),
@@ -387,6 +389,8 @@ fn the_documents_layer_comes_first_even_with_nothing_in_it() {
         [PendingLayer {
             scroller: None,
             sticky: None,
+            perspective: None,
+            perspective_clip: None,
             fixed: false,
             chunks: 0..0,
             effect: EffectNodeId(0),
@@ -2163,4 +2167,297 @@ fn backdrop_filter_placeholder_matches_fresh_paint_on_cached_reuse() {
     assert_eq!(first.items, fresh.items);
     assert_eq!(second.items, fresh.items);
     assert_eq!(second.chunks, fresh.chunks);
+}
+
+#[test]
+fn perspective_3d_promotes_only_projective_subtrees_and_hands_outer_clips_and_filters() {
+    // 1. Non-perspective 3D rotateY(45deg) and perspective + translateZ(100px) outside a
+    // scroller stay on the document's 2D fast path (1 layer total).
+    for html in [
+        "<style>html, body { margin: 0 }</style>
+         <div style='width: 80px; height: 80px; background: blue; transform: rotateY(45deg)'></div>",
+        "<style>html, body { margin: 0 }</style>
+         <div style='perspective: 400px'>
+           <div style='width: 80px; height: 80px; background: blue; transform: translateZ(100px)'></div>
+         </div>",
+    ] {
+        let p = paint_html(html);
+        let layers = paint::layerize(&p.artifact, &p.pre.trees, VIEWPORT, crate::MAX_TEXTURE_SIZE);
+        assert_eq!(layers.len(), 1, "should not promote: {html}");
+        assert_eq!(layers[0].perspective, None);
+    }
+
+    // 2. Perspective + rotateY(45deg) promotes to a tight layer; a 2D-transformed child
+    // stays inside that layer while a nested perspective grandchild promotes to its own layer.
+    let p = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='width: 200px; height: 200px; overflow: hidden; border-radius: 12px; perspective: 400px'>
+           <div id='card' style='width: 100px; height: 80px; background: red; overflow: hidden; transform: rotateY(45deg)'>
+             <div style='width: 40px; height: 40px; background: green; transform: translate(10px, 10px)'></div>
+             <div id='nested' style='width: 30px; height: 30px; background: blue; transform: perspective(200px) rotateX(30deg)'></div>
+           </div>
+         </div>",
+    );
+    let layers = paint::layerize(&p.artifact, &p.pre.trees, VIEWPORT, crate::MAX_TEXTURE_SIZE);
+    let promoted: Vec<&PendingLayer> = layers.iter().filter(|l| l.perspective.is_some()).collect();
+    assert_eq!(
+        promoted.len(),
+        2,
+        "card and nested perspective grandchild promote, 2D child stays in card: {layers:?}"
+    );
+    let card_layer = promoted[0];
+    let nested_layer = promoted[1];
+    assert_eq!(
+        card_layer.bounds,
+        RectF::new(0.0, 0.0, 100.0, 80.0),
+        "promoted perspective layer has tight local bounds"
+    );
+    // Outer rounded overflow clip is handed to the compositor via `perspective_clip`,
+    // whereas the card's own `overflow: hidden` stays inside the card's flat display list.
+    let outer_clip = card_layer.clip(&p.pre.trees);
+    assert_ne!(outer_clip, ClipNodeId(0));
+    assert!(
+        p.pre.trees.clip[outer_clip.0].is_rounded(),
+        "ancestor rounded clip must be applied by the compositor"
+    );
+    let card_dl = card_layer.display_list(&p.artifact, &p.pre.trees);
+    assert!(
+        card_dl
+            .ops()
+            .iter()
+            .any(|op| matches!(op, compositor_paint::PaintOp::ClipRect { .. })),
+        "card's own local overflow clip stays inside its flat display list"
+    );
+    // Nested perspective grandchild inherits the card's clip via its own `perspective_clip`,
+    // which triggers an AxisAlignment render surface in `composited_effects`.
+    let effects = paint::composited_effects(&p.pre.trees, &layers);
+    let nested_idx = layers
+        .iter()
+        .position(|l| std::ptr::eq(l, nested_layer))
+        .unwrap();
+    assert!(
+        effects[nested_idx]
+            .iter()
+            .any(|e| matches!(e, paint::CompositedEffect::AxisAlignment(_))),
+        "nested perspective layer under rotated card clip synthesizes AxisAlignment: {:?}",
+        effects[nested_idx]
+    );
+
+    // 3. A filter on or wrapping a promoted perspective layer is handed to the compositor.
+    let filtered = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='filter: blur(3px)'>
+           <div style='width: 80px; height: 80px; background: orange; transform: perspective(400px) rotateY(45deg)'></div>
+         </div>",
+    );
+    let flayers = paint::layerize(
+        &filtered.artifact,
+        &filtered.pre.trees,
+        VIEWPORT,
+        crate::MAX_TEXTURE_SIZE,
+    );
+    let card = flayers
+        .iter()
+        .find(|l| l.perspective.is_some())
+        .expect("promoted perspective layer");
+    assert_ne!(
+        card.effect,
+        EffectNodeId(0),
+        "filter around perspective layer must be handed to compositor"
+    );
+    assert!(filtered.pre.trees.effect[card.effect.0].filter.is_some());
+
+    // 4. `backface-visibility: hidden` rotated 180deg with perspective does not promote.
+    let culled = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='perspective: 400px'>
+           <div style='width: 80px; height: 80px; background: red; backface-visibility: hidden; transform: rotateY(180deg)'></div>
+         </div>",
+    );
+    let clayers = paint::layerize(
+        &culled.artifact,
+        &culled.pre.trees,
+        VIEWPORT,
+        crate::MAX_TEXTURE_SIZE,
+    );
+    assert!(
+        clayers.iter().all(|l| l.perspective.is_none()),
+        "backface-culled perspective element must not promote"
+    );
+}
+
+#[test]
+fn perspective_scroll_container_promotes_translate_z_child_and_scale_z_zero_is_singular() {
+    // 1. `scaleZ(0)` has a non-invertible 4x4 matrix (CSS Transforms 1 §5 / 2 §2),
+    // so it is hidden and does not become a composited scroll layer.
+    let p_sz = scroller("transform: scaleZ(0)");
+    assert_eq!(paint::composited_scrollers(&p_sz.pre.trees), [false]);
+
+    // 2. Inside a composited `overflow: auto; perspective: 1000px` scroll container, a
+    // `translateZ(550px)` child promotes to its own layer so compositor scrolling preserves
+    // 3D parallax, whereas a plain 2D child stays in the scroller layer.
+    let p = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='width: 200px; height: 200px; overflow: auto; perspective: 1000px'>
+           <div style='width: 60px; height: 60px; background: lime; transform: translateZ(550px)'></div>
+           <div style='width: 60px; height: 400px; background: gray'></div>
+         </div>",
+    );
+    let layers = paint::layerize(&p.artifact, &p.pre.trees, VIEWPORT, crate::MAX_TEXTURE_SIZE);
+    let persp_layers: Vec<&PendingLayer> = layers
+        .iter()
+        .filter(|l| l.scroller.is_some() && l.perspective.is_some())
+        .collect();
+    assert_eq!(
+        persp_layers.len(),
+        1,
+        "only the translateZ child under perspective scroller promotes: {layers:?}"
+    );
+    assert_eq!(persp_layers[0].bounds, RectF::new(0.0, 0.0, 60.0, 60.0));
+}
+
+#[test]
+fn behind_camera_chunk_is_skipped_in_unlayered_display_list() {
+    let p = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='width: 80px; height: 80px; background: red; transform: perspective(200px) translateZ(300px)'></div>",
+    );
+    let dl = paint::to_display_list(&p.artifact, &p.pre.trees);
+    let draws_red = dl.ops().iter().any(|op| {
+        matches!(
+            op,
+            compositor_paint::PaintOp::DrawRect { flags, .. }
+                if flags.color == gfx::Color::rgb(255, 0, 0)
+        )
+    });
+    assert!(
+        !draws_red,
+        "behind-camera chunk must be skipped instead of falling back to identity"
+    );
+}
+
+#[test]
+fn perspective_applies_only_to_direct_dom_children_and_scale_z_zero_hides_descendants() {
+    // Direct DOM children (including direct abspos) inherit `perspective`;
+    // grandchildren, hoisted abspos from an inner wrapper, and children inside
+    // an inline `<span>` must flatten `perspective` in both paint and layout.
+    let p = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='position: relative; width: 200px; height: 200px; perspective: 400px'>
+           <div id='direct' style='width: 50px; height: 50px; background: green; transform: translateZ(200px)'></div>
+           <div id='direct-abs' style='position: absolute; top: 0; left: 0; width: 50px; height: 50px; background: teal; transform: translateZ(200px)'></div>
+           <div id='wrapper'>
+             <div id='grandchild' style='width: 50px; height: 50px; background: blue; transform: translateZ(200px)'></div>
+             <div id='hoisted-abs' style='position: absolute; top: 0; left: 0; width: 50px; height: 50px; background: orange; transform: translateZ(200px)'></div>
+           </div>
+           <span><div id='inline-child' style='width: 50px; height: 50px; background: purple; transform: translateZ(200px)'></div></span>
+         </div>",
+    );
+    let to_root = p.pre.trees.to_root();
+    let box_rect = |id: &str| {
+        let node = p.ids[id];
+        layout::bounding_rect(&layout::client_rects(
+            &p.view,
+            Default::default(),
+            &Default::default(),
+            &Default::default(),
+            node,
+        ))
+    };
+    let paint_scale_x = |id: &str| {
+        let node = p.ids[id];
+        let chunk = p
+            .artifact
+            .chunks
+            .iter()
+            .find(|c| {
+                p.artifact.items[c.items.clone()]
+                    .iter()
+                    .any(|it| it.client == Some(node))
+            })
+            .expect("chunk for element");
+        let m = to_root[chunk.state.transform.0];
+        let a = m.to_2d_affine().expect("uniform w on translateZ");
+        a.0[0]
+    };
+
+    // Direct children scale by 400 / (400 - 200) = 2x in both layout and paint.
+    assert!((box_rect("direct").width - 100.0).abs() < 0.1);
+    assert!((box_rect("direct-abs").width - 100.0).abs() < 0.1);
+    assert!((paint_scale_x("direct") - 2.0).abs() < 1e-3);
+    assert!((paint_scale_x("direct-abs") - 2.0).abs() < 1e-3);
+
+    // Grandchild, hoisted abspos, and block-in-inline flatten perspective (1x).
+    assert!((box_rect("grandchild").width - 50.0).abs() < 0.1);
+    assert!((box_rect("hoisted-abs").width - 50.0).abs() < 0.1);
+    assert!((box_rect("inline-child").width - 50.0).abs() < 0.1);
+    assert!((paint_scale_x("grandchild") - 1.0).abs() < 1e-3);
+    assert!((paint_scale_x("hoisted-abs") - 1.0).abs() < 1e-3);
+    assert!((paint_scale_x("inline-child") - 1.0).abs() < 1e-3);
+
+    // Non-invertible `scaleZ(0)` hides its child even when the child flattens.
+    let singular = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='transform: scaleZ(0)'>
+           <div id='child' style='width: 50px; height: 50px; background: red; transform: translateX(10px)'></div>
+         </div>",
+    );
+    let dl = paint::to_display_list(&singular.artifact, &singular.pre.trees);
+    let has_zero_matrix = dl
+        .ops()
+        .iter()
+        .any(|op| matches!(op, compositor_paint::PaintOp::SetMatrix { transform } if *transform == Affine([0.0; 6])));
+    assert!(
+        has_zero_matrix,
+        "child under scaleZ(0) must collapse via singular zero matrix: {:?}",
+        dl.ops()
+    );
+}
+
+#[test]
+fn identity_transform_under_perspective_preserves_subpixel_snapping() {
+    let transformed = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='position: relative; top: 0.6px; left: 0.4px; width: 200px; height: 200px; perspective: 1000px; overflow: hidden'>
+           <div style='width: 100px; height: 100px; transform: translateZ(0); border: 1px solid black'></div>
+         </div>",
+    );
+    let plain = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='padding: 0.6px 0.4px'>
+           <div style='width: 100px; height: 100px; border: 1px solid black'></div>
+         </div>",
+    );
+    let dl_t = paint::to_display_list(&transformed.artifact, &transformed.pre.trees);
+    let dl_p = paint::to_display_list(&plain.artifact, &plain.pre.trees);
+    let draws = |dl: &compositor_paint::DisplayItemList| {
+        dl.ops()
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    compositor_paint::PaintOp::DrawPath { .. }
+                        | compositor_paint::PaintOp::DrawRect { .. }
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let matrices = |dl: &compositor_paint::DisplayItemList| {
+        dl.ops()
+            .iter()
+            .filter_map(|op| match op {
+                compositor_paint::PaintOp::SetMatrix { transform } if !transform.is_identity() => {
+                    Some(*transform)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(draws(&dl_t), draws(&dl_p));
+    assert!(
+        matrices(&dl_t).is_empty(),
+        "translateZ(0) must not bake subpixel offset into a fractional SetMatrix: {:?}",
+        matrices(&dl_t)
+    );
 }

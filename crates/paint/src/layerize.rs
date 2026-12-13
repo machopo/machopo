@@ -53,6 +53,15 @@ pub struct PendingLayer {
     /// its translation's space, which the compositor moves as the box
     /// sticks.
     pub sticky: Option<TransformNodeId>,
+    /// The promoted 3D perspective transform node whose space this layer is
+    /// in, when chunks cannot be painted into their enclosing layer space via
+    /// a 2D affine map and must be warped by Viz's 4×4 GPU pipeline.
+    pub perspective: Option<TransformNodeId>,
+    /// When [`Self::perspective`] is `Some`, the innermost clip strictly
+    /// outside that transform space, handed to the compositor so ancestor
+    /// clips are applied in their own space rather than projected through a
+    /// non-affine inverse into the layer's flat display list.
+    pub perspective_clip: Option<ClipNodeId>,
     /// Whether its content is fixed to the main frame's viewport (RFC
     /// 0013's decision 16): the compositor keeps it where it is drawn
     /// when it scrolls the viewport, so it is a layer of its own.
@@ -104,7 +113,7 @@ pub struct RemoteFrameLayer {
 /// ([`composited_effects`]), as an effect around it is handed to it
 /// ([`layerize`]).
 pub(crate) fn can_be_layer(trees: &PropertyTrees, transform: TransformNodeId) -> bool {
-    if trees.is_backface_culled(transform) {
+    if trees.is_backface_culled(transform) || trees.is_singular(transform) {
         return false;
     }
     let root = TransformNodeId(0);
@@ -113,7 +122,7 @@ pub(crate) fn can_be_layer(trees: &PropertyTrees, transform: TransformNodeId) ->
             .to_ancestor(node, root)
             .map(|to| trees.transform[root.0].matrix.then(&to))
     };
-    to_root(transform).is_some_and(|to| to.is_invertible())
+    to_root(transform).is_some_and(|to| to.is_invertible() && to.has_invertible_2d_projection())
 }
 
 /// For each scroll node, whether its container becomes a layer: the user
@@ -259,6 +268,101 @@ pub(crate) fn composited_sticky_of(
     out
 }
 
+/// For each transform node, the innermost ancestor (or itself) below its
+/// enclosing scroller/sticky layer space that must become a composited layer
+/// for GPU projective rendering: either its transform relative to the current
+/// layer space cannot be represented as a 2D affine map (`to_2d_affine()` is
+/// `None`), or it writes non-zero `z` into a non-root layer space whose
+/// accumulated transform has perspective (e.g. `translateZ()` inside a
+/// `perspective` scroll container) without flattening first.
+fn composited_perspective_of(
+    trees: &PropertyTrees,
+    scroller_of: &[Option<ScrollNodeId>],
+    sticky_of: &[Option<TransformNodeId>],
+) -> Vec<Option<TransformNodeId>> {
+    let to_root = trees.to_root();
+    let backface_culled = trees.backface_culled(&to_root);
+    let singular = trees.singular_transforms(&to_root);
+    let mut out = vec![None; trees.transform.len()];
+    let mut chain = Vec::new();
+    for index in 0..trees.transform.len() {
+        let base = sticky_of[index]
+            .or_else(|| scroller_of[index].map(|s| trees.scroll(s).scroll_translation))
+            .unwrap_or(TransformNodeId(0));
+        chain.clear();
+        let mut cur = TransformNodeId(index);
+        while cur != base {
+            chain.push(cur);
+            match trees.transform[cur.0].parent {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
+        let mut current = base;
+        let mut promoted = None;
+        let mut flattened_since_current = false;
+        for &node in chain.iter().rev() {
+            if trees.transform[node.0].flattens_inherited_transform {
+                flattened_since_current = true;
+            }
+            let Some(rel) = trees.to_ancestor(node, current) else {
+                continue;
+            };
+            let needs_projective = rel.to_2d_affine().is_none();
+            let has_z_output = rel.0[2] != 0.0 || rel.0[6] != 0.0 || rel.0[14] != 0.0;
+            let needs_3d_under_persp_layer = current != TransformNodeId(0)
+                && to_root[current.0].has_perspective()
+                && !flattened_since_current
+                && has_z_output;
+            if (needs_projective || needs_3d_under_persp_layer)
+                && !backface_culled[node.0]
+                && !singular[node.0]
+                && to_root[node.0].has_invertible_2d_projection()
+            {
+                current = node;
+                promoted = Some(node);
+                flattened_since_current = false;
+            }
+        }
+        out[index] = promoted;
+    }
+    out
+}
+
+/// Innermost clip in `clip`'s chain strictly outside `perspective`'s transform
+/// subtree (longest prefix of `clip_chain(clip)` whose transform is not
+/// `perspective` or a descendant of `perspective`).
+fn outer_clip_for_perspective(
+    trees: &PropertyTrees,
+    clip: ClipNodeId,
+    perspective: TransformNodeId,
+) -> ClipNodeId {
+    let mut outer = ClipNodeId(0);
+    for c in trees.clip_chain(clip) {
+        let clip_space = trees.clip[c.0].transform;
+        if trees.to_ancestor(clip_space, perspective).is_none() {
+            outer = c;
+        } else {
+            break;
+        }
+    }
+    outer
+}
+
+/// `rect` snapped outward to whole device pixels (`floor` min, `ceil` max),
+/// keeping empty rects empty.
+fn enclosing_snap(rect: RectF, dsf: f32) -> RectF {
+    if rect.is_empty() {
+        return RectF::default();
+    }
+    let (x0, y0) = ((rect.x * dsf).floor() / dsf, (rect.y * dsf).floor() / dsf);
+    let (x1, y1) = (
+        (rect.right() * dsf).ceil() / dsf,
+        (rect.bottom() * dsf).ceil() / dsf,
+    );
+    RectF::new(x0, y0, x1 - x0, y1 - y0)
+}
+
 /// The artifact's chunks as layers, in paint order. The first is always
 /// the document's own, empty if nothing is painted outside the containers:
 /// the opaque layer everything else is over, as big as the `document`. A
@@ -287,9 +391,12 @@ pub fn layerize_with(
 ) -> Vec<PendingLayer> {
     let scroller_of = composited_scroller_of(trees, composited);
     let sticky_of = composited_sticky_of(trees, composited, &scroller_of);
+    let perspective_of = composited_perspective_of(trees, &scroller_of, &sticky_of);
     let mut layers = vec![PendingLayer {
         scroller: None,
         sticky: None,
+        perspective: None,
+        perspective_clip: None,
         fixed: false,
         chunks: 0..0,
         effect: EffectNodeId(0),
@@ -300,6 +407,9 @@ pub fn layerize_with(
     for (index, chunk) in artifact.chunks.iter().enumerate() {
         let scroller = scroller_of[chunk.state.transform.0];
         let sticky = sticky_of[chunk.state.transform.0];
+        let perspective = perspective_of[chunk.state.transform.0];
+        let perspective_clip =
+            perspective.map(|p| outer_clip_for_perspective(trees, chunk.state.clip, p));
         let fixed = trees.is_fixed(chunk.state.transform);
         let canvas = canvas_layer(artifact, trees, index, max_texture_size);
         let remote_frame = remote_frame_layer(artifact, trees, index);
@@ -312,6 +422,8 @@ pub fn layerize_with(
             Some(last)
                 if last.scroller == scroller
                     && last.sticky == sticky
+                    && last.perspective == perspective
+                    && last.perspective_clip == perspective_clip
                     && last.fixed == fixed
                     && last.canvas.is_none()
                     && canvas.is_none()
@@ -326,6 +438,8 @@ pub fn layerize_with(
             _ => layers.push(PendingLayer {
                 scroller,
                 sticky,
+                perspective,
+                perspective_clip,
                 fixed,
                 chunks: index..next,
                 effect: EffectNodeId(0),
@@ -345,6 +459,15 @@ pub fn layerize_with(
         if layer.canvas.is_some() || layer.remote_frame.is_some() {
             layer.bounds =
                 artifact.items[artifact.chunks[layer.chunks.start].items.start].visual_rect;
+            continue;
+        }
+        // A promoted perspective layer's: tight enclosing bounds in its own
+        // local space so all four edges participate in Viz per-edge AA and
+        // no excess transparent padding crosses the `w = 0` near plane.
+        if let Some(perspective) = layer.perspective {
+            let around = layer.clip(trees);
+            let painted = painted_rect(artifact, trees, layer.chunks.clone(), perspective, around);
+            layer.bounds = enclosing_snap(painted, dsf);
             continue;
         }
         // A sticky box's: as big as what it paints, in its space, where
@@ -444,7 +567,8 @@ fn handed_effects(
                     handed[effect.0] = true;
                 }
                 if node.filter.is_some()
-                    && !trees.clip_chain(node.output_clip).starts_with(&layer_clips)
+                    && (layer.perspective.is_some()
+                        || !trees.clip_chain(node.output_clip).starts_with(&layer_clips))
                 {
                     handed[effect.0] = true;
                 }
@@ -807,7 +931,10 @@ fn keeps_axes(trees: &PropertyTrees, node: TransformNodeId, space: Space) -> boo
     let to = match space {
         Space::Root => to_root(node),
         Space::Node(target) => trees.to_ancestor(node, target).or_else(|| {
-            let from = to_root(target)?.inverse()?;
+            let target_to_root = to_root(target)?;
+            let from = target_to_root
+                .inverse()
+                .or_else(|| target_to_root.inverse_2d_projection())?;
             Some(from.then(&to_root(node)?))
         }),
     };
@@ -914,6 +1041,9 @@ impl PendingLayer {
         if let Some(remote_frame) = self.remote_frame {
             return remote_frame.state.transform;
         }
+        if let Some(perspective) = self.perspective {
+            return perspective;
+        }
         if let Some(sticky) = self.sticky {
             return sticky;
         }
@@ -922,13 +1052,16 @@ impl PendingLayer {
     }
 
     /// The clip the compositor applies to the whole layer: a canvas's or
-    /// remote frame's own (and so all around it), the one its sticky box is
-    /// under, its container's overflow clip, or none.
+    /// remote frame's own (and so all around it), the ancestor clip outside a
+    /// promoted perspective layer, the one its sticky box is under, its
+    /// container's overflow clip, or none.
     pub fn clip(&self, trees: &PropertyTrees) -> ClipNodeId {
         let base = if let Some(canvas) = self.canvas {
             canvas.state.clip
         } else if let Some(remote_frame) = self.remote_frame {
             remote_frame.state.clip
+        } else if let Some(clip) = self.perspective_clip {
+            clip
         } else if let Some(sticky) = self.sticky {
             trees.transform[sticky.0]
                 .sticky

@@ -958,3 +958,86 @@ fn what_covers_a_target_scrolled() {
     // cells, and its glyph's ink in them, start 5px below it.
     assert_eq!(visible, [false, false, true, false, true]);
 }
+
+#[test]
+fn intersection_handles_3d_perspective_rotate_y_iframe_and_scale_z_zero() {
+    // 1. 3D targets report accurate projected target/intersection rects, and
+    // IntersectionObserver v2 marks 3D / scaleZ(0) / backface-hidden targets distorted.
+    let html = "<style>body { margin: 0 } div { position: absolute }</style>\
+        <div id=rot style='left: 100px; top: 0; width: 100px; height: 50px; \
+             transform-origin: 0 0; transform: rotateY(60deg)'></div>\
+        <div id=sz style='left: 0; top: 100px; width: 40px; height: 40px; \
+             transform: scaleZ(0)'></div>\
+        <div id=back style='left: 200px; top: 100px; width: 40px; height: 40px; \
+             backface-visibility: hidden; transform: rotateY(180deg)'></div>";
+    let page = Page::new(html, PointF::new(0.0, 0.0), &[]);
+    let geom = page.geometry(&[
+        IntersectionRequest {
+            visibility: true,
+            ..request(page.id("rot"), IntersectionRoot::Implicit)
+        },
+        IntersectionRequest {
+            visibility: true,
+            ..request(page.id("sz"), IntersectionRoot::Implicit)
+        },
+        IntersectionRequest {
+            visibility: true,
+            ..request(page.id("back"), IntersectionRoot::Implicit)
+        },
+    ]);
+    let rot_rect = geom[0]
+        .intersection
+        .expect("rotateY(60deg) intersects viewport");
+    assert!(
+        (rot_rect.x - 100.0).abs() < 1e-2 && (rot_rect.width - 50.0).abs() < 1e-2,
+        "rotateY(60deg) projects width 100 -> 50: {rot_rect:?}"
+    );
+    assert!(!geom[0].visible, "3D transform distorts visibility");
+    let sz_rect = geom[1].intersection.expect("scaleZ(0) intersects viewport");
+    assert_eq!(sz_rect, RectF::new(0.0, 100.0, 40.0, 40.0));
+    assert!(
+        !geom[1].visible,
+        "scaleZ(0) is non-2D so distorts visibility"
+    );
+    assert!(!geom[2].visible, "backface-culled target is not visible");
+
+    // 2. Child iframe rotated 60deg around Y: `to_space` uses `inverse_2d_projection()`
+    // (ray-plane intersection onto z=0) rather than 4x4 `inverse()`, mapping the projected
+    // intersection back into full [0..100] iframe local coordinates without cos^2 shrinkage.
+    let mut frames = Frames::new();
+    let parent = frames.lay_out(
+        "<style>body { margin: 0 }</style>\
+         <iframe id=f style='border: 0; width: 100px; height: 60px; \
+                transform-origin: 0 0; transform: rotateY(60deg)'></iframe>",
+        VIEWPORT,
+    );
+    let child = frames.lay_out(
+        "<style>body { margin: 0 }</style>\
+         <div id=t style='width: 100px; height: 60px'></div>",
+        SizeF::new(100.0, 60.0),
+    );
+    let child_frames = ChildFrames::from_iter([(
+        frames.id("f"),
+        frames.child_frame(&child, PointF::new(0.0, 0.0)),
+    )]);
+    let pre = paint::pre_paint_frame_tree(
+        &parent,
+        &Default::default(),
+        &Default::default(),
+        &child_frames,
+        1.0,
+        PointF::new(0.0, 0.0),
+        None,
+    );
+    let g = &frames.intersections(
+        &parent,
+        &pre,
+        &[request(frames.id("t"), IntersectionRoot::Implicit)],
+    )[0];
+    let target_in_child = g.target.expect("target mapped into rotated child frame");
+    assert!(
+        (target_in_child.width - 100.0).abs() < 1e-2
+            && (target_in_child.height - 60.0).abs() < 1e-2,
+        "rotated iframe target rect must round-trip to 100x60 in child space: {target_in_child:?}"
+    );
+}

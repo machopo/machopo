@@ -120,7 +120,8 @@ pub use fragment::{
 };
 pub use geometry::{
     BoxQuads, Geometry, Quad, ScrollOffsets, border_quads, bounding_rect, box_perspective,
-    box_quads, box_transform, client_rects, element_box, pseudo_box_quads, scroll_size, text_rects,
+    box_quads, box_transform, child_inherits_perspective, client_rects, element_box,
+    pseudo_box_quads, scroll_size, text_rects,
 };
 pub use ink::FOCUS_RING_WIDTH;
 use inline::{
@@ -363,6 +364,8 @@ struct LayoutBox {
     /// climbs from an element, as Blink's `LayoutObject::Container()`;
     /// stale once that fragment goes, which the climb sees.
     link: Option<(u32, u32)>,
+    /// See [`BoxFragment::inside_inline`].
+    inside_inline: bool,
     /// Whether this box is a top-layer element or its `::backdrop` mounted
     /// directly under `LAYOUT_VIEW`.
     top_layer: bool,
@@ -438,6 +441,7 @@ impl LayoutBox {
             needs_fragment: true,
             fragment: None,
             link: None,
+            inside_inline: false,
             top_layer: false,
             clip_source: None,
         }
@@ -1834,6 +1838,7 @@ impl BoxTree {
             columns: b.table_columns.clone(),
             hidden: b.hidden || b.clamped,
             fixed_to_viewport,
+            inside_inline: b.inside_inline,
             sticky_below,
             stacked: b.style.is_stacked(),
             stacking_context: b.style.is_stacking_context(),
@@ -5526,6 +5531,7 @@ mod reach_tests {
             columns: Vec::new(),
             hidden: false,
             fixed_to_viewport: false,
+            inside_inline: false,
             sticky_below: false,
             stacked: false,
             stacking_context: false,

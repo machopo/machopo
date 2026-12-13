@@ -370,13 +370,9 @@ impl<'a> Mapper<'a> {
     fn to_space(&self, rect: RectF, space: TransformNodeId) -> Option<RectF> {
         let scroll = self.scroll(space);
         let shifted = rect.offset(scroll.x, scroll.y);
-        if let Some(inv) = self.to_root[space.0].inverse() {
-            return Some(inv.map_rect(shifted));
-        }
         Some(
             self.to_root[space.0]
-                .to_2d_affine()?
-                .inverse()?
+                .inverse_2d_projection()?
                 .map_rect(shifted),
         )
     }
@@ -403,12 +399,14 @@ impl<'a> Mapper<'a> {
         if space == to {
             return Some(rect);
         }
-        if let Some(inv_to) = self.to_root[to.0].inverse() {
-            return Some(inv_to.then(&self.to_root[space.0]).map_rect(rect));
+        if !self.to_root[to.0].has_invertible_2d_projection() {
+            return None;
         }
-        let inv_to = self.to_root[to.0].to_2d_affine()?.inverse()?;
-        let src = self.to_root[space.0].to_2d_affine()?;
-        Some(inv_to.then(&src).map_rect(rect))
+        if let Some(rel) = self.pre.trees.to_ancestor(space, to) {
+            return Some(rel.map_rect(rect));
+        }
+        let inv_to = self.to_root[to.0].inverse_2d_projection()?;
+        Some(inv_to.then(&self.to_root[space.0]).map_rect(rect))
     }
 
     fn geometry(

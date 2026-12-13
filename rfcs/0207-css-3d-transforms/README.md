@@ -1,7 +1,7 @@
 # RFC 0207：CSS Transforms Level 2 核心（個別變換屬性、3D 變換、透視與 `backface-visibility`）
 
 - 開始日期：2026-12-13
-- 狀態：🚧 已排程：2026-12-13
+- 狀態：✅ 已完成（2026-12-13）
 - 進度：`progress.md`
 
 ## 摘要
@@ -64,10 +64,10 @@
 照已決定事項 `0-2A`（M1）、`1A-1` 與 `P-A`，對照 Chromium 的 `blink::AffineTransform` 與 `gfx::Transform`：
 
 - **2D 仿射矩陣 `gfx::Affine`**：保留 `[f32; 6]`（24 B），專供規範上純 2D 的呼叫端使用：`crates/compositor_paint`（`PaintOp::Concat`、`PaintOp::SetMatrix`、gradient/pattern shader）、`crates/raster`（`vello_cpu` playback）、`crates/dom_api/src/canvas.rs`、`crates/dom_api/src/svg_geometry.rs`、`crates/layout/src/svg*.rs` 與 `gfx::Path::transform`。
-- **4×4 變換矩陣 `gfx::Transform`**（對照 Chromium `gfx::Transform`；第 1 階段先以過渡名 `gfx::Transform4x4` 留在 renderer 內部，第 2 階段隨 `protocol::viz`／`compositor`／`viz` 一併升級為 `gfx::Transform` 並把 2D 呼叫端切為 `gfx::Affine`）：
+- **4×4 變換矩陣 `gfx::Transform`**（對照 Chromium `gfx::Transform`；實作期曾於第 1 階段短暫以 `gfx::Transform4x4` 隔離在 renderer 內部，第 2 階段隨 `protocol::viz`／`compositor`／`viz` 正式收斂為 `gfx::Transform` 並把純 2D 呼叫端切為 `gfx::Affine`）：
   - 採欄主序 `[f64; 16]`（128 B，對應 CSS `matrix3d()` 與 OpenGL／Chromium `ColMajor` `m11..m44`，`m[col * 4 + row]`，避免轉置錯亂；對 2D 純平移／單位矩陣提供快路徑減少乘法成本）。
-  - 建構子：`translate_3d(x, y, z)`、`scale_3d(x, y, z)`、`rotate_x/y/z(deg)`（四分之一圈精確 sin/cos，沿用既有 `sin_cos_degrees`）、`rotate_3d(x, y, z, deg)`（向量歸一化；零向量回 identity）、`skew(ax, ay)`、`perspective(d)`（`d > 0` 時 `m34 = -1/d`，依 CSS Transforms 2 §2.1；`d` 夾至下限 `>= 1px` 視規範細節處理，見 `perspective()` 邊界條件）、`from_affine(Affine)`。
-  - 判斷與轉換：`is_identity()`、`is_2d()`（第 3 欄、第 3 列、第 4 列與單位矩陣相同）、`has_perspective()`（第 4 列非 `[0, 0, 0, 1]`）、`is_flat()`（第 3 欄為 `[0, 0, 1, 0]`）、`flatten()`（歸零第 3 列與 `m31/m32/m34`，設 `m33 = 1`，對照 `gfx::Transform::Flatten`）、`to_2d_affine() -> Option<Affine>`（無透視時精確投影到 `z=0` 的 2D 仿射）、`as_translation()`、`preserves_2d_axis_alignment()`、`is_back_face_visible()`（對照 `gfx::Transform::IsBackFaceVisible`）。
+  - 建構子：`translate_3d(x, y, z)`、`scale_3d(x, y, z)`、`rotate_x/y/z(deg)`（四分之一圈精確 sin/cos，沿用既有 `sin_cos_degrees`）、`rotate_3d(x, y, z, deg)`（向量歸一化；零向量回 identity）、`skew(ax, ay)`、`perspective(d)`（依 CSS Transforms 2 §2.1 與 WPT `perspective-zero*.html` 實測，非負長度夾至下限 `d.max(1.0)` 後 `m34 = -1/d`）、`from_affine(Affine)`。
+  - 判斷與轉換：`is_identity()`、`is_2d()`（第 3 欄、第 3 列、第 4 列與單位矩陣相同）、`has_perspective()`（第 4 列非 `[0, 0, 0, 1]`）、`is_flat()`（第 3 欄為 `[0, 0, 1, 0]`）、`is_invertible()`（4×4 行列式非零且有限；非可逆矩陣如 `scaleZ(0)`、`scale: 1 1 0` 依 CSS Transforms 1 §5 & 2 §2 隱藏該元素與整個子樹）、`flatten()`（歸零第 3 列與 `m31/m32/m34`，設 `m33 = 1`，對照 `gfx::Transform::Flatten`）、`to_2d_affine() -> Option<Affine>`（無 x/y 透視且 `w > 0` 時精確投影到 `z=0` 的 2D 仿射）、`inverse_2d_projection()`（`flatten().inverse()`，3D 射線平面反投影原語）、`as_translation()`、`preserves_2d_axis_alignment()`、`is_back_face_visible()`（對照 `gfx::Transform::IsBackFaceVisible`）。
   - 運算與投影：
     - `then(&self, inner: &Self) -> Self`（4×4 矩陣乘法，有限值保護）。
     - `inverse(&self) -> Option<Self>`（4×4 伴隨／LU 反矩陣，`det` 檢查有限且非零）。
@@ -119,15 +119,15 @@
 - **Property Tree（`crates/paint/src/property_trees.rs`）**：
   - `TransformNode`：
     - `matrix: gfx::Transform`（4×4，由本節點到 parent）。
-    - `flattens_inherited_transform: bool`：因本 RFC 尚不含 `preserve-3d`，一般元素節點預設 `true`（套用自身 4×4 變換前先將祖先累積矩陣壓平？注意細節：父元素的 **`perspective` 節點**必須以 `flattens_inherited_transform = false` 傳遞到直接子元素的 transform 節點，子元素套完自身 3D transform 後再於子元素的子樹交界處壓平——這點和 Blink `TransformPaintPropertyNode::Perspective` + `FlattensInheritedTransform` 完全一致！）。
+    - `flattens_inherited_transform: bool`：容器 `perspective` 節點不對直接子元素壓平；一般元素盒（`fragment.node.is_some()`）、被提昇自內層 DOM 的 out-of-flow 盒子與位於 inline 元素內的 block-in-inline／atomic inline（由 `layout::child_inherits_perspective` 判定）皆會壓平祖先 `perspective`，嚴格遵守 CSS Transforms 2 §3「`perspective` 僅作用於直接 DOM 子元素」規則。
     - `backface_hidden: bool`：記錄元素是否設 `backface-visibility: hidden`。
-  - 容器 `perspective` 建為獨立子節點（Blink 的 `ObjectPaintProperties::Perspective()`，掛在容器內容／捲動節點之下、子元素之前），確保 `perspective` 作用於子元素而不作用於容器自身邊框與背景。
+  - `to_root()`、`backface_culled()` 與 `singular_transforms()` 皆以記憶化遞迴計算（相容增量 pre-paint 節點槽位重用導致的 parent 索引亂序）；不可逆 4×4 變換（如 `scaleZ(0)`）會沿子樹向下傳遞隱藏（即使後代壓平繼承變換）。
+  - 容器 `perspective` 建為獨立子節點（Blink 的 `ObjectPaintProperties::Perspective()`，掛在容器內容／捲動節點之前、子元素之前），確保 `perspective` 作用於子元素而不作用於容器自身邊框與背景；單位變換（如 `translateZ(0)`）不把 subpixel 排版偏移烘焙進 `TransformNode`，保留與無變換盒子一致的裝置像素對齊。
 - **繪製分流與透視成層（`crates/paint/src/lib.rs`、`crates/paint/src/layerize.rs`）**：
-  - **背面剔除**：若節點（或其無 3D 中介祖先）為 `backface_hidden` 且累積 4×4 矩陣 `is_back_face_visible()` 為 `true`，繪製與 hit test 皆略過。
-  - **無透視 3D 變換（`!to_layer.has_perspective()`）**：取 `to_layer.to_2d_affine()` 直接經既有 `PaintOp::Concat` 交給 `vello_cpu` 繪製——**零額外合成層、零離屏 pass**，包括 `translate3d(-100%, 0, 0)`、`translateZ(0)`、無透視的 `rotateY(60deg)` 皆走快路徑！
-  - **有透視 3D 變換（`to_root.has_perspective()` 或節點位於 `perspective` 容器之下且具非零 Z 變換）**：
-    - `vello_cpu` 無法表達 projective 變換，因此比照 [RFC 0183](../0183-backdrop-filter/README.md) 與 Chromium，在 `layerize.rs` 將該元素升級為獨立的合成 layer／`RenderSurface`（新增 `CompositedLayer` 理由或 `RenderSurfaceReason::Perspective3d`），層內內容以純 2D 座標系交由 `vello_cpu` raster 成 tile，再把完整 4×4 `quad_to_target_transform` 交給 Viz GPU 做透視投影！
-    - 層內若有子元素再做透視 3D（巢狀透視且 `transform-style: flat`），內層先在父層 2D 畫布上透過獨立子 `RenderPass` 合成壓平，再隨外層一起做透視投影，完全符合 `flat` 語意。
+  - **背面剔除與不可逆／背後裁切**：若節點（或祖先）為 `backface_culled` 或完全落在攝影機背後（`m[3] == 0 && m[7] == 0 && m[15] <= 0`），display list 與 hit test 皆略過；`singular`（如 `scaleZ(0)`）在非升層路徑以零矩陣收斂渲染像素為 0 並自 hit test／升層剔除。
+  - **無透視 3D 變換（`rel.to_2d_affine().is_some()` 且無透視捲動層 Z 輸出）**：直接以精確 2D 仿射交由 `vello_cpu` 繪製——**零額外合成層、零離屏 pass**，包括 `translate3d(-100%, 0, 0)`、`translateZ(0)`、無透視的 `rotateY(60deg)` 皆走快路徑。
+  - **有透視 3D 變換（`composited_perspective_of`：`rel.to_2d_affine().is_none()` 或位於帶透視之非根捲動層下且未壓平並具非零 Z 輸出）**：
+    - `layerize.rs` 將該子樹升級為獨立 `PendingLayer`（`PendingLayer::perspective` + `perspective_clip` 外層祖先裁切，將外層 `filter` 移交 compositor，採緊貼裝置像素外框 `enclosing_snap` 防擴張跨過 `w = 0`），`PaintedLayer` 與 `LayerSpace::to_layer_4x4` 優先使用 `to_ancestor` 直算相對矩陣消除逆矩陣 `1e-17` 雜訊，使 3D 透視旋轉動畫維持穩定 `LayerId` 且**零 raster invalidation**；層內純 2D 內容由 `vello_cpu` raster 成 tile，再把完整 4×4 矩陣交給 Viz GPU 透視合成。
 - **幾何查詢與 Hit Test（`crates/paint/src/hit_test.rs`、`crates/paint/src/intersection.rs`、`crates/layout/src/geometry.rs`）**：
   - `getBoundingClientRect()` / `getClientRects()`：透過 4×4 `map_rect`（含近平面裁切）投影到 viewport。
   - `hit_test` 與 `compositor` 的 `scroll_hit_test` / `frame_attribution`：全部改用 4×4 `project_point_2d`（射線與 `z=0` 平面求交），遇 `backface_hidden && is_back_face_visible()` 或退化／`w <= 0` 時視為未命中。
@@ -135,8 +135,8 @@
 
 ### 4. 跨行程協議與 Viz GPU 4×4 透視繪製（`crates/protocol/src/viz.rs`、`crates/compositor/`、`crates/viz/`）
 
-- **`protocol::viz`（遵守 [RFC 0204](../0204-process-boundary-checks/README.md) K1 規則）**：
-  - `SharedQuadState::quad_to_target_transform` 與 `HitTestRegion::transform` 改攜帶固定大小 4×4 矩陣（`[f32; 16]`，64 B，編譯期可推導固定 `MaxWireLen`，不增加任何無界欄位）。
+- **`protocol::viz`（遵守 [RFC 0204](../0204-process-boundary-checks/README.md) K1 規則，已決定 `2-1B`）**：
+  - `SharedQuadState::quad_to_target_transform`、`HitTestRegion::transform` 與 `AggregatedHitTestRegion::transform` 直接攜帶 `gfx::Transform`（`[f64; 16]`，128 B 固定 `MaxWireLen`，不增加任何無界欄位），直到 Viz 寫入 GPU shader uniform 時才轉 `f32`。
   - `CompositorFrame::check` 維持現有慣例（[RFC 0137](../0137-layer-transforms/README.md#L70)）：非有限或奇異矩陣不判壞訊息，由 Viz 安全跳過繪製；`HitTestRegion` 的 `transform_is_finite` 同步檢查 16 個分量。
   - 執行 `python3 scripts/protocol_overview.py` 確認 `crates/protocol/MESSAGES.md` 同步。
 - **Viz 聚合與 GPU 透視繪製（`crates/viz/src/surface_aggregator.rs`、`crates/viz/src/wgpu_renderer.rs`）**：
@@ -215,12 +215,15 @@
 
 7. **`2-1B`（`protocol::viz` 4×4 線材精度）**：`SharedQuadState::quad_to_target_transform`、`HitTestRegion::transform` 與 `AggregatedHitTestRegion::transform` 直接以 `gfx::Transform`（`[f64; 16]`，128 B）序列化傳輸，直到 Viz 寫入 GPU shader uniform 時才降轉 `f32`。記憶體與 IPC 線材完全一致、無跨行程 `f64 → f32 → f64` 隱性截斷、Viz `HitTestQuery` 3D 射線反投影保有完整 `f64` 精度，且不引入第三種矩陣型別。不選在 serde 邊界轉 `[f32; 16]` 的 `2-1A` 或另建 `Transform4f` 的 `2-1C`。
 8. **`2-2B`（Viz 近平面裁切門檻與透視 `ideal_contents_scale`）**：Viz 齊次近平面裁切採 `w >= 1e-4`（Sutherland-Hodgman 裁成 3～5 頂點凸多邊形後拆為 triangle fan，全部 `w <= 1e-4` 直接丟棄），與 WGSL `f32` 保留 3 個數量級餘裕防 `1 / w` 溢位。`compositor` 遇 `has_perspective()` 時，`ideal_contents_scale` 與 `RenderSurface` scale 一律直接退回 `device_scale_factor`（對齊 Chromium `ComputeTransform2dScaleComponents` 預設 fallback），徹底防禦近相機 tile 爆炸，並避免 machopo 現行 `clears_like()` 精確相等檢查在 3D 透視動畫期間每幀失效重 raster。不選每幀依投影邊長重算 scale 的 `2-2A`（未來若補齊 raster scale 遲滯鎖定再評估超採樣）。
+9. **第 3 階段依 WPT 與規範核對定案之細節（2026-12-13）**：
+   - **`perspective: 0px`／`perspective(0px)`／`perspective(0.5px)` 夾限**：統一夾限至 `d.max(1.0)`（WPT `perspective-zero.html`、`perspective-zero-3.html`、`perspective-zero-point-five.html` 全數通過）。
+   - **不可逆 4×4 矩陣（如 `scaleZ(0)`、`scale3d(2, 2, 0)`、`scale: 1 1 0`）**：依 CSS Transforms 1 §5 & 2 §2 隱藏該元素與整個子樹（即使後代壓平繼承變換），不繪製且不命中 hit test（WPT `individual-transform-3.html`、`transform3d-scale-004.html` 通過）。
+   - **`perspective` 直接 DOM 子元素規則（CSS Transforms 2 §3）**：僅直接 DOM 子元素繼承容器 `perspective`；孫元素、被內層 DOM 提昇至外層包含塊的 `position: absolute`/`fixed` 後代，以及 inline 元素內的子盒（`inside_inline`）皆壓平（WPT `transform3d-perspective-{003,004}.html`、`perspective-children-only-{abspos,fixpos,inline}.html` 通過）。
+   - **單位變換（如 `translateZ(0)`）子像素對齊**：不把排版 subpixel `offset` 烘焙進 `TransformNode`，保留與無變換元素一致的裝置像素邊框對齊（WPT `subpixel-perspective-translate-z-0.html` 通過）。
 
 ## 待決定
 
-第 1、2 階段皆已無待決事項。第 3 階段實作核對細節（無設計分歧，依規範與 WPT 實測對齊 Chrome）：
-
-1. **`perspective: 0px`／`perspective(0px)` 矩陣夾限下界**：依 WPT `perspective-001` 與 Chrome 實測確認（目前第 1 階段採 `d.max(1.0)`）。
+（無）
 
 ## 之後的可能
 

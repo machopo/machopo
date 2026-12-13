@@ -1,0 +1,28 @@
+# CSS 3D Transforms: a perspective-tilted trapezoid card with
+# `backface-visibility: hidden` receives clicks on its projected front face
+# and passes clicks through to the layer beneath once flipped to `rotateY(180deg)`;
+# a `translate3d(-100%, 0, 0)` two-step carousel slides the second step into
+# view for interaction; and individual `translate`/`rotate`/`scale` properties
+# compose in 3D perspective. Visual output is checked in screenshots.
+window size=800x600
+navigate pages/transforms-3d.html
+wait-loaded
+screenshot initial
+click #card
+wait-text #note "Clicked 3D card."
+capture before-flip
+click #flip
+wait-text #note "Flipped away."
+expect-differs before-flip #stage
+screenshot flipped
+click #under
+wait-text #note "Clicked under card."
+capture before-slide
+click #next
+wait-text #note "Slid to step 2."
+expect-differs before-slide #carousel
+screenshot slid
+click #confirm
+wait-text #note "Confirmed step 2."
+click #individual
+wait-text #note "Clicked individual 3D."

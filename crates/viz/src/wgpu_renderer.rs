@@ -180,7 +180,8 @@ fn project_quad(
     transform: &Transform,
     layer_rect: Option<RectF>,
 ) -> Option<([ProjectedVertex; 5], usize)> {
-    if !transform.has_invertible_2d_projection()
+    if !transform.is_invertible()
+        || !transform.has_invertible_2d_projection()
         || !(rect.width > 0.0
             && rect.height > 0.0
             && rect.x.is_finite()
@@ -6222,10 +6223,9 @@ mod drawing_tests {
             Transform::perspective(100.0).then(&Transform::translate_3d(0.0, 0.0, 200.0));
         assert!(project_quad(rect, &all_behind, None).is_none());
 
-        // `scaleZ(0)` stays visible; edge-on `rotateY(90deg)` is discarded.
-        let (_, n_flat) =
-            project_quad(rect, &Transform::scale_3d(1.0, 1.0, 0.0), None).expect("scaleZ(0)");
-        assert_eq!(n_flat, 4);
+        // Non-invertible `scaleZ(0)` and edge-on `rotateY(90deg)` are both discarded
+        // per CSS Transforms 1 §5 & 2 §2.
+        assert!(project_quad(rect, &Transform::scale_3d(1.0, 1.0, 0.0), None).is_none());
         assert!(project_quad(rect, &Transform::rotate_y(90.0), None).is_none());
     }
 

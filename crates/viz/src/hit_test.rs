@@ -252,7 +252,8 @@ impl HitTestQuery {
             };
             let skip = usize::try_from(child.child_count).unwrap_or(usize::MAX);
             let next_idx = idx.saturating_add(1).saturating_add(skip);
-            if let Some(parent_to_child) = child.transform.inverse_2d_projection()
+            if child.transform.is_invertible()
+                && let Some(parent_to_child) = child.transform.inverse_2d_projection()
                 && let Some(child_phys) = parent_to_child.map_point_2d(cur_phys)
                 && child.rect.contains(child_phys)
             {
@@ -1062,11 +1063,10 @@ mod tests {
             ortho_hit.local_css_point
         );
 
-        // 3. `scaleZ(0)` child still hits cleanly.
+        // 3. Singular `scaleZ(0)` child is skipped (falls through to tab root).
         let flat_hit = query
             .find_target_for_location(tab, PointF::new(35.0, 290.0))
-            .expect("hits scaleZ(0) child");
-        assert_eq!(flat_hit.frame_sink_id, flat_z_child);
-        assert!(near(flat_hit.local_css_point.x, 25.0) && near(flat_hit.local_css_point.y, 30.0));
+            .expect("falls through to tab root");
+        assert_eq!(flat_hit.frame_sink_id, tab);
     }
 }
