@@ -161,6 +161,24 @@
 
 新的在前。2026-10-13 的盤點時，Complex-DOM 和 NewsSite 在 kun 上還少算了用 `var()` 的 style 和 `::before`、`::after` 的 box，那時以前的比較表裡它們的比值偏低；「2d-2 之後的 trace」的 `ParseHTML` 被高估，以最後一次為準。
 
+### EventSource、BroadcastChannel、top layer、dialog 和 popover 之後（2026-12-13，Fedora 45，接電源）
+
+使用者要求量的，看目前的比值。`main` 的 `7324cf8ef511`（`perf` profile，沒有 `cargo clean`），Linux 7.3.6、AMD Ryzen AI 9 HX 370（瀏覽器綁在 CPU 0–3、12–15），Chrome for Testing 152.0.7977.82，machopo 的 renderer 是自己的 process。`bench.py speedometer`（各 10 個 iteration）跑一次：machopo 合計 706.2 ms、Chrome 666.2 ms，20 個 suite 的比值的幾何平均 1.079（2026-12-11 是 706.5 對 672.8、1.067）。machopo 的合計沒變，幾何平均高一點是 Chrome 這次快 6.6 ms，在兩次之間的雜訊裡（2026-12-05 同一個 build 跑兩次是 1.364 和 1.381）。
+
+| suite | machopo | Chrome | 比值 | 2026-12-11 的比值 |
+| --- | ---: | ---: | ---: | ---: |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM | 36.2 | 25.9 | 1.40 | 1.28 |
+| React-Stockcharts-SVG | 75.9 | 59.0 | 1.29 | 1.27 |
+| TodoMVC-WebComponents | 15.9 | 13.1 | 1.21 | 1.26 |
+| Editor-CodeMirror | 21.0 | 17.7 | 1.19 | 1.12 |
+| TodoMVC-jQuery | 89.7 | 76.1 | 1.18 | 1.15 |
+| TodoMVC-Angular-Complex-DOM | 28.6 | 24.4 | 1.17 | 1.12 |
+| TodoMVC-Svelte-Complex-DOM | 12.1 | 10.4 | 1.16 | 1.23 |
+| TodoMVC-Lit-Complex-DOM | 16.7 | 14.6 | 1.14 | 1.23 |
+| Charts-observable-plot | 36.6 | 34.8 | 1.05 | 1.07 |
+
+其餘 11 個 suite 的比值都在 1.17 以下：TodoMVC-React-Complex-DOM 和 TodoMVC-Preact-Complex-DOM 1.17，其他 1.09 以下，比 Chrome 快最多的是 Editor-TipTap 0.71 和 Charts-chartjs 0.86。Complex-DOM 的 1.28 → 1.40 是兩邊各動一點（machopo 35.0 → 36.2、Chrome 27.2 → 25.9），Editor-CodeMirror 的 machopo 的 95% 區間到 33.0 ms；單次的量測不判斷這兩個 suite 變慢。本地的 HTTP server 記了 15 次 `BrokenPipeError`（瀏覽器在回應寫完前關了連線），沒有 suite 因此無效。
+
 ### 找剩下最慢的 suite（2026-12-11，Fedora 45，接電源）
 
 使用者要求量的，為了看剩下最慢的 suite 還能壓什麼。`da557adfbf03`（`main` 的 `5e2d84eb` 加一個只動冷路徑的修正；`cargo clean` 之後重編的 `perf` profile），Linux 7.3.6、AMD Ryzen AI 9 HX 370（瀏覽器綁在 CPU 0–3、12–15），Chrome for Testing 152.0.7977.82。`bench.py speedometer`（各 10 個 iteration）：machopo 合計 706.5 ms、Chrome 672.8 ms，20 個 suite 的比值的幾何平均 1.067（2026-12-10 是 704.2 對 677.3、1.06）。

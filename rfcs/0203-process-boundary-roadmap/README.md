@@ -120,7 +120,7 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
 「高效」不是一個性質，是兩個可以檢查的條件：
 
 1. **熱路徑的數字有寫下來，而且有測試守著**：renderer 同步等 Browser 的每一個地方，每個畫面、每個輸入事件、每個子資源各送幾則訊息、過幾條 thread，大內容每一條路複製幾次。這張清單是 K2 的第一個交付物，每一項對照 Chromium 的做法；數得出來的寫成會失敗的測試。
-2. **吞吐量和延遲不比改之前差**：每天記錄，每一份子 RFC 驗收時對基準的數字。
+2. **吞吐量和延遲不比改之前差**：在本機量，每一份子 RFC 驗收時對基準的數字。
 
 清單列出來之後比 Chromium 差的地方，重要的排進已有的那一份，不重要的記在 `docs/limitations.md`。這次的盤點沒有做這張清單，所以現在說不出 machopo 在哪些路上比 Chromium 多做了事。
 
@@ -152,12 +152,12 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
 | 規則 5、6 和有狀態的協定 | 改協定時模型要一起改 | 模型證明協定；程式有沒有照模型寫靠測試 |
 | 規則 8、9 授權 | 編號提不到別人的、宣稱不檢查就不能用（由 E1、E3 落地包裝型別） | 型別守的是「有沒有檢查」；檢查的內容對不對靠每一個檢查的反面測試和審查 |
 | 規則 3、7 預算和個數 | 新的沒有上限的佇列過不了 `sanity.py` | 佇列和通道是機械的；一張新的表、一個新的欄位留著資料，只有壓力測試裡有的情境抓得到 |
-| 高效 | 數得出來的（訊息數、複製次數、task 數）是會失敗的測試 | 吞吐量和延遲只有每天的紀錄，退步要有人看 |
+| 高效 | 數得出來的（訊息數、複製次數、task 數）是會失敗的測試 | 吞吐量和延遲只在本機量，退步要等有人量才看得到 |
 
 守不住、要另外處理的：
 
 - **多則訊息之間的順序**。有模型的協定（`roadmap.md` 的「哪幾份需要模型或證明」）守得住；第三輪盤點讀出來、沒有實測的三十幾項，和沒有模型的協定（IndexedDB、shared worker、焦點），只有測試。
-- **沒有在 CI 上跑的檢查等於沒有**。所以把這些檢查放上每天的 CI 是 K2 的範圍，不是之後的事。
+- **不在 CI 上的檢查要有人記得跑**。壓力測試、吞吐量和模型、證明在本機手動跑（「已決定的事項」第 16 條）：每一份子 RFC 每段結束時跑壓力測試，改到 `ipc` 時跑它的檢查；漏跑的時候，退步要到下一次有人跑才看得到。每次 push 自動擋下的是 `cargo test` 裡的計數和反面的測試，每天跑的只有 Browser 收 renderer 訊息的 fuzzer。
 - **盤點的判定大部分只讀了程式**。判成沒問題的 156 列可能有錯；每一份子 RFC 開始時對它碰到的訊息實測。
 - **授權的盤點只讀了程式**。要攻破 renderer 才碰得到的缺口沒有用假的 renderer 送過；判成有檢查的 173 列也可能有錯。這一輪也沒有對照其他瀏覽器的原始碼。
 - **renderer 自己 process 裡的隔離**（同一個 process 裡不同來源的文件、Spectre 這一類）不在這份的範圍。
@@ -241,9 +241,9 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
 4. **移出去的四樣**：`ipc` 分成獨立的專案、DevTools 和 WebDriver 對外的通道、`net` 的連線池、user activation 和幾個政策搬到 Browser；E3 不做「不透明的回應要擋到什麼程度」。理由和記在哪裡見 `roadmap.md` 的「審核時移出去的」。性質 5 因此有寫明的例外。
 5. **不再擴大**：這份之後不加新的盤點、不加新的子 RFC。之後找到的問題記進 `docs/limitations.md`、在壓力測試加一個情境、排進已有的那一份；只有放不進任何一個性質的才回頭改這份。
 6. **路線圖這一層的七個選擇**照「詳細設計」的那一節：先讓規則可以檢查（現有的違反列成只能變短的清單）；先把結果做對再改資料怎麼走；一則訊息和佇列的上限留著當最後的防線；什麼內容用哪一種方式帶；Browser 不替伺服器收齊 body；量過再改；兩邊都能結束的物件用同一套「結束的握手」。
-7. **論證用形式化驗證加強的地方**：15 份裡 7 份帶模型或證明（`roadmap.md` 的「哪幾份需要模型或證明」）；模型的不變式同時是壓力測試和 debug build 的斷言；模型和證明在 CI 上跑，協定改了而模型沒改由 `sanity.py` 擋。不對 `browser`、`renderer` 的程式本身做證明，不用模型證明授權，預算表也不引入 Verus（見 2026-12-13 第 11 條）。
-8. **之後的實作不打破這份達成的**靠 K1 和 K2：帶上限與複合預算封裝的型別和編譯時大小檢查（`MaxWireLen`）、不能丟掉的送訊結果（5 個邊界 crate 的 per-crate `clippy::let_underscore_must_use` 與 `sanity.py` 舊債控管）、`BadMessageReason` 編譯期窮舉表與非預設訊息的精簡標註、每一個檢查的反面測試、壓力測試和熱路徑的測試在每天的 CI 上；性質和規則寫進 `docs/architecture.md`、`protocol` 的 README 和 process 邊界的 skill。
-9. **做完的定義**：`sanity.py` 裡現有違反的清單是空的；K2 的壓力測試和熱路徑的測試都過，而且在每天的 CI 上；模型和證明在 CI 上；所有非固定或帶狀態的訊息都有標註，且總覽由程式產生在 `crates/protocol/`（不回寫已凍結的 RFC）；這份列的 `docs/limitations.md` 項目都刪掉或更新了。
+7. **論證用形式化驗證加強的地方**：15 份裡 7 份帶模型或證明（`roadmap.md` 的「哪幾份需要模型或證明」）；模型的不變式同時是壓力測試和 debug build 的斷言；模型和證明在本機跑（見 2026-12-13 第 16 條），協定改了而模型沒改由 `sanity.py` 擋。不對 `browser`、`renderer` 的程式本身做證明，不用模型證明授權，預算表也不引入 Verus（見 2026-12-13 第 11 條）。
+8. **之後的實作不打破這份達成的**靠 K1 和 K2：帶上限與複合預算封裝的型別和編譯時大小檢查（`MaxWireLen`）、不能丟掉的送訊結果（5 個邊界 crate 的 per-crate `clippy::let_underscore_must_use` 與 `sanity.py` 舊債控管）、`BadMessageReason` 編譯期窮舉表與非預設訊息的精簡標註、每一個檢查的反面測試和熱路徑的計數測試在 `cargo test` 裡（每次 push 的 CI 跑），壓力測試在本機跑（見 2026-12-13 第 16 條）；性質和規則寫進 `docs/architecture.md`、`protocol` 的 README 和 process 邊界的 skill。
+9. **做完的定義**：`sanity.py` 裡現有違反的清單是空的；K2 的壓力測試和熱路徑的測試都過（計數測試在 `cargo test` 裡，壓力測試在本機跑過）；模型和證明在本機跑過；所有非固定或帶狀態的訊息都有標註，且總覽由程式產生在 `crates/protocol/`（不回寫已凍結的 RFC）；這份列的 `docs/limitations.md` 項目都刪掉或更新了。
 
 2026-12-13 審核修訂（對照實際程式碼與工具鏈調整，原本寫進 K1 的空架子移到實際使用它的子 RFC）：
 
@@ -252,17 +252,21 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
 12. **規則 2 改採 per-crate `clippy::let_underscore_must_use`**：不開到全 workspace（避免波及非邊界 crate），改比照 panic lint 只在 5 個邊界 crate（`browser`、`renderer`、`compositor`、`viz`、`protocol`）開啟 `#![warn(clippy::let_underscore_must_use)]`（測試放行）；實測這 5 個 crate 合計 265 處中 217 處（82%）正是 `.send()`、非 send 僅 48 處，比在 `sanity.py` 撰寫語法掃描器簡單且零漏報。既有 217 處 `.send()` 貼帶理由的 `#[expect]`，由 `sanity.py` 禁 `#[allow]` 並鎖定舊債標記只減不增。
 13. **規則 1 編譯時最大大小（`MaxWireLen`）採雙軌制**：欄位獨立有界的訊息用 `BoundedString<N>`／`BoundedVec<T, N>`／`BoundedBigBuffer<N>`／`BoundedRelayBuffer<N>` 編譯期推算；跨欄位聯合上限（如 `CompositorFrame`、`PostData`）與遞迴型別（如 `WebDriverValue`）改用 `BoundedWire<T, MAX>` 或經審計並附實測的手寫 `impl MaxWireLen`；細節已由 [RFC 0204](../0204-process-boundary-checks/README.md) 原型驗證並定案。
 14. **精簡訊息標註與編譯期 `BadMessageReason` 登記**：`BadMessageReason` 48 種理由改由 Rust 編譯期窮舉 `match` 表登記送端檢查點與測試；訊息標註不對每個固定大小無狀態訊息重複貼 5 題散文，產生的總覽放在 `crates/protocol/` 而非回寫已凍結的 `rfcs/0203-process-boundary-roadmap/inventory.md`。
-15. **補齊 panic lint 漏項與允許兩個小 bug 提前修**：K1 的不可信輸入 panic lint 補上漏列的 `crates/ipc`，`shell` 涵蓋 `automation_session.rs`、`devtools_pipe_handler.rs`、`automation_cookies.rs` 與 `devtools_http_handler.rs`；**E3** 的跨源 `history.state` 洩漏與 **E1** 的 IndexedDB transaction 編號撞號不依賴第一層，允許先獨立修掉；**K2** 規劃 CI 壓力測試時須配合 GitHub Actions runner 約 7 GiB RAM 上限縮放規模。
+15. **補齊 panic lint 漏項與允許兩個小 bug 提前修**：K1 的不可信輸入 panic lint 補上漏列的 `crates/ipc`，`shell` 涵蓋 `automation_session.rs`、`devtools_pipe_handler.rs`、`automation_cookies.rs` 與 `devtools_http_handler.rs`；**E3** 的跨源 `history.state` 洩漏與 **E1** 的 IndexedDB transaction 編號撞號不依賴第一層，允許先獨立修掉；**K2** 規劃 CI 壓力測試時須配合 GitHub Actions runner 的記憶體縮放規模（這一項由第 16 條取代：壓力測試不上 CI。原本寫的「約 7 GiB」也不對：公開的 repo 的 `ubuntu-24.04` 是 4 CPU、16 GB，2026-12-13 照 GitHub 的文件）。
+
+2026-12-13 確認（K2 的檢查放在哪裡跑）：
+
+16. **K2 的檢查大多在本機手動跑，現有的 CI 只加 Browser 的 fuzzer**：壓力測試（`test.py boundary`）、吞吐量的量測、模型和證明（`ipc` 的 TLA+、Verus、Miri、loom 和 shuttle、fuzzer，和之後各份子 RFC 加的模型）在本機手動跑：每一份子 RFC 每段結束時跑壓力測試，改到 `ipc` 時跑它的檢查（和 WPT 一樣，改到哪裡跑哪裡），什麼時候跑由 K2 寫進 `docs/testing.md` 和 testing 的 skill。`ipc` 之後會分成獨立的 repo，它的檢查到時候由它自己的 CI 跑（`docs/test-gaps.md` 原本的打算）。熱路徑的計數測試和假的 renderer 的反面測試寫在 `cargo test` 裡，跟著現有的 `cargo test --workspace` 每次 push 跑，不加 job。只有 Browser 收 renderer 訊息的 fuzzer 加進 `nightly.yml`：一個 job，語料存在快取裡一天天累積，失敗時上傳輸入。不選全部放上每天的 CI（第 7、8、9 條原本的寫法）：壓力測試要幾 GiB 記憶體、在 runner 上容易不穩，nightly 常常是紅的就沒有人看；`ipc` 很少改，每天花一小時以上跑 Miri 多半在重跑一樣的東西；五種工具要另外裝，target 目錄和 debug 的快取搶 10 GB。代價是手動的檢查漏跑時，退步要到下一次有人跑才看得到。
 
 ## 待決定
 
-- 每一份子 RFC 裡面的做法（`roadmap.md` 的「每一份開始時要定的」），各份開始時列選項、確認（K1 已於 2026-12-13 在 [RFC 0204](../0204-process-boundary-checks/README.md) 完成原型並確認全部決定）。
+- 每一份子 RFC 裡面的做法（`roadmap.md` 的「每一份開始時要定的」），各份開始時列選項、確認（K1 已於 2026-12-13 在 [RFC 0204](../0204-process-boundary-checks/README.md) 完成原型並確認全部決定；K2 的第 1 階段同一天在 [RFC 0205](../0205-boundary-stress-suite/README.md) 確認）。
 - 盤點裡還沒查清楚的（`details.md` 的「還沒查的」）由相關的那一份開始時回答；`inventory.md` 裡只讀了程式的判定，由處理那一種訊息的那一份實測確認。
 
 ## 之後的可能
 
 - data pipe 換成共用記憶體的 ring（基準的數字說值得的話）。
-- `ipc` 分成獨立的專案（照 `sunaba` 的做法）；等這份改它的介面的那幾份（A1、B2、C2）做完。
+- `ipc` 分成獨立的專案（照 `sunaba` 的做法）；等這份改它的介面的那幾份（A1、B2、C2）做完。它的模型、證明、Miri、loom、shuttle 和 fuzzer 到時候由它自己的 CI 跑（「已決定的事項」第 16 條）。
 - user activation 由 Browser 自己記（Chromium 的做法），popup blocker、sandbox 的導覽、關閉分頁的政策搬到 Browser；擋跨來源內容的檢查補完整；`net` 的連線數上限和排隊；DevTools 和 WebDriver 對外的通道加上限。
 - 一個 renderer 寫的資料（`postMessage` 的內容、`history.state`、IndexedDB 的值）在另一個 renderer 被解開時夠不夠嚴：這次沒有盤點。
 - 授權和順序這兩輪對照 Chromium、Firefox、WebKit 的原始碼。

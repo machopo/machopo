@@ -2,7 +2,7 @@
 
 這份放「把 process 的邊界改到符合 `README.md` 的五個性質和九條規則，要切成哪些 RFC、規模、相依、順序，和每一份開始前要定的事」。為什麼這樣切、路線圖層級的選項在 `README.md`；盤點的實測和各瀏覽器的對照在 `details.md`，每一種訊息的判定在 `inventory.md`，這裡不重複。
 
-切法、層次和順序在 2026-12-12 確認，2026-12-13 依程式碼現況微調 K1 與其他子 RFC 的分工與檢查方式（`README.md` 的「已決定的事項」第 10 到 15 條）。「每一份開始時要定的」裡的做法還是待各份開始時再定。
+切法、層次和順序在 2026-12-12 確認，2026-12-13 依程式碼現況微調 K1 與其他子 RFC 的分工與檢查方式（`README.md` 的「已決定的事項」第 10 到 15 條），同一天確認 K2 的檢查大多在本機手動跑（第 16 條）。「每一份開始時要定的」裡的做法還是待各份開始時再定。
 
 ## 先後的層次
 
@@ -44,13 +44,13 @@
 | 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 規則 |
 | --- | --- | --- | --- | --- | --- |
 | **[K1（RFC 0204）](../0204-process-boundary-checks/README.md)** 規則的檢查 | `protocol` 的帶上限型別（字串、陣列、位元組）與複合預算封裝型別（`BoundedWire`／審計手寫 impl），加上 `MaxWireLen` 編譯時最大線材長度檢查（雙軌制）；`sanity.py` 不准訊息裡有裸的 `String`、`Vec`，現有的違反列成一張只能變短的清單；送的結果不能丟掉（5 個邊界 crate `browser`/`renderer`/`compositor`/`viz`/`protocol` 採 per-crate `clippy::let_underscore_must_use`［測試放行］，既有 `.send()` 標 `#[expect]`，由 `sanity.py` 禁 `#[allow]` 並鎖定舊債只減不增）；壞訊息（`BadMessageReason`）每一種理由在編譯期窮舉表登記「送的一方在哪裡先檢查」與對應測試；Browser 這一側沒有上限的佇列和跨行程通道的建立也列進只能變短的清單；對非固定或帶狀態的訊息加上精簡結構化標註，`sanity.py` 檢查沒有漏標並可於 `crates/protocol/` 產生清單（不回寫已凍結的 RFC）；五個性質和九條規則寫進 `docs/architecture.md` 的「Process 的邊界」、`protocol` 這個 crate 的 README（現在沒有，新增一份）和 process 邊界的 skill；不可信輸入的 panic lint 補上還沒涵蓋的地方（`protocol` 其餘 15 個模組、`ipc`、`shell` 解析 DevTools 與 renderer 輸入的 4 個檔案） | M | 無 | `protocol`、`ipc`、`scripts`、`browser`、`renderer`、`compositor`、`viz`、`shell` | 1、2、4（檢查的部分） |
-| **K2** 壓力測試和基準 | 盤點用的頁面和伺服器整理成固定的套件（`scripts/` 底下，本機和每天的 CI 都能跑，CI 須配合 runner 約 7 GiB RAM 縮放規模或加記憶體上限以免 OOM）：每個情境斷言相關的性質、記 Browser 的 RSS 和 fd；「守規矩的對端」和「被攻破的對端」兩種 fuzz 的對端，和一個可以照表送違反訊息的假的 renderer（授權的反面測試用）；**熱路徑的清單**（第一個交付物，「高效」的定義就是它）：renderer 同步等 Browser 的每一個地方，每個畫面、每個輸入事件、每個子資源各送幾則訊息、過幾條 thread，大內容每一條路複製幾次，各自和 Chromium 的做法對照；基準的數字：小子資源的訊息數和 main thread 的 task 數、大子資源和串流的吞吐量、WebSocket 的吞吐量（接上 blink_perf 的 `websocket/`）、Browser 的 IO thread 的佔用；效能分兩種守：數得出來的（一個小子資源幾則訊息、幾次複製、main thread 幾個 task）寫成會失敗的測試，量出來的（吞吐量）每天記錄、不當門檻；這份路線圖的檢查（`sanity.py` 的清單、TLA+ 與既有 `ipc` Verus 證明、壓力測試、兩種 fuzz）放上每天的 CI | M–L | 無（和 K1 可以同時做） | `scripts`、`docs/testing.md`、`docs/benchmarks.md` | 全部（量的部分） |
+| **[K2（RFC 0205）](../0205-boundary-stress-suite/README.md)** 壓力測試和基準 | 盤點用的頁面和伺服器整理成固定的套件（`scripts/` 底下，在本機手動跑，不上 CI）：每個情境斷言相關的性質、記 Browser 的 RSS 和 fd；「守規矩的對端」和「被攻破的對端」兩種 fuzz 的對端，和一個可以照表送違反訊息的假的 renderer（授權的反面測試用）；**熱路徑的清單**（第一個交付物，「高效」的定義就是它）：renderer 同步等 Browser 的每一個地方，每個畫面、每個輸入事件、每個子資源各送幾則訊息、過幾條 thread，大內容每一條路複製幾次，各自和 Chromium 的做法對照；基準的數字：小子資源的訊息數和 main thread 的 task 數、大子資源和串流的吞吐量、WebSocket 的吞吐量（接上 blink_perf 的 `websocket/`）、Browser 的 IO thread 的佔用；效能分兩種守：數得出來的（一個小子資源幾則訊息、幾次複製、main thread 幾個 task）寫成會失敗的測試，量出來的（吞吐量）在本機量、不當門檻；計數和反面的測試在 `cargo test` 裡（跟著每次 push 的 CI），只有 Browser 收 renderer 訊息的 fuzzer 加進每天的 CI，其他的（壓力測試、`ipc` 的模型和證明）在本機手動跑（`README.md` 的「已決定的事項」第 16 條） | M–L | 無（和 K1 可以同時做） | `scripts`、`docs/testing.md`、`docs/benchmarks.md` | 全部（量的部分） |
 
 ### 軌道 A：把結果做對（不改資料怎麼走）
 
 | 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 規則 |
 | --- | --- | --- | --- | --- | --- |
-| **A1** 送不出去的要有結果 | 送的函式不再把「被拒絕」回報成功；導入統一的「等回答的請求」型別（還沒回答就被丟掉時自動送出失敗），每一種等回答的請求在訊息送不出去時得到失敗，同步的等待也收得到；沒有逾時的等待補上期限或失敗的路（commit、跨 process 的焦點交接、`BeginFrame` 的回答、port 的交接）；導入每個 renderer 的預算表型別（純 Rust `checked_*` 加 RAII 守衛，不用 Verus），`net` 收齊的 body 一超過送得出去的大小就停，收齊而還沒送的合計算進每個 renderer 的預算；佇列滿仍然關掉通道，但記成「沒有回應」；renderer 因為通道斷掉而結束時留下原因 | M–L | K1 | `protocol`、`ipc`、`browser`、`renderer`、`net`、`viz` | 2、3 |
+| **A1** 送不出去的要有結果 | 送的函式不再把「被拒絕」回報成功；導入統一的「等回答的請求」型別（還沒回答就被丟掉時自動送出失敗），每一種等回答的請求在訊息送不出去時得到失敗，同步的等待也收得到；沒有逾時的等待補上期限或失敗的路（commit、跨 process 的焦點交接、`BeginFrame` 的回答、port 的交接）；導入每個 renderer 的預算表型別（純 Rust `checked_*` 加 RAII 守衛，不用 Verus），`net` 收齊的 body 一超過送得出去的大小就停，收齊而還沒送的合計算進每個 renderer 的預算；K2 的壓力測試的記憶體斷言從量 process 的記憶體改成看預算表（帳上的數字經過 automation pipe 讀）；佇列滿仍然關掉通道，但記成「沒有回應」；renderer 因為通道斷掉而結束時留下原因 | M–L | K1 | `protocol`、`ipc`、`browser`、`renderer`、`net`、`viz` | 2、3 |
 | **A2** 頁面的狀態加上限 | URL 的長度；session history 的筆數、`history.state` 的大小、`pushState` 的次數；`window.name`、frame 的名字、`srcdoc`；標題由 renderer 先截；`localStorage` 的寫入批次照 key 合併；被擋下的彈出視窗不留 POST body；先查清楚很長的 URL 在 Browser 裡為什麼放大約 100 倍 | M | K1 | `browser`、`renderer`、`dom_api`、`protocol` | 1、3、4 |
 | **A3** 跟著主人結束 | 文件離開、元素移除時取消不走串流的子資源；`blob:` URL 的載入可以取消；WebSocket 中止之後不留著連線；renderer 結束時它的 frame sink 從 Viz 拿掉；送不出去的訊息帶著的 port 和 blob 的授權收回；停在啟動中的 shared worker、每個 worker 的紀錄、晚到的同步回答清掉；`keepalive` 的請求有配額 | M | K1 | `renderer`、`browser`、`net`、`viz` | 5 |
 | **A4** 壞訊息的理由逐一對過 | 48 種理由每一種確認守規矩的 renderer 碰不到，包含訊息在路上交錯的情況（frame 被換掉或移除之後的編號、worker 結束之後的 WebSocket、embed 被換掉之後的 surface）：referrer 由 renderer 先縮短；compositor 送之前照 render pass 的上限處理；port 排著的量超過時讓送的一方知道，不是之後當成壞訊息；blob 的段數、表單的檔案數、WebSocket 的 URL、IndexedDB 的名字在 renderer 先檢查；每一種各有「頁面碰不到」的測試 | M–L | K1（和 A1、A2、A3 可以同時做） | `renderer`、`compositor`、`dom_api`、`browser` | 4 |
@@ -176,7 +176,7 @@ E3（與 E1 的 IndexedDB 編號一項皆無前置依賴，可提前單獨修）
 
 不打算做的：對 `browser`、`renderer` 的程式本身做證明；用模型證明授權（「讀不到別人的資料」這一類性質的模型很貴，型別加反面測試划算得多）；把測試跑出來的訊息順序拿去對模型（做得到，等模型穩定之後再看值不值得）。
 
-模型證明的是協定，不是 `browser` 和 `renderer` 的程式；程式有沒有照模型寫，靠「模型的不變式同時是測試和 debug build 的斷言」、測試和 mutation test。模型和證明都在 CI 上跑（K2）；模型沒跟著改的協定修改，由 `sanity.py` 照「改了這幾個檔案就要動到對應的模型」的對照表擋。
+模型證明的是協定，不是 `browser` 和 `renderer` 的程式；程式有沒有照模型寫，靠「模型的不變式同時是測試和 debug build 的斷言」、測試和 mutation test。模型和證明在本機跑（`README.md` 的「已決定的事項」第 16 條）；模型沒跟著改的協定修改，由 `sanity.py` 照「改了這幾個檔案就要動到對應的模型」的對照表擋。
 
 ## 每一份開始時要定的
 
@@ -184,16 +184,16 @@ E3（與 E1 的 IndexedDB 編號一項皆無前置依賴，可提前單獨修）
 
 **K1**（已於 2026-12-13 在 [RFC 0204](../0204-process-boundary-checks/README.md) 完成原型並確認全部決定：`1A`、`2A`、`3A'`、`4A`、`5A+`）
 
-**K2**
+**K2**（第 1 階段的七題已於 2026-12-13 在 [RFC 0205](../0205-boundary-stress-suite/README.md) 確認；放在哪裡跑是 `README.md` 的「已決定的事項」第 16 條；第 2 到 4 階段的題目在 RFC 0205 的「待決定」）
 
-- 套件放在哪一層：`cargo test` 裡（本機的伺服器加 headless 的 Browser）還是 `scripts/` 底下另外跑。看法：會吃幾 GiB 記憶體的放 `scripts/`，在有記憶體上限的環境裡跑；其他的進 `cargo test`；上每天 CI 時須配合標準 runner 約 7 GiB RAM 縮放規模或加記憶體上限以免把 runner OOM。
+- 套件放在哪一層：`cargo test` 裡（本機的伺服器加 headless 的 Browser）還是 `scripts/` 底下另外跑。看法：會吃幾 GiB 記憶體的放 `scripts/`，在有記憶體上限的環境裡跑；其他的進 `cargo test`。
 - 「Browser 長了多少」用什麼量（RSS 會被 allocator 留著的部分影響）。
-- 既有 `ipc` 的 Verus 證明在 CI 上怎麼取得與快取對應版本的 `cargo-verus`。
 
 **A1**
 
 - 等回答的請求型別怎麼統一覆蓋非同步 `RendererHostMsg` 與同步 `sync_call`，確保 drop 時自動送出失敗。
 - 每個 renderer 的預算表型別（純 Rust `checked_*` + RAII 守衛）怎麼在 IO thread、UI thread 與 `net` 之間安全共享且不遺漏釋放。
+- 壓力測試怎麼讀預算表的數字（automation pipe 的哪一個方法），K2 的記憶體斷言改成看它之後，量 process 的記憶體還留不留（看法：留著當看門狗和曲線，斷言改看帳）。
 
 - 一則訊息和佇列的上限要不要留。三個瀏覽器都沒有佇列的上限，Chromium 連訊息的大小也沒有（`details.md` 的「訊息和佇列」）；它們大的內容不在佇列裡，剩下的不防。選項：(a) 照它們拿掉；(b) 留著當最後的防線，改「誰會碰到」和「碰到之後怎麼辦」；(c) 佇列滿時讓送的一方等。看法：(b)。一則的上限防的是被攻破的 renderer 寫一個很大的長度讓 Browser 照著配置，佇列的上限防的是 renderer 不讀時 Browser 替它排的沒有上限；(c) 不行，Browser 的 IO thread 和 UI thread 不能等。
 - 佇列滿之後怎麼辦。看法：照樣關掉那條通道（通道上的訊息有先後，中間丟一則，後面的狀態就錯了），但記成「沒有回應」，不記成壞訊息。丟掉一則而不動通道只用在有自己預算的來源上。
