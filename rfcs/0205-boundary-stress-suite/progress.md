@@ -259,6 +259,8 @@ commit 之後 push `0205`，手動開始 `nightly.yml`、選 `browser-fuzz`（ru
 - 時間：準備 1.3 分鐘（checkout、系統的函式庫和 `ci.py third-party` 0.8 分鐘、fuzz 的 toolchain 0.1 分鐘、編 cargo-fuzz 20 秒）；從頭建 fuzz target 11.6 分鐘（開發機 6 分鐘）；fuzz 30 分鐘；縮語料兩個合計不到 1 分鐘：`renderer_message` 1640 份到 1340 份，`compromised_renderer` 667 份到 495 份；存快取 129 KB。沒有失敗，所以沒有上傳 artifact。
 - 第一次讀不到快取（照預期），存了 `browser-fuzz-corpus-49112865944-1`。
 - 缺口：同時跑時每個的輸出在自己的 `fuzz.log`，只在失敗時上傳，成功時 log 裡看不到走到多少，第 14 條「看幾天 coverage 怎麼長」看不到。改成跑完印出每個的最後一行狀態（`last_status`）；測試 `side_by_side_tells_how_far_each_got`，`mutate-4.toml` 加 3 個 mutant（不印、印第一行、任何一行都算），整份 24 個都抓到。
+- 修了之後再跑一次（run 49117808049）：通過。讀回第一次存的語料（`browser-fuzz-corpus-49112865944-1`），從頭建這次 8 分鐘。log 裡的最後一行狀態：`renderer_message` 30.5 分鐘 1356266 個輸入、邊 12571；`compromised_renderer` 30.8 分鐘 376674 個、邊 20411。縮語料 1989 份到 1700 份、985 份到 765 份，存快取 178 KB。
+- 和開發機比（開發機是一個核心從空的語料跑一小時）：`renderer_message` 在 runner 上兩天合計 60 分鐘後的邊（12571）和開發機 30 分鐘時（12526）差不多；`compromised_renderer` runner 上兩個 process 合計每秒約 204 個（開發機一個 process 約 170 個），兩天後的邊 20411，還不到開發機 10 分鐘時（21617）。runner 的每個核心慢，被攻破的對端要好幾天才追得上開發機一小時走到的地方。照第 14 條，看幾天每天的邊長多少再決定要不要加長。
 
 ### 第 4 階段結束的檢查（2026-12-13，Fedora 45）
 
