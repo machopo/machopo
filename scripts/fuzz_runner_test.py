@@ -1,6 +1,6 @@
 """Tests of how `test.py` runs a crate's cargo-fuzz targets (`ipc fuzz`,
-`browser fuzz`): built once first, one after another or side by side,
-each in one process or several (libFuzzer's fork mode, with running out
+`browser fuzz`): built once first, one after another or side by side
+(each one's last status line printed), each in one process or several (libFuzzer's fork mode, with running out
 of memory and hanging still failures), the input a failure left named (not
 a slow one), and the corpora shrunk after, failure or not. A small Python
 program stands in for cargo; rustc is the real one.
@@ -44,6 +44,8 @@ elif args[:2] == ["fuzz", "run"]:
     target, corpus = args[split - 2], Path(args[split - 1])
     step = plan["run"].get(target, {})
     print(f"the fake fuzzer of {target}", flush=True)
+    for status in step.get("status", []):
+        print(status, flush=True)
     time.sleep(step.get("sleep", 0))
     prefix = next(flag for flag in args[split + 1:] if flag.startswith("-artifact_prefix="))
     for name in step.get("leave", []):
@@ -129,6 +131,18 @@ class RunFuzzers(unittest.TestCase):
             self.assertIn("-ignore_timeouts=0", call["args"])
         self.assertEqual((self.work("one") / "fuzz.log").read_text(), "the fake fuzzer of one\n")
         self.assertEqual((self.work("two") / "fuzz.log").read_text(), "the fake fuzzer of two\n")
+
+    def test_side_by_side_tells_how_far_each_got(self) -> None:
+        plan = {
+            "run": {
+                "one": {"status": ["#10: cov: 1 ft: 2 corp: 3", "#20: cov: 4 ft: 5 corp: 6", "INFO: done"]},
+                "two": {},
+            }
+        }
+        code, output = self.run_fuzzers(plan, side_by_side=True)
+        self.assertEqual(code, 0)
+        self.assertIn("one: #20: cov: 4 ft: 5 corp: 6\n", output)
+        self.assertIn("two: no status line\n", output)
 
     def test_no_run_when_the_build_fails(self) -> None:
         code, output = self.run_fuzzers({"build": 1, "run": {}})

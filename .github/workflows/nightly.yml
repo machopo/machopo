@@ -192,7 +192,7 @@ jobs:
   # before it is saved (a few hundred KB). Its key has no hash of the code:
   # an input from before a change to the messages still seeds, and the
   # shrinking drops what no longer reaches anything new. Not the build
-  # (3.6 GB): some 10 minutes from nothing, as `browser` needs no V8.
+  # (3.6 GB): some 12 minutes from nothing, as `browser` needs no V8.
   browser-fuzz:
     if: contains(fromJSON('["all", "browser-fuzz"]'), inputs.run || 'all')
     runs-on: ubuntu-24.04

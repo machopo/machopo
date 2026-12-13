@@ -1788,9 +1788,13 @@ def run_fuzzers(
         if subprocess.run(command, cwd=fuzz, env=env).returncode != 0:
             failed.append(target)
     for target, process in running.items():
-        if process.wait() != 0:
+        code = process.wait()
+        log = work / target / "fuzz.log"
+        # How far it got (edges, features, corpus, runs), which the log
+        # only would tell: a run that passes keeps no log.
+        print(f"{target}: {last_status(log) or 'no status line'}", flush=True)
+        if code != 0:
             failed.append(target)
-            log = work / target / "fuzz.log"
             print(f"--- {target} failed; the end of {log}:")
             print("".join(log.read_text(errors="replace").splitlines(keepends=True)[-60:]), end="", flush=True)
     for target in failed:
@@ -1828,6 +1832,12 @@ def fuzz_command(host: str, target: str, work: Path, minutes: float, jobs: int) 
         # process.
         flags += ["-ignore_ooms=0", "-ignore_timeouts=0"]
     return ["cargo", "fuzz", "run", "--target", host, f"--jobs={jobs}", target, str(work / "corpus"), "--", *flags]
+
+
+def last_status(log: Path) -> str | None:
+    """libFuzzer's last status line in `log` (`#<runs> ... cov: ...`)."""
+    lines = [line for line in log.read_text(errors="replace").splitlines() if line.startswith("#") and " cov: " in line]
+    return lines[-1] if lines else None
 
 
 def is_failure(artifact: Path) -> bool:

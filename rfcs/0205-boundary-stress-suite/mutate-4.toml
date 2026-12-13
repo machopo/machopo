@@ -31,9 +31,9 @@ to = """        if side_by_side and False:
 [[mutant]]
 name = "a target run side by side that fails isn't a failure"
 file = "scripts/test.py"
-from = """        if process.wait() != 0:
+from = """        if code != 0:
             failed.append(target)"""
-to = """        if process.wait() != 0:
+to = """        if code != 0:
             pass"""
 
 [[mutant]]
@@ -41,6 +41,24 @@ name = "the log of a target that failed side by side isn't printed"
 file = "scripts/test.py"
 from = """            print("".join(log.read_text(errors="replace").splitlines(keepends=True)[-60:]), end="", flush=True)"""
 to = """            pass"""
+
+[[mutant]]
+name = "how far a target run side by side got isn't told"
+file = "scripts/test.py"
+from = """        print(f"{target}: {last_status(log) or 'no status line'}", flush=True)"""
+to = """        pass"""
+
+[[mutant]]
+name = "the first status line is told, not the last"
+file = "scripts/test.py"
+from = """    return lines[-1] if lines else None"""
+to = """    return lines[0] if lines else None"""
+
+[[mutant]]
+name = "any line is a status line"
+file = "scripts/test.py"
+from = """if line.startswith("#") and " cov: " in line]"""
+to = """]"""
 
 [[mutant]]
 name = "a target that fails in turn isn't a failure"

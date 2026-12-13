@@ -83,7 +83,7 @@ automation pipe 已經有 `Target.targetCrashed`，欄位也照 Chrome 有 `stat
 
 只加一個：`.github/workflows/nightly.yml` 的 job 跑 `test.py browser fuzz`（第 14 條）。
 
-- 兩個 target（位元組解出來的訊息、被攻破的對端）同時跑，各用 2 核（libFuzzer 的 fork 模式）、各 30 分鐘。要的是 `crates/browser/fuzz/rust-toolchain.toml` 釘的 nightly 和 cargo-fuzz；`browser` 不依賴 V8，從頭建在開發機上 4 個 job 是 6 分鐘、3.6 GB，不放進快取。
+- 兩個 target（位元組解出來的訊息、被攻破的對端）同時跑，各用 2 核（libFuzzer 的 fork 模式）、各 30 分鐘。要的是 `crates/browser/fuzz/rust-toolchain.toml` 釘的 nightly 和 cargo-fuzz；`browser` 不依賴 V8，從頭建在開發機上 4 個 job 是 6 分鐘、在 runner 上 12 分鐘，3.6 GB，不放進快取。
 - 語料存在 Actions 的快取裡，一天天累積，不是每次從頭開始；每次存之前用 cargo-fuzz 的 `cmin` 縮。一小時的語料縮過是幾千份、合計幾百 KB（`progress.md`），比 `ci.yml` 的 debug 的快取小得多。（原本寫「長大之後用 `cmin` 縮」，2026-12-13 量了縮一次的時間，改成每次都縮。）
 - 失敗時把輸入上傳成 artifact；修好時照現在的做法放進 `crates/browser/fuzz/regressions/`，由 `cargo test -p browser` 重放。
 
