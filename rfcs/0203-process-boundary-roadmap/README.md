@@ -184,7 +184,7 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
    `BigBuffer` 不是要被取代；不適合它的是「送之前要先收齊」的內容。
 5. **Browser 不替伺服器收齊 body**。要整個 body 的子資源由 renderer 收齊：記憶體長在 sandbox 裡、可以丟掉的 process 裡。這是 Chromium 和 Firefox 的做法；WebKit 在 Network process 收齊，但那也不是它的 UI process。
 6. **量過再改**：資料怎麼走的那幾份開始前先有基準的數字；新的機制量到有差才加。
-7. **兩邊都能結束的物件用同一套「結束的握手」**。現在 frame、WebSocket、port、嵌入的 surface 各有各的「結束之後晚到的訊息怎麼辦」，各有漏洞（`details.md` 的「順序的盤點」）。改成一個型別、一個模型，證明一次；之後新增的有編號的物件直接用。
+7. **兩邊都能結束的物件共用輕量的「結束握手」原語**。現在 frame、WebSocket、port、嵌入的 surface 各有各的「結束之後晚到的訊息怎麼辦」，各有漏洞（`details.md` 的「順序的盤點」）。抽出端點層級的退役編號寬限期與 ack barrier 原語共用一個模型證明一次，之後新增的有編號物件直接沿用；frame tree 級聯拆除與 port 跨行程移交等高階狀態機則維持各自領域狀態機，不硬塞進同一個高階型別（「已決定的事項」第 20 條）。
 
 ### 測試
 
@@ -258,14 +258,37 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
 
 16. **K2 的檢查大多在本機手動跑，現有的 CI 只加 Browser 的 fuzzer**：壓力測試（`test.py boundary`）、吞吐量的量測、模型和證明（`ipc` 的 TLA+、Verus、Miri、loom 和 shuttle、fuzzer，和之後各份子 RFC 加的模型）在本機手動跑：每一份子 RFC 每段結束時跑壓力測試，改到 `ipc` 時跑它的檢查（和 WPT 一樣，改到哪裡跑哪裡），什麼時候跑由 K2 寫進 `docs/testing.md` 和 testing 的 skill。`ipc` 之後會分成獨立的 repo，它的檢查到時候由它自己的 CI 跑（`docs/test-gaps.md` 原本的打算）。熱路徑的計數測試和假的 renderer 的反面測試寫在 `cargo test` 裡，跟著現有的 `cargo test --workspace` 每次 push 跑，不加 job。只有 Browser 收 renderer 訊息的 fuzzer 加進 `nightly.yml`：一個 job，語料存在快取裡一天天累積，失敗時上傳輸入。不選全部放上每天的 CI（第 7、8、9 條原本的寫法）：壓力測試要幾 GiB 記憶體、在 runner 上容易不穩，nightly 常常是紅的就沒有人看；`ipc` 很少改，每天花一小時以上跑 Miri 多半在重跑一樣的東西；五種工具要另外裝，target 目錄和 debug 的快取搶 10 GB。代價是手動的檢查漏跑時，退步要到下一次有人跑才看得到。
 
+2026-12-13 補充（端對端架構審核，不新增子 RFC，依第 5 條把漏項併入既有子 RFC 並補齊設計約定與「之後的可能」）：
+
+17. **四項缺口併入既有子 RFC（不回頭動 K1，也不新增子 RFC）**：
+    - **A1**：定下跨行程共用預算（如 `BlobStorageContext` 全域 256 MiB）的 per-renderer 份額與跨行程所有權移轉（A 傳 Blob 給 B 後 A 離開）的記帳規則。
+    - **B2**：`ipc::codec` 禁止單則訊息重複引用同一個 region 編號（或累計複製量不得超過單則上限，違反回 `BadMessage`），堵掉小訊息重複複製的放大洞；`ipc::endpoint` 限制每條通道未回報 `Mapped` 的 pending lane 數（例如 16–32，不再放任到 1,024 佔用 Browser fd）；若 A1 未先改，一併落實 `BlobStorageContext` per-renderer 份額上限。
+    - **E1**：檢查並阻擋被攻破的 renderer 透過 Browser `net`（`fetch`／WebSocket／導覽）存取 Browser 自己開在 `127.0.0.1` 的 DevTools／WebDriver 管理 port，並補假 renderer 反面測試。
+    - **C2**：訂定每個 renderer 未完成載入數上限時，對齊沒有 `net` 連線池時的全局 fd 安全水位，避免單一或少數分頁打爆預設 fd 上限。
+18. **A1 壓力測試採「預算表＋真實 Browser RSS 雙軌並存」**：A1 將預算表接到 `test.py boundary` 時，新增預算表的精細斷言，並**保留**既有的真實 Browser RSS 峰值檢查與看門狗（不取代）。不選只看預算表：預算表是程式自行記帳，若 `net`、wgpu、解壓縮或新結構漏掛守衛會造成測試假綠。
+19. **避開單通道停讀死鎖、跨功能佇列疊加與斷點誤殺**：
+    - **C2** 放棄以「停讀整條控制通道」作為 IO thread 交給 UI thread 的來源節流：單條控制通道同時承載 `Released`、`PipeRead`、`CancelResource`、Viz 幀與同步回覆，停讀易造成隊頭阻塞或跨執行緒死鎖，也會把背壓推回固定 256 MiB 的送端佇列而逼使正常 renderer 斷線；改採按訊息合流（coalescing）／有界佇列加 per-feature 信用額度／超限回錯。
+    - **B3／B4／B5／B6** 設計各子系統接收端流控額度時，須確保多項非背壓推播併發的加總仍低於 256 MiB 通道佇列上限，不因跨功能疊加違反性質 1。
+    - **A1** 補等待逾時（`PortReleaseDone`、`AdvanceFocus`、commit 等）時，須避開 DevTools 停在斷點（nested pause loop）期間誤斷正常分頁／port，並確認送往 Browser UI thread 的同步呼叫（`CreateNewWindow`、`OpenStorageArea`）不與 UI thread 等 renderer 回覆形成互等。
+20. **A4 結束握手只抽端點層級輕量原語**：第 6 條第 7 項改為只抽「端點層級的退役編號寬限期與 ack barrier」原語共用一個 TLA+ 模型，不強將 frame tree 級聯拆除與 port 跨行程移交塞進同一個高階狀態機。
+21. **第一層驗收補跨平台實跑與共享 IO 延遲量測**：K2 合併後（或第一層結束前）於 macOS 與 Windows 各實跑一次 `test.py boundary`，提早補齊 Mach port／Named Pipe 的跨平台預期；B1 驗收除單分頁 `bench.py ipc` 外，加測「分頁 A 高速 data pipe 下載、分頁 B 測小訊息／輸入延遲」，確認單條共享 Browser IO thread 不被拖垮。
+
 ## 待決定
 
-- 每一份子 RFC 裡面的做法（`roadmap.md` 的「每一份開始時要定的」），各份開始時列選項、確認（K1 已於 2026-12-13 在 [RFC 0204](../0204-process-boundary-checks/README.md) 完成原型並確認全部決定；K2 的第 1 階段同一天在 [RFC 0205](../0205-boundary-stress-suite/README.md) 確認）。
+- 每一份子 RFC 裡面的做法（`roadmap.md` 的「每一份開始時要定的」），各份開始時列選項、確認（K1 已於 2026-12-13 在 [RFC 0204](../0204-process-boundary-checks/README.md) 完成；E3 已於 2026-12-13 在 [RFC 0206](../0206-cross-origin-data-filtering/README.md) 完成；K2 的第 1 階段同一天在 [RFC 0205](../0205-boundary-stress-suite/README.md) 確認）。
 - 盤點裡還沒查清楚的（`details.md` 的「還沒查的」）由相關的那一份開始時回答；`inventory.md` 裡只讀了程式的判定，由處理那一種訊息的那一份實測確認。
 
 ## 之後的可能
 
 - data pipe 換成共用記憶體的 ring（基準的數字說值得的話）。
+- 單條控制通道的優先權／QoS 分流（互動與控制面與大量 `PipeData` 分開排程；B1／B2 做完後若實測大下載／上傳拖慢同分頁輸入或掉幀再做）。
+- 共用記憶體 region pool 的閒置回收、縮容與防階級碎片化（避免長時間開啟多分頁滯留或前期小塊佔滿 64 MiB 後大訊息被迫退回 inline）。
+- Browser UI thread 關分頁非同步回收（拿掉 5 秒同步等）與 Hang Monitor（偵測卡住但不再送新訊息的 renderer）。
+- Origin 磁碟總空間配額（IndexedDB／Storage／Cookie 磁碟上限，與 `StorageManager` 一起考慮）。
+- 跨 API 通道的端對端因果順序（例如 `SetCookie`／`localStorage` 寫完立刻走 `MessagePort` 通知另一個 renderer）。
+- 三方以上多跳級聯（`A → B → C` 跨站嵌套中途 B 崩潰）與 `SharedWorker` 多對一扇入的壓力測試。
+- 低線材高記憶體展開的反序列化放大，與 GPU／Viz 算力節流與真實 VRAM 上限（未來拆分 GPU process 或遇到高展開結構時處理）。
+- 啟動交接（`ChildInit` 納入 `MaxWireLen`、child 啟動卡死逾時）、Linux `PR_SET_PDEATHSIG`，以及 OS 配置失敗（`Platform::create` 回 `None`）的降級測試。
 - `ipc` 分成獨立的專案（照 `sunaba` 的做法）；等這份改它的介面的那幾份（A1、B2、C2）做完。它的模型、證明、Miri、loom、shuttle 和 fuzzer 到時候由它自己的 CI 跑（「已決定的事項」第 16 條）。
 - user activation 由 Browser 自己記（Chromium 的做法），popup blocker、sandbox 的導覽、關閉分頁的政策搬到 Browser；擋跨來源內容的檢查補完整；`net` 的連線數上限和排隊；DevTools 和 WebDriver 對外的通道加上限。
 - 一個 renderer 寫的資料（`postMessage` 的內容、`history.state`、IndexedDB 的值）在另一個 renderer 被解開時夠不夠嚴：這次沒有盤點。
