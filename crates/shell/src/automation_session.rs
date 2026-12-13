@@ -1045,7 +1045,11 @@ impl AutomationSession {
             .collect();
         for client in &discovering {
             for (id, exit) in &crashed {
-                if self.clients[client].told_frames.contains(id) {
+                if self
+                    .clients
+                    .get(client)
+                    .is_some_and(|known| known.told_frames.contains(id))
+                {
                     self.send(
                         *client,
                         Message::Event(Event {

@@ -140,6 +140,10 @@ fn crash() -> ! {
     // machine that pipes them to a collector. A crash that was asked for
     // has nothing in it to look at.
     #[cfg(target_os = "linux")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best effort: if it fails, the process still ends, only later"
+    )]
     let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
     std::process::abort()
 }

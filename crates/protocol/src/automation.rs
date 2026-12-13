@@ -963,8 +963,9 @@ impl EventKind {
             } => {
                 let mut params =
                     json!({ "targetId": target_id, "status": status, "errorCode": error_code });
-                if let Some(reason) = bad_message {
-                    params["badMessageReason"] = reason.as_str().into();
+                // Only when there is one, as Chrome has no such field.
+                if let (Some(reason), Some(fields)) = (bad_message, params.as_object_mut()) {
+                    fields.insert("badMessageReason".into(), reason.as_str().into());
                 }
                 params
             }
