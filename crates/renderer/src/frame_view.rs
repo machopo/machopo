@@ -5319,7 +5319,7 @@ mod tests {
     #[test]
     fn a_canvas_layer_takes_its_new_snapshot_without_a_paint() {
         use compositor_paint::{PaintFlags, PaintOp};
-        use gfx::{Color, Transform};
+        use gfx::{Affine, Color};
 
         let mut page = Page::new(
             "<!doctype html><body style='margin: 0'>\
@@ -5342,13 +5342,13 @@ mod tests {
                 let settings = cx.canvas_context_settings(context);
                 cx.with_canvas_data(context, |data| {
                     data.ops.push(PaintOp::SetMatrix {
-                        transform: Transform::IDENTITY,
+                        transform: Affine::IDENTITY,
                     });
                     data.ops.push(PaintOp::DrawRect {
                         rect: RectF::new(0.0, 0.0, 2.0, 1.0),
                         flags: PaintFlags::fill(color),
                     });
-                    data.matrix = Some(Transform::IDENTITY);
+                    data.matrix = Some(Affine::IDENTITY);
                     crate::canvas::flush_data(
                         data,
                         settings,

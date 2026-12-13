@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use gfx::{FillRule, NodeId, Path, PathElement, PointF, RectF, SizeF, Transform};
+use gfx::{Affine, FillRule, NodeId, Path, PathElement, PointF, RectF, SizeF};
 use layout::{BoxFragment, SvgFragment, SvgNode, SvgNodeKind};
 
 use crate::page::{Page, VIEWPORT, has_fragment, r};
@@ -466,7 +466,7 @@ fn view_boxes_and_aspect_ratios() {
     // Meet, centered: scale 10, 50 in from the left.
     assert_eq!(
         laid.svg("meet").content_transform,
-        Transform([10.0, 0.0, 0.0, 10.0, 50.0, 0.0])
+        Affine([10.0, 0.0, 0.0, 10.0, 50.0, 0.0])
     );
     // Percentages are of the viewBox.
     assert_eq!(
@@ -476,11 +476,11 @@ fn view_boxes_and_aspect_ratios() {
     // Slice, at the right and the middle: scale 20, 50 up.
     assert_eq!(
         laid.svg("slice").content_transform,
-        Transform([20.0, 0.0, 0.0, 20.0, 0.0, -50.0])
+        Affine([20.0, 0.0, 0.0, 20.0, 0.0, -50.0])
     );
     assert_eq!(
         laid.svg("none").content_transform,
-        Transform([20.0, 0.0, 0.0, 10.0, -200.0, -200.0])
+        Affine([20.0, 0.0, 0.0, 10.0, -200.0, -200.0])
     );
     assert!(laid.svg("plain").content_transform.is_identity());
     assert!(laid.svg("disabled").children.is_empty(), "nothing drawn");
@@ -504,7 +504,7 @@ fn nested_svgs_place_and_clip_their_content() {
     // Placed, then its viewBox: scale 2 to fit 100 wide, centered in 40.
     assert_eq!(
         n.content_transform,
-        Transform([2.0, 0.0, 0.0, 2.0, 10.0, 10.0])
+        Affine([2.0, 0.0, 0.0, 2.0, 10.0, 10.0])
     );
     // Its content's percentages are of its viewBox.
     assert_eq!(
@@ -514,10 +514,10 @@ fn nested_svgs_place_and_clip_their_content() {
     // `overflow: visible` doesn't clip; `auto` sizes are 100%.
     let v = laid.svg_node("s", "v");
     assert_eq!(v.clip, None);
-    assert_eq!(v.content_transform, Transform::translate(5.0, 0.0));
+    assert_eq!(v.content_transform, Affine::translate(5.0, 0.0));
     // Its transform is outside its placement.
     let t = laid.svg_node("s", "t");
-    assert_eq!(t.transform, Transform::translate(10.0, 0.0));
+    assert_eq!(t.transform, Affine::translate(10.0, 0.0));
     assert_eq!(t.clip, Some(r(1.0, 0.0, 200.0, 100.0)));
 }
 
@@ -532,7 +532,7 @@ fn transforms_and_strokes_resolve_against_the_viewport() {
     let rect = laid.svg_node("s", "r");
     assert_eq!(
         rect.transform,
-        Transform([2.0, 0.0, 0.0, 2.0, 30.0, 200.0]),
+        Affine([2.0, 0.0, 0.0, 2.0, 30.0, 200.0]),
         "translated by the viewport's 10% and 50%, then scaled"
     );
     let diagonal = ((300.0f32 * 300.0 + 400.0 * 400.0) / 2.0).sqrt();
@@ -545,7 +545,7 @@ fn transforms_and_strokes_resolve_against_the_viewport() {
     assert!((shape.dash_offset - diagonal / 50.0).abs() < 1e-3);
     assert_eq!(
         laid.svg_node("s", "g").transform,
-        Transform([1.0, 0.0, 0.0, 1.0, 3.0, 4.0])
+        Affine([1.0, 0.0, 0.0, 1.0, 3.0, 4.0])
     );
 }
 
@@ -584,8 +584,8 @@ fn a_use_places_its_copy_and_draws_it_as_itself() {
         "not what's in <defs>"
     );
     let u = laid.svg_node("s", "u");
-    assert_eq!(u.transform, Transform::translate(1.0, 0.0));
-    assert_eq!(u.content_transform, Transform::translate(5.0, 10.0));
+    assert_eq!(u.transform, Affine::translate(1.0, 0.0));
+    assert_eq!(u.content_transform, Affine::translate(5.0, 10.0));
     let copy = drawn_by_use(&u);
     assert_eq!(copy.node, laid.node("u"), "drawn as the <use>");
     let SvgNodeKind::Shape(shape) = &copy.kind else {
@@ -637,7 +637,7 @@ fn a_use_sizes_the_symbol_or_svg_it_draws() {
     // Scaled 2 to fit 20 high, centered in 50.
     assert_eq!(
         symbol.content_transform,
-        Transform([2.0, 0.0, 0.0, 2.0, 15.0, 0.0])
+        Affine([2.0, 0.0, 0.0, 2.0, 15.0, 0.0])
     );
     assert_eq!(children(&symbol).len(), 2);
     assert!(
@@ -697,7 +697,7 @@ fn nested_uses_draw_as_the_outer_use() {
     let g = drawn_by_use(&laid.svg_node("s", "u")).clone();
     let inner = &children(&g)[0];
     assert_eq!(inner.node, laid.node("u"));
-    assert_eq!(inner.content_transform, Transform::translate(7.0, 0.0));
+    assert_eq!(inner.content_transform, Affine::translate(7.0, 0.0));
     assert_eq!(drawn_by_use(inner).node, laid.node("u"));
 }
 
@@ -747,7 +747,7 @@ fn linear_gradients_in_the_box_or_in_user_space() {
     );
     assert_eq!(
         r.transform,
-        Transform([40.0, 0.0, 0.0, 30.0, 10.0, 20.0]),
+        Affine([40.0, 0.0, 0.0, 30.0, 10.0, 20.0]),
         "the box's"
     );
     assert_eq!(r.stops, [(0.0, RED), (1.0, BLUE)]);
@@ -772,7 +772,7 @@ fn linear_gradients_in_the_box_or_in_user_space() {
     assert!(u.transform.is_identity());
     // The curve reaches half way to its control point.
     let q = gradient(shape(laid.svg_node("s", "q")).fill_server);
-    assert_eq!(q.transform, Transform([20.0, 0.0, 0.0, 10.0, 0.0, 0.0]));
+    assert_eq!(q.transform, Affine([20.0, 0.0, 0.0, 10.0, 0.0, 0.0]));
 }
 
 /// Each attribute comes from the first gradient on the `href` chain that
@@ -824,7 +824,7 @@ fn gradients_take_what_they_lack_through_href() {
     assert_eq!(a.spread, layout::Spread::Reflect);
     assert_eq!(a.stops, [(0.0, RED), (1.0, BLUE)]);
     // The box's, then `gradientTransform` in it.
-    assert_eq!(a.transform, Transform([20.0, 0.0, 0.0, 20.0, 10.0, 0.0]));
+    assert_eq!(a.transform, Affine([20.0, 0.0, 0.0, 20.0, 10.0, 0.0]));
     let b = gradient(shape(laid.svg_node("s", "b")).fill_server);
     assert_eq!(
         b.kind,

@@ -23,7 +23,7 @@ use computed_style::{
 };
 use gfx::NodeId;
 pub use gfx::svg::SvgNaturalSize;
-use gfx::{Path, PointF, RectF, SizeF, Transform};
+use gfx::{Affine, Path, PointF, RectF, SizeF};
 
 use crate::clip_path::ClipPaths;
 use crate::fragment::{BoxFragment, BoxRole, FragmentLink};
@@ -320,15 +320,15 @@ impl Viewport {
 
     /// From the user space the content is in to a viewport `size` big
     /// (SVG 2's "equivalent transform of an SVG viewport").
-    fn transform(&self, size: SizeF) -> Transform {
+    fn transform(&self, size: SizeF) -> Affine {
         let Some(b) = self.view_box else {
-            return Transform::IDENTITY;
+            return Affine::IDENTITY;
         };
         let (sx, sy) = (size.width / b.width, size.height / b.height);
         use svgtypes::Align;
         let (ax, ay) = match self.aspect.align {
             Align::None => {
-                return Transform([sx, 0.0, 0.0, sy, -b.x * sx, -b.y * sy]);
+                return Affine([sx, 0.0, 0.0, sy, -b.x * sx, -b.y * sy]);
             }
             Align::XMinYMin => (0.0, 0.0),
             Align::XMidYMin => (0.5, 0.0),
@@ -347,7 +347,7 @@ impl Viewport {
         };
         let tx = -b.x * s + ax * (size.width - b.width * s);
         let ty = -b.y * s + ay * (size.height - b.height * s);
-        Transform([s, 0.0, 0.0, s, tx, ty])
+        Affine([s, 0.0, 0.0, s, tx, ty])
     }
 
     /// The size lengths in the content are percentages of: the
@@ -552,7 +552,7 @@ pub struct SvgFragment {
     /// From the content's user space to the content box (its origin at
     /// the content box's): the `viewBox` (Blink's
     /// `LayoutSVGRoot::LocalToBorderBoxTransform`).
-    pub content_transform: Transform,
+    pub content_transform: Affine,
     pub children: Vec<SvgNode>,
 }
 
@@ -564,13 +564,13 @@ pub struct SvgNode {
     /// Its `transform`, from its space to its parent's (identity for
     /// none), about its `transform-origin` in its `transform-box` (by
     /// default its viewport's origin: the UA stylesheet's `0 0`).
-    pub transform: Transform,
+    pub transform: Affine,
     /// A nested `<svg>`'s viewport, in its own space, if its `overflow`
     /// clips: what its content is cut to.
     pub clip: Option<RectF>,
     /// A nested `<svg>`'s position and `viewBox`: from its content's space
     /// to its own (identity for others).
-    pub content_transform: Transform,
+    pub content_transform: Affine,
     /// What its `clip-path` clips it and what is in it to, in its own
     /// space; `None` for nothing.
     pub clip_path: Option<ClipPaths>,
@@ -650,7 +650,7 @@ impl SvgSource {
     pub(crate) fn lay_out(&self, size: SizeF, glyph_ink: &mut text::GlyphInk) -> SvgFragment {
         if self.viewport.disabled {
             return SvgFragment {
-                content_transform: Transform::IDENTITY,
+                content_transform: Affine::IDENTITY,
                 children: Vec::new(),
             };
         }
@@ -679,13 +679,13 @@ impl SourceNode {
         let style = &self.style;
         let units = Units { viewport };
         let mut clip = None;
-        let mut content_transform = Transform::IDENTITY;
+        let mut content_transform = Affine::IDENTITY;
         let kind = match &self.kind {
             SourceKind::Group => SvgNodeKind::Container(self.lay_out_children(viewport, glyph_ink)),
             SourceKind::Hidden => SvgNodeKind::Hidden(self.lay_out_children(viewport, glyph_ink)),
             // Placed at its `x` and `y`, after its own `transform`.
             SourceKind::Use(width, height) => {
-                content_transform = Transform::translate(
+                content_transform = Affine::translate(
                     units.x(style.svg_non_inherited.x),
                     units.y(style.svg_non_inherited.y),
                 );
@@ -723,7 +723,7 @@ impl SourceNode {
                     clip = Some(rect);
                 }
                 content_transform =
-                    Transform::translate(rect.x, rect.y).then(&nested.transform(rect.size()));
+                    Affine::translate(rect.x, rect.y).then(&nested.transform(rect.size()));
                 let children = if nested.disabled || rect.width <= 0.0 || rect.height <= 0.0 {
                     Vec::new()
                 } else {
@@ -768,7 +768,7 @@ impl SourceNode {
         let mut node = SvgNode {
             node: self.node,
             style: style.clone(),
-            transform: Transform::IDENTITY,
+            transform: Affine::IDENTITY,
             clip,
             content_transform,
             clip_path: None,
@@ -776,8 +776,8 @@ impl SourceNode {
         };
         let is_use = matches!(self.kind, SourceKind::Use(..));
         node.transform = style
-            .transform_about_origin(reference_box(&node, viewport, is_use))
-            .unwrap_or(Transform::IDENTITY);
+            .transform_about_origin_affine(reference_box(&node, viewport, is_use))
+            .unwrap_or(Affine::IDENTITY);
         let fill_box = || crate::svg_geometry::own_bbox(&node, is_use).unwrap_or_default();
         node.clip_path = match &style.rare.clip_path {
             ClipPath::Url(_) => self
@@ -915,16 +915,15 @@ impl ClipSource {
         let (units, to_user) = if self.object_bounding_box {
             (
                 SizeF::new(1.0, 1.0),
-                Transform::translate(bbox.x, bbox.y)
-                    .then(&Transform::scale(bbox.width, bbox.height)),
+                Affine::translate(bbox.x, bbox.y).then(&Affine::scale(bbox.width, bbox.height)),
             )
         } else {
-            (viewport, Transform::IDENTITY)
+            (viewport, Affine::IDENTITY)
         };
         let own = self
             .style
-            .transform_about_origin(RectF::new(0.0, 0.0, units.width, units.height))
-            .unwrap_or(Transform::IDENTITY);
+            .transform_about_origin_affine(RectF::new(0.0, 0.0, units.width, units.height))
+            .unwrap_or(Affine::IDENTITY);
         let to_user = to_user.then(&own);
         let paths: Vec<Path> = self
             .shapes

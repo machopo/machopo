@@ -422,6 +422,13 @@ impl Angle {
         }
     }
 
+    pub(crate) fn negated(self) -> Self {
+        Self {
+            value: if self.value == 0.0 { 0.0 } else { -self.value },
+            unit: self.unit,
+        }
+    }
+
     pub(crate) fn to_css(self, dest: &mut String) {
         write_number(dest, self.value.into());
         dest.push_str(match self.unit {

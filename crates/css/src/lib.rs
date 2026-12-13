@@ -76,8 +76,8 @@ pub use crate::canvas::{
 };
 pub use crate::computed::{
     computable_properties, computed_value, custom_property_names, is_layout_dependent,
-    physical_property, resolved_transform, resolved_transform_origin, shorthand_from_style,
-    shorthand_longhands, shorthand_value, write_css_number,
+    physical_property, resolved_perspective_origin, resolved_transform, resolved_transform_origin,
+    shorthand_from_style, shorthand_longhands, shorthand_value, write_css_number,
 };
 pub use crate::css_namespace::{escape_identifier, supports_condition, supports_declaration};
 pub use crate::css_url_data::UrlContext;

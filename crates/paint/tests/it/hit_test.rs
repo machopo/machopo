@@ -531,9 +531,8 @@ impl Page {
         let composited = self.composited(trees);
         let to_root = trees.to_root();
         // Where `p` is in `space`, as the compositor maps it.
-        let point_in = |space: paint::TransformNodeId, p: PointF| {
-            to_root[space.0].inverse().map(|from| from.map_point(p))
-        };
+        let point_in =
+            |space: paint::TransformNodeId, p: PointF| to_root[space.0].project_point_2d(p);
         // Whether the compositor picks container `i` at `p`: in its picked
         // box (its border box and its overflow clip), and in each of its
         // clips, each in its own space.
@@ -1503,4 +1502,62 @@ fn a_sticky_box_over_a_container_is_the_main_threads() {
     let (region, _) = page(true).stuck_regions(0.0);
     assert_eq!(region.scrollers, [Vec::<RectF>::new()]);
     assert_eq!(region.sticky, []);
+}
+
+/// 3D transforms, perspective projection, singular `scaleZ(0)`, edge-on
+/// `rotateY(90deg)`, and `backface-visibility: hidden` culling in hit testing.
+#[test]
+fn hit_testing_3d_transforms_perspective_and_backface_visibility() {
+    // `rotateY(60deg)` foreshortens a 100x100 box to [25, 75] x [0, 100].
+    let page = lay_out(&format!(
+        "{RESET}<div id=roty style='width: 100px; height: 100px; transform: rotateY(60deg)'></div>"
+    ));
+    assert_eq!(page.at(50.0, 50.0), Some("roty"));
+    assert_eq!(page.at(30.0, 50.0), Some("roty"));
+    assert_ne!(page.at(10.0, 50.0), Some("roty"));
+    assert_ne!(page.at(90.0, 50.0), Some("roty"));
+
+    // Edge-on `rotateY(90deg)` cannot be hit anywhere.
+    let edge = lay_out(&format!(
+        "{RESET}<div id=edge style='width: 100px; height: 100px; transform: rotateY(90deg)'></div>"
+    ));
+    assert_ne!(edge.at(50.0, 50.0), Some("edge"));
+
+    // `scaleZ(0)` makes the 4x4 matrix singular, but the z=0 plane is still
+    // intact and must remain hittable.
+    let flat_z = lay_out(&format!(
+        "{RESET}<div id=flat style='width: 100px; height: 100px; transform: scaleZ(0)'></div>"
+    ));
+    assert_eq!(flat_z.at(50.0, 50.0), Some("flat"));
+
+    // `perspective: 200px` + `rotateY(45deg)` produces a trapezoid: the left
+    // half rotates closer (taller than 100px), while the right half rotates
+    // further (shorter than 100px).
+    let persp = lay_out(&format!(
+        "{RESET}<div style='margin: 50px; width: 100px; height: 100px; perspective: 200px'>\
+           <div id=card style='width: 100px; height: 100px; transform: rotateY(45deg)'></div>\
+         </div>"
+    ));
+    assert_eq!(persp.at(70.0, 45.0), Some("card"));
+    assert_ne!(persp.at(130.0, 52.0), Some("card"));
+
+    // `backface-visibility: hidden`: flipped `rotateY(180deg)` misses both
+    // the card and its transformed descendants; `scaleX(-1)` is a 2D
+    // reflection and still hits.
+    let backface = lay_out(&format!(
+        "{RESET}\
+         <div id=hidden style='width: 100px; height: 100px; transform: rotateY(180deg); backface-visibility: hidden'>\
+           <div id=hidden_child style='width: 100px; height: 100px; transform: translateX(0px)'></div>\
+         </div>\
+         <div id=mirror style='width: 100px; height: 100px; transform: scaleX(-1); backface-visibility: hidden'></div>\
+         <div id=flat_parent style='width: 100px; height: 100px; transform: rotateY(180deg)'>\
+           <div id=flat_child style='width: 100px; height: 100px; backface-visibility: hidden'></div>\
+         </div>"
+    ));
+    assert_ne!(backface.at(50.0, 50.0), Some("hidden"));
+    assert_ne!(backface.at(50.0, 50.0), Some("hidden_child"));
+    assert_eq!(backface.at(50.0, 150.0), Some("mirror"));
+    // Parent has `transform-style: flat` and `backface-visibility: visible`,
+    // so its child is painted onto its flat plane and remains hittable.
+    assert_eq!(backface.at(50.0, 250.0), Some("flat_child"));
 }

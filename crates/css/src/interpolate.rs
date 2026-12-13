@@ -114,7 +114,12 @@ impl LonghandId {
             | BackgroundSize
             | Opacity
             | Transform
+            | Translate
+            | Scale
+            | Rotate
             | TransformOrigin
+            | Perspective
+            | PerspectiveOrigin
             | ObjectPosition
             | Clip
             | ClipPath
@@ -331,7 +336,8 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | AlignContent | AlignItems | AlignSelf | RowGap | ColumnGap | JustifyItems
         | JustifySelf => StyleGroupMask::FLEX,
 
-        BoxShadow | Transform | TransformOrigin | TransformBox => StyleGroupMask::EFFECTS,
+        BoxShadow | Transform | Translate | Scale | Rotate | TransformOrigin | TransformBox
+        | BackfaceVisibility => StyleGroupMask::EFFECTS,
 
         FontFamily
         | FontSize
@@ -382,6 +388,8 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | Isolation
         | ObjectFit
         | ObjectPosition
+        | Perspective
+        | PerspectiveOrigin
         | AspectRatio
         | ContainIntrinsicWidth
         | ContainIntrinsicHeight
@@ -628,6 +636,7 @@ discrete!(
         computed_style::BorderImageRepeat
     ),
     computed_style::TransformBox,
+    computed_style::BackfaceVisibility,
     computed_style::ObjectFit,
     computed_style::BoxOrient,
     computed_style::BoxDirection,
@@ -1326,9 +1335,8 @@ impl Animate for Arc<[TransformOperation]> {
                     computed_style::transform_list_matrix(from, none),
                     computed_style::transform_list_matrix(to, none),
                 );
-                out.push(TransformOperation::Matrix(
-                    gfx::Transform::blend(&a, &b, progress)?.0,
-                ));
+                let blended = gfx::Transform::blend(&a, &b, progress)?;
+                out.push(TransformOperation::Matrix3d(Box::new(blended.0)));
             }
         }
         Some(out.into())
@@ -1359,13 +1367,34 @@ fn rest(list: &[TransformOperation], from: usize) -> &[TransformOperation] {
     list.get(from..).unwrap_or(&[])
 }
 
-/// Whether two functions interpolate one by one: the same primitive
-/// (`rotate` and `rotateZ` are both `Rotate`; `translateX` a
-/// `Translate`), but `skew`, `skewX` and `skewY` only each with its own
-/// kind, as Chrome. An `Interpolated` only ever goes through a matrix.
+/// Whether two functions interpolate one by one per CSS Transforms 2 §2.2:
+/// `translate*` share the translate3d primitive, `scale*` share scale3d,
+/// `rotate*` share rotate3d, `perspective()` pairs with `perspective()`,
+/// `matrix`/`matrix3d` pair via 3D matrix decomposition, while `skew`,
+/// `skewX`, and `skewY` only match their own kind. An `Interpolated` always
+/// goes through a matrix.
 fn same_primitive(a: &TransformOperation, b: &TransformOperation) -> bool {
-    !matches!(a, TransformOperation::Interpolated { .. })
-        && std::mem::discriminant(a) == std::mem::discriminant(b)
+    use TransformOperation as Op;
+    matches!(
+        (a, b),
+        (
+            Op::Translate(..) | Op::Translate3d(..),
+            Op::Translate(..) | Op::Translate3d(..)
+        ) | (
+            Op::Scale(..) | Op::Scale3d(..),
+            Op::Scale(..) | Op::Scale3d(..)
+        ) | (
+            Op::Rotate(_) | Op::Rotate3d(..),
+            Op::Rotate(_) | Op::Rotate3d(..)
+        ) | (Op::Skew(..), Op::Skew(..))
+            | (Op::SkewX(_), Op::SkewX(_))
+            | (Op::SkewY(_), Op::SkewY(_))
+            | (Op::Perspective(_), Op::Perspective(_))
+            | (
+                Op::Matrix(_) | Op::Matrix3d(_),
+                Op::Matrix(_) | Op::Matrix3d(_)
+            )
+    )
 }
 
 /// The identity function of `op`'s primitive, which stands for it where
@@ -1375,12 +1404,21 @@ fn identity_of(op: &TransformOperation) -> Option<TransformOperation> {
         TransformOperation::Translate(..) => {
             TransformOperation::Translate(LengthPercentage::ZERO, LengthPercentage::ZERO)
         }
+        TransformOperation::Translate3d(..) => {
+            TransformOperation::Translate3d(LengthPercentage::ZERO, LengthPercentage::ZERO, 0.0)
+        }
         TransformOperation::Scale(..) => TransformOperation::Scale(1.0, 1.0),
+        TransformOperation::Scale3d(..) => TransformOperation::Scale3d(1.0, 1.0, 1.0),
         TransformOperation::Rotate(_) => TransformOperation::Rotate(0.0),
+        TransformOperation::Rotate3d(x, y, z, _) => TransformOperation::Rotate3d(*x, *y, *z, 0.0),
         TransformOperation::Skew(..) => TransformOperation::Skew(0.0, 0.0),
         TransformOperation::SkewX(_) => TransformOperation::SkewX(0.0),
         TransformOperation::SkewY(_) => TransformOperation::SkewY(0.0),
-        TransformOperation::Matrix(_) => TransformOperation::Matrix(gfx::Transform::IDENTITY.0),
+        TransformOperation::Perspective(_) => TransformOperation::Perspective(None),
+        TransformOperation::Matrix(_) => TransformOperation::Matrix(gfx::Affine::IDENTITY.0),
+        TransformOperation::Matrix3d(_) => {
+            TransformOperation::Matrix3d(Box::new(gfx::Transform::IDENTITY.0))
+        }
         TransformOperation::Interpolated { .. } => return None,
     })
 }
@@ -1392,12 +1430,66 @@ fn depends_on_box(op: &TransformOperation) -> bool {
         LengthPercentage::Percent(p) | LengthPercentage::Calc { percent: p, .. } => p != 0.0,
     };
     match op {
-        TransformOperation::Translate(x, y) => percent(x) || percent(y),
+        TransformOperation::Translate(x, y) | TransformOperation::Translate3d(x, y, _) => {
+            percent(x) || percent(y)
+        }
         TransformOperation::Interpolated { from, to, .. } => {
             from.iter().chain(to.iter()).any(depends_on_box)
         }
         _ => false,
     }
+}
+
+/// Extracts normalized `(axis, angle_deg)` for a `Rotate`/`Rotate3d` pair.
+/// Returns `([0, 0, 0], 0.0)` for a zero-length direction vector.
+fn normalized_axis_angle(x: f32, y: f32, z: f32, angle: f32) -> ([f64; 3], f64) {
+    let (x, y, z) = (f64::from(x), f64::from(y), f64::from(z));
+    let len_sq = x * x + y * y + z * z;
+    if len_sq == 0.0 || !len_sq.is_finite() {
+        ([0.0, 0.0, 0.0], 0.0)
+    } else {
+        let len = len_sq.sqrt();
+        ([x / len, y / len, z / len], f64::from(angle))
+    }
+}
+
+/// Interpolates two axis-angle rotations per CSS Transforms 2 §2.2:
+/// - If either has angle 0 or a zero axis, adopts the other's axis and linearly
+///   interpolates the angle (preserving multi-turn revolutions).
+/// - If both share the same unit axis, linearly interpolates the angle.
+/// - Otherwise performs quaternion `slerp` along the shortest arc.
+fn interpolate_axis_angle(
+    a_axis: [f64; 3],
+    a_angle: f64,
+    b_axis: [f64; 3],
+    b_angle: f64,
+    progress: f64,
+) -> ([f64; 3], f64) {
+    let a_zero = a_angle == 0.0 || a_axis == [0.0, 0.0, 0.0];
+    let b_zero = b_angle == 0.0 || b_axis == [0.0, 0.0, 0.0];
+    if a_zero && b_zero {
+        let axis = if b_axis != [0.0, 0.0, 0.0] {
+            b_axis
+        } else if a_axis != [0.0, 0.0, 0.0] {
+            a_axis
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        return (axis, 0.0);
+    }
+    if a_zero {
+        return (b_axis, lerp(0.0, b_angle, progress));
+    }
+    if b_zero {
+        return (a_axis, lerp(a_angle, 0.0, progress));
+    }
+    let dot = a_axis[0] * b_axis[0] + a_axis[1] * b_axis[1] + a_axis[2] * b_axis[2];
+    if dot > 1.0 - 1e-6 {
+        return (a_axis, lerp(a_angle, b_angle, progress));
+    }
+    let qa = gfx::quaternion_from_axis_angle(a_axis[0], a_axis[1], a_axis[2], a_angle);
+    let qb = gfx::quaternion_from_axis_angle(b_axis[0], b_axis[1], b_axis[2], b_angle);
+    gfx::quaternion_to_axis_angle(gfx::quaternion_slerp(qa, qb, progress))
 }
 
 impl Animate for TransformOperation {
@@ -1407,21 +1499,181 @@ impl Animate for TransformOperation {
                 animate_length_percentage(ax, bx, progress, true),
                 animate_length_percentage(ay, by, progress, true),
             ),
+            (Self::Translate(ax, ay), Self::Translate3d(bx, by, bz)) => Self::Translate3d(
+                animate_length_percentage(ax, bx, progress, true),
+                animate_length_percentage(ay, by, progress, true),
+                0.0_f32.animate(bz, progress, cx)?,
+            ),
+            (Self::Translate3d(ax, ay, az), Self::Translate(bx, by)) => Self::Translate3d(
+                animate_length_percentage(ax, bx, progress, true),
+                animate_length_percentage(ay, by, progress, true),
+                az.animate(&0.0_f32, progress, cx)?,
+            ),
+            (Self::Translate3d(ax, ay, az), Self::Translate3d(bx, by, bz)) => Self::Translate3d(
+                animate_length_percentage(ax, bx, progress, true),
+                animate_length_percentage(ay, by, progress, true),
+                az.animate(bz, progress, cx)?,
+            ),
             (Self::Scale(ax, ay), Self::Scale(bx, by)) => {
                 Self::Scale(ax.animate(bx, progress, cx)?, ay.animate(by, progress, cx)?)
             }
+            (Self::Scale(ax, ay), Self::Scale3d(bx, by, bz)) => Self::Scale3d(
+                ax.animate(bx, progress, cx)?,
+                ay.animate(by, progress, cx)?,
+                1.0_f32.animate(bz, progress, cx)?,
+            ),
+            (Self::Scale3d(ax, ay, az), Self::Scale(bx, by)) => Self::Scale3d(
+                ax.animate(bx, progress, cx)?,
+                ay.animate(by, progress, cx)?,
+                az.animate(&1.0_f32, progress, cx)?,
+            ),
+            (Self::Scale3d(ax, ay, az), Self::Scale3d(bx, by, bz)) => Self::Scale3d(
+                ax.animate(bx, progress, cx)?,
+                ay.animate(by, progress, cx)?,
+                az.animate(bz, progress, cx)?,
+            ),
             // Angles as angles: a turn is a turn, not the same matrix.
             (Self::Rotate(a), Self::Rotate(b)) => Self::Rotate(a.animate(b, progress, cx)?),
+            (Self::Rotate(a), Self::Rotate3d(bx, by, bz, b)) => {
+                let (b_axis, b_angle) = normalized_axis_angle(*bx, *by, *bz, *b);
+                let (axis, angle) = interpolate_axis_angle(
+                    [0.0, 0.0, 1.0],
+                    f64::from(*a),
+                    b_axis,
+                    b_angle,
+                    progress,
+                );
+                Self::Rotate3d(
+                    f32_from_f64(axis[0]),
+                    f32_from_f64(axis[1]),
+                    f32_from_f64(axis[2]),
+                    f32_from_f64(angle),
+                )
+            }
+            (Self::Rotate3d(ax, ay, az, a), Self::Rotate(b)) => {
+                let (a_axis, a_angle) = normalized_axis_angle(*ax, *ay, *az, *a);
+                let (axis, angle) = interpolate_axis_angle(
+                    a_axis,
+                    a_angle,
+                    [0.0, 0.0, 1.0],
+                    f64::from(*b),
+                    progress,
+                );
+                Self::Rotate3d(
+                    f32_from_f64(axis[0]),
+                    f32_from_f64(axis[1]),
+                    f32_from_f64(axis[2]),
+                    f32_from_f64(angle),
+                )
+            }
+            (Self::Rotate3d(ax, ay, az, a), Self::Rotate3d(bx, by, bz, b)) => {
+                let (a_axis, a_angle) = normalized_axis_angle(*ax, *ay, *az, *a);
+                let (b_axis, b_angle) = normalized_axis_angle(*bx, *by, *bz, *b);
+                let (axis, angle) =
+                    interpolate_axis_angle(a_axis, a_angle, b_axis, b_angle, progress);
+                Self::Rotate3d(
+                    f32_from_f64(axis[0]),
+                    f32_from_f64(axis[1]),
+                    f32_from_f64(axis[2]),
+                    f32_from_f64(angle),
+                )
+            }
             (Self::Skew(ax, ay), Self::Skew(bx, by)) => {
                 Self::Skew(ax.animate(bx, progress, cx)?, ay.animate(by, progress, cx)?)
             }
             (Self::SkewX(a), Self::SkewX(b)) => Self::SkewX(a.animate(b, progress, cx)?),
             (Self::SkewY(a), Self::SkewY(b)) => Self::SkewY(a.animate(b, progress, cx)?),
-            (Self::Matrix(a), Self::Matrix(b)) => Self::Matrix(
-                gfx::Transform::blend(&gfx::Transform(*a), &gfx::Transform(*b), progress)?.0,
-            ),
+            // CSS Transforms 2 §2.2: `perspective()` interpolates in `1/d` space,
+            // with `perspective(none)` treated as `1/d = 0`; `1/d <= 0` clamps to `none`.
+            (Self::Perspective(a), Self::Perspective(b)) => {
+                let inv_a = a.map_or(0.0, |d| 1.0 / f64::from(d).max(1.0));
+                let inv_b = b.map_or(0.0, |d| 1.0 / f64::from(d).max(1.0));
+                let inv = lerp(inv_a, inv_b, progress);
+                if inv <= 0.0 || !inv.is_finite() {
+                    Self::Perspective(None)
+                } else {
+                    Self::Perspective(Some(f32_from_f64(1.0 / inv)))
+                }
+            }
+            (Self::Matrix(_) | Self::Matrix3d(_), Self::Matrix(_) | Self::Matrix3d(_)) => {
+                let zero = gfx::SizeF::default();
+                let a = self.matrix(zero);
+                let b = other.matrix(zero);
+                let blended = gfx::Transform::blend(&a, &b, progress)?;
+                Self::Matrix3d(Box::new(blended.0))
+            }
             _ => return None,
         })
+    }
+}
+
+/// `translate` property (css-transforms 2 §4.1): `none` acts as `0px 0px 0px`
+/// when paired with a non-`none` value; `none` to `none` stays `none`.
+impl Animate for Option<computed_style::Translate> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
+        if self.is_none() && other.is_none() {
+            return Some(None);
+        }
+        let a = self.unwrap_or(computed_style::Translate::ZERO);
+        let b = other.unwrap_or(computed_style::Translate::ZERO);
+        Some(Some(computed_style::Translate {
+            x: animate_length_percentage(&a.x, &b.x, progress, true),
+            y: animate_length_percentage(&a.y, &b.y, progress, true),
+            z: a.z.animate(&b.z, progress, cx)?,
+        }))
+    }
+}
+
+/// `scale` property (css-transforms 2 §4.1): `none` acts as `1 1 1` when
+/// paired with a non-`none` value; `none` to `none` stays `none`.
+impl Animate for Option<computed_style::Scale> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
+        if self.is_none() && other.is_none() {
+            return Some(None);
+        }
+        let a = self.unwrap_or(computed_style::Scale::ONE);
+        let b = other.unwrap_or(computed_style::Scale::ONE);
+        Some(Some(computed_style::Scale {
+            x: a.x.animate(&b.x, progress, cx)?,
+            y: a.y.animate(&b.y, progress, cx)?,
+            z: a.z.animate(&b.z, progress, cx)?,
+        }))
+    }
+}
+
+/// `rotate` property (css-transforms 2 §4.1): `none` acts as a `0deg` rotation
+/// adopting the other endpoint's axis; mismatched non-zero axes use quaternion
+/// `slerp`; `none` to `none` stays `none`.
+impl Animate for Option<computed_style::Rotate> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
+        let (a_axis, a_angle, b_axis, b_angle) = match (self, other) {
+            (None, None) => return Some(None),
+            (None, Some(b)) => {
+                let (b_axis, b_angle) =
+                    normalized_axis_angle(b.axis[0], b.axis[1], b.axis[2], b.angle);
+                ([0.0, 0.0, 1.0], 0.0, b_axis, b_angle)
+            }
+            (Some(a), None) => {
+                let (a_axis, a_angle) =
+                    normalized_axis_angle(a.axis[0], a.axis[1], a.axis[2], a.angle);
+                (a_axis, a_angle, [0.0, 0.0, 1.0], 0.0)
+            }
+            (Some(a), Some(b)) => {
+                let (a_axis, a_angle) =
+                    normalized_axis_angle(a.axis[0], a.axis[1], a.axis[2], a.angle);
+                let (b_axis, b_angle) =
+                    normalized_axis_angle(b.axis[0], b.axis[1], b.axis[2], b.angle);
+                (a_axis, a_angle, b_axis, b_angle)
+            }
+        };
+        let _ = cx;
+        let (axis, angle) = interpolate_axis_angle(a_axis, a_angle, b_axis, b_angle, progress);
+        Some(Some(computed_style::Rotate::from_axis_angle(
+            f32_from_f64(axis[0]),
+            f32_from_f64(axis[1]),
+            f32_from_f64(axis[2]),
+            f32_from_f64(angle),
+        )))
     }
 }
 
@@ -1898,6 +2150,14 @@ fn clamp(id: LonghandId, style: &mut ComputedStyle) {
         ColumnGap => lp(&mut style.flex_mut().column_gap),
         FontSize => style.font_mut().size = style.font.size.max(0.0),
         FontStretch => style.font_mut().stretch = style.font.stretch.max(0.0),
+        Perspective => {
+            if let Some(d) = style.rare.perspective {
+                let clamped = d.max(0.0);
+                if clamped != d {
+                    style.rare_mut().perspective = Some(clamped);
+                }
+            }
+        }
         FontSizeAdjust => {
             if let computed_style::FontSizeAdjust::Adjust(_, Some(value)) =
                 &mut style.font_mut().size_adjust
@@ -1969,6 +2229,29 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
                         }
                         None => {
                             out.$($write)+ = if progress < 0.5 { a.clone() } else { b.clone() };
+                            false
+                        }
+                    };
+                    clamp(physical, out);
+                    interpolated
+                }
+            }
+        }};
+        // A field read/written via accessors on `ComputedStyle` (keeps
+        // `EffectsData::individual_transforms` collapse invariant intact).
+        (@accessor $get:ident, $set:ident) => {{
+            let (a, b) = (from.$get(), to.$get());
+            match op {
+                Op::Same => a == b,
+                Op::Interpolable => Animate::animate(&a, &b, 0.5, cx).is_some(),
+                Op::Write(progress, out) => {
+                    let interpolated = match Animate::animate(&a, &b, progress, cx) {
+                        Some(value) => {
+                            out.$set(value);
+                            true
+                        }
+                        None => {
+                            out.$set(if progress < 0.5 { a } else { b });
                             false
                         }
                     };
@@ -2085,8 +2368,44 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         OverflowX => field!(overflow_x),
         OverflowY => field!(overflow_y),
         Transform => field!(effects.transform),
+        Translate => field!(@accessor translate, set_translate),
+        Scale => field!(@accessor scale, set_scale),
+        Rotate => field!(@accessor rotate, set_rotate),
         TransformOrigin => field!(effects.transform_origin),
         TransformBox => field!(effects.transform_box),
+        // CSS Transforms 2 §4.2: `perspective` interpolates linearly between two
+        // lengths (clamped >= 0px), and is discrete between `none` and `<length>`.
+        Perspective => {
+            let (a, b) = (from.rare.perspective, to.rare.perspective);
+            match op {
+                Op::Same => a == b,
+                Op::Interpolable => a.is_some() == b.is_some(),
+                Op::Write(progress, out) => match (a, b) {
+                    (Some(a), Some(b)) => {
+                        let v = f32_from_f64(lerp(f64::from(a), f64::from(b), progress)).max(0.0);
+                        if out.rare.perspective != Some(v) {
+                            out.rare_mut().perspective = Some(v);
+                        }
+                        true
+                    }
+                    (None, None) => {
+                        if out.rare.perspective.is_some() {
+                            out.rare_mut().perspective = None;
+                        }
+                        true
+                    }
+                    _ => {
+                        let chosen = if progress < 0.5 { a } else { b };
+                        if out.rare.perspective != chosen {
+                            out.rare_mut().perspective = chosen;
+                        }
+                        false
+                    }
+                },
+            }
+        }
+        PerspectiveOrigin => field!(rare.perspective_origin),
+        BackfaceVisibility => field!(effects.backface_visibility),
         ObjectFit => field!(rare.object_fit),
         ObjectPosition => field!(rare.object_position),
         AspectRatio => field!(rare.aspect_ratio),

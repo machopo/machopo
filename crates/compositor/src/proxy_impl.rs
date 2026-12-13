@@ -1599,6 +1599,7 @@ mod tests {
             scroll: Some(CONTAINER),
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.clip.push(ClipNode {
             parent: Some(ClipNodeId(0)),
@@ -2250,6 +2251,7 @@ mod tests {
             scroll: Some(INNER),
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.clip.push(ClipNode {
             parent: Some(ClipNodeId(1)),

@@ -763,13 +763,13 @@ mod tests {
 
     #[test]
     fn set_matrix_is_relative_to_the_tile() {
-        use gfx::Transform;
+        use gfx::Affine;
         let mut list = DisplayItemList::new();
         list.push_op(PaintOp::Save);
         list.push_op(PaintOp::Translate { dx: 100.0, dy: 0.0 });
         // Replaces the translate, but keeps the tile offset and scale.
         list.push_op(PaintOp::SetMatrix {
-            transform: Transform::translate(20.0, 0.0),
+            transform: Affine::translate(20.0, 0.0),
         });
         // Its visual rect in the layer's space.
         list.push(
@@ -796,7 +796,7 @@ mod tests {
 
     #[test]
     fn save_layer_alpha_blends_the_group_once() {
-        use gfx::Transform;
+        use gfx::Affine;
         let mut list = DisplayItemList::new();
         list.push_op(PaintOp::SaveLayerAlpha {
             bounds: None,
@@ -812,7 +812,7 @@ mod tests {
         }
         list.push_op(PaintOp::Restore);
         list.push_op(PaintOp::Concat {
-            transform: Transform::translate(0.0, 4.0),
+            transform: Affine::translate(0.0, 4.0),
         });
         list.push_op(PaintOp::DrawRect {
             rect: RectF::new(0.0, 0.0, 1.0, 1.0),
@@ -927,9 +927,9 @@ mod tests {
     /// left open, and now and then a `DrawColor`, which has none.
     fn random_list(rng: &mut Rng) -> DisplayItemList {
         use compositor_paint::{ImageFilter, LayerFlags};
-        use gfx::{PointF, RRectF, Transform};
+        use gfx::{Affine, PointF, RRectF};
         let mut list = DisplayItemList::new();
-        let mut matrix = Transform::IDENTITY;
+        let mut matrix = Affine::IDENTITY;
         let mut saved = Vec::new();
         let color = |rng: &mut Rng| {
             let c = [
@@ -983,7 +983,7 @@ mod tests {
                 8 => {
                     let transform = if rng.below(2) == 0 {
                         let s = rng.between(0.5, 2.0);
-                        Transform([
+                        Affine([
                             s,
                             0.0,
                             0.0,
@@ -993,7 +993,7 @@ mod tests {
                         ])
                     } else {
                         let (sin, cos) = rng.between(0.0, 6.3).sin_cos();
-                        Transform([
+                        Affine([
                             cos,
                             sin,
                             -sin,
@@ -1008,7 +1008,7 @@ mod tests {
                 9 => {
                     let (dx, dy) = (rng.between(-40.0, 40.0), rng.between(-40.0, 40.0));
                     list.push_op(PaintOp::Translate { dx, dy });
-                    matrix = matrix.then(&Transform::translate(dx, dy));
+                    matrix = matrix.then(&Affine::translate(dx, dy));
                 }
                 10 | 11 => {
                     // Now and then a big one, as a page's background.

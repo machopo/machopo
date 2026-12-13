@@ -22,7 +22,11 @@ use crate::background::{
     SpecifiedBackgroundSize, SpecifiedImage, SpecifiedPositionComponent, attachments_to_css,
     box_name, boxes_to_css, repeats_to_css, specified_list_to_css,
 };
-use crate::effects::{transform_box_name, transform_origin_to_css, transform_to_css};
+use crate::effects::{
+    backface_visibility_name, specified_perspective_to_css, specified_rotate_to_css,
+    specified_scale_to_css, specified_translate_to_css, transform_box_name,
+    transform_origin_to_css, transform_to_css,
+};
 use crate::font::{FontWeight, LineHeightValue, font_family_to_css};
 use crate::grid::{
     auto_flow_to_css, grid_line_to_css, template_area_rows, template_areas_to_css,
@@ -94,12 +98,18 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::Gap(None) => keyword(dest, "normal"),
         Value::Gap(Some(v)) => v.to_css(dest),
         Value::Transform(v) => transform_to_css(v, dest),
+        Value::Translate(v) => specified_translate_to_css(v.as_deref(), dest),
+        Value::Scale(v) => specified_scale_to_css(v.as_deref(), dest),
+        Value::Rotate(v) => specified_rotate_to_css(v.as_deref(), dest),
         Value::TransformOrigin(v) => transform_origin_to_css(v, dest),
         Value::TabSize(crate::properties::SpecifiedTabSize::Spaces(v)) => {
             write_number(dest, (*v).into())
         }
         Value::TabSize(crate::properties::SpecifiedTabSize::Length(v)) => v.to_css(dest),
         Value::TransformBox(v) => keyword(dest, transform_box_name(*v)),
+        Value::Perspective(v) => specified_perspective_to_css(v.as_deref(), dest),
+        Value::PerspectiveOrigin(v) => v.to_css(dest),
+        Value::BackfaceVisibility(v) => keyword(dest, backface_visibility_name(*v)),
         Value::ObjectFit(v) => keyword(dest, object_fit_name(*v)),
         Value::ObjectPosition(v) => v.to_css(dest),
         Value::AspectRatio(v) => aspect_ratio_to_css(*v, dest),

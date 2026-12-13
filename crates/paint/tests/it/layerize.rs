@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use compositor_paint::PaintOp;
-use gfx::{NodeId, RectF, SizeF, Transform};
+use gfx::{Affine, NodeId, RectF, SizeF, Transform};
 use layout::BoxFragment;
 use paint::{
     ClipNodeId, EffectNodeId, PaintArtifact, PendingLayer, PrePaint, ScrollNodeId, TransformNodeId,
@@ -423,7 +423,7 @@ fn a_scroller_layers_content_is_in_its_own_space() {
         PaintOp::SetMatrix { transform } => Some(*transform),
         _ => None,
     });
-    assert_eq!(matrix, Some(Transform::translate(0.0, -60.0)), "{ops:?}");
+    assert_eq!(matrix, Some(Affine::translate(0.0, -60.0)), "{ops:?}");
 }
 
 /// A scroller at a fractional position: its layer's origin is on the

@@ -481,3 +481,56 @@ fn two_items_of_a_layer_with_the_same_id_are_caught() {
         "{message:?}"
     );
 }
+
+/// Flipping a `backface-visibility: hidden` card past 90deg omits its draw
+/// commands in the display list and invalidates its old/new visual rect.
+#[test]
+fn backface_visibility_hidden_culls_display_list_and_invalidates_on_flip() {
+    let front = page(
+        "<div style='background-color: red; backface-visibility: hidden; transform: rotateY(0deg)'></div>",
+    );
+    let back = page(
+        "<div style='background-color: red; backface-visibility: hidden; transform: rotateY(180deg)'></div>",
+    );
+    let mirror = page(
+        "<div style='background-color: red; backface-visibility: hidden; transform: scaleX(-1)'></div>",
+    );
+
+    let count_red_rects = |html: &str| {
+        let view = laid_out(html);
+        let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+        let artifact = paint::paint(&view, &pre, layout::document_size(&view), &());
+        let list = paint::to_display_list(&artifact, &pre.trees);
+        list.ops()
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    compositor_paint::PaintOp::DrawRect { flags, .. }
+                        if flags.color == gfx::Color::rgb(255, 0, 0)
+                )
+            })
+            .count()
+    };
+
+    assert_eq!(count_red_rects(&front), 1);
+    assert_eq!(count_red_rects(&back), 0);
+    assert_eq!(count_red_rects(&mirror), 1);
+
+    let flip_damage = invalidated(&front, &back).expect("flipping to hidden invalidates");
+    assert!(covers(flip_damage, RectF::new(0.0, 0.0, 100.0, 50.0)));
+    let unflip_damage = invalidated(&back, &front).expect("flipping back to visible invalidates");
+    assert!(covers(unflip_damage, RectF::new(0.0, 0.0, 100.0, 50.0)));
+
+    // Toggling `backface-visibility` while already rotated 180deg keeps the
+    // exact same 2D matrix, so invalidation depends solely on backface culling.
+    let visible_back = page(
+        "<div style='background-color: red; backface-visibility: visible; transform: rotateY(180deg)'></div>",
+    );
+    let hide_damage = invalidated(&visible_back, &back)
+        .expect("toggling backface-visibility to hidden invalidates");
+    assert!(covers(hide_damage, RectF::new(0.0, 0.0, 100.0, 50.0)));
+    let show_damage = invalidated(&back, &visible_back)
+        .expect("toggling backface-visibility to visible invalidates");
+    assert!(covers(show_damage, RectF::new(0.0, 0.0, 100.0, 50.0)));
+}

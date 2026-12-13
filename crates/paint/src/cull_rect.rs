@@ -720,9 +720,9 @@ fn moves_pixels(effect: &EffectNode) -> bool {
 /// nodes changed.
 #[derive(Default)]
 pub(crate) struct CullInputs {
-    /// Each transform node's parent, its matrix, and whether the compositor
-    /// moves it without paint.
-    transform: Vec<(Option<TransformNodeId>, Transform, bool)>,
+    /// Each transform node's parent, 4×4 matrix, flattening & backface flags,
+    /// and whether the compositor moves it without paint.
+    transform: Vec<(Option<TransformNodeId>, Transform, bool, bool, bool)>,
     /// Each clip node's parent, the space it is in and its rect.
     clip: Vec<(Option<ClipNodeId>, TransformNodeId, Option<RectF>)>,
     /// Each effect node's parent, whether its filter moves pixels, and its
@@ -740,7 +740,15 @@ impl CullInputs {
                 .transform
                 .iter()
                 .zip(moves)
-                .map(|(node, &moved)| (node.parent, node.matrix, moved))
+                .map(|(node, &moved)| {
+                    (
+                        node.parent,
+                        node.matrix,
+                        node.flattens_inherited_transform,
+                        node.backface_hidden,
+                        moved,
+                    )
+                })
                 .collect(),
             clip: trees
                 .clip
@@ -834,7 +842,21 @@ fn changed<T: PartialEq>(
 fn unmap(to: &Transform, rect: RectF) -> Option<RectF> {
     match to.as_translation() {
         Some(by) => Some(rect.offset(-by.x, -by.y)),
-        None => Some(to.inverse()?.map_rect(rect)),
+        None => {
+            let inv = to.inverse_2d_projection()?;
+            if inv.has_perspective() {
+                let corners = [
+                    PointF::new(rect.x, rect.y),
+                    PointF::new(rect.right(), rect.y),
+                    PointF::new(rect.right(), rect.bottom()),
+                    PointF::new(rect.x, rect.bottom()),
+                ];
+                if corners.iter().any(|&p| inv.map_point_2d(p).is_none()) {
+                    return None;
+                }
+            }
+            Some(inv.map_rect(rect))
+        }
     }
 }
 

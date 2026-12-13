@@ -88,6 +88,7 @@ pub fn is_layout_dependent(property: &str) -> bool {
                 | LonghandId::PaddingLeft
                 | LonghandId::Transform
                 | LonghandId::TransformOrigin
+                | LonghandId::PerspectiveOrigin
         )
     )
 }
@@ -105,22 +106,48 @@ pub fn physical_property(property: &str, style: &ComputedStyle) -> Option<&'stat
 /// `transform`'s resolved value: its functions as one matrix, the
 /// percentages against `size`, the element's border box, as Chrome writes
 /// it (Blink's `ComputedStyleUtils::ComputedTransform`, which excludes
-/// `transform-origin` too). `none` for an element with no transform; an
-/// element with no box resolves to `none` in Chrome, which is the caller's
-/// to write, having the box.
+/// `translate`/`scale`/`rotate` and `transform-origin`). `none` for an
+/// element with no transform; `matrix(...)` when 2D, `matrix3d(...)` when 3D.
 pub fn resolved_transform(style: &ComputedStyle, size: SizeF) -> String {
     if style.effects.transform.is_empty() {
         return "none".to_owned();
     }
-    let matrix = style.transform_matrix(size);
-    let mut out = String::from("matrix(");
-    for (i, value) in matrix.0.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
+    let mut out = String::new();
+    write_matrix(&style.transform_property_matrix(size), &mut out);
+    out
+}
+
+fn write_matrix(matrix: &gfx::Transform, dest: &mut String) {
+    if matrix.is_2d() {
+        dest.push_str("matrix(");
+        for (i, value) in matrix.to_2d_f64().into_iter().enumerate() {
+            if i > 0 {
+                dest.push_str(", ");
+            }
+            write_number(dest, value);
         }
-        write_number(&mut out, (*value).into());
+        dest.push(')');
+    } else {
+        dest.push_str("matrix3d(");
+        for (i, value) in matrix.0.iter().copied().enumerate() {
+            if i > 0 {
+                dest.push_str(", ");
+            }
+            write_number(dest, value);
+        }
+        dest.push(')');
     }
-    out.push(')');
+}
+
+/// `perspective-origin`'s resolved value: the vanishing point in px against
+/// `border_box` (`ComputedStyleUtils::ValueForPerspectiveOrigin`).
+pub fn resolved_perspective_origin(style: &ComputedStyle, border_box: SizeF) -> String {
+    let origin = style.rare.perspective_origin;
+    let mut out = String::new();
+    write_number(&mut out, origin.x.resolve(border_box.width).into());
+    out.push_str("px ");
+    write_number(&mut out, origin.y.resolve(border_box.height).into());
+    out.push_str("px");
     out
 }
 
@@ -412,6 +439,15 @@ fn transform_to_css(functions: &[TransformOperation], dest: &mut String) {
                 length_percentage(*y, dest);
                 dest.push(')');
             }
+            TransformOperation::Translate3d(x, y, z) => {
+                dest.push_str("translate3d(");
+                length_percentage(*x, dest);
+                dest.push_str(", ");
+                length_percentage(*y, dest);
+                dest.push_str(", ");
+                px_to_css(*z, dest);
+                dest.push(')');
+            }
             TransformOperation::Scale(x, y) => {
                 dest.push_str("scale(");
                 write_number(dest, (*x).into());
@@ -419,8 +455,28 @@ fn transform_to_css(functions: &[TransformOperation], dest: &mut String) {
                 write_number(dest, (*y).into());
                 dest.push(')');
             }
+            TransformOperation::Scale3d(x, y, z) => {
+                dest.push_str("scale3d(");
+                write_number(dest, (*x).into());
+                dest.push_str(", ");
+                write_number(dest, (*y).into());
+                dest.push_str(", ");
+                write_number(dest, (*z).into());
+                dest.push(')');
+            }
             TransformOperation::Rotate(degrees) => {
                 dest.push_str("rotate(");
+                write_number(dest, (*degrees).into());
+                dest.push_str("deg)");
+            }
+            TransformOperation::Rotate3d(x, y, z, degrees) => {
+                dest.push_str("rotate3d(");
+                write_number(dest, (*x).into());
+                dest.push_str(", ");
+                write_number(dest, (*y).into());
+                dest.push_str(", ");
+                write_number(dest, (*z).into());
+                dest.push_str(", ");
                 write_number(dest, (*degrees).into());
                 dest.push_str("deg)");
             }
@@ -441,18 +497,16 @@ fn transform_to_css(functions: &[TransformOperation], dest: &mut String) {
                 write_number(dest, (*y).into());
                 dest.push_str("deg)");
             }
+            TransformOperation::Perspective(None) => dest.push_str("perspective(none)"),
+            TransformOperation::Perspective(Some(d)) => {
+                dest.push_str("perspective(");
+                px_to_css(*d, dest);
+                dest.push(')');
+            }
             // Only a box resolves it; with none, its percentages are of
             // nothing.
             TransformOperation::Interpolated { .. } => {
-                let m = function.matrix(gfx::SizeF::default()).0;
-                dest.push_str("matrix(");
-                for (j, value) in m.iter().enumerate() {
-                    if j > 0 {
-                        dest.push_str(", ");
-                    }
-                    write_number(dest, (*value).into());
-                }
-                dest.push(')');
+                write_matrix(&function.matrix(gfx::SizeF::default()), dest);
             }
             TransformOperation::Matrix(m) => {
                 dest.push_str("matrix(");
@@ -463,6 +517,9 @@ fn transform_to_css(functions: &[TransformOperation], dest: &mut String) {
                     write_number(dest, (*value).into());
                 }
                 dest.push(')');
+            }
+            TransformOperation::Matrix3d(m) => {
+                write_matrix(&gfx::Transform(**m), dest);
             }
         }
     }
@@ -583,6 +640,70 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         OverflowX => dest.push_str(overflow_name(style.overflow_x)),
         OverflowY => dest.push_str(overflow_name(style.overflow_y)),
         Transform => transform_to_css(&style.effects.transform, dest),
+        Translate => match style.translate() {
+            None => dest.push_str("none"),
+            Some(t) => {
+                length_percentage(t.x, dest);
+                if t.z != 0.0 {
+                    dest.push(' ');
+                    length_percentage(t.y, dest);
+                    dest.push(' ');
+                    px_to_css(t.z, dest);
+                } else if t.y != LengthPercentage::Px(0.0) {
+                    dest.push(' ');
+                    length_percentage(t.y, dest);
+                }
+            }
+        },
+        Scale => match style.scale() {
+            None => dest.push_str("none"),
+            Some(s) => {
+                write_number(dest, s.x.into());
+                if s.z != 1.0 {
+                    dest.push(' ');
+                    write_number(dest, s.y.into());
+                    dest.push(' ');
+                    write_number(dest, s.z.into());
+                } else if s.y != s.x {
+                    dest.push(' ');
+                    write_number(dest, s.y.into());
+                }
+            }
+        },
+        Rotate => match style.rotate() {
+            None => dest.push_str("none"),
+            Some(r) => {
+                let [ax, ay, az] = r.axis;
+                let mut angle = r.angle;
+                if ax != 0.0 && ay == 0.0 && az == 0.0 {
+                    dest.push_str("x ");
+                    if ax < 0.0 {
+                        angle = -angle;
+                    }
+                } else if ax == 0.0 && ay != 0.0 && az == 0.0 {
+                    dest.push_str("y ");
+                    if ay < 0.0 {
+                        angle = -angle;
+                    }
+                } else if ax == 0.0 && ay == 0.0 && az != 0.0 {
+                    if az < 0.0 {
+                        angle = -angle;
+                    }
+                } else {
+                    write_number(dest, ax.into());
+                    dest.push(' ');
+                    write_number(dest, ay.into());
+                    dest.push(' ');
+                    write_number(dest, az.into());
+                    dest.push(' ');
+                }
+                if angle == 0.0 {
+                    angle = 0.0;
+                }
+                write_number(dest, angle.into());
+                dest.push_str("deg");
+            }
+        },
         TransformOrigin => {
             let origin = style.effects.transform_origin;
             length_percentage(origin.x, dest);
@@ -596,6 +717,19 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         }
         TransformBox => dest.push_str(crate::effects::transform_box_name(
             style.effects.transform_box,
+        )),
+        Perspective => match style.rare.perspective {
+            None => dest.push_str("none"),
+            Some(d) => px_to_css(d, dest),
+        },
+        PerspectiveOrigin => {
+            let position = style.rare.perspective_origin;
+            crate::background::position_component_to_css(position.x, dest);
+            dest.push(' ');
+            crate::background::position_component_to_css(position.y, dest);
+        }
+        BackfaceVisibility => dest.push_str(crate::effects::backface_visibility_name(
+            style.effects.backface_visibility,
         )),
         ObjectFit => dest.push_str(crate::serialize::object_fit_name(style.rare.object_fit)),
         ObjectPosition => {

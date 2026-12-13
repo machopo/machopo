@@ -34,7 +34,7 @@ fn point_is_finite(p: PointF) -> bool {
 }
 
 fn transform_is_finite(t: Transform) -> bool {
-    t.0.iter().all(|v| v.is_finite())
+    t.is_finite()
 }
 
 /// Flattens per-surface [`protocol::viz::HitTestRegionList`]s held in a
@@ -227,7 +227,7 @@ impl HitTestQuery {
         if !point_is_finite(root_phys) {
             return None;
         }
-        let tab_to_root_phys = Transform::scale(root_dsf, root_dsf);
+        let tab_to_root_phys = Transform::scale(f64::from(root_dsf), f64::from(root_dsf));
         self.find_in_subtree(root_index, root_phys, tab_to_root_phys)
     }
 
@@ -252,25 +252,23 @@ impl HitTestQuery {
             };
             let skip = usize::try_from(child.child_count).unwrap_or(usize::MAX);
             let next_idx = idx.saturating_add(1).saturating_add(skip);
-            if let Some(parent_to_child) = child.transform.inverse() {
-                let child_phys = parent_to_child.map_point(cur_phys);
-                if point_is_finite(child_phys) && child.rect.contains(child_phys) {
-                    if child.flags.contains(HitTestFlags::ASK) {
-                        let tab_css_to_target_css =
-                            Transform::scale(1.0 / node_dsf, 1.0 / node_dsf).then(&tab_to_cur_phys);
-                        return Some(HitTestTarget {
-                            frame_sink_id: node.frame_sink_id,
-                            local_css_point: PointF::new(
-                                cur_phys.x / node_dsf,
-                                cur_phys.y / node_dsf,
-                            ),
-                            ask: true,
-                            tab_css_to_target_css,
-                        });
-                    }
-                    let next_tab_to_phys = parent_to_child.then(&tab_to_cur_phys);
-                    return self.find_in_subtree(idx, child_phys, next_tab_to_phys);
+            if let Some(parent_to_child) = child.transform.inverse_2d_projection()
+                && let Some(child_phys) = parent_to_child.map_point_2d(cur_phys)
+                && child.rect.contains(child_phys)
+            {
+                if child.flags.contains(HitTestFlags::ASK) {
+                    let inv_dsf = 1.0 / f64::from(node_dsf);
+                    let tab_css_to_target_css =
+                        Transform::scale(inv_dsf, inv_dsf).then(&tab_to_cur_phys);
+                    return Some(HitTestTarget {
+                        frame_sink_id: node.frame_sink_id,
+                        local_css_point: PointF::new(cur_phys.x / node_dsf, cur_phys.y / node_dsf),
+                        ask: true,
+                        tab_css_to_target_css,
+                    });
                 }
+                let next_tab_to_phys = parent_to_child.then(&tab_to_cur_phys);
+                return self.find_in_subtree(idx, child_phys, next_tab_to_phys);
             }
             if next_idx <= idx {
                 break;
@@ -278,8 +276,8 @@ impl HitTestQuery {
             idx = next_idx;
         }
 
-        let tab_css_to_target_css =
-            Transform::scale(1.0 / node_dsf, 1.0 / node_dsf).then(&tab_to_cur_phys);
+        let inv_dsf = 1.0 / f64::from(node_dsf);
+        let tab_css_to_target_css = Transform::scale(inv_dsf, inv_dsf).then(&tab_to_cur_phys);
         Some(HitTestTarget {
             frame_sink_id: node.frame_sink_id,
             local_css_point: PointF::new(cur_phys.x / node_dsf, cur_phys.y / node_dsf),
@@ -311,7 +309,7 @@ impl HitTestQuery {
         self.find_transform_in_subtree(
             root_index,
             target_sink,
-            Transform::scale(root_dsf, root_dsf),
+            Transform::scale(f64::from(root_dsf), f64::from(root_dsf)),
         )
     }
 
@@ -335,13 +333,12 @@ impl HitTestQuery {
             };
             let skip = usize::try_from(child.child_count).unwrap_or(usize::MAX);
             let next_idx = idx.saturating_add(1).saturating_add(skip);
-            if let Some(parent_to_child) = child.transform.inverse() {
+            if let Some(parent_to_child) = child.transform.inverse_2d_projection() {
                 let next_tab_to_phys = parent_to_child.then(&tab_to_cur_phys);
                 if transform_is_finite(next_tab_to_phys) {
                     if child.frame_sink_id == target_sink {
-                        let target_dsf = valid_dsf(child.device_scale_factor);
-                        let css_tx = Transform::scale(1.0 / target_dsf, 1.0 / target_dsf)
-                            .then(&next_tab_to_phys);
+                        let inv_dsf = 1.0 / f64::from(valid_dsf(child.device_scale_factor));
+                        let css_tx = Transform::scale(inv_dsf, inv_dsf).then(&next_tab_to_phys);
                         return transform_is_finite(css_tx).then_some(css_tx);
                     }
                     if let Some(found) =
@@ -371,8 +368,7 @@ impl HitTestQuery {
             return None;
         }
         let tx = self.transform_to_target(root_sink, target_sink)?;
-        let mapped = tx.map_point(root_css_point);
-        point_is_finite(mapped).then_some(mapped)
+        tx.map_point_2d(root_css_point)
     }
 }
 
@@ -519,8 +515,9 @@ mod tests {
             assert!(!hit.ask);
             assert_eq!(hit.local_css_point, PointF::new(15.0, 20.0));
             assert_eq!(
-                hit.tab_css_to_target_css.map_point(PointF::new(35.0, 50.0)),
-                PointF::new(15.0, 20.0)
+                hit.tab_css_to_target_css
+                    .map_point_2d(PointF::new(35.0, 50.0)),
+                Some(PointF::new(15.0, 20.0))
             );
             // Outside child: tab CSS (10, 10) -> hits tab itself.
             let miss = query
@@ -669,7 +666,7 @@ mod tests {
         }
 
         // Rotate 90 degrees CCW (or CW in y-down: (x, y) -> (-y, x)) + scale(2) + translate(100, 100).
-        let angle = std::f32::consts::FRAC_PI_2;
+        let angle = 90.0_f64;
         let rot_scale = Transform::translate(100.0, 100.0)
             .then(&Transform::rotate(angle))
             .then(&Transform::scale(2.0, 2.0));
@@ -727,7 +724,7 @@ mod tests {
         assert_eq!(clipped_hit.local_css_point, PointF::new(15.0, 40.0));
 
         // Rotated + scaled child: child point (10, 20) maps to parent point `rot_scale.map_point((10, 20))`.
-        let parent_pt = rot_scale.map_point(PointF::new(10.0, 20.0));
+        let parent_pt = rot_scale.map_point_2d(PointF::new(10.0, 20.0)).unwrap();
         let rot_hit = query.find_target_for_location(root, parent_pt).unwrap();
         assert_eq!(rot_hit.frame_sink_id, rotated);
         assert!(near(rot_hit.local_css_point.x, 10.0));
@@ -942,5 +939,134 @@ mod tests {
             embed_range(&mut manager, SurfaceRange::single(tab_sid(3))),
             tab
         );
+    }
+
+    #[test]
+    fn perspective_3d_rotate_y_and_scale_z_zero_oopif_hit_testing() {
+        let tab = sink(1, 1);
+        let persp_child = sink(2, 1);
+        let ortho_rot_child = sink(3, 1);
+        let flat_z_child = sink(4, 1);
+        let grandchild = sink(5, 1);
+
+        let mut manager = SurfaceManager::default();
+        manager.register_hierarchy(tab, persp_child);
+        manager.register_hierarchy(tab, ortho_rot_child);
+        manager.register_hierarchy(tab, flat_z_child);
+        manager.register_hierarchy(persp_child, grandchild);
+
+        // Perspective-tilted child at (100, 100) with perspective(400) * rotateY(45deg).
+        let persp_tx = Transform::translate(100.0, 100.0)
+            .then(&Transform::perspective(400.0))
+            .then(&Transform::rotate_y(45.0));
+        // Orthographic rotateY(60deg): foreshortens X by 0.5; naive 4x4 inverse would err by 4x.
+        let ortho_tx = Transform::translate(250.0, 100.0).then(&Transform::rotate_y(60.0));
+        // Singular in Z (`scaleZ(0)`) still hits on z = 0.
+        let flat_z_tx = Transform::translate(10.0, 260.0).then(&Transform::scale_3d(1.0, 1.0, 0.0));
+
+        manager.submit(
+            tab,
+            LocalSurfaceId::default(),
+            frame_with_hit_test(
+                1.0,
+                (500.0, 500.0),
+                Some(vec![
+                    HitTestRegion {
+                        surface_range: SurfaceRange::single(sid(persp_child, 1)),
+                        flags: HitTestFlags::CHILD_SURFACE,
+                        rect: RectF::new(0.0, 0.0, 100.0, 100.0),
+                        transform: persp_tx,
+                    },
+                    HitTestRegion {
+                        surface_range: SurfaceRange::single(sid(ortho_rot_child, 2)),
+                        flags: HitTestFlags::CHILD_SURFACE,
+                        rect: RectF::new(0.0, 0.0, 100.0, 100.0),
+                        transform: ortho_tx,
+                    },
+                    HitTestRegion {
+                        surface_range: SurfaceRange::single(sid(flat_z_child, 3)),
+                        flags: HitTestFlags::CHILD_SURFACE,
+                        rect: RectF::new(0.0, 0.0, 80.0, 80.0),
+                        transform: flat_z_tx,
+                    },
+                ]),
+            ),
+            HashMap::new(),
+        );
+        manager.submit(
+            persp_child,
+            sid(persp_child, 1).local_surface_id,
+            frame_with_hit_test(
+                1.0,
+                (100.0, 100.0),
+                Some(vec![HitTestRegion {
+                    surface_range: SurfaceRange::single(sid(grandchild, 4)),
+                    flags: HitTestFlags::CHILD_SURFACE,
+                    rect: RectF::new(0.0, 0.0, 40.0, 40.0),
+                    transform: Transform::translate(30.0, 20.0),
+                }]),
+            ),
+            HashMap::new(),
+        );
+        manager.submit(
+            grandchild,
+            sid(grandchild, 4).local_surface_id,
+            frame_with_hit_test(1.0, (40.0, 40.0), None),
+            HashMap::new(),
+        );
+        manager.submit(
+            ortho_rot_child,
+            sid(ortho_rot_child, 2).local_surface_id,
+            frame_with_hit_test(1.0, (100.0, 100.0), None),
+            HashMap::new(),
+        );
+        manager.submit(
+            flat_z_child,
+            sid(flat_z_child, 3).local_surface_id,
+            frame_with_hit_test(1.0, (80.0, 80.0), None),
+            HashMap::new(),
+        );
+
+        let (regions, _) = HitTestAggregator::aggregate(&manager, tab);
+        let query = HitTestQuery::new(Arc::from(regions));
+
+        // 1. Perspective child hit + nested grandchild hit.
+        let child_pt = PointF::new(15.0, 75.0);
+        let screen_child = persp_tx.map_point_2d(child_pt).unwrap();
+        let hit = query
+            .find_target_for_location(tab, screen_child)
+            .expect("hits perspective child");
+        assert_eq!(hit.frame_sink_id, persp_child);
+        assert!(near(hit.local_css_point.x, 15.0) && near(hit.local_css_point.y, 75.0));
+
+        // Grandchild at child (45, 35) -> grandchild (15, 15).
+        let screen_gc = persp_tx.map_point_2d(PointF::new(45.0, 35.0)).unwrap();
+        let hit_gc = query
+            .find_target_for_location(tab, screen_gc)
+            .expect("hits nested grandchild");
+        assert_eq!(hit_gc.frame_sink_id, grandchild);
+        assert!(near(hit_gc.local_css_point.x, 15.0) && near(hit_gc.local_css_point.y, 15.0));
+        let drag_gc = query
+            .transform_point_to_target(tab, grandchild, screen_gc)
+            .unwrap();
+        assert!(near(drag_gc.x, 15.0) && near(drag_gc.y, 15.0));
+
+        // 2. Orthographic rotateY(60deg): local (80, 30) projects to (250 + 40, 130) = (290, 130).
+        let ortho_hit = query
+            .find_target_for_location(tab, PointF::new(290.0, 130.0))
+            .expect("hits ortho rotated child");
+        assert_eq!(ortho_hit.frame_sink_id, ortho_rot_child);
+        assert!(
+            near(ortho_hit.local_css_point.x, 80.0) && near(ortho_hit.local_css_point.y, 30.0),
+            "got {:?}",
+            ortho_hit.local_css_point
+        );
+
+        // 3. `scaleZ(0)` child still hits cleanly.
+        let flat_hit = query
+            .find_target_for_location(tab, PointF::new(35.0, 290.0))
+            .expect("hits scaleZ(0) child");
+        assert_eq!(flat_hit.frame_sink_id, flat_z_child);
+        assert!(near(flat_hit.local_css_point.x, 25.0) && near(flat_hit.local_css_point.y, 30.0));
     }
 }

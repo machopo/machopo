@@ -740,7 +740,7 @@ fn rect_is_finite_non_negative(r: RectF) -> bool {
 }
 
 fn transform_is_finite(t: Transform) -> bool {
-    t.0.iter().all(|v| v.is_finite())
+    t.is_finite()
 }
 
 /// Whether `pixels` bytes are the pixels of an RGBA8 texture of `size`
@@ -1727,8 +1727,9 @@ mod tests {
             pass.shared_quad_state_list[1].quad_layer_rect = Some(RectF::new(0.0, odd, odd, 1.0));
             pass.shared_quad_state_list[1].opacity = odd;
             pass.shared_quad_state_list[0].quad_to_target_transform =
-                Transform([odd, 0.0, 0.0, 1.0, odd, 0.0]);
-            pass.shared_quad_state_list[2].quad_to_target_transform = Transform::scale(0.0, odd);
+                Transform::from_2d_f64(f64::from(odd), 0.0, 0.0, 1.0, f64::from(odd), 0.0);
+            pass.shared_quad_state_list[2].quad_to_target_transform =
+                Transform::scale(0.0, f64::from(odd));
             pass.damage_rect = RectF::new(odd, odd, odd, odd);
             frame.metadata.device_scale_factor = odd;
             assert_eq!(frame.check(false), Ok(()));
@@ -2027,11 +2028,24 @@ mod tests {
                 flags: HitTestFlags::MINE,
                 bounds: RectF::new(0.0, 0.0, 10.0, 10.0),
                 regions: vec![HitTestRegion {
-                    transform: Transform([bad, 0.0, 0.0, 1.0, 0.0, 0.0]),
+                    transform: Transform::from_2d_f64(f64::from(bad), 0.0, 0.0, 1.0, 0.0, 0.0),
                     ..valid_region
                 }],
             }));
             refused(&bad_tx, InvalidFrameSinkMsg::HitTestRegions);
+
+            let mut bad_persp = page();
+            let mut m = Transform::IDENTITY.0;
+            m[11] = f64::from(bad);
+            bad_persp.hit_test = Some(Box::new(HitTestRegionList {
+                flags: HitTestFlags::MINE,
+                bounds: RectF::new(0.0, 0.0, 10.0, 10.0),
+                regions: vec![HitTestRegion {
+                    transform: Transform(m),
+                    ..valid_region
+                }],
+            }));
+            refused(&bad_persp, InvalidFrameSinkMsg::HitTestRegions);
         }
 
         // Unknown flag bits are rejected.

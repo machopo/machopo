@@ -8,7 +8,7 @@
 
 use base::numerics::f32_from_f64;
 
-use crate::{Path, PathElement, PointF, RRectF, RectF, SizeF, Transform};
+use crate::{Affine, Path, PathElement, PointF, RRectF, RectF, SizeF};
 
 /// Skia's `SK_ScalarNearlyZero`, the tolerance of `SkScalarNearlyEqual`.
 const NEARLY_ZERO: f32 = 1.0 / 4096.0;
@@ -93,7 +93,7 @@ fn rect_corners(left: f32, top: f32, right: f32, bottom: f32) -> [PointF; 4] {
 /// An affine map as `SkMatrix` keeps one, `[a c e; b d f]`, applied the
 /// way `SkMatrix::mapPoints` does.
 fn map(m: [f32; 6], p: PointF) -> PointF {
-    Transform(m).map_point(p)
+    Affine(m).map_point(p)
 }
 
 /// What `SkRRect::setRectRadii` made of a rect and its radii.
@@ -241,7 +241,7 @@ impl Path {
 
     /// `other`'s subpaths mapped by `transform`, after this path's
     /// (`SkPath::addPath`, appending): a canvas's `Path2D.addPath`.
-    pub fn add_path(&mut self, other: &Path, transform: &Transform) {
+    pub fn add_path(&mut self, other: &Path, transform: &Affine) {
         let mut other = other.clone();
         other.transform(transform);
         self.round_rect = None;
@@ -251,7 +251,7 @@ impl Path {
     /// Every point mapped by `transform` (`SkPathBuilder::transform`; an
     /// affine map leaves conic weights as they are). A segment before
     /// any move starts at the origin, which is mapped too.
-    pub fn transform(&mut self, transform: &Transform) {
+    pub fn transform(&mut self, transform: &Affine) {
         // A rect moved or scaled (by more than nothing, unflipped) is one.
         let [a, b, c, d, ..] = transform.0;
         self.round_rect = self

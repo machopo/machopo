@@ -61,8 +61,9 @@ impl ChunkState {
             .iter()
             .filter_map(|(_, filter, matrix)| {
                 let filter = filter.as_ref()?;
-                let [a, b, c, d, ..] = matrix.0;
-                let stretch = (a.abs() + c.abs()).max(b.abs() + d.abs());
+                let [a, b, c, d, _, _] = matrix.to_2d_f64();
+                let stretch =
+                    base::numerics::f32_from_f64((a.abs() + c.abs()).max(b.abs() + d.abs()));
                 Some(filter.reach() * stretch)
             })
             .sum()
@@ -149,35 +150,18 @@ impl PaintedLayer {
             FxHashMap::default();
         let mut chunks = Vec::new();
         let mut items = Vec::new();
-        // Each space's matrix into the layer's, from the root's of only the
-        // nodes the chunks are under, each once: many chunks share one.
-        let mut to_root: FxHashMap<usize, Transform> = FxHashMap::default();
-        let mut root_of = |transform: crate::TransformNodeId| {
-            let mut chain = Vec::new();
-            let mut at = Some(transform);
-            let mut matrix = None;
-            while let Some(node) = at {
-                if let Some(&known) = to_root.get(&node.0) {
-                    matrix = Some(known);
-                    break;
-                }
-                chain.push(node);
-                at = trees.transform[node.0].parent;
-            }
-            for node in chain.into_iter().rev() {
-                let own = &trees.transform[node.0].matrix;
-                let m = matrix.map_or(*own, |parent: Transform| parent.then(own));
-                to_root.insert(node.0, m);
-                matrix = Some(m);
-            }
-            matrix.expect("a node, so a matrix")
-        };
-        let from_root = root_of(space.transform)
-            .inverse()
-            .expect("a layer's space is a translation of the root's");
-        let origin = Transform::translate(-space.origin.x, -space.origin.y).then(&from_root);
-        let mut matrix_of = |transform: crate::TransformNodeId| origin.then(&root_of(transform));
+        let to_root = trees.to_root();
+        let backface_culled = trees.backface_culled(&to_root);
+        let from_root = to_root[space.transform.0]
+            .inverse_2d_projection()
+            .unwrap_or(Transform::IDENTITY);
+        let origin = Transform::translate(f64::from(-space.origin.x), f64::from(-space.origin.y))
+            .then(&from_root);
+        let matrix_of = |transform: crate::TransformNodeId| origin.then(&to_root[transform.0]);
         for chunk in &artifact.chunks[layer.chunks.clone()] {
+            if backface_culled[chunk.state.transform.0] {
+                continue;
+            }
             let matrix = matrix_of(chunk.state.transform);
             let clips: Vec<_> = trees.clip_chain(chunk.state.clip)[outside..]
                 .iter()

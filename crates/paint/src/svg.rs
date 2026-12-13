@@ -15,7 +15,7 @@ use compositor_paint::{
 use computed_style::{
     ComputedStyle, PointerEvents, StrokeLinecap, StrokeLinejoin, SvgPaint, SvgPaintFallback,
 };
-use gfx::{Color, NodeId, Path, PointF, RRectF, RectF, SizeF, Transform};
+use gfx::{Affine, Color, NodeId, Path, PointF, RRectF, RectF, SizeF, Transform};
 use kurbo::Shape;
 use layout::{
     BoxFragment, Spread, SvgGradient, SvgGradientKind, SvgNode, SvgNodeKind, SvgPaintServer,
@@ -43,8 +43,7 @@ impl PrePaint {
             return;
         };
         let (b, p) = (&fragment.border, &fragment.padding);
-        let content_box =
-            Transform::translate(offset.x + b.left + p.left, offset.y + b.top + p.top);
+        let content_box = Affine::translate(offset.x + b.left + p.left, offset.y + b.top + p.top);
         let mut state = contents;
         let owner = fragment.node.map(|node| NodeOwner::Box {
             frame,
@@ -57,7 +56,7 @@ impl PrePaint {
                 role: NodeRole::SvgContent,
             }),
             contents.transform,
-            content_box.then(&svg.content_transform),
+            Transform::from_2d(content_box.then(&svg.content_transform)),
             false,
         );
         let mut index = 0;
@@ -98,7 +97,7 @@ impl PrePaint {
             state.transform = self.transform_node(
                 key(NodeRole::SvgTransform),
                 parent.transform,
-                node.transform,
+                Transform::from_2d(node.transform),
                 false,
             );
         }
@@ -110,7 +109,7 @@ impl PrePaint {
                     state.clip,
                     state.transform,
                     paths,
-                    Transform::IDENTITY,
+                    Affine::IDENTITY,
                 );
             }
         }
@@ -148,7 +147,7 @@ impl PrePaint {
             inner.transform = self.transform_node(
                 key(NodeRole::SvgContentTransform),
                 inner.transform,
-                node.content_transform,
+                Transform::from_2d(node.content_transform),
                 false,
             );
         }

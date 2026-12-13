@@ -601,7 +601,8 @@ fn a_free_place_before_the_parent_isnt_taken() {
     let c = pre.trees.transform.len() - 1;
     assert_eq!(
         pre.trees.to_root()[c]
-            .map_point(gfx::PointF::new(0.0, 0.0))
+            .map_point_2d(gfx::PointF::new(0.0, 0.0))
+            .unwrap()
             .x,
         4.0
     );
@@ -628,7 +629,8 @@ fn a_node_new_around_another_moves_it_after_it() {
     let child = pre.trees.transform.len() - 1;
     assert_eq!(
         pre.trees.to_root()[child]
-            .map_point(gfx::PointF::new(0.0, 0.0))
+            .map_point_2d(gfx::PointF::new(0.0, 0.0))
+            .unwrap()
             .x,
         4.0
     );
@@ -642,7 +644,8 @@ fn a_node_new_around_another_moves_it_after_it() {
     assert_eq!(pre.trees.transform.len(), child + 1, "no other place");
     assert_eq!(
         pre.trees.to_root()[child]
-            .map_point(gfx::PointF::new(0.0, 0.0))
+            .map_point_2d(gfx::PointF::new(0.0, 0.0))
+            .unwrap()
             .x,
         4.0
     );

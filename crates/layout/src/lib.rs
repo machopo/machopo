@@ -119,8 +119,8 @@ pub use fragment::{
     OutOfFlowPlace, RunFont, TableColumn, TextCluster, TextFragment,
 };
 pub use geometry::{
-    BoxQuads, Geometry, Quad, ScrollOffsets, border_quads, bounding_rect, box_quads, box_transform,
-    client_rects, element_box, pseudo_box_quads, scroll_size, text_rects,
+    BoxQuads, Geometry, Quad, ScrollOffsets, border_quads, bounding_rect, box_perspective,
+    box_quads, box_transform, client_rects, element_box, pseudo_box_quads, scroll_size, text_rects,
 };
 pub use ink::FOCUS_RING_WIDTH;
 use inline::{
@@ -552,7 +552,7 @@ pub struct ScrollAnchoringChanges {
 /// suppression triggers name, which keeps a scroll anchor in it from being
 /// adjusted for (Blink's `ComputedStyle::
 /// ScrollAnchorDisablingPropertyChanged`): its offsets, margins, padding,
-/// sizes, `position` or `transform`.
+/// sizes, `position` or transform properties.
 fn disables_scroll_anchoring(old: &ComputedStyle, new: &ComputedStyle) -> bool {
     (!Arc::ptr_eq(&old.surround, &new.surround) && *old.surround != *new.surround)
         || (!Arc::ptr_eq(&old.box_data, &new.box_data)
@@ -564,7 +564,8 @@ fn disables_scroll_anchoring(old: &ComputedStyle, new: &ComputedStyle) -> bool {
                 || old.box_data.max_height != new.box_data.max_height))
         || old.position != new.position
         || (!Arc::ptr_eq(&old.effects, &new.effects)
-            && old.effects.transform != new.effects.transform)
+            && (old.effects.transform != new.effects.transform
+                || old.effects.individual_transforms != new.effects.individual_transforms))
 }
 
 fn box_data_layout_equal(old: &computed_style::BoxData, new: &computed_style::BoxData) -> bool {
@@ -776,6 +777,8 @@ fn rare_layout_equal(
         outline_style: _,
         outline_color: _,
         outline_offset: _,
+        perspective: _,
+        perspective_origin: _,
     } = old;
     *animations == new.animations
         && *grid_template_columns == new.grid_template_columns
@@ -3570,7 +3573,8 @@ pub fn paint_contained(style: &ComputedStyle) -> bool {
 }
 
 /// Whether a box in `style` is the containing block of the absolute and
-/// fixed boxes inside it whatever its `position`: it has a `transform`, a
+/// fixed boxes inside it whatever its `position`: it has a transform
+/// (`transform`, `translate`, `scale`, or `rotate`), a `perspective`, a
 /// `filter` or `backdrop-filter` (unless it is the `root`'s), or layout or
 /// paint containment
 /// (Blink's `ComputeIsFixedContainer`, and `ComputeIsAbsoluteContainer`
@@ -3578,7 +3582,8 @@ pub fn paint_contained(style: &ComputedStyle) -> bool {
 pub(crate) fn contains_out_of_flow(style: &ComputedStyle, root: bool) -> bool {
     use computed_style::Contain;
     let contain = applied_containment(style);
-    !style.effects.transform.is_empty()
+    style.has_transform()
+        || style.has_perspective()
         || (!style.rare.filter.is_empty() && !root)
         || (!style.rare.backdrop_filter.is_empty() && !root)
         || contain.contains(Contain::LAYOUT)
@@ -5255,6 +5260,27 @@ mod style_difference_tests {
             StyleDifference::Paint
         );
         assert_eq!(
+            diff_after(|s| s.set_translate(Some(computed_style::Translate {
+                x: LengthPercentage::Px(10.0),
+                y: LengthPercentage::Px(0.0),
+                z: 0.0,
+            }))),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.effects_mut().backface_visibility =
+                computed_style::BackfaceVisibility::Hidden),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_mut().perspective = Some(500.0)),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_mut().perspective_origin.x.offset = LengthPercentage::Px(20.0)),
+            StyleDifference::Paint
+        );
+        assert_eq!(
             diff_after(|s| s.effects_mut().transform_origin.x = LengthPercentage::Px(10.0)),
             StyleDifference::Paint
         );
@@ -5448,6 +5474,14 @@ mod style_difference_tests {
 
         let mut s = base.clone();
         s.effects_mut().transform = Arc::new([computed_style::TransformOperation::Rotate(1.0)]);
+        assert!(disables_scroll_anchoring(&base, &s));
+
+        let mut s = base.clone();
+        s.set_translate(Some(computed_style::Translate {
+            x: LengthPercentage::Px(10.0),
+            y: LengthPercentage::Px(0.0),
+            z: 0.0,
+        }));
         assert!(disables_scroll_anchoring(&base, &s));
     }
 }

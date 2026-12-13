@@ -28,8 +28,11 @@ use crate::background::{
 };
 use crate::css_url_data::UrlContext;
 use crate::effects::{
-    SpecifiedTransformOrigin, TransformFunction, compute_transform, compute_transform_origin,
-    parse_transform, parse_transform_box, parse_transform_origin,
+    SpecifiedRotate, SpecifiedScale, SpecifiedTransformOrigin, SpecifiedTranslate,
+    TransformFunction, compute_perspective, compute_rotate, compute_scale, compute_transform,
+    compute_transform_origin, compute_translate, parse_backface_visibility, parse_perspective,
+    parse_rotate, parse_scale, parse_transform, parse_transform_box, parse_transform_origin,
+    parse_translate,
 };
 use crate::font::{
     FontSize as FontSizeValue, FontWeight as FontWeightValue, LineHeightValue, parse_font_family,
@@ -122,8 +125,14 @@ pub enum LonghandId {
     OverflowX,
     OverflowY,
     Transform,
+    Translate,
+    Scale,
+    Rotate,
     TransformOrigin,
     TransformBox,
+    Perspective,
+    PerspectiveOrigin,
+    BackfaceVisibility,
     ObjectFit,
     ObjectPosition,
     AspectRatio,
@@ -539,7 +548,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 258] = [
+    pub const ALL: [Self; 264] = [
         Display,
         BoxSizing,
         Position,
@@ -612,8 +621,14 @@ impl LonghandId {
         OverflowX,
         OverflowY,
         Transform,
+        Translate,
+        Scale,
+        Rotate,
         TransformOrigin,
         TransformBox,
+        Perspective,
+        PerspectiveOrigin,
+        BackfaceVisibility,
         ObjectFit,
         ObjectPosition,
         AspectRatio,
@@ -895,8 +910,14 @@ impl LonghandId {
             "overflow-x" => OverflowX,
             "overflow-y" => OverflowY,
             "transform" | "-webkit-transform" => Transform,
+            "translate" => Translate,
+            "scale" => Scale,
+            "rotate" => Rotate,
             "transform-origin" | "-webkit-transform-origin" => TransformOrigin,
             "transform-box" => TransformBox,
+            "perspective" | "-webkit-perspective" => Perspective,
+            "perspective-origin" | "-webkit-perspective-origin" => PerspectiveOrigin,
+            "backface-visibility" | "-webkit-backface-visibility" => BackfaceVisibility,
             "object-fit" => ObjectFit,
             "object-position" => ObjectPosition,
             "aspect-ratio" => AspectRatio,
@@ -1162,8 +1183,14 @@ impl LonghandId {
             OverflowX => "overflow-x",
             OverflowY => "overflow-y",
             Transform => "transform",
+            Translate => "translate",
+            Scale => "scale",
+            Rotate => "rotate",
             TransformOrigin => "transform-origin",
             TransformBox => "transform-box",
+            Perspective => "perspective",
+            PerspectiveOrigin => "perspective-origin",
+            BackfaceVisibility => "backface-visibility",
             ObjectFit => "object-fit",
             ObjectPosition => "object-position",
             AspectRatio => "aspect-ratio",
@@ -1952,8 +1979,16 @@ impl LonghandId {
                 })
             })?),
             Transform => Value::Transform(parse_transform(input)?),
+            Translate => Value::Translate(parse_translate(input)?.map(Box::new)),
+            Scale => Value::Scale(parse_scale(input)?.map(Box::new)),
+            Rotate => Value::Rotate(parse_rotate(input)?.map(Box::new)),
             TransformOrigin => Value::TransformOrigin(Box::new(parse_transform_origin(input)?)),
             TransformBox => Value::TransformBox(parse_transform_box(input)?),
+            Perspective => Value::Perspective(parse_perspective(input)?),
+            PerspectiveOrigin => {
+                Value::PerspectiveOrigin(Box::new(SpecifiedPosition::parse_position(input)?))
+            }
+            BackfaceVisibility => Value::BackfaceVisibility(parse_backface_visibility(input)?),
             ObjectFit => Value::ObjectFit(parse_keyword(input, |k| {
                 Some(match_ignore_ascii_case! { k,
                     "fill" => computed_style::ObjectFit::Fill,
@@ -3285,8 +3320,14 @@ pub enum Value {
     /// `row-gap` / `column-gap`; `None` is `normal`.
     Gap(Option<LengthPercentage>),
     Transform(Arc<[TransformFunction]>),
+    Translate(Option<Box<SpecifiedTranslate>>),
+    Scale(Option<Box<SpecifiedScale>>),
+    Rotate(Option<Box<SpecifiedRotate>>),
     TransformOrigin(Box<SpecifiedTransformOrigin>),
     TransformBox(computed_style::TransformBox),
+    Perspective(Option<Box<Length>>),
+    PerspectiveOrigin(Box<SpecifiedPosition>),
+    BackfaceVisibility(computed_style::BackfaceVisibility),
     TabSize(SpecifiedTabSize),
     ObjectFit(computed_style::ObjectFit),
     ObjectPosition(Box<SpecifiedPosition>),
@@ -5255,10 +5296,24 @@ pub fn apply(
         (Transform, Value::Transform(v)) => {
             set_effects!(style, transform, compute_transform(&v, cx))
         }
+        (Translate, Value::Translate(v)) => {
+            style.set_translate(compute_translate(v.as_deref(), cx))
+        }
+        (Scale, Value::Scale(v)) => style.set_scale(compute_scale(v.as_deref())),
+        (Rotate, Value::Rotate(v)) => style.set_rotate(compute_rotate(v.as_deref())),
         (TransformOrigin, Value::TransformOrigin(v)) => {
             set_effects!(style, transform_origin, compute_transform_origin(&v, cx))
         }
         (TransformBox, Value::TransformBox(v)) => set_effects!(style, transform_box, v),
+        (Perspective, Value::Perspective(v)) => {
+            set_rare!(style, perspective, compute_perspective(v.as_deref(), cx))
+        }
+        (PerspectiveOrigin, Value::PerspectiveOrigin(v)) => {
+            set_rare!(style, perspective_origin, v.compute(cx))
+        }
+        (BackfaceVisibility, Value::BackfaceVisibility(v)) => {
+            set_effects!(style, backface_visibility, v)
+        }
         (ObjectFit, Value::ObjectFit(v)) => style.rare_mut().object_fit = v,
         (ObjectPosition, Value::ObjectPosition(v)) => {
             style.rare_mut().object_position = v.compute(cx)
@@ -5880,8 +5935,16 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         OverflowX => to.overflow_x = from.overflow_x,
         OverflowY => to.overflow_y = from.overflow_y,
         Transform => set_effects!(to, transform, from.effects.transform.clone()),
+        Translate => to.set_translate(from.translate()),
+        Scale => to.set_scale(from.scale()),
+        Rotate => to.set_rotate(from.rotate()),
         TransformOrigin => set_effects!(to, transform_origin, from.effects.transform_origin),
         TransformBox => set_effects!(to, transform_box, from.effects.transform_box),
+        Perspective => set_rare!(to, perspective, from.rare.perspective),
+        PerspectiveOrigin => set_rare!(to, perspective_origin, from.rare.perspective_origin),
+        BackfaceVisibility => {
+            set_effects!(to, backface_visibility, from.effects.backface_visibility)
+        }
         ObjectFit => to.rare_mut().object_fit = from.rare.object_fit,
         ObjectPosition => to.rare_mut().object_position = from.rare.object_position,
         AspectRatio => to.rare_mut().aspect_ratio = from.rare.aspect_ratio,

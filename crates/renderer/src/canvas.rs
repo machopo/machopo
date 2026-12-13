@@ -115,7 +115,7 @@ mod tests {
     use canvas::CanvasSettings;
     use compositor_paint::{PaintFlags, PaintOp};
     use computed_style::{CanvasFont, CanvasTextStyle, Direction, FontFamily, FontKerning};
-    use gfx::{Color, RectF, Transform};
+    use gfx::{Affine, Color, RectF};
 
     use super::*;
 
@@ -127,13 +127,13 @@ mod tests {
     /// Records a red fill of the left pixel, as the DOM would.
     fn record_red(data: &mut CanvasData) {
         data.ops.push(PaintOp::SetMatrix {
-            transform: Transform::IDENTITY,
+            transform: Affine::IDENTITY,
         });
         data.ops.push(PaintOp::DrawRect {
             rect: RectF::new(0.0, 0.0, 1.0, 1.0),
             flags: PaintFlags::fill(Color::rgba(255, 0, 0, 128)),
         });
-        data.matrix = Some(Transform::IDENTITY);
+        data.matrix = Some(Affine::IDENTITY);
     }
 
     /// `flush_data`, what is for the thread sent at once.
@@ -312,7 +312,7 @@ mod tests {
         let text = layout::shape_canvas_text(&mut layout::TextContext::new(true), "X", &style);
         let run = text.runs[0].clone();
         data.ops.push(PaintOp::SetMatrix {
-            transform: Transform::IDENTITY,
+            transform: Affine::IDENTITY,
         });
         data.ops.push(PaintOp::DrawGlyphs {
             font: run.font,

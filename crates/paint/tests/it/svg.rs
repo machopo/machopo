@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use compositor_paint::{LineCap, LineJoin, PaintOp, PaintStyle};
-use gfx::{Color, NodeId, RectF, SizeF, Transform};
+use gfx::{Affine, Color, NodeId, RectF, SizeF, Transform};
 use paint::{DisplayItemKind, PaintArtifact, PrePaint};
 
 use crate::page;
@@ -57,12 +57,12 @@ fn an_svgs_content_is_under_its_own_property_nodes() {
     // The content box's position, then the viewBox's scale of 2.
     assert_eq!(
         to_root[state("c").transform.0],
-        Transform([2.0, 0.0, 0.0, 2.0, 5.0, 15.0])
+        Transform::from_2d(Affine([2.0, 0.0, 0.0, 2.0, 5.0, 15.0]))
     );
     // The group's transform under it, and its opacity an effect.
     assert_eq!(
         to_root[state("a").transform.0],
-        Transform([2.0, 0.0, 0.0, 2.0, 25.0, 15.0])
+        Transform::from_2d(Affine([2.0, 0.0, 0.0, 2.0, 25.0, 15.0]))
     );
     assert_eq!(trees.effect[state("a").effect.0].opacity, 0.5);
     assert_eq!(state("c").effect, paint::PropertyTreeState::ROOT.effect);
@@ -73,7 +73,7 @@ fn an_svgs_content_is_under_its_own_property_nodes() {
     assert_eq!(to_root[clip.transform.0], to_root[state("c").transform.0]);
     assert_eq!(
         to_root[state("b").transform.0],
-        Transform([2.0, 0.0, 0.0, 2.0, 45.0, 15.0])
+        Transform::from_2d(Affine([2.0, 0.0, 0.0, 2.0, 45.0, 15.0]))
     );
     // The outermost svg clips to its content box and doesn't scroll.
     let outer = &trees.clip[state("c").clip.0];
@@ -183,7 +183,7 @@ fn gradients_paint_as_shaders() {
     assert_eq!(gradient.interpolation, ColorInterpolation::Unpremultiplied);
     assert_eq!(
         gradient.transform,
-        gfx::Transform([10.0, 0.0, 0.0, 20.0, 0.0, 0.0])
+        gfx::Affine([10.0, 0.0, 0.0, 20.0, 0.0, 0.0])
     );
     assert_eq!(
         gradient.stops,
@@ -579,7 +579,7 @@ fn svg_text_paints_its_glyphs() {
     // = 18 to 28, y = 10 to 20).
     assert_eq!(
         gradient.transform,
-        gfx::Transform([28.0, 0.0, 0.0, 18.0, 0.0, 2.0])
+        gfx::Affine([28.0, 0.0, 0.0, 18.0, 0.0, 2.0])
     );
     let PaintOp::DrawGlyphs { flags, .. } = glyph_ops[1].1 else {
         panic!();

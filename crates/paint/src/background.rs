@@ -16,7 +16,7 @@ use computed_style::{
     LengthPercentage, LengthPercentageOrAuto, LinearDirection, RadialShape, RadialSize,
     VerticalSide,
 };
-use gfx::{Color, ImageData, PointF, RectF, Size, SizeF, Transform};
+use gfx::{Affine, Color, ImageData, PointF, RectF, Size, SizeF};
 use layout::SvgNaturalSize;
 
 /// The part of a text node's data drawn as selected (Blink's
@@ -464,7 +464,7 @@ pub(crate) fn layer_paint(
             spacing: SizeF::new(x.spacing, y.spacing),
             repeat_x: x.repeats,
             repeat_y: y.repeats,
-            transform: Transform::IDENTITY,
+            transform: Affine::IDENTITY,
             filter: FilterQuality::Medium,
             decal: false,
         },
@@ -545,7 +545,7 @@ pub(crate) fn gradient_shader(
                 },
                 stops,
                 tile_mode: tile_mode(gradient),
-                transform: Transform::IDENTITY,
+                transform: Affine::IDENTITY,
                 interpolation: ColorInterpolation::Premultiplied,
             }
         }
@@ -562,9 +562,9 @@ pub(crate) fn gradient_shader(
             let (rx, ry) = (rx.max(TINY), ry.max(TINY));
             let (stops, from, to) = place_stops(style, gradient, rx, true);
             // An ellipse: the circle scaled vertically about its center.
-            let ellipse = Transform::translate(center.x, center.y)
-                .then(&Transform::scale(1.0, ry / rx))
-                .then(&Transform::translate(-center.x, -center.y));
+            let ellipse = Affine::translate(center.x, center.y)
+                .then(&Affine::scale(1.0, ry / rx))
+                .then(&Affine::translate(-center.x, -center.y));
             GradientShader {
                 kind: GradientShaderKind::TwoPointConical {
                     start: center,

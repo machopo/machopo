@@ -948,8 +948,10 @@ impl SurfaceAggregator {
                     let resolved =
                         manager.resolve_surface_range_excluding(sink, surface_range, path);
                     let child_embedding = Embedding {
-                        to_target: quad_to_target
-                            .then(&Transform::translate(quad.rect.x, quad.rect.y)),
+                        to_target: quad_to_target.then(&Transform::translate(
+                            f64::from(quad.rect.x),
+                            f64::from(quad.rect.y),
+                        )),
                         clip: surface_clip,
                         rounded: quad_rounded,
                         opacity: quad_opacity,

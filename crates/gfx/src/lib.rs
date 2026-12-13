@@ -24,6 +24,7 @@ mod path_shapes;
 #[cfg(test)]
 mod path_shapes_tests;
 pub mod svg;
+mod transform;
 
 use std::fmt;
 use std::sync::Arc;
@@ -38,6 +39,10 @@ pub use crate::element_box::{
 pub use crate::node_id::{NodeId, NodeIdHashMap, NodeIdHashSet};
 pub use crate::path_hit::{LineCap, LineJoin, StrokeStyle};
 pub use crate::svg::{SvgGeometry, SvgTextChar};
+pub use crate::transform::{
+    Decomposed3d, NEAR_W_EPS, Transform, quaternion_from_axis_angle, quaternion_slerp,
+    quaternion_to_axis_angle, quaternion_to_matrix,
+};
 
 /// Integer size in physical pixels (`gfx::Size`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -334,6 +339,15 @@ impl RRectF {
     /// lie on, and go with the corner where a quarter turn or a flip puts
     /// it.
     pub fn map(&self, t: &Transform) -> Option<RRectF> {
+        if !t.preserves_2d_axis_alignment() {
+            return None;
+        }
+        let affine = t.to_2d_affine()?;
+        self.map_affine(&affine)
+    }
+
+    /// Mapped by a 2D affine matrix `t`, if that keeps it axis-aligned.
+    pub fn map_affine(&self, t: &Affine) -> Option<RRectF> {
         if !t.preserves_2d_axis_alignment() {
             return None;
         }
@@ -664,13 +678,16 @@ impl Default for SystemColors {
     }
 }
 
-/// A 2D affine transform (`gfx::Transform`, 2D only): the matrix
+/// A 2D affine transform (`blink::AffineTransform`): the matrix
 /// `[a c e; b d f; 0 0 1]`, stored as CSS's `matrix(a, b, c, d, e, f)`.
 /// A point maps to `(a x + c y + e, b x + d y + f)`.
+///
+/// Used by pure-2D paths (Canvas 2D, SVG, display list `PaintOp`, `raster`).
+/// CSS 3D, property trees, compositor, and Viz use 4×4 [`Transform`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Transform(pub [f32; 6]);
+pub struct Affine(pub [f32; 6]);
 
-impl Transform {
+impl Affine {
     pub const IDENTITY: Self = Self([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
 
     pub const fn translate(x: f32, y: f32) -> Self {
@@ -1678,11 +1695,11 @@ mod tests {
     /// turns are the trigonometry.
     #[test]
     fn quarter_turns_are_exact() {
-        assert_eq!(Transform::rotate(90.0).0, [0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(Transform::rotate(180.0).0, [-1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
-        assert_eq!(Transform::rotate(-90.0).0, [0.0, -1.0, 1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(Transform::rotate(720.0).0, Transform::IDENTITY.0);
-        let [a, b, ..] = Transform::rotate(30.0).0;
+        assert_eq!(Affine::rotate(90.0).0, [0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(Affine::rotate(180.0).0, [-1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
+        assert_eq!(Affine::rotate(-90.0).0, [0.0, -1.0, 1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(Affine::rotate(720.0).0, Affine::IDENTITY.0);
+        let [a, b, ..] = Affine::rotate(30.0).0;
         assert!((a - 0.866_025_4).abs() < 1e-6 && (b - 0.5).abs() < 1e-6);
     }
 
@@ -1706,13 +1723,13 @@ mod tests {
 
     #[test]
     fn transform_then_applies_the_inner_first() {
-        let t = Transform::translate(10.0, 0.0).then(&Transform::scale(2.0, 3.0));
+        let t = Affine::translate(10.0, 0.0).then(&Affine::scale(2.0, 3.0));
         assert_eq!(t.map_point(PointF::new(1.0, 1.0)), PointF::new(12.0, 3.0));
-        let r = Transform::scale(2.0, 2.0).map_rect(RectF::new(1.0, 1.0, 2.0, 3.0));
+        let r = Affine::scale(2.0, 2.0).map_rect(RectF::new(1.0, 1.0, 2.0, 3.0));
         assert_eq!(r, RectF::new(2.0, 2.0, 4.0, 6.0));
-        assert!(Transform::translate(0.0, 0.0).is_identity());
-        let v = Transform::translate(1e9, 5.0)
-            .then(&Transform::scale(2.0, 3.0))
+        assert!(Affine::translate(0.0, 0.0).is_identity());
+        let v = Affine::translate(1e9, 5.0)
+            .then(&Affine::scale(2.0, 3.0))
             .map_vector(Vector2dF::new(1.0, 1.0));
         assert_eq!(v, Vector2dF::new(2.0, 3.0));
     }
@@ -1722,19 +1739,19 @@ mod tests {
     #[test]
     fn axis_alignment_is_kept_by_scales_and_quarter_turns() {
         for kept in [
-            Transform::IDENTITY,
-            Transform::translate(3.0, -2.0).then(&Transform::scale(2.0, -0.5)),
-            Transform::rotate(90.0),
-            Transform::rotate(270.0).then(&Transform::scale(3.0, 1.0)),
-            Transform::scale(0.0, 1.0),
+            Affine::IDENTITY,
+            Affine::translate(3.0, -2.0).then(&Affine::scale(2.0, -0.5)),
+            Affine::rotate(90.0),
+            Affine::rotate(270.0).then(&Affine::scale(3.0, 1.0)),
+            Affine::scale(0.0, 1.0),
         ] {
             assert!(kept.preserves_2d_axis_alignment(), "{kept:?}");
         }
         for lost in [
-            Transform::rotate(10.0),
-            Transform::skew(20.0, 0.0),
-            Transform::skew(0.0, -5.0),
-            Transform([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]).then(&Transform::rotate(45.0)),
+            Affine::rotate(10.0),
+            Affine::skew(20.0, 0.0),
+            Affine::skew(0.0, -5.0),
+            Affine([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]).then(&Affine::rotate(45.0)),
         ] {
             assert!(!lost.preserves_2d_axis_alignment(), "{lost:?}");
         }
@@ -1743,18 +1760,18 @@ mod tests {
     /// The scale along each axis, whatever turns it.
     #[test]
     fn scale_components_are_the_lengths_the_axes_map_to() {
-        let turned = Transform::rotate(30.0).then(&Transform::scale(2.0, 3.0));
+        let turned = Affine::rotate(30.0).then(&Affine::scale(2.0, 3.0));
         let scales = turned.scale_components_2d();
         assert!(
             (scales.x - 2.0).abs() < 1e-6 && (scales.y - 3.0).abs() < 1e-6,
             "{scales:?}"
         );
-        let skewed = Transform::translate(5.0, 0.0).then(&Transform::skew(45.0, 0.0));
+        let skewed = Affine::translate(5.0, 0.0).then(&Affine::skew(45.0, 0.0));
         let scales = skewed.scale_components_2d();
         assert!((scales.x - 1.0).abs() < 1e-6, "{scales:?}");
         assert!((scales.y - 2.0_f32.sqrt()).abs() < 1e-6, "{scales:?}");
         assert_eq!(
-            Transform::scale(-2.0, 0.5).scale_components_2d(),
+            Affine::scale(-2.0, 0.5).scale_components_2d(),
             Vector2dF::new(2.0, 0.5)
         );
     }
@@ -1826,14 +1843,14 @@ mod tests {
     /// inverse; a huge translation alone still has one.
     #[test]
     fn what_flattens_or_isnt_finite_isnt_invertible() {
-        assert!(Transform::rotate(30.0).is_invertible());
-        assert!(Transform::translate(f32::MAX, 0.0).is_invertible());
+        assert!(Affine::rotate(30.0).is_invertible());
+        assert!(Affine::translate(f32::MAX, 0.0).is_invertible());
         for flat in [
-            Transform::scale(0.0, 2.0),
-            Transform([1.0, 2.0, 2.0, 4.0, 0.0, 0.0]),
-            Transform::scale(f32::INFINITY, 1.0),
-            Transform::scale(f32::NAN, 1.0),
-            Transform::scale(f32::MAX, f32::MAX),
+            Affine::scale(0.0, 2.0),
+            Affine([1.0, 2.0, 2.0, 4.0, 0.0, 0.0]),
+            Affine::scale(f32::INFINITY, 1.0),
+            Affine::scale(f32::NAN, 1.0),
+            Affine::scale(f32::MAX, f32::MAX),
         ] {
             assert!(!flat.is_invertible(), "{flat:?}");
             assert!(flat.inverse().is_none(), "{flat:?}");
@@ -1845,27 +1862,27 @@ mod tests {
     /// biggest f32s; finite ones are worked out as they are.
     #[test]
     fn a_product_stays_finite() {
-        let big = Transform::scale(-f32::MAX, -f32::MAX);
-        let about = Transform::translate(392.0, 10.0)
+        let big = Affine::scale(-f32::MAX, -f32::MAX);
+        let about = Affine::translate(392.0, 10.0)
             .then(&big)
-            .then(&Transform::translate(-392.0, -10.0));
-        let placed = Transform::translate(8.0, 8.0).then(&about);
+            .then(&Affine::translate(-392.0, -10.0));
+        let placed = Affine::translate(8.0, 8.0).then(&about);
         assert!(placed.0.iter().all(|v| v.is_finite()), "{placed:?}");
         assert_eq!(placed.0[4], f32::MAX);
         // An infinity it is given stays one.
-        let infinite = Transform::translate(f32::INFINITY, 0.0).then(&Transform::scale(2.0, 2.0));
+        let infinite = Affine::translate(f32::INFINITY, 0.0).then(&Affine::scale(2.0, 2.0));
         assert_eq!(infinite.0[4], f32::INFINITY);
         assert_eq!(
-            Transform::translate(10.0, 0.0).then(&Transform::scale(2.0, 3.0)),
-            Transform([2.0, 0.0, 0.0, 3.0, 10.0, 0.0])
+            Affine::translate(10.0, 0.0).then(&Affine::scale(2.0, 3.0)),
+            Affine([2.0, 0.0, 0.0, 3.0, 10.0, 0.0])
         );
     }
 
     #[test]
     fn inverse_undoes_the_transform() {
-        let t = Transform::translate(10.0, 5.0)
-            .then(&Transform([1.0, 0.5, -0.5, 2.0, 0.0, 0.0]))
-            .then(&Transform::scale(2.0, 4.0));
+        let t = Affine::translate(10.0, 5.0)
+            .then(&Affine([1.0, 0.5, -0.5, 2.0, 0.0, 0.0]))
+            .then(&Affine::scale(2.0, 4.0));
         let inverse = t.inverse().expect("invertible");
         let p = PointF::new(3.0, -7.0);
         let back = inverse.map_point(t.map_point(p));
@@ -1874,10 +1891,10 @@ mod tests {
             "{back:?}"
         );
         assert_eq!(
-            Transform::translate(10.0, 5.0).inverse(),
-            Some(Transform::translate(-10.0, -5.0))
+            Affine::translate(10.0, 5.0).inverse(),
+            Some(Affine::translate(-10.0, -5.0))
         );
-        assert_eq!(Transform::scale(0.0, 1.0).inverse(), None);
+        assert_eq!(Affine::scale(0.0, 1.0).inverse(), None);
     }
 
     #[test]

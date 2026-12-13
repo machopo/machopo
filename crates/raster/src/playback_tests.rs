@@ -8,7 +8,7 @@ use compositor_paint::{
     GradientShaderKind, ImageFilter, LayerFlags, LineCap, LineJoin, MAX_BLUR_SIGMA, PaintFlags,
     PaintOp, PaintShader, ShaderImage, TileMode, TiledShader,
 };
-use gfx::{Color, FillRule, FontData, ImageData, PointF, RectF, Size, Transform, Vector2dF};
+use gfx::{Affine, Color, FillRule, FontData, ImageData, PointF, RectF, Size, Vector2dF};
 
 use crate::{PlaybackParams, RasterCache};
 
@@ -122,10 +122,7 @@ fn a_tiled_shader_goes_through_its_transform() {
     };
     let area = RectF::new(0.0, 0.0, 16.0, 8.0);
     let bmp = fill_with(
-        shader(
-            Transform([4.0, 0.0, 0.0, 4.0, 0.0, 0.0]),
-            FilterQuality::None,
-        ),
+        shader(Affine([4.0, 0.0, 0.0, 4.0, 0.0, 0.0]), FilterQuality::None),
         area,
         Size::new(16, 8),
     );
@@ -135,10 +132,7 @@ fn a_tiled_shader_goes_through_its_transform() {
     assert_eq!(bmp.pixel(3, 5), WHITE);
     // Bilinear mixes where nearest doesn't.
     let mixed = fill_with(
-        shader(
-            Transform([4.0, 0.0, 0.0, 4.0, 0.0, 0.0]),
-            FilterQuality::Low,
-        ),
+        shader(Affine([4.0, 0.0, 0.0, 4.0, 0.0, 0.0]), FilterQuality::Low),
         area,
         Size::new(16, 8),
     );
@@ -263,7 +257,7 @@ fn a_layer_is_composited_by_its_flags() {
                 }),
                 // Scaled: the shadow's offset isn't.
                 PaintOp::SetMatrix {
-                    transform: Transform([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]),
+                    transform: Affine([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]),
                 },
                 filled(
                     RectF::new(0.0, 0.0, 2.0, 1.0),
@@ -515,7 +509,7 @@ fn image_shader(tile: RectF, spacing: gfx::SizeF, repeat: bool) -> TiledShader {
         spacing,
         repeat_x: repeat,
         repeat_y: repeat,
-        transform: Transform::IDENTITY,
+        transform: Affine::IDENTITY,
         filter: FilterQuality::Medium,
         decal: false,
     }
@@ -1091,7 +1085,7 @@ fn a_decal_shader_draws_nothing_past_its_tile() {
             spacing: gfx::SizeF::new(0.0, 0.0),
             repeat_x: false,
             repeat_y: false,
-            transform: Transform::IDENTITY,
+            transform: Affine::IDENTITY,
             filter: FilterQuality::Medium,
             decal,
         };
@@ -1124,7 +1118,7 @@ fn red_to_blue(kind: GradientShaderKind, repeating: bool) -> ShaderImage {
         } else {
             TileMode::Clamp
         },
-        transform: Transform::IDENTITY,
+        transform: Affine::IDENTITY,
         interpolation: ColorInterpolation::Premultiplied,
     })
 }
@@ -1147,7 +1141,7 @@ fn a_linear_gradient_goes_along_its_line_in_its_tile() {
         spacing: gfx::SizeF::new(0.0, 0.0),
         repeat_x: repeat,
         repeat_y: repeat,
-        transform: Transform::IDENTITY,
+        transform: Affine::IDENTITY,
         filter: FilterQuality::Medium,
         decal: false,
     };
@@ -1210,14 +1204,14 @@ fn gradients_interpolate_premultiplied() {
                 },
             ],
             tile_mode: TileMode::Clamp,
-            transform: Transform::IDENTITY,
+            transform: Affine::IDENTITY,
             interpolation: ColorInterpolation::Premultiplied,
         }),
         tile: RectF::new(0.0, 0.0, 100.0, 10.0),
         spacing: gfx::SizeF::new(0.0, 0.0),
         repeat_x: false,
         repeat_y: false,
-        transform: Transform::IDENTITY,
+        transform: Affine::IDENTITY,
         filter: FilterQuality::Medium,
         decal: false,
     };
@@ -1246,9 +1240,9 @@ fn a_gradients_transform_is_after_its_tiles_place() {
     let ShaderImage::Gradient(mut gradient) = red_to_blue(radial, false) else {
         unreachable!()
     };
-    gradient.transform = Transform::translate(50.0, 25.0)
-        .then(&Transform::scale(1.0, 0.5))
-        .then(&Transform::translate(-50.0, -25.0));
+    gradient.transform = Affine::translate(50.0, 25.0)
+        .then(&Affine::scale(1.0, 0.5))
+        .then(&Affine::translate(-50.0, -25.0));
     // The tile 50px down: the ellipse's center at (50, 75), scaled in
     // the tile's space (not about (50, 25) in the current one).
     let shader = TiledShader {
@@ -1257,7 +1251,7 @@ fn a_gradients_transform_is_after_its_tiles_place() {
         spacing: gfx::SizeF::new(0.0, 0.0),
         repeat_x: false,
         repeat_y: false,
-        transform: Transform::IDENTITY,
+        transform: Affine::IDENTITY,
         filter: FilterQuality::Medium,
         decal: false,
     };
@@ -1278,7 +1272,7 @@ fn a_gradients_transform_is_after_its_tiles_place() {
 
 /// A gradient that isn't tiled: over the whole plane, through its
 /// transform, its tile mode past the ends.
-fn plane(kind: GradientShaderKind, tile_mode: TileMode, transform: Transform) -> PaintShader {
+fn plane(kind: GradientShaderKind, tile_mode: TileMode, transform: Affine) -> PaintShader {
     let ShaderImage::Gradient(mut gradient) = red_to_blue(kind, false) else {
         unreachable!()
     };
@@ -1302,7 +1296,7 @@ fn a_sweep_goes_round_its_center_and_empty_draws_nothing() {
     let blue = |[r, _, b, _]: [u8; 4]| r < 25 && b > 230;
     // Just past the start, under the x axis on the right; just before
     // the end, over it; a quarter of the way round, under the center.
-    let bmp = fill(plane(sweep, TileMode::Clamp, Transform::IDENTITY));
+    let bmp = fill(plane(sweep, TileMode::Clamp, Affine::IDENTITY));
     assert!(red(bmp.pixel(38, 21)), "{:?}", bmp.pixel(38, 21));
     assert!(blue(bmp.pixel(38, 18)), "{:?}", bmp.pixel(38, 18));
     let [r, _, b, _] = bmp.pixel(20, 38);
@@ -1312,7 +1306,7 @@ fn a_sweep_goes_round_its_center_and_empty_draws_nothing() {
         bmp.pixel(20, 38)
     );
     // Turned a quarter round about the center: it starts downwards.
-    let turned = Transform([0.0, 1.0, -1.0, 0.0, 40.0, 0.0]);
+    let turned = Affine([0.0, 1.0, -1.0, 0.0, 40.0, 0.0]);
     let bmp = fill(plane(sweep, TileMode::Clamp, turned));
     assert!(red(bmp.pixel(18, 38)), "{:?}", bmp.pixel(18, 38));
     assert!(blue(bmp.pixel(21, 38)), "{:?}", bmp.pixel(21, 38));
@@ -1325,7 +1319,7 @@ fn a_gradient_covers_the_plane_through_its_transform() {
         start: gfx::PointF::new(0.0, 0.0),
         end: gfx::PointF::new(100.0, 0.0),
     };
-    let shader = plane(linear, TileMode::Clamp, Transform::translate(50.0, 0.0));
+    let shader = plane(linear, TileMode::Clamp, Affine::translate(50.0, 0.0));
     let bmp = fill_with(
         shader,
         RectF::new(0.0, 0.0, 200.0, 10.0),
@@ -1355,7 +1349,7 @@ fn past_its_ends_a_gradient_extends_repeats_or_mirrors() {
         end: gfx::PointF::new(50.0, 0.0),
     };
     let at_60 = |mode| {
-        let shader = plane(linear, mode, Transform::IDENTITY);
+        let shader = plane(linear, mode, Affine::IDENTITY);
         fill_with(
             shader,
             RectF::new(0.0, 0.0, 100.0, 10.0),
@@ -1391,7 +1385,7 @@ fn a_two_point_conical_gradient_goes_from_one_circle_to_the_other() {
         end: gfx::PointF::new(50.0, 50.0),
         end_radius: 50.0,
     };
-    let shader = plane(conical, TileMode::Clamp, Transform::IDENTITY);
+    let shader = plane(conical, TileMode::Clamp, Affine::IDENTITY);
     let bmp = fill_with(
         shader,
         RectF::new(0.0, 0.0, 100.0, 100.0),
@@ -1414,7 +1408,7 @@ fn unpremultiplied_gradients_mix_the_colors_alone() {
         start: gfx::PointF::new(0.0, 0.0),
         end: gfx::PointF::new(100.0, 0.0),
     };
-    let PaintShader::Gradient(mut gradient) = plane(linear, TileMode::Clamp, Transform::IDENTITY)
+    let PaintShader::Gradient(mut gradient) = plane(linear, TileMode::Clamp, Affine::IDENTITY)
     else {
         unreachable!()
     };
@@ -1664,7 +1658,7 @@ fn one_of_everything() -> Vec<PaintOp> {
         .map(|(offset, color)| compositor_paint::GradientStop { offset, color })
         .into(),
         tile_mode: TileMode::Mirror,
-        transform: Transform::translate(2.0, 1.0),
+        transform: Affine::translate(2.0, 1.0),
         interpolation: ColorInterpolation::Unpremultiplied,
     };
     let kinds = [
@@ -1690,7 +1684,7 @@ fn one_of_everything() -> Vec<PaintOp> {
         spacing: gfx::SizeF::new(2.0, 3.0),
         repeat_x: true,
         repeat_y: false,
-        transform: Transform::translate(1.5, 0.5),
+        transform: Affine::translate(1.5, 0.5),
         filter: FilterQuality::Low,
         decal,
     };
@@ -1723,7 +1717,7 @@ fn one_of_everything() -> Vec<PaintOp> {
             anti_alias: true,
         },
         PaintOp::Concat {
-            transform: Transform::translate(1.0, 1.0),
+            transform: Affine::translate(1.0, 1.0),
         },
         PaintOp::DrawColor {
             color: Color::rgba(200, 200, 255, 255),
@@ -1833,7 +1827,7 @@ fn one_of_everything() -> Vec<PaintOp> {
             alpha: 0.5,
         },
         PaintOp::SetMatrix {
-            transform: Transform([0.8, 0.3, -0.3, 0.8, 20.0, 5.0]),
+            transform: Affine([0.8, 0.3, -0.3, 0.8, 20.0, 5.0]),
         },
         PaintOp::DrawRect {
             rect,
@@ -2261,7 +2255,7 @@ fn past_a_hard_stop_at_its_end_a_gradient_is_the_last_color() {
                     .map(|&(offset, color)| compositor_paint::GradientStop { offset, color })
                     .collect(),
                 tile_mode: TileMode::Clamp,
-                transform: Transform::IDENTITY,
+                transform: Affine::IDENTITY,
                 interpolation: ColorInterpolation::Premultiplied,
             },
             RectF::new(0.0, 0.0, 30.0, 4.0),
@@ -2613,7 +2607,7 @@ fn an_image_made_much_smaller_is_its_pixels_averaged() {
     // time, which is their average too).
     let list = list_of(vec![
         PaintOp::Concat {
-            transform: Transform([1.0 / 3.0, 0.0, 0.0, 1.0 / 3.0, 0.0, 0.0]),
+            transform: Affine([1.0 / 3.0, 0.0, 0.0, 1.0 / 3.0, 0.0, 0.0]),
         },
         PaintOp::DrawImage {
             image: checkerboard(false),
@@ -2685,7 +2679,7 @@ fn a_part_and_a_pattern_of_an_image_made_smaller_are_from_its_level() {
             spacing: gfx::SizeF::new(0.0, 0.0),
             repeat_x: true,
             repeat_y: true,
-            transform: Transform::IDENTITY,
+            transform: Affine::IDENTITY,
             filter: FilterQuality::Medium,
             decal: false,
         }),

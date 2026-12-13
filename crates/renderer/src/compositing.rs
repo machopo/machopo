@@ -659,6 +659,8 @@ impl<'a> PropertyTreeManager<'a> {
         self.out.transform.push(TransformNode {
             parent: Some(parent),
             matrix: node.matrix,
+            flattens_inherited_transform: node.flattens_inherited_transform,
+            backface_hidden: node.backface_hidden,
             scroll: self.scrolls.get(&id).copied(),
             sticky,
             fixed: node.fixed,

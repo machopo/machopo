@@ -55,7 +55,7 @@ pub use crate::color_space::{
 };
 pub use crate::variables::StyleVariables;
 
-use gfx::{Color, FillRule, RectF, SizeF, Transform};
+use gfx::{Affine, Color, FillRule, RectF, SizeF, Transform};
 
 pub use crate::path_data::{PathAbsoluter, absolute_path, append_path_data, segment_is_abs};
 
@@ -960,24 +960,36 @@ impl Overflow {
     }
 }
 
-/// One function of `transform` (2D only; Blink's `TransformOperation`
-/// kinds). Percentages in `Translate` are of the reference box
+/// One function of `transform` (2D and 3D; Blink's `TransformOperation`
+/// kinds). Percentages in `Translate`/`Translate3d` are of the reference box
 /// (`transform-box`), resolved when the box is known.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransformOperation {
     Translate(LengthPercentage, LengthPercentage),
+    /// `translate3d(x, y, z)` and `translateZ(z)`: `z` in px.
+    Translate3d(LengthPercentage, LengthPercentage, f32),
     Scale(f32, f32),
+    /// `scale3d(x, y, z)` and `scaleZ(z)`.
+    Scale3d(f32, f32, f32),
     /// `rotate()` and `rotateZ()`, in degrees: kept as an angle, not a
     /// matrix, so that a turn interpolates as a turn.
     Rotate(f32),
+    /// `rotate3d(x, y, z, angle)`, `rotateX(angle)`, `rotateY(angle)`:
+    /// direction vector as written and angle in degrees.
+    Rotate3d(f32, f32, f32, f32),
     /// `skew()`: the x and the y angles in degrees.
     Skew(f32, f32),
     /// `skewX()` and `skewY()`, in degrees: kinds of their own, as each
     /// interpolates only with its own kind (Blink's `kSkewX`, `kSkewY`).
     SkewX(f32),
     SkewY(f32),
+    /// `perspective(<length [0,∞]> | none)`: `None` for `none`, else px `>= 0`.
+    Perspective(Option<f32>),
     /// `matrix(a, b, c, d, e, f)`.
     Matrix([f32; 6]),
+    /// `matrix3d(m11, ..., m44)` in column-major `f64`, boxed to keep
+    /// `TransformOperation` compact.
+    Matrix3d(Box<[f64; 16]>),
     /// `from` `progress` of the way to `to`, two lists that interpolate
     /// as matrices but need the box for them (a percentage): kept until
     /// it is known (Blink's `InterpolatedTransformOperation`).
@@ -989,19 +1001,33 @@ pub enum TransformOperation {
 }
 
 impl TransformOperation {
-    /// The function as a matrix, percentages against `basis` (the
+    /// The function as a 4×4 `f64` matrix, percentages against `basis` (the
     /// reference box's size).
     pub fn matrix(&self, basis: SizeF) -> Transform {
         match *self {
-            Self::Translate(x, y) => {
-                Transform::translate(x.resolve(basis.width), y.resolve(basis.height))
+            Self::Translate(x, y) => Transform::translate(
+                f64::from(x.resolve(basis.width)),
+                f64::from(y.resolve(basis.height)),
+            ),
+            Self::Translate3d(x, y, z) => Transform::translate_3d(
+                f64::from(x.resolve(basis.width)),
+                f64::from(y.resolve(basis.height)),
+                f64::from(z),
+            ),
+            Self::Scale(x, y) => Transform::scale(f64::from(x), f64::from(y)),
+            Self::Scale3d(x, y, z) => Transform::scale_3d(f64::from(x), f64::from(y), f64::from(z)),
+            Self::Rotate(degrees) => Transform::rotate_z(f64::from(degrees)),
+            Self::Rotate3d(x, y, z, degrees) => {
+                Transform::rotate_3d(f64::from(x), f64::from(y), f64::from(z), f64::from(degrees))
             }
-            Self::Scale(x, y) => Transform::scale(x, y),
-            Self::Rotate(degrees) => Transform::rotate(degrees),
-            Self::Skew(x, y) => Transform::skew(x, y),
-            Self::SkewX(x) => Transform::skew(x, 0.0),
-            Self::SkewY(y) => Transform::skew(0.0, y),
-            Self::Matrix(m) => Transform(m),
+            Self::Skew(x, y) => Transform::skew(f64::from(x), f64::from(y)),
+            Self::SkewX(x) => Transform::skew(f64::from(x), 0.0),
+            Self::SkewY(y) => Transform::skew(0.0, f64::from(y)),
+            // CSS Transforms 2 §4.2: lengths < 1px clamp to 1px when computing the matrix.
+            Self::Perspective(None) => Transform::IDENTITY,
+            Self::Perspective(Some(d)) => Transform::perspective(f64::from(d).max(1.0)),
+            Self::Matrix(m) => Transform::from_2d(Affine(m)),
+            Self::Matrix3d(ref m) => Transform(**m),
             Self::Interpolated {
                 ref from,
                 ref to,
@@ -1023,9 +1049,8 @@ impl TransformOperation {
     }
 }
 
-/// `transform`'s functions as one matrix, the first outermost,
-/// percentages against `basis` (the reference box's size): identity for
-/// none.
+/// `transform`'s functions as one 4×4 `f64` matrix, the first outermost,
+/// percentages against `basis` (the reference box's size): identity for none.
 pub fn transform_list_matrix(operations: &[TransformOperation], basis: SizeF) -> Transform {
     operations
         .iter()
@@ -1034,9 +1059,123 @@ pub fn transform_list_matrix(operations: &[TransformOperation], basis: SizeF) ->
         })
 }
 
-/// `transform-origin`'s computed value: the point in the reference box
-/// the transform is about, and a depth that only 3D transforms, which
-/// machopo doesn't have, would use.
+/// `transform`'s functions projected to a 2D affine matrix (for 2D callers such
+/// as SVG gradients).
+pub fn transform_list_affine(operations: &[TransformOperation], basis: SizeF) -> Affine {
+    transform_list_matrix(operations, basis)
+        .to_2d_affine()
+        .unwrap_or(Affine::IDENTITY)
+}
+
+/// `translate` property's computed value (css-transforms 2 §4.1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Translate {
+    pub x: LengthPercentage,
+    pub y: LengthPercentage,
+    /// In px.
+    pub z: f32,
+}
+
+impl Translate {
+    pub const ZERO: Self = Self {
+        x: LengthPercentage::ZERO,
+        y: LengthPercentage::ZERO,
+        z: 0.0,
+    };
+
+    pub fn matrix(self, basis: SizeF) -> Transform {
+        Transform::translate_3d(
+            f64::from(self.x.resolve(basis.width)),
+            f64::from(self.y.resolve(basis.height)),
+            f64::from(self.z),
+        )
+    }
+}
+
+/// `scale` property's computed value (css-transforms 2 §4.1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scale {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Scale {
+    pub const ONE: Self = Self {
+        x: 1.0,
+        y: 1.0,
+        z: 1.0,
+    };
+
+    pub fn matrix(self) -> Transform {
+        Transform::scale_3d(f64::from(self.x), f64::from(self.y), f64::from(self.z))
+    }
+}
+
+/// `rotate` property's computed value (css-transforms 2 §4.1): rotation axis
+/// (`[0, 0, 1]` for 2D / `z`, `[0, 0, 0]` if a zero vector was specified) and
+/// angle in degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rotate {
+    pub axis: [f32; 3],
+    pub angle: f32,
+}
+
+impl Rotate {
+    pub const fn z(angle: f32) -> Self {
+        Self {
+            axis: [0.0, 0.0, 1.0],
+            angle,
+        }
+    }
+
+    pub const fn from_axis_angle(x: f32, y: f32, z: f32, angle: f32) -> Self {
+        Self {
+            axis: [x, y, z],
+            angle,
+        }
+    }
+
+    pub fn matrix(self) -> Transform {
+        Transform::rotate_3d(
+            f64::from(self.axis[0]),
+            f64::from(self.axis[1]),
+            f64::from(self.axis[2]),
+            f64::from(self.angle),
+        )
+    }
+}
+
+/// `backface-visibility` (css-transforms 2 §4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackfaceVisibility {
+    #[default]
+    Visible,
+    Hidden,
+}
+
+/// Individual transform properties (`translate`, `scale`, `rotate`), kept
+/// behind `Option<Arc<_>>` inside [`EffectsData`] so elements without them
+/// incur only 8 bytes (`None`) and zero heap allocation (Blink stores them
+/// behind nullable pointers on its transform group).
+///
+/// Invariant: when all three fields are `None`, `EffectsData::individual_transforms`
+/// is collapsed back to `None` so `has_transform()` and `PartialEq` stay O(1).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct IndividualTransforms {
+    pub translate: Option<Translate>,
+    pub scale: Option<Scale>,
+    pub rotate: Option<Rotate>,
+}
+
+impl IndividualTransforms {
+    pub fn is_empty(&self) -> bool {
+        self.translate.is_none() && self.scale.is_none() && self.rotate.is_none()
+    }
+}
+
+/// `transform-origin`'s computed value: the 3D point in the reference box
+/// the transform is about (`x`, `y` relative to reference box; `z` in px).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TransformOrigin {
     pub x: LengthPercentage,
@@ -3015,8 +3154,12 @@ impl FlexData {
 pub struct EffectsData {
     /// Empty for `none`.
     pub transform: Arc<[TransformOperation]>,
+    /// Individual transform properties (`translate`, `scale`, `rotate`),
+    /// `None` when all three are `none`.
+    pub individual_transforms: Option<Arc<IndividualTransforms>>,
     pub transform_origin: TransformOrigin,
     pub transform_box: TransformBox,
+    pub backface_visibility: BackfaceVisibility,
     /// `box-shadow`, the first on top; empty for `none`.
     pub box_shadow: Arc<[BoxShadow]>,
 }
@@ -3025,13 +3168,22 @@ impl PartialEq for EffectsData {
     fn eq(&self, other: &Self) -> bool {
         let Self {
             transform,
+            individual_transforms,
             transform_origin,
             transform_box,
+            backface_visibility,
             box_shadow,
         } = self;
+        let individual_eq = match (individual_transforms, &other.individual_transforms) {
+            (None, None) => true,
+            (Some(a), Some(b)) => arc_eq(a, b),
+            _ => false,
+        };
         arc_eq(transform, &other.transform)
+            && individual_eq
             && *transform_origin == other.transform_origin
             && *transform_box == other.transform_box
+            && *backface_visibility == other.backface_visibility
             && arc_eq(box_shadow, &other.box_shadow)
     }
 }
@@ -3040,8 +3192,10 @@ impl EffectsData {
     pub fn initial() -> Self {
         Self {
             transform: Arc::new([]),
+            individual_transforms: None,
             transform_origin: TransformOrigin::CENTER,
             transform_box: TransformBox::ViewBox,
+            backface_visibility: BackfaceVisibility::Visible,
             box_shadow: Arc::new([]),
         }
     }
@@ -3122,6 +3276,10 @@ pub struct RareNonInherited {
     pub outline_style: OutlineStyle,
     pub outline_color: StyleColor,
     pub outline_offset: f32,
+    /// `perspective`: `None` for `none`, else px `>= 0` (Blink's rare-non-inherited).
+    pub perspective: Option<f32>,
+    /// `perspective-origin`, initial `50% 50%` (Blink's rare-non-inherited).
+    pub perspective_origin: Position2D,
 }
 
 /// `ComputedStyle`'s font properties, in an `Arc` it shares with its parent
@@ -3713,6 +3871,8 @@ impl ComputedStyle {
                 outline_style: OutlineStyle::Line(BorderStyle::None),
                 outline_color: StyleColor::CurrentColor,
                 outline_offset: 0.0,
+                perspective: None,
+                perspective_origin: Position2D::CENTER,
             }),
         }
     }
@@ -4034,7 +4194,8 @@ impl ComputedStyle {
     /// context.
     pub fn is_stacking_context(&self) -> bool {
         self.opacity < 1.0
-            || !self.effects.transform.is_empty()
+            || self.has_transform()
+            || self.has_perspective()
             || self.rare.clip_path != ClipPath::None
             || !self.rare.filter.is_empty()
             || !self.rare.backdrop_filter.is_empty()
@@ -4236,30 +4397,202 @@ impl ComputedStyle {
         parent.iter().copied().chain([own]).collect()
     }
 
-    /// The `transform` functions as one matrix, the first outermost, the
-    /// percentages against `size`, the reference box's (Blink's
-    /// `ComputedStyle::ApplyTransform` without the transform origin): what
-    /// `getComputedStyle` resolves `transform` to. Identity with no
-    /// transform.
-    pub fn transform_matrix(&self, size: SizeF) -> Transform {
+    /// Whether any transform property (`transform`, `translate`, `scale`,
+    /// `rotate`) is non-`none` (Blink's `ComputedStyle::HasTransform`).
+    pub fn has_transform(&self) -> bool {
+        !self.effects.transform.is_empty() || self.effects.individual_transforms.is_some()
+    }
+
+    /// Whether `perspective` is non-`none` (Blink's `ComputedStyle::HasPerspective`).
+    pub fn has_perspective(&self) -> bool {
+        self.rare.perspective.is_some()
+    }
+
+    /// Whether `backface-visibility` is `hidden`.
+    pub fn backface_hidden(&self) -> bool {
+        self.effects.backface_visibility == BackfaceVisibility::Hidden
+    }
+
+    pub fn translate(&self) -> Option<Translate> {
+        self.effects
+            .individual_transforms
+            .as_deref()
+            .and_then(|t| t.translate)
+    }
+
+    pub fn scale(&self) -> Option<Scale> {
+        self.effects
+            .individual_transforms
+            .as_deref()
+            .and_then(|t| t.scale)
+    }
+
+    pub fn rotate(&self) -> Option<Rotate> {
+        self.effects
+            .individual_transforms
+            .as_deref()
+            .and_then(|t| t.rotate)
+    }
+
+    /// Sets `translate`, collapsing `individual_transforms` back to `None` when
+    /// all three individual properties are `None`.
+    pub fn set_translate(&mut self, value: Option<Translate>) {
+        if self.translate() == value {
+            return;
+        }
+        let effects = self.effects_mut();
+        match value {
+            Some(v) => {
+                Arc::make_mut(
+                    effects
+                        .individual_transforms
+                        .get_or_insert_with(|| Arc::new(IndividualTransforms::default())),
+                )
+                .translate = Some(v);
+            }
+            None => {
+                if let Some(ind) = &mut effects.individual_transforms {
+                    Arc::make_mut(ind).translate = None;
+                    if ind.is_empty() {
+                        effects.individual_transforms = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sets `scale`, collapsing `individual_transforms` back to `None` when
+    /// all three individual properties are `None`.
+    pub fn set_scale(&mut self, value: Option<Scale>) {
+        if self.scale() == value {
+            return;
+        }
+        let effects = self.effects_mut();
+        match value {
+            Some(v) => {
+                Arc::make_mut(
+                    effects
+                        .individual_transforms
+                        .get_or_insert_with(|| Arc::new(IndividualTransforms::default())),
+                )
+                .scale = Some(v);
+            }
+            None => {
+                if let Some(ind) = &mut effects.individual_transforms {
+                    Arc::make_mut(ind).scale = None;
+                    if ind.is_empty() {
+                        effects.individual_transforms = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sets `rotate`, collapsing `individual_transforms` back to `None` when
+    /// all three individual properties are `None`.
+    pub fn set_rotate(&mut self, value: Option<Rotate>) {
+        if self.rotate() == value {
+            return;
+        }
+        let effects = self.effects_mut();
+        match value {
+            Some(v) => {
+                Arc::make_mut(
+                    effects
+                        .individual_transforms
+                        .get_or_insert_with(|| Arc::new(IndividualTransforms::default())),
+                )
+                .rotate = Some(v);
+            }
+            None => {
+                if let Some(ind) = &mut effects.individual_transforms {
+                    Arc::make_mut(ind).rotate = None;
+                    if ind.is_empty() {
+                        effects.individual_transforms = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The `transform` property's functions alone as a 4×4 `f64` matrix
+    /// (excluding `translate`/`scale`/`rotate` and `transform-origin`; Blink's
+    /// `ComputedStyleUtils::ComputedTransform`): what `getComputedStyle(el).transform`
+    /// resolves to. Identity when `transform: none`.
+    pub fn transform_property_matrix(&self, size: SizeF) -> Transform {
         transform_list_matrix(&self.effects.transform, size)
     }
 
-    /// The transform about `transform-origin`, `reference` the reference
-    /// box (`transform-box`) in the coordinates the transform applies in
-    /// (Blink's `ComputedStyle::ApplyTransform` with the origin): what
-    /// pre-paint puts on the element's box. `None` with no transform.
+    /// The `transform` functions alone projected to 2D affine.
+    pub fn transform_affine(&self, size: SizeF) -> Affine {
+        self.transform_property_matrix(size)
+            .to_2d_affine()
+            .unwrap_or(Affine::IDENTITY)
+    }
+
+    /// Combined transform matrix (`translate * rotate * scale * transform`)
+    /// without `transform-origin`, per CSS Transforms 2 §4 (Blink's
+    /// `ComputedStyle::ApplyTransform` with `kExcludeTransformOrigin`).
+    pub fn combined_transform_matrix(&self, size: SizeF) -> Transform {
+        let mut matrix = Transform::IDENTITY;
+        if let Some(ind) = &self.effects.individual_transforms {
+            if let Some(t) = ind.translate {
+                matrix = matrix.then(&t.matrix(size));
+            }
+            if let Some(r) = ind.rotate {
+                matrix = matrix.then(&r.matrix());
+            }
+            if let Some(s) = ind.scale {
+                matrix = matrix.then(&s.matrix());
+            }
+        }
+        if !self.effects.transform.is_empty() {
+            matrix = matrix.then(&transform_list_matrix(&self.effects.transform, size));
+        }
+        matrix
+    }
+
+    /// The combined transform (`translate → rotate → scale → transform`) about
+    /// 3D `transform-origin`, `reference` the reference box (`transform-box`)
+    /// in the coordinates the transform applies in (Blink's
+    /// `ComputedStyle::ApplyTransform` with `kIncludeTransformOrigin`).
+    /// `None` when no transform property is set.
     pub fn transform_about_origin(&self, reference: RectF) -> Option<Transform> {
-        if self.effects.transform.is_empty() {
+        if !self.has_transform() {
             return None;
         }
         let origin = self.effects.transform_origin;
-        let x = reference.x + origin.x.resolve(reference.width);
-        let y = reference.y + origin.y.resolve(reference.height);
+        let ox = f64::from(reference.x) + f64::from(origin.x.resolve(reference.width));
+        let oy = f64::from(reference.y) + f64::from(origin.y.resolve(reference.height));
+        let oz = f64::from(origin.z);
         Some(
-            Transform::translate(x, y)
-                .then(&self.transform_matrix(reference.size()))
-                .then(&Transform::translate(-x, -y)),
+            Transform::translate_3d(ox, oy, oz)
+                .then(&self.combined_transform_matrix(reference.size()))
+                .then(&Transform::translate_3d(-ox, -oy, -oz)),
+        )
+    }
+
+    /// The 2D affine projection of [`Self::transform_about_origin`], or
+    /// `None` when no transform is set or the projection has perspective.
+    pub fn transform_about_origin_affine(&self, reference: RectF) -> Option<Affine> {
+        self.transform_about_origin(reference)?.to_2d_affine()
+    }
+
+    /// The container's `perspective` matrix about `perspective-origin` in the
+    /// border box `reference` (Blink's `ObjectPaintProperties::Perspective`).
+    /// `None` when `perspective: none`.
+    pub fn perspective_matrix(&self, reference: RectF) -> Option<Transform> {
+        let d = self.rare.perspective?;
+        let px = f64::from(reference.x)
+            + f64::from(self.rare.perspective_origin.x.resolve(reference.width));
+        let py = f64::from(reference.y)
+            + f64::from(self.rare.perspective_origin.y.resolve(reference.height));
+        // CSS Transforms 2 §4.2: lengths < 1px clamp to 1px when computing the matrix.
+        let d = f64::from(d).max(1.0);
+        Some(
+            Transform::translate(px, py)
+                .then(&Transform::perspective(d))
+                .then(&Transform::translate(-px, -py)),
         )
     }
 }
@@ -4711,5 +5044,91 @@ mod tests {
                 .rare_inherited
                 .applied_text_decorations
         ));
+    }
+
+    #[test]
+    fn individual_transforms_perspective_and_3d_composition_order() {
+        assert!(
+            std::mem::size_of::<EffectsData>() <= 88,
+            "EffectsData grew to {} bytes",
+            std::mem::size_of::<EffectsData>()
+        );
+        assert!(
+            std::mem::size_of::<TransformOperation>() <= 40,
+            "TransformOperation grew to {} bytes",
+            std::mem::size_of::<TransformOperation>()
+        );
+
+        let base = ComputedStyle::initial();
+        assert!(!base.has_transform());
+        assert!(!base.has_perspective());
+        assert!(!base.backface_hidden());
+        assert!(!base.is_stacking_context());
+
+        // Setting then clearing individual transforms collapses the Arc back to None.
+        let mut s = base.clone();
+        s.set_translate(Some(Translate {
+            x: LengthPercentage::Px(10.0),
+            y: LengthPercentage::Px(20.0),
+            z: 5.0,
+        }));
+        assert!(s.has_transform());
+        assert!(s.is_stacking_context());
+        assert_ne!(base, s);
+        s.set_translate(None);
+        assert!(s.effects.individual_transforms.is_none());
+        assert!(!s.has_transform());
+        assert_eq!(base, s);
+
+        // `perspective` and `backface-visibility` equality & stacking context rules.
+        let mut p = base.clone();
+        p.rare_mut().perspective = Some(500.0);
+        assert!(p.has_perspective());
+        assert!(p.is_stacking_context());
+        assert_ne!(base, p);
+
+        let mut bf = base.clone();
+        bf.effects_mut().backface_visibility = BackfaceVisibility::Hidden;
+        assert!(bf.backface_hidden());
+        assert!(!bf.is_stacking_context());
+        assert_ne!(base, bf);
+
+        // CSS Transforms 2 §4 order: T(origin) * translate * rotate * scale * transform * T(-origin).
+        let mut combo = ComputedStyle::initial();
+        combo.effects_mut().transform_origin = TransformOrigin {
+            x: LengthPercentage::Px(0.0),
+            y: LengthPercentage::Px(0.0),
+            z: 10.0,
+        };
+        combo.set_translate(Some(Translate {
+            x: LengthPercentage::Px(100.0),
+            y: LengthPercentage::Px(0.0),
+            z: 0.0,
+        }));
+        combo.set_rotate(Some(Rotate::z(90.0)));
+        combo.set_scale(Some(Scale {
+            x: 2.0,
+            y: 3.0,
+            z: 1.0,
+        }));
+        combo.effects_mut().transform = Arc::new([TransformOperation::Translate(
+            LengthPercentage::Px(5.0),
+            LengthPercentage::ZERO,
+        )]);
+        let m = combo
+            .transform_about_origin(RectF::new(0.0, 0.0, 100.0, 100.0))
+            .unwrap();
+        // Point (1, 2, 0): -origin -> (1, 2, -10); transform -> (6, 2, -10); scale -> (12, 6, -10);
+        // rotateZ(90) -> (-6, 12, -10); translate -> (94, 12, -10); +origin -> (94, 12, 0).
+        let pt = m.map_point_4d([1.0, 2.0, 0.0, 1.0]);
+        assert!((pt[0] - 94.0).abs() < 1e-6 && (pt[1] - 12.0).abs() < 1e-6 && pt[2].abs() < 1e-6);
+
+        // `perspective: 0px` clamps matrix distance to 1px without modifying the computed value.
+        let mut p0 = ComputedStyle::initial();
+        p0.rare_mut().perspective = Some(0.0);
+        let pm = p0
+            .perspective_matrix(RectF::new(0.0, 0.0, 100.0, 50.0))
+            .unwrap();
+        assert_eq!(pm.rc(3, 2), -1.0);
     }
 }

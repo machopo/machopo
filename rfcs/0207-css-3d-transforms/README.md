@@ -1,7 +1,8 @@
 # RFC 0207：CSS Transforms Level 2 核心（個別變換屬性、3D 變換、透視與 `backface-visibility`）
 
 - 開始日期：2026-12-13
-- 狀態：👍 已接受：2026-12-13
+- 狀態：🚧 已排程：2026-12-13
+- 進度：`progress.md`
 
 ## 摘要
 
@@ -178,7 +179,7 @@
 
 ## 缺點
 
-- `SharedQuadState` 與 `HitTestRegion` 的矩陣由 24 B（6 個 `f32`）增至 64 B（16 個 `f32`），每個 `SharedQuadState` 多 40 B 的 IPC 與記憶體成本（對照 Chromium `viz::SharedQuadState` 本身即攜帶完整 4×4 `gfx::Transform`，屬必要開銷）。
+- `SharedQuadState` 與 `HitTestRegion` 的矩陣由 24 B（6 個 `f32`）增至 128 B（16 個 `f64`，`2-1B`），每個 `SharedQuadState` 多 104 B 的 IPC 與記憶體成本（換取記憶體與線材完全 bit-identical、Viz 3D hit test 保有 `f64` 精度且零額外線材轉換；單幀通常僅數個～數十個 `SharedQuadState`，對本機 IPC 開銷微乎其微）。
 - 凡含透視的 3D 元素都會強制拆成獨立合成層／`RenderSurface`，若單頁有大量各自帶 `perspective()` 的獨立卡片會增加 layer 與 tile 數量（與 Chromium 透視成層行為類似）。
 - 在後續 `preserve-3d` RFC 完成之前，需要多層 3D 立方體或相交 3D 卡片的網頁仍無法使用 `transform-style: preserve-3d`（且 `@supports (transform-style: preserve-3d)` 回傳 `false`）。
 - 4×4 `f64` 矩陣在 `paint`／`compositor` 節點中佔 128 B（較原本 24 B 大），僅影響真正帶有 `TransformNode` 的元素（多數元素無 `TransformNode`）。
@@ -212,13 +213,14 @@
 5. **`3B`（`ComputedStyle` 群組擺放）**：對齊 Blink 的分群原則——`EffectsData` 加入 `backface_visibility`（1 B，吃既有 padding，+0 B）與 `individual_transforms: Option<Arc<IndividualTransforms>>`（+8 B，裝 `translate`/`scale`/`rotate`，未設時零分配，不膨脹只設 `box-shadow` 或 2D `transform` 的元素）；低頻容器屬性 `perspective` 與 `perspective_origin` 放進 `RareNonInherited`（與既有 `rare.filter`／`rare.backdrop_filter` 一致）。不選全部 inline 塞進 `EffectsData` 的 `3A`（會讓 `EffectsData` 從 ~76 B 膨脹至 ~192 B），也不選多拆一層 `Option<Arc<PerspectiveData>>` 的 `3C`。
 6. **`4B`（第 1 階段完整語法解析＋整份完成後合併 `main`）**：第 1 階段即在 `0207` branch 一次完成全部語法解析、計算、CSSOM 與動畫插值（含 `perspective()`、`perspective`、`perspective-origin`、`matrix3d()`），避免兩段切分與過渡期 `getComputedStyle` `matrix3d()` 無法 round-trip 的縫隙，且 WPT `parsing/` 與 `animation/` 可於第 1 階段一次收斂；第 1、2 階段不單獨 stage-merge，待 3 個階段全數完成、rebase 並通過驗收後再整份 fast-forward merge 回 `main`（經核對 [RFC 0203 路線圖](../0203-process-boundary-roadmap/roadmap.md)，與進行中的 IPC 子 RFC 幾無實質邏輯重疊）。不選將 `perspective`/`matrix3d` 切分到第 3 段才開的 `4A`，亦不選未做 GPU 透視就把半成品暴露上 `main` 的做法。
 
+7. **`2-1B`（`protocol::viz` 4×4 線材精度）**：`SharedQuadState::quad_to_target_transform`、`HitTestRegion::transform` 與 `AggregatedHitTestRegion::transform` 直接以 `gfx::Transform`（`[f64; 16]`，128 B）序列化傳輸，直到 Viz 寫入 GPU shader uniform 時才降轉 `f32`。記憶體與 IPC 線材完全一致、無跨行程 `f64 → f32 → f64` 隱性截斷、Viz `HitTestQuery` 3D 射線反投影保有完整 `f64` 精度，且不引入第三種矩陣型別。不選在 serde 邊界轉 `[f32; 16]` 的 `2-1A` 或另建 `Transform4f` 的 `2-1C`。
+8. **`2-2B`（Viz 近平面裁切門檻與透視 `ideal_contents_scale`）**：Viz 齊次近平面裁切採 `w >= 1e-4`（Sutherland-Hodgman 裁成 3～5 頂點凸多邊形後拆為 triangle fan，全部 `w <= 1e-4` 直接丟棄），與 WGSL `f32` 保留 3 個數量級餘裕防 `1 / w` 溢位。`compositor` 遇 `has_perspective()` 時，`ideal_contents_scale` 與 `RenderSurface` scale 一律直接退回 `device_scale_factor`（對齊 Chromium `ComputeTransform2dScaleComponents` 預設 fallback），徹底防禦近相機 tile 爆炸，並避免 machopo 現行 `clears_like()` 精確相等檢查在 3D 透視動畫期間每幀失效重 raster。不選每幀依投影邊長重算 scale 的 `2-2A`（未來若補齊 raster scale 遲滯鎖定再評估超採樣）。
+
 ## 待決定
 
-第 1 階段開始前無待決事項。進入第 2、3 階段前須確認以下細項：
+第 1、2 階段皆已無待決事項。第 3 階段實作核對細節（無設計分歧，依規範與 WPT 實測對齊 Chrome）：
 
-1. **第 2 階段（`protocol::viz` 4×4 線材精度）**：`SharedQuadState::quad_to_target_transform` 與 `HitTestRegion::transform` 的線材型別採 `[f32; 16]`（64 B，對齊 Chromium `gfx.mojom.Transform`）還是 `[f64; 16]`（128 B）。
-2. **第 2 階段（Viz 近平面裁切門檻與透視 raster scale 防禦）**：齊次近平面裁切 `w = ε` 的數值（例如 `1e-4`）、以及 `compositor` 遇透視矩陣時 `ideal_contents_scale` 的估計演算法與上下限夾限（防單層爆出過多 tile 觸發記憶體上限）。
-3. **第 1／3 階段實作核對細節（依規範與 WPT 實測對齊 Chrome）**：`perspective: 0px`／`perspective(0px)` 計算矩陣時的夾限下界（依 WPT `perspective-001` 與 Chrome 實測確認，免額外選項分歧）。
+1. **`perspective: 0px`／`perspective(0px)` 矩陣夾限下界**：依 WPT `perspective-001` 與 Chrome 實測確認（目前第 1 階段採 `d.max(1.0)`）。
 
 ## 之後的可能
 

@@ -1622,8 +1622,14 @@ mod tests {
     #[test]
     fn the_biggest_angle_is_whole_turns() {
         assert_eq!(MAX_ANGLE % 360.0, 0.0);
-        assert_eq!(gfx::Transform::rotate(MAX_ANGLE), gfx::Transform::IDENTITY);
-        assert_eq!(gfx::Transform::rotate(-MAX_ANGLE), gfx::Transform::IDENTITY);
+        assert_eq!(
+            gfx::Transform::rotate(f64::from(MAX_ANGLE)),
+            gfx::Transform::IDENTITY
+        );
+        assert_eq!(
+            gfx::Transform::rotate(f64::from(-MAX_ANGLE)),
+            gfx::Transform::IDENTITY
+        );
         let mut written = String::new();
         write_number(&mut written, MAX_ANGLE.into());
         assert_eq!(written, "2.86708e+15");

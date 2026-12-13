@@ -526,7 +526,7 @@ fn rect(r: RectF) -> Rect {
     )
 }
 
-fn affine(t: &gfx::Transform) -> Affine {
+fn affine(t: &gfx::Affine) -> Affine {
     Affine::new(t.0.map(f64::from))
 }
 

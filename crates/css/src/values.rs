@@ -330,6 +330,17 @@ impl Length {
         }
     }
 
+    /// Whether this is literally `0px` (including bare `0` parsed as `0px`).
+    pub(crate) fn is_zero_px(&self) -> bool {
+        matches!(
+            self,
+            Self::Dimension {
+                value: 0.0,
+                unit: LengthUnit::Px,
+            }
+        )
+    }
+
     /// In px, as a computed value holds it: within
     /// [`computed_style::clamp_css_length`]'s range (Blink's
     /// `ClampToCSSLengthRange`, as it computes a length).
@@ -397,6 +408,11 @@ pub enum LengthPercentage {
 }
 
 impl LengthPercentage {
+    /// Whether this is literally `0px` (not `0%` or `0em`).
+    pub(crate) fn is_zero_px(&self) -> bool {
+        matches!(self, Self::Length(length) if length.is_zero_px())
+    }
+
     /// Computed: the length and the percentage each in
     /// [`computed_style::clamp_css_length`]'s range.
     pub(crate) fn compute(&self, cx: &ComputeContext) -> ComputedLengthPercentage {

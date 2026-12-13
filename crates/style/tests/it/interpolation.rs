@@ -657,7 +657,7 @@ fn transforms_wait_for_the_box() {
     );
     let mut out = a.clone();
     interpolate(id("transform"), &a, &b, 0.5, &mut out);
-    let on = |w: f32, h: f32| out.transform_matrix(gfx::SizeF::new(w, h)).0;
+    let on = |w: f32, h: f32| out.transform_affine(gfx::SizeF::new(w, h)).0;
     // Halfway from 50px across to twice the size, and from 100px across.
     assert_eq!(on(100.0, 10.0), [1.5, 0.0, 0.0, 1.5, 25.0, 0.0]);
     assert_eq!(on(200.0, 10.0), [1.5, 0.0, 0.0, 1.5, 50.0, 0.0]);
@@ -678,6 +678,83 @@ fn transform_origins() {
         &[(0.5, "calc(10% + 5px) 50%")],
     );
     assert!(!interpolates("transform-box", "border-box", "fill-box"));
+}
+
+#[test]
+fn transforms_3d_individual_and_perspective() {
+    // Individual `translate`, `scale`, `rotate` interpolate against `none`
+    // using identity padding.
+    assert_at(
+        "translate",
+        "none",
+        "10px 20px 30px",
+        &[(0.5, "5px 10px 15px")],
+    );
+    assert_at("scale", "none", "3 5 7", &[(0.5, "2 3 4")]);
+    assert_at("rotate", "none", "x 90deg", &[(0.5, "x 45deg")]);
+    // Zero-angle adopts the other axis and interpolates linearly, preserving
+    // multi-turn revolutions that quaternion slerp would collapse.
+    assert_at("rotate", "0deg", "y 90deg", &[(0.5, "y 45deg")]);
+    assert_at("rotate", "0deg", "y 720deg", &[(0.5, "y 360deg")]);
+    assert_at("rotate", "0deg", "720deg", &[(0.5, "360deg")]);
+    assert_at(
+        "transform",
+        "rotateX(0deg)",
+        "rotateY(270deg)",
+        &[(0.5, "rotate3d(0, 1, 0, 135deg)")],
+    );
+    // `none` to non-unit axis normalizes the axis during interpolation.
+    assert_at(
+        "rotate",
+        "none",
+        "3 4 0 180deg",
+        &[(0.5, "0.6 0.8 0 90deg")],
+    );
+    // Cross-axis 3D rotations interpolate via quaternion slerp.
+    assert!(interpolates("rotate", "x 90deg", "y 90deg"));
+    assert_at(
+        "transform",
+        "rotateX(0deg)",
+        "rotateY(90deg)",
+        &[(0.5, "rotate3d(0, 1, 0, 45deg)")],
+    );
+    assert_at(
+        "transform",
+        "translateX(10px)",
+        "translate3d(20px, 30px, 40px)",
+        &[(0.5, "translate3d(15px, 15px, 20px)")],
+    );
+    assert_at(
+        "transform",
+        "scale(2)",
+        "scale3d(4, 6, 3)",
+        &[(0.5, "scale3d(3, 4, 2)")],
+    );
+    // `perspective()` function interpolates in 1/d space (`none` is 0, and
+    // extrapolation past infinity clamps to `perspective(none)`).
+    assert_at(
+        "transform",
+        "perspective(400px)",
+        "perspective(none)",
+        &[(0.5, "perspective(800px)")],
+    );
+    assert_at(
+        "transform",
+        "perspective(400px)",
+        "perspective(500px)",
+        &[(6.0, "perspective(none)")],
+    );
+    // `perspective` property interpolates linearly in length and is discrete
+    // against `none`.
+    assert_at("perspective", "400px", "600px", &[(0.5, "500px")]);
+    assert!(!interpolates("perspective", "none", "500px"));
+    assert_at(
+        "perspective-origin",
+        "0 0",
+        "100% 20px",
+        &[(0.5, "50% 10px")],
+    );
+    assert!(!interpolates("backface-visibility", "visible", "hidden"));
 }
 
 #[test]

@@ -10,7 +10,7 @@
 //! nothing, but its ancestors' do, as in Blink, which walks the elements
 //! and takes each one's transform from its layout object if it has one.
 
-use gfx::{NodeId, Path, PointF, RectF, SvgGeometry, SvgTextChar, Transform};
+use gfx::{Affine, NodeId, Path, PointF, RectF, SvgGeometry, SvgTextChar, Transform};
 
 use crate::geometry::{Mapping, ScrollOffsets, box_to_viewport};
 use crate::svg_dom::{SvgElement, SvgName};
@@ -28,7 +28,7 @@ struct Found<'a, 'd, 'gc> {
     /// The SVG elements from the outermost `<svg>` down to the element.
     path: Vec<SvgElement<'d, 'gc>>,
     /// Each one's own transform, what `getCTM()` multiplies.
-    locals: Vec<Transform>,
+    locals: Vec<Affine>,
     /// How far the layout goes down the path.
     at: Laid<'a>,
     /// Whether it is in a hidden container.
@@ -57,8 +57,8 @@ fn find<'a, 'd, 'gc>(
         .and_then(|(fragment, mapping)| Some((fragment, fragment.svg.as_deref()?, mapping)));
     let (fragment, svg, mapping) = found?;
     let (b, p) = (&fragment.border, &fragment.padding);
-    let to_content = Transform::translate(b.left + p.left, b.top + p.top);
-    let content_box = mapping.to_root.then(&to_content);
+    let to_content = Transform::translate(f64::from(b.left + p.left), f64::from(b.top + p.top));
+    let content_box = mapping.space.to_root.then(&to_content);
 
     let mut locals = vec![svg.content_transform];
     let mut at = Laid::Root(&svg.children);
@@ -95,7 +95,7 @@ fn find<'a, 'd, 'gc>(
             // A `<use>`'s `x` and `y` place its copy, not itself.
             Laid::Node(node) if element.svg_name() == Some(SvgName::Use) => node.transform,
             Laid::Node(node) => node.transform.then(&node.content_transform),
-            _ => Transform::IDENTITY,
+            _ => Affine::IDENTITY,
         });
     }
 
@@ -167,7 +167,7 @@ fn geometry_of(found: Found<'_, '_, '_>, element: SvgElement<'_, '_>) -> SvgGeom
 
     // To the nearest viewport: up to and including the first `<svg>` or
     // `<symbol>` around it.
-    let mut ctm = Transform::IDENTITY;
+    let mut ctm = Affine::IDENTITY;
     // The outermost, the path's last, is the `<svg>` in the HTML: not a
     // viewport to stop at.
     let outermost = path.len().saturating_sub(1);
@@ -177,9 +177,9 @@ fn geometry_of(found: Found<'_, '_, '_>, element: SvgElement<'_, '_>) -> SvgGeom
             break;
         }
     }
-    let to_root = locals
-        .iter()
-        .fold(content_box, |matrix, local| matrix.then(local));
+    let to_root = locals.iter().fold(content_box, |matrix, local| {
+        matrix.then(&Transform::from_2d(*local))
+    });
 
     let is_use = element.svg_name() == Some(SvgName::Use);
     let bbox = match at {
@@ -189,10 +189,24 @@ fn geometry_of(found: Found<'_, '_, '_>, element: SvgElement<'_, '_>) -> SvgGeom
         Laid::InText(text) => text_bbox(text, element),
     };
     let rendered = path.len() > 1 && !matches!(at, Laid::None);
+    let to_root_2d = to_root.to_2d_affine().unwrap_or_else(|| {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "SVG getScreenCTM returns a 2D f32 affine matrix; perspective entries are dropped when projecting to 2D"
+        )]
+        Affine([
+            to_root.0[0] as f32,
+            to_root.0[1] as f32,
+            to_root.0[4] as f32,
+            to_root.0[5] as f32,
+            to_root.0[12] as f32,
+            to_root.0[13] as f32,
+        ])
+    });
     SvgGeometry {
         bbox: bbox.unwrap_or_default(),
         ctm,
-        screen_ctm: Transform::translate(-scrolled.x, -scrolled.y).then(&to_root),
+        screen_ctm: Affine::translate(-scrolled.x, -scrolled.y).then(&to_root_2d),
         client_rect: (rendered && !hidden).then(|| {
             let rect = to_root.map_rect(bbox.unwrap_or_default());
             rect.offset(-scrolled.x, -scrolled.y)

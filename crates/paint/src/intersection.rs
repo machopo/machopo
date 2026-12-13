@@ -314,6 +314,7 @@ struct Mapper<'a> {
     viewport: SizeF,
     implicit: ImplicitRoot,
     to_root: Vec<gfx::Transform>,
+    backface_culled: Vec<bool>,
     /// The clips that are scroll containers' (the viewports of child
     /// frames' too): what a scroll margin grows.
     scroll_clips: HashSet<ClipNodeId>,
@@ -321,12 +322,15 @@ struct Mapper<'a> {
 
 impl<'a> Mapper<'a> {
     fn new(pre: &'a PrePaint, document: NodeId, viewport: SizeF) -> Self {
+        let to_root = pre.trees.to_root();
+        let backface_culled = pre.trees.backface_culled(&to_root);
         Self {
             pre,
             document,
             viewport,
             implicit: ImplicitRoot::Viewport,
-            to_root: pre.trees.to_root(),
+            to_root,
+            backface_culled,
             scroll_clips: pre
                 .trees
                 .scroll
@@ -365,10 +369,15 @@ impl<'a> Mapper<'a> {
     /// transform on the way can't be undone.
     fn to_space(&self, rect: RectF, space: TransformNodeId) -> Option<RectF> {
         let scroll = self.scroll(space);
+        let shifted = rect.offset(scroll.x, scroll.y);
+        if let Some(inv) = self.to_root[space.0].inverse() {
+            return Some(inv.map_rect(shifted));
+        }
         Some(
             self.to_root[space.0]
+                .to_2d_affine()?
                 .inverse()?
-                .map_rect(rect.offset(scroll.x, scroll.y)),
+                .map_rect(shifted),
         )
     }
 
@@ -394,8 +403,12 @@ impl<'a> Mapper<'a> {
         if space == to {
             return Some(rect);
         }
-        let matrix = self.to_root[to.0].inverse()?.then(&self.to_root[space.0]);
-        Some(matrix.map_rect(rect))
+        if let Some(inv_to) = self.to_root[to.0].inverse() {
+            return Some(inv_to.then(&self.to_root[space.0]).map_rect(rect));
+        }
+        let inv_to = self.to_root[to.0].to_2d_affine()?.inverse()?;
+        let src = self.to_root[space.0].to_2d_affine()?;
+        Some(inv_to.then(&src).map_rect(rect))
     }
 
     fn geometry(
@@ -492,9 +505,13 @@ impl<'a> Mapper<'a> {
     /// is (Blink's `LayoutObject::HasDistortingVisualEffects`): under an
     /// opacity below 1 or a filter, its own or around it, in any frame; or
     /// mapped to the main frame by more than a translation and a scale up
-    /// by the same amount on both axes. (machopo's transforms are all 2D, so
-    /// Blink's check that it is in the main frame's plane always holds.)
+    /// Whether what is in `state` is distorted by effects, 3D/perspective
+    /// transforms, non-uniform/downward scale, or hidden back face
+    /// (IntersectionObserver v2 `ComputeIsVisible`).
     fn distorted(&self, state: PropertyTreeState) -> bool {
+        if self.backface_culled[state.transform.0] {
+            return true;
+        }
         let trees = &self.pre.trees;
         let mut effect = Some(state.effect);
         while let Some(id) = effect {
@@ -504,7 +521,11 @@ impl<'a> Mapper<'a> {
             }
             effect = node.parent;
         }
-        let [scale_x, skew_y, skew_x, scale_y, ..] = self.to_root[state.transform.0].0;
+        let m = &self.to_root[state.transform.0];
+        if !m.is_2d() {
+            return true;
+        }
+        let (scale_x, skew_y, skew_x, scale_y) = (m.0[0], m.0[1], m.0[4], m.0[5]);
         !(skew_x == 0.0 && skew_y == 0.0 && scale_x >= 1.0 && scale_x == scale_y)
     }
 

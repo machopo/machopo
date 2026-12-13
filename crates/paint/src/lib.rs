@@ -60,8 +60,8 @@ use computed_style::{
     OutlineStyle, Overflow, Sides, TableDisplay,
 };
 use gfx::{
-    Color, ImageData, NodeId, NodeIdHashMap, NodeIdHashSet, Path, PointF, RRectF, RectF, SizeF,
-    Transform,
+    Affine, Color, ImageData, NodeId, NodeIdHashMap, NodeIdHashSet, Path, PointF, RRectF, RectF,
+    SizeF, Transform,
 };
 use layout::{
     BoxFragment, BoxRole, CollapsedBorders, FOCUS_RING_WIDTH, InlineBoxFragment, LineEndKind,
@@ -429,6 +429,7 @@ pub(crate) struct EffectSpec {
 struct WalkInputs {
     offset: PointF,
     parent: PropertyTreeState,
+    flatten_inherited: bool,
     /// For an out-of-flow box, the effect it is under in its parent.
     out_of_flow_effect: Option<EffectNodeId>,
     parent_scroll: Option<ScrollNodeId>,
@@ -525,14 +526,12 @@ impl PrePaint {
             point.x + frame.viewport_scroll.x,
             point.y + frame.viewport_scroll.y,
         );
-        Some(self.trees.to_root()[frame.state.transform.0].map_point(in_document))
+        self.trees.to_root()[frame.state.transform.0].map_point_2d(in_document)
     }
 
     pub fn point_in_child_frame(&self, iframe: NodeId, point: PointF) -> Option<PointF> {
         let frame = self.child_frames.get(&iframe)?;
-        let in_document = self.trees.to_root()[frame.state.transform.0]
-            .inverse()?
-            .map_point(point);
+        let in_document = self.trees.to_root()[frame.state.transform.0].project_point_2d(point)?;
         Some(PointF::new(
             in_document.x - frame.viewport_scroll.x,
             in_document.y - frame.viewport_scroll.y,
@@ -677,6 +676,7 @@ fn pre_paint_tree(
         old_root.as_ref(),
         PointF::new(0.0, 0.0),
         PropertyTreeState::ROOT,
+        true,
         None,
         &context,
     );
@@ -733,11 +733,27 @@ impl PrePaint {
         matrix: Transform,
         fixed: bool,
     ) -> TransformNodeId {
+        self.transform_node_3d(key, parent, matrix, true, false, fixed)
+    }
+
+    /// [`Self::transform_node`] with a full 4×4 matrix, flattening flag, and
+    /// `backface-visibility: hidden` bit.
+    fn transform_node_3d(
+        &mut self,
+        key: Option<NodeKey>,
+        parent: TransformNodeId,
+        matrix: Transform,
+        flattens_inherited_transform: bool,
+        backface_hidden: bool,
+        fixed: bool,
+    ) -> TransformNodeId {
         let place = self.ids.transform.give(key, Some(parent.0));
         self.walking.push(NodePlace::Transform(place));
         let node = TransformNode {
             parent: Some(parent),
             matrix,
+            flattens_inherited_transform,
+            backface_hidden,
             fixed,
             sticky: None,
         };
@@ -791,7 +807,7 @@ impl PrePaint {
         parent: ClipNodeId,
         transform: TransformNodeId,
         paths: &[Path],
-        at: Transform,
+        at: Affine,
     ) -> ClipNodeId {
         let paths: Arc<[Path]> = paths
             .iter()
@@ -941,7 +957,8 @@ impl PrePaint {
                     .unwrap_or(PointF::new(0.0, 0.0)),
             );
             let translation = node.scroll_translation;
-            self.trees.transform[translation.0].matrix = Transform::translate(-at.x, -at.y);
+            self.trees.transform[translation.0].matrix =
+                Transform::translate(f64::from(-at.x), f64::from(-at.y));
         }
     }
 
@@ -959,7 +976,10 @@ impl PrePaint {
                 let (key, at) = (*key, *at);
                 let by = sticky.offsets.get(&key).copied().unwrap_or_default();
                 let snapped = |at: f32, by: f32| snap_to(at + by, dsf) - snap_to(at, dsf);
-                node.matrix = Transform::translate(snapped(at.x, by.x), snapped(at.y, by.y));
+                node.matrix = Transform::translate(
+                    f64::from(snapped(at.x, by.x)),
+                    f64::from(snapped(at.y, by.y)),
+                );
             }
         }
     }
@@ -996,7 +1016,7 @@ impl PrePaint {
             // origin.
             if composited.contains(&node.element) {
                 trees.transform[node.scroll_translation.0].matrix =
-                    Transform::translate(node.origin.x, node.origin.y);
+                    Transform::translate(f64::from(node.origin.x), f64::from(node.origin.y));
             }
         }
         // The sticky boxes the compositor moves as their scrollports
@@ -1058,15 +1078,22 @@ impl PrePaint {
 #[cfg(debug_assertions)]
 type Resolved = (
     Transform,
+    bool,
     Vec<(Option<RRectF>, Transform)>,
     Vec<(f32, Option<compositor_paint::ImageFilter>, Transform, usize)>,
 );
 
 #[cfg(debug_assertions)]
 impl PrePaint {
-    fn resolve(&self, to_root: &[Transform], state: PropertyTreeState) -> Resolved {
+    fn resolve(
+        &self,
+        to_root: &[Transform],
+        backface_culled: &[bool],
+        state: PropertyTreeState,
+    ) -> Resolved {
         (
             to_root[state.transform.0],
+            backface_culled[state.transform.0],
             self.trees
                 .clip_chain(state.clip)
                 .into_iter()
@@ -1095,6 +1122,7 @@ impl PrePaint {
     fn resolve_scroll(
         &self,
         to_root: &[Transform],
+        backface_culled: &[bool],
         id: ScrollNodeId,
     ) -> (ScrollNode, Resolved, Resolved, Option<NodeId>) {
         let node = self.trees.scroll(id);
@@ -1119,8 +1147,8 @@ impl PrePaint {
         };
         (
             data,
-            self.resolve(to_root, outside),
-            self.resolve(to_root, inside),
+            self.resolve(to_root, backface_culled, outside),
+            self.resolve(to_root, backface_culled, inside),
             node.parent.map(|parent| self.trees.scroll(parent).element),
         )
     }
@@ -1131,6 +1159,10 @@ impl PrePaint {
     /// and the scroll nodes. For debug builds' checks.
     pub fn assert_resolves_as(&self, other: &PrePaint) {
         let (to_root, other_to_root) = (self.trees.to_root(), other.trees.to_root());
+        let (culled, other_culled) = (
+            self.trees.backface_culled(&to_root),
+            other.trees.backface_culled(&other_to_root),
+        );
         assert_eq!(self.records.len(), other.records.len(), "fragments");
         assert_eq!(
             self.out_of_flow_effects.len(),
@@ -1142,18 +1174,20 @@ impl PrePaint {
             let theirs = other.records[fragment].properties;
             assert_eq!(properties.offset, theirs.offset);
             assert_eq!(
-                self.resolve(&to_root, properties.local),
-                other.resolve(&other_to_root, theirs.local)
+                self.resolve(&to_root, &culled, properties.local),
+                other.resolve(&other_to_root, &other_culled, theirs.local)
             );
             assert_eq!(
-                self.resolve(&to_root, properties.contents),
-                other.resolve(&other_to_root, theirs.contents)
+                self.resolve(&to_root, &culled, properties.contents),
+                other.resolve(&other_to_root, &other_culled, theirs.contents)
             );
             assert_eq!(
-                properties.scroll.map(|s| self.resolve_scroll(&to_root, s)),
+                properties
+                    .scroll
+                    .map(|s| self.resolve_scroll(&to_root, &culled, s)),
                 theirs
                     .scroll
-                    .map(|s| other.resolve_scroll(&other_to_root, s))
+                    .map(|s| other.resolve_scroll(&other_to_root, &other_culled, s))
             );
         }
         assert_eq!(
@@ -1163,8 +1197,8 @@ impl PrePaint {
         );
         for (node, state) in self.svg_states.iter() {
             assert_eq!(
-                self.resolve(&to_root, *state),
-                other.resolve(&other_to_root, other.svg_states[node])
+                self.resolve(&to_root, &culled, *state),
+                other.resolve(&other_to_root, &other_culled, other.svg_states[node])
             );
         }
         assert_eq!(
@@ -1177,26 +1211,55 @@ impl PrePaint {
             assert_eq!(frame.viewport_scroll, theirs.viewport_scroll);
             assert_eq!(frame.document_size, theirs.document_size);
             assert_eq!(
-                self.resolve(&to_root, frame.state),
-                other.resolve(&other_to_root, theirs.state)
+                self.resolve(&to_root, &culled, frame.state),
+                other.resolve(&other_to_root, &other_culled, theirs.state)
             );
             assert_eq!(
-                self.resolve_scroll(&to_root, frame.scroll),
-                other.resolve_scroll(&other_to_root, theirs.scroll)
+                self.resolve_scroll(&to_root, &culled, frame.scroll),
+                other.resolve_scroll(&other_to_root, &other_culled, theirs.scroll)
             );
         }
-        let scrolls = |pre: &PrePaint, to_root: &[Transform]| {
+        let scrolls = |pre: &PrePaint, to_root: &[Transform], culled: &[bool]| {
             pre.trees
                 .scroll_nodes()
-                .map(|(id, _)| format!("{:?}", pre.resolve_scroll(to_root, id)))
+                .map(|(id, _)| format!("{:?}", pre.resolve_scroll(to_root, culled, id)))
                 .collect::<std::collections::BTreeSet<_>>()
         };
         assert_eq!(
-            scrolls(self, &to_root),
-            scrolls(other, &other_to_root),
+            scrolls(self, &to_root, &culled),
+            scrolls(other, &other_to_root, &other_culled),
             "scroll nodes"
         );
     }
+}
+
+/// 2D affine projection used by 2D display-list rasterization; drops the
+/// perspective row after normalizing by `w` when the 4×4 matrix is
+/// non-affine.
+fn project_2d_affine(matrix: &Transform) -> Affine {
+    if let Some(affine) = matrix.to_2d_affine() {
+        return affine;
+    }
+    let m = &matrix.0;
+    if m[15] > 0.0 && m[15].is_finite() {
+        let inv_w = 1.0 / m[15];
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "2D raster fallback projects f64 entries into f32 affine coefficients"
+        )]
+        let projected = Affine([
+            (m[0] * inv_w) as f32,
+            (m[1] * inv_w) as f32,
+            (m[4] * inv_w) as f32,
+            (m[5] * inv_w) as f32,
+            (m[12] * inv_w) as f32,
+            (m[13] * inv_w) as f32,
+        ]);
+        if projected.0.iter().all(|v| v.is_finite()) {
+            return projected;
+        }
+    }
+    Affine::IDENTITY
 }
 
 /// Puts `node` at `place` in `nodes`, at the end if it is the length.
@@ -1221,6 +1284,7 @@ impl PrePaint {
         old: Option<&Arc<BoxFragment>>,
         offset: PointF,
         parent: PropertyTreeState,
+        flatten_inherited: bool,
         parent_scroll: Option<ScrollNodeId>,
         context: &WalkContext<'_>,
     ) -> bool {
@@ -1238,6 +1302,7 @@ impl PrePaint {
         let inputs = WalkInputs {
             offset,
             parent,
+            flatten_inherited,
             out_of_flow_effect,
             parent_scroll,
             frame: context.frame,
@@ -1278,7 +1343,7 @@ impl PrePaint {
         // content hangs before that viewport's scroll, and its offset
         // is from the viewport's origin, as
         // layout laid it out against the `LayoutView`.
-        let (parent, parent_scroll, offset) = if fragment.fixed_to_viewport {
+        let (parent, parent_scroll, offset, flatten_inherited) = if fragment.fixed_to_viewport {
             let mut state = context.fixed;
             if context.frame.is_none() {
                 // The main frame: the compositor scrolls its viewport with
@@ -1290,9 +1355,9 @@ impl PrePaint {
                     true,
                 );
             }
-            (state, context.fixed_scroll, offset)
+            (state, context.fixed_scroll, offset, true)
         } else {
-            (parent, parent_scroll, offset)
+            (parent, parent_scroll, offset, flatten_inherited)
         };
         let parent = PropertyTreeState {
             effect: out_of_flow_effect.unwrap_or(parent.effect),
@@ -1337,13 +1402,36 @@ impl PrePaint {
         };
         let mut local = parent;
         let mut offset = offset;
-        if let Some(transform) = layout::box_transform(fragment) {
+        let mut local_flatten = flatten_inherited;
+        let own_transform = layout::box_transform(fragment);
+        let backface_hidden = style.backface_hidden();
+        if let Some(transform) = own_transform {
             // Into the box's own space, whose origin is its border box's:
-            // the box's position, then its transform (about its center).
-            let matrix = Transform::translate(offset.x, offset.y).then(&transform);
-            local.transform =
-                self.transform_node(key(NodeRole::Transform), parent.transform, matrix, false);
+            // the box's position, then its combined 4×4 transform.
+            let matrix =
+                Transform::translate(f64::from(offset.x), f64::from(offset.y)).then(&transform);
+            local.transform = self.transform_node_3d(
+                key(NodeRole::Transform),
+                parent.transform,
+                matrix,
+                flatten_inherited,
+                backface_hidden,
+                false,
+            );
             offset = PointF::new(0.0, 0.0);
+            local_flatten = true;
+        } else if backface_hidden {
+            // `backface-visibility: hidden` without an own transform still
+            // needs a transform node so culling tracks its accumulated matrix
+            // (Blink's `PaintPropertyTreeBuilder::NeedsTransform`).
+            local.transform = self.transform_node_3d(
+                key(NodeRole::Transform),
+                parent.transform,
+                Transform::IDENTITY,
+                flatten_inherited,
+                true,
+                false,
+            );
         }
         // `clip` and `clip-path` cut the box and all in it: a rect, and
         // a path in its bounds. (A fixed box inside that no box contains
@@ -1358,7 +1446,7 @@ impl PrePaint {
             );
         }
         if let Some(clip_path) = &fragment.clip_path {
-            let at = Transform::translate(offset.x, offset.y);
+            let at = Affine::translate(offset.x, offset.y);
             for (i, paths) in clip_path.iter().enumerate() {
                 local.clip = self.clip_paths_node(
                     key(NodeRole::ClipPath(i)),
@@ -1422,7 +1510,28 @@ impl PrePaint {
             );
         }
         let mut contents = local;
+        let mut contents_flatten = local_flatten;
         let mut scroll_node = parent_scroll;
+        let perspective = layout::box_perspective(fragment);
+        if let Some(perspective) = perspective {
+            let matrix = if offset.x != 0.0 || offset.y != 0.0 {
+                let (ox, oy) = (f64::from(offset.x), f64::from(offset.y));
+                Transform::translate(ox, oy)
+                    .then(&perspective)
+                    .then(&Transform::translate(-ox, -oy))
+            } else {
+                perspective
+            };
+            contents.transform = self.transform_node_3d(
+                key(NodeRole::Perspective),
+                local.transform,
+                matrix,
+                true,
+                false,
+                false,
+            );
+            contents_flatten = false;
+        }
         // An `<svg>` clips its content to its content box, its viewport,
         // and doesn't scroll (Chrome's `LayoutSVGRoot`).
         if layout::clips_content(style) && fragment.svg.is_some() {
@@ -1495,14 +1604,22 @@ impl PrePaint {
                     .get(&element)
                     .copied()
                     .unwrap_or(PointF::new(0.0, 0.0));
-                let translation = Transform::translate(-snap_to(at.x, dsf), -snap_to(at.y, dsf));
+                let translation = Transform::translate(
+                    f64::from(-snap_to(at.x, dsf)),
+                    f64::from(-snap_to(at.y, dsf)),
+                );
                 let overflow = layout::scrollable_overflow(fragment);
-                contents.transform = self.transform_node(
+                contents.transform = self.transform_node_3d(
                     key(NodeRole::ScrollTranslation),
-                    local.transform,
+                    contents.transform,
                     translation,
+                    contents_flatten,
+                    false,
                     false,
                 );
+                if perspective.is_none() {
+                    contents_flatten = true;
+                }
                 scroll_node = Some(self.scroll_node(
                     key(NodeRole::Scroll),
                     ScrollNode {
@@ -1569,6 +1686,9 @@ impl PrePaint {
                 content,
             );
         }
+        if perspective.is_none() && layout::clips_content(style) {
+            contents_flatten = true;
+        }
         let properties = FragmentProperties {
             offset,
             local,
@@ -1576,8 +1696,15 @@ impl PrePaint {
             scroll: scroll_node,
         };
         self.walk_svg(fragment, offset, contents, context.frame);
-        let mut frames_below =
-            self.walk_children(fragment, old, offset, contents, scroll_node, context);
+        let mut frames_below = self.walk_children(
+            fragment,
+            old,
+            offset,
+            contents,
+            contents_flatten,
+            scroll_node,
+            context,
+        );
         if let Some(frame) = fragment.node.and_then(|n| context.child_frames.get(&n)) {
             self.walk_child_frame(fragment, offset, contents, scroll_node, context, frame);
             frames_below = true;
@@ -1606,12 +1733,17 @@ impl PrePaint {
     /// are gone, with all in them: let go of first, for their nodes' owners
     /// in the new children to take again. Returns whether an iframe in
     /// them has a child frame.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pre-paint recursive child walk carries parent tree state and flattening flag"
+    )]
     fn walk_children(
         &mut self,
         fragment: &BoxFragment,
         old: Option<&Arc<BoxFragment>>,
         offset: PointF,
         contents: PropertyTreeState,
+        contents_flatten: bool,
         scroll_node: Option<ScrollNodeId>,
         context: &WalkContext<'_>,
     ) -> bool {
@@ -1701,6 +1833,7 @@ impl PrePaint {
                 old,
                 at,
                 contents,
+                contents_flatten,
                 scroll_node,
                 context,
             );
@@ -1753,7 +1886,10 @@ impl PrePaint {
         let origin = self.transform_node(
             key(NodeRole::FrameOrigin),
             contents.transform,
-            Transform::translate(snap_to(content_box.x, dsf), snap_to(content_box.y, dsf)),
+            Transform::translate(
+                f64::from(snap_to(content_box.x, dsf)),
+                f64::from(snap_to(content_box.y, dsf)),
+            ),
             false,
         );
         state.effect = self.effect_node(
@@ -1778,7 +1914,7 @@ impl PrePaint {
         state.transform = self.transform_node(
             key(NodeRole::FrameScrollTranslation),
             origin,
-            Transform::translate(-viewport_scroll.x, -viewport_scroll.y),
+            Transform::translate(f64::from(-viewport_scroll.x), f64::from(-viewport_scroll.y)),
             false,
         );
         let port = RectF::new(0.0, 0.0, content_box.width, content_box.height);
@@ -1834,6 +1970,7 @@ impl PrePaint {
             old.as_ref(),
             PointF::new(0.0, 0.0),
             state,
+            true,
             Some(viewport),
             &context,
         );
@@ -5289,14 +5426,23 @@ pub(crate) struct LayerSpace {
 
 impl LayerSpace {
     /// Each transform node's matrix into the layer's space, its origin at
-    /// `origin`.
-    pub(crate) fn to_layer(self, trees: &PropertyTrees) -> impl Fn(TransformNodeId) -> Transform {
+    /// `origin`, projected to 2D affine for display-list rasterization.
+    pub(crate) fn to_layer(self, trees: &PropertyTrees) -> impl Fn(TransformNodeId) -> Affine {
         let to_root = trees.to_root();
         let from_root = to_root[self.transform.0]
-            .inverse()
-            .expect("a layer's space is a translation of the root's");
-        let origin = Transform::translate(-self.origin.x, -self.origin.y).then(&from_root);
-        move |transform: TransformNodeId| origin.then(&to_root[transform.0])
+            .inverse_2d_projection()
+            .unwrap_or(Transform::IDENTITY);
+        let shift = Transform::translate(f64::from(-self.origin.x), f64::from(-self.origin.y));
+        let origin_from_root = shift.then(&from_root);
+        let space = self.transform;
+        move |transform: TransformNodeId| {
+            let relative = if transform == space {
+                shift
+            } else {
+                origin_from_root.then(&to_root[transform.0])
+            };
+            project_2d_affine(&relative)
+        }
     }
 }
 
@@ -5326,6 +5472,8 @@ pub(crate) fn chunks_to_display_list(
     mut list: DisplayItemList,
 ) -> DisplayItemList {
     let to_layer = space.to_layer(trees);
+    let to_root = trees.to_root();
+    let backface_culled = trees.backface_culled(&to_root);
     let outside = trees.clip_chain(space.clip).len();
     let handed = trees.effect_chain(space.effect).len();
     // The clips `clips` (inside the layer's), each in its space.
@@ -5370,6 +5518,9 @@ pub(crate) fn chunks_to_display_list(
     let mut open_effects: Vec<(EffectNodeId, usize)> = Vec::new();
     for chunk in chunks {
         let state = chunk.state;
+        if backface_culled[state.transform.0] {
+            continue;
+        }
         let effects = trees.effect_chain(state.effect);
         let effects: &[EffectNodeId] = effects.get(handed..).unwrap_or_default();
         let common = open_effects

@@ -197,6 +197,56 @@ fn transforms_turn_about_their_origin_in_their_reference_box() {
     assert_eq!(rect("content"), [-13.0, 107.0, 252.0, 132.0]);
 }
 
+/// 3D transforms, individual transform order (`translate * rotate * scale *
+/// transform`), 3D `transform-origin` z, and parent `perspective` with flat
+/// grandchild flattening match CSS Transforms 2 geometry.
+#[test]
+fn transforms_3d_individual_order_origin_z_and_perspective() {
+    let (view, ids) = page::lay_out(
+        "<style>body { margin: 0 } .box { width: 100px; height: 40px }</style>\
+         <div id=slide class=box style='transform: translate3d(-100%, 0, 0)'></div>\
+         <div id=roty class=box style='transform: rotateY(60deg)'></div>\
+         <div id=order class=box style='translate: 10px 0; scale: 2 1; transform: translateX(5px)'></div>\
+         <div id=originz class=box style='transform-origin: 50% 50% 100px; transform: rotateY(90deg)'></div>\
+         <div style='width: 100px; height: 100px; perspective: 500px; perspective-origin: 50% 50%'>\
+           <div id=persp_child style='width: 100px; height: 100px; transform: translateZ(100px)'>\
+             <div id=flat_grandchild style='width: 100px; height: 100px; transform: translateZ(200px)'></div>\
+           </div>\
+         </div>",
+        VIEWPORT,
+    );
+    let rect = |id: &str| {
+        let [r] = layout::client_rects(
+            &view,
+            Default::default(),
+            &Default::default(),
+            &Default::default(),
+            ids[id],
+        )[..] else {
+            panic!("#{id} has one box");
+        };
+        [r.x, r.y, r.width, r.height].map(|v| (v * 100.0).round() / 100.0)
+    };
+    // `translate3d(-100%, 0, 0)` shifts a 100px box left by 100px.
+    assert_eq!(rect("slide"), [-100.0, 0.0, 100.0, 40.0]);
+    // `rotateY(60deg)` foreshortens 100px to 50px centered at x=50 -> [25, 75].
+    assert_eq!(rect("roty"), [25.0, 40.0, 50.0, 40.0]);
+    // `translate(10) * scale(2, 1) * translate(5)` about center (50):
+    // x in [0, 100] -> +5 -> [5, 105] -> scale 2 about 50 -> [-40, 160] -> +10 -> [-30, 170].
+    assert_eq!(rect("order"), [-30.0, 80.0, 200.0, 40.0]);
+    // `transform-origin: 50% 50% 100px; rotateY(90deg)`: plane z=0 is 100px
+    // behind the pivot, so rotating +90deg around Y moves it to x = 50 - 100 = -50
+    // with width 0.
+    assert_eq!(rect("originz"), [-50.0, 120.0, 0.0, 40.0]);
+    // Parent `perspective: 500px`, child `translateZ(100px)`: uniform scale
+    // 500 / (500 - 100) = 1.25 about center (50, 210) -> 125x125 at (-12.5, 147.5).
+    assert_eq!(rect("persp_child"), [-12.5, 147.5, 125.0, 125.0]);
+    // Because `persp_child` has `transform-style: flat`, its child's
+    // `translateZ(200px)` is flattened onto `persp_child`'s plane and does
+    // not receive extra perspective scaling.
+    assert_eq!(rect("flat_grandchild"), [-12.5, 147.5, 125.0, 125.0]);
+}
+
 /// An element's `layout::element_box`, its client rects, and its
 /// `layout::scroll_size`.
 type Found = (Option<gfx::ElementBox>, Vec<RectF>, Option<SizeF>);

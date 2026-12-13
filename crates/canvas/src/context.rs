@@ -13,7 +13,7 @@ use compositor_paint::{
     BlendMode, ColorInterpolation, Dash, GradientShader, GradientShaderKind, GradientStop,
     ImageFilter, LayerFlags, PaintFlags, PaintOp, PaintShader, TileMode,
 };
-use gfx::{Color, FillRule, Path, PointF, RectF, Transform};
+use gfx::{Affine, Color, FillRule, Path, PointF, RectF};
 
 use crate::{
     CanvasColorStop, CanvasData, CanvasDrawingState, CanvasGradientKind, CanvasStyleTarget,
@@ -68,8 +68,8 @@ pub fn inverse(m: [f64; 6]) -> Option<[f64; 6]> {
 }
 
 /// `m` as a recorded op (and Skia) takes it, in floats.
-pub fn to_gfx(m: [f64; 6]) -> Transform {
-    Transform(m.map(f32_from_f64))
+pub fn to_gfx(m: [f64; 6]) -> Affine {
+    Affine(m.map(f32_from_f64))
 }
 
 /// The transform becomes `new` (the current one times `change`, applied
@@ -190,11 +190,11 @@ pub fn begin_recording(data: &mut CanvasData) {
         if level > 0 {
             ops.push(PaintOp::Save);
         }
-        if !state.clips.is_empty() && data.matrix != Some(Transform::IDENTITY) {
+        if !state.clips.is_empty() && data.matrix != Some(Affine::IDENTITY) {
             ops.push(PaintOp::SetMatrix {
-                transform: Transform::IDENTITY,
+                transform: Affine::IDENTITY,
             });
-            data.matrix = Some(Transform::IDENTITY);
+            data.matrix = Some(Affine::IDENTITY);
         }
         ops.extend(state.clips.iter().map(|clip| PaintOp::ClipPath {
             path: clip.clone(),
@@ -732,7 +732,7 @@ pub fn gradient_shader(kind: CanvasGradientKind, stops: &[CanvasColorStop]) -> P
                 start: point(x0, y0),
                 end: point(x1, y1),
             };
-            (kind, Transform::IDENTITY)
+            (kind, Affine::IDENTITY)
         }
         CanvasGradientKind::Radial {
             x0,
@@ -751,7 +751,7 @@ pub fn gradient_shader(kind: CanvasGradientKind, stops: &[CanvasColorStop]) -> P
                 end: point(x1, y1),
                 end_radius: r1,
             };
-            (kind, Transform::IDENTITY)
+            (kind, Affine::IDENTITY)
         }
         // Turned about the center by the start angle (Blink's
         // `ConicGradient` turns Skia's sweep, which starts on the x axis).
@@ -762,7 +762,7 @@ pub fn gradient_shader(kind: CanvasGradientKind, stops: &[CanvasColorStop]) -> P
                 end_angle: 360.0,
             };
             let (sin, cos) = start_angle.sin_cos();
-            let turn = Transform([
+            let turn = Affine([
                 cos,
                 sin,
                 -sin,

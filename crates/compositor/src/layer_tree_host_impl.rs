@@ -889,7 +889,7 @@ impl LayerTreeHostImpl {
                     &previous.property_trees,
                     &offsets,
                     properties.effect,
-                    &Transform::scale(scale, scale),
+                    &Transform::scale(f64::from(scale), f64::from(scale)),
                     rect,
                 );
                 if !rect.is_empty() {
@@ -1234,8 +1234,8 @@ impl LayerTreeHostImpl {
         tree.property_trees
             .to_document(properties.transform, offsets)
             .then(&Transform::translate(
-                properties.origin.x,
-                properties.origin.y,
+                f64::from(properties.origin.x),
+                f64::from(properties.origin.y),
             ))
     }
 
@@ -1266,15 +1266,15 @@ impl LayerTreeHostImpl {
         };
         match layer.as_translation() {
             Some(at) => Transform::translate(
-                (at.x * scale).round() + fixed.x,
-                (at.y * scale).round() + fixed.y,
+                f64::from((at.x * scale).round() + fixed.x),
+                f64::from((at.y * scale).round() + fixed.y),
             ),
-            None => Transform::translate(fixed.x, fixed.y)
-                .then(&Transform::scale(scale, scale))
+            None => Transform::translate(f64::from(fixed.x), f64::from(fixed.y))
+                .then(&Transform::scale(f64::from(scale), f64::from(scale)))
                 .then(&layer)
                 .then(&Transform::scale(
-                    1.0 / contents_scale.x,
-                    1.0 / contents_scale.y,
+                    1.0 / f64::from(contents_scale.x),
+                    1.0 / f64::from(contents_scale.y),
                 )),
         }
     }
@@ -1396,11 +1396,15 @@ impl LayerTreeHostImpl {
             .layers
             .iter()
             .map(|layer| {
-                if drawn.get(layer.properties().effect.0) != Some(&true) {
+                if drawn.get(layer.properties().effect.0) != Some(&true)
+                    || tree
+                        .property_trees
+                        .is_backface_culled(layer.properties().transform, &offsets)
+                {
                     return None;
                 }
                 let contents_scale = layer.contents_scale(tree.device_scale_factor);
-                Transform::translate(-scroll.x, -scroll.y)
+                Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y))
                     .then(&Self::content_to_document(
                         tree,
                         &offsets,
@@ -1408,15 +1412,17 @@ impl LayerTreeHostImpl {
                         scroll,
                         contents_scale,
                     ))
-                    .inverse()
+                    .inverse_2d_projection()
             })
             .collect();
         // The viewport and the interest rect, grown by the filters around
         // each layer (what they spread in from past them).
-        let to_screen = Transform::translate(-scroll.x, -scroll.y).then(&Transform::scale(
-            tree.device_scale_factor,
-            tree.device_scale_factor,
-        ));
+        let to_screen = Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y)).then(
+            &Transform::scale(
+                f64::from(tree.device_scale_factor),
+                f64::from(tree.device_scale_factor),
+            ),
+        );
         let seen: Vec<(RectF, RectF)> = tree
             .layers
             .iter()
@@ -2009,6 +2015,12 @@ impl LayerTreeHostImpl {
             if regions.len() >= MAX_HIT_TEST_REGIONS {
                 break;
             }
+            if tree
+                .property_trees
+                .is_backface_culled(surface.properties.transform, offsets)
+            {
+                continue;
+            }
             let contents_scale = layer.contents_scale(scale);
             let to_document = Self::content_to_document(
                 tree,
@@ -2017,11 +2029,12 @@ impl LayerTreeHostImpl {
                 scroll,
                 contents_scale,
             );
-            let to_surface = Transform::translate(-scroll.x, -scroll.y).then(&to_document);
-            if !to_surface.0.iter().all(|v| v.is_finite()) {
+            let to_surface =
+                Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y)).then(&to_document);
+            if !to_surface.is_finite() {
                 continue;
             }
-            let Some(from_surface) = to_surface.inverse() else {
+            let Some(from_surface) = to_surface.inverse_2d_projection() else {
                 continue;
             };
             let size = SizeF::new(surface.bounds.width * scale, surface.bounds.height * scale);
@@ -2055,13 +2068,15 @@ impl LayerTreeHostImpl {
                     let clip_to_doc = tree.property_trees.to_document(node.transform, offsets);
                     let clip_to_surface = match clip_to_doc.as_translation() {
                         Some(at) => Transform::translate(
-                            (at.x * scale).round() + clip_shift.x,
-                            (at.y * scale).round() + clip_shift.y,
+                            f64::from((at.x * scale).round() + clip_shift.x),
+                            f64::from((at.y * scale).round() + clip_shift.y),
                         )
-                        .then(&Transform::scale(scale, scale)),
-                        None => Transform::translate(clip_shift.x, clip_shift.y)
-                            .then(&Transform::scale(scale, scale))
-                            .then(&clip_to_doc),
+                        .then(&Transform::scale(f64::from(scale), f64::from(scale))),
+                        None => {
+                            Transform::translate(f64::from(clip_shift.x), f64::from(clip_shift.y))
+                                .then(&Transform::scale(f64::from(scale), f64::from(scale)))
+                                .then(&clip_to_doc)
+                        }
                     };
                     let clip_to_child = from_surface.then(&clip_to_surface);
                     rect = rect.intersect(&map_rect(&clip_to_child, clip_rect_css));
@@ -2351,8 +2366,8 @@ impl Target {
     /// The frame's pass: the viewport, scrolled by `scroll`.
     fn root(scale: f32, scroll: PointF) -> Self {
         Self {
-            to_document: Transform::translate(scroll.x, scroll.y),
-            from_document: Transform::translate(-scroll.x, -scroll.y),
+            to_document: Transform::translate(f64::from(scroll.x), f64::from(scroll.y)),
+            from_document: Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y)),
             space: ClipSpace::Document,
             scale: Vector2dF::new(scale, scale),
             offset: scroll,
@@ -2361,7 +2376,8 @@ impl Target {
 
     /// An effect's render surface (cc's `RenderSurfaceImpl`): in its
     /// space, scaled to the screen by its scale along each axis (cc's
-    /// surface contents scale); one only moved, the document's pixels
+    /// surface contents scale, falling back to `device_scale_factor` when the
+    /// transform has perspective); one only moved, the document's pixels
     /// moved by whole ones, so what is in it is drawn 1:1. `None` where it
     /// is flattened.
     fn surface(drawing: &Drawing<'_>, effect: &EffectNode) -> Option<Self> {
@@ -2381,23 +2397,31 @@ impl Target {
                 (at.y * scale).round() + fixed.y,
             );
             return Some(Self {
-                to_document: Transform::translate(offset.x, offset.y),
-                from_document: Transform::translate(-offset.x, -offset.y),
+                to_document: Transform::translate(f64::from(offset.x), f64::from(offset.y)),
+                from_document: Transform::translate(f64::from(-offset.x), f64::from(-offset.y)),
                 space: ClipSpace::Document,
                 scale: Vector2dF::new(scale, scale),
                 offset,
             });
         }
-        let screen = Transform::translate(fixed.x, fixed.y)
-            .then(&Transform::scale(scale, scale))
+        let screen = Transform::translate(f64::from(fixed.x), f64::from(fixed.y))
+            .then(&Transform::scale(f64::from(scale), f64::from(scale)))
             .then(&to_document);
-        let contents = screen.scale_components_2d();
+        let contents = screen
+            .scale_components_2d()
+            .unwrap_or(Vector2dF::new(scale, scale));
         if !(contents.x > 0.0 && contents.y > 0.0) {
             return None;
         }
-        let to_document = screen.then(&Transform::scale(1.0 / contents.x, 1.0 / contents.y));
+        let to_document = screen.then(&Transform::scale(
+            1.0 / f64::from(contents.x),
+            1.0 / f64::from(contents.y),
+        ));
+        let from_document = to_document
+            .inverse()
+            .or_else(|| to_document.inverse_2d_projection())?;
         Some(Self {
-            from_document: to_document.inverse()?,
+            from_document,
             to_document,
             space: ClipSpace::Node(effect.transform),
             scale: contents,
@@ -2543,7 +2567,7 @@ fn grown_by_filters(
             let reach = filter.reach();
             let to = to_pixels.then(&trees.to_document(node.transform, offsets));
             if reach > 0.0
-                && let Some(from) = to.inverse()
+                && let Some(from) = to.inverse_2d_projection()
             {
                 rect = rect.union(&map_rect(&to, map_rect(&from, rect).inset(-reach)));
             }
@@ -2634,6 +2658,12 @@ impl Drawing<'_> {
         let tree = self.tree;
         let scale = tree.device_scale_factor;
         let properties = layer.properties();
+        if tree
+            .property_trees
+            .is_backface_culled(properties.transform, self.offsets)
+        {
+            return None;
+        }
         let quads = &mut out.quads;
         let contents_scale = layer.contents_scale(scale);
         let to_document = LayerTreeHostImpl::content_to_document(
@@ -2645,19 +2675,50 @@ impl Drawing<'_> {
         );
         // Where it is on the screen: what of it is seen, through the
         // filters around it too.
-        let on_screen = Transform::translate(-self.scroll.x, -self.scroll.y).then(&to_document);
-        // Flattened (scaled to nothing): not drawn (cc skips it).
-        let from_screen = on_screen.inverse()?;
+        let on_screen = Transform::translate(f64::from(-self.scroll.x), f64::from(-self.scroll.y))
+            .then(&to_document);
+        // Flattened (scaled to nothing or edge-on): not drawn (cc skips it).
+        let from_screen = on_screen.inverse_2d_projection()?;
         let seen = grown_by_filters(
             &tree.property_trees,
             self.offsets,
             properties.effect,
-            &Transform::translate(-self.scroll.x, -self.scroll.y)
-                .then(&Transform::scale(scale, scale)),
+            &Transform::translate(f64::from(-self.scroll.x), f64::from(-self.scroll.y))
+                .then(&Transform::scale(f64::from(scale), f64::from(scale))),
             self.viewport,
         );
         let visible = map_rect(&from_screen, seen);
-        let to_target = target.from_document.then(&to_document);
+        let to_target = match target.space {
+            ClipSpace::Node(surface_transform)
+                if properties.fixed == tree.property_trees.is_fixed(surface_transform) =>
+            {
+                if let Some(rel) = tree.property_trees.to_ancestor(
+                    properties.transform,
+                    surface_transform,
+                    self.offsets,
+                ) {
+                    let rel_layer = rel.then(&Transform::translate(
+                        f64::from(properties.origin.x),
+                        f64::from(properties.origin.y),
+                    ));
+                    match rel_layer.as_translation() {
+                        Some(at) if target.scale == contents_scale => Transform::translate(
+                            f64::from(at.x) * f64::from(target.scale.x),
+                            f64::from(at.y) * f64::from(target.scale.y),
+                        ),
+                        _ => Transform::scale(f64::from(target.scale.x), f64::from(target.scale.y))
+                            .then(&rel_layer)
+                            .then(&Transform::scale(
+                                1.0 / f64::from(contents_scale.x),
+                                1.0 / f64::from(contents_scale.y),
+                            )),
+                    }
+                } else {
+                    target.from_document.then(&to_document)
+                }
+            }
+            _ => target.from_document.then(&to_document),
+        };
         let clips = tree.property_trees.draw_clips(
             properties.clip,
             group.clip,
@@ -2844,19 +2905,29 @@ impl Drawing<'_> {
             .map(|filter| filter_operations(filter, surface.scale))
             .unwrap_or_default();
         // Those that keep its axes but not the target's: in its pixels.
-        let effect_fixed = if trees.is_fixed(effect.transform) {
-            self.scroll
-        } else {
-            PointF::new(0.0, 0.0)
+        let effect_to_surface = match surface.space {
+            ClipSpace::Node(_) => {
+                Transform::scale(f64::from(surface.scale.x), f64::from(surface.scale.y))
+            }
+            ClipSpace::Document => {
+                let effect_fixed = if trees.is_fixed(effect.transform) {
+                    self.scroll
+                } else {
+                    PointF::new(0.0, 0.0)
+                };
+                surface
+                    .from_document
+                    .then(&Transform::translate(
+                        f64::from(effect_fixed.x),
+                        f64::from(effect_fixed.y),
+                    ))
+                    .then(&Transform::scale(
+                        f64::from(self.tree.device_scale_factor),
+                        f64::from(self.tree.device_scale_factor),
+                    ))
+                    .then(&trees.to_document(effect.transform, self.offsets))
+            }
         };
-        let effect_to_surface = surface
-            .from_document
-            .then(&Transform::translate(effect_fixed.x, effect_fixed.y))
-            .then(&Transform::scale(
-                self.tree.device_scale_factor,
-                self.tree.device_scale_factor,
-            ))
-            .then(&trees.to_document(effect.transform, self.offsets));
         let backdrop_filter_bounds = (!backdrop_filters.is_empty())
             .then_some(effect.backdrop_filter_bounds)
             .flatten()
@@ -2901,7 +2972,31 @@ impl Drawing<'_> {
             shared_quad_state_list: drawn.states,
             quad_list: drawn.quads,
         });
-        let to_target = target.from_document.then(&surface.to_document);
+        let to_target = match (target.space, surface.space) {
+            (ClipSpace::Node(parent_transform), ClipSpace::Node(child_transform))
+                if trees.is_fixed(child_transform) == trees.is_fixed(parent_transform) =>
+            {
+                if let Some(rel) =
+                    trees.to_ancestor(child_transform, parent_transform, self.offsets)
+                {
+                    match rel.as_translation() {
+                        Some(at) if target.scale == surface.scale => Transform::translate(
+                            f64::from(at.x) * f64::from(target.scale.x),
+                            f64::from(at.y) * f64::from(target.scale.y),
+                        ),
+                        _ => Transform::scale(f64::from(target.scale.x), f64::from(target.scale.y))
+                            .then(&rel)
+                            .then(&Transform::scale(
+                                1.0 / f64::from(surface.scale.x),
+                                1.0 / f64::from(surface.scale.y),
+                            )),
+                    }
+                } else {
+                    target.from_document.then(&surface.to_document)
+                }
+            }
+            _ => target.from_document.then(&surface.to_document),
+        };
         let clips = trees.draw_clips(
             group.clip,
             parent.clip,
@@ -2961,9 +3056,17 @@ fn ideal_contents_scale(
     if to_document.as_translation().is_some() {
         return device;
     }
-    let scales = Transform::scale(device_scale_factor, device_scale_factor)
-        .then(&to_document)
-        .scale_components_2d();
+    let Some(scales) = Transform::scale(
+        f64::from(device_scale_factor),
+        f64::from(device_scale_factor),
+    )
+    .then(&to_document)
+    .scale_components_2d() else {
+        // Perspective transform: fall back to device_scale_factor (cc's
+        // `ComputeTransform2dScaleComponents` fallback) to prevent near-camera
+        // tile explosion and per-frame re-raster on 3D animations.
+        return device;
+    };
     if !(scales.x > 0.0 && scales.y > 0.0 && scales.x.is_finite() && scales.y.is_finite()) {
         // Flattened (not drawn) or not a number.
         return device;
@@ -4087,13 +4190,15 @@ mod tests {
             scroll: Some(ElementId(7)),
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(0)),
-            matrix: gfx::Transform::translate(clip_at.x, clip_at.y),
+            matrix: gfx::Transform::translate(f64::from(clip_at.x), f64::from(clip_at.y)),
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.clip.push(ClipNode {
             parent: Some(ClipNodeId(0)),
@@ -4473,10 +4578,11 @@ mod tests {
         let mut trees = PropertyTrees::default();
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(0)),
-            matrix: gfx::Transform::translate(x, 0.0),
+            matrix: gfx::Transform::translate(f64::from(x), 0.0),
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         // The same display list each time, with what an earlier paint said
         // changed: a layer the main thread didn't paint again keeps that,
@@ -4697,6 +4803,7 @@ mod tests {
                 device_scale_factor: 1.0,
             }),
             fixed: false,
+            ..TransformNode::default()
         });
         let bar = PictureLayer {
             id: LayerId(2),
@@ -5668,6 +5775,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         host.set_layers(
             vec![PictureLayer {
@@ -5806,6 +5914,7 @@ mod tests {
                 scroll: None,
                 sticky: None,
                 fixed: false,
+                ..TransformNode::default()
             });
             let properties = LayerProperties {
                 transform: TransformNodeId(1),
@@ -5981,6 +6090,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(1)),
@@ -5988,6 +6098,7 @@ mod tests {
             scroll: Some(ElementId(7)),
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.clip.push(ClipNode {
             parent: Some(ClipNodeId(0)),
@@ -6172,10 +6283,11 @@ mod tests {
     ) -> PictureLayer {
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(0)),
-            matrix: gfx::Transform::translate(x, 0.0),
+            matrix: gfx::Transform::translate(f64::from(x), 0.0),
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         PictureLayer {
             id: LayerId(id),
@@ -6362,6 +6474,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.effect.push(crate::EffectNode {
             transform: TransformNodeId(1),
@@ -6405,6 +6518,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         let bounds = gfx::RRectF {
             rect: RectF::new(5.0, 10.0, 40.0, 30.0),
@@ -6464,6 +6578,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.effect.push(crate::EffectNode {
             transform: TransformNodeId(1),
@@ -6495,6 +6610,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: true,
+            ..TransformNode::default()
         });
         trees.effect.push(crate::EffectNode {
             transform: TransformNodeId(1),
@@ -6694,6 +6810,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.effect.push(crate::EffectNode {
             transform: TransformNodeId(1),
@@ -6988,6 +7105,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         let clip = RectF::new(0.0, 0.0, 50.0, 50.0);
         trees.clip.push(ClipNode {
@@ -7008,6 +7126,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         let layer = PictureLayer {
             properties: LayerProperties {
@@ -7038,7 +7157,7 @@ mod tests {
             assert!(near(scissor, clip), "{scissor:?}");
         }
         let to_target = states(root)[0].quad_to_target_transform;
-        let corner = to_target.map_point(gfx::PointF::new(0.0, 0.0));
+        let corner = to_target.map_point_2d(gfx::PointF::new(0.0, 0.0)).unwrap();
         assert!((corner.x - 100.0).abs() < 1e-3 && (corner.y - 20.0).abs() < 1e-3);
         assert!(!to_target.preserves_2d_axis_alignment());
     }
@@ -7056,6 +7175,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         let mut faded = effect(0, 0.5, Some(Opacity));
         faded.transform = TransformNodeId(1);
@@ -7141,6 +7261,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         let cut = RectF::new(0.0, 0.0, 40.0, 30.0);
         trees.clip.push(ClipNode {
@@ -7276,6 +7397,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
 
         let zero_layer = SurfaceLayer {
@@ -7416,6 +7538,7 @@ mod tests {
             scroll: Some(scroller_el),
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.scroll.push(ScrollTreeNode {
             parent: None,
@@ -7473,17 +7596,15 @@ mod tests {
         // lands at child physical y = 40 (inside visible rect [30, 200)).
         let child_pt = region
             .transform
-            .inverse()
-            .unwrap()
-            .map_point(PointF::new(50.0, 40.0));
+            .project_point_2d(PointF::new(50.0, 40.0))
+            .unwrap();
         assert_eq!(child_pt, PointF::new(30.0, 40.0));
         assert!(region.rect.contains(child_pt));
         // Click above container top (screen y = 20) lands at child y = 20 < 30 -> missed.
         let clipped_pt = region
             .transform
-            .inverse()
-            .unwrap()
-            .map_point(PointF::new(50.0, 20.0));
+            .project_point_2d(PointF::new(50.0, 20.0))
+            .unwrap();
         assert!(!region.rect.contains(clipped_pt));
     }
 
@@ -7796,6 +7917,237 @@ mod tests {
         assert!(
             !host_impl.needs_prepaint(),
             "exhausted memory budget must clear needs_prepaint so CompositorRunner does not spin"
+        );
+    }
+
+    #[test]
+    fn perspective_scale_fallback_backface_culling_and_scale_z_zero() {
+        use crate::{Layer, SurfaceLayer};
+        use gfx::Transform;
+
+        // 1. Perspective layers fall back to `device_scale_factor` in
+        // `ideal_contents_scale`, preventing near-camera tile explosion and
+        // per-frame re-raster on 3D animations.
+        let mut trees = PropertyTrees::default();
+        let near_cam = Transform::perspective(500.0)
+            .then(&Transform::translate_3d(0.0, 0.0, 450.0))
+            .then(&Transform::rotate_y(30.0));
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: near_cam,
+            ..TransformNode::default()
+        });
+        let props = LayerProperties {
+            transform: TransformNodeId(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::ideal_contents_scale(&trees, &props, SizeF::new(100.0, 100.0), 2.0),
+            gfx::Vector2dF::new(2.0, 2.0)
+        );
+
+        // 2. Animating a perspective rotation reuses existing tiles (0 re-rasters).
+        let (mut host1, frames1) = self::host();
+        viewport(&mut host1);
+        let mut list = DisplayItemList::new();
+        dots(&mut list, 50.0, 50.0);
+        list.finalize();
+        let dl = Arc::new(list);
+        let commit_rot = |host: &mut LayerTreeHost<SingleThreadProxy>, deg: f64| {
+            let mut trees = PropertyTrees::default();
+            trees.transform.push(TransformNode {
+                parent: Some(TransformNodeId(0)),
+                matrix: Transform::translate(50.0, 50.0)
+                    .then(&Transform::perspective(400.0))
+                    .then(&Transform::rotate_y(deg)),
+                ..TransformNode::default()
+            });
+            host.set_layers(
+                vec![Layer::Picture(PictureLayer {
+                    id: LayerId(1),
+                    bounds: SizeF::new(50.0, 50.0),
+                    display_list: dl.clone(),
+                    contents_opaque: true,
+                    background_color: Color::rgb(0, 128, 255),
+                    invalidation: None,
+                    properties: LayerProperties {
+                        transform: TransformNodeId(1),
+                        ..Default::default()
+                    },
+                })],
+                trees,
+            );
+            host.composite();
+        };
+        commit_rot(&mut host1, 20.0);
+        let first_rastered = host1.host_impl().tiles_prepared().rastered;
+        assert!(
+            first_rastered > 0,
+            "first perspective frame must raster tiles"
+        );
+        commit_rot(&mut host1, 40.0);
+        assert_eq!(
+            host1.host_impl().tiles_prepared().rastered,
+            0,
+            "perspective animation must reuse tiles at device_scale_factor (first={first_rastered})"
+        );
+        // The emitted SharedQuadState carries the 4x4 perspective matrix.
+        let latest = frames1.lock().unwrap().last().cloned().unwrap();
+        let pass = latest.root_pass().unwrap();
+        assert!(!pass.quad_list.is_empty());
+        let sqs = pass.shared_quad_state_list[pass.quad_list[0].shared_quad_state];
+        assert!(sqs.quad_to_target_transform.has_perspective());
+
+        // 3. `backface_hidden` layer rotated 180deg emits zero quads and zero hit-test regions;
+        // `scaleZ(0)` layer still draws and emits its hit-test region.
+        let (mut host2, frames2) = self::host();
+        viewport(&mut host2);
+        let mut t2 = PropertyTrees::default();
+        t2.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: Transform::translate(40.0, 40.0).then(&Transform::rotate_y(180.0)),
+            backface_hidden: true,
+            ..TransformNode::default()
+        });
+        t2.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: Transform::translate(10.0, 10.0).then(&Transform::scale_3d(1.0, 1.0, 0.0)),
+            ..TransformNode::default()
+        });
+        let child_sid = protocol::viz::SurfaceId {
+            frame_sink_id: protocol::viz::FrameSinkId {
+                client_id: 2,
+                sink_id: 1,
+            },
+            local_surface_id: LocalSurfaceId::default(),
+        };
+        let visible_sid = protocol::viz::SurfaceId {
+            frame_sink_id: protocol::viz::FrameSinkId {
+                client_id: 3,
+                sink_id: 1,
+            },
+            local_surface_id: LocalSurfaceId::default(),
+        };
+        host2.set_layers(
+            vec![
+                Layer::Picture(PictureLayer {
+                    id: LayerId(10),
+                    bounds: SizeF::new(40.0, 40.0),
+                    display_list: dl.clone(),
+                    contents_opaque: true,
+                    background_color: Color::rgb(255, 0, 0),
+                    invalidation: None,
+                    properties: LayerProperties {
+                        transform: TransformNodeId(1),
+                        ..Default::default()
+                    },
+                }),
+                Layer::Surface(SurfaceLayer {
+                    id: LayerId(11),
+                    surface_range: protocol::viz::SurfaceRange::single(child_sid),
+                    bounds: SizeF::new(40.0, 40.0),
+                    deadline_in_frames: None,
+                    background_color: Color::WHITE,
+                    properties: LayerProperties {
+                        transform: TransformNodeId(1),
+                        ..Default::default()
+                    },
+                    hit_testable: true,
+                    hit_test_ask: false,
+                }),
+                Layer::Surface(SurfaceLayer {
+                    id: LayerId(12),
+                    surface_range: protocol::viz::SurfaceRange::single(visible_sid),
+                    bounds: SizeF::new(30.0, 30.0),
+                    deadline_in_frames: None,
+                    background_color: Color::WHITE,
+                    properties: LayerProperties {
+                        transform: TransformNodeId(2),
+                        ..Default::default()
+                    },
+                    hit_testable: true,
+                    hit_test_ask: false,
+                }),
+            ],
+            t2,
+        );
+        host2.composite();
+        let f2 = frames2.lock().unwrap().last().cloned().unwrap();
+        let root2 = f2.root_pass().unwrap();
+        assert_eq!(
+            root2.quad_list.len(),
+            1,
+            "only the scaleZ(0) surface quad should be emitted, backface-culled layers skipped"
+        );
+        let ht = f2.hit_test.as_ref().expect("visible surface has hit test");
+        assert_eq!(ht.regions.len(), 1);
+        assert_eq!(ht.regions[0].surface_range.end, visible_sid);
+    }
+
+    #[test]
+    fn perspective_render_surface_draws_flat_inside_and_projective_into_root() {
+        use crate::{EffectNode, EffectNodeId, RenderSurfaceReason::Opacity};
+        use gfx::Transform;
+
+        let mut trees = PropertyTrees::default();
+        let persp = Transform::translate(50.0, 50.0)
+            .then(&Transform::perspective(400.0))
+            .then(&Transform::rotate_y(45.0));
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: persp,
+            ..TransformNode::default()
+        });
+        trees.effect.push(EffectNode {
+            parent: Some(EffectNodeId(0)),
+            transform: TransformNodeId(1),
+            clip: ClipNodeId(0),
+            opacity: 0.5,
+            filter: None,
+            backdrop_filter: None,
+            backdrop_filter_bounds: None,
+            render_surface_reason: Some(Opacity),
+        });
+        let layer = |id: u32, color: Color| PictureLayer {
+            id: LayerId(id),
+            bounds: SizeF::new(40.0, 40.0),
+            display_list: solid(40.0, 40.0, color),
+            contents_opaque: true,
+            background_color: color,
+            invalidation: None,
+            properties: LayerProperties {
+                transform: TransformNodeId(1),
+                effect: EffectNodeId(1),
+                ..Default::default()
+            },
+        };
+        let frame = drawn(
+            trees,
+            vec![
+                layer(1, Color::rgb(255, 0, 0)),
+                layer(2, Color::rgb(0, 0, 255)),
+            ],
+        );
+        let [surface, root] = &frame.render_pass_list[..] else {
+            panic!("expected surface + root render passes");
+        };
+        assert_eq!(surface.output_rect, RectF::new(0.0, 0.0, 40.0, 40.0));
+        let surface_sqs = surface.shared_quad_state_list[surface.quad_list[0].shared_quad_state];
+        assert!(
+            !surface_sqs.quad_to_target_transform.has_perspective(),
+            "inside the perspective render surface, child quads draw flat: {:?}",
+            surface_sqs.quad_to_target_transform,
+        );
+        assert_eq!(
+            surface_sqs.quad_to_target_transform,
+            Transform::IDENTITY,
+            "child sharing the surface's transform draws 1:1 with zero inverse noise"
+        );
+        let root_sqs = root.shared_quad_state_list[root.quad_list[0].shared_quad_state];
+        assert!(
+            root_sqs.quad_to_target_transform.has_perspective(),
+            "the render surface quad carries the 4x4 perspective into the root pass: {:?}",
+            root_sqs.quad_to_target_transform,
         );
     }
 }

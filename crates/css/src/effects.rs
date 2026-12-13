@@ -1,15 +1,16 @@
-//! `transform` functions (2D only: `translate`, `scale`, `rotate`, `skew`,
-//! `matrix` and their single-axis forms), `transform-origin` and
-//! `transform-box`.
+//! `transform` functions (2D and 3D), individual transform properties
+//! (`translate`, `scale`, `rotate`), `transform-origin`, `transform-box`,
+//! `perspective`, `perspective-origin`, and `backface-visibility`.
 
 use std::sync::Arc;
 
-use computed_style::TransformOperation;
+use computed_style::{BackfaceVisibility, Rotate, Scale, TransformOperation, Translate};
 use cssparser::{Parser, Token, match_ignore_ascii_case};
 
 use crate::background::Angle;
-use crate::values::parse_number;
-use crate::values::{ComputeContext, Length, LengthPercentage, ParseResult, write_number};
+use crate::values::{
+    ComputeContext, Length, LengthPercentage, ParseResult, parse_number, write_number,
+};
 
 /// One specified transform function as written: lengths may still be in
 /// `em`, and the single-axis forms and omitted arguments are kept for
@@ -20,20 +21,47 @@ pub enum TransformFunction {
     Translate(LengthPercentage, Option<LengthPercentage>),
     TranslateX(LengthPercentage),
     TranslateY(LengthPercentage),
-    /// `scale(s)` (both axes) or `scale(x, y)`.
+    TranslateZ(Length),
+    Translate3d(LengthPercentage, LengthPercentage, Length),
+    /// `scale(s)` (both axes) or `scale(x, y)`. Percentages are normalized to
+    /// numbers (`250%` -> `2.5`) per CSS Transforms 2.
     Scale(f32, Option<f32>),
     ScaleX(f32),
     ScaleY(f32),
+    ScaleZ(f32),
+    Scale3d(f32, f32, f32),
     /// `rotate(a)`, or `rotateZ(a)` (`true`), which is the same rotation.
     Rotate(Angle, bool),
+    RotateX(Angle),
+    RotateY(Angle),
+    Rotate3d(f32, f32, f32, Angle),
     /// `skew(x)` (y is 0) or `skew(x, y)`.
     Skew(Angle, Option<Angle>),
     SkewX(Angle),
     SkewY(Angle),
+    /// `perspective(<length [0,∞]> | none)`.
+    Perspective(Option<Length>),
     Matrix([f32; 6]),
+    Matrix3d(Box<[f64; 16]>),
 }
 
 const ZERO: LengthPercentage = LengthPercentage::Percent(0.0);
+
+/// `<number> | <percentage>` for `scale` and `scale*()` (css-transforms 2:
+/// percentages divide by 100 into numbers).
+fn parse_scale_factor<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, f32> {
+    if let Ok(value) = input.try_parse(parse_number) {
+        return Ok(value);
+    }
+    if let Ok(percent) = input.try_parse(crate::calc::parse_percentage) {
+        return Ok(percent / 100.0);
+    }
+    let location = input.current_source_location();
+    match *input.next()? {
+        Token::Percentage { unit_value, .. } => Ok(unit_value),
+        _ => Err(location.new_custom_error(())),
+    }
+}
 
 /// `none | <transform-function>+`.
 pub(crate) fn parse_transform<'i>(
@@ -57,6 +85,7 @@ fn parse_function<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, TransformFu
     };
     input.parse_nested_block(|input| {
         let lp = |i: &mut Parser<'i, '_>| LengthPercentage::parse(i, true);
+        let len = |i: &mut Parser<'i, '_>| Length::parse(i, true);
         let comma_then = |i: &mut Parser<'i, '_>| i.try_parse(|i| i.expect_comma()).is_ok();
         match_ignore_ascii_case! { &name,
             "translate" => {
@@ -66,15 +95,45 @@ fn parse_function<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, TransformFu
             },
             "translatex" => Ok(TransformFunction::TranslateX(lp(input)?)),
             "translatey" => Ok(TransformFunction::TranslateY(lp(input)?)),
+            "translatez" => Ok(TransformFunction::TranslateZ(len(input)?)),
+            "translate3d" => {
+                let x = lp(input)?;
+                input.expect_comma()?;
+                let y = lp(input)?;
+                input.expect_comma()?;
+                let z = len(input)?;
+                Ok(TransformFunction::Translate3d(x, y, z))
+            },
             "scale" => {
-                let x = parse_number(input)?;
-                let y = if comma_then(input) { Some(parse_number(input)?) } else { None };
+                let x = parse_scale_factor(input)?;
+                let y = if comma_then(input) { Some(parse_scale_factor(input)?) } else { None };
                 Ok(TransformFunction::Scale(x, y))
             },
-            "scalex" => Ok(TransformFunction::ScaleX(parse_number(input)?)),
-            "scaley" => Ok(TransformFunction::ScaleY(parse_number(input)?)),
+            "scalex" => Ok(TransformFunction::ScaleX(parse_scale_factor(input)?)),
+            "scaley" => Ok(TransformFunction::ScaleY(parse_scale_factor(input)?)),
+            "scalez" => Ok(TransformFunction::ScaleZ(parse_scale_factor(input)?)),
+            "scale3d" => {
+                let x = parse_scale_factor(input)?;
+                input.expect_comma()?;
+                let y = parse_scale_factor(input)?;
+                input.expect_comma()?;
+                let z = parse_scale_factor(input)?;
+                Ok(TransformFunction::Scale3d(x, y, z))
+            },
             "rotate" => Ok(TransformFunction::Rotate(Angle::parse_or_zero(input)?, false)),
             "rotatez" => Ok(TransformFunction::Rotate(Angle::parse_or_zero(input)?, true)),
+            "rotatex" => Ok(TransformFunction::RotateX(Angle::parse_or_zero(input)?)),
+            "rotatey" => Ok(TransformFunction::RotateY(Angle::parse_or_zero(input)?)),
+            "rotate3d" => {
+                let x = parse_number(input)?;
+                input.expect_comma()?;
+                let y = parse_number(input)?;
+                input.expect_comma()?;
+                let z = parse_number(input)?;
+                input.expect_comma()?;
+                let angle = Angle::parse_or_zero(input)?;
+                Ok(TransformFunction::Rotate3d(x, y, z, angle))
+            },
             "skew" => {
                 let x = Angle::parse_or_zero(input)?;
                 let y = if comma_then(input) { Some(Angle::parse_or_zero(input)?) } else { None };
@@ -82,6 +141,13 @@ fn parse_function<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, TransformFu
             },
             "skewx" => Ok(TransformFunction::SkewX(Angle::parse_or_zero(input)?)),
             "skewy" => Ok(TransformFunction::SkewY(Angle::parse_or_zero(input)?)),
+            "perspective" => {
+                if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+                    Ok(TransformFunction::Perspective(None))
+                } else {
+                    Ok(TransformFunction::Perspective(Some(Length::parse(input, false)?)))
+                }
+            },
             "matrix" => {
                 let mut m = [0.0; 6];
                 for (i, value) in m.iter_mut().enumerate() {
@@ -91,6 +157,16 @@ fn parse_function<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, TransformFu
                     *value = parse_number(input)?;
                 }
                 Ok(TransformFunction::Matrix(m))
+            },
+            "matrix3d" => {
+                let mut m = [0.0_f64; 16];
+                for (i, value) in m.iter_mut().enumerate() {
+                    if i > 0 {
+                        input.expect_comma()?;
+                    }
+                    *value = f64::from(parse_number(input)?);
+                }
+                Ok(TransformFunction::Matrix3d(Box::new(m)))
             },
             _ => Err(input.new_custom_error(())),
         }
@@ -111,16 +187,40 @@ pub(crate) fn compute_transform(
                 TransformFunction::Translate(x, y) => translate(x, y.as_ref().unwrap_or(&ZERO)),
                 TransformFunction::TranslateX(x) => translate(x, &ZERO),
                 TransformFunction::TranslateY(y) => translate(&ZERO, y),
+                TransformFunction::TranslateZ(z) => TransformOperation::Translate3d(
+                    computed_style::LengthPercentage::ZERO,
+                    computed_style::LengthPercentage::ZERO,
+                    z.to_px(cx),
+                ),
+                TransformFunction::Translate3d(x, y, z) => {
+                    TransformOperation::Translate3d(x.compute(cx), y.compute(cx), z.to_px(cx))
+                }
                 TransformFunction::Scale(x, y) => TransformOperation::Scale(*x, y.unwrap_or(*x)),
                 TransformFunction::ScaleX(x) => TransformOperation::Scale(*x, 1.0),
                 TransformFunction::ScaleY(y) => TransformOperation::Scale(1.0, *y),
+                TransformFunction::ScaleZ(z) => TransformOperation::Scale3d(1.0, 1.0, *z),
+                TransformFunction::Scale3d(x, y, z) => TransformOperation::Scale3d(*x, *y, *z),
                 TransformFunction::Rotate(a, _) => TransformOperation::Rotate(a.degrees()),
+                TransformFunction::RotateX(a) => {
+                    TransformOperation::Rotate3d(1.0, 0.0, 0.0, a.degrees())
+                }
+                TransformFunction::RotateY(a) => {
+                    TransformOperation::Rotate3d(0.0, 1.0, 0.0, a.degrees())
+                }
+                TransformFunction::Rotate3d(x, y, z, a) => {
+                    TransformOperation::Rotate3d(*x, *y, *z, a.degrees())
+                }
                 TransformFunction::Skew(x, y) => {
                     TransformOperation::Skew(x.degrees(), y.map_or(0.0, Angle::degrees))
                 }
                 TransformFunction::SkewX(x) => TransformOperation::SkewX(x.degrees()),
                 TransformFunction::SkewY(y) => TransformOperation::SkewY(y.degrees()),
+                TransformFunction::Perspective(None) => TransformOperation::Perspective(None),
+                TransformFunction::Perspective(Some(len)) => {
+                    TransformOperation::Perspective(Some(len.to_px(cx).max(0.0)))
+                }
                 TransformFunction::Matrix(m) => TransformOperation::Matrix(*m),
+                TransformFunction::Matrix3d(m) => TransformOperation::Matrix3d(m.clone()),
             }
         })
         .collect()
@@ -155,6 +255,18 @@ pub(crate) fn transform_to_css(functions: &[TransformFunction], dest: &mut Strin
                 dest.push_str("translateY(");
                 y.to_css(dest);
             }
+            TransformFunction::TranslateZ(z) => {
+                dest.push_str("translateZ(");
+                z.to_css(dest);
+            }
+            TransformFunction::Translate3d(x, y, z) => {
+                dest.push_str("translate3d(");
+                x.to_css(dest);
+                dest.push_str(", ");
+                y.to_css(dest);
+                dest.push_str(", ");
+                z.to_css(dest);
+            }
             TransformFunction::Scale(x, y) => {
                 dest.push_str("scale(");
                 number(dest, *x);
@@ -171,8 +283,38 @@ pub(crate) fn transform_to_css(functions: &[TransformFunction], dest: &mut Strin
                 dest.push_str("scaleY(");
                 number(dest, *y);
             }
+            TransformFunction::ScaleZ(z) => {
+                dest.push_str("scaleZ(");
+                number(dest, *z);
+            }
+            TransformFunction::Scale3d(x, y, z) => {
+                dest.push_str("scale3d(");
+                number(dest, *x);
+                dest.push_str(", ");
+                number(dest, *y);
+                dest.push_str(", ");
+                number(dest, *z);
+            }
             TransformFunction::Rotate(a, z) => {
                 dest.push_str(if *z { "rotateZ(" } else { "rotate(" });
+                a.to_css(dest);
+            }
+            TransformFunction::RotateX(a) => {
+                dest.push_str("rotateX(");
+                a.to_css(dest);
+            }
+            TransformFunction::RotateY(a) => {
+                dest.push_str("rotateY(");
+                a.to_css(dest);
+            }
+            TransformFunction::Rotate3d(x, y, z, a) => {
+                dest.push_str("rotate3d(");
+                number(dest, *x);
+                dest.push_str(", ");
+                number(dest, *y);
+                dest.push_str(", ");
+                number(dest, *z);
+                dest.push_str(", ");
                 a.to_css(dest);
             }
             TransformFunction::Skew(x, y) => {
@@ -191,6 +333,13 @@ pub(crate) fn transform_to_css(functions: &[TransformFunction], dest: &mut Strin
                 dest.push_str("skewY(");
                 y.to_css(dest);
             }
+            TransformFunction::Perspective(None) => {
+                dest.push_str("perspective(none");
+            }
+            TransformFunction::Perspective(Some(len)) => {
+                dest.push_str("perspective(");
+                len.to_css(dest);
+            }
             TransformFunction::Matrix(m) => {
                 dest.push_str("matrix(");
                 for (i, v) in m.iter().copied().enumerate() {
@@ -200,8 +349,279 @@ pub(crate) fn transform_to_css(functions: &[TransformFunction], dest: &mut Strin
                     number(dest, v);
                 }
             }
+            TransformFunction::Matrix3d(m) => {
+                dest.push_str("matrix3d(");
+                for (i, v) in m.iter().copied().enumerate() {
+                    if i > 0 {
+                        dest.push_str(", ");
+                    }
+                    write_number(dest, v);
+                }
+            }
         }
         dest.push(')');
+    }
+}
+
+/// Specified `translate` property (`none` is represented as `None`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpecifiedTranslate {
+    pub x: LengthPercentage,
+    pub y: Option<LengthPercentage>,
+    pub z: Option<Length>,
+}
+
+/// `none | <length-percentage> [ <length-percentage> <length>? ]?`.
+pub(crate) fn parse_translate<'i>(
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, Option<SpecifiedTranslate>> {
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(None);
+    }
+    let x = LengthPercentage::parse(input, true)?;
+    let y = input.try_parse(|i| LengthPercentage::parse(i, true)).ok();
+    let z = if y.is_some() {
+        input.try_parse(|i| Length::parse(i, true)).ok()
+    } else {
+        None
+    };
+    Ok(Some(SpecifiedTranslate { x, y, z }))
+}
+
+pub(crate) fn compute_translate(
+    value: Option<&SpecifiedTranslate>,
+    cx: &ComputeContext,
+) -> Option<Translate> {
+    let v = value?;
+    Some(Translate {
+        x: v.x.compute(cx),
+        y: v.y
+            .as_ref()
+            .map_or(computed_style::LengthPercentage::ZERO, |y| y.compute(cx)),
+        z: v.z.as_ref().map_or(0.0, |z| z.to_px(cx)),
+    })
+}
+
+pub(crate) fn specified_translate_to_css(value: Option<&SpecifiedTranslate>, dest: &mut String) {
+    let Some(v) = value else {
+        dest.push_str("none");
+        return;
+    };
+    v.x.to_css(dest);
+    let has_z = v.z.as_ref().is_some_and(|z| !z.is_zero_px());
+    if let Some(y) = &v.y
+        && (has_z || !y.is_zero_px())
+    {
+        dest.push(' ');
+        y.to_css(dest);
+        if has_z && let Some(z) = &v.z {
+            dest.push(' ');
+            z.to_css(dest);
+        }
+    }
+}
+
+/// Specified `scale` property (`none` is represented as `None`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpecifiedScale {
+    pub x: f32,
+    pub y: Option<f32>,
+    pub z: Option<f32>,
+}
+
+/// `none | [ <number> | <percentage> ]{1,3}`.
+pub(crate) fn parse_scale<'i>(
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, Option<SpecifiedScale>> {
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(None);
+    }
+    let x = parse_scale_factor(input)?;
+    let y = input.try_parse(parse_scale_factor).ok();
+    let z = if y.is_some() {
+        input.try_parse(parse_scale_factor).ok()
+    } else {
+        None
+    };
+    Ok(Some(SpecifiedScale { x, y, z }))
+}
+
+pub(crate) fn compute_scale(value: Option<&SpecifiedScale>) -> Option<Scale> {
+    let v = value?;
+    Some(Scale {
+        x: v.x,
+        y: v.y.unwrap_or(v.x),
+        z: v.z.unwrap_or(1.0),
+    })
+}
+
+pub(crate) fn specified_scale_to_css(value: Option<&SpecifiedScale>, dest: &mut String) {
+    let Some(v) = value else {
+        dest.push_str("none");
+        return;
+    };
+    write_number(dest, v.x.into());
+    let has_z = v.z.is_some_and(|z| z != 1.0);
+    if has_z {
+        dest.push(' ');
+        write_number(dest, v.y.unwrap_or(v.x).into());
+        dest.push(' ');
+        write_number(dest, v.z.unwrap_or(1.0).into());
+    } else if let Some(y) = v.y
+        && y != v.x
+    {
+        dest.push(' ');
+        write_number(dest, y.into());
+    }
+}
+
+/// Axis specified on the `rotate` property.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RotateAxis {
+    X,
+    Y,
+    Z,
+    Vector(f32, f32, f32),
+}
+
+/// Specified `rotate` property (`none` is represented as `None`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpecifiedRotate {
+    pub axis: Option<RotateAxis>,
+    pub angle: Angle,
+}
+
+fn parse_rotate_axis<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, RotateAxis> {
+    if let Ok(axis) = input.try_parse(|i| {
+        let location = i.current_source_location();
+        let ident = i.expect_ident()?;
+        Ok(match_ignore_ascii_case! { ident,
+            "x" => RotateAxis::X,
+            "y" => RotateAxis::Y,
+            "z" => RotateAxis::Z,
+            _ => return Err(location.new_custom_error::<(), ()>(())),
+        })
+    }) {
+        return Ok(axis);
+    }
+    let x = parse_number(input)?;
+    let y = parse_number(input)?;
+    let z = parse_number(input)?;
+    Ok(RotateAxis::Vector(x, y, z))
+}
+
+/// `none | <angle> | [ x | y | z | <number>{3} ] && <angle>`.
+pub(crate) fn parse_rotate<'i>(
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, Option<SpecifiedRotate>> {
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(None);
+    }
+    if let Ok(angle) = input.try_parse(Angle::parse) {
+        let axis = input.try_parse(parse_rotate_axis).ok();
+        return Ok(Some(SpecifiedRotate { axis, angle }));
+    }
+    let axis = parse_rotate_axis(input)?;
+    let angle = Angle::parse(input)?;
+    Ok(Some(SpecifiedRotate {
+        axis: Some(axis),
+        angle,
+    }))
+}
+
+pub(crate) fn compute_rotate(value: Option<&SpecifiedRotate>) -> Option<Rotate> {
+    let v = value?;
+    let deg = v.angle.degrees();
+    Some(match v.axis {
+        None | Some(RotateAxis::Z) => Rotate::z(deg),
+        Some(RotateAxis::X) => Rotate {
+            axis: [1.0, 0.0, 0.0],
+            angle: deg,
+        },
+        Some(RotateAxis::Y) => Rotate {
+            axis: [0.0, 1.0, 0.0],
+            angle: deg,
+        },
+        Some(RotateAxis::Vector(x, y, z)) => Rotate::from_axis_angle(x, y, z, deg),
+    })
+}
+
+pub(crate) fn specified_rotate_to_css(value: Option<&SpecifiedRotate>, dest: &mut String) {
+    let Some(v) = value else {
+        dest.push_str("none");
+        return;
+    };
+    let mut angle = v.angle;
+    match v.axis {
+        None | Some(RotateAxis::Z) => {}
+        Some(RotateAxis::X) => dest.push_str("x "),
+        Some(RotateAxis::Y) => dest.push_str("y "),
+        Some(RotateAxis::Vector(x, y, z)) => {
+            if x != 0.0 && y == 0.0 && z == 0.0 {
+                dest.push_str("x ");
+                if x < 0.0 {
+                    angle = angle.negated();
+                }
+            } else if x == 0.0 && y != 0.0 && z == 0.0 {
+                dest.push_str("y ");
+                if y < 0.0 {
+                    angle = angle.negated();
+                }
+            } else if x == 0.0 && y == 0.0 && z != 0.0 {
+                if z < 0.0 {
+                    angle = angle.negated();
+                }
+            } else {
+                write_number(dest, x.into());
+                dest.push(' ');
+                write_number(dest, y.into());
+                dest.push(' ');
+                write_number(dest, z.into());
+                dest.push(' ');
+            }
+        }
+    }
+    angle.to_css(dest);
+}
+
+/// `perspective`: `none | <length [0,∞]>`.
+pub(crate) fn parse_perspective<'i>(
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, Option<Box<Length>>> {
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(Length::parse(input, false)?)))
+}
+
+pub(crate) fn compute_perspective(value: Option<&Length>, cx: &ComputeContext) -> Option<f32> {
+    value.map(|len| len.to_px(cx).max(0.0))
+}
+
+pub(crate) fn specified_perspective_to_css(value: Option<&Length>, dest: &mut String) {
+    match value {
+        None => dest.push_str("none"),
+        Some(len) => len.to_css(dest),
+    }
+}
+
+/// `backface-visibility`: `visible | hidden`.
+pub(crate) fn parse_backface_visibility<'i>(
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, BackfaceVisibility> {
+    let location = input.current_source_location();
+    let ident = input.expect_ident()?;
+    Ok(match_ignore_ascii_case! { ident,
+        "visible" => BackfaceVisibility::Visible,
+        "hidden" => BackfaceVisibility::Hidden,
+        _ => return Err(location.new_custom_error(())),
+    })
+}
+
+pub(crate) fn backface_visibility_name(value: BackfaceVisibility) -> &'static str {
+    match value {
+        BackfaceVisibility::Visible => "visible",
+        BackfaceVisibility::Hidden => "hidden",
     }
 }
 

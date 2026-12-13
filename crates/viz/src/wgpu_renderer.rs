@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
-use base::numerics::saturated_cast;
-use gfx::{PointF, RRectF, RectF, Size, Transform, Vector2dF};
+use base::numerics::{f32_from_f64, saturated_cast};
+use gfx::{PointF, RRectF, RectF, Size, Transform};
 use protocol::viz::{
     BlendMode, CompositorRenderPass, ContextLostObserver, ContextProvider, CopyOutputResult,
     FilterOperation, MAX_TEXTURE_SIZE, Material, RenderPassId, ResourceId, SharedQuadState,
@@ -108,7 +108,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct Vertex {
-    /// Clip space, homogeneous (w is 1: the matrices are 2D).
+    /// Clip space, homogeneous (`w` preserved for perspective-correct UV).
     position: [f32; 4],
     uv: [f32; 2],
     color: [f32; 4],
@@ -131,41 +131,74 @@ const NO_EDGE: f32 = 1.0e6;
 /// finds a quad's edges on its layer's).
 const AA_EPSILON: f32 = 1.0 / 1024.0;
 
-/// A quad's corners mapped into the output (top left, top right, bottom
-/// left, bottom right): each one's position in the output's pixels, its
-/// texture coordinate and its [`Vertex::edges`].
-type Corners = [([f32; 2], [f32; 2], [f32; 4]); 4];
+/// Homogeneous `w` near-plane clipping threshold: keeps 3 orders of magnitude
+/// margin above WGSL `f32` precision so `1 / w` cannot overflow or flip.
+const NEAR_W_EPS: f64 = 1e-4;
 
-/// `rect`'s corners, sampling `uv`, mapped by `transform`; `None` if it
-/// can't be inverted (nothing is drawn, as cc skips such a quad).
+/// Maximum screen-space miter outset (in output pixels) for an AA corner under
+/// perspective.
+const MAX_AA_MITER: f64 = 2.0;
+
+/// One vertex of a projected, near-plane-clipped quad polygon (3..=5 vertices
+/// before fan triangulation).
+#[derive(Clone, Copy)]
+struct ProjectedVertex {
+    /// Homogeneous target pixel coordinates `(X, Y, W)` with `W >= NEAR_W_EPS`.
+    x: f64,
+    y: f64,
+    w: f64,
+    /// Local quad coordinate `(lx, ly)` on `z = 0`.
+    lx: f64,
+    ly: f64,
+    /// Signed screen-space pixel distance to the quad's left, top, right, and
+    /// bottom edges (`NO_EDGE` where not anti-aliased).
+    edges: [f32; 4],
+}
+
+impl Default for ProjectedVertex {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            lx: 0.0,
+            ly: 0.0,
+            edges: [NO_EDGE; 4],
+        }
+    }
+}
+
+/// Projects `rect` through `transform` (4×4 `f64`), clips against the near
+/// plane `w >= NEAR_W_EPS`, and applies per-edge anti-aliasing on edges lying
+/// on `layer_rect`.
 ///
-/// The edges on `layer_rect`'s, the layer's outside, are anti-aliased
-/// (SkiaRenderer's `GetRectilinearEdgeFlags`; the edges between a
-/// layer's tiles aren't, or each would fade and leave a seam): moved out
-/// half a pixel of the output, so the pixels they cross are drawn, which
-/// their distance to the edge covers in part. A quad only moved to whole
-/// pixels has none, and draws as it would without (Skia leaves such a
-/// rect alone too).
-fn corners(
+/// Returns `([ProjectedVertex; 5], count)` with `count` in `3..=5` in cyclic
+/// polygon order, or `None` when the quad is empty, edge-on/non-finite, or
+/// completely behind the camera plane.
+fn project_quad(
     rect: RectF,
-    uv: RectF,
     transform: &Transform,
     layer_rect: Option<RectF>,
-) -> Option<Corners> {
-    if !transform.is_invertible() {
+) -> Option<([ProjectedVertex; 5], usize)> {
+    if !transform.has_invertible_2d_projection()
+        || !(rect.width > 0.0
+            && rect.height > 0.0
+            && rect.x.is_finite()
+            && rect.y.is_finite()
+            && rect.width.is_finite()
+            && rect.height.is_finite())
+    {
         return None;
     }
-    let map = |x: f32, y: f32| transform.map_point(PointF::new(x, y));
-    let to_pixels = |x: f32, y: f32| {
-        let p = map(x, y);
-        [p.x, p.y]
-    };
     let aligned = transform.as_translation().is_some()
-        && [map(rect.x, rect.y), map(rect.right(), rect.bottom())]
-            .iter()
-            .all(|p| p.x.fract() == 0.0 && p.y.fract() == 0.0);
+        && [
+            transform.map_point_2d(PointF::new(rect.x, rect.y)),
+            transform.map_point_2d(PointF::new(rect.right(), rect.bottom())),
+        ]
+        .iter()
+        .all(|p| p.is_some_and(|p| p.x.fract() == 0.0 && p.y.fract() == 0.0));
     let on = |a: f32, b: f32| (a - b).abs() < AA_EPSILON;
-    let [left, top, right, bottom] = match layer_rect {
+    let aa = match layer_rect {
         Some(layer) if !aligned => [
             on(rect.x, layer.x),
             on(rect.y, layer.y),
@@ -174,40 +207,362 @@ fn corners(
         ],
         _ => [false; 4],
     };
-    // The output's pixels a unit of the quad's x is from its left and
-    // right edges (the area a unit square maps to, over the length a unit
-    // of y maps to: its height across them), and a unit of y from its top
-    // and bottom.
-    let along_x = transform.map_vector(Vector2dF::new(1.0, 0.0));
-    let along_y = transform.map_vector(Vector2dF::new(0.0, 1.0));
-    let area = (along_x.x * along_y.y - along_x.y * along_y.x).abs();
-    let per_x = area / along_y.x.hypot(along_y.y);
-    let per_y = area / along_x.x.hypot(along_x.y);
-    let out_x = |aa: bool| if aa { 0.5 / per_x } else { 0.0 };
-    let out_y = |aa: bool| if aa { 0.5 / per_y } else { 0.0 };
-    let (x0, x1) = (rect.x - out_x(left), rect.right() + out_x(right));
-    let (y0, y1) = (rect.y - out_y(top), rect.bottom() + out_y(bottom));
-    let corner = |x: f32, y: f32| {
-        let edge = |aa: bool, d: f32| if aa { d } else { NO_EDGE };
+
+    let (rx0, ry0) = (f64::from(rect.x), f64::from(rect.y));
+    let (rx1, ry1) = (f64::from(rect.right()), f64::from(rect.bottom()));
+
+    // Fast path: constant positive `w` across `z = 0` (2D affine and
+    // non-perspective 3D transforms such as `translate3d`, `rotateY` without
+    // perspective, `scaleZ(0)`, or `perspective(d) * translateZ(z < d)`).
+    let m = &transform.0;
+    if m[3] == 0.0 && m[7] == 0.0 && m[15] > 0.0 && m[15].is_finite() {
+        let inv_w = if m[15] == 1.0 { 1.0 } else { 1.0 / m[15] };
+        let (a, b, c, d, e, f) = (
+            m[0] * inv_w,
+            m[1] * inv_w,
+            m[4] * inv_w,
+            m[5] * inv_w,
+            m[12] * inv_w,
+            m[13] * inv_w,
+        );
+        let area = (a * d - b * c).abs();
+        let len_x = a.hypot(b);
+        let len_y = c.hypot(d);
+        if !(area > 0.0 && area.is_finite() && len_x > 0.0 && len_y > 0.0) {
+            return None;
+        }
+        let per_x = area / len_y;
+        let per_y = area / len_x;
+        let out_x = |enabled: bool| if enabled { 0.5 / per_x } else { 0.0 };
+        let out_y = |enabled: bool| if enabled { 0.5 / per_y } else { 0.0 };
+        let (x0, x1) = (rx0 - out_x(aa[0]), rx1 + out_x(aa[2]));
+        let (y0, y1) = (ry0 - out_y(aa[1]), ry1 + out_y(aa[3]));
+        let make = |lx: f64, ly: f64| {
+            let edge = |enabled: bool, dist: f64| {
+                if enabled { f32_from_f64(dist) } else { NO_EDGE }
+            };
+            ProjectedVertex {
+                x: a * lx + c * ly + e,
+                y: b * lx + d * ly + f,
+                w: 1.0,
+                lx,
+                ly,
+                edges: [
+                    edge(aa[0], (lx - rx0) * per_x),
+                    edge(aa[1], (ly - ry0) * per_y),
+                    edge(aa[2], (rx1 - lx) * per_x),
+                    edge(aa[3], (ry1 - ly) * per_y),
+                ],
+            }
+        };
+        let tl = make(x0, y0);
+        let tr = make(x1, y0);
+        let br = make(x1, y1);
+        let bl = make(x0, y1);
+        return Some(([tl, tr, br, bl, tl], 4));
+    }
+
+    // Projective path: clip the 4-gon against `w >= NEAR_W_EPS` in homogeneous
+    // space before any perspective division.
+    #[derive(Clone, Copy, Default)]
+    struct ClipVert {
+        x: f64,
+        y: f64,
+        w: f64,
+        lx: f64,
+        ly: f64,
+        /// Original quad edge (0=left, 1=top, 2=right, 3=bottom) leaving this
+        /// vertex; `None` for the synthetic near-plane clip boundary.
+        out_edge: Option<u8>,
+    }
+
+    let corner_spec: [(f64, f64, u8); 4] = [
+        (rx0, ry0, 1), // top: tl -> tr
+        (rx1, ry0, 2), // right: tr -> br
+        (rx1, ry1, 3), // bottom: br -> bl
+        (rx0, ry1, 0), // left: bl -> tl
+    ];
+    let mut quad = [ClipVert::default(); 4];
+    for (slot, &(lx, ly, out_edge)) in quad.iter_mut().zip(&corner_spec) {
+        let [x, y, _, w] = transform.map_point_4d([lx, ly, 0.0, 1.0]);
+        if !(x.is_finite() && y.is_finite() && w.is_finite()) {
+            return None;
+        }
+        *slot = ClipVert {
+            x,
+            y,
+            w,
+            lx,
+            ly,
+            out_edge: Some(out_edge),
+        };
+    }
+
+    // Sutherland-Hodgman clip against the single half-space `w >= NEAR_W_EPS`.
+    let mut clipped = [ClipVert::default(); 5];
+    let mut count = 0usize;
+    for i in 0..4 {
+        let &a = quad.get(i)?;
+        let next_i = match i {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            _ => 0,
+        };
+        let &b = quad.get(next_i)?;
+        let a_in = a.w >= NEAR_W_EPS;
+        let b_in = b.w >= NEAR_W_EPS;
+        if a_in && let Some(slot) = clipped.get_mut(count) {
+            *slot = a;
+            count = count.saturating_add(1);
+        }
+        if a_in != b_in {
+            let denom = b.w - a.w;
+            if denom == 0.0 || !denom.is_finite() {
+                continue;
+            }
+            let t = ((NEAR_W_EPS - a.w) / denom).clamp(0.0, 1.0);
+            let inter = ClipVert {
+                x: a.x + (b.x - a.x) * t,
+                y: a.y + (b.y - a.y) * t,
+                w: NEAR_W_EPS,
+                lx: a.lx + (b.lx - a.lx) * t,
+                ly: a.ly + (b.ly - a.ly) * t,
+                out_edge: if a_in { None } else { a.out_edge },
+            };
+            if let Some(slot) = clipped.get_mut(count) {
+                *slot = inter;
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    if count < 3 {
+        return None;
+    }
+
+    // Screen-space positions and polygon centroid for consistent inward normals
+    // regardless of whether the transform flips winding.
+    let mut screen = [(0.0_f64, 0.0_f64); 5];
+    let (mut sum_x, mut sum_y) = (0.0_f64, 0.0_f64);
+    for (s, v) in screen.iter_mut().zip(clipped.iter()).take(count) {
+        let sx = v.x / v.w;
+        let sy = v.y / v.w;
+        if !(sx.is_finite() && sy.is_finite()) {
+            return None;
+        }
+        *s = (sx, sy);
+        sum_x += sx;
+        sum_y += sy;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "count is in 3..=5, exact in f64"
+    )]
+    let inv_n = 1.0 / (count as f64);
+    let (cx, cy) = (sum_x * inv_n, sum_y * inv_n);
+
+    // Inward unit normal and anchor point `(nx, ny, px, py)` for each clipped
+    // polygon edge, plus the four original quad AA edge equations.
+    let mut poly_edges: [Option<(f64, f64, f64, f64)>; 5] = [None; 5];
+    let mut aa_lines: [Option<(f64, f64, f64, f64)>; 4] = [None; 4];
+    for i in 0..count {
+        let next_i = if i.saturating_add(1) == count {
+            0
+        } else {
+            i.saturating_add(1)
+        };
+        let (Some(&(px, py)), Some(&(qx, qy)), Some(v)) =
+            (screen.get(i), screen.get(next_i), clipped.get(i))
+        else {
+            return None;
+        };
+        let (ex, ey) = (qx - px, qy - py);
+        let len = ex.hypot(ey);
+        if len > 1e-6 && len.is_finite() {
+            let (mut nx, mut ny) = (-ey / len, ex / len);
+            if nx * (cx - px) + ny * (cy - py) < 0.0 {
+                nx = -nx;
+                ny = -ny;
+            }
+            if let Some(slot) = poly_edges.get_mut(i) {
+                *slot = Some((nx, ny, px, py));
+            }
+            if let Some(k) = v.out_edge.map(usize::from)
+                && aa.get(k).copied().unwrap_or(false)
+                && let Some(line_slot) = aa_lines.get_mut(k)
+            {
+                *line_slot = Some((nx, ny, px, py));
+            }
+        }
+    }
+
+    // Outset AA outer edges by 0.5 screen pixels so fragments spanning
+    // [-0.5, 0.0] outside the edge are rasterized for smooth coverage.
+    if aa.iter().any(|&enabled| enabled)
+        && let Some(inv_h) = transform.inverse_2d_projection()
+    {
+        let mut outset = clipped;
+        for i in 0..count {
+            let prev_i = i.checked_sub(1).unwrap_or(count.saturating_sub(1));
+            let (Some(&prev_v), Some(&curr_v), Some(&(sx, sy))) =
+                (clipped.get(prev_i), clipped.get(i), screen.get(i))
+            else {
+                continue;
+            };
+            let s_prev = if prev_v
+                .out_edge
+                .is_some_and(|k| aa.get(usize::from(k)).copied().unwrap_or(false))
+            {
+                0.5
+            } else {
+                0.0
+            };
+            let s_curr = if curr_v
+                .out_edge
+                .is_some_and(|k| aa.get(usize::from(k)).copied().unwrap_or(false))
+            {
+                0.5
+            } else {
+                0.0
+            };
+            if s_prev == 0.0 && s_curr == 0.0 {
+                continue;
+            }
+            let delta = match (
+                poly_edges.get(prev_i).copied().flatten(),
+                poly_edges.get(i).copied().flatten(),
+            ) {
+                (Some((nx0, ny0, ..)), Some((nx1, ny1, ..))) => {
+                    let det = nx0 * ny1 - ny0 * nx1;
+                    if det.abs() > 0.1 {
+                        let mut dx_s = (-s_prev * ny1 + s_curr * ny0) / det;
+                        let mut dy_s = (-nx0 * s_curr + nx1 * s_prev) / det;
+                        let len = dx_s.hypot(dy_s);
+                        if len > MAX_AA_MITER && len.is_finite() {
+                            let scale = MAX_AA_MITER / len;
+                            dx_s *= scale;
+                            dy_s *= scale;
+                        }
+                        Some((dx_s, dy_s))
+                    } else {
+                        let bx = -(nx0 + nx1);
+                        let by = -(ny0 + ny1);
+                        let blen = bx.hypot(by);
+                        let shift = s_prev.max(s_curr);
+                        (blen > 1e-6).then(|| (bx / blen * shift, by / blen * shift))
+                    }
+                }
+                (Some((nx, ny, ..)), None) => Some((-nx * s_prev, -ny * s_prev)),
+                (None, Some((nx, ny, ..))) => Some((-nx * s_curr, -ny * s_curr)),
+                (None, None) => None,
+            };
+            let Some((dx_s, dy_s)) = delta else {
+                continue;
+            };
+            let (nsx, nsy) = (sx + dx_s, sy + dy_s);
+            let [lx_h, ly_h, _, lw_h] = inv_h.map_point_4d([nsx, nsy, 0.0, 1.0]);
+            if lw_h > NEAR_W_EPS && lw_h.is_finite() {
+                let (nlx, nly) = (lx_h / lw_h, ly_h / lw_h);
+                let [nx, ny, _, nw] = transform.map_point_4d([nlx, nly, 0.0, 1.0]);
+                if nw >= NEAR_W_EPS
+                    && nx.is_finite()
+                    && ny.is_finite()
+                    && nw.is_finite()
+                    && let Some(slot) = outset.get_mut(i)
+                {
+                    slot.x = nx;
+                    slot.y = ny;
+                    slot.w = nw;
+                    slot.lx = nlx;
+                    slot.ly = nly;
+                }
+            }
+        }
+        clipped = outset;
+    }
+
+    let mut out = [ProjectedVertex::default(); 5];
+    for (slot, v) in out.iter_mut().zip(clipped.iter()).take(count) {
+        let sx = v.x / v.w;
+        let sy = v.y / v.w;
+        if !(sx.is_finite() && sy.is_finite()) {
+            return None;
+        }
+        let eval = |line: Option<(f64, f64, f64, f64)>| match line {
+            Some((nx, ny, px, py)) => f32_from_f64(nx * (sx - px) + ny * (sy - py)),
+            None => NO_EDGE,
+        };
+        *slot = ProjectedVertex {
+            x: v.x,
+            y: v.y,
+            w: v.w,
+            lx: v.lx,
+            ly: v.ly,
+            edges: [
+                eval(aa_lines[0]),
+                eval(aa_lines[1]),
+                eval(aa_lines[2]),
+                eval(aa_lines[3]),
+            ],
+        };
+    }
+    Some((out, count))
+}
+
+/// Converts homogeneous target pixel coordinates `(x, y, w)` into normalized
+/// WebGPU clip space `[cx, cy, 0, cw]` for an output of `size`, dividing by
+/// `max_w` (uniform across a polygon) to keep `f32` precision optimal without
+/// altering screen projection or perspective interpolation ratios.
+fn to_clip_space(size: Size, x: f64, y: f64, w: f64, max_w: f64) -> Option<[f32; 4]> {
+    if size.is_empty() || !(max_w > 0.0 && max_w.is_finite()) {
+        return None;
+    }
+    let scale = 1.0 / max_w;
+    let (x, y, w) = (x * scale, y * scale, w * scale);
+    let (tw, th) = (f64::from(size.width), f64::from(size.height));
+    let cx = f32_from_f64(2.0 * x / tw - w);
+    let cy = f32_from_f64(w - 2.0 * y / th);
+    let cw = f32_from_f64(w);
+    (cx.is_finite() && cy.is_finite() && cw.is_finite() && cw > 0.0).then_some([cx, cy, 0.0, cw])
+}
+
+#[cfg(test)]
+type Corners = [([f32; 2], [f32; 2], [f32; 4]); 4];
+
+#[cfg(test)]
+fn corners(
+    rect: RectF,
+    uv: RectF,
+    transform: &Transform,
+    layer_rect: Option<RectF>,
+) -> Option<Corners> {
+    let (poly, count) = project_quad(rect, transform, layer_rect)?;
+    if count != 4 {
+        return None;
+    }
+    let convert = |v: ProjectedVertex| {
         (
-            to_pixels(x, y),
+            [f32_from_f64(v.x / v.w), f32_from_f64(v.y / v.w)],
             [
-                uv.x + (x - rect.x) / rect.width * uv.width,
-                uv.y + (y - rect.y) / rect.height * uv.height,
+                f32_from_f64(
+                    f64::from(uv.x)
+                        + (v.lx - f64::from(rect.x)) / f64::from(rect.width) * f64::from(uv.width),
+                ),
+                f32_from_f64(
+                    f64::from(uv.y)
+                        + (v.ly - f64::from(rect.y)) / f64::from(rect.height)
+                            * f64::from(uv.height),
+                ),
             ],
-            [
-                edge(left, (x - rect.x) * per_x),
-                edge(top, (y - rect.y) * per_y),
-                edge(right, (rect.right() - x) * per_x),
-                edge(bottom, (rect.bottom() - y) * per_y),
-            ],
+            v.edges,
         )
     };
+    // Cyclic order [tl, tr, br, bl] -> legacy test order [tl, tr, bl, br].
     Some([
-        corner(x0, y0),
-        corner(x1, y0),
-        corner(x0, y1),
-        corner(x1, y1),
+        convert(poly[0]),
+        convert(poly[1]),
+        convert(poly[3]),
+        convert(poly[2]),
     ])
 }
 
@@ -400,6 +755,9 @@ struct DrawCmd {
     /// Which of the frame's vertex buffers, and where in it.
     buffer: usize,
     first_vertex: u32,
+    /// Number of vertices (6 for an unclipped quad; 3, 6, or 9 for a
+    /// near-plane-clipped polygon triangulated as a fan).
+    vertex_count: u32,
     /// Which of the frame's color matrices it multiplies in (0: none).
     matrices: u32,
     blend: BlendMode,
@@ -445,7 +803,7 @@ struct BackdropDraw<'a> {
     snapshot: (u32, u32, u32, u32),
     pass_filters: &'a [FilterOperation],
     scissor: (u32, u32, u32, u32),
-    vertices: [BackdropVertex; 6],
+    vertices: Vec<BackdropVertex>,
     uniform: BackdropUniform,
     group: Option<BackdropGroup<'a>>,
 }
@@ -552,41 +910,49 @@ fn clamp_pixel_rect(
     (w > 0 && h > 0).then_some((ix0, iy0, w, h))
 }
 
-/// Builds the 6 vertices of the backdrop quad for `rect` mapped by `to_target`
-/// (with inverse `inv`), sampling `snapshot` and writing into a target of
-/// `draw_size` whose origin sits at `draw_origin` in the parent target.
+/// Builds the triangulated vertices of the backdrop quad for `rect` mapped by
+/// `to_target` (clipped against `w >= NEAR_W_EPS`), sampling `snapshot` and
+/// writing into a target of `draw_size` whose origin sits at `draw_origin` in
+/// the parent target.
 fn backdrop_vertices(
     rect: RectF,
     to_target: &Transform,
-    inv: &Transform,
     anti_alias: bool,
     snapshot: (u32, u32, u32, u32),
     draw_origin: (f32, f32),
     draw_size: Size,
-) -> Option<[BackdropVertex; 6]> {
-    let unit = RectF::new(0.0, 0.0, 1.0, 1.0);
-    let quad_corners = corners(rect, unit, to_target, anti_alias.then_some(rect))?;
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "snapshot coordinates fit in MAX_TEXTURE_SIZE (well under 2^24)"
-    )]
+) -> Option<Vec<BackdropVertex>> {
+    let (poly, count) = project_quad(rect, to_target, anti_alias.then_some(rect))?;
+    let max_w = poly.iter().take(count).fold(0.0_f64, |acc, v| acc.max(v.w));
     let (sx, sy, sw, sh) = (
-        snapshot.0 as f32,
-        snapshot.1 as f32,
-        snapshot.2 as f32,
-        snapshot.3 as f32,
+        f64::from(snapshot.0),
+        f64::from(snapshot.1),
+        f64::from(snapshot.2),
+        f64::from(snapshot.3),
     );
-    let make = |([px, py], _, _): ([f32; 2], [f32; 2], [f32; 4])| {
-        let [nx, ny] = WgpuRenderer::to_ndc(draw_size, px - draw_origin.0, py - draw_origin.1);
-        let local = inv.map_point(PointF::new(px, py));
-        BackdropVertex {
-            position: [nx, ny, 0.0, 1.0],
-            uv: [(px - sx) / sw, (py - sy) / sh],
-            local: [local.x, local.y],
-        }
-    };
-    let [tl, tr, bl, br] = quad_corners;
-    Some([make(tl), make(tr), make(bl), make(bl), make(tr), make(br)])
+    let (ox, oy) = (f64::from(draw_origin.0), f64::from(draw_origin.1));
+    let mut ring = Vec::with_capacity(count);
+    for v in poly.iter().take(count) {
+        let px = v.x / v.w;
+        let py = v.y / v.w;
+        let position = to_clip_space(draw_size, v.x - ox * v.w, v.y - oy * v.w, v.w, max_w)?;
+        ring.push(BackdropVertex {
+            position,
+            uv: [f32_from_f64((px - sx) / sw), f32_from_f64((py - sy) / sh)],
+            local: [f32_from_f64(v.lx), f32_from_f64(v.ly)],
+        });
+    }
+    let first = *ring.first()?;
+    let mut out = Vec::with_capacity(count.saturating_sub(2).saturating_mul(3));
+    for pair in ring.get(1..)?.windows(2) {
+        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        out.push(first);
+        out.push(a);
+        out.push(b);
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Encodes an optional rounded clip rect into the shader's `(rect, rx, ry)`
@@ -633,16 +999,19 @@ fn build_backdrop_draw<'a>(
     if vis_rect.2 == 0 || vis_rect.3 == 0 {
         return None;
     }
-    let to_target = Transform::translate(dx, dy).then(&sqs.quad_to_target_transform);
-    let inv = to_target.inverse()?;
+    let to_target =
+        Transform::translate(f64::from(dx), f64::from(dy)).then(&sqs.quad_to_target_transform);
+    if !to_target.has_invertible_2d_projection() {
+        return None;
+    }
     let rect = spec.bounds.rect;
     let aligned = to_target.as_translation().is_some()
         && [
-            to_target.map_point(PointF::new(rect.x, rect.y)),
-            to_target.map_point(PointF::new(rect.right(), rect.bottom())),
+            to_target.map_point_2d(PointF::new(rect.x, rect.y)),
+            to_target.map_point_2d(PointF::new(rect.right(), rect.bottom())),
         ]
         .iter()
-        .all(|p| p.x.fract() == 0.0 && p.y.fract() == 0.0);
+        .all(|p| p.is_some_and(|p| p.x.fract() == 0.0 && p.y.fract() == 0.0));
     let has_radii = spec
         .bounds
         .radii
@@ -679,7 +1048,6 @@ fn build_backdrop_draw<'a>(
         let bd_verts = backdrop_vertices(
             rect,
             &to_target,
-            &inv,
             anti_alias,
             snapshot,
             (0.0, 0.0),
@@ -738,7 +1106,6 @@ fn build_backdrop_draw<'a>(
     let bd_verts = backdrop_vertices(
         rect,
         &to_target,
-        &inv,
         anti_alias,
         snapshot,
         (gfx, gfy),
@@ -843,12 +1210,50 @@ fn push_quad(
         texels.width / w,
         texels.height / h,
     );
-    let quad_corners = corners(rect, uv, transform, layer_rect)?;
+    let to_target = Transform::translate(f64::from(dx), f64::from(dy)).then(transform);
+    let (poly, count) = project_quad(rect, &to_target, layer_rect)?;
+    let max_w = poly.iter().take(count).fold(0.0_f64, |acc, v| acc.max(v.w));
+    let (clip, clip_rx, clip_ry) = encode_rounded_clip(rounded_clip, dx, dy);
+    let (rx0, ry0, rw, rh) = (
+        f64::from(rect.x),
+        f64::from(rect.y),
+        f64::from(rect.width),
+        f64::from(rect.height),
+    );
+    let (uvx, uvy, uvw, uvh) = (
+        f64::from(uv.x),
+        f64::from(uv.y),
+        f64::from(uv.width),
+        f64::from(uv.height),
+    );
+    let mut ring = [Vertex {
+        position: [0.0; 4],
+        uv: [0.0; 2],
+        color,
+        clip,
+        clip_rx,
+        clip_ry,
+        edges: [NO_EDGE; 4],
+    }; 5];
+    for (slot, v) in ring.iter_mut().zip(poly.iter()).take(count) {
+        let position = to_clip_space(target_size, v.x, v.y, v.w, max_w)?;
+        slot.position = position;
+        slot.uv = [
+            f32_from_f64(uvx + (v.lx - rx0) / rw * uvw),
+            f32_from_f64(uvy + (v.ly - ry0) / rh * uvh),
+        ];
+        slot.edges = v.edges;
+    }
+    let tri_count = count.saturating_sub(2);
+    let vert_count = tri_count.saturating_mul(3);
+    if vert_count == 0 {
+        return None;
+    }
     if vertices
         .last()
-        .is_none_or(|v| v.len() >= VERTICES_PER_BUFFER)
+        .is_none_or(|v| v.len().saturating_add(vert_count) > VERTICES_PER_BUFFER)
     {
-        vertices.push(Vec::with_capacity(6));
+        vertices.push(Vec::with_capacity(vert_count));
     }
     let buffer = vertices.len().saturating_sub(1);
     let target_buf = vertices.last_mut()?;
@@ -857,26 +1262,15 @@ fn push_quad(
         reason = "fewer than VERTICES_PER_BUFFER (1.5 million) in a buffer"
     )]
     let first_vertex = target_buf.len() as u32;
-    let (clip, clip_rx, clip_ry) = encode_rounded_clip(rounded_clip, dx, dy);
-    let [top_left, top_right, bottom_left, bottom_right] = quad_corners;
-    for ([x, y], uv, edges) in [
-        top_left,
-        top_right,
-        bottom_left,
-        bottom_left,
-        top_right,
-        bottom_right,
-    ] {
-        let [nx, ny] = WgpuRenderer::to_ndc(target_size, x + dx, y + dy);
-        target_buf.push(Vertex {
-            position: [nx, ny, 0.0, 1.0],
-            uv,
-            color,
-            clip,
-            clip_rx,
-            clip_ry,
-            edges,
-        });
+    let vertex_count = u32::try_from(vert_count).ok()?;
+    let first = *ring.first()?;
+    for pair in ring.get(1..count)?.windows(2) {
+        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
+            return None;
+        };
+        target_buf.push(first);
+        target_buf.push(a);
+        target_buf.push(b);
     }
     Some(DrawCmd {
         source,
@@ -884,6 +1278,7 @@ fn push_quad(
         scissor,
         buffer,
         first_vertex,
+        vertex_count,
         matrices,
         blend,
     })
@@ -1217,14 +1612,6 @@ impl WgpuRenderer {
             let uploaded = self.context.upload(*size, &pixels[..]);
             self.resources.insert(*id, uploaded);
         }
-    }
-
-    /// Target pixels -> clip space for an output of `size`.
-    fn to_ndc(size: Size, x: f32, y: f32) -> [f32; 2] {
-        [
-            x / size.width as f32 * 2.0 - 1.0,
-            1.0 - y / size.height as f32 * 2.0,
-        ]
     }
 
     fn scissor(size: Size, clip: Option<RectF>) -> Option<(u32, u32, u32, u32)> {
@@ -2064,12 +2451,7 @@ impl WgpuRenderer {
             pass.set_bind_group(1, matrices, &[offset]);
             *bound_matrices = Some(cmd.matrices);
         }
-        #[expect(
-            clippy::arithmetic_side_effects,
-            reason = "the quad's six vertices are in the buffer, whose length \
-                  `first_vertex` fits (see where it is taken)"
-        )]
-        let vertices = cmd.first_vertex..cmd.first_vertex + 6;
+        let vertices = cmd.first_vertex..cmd.first_vertex.saturating_add(cmd.vertex_count);
         pass.draw(vertices, 0..1);
     }
 
@@ -2462,7 +2844,7 @@ mod tests {
         );
         // The left corners are where the tile's left edge is: not moved
         // along x, only out along y (a quarter of a unit, half a pixel).
-        let left = scaled.map_point(PointF::new(4.0, -0.25));
+        let left = scaled.map_point_2d(PointF::new(4.0, -0.25)).unwrap();
         assert_near(top_left.0, [left.x, left.y]);
         // Not on its layer at all (no layer rect): none is.
         let none = corners(tile, UNIT, &scaled, None).expect("drawn");
@@ -2489,8 +2871,8 @@ mod tests {
     fn a_quad_whose_matrix_cant_be_inverted_isnt_drawn() {
         for flat in [
             Transform::scale(0.0, 1.0),
-            Transform::scale(f32::NAN, 1.0),
-            Transform::scale(f32::INFINITY, 1.0),
+            Transform::scale(f64::NAN, 1.0),
+            Transform::scale(f64::INFINITY, 1.0),
         ] {
             assert!(corners(UNIT, UNIT, &flat, None).is_none(), "{flat:?}");
         }
@@ -2762,7 +3144,7 @@ mod drawing_tests {
 
     use std::sync::Mutex;
 
-    use gfx::{Color, PointF, RRectF, RectF, Size, SizeF, Transform};
+    use gfx::{Color, PointF, RRectF, RectF, Size, SizeF, Transform, Vector2dF};
     use protocol::viz::*;
 
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -3289,7 +3671,7 @@ mod drawing_tests {
         // The pixels the edge between them goes through, away from the
         // layer's own edges.
         for y in 3..=13 {
-            let on = transform.map_point(PointF::new(8.0, y as f32));
+            let on = transform.map_point_2d(PointF::new(8.0, y as f32)).unwrap();
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
@@ -3319,7 +3701,7 @@ mod drawing_tests {
                         solid(Color::rgb(255, 0, 0), all),
                     ),
                     (
-                        turned(Transform::scale(f32::NAN, 1.0), None),
+                        turned(Transform::scale(f64::NAN, 1.0), None),
                         solid(Color::rgb(255, 0, 0), all),
                     ),
                     (
@@ -4287,7 +4669,7 @@ mod drawing_tests {
 
     fn moved(x: f32, y: f32) -> SharedQuadState {
         SharedQuadState {
-            quad_to_target_transform: Transform::translate(x, y),
+            quad_to_target_transform: Transform::translate(f64::from(x), f64::from(y)),
             ..SharedQuadState::default()
         }
     }
@@ -5805,6 +6187,218 @@ mod drawing_tests {
         assert_eq!(renderer.filter_textures.made, 2);
         assert_eq!(px(&copy, 2, 2), [255, 0, 0, 255]);
         assert_eq!(px(&copy, 8, 8), [0, 255, 255, 255]);
+        renderer.shutdown();
+    }
+
+    #[test]
+    fn project_quad_clips_near_plane_to_3_4_5_vertices_and_handles_scale_z_zero() {
+        let rect = RectF::new(-40.0, -40.0, 80.0, 80.0);
+        let tilt = Transform::rotate_x(45.0).then(&Transform::rotate_y(45.0));
+
+        // 1 corner behind camera -> 5-vertex clipped pentagon.
+        let clip_one = Transform::perspective(35.0).then(&tilt);
+        let (poly5, n5) = project_quad(rect, &clip_one, Some(rect)).expect("pentagon");
+        assert_eq!(n5, 5);
+        assert!(poly5.iter().take(n5).all(|v| v.w >= NEAR_W_EPS));
+
+        // 2 corners behind camera -> 4-vertex clipped quad.
+        let clip_two = Transform::perspective(35.0)
+            .then(&Transform::translate_3d(0.0, 0.0, 30.0))
+            .then(&tilt);
+        let (poly4, n4) = project_quad(rect, &clip_two, None).expect("clipped quad");
+        assert_eq!(n4, 4);
+        assert!(poly4.iter().take(n4).all(|v| v.w >= NEAR_W_EPS));
+
+        // 3 corners behind camera -> 3-vertex clipped triangle.
+        let clip_three = Transform::perspective(35.0)
+            .then(&Transform::translate_3d(0.0, 0.0, 50.0))
+            .then(&tilt);
+        let (poly3, n3) = project_quad(rect, &clip_three, None).expect("clipped triangle");
+        assert_eq!(n3, 3);
+        assert!(poly3.iter().take(n3).all(|v| v.w >= NEAR_W_EPS));
+
+        // All 4 corners behind camera -> discarded.
+        let all_behind =
+            Transform::perspective(100.0).then(&Transform::translate_3d(0.0, 0.0, 200.0));
+        assert!(project_quad(rect, &all_behind, None).is_none());
+
+        // `scaleZ(0)` stays visible; edge-on `rotateY(90deg)` is discarded.
+        let (_, n_flat) =
+            project_quad(rect, &Transform::scale_3d(1.0, 1.0, 0.0), None).expect("scaleZ(0)");
+        assert_eq!(n_flat, 4);
+        assert!(project_quad(rect, &Transform::rotate_y(90.0), None).is_none());
+    }
+
+    /// Perspective trapezoid shape, per-edge AA, and hardware perspective-correct
+    /// UV interpolation (distinguishing true 4x4 homogeneous clip positions from
+    /// broken affine UV interpolation).
+    #[test]
+    fn perspective_quad_renders_trapezoid_with_perspective_correct_uv_and_aa() {
+        let _gpu = gpu();
+        let size = Size::new(64, 64);
+        let tex_size = Size::new(4, 1);
+        // Left half (u < 0.5) red, right half (u > 0.5) green.
+        let pixels: Vec<u8> = [
+            [255, 0, 0, 255],
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 255, 0, 255],
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let rect = RectF::new(-20.0, -10.0, 40.0, 20.0);
+        let persp = Transform::translate(32.0, 32.0)
+            .then(&Transform::perspective(40.0))
+            .then(&Transform::rotate_y(60.0));
+        let mut f = frame(
+            size,
+            turned(persp, Some(rect)),
+            vec![DrawQuad {
+                rect,
+                shared_quad_state: 0,
+                material: Material::Texture {
+                    resource_id: ResourceId(1),
+                    tex_coord_rect: RectF::new(0.0, 0.0, 4.0, 1.0),
+                    nearest_neighbor: true,
+                },
+            }],
+        );
+        f.resource_list.push(TransferableResource {
+            id: ResourceId(1),
+            size: tex_size,
+            format: ResourceFormat::Rgba8Premul,
+            pixels: protocol::BigBuffer::from([]),
+            shared_image: Some(SharedImage::from_mailbox(Mailbox(91))),
+        });
+        let mut disp = display(size);
+        disp.create_shared_image(SINK, Mailbox(91), tex_size, &pixels);
+        disp.flush_shared_images();
+        disp.submit_compositor_frame(SINK, LocalSurfaceId::default(), f);
+        let copy = draw(&mut disp);
+
+        // Near (left) side is taller than far (right) side: at y = 19 and y = 44,
+        // x = 18 is inside (red) while x = 36 is outside (white).
+        assert_eq!(px(&copy, 18, 19), [255, 0, 0, 255], "near edge top");
+        assert_eq!(px(&copy, 18, 44), [255, 0, 0, 255], "near edge bottom");
+        assert_eq!(
+            px(&copy, 36, 19),
+            [255, 255, 255, 255],
+            "far edge top outside"
+        );
+        assert_eq!(
+            px(&copy, 36, 44),
+            [255, 255, 255, 255],
+            "far edge bottom outside"
+        );
+
+        // Perspective-correct UV places the u = 0.5 boundary at x = 32 (not the
+        // affine midpoint x ≈ 26.7), so (28, 32) is red and (35, 32) is green.
+        assert_eq!(
+            px(&copy, 28, 32),
+            [255, 0, 0, 255],
+            "perspective-correct left half"
+        );
+        assert_eq!(
+            px(&copy, 35, 32),
+            [0, 255, 0, 255],
+            "perspective-correct right half"
+        );
+
+        // Sloped top edge around x = 24 is anti-aliased (intermediate pink pixel
+        // between white background and solid red).
+        let has_aa = (16..24).any(|y| {
+            let p = px(&copy, 24, y);
+            p[0] == 255 && p[1] > 10 && p[1] < 245 && p[2] == p[1]
+        });
+        assert!(has_aa, "sloped perspective edge must be anti-aliased");
+    }
+
+    /// Near-plane clipping (`w >= 1e-4`) prevents vertices behind the camera from
+    /// flipping across the screen, and discards fully-behind-camera quads.
+    #[test]
+    fn perspective_quad_clips_behind_camera_without_flipping() {
+        let _gpu = gpu();
+        let size = Size::new(64, 64);
+        let rect = RectF::new(-120.0, -10.0, 140.0, 20.0);
+        let crossing = Transform::translate(32.0, 32.0)
+            .then(&Transform::perspective(50.0))
+            .then(&Transform::rotate_y(60.0));
+        let mut disp = display(size);
+        disp.submit_compositor_frame(
+            SINK,
+            LocalSurfaceId::default(),
+            frame(size, turned(crossing, None), vec![solid(RED, rect)]),
+        );
+        let copy = draw(&mut disp);
+        // Left extension and center are drawn red; right side beyond x = 39.4 stays white
+        // (an unclipped w < 0 corner would flip to x ≈ +87 and paint x = 50 red).
+        assert_eq!(px(&copy, 5, 32), [255, 0, 0, 255]);
+        assert_eq!(px(&copy, 32, 32), [255, 0, 0, 255]);
+        assert_eq!(px(&copy, 50, 32), [255, 255, 255, 255]);
+
+        // Fully behind camera: draws nothing, canvas stays white.
+        let behind = Transform::translate(32.0, 32.0)
+            .then(&Transform::perspective(50.0))
+            .then(&Transform::translate_3d(0.0, 0.0, 100.0));
+        disp.submit_compositor_frame(
+            SINK,
+            LocalSurfaceId::default(),
+            frame(
+                size,
+                turned(behind, None),
+                vec![solid(RED, RectF::new(-20.0, -20.0, 40.0, 40.0))],
+            ),
+        );
+        let empty = draw(&mut disp);
+        assert_eq!(px(&empty, 32, 32), [255, 255, 255, 255]);
+    }
+
+    /// Backdrop-filter under 3D perspective uses linear screen UV and
+    /// perspective-correct local coordinates.
+    #[test]
+    fn perspective_backdrop_filter_inverts_trapezoid_cleanly() {
+        let _gpu = gpu();
+        let size = Size::new(64, 64);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let full = RectF::new(0.0, 0.0, 64.0, 64.0);
+        let left_half = RectF::new(0.0, 0.0, 32.0, 64.0);
+        let right_half = RectF::new(32.0, 0.0, 32.0, 64.0);
+        let local = RectF::new(-20.0, -10.0, 40.0, 20.0);
+        let mut child = render_pass(2, local, vec![], vec![]);
+        child.backdrop_filters = vec![invert_filter()];
+        // Rounded bounds test perspective-correct `local` interpolation as well.
+        child.backdrop_filter_bounds = Some(RRectF {
+            rect: local,
+            radii: [SizeF::new(4.0, 4.0); 4],
+        });
+        let persp = Transform::translate(32.0, 32.0)
+            .then(&Transform::perspective(40.0))
+            .then(&Transform::rotate_y(60.0));
+        let copy = draw_passes(
+            &mut renderer,
+            size,
+            vec![
+                child,
+                render_pass(
+                    1,
+                    full,
+                    vec![SharedQuadState::default(), turned(persp, None)],
+                    vec![
+                        draws(2, local, 1),
+                        solid(RED, left_half),
+                        solid(BLUE, right_half),
+                    ],
+                ),
+            ],
+        );
+        // Left of x=32 is red -> inverted to cyan; right of x=32 is blue -> inverted to yellow.
+        // Screen-space linear `uv` must keep the red/blue seam aligned at x = 32 (not shifted by w).
+        assert_eq!(px(&copy, 18, 22), [0, 255, 255, 255]);
+        assert_eq!(px(&copy, 30, 32), [0, 255, 255, 255]);
+        assert_eq!(px(&copy, 34, 32), [255, 255, 0, 255]);
+        // Far side top outside trapezoid: stays blue [0, 0, 255, 255].
+        assert_eq!(px(&copy, 36, 19), [0, 0, 255, 255]);
         renderer.shutdown();
     }
 }

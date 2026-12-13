@@ -30,7 +30,7 @@ use compositor_paint::{BlendMode, FilterQuality, LineCap, LineJoin, PaintOp};
 use computed_style::{
     CanvasFont, ComputedColor, Direction, FontKerning, TextAlign, TextBaseline, TextRendering,
 };
-use gfx::{Path, Size, Transform};
+use gfx::{Affine, Path, Size};
 
 /// HTML's `PredefinedColorSpace`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -237,7 +237,7 @@ pub struct CanvasData {
     pub ops: Vec<PaintOp>,
     /// The matrix the last `SetMatrix` in `ops` set, if any, and no
     /// `Restore` since: a draw under the same one records no other.
-    pub matrix: Option<Transform>,
+    pub matrix: Option<Affine>,
     /// The current default path (HTML's "current default path"; Blink's
     /// `CanvasPath`): in the current transform's space (each change of
     /// transform maps it into the new one), or in the bitmap's pixels

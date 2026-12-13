@@ -4,7 +4,7 @@
 //! as Blink and HTML say.
 
 use base::numerics::f32_from_f64;
-use gfx::{Path, PointF, RectF, SizeF, Transform};
+use gfx::{Affine, Path, PointF, RectF, SizeF};
 
 use crate::CanvasData;
 use crate::context::{IDENTITY, inverse, invertible, to_gfx};
@@ -26,7 +26,7 @@ pub trait CanvasPath {
 /// bitmap's pixels then (shapes add nothing).
 pub struct PathBuilder<'a> {
     pub path: &'a mut Path,
-    pub singular: Option<Transform>,
+    pub singular: Option<Affine>,
 }
 
 impl PathBuilder<'_> {

@@ -249,7 +249,7 @@ fn wave(rect: RectF, offset: f32, color: Color, css: f32) -> (PaintOp, RectF) {
     let top = (rect.y + offset + 0.5 - reach).floor();
     let bottom = (rect.y + offset + 0.5 + reach).ceil();
     let bounds = scale_rect(RectF::new(rect.x, top, rect.width, bottom - top), css);
-    path.transform(&gfx::Transform::scale(css, css));
+    path.transform(&gfx::Affine::scale(css, css));
     let flags = PaintFlags::stroke(color, thickness * css);
     let op = PaintOp::DrawClipped {
         polygon: polygon(bounds),
@@ -310,7 +310,7 @@ pub(crate) fn shadow_of(
             },
             PaintOp::DrawPath { path, flags: f } => {
                 let mut path = path.clone();
-                path.transform(&gfx::Transform::translate(dx, dy));
+                path.transform(&gfx::Affine::translate(dx, dy));
                 PaintOp::DrawPath {
                     path,
                     flags: flags(f),

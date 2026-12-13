@@ -9,7 +9,7 @@
 
 use base::numerics::{clamp_round, f32_from_f64};
 
-use crate::{Path, PointF, RectF, Transform};
+use crate::{Affine, Path, PointF, RectF};
 
 /// What script reads of an SVG element's geometry, as laid out.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -18,10 +18,10 @@ pub struct SvgGeometry {
     /// the origin if it has none or isn't rendered.
     pub bbox: RectF,
     /// From its user space to its nearest viewport's (`getCTM()`).
-    pub ctm: Transform,
+    pub ctm: Affine,
     /// From its user space to the viewport of the frame showing it, CSS px
     /// (`getScreenCTM()`).
-    pub screen_ctm: Transform,
+    pub screen_ctm: Affine,
     /// Its bounding box there, its one client rect (`getClientRects()`);
     /// `None` if it has none: not rendered, or in a hidden container
     /// (`<defs>`). Also what makes it a rendered one that can take the
@@ -33,8 +33,8 @@ impl Default for SvgGeometry {
     fn default() -> Self {
         Self {
             bbox: RectF::new(0.0, 0.0, 0.0, 0.0),
-            ctm: Transform::IDENTITY,
-            screen_ctm: Transform::IDENTITY,
+            ctm: Affine::IDENTITY,
+            screen_ctm: Affine::IDENTITY,
             client_rect: None,
         }
     }
@@ -186,7 +186,7 @@ pub mod matrix {
         [1.0, float(angle).to_radians().tan(), 0.0, 1.0, 0.0, 0.0]
     }
 
-    /// `SVGPoint`'s `matrixTransform()`: (`x`, `y`) through `matrix`, as
+    /// `SVGPoint`'s `matrixAffine()`: (`x`, `y`) through `matrix`, as
     /// floats.
     pub fn transform_point([a, b, c, d, e, f]: MatrixValues, [x, y]: [f64; 2]) -> [f64; 2] {
         [float(a * x + c * y + e), float(b * x + d * y + f)]

@@ -53,8 +53,15 @@ impl PropertyTreeState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransformNode {
     pub parent: Option<TransformNodeId>,
-    /// From this node's space to the parent's.
+    /// Exact 4×4 transform from this node's space to the parent's.
     pub matrix: Transform,
+    /// Whether this node flattens its inherited 4×4 transform before
+    /// pre-multiplying `matrix` (Chromium `cc::TransformNode::
+    /// flattens_inherited_transform`).
+    pub flattens_inherited_transform: bool,
+    /// Whether this node hides its content when its accumulated 4×4 transform
+    /// faces away from the viewer (`backface-visibility: hidden`).
+    pub backface_hidden: bool,
     /// Whether what is under it stays where it is when the frame's
     /// viewport scrolls (`position: fixed`): in a
     /// child frame the node already sits above the frame's scroll
@@ -239,6 +246,8 @@ impl PropertyTrees {
             transform: vec![TransformNode {
                 parent: None,
                 matrix: Transform::IDENTITY,
+                flattens_inherited_transform: true,
+                backface_hidden: false,
                 fixed: false,
                 sticky: None,
             }],
@@ -308,6 +317,8 @@ impl PropertyTrees {
         self.transform.push(TransformNode {
             parent: Some(parent),
             matrix,
+            flattens_inherited_transform: true,
+            backface_hidden: false,
             fixed,
             sticky: None,
         });
@@ -380,26 +391,69 @@ impl PropertyTrees {
         mut node: TransformNodeId,
         ancestor: TransformNodeId,
     ) -> Option<Transform> {
-        let mut to = Transform::IDENTITY;
+        let mut chain = Vec::new();
         while node != ancestor {
             let n = &self.transform[node.0];
-            to = n.matrix.then(&to);
+            chain.push(node);
             node = n.parent?;
+        }
+        let mut to = Transform::IDENTITY;
+        for id in chain.into_iter().rev() {
+            let n = &self.transform[id.0];
+            if n.flattens_inherited_transform {
+                to = to.flatten();
+            }
+            to = to.then(&n.matrix);
         }
         Some(to)
     }
 
-    /// Each transform node's matrix to the root space.
+    /// Each transform node's accumulated 4×4 matrix to the root space,
+    /// applying `flattens_inherited_transform` at each step.
     pub fn to_root(&self) -> Vec<Transform> {
         let mut out: Vec<Transform> = Vec::with_capacity(self.transform.len());
         for node in &self.transform {
             let matrix = match node.parent {
-                Some(parent) => out[parent.0].then(&node.matrix),
+                Some(parent) => {
+                    let base = if node.flattens_inherited_transform {
+                        out[parent.0].flatten()
+                    } else {
+                        out[parent.0]
+                    };
+                    base.then(&node.matrix)
+                }
                 None => node.matrix,
             };
             out.push(matrix);
         }
         out
+    }
+
+    /// For each transform node, whether it or any ancestor has
+    /// `backface-visibility: hidden` while facing away from the viewer.
+    pub fn backface_culled(&self, to_root: &[Transform]) -> Vec<bool> {
+        let mut culled = Vec::with_capacity(self.transform.len());
+        for (i, node) in self.transform.iter().enumerate() {
+            let parent_culled = node.parent.is_some_and(|p| culled[p.0]);
+            let self_culled = node.backface_hidden && to_root[i].is_back_face_visible();
+            culled.push(parent_culled || self_culled);
+        }
+        culled
+    }
+
+    /// Whether a single transform node is hidden by `backface-visibility:
+    /// hidden` on itself or an ancestor.
+    pub fn is_backface_culled(&self, node: TransformNodeId) -> bool {
+        let to_root = self.to_root();
+        let mut at = Some(node);
+        while let Some(id) = at {
+            let current = &self.transform[id.0];
+            if current.backface_hidden && to_root[id.0].is_back_face_visible() {
+                return true;
+            }
+            at = current.parent;
+        }
+        false
     }
 
     /// The clip nodes from the outermost to `clip`, without the root.
@@ -477,6 +531,7 @@ pub(crate) enum NodeRole {
     /// How far a sticky box sticks.
     StickyTranslation,
     Transform,
+    Perspective,
     Effect,
     /// Hidden by layout.
     Hidden,
@@ -688,6 +743,8 @@ impl TransformNode {
     pub(crate) const EMPTY: Self = Self {
         parent: Some(TransformNodeId(0)),
         matrix: Transform::IDENTITY,
+        flattens_inherited_transform: true,
+        backface_hidden: false,
         fixed: false,
         sticky: None,
     };

@@ -124,7 +124,7 @@ fn stroke_outline(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Transform;
+    use crate::Affine;
 
     fn square(x: f32, y: f32, size: f32) -> Path {
         let mut path = Path::new();
@@ -147,7 +147,7 @@ mod tests {
     #[test]
     fn contains_by_the_rule_and_on_the_edges() {
         let mut nested = square(0.0, 0.0, 10.0);
-        nested.add_path(&square(2.0, 2.0, 6.0), &Transform::IDENTITY);
+        nested.add_path(&square(2.0, 2.0, 6.0), &Affine::IDENTITY);
         let at = |x, y| PointF::new(x, y);
         assert!(nested.contains(at(5.0, 5.0), FillRule::NonZero));
         assert!(!nested.contains(at(5.0, 5.0), FillRule::EvenOdd));
@@ -223,7 +223,7 @@ mod tests {
     #[test]
     fn add_path_appends_through_the_transform() {
         let mut path = square(0.0, 0.0, 1.0);
-        path.add_path(&square(0.0, 0.0, 1.0), &Transform::translate(5.0, 0.0));
+        path.add_path(&square(0.0, 0.0, 1.0), &Affine::translate(5.0, 0.0));
         assert!(path.contains(PointF::new(5.5, 0.5), FillRule::NonZero));
         assert!(!path.contains(PointF::new(3.0, 0.5), FillRule::NonZero));
         assert_eq!(path.elements().len(), 10);

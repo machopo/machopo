@@ -214,7 +214,10 @@ pub(crate) fn property_value<'gc>(
         // the box; but for an SVG element, which never has a CSS box, its
         // matrix (Chrome's reference box is then the SVG viewport, which
         // machopo doesn't hand out yet: percentages are of nothing).
-        if element_box.is_none() && property.eq_ignore_ascii_case("transform") {
+        if element_box.is_none()
+            && (property.eq_ignore_ascii_case("transform")
+                || property.eq_ignore_ascii_case("-webkit-transform"))
+        {
             let svg = cx
                 .qualified_name(element)
                 .is_some_and(|name| name.namespace() == dom::names::SVG_NAMESPACE);
@@ -236,7 +239,9 @@ fn resolved_from_box(
     element_box: &ElementBox,
     style: &ComputedStyle,
 ) -> Option<String> {
-    if property.eq_ignore_ascii_case("transform") {
+    if property.eq_ignore_ascii_case("transform")
+        || property.eq_ignore_ascii_case("-webkit-transform")
+    {
         return Some(style_resolver::resolved_transform(
             style,
             element_box.border_box.size(),
@@ -245,7 +250,9 @@ fn resolved_from_box(
     // Of its reference box: the content box for `content-box` and
     // `fill-box`, else the border box. An inline element, which no
     // transform applies to, has its computed value.
-    if property.eq_ignore_ascii_case("transform-origin") {
+    if property.eq_ignore_ascii_case("transform-origin")
+        || property.eq_ignore_ascii_case("-webkit-transform-origin")
+    {
         let block = element_box.block?;
         let mut size = element_box.border_box.size();
         if matches!(
@@ -258,6 +265,15 @@ fn resolved_from_box(
             size.height = (size.height - top - bottom).max(0.0);
         }
         return Some(style_resolver::resolved_transform_origin(style, size));
+    }
+    if property.eq_ignore_ascii_case("perspective-origin")
+        || property.eq_ignore_ascii_case("-webkit-perspective-origin")
+    {
+        let _ = element_box.block?;
+        return Some(style_resolver::resolved_perspective_origin(
+            style,
+            element_box.border_box.size(),
+        ));
     }
     used_value(property, element_box, style)
 }

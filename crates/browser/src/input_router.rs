@@ -603,7 +603,7 @@ impl InputRouter {
             let tx = self
                 .hit_test
                 .transform_to_target(host.main_frame_sink_id(), sink)?;
-            tx.map_point(tab_pt)
+            tx.map_point_2d(tab_pt)?
         };
         (pt.x.is_finite() && pt.y.is_finite()).then_some(pt)
     }
@@ -624,7 +624,7 @@ impl InputRouter {
             let sink = host.frame_sink_for_local_root(root)?;
             self.hit_test
                 .transform_to_target(host.main_frame_sink_id(), sink)?
-                .inverse()?
+                .inverse_2d_projection()?
                 .map_rect(rect)
         };
         [mapped.x, mapped.y, mapped.width, mapped.height]
@@ -802,7 +802,10 @@ impl InputRouter {
                 if let Some(tx) = live_tx {
                     capture.cached_transform = tx;
                 }
-                let local_pt = capture.cached_transform.map_point(tab_pt);
+                let local_pt = capture
+                    .cached_transform
+                    .map_point_2d(tab_pt)
+                    .unwrap_or(tab_pt);
                 if matches!(event, InputEvent::MouseUp { buttons: 0, .. }) {
                     self.mouse_capture = None;
                 }
@@ -1017,11 +1020,11 @@ fn fallback_tab_to_child(
     child_point: PointF,
 ) -> Transform {
     let offset = Transform::translate(
-        child_point.x - queried_point.x,
-        child_point.y - queried_point.y,
+        f64::from(child_point.x - queried_point.x),
+        f64::from(child_point.y - queried_point.y),
     );
     let combined = offset.then(&queried_tab_to_target);
-    if combined.0.iter().all(|v| v.is_finite()) {
+    if combined.is_finite() {
         combined
     } else {
         Transform::IDENTITY
@@ -2667,5 +2670,69 @@ mod tests {
         router.on_input_event_ack(&mut host, ROOT_B, Some(7), None, None);
         assert_eq!(router.input_in_flight(), 0);
         assert_eq!(host.posted_acks, vec![(Some(100), false), (None, false)]);
+    }
+
+    #[test]
+    fn perspective_3d_child_routes_pointer_and_maps_rect_to_tab() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.set_parent(ROOT_B, ROOT_A);
+        let mut router = InputRouter::default();
+        let t0 = Instant::now();
+
+        let persp = Transform::translate(100.0, 50.0)
+            .then(&Transform::perspective(400.0))
+            .then(&Transform::rotate_y(45.0));
+        router.set_hit_test_regions(Arc::from(vec![
+            region(
+                SINK_A,
+                HitTestFlags::MINE,
+                RectF::new(0.0, 0.0, 400.0, 400.0),
+                Transform::IDENTITY,
+                1,
+            ),
+            region(
+                SINK_B,
+                HitTestFlags::CHILD_SURFACE,
+                RectF::new(0.0, 0.0, 100.0, 100.0),
+                persp,
+                0,
+            ),
+        ]));
+
+        let local = PointF::new(40.0, 60.0);
+        let screen = persp.map_point_2d(local).unwrap();
+        router.forward_input_event(
+            &mut host,
+            InputEvent::MouseDown {
+                x: screen.x,
+                y: screen.y,
+                button: MouseButton::Left,
+                buttons: 1,
+                modifiers: Modifiers::NONE,
+                click_count: 1,
+            },
+            t0,
+        );
+        assert_eq!(host.sent_input.len(), 1);
+        assert_eq!(host.sent_input[0].0, ROOT_B);
+        let InputEvent::MouseDown { x, y, .. } = host.sent_input[0].1 else {
+            panic!("expected MouseDown");
+        };
+        assert!((x - local.x).abs() < 1e-2 && (y - local.y).abs() < 1e-2);
+
+        // Popup rect in child space maps back into tab space via `inverse_2d_projection`.
+        let child_rect = RectF::new(10.0, 20.0, 30.0, 20.0);
+        let in_tab = router
+            .local_root_rect_in_tab(&host, ROOT_B, child_rect)
+            .expect("projected rect in tab");
+        let expected = persp.map_rect(child_rect);
+        assert!(
+            (in_tab.x - expected.x).abs() < 1e-2
+                && (in_tab.y - expected.y).abs() < 1e-2
+                && (in_tab.width - expected.width).abs() < 1e-2
+                && (in_tab.height - expected.height).abs() < 1e-2,
+            "got {in_tab:?}, expected {expected:?}"
+        );
     }
 }

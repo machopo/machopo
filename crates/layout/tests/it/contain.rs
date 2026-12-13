@@ -322,3 +322,34 @@ fn a_containing_cell_lays_out_against_the_rows_height() {
     assert_eq!(cell.height, 100.0);
     assert_eq!(x.y + x.height, cell.y + cell.height);
 }
+
+/// Individual transform properties (`translate`, `scale`, `rotate`) and
+/// `perspective` (including on the root element) establish containing blocks
+/// for both `position: absolute` and `position: fixed` descendants.
+#[test]
+fn individual_transforms_and_perspective_contain_out_of_flow() {
+    let laid = lay_out(&format!(
+        "{AHEM}<div style='margin-top: 50px; height: 10px; translate: 0px'><div id=a style='position: fixed; top: 0'>X</div></div>
+         <div style='margin-top: 50px; height: 10px; scale: 1'><div id=b style='position: fixed; top: 0'>X</div></div>
+         <div style='margin-top: 50px; height: 10px; rotate: 0deg'><div id=c style='position: fixed; top: 0'>X</div></div>
+         <div style='margin-top: 50px; height: 10px; perspective: 500px'><div id=d style='position: fixed; top: 0'>X</div></div>
+         <div style='margin-top: 50px; height: 10px; perspective: none; translate: none'><div id=e style='position: fixed; top: 0'>X</div></div>"
+    ));
+    assert!(!laid.fragment("a").fixed_to_viewport);
+    assert!(!laid.fragment("b").fixed_to_viewport);
+    assert!(!laid.fragment("c").fixed_to_viewport);
+    assert!(!laid.fragment("d").fixed_to_viewport);
+    assert!(laid.fragment("e").fixed_to_viewport);
+    assert_eq!(laid.rect("a").y, 50.0);
+    assert_eq!(laid.rect("b").y, 110.0);
+    assert_eq!(laid.rect("c").y, 170.0);
+    assert_eq!(laid.rect("d").y, 230.0);
+    assert_eq!(laid.rect("e").y, 0.0);
+
+    // `perspective` on the root element also contains fixed descendants.
+    let root = lay_out(
+        "<html style='perspective: 500px'><body style='margin: 0'>
+         <div style='height: 50px'></div><div id=f style='position: fixed; top: 10px'>X</div>",
+    );
+    assert!(!root.fragment("f").fixed_to_viewport);
+}

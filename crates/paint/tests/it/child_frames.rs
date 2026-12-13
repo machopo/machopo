@@ -283,12 +283,16 @@ fn a_child_frame_is_scrolled_and_has_scroll_nodes() {
     assert_eq!(viewport.border_box, viewport.container);
     assert_eq!(viewport.contents, layout::document_size(&child));
     assert_eq!(
-        pre.trees.to_root()[viewport.transform.0].map_point(PointF::new(0.0, 0.0)),
+        pre.trees.to_root()[viewport.transform.0]
+            .map_point_2d(PointF::new(0.0, 0.0))
+            .unwrap(),
         PointF::new(0.0, 50.0),
         "the content box, unscrolled"
     );
     assert_eq!(
-        pre.trees.to_root()[viewport.scroll_translation.0].map_point(PointF::new(0.0, 0.0)),
+        pre.trees.to_root()[viewport.scroll_translation.0]
+            .map_point_2d(PointF::new(0.0, 0.0))
+            .unwrap(),
         PointF::new(0.0, 45.0),
         "scrolled"
     );

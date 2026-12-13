@@ -28,44 +28,131 @@ use crate::{BoxFragment, BoxTree, FragmentLink, LAYOUT_VIEW, LineFragment, Stick
 /// is moved up and left. Containers not in it are at the origin.
 pub type ScrollOffsets = NodeIdHashMap<PointF>;
 
+/// Accumulated 4×4 transform to the root fragment's space plus the flattening
+/// state inherited by descendants (Blink's `TransformState` /
+/// `should_flatten_inherited_transform`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Space {
+    pub(crate) to_root: Transform,
+    pub(crate) flatten_inherited: bool,
+}
+
+impl Space {
+    pub(crate) const IDENTITY: Self = Self {
+        to_root: Transform::IDENTITY,
+        flatten_inherited: true,
+    };
+
+    pub(crate) fn map_rect(&self, rect: RectF) -> RectF {
+        self.to_root.map_rect(rect)
+    }
+}
+
+/// The step into `fragment`, at `offset` in `space`: returns the box's offset
+/// (moved by how far it sticks, or zeroed once folded into `space`), the box's
+/// own space (with its transform), and its contents' space (flattened, then
+/// with its `perspective` and scroll offset).
+pub(crate) fn step(
+    fragment: &BoxFragment,
+    offset: PointF,
+    mut space: Space,
+    scroll: &ScrollOffsets,
+    sticky: &StickyOffsets,
+) -> (PointF, Space, Space) {
+    let mut offset = stuck(fragment, offset, sticky);
+    let own_transform = box_transform(fragment);
+    let perspective = box_perspective(fragment);
+    if let Some(transform) = own_transform {
+        if space.flatten_inherited {
+            space.to_root = space.to_root.flatten();
+        }
+        space.to_root = space
+            .to_root
+            .then(&Transform::translate(
+                f64::from(offset.x),
+                f64::from(offset.y),
+            ))
+            .then(&transform);
+        offset = PointF::new(0.0, 0.0);
+        space.flatten_inherited = true;
+    } else if perspective.is_some() {
+        // Fold the box's offset into `space` so `perspective` applies about
+        // the box's border-box origin while `offset` stays consistent for
+        // both the box and its contents.
+        space.to_root = space.to_root.then(&Transform::translate(
+            f64::from(offset.x),
+            f64::from(offset.y),
+        ));
+        offset = PointF::new(0.0, 0.0);
+    }
+
+    let mut contents = space;
+    if let Some(perspective) = perspective {
+        contents.to_root = contents.to_root.flatten().then(&perspective);
+        contents.flatten_inherited = false;
+    }
+    // A scroll container's content (its lines and children) moves by its
+    // offset. The element whose `overflow` went to the viewport has
+    // `visible` here: the viewport's offset is the root's.
+    if let Some(node) = fragment.node
+        && fragment.style.is_scroll_container()
+    {
+        let at = scroll.get(&node).copied().unwrap_or(PointF::new(0.0, 0.0));
+        contents.to_root = contents
+            .to_root
+            .then(&Transform::translate(f64::from(-at.x), f64::from(-at.y)));
+        if perspective.is_none() {
+            contents.flatten_inherited = true;
+        }
+    } else if perspective.is_none() && fragment.style.clips_overflow() {
+        contents.flatten_inherited = true;
+    }
+    (offset, space, contents)
+}
+
 /// From a space in the fragment tree to the viewport (Blink's
-/// `TransformState`, as `MapLocalToAncestor` leaves it): through `to_root`
+/// `TransformState`, as `MapLocalToAncestor` leaves it): through `space`
 /// to the root fragment's space, then less `scrolled`, how far the page's
 /// scroll moves what is in it. That isn't composed into the transform: a
 /// rect's size would be rounded otherwise the further the page scrolls.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Mapping {
-    pub(crate) to_root: Transform,
+    pub(crate) space: Space,
     pub(crate) scrolled: PointF,
 }
 
 impl Mapping {
     fn then(&self, transform: &Transform) -> Self {
         Self {
-            to_root: self.to_root.then(transform),
+            space: Space {
+                to_root: self.space.to_root.then(transform),
+                flatten_inherited: self.space.flatten_inherited,
+            },
             scrolled: self.scrolled,
         }
     }
 
     fn map_point(&self, point: PointF) -> PointF {
-        let at = self.to_root.map_point(point);
+        let at = self
+            .space
+            .to_root
+            .map_point_2d(point)
+            .unwrap_or(PointF::new(0.0, 0.0));
         PointF::new(at.x - self.scrolled.x, at.y - self.scrolled.y)
     }
 
     fn map_rect(&self, rect: RectF) -> RectF {
-        let rect = self.to_root.map_rect(rect);
+        let rect = self.space.to_root.map_rect(rect);
         rect.offset(-self.scrolled.x, -self.scrolled.y)
     }
 }
 
-/// `fragment`'s `transform`, from its border box's origin, about its
-/// `transform-origin` in its reference box (`transform-box`: the content
-/// box for `content-box` and `fill-box`, else the border box; Blink's
-/// `TransformHelper::ComputeReferenceBox` for a CSS box); `None` without
-/// one.
-pub fn box_transform(fragment: &BoxFragment) -> Option<Transform> {
+/// `fragment`'s transform reference box (`transform-box`: the content box for
+/// `content-box` and `fill-box`, else the border box; Blink's
+/// `TransformHelper::ComputeReferenceBox` for a CSS box).
+fn reference_box(fragment: &BoxFragment) -> RectF {
     let size = fragment.size;
-    let reference = match fragment.style.effects.transform_box {
+    match fragment.style.effects.transform_box {
         TransformBox::ContentBox | TransformBox::FillBox => {
             let (border, padding) = (&fragment.border, &fragment.padding);
             let (left, top) = (border.left + padding.left, border.top + padding.top);
@@ -79,8 +166,24 @@ pub fn box_transform(fragment: &BoxFragment) -> Option<Transform> {
         TransformBox::BorderBox | TransformBox::StrokeBox | TransformBox::ViewBox => {
             RectF::new(0.0, 0.0, size.width, size.height)
         }
-    };
-    fragment.style.transform_about_origin(reference)
+    }
+}
+
+/// `fragment`'s combined 4×4 transform (`translate * rotate * scale *
+/// transform`) from its border box's origin, about its `transform-origin` in
+/// its reference box; `None` without one.
+pub fn box_transform(fragment: &BoxFragment) -> Option<Transform> {
+    fragment
+        .style
+        .transform_about_origin(reference_box(fragment))
+}
+
+/// `fragment`'s `perspective` projection matrix about its `perspective-origin`
+/// in its border box; `None` when `perspective` is `none`.
+pub fn box_perspective(fragment: &BoxFragment) -> Option<Transform> {
+    fragment
+        .style
+        .perspective_matrix(RectF::from_size(fragment.size))
 }
 
 /// `element`'s boxes in the viewport, the page scrolled to
@@ -264,7 +367,7 @@ fn inline_boxes_in(
             // Added up in the root's space, scrolled once added.
             let rect = inline_box.rect.offset(offset.x, offset.y);
             boxes.push((
-                contents.to_root.map_rect(rect),
+                contents.space.to_root.map_rect(rect),
                 inline_box.border,
                 inline_box.padding,
                 contents.scrolled,
@@ -311,7 +414,7 @@ fn quads_of(found: Option<(&BoxFragment, Mapping)>, boxes: &[InlineQuadBox]) -> 
     let padding = contract(border, &border_sides);
     let content = contract(padding, &padding_sides);
     let from_root = Mapping {
-        to_root: Transform::IDENTITY,
+        space: Space::IDENTITY,
         scrolled: first.3,
     };
     Some(BoxQuads {
@@ -545,7 +648,7 @@ fn from_root(child: &FragmentLink, viewport_scroll: PointF) -> Mapping {
         viewport_scroll
     };
     Mapping {
-        to_root: Transform::IDENTITY,
+        space: Space::IDENTITY,
         scrolled,
     }
 }
@@ -553,8 +656,8 @@ fn from_root(child: &FragmentLink, viewport_scroll: PointF) -> Mapping {
 /// The step into `fragment`, at `offset` in the space `mapping` maps from,
 /// that the walk and the way down to one box both take, so that they add
 /// up the same, to the bit: where its border box is (moved by how far it
-/// sticks), its mapping (through its transform), and its contents' (moved
-/// by its scroll offset).
+/// sticks), its mapping (through its transform), and its contents' (through
+/// its perspective and scroll offset).
 fn enter(
     fragment: &BoxFragment,
     offset: PointF,
@@ -562,24 +665,18 @@ fn enter(
     scroll: &ScrollOffsets,
     sticky: &StickyOffsets,
 ) -> (PointF, Mapping, Mapping) {
-    let (mut mapping, mut offset) = (mapping, stuck(fragment, offset, sticky));
-    if let Some(transform) = box_transform(fragment) {
-        mapping = mapping
-            .then(&Transform::translate(offset.x, offset.y))
-            .then(&transform);
-        offset = PointF::new(0.0, 0.0);
-    }
-    // A scroll container's content (its lines and children) moves by its
-    // offset. The element whose `overflow` went to the viewport has
-    // `visible` here: the viewport's offset is the root's.
-    let contents = match fragment.node {
-        Some(node) if fragment.style.is_scroll_container() => {
-            let at = scroll.get(&node).copied().unwrap_or(PointF::new(0.0, 0.0));
-            mapping.then(&Transform::translate(-at.x, -at.y))
-        }
-        _ => mapping,
-    };
-    (offset, mapping, contents)
+    let (offset, own, contents) = step(fragment, offset, mapping.space, scroll, sticky);
+    (
+        offset,
+        Mapping {
+            space: own,
+            scrolled: mapping.scrolled,
+        },
+        Mapping {
+            space: contents,
+            scrolled: mapping.scrolled,
+        },
+    )
 }
 
 /// `offset`, where `fragment` is, moved by how far it sticks (Blink's
@@ -628,7 +725,7 @@ fn box_of<'a>(
         sticky,
         &mut |fragment, offset, mapping, _| {
             if fragment.node == Some(element) && fragment.pseudo == pseudo {
-                let to_box = Transform::translate(offset.x, offset.y);
+                let to_box = Transform::translate(f64::from(offset.x), f64::from(offset.y));
                 found = Some((fragment, mapping.then(&to_box)));
                 return false;
             }
@@ -1101,7 +1198,7 @@ impl<'a> Geometry<'a> {
                 continue;
             };
             if fragment.node == Some(element) && fragment.pseudo.is_none() {
-                let to_box = Transform::translate(offset.x, offset.y);
+                let to_box = Transform::translate(f64::from(offset.x), f64::from(offset.y));
                 return quads_of(Some((fragment, mapping.then(&to_box))), &[]);
             }
             let lines = self.lines_of(fragment, element);
@@ -1129,7 +1226,7 @@ impl<'a> Geometry<'a> {
     pub(crate) fn box_to_viewport(&self, element: NodeId) -> Option<(&'a BoxFragment, Mapping)> {
         let path = self.tree.own_path(self.layout_view, element)?;
         let (fragment, offset, mapping, _) = self.mapped(&path)?;
-        let to_box = Transform::translate(offset.x, offset.y);
+        let to_box = Transform::translate(f64::from(offset.x), f64::from(offset.y));
         Some((fragment, mapping.then(&to_box)))
     }
 

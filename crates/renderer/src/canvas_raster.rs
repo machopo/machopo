@@ -419,7 +419,7 @@ fn filled(size: Size, background: [u8; 4]) -> Option<Vec<u8>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use compositor_paint::{FilterQuality, PaintFlags};
-    use gfx::{Color, ImageData, RectF, Transform};
+    use gfx::{Affine, Color, ImageData, RectF};
 
     use super::*;
 
@@ -429,7 +429,7 @@ pub(crate) mod tests {
     fn fill(color: Color) -> Vec<PaintOp> {
         vec![
             PaintOp::SetMatrix {
-                transform: Transform::IDENTITY,
+                transform: Affine::IDENTITY,
             },
             PaintOp::DrawRect {
                 rect: RectF::new(0.0, 0.0, 1.0, 1.0),

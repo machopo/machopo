@@ -116,7 +116,8 @@ pub(crate) enum ClipSpace {
     Node(TransformNodeId),
 }
 
-/// `cc::TransformNode`: a 2D matrix.
+/// `cc::TransformNode`: a 4×4 matrix with flattening and backface-visibility
+/// flags.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransformNode {
     pub parent: Option<TransformNodeId>,
@@ -125,6 +126,12 @@ pub struct TransformNode {
     /// only moves (paint makes no node that turns and scrolls or sticks),
     /// and moves on by its offset.
     pub matrix: Transform,
+    /// Whether this node flattens its inherited 4×4 transform before
+    /// pre-multiplying `matrix` (`cc::TransformNode::flattens_inherited_transform`).
+    pub flattens_inherited_transform: bool,
+    /// Whether this node hides its content when its accumulated 4×4 transform
+    /// faces away from the viewer (`backface-visibility: hidden`).
+    pub backface_hidden: bool,
     /// A scroll container's scroll translation: its content also moves up
     /// and left by that element's scroll offset.
     pub scroll: Option<ElementId>,
@@ -134,6 +141,20 @@ pub struct TransformNode {
     /// Fixed to the main frame's viewport (`paint::TransformNode::fixed`):
     /// stays pinned to the viewport when the root viewport scrolls.
     pub fixed: bool,
+}
+
+impl Default for TransformNode {
+    fn default() -> Self {
+        Self {
+            parent: None,
+            matrix: Transform::IDENTITY,
+            flattens_inherited_transform: true,
+            backface_hidden: false,
+            scroll: None,
+            sticky: None,
+            fixed: false,
+        }
+    }
 }
 
 /// cc's `StickyPositionConstraint`, with what moves it: a sticky box's
@@ -329,13 +350,7 @@ impl Default for PropertyTrees {
     /// Just the roots: the document, unclipped.
     fn default() -> Self {
         Self {
-            transform: vec![TransformNode {
-                parent: None,
-                matrix: Transform::IDENTITY,
-                scroll: None,
-                sticky: None,
-                fixed: false,
-            }],
+            transform: vec![TransformNode::default()],
             clip: vec![ClipNode {
                 parent: None,
                 transform: TransformNodeId(0),
@@ -382,22 +397,58 @@ impl PropertyTrees {
     /// What maps `node`'s space into the document's, CSS px, each
     /// container scrolled by its offset in `offsets` and each sticky box
     /// stuck (cc's `TransformTree::ToScreen`, before the device scale):
-    /// those drawn. Where the nodes only move things, the offsets add up
-    /// in the same order every time (each node's, its scroll's, its
-    /// sticky box's), so a layer only moved lands on the same pixels.
+    /// those drawn. Honors each node's `flattens_inherited_transform`.
     pub(crate) fn to_document(
         &self,
         mut node: TransformNodeId,
         offsets: &ScrollOffsets,
     ) -> Transform {
-        let mut to = Transform::IDENTITY;
+        let mut chain = Vec::new();
         loop {
-            to = self.to_parent(node, &to, offsets);
+            chain.push(node);
             match self.transform[node.0].parent {
                 Some(parent) => node = parent,
-                None => return to,
+                None => break,
             }
         }
+        let mut to = Transform::IDENTITY;
+        for id in chain.into_iter().rev() {
+            let n = &self.transform[id.0];
+            if n.parent.is_some() && n.flattens_inherited_transform {
+                to = to.flatten();
+            }
+            to = to.then(&self.local_matrix(id, offsets));
+        }
+        to
+    }
+
+    /// Whether `node` or any ancestor along its chain has
+    /// `backface-visibility: hidden` while facing away from the viewer.
+    pub(crate) fn is_backface_culled(
+        &self,
+        mut node: TransformNodeId,
+        offsets: &ScrollOffsets,
+    ) -> bool {
+        let mut chain = Vec::new();
+        loop {
+            chain.push(node);
+            match self.transform[node.0].parent {
+                Some(parent) => node = parent,
+                None => break,
+            }
+        }
+        let mut to = Transform::IDENTITY;
+        for id in chain.into_iter().rev() {
+            let n = &self.transform[id.0];
+            if n.parent.is_some() && n.flattens_inherited_transform {
+                to = to.flatten();
+            }
+            to = to.then(&self.local_matrix(id, offsets));
+            if n.backface_hidden && to.is_back_face_visible() {
+                return true;
+            }
+        }
+        false
     }
 
     /// What maps `node`'s space into `ancestor`'s, if that is `node` or
@@ -412,45 +463,47 @@ impl PropertyTrees {
         ancestor: TransformNodeId,
         offsets: &ScrollOffsets,
     ) -> Option<Transform> {
-        let mut to = Transform::IDENTITY;
+        let mut chain = Vec::new();
         while node != ancestor {
-            to = self.to_parent(node, &to, offsets);
+            chain.push(node);
             node = self.transform[node.0].parent?;
+        }
+        let mut to = Transform::IDENTITY;
+        for id in chain.into_iter().rev() {
+            let n = &self.transform[id.0];
+            if n.flattens_inherited_transform {
+                to = to.flatten();
+            }
+            to = to.then(&self.local_matrix(id, offsets));
         }
         Some(to)
     }
 
-    /// `to` (into `node`'s space) on into its parent's: its matrix, then
-    /// its scroll offset and how far its sticky box sticks.
-    fn to_parent(
-        &self,
-        node: TransformNodeId,
-        to: &Transform,
-        offsets: &ScrollOffsets,
-    ) -> Transform {
+    /// This node's own local matrix in its parent's space: its matrix,
+    /// then its scroll offset and how far its sticky box sticks.
+    fn local_matrix(&self, node: TransformNodeId, offsets: &ScrollOffsets) -> Transform {
         let n = &self.transform[node.0];
-        let mut to = n.matrix.then(to);
+        let mut m = n.matrix;
         if let Some(scroll) = n.scroll.and_then(|element| offsets.get(&element)) {
-            to = Transform::translate(-scroll.x, -scroll.y).then(&to);
+            m = Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y)).then(&m);
         }
         if let Some(sticky) = &n.sticky {
             let by = sticky.snapped(self.sticky_offset(node, offsets));
-            to = Transform::translate(by.x, by.y).then(&to);
+            m = Transform::translate(f64::from(by.x), f64::from(by.y)).then(&m);
         }
-        to
+        m
     }
 
     /// Where `at` (the document's space, CSS px) is in `node`'s space, the
-    /// containers at `offsets` (cc's `PointHitsRect` mapping a point by the
-    /// inverse of a layer's screen space transform); `None` where the
-    /// space is flattened, where nothing of it is.
+    /// containers at `offsets` (cc's `PointHitsRect` projecting a ray onto
+    /// the layer's `z = 0` plane); `None` where edge-on or behind the camera.
     pub(crate) fn point_in(
         &self,
         node: TransformNodeId,
         at: PointF,
         offsets: &ScrollOffsets,
     ) -> Option<PointF> {
-        Some(self.to_document(node, offsets).inverse()?.map_point(at))
+        self.to_document(node, offsets).project_point_2d(at)
     }
 
     /// Whether `at` (the document's space) is inside `clip` and the clips
@@ -486,6 +539,9 @@ impl PropertyTrees {
     /// where a wheel picks it: in its border box, inside the clips around
     /// it.
     fn picked(&self, node: &ScrollTreeNode, at: PointF, offsets: &ScrollOffsets) -> Option<PointF> {
+        if self.is_backface_culled(node.transform, offsets) {
+            return None;
+        }
         let in_box = self
             .point_in(node.transform, at, offsets)
             .is_some_and(|at| node.border_box.contains(at));
@@ -574,6 +630,9 @@ impl PropertyTrees {
             innermost = Some(ScrollNodeId(index));
         }
         for sticky in &self.sticky_regions {
+            if self.is_backface_culled(sticky.transform, offsets) {
+                continue;
+            }
             let Some(inside) = self.point_in(sticky.transform, at, offsets) else {
                 continue;
             };
@@ -609,7 +668,10 @@ impl PropertyTrees {
             match space {
                 AttributionSpace::Document => Some(at),
                 AttributionSpace::Scroller(id) => self.picked(&self.scroll[id.0], at, offsets),
-                AttributionSpace::Sticky(transform) => self.point_in(transform, at, offsets),
+                AttributionSpace::Sticky(transform) => (!self
+                    .is_backface_culled(transform, offsets))
+                .then(|| self.point_in(transform, at, offsets))
+                .flatten(),
             }
         };
         let hits: Vec<&AttributionRect> = attribution
@@ -663,7 +725,8 @@ impl PropertyTrees {
                     && self.is_fixed(node.transform)
                     && let Some(&viewport) = offsets.get(&ElementId::VIEWPORT)
                 {
-                    to_space = Transform::translate(viewport.x, viewport.y).then(&to_space);
+                    to_space = Transform::translate(f64::from(viewport.x), f64::from(viewport.y))
+                        .then(&to_space);
                 }
                 // Only moved, as most are: moved exactly, its size kept.
                 let moved = to_space.as_translation();
@@ -678,8 +741,11 @@ impl PropertyTrees {
                     .filter(Transform::preserves_2d_axis_alignment)
                     .and_then(|to_clip| {
                         to_clip
-                            .then(&Transform::translate(origin.x, origin.y))
-                            .inverse()
+                            .then(&Transform::translate(
+                                f64::from(origin.x),
+                                f64::from(origin.y),
+                            ))
+                            .inverse_2d_projection()
                     })
                 {
                     add(&mut out.in_layer, in_layer.map_rect(rect));
@@ -721,7 +787,10 @@ impl PropertyTrees {
             ClipSpace::Document => self.to_document(node, offsets),
             ClipSpace::Node(target) => {
                 self.to_ancestor(node, target, offsets).unwrap_or_else(|| {
-                    let from_target = self.to_document(target, offsets).inverse();
+                    let target_doc = self.to_document(target, offsets);
+                    let from_target = target_doc
+                        .inverse()
+                        .or_else(|| target_doc.inverse_2d_projection());
                     let to_document = self.to_document(node, offsets);
                     from_target.map_or(Transform::IDENTITY, |from| from.then(&to_document))
                 })
@@ -797,7 +866,8 @@ mod tests {
         /// Where `node`'s origin is in the document.
         fn position(&self, node: TransformNodeId, offsets: &ScrollOffsets) -> PointF {
             self.to_document(node, offsets)
-                .map_point(PointF::new(0.0, 0.0))
+                .map_point_2d(PointF::new(0.0, 0.0))
+                .expect("finite 2D test point")
         }
     }
 
@@ -811,6 +881,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(1)),
@@ -818,6 +889,7 @@ mod tests {
             scroll: Some(ElementId(7)),
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.clip.push(ClipNode {
             parent: Some(ClipNodeId(0)),
@@ -1044,6 +1116,7 @@ mod tests {
                 device_scale_factor: 1.0,
             }),
             fixed: false,
+            ..TransformNode::default()
         });
         TransformNodeId(trees.transform.len() - 1)
     }
@@ -1401,6 +1474,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(1)),
@@ -1408,11 +1482,15 @@ mod tests {
             scroll: Some(ElementId(7)),
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         let offsets = ScrollOffsets::from([(ElementId(7), PointF::new(0.0, 5.0))]);
         let to = trees.to_document(TransformNodeId(2), &offsets);
         // Up 5 in the scaled space, then scaled, then moved.
-        assert_eq!(to.map_point(PointF::new(1.0, 1.0)), PointF::new(12.0, -8.0));
+        assert_eq!(
+            to.map_point_2d(PointF::new(1.0, 1.0)),
+            Some(PointF::new(12.0, -8.0))
+        );
         assert_eq!(
             trees.position(TransformNodeId(2), &offsets),
             PointF::new(10.0, -10.0)
@@ -1442,6 +1520,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(1)),
@@ -1449,6 +1528,7 @@ mod tests {
             scroll: Some(ElementId(7)),
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(0)),
@@ -1456,6 +1536,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         // The document's, the container's (turned), a rounded one scaled.
         for (parent, transform, rect, radius) in [
@@ -1545,6 +1626,7 @@ mod tests {
             scroll: None,
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(1)),
@@ -1552,6 +1634,7 @@ mod tests {
             scroll: Some(ElementId(7)),
             sticky: None,
             fixed: false,
+            ..TransformNode::default()
         });
         trees.clip.push(ClipNode {
             parent: Some(ClipNodeId(0)),
@@ -1629,6 +1712,91 @@ mod tests {
         assert_eq!(
             trees.frame_attribution(PointF::new(110.0, 110.0), &none),
             main
+        );
+    }
+
+    #[test]
+    fn flattens_inherited_transform_backface_culling_and_3d_ray_hit_test() {
+        let none = ScrollOffsets::default();
+        let mut trees = PropertyTrees::default();
+        // Node 1: perspective(500) container.
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: Transform::perspective(500.0),
+            flattens_inherited_transform: true,
+            ..TransformNode::default()
+        });
+        // Node 2: direct child (flattens_inherited_transform = false) rotated 45deg around Y.
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(1)),
+            matrix: Transform::rotate_y(45.0),
+            flattens_inherited_transform: false,
+            ..TransformNode::default()
+        });
+        // Node 3: same rotation, but flattening parent perspective first (grandchild).
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(1)),
+            matrix: Transform::rotate_y(45.0),
+            flattens_inherited_transform: true,
+            ..TransformNode::default()
+        });
+        let direct = trees.to_document(TransformNodeId(2), &none);
+        assert!(
+            direct.has_perspective() && direct.rc(3, 0).abs() > 1e-4,
+            "unflattened child must inherit parent perspective into its rotated X axis: {direct:?}"
+        );
+        let flattened = trees.to_document(TransformNodeId(3), &none);
+        assert!(
+            flattened.rc(3, 0).abs() < 1e-12,
+            "flattened descendant must decouple Z from parent perspective: {flattened:?}"
+        );
+
+        // 3D ray-plane `point_in` hits the projected perspective point accurately.
+        let screen = direct.map_point_2d(PointF::new(80.0, 40.0)).unwrap();
+        let hit_local = trees.point_in(TransformNodeId(2), screen, &none).unwrap();
+        assert!(
+            (hit_local.x - 80.0).abs() < 1e-3 && (hit_local.y - 40.0).abs() < 1e-3,
+            "got {hit_local:?}"
+        );
+
+        // Node 4: backface-visibility: hidden rotated 180deg around Y -> culled,
+        // and propagates to Node 5 (child with backface_hidden: false).
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: Transform::rotate_y(180.0),
+            backface_hidden: true,
+            ..TransformNode::default()
+        });
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(4)),
+            matrix: Transform::translate(10.0, 10.0),
+            backface_hidden: false,
+            ..TransformNode::default()
+        });
+        assert!(trees.is_backface_culled(TransformNodeId(4), &none));
+        assert!(trees.is_backface_culled(TransformNodeId(5), &none));
+        assert!(!trees.is_backface_culled(TransformNodeId(2), &none));
+
+        // Scroll container on the culled backface node is skipped by wheel hit testing.
+        trees.scroll.push(ScrollTreeNode {
+            parent: None,
+            element: ElementId(9),
+            scroller: ScrollNode {
+                container_bounds: SizeF::new(100.0, 100.0),
+                bounds: SizeF::new(100.0, 300.0),
+                user_scrollable_horizontal: true,
+                user_scrollable_vertical: true,
+            },
+            transform: TransformNodeId(4),
+            border_box: RectF::new(-100.0, 0.0, 100.0, 100.0),
+            clip: ClipNodeId(0),
+            scroll_translation: TransformNodeId(4),
+            main_thread_scroll_hit_test_region: Arc::from([]),
+            wheel_event_handler_region: Arc::from([]),
+        });
+        assert_eq!(
+            trees.scroll_hit_test(PointF::new(50.0, 50.0), &none, true),
+            ScrollHitTest::Scroll(None)
         );
     }
 }

@@ -12,7 +12,7 @@ use base::numerics::f32_from_f64;
 use dom::{NodeRef, SvgMatrix, SvgPoint, SvgRect, names};
 use elise::Gc;
 use gfx::svg::{MatrixValues, SvgTextChar, matrix, text, webidl_float};
-use gfx::{Path, PointF, RectF, SvgGeometry, Transform};
+use gfx::{Affine, Path, PointF, RectF, SvgGeometry};
 
 use crate::exception::{DomException, ExceptionName};
 use crate::interfaces::DOMPointInit;
@@ -230,7 +230,7 @@ fn new_point<'gc>(cx: &ApiCx<'_, 'gc>, point: PointF) -> Gc<'gc, SvgPoint> {
     cx.create_svg_point([f64::from(point.x), f64::from(point.y)])
 }
 
-fn new_matrix<'gc>(cx: &ApiCx<'_, 'gc>, Transform(values): Transform) -> Gc<'gc, SvgMatrix> {
+fn new_matrix<'gc>(cx: &ApiCx<'_, 'gc>, Affine(values): Affine) -> Gc<'gc, SvgMatrix> {
     cx.create_svg_matrix(values.map(f64::from))
 }
 

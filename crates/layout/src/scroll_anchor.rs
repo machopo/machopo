@@ -10,9 +10,9 @@
 //! and the anchor's corner is its top.
 
 use gfx::NodeId;
-use gfx::{PointF, RectF, Transform};
+use gfx::{PointF, RectF};
 
-use crate::geometry::{ScrollOffsets, box_transform, stuck};
+use crate::geometry::{ScrollOffsets, Space, step};
 use crate::{BoxFragment, BoxTree, StickyOffsets};
 
 /// What a scroll anchor is: an element's box, or a text node's text
@@ -138,7 +138,7 @@ struct Scrollport<'a> {
     visible: RectF,
     fragment: &'a BoxFragment,
     offset: PointF,
-    contents: Transform,
+    contents: Space,
 }
 
 fn scrollport<'a>(
@@ -154,7 +154,7 @@ fn scrollport<'a>(
     fn find<'a>(
         fragment: &'a BoxFragment,
         offset: PointF,
-        to_root: Transform,
+        to_root: Space,
         scroll: &ScrollOffsets,
         sticky: &StickyOffsets,
         element: NodeId,
@@ -174,7 +174,7 @@ fn scrollport<'a>(
     find(
         layout_view,
         PointF::new(0.0, 0.0),
-        Transform::IDENTITY,
+        Space::IDENTITY,
         scroll,
         sticky,
         element,
@@ -187,7 +187,7 @@ fn viewport_port(layout_view: &BoxFragment, viewport: RectF) -> Scrollport<'_> {
         visible: viewport,
         fragment: layout_view,
         offset: PointF::new(0.0, 0.0),
-        contents: Transform::IDENTITY,
+        contents: Space::IDENTITY,
     }
 }
 
@@ -229,7 +229,7 @@ fn port_on<'a>(
     element: NodeId,
 ) -> Option<Scrollport<'a>> {
     let (mut fragment, mut offset, mut to_root) =
-        (layout_view, PointF::new(0.0, 0.0), Transform::IDENTITY);
+        (layout_view, PointF::new(0.0, 0.0), Space::IDENTITY);
     for &child in path {
         let place = Place::of(fragment, offset, to_root, scroll, sticky);
         let child = fragment.children.get(usize::try_from(child).ok()?)?;
@@ -275,32 +275,19 @@ pub fn scroll_containers_in_tree_order(
 /// at the origin under its own transform), and the mapping of its content.
 struct Place {
     offset: PointF,
-    to_root: Transform,
-    contents: Transform,
+    to_root: Space,
+    contents: Space,
 }
 
 impl Place {
     fn of(
         fragment: &BoxFragment,
         offset: PointF,
-        to_root: Transform,
+        to_root: Space,
         scroll: &ScrollOffsets,
         sticky: &StickyOffsets,
     ) -> Self {
-        let (mut to_root, mut offset) = (to_root, stuck(fragment, offset, sticky));
-        if let Some(transform) = box_transform(fragment) {
-            to_root = to_root
-                .then(&Transform::translate(offset.x, offset.y))
-                .then(&transform);
-            offset = PointF::new(0.0, 0.0);
-        }
-        let contents = match fragment.node {
-            Some(node) if fragment.style.is_scroll_container() => {
-                let at = scroll.get(&node).copied().unwrap_or(PointF::new(0.0, 0.0));
-                to_root.then(&Transform::translate(-at.x, -at.y))
-            }
-            _ => to_root,
-        };
+        let (offset, to_root, contents) = step(fragment, offset, to_root, scroll, sticky);
         Self {
             offset,
             to_root,
@@ -358,7 +345,7 @@ fn examine(rect: RectF, visible: RectF) -> Examined {
 /// A candidate in a box: a child box at its border box's offset, mapped
 /// to the root by the transform, or a text node's text there.
 enum Candidate<'a> {
-    Box(&'a BoxFragment, PointF, Transform),
+    Box(&'a BoxFragment, PointF, Space),
     Text(NodeId, RectF),
 }
 
@@ -368,12 +355,12 @@ enum Candidate<'a> {
 /// is in tree order (`BoxFragment::out_of_flow`), as Blink's layout tree
 /// has it; one whose containing block is outside the scroller isn't here,
 /// and doesn't move with it (Blink's `CandidateMayMoveWithScroller`).
-type OutOfFlow = std::collections::HashMap<*const BoxFragment, (PointF, Transform)>;
+type OutOfFlow = std::collections::HashMap<*const BoxFragment, (PointF, Space)>;
 
 fn collect_out_of_flow(
     fragment: &BoxFragment,
     offset: PointF,
-    contents: Transform,
+    contents: Space,
     scroll: &ScrollOffsets,
     sticky: &StickyOffsets,
     out: &mut OutOfFlow,
@@ -486,11 +473,11 @@ fn priority_candidate(layout_view: &BoxFragment, priority: &[NodeId]) -> Option<
 fn locate<'a>(
     fragment: &'a BoxFragment,
     offset: PointF,
-    contents: Transform,
+    contents: Space,
     scroll: &ScrollOffsets,
     sticky: &StickyOffsets,
     target: NodeId,
-) -> Option<(&'a BoxFragment, PointF, Transform, bool)> {
+) -> Option<(&'a BoxFragment, PointF, Space, bool)> {
     use computed_style::Position;
     fragment.children.iter().find_map(|link| {
         let child = &link.fragment;
@@ -511,7 +498,7 @@ impl Search<'_> {
     /// mapped by `contents` (Blink's loop over a candidate's children in
     /// `FindAnchorRecursive`, then `FindAnchorInOOFs`): whether to stop,
     /// an anchor all in view, or one partly in view, found.
-    fn content(&mut self, fragment: &BoxFragment, offset: PointF, contents: &Transform) -> bool {
+    fn content(&mut self, fragment: &BoxFragment, offset: PointF, contents: &Space) -> bool {
         // Its children in tree order: the in-flow ones, and the out-of-flow
         // ones whose parent it is where they come among them.
         let mut candidates: Vec<(Candidate<'_>, RectF)> = Vec::new();
@@ -566,7 +553,7 @@ impl Search<'_> {
         &self,
         fragment: &'f BoxFragment,
         at: PointF,
-        to_root: Transform,
+        to_root: Space,
     ) -> (Candidate<'f>, RectF) {
         let place = Place::of(fragment, at, to_root, self.scroll, self.sticky);
         (
@@ -581,7 +568,7 @@ impl Search<'_> {
         &self,
         fragment: &'f BoxFragment,
         offset: PointF,
-        contents: &Transform,
+        contents: &Space,
         candidates: &mut Vec<(Candidate<'f>, RectF)>,
     ) {
         let mut texts: Vec<(NodeId, RectF)> = Vec::new();

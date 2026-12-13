@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
-use gfx::{Path, PointF, RectF, SvgGeometry, SvgTextChar, Transform};
+use gfx::{Affine, Path, PointF, RectF, SvgGeometry, SvgTextChar};
 
 /// A window whose document has `<html><body>` and an `<svg id=s>` with a
 /// `<rect id=r>`, a `<path id=p>`, a `<text id=t>`, a `<line id=l>`, an
@@ -290,10 +290,10 @@ impl dom_api::FrameLayout for Laid {
             _ => return SvgGeometry::default(),
         }
         let bbox = RectF::new(1.0, 2.0, 3.0, 4.0);
-        let screen_ctm = Transform::translate(10.0, 20.0).then(&Transform::scale(2.0, 2.0));
+        let screen_ctm = Affine::translate(10.0, 20.0).then(&Affine::scale(2.0, 2.0));
         SvgGeometry {
             bbox,
-            ctm: Transform::scale(2.0, 2.0),
+            ctm: Affine::scale(2.0, 2.0),
             screen_ctm,
             client_rect: Some(screen_ctm.map_rect(bbox)),
         }

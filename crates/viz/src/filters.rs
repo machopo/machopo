@@ -261,8 +261,11 @@ struct BackdropUniform {
 
 struct BackdropVsOut {
     @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) @interpolate(linear) local: vec2<f32>,
+    // Screen-space UV into the backdrop snapshot: linear on the screen even
+    // under 3D perspective.
+    @location(0) @interpolate(linear) uv: vec2<f32>,
+    // Element-local coordinates on the z = 0 plane: perspective-correct.
+    @location(1) local: vec2<f32>,
 }
 
 @vertex
@@ -703,10 +706,14 @@ impl FilterPipelines {
         target_view: &wgpu::TextureView,
         scissor: (u32, u32, u32, u32),
         source: &UploadedResource,
-        vertices: &[BackdropVertex; 6],
+        vertices: &[BackdropVertex],
         uniform: &BackdropUniform,
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> Option<()> {
+        let vertex_count = u32::try_from(vertices.len()).ok()?;
+        if vertex_count == 0 {
+            return None;
+        }
         let u_bytes = bytemuck::bytes_of(uniform);
         let u_buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viz backdrop uniform"),
@@ -776,7 +783,7 @@ impl FilterPipelines {
         pass.set_scissor_rect(x, y, w, h);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.set_vertex_buffer(0, v_buffer.slice(..));
-        pass.draw(0..6, 0..1);
+        pass.draw(0..vertex_count, 0..1);
         Some(())
     }
 

@@ -24,7 +24,7 @@ mod rtree;
 use std::sync::Arc;
 
 use gfx::{
-    Color, FontData, ImageData, Path, PointF, RRectF, RectF, Size, SizeF, Transform, Vector2dF,
+    Affine, Color, FontData, ImageData, Path, PointF, RRectF, RectF, Size, SizeF, Vector2dF,
 };
 // A stroke's geometry, which hit testing shares.
 pub use gfx::{LineCap, LineJoin};
@@ -252,7 +252,7 @@ pub struct TiledShader {
     pub repeat_y: bool,
     /// From the tiles' space to the current one (cc's local matrix: a
     /// canvas pattern's `setTransform`).
-    pub transform: Transform,
+    pub transform: Affine,
     /// How the image is sampled.
     pub filter: FilterQuality,
     /// On an axis that doesn't repeat, whether to draw nothing past the
@@ -287,7 +287,7 @@ pub struct GradientShader {
     pub tile_mode: TileMode,
     /// From the gradient's space to the current one (cc's local matrix:
     /// SVG's `gradientTransform`, a CSS ellipse's scale).
-    pub transform: Transform,
+    pub transform: Affine,
     pub interpolation: ColorInterpolation,
 }
 
@@ -411,13 +411,13 @@ pub enum PaintOp {
     },
     /// Multiplies the current matrix by `transform` (applied first).
     Concat {
-        transform: Transform,
+        transform: Affine,
     },
     /// Replaces the current matrix with `transform`, relative to the
     /// matrix playback started with (as `cc::SetMatrixOp` is), so a
     /// display list stays position-independent.
     SetMatrix {
-        transform: Transform,
+        transform: Affine,
     },
     /// Starts a group composited with `alpha` at the matching `Restore`.
     /// `bounds` limits the group, in the current space; `None` is
@@ -812,18 +812,18 @@ impl DisplayItemList {
             // A rect, but under a matrix that turns it.
             Unknown,
         }
-        let only_scale_and_translate = |t: Transform| {
+        let only_scale_and_translate = |t: Affine| {
             let [_, b, c, _, _, _] = t.0;
             (b == 0.0 && c == 0.0).then_some(t)
         };
-        let to_device = Transform::scale(scale.x, scale.y);
+        let to_device = Affine::scale(scale.x, scale.y);
         let mut color = match clear.a {
             255 => Some(clear),
             0 => Some(Color::TRANSPARENT),
             _ => None,
         };
         // In the layer's space, CSS px; `None` if it turns things.
-        let mut matrix = Some(Transform::IDENTITY);
+        let mut matrix = Some(Affine::IDENTITY);
         let mut clip = Clip::None;
         let mut saved = Vec::new();
         for &i in ops {
@@ -843,7 +843,7 @@ impl DisplayItemList {
                     }
                 }
                 PaintOp::Translate { dx, dy } => {
-                    matrix = matrix.map(|m| m.then(&Transform::translate(*dx, *dy)));
+                    matrix = matrix.map(|m| m.then(&Affine::translate(*dx, *dy)));
                 }
                 PaintOp::Concat { transform } => {
                     matrix = matrix.and_then(|m| only_scale_and_translate(m.then(transform)));
@@ -1107,7 +1107,7 @@ mod tests {
         list.push_op(PaintOp::Restore);
         // Never restored: to the end.
         list.push_op(PaintOp::SetMatrix {
-            transform: Transform::translate(2.0, 2.0),
+            transform: Affine::translate(2.0, 2.0),
         });
         list.push_op(rect_op(d));
         list.finalize();
@@ -1410,14 +1410,14 @@ mod tests {
         let scaled = vec![
             (
                 PaintOp::SetMatrix {
-                    transform: Transform::scale(2.0, 2.0),
+                    transform: Affine::scale(2.0, 2.0),
                 },
                 None,
             ),
             (PaintOp::Translate { dx: 4.0, dy: 4.0 }, None),
             (
                 PaintOp::Concat {
-                    transform: Transform::translate(-4.0, -4.0),
+                    transform: Affine::translate(-4.0, -4.0),
                 },
                 None,
             ),
@@ -1432,7 +1432,7 @@ mod tests {
             flags: PaintFlags::fill(red),
         };
         assert_eq!(solid(scaled, Color::WHITE), None);
-        let turned = Transform([0.0, 1.0, -1.0, 0.0, 64.0, 0.0]);
+        let turned = Affine([0.0, 1.0, -1.0, 0.0, 64.0, 0.0]);
         for transform in [
             PaintOp::SetMatrix { transform: turned },
             PaintOp::Concat { transform: turned },

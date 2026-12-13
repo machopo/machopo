@@ -235,7 +235,7 @@ impl_fixed_wire_len! {
     gfx::SizeF => 8,
     gfx::RectF => 16,
     gfx::RRectF => 16 + 4 * 8,
-    gfx::Transform => 6 * 4,
+    gfx::Transform => 16 * 8,
     gfx::ScrollAlignment => 1,
     gfx::ScrollIntoViewParams => 3,
     site::ReferrerPolicy => 1,
@@ -952,7 +952,7 @@ mod tests {
                 [gfx::SizeF::new(1.0, 1.0); 4],
             ),
         );
-        assert_tight_bound("gfx::Transform", &gfx::Transform([1.0; 6]));
+        assert_tight_bound("gfx::Transform", &gfx::Transform([1.0; 16]));
         assert_tight_bound(
             "gfx::ScrollAlignment",
             &gfx::ScrollAlignment::CenterIfNeeded,

@@ -139,7 +139,7 @@ impl RegionSpace {
             Mover::Sticky(sticky) => sticky,
         };
         let to = to_root[space.0];
-        match (to.as_translation(), to.inverse()) {
+        match (to.as_translation(), to.inverse_2d_projection()) {
             (Some(origin), _) => Self::Root(origin),
             (None, Some(from_root)) => Self::Mover { space, from_root },
             (None, None) => Self::Nowhere,
@@ -627,15 +627,16 @@ pub fn remote_frame_hit_test_ask(
                         PointF::new(rect.x, rect.bottom()),
                     ];
                     !corners.iter().all(|&p| {
-                        let mapped = rf_to_clip.map_point(p);
-                        mapped.x >= clip_rect.x
-                            && mapped.x <= clip_rect.right()
-                            && mapped.y >= clip_rect.y
-                            && mapped.y <= clip_rect.bottom()
+                        rf_to_clip.map_point_2d(p).is_some_and(|mapped| {
+                            mapped.x >= clip_rect.x
+                                && mapped.x <= clip_rect.right()
+                                && mapped.y >= clip_rect.y
+                                && mapped.y <= clip_rect.bottom()
+                        })
                     })
                 });
 
-            let mut self_rect = bounds(&in_document(pre, &to_root, state.transform, rect));
+            let mut self_rect = bounds_in_document(pre, &to_root, state.transform, rect);
             if let Some(clip) = clip_bounds_in_mover(pre, &to_root, &mover_of, state.clip, rf_mover)
             {
                 self_rect = self_rect.intersect(&clip);
@@ -671,12 +672,12 @@ pub fn remote_frame_hit_test_ask(
             fn visit(&mut self, target: &Target<'_>) -> bool {
                 let target_mover =
                     mover_key(&self.pre.trees, self.mover_of, target.state.transform);
-                let mut target_self_rect = bounds(&in_document(
+                let mut target_self_rect = bounds_in_document(
                     self.pre,
                     self.to_root,
                     target.state.transform,
                     target.rect.rect,
-                ));
+                );
                 if let Some(clip) = clip_bounds_in_mover(
                     self.pre,
                     self.to_root,
@@ -807,7 +808,7 @@ fn clip_bounds_in_mover(
                     .unwrap_or_default();
                 rect = rect.intersect(&shape);
             }
-            Some(bounds(&in_document(pre, to_root, node.transform, rect)))
+            Some(bounds_in_document(pre, to_root, node.transform, rect))
         })
         .reduce(|a, b| a.intersect(&b))
 }
@@ -1113,9 +1114,9 @@ pub fn hit_test_remote_frame(
     let owner = hit.node.filter(|n| remote_owners.contains(n))?;
     let fragment = find_element_fragment(layout_view, pre, owner)?;
     let properties = pre.properties(fragment);
-    let from_root: Vec<Option<Transform>> =
-        pre.trees.to_root().iter().map(Transform::inverse).collect();
-    let local_pt = point_in_state(pre, &from_root, point, properties.contents)?;
+    let to_root = pre.trees.to_root();
+    let backface_culled = pre.trees.backface_culled(&to_root);
+    let local_pt = point_in_state(pre, &to_root, &backface_culled, point, properties.contents)?;
     let origin = properties.offset;
     let (b, p) = (&fragment.border, &fragment.padding);
     let content = RectF::new(
@@ -1196,9 +1197,13 @@ impl VisualOverflow {
     pub(crate) fn of(artifact: &PaintArtifact, pre: &PrePaint) -> Self {
         let trees = &pre.trees;
         let to_root = trees.to_root();
+        let backface_culled = trees.backface_culled(&to_root);
         let mut by_element: NodeIdHashMap<Vec<RectF>> = NodeIdHashMap::default();
         for chunk in &artifact.chunks {
             let state = chunk.state;
+            if backface_culled[state.transform.0] {
+                continue;
+            }
             let clip = clip_bounds(pre, &to_root, state.clip);
             // Each filter's reach, as far as its matrix stretches it (as
             // raster invalidation grows what an item touches).
@@ -1206,20 +1211,17 @@ impl VisualOverflow {
                 .filter_map(|effect| {
                     let node = &trees.effect[effect.0];
                     let filter = node.filter.as_ref()?;
-                    let [a, b, c, d, ..] = to_root[node.transform.0].0;
-                    Some(filter.reach() * (a.abs() + c.abs()).max(b.abs() + d.abs()))
+                    let [a, b, c, d, _, _] = to_root[node.transform.0].to_2d_f64();
+                    let stretch =
+                        base::numerics::f32_from_f64((a.abs() + c.abs()).max(b.abs() + d.abs()));
+                    Some(filter.reach() * stretch)
                 })
                 .sum();
             for item in &artifact.items[chunk.items.clone()] {
                 let Some(client) = item.client else {
                     continue;
                 };
-                let mut rect = bounds(&in_document(
-                    pre,
-                    &to_root,
-                    state.transform,
-                    item.visual_rect,
-                ));
+                let mut rect = bounds_in_document(pre, &to_root, state.transform, item.visual_rect);
                 if let Some(clip) = clip {
                     rect = rect.intersect(&clip);
                 }
@@ -1254,6 +1256,7 @@ pub(crate) fn occluded(
 ) -> bool {
     let _span = trace_event::trace_event!("LayoutObject::HitTestForOcclusion");
     let to_root = pre.trees.to_root();
+    let backface_culled = pre.trees.backface_culled(&to_root);
     let mut overflow_seen = NodeIdHashSet::default();
     let hit = Walker {
         pre,
@@ -1263,6 +1266,9 @@ pub(crate) fn occluded(
             let Some(node) = found.node else {
                 return false;
             };
+            if backface_culled[found.state.transform.0] {
+                return false;
+            }
             if effects(pre, found.state.effect).any(|e| pre.trees.effect[e.0].opacity == 0.0) {
                 return false;
             }
@@ -1273,8 +1279,18 @@ pub(crate) fn occluded(
             // An SVG shape by what it paints only: its rect here is the
             // room hit testing gives it, past its geometry.
             let shape = found.svg.is_some() && found.cell.is_none();
-            let corners = in_document(pre, &to_root, found.state.transform, found.rect.rect);
-            (!shape && !area.is_empty() && overlaps(corners, area))
+            let overlaps_area = if shape || area.is_empty() {
+                false
+            } else if let Some(corners) =
+                in_document(pre, &to_root, found.state.transform, found.rect.rect)
+            {
+                overlaps(corners, area)
+            } else {
+                !bounds_in_document(pre, &to_root, found.state.transform, found.rect.rect)
+                    .intersect(&area)
+                    .is_empty()
+            };
+            overlaps_area
                 || (overflow_seen.insert(node)
                     && overflow
                         .0
@@ -1292,31 +1308,46 @@ fn effects(pre: &PrePaint, effect: EffectNodeId) -> impl Iterator<Item = EffectN
     std::iter::successors(Some(effect), |e| pre.trees.effect[e.0].parent)
 }
 
+/// `rect`, in `transform`'s space, as an axis-aligned bounding box in the
+/// document's coordinates (clipping against the near plane when needed).
+fn bounds_in_document(
+    pre: &PrePaint,
+    to_root: &[Transform],
+    transform: TransformNodeId,
+    rect: RectF,
+) -> RectF {
+    let mapped = to_root[transform.0].map_rect(rect);
+    if pre.trees.is_fixed(transform) {
+        mapped.offset(pre.viewport_scroll.x, pre.viewport_scroll.y)
+    } else {
+        mapped
+    }
+}
+
 /// `rect`, in `transform`'s space, as four corners in the document's
-/// coordinates: one fixed to the main frame's viewport shows at its
-/// layout position, where the viewport is now.
+/// coordinates (`None` if any corner lies at or behind the camera plane).
 fn in_document(
     pre: &PrePaint,
     to_root: &[Transform],
     transform: TransformNodeId,
     rect: RectF,
-) -> [PointF; 4] {
+) -> Option<[PointF; 4]> {
     let matrix = &to_root[transform.0];
     let scroll = if pre.trees.is_fixed(transform) {
         pre.viewport_scroll
     } else {
         PointF::new(0.0, 0.0)
     };
-    [
-        PointF::new(rect.x, rect.y),
-        PointF::new(rect.right(), rect.y),
-        PointF::new(rect.right(), rect.bottom()),
-        PointF::new(rect.x, rect.bottom()),
-    ]
-    .map(|p| {
-        let p = matrix.map_point(p);
-        PointF::new(p.x + scroll.x, p.y + scroll.y)
-    })
+    let map = |x, y| {
+        let p = matrix.map_point_2d(PointF::new(x, y))?;
+        Some(PointF::new(p.x + scroll.x, p.y + scroll.y))
+    };
+    Some([
+        map(rect.x, rect.y)?,
+        map(rect.right(), rect.y)?,
+        map(rect.right(), rect.bottom())?,
+        map(rect.x, rect.bottom())?,
+    ])
 }
 
 /// The smallest rect around `corners`.
@@ -1353,7 +1384,7 @@ fn clip_bounds(pre: &PrePaint, to_root: &[Transform], clip: ClipNodeId) -> Optio
                     .unwrap_or_default();
                 rect = rect.intersect(&shape);
             }
-            Some(bounds(&in_document(pre, to_root, node.transform, rect)))
+            Some(bounds_in_document(pre, to_root, node.transform, rect))
         })
         .reduce(|a, b| a.intersect(&b))
 }
@@ -1391,15 +1422,20 @@ fn overlaps(corners: [PointF; 4], rect: RectF) -> bool {
     })
 }
 
-/// Maps `point` (in root document coordinates) into `state`'s transform space
-/// if every clip in `state.clip` (including rounded corners and `clip-path`)
+/// Maps `point` (in root document coordinates) onto `state`'s local `z = 0`
+/// plane via 3D ray-plane intersection if `state` is not back-face culled and
+/// every clip in `state.clip` (including rounded corners and `clip-path`)
 /// contains it.
 fn point_in_state(
     pre: &PrePaint,
-    from_root: &[Option<Transform>],
+    to_root: &[Transform],
+    backface_culled: &[bool],
     point: PointF,
     state: PropertyTreeState,
 ) -> Option<PointF> {
+    if backface_culled[state.transform.0] {
+        return None;
+    }
     let trees = &pre.trees;
     let scroll = pre.viewport_scroll;
     // A box fixed to the main frame's viewport is painted at its
@@ -1410,7 +1446,7 @@ fn point_in_state(
     } else {
         point
     };
-    let at = |transform: TransformNodeId| from_root[transform.0].map(|m| m.map_point(point));
+    let at = |transform: TransformNodeId| to_root[transform.0].project_point_2d(point);
     let unclipped = trees.clip_chain(state.clip).iter().all(|clip| {
         let clip = &trees.clip[clip.0];
         // Inside its rounded corners too (Blink's
@@ -1433,10 +1469,12 @@ fn point_in_state(
 /// Whether a target is at `point` (in the root space): in its rect, or
 /// on an SVG shape, in its transform space, and not clipped away.
 fn hits_at(pre: &PrePaint, point: PointF) -> impl Fn(&Target<'_>) -> bool + '_ {
-    let from_root: Vec<Option<Transform>> =
-        pre.trees.to_root().iter().map(Transform::inverse).collect();
+    let to_root = pre.trees.to_root();
+    let backface_culled = pre.trees.backface_culled(&to_root);
     move |target: &Target<'_>| {
-        let in_state = |state: PropertyTreeState| point_in_state(pre, &from_root, point, state);
+        let in_state = |state: PropertyTreeState| {
+            point_in_state(pre, &to_root, &backface_culled, point, state)
+        };
         match (target.svg, target.cell) {
             (Some(node), Some(cell)) => in_state(pre.svg_states[&(node as *const SvgNode)])
                 .is_some_and(|p| text_cell_hit(cell, p)),

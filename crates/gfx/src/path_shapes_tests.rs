@@ -6,7 +6,7 @@
 
 use std::fmt::Write;
 
-use crate::{Path, PathElement, PointF, RRectF, RectF, SizeF, Transform};
+use crate::{Affine, Path, PathElement, PointF, RRectF, RectF, SizeF};
 
 fn p(x: f32, y: f32) -> PointF {
     PointF::new(x, y)
@@ -157,7 +157,7 @@ fn cases() -> Vec<(String, Path)> {
     path.close();
     path.cubic_to(p(1.0, 2.0), p(3.0, 4.0), p(5.0, 6.0));
     path.conic_to(p(7.0, 8.0), p(9.0, 1.0), 0.5);
-    path.transform(&Transform([0.8, 0.6, -0.6, 0.8, 12.5, -3.0]));
+    path.transform(&Affine([0.8, 0.6, -0.6, 0.8, 12.5, -3.0]));
     cases.push(("transformed".into(), path));
 
     cases
@@ -221,7 +221,7 @@ fn a_rect_oval_or_rounded_rect_alone_is_what_the_path_is() {
     );
 
     let mut moved = rounded.clone();
-    moved.transform(&Transform::translate(5.0, -5.0).then(&Transform::scale(2.0, 3.0)));
+    moved.transform(&Affine::translate(5.0, -5.0).then(&Affine::scale(2.0, 3.0)));
     assert_eq!(
         moved.round_rect(),
         Some(RRectF {
@@ -230,9 +230,9 @@ fn a_rect_oval_or_rounded_rect_alone_is_what_the_path_is() {
         })
     );
     for transform in [
-        Transform::rotate(10.0),
-        Transform::scale(-1.0, 1.0),
-        Transform::scale(0.0, 1.0),
+        Affine::rotate(10.0),
+        Affine::scale(-1.0, 1.0),
+        Affine::scale(0.0, 1.0),
     ] {
         let mut path = rounded.clone();
         path.transform(&transform);
@@ -246,7 +246,7 @@ fn a_rect_oval_or_rounded_rect_alone_is_what_the_path_is() {
     after.add_round_rect(rect, radii, true);
     assert_eq!(after.round_rect(), None);
     let mut joined = rounded.clone();
-    joined.add_path(&ellipse, &Transform::IDENTITY);
+    joined.add_path(&ellipse, &Affine::IDENTITY);
     assert_eq!(joined.round_rect(), None);
     let mut two = Path::new();
     two.add_oval(rect, true, 1);

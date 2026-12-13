@@ -1674,7 +1674,8 @@ fn effect_properties() {
          <div id=none style='transform: translate(1px); transform: none'></div>
          <div id=translate-x style='transform: translate(7px)'></div>
          <div id=rotate style='transform: rotate(0.25turn) rotateZ(0) skew(10deg) skewX(0) skewY(1rad)'></div>
-         <div id=invalid style='transform: translate3d(1px, 2px, 3px) rotate(45deg)'></div>",
+         <div id=t3d style='transform: translate3d(1px, 2px, 3px) rotate(45deg)'></div>
+         <div id=invalid style='transform: translateZ(50%) rotate(45deg)'></div>",
     );
     let style = |id| style_of(&s, id);
     assert_eq!(style("opacity").opacity, 0.25);
@@ -1748,7 +1749,14 @@ fn effect_properties() {
             TransformOperation::SkewY(1f32.to_degrees()),
         ]
     );
-    // Only 2D functions: a 3D one drops the whole declaration.
+    // 3D transform functions compute into 3D operations; invalid functions drop the whole declaration.
+    assert_eq!(
+        &*style("t3d").effects.transform,
+        [
+            TransformOperation::Translate3d(px(1.0), px(2.0), 3.0),
+            TransformOperation::Rotate(45.0),
+        ]
+    );
     assert!(style("invalid").effects.transform.is_empty());
 }
 

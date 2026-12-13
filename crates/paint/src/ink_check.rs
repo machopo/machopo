@@ -5,7 +5,7 @@
 //! pixels adds. And what it records for one of its lines, in the line's
 //! (`LineFragment::ink_top` and `ink_bottom`) in the block direction.
 
-use gfx::{PointF, RectF, Transform};
+use gfx::{RectF, Transform};
 use layout::{BoxFragment, LineFragment};
 
 use crate::cull_rect::SNAP_SLACK;
@@ -179,18 +179,5 @@ impl InkCheck {
 
 /// The smallest rect around `rect` mapped by `matrix`.
 fn bounds(matrix: &Transform, rect: RectF) -> RectF {
-    let corners = [
-        PointF::new(rect.x, rect.y),
-        PointF::new(rect.right(), rect.y),
-        PointF::new(rect.right(), rect.bottom()),
-        PointF::new(rect.x, rect.bottom()),
-    ]
-    .map(|p| matrix.map_point(p));
-    let (mut x0, mut y0) = (f32::INFINITY, f32::INFINITY);
-    let (mut x1, mut y1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for p in corners {
-        (x0, x1) = (x0.min(p.x), x1.max(p.x));
-        (y0, y1) = (y0.min(p.y), y1.max(p.y));
-    }
-    RectF::new(x0, y0, x1 - x0, y1 - y0)
+    matrix.map_rect(rect)
 }

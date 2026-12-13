@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use computed_style::{ComputedStyle, LengthPercentage, SvgPaint, TransformOperation};
 use gfx::NodeId;
-use gfx::{Color, PointF, RectF, SizeF, Transform};
+use gfx::{Affine, Color, PointF, RectF, SizeF};
 
 use crate::svg_dom::{SvgAttr, SvgElement, SvgName};
 use crate::text::TextContext;
@@ -320,7 +320,7 @@ pub struct SvgGradient {
     pub spread: Spread,
     /// From the gradient's space to the shape's user space: the object
     /// bounding box's, then `gradientTransform`.
-    pub transform: Transform,
+    pub transform: Affine,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -350,12 +350,12 @@ impl SourceServer {
         };
         let (to_user, units) = if gradient.object_bounding_box {
             let bbox = bbox.filter(|b| b.width > 0.0 && b.height > 0.0)?;
-            let to_user = Transform::translate(bbox.x, bbox.y)
-                .then(&Transform::scale(bbox.width, bbox.height));
+            let to_user =
+                Affine::translate(bbox.x, bbox.y).then(&Affine::scale(bbox.width, bbox.height));
             // Fractions of the box: a percentage is of 1.
             (to_user, SizeF::new(1.0, 1.0))
         } else {
-            (Transform::IDENTITY, viewport)
+            (Affine::IDENTITY, viewport)
         };
         let resolve = |value: LengthPercentage, base: f32| value.resolve(base);
         let diagonal = ((units.width * units.width + units.height * units.height) / 2.0).sqrt();
@@ -403,6 +403,6 @@ impl SourceServer {
 }
 
 /// `gradientTransform`, its percentages of the gradient's units.
-fn gradient_transform(operations: &[TransformOperation], units: SizeF) -> Transform {
-    computed_style::transform_list_matrix(operations, units)
+fn gradient_transform(operations: &[TransformOperation], units: SizeF) -> Affine {
+    computed_style::transform_list_affine(operations, units)
 }

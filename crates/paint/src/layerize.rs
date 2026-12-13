@@ -104,6 +104,9 @@ pub struct RemoteFrameLayer {
 /// ([`composited_effects`]), as an effect around it is handed to it
 /// ([`layerize`]).
 pub(crate) fn can_be_layer(trees: &PropertyTrees, transform: TransformNodeId) -> bool {
+    if trees.is_backface_culled(transform) {
+        return false;
+    }
     let root = TransformNodeId(0);
     let to_root = |node: TransformNodeId| {
         trees
@@ -824,19 +827,27 @@ fn painted_rect(
 ) -> RectF {
     let outside = trees.clip_chain(around);
     let to_root = trees.to_root();
+    let backface_culled = trees.backface_culled(&to_root);
     // What maps a space into the layer's: where that is only moved, the
     // root's moved back, as always; else the matrices up to it (a layer's
     // content is under its space), or through the root's.
     let moved = to_root[space.0].as_translation();
-    let from_root = to_root[space.0].inverse().unwrap_or(Transform::IDENTITY);
+    let from_root = to_root[space.0]
+        .inverse_2d_projection()
+        .unwrap_or(Transform::IDENTITY);
     let into = |node: TransformNodeId| match moved {
-        Some(origin) => Transform::translate(-origin.x, -origin.y).then(&to_root[node.0]),
+        Some(origin) => {
+            Transform::translate(f64::from(-origin.x), f64::from(-origin.y)).then(&to_root[node.0])
+        }
         None => trees
             .to_ancestor(node, space)
             .unwrap_or_else(|| from_root.then(&to_root[node.0])),
     };
     let mut painted: Option<RectF> = None;
     for chunk in &artifact.chunks[chunks] {
+        if backface_culled[chunk.state.transform.0] {
+            continue;
+        }
         let matrix = &into(chunk.state.transform);
         let bleed = if matrix.as_translation().is_some() {
             0.0

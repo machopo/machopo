@@ -215,7 +215,7 @@ pub(crate) fn basic_shape_path(shape: &BasicShape, reference: RectF) -> Path {
             segments,
         } => {
             computed_style::append_path_data(&mut path, &computed_style::absolute_path(segments));
-            path.transform(&gfx::Transform::translate(reference.x, reference.y));
+            path.transform(&gfx::Affine::translate(reference.x, reference.y));
             path = path.with_fill_rule(*fill_rule);
         }
     }

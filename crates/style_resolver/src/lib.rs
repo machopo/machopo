@@ -57,8 +57,9 @@ pub use css::{
     CssPropertyValueSet, CssRule, InsertRuleError, StyleRule, StyleSheetContents, UrlContext,
     computable_properties, computed_value, css_property_attributes, css_property_for_attribute,
     custom_property_names, is_layout_dependent, parse_key_text, path_from_string,
-    physical_property, resolved_transform, resolved_transform_origin, shorthand_from_style,
-    shorthand_longhands, shorthand_value, supports_declaration, write_css_number,
+    physical_property, resolved_perspective_origin, resolved_transform, resolved_transform_origin,
+    shorthand_from_style, shorthand_longhands, shorthand_value, supports_declaration,
+    write_css_number,
 };
 
 /// The UA stylesheet's text (`resources/html.css`), which the style engine
