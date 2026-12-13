@@ -161,6 +161,49 @@
 
 新的在前。2026-10-13 的盤點時，Complex-DOM 和 NewsSite 在 kun 上還少算了用 `var()` 的 style 和 `::before`、`::after` 的 box，那時以前的比較表裡它們的比值偏低；「2d-2 之後的 trace」的 `ParseHTML` 被高估，以最後一次為準。
 
+### RFC 0204 到 0210 之後：3D transform 讓 Complex-DOM 的 suite 變慢（2026-12-14，Fedora 45，接電源）
+
+使用者要求量的，擔心有退步。`main` 的 `6461e8d380de`（`perf` profile，沒有 `cargo clean`），Linux 7.3.6、AMD Ryzen AI 9 HX 370（瀏覽器綁在 CPU 0–3、12–15），Chrome for Testing 152.0.7977.82，machopo 的 renderer 是自己的 process。`bench.py speedometer`（各 10 個 iteration）跑一次：machopo 合計 733.5 ms、Chrome 668.1 ms，20 個 suite 的比值的幾何平均 1.135（2026-12-13 在 `7324cf8e` 是 706.2 對 666.2、1.079）。Chrome 的合計只差 1.9 ms，machopo 多 27.3 ms。兩次之間 `main` 多了 30 個 commit（RFC 0204 到 0210 的實作，和 RFC 0211 的設計）。
+
+6 個 Complex-DOM 的 suite 的比值都變高（ms，每個 suite 總時間的中位數；2026-12-13 的 machopo 只有當時表上的 4 個）：
+
+| suite | machopo | Chrome | 比值 | 2026-12-13 的比值 | 2026-12-13 的 machopo |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TodoMVC-Svelte-Complex-DOM | 14.4 | 9.8 | 1.47 | 1.16 | 12.1 |
+| TodoMVC-Preact-Complex-DOM | 19.4 | 13.9 | 1.40 | 1.17 | — |
+| TodoMVC-Lit-Complex-DOM | 19.3 | 14.7 | 1.31 | 1.14 | 16.7 |
+| TodoMVC-React-Complex-DOM | 32.3 | 25.0 | 1.29 | 1.17 | — |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM | 39.5 | 26.1 | 1.51 | 1.40 | 36.2 |
+| TodoMVC-Angular-Complex-DOM | 30.2 | 23.9 | 1.26 | 1.17 | 28.6 |
+
+其餘 14 個：TodoMVC-WebComponents 1.21 → 1.26、TodoMVC-Backbone 從 1.09 以下到 1.13、Charts-chartjs 0.86 → 0.92 高一點；React-Stockcharts-SVG 1.29 → 1.26、Editor-CodeMirror 1.19 → 1.14、TodoMVC-jQuery 1.18 → 1.14 低一點；其他持平。TodoMVC-Preact-Complex-DOM 的 Chrome 的 95% 區間很寬（10.9–16.6 ms），它的比值不準。
+
+本地的 HTTP server 記了 15 次 `BrokenPipeError`，沒有 suite 因此無效。
+
+上面是單次的量測，所以接著用 `bench.py speedometer --against 7324cf8e` 只跑這 6 個 suite 確認（兩個版本輪流各 3 次，各 10 個 iteration）：每個都慢 12% 到 21%，幾何平均 +15.3%，95% 區間都不重疊，每一次都一樣；renderer 的最高記憶體在 ±5% 以內。
+
+| suite | `7324cf8e` | `6461e8d3` | 變化 |
+| --- | ---: | ---: | ---: |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM | 35.4 | 39.7 | +12.1% |
+| TodoMVC-React-Complex-DOM | 28.6 | 32.7 | +14.3% |
+| TodoMVC-Angular-Complex-DOM | 27.4 | 30.7 | +11.8% |
+| TodoMVC-Preact-Complex-DOM | 12.9 | 15.5 | +20.2% |
+| TodoMVC-Svelte-Complex-DOM | 12.1 | 14.6 | +21.1% |
+| TodoMVC-Lit-Complex-DOM | 17.0 | 19.1 | +12.6% |
+
+**原因**：`--against 7324cf8e --sample`，React-Complex-DOM 和 Svelte-Complex-DOM 各 3 次。renderer main thread 在計時區間裡的 cycle 多 12.7% 和 16.0%，指令多 16.1% 和 41.2%。
+
+多出來的幾乎都在 `paint` 的 `PropertyTrees` 算 transform 到 root 的地方：
+- `resolve_transforms`、`backface_culled`、`singular_transforms`、`to_ancestor`、`to_root` 從 0 個樣本變成佔全部的 10.5%（React）和 17.3%（Svelte）。
+- `memmove` 的指令樣本從 32 個變成 184 個（React），從 26 個變成 139 個（Svelte），是在複製 4×4 的矩陣。
+
+這些是 RFC 0207 和 0209 加的（`352e9860`、`4db51ffb`、`e983a966`）：
+- `gfx::Transform` 從 2D 的 `[f32; 6]`（24 bytes）換成 4×4 的 `[f64; 16]`（128 bytes）；每個節點 resolve 出來的結果最多帶三個。
+- `to_root()` 和 `backface_culled()` 每次呼叫都把整棵 transform tree 重算一次，配置新的 `Vec`。一幀裡 paint 的 `painted`、`chunks_to_display_list`、`layerize` 的 `painted_rect` 和 hit test 的區域各自再算一次。
+- `can_be_layer` 每問一個節點，就經過 `is_backface_culled` 和 `is_singular` 把整棵重算兩次；`composited_scrollers` 對每個使用者能捲動的節點各問一次，所以成本是節點數乘上捲動節點數。
+
+只有 Complex-DOM 的 suite 變慢，是因為它們的頁面節點和捲動的容器多（推）。怎麼修還沒有決定。
+
 ### EventSource、BroadcastChannel、top layer、dialog 和 popover 之後（2026-12-13，Fedora 45，接電源）
 
 使用者要求量的，看目前的比值。`main` 的 `7324cf8ef511`（`perf` profile，沒有 `cargo clean`），Linux 7.3.6、AMD Ryzen AI 9 HX 370（瀏覽器綁在 CPU 0–3、12–15），Chrome for Testing 152.0.7977.82，machopo 的 renderer 是自己的 process。`bench.py speedometer`（各 10 個 iteration）跑一次：machopo 合計 706.2 ms、Chrome 666.2 ms，20 個 suite 的比值的幾何平均 1.079（2026-12-11 是 706.5 對 672.8、1.067）。machopo 的合計沒變，幾何平均高一點是 Chrome 這次快 6.6 ms，在兩次之間的雜訊裡（2026-12-05 同一個 build 跑兩次是 1.364 和 1.381）。
