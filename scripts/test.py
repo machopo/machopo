@@ -1740,38 +1740,100 @@ def cmd_ipc(args: argparse.Namespace) -> int:
     return run_fuzzers("ipc", IPC_FUZZ, IPC_FUZZ_TARGETS, args.minutes)
 
 
-def run_fuzzers(crate: str, fuzz: Path, targets: list[str], minutes: float) -> int:
+def run_fuzzers(
+    crate: str,
+    fuzz: Path,
+    targets: list[str],
+    minutes: float,
+    jobs: int = 1,
+    side_by_side: bool = False,
+    shrink: bool = False,
+) -> int:
     """Runs a crate's cargo-fuzz targets (its `fuzz/`, a workspace of its
     own on a pinned nightly), each for `minutes`. What they find stays in
     target/<crate>-fuzz/, run after run. Built for this machine's target,
-    not the one cargo-fuzz defaults to."""
+    not the one cargo-fuzz defaults to.
+
+    `jobs` above 1 runs each target in that many processes at once
+    (libFuzzer's fork mode, each process a few minutes at most); with
+    `side_by_side` the targets run at the same time, each one's output in
+    its target/<crate>-fuzz/<target>/fuzz.log. `shrink` drops, after, the
+    inputs in a target's corpus whose coverage others have (`cargo fuzz
+    cmin`), whether or not the fuzzer failed: a corpus kept from run to run
+    stays small."""
     work = ROOT / "target" / f"{crate}-fuzz"
     out = subprocess.run(["rustc", "-vV"], cwd=fuzz, capture_output=True, text=True, check=True).stdout
     host = re.search(r"^host: (\S+)", out, re.M).group(1)
     env = dict(os.environ, CARGO_TARGET_DIR=str(work / "build"))
+    # Built once before any runs, all of the crate's (cargo fuzz builds one
+    # or all): else targets run side by side would wait for each other's
+    # builds, out of their time.
+    if subprocess.run(["cargo", "fuzz", "build", "--target", host], cwd=fuzz, env=env).returncode != 0:
+        print("the fuzzers didn't build")
+        return 1
+    started = time.time()
+    running = {}
     failed = []
     for target in targets:
-        corpus, artifacts = work / target / "corpus", work / target / "artifacts"
-        for directory in (corpus, artifacts):
+        for directory in (work / target / "corpus", work / target / "artifacts"):
             directory.mkdir(parents=True, exist_ok=True)
-        flags = [f"-max_total_time={int(minutes * 60)}", "-rss_limit_mb=4096", f"-artifact_prefix={artifacts}/"]
-        started = time.time()
-        print(f"--- fuzzing {target} for {minutes} minutes", flush=True)
-        command = ["cargo", "fuzz", "run", "--target", host, target, str(corpus), "--", *flags]
-        if subprocess.run(command, cwd=fuzz, env=env).returncode == 0:
+        command = fuzz_command(host, target, work / target, minutes, jobs)
+        if side_by_side:
+            log = work / target / "fuzz.log"
+            print(f"--- fuzzing {target} for {minutes} minutes in {jobs} processes (output in {log})", flush=True)
+            with log.open("w") as output:
+                running[target] = subprocess.Popen(command, cwd=fuzz, env=env, stdout=output, stderr=subprocess.STDOUT)
             continue
-        failed.append(target)
-        found = [path for path in artifacts.iterdir() if path.stat().st_mtime >= started]
+        print(f"--- fuzzing {target} for {minutes} minutes", flush=True)
+        if subprocess.run(command, cwd=fuzz, env=env).returncode != 0:
+            failed.append(target)
+    for target, process in running.items():
+        if process.wait() != 0:
+            failed.append(target)
+            log = work / target / "fuzz.log"
+            print(f"--- {target} failed; the end of {log}:")
+            print("".join(log.read_text(errors="replace").splitlines(keepends=True)[-60:]), end="", flush=True)
+    for target in failed:
+        artifacts = work / target / "artifacts"
+        found = [path for path in artifacts.iterdir() if path.stat().st_mtime >= started and is_failure(path)]
         if found:
             crash = max(found, key=lambda path: path.stat().st_mtime)
-            print(f"failing input: {crash}")
+            print(f"{target}: failing input: {crash}")
             print(f"put it in crates/{crate}/fuzz/regressions/ with the fix: cargo test -p {crate} replays it")
         else:
-            print("the fuzzer failed without leaving an input")
+            print(f"{target}: the fuzzer failed without leaving an input")
+    if shrink:
+        for target in targets:
+            corpus = work / target / "corpus"
+            before = sum(1 for _ in corpus.iterdir())
+            command = ["cargo", "fuzz", "cmin", "--target", host, target, str(corpus), "--", "-rss_limit_mb=4096"]
+            if subprocess.run(command, cwd=fuzz, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+                print(f"{target}: its corpus didn't shrink")
+                failed.append(target)
+                continue
+            print(f"{target}: corpus shrunk from {before} inputs to {sum(1 for _ in corpus.iterdir())}", flush=True)
     if failed:
-        print(f"failed: {', '.join(failed)}")
+        print(f"failed: {', '.join(dict.fromkeys(failed))}")
         return 1
     return 0
+
+
+def fuzz_command(host: str, target: str, work: Path, minutes: float, jobs: int) -> list[str]:
+    """`cargo fuzz run` for a target, its corpus and what it finds in
+    `work`, for `minutes`, in `jobs` processes."""
+    flags = [f"-max_total_time={int(minutes * 60)}", "-rss_limit_mb=4096", f"-artifact_prefix={work / 'artifacts'}/"]
+    if jobs > 1:
+        # Fork mode goes on past an input that runs out of memory or hangs,
+        # unless told not to: here they fail the run, as they do in one
+        # process.
+        flags += ["-ignore_ooms=0", "-ignore_timeouts=0"]
+    return ["cargo", "fuzz", "run", "--target", host, f"--jobs={jobs}", target, str(work / "corpus"), "--", *flags]
+
+
+def is_failure(artifact: Path) -> bool:
+    """Whether an input libFuzzer left is one the run failed on: a slow
+    one (`slow-unit-`) is only noted."""
+    return not artifact.name.startswith("slow-unit-")
 
 
 BROWSER_FUZZ = ROOT / "crates" / "browser" / "fuzz"
@@ -1792,8 +1854,21 @@ def cmd_browser(args: argparse.Namespace) -> int:
     in its `compromised_renderer/`) with the fix, and `cargo test -p
     browser` replays it. Needs `cargo install cargo-fuzz`.
 
+    The nightly run (`nightly.yml`) runs the two side by side
+    (`--side-by-side`), each in two processes (`--jobs 2`), for 30
+    minutes, and shrinks the corpora after (`--shrink`), which it keeps
+    from day to day.
+
     Non-zero on a failure."""
-    return run_fuzzers("browser", BROWSER_FUZZ, BROWSER_FUZZ_TARGETS, args.minutes)
+    return run_fuzzers(
+        "browser",
+        BROWSER_FUZZ,
+        BROWSER_FUZZ_TARGETS,
+        args.minutes,
+        jobs=args.jobs,
+        side_by_side=args.side_by_side,
+        shrink=args.shrink,
+    )
 
 
 def cmd_boundary(args: argparse.Namespace) -> int:
@@ -2162,6 +2237,15 @@ def main() -> int:
     browser.add_argument("what", choices=["fuzz"], help="which check")
     browser.add_argument(
         "--minutes", type=float, default=5, metavar="M", help="how long each fuzzer runs (default 5)"
+    )
+    browser.add_argument(
+        "--jobs", type=int, default=1, metavar="N", help="processes per fuzzer (libFuzzer's fork mode; default 1)"
+    )
+    browser.add_argument(
+        "--side-by-side", action="store_true", help="run the fuzzers at the same time, each's output in a file"
+    )
+    browser.add_argument(
+        "--shrink", action="store_true", help="after, drop the inputs whose coverage others have (cargo fuzz cmin)"
     )
 
     mutate = command("mutate", cmd_mutate, "mutation testing: break the code as a spec file lists, check a test fails")

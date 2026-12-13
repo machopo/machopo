@@ -81,12 +81,11 @@ automation pipe 已經有 `Target.targetCrashed`，欄位也照 Chrome 有 `stat
 
 ### CI
 
-只加一個：`.github/workflows/nightly.yml` 的 job 跑 `test.py browser fuzz`。
+只加一個：`.github/workflows/nightly.yml` 的 job 跑 `test.py browser fuzz`（第 14 條）。
 
-- 跑多久量過再定（先抓 30 到 60 分鐘）。要的是 `crates/browser/fuzz/rust-toolchain.toml` 釘的 nightly 和 cargo-fuzz；`browser` 不依賴 V8，編得不重。
-- 語料存在 Actions 的快取裡，一天天累積，不是每次從頭開始。2026-11-22 跑 10 分鐘是 1438 份、每份最多 64 KiB（最壞約 90 MiB，實際的大小沒有量），比 `ci.yml` 的 debug 的快取小得多；長大之後用 cargo-fuzz 的 `cmin` 縮。
+- 兩個 target（位元組解出來的訊息、被攻破的對端）同時跑，各用 2 核（libFuzzer 的 fork 模式）、各 30 分鐘。要的是 `crates/browser/fuzz/rust-toolchain.toml` 釘的 nightly 和 cargo-fuzz；`browser` 不依賴 V8，從頭建在開發機上 4 個 job 是 6 分鐘、3.6 GB，不放進快取。
+- 語料存在 Actions 的快取裡，一天天累積，不是每次從頭開始；每次存之前用 cargo-fuzz 的 `cmin` 縮。一小時的語料縮過是幾千份、合計幾百 KB（`progress.md`），比 `ci.yml` 的 debug 的快取小得多。（原本寫「長大之後用 `cmin` 縮」，2026-12-13 量了縮一次的時間，改成每次都縮。）
 - 失敗時把輸入上傳成 artifact；修好時照現在的做法放進 `crates/browser/fuzz/regressions/`，由 `cargo test -p browser` 重放。
-- 第 3 階段的被攻破的對端做好之後，再決定要不要放進同一個 job。
 
 `ci.yml` 不加 job：計數和反面的測試是 `cargo test`，跟著現有的 `cargo test --workspace` 跑。壓力測試、吞吐量和 `ipc` 的檢查不上 CI（RFC 0203 的「已決定的事項」第 16 條）。CI 的設定由使用者維護（`docs/testing.md` 的「CI」），這份只提出改動，由使用者合入。
 
@@ -157,12 +156,18 @@ automation pipe 已經有 `Target.targetCrashed`，欄位也照 Chrome 有 `stat
 11. **被攻破的對端照 serde 的定義產生訊息**：一個 serde 的 `Deserializer`，不從訊息讀，從 fuzzer 的位元組讀：variant 照位元組挑，數字和字串從位元組來；Browser 給的 ID 照型別名（`LocalFrameToken`、`PortId` 這些 newtype）和欄位名（裸 `u64` 的 `loader`、`navigation_id`）從一張表挑，偶爾給一個表裡沒有的；URL 的欄位從這一頁、同源的路徑、別的網站、`blob:`、`data:`、亂的字串裡挑。表由 harness 填：先走一段合法的開頭（導覽、假的 renderer 照常回 commit），之後 Browser 送給假的 renderer 的每一則裡的 ID 都記下來。renderer 在同一個 process 裡（`RendererLauncher::Detached`），每一步是送一則產生的訊息、Browser 導覽、renderer 斷線或等網路；現在的位元組 fuzzer 和它的 regressions 留著，這是第二個 target。斷言 Browser 不 panic；不超過預算等 A1 的預算表。裸 `u64` 的 ID 靠欄位名，有一個測試看每一個這樣的欄位產生出來拿得到表裡的值（改了名字會失敗，不會悄悄變淺）。理由：`protocol` 的型別一行不改、不加 feature，協定改了它跟著變（和 MojoLPM 從 `.mojom` 產生一樣），47 處 token 不用一處一處標；和 `protocol::message_name` 同一個手法。Browser 給的 ID 一定要從表挑：token 是 16 個位元組的不可猜的值，亂數一則就被當成壞的。MojoLPM 只對它指的物件（remote、receiver）用一張小整數的表（`mojolpm.h` 的 `Context::GetInstance`，超過的取模），token 和 URL 照 proto 的亂數，因為 Mojo 的身分在管道上；machopo 的 token 在欄位裡，所以表用到欄位上，這是照 Firefox 的 `IPCFuzzController` 從看過的狀態挑 port、actor、seqno 的想法。不選 `arbitrary` 的 derive 放在 `protocol` 的 feature 後面：產生的一樣，但 derive 要加到訊息用到的每一個型別（`gfx` 的也是），`ipc` 帶 OS handle 的要手寫，15 個 ID 的欄位要一個一個加屬性。不選每種訊息手寫產生器：82 種，協定改了要跟著改、漏了不會失敗；三家都沒有對整個協定這樣做（Chromium 只手寫了 URL 這一種，Fuzzilli 的 `UrlMojomTypes.swift`）。不選照 Firefox 只結構化信封：machopo 的 ID 在內容裡。
 12. **守規矩的對端是由 seed 決定的動作清單，固定幾個 seed 是情境，另有手動的探索模式**：頁面裡的產生器從 seed 先排好整份清單（哪個動作、對哪個物件、隔多久：建立、導覽、移除 iframe，開關 worker、port、WebSocket、IndexedDB），清單只由 seed 決定，不一定的只有它和 Browser 的交錯。套件裡 3 個 seed 是情境，照現在的格式斷言沒有 renderer 被結束、頁面最後還會回答；`test.py boundary --explore N` 跑 N 個新的 seed，印出結果和套件裡的 seed 記著的都不一樣的 seed（2026-12-13 做的時候改的：原本是印出失敗的，可是已知的 `DetachUnknownFrame` 讓三分之一的 seed 照樣失敗，新的錯會被埋在裡面）和每個 seed 做到清單的第幾個，最後是各種結果各有幾個；要留的寫成情境（`seed = …`）。探索模式不上 CI（一個 seed 十到二十秒，要啟動 machopo）。現在的 `object-churn`、`frame-churn` 不動。理由：套件的格式只多一個 `seed`，伺服器只多一種回報（做到清單的第幾步：做的時候發現頁面被結束之後問不到，只能在做的時候一路報給伺服器），失敗的 seed 就是重播要的全部，不用像 Grizzly 那樣存頁面和縮減；同一個 seed 重跑不保證再失敗（交錯和時間有關），這是隨機壓力的本質，記成限制。三家的對應（Chromium 的 Domato 和 DomatoLPM、Firefox 的 Grizzly 和不公開的 Domino；WebKit 只有 2004 年的 `Tools/mangleme`）都只看 crash，而且把收到壞訊息就結束 renderer 關掉（Chromium 的 `--disable-kill-after-bad-ipc`），沒有一家找守規矩的 renderer 被誤殺，所以沒有可照抄的。不選 coverage-guided（照 DomatoLPM 在完整的 browser 裡讓 libFuzzer 產生頁面）：machopo 沒有這個架子，renderer 在別的 process，coverage 收不回來，成本遠高。不選只有固定 seed：新的交錯只靠那 3 個碰到，探索模式只多一點程式。
 13. **假的 renderer 是同一個 process 裡、用 Rust 寫的表，和被攻破的對端共用 harness**：在 `crates/browser/tests/it/`，renderer 是 `RendererLauncher::Detached`，Browser 給過的 ID 記在第 11 條的那張表。每一列是名字、從哪個狀態開始（一開始、文件 commit 之後、有別的網站的 iframe 之後……）、一個從 Browser 給過的 ID 造出訊息的函式、預期的 `BadMessageReason`；一個測試跑完每一列，最後一起列出不對的。訊息走 `WebContents::deliver_from_renderer`，和從真的通道讀進來一樣經過 IO thread 那一層的檢查。現在子 process 的 rogue 裡不需要真的 process 的五種搬進表（另一個 loader 的 cookie、沒有 frame 的 storage area、兩種 blob URL、沒有 initiator 的請求）；通道自己拒絕的、Viz 的通道上的、記憶體用完的留在子 process，另一個 loader 的 cookie 也留一個，守「process 真的被結束、分頁顯示 renderer 不在了」那一段。理由：訊息有型別，協定改了編譯就不過；不開 process，快，機器忙時也穩；加一種反面測試是加一列。Chromium 的 `security_exploit_browsertest.cc` 幾乎一個 exploit 一個測試（144 個，只有 `BeginNavigationInvalidTransition` 在測試裡用 12 列的表），攔下真 renderer 的訊息改寫（`FrameHostInterceptor`）或直接叫 Browser 的實作（`PwnMessageHelper`），用 kill waiter 讀回 `BadMessageReason`；Firefox 沒找到這種測試；WebKit 一個 HTML 一個案例，預設不結束 process，比錯誤字串。不選子 process 的 rogue 改成表：每一列一個 process，而且每一種起始狀態要在子 process 裡寫一個等 ID 的函式（像現在的 `rogue_on_commit`）。不選一個案例一個測試：加一種要寫一個測試。不選資料檔加 `$loader` 這種預留位置：型別錯了跑起來才知道，替換要自己寫，只是換個地方寫。表只有 `RendererHostMsg`、只送到主 frame 的 local root；Viz 的通道和別的 local root 等要用的子 RFC 再加入口。
+14. **Browser 的 fuzzer 在 `nightly.yml` 的一個 job 裡，兩個 target 同時跑、各用 2 核（libFuzzer 的 fork 模式）、各 30 分鐘；語料存在 Actions 的快取，每次存之前都縮**（2026-12-13 確認）。
+    - 時間：在開發機上一個核心跑一小時（`progress.md` 的「第 4 階段之前：fuzzer 跑一小時（2026-12-13，Fedora 45，Ryzen AI 9 HX 370）」），兩個的邊到一小時都還在長（最後 30 分鐘 2.0% 和 2.6%），前 30 分鐘已經到一小時的 97% 到 98%；`ipc` 的四個幾分鐘就到頭。語料一天天累積，每天的時間疊上去。60 分鐘的話 job 約 80 分鐘，成為 nightly 最久的 job（現在最久的是 GC 的 fuzz，約 25 到 40 分鐘）；30 分鐘的 job 約 45 分鐘，看幾天 coverage 怎麼長再決定要不要加長，改的是 workflow 裡的一個數字。
+    - fork 模式：子 process 最多跑 5 分鐘就換一個，跨輸入慢慢累積的記憶體到不了上限（這次找到的洩漏就是這種，記在 `progress.md`；這類問題之後另外查，見 `docs/test-gaps.md`）。libFuzzer 在 fork 模式預設不把記憶體用完和卡住當失敗，這裡打開（`-ignore_ooms=0`、`-ignore_timeouts=0`），單一輸入用完記憶體或卡住仍然是失敗。
+    - 兩個都放：被攻破的對端走到的邊幾乎是另一個的兩倍（23.8k 比 12.8k），很多路只有從 commit 了的頁面出發才走得到。
+    - 快取：一份放兩個 target 的語料（同一個 job），鍵是 `browser-fuzz-corpus-<run_id>-<run_attempt>`（重跑同一次 run 的 job 時 `run_id` 不變），用前綴 `browser-fuzz-corpus-` 讀最新存的一份；fuzzer 失敗也存；鍵裡不放程式碼的 hash：訊息的格式改了，舊的輸入照樣能當種子，縮的時候用不到的會被丟掉。7 天沒有讀被清掉時從空的開始，只是少了累積。
+    - 縮：`cargo fuzz cmin`，開發機上一小時的語料兩個合計約 2 分鐘。
+    - 各家：ClusterFuzzLite（GitHub Actions 上的）的範例每 6 小時跑一次 3600 秒、所有 target 平分，預設一核、可打開平行，每天縮，沒有另外的 repo 時語料存成 artifact；ClusterFuzz 很多台機器一直跑，語料在 GCS、每天縮；Firefox 每台機器開核心數個 libFuzzer 一直跑，語料在 GCS、定期合併再縮；WebKit 自己的 CI 不跑 libFuzzer 的 target（OSS-Fuzz 上的 `jsc` 是 blackbox）。
+    - 不選每個 target 一個 runner、各 4 核：每天多佔一個 runner，nightly 已經有 GC 的 fuzz 佔兩個。不選一個接一個、各 1 核（`test.py` 原本的做法）：runner 的 4 核只用 1 個。不選只放位元組的那一個。不選存成 artifact：拿最新的一份要自己用 API 找（ClusterFuzzLite 的程式碼還留著「要確定拿到最新的」的 TODO）；不選 commit 進 repo：CI 要寫入權限、每天一個 commit。不選每週縮或不縮：語料和每次開始時重跑整份語料的時間會一直長。
 
 ## 待決定
 
-**之後各階段要定的**（到時候再列選項）：
-
-- 第 4 階段：Browser 的 fuzzer 每天跑多久、語料的快取的鍵。
+無。
 
 ## 之後的可能
 

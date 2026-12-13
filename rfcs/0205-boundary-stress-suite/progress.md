@@ -17,7 +17,7 @@
 | 3a 假的 renderer：同一個 process 裡的 harness（從合法的開頭出發，記下 Browser 給過的 ID）、違反檢查的表，子 process 的 rogue 搬過來 | ✅ | 2026-12-13 |
 | 3b 被攻破的對端：照 serde 的定義產生訊息的 `Deserializer`、第二個 fuzz target | ✅ | 2026-12-13 |
 | 3c 守規矩的對端：seed 決定的動作清單、三個 seed 的情境、`test.py boundary --explore` | ✅ | 2026-12-13 |
-| 4 Browser 的 fuzzer 上 CI | | |
+| 4 Browser 的 fuzzer 上 CI：`test.py browser fuzz` 能同時跑、fork 模式、縮語料，`nightly.yml` 的 `browser-fuzz`（由使用者合入）；跑久了才看得到的兩個記憶體增長 | ✅ | 2026-12-13 |
 
 ## 驗收
 
@@ -45,6 +45,11 @@
 | 被攻破的對端：訊息照它的型別產生，`RendererHostMsg` 的每一種都做得出來；Browser 給過的 token 和數字大多照型別名和欄位名從表挑（`loader`、`navigation_id`、`area` 在兩個方向的訊息裡名字一樣），網址和 origin 照欄位名挑；只有通道做得出來的不放；巢狀有上限；每個輸入從 commit 了的一頁出發，每一步照做；透過這一頁的 loader 登記的 blob URL 真的登記了 | `cargo test -p browser --test it message_generator:: compromised_renderer_fuzz::`；`mutate-3b.toml`（下面 3b 的一段） |
 | 兩個 fuzzer 都跑得起來，沒有失敗 | `python3 scripts/test.py browser fuzz --minutes 2`（下面 3b 的一段） |
 | 守規矩的對端：動作清單只由 seed 決定（同一個 seed 每次在同一步附近失敗）；三個 seed 的情境在 machopo 上照預期、在 Chrome 上通過；`--explore N` 跑新的 seed，套件的 seed 記著的失敗不算新的，印出結果不一樣的 seed、做到第幾步和各種結果的個數；情境的 `seed`、伺服器記下的步數 | `python3 scripts/test.py boundary random-actions`、`--browser chrome`、`--explore 20`；`python3 scripts/boundary/boundary_test.py`；`mutate-3c.toml`（下面 3c 的一段） |
+| 沒有通道的 renderer 結束時，照通道關掉的那樣放掉它在 partition 裡的東西（BroadcastChannel 的表不再有它、分頁收到 `RendererGone`）；共用的測試伺服器可以不再記請求 | `cargo test -p browser --lib -- render_process_host::tests::a_detached_renderer_ended`；`cargo test -p net --test it -- client::a_server_that_forgets`；`mutate-4.toml` |
+| 修好之後 `compromised_renderer` 在一個 process 裡跑 30 分鐘，記憶體不再一直長 | 下面「第 4 階段之前」的一段 |
+| `test.py` 跑 fuzzer：先編一次；一個接一個或同時跑（各自的輸出在 `fuzz.log`，失敗時印出結尾）；`--jobs` 是 fork 模式，單一輸入用完記憶體或卡住照樣失敗；失敗時說出這次留下的輸入（之前的、慢的不算）；`--shrink` 失敗了也縮，縮不了算失敗；`browser fuzz` 的選項交到 runner | `python3 scripts/fuzz_runner_test.py`；`mutate-4.toml`（下面 4 的一段） |
+| CI 的指令在真的 fuzzer 上跑得起來：兩個同時、`-fork=2`、跑完縮語料 | `python3 scripts/test.py browser fuzz --minutes 1 --jobs 2 --side-by-side --shrink`（下面 4 的一段） |
+| `nightly.yml` 的 `browser-fuzz`：讀最新的語料、跑、失敗也存、失敗時上傳輸入和輸出；什麼時候跑寫進 `docs/testing.md` 的「CI」、`docs/test-gaps.md` 和 testing 的 skill | YAML 讀得出那個 job 和它的步驟；`python3 scripts/sanity.py docs`；在 runner 上真的跑要等使用者合入 |
 
 ## 做過的檢查
 
@@ -225,3 +230,28 @@
   - `frame-churn` 被結束的理由是 `SrcdocOfUnknownFrame`，不是預期的 `DetachUnknownFrame`。它的頁面每次都是新的亂數，3c 找到的那種交錯（上一層把正在換回來的 frame 再導覽）也碰得到；再跑 6 次，`DetachUnknownFrame` 4 次、`SrcdocOfUnknownFrame` 2 次。都是「隔離」的第 8 種，預期改成兩種都可以（`intermittent` 寫了原因和次數）。
   - `canvases-every-frame` 通過了（預期 renderer 自己的佇列滿了、自己結束）：那一次 renderer 長到 1.3 GiB、跑了 8 秒，平常是 57 MiB、2 秒就結束。單獨再跑 6 次都照預期，預期改成也可以通過（`intermittent`）。
 - `boundary_test.py` 通過；`--explore 20` 的結果在 3c 的一段。
+
+### 第 4 階段之前：fuzzer 跑一小時（2026-12-13，Fedora 45，Ryzen AI 9 HX 370）
+
+決定每天跑多久之前，六個 cargo-fuzz 的 target 各從空的語料跑 60 分鐘（每個一個 process、一個核心，同時跑），從 libFuzzer 的紀錄讀出 coverage 隨時間長的樣子（經過的時間是執行次數除以它印的平均速度）。
+
+- **`ipc` 的四個**都沒有失敗，記憶體平的（500 到 900 MB）。邊（cov）很快就到頭：`frame`、`pipe` 第 1 分鐘以後不再長，`endpoint` 5 分鐘時是一小時的 99.5%，`region` 98.9%；之後只有特徵（ft，同一條邊走的次數的組合）慢慢長，5 到 60 分鐘多了 0.5%（`pipe`）到 19%（`endpoint`）。以前每次跑 2 到 5 分鐘，對邊來說是夠的。
+- **`browser` 的兩個**一開始都在一小時以內記憶體超過 4 GB 被 libFuzzer 停下來（`renderer_message` 20 分鐘，`compromised_renderer` 50 分鐘），留下的輸入是空的：記憶體是一個個輸入累積的。libFuzzer 印出的 heap 裡，每一種配置都是約 85 萬塊（和跑過的輸入差不多），在假的 renderer 的佇列（`renderer::task_queue::channel`）和送進去的訊息。原因：沒有通道的 renderer（`RendererLauncher::Detached`）結束時，`RenderProcessHost::shutdown` 沒有像通道關掉時那樣呼叫 `on_channel_closed`，partition 的 BroadcastChannel 的表和 port router 一直留著它的 sender；fuzzer 的輸入共用一個 partition，所以一直累積。正式的 renderer（process 和 thread）通道關掉時 IO thread 最後會呼叫它，不會這樣（讀程式碼確認的，沒有量過開關很多分頁）。修法：`shutdown` 對 detached 的也呼叫，順序和 thread 模式一樣（在 `clear_forward` 之前）；測試 `render_process_host::tests::a_detached_renderer_ended_goes_as_one_whose_channel_closed`（partition 不再送給它、分頁收到 `RendererGone`），拿掉那一行時失敗。同一類的問題可能還有，記進 `docs/test-gaps.md`，使用者決定之後再查。
+- **修了之後**：`renderer_message` 一小時 535 到 618 MB；`compromised_renderer` 528 到 1352 MB，還在長。再跑一次、上限設 800 MB 讓 libFuzzer 印出 heap：活著的 258 MB 裡 202 MB 是共用的測試伺服器記下的每一個請求（給測試查的）。加了 `TestServer::forget_requests`（之後不記，已經記的清掉；之後標記「被放棄」時找不到就算了），harness 的伺服器一開始就呼叫；測試 `net` 的 `client::a_server_that_forgets_its_requests_keeps_none`，讓它照樣記時失敗。之後 30 分鐘 584 到 718 MB，最後 10 分鐘只長 11 MB（之前同一時間 1012 MB、還在長）。
+- **coverage**（修了之後，一小時）：`renderer_message` 的邊 5 分鐘 11015、30 分鐘 12526、60 分鐘 12779，最後 30 分鐘多 2.0%，特徵多 16%；`compromised_renderer` 5 分鐘 18666、30 分鐘 23174、60 分鐘 23784，最後 30 分鐘多 2.6%，特徵多 16%。兩個到一小時都還在長，和 `ipc` 的不一樣。速度：`renderer_message` 每秒約 800 個（只用到約 30% 的 CPU），`compromised_renderer` 約 170 個。
+- **慢的輸入**：`compromised_renderer` 一小時留下兩個超過 10 秒的（libFuzzer 只記下來，不算失敗），都是「再 commit 一次」等 Browser 叫它 commit、等滿 10 秒（一個 20 秒、一個 40 秒）。很少：一小時 61 萬個輸入，平均每秒 170 個。
+- **縮語料**（`cargo fuzz cmin`，一小時的語料）：`renderer_message` 4016 份縮成 3140 份，17 秒；`compromised_renderer` 3694 份縮成 2668 份，117 秒。內容合計幾百 KB。
+- **從頭建**：`cargo fuzz build`，4 個 job（runner 的核心數），6 分鐘，3.6 GB（太大，不放進快取）。
+
+### 4 Browser 的 fuzzer 上 CI（2026-12-13，Fedora 45）
+
+- **`test.py` 的跑法**：`scripts/fuzz_runner_test.py` 8 個測試（一個小的 Python 程式扮演 cargo）。寫的時候抓到一個錯：`cargo fuzz build` 只收一個 target，原本傳了兩個，改成不指定、建全部。
+- **mutation test**（`mutate-4.toml`）：21 個，第一次 20 個抓到。沒抓到的是「同時跑時失敗的那個的輸出沒印出來」：測試找的字串也在開始時印的那一行裡。讓假的 fuzzer 印一句別處沒有的話之後，21 個都抓到。兩個記憶體增長的修正各自的 mutant 也在裡面（拿掉 `shutdown` 裡的那一行、伺服器照樣記、照樣留著記過的）。
+- **真的跑一次 CI 的指令**（`--minutes 1 --jobs 2 --side-by-side --shrink`，接著當天前面留下的語料）：兩個都用 `-fork=2`、帶著 `-ignore_ooms=0 -ignore_timeouts=0`，各 62 秒和 65 秒結束、結束碼 0；縮語料 `renderer_message` 2125 份到 1540 份，`compromised_renderer` 728 份到 489 份。fork 模式的狀態列的 `exec/s` 不是總輸入數除以時間（`compromised_renderer` 印 133，實際是 76608 個在 302 秒），要比用總數。
+- **fork 模式划不划算**（同一份縮過的語料各複製一份，四個同時跑 5 分鐘，機器 24 核，互不搶）：`compromised_renderer` 一個 process 60338 個輸入、邊 19369，兩個 process 76608 個（多 27%）、邊 19919；`renderer_message` 一個 255852 個、邊 11950，兩個 483483 個（多 89%）、邊 13269。兩個都是兩個 process 跑得多、走得遠。`compromised_renderer` 只多 27%：fork 模式的子 process 一開始只跑幾秒（之後越跑越久，最多 5 分鐘），每個都要先建 partition 和伺服器；跑 30 分鐘時這部分佔得少，沒有量。兩種模式的特徵（ft）算法不同，不比。
+- **`nightly.yml`**：用 PyYAML 讀得出 `browser-fuzz` 和它的 8 個步驟、手動開始的選項多了 `browser-fuzz`。沒有在 runner 上跑過：runner 的核心比開發機慢多少、建置要多久、快取讀存是否照預期，等使用者合入、第一次跑之後再看。
+- **順帶**：`crates/ipc/fuzz/Cargo.lock` 補上第 2 階段給 `ipc` 加的 `tracing`（跑 `ipc` 的 fuzzer 時 cargo 補的，之前的 lock 少了它）。
+
+### 第 4 階段結束的檢查（2026-12-13，Fedora 45）
+
+`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`sanity_numerics_test.py`、`mutate_test.py`、`ci_patches_test.py` 都通過；`cargo test --workspace` 7300 個通過、0 個失敗、2 個略過。

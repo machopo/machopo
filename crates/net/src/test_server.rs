@@ -233,11 +233,28 @@ struct Site {
     keep_alive: bool,
 }
 
+/// The requests a server has had, in arrival order, unless it forgets
+/// them.
+struct Record {
+    requests: Vec<Request>,
+    /// Set by [`TestServer::forget_requests`]: none is kept from then on.
+    forgetting: bool,
+}
+
+/// Marks request `index` abandoned, if it is still kept.
+fn mark_abandoned(requests: &Mutex<Record>, index: usize) {
+    if let Ok(mut record) = requests.lock()
+        && let Some(entry) = record.requests.get_mut(index)
+    {
+        entry.abandoned = true;
+    }
+}
+
 /// Serves `routes` on `127.0.0.1` until dropped. Unknown paths get a 404.
 pub struct TestServer {
     addr: SocketAddr,
     https: bool,
-    requests: Arc<Mutex<Vec<Request>>>,
+    requests: Arc<Mutex<Record>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -298,7 +315,10 @@ impl TestServer {
     fn serve_site(site: Site) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
-        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::new(Mutex::new(Record {
+            requests: Vec::new(),
+            forgetting: false,
+        }));
         let stop = Arc::new(AtomicBool::new(false));
         let https = site.tls.is_some();
         let routes = Arc::new(site);
@@ -345,7 +365,17 @@ impl TestServer {
 
     /// Every request so far, in arrival order.
     pub fn requests(&self) -> Vec<Request> {
-        self.requests.lock().unwrap().clone()
+        self.requests.lock().unwrap().requests.clone()
+    }
+
+    /// Forgets the requests so far, and keeps none from now on
+    /// ([`requests`](Self::requests) is empty after): for a server that
+    /// answers for long, such as one a fuzzer's inputs share, whose record
+    /// would grow with every request.
+    pub fn forget_requests(&self) {
+        let mut record = self.requests.lock().unwrap();
+        record.forgetting = true;
+        record.requests = Vec::new();
     }
 
     /// Whether a request of `target` was abandoned, waiting up to
@@ -423,7 +453,7 @@ pub fn refused_port() -> RefusedPort {
     }
 }
 
-fn accept(mut stream: TcpStream, site: &Site, requests: &Mutex<Vec<Request>>, connection: u64) {
+fn accept(mut stream: TcpStream, site: &Site, requests: &Mutex<Record>, connection: u64) {
     let Some(tls) = &site.tls else {
         let probe = stream.try_clone().ok();
         // The client closed its end: a read finds the end at once.
@@ -513,7 +543,7 @@ fn resets_next(stream: &TcpStream, site: &Site) -> bool {
 fn serve(
     stream: &mut (impl Read + Write),
     site: &Site,
-    requests: &Mutex<Vec<Request>>,
+    requests: &Mutex<Record>,
     connection: u64,
     reused: bool,
     closed: &dyn Fn() -> bool,
@@ -557,16 +587,18 @@ fn serve(
     // A route for the method (`OPTIONS /a`) before the path's.
     let route_key = format!("{method} {path}");
     let index = {
-        let mut requests = requests.lock().unwrap();
-        let index = requests.len();
-        requests.push(Request {
-            method,
-            target,
-            headers,
-            body,
-            abandoned: false,
-            connection,
-        });
+        let mut record = requests.lock().unwrap();
+        let index = record.requests.len();
+        if !record.forgetting {
+            record.requests.push(Request {
+                method,
+                target,
+                headers,
+                body,
+                abandoned: false,
+                connection,
+            });
+        }
         index
     };
 
@@ -583,7 +615,7 @@ fn serve(
     }
     std::thread::sleep(route.delay);
     if closed() {
-        requests.lock().unwrap()[index].abandoned = true;
+        mark_abandoned(requests, index);
         return None;
     }
     let not_modified = route.not_modified(&asked);
@@ -636,11 +668,7 @@ fn serve(
             let _ = stream.flush();
             std::thread::sleep(pause);
             if closed() {
-                if let Ok(mut guard) = requests.lock()
-                    && let Some(entry) = guard.get_mut(index)
-                {
-                    entry.abandoned = true;
-                }
+                mark_abandoned(requests, index);
                 return None;
             }
         }

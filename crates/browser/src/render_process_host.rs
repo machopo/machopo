@@ -2179,6 +2179,13 @@ impl RenderProcessHost {
         if let Some((child, link)) = self.child.take() {
             end_child(child, &link, Some(CHILD_EXIT_WAIT));
         }
+        // A renderer with nothing at the other end lets go of what it had
+        // as one whose channel closed does, which its IO thread does last
+        // (joined above): else the partition's registries keep its sender,
+        // and the queue behind it, for the partition's life.
+        if let Some((host, _)) = self.detached.take() {
+            host.on_channel_closed();
+        }
         self.clear_forward();
         clean
     }
@@ -6596,6 +6603,20 @@ pub(crate) mod tests {
     /// A host of no renderer (`RendererLauncher::Detached`), for what it
     /// decides itself.
     pub(crate) fn detached() -> RenderProcessHost {
+        let partition = crate::StoragePartition::new(
+            &crate::Profile::in_memory(),
+            crate::NetworkContextParams::default(),
+        )
+        .unwrap();
+        detached_in(partition, Box::new(|_, _| {}))
+    }
+
+    /// [`detached`] in `partition`, what it sends the tab given to
+    /// `on_message`.
+    fn detached_in(
+        partition: crate::StoragePartition,
+        on_message: RendererMessageCallback,
+    ) -> RenderProcessHost {
         let flags = RendererFlags {
             test_fonts: true,
             web_tests: false,
@@ -6610,11 +6631,6 @@ pub(crate) mod tests {
             parser_budget: Default::default(),
             new_content_rendering_delay: renderer::NEW_CONTENT_RENDERING_DELAY,
         };
-        let partition = crate::StoragePartition::new(
-            &crate::Profile::in_memory(),
-            crate::NetworkContextParams::default(),
-        )
-        .unwrap();
         let (viz, _) = crossbeam_channel::unbounded();
         RenderProcessHost::launch(
             flags,
@@ -6622,9 +6638,39 @@ pub(crate) mod tests {
             viz,
             None,
             partition,
-            Box::new(|_, _| {}),
+            on_message,
         )
         .unwrap()
+    }
+
+    /// A host of no renderer, ended, lets go of it as one whose channel
+    /// closed: the partition, which outlives it, no longer delivers to it,
+    /// and the tab is told it went.
+    #[test]
+    fn a_detached_renderer_ended_goes_as_one_whose_channel_closed() {
+        let partition = crate::StoragePartition::new(
+            &crate::Profile::in_memory(),
+            crate::NetworkContextParams::default(),
+        )
+        .unwrap();
+        let (told, tab) = crossbeam_channel::unbounded();
+        let host = detached_in(
+            partition.clone(),
+            Box::new(move |_, msg| {
+                let _ = told.send(msg);
+            }),
+        );
+        let id = host.renderer_id;
+        assert!(partition.broadcast_channels().knows_renderer(id));
+        drop(host);
+        assert!(!partition.broadcast_channels().knows_renderer(id));
+        assert!(matches!(
+            tab.try_iter().last(),
+            Some(Ok(Routed {
+                msg: RendererHostMsg::RendererGone,
+                ..
+            }))
+        ));
     }
 
     fn loader_of(top: Option<&str>) -> LoaderParams {

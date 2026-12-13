@@ -26,7 +26,7 @@ description: >-
 
 ## 本機 vs. CI 要跑什麼
 
-**整套測試由 CI 跑**：每天跑 `test.py` 的 `wdspec`、`reftest`、`scenarios`、`matrix`、`fuzz` 和 `cargo test --workspace`。WPT 不在 CI 上：它看的是覆蓋率，整個上游的 WPT 每天在專案自己的機器上跑（machopo.org），改動相關的 WPT 目錄由做改動的人在本機跑，沒跑到的目錄退步了沒有東西會告訴你。做 RFC 時本機只跑與改動相關的部分，**不跑 `matrix`、`fuzz`、`wdspec` 和整套 `wpt`**；要重現 CI 失敗時才跑那一項。merge 不等 CI，CI 壞掉看到就修。
+**整套測試由 CI 跑**：每天跑 `test.py` 的 `wdspec`、`reftest`、`scenarios`、`matrix`、`fuzz`、`browser fuzz` 和 `cargo test --workspace`。WPT 不在 CI 上：它看的是覆蓋率，整個上游的 WPT 每天在專案自己的機器上跑（machopo.org），改動相關的 WPT 目錄由做改動的人在本機跑，沒跑到的目錄退步了沒有東西會告訴你。做 RFC 時本機只跑與改動相關的部分，**不跑 `matrix`、`fuzz`、`wdspec` 和整套 `wpt`**；要重現 CI 失敗時才跑那一項。merge 不等 CI，CI 壞掉看到就修。
 
 ### 完成一段工作前
 

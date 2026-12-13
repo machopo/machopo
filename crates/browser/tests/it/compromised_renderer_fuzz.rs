@@ -66,6 +66,8 @@ fn shared() -> &'static (TestServer, StoragePartition) {
             ),
         ]))
         .expect("the page's server starts");
+        // Its record of the requests would grow with every input.
+        server.forget_requests();
         let params = NetworkContextParams {
             host_resolver_rules: browser::HostMappingRules::parse(&format!(
                 "MAP {PAGE_HOST} 127.0.0.1, MAP * ^NOTFOUND"

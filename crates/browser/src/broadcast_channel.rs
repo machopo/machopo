@@ -327,6 +327,13 @@ impl BroadcastChannelService {
         }
     }
 
+    /// Whether `renderer_id` is one the service delivers to.
+    #[cfg(test)]
+    pub(crate) fn knows_renderer(&self, renderer_id: u64) -> bool {
+        let state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        state.renderers.contains_key(&renderer_id)
+    }
+
     pub(crate) fn forget_renderer(&self, renderer_id: u64) {
         let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(entry) = state.renderers.remove(&renderer_id) else {

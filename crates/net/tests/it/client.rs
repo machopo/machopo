@@ -167,6 +167,31 @@ fn the_head_then_the_body_then_the_end() {
     assert!(status.completion_time >= timing.receive_headers_end);
 }
 
+/// The test server keeps every request for a test to read, unless told
+/// to forget them: then it keeps none from then on, and still answers.
+#[test]
+fn a_server_that_forgets_its_requests_keeps_none() {
+    let server = server(&[("/page", Route::ok("text/plain", "hi"))]);
+    let network = network();
+    let load = || {
+        let (_handle, events) = start(
+            &network,
+            get(&server.url("/page")),
+            AtRedirects::Follow,
+            false,
+        );
+        let (head, mut body) = response(&events);
+        assert_eq!((head.status, read_all(&mut body)), (200, b"hi".to_vec()));
+        assert_eq!(complete(&events).error, None);
+    };
+    load();
+    assert_eq!(server.requests().len(), 1);
+    server.forget_requests();
+    assert!(server.requests().is_empty());
+    load();
+    assert!(server.requests().is_empty());
+}
+
 #[test]
 fn a_load_without_a_response_tells_only_of_its_end() {
     let network = network();
