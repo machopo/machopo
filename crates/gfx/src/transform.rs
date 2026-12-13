@@ -459,13 +459,16 @@ impl Transform {
 
     /// Inverse-projects a target/screen point `target_p = (x, y)` back onto the
     /// local `z = 0` plane (`cc::MathUtil::ProjectPoint` / ray-plane
-    /// intersection for hit testing).
+    /// intersection for hit testing), returning both the local `(u, v)` point
+    /// and the projected depth `z_out / w_out` in target space (larger is
+    /// closer to the viewer, matching Viz's projected BSP space).
     ///
     /// Solves `H * (u, v, 1)^T = w * (x, y, 1)^T` where `H` is the 3×3
     /// homography formed by columns `{0, 1, 3}` and rows `{0, 1, 3}`. Returns
-    /// `None` when the plane is edge-on (`det(H) == 0`) or the intersection
-    /// lies at or behind the camera (`w <= 0`).
-    pub fn project_point_2d(&self, target_p: PointF) -> Option<PointF> {
+    /// `None` when the plane is edge-on (`det(H) == 0`), the intersection lies
+    /// at or behind the camera (`w <= 0`), or any output coordinate is
+    /// non-finite.
+    pub fn project_point_3d(&self, target_p: PointF) -> Option<(PointF, f64)> {
         let m = &self.0;
         // 3×3 homography H:
         // [ h00 h01 h02 ]   [ m[0] m[4] m[12] ]
@@ -504,9 +507,21 @@ impl Transform {
         if inv_w <= 0.0 || !inv_w.is_finite() {
             return None;
         }
-        let u = f32_from_f64(u_num / inv_w);
-        let v = f32_from_f64(v_num / inv_w);
-        (u.is_finite() && v.is_finite()).then_some(PointF::new(u, v))
+        let u64 = u_num / inv_w;
+        let v64 = v_num / inv_w;
+        // Projected target-space depth: z_out / w_out = (m[2]*u + m[6]*v + m[14]) * inv_w.
+        let depth_z = (m[2] * u64 + m[6] * v64 + m[14]) * inv_w;
+        let u = f32_from_f64(u64);
+        let v = f32_from_f64(v64);
+        (u.is_finite() && v.is_finite() && depth_z.is_finite())
+            .then_some((PointF::new(u, v), depth_z))
+    }
+
+    /// Inverse-projects a target/screen point `target_p = (x, y)` back onto the
+    /// local `z = 0` plane (discarding the projected depth from
+    /// [`Self::project_point_3d`]).
+    pub fn project_point_2d(&self, target_p: PointF) -> Option<PointF> {
+        self.project_point_3d(target_p).map(|(p, _)| p)
     }
 
     /// The axis-aligned bounding box of `rect` on `z = 0` mapped through this
@@ -1335,5 +1350,66 @@ mod tests {
         assert!((recovered.x - 30.0).abs() < 1e-3 && (recovered.y - 60.0).abs() < 1e-3);
         // Above the vanishing horizon (y = 100 - 400 = -300): behind camera -> None.
         assert_eq!(inv_p.map_point_2d(PointF::new(200.0, -400.0)), None);
+    }
+
+    #[test]
+    fn project_point_3d_returns_local_point_and_projected_depth() {
+        // Pure 3D translations preserve (u, v) and report exact target z.
+        let front = Transform::translate_3d(10.0, 20.0, 50.0);
+        let back = Transform::translate_3d(10.0, 20.0, -30.0);
+        let (p_f, z_f) = front.project_point_3d(PointF::new(35.0, 45.0)).unwrap();
+        let (p_b, z_b) = back.project_point_3d(PointF::new(35.0, 45.0)).unwrap();
+        assert_eq!(p_f, PointF::new(25.0, 25.0));
+        assert_eq!(p_b, PointF::new(25.0, 25.0));
+        assert!((z_f - 50.0).abs() < 1e-9);
+        assert!((z_b - -30.0).abs() < 1e-9);
+
+        // Two planes intersecting at x = 50 (rotateY(+45deg) vs rotateY(-45deg)):
+        // on the left half (x = 30) +45deg is closer; on the right half (x = 70)
+        // -45deg is closer.
+        let about_center = |deg: f64| {
+            Transform::translate(50.0, 50.0)
+                .then(&Transform::rotate_y(deg))
+                .then(&Transform::translate(-50.0, -50.0))
+        };
+        let pos45 = about_center(45.0);
+        let neg45 = about_center(-45.0);
+        let (_, z_pos_left) = pos45.project_point_3d(PointF::new(30.0, 50.0)).unwrap();
+        let (_, z_neg_left) = neg45.project_point_3d(PointF::new(30.0, 50.0)).unwrap();
+        assert!(z_pos_left > z_neg_left, "{z_pos_left} vs {z_neg_left}");
+        let (_, z_pos_right) = pos45.project_point_3d(PointF::new(70.0, 50.0)).unwrap();
+        let (_, z_neg_right) = neg45.project_point_3d(PointF::new(70.0, 50.0)).unwrap();
+        assert!(z_neg_right > z_pos_right, "{z_neg_right} vs {z_pos_right}");
+
+        // Under perspective(500px), z_out / w_out = z / (1 - z/500) is strictly
+        // monotonic with viewer proximity and rejects planes behind the camera.
+        let persp_front =
+            Transform::perspective(500.0).then(&Transform::translate_3d(0.0, 0.0, 100.0));
+        let persp_back =
+            Transform::perspective(500.0).then(&Transform::translate_3d(0.0, 0.0, -100.0));
+        let (pf, zpf) = persp_front
+            .project_point_3d(PointF::new(10.0, 20.0))
+            .unwrap();
+        let (pb, zpb) = persp_back
+            .project_point_3d(PointF::new(10.0, 20.0))
+            .unwrap();
+        assert!((pf.x - 8.0).abs() < 1e-4 && (pf.y - 16.0).abs() < 1e-4);
+        assert!((pb.x - 12.0).abs() < 1e-4 && (pb.y - 24.0).abs() < 1e-4);
+        assert!((zpf - 125.0).abs() < 1e-9);
+        assert!((zpb - (-100.0 / 1.2)).abs() < 1e-9);
+        assert!(zpf > zpb);
+
+        let behind_camera =
+            Transform::perspective(500.0).then(&Transform::translate_3d(0.0, 0.0, 600.0));
+        assert!(
+            behind_camera
+                .project_point_3d(PointF::new(10.0, 20.0))
+                .is_none()
+        );
+        assert!(
+            Transform::rotate_y(90.0)
+                .project_point_3d(PointF::new(0.0, 0.0))
+                .is_none()
+        );
     }
 }

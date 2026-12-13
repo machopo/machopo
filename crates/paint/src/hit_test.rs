@@ -1079,17 +1079,128 @@ fn enclosing(rect: RectF) -> RectF {
     RectF::new(x0, y0, x1 - x0, y1 - y0)
 }
 
+/// Depth tolerance (CSS px in projected target space) within which two hits in
+/// the same 3D rendering context are treated as coplanar and ordered by paint
+/// order.
+const DEPTH_EPS: f64 = 1e-4;
+
 /// What is at `point`, in the root transform space: the document's
 /// coordinates, so a point in the viewport needs the viewport's scroll
 /// offset added first.
 pub fn hit_test(layout_view: &BoxFragment, pre: &PrePaint, point: PointF) -> HitTestResult {
     let _span = trace_event::trace_event!("HitTest");
-    let hits = hits_at(pre, point);
+    let to_root = pre.trees.to_root();
+    let backface_culled = pre.trees.backface_culled(&to_root);
+    let singular = pre.trees.singular_transforms(&to_root);
+    /// Active 3D rendering context frame during single-target hit testing.
+    struct SingleContext3d {
+        ctx_id: u32,
+        parent_transform: Option<TransformNodeId>,
+        best: Option<(HitTestResult, f64)>,
+    }
+
+    struct SingleHitVisitor<'a> {
+        pre: &'a PrePaint,
+        to_root: &'a [Transform],
+        backface_culled: &'a [bool],
+        singular: &'a [bool],
+        point: PointF,
+        contexts: Vec<SingleContext3d>,
+    }
+
+    impl SingleHitVisitor<'_> {
+        fn record_in_top(&mut self, hit: HitTestResult, depth_z: f64) {
+            if let Some(frame) = self.contexts.last_mut() {
+                // Reverse paint order visits later-painted targets first, so a
+                // subsequent candidate only replaces `best` when strictly in
+                // front (`depth_z > best_z + DEPTH_EPS`).
+                let replace = match frame.best {
+                    None => true,
+                    Some((_, best_z)) => depth_z > best_z + DEPTH_EPS,
+                };
+                if replace {
+                    frame.best = Some((hit, depth_z));
+                }
+            }
+        }
+    }
+
+    impl WalkVisitor for SingleHitVisitor<'_> {
+        fn enter_3d_context(
+            &mut self,
+            ctx: u32,
+            parent_transform: Option<TransformNodeId>,
+        ) -> bool {
+            if self
+                .contexts
+                .last()
+                .is_some_and(|frame| frame.ctx_id == ctx)
+            {
+                return false;
+            }
+            self.contexts.push(SingleContext3d {
+                ctx_id: ctx,
+                parent_transform,
+                best: None,
+            });
+            true
+        }
+
+        fn leave_3d_context(&mut self, _ctx: u32) -> Option<HitTestResult> {
+            let frame = self.contexts.pop()?;
+            let (hit, depth_z) = frame.best?;
+            if self.contexts.is_empty() {
+                return Some(hit);
+            }
+            // Nested 3D context flattened onto its parent leaf's 3D plane:
+            // project onto the parent plane's depth in the enclosing context.
+            let outer_z = frame
+                .parent_transform
+                .and_then(|t| depth_at_transform(self.pre, self.to_root, t, self.point))
+                .unwrap_or(depth_z);
+            self.record_in_top(hit, outer_z);
+            None
+        }
+
+        fn visit(&mut self, target: &Target<'_>) -> bool {
+            let Some(depth_z) = target_hit_depth(
+                self.pre,
+                self.to_root,
+                self.backface_culled,
+                self.singular,
+                self.point,
+                target,
+            ) else {
+                return false;
+            };
+            if self.contexts.is_empty() {
+                return true;
+            }
+            self.record_in_top(
+                HitTestResult {
+                    node: target.node,
+                    text: target.text,
+                    scroll: target.scroll,
+                    hit_backdrop: target.hit_backdrop,
+                },
+                depth_z,
+            );
+            false
+        }
+    }
+
     Walker {
         pre,
         pointer_events_none: false,
         cull: None,
-        visit: hits,
+        visit: SingleHitVisitor {
+            pre,
+            to_root: &to_root,
+            backface_culled: &backface_culled,
+            singular: &singular,
+            point,
+            contexts: Vec::new(),
+        },
     }
     .stacking_context(layout_view, None)
     .unwrap_or_default()
@@ -1168,25 +1279,145 @@ fn find_element_fragment<'a>(
 /// drops, and no node for an anonymous box (`NodeForHitTest`); so an
 /// element under another's text comes before it. Nothing for the canvas.
 pub fn hit_test_all(layout_view: &BoxFragment, pre: &PrePaint, point: PointF) -> Vec<NodeId> {
-    let hits = hits_at(pre, point);
-    let mut nodes = Vec::new();
-    Walker {
+    let to_root = pre.trees.to_root();
+    let backface_culled = pre.trees.backface_culled(&to_root);
+    let singular = pre.trees.singular_transforms(&to_root);
+
+    /// Active 3D rendering context frame during list-based hit testing.
+    struct AllHitsContext3d {
+        ctx_id: u32,
+        parent_transform: Option<TransformNodeId>,
+        hits: Vec<(NodeId, f64, usize)>,
+    }
+
+    struct AllHitsVisitor<'a> {
+        pre: &'a PrePaint,
+        to_root: &'a [Transform],
+        backface_culled: &'a [bool],
+        singular: &'a [bool],
+        point: PointF,
+        nodes: Vec<NodeId>,
+        contexts: Vec<AllHitsContext3d>,
+        next_order: usize,
+    }
+
+    impl AllHitsVisitor<'_> {
+        fn next_rev_order(&mut self) -> usize {
+            let order = self.next_order;
+            self.next_order = self.next_order.saturating_add(1);
+            order
+        }
+    }
+
+    impl WalkVisitor for AllHitsVisitor<'_> {
+        fn enter_3d_context(
+            &mut self,
+            ctx: u32,
+            parent_transform: Option<TransformNodeId>,
+        ) -> bool {
+            if self
+                .contexts
+                .last()
+                .is_some_and(|frame| frame.ctx_id == ctx)
+            {
+                return false;
+            }
+            self.contexts.push(AllHitsContext3d {
+                ctx_id: ctx,
+                parent_transform,
+                hits: Vec::new(),
+            });
+            true
+        }
+
+        fn leave_3d_context(&mut self, _ctx: u32) -> Option<HitTestResult> {
+            let mut frame = self.contexts.pop()?;
+            if frame.hits.is_empty() {
+                return None;
+            }
+            // Sort strictly by depth descending, then restore reverse paint
+            // order within coplanar clusters (`|z - group_z| <= DEPTH_EPS`).
+            frame.hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut i = 0;
+            while i < frame.hits.len() {
+                let group_z = frame.hits[i].1;
+                let mut j = i.saturating_add(1);
+                while j < frame.hits.len() && (group_z - frame.hits[j].1).abs() <= DEPTH_EPS {
+                    j = j.saturating_add(1);
+                }
+                if j > i.saturating_add(1) {
+                    frame.hits[i..j].sort_by_key(|entry| entry.2);
+                }
+                i = j;
+            }
+            if self.contexts.is_empty() {
+                for (node, _, _) in frame.hits {
+                    if !self.nodes.contains(&node) {
+                        self.nodes.push(node);
+                    }
+                }
+            } else {
+                let outer_z = frame
+                    .parent_transform
+                    .and_then(|t| depth_at_transform(self.pre, self.to_root, t, self.point));
+                for (node, depth_z, _) in frame.hits {
+                    let order = self.next_rev_order();
+                    if let Some(outer) = self.contexts.last_mut() {
+                        outer.hits.push((node, outer_z.unwrap_or(depth_z), order));
+                    }
+                }
+            }
+            None
+        }
+
+        fn visit(&mut self, target: &Target<'_>) -> bool {
+            let Some(node) = target.node else {
+                return false;
+            };
+            if !target.own_box {
+                return false;
+            }
+            let Some(depth_z) = target_hit_depth(
+                self.pre,
+                self.to_root,
+                self.backface_culled,
+                self.singular,
+                self.point,
+                target,
+            ) else {
+                return false;
+            };
+            if self.contexts.is_empty() {
+                if !self.nodes.contains(&node) {
+                    self.nodes.push(node);
+                }
+            } else {
+                let order = self.next_rev_order();
+                if let Some(frame) = self.contexts.last_mut() {
+                    frame.hits.push((node, depth_z, order));
+                }
+            }
+            false
+        }
+    }
+
+    let mut walker = Walker {
         pre,
         pointer_events_none: false,
         cull: None,
-        visit: |target: &Target<'_>| {
-            if let Some(node) = target.node
-                && target.own_box
-                && hits(target)
-                && !nodes.contains(&node)
-            {
-                nodes.push(node);
-            }
-            false
+        visit: AllHitsVisitor {
+            pre,
+            to_root: &to_root,
+            backface_culled: &backface_culled,
+            singular: &singular,
+            point,
+            nodes: Vec::new(),
+            contexts: Vec::new(),
+            next_order: 0,
         },
-    }
-    .stacking_context(layout_view, None);
-    nodes
+    };
+    walker.stacking_context(layout_view, None);
+    walker.visit.nodes
 }
 
 /// How far each element's paint reaches (Blink's ink overflow, its
@@ -1261,14 +1492,69 @@ pub(crate) fn occluded(
     overflow: &VisualOverflow,
     rect: RectF,
     target: NodeId,
+    target_transform: TransformNodeId,
     contains: &dyn Fn(NodeId, NodeId) -> bool,
 ) -> bool {
     let _span = trace_event::trace_event!("LayoutObject::HitTestForOcclusion");
     let to_root = pre.trees.to_root();
     let backface_culled = pre.trees.backface_culled(&to_root);
     let singular = pre.trees.singular_transforms(&to_root);
+    let target_ctx = pre.trees.transform[target_transform.0].sorting_context_id;
     let mut overflow_seen = NodeIdHashSet::default();
-    let hit = Walker {
+    if target_ctx == 0 {
+        let hit = Walker {
+            pre,
+            pointer_events_none: true,
+            cull: None,
+            visit: |found: &Target<'_>| {
+                let Some(node) = found.node else {
+                    return false;
+                };
+                if backface_culled[found.state.transform.0] || singular[found.state.transform.0] {
+                    return false;
+                }
+                if effects(pre, found.state.effect).any(|e| pre.trees.effect[e.0].opacity == 0.0) {
+                    return false;
+                }
+                let area = match clip_bounds(pre, &to_root, found.state.clip) {
+                    Some(clip) => rect.intersect(&clip),
+                    None => rect,
+                };
+                // An SVG shape by what it paints only: its rect here is the
+                // room hit testing gives it, past its geometry.
+                let shape = found.svg.is_some() && found.cell.is_none();
+                let overlaps_area = if shape || area.is_empty() {
+                    false
+                } else if let Some(corners) =
+                    in_document(pre, &to_root, found.state.transform, found.rect.rect)
+                {
+                    overlaps(corners, area)
+                } else {
+                    !bounds_in_document(pre, &to_root, found.state.transform, found.rect.rect)
+                        .intersect(&area)
+                        .is_empty()
+                };
+                overlaps_area
+                    || (overflow_seen.insert(node)
+                        && overflow.0.get(&node).is_some_and(|rects| {
+                            rects.iter().any(|r| !r.intersect(&rect).is_empty())
+                        }))
+            },
+        }
+        .stacking_context(layout_view, None);
+        return hit
+            .and_then(|hit| hit.node)
+            .is_some_and(|node| !contains(target, node));
+    }
+
+    // Target participates in a 3D rendering context (`target_ctx != 0`):
+    // candidates in the same 3D context are compared by projected 3D plane
+    // depth over their exact 2D overlap polygon, so an earlier-painted sibling
+    // poking in front occludes the target while a later-painted sibling behind
+    // it does not.
+    let mut seen_target = false;
+    let mut is_occluded = false;
+    Walker {
         pre,
         pointer_events_none: true,
         cull: None,
@@ -1286,31 +1572,184 @@ pub(crate) fn occluded(
                 Some(clip) => rect.intersect(&clip),
                 None => rect,
             };
-            // An SVG shape by what it paints only: its rect here is the
-            // room hit testing gives it, past its geometry.
             let shape = found.svg.is_some() && found.cell.is_none();
-            let overlaps_area = if shape || area.is_empty() {
-                false
-            } else if let Some(corners) =
-                in_document(pre, &to_root, found.state.transform, found.rect.rect)
+            let mut overlap_poly: Option<Vec<PointF>> = None;
+            if !shape && !area.is_empty() {
+                if let Some(corners) =
+                    in_document(pre, &to_root, found.state.transform, found.rect.rect)
+                {
+                    if overlaps(corners, area) {
+                        let clipped = clip_polygon_to_rect(&corners, area);
+                        if !clipped.is_empty() {
+                            overlap_poly = Some(clipped);
+                        }
+                    }
+                } else {
+                    let inter =
+                        bounds_in_document(pre, &to_root, found.state.transform, found.rect.rect)
+                            .intersect(&area);
+                    if !inter.is_empty() {
+                        overlap_poly = Some(rect_corners(inter));
+                    }
+                }
+            }
+            if overlap_poly.is_none()
+                && overflow_seen.insert(node)
+                && let Some(rects) = overflow.0.get(&node)
+                && let Some(inter) = rects
+                    .iter()
+                    .map(|r| r.intersect(&rect))
+                    .find(|inter| !inter.is_empty())
             {
-                overlaps(corners, area)
-            } else {
-                !bounds_in_document(pre, &to_root, found.state.transform, found.rect.rect)
-                    .intersect(&area)
-                    .is_empty()
+                overlap_poly = Some(rect_corners(inter));
+            }
+            let Some(poly) = overlap_poly else {
+                return false;
             };
-            overlaps_area
-                || (overflow_seen.insert(node)
-                    && overflow
-                        .0
-                        .get(&node)
-                        .is_some_and(|rects| rects.iter().any(|r| !r.intersect(&rect).is_empty())))
+            if contains(target, node) {
+                seen_target = true;
+                return false;
+            }
+            let cand_ctx = pre.trees.transform[found.state.transform.0].sorting_context_id;
+            let occludes = if cand_ctx == target_ctx {
+                plane_in_front_over_polygon(
+                    pre,
+                    &to_root,
+                    found.state.transform,
+                    target_transform,
+                    &poly,
+                    !seen_target,
+                )
+            } else {
+                !seen_target
+            };
+            if occludes {
+                is_occluded = true;
+                true
+            } else {
+                false
+            }
         },
     }
     .stacking_context(layout_view, None);
-    hit.and_then(|hit| hit.node)
-        .is_some_and(|node| !contains(target, node))
+    is_occluded
+}
+
+/// Four corners of an axis-aligned rectangle.
+fn rect_corners(r: RectF) -> Vec<PointF> {
+    vec![
+        PointF::new(r.x, r.y),
+        PointF::new(r.right(), r.y),
+        PointF::new(r.right(), r.bottom()),
+        PointF::new(r.x, r.bottom()),
+    ]
+}
+
+/// Sutherland-Hodgman clip of convex polygon `poly` against axis-aligned `rect`.
+fn clip_polygon_to_rect(poly: &[PointF], rect: RectF) -> Vec<PointF> {
+    fn clip_edge(
+        input: &[PointF],
+        inside: impl Fn(PointF) -> bool,
+        intersect: impl Fn(PointF, PointF) -> PointF,
+    ) -> Vec<PointF> {
+        let mut out = Vec::with_capacity(input.len().saturating_add(1));
+        let Some(&last) = input.last() else {
+            return out;
+        };
+        let mut prev = last;
+        let mut prev_in = inside(prev);
+        for &curr in input {
+            let curr_in = inside(curr);
+            if curr_in {
+                if !prev_in {
+                    out.push(intersect(prev, curr));
+                }
+                out.push(curr);
+            } else if prev_in {
+                out.push(intersect(prev, curr));
+            }
+            prev = curr;
+            prev_in = curr_in;
+        }
+        out
+    }
+
+    let lerp_x = |a: PointF, b: PointF, x: f32| {
+        let dx = b.x - a.x;
+        let t = if dx == 0.0 { 0.0 } else { (x - a.x) / dx };
+        PointF::new(x, a.y + t * (b.y - a.y))
+    };
+    let lerp_y = |a: PointF, b: PointF, y: f32| {
+        let dy = b.y - a.y;
+        let t = if dy == 0.0 { 0.0 } else { (y - a.y) / dy };
+        PointF::new(a.x + t * (b.x - a.x), y)
+    };
+    let p = clip_edge(poly, |p| p.x >= rect.x, |a, b| lerp_x(a, b, rect.x));
+    let p = clip_edge(
+        &p,
+        |p| p.x <= rect.right(),
+        |a, b| lerp_x(a, b, rect.right()),
+    );
+    let p = clip_edge(&p, |p| p.y >= rect.y, |a, b| lerp_y(a, b, rect.y));
+    clip_edge(
+        &p,
+        |p| p.y <= rect.bottom(),
+        |a, b| lerp_y(a, b, rect.bottom()),
+    )
+}
+
+/// Whether `cand_transform`'s 3D plane lies in front of `target_transform`'s
+/// 3D plane anywhere on convex overlap polygon `poly` (falling back to
+/// `painted_after_target` when coplanar at every vertex).
+fn plane_in_front_over_polygon(
+    pre: &PrePaint,
+    to_root: &[Transform],
+    cand_transform: TransformNodeId,
+    target_transform: TransformNodeId,
+    poly: &[PointF],
+    painted_after_target: bool,
+) -> bool {
+    let mut any_in_front = false;
+    let mut any_behind = false;
+    for &v in poly {
+        let Some(z_cand) = depth_at_transform(pre, to_root, cand_transform, v) else {
+            return painted_after_target;
+        };
+        let Some(z_target) = depth_at_transform(pre, to_root, target_transform, v) else {
+            return painted_after_target;
+        };
+        if z_cand > z_target + DEPTH_EPS {
+            any_in_front = true;
+        } else if z_cand < z_target - DEPTH_EPS {
+            any_behind = true;
+        }
+    }
+    if any_in_front {
+        true
+    } else if any_behind {
+        false
+    } else {
+        painted_after_target
+    }
+}
+
+/// Projected target-space `z / w` of `transform`'s local `z = 0` plane at
+/// document point `doc_point`.
+fn depth_at_transform(
+    pre: &PrePaint,
+    to_root: &[Transform],
+    transform: TransformNodeId,
+    doc_point: PointF,
+) -> Option<f64> {
+    let point = if pre.trees.is_fixed(transform) {
+        PointF::new(
+            doc_point.x - pre.viewport_scroll.x,
+            doc_point.y - pre.viewport_scroll.y,
+        )
+    } else {
+        doc_point
+    };
+    to_root[transform.0].project_point_3d(point).map(|(_, z)| z)
 }
 
 /// `effect` and the effects around it.
@@ -1435,15 +1874,16 @@ fn overlaps(corners: [PointF; 4], rect: RectF) -> bool {
 /// Maps `point` (in root document coordinates) onto `state`'s local `z = 0`
 /// plane via 3D ray-plane intersection if `state` is not back-face culled and
 /// every clip in `state.clip` (including rounded corners and `clip-path`)
-/// contains it.
-fn point_in_state(
+/// contains it, returning both the local point and target-space projected
+/// depth `z / w`.
+fn point_in_state_3d(
     pre: &PrePaint,
     to_root: &[Transform],
     backface_culled: &[bool],
     singular: &[bool],
     point: PointF,
     state: PropertyTreeState,
-) -> Option<PointF> {
+) -> Option<(PointF, f64)> {
     if backface_culled[state.transform.0] || singular[state.transform.0] {
         return None;
     }
@@ -1457,9 +1897,9 @@ fn point_in_state(
     } else {
         point
     };
-    let at = |transform: TransformNodeId| {
+    let at_3d = |transform: TransformNodeId| {
         (!singular[transform.0])
-            .then(|| to_root[transform.0].project_point_2d(point))
+            .then(|| to_root[transform.0].project_point_3d(point))
             .flatten()
     };
     let unclipped = trees.clip_chain(state.clip).iter().all(|clip| {
@@ -1467,7 +1907,7 @@ fn point_in_state(
         // Inside its rounded corners too (Blink's
         // `FloatRoundedRect::IntersectsQuad`), and inside one of
         // its paths (`ClipPathClipper::HitTest`).
-        match (clip.rrect(), at(clip.transform)) {
+        match (clip.rrect(), at_3d(clip.transform).map(|(p, _)| p)) {
             (Some(rrect), Some(p)) => {
                 rrect.contains(p)
                     && clip.paths.as_ref().is_none_or(|paths| {
@@ -1478,24 +1918,72 @@ fn point_in_state(
             (Some(_), None) => false,
         }
     });
-    if unclipped { at(state.transform) } else { None }
+    if unclipped {
+        at_3d(state.transform)
+    } else {
+        None
+    }
 }
 
-/// Whether a target is at `point` (in the root space): in its rect, or
-/// on an SVG shape, in its transform space, and not clipped away.
-fn hits_at(pre: &PrePaint, point: PointF) -> impl Fn(&Target<'_>) -> bool + '_ {
-    let to_root = pre.trees.to_root();
-    let backface_culled = pre.trees.backface_culled(&to_root);
-    let singular = pre.trees.singular_transforms(&to_root);
-    move |target: &Target<'_>| {
-        let in_state = |state: PropertyTreeState| {
-            point_in_state(pre, &to_root, &backface_culled, &singular, point, state)
-        };
-        match (target.svg, target.cell) {
-            (Some(node), Some(cell)) => in_state(pre.svg_states[&(node as *const SvgNode)])
-                .is_some_and(|p| text_cell_hit(cell, p)),
-            (Some(node), None) => svg_hit(pre, &in_state, node),
-            (None, _) => in_state(target.state).is_some_and(|p| target.rect.contains(p)),
+fn point_in_state(
+    pre: &PrePaint,
+    to_root: &[Transform],
+    backface_culled: &[bool],
+    singular: &[bool],
+    point: PointF,
+    state: PropertyTreeState,
+) -> Option<PointF> {
+    point_in_state_3d(pre, to_root, backface_culled, singular, point, state).map(|(p, _)| p)
+}
+
+/// If `target` is hit at `point` (in root document coordinates), returns the
+/// projected target-space depth `z / w` of the hit surface.
+fn target_hit_depth(
+    pre: &PrePaint,
+    to_root: &[Transform],
+    backface_culled: &[bool],
+    singular: &[bool],
+    point: PointF,
+    target: &Target<'_>,
+) -> Option<f64> {
+    let in_state = |state: PropertyTreeState| {
+        point_in_state_3d(pre, to_root, backface_culled, singular, point, state)
+    };
+    match (target.svg, target.cell) {
+        (Some(node), Some(cell)) => {
+            let (p, z) = in_state(pre.svg_states[&(node as *const SvgNode)])?;
+            text_cell_hit(cell, p).then_some(z)
+        }
+        (Some(node), None) => svg_hit_depth(pre, &in_state, node),
+        (None, _) => {
+            let (p, z) = in_state(target.state)?;
+            target.rect.contains(p).then_some(z)
+        }
+    }
+}
+
+/// Whether an SVG element is at the point `in_state` maps, returning its hit
+/// depth `z / w` when hit.
+fn svg_hit_depth(
+    pre: &PrePaint,
+    in_state: &dyn Fn(PropertyTreeState) -> Option<(PointF, f64)>,
+    node: &SvgNode,
+) -> Option<f64> {
+    match &node.kind {
+        SvgNodeKind::Shape(shape) => {
+            let (p, z) = in_state(pre.svg_states[&(node as *const SvgNode)])?;
+            shape_hit(node, shape, p).then_some(z)
+        }
+        SvgNodeKind::Container(children) => children
+            .iter()
+            .find_map(|child| svg_hit_depth(pre, in_state, child)),
+        SvgNodeKind::Hidden(_) => None,
+        SvgNodeKind::Text(text) => {
+            let (p, z) = in_state(pre.svg_states[&(node as *const SvgNode)])?;
+            text.cells
+                .iter()
+                .any(|cell| text_cell_hit(cell, p))
+                .then_some(z)
         }
     }
 }
@@ -1514,25 +2002,6 @@ pub(crate) fn cell_bounds(cell: &SvgTextCell) -> RectF {
         (x0, y0, x1, y1) = (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y));
     }
     RectF::new(x0, y0, x1 - x0, y1 - y0)
-}
-
-/// Whether an SVG element is at the point `in_state` maps: a shape by its
-/// geometry, a container by any shape in it.
-fn svg_hit(
-    pre: &PrePaint,
-    in_state: &dyn Fn(PropertyTreeState) -> Option<PointF>,
-    node: &SvgNode,
-) -> bool {
-    match &node.kind {
-        SvgNodeKind::Shape(shape) => in_state(pre.svg_states[&(node as *const SvgNode)])
-            .is_some_and(|p| shape_hit(node, shape, p)),
-        SvgNodeKind::Container(children) => {
-            children.iter().any(|child| svg_hit(pre, in_state, child))
-        }
-        SvgNodeKind::Hidden(_) => false,
-        SvgNodeKind::Text(text) => in_state(pre.svg_states[&(node as *const SvgNode)])
-            .is_some_and(|p| text.cells.iter().any(|cell| text_cell_hit(cell, p))),
-    }
 }
 
 /// Where `element` is, in the root transform space (the document's
@@ -1653,6 +2122,14 @@ trait WalkVisitor {
     fn remote_frame(&mut self, _node: NodeId) -> bool {
         false
     }
+
+    fn enter_3d_context(&mut self, _ctx: u32, _parent_transform: Option<TransformNodeId>) -> bool {
+        false
+    }
+
+    fn leave_3d_context(&mut self, _ctx: u32) -> Option<HitTestResult> {
+        None
+    }
 }
 
 impl<F: FnMut(&Target<'_>) -> bool> WalkVisitor for F {
@@ -1717,8 +2194,15 @@ impl<V: WalkVisitor> Walker<'_, V> {
         root: &BoxFragment,
         around: Option<NodeId>,
     ) -> Option<HitTestResult> {
+        let local_transform = self.pre.properties(root).local.transform;
+        let root_ctx = self.pre.trees.transform[local_transform.0].sorting_context_id;
+        let entered_3d = root_ctx != 0
+            && self
+                .visit
+                .enter_3d_context(root_ctx, self.pre.trees.transform[local_transform.0].parent);
         for top in root.top_layer.iter().rev() {
             if let Some(hit) = self.stacking_context(top, None) {
+                debug_assert!(!entered_3d);
                 return Some(hit);
             }
         }
@@ -1727,6 +2211,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
         let node = root.node.or(around);
         for &(_, child, around) in children[negative..].iter().rev() {
             if let Some(hit) = self.stacking_context(child, around) {
+                debug_assert!(!entered_3d);
                 return Some(hit);
             }
         }
@@ -1737,17 +2222,24 @@ impl<V: WalkVisitor> Walker<'_, V> {
                 .or_else(|| self.floats(root, node))
                 .or_else(|| self.child_backgrounds(root, node))
         {
+            debug_assert!(!entered_3d);
             return Some(hit);
         }
         for &(_, child, around) in children[..negative].iter().rev() {
             if let Some(hit) = self.stacking_context(child, around) {
+                debug_assert!(!entered_3d);
                 return Some(hit);
             }
         }
-        if !shows {
-            return None;
+        if shows && let Some(hit) = self.border_box(root, node) {
+            debug_assert!(!entered_3d);
+            return Some(hit);
         }
-        self.border_box(root, node)
+        if entered_3d {
+            self.visit.leave_3d_context(root_ctx)
+        } else {
+            None
+        }
     }
 
     /// The line phase backwards: children from the last (a flex item

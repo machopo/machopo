@@ -337,7 +337,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | JustifySelf => StyleGroupMask::FLEX,
 
         BoxShadow | Transform | Translate | Scale | Rotate | TransformOrigin | TransformBox
-        | BackfaceVisibility => StyleGroupMask::EFFECTS,
+        | BackfaceVisibility | TransformStyle => StyleGroupMask::EFFECTS,
 
         FontFamily
         | FontSize
@@ -637,6 +637,7 @@ discrete!(
     ),
     computed_style::TransformBox,
     computed_style::BackfaceVisibility,
+    computed_style::TransformStyle,
     computed_style::ObjectFit,
     computed_style::BoxOrient,
     computed_style::BoxDirection,
@@ -2406,6 +2407,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         }
         PerspectiveOrigin => field!(rare.perspective_origin),
         BackfaceVisibility => field!(effects.backface_visibility),
+        TransformStyle => field!(effects.transform_style),
         ObjectFit => field!(rare.object_fit),
         ObjectPosition => field!(rare.object_position),
         AspectRatio => field!(rare.aspect_ratio),

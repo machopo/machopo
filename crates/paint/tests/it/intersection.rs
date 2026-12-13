@@ -1041,3 +1041,47 @@ fn intersection_handles_3d_perspective_rotate_y_iframe_and_scale_z_zero() {
         "rotated iframe target rect must round-trip to 100x60 in child space: {target_in_child:?}"
     );
 }
+
+/// IntersectionObserver v2 3D plane occlusion inside `transform-style: preserve-3d`
+/// (mirrors WPT `intersection-observer/v2/3d-transform-occlusion.html`, plus
+/// later-painted behind-plane, coplanar, and outer-context overlay cases).
+#[test]
+fn intersection_v2_3d_transform_occlusion_in_preserve_3d() {
+    let html = "<style>\
+        html, body { margin: 0 }\
+        body { transform-style: preserve-3d }\
+        div { position: absolute; width: 100px; height: 100px }\
+        #occluder { left: 0; top: 0; transform: translateZ(-10px) rotateY(30deg); transform-origin: center }\
+        #target1 { left: 0; top: 0 }\
+        #behind { left: 150px; top: 0; transform: translateZ(-10px) rotateY(10deg); transform-origin: center }\
+        #target2 { left: 150px; top: 0 }\
+        #target3 { left: 300px; top: 0 }\
+        #behind_later { left: 300px; top: 0; transform: translateZ(-10px) }\
+        #target4 { left: 450px; top: 0 }\
+        #coplanar_later { left: 450px; top: 0 }\
+        </style>\
+        <div id=occluder></div>\
+        <div id=target1></div>\
+        <div id=behind></div>\
+        <div id=target2></div>\
+        <div id=target3></div>\
+        <div id=behind_later></div>\
+        <div id=target4></div>\
+        <div id=coplanar_later></div>";
+    let page = Page::new(html, PointF::new(0.0, 0.0), &[]);
+    let visible: Vec<bool> = ["target1", "target2", "target3", "target4"]
+        .into_iter()
+        .map(|id| {
+            page.geometry(&[IntersectionRequest {
+                visibility: true,
+                ..request(page.id(id), IntersectionRoot::Implicit)
+            }])[0]
+                .visible
+        })
+        .collect();
+    // target1: earlier-painted #occluder pokes to z=+15 in front -> occluded (false)
+    // target2: earlier-painted #behind stays at z<=-1.32 behind -> visible (true)
+    // target3: later-painted #behind_later is at z=-10 behind -> visible (true)
+    // target4: later-painted #coplanar_later is coplanar at z=0 -> occluded (false)
+    assert_eq!(visible, [false, true, true, false]);
+}

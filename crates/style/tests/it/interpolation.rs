@@ -755,6 +755,7 @@ fn transforms_3d_individual_and_perspective() {
         &[(0.5, "50% 10px")],
     );
     assert!(!interpolates("backface-visibility", "visible", "hidden"));
+    assert!(!interpolates("transform-style", "flat", "preserve-3d"));
 }
 
 #[test]

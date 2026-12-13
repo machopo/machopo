@@ -1216,7 +1216,7 @@ fn other_values_read_back_in_canonical_form() {
         ("rotate", "0 0 1 45deg", "45deg"),
         ("rotate", "45deg 1 0 0", "x 45deg"),
         ("rotate", "1 2 3 0.25turn", "1 2 3 0.25turn"),
-        // Perspective and backface-visibility (+ legacy aliases).
+        // Perspective, backface-visibility, and transform-style (+ legacy aliases).
         ("perspective", "none", "none"),
         ("perspective", "0px", "0px"),
         ("perspective", "500px", "500px"),
@@ -1227,6 +1227,9 @@ fn other_values_read_back_in_canonical_form() {
         ("backface-visibility", "visible", "visible"),
         ("backface-visibility", "hidden", "hidden"),
         ("-webkit-backface-visibility", "hidden", "hidden"),
+        ("transform-style", "flat", "flat"),
+        ("transform-style", "preserve-3d", "preserve-3d"),
+        ("-webkit-transform-style", "preserve-3d", "preserve-3d"),
     ]);
 }
 
@@ -1277,7 +1280,8 @@ fn invalid_values_are_not_set() {
         ("rotate", "x y 45deg"),
         ("perspective", "-1px"),
         ("backface-visibility", "auto"),
-        ("transform-style", "preserve-3d"),
+        ("transform-style", "auto"),
+        ("transform-style", "3d"),
         // css-transforms 1's grammar (Chrome takes `top 1px`).
         ("transform-origin", "1px 2px 3%"),
         ("transform-origin", "1px 2px left"),

@@ -353,3 +353,32 @@ fn individual_transforms_and_perspective_contain_out_of_flow() {
     );
     assert!(!root.fragment("f").fixed_to_viewport);
 }
+
+/// Computed `transform-style: preserve-3d` establishes a containing block for
+/// absolute and fixed descendants even when a grouping property flattens its
+/// used value to `flat`, while non-atomic inline elements do not.
+#[test]
+fn transform_style_preserve_3d_contains_out_of_flow_even_when_grouped() {
+    let laid = lay_out(&format!(
+        "{AHEM}\
+         <div style='margin-top: 50px; height: 10px; transform-style: preserve-3d'>\
+           <div id=a style='position: absolute; top: 0'>X</div>\
+           <div id=f style='position: fixed; top: 0'>X</div>\
+         </div>\
+         <div style='margin-top: 50px; height: 10px; transform-style: preserve-3d; overflow: hidden'>\
+           <div id=ga style='position: absolute; top: 0'>X</div>\
+           <div id=gf style='position: fixed; top: 0'>X</div>\
+         </div>\
+         <div style='margin-top: 50px; height: 10px; transform-style: flat'>\
+           <div id=flat_f style='position: fixed; top: 0'>X</div>\
+         </div>"
+    ));
+    assert!(!laid.fragment("f").fixed_to_viewport);
+    assert!(!laid.fragment("gf").fixed_to_viewport);
+    assert!(laid.fragment("flat_f").fixed_to_viewport);
+    assert_eq!(laid.rect("a").y, 50.0);
+    assert_eq!(laid.rect("f").y, 50.0);
+    assert_eq!(laid.rect("ga").y, 110.0);
+    assert_eq!(laid.rect("gf").y, 110.0);
+    assert_eq!(laid.rect("flat_f").y, 0.0);
+}

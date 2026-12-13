@@ -1564,3 +1564,148 @@ fn hit_testing_3d_transforms_perspective_and_backface_visibility() {
     // so its child is painted onto its flat plane and remains hittable.
     assert_eq!(backface.at(50.0, 250.0), Some("flat_child"));
 }
+
+/// 3D depth-sorted hit testing (`hit_test` and `hit_test_all`) inside
+/// `transform-style: preserve-3d`: front/back z-ordering against parent,
+/// intersecting X planes, coplanar paint-order tie-breaking, flat leaves,
+/// hoisted abspos / block-in-inline isolation, nested 3D contexts, and
+/// `backface-visibility: hidden` flip cards.
+#[test]
+fn hit_testing_preserve_3d_depth_order_intersecting_and_flattening() {
+    // 1. Parent with `preserve-3d`: child at z=-10 sits behind parent (z=0),
+    // child at z=+10 sits in front of parent (mirrors WPT `hittest-preserve-3d.html`).
+    let basic = lay_out(&format!(
+        "{RESET}\
+         <div id=parent style='width: 300px; height: 300px; transform-style: preserve-3d'>\
+           <div id=back style='width: 200px; height: 100px; transform: translateZ(-10px)'></div>\
+           <div id=front style='width: 200px; height: 100px; transform: translateZ(10px)'></div>\
+         </div>"
+    ));
+    assert_eq!(basic.at(50.0, 50.0), Some("parent"));
+    assert_eq!(basic.at(50.0, 150.0), Some("front"));
+    assert_eq!(basic.at(50.0, 250.0), Some("parent"));
+
+    // `hit_test_all` orders front-to-back inside the 3D context while keeping
+    // outer stacking order intact (`overlay` before 3D context, `under` after).
+    let layered = lay_out(&format!(
+        "{RESET}\
+         <div id=under style='position: absolute; left: 0; top: 0; width: 100px; height: 100px'></div>\
+         <div id=scene style='position: absolute; left: 0; top: 0; width: 100px; height: 100px; transform-style: preserve-3d'>\
+           <div id=z_hi style='position: absolute; inset: 0; transform: translateZ(20px)'></div>\
+           <div id=z_lo style='position: absolute; inset: 0; transform: translateZ(-20px)'></div>\
+           <div id=z_co1 style='position: absolute; inset: 0'></div>\
+           <div id=z_co2 style='position: absolute; inset: 0'></div>\
+         </div>\
+         <div id=over style='position: absolute; left: 0; top: 0; width: 100px; height: 100px'></div>"
+    ));
+    let pre = layered.pre(&Default::default());
+    let all: Vec<&str> = paint::hit_test_all(&layered.view, &pre, PointF::new(50.0, 50.0))
+        .into_iter()
+        .filter_map(|id| layered.name(Some(id)))
+        .filter(|n| *n != "(no id)")
+        .collect();
+    assert_eq!(
+        all,
+        vec!["over", "z_hi", "z_co2", "z_co1", "scene", "z_lo", "under"]
+    );
+
+    // 2. Intersecting X planes (`rotateY(45deg)` vs `rotateY(-45deg)`): left
+    // half hits `pos`, right half hits `neg` regardless of DOM order.
+    let cross = lay_out(&format!(
+        "{RESET}\
+         <div id=scene style='position: relative; width: 200px; height: 100px; transform-style: preserve-3d'>\
+           <div id=pos style='position: absolute; inset: 0; transform: rotateY(45deg)'></div>\
+           <div id=neg style='position: absolute; inset: 0; transform: rotateY(-45deg)'></div>\
+         </div>"
+    ));
+    assert_eq!(cross.at(60.0, 50.0), Some("pos"));
+    assert_eq!(cross.at(140.0, 50.0), Some("neg"));
+
+    // 3. Flat leaf inside `preserve-3d`: a child's `translateZ(50px)` inside a
+    // flat leaf stays on the leaf's plane (z=0) and loses to a sibling at z=+10,
+    // while beating a sibling at z=-20 (mirrors `preserve3d-and-flattening-z-order-006`).
+    let flattened = lay_out(&format!(
+        "{RESET}\
+         <div id=outer style='position: relative; width: 100px; height: 100px; transform-style: preserve-3d'>\
+           <div id=flattener style='position: absolute; inset: 0'>\
+             <div id=trapped style='position: absolute; inset: 0; transform: translateZ(50px)'></div>\
+           </div>\
+           <div id=front_sib style='position: absolute; left: 0; top: 0; width: 50px; height: 100px; transform: translateZ(10px)'></div>\
+           <div id=back_sib style='position: absolute; left: 50px; top: 0; width: 50px; height: 100px; transform: translateZ(-20px)'></div>\
+         </div>"
+    ));
+    assert_eq!(flattened.at(25.0, 50.0), Some("front_sib"));
+    assert_eq!(flattened.at(75.0, 50.0), Some("trapped"));
+
+    // 4. Hoisted abspos across a flat intermediate DOM parent cannot participate
+    // in the outer 3D rendering context (mirrors `3d-rendering-context-and-abspos`).
+    let abspos = lay_out(&format!(
+        "{RESET}\
+         <div style='position: relative; width: 100px; height: 100px; transform-style: preserve-3d'>\
+           <div>\
+             <div id=hoisted style='position: absolute; inset: 0; transform: translateZ(20px)'></div>\
+           </div>\
+           <div id=direct style='position: absolute; inset: 0; transform: translateZ(10px)'></div>\
+         </div>"
+    ));
+    assert_eq!(abspos.at(50.0, 50.0), Some("direct"));
+
+    // 5. Flip card: `preserve-3d` container rotated -180deg, front face rotated
+    // +180deg (`backface-visibility: hidden`) is hit while back face is culled.
+    let flip = lay_out(&format!(
+        "{RESET}\
+         <div style='position: absolute; left: 50px; top: 50px; width: 200px; height: 200px; perspective: 600px'>\
+           <div style='width: 100%; height: 100%; transform-style: preserve-3d; transform: rotateY(-180deg)'>\
+             <div id=front_face style='position: absolute; inset: 0; backface-visibility: hidden; transform: rotateY(180deg)'></div>\
+             <div id=back_face style='position: absolute; inset: 0; backface-visibility: hidden'></div>\
+           </div>\
+         </div>"
+    ));
+    assert_eq!(flip.at(150.0, 150.0), Some("front_face"));
+
+    // 6. Nested `preserve-3d` inside a flat leaf resolves its own 3D order
+    // internally, then competes in the outer 3D context at the flat leaf's depth.
+    let nested = lay_out(&format!(
+        "{RESET}\
+         <div id=outer_root style='position: relative; width: 100px; height: 100px; transform-style: preserve-3d'>\
+           <div id=flat_leaf style='position: absolute; inset: 0; transform: translateZ(5px)'>\
+             <div style='position: absolute; inset: 0; transform-style: preserve-3d'>\
+               <div id=inner_front style='position: absolute; inset: 0; transform: translateZ(50px)'></div>\
+               <div id=inner_back style='position: absolute; inset: 0; transform: translateZ(-50px)'></div>\
+             </div>\
+           </div>\
+           <div id=outer_front style='position: absolute; left: 0; top: 0; width: 50px; height: 100px; transform: translateZ(10px)'></div>\
+           <div id=outer_mid style='position: absolute; left: 50px; top: 0; width: 50px; height: 100px; transform: translateZ(2px)'></div>\
+         </div>"
+    ));
+    // On the left half, `outer_front` (z=+10) beats `flat_leaf` (z=+5) even
+    // though `inner_front` has local translateZ(50px). On the right half,
+    // `flat_leaf` (z=+5) beats `outer_mid` (z=+2) and selects `inner_front`.
+    assert_eq!(nested.at(25.0, 50.0), Some("outer_front"));
+    assert_eq!(nested.at(75.0, 50.0), Some("inner_front"));
+
+    // 7. Incremental PrePaint reuse with `previous` verifies `sorting_context_id`
+    // bijection against fresh pre-paint in debug builds.
+    let pre1 = paint::pre_paint_frame_tree(
+        &nested.view,
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        1.0,
+        PointF::new(0.0, 0.0),
+        None,
+    );
+    let pre2 = paint::pre_paint_frame_tree(
+        &nested.view,
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        1.0,
+        PointF::new(0.0, 0.0),
+        Some(pre1),
+    );
+    assert_eq!(
+        nested.name(paint::hit_test(&nested.view, &pre2, PointF::new(75.0, 50.0)).node),
+        Some("inner_front")
+    );
+}

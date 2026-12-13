@@ -1,7 +1,8 @@
 # RFC 0209：`transform-style: preserve-3d`、3D Rendering Context 與 BSP 相交平面排序切割
 
 - 開始日期：2026-12-13
-- 狀態：👍 已接受（2026-12-13）
+- 狀態：🚧 已排程（2026-12-13）
+- 進度：`progress.md`
 - 細節：無
 
 ## 摘要
@@ -20,7 +21,7 @@
 **目標**
 
 1. 支援標準 `transform-style: flat | preserve-3d` 與 legacy 純別名 `-webkit-transform-style`（離散動畫、CSSOM 序列化、`@supports`），將其放入 `ComputedStyle::EffectsData` 既有 padding（**+0 B**，守住 `ComputedStyle <= 176 B` 與 `EffectsData <= 88 B`）。
-2. 嚴格實作 CSS Transforms 2 §6.2 grouping property 規則：`overflow != visible`、`opacity < 1`、`filter != none`、`backdrop-filter != none`、`clip != auto`（對 abspos/fixed 生效時）、`clip-path != none`、`isolation: isolate`、`contain: paint` 強制將 **used** `transform-style` 壓平為 `flat`，同時保留 computed value 為 `preserve-3d`；且僅 used `preserve-3d` 建立 stacking context 與 out-of-flow containing block。
+2. 嚴格實作 CSS Transforms 2 §6.2 grouping property 規則：`overflow != visible`、`opacity < 1`、`filter != none`、`backdrop-filter != none`、`clip != auto`（對 abspos/fixed 生效時）、`clip-path != none`、`isolation: isolate`、`contain: paint` 強制將 **used** `transform-style` 壓平為 `flat`，同時保留 computed value 為 `preserve-3d`；且依 CSS Transforms 2 §6.1（並由 WPT `preserve-3d-flat-grouping-properties-containing-block.html` 驗證），對非 `display: inline` 元素，computed `transform-style: preserve-3d` 即建立 stacking context 與 out-of-flow containing block（即便 grouping property 將其 used value 壓平）。
 3. 在 `layout::geometry`、`paint` property tree 與 `layerize` 支援 3D rendering context（`sorting_context_id`）：未壓平子樹沿 4×4 累積矩陣連續傳遞 3D 變換，僅按不同 3D 平面拆出獨立 `PendingLayer`（同一 3D 平面內的純 2D 內容仍維持合層，不濫拆層）。
 4. 在 `protocol::viz::SharedQuadState`、`HitTestRegion` 與 `AggregatedHitTestRegion` 新增固定 4-byte `sorting_context_id: u32`（符合 [RFC 0204](../0204-process-boundary-checks/README.md) K1 `MaxWireLen`，零新增 `legacy_unbounded`），於 Viz 端實作純 safe Rust、無 panic、顯式堆疊有界的 `DrawPolygon` + `BspTree` 相交平面切割與 N 邊凸多邊形 GPU 繪製（保留原始外邊 per-edge AA、切割內線關 AA 防接縫、正確支援半透明 3D 相交平面）。
 5. 實作 3D 射線深度排序 hit test（`paint::hit_test`、`hit_test_all`／`elementsFromPoint` 與跨行程 OOPIF `viz::HitTestQuery`）以及 `IntersectionObserver` v2 同 3D context 的 3D 平面前後遮擋判定。
@@ -66,8 +67,9 @@
     - `ComputedStyle::forces_flat_transform_style(&self) -> bool`：檢查 CSS Transforms 2 §6.2 的全部已支援 grouping properties：`overflow_x != Visible || overflow_y != Visible`、`opacity < 1.0`、`!rare.filter.is_empty()`、`!rare.backdrop_filter.is_empty()`、`clip_path` 非 `none`、`clip` 非 `auto`（且為 abspos/fixed）、`isolation == Isolate`、`contain` 含 `PAINT`。
     - `ComputedStyle::preserves_3d(&self) -> bool`：`self.effects.transform_style == TransformStyle::Preserve3d && !self.forces_flat_transform_style()`（used value）。
   - **Stacking Context 與 Containing Block**：
-    - `ComputedStyle::is_stacking_context()`：加入 `self.preserves_3d()`。
-    - `layout::contains_out_of_flow(style, root)`：加入 `!root && style.preserves_3d()`（WPT `preserve-3d-flat-grouping-properties-containing-block.html` 確認 grouping property 壓平時不額外建立 fixed containing block；根元素亦不重複觸發）。
+    - 依 CSS Transforms 2 §6.1 與 WPT `preserve-3d-flat-grouping-properties-containing-block.html`（及 `-inline.tentative.html`）：對非 `display: inline` 元素，**computed** `transform-style: preserve-3d` 即建立 stacking context 與 out-of-flow（abspos／fixed）containing block，即便同時帶有 grouping property 將 used value 壓平為 `flat`。
+    - `ComputedStyle::is_stacking_context()`：加入 `self.has_preserve_3d() && self.display != Display::Inline`。
+    - `layout::contains_out_of_flow(style, root)`：加入 `style.has_preserve_3d() && style.display != Display::Inline`。
   - **`StyleDifference::between()`**：`transform_style` 變更或因 grouping property 導致 `preserves_3d()` 翻轉時，若影響包含塊／stacking context 觸發對應 layout／fragment 更新，否則走 `Paint` 路徑並納入 `WalkInputs` 防快取漏更新。
 
 ### 2. 3D Rendering Context 傳遞、`layout::geometry` 與 `paint` Property Trees
@@ -178,7 +180,7 @@
 
 - **2026-12-13（`1A`，排序與相交平面切割架構）**：在 `protocol::viz` 的 `SharedQuadState`、`HitTestRegion`、`AggregatedHitTestRegion` 各新增 4-byte `sorting_context_id: u32`，於 Viz 端實作 `DrawPolygon` + `BspTree` 在投影空間 `(x/w, y/w, z/w)` 沿交線切割凸多邊形並由遠到近繪製（原外邊保留 per-edge AA、切割內線關 AA）。不選 `1B`（GPU Depth Buffer 會破壞半透明 3D 混合與 per-edge AA，且迫使所有 offscreen pass 配置深度紋理與雙套 pipeline）或 `1C`（在 `compositor` 切割會膨脹 IPC 協定且無法跨 OOPIF 統一排序）。對照 Chromium Viz。
 - **2026-12-13（`2A`，3D Context 內成層粒度）**：在 `sorting_context_id != 0` 內僅按**不同 3D 平面**拆獨立 `PendingLayer`，同一 3D 平面內的純 2D 內容維持合層；具 grouping property 的葉元素先走獨立 `RenderSurface` 壓平，再將輸出 quad 掛上外層 `sorting_context_id` 參與 3D 排序。不選 `2B`（每個元素一律拆層會造成層數、VRAM 與共面多邊形數量爆炸）。對照 Blink `PaintArtifactCompositor`。
-- **2026-12-13（`3A`，Grouping Properties 與 `getComputedStyle`）**：`getComputedStyle().transformStyle` 維持 computed value `"preserve-3d"`，全引擎統一經 `ComputedStyle::preserves_3d()` 判斷 used value（對 `overflow != visible`、`opacity < 1`、`filter`、`backdrop-filter`、`clip`、`clip-path`、`isolation: isolate`、`contain: paint` 壓平為 `flat`），且僅 used `preserve-3d` 建立 stacking context 與 out-of-flow containing block；`TransformStyle` 放入 `EffectsData` 既有 padding（+0 B）。不選 `3B`（於 cascade 改寫 computed value 違反現行 CSS Transforms 2 §6.2 規範與 WPT）。對照現代 Chrome／Firefox／Safari。
+- **2026-12-13（`3A`，Grouping Properties 與 `getComputedStyle`）**：`getComputedStyle().transformStyle` 維持 computed value `"preserve-3d"`，全引擎統一經 `ComputedStyle::preserves_3d()` 判斷 used value（對 `overflow != visible`、`opacity < 1`、`filter`、`backdrop-filter`、`clip`、`clip-path`、`isolation: isolate`、`contain: paint` 壓平為 `flat`），而 stacking context 與 out-of-flow containing block 依 CSS Transforms 2 §6.1 與 WPT `preserve-3d-flat-grouping-properties-containing-block.html` 由 computed `preserve-3d`（非 `display: inline`）建立；`TransformStyle` 放入 `EffectsData` 既有 padding（+0 B）。不選 `3B`（於 cascade 改寫 computed value 違反現行 CSS Transforms 2 §6.2 規範與 WPT）。對照現代 Chrome／Firefox／Safari。
 - **2026-12-13（`4A`，3D 深度排序 Hit Test 與 `IntersectionObserver` v2）**：在 `gfx::Transform` 新增 `project_point_3d(xy) -> Option<(local_xy, depth_z)>`，`paint::hit_test`／`hit_test_all` 與跨行程 `viz::HitTestQuery` 進入 3D rendering context 時改走收集模式並依投影深度 `z` 排序（共面容差內退回反繪製序），一般 2D 頁面零開銷；`IntersectionObserver` v2 `occluded()` 同步比對同 3D context 兩平面在重疊區的前後深度。不選 `4B`（跳過會破壞 3D 點擊與 WPT；在 renderer 建 BSP 樹做單點 hit test 屬過度開銷）。對照 Blink `PaintLayer`。
 - **2026-12-13（`5A`，Viz `BspTree` 安全護欄）**：以顯式堆疊（非遞迴）實作 `BspTree` 且全程純 safe Rust 無 panic，設硬上限 `MAX_BSP_POLYGONS = 16_384` 與 `MAX_BSP_DEPTH = 64`，觸及上限時停止分裂並將剩餘多邊形收入當前節點優雅退化。不選 `5B`（無上限遞迴易被惡意 renderer 送出的斜交 3D quad 觸發 stack overflow 或 OOM）。
 - **2026-12-13（`6A`，分階段與合併策略）**：在 `0209` branch 上分三階段推進，每階段完成各自測試、mutation test 與檢查，全部完成並通過全量驗收後 rebase 至最新 `main` 一次 fast-forward merge。不選 `6B`（中間 stage-merge 會提早讓 `@supports (transform-style: preserve-3d)` 在 `main` 回傳 `true` 而畫面尚未能 3D 排序，暴露半成品）。

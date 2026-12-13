@@ -1,10 +1,13 @@
 //! `transform` functions (2D and 3D), individual transform properties
 //! (`translate`, `scale`, `rotate`), `transform-origin`, `transform-box`,
-//! `perspective`, `perspective-origin`, and `backface-visibility`.
+//! `transform-style`, `perspective`, `perspective-origin`, and
+//! `backface-visibility`.
 
 use std::sync::Arc;
 
-use computed_style::{BackfaceVisibility, Rotate, Scale, TransformOperation, Translate};
+use computed_style::{
+    BackfaceVisibility, Rotate, Scale, TransformOperation, TransformStyle, Translate,
+};
 use cssparser::{Parser, Token, match_ignore_ascii_case};
 
 use crate::background::Angle;
@@ -622,6 +625,26 @@ pub(crate) fn backface_visibility_name(value: BackfaceVisibility) -> &'static st
     match value {
         BackfaceVisibility::Visible => "visible",
         BackfaceVisibility::Hidden => "hidden",
+    }
+}
+
+/// `transform-style`: `flat | preserve-3d`.
+pub(crate) fn parse_transform_style<'i>(
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, TransformStyle> {
+    let location = input.current_source_location();
+    let ident = input.expect_ident()?;
+    Ok(match_ignore_ascii_case! { ident,
+        "flat" => TransformStyle::Flat,
+        "preserve-3d" => TransformStyle::Preserve3d,
+        _ => return Err(location.new_custom_error(())),
+    })
+}
+
+pub(crate) fn transform_style_name(value: TransformStyle) -> &'static str {
+    match value {
+        TransformStyle::Flat => "flat",
+        TransformStyle::Preserve3d => "preserve-3d",
     }
 }
 

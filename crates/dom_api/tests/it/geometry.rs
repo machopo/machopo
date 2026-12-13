@@ -65,6 +65,9 @@ pub(crate) struct Fake {
     pub(crate) text_lines: HashMap<NodeId, Vec<(u32, u32)>>,
     /// Recorded `scroll_text_control_offset_into_view` calls `(node, offset)`.
     pub(crate) revealed_offsets: Vec<(NodeId, u32)>,
+    /// Optional explicit style overrides per node for testing `offsetParent`
+    /// containing-block rules (`transform-style: preserve-3d`, `overflow`, etc.).
+    pub(crate) style_overrides: HashMap<NodeId, ComputedStyle>,
 }
 
 impl FrameLayout for Fake {
@@ -150,6 +153,9 @@ impl FrameLayout for Fake {
         node: NodeRef<'gc>,
     ) -> Option<Arc<ComputedStyle>> {
         let id = cx.node_id(node);
+        if let Some(style) = self.style_overrides.get(&id) {
+            return Some(Arc::new(style.clone()));
+        }
         let position = self.positions.get(&id).copied().unwrap_or(Position::Static);
         let visibility = if self.hidden.contains(&id) {
             computed_style::Visibility::Hidden
@@ -426,6 +432,7 @@ pub(crate) fn page(quirks: bool, children: &[&str]) -> (TestDom, Vec<Rc<NodeRoot
         flush_kinds: Vec::new(),
         text_lines: HashMap::new(),
         revealed_offsets: Vec::new(),
+        style_overrides: HashMap::new(),
     })));
     (dom, nodes, log)
 }
@@ -813,6 +820,42 @@ fn offsets_are_from_the_offset_parent() {
         );
         dom.mutate(|cx| cx.remove(cell.get(cx.gc)));
     }
+
+    // `transform-style: preserve-3d` establishes an offsetParent for both
+    // `position: absolute` and `position: fixed` descendants even when a
+    // grouping property (`overflow: hidden`) flattens its used value.
+    let p3d_grouped = append(&mut dom, body, "div");
+    let abs_under_grouped = append(&mut dom, &p3d_grouped, "div");
+    let fixed_under_grouped = append(&mut dom, &p3d_grouped, "div");
+    let (p3d_id, abs_id, fixed_id) = (
+        id(&dom, &p3d_grouped),
+        id(&dom, &abs_under_grouped),
+        id(&dom, &fixed_under_grouped),
+    );
+    fake(&dom, |fake| {
+        fake.boxes
+            .insert(p3d_id, block(20.0, 30.0, 200.0, 200.0, [2.0; 4]));
+        fake.boxes
+            .insert(abs_id, block(25.0, 35.0, 50.0, 50.0, [0.0; 4]));
+        fake.boxes
+            .insert(fixed_id, block(27.0, 38.0, 50.0, 50.0, [0.0; 4]));
+        let mut p3d_style = ComputedStyle::initial();
+        p3d_style.display = computed_style::Display::Block;
+        p3d_style.effects_mut().transform_style = computed_style::TransformStyle::Preserve3d;
+        p3d_style.overflow_x = computed_style::Overflow::Hidden;
+        p3d_style.overflow_y = computed_style::Overflow::Hidden;
+        fake.style_overrides.insert(p3d_id, p3d_style);
+        fake.positions.insert(abs_id, Position::Absolute);
+        fake.positions.insert(fixed_id, Position::Fixed);
+    });
+    assert_eq!(
+        offsets(&mut dom, &abs_under_grouped),
+        (Some(p3d_id), 3.0, 3.0)
+    );
+    assert_eq!(
+        offsets(&mut dom, &fixed_under_grouped),
+        (Some(p3d_id), 5.0, 6.0)
+    );
 }
 
 pub(crate) fn append(dom: &mut TestDom, parent: &Rc<NodeRoot>, local: &str) -> Rc<NodeRoot> {

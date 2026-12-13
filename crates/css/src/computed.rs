@@ -731,6 +731,9 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         BackfaceVisibility => dest.push_str(crate::effects::backface_visibility_name(
             style.effects.backface_visibility,
         )),
+        TransformStyle => dest.push_str(crate::effects::transform_style_name(
+            style.effects.transform_style,
+        )),
         ObjectFit => dest.push_str(crate::serialize::object_fit_name(style.rare.object_fit)),
         ObjectPosition => {
             let position = style.rare.object_position;

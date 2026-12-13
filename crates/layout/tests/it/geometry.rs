@@ -263,3 +263,91 @@ fn a_query_looks_only_at_the_elements_lines() {
         assert_eq!(geometry.lines_for_testing(), rects);
     });
 }
+
+/// `transform-style: preserve-3d` accumulates 3D transforms across nested boxes
+/// in both `BoxTree::geometry` and `layout::geometry::walk`, while every
+/// CSS Transforms 2 §6.2 grouping property, flat grandparent boundary, and
+/// hoisted out-of-flow boundary flattens as specified.
+#[test]
+fn preserve_3d_accumulates_transforms_and_grouping_properties_flatten() {
+    let page = Page::new(
+        "<style>\
+          body { margin: 0 }\
+          .box { width: 200px; height: 100px }\
+          .p3d { transform-style: preserve-3d; transform: rotateY(45deg) }\
+          .child { transform: rotateY(45deg) }\
+        </style>\
+        <div class='box p3d'><div id=nonflat class='box child'></div></div>\
+        <div class='box p3d' style='opacity: 0.5'><div id=opacity class='box child'></div></div>\
+        <div class='box p3d' style='overflow: hidden'><div id=overflow class='box child'></div></div>\
+        <div class='box p3d' style='filter: blur(1px)'><div id=filter class='box child'></div></div>\
+        <div class='box p3d' style='backdrop-filter: blur(1px)'><div id=backdrop class='box child'></div></div>\
+        <div class='box p3d' style='clip: rect(0px, 50px, 50px, 0px); position: absolute'><div id=cssclip class='box child'></div></div>\
+        <div class='box p3d' style='clip-path: inset(0px)'><div id=clippath class='box child'></div></div>\
+        <div class='box p3d' style='isolation: isolate'><div id=isolation class='box child'></div></div>\
+        <div class='box p3d' style='contain: paint'><div id=contain class='box child'></div></div>\
+        <div class='box' style='transform: rotateY(45deg)'>\
+          <div class='box' style='transform-style: preserve-3d'>\
+            <div id=flat_gp class='box child'></div>\
+          </div>\
+        </div>\
+        <div class='box p3d' style='perspective: 500px'>\
+          <div id=persp_p3d class='box child'></div>\
+        </div>\
+        <div class='box p3d' style='position: relative'>\
+          <div class='box'>\
+            <div id=hoisted class='box child' style='position: absolute; top: 0; left: 0'></div>\
+          </div>\
+        </div>",
+    );
+    let width_of = |id: &str| -> f32 {
+        with_geometry(&page, |geometry| {
+            let rects = geometry.client_rects(page.id(id));
+            assert_eq!(rects.len(), 1, "#{id}");
+            rects[0].width
+        })
+    };
+    // 45deg + 45deg = 90deg edge-on -> width collapses to ~0.
+    assert!(
+        width_of("nonflat") < 1e-2,
+        "preserve-3d child rotates to 90deg: {}",
+        width_of("nonflat")
+    );
+    // Every grouping property flattens: 200 * cos(45) * cos(45) = 100px.
+    for id in [
+        "opacity",
+        "overflow",
+        "filter",
+        "backdrop",
+        "cssclip",
+        "clippath",
+        "isolation",
+        "contain",
+    ] {
+        let w = width_of(id);
+        assert!(
+            (w - 100.0).abs() < 1e-2,
+            "grouping property #{id} should flatten to 100px, got {w}"
+        );
+    }
+    // Flat grandparent with rotateY(45deg) must stay flattened even when an
+    // untransformed `preserve-3d` parent sits between it and the child.
+    let fg_w = width_of("flat_gp");
+    assert!(
+        (fg_w - 100.0).abs() < 1e-2,
+        "flat grandparent must flatten before child preserve-3d: got {fg_w}"
+    );
+    // `perspective` + `preserve-3d` on the same box must NOT flatten the box's
+    // own rotateY(45deg): 45 + 45 = 90deg edge-on (width ~0).
+    let pp_w = width_of("persp_p3d");
+    assert!(
+        pp_w < 1e-2,
+        "perspective + preserve-3d on same element keeps 3D rotation: got {pp_w}"
+    );
+    // Hoisted abspos across a flat intermediate DOM parent flattens against CB.
+    let h_w = width_of("hoisted");
+    assert!(
+        (h_w - 100.0).abs() < 1e-2,
+        "hoisted abspos across flat parent must flatten: got {h_w}"
+    );
+}

@@ -1154,6 +1154,15 @@ pub enum BackfaceVisibility {
     Hidden,
 }
 
+/// `transform-style` (css-transforms 2 §6.1; Blink's `ETransformStyle3D`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransformStyle {
+    #[default]
+    Flat,
+    Preserve3d,
+}
+
 /// Individual transform properties (`translate`, `scale`, `rotate`), kept
 /// behind `Option<Arc<_>>` inside [`EffectsData`] so elements without them
 /// incur only 8 bytes (`None`) and zero heap allocation (Blink stores them
@@ -3160,6 +3169,7 @@ pub struct EffectsData {
     pub transform_origin: TransformOrigin,
     pub transform_box: TransformBox,
     pub backface_visibility: BackfaceVisibility,
+    pub transform_style: TransformStyle,
     /// `box-shadow`, the first on top; empty for `none`.
     pub box_shadow: Arc<[BoxShadow]>,
 }
@@ -3172,6 +3182,7 @@ impl PartialEq for EffectsData {
             transform_origin,
             transform_box,
             backface_visibility,
+            transform_style,
             box_shadow,
         } = self;
         let individual_eq = match (individual_transforms, &other.individual_transforms) {
@@ -3184,6 +3195,7 @@ impl PartialEq for EffectsData {
             && *transform_origin == other.transform_origin
             && *transform_box == other.transform_box
             && *backface_visibility == other.backface_visibility
+            && *transform_style == other.transform_style
             && arc_eq(box_shadow, &other.box_shadow)
     }
 }
@@ -3196,6 +3208,7 @@ impl EffectsData {
             transform_origin: TransformOrigin::CENTER,
             transform_box: TransformBox::ViewBox,
             backface_visibility: BackfaceVisibility::Visible,
+            transform_style: TransformStyle::Flat,
             box_shadow: Arc::new([]),
         }
     }
@@ -4196,6 +4209,7 @@ impl ComputedStyle {
         self.opacity < 1.0
             || self.has_transform()
             || self.has_perspective()
+            || (self.has_preserve_3d() && self.display != Display::Inline)
             || self.rare.clip_path != ClipPath::None
             || !self.rare.filter.is_empty()
             || !self.rare.backdrop_filter.is_empty()
@@ -4212,18 +4226,27 @@ impl ComputedStyle {
     fn contains_layout_or_paint(&self) -> bool {
         let contain = self.rare.contain;
         (contain.contains(Contain::LAYOUT) || contain.contains(Contain::PAINT))
-            && !matches!(
-                self.display,
-                Display::Inline
-                    | Display::Table(
-                        TableDisplay::Row
-                            | TableDisplay::RowGroup
-                            | TableDisplay::HeaderGroup
-                            | TableDisplay::FooterGroup
-                            | TableDisplay::Column
-                            | TableDisplay::ColumnGroup
-                    )
-            )
+            && self.containment_applies_to_box()
+    }
+
+    /// Whether paint containment applies to this box.
+    fn contains_paint(&self) -> bool {
+        self.rare.contain.contains(Contain::PAINT) && self.containment_applies_to_box()
+    }
+
+    fn containment_applies_to_box(&self) -> bool {
+        !matches!(
+            self.display,
+            Display::Inline
+                | Display::Table(
+                    TableDisplay::Row
+                        | TableDisplay::RowGroup
+                        | TableDisplay::HeaderGroup
+                        | TableDisplay::FooterGroup
+                        | TableDisplay::Column
+                        | TableDisplay::ColumnGroup
+                )
+        )
     }
 
     /// Whether `position` takes the box out of the normal paint order:
@@ -4411,6 +4434,54 @@ impl ComputedStyle {
     /// Whether `backface-visibility` is `hidden`.
     pub fn backface_hidden(&self) -> bool {
         self.effects.backface_visibility == BackfaceVisibility::Hidden
+    }
+
+    /// Whether the **computed** value of `transform-style` is `preserve-3d`
+    /// (Blink's `ComputedStyle::TransformStyle3D() == kPreserve3D`).
+    ///
+    /// Per CSS Transforms 2 §6.1, computed `preserve-3d` establishes a
+    /// stacking context and containing block on transformable elements even
+    /// when a grouping property flattens the used value to `flat`.
+    pub fn has_preserve_3d(&self) -> bool {
+        self.effects.transform_style == TransformStyle::Preserve3d
+    }
+
+    /// Whether any CSS Transforms 2 §6.2 grouping property forces the used
+    /// value of `transform-style` to `flat` (Blink's
+    /// `ComputedStyle::HasGroupingProperty`).
+    ///
+    /// Single convergence point: future `mix-blend-mode` and `mask` support
+    /// plugs in here.
+    pub fn forces_flat_transform_style(&self) -> bool {
+        self.overflow_x != Overflow::Visible
+            || self.overflow_y != Overflow::Visible
+            || self.opacity < 1.0
+            || !self.rare.filter.is_empty()
+            || !self.rare.backdrop_filter.is_empty()
+            || self.rare.clip_path != ClipPath::None
+            || (self.rare.clip.is_some() && self.is_out_of_flow())
+            || self.rare.isolation == Isolation::Isolate
+            || self.contains_paint()
+    }
+
+    /// Whether this element establishes a containing block for all descendants
+    /// (both `position: absolute` and `position: fixed`), matching Blink's
+    /// `ComputedStyle::CanContainFixedPositionObjects`.
+    pub fn contains_fixed_position_objects(&self, is_root: bool) -> bool {
+        let transformable = self.display != Display::Inline;
+        (transformable
+            && (self.has_transform() || self.has_perspective() || self.has_preserve_3d()))
+            || (!self.rare.filter.is_empty() && !is_root)
+            || (!self.rare.backdrop_filter.is_empty() && !is_root)
+            || self.contains_layout_or_paint()
+    }
+
+    /// Whether the **used** value of `transform-style` is `preserve-3d`
+    /// (Blink's `ComputedStyle::UsedTransformStyle3D`).
+    pub fn preserves_3d(&self) -> bool {
+        self.has_preserve_3d()
+            && self.display != Display::Inline
+            && !self.forces_flat_transform_style()
     }
 
     pub fn translate(&self) -> Option<Translate> {
@@ -5130,5 +5201,88 @@ mod tests {
             .perspective_matrix(RectF::new(0.0, 0.0, 100.0, 50.0))
             .unwrap();
         assert_eq!(pm.rc(3, 2), -1.0);
+    }
+
+    #[test]
+    fn transform_style_grouping_properties_and_size_budget() {
+        assert!(std::mem::size_of::<ComputedStyle>() <= 176);
+        assert!(std::mem::size_of::<EffectsData>() <= 88);
+
+        let base = ComputedStyle::initial();
+        assert_eq!(base.effects.transform_style, TransformStyle::Flat);
+        assert!(!base.has_preserve_3d());
+        assert!(!base.preserves_3d());
+
+        let mut p3d = base.clone();
+        p3d.display = Display::Block;
+        p3d.effects_mut().transform_style = TransformStyle::Preserve3d;
+        assert_ne!(base, p3d);
+        assert!(p3d.has_preserve_3d());
+        assert!(p3d.preserves_3d());
+        assert!(p3d.is_stacking_context());
+        assert!(p3d.contains_fixed_position_objects(false));
+
+        // Non-atomic inline does not preserve 3D or establish stacking/containing block.
+        let mut inline_p3d = p3d.clone();
+        inline_p3d.display = Display::Inline;
+        assert!(inline_p3d.has_preserve_3d());
+        assert!(!inline_p3d.preserves_3d());
+        assert!(!inline_p3d.is_stacking_context());
+        assert!(!inline_p3d.contains_fixed_position_objects(false));
+
+        // Every CSS Transforms 2 §6.2 grouping property flattens used value
+        // while keeping computed `preserve-3d`, stacking context, and fixed CB.
+        type GroupingCase = (&'static str, fn(&mut ComputedStyle));
+        let grouping_cases: [GroupingCase; 9] = [
+            ("overflow-x: hidden", |s| s.overflow_x = Overflow::Hidden),
+            ("overflow-y: clip", |s| s.overflow_y = Overflow::Clip),
+            ("opacity: 0.5", |s| s.opacity = 0.5),
+            ("filter", |s| {
+                s.rare_mut().filter = Arc::new([FilterFunction::Blur(1.0)]);
+            }),
+            ("backdrop-filter", |s| {
+                s.rare_mut().backdrop_filter = Arc::new([FilterFunction::Blur(1.0)]);
+            }),
+            ("clip-path", |s| {
+                s.rare_mut().clip_path = ClipPath::Box(GeometryBox::BorderBox);
+            }),
+            ("clip on abspos", |s| {
+                s.position = Position::Absolute;
+                s.rare_mut().clip = Some([Some(0.0), Some(10.0), Some(10.0), Some(0.0)]);
+            }),
+            ("isolation: isolate", |s| {
+                s.rare_mut().isolation = Isolation::Isolate;
+            }),
+            ("contain: paint", |s| {
+                s.rare_mut().contain = Contain::PAINT;
+            }),
+        ];
+        for (name, apply) in grouping_cases {
+            let mut s = p3d.clone();
+            apply(&mut s);
+            assert!(
+                s.has_preserve_3d(),
+                "{name}: computed value stays preserve-3d"
+            );
+            assert!(s.forces_flat_transform_style(), "{name}: forces flat");
+            assert!(!s.preserves_3d(), "{name}: used value is flat");
+            assert!(s.is_stacking_context(), "{name}: keeps stacking context");
+            assert!(
+                s.contains_fixed_position_objects(false),
+                "{name}: keeps containing block"
+            );
+        }
+
+        // `clip` on non-out-of-flow elements does NOT flatten `preserve-3d`.
+        let mut static_clip = p3d.clone();
+        static_clip.rare_mut().clip = Some([Some(0.0), Some(10.0), Some(10.0), Some(0.0)]);
+        assert!(static_clip.preserves_3d());
+
+        // `contain: paint` on a table row (where paint containment does not apply)
+        // does not flatten `preserve-3d`.
+        let mut row_paint = p3d.clone();
+        row_paint.display = Display::Table(TableDisplay::Row);
+        row_paint.rare_mut().contain = Contain::PAINT;
+        assert!(row_paint.preserves_3d());
     }
 }

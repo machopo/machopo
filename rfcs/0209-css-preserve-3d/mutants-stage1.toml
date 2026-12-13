@@ -1,0 +1,142 @@
+# RFC 0209 Stage 1 mutation test spec (deleted when RFC 0209 finishes).
+timeout = 180
+
+[[mutant]]
+name = "gfx_project_point_3d_drops_inv_w"
+file = "crates/gfx/src/transform.rs"
+from = '''let depth_z = (m[2] * u64 + m[6] * v64 + m[14]) * inv_w;'''
+to = '''let depth_z = m[2] * u64 + m[6] * v64 + m[14];'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib", "project_point_3d_returns_local_point_and_projected_depth"]
+
+[[mutant]]
+name = "gfx_project_point_3d_zeroes_depth"
+file = "crates/gfx/src/transform.rs"
+from = '''let depth_z = (m[2] * u64 + m[6] * v64 + m[14]) * inv_w;'''
+to = '''let depth_z = 0.0_f64;'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib", "project_point_3d_returns_local_point_and_projected_depth"]
+
+[[mutant]]
+name = "computed_style_preserves_3d_ignores_grouping"
+file = "crates/computed_style/src/lib.rs"
+from = '''        self.has_preserve_3d()
+            && self.display != Display::Inline
+            && !self.forces_flat_transform_style()'''
+to = '''        self.has_preserve_3d()
+            && self.display != Display::Inline'''
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "transform_style_grouping_properties_and_size_budget"]
+
+[[mutant]]
+name = "computed_style_forces_flat_ignores_opacity"
+file = "crates/computed_style/src/lib.rs"
+from = '''            || self.opacity < 1.0
+            || !self.rare.filter.is_empty()'''
+to = '''            || !self.rare.filter.is_empty()'''
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "transform_style_grouping_properties_and_size_budget"]
+
+[[mutant]]
+name = "computed_style_forces_flat_ignores_clip_out_of_flow"
+file = "crates/computed_style/src/lib.rs"
+from = '''            || (self.rare.clip.is_some() && self.is_out_of_flow())'''
+to = '''            || self.rare.clip.is_some()'''
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "transform_style_grouping_properties_and_size_budget"]
+
+[[mutant]]
+name = "computed_style_contains_fixed_drops_preserve_3d"
+file = "crates/computed_style/src/lib.rs"
+from = '''        (transformable
+            && (self.has_transform() || self.has_perspective() || self.has_preserve_3d()))'''
+to = '''        (transformable
+            && (self.has_transform() || self.has_perspective()))'''
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "transform_style_grouping_properties_and_size_budget"]
+
+[[mutant]]
+name = "css_transform_style_drops_webkit_alias"
+file = "crates/css/src/properties.rs"
+from = '''            "transform-style" | "-webkit-transform-style" => TransformStyle,'''
+to = '''            "transform-style" => TransformStyle,'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "transform_style_parses_aliases_serializes_and_supports"]
+
+[[mutant]]
+name = "layout_geometry_step_ignores_preserves_3d_flatten"
+file = "crates/layout/src/geometry.rs"
+from = '''        offset = PointF::new(0.0, 0.0);
+        space.flatten_inherited = !preserves_3d;
+    } else if perspective.is_some() {'''
+to = '''        offset = PointF::new(0.0, 0.0);
+        space.flatten_inherited = true;
+    } else if perspective.is_some() {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "geometry::preserve_3d_accumulates_transforms_and_grouping_properties_flatten"]
+
+[[mutant]]
+name = "layout_geometry_step_perspective_flattens_preserve_3d"
+file = "crates/layout/src/geometry.rs"
+from = '''    if let Some(perspective) = perspective {
+        if !preserves_3d {
+            contents.to_root = contents.to_root.flatten();
+        }
+        contents.to_root = contents.to_root.then(&perspective);'''
+to = '''    if let Some(perspective) = perspective {
+        contents.to_root = contents.to_root.flatten();
+        contents.to_root = contents.to_root.then(&perspective);'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "geometry::preserve_3d_accumulates_transforms_and_grouping_properties_flatten"]
+
+[[mutant]]
+name = "dom_api_offset_parent_drops_fixed_cb"
+file = "crates/dom_api/src/geometry.rs"
+from = '''            && (style_says(cx, layout, node, ComputedStyle::is_positioned)
+                || is_fixed_cb(node)
+                || is_html(cx, node, &[local::BODY, local::TABLE, local::TD, local::TH]))'''
+to = '''            && (style_says(cx, layout, node, ComputedStyle::is_positioned)
+                || is_html(cx, node, &[local::BODY, local::TABLE, local::TD, local::TH]))'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "geometry::offsets_are_from_the_offset_parent"]
+
+[[mutant]]
+name = "paint_pre_paint_never_starts_3d_context"
+file = "crates/paint/src/lib.rs"
+from = '''        let starts_3d_context = preserves_3d && (sorting_context_id == 0 || flatten_inherited);'''
+to = '''        let starts_3d_context = false;'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "hit_test::hit_testing_preserve_3d_depth_order_intersecting_and_flattening"]
+
+[[mutant]]
+name = "paint_property_trees_drops_plane_anchor_flatten"
+file = "crates/paint/src/property_trees.rs"
+from = '''                            let to_root = p_to_root.then(&node.matrix.flatten());'''
+to = '''                            let to_root = p_to_root.then(&node.matrix);'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "hit_test::hit_testing_preserve_3d_depth_order_intersecting_and_flattening"]
+
+[[mutant]]
+name = "paint_hit_test_3d_ignores_depth_ordering"
+file = "crates/paint/src/hit_test.rs"
+from = '''                    Some((_, best_z)) => depth_z > *best_z + DEPTH_EPS,'''
+to = '''                    Some((_, _)) => false,'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "hit_test::hit_testing_preserve_3d_depth_order_intersecting_and_flattening"]
+
+[[mutant]]
+name = "paint_hit_test_all_skips_3d_depth_sort"
+file = "crates/paint/src/hit_test.rs"
+from = '''            hits.sort_by(|a, b| b.1.total_cmp(&a.1));'''
+to = '''            let _ = &mut hits;'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "hit_test::hit_testing_preserve_3d_depth_order_intersecting_and_flattening"]
+
+[[mutant]]
+name = "paint_hit_test_nested_3d_skips_parent_plane_depth"
+file = "crates/paint/src/hit_test.rs"
+from = '''            let outer_z = parent_transform
+                .and_then(|t| depth_at_transform(self.pre, self.to_root, t, self.point))
+                .unwrap_or(depth_z);'''
+to = '''            let outer_z = depth_z;'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "hit_test::hit_testing_preserve_3d_depth_order_intersecting_and_flattening"]
+
+[[mutant]]
+name = "paint_occluded_3d_ignores_in_front_plane"
+file = "crates/paint/src/hit_test.rs"
+from = '''    if any_in_front {
+        true
+    } else if any_behind {
+        false
+    } else {
+        painted_after_target
+    }'''
+to = '''    let _ = (any_in_front, any_behind);
+    painted_after_target'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "intersection::intersection_v2_3d_transform_occlusion_in_preserve_3d"]

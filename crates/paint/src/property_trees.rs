@@ -59,6 +59,10 @@ pub struct TransformNode {
     /// pre-multiplying `matrix` (Chromium `cc::TransformNode::
     /// flattens_inherited_transform`).
     pub flattens_inherited_transform: bool,
+    /// Non-zero id of the 3D rendering context (`transform-style: preserve-3d`)
+    /// this node participates in, or `0` outside any 3D rendering context
+    /// (Chromium `cc::TransformNode::sorting_context_id`).
+    pub sorting_context_id: u32,
     /// Whether this node hides its content when its accumulated 4×4 transform
     /// faces away from the viewer (`backface-visibility: hidden`).
     pub backface_hidden: bool,
@@ -247,6 +251,7 @@ impl PropertyTrees {
                 parent: None,
                 matrix: Transform::IDENTITY,
                 flattens_inherited_transform: true,
+                sorting_context_id: 0,
                 backface_hidden: false,
                 fixed: false,
                 sticky: None,
@@ -318,6 +323,7 @@ impl PropertyTrees {
             parent: Some(parent),
             matrix,
             flattens_inherited_transform: true,
+            sorting_context_id: 0,
             backface_hidden: false,
             fixed,
             sticky: None,
@@ -398,38 +404,88 @@ impl PropertyTrees {
             node = n.parent?;
         }
         let mut to = Transform::IDENTITY;
+        let mut anchor: Option<(Transform, Transform)> = None;
         for id in chain.into_iter().rev() {
             let n = &self.transform[id.0];
+            let parent_ctx = n
+                .parent
+                .map_or(0, |p| self.transform[p.0].sorting_context_id);
             if n.flattens_inherited_transform {
-                to = to.flatten();
+                if n.sorting_context_id != 0 && n.sorting_context_id == parent_ctx {
+                    let base = to;
+                    to = base.then(&n.matrix.flatten());
+                    anchor = Some((base, n.matrix));
+                } else {
+                    to = to.flatten().then(&n.matrix);
+                    anchor = None;
+                }
+            } else if let Some((base, in_plane)) = anchor {
+                let combined = in_plane.then(&n.matrix);
+                to = base.then(&combined.flatten());
+                anchor = Some((base, combined));
+            } else {
+                to = to.then(&n.matrix);
             }
-            to = to.then(&n.matrix);
         }
         Some(to)
     }
 
-    /// Each transform node's accumulated 4×4 matrix to the root space,
-    /// applying `flattens_inherited_transform` at each step.
-    pub fn to_root(&self) -> Vec<Transform> {
-        fn resolve(trees: &[TransformNode], i: usize, memo: &mut [Option<Transform>]) -> Transform {
-            if let Some(m) = memo[i] {
-                return m;
+    /// Resolves each transform node to `(to_root, plane_anchor)`, where
+    /// `plane_anchor = Some((base_to_root, in_plane))` for descendants
+    /// flattened onto a flat leaf's 3D plane inside an outer 3D rendering
+    /// context.
+    fn resolve_transforms(&self) -> Vec<ResolvedTransform> {
+        fn resolve(
+            trees: &[TransformNode],
+            i: usize,
+            memo: &mut [Option<ResolvedTransform>],
+        ) -> ResolvedTransform {
+            if let Some(entry) = memo[i] {
+                return entry;
             }
             let node = &trees[i];
-            let matrix = match node.parent {
-                Some(parent) => {
-                    let p = resolve(trees, parent.0, memo);
-                    let base = if node.flattens_inherited_transform {
-                        p.flatten()
+            let entry = match node.parent {
+                None => ResolvedTransform {
+                    to_root: node.matrix,
+                    plane_anchor: None,
+                },
+                Some(parent_id) => {
+                    let parent = resolve(trees, parent_id.0, memo);
+                    let parent_ctx = trees[parent_id.0].sorting_context_id;
+                    if node.flattens_inherited_transform {
+                        if node.sorting_context_id != 0 && node.sorting_context_id == parent_ctx {
+                            // Flattened descendant inside a flat leaf of a 3D
+                            // rendering context: keep the leaf's 3D plane and
+                            // project this subtree onto its local z = 0.
+                            let to_root = parent.to_root.then(&node.matrix.flatten());
+                            ResolvedTransform {
+                                to_root,
+                                plane_anchor: Some((parent.to_root, node.matrix)),
+                            }
+                        } else {
+                            let to_root = parent.to_root.flatten().then(&node.matrix);
+                            ResolvedTransform {
+                                to_root,
+                                plane_anchor: None,
+                            }
+                        }
+                    } else if let Some((base_to_root, in_plane)) = parent.plane_anchor {
+                        let combined = in_plane.then(&node.matrix);
+                        let to_root = base_to_root.then(&combined.flatten());
+                        ResolvedTransform {
+                            to_root,
+                            plane_anchor: Some((base_to_root, combined)),
+                        }
                     } else {
-                        p
-                    };
-                    base.then(&node.matrix)
+                        ResolvedTransform {
+                            to_root: parent.to_root.then(&node.matrix),
+                            plane_anchor: None,
+                        }
+                    }
                 }
-                None => node.matrix,
             };
-            memo[i] = Some(matrix);
-            matrix
+            memo[i] = Some(entry);
+            entry
         }
         let mut memo = vec![None; self.transform.len()];
         (0..self.transform.len())
@@ -437,12 +493,26 @@ impl PropertyTrees {
             .collect()
     }
 
+    /// Each transform node's accumulated 4×4 matrix to the root space,
+    /// applying `flattens_inherited_transform` at each step.
+    pub fn to_root(&self) -> Vec<Transform> {
+        self.resolve_transforms()
+            .into_iter()
+            .map(|r| r.to_root)
+            .collect()
+    }
+
     /// For each transform node, whether it or any ancestor has
     /// `backface-visibility: hidden` while facing away from the viewer.
-    pub fn backface_culled(&self, to_root: &[Transform]) -> Vec<bool> {
+    ///
+    /// For a node inside the flattened subtree of a flat leaf in an outer 3D
+    /// context, only transforms within its own flattened rendering context
+    /// affect its `backface-visibility` (CSS Transforms 2 §4.3).
+    pub fn backface_culled(&self, _to_root: &[Transform]) -> Vec<bool> {
+        let resolved = self.resolve_transforms();
         fn resolve(
             trees: &[TransformNode],
-            to_root: &[Transform],
+            resolved: &[ResolvedTransform],
             i: usize,
             memo: &mut [Option<bool>],
         ) -> bool {
@@ -452,15 +522,18 @@ impl PropertyTrees {
             let node = &trees[i];
             let parent_culled = node
                 .parent
-                .is_some_and(|p| resolve(trees, to_root, p.0, memo));
-            let self_culled = node.backface_hidden && to_root[i].is_back_face_visible();
+                .is_some_and(|p| resolve(trees, resolved, p.0, memo));
+            let backface_matrix = resolved[i]
+                .plane_anchor
+                .map_or(resolved[i].to_root, |(_, in_plane)| in_plane);
+            let self_culled = node.backface_hidden && backface_matrix.is_back_face_visible();
             let v = parent_culled || self_culled;
             memo[i] = Some(v);
             v
         }
         let mut memo = vec![None; self.transform.len()];
         (0..self.transform.len())
-            .map(|i| resolve(&self.transform, to_root, i, &mut memo))
+            .map(|i| resolve(&self.transform, &resolved, i, &mut memo))
             .collect()
     }
 
@@ -511,11 +584,14 @@ impl PropertyTrees {
     /// Whether a single transform node is hidden by `backface-visibility:
     /// hidden` on itself or an ancestor.
     pub fn is_backface_culled(&self, node: TransformNodeId) -> bool {
-        let to_root = self.to_root();
+        let resolved = self.resolve_transforms();
         let mut at = Some(node);
         while let Some(id) = at {
             let current = &self.transform[id.0];
-            if current.backface_hidden && to_root[id.0].is_back_face_visible() {
+            let backface_matrix = resolved[id.0]
+                .plane_anchor
+                .map_or(resolved[id.0].to_root, |(_, in_plane)| in_plane);
+            if current.backface_hidden && backface_matrix.is_back_face_visible() {
                 return true;
             }
             at = current.parent;
@@ -805,12 +881,19 @@ impl Slots {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ResolvedTransform {
+    to_root: Transform,
+    plane_anchor: Option<(Transform, Transform)>,
+}
+
 impl TransformNode {
     /// What an empty place holds.
     pub(crate) const EMPTY: Self = Self {
         parent: Some(TransformNodeId(0)),
         matrix: Transform::IDENTITY,
         flattens_inherited_transform: true,
+        sorting_context_id: 0,
         backface_hidden: false,
         fixed: false,
         sticky: None,

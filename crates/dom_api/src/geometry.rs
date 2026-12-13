@@ -389,14 +389,18 @@ fn offset_parent_of<'gc>(
 ) -> Option<NodeRef<'gc>> {
     box_of(cx, layout, element)?;
     // The root element has no ancestor element to find: it needs no check
-    // of its own. A fixed element is laid out against the viewport, so its
-    // offsets are the document origin's: there is no parent to be
-    // relative to.
-    if is_html(cx, element, &[local::BODY])
-        || style_says(cx, layout, element, ComputedStyle::is_fixed)
-    {
+    // of its own.
+    if is_html(cx, element, &[local::BODY]) {
         return None;
     }
+    let root = document_element(cx, cx.document_of(element));
+    let is_root = |node| root.is_some_and(|r| elise::Gc::ptr_eq(r, node));
+    let is_fixed_cb = |node| {
+        !is_root(node)
+            && style_says(cx, layout, node, |style| {
+                style.contains_fixed_position_objects(false)
+            })
+    };
     // In the flat tree, as the boxes are, past those of a shadow tree the
     // element isn't in, open or closed (what retargeting against it
     // changes: Chrome's, and WPT's `offsetParent-across-shadow-boundaries`).
@@ -404,9 +408,19 @@ fn offset_parent_of<'gc>(
         cx.flat_tree_parent(node)
             .filter(|&parent| cx.kind(parent) == NodeKind::Element)
     };
+    if style_says(cx, layout, element, ComputedStyle::is_fixed) {
+        // A fixed element laid out against the viewport has no offsetParent;
+        // inside a fixed containing block (transform, perspective, preserve-3d,
+        // filter, contain: layout/paint) that containing block is its
+        // offsetParent (CSSOM View §7).
+        return std::iter::successors(flat_parent(element), |&node| flat_parent(node)).find(
+            |&node| elise::Gc::ptr_eq(cx.retarget(node, Some(element)), node) && is_fixed_cb(node),
+        );
+    }
     std::iter::successors(flat_parent(element), |&node| flat_parent(node)).find(|&node| {
         elise::Gc::ptr_eq(cx.retarget(node, Some(element)), node)
             && (style_says(cx, layout, node, ComputedStyle::is_positioned)
+                || is_fixed_cb(node)
                 || is_html(cx, node, &[local::BODY, local::TABLE, local::TD, local::TH]))
     })
 }

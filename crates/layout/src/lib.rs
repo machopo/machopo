@@ -3589,20 +3589,13 @@ pub fn paint_contained(style: &ComputedStyle) -> bool {
 
 /// Whether a box in `style` is the containing block of the absolute and
 /// fixed boxes inside it whatever its `position`: it has a transform
-/// (`transform`, `translate`, `scale`, or `rotate`), a `perspective`, a
-/// `filter` or `backdrop-filter` (unless it is the `root`'s), or layout or
-/// paint containment
+/// (`transform`, `translate`, `scale`, or `rotate`), a `perspective`,
+/// computed `transform-style: preserve-3d`, a `filter` or `backdrop-filter`
+/// (unless it is the `root`'s), or layout or paint containment
 /// (Blink's `ComputeIsFixedContainer`, and `ComputeIsAbsoluteContainer`
 /// for a fixed container).
 pub(crate) fn contains_out_of_flow(style: &ComputedStyle, root: bool) -> bool {
-    use computed_style::Contain;
-    let contain = applied_containment(style);
-    style.has_transform()
-        || style.has_perspective()
-        || (!style.rare.filter.is_empty() && !root)
-        || (!style.rare.backdrop_filter.is_empty() && !root)
-        || contain.contains(Contain::LAYOUT)
-        || contain.contains(Contain::PAINT)
+    style.contains_fixed_position_objects(root)
 }
 
 /// What taffy reads of a box as a container: its taffy style, and which
@@ -5291,6 +5284,12 @@ mod style_difference_tests {
         assert_eq!(
             diff_after(|s| s.effects_mut().backface_visibility =
                 computed_style::BackfaceVisibility::Hidden),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(
+                |s| s.effects_mut().transform_style = computed_style::TransformStyle::Preserve3d
+            ),
             StyleDifference::Paint
         );
         assert_eq!(

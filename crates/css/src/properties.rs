@@ -32,7 +32,7 @@ use crate::effects::{
     TransformFunction, compute_perspective, compute_rotate, compute_scale, compute_transform,
     compute_transform_origin, compute_translate, parse_backface_visibility, parse_perspective,
     parse_rotate, parse_scale, parse_transform, parse_transform_box, parse_transform_origin,
-    parse_translate,
+    parse_transform_style, parse_translate,
 };
 use crate::font::{
     FontSize as FontSizeValue, FontWeight as FontWeightValue, LineHeightValue, parse_font_family,
@@ -133,6 +133,7 @@ pub enum LonghandId {
     Perspective,
     PerspectiveOrigin,
     BackfaceVisibility,
+    TransformStyle,
     ObjectFit,
     ObjectPosition,
     AspectRatio,
@@ -548,7 +549,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 264] = [
+    pub const ALL: [Self; 265] = [
         Display,
         BoxSizing,
         Position,
@@ -629,6 +630,7 @@ impl LonghandId {
         Perspective,
         PerspectiveOrigin,
         BackfaceVisibility,
+        TransformStyle,
         ObjectFit,
         ObjectPosition,
         AspectRatio,
@@ -918,6 +920,7 @@ impl LonghandId {
             "perspective" | "-webkit-perspective" => Perspective,
             "perspective-origin" | "-webkit-perspective-origin" => PerspectiveOrigin,
             "backface-visibility" | "-webkit-backface-visibility" => BackfaceVisibility,
+            "transform-style" | "-webkit-transform-style" => TransformStyle,
             "object-fit" => ObjectFit,
             "object-position" => ObjectPosition,
             "aspect-ratio" => AspectRatio,
@@ -1191,6 +1194,7 @@ impl LonghandId {
             Perspective => "perspective",
             PerspectiveOrigin => "perspective-origin",
             BackfaceVisibility => "backface-visibility",
+            TransformStyle => "transform-style",
             ObjectFit => "object-fit",
             ObjectPosition => "object-position",
             AspectRatio => "aspect-ratio",
@@ -1989,6 +1993,7 @@ impl LonghandId {
                 Value::PerspectiveOrigin(Box::new(SpecifiedPosition::parse_position(input)?))
             }
             BackfaceVisibility => Value::BackfaceVisibility(parse_backface_visibility(input)?),
+            TransformStyle => Value::TransformStyle(parse_transform_style(input)?),
             ObjectFit => Value::ObjectFit(parse_keyword(input, |k| {
                 Some(match_ignore_ascii_case! { k,
                     "fill" => computed_style::ObjectFit::Fill,
@@ -3328,6 +3333,7 @@ pub enum Value {
     Perspective(Option<Box<Length>>),
     PerspectiveOrigin(Box<SpecifiedPosition>),
     BackfaceVisibility(computed_style::BackfaceVisibility),
+    TransformStyle(computed_style::TransformStyle),
     TabSize(SpecifiedTabSize),
     ObjectFit(computed_style::ObjectFit),
     ObjectPosition(Box<SpecifiedPosition>),
@@ -5314,6 +5320,9 @@ pub fn apply(
         (BackfaceVisibility, Value::BackfaceVisibility(v)) => {
             set_effects!(style, backface_visibility, v)
         }
+        (TransformStyle, Value::TransformStyle(v)) => {
+            set_effects!(style, transform_style, v)
+        }
         (ObjectFit, Value::ObjectFit(v)) => style.rare_mut().object_fit = v,
         (ObjectPosition, Value::ObjectPosition(v)) => {
             style.rare_mut().object_position = v.compute(cx)
@@ -5945,6 +5954,9 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         BackfaceVisibility => {
             set_effects!(to, backface_visibility, from.effects.backface_visibility)
         }
+        TransformStyle => {
+            set_effects!(to, transform_style, from.effects.transform_style)
+        }
         ObjectFit => to.rare_mut().object_fit = from.rare.object_fit,
         ObjectPosition => to.rare_mut().object_position = from.rare.object_position,
         AspectRatio => to.rare_mut().aspect_ratio = from.rare.aspect_ratio,
@@ -6309,5 +6321,61 @@ mod tests {
         assert!(!for_each_longhand_of("not-a-property", |_| called = true));
         assert!(!called);
         assert_eq!(longhands_of("not-a-property"), None);
+    }
+
+    #[test]
+    fn transform_style_parses_aliases_serializes_and_supports() {
+        assert_eq!(
+            LonghandId::from_name("transform-style"),
+            Some(LonghandId::TransformStyle)
+        );
+        assert_eq!(
+            LonghandId::from_name("-webkit-transform-style"),
+            Some(LonghandId::TransformStyle)
+        );
+        assert_eq!(LonghandId::TransformStyle.name(), "transform-style");
+        assert!(crate::supports_declaration(
+            "transform-style",
+            "preserve-3d"
+        ));
+        assert!(crate::supports_declaration("transform-style", "flat"));
+        assert!(crate::supports_declaration(
+            "-webkit-transform-style",
+            "preserve-3d"
+        ));
+        assert!(!crate::supports_declaration("transform-style", "3d"));
+        assert!(!crate::supports_declaration("transform-style", "auto"));
+
+        let block =
+            crate::CssPropertyValueSet::parse("-webkit-transform-style: PRESERVE-3D; opacity: 0.5");
+        assert_eq!(block.property_value("transform-style"), "preserve-3d");
+        assert_eq!(
+            block.property_value("-webkit-transform-style"),
+            "preserve-3d"
+        );
+        let mut style = computed_style::ComputedStyle::initial();
+        style.display = computed_style::Display::Block;
+        let parent = computed_style::ComputedStyle::initial();
+        let cx = crate::values::ComputeContext {
+            font_size: 16.0,
+            parent_font_size: 16.0,
+            root_font_size: 16.0,
+            em_used: None,
+            viewport: None,
+            system_colors: &gfx::SystemColors::DEFAULT,
+            link_colors: crate::values::TextLinkColors::DEFAULT,
+            color_scheme: computed_style::UsedColorScheme::Light,
+            color_scheme_used: None,
+        };
+        for decl in block.declarations(false) {
+            apply(&mut style, decl.id, decl, &parent, &cx);
+        }
+        // Computed value remains "preserve-3d" even though opacity: 0.5 flattens used value.
+        assert_eq!(
+            crate::computed_value(&style, "transform-style").as_deref(),
+            Some("preserve-3d")
+        );
+        assert!(style.has_preserve_3d());
+        assert!(!style.preserves_3d());
     }
 }

@@ -25,7 +25,7 @@ use crate::background::{
 use crate::effects::{
     backface_visibility_name, specified_perspective_to_css, specified_rotate_to_css,
     specified_scale_to_css, specified_translate_to_css, transform_box_name,
-    transform_origin_to_css, transform_to_css,
+    transform_origin_to_css, transform_style_name, transform_to_css,
 };
 use crate::font::{FontWeight, LineHeightValue, font_family_to_css};
 use crate::grid::{
@@ -110,6 +110,7 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::Perspective(v) => specified_perspective_to_css(v.as_deref(), dest),
         Value::PerspectiveOrigin(v) => v.to_css(dest),
         Value::BackfaceVisibility(v) => keyword(dest, backface_visibility_name(*v)),
+        Value::TransformStyle(v) => keyword(dest, transform_style_name(*v)),
         Value::ObjectFit(v) => keyword(dest, object_fit_name(*v)),
         Value::ObjectPosition(v) => v.to_css(dest),
         Value::AspectRatio(v) => aspect_ratio_to_css(*v, dest),

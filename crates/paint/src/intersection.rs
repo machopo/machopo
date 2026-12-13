@@ -488,6 +488,7 @@ impl<'a> Mapper<'a> {
                     overflow,
                     rect,
                     request.target,
+                    state.transform,
                     occlusion.contains,
                 )
             });

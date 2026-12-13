@@ -62,6 +62,7 @@ pub(crate) fn step(
     let mut offset = stuck(fragment, offset, sticky);
     let own_transform = box_transform(fragment);
     let perspective = box_perspective(fragment);
+    let preserves_3d = fragment.style.preserves_3d();
     if let Some(transform) = own_transform {
         if space.flatten_inherited {
             space.to_root = space.to_root.flatten();
@@ -74,27 +75,40 @@ pub(crate) fn step(
             ))
             .then(&transform);
         offset = PointF::new(0.0, 0.0);
-        space.flatten_inherited = true;
+        space.flatten_inherited = !preserves_3d;
     } else if perspective.is_some() {
         // Fold the box's offset into `space` so `perspective` applies about
         // the box's border-box origin while `offset` stays consistent for
         // both the box and its contents.
+        if space.flatten_inherited {
+            space.to_root = space.to_root.flatten();
+        }
         space.to_root = space.to_root.then(&Transform::translate(
             f64::from(offset.x),
             f64::from(offset.y),
         ));
         offset = PointF::new(0.0, 0.0);
-        space.flatten_inherited = true;
+        space.flatten_inherited = !preserves_3d;
+    } else if preserves_3d {
+        // Starting a new 3D rendering context under a flat ancestor still
+        // flattens the inherited transform before keeping 3D for descendants.
+        if space.flatten_inherited {
+            space.to_root = space.to_root.flatten();
+        }
+        space.flatten_inherited = false;
     } else if fragment.node.is_some() {
         // `perspective` applies only to direct children (CSS Transforms 2 §3):
-        // any non-anonymous element box flattens its parent's perspective for
-        // its own descendants.
+        // any non-anonymous flat element box flattens its parent's 3D space
+        // for its own descendants.
         space.flatten_inherited = true;
     }
 
     let mut contents = space;
     if let Some(perspective) = perspective {
-        contents.to_root = contents.to_root.flatten().then(&perspective);
+        if !preserves_3d {
+            contents.to_root = contents.to_root.flatten();
+        }
+        contents.to_root = contents.to_root.then(&perspective);
         contents.flatten_inherited = false;
     }
     // A scroll container's content (its lines and children) moves by its
@@ -1352,6 +1366,9 @@ impl<'a> Geometry<'a> {
             let child = fragment.children.get(usize::try_from(next).ok()?)?;
             offset = PointF::new(at.x + child.offset.x, at.y + child.offset.y);
             mapping = contents;
+            if !child_inherits_perspective(fragment, &child.fragment) {
+                mapping.space.flatten_inherited = true;
+            }
             fragment = &child.fragment;
         }
     }

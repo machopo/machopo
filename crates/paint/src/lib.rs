@@ -431,6 +431,7 @@ struct WalkInputs {
     offset: PointF,
     parent: PropertyTreeState,
     flatten_inherited: bool,
+    sorting_context_id: u32,
     /// For an out-of-flow box, the effect it is under in its parent.
     out_of_flow_effect: Option<EffectNodeId>,
     parent_scroll: Option<ScrollNodeId>,
@@ -678,6 +679,7 @@ fn pre_paint_tree(
         PointF::new(0.0, 0.0),
         PropertyTreeState::ROOT,
         true,
+        0,
         None,
         &context,
     );
@@ -734,17 +736,23 @@ impl PrePaint {
         matrix: Transform,
         fixed: bool,
     ) -> TransformNodeId {
-        self.transform_node_3d(key, parent, matrix, true, false, fixed)
+        let sorting_context_id = self.trees.transform[parent.0].sorting_context_id;
+        self.transform_node_3d(key, parent, matrix, true, sorting_context_id, false, fixed)
     }
 
-    /// [`Self::transform_node`] with a full 4×4 matrix, flattening flag, and
-    /// `backface-visibility: hidden` bit.
+    /// [`Self::transform_node`] with a full 4×4 matrix, flattening flag,
+    /// 3D `sorting_context_id`, and `backface-visibility: hidden` bit.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "transform node construction specifies parent, matrix, and four orthogonal flags/ids"
+    )]
     fn transform_node_3d(
         &mut self,
         key: Option<NodeKey>,
         parent: TransformNodeId,
         matrix: Transform,
         flattens_inherited_transform: bool,
+        sorting_context_id: u32,
         backface_hidden: bool,
         fixed: bool,
     ) -> TransformNodeId {
@@ -754,6 +762,7 @@ impl PrePaint {
             parent: Some(parent),
             matrix,
             flattens_inherited_transform,
+            sorting_context_id,
             backface_hidden,
             fixed,
             sticky: None,
@@ -1170,10 +1179,33 @@ impl PrePaint {
             other.out_of_flow_effects.len(),
             "out-of-flow boxes"
         );
+        // Non-zero sorting_context_id values must form a 1-to-1 bijection
+        // between incremental and fresh pre-paints.
+        let mut ctx_map: rustc_hash::FxHashMap<u32, u32> = rustc_hash::FxHashMap::default();
+        let mut ctx_rev: rustc_hash::FxHashMap<u32, u32> = rustc_hash::FxHashMap::default();
+        let mut check_ctx = |a: TransformNodeId, b: TransformNodeId| {
+            let ca = self.trees.transform[a.0].sorting_context_id;
+            let cb = other.trees.transform[b.0].sorting_context_id;
+            assert_eq!(ca == 0, cb == 0, "sorting_context_id presence mismatch");
+            if ca != 0 {
+                assert_eq!(
+                    *ctx_map.entry(ca).or_insert(cb),
+                    cb,
+                    "sorting_context_id bijection"
+                );
+                assert_eq!(
+                    *ctx_rev.entry(cb).or_insert(ca),
+                    ca,
+                    "sorting_context_id bijection"
+                );
+            }
+        };
         for (fragment, record) in self.records.iter() {
             let properties = &record.properties;
             let theirs = other.records[fragment].properties;
             assert_eq!(properties.offset, theirs.offset);
+            check_ctx(properties.local.transform, theirs.local.transform);
+            check_ctx(properties.contents.transform, theirs.contents.transform);
             assert_eq!(
                 self.resolve(&to_root, &culled, properties.local),
                 other.resolve(&other_to_root, &other_culled, theirs.local)
@@ -1286,6 +1318,7 @@ impl PrePaint {
         offset: PointF,
         parent: PropertyTreeState,
         flatten_inherited: bool,
+        sorting_context_id: u32,
         parent_scroll: Option<ScrollNodeId>,
         context: &WalkContext<'_>,
     ) -> bool {
@@ -1304,6 +1337,7 @@ impl PrePaint {
             offset,
             parent,
             flatten_inherited,
+            sorting_context_id,
             out_of_flow_effect,
             parent_scroll,
             frame: context.frame,
@@ -1344,22 +1378,30 @@ impl PrePaint {
         // content hangs before that viewport's scroll, and its offset
         // is from the viewport's origin, as
         // layout laid it out against the `LayoutView`.
-        let (parent, parent_scroll, offset, flatten_inherited) = if fragment.fixed_to_viewport {
-            let mut state = context.fixed;
-            if context.frame.is_none() {
-                // The main frame: the compositor scrolls its viewport with
-                // no node here, so the layer carries the word instead.
-                state.transform = self.transform_node(
-                    key(NodeRole::Fixed),
-                    state.transform,
-                    Transform::IDENTITY,
-                    true,
-                );
-            }
-            (state, context.fixed_scroll, offset, true)
-        } else {
-            (parent, parent_scroll, offset, flatten_inherited)
-        };
+        let (parent, parent_scroll, offset, flatten_inherited, sorting_context_id) =
+            if fragment.fixed_to_viewport {
+                let mut state = context.fixed;
+                if context.frame.is_none() {
+                    // The main frame: the compositor scrolls its viewport with
+                    // no node here, so the layer carries the word instead.
+                    state.transform = self.transform_node(
+                        key(NodeRole::Fixed),
+                        state.transform,
+                        Transform::IDENTITY,
+                        true,
+                    );
+                }
+                let fixed_ctx = self.trees.transform[state.transform.0].sorting_context_id;
+                (state, context.fixed_scroll, offset, true, fixed_ctx)
+            } else {
+                (
+                    parent,
+                    parent_scroll,
+                    offset,
+                    flatten_inherited,
+                    sorting_context_id,
+                )
+            };
         let parent = PropertyTreeState {
             effect: out_of_flow_effect.unwrap_or(parent.effect),
             ..parent
@@ -1369,10 +1411,13 @@ impl PrePaint {
         // scroll translation's is (Blink's sticky translation node).
         let parent = match fragment.node {
             Some(node) if layout::sticks(fragment) => {
-                let transform = self.transform_node(
+                let transform = self.transform_node_3d(
                     key(NodeRole::StickyTranslation),
                     parent.transform,
                     Transform::IDENTITY,
+                    flatten_inherited,
+                    sorting_context_id,
+                    false,
                     false,
                 );
                 // In a fixed box: its frame's viewport doesn't move it. A
@@ -1403,11 +1448,12 @@ impl PrePaint {
         };
         let mut local = parent;
         let mut offset = offset;
-        // `perspective` applies only to direct DOM children (CSS Transforms 2 §3):
-        // an element box flattens its parent's perspective for its own children
-        // (unless it sets its own `perspective` below), while an anonymous block
-        // wrapper lets direct children inherit the enclosing block's perspective.
-        let mut local_flatten = fragment.node.is_some() || flatten_inherited;
+        let preserves_3d = style.preserves_3d();
+        // A used `preserve-3d` element starts a new 3D rendering context when
+        // outside one (`sorting_context_id == 0`) or separated from an outer
+        // one by a flattening boundary (`flatten_inherited == true`); otherwise
+        // it extends the parent's `sorting_context_id` (CSS Transforms 2 §6.1).
+        let starts_3d_context = preserves_3d && (sorting_context_id == 0 || flatten_inherited);
         let own_transform = layout::box_transform(fragment);
         let backface_hidden = style.backface_hidden();
         if let Some(transform) = own_transform.filter(|t| *t != Transform::IDENTITY) {
@@ -1423,24 +1469,46 @@ impl PrePaint {
                 parent.transform,
                 matrix,
                 flatten_inherited,
+                sorting_context_id,
                 backface_hidden,
                 false,
             );
+            if starts_3d_context {
+                self.trees.transform[local.transform.0].sorting_context_id =
+                    u32::try_from(local.transform.0).unwrap_or(u32::MAX);
+            }
             offset = PointF::new(0.0, 0.0);
-            local_flatten = true;
-        } else if backface_hidden {
-            // `backface-visibility: hidden` without a non-identity transform
-            // still needs a transform node so culling tracks its accumulated
-            // matrix (Blink's `PaintPropertyTreeBuilder::NeedsTransform`).
+        } else if backface_hidden || starts_3d_context {
+            // `backface-visibility: hidden` or the root of a new 3D rendering
+            // context without a non-identity transform still needs a transform
+            // node so culling / `sorting_context_id` track its accumulated
+            // matrix without baking subpixel `offset` into the matrix.
             local.transform = self.transform_node_3d(
                 key(NodeRole::Transform),
                 parent.transform,
                 Transform::IDENTITY,
                 flatten_inherited,
-                true,
+                sorting_context_id,
+                backface_hidden,
                 false,
             );
+            if starts_3d_context {
+                self.trees.transform[local.transform.0].sorting_context_id =
+                    u32::try_from(local.transform.0).unwrap_or(u32::MAX);
+            }
         }
+        let local_sorting_context = self.trees.transform[local.transform.0].sorting_context_id;
+        // `perspective` applies only to direct DOM children (CSS Transforms 2 §3)
+        // and `flat` elements flatten descendants onto their own plane; only a
+        // used `preserve-3d` element keeps 3D unflattened for direct children
+        // (anonymous block wrappers inherit their enclosing block's flattening).
+        let local_flatten = if preserves_3d {
+            false
+        } else if fragment.node.is_some() {
+            true
+        } else {
+            flatten_inherited
+        };
         // `clip` and `clip-path` cut the box and all in it: a rect, and
         // a path in its bounds. (A fixed box inside that no box contains
         // isn't in it here but under the viewport, so they don't cut it;
@@ -1534,7 +1602,8 @@ impl PrePaint {
                 key(NodeRole::Perspective),
                 local.transform,
                 matrix,
-                true,
+                !preserves_3d,
+                local_sorting_context,
                 false,
                 false,
             );
@@ -1622,6 +1691,7 @@ impl PrePaint {
                     contents.transform,
                     translation,
                     contents_flatten,
+                    local_sorting_context,
                     false,
                     false,
                 );
@@ -1710,6 +1780,7 @@ impl PrePaint {
             offset,
             contents,
             contents_flatten,
+            local_sorting_context,
             scroll_node,
             context,
         );
@@ -1752,6 +1823,7 @@ impl PrePaint {
         offset: PointF,
         contents: PropertyTreeState,
         contents_flatten: bool,
+        sorting_context_id: u32,
         scroll_node: Option<ScrollNodeId>,
         context: &WalkContext<'_>,
     ) -> bool {
@@ -1844,6 +1916,7 @@ impl PrePaint {
                 at,
                 contents,
                 child_flatten,
+                sorting_context_id,
                 scroll_node,
                 context,
             );
@@ -1974,6 +2047,7 @@ impl PrePaint {
             .previous_frames
             .remove(&iframe_node)
             .map(|frame| frame.layout_view);
+        let iframe_ctx = self.trees.transform[state.transform.0].sorting_context_id;
         self.walk(
             &frame.layout_view,
             Some(&frame.layout_view),
@@ -1981,6 +2055,7 @@ impl PrePaint {
             PointF::new(0.0, 0.0),
             state,
             true,
+            iframe_ctx,
             Some(viewport),
             &context,
         );
