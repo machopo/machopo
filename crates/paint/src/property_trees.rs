@@ -420,9 +420,14 @@ impl PropertyTrees {
                     anchor = None;
                 }
             } else if let Some((base, in_plane)) = anchor {
-                let combined = in_plane.then(&n.matrix);
-                to = base.then(&combined.flatten());
-                anchor = Some((base, combined));
+                if n.sorting_context_id != 0 && n.sorting_context_id != parent_ctx {
+                    to = base.flatten().then(&in_plane).then(&n.matrix);
+                    anchor = None;
+                } else {
+                    let combined = in_plane.then(&n.matrix);
+                    to = base.then(&combined.flatten());
+                    anchor = Some((base, combined));
+                }
             } else {
                 to = to.then(&n.matrix);
             }
@@ -470,11 +475,23 @@ impl PropertyTrees {
                             }
                         }
                     } else if let Some((base_to_root, in_plane)) = parent.plane_anchor {
-                        let combined = in_plane.then(&node.matrix);
-                        let to_root = base_to_root.then(&combined.flatten());
-                        ResolvedTransform {
-                            to_root,
-                            plane_anchor: Some((base_to_root, combined)),
+                        if node.sorting_context_id != 0 && node.sorting_context_id != parent_ctx {
+                            // Entering a nested 3D context below a flat
+                            // perspective container inside an outer 3D context:
+                            // `base.flatten() * in_plane * matrix` preserves
+                            // the exact outer 2D projection while keeping the
+                            // nested context's internal Z unflattened.
+                            ResolvedTransform {
+                                to_root: base_to_root.flatten().then(&in_plane).then(&node.matrix),
+                                plane_anchor: None,
+                            }
+                        } else {
+                            let combined = in_plane.then(&node.matrix);
+                            let to_root = base_to_root.then(&combined.flatten());
+                            ResolvedTransform {
+                                to_root,
+                                plane_anchor: Some((base_to_root, combined)),
+                            }
                         }
                     } else {
                         ResolvedTransform {
@@ -674,6 +691,9 @@ pub(crate) enum NodeRole {
     /// How far a sticky box sticks.
     StickyTranslation,
     Transform,
+    /// Own-plane `backface-visibility: hidden` node on a `preserve-3d`
+    /// element so hiding its own plane does not cull 3D-participating children.
+    BackfaceSelf,
     Perspective,
     Effect,
     /// Hidden by layout.

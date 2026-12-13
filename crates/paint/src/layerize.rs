@@ -302,7 +302,10 @@ fn composited_perspective_of(
         let mut promoted = None;
         let mut flattened_since_current = false;
         for &node in chain.iter().rev() {
-            if trees.transform[node.0].flattens_inherited_transform {
+            let n = &trees.transform[node.0];
+            let entering_3d_context = n.sorting_context_id != 0
+                && n.sorting_context_id != trees.transform[current.0].sorting_context_id;
+            if n.flattens_inherited_transform {
                 flattened_since_current = true;
             }
             let Some(rel) = trees.to_ancestor(node, current) else {
@@ -314,7 +317,13 @@ fn composited_perspective_of(
                 && to_root[current.0].has_perspective()
                 && !flattened_since_current
                 && has_z_output;
-            if (needs_projective || needs_3d_under_persp_layer)
+            // Inside a 3D rendering context (`sorting_context_id != 0`), promote
+            // the context's base plane and every descendant that moves onto a
+            // distinct 3D plane (`has_z_output`; descendants flattened onto a
+            // flat leaf already have `has_z_output == false` via `to_ancestor`),
+            // keeping coplanar 2D descendants merged in the same layer.
+            let needs_3d_plane = entering_3d_context || (n.sorting_context_id != 0 && has_z_output);
+            if (needs_projective || needs_3d_under_persp_layer || needs_3d_plane)
                 && !backface_culled[node.0]
                 && !singular[node.0]
                 && to_root[node.0].has_invertible_2d_projection()
@@ -686,6 +695,10 @@ pub enum CompositedEffect {
     /// mask layer of its paths last in it (`kClipPath`, Blink's
     /// `EmitClipMaskLayer`).
     ClipPath(ClipNodeId),
+    /// A render surface flattening a nested 3D rendering context onto its
+    /// enclosing flat leaf's 3D plane (`transform`) inside an outer 3D
+    /// rendering context, with `clip` applied outside the flattened surface.
+    Flatten3d(TransformNodeId, ClipNodeId),
 }
 
 /// For each of `layers`, the effects the compositor draws it in, the
@@ -782,17 +795,55 @@ fn layer_effects(
         .collect();
     // Each rounded clip but the innermost, on a render surface's quad.
     let outer_rounded = rounded.split_last().map_or(&[][..], |(_, outer)| outer);
+    let layer_space = layer.transform(trees);
+    // Collect any flat-leaf boundaries between distinct non-zero 3D rendering
+    // contexts along `layer_space`'s ancestor chain (outermost first) so nested
+    // 3D contexts flatten into a render surface on their parent leaf's plane.
+    let mut flatten_boundaries: Vec<(TransformNodeId, ClipNodeId)> = Vec::new();
+    let mut cur = layer_space;
+    while let Some(parent) = trees.transform[cur.0].parent {
+        let cur_ctx = trees.transform[cur.0].sorting_context_id;
+        let parent_ctx = trees.transform[parent.0].sorting_context_id;
+        if cur_ctx != 0 && parent_ctx != 0 && cur_ctx != parent_ctx {
+            // If `parent` is a flattening `perspective` node on a flat leaf
+            // inside the outer 3D context, anchor the `Flatten3d` render
+            // surface on `parent`'s parent so the perspective matrix stays
+            // inside the flattened nested 3D pass.
+            let surface_transform = if trees.transform[parent.0].flattens_inherited_transform
+                && trees.transform[parent.0].matrix.has_perspective()
+                && let Some(grandparent) = trees.transform[parent.0].parent
+                && trees.transform[grandparent.0].sorting_context_id == parent_ctx
+            {
+                grandparent
+            } else {
+                parent
+            };
+            let outer_clip =
+                outer_clip_for_perspective(trees, layer.clip(trees), surface_transform);
+            flatten_boundaries.push((surface_transform, outer_clip));
+        }
+        cur = parent;
+    }
+    flatten_boundaries.reverse();
     // Each handed effect after its clip, those at the root's first; a
     // synthesized rounded one right after its clip, around the effects
     // there.
     let mut items: Vec<Around> = Vec::new();
     let mut next = effects.iter().peekable();
+    let mut next_flatten = flatten_boundaries.iter().peekable();
     while let Some(&&effect) = next.peek() {
         if grouped[effect.0] != ClipNodeId(0) {
             break;
         }
         items.push(Around::Effect(effect_entry(effect)));
         next.next();
+    }
+    while let Some(&&(flat_t, flat_c)) = next_flatten.peek() {
+        if flat_c != ClipNodeId(0) {
+            break;
+        }
+        items.push(Around::Effect(CompositedEffect::Flatten3d(flat_t, flat_c)));
+        next_flatten.next();
     }
     for &clip in &clips {
         items.push(Around::Clip(clip));
@@ -809,11 +860,21 @@ fn layer_effects(
             items.push(Around::Effect(effect_entry(effect)));
             next.next();
         }
+        while let Some(&&(flat_t, flat_c)) = next_flatten.peek() {
+            if flat_c != clip {
+                break;
+            }
+            items.push(Around::Effect(CompositedEffect::Flatten3d(flat_t, flat_c)));
+            next_flatten.next();
+        }
     }
     // Any whose clip isn't around the layer's (none: it is around all in
     // the effect): innermost.
     for &effect in next {
         items.push(Around::Effect(effect_entry(effect)));
+    }
+    for &(flat_t, flat_c) in next_flatten {
+        items.push(Around::Effect(CompositedEffect::Flatten3d(flat_t, flat_c)));
     }
     let space_of = |effect: CompositedEffect| match effect {
         CompositedEffect::Effect(e) | CompositedEffect::BackdropRoot(e) => {
@@ -822,6 +883,7 @@ fn layer_effects(
         CompositedEffect::AxisAlignment(c)
         | CompositedEffect::RoundedCorner(c)
         | CompositedEffect::ClipPath(c) => trees.clip[c.0].transform,
+        CompositedEffect::Flatten3d(t, _) => t,
     };
     // A render surface sure to be one: a synthesized effect's, a filter's, a
     // backdrop-filter's, or a promoted Backdrop Root's (an opacity's alone the
@@ -834,9 +896,9 @@ fn layer_effects(
         CompositedEffect::BackdropRoot(_)
         | CompositedEffect::AxisAlignment(_)
         | CompositedEffect::RoundedCorner(_)
-        | CompositedEffect::ClipPath(_) => true,
+        | CompositedEffect::ClipPath(_)
+        | CompositedEffect::Flatten3d(_, _) => true,
     };
-    let layer_space = layer.transform(trees);
     // Until no clip needs an effect of its own space: one synthesized
     // changes what is drawn into it and what bears it, outside and inside.
     loop {

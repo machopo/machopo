@@ -1,0 +1,29 @@
+# CSS `transform-style: preserve-3d`: a 6-face 3D cube sorts faces by depth and
+# routes clicks to the visible face before and after rotation; two intersecting
+# opaque X-planes split cleanly through their intersection line and route clicks
+# on the left half to the earlier-painted front red plane and on the right half
+# to the green plane; and applying `opacity: 0.99` flattens translucent
+# intersecting planes while keeping `getComputedStyle().transformStyle` equal to
+# `"preserve-3d"`.
+window size=800x600
+navigate pages/preserve-3d.html
+wait-loaded
+screenshot initial
+click #face-front
+wait-text #note "Hit Front."
+click #left-probe
+wait-text #note "Hit Red Left."
+click #right-probe
+wait-text #note "Hit Green Right."
+capture before-spin
+click #spin-cube
+wait-text #note "Spun cube."
+expect-differs before-spin #cube-panel
+screenshot rotated
+click #face-back
+wait-text #note "Hit Back."
+capture before-flatten
+click #toggle-flatten
+wait-text #note "Flattened (computed: preserve-3d)."
+expect-differs before-flatten #alpha-panel
+screenshot flattened

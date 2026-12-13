@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>CSS preserve-3d and BSP Intersecting Planes</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    font-family: sans-serif;
+    background: #f8fafc;
+    color: #0f172a;
+  }
+  .row {
+    display: flex;
+    gap: 20px;
+    padding: 24px;
+    align-items: flex-start;
+  }
+  .panel {
+    width: 230px;
+    height: 220px;
+    border: 1px solid #cbd5e1;
+    border-radius: 12px;
+    background: #ffffff;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    perspective: 500px;
+    perspective-origin: 50% 50%;
+    position: relative;
+  }
+  .label {
+    position: absolute;
+    top: 8px;
+    left: 12px;
+    font-size: 13px;
+    font-weight: 700;
+    color: #475569;
+  }
+  /* 1. 3D Cube */
+  #cube {
+    position: relative;
+    width: 100px;
+    height: 100px;
+    transform-style: preserve-3d;
+    transform: rotateX(-24deg) rotateY(34deg);
+  }
+  #cube.spun {
+    transform: rotateX(26deg) rotateY(-142deg);
+  }
+  .face {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    font-size: 14px;
+    color: #ffffff;
+    border: 2px solid rgba(255, 255, 255, 0.75);
+    box-sizing: border-box;
+  }
+  #face-front  { background: #1a73e8; transform: translateZ(50px); }
+  #face-back   { background: #34a853; transform: rotateY(180deg) translateZ(50px); }
+  #face-right  { background: #ea4335; transform: rotateY(90deg) translateZ(50px); }
+  #face-left   { background: #fbbc04; color: #0f172a; transform: rotateY(-90deg) translateZ(50px); }
+  #face-top    { background: #9334e6; transform: rotateX(90deg) translateZ(50px); }
+  #face-bottom { background: #00acc1; transform: rotateX(-90deg) translateZ(50px); }
+
+  /* 2. Opaque Intersecting X-Planes (BSP split + 3D depth hit test) */
+  #x-opaque {
+    position: relative;
+    width: 150px;
+    height: 110px;
+    transform-style: preserve-3d;
+  }
+  #plane-a {
+    position: absolute;
+    inset: 0;
+    background: #dc2626;
+    transform: rotateY(45deg);
+  }
+  #plane-b {
+    position: absolute;
+    inset: 0;
+    background: #16a34a;
+    transform: rotateY(-45deg);
+  }
+  #left-probe {
+    position: absolute;
+    left: 10px;
+    top: 25px;
+    width: 48px;
+    height: 60px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 13px;
+  }
+  #right-probe {
+    position: absolute;
+    right: 10px;
+    top: 25px;
+    width: 48px;
+    height: 60px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 13px;
+  }
+
+  /* 3. Translucent Intersecting Planes + Grouping Flattening */
+  #x-alpha {
+    position: relative;
+    width: 150px;
+    height: 110px;
+    transform-style: preserve-3d;
+  }
+  #x-alpha.flattened {
+    opacity: 0.99;
+  }
+  #alpha-a {
+    position: absolute;
+    inset: 0;
+    background: rgba(26, 115, 232, 0.72);
+    transform: rotateY(42deg);
+  }
+  #alpha-b {
+    position: absolute;
+    inset: 0;
+    background: rgba(251, 188, 4, 0.78);
+    transform: rotateY(-42deg);
+  }
+
+  .controls {
+    padding: 0 24px;
+    display: flex;
+    gap: 12px;
+    align-items: center;
+  }
+  button {
+    padding: 6px 12px;
+  }
+</style>
+<body>
+  <div class="row">
+    <div class="panel" id="cube-panel">
+      <div class="label">3D Cube</div>
+      <div id="cube">
+        <div class="face" id="face-front"  onclick="note('Hit Front.')">Front</div>
+        <div class="face" id="face-back"   onclick="note('Hit Back.')">Back</div>
+        <div class="face" id="face-right"  onclick="note('Hit Right.')">Right</div>
+        <div class="face" id="face-left"   onclick="note('Hit Left.')">Left</div>
+        <div class="face" id="face-top"    onclick="note('Hit Top.')">Top</div>
+        <div class="face" id="face-bottom" onclick="note('Hit Bottom.')">Bottom</div>
+      </div>
+    </div>
+
+    <div class="panel" id="opaque-panel">
+      <div class="label">BSP Intersecting X</div>
+      <div id="x-opaque">
+        <div id="plane-a" onclick="note('Hit Red A.')">
+          <div id="left-probe" onclick="event.stopPropagation(); note('Hit Red Left.')">A</div>
+        </div>
+        <div id="plane-b" onclick="note('Hit Green B.')">
+          <div id="right-probe" onclick="event.stopPropagation(); note('Hit Green Right.')">B</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel" id="alpha-panel">
+      <div class="label">Translucent + Flatten</div>
+      <div id="x-alpha">
+        <div id="alpha-a"></div>
+        <div id="alpha-b"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="controls">
+    <button id="spin-cube" type="button" onclick="spinCube()">Spin Cube</button>
+    <button id="toggle-flatten" type="button" onclick="toggleFlatten()">Flatten Translucent</button>
+    <span id="note">Initial.</span>
+  </div>
+
+  <script>
+    function note(text) {
+      document.getElementById("note").textContent = text;
+    }
+    function spinCube() {
+      const spun = document.getElementById("cube").classList.toggle("spun");
+      note(spun ? "Spun cube." : "Reset cube.");
+    }
+    function toggleFlatten() {
+      const el = document.getElementById("x-alpha");
+      const flat = el.classList.toggle("flattened");
+      const computed = getComputedStyle(el).transformStyle;
+      note(flat ? `Flattened (computed: ${computed}).` : `Preserved (computed: ${computed}).`);
+    }
+  </script>
+</body>

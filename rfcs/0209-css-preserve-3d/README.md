@@ -1,7 +1,7 @@
 # RFC 0209：`transform-style: preserve-3d`、3D Rendering Context 與 BSP 相交平面排序切割
 
 - 開始日期：2026-12-13
-- 狀態：🚧 已排程（2026-12-13）
+- 狀態：✅ 已完成（2026-12-13）
 - 進度：`progress.md`
 - 細節：無
 
@@ -85,20 +85,17 @@
 - **`layout::geometry`（`crates/layout/src/geometry.rs`）**：
   - `Space` 攜帶 `flatten_inherited: bool`：當 `fragment.style.preserves_3d()` 為真時，`contents.flatten_inherited = false`，使 `getBoundingClientRect()`／`getClientRects()`／`box_quads()` 與 `paint` 的 4×4 累積矩陣完全一致（包含 `preserve-3d` 疊加旋轉、透視與 grouping property 壓平）。
 - **`paint::PropertyTrees`（`crates/paint/src/property_trees.rs`、`crates/paint/src/lib.rs`）**：
-  - `TransformNode` 新增 `sorting_context_id: u32`（`0` 表示無 3D sorting context）。
-  - `PrePaint::walk` 的 `WalkInputs` 新增 `sorting_context_id: u32` 保護增量快取；在 `preserve-3d` 容器或其未壓平子元素上即使沒有自身 `transform`，只要位於 `sorting_context_id != 0` 且與父節點分屬不同堆疊層／3D 平面時，確保其 `TransformNode` 攜帶正確的 `flattens_inherited_transform` 與 `sorting_context_id`。
-  - **2026-12-13 規劃細節（`backface-visibility: hidden` 在 `preserve-3d` 中）**：WPT `backface-visibility-hidden-*.html` 與 `transform3d-backface-visibility-*.html` 驗證背面判斷須針對元素在 3D rendering context 根（或螢幕）空間中的完整 4×4 累積矩陣進行，且父設 `preserve-3d`、子設 `backface-visibility: hidden` 時可讓正反兩面各自顯示。
+  - `TransformNode` 新增 `sorting_context_id: u32`（`0` 表示無 3D sorting context）；`PrePaint::walk` 的 `WalkInputs` 納入 `sorting_context_id` 與獨立的 `extends_3d_context: bool`（與矩陣壓平旗標 `flatten_inherited` 分離，確保平葉 `perspective` 內的 `preserve-3d` 子元素仍建立新的巢狀 `sorting_context_id`）。
+  - **平葉平面錨點與 `backface-visibility` 邊界**：位於 3D rendering context 內的平葉後代透過 `plane_anchor` 壓平於平葉自身的 3D 平面（`base * in_plane.flatten()`），並在進入下層巢狀 3D context 時以 `base.flatten() * in_plane * local` 保持外層 2D 投影一致同時保留內層 Z 深度；`preserve-3d` 元素自身設有 `backface-visibility: hidden` 時，以獨立 `NodeRole::BackfaceSelf` 僅隱藏自身平面而不裁切其 3D 子元素（CSS Transforms 2 §5）。
 
 ### 3. 3D 平面分層與 Compositor 串接（`crates/paint/src/layerize.rs`、`crates/compositor/`）
 
 - **按 3D 平面分層（`paint::layerize`）**：
-  - 在 `PendingLayer` 中延伸既有 `perspective: Option<TransformNodeId>` 為支援 `preserve-3d` 獨立平面（或新增 `sorting_context_id: u32` 與 `transform_plane: Option<TransformNodeId>`）：
-    - 凡 `sorting_context_id != 0` 的 chunk，找出其所屬 3D 平面節點（最內層具自身變換或建立獨立 3D 平面之 `TransformNode`），不同 3D 平面拆為不同 `PendingLayer`，同一平面內的純 2D 內容仍維持單一 layer。
-    - 位於 3D context 內、但帶有 `opacity < 1`／`filter`／`clip-path`／`overflow` 裁切的葉元素，依 grouping property 規則已壓平，走獨立 `RenderSurface` 壓平成單一 2D 紋理後，將該 `CompositorRenderPassDrawQuad` 掛上外層的 `sorting_context_id` 參與 3D 排序。
+  - `composited_perspective_of` 在進入新的非零 `sorting_context_id` 或於同一 3D context 內出現非零 Z 輸出（`has_z_output`）時升級為獨立 `PendingLayer`，同一 3D 平面內的純 2D 內容維持合層。
+  - 巢狀 3D rendering context 透過合成 `CompositedEffect::Flatten3d(TransformNodeId, ClipNodeId)`（若邊界父節點為平葉 `perspective` 節點則向上錨定至外層平葉，讓透視保留在壓平 surface 內）在 compositor 建立 `RenderSurfaceReason::Flatten3d`；具 grouping property 的葉元素亦先壓平於獨立 `RenderSurface` 後，再將輸出 quad 掛上外層 `sorting_context_id` 參與 3D 排序。
 - **`compositor`（`crates/compositor/src/property_trees.rs`、`layer_tree_host_impl.rs`）**：
-  - `compositor::TransformNode` 新增 `sorting_context_id: u32`。
-  - `draw_layer`／`draw_surface` 輸出 `SharedQuadState` 時寫入 `sorting_context_id`；`build_hit_test_data` 輸出 `HitTestRegion` 時同步寫入 `sorting_context_id`。
-  - 同一 3D sorting context 內若某 layer 因多 tile 拆成多個 `TileDrawQuad`，全部 tile 共用同一 `SharedQuadState`（同一 3D 平面與 `sorting_context_id`），在 BSP 裡視為共面零切割且維持內部 tile 邊緣不開 AA（`NO_EDGE`）。
+  - `compositor::TransformNode` 新增 `sorting_context_id: u32` 並共用與 `paint` 相同的 `step_transform` 平面錨點公式；`RenderSurfaceReason` 新增 `Flatten3d`。
+  - `draw_layer`／`draw_surface` 僅於 `layer_ctx != target_ctx` 時寫出非零 `sorting_context_id`（避免同 context surface 內的 `DstIn` mask 亂序），並同步於 `build_hit_test_data` 寫入 `HitTestRegion::sorting_context_id`；`paint::remote_frame_hit_test_ask` 於同 3D context 內持續檢查重疊的先繪兄弟以防 3D 前方遮擋漏標 `ASK`。
 
 ### 4. `protocol::viz` 與 Viz `DrawPolygon` + `BspTree` 繪製
 
@@ -187,7 +184,7 @@
 
 ## 待決定
 
-核心設計決定已全部確認；各階段實作細節若有跨模組取捨，將於進入該階段前單獨確認。
+無（已於 2026-12-13 全數完成，驗收結果見 `progress.md`）。
 
 ## 之後的可能
 

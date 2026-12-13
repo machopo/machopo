@@ -1104,6 +1104,71 @@
         });
       })();
     </script>
+    <div class="script" id="preserve-3d-demo">
+      <p>CSS <code>transform-style: preserve-3d</code> (3D rendering contexts, BSP intersecting
+         plane splitting, depth-sorted hit testing, and grouping-property flattening): spin the
+         3D cube, click a visible face, or toggle flattening on the intersecting translucent X
+         planes.</p>
+      <div style="display:flex;gap:28px;align-items:center;flex-wrap:wrap">
+        <div style="perspective:480px;width:140px;height:140px;display:flex;align-items:center;justify-content:center;border:1px solid #cbd5e1;border-radius:12px;background:#f8fafc">
+          <div id="p3d-cube" style="position:relative;width:84px;height:84px;transform-style:preserve-3d;transform:rotateX(-22deg) rotateY(34deg);transition:transform 350ms">
+            <div data-face="Front" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff;background:rgba(26,115,232,0.92);border:1px solid rgba(255,255,255,0.5);transform:translateZ(42px)">Front</div>
+            <div data-face="Back" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff;background:rgba(52,168,83,0.92);border:1px solid rgba(255,255,255,0.5);transform:rotateY(180deg) translateZ(42px)">Back</div>
+            <div data-face="Right" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff;background:rgba(234,67,53,0.92);border:1px solid rgba(255,255,255,0.5);transform:rotateY(90deg) translateZ(42px)">Right</div>
+            <div data-face="Left" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-weight:700;color:#202124;background:rgba(251,188,4,0.92);border:1px solid rgba(255,255,255,0.5);transform:rotateY(-90deg) translateZ(42px)">Left</div>
+            <div data-face="Top" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff;background:rgba(147,52,230,0.92);border:1px solid rgba(255,255,255,0.5);transform:rotateX(90deg) translateZ(42px)">Top</div>
+            <div data-face="Bottom" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff;background:rgba(0,172,193,0.92);border:1px solid rgba(255,255,255,0.5);transform:rotateX(-90deg) translateZ(42px)">Bottom</div>
+          </div>
+        </div>
+        <div style="perspective:480px;width:160px;height:140px;display:flex;align-items:center;justify-content:center;border:1px solid #cbd5e1;border-radius:12px;background:#f8fafc">
+          <div id="p3d-x" style="position:relative;width:120px;height:90px;transform-style:preserve-3d">
+            <div data-face="Coral plane" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:flex-start;padding-left:10px;box-sizing:border-box;font-weight:700;color:#fff;background:rgba(234,67,53,0.78);transform:rotateY(42deg)">Coral</div>
+            <div data-face="Blue plane" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:flex-end;padding-right:10px;box-sizing:border-box;font-weight:700;color:#fff;background:rgba(26,115,232,0.78);transform:rotateY(-42deg)">Blue</div>
+          </div>
+        </div>
+        <div>
+          <p style="margin:0 0 8px 0">
+            <button id="p3d-spin" type="button">Rotate cube</button>
+            <button id="p3d-style" type="button">Toggle flat</button>
+          </p>
+          <p id="p3d-note" style="margin:0">preserve-3d active; click a 3D face.</p>
+        </div>
+      </div>
+    </div>
+    <script>
+      (() => {
+        const cube = document.getElementById("p3d-cube");
+        const xScene = document.getElementById("p3d-x");
+        const note = document.getElementById("p3d-note");
+        const views = [
+          "rotateX(-22deg) rotateY(34deg)",
+          "rotateX(26deg) rotateY(-142deg)",
+          "rotateX(-32deg) rotateY(128deg)",
+        ];
+        let viewIdx = 0;
+        let flat = false;
+        document.getElementById("p3d-spin").addEventListener("click", () => {
+          viewIdx = (viewIdx + 1) % views.length;
+          cube.style.transform = views[viewIdx];
+          note.textContent = `Cube view ${viewIdx + 1}.`;
+        });
+        document.getElementById("p3d-style").addEventListener("click", () => {
+          flat = !flat;
+          const style = flat ? "flat" : "preserve-3d";
+          cube.style.transformStyle = style;
+          xScene.style.transformStyle = style;
+          note.textContent = `transform-style: ${getComputedStyle(cube).transformStyle}.`;
+        });
+        for (const host of [cube, xScene]) {
+          host.addEventListener("click", (event) => {
+            const face = event.target.getAttribute && event.target.getAttribute("data-face");
+            if (face) {
+              note.textContent = `Clicked ${face}.`;
+            }
+          });
+        }
+      })();
+    </script>
     <div class="script" id="idb-demo">
       <p><code>IndexedDB</code> (keys, ranges, and origin isolation): click a button to compare
          keys with <code>indexedDB.cmp()</code> and <code>IDBKeyRange.bound()</code>, or verify

@@ -2461,3 +2461,213 @@ fn identity_transform_under_perspective_preserves_subpixel_snapping() {
         matrices(&dl_t)
     );
 }
+
+#[test]
+fn preserve_3d_layerizes_distinct_planes_merges_coplanar_and_flattens_nested_3d() {
+    // 1. Inside `preserve-3d` (even without `perspective`), distinct 3D planes
+    // (`z = 0`, `translateZ(-20px)`, `rotateY(45deg)`) promote to separate
+    // layers sharing the same non-zero `sorting_context_id`, while coplanar
+    // 2D content inside one plane stays merged into a single layer.
+    let p = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='transform-style: preserve-3d; width: 100px; height: 100px; background: gray'>
+           <div style='width: 40px; height: 40px; background: red; transform: translateZ(-20px)'>
+             <div style='width: 10px; height: 10px; background: pink'></div>
+             <div style='width: 10px; height: 10px; background: white; transform: translate(5px, 5px) rotate(15deg)'></div>
+           </div>
+           <div style='width: 40px; height: 40px; background: green; transform: rotateY(45deg)'></div>
+         </div>",
+    );
+    let layers = paint::layerize(&p.artifact, &p.pre.trees, VIEWPORT, crate::MAX_TEXTURE_SIZE);
+    let planes: Vec<&PendingLayer> = layers.iter().filter(|l| l.perspective.is_some()).collect();
+    assert_eq!(
+        planes.len(),
+        3,
+        "expected exactly 3 3D planes (base z=0, translateZ(-20), rotateY(45)); coplanar 2D children must stay merged: {planes:?}"
+    );
+    let ctx_ids: Vec<u32> = planes
+        .iter()
+        .map(|l| p.pre.trees.transform[l.transform(&p.pre.trees).0].sorting_context_id)
+        .collect();
+    assert_ne!(ctx_ids[0], 0);
+    assert_eq!(ctx_ids[0], ctx_ids[1]);
+    assert_eq!(ctx_ids[1], ctx_ids[2]);
+
+    // 2. Grouping property (`filter`) on a flat leaf inside `preserve-3d`
+    // flattens its 3D descendant onto its own plane and hands the filter to
+    // the compositor.
+    let grouped = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='transform-style: preserve-3d'>
+           <div style='transform-style: preserve-3d; filter: blur(2px); transform: translateZ(10px); width: 60px; height: 60px; background: blue'>
+             <div style='width: 20px; height: 20px; background: yellow; transform: translateZ(30px)'></div>
+           </div>
+         </div>",
+    );
+    let glayers = paint::layerize(
+        &grouped.artifact,
+        &grouped.pre.trees,
+        VIEWPORT,
+        crate::MAX_TEXTURE_SIZE,
+    );
+    let gplanes: Vec<&PendingLayer> = glayers.iter().filter(|l| l.perspective.is_some()).collect();
+    assert_eq!(
+        gplanes.len(),
+        1,
+        "filter-flattened leaf and its translateZ child stay on one plane: {gplanes:?}"
+    );
+    assert_ne!(gplanes[0].effect, EffectNodeId(0));
+    assert!(
+        grouped.pre.trees.effect[gplanes[0].effect.0]
+            .filter
+            .is_some()
+    );
+
+    // 3. Nested `preserve-3d` context inside a flat leaf synthesizes
+    // `CompositedEffect::Flatten3d` on the enclosing flat leaf's transform.
+    let nested = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='transform-style: preserve-3d; transform: rotateY(30deg)'>
+           <div style='transform: translateZ(20px)'>
+             <div style='transform-style: preserve-3d'>
+               <div style='width: 30px; height: 30px; background: red; transform: translateZ(-10px)'></div>
+               <div style='width: 30px; height: 30px; background: green; transform: translateZ(10px)'></div>
+             </div>
+           </div>
+         </div>",
+    );
+    let nlayers = paint::layerize(
+        &nested.artifact,
+        &nested.pre.trees,
+        VIEWPORT,
+        crate::MAX_TEXTURE_SIZE,
+    );
+    let neffects = paint::composited_effects(&nested.pre.trees, &nlayers);
+    let flatten_layers: Vec<usize> = neffects
+        .iter()
+        .enumerate()
+        .filter(|(_, chain)| {
+            chain
+                .iter()
+                .any(|e| matches!(e, paint::CompositedEffect::Flatten3d(_, _)))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        flatten_layers.len(),
+        2,
+        "both inner 3D planes must share a Flatten3d render surface boundary: {neffects:?}"
+    );
+    assert_eq!(neffects[flatten_layers[0]], neffects[flatten_layers[1]]);
+
+    // 4. `backface-visibility: hidden` on a `preserve-3d` container rotated
+    // 180deg hides its own plane while keeping its 3D-participating child
+    // visible and promoted.
+    let bf_p3d = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='width: 100px; height: 100px; background: red; transform: rotateY(180deg); backface-visibility: hidden; transform-style: preserve-3d'>
+           <div style='width: 100px; height: 100px; background: green'></div>
+         </div>",
+    );
+    let bf_to_root = bf_p3d.pre.trees.to_root();
+    let bf_culled = bf_p3d.pre.trees.backface_culled(&bf_to_root);
+    let bf_layers = paint::layerize(
+        &bf_p3d.artifact,
+        &bf_p3d.pre.trees,
+        VIEWPORT,
+        crate::MAX_TEXTURE_SIZE,
+    );
+    let draws_color = |color: gfx::Color| {
+        bf_layers.iter().any(|l| {
+            let t = l.transform(&bf_p3d.pre.trees);
+            !bf_culled[t.0]
+                && l.display_list(&bf_p3d.artifact, &bf_p3d.pre.trees)
+                    .ops()
+                    .iter()
+                    .any(|op| {
+                        matches!(
+                            op,
+                            compositor_paint::PaintOp::DrawRect { flags, .. }
+                                if flags.color == color
+                        )
+                    })
+        })
+    };
+    assert!(
+        draws_color(gfx::Color::rgb(0, 128, 0)),
+        "child of backface-hidden preserve-3d container must stay visible"
+    );
+    assert!(
+        !draws_color(gfx::Color::rgb(255, 0, 0)),
+        "backface-hidden preserve-3d container's own background must stay culled"
+    );
+
+    // 5. Nested `preserve-3d` inside a flat `perspective` leaf starts a new
+    // `sorting_context_id` and anchors `Flatten3d` on the outer flat leaf's
+    // transform so the perspective stays inside the flattened pass.
+    let nested_persp = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='transform-style: preserve-3d; transform: rotateY(20deg)'>
+           <div style='transform: translateZ(20px); perspective: 500px'>
+             <div style='transform-style: preserve-3d; transform: rotateY(-15deg)'>
+               <div style='width: 40px; height: 40px; background: red; transform: translateZ(-10px)'></div>
+               <div style='width: 40px; height: 40px; background: green; transform: translateZ(10px)'></div>
+             </div>
+           </div>
+         </div>",
+    );
+    let np_layers = paint::layerize(
+        &nested_persp.artifact,
+        &nested_persp.pre.trees,
+        VIEWPORT,
+        crate::MAX_TEXTURE_SIZE,
+    );
+    let np_effects = paint::composited_effects(&nested_persp.pre.trees, &np_layers);
+    let np_flat_transforms: Vec<TransformNodeId> = np_effects
+        .iter()
+        .flatten()
+        .filter_map(|e| match *e {
+            paint::CompositedEffect::Flatten3d(t, _) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        np_flat_transforms.len(),
+        2,
+        "both nested 3D planes under flat perspective must flatten via Flatten3d: {np_effects:?}"
+    );
+    assert!(
+        !nested_persp.pre.trees.transform[np_flat_transforms[0].0]
+            .matrix
+            .has_perspective(),
+        "Flatten3d must anchor above the flattening perspective node so perspective applies inside the surface"
+    );
+
+    // 6. Inside `preserve-3d`, an earlier-painted overlapping sibling can sit
+    // in front of a remote `<iframe>` in 3D, so `remote_frame_hit_test_ask`
+    // must mark the iframe `ASK`; outside `preserve-3d` it stays fast-path.
+    let (rf_3d, _) = paint_remote_frames(
+        "<style>html, body { margin: 0 }</style>
+         <div style='position: relative; width: 100px; height: 100px; transform-style: preserve-3d'>
+           <div style='position: absolute; inset: 0; background: red; transform: translateZ(20px)'></div>
+           <iframe id='rf3d' style='position: absolute; inset: 0; width: 100px; height: 100px; border: 0'></iframe>
+         </div>",
+        &[("rf3d", paint::RemoteFramePaint::Live)],
+    );
+    assert!(
+        remote_ask_of(&rf_3d).contains(&rf_3d.ids["rf3d"]),
+        "earlier-painted sibling in same 3D rendering context must force ASK on remote iframe"
+    );
+    let (rf_2d, _) = paint_remote_frames(
+        "<style>html, body { margin: 0 }</style>
+         <div style='position: relative; width: 100px; height: 100px'>
+           <div style='position: absolute; inset: 0; background: red'></div>
+           <iframe id='rf2d' style='position: absolute; inset: 0; width: 100px; height: 100px; border: 0'></iframe>
+         </div>",
+        &[("rf2d", paint::RemoteFramePaint::Live)],
+    );
+    assert!(
+        !remote_ask_of(&rf_2d).contains(&rf_2d.ids["rf2d"]),
+        "earlier-painted sibling outside 3D context must not force ASK"
+    );
+}

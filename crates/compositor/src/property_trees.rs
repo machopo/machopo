@@ -76,6 +76,9 @@ pub enum RenderSurfaceReason {
     /// `clip`, whose bounds the render surface's quad is cut to, its paths
     /// a mask layer's, drawn last in it.
     ClipPath,
+    /// Flattens a nested 3D rendering context onto its enclosing flat leaf's
+    /// 3D plane inside an outer 3D rendering context.
+    Flatten3d,
 }
 
 /// `cc::EffectNode`: a group of layers drawn as one, faded by `opacity`,
@@ -129,6 +132,9 @@ pub struct TransformNode {
     /// Whether this node flattens its inherited 4×4 transform before
     /// pre-multiplying `matrix` (`cc::TransformNode::flattens_inherited_transform`).
     pub flattens_inherited_transform: bool,
+    /// Non-zero 3D rendering context id (`transform-style: preserve-3d`),
+    /// matching `paint::TransformNode::sorting_context_id` (`cc::TransformNode::sorting_context_id`).
+    pub sorting_context_id: u32,
     /// Whether this node hides its content when its accumulated 4×4 transform
     /// faces away from the viewer (`backface-visibility: hidden`).
     pub backface_hidden: bool,
@@ -149,6 +155,7 @@ impl Default for TransformNode {
             parent: None,
             matrix: Transform::IDENTITY,
             flattens_inherited_transform: true,
+            sorting_context_id: 0,
             backface_hidden: false,
             scroll: None,
             sticky: None,
@@ -397,7 +404,43 @@ impl PropertyTrees {
     /// What maps `node`'s space into the document's, CSS px, each
     /// container scrolled by its offset in `offsets` and each sticky box
     /// stuck (cc's `TransformTree::ToScreen`, before the device scale):
-    /// those drawn. Honors each node's `flattens_inherited_transform`.
+    /// those drawn. Honors each node's `flattens_inherited_transform` and
+    /// anchors flattened descendants onto their enclosing flat leaf's 3D
+    /// plane when inside an outer 3D rendering context (matching
+    /// Advances `(to, anchor)` across one transform node `n` with `local`
+    /// matrix, matching `paint::PropertyTrees::resolve_transforms`.
+    fn step_transform(
+        to: &mut Transform,
+        anchor: &mut Option<(Transform, Transform)>,
+        local: Transform,
+        flatten: bool,
+        sorting_context_id: u32,
+        parent_ctx: u32,
+    ) {
+        if flatten {
+            if sorting_context_id != 0 && sorting_context_id == parent_ctx {
+                let base = *to;
+                *to = base.then(&local.flatten());
+                *anchor = Some((base, local));
+            } else {
+                *to = to.flatten().then(&local);
+                *anchor = None;
+            }
+        } else if let Some((base, in_plane)) = *anchor {
+            if sorting_context_id != 0 && sorting_context_id != parent_ctx {
+                *to = base.flatten().then(&in_plane).then(&local);
+                *anchor = None;
+            } else {
+                let combined = in_plane.then(&local);
+                *to = base.then(&combined.flatten());
+                *anchor = Some((base, combined));
+            }
+        } else {
+            *to = to.then(&local);
+        }
+    }
+
+    /// `paint::PropertyTrees::to_root`).
     pub(crate) fn to_document(
         &self,
         mut node: TransformNodeId,
@@ -412,12 +455,21 @@ impl PropertyTrees {
             }
         }
         let mut to = Transform::IDENTITY;
+        let mut anchor: Option<(Transform, Transform)> = None;
         for id in chain.into_iter().rev() {
             let n = &self.transform[id.0];
-            if n.parent.is_some() && n.flattens_inherited_transform {
-                to = to.flatten();
-            }
-            to = to.then(&self.local_matrix(id, offsets));
+            let local = self.local_matrix(id, offsets);
+            let parent_ctx = n
+                .parent
+                .map_or(0, |p| self.transform[p.0].sorting_context_id);
+            Self::step_transform(
+                &mut to,
+                &mut anchor,
+                local,
+                n.parent.is_some() && n.flattens_inherited_transform,
+                n.sorting_context_id,
+                parent_ctx,
+            );
         }
         to
     }
@@ -435,12 +487,24 @@ impl PropertyTrees {
             }
         }
         let mut to = Transform::IDENTITY;
+        let mut anchor: Option<(Transform, Transform)> = None;
         for id in chain.into_iter().rev() {
             let n = &self.transform[id.0];
-            if n.parent.is_some() && n.flattens_inherited_transform {
-                to = to.flatten();
+            let local = self.local_matrix(id, offsets);
+            if !local.is_invertible() {
+                return true;
             }
-            to = to.then(&self.local_matrix(id, offsets));
+            let parent_ctx = n
+                .parent
+                .map_or(0, |p| self.transform[p.0].sorting_context_id);
+            Self::step_transform(
+                &mut to,
+                &mut anchor,
+                local,
+                n.parent.is_some() && n.flattens_inherited_transform,
+                n.sorting_context_id,
+                parent_ctx,
+            );
             if !to.is_invertible() {
                 return true;
             }
@@ -450,6 +514,10 @@ impl PropertyTrees {
 
     /// Whether `node` or any ancestor along its chain has
     /// `backface-visibility: hidden` while facing away from the viewer.
+    ///
+    /// For a node inside the flattened subtree of a flat leaf in an outer 3D
+    /// context, only transforms within its own flattened rendering context
+    /// affect its `backface-visibility` (CSS Transforms 2 §4.3).
     pub(crate) fn is_backface_culled(
         &self,
         mut node: TransformNodeId,
@@ -464,13 +532,23 @@ impl PropertyTrees {
             }
         }
         let mut to = Transform::IDENTITY;
+        let mut anchor: Option<(Transform, Transform)> = None;
         for id in chain.into_iter().rev() {
             let n = &self.transform[id.0];
-            if n.parent.is_some() && n.flattens_inherited_transform {
-                to = to.flatten();
-            }
-            to = to.then(&self.local_matrix(id, offsets));
-            if n.backface_hidden && to.is_back_face_visible() {
+            let local = self.local_matrix(id, offsets);
+            let parent_ctx = n
+                .parent
+                .map_or(0, |p| self.transform[p.0].sorting_context_id);
+            Self::step_transform(
+                &mut to,
+                &mut anchor,
+                local,
+                n.parent.is_some() && n.flattens_inherited_transform,
+                n.sorting_context_id,
+                parent_ctx,
+            );
+            let backface_matrix = anchor.map_or(to, |(_, in_plane)| in_plane);
+            if n.backface_hidden && backface_matrix.is_back_face_visible() {
                 return true;
             }
         }
@@ -495,12 +573,21 @@ impl PropertyTrees {
             node = self.transform[node.0].parent?;
         }
         let mut to = Transform::IDENTITY;
+        let mut anchor: Option<(Transform, Transform)> = None;
         for id in chain.into_iter().rev() {
             let n = &self.transform[id.0];
-            if n.flattens_inherited_transform {
-                to = to.flatten();
-            }
-            to = to.then(&self.local_matrix(id, offsets));
+            let local = self.local_matrix(id, offsets);
+            let parent_ctx = n
+                .parent
+                .map_or(0, |p| self.transform[p.0].sorting_context_id);
+            Self::step_transform(
+                &mut to,
+                &mut anchor,
+                local,
+                n.flattens_inherited_transform,
+                n.sorting_context_id,
+                parent_ctx,
+            );
         }
         Some(to)
     }

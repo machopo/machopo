@@ -669,6 +669,7 @@ impl<'a> PropertyTreeManager<'a> {
             parent: Some(parent),
             matrix: node.matrix,
             flattens_inherited_transform: node.flattens_inherited_transform,
+            sorting_context_id: node.sorting_context_id,
             backface_hidden: node.backface_hidden,
             scroll: self.scrolls.get(&id).copied(),
             sticky,
@@ -769,6 +770,18 @@ impl<'a> PropertyTreeManager<'a> {
                     backdrop_filter: None,
                     backdrop_filter_bounds: None,
                     render_surface_reason: Some(RenderSurfaceReason::RoundedCorner),
+                },
+                // Flattens a nested 3D rendering context onto its enclosing flat
+                // leaf's 3D plane inside an outer 3D rendering context.
+                paint::CompositedEffect::Flatten3d(transform, clip) => EffectNode {
+                    parent: Some(parent),
+                    transform: self.transform(transform),
+                    clip: self.clip(clip),
+                    opacity: 1.0,
+                    filter: None,
+                    backdrop_filter: None,
+                    backdrop_filter_bounds: None,
+                    render_surface_reason: Some(RenderSurfaceReason::Flatten3d),
                 },
             };
             let id = EffectNodeId(self.out.effect.len());
@@ -1789,5 +1802,44 @@ mod tests {
         assert!(Arc::ptr_eq(&card2.display_list, &card1.display_list));
         let node2 = &trees2.transform[card2.properties.transform.0];
         assert_ne!(node1.matrix, node2.matrix);
+    }
+
+    #[test]
+    fn preserve_3d_transfers_sorting_context_id_and_flatten3d_reason() {
+        let html = "<style>html, body { margin: 0 }</style>
+            <div style='transform-style: preserve-3d; transform: rotateY(30deg)'>
+              <div style='transform: translateZ(20px)'>
+                <div style='transform-style: preserve-3d'>
+                  <div style='width: 40px; height: 40px; background: red; transform: translateZ(-10px)'></div>
+                  <div style='width: 40px; height: 40px; background: green; transform: translateZ(10px)'></div>
+                </div>
+              </div>
+            </div>";
+        let mut compositor = PaintArtifactCompositor::default();
+        let (layers, trees) = compose(&mut compositor, html);
+        let non_zero_ctxs: Vec<u32> = trees
+            .transform
+            .iter()
+            .map(|n| n.sorting_context_id)
+            .filter(|&id| id != 0)
+            .collect();
+        assert!(
+            !non_zero_ctxs.is_empty(),
+            "compositor transform tree must copy non-zero sorting_context_id"
+        );
+        assert!(
+            trees
+                .effect
+                .iter()
+                .any(|e| e.render_surface_reason == Some(RenderSurfaceReason::Flatten3d)),
+            "nested preserve-3d must map CompositedEffect::Flatten3d to RenderSurfaceReason::Flatten3d"
+        );
+        let picture_ctxs: Vec<u32> = layers
+            .iter()
+            .map(|p| trees.transform[p.properties.transform.0].sorting_context_id)
+            .filter(|&id| id != 0)
+            .collect();
+        assert_eq!(picture_ctxs.len(), 2);
+        assert_eq!(picture_ctxs[0], picture_ctxs[1]);
     }
 }

@@ -1708,4 +1708,34 @@ fn hit_testing_preserve_3d_depth_order_intersecting_and_flattening() {
         nested.name(paint::hit_test(&nested.view, &pre2, PointF::new(75.0, 50.0)).node),
         Some("inner_front")
     );
+
+    // 8. `backface-visibility: hidden` on a `preserve-3d` parent rotated 180deg
+    // hides the parent's own plane while keeping its visible child hittable.
+    let bf_parent = lay_out(&format!(
+        "{RESET}\
+         <div id=outer style='width: 100px; height: 100px; transform: rotateY(180deg); backface-visibility: hidden; transform-style: preserve-3d'>\
+           <div id=child style='width: 50px; height: 100px'></div>\
+         </div>"
+    ));
+    // Flipped across x = 50: `child` (local x in [0, 50]) lands on screen x in [50, 100];
+    // screen x in [0, 50] hits only `outer`, which is backface-culled.
+    assert_eq!(bf_parent.at(75.0, 50.0), Some("child"));
+    assert_ne!(bf_parent.at(25.0, 50.0), Some("outer"));
+
+    // 9. Nested `preserve-3d` under a flat `perspective` leaf starts its own 3D
+    // context and depth-sorts inner children before flattening onto the leaf.
+    let nested_persp = lay_out(&format!(
+        "{RESET}\
+         <div style='position: relative; width: 100px; height: 100px; transform-style: preserve-3d'>\
+           <div style='position: absolute; inset: 0; transform: translateZ(5px); perspective: 500px'>\
+             <div style='position: absolute; inset: 0; transform-style: preserve-3d'>\
+               <div id=inner_front style='position: absolute; inset: 0; transform: translateZ(30px)'></div>\
+               <div id=inner_back style='position: absolute; inset: 0; transform: translateZ(-30px)'></div>\
+             </div>\
+           </div>\
+           <div id=outer_front style='position: absolute; left: 0; top: 0; width: 50px; height: 100px; transform: translateZ(10px)'></div>\
+         </div>"
+    ));
+    assert_eq!(nested_persp.at(25.0, 50.0), Some("outer_front"));
+    assert_eq!(nested_persp.at(75.0, 50.0), Some("inner_front"));
 }

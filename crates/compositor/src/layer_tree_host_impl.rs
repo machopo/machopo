@@ -2107,12 +2107,17 @@ impl LayerTreeHostImpl {
             if surface.hit_test_ask {
                 flags = flags.union(HitTestFlags::ASK);
             }
+            let sorting_context_id = tree
+                .property_trees
+                .transform
+                .get(surface.properties.transform.0)
+                .map_or(0, |n| n.sorting_context_id);
             regions.push(HitTestRegion {
                 surface_range: surface.surface_range,
                 flags,
                 rect,
                 transform: to_surface,
-                sorting_context_id: 0,
+                sorting_context_id,
             });
         }
         (!regions.is_empty()).then(|| {
@@ -2743,6 +2748,25 @@ impl Drawing<'_> {
         let cut_to = |rect: RectF| cut.map_or(rect, |cut| rect.intersect(&cut));
         let clip_rect = clips.rect.map(|clip| target.rect(clip));
         let index = out.states.len();
+        let layer_ctx = tree
+            .property_trees
+            .transform
+            .get(properties.transform.0)
+            .map_or(0, |n| n.sorting_context_id);
+        let target_ctx = if group.effect == EffectNodeId::default() {
+            0
+        } else {
+            tree.property_trees
+                .effect
+                .get(group.effect.0)
+                .and_then(|e| tree.property_trees.transform.get(e.transform.0))
+                .map_or(0, |n| n.sorting_context_id)
+        };
+        let sorting_context_id = if layer_ctx != 0 && layer_ctx != target_ctx {
+            layer_ctx
+        } else {
+            0
+        };
         let state = |layer_rect: RectF| SharedQuadState {
             quad_to_target_transform: to_target,
             quad_layer_rect: Some(cut_to(layer_rect)),
@@ -2752,7 +2776,7 @@ impl Drawing<'_> {
             rounded_clip: clips.rounded.map(|r| target.rrect(r)),
             opacity: self.opacity_between(properties.effect, group.effect),
             blend_mode: properties.blend_mode,
-            sorting_context_id: 0,
+            sorting_context_id,
         };
         let layer = match layer {
             LayerImpl::Picture(layer) => layer,
@@ -3024,6 +3048,24 @@ impl Drawing<'_> {
             return None;
         }
         let clip_rect = clips.rect.map(|clip| target.rect(clip));
+        let surface_ctx = trees
+            .transform
+            .get(effect.transform.0)
+            .map_or(0, |n| n.sorting_context_id);
+        let parent_ctx = if parent.effect == EffectNodeId::default() {
+            0
+        } else {
+            trees
+                .effect
+                .get(parent.effect.0)
+                .and_then(|e| trees.transform.get(e.transform.0))
+                .map_or(0, |n| n.sorting_context_id)
+        };
+        let sorting_context_id = if surface_ctx != 0 && surface_ctx != parent_ctx {
+            surface_ctx
+        } else {
+            0
+        };
         let index = out.states.len();
         out.states.push(SharedQuadState {
             quad_to_target_transform: to_target,
@@ -3035,7 +3077,7 @@ impl Drawing<'_> {
                     .parent
                     .map_or(1.0, |p| self.opacity_between(p, parent.effect)),
             blend_mode: BlendMode::SrcOver,
-            sorting_context_id: 0,
+            sorting_context_id,
         });
         out.quads.push(DrawQuad {
             rect,
@@ -8194,5 +8236,197 @@ mod tests {
             "the render surface quad carries the 4x4 perspective into the root pass: {:?}",
             root_sqs.quad_to_target_transform,
         );
+    }
+
+    #[test]
+    fn sorting_context_id_flows_to_quads_render_surfaces_and_hit_test_regions() {
+        use crate::{
+            EffectNode, EffectNodeId, Layer, RenderSurfaceReason::Flatten3d, SurfaceLayer,
+        };
+        use gfx::Transform;
+        use protocol::viz::{EmbedToken, FrameSinkId, LocalSurfaceId, SurfaceId, SurfaceRange};
+
+        let mut trees = PropertyTrees::default();
+        // Node 1: outer 3D context (ctx = 1), rotated 30deg around Y.
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: Transform::rotate_y(30.0),
+            flattens_inherited_transform: true,
+            sorting_context_id: 1,
+            ..TransformNode::default()
+        });
+        // Node 2: flat leaf in outer ctx = 1 at translateZ(20px).
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(1)),
+            matrix: Transform::translate_3d(0.0, 0.0, 20.0),
+            flattens_inherited_transform: false,
+            sorting_context_id: 1,
+            ..TransformNode::default()
+        });
+        // Node 3: nested 3D context (ctx = 2) inside flat leaf (Node 2).
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(2)),
+            matrix: Transform::translate_3d(0.0, 0.0, 15.0),
+            flattens_inherited_transform: true,
+            sorting_context_id: 2,
+            ..TransformNode::default()
+        });
+        // Node 4: flat descendant inside flat leaf (Node 2) sharing ctx = 1.
+        // Flattens its own 3D rotation onto Node 2's 3D plane (`plane_anchor`),
+        // keeping Node 1's rotateY(30deg) Z-output intact.
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(2)),
+            matrix: Transform::rotate_y(45.0),
+            flattens_inherited_transform: true,
+            sorting_context_id: 1,
+            ..TransformNode::default()
+        });
+        let flat_to_doc = trees.to_document(TransformNodeId(4), &ScrollOffsets::default());
+        let expected_leaf_z = 20.0 * 30.0_f64.to_radians().cos();
+        assert!(
+            (flat_to_doc.0[14] - expected_leaf_z).abs() < 1e-6,
+            "flattened descendant inside 3D flat leaf must keep leaf's rotated translateZ(20px) plane: {flat_to_doc:?}"
+        );
+        // Node 5: nested 3D context (ctx = 3) below Node 4 (`plane_anchor`),
+        // verifying `step_transform` keeps the nested context's internal Z.
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(4)),
+            matrix: Transform::translate_3d(0.0, 0.0, 35.0),
+            flattens_inherited_transform: false,
+            sorting_context_id: 3,
+            ..TransformNode::default()
+        });
+        let nested_under_anchor = trees.to_document(TransformNodeId(5), &ScrollOffsets::default());
+        assert!(
+            nested_under_anchor.0[14].abs() > 20.0,
+            "nested 3D context below plane_anchor must preserve internal translateZ(35px): {nested_under_anchor:?}"
+        );
+        // Flatten3d render surface at Node 2 (ctx = 1).
+        trees.effect.push(EffectNode {
+            parent: Some(EffectNodeId(0)),
+            transform: TransformNodeId(2),
+            clip: ClipNodeId(0),
+            opacity: 1.0,
+            filter: None,
+            backdrop_filter: None,
+            backdrop_filter_bounds: None,
+            render_surface_reason: Some(Flatten3d),
+        });
+        // Same-context surface (e.g. ClipPath/opacity) at Node 2 (ctx = 1):
+        // layers drawn directly in Node 2's ctx = 1 emit sorting_context_id = 0
+        // inside the surface so masks stay in paint order, while the surface
+        // quad itself carries ctx = 1 into root.
+        trees.effect.push(EffectNode {
+            parent: Some(EffectNodeId(0)),
+            transform: TransformNodeId(2),
+            clip: ClipNodeId(0),
+            opacity: 1.0,
+            filter: None,
+            backdrop_filter: None,
+            backdrop_filter_bounds: None,
+            render_surface_reason: Some(crate::RenderSurfaceReason::ClipPath),
+        });
+
+        let child_sid = SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id: 5,
+                sink_id: 1,
+            },
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([0x42; 16]),
+            },
+        };
+        let (mut host, frames) = self::host();
+        viewport(&mut host);
+        host.set_layers(
+            vec![
+                // Outer 3D layer in ctx = 1.
+                Layer::Picture(PictureLayer {
+                    id: LayerId(1),
+                    bounds: SizeF::new(50.0, 50.0),
+                    display_list: solid(50.0, 50.0, Color::rgb(255, 0, 0)),
+                    contents_opaque: true,
+                    background_color: Color::rgb(255, 0, 0),
+                    invalidation: None,
+                    properties: LayerProperties {
+                        transform: TransformNodeId(1),
+                        ..Default::default()
+                    },
+                }),
+                // Nested 3D layer (ctx = 2) inside Flatten3d surface (ctx = 1).
+                Layer::Picture(PictureLayer {
+                    id: LayerId(2),
+                    bounds: SizeF::new(40.0, 40.0),
+                    display_list: solid(40.0, 40.0, Color::rgb(0, 255, 0)),
+                    contents_opaque: true,
+                    background_color: Color::rgb(0, 255, 0),
+                    invalidation: None,
+                    properties: LayerProperties {
+                        transform: TransformNodeId(3),
+                        effect: EffectNodeId(1),
+                        ..Default::default()
+                    },
+                }),
+                // Same-context layer (ctx = 1) inside ClipPath surface (ctx = 1).
+                Layer::Picture(PictureLayer {
+                    id: LayerId(4),
+                    bounds: SizeF::new(30.0, 30.0),
+                    display_list: solid(30.0, 30.0, Color::rgb(0, 0, 255)),
+                    contents_opaque: true,
+                    background_color: Color::rgb(0, 0, 255),
+                    invalidation: None,
+                    properties: LayerProperties {
+                        transform: TransformNodeId(2),
+                        effect: EffectNodeId(2),
+                        ..Default::default()
+                    },
+                }),
+                // Embedded OOPIF surface participating in outer ctx = 1.
+                Layer::Surface(SurfaceLayer {
+                    id: LayerId(3),
+                    bounds: SizeF::new(60.0, 60.0),
+                    surface_range: SurfaceRange::single(child_sid),
+                    deadline_in_frames: None,
+                    background_color: Color::WHITE,
+                    properties: LayerProperties {
+                        transform: TransformNodeId(2),
+                        ..Default::default()
+                    },
+                    hit_testable: true,
+                    hit_test_ask: false,
+                }),
+            ],
+            trees,
+        );
+        host.composite();
+        let frame = frames.lock().unwrap().last().cloned().unwrap();
+        let [pass_a, pass_b, root_pass] = &frame.render_pass_list[..] else {
+            panic!("expected Flatten3d pass + ClipPath pass + root pass");
+        };
+        let (flat_pass, same_ctx_pass) = if pass_a.quad_list[0].rect.width == 40.0 {
+            (pass_a, pass_b)
+        } else {
+            (pass_b, pass_a)
+        };
+        // Inside Flatten3d surface (ctx = 1), inner layer keeps its inner ctx = 2.
+        let inner_sqs = flat_pass.shared_quad_state_list[flat_pass.quad_list[0].shared_quad_state];
+        assert_eq!(inner_sqs.sorting_context_id, 2);
+        // Inside ClipPath surface (ctx = 1), same-context layer emits 0.
+        let same_sqs =
+            same_ctx_pass.shared_quad_state_list[same_ctx_pass.quad_list[0].shared_quad_state];
+        assert_eq!(same_sqs.sorting_context_id, 0);
+        // In root pass (ctx = 0), all four quads (layer 1, Flatten3d, ClipPath, OOPIF)
+        // carry outer sorting_context_id = 1.
+        assert_eq!(root_pass.quad_list.len(), 4);
+        for q in &root_pass.quad_list {
+            let sqs = root_pass.shared_quad_state_list[q.shared_quad_state];
+            assert_eq!(sqs.sorting_context_id, 1);
+        }
+        // HitTestRegion for the OOPIF carries sorting_context_id = 1.
+        let ht = frame.hit_test.as_ref().expect("hit test list");
+        assert_eq!(ht.regions.len(), 1);
+        assert_eq!(ht.regions[0].sorting_context_id, 1);
     }
 }

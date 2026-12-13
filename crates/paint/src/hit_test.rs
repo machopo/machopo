@@ -577,6 +577,7 @@ pub fn remote_frame_hit_test_ask(
     struct Candidate {
         element: NodeId,
         state: PropertyTreeState,
+        sorting_context_id: u32,
         mover: (Mover, bool),
         self_rect: RectF,
         doc_clip: Option<RectF>,
@@ -651,6 +652,7 @@ pub fn remote_frame_hit_test_ask(
             Candidate {
                 element,
                 state,
+                sorting_context_id: trees.transform[state.transform.0].sorting_context_id,
                 mover: rf_mover,
                 self_rect,
                 doc_clip,
@@ -691,8 +693,15 @@ pub fn remote_frame_hit_test_ask(
                     return false;
                 }
                 let mut target_doc_clip: Option<Option<RectF>> = None;
+                let target_ctx =
+                    self.pre.trees.transform[target.state.transform.0].sorting_context_id;
                 for c in self.candidates.iter_mut() {
-                    if c.ask || c.reached || c.self_rect.is_empty() {
+                    // Inside a 3D rendering context, an element painted before
+                    // the remote frame can still lie in front of it in 3D, so
+                    // keep checking same-context overlaps even after `reached`.
+                    let same_3d_ctx =
+                        c.sorting_context_id != 0 && c.sorting_context_id == target_ctx;
+                    if c.ask || (c.reached && !same_3d_ctx) || c.self_rect.is_empty() {
                         continue;
                     }
                     if target_mover == c.mover {
@@ -741,7 +750,9 @@ pub fn remote_frame_hit_test_ask(
                     }
                     c.ask = true;
                 }
-                self.candidates.iter().all(|c| c.ask || c.reached)
+                self.candidates
+                    .iter()
+                    .all(|c| c.ask || (c.reached && c.sorting_context_id == 0))
             }
 
             fn remote_frame(&mut self, node: NodeId) -> bool {
@@ -750,7 +761,9 @@ pub fn remote_frame_hit_test_ask(
                         c.reached = true;
                     }
                 }
-                self.candidates.iter().all(|c| c.ask || c.reached)
+                self.candidates
+                    .iter()
+                    .all(|c| c.ask || (c.reached && c.sorting_context_id == 0))
             }
         }
 
@@ -2196,10 +2209,20 @@ impl<V: WalkVisitor> Walker<'_, V> {
     ) -> Option<HitTestResult> {
         let local_transform = self.pre.properties(root).local.transform;
         let root_ctx = self.pre.trees.transform[local_transform.0].sorting_context_id;
-        let entered_3d = root_ctx != 0
-            && self
-                .visit
-                .enter_3d_context(root_ctx, self.pre.trees.transform[local_transform.0].parent);
+        let outer_parent = if root_ctx != 0 {
+            let mut p = self.pre.trees.transform[local_transform.0].parent;
+            while let Some(id) = p {
+                if self.pre.trees.transform[id.0].sorting_context_id == root_ctx {
+                    p = self.pre.trees.transform[id.0].parent;
+                } else {
+                    break;
+                }
+            }
+            p
+        } else {
+            None
+        };
+        let entered_3d = root_ctx != 0 && self.visit.enter_3d_context(root_ctx, outer_parent);
         for top in root.top_layer.iter().rev() {
             if let Some(hit) = self.stacking_context(top, None) {
                 debug_assert!(!entered_3d);
