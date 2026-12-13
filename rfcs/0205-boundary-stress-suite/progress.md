@@ -49,7 +49,7 @@
 | 修好之後 `compromised_renderer` 在一個 process 裡跑 30 分鐘，記憶體不再一直長 | 下面「第 4 階段之前」的一段 |
 | `test.py` 跑 fuzzer：先編一次；一個接一個或同時跑（各自的輸出在 `fuzz.log`，跑完印出各自最後一行狀態，失敗時印出結尾）；`--jobs` 是 fork 模式，單一輸入用完記憶體或卡住照樣失敗；失敗時說出這次留下的輸入（之前的、慢的不算）；`--shrink` 失敗了也縮，縮不了算失敗；`browser fuzz` 的選項交到 runner | `python3 scripts/fuzz_runner_test.py`；`mutate-4.toml`（下面 4 的一段） |
 | CI 的指令在真的 fuzzer 上跑得起來：兩個同時、`-fork=2`、跑完縮語料 | `python3 scripts/test.py browser fuzz --minutes 1 --jobs 2 --side-by-side --shrink`（下面 4 的一段） |
-| `nightly.yml` 的 `browser-fuzz`：讀最新的語料、跑、失敗也存、失敗時上傳輸入和輸出；什麼時候跑寫進 `docs/testing.md` 的「CI」、`docs/test-gaps.md` 和 testing 的 skill | 在 `0205` 上手動開始（下面「4 在 runner 上」的一段）；`python3 scripts/sanity.py docs` |
+| `nightly.yml` 的 `browser-fuzz`：讀最新的語料、跑、失敗也存、失敗時上傳輸入和輸出；什麼時候跑寫進 `docs/testing.md` 的「CI」、`docs/test-gaps.md` 和 testing 的 skill | 在 `0205` 上手動開始（下面「4 在 runner 上（2026-12-13，GitHub Actions 的 `ubuntu-24.04`，4 核）」的一段）；`python3 scripts/sanity.py docs` |
 
 ## 做過的檢查
 
@@ -245,8 +245,8 @@
 
 ### 4 Browser 的 fuzzer 上 CI（2026-12-13，Fedora 45）
 
-- **`test.py` 的跑法**：`scripts/fuzz_runner_test.py` 8 個測試（之後加了 1 個，見「4 在 runner 上」）（一個小的 Python 程式扮演 cargo）。寫的時候抓到一個錯：`cargo fuzz build` 只收一個 target，原本傳了兩個，改成不指定、建全部。
-- **mutation test**（`mutate-4.toml`，當時 21 個；之後加的見「4 在 runner 上」）：第一次 20 個抓到。沒抓到的是「同時跑時失敗的那個的輸出沒印出來」：測試找的字串也在開始時印的那一行裡。讓假的 fuzzer 印一句別處沒有的話之後，21 個都抓到。兩個記憶體增長的修正各自的 mutant 也在裡面（拿掉 `shutdown` 裡的那一行、伺服器照樣記、照樣留著記過的）。
+- **`test.py` 的跑法**：`scripts/fuzz_runner_test.py` 8 個測試（之後加了 1 個，見「4 在 runner 上（2026-12-13，GitHub Actions 的 `ubuntu-24.04`，4 核）」）（一個小的 Python 程式扮演 cargo）。寫的時候抓到一個錯：`cargo fuzz build` 只收一個 target，原本傳了兩個，改成不指定、建全部。
+- **mutation test**（`mutate-4.toml`，當時 21 個；之後加的見「4 在 runner 上（2026-12-13，GitHub Actions 的 `ubuntu-24.04`，4 核）」）：第一次 20 個抓到。沒抓到的是「同時跑時失敗的那個的輸出沒印出來」：測試找的字串也在開始時印的那一行裡。讓假的 fuzzer 印一句別處沒有的話之後，21 個都抓到。兩個記憶體增長的修正各自的 mutant 也在裡面（拿掉 `shutdown` 裡的那一行、伺服器照樣記、照樣留著記過的）。
 - **真的跑一次 CI 的指令**（`--minutes 1 --jobs 2 --side-by-side --shrink`，接著當天前面留下的語料）：兩個都用 `-fork=2`、帶著 `-ignore_ooms=0 -ignore_timeouts=0`，各 62 秒和 65 秒結束、結束碼 0；縮語料 `renderer_message` 2125 份到 1540 份，`compromised_renderer` 728 份到 489 份。fork 模式的狀態列的 `exec/s` 不是總輸入數除以時間（`compromised_renderer` 印 133，實際是 76608 個在 302 秒），要比用總數。
 - **fork 模式划不划算**（同一份縮過的語料各複製一份，四個同時跑 5 分鐘，機器 24 核，互不搶）：`compromised_renderer` 一個 process 60338 個輸入、邊 19369，兩個 process 76608 個（多 27%）、邊 19919；`renderer_message` 一個 255852 個、邊 11950，兩個 483483 個（多 89%）、邊 13269。兩個都是兩個 process 跑得多、走得遠。`compromised_renderer` 只多 27%：fork 模式的子 process 一開始只跑幾秒（之後越跑越久，最多 5 分鐘），每個都要先建 partition 和伺服器；跑 30 分鐘時這部分佔得少，沒有量。兩種模式的特徵（ft）算法不同，不比。
 - **`nightly.yml`**：用 PyYAML 讀得出 `browser-fuzz` 和它的 8 個步驟、手動開始的選項多了 `browser-fuzz`。沒有在 runner 上跑過：runner 的核心比開發機慢多少、建置要多久、快取讀存是否照預期，等使用者合入、第一次跑之後再看。
