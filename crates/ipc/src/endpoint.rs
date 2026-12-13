@@ -387,6 +387,9 @@ struct Placing<'a, P: Platform> {
     relays: &'a mut Vec<Relay>,
     /// What this message named of the regions of lanes to the peer.
     relayed: Vec<u32>,
+    /// The channel was found over while a pipe in it was opened: what the
+    /// message's sender is told, not that the message was refused.
+    gone: Option<Gone>,
 }
 
 /// Opens a pipe to the peer that holds at most `capacity` unread bytes,
@@ -575,7 +578,14 @@ impl<P: Platform> Place for Placing<'_, P> {
     fn pipe(&mut self, mut source: Consumer) -> Option<u32> {
         // As long as the pipe it reads: the peer keeps as much.
         let capacity = u32::try_from(source.capacity()).ok()?;
-        let pipe = open_pipe(self.inner, self.pipes, self.feeding, source, capacity).ok()?;
+        let pipe = match open_pipe(self.inner, self.pipes, self.feeding, source, capacity) {
+            Ok(pipe) => pipe,
+            Err(SendError::Gone(gone)) => {
+                self.gone = Some(gone);
+                return None;
+            }
+            Err(SendError::Refused) => return None,
+        };
         self.piped.push(pipe);
         Some(pipe)
     }
@@ -678,8 +688,12 @@ impl<P: Platform> Link<P> {
             lanes,
             relays,
             relayed: Vec::new(),
+            gone: None,
         };
-        codec::encode(message, &mut placing, scratch).map_err(|_| SendError::Refused)?;
+        // A pipe that couldn't be opened fails the encoding as anything
+        // else does; the channel being over is told as it is.
+        codec::encode(message, &mut placing, scratch)
+            .map_err(|_| placing.gone.map_or(SendError::Refused, SendError::Gone))?;
         let handles = std::mem::take(&mut placing.handles);
         let sent = self.0.sender.send(destination, scratch, handles);
         if sent.is_err() {

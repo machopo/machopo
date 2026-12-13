@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 
 use crate::BigBuffer;
 use crate::MaxWireLen;
-use crate::control_channel::{ChannelLink, send_over, to_browser};
+use crate::control_channel::{ChannelLink, SendError, send_over, to_browser};
 use crate::message_name::Named;
 use base::numerics::saturated_cast;
 use gfx::{Color, RRectF, RectF, Size, Transform, Vector2dF};
@@ -1286,9 +1286,9 @@ impl CompositorFrameSinkSender {
     }
 
     /// Sends `msg` to Viz, from this sink. Fails once Viz has gone, or the
-    /// way to it (or before [`for_sink`](Self::for_sink) binds a sink); the
-    /// message is dropped.
-    pub fn send(&self, msg: CompositorFrameSinkMsg) -> Result<(), VizGone> {
+    /// way to it (or before [`for_sink`](Self::for_sink) binds a sink), or
+    /// if the channel refuses the message; it is dropped.
+    pub fn send(&self, msg: CompositorFrameSinkMsg) -> Result<(), SendError> {
         let _span = trace_event::trace_event!("Send", message = %Named(&msg));
         match &self.0 {
             Way::Local {
@@ -1296,19 +1296,19 @@ impl CompositorFrameSinkSender {
                 viz,
             } => viz
                 .send(VizMsg::FrameSink(*frame_sink_id, msg))
-                .map_err(|_| VizGone),
+                .map_err(|_| SendError::Gone),
             Way::Channel(link, Some(frame_sink_id)) => {
                 let to_sink = ToSink {
                     frame_sink_id: *frame_sink_id,
                     msg,
                 };
-                send_over(link, to_browser::FRAME_SINK, &to_sink).map_err(|_| VizGone)
+                send_over(link, to_browser::FRAME_SINK, &to_sink)
             }
             Way::Local {
                 frame_sink_id: None,
                 ..
             }
-            | Way::Channel(_, None) => Err(VizGone),
+            | Way::Channel(_, None) => Err(SendError::Gone),
         }
     }
 }
@@ -1327,10 +1327,6 @@ impl std::fmt::Debug for CompositorFrameSinkSender {
         }
     }
 }
-
-/// Viz has gone, and its queue with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VizGone;
 
 #[cfg(test)]
 mod tests {
@@ -1834,7 +1830,7 @@ mod tests {
         drop(rx);
         assert_eq!(
             sender.send(CompositorFrameSinkMsg::DidNotProduceFrame),
-            Err(VizGone)
+            Err(SendError::Gone)
         );
     }
 

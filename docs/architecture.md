@@ -131,7 +131,7 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 | 規則 | 要求 | 守哪個性質 | 檢查方式 |
 | --- | --- | --- | --- |
 | 1 大小有界 | 每種訊息的最壞線材長度從型別算得出來且放得進一則訊息；大小由頁面或伺服器決定的內容走 data pipe、通道或 region | 2、3 | `protocol_macros` 的 `#[derive(MaxWireLen)]`、雙軌有界容器與 `BoundedWire<T, MAX>`（`crates/protocol/README.md`）；編譯期檢查 `<= MAX_MESSAGE_WIRE_LEN` 與 `IS_FULLY_BOUNDED`；`sanity.py boundary` 鎖定 `legacy_unbounded` 只減不增 |
-| 2 有結果 | 送不出去時送的一方知道；每個等回答的請求都有失敗的路與期限 | 2 | `#[must_use]` 加五個邊界 crate（`browser`、`renderer`、`compositor`、`viz`、`protocol`）開啟 `clippy::let_underscore_must_use`，`sanity.py boundary` 禁 `#[allow]` 並鎖定舊債 `#[expect]` 只減不增；等回答的請求型別與壓力測試（之後補齊） |
+| 2 有結果 | 送不出去時送的一方知道；每個等回答的請求都有失敗的路與期限 | 2 | 送的結果是 `protocol` 的 `SendError`：`Gone`（對方不在了，之後的都送不到）或 `Refused`（這一則送不出去，通道照舊），被拒不當成送到；`#[must_use]` 加五個邊界 crate（`browser`、`renderer`、`compositor`、`viz`、`protocol`）開啟 `clippy::let_underscore_must_use`，`sanity.py boundary` 禁 `#[allow]` 並鎖定舊債 `#[expect]` 只減不增；等回答的請求型別與壓力測試（之後補齊） |
 | 3 有預算 | 收的一方替送的一方留的每種資料與佇列都受預算約束 | 3 | `sanity.py boundary` 鎖定 `BROWSER_SIDE` 無界 channel 與跨行程通道建立位置只減不增；每 renderer 預算表與壓力測試（之後補齊） |
 | 4 兩邊都檢查 | 收的一方檢查的每個上限，送的一方先檢查，讓頁面看到規範或主流瀏覽器的行為 | 1 | `crates/browser/src/bad_message.rs` 的 `BadMessageReason::sender_guard()` 編譯期窮舉登記送端檢查與測試（`LegacyPending` 集合由測試與 `sanity.py boundary` 鎖定只減不增）；fuzzer |
 | 5 跟著主人 | 載入、連線、登記的東西有一個主人（文件、worker、renderer），主人不在了就收掉；送不出去的訊息帶的東西收得回來 | 2、3 | 生命週期模型與離開頁面／移除元素測試（之後補齊） |

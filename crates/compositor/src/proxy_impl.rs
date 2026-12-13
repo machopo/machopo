@@ -645,6 +645,7 @@ mod tests {
     //! thread and Viz, calling the methods the compositor thread's tasks
     //! would, and checks what reached Viz and the main thread.
 
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
@@ -673,17 +674,26 @@ mod tests {
         DidNotProduceFrame,
     }
 
+    /// What Viz was sent, and whether the channel refuses frames (as it
+    /// does one too big to send).
     #[derive(Clone, Default)]
-    struct Viz(Arc<Mutex<Vec<ToViz>>>);
+    struct Viz(Arc<Mutex<Vec<ToViz>>>, Arc<AtomicBool>);
 
     impl Viz {
         fn take(&self) -> Vec<ToViz> {
             std::mem::take(&mut *self.0.lock().unwrap())
         }
+
+        fn refuse_frames(&self, refuse: bool) {
+            self.1.store(refuse, Ordering::Relaxed);
+        }
     }
 
     impl LayerTreeFrameSink for Viz {
-        fn submit_compositor_frame(&mut self, _: LocalSurfaceId, frame: CompositorFrame) {
+        fn submit_compositor_frame(&mut self, _: LocalSurfaceId, frame: CompositorFrame) -> bool {
+            if self.1.load(Ordering::Relaxed) {
+                return false;
+            }
             let resources = frame.resource_list.iter().map(|r| r.id.0).collect();
             // The topmost of the quads (of those of a clipped layer), where
             // they are drawn.
@@ -708,6 +718,7 @@ mod tests {
                 top: top(false),
                 clipped_top: top(true),
             });
+            true
         }
 
         fn set_needs_begin_frame(&mut self, needs: bool) {
@@ -886,6 +897,40 @@ mod tests {
         };
         assert!(!resources.is_empty(), "the visible tiles were rastered");
         assert_eq!(*calls.lock().unwrap(), [Some(*token)]);
+    }
+
+    /// A frame the channel refuses isn't drawn: the `BeginFrame` is
+    /// answered without one, its promises hear of no frame, and input
+    /// still goes to the document the user sees. The next frame that gets
+    /// there is drawn as usual.
+    #[test]
+    fn a_frame_viz_cant_be_sent_answers_with_no_frame_and_isnt_drawn() {
+        let mut s = setup();
+        s.host.set_document_id(DocumentId(1));
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame(args(1));
+        s.viz.take();
+        s.viz.refuse_frames(true);
+        let (refused, calls) = promise();
+        s.proxy.commit(commit(&mut s.host, vec![refused]));
+        assert_eq!(s.viz.take(), [ToViz::DidNotProduceFrame]);
+        assert_eq!(*calls.lock().unwrap(), [None]);
+        assert_eq!(s.proxy.host_impl.drawn_document(), None);
+        assert_eq!(s.proxy.host_impl.drawn_commit(), None);
+
+        s.viz.refuse_frames(false);
+        s.host.set_document_id(DocumentId(2));
+        let (drawn, calls) = promise();
+        s.proxy.begin_frame(args(2));
+        s.proxy.commit(commit(&mut s.host, vec![drawn]));
+        let sent = s.viz.take();
+        let Some(ToViz::Frame { token, .. }) =
+            sent.iter().find(|t| matches!(t, ToViz::Frame { .. }))
+        else {
+            panic!("the next frame is drawn: {sent:?}");
+        };
+        assert_eq!(*calls.lock().unwrap(), [Some(*token)]);
+        assert_eq!(s.proxy.host_impl.drawn_document(), Some(DocumentId(2)));
     }
 
     /// Losing the GPU asks Viz for a `BeginFrame`, which draws the tiles

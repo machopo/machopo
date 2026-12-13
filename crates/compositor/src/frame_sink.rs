@@ -7,7 +7,14 @@ use protocol::viz::{CompositorFrame, LocalSurfaceId};
 /// frames directly. `Send`: a threaded host's impl side, frame sink
 /// included, lives on the compositor thread.
 pub trait LayerTreeFrameSink: Send {
-    fn submit_compositor_frame(&mut self, local_surface_id: LocalSurfaceId, frame: CompositorFrame);
+    /// Hands `frame` to Viz. `false` if it couldn't be: the channel
+    /// refused it (too big to send) or Viz has gone. No frame shows it
+    /// then, and the `BeginFrame` it was for is still to be answered.
+    fn submit_compositor_frame(
+        &mut self,
+        local_surface_id: LocalSurfaceId,
+        frame: CompositorFrame,
+    ) -> bool;
 
     /// Asks Viz for `BeginFrame`s, or stops asking. A sink that submits
     /// frames on its own (the browser's UI) never asks.
@@ -22,7 +29,8 @@ impl<F: FnMut(LocalSurfaceId, CompositorFrame) + Send> LayerTreeFrameSink for F 
         &mut self,
         local_surface_id: LocalSurfaceId,
         frame: CompositorFrame,
-    ) {
-        self(local_surface_id, frame)
+    ) -> bool {
+        self(local_surface_id, frame);
+        true
     }
 }

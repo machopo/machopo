@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crossbeam_channel::Sender;
+use protocol::control_channel::SendError;
 use protocol::font::{
     FONT_FILES_PER_CALL, FONT_UNIQUE_NAME_MAX_BYTES, FaceStyle, FontFace, FontFamilyFaces,
     FontNames,
@@ -113,8 +114,8 @@ impl FontDataService {
                     // takes them.
                     numbered.store(fonts.files_numbered(), Ordering::Release);
                     if let Some(request_id) = send(&renderer, answer) {
-                        // Files it couldn't be sent: it hears of none, and
-                        // waits no more.
+                        // Files the channel refused: it hears of none,
+                        // and waits no more.
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "legacy unhandled send result"
@@ -204,14 +205,24 @@ fn answer(fonts: &mut SystemFontManager, request: FontRequest) -> RendererMsg {
     }
 }
 
-/// Sends `answer`; if it was of files that couldn't be sent, the question
-/// it answered.
+/// Sends `answer`; if it was of files the channel refused, the question it
+/// answered.
 fn send(renderer: &RendererSender, answer: RendererMsg) -> Option<u64> {
     let request_id = match &answer {
         RendererMsg::FontFiles { request_id, .. } => Some(*request_id),
         _ => None,
     };
-    renderer.send(None, answer).err().and(request_id)
+    unanswered(renderer.send(None, answer), request_id)
+}
+
+/// The question `request_id` still waits if its answer was `sent` so: the
+/// channel refused it (a file that couldn't be attached). A renderer that
+/// has gone waits for nothing.
+fn unanswered(sent: Result<(), SendError>, request_id: Option<u64>) -> Option<u64> {
+    match sent {
+        Err(SendError::Refused) => request_id,
+        Ok(()) | Err(SendError::Gone) => None,
+    }
 }
 
 fn font_names(names: &text::FontNames) -> FontNames {
@@ -240,5 +251,18 @@ fn family_faces(faces: text::FontFamilyFaces) -> FontFamilyFaces {
                 width: face.width,
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_files_the_channel_refused_leave_their_question_waiting() {
+        assert_eq!(unanswered(Err(SendError::Refused), Some(3)), Some(3));
+        assert_eq!(unanswered(Err(SendError::Refused), None), None);
+        assert_eq!(unanswered(Err(SendError::Gone), Some(3)), None);
+        assert_eq!(unanswered(Ok(()), Some(3)), None);
     }
 }

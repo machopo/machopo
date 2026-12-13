@@ -9,7 +9,7 @@
 
 use crossbeam_channel::Sender;
 use ipc::core::channel::MAX_QUEUED_BYTES;
-use ipc::endpoint::{Config, Link, SendError};
+use ipc::endpoint::{Config, Link, SendError as LinkError};
 
 use crate::LocalFrameToken;
 use crate::message_name::Named;
@@ -70,9 +70,20 @@ pub const fn config(browser: bool) -> Config {
     }
 }
 
-/// The browser has gone, or the way to it: the message is dropped.
+/// Why a message wasn't sent, by any of the ways between the browser, a
+/// renderer and Viz (the channel's, or a queue within one process); it is
+/// dropped either way. What follows differs: a message that is waited for
+/// fails, and what a way that is gone was for is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BrowserGone;
+pub enum SendError {
+    /// The other end has gone, or the way to it: nothing sent by this way
+    /// gets there from now on.
+    Gone,
+    /// This message wasn't sent (it doesn't serialize, or is longer than a
+    /// message may be: this end's own mistake), and the way goes on, with
+    /// nothing of it missing but this message.
+    Refused,
+}
 
 /// A renderer's way to send the browser a message (a `mojo::Remote` to
 /// the browser's interfaces), from any of its threads, without waiting.
@@ -117,8 +128,9 @@ impl BrowserSender {
         self.local_root
     }
 
-    /// Fails once the browser's end has gone; the message is dropped.
-    pub fn send(&self, msg: RendererHostMsg) -> Result<(), BrowserGone> {
+    /// Fails once the browser's end has gone, or if the channel refuses
+    /// the message; it is dropped.
+    pub fn send(&self, msg: RendererHostMsg) -> Result<(), SendError> {
         self.send_in_lane(msg, None)
     }
 
@@ -126,17 +138,16 @@ impl BrowserSender {
     /// memory of `lane`, which one other renderer reads: for a message
     /// that is for that renderer and nobody else (the browser says which
     /// lane a port's messages go in: `RendererMsg::PortLane`).
-    pub fn send_in_lane(&self, msg: RendererHostMsg, lane: Option<u32>) -> Result<(), BrowserGone> {
+    pub fn send_in_lane(&self, msg: RendererHostMsg, lane: Option<u32>) -> Result<(), SendError> {
         let _span = trace_event::trace_event!("Send", message = %Named(&msg));
         let routed = Routed {
             local_root: self.local_root,
             msg,
         };
         match &self.way {
-            Way::Local(sender) => sender.send(routed).map_err(|_| BrowserGone),
-            Way::Channel(link) => {
-                send_over_in_lane(link, to_browser::HOST, &routed, lane).map_err(|_| BrowserGone)
-            }
+            // Moved, not serialized: nothing is refused.
+            Way::Local(sender) => sender.send(routed).map_err(|_| SendError::Gone),
+            Way::Channel(link) => send_over_in_lane(link, to_browser::HOST, &routed, lane),
         }
     }
 }
@@ -161,19 +172,15 @@ impl std::fmt::Debug for BrowserSender {
     }
 }
 
-/// The channel is over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChannelGone;
-
 /// Writes `msg` to the channel for `destination`. A message the channel
 /// refuses (one that doesn't serialize, or is longer than a message may
-/// be) is this end's own mistake: it is dropped and said so, and the
-/// channel goes on.
+/// be) is this end's own mistake: it is dropped and said so, the sender
+/// is told ([`SendError::Refused`]), and the channel goes on.
 pub fn send_over<T: serde::Serialize>(
     link: &ChannelLink,
     destination: u32,
     msg: &T,
-) -> Result<(), ChannelGone> {
+) -> Result<(), SendError> {
     send_over_in_lane(link, destination, msg, None)
 }
 
@@ -184,21 +191,70 @@ pub fn send_over_in_lane<T: serde::Serialize>(
     destination: u32,
     msg: &T,
     lane: Option<u32>,
-) -> Result<(), ChannelGone> {
+) -> Result<(), SendError> {
     let sent = match lane {
         Some(lane) => link.send_in_lane(destination, msg, lane),
         None => link.send(destination, msg),
     };
+    told::<T>(sent, destination)
+}
+
+/// What the sender of a `T` to `destination` is told the channel did with
+/// it. A refusal is logged here, where the message's type is known.
+fn told<T>(sent: Result<(), LinkError>, destination: u32) -> Result<(), SendError> {
     match sent {
         Ok(()) => Ok(()),
-        Err(SendError::Gone(_)) => Err(ChannelGone),
-        Err(SendError::Refused) => {
+        Err(LinkError::Gone(_)) => Err(SendError::Gone),
+        Err(LinkError::Refused) => {
             tracing::error!(
                 destination,
                 kind = std::any::type_name::<T>(),
                 "a message the channel refused was dropped"
             );
-            Ok(())
+            Err(SendError::Refused)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ipc::core::channel::Gone;
+    use ipc::core::frame::BadMessage;
+
+    use super::*;
+
+    #[test]
+    fn a_refused_message_is_told_as_refused_and_an_ended_channel_as_gone() {
+        assert_eq!(told::<()>(Ok(()), to_renderer::MAIN), Ok(()));
+        assert_eq!(
+            told::<()>(Err(LinkError::Refused), to_renderer::MAIN),
+            Err(SendError::Refused),
+            "the channel goes on: only this message wasn't sent"
+        );
+        for gone in [
+            Gone::PeerClosed,
+            Gone::BadMessage(BadMessage::HandlesNotAllowed),
+            Gone::QueueFull,
+            Gone::Closed,
+        ] {
+            assert_eq!(
+                told::<()>(Err(LinkError::Gone(gone)), to_renderer::MAIN),
+                Err(SendError::Gone)
+            );
+        }
+    }
+
+    /// In the browser's process the message is moved, never refused: only
+    /// a browser that has gone fails it.
+    #[test]
+    fn a_browser_in_this_process_fails_a_message_only_once_gone() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let sender = BrowserSender::from(tx);
+        assert_eq!(sender.send(RendererHostMsg::RendererReady), Ok(()));
+        drop(rx);
+        assert_eq!(
+            sender.send(RendererHostMsg::RendererReady),
+            Err(SendError::Gone)
+        );
     }
 }

@@ -19,7 +19,7 @@ use base::AtomicSequenceNumber;
 use base::sequence_manager::{QueuePriority, SequenceManager, Spec};
 use compositor::{CompositorReceiver, CompositorSender, ToMainThread};
 use dom_api::{DevToolsInterrupter, DevToolsQueued, PlatformTaskPriority};
-use protocol::control_channel::{ChannelLink, send_over, to_renderer};
+use protocol::control_channel::{ChannelLink, SendError, send_over, to_renderer};
 use protocol::message_name::Named;
 use protocol::renderer::{RendererMsg, Routed};
 use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerToken};
@@ -1089,13 +1089,13 @@ impl RendererSender {
         }
     }
 
-    /// Fails once the main thread has gone, or the way to it; the message
-    /// is dropped.
+    /// Fails once the main thread has gone, or the way to it, or if the
+    /// channel refuses the message; it is dropped.
     pub fn send(
         &self,
         local_root: Option<LocalFrameToken>,
         msg: RendererMsg,
-    ) -> Result<(), RendererGone> {
+    ) -> Result<(), SendError> {
         let _span = trace_event::trace_event!("Send", message = %Named(&msg));
         self.deliver(local_root, msg)
     }
@@ -1107,14 +1107,22 @@ impl RendererSender {
         &self,
         local_root: Option<LocalFrameToken>,
         msg: RendererMsg,
+    ) -> Result<(), SendError> {
+        match &self.0 {
+            // Moved, not serialized: nothing is refused.
+            Way::Local(scheduler) => Self::deliver_locally(scheduler, local_root, msg)
+                .map_err(|RendererGone| SendError::Gone),
+            Way::Channel(link) => send_over(link, to_renderer::MAIN, &Routed { local_root, msg }),
+        }
+    }
+
+    /// [`deliver`](Self::deliver) within the process: to the main thread's
+    /// queue, a sync call's answer, or the port bridge.
+    fn deliver_locally(
+        scheduler: &MainThreadScheduler,
+        local_root: Option<LocalFrameToken>,
+        msg: RendererMsg,
     ) -> Result<(), RendererGone> {
-        let scheduler = match &self.0 {
-            Way::Local(scheduler) => scheduler,
-            Way::Channel(link) => {
-                return send_over(link, to_renderer::MAIN, &Routed { local_root, msg })
-                    .map_err(|_| RendererGone);
-            }
-        };
         // The port router's: the bridge's, here and now. A window's
         // message that ships ports: the bridge makes their pipes before
         // the router's next message for one of them can come.
@@ -1723,7 +1731,10 @@ mod tests {
             Some(MainThreadTask::Browser { msg, .. }) if matches!(msg.as_ref(), RendererMsg::Shutdown)
         ));
         receiver.scheduler.close();
-        assert_eq!(sender.send(None, RendererMsg::WasHidden), Err(RendererGone));
+        assert_eq!(
+            sender.send(None, RendererMsg::WasHidden),
+            Err(SendError::Gone)
+        );
     }
 
     /// `DestroyLocalRoot` detaches only that root's DevTools sessions and

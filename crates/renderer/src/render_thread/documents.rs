@@ -3633,25 +3633,23 @@ impl ActiveRoot<'_> {
                         Some(KeyScrollBubble { key, shift })
                     }
                     EngineKeyResult::RequestClipboardPaste(token) => {
-                        if self
+                        if let Err(error) = self
                             .root
                             .to_browser
                             .send(RendererHostMsg::RequestClipboardPaste { token })
-                            .is_err()
                         {
-                            tracing::debug!("browser channel closed before RequestClipboardPaste");
+                            tracing::debug!(?error, "RequestClipboardPaste wasn't sent");
                         }
                         None
                     }
                     EngineKeyResult::WriteClipboard { token, text } => {
                         let payload = protocol::renderer::ClipboardPayload::from_utf8_capped(&text);
-                        if self
+                        if let Err(error) = self
                             .root
                             .to_browser
                             .send(RendererHostMsg::WriteClipboard { token, payload })
-                            .is_err()
                         {
-                            tracing::debug!("browser channel closed before WriteClipboard");
+                            tracing::debug!(?error, "WriteClipboard wasn't sent");
                         }
                         None
                     }
@@ -3720,13 +3718,12 @@ impl ActiveRoot<'_> {
         };
         if state != self.root.last_text_input_state {
             self.root.last_text_input_state = state;
-            if self
+            if let Err(error) = self
                 .root
                 .to_browser
                 .send(RendererHostMsg::UpdateTextInputState(state))
-                .is_err()
             {
-                tracing::debug!("browser channel closed before UpdateTextInputState");
+                tracing::debug!(?error, "UpdateTextInputState wasn't sent");
             }
         }
     }
@@ -3750,13 +3747,12 @@ impl ActiveRoot<'_> {
         self.sync_text_input_state();
         self.tell_user_activation();
         self.tell_activation_consumed();
-        if self
+        if let Err(error) = self
             .root
             .to_browser
             .send(RendererHostMsg::ClipboardPasteAck { token })
-            .is_err()
         {
-            tracing::debug!("browser channel closed before ClipboardPasteAck");
+            tracing::debug!(?error, "ClipboardPasteAck wasn't sent");
         }
     }
 

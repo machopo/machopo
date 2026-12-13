@@ -68,8 +68,7 @@ pub use property_trees::{
 };
 pub use proxy_impl::{CompositorScrollDelta, InputAttribution, InputDispatch, ToMainThread};
 pub use proxy_main::{
-    CompositorGone, CompositorHandle, CompositorReceiver, CompositorRunner, CompositorSender,
-    ProxyMain, channel,
+    CompositorHandle, CompositorReceiver, CompositorRunner, CompositorSender, ProxyMain, channel,
 };
 pub use scroll_node::ScrollNode;
 pub use scroll_utils::{Key as ScrollKey, key_scroll_delta, wheel_scroll_delta};

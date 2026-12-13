@@ -499,8 +499,8 @@ fn a_message_that_isnt_sent_ends_the_pipes_it_had() {
     };
     assert_eq!(
         host.link.send(0, &carrying),
-        Err(SendError::Refused),
-        "no pipe can be opened on a channel that is over"
+        Err(SendError::Gone(Gone::Closed)),
+        "no pipe can be opened on a channel that is over, and it is told as over, not refused"
     );
     assert_eq!(
         source.try_write(Bytes::from_static(b"x")),

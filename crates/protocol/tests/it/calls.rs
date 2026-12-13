@@ -2,6 +2,7 @@
 //! (`refusal`) on `RendererHostMsg`, plus `CompositorFrameSinkSender::for_sink`.
 
 use protocol::LocalFrameToken;
+use protocol::control_channel::SendError;
 use protocol::renderer::{CreateNewWindowReply, RendererHostMsg, RendererMsg, StorageKind};
 use protocol::viz::{CompositorFrameSinkMsg, CompositorFrameSinkSender, FrameSinkId, VizMsg};
 
@@ -74,10 +75,10 @@ fn process_level_and_refusal_messages() {
 fn frame_sink_sender_requires_sink_binding() {
     let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
     let factory = CompositorFrameSinkSender::local_factory(viz_tx);
-    assert!(
-        factory
-            .send(CompositorFrameSinkMsg::DidNotProduceFrame)
-            .is_err()
+    assert_eq!(
+        factory.send(CompositorFrameSinkMsg::DidNotProduceFrame),
+        Err(SendError::Gone),
+        "an unbound sink has no way to Viz"
     );
 
     let sink = FrameSinkId {

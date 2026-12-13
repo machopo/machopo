@@ -12,7 +12,7 @@ use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Received};
 use ipc::platform::Channel;
 use net::{AtRedirects, BlobPartition, LoadHandle, NetworkContext, UrlLoaderClient};
-use protocol::control_channel::{self, ChannelLink, send_over, to_browser, to_renderer};
+use protocol::control_channel::{self, ChannelLink, SendError, send_over, to_browser, to_renderer};
 use protocol::input::InputEvent;
 use protocol::message_name::Named;
 use protocol::network::{
@@ -392,6 +392,19 @@ pub struct LocalRootInit {
     pub is_focused_frame: bool,
 }
 
+/// Says why a `what` to a renderer wasn't sent: the renderer has gone, or
+/// the channel refused this one (and said so, with its type) while the
+/// renderer goes on.
+fn log_unsent(sent: Result<(), SendError>, what: &'static str) {
+    match sent {
+        Ok(()) => {}
+        Err(SendError::Gone) => tracing::warn!("renderer is gone; dropping {what}"),
+        Err(SendError::Refused) => {
+            tracing::warn!("the channel refused a {what} to the renderer; dropped");
+        }
+    }
+}
+
 /// Lightweight handle bound to one local root hosted inside a
 /// [`RenderProcessHost`]. Allows a `WebContents` to send local-root-scoped
 /// messages without borrowing [`RenderProcessHosts`].
@@ -429,31 +442,26 @@ impl RendererHandle {
         if matches!(msg, RendererMsg::DevToolsMessage { .. }) {
             self.devtools_commanded.store(true, Ordering::Relaxed);
         }
-        if self.to_renderer.send(Some(self.local_root), msg).is_err() {
-            tracing::warn!("renderer is gone; dropping message");
-        }
+        log_unsent(self.to_renderer.send(Some(self.local_root), msg), "message");
     }
 
     /// Sends a process-level message (`local_root: None`) to this renderer.
     pub(crate) fn send_process(&self, msg: RendererMsg) {
-        if self.to_renderer.send(None, msg).is_err() {
-            tracing::warn!("renderer is gone; dropping process message");
-        }
+        log_unsent(self.to_renderer.send(None, msg), "process message");
     }
 
     /// `WidgetInputHandler::DispatchEvent`: input goes to the renderer's
     /// compositor thread, routed to this local root.
     pub fn send_input_event(&self, event: InputEvent) {
-        if self
-            .to_compositor
-            .send(
+        // An input event refused is one whose ack never comes: the input
+        // router waits on it as on one the renderer doesn't answer.
+        log_unsent(
+            self.to_compositor.send(
                 Some(self.local_root),
                 CompositorMsg::HandleInputEvent(event),
-            )
-            .is_err()
-        {
-            tracing::warn!("renderer is gone; dropping input");
-        }
+            ),
+            "input",
+        );
     }
 
     /// Delivers `BeginFrame`s to this local root's compositor.
@@ -1787,16 +1795,15 @@ impl RenderProcessHost {
 
     /// Sends a process-level message (`local_root: None`) to the renderer.
     pub(crate) fn send_process(&self, msg: RendererMsg) {
-        if self.to_renderer.send(None, msg).is_err() {
-            tracing::warn!("renderer is gone; dropping process message");
-        }
+        log_unsent(self.to_renderer.send(None, msg), "process message");
     }
 
     /// Sends a local-root-scoped message (`Some(local_root)`) to the renderer.
     pub(crate) fn send_to_root(&self, local_root: LocalFrameToken, msg: RendererMsg) {
-        if self.to_renderer.send(Some(local_root), msg).is_err() {
-            tracing::warn!("renderer is gone; dropping local-root message");
-        }
+        log_unsent(
+            self.to_renderer.send(Some(local_root), msg),
+            "local-root message",
+        );
     }
 
     /// Clones the non-blocking [`RendererSender`] for this host.

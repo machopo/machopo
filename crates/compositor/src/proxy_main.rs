@@ -10,7 +10,7 @@ use std::time::Instant;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use gfx::PointF;
 use protocol::LocalFrameToken;
-use protocol::control_channel::{BrowserSender, ChannelLink, send_over, to_renderer};
+use protocol::control_channel::{BrowserSender, ChannelLink, SendError, send_over, to_renderer};
 use protocol::message_name::Named;
 use protocol::renderer::{CompositorMsg, Routed};
 
@@ -81,13 +81,13 @@ impl CompositorSender {
         Self(Way::Channel(link))
     }
 
-    /// Fails once the compositor thread has gone, or the way to it; the
-    /// message is dropped.
+    /// Fails once the compositor thread has gone, or the way to it, or if
+    /// the channel refuses the message; it is dropped.
     pub fn send(
         &self,
         local_root: Option<LocalFrameToken>,
         msg: CompositorMsg,
-    ) -> Result<(), CompositorGone> {
+    ) -> Result<(), SendError> {
         let _span = trace_event::trace_event!("Send", message = %Named(&msg));
         self.deliver(local_root, msg)
     }
@@ -99,22 +99,16 @@ impl CompositorSender {
         &self,
         local_root: Option<LocalFrameToken>,
         msg: CompositorMsg,
-    ) -> Result<(), CompositorGone> {
+    ) -> Result<(), SendError> {
         let routed = Routed { local_root, msg };
         match &self.0 {
             Way::Local(queue) => queue
                 .send(CompositorTask::External(routed))
-                .map_err(|_| CompositorGone),
-            Way::Channel(link) => {
-                send_over(link, to_renderer::COMPOSITOR, &routed).map_err(|_| CompositorGone)
-            }
+                .map_err(|_| SendError::Gone),
+            Way::Channel(link) => send_over(link, to_renderer::COMPOSITOR, &routed),
         }
     }
 }
-
-/// The compositor thread has gone, and its queue with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CompositorGone;
 
 /// The compositor thread's end of its queue, handed to the renderer main
 /// thread to split ([`CompositorReceiver::split`]) or spawn
@@ -771,8 +765,9 @@ mod tests {
     struct ChannelSink(Sender<ToViz>);
 
     impl LayerTreeFrameSink for ChannelSink {
-        fn submit_compositor_frame(&mut self, _: LocalSurfaceId, frame: CompositorFrame) {
+        fn submit_compositor_frame(&mut self, _: LocalSurfaceId, frame: CompositorFrame) -> bool {
             let _ = self.0.send(ToViz::Frame(frame.metadata.frame_token));
+            true
         }
         fn set_needs_begin_frame(&mut self, needs: bool) {
             let _ = self.0.send(ToViz::NeedsBeginFrame(needs));
@@ -877,7 +872,7 @@ mod tests {
         assert!(
             viz_sender
                 .send(Some(root), CompositorMsg::BeginFrame(args))
-                .is_err_and(|e| e == CompositorGone),
+                .is_err_and(|e| e == SendError::Gone),
             "the compositor thread has gone"
         );
     }
@@ -1399,7 +1394,9 @@ mod tests {
     fn begin_frame_observer_early_registration_replays_and_shutdown_drops_late_ops() {
         struct NeedsSink(Sender<bool>);
         impl LayerTreeFrameSink for NeedsSink {
-            fn submit_compositor_frame(&mut self, _: LocalSurfaceId, _: CompositorFrame) {}
+            fn submit_compositor_frame(&mut self, _: LocalSurfaceId, _: CompositorFrame) -> bool {
+                true
+            }
             fn set_needs_begin_frame(&mut self, needs: bool) {
                 let _ = self.0.send(needs);
             }

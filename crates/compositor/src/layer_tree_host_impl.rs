@@ -1881,21 +1881,32 @@ impl LayerTreeHostImpl {
     /// was nothing to draw (no tree, or an empty viewport). Either way the
     /// swap promises waiting for a frame get that answer.
     pub(crate) fn draw_and_submit(&mut self) -> Option<u64> {
-        let token = self.generate_compositor_frame().map(|frame| {
+        let token = self.generate_compositor_frame().and_then(|frame| {
             let token = frame.metadata.frame_token;
             let tree = self
                 .active_tree
                 .as_ref()
                 .expect("a frame comes from the active tree");
-            let local_surface_id = tree.local_surface_id;
-            self.drawn_document = Some(tree.document_id);
-            self.drawn_commit = Some(tree.source_frame_number);
-            self.frame_sink
-                .submit_compositor_frame(local_surface_id, frame);
+            let (local_surface_id, document, commit) = (
+                tree.local_surface_id,
+                tree.document_id,
+                tree.source_frame_number,
+            );
+            // A frame Viz didn't get is one the user doesn't see: what was
+            // drawn last stays what input is aimed at, and the promises
+            // hear of no frame.
+            if !self
+                .frame_sink
+                .submit_compositor_frame(local_surface_id, frame)
+            {
+                return None;
+            }
+            self.drawn_document = Some(document);
+            self.drawn_commit = Some(commit);
             // With Viz's "frame drawn" of the same token: how long a
             // frame takes from here to the screen.
             tracing::debug!(frame_token = token, "frame submitted");
-            token
+            Some(token)
         });
         for promise in self.swap_promises.drain(..) {
             promise.fulfill(token);
