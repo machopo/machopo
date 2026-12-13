@@ -4637,3 +4637,175 @@ fn scrolling_into_view_goes_on_in_the_embedding_renderer_in_process() {
 fn scrolling_into_view_goes_on_in_the_embedding_renderer_multi_process() {
     run_scrolling_into_view_goes_on_in_the_embedding_renderer(as_a_process());
 }
+
+/// A compromised cross-site OOPIF child renderer cannot escape its parent's
+/// `<iframe sandbox>` / `<iframe allow>`, overwrite its own `srcdoc`, or
+/// detach itself by sending owner-only messages (`DidChangeFramePolicy`,
+/// `DidChangeSrcDoc`, `DidDetachFrame`) targeting its own `LocalFrameToken`:
+/// each attempt terminates only the child renderer while leaving the parent's
+/// pending policy, `srcdoc`, and frame tree intact across subsequent reloads.
+#[test]
+fn compromised_oopif_child_cannot_mutate_own_policy_srcdoc_or_detach_itself() {
+    use protocol::BoundedVec;
+    use protocol::permissions_policy::{WireContainerPolicy, WirePolicyDeclaration};
+    use site::PermissionsPolicyFeature;
+
+    let srv = server(&[
+        ("/child", Route::ok("text/html", "<title>child</title>")),
+        ("/child2", Route::ok("text/html", "<title>child2</title>")),
+        ("/child3", Route::ok("text/html", "<title>child3</title>")),
+    ]);
+    let child_url = srv.url_for_host("b.test", "/child");
+    let child2_url = srv.url_for_host("b.test", "/child2");
+    let child3_url = srv.url_for_host("b.test", "/child3");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<title>top</title><iframe name=sub sandbox='allow-scripts' allow=\"geolocation 'none'\" src='{child_url}'></iframe>"
+            ),
+        ),
+    )]);
+
+    let mut tab = OopifTab::start(in_process_launcher());
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        let Some(&child) = tree.children(tree.root()).first() else {
+            return false;
+        };
+        let r_a = tree.renderer_id(tree.root());
+        tree.url(child) == Some(child_url.as_str())
+            && !tree.has_speculative(child)
+            && !tab.contents.has_pending_subframe_loads()
+            && tree.renderer_id(child).is_some()
+            && tree.renderer_id(child) != r_a
+    });
+
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let r_a = tab.contents.frame_tree().renderer_id(root).unwrap();
+    let r_b = tab.contents.frame_tree().renderer_id(child).unwrap();
+    let child_token = tab.contents.frame_tree().local_token(child).unwrap();
+    assert_ne!(r_a, r_b);
+    assert!(
+        tab.contents
+            .frame_tree()
+            .sandbox(child)
+            .contains(SandboxFlags::ORIGIN)
+    );
+    assert!(
+        !tab.contents
+            .frame_tree()
+            .permissions_policy(child)
+            .unwrap()
+            .is_feature_enabled(PermissionsPolicyFeature::Geolocation)
+    );
+
+    // 1. Compromised child attempts to clear its own sandbox and grant itself
+    //    `geolocation *` via `DidChangeFramePolicy` on its own `LocalFrameToken`.
+    let mut escalate = WireContainerPolicy::empty();
+    escalate
+        .declarations
+        .try_push(WirePolicyDeclaration {
+            feature: PermissionsPolicyFeature::Geolocation as u8,
+            matches_all: true,
+            matches_opaque_src: false,
+            matches_self: false,
+            allowed_origins: BoundedVec::new(),
+        })
+        .unwrap();
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        r_b,
+        &RendererHostMsg::DidChangeFramePolicy {
+            frame: FrameToken::Local(child_token),
+            sandbox: SandboxFlags::NONE,
+            container_policy: escalate,
+        },
+    );
+    assert!(
+        tab.contents.frame_tree().is_crashed(child),
+        "compromised OOPIF child renderer must be terminated"
+    );
+    assert!(
+        !tab.contents.is_crashed(),
+        "parent main renderer must stay alive"
+    );
+
+    // Navigating the iframe again commits a fresh child renderer; parent's
+    // original `sandbox` and `allow` restrictions must still be enforced.
+    tab.eval_main(&format!(
+        "document.querySelector('[name=sub]').src = '{child2_url}'; 0"
+    ));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child) == Some(child2_url.as_str())
+            && !tree.has_speculative(child)
+            && !tab.contents.has_pending_subframe_loads()
+            && !tree.is_crashed(child)
+    });
+    assert!(
+        tab.contents
+            .frame_tree()
+            .sandbox(child)
+            .contains(SandboxFlags::ORIGIN),
+        "sandbox flags must not have been cleared by compromised child"
+    );
+    assert!(
+        !tab.contents
+            .frame_tree()
+            .permissions_policy(child)
+            .unwrap()
+            .is_feature_enabled(PermissionsPolicyFeature::Geolocation),
+        "container permissions policy must not have been overwritten by compromised child"
+    );
+
+    // 2. Compromised child attempts `DidChangeSrcDoc` on its own `LocalFrameToken`.
+    let r_b2 = tab.contents.frame_tree().renderer_id(child).unwrap();
+    let child_token2 = tab.contents.frame_tree().local_token(child).unwrap();
+    assert_ne!(r_b2, r_a);
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        r_b2,
+        &RendererHostMsg::DidChangeSrcDoc {
+            frame: FrameToken::Local(child_token2),
+            srcdoc: "<b>escalated</b>".into(),
+        },
+    );
+    assert!(tab.contents.frame_tree().is_crashed(child));
+    assert!(!tab.contents.is_crashed());
+    assert_eq!(tab.contents.frame_tree().srcdoc(child), Some(""));
+
+    // 3. Compromised child attempts `DidDetachFrame` on its own `LocalFrameToken`.
+    tab.eval_main(&format!(
+        "document.querySelector('[name=sub]').src = '{child3_url}'; 0"
+    ));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.url(child) == Some(child3_url.as_str())
+            && !tree.has_speculative(child)
+            && !tab.contents.has_pending_subframe_loads()
+            && !tree.is_crashed(child)
+    });
+    let r_b3 = tab.contents.frame_tree().renderer_id(child).unwrap();
+    let child_token3 = tab.contents.frame_tree().local_token(child).unwrap();
+    assert_ne!(r_b3, r_a);
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        r_b3,
+        &RendererHostMsg::DidDetachFrame {
+            frame: FrameToken::Local(child_token3),
+        },
+    );
+    assert!(tab.contents.frame_tree().is_crashed(child));
+    assert!(!tab.contents.is_crashed());
+    assert_eq!(
+        tab.contents.frame_tree().len(),
+        2,
+        "child frame must not have been detached by itself"
+    );
+
+    tab.shutdown();
+}

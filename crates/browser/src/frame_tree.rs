@@ -1113,8 +1113,12 @@ impl FrameTree {
     /// Resolves `token` sent by `renderer` for owner-only child operations
     /// (`DidChangeFramePolicy`, `DidChangeSrcDoc`, `DidDetachFrame`):
     ///
-    /// - `Local`: accepts `Current` owned by `renderer`, or a `Retired` token
-    ///   still aliasing a live swapped-out child owned by `renderer`
+    /// - `Local`: accepts `Current` owned by `renderer` whose parent frame (if
+    ///   any) is also owned by `renderer` — rejecting an out-of-process child
+    ///   local root addressing itself while still letting main-frame callers
+    ///   report their specific bad message (`DetachMainFrame` /
+    ///   `SrcdocOfUnknownFrame` / `FramePolicyOfUnknownFrame`) — or a `Retired`
+    ///   token still aliasing a live swapped-out child owned by `renderer`
     ///   ([`Self::live_swapped_child`]; silently returning `Ok(None)` once the
     ///   child is detached or no longer proxied in `renderer`), rejecting
     ///   unknown or spoofed tokens with `unknown_reason`.
@@ -1128,7 +1132,15 @@ impl FrameTree {
     ) -> Result<Option<FrameTreeNodeId>, BadMessageReason> {
         match token {
             FrameToken::Local(local) => match self.lookup_local(renderer, local) {
-                Some(LocalLookup::Current(node)) => Ok(Some(node)),
+                Some(LocalLookup::Current(node_id)) => {
+                    if let Some(parent_id) = self.node(node_id).and_then(|node| node.parent) {
+                        let parent = self.node(parent_id).ok_or(unknown_reason)?;
+                        if parent.current.renderer_id() != renderer {
+                            return Err(unknown_reason);
+                        }
+                    }
+                    Ok(Some(node_id))
+                }
                 Some(LocalLookup::Retired) => Ok(self.live_swapped_child(renderer, local)),
                 Some(LocalLookup::Speculative(_)) | None => Err(unknown_reason),
             },
@@ -3454,6 +3466,152 @@ mod tests {
         assert_eq!(removed.len(), 1);
         assert!(removed[0].proxies.contains_key(&r1));
         assert_eq!(tree.node_of_remote(r1, remote_in_r1), None);
+    }
+
+    /// Owner-only `FrameToken::Local` operations (`DidChangeFramePolicy`,
+    /// `DidChangeSrcDoc`, `DidDetachFrame`) require the sender to own the
+    /// target's parent frame as well:
+    /// - A cross-process OOPIF child addressing itself via its own `Local`
+    ///   token is rejected.
+    /// - An A-B-A grandchild hosted in the top renderer `r1` (whose parent
+    ///   lives in `r2`) cannot be mutated by `r1` via `Local`, while `r2`
+    ///   (the parent's owner) can address it via `Remote`.
+    /// - A same-process child inside `r2` (parent also in `r2`) is accepted.
+    /// - The main frame still resolves to `Ok(Some(root))` so callers keep
+    ///   reporting `DetachMainFrame` / `FramePolicyOfUnknownFrame`.
+    #[test]
+    fn owner_only_local_token_requires_parent_in_same_renderer() {
+        let (mut tree, root) = tree();
+        let r1 = RendererId(1);
+        let r2 = RendererId(2);
+        let root_token = tree.local_token(root).unwrap();
+
+        // Main frame resolves so `remove_subtree` keeps reporting `DetachMainFrame`.
+        assert_eq!(
+            tree.resolve_owner_child_token(
+                r1,
+                FrameToken::Local(root_token),
+                BadMessageReason::DetachUnknownFrame,
+            ),
+            Ok(Some(root))
+        );
+        assert_eq!(
+            tree.remove_subtree(root).err(),
+            Some(BadMessageReason::DetachMainFrame)
+        );
+
+        // Same-process child in r1 (parent root in r1) is allowed.
+        let child = add(&mut tree, root, 1, "b", false, SandboxFlags::NONE).unwrap();
+        assert_eq!(
+            tree.resolve_owner_child_token(
+                r1,
+                FrameToken::Local(local(1)),
+                BadMessageReason::FramePolicyOfUnknownFrame,
+            ),
+            Ok(Some(child))
+        );
+
+        // Promote `child` into cross-process OOPIF r2.
+        let child_r2_token = local(2);
+        let spec = FrameHost::detached_for_testing(2, child_r2_token);
+        assert!(tree.set_speculative_host(child, spec).is_none());
+        let b_origin = CommittedOrigin {
+            origin: url::Url::parse("https://b.example/").unwrap().origin(),
+            local: false,
+        };
+        tree.committing_on(
+            child,
+            child_r2_token,
+            1,
+            "https://b.example/",
+            b_origin.clone(),
+            SandboxFlags::NONE,
+            PolicyContainer::default(),
+        );
+        tree.did_commit_on(child, child_r2_token, 1, "https://b.example/")
+            .unwrap();
+
+        // Compromised OOPIF r2 addressing itself via its own local token must be refused.
+        for reason in [
+            BadMessageReason::FramePolicyOfUnknownFrame,
+            BadMessageReason::SrcdocOfUnknownFrame,
+            BadMessageReason::DetachUnknownFrame,
+        ] {
+            assert_eq!(
+                tree.resolve_owner_child_token(r2, FrameToken::Local(child_r2_token), reason),
+                Err(reason)
+            );
+        }
+
+        // Same-process grandchild inside r2 (parent `child` is in r2) is allowed.
+        let grandchild = tree
+            .add_child_from(
+                r2,
+                child_r2_token,
+                local(3),
+                "g",
+                false,
+                SandboxFlags::NONE,
+                &WireContainerPolicy::empty(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tree.resolve_owner_child_token(
+                r2,
+                FrameToken::Local(local(3)),
+                BadMessageReason::FramePolicyOfUnknownFrame,
+            ),
+            Ok(Some(grandchild))
+        );
+
+        // A-B-A: promote `grandchild` back into r1 (its parent `child` stays in r2).
+        let aba_r1_token = local(4);
+        let spec_aba = FrameHost::detached_for_testing(1, aba_r1_token);
+        assert!(tree.set_speculative_host(grandchild, spec_aba).is_none());
+        let a_origin = CommittedOrigin {
+            origin: url::Url::parse("https://a.example/").unwrap().origin(),
+            local: false,
+        };
+        tree.committing_on(
+            grandchild,
+            aba_r1_token,
+            2,
+            "https://a.example/",
+            a_origin,
+            SandboxFlags::NONE,
+            PolicyContainer::default(),
+        );
+        tree.did_commit_on(grandchild, aba_r1_token, 2, "https://a.example/")
+            .unwrap();
+        let aba_remote_in_r2 = RemoteFrameToken([0xAB; 16]);
+        tree.insert_proxy(
+            grandchild,
+            r2,
+            RemoteFrameProxy {
+                token: aba_remote_in_r2,
+                site_instance: SiteInstance::for_testing(r2),
+            },
+        );
+
+        // r1 owns `grandchild` locally (and `root`), NOT `grandchild`'s parent (`child` in r2).
+        assert_eq!(
+            tree.resolve_owner_child_token(
+                r1,
+                FrameToken::Local(aba_r1_token),
+                BadMessageReason::FramePolicyOfUnknownFrame,
+            ),
+            Err(BadMessageReason::FramePolicyOfUnknownFrame)
+        );
+        // r2 owns `grandchild`'s parent (`child`) and addresses `grandchild` via its proxy.
+        assert_eq!(
+            tree.resolve_owner_child_token(
+                r2,
+                FrameToken::Remote(aba_remote_in_r2),
+                BadMessageReason::FramePolicyOfUnknownFrame,
+            ),
+            Ok(Some(grandchild))
+        );
     }
 
     /// `(RendererId, begin_id)` isolates concurrent navigations from distinct

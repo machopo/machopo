@@ -262,7 +262,7 @@ impl BadMessageReason {
             },
             Self::InvalidFramePolicy => BadMessageGuard::SenderChecked {
                 check: "renderer builds WireContainerPolicy via WireContainerPolicy::from_site on site::permissions_policy::parse_allow_attribute output",
-                test: "crates/browser/tests/it/navigation.rs",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/browser/tests/it/navigation.rs",
             },
             Self::NewTabOfSandboxedFrame => BadMessageGuard::LegacyPending {
                 note: "sender-side sandbox allow-popups check and regression test pending",

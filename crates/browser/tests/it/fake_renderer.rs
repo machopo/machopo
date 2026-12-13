@@ -209,7 +209,15 @@ impl FakeRenderer {
             } => match hosts.route(renderer, local_root, &msg) {
                 Route::LocalRoot { .. } | Route::Renderer(_) => {
                     if web_contents.has_renderer(renderer) {
+                        let was_crashed = web_contents.is_crashed();
                         web_contents.on_renderer_message_from(hosts, renderer, &msg);
+                        if !was_crashed
+                            && let Some(reason) = web_contents
+                                .crashed_info()
+                                .and_then(|info| info.bad_message)
+                        {
+                            refused.push(reason);
+                        }
                     }
                 }
                 Route::Bad(_, reason) => {

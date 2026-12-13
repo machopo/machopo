@@ -15,9 +15,12 @@
 //! shows it gone, is `renderer_process`'s.
 
 use browser::{BadMessageReason, StoragePartition};
-use protocol::LocalFrameToken;
 use protocol::network::{RequestDestination, RequestMode, ResourceRequest};
+use protocol::permissions_policy::{WireContainerPolicy, WirePolicyDeclaration};
 use protocol::renderer::{RendererHostMsg, RendererMsg, StorageKind};
+use protocol::sandbox::SandboxFlags;
+use protocol::{BoundedString, BoundedVec, LocalFrameToken};
+use site::PermissionsPolicyFeature;
 
 use crate::fake_renderer::{Committed, FakeRenderer};
 use crate::navigation::{TIMEOUT, in_memory, server};
@@ -98,6 +101,22 @@ fn blob_body(cx: &Context, url: &str) -> Option<Vec<u8>> {
         .map(|response| response.body.to_vec())
 }
 
+fn a_child_frame_with_policy(cx: &Context, decl: WirePolicyDeclaration) -> RendererHostMsg {
+    let mut container_policy = WireContainerPolicy::empty();
+    container_policy
+        .declarations
+        .try_push(decl)
+        .expect("one declaration fits within MAX_POLICY_DECLARATIONS");
+    RendererHostMsg::DidCreateChildFrame {
+        parent: cx.page().frame,
+        frame: LocalFrameToken([0xCA; 16]),
+        name: String::new(),
+        created_by_script: false,
+        sandbox: SandboxFlags::NONE,
+        container_policy,
+    }
+}
+
 const ANOTHER_SITES_BLOB_URL: &str = "blob:https://elsewhere.test/x";
 
 const CASES: &[Case] = &[
@@ -170,6 +189,49 @@ const CASES: &[Case] = &[
             Some(b"theirs") => Ok(()),
             body => Err(format!("the blob URL is no longer theirs: {body:?}")),
         },
+    },
+    Case {
+        name: "a child frame created with an unknown permissions-policy feature",
+        from: At::Committed,
+        sends: |cx| {
+            a_child_frame_with_policy(
+                cx,
+                WirePolicyDeclaration {
+                    feature: 250,
+                    matches_all: false,
+                    matches_opaque_src: false,
+                    matches_self: false,
+                    allowed_origins: BoundedVec::new(),
+                },
+            )
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidFramePolicy),
+        then: nothing_else,
+    },
+    Case {
+        name: "a child frame created with a subdomain wildcard in its container policy",
+        from: At::Committed,
+        sends: |cx| {
+            let mut allowed_origins = BoundedVec::new();
+            allowed_origins
+                .try_push(
+                    BoundedString::try_new("https://*.example.test".to_owned())
+                        .expect("origin pattern fits"),
+                )
+                .expect("one origin fits");
+            a_child_frame_with_policy(
+                cx,
+                WirePolicyDeclaration {
+                    feature: PermissionsPolicyFeature::Geolocation as u8,
+                    matches_all: false,
+                    matches_opaque_src: false,
+                    matches_self: false,
+                    allowed_origins,
+                },
+            )
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidFramePolicy),
+        then: nothing_else,
     },
 ];
 
