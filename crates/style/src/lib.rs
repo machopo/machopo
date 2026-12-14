@@ -5690,6 +5690,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 if include_backdrop && !index.backdrop.is_empty() {
                     offer_bucket(&index.backdrop, BucketProbe::Other);
                 }
+                if !index.fullscreen.is_empty() && cx.is_fullscreen(element) {
+                    offer_bucket(&index.fullscreen, BucketProbe::Other);
+                }
             }
             Which::MarkerOnly => {
                 if !index.marker.is_empty() {

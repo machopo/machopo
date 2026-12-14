@@ -19,6 +19,17 @@ pub enum ToggleState {
     Open,
 }
 
+/// Kind of event queued in a document's pending fullscreen events list
+/// (WHATWG Fullscreen "run the fullscreen steps").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullscreenEventKind {
+    Change,
+    Error,
+}
+
+/// One queued entry in `DocumentData::pending_fullscreen_events`.
+pub(crate) type PendingFullscreenEvent = (FullscreenEventKind, NodeId);
+
 impl ToggleState {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -269,6 +280,7 @@ pub(crate) struct TopLayerData {
     pub(crate) in_top_layer: Cell<bool>,
     pub(crate) is_modal: Cell<bool>,
     pub(crate) popover_open: Cell<bool>,
+    pub(crate) is_fullscreen: Cell<bool>,
     /// Whether the currently open popover was opened in `"auto"` state (tracked
     /// independently of live attribute value so attribute mutations still hide
     /// from `DocumentData::auto_popover_list`).
@@ -340,6 +352,7 @@ impl<'gc> Cx<'_, 'gc> {
                 in_top_layer: Cell::new(false),
                 is_modal: Cell::new(false),
                 popover_open: Cell::new(false),
+                is_fullscreen: Cell::new(false),
                 popover_opened_as_auto: Cell::new(false),
                 popover_showing_or_hiding: Cell::new(false),
                 popover_invoker: None,
@@ -869,7 +882,7 @@ impl<'gc> Cx<'_, 'gc> {
             data.previously_focused.set(self.gc, None);
             data.requesting_close.set(false);
             if data.is_modal.get() {
-                if data.popover_open.get() {
+                if data.popover_open.get() || data.is_fullscreen.get() {
                     data.is_modal.set(false);
                     self.state_changed(dialog, AttributeChanges::MODAL);
                     self.sync_topmost_modal_dialog(document);
@@ -969,6 +982,253 @@ impl<'gc> Cx<'_, 'gc> {
             .is_some_and(|data| data.popover_open.get())
     }
 
+    /// Whether `element` currently has its fullscreen flag set (`:fullscreen`).
+    #[inline]
+    pub fn is_fullscreen(&self, element: NodeRef<'gc>) -> bool {
+        if !self.has_seen_top_layer() {
+            return false;
+        }
+        self.existing_top_layer_data(element)
+            .is_some_and(|data| data.is_fullscreen.get())
+    }
+
+    /// The topmost element in `document`'s top layer whose fullscreen flag is
+    /// set (WHATWG Fullscreen "fullscreen element", Blink's
+    /// `Fullscreen::FullscreenElementFrom`).
+    pub fn fullscreen_element(&self, document: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        if !self.has_seen_top_layer() {
+            return None;
+        }
+        let list = self.document_data(document)?.top_layer.get(self.gc)?;
+        for index in (0..list.len()).rev() {
+            if let Some(node) = list.get(self.gc, index)
+                && self.is_fullscreen(node)
+            {
+                return Some(node);
+            }
+        }
+        None
+    }
+
+    /// All elements in `document`'s top layer whose fullscreen flag is set,
+    /// in stack order (bottom to top).
+    pub fn fullscreen_elements(&self, document: NodeRef<'gc>) -> Vec<NodeRef<'gc>> {
+        if !self.has_seen_top_layer() {
+            return Vec::new();
+        }
+        let Some(list) = self
+            .document_data(document)
+            .and_then(|data| data.top_layer.get(self.gc))
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for index in 0..list.len() {
+            if let Some(node) = list.get(self.gc, index)
+                && self.is_fullscreen(node)
+            {
+                out.push(node);
+            }
+        }
+        out
+    }
+
+    /// Sets `element`'s fullscreen flag and places (or moves) it at the top of
+    /// `document`'s top layer (WHATWG Fullscreen "fullscreen an element").
+    /// Returns `true` if the fullscreen state or top-layer ordering changed.
+    pub fn enter_fullscreen_element(&self, document: NodeRef<'gc>, element: NodeRef<'gc>) -> bool {
+        debug_assert_eq!(self.kind(document), NodeKind::Document);
+        debug_assert_eq!(self.kind(element), NodeKind::Element);
+        let data = self.top_layer_data(element);
+        let doc_data = self.ensure_document_data(document);
+        let list = match doc_data.top_layer.get(self.gc) {
+            Some(list) => list,
+            None => {
+                let list = HeapVector::<Node>::new(self.gc, 2);
+                doc_data.top_layer.set(self.gc, Some(list));
+                list
+            }
+        };
+        let mut top_layer_changed = false;
+        if data.in_top_layer.get() {
+            let len = list.len();
+            if let Some(idx) = (0..len).find(|&i| {
+                list.get(self.gc, i)
+                    .is_some_and(|node| Gc::ptr_eq(node, element))
+            }) {
+                if idx.saturating_add(1) < len {
+                    let _ = list.remove(self.gc, idx);
+                    list.push(self.gc, element);
+                    top_layer_changed = true;
+                }
+            } else {
+                list.push(self.gc, element);
+                top_layer_changed = true;
+            }
+        } else {
+            list.push(self.gc, element);
+            data.in_top_layer.set(true);
+            top_layer_changed = true;
+        }
+        let was_fullscreen = data.is_fullscreen.replace(true);
+        self.see(crate::form::TOP_LAYER_SEEN);
+        if top_layer_changed {
+            doc_data
+                .top_layer_version
+                .set(doc_data.top_layer_version.get().wrapping_add(1));
+            self.tree_changed();
+            if self.is_connected(element) {
+                self.mark_local_style_recalc(element);
+                self.set_needs_reattach(element);
+            }
+            self.refresh_hover_chain(document);
+        }
+        if !was_fullscreen {
+            self.state_changed(
+                element,
+                AttributeChanges::FULLSCREEN | AttributeChanges::MODAL,
+            );
+            if !top_layer_changed && self.is_connected(element) {
+                self.mark_local_style_recalc(element);
+            }
+        }
+        !was_fullscreen || top_layer_changed
+    }
+
+    /// Clears `element`'s fullscreen flag and removes it from `document`'s top
+    /// layer if it is not also open as a modal dialog or popover (WHATWG
+    /// Fullscreen "unfullscreen an element"). Returns `true` if `element` had
+    /// its fullscreen flag set.
+    pub fn exit_fullscreen_element(&self, document: NodeRef<'gc>, element: NodeRef<'gc>) -> bool {
+        if !self.is_fullscreen(element) {
+            return false;
+        }
+        let keep_in_top_layer = self.existing_top_layer_data(element).is_some_and(|data| {
+            data.is_fullscreen.set(false);
+            data.is_modal.get() || data.popover_open.get()
+        });
+        self.state_changed(
+            element,
+            AttributeChanges::FULLSCREEN | AttributeChanges::MODAL,
+        );
+        if !keep_in_top_layer {
+            let _ = self.remove_from_top_layer(document, element);
+        } else if self.is_connected(element) {
+            self.mark_local_style_recalc(element);
+            self.set_needs_reattach(element);
+        }
+        true
+    }
+
+    /// Saved viewport scroll offset before entering fullscreen in `document`.
+    pub fn saved_fullscreen_scroll(&self, document: NodeRef<'gc>) -> Option<(f32, f32)> {
+        let data = self.document_data(document)?;
+        let x = data.fullscreen_scroll_restore_x.get()?;
+        Some((x, data.fullscreen_scroll_restore_y.get()))
+    }
+
+    /// Records or clears the saved viewport scroll offset for `document`.
+    pub fn set_saved_fullscreen_scroll(&self, document: NodeRef<'gc>, pos: Option<(f32, f32)>) {
+        let data = self.ensure_document_data(document);
+        match pos {
+            Some((x, y)) => {
+                data.fullscreen_scroll_restore_x.set(Some(x));
+                data.fullscreen_scroll_restore_y.set(y);
+            }
+            None => {
+                data.fullscreen_scroll_restore_x.set(None);
+                data.fullscreen_scroll_restore_y.set(0.0);
+            }
+        }
+    }
+
+    /// Takes and clears the saved viewport scroll offset for `document`.
+    pub fn take_saved_fullscreen_scroll(&self, document: NodeRef<'gc>) -> Option<(f32, f32)> {
+        let data = self.document_data(document)?;
+        let x = data.fullscreen_scroll_restore_x.take()?;
+        let y = data.fullscreen_scroll_restore_y.replace(0.0);
+        Some((x, y))
+    }
+
+    /// Appends a pending fullscreen event to `document`'s queue.
+    pub fn push_pending_fullscreen_event(
+        &self,
+        document: NodeRef<'gc>,
+        kind: FullscreenEventKind,
+        element: NodeId,
+    ) {
+        self.ensure_document_data(document)
+            .pending_fullscreen_events
+            .borrow_mut()
+            .push((kind, element));
+    }
+
+    /// Drains `document`'s pending fullscreen events list in FIFO order.
+    pub fn take_pending_fullscreen_events(
+        &self,
+        document: NodeRef<'gc>,
+    ) -> Vec<(FullscreenEventKind, NodeId)> {
+        self.document_data(document).map_or_else(Vec::new, |data| {
+            std::mem::take(&mut *data.pending_fullscreen_events.borrow_mut())
+        })
+    }
+
+    /// Whether `document` has queued pending fullscreen events.
+    pub fn has_pending_fullscreen_events(&self, document: NodeRef<'gc>) -> bool {
+        self.document_data(document)
+            .is_some_and(|data| !data.pending_fullscreen_events.borrow().is_empty())
+    }
+
+    /// Queues a task on `document`'s window to run WHATWG Fullscreen
+    /// "run the fullscreen steps".
+    pub fn queue_fullscreen_steps_task(&self, document: NodeRef<'gc>) {
+        let Some(window) = self.window_of(document) else {
+            return;
+        };
+        self.push_element_task(
+            window,
+            document,
+            names::NONE,
+            crate::window::FULLSCREEN_STEPS,
+            0,
+        );
+    }
+
+    /// Queues deferred local completion for `Element.requestFullscreen()` on
+    /// `document`'s window.
+    pub fn queue_fullscreen_request_task(
+        &self,
+        document: NodeRef<'gc>,
+        element: NodeRef<'gc>,
+        promise: u64,
+    ) {
+        let Some(window) = self.window_of(document) else {
+            return;
+        };
+        self.push_element_task(
+            window,
+            element,
+            names::NONE,
+            crate::window::FULLSCREEN_REQUEST,
+            promise,
+        );
+    }
+
+    /// Queues deferred local completion for `Document.exitFullscreen()` on
+    /// `document`'s window.
+    pub fn queue_fullscreen_exit_task(&self, document: NodeRef<'gc>, promise: u64) {
+        let Some(window) = self.window_of(document) else {
+            return;
+        };
+        self.push_element_task(
+            window,
+            document,
+            names::NONE,
+            crate::window::FULLSCREEN_EXIT,
+            promise,
+        );
+    }
+
     /// Adds `element` to the end of `document`'s top layer if not already in it.
     /// Returns `true` if `element` was newly added.
     pub fn add_to_top_layer(&self, document: NodeRef<'gc>, element: NodeRef<'gc>) -> bool {
@@ -1034,18 +1294,28 @@ impl<'gc> Cx<'_, 'gc> {
             return false;
         };
         let _ = list.remove(self.gc, index);
-        let was_modal = self.existing_top_layer_data(element).is_some_and(|data| {
-            data.in_top_layer.set(false);
-            let modal = data.is_modal.get();
-            data.is_modal.set(false);
-            modal
-        });
+        let (was_modal, was_fullscreen) =
+            self.existing_top_layer_data(element)
+                .map_or((false, false), |data| {
+                    data.in_top_layer.set(false);
+                    let modal = data.is_modal.replace(false);
+                    let fullscreen = data.is_fullscreen.replace(false);
+                    (modal, fullscreen)
+                });
         doc_data
             .top_layer_version
             .set(doc_data.top_layer_version.get().wrapping_add(1));
         self.tree_changed();
+        if was_fullscreen {
+            self.state_changed(
+                element,
+                AttributeChanges::FULLSCREEN | AttributeChanges::MODAL,
+            );
+        }
         if was_modal {
-            self.state_changed(element, AttributeChanges::MODAL);
+            if !was_fullscreen {
+                self.state_changed(element, AttributeChanges::MODAL);
+            }
             self.sync_topmost_modal_dialog(document);
         }
         if self.is_connected(element) {
@@ -1417,7 +1687,7 @@ impl<'gc> Cx<'_, 'gc> {
                     AttributeChanges::POPOVER_OPEN | AttributeChanges::OPEN,
                 );
             }
-            if data.in_top_layer.get() && !data.is_modal.get() {
+            if data.in_top_layer.get() && !data.is_modal.get() && !data.is_fullscreen.get() {
                 let _ = self.remove_from_top_layer(document, node);
             }
         }
@@ -1494,12 +1764,23 @@ impl<'gc> Cx<'_, 'gc> {
         data.popover_opened_as_auto.set(false);
         data.popover_showing_or_hiding.set(false);
         data.requesting_close.set(false);
+        let was_fullscreen = data.is_fullscreen.get();
         if data.in_top_layer.get() {
             let _ = self.remove_from_top_layer(document, node);
-        } else if data.is_modal.get() {
-            data.is_modal.set(false);
-            self.state_changed(node, AttributeChanges::MODAL);
-            self.sync_topmost_modal_dialog(document);
+        } else {
+            if data.is_modal.replace(false) {
+                self.state_changed(node, AttributeChanges::MODAL);
+                self.sync_topmost_modal_dialog(document);
+            }
+            if data.is_fullscreen.replace(false) {
+                self.state_changed(node, AttributeChanges::FULLSCREEN | AttributeChanges::MODAL);
+            }
+        }
+        if was_fullscreen {
+            self.record_element_change(crate::ElementChange::FullscreenElementRemoved {
+                document: self.node_id(document),
+                element: self.node_id(node),
+            });
         }
     }
 
@@ -2035,6 +2316,121 @@ mod tests {
             assert!(!cx.is_in_top_layer(p1));
             assert!(!cx.is_in_top_layer(p2));
             assert!(!cx.has_open_auto_popovers(doc));
+        });
+    }
+
+    #[test]
+    fn fullscreen_top_layer_stack_reordering_scroll_and_disconnect() {
+        let mut dom = Dom::new();
+        dom.mutate(|cx| {
+            let doc = cx.create_document(false);
+            let html = cx.create_element(doc, QualName::html("html"));
+            let body = cx.create_element(doc, QualName::html("body"));
+            let outer = cx.create_element(doc, QualName::html("div"));
+            let inner = cx.create_element(doc, QualName::html("div"));
+            cx.append_child(doc, html).unwrap();
+            cx.append_child(html, body).unwrap();
+            cx.append_child(body, outer).unwrap();
+            cx.append_child(outer, inner).unwrap();
+
+            assert!(!cx.is_fullscreen(outer));
+            assert!(cx.fullscreen_element(doc).is_none());
+            assert!(cx.fullscreen_elements(doc).is_empty());
+
+            // Enter outer, then inner (nested fullscreen stack).
+            assert!(cx.enter_fullscreen_element(doc, outer));
+            assert!(cx.is_fullscreen(outer));
+            assert!(cx.is_in_top_layer(outer));
+            assert!(
+                cx.fullscreen_element(doc)
+                    .is_some_and(|n| Gc::ptr_eq(n, outer))
+            );
+            assert!(cx.topmost_modal_dialog(doc).is_none());
+            assert!(
+                !cx.is_inert(body),
+                "fullscreen must not mark background inert"
+            );
+
+            assert!(cx.enter_fullscreen_element(doc, inner));
+            assert!(cx.is_fullscreen(outer));
+            assert!(cx.is_fullscreen(inner));
+            assert!(
+                cx.fullscreen_element(doc)
+                    .is_some_and(|n| Gc::ptr_eq(n, inner))
+            );
+            let stack = cx.fullscreen_elements(doc);
+            assert_eq!(stack.len(), 2);
+            assert!(Gc::ptr_eq(stack[0], outer));
+            assert!(Gc::ptr_eq(stack[1], inner));
+
+            // Re-entering `inner` (already topmost) is a no-op.
+            assert!(!cx.enter_fullscreen_element(doc, inner));
+
+            // Re-entering `outer` reorders `outer` above `inner` in top layer.
+            assert!(cx.enter_fullscreen_element(doc, outer));
+            assert!(
+                cx.fullscreen_element(doc)
+                    .is_some_and(|n| Gc::ptr_eq(n, outer))
+            );
+            let reordered = cx.fullscreen_elements(doc);
+            assert_eq!(reordered.len(), 2);
+            assert!(Gc::ptr_eq(reordered[0], inner));
+            assert!(Gc::ptr_eq(reordered[1], outer));
+
+            // Saved scroll offset round-trips cleanly.
+            assert_eq!(cx.saved_fullscreen_scroll(doc), None);
+            cx.set_saved_fullscreen_scroll(doc, Some((12.5, 340.0)));
+            assert_eq!(cx.saved_fullscreen_scroll(doc), Some((12.5, 340.0)));
+            assert_eq!(cx.take_saved_fullscreen_scroll(doc), Some((12.5, 340.0)));
+            assert_eq!(cx.saved_fullscreen_scroll(doc), None);
+
+            // Pending fullscreen events drain in FIFO order.
+            assert!(!cx.has_pending_fullscreen_events(doc));
+            cx.push_pending_fullscreen_event(
+                doc,
+                super::FullscreenEventKind::Change,
+                cx.node_id(outer),
+            );
+            cx.push_pending_fullscreen_event(
+                doc,
+                super::FullscreenEventKind::Error,
+                cx.node_id(inner),
+            );
+            assert!(cx.has_pending_fullscreen_events(doc));
+            let events = cx.take_pending_fullscreen_events(doc);
+            assert_eq!(
+                events,
+                vec![
+                    (super::FullscreenEventKind::Change, cx.node_id(outer)),
+                    (super::FullscreenEventKind::Error, cx.node_id(inner)),
+                ]
+            );
+            assert!(!cx.has_pending_fullscreen_events(doc));
+
+            // Exit topmost (`outer`): leaves `inner` fullscreen and in top layer.
+            assert!(cx.exit_fullscreen_element(doc, outer));
+            assert!(!cx.is_fullscreen(outer));
+            assert!(!cx.is_in_top_layer(outer));
+            assert!(cx.is_fullscreen(inner));
+            assert!(
+                cx.fullscreen_element(doc)
+                    .is_some_and(|n| Gc::ptr_eq(n, inner))
+            );
+            assert!(!cx.exit_fullscreen_element(doc, outer));
+
+            // Disconnecting a fullscreen element clears state and records ElementChange.
+            let _ = cx.take_element_changes();
+            cx.remove(inner);
+            assert!(!cx.is_fullscreen(inner));
+            assert!(!cx.is_in_top_layer(inner));
+            assert!(cx.fullscreen_element(doc).is_none());
+            let changes = cx.take_element_changes();
+            assert!(
+                changes.contains(&crate::ElementChange::FullscreenElementRemoved {
+                    document: cx.node_id(doc),
+                    element: cx.node_id(inner),
+                })
+            );
         });
     }
 }

@@ -403,6 +403,12 @@ fn a_guest_gets_the_plain_members() {
                     "onvisibilitychange",
                     "onprerenderingchange",
                     "onprerenderingchange",
+                    // Fullscreen API (Promise and event handlers).
+                    "exitFullscreen",
+                    "onfullscreenchange",
+                    "onfullscreenchange",
+                    "onfullscreenerror",
+                    "onfullscreenerror",
                 ],
                 "DocumentType" | "CharacterData" => &["before", "after", "replaceWith"],
                 // The constructors (the caller's realm's document).
@@ -420,6 +426,7 @@ fn a_guest_gets_the_plain_members() {
                     "serializable",
                     "host",
                     "activeElement",
+                    "fullscreenElement",
                     "elementFromPoint",
                     "elementsFromPoint",
                     "getAnimations",
@@ -471,6 +478,12 @@ fn a_guest_gets_the_plain_members() {
                     // Animations, keyframes (script objects).
                     "animate",
                     "getAnimations",
+                    // Fullscreen API (Promise, dictionary, and event handlers).
+                    "requestFullscreen",
+                    "onfullscreenchange",
+                    "onfullscreenchange",
+                    "onfullscreenerror",
+                    "onfullscreenerror",
                 ],
                 // SVG's values (`SVGRect`, `SVGMatrix`, `SVGPoint`), and
                 // a `DOMPointInit`.

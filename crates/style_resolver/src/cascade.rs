@@ -1351,11 +1351,14 @@ fn adjust_with_flags(
     let mut display = style.display;
     theme::adjust_style(&mut style);
     style.original_display = style.display;
-    // Top-layer boxes are always out of flow (CSS Position 4 "Top Layer",
-    // Blink's `StyleAdjuster::AdjustComputedStyle`): `static`, `relative`, and
-    // `sticky` compute to `absolute`, which also forces `float: none`,
-    // blockification, and text-decoration stopping below.
+    // Non-root top-layer boxes are always out of flow (CSS Position 4 "Top
+    // Layer", Blink's `StyleAdjuster::AdjustComputedStyle`): `static`,
+    // `relative`, and `sticky` compute to `absolute`, which also forces
+    // `float: none`, blockification, and text-decoration stopping below. The
+    // root element stays in-flow when fullscreened so offset properties on
+    // `:root` remain no-ops.
     if in_top_layer
+        && !is_root
         && matches!(
             style.position,
             computed_style::Position::Static

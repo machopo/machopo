@@ -124,6 +124,7 @@ movementX
 movementY
 multiEntry
 name
+navigationUI
 newState
 newURL
 newValue

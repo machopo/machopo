@@ -2810,6 +2810,172 @@ fn top_layer_pseudos_backdrop_and_inert_style_propagation() {
     assert!(styles["ds"].is_inert);
 }
 
+/// `:fullscreen` matches fullscreen elements, syncs `:modal` without marking
+/// background elements inert, applies the WHATWG UA stylesheet (including
+/// `:not(:root):fullscreen`, non-`!important` `object-fit: contain`,
+/// `iframe:fullscreen`, and `:not(:root):fullscreen::backdrop` across HTML,
+/// SVG, and MathML), and invalidates descendant selectors on state changes.
+#[test]
+fn fullscreen_pseudo_class_modal_without_inert_and_ua_stylesheet() {
+    let mut page = Page::new(
+        "<!DOCTYPE html><html id=root><style>
+            #box { margin: 42px; box-sizing: content-box; transform: scale(0.5); }
+            #box:fullscreen { color: rgb(1, 2, 3); }
+            #box:modal { font-size: 21px; }
+            #cover:fullscreen { object-fit: cover !important; }
+            #frame { border: 1px solid blue; padding: 3px; transform: scale(0.5); }
+            #pass { color: red; }
+            :root:fullscreen #pass { color: green; }
+            #sibling { color: black; }
+        </style>
+        <div id=box><span id=pass>ok</span></div>
+        <div id=cover></div>
+        <iframe id=frame></iframe>
+        <svg id=sv></svg>
+        <math id=ma></math>
+        <div id=sibling></div></html>",
+    );
+
+    let initial = page.styles();
+    assert_eq!(initial["box"].position, computed_style::Position::Static);
+    assert_eq!(
+        initial["box"].rare.object_fit,
+        computed_style::ObjectFit::Fill
+    );
+    assert_eq!(initial["pass"].color, RED);
+    assert!(!initial["sibling"].is_inert);
+
+    // Enter fullscreen on `#box`: UA `:not(:root):fullscreen` applies,
+    // `:fullscreen` & `:modal` match, `::backdrop` gets black background,
+    // and `#sibling` stays non-inert.
+    page.change(|cx, doc| {
+        let el = crate::by_id(cx, doc, "box").unwrap();
+        cx.enter_fullscreen_element(doc, el);
+    });
+    let styles = page.styles();
+    assert_eq!(styles["box"].position, computed_style::Position::Fixed);
+    assert_eq!(
+        styles["box"].box_data.box_sizing,
+        computed_style::BoxSizing::BorderBox
+    );
+    assert_eq!(
+        styles["box"].surround.margin.top,
+        computed_style::LengthPercentageOrAuto::LengthPercentage(
+            computed_style::LengthPercentage::Px(0.0)
+        )
+    );
+    assert_eq!(
+        styles["box"].rare.object_fit,
+        computed_style::ObjectFit::Contain
+    );
+    assert!(styles["box"].effects.transform.is_empty());
+    assert_eq!(styles["box"].color, Color::rgb(1, 2, 3));
+    assert_eq!(styles["box"].font.size, 21.0);
+    assert!(
+        !styles["sibling"].is_inert,
+        "fullscreen matches :modal but must not mark background inert"
+    );
+    let box_backdrop = page.dom.mutate(|cx| {
+        let el = crate::by_id(cx, page.document.get(cx.gc), "box").unwrap();
+        cx.element_style(el, &page.token)
+            .unwrap()
+            .pseudo
+            .as_ref()
+            .unwrap()
+            .backdrop
+            .clone()
+            .unwrap()
+    });
+    assert_eq!(box_backdrop.position, computed_style::Position::Fixed);
+    assert_eq!(
+        box_backdrop.background_color,
+        computed_style::StyleColor::from_computed(&computed_style::ComputedColor::Rgba(
+            Color::rgb(0, 0, 0)
+        ))
+    );
+
+    // Author `:fullscreen { object-fit: cover !important }` overrides UA
+    // non-`!important` `object-fit: contain`.
+    page.change(|cx, doc| {
+        let cover = crate::by_id(cx, doc, "cover").unwrap();
+        cx.enter_fullscreen_element(doc, cover);
+    });
+    assert_eq!(
+        page.styles()["cover"].rare.object_fit,
+        computed_style::ObjectFit::Cover
+    );
+
+    // `iframe:fullscreen` clears border, padding, and transform.
+    page.change(|cx, doc| {
+        let frame = crate::by_id(cx, doc, "frame").unwrap();
+        cx.enter_fullscreen_element(doc, frame);
+    });
+    let frame_style = &page.styles()["frame"];
+    assert_eq!(
+        frame_style.border.style.top,
+        computed_style::BorderStyle::None
+    );
+    assert_eq!(frame_style.border.width.top, 0.0);
+    assert_eq!(
+        frame_style.surround.padding.top,
+        computed_style::LengthPercentage::Px(0.0)
+    );
+    assert!(frame_style.effects.transform.is_empty());
+
+    // `<svg>` and `<math>` also receive UA `:not(:root):fullscreen` and black `::backdrop`.
+    page.change(|cx, doc| {
+        let sv = crate::by_id(cx, doc, "sv").unwrap();
+        let ma = crate::by_id(cx, doc, "ma").unwrap();
+        cx.enter_fullscreen_element(doc, sv);
+        cx.enter_fullscreen_element(doc, ma);
+    });
+    let styles = page.styles();
+    assert_eq!(styles["sv"].position, computed_style::Position::Fixed);
+    assert_eq!(styles["ma"].position, computed_style::Position::Fixed);
+    for id in ["sv", "ma"] {
+        let backdrop = page.dom.mutate(|cx| {
+            let el = crate::by_id(cx, page.document.get(cx.gc), id).unwrap();
+            cx.element_style(el, &page.token)
+                .unwrap()
+                .pseudo
+                .as_ref()
+                .unwrap()
+                .backdrop
+                .clone()
+                .unwrap()
+        });
+        assert_eq!(backdrop.position, computed_style::Position::Fixed);
+        assert_eq!(
+            backdrop.background_color,
+            computed_style::StyleColor::from_computed(&computed_style::ComputedColor::Rgba(
+                Color::rgb(0, 0, 0)
+            ))
+        );
+    }
+
+    // `:root:fullscreen` invalidates descendant `#pass`, while keeping `:root`
+    // out of `:not(:root):fullscreen` (`position: static`).
+    page.change(|cx, doc| {
+        let root = crate::by_id(cx, doc, "root").unwrap();
+        cx.enter_fullscreen_element(doc, root);
+    });
+    let styles = page.styles();
+    assert_eq!(styles["pass"].color, Color::rgb(0, 128, 0));
+    assert_eq!(styles["root"].position, computed_style::Position::Static);
+
+    // Exiting fullscreen reverts styles cleanly.
+    page.change(|cx, doc| {
+        let root = crate::by_id(cx, doc, "root").unwrap();
+        let box_el = crate::by_id(cx, doc, "box").unwrap();
+        cx.exit_fullscreen_element(doc, root);
+        cx.exit_fullscreen_element(doc, box_el);
+    });
+    let after = page.styles();
+    assert_eq!(after["pass"].color, RED);
+    assert_eq!(after["box"].position, computed_style::Position::Static);
+    assert_eq!(after["box"].font.size, 16.0);
+}
+
 /// A `<details>` opening or closing styles again what rules below it use
 /// its `:open` for, though it doesn't change itself: its attribute is a
 /// feature of those rules, as `[open]` would be.

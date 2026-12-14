@@ -76,6 +76,8 @@ pub enum PermissionsPolicyFeature {
     /// `navigator.userAgentData.getHighEntropyValues()` JS high-entropy UA
     /// Client Hints gate (`"ch-ua-high-entropy-values"`, default `*`).
     ChUaHighEntropyValues = 15,
+    /// Fullscreen API (`"fullscreen"`, default allowlist `self`).
+    Fullscreen = 16,
 }
 
 /// A feature's default allowlist when neither header nor container policy
@@ -107,10 +109,11 @@ impl PermissionsPolicyFeature {
         Self::ChUaWow64,
         Self::ChUaFormFactors,
         Self::ChUaHighEntropyValues,
+        Self::Fullscreen,
     ];
 
     /// Bitmask with every registered feature enabled.
-    pub const ALL_BITS: u64 = 0xFFFF;
+    pub const ALL_BITS: u64 = 0x1_FFFF;
 
     /// Canonical lowercase feature token name.
     pub const fn name(self) -> &'static str {
@@ -131,6 +134,7 @@ impl PermissionsPolicyFeature {
             Self::ChUaWow64 => "ch-ua-wow64",
             Self::ChUaFormFactors => "ch-ua-form-factors",
             Self::ChUaHighEntropyValues => "ch-ua-high-entropy-values",
+            Self::Fullscreen => "fullscreen",
         }
     }
 
@@ -153,6 +157,7 @@ impl PermissionsPolicyFeature {
             "ch-ua-wow64" => Some(Self::ChUaWow64),
             "ch-ua-form-factors" => Some(Self::ChUaFormFactors),
             "ch-ua-high-entropy-values" => Some(Self::ChUaHighEntropyValues),
+            "fullscreen" => Some(Self::Fullscreen),
             _ => None,
         }
     }
@@ -191,6 +196,8 @@ impl PermissionsPolicyFeature {
             Some(Self::ChUaFormFactors)
         } else if name.eq_ignore_ascii_case("ch-ua-high-entropy-values") {
             Some(Self::ChUaHighEntropyValues)
+        } else if name.eq_ignore_ascii_case("fullscreen") {
+            Some(Self::Fullscreen)
         } else {
             None
         }
@@ -215,6 +222,7 @@ impl PermissionsPolicyFeature {
             13 => Some(Self::ChUaWow64),
             14 => Some(Self::ChUaFormFactors),
             15 => Some(Self::ChUaHighEntropyValues),
+            16 => Some(Self::Fullscreen),
             _ => None,
         }
     }
@@ -237,7 +245,8 @@ impl PermissionsPolicyFeature {
             | Self::ChUaModel
             | Self::ChUaPlatformVersion
             | Self::ChUaWow64
-            | Self::ChUaFormFactors => DefaultAllowlist::SelfOnly,
+            | Self::ChUaFormFactors
+            | Self::Fullscreen => DefaultAllowlist::SelfOnly,
             Self::SyncXhr
             | Self::ChUa
             | Self::ChUaMobile
@@ -1258,5 +1267,48 @@ mod tests {
             bits |= feature.bit();
         }
         assert_eq!(bits, PermissionsPolicyFeature::ALL_BITS);
+    }
+
+    #[test]
+    fn fullscreen_feature_default_self_and_delegation() {
+        let a = origin("https://a.test");
+        let b = origin("https://b.test");
+        assert_eq!(
+            PermissionsPolicyFeature::from_name("fullscreen"),
+            Some(PermissionsPolicyFeature::Fullscreen)
+        );
+        assert_eq!(
+            PermissionsPolicyFeature::from_ascii_case_insensitive("FULLSCREEN"),
+            Some(PermissionsPolicyFeature::Fullscreen)
+        );
+        assert_eq!(
+            PermissionsPolicyFeature::Fullscreen.default_allowlist(),
+            DefaultAllowlist::SelfOnly
+        );
+        // Default `self`: top-level `a.test` allowed, cross-origin `b.test` denied without delegation.
+        let root = PermissionsPolicy::create_from_parent(None, &[], Vec::new(), a.clone());
+        assert!(root.is_feature_enabled(PermissionsPolicyFeature::Fullscreen));
+        let child_denied =
+            PermissionsPolicy::create_from_parent(Some(&root), &[], Vec::new(), b.clone());
+        assert!(!child_denied.is_feature_enabled(PermissionsPolicyFeature::Fullscreen));
+        // Container policy `fullscreen *` (e.g. `<iframe allowfullscreen>`) delegates to `b.test`.
+        let delegated = vec![ParsedDeclaration {
+            feature: PermissionsPolicyFeature::Fullscreen,
+            allowlist: Allowlist::all(),
+        }];
+        let child_allowed =
+            PermissionsPolicy::create_from_parent(Some(&root), &delegated, Vec::new(), b.clone());
+        assert!(child_allowed.is_feature_enabled(PermissionsPolicyFeature::Fullscreen));
+        // Parent header `fullscreen=()` blocks delegation even with container policy.
+        let blocked_root = PermissionsPolicy::create_from_parent(
+            None,
+            &[],
+            parse_header_value("fullscreen=()", &a),
+            a,
+        );
+        assert!(!blocked_root.is_feature_enabled(PermissionsPolicyFeature::Fullscreen));
+        let child_blocked =
+            PermissionsPolicy::create_from_parent(Some(&blocked_root), &delegated, Vec::new(), b);
+        assert!(!child_blocked.is_feature_enabled(PermissionsPolicyFeature::Fullscreen));
     }
 }

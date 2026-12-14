@@ -158,6 +158,13 @@ pub struct Member {
     /// getter): assigning it defines a data property of the object, which
     /// shadows the attribute.
     pub replaceable: bool,
+    /// WebIDL's `[LegacyLenientSetter]` (`#[lenient_setter]`, a read-only
+    /// attribute's getter): exposes a brand-checked no-op setter function so
+    /// strict-mode assignments silently do nothing.
+    pub lenient_setter: bool,
+    /// WebIDL's `[Unscopable]` (`#[unscopable]`): listed in the interface
+    /// prototype's `Symbol.unscopables` object.
+    pub unscopable: bool,
     /// The interface's indexed getter (`#[indexed]`: a method taking an
     /// index, giving null past the last): `object[i]` calls it. An
     /// anonymous one (`#[indexed(getter)]`, WebIDL's `getter T (unsigned

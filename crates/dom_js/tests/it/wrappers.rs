@@ -78,13 +78,14 @@ fn the_tables_members_are_webidl_shaped() {
     for interface in INTERFACES.iter().filter(|desc| desc.exposed.window) {
         let name = interface.name;
         // An observable array attribute has a setter of its own (WebIDL's),
-        // and so does a `[Replaceable]` one.
+        // and so do `[Replaceable]` and `[LegacyLenientSetter]` ones.
         let has_setter = |member: &str| {
             interface.members.iter().any(|m| {
                 m.name == member
                     && (m.kind == MemberKind::Setter
                         || (m.kind == MemberKind::Getter
                             && (m.replaceable
+                                || m.lenient_setter
                                 || matches!(m.returns, dom_api::TypeDesc::ObservableArray(_)))))
             })
         };

@@ -135,6 +135,11 @@ pub(crate) fn toggle_popover<H: ScriptHost>(
                 "Invalid on dialog elements that are already open as modal.",
             ));
         }
+        if !cx.is_popover_open(el) && cx.is_fullscreen(el) {
+            return Err(invalid_state(
+                "Invalid on elements that are already fullscreen.",
+            ));
+        }
         Ok(cx.is_popover_open(el))
     })?;
 
@@ -227,6 +232,24 @@ pub(crate) fn hide_popovers_for_dialog<H: ScriptHost>(
     }
 }
 
+/// Closes open `"auto"` popovers when `element` enters fullscreen, preserving
+/// any `"auto"` popover ancestor of `element` (`focus_previous = false`,
+/// `fire_events = true`, WHATWG Fullscreen "fullscreen an element").
+pub(crate) fn hide_popovers_for_fullscreen<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
+    let setup = host.read(|cx| {
+        let el = element.get(cx.gc);
+        let doc = cx.document_of(el);
+        if !cx.has_open_auto_popovers(doc) {
+            return None;
+        }
+        let ancestor = find_topmost_popover_ancestor(cx, doc, el, None, false).map(|n| cx.root(n));
+        Some((cx.root(doc), ancestor))
+    });
+    if let Some((doc, ancestor)) = setup {
+        hide_all_popovers_until(host, &doc, ancestor.as_ref(), false, true);
+    }
+}
+
 /// Handles a `CloseWatcherTarget::Popover` close request from `Escape`.
 pub(crate) fn close_popover_from_close_request<H: ScriptHost>(
     host: &mut H,
@@ -287,6 +310,14 @@ fn check_popover_validity<'gc>(
         if throw_exceptions {
             return Err(invalid_state(
                 "Invalid on dialog elements that are already open as modal.",
+            ));
+        }
+        return Ok(false);
+    }
+    if !expected_to_be_showing && cx.is_fullscreen(element) {
+        if throw_exceptions {
+            return Err(invalid_state(
+                "Invalid on elements that are already fullscreen.",
             ));
         }
         return Ok(false);
@@ -532,8 +563,9 @@ pub(crate) fn hide_popover_internal<H: ScriptHost>(
         cx.set_popover_invoker(el, None);
         cx.set_popover_opened_as_auto(el, false);
         cx.set_popover_open(el, false);
-        // Only remove from top layer if it isn't also a modal `<dialog>`.
-        if !cx.is_modal_dialog(el) {
+        // Only remove from top layer if it isn't also a modal `<dialog>` or
+        // fullscreen element.
+        if !cx.is_modal_dialog(el) && !cx.is_fullscreen(el) {
             let _ = cx.remove_from_top_layer(doc, el);
         }
         if fire_events {

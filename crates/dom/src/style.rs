@@ -317,10 +317,13 @@ impl AttributeChanges {
     /// `:user-valid`, `:user-invalid`: a candidate control's user validity
     /// flag flipped, or its validity (or candidacy) changed while interacted.
     pub const USER_VALIDITY: u32 = 1 << 18;
-    /// `:modal`: a `<dialog>` entered or left modal top-layer state.
+    /// `:modal`: a `<dialog>` or fullscreen element entered or left modal
+    /// top-layer state.
     pub const MODAL: u32 = 1 << 19;
     /// `:popover-open`: an element opened or closed as a popover.
     pub const POPOVER_OPEN: u32 = 1 << 20;
+    /// `:fullscreen`: an element entered or left fullscreen top-layer state.
+    pub const FULLSCREEN: u32 = 1 << 21;
     /// The states a form control's native look shows (`ControlState`'s:
     /// hovered, pressed and focused as itself, checked, indeterminate,
     /// disabled as its control).

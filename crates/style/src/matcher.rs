@@ -85,6 +85,7 @@ pub(crate) enum SimplePseudoClass {
     Open,
     Modal,
     PopoverOpen,
+    Fullscreen,
     WindowInactive,
     InternalListBox,
     InternalMultiSelectFocus,
@@ -125,6 +126,7 @@ impl SimplePseudoClass {
             Self::Open => PseudoClass::Open,
             Self::Modal => PseudoClass::Modal,
             Self::PopoverOpen => PseudoClass::PopoverOpen,
+            Self::Fullscreen => PseudoClass::Fullscreen,
             Self::WindowInactive => PseudoClass::WindowInactive,
             Self::InternalListBox => PseudoClass::InternalListBox,
             Self::InternalMultiSelectFocus => PseudoClass::InternalMultiSelectFocus,
@@ -844,6 +846,7 @@ impl BytecodeStore {
                         PseudoClass::Open => SimplePseudoClass::Open,
                         PseudoClass::Modal => SimplePseudoClass::Modal,
                         PseudoClass::PopoverOpen => SimplePseudoClass::PopoverOpen,
+                        PseudoClass::Fullscreen => SimplePseudoClass::Fullscreen,
                         PseudoClass::WindowInactive => SimplePseudoClass::WindowInactive,
                         PseudoClass::InternalListBox => SimplePseudoClass::InternalListBox,
                         PseudoClass::InternalMultiSelectFocus => {

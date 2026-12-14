@@ -1,0 +1,187 @@
+# Stage 1 mutation test spec for RFC 0214 (Fullscreen API).
+# Run with: python3 scripts/test.py mutate rfcs/0214-fullscreen-api/mutate-stage1.toml
+
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "fullscreen::"]
+timeout = 300
+
+[[mutant]]
+name = "site: Fullscreen default allowlist changed to All"
+file = "crates/site/src/permissions_policy.rs"
+from = '''            | Self::ChUaFormFactors
+            | Self::Fullscreen => DefaultAllowlist::SelfOnly,
+            Self::SyncXhr'''
+to = '''            | Self::ChUaFormFactors => DefaultAllowlist::SelfOnly,
+            Self::Fullscreen
+            | Self::SyncXhr'''
+test = ["cargo", "test", "-q", "-p", "site", "fullscreen"]
+
+[[mutant]]
+name = "dom: iframe allowfullscreen attribute change does not emit AllowChanged"
+file = "crates/dom/src/frame.rs"
+from = '''        } else if name == QualifiedName::plain(names::local::ALLOW)
+            || name == QualifiedName::plain(names::local::ALLOWFULLSCREEN)'''
+to = '''        } else if name == QualifiedName::plain(names::local::ALLOW)
+            || false'''
+
+[[mutant]]
+name = "dom_api: allowfullscreen omitted from iframe container policy"
+file = "crates/dom_api/src/permissions_policy.rs"
+from = '''    if cx
+        .attribute_value_by_id(owner, names::local::ALLOWFULLSCREEN)
+        .is_some()
+        && !parsed'''
+to = '''    if false
+        && cx.attribute_value_by_id(owner, names::local::ALLOWFULLSCREEN).is_some()
+        && true
+        && !parsed'''
+
+[[mutant]]
+name = "dom_api: allowfullscreen overrides explicit allow=fullscreen"
+file = "crates/dom_api/src/permissions_policy.rs"
+from = '''        && !parsed
+            .iter()
+            .any(|decl| decl.feature == PermissionsPolicyFeature::Fullscreen)
+    {
+        parsed.push(ParsedDeclaration {'''
+to = '''        && (true
+            || !parsed
+                .iter()
+                .any(|decl| decl.feature == PermissionsPolicyFeature::Fullscreen))
+    {
+        parsed.insert(0, ParsedDeclaration {'''
+
+[[mutant]]
+name = "style_resolver: root element forced to position absolute in top layer"
+file = "crates/style_resolver/src/cascade.rs"
+from = '''    if in_top_layer
+        && !is_root
+        && matches!('''
+to = '''    if in_top_layer
+        && true
+        && matches!('''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "fullscreen"]
+
+[[mutant]]
+name = "style: :modal stops matching fullscreen elements in sequential matcher"
+file = "crates/style/src/selector.rs"
+from = '''            SimplePseudoClass::Modal => {
+                self.cx.is_modal_dialog(self.node) || self.cx.is_fullscreen(self.node)
+            }'''
+to = '''            SimplePseudoClass::Modal => {
+                self.cx.is_modal_dialog(self.node)
+            }'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "fullscreen"]
+
+[[mutant]]
+name = "style: parallel FlatTree omits PSEUDO_MODAL for fullscreen elements"
+file = "crates/style/src/parallel.rs"
+from = '''        if cx.is_fullscreen(element) {
+            pseudo_bits |= PSEUDO_FULLSCREEN | PSEUDO_MODAL;
+        }'''
+to = '''        if cx.is_fullscreen(element) {
+            pseudo_bits |= PSEUDO_FULLSCREEN;
+        }'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "parallel::fullscreen"]
+
+[[mutant]]
+name = "style: fullscreen bucket skipped in matching_with_sink"
+file = "crates/style/src/lib.rs"
+from = '''                if !index.fullscreen.is_empty() && cx.is_fullscreen(element) {'''
+to = '''                if !index.fullscreen.is_empty() && false && cx.is_fullscreen(element) {'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "fullscreen"]
+
+[[mutant]]
+name = "dom: enter_fullscreen_element skips top-layer reordering"
+file = "crates/dom/src/top_layer.rs"
+from = '''                if idx.saturating_add(1) < len {'''
+to = '''                if false && idx.saturating_add(1) < len {'''
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "fullscreen"]
+
+[[mutant]]
+name = "dom: top_layer_node_removed drops FullscreenElementRemoved change"
+file = "crates/dom/src/top_layer.rs"
+from = '''        if was_fullscreen {
+            self.record_element_change(crate::ElementChange::FullscreenElementRemoved {'''
+to = '''        if false && was_fullscreen {
+            self.record_element_change(crate::ElementChange::FullscreenElementRemoved {'''
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "fullscreen"]
+
+[[mutant]]
+name = "dom_api/popover: showPopover allows already-fullscreen element"
+file = "crates/dom_api/src/popover.rs"
+from = '''    if !expected_to_be_showing && cx.is_fullscreen(element) {'''
+to = '''    if false && !expected_to_be_showing && cx.is_fullscreen(element) {'''
+
+[[mutant]]
+name = "dom_api/fullscreen: navigationUI enum validation skipped"
+file = "crates/dom_api/src/fullscreen.rs"
+from = '''    if !VALID_NAVIGATION_UI.contains(&options.navigationUI.as_str()) {'''
+to = '''    if false && !VALID_NAVIGATION_UI.contains(&options.navigationUI.as_str()) {'''
+
+[[mutant]]
+name = "dom_api/fullscreen: HTML <dialog> allowed to enter fullscreen"
+file = "crates/dom_api/src/fullscreen.rs"
+from = '''    if ns == names::HTML_NAMESPACE {
+        local != names::local::DIALOG'''
+to = '''    if ns == names::HTML_NAMESPACE {
+        true || local != names::local::DIALOG'''
+
+[[mutant]]
+name = "dom_api/fullscreen: non-<svg> SVG element allowed to enter fullscreen"
+file = "crates/dom_api/src/fullscreen.rs"
+from = '''    } else if ns == names::SVG_NAMESPACE {
+        local == names::local::SVG'''
+to = '''    } else if ns == names::SVG_NAMESPACE {
+        true || local == names::local::SVG'''
+
+[[mutant]]
+name = "dom_api/fullscreen: showing popover allowed to enter fullscreen"
+file = "crates/dom_api/src/fullscreen.rs"
+from = '''        && !cx.is_popover_open(this)'''
+to = '''        && (true || !cx.is_popover_open(this))'''
+
+[[mutant]]
+name = "dom_api/fullscreen: transient user activation not consumed"
+file = "crates/dom_api/src/fullscreen.rs"
+from = '''    crate::frame::consume_activation(cx, doc);'''
+to = '''    let _ = (cx, doc);'''
+
+[[mutant]]
+name = "dom_api/fullscreen: same-element re-request fires fullscreenchange"
+file = "crates/dom_api/src/fullscreen.rs"
+from = '''            return EnterPrecheck::AlreadyTopmost;'''
+to = '''            return EnterPrecheck::Proceed;'''
+
+[[mutant]]
+name = "dom_api/fullscreen: fullscreen events not composed across shadow boundary"
+file = "crates/dom_api/src/fullscreen.rs"
+from = '''                    composed: true,'''
+to = '''                    composed: false,'''
+
+[[mutant]]
+name = "dom_api/fullscreen: Document.fullscreenElement skips Shadow DOM retargeting"
+file = "crates/dom_api/src/fullscreen.rs"
+from = '''    let candidate = cx.retarget(el, Some(this));
+    Ok(Gc::ptr_eq(cx.root_node(candidate, false), this).then_some(candidate))
+}
+
+/// `ShadowRoot.prototype.fullscreenElement`'''
+to = '''    let _ = cx.retarget(el, Some(this));
+    Ok(Some(el))
+}
+
+/// `ShadowRoot.prototype.fullscreenElement`'''
+
+[[mutant]]
+name = "dom_api/fullscreen: auto popovers not hidden when entering fullscreen"
+file = "crates/dom_api/src/fullscreen.rs"
+from = '''    crate::popover::hide_popovers_for_fullscreen(host, element);'''
+to = '''    let _ = (&host, element);'''
+
+[[mutant]]
+name = "dom_api/fullscreen: viewport scroll not restored on final exit"
+file = "crates/dom_api/src/fullscreen.rs"
+from = '''    if cx.fullscreen_element(doc).is_none()
+        && let Some((x, y)) = cx.take_saved_fullscreen_scroll(doc)'''
+to = '''    if false
+        && let Some((x, y)) = cx.take_saved_fullscreen_scroll(doc)'''

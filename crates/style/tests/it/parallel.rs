@@ -742,3 +742,65 @@ fn incremental_recalc_root_and_arena_reuse_across_many_recalcs() {
         ]
     });
 }
+
+#[test]
+fn fullscreen_pseudo_and_modal_match_identically_in_parallel_walk() {
+    let mut html = String::from(
+        "<!doctype html><style>
+            :fullscreen { color: rgb(12, 34, 56); }
+            .item:modal { font-size: 20px; }
+            #host:fullscreen .child { background-color: rgb(0, 128, 0); }
+            .dirty .item { letter-spacing: 1px; }
+        </style><div id='host'>",
+    );
+    for i in 0..80 {
+        html.push_str(&format!(
+            "<div class='item' id='i{i}'><span class='child' id='c{i}'>x</span></div>"
+        ));
+    }
+    html.push_str("</div>");
+
+    compare_single_vs_parallel(&html, 16, |page, is_parallel| {
+        page.recalc();
+        if is_parallel {
+            assert_eq!(page.engine.parallel_walks_for_testing(), 1);
+        }
+        let s1 = snapshot_step(page);
+
+        page.with("host", |cx, host| {
+            let doc = cx.document_of(host);
+            cx.enter_fullscreen_element(doc, host);
+            cx.set_attribute(host, "class", "dirty");
+        });
+        page.with("i5", |cx, item| {
+            let doc = cx.document_of(item);
+            cx.enter_fullscreen_element(doc, item);
+        });
+        page.recalc();
+        if is_parallel {
+            assert_eq!(page.engine.parallel_walks_for_testing(), 2);
+        }
+        let s2 = snapshot_step(page);
+
+        page.with("host", |cx, host| {
+            let doc = cx.document_of(host);
+            cx.exit_fullscreen_element(doc, host);
+            cx.remove_attribute(host, "class");
+        });
+        page.with("i5", |cx, item| {
+            let doc = cx.document_of(item);
+            cx.exit_fullscreen_element(doc, item);
+        });
+        page.recalc();
+        if is_parallel {
+            assert_eq!(page.engine.parallel_walks_for_testing(), 3);
+        }
+        let s3 = snapshot_step(page);
+
+        vec![
+            ("fullscreen step 1 initial", s1),
+            ("fullscreen step 2 active", s2),
+            ("fullscreen step 3 exited", s3),
+        ]
+    });
+}

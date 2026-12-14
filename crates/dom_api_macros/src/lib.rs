@@ -176,6 +176,12 @@ enum MemberDef {
         /// `#[replaceable]`: WebIDL's `[Replaceable]`: read-only, but
         /// assigning it makes a data property of the object in its place.
         replaceable: bool,
+        /// `#[lenient_setter]`: WebIDL's `[LegacyLenientSetter]`: read-only,
+        /// with a brand-checked no-op setter function.
+        lenient_setter: bool,
+        /// `#[unscopable]`: WebIDL's `[Unscopable]`: listed in the prototype's
+        /// `@@unscopables`.
+        unscopable: bool,
         /// `#[calls_script]`: its getter runs out of the operation, as a
         /// method that calls script (an event handler's, which its engine
         /// compiles first).
@@ -269,6 +275,9 @@ enum MemberDef {
         cross_origin: bool,
         /// `#[secure_context]`: WebIDL's `[SecureContext]`.
         secure_context: bool,
+        /// `#[unscopable]`: WebIDL's `[Unscopable]`: listed in the prototype's
+        /// `@@unscopables`.
+        unscopable: bool,
     },
     Constructor {
         token: kw::constructor,
@@ -548,8 +557,42 @@ impl MemberDef {
         let (mut indexed_setter, mut legacy_factory) = (false, false);
         let mut cross_origin = None;
         let mut secure_context = false;
+        let mut lenient_setter = false;
+        let mut unscopable = false;
         // Each attribute, and the members it may mark.
         for attr in &attrs {
+            if attr.path().is_ident("lenient_setter") {
+                if !matches!(attr.meta, syn::Meta::Path(_)) {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "`#[lenient_setter]` takes no arguments",
+                    ));
+                }
+                if !input.peek(kw::attribute) {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "`#[lenient_setter]` marks an attribute",
+                    ));
+                }
+                lenient_setter = true;
+                continue;
+            }
+            if attr.path().is_ident("unscopable") {
+                if !matches!(attr.meta, syn::Meta::Path(_)) {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "`#[unscopable]` takes no arguments",
+                    ));
+                }
+                if !input.peek(kw::method) && !input.peek(kw::attribute) {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "`#[unscopable]` marks a method or an attribute",
+                    ));
+                }
+                unscopable = true;
+                continue;
+            }
             if attr.path().is_ident("secure_context") {
                 if !matches!(attr.meta, syn::Meta::Path(_)) {
                     return Err(syn::Error::new_spanned(
@@ -857,6 +900,18 @@ impl MemberDef {
                     "a replaceable attribute is a read-only regular one",
                 ));
             }
+            if lenient_setter && (set.is_some() || is_static || unforgeable || replaceable) {
+                return Err(syn::Error::new_spanned(
+                    &attrs[0],
+                    "a lenient_setter attribute is a read-only regular one",
+                ));
+            }
+            if unscopable && is_static {
+                return Err(syn::Error::new_spanned(
+                    &attrs[0],
+                    "a static attribute cannot be `#[unscopable]`",
+                ));
+            }
             let cross_origin = cross_origin.unwrap_or((false, false));
             if (cross_origin.0 || cross_origin.1) && is_static || cross_origin.1 && set.is_none() {
                 return Err(syn::Error::new_spanned(
@@ -877,6 +932,8 @@ impl MemberDef {
                 set,
                 unforgeable,
                 replaceable,
+                lenient_setter,
+                unscopable,
                 calls_script,
                 front,
                 ce_reactions,
@@ -965,6 +1022,7 @@ impl MemberDef {
                 legacy_factory,
                 cross_origin,
                 secure_context,
+                unscopable,
             }
         } else {
             return Err(lookahead.error());
@@ -1366,6 +1424,7 @@ const BUFFER_TYPES: &[&str] = &[
 /// Every `dom_api::typed` return type whose `TypeDesc` is `TypeDesc::Promise(_)`.
 const PROMISE_TYPES: &[&str] = &[
     "PendingPromise",
+    "PendingPromiseOfUndefined",
     "Promise",
     "PromiseEdge",
     "PromiseOfAnimation",
@@ -1657,6 +1716,8 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             pairs: false,
                             setlike: false,
                             replaceable: false,
+                            lenient_setter: false,
+                            unscopable: false,
                             secure_context: #secure_context,
                             exposed: #exposed,
                         }
@@ -1674,6 +1735,8 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                 set,
                 unforgeable,
                 replaceable,
+                lenient_setter,
+                unscopable,
                 calls_script,
                 front,
                 ce_reactions,
@@ -1698,6 +1761,8 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             pairs: false,
                             setlike: false,
                             replaceable: #replaceable,
+                            lenient_setter: #lenient_setter,
+                            unscopable: #unscopable,
                             secure_context: #secure_context,
                             exposed: #exposed,
                         }
@@ -1761,6 +1826,8 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                                 pairs: false,
                                 setlike: false,
                                 replaceable: false,
+                                lenient_setter: false,
+                                unscopable: false,
                                 secure_context: #secure_context,
                                 exposed: #exposed,
                             }
@@ -1806,6 +1873,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                 legacy_factory,
                 cross_origin,
                 secure_context,
+                unscopable,
             } => {
                 let js = js_name(name);
                 let desc_name = if *anonymous {
@@ -1894,6 +1962,8 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             pairs: #pairs,
                             setlike: #setlike,
                             replaceable: false,
+                            lenient_setter: false,
+                            unscopable: #unscopable,
                             secure_context: #secure_context,
                             exposed: #exposed,
                         }
@@ -1964,6 +2034,8 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             pairs: false,
                             setlike: false,
                             replaceable: false,
+                            lenient_setter: false,
+                            unscopable: false,
                             secure_context: false,
                             exposed: #exposed,
                         }

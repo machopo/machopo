@@ -41,6 +41,7 @@ pub(crate) fn pseudo_class_state(class: &PseudoClass) -> u32 {
         PseudoClass::Open => AttributeChanges::OPEN,
         PseudoClass::Modal => AttributeChanges::MODAL,
         PseudoClass::PopoverOpen => AttributeChanges::POPOVER_OPEN,
+        PseudoClass::Fullscreen => AttributeChanges::FULLSCREEN,
         PseudoClass::InternalMultiSelectFocus => AttributeChanges::MULTI_SELECT_FOCUS,
         PseudoClass::Target => AttributeChanges::TARGET,
         // DevTools forcing them (the DOM's changes are of attributes).

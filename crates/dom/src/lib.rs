@@ -119,8 +119,8 @@ mod text_control;
 pub mod time_clamper;
 mod top_layer;
 pub use top_layer::{
-    CloseWatcherEntryInfo, CloseWatcherTarget, DialogClosedBy, PopoverState, PopoverTargetAction,
-    ToggleEventData, ToggleState,
+    CloseWatcherEntryInfo, CloseWatcherTarget, DialogClosedBy, FullscreenEventKind, PopoverState,
+    PopoverTargetAction, ToggleEventData, ToggleState,
 };
 mod traversal;
 mod tree;
@@ -921,6 +921,15 @@ pub struct DocumentData {
     /// Internal close-request stack (HTML §6.6.7 close watcher manager) shared
     /// by `<dialog>` (`Escape` / `closedBy`) and `auto` popovers.
     pub(crate) close_watchers: LocalExternal<RefCell<top_layer::CloseWatcherStack>>,
+    /// Saved viewport scroll position `(x, y)` before the first fullscreen
+    /// element entered in this document (`x` is `None` when none is saved);
+    /// restored on final exit.
+    pub(crate) fullscreen_scroll_restore_x: Cell<Option<f32>>,
+    pub(crate) fullscreen_scroll_restore_y: Cell<f32>,
+    /// Pending `(event_kind, element_id)` entries drained by WHATWG Fullscreen
+    /// "run the fullscreen steps" (Blink's `Fullscreen::event_queue_`).
+    pub(crate) pending_fullscreen_events:
+        LocalExternal<RefCell<Vec<top_layer::PendingFullscreenEvent>>>,
 }
 
 /// A document's readiness (HTML's "current document readiness",

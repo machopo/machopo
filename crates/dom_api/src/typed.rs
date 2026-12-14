@@ -10193,6 +10193,27 @@ impl<I: Interface> RetType for PendingPromise<I> {
     }
 }
 
+/// WebIDL's `Promise<undefined>` settled asynchronously later via
+/// `ScriptHost::settle_promises(&[id], None | Some(err))`.
+pub struct PendingPromiseOfUndefined;
+
+impl RetType for PendingPromiseOfUndefined {
+    const DESC: TypeDesc = TypeDesc::Promise("undefined");
+    type Ret<'gc> = u64;
+    no_prepared!();
+    type Pending<F: FrontTypes> = u64;
+
+    #[inline(always)]
+    fn give<'gc, O: OpFront>(_: &mut O, _: &ApiCx<'_, 'gc>, promise: u64) -> u64 {
+        promise
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, promise: u64) {
+        front.finish_pending_promise(promise, false);
+    }
+}
+
 /// WebIDL's `sequence<PointerEvent>` returned from `PointerEvent`'s own
 /// methods (`getCoalescedEvents`, `getPredictedEvents`): avoids the const-eval
 /// cycle that `Sequence<PointerEvent>` triggers through `PointerEvent::DESC`.

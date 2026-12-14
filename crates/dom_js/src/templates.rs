@@ -503,6 +503,11 @@ impl<'s> Members<'_, 's, '_> {
                             desc.members[index]
                                 .replaceable
                                 .then(|| replaceable_setter(scope, signature, name))
+                        })
+                        .or_else(|| {
+                            desc.members[index]
+                                .lenient_setter
+                                .then(|| lenient_setter(scope, signature))
                         });
                     name_accessor(scope, getter, "get", name);
                     if let Some(setter) = setter {
@@ -554,6 +559,28 @@ fn replaceable_setter<'s>(
         .build(scope);
     checks_receiver(setter);
     setter
+}
+
+/// WebIDL's `[LegacyLenientSetter]` attribute's setter: a brand-checked no-op
+/// function of length 1 that silently ignores assignments.
+fn lenient_setter<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    signature: v8::Local<'s, v8::Signature>,
+) -> v8::Local<'s, v8::FunctionTemplate> {
+    let setter = v8::FunctionTemplate::builder(lenient_noop)
+        .signature(signature)
+        .length(1)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope);
+    checks_receiver(setter);
+    setter
+}
+
+fn lenient_noop(
+    _: &mut v8::PinScope<'_, '_>,
+    _: v8::FunctionCallbackArguments<'_>,
+    _: v8::ReturnValue<'_>,
+) {
 }
 
 fn replace(
@@ -1624,6 +1651,7 @@ pub(crate) fn new_wrapper_unwrapped<'s>(
     if scope.state().0.has_secure_in_chain[interface] {
         ensure_secure_prototype_chain(scope, interface);
     }
+    ensure_unscopables_chain(scope, interface);
     let boilerplate = {
         let (state, mut no_gc) = scope.state();
         let (_, boilerplate) = state.boilerplates[interface]
@@ -2381,7 +2409,78 @@ fn interface_function<'s>(
         function.set_prototype(scope.scope(), parent.into())?;
     }
     ensure_secure_on_interface(scope, interface, function);
+    ensure_unscopables_on_interface(scope, interface, function);
     Some(function)
+}
+
+fn interface_has_unscopables(interface: usize) -> bool {
+    INTERFACES
+        .get(interface)
+        .is_some_and(|desc| desc.members.iter().any(|m| m.unscopable))
+}
+
+fn ensure_unscopables_chain(scope: &mut Scope<'_, '_, '_>, interface: usize) {
+    let mut current = Some(interface);
+    while let Some(idx) = current {
+        if interface_has_unscopables(idx)
+            && let Some(function) = template(scope, idx).get_function(scope.scope())
+        {
+            ensure_unscopables_on_interface(scope, idx, function);
+        }
+        current = INTERFACES.get(idx).and_then(|desc| {
+            desc.parent.map(|parent| {
+                INTERFACES
+                    .iter()
+                    .position(|d| d.name == parent)
+                    .expect("a parent of the table")
+            })
+        });
+    }
+}
+
+/// Installs WebIDL's `@@unscopables` null-prototype object on `function`'s
+/// `prototype` for interfaces that declare any `#[unscopable]` members.
+fn ensure_unscopables_on_interface(
+    scope: &mut Scope<'_, '_, '_>,
+    interface: usize,
+    function: v8::Local<'_, v8::Function>,
+) {
+    if !interface_has_unscopables(interface) {
+        return;
+    }
+    let scope_ = scope.scope();
+    let proto_key = string(scope_, "prototype");
+    let Some(proto_val) = function.get(scope_, proto_key.into()) else {
+        return;
+    };
+    let Ok(proto) = v8::Local::<v8::Object>::try_from(proto_val) else {
+        return;
+    };
+    let sym = v8::Symbol::get_unscopables(scope_);
+    if proto.has_own_property(scope_, sym.into()) == Some(true) {
+        return;
+    }
+    let mut seen: Vec<&'static str> = Vec::new();
+    for member in INTERFACES[interface].members {
+        if member.unscopable && !seen.contains(&member.name) {
+            seen.push(member.name);
+        }
+    }
+    let names: Vec<v8::Local<'_, v8::Name>> = seen
+        .iter()
+        .map(|name| string(scope_, name).into())
+        .collect();
+    let true_val: v8::Local<'_, v8::Value> = v8::Boolean::new(scope_, true).into();
+    let values = vec![true_val; names.len()];
+    let null = v8::null(scope_);
+    let unscopables =
+        v8::Object::with_prototype_and_properties(scope_, null.into(), &names, &values);
+    let _ = proto.define_own_property(
+        scope_,
+        sym.into(),
+        unscopables.into(),
+        v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM,
+    );
 }
 
 /// The prototype's `Symbol.toStringTag`: the interface's name (WebIDL's
@@ -2442,6 +2541,8 @@ mod tests {
             returns: TypeDesc::Promise("undefined"),
             unforgeable: false,
             replaceable: false,
+            lenient_setter: false,
+            unscopable: false,
             indexed: false,
             named: None,
             observable: None,

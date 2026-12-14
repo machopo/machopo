@@ -51,21 +51,21 @@ use crate::typed::{
     OptionOrOptGroup, OptionalClampedI64, OptionalClampedU16, OptionalInterface,
     OptionalNullableU32, OptionalPath2dOrString, OptionalString, OptionalTimingArg,
     OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise, PendingPromise,
-    PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
-    PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
-    PerformanceTimingObject, PointerEventListArg, PointerEventObject, PointerEventSequence,
-    PopStateEventObject, PopoverSourceObject, PositionCallback, PositionErrorCallback,
-    ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny, PromiseOfFontFace,
-    PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined, PromiseRejectionEventObject,
-    RadioNodeListObject, RadioNodeListOrElement, ReaderError, ReaderResult, Records, RelatedTarget,
-    RenderingContext, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii,
-    ScreenOrientationObject, Sequence, Serialized, SharedWorkerObject, SharedWorkerOptionsArg,
-    ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables, StaticRangeInitArg,
-    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings,
-    SubmitEventObject, SubmitterObject, TargetObject, TextEventObject, TimelineArg, TimerHandler,
-    ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TransitionEventObject,
-    U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson, UiEventObject,
-    Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
+    PendingPromiseOfUndefined, PerformanceEntryObject, PerformanceMarkObject,
+    PerformanceMeasureObject, PerformanceNavigationObject, PerformanceObject,
+    PerformanceObserverCallback, PerformanceTimingObject, PointerEventListArg, PointerEventObject,
+    PointerEventSequence, PopStateEventObject, PopoverSourceObject, PositionCallback,
+    PositionErrorCallback, ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation,
+    PromiseOfAny, PromiseOfFontFace, PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined,
+    PromiseRejectionEventObject, RadioNodeListObject, RadioNodeListOrElement, ReaderError,
+    ReaderResult, Records, RelatedTarget, RenderingContext, RequestInfo, ResizeObserverCallback,
+    Rest, RoundRectRadii, ScreenOrientationObject, Sequence, Serialized, SharedWorkerObject,
+    SharedWorkerOptionsArg, ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables,
+    StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
+    StringSequence, Strings, SubmitEventObject, SubmitterObject, TargetObject, TextEventObject,
+    TimelineArg, TimerHandler, ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject,
+    TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
+    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
     WakeLockSentinelObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
     WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
     XhrResponse, XhrUploadObject,
@@ -77,13 +77,13 @@ use crate::{
     css_namespace, css_style, css_style_sheet, cssom, custom_elements, dataset, dialog, document,
     document_loader, document_type, dom_implementation, effect, element, event, event_target,
     eventsource, fetch, file_reader, focus, font_loading, form_data, forms, frame, frame_ops,
-    geolocation, geometry, handlers, headers, history, html, hyperlink, idle, image, indexed_db,
-    inner_text, intersection_observer, location, markup, media_query_list, menu_list, message,
-    mutation_observer, navigator, node, parent_node, performance, permissions_policy, popover,
-    query, range, reflect, request, resize_observer, response, screen, script, scroll, select,
-    selection, shadow_root, slot, storage, svg, svg_geometry, table, text_control, text_encoding,
-    timer, token_list, traversal, ui_event, url, validity, wake_lock, websocket, window,
-    window_or_worker_global_scope, worker, xhr,
+    fullscreen, geolocation, geometry, handlers, headers, history, html, hyperlink, idle, image,
+    indexed_db, inner_text, intersection_observer, location, markup, media_query_list, menu_list,
+    message, mutation_observer, navigator, node, parent_node, performance, permissions_policy,
+    popover, query, range, reflect, request, resize_observer, response, screen, script, scroll,
+    select, selection, shadow_root, slot, storage, svg, svg_geometry, table, text_control,
+    text_encoding, timer, token_list, traversal, ui_event, url, validity, wake_lock, websocket,
+    window, window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -2619,10 +2619,13 @@ crate::declare! {
         #[first(query::query_selector_all_first)]
         method querySelectorAll(selectors: DomString) -> NodeList = query::query_selector_all;
         #[ce_reactions]
+        #[unscopable]
         method append(nodes?: NodesOrStrings) = parent_node::append;
         #[ce_reactions]
+        #[unscopable]
         method prepend(nodes?: NodesOrStrings) = parent_node::prepend;
         #[ce_reactions]
+        #[unscopable]
         method replaceChildren(nodes?: NodesOrStrings) = parent_node::replace_children;
 
         // Most an HTML document makes are HTML elements of no interface of
@@ -2672,6 +2675,20 @@ crate::declare! {
         attribute prerendering: bool, get = document::prerendering;
         #[front]
         attribute onprerenderingchange: EventHandler, get = handlers::document_handler::<{ event_type::PRERENDERINGCHANGE }>, set = handlers::set_document_handler::<_, { event_type::PRERENDERINGCHANGE }>;
+
+        // Fullscreen API (WHATWG Fullscreen).
+        #[lenient_setter]
+        attribute fullscreenEnabled: bool, get = fullscreen::fullscreen_enabled;
+        #[lenient_setter]
+        #[unscopable]
+        attribute fullscreen: bool, get = fullscreen::document_fullscreen;
+        #[lenient_setter]
+        attribute fullscreenElement: Option<Element>, get = fullscreen::document_fullscreen_element;
+        method exitFullscreen() -> PendingPromiseOfUndefined = fullscreen::exit_fullscreen;
+        #[front]
+        attribute onfullscreenchange: EventHandler, get = handlers::document_handler::<{ event_type::FULLSCREENCHANGE }>, set = handlers::set_document_handler::<_, { event_type::FULLSCREENCHANGE }>;
+        #[front]
+        attribute onfullscreenerror: EventHandler, get = handlers::document_handler::<{ event_type::FULLSCREENERROR }>, set = handlers::set_document_handler::<_, { event_type::FULLSCREENERROR }>;
     }
 
     interface DocumentType : Node [DocumentType] {
@@ -2680,12 +2697,16 @@ crate::declare! {
         attribute systemId: DomString, get = document_type::system_id;
         // `ChildNode`'s.
         #[ce_reactions]
+        #[unscopable]
         method before(nodes?: NodesOrStrings) = child_node::before;
         #[ce_reactions]
+        #[unscopable]
         method after(nodes?: NodesOrStrings) = child_node::after;
         #[ce_reactions]
+        #[unscopable]
         method replaceWith(nodes?: NodesOrStrings) = child_node::replace_with;
         #[ce_reactions]
+        #[unscopable]
         method remove() = child_node::remove;
     }
 
@@ -2704,10 +2725,13 @@ crate::declare! {
         #[first(query::query_selector_all_first)]
         method querySelectorAll(selectors: DomString) -> NodeList = query::query_selector_all;
         #[ce_reactions]
+        #[unscopable]
         method append(nodes?: NodesOrStrings) = parent_node::append;
         #[ce_reactions]
+        #[unscopable]
         method prepend(nodes?: NodesOrStrings) = parent_node::prepend;
         #[ce_reactions]
+        #[unscopable]
         method replaceChildren(nodes?: NodesOrStrings) = parent_node::replace_children;
         method getElementById(elementId: DomString) -> Option<Element> = query::get_element_by_id;
     }
@@ -2719,6 +2743,8 @@ crate::declare! {
     interface ShadowRoot : DocumentFragment [] {
         // DocumentOrShadowRoot's.
         attribute activeElement: Option<Element>, get = focus::shadow_active_element;
+        #[lenient_setter]
+        attribute fullscreenElement: Option<Element>, get = fullscreen::shadow_fullscreen_element;
         method elementFromPoint(x: f64, y: f64) -> Option<Element> = geometry::shadow_element_from_point;
         method elementsFromPoint(x: f64, y: f64) -> Sequence<Element> = geometry::elements_from_point;
         // DocumentOrShadowRoot's (CSSOM's).
@@ -2766,6 +2792,7 @@ crate::declare! {
         attribute className: DomString, get = element::class_name, set = element::set_class_name;
         // `Slottable`'s, and its `slot`.
         #[ce_reactions]
+        #[unscopable]
         attribute slot: DomString, get = slot::slot, set = slot::set_slot;
 
         attribute children: HTMLCollection, get = parent_node::children;
@@ -2828,10 +2855,13 @@ crate::declare! {
         #[first(query::query_selector_all_first)]
         method querySelectorAll(selectors: DomString) -> NodeList = query::query_selector_all;
         #[ce_reactions]
+        #[unscopable]
         method append(nodes?: NodesOrStrings) = parent_node::append;
         #[ce_reactions]
+        #[unscopable]
         method prepend(nodes?: NodesOrStrings) = parent_node::prepend;
         #[ce_reactions]
+        #[unscopable]
         method replaceChildren(nodes?: NodesOrStrings) = parent_node::replace_children;
         // `[PutForwards=value]`.
         #[ce_reactions]
@@ -2855,12 +2885,16 @@ crate::declare! {
         attribute assignedSlot: Option<HTMLSlotElement>, get = slot::assigned_slot;
         // `ChildNode`'s.
         #[ce_reactions]
+        #[unscopable]
         method before(nodes?: NodesOrStrings) = child_node::before;
         #[ce_reactions]
+        #[unscopable]
         method after(nodes?: NodesOrStrings) = child_node::after;
         #[ce_reactions]
+        #[unscopable]
         method replaceWith(nodes?: NodesOrStrings) = child_node::replace_with;
         #[ce_reactions]
+        #[unscopable]
         method remove() = child_node::remove;
 
         // CSSOM View's: its boxes as laid out, and scrolling them (every
@@ -2890,6 +2924,18 @@ crate::declare! {
         method setPointerCapture(pointerId: i32) = element::set_pointer_capture;
         method releasePointerCapture(pointerId: i32) = element::release_pointer_capture;
         method hasPointerCapture(pointerId: i32) -> bool = element::has_pointer_capture;
+        // Fullscreen API (WHATWG Fullscreen).
+        method requestFullscreen(options?: FullscreenOptions) -> PendingPromiseOfUndefined =
+            fullscreen::request_fullscreen;
+        #[front]
+        attribute onfullscreenchange: EventHandler, get = handlers::document_handler::<{ event_type::FULLSCREENCHANGE }>, set = handlers::set_document_handler::<_, { event_type::FULLSCREENCHANGE }>;
+        #[front]
+        attribute onfullscreenerror: EventHandler, get = handlers::document_handler::<{ event_type::FULLSCREENERROR }>, set = handlers::set_document_handler::<_, { event_type::FULLSCREENERROR }>;
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary FullscreenOptions {
+        navigationUI: String = String::from("auto"),
     }
 
     dictionary ShowPopoverOptions {
@@ -3754,6 +3800,8 @@ crate::declare! {
         attribute sandbox: DOMTokenList, get = token_list::sandbox, set: DomString = token_list::set_sandbox;
         #[ce_reactions]
         attribute allow: DomString, get = reflect::string::<{ local::ALLOW }>, set = reflect::set_string::<{ local::ALLOW }>;
+        #[ce_reactions]
+        attribute allowFullscreen: bool, get = reflect::boolean::<{ local::ALLOWFULLSCREEN }>, set = reflect::set_boolean::<{ local::ALLOWFULLSCREEN }>;
         #[ce_reactions]
         attribute width: DomString, get = reflect::string::<{ local::WIDTH }>, set = reflect::set_string::<{ local::WIDTH }>;
         #[ce_reactions]
@@ -5929,12 +5977,16 @@ crate::declare! {
         attribute nextElementSibling: Option<Element>, get = child_node::next_element_sibling;
         // `ChildNode`'s.
         #[ce_reactions]
+        #[unscopable]
         method before(nodes?: NodesOrStrings) = child_node::before;
         #[ce_reactions]
+        #[unscopable]
         method after(nodes?: NodesOrStrings) = child_node::after;
         #[ce_reactions]
+        #[unscopable]
         method replaceWith(nodes?: NodesOrStrings) = child_node::replace_with;
         #[ce_reactions]
+        #[unscopable]
         method remove() = child_node::remove;
     }
 

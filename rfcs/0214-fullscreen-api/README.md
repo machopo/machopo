@@ -1,7 +1,7 @@
 # RFC 0214：Fullscreen API（含 OOPIF 跨行程協調、全螢幕退出提示氣泡與 WebDriver `Fullscreen Window`）
 
 - 開始日期：2026-12-14
-- 狀態：👍 已接受：2026-12-14
+- 狀態：🚧 已排程：2026-12-14
 - 細節：無（設計比較與細節併入本份）
 
 ## 摘要
@@ -76,7 +76,9 @@
   - `fullscreen_elements`（或由 `top_layer_elements` 過濾 `is_fullscreen` 的有序清單）：頂端元素為 `fullscreenElement`；巢狀請求把新元素推到 Top Layer 最頂端並設 `is_fullscreen = true`，退出時只移除頂端（或被移除／跨文件移動的那一筆）。
   - `saved_fullscreen_scroll: Option<(f32, f32)>`：於該文件從「無全螢幕元素」進入第一個全螢幕元素時記錄 viewport 捲動座標，於「最後一個全螢幕元素離開」時還原並 clamp 至合法可捲動範圍。
 - **前置與 element ready check**（WHATWG Fullscreen §4）：
-  - 元素必須 connected，且須為 HTML namespace 元素（含 `<dialog>`）、SVG `<svg>` 元素或 MathML `<math>` 元素（拒絕其他 SVG 子元素如 `<rect>`／`<text>` 與非元素節點；WPT `element-request-fullscreen-namespaces.html`、`element-request-fullscreen-svg-*.html` 與 `element-request-fullscreen-dialog.html` 直接驗證此白名單）。
+  - 元素必須 connected，且須為 HTML namespace 元素（**排除 `<dialog>`**）、SVG `<svg>` 元素或 MathML `<math>` 元素（拒絕 `<dialog>`、其他 SVG 子元素如 `<rect>`／`<text>` 與非元素節點，且拒絕已顯示中之 popover；WPT `element-request-fullscreen-namespaces.html`、`element-request-fullscreen-svg-*.html`、`element-request-fullscreen-dialog.html` 與 `fullscreen-request-preconditions.html` 直接驗證此白名單）。
+  - 同文件重複請求已於全螢幕堆疊中但非頂端的元素時，依 WHATWG Fullscreen 將該元素重排移至 Top Layer 頂端；重複請求已是頂端全螢幕元素時靜默 resolve 且不派發 `fullscreenchange`（WPT `fullscreen-reordering.html`、`element-request-fullscreen-same-element.html`）。
+  - `crates/style_resolver/resources/html.css` 的 `:fullscreen:not(:root)` 另包含非 `!important` 的 `object-fit: contain;`（讓作者 `:fullscreen` 規則可覆寫；WPT `fullscreen-ua-stylesheet.html`）。
   - 拒絕非 fully active 文件、缺 `PermissionsPolicyFeature::Fullscreen`、缺 transient user activation（依 WHATWG Fullscreen 規範，所有 `requestFullscreen()` 皆要求 transient activation 並消耗之，WPT `element-request-fullscreen-consume-user-activation.html` 驗證）、以及包含正在全螢幕子孫之特殊邊角（ready check）。
   - 進入全螢幕時依規範呼叫既有 `hide_all_popovers_until` 隱藏開啟中的 `popover="auto"`（WPT `fullscreen-hides-popovers.html`）。
 - **`DocumentOrShadowRoot.fullscreenElement` Shadow DOM retargeting**：對文件頂端全螢幕元素套用 DOM retarget 演算法（若該元素位於閉合或開放 shadow tree 內，外層 `document.fullscreenElement` 回傳其 shadow host，該 `shadowRoot.fullscreenElement` 回傳實際元素；WPT `shadowroot-fullscreen-element.html`）。
@@ -178,7 +180,6 @@
 
 各階段開工前逐條確認的細部設計問題：
 
-- **第 1 階段前**：`DocumentData` 全螢幕堆疊結構與同文件重複 `requestFullscreen()`（對已全螢幕元素或同文件子孫／兄弟）的 exact ready check 與重排細節；`HTMLIFrameElement.allowFullscreen` 變更時與 `allow` 屬性的合併優先順序邊角；以及進入全螢幕時是否依規範略過對無效元素（如 `<dialog>` 與 SVG `<svg>`／`<rect>`）的各別處理。
 - **第 2 階段前**：Browser 與 renderer 之間全螢幕請求／退出訊息的確切欄位與 `generation` 競態仲裁規則；跨行程進入時「等待視窗全螢幕完成 vs 立即下發祖先鏈」的同步點；`fullscreenchange`／`fullscreenerror` 在 `BeginMainFrame` 中的確切派發位置。
 - **第 3 階段前**：`ExclusiveAccessBubble` 的精確視覺尺寸、文案與深淺主題 token；真視窗下 `winit` 全螢幕切換與 macOS／Windows OS 原生退出全螢幕事件同步的處理方式。
 - **第 4 階段前**：headless 模式下 `Browser.setWindowBounds({ windowState: "fullscreen" })` 應採用的目標視窗尺寸（沿用虛擬螢幕尺寸或固定預設大小），以及 WebDriver `SetWindowRect` 退出全螢幕後的還原時序。

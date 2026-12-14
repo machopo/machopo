@@ -408,6 +408,17 @@ pub(crate) fn run_element_task<H: ScriptHost>(
             (ElementTaskKind::Toggle(generation), Some(element)) => {
                 crate::dialog::run_toggle_task(host, &element, generation);
             }
+            (ElementTaskKind::FullscreenSteps, Some(document)) => {
+                crate::fullscreen::run_fullscreen_steps(host, &document);
+            }
+            (ElementTaskKind::FullscreenRequest(promise), Some(element)) => {
+                if let GlobalRoot::Window(window) = global {
+                    crate::fullscreen::run_fullscreen_request_task(host, window, &element, promise);
+                }
+            }
+            (ElementTaskKind::FullscreenExit(promise), Some(document)) => {
+                crate::fullscreen::run_fullscreen_exit_task(host, &document, promise);
+            }
             // An element's, in a worker: none is queued there (its global
             // has no document).
             (
@@ -421,7 +432,10 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                 | ElementTaskKind::JavaScriptUrls
                 | ElementTaskKind::IntersectionObservers
                 | ElementTaskKind::FormNavigation(_)
-                | ElementTaskKind::Toggle(_),
+                | ElementTaskKind::Toggle(_)
+                | ElementTaskKind::FullscreenSteps
+                | ElementTaskKind::FullscreenRequest(_)
+                | ElementTaskKind::FullscreenExit(_),
                 None,
             ) => {}
         }

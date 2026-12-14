@@ -185,6 +185,9 @@ pub enum PseudoClass {
     /// `:popover-open`: an element showing as a popover (HTML; Blink's
     /// `kPseudoPopoverOpen`).
     PopoverOpen,
+    /// `:fullscreen`: an element with its fullscreen flag set (WHATWG
+    /// Fullscreen; Blink's `kPseudoFullScreen`).
+    Fullscreen,
     /// `:window-inactive`: the page doesn't have the focus. Chrome's, on
     /// any element and after `::selection` (Blink's `kPseudoWindowInactive`).
     WindowInactive,
@@ -204,7 +207,7 @@ pub enum PseudoClass {
 }
 
 impl PseudoClass {
-    const ALL: [(Self, &'static str); 30] = [
+    const ALL: [(Self, &'static str); 31] = [
         (Self::Link, "link"),
         (Self::AnyLink, "any-link"),
         (Self::Visited, "visited"),
@@ -234,6 +237,7 @@ impl PseudoClass {
         (Self::Open, "open"),
         (Self::Modal, "modal"),
         (Self::PopoverOpen, "popover-open"),
+        (Self::Fullscreen, "fullscreen"),
         (Self::WindowInactive, "window-inactive"),
     ];
 }

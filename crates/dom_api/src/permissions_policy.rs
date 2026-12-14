@@ -7,8 +7,8 @@ use elise::Gc;
 use protocol::permissions_policy::WireContainerPolicy;
 use protocol::sandbox::SandboxFlags;
 use site::permissions_policy::{
-    ParsedDeclaration, PermissionsPolicy as SitePermissionsPolicy, PermissionsPolicyFeature,
-    parse_allow_attribute,
+    Allowlist, ParsedDeclaration, PermissionsPolicy as SitePermissionsPolicy,
+    PermissionsPolicyFeature, parse_allow_attribute,
 };
 
 use crate::{ApiCx, ApiError};
@@ -65,28 +65,43 @@ fn is_inherited_origin_url(url: &url::Url) -> bool {
         && url.host().is_none()
 }
 
-/// Parses an `<iframe>` element's `allow` attribute against its parent document
-/// origin and resolved container origin. Returns an empty `Vec` fast when the
-/// `allow` attribute is absent or blank.
+/// Parses an `<iframe>` element's `allow` and legacy `allowfullscreen`
+/// attributes against its parent document origin and resolved container origin
+/// (W3C Permissions Policy §7.3). Returns an empty `Vec` fast when neither
+/// attribute grants a declaration.
 pub(crate) fn iframe_container_policy<'gc>(
     cx: &dom::Cx<'_, 'gc>,
     owner: NodeRef<'gc>,
 ) -> Vec<ParsedDeclaration> {
-    let Some(allow) = cx
+    let mut parsed = match cx
         .attribute_value_by_id(owner, names::local::ALLOW)
         .map(|v| v.borrow().to_string())
-    else {
-        return Vec::new();
+    {
+        Some(allow) if !allow.trim().is_empty() => {
+            let parent_doc = cx.document_of(owner);
+            let parent_origin = cx
+                .document_origin(parent_doc)
+                .unwrap_or_else(url::Origin::new_opaque);
+            let container_origin = iframe_container_origin(cx, owner);
+            parse_allow_attribute(&allow, &parent_origin, Some(&container_origin))
+        }
+        _ => Vec::new(),
     };
-    if allow.trim().is_empty() {
-        return Vec::new();
+    // W3C Permissions Policy §7.3: legacy `allowfullscreen` maps to
+    // `fullscreen *` only when `allow` did not already declare `fullscreen`.
+    if cx
+        .attribute_value_by_id(owner, names::local::ALLOWFULLSCREEN)
+        .is_some()
+        && !parsed
+            .iter()
+            .any(|decl| decl.feature == PermissionsPolicyFeature::Fullscreen)
+    {
+        parsed.push(ParsedDeclaration {
+            feature: PermissionsPolicyFeature::Fullscreen,
+            allowlist: Allowlist::all(),
+        });
     }
-    let parent_doc = cx.document_of(owner);
-    let parent_origin = cx
-        .document_origin(parent_doc)
-        .unwrap_or_else(url::Origin::new_opaque);
-    let container_origin = iframe_container_origin(cx, owner);
-    parse_allow_attribute(&allow, &parent_origin, Some(&container_origin))
+    parsed
 }
 
 /// Encodes an `<iframe>` element's parsed `<iframe allow>` container policy for

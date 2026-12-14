@@ -49,6 +49,13 @@ pub enum ElementChange {
     /// removed: HTML §6.12.1 runs the hide popover algorithm (with `beforetoggle`
     /// and focus restoration) once the attribute mutation completes.
     PopoverAttributeChanged(NodeId),
+    /// A fullscreen element was disconnected from `document` (WHATWG Fullscreen
+    /// removing steps): queues `fullscreenchange` and, if `document` now has no
+    /// remaining fullscreen element, triggers exit coordination.
+    FullscreenElementRemoved {
+        document: NodeId,
+        element: NodeId,
+    },
 }
 
 /// What happened to an `<iframe>`.
@@ -408,7 +415,9 @@ impl<'gc> Cx<'_, 'gc> {
             self.record_element_change(ElementChange::Frame(FrameOwnerChange::SrcdocChanged(id)));
         } else if name == QualifiedName::plain(names::local::SANDBOX) {
             self.record_element_change(ElementChange::Frame(FrameOwnerChange::SandboxChanged(id)));
-        } else if name == QualifiedName::plain(names::local::ALLOW) {
+        } else if name == QualifiedName::plain(names::local::ALLOW)
+            || name == QualifiedName::plain(names::local::ALLOWFULLSCREEN)
+        {
             self.record_element_change(ElementChange::Frame(FrameOwnerChange::AllowChanged(id)));
         }
     }

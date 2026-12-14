@@ -96,6 +96,7 @@ mod frame;
 mod frame_ops;
 pub mod frame_tree;
 mod frames;
+pub mod fullscreen;
 mod geolocation;
 mod geometry;
 mod handlers;

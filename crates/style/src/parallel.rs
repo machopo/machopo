@@ -114,6 +114,7 @@ const PSEUDO_USER_VALID: u32 = 1 << 26;
 const PSEUDO_USER_INVALID: u32 = 1 << 27;
 const PSEUDO_MODAL: u32 = 1 << 28;
 const PSEUDO_POPOVER_OPEN: u32 = 1 << 29;
+const PSEUDO_FULLSCREEN: u32 = 1 << 30;
 
 // Per-node output flags written by workers (`StyleOutput::Styled::out_flags`).
 pub(crate) const OUT_STYLE_CHANGED: u8 = 1 << 0;
@@ -791,6 +792,7 @@ impl MatchElement for FlatMatchElement<'_> {
             P::Open => PSEUDO_OPEN,
             P::Modal => PSEUDO_MODAL,
             P::PopoverOpen => PSEUDO_POPOVER_OPEN,
+            P::Fullscreen => PSEUDO_FULLSCREEN,
             P::WindowInactive => return self.tree.window_inactive,
             P::InternalListBox => PSEUDO_INTERNAL_LIST_BOX,
             P::InternalMultiSelectFocus => PSEUDO_INTERNAL_MULTI_SELECT_FOCUS,
@@ -1756,6 +1758,9 @@ fn push_node_record<'gc>(
         }
         if cx.is_popover_open(element) {
             pseudo_bits |= PSEUDO_POPOVER_OPEN | PSEUDO_OPEN;
+        }
+        if cx.is_fullscreen(element) {
+            pseudo_bits |= PSEUDO_FULLSCREEN | PSEUDO_MODAL;
         }
     }
 
@@ -3340,6 +3345,9 @@ fn match_flat_index<'t, 's>(
     }
     if include_backdrop && !index.backdrop.is_empty() {
         offer_bucket(&index.backdrop, BucketProbe::Other);
+    }
+    if !index.fullscreen.is_empty() && tree.pseudo_bits[idx as usize] & PSEUDO_FULLSCREEN != 0 {
+        offer_bucket(&index.fullscreen, BucketProbe::Other);
     }
 
     if !matched_multi.is_empty() {

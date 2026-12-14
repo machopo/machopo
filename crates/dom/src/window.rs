@@ -167,6 +167,9 @@ pub(crate) const WEBSOCKET: u8 = 24;
 pub(crate) const EVENT_SOURCE: u8 = 25;
 pub(crate) const BROADCAST_CHANNEL: u8 = 26;
 pub(crate) const TOGGLE_EVENT: u8 = 27;
+pub(crate) const FULLSCREEN_STEPS: u8 = 28;
+pub(crate) const FULLSCREEN_REQUEST: u8 = 29;
+pub(crate) const FULLSCREEN_EXIT: u8 = 30;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +248,15 @@ pub enum ElementTaskKind {
     /// & Popover API), tagged with the element's toggle-task generation so
     /// superseded tasks become no-ops.
     Toggle(u64),
+    /// WHATWG Fullscreen "run the fullscreen steps": drains a document's
+    /// pending `fullscreenchange` / `fullscreenerror` events.
+    FullscreenSteps,
+    /// Deferred local completion of `Element.requestFullscreen()`, carrying
+    /// the returned promise number (task element is the requested element).
+    FullscreenRequest(u64),
+    /// Deferred local completion of `Document.exitFullscreen()`, carrying
+    /// the returned promise number (task element is the document).
+    FullscreenExit(u64),
 }
 
 /// A timer of the UA's own for an element (Blink's `TaskRunnerTimer`s of
@@ -977,6 +989,9 @@ impl<'gc> Cx<'_, 'gc> {
             DOCUMENT_END => ElementTaskKind::DocumentEnd,
             FORM_NAVIGATION => ElementTaskKind::FormNavigation(data),
             TOGGLE_EVENT => ElementTaskKind::Toggle(data),
+            FULLSCREEN_STEPS => ElementTaskKind::FullscreenSteps,
+            FULLSCREEN_REQUEST => ElementTaskKind::FullscreenRequest(data),
+            FULLSCREEN_EXIT => ElementTaskKind::FullscreenExit(data),
             INTERSECTION_OBSERVERS => ElementTaskKind::IntersectionObservers,
             STORAGE_EVENT => ElementTaskKind::Storage(
                 self.context_window(context)
@@ -2265,6 +2280,9 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         close_watchers: LocalExternal::new(
             RefCell::new(crate::top_layer::CloseWatcherStack::new()),
         ),
+        fullscreen_scroll_restore_x: Cell::new(None),
+        fullscreen_scroll_restore_y: Cell::new(0.0),
+        pending_fullscreen_events: LocalExternal::new(RefCell::new(Vec::new())),
     }
 }
 

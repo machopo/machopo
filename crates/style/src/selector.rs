@@ -288,8 +288,11 @@ impl Element for StyleElement<'_, '_> {
             PseudoClass::Open => {
                 self.cx.select_popup_open(self.node) || self.cx.is_popover_open(self.node)
             }
-            PseudoClass::Modal => self.cx.is_modal_dialog(self.node),
+            PseudoClass::Modal => {
+                self.cx.is_modal_dialog(self.node) || self.cx.is_fullscreen(self.node)
+            }
             PseudoClass::PopoverOpen => self.cx.is_popover_open(self.node),
+            PseudoClass::Fullscreen => self.cx.is_fullscreen(self.node),
             PseudoClass::InternalMultiSelectFocus => self.cx.matches_multi_select_focus(self.node),
             PseudoClass::Lang(ranges) => {
                 let language = self.language();
@@ -756,8 +759,11 @@ impl MatchElement for DomMatchElement<'_, '_> {
             SimplePseudoClass::Open => {
                 self.cx.select_popup_open(self.node) || self.cx.is_popover_open(self.node)
             }
-            SimplePseudoClass::Modal => self.cx.is_modal_dialog(self.node),
+            SimplePseudoClass::Modal => {
+                self.cx.is_modal_dialog(self.node) || self.cx.is_fullscreen(self.node)
+            }
             SimplePseudoClass::PopoverOpen => self.cx.is_popover_open(self.node),
+            SimplePseudoClass::Fullscreen => self.cx.is_fullscreen(self.node),
             SimplePseudoClass::WindowInactive => !self
                 .cx
                 .window_of(self.cx.document_of(self.node))

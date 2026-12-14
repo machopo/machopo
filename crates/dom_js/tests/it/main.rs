@@ -44,6 +44,7 @@ mod form_submission;
 mod form_values;
 mod forms;
 mod frames;
+mod fullscreen;
 mod geometry;
 mod handlers;
 mod headers;

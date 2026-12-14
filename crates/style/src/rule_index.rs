@@ -445,6 +445,9 @@ pub(crate) struct RuleIndex {
     /// element is in its document's top layer (or during `StyleEngine::explain`
     /// / `backdrop_style_for`).
     pub(crate) backdrop: Vec<HotEntry>,
+    /// Dedicated subject `:fullscreen` bucket (from `Bucket::Other` fallback):
+    /// only scanned when an element currently has its fullscreen flag set.
+    pub(crate) fullscreen: Vec<HotEntry>,
     /// Dedicated `::selection` bucket (from tree buckets): skipped in O(1)
     /// when empty.
     pub(crate) selection: Vec<HotEntry>,
@@ -810,6 +813,7 @@ impl RuleIndex {
             attr_bits: 0,
             marker: Vec::new(),
             backdrop: Vec::new(),
+            fullscreen: Vec::new(),
             selection: Vec::new(),
             host: Vec::new(),
             slotted: Vec::new(),
@@ -938,6 +942,7 @@ impl RuleIndex {
                         index.attrs.entry(lower).or_default().push(entry);
                     }
                 }
+                Bucket::Fullscreen => index.fullscreen.push(entry),
                 Bucket::Other => index.other.push(entry),
             }
         }
@@ -1061,6 +1066,7 @@ enum Bucket {
     Tag(NameId, NameId),
     Tags(smallvec::SmallVec<[(NameId, NameId); 6]>),
     Attr(NameId, NameId),
+    Fullscreen,
     Other,
 }
 
@@ -1271,6 +1277,7 @@ fn analyze(
     let mut is_attr_key: Option<(NameId, NameId)> = None;
     let mut is_tag_union: Option<smallvec::SmallVec<[(NameId, NameId); 6]>> = None;
     let mut has_link_pseudo = false;
+    let mut has_fullscreen_pseudo = false;
     let (mut id_count, mut class_count, mut tag_count) = (0u32, 0u32, 0u32);
     let (mut host, mut slotted, mut part) = (false, false, false);
     let mut pseudo_has_extra = false;
@@ -1407,6 +1414,9 @@ fn analyze(
                     PseudoClass::Link | PseudoClass::AnyLink => {
                         has_link_pseudo = true;
                     }
+                    PseudoClass::Fullscreen => {
+                        has_fullscreen_pseudo = true;
+                    }
                     _ => {}
                 }
                 if crate::invalidation::pseudo_class_state(pc) != 0 {
@@ -1488,6 +1498,8 @@ fn analyze(
             force_multi = true;
         }
         Bucket::Attr(name, lower)
+    } else if has_fullscreen_pseudo {
+        Bucket::Fullscreen
     } else {
         Bucket::Other
     };
@@ -2063,6 +2075,11 @@ mod tests {
                 .iter()
                 .any(|h| ua.cold(*h).covered() == Covered::Universal),
             "bare `::backdrop` rule must live in ua.backdrop with Covered::Universal"
+        );
+        assert_eq!(
+            ua.fullscreen.len(),
+            1,
+            "UA `:not(:root):fullscreen` rule must live in ua.fullscreen, not ua.other"
         );
 
         // `:visited` skipped, `:link` in `a`/`area`, `[hidden]`/`[dir]` in `attrs`,
