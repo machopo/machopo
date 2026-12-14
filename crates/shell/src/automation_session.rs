@@ -2025,7 +2025,8 @@ impl AutomationSession {
             | ContentsEvent::HitTestRegions(_)
             | ContentsEvent::ReadClipboard { .. }
             | ContentsEvent::WriteClipboard { .. }
-            | ContentsEvent::TextInputStateChanged(_) => {}
+            | ContentsEvent::TextInputStateChanged(_)
+            | ContentsEvent::FullscreenChanged(_) => {}
             // Nothing says what the page shows: what waited for it fails,
             // as one whose renderer went.
             ContentsEvent::VisualStateFailed { request_id } => {

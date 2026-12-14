@@ -233,6 +233,37 @@ const CASES: &[Case] = &[
         comes: Comes::Refused(BadMessageReason::InvalidFramePolicy),
         then: nothing_else,
     },
+    Case {
+        name: "a fullscreen request naming an unknown local frame token",
+        from: At::Committed,
+        sends: |_| RendererHostMsg::RequestFullscreen {
+            request_id: 1,
+            frame: LocalFrameToken([0xFE; 16]),
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidFullscreenRequest),
+        then: nothing_else,
+    },
+    Case {
+        name: "a fullscreen exit naming an unknown local frame token",
+        from: At::Committed,
+        sends: |_| RendererHostMsg::ExitFullscreen {
+            request_id: 2,
+            frame: LocalFrameToken([0xFD; 16]),
+            exits_document: true,
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidFullscreenRequest),
+        then: nothing_else,
+    },
+    Case {
+        name: "a local fullscreen exit notification naming an unknown local frame token",
+        from: At::Committed,
+        sends: |_| RendererHostMsg::DidExitFullscreenLocal {
+            frame: LocalFrameToken([0xFC; 16]),
+            generation: 1,
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidFullscreenRequest),
+        then: nothing_else,
+    },
 ];
 
 #[test]

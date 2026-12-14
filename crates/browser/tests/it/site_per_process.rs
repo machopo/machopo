@@ -31,7 +31,7 @@ use viz::surface_aggregator::{SurfaceAggregator, SurfaceManager};
 use crate::navigation::{SCRIPT_ENGINES, TIMEOUT, TestTab, in_memory, server, tab_launched};
 use crate::renderer_process::as_a_process;
 
-fn in_process_launcher() -> RendererLauncher {
+pub(crate) fn in_process_launcher() -> RendererLauncher {
     RendererLauncher::InProcess(SCRIPT_ENGINES)
 }
 
@@ -61,9 +61,9 @@ struct VizLog {
 
 /// Multi-sink Viz pump + single-tab harness for frames in renderers of their own,
 /// DevTools `Runtime.evaluate`, and both in-process and multi-process modes.
-struct OopifTab {
-    contents: WebContents,
-    hosts: RenderProcessHosts,
+pub(crate) struct OopifTab {
+    pub(crate) contents: WebContents,
+    pub(crate) hosts: RenderProcessHosts,
     events_rx: Receiver<(Option<TabId>, ContentsEvent)>,
     _viz_tx: Sender<VizMsg>,
     viz_log: Arc<Mutex<VizLog>>,
@@ -72,7 +72,7 @@ struct OopifTab {
 }
 
 impl OopifTab {
-    fn start(launcher: RendererLauncher) -> Self {
+    pub(crate) fn start(launcher: RendererLauncher) -> Self {
         let (viz_tx, viz_rx) = unbounded::<VizMsg>();
         let viz_log = Arc::new(Mutex::new(VizLog::default()));
         let pump_log = Arc::clone(&viz_log);
@@ -192,7 +192,7 @@ impl OopifTab {
         f(&self.viz_log.lock().unwrap())
     }
 
-    fn navigate(&mut self, url: impl Into<String>) {
+    pub(crate) fn navigate(&mut self, url: impl Into<String>) {
         self.contents.navigate(&mut self.hosts, url);
     }
 
@@ -243,7 +243,7 @@ impl OopifTab {
         }
     }
 
-    fn wait_for(&mut self, mut pred: impl FnMut(&Self) -> bool) {
+    pub(crate) fn wait_for(&mut self, mut pred: impl FnMut(&Self) -> bool) {
         let deadline = Instant::now() + TIMEOUT;
         while !pred(self) {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -258,7 +258,7 @@ impl OopifTab {
         }
     }
 
-    fn eval_main(&mut self, expression: &str) -> Value {
+    pub(crate) fn eval_main(&mut self, expression: &str) -> Value {
         let id = self.next_cdp_id;
         self.next_cdp_id += 1;
         let msg = json!({

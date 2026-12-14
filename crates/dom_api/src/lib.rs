@@ -233,6 +233,10 @@ pub use frame_ops::{
     swap_remote_to_local, unload_child,
 };
 pub use frames::{FrameEngine, Frames, LocalFrame, LocalRootData, Pending, RemoteFrame};
+pub use fullscreen::{
+    handle_browser_enter_fullscreen, handle_browser_exit_fullscreen,
+    handle_browser_fullscreen_rejected, run_fullscreen_steps,
+};
 pub use history::{
     can_have_url_rewritten, fragment_target, indicated_element, restore_history,
     traverse_within_document, update_target_element,

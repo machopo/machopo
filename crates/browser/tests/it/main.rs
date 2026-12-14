@@ -18,6 +18,7 @@ mod cross_origin_opener_policy;
 mod devtools_session;
 mod dom_storage;
 mod fake_renderer;
+mod fullscreen;
 mod loaders;
 mod message_generator;
 mod multi_local_root;

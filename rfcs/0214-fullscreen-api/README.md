@@ -176,11 +176,16 @@
 5. **決定 5A（Top Layer 整合與細節語意）**：複用 `TopLayerData`（補 `is_fullscreen`）與 `DocumentData::top_layer_elements`，支援巢狀全螢幕堆疊、進入時隱藏開啟中的 `popover="auto"`、CSS `:modal` 連動（僅匹配選擇器、不把背景設 `inert`）與完全退出時捲動位置復原；守住 `Node == 56 B` 與 `ComputedStyle <= 176 B`。理由：增量極小且完整對齊 WHATWG 與 CSS Selectors 4。
 6. **決定 6B（WebDriver `Fullscreen Window` 與 CDP `windowState`）**：一併於 `protocol::automation::Bounds`、`AutomationSession` 與 `machopodriver` 實作 `windowState: "fullscreen" | "normal"` 與 WebDriver `Fullscreen Window`，採與 DOM Fullscreen 獨立可疊加的雙態模型（暫不實作 `minimized`／`maximized`）。理由：趁視窗全螢幕管線打通時一次建立正確的雙態模型。
 
+2026-12-15 確認（第 2 階段）：
+
+7. **決定 2-1A（跨行程進入與視窗切換同步點）**：Browser 驗證 `RequestFullscreen` 通過後，於同一 UI thread turn 發出 `ContentsEvent::FullscreenChanged(true)` 並立刻向目標與所有祖先 frame 下發 `RendererMsg::EnterFullscreen`，不阻塞等待 OS 視窗非同步 `Resized` 事件。理由：對齊 Chromium `WebContentsImpl::EnterFullscreenModeForTab`，避免 headless、單元測試、已是 Browser Fullscreen 或 macOS Spaces 動畫導致 Promise 卡死，不需超時 fallback。
+8. **決定 2-2A（跨 frame 覆寫與同 frame 巢狀仲裁）**：Browser 以單調 `generation: u64` 採「最後勝出（覆寫替換）」仲裁，同 frame 巢狀與跨 frame 進出均經 Browser 確認；跨 frame 覆寫時由 Browser 先向不再屬新鏈的舊目標／舊祖先下發 `ExitFullscreen`、再向新目標與新祖先（以統一 `FrameToken` 涵蓋同行程與跨行程）下發 `EnterFullscreen` 而不閃退系統全螢幕；過期 `generation` 的 `DidExitFullscreenLocal` 靜默忽略，僅偽造非本 renderer 擁有的 `frame` 才記 `BadMessageReason::InvalidFullscreenRequest`（`SenderChecked`）。理由：對齊 WHATWG Fullscreen 與 Chromium `FullscreenController`，並杜絕與 Browser `Escape` 退出競態的 split-brain。
+9. **決定 2-3A（`BeginMainFrame` 事件派發位置與 Promise 時序）**：在 `renderer` 中，DOM 全螢幕狀態更新與 Promise 結算在收到 IPC 回覆（或同步前置檢查失敗）當下執行並標記 `needs_begin_main_frame`，`fullscreenchange`／`fullscreenerror` 統一於下一個 `BeginMainFrame` 內、緊接 `update_animations` 之後與 `run_animation_frames` 之前呼叫 `run_fullscreen_steps` 依文件樹順序派發；獨立 `dom_js` 單元測試（無 `RenderThread`）保留 `ElementTaskKind::Fullscreen*` fallback。理由：完整對齊 HTML §8.1.7.3 step 12、Blink `PageAnimator::ServiceScriptedAnimations` 與 WPT timing 測試。
+
 ## 待決定
 
 各階段開工前逐條確認的細部設計問題：
 
-- **第 2 階段前**：Browser 與 renderer 之間全螢幕請求／退出訊息的確切欄位與 `generation` 競態仲裁規則；跨行程進入時「等待視窗全螢幕完成 vs 立即下發祖先鏈」的同步點；`fullscreenchange`／`fullscreenerror` 在 `BeginMainFrame` 中的確切派發位置。
 - **第 3 階段前**：`ExclusiveAccessBubble` 的精確視覺尺寸、文案與深淺主題 token；真視窗下 `winit` 全螢幕切換與 macOS／Windows OS 原生退出全螢幕事件同步的處理方式。
 - **第 4 階段前**：headless 模式下 `Browser.setWindowBounds({ windowState: "fullscreen" })` 應採用的目標視窗尺寸（沿用虛擬螢幕尺寸或固定預設大小），以及 WebDriver `SetWindowRect` 退出全螢幕後的還原時序。
 

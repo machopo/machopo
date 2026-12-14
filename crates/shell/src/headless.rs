@@ -511,7 +511,8 @@ fn drive_with_partition(
                 ContentsEvent::NavigationStarted(_)
                 | ContentsEvent::HitTestRegions(_)
                 | ContentsEvent::TakeFocus { .. }
-                | ContentsEvent::TextInputStateChanged(_) => Event::Other,
+                | ContentsEvent::TextInputStateChanged(_)
+                | ContentsEvent::FullscreenChanged(_) => Event::Other,
                 event => Event::Navigation(Box::new(event)),
             });
         }),

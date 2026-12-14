@@ -2684,6 +2684,7 @@ crate::declare! {
         attribute fullscreen: bool, get = fullscreen::document_fullscreen;
         #[lenient_setter]
         attribute fullscreenElement: Option<Element>, get = fullscreen::document_fullscreen_element;
+        #[calls_script]
         method exitFullscreen() -> PendingPromiseOfUndefined = fullscreen::exit_fullscreen;
         #[front]
         attribute onfullscreenchange: EventHandler, get = handlers::document_handler::<{ event_type::FULLSCREENCHANGE }>, set = handlers::set_document_handler::<_, { event_type::FULLSCREENCHANGE }>;
@@ -2925,6 +2926,7 @@ crate::declare! {
         method releasePointerCapture(pointerId: i32) = element::release_pointer_capture;
         method hasPointerCapture(pointerId: i32) -> bool = element::has_pointer_capture;
         // Fullscreen API (WHATWG Fullscreen).
+        #[calls_script]
         method requestFullscreen(options?: FullscreenOptions) -> PendingPromiseOfUndefined =
             fullscreen::request_fullscreen;
         #[front]

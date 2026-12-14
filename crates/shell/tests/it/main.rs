@@ -33,6 +33,7 @@ mod fetch;
 mod file_reader;
 mod focus;
 mod forms;
+mod fullscreen;
 mod geometry;
 mod history;
 mod hot_paths;

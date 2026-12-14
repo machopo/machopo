@@ -2411,7 +2411,9 @@ impl BrowserView {
                 self.chrome.write_clipboard(&text);
                 Vec::new()
             }
-            ContentsEvent::TextInputStateChanged(_) => Vec::new(),
+            ContentsEvent::TextInputStateChanged(_) | ContentsEvent::FullscreenChanged(_) => {
+                Vec::new()
+            }
             // A navigation's (or FirstFrame / FrameTokenChanged): its commit
             // may be in another renderer.
             event => {

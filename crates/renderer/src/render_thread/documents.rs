@@ -3367,6 +3367,80 @@ impl ActiveRoot<'_> {
             .is_some_and(|mut lr| lr.animations_want_frames())
     }
 
+    /// Whether any frame inside this local root has queued `fullscreenchange`
+    /// or `fullscreenerror` events awaiting the next `BeginMainFrame`.
+    pub(super) fn has_pending_fullscreen_events(&mut self) -> bool {
+        let Some(root) = self.root.root_frame else {
+            return false;
+        };
+        self.engine
+            .as_mut()
+            .is_some_and(|engine| engine.has_pending_fullscreen_events(root))
+    }
+
+    /// HTML §8.1.7.3 step 12 ("run the fullscreen steps"): drains queued
+    /// `fullscreenchange` / `fullscreenerror` events for each frame in tree
+    /// order before `run_animation_frames` (Blink's
+    /// `PageAnimator::ServiceScriptedAnimations`).
+    pub(super) fn run_fullscreen_steps(&mut self) {
+        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
+            return;
+        };
+        if !engine.has_pending_fullscreen_events(root) {
+            return;
+        }
+        let frames = engine
+            .local_root(root)
+            .map(|mut lr| lr.frames_in_tree_order())
+            .unwrap_or_default();
+        for frame in frames {
+            engine.run_fullscreen_steps(frame);
+        }
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+    }
+
+    /// Applies `RendererMsg::EnterFullscreen` from the browser.
+    pub(super) fn handle_enter_fullscreen(
+        &mut self,
+        generation: u64,
+        frame: LocalFrameToken,
+        target: protocol::renderer::FullscreenEnterTarget,
+    ) {
+        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
+            return;
+        };
+        engine.handle_enter_fullscreen(root, generation, frame, target);
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+    }
+
+    /// Applies `RendererMsg::FullscreenRejected` from the browser.
+    pub(super) fn handle_fullscreen_rejected(&mut self, request_id: u64, frame: LocalFrameToken) {
+        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
+            return;
+        };
+        engine.handle_fullscreen_rejected(root, request_id, frame);
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+    }
+
+    /// Applies `RendererMsg::ExitFullscreen` from the browser.
+    pub(super) fn handle_exit_fullscreen(
+        &mut self,
+        request_id: Option<u64>,
+        generation: u64,
+        frame: LocalFrameToken,
+        clear_all: bool,
+    ) {
+        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
+            return;
+        };
+        engine.handle_exit_fullscreen(root, request_id, generation, frame, clear_all);
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+    }
+
     /// HTML's "evaluate media queries and report changes" of each of the
     /// new DOM's documents in tree order (`ScriptEngine::
     /// report_media_query_changes`), before the animation frame callbacks.
@@ -5905,6 +5979,53 @@ impl dom_api::FrameClient for RendererFrameClient {
             .send(RendererHostMsg::UpdateUserActivationState(
                 protocol::renderer::UserActivationUpdate::Notify,
             ));
+    }
+
+    fn request_fullscreen(&mut self, request_id: u64, frame: LocalFrameToken) -> bool {
+        if self
+            .to_browser
+            .send(RendererHostMsg::RequestFullscreen { request_id, frame })
+            .is_err()
+        {
+            tracing::debug!("browser channel closed before RequestFullscreen");
+            return false;
+        }
+        true
+    }
+
+    fn exit_fullscreen(
+        &mut self,
+        request_id: u64,
+        frame: LocalFrameToken,
+        exits_document: bool,
+    ) -> bool {
+        if self
+            .to_browser
+            .send(RendererHostMsg::ExitFullscreen {
+                request_id,
+                frame,
+                exits_document,
+            })
+            .is_err()
+        {
+            tracing::debug!("browser channel closed before ExitFullscreen");
+            return false;
+        }
+        true
+    }
+
+    fn did_exit_fullscreen_local(&mut self, frame: LocalFrameToken, generation: u64) {
+        if self
+            .to_browser
+            .send(RendererHostMsg::DidExitFullscreenLocal { frame, generation })
+            .is_err()
+        {
+            tracing::debug!("browser channel closed before DidExitFullscreenLocal");
+        }
+    }
+
+    fn defers_fullscreen_events_to_begin_main_frame(&self) -> bool {
+        true
     }
 
     /// What goes to the browser of script's navigation, sent as it is

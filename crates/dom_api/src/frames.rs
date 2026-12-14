@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use base::SequenceNumber;
 use dom::{Dom, NodeId, NodeRoot};
 use elise::Persistent;
 
@@ -139,6 +140,26 @@ pub struct Frames<E: FrameEngine> {
             protocol::permissions_policy::WireContainerPolicy,
         ),
     >,
+    next_fullscreen_request_id: SequenceNumber<u64>,
+    pending_fullscreen_requests: BTreeMap<u64, PendingFullscreenRequest>,
+    pending_fullscreen_exits: BTreeMap<u64, PendingFullscreenExit>,
+    /// Latest browser-issued fullscreen generation per local frame.
+    fullscreen_generations: BTreeMap<FrameId, u64>,
+}
+
+/// An in-flight `Element.requestFullscreen()` awaiting browser authorization.
+pub(crate) struct PendingFullscreenRequest {
+    pub(crate) frame: FrameId,
+    pub(crate) document: NodeRoot,
+    pub(crate) element: NodeRoot,
+    pub(crate) promise: u64,
+}
+
+/// An in-flight `Document.exitFullscreen()` awaiting browser coordination.
+pub(crate) struct PendingFullscreenExit {
+    pub(crate) frame: FrameId,
+    pub(crate) document: NodeRoot,
+    pub(crate) promise: u64,
 }
 
 impl<E: FrameEngine> Default for Frames<E> {
@@ -154,6 +175,10 @@ impl<E: FrameEngine> Frames<E> {
             remote_frames: BTreeMap::new(),
             local_roots: BTreeMap::new(),
             sent_frame_policies: BTreeMap::new(),
+            next_fullscreen_request_id: SequenceNumber::starting_at(1),
+            pending_fullscreen_requests: BTreeMap::new(),
+            pending_fullscreen_exits: BTreeMap::new(),
+            fullscreen_generations: BTreeMap::new(),
         }
     }
 
@@ -860,6 +885,223 @@ impl<E: FrameEngine> Frames<E> {
         })
     }
 
+    /// The owner `<iframe>` element of local or remote child frame `child`
+    /// attached inside local root `root`, if any.
+    pub(crate) fn owner_of_frame_token_in(
+        &self,
+        dom: &Dom,
+        root: FrameId,
+        child: FrameToken,
+    ) -> Option<NodeRoot> {
+        match child {
+            FrameToken::Local(local) => {
+                let frame = self.of_token(dom, local)?;
+                (self.local_root_of(dom, frame) == Some(root))
+                    .then(|| dom.read(|cx| crate::frame_tree::owner(cx, frame).map(|o| cx.root(o))))
+                    .flatten()
+            }
+            FrameToken::Remote(remote) => self.remote_owner_of_token_in(dom, root, remote),
+        }
+    }
+
+    /// The `(FrameId, active document)` of the local frame with `token` inside
+    /// local root `root`, if it exists in that local root's subtree.
+    pub(crate) fn frame_and_document_of_token_in(
+        &self,
+        dom: &Dom,
+        root: FrameId,
+        token: LocalFrameToken,
+    ) -> Option<(FrameId, NodeRoot)> {
+        let frame = self.get(self.of_token(dom, token)?)?;
+        (self.local_root_of(dom, frame.id) == Some(root))
+            .then(|| (frame.id, frame.document.clone()))
+    }
+
+    /// Whether `document`'s owning local root defers fullscreen events to
+    /// `BeginMainFrame`.
+    pub(crate) fn defers_fullscreen_events(&self, dom: &Dom, document: &NodeRoot) -> bool {
+        let doc_id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
+        let Some(local_root) = self
+            .of_document(dom, doc_id)
+            .and_then(|frame| self.local_root_of(dom, frame.id))
+        else {
+            return false;
+        };
+        self.local_root_data(local_root)
+            .and_then(|data| data.client.as_deref())
+            .is_some_and(|client| client.defers_fullscreen_events_to_begin_main_frame())
+    }
+
+    /// Sends `RequestFullscreen` to the browser when a browser `FrameClient`
+    /// handles fullscreen, saving the pending request under its assigned
+    /// `request_id`. Returns `false` in standalone `dom_js` hosts.
+    pub(crate) fn request_fullscreen(
+        &mut self,
+        dom: &Dom,
+        document: &NodeRoot,
+        element: &NodeRoot,
+        promise: u64,
+    ) -> bool {
+        let doc_id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
+        let Some((frame_id, local_root, token)) = self.of_document(dom, doc_id).and_then(|frame| {
+            Some((
+                frame.id,
+                self.local_root_of(dom, frame.id)?,
+                self.token(dom, frame.id)?,
+            ))
+        }) else {
+            return false;
+        };
+        let request_id = self.next_fullscreen_request_id.get_next();
+        let handled = self
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+            .is_some_and(|client| client.request_fullscreen(request_id, token));
+        if handled {
+            self.pending_fullscreen_requests.insert(
+                request_id,
+                PendingFullscreenRequest {
+                    frame: frame_id,
+                    document: document.clone(),
+                    element: element.clone(),
+                    promise,
+                },
+            );
+        }
+        handled
+    }
+
+    /// Sends `ExitFullscreen` to the browser when a browser `FrameClient`
+    /// handles fullscreen, saving the pending exit under its assigned
+    /// `request_id`. Returns `false` in standalone `dom_js` hosts.
+    pub(crate) fn exit_fullscreen(
+        &mut self,
+        dom: &Dom,
+        document: &NodeRoot,
+        promise: u64,
+        exits_document: bool,
+    ) -> bool {
+        let doc_id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
+        let Some((frame_id, local_root, token)) = self.of_document(dom, doc_id).and_then(|frame| {
+            Some((
+                frame.id,
+                self.local_root_of(dom, frame.id)?,
+                self.token(dom, frame.id)?,
+            ))
+        }) else {
+            return false;
+        };
+        let request_id = self.next_fullscreen_request_id.get_next();
+        let handled = self
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+            .is_some_and(|client| client.exit_fullscreen(request_id, token, exits_document));
+        if handled {
+            self.pending_fullscreen_exits.insert(
+                request_id,
+                PendingFullscreenExit {
+                    frame: frame_id,
+                    document: document.clone(),
+                    promise,
+                },
+            );
+        }
+        handled
+    }
+
+    pub(crate) fn take_fullscreen_request(
+        &mut self,
+        dom: &Dom,
+        root: FrameId,
+        token: LocalFrameToken,
+        request_id: u64,
+    ) -> Option<PendingFullscreenRequest> {
+        let expected_frame = self.of_token(dom, token)?;
+        if self.local_root_of(dom, expected_frame) != Some(root) {
+            return None;
+        }
+        let pending = self.pending_fullscreen_requests.remove(&request_id)?;
+        (pending.frame == expected_frame).then_some(pending)
+    }
+
+    pub(crate) fn take_fullscreen_exit(
+        &mut self,
+        dom: &Dom,
+        root: FrameId,
+        token: LocalFrameToken,
+        request_id: u64,
+    ) -> Option<PendingFullscreenExit> {
+        let expected_frame = self.of_token(dom, token)?;
+        if self.local_root_of(dom, expected_frame) != Some(root) {
+            return None;
+        }
+        let pending = self.pending_fullscreen_exits.remove(&request_id)?;
+        (pending.frame == expected_frame).then_some(pending)
+    }
+
+    pub(crate) fn set_fullscreen_generation(&mut self, frame: FrameId, generation: u64) {
+        self.fullscreen_generations.insert(frame, generation);
+    }
+
+    pub(crate) fn clear_fullscreen_generation(&mut self, frame: FrameId) {
+        self.fullscreen_generations.remove(&frame);
+    }
+
+    /// Notifies the browser that `document`'s frame became locally empty of
+    /// fullscreen elements using the last recorded browser generation.
+    pub(crate) fn did_exit_fullscreen_local(&mut self, dom: &Dom, document: &NodeRoot) {
+        let doc_id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
+        let Some(frame_id) = self.of_document(dom, doc_id).map(|frame| frame.id) else {
+            return;
+        };
+        let Some(generation) = self.fullscreen_generations.remove(&frame_id) else {
+            return;
+        };
+        self.did_exit_fullscreen_local_with_gen(dom, frame_id, generation);
+    }
+
+    /// Notifies the browser that `frame_id` became locally empty of fullscreen
+    /// elements under an explicit browser `generation`.
+    pub(crate) fn did_exit_fullscreen_local_with_gen(
+        &mut self,
+        dom: &Dom,
+        frame_id: FrameId,
+        generation: u64,
+    ) {
+        let Some(local_root) = self.local_root_of(dom, frame_id) else {
+            return;
+        };
+        let Some(token) = self.token(dom, frame_id) else {
+            return;
+        };
+        self.fullscreen_generations.remove(&frame_id);
+        if let Some(client) = self
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+        {
+            client.did_exit_fullscreen_local(token, generation);
+        }
+    }
+
+    fn clear_fullscreen_for_frame(&mut self, frame: FrameId) {
+        self.pending_fullscreen_requests
+            .retain(|_, req| req.frame != frame);
+        self.pending_fullscreen_exits
+            .retain(|_, req| req.frame != frame);
+        self.fullscreen_generations.remove(&frame);
+    }
+
+    /// Whether any local frame inside local root `root` currently has queued
+    /// fullscreen events awaiting `BeginMainFrame`.
+    pub fn has_pending_fullscreen_events_in(&self, dom: &Dom, root: FrameId) -> bool {
+        dom.read(|cx| {
+            self.frames.values().any(|frame| {
+                crate::frame_tree::local_root(cx, frame.id) == Some(root)
+                    && cx.has_pending_fullscreen_events(frame.document.get(cx.gc))
+            })
+        })
+    }
+
     /// All frames across all local roots, in creation order.
     pub fn iter(&self) -> impl Iterator<Item = &LocalFrame<E>> {
         self.frames.values()
@@ -1018,6 +1260,7 @@ impl<E: FrameEngine> Frames<E> {
     /// navigated to): keeps its existing navigation, and its modules if the
     /// realm stayed (the initial `about:blank`'s window reused).
     pub fn set(&mut self, mut frame: LocalFrame<E>) -> Option<E::Frame> {
+        self.clear_fullscreen_for_frame(frame.id);
         match self.frames.get_mut(&frame.id) {
             Some(old) => {
                 frame.navigation = old.navigation.take();
@@ -1080,6 +1323,9 @@ impl<E: FrameEngine> Frames<E> {
     /// The records of `gone` taken out: the frames the DOM took out of its
     /// tree (`Cx::detach_frame`'s list).
     fn remove_ids(&mut self, gone: &[FrameId]) -> Vec<LocalFrame<E>> {
+        for &id in gone {
+            self.clear_fullscreen_for_frame(id);
+        }
         in_order(gone)
             .into_iter()
             .filter_map(|id| self.frames.remove(&id))

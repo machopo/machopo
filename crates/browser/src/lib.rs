@@ -42,6 +42,7 @@ mod debug_urls;
 mod dom_storage;
 mod font_data_service;
 mod frame_tree;
+mod fullscreen;
 mod gpu_memory;
 mod hang_monitor;
 mod indexed_db;

@@ -8,9 +8,9 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 72 | 42 | 33 |
+| `RendererMsg` | Browser -> Renderer | 75 | 45 | 33 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 88 | 53 | 36 |
+| `RendererHostMsg` | Renderer -> Browser | 91 | 56 | 36 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 7 |
@@ -97,6 +97,9 @@
 | `PopupMenuClosed` | `fixed` | — | — | — |
 | `HitTestAt` | `fixed` | RendererHostMsg::HitTestResult | — | browser->renderer |
 | `DeliverClipboardPaste` | `bounded` | RendererHostMsg::ClipboardPasteAck | — | browser->renderer |
+| `EnterFullscreen` | `fixed` | none | — | browser->renderer |
+| `FullscreenRejected` | `fixed` | none | — | browser->renderer |
+| `ExitFullscreen` | `fixed` | none | — | browser->renderer |
 | `Shutdown` | `fixed` | — | — | — |
 | `Unload` | `fixed` | — | — | — |
 | `Crash` | `fixed` | — | — | — |
@@ -160,6 +163,9 @@
 | `InputEventAck` | `fixed` | — | — | — |
 | `ScrollRectToVisibleInParent` | `fixed` | — | — | — |
 | `UpdateUserActivationState` | `fixed` | — | — | — |
+| `RequestFullscreen` | `fixed` | RendererMsg::EnterFullscreen/FullscreenRejected | frame-tree | renderer-frame |
+| `ExitFullscreen` | `fixed` | RendererMsg::ExitFullscreen | frame-tree | renderer-frame |
+| `DidExitFullscreenLocal` | `fixed` | none | frame-tree | renderer-frame |
 | `DidReceiveUserActivation` | `fixed` | — | — | — |
 | `UpdateTitle` | `legacy-unbounded` | — | frame-tree | renderer-scope |
 | `FetchResource` | `legacy-unbounded` | RendererMsg::ResourceResponse/ResourceResponseHead | loader-table | loader-origin |

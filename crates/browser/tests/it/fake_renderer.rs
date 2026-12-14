@@ -41,6 +41,8 @@ pub struct FakeRenderer {
     pub given: Given,
     /// What the browser sent, in order.
     pub heard: Vec<RendererMsg>,
+    /// `ContentsEvent::FullscreenChanged(active)` notifications emitted by the tab.
+    pub fullscreen_events: Vec<bool>,
 }
 
 /// A document the browser had the renderer commit, and the renderer did.
@@ -93,6 +95,7 @@ impl FakeRenderer {
             refused: Vec::new(),
             given: Given::default(),
             heard: Vec::new(),
+            fullscreen_events: Vec::new(),
         };
         renderer.settle();
         renderer
@@ -191,7 +194,7 @@ impl FakeRenderer {
     }
 
     /// Handles what has come, and reads what the browser sent.
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             self.handle(event);
         }
@@ -207,6 +210,7 @@ impl FakeRenderer {
             web_contents,
             hosts,
             refused,
+            fullscreen_events,
             ..
         } = self;
         match event {
@@ -241,6 +245,9 @@ impl FakeRenderer {
                     refused.push(reason);
                     web_contents.received_bad_message_from(hosts, renderer, reason);
                 }
+            }
+            ContentsEvent::FullscreenChanged(active) => {
+                fullscreen_events.push(active);
             }
             ContentsEvent::NavigationStarted(_)
             | ContentsEvent::NavigationRefused { .. }

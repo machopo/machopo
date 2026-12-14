@@ -1430,6 +1430,108 @@ impl ScriptEngine for V8Engine {
         self.perform_microtask_checkpoint();
     }
 
+    fn handle_enter_fullscreen(
+        &mut self,
+        root: FrameId,
+        generation: u64,
+        frame: dom_api::LocalFrameToken,
+        target: protocol::renderer::FullscreenEnterTarget,
+    ) {
+        let Some(frame_id) = self.frame_of_token(frame) else {
+            return;
+        };
+        let Some((context, _)) = self.frame_context_and_document(frame_id) else {
+            return;
+        };
+        self.in_context(&context, |scope| {
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::handle_browser_enter_fullscreen(
+                &mut Host { scope: &mut scope },
+                root,
+                generation,
+                frame,
+                target,
+            );
+        });
+        self.perform_microtask_checkpoint();
+    }
+
+    fn handle_fullscreen_rejected(
+        &mut self,
+        root: FrameId,
+        request_id: u64,
+        frame: dom_api::LocalFrameToken,
+    ) {
+        let Some(frame_id) = self.frame_of_token(frame) else {
+            return;
+        };
+        let Some((context, _)) = self.frame_context_and_document(frame_id) else {
+            return;
+        };
+        self.in_context(&context, |scope| {
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::handle_browser_fullscreen_rejected(
+                &mut Host { scope: &mut scope },
+                root,
+                request_id,
+                frame,
+            );
+        });
+        self.perform_microtask_checkpoint();
+    }
+
+    fn handle_exit_fullscreen(
+        &mut self,
+        root: FrameId,
+        request_id: Option<u64>,
+        generation: u64,
+        frame: dom_api::LocalFrameToken,
+        clear_all: bool,
+    ) {
+        let Some(frame_id) = self.frame_of_token(frame) else {
+            return;
+        };
+        let Some((context, _)) = self.frame_context_and_document(frame_id) else {
+            return;
+        };
+        self.in_context(&context, |scope| {
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::handle_browser_exit_fullscreen(
+                &mut Host { scope: &mut scope },
+                root,
+                request_id,
+                generation,
+                frame,
+                clear_all,
+            );
+        });
+        self.perform_microtask_checkpoint();
+    }
+
+    fn run_fullscreen_steps(&mut self, frame: FrameId) {
+        let Some((context, document)) = self.frame_context_and_document(frame) else {
+            return;
+        };
+        if !self
+            .dom_mut()
+            .read(|cx| cx.has_pending_fullscreen_events(document.get(cx.gc)))
+        {
+            return;
+        }
+        self.in_context(&context, |scope| {
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::run_fullscreen_steps(&mut Host { scope: &mut scope }, &document);
+        });
+        self.perform_microtask_checkpoint();
+    }
+
+    fn has_pending_fullscreen_events(&mut self, root: FrameId) -> bool {
+        let state = self.state();
+        state
+            .frames
+            .has_pending_fullscreen_events_in(&state.dom, root)
+    }
+
     fn fire_screen_orientation_change(&mut self, frame: FrameId) {
         let Some((context, document)) = self.frame_context_and_document(frame) else {
             return;

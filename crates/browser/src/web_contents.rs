@@ -17,8 +17,8 @@ use protocol::prescan::{PRESCAN_BYTES, ScriptEngineKind};
 use protocol::renderer::{
     AdvanceFocusFrom, BeginNavigationKind, ClipboardPayload, CreateNewWindowReply, CursorType,
     DevToolsSessionState, FocusedFrameTarget, FrameLoadType, FrameReplicationState,
-    HistoryEntryParams, NavigationLoad, RedirectSummary, RendererHostMsg, RendererMsg, Routed,
-    StorageKind, TextInputState, VisualProperties, WindowOpenDisposition,
+    FullscreenEnterTarget, HistoryEntryParams, NavigationLoad, RedirectSummary, RendererHostMsg,
+    RendererMsg, Routed, StorageKind, TextInputState, VisualProperties, WindowOpenDisposition,
 };
 use protocol::request::{RequestFailure, RequestOwner, RequestRoute, Responder};
 use protocol::viz::{
@@ -40,6 +40,7 @@ use crate::frame_tree::{
     ChildReportedGeometry, CommittedOrigin, FrameHost, FrameTree, FrameTreeNodeId, LocalLookup,
     RemoteFrameProxy,
 };
+use crate::fullscreen::{FullscreenAction, FullscreenCoordinator, FullscreenTransition};
 use crate::hang_monitor::Overdue;
 use crate::input_router::{INTERACTIVE_ASK_TIMEOUT, InputHost, InputRouter};
 use crate::navigation_controller::{
@@ -225,6 +226,10 @@ pub enum ContentsEvent {
     WriteClipboard { text: String },
     /// The focused local root's text input / IME state changed (in tab CSS px).
     TextInputStateChanged(TextInputState),
+    /// The tab entered (`true`) or exited (`false`) DOM fullscreen
+    /// (`WebContentsDelegate::EnterFullscreenModeForTab` /
+    /// `ExitFullscreenModeForTab`).
+    FullscreenChanged(bool),
 }
 
 /// A navigation's load's client (`NavigationURLLoaderImpl`), on the network
@@ -528,6 +533,9 @@ pub struct WebContents {
     /// stored in each root's own viewport CSS coordinates and mapped into tab
     /// coordinates when queried for the focused local root.
     text_input_states: HashMap<LocalFrameToken, TextInputState>,
+    /// Authoritative per-tab cross-process fullscreen coordinator
+    /// (`WebContentsImpl` / `FullscreenController`).
+    fullscreen: FullscreenCoordinator,
 }
 
 /// Maximum UI `BeginFrame` ticks to hold interactive resize backpressure
@@ -1368,6 +1376,7 @@ impl WebContents {
             idle_frames: Vec::new(),
             pending_focus_advance: None,
             text_input_states: HashMap::new(),
+            fullscreen: FullscreenCoordinator::new(),
         })
     }
 
@@ -1567,6 +1576,7 @@ impl WebContents {
             idle_frames: Vec::new(),
             pending_focus_advance: None,
             text_input_states: HashMap::new(),
+            fullscreen: FullscreenCoordinator::new(),
         };
         Some((contents, initial_loader))
     }
@@ -3625,6 +3635,9 @@ impl WebContents {
         self.desired_resize = None;
         self.resize_ack_pending = None;
         self.renderer_replaced = true;
+        if self.fullscreen.clear_without_ipc() {
+            self.post(ContentsEvent::FullscreenChanged(false));
+        }
         // The replaced renderer, unloading, answers nothing more: what each
         // caller waits for is asked of the new one below, once its local
         // root is made. A frame drawn from now on shows what is on the
@@ -5809,6 +5822,7 @@ impl WebContents {
             | ContentsEvent::ReadClipboard { .. }
             | ContentsEvent::WriteClipboard { .. }
             | ContentsEvent::TextInputStateChanged(_)
+            | ContentsEvent::FullscreenChanged(_)
             | ContentsEvent::Renderer { .. }
             | ContentsEvent::BadMessage { .. }
             | ContentsEvent::NavigationStarted(_)
@@ -6912,6 +6926,7 @@ impl WebContents {
     /// `WebContentsImpl::WasHidden`: another tab is shown instead.
     pub fn was_hidden(&mut self) {
         self.visible = false;
+        self.exit_fullscreen();
         // Hidden tabs stop producing compositor frames, so clear any in-flight
         // resize backpressure and deliver the latest desired size immediately.
         self.resize_ack_pending = None;
@@ -6937,6 +6952,20 @@ impl WebContents {
 
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    /// Whether this tab currently has an active DOM fullscreen element
+    /// (`WebContentsImpl::IsFullscreen`).
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen.is_fullscreen()
+    }
+
+    /// Exits DOM fullscreen across the entire active frame chain
+    /// (`WebContentsImpl::ExitFullscreen`). Called when the user presses
+    /// `Escape`, switches tabs, or exits OS fullscreen.
+    pub fn exit_fullscreen(&mut self) {
+        let transition = self.fullscreen.exit_all();
+        self.apply_fullscreen_transition(transition);
     }
 
     /// `RenderWidgetHostImpl::SetFocus`: the page takes or loses the
@@ -7923,6 +7952,216 @@ impl WebContents {
         }
     }
 
+    /// Validates that a fullscreen IPC from `(renderer, local_root)` names a
+    /// live committed frame belonging to that exact local root. Retired tokens
+    /// (racing with swap/detach) are ignored; speculative or forged tokens
+    /// terminate the offending renderer with
+    /// [`BadMessageReason::InvalidFullscreenRequest`].
+    fn resolve_fullscreen_sender_frame(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        frame: LocalFrameToken,
+    ) -> Option<FrameTreeNodeId> {
+        match self.frame_tree.lookup_local(renderer, frame) {
+            Some(LocalLookup::Current(node)) => {
+                let host = self.frame_tree.host(node)?;
+                if local_root.is_some_and(|routed| routed != host.local_root) {
+                    self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::InvalidFullscreenRequest,
+                    );
+                    return None;
+                }
+                if host.crashed {
+                    return None;
+                }
+                Some(node)
+            }
+            Some(LocalLookup::Retired) => None,
+            Some(LocalLookup::Speculative(_)) | None => {
+                self.received_bad_message_from(
+                    hosts,
+                    renderer,
+                    BadMessageReason::InvalidFullscreenRequest,
+                );
+                None
+            }
+        }
+    }
+
+    /// Authorizes or rejects `RendererHostMsg::RequestFullscreen`
+    /// (`WebContentsImpl::EnterFullscreenModeForTab`).
+    fn handle_request_fullscreen(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        request_id: u64,
+        frame: LocalFrameToken,
+    ) {
+        let Some(node) = self.resolve_fullscreen_sender_frame(hosts, renderer, local_root, frame)
+        else {
+            return;
+        };
+
+        let policy_allowed = self.frame_tree.permissions_policy(node).is_some_and(|p| {
+            p.is_feature_enabled(site::permissions_policy::PermissionsPolicyFeature::Fullscreen)
+        });
+        let mut chain = self.frame_tree.ancestors_top_down(node);
+        chain.push(node);
+
+        let chain_live = chain.iter().all(|&id| {
+            self.frame_tree
+                .host(id)
+                .is_some_and(|host| !host.crashed)
+        }) && chain.windows(2).all(|pair| {
+            matches!(*pair, [parent, child] if self.fullscreen_child_token(parent, child).is_some())
+        });
+
+        if !self.visible || !policy_allowed || !chain_live {
+            if let Some(host) = self.frame_tree.host(node)
+                && !host.crashed
+            {
+                host.handle
+                    .send(RendererMsg::FullscreenRejected { request_id, frame });
+            }
+            return;
+        }
+
+        let transition = self.fullscreen.enter(chain, request_id);
+        self.apply_fullscreen_transition(transition);
+    }
+
+    /// Coordinates `RendererHostMsg::ExitFullscreen` across the active frame
+    /// chain (`WebContentsImpl::ExitFullscreenMode`).
+    fn handle_exit_fullscreen(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        request_id: u64,
+        frame: LocalFrameToken,
+        exits_document: bool,
+    ) {
+        let Some(node) = self.resolve_fullscreen_sender_frame(hosts, renderer, local_root, frame)
+        else {
+            return;
+        };
+        let transition = self
+            .fullscreen
+            .exit_from_renderer(node, request_id, exits_document);
+        self.apply_fullscreen_transition(transition);
+    }
+
+    /// Coordinates `RendererHostMsg::DidExitFullscreenLocal` when a frame's
+    /// fullscreen stack became empty locally (disconnect, adopt, failed async
+    /// recheck, or ancestor pop).
+    fn handle_did_exit_fullscreen_local(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        frame: LocalFrameToken,
+        generation: u64,
+    ) {
+        let Some(node) = self.resolve_fullscreen_sender_frame(hosts, renderer, local_root, frame)
+        else {
+            return;
+        };
+        let transition = self.fullscreen.did_exit_local(node, generation);
+        self.apply_fullscreen_transition(transition);
+    }
+
+    /// Unwinds fullscreen when one or more frames detached, committed a
+    /// cross-document navigation, or crashed.
+    fn on_fullscreen_frames_gone(&mut self, gone: &[FrameTreeNodeId]) {
+        let transition = self.fullscreen.frames_gone(gone);
+        self.apply_fullscreen_transition(transition);
+    }
+
+    /// Resolves the token by which `parent` names its direct child `child`
+    /// (`FrameToken::Local` within the same local root, `FrameToken::Remote`
+    /// across processes or distinct local roots).
+    fn fullscreen_child_token(
+        &self,
+        parent: FrameTreeNodeId,
+        child: FrameTreeNodeId,
+    ) -> Option<FrameToken> {
+        let parent_host = self.frame_tree.host(parent)?;
+        let child_host = self.frame_tree.host(child)?;
+        if parent_host.renderer_id() == child_host.renderer_id()
+            && parent_host.local_root == child_host.local_root
+        {
+            Some(FrameToken::Local(child_host.local_token))
+        } else {
+            let proxy = self.frame_tree.proxy(child, parent_host.renderer_id())?;
+            Some(FrameToken::Remote(proxy.token))
+        }
+    }
+
+    /// Dispatches IPC instructions and optional tab-level notification emitted
+    /// by [`FullscreenCoordinator`].
+    fn apply_fullscreen_transition(&mut self, transition: FullscreenTransition) {
+        for action in transition.actions {
+            match action {
+                FullscreenAction::EnterTarget {
+                    node,
+                    request_id,
+                    generation,
+                } => {
+                    if let Some(host) = self.frame_tree.host(node)
+                        && !host.crashed
+                    {
+                        host.handle.send(RendererMsg::EnterFullscreen {
+                            generation,
+                            frame: host.local_token,
+                            target: FullscreenEnterTarget::PendingRequest { request_id },
+                        });
+                    }
+                }
+                FullscreenAction::EnterAncestor {
+                    node,
+                    child,
+                    generation,
+                } => {
+                    if let Some(child_token) = self.fullscreen_child_token(node, child)
+                        && let Some(host) = self.frame_tree.host(node)
+                        && !host.crashed
+                    {
+                        host.handle.send(RendererMsg::EnterFullscreen {
+                            generation,
+                            frame: host.local_token,
+                            target: FullscreenEnterTarget::ChildFrame(child_token),
+                        });
+                    }
+                }
+                FullscreenAction::Exit {
+                    node,
+                    request_id,
+                    generation,
+                    clear_all,
+                } => {
+                    if let Some(host) = self.frame_tree.host(node)
+                        && !host.crashed
+                    {
+                        host.handle.send(RendererMsg::ExitFullscreen {
+                            request_id,
+                            generation,
+                            frame: host.local_token,
+                            clear_all,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(active) = transition.tab_fullscreen_changed {
+            self.post(ContentsEvent::FullscreenChanged(active));
+        }
+    }
+
     /// Asks every live unthrottled local root in this tab to commit a frame
     /// showing its current document state and waits until Viz confirms
     /// receiving each participating frame (`ContentsEvent::FrameTokenChanged`),
@@ -8796,6 +9035,32 @@ impl WebContents {
                     self.update_user_activation(sender_root, *update);
                 }
             }
+            RendererHostMsg::RequestFullscreen { request_id, frame } => {
+                self.handle_request_fullscreen(hosts, renderer, local_root, *request_id, *frame);
+            }
+            RendererHostMsg::ExitFullscreen {
+                request_id,
+                frame,
+                exits_document,
+            } => {
+                self.handle_exit_fullscreen(
+                    hosts,
+                    renderer,
+                    local_root,
+                    *request_id,
+                    *frame,
+                    *exits_document,
+                );
+            }
+            RendererHostMsg::DidExitFullscreenLocal { frame, generation } => {
+                self.handle_did_exit_fullscreen_local(
+                    hosts,
+                    renderer,
+                    local_root,
+                    *frame,
+                    *generation,
+                );
+            }
             RendererHostMsg::UpdateTitle(title) => {
                 if renderer == self.main_handle().id() {
                     let title = truncated_title(title);
@@ -8838,6 +9103,7 @@ impl WebContents {
                 if let Some(old_host) = replaced {
                     self.finish_speculative_promotion(hosts, node, old_host);
                 }
+                self.on_fullscreen_frames_gone(&[node]);
                 if node == self.frame_tree.root() {
                     self.committed_url = Some(url.clone());
                     // The new document's window has no activation yet.
@@ -9982,6 +10248,8 @@ impl WebContents {
         hosts: &mut RenderProcessHosts,
         removed: Vec<crate::frame_tree::RemovedNode>,
     ) {
+        let removed_ids: Vec<FrameTreeNodeId> = removed.iter().map(|node| node.id).collect();
+        self.on_fullscreen_frames_gone(&removed_ids);
         for node in removed {
             if let Some((old_renderer, old_loader)) = node.current_loader {
                 hosts.shared_worker_document_gone(old_renderer, old_loader);
@@ -10111,7 +10379,7 @@ impl WebContents {
             .copied()
             .find(|&crashed| self.frame_tree.is_in_subtree(focused_before, crashed));
 
-        for node in crashed_roots {
+        for &node in &crashed_roots {
             // Recursively tear down every descendant below this crashed child
             // (for example, in `A -> B -> A`, inner `A` receives
             // `DestroyLocalRoot` while Process A's main frame stays alive).
@@ -10192,6 +10460,7 @@ impl WebContents {
             .unwrap_or_else(|| self.frame_tree.root());
             self.set_focused_frame(fallback, None, true);
         }
+        self.on_fullscreen_frames_gone(&crashed_roots);
         self.advance_visual_states();
         self.advance_idle_frames();
     }
@@ -10270,6 +10539,9 @@ impl WebContents {
         // The sad tab shows in its place, not the page before.
         self.forget_fallback();
         self.clear_blocked_popups();
+        if self.fullscreen.clear_without_ipc() {
+            self.post(ContentsEvent::FullscreenChanged(false));
+        }
         if self
             .frame_tree
             .navigation(root)

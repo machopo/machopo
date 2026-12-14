@@ -178,6 +178,10 @@ pub enum BadMessageReason {
     /// minted by the browser) or a `WriteClipboard` payload containing invalid
     /// UTF-8 bytes.
     InvalidClipboardRequest,
+    /// A fullscreen IPC (`RequestFullscreen`, `ExitFullscreen`, or
+    /// `DidExitFullscreenLocal`) naming a `LocalFrameToken` that is unknown,
+    /// speculative, or routed through the wrong local root.
+    InvalidFullscreenRequest,
     /// What the channel to a renderer process itself refused: bytes that
     /// are no message, a message that is none of its kind, a handle or a
     /// pipe a renderer may not send (Mojo's `ReportBadMessage` from its own
@@ -370,6 +374,10 @@ impl BadMessageReason {
                 check: "renderer only echoes browser-minted non-zero ClipboardToken and constructs WriteClipboard via ClipboardPayload::from_utf8_capped",
                 test: "crates/shell/tests/it/clipboard.rs",
             },
+            Self::InvalidFullscreenRequest => BadMessageGuard::SenderChecked {
+                check: "dom_api::Frames looks up the committed local frame token and its owning local root before calling FrameClient fullscreen methods",
+                test: "crates/browser/tests/it/fullscreen.rs",
+            },
             Self::Channel => BadMessageGuard::LegacyPending {
                 note: "sender-side message wire-size and nesting-depth bounds pending across legacy messages",
             },
@@ -428,6 +436,7 @@ impl BadMessageReason {
             Self::DevToolsSessionStateTooLarge => "DevToolsSessionStateTooLarge",
             Self::InvalidPostData => "InvalidPostData",
             Self::InvalidClipboardRequest => "InvalidClipboardRequest",
+            Self::InvalidFullscreenRequest => "InvalidFullscreenRequest",
             Self::Channel => "Channel",
         }
     }
@@ -489,6 +498,7 @@ mod tests {
         BadMessageReason::DevToolsSessionStateTooLarge,
         BadMessageReason::InvalidPostData,
         BadMessageReason::InvalidClipboardRequest,
+        BadMessageReason::InvalidFullscreenRequest,
         BadMessageReason::Channel,
     ];
 

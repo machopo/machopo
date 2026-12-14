@@ -186,6 +186,7 @@ pub(crate) enum LocalLookup {
 /// cross-process local roots, remote proxies, and pending history navigations
 /// cleanly.
 pub(crate) struct RemovedNode {
+    pub(crate) id: FrameTreeNodeId,
     pub(crate) current: FrameHost,
     pub(crate) speculative: Option<FrameHost>,
     pub(crate) proxies: HashMap<RendererId, RemoteFrameProxy>,
@@ -2538,6 +2539,7 @@ impl FrameTree {
                         .map(|child| (child, child_embedder)),
                 );
                 removed.push(RemovedNode {
+                    id: at,
                     current: node.current,
                     speculative: node.speculative,
                     proxies: node.proxies,

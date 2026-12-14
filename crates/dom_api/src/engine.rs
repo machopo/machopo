@@ -265,6 +265,44 @@ pub trait FrameClient {
     /// `LocalFrameHost::UpdateUserActivationState`). Nothing by default.
     fn did_notify_user_activation(&mut self) {}
 
+    /// Requests browser authorization to enter fullscreen on behalf of local
+    /// `frame` (`RendererHostMsg::RequestFullscreen`). Returns `true` when a
+    /// browser coordinator handles the request asynchronously; returns `false`
+    /// in standalone `dom_js` hosts so the local task fallback runs.
+    fn request_fullscreen(&mut self, request_id: u64, frame: crate::LocalFrameToken) -> bool {
+        let _ = (request_id, frame);
+        false
+    }
+
+    /// Requests browser-coordinated exit from fullscreen for local `frame`
+    /// (`RendererHostMsg::ExitFullscreen`). `exits_document` is `true` when
+    /// popping the topmost fullscreen element leaves `frame`'s document with
+    /// no remaining fullscreen elements. Returns `true` when handled by a
+    /// browser coordinator.
+    fn exit_fullscreen(
+        &mut self,
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        exits_document: bool,
+    ) -> bool {
+        let _ = (request_id, frame, exits_document);
+        false
+    }
+
+    /// Notifies the browser that local `frame`'s active document became empty
+    /// of fullscreen elements under browser `generation`
+    /// (`RendererHostMsg::DidExitFullscreenLocal`).
+    fn did_exit_fullscreen_local(&mut self, frame: crate::LocalFrameToken, generation: u64) {
+        let _ = (frame, generation);
+    }
+
+    /// Whether `fullscreenchange` / `fullscreenerror` events are drained during
+    /// `BeginMainFrame` (`run_fullscreen_steps`) instead of via
+    /// `ElementTaskKind::FullscreenSteps`.
+    fn defers_fullscreen_events_to_begin_main_frame(&self) -> bool {
+        false
+    }
+
     /// Parent focused remote child `target` (`FocusRemoteFrame`). Nothing by
     /// default.
     fn focus_remote_frame(&mut self, target: crate::RemoteFrameToken) {
@@ -1693,6 +1731,55 @@ pub trait ScriptEngine: ParserHost {
     /// ancestor called `window.stop()` in another process (without notifying
     /// the browser again).
     fn stop_frame_loading(&mut self, frame: crate::LocalFrameToken);
+
+    /// Applies `RendererMsg::EnterFullscreen` on `frame` inside `root`, then
+    /// performs a microtask checkpoint.
+    fn handle_enter_fullscreen(
+        &mut self,
+        root: crate::FrameId,
+        generation: u64,
+        frame: crate::LocalFrameToken,
+        target: protocol::renderer::FullscreenEnterTarget,
+    ) {
+        let _ = (root, generation, frame, target);
+    }
+
+    /// Applies `RendererMsg::FullscreenRejected` on `frame` inside `root`, then
+    /// performs a microtask checkpoint.
+    fn handle_fullscreen_rejected(
+        &mut self,
+        root: crate::FrameId,
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+    ) {
+        let _ = (root, request_id, frame);
+    }
+
+    /// Applies `RendererMsg::ExitFullscreen` on `frame` inside `root`, then
+    /// performs a microtask checkpoint.
+    fn handle_exit_fullscreen(
+        &mut self,
+        root: crate::FrameId,
+        request_id: Option<u64>,
+        generation: u64,
+        frame: crate::LocalFrameToken,
+        clear_all: bool,
+    ) {
+        let _ = (root, request_id, generation, frame, clear_all);
+    }
+
+    /// Runs WHATWG Fullscreen "run the fullscreen steps" for `frame`'s active
+    /// document during `BeginMainFrame`, then performs a microtask checkpoint.
+    fn run_fullscreen_steps(&mut self, frame: crate::FrameId) {
+        let _ = frame;
+    }
+
+    /// Whether any frame inside local root `root` has queued `fullscreenchange`
+    /// or `fullscreenerror` events awaiting the next `BeginMainFrame`.
+    fn has_pending_fullscreen_events(&mut self, root: crate::FrameId) -> bool {
+        let _ = root;
+        false
+    }
 
     /// Fires a non-bubbling, non-cancelable `change` event at `frame`'s
     /// `window.screen.orientation` when it has already been materialized and

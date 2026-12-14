@@ -1522,6 +1522,37 @@ pub enum RendererMsg {
         token: ClipboardToken,
         payload: Option<ClipboardPayload>,
     },
+    /// Authorizes `frame` to enter fullscreen under browser-assigned monotonic
+    /// `generation` (`WebContentsImpl::EnterFullscreenModeForTab` ->
+    /// `blink::Fullscreen::DidEnterFullscreen`). `target` names either the
+    /// element saved under `request_id` on the requesting frame or the
+    /// `<iframe>` owning a fullscreen descendant frame.
+    /// @boundary size=fixed; reply=none; auth=browser->renderer
+    EnterFullscreen {
+        generation: u64,
+        frame: crate::LocalFrameToken,
+        target: FullscreenEnterTarget,
+    },
+    /// Rejects a pending `RendererHostMsg::RequestFullscreen` identified by
+    /// `request_id` on `frame` (tab hidden, `Permissions-Policy: fullscreen`
+    /// denied, or ancestor crashed).
+    /// @boundary size=fixed; reply=none; auth=browser->renderer
+    FullscreenRejected {
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+    },
+    /// Instructs `frame` to exit fullscreen under browser `generation`
+    /// (`WebContentsImpl::ExitFullscreenMode`). When `clear_all` is `true`,
+    /// every fullscreen element in `frame`'s document is unfullscreened
+    /// (browser-initiated exit or descendant teardown); when `false`, only the
+    /// topmost fullscreen element is popped.
+    /// @boundary size=fixed; reply=none; auth=browser->renderer
+    ExitFullscreen {
+        request_id: Option<u64>,
+        generation: u64,
+        frame: crate::LocalFrameToken,
+        clear_all: bool,
+    },
     /// Orderly shutdown of the renderer main thread.
     Shutdown,
     /// The tab's next document commits in another renderer (a navigation
@@ -1548,6 +1579,19 @@ pub enum FocusedFrameTarget {
     Remote(crate::RemoteFrameToken),
     /// The focused frame is outside the receiving local root's subtree.
     Elsewhere,
+}
+
+/// Which element enters fullscreen in a receiving local frame
+/// (`RendererMsg::EnterFullscreen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum FullscreenEnterTarget {
+    /// The element saved on the renderer under `request_id` when script called
+    /// `Element.requestFullscreen()`.
+    PendingRequest { request_id: u64 },
+    /// The `<iframe>` element owning child frame `child` (same-process local or
+    /// cross-process remote), entered as an ancestor of a descendant fullscreen
+    /// frame.
+    ChildFrame(crate::FrameToken),
 }
 
 /// A `<select>`'s dropdown, as the renderer asks the browser to show it
@@ -2254,6 +2298,34 @@ pub enum RendererHostMsg {
     /// of the page loses its transient activation). The browser passes it
     /// on to the other renderers of the frame tree.
     UpdateUserActivationState(UserActivationUpdate),
+    /// Requests browser authorization to enter fullscreen on behalf of local
+    /// `frame` (`blink.mojom.LocalFrameHost::EnterFullscreen`). Answered with
+    /// `RendererMsg::EnterFullscreen` or `RendererMsg::FullscreenRejected`.
+    /// @boundary size=fixed; reply=RendererMsg::EnterFullscreen/FullscreenRejected; retain=frame-tree; auth=renderer-frame
+    RequestFullscreen {
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+    },
+    /// Requests browser-coordinated exit from fullscreen initiated by
+    /// `Document.exitFullscreen()` in local `frame`
+    /// (`blink.mojom.LocalFrameHost::ExitFullscreen`). `exits_document` is
+    /// `true` when popping the topmost fullscreen element leaves `frame`'s
+    /// active document without any remaining fullscreen elements.
+    /// @boundary size=fixed; reply=RendererMsg::ExitFullscreen; retain=frame-tree; auth=renderer-frame
+    ExitFullscreen {
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        exits_document: bool,
+    },
+    /// Notifies the browser that local `frame`'s active document no longer has
+    /// any fullscreen elements (e.g., element disconnected/adopted, failed
+    /// async recheck after browser grant, or ancestor pop emptied the stack)
+    /// under browser `generation`. Stale generations are ignored by the browser.
+    /// @boundary size=fixed; reply=none; retain=frame-tree; auth=renderer-frame
+    DidExitFullscreenLocal {
+        frame: crate::LocalFrameToken,
+        generation: u64,
+    },
     /// The top-level document has sticky activation, the user having
     /// acted on it or a frame in it (Chromium's
     /// `UpdateUserActivationState` with `kNotifyActivation`): once for

@@ -3204,6 +3204,30 @@ impl RenderThread {
                     active.handle_clipboard_paste(answer, text.as_deref());
                 }
             }
+            RendererMsg::EnterFullscreen {
+                generation,
+                frame,
+                target,
+            } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.handle_enter_fullscreen(generation, frame, target);
+                }
+            }
+            RendererMsg::FullscreenRejected { request_id, frame } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.handle_fullscreen_rejected(request_id, frame);
+                }
+            }
+            RendererMsg::ExitFullscreen {
+                request_id,
+                generation,
+                frame,
+                clear_all,
+            } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.handle_exit_fullscreen(request_id, generation, frame, clear_all);
+                }
+            }
             // A request of the main thread's failed, which isn't a call:
             // the request's own table says what it was, and its failure is
             // what the browser would have sent for it.
@@ -3362,9 +3386,11 @@ impl ActiveRoot<'_> {
     fn update_begin_main_frame(&mut self) -> bool {
         let animation_frames = self.wants_animation_frame();
         let animations = self.animations_want_frames();
+        let fullscreen_events = self.has_pending_fullscreen_events();
         let extra = animation_frames
             || self.root.resize_loop_error
             || animations
+            || fullscreen_events
             || self.root.pending_mouse_move.is_some();
         let Some(widget) = self.widget_opt() else {
             return false;
@@ -4107,6 +4133,7 @@ impl ActiveRoot<'_> {
                 .as_mut()
                 .is_some_and(|engine| engine.dom_mut().mutate(|cx| cx.apply_placeholder_frames()));
             self.update_animations(next_frame_time);
+            self.run_fullscreen_steps();
             self.run_animation_frames(next_frame_time);
             // Commit any main-thread placeholder `OffscreenCanvas` updated
             // during `rAF` callbacks so it paints in this frame.
