@@ -325,6 +325,82 @@ impl RedrawGate {
     }
 }
 
+/// Action the platform window shell should perform to synchronize winit's
+/// borderless fullscreen state with [`BrowserView::wants_window_fullscreen`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullscreenSyncAction {
+    /// No transition required.
+    None,
+    /// Request OS borderless fullscreen (`window.set_fullscreen(Some(Borderless(None)))`),
+    /// then pass `window.fullscreen().is_some()` to [`FullscreenLatch::on_enter_requested`].
+    Enter,
+    /// Exit OS borderless fullscreen (`window.set_fullscreen(None)`).
+    Exit,
+    /// The OS exited fullscreen externally after previously confirming it;
+    /// notify [`BrowserView::on_os_exited_fullscreen`].
+    OsExited,
+}
+
+/// Two-phase confirmation latch synchronizing `winit` borderless fullscreen
+/// with [`BrowserView`].
+///
+/// On platforms whose fullscreen transition is asynchronous (macOS Spaces,
+/// Wayland compositors), `window.fullscreen()` may still report `None` right
+/// after `set_fullscreen(Some(...))`. Latching `os_fullscreen_confirmed` once
+/// `window.fullscreen().is_some()` is observed prevents an in-flight async
+/// entry from being misread as an OS-initiated exit, while still detecting a
+/// genuine external exit (macOS green title-bar button, menu bar, or WM
+/// restore) as soon as `window.fullscreen()` returns to `None`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FullscreenLatch {
+    applied_fullscreen: bool,
+    os_fullscreen_confirmed: bool,
+}
+
+impl FullscreenLatch {
+    /// Computes the next transition given whether the view wants OS fullscreen
+    /// (`wants`) and whether the platform window currently reports fullscreen
+    /// (`is_os_fullscreen`).
+    pub fn sync(&mut self, wants: bool, is_os_fullscreen: bool) -> FullscreenSyncAction {
+        if wants && !self.applied_fullscreen {
+            return FullscreenSyncAction::Enter;
+        }
+        if !wants && self.applied_fullscreen {
+            self.applied_fullscreen = false;
+            self.os_fullscreen_confirmed = false;
+            return FullscreenSyncAction::Exit;
+        }
+        if wants && self.applied_fullscreen {
+            if !self.os_fullscreen_confirmed && is_os_fullscreen {
+                self.os_fullscreen_confirmed = true;
+            } else if self.os_fullscreen_confirmed && !is_os_fullscreen {
+                self.applied_fullscreen = false;
+                self.os_fullscreen_confirmed = false;
+                return FullscreenSyncAction::OsExited;
+            }
+        }
+        FullscreenSyncAction::None
+    }
+
+    /// Records that [`FullscreenSyncAction::Enter`] was applied to the OS
+    /// window, latching immediate confirmation if `is_os_fullscreen` is already
+    /// true (as on Windows).
+    pub fn on_enter_requested(&mut self, is_os_fullscreen: bool) {
+        self.applied_fullscreen = true;
+        self.os_fullscreen_confirmed = is_os_fullscreen;
+    }
+
+    /// Whether the latch currently believes OS fullscreen is applied.
+    pub fn is_applied(&self) -> bool {
+        self.applied_fullscreen
+    }
+
+    /// Whether the OS has confirmed the current fullscreen session.
+    pub fn is_os_confirmed(&self) -> bool {
+        self.os_fullscreen_confirmed
+    }
+}
+
 /// Makes the window's tabs, all alike (Chromium's `Browser` with the
 /// window's profile), and tells Viz of their frame sinks
 /// (`HostFrameSinkManager`).
@@ -512,5 +588,50 @@ mod tests {
         assert!(gate.on_occluded(false, false));
         assert!(gate.on_redraw_requested(false));
         assert!(!gate.on_occluded(false, true));
+    }
+
+    #[test]
+    fn fullscreen_latch_handles_sync_and_async_enter_exit_and_os_initiated_exit() {
+        // Synchronous platform (e.g. Windows): `window.fullscreen()` is `Some`
+        // immediately after `set_fullscreen(Some(...))`.
+        let mut latch = FullscreenLatch::default();
+        assert_eq!(latch.sync(false, false), FullscreenSyncAction::None);
+        assert_eq!(latch.sync(true, false), FullscreenSyncAction::Enter);
+        latch.on_enter_requested(true);
+        assert!(latch.is_applied() && latch.is_os_confirmed());
+        // Steady-state fullscreen does nothing.
+        assert_eq!(latch.sync(true, true), FullscreenSyncAction::None);
+        // External OS exit while view still wants fullscreen -> OsExited & reset.
+        assert_eq!(latch.sync(true, false), FullscreenSyncAction::OsExited);
+        assert!(!latch.is_applied() && !latch.is_os_confirmed());
+        // Once view updates wants=false, no redundant Exit is issued.
+        assert_eq!(latch.sync(false, false), FullscreenSyncAction::None);
+
+        // Asynchronous platform (e.g. macOS / Wayland): `window.fullscreen()`
+        // stays `None` until the compositor finishes transitioning.
+        let mut async_latch = FullscreenLatch::default();
+        assert_eq!(async_latch.sync(true, false), FullscreenSyncAction::Enter);
+        async_latch.on_enter_requested(false);
+        assert!(async_latch.is_applied() && !async_latch.is_os_confirmed());
+        // While transitioning (`is_os_fullscreen == false`), MUST NOT report OsExited.
+        assert_eq!(async_latch.sync(true, false), FullscreenSyncAction::None);
+        assert!(async_latch.is_applied() && !async_latch.is_os_confirmed());
+        // Once compositor confirms fullscreen, latch flips to confirmed.
+        assert_eq!(async_latch.sync(true, true), FullscreenSyncAction::None);
+        assert!(async_latch.is_applied() && async_latch.is_os_confirmed());
+        // Subsequent OS exit is now detected.
+        assert_eq!(
+            async_latch.sync(true, false),
+            FullscreenSyncAction::OsExited
+        );
+        assert!(!async_latch.is_applied() && !async_latch.is_os_confirmed());
+
+        // App-initiated exit (Escape / document.exitFullscreen()) works both
+        // before and after OS confirmation.
+        assert_eq!(async_latch.sync(true, false), FullscreenSyncAction::Enter);
+        async_latch.on_enter_requested(false);
+        assert_eq!(async_latch.sync(false, false), FullscreenSyncAction::Exit);
+        assert!(!async_latch.is_applied() && !async_latch.is_os_confirmed());
+        assert_eq!(async_latch.sync(false, false), FullscreenSyncAction::None);
     }
 }

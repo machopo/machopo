@@ -43,6 +43,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 
 use crate::browser_view_layout::tab_strip_height;
 use crate::chrome::{Chrome, CustomLayout, UiLayout, UiMessage, UiState};
+use crate::fullscreen_bubble;
 use crate::keyboard::{self, KeyInput};
 use crate::omnibox::Clipboard;
 use crate::omnibox::Omnibox;
@@ -372,6 +373,18 @@ pub struct BrowserView {
     /// `BrowserView::key`: wrap the next `TakeFocus` back into this tab
     /// instead of moving focus to the address field.
     wrap_next_take_focus: Option<TabId>,
+    /// Independent browser-level fullscreen flag (CDP / WebDriver window state);
+    /// stacks with `tab_fullscreen` so exiting DOM fullscreen preserves an
+    /// already-fullscreen browser window.
+    browser_fullscreen: bool,
+    /// Active tab in DOM Element Fullscreen (`Element.requestFullscreen()`).
+    tab_fullscreen: Option<TabId>,
+    /// Whether interactive fullscreen exit hint bubbles (`ExclusiveAccessBubble`)
+    /// should be displayed on entering `tab_fullscreen` (disabled in headless
+    /// and automation screenshot modes).
+    show_fullscreen_bubble: bool,
+    /// Auto-hide deadline for the floating fullscreen exit hint bubble.
+    fullscreen_bubble_until: Option<Instant>,
 }
 
 impl BrowserView {
@@ -499,7 +512,120 @@ impl BrowserView {
             popup_bubble: None,
             block_popups_override: None,
             wrap_next_take_focus: None,
+            browser_fullscreen: false,
+            tab_fullscreen: None,
+            show_fullscreen_bubble: false,
+            fullscreen_bubble_until: None,
         }
+    }
+
+    /// Whether a tab is currently in DOM Element Fullscreen (hiding browser
+    /// chrome and intercepting `Escape`).
+    pub fn is_tab_fullscreen(&self) -> bool {
+        self.tab_fullscreen.is_some()
+    }
+
+    /// Whether the browser window itself is in browser-level fullscreen
+    /// (independent of DOM Element Fullscreen).
+    pub fn is_browser_fullscreen(&self) -> bool {
+        self.browser_fullscreen
+    }
+
+    /// Sets browser-level fullscreen state (independent of DOM Element
+    /// Fullscreen).
+    pub fn set_browser_fullscreen(&mut self, fullscreen: bool) {
+        self.browser_fullscreen = fullscreen;
+    }
+
+    /// Whether the platform window should be in OS borderless fullscreen:
+    /// true when either browser-level or tab-level fullscreen is active.
+    pub fn wants_window_fullscreen(&self) -> bool {
+        self.browser_fullscreen || self.tab_fullscreen.is_some()
+    }
+
+    /// Enables or disables the 3-second `ExclusiveAccessBubble` exit hint
+    /// shown when entering DOM tab fullscreen.
+    pub fn set_show_fullscreen_bubble(&mut self, show: bool) {
+        self.show_fullscreen_bubble = show;
+        if !show && self.fullscreen_bubble_until.take().is_some() {
+            self.update();
+        }
+    }
+
+    /// Whether the floating fullscreen exit hint bubble is currently visible.
+    pub fn is_fullscreen_bubble_visible(&self) -> bool {
+        self.tab_fullscreen.is_some() && self.fullscreen_bubble_until.is_some()
+    }
+
+    /// Visible pill bounds of the fullscreen exit hint bubble in window CSS px.
+    pub fn fullscreen_bubble_rect(&self) -> Option<RectF> {
+        self.chrome.fullscreen_bubble_pill_rect()
+    }
+
+    /// Hides the fullscreen exit hint bubble once its 3-second deadline passes.
+    /// Returns `true` if visibility changed and a new UI frame was submitted.
+    pub fn tick_fullscreen_bubble(&mut self, now: Instant) -> bool {
+        if self
+            .fullscreen_bubble_until
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.fullscreen_bubble_until = None;
+            self.update();
+            return true;
+        }
+        false
+    }
+
+    /// Earliest timer deadline requiring an event-loop wakeup across input
+    /// router `ASK` timeouts and the fullscreen exit hint bubble.
+    pub fn next_wake_deadline(&self) -> Option<Instant> {
+        [self.next_ask_deadline(), self.fullscreen_bubble_until]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Synchronizes browser state when the OS window exited fullscreen
+    /// externally (for example via the macOS green button, menu bar, or WM).
+    pub fn on_os_exited_fullscreen(&mut self) {
+        self.browser_fullscreen = false;
+        self.exit_tab_fullscreen();
+    }
+
+    fn enter_tab_fullscreen(&mut self, tab: TabId, now: Instant) {
+        self.close_popup(PopupMenuResult::Canceled { by_press: false });
+        self.close_popup_bubble();
+        self.chrome.blur_omnibox();
+        self.sidebar_floating = false;
+        if self.captured == Some(Target::Chrome) {
+            self.captured = None;
+        }
+        self.tab_fullscreen = Some(tab);
+        self.fullscreen_bubble_until = self
+            .show_fullscreen_bubble
+            .then(|| now.checked_add(fullscreen_bubble::DURATION))
+            .flatten();
+        self.relayout();
+        self.update();
+    }
+
+    fn exit_tab_fullscreen_ui(&mut self) {
+        self.tab_fullscreen = None;
+        self.fullscreen_bubble_until = None;
+        self.relayout();
+        self.update();
+    }
+
+    fn exit_tab_fullscreen(&mut self) {
+        let Some(tab) = self.tab_fullscreen.take() else {
+            return;
+        };
+        self.fullscreen_bubble_until = None;
+        if let Some(contents) = self.contents_mut(tab) {
+            contents.exit_fullscreen();
+        }
+        self.relayout();
+        self.update();
     }
 
     /// The dropdown shown, if any.
@@ -762,8 +888,13 @@ impl BrowserView {
     /// is one, and hides the one shown before.
     fn activate_tab(&mut self, index: usize) {
         let before = self.tabs.active_index();
+        let before_tab = self.tabs.active().tab();
         if !self.tabs.activate(index) {
             return;
+        }
+        if self.tab_fullscreen == Some(before_tab) {
+            self.tab_fullscreen = None;
+            self.fullscreen_bubble_until = None;
         }
         if let Some(hidden) = self.tabs.iter_mut().nth(before) {
             hidden.was_hidden();
@@ -1092,6 +1223,13 @@ impl BrowserView {
             return;
         };
         let tab = contents.tab();
+        let exited_fullscreen = if self.tab_fullscreen == Some(tab) {
+            self.tab_fullscreen = None;
+            self.fullscreen_bubble_until = None;
+            true
+        } else {
+            false
+        };
         if self.hovered_web_view == Some(tab) {
             self.hovered_web_view = None;
         }
@@ -1120,6 +1258,8 @@ impl BrowserView {
         }
         if was_active {
             self.show_active_tab();
+        } else if exited_fullscreen {
+            self.relayout();
         }
     }
 
@@ -2024,6 +2164,19 @@ impl BrowserView {
             self.update();
             return;
         }
+        // Browser-level Escape unconditionally exits tab fullscreen before the
+        // page can intercept or `preventDefault()` it (Chromium's
+        // `ExclusiveAccessManager::HandleUserKeyEvent`). Auto-repeats are
+        // ignored so only a fresh Escape press triggers exit.
+        if input.pressed
+            && self.tab_fullscreen.is_some()
+            && input.logical == Key::Named(NamedKey::Escape)
+        {
+            if !input.repeat {
+                self.exit_tab_fullscreen();
+            }
+            return;
+        }
         if !input.pressed {
             let event = keyboard::keyboard_event(input, self.modifiers);
             if self.keys_down_in_page.remove(&input.physical)
@@ -2153,7 +2306,11 @@ impl BrowserView {
                 .tabs
                 .active_mut()
                 .reload_bypassing_cache(&mut self.hosts),
-            Command::FocusLocation => self.chrome.focus_omnibox(),
+            Command::FocusLocation => {
+                if self.tab_fullscreen.is_none() {
+                    self.chrome.focus_omnibox();
+                }
+            }
             Command::NewTab => self.new_tab(),
             Command::CloseTab => self.close_tab(self.tabs.active_index()),
             Command::NextTab => self.activate_tab(self.tabs.next_index()),
@@ -2384,8 +2541,10 @@ impl BrowserView {
             // (directly from main frame or bubbled out of an OOPIF).
             ContentsEvent::TakeFocus { reverse } => {
                 if let Some(tab) = tab {
-                    if self.wrap_next_take_focus == Some(tab) {
-                        self.wrap_next_take_focus = None;
+                    if self.wrap_next_take_focus == Some(tab) || self.tab_fullscreen.is_some() {
+                        if self.wrap_next_take_focus == Some(tab) {
+                            self.wrap_next_take_focus = None;
+                        }
                         if let Some(contents) = self.contents_mut(tab) {
                             contents.set_initial_focus(reverse);
                         }
@@ -2411,7 +2570,19 @@ impl BrowserView {
                 self.chrome.write_clipboard(&text);
                 Vec::new()
             }
-            ContentsEvent::TextInputStateChanged(_) | ContentsEvent::FullscreenChanged(_) => {
+            ContentsEvent::TextInputStateChanged(_) => Vec::new(),
+            ContentsEvent::FullscreenChanged(active) => {
+                if let Some(tab) = tab {
+                    if active {
+                        if tab == self.tabs.active().tab() {
+                            self.enter_tab_fullscreen(tab, Instant::now());
+                        } else if let Some(contents) = self.contents_mut(tab) {
+                            contents.exit_fullscreen();
+                        }
+                    } else if self.tab_fullscreen == Some(tab) {
+                        self.exit_tab_fullscreen_ui();
+                    }
+                }
                 Vec::new()
             }
             // A navigation's (or FirstFrame / FrameTokenChanged): its commit
@@ -2472,6 +2643,11 @@ impl BrowserView {
                     }
                     if tab == self.tabs.active().tab() {
                         self.close_popup_bubble();
+                    }
+                    if self.tab_fullscreen == Some(tab) {
+                        self.tab_fullscreen = None;
+                        self.fullscreen_bubble_until = None;
+                        self.relayout();
                     }
                 }
                 any = true;
@@ -2647,6 +2823,11 @@ impl BrowserView {
                 if tab == self.tabs.active().tab() {
                     self.close_popup_bubble();
                 }
+                if self.tab_fullscreen == Some(tab) {
+                    self.tab_fullscreen = None;
+                    self.fullscreen_bubble_until = None;
+                    self.relayout();
+                }
             }
             _ => {}
         }
@@ -2690,6 +2871,8 @@ impl BrowserView {
             sidebar_floating: self.sidebar_floats(),
             popup_indicator,
             popup_bubble,
+            fullscreen: self.tab_fullscreen.is_some(),
+            fullscreen_bubble: self.is_fullscreen_bubble_visible(),
             layout: self.ui_layout,
             tabs: self.tabs.iter().map(WebContents::tab).collect(),
             shown: std::iter::once(active.tab())
@@ -2711,7 +2894,9 @@ impl BrowserView {
     /// over it keeps it; the address field having the keys (Cmd+L) keeps
     /// it, and so does a press in it until the button comes up.
     fn sidebar_floats(&self) -> bool {
-        if !(self.sidebar_collapsed && self.ui_layout == UiLayout::Sidebar) {
+        if self.tab_fullscreen.is_some()
+            || !(self.sidebar_collapsed && self.ui_layout == UiLayout::Sidebar)
+        {
             return false;
         }
         let p = self.pointer;
@@ -2766,20 +2951,26 @@ impl BrowserView {
     }
 
     /// When the event loop is to wake next, if it is to: an `ASK`'s or a
-    /// paste's timeout, or a renderer's deadline.
+    /// paste's timeout, the fullscreen exit hint bubble, or a renderer's
+    /// deadline.
     pub fn next_deadline(&self) -> Option<Instant> {
         let hangs = self
             .tabs
             .iter()
             .chain(self.others.iter())
             .filter_map(|contents| contents.next_hang_deadline(&self.hosts));
-        self.next_ask_deadline().into_iter().chain(hangs).min()
+        self.next_ask_deadline()
+            .into_iter()
+            .chain(self.fullscreen_bubble_until)
+            .chain(hangs)
+            .min()
     }
 
-    /// What is due at `now`: an `ASK` or paste that timed out, and the
-    /// renderers that haven't answered in time. Whether why a renderer
-    /// isn't responding changed, for automation to tell.
+    /// What is due at `now`: the fullscreen exit hint bubble, an `ASK` or
+    /// paste that timed out, and the renderers that haven't answered in time.
+    /// Whether why a renderer isn't responding changed, for automation to tell.
     pub fn tick(&mut self, now: Instant) -> bool {
+        self.tick_fullscreen_bubble(now);
         self.tick_input_routers();
         self.check_responsiveness(now)
     }
@@ -2959,6 +3150,7 @@ impl BrowserView {
             let mut bubble_layers: Vec<Layer> = Vec::new();
             let floating = self.chrome.floating_panel();
             let bubble = self.chrome.popup_bubble_view();
+            let fullscreen_bubble = self.chrome.fullscreen_bubble_view();
             for layer in &self.chrome_layers {
                 // Each list is read again only when it is a new one: the
                 // same one keeps its tiles.
@@ -2994,8 +3186,10 @@ impl BrowserView {
                             radii: Default::default(),
                             paths: None,
                         });
-                        let is_bubble =
-                            bubble.is_some_and(|b| self.chrome.tree.is_within(owner, b));
+                        let is_bubble = bubble
+                            .is_some_and(|b| self.chrome.tree.is_within(owner, b))
+                            || fullscreen_bubble
+                                .is_some_and(|b| self.chrome.tree.is_within(owner, b));
                         let is_floating =
                             floating.is_some_and(|panel| self.chrome.tree.is_within(owner, panel));
                         let target = if is_bubble {

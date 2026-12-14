@@ -27,7 +27,9 @@ use protocol::renderer::CursorType;
 use protocol::viz::{ContextLostObserver, ContextProvider, DisplayMsg, VizMsg};
 use shell::automation_session::{AutomationSession, ClientEvent, Input, Reply};
 use shell::browser_view::Command;
-use shell::browser_window::{self, BrowserWindow, RedrawGate};
+use shell::browser_window::{
+    self, BrowserWindow, FullscreenLatch, FullscreenSyncAction, RedrawGate,
+};
 use shell::chrome::UiLayout;
 use shell::devtools_http_handler::{self, DevToolsHttpHandler};
 use shell::devtools_pipe_handler::{self, Pipe, Read};
@@ -44,7 +46,7 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
-use winit::window::{CursorIcon, Theme, Window, WindowId, WindowLevel};
+use winit::window::{CursorIcon, Fullscreen, Theme, Window, WindowId, WindowLevel};
 
 /// Events posted to the UI thread from other threads.
 #[derive(Debug)]
@@ -154,6 +156,9 @@ struct Running {
     forced_scale: Option<f64>,
     /// Gates OS `RedrawRequested` / `Occluded` events -> `ForceRedraw`.
     redraw_gate: RedrawGate,
+    /// Two-phase confirmation latch for OS borderless fullscreen transitions
+    /// and external OS-initiated fullscreen exits.
+    fullscreen_latch: FullscreenLatch,
     /// Last monitor handle and logical scale used to compute `ScreenInfo`, so
     /// dragging within a single monitor avoids re-enumerating video modes.
     last_monitor: Option<(winit::monitor::MonitorHandle, u64)>,
@@ -215,8 +220,32 @@ impl Running {
         ));
     }
 
-    /// Brings the window's cursor, title and IME in line with the view.
+    /// Synchronizes winit borderless fullscreen with [`BrowserView`] and
+    /// propagates external OS-initiated fullscreen exits back into the view.
+    fn sync_fullscreen(&mut self) {
+        let wants = self.browser.view().wants_window_fullscreen();
+        let is_os = self.window.fullscreen().is_some();
+        match self.fullscreen_latch.sync(wants, is_os) {
+            FullscreenSyncAction::None => {}
+            FullscreenSyncAction::Enter => {
+                self.window
+                    .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                self.fullscreen_latch
+                    .on_enter_requested(self.window.fullscreen().is_some());
+            }
+            FullscreenSyncAction::Exit => {
+                self.window.set_fullscreen(None);
+            }
+            FullscreenSyncAction::OsExited => {
+                self.browser.view_mut().on_os_exited_fullscreen();
+            }
+        }
+    }
+
+    /// Brings the window's fullscreen state, cursor, title and IME in line
+    /// with the view.
     fn apply(&mut self) {
+        self.sync_fullscreen();
         let view = self.browser.view_mut();
         let (cursor, title, ime) = (view.cursor(), view.title(), view.ime_area());
         if cursor != self.cursor {
@@ -623,6 +652,7 @@ impl App {
         if automation {
             devtools_pipe_handler::start_blank(&mut browser);
         } else {
+            browser.view_mut().set_show_fullscreen_bubble(true);
             browser.view_mut().set_ui_layout(self.ui_layout);
             // Driven through the pipe the UI stays light, whatever the
             // system: the screenshots don't change with the machine.
@@ -644,6 +674,7 @@ impl App {
             pointer: PointF::new(0.0, 0.0),
             forced_scale: self.forced_scale,
             redraw_gate: RedrawGate::default(),
+            fullscreen_latch: FullscreenLatch::default(),
             last_monitor: None,
             #[cfg(target_os = "linux")]
             window_extent,
@@ -880,10 +911,15 @@ impl ApplicationHandler<ShellEvent> for App {
         }
         let scale = running.scale();
         if let WindowEvent::Resized(mut new_size) = event {
+            running.sync_fullscreen();
             // Overridden as soon as asked for: asked for again (and on
-            // Wayland, which answers at once, taken at once).
+            // Wayland, which answers at once, taken at once). Skip while in
+            // OS fullscreen so a recent automation `SetBounds` never fights a
+            // fullscreen resize.
             let mut immediate = false;
-            if let Some((asked, at)) = self.asked_size.take()
+            if running.browser.view().wants_window_fullscreen() {
+                self.asked_size = None;
+            } else if let Some((asked, at)) = self.asked_size.take()
                 && new_size != asked
                 && at.elapsed() < ASKED_SIZE_KEPT
                 && let Some(applied) = running.window.request_inner_size(asked)

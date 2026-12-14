@@ -182,11 +182,15 @@
 8. **決定 2-2A（跨 frame 覆寫與同 frame 巢狀仲裁）**：Browser 以單調 `generation: u64` 採「最後勝出（覆寫替換）」仲裁，同 frame 巢狀與跨 frame 進出均經 Browser 確認；跨 frame 覆寫時由 Browser 先向不再屬新鏈的舊目標／舊祖先下發 `ExitFullscreen`、再向新目標與新祖先（以統一 `FrameToken` 涵蓋同行程與跨行程）下發 `EnterFullscreen` 而不閃退系統全螢幕；過期 `generation` 的 `DidExitFullscreenLocal` 靜默忽略，僅偽造非本 renderer 擁有的 `frame` 才記 `BadMessageReason::InvalidFullscreenRequest`（`SenderChecked`）。理由：對齊 WHATWG Fullscreen 與 Chromium `FullscreenController`，並杜絕與 Browser `Escape` 退出競態的 split-brain。
 9. **決定 2-3A（`BeginMainFrame` 事件派發位置與 Promise 時序）**：在 `renderer` 中，DOM 全螢幕狀態更新與 Promise 結算在收到 IPC 回覆（或同步前置檢查失敗）當下執行並標記 `needs_begin_main_frame`，`fullscreenchange`／`fullscreenerror` 統一於下一個 `BeginMainFrame` 內、緊接 `update_animations` 之後與 `run_animation_frames` 之前呼叫 `run_fullscreen_steps` 依文件樹順序派發；獨立 `dom_js` 單元測試（無 `RenderThread`）保留 `ElementTaskKind::Fullscreen*` fallback。理由：完整對齊 HTML §8.1.7.3 step 12、Blink `PageAnimator::ServiceScriptedAnimations` 與 WPT timing 測試。
 
+2026-12-15 確認（第 3 階段）：
+
+10. **決定 3-1A（`ExclusiveAccessBubble` 樣式、深淺主題與文案）**：採固定深色半透明圓角藥丸（不隨系統淺／深主題反白），頂部水平置中距頂緣 `16 CSS px`，高度自適應（左右內距 `16 px`、上下內距 `10 px`、圓角 `20 px`、`SHADOW_MARGIN = 12 px`），指標穿透、不搶焦點；文案為 `"Press "` + `[Esc]` 鍵帽框 + `" to exit full screen"`；於 `theme::ColorToken` 新增 `FullscreenBubbleBackground`（`rgba(32, 33, 36, 224)`）、`FullscreenBubbleBorder`（`rgba(255, 255, 255, 38)`）、`FullscreenBubbleText`（`#FFFFFF`）、`FullscreenBubbleKeyBorder`（`rgba(255, 255, 255, 160)`）與 `FullscreenBubbleKeyBackground`（`rgba(255, 255, 255, 24)`），深淺主題共用高對比浮動色系。理由：對齊 Chromium `ExclusiveAccessBubbleViews`／`SubtleNotificationView`，在純黑影片與純白網頁上皆具清晰對比且不刺眼。
+11. **決定 3-2A（`winit` 真視窗切換與 OS 原生退出同步）**：`window.rs` 以 `applied_fullscreen` 與 `os_fullscreen_confirmed` 兩階段鎖存同步 `winit::window::Fullscreen::Borderless(None)`；僅在確認曾進入 OS 全螢幕（`os_fullscreen_confirmed == true`）後觀察到 `window.fullscreen().is_none()` 時，才判定為 OS 原生退出並呼叫 `BrowserView::on_os_exited_fullscreen()` 同步退出 DOM 全螢幕。理由：純 safe Rust 即可兼顧 Windows／Linux 即時性與 macOS 非同步過渡安全，對齊 Chromium `NativeWidgetNSWindowBridge`。
+
 ## 待決定
 
 各階段開工前逐條確認的細部設計問題：
 
-- **第 3 階段前**：`ExclusiveAccessBubble` 的精確視覺尺寸、文案與深淺主題 token；真視窗下 `winit` 全螢幕切換與 macOS／Windows OS 原生退出全螢幕事件同步的處理方式。
 - **第 4 階段前**：headless 模式下 `Browser.setWindowBounds({ windowState: "fullscreen" })` 應採用的目標視窗尺寸（沿用虛擬螢幕尺寸或固定預設大小），以及 WebDriver `SetWindowRect` 退出全螢幕後的還原時序。
 
 ## 之後的可能

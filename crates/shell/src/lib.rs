@@ -22,6 +22,7 @@ pub mod browser_window;
 pub mod chrome;
 pub mod devtools_http_handler;
 pub mod devtools_pipe_handler;
+pub mod fullscreen_bubble;
 pub mod headless;
 pub mod keyboard;
 pub mod mouse;

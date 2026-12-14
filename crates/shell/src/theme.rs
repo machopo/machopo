@@ -63,6 +63,16 @@ ui::tokens! {
         BubbleAccent,
         /// Divider line between bubble sections.
         BubbleSeparator,
+        /// Fullscreen exit hint bubble fill (fixed dark across light and dark themes).
+        FullscreenBubbleBackground,
+        /// Fullscreen exit hint bubble border stroke.
+        FullscreenBubbleBorder,
+        /// Primary text and keycap label inside the fullscreen exit hint bubble.
+        FullscreenBubbleText,
+        /// Keycap outline border inside the fullscreen exit hint bubble.
+        FullscreenBubbleKeyBorder,
+        /// Keycap fill inside the fullscreen exit hint bubble.
+        FullscreenBubbleKeyBackground,
     }
 }
 
@@ -185,6 +195,11 @@ impl BrowserTheme {
                 ColorToken::BubbleRowHover => Color::rgb(241, 243, 244),
                 ColorToken::BubbleLink | ColorToken::BubbleAccent => Color::rgb(26, 115, 232),
                 ColorToken::BubbleSeparator => Color::rgb(232, 234, 237),
+                ColorToken::FullscreenBubbleBackground => Color::rgba(32, 33, 36, 224),
+                ColorToken::FullscreenBubbleBorder => Color::rgba(255, 255, 255, 38),
+                ColorToken::FullscreenBubbleText => Color::WHITE,
+                ColorToken::FullscreenBubbleKeyBorder => Color::rgba(255, 255, 255, 160),
+                ColorToken::FullscreenBubbleKeyBackground => Color::rgba(255, 255, 255, 24),
             }),
             sizes: sizes(),
         }
@@ -245,6 +260,11 @@ impl BrowserTheme {
                 ColorToken::BubbleRowHover => Color::rgb(60, 64, 67),
                 ColorToken::BubbleLink | ColorToken::BubbleAccent => Color::rgb(138, 180, 248),
                 ColorToken::BubbleSeparator => Color::rgb(60, 64, 67),
+                ColorToken::FullscreenBubbleBackground => Color::rgba(32, 33, 36, 224),
+                ColorToken::FullscreenBubbleBorder => Color::rgba(255, 255, 255, 38),
+                ColorToken::FullscreenBubbleText => Color::WHITE,
+                ColorToken::FullscreenBubbleKeyBorder => Color::rgba(255, 255, 255, 160),
+                ColorToken::FullscreenBubbleKeyBackground => Color::rgba(255, 255, 255, 24),
             }),
             sizes: sizes(),
         }
@@ -320,5 +340,25 @@ mod tests {
             BrowserTheme::dark().color(ColorToken::ToolbarBackground)
         );
         assert_ne!(light, dark);
+    }
+
+    #[test]
+    fn fullscreen_bubble_tokens_keep_fixed_dark_palette_in_both_themes() {
+        let light = BrowserTheme::light();
+        let dark = BrowserTheme::dark();
+        for token in [
+            ColorToken::FullscreenBubbleBackground,
+            ColorToken::FullscreenBubbleBorder,
+            ColorToken::FullscreenBubbleText,
+            ColorToken::FullscreenBubbleKeyBorder,
+            ColorToken::FullscreenBubbleKeyBackground,
+        ] {
+            assert_eq!(light.color(token), dark.color(token), "{token:?}");
+        }
+        assert_eq!(
+            light.color(ColorToken::FullscreenBubbleBackground),
+            Color::rgba(32, 33, 36, 224)
+        );
+        assert_eq!(light.color(ColorToken::FullscreenBubbleText), Color::WHITE);
     }
 }

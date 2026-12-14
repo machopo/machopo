@@ -7,8 +7,8 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 第 1 階段：`PermissionsPolicyFeature::Fullscreen`、`<iframe allowfullscreen>`、CSS `:fullscreen`／`:modal`／UA stylesheet、`dom` Top Layer 狀態機與單文件 Fullscreen JS API | 完成 | 2026-12-14 |
-| 第 2 階段：`protocol` 定長有界全螢幕 IPC、Browser `FrameTree` 權威 OOPIF 協調與 `renderer` `BeginMainFrame` 全螢幕時序 | 完成（待審核） | 2026-12-15 |
-| 第 3 階段：`shell` DOM 全螢幕視窗切換、Chrome 隱藏、`Escape` 攔截與 3 秒 `ExclusiveAccessBubble` 提示氣泡 | 未開始 | |
+| 第 2 階段：`protocol` 定長有界全螢幕 IPC、Browser `FrameTree` 權威 OOPIF 協調與 `renderer` `BeginMainFrame` 全螢幕時序 | 完成 | 2026-12-15 |
+| 第 3 階段：`shell` DOM 全螢幕視窗切換、Chrome 隱藏、`Escape` 攔截與 3 秒 `ExclusiveAccessBubble` 提示氣泡 | 完成 | 2026-12-15 |
 | 第 4 階段：CDP `windowState`、WebDriver `Fullscreen Window`、`about:demo`／`fullscreen` 情境、WPT `fullscreen/` 納管與收尾 | 未開始 | |
 
 ## 驗收
@@ -17,6 +17,7 @@
 | --- | --- |
 | 第 1 階段：`PermissionsPolicyFeature::Fullscreen`、`<iframe allowfullscreen>`、CSS `:fullscreen`／`:modal`／UA stylesheet、`dom` Top Layer 狀態機、單文件 Fullscreen JS API（含 `[LegacyLenientSetter]`、`[Unscopable]`、Shadow DOM retargeting、popover 互動、捲動還原） | `cargo test -p site -p dom -p style -p style_resolver -p dom_api -p dom_wasm -p dom_js`、`python scripts/test.py mutate rfcs/0214-fullscreen-api/mutate-stage1.toml`（21/21 caught）、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`scripts/sanity.py` 七項檢查 |
 | 第 2 階段：`protocol` 定長有界 `MaxWireLen` 全螢幕訊息、`BadMessageReason::InvalidFullscreenRequest`（`SenderChecked`）、Browser `FullscreenCoordinator`／`WebContents` 權威 OOPIF 協調、`dom_api`/`dom_js`/`renderer` `BeginMainFrame`（HTML §8.1.7.3 step 12）事件時序與跨行程同步 | `cargo test -p protocol -p dom_api -p dom_js -p renderer -p browser -p shell --test it fullscreen::`（含真實多行程 OS PID OOPIF）、`python scripts/test.py mutate rfcs/0214-fullscreen-api/mutate-stage2.toml`（19/19 caught）、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`scripts/protocol_overview.py --check`、`scripts/sanity.py` 七項檢查、`scripts/sanity_boundary_test.py`、`scripts/test.py boundary`（65/65 expected）與 `--explore 20`（20/20 expected） |
+| 第 3 階段：`shell` 全螢幕 Chrome 隱藏（水平與側邊欄佈局、`radius = 0`）、3 秒固定深色半透明 `ExclusiveAccessBubble` 提示氣泡（獨立圖層疊於 `Layer::Surface` 之上、滑鼠穿透、自動化／截圖抑制）、Browser 強制 `Escape` 攔截、獨立 `browser_fullscreen`／`tab_fullscreen` 狀態與 `winit` 無邊框全螢幕兩階段鎖存（含 OS 外部退出同步） | `cargo test -p shell --lib`（122 passed）、`cargo test -p shell --test it fullscreen::`（含真實 GPU 像素回讀驗證氣泡疊層）、`python scripts/test.py mutate rfcs/0214-fullscreen-api/mutate-stage3.toml`（18/18 caught）、`python scripts/test.py scenarios --window sidebar-collapse resize`（4/4 passed 並目檢截圖）、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`scripts/sanity.py` 七項檢查 |
 
 ## 做過的檢查
 
@@ -57,3 +58,21 @@
   - `python scripts/test.py boundary --explore 20`：`20 run, 0 unexpected`（8 pass、8 既有 `DetachUnknownFrame`、4 既有 `SrcdocOfUnknownFrame`）。
 - **全 workspace 測試（`cargo test --workspace` 與其餘 crate 補跑）**：
   - 全 workspace 所有 crate 均全數通過；`shell --test it` 在 1036 個測試高併發執行下 1032/1036 通過（含本階段全部測試），出現 4 個與本階段無關的失敗：3 項 `automation_pipe`（`a_client_not_reading_doesnt_hold_machopo_up`、`discovery_tells_of_the_tabs`、`the_profiler_samples_the_pages_script`）於 `--test-threads=1` 單獨驗證全數通過；另 1 項 `blob_registry::blob_stream_and_text_stream_multi_process` 經排查為該既有測試檔在 `/truncate` barrier 僅讀取 512 B 即直接 drop `TcpStream`（未讀完含 `Machopo/0.1` 的完整 HTTP 請求標頭），在 Windows Winsock 觸發 TCP RST（`net::ERR_CONNECTION_RESET`），與本階段改動無關。`shell`（`--lib`／`--doc`）與之後的 `site`、`sql`、`style`、`style_resolver`、`text`、`trace_event`、`ui`、`viz`、`viz_platform`、`webcrypto` 皆補跑確認全數通過。
+
+### 第 3 階段（2026-12-15）
+
+- **單元與整合測試**：
+  - `shell --lib`（122 passed）：
+    - `theme::tests::fullscreen_bubble_tokens_keep_fixed_dark_palette_in_both_themes`：確認 5 個 `FullscreenBubble*` `ColorToken` 在淺色與深色主題一致維持固定深色半透明配色。
+    - `fullscreen_bubble::tests::bubble_centers_at_top_in_both_layouts_clamps_narrow_window_and_passes_hit_tests`：確認 `ExclusiveAccessBubble` 於水平與側邊欄佈局皆於頂端置中（`y = 16 px`）、建立獨立圖層、滑鼠 `hit_test` 穿透、深淺主題同色，以及窄視窗（`180×400`）夾緊至左右 `8 px` 邊距。
+    - `chrome::sidebar_tests::fullscreen_hides_chrome_and_zeroes_radius_in_both_layouts`：確認水平、展開側邊欄與收合浮動側邊欄三種狀態進入全螢幕皆改為滿視窗 `WebViewSlot`（`800×600`、`radius = 0`）、保留 `omnibox` 實體、隱藏浮動面板與 `popup_indicator_rect`，退出後還原。
+    - `browser_window::tests::fullscreen_latch_handles_sync_and_async_enter_exit_and_os_initiated_exit`：確認同步平台（Windows）與非同步平台（macOS／Wayland）的 `FullscreenLatch` 兩階段鎖存不會把過渡期誤判為 OS 退出，確認後外部退出會回報 `FullscreenSyncAction::OsExited`。
+  - `shell --test it fullscreen::`（4 passed，含既有第 2 階段 3 條雙模式 OOPIF 測試與新增 `fullscreen_chrome_hiding_escape_interception_bubble_and_os_exit`）：驗證水平／側邊欄 Chrome 隱藏與 `window.innerWidth`/`innerHeight` 同步、真實 GPU 合成像素回讀確認 `ExclusiveAccessBubble` 疊在全螢幕 `Layer::Surface` 之上且 3 秒到期後消失、點擊氣泡直接穿透到底層頁面、`FocusLocation` 不搶走隱藏網址列焦點、重複 `Escape` 忽略、單次 `Escape` 強制退出且不洩漏 `keydown`/`keyup` 給頁面、`browser_fullscreen` 與 `tab_fullscreen` 獨立疊加、`on_os_exited_fullscreen()` 同步清退，以及切換／關閉分頁立即還原 Chrome。
+- **Mutation test（`rfcs/0214-fullscreen-api/mutate-stage3.toml`）**：共 18 條 mutant，**18/18 全數抓到**；過程中抓出 1 處測試缺口：`sidebar_floats()` 漏判 `tab_fullscreen` 時因 `chrome.rs` 已隱藏 `SidebarPanel` 而未於全螢幕期間直接顯露，但會鎖住 `sidebar_floating = true` 導致退出全螢幕後側邊欄在游標離開左邊緣時意外彈出，補上退出全螢幕後於 `(100, 60)` 檢查游標與點擊命中的斷言後即刻抓到。
+- **真視窗情境驗證（`window.rs`／`browser_window.rs` 改動觸發）**：
+  - `python scripts/test.py scenarios --window sidebar-collapse resize`：4/4 通過（`oopif-resize`、`resize-observer`、`resize`、`sidebar-collapse`），並檢查 `target/automation-results/` 截圖（`sidebar-floating.png`、`wide-again.png`）畫面正常。
+- **格式、靜態分析與 Sanity**：
+  - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`（零警告，並以 `Instant::checked_add` 取代 `now + DURATION` 消除 `arithmetic_side_effects`）、`git diff --check` 全數通過。
+  - `python scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）七項全數通過（`664 docs follow the mechanical rules`）。
+- **全 workspace 測試（`cargo test --workspace`）**：
+  - 所有 crate 全數通過；`shell --test it` 在 1037 個測試高併發下 1035/1037 通過，僅 2 項與本階段無關的既有高負載不穩定測試失敗（`automation_pipe::discovery_tells_of_the_tabs` 與 `automation_pipe::the_profiler_samples_the_pages_script`），以 `--test-threads=1` 單獨驗證 2/2 通過（8.04s）。

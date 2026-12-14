@@ -1,0 +1,236 @@
+# Stage 3 mutation test spec for RFC 0214 (Shell Chrome hiding, ExclusiveAccessBubble, Browser Escape, OS fullscreen latch).
+# Run with: python3 scripts/test.py mutate rfcs/0214-fullscreen-api/mutate-stage3.toml
+
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+timeout = 300
+
+[[mutant]]
+name = "theme: light theme flips fullscreen bubble background to white"
+file = "crates/shell/src/theme.rs"
+from = '''                ColorToken::BubbleSeparator => Color::rgb(232, 234, 237),
+                ColorToken::FullscreenBubbleBackground => Color::rgba(32, 33, 36, 224),'''
+to = '''                ColorToken::BubbleSeparator => Color::rgb(232, 234, 237),
+                ColorToken::FullscreenBubbleBackground => Color::WHITE,'''
+
+[[mutant]]
+name = "fullscreen_bubble: hit_test intercepts pointer instead of passing through"
+file = "crates/shell/src/fullscreen_bubble.rs"
+from = '''    fn hit_test(&self, _: PointF) -> bool {
+        false
+    }'''
+to = '''    fn hit_test(&self, _: PointF) -> bool {
+        true
+    }'''
+
+[[mutant]]
+name = "fullscreen_bubble: paints_to_layer disabled"
+file = "crates/shell/src/fullscreen_bubble.rs"
+from = '''    fn paints_to_layer(&self) -> bool {
+        true
+    }'''
+to = '''    fn paints_to_layer(&self) -> bool {
+        false
+    }'''
+
+[[mutant]]
+name = "fullscreen_bubble: narrow window width clamping skipped"
+file = "crates/shell/src/fullscreen_bubble.rs"
+from = '''        let pill_width = if self.props.window_width > 0.0 {
+            let max_pill_width = (self.props.window_width - 2.0 * SIDE_MARGIN).max(0.0);
+            parts.natural_pill_size.width.min(max_pill_width)
+        } else {
+            parts.natural_pill_size.width
+        };'''
+to = '''        let pill_width = parts.natural_pill_size.width;'''
+
+[[mutant]]
+name = "chrome: horizontal tab strip remains visible during fullscreen"
+file = "crates/shell/src/chrome.rs"
+from = '''            .name("tab-strip")
+            .style(Style {
+                display: if state.fullscreen {
+                    Display::None
+                } else {
+                    Display::Flex
+                },'''
+to = '''            .name("tab-strip")
+            .style(Style {
+                display: Display::Flex,'''
+
+[[mutant]]
+name = "chrome: sidebar keeps card gap and rounded corners during fullscreen"
+file = "crates/shell/src/chrome.rs"
+from = '''        .children(first_web_view(
+            state,
+            (!state.fullscreen).then_some(Card {
+                gap,
+                radius: theme.size(SizeToken::CardRadius),
+            }),
+        ));'''
+to = '''        .children(first_web_view(
+            state,
+            Some(Card {
+                gap,
+                radius: theme.size(SizeToken::CardRadius),
+            }),
+        ));'''
+
+[[mutant]]
+name = "chrome: popup_indicator_rect leaks visible rect while chrome is hidden in fullscreen"
+file = "crates/shell/src/chrome.rs"
+from = '''    pub fn popup_indicator_rect(&self) -> Option<RectF> {
+        if self.state.fullscreen
+            || (self.state.layout == UiLayout::Sidebar'''
+to = '''    pub fn popup_indicator_rect(&self) -> Option<RectF> {
+        if false
+            || (self.state.layout == UiLayout::Sidebar'''
+
+[[mutant]]
+name = "browser_window: FullscreenLatch misreports async entry as OS-initiated exit"
+file = "crates/shell/src/browser_window.rs"
+from = '''            if !self.os_fullscreen_confirmed && is_os_fullscreen {
+                self.os_fullscreen_confirmed = true;
+            } else if self.os_fullscreen_confirmed && !is_os_fullscreen {
+                self.applied_fullscreen = false;
+                self.os_fullscreen_confirmed = false;
+                return FullscreenSyncAction::OsExited;
+            }'''
+to = '''            if !self.os_fullscreen_confirmed && is_os_fullscreen {
+                self.os_fullscreen_confirmed = true;
+            } else if !is_os_fullscreen {
+                self.applied_fullscreen = false;
+                self.os_fullscreen_confirmed = false;
+                return FullscreenSyncAction::OsExited;
+            }'''
+
+[[mutant]]
+name = "browser_window: FullscreenLatch fails to detect OS-initiated exit after confirmation"
+file = "crates/shell/src/browser_window.rs"
+from = '''            } else if self.os_fullscreen_confirmed && !is_os_fullscreen {
+                self.applied_fullscreen = false;
+                self.os_fullscreen_confirmed = false;
+                return FullscreenSyncAction::OsExited;
+            }'''
+to = '''            } else if false && self.os_fullscreen_confirmed && !is_os_fullscreen {
+                self.applied_fullscreen = false;
+                self.os_fullscreen_confirmed = false;
+                return FullscreenSyncAction::OsExited;
+            }'''
+
+[[mutant]]
+name = "browser_window: FullscreenLatch skips Exit action when wants returns false"
+file = "crates/shell/src/browser_window.rs"
+from = '''        if !wants && self.applied_fullscreen {
+            self.applied_fullscreen = false;
+            self.os_fullscreen_confirmed = false;
+            return FullscreenSyncAction::Exit;
+        }'''
+to = '''        if !wants && self.applied_fullscreen {
+            self.applied_fullscreen = false;
+            self.os_fullscreen_confirmed = false;
+            return FullscreenSyncAction::None;
+        }'''
+
+[[mutant]]
+name = "browser_view: Escape interception skipped and forwarded to page"
+file = "crates/shell/src/browser_view.rs"
+from = '''        if input.pressed
+            && self.tab_fullscreen.is_some()
+            && input.logical == Key::Named(NamedKey::Escape)
+        {
+            if !input.repeat {
+                self.exit_tab_fullscreen();
+            }
+            return;
+        }'''
+to = '''        if false
+            && input.pressed
+            && self.tab_fullscreen.is_some()
+            && input.logical == Key::Named(NamedKey::Escape)
+        {
+            if !input.repeat {
+                self.exit_tab_fullscreen();
+            }
+            return;
+        }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "fullscreen::fullscreen_chrome_hiding_escape_interception_bubble_and_os_exit"]
+
+[[mutant]]
+name = "browser_view: repeat Escape erroneously exits tab fullscreen"
+file = "crates/shell/src/browser_view.rs"
+from = '''            if !input.repeat {
+                self.exit_tab_fullscreen();
+            }'''
+to = '''            self.exit_tab_fullscreen();'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "fullscreen::fullscreen_chrome_hiding_escape_interception_bubble_and_os_exit"]
+
+[[mutant]]
+name = "browser_view: tick_fullscreen_bubble fails to expire at deadline"
+file = "crates/shell/src/browser_view.rs"
+from = '''        if self
+            .fullscreen_bubble_until
+            .is_some_and(|deadline| now >= deadline)
+        {'''
+to = '''        if self
+            .fullscreen_bubble_until
+            .is_some_and(|deadline| now > deadline)
+        {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "fullscreen::fullscreen_chrome_hiding_escape_interception_bubble_and_os_exit"]
+
+[[mutant]]
+name = "browser_view: collapsed sidebar floats over fullscreen page"
+file = "crates/shell/src/browser_view.rs"
+from = '''    fn sidebar_floats(&self) -> bool {
+        if self.tab_fullscreen.is_some()
+            || !(self.sidebar_collapsed && self.ui_layout == UiLayout::Sidebar)'''
+to = '''    fn sidebar_floats(&self) -> bool {
+        if false
+            || !(self.sidebar_collapsed && self.ui_layout == UiLayout::Sidebar)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "fullscreen::fullscreen_chrome_hiding_escape_interception_bubble_and_os_exit"]
+
+[[mutant]]
+name = "browser_view: FocusLocation focuses hidden omnibox during fullscreen"
+file = "crates/shell/src/browser_view.rs"
+from = '''            Command::FocusLocation => {
+                if self.tab_fullscreen.is_none() {
+                    self.chrome.focus_omnibox();
+                }
+            }'''
+to = '''            Command::FocusLocation => {
+                self.chrome.focus_omnibox();
+            }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "fullscreen::fullscreen_chrome_hiding_escape_interception_bubble_and_os_exit"]
+
+[[mutant]]
+name = "browser_view: on_os_exited_fullscreen forgets to clear browser_fullscreen"
+file = "crates/shell/src/browser_view.rs"
+from = '''    pub fn on_os_exited_fullscreen(&mut self) {
+        self.browser_fullscreen = false;
+        self.exit_tab_fullscreen();
+    }'''
+to = '''    pub fn on_os_exited_fullscreen(&mut self) {
+        self.exit_tab_fullscreen();
+    }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "fullscreen::fullscreen_chrome_hiding_escape_interception_bubble_and_os_exit"]
+
+[[mutant]]
+name = "browser_view: wants_window_fullscreen ignores browser_fullscreen flag"
+file = "crates/shell/src/browser_view.rs"
+from = '''    pub fn wants_window_fullscreen(&self) -> bool {
+        self.browser_fullscreen || self.tab_fullscreen.is_some()
+    }'''
+to = '''    pub fn wants_window_fullscreen(&self) -> bool {
+        self.tab_fullscreen.is_some()
+    }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "fullscreen::fullscreen_chrome_hiding_escape_interception_bubble_and_os_exit"]
+
+[[mutant]]
+name = "browser_view: fullscreen bubble layer not lifted above SurfaceLayer"
+file = "crates/shell/src/browser_view.rs"
+from = '''                        let is_bubble = bubble
+                            .is_some_and(|b| self.chrome.tree.is_within(owner, b))
+                            || fullscreen_bubble
+                                .is_some_and(|b| self.chrome.tree.is_within(owner, b));'''
+to = '''                        let is_bubble = bubble
+                            .is_some_and(|b| self.chrome.tree.is_within(owner, b));'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "fullscreen::fullscreen_chrome_hiding_escape_interception_bubble_and_os_exit"]

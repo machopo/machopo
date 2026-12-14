@@ -21,15 +21,20 @@ use browser::{
     StoragePartition, WebContents,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use gfx::{PointF, Size};
+use gfx::{PointF, RectF, Size};
 use net::test_server::{Route, TestServer};
 use protocol::TabId;
 use protocol::input::MouseButton;
-use protocol::renderer::RendererHostMsg;
-use protocol::viz::{CompositorFrameSinkMsg, FrameSinkId, VizMsg};
-use shell::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory};
+use protocol::renderer::{CursorType, RendererHostMsg};
+use protocol::viz::{
+    CompositorFrameSinkMsg, CopyOutputRequest, CopyOutputResult, FrameSinkId, VizMsg,
+};
+use shell::browser_view::{BROWSER_FRAME_SINK, BrowserView, Command as BrowserCommand, TabFactory};
+use shell::chrome::UiLayout;
+use shell::keyboard::KeyInput;
 use shell::omnibox::Clipboard;
 use viz::{BeginFrameSource, Display, GpuSharedImages, WgpuRenderer};
+use winit::keyboard::{Key, NamedKey};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -355,6 +360,27 @@ impl FullscreenHarness {
             }
         }
         self.pump_viz();
+    }
+
+    fn capture_pixel(&mut self, x: u32, y: u32) -> [u8; 4] {
+        self.pump_viz();
+        let (tx, rx) = unbounded::<Option<CopyOutputResult>>();
+        self.display
+            .request_copy_of_output(CopyOutputRequest::new(move |res| {
+                let _ = tx.send(res);
+            }));
+        assert!(self.display.draw_and_swap(), "display drew copy frame");
+        let copy = rx
+            .recv_timeout(TIMEOUT)
+            .expect("copy result delivered")
+            .expect("offscreen renderer supports readback");
+        let idx = ((y as usize) * (copy.size.width as usize) + (x as usize)) * 4;
+        [
+            copy.pixels[idx],
+            copy.pixels[idx + 1],
+            copy.pixels[idx + 2],
+            copy.pixels[idx + 3],
+        ]
     }
 
     fn click_tab(&mut self, x: f32, y: f32) {
@@ -931,4 +957,318 @@ fn oopif_fullscreen_lifecycle_in_process() {
 #[test]
 fn oopif_fullscreen_lifecycle_multi_process() {
     run_oopif_fullscreen_lifecycle(multi_process(), true);
+}
+
+/// Verifies Stage 3 Shell UI / Chrome / ExclusiveAccessBubble / Browser Escape
+/// behavior end-to-end:
+/// - Chrome hiding and full-window `WebViewSlot` expansion (`radius = 0`) in
+///   both Horizontal and Sidebar layouts (including collapsed sidebar).
+/// - `ExclusiveAccessBubble` display when enabled, pointer pass-through to the
+///   underlying fullscreen page, 3-second deadline expiry, and suppression when
+///   disabled (automation / screenshot mode).
+/// - Browser-level forced `Escape` interception (page `keydown` `preventDefault()`
+///   never receives `Escape`, repeat `Escape` is ignored).
+/// - `Command::FocusLocation` does not focus the hidden omnibox in fullscreen.
+/// - Independent `browser_fullscreen` + `tab_fullscreen` stack and external
+///   `on_os_exited_fullscreen()` synchronization.
+/// - Tab switch and tab close cleanly restore chrome.
+#[test]
+fn fullscreen_chrome_hiding_escape_interception_bubble_and_os_exit() {
+    let html = r#"<!DOCTYPE html>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; }
+  #stage { position: fixed; inset: 0; background: #e02020; }
+</style>
+<div id="stage">stage</div>
+<script>
+const state = {
+  fs: null,
+  w: window.innerWidth,
+  h: window.innerHeight,
+  escKeydowns: 0,
+  escKeyups: 0,
+  otherKeys: 0,
+  clicks: [],
+};
+function sync() {
+  state.fs = document.fullscreenElement ? document.fullscreenElement.id : null;
+  state.w = window.innerWidth;
+  state.h = window.innerHeight;
+  document.title = JSON.stringify(state);
+}
+const stage = document.getElementById('stage');
+stage.addEventListener('click', (e) => {
+  state.clicks.push([Math.round(e.clientX), Math.round(e.clientY)]);
+  if (!document.fullscreenElement) {
+    stage.requestFullscreen().then(sync);
+  } else {
+    sync();
+  }
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    state.escKeydowns += 1;
+  } else {
+    state.otherKeys += 1;
+  }
+  sync();
+});
+window.addEventListener('keyup', (e) => {
+  if (e.key === 'Escape') {
+    state.escKeyups += 1;
+    sync();
+  }
+});
+document.addEventListener('fullscreenchange', sync);
+window.addEventListener('resize', sync);
+sync();
+</script>"#;
+
+    let srv = server(&[("/", Route::ok("text/html", html))]);
+    let mut h = FullscreenHarness::start(in_process(), Size::new(800, 600));
+    h.view.set_show_fullscreen_bubble(true);
+    h.view.navigate(&srv.url("/"));
+    h.wait_for(|h| h.view.web_contents().title().contains("\"w\":800"));
+
+    // 1. Horizontal layout reserves tab strip + toolbar before fullscreen.
+    let normal_horizontal = h.view.web_view_bounds(TabId(0)).unwrap();
+    assert!(normal_horizontal.y > 0.0 && normal_horizontal.height < 600.0);
+    assert!(!h.view.is_tab_fullscreen());
+    assert!(!h.view.wants_window_fullscreen());
+
+    // Enter fullscreen by clicking the stage.
+    h.sync_visual_state();
+    h.click_tab(100.0, 100.0);
+    h.wait_for(|h| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(h.view.web_contents().title()) else {
+            return false;
+        };
+        h.view.is_tab_fullscreen()
+            && h.fullscreen_events.len() == 1
+            && v["fs"] == "stage"
+            && v["w"] == 800
+            && v["h"] == 600
+    });
+    assert!(h.view.wants_window_fullscreen());
+    assert_eq!(
+        h.view.web_view_bounds(TabId(0)),
+        Some(RectF::new(0.0, 0.0, 800.0, 600.0))
+    );
+
+    // 2. ExclusiveAccessBubble is mounted, centered near top, composites ABOVE
+    // the fullscreen SurfaceLayer, and passes clicks straight through.
+    assert!(h.view.is_fullscreen_bubble_visible());
+    let bubble_rect = h
+        .view
+        .fullscreen_bubble_rect()
+        .expect("fullscreen bubble visible when enabled");
+    assert_eq!(bubble_rect.y, shell::fullscreen_bubble::TOP_MARGIN);
+    let bx = bubble_rect.x + bubble_rect.width / 2.0;
+    let by = bubble_rect.y + bubble_rect.height / 2.0;
+    assert!((bx - 400.0).abs() <= 1.0);
+
+    // Sample a pill background pixel (inside left pill padding, clear of text)
+    // to confirm the dark semi-transparent bubble composites over the red page.
+    h.sync_visual_state();
+    let sample_x = (bubble_rect.x + 8.0).round() as u32;
+    let sample_y = by.round() as u32;
+    let over_pill = h.capture_pixel(sample_x, sample_y);
+    assert!(
+        over_pill[0] < 120,
+        "fullscreen bubble layer must composite above SurfaceLayer (sample pixel={over_pill:?})"
+    );
+
+    let clicks_before = serde_json::from_str::<serde_json::Value>(h.view.web_contents().title())
+        .unwrap()["clicks"]
+        .as_array()
+        .unwrap()
+        .len();
+    h.view.pointer_moved(PointF::new(bx, by));
+    h.view.mouse_input(MouseButton::Left, true);
+    h.view.mouse_input(MouseButton::Left, false);
+    h.wait_for(|h| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(h.view.web_contents().title()) else {
+            return false;
+        };
+        v["clicks"]
+            .as_array()
+            .is_some_and(|a| a.len() > clicks_before)
+    });
+
+    // 3. FocusLocation (Cmd/Ctrl+L) must not steal keyboard focus to the hidden omnibox.
+    h.view.run(BrowserCommand::FocusLocation);
+    let key_a = KeyInput::press(Key::Character("a".into()), Some("a".into()));
+    h.view.key(&key_a);
+    h.view.key(&key_a.release());
+    h.wait_for(|h| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(h.view.web_contents().title()) else {
+            return false;
+        };
+        v["otherKeys"] == 1
+    });
+
+    // 4. 3-second ExclusiveAccessBubble deadline auto-hides the pill without exiting fullscreen.
+    let deadline = h
+        .view
+        .next_wake_deadline()
+        .expect("fullscreen bubble deadline scheduled");
+    assert!(
+        !h.view
+            .tick_fullscreen_bubble(deadline - Duration::from_millis(1))
+    );
+    assert!(h.view.is_fullscreen_bubble_visible());
+    assert!(h.view.tick_fullscreen_bubble(deadline));
+    assert!(!h.view.is_fullscreen_bubble_visible());
+    assert!(h.view.fullscreen_bubble_rect().is_none());
+    assert!(h.view.is_tab_fullscreen());
+    // Once hidden, the sampled pixel reveals the bright red fullscreen stage underneath.
+    let after_hide = h.capture_pixel(sample_x, sample_y);
+    assert!(
+        after_hide[0] > 200 && after_hide[1] < 50 && after_hide[2] < 50,
+        "fullscreen stage must show cleanly after bubble auto-hides (pixel={after_hide:?})"
+    );
+
+    // 5. Repeat Escape is ignored; fresh Escape forcibly exits fullscreen without reaching page JS.
+    let mut repeat_esc = KeyInput::press(Key::Named(NamedKey::Escape), None);
+    repeat_esc.repeat = true;
+    h.view.key(&repeat_esc);
+    assert!(h.view.is_tab_fullscreen());
+
+    let esc = KeyInput::press(Key::Named(NamedKey::Escape), None);
+    h.view.key(&esc);
+    h.view.key(&esc.release());
+    assert!(!h.view.is_tab_fullscreen());
+    assert_eq!(h.view.web_view_bounds(TabId(0)), Some(normal_horizontal));
+    h.wait_for(|h| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(h.view.web_contents().title()) else {
+            return false;
+        };
+        !h.view.web_contents().is_fullscreen()
+            && h.fullscreen_events.len() == 2
+            && v["fs"].is_null()
+            && v["h"].as_i64().is_some_and(|height| height < 600)
+    });
+    let state: serde_json::Value = serde_json::from_str(h.view.web_contents().title()).unwrap();
+    assert_eq!(
+        state["escKeydowns"], 0,
+        "Escape keydown must never reach page"
+    );
+    assert_eq!(state["escKeyups"], 0, "Escape keyup must never reach page");
+
+    // 6. Sidebar layout (collapsed + pointer at left edge) + bubble suppressed (automation mode).
+    h.view.set_show_fullscreen_bubble(false);
+    h.view.set_ui_layout(UiLayout::Sidebar);
+    h.view.run(BrowserCommand::ToggleSidebarCollapsed);
+    h.view.pointer_moved(PointF::new(1.0, 100.0));
+    let normal_sidebar = h.view.web_view_bounds(TabId(0)).unwrap();
+    assert!(normal_sidebar.x > 0.0 && normal_sidebar.width < 800.0);
+
+    h.sync_visual_state();
+    h.click_tab(400.0, 300.0);
+    h.wait_for(|h| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(h.view.web_contents().title()) else {
+            return false;
+        };
+        h.view.is_tab_fullscreen()
+            && h.fullscreen_events.len() == 3
+            && v["fs"] == "stage"
+            && v["w"] == 800
+            && v["h"] == 600
+    });
+    assert!(!h.view.is_fullscreen_bubble_visible());
+    assert!(h.view.fullscreen_bubble_rect().is_none());
+    assert_eq!(
+        h.view.web_view_bounds(TabId(0)),
+        Some(RectF::new(0.0, 0.0, 800.0, 600.0))
+    );
+    // Moving pointer to left edge in fullscreen must NOT float the collapsed sidebar
+    // (a click at x=1 lands on the fullscreen web page rather than chrome), and
+    // moving away from the edge (x=100) before exiting fullscreen must NOT leave
+    // `sidebar_floating` latched so the sidebar pops out upon exiting fullscreen.
+    let edge_clicks_before =
+        serde_json::from_str::<serde_json::Value>(h.view.web_contents().title()).unwrap()["clicks"]
+            .as_array()
+            .unwrap()
+            .len();
+    h.view.pointer_moved(PointF::new(1.0, 100.0));
+    h.view.mouse_input(MouseButton::Left, true);
+    h.view.mouse_input(MouseButton::Left, false);
+    h.wait_for(|h| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(h.view.web_contents().title()) else {
+            return false;
+        };
+        v["clicks"]
+            .as_array()
+            .is_some_and(|a| a.len() > edge_clicks_before)
+    });
+    h.view.pointer_moved(PointF::new(100.0, 60.0));
+
+    // 7. Dual-flag stacking: browser_fullscreen + tab_fullscreen.
+    // Escape exits tab_fullscreen (restoring chrome) while keeping browser_fullscreen!
+    h.view.set_browser_fullscreen(true);
+    assert!(h.view.wants_window_fullscreen());
+    h.view.key(&esc);
+    h.view.key(&esc.release());
+    assert!(!h.view.is_tab_fullscreen());
+    assert!(h.view.is_browser_fullscreen());
+    assert!(h.view.wants_window_fullscreen());
+    assert_eq!(h.view.web_view_bounds(TabId(0)), Some(normal_sidebar));
+    h.wait_for(|h| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(h.view.web_contents().title()) else {
+            return false;
+        };
+        !h.view.web_contents().is_fullscreen()
+            && h.fullscreen_events.len() == 4
+            && v["fs"].is_null()
+    });
+    // Because `sidebar_floating` did not latch while fullscreen, hovering at
+    // (100, 60) (where the sidebar's omnibox would sit if popped out) remains
+    // over the web page (`Pointer`, not `IBeam`) and clicking re-enters fullscreen.
+    h.sync_visual_state();
+    h.view.pointer_moved(PointF::new(100.0, 60.0));
+    assert_eq!(
+        h.view.cursor(),
+        CursorType::Pointer,
+        "collapsed sidebar must not pop out after exiting fullscreen"
+    );
+    h.view.mouse_input(MouseButton::Left, true);
+    h.view.mouse_input(MouseButton::Left, false);
+    h.wait_for(|h| h.view.is_tab_fullscreen() && h.fullscreen_events.len() == 5);
+
+    // Simulate OS-initiated fullscreen exit:
+    // clears BOTH browser_fullscreen and tab_fullscreen and exits DOM fullscreen!
+    h.view.on_os_exited_fullscreen();
+    assert!(!h.view.is_tab_fullscreen());
+    assert!(!h.view.is_browser_fullscreen());
+    assert!(!h.view.wants_window_fullscreen());
+    assert_eq!(h.view.web_view_bounds(TabId(0)), Some(normal_sidebar));
+    h.wait_for(|h| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(h.view.web_contents().title()) else {
+            return false;
+        };
+        !h.view.web_contents().is_fullscreen()
+            && h.fullscreen_events.len() == 6
+            && v["fs"].is_null()
+    });
+
+    // 8. Tab switch and tab close during tab_fullscreen restore chrome immediately.
+    h.sync_visual_state();
+    h.click_tab(400.0, 300.0);
+    h.wait_for(|h| h.view.is_tab_fullscreen() && h.fullscreen_events.len() == 7);
+    let tab1 = h.view.open_tab("about:blank", false).expect("tab 1 opens");
+    assert!(!h.view.is_tab_fullscreen());
+    assert_eq!(h.view.web_view_bounds(tab1), Some(normal_sidebar));
+    h.wait_for(|h| h.fullscreen_events.len() == 8);
+
+    // Activate tab 0 again, enter fullscreen, then close tab 0 -> tab 1 has chrome restored.
+    assert!(h.view.activate(TabId(0)));
+    h.sync_visual_state();
+    h.click_tab(400.0, 300.0);
+    h.wait_for(|h| h.view.is_tab_fullscreen() && h.fullscreen_events.len() == 9);
+    assert!(h.view.close(TabId(0)));
+    assert!(!h.view.is_tab_fullscreen());
+    assert_eq!(h.view.web_view_bounds(tab1), Some(normal_sidebar));
+
+    h.shutdown();
 }

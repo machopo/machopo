@@ -17,6 +17,7 @@ use ui::{
 };
 
 use crate::browser_view::Command;
+use crate::fullscreen_bubble::{self, FullscreenBubble};
 use crate::omnibox::{Omnibox, OmniboxProps};
 use crate::popup_bubble::{
     PopupBlockedButton, PopupBlockedButtonProps, PopupBubble, PopupBubbleState, PopupIndicator,
@@ -111,6 +112,11 @@ pub struct UiState {
     pub popup_indicator: PopupIndicator,
     /// Open popup blocker bubble snapshot, or `None` when closed.
     pub popup_bubble: Option<PopupBubbleState>,
+    /// Tab fullscreen active: hides browser chrome and expands the web view
+    /// to fill the window with square corners (`radius = 0`).
+    pub fullscreen: bool,
+    /// Show the floating exit hint pill (`ExclusiveAccessBubble`).
+    pub fullscreen_bubble: bool,
 }
 
 impl Default for UiState {
@@ -134,6 +140,8 @@ impl Default for UiState {
             sidebar_floating: false,
             popup_indicator: PopupIndicator::Hidden,
             popup_bubble: None,
+            fullscreen: false,
+            fullscreen_bubble: false,
         }
     }
 }
@@ -166,6 +174,11 @@ pub fn horizontal(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
             })
             .name("tab-strip")
             .style(Style {
+                display: if state.fullscreen {
+                    Display::None
+                } else {
+                    Display::Flex
+                },
                 flex_shrink: 0.0,
                 size: Size {
                     width: percent(1.0),
@@ -177,7 +190,14 @@ pub fn horizontal(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
         .child(
             Element::new::<ToolbarRow>(())
                 .name("toolbar")
-                .style(toolbar_style(theme))
+                .style(Style {
+                    display: if state.fullscreen {
+                        Display::None
+                    } else {
+                        Display::Flex
+                    },
+                    ..toolbar_style(theme)
+                })
                 .child(button(Button::Back, "back", state.can_go_back))
                 .child(button(Button::Forward, "forward", state.can_go_forward))
                 .child(button(Button::Reload, "reload", true))
@@ -185,6 +205,11 @@ pub fn horizontal(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
         )
         .children(first_web_view(state, None))
         .children(state.popup_bubble.as_ref().map(describe_bubble))
+        .children(
+            state
+                .fullscreen_bubble
+                .then(|| fullscreen_bubble::describe_bubble(state.width)),
+        )
 }
 
 /// The UI laid out down a sidebar on the left: back, forward and reload,
@@ -229,7 +254,7 @@ pub fn sidebar(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
     })
     .name("sidebar")
     .style(Style {
-        display: if collapsed && !state.sidebar_floating {
+        display: if state.fullscreen || (collapsed && !state.sidebar_floating) {
             Display::None
         } else {
             Display::Flex
@@ -303,9 +328,12 @@ pub fn sidebar(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
             })
             .children(tabs),
     );
-    // Under the panel: where it is (nothing when collapsed), the gap right
-    // of it with the edge that drags it, and the page, a card in the gaps.
-    let place = if collapsed {
+    // Under the panel: where it is (nothing when collapsed or in tab
+    // fullscreen), the gap right of it with the edge that drags it, and the
+    // page, a card in the gaps (edge-to-edge with square corners in fullscreen).
+    let place = if state.fullscreen {
+        Vec::new()
+    } else if collapsed {
         vec![Element::container().style(fixed(length(gap), percent(1.0)))]
     } else {
         vec![
@@ -327,7 +355,7 @@ pub fn sidebar(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
         .children(place)
         .children(first_web_view(
             state,
-            Some(Card {
+            (!state.fullscreen).then_some(Card {
                 gap,
                 radius: theme.size(SizeToken::CardRadius),
             }),
@@ -345,6 +373,11 @@ pub fn sidebar(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
         .child(page)
         .child(panel)
         .children(state.popup_bubble.as_ref().map(describe_bubble))
+        .children(
+            state
+                .fullscreen_bubble
+                .then(|| fullscreen_bubble::describe_bubble(state.width)),
+        )
 }
 
 /// The address field element shared by horizontal and sidebar layouts, with
@@ -689,11 +722,25 @@ impl Chrome {
         self.tree.find("popup-bubble")
     }
 
+    /// The floating fullscreen exit hint bubble, while visible.
+    pub fn fullscreen_bubble_view(&self) -> Option<ViewId<FullscreenBubble>> {
+        self.tree.find("fullscreen-bubble")
+    }
+
+    /// The visible pill bounds of the fullscreen exit hint bubble (excluding
+    /// transparent outer shadow padding) in window CSS px.
+    pub fn fullscreen_bubble_pill_rect(&self) -> Option<RectF> {
+        let id = self.fullscreen_bubble_view()?;
+        let bounds = self.tree.absolute_bounds(id)?;
+        Some(bounds.inset(fullscreen_bubble::SHADOW_MARGIN))
+    }
+
     /// The trailing popup blocker icon's rect in window CSS px, while shown.
     pub fn popup_indicator_rect(&self) -> Option<RectF> {
-        if self.state.layout == UiLayout::Sidebar
-            && self.state.sidebar_collapsed
-            && !self.state.sidebar_floating
+        if self.state.fullscreen
+            || (self.state.layout == UiLayout::Sidebar
+                && self.state.sidebar_collapsed
+                && !self.state.sidebar_floating)
         {
             return None;
         }
@@ -1713,5 +1760,65 @@ mod sidebar_tests {
             2,
             "the tree's and the list's"
         );
+    }
+
+    #[test]
+    fn fullscreen_hides_chrome_and_zeroes_radius_in_both_layouts() {
+        for (layout, collapsed, floating) in [
+            (UiLayout::Horizontal, false, false),
+            (UiLayout::Sidebar, false, false),
+            (UiLayout::Sidebar, true, true),
+        ] {
+            let base = UiState {
+                layout,
+                sidebar_collapsed: collapsed,
+                sidebar_floating: floating,
+                popup_indicator: PopupIndicator::Blocked,
+                ..state()
+            };
+            let mut chrome = chrome(base.clone());
+            let field = chrome.omnibox;
+            let normal_views = chrome.web_views(1.0);
+            assert_eq!(normal_views.len(), 1);
+            assert_ne!(
+                normal_views[0].1,
+                Rect::new(0, 0, 800, 600),
+                "non-fullscreen must reserve chrome/card space in {layout:?}"
+            );
+            if layout == UiLayout::Sidebar {
+                assert_eq!(chrome.web_view_radius(TabId(2)), 8.0);
+            }
+
+            // Entering fullscreen hides chrome, expands web view edge-to-edge
+            // with square corners, suppresses floating sidebar & popup indicator,
+            // and keeps the omnibox view mounted.
+            chrome.update(UiState {
+                fullscreen: true,
+                fullscreen_bubble: true,
+                ..base.clone()
+            });
+            chrome.tree.paint();
+            assert_eq!(chrome.omnibox, field);
+            assert_eq!(
+                chrome.web_views(1.0),
+                [(TabId(2), Rect::new(0, 0, 800, 600))],
+                "fullscreen web view must fill entire window in {layout:?}"
+            );
+            assert_eq!(chrome.web_view_radius(TabId(2)), 0.0);
+            assert_eq!(chrome.floating_panel(), None);
+            assert_eq!(chrome.popup_indicator_rect(), None);
+            assert!(chrome.fullscreen_bubble_view().is_some());
+            assert!(chrome.fullscreen_bubble_pill_rect().is_some());
+
+            // Exiting fullscreen restores original bounds, card radius, and omnibox.
+            chrome.update(base);
+            chrome.tree.paint();
+            assert_eq!(chrome.omnibox, field);
+            assert_eq!(chrome.web_views(1.0), normal_views);
+            assert!(chrome.fullscreen_bubble_view().is_none());
+            if layout == UiLayout::Sidebar {
+                assert_eq!(chrome.web_view_radius(TabId(2)), 8.0);
+            }
+        }
     }
 }
