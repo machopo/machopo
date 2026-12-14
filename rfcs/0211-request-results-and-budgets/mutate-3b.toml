@@ -1,0 +1,189 @@
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--test", "it", "--", "a_focus_traversal_is_replaced", "oopif_tab_security_hop_limit"]
+timeout = 900
+
+[[mutant]]
+name = "browser: an AdvanceFocus that can't be sent is waited for"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if sent.is_err() {
+            self.focus_advance_target_gone(target_root);
+        }'''
+to = '''        let _ = sent;'''
+
+[[mutant]]
+name = "browser: a failed AdvanceFocus is waited for"
+file = "crates/browser/src/web_contents.rs"
+from = '''                self.focus_advance_failed(renderer, *id);
+'''
+to = ''''''
+
+[[mutant]]
+name = "browser: another renderer's failure of the number ends it"
+file = "crates/browser/src/web_contents.rs"
+from = '''.filter(|pending| pending.request_id == id && pending.renderer == renderer)'''
+to = '''.filter(|pending| pending.request_id == id)'''
+
+[[mutant]]
+name = "browser: a Tab in a frame doesn't replace the traversal"
+file = "crates/browser/src/web_contents.rs"
+from = '''                } else {
+                    self.advance_focus_up_from(sender_root, *reverse, 0, false);'''
+to = '''                } else if self.pending_focus_advance.is_none() {
+                    self.advance_focus_up_from(sender_root, *reverse, 0, false);'''
+
+[[mutant]]
+name = "browser: a Tab into a remote frame doesn't replace the traversal"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    None => (0, false),'''
+to = '''                    None if self.pending_focus_advance.is_some() => return,
+                    None => (0, false),'''
+
+[[mutant]]
+name = "browser: a gone target is waited for"
+file = "crates/browser/src/web_contents.rs"
+from = '''        self.focus_advance_target_gone(dead);
+    }'''
+to = '''    }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "automation_pipe::only_waiting_for_input_handled"]
+
+[[mutant]]
+name = "browser: a gone target ends the traversal"
+file = "crates/browser/src/web_contents.rs"
+from = '''            && pending.hops < MAX_FOCUS_ADVANCE_HOPS
+        {
+            self.advance_focus_up_from(
+                target_root,'''
+to = '''            && false
+        {
+            self.advance_focus_up_from(
+                target_root,'''
+
+[[mutant]]
+name = "browser: no traversal is ever going on"
+file = "crates/browser/src/web_contents.rs"
+from = '''    pub fn focus_advance_pending(&self) -> bool {
+        self.pending_focus_advance.is_some()'''
+to = '''    pub fn focus_advance_pending(&self) -> bool {
+        false'''
+
+[[mutant]]
+name = "browser: every AdvanceFocus has one number"
+file = "crates/browser/src/web_contents.rs"
+from = '''        let request_id = host.handle.next_request_id();
+        self.pending_focus_advance = Some(PendingFocusAdvance {'''
+to = '''        let request_id = 1;
+        self.pending_focus_advance = Some(PendingFocusAdvance {'''
+
+[[mutant]]
+name = "renderer: an AdvanceFocus of no local root here isn't failed"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                    active.advance_focus(answer, from, reverse);
+                }'''
+to = '''                    active.advance_focus(answer, from, reverse);
+                } else {
+                    std::mem::forget(answer);
+                }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "the_browsers_requests_of_no_local_root_here_fail"]
+
+[[mutant]]
+name = "renderer: a landing isn't answered"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''            AdvanceFocusResult::Landed => {
+                answer.respond(|request_id| RendererHostMsg::DidAdvanceFocus {
+                    request_id,
+                    landed: true,
+                });'''
+to = '''            AdvanceFocusResult::Landed => {
+                drop(answer);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "site_per_process::"]
+
+[[mutant]]
+name = "renderer: a hand-on is a traversal of its own"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                answer.respond(|request_id| RendererHostMsg::AdvanceFocusIntoRemote {
+                    request_id: Some(request_id),'''
+to = '''                answer.respond(|_| RendererHostMsg::AdvanceFocusIntoRemote {
+                    request_id: None,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "site_per_process::"]
+
+[[mutant]]
+name = "dom_api: no blur before a remote frame"
+file = "crates/dom_api/src/focus.rs"
+from = '''            if clear_focused_element(host, document) {'''
+to = '''            if false {'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "focus::"]
+
+[[mutant]]
+name = "dom_api: a remote frame the blur took away is handed on"
+file = "crates/dom_api/src/focus.rs"
+from = '''                if !still_remote {'''
+to = '''                if false {'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "focus::"]
+
+[[mutant]]
+name = "dom_api: clearing says there was nothing focused"
+file = "crates/dom_api/src/focus.rs"
+from = '''    set_focused_element(host, &frame, None, None, SelectionOnFocus::Restore);
+    true
+}'''
+to = '''    set_focused_element(host, &frame, None, None, SelectionOnFocus::Restore);
+    false
+}'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "focus::"]
+
+[[mutant]]
+name = "dom_api: a child frame's local root keeps its focus as it exits"
+file = "crates/dom_api/src/focus.rs"
+from = '''            if has_parent {'''
+to = '''            if false {'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "focus::"]
+
+[[mutant]]
+name = "dom_api: the main frame blurs as it exits"
+file = "crates/dom_api/src/focus.rs"
+from = '''            if has_parent {'''
+to = '''            if true {'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "focus::"]
+
+[[mutant]]
+name = "shell: waitForInputHandled answers at once while the focus is on its way"
+file = "crates/shell/src/automation_session.rs"
+from = '''                if input_done(contents, true) {'''
+to = '''                if input_done(contents, false) {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "automation_pipe::only_waiting_for_input_handled"]
+
+[[mutant]]
+name = "shell: waitForInputHandled's wait doesn't wait for the focus"
+file = "crates/shell/src/automation_session.rs"
+from = '''                    focus: true,'''
+to = '''                    focus: false,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "automation_pipe::only_waiting_for_input_handled"]
+
+[[mutant]]
+name = "shell: dispatchKeyEvent waits for the focus"
+file = "crates/shell/src/automation_session.rs"
+from = '''                    focus: false,'''
+to = '''                    focus: true,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "automation_pipe::only_waiting_for_input_handled"]
+
+[[mutant]]
+name = "shell: input is done whatever the focus"
+file = "crates/shell/src/automation_session.rs"
+from = '''    contents.input_in_flight() == 0 && (!focus || !contents.focus_advance_pending())'''
+to = '''    contents.input_in_flight() == 0'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "automation_pipe::only_waiting_for_input_handled"]
+
+[[mutant]]
+name = "shell: a change isn't looked at for the input waits"
+file = "crates/shell/src/automation_session.rs"
+from = '''                // traversal ends as the renderers say (or go).
+                self.input_waits_done(tab, contents);'''
+to = '''                // traversal ends as the renderers say (or go).'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "automation_pipe::only_waiting_for_input_handled"]
+
+[[mutant]]
+name = "shell: headless doesn't wait for the focus"
+file = "crates/shell/src/headless.rs"
+from = '''                && !web_contents.focus_advance_pending()
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "--skip", "lazy_images::"]

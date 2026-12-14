@@ -518,11 +518,10 @@ pub struct WebContents {
     /// In-flight [`request_idle_frame`](Self::request_idle_frame) calls
     /// aggregating `IdleFrameReady` across every live unthrottled local root.
     idle_frames: Vec<PendingIdleFrame>,
-    /// Monotonic request ids for cross-process `RendererMsg::AdvanceFocus`.
-    focus_advance_ids: SequenceNumber<u64>,
-    /// Active cross-process sequential focus handoff (`Tab` / `Shift+Tab`),
-    /// guarding hop limits and keeping `InputRouter` synchronized until the
-    /// traversal lands or exits the page.
+    /// The cross-process sequential focus traversal (`Tab` / `Shift+Tab`)
+    /// going on, until it lands or leaves the page: where it was last
+    /// handed, and its hops. Nothing waits on it: input goes on to the
+    /// frame focused, and a traversal started meanwhile replaces it.
     pending_focus_advance: Option<PendingFocusAdvance>,
     /// Per-local-root text input and IME state (`UpdateTextInputState`),
     /// stored in each root's own viewport CSS coordinates and mapped into tab
@@ -548,7 +547,10 @@ const MAX_FOCUS_ADVANCE_HOPS: u8 = 64;
 
 #[derive(Debug, Clone, Copy)]
 struct PendingFocusAdvance {
+    /// The `AdvanceFocus` handed to `target_root`'s renderer: its number
+    /// among the browser's requests of it.
     request_id: u64,
+    renderer: RendererId,
     target_root: LocalFrameToken,
     hops: u8,
     from_initial: bool,
@@ -1363,7 +1365,6 @@ impl WebContents {
             viz_frame_tokens: HashMap::new(),
             visual_states: Vec::new(),
             idle_frames: Vec::new(),
-            focus_advance_ids: SequenceNumber::starting_at(1),
             pending_focus_advance: None,
             text_input_states: HashMap::new(),
         })
@@ -1563,7 +1564,6 @@ impl WebContents {
             viz_frame_tokens: HashMap::new(),
             visual_states: Vec::new(),
             idle_frames: Vec::new(),
-            focus_advance_ids: SequenceNumber::starting_at(1),
             pending_focus_advance: None,
             text_input_states: HashMap::new(),
         };
@@ -7057,33 +7057,76 @@ impl WebContents {
             self.finish_focus_advance();
             return;
         };
-        let handle = host.handle.clone();
-        let request_id = self.focus_advance_ids.get_next();
+        let request_id = host.handle.next_request_id();
         self.pending_focus_advance = Some(PendingFocusAdvance {
             request_id,
+            renderer: host.renderer_id(),
             target_root,
             hops,
             from_initial,
             reverse,
         });
-        self.input_router.begin_focus_advance();
-        handle.send(RendererMsg::AdvanceFocus {
+        let sent = host.handle.try_send(RendererMsg::AdvanceFocus {
             request_id,
             from,
             reverse,
         });
+        if sent.is_err() {
+            self.focus_advance_target_gone(target_root);
+        }
     }
 
     fn finish_focus_advance(&mut self) {
         self.pending_focus_advance = None;
-        let mut host = WebContentsInputHost {
-            tab: self.tab,
-            frame_sink_client_id: self.frame_sink_client_id,
-            frame_tree: &self.frame_tree,
-            on_event: &self.launch.on_event,
+    }
+
+    /// A cross-process sequential focus traversal is going on: handed to
+    /// another frame's renderer, and not yet landed or left the page.
+    /// Input isn't held for it, so a test (or automation) that types after
+    /// a Tab waits for this too.
+    pub fn focus_advance_pending(&self) -> bool {
+        self.pending_focus_advance.is_some()
+    }
+
+    /// The traversal handed to `target_root` can't go on there (it is gone,
+    /// or its renderer failed the request): it goes on past that local
+    /// root in its parent's, as if it had found nothing (Chromium's
+    /// `RenderFrameProxyHost::AdvanceFocus`, for a target whose renderer is
+    /// gone), or ends at the page's top.
+    fn focus_advance_target_gone(&mut self, target_root: LocalFrameToken) {
+        let Some(pending) = self
+            .pending_focus_advance
+            .filter(|pending| pending.target_root == target_root)
+        else {
+            return;
         };
-        self.input_router
-            .end_focus_advance(&mut host, Instant::now());
+        if target_root != self.frame_tree.root_local_token()
+            && self
+                .frame_tree
+                .parent_local_root_and_proxy(target_root)
+                .is_some()
+            && pending.hops < MAX_FOCUS_ADVANCE_HOPS
+        {
+            self.advance_focus_up_from(
+                target_root,
+                pending.reverse,
+                pending.hops,
+                pending.from_initial,
+            );
+        } else {
+            self.finish_focus_advance();
+        }
+    }
+
+    /// `renderer` failed the browser's request `id`: if it is the
+    /// traversal's `AdvanceFocus`, the traversal goes on without it.
+    fn focus_advance_failed(&mut self, renderer: RendererId, id: u64) {
+        if let Some(pending) = self
+            .pending_focus_advance
+            .filter(|pending| pending.request_id == id && pending.renderer == renderer)
+        {
+            self.focus_advance_target_gone(pending.target_root);
+        }
     }
 
     fn advance_focus_up_from(
@@ -7332,23 +7375,7 @@ impl WebContents {
             self.input_router
                 .on_local_root_gone(&mut host, dead, Instant::now());
         }
-        if let Some(pending) = self.pending_focus_advance
-            && pending.target_root == dead
-        {
-            if dead != self.frame_tree.root_local_token()
-                && self.frame_tree.parent_local_root_and_proxy(dead).is_some()
-                && pending.hops < MAX_FOCUS_ADVANCE_HOPS
-            {
-                self.advance_focus_up_from(
-                    dead,
-                    pending.reverse,
-                    pending.hops,
-                    pending.from_initial,
-                );
-            } else {
-                self.finish_focus_advance();
-            }
-        }
+        self.focus_advance_target_gone(dead);
     }
 
     fn reset_input_router(&mut self) {
@@ -9204,10 +9231,12 @@ impl WebContents {
                 if self.frame_tree.live_local_root_host(sender_root).is_none() {
                     return;
                 }
+                // A traversal of its own: it replaces any going on (a Tab
+                // pressed again before the last one's landed).
                 if sender_root == self.frame_tree.root_local_token() {
                     self.finish_focus_advance();
                     self.post(ContentsEvent::TakeFocus { reverse: *reverse });
-                } else if self.pending_focus_advance.is_none() {
+                } else {
                     self.advance_focus_up_from(sender_root, *reverse, 0, false);
                 }
             }
@@ -9533,6 +9562,7 @@ impl WebContents {
                 self.idle_frame_failed(renderer, *id);
                 self.webdriver_request_failed(renderer, *id, *reason);
                 self.input_request_failed(renderer, *id);
+                self.focus_advance_failed(renderer, *id);
             }
             // The IO thread's, which it keeps.
             RendererHostMsg::RequestFailed { .. } => {}
@@ -9835,12 +9865,9 @@ impl WebContents {
                         }
                         (pending.hops, pending.from_initial)
                     }
-                    None => {
-                        if self.pending_focus_advance.is_some() {
-                            return;
-                        }
-                        (0, false)
-                    }
+                    // A Tab in the renderer: a traversal of its own, which
+                    // replaces any going on.
+                    None => (0, false),
                 };
                 if hops >= MAX_FOCUS_ADVANCE_HOPS {
                     self.finish_focus_advance();
@@ -11856,6 +11883,239 @@ mod tests {
         };
         assert_eq!(spec_dsf_vp.device_scale_factor, 2.0);
         assert_eq!(spec_dsf_vp.local_surface_id.embed_token, tok_spec);
+
+        contents.shutdown(&mut hosts);
+    }
+
+    /// A cross-process focus traversal waits on no one: a Tab started
+    /// meanwhile, in whichever frame, replaces it (the last one's answer
+    /// is then nothing), and a target that fails the
+    /// `AdvanceFocus`, or can't be sent it, is passed: the traversal goes
+    /// on past it in its parent's local root.
+    #[test]
+    fn a_focus_traversal_is_replaced_and_goes_past_a_target_that_fails() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        let parent_host = contents.frame_tree.root_host().clone();
+        let r_parent = parent_host.renderer_id();
+        let root_token = parent_host.local_token;
+        let child = contents
+            .frame_tree
+            .add_child_from(
+                r_parent,
+                root_token,
+                local_frame_token(),
+                "child",
+                false,
+                SandboxFlags::NONE,
+                &protocol::permissions_policy::WireContainerPolicy::empty(),
+            )
+            .unwrap()
+            .unwrap();
+        let child_token = local_frame_token();
+        let (child_host, child_rx) = FrameHost::channel_for_testing(r_parent.0 + 1, child_token);
+        let r_child = child_host.renderer_id();
+        let _ = contents.frame_tree.set_speculative_host(child, child_host);
+        let origin = CommittedOrigin {
+            origin: url::Url::parse("https://b.example/").unwrap().origin(),
+            local: false,
+        };
+        contents.frame_tree.committing_on(
+            child,
+            child_token,
+            1,
+            "https://b.example/",
+            origin,
+            SandboxFlags::NONE,
+            net::policy_container::PolicyContainer::default(),
+        );
+        contents
+            .frame_tree
+            .did_commit_on(child, child_token, 1, "https://b.example/")
+            .unwrap();
+        let remote = remote_frame_token();
+        contents.frame_tree.insert_proxy(
+            child,
+            r_parent,
+            RemoteFrameProxy {
+                token: remote,
+                site_instance: Rc::clone(&parent_host.site_instance),
+            },
+        );
+        let parent_messages = |hosts: &RenderProcessHosts| {
+            hosts
+                .host(&parent_host.site_instance)
+                .unwrap()
+                .drain_detached_messages_for_testing()
+        };
+        let advances = |messages: Vec<(Option<LocalFrameToken>, RendererMsg)>| {
+            messages
+                .into_iter()
+                .filter_map(|(_, msg)| match msg {
+                    RendererMsg::AdvanceFocus {
+                        request_id, from, ..
+                    } => Some((request_id, from)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let tab_into_child = |contents: &mut WebContents, hosts: &mut RenderProcessHosts| {
+            contents.on_renderer_message_for_root(
+                hosts,
+                r_parent,
+                Some(root_token),
+                &RendererHostMsg::AdvanceFocusIntoRemote {
+                    request_id: None,
+                    remote,
+                    reverse: false,
+                },
+            );
+        };
+        parent_messages(&hosts);
+        let _ = child_rx.drain_browser_messages_for_testing();
+
+        // A Tab into the child, and another before it lands: the second
+        // replaces the first, whose answer is then nothing.
+        tab_into_child(&mut contents, &mut hosts);
+        tab_into_child(&mut contents, &mut hosts);
+        let [
+            (first, AdvanceFocusFrom::Parent),
+            (second, AdvanceFocusFrom::Parent),
+        ] = advances(child_rx.drain_browser_messages_for_testing())[..]
+        else {
+            panic!("two AdvanceFocus into the child");
+        };
+        assert!(contents.focus_advance_pending());
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_child,
+            Some(child_token),
+            &RendererHostMsg::DidAdvanceFocus {
+                request_id: first,
+                landed: true,
+            },
+        );
+        assert!(
+            contents.focus_advance_pending(),
+            "the first's answer is nothing"
+        );
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_child,
+            Some(child_token),
+            &RendererHostMsg::DidAdvanceFocus {
+                request_id: second,
+                landed: true,
+            },
+        );
+        assert!(!contents.focus_advance_pending());
+
+        // A Tab in the child before the traversal into it has landed:
+        // one of its own, which replaces it, from the child up.
+        tab_into_child(&mut contents, &mut hosts);
+        let [(replaced, AdvanceFocusFrom::Parent)] =
+            advances(child_rx.drain_browser_messages_for_testing())[..]
+        else {
+            panic!("an AdvanceFocus into the child");
+        };
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_child,
+            Some(child_token),
+            &RendererHostMsg::TakeFocus { reverse: false },
+        );
+        let [(up, AdvanceFocusFrom::Child(from))] = advances(parent_messages(&hosts))[..] else {
+            panic!("an AdvanceFocus past the child in the parent");
+        };
+        assert_eq!(from, remote);
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_child,
+            Some(child_token),
+            &RendererHostMsg::DidAdvanceFocus {
+                request_id: replaced,
+                landed: true,
+            },
+        );
+        assert!(
+            contents.focus_advance_pending(),
+            "the replaced one's answer is nothing"
+        );
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_parent,
+            Some(root_token),
+            &RendererHostMsg::DidAdvanceFocus {
+                request_id: up,
+                landed: true,
+            },
+        );
+        assert!(!contents.focus_advance_pending());
+
+        // The child fails it: the traversal goes on past it in the parent.
+        // Another renderer's request of the same number is not it.
+        tab_into_child(&mut contents, &mut hosts);
+        let [(failed, AdvanceFocusFrom::Parent)] =
+            advances(child_rx.drain_browser_messages_for_testing())[..]
+        else {
+            panic!("an AdvanceFocus into the child");
+        };
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_parent,
+            Some(root_token),
+            &RendererHostMsg::RequestFailed {
+                id: failed,
+                owner: RequestOwner::Ui,
+                reason: RequestFailure::Dropped,
+            },
+        );
+        assert!(advances(parent_messages(&hosts)).is_empty());
+        assert!(contents.focus_advance_pending());
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_child,
+            Some(child_token),
+            &RendererHostMsg::RequestFailed {
+                id: failed,
+                owner: RequestOwner::Ui,
+                reason: RequestFailure::Dropped,
+            },
+        );
+        let [(past, AdvanceFocusFrom::Child(from))] = advances(parent_messages(&hosts))[..] else {
+            panic!("an AdvanceFocus past the child in the parent");
+        };
+        assert_eq!(from, remote);
+        assert!(contents.focus_advance_pending());
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_parent,
+            Some(root_token),
+            &RendererHostMsg::DidAdvanceFocus {
+                request_id: past,
+                landed: true,
+            },
+        );
+        assert!(!contents.focus_advance_pending());
+
+        // It can't be sent: the same, there and then.
+        child_rx.close_for_testing();
+        tab_into_child(&mut contents, &mut hosts);
+        let [(_, AdvanceFocusFrom::Child(from))] = advances(parent_messages(&hosts))[..] else {
+            panic!("an AdvanceFocus past the child in the parent");
+        };
+        assert_eq!(from, remote);
 
         contents.shutdown(&mut hosts);
     }

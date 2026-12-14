@@ -191,7 +191,9 @@ pub enum Method {
     /// `pointer` for the hand, `text` for the I-beam); `{cursor}`.
     MachopoGetCursor,
     /// `Machopo.waitForInputHandled`: answered once the tab shown has handled
-    /// every input event given it (with the frame showing what each did).
+    /// every input event given it (with the frame showing what each did),
+    /// and a focus traversal a Tab started to another frame's renderer has
+    /// landed or left the page: what is typed next goes where it landed.
     MachopoWaitForInputHandled,
     /// `Machopo.captureWindow`: the whole window as Viz draws it next (`now`),
     /// or once it shows what the tab shown has changed so far.

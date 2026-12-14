@@ -636,6 +636,9 @@ fn drive_with_partition(
             if deadline.is_none()
                 && acks == input.len()
                 && web_contents.input_in_flight() == 0
+                // A Tab's focus traversal holds no input: the results wait
+                // for it to land too.
+                && !web_contents.focus_advance_pending()
                 && acked_frame.is_none_or(|acked| drawn >= acked)
             {
                 if input.is_empty() {

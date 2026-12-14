@@ -205,13 +205,6 @@ pub(crate) struct InputRouter {
     pending_ask: Option<PendingAsk>,
     ask_timeout: Option<Duration>,
     cursor: CursorManager,
-    /// `true` while a cross-process sequential focus handoff (`AdvanceFocus`)
-    /// is unresolved: keeps `input_in_flight() > 0`, holds acks, and queues
-    /// subsequent inputs so typing immediately after `Tab` lands in the new
-    /// focused local root deterministically.
-    focus_advance_active: bool,
-    focus_advance_held_acks: Vec<(Option<u64>, bool)>,
-    focus_advance_queue: VecDeque<QueuedEvent>,
     /// Whether macOS clipboard shortcuts (`Cmd+C/X/V`) are used instead of
     /// Windows/Linux (`Ctrl+C/X/V`, `Ctrl/Shift+Insert`, `Shift+Delete`).
     mac: bool,
@@ -241,9 +234,6 @@ impl Default for InputRouter {
             pending_ask: None,
             ask_timeout: None,
             cursor: CursorManager::default(),
-            focus_advance_active: false,
-            focus_advance_held_acks: Vec::new(),
-            focus_advance_queue: VecDeque::new(),
             mac: cfg!(target_os = "macos"),
             pending_write_tokens: HashMap::new(),
             pending_paste: None,
@@ -384,11 +374,7 @@ impl InputRouter {
         now: Instant,
     ) {
         for (frame_token, synthetic) in paste.held_acks {
-            if self.focus_advance_active {
-                self.focus_advance_held_acks.push((frame_token, synthetic));
-            } else {
-                host.post_input_ack(frame_token, synthetic);
-            }
+            host.post_input_ack(frame_token, synthetic);
         }
         if host.is_main_crashed() {
             drain_queued_as_acked(host, paste.queue);
@@ -397,34 +383,11 @@ impl InputRouter {
         }
     }
 
-    /// Marks the start of a cross-process sequential focus handoff so
-    /// subsequent inputs queue behind it and `input_in_flight()` stays
-    /// non-zero until `end_focus_advance`.
-    pub(crate) fn begin_focus_advance(&mut self) {
-        self.focus_advance_active = true;
-    }
-
-    /// Marks the end of a cross-process sequential focus handoff, releasing
-    /// any held input acks and replaying queued events against the updated
-    /// `focused_local_root()`.
-    pub(crate) fn end_focus_advance(&mut self, host: &mut impl InputHost, now: Instant) {
-        if !self.focus_advance_active {
-            return;
-        }
-        self.focus_advance_active = false;
-        for (frame_token, synthetic) in self.focus_advance_held_acks.drain(..) {
-            host.post_input_ack(frame_token, synthetic);
-        }
-        let queued = std::mem::take(&mut self.focus_advance_queue);
-        if host.is_main_crashed() {
-            drain_queued_as_acked(host, queued);
-        } else {
-            self.replay_queued(host, queued, now);
-        }
-    }
-
     /// Total events currently in flight across all local roots plus any events
-    /// queued behind an unresolved `ASK` round-trip or `AdvanceFocus` handoff.
+    /// queued behind an unresolved `ASK` round-trip or paste. A cross-process
+    /// focus handoff (`AdvanceFocus`) holds none: what is typed meanwhile
+    /// goes to the frame focused until the next says it has the focus, as
+    /// in Chromium.
     pub(crate) fn input_in_flight(&self) -> u32 {
         let dispatched: usize = self
             .in_flight
@@ -436,15 +399,6 @@ impl InputRouter {
                 .filter(|ev| matches!(ev, QueuedEvent::Input(_)))
                 .count()
         });
-        let queued_focus = self
-            .focus_advance_queue
-            .iter()
-            .filter(|ev| matches!(ev, QueuedEvent::Input(_)))
-            .count();
-        let active_focus = self
-            .focus_advance_held_acks
-            .len()
-            .max(usize::from(self.focus_advance_active));
         let queued_paste = self.pending_paste.as_ref().map_or(0usize, |paste| {
             paste
                 .queue
@@ -459,8 +413,6 @@ impl InputRouter {
         u32::try_from(
             dispatched
                 .saturating_add(queued_ask)
-                .saturating_add(queued_focus)
-                .saturating_add(active_focus)
                 .saturating_add(queued_paste)
                 .saturating_add(held_paste),
         )
@@ -512,11 +464,6 @@ impl InputRouter {
             ask.events.push_back(QueuedEvent::Input(event));
             return;
         }
-        if self.focus_advance_active {
-            self.focus_advance_queue
-                .push_back(QueuedEvent::Input(event));
-            return;
-        }
         if let Some(paste) = &mut self.pending_paste {
             paste.queue.push_back(QueuedEvent::Input(event));
             return;
@@ -534,16 +481,6 @@ impl InputRouter {
         if let Some(ask) = &mut self.pending_ask {
             if !matches!(ask.events.back(), Some(QueuedEvent::SyntheticLeave)) {
                 ask.events.push_back(QueuedEvent::SyntheticLeave);
-            }
-            return;
-        }
-        if self.focus_advance_active {
-            if !matches!(
-                self.focus_advance_queue.back(),
-                Some(QueuedEvent::SyntheticLeave)
-            ) {
-                self.focus_advance_queue
-                    .push_back(QueuedEvent::SyntheticLeave);
             }
             return;
         }
@@ -815,11 +752,6 @@ impl InputRouter {
             }
             return;
         }
-        if self.focus_advance_active {
-            self.focus_advance_held_acks
-                .push((main_frame_token, entry.synthetic));
-            return;
-        }
         host.post_input_ack(main_frame_token, entry.synthetic);
     }
 
@@ -892,11 +824,7 @@ impl InputRouter {
                 if let Some(write_token) = entry.clipboard_write_token {
                     self.pending_write_tokens.remove(&write_token);
                 }
-                if self.focus_advance_active {
-                    self.focus_advance_held_acks.push((None, entry.synthetic));
-                } else {
-                    host.post_input_ack(None, entry.synthetic);
-                }
+                host.post_input_ack(None, entry.synthetic);
             }
         }
         if self
@@ -906,11 +834,7 @@ impl InputRouter {
             && let Some(paste) = self.pending_paste.take()
         {
             for (frame_token, synthetic) in paste.held_acks {
-                if self.focus_advance_active {
-                    self.focus_advance_held_acks.push((frame_token, synthetic));
-                } else {
-                    host.post_input_ack(frame_token, synthetic);
-                }
+                host.post_input_ack(frame_token, synthetic);
             }
             if host.is_main_crashed() || dead == host.main_local_root() {
                 drain_queued_as_acked(host, paste.queue);
@@ -942,10 +866,6 @@ impl InputRouter {
         self.hovered_target = None;
         self.cursor.clear();
         self.pending_write_tokens.clear();
-        self.focus_advance_active = false;
-        for (frame_token, synthetic) in self.focus_advance_held_acks.drain(..) {
-            host.post_input_ack(frame_token, synthetic);
-        }
         if let Some(paste) = self.pending_paste.take() {
             for (frame_token, synthetic) in paste.held_acks {
                 host.post_input_ack(frame_token, synthetic);
@@ -963,8 +883,6 @@ impl InputRouter {
         if let Some(ask) = self.pending_ask.take() {
             drain_queued_as_acked(host, ask.events);
         }
-        let queued = std::mem::take(&mut self.focus_advance_queue);
-        drain_queued_as_acked(host, queued);
     }
 
     /// Asks `asked.root`'s renderer what is at `asked.point` for `events`,
@@ -2938,7 +2856,7 @@ mod tests {
     }
 
     #[test]
-    fn key_scroll_bubbling_validation_and_focus_advance_queue_synchronization() {
+    fn key_scroll_bubbling_validation_and_keys_going_to_the_focused_frame() {
         let mut host = FakeHost::new();
         host.add_root(ROOT_B, SINK_B);
         host.add_root(ROOT_C, SINK_C);
@@ -3086,8 +3004,10 @@ mod tests {
             assert_eq!(router.input_in_flight(), 0);
         }
 
-        // 3. Focus advance queue holds acks, keeps input_in_flight > 0, and
-        //    replays queued keys to the NEW focused_local_root after handoff.
+        // 3. A Tab that hands the focus to another process holds nothing:
+        //    its ack is passed on as it comes, and what is typed before the
+        //    focus lands goes to the frame focused then (Chromium's); once
+        //    the next says it has it, to that one.
         host.set_focused_root(ROOT_A);
         host.sent_input.clear();
         host.posted_acks.clear();
@@ -3095,28 +3015,25 @@ mod tests {
         assert_eq!(host.sent_input.len(), 1);
         assert_eq!(host.sent_input[0].0, ROOT_A);
         host.sent_input.clear();
-
-        router.begin_focus_advance();
-        // Ack for Tab arrives while handoff is still in progress: held!
         router.on_input_event_ack(&mut host, ROOT_A, Some(100), None, None);
-        assert!(host.posted_acks.is_empty());
-        assert!(router.input_in_flight() > 0);
+        assert_eq!(host.posted_acks, vec![(Some(100), false)]);
+        assert_eq!(router.input_in_flight(), 0);
 
-        // User/automation immediately types "x" before handoff completes: queued, NOT sent to ROOT_A!
         let key_x = make_key(true, "x", Modifiers::NONE);
         router.forward_input_event(&mut host, key_x.clone(), t0);
-        assert!(host.sent_input.is_empty());
-        assert!(router.input_in_flight() >= 2);
+        assert_eq!(host.sent_input, vec![(ROOT_A, key_x.clone())]);
+        router.on_input_event_ack(&mut host, ROOT_A, Some(7), None, None);
+        host.sent_input.clear();
 
-        // Handoff settles on ROOT_B: Tab ack releases and queued "x" routes directly to ROOT_B!
         host.set_focused_root(ROOT_B);
-        router.end_focus_advance(&mut host, t0);
-        assert_eq!(host.posted_acks, vec![(Some(100), false)]);
+        router.forward_input_event(&mut host, key_x.clone(), t0);
         assert_eq!(host.sent_input, vec![(ROOT_B, key_x)]);
-        assert_eq!(router.input_in_flight(), 1);
-        router.on_input_event_ack(&mut host, ROOT_B, Some(7), None, None);
+        router.on_input_event_ack(&mut host, ROOT_B, Some(8), None, None);
         assert_eq!(router.input_in_flight(), 0);
-        assert_eq!(host.posted_acks, vec![(Some(100), false), (None, false)]);
+        assert_eq!(
+            host.posted_acks,
+            vec![(Some(100), false), (Some(7), false), (None, false)]
+        );
     }
 
     #[test]

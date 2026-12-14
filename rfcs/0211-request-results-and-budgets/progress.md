@@ -14,7 +14,7 @@
 | 第 2c1 段：Browser 的編號、導覽、port、shared worker、`versionchange` | 完成 | 2026-12-14 |
 | 第 2c2 段：visual state、hit test、貼上、WebDriver、CDP、截圖 | 完成 | 2026-12-14 |
 | 第 3a 段：佇列滿 | 完成 | 2026-12-14 |
-| 第 3b 段：焦點交接 | 還沒開始 | |
+| 第 3b 段：焦點交接 | 完成 | 2026-12-15 |
 | 第 3c 段：期限、沒有回應、`BeginFrame`、關分頁 | 還沒開始 | |
 | 第 4 段：預算表 | 還沒開始 | |
 
@@ -315,3 +315,37 @@
 - **靜態檢查**：`browser`、`renderer`、`shell`、`protocol` 的 clippy（`--all-targets -D warnings`）；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 通過。
 - **`test.py boundary`（2026-12-14，Linux）**：改到的五個情境第一次照新的結果非預期失敗（`killed:QueueFull`、`abnormal:QueueFull`，`errorCode` 1792 = 7 << 8），改了預期之後五個都照預期。`images-at-once` 是兩種之一的預期：8 次裡 4 次 `killed:QueueFull`、4 次只有 `browser-memory`（之前記的是 4 次裡 3 次走佇列滿，看 IO thread 拿 body 的快慢）。
 
+
+## 第 3b 段：焦點交接
+
+### 做了什麼
+
+- **Browser 不再扣住輸入**：`InputRouter` 拿掉 `focus_advance_active`、扣住的 ack、`focus_advance_queue` 和 `begin_focus_advance`、`end_focus_advance`；交接期間的鍵盤照 Browser 當時的 focused frame 送，對方的 `DidFocusFrame` 之後才換（Chromium 一樣）。`input_in_flight()` 不再算交接。
+- **Browser 留著交接的狀態，新的取代舊的**：`pending_focus_advance` 多記目標的 renderer；子 frame 的 `TakeFocus` 和 renderer 自己開始的 `AdvanceFocusIntoRemote { request_id: None }` 不再在交接中時被丟掉，而是取代進行中的那一次（舊的回答編號對不上就不理）；工具列的 `set_initial_focus` 本來就是覆蓋。新的 `WebContents::focus_advance_pending()`。
+- **`AdvanceFocus` 有結果**：拿掉 `focus_advance_ids`，編號用 renderer 的 `RequestIds`（`next_request_id`），送用 `try_send`；renderer 在找 local root 之前做好 `Responder`（`browser_request`），三種回答（落地、交給別的 iframe、走出去）都經過它，local root 不在時被丟掉、送 `RequestFailed`。Browser 在 `RequestFailed { owner: Ui }` 時比對編號和 renderer，送不出去、失敗和目標 local root 不在了走同一條路（`focus_advance_target_gone`）：有上一層、hop 數沒到上限就從那個 iframe 後面接著走，否則結束。
+- **renderer 先 blur**：`dom_api` 的 `advance` 走到別的 process 的 iframe 時先清掉原本有焦點的元素（Blink 的 `ClearFocusedElement()`），listener 把 iframe 拿掉時重新找下一個；子 frame 的 local root 走出去時也清掉，main frame 的留著（Blink 只在 Browser 會接走焦點時清；headless 不接）。
+- **測試和 automation 怎麼等**：`Machopo.waitForInputHandled` 等輸入和交接都結束（`automation_session` 的 `InputWait` 帶 `focus`；`changes()` 每次看一遍），`Input.dispatchKeyEvent` 照 Chrome 在 ack 時回答；headless 跑完輸入之後也等交接；`shell` 的測試的 `press_tab` 等兩者。
+- **文件**：`crates/shell/README.md` 的兩個方法；`docs/architecture.md` 的 `browser` 那一列；`crates/protocol` 的 `AdvanceFocus` 的說明。
+
+### 和第 3b 段開始時說的不同
+
+- 從子 frame 的 local root 走出去時清掉焦點只在有上一層（parent 在別的 process）時做：main frame 也清的話，headless 和測試的頁面（不接 `TakeFocus`）按 Tab 走到底時焦點會不見，Blink 也只在 Browser 會接走焦點（`CanTakeFocus`）時清。
+- 目標被拿掉（iframe 從文件移除）時，目標的 local root 已經不在 frame tree 裡，交接直接結束、不從 parent 接著走：拿掉 iframe 的 script 自己決定焦點；Chromium 這時也只是丟掉訊息。
+
+### 已知、留著的
+
+- headless 跑完輸入之後等交接那一個判斷沒有測試抓得到：只經過一個別的 process 的 iframe 時，之後問每個 renderer 的 visual state 排在 `AdvanceFocus` 後面，已經等到；要穿過兩個以上的 local root 才看得出來，記在 `docs/test-gaps.md`。
+
+### 做過的檢查
+
+- **Mutation test（2026-12-15，Linux，22/23 抓到）**：spec 是這個資料夾的 `mutate-3b.toml`。
+  - `browser`（9）：送不出去時照樣等、失敗時照樣等、別的 renderer 同號的失敗也算、子 frame 的 `TakeFocus` 不取代、renderer 的 `AdvanceFocusIntoRemote { None }` 不取代、目標的 local root 不在了時照樣等、不在了時結束不往上走、交接中永遠是 false、每次的編號都一樣。「不在了時照樣等」第一次只跑 `browser` 的測試，沒抓到：當掉的目標有 `RequestFailed` 那條路，被拿掉的 iframe 的 renderer 卻不一定讓請求失敗（pipe 的測試的子 frame 一直在跑），換成 pipe 的測試抓到。
+  - `renderer`（3）：local root 不在時不失敗、落地不回答、交給別的 iframe 時不帶編號（變成新的一次）。最後這個第一次沒抓到：只差 hop 數和「從工具列開始的」；補了 `shell` 的 `tab_from_the_omnibox_through_an_empty_oopif_stays_in_the_page` 之後抓到。
+  - `dom_api`（5）：走到別的 process 的 iframe 前不 blur、blur 的 listener 拿掉 iframe 時照樣交出去、清焦點時說沒有清、子 frame 的 local root 走出去時不清、main frame 也清。
+  - `shell`（6）：`waitForInputHandled` 當場回答時不看交接、等的時候不看交接、`dispatchKeyEvent` 也等交接、`input_done` 不看交接、`changes()` 不看等的輸入；headless 不等交接沒抓到（「已知、留著的」）。
+- **新的測試**：`browser` 的 `a_focus_traversal_is_replaced_and_goes_past_a_target_that_fails`（連按兩次 Tab 進子 frame、子 frame 自己的 Tab 取代進行中的、舊的回答不算；子 frame 失敗時從 parent 接著走，別的 renderer 同號的失敗不算；送不出去時一樣）；`InputRouter` 的單元測試改成 Tab 的 ack 當場送出、之後的鍵盤照當時的 focused frame 送；`site_per_process::oopif_tab_security_hop_limit_and_crashed_skip` 改用 `focus_advance_pending()`，hop 上限那一段照 renderer 的編號回答；`renderer` 的 `the_browsers_requests_of_no_local_root_here_fail` 加 `AdvanceFocus`；`dom_api` 的 `tab_out_of_a_child_frames_local_root_blurs_its_focus`、`tab_past_a_remote_iframe_the_blur_took_away`，`remote_iframe_tab_navigation_and_bubbled_key_scroll` 改成先 blur；`shell` 的 `automation_pipe::only_waiting_for_input_handled_waits_for_a_tab_into_another_process`（子 frame 的 script 不停地跑：`Input.dispatchKeyEvent` 照樣回答、原本的元素已經 blur，`Machopo.waitForInputHandled` 等到 iframe 被拿掉才回答，之後送的命令先回答）、`site_per_process::tab_from_the_omnibox_through_an_empty_oopif_stays_in_the_page`（從網址列按 Tab，頁面只有一個空的別的 process 的 iframe：走進去再出來還是從網址列開始的那一次，焦點不回網址列；再按一次才回去，照 Blink 的 `AdvanceFocusInDocumentOrder`）。
+- **測試（2026-12-14、12-15，Linux）**：`cargo test -p protocol -p browser -p renderer -p dom_api -p dom_js -p shell` 通過：`browser` 的 lib 221 個、`it` 383 個；`dom_api` 65、267 個；`dom_js` 10、911、1 個；`protocol` 72、19；`renderer` 的 lib 254 個；`shell` 120、14、1046 個（情境跳過；`dom_api` 和 `shell` 的 `it` 是補了最後兩個測試之後重跑的）。新的 pipe 測試另外以 `MACHOPO_SINGLE_PROCESS` 跑過、連跑 5 次通過。
+- **靜態檢查**：六個 crate 的 clippy（`--all-targets -D warnings`）、`cargo fmt --check`；`sanity.py` 的 `deps`、`spans`、`boundary`（`documents.rs` 的 `let _` 從 45 降到 42）、`unsafe`、`tests`、`numerics`、`docs`；`protocol_overview.py --check`。
+- **情境**：`oopif-focus-and-tab`、`focus-ring`、`link-tabs` 通過（mac、other 各一次）。
+- **不穩定的測試**：mutation test 第一次的基準（整套 `shell` 的 `it`）在 `lazy_images::which_lazy_images_load` 失敗（renderer 的 debug 檢查：DOM 的 task 過期、scheduler 裡沒有東西會跑它）。這一段碰不到：那個測試沒有輸入。單獨跑 30 次都過，整套跑 8 次失敗 2 次（連那一次）；在 `main`（`425b131c`）的 worktree 用同樣的負載跑整套 12 次也失敗 1 次（另一次失敗的是已知的 `script::an_idle_deadline_is_the_callbacks`），所以不是這個 branch 造成的。原因還沒找到，記在 `docs/test-gaps.md`；mutation test 裡跑整套的那一個跳過它。
+- **WPT（2026-12-14，Linux）**：`html/interaction/focus` 311 個檢查，只有 `focus-management/focus-event-view.html` 的「blur event fired at a Window has that Window as target and as view」非預期通過（連跑 4 次都通過）；那一頁用的是 `focus()` 和同 process 的 `srcdoc` iframe，這一段改的只有 Tab 走到別的 process 的路，預期是第一個 commit 時記的，照 `MACHOPO_UPDATE_EXPECTATIONS` 拿掉。

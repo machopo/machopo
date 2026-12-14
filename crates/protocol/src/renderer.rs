@@ -1492,7 +1492,10 @@ pub enum RendererMsg {
     /// focus traversal (`Tab` / `Shift+Tab`) entering this local root from
     /// its parent/browser chrome (`Parent`) or resuming past/before a remote
     /// child (`Child(remote)`). Answered with `RendererHostMsg::DidAdvanceFocus`
-    /// or `RendererHostMsg::AdvanceFocusIntoRemote`.
+    /// or `RendererHostMsg::AdvanceFocusIntoRemote`; `request_id` is its
+    /// number among the browser's requests of this renderer, which one of a
+    /// local root not here fails (`RequestFailed`). Nothing waits on it: the
+    /// browser goes on with the traversal as it hears.
     /// @boundary size=fixed; reply=RendererHostMsg::DidAdvanceFocus/AdvanceFocusIntoRemote; auth=browser->renderer
     AdvanceFocus {
         request_id: u64,

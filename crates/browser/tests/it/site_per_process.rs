@@ -3236,9 +3236,8 @@ fn oopif_focus_lifecycle_fallbacks_detach_crash_and_navigation() {
 /// - `AdvanceFocusIntoRemote` with a spoofed remote token, non-parent renderer,
 ///   or mismatched `local_root` terminates ONLY the offending child renderer;
 /// - `AdvanceFocusIntoRemote` on a retired remote token (`SwapRemoteToLocal`)
-///   recovers without killing the parent and drains `input_in_flight`;
-/// - `MAX_FOCUS_ADVANCE_HOPS` (64) breaks cyclic handoffs without hanging
-///   `input_in_flight`;
+///   recovers without killing the parent, and no traversal is left going on;
+/// - `MAX_FOCUS_ADVANCE_HOPS` (64) ends cyclic handoffs;
 /// - stale/mismatched `DidAdvanceFocus` replies are safely ignored;
 /// - crashing a target child skips the sad frame and lands on the next sibling.
 #[test]
@@ -3356,7 +3355,7 @@ fn oopif_tab_security_hop_limit_and_crashed_skip() {
         },
     );
     assert!(!tab.contents.frame_tree().is_crashed(child_b));
-    assert_eq!(tab.contents.input_in_flight(), 0);
+    assert!(!tab.contents.focus_advance_pending());
 
     // 4. `AdvanceFocusIntoRemote` on a retired remote token (`SwapRemoteToLocal`)
     //    recovers without crashing parent r_a.
@@ -3386,7 +3385,7 @@ fn oopif_tab_security_hop_limit_and_crashed_skip() {
         },
     );
     assert!(!tab.contents.is_crashed());
-    assert_eq!(tab.contents.input_in_flight(), 0);
+    assert!(!tab.contents.focus_advance_pending());
 
     // 5. Bogus RemoteFrameToken from r_b kills ONLY r_b (turning `fb` into a sad frame).
     tab.contents.on_renderer_message_for_root(
@@ -3421,13 +3420,13 @@ fn oopif_tab_security_hop_limit_and_crashed_skip() {
             reverse: false,
         },
     );
-    tab.wait_for(|tab| tab.contents.input_in_flight() == 0);
+    tab.wait_for(|tab| !tab.contents.focus_advance_pending());
     assert_eq!(tab.eval_main("document.activeElement.id"), "a2");
 
-    // 7. `MAX_FOCUS_ADVANCE_HOPS` (64) terminates cyclic `AdvanceFocusIntoRemote`
-    //    bouncing cleanly and drains `input_in_flight` to 0!
-    //    Re-navigate `fb` back to live b.test, then feed 70 chained hops from r_a
-    //    referencing the current `request_id` (simulating a cyclic/misbehaving loop).
+    // 7. `MAX_FOCUS_ADVANCE_HOPS` (64) ends cyclic `AdvanceFocusIntoRemote`
+    //    bouncing. Re-navigate `fb` back to live b.test, then answer each
+    //    hop from r_a with the number of the `AdvanceFocus` sent it
+    //    (simulating a cyclic/misbehaving loop).
     tab.eval_main(&format!("document.getElementById('fb').src = '{b_url}'; 0"));
     tab.wait_for(|tab| {
         let tree = tab.contents.frame_tree();
@@ -3448,9 +3447,11 @@ fn oopif_tab_security_hop_limit_and_crashed_skip() {
         .frame_tree()
         .proxy_token_in(child_b, r_a)
         .unwrap();
-    // Each AdvanceFocusIntoRemote on crashed `fb` sends AdvanceFocus back to `root_token`
-    // with the next sequential request_id. Start one, then repeatedly reply on `root_token`
-    // with the same crashed proxy: the 64-hop limit must force termination and drain!
+    // Each AdvanceFocusIntoRemote on crashed `fb` sends AdvanceFocus back to
+    // `root_token` with r_a's next request number (the browser's requests of
+    // it are numbered from one count, and none other is made meanwhile).
+    // Start one, then repeatedly reply on `root_token` with the same crashed
+    // proxy: the 64-hop limit must end it.
     tab.contents.on_renderer_message_for_root(
         &mut tab.hosts,
         r_a,
@@ -3461,7 +3462,7 @@ fn oopif_tab_security_hop_limit_and_crashed_skip() {
             reverse: false,
         },
     );
-    assert!(tab.contents.input_in_flight() > 0);
+    assert!(tab.contents.focus_advance_pending());
     // A mismatched `DidAdvanceFocus` while a handoff is active must be ignored
     // rather than finishing the handoff prematurely.
     tab.contents.on_renderer_message_for_root(
@@ -3474,23 +3475,14 @@ fn oopif_tab_security_hop_limit_and_crashed_skip() {
         },
     );
     assert!(
-        tab.contents.input_in_flight() > 0,
+        tab.contents.focus_advance_pending(),
         "stale DidAdvanceFocus must not clear an active focus advance"
     );
-    for id in 1..=200 {
-        if tab.contents.input_in_flight() > 0 {
-            // An unsolicited `request_id: None` while a handoff is already active
-            // must be ignored so a malicious renderer cannot reset `hops = 0`.
-            tab.contents.on_renderer_message_for_root(
-                &mut tab.hosts,
-                r_a,
-                Some(root_token),
-                &RendererHostMsg::AdvanceFocusIntoRemote {
-                    request_id: None,
-                    remote: proxy_b_in_a2,
-                    reverse: false,
-                },
-            );
+    // Every number up to well past any r_a has had: those not the hop's are
+    // nothing.
+    for id in 1..=10_000 {
+        if !tab.contents.focus_advance_pending() {
+            break;
         }
         tab.contents.on_renderer_message_for_root(
             &mut tab.hosts,
@@ -3503,10 +3495,9 @@ fn oopif_tab_security_hop_limit_and_crashed_skip() {
             },
         );
     }
-    assert_eq!(
-        tab.contents.input_in_flight(),
-        0,
-        "MAX_FOCUS_ADVANCE_HOPS must bound cyclic handoffs and release input_in_flight"
+    assert!(
+        !tab.contents.focus_advance_pending(),
+        "MAX_FOCUS_ADVANCE_HOPS must bound cyclic handoffs"
     );
 
     tab.shutdown();

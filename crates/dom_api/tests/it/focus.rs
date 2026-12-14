@@ -1529,8 +1529,107 @@ fn focused_frame_three_state_remote_and_elsewhere() {
     assert!(events(&page).is_empty());
 }
 
-/// Remote `<iframe>` sequential Tab navigation (`navigation_order`, deferred
-/// blur on `AdvanceIntoRemote`, positive/negative `tabindex`, hidden remote
+/// Tab past the last element: a child frame's local root (its frame below
+/// a remote one) blurs its focused element as it hands the traversal to
+/// its parent (Blink's `ClearFocusedElement()`); the main frame's keeps it
+/// for the browser, which takes the focus or wraps around.
+#[test]
+fn tab_out_of_a_child_frames_local_root_blurs_its_focus() {
+    for child in [false, true] {
+        let mut page = focus_page(true);
+        if child {
+            page.dom.mutate(|cx| {
+                let document = page.document.get(cx.gc);
+                let frame = cx.frame_of_document(document).unwrap();
+                let parent = cx.create_remote_window(
+                    [46; 16],
+                    String::new(),
+                    dom::RemoteWindowParent::Top(cx.frame_page(frame)),
+                );
+                cx.set_frame_remote_parent(frame, parent, None);
+            });
+        }
+        let link = page.link.clone();
+        focus(&mut page, &link, vec![]);
+        events(&page);
+        let mut handler = dom_api::EventHandler::default();
+        assert_eq!(
+            press(&mut page, &mut handler, "Tab", 0),
+            dom_api::KeyResult::TakeFocus { reverse: false }
+        );
+        if child {
+            assert_eq!(events(&page), ["blur A", "focusout A", "DOMFocusOut A"]);
+            assert_eq!(active(&mut page), "BODY");
+        } else {
+            assert!(events(&page).is_empty());
+            assert_eq!(active(&mut page), "A");
+        }
+    }
+}
+
+/// Tab to a remote `<iframe>` whose blur listener of the element losing
+/// the focus takes the iframe away: the traversal goes on to what follows
+/// it, not into a frame that is no more (Blink checks the content frame
+/// again after `ClearFocusedElement()`).
+#[test]
+fn tab_past_a_remote_iframe_the_blur_took_away() {
+    let mut page = focus_page(true);
+    let (iframe, after) = page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let body = page.body.get(cx.gc);
+        let iframe = cx.create_element(doc, dom::QualName::html("iframe"));
+        cx.create_remote_window(
+            [47; 16],
+            String::new(),
+            dom::RemoteWindowParent::Owner(iframe),
+        );
+        cx.append_child(body, iframe).unwrap();
+        let after = cx.create_element(doc, dom::QualName::html("div"));
+        cx.set_attribute(after, "tabindex", "0");
+        cx.append_child(body, after).unwrap();
+        (Rc::new(cx.root(iframe)), Rc::new(cx.root(after)))
+    });
+    let (iframe_id, after_id) = (id(&page.dom, &iframe), id(&page.dom, &after));
+    fake(&page.dom, |fake| {
+        fake.boxes
+            .insert(iframe_id, crate::geometry::block_box(iframe_id));
+        fake.boxes
+            .insert(after_id, crate::geometry::block_box(after_id));
+    });
+    let link = page.link.clone();
+    focus(&mut page, &link, vec![]);
+    events(&page);
+    *page.dom.1.action_node.borrow_mut() = Some(iframe);
+    page.dom
+        .1
+        .actions
+        .borrow_mut()
+        .insert(102, Action::DetachNode);
+    listen(&mut page.dom, This::Node(link), "blur", 102, false);
+    let mut handler = dom_api::EventHandler::default();
+    assert_eq!(
+        press(&mut page, &mut handler, "Tab", 0),
+        dom_api::KeyResult::Done
+    );
+    assert_eq!(
+        events(&page),
+        [
+            "blur A",
+            "focusout A",
+            "DOMFocusOut A",
+            "focus DIV",
+            "focusin DIV",
+            "DOMFocusIn DIV"
+        ]
+    );
+    assert!(page.dom.read(|cx| {
+        cx.focused_element(page.document.get(cx.gc))
+            .is_some_and(|el| elise::Gc::ptr_eq(el, after.get(cx.gc)))
+    }));
+}
+
+/// Remote `<iframe>` sequential Tab navigation (`navigation_order`, the blur
+/// before `AdvanceIntoRemote`, positive/negative `tabindex`, hidden remote
 /// iframe skip, `advance_focus_from_{parent,child}`) and unconsumed / bubbled
 /// keyboard scrolling (`KeyResult::UnconsumedScroll`, `handle_bubbled_key_scroll`).
 #[test]
@@ -1650,7 +1749,9 @@ fn remote_iframe_tab_navigation_and_bubbled_key_scroll() {
     }));
     events(&page);
 
-    // 2. Pressing Tab from `link` reaches `f_vis` WITHOUT blurring `link` eagerly.
+    // 2. Pressing Tab from `link` reaches `f_vis`, blurring `link` first
+    //    (Blink's `ClearFocusedElement()`): what is typed before the focus
+    //    lands in the frame goes to no element.
     assert_eq!(
         press(&mut page, &mut handler, "Tab", 0),
         dom_api::KeyResult::AdvanceIntoRemote {
@@ -1658,14 +1759,11 @@ fn remote_iframe_tab_navigation_and_bubbled_key_scroll() {
             reverse: false,
         }
     );
+    assert_eq!(events(&page), ["blur A", "focusout A", "DOMFocusOut A"]);
     assert!(
-        events(&page).is_empty(),
-        "deferred blur must not fire blur before target frame lands"
+        page.dom
+            .read(|cx| cx.focused_element(page.document.get(cx.gc)).is_none())
     );
-    assert!(page.dom.read(|cx| {
-        cx.focused_element(page.document.get(cx.gc))
-            .is_some_and(|el| elise::Gc::ptr_eq(el, page.link.get(cx.gc)))
-    }));
 
     // 3. Resuming past `f_vis` skips `f_neg` (tabindex=-1) and `f_hidden` (no box),
     //    landing on `after`.

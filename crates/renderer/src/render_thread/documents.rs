@@ -3760,11 +3760,11 @@ impl ActiveRoot<'_> {
 
     /// `RendererMsg::AdvanceFocus` on the DOM: sequential focus navigation
     /// entering from a parent/toolbar (`Parent`) or resuming past a remote
-    /// child (`Child(remote)`). Always answers with `DidAdvanceFocus` or
-    /// `AdvanceFocusIntoRemote` so the browser's focus handoff never stalls.
+    /// child (`Child(remote)`). `answer` is answered with `DidAdvanceFocus`
+    /// or `AdvanceFocusIntoRemote`, and the traversal goes on from there.
     pub(super) fn advance_focus_in_document(
         &mut self,
-        request_id: u64,
+        answer: Responder<BrowserSender>,
         from: protocol::renderer::AdvanceFocusFrom,
         reverse: bool,
     ) {
@@ -3778,36 +3778,21 @@ impl ActiveRoot<'_> {
         };
         match outcome {
             AdvanceFocusResult::Landed => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.root.to_browser.send(RendererHostMsg::DidAdvanceFocus {
+                answer.respond(|request_id| RendererHostMsg::DidAdvanceFocus {
                     request_id,
                     landed: true,
                 });
                 self.request_main_frame();
             }
             AdvanceFocusResult::RemoteFrame(remote) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self
-                    .root
-                    .to_browser
-                    .send(RendererHostMsg::AdvanceFocusIntoRemote {
-                        request_id: Some(request_id),
-                        remote,
-                        reverse,
-                    });
+                answer.respond(|request_id| RendererHostMsg::AdvanceFocusIntoRemote {
+                    request_id: Some(request_id),
+                    remote,
+                    reverse,
+                });
             }
             AdvanceFocusResult::Exited => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.root.to_browser.send(RendererHostMsg::DidAdvanceFocus {
+                answer.respond(|request_id| RendererHostMsg::DidAdvanceFocus {
                     request_id,
                     landed: false,
                 });

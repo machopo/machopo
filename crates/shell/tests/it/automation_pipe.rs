@@ -3140,6 +3140,105 @@ fn key_events_go_straight_to_the_page() {
     assert!(browser.end().success());
 }
 
+/// A Tab that hands the focus to a frame of another process holds no
+/// input: `Input.dispatchKeyEvent` is answered once the page has handled
+/// the key, as Chrome's is, the element that had the focus blurred; only
+/// `Machopo.waitForInputHandled` waits for the focus to land (here, in a
+/// frame whose script never ends: until the frame is gone and the
+/// traversal goes past it).
+#[test]
+fn only_waiting_for_input_handled_waits_for_a_tab_into_another_process() {
+    // A message to the parent goes once the task that posts it is over:
+    // the frame says it is about to run on by a request, which goes there
+    // and then.
+    let child = "<!DOCTYPE html><button>child</button><script>\
+        parent.postMessage('ready', '*'); \
+        onmessage = () => { const x = new XMLHttpRequest(); \
+        x.open('GET', '/spinning', false); x.send(); for (;;) {} };</script>";
+    let top = "<!DOCTYPE html><button id=before>before</button><button id=after>after</button>\
+        <script>onmessage = e => { window[e.data] = true; };</script>";
+    let server = server(&[
+        ("/", Route::ok("text/html", top)),
+        ("/child", Route::ok("text/html", child)),
+        ("/spinning", Route::ok("text/plain", "")),
+    ]);
+    let mut browser = Browser::start();
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let evaluate = |browser: &mut Browser, expression: &str| {
+        browser
+            .call(
+                Some(&session),
+                "Runtime.evaluate",
+                json!({ "expression": expression }),
+            )
+            .unwrap()["result"]["value"]
+            .clone()
+    };
+    let until = |browser: &mut Browser, said: &str| {
+        let deadline = Instant::now() + TIMEOUT;
+        while evaluate(browser, &format!("window.{said} === true")) != json!(true) {
+            assert!(Instant::now() < deadline, "the frame never said {said}");
+        }
+    };
+    evaluate(
+        &mut browser,
+        &format!(
+            "const f = document.createElement('iframe'); f.id = 'f'; f.src = '{}'; \
+             document.getElementById('before').after(f); 0",
+            other_site(&server, "/child")
+        ),
+    );
+    until(&mut browser, "ready");
+    // The frame's script runs on, from before the Tab: it said so as it
+    // started.
+    evaluate(&mut browser, "frames[0].postMessage('spin', '*'); 0");
+    let deadline = Instant::now() + TIMEOUT;
+    while !server
+        .requests()
+        .iter()
+        .any(|request| request.target == "/spinning")
+    {
+        assert!(Instant::now() < deadline, "the frame never ran on");
+        std::thread::yield_now();
+    }
+    evaluate(&mut browser, "document.getElementById('before').focus(); 0");
+    for kind in ["rawKeyDown", "keyUp"] {
+        browser
+            .call(
+                Some(&session),
+                "Input.dispatchKeyEvent",
+                json!({ "type": kind, "key": "Tab", "code": "Tab",
+                        "windowsVirtualKeyCode": 9 }),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        evaluate(&mut browser, "document.activeElement === document.body"),
+        json!(true),
+        "blurred before the focus is handed on"
+    );
+    let handled = browser.send(None, "Machopo.waitForInputHandled", json!({}));
+    let later = browser.send(
+        Some(&session),
+        "Runtime.evaluate",
+        json!({ "expression": "0" }),
+    );
+    // In order of their answers: the one sent later first.
+    browser.answer(later).unwrap();
+    // With the frame gone, the traversal ends; its answer may come before
+    // the one of what removed it.
+    let removed = browser.send(
+        Some(&session),
+        "Runtime.evaluate",
+        json!({ "expression": "document.getElementById('f').remove(); 0" }),
+    );
+    let mut answered = answers(&mut browser, &[handled, removed]);
+    answered.remove(&handled).unwrap().unwrap();
+    answered.remove(&removed).unwrap().unwrap();
+    assert!(browser.end().success());
+}
+
 /// Perform Actions' points: `Machopo.getFrameViewport`, a frame's viewport in
 /// the top-level one; `Machopo.getElementClickPoint` with `inViewCenterOnly`,
 /// the element's in-view center point in its frame's viewport, nothing

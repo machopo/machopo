@@ -87,7 +87,7 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
 
 - **「沒有回應」**：`RenderProcessHost` 上的狀態，進入和恢復各記 log、送 automation 的一個 machopo 自己的事件；接著 DevTools（`WebContents` 的 `devtools_sessions`）的 renderer 不進入。
 - **期限**：commit 30 秒、輸入的 ack 15 秒，到了進入「沒有回應」，回答到了恢復；用 Browser 現有的 tick（`InputRouter::tick_timeout` 那一類），不開新的 thread。`BeginFrame` 用 Viz 現有的 `UNANSWERED`（1 秒）：今天只記 log，改成再送一次。
-- **焦點交接**：renderer 這一側 Tab 走到別的 process 的 iframe 時先 blur（`dom_api` 的 `focus.rs`），Browser 轉送 `AdvanceFocus` 之後不等；拿掉 `InputRouter` 的 `focus_advance_queue`、扣住的 ack 和交接期間 `input_in_flight` 不歸零；鍵盤照 Browser 當時的 focused frame 送，對方報焦點落地之後才換。`MAX_FOCUS_ADVANCE_HOPS` 照舊（它防的是互相丟來丟去的迴圈，不是等）。
+- **焦點交接**：renderer 這一側 Tab 走到別的 process 的 iframe 時先 blur（`dom_api` 的 `focus.rs`），Browser 轉送 `AdvanceFocus` 之後不等；拿掉 `InputRouter` 的 `focus_advance_queue`、扣住的 ack 和交接期間 `input_in_flight` 不歸零；鍵盤照 Browser 當時的 focused frame 送，對方報焦點落地之後才換。`MAX_FOCUS_ADVANCE_HOPS` 照舊（它防的是互相丟來丟去的迴圈，不是等）。Browser 留著交接的狀態，新的 Tab 取代進行中的那一次；`AdvanceFocus` 用 renderer 的編號和 `Responder`，失敗當成從那個 local root 走出去；`input_in_flight()` 不算交接，`Machopo.waitForInputHandled` 和測試另外等交接結束，`Input.dispatchKeyEvent` 不等（決定 15）。
 - **關分頁時不等 renderer 結束**（決定 14）：`RenderProcessHost::shutdown` 送 `Shutdown`（`--single-process` 時再打斷一次 script）就返回，結束中的 process 或 thread 和它的期限交給期限的 tick：process 結束了就收起來，到期時 kill；`--single-process` 的 thread 每 10 ms 打斷一次 script，2 秒後留下。Browser 結束時還在結束中的併進它的 2 秒期限。之後 Browser 的 UI 和 IO thread 不等 renderer 的回答、也不等它結束（Browser 自己結束時除外），寫進 `docs/architecture.md` 的「Process 的邊界」。
 - **佇列滿**（決定 5、14）：IO thread 的 `ChannelHost::gone` 把 `QueueFull` 和壞訊息分開，UI 結束 renderer 時帶「佇列滿」而不是 `BadMessageReason::Channel`；`termination_status` 報 `killed` 和 `queueFull: true`。renderer 的 `ChildHandler::gone` 收到 `QueueFull` 時三個平台都以結束碼 7（`QUEUE_FULL_EXIT`）當場結束，Browser 照結束碼報 `abnormal` 和 `queueFull: true`；兩種都記 warn。
 - **`--single-process`**：不檢查一則訊息和佇列的上限，`docs/limitations.md` 加一條。
@@ -113,7 +113,7 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
 
 1. **送的結果**：決定 1。
 2. **請求和回答**：決定 2、7、8、9、10、11、12。先列出每一種請求（從 `protocol` 的訊息窮舉，不從情境），再逐一換過去；分成 2a、2b（2b1、2b2、2b3）、2c（2c1、2c2）三小段（「詳細設計」的第 2 段）。
-3. **期限和沒有回應**：決定 3、5、6、14。分成 3a、3b、3c 三小段（「詳細設計」的第 3 段）。
+3. **期限和沒有回應**：決定 3、5、6、14、15。分成 3a、3b、3c 三小段（「詳細設計」的第 3 段）。
 4. **預算表**：決定 4。和 2、3 互不相依。
 
 ## 缺點
@@ -245,12 +245,16 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
    - **renderer 自己的佇列滿**：上限留著，以結束碼 7（`QUEUE_FULL_EXIT`，接在 `OUT_OF_MEMORY_EXIT` 的 6 後面）當場結束，三個平台都是，記 warn；別的原因照舊以 0 結束（Chromium 的 `child_thread_impl.cc` 在 POSIX 上也是 0，Windows 上靠 job）。核對時查到：這個佇列在 renderer 自己的記憶體裡（`ipc` 的 `channel.rs`：transport 一次收不下的在送的一方排著），這一側的上限不直接保護 Browser 的記憶體；它的作用是讓送得又多又急的 renderer 自己付代價，不把積壓推給下游（收的另一個 renderer 照上一條被結束，或 Browser 的記憶體）。不選這一側不設上限（Chromium 和 Firefox 的做法）：送的一方不再被結束，代價移給別人，違反 RFC 0203 的性質 4；B4、B5 有了流量控制之後可以再看。WebKit 在 Cocoa 上 UI 沒處理的訊息到 50,000 則時結束送的 web process，也是送的一方付。不選照今天以 0 結束：Browser 報「正常」，Windows 上的結束碼是 Browser 給的。不選佇列滿時讓 renderer 送的 thread 等：`ipc` 的送要從不等改成會等，動到 `ipc` 和它的模型，三家都沒有。
    - **automation**：`Target.targetCrashed` 的 `status` 照誰結束的：Browser 結束的是 `killed`；renderer 以 7 結束的是 `abnormal`，machopo 自己對應（和 6 對應成 `oom` 一樣；不對應的話 Windows 上照 Chromium 的 `kill_win` 是 `crashed`）。另外帶 `queueFull: true`，只在佇列滿時有，不帶 `badMessageReason`；壓力測試的標籤是 `killed:QueueFull` 和 `abnormal:QueueFull`。不選沿用 `badMessageReason: "QueueFull"`：又說成壞訊息。不選換成一個通用的 `endReason`：要改一個不少地方讀的欄位，資訊和 `queueFull` 一樣。不選 `status` 多一個值：`status` 是 Chromium `TerminationStatus` 的字，client 照已知的值判斷。Chromium 的 `Target.targetCrashed` 只有 `targetId`、`status`、`errorCode`（`Target.pdl`），`queueFull` 和 `badMessageReason` 一樣是 machopo 自己的。
    - **關分頁時 UI 不等 renderer 結束**（改了決定 3 表上的那一列，範圍從 `--single-process` 擴大到分開的 process，放在 3c）：今天 `--single-process` 直接 join、沒有期限；分開的 process 先送 `Shutdown`，再在 UI thread 上每 2 ms 看一次、最多 5 秒才 kill，跨 process 打斷不了 script，關一個卡住的分頁整個視窗停 5 秒（`docs/limitations.md` 的「結束」）。改成送 `Shutdown`（單 process 再打斷一次）就返回，記下結束中的 process 或 thread 和它的期限，由 3c 讓每個 UI 的 event loop 照期限醒來的 tick 處理：process 結束了就收起來（`try_wait`），到期時 kill；單 process 的每 10 ms 打斷一次 script，2 秒後留下那條 thread。Browser 結束時還在結束中的併進它的 2 秒期限。先請 renderer 自己結束、不直接 kill，是為了讓它把 trace 寫完。三家都不在 UI 上等：Chromium 在 process launcher 的 thread（thread pool 裡專用的一條）上結束（`ForceNormalProcessTerminationAsync`，註解說 `EnsureProcessTerminated` 可能睡 2 秒、不能在 UI 和 IO thread 上做），POSIX 上還沒結束的每個 process 再開一條 `BackgroundReaper` thread，2 秒後 `SIGKILL`；單 process 時根本不結束 renderer（`Shutdown` 回 `false`）。Firefox 是 main thread 的計時器（`StartForceKillTimer`），到了 `KillProcess`，收屍丟給 IPC 的 IO thread。WebKit 在 Cocoa 上是 main run loop 的 `dispatchAfter(30_s)`。不選原本的只改 `--single-process`（照 `wait_for_shutdown` 等 2 秒）：分開的 process 的 5 秒還在，規則要留「可以等它結束」的例外。不選 Chromium 的專門的 thread：多一條 thread，3c 本來就要讓 event loop 照期限醒來。不選打斷一次、直接 kill、不等也不交給別人：被關的 renderer 的 trace 寫不完，打斷之後又跑起來的 script 讓那條 thread 一直轉到 machopo 結束。
+15. **焦點交接：Browser 留著交接的狀態，新的取代舊的；`AdvanceFocus` 有結果；`Machopo.waitForInputHandled` 等交接結束，`Input.dispatchKeyEvent` 不等**（2026-12-14，第 3b 段開始時確認）。程式是在 `26275a94` 上讀的；Chromium 是 `3389d671` 的 `focus_controller.cc`、`render_frame_proxy_host.cc`、`render_frame_host_impl.cc`，Firefox 照決定 3 的表（這次沒有重讀）。
+   - **Browser 留著交接的狀態，只拿掉扣住輸入**：`pending_focus_advance`（編號、hop 數、從工具列開始的）和 `DidAdvanceFocus` 留著，`MAX_FOCUS_ADVANCE_HOPS` 照決定 3 留著；新的 Tab（renderer 自己開始的 `AdvanceFocusIntoRemote`、子 frame 的 `TakeFocus`、工具列的 `set_initial_focus`）取代進行中的那一次，舊的回答編號對不上就不理（今天是不理新的：不扣輸入之後，那等於丟掉使用者連按的第二個 Tab）。Firefox 的 focus manager 也用編號讓新的動作取代舊的。不選照 Chromium 不留狀態（父頁面和走到底的子 frame 各自對 proxy 送 `AdvanceFocus`，Browser 只轉送）：兩個方向的協定都要改，hop 數沒有地方數（拿掉上限，或放進訊息裡由 renderer 帶著、被攻破的可以改），測試也沒有交接的狀態可以等。
+   - **`AdvanceFocus` 的結果**：照決定 2、8，編號用 renderer 的 `RequestIds`（拿掉 `focus_advance_ids`），renderer 在找 local root 之前做好 `Responder`，local root 不在時被丟掉、失敗；Browser 把失敗當成從那個 local root 走出去（和它不在了時一樣：有上一層就從那個 iframe 後面接著走，沒有就結束）。Chromium 在目標的 renderer 不在時也是把 `AdvanceFocus` 送回來源接著走。不選不給結果、等下一次 Tab 取代：違反性質 2，等交接結束的也會一直等。
+   - **測試和 automation 怎麼等焦點落地**：`input_in_flight()` 不再算交接，Browser 另外說交接中與否；`Machopo.waitForInputHandled`（情境的 `key`、`click` 之後都呼叫它）和 Rust 測試的 `press_tab` 等兩者都結束，情境和 shell 的測試不用改寫法。`Input.dispatchKeyEvent`（WebDriver 的 actions 用它）照 Chrome 在 ack 時回答：送 Tab 之後馬上打字的，和 ChromeDriver 一樣可能打在原本的文件上。不選 `Input.dispatchKeyEvent` 也等：回答的時機和 Chrome 不同，目標的 renderer 卡住時跟著等另一個 renderer，正是這一段要拿掉的那一種等。不選照 Chromium 的測試每次等要的 focused frame、情境加一個等焦點的命令：改的測試最多、每個 Tab 都要寫等什麼。
+   - 照決定 3 做、不另外選的：走進別的 process 的 iframe 時原本有焦點的元素先 blur（Blink 的 `ClearFocusedElement()`），從子 frame 走出去時也清掉焦點；拿掉 `InputRouter` 的 `focus_advance_queue`、扣住的 ack。
 
 ## 待決定
 
 開始那一段時定、不改變上面的決定的：
 
-- 靠著焦點交接扣住輸入的測試有哪些、怎麼改成等焦點落地（第 3 段開始時）。
 - 名字和數值：automation 的「沒有回應」事件和讀帳的方法。
 
 ## 之後的可能

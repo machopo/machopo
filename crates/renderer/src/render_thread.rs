@@ -3174,8 +3174,10 @@ impl RenderThread {
                 from,
                 reverse,
             } => {
+                let answer =
+                    browser_request(&self.thread.process_to_browser, local_root, request_id);
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
-                    active.advance_focus(request_id, from, reverse);
+                    active.advance_focus(answer, from, reverse);
                 }
             }
             RendererMsg::PopupMenuClosed { id, result } => {
@@ -3845,11 +3847,11 @@ impl ActiveRoot<'_> {
 
     fn advance_focus(
         &mut self,
-        request_id: u64,
+        answer: Responder<BrowserSender>,
         from: protocol::renderer::AdvanceFocusFrom,
         reverse: bool,
     ) {
-        self.advance_focus_in_document(request_id, from, reverse);
+        self.advance_focus_in_document(answer, from, reverse);
     }
 
     fn handle_forwarded_input(
@@ -5543,7 +5545,7 @@ mod tests {
     /// What the browser asks of a local root that isn't here (gone as the
     /// request came) is answered by its failure, of the request's number:
     /// the browser stops waiting for a frame, an exact hit test, a
-    /// paste's end, WebDriver's answer.
+    /// paste's end, WebDriver's answer; a focus traversal goes on past it.
     #[test]
     fn the_browsers_requests_of_no_local_root_here_fail() {
         let (mut thread, from_renderer, _viz_rx) = make_test_thread();
@@ -5564,6 +5566,11 @@ mod tests {
                 token: protocol::input::ClipboardToken(74),
                 payload: None,
             },
+            RendererMsg::AdvanceFocus {
+                request_id: 76,
+                from: protocol::renderer::AdvanceFocusFrom::Parent,
+                reverse: false,
+            },
         ] {
             assert!(thread.handle_message(Some(gone), msg));
         }
@@ -5583,7 +5590,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(failed, [70, 71, 72, 73, 74, 75]);
+        assert_eq!(failed, [70, 71, 72, 73, 74, 76, 75]);
         shutdown_test_thread(thread);
     }
 

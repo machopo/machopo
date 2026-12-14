@@ -1116,13 +1116,15 @@ pub enum AdvanceOutcome {
     /// Focus landed on a local element in this local root.
     Landed,
     /// Traversal reached a visible remote `<iframe>` element (`owner`): the
-    /// browser should continue traversal into that child OOPIF. The current
-    /// local focused element is deliberately left blurred only once focus
-    /// actually lands in another frame (or the browser takes focus), so
-    /// probing an empty or crashed OOPIF never causes spurious blur/focus.
+    /// browser should continue traversal into that child OOPIF. The focused
+    /// element has been blurred first (Blink's `ClearFocusedElement()`), so
+    /// that what is typed before the focus lands there goes to no element;
+    /// an empty or crashed OOPIF it comes back from focuses the next one.
     RemoteFrame(dom::NodeId),
     /// Traversal ran past the end (or start, if `reverse`) of this local root
-    /// without finding a focusable element or remote `<iframe>`.
+    /// without finding a focusable element or remote `<iframe>`; in a child
+    /// frame's local root the focused element has been blurred, as for
+    /// `RemoteFrame`.
     Exited,
 }
 
@@ -1462,7 +1464,7 @@ fn advance<H: ScriptHost>(
 ) -> AdvanceOutcome {
     enum Pick {
         Local(NodeRoot),
-        Remote(dom::NodeId),
+        Remote(NodeRoot),
         None,
     }
     let pick = host.mutate(|cx| {
@@ -1489,15 +1491,43 @@ fn advance<H: ScriptHost>(
             .copied()
             .find(|&element| is_focusable_area(cx, element))
         {
-            Some(element) if cx.is_remote_frame(element) => Pick::Remote(cx.node_id(element)),
+            Some(element) if cx.is_remote_frame(element) => Pick::Remote(cx.root(element)),
             Some(element) => Pick::Local(cx.root(element)),
             None => Pick::None,
         }
     });
     let candidate = match pick {
         Pick::Local(candidate) => candidate,
-        Pick::Remote(owner) => return AdvanceOutcome::RemoteFrame(owner),
-        Pick::None => return AdvanceOutcome::Exited,
+        Pick::Remote(owner) => {
+            // Its listeners may take the iframe away (Blink checks its
+            // content frame again): then the next one is looked for, and
+            // with nothing focused now, no listener runs again.
+            if clear_focused_element(host, document) {
+                let still_remote = host.read(|cx| {
+                    let owner = owner.get(cx.gc);
+                    cx.is_connected(owner) && cx.is_remote_frame(owner)
+                });
+                if !still_remote {
+                    return advance(host, document, from, from_is_starting_point, reverse);
+                }
+            }
+            return AdvanceOutcome::RemoteFrame(host.read(|cx| cx.node_id(owner.get(cx.gc))));
+        }
+        Pick::None => {
+            // A child frame's local root (its top's frame is below a remote
+            // one) hands the traversal to its parent (Blink's, before
+            // `RemoteFrame::AdvanceFocus`); the main frame's keeps the
+            // focus for the browser, which takes it or wraps around (Blink
+            // clears it only for a browser that takes it).
+            let has_parent = host.read(|cx| {
+                cx.frame_of_document(document.get(cx.gc))
+                    .is_some_and(|frame| cx.frame_parent(frame).is_some())
+            });
+            if has_parent {
+                clear_focused_element(host, document);
+            }
+            return AdvanceOutcome::Exited;
+        }
     };
     // In its own document, a child frame's maybe.
     let document = host.mutate(|cx| {
@@ -1509,6 +1539,26 @@ fn advance<H: ScriptHost>(
     });
     focusing_steps(host, &document, Some(&candidate), Some(true));
     AdvanceOutcome::Landed
+}
+
+/// Blink's `Document::ClearFocusedElement()` in `top`'s focused frame, as
+/// sequential navigation leaves its local root (into a remote `<iframe>`,
+/// or past its end): the focused element is blurred, and the frame stays
+/// the focused one until the browser says otherwise. Whether there was
+/// one (and so listeners ran).
+fn clear_focused_element<H: ScriptHost>(host: &mut H, top: &NodeRoot) -> bool {
+    let frame = host.read(|cx| match cx.focused_frame_state(top.get(cx.gc)) {
+        FocusedFrameState::Local(frame) => Some(cx.root(frame)),
+        FocusedFrameState::Remote(_) | FocusedFrameState::Elsewhere => None,
+    });
+    let Some(frame) = frame else {
+        return false;
+    };
+    if focused_element(host, &frame).is_none() {
+        return false;
+    }
+    set_focused_element(host, &frame, None, None, SelectionOnFocus::Restore);
+    true
 }
 
 /// What a press of the mouse does to the focus (Blink's `MouseEventManager::

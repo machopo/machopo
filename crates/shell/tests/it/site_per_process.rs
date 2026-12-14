@@ -3563,7 +3563,13 @@ impl OopifDisplayHarness {
         self.view.key(&down);
         self.view.key(&up);
         self.view.set_modifiers(ModifiersState::empty());
-        self.wait_for(|view| view.web_contents().input_in_flight() == 0);
+        // A focus traversal into another process holds no input: what is
+        // typed next waits for it to land, as `Machopo.waitForInputHandled`
+        // does.
+        self.wait_for(|view| {
+            view.web_contents().input_in_flight() == 0
+                && !view.web_contents().focus_advance_pending()
+        });
     }
 
     fn press_scroll_key(&mut self, key: &str, shift: bool) {
@@ -4182,8 +4188,8 @@ fn oopif_automation_pipe_click_and_type_multi_process() {
 /// End-to-end cross-process Tab / Shift+Tab sequential focus traversal:
 /// `Omnibox <-> A (tabindex=1 -> a1) <-> empty OOPIF (pass-through) <->
 ///  tabindex=-1 OOPIF (skipped) <-> B (b1) <-> A-B-A grandchild A2 (a2in) <->
-///  B (b2) <-> A (a_last) <-> Omnibox`, plus deterministic `input_in_flight`
-/// typing right after `Tab` and skipping a crashed sad-frame OOPIF.
+///  B (b2) <-> A (a_last) <-> Omnibox`, plus typing once the `Tab` has
+/// landed and skipping a crashed sad-frame OOPIF.
 fn run_oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a(
     launcher: RendererLauncher,
 ) {
@@ -4294,7 +4300,7 @@ fn run_oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a(
     assert_eq!(h.eval_main("document.activeElement.id"), "a1");
 
     // Tab passes through empty OOPIF and skips tabindex=-1 OOPIF, landing on `b1` in B.
-    // Immediately type "hi" without any extra wait: `input_in_flight() == 0` guarantees B is focused!
+    // Type "hi" with no other wait: `press_tab` waited for the traversal to land in B.
     h.press_tab(false);
     assert_eq!(h.view.web_contents().focused_frame(), child_b);
     assert_eq!(h.eval_main("document.activeElement.id"), "f_b");
@@ -4420,6 +4426,47 @@ fn oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a_in_proces
 #[test]
 fn oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a_multi_process() {
     run_oopif_tab_traversal_omnibox_nested_empty_tabindex_crashed_and_a_b_a(multi_process());
+}
+
+/// Tab from the Omnibox into a page with nothing to focus but in an empty
+/// OOPIF: the traversal, handed into the OOPIF and back, is still the one
+/// from the Omnibox, and doesn't give the focus back to it (Blink's
+/// `AdvanceFocusInDocumentOrder` hands it to the browser only if it isn't
+/// the initial focus); the next Tab, from the page, does.
+#[test]
+fn tab_from_the_omnibox_through_an_empty_oopif_stays_in_the_page() {
+    let srv_empty = server(&[("/", Route::ok("text/html", "<!doctype html><p>empty</p>"))]);
+    let empty_url = srv_empty.url_for_host("empty.test", "/");
+    let srv_a = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<!doctype html><p>a</p><iframe src='{empty_url}'></iframe>"),
+        ),
+    )]);
+    let mut h = OopifDisplayHarness::start(multi_process(), Size::new(400, 300));
+    h.view.navigate(&srv_a.url_for_host("a.test", "/"));
+    h.wait_for(|view| {
+        let tree = view.web_contents().frame_tree();
+        tree.children(tree.root()).first().is_some_and(|&child| {
+            tree.url(child) == Some(empty_url.as_str()) && !tree.has_speculative(child)
+        }) && !view.web_contents().has_pending_subframe_loads()
+    });
+    h.sync_visual_state();
+
+    h.view.run(shell::browser_view::Command::FocusLocation);
+    assert!(h.view.omnibox().is_focused());
+    h.press_tab(false);
+    // A `TakeFocus` the traversal's end posted comes before this answer.
+    h.eval_main("0");
+    assert!(
+        !h.view.omnibox().is_focused(),
+        "the Omnibox's own traversal stays in the page"
+    );
+    h.press_tab(false);
+    h.wait_for(|view| view.omnibox().is_focused());
+
+    h.shutdown();
 }
 
 /// End-to-end 3-level cross-process keyboard scroll bubbling (`C -> B -> A`):

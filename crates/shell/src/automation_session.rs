@@ -539,8 +539,9 @@ pub struct AutomationSession {
     element_captures: HashSet<u64>,
     /// `Machopo.scrollIntoViewIfNeeded`s waiting for theirs.
     scrolls: HashMap<u64, (TabId, Reply)>,
-    /// `Machopo.waitForInputHandled`s, by tab.
-    input_handled: Vec<(TabId, Reply)>,
+    /// The input commands' answers (`Input.dispatchKeyEvent`,
+    /// `Input.dispatchMouseEvent`, `Machopo.waitForInputHandled`), by tab.
+    input_handled: Vec<InputWait>,
     /// Tabs whose latest keyboard input arrived via direct page injection
     /// (`Input.dispatchKeyEvent` or WebDriver `ElementSendKeys`, bypassing
     /// `BrowserView::key`): `TakeFocus` wraps within the page instead of
@@ -625,6 +626,29 @@ fn loading_failed(navigation_id: u64, error: &protocol::network::NetError) -> Va
         map.insert("blockedReason".into(), reason.into());
     }
     params
+}
+
+/// An input command waiting for its answer: once `tab` has no input in
+/// flight (the renderer has handled it, as Chrome's `Input.dispatch*Event`
+/// answer); and for `Machopo.waitForInputHandled` (`focus`), once a focus
+/// traversal its Tab started has also ended, as the browser doesn't hold
+/// the input typed meanwhile (the next goes to the frame it lands in).
+struct InputWait {
+    tab: TabId,
+    focus: bool,
+    reply: Reply,
+}
+
+impl InputWait {
+    fn done(&self, contents: &browser::WebContents) -> bool {
+        input_done(contents, self.focus)
+    }
+}
+
+/// `contents` has done with the input given it (and with a focus traversal,
+/// if `focus`).
+fn input_done(contents: &browser::WebContents, focus: bool) -> bool {
+    contents.input_in_flight() == 0 && (!focus || !contents.focus_advance_pending())
 }
 
 /// `Target.targetCrashed` for `target`, whose renderer ended as `exit`
@@ -1690,18 +1714,8 @@ impl AutomationSession {
             }
             // The view has counted it.
             RendererHostMsg::InputEventAck { .. } => {
-                if browser
-                    .view()
-                    .contents(tab)
-                    .is_some_and(|contents| contents.input_in_flight() == 0)
-                {
-                    let (done, waiting) = std::mem::take(&mut self.input_handled)
-                        .into_iter()
-                        .partition(|(of, _)| *of == tab);
-                    self.input_handled = waiting;
-                    for (_, reply) in done {
-                        reply.done();
-                    }
+                if let Some(contents) = browser.view().contents(tab) {
+                    self.input_waits_done(tab, contents);
                 }
             }
             RendererHostMsg::VisualStateReady { request_id, .. } => {
@@ -1840,9 +1854,9 @@ impl AutomationSession {
             .into_iter()
             .partition(|(of, id, _)| *of == tab && Some(*id) != keep_navigation);
         self.navigates = kept;
-        let (handled, kept) = std::mem::take(&mut self.input_handled)
+        let (handled, kept): (Vec<InputWait>, _) = std::mem::take(&mut self.input_handled)
             .into_iter()
-            .partition(|(of, _)| *of == tab);
+            .partition(|wait| wait.tab == tab);
         self.input_handled = kept;
         self.loaded.remove(&tab);
         let waiting = gone_by_id
@@ -1853,9 +1867,20 @@ impl AutomationSession {
                     .into_iter()
                     .map(|(_, _, reply): (_, _, Reply)| reply),
             )
-            .chain(handled.into_iter().map(|(_, reply): (_, Reply)| reply));
+            .chain(handled.into_iter().map(|wait| wait.reply));
         for reply in waiting {
             reply.answer(other());
+        }
+    }
+
+    /// Answers `tab`'s input commands that `contents` has done with.
+    fn input_waits_done(&mut self, tab: TabId, contents: &browser::WebContents) {
+        let (done, waiting): (Vec<InputWait>, _) = std::mem::take(&mut self.input_handled)
+            .into_iter()
+            .partition(|wait| wait.tab == tab && wait.done(contents));
+        self.input_handled = waiting;
+        for wait in done {
+            wait.reply.done();
         }
     }
 
@@ -2359,16 +2384,9 @@ impl AutomationSession {
             if !crashed {
                 self.forward_to_renderer(contents);
                 // Input that went to a renderer the tab's has replaced is
-                // no longer in flight, and no ack comes for it.
-                if contents.input_in_flight() == 0 {
-                    let (done, waiting) = std::mem::take(&mut self.input_handled)
-                        .into_iter()
-                        .partition(|(of, _)| *of == tab);
-                    self.input_handled = waiting;
-                    for (_, reply) in done {
-                        reply.done();
-                    }
-                }
+                // no longer in flight, and no ack comes for it; a focus
+                // traversal ends as the renderers say (or go).
+                self.input_waits_done(tab, contents);
             }
             let loader = contents.latest_navigation_id();
             let known = self.loaders.insert(tab, loader);
@@ -2450,12 +2468,12 @@ impl AutomationSession {
         // `window.close()`) will never receive an `InputEventAck` from the
         // closed tab: settle `Machopo.waitForInputHandled` cleanly before
         // failing remaining waits with `TARGET_CLOSED`.
-        let (done, waiting) = std::mem::take(&mut self.input_handled)
+        let (done, waiting): (Vec<InputWait>, _) = std::mem::take(&mut self.input_handled)
             .into_iter()
-            .partition(|(of, _)| !now.contains(of));
+            .partition(|wait| !now.contains(&wait.tab));
         self.input_handled = waiting;
-        for (_, reply) in done {
-            reply.done();
+        for wait in done {
+            wait.reply.done();
         }
         for gone in self.tabs.clone().iter().filter(|tab| !now.contains(tab)) {
             self.end_waits(*gone, None, TARGET_CLOSED, TARGET_CLOSED);
@@ -3339,10 +3357,15 @@ impl AutomationSession {
                     self.direct_key_tabs.insert(tab);
                 }
                 contents.forward_input_event(event);
-                if contents.input_in_flight() == 0 {
+                if input_done(contents, false) {
                     return Dispatched::Now(Ok(json!({})));
                 }
-                self.input_handled.push((tab, self.reply(client, command)));
+                let reply = self.reply(client, command);
+                self.input_handled.push(InputWait {
+                    tab,
+                    focus: false,
+                    reply,
+                });
                 Dispatched::Later
             }
             other => Dispatched::Now(Err(Error::new(
@@ -3430,10 +3453,15 @@ impl AutomationSession {
                 json!({ "cursor": crate::browser_view::cursor_name(browser.view().cursor()) }),
             )),
             Method::MachopoWaitForInputHandled => {
-                if contents.input_in_flight() == 0 {
+                if input_done(contents, true) {
                     return Dispatched::Now(Ok(json!({})));
                 }
-                self.input_handled.push((tab, self.reply(client, command)));
+                let reply = self.reply(client, command);
+                self.input_handled.push(InputWait {
+                    tab,
+                    focus: true,
+                    reply,
+                });
                 Dispatched::Later
             }
             // An automated check's query and scroll: WebDriver's work in
