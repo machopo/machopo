@@ -1547,11 +1547,13 @@ impl ActiveRoot<'_> {
         true
     }
 
-    /// The browser dropped navigation `id` of child frame `token`
-    /// (`NavigationDropped`): it no longer loads, and its parent's `load`
-    /// no longer waits for it, unless it asked for another since.
+    /// The browser dropped navigation `id` of frame `token`
+    /// (`NavigationDropped`, including HTTP 204/205 no-content responses): it
+    /// no longer loads, and if it is a child frame its parent's `load` no
+    /// longer waits for it (without firing `iframe.onload`), unless it asked
+    /// for another since.
     pub(super) fn navigation_dropped(&mut self, token: LocalFrameToken, id: u64) {
-        let Some(frame) = self.child_of_token(token) else {
+        let Some(frame) = self.frame_of_token(token) else {
             return;
         };
         if self
@@ -3888,6 +3890,7 @@ impl ActiveRoot<'_> {
     pub(super) fn set_viewport(&mut self) -> bool {
         let (viewport, dsf) = super::viewport(&self.root.visual_properties);
         let scrolling_disabled = self.root.visual_properties.scrolling_disabled;
+        let view_rect = self.root.view_screen_rect;
         let window = self.root.window_screen_rect;
         let screen_info = self.root.screen_info;
         let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) else {
@@ -3895,6 +3898,7 @@ impl ActiveRoot<'_> {
         };
         let changed = frame.set_viewport(viewport, dsf);
         frame.set_scrolling_disabled(scrolling_disabled);
+        frame.set_view_screen_rect(view_rect);
         frame.set_window_screen_rect(window);
         frame.set_screen_info(screen_info);
         let orientation_changed = frame.update_screen_orientation();

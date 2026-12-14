@@ -1468,6 +1468,10 @@ impl FrameTree {
             CrossOriginOpenerPolicy::UnsafeNone
         };
         let storage_key = StorageKey::of_frame(origin, ancestors.iter().copied());
+        let permissions_policy =
+            std::sync::Arc::new(self.permissions_policy(frame).cloned().unwrap_or_else(|| {
+                PermissionsPolicy::create_from_parent(None, &[], Vec::new(), origin.clone())
+            }));
         LoaderParams {
             isolation: self.isolation(),
             // Its embedder policy, the frame's document's as it is now: a
@@ -1476,6 +1480,8 @@ impl FrameTree {
                 opener_policy,
                 ..self.policy_container(frame)
             },
+            permissions_policy,
+            top_level_origin: top.is_tuple().then(|| top.clone()),
             origin: origin.clone(),
             storage_key,
             trusted: protocol::network::TrustedParams {
@@ -1657,6 +1663,12 @@ impl FrameTree {
     /// document.
     pub fn permissions_policy(&self, frame: FrameTreeNodeId) -> Option<&PermissionsPolicy> {
         self.node(frame).map(|node| &node.permissions_policy)
+    }
+
+    /// Top-level document's committed tuple origin, or `None` when opaque.
+    pub(crate) fn top_level_origin(&self) -> Option<url::Origin> {
+        self.node(self.root)
+            .and_then(|root| root.origin.is_tuple().then(|| root.origin.clone()))
     }
 
     /// What `frame`'s document is sandboxed by, as it last committed; none

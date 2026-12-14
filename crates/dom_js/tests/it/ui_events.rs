@@ -1038,3 +1038,201 @@ fn pointer_capture_lifecycle_errors_and_disconnect() {
         "1:NotFoundError"
     );
 }
+
+#[test]
+fn mouse_pointer_and_wheel_screen_coords_use_view_screen_rect() {
+    use dom_api::{EngineSettings, FrameLayout, MouseAction, MouseButton, MouseInput, WheelInput};
+    use gfx::{ElementBox, NodeId, PointF, RectF, SizeF, Viewport};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    struct OffsetLayout {
+        document: NodeId,
+        target: NodeId,
+        window_rect: Option<RectF>,
+        view_rect: Rc<Cell<Option<RectF>>>,
+    }
+
+    impl FrameLayout for OffsetLayout {
+        fn shows(&mut self, document: NodeId) -> bool {
+            document == self.document
+        }
+        fn update_style_and_layout(&mut self, _: &dom::Cx<'_, '_>) {}
+        fn element_box(&self, node: NodeId) -> Option<ElementBox> {
+            (node == self.target).then_some(ElementBox {
+                border_box: RectF::new(0.0, 0.0, 200.0, 200.0),
+                start: PointF::new(0.0, 0.0),
+                block: None,
+            })
+        }
+        fn client_rects(&self, _: NodeId) -> Vec<RectF> {
+            Vec::new()
+        }
+        fn viewport(&self) -> Viewport {
+            Viewport {
+                size: SizeF::new(780.0, 600.0),
+                device_scale_factor: 1.0,
+                scroll: PointF::new(0.0, 0.0),
+                content_size: SizeF::new(780.0, 600.0),
+            }
+        }
+        fn window_screen_rect(&self) -> Option<RectF> {
+            self.window_rect
+        }
+        fn view_screen_rect(&self) -> Option<RectF> {
+            self.view_rect.get()
+        }
+        fn computed_style<'gc>(
+            &self,
+            _: &dom::Cx<'_, 'gc>,
+            _: dom::NodeRef<'gc>,
+        ) -> Option<std::sync::Arc<computed_style::ComputedStyle>> {
+            None
+        }
+        fn element_at(&mut self, _: PointF) -> Option<NodeId> {
+            Some(self.target)
+        }
+        fn elements_at(&mut self, _: PointF) -> Vec<NodeId> {
+            vec![self.target]
+        }
+        fn scroll_to(&mut self, _: NodeId, _: NodeId, _: PointF) {}
+        fn scroll_into_view<'gc>(
+            &mut self,
+            _: &dom::Cx<'_, 'gc>,
+            _: dom::NodeRef<'gc>,
+            _: gfx::ScrollIntoViewParams,
+        ) {
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let top = engine.top_frame();
+    engine
+        .create_window(top, "https://example.test/", Instant::now())
+        .expect("a window");
+    crate::frames::run(
+        &mut engine,
+        "var log = []; \
+         const html = document.documentElement || document.appendChild(document.createElement('html')); \
+         const body = document.body || html.appendChild(document.createElement('body')); \
+         const div = document.createElement('div'); \
+         div.id = 'target'; \
+         body.appendChild(div); \
+         window.__seen = {}; \
+         for (const t of ['mousemove', 'mousedown', 'mouseup', 'click', 'contextmenu', \
+                          'pointermove', 'pointerdown', 'pointerup', 'wheel']) { \
+           div.addEventListener(t, e => { \
+             window.__seen[t] = [e.clientX, e.clientY, e.screenX, e.screenY].join(','); \
+           }); \
+         }",
+    );
+    let doc_id = engine.documents_in_tree_order()[0];
+    let div_id = engine.dom_and_layout().0.read(|cx| {
+        let d = cx.node_by_id(doc_id).unwrap();
+        let div = cx.element_by_id(d, "target").unwrap();
+        cx.node_id(div)
+    });
+    let view_rect = Rc::new(Cell::new(Some(RectF::new(120.0, 134.0, 780.0, 600.0))));
+    engine.set_layout(Box::new(OffsetLayout {
+        document: doc_id,
+        target: div_id,
+        window_rect: Some(RectF::new(100.0, 50.0, 800.0, 684.0)),
+        view_rect: Rc::clone(&view_rect),
+    }));
+
+    let eval = |engine: &mut crate::TestEngine, expr: &str| -> String {
+        crate::frames::run(engine, &format!("log = [String(({expr}))];"));
+        crate::frames::log(engine)
+    };
+    assert_eq!(
+        eval(&mut engine, "window.screenX + ',' + window.screenY"),
+        "100,50"
+    );
+
+    let send = |engine: &mut crate::TestEngine, action, buttons| {
+        engine.handle_mouse(&MouseInput {
+            action,
+            point: PointF::new(30.0, 40.0),
+            buttons,
+            modifiers: 0,
+        });
+    };
+    send(&mut engine, MouseAction::Move, 0);
+    send(
+        &mut engine,
+        MouseAction::Down {
+            button: MouseButton::Primary,
+            click_count: 1,
+        },
+        1,
+    );
+    send(
+        &mut engine,
+        MouseAction::Up {
+            button: MouseButton::Primary,
+            click_count: 1,
+        },
+        0,
+    );
+    send(
+        &mut engine,
+        MouseAction::Down {
+            button: MouseButton::Secondary,
+            click_count: 1,
+        },
+        2,
+    );
+    send(
+        &mut engine,
+        MouseAction::Up {
+            button: MouseButton::Secondary,
+            click_count: 1,
+        },
+        0,
+    );
+    engine.handle_wheel(&WheelInput {
+        point: PointF::new(30.0, 40.0),
+        delta: PointF::new(0.0, 12.0),
+        buttons: 0,
+        modifiers: 0,
+        cancelable: true,
+    });
+
+    for event in [
+        "mousemove",
+        "mousedown",
+        "mouseup",
+        "click",
+        "contextmenu",
+        "pointermove",
+        "pointerdown",
+        "pointerup",
+        "wheel",
+    ] {
+        assert_eq!(
+            eval(&mut engine, &format!("window.__seen['{event}']")),
+            "30,40,150,174",
+            "{event} must offset screenX/Y by view_screen_rect origin (120, 134)"
+        );
+    }
+
+    // Without a `view_screen_rect` (e.g., headless default), offset falls back to (0, 0).
+    view_rect.set(None);
+    send(&mut engine, MouseAction::Move, 0);
+    engine.handle_wheel(&WheelInput {
+        point: PointF::new(30.0, 40.0),
+        delta: PointF::new(0.0, 12.0),
+        buttons: 0,
+        modifiers: 0,
+        cancelable: true,
+    });
+    assert_eq!(
+        eval(&mut engine, "window.__seen['mousemove']"),
+        "30,40,30,40"
+    );
+    assert_eq!(eval(&mut engine, "window.__seen['wheel']"), "30,40,30,40");
+}

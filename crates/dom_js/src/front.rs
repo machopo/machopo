@@ -1962,6 +1962,110 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         self.rv().set(array.into());
     }
 
+    pub(crate) fn string_sequence_arg(&mut self, index: usize) -> Option<Vec<String>> {
+        let value = arg(self.args, index);
+        let scope = self.scope.scope();
+        let mut out = Vec::new();
+        crate::observable_array::for_each_item(scope, value, |scope, item| {
+            let item_str = item.to_string(scope)?;
+            out.push(item_str.to_rust_string_lossy(scope));
+            Some(())
+        })?;
+        Some(out)
+    }
+
+    pub(crate) fn finish_ua_brands(&mut self, brands: Vec<dom_api::typed::BrandVersion>) {
+        let this = self.args.this();
+        let scope = self.scope.scope();
+        let key_name = templates::string(scope, "machopo:ua-brands");
+        let key = v8::Private::for_api(scope, Some(key_name));
+        if let Some(cached) = this
+            .get_private(scope, key)
+            .and_then(|val| v8::Local::<v8::Array>::try_from(val).ok())
+        {
+            self.rv().set(cached.into());
+            return;
+        }
+        let array = build_ua_brand_list(scope, &brands);
+        array.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+        this.set_private(scope, key, array.into());
+        self.rv().set(array.into());
+    }
+
+    pub(crate) fn finish_ua_data_values(
+        &mut self,
+        values: dom_api::typed::UaDataValues,
+        as_promise: bool,
+    ) {
+        let scope = self.scope.scope();
+        let object = v8::Object::new(scope);
+        let brands = build_ua_brand_list(scope, &values.brands);
+        let key = templates::string(scope, "brands");
+        object.create_data_property(scope, key.into(), brands.into());
+        let key = templates::string(scope, "mobile");
+        let mobile = v8::Boolean::new(scope, values.mobile);
+        object.create_data_property(scope, key.into(), mobile.into());
+        let key = templates::string(scope, "platform");
+        let platform = templates::string(scope, &values.platform);
+        object.create_data_property(scope, key.into(), platform.into());
+
+        if let Some(arch) = &values.architecture {
+            let key = templates::string(scope, "architecture");
+            let val = templates::string(scope, arch);
+            object.create_data_property(scope, key.into(), val.into());
+        }
+        if let Some(bitness) = &values.bitness {
+            let key = templates::string(scope, "bitness");
+            let val = templates::string(scope, bitness);
+            object.create_data_property(scope, key.into(), val.into());
+        }
+        if let Some(form_factors) = &values.form_factors {
+            let items: Vec<v8::Local<'_, v8::Value>> = form_factors
+                .iter()
+                .map(|item| templates::string(scope, item).into())
+                .collect();
+            let arr = v8::Array::new_with_elements(scope, &items);
+            let key = templates::string(scope, "formFactors");
+            object.create_data_property(scope, key.into(), arr.into());
+        }
+        if let Some(full_list) = &values.full_version_list {
+            let arr = build_ua_brand_list(scope, full_list);
+            let key = templates::string(scope, "fullVersionList");
+            object.create_data_property(scope, key.into(), arr.into());
+        }
+        if let Some(model) = &values.model {
+            let key = templates::string(scope, "model");
+            let val = templates::string(scope, model);
+            object.create_data_property(scope, key.into(), val.into());
+        }
+        if let Some(platform_version) = &values.platform_version {
+            let key = templates::string(scope, "platformVersion");
+            let val = templates::string(scope, platform_version);
+            object.create_data_property(scope, key.into(), val.into());
+        }
+        if let Some(ua_full_version) = &values.ua_full_version {
+            let key = templates::string(scope, "uaFullVersion");
+            let val = templates::string(scope, ua_full_version);
+            object.create_data_property(scope, key.into(), val.into());
+        }
+        if let Some(wow64) = values.wow64 {
+            let key = templates::string(scope, "wow64");
+            let val = v8::Boolean::new(scope, wow64);
+            object.create_data_property(scope, key.into(), val.into());
+        }
+
+        if as_promise {
+            let Some(resolver) = v8::PromiseResolver::new(scope) else {
+                return;
+            };
+            resolver.resolve(scope, object.into());
+            let promise = resolver.get_promise(scope);
+            self.rv().set(promise.into());
+        } else {
+            self.rv().set(object.into());
+        }
+    }
+
     pub(crate) fn finish_dictionary(
         &mut self,
         members: Vec<(&'static str, dom_api::typed::DictValue)>,
@@ -2444,6 +2548,26 @@ pub(crate) fn construct_custom_element<'s>(
 }
 
 /// A dictionary's member's value made a JS value.
+fn build_ua_brand_list<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    brands: &[dom_api::typed::BrandVersion],
+) -> v8::Local<'s, v8::Array> {
+    let brand_key = templates::string(scope, "brand");
+    let version_key = templates::string(scope, "version");
+    let elements: Vec<v8::Local<'s, v8::Value>> = brands
+        .iter()
+        .map(|entry| {
+            let obj = v8::Object::new(scope);
+            let brand = templates::string(scope, &entry.brand);
+            let version = templates::string(scope, &entry.version);
+            obj.create_data_property(scope, brand_key.into(), brand.into());
+            obj.create_data_property(scope, version_key.into(), version.into());
+            obj.into()
+        })
+        .collect();
+    v8::Array::new_with_elements(scope, &elements)
+}
+
 fn dict_value<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: dom_api::typed::DictValue,
@@ -3874,6 +3998,7 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::GeolocationPositionError(error) => no_gc.wrap(cx.gc, wrapper, error),
         ObjectRef::WakeLock(wake_lock) => no_gc.wrap(cx.gc, wrapper, wake_lock),
         ObjectRef::Scheduling(scheduling) => no_gc.wrap(cx.gc, wrapper, scheduling),
+        ObjectRef::NavigatorUAData(data) => no_gc.wrap(cx.gc, wrapper, data),
         ObjectRef::Screen(screen) => no_gc.wrap(cx.gc, wrapper, screen),
         ObjectRef::BarProp(bar_prop) => no_gc.wrap(cx.gc, wrapper, bar_prop),
         ObjectRef::Storage(storage) => no_gc.wrap(cx.gc, wrapper, storage),

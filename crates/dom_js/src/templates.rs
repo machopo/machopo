@@ -2545,8 +2545,10 @@ mod tests {
             [
                 "Crypto.randomUUID",
                 "Crypto.subtle",
+                "Navigator.userAgentData",
                 "Navigator.wakeLock",
                 "PointerEvent.getCoalescedEvents",
+                "WorkerNavigator.userAgentData",
             ]
         );
     }

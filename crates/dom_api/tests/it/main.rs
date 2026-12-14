@@ -1761,6 +1761,7 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::Location(location) => location.erase(),
         ObjectRef::History(history) => history.erase(),
         ObjectRef::Navigator(navigator) => navigator.erase(),
+        ObjectRef::NavigatorUAData(ua) => ua.erase(),
         ObjectRef::UserActivation(activation) => activation.erase(),
         ObjectRef::Url(url) => url.erase(),
         ObjectRef::UrlSearchParams(params) => params.erase(),

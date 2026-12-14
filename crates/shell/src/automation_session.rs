@@ -1582,16 +1582,7 @@ impl AutomationSession {
                 }
             }
             RendererHostMsg::DidFinishLoad { navigation_id, .. } => {
-                let loaded = self.loaded.entry(tab).or_default();
-                *loaded = (*loaded).max(*navigation_id);
-                let loaded = *loaded;
-                let (done, waiting) = std::mem::take(&mut self.loads)
-                    .into_iter()
-                    .partition(|(of, id, _)| *of == tab && *id <= loaded);
-                self.loads = waiting;
-                for (_, _, reply) in done {
-                    reply.done();
-                }
+                self.finish_tab_load(tab, *navigation_id);
             }
             RendererHostMsg::DidCommitSameDocumentNavigation {
                 frame,
@@ -2059,8 +2050,9 @@ impl AutomationSession {
                         "frameId": frame_id,
                     }),
                 );
-                // Its response came: ready to commit.
-                if frame_id == main_frame_id {
+                // Its response came: ready to commit (204/205 abort instead and
+                // finish via `ContentsEvent::NavigationAbortedNoContent`).
+                if frame_id == main_frame_id && !matches!(head.status, 204 | 205) {
                     self.navigation_ready(tab, *navigation_id, None);
                 }
             }
@@ -2106,6 +2098,16 @@ impl AutomationSession {
                     loading_failed(*navigation_id, error),
                 );
             }
+            ContentsEvent::NavigationAbortedNoContent {
+                devtools_frame,
+                navigation_id,
+                ..
+            } => {
+                if devtools_frame.to_string() == main_frame_id {
+                    self.navigation_ready(tab, *navigation_id, Some("net::ERR_ABORTED".to_owned()));
+                    self.finish_tab_load(tab, *navigation_id);
+                }
+            }
             ContentsEvent::CspViolation { target, message } => {
                 let target_id = target.to_string();
                 let entry = BrowserLogEntry {
@@ -2134,6 +2136,21 @@ impl AutomationSession {
             is_download: false,
         };
         serde_json::to_value(result).unwrap_or_else(|_| json!({}))
+    }
+
+    /// `tab`'s navigation `navigation_id` finished loading (or aborted with
+    /// HTTP 204/205 no-content): unblock any `Machopo.waitForLoad` waiters.
+    fn finish_tab_load(&mut self, tab: TabId, navigation_id: u64) {
+        let loaded = self.loaded.entry(tab).or_default();
+        *loaded = (*loaded).max(navigation_id);
+        let loaded = *loaded;
+        let (done, waiting) = std::mem::take(&mut self.loads)
+            .into_iter()
+            .partition(|(of, id, _)| *of == tab && *id <= loaded);
+        self.loads = waiting;
+        for (_, _, reply) in done {
+            reply.done();
+        }
     }
 
     /// `tab`'s navigation `navigation_id` is about to commit (its document,

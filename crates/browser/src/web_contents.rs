@@ -150,6 +150,14 @@ pub enum ContentsEvent {
         navigation_id: u64,
         error: NetError,
     },
+    /// Navigation `navigation_id` of `frame` received HTTP `204 No Content` or
+    /// `205 Reset Content` and was aborted without committing (HTML §7.4.2.2,
+    /// Chromium's `NavigationRequest::OnResponseStarted` -> `net::ERR_ABORTED`).
+    NavigationAbortedNoContent {
+        frame: FrameTreeNodeId,
+        devtools_frame: DevToolsFrameToken,
+        navigation_id: u64,
+    },
     /// A `frame-ancestors` CSP violation detected by the browser against an
     /// ancestor whose DevTools target local root is `target`. Delivered
     /// directly from browser to DevTools rather than sent to the ancestor's
@@ -332,6 +340,9 @@ pub struct WebContents {
     /// In-flight interactive resize awaiting Viz surface activation
     /// (Chromium's `RenderWidgetHostImpl::visual_properties_ack_pending_`).
     resize_ack_pending: Option<PendingResizeAck>,
+    /// Where the web view viewport itself sits on the screen, CSS px
+    /// (`RendererMsg::UpdateScreenRects`, Blink's `Widget::view_screen_rect`).
+    view_screen_rect: Option<RectF>,
     /// The browser window's rect on the screen, CSS px, as the renderer
     /// was last told (`RenderWidgetHostImpl::SendScreenRects`); none yet.
     window_screen_rect: Option<RectF>,
@@ -1255,6 +1266,7 @@ impl WebContents {
             visual_properties,
             desired_resize: None,
             resize_ack_pending: None,
+            view_screen_rect: None,
             window_screen_rect: None,
             screen_info: None,
             committed_url: None,
@@ -1383,6 +1395,16 @@ impl WebContents {
         let initial_site_str = (!initial_site.is_opaque()).then(|| initial_site.serialize());
         let loader_params = crate::render_process_host::LoaderParams {
             origin: initial_committed.origin.clone(),
+            permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
+                None,
+                &[],
+                Vec::new(),
+                initial_committed.origin.clone(),
+            )),
+            top_level_origin: initial_committed
+                .origin
+                .is_tuple()
+                .then(|| initial_committed.origin.clone()),
             storage_key: site::StorageKey::of_frame(&initial_committed.origin, std::iter::empty()),
             trusted: protocol::network::TrustedParams {
                 site_for_cookies: initial_site_str.clone(),
@@ -1445,6 +1467,7 @@ impl WebContents {
             visual_properties,
             desired_resize: None,
             resize_ack_pending: None,
+            view_screen_rect: None,
             window_screen_rect: None,
             screen_info: None,
             committed_url: None,
@@ -3543,6 +3566,7 @@ impl WebContents {
         self.entries_heard.clear();
         if let Some(window_screen_rect) = self.window_screen_rect {
             self.main_handle().send(RendererMsg::UpdateScreenRects {
+                view_screen_rect: self.view_screen_rect.unwrap_or(window_screen_rect),
                 window_screen_rect,
                 screen_info: self.screen_info,
             });
@@ -3888,6 +3912,26 @@ impl WebContents {
                 ..LoadFlags::default()
             };
         }
+        let client_hints = if main_frame {
+            net::ClientHintContext::top_level()
+        } else {
+            let parent_policy = self
+                .frame_tree
+                .parent(frame)
+                .and_then(|parent| self.frame_tree.permissions_policy(parent))
+                .cloned()
+                .map(Arc::new);
+            net::ClientHintContext {
+                top_level_origin: self.frame_tree.top_level_origin(),
+                policy: match parent_policy {
+                    Some(parent) => net::ClientHintPolicy::ChildNavigation {
+                        parent,
+                        container: Arc::from(commit_params.container_policy()),
+                    },
+                    None => net::ClientHintPolicy::TopLevel,
+                },
+            }
+        };
         let has_begin = asked.begin.is_some();
         let navigation = NavigationRequest {
             id: navigation_id,
@@ -3963,9 +4007,12 @@ impl WebContents {
             );
             return;
         }
-        let load = self.partition.network().load_with_body(
+        let load = self.partition.network().load_with_options(
             request,
-            upload_body,
+            net::LoadOptions {
+                upload_body,
+                client_hints,
+            },
             net::AtRedirects::Wait,
             client,
         );
@@ -5049,6 +5096,7 @@ impl WebContents {
             });
         if let Some(window_screen_rect) = self.window_screen_rect {
             handle.send(RendererMsg::UpdateScreenRects {
+                view_screen_rect: self.view_screen_rect.unwrap_or(window_screen_rect),
                 window_screen_rect,
                 screen_info: self.screen_info,
             });
@@ -5415,6 +5463,7 @@ impl WebContents {
         );
         params.set_is_secure_context(document.policy_container.is_web_secure_context);
         loader_params.policy_container = document.policy_container;
+        loader_params.permissions_policy = Arc::new(permissions_policy.clone());
         let requested_label = crate::frame_tree::serialize_origin(&loader_params.origin);
         let loader = match hosts
             .host(&target_site)
@@ -5589,6 +5638,7 @@ impl WebContents {
             | ContentsEvent::BadMessage { .. }
             | ContentsEvent::NavigationStarted(_)
             | ContentsEvent::NavigationRefused { .. }
+            | ContentsEvent::NavigationAbortedNoContent { .. }
             | ContentsEvent::CspViolation { .. } => {}
         }
     }
@@ -5723,6 +5773,28 @@ impl WebContents {
         head: ResponseHead,
         mut body: ipc::data_pipe::Consumer,
     ) {
+        // HTML §7.4.2.2 / Chromium `NavigationRequest::OnResponseStarted`:
+        // HTTP 204 (No Content) and 205 (Reset Content) abort navigation
+        // without committing, preserving the current document and history.
+        if matches!(head.status, 204 | 205) {
+            let Some(navigation) = self.frame_tree.take_navigation(frame, navigation_id) else {
+                return;
+            };
+            drop(body);
+            self.controller.did_stop(navigation_id);
+            if let Some(begin) = &navigation.begin {
+                self.dropped(begin);
+            }
+            self.sync_remote_frame_loading();
+            if let Some(devtools_frame) = self.frame_tree.devtools_token(frame) {
+                self.post(ContentsEvent::NavigationAbortedNoContent {
+                    frame,
+                    devtools_frame,
+                    navigation_id,
+                });
+            }
+            return;
+        }
         let post = self.poster();
         let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) else {
             return;
@@ -6632,22 +6704,29 @@ impl WebContents {
     }
 
     /// `RenderWidgetHostImpl::SendScreenRects`: tells every live local root
-    /// where the browser window is on the screen and how big (CSS px), along
-    /// with hosting monitor metrics, if either changed.
+    /// where the web view (`view_screen_rect`) and browser window
+    /// (`window_screen_rect`) are on the screen and how big (CSS px), along
+    /// with hosting monitor metrics, if any changed.
     pub fn set_window_screen_rect(
         &mut self,
+        view_screen_rect: RectF,
         window_screen_rect: RectF,
         screen_info: Option<protocol::renderer::ScreenInfo>,
     ) {
         let screen_info = screen_info.map(protocol::renderer::ScreenInfo::sanitized);
-        if self.window_screen_rect == Some(window_screen_rect) && self.screen_info == screen_info {
+        if self.view_screen_rect == Some(view_screen_rect)
+            && self.window_screen_rect == Some(window_screen_rect)
+            && self.screen_info == screen_info
+        {
             return;
         }
+        self.view_screen_rect = Some(view_screen_rect);
         self.window_screen_rect = Some(window_screen_rect);
         self.screen_info = screen_info;
         for host in self.frame_tree.distinct_local_roots() {
             if !host.crashed {
                 host.handle.send(RendererMsg::UpdateScreenRects {
+                    view_screen_rect,
                     window_screen_rect,
                     screen_info,
                 });

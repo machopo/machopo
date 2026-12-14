@@ -1344,11 +1344,12 @@ pub enum RendererMsg {
     /// local subtree after an ancestor frame called `window.stop()`. Must not
     /// echo `RendererHostMsg::StopLoading` back to the browser.
     StopFrameLoading { frame: crate::LocalFrameToken },
-    /// `blink.mojom.Widget::UpdateScreenRects`: where the browser window
-    /// is on the screen and how big, CSS px (Chromium's
-    /// `window_screen_rect`, in DIPs), paired with compact display metrics
-    /// for `window.screen` when a platform monitor is available.
+    /// `blink.mojom.Widget::UpdateScreenRects`: where the web view
+    /// (`view_screen_rect`) and browser window (`window_screen_rect`) are on
+    /// the screen and how big, in CSS px / DIPs, paired with compact display
+    /// metrics for `window.screen` when a platform monitor is available.
     UpdateScreenRects {
+        view_screen_rect: RectF,
         window_screen_rect: RectF,
         screen_info: Option<ScreenInfo>,
     },

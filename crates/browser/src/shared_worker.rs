@@ -342,7 +342,18 @@ impl SharedWorkerService {
             );
             None
         } else {
-            Some(network.fetch(resource_request, post_result))
+            let client_hints = net::ClientHintContext {
+                top_level_origin: owner_params.top_level_origin.clone(),
+                policy: net::ClientHintPolicy::Document(owner_params.permissions_policy.clone()),
+            };
+            Some(network.fetch_with_options(
+                resource_request,
+                net::LoadOptions {
+                    upload_body: None,
+                    client_hints,
+                },
+                post_result,
+            ))
         };
 
         if let Some(key) = &share_key {
@@ -501,6 +512,13 @@ impl SharedWorkerService {
         worker_trusted.embedder_policy = embedder_policy;
         worker_trusted.referrer_policy = referrer_policy;
         let worker_params = LoaderParams {
+            permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
+                None,
+                &[],
+                Vec::new(),
+                worker_origin.clone(),
+            )),
+            top_level_origin: worker_origin.is_tuple().then(|| worker_origin.clone()),
             origin: worker_origin.clone(),
             storage_key: worker_storage_key,
             trusted: worker_trusted,
@@ -1024,6 +1042,13 @@ mod tests {
                 .unwrap();
             let loader = rph
                 .register_loader(LoaderParams {
+                    permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
+                        None,
+                        &[],
+                        Vec::new(),
+                        parsed.clone(),
+                    )),
+                    top_level_origin: top.is_tuple().then(|| top.clone()),
                     origin: parsed,
                     storage_key,
                     trusted: TrustedParams::default(),

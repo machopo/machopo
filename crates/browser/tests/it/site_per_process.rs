@@ -4809,3 +4809,103 @@ fn compromised_oopif_child_cannot_mutate_own_policy_srcdoc_or_detach_itself() {
 
     tab.shutdown();
 }
+
+/// Cross-site OOPIF navigations returning HTTP `204` or `205` keep the
+/// existing OOPIF document alive and clear remote-frame loading so the parent
+/// page's `load` event and subframe-load bookkeeping never hang.
+#[test]
+fn oopif_http_204_and_205_preserve_document_and_unblock_parent_load() {
+    let server_b = server(&[
+        (
+            "/child",
+            Route::ok(
+                "text/html",
+                "<!doctype html><p id=who>child-v1</p><script>window.__tag='kept';</script>",
+            ),
+        ),
+        ("/204", Route::new(204, b"")),
+        ("/205", Route::new(205, b"")),
+    ]);
+    let child_url = server_b.url_for_host("b.test", "/child");
+    let no_content_url = server_b.url_for_host("b.test", "/204");
+    let reset_content_url = server_b.url_for_host("b.test", "/205");
+    let host_html = format!(
+        "<!doctype html><script>\
+           window.__frameLoads = 0;\
+           window.__parentLoaded = false;\
+           window.addEventListener('load', () => {{ window.__parentLoaded = true; }});\
+         </script>\
+         <iframe name=init204 src='{no_content_url}' onload='window.__frameLoads++'></iframe>\
+         <iframe name=sub src='{child_url}'></iframe>"
+    );
+    let server_a = server(&[("/", Route::ok("text/html", host_html))]);
+    let host_url = server_a.url_for_host("a.test", "/");
+
+    let mut tab = OopifTab::start(in_process_launcher());
+    tab.navigate(host_url);
+
+    // Parent `load` fires despite `init204` targeting cross-site `/204`, and
+    // `sub` commits in its own cross-site OOPIF renderer.
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root()).len() == 2
+            && tree
+                .children(tree.root())
+                .iter()
+                .any(|&f| tree.url(f) == Some(child_url.as_str()) && !tree.has_speculative(f))
+            && !tab.contents.has_pending_subframe_loads()
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    while tab.eval_main("window.__parentLoaded === true") != json!(true) {
+        assert!(Instant::now() < deadline, "parent load never fired");
+        let _ = tab.step(Duration::from_millis(20));
+    }
+    assert_eq!(tab.eval_main("window.__frameLoads"), json!(0));
+
+    let root = tab.contents.frame_tree().root();
+    let r_a = tab.contents.frame_tree().renderer_id(root).unwrap();
+    let sub = tab
+        .contents
+        .frame_tree()
+        .children(root)
+        .iter()
+        .copied()
+        .find(|&f| tab.contents.frame_tree().url(f) == Some(child_url.as_str()))
+        .expect("committed OOPIF child");
+    let r_b = tab.contents.frame_tree().renderer_id(sub).unwrap();
+    assert_ne!(r_a, r_b, "subframe must be an OOPIF");
+
+    // Navigate the already-committed OOPIF to `/204` and `/205` from parent:
+    // both abort without replacing `child-v1`, and `has_pending_subframe_loads()`
+    // returns to false via `sync_remote_frame_loading()`.
+    for (url, path) in [(&no_content_url, "/204"), (&reset_content_url, "/205")] {
+        let before = server_b
+            .requests()
+            .into_iter()
+            .filter(|r| r.target == path)
+            .count();
+        tab.eval_main(&format!(
+            "document.querySelector('[name=sub]').src = '{url}'; 0"
+        ));
+        tab.wait_for(|tab| {
+            let count = server_b
+                .requests()
+                .into_iter()
+                .filter(|r| r.target == path)
+                .count();
+            count > before && !tab.contents.has_pending_subframe_loads()
+        });
+        assert_eq!(
+            tab.contents.frame_tree().url(sub),
+            Some(child_url.as_str()),
+            "OOPIF URL must stay at /child after {path}"
+        );
+        assert_eq!(
+            tab.contents.frame_tree().renderer_id(sub),
+            Some(r_b),
+            "OOPIF renderer must stay alive after {path}"
+        );
+    }
+
+    tab.shutdown();
+}

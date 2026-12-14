@@ -353,6 +353,7 @@ pub enum ObjectRef<'gc> {
     GeolocationPositionError(Gc<'gc, crate::GeolocationPositionError>),
     WakeLock(Gc<'gc, crate::WakeLock>),
     Scheduling(Gc<'gc, crate::Scheduling>),
+    NavigatorUAData(Gc<'gc, crate::NavigatorUAData>),
     Screen(Gc<'gc, crate::Screen>),
     BarProp(Gc<'gc, crate::BarProp>),
     Storage(Gc<'gc, crate::Storage>),
@@ -447,6 +448,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::GeolocationPositionError(object) => object.erase(),
             Self::WakeLock(object) => object.erase(),
             Self::Scheduling(object) => object.erase(),
+            Self::NavigatorUAData(object) => object.erase(),
             Self::Screen(object) => object.erase(),
             Self::BarProp(object) => object.erase(),
             Self::Storage(object) => object.erase(),
@@ -666,6 +668,12 @@ impl<'gc> From<Gc<'gc, crate::WakeLock>> for ObjectRef<'gc> {
 impl<'gc> From<Gc<'gc, crate::Scheduling>> for ObjectRef<'gc> {
     fn from(object: Gc<'gc, crate::Scheduling>) -> Self {
         Self::Scheduling(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::NavigatorUAData>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::NavigatorUAData>) -> Self {
+        Self::NavigatorUAData(object)
     }
 }
 
@@ -1072,6 +1080,7 @@ pub enum ObjectRoot {
     GeolocationPositionError(Persistent<crate::GeolocationPositionError>),
     WakeLock(Persistent<crate::WakeLock>),
     Scheduling(Persistent<crate::Scheduling>),
+    NavigatorUAData(Persistent<crate::NavigatorUAData>),
     Screen(Persistent<crate::Screen>),
     BarProp(Persistent<crate::BarProp>),
     Storage(Persistent<crate::Storage>),
@@ -1167,6 +1176,7 @@ impl ObjectRoot {
             }
             Self::WakeLock(root) => ObjectRef::WakeLock(root.get(cx)),
             Self::Scheduling(root) => ObjectRef::Scheduling(root.get(cx)),
+            Self::NavigatorUAData(root) => ObjectRef::NavigatorUAData(root.get(cx)),
             Self::Screen(root) => ObjectRef::Screen(root.get(cx)),
             Self::BarProp(root) => ObjectRef::BarProp(root.get(cx)),
             Self::Storage(root) => ObjectRef::Storage(root.get(cx)),
@@ -2477,6 +2487,7 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::WakeLock(wake_lock) => self.wake_lock_wrapper_edge(wake_lock),
             ObjectRef::Scheduling(scheduling) => self.scheduling_wrapper_edge(scheduling),
+            ObjectRef::NavigatorUAData(data) => self.user_agent_data_wrapper_edge(data),
             ObjectRef::Screen(screen) => self.screen_wrapper_edge(screen),
             ObjectRef::BarProp(bar_prop) => self.bar_prop_wrapper_edge(bar_prop),
             ObjectRef::Storage(storage) => self.storage_wrapper_edge(storage),
@@ -2616,6 +2627,9 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::Scheduling(scheduling) => {
                 ObjectRoot::Scheduling(Persistent::new(self.gc, scheduling))
+            }
+            ObjectRef::NavigatorUAData(data) => {
+                ObjectRoot::NavigatorUAData(Persistent::new(self.gc, data))
             }
             ObjectRef::Screen(screen) => ObjectRoot::Screen(Persistent::new(self.gc, screen)),
             ObjectRef::BarProp(bar_prop) => ObjectRoot::BarProp(Persistent::new(self.gc, bar_prop)),

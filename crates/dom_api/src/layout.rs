@@ -281,6 +281,14 @@ pub trait FrameLayout: Any {
     /// browser window.
     fn window_screen_rect(&self) -> Option<RectF>;
 
+    /// Where the web view viewport itself sits on the screen, CSS px
+    /// (`RendererMsg::UpdateScreenRects`, Blink's `Widget::view_screen_rect`):
+    /// includes window chrome offsets (tab strip, toolbar, sidebar) so
+    /// `MouseEvent.screenX/Y` reflect screen coordinates. None by default.
+    fn view_screen_rect(&self) -> Option<RectF> {
+        None
+    }
+
     /// Hosting monitor bounds (CSS px) and color depth excluding alpha
     /// (`RendererMsg::UpdateScreenRects`, Blink's `display::ScreenInfo`), if
     /// supplied by the browser. None by default (for layouts without a display).

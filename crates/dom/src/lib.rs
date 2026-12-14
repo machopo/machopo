@@ -254,7 +254,7 @@ pub use message::{
 };
 pub use message_pipe::{PortEnd, PortWaker};
 pub use mutation::{MutationKind, MutationObserver, MutationRecord, ObserveOptions};
-pub use navigator::{Navigator, Scheduling, UserActivation};
+pub use navigator::{Navigator, NavigatorUAData, Scheduling, UserActivation};
 pub use numbers::{number_to_string, parse_float, parse_non_negative};
 pub use page::Page;
 pub use performance::{

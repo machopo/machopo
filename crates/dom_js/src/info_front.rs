@@ -1735,6 +1735,18 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.finish_numbers(numbers));
     }
 
+    fn string_sequence_arg(&mut self, index: usize) -> Option<Vec<String>> {
+        self.with_scoped(|scoped| scoped.string_sequence_arg(index))
+    }
+
+    fn finish_ua_brands(&mut self, brands: Vec<dom_api::typed::BrandVersion>) {
+        self.with_scoped(|scoped| scoped.finish_ua_brands(brands));
+    }
+
+    fn finish_ua_data_values(&mut self, values: dom_api::typed::UaDataValues, as_promise: bool) {
+        self.with_scoped(|scoped| scoped.finish_ua_data_values(values, as_promise));
+    }
+
     fn finish_dictionary(&mut self, members: Vec<(&'static str, dom_api::typed::DictValue)>) {
         self.with_scoped(|scoped| scoped.finish_dictionary(members));
     }

@@ -21,6 +21,7 @@ pub struct Navigator {
     /// Its `userActivation`, `geolocation`, `wakeLock`, `scheduling` and
     /// `connection`, once asked for.
     user_activation: Member<UserActivation>,
+    user_agent_data: Member<NavigatorUAData>,
     pub(crate) geolocation: Member<crate::Geolocation>,
     pub(crate) wake_lock: Member<crate::WakeLock>,
     scheduling: Member<Scheduling>,
@@ -37,6 +38,15 @@ pub struct UserActivation {
 #[derive(GcObject)]
 pub struct Scheduling {
     window: Member<Window>,
+    wrapper: JsEdge,
+}
+
+/// A navigator's `userAgentData` (WICG UA-CH, Blink's `NavigatorUAData`):
+/// shared by `Window`'s `Navigator` and `WorkerNavigator`, lazily allocated
+/// for `[SameObject]` identity.
+#[derive(GcObject)]
+pub struct NavigatorUAData {
+    navigator: Member<Navigator>,
     wrapper: JsEdge,
 }
 
@@ -74,6 +84,7 @@ impl<'gc> Cx<'_, 'gc> {
                 window: Some(window),
                 worker: None,
                 user_activation: None,
+                user_agent_data: None,
                 geolocation: None,
                 wake_lock: None,
                 scheduling: None,
@@ -96,6 +107,7 @@ impl<'gc> Cx<'_, 'gc> {
                 window: None,
                 worker: Some(global),
                 user_activation: None,
+                user_agent_data: None,
                 geolocation: None,
                 wake_lock: None,
                 scheduling: None,
@@ -145,6 +157,35 @@ impl<'gc> Cx<'_, 'gc> {
             .window
             .get(self.gc)
             .expect("a user activation's window")
+    }
+
+    /// `navigator`'s `userAgentData`, the same each time.
+    pub fn navigator_user_agent_data(
+        &self,
+        navigator: Gc<'gc, Navigator>,
+    ) -> Gc<'gc, NavigatorUAData> {
+        if let Some(data) = navigator.user_agent_data.get(self.gc) {
+            return data;
+        }
+        let data = self.gc.alloc_in(
+            &sites::OTHER,
+            NavigatorUADataInit {
+                navigator: Some(navigator),
+                wrapper: (),
+            },
+        );
+        navigator.user_agent_data.set(self.gc, Some(data));
+        data
+    }
+
+    /// The window whose navigator owns `data`; none for a worker's.
+    pub fn user_agent_data_window(
+        &self,
+        data: Gc<'gc, NavigatorUAData>,
+    ) -> Option<Gc<'gc, Window>> {
+        data.navigator
+            .get(self.gc)
+            .and_then(|navigator| navigator.window.get(self.gc))
     }
 
     /// `navigator`'s `scheduling`, the same each time.
@@ -212,5 +253,12 @@ impl<'gc> Cx<'_, 'gc> {
         activation: Gc<'gc, UserActivation>,
     ) -> &'gc JsEdge {
         &activation.into_ref().wrapper
+    }
+
+    pub(crate) fn user_agent_data_wrapper_edge(
+        &self,
+        data: Gc<'gc, NavigatorUAData>,
+    ) -> &'gc JsEdge {
+        &data.into_ref().wrapper
     }
 }

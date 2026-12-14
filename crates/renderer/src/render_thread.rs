@@ -712,6 +712,7 @@ struct LocalRootWidget {
     /// document's frame takes it: the frame's from then on.
     widget: Option<FrameWidget>,
     visual_properties: VisualProperties,
+    view_screen_rect: Option<RectF>,
     window_screen_rect: Option<RectF>,
     screen_info: Option<protocol::renderer::ScreenInfo>,
     /// Whether this local root's compositor widget is hidden (draws no frames).
@@ -1735,6 +1736,7 @@ impl RenderThread {
             to_browser: bound,
             widget,
             visual_properties: VisualProperties::default(),
+            view_screen_rect: None,
             window_screen_rect: None,
             screen_info: None,
             hidden: false,
@@ -1986,6 +1988,7 @@ impl RenderThread {
                 to_browser: opened.to_browser,
                 widget,
                 visual_properties: VisualProperties::default(),
+                view_screen_rect: None,
                 window_screen_rect: None,
                 screen_info: None,
                 hidden: false,
@@ -2910,10 +2913,12 @@ impl RenderThread {
                 }
             }
             RendererMsg::UpdateScreenRects {
+                view_screen_rect,
                 window_screen_rect,
                 screen_info,
             } => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.root.view_screen_rect = Some(view_screen_rect);
                     active.root.window_screen_rect = Some(window_screen_rect);
                     active.root.screen_info =
                         screen_info.map(protocol::renderer::ScreenInfo::sanitized);

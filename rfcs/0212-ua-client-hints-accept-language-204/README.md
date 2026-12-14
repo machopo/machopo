@@ -6,7 +6,7 @@
 
 ## 摘要
 
-在 [RFC 0210](../0210-permissions-policy/README.md) 的 RFC 8941 Structured Headers 與 Permissions Policy 底座上，以純 safe Rust、零新外部 crate、零新增 `legacy_unbounded` 補齊現代網站（含 Google 帳戶登入等）與規範依賴的四塊基礎能力：（1）完整的 User-Agent Client Hints——HTTP 低熵／高熵 `Sec-CH-UA*` 標頭、`NetworkContext` 有界記憶體 `Accept-CH` 表、透過 `PermissionsPolicyFeature` 註冊全部 11 個 `ch-ua*` 實現原生 HTTP `Permissions-Policy` 與 `<iframe allow>` 跨源委派，以及 `[SecureContext]` 僅對 JS 暴露的 `navigator.userAgentData`（`Window`、`DedicatedWorker`、`SharedWorker`）；（2）HTTP `Accept-Language` 請求標頭與 `navigator.language(s)` 單一來源對齊；（3）HTTP `204`／`205` 導覽保留原文件與歷史紀錄、不卡住父文件 `load` 與自動化等待；（4）以 `UpdateScreenRects.view_screen_rect` 純 safe 修正 `MouseEvent`／`PointerEvent`／`WheelEvent` 的 `screenX`／`screenY`。
+在 [RFC 0210](../0210-permissions-policy/README.md) 的 RFC 8941 Structured Headers 與 Permissions Policy 底座上，以純 safe Rust、零新外部 crate、零新增 `legacy_unbounded` 補齊現代網站（含 Google 帳戶登入等）與規範依賴的四塊基礎能力：（1）完整的 User-Agent Client Hints——HTTP 低熵／高熵 `Sec-CH-UA*` 標頭、`NetworkContext` 有界記憶體 `Accept-CH` 表、透過 `PermissionsPolicyFeature` 註冊 11 個 HTTP `ch-ua*` 與 JS 端 `ch-ua-high-entropy-values`（共 12 個）實現原生 HTTP `Permissions-Policy` 與 `<iframe allow>` 跨源委派，以及 `[SecureContext]` 僅對 JS 暴露的 `navigator.userAgentData`（`Window`、`DedicatedWorker`、`SharedWorker`）；（2）HTTP `Accept-Language` 請求標頭與 `navigator.language(s)` 單一來源對齊；（3）HTTP `204`／`205` 導覽保留原文件與歷史紀錄、複用既有 `RendererMsg::NavigationDropped` 與 `RemoteFrameLoading(false)` 不卡住父文件 `load` 與自動化等待；（4）以 `UpdateScreenRects.view_screen_rect` 純 safe 修正 `MouseEvent`／`PointerEvent`／`WheelEvent` 的 `screenX`／`screenY`。
 
 ## 動機
 
@@ -20,10 +20,10 @@
 
 ### 目標
 
-1. 在 `crates/site` 建立單一來源的 `user_agent` 模組（Chrome 里程碑常數、`UserAgentMetadata`、Chromium GREASE `GenerateBrandVersionList`、11 個 UA Client Hint 標頭定義與 RFC 8941 序列化／`Accept-CH` 解析、`Accept-Language` q-value 格式化器），並在 `PermissionsPolicyFeature` 註冊全部 11 個 `ch-ua*` feature（3 低熵預設 `*`、8 高熵預設 `self`）。
-2. 在 `crates/net` 新增有界記憶體 `AcceptChStore`（`MAX_ACCEPT_CH_ORIGINS = 1_024` LRU，`u16` 位元遮罩），由 Browser 透過內部 `LoaderParams`／`TrustedParams` 傳遞 `Arc<PermissionsPolicy>` 與 `top_level_origin`（零新增 IPC wire 欄位），於 `url_loader.rs` 逐跳（含 redirect）附掛 `Accept-Language` 與符合可信網址／`Accept-CH`／`PermissionsPolicy` 規則的 `Sec-CH-UA*` 標頭，不觸發 CORS preflight 並自動支援 HTTP Cache `Vary`。
-3. 在 `crates/dom`、`crates/dom_api`、`crates/dom_js` 實作 `[SecureContext]` 僅對 JS 暴露的 `NavigatorUAData`（`Window`、`DedicatedWorker`、`SharedWorker`，不擴充 `dom_wasm` WIT），提供 `brands`、`mobile`、`platform`、`toJSON()` 與 `getHighEntropyValues(hints)`。
-4. 在 `crates/browser`、`crates/protocol`、`crates/renderer`、`crates/shell` 實作完整的 HTTP `204`／`205` 導覽不 commit 語義（保留原文件與歷史紀錄、還原 `visible_url()`、新增固定 25-byte `RendererMsg::AbortNavigation` 解除同行程子 frame 對父頁 `load` 的阻塞、跨行程同步 `RemoteFrameLoading(false)`、自動化 `Page.navigate`／`Machopo.waitForLoad` 正常結束）。
+1. 在 `crates/site` 建立單一來源的 `user_agent` 模組（Chrome 里程碑常數、`UserAgentMetadata`、Chromium GREASE `GenerateBrandVersionList`、11 個 UA Client Hint 標頭定義與 RFC 8941 序列化／`Accept-CH` 解析、`Accept-Language` q-value 格式化器），並在 `PermissionsPolicyFeature` 註冊 11 個 HTTP `ch-ua*`（3 低熵預設 `*`、8 高熵預設 `self`）與 JS 閘控 `ch-ua-high-entropy-values`（預設 `*`）。
+2. 在 `crates/net` 新增有界記憶體 `AcceptChStore`（`MAX_ACCEPT_CH_ORIGINS = 1_024` LRU，`u16` 位元遮罩），由 Browser 透過內部 `LoaderParams` 與 `net::LoadOptions` 傳遞 `ClientHintContext`（零改動 `protocol::network`、零新增 IPC wire 欄位），於 `url_loader.rs` 逐跳（含 redirect）附掛 `Accept-Language` 與符合可信網址／`Accept-CH`／`PermissionsPolicy` 規則的 `Sec-CH-UA*` 標頭，不觸發 CORS preflight 並自動支援 HTTP Cache `Vary`。
+3. 在 `crates/dom`、`crates/dom_api`、`crates/dom_js` 實作 `[SecureContext]` 僅對 JS 暴露的 `NavigatorUAData`（`Window`、`DedicatedWorker`、`SharedWorker`，不擴充 `dom_wasm` WIT），提供 `brands`、`mobile`、`platform`、`toJSON()` 與受 `ch-ua-high-entropy-values` 閘控之 `getHighEntropyValues(hints)`。
+4. 在 `crates/browser`、`crates/renderer`、`crates/shell` 實作完整的 HTTP `204`／`205` 導覽不 commit 語義（保留原文件與歷史紀錄、還原 `visible_url()`、複用既有 `RendererMsg::NavigationDropped` 解除同行程子 frame 與主框架 pending 導覽並解除父頁 `load` 阻塞、跨行程同步 `RemoteFrameLoading(false)`、自動化 `Page.navigate`／`Machopo.waitForLoad` 正常結束，零新增 IPC 訊息變體）。
 5. 擴充 `RendererMsg::UpdateScreenRects` 帶入固定 16-byte `view_screen_rect: RectF`（對齊 Chromium `Widget::UpdateScreenRects`），由 `shell` 計算網頁內容區螢幕座標，於 `dom_api::input` 輸出真實 `MouseEvent`／`PointerEvent`／`WheelEvent` 的 `screenX`／`screenY`。
 
 ### 不在範圍內
@@ -73,7 +73,7 @@
   - `format_accept_language(languages: &[&str]) -> String`：依 Chromium `HttpUtil::GenerateAcceptLanguageHeader` 產生 q-value 字串（預設 `["en-US", "en"]` → `"en-US,en;q=0.9"`）。
   - `UserAgentMetadata::format_header(hint: ClientHint) -> String`：輸出符合 RFC 8941 語法的標頭值（如 `"\"Chromium\";v=\"152\", ..."`、`?0`、`"Windows"`、`"Desktop"`）。
 - 擴充 `crates/site/src/permissions_policy.rs`：
-  - 於 `PermissionsPolicyFeature` 新增 `ChUa = 4` 至 `ChUaFormFactors = 14` 共 11 個變體（`ChUa`/`ChUaMobile`/`ChUaPlatform` 為 `DefaultAllowlist::All`，其餘 8 個高熵為 `DefaultAllowlist::SelfOnly`），同步更新 `ALL`、`ALL_BITS`、`name()`、`from_name()`、`from_ascii_case_insensitive()`、`from_u8()`、`default_allowlist()`。
+  - 於 `PermissionsPolicyFeature` 新增 `ChUa = 4` 至 `ChUaFormFactors = 14`（11 個 HTTP Client Hints；`ChUa`/`ChUaMobile`/`ChUaPlatform` 為 `DefaultAllowlist::All`，其餘 8 個高熵為 `DefaultAllowlist::SelfOnly`），以及第 2 階段連同 `NavigatorUAData` 註冊的 `ChUaHighEntropyValues = 15`（`"ch-ua-high-entropy-values"`，`DefaultAllowlist::All`），總計 16 個 feature（`ALL_BITS = 0xFFFF`），同步更新 `ALL`、`ALL_BITS`、`name()`、`from_name()`、`from_ascii_case_insensitive()`、`from_u8()`、`default_allowlist()`。
 
 ### 2. 有界 `AcceptChStore`、Per-Hop 附掛與 Browser 委派接線（`crates/net`、`crates/browser`）
 
@@ -82,9 +82,9 @@
     - 容量上限 `MAX_ACCEPT_CH_ORIGINS: usize = 1_024`（LRU 淘汰；每筆只存 `(url::Origin, ClientHintMask)`，總記憶體 < 128 KiB）。
     - `update_from_response(url: &Url, headers: &[(String, String)])`：僅於 `is_potentially_trustworthy(url)` 且 `url.origin().is_tuple()` 且回應含至少一個 `accept-ch` 標頭時生效；解析為 `ClientHintMask` 覆寫該 origin（空遮罩即移除該條目）。
     - `hints_for_origin(origin: &url::Origin) -> ClientHintMask`：命中時更新 LRU 順序並回傳遮罩。
-  - `ClientHintContext`（Browser 側設定在 `TrustedParams`／`LoaderParams`，**不經 IPC 序列化**）：
+  - `ClientHintContext`（Browser 側設定在 `LoaderParams` 並透過 `net::LoadOptions` 傳給 `NetworkContext`，**完全不動 `protocol::network::TrustedParams`、不經 IPC 序列化**）：
     - `top_level_origin: Option<url::Origin>`（主框架與其所有子 frame、dedicated／shared worker 皆攜帶其所屬頂層文件 origin）。
-    - `permissions_policy: Option<Arc<site::PermissionsPolicy>>`（發起文件／父文件的權威 `PermissionsPolicy`；主框架導覽為 `None`）。
+    - `policy: ClientHintPolicy`（`TopLevel`、`Document(Arc<PermissionsPolicy>)` 或 `ChildNavigation { parent, container }`；後者同時結合父文件標頭與 `<iframe allow>` 快照，且在 `container` 未指定該 feature 時允許父頁明確標頭如 `ch-ua-platform-version=*` 對該導覽請求放行）。
   - `add_headers(...)` 於 `crates/net/src/url_loader.rs` 每個 hop（`cors.preflight` 之後、`http_cache::transaction::send` 之前）執行：
     1. `Accept-Language`：若 `network_params.accept_language` 非空且請求標頭中尚無 `accept-language`（大小寫不敏感），附掛 `("accept-language", ...)`；CORS preflight `OPTIONS` 不附掛。
     2. `Sec-CH-UA*`：若 `!is_potentially_trustworthy(&wire_url)` 則直接略過。否則：
@@ -112,26 +112,17 @@
     - `getHighEntropyValues(sequence<DOMString> hints) -> Promise<UADataValues>`：立即回傳已 resolve 的 Promise，結果物件必定包含低熵三欄（`brands`、`mobile`、`platform`），並依 `hints` 中出現的合法鍵填入對應高熵欄位（`architecture`、`bitness`、`formFactors`、`fullVersionList`、`model`、`platformVersion`、`uaFullVersion`、`wow64`；未知鍵依規範忽略）。
   - 元資料從 `site::user_agent::UserAgentMetadata::default_for_platform()` 取得（或由 `Dom::user_agent_metadata` 注入，與 HTTP 標頭完全同源）。
 
-### 4. HTTP `204`／`205` 導覽保留原文件（`crates/protocol`、`crates/browser`、`crates/renderer`、`crates/shell`）
+### 4. HTTP `204`／`205` 導覽保留原文件（`crates/browser`、`crates/renderer`、`crates/shell`）
 
-- `crates/protocol/src/renderer.rs`：
-  - 新增固定大小 25-byte variant：
-    ```rust
-    /// @boundary size=fixed; auth=browser->renderer
-    AbortNavigation {
-        frame: LocalFrameToken,
-        begin_id: Option<u64>,
-    },
-    ```
-  - 同步執行 `python3 scripts/protocol_overview.py` 更新 `crates/protocol/MESSAGES.md`。
+- 複用既有固定 25-byte `RendererMsg::NavigationDropped { frame: FrameToken, id: u64 }`（零新增 `protocol` 訊息變體）。
 - `crates/browser/src/web_contents.rs`：
   - 於 `on_navigation_response_started_with` 收到 `matches!(head.status, 204 | 205)` 時：
-    - 取出 `NavigationRequest` 並丟棄 `body` pipe（不呼叫 `read_body_start`／`commit_response`，不寫入 `Accept-CH`）。
+    - 取出 `NavigationRequest` 並丟棄 `body` pipe（不呼叫 `read_body_start`／`commit_response`，且 `url_loader.rs` 不寫入 `Accept-CH`）。
     - 呼叫 `self.controller.did_stop(navigation_id)` 撤回 pending entry 並還原 `visible_url()`。
-    - 若 `navigation.begin` 指向仍在樹上的本地 frame（或該 frame 的 `current` host 在樹上），送出 `RendererMsg::AbortNavigation { frame: local_token, begin_id }`；若為跨行程子 frame，呼叫 `sync_remote_frame_loading(hosts, frame)` 讓父行程 proxy 收到 `RemoteFrameLoading { loading: false }`（不發 `DispatchLoadEventForFrameOwner`）。
+    - 若 `navigation.begin` 為 `Some(begin)`，呼叫既有的 `self.dropped(&begin)` 送出 `RendererMsg::NavigationDropped { frame: begin.frame, id: begin.id }`；若為跨行程子 frame，呼叫 `sync_remote_frame_loading(hosts, frame)` 讓父行程 proxy 收到 `RemoteFrameLoading { loading: false }`（不發 `DispatchLoadEventForFrameOwner`）。
     - 發出 `ContentsEvent::NavigationAbortedNoContent { frame, devtools_frame, navigation_id }` 通知外層 embedder。
-- `crates/renderer/src/render_thread/documents.rs` 與 `crates/dom_api`：
-  - 收到 `RendererMsg::AbortNavigation { frame, begin_id }` 時，僅在 `frame` 當前 pending navigation 符合 `begin_id`（`begin_id.is_none()` 或等於當前 `begin_id`）時清除 pending navigation，並對父文件排程 `recheck_load`（解除父頁 `window.onload` 阻塞、不發 `iframe.onload`）。
+- `crates/renderer/src/render_thread/documents.rs`：
+  - 將既有 `navigation_dropped(token, id)` 的查表由 `child_of_token(token)` 擴大為 `frame_of_token(token)`，使主框架與同行程子 frame 皆能清除符合 `id` 的 pending navigation，並在有父文件時呼叫 `self.finish_load(parent)`（解除父頁 `window.onload` 阻塞、不發 `iframe.onload`）。
 - `crates/shell/src/automation_session.rs`：
   - 收到 `ContentsEvent::NavigationAbortedNoContent` 時：若為主框架，呼叫 `self.navigation_ready(tab, navigation_id, Some("net::ERR_ABORTED".to_owned()))`（對齊 Chrome DevTools `Page.navigate`），並結束等待該 `(tab, navigation_id)` 的 `self.loads`（讓 `Machopo.waitForLoad` 與 WebDriver `Navigate To` 立即返回 `Ok` 而不逾時）。
 
@@ -193,7 +184,16 @@
 3. **高熵 `platformVersion` 來源（`3A`）**：採純 safe 固定平台常數（Windows `"15.0.0"`、macOS `"15.0.0"`、Linux `""`），零 `unsafe`、零新 crate，欄位保留由 Browser 注入（不選 3B／3C）。
 4. **`Accept-Language` 來源（`4A`）**：與 `navigator.language(s)` 共用單一來源預設 `["en-US", "en"]` → `Accept-Language: en-US,en;q=0.9`，僅於請求未自訂 `Accept-Language` 且非 CORS preflight 時附掛，`NetworkContextParams` 預留 `accept_language` 擴充欄位（不選 4B）。
 5. **`Accept-CH` 儲存與委派接線（`5A`）**：於 `NetworkContext` 維護 `MAX_ACCEPT_CH_ORIGINS = 1_024` 有界 LRU 記憶體表（僅主框架可信回應寫入、空值清除），由 Browser 內部 `LoaderParams`／`TrustedParams` 攜帶 `Arc<PermissionsPolicy>` 與 `top_level_origin`（零新 wire 欄位），於 `url_loader.rs` 逐跳在 CORS preflight 之後、HTTP cache 之前附掛（不選 5B／5C）。
-6. **HTTP `204`／`205` 導覽收尾（`6A`）**：Browser 不 commit、丟棄導覽並還原 `visible_url()` 與歷史狀態，新增固定大小 25-byte `RendererMsg::AbortNavigation { frame, begin_id }` 解除同行程子 frame 對父頁 `load` 阻塞（跨行程同步 `RemoteFrameLoading(false)`，皆不發 `iframe.onload`），並由 `automation_session` 以 `net::ERR_ABORTED` 完成 `Page.navigate` 並解除 `Machopo.waitForLoad`（不選 6B）。
+6. **HTTP `204`／`205` 導覽收尾（`6A` + `2-1A`）**：Browser 不 commit、丟棄導覽並還原 `visible_url()` 與歷史狀態，複用既有固定 25-byte `RendererMsg::NavigationDropped { frame, id }`（並將 `documents.rs::navigation_dropped` 擴大至 `frame_of_token` 以涵蓋主框架；零新增 IPC 訊息變體），跨行程同步 `RemoteFrameLoading(false)`（皆不發 `iframe.onload`），並由 `automation_session` 以 `net::ERR_ABORTED` 完成 `Page.navigate` 並解除 `Machopo.waitForLoad`（不選 6B／2-1B）。
+7. **第 1 階段細部定案（2026-12-14 確認維持）**：
+   - `ClientHintContext` 經 Browser 內部 `net::LoadOptions` 傳遞（與 `UploadBody` 並列），完全不修改 `protocol::network::TrustedParams`；
+   - `NetworkContextParams::default()` 預設啟用 `user_agent_metadata` 與 `accept_language: "en-US,en;q=0.9"`（`user_agent` 維持空字串，呼叫端可明確關閉）；
+   - `url_loader.rs` 於主框架導覽重導 hop 與最終非 `204`/`205` 回應即時更新 `AcceptChStore`，混合空／非空或畸形 `Accept-CH` 清空快取，且 `ClientHintPolicy::ChildNavigation` 結合父頁標頭與 `<iframe allow>` 快照。
+8. **第 2 階段細部決定（2026-12-14 逐條確認）**：
+   - **`2-1A`**：HTTP `204`/`205` 複用既有 `RendererMsg::NavigationDropped`（零新 IPC 變體，不選 2-1B）。
+   - **`2-2A`**：註冊第 12 個 UA-CH feature `ch-ua-high-entropy-values`（`PermissionsPolicyFeature::ChUaHighEntropyValues = 15`，預設 `*`，總計 16 項），於 `Window` 端 `getHighEntropyValues()` 強制執行以對齊 Chromium 與 6 支 WPT（不選 2-2B）。
+   - **`2-3A`**：以標準 `dom::NavigatorUAData`（`GcObject`，掛於 `dom::Navigator` 惰性 `Member`）＋ `dom_api/src/interfaces.rs` `#[exposed(Window, Worker)] #[secure_context]` ＋ `dom_js` V8 封裝實作（`dom_wasm` WIT 零擴張，merge 後觸發 `nightly.yml` `gc`；不選 2-3B）。
+   - **`2-4A`**：於 `RendererMsg::UpdateScreenRects` 新增固定 16-byte `view_screen_rect: RectF`（對齊 Chromium `Widget::UpdateScreenRects`），由 `BrowserView` 填入 `window_origin + web_view.bounds.origin`，供 `dom_api::input` 換算真實 `screenX`/`screenY`（不選 2-4B）。
 
 ## 待決定
 

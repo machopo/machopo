@@ -98,6 +98,7 @@ mod text_controls;
 mod timers;
 mod ui_events;
 mod urls;
+mod user_agent_data;
 mod validity;
 mod web_animations;
 mod web_crypto;

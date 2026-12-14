@@ -51,6 +51,31 @@ pub enum PermissionsPolicyFeature {
     CrossOriginIsolated = 2,
     /// Synchronous `XMLHttpRequest` (`"sync-xhr"`, default allowlist `*`).
     SyncXhr = 3,
+    /// `Sec-CH-UA` low-entropy User-Agent Client Hint (`"ch-ua"`, default `*`).
+    ChUa = 4,
+    /// `Sec-CH-UA-Mobile` low-entropy User-Agent Client Hint (`"ch-ua-mobile"`, default `*`).
+    ChUaMobile = 5,
+    /// `Sec-CH-UA-Platform` low-entropy User-Agent Client Hint (`"ch-ua-platform"`, default `*`).
+    ChUaPlatform = 6,
+    /// `Sec-CH-UA-Arch` high-entropy User-Agent Client Hint (`"ch-ua-arch"`, default `self`).
+    ChUaArch = 7,
+    /// `Sec-CH-UA-Bitness` high-entropy User-Agent Client Hint (`"ch-ua-bitness"`, default `self`).
+    ChUaBitness = 8,
+    /// `Sec-CH-UA-Full-Version` high-entropy User-Agent Client Hint (`"ch-ua-full-version"`, default `self`).
+    ChUaFullVersion = 9,
+    /// `Sec-CH-UA-Full-Version-List` high-entropy User-Agent Client Hint (`"ch-ua-full-version-list"`, default `self`).
+    ChUaFullVersionList = 10,
+    /// `Sec-CH-UA-Model` high-entropy User-Agent Client Hint (`"ch-ua-model"`, default `self`).
+    ChUaModel = 11,
+    /// `Sec-CH-UA-Platform-Version` high-entropy User-Agent Client Hint (`"ch-ua-platform-version"`, default `self`).
+    ChUaPlatformVersion = 12,
+    /// `Sec-CH-UA-WoW64` high-entropy User-Agent Client Hint (`"ch-ua-wow64"`, default `self`).
+    ChUaWow64 = 13,
+    /// `Sec-CH-UA-Form-Factors` high-entropy User-Agent Client Hint (`"ch-ua-form-factors"`, default `self`).
+    ChUaFormFactors = 14,
+    /// `navigator.userAgentData.getHighEntropyValues()` JS high-entropy UA
+    /// Client Hints gate (`"ch-ua-high-entropy-values"`, default `*`).
+    ChUaHighEntropyValues = 15,
 }
 
 /// A feature's default allowlist when neither header nor container policy
@@ -70,10 +95,22 @@ impl PermissionsPolicyFeature {
         Self::ScreenWakeLock,
         Self::CrossOriginIsolated,
         Self::SyncXhr,
+        Self::ChUa,
+        Self::ChUaMobile,
+        Self::ChUaPlatform,
+        Self::ChUaArch,
+        Self::ChUaBitness,
+        Self::ChUaFullVersion,
+        Self::ChUaFullVersionList,
+        Self::ChUaModel,
+        Self::ChUaPlatformVersion,
+        Self::ChUaWow64,
+        Self::ChUaFormFactors,
+        Self::ChUaHighEntropyValues,
     ];
 
     /// Bitmask with every registered feature enabled.
-    pub const ALL_BITS: u64 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3);
+    pub const ALL_BITS: u64 = 0xFFFF;
 
     /// Canonical lowercase feature token name.
     pub const fn name(self) -> &'static str {
@@ -82,6 +119,18 @@ impl PermissionsPolicyFeature {
             Self::ScreenWakeLock => "screen-wake-lock",
             Self::CrossOriginIsolated => "cross-origin-isolated",
             Self::SyncXhr => "sync-xhr",
+            Self::ChUa => "ch-ua",
+            Self::ChUaMobile => "ch-ua-mobile",
+            Self::ChUaPlatform => "ch-ua-platform",
+            Self::ChUaArch => "ch-ua-arch",
+            Self::ChUaBitness => "ch-ua-bitness",
+            Self::ChUaFullVersion => "ch-ua-full-version",
+            Self::ChUaFullVersionList => "ch-ua-full-version-list",
+            Self::ChUaModel => "ch-ua-model",
+            Self::ChUaPlatformVersion => "ch-ua-platform-version",
+            Self::ChUaWow64 => "ch-ua-wow64",
+            Self::ChUaFormFactors => "ch-ua-form-factors",
+            Self::ChUaHighEntropyValues => "ch-ua-high-entropy-values",
         }
     }
 
@@ -92,6 +141,18 @@ impl PermissionsPolicyFeature {
             "screen-wake-lock" => Some(Self::ScreenWakeLock),
             "cross-origin-isolated" => Some(Self::CrossOriginIsolated),
             "sync-xhr" => Some(Self::SyncXhr),
+            "ch-ua" => Some(Self::ChUa),
+            "ch-ua-mobile" => Some(Self::ChUaMobile),
+            "ch-ua-platform" => Some(Self::ChUaPlatform),
+            "ch-ua-arch" => Some(Self::ChUaArch),
+            "ch-ua-bitness" => Some(Self::ChUaBitness),
+            "ch-ua-full-version" => Some(Self::ChUaFullVersion),
+            "ch-ua-full-version-list" => Some(Self::ChUaFullVersionList),
+            "ch-ua-model" => Some(Self::ChUaModel),
+            "ch-ua-platform-version" => Some(Self::ChUaPlatformVersion),
+            "ch-ua-wow64" => Some(Self::ChUaWow64),
+            "ch-ua-form-factors" => Some(Self::ChUaFormFactors),
+            "ch-ua-high-entropy-values" => Some(Self::ChUaHighEntropyValues),
             _ => None,
         }
     }
@@ -106,6 +167,30 @@ impl PermissionsPolicyFeature {
             Some(Self::CrossOriginIsolated)
         } else if name.eq_ignore_ascii_case("sync-xhr") {
             Some(Self::SyncXhr)
+        } else if name.eq_ignore_ascii_case("ch-ua") {
+            Some(Self::ChUa)
+        } else if name.eq_ignore_ascii_case("ch-ua-mobile") {
+            Some(Self::ChUaMobile)
+        } else if name.eq_ignore_ascii_case("ch-ua-platform") {
+            Some(Self::ChUaPlatform)
+        } else if name.eq_ignore_ascii_case("ch-ua-arch") {
+            Some(Self::ChUaArch)
+        } else if name.eq_ignore_ascii_case("ch-ua-bitness") {
+            Some(Self::ChUaBitness)
+        } else if name.eq_ignore_ascii_case("ch-ua-full-version") {
+            Some(Self::ChUaFullVersion)
+        } else if name.eq_ignore_ascii_case("ch-ua-full-version-list") {
+            Some(Self::ChUaFullVersionList)
+        } else if name.eq_ignore_ascii_case("ch-ua-model") {
+            Some(Self::ChUaModel)
+        } else if name.eq_ignore_ascii_case("ch-ua-platform-version") {
+            Some(Self::ChUaPlatformVersion)
+        } else if name.eq_ignore_ascii_case("ch-ua-wow64") {
+            Some(Self::ChUaWow64)
+        } else if name.eq_ignore_ascii_case("ch-ua-form-factors") {
+            Some(Self::ChUaFormFactors)
+        } else if name.eq_ignore_ascii_case("ch-ua-high-entropy-values") {
+            Some(Self::ChUaHighEntropyValues)
         } else {
             None
         }
@@ -118,6 +203,18 @@ impl PermissionsPolicyFeature {
             1 => Some(Self::ScreenWakeLock),
             2 => Some(Self::CrossOriginIsolated),
             3 => Some(Self::SyncXhr),
+            4 => Some(Self::ChUa),
+            5 => Some(Self::ChUaMobile),
+            6 => Some(Self::ChUaPlatform),
+            7 => Some(Self::ChUaArch),
+            8 => Some(Self::ChUaBitness),
+            9 => Some(Self::ChUaFullVersion),
+            10 => Some(Self::ChUaFullVersionList),
+            11 => Some(Self::ChUaModel),
+            12 => Some(Self::ChUaPlatformVersion),
+            13 => Some(Self::ChUaWow64),
+            14 => Some(Self::ChUaFormFactors),
+            15 => Some(Self::ChUaHighEntropyValues),
             _ => None,
         }
     }
@@ -130,10 +227,22 @@ impl PermissionsPolicyFeature {
     /// Default allowlist per specification.
     pub const fn default_allowlist(self) -> DefaultAllowlist {
         match self {
-            Self::Geolocation | Self::ScreenWakeLock | Self::CrossOriginIsolated => {
-                DefaultAllowlist::SelfOnly
-            }
-            Self::SyncXhr => DefaultAllowlist::All,
+            Self::Geolocation
+            | Self::ScreenWakeLock
+            | Self::CrossOriginIsolated
+            | Self::ChUaArch
+            | Self::ChUaBitness
+            | Self::ChUaFullVersion
+            | Self::ChUaFullVersionList
+            | Self::ChUaModel
+            | Self::ChUaPlatformVersion
+            | Self::ChUaWow64
+            | Self::ChUaFormFactors => DefaultAllowlist::SelfOnly,
+            Self::SyncXhr
+            | Self::ChUa
+            | Self::ChUaMobile
+            | Self::ChUaPlatform
+            | Self::ChUaHighEntropyValues => DefaultAllowlist::All,
         }
     }
 }
@@ -1055,12 +1164,10 @@ mod tests {
         );
         assert_eq!(
             restored.allowed_features(),
-            vec![
-                "geolocation",
-                "screen-wake-lock",
-                "cross-origin-isolated",
-                "sync-xhr",
-            ]
+            PermissionsPolicyFeature::ALL
+                .iter()
+                .map(|f| f.name())
+                .collect::<Vec<_>>()
         );
 
         // `for_iframe` and `iframe_allows_feature_for_origin` reflect container policy + parent.
@@ -1108,5 +1215,48 @@ mod tests {
                 .allowed_origins_for_feature(PermissionsPolicyFeature::ScreenWakeLock)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn ch_ua_features_defaults_and_delegation() {
+        let a = origin("https://a.test");
+        let b = origin("https://b.test");
+        let parent = PermissionsPolicy::create_from_parent(
+            None,
+            &[],
+            parse_header_value("ch-ua-platform-version=*, ch-ua=()", &a),
+            a.clone(),
+        );
+        // Low-entropy `ch-ua-mobile` defaults to `*`; `ch-ua` was disabled by header.
+        assert!(!parent.is_feature_enabled_for_origin(PermissionsPolicyFeature::ChUa, &a));
+        assert!(!parent.is_feature_enabled_for_origin(PermissionsPolicyFeature::ChUa, &b));
+        assert!(parent.is_feature_enabled_for_origin(PermissionsPolicyFeature::ChUaMobile, &b));
+        assert!(parent.is_feature_enabled_for_origin(PermissionsPolicyFeature::ChUaPlatform, &b));
+        // High-entropy `ch-ua-arch` defaults to `self`; `ch-ua-platform-version` was delegated to `*`.
+        assert!(parent.is_feature_enabled_for_origin(PermissionsPolicyFeature::ChUaArch, &a));
+        assert!(!parent.is_feature_enabled_for_origin(PermissionsPolicyFeature::ChUaArch, &b));
+        assert!(
+            parent.is_feature_enabled_for_origin(PermissionsPolicyFeature::ChUaPlatformVersion, &b)
+        );
+        // Round-trip `from_u8`, `from_name`, `from_ascii_case_insensitive`, and `ALL_BITS`.
+        let mut bits = 0_u64;
+        for &feature in PermissionsPolicyFeature::ALL {
+            assert_eq!(
+                PermissionsPolicyFeature::from_u8(feature as u8),
+                Some(feature)
+            );
+            assert_eq!(
+                PermissionsPolicyFeature::from_name(feature.name()),
+                Some(feature)
+            );
+            assert_eq!(
+                PermissionsPolicyFeature::from_ascii_case_insensitive(
+                    &feature.name().to_ascii_uppercase()
+                ),
+                Some(feature)
+            );
+            bits |= feature.bit();
+        }
+        assert_eq!(bits, PermissionsPolicyFeature::ALL_BITS);
     }
 }

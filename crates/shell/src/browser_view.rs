@@ -972,7 +972,18 @@ impl BrowserView {
             contents.resize(bounds.size(), self.scale);
         }
         if let Some(rect) = self.window_screen_rect() {
-            contents.set_window_screen_rect(rect, self.screen_info);
+            let view_rect = if bounds.is_empty() {
+                rect
+            } else {
+                let scaled = bounds.to_f32().scale(1.0 / self.scale);
+                RectF::new(
+                    rect.x + scaled.x,
+                    rect.y + scaled.y,
+                    scaled.width,
+                    scaled.height,
+                )
+            };
+            contents.set_window_screen_rect(view_rect, rect, self.screen_info);
         }
         self.tabs.insert(index, contents);
     }
@@ -1445,14 +1456,41 @@ impl BrowserView {
         })
     }
 
-    /// Tells every web contents' renderer where the window is and how big
-    /// (`RenderWidgetHostViewAura::OnBoundsChanged` sending screen rects).
+    /// Tells every web contents' renderer where the web view and browser
+    /// window sit on the screen and how big (`RenderWidgetHostViewAura::OnBoundsChanged`).
     fn send_screen_rects(&mut self) {
-        let Some(rect) = self.window_screen_rect() else {
+        let Some(window_rect) = self.window_screen_rect() else {
             return;
         };
+        let screen_info = self.screen_info;
+        let scale = self.scale;
+        let to_view_rect = |bounds: gfx::Rect| {
+            let scaled = bounds.to_f32().scale(1.0 / scale);
+            if scaled.is_empty() {
+                window_rect
+            } else {
+                RectF::new(
+                    window_rect.x + scaled.x,
+                    window_rect.y + scaled.y,
+                    scaled.width,
+                    scaled.height,
+                )
+            }
+        };
+        let fallback_view = self
+            .web_view(self.tabs.active().tab())
+            .map_or(window_rect, |view| to_view_rect(view.bounds));
+        let view_rects: Vec<(TabId, RectF)> = self
+            .web_views
+            .iter()
+            .map(|view| (view.contents, to_view_rect(view.bounds)))
+            .collect();
         for contents in self.tabs.iter_mut().chain(&mut self.others) {
-            contents.set_window_screen_rect(rect, self.screen_info);
+            let view_rect = view_rects
+                .iter()
+                .find(|(tab, _)| *tab == contents.tab())
+                .map_or(fallback_view, |(_, rect)| *rect);
+            contents.set_window_screen_rect(view_rect, window_rect, screen_info);
         }
     }
 

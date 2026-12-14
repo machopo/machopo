@@ -61,10 +61,11 @@ use crate::typed::{
     RenderingContext, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii,
     ScreenOrientationObject, Sequence, Serialized, SharedWorkerObject, SharedWorkerOptionsArg,
     ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables, StaticRangeInitArg,
-    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, Strings, SubmitEventObject,
-    SubmitterObject, TargetObject, TextEventObject, TimelineArg, TimerHandler, ToggleEventObject,
-    TogglePopoverOptionsArg, ToggleSourceObject, TransitionEventObject, U16Default302,
-    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
+    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings,
+    SubmitEventObject, SubmitterObject, TargetObject, TextEventObject, TimelineArg, TimerHandler,
+    ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TransitionEventObject,
+    U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson, UiEventObject,
+    Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
     WakeLockSentinelObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
     WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
     XhrResponse, XhrUploadObject,
@@ -421,6 +422,8 @@ crate::declare! {
         attribute onLine: bool, get = navigator::on_line;
         attribute hardwareConcurrency: u32, get = navigator::hardware_concurrency;
         attribute connection: NetworkInformation, get = navigator::connection;
+        #[secure_context]
+        attribute userAgentData: NavigatorUAData, get = navigator::navigator_user_agent_data;
     }
 
     // CSSOM's: JS's only (a wasm guest has no namespaces).
@@ -1558,7 +1561,21 @@ crate::declare! {
         attribute geolocation: Geolocation, get = geolocation::navigator_geolocation;
         #[secure_context]
         attribute wakeLock: WakeLock, get = wake_lock::navigator_wake_lock;
+        #[secure_context]
+        attribute userAgentData: NavigatorUAData, get = navigator::navigator_user_agent_data;
         attribute scheduling: Scheduling, get = navigator::scheduling;
+    }
+
+    // User-Agent Client Hints (`NavigatorUAData`), exposed on Window and
+    // Dedicated/SharedWorker (`[SecureContext]` sits on `userAgentData`).
+    #[exposed(Window, Worker)]
+    interface NavigatorUAData [type = dom::NavigatorUAData] {
+        attribute brands: UaBrands, get = navigator::ua_data_brands;
+        attribute mobile: bool, get = navigator::ua_data_mobile;
+        attribute platform: DomString, get = navigator::ua_data_platform;
+        method getHighEntropyValues(hints: StringSequence) -> UaDataValuesPromise =
+            navigator::ua_data_get_high_entropy_values;
+        method toJSON() -> UaLowEntropyJson = navigator::ua_data_to_json;
     }
 
     // DOM's: a controller makes its signal and aborts it.

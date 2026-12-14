@@ -56,6 +56,11 @@ fn permissions_policy_interface_same_object_historical_and_gc() {
         ].join('|');
         "#,
     );
+    let all_features = PermissionsPolicyFeature::ALL
+        .iter()
+        .map(|f| f.name())
+        .collect::<Vec<_>>()
+        .join(",");
     assert_eq!(
         res,
         [
@@ -69,8 +74,8 @@ fn permissions_policy_interface_same_object_historical_and_gc() {
             "false",
             "geolocation 'self'; sync-xhr 'none'",
             "geolocation 'self'; sync-xhr 'none'",
-            "geolocation,screen-wake-lock,cross-origin-isolated,sync-xhr",
-            "geolocation,screen-wake-lock,cross-origin-isolated,sync-xhr",
+            &all_features,
+            &all_features,
             "true",
             "true",
             "false",

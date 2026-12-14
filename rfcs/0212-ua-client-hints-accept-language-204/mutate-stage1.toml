@@ -1,0 +1,198 @@
+test = ["cargo", "test", "-q", "-p", "net", "--test", "it", "client_hints"]
+timeout = 180
+
+[[mutant]]
+name = "site: grease version wrong"
+file = "crates/site/src/user_agent.rs"
+test = ["cargo", "test", "-q", "-p", "site", "user_agent::"]
+from = '''    let grease_ver = match seed % 3 {
+        0 => "8",
+        1 => "99",
+        _ => "24",
+    };'''
+to = '''    let grease_ver = match seed % 3 {
+        0 => "8",
+        1 => "99",
+        _ => "8",
+    };'''
+
+[[mutant]]
+name = "site: accept-language omits q-value"
+file = "crates/site/src/user_agent.rs"
+test = ["cargo", "test", "-q", "-p", "site", "user_agent::"]
+from = '''        if written > 0 {
+            let tenths = 10_u8.saturating_sub(written);
+            out.push_str(";q=0.");
+            out.push(char::from(b'0'.saturating_add(tenths)));
+        }'''
+to = '''        if written > 10 {
+            let tenths = 10_u8.saturating_sub(written);
+            out.push_str(";q=0.");
+            out.push(char::from(b'0'.saturating_add(tenths)));
+        }'''
+
+[[mutant]]
+name = "site: parse_accept_ch_response skips empty lines"
+file = "crates/site/src/user_agent.rs"
+test = ["cargo", "test", "-q", "-p", "site", "user_agent::"]
+from = '''        if n.eq_ignore_ascii_case("accept-ch") {
+            found = true;
+            Some(v.trim_matches(|c| matches!(c, ' ' | '\t')))
+        } else {'''
+to = '''        if n.eq_ignore_ascii_case("accept-ch") && !v.trim().is_empty() {
+            found = true;
+            Some(v.trim_matches(|c| matches!(c, ' ' | '\t')))
+        } else {'''
+
+[[mutant]]
+name = "site: ch-ua-arch defaults to All instead of SelfOnly"
+file = "crates/site/src/permissions_policy.rs"
+test = ["cargo", "test", "-q", "-p", "site", "permissions_policy::"]
+from = '''            Self::Geolocation
+            | Self::ScreenWakeLock
+            | Self::CrossOriginIsolated
+            | Self::ChUaArch
+            | Self::ChUaBitness
+            | Self::ChUaFullVersion
+            | Self::ChUaFullVersionList
+            | Self::ChUaModel
+            | Self::ChUaPlatformVersion
+            | Self::ChUaWow64
+            | Self::ChUaFormFactors => DefaultAllowlist::SelfOnly,
+            Self::SyncXhr | Self::ChUa | Self::ChUaMobile | Self::ChUaPlatform => {
+                DefaultAllowlist::All
+            }'''
+to = '''            Self::Geolocation
+            | Self::ScreenWakeLock
+            | Self::CrossOriginIsolated
+            | Self::ChUaBitness
+            | Self::ChUaFullVersion
+            | Self::ChUaFullVersionList
+            | Self::ChUaModel
+            | Self::ChUaPlatformVersion
+            | Self::ChUaWow64
+            | Self::ChUaFormFactors => DefaultAllowlist::SelfOnly,
+            Self::SyncXhr | Self::ChUa | Self::ChUaMobile | Self::ChUaPlatform | Self::ChUaArch => {
+                DefaultAllowlist::All
+            }'''
+
+[[mutant]]
+name = "net: AcceptChStore skips trustworthy URL check"
+file = "crates/net/src/client_hints.rs"
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "client_hints::"]
+from = '''        if !site::is_potentially_trustworthy_url(url) {
+            return;
+        }'''
+to = '''        if false && !site::is_potentially_trustworthy_url(url) {
+            return;
+        }'''
+
+[[mutant]]
+name = "net: AcceptChStore does not clear on empty high-entropy mask"
+file = "crates/net/src/client_hints.rs"
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "client_hints::"]
+from = '''        if high_entropy.is_empty() {
+            self.entries.remove(&origin);
+            return;
+        }'''
+to = '''        if high_entropy.is_empty() {
+            return;
+        }'''
+
+[[mutant]]
+name = "net: AcceptChStore does not refresh LRU tick on hit"
+file = "crates/net/src/client_hints.rs"
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "client_hints::"]
+from = '''        if let Some((mask, last_used)) = self.entries.get_mut(origin) {
+            *last_used = next;
+            *mask
+        }'''
+to = '''        if let Some((mask, _last_used)) = self.entries.get_mut(origin) {
+            *mask
+        }'''
+
+[[mutant]]
+name = "net: add_headers overwrites author Accept-Language"
+file = "crates/net/src/client_hints.rs"
+from = '''    if !config.accept_language.is_empty()
+        && !sent
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("accept-language"))
+    {'''
+to = '''    if !config.accept_language.is_empty() {'''
+
+[[mutant]]
+name = "net: add_headers sends Sec-CH-UA* to untrustworthy origins"
+file = "crates/net/src/client_hints.rs"
+from = '''    if !site::is_potentially_trustworthy_origin(&target_origin) {
+        return;
+    }'''
+to = '''    if false && !site::is_potentially_trustworthy_origin(&target_origin) {
+        return;
+    }'''
+
+[[mutant]]
+name = "net: add_headers bypasses PermissionsPolicy for high-entropy hints"
+file = "crates/net/src/client_hints.rs"
+from = '''        if opt_in.contains(hint)
+            && (main_frame_nav
+                || context
+                    .policy
+                    .allows_feature(hint.permissions_policy_feature(), &target_origin))
+        {'''
+to = '''        if opt_in.contains(hint) {'''
+
+[[mutant]]
+name = "net: ChildNavigation ignores parent header denial"
+file = "crates/net/src/client_hints.rs"
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "client_hints::"]
+from = '''                if let Some(parent_decl) = parent.header_declaration(feature)
+                    && !parent_decl.matches(target_origin)
+                {
+                    return false;
+                }'''
+to = '''                if false && parent.header_declaration(feature).is_some() {
+                    return false;
+                }'''
+
+[[mutant]]
+name = "net: url_loader updates Accept-CH on 204 response"
+file = "crates/net/src/url_loader.rs"
+from = '''                if crate::client_hints::is_main_frame_navigation(request)
+                    && !matches!(raw.status, 204 | 205)
+                {'''
+to = '''                if crate::client_hints::is_main_frame_navigation(request) {'''
+
+[[mutant]]
+name = "net: url_loader skips Accept-CH on main-frame redirect"
+file = "crates/net/src/url_loader.rs"
+from = '''                if crate::client_hints::is_main_frame_navigation(request) {
+                    client_hints_config
+                        .accept_ch
+                        .update_from_response(&url, &raw.headers);
+                }'''
+to = '''                if false && crate::client_hints::is_main_frame_navigation(request) {
+                    client_hints_config
+                        .accept_ch
+                        .update_from_response(&url, &raw.headers);
+                }'''
+
+[[mutant]]
+name = "browser: WebContents omits committed permissions_policy on LoaderParams"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "client_hints_delegated_across_origins_by_header_and_iframe_allow"]
+from = '''        loader_params.permissions_policy = Arc::new(permissions_policy.clone());'''
+to = '''        let _ = &permissions_policy;'''
+
+[[mutant]]
+name = "browser: WebContents omits iframe container_policy on child navigation"
+file = "crates/browser/src/web_contents.rs"
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "client_hints_delegated_across_origins_by_header_and_iframe_allow"]
+from = '''                    Some(parent) => net::ClientHintPolicy::ChildNavigation {
+                        parent,
+                        container: Arc::from(commit_params.container_policy()),
+                    },'''
+to = '''                    Some(parent) => net::ClientHintPolicy::ChildNavigation {
+                        parent,
+                        container: Arc::from([]),
+                    },'''

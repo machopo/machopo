@@ -4342,3 +4342,50 @@ fn set_block_popups_applies_to_existing_and_new_tabs() {
     }
     assert!(browser.end().success());
 }
+
+/// `Page.navigate` to an HTTP `204` or `205` response returns
+/// `errorText: "net::ERR_ABORTED"`, leaves the current document intact, and
+/// lets `Machopo.waitForLoad` finish promptly without hanging.
+#[test]
+fn http_204_and_205_navigate_returns_aborted_and_does_not_hang_wait_for_load() {
+    let server = server(&[
+        (
+            "/start",
+            Route::ok(
+                "text/html",
+                "<!doctype html><title>start</title><p id=out>stay</p>",
+            ),
+        ),
+        ("/204", Route::new(204, b"")),
+        ("/205", Route::new(205, b"")),
+    ]);
+    let mut browser = Browser::start();
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/start"));
+    assert_eq!(browser.query("#out")["element"]["text"], "stay");
+
+    for path in ["/204", "/205"] {
+        let nav = browser
+            .call(
+                Some(&session),
+                "Page.navigate",
+                json!({ "url": server.url(path) }),
+            )
+            .unwrap();
+        assert_eq!(
+            nav["errorText"].as_str(),
+            Some("net::ERR_ABORTED"),
+            "Page.navigate({path}) must report net::ERR_ABORTED: {nav:?}"
+        );
+        browser
+            .call(None, "Machopo.waitForLoad", json!({}))
+            .unwrap();
+        assert_eq!(
+            browser.query("#out")["element"]["text"],
+            "stay",
+            "document must remain intact after {path}"
+        );
+    }
+
+    assert!(browser.end().success());
+}

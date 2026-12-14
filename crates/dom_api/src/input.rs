@@ -514,12 +514,13 @@ impl EventHandler {
                 },
                 window.map(|window| cx.window_context(window)),
             );
+            let screen_origin = view_screen_origin_of(cx, cx.document_of(node));
             let mouse = MouseEventInfo {
                 detail: 0,
                 client_x: f64::from(input.point.x),
                 client_y: f64::from(input.point.y),
-                screen_x: f64::from(input.point.x),
-                screen_y: f64::from(input.point.y),
+                screen_x: screen_origin.0 + f64::from(input.point.x),
+                screen_y: screen_origin.1 + f64::from(input.point.y),
                 movement_x: 0.0,
                 movement_y: 0.0,
                 button: 0,
@@ -1098,10 +1099,11 @@ impl FrameMouse {
         moves: bool,
     ) {
         let last = self.last_point.unwrap_or(input.point);
+        let screen_origin = view_screen_origin(host, document);
         let info = MouseEventInfo {
             movement_x: f64::from(input.point.x - last.x),
             movement_y: f64::from(input.point.y - last.y),
-            ..event_info(input, 0, 0)
+            ..event_info(input, screen_origin, 0, 0)
         };
         let effective = if moves || self.recompute_needs_capture(host, document, target.as_ref()) {
             self.process_pending_pointer_capture(host, document, input, target.as_ref())
@@ -1205,7 +1207,8 @@ impl FrameMouse {
         };
         self.pressed[button.index()] = Some(target.clone());
         self.press_node = Some(target.clone());
-        let pointer_info = event_info(input, button.dom(), 0);
+        let screen_origin = view_screen_origin(host, document);
+        let pointer_info = event_info(input, screen_origin, button.dom(), 0);
         let pointer_data = PointerEventInfo::mouse(input.buttons);
         if !was_down {
             // HTML's activation-triggering input event (`pointerdown`).
@@ -1251,7 +1254,7 @@ impl FrameMouse {
                 host,
                 &target,
                 event::MOUSEDOWN,
-                &event_info(input, button.dom(), click_count),
+                &event_info(input, screen_origin, button.dom(), click_count),
                 None,
             )
         {
@@ -1313,8 +1316,9 @@ impl FrameMouse {
             self.update_under_pointer_and_mouse(host, document, effective.as_ref(), input);
         self.last_buttons = input.buttons;
         let pressed = self.pressed[button.index()].take();
-        let info = event_info(input, button.dom(), click_count);
-        let pointer_info = event_info(input, button.dom(), 0);
+        let screen_origin = view_screen_origin(host, document);
+        let info = event_info(input, screen_origin, button.dom(), click_count);
+        let pointer_info = event_info(input, screen_origin, button.dom(), 0);
         let pointer_data = PointerEventInfo::mouse(input.buttons);
         // HTML §6.12.2 / §4.11.4.2: light dismiss runs on `pointerup` before
         // `pointerup` event listeners observe the release (`pointerdown` ->
@@ -1480,7 +1484,8 @@ impl FrameMouse {
         hit_target: Option<&NodeRoot>,
     ) -> Option<NodeRoot> {
         const MAX_DISCONNECT_PASSES: usize = 16;
-        let info = event_info(input, -1, 0);
+        let screen_origin = view_screen_origin(host, document);
+        let info = event_info(input, screen_origin, -1, 0);
         let pointer = PointerEventInfo::mouse(input.buttons);
         for _ in 0..MAX_DISCONNECT_PASSES {
             let lost_target = match host.mutate(|cx| {
@@ -1565,12 +1570,13 @@ impl FrameMouse {
         });
         let old = std::mem::replace(&mut self.under_pointer, chain);
         let exited = exited(host, document, &old);
+        let screen_origin = view_screen_origin(host, document);
         send_boundary_events(
             host,
             BoundaryKind::Pointer,
             exited,
             target,
-            &event_info(input, -1, 0),
+            &event_info(input, screen_origin, -1, 0),
         );
     }
 
@@ -1601,12 +1607,13 @@ impl FrameMouse {
         });
         let old = std::mem::replace(&mut self.under_mouse, chain);
         let exited = exited(host, document, &old);
+        let screen_origin = view_screen_origin(host, document);
         send_boundary_events(
             host,
             BoundaryKind::Mouse,
             exited,
             target,
-            &event_info(input, 0, 0),
+            &event_info(input, screen_origin, 0, 0),
         );
     }
 }
@@ -1827,13 +1834,28 @@ pub(crate) fn fire_plain_mouse<H: ScriptHost>(host: &mut H, target: &NodeRoot, e
     }
 }
 
-fn event_info(input: &MouseInput, button: i16, detail: i32) -> MouseEventInfo {
+fn view_screen_origin_of<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> (f64, f64) {
+    cx.peek_layout(document, |layout| layout.view_screen_rect())
+        .flatten()
+        .map_or((0.0, 0.0), |rect| (f64::from(rect.x), f64::from(rect.y)))
+}
+
+fn view_screen_origin<H: ScriptHost>(host: &mut H, document: &NodeRoot) -> (f64, f64) {
+    host.read(|cx| view_screen_origin_of(cx, document.get(cx.gc)))
+}
+
+fn event_info(
+    input: &MouseInput,
+    screen_origin: (f64, f64),
+    button: i16,
+    detail: i32,
+) -> MouseEventInfo {
     MouseEventInfo {
         detail,
         client_x: f64::from(input.point.x),
         client_y: f64::from(input.point.y),
-        screen_x: f64::from(input.point.x),
-        screen_y: f64::from(input.point.y),
+        screen_x: screen_origin.0 + f64::from(input.point.x),
+        screen_y: screen_origin.1 + f64::from(input.point.y),
         movement_x: 0.0,
         movement_y: 0.0,
         button,
@@ -1966,11 +1988,13 @@ fn send_boundary_events<H: ScriptHost>(
 /// `contextmenu` at `target`, what the pointer is over (Blink's
 /// `EventHandler::SendContextMenuEvent`); there is no menu for it to open.
 fn context_menu<H: ScriptHost>(host: &mut H, target: &NodeRoot, input: &MouseInput) {
+    let screen_origin =
+        host.read(|cx| view_screen_origin_of(cx, cx.document_of(target.get(cx.gc))));
     fire_pointer(
         host,
         target,
         event::CONTEXTMENU,
-        &event_info(input, MouseButton::Secondary.dom(), 0),
+        &event_info(input, screen_origin, MouseButton::Secondary.dom(), 0),
         &PointerEventInfo::mouse(input.buttons),
         None,
     );

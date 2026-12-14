@@ -63,6 +63,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "VisualViewport",
             "Location",
             "Navigator",
+            "NavigatorUAData",
             "AbortController",
             "AbortSignal",
             "Headers",
@@ -424,6 +425,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "DOMImplementation"
                 | "CustomElementRegistry"
                 | "Navigator"
+                | "NavigatorUAData"
                 | "UserActivation"
                 | "AbortController"
                 | "AbortSignal"
@@ -601,6 +603,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "MessageChannel",
             "MessageEvent",
             "MessagePort",
+            "NavigatorUAData",
             "NetworkInformation",
             "OffscreenCanvas",
             "OffscreenCanvasRenderingContext2D",

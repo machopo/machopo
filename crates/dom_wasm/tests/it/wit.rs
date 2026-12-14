@@ -127,6 +127,7 @@ fn a_guest_gets_the_plain_members() {
             "VisualViewport",
             "Location",
             "Navigator",
+            "NavigatorUAData",
             "AbortController",
             "AbortSignal",
             "Headers",

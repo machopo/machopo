@@ -10,6 +10,7 @@
 )]
 
 mod client;
+mod client_hints;
 mod content_encoding;
 mod cookie_loads;
 mod cookie_monster;

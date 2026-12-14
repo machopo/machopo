@@ -159,3 +159,15 @@ fn ws_and_wss_normalize_to_http_and_https_sites() {
     assert_eq!(site("ws://a.b.example/").scheme(), Some("http"));
     assert_eq!(site("wss://a.b.example/").scheme(), Some("https"));
 }
+
+#[test]
+fn ch_ua_high_entropy_values_default_allowlist_is_all() {
+    use site::permissions_policy::{PermissionsPolicy, PermissionsPolicyFeature};
+
+    let a = Url::parse("https://a.test/").unwrap().origin();
+    let b = Url::parse("https://b.test/").unwrap().origin();
+    let policy = PermissionsPolicy::create_from_parent(None, &[], Vec::new(), a);
+    assert!(
+        policy.is_feature_enabled_for_origin(PermissionsPolicyFeature::ChUaHighEntropyValues, &b)
+    );
+}

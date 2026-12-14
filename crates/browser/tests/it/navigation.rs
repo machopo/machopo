@@ -407,6 +407,7 @@ pub(crate) fn renderer_message(
         }
         ContentsEvent::NavigationStarted(_)
         | ContentsEvent::NavigationRefused { .. }
+        | ContentsEvent::NavigationAbortedNoContent { .. }
         | ContentsEvent::CspViolation { .. } => None,
         event => {
             web_contents.on_navigation_event(event);
@@ -2122,6 +2123,141 @@ mod links {
             controller.entries().map(|e| e.url().to_owned()).collect(),
             controller.current_index(),
         )
+    }
+
+    /// HTTP `204 No Content` and `205 Reset Content` abort navigation without
+    /// committing: browser- and renderer-initiated main-frame navigations keep
+    /// the current document, restore `visible_url()`, leave session history
+    /// unchanged, and still persist `Set-Cookie`; same-process `<iframe src>`
+    /// 204/205 unblocks parent `window.onload` without firing `iframe.onload`.
+    #[test]
+    fn http_204_and_205_main_frame_and_same_process_iframe_do_not_commit() {
+        let server = server(&[
+            (
+                "/page",
+                Route::ok(
+                    "text/html",
+                    "<!doctype html><title>initial</title>\
+                     <a id=a204 href=/204 style='display:block;width:200px;height:40px'>204</a>\
+                     <a id=a205 href=/205 style='display:block;width:200px;height:40px'>205</a>\
+                     <script>window.__alive = 'yes';</script>",
+                ),
+            ),
+            (
+                "/204",
+                Route::new(204, b"").with_header("Set-Cookie", "seen204=1; Path=/"),
+            ),
+            ("/205", Route::new(205, b"")),
+            (
+                "/after",
+                Route::ok("text/html", "<!doctype html><title>after</title>"),
+            ),
+            (
+                "/iframe-host",
+                Route::ok(
+                    "text/html",
+                    "<!doctype html><script>\
+                       window.__iframeLoads = 0;\
+                       window.addEventListener('load', () => {\
+                         document.title = 'loaded:' + window.__iframeLoads;\
+                       });\
+                     </script>\
+                     <iframe src='/204' onload='window.__iframeLoads++'></iframe>\
+                     <iframe src='/205' onload='window.__iframeLoads++'></iframe>",
+                ),
+            ),
+        ]);
+
+        let wait_aborted = |web_contents: &mut TestTab, host_rx: &Receiver<ContentsEvent>| -> u64 {
+            let deadline = std::time::Instant::now() + TIMEOUT;
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let event = host_rx
+                    .recv_timeout(remaining)
+                    .expect("expected NavigationAbortedNoContent before timeout");
+                match event {
+                    ContentsEvent::NavigationAbortedNoContent { navigation_id, .. } => {
+                        return navigation_id;
+                    }
+                    other => {
+                        if let Some(msg) = renderer_message(web_contents, other) {
+                            assert!(
+                                !matches!(msg, RendererHostMsg::DidCommitNavigation { .. }),
+                                "204/205 must not commit a new document: {msg:?}"
+                            );
+                            web_contents.on_renderer_message(&msg);
+                        }
+                    }
+                }
+            }
+        };
+
+        let (mut web_contents, host_rx) = tab();
+        let page_url = server.url("/page");
+        load(&mut web_contents, &host_rx, &page_url);
+        assert_eq!(web_contents.last_committed_url(), Some(page_url.as_str()));
+        assert_eq!(web_contents.visible_url(), Some(page_url.as_str()));
+
+        // 1. Browser-initiated 204 and 205 preserve document, restore `visible_url()`,
+        //    and leave history untouched.
+        for path in ["/204", "/205"] {
+            let target = server.url(path);
+            web_contents.navigate(&target);
+            assert_eq!(
+                web_contents.visible_url(),
+                Some(target.as_str()),
+                "visible_url shows pending navigation before response"
+            );
+            let aborted_id = wait_aborted(&mut web_contents, &host_rx);
+            assert_eq!(aborted_id, web_contents.latest_navigation_id());
+            assert_eq!(web_contents.last_committed_url(), Some(page_url.as_str()));
+            assert_eq!(
+                web_contents.visible_url(),
+                Some(page_url.as_str()),
+                "visible_url must revert to committed document after {path}"
+            );
+            assert_eq!(history(&web_contents), (vec![page_url.clone()], Some(0)));
+        }
+
+        // 2. Renderer-initiated main-frame navigation via link clicks to `/204` and `/205`.
+        click(&mut web_contents, 10.0, 10.0);
+        wait_aborted(&mut web_contents, &host_rx);
+        assert_eq!(web_contents.last_committed_url(), Some(page_url.as_str()));
+        assert_eq!(web_contents.visible_url(), Some(page_url.as_str()));
+        assert_eq!(history(&web_contents), (vec![page_url.clone()], Some(0)));
+
+        click(&mut web_contents, 10.0, 50.0);
+        wait_aborted(&mut web_contents, &host_rx);
+        assert_eq!(web_contents.last_committed_url(), Some(page_url.as_str()));
+        assert_eq!(web_contents.visible_url(), Some(page_url.as_str()));
+        assert_eq!(history(&web_contents), (vec![page_url.clone()], Some(0)));
+
+        // 3. Subsequent normal navigation still succeeds and carries `Set-Cookie`
+        //    persisted from the 204 response.
+        let after_url = server.url("/after");
+        load(&mut web_contents, &host_rx, &after_url);
+        let after_req = server
+            .requests()
+            .into_iter()
+            .find(|r| r.target == "/after")
+            .expect("/after requested");
+        assert_eq!(after_req.header("cookie"), Some("seen204=1"));
+
+        // 4. Same-process `<iframe src="/204">` and `<iframe src="/205">` unblock
+        //    parent `window.onload` without firing `iframe.onload`.
+        web_contents.navigate(server.url("/iframe-host"));
+        let mut saw_title = false;
+        let mut saw_load = false;
+        wait_for(&mut web_contents, &host_rx, |msg| {
+            match msg {
+                RendererHostMsg::UpdateTitle(t) if t == "loaded:0" => saw_title = true,
+                RendererHostMsg::DidFinishLoad { .. } => saw_load = true,
+                _ => {}
+            }
+            (saw_title && saw_load).then_some(())
+        });
+
+        web_contents.shutdown();
     }
 
     #[test]
@@ -5179,8 +5315,10 @@ document.querySelector('base').setAttribute('href', '/later/');
             assert_eq!(!origin.is_tuple(), refused, "{header}: {value}, {cross}");
             web_contents.shutdown();
         }
-        // A 204 isn't checked (it shows nothing, Chromium's throttle lets it
-        // be).
+        // A 204 isn't checked and doesn't commit (it shows nothing, Chromium's
+        // throttle lets it be): parent `load` still finishes without firing
+        // `iframe.onload`, and the child stays on its initial `about:blank`
+        // (tuple origin, not an opaque error page).
         let empty = server(&[
             ("/", Route::ok("text/html", framing("/child", true))),
             ("/child", Route::new(204, "").with_header(xfo, "DENY")),
@@ -5188,7 +5326,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         let (mut web_contents, host_rx) = tab();
         let main = web_contents.frame_tree().root();
         web_contents.navigate(empty.url("/"));
-        assert_eq!(report(&mut web_contents, &host_rx), "true");
+        assert_eq!(report(&mut web_contents, &host_rx), "undefined");
         assert!(child_origin(&web_contents, main).is_tuple(), "a 204");
         web_contents.shutdown();
         let server = server(&[("/", Route::ok("text/html", "top").with_header(xfo, "DENY"))]);
@@ -9652,6 +9790,76 @@ mod permissions_policy {
                 .unwrap()
                 .is_feature_enabled(PermissionsPolicyFeature::Geolocation)
         );
+        web_contents.shutdown();
+    }
+
+    /// Main-frame `Accept-CH` + `Permissions-Policy` and `<iframe allow>` wire
+    /// end-to-end through `WebContents` and `LoaderParams`: cross-origin
+    /// subresources receive header-delegated high-entropy hints only, while
+    /// cross-origin `<iframe>` navigations additionally honor `<iframe allow>`.
+    #[test]
+    fn client_hints_delegated_across_origins_by_header_and_iframe_allow() {
+        let server_b = server(&[
+            (
+                "/sub",
+                Route::ok("text/plain", "sub").with_header("Access-Control-Allow-Origin", "*"),
+            ),
+            ("/frame-allow", Route::ok("text/html", "<p>allow</p>")),
+            ("/frame-plain", Route::ok("text/html", "<p>plain</p>")),
+        ]);
+        let sub_url = server_b.url("/sub");
+        let frame_allow_url = server_b.url("/frame-allow");
+        let frame_plain_url = server_b.url("/frame-plain");
+        let page = format!(
+            "<!doctype html>\
+             <iframe src=\"{frame_allow_url}\" allow=\"ch-ua-arch\"></iframe>\
+             <iframe src=\"{frame_plain_url}\"></iframe>\
+             <script>\
+               fetch(\"{sub_url}\").then(() => {{ document.title = 'fetched'; }});\
+             </script>"
+        );
+        let server_a = server(&[(
+            "/",
+            Route::ok("text/html", page.as_str())
+                .with_header("Accept-CH", "Sec-CH-UA-Arch, Sec-CH-UA-Platform-Version")
+                .with_header("Permissions-Policy", "ch-ua-platform-version=*"),
+        )]);
+
+        let (mut web_contents, host_rx) = tab();
+        web_contents.navigate(server_a.url("/"));
+
+        let mut saw_title = false;
+        let mut saw_load = false;
+        wait_for(&mut web_contents, &host_rx, |msg| {
+            match msg {
+                RendererHostMsg::UpdateTitle(t) if t == "fetched" => saw_title = true,
+                RendererHostMsg::DidFinishLoad { .. } => saw_load = true,
+                _ => {}
+            }
+            (saw_title && saw_load).then_some(())
+        });
+
+        let reqs = server_b.requests();
+        let find = |target: &str| {
+            reqs.iter()
+                .find(|r| r.target == target)
+                .unwrap_or_else(|| panic!("missing request to {target}"))
+        };
+
+        let sub = find("/sub");
+        assert_eq!(sub.header("accept-language"), Some("en-US,en;q=0.9"));
+        assert!(sub.header("sec-ch-ua").is_some());
+        assert!(sub.header("sec-ch-ua-platform-version").is_some());
+        assert_eq!(sub.header("sec-ch-ua-arch"), None);
+
+        let frame_allow = find("/frame-allow");
+        assert!(frame_allow.header("sec-ch-ua-platform-version").is_some());
+        assert!(frame_allow.header("sec-ch-ua-arch").is_some());
+
+        let frame_plain = find("/frame-plain");
+        assert!(frame_plain.header("sec-ch-ua-platform-version").is_some());
+        assert_eq!(frame_plain.header("sec-ch-ua-arch"), None);
+
         web_contents.shutdown();
     }
 }

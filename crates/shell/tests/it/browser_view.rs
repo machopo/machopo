@@ -3669,3 +3669,52 @@ fn startup_resize_burst_before_first_frame_coalesces_without_flushing() {
 
     window.close();
 }
+
+/// Mouse, pointer, and wheel events fired inside a `BrowserView` report
+/// `screenX` / `screenY` in screen CSS coordinates: the window's screen origin
+/// plus the web view's chrome offset (tab strip + toolbar) plus the viewport
+/// client coordinates, while `window.screenX` / `window.screenY` remain the
+/// outer window origin.
+#[test]
+fn mouse_pointer_and_wheel_screen_coords_include_window_and_chrome_offset() {
+    let page = r#"<!doctype html>
+<style>html, body { margin: 0; width: 100%; height: 100%; }</style>
+<p id="out">pending</p>
+<script>
+  const seen = {};
+  const record = e => {
+    seen[e.type] = [e.clientX, e.clientY, e.screenX, e.screenY].join(',');
+    if (seen.pointerdown && seen.mousedown && seen.wheel) {
+      document.getElementById('out').textContent = [
+        window.screenX + ',' + window.screenY,
+        seen.pointerdown,
+        seen.mousedown,
+        seen.wheel,
+      ].join('|');
+    }
+  };
+  document.addEventListener('pointerdown', record);
+  document.addEventListener('mousedown', record);
+  document.addEventListener('wheel', record);
+</script>"#;
+    let server = server(&[("/", page)]);
+    let mut window = Window::open(Size::new(600, 500), 1.0);
+    window.view.move_to(PointF::new(150.0, 90.0));
+    window.load(&server.url("/"));
+    // Draw a frame so `UpdateScreenRects` is processed by the committed document.
+    let _ = window.try_pixel(10, TOP as u32 + 10);
+
+    // Click & wheel inside the web view at client (200, 60) => window (200, TOP + 60).
+    let win_x = 200.0;
+    let win_y = TOP + 60.0;
+    window.view.pointer_moved(PointF::new(win_x, win_y));
+    window.view.mouse_input(MouseButton::Left, true);
+    window.view.mouse_input(MouseButton::Left, false);
+    window.view.wheel(ScrollDelta::Lines { x: 0.0, y: -1.0 });
+
+    let expected_sx = 150.0 + 200.0;
+    let expected_sy = 90.0 + TOP + 60.0;
+    let pair = format!("200,60,{expected_sx},{expected_sy}");
+    window.until_out(TabId(0), &format!("150,90|{pair}|{pair}|{pair}"));
+    window.close();
+}

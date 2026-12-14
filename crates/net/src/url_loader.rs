@@ -159,10 +159,16 @@ pub fn concat(mut pieces: Vec<Bytes>) -> Bytes {
 
 /// Loads `request` up to its response's head; with `redirects`, telling
 /// of each redirect it would follow and waiting there until it may.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-entry URL loader receiving network service state and per-load options"
+)]
 pub(crate) async fn load(
     transport: &HttpTransport,
     cookies: &crate::cookies::CookieJar,
     cache: &crate::http_cache::HttpCache,
+    client_hints_config: &crate::client_hints::ClientHintConfig,
+    client_hints: &crate::client_hints::ClientHintContext,
     request: &ResourceRequest,
     mut upload_body: Option<crate::blob_source::UploadBody>,
     mut redirects: Option<Redirects<'_>>,
@@ -351,12 +357,20 @@ pub(crate) async fn load(
                 &mut sent,
             );
         }
-        // Attach `Referer` and Fetch Metadata (`Sec-Fetch-*`) before the HTTP
-        // cache so `Vary: Referer` and `Vary: Sec-Fetch-*` match the hop.
+        // Attach `Referer`, Fetch Metadata (`Sec-Fetch-*`), `Accept-Language`,
+        // and `Sec-CH-UA*` after CORS preflight evaluation and before the HTTP
+        // cache so `Vary` matching sees the exact hop headers.
         if let Some(referer) = &hop_referer {
             sent.push(("referer".to_owned(), referer.clone()));
         }
         crate::sec_fetch::add_headers(request, &url_chain, &wire_url, &mut sent);
+        crate::client_hints::add_headers(
+            client_hints_config,
+            client_hints,
+            request,
+            &wire_url,
+            &mut sent,
+        );
         if let Some(id) = request
             .event_source
             .as_ref()
@@ -500,6 +514,14 @@ pub(crate) async fn load(
                 if let Some(next_policy) = crate::referrer::parse_header(&raw.headers) {
                     current_policy = next_policy;
                 }
+                // Persist `Accept-CH` from trustworthy main-frame navigation
+                // redirects before the next hop so same-origin redirects receive
+                // newly requested high-entropy hints immediately.
+                if crate::client_hints::is_main_frame_navigation(request) {
+                    client_hints_config
+                        .accept_ch
+                        .update_from_response(&url, &raw.headers);
+                }
                 // Its body isn't read: dropping it closes the connection.
                 if let Some(redirects) = &mut redirects {
                     let mime = content_type(&raw.headers)
@@ -520,6 +542,15 @@ pub(crate) async fn load(
                 }
             }
             None => {
+                // Update `Accept-CH` on committed trustworthy main-frame
+                // navigation responses (204/205 do not commit a document).
+                if crate::client_hints::is_main_frame_navigation(request)
+                    && !matches!(raw.status, 204 | 205)
+                {
+                    client_hints_config
+                        .accept_ch
+                        .update_from_response(&url, &raw.headers);
+                }
                 let response = filter(
                     &cors,
                     respond(

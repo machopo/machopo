@@ -61,6 +61,7 @@
 
 mod blob;
 mod blob_source;
+pub mod client_hints;
 mod content_encoding;
 pub mod cookies;
 mod corp;
@@ -104,6 +105,7 @@ pub use blob::{
 pub use blob_source::{
     BlobSource, UploadBody, UploadBodyPart, drain_consumer_exact, relay_consumer_exact,
 };
+pub use client_hints::{ClientHintContext, ClientHintPolicy, MAX_ACCEPT_CH_ORIGINS};
 pub use cookies::{
     CanonicalCookie, CookieInclusionStatus, CookieMonster, CookieOptions, CookieSameSite,
     CookieSourceType, ExclusionReason, ParsedCookie, SameSiteCookieContext,
@@ -180,9 +182,18 @@ enum Job {
     WebSocket(websocket::WebSocketJob),
 }
 
+/// Browser-internal per-request options supplied alongside a
+/// [`ResourceRequest`] (never serialized over IPC).
+#[derive(Default)]
+pub struct LoadOptions {
+    pub upload_body: Option<UploadBody>,
+    pub client_hints: ClientHintContext,
+}
+
 struct Load {
     request: ResourceRequest,
     upload_body: Option<UploadBody>,
+    client_hints: ClientHintContext,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 }
@@ -271,13 +282,21 @@ impl LoadHandle {
 }
 
 /// `network::mojom::NetworkContextParams`, the part of it machopo has: the
-/// user agent, and what only web tests set. The default sends no
-/// `User-Agent` and changes nothing else.
-#[derive(Debug, Clone, Default)]
+/// user agent, Client Hints metadata, default `Accept-Language`, and what only
+/// web tests set.
+#[derive(Debug, Clone)]
 pub struct NetworkContextParams {
     /// What requests send as `User-Agent`: the browser's, the one
     /// `navigator.userAgent` answers too. Empty: none.
     pub user_agent: String,
+    /// Structured User-Agent Client Hints metadata sent as `Sec-CH-UA*` on
+    /// potentially trustworthy HTTP requests (Chromium's
+    /// `blink::UserAgentMetadata`). `None` disables `Sec-CH-UA*` attachment.
+    pub user_agent_metadata: Option<site::user_agent::UserAgentMetadata>,
+    /// Default `Accept-Language` header attached to non-preflight HTTP requests
+    /// that did not specify one (Chromium's `NetworkContextParams::accept_language`).
+    /// Empty disables default attachment.
+    pub accept_language: String,
     /// Which hosts resolve to a fixed address, or not at all, instead of
     /// asking the system (`--host-resolver-rules`).
     pub host_resolver_rules: HostMappingRules,
@@ -298,6 +317,21 @@ pub struct NetworkContextParams {
     /// (`NetworkContextParams::http_cache_max_size`); 0: as Chromium's
     /// `PreferredCacheSize` makes of what its disk has free.
     pub http_cache_max_size: u64,
+}
+
+impl Default for NetworkContextParams {
+    fn default() -> Self {
+        Self {
+            user_agent: String::new(),
+            user_agent_metadata: Some(site::user_agent::UserAgentMetadata::default_for_platform()),
+            accept_language: site::user_agent::default_accept_language(),
+            host_resolver_rules: HostMappingRules::default(),
+            additional_trust_anchors: Vec::new(),
+            data_directory: None,
+            http_cache_directory: None,
+            http_cache_max_size: 0,
+        }
+    }
 }
 
 impl NetworkContextParams {
@@ -379,6 +413,7 @@ impl NetworkContext {
                 runtime.block_on(async move {
                     let transport = http::HttpTransport::new(&params);
                     let websockets = websocket::WebSocketContext::new(&params);
+                    let client_hints_config = client_hints::ClientHintConfig::new(&params);
                     // The context's cookies and HTTP cache, which its
                     // loads share.
                     let cookies = cookies::CookieJar::new(store);
@@ -419,6 +454,7 @@ impl NetworkContext {
                         let transport = transport.clone();
                         let cookies = cookies.clone();
                         let cache = cache.clone();
+                        let client_hints_config = client_hints_config.clone();
                         let mut state = job.state.lock().unwrap_or_else(|e| e.into_inner());
                         if state.cancelled {
                             continue;
@@ -427,8 +463,10 @@ impl NetworkContext {
                             transport,
                             cookies,
                             cache,
+                            client_hints_config,
                             job.request,
                             job.upload_body,
+                            job.client_hints,
                             job.listener,
                             job.state.clone(),
                         ));
@@ -508,9 +546,29 @@ impl NetworkContext {
         at_redirects: AtRedirects,
         client: impl UrlLoaderClient + 'static,
     ) -> LoadHandle {
+        self.load_with_options(
+            request,
+            LoadOptions {
+                upload_body,
+                client_hints: ClientHintContext::default(),
+            },
+            at_redirects,
+            client,
+        )
+    }
+
+    /// Like [`load`](Self::load), attaching browser-internal [`LoadOptions`]
+    /// (streaming upload body and Client Hints delegation context).
+    pub fn load_with_options(
+        &self,
+        request: ResourceRequest,
+        options: LoadOptions,
+        at_redirects: AtRedirects,
+        client: impl UrlLoaderClient + 'static,
+    ) -> LoadHandle {
         self.start_load(
             request,
-            upload_body,
+            options,
             Listener::Client {
                 client: Box::new(client),
                 at_redirects,
@@ -537,9 +595,26 @@ impl NetworkContext {
         upload_body: Option<UploadBody>,
         done: impl FnOnce(LoadResult) + Send + 'static,
     ) -> LoadHandle {
+        self.fetch_with_options(
+            request,
+            LoadOptions {
+                upload_body,
+                client_hints: ClientHintContext::default(),
+            },
+            done,
+        )
+    }
+
+    /// Like [`fetch`](Self::fetch), attaching browser-internal [`LoadOptions`].
+    pub fn fetch_with_options(
+        &self,
+        request: ResourceRequest,
+        options: LoadOptions,
+        done: impl FnOnce(LoadResult) + Send + 'static,
+    ) -> LoadHandle {
         self.start_load(
             request,
-            upload_body,
+            options,
             Listener::Whole {
                 on_redirect: None,
                 done: Box::new(done),
@@ -570,9 +645,29 @@ impl NetworkContext {
         on_redirect: impl FnMut(RedirectInfo) + Send + 'static,
         done: impl FnOnce(LoadResult) + Send + 'static,
     ) -> LoadHandle {
+        self.fetch_with_redirects_and_options(
+            request,
+            LoadOptions {
+                upload_body,
+                client_hints: ClientHintContext::default(),
+            },
+            on_redirect,
+            done,
+        )
+    }
+
+    /// Like [`fetch_with_redirects`](Self::fetch_with_redirects), attaching
+    /// browser-internal [`LoadOptions`].
+    pub fn fetch_with_redirects_and_options(
+        &self,
+        request: ResourceRequest,
+        options: LoadOptions,
+        on_redirect: impl FnMut(RedirectInfo) + Send + 'static,
+        done: impl FnOnce(LoadResult) + Send + 'static,
+    ) -> LoadHandle {
         self.start_load(
             request,
-            upload_body,
+            options,
             Listener::Whole {
                 on_redirect: Some(Box::new(on_redirect)),
                 done: Box::new(done),
@@ -583,13 +678,14 @@ impl NetworkContext {
     fn start_load(
         &self,
         request: ResourceRequest,
-        upload_body: Option<UploadBody>,
+        options: LoadOptions,
         listener: Listener,
     ) -> LoadHandle {
         let state = Arc::new(Mutex::new(LoadState::default()));
         let job = Job::Load(Load {
             request,
-            upload_body,
+            upload_body: options.upload_body,
+            client_hints: options.client_hints,
             listener,
             state: state.clone(),
         });
@@ -966,12 +1062,18 @@ impl NetworkContext {
 
 /// One load's task on the `NetworkService` thread: loads `request` and tells
 /// its listener.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal network-service task entry carrying shared handles and per-load options"
+)]
 async fn run(
     transport: http::HttpTransport,
     cookies: cookies::CookieJar,
     cache: http_cache::HttpCache,
+    client_hints_config: client_hints::ClientHintConfig,
     request: ResourceRequest,
     upload_body: Option<UploadBody>,
+    client_hints: ClientHintContext,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 ) {
@@ -988,6 +1090,8 @@ async fn run(
                 &transport,
                 &cookies,
                 &cache,
+                &client_hints_config,
+                &client_hints,
                 &request,
                 upload_body,
                 redirects,
@@ -1016,6 +1120,8 @@ async fn run(
                     &transport,
                     &cookies,
                     &cache,
+                    &client_hints_config,
+                    &client_hints,
                     &request,
                     upload_body,
                     redirects,

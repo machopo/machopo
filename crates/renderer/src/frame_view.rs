@@ -3159,6 +3159,7 @@ pub(crate) struct Frame {
     /// Whether the root frame owes a `window` / `visualViewport` `resize`.
     root_resize_pending: bool,
     device_scale_factor: f32,
+    view_screen_rect: Option<RectF>,
     window_screen_rect: Option<RectF>,
     screen_info: Option<protocol::renderer::ScreenInfo>,
     /// Previously resolved portrait/landscape flag (`height > width`), used to
@@ -3192,6 +3193,7 @@ impl Frame {
             last_viewport_size: None,
             root_resize_pending: false,
             device_scale_factor: 1.0,
+            view_screen_rect: None,
             window_screen_rect: None,
             screen_info: None,
             last_screen_portrait: None,
@@ -3350,6 +3352,12 @@ impl Frame {
         self.viewport = viewport;
         self.device_scale_factor = device_scale_factor;
         changed
+    }
+
+    /// The web view viewport's rect on the screen, as the browser last told
+    /// it (`RendererMsg::UpdateScreenRects`).
+    pub(crate) fn set_view_screen_rect(&mut self, rect: Option<RectF>) {
+        self.view_screen_rect = rect;
     }
 
     /// The browser window's rect on the screen, as the browser last told
@@ -4024,6 +4032,10 @@ impl dom_api::FrameLayout for Frame {
 
     fn window_screen_rect(&self) -> Option<RectF> {
         self.window_screen_rect
+    }
+
+    fn view_screen_rect(&self) -> Option<RectF> {
+        self.view_screen_rect
     }
 
     fn screen_info(&self) -> Option<protocol::renderer::ScreenInfo> {

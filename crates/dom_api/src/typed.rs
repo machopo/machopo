@@ -1593,6 +1593,26 @@ pub trait Front: DictFront {
         let _ = numbers;
         unreachable!("a front end binding a member giving a frozen array makes it")
     }
+    /// Reads a required WebIDL `sequence<DOMString>` iterable at `index`.
+    fn string_sequence_arg(&mut self, index: usize) -> Option<Vec<String>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding a sequence<DOMString> argument reads it")
+    }
+    /// Returns the cached `FrozenArray<NavigatorUABrandVersion>` for
+    /// `NavigatorUAData.brands`.
+    fn finish_ua_brands(&mut self, brands: Vec<BrandVersion>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = brands;
+        unreachable!("a front end binding NavigatorUAData builds its brands")
+    }
+    /// Returns a `UADataValues` / `UALowEntropyJSON` dictionary object, or an
+    /// immediately resolved `Promise<UADataValues>` when `as_promise` is true.
+    fn finish_ua_data_values(&mut self, values: UaDataValues, as_promise: bool) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (values, as_promise);
+        unreachable!("a front end binding NavigatorUAData builds UADataValues")
+    }
     /// A new object of the members, in order (a dictionary).
     fn finish_dictionary(&mut self, members: Vec<(&'static str, DictValue)>) {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
@@ -10263,6 +10283,7 @@ pub fn realm_document<'gc>(cx: &dom::Cx<'_, 'gc>, object: ObjectRef<'gc>) -> Opt
         ObjectRef::Navigator(navigator) => cx.navigator_window(navigator),
         ObjectRef::UserActivation(activation) => Some(cx.user_activation_window(activation)),
         ObjectRef::Scheduling(scheduling) => Some(cx.scheduling_window(scheduling)),
+        ObjectRef::NavigatorUAData(data) => cx.user_agent_data_window(data),
         ObjectRef::Screen(screen) => Some(cx.screen_window(screen)),
         ObjectRef::BarProp(bar_prop) => Some(cx.bar_prop_window(bar_prop)),
         ObjectRef::Storage(storage) => Some(cx.storage_window(storage)),
@@ -10523,6 +10544,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::WakeLock(_) => const { crate::declare::interface_index("WakeLock") },
         ObjectRef::Scheduling(_) => const { crate::declare::interface_index("Scheduling") },
+        ObjectRef::NavigatorUAData(_) => {
+            const { crate::declare::interface_index("NavigatorUAData") }
+        }
         ObjectRef::Screen(_) => const { crate::declare::interface_index("Screen") },
         ObjectRef::BarProp(_) => const { crate::declare::interface_index("BarProp") },
         ObjectRef::Storage(_) => const { crate::declare::interface_index("Storage") },
@@ -12499,6 +12523,124 @@ impl ObjectType for dom::Scheduling {
 
     fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
         ObjectRef::Scheduling(object)
+    }
+}
+
+impl ObjectType for dom::NavigatorUAData {
+    type Ref<'gc> = Gc<'gc, dom::NavigatorUAData>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::NavigatorUAData>(cx)
+            .expect("the front end's checks: `this` is a NavigatorUAData")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::NavigatorUAData(object)
+    }
+}
+
+/// Required WebIDL `sequence<DOMString>` argument (`getHighEntropyValues(hints)`).
+pub struct StringSequence;
+
+impl ArgType for StringSequence {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Vec<String>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a [String];
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Vec<String>> {
+        front.string_sequence_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Vec<String>,
+        _: usize,
+    ) -> Result<&'a [String], ApiError> {
+        Ok(taken.as_slice())
+    }
+}
+
+pub use site::user_agent::BrandVersion;
+
+/// Engine-independent `UADataValues` / `UALowEntropyJSON` payload produced by
+/// `NavigatorUAData.toJSON()` and `NavigatorUAData.getHighEntropyValues()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UaDataValues {
+    pub brands: Vec<BrandVersion>,
+    pub mobile: bool,
+    pub platform: String,
+    pub architecture: Option<String>,
+    pub bitness: Option<String>,
+    pub form_factors: Option<Vec<String>>,
+    pub full_version_list: Option<Vec<BrandVersion>>,
+    pub model: Option<String>,
+    pub platform_version: Option<String>,
+    pub ua_full_version: Option<String>,
+    pub wow64: Option<bool>,
+}
+
+impl UaDataValues {
+    pub fn low_entropy(meta: &site::user_agent::UserAgentMetadata) -> Self {
+        Self {
+            brands: meta.brands.clone(),
+            mobile: meta.mobile,
+            platform: meta.platform.clone(),
+            architecture: None,
+            bitness: None,
+            form_factors: None,
+            full_version_list: None,
+            model: None,
+            platform_version: None,
+            ua_full_version: None,
+            wow64: None,
+        }
+    }
+}
+
+/// `FrozenArray<NavigatorUABrandVersion>` result (`NavigatorUAData.brands`).
+pub struct UaBrands;
+
+impl RetType for UaBrands {
+    const DESC: TypeDesc = TypeDesc::Any;
+    finished_after!(Vec<BrandVersion>, finish_ua_brands);
+}
+
+/// `UALowEntropyJSON` dictionary result (`NavigatorUAData.toJSON()`).
+pub struct UaLowEntropyJson;
+
+impl RetType for UaLowEntropyJson {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = UaDataValues;
+    no_prepared!();
+    type Pending<F: FrontTypes> = UaDataValues;
+
+    fn give<'gc, O: OpFront>(_: &mut O, _: &ApiCx<'_, 'gc>, value: UaDataValues) -> UaDataValues {
+        value
+    }
+
+    fn finish<F: Front>(front: &mut F, value: UaDataValues) {
+        front.finish_ua_data_values(value, false);
+    }
+}
+
+/// `Promise<UADataValues>` result (`NavigatorUAData.getHighEntropyValues()`).
+pub struct UaDataValuesPromise;
+
+impl RetType for UaDataValuesPromise {
+    const DESC: TypeDesc = TypeDesc::Promise("UADataValues");
+    type Ret<'gc> = UaDataValues;
+    no_prepared!();
+    type Pending<F: FrontTypes> = UaDataValues;
+
+    fn give<'gc, O: OpFront>(_: &mut O, _: &ApiCx<'_, 'gc>, value: UaDataValues) -> UaDataValues {
+        value
+    }
+
+    fn finish<F: Front>(front: &mut F, value: UaDataValues) {
+        front.finish_ua_data_values(value, true);
     }
 }
 

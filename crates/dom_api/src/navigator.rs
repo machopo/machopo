@@ -12,11 +12,14 @@
 //! (Chromium's `NetworkQualityEstimator`), so it answers what Chrome does
 //! without one, and never fires `change`.
 
-use dom::{DomString, EventTargetImpl, Navigator, NodeId, Scheduling, UserActivation, Window};
+use dom::{
+    DomString, EventTargetImpl, Navigator, NavigatorUAData, NodeId, Scheduling, UserActivation,
+    Window,
+};
 use elise::{Gc, Persistent};
 
 use crate::interfaces::IsInputPendingOptions;
-use crate::typed::{DomStr, ScriptHost};
+use crate::typed::{DomStr, ScriptHost, UaDataValues};
 use crate::{ApiCx, ApiError};
 
 /// What an input event waiting for the main thread is for, as
@@ -134,20 +137,30 @@ pub(crate) fn vendor_sub<'gc>(
     string("")
 }
 
-/// machopo has no language setting: what Chrome says in English.
+/// machopo has no language setting: single-source default shared with HTTP
+/// `Accept-Language`.
 pub(crate) fn language<'gc>(
     _: &ApiCx<'_, 'gc>,
     _: Gc<'gc, Navigator>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    string("en-US")
+    string(
+        site::user_agent::DEFAULT_LANGUAGES
+            .first()
+            .copied()
+            .unwrap_or("en-US"),
+    )
 }
 
-/// A new array each time (Chrome's is too).
+/// A new array each time (Chrome's is too), from the same single-source
+/// default language list as HTTP `Accept-Language`.
 pub(crate) fn languages<'gc>(
     _: &ApiCx<'_, 'gc>,
     _: Gc<'gc, Navigator>,
 ) -> Result<Vec<DomString>, ApiError> {
-    Ok(vec![DomString::new("en-US"), DomString::new("en")])
+    Ok(site::user_agent::DEFAULT_LANGUAGES
+        .iter()
+        .map(|lang| DomString::new(lang))
+        .collect())
 }
 
 /// machopo isn't told of the network going away.
@@ -301,4 +314,79 @@ pub(crate) fn save_data<'gc>(
     _: Gc<'gc, EventTargetImpl>,
 ) -> Result<bool, ApiError> {
     Ok(false)
+}
+
+/// `navigator.userAgentData`: `[SameObject]`, shared by `Navigator` and
+/// `WorkerNavigator` in secure contexts (WICG UA-CH).
+pub(crate) fn navigator_user_agent_data<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Navigator>,
+) -> Result<Gc<'gc, NavigatorUAData>, ApiError> {
+    Ok(cx.navigator_user_agent_data(this))
+}
+
+/// `NavigatorUAData.brands`: low-entropy brand list aligned with `Sec-CH-UA`.
+pub(crate) fn ua_data_brands<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, NavigatorUAData>,
+) -> Result<Vec<site::user_agent::BrandVersion>, ApiError> {
+    Ok(site::user_agent::UserAgentMetadata::default_for_platform().brands)
+}
+
+/// `NavigatorUAData.mobile`: aligned with `Sec-CH-UA-Mobile`.
+pub(crate) fn ua_data_mobile<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, NavigatorUAData>,
+) -> Result<bool, ApiError> {
+    Ok(site::user_agent::UserAgentMetadata::default_for_platform().mobile)
+}
+
+/// `NavigatorUAData.platform`: aligned with `Sec-CH-UA-Platform`.
+pub(crate) fn ua_data_platform<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, NavigatorUAData>,
+) -> Result<DomStr<'gc>, ApiError> {
+    string(site::user_agent::UserAgentMetadata::default_for_platform().platform)
+}
+
+/// `NavigatorUAData.toJSON()`: returns `{ brands, mobile, platform }`.
+pub(crate) fn ua_data_to_json<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, NavigatorUAData>,
+) -> Result<UaDataValues, ApiError> {
+    let meta = site::user_agent::UserAgentMetadata::default_for_platform();
+    Ok(UaDataValues::low_entropy(&meta))
+}
+
+/// `NavigatorUAData.getHighEntropyValues(hints)` (WICG UA-CH §6.1, Blink's
+/// `NavigatorUAData::getHighEntropyValues`): always includes the low-entropy
+/// triple, and populates requested high-entropy keys when allowed by the
+/// `ch-ua-high-entropy-values` Permissions Policy feature.
+pub(crate) fn ua_data_get_high_entropy_values<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, NavigatorUAData>,
+    hints: &[String],
+) -> Result<UaDataValues, ApiError> {
+    let meta = site::user_agent::UserAgentMetadata::default_for_platform();
+    let high_entropy_allowed = cx.user_agent_data_window(this).is_none_or(|window| {
+        let doc = cx.window_document(window);
+        cx.document_allows_feature(doc, site::PermissionsPolicyFeature::ChUaHighEntropyValues)
+    });
+    let mut out = UaDataValues::low_entropy(&meta);
+    if high_entropy_allowed {
+        for hint in hints {
+            match hint.as_str() {
+                "architecture" => out.architecture = Some(meta.architecture.clone()),
+                "bitness" => out.bitness = Some(meta.bitness.clone()),
+                "formFactors" => out.form_factors = Some(meta.form_factors.clone()),
+                "fullVersionList" => out.full_version_list = Some(meta.full_version_list.clone()),
+                "model" => out.model = Some(meta.model.clone()),
+                "platformVersion" => out.platform_version = Some(meta.platform_version.clone()),
+                "uaFullVersion" => out.ua_full_version = Some(meta.full_version.clone()),
+                "wow64" => out.wow64 = Some(meta.wow64),
+                _ => {}
+            }
+        }
+    }
+    Ok(out)
 }

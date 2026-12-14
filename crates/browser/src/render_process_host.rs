@@ -681,6 +681,13 @@ pub(crate) struct LoaderParams {
     /// to be of the same (Chromium's `ProcessLock`'s
     /// `WebExposedIsolationInfo`).
     pub(crate) isolation: Option<url::Origin>,
+    /// Authoritative Permissions Policy of the document or worker, used to
+    /// delegate User-Agent Client Hints on outgoing requests.
+    pub(crate) permissions_policy: Arc<site::PermissionsPolicy>,
+    /// Top-level document's committed tuple origin (`None` when opaque), used
+    /// to look up top-level `Accept-CH` opt-ins for subresource and worker
+    /// requests.
+    pub(crate) top_level_origin: Option<url::Origin>,
 }
 
 /// A renderer's loaders, by number, from 1. Kept while the renderer is:
@@ -786,6 +793,13 @@ impl Worker {
             };
             LoaderParams {
                 storage_key: site::StorageKey::first_party(&origin),
+                permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
+                    Some(&owner.permissions_policy),
+                    &[],
+                    Vec::new(),
+                    origin.clone(),
+                )),
+                top_level_origin: owner.top_level_origin.clone(),
                 origin,
                 trusted,
                 policy_container: owner.policy_container,
@@ -1001,6 +1015,8 @@ struct CheckedRequest {
     /// Validated and stripped (`http:`/`https:`, without credentials/fragment)
     /// candidate referrer URL to pass to `net`.
     referrer: Option<String>,
+    /// Browser-authoritative Client Hints delegation context for `net`.
+    client_hints: net::ClientHintContext,
 }
 
 /// Validated metadata for creating a dedicated worker from either a document
@@ -1008,6 +1024,7 @@ struct CheckedRequest {
 struct CheckedWorkerCreate {
     trusted: TrustedParams,
     referrer: Option<String>,
+    client_hints: net::ClientHintContext,
     owner_params: LoaderParams,
     owner_opaque: bool,
     parent_blob_opaque_owner: Option<WorkerToken>,
@@ -1116,6 +1133,7 @@ fn check_request(
             Some(_) => return Err(BadMessageReason::InitiatorMismatch),
         }
         let referrer = sanitize_referrer(request, opaque, &lock)?;
+        let client_hints = client_hints_for_loader(&params, opaque);
         let mut trusted = if opaque && params.origin.is_tuple() {
             opaque_context(&params.trusted)
         } else {
@@ -1132,6 +1150,7 @@ fn check_request(
             trusted,
             blob_partition,
             referrer,
+            client_hints,
         }));
     }
     let params = loaders
@@ -1163,11 +1182,33 @@ fn check_request(
     } else {
         BlobPartition::StorageKey(params.storage_key.clone())
     };
+    let client_hints = client_hints_for_loader(params, opaque);
     Ok(Some(CheckedRequest {
         trusted,
         blob_partition,
         referrer,
+        client_hints,
     }))
+}
+
+/// Builds the browser-internal [`net::ClientHintContext`] for a subresource or
+/// worker request using `params`. An opaque initiator borrowing a tuple-origin
+/// loader receives a child opaque policy so `self`-only hints do not leak.
+fn client_hints_for_loader(params: &LoaderParams, opaque: bool) -> net::ClientHintContext {
+    let policy = if opaque && params.origin.is_tuple() {
+        Arc::new(site::PermissionsPolicy::create_from_parent(
+            Some(&params.permissions_policy),
+            &[],
+            Vec::new(),
+            url::Origin::new_opaque(),
+        ))
+    } else {
+        params.permissions_policy.clone()
+    };
+    net::ClientHintContext {
+        top_level_origin: params.top_level_origin.clone(),
+        policy: net::ClientHintPolicy::Document(policy),
+    }
 }
 
 /// Validates `DedicatedWorkerCreated` against either its `parent_worker`'s
@@ -1199,6 +1240,7 @@ fn check_worker_create(
         return Ok(Some(CheckedWorkerCreate {
             trusted: checked.trusted,
             referrer: checked.referrer,
+            client_hints: checked.client_hints,
             owner_params: known.effective_params(),
             owner_opaque: known.opaque,
             parent_blob_opaque_owner: known.blob_opaque_owner,
@@ -1212,6 +1254,7 @@ fn check_worker_create(
     Ok(Some(CheckedWorkerCreate {
         trusted: checked.trusted,
         referrer: checked.referrer,
+        client_hints: checked.client_hints,
         owner_params: params.clone(),
         owner_opaque: !params.origin.is_tuple(),
         parent_blob_opaque_owner: None,
@@ -2862,7 +2905,7 @@ impl IoThreadHost {
         load: LoadKey,
         blob_partition: &BlobPartition,
         request: ResourceRequest,
-        upload_body: Option<net::UploadBody>,
+        options: net::LoadOptions,
     ) {
         fetch_for_renderer(
             &self.network,
@@ -2872,7 +2915,7 @@ impl IoThreadHost {
             &self.loads,
             load,
             request,
-            upload_body,
+            options,
             None,
         );
     }
@@ -3088,7 +3131,10 @@ impl IoThreadHost {
                             &self.loads,
                             LoadKey::WorkerScript(worker),
                             request,
-                            None,
+                            net::LoadOptions {
+                                upload_body: None,
+                                client_hints: created.client_hints,
+                            },
                             Some(check),
                         );
                     }
@@ -3597,7 +3643,15 @@ impl IoThreadHost {
         };
         request.trusted = Some(checked.trusted);
         request.referrer = checked.referrer;
-        self.fetch(load, &checked.blob_partition, request, upload_body);
+        self.fetch(
+            load,
+            &checked.blob_partition,
+            request,
+            net::LoadOptions {
+                upload_body,
+                client_hints: checked.client_hints,
+            },
+        );
     }
 
     /// The renderer's channel closed (Chromium's `OnChannelError`): its
@@ -4167,7 +4221,7 @@ fn fetch_for_renderer(
     loads: &Loads,
     load: LoadKey,
     request: ResourceRequest,
-    upload_body: Option<net::UploadBody>,
+    options: net::LoadOptions,
     script_check: Option<WorkerScriptCheck>,
 ) {
     let streaming = match load {
@@ -4285,9 +4339,9 @@ fn fetch_for_renderer(
         } else {
             AtRedirects::Wait
         };
-        network.load_with_body(
+        network.load_with_options(
             request,
-            upload_body,
+            options,
             redirects,
             StreamingResourceClient {
                 request_id,
@@ -4309,9 +4363,9 @@ fn fetch_for_renderer(
         match load {
             LoadKey::Resource { worker, request_id } => {
                 let redirected = to_renderer.clone();
-                network.fetch_with_redirects_and_body(
+                network.fetch_with_redirects_and_options(
                     request,
-                    upload_body,
+                    options,
                     move |redirect| {
                         #[expect(
                             clippy::let_underscore_must_use,
@@ -4335,9 +4389,9 @@ fn fetch_for_renderer(
                 let follow_loads = loads.clone();
                 let sync_over = loads.clone();
                 let sync_answered = to_renderer.clone();
-                network.fetch_with_redirects_and_body(
+                network.fetch_with_redirects_and_options(
                     request,
-                    upload_body,
+                    options,
                     move |redirect| {
                         recorded
                             .lock()
@@ -4374,7 +4428,7 @@ fn fetch_for_renderer(
                     },
                 )
             }
-            LoadKey::WorkerScript(_) => network.fetch_with_body(request, upload_body, done),
+            LoadKey::WorkerScript(_) => network.fetch_with_options(request, options, done),
         }
     };
     held.insert(
@@ -4428,6 +4482,13 @@ pub(crate) mod tests {
             1,
             LoaderParams {
                 isolation: None,
+                permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
+                    None,
+                    &[],
+                    Vec::new(),
+                    a_origin.clone(),
+                )),
+                top_level_origin: Some(a_origin.clone()),
                 storage_key: site::StorageKey::first_party(&a_origin),
                 origin: a_origin,
                 trusted: TrustedParams {
@@ -4448,6 +4509,13 @@ pub(crate) mod tests {
             2,
             LoaderParams {
                 isolation: None,
+                permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
+                    None,
+                    &[],
+                    Vec::new(),
+                    opaque_origin.clone(),
+                )),
+                top_level_origin: None,
                 storage_key: site::StorageKey::first_party(&opaque_origin),
                 origin: opaque_origin,
                 trusted: TrustedParams::default(),
@@ -5767,6 +5835,13 @@ pub(crate) mod tests {
         let (mut host, forwarded, _renderer) = io_thread_host();
         let opaque_origin = url::Origin::new_opaque();
         let opaque_loader = LoaderParams {
+            permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
+                None,
+                &[],
+                Vec::new(),
+                opaque_origin.clone(),
+            )),
+            top_level_origin: None,
             origin: opaque_origin.clone(),
             storage_key: site::StorageKey::first_party(&opaque_origin),
             trusted: opaque_context(&host.loaders.lock().unwrap().params[&1].trusted),
@@ -6096,7 +6171,7 @@ pub(crate) mod tests {
                     request_id: u64::from(n),
                 },
                 request,
-                None,
+                net::LoadOptions::default(),
                 None,
             );
         };
@@ -6474,6 +6549,13 @@ pub(crate) mod tests {
             10,
             LoaderParams {
                 isolation: None,
+                permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
+                    None,
+                    &[],
+                    Vec::new(),
+                    origin.clone(),
+                )),
+                top_level_origin: origin.is_tuple().then(|| origin.clone()),
                 storage_key: site::StorageKey::first_party(&origin),
                 origin: origin.clone(),
                 trusted: TrustedParams {
@@ -6710,6 +6792,8 @@ pub(crate) mod tests {
         let origin = url::Origin::new_opaque();
         LoaderParams {
             isolation: None,
+            permissions_policy: Arc::new(site::PermissionsPolicy::default_for_opaque()),
+            top_level_origin: None,
             storage_key: site::StorageKey::first_party(&origin),
             origin,
             trusted: TrustedParams {
@@ -6822,6 +6906,13 @@ pub(crate) mod tests {
             });
             LoaderParams {
                 isolation: None,
+                permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
+                    None,
+                    &[],
+                    Vec::new(),
+                    origin.clone(),
+                )),
+                top_level_origin: None,
                 storage_key: site::StorageKey::first_party(&origin),
                 origin,
                 trusted: TrustedParams {
