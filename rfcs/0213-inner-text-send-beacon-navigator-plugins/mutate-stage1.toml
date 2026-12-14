@@ -1,0 +1,149 @@
+# Stage 1 mutation test spec (temporary; remove before merging RFC 0213).
+test = ["cargo", "test", "-p", "dom_js", "--test", "it", "navigator_plugins::"]
+timeout = 300
+
+[[mutant]]
+name = "plugins_same_object"
+file = "crates/dom/src/navigator.rs"
+from = "        navigator.plugins.set(self.gc, Some(plugins));"
+to = "        let _ = &navigator;"
+
+[[mutant]]
+name = "mime_types_same_object"
+file = "crates/dom/src/navigator.rs"
+from = "        navigator.mime_types.set(self.gc, Some(mime_types));"
+to = "        let _ = &navigator;"
+
+[[mutant]]
+name = "plugin_slot_cache"
+file = "crates/dom/src/navigator.rs"
+from = "        slot.set(self.gc, Some(plugin));"
+to = "        let _ = slot;"
+
+[[mutant]]
+name = "mime_type_slot_cache"
+file = "crates/dom/src/navigator.rs"
+from = "        slot.set(self.gc, Some(mime_type));"
+to = "        let _ = slot;"
+
+[[mutant]]
+name = "enabled_plugin_index_0"
+file = "crates/dom/src/navigator.rs"
+from = "        self.plugin_array_item(plugins, 0)"
+to = "        self.plugin_array_item(plugins, 1)"
+
+[[mutant]]
+name = "pdf_viewer_enabled_true"
+file = "crates/dom_api/src/navigator.rs"
+from = """pub(crate) fn pdf_viewer_enabled<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, Navigator>,
+) -> Result<bool, ApiError> {
+    Ok(true)
+}"""
+to = """pub(crate) fn pdf_viewer_enabled<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, Navigator>,
+) -> Result<bool, ApiError> {
+    Ok(false)
+}"""
+
+[[mutant]]
+name = "java_enabled_false"
+file = "crates/dom_api/src/navigator.rs"
+from = """pub(crate) fn java_enabled<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, Navigator>,
+) -> Result<bool, ApiError> {
+    Ok(false)
+}"""
+to = """pub(crate) fn java_enabled<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, Navigator>,
+) -> Result<bool, ApiError> {
+    Ok(true)
+}"""
+
+[[mutant]]
+name = "plugin_array_length_five"
+file = "crates/dom_api/src/navigator.rs"
+from = """pub(crate) fn plugin_array_length<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, PluginArray>,
+) -> Result<u32, ApiError> {
+    const { assert!(PDF_PLUGIN_NAMES.len() == 5) };
+    Ok(5)
+}"""
+to = """pub(crate) fn plugin_array_length<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, PluginArray>,
+) -> Result<u32, ApiError> {
+    const { assert!(PDF_PLUGIN_NAMES.len() == 5) };
+    Ok(4)
+}"""
+
+[[mutant]]
+name = "plugin_array_named_item"
+file = "crates/dom_api/src/navigator.rs"
+from = """pub(crate) fn plugin_array_named_item<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PluginArray>,
+    name: &str,
+) -> Result<Option<Gc<'gc, Plugin>>, ApiError> {
+    let Some(pos) = PDF_PLUGIN_NAMES.iter().position(|&entry| entry == name) else {
+        return Ok(None);
+    };"""
+to = """pub(crate) fn plugin_array_named_item<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PluginArray>,
+    name: &str,
+) -> Result<Option<Gc<'gc, Plugin>>, ApiError> {
+    let Some(pos) = PDF_PLUGIN_NAMES.iter().position(|&entry| entry != name) else {
+        return Ok(None);
+    };"""
+
+[[mutant]]
+name = "mime_type_array_named_item"
+file = "crates/dom_api/src/navigator.rs"
+from = """pub(crate) fn mime_type_array_named_item<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, MimeTypeArray>,
+    name: &str,
+) -> Result<Option<Gc<'gc, MimeType>>, ApiError> {
+    let Some(pos) = PDF_MIME_TYPES.iter().position(|&entry| entry == name) else {
+        return Ok(None);
+    };"""
+to = """pub(crate) fn mime_type_array_named_item<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, MimeTypeArray>,
+    name: &str,
+) -> Result<Option<Gc<'gc, MimeType>>, ApiError> {
+    let Some(pos) = PDF_MIME_TYPES.iter().position(|&entry| entry != name) else {
+        return Ok(None);
+    };"""
+
+[[mutant]]
+name = "plugin_named_item"
+file = "crates/dom_api/src/navigator.rs"
+from = """pub(crate) fn plugin_named_item<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Plugin>,
+    name: &str,
+) -> Result<Option<Gc<'gc, MimeType>>, ApiError> {
+    let Some(pos) = PDF_MIME_TYPES.iter().position(|&entry| entry == name) else {
+        return Ok(None);
+    };"""
+to = """pub(crate) fn plugin_named_item<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Plugin>,
+    name: &str,
+) -> Result<Option<Gc<'gc, MimeType>>, ApiError> {
+    let Some(pos) = PDF_MIME_TYPES.iter().position(|&entry| entry != name) else {
+        return Ok(None);
+    };"""
+
+[[mutant]]
+name = "plugin_filename"
+file = "crates/dom_api/src/navigator.rs"
+from = 'const PDF_PLUGIN_FILENAME: &str = "internal-pdf-viewer";'
+to = 'const PDF_PLUGIN_FILENAME: &str = "pdf-viewer";'

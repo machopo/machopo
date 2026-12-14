@@ -1552,6 +1552,12 @@ crate::declare! {
         attribute maxTouchPoints: i32, get = navigator::max_touch_points;
         // NavigatorAutomationInformation (WebDriver's)
         attribute webdriver: bool, get = navigator::webdriver;
+        // NavigatorPlugins (HTML §8.9.1.5): `[SameObject]` on `plugins` and
+        // `mimeTypes`.
+        attribute plugins: PluginArray, get = navigator::plugins;
+        attribute mimeTypes: MimeTypeArray, get = navigator::mime_types;
+        attribute pdfViewerEnabled: bool, get = navigator::pdf_viewer_enabled;
+        method javaEnabled() -> bool = navigator::java_enabled;
         // HTML's `NavigatorUserActivation`; `[SameObject]`.
         attribute userActivation: UserActivation, get = navigator::user_activation;
         // The other specs' partials Chrome has on the desktop, each
@@ -1576,6 +1582,53 @@ crate::declare! {
         method getHighEntropyValues(hints: StringSequence) -> UaDataValuesPromise =
             navigator::ua_data_get_high_entropy_values;
         method toJSON() -> UaLowEntropyJson = navigator::ua_data_to_json;
+    }
+
+    // HTML §8.9.1.5 `PluginArray` (`[LegacyUnenumerableNamedProperties]`).
+    interface PluginArray [type = dom::PluginArray] {
+        method refresh() = navigator::plugin_array_refresh;
+        // WebIDL `unsigned long`.
+        attribute length: u32, get = navigator::plugin_array_length;
+        #[indexed]
+        method item(index: u32) -> Option<Plugin> = navigator::plugin_array_item;
+        method namedItem(name: DomString) -> Option<Plugin> = navigator::plugin_array_named_item;
+        #[named(getter)]
+        method namedGetter(name: DomString) -> Option<Plugin> = navigator::plugin_array_named_item;
+    }
+
+    // HTML §8.9.1.5 `MimeTypeArray` (`[LegacyUnenumerableNamedProperties]`).
+    interface MimeTypeArray [type = dom::MimeTypeArray] {
+        // WebIDL `unsigned long`.
+        attribute length: u32, get = navigator::mime_type_array_length;
+        #[indexed]
+        method item(index: u32) -> Option<MimeType> = navigator::mime_type_array_item;
+        method namedItem(name: DomString) -> Option<MimeType> =
+            navigator::mime_type_array_named_item;
+        #[named(getter)]
+        method namedGetter(name: DomString) -> Option<MimeType> =
+            navigator::mime_type_array_named_item;
+    }
+
+    // HTML §8.9.1.5 `Plugin` (`[LegacyUnenumerableNamedProperties]`).
+    interface Plugin [type = dom::Plugin] {
+        attribute name: DomString, get = navigator::plugin_name;
+        attribute description: DomString, get = navigator::plugin_description;
+        attribute filename: DomString, get = navigator::plugin_filename;
+        // WebIDL `unsigned long`.
+        attribute length: u32, get = navigator::plugin_length;
+        #[indexed]
+        method item(index: u32) -> Option<MimeType> = navigator::plugin_item;
+        method namedItem(name: DomString) -> Option<MimeType> = navigator::plugin_named_item;
+        #[named(getter)]
+        method namedGetter(name: DomString) -> Option<MimeType> = navigator::plugin_named_item;
+    }
+
+    // HTML §8.9.1.5 `MimeType`.
+    interface MimeType [type = dom::MimeType] {
+        attribute r#type: DomString, get = navigator::mime_type_type;
+        attribute description: DomString, get = navigator::mime_type_description;
+        attribute suffixes: DomString, get = navigator::mime_type_suffixes;
+        attribute enabledPlugin: Plugin, get = navigator::mime_type_enabled_plugin;
     }
 
     // DOM's: a controller makes its signal and aborts it.

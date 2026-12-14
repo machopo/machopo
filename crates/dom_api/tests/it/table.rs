@@ -64,6 +64,10 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "Location",
             "Navigator",
             "NavigatorUAData",
+            "PluginArray",
+            "MimeTypeArray",
+            "Plugin",
+            "MimeType",
             "AbortController",
             "AbortSignal",
             "Headers",
@@ -426,6 +430,10 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "CustomElementRegistry"
                 | "Navigator"
                 | "NavigatorUAData"
+                | "PluginArray"
+                | "MimeTypeArray"
+                | "Plugin"
+                | "MimeType"
                 | "UserActivation"
                 | "AbortController"
                 | "AbortSignal"

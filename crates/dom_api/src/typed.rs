@@ -10284,6 +10284,10 @@ pub fn realm_document<'gc>(cx: &dom::Cx<'_, 'gc>, object: ObjectRef<'gc>) -> Opt
         ObjectRef::UserActivation(activation) => Some(cx.user_activation_window(activation)),
         ObjectRef::Scheduling(scheduling) => Some(cx.scheduling_window(scheduling)),
         ObjectRef::NavigatorUAData(data) => cx.user_agent_data_window(data),
+        ObjectRef::PluginArray(array) => cx.plugin_array_window(array),
+        ObjectRef::MimeTypeArray(array) => cx.mime_type_array_window(array),
+        ObjectRef::Plugin(plugin) => cx.plugin_window(plugin),
+        ObjectRef::MimeType(mime_type) => cx.mime_type_window(mime_type),
         ObjectRef::Screen(screen) => Some(cx.screen_window(screen)),
         ObjectRef::BarProp(bar_prop) => Some(cx.bar_prop_window(bar_prop)),
         ObjectRef::Storage(storage) => Some(cx.storage_window(storage)),
@@ -10547,6 +10551,10 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::NavigatorUAData(_) => {
             const { crate::declare::interface_index("NavigatorUAData") }
         }
+        ObjectRef::PluginArray(_) => const { crate::declare::interface_index("PluginArray") },
+        ObjectRef::MimeTypeArray(_) => const { crate::declare::interface_index("MimeTypeArray") },
+        ObjectRef::Plugin(_) => const { crate::declare::interface_index("Plugin") },
+        ObjectRef::MimeType(_) => const { crate::declare::interface_index("MimeType") },
         ObjectRef::Screen(_) => const { crate::declare::interface_index("Screen") },
         ObjectRef::BarProp(_) => const { crate::declare::interface_index("BarProp") },
         ObjectRef::Storage(_) => const { crate::declare::interface_index("Storage") },
@@ -12537,6 +12545,62 @@ impl ObjectType for dom::NavigatorUAData {
 
     fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
         ObjectRef::NavigatorUAData(object)
+    }
+}
+
+impl ObjectType for dom::PluginArray {
+    type Ref<'gc> = Gc<'gc, dom::PluginArray>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::PluginArray>(cx)
+            .expect("the front end's checks: `this` is a PluginArray")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::PluginArray(object)
+    }
+}
+
+impl ObjectType for dom::MimeTypeArray {
+    type Ref<'gc> = Gc<'gc, dom::MimeTypeArray>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::MimeTypeArray>(cx)
+            .expect("the front end's checks: `this` is a MimeTypeArray")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::MimeTypeArray(object)
+    }
+}
+
+impl ObjectType for dom::Plugin {
+    type Ref<'gc> = Gc<'gc, dom::Plugin>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::Plugin>(cx)
+            .expect("the front end's checks: `this` is a Plugin")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Plugin(object)
+    }
+}
+
+impl ObjectType for dom::MimeType {
+    type Ref<'gc> = Gc<'gc, dom::MimeType>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::MimeType>(cx)
+            .expect("the front end's checks: `this` is a MimeType")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::MimeType(object)
     }
 }
 

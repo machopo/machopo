@@ -65,6 +65,7 @@ mod named_properties;
 mod navigations;
 mod navigator;
 mod navigator_apis;
+mod navigator_plugins;
 mod node_tree;
 mod origin_agent_cluster;
 mod origins;

@@ -13,8 +13,8 @@
 //! without one, and never fires `change`.
 
 use dom::{
-    DomString, EventTargetImpl, Navigator, NavigatorUAData, NodeId, Scheduling, UserActivation,
-    Window,
+    DomString, EventTargetImpl, MimeType, MimeTypeArray, Navigator, NavigatorUAData, NodeId,
+    Plugin, PluginArray, Scheduling, UserActivation, Window,
 };
 use elise::{Gc, Persistent};
 
@@ -389,4 +389,209 @@ pub(crate) fn ua_data_get_high_entropy_values<'gc>(
         }
     }
     Ok(out)
+}
+
+/// HTML §8.9.1.5 hard-coded PDF viewer plugin names (Blink's `DOMPluginArray`).
+const PDF_PLUGIN_NAMES: [&str; 5] = [
+    "PDF Viewer",
+    "Chrome PDF Viewer",
+    "Chromium PDF Viewer",
+    "Microsoft Edge PDF Viewer",
+    "WebKit built-in PDF",
+];
+
+/// HTML §8.9.1.5 hard-coded PDF viewer MIME types (Blink's `DOMMimeTypeArray`).
+const PDF_MIME_TYPES: [&str; 2] = ["application/pdf", "text/pdf"];
+
+const PDF_DESCRIPTION: &str = "Portable Document Format";
+const PDF_PLUGIN_FILENAME: &str = "internal-pdf-viewer";
+const PDF_MIME_SUFFIXES: &str = "pdf";
+
+/// `navigator.plugins`: `[SameObject]` `PluginArray` (HTML §8.9.1.5).
+pub(crate) fn plugins<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Navigator>,
+) -> Result<Gc<'gc, PluginArray>, ApiError> {
+    Ok(cx.navigator_plugins(this))
+}
+
+/// `navigator.mimeTypes`: `[SameObject]` `MimeTypeArray` (HTML §8.9.1.5).
+pub(crate) fn mime_types<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Navigator>,
+) -> Result<Gc<'gc, MimeTypeArray>, ApiError> {
+    Ok(cx.navigator_mime_types(this))
+}
+
+/// `navigator.pdfViewerEnabled`: matches desktop Chrome/Firefox/Safari (`true`)
+/// so the five standard PDF viewer `Plugin` entries and two PDF `MimeType`
+/// entries are exposed per HTML §8.9.1.5.
+pub(crate) fn pdf_viewer_enabled<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, Navigator>,
+) -> Result<bool, ApiError> {
+    Ok(true)
+}
+
+/// `navigator.javaEnabled()`: always `false` per HTML §8.9.1.5.
+pub(crate) fn java_enabled<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, Navigator>,
+) -> Result<bool, ApiError> {
+    Ok(false)
+}
+
+/// `PluginArray.refresh()`: no-op per HTML §8.9.1.5.
+pub(crate) fn plugin_array_refresh<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, PluginArray>,
+) -> Result<(), ApiError> {
+    Ok(())
+}
+
+pub(crate) fn plugin_array_length<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, PluginArray>,
+) -> Result<u32, ApiError> {
+    const { assert!(PDF_PLUGIN_NAMES.len() == 5) };
+    Ok(5)
+}
+
+pub(crate) fn plugin_array_item<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PluginArray>,
+    index: u32,
+) -> Result<Option<Gc<'gc, Plugin>>, ApiError> {
+    Ok(u8::try_from(index)
+        .ok()
+        .and_then(|i| cx.plugin_array_item(this, i)))
+}
+
+pub(crate) fn plugin_array_named_item<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PluginArray>,
+    name: &str,
+) -> Result<Option<Gc<'gc, Plugin>>, ApiError> {
+    let Some(pos) = PDF_PLUGIN_NAMES.iter().position(|&entry| entry == name) else {
+        return Ok(None);
+    };
+    Ok(u8::try_from(pos)
+        .ok()
+        .and_then(|i| cx.plugin_array_item(this, i)))
+}
+
+pub(crate) fn mime_type_array_length<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, MimeTypeArray>,
+) -> Result<u32, ApiError> {
+    const { assert!(PDF_MIME_TYPES.len() == 2) };
+    Ok(2)
+}
+
+pub(crate) fn mime_type_array_item<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, MimeTypeArray>,
+    index: u32,
+) -> Result<Option<Gc<'gc, MimeType>>, ApiError> {
+    Ok(u8::try_from(index)
+        .ok()
+        .and_then(|i| cx.mime_type_array_item(this, i)))
+}
+
+pub(crate) fn mime_type_array_named_item<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, MimeTypeArray>,
+    name: &str,
+) -> Result<Option<Gc<'gc, MimeType>>, ApiError> {
+    let Some(pos) = PDF_MIME_TYPES.iter().position(|&entry| entry == name) else {
+        return Ok(None);
+    };
+    Ok(u8::try_from(pos)
+        .ok()
+        .and_then(|i| cx.mime_type_array_item(this, i)))
+}
+
+pub(crate) fn plugin_name<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Plugin>,
+) -> Result<DomStr<'gc>, ApiError> {
+    let name = PDF_PLUGIN_NAMES
+        .get(usize::from(cx.plugin_index(this)))
+        .copied()
+        .unwrap_or("");
+    string(name)
+}
+
+pub(crate) fn plugin_description<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, Plugin>,
+) -> Result<DomStr<'gc>, ApiError> {
+    string(PDF_DESCRIPTION)
+}
+
+pub(crate) fn plugin_filename<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, Plugin>,
+) -> Result<DomStr<'gc>, ApiError> {
+    string(PDF_PLUGIN_FILENAME)
+}
+
+pub(crate) fn plugin_length<'gc>(_: &ApiCx<'_, 'gc>, _: Gc<'gc, Plugin>) -> Result<u32, ApiError> {
+    const { assert!(PDF_MIME_TYPES.len() == 2) };
+    Ok(2)
+}
+
+pub(crate) fn plugin_item<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Plugin>,
+    index: u32,
+) -> Result<Option<Gc<'gc, MimeType>>, ApiError> {
+    Ok(u8::try_from(index)
+        .ok()
+        .and_then(|i| cx.plugin_mime_type_item(this, i)))
+}
+
+pub(crate) fn plugin_named_item<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Plugin>,
+    name: &str,
+) -> Result<Option<Gc<'gc, MimeType>>, ApiError> {
+    let Some(pos) = PDF_MIME_TYPES.iter().position(|&entry| entry == name) else {
+        return Ok(None);
+    };
+    Ok(u8::try_from(pos)
+        .ok()
+        .and_then(|i| cx.plugin_mime_type_item(this, i)))
+}
+
+pub(crate) fn mime_type_type<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, MimeType>,
+) -> Result<DomStr<'gc>, ApiError> {
+    let mime = PDF_MIME_TYPES
+        .get(usize::from(cx.mime_type_index(this)))
+        .copied()
+        .unwrap_or("");
+    string(mime)
+}
+
+pub(crate) fn mime_type_description<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, MimeType>,
+) -> Result<DomStr<'gc>, ApiError> {
+    string(PDF_DESCRIPTION)
+}
+
+pub(crate) fn mime_type_suffixes<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, MimeType>,
+) -> Result<DomStr<'gc>, ApiError> {
+    string(PDF_MIME_SUFFIXES)
+}
+
+pub(crate) fn mime_type_enabled_plugin<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, MimeType>,
+) -> Result<Gc<'gc, Plugin>, ApiError> {
+    Ok(cx.mime_type_enabled_plugin(this))
 }

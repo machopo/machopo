@@ -18,10 +18,12 @@ pub struct Navigator {
     /// Its window; none for a worker's global's (`worker`).
     window: Member<Window>,
     worker: Member<WorkerGlobalScope>,
-    /// Its `userActivation`, `geolocation`, `wakeLock`, `scheduling` and
-    /// `connection`, once asked for.
+    /// Its `userActivation`, `geolocation`, `wakeLock`, `scheduling`,
+    /// `connection`, `plugins`, and `mimeTypes`, once asked for.
     user_activation: Member<UserActivation>,
     user_agent_data: Member<NavigatorUAData>,
+    plugins: Member<PluginArray>,
+    mime_types: Member<MimeTypeArray>,
     pub(crate) geolocation: Member<crate::Geolocation>,
     pub(crate) wake_lock: Member<crate::WakeLock>,
     scheduling: Member<Scheduling>,
@@ -47,6 +49,49 @@ pub struct Scheduling {
 #[derive(GcObject)]
 pub struct NavigatorUAData {
     navigator: Member<Navigator>,
+    wrapper: JsEdge,
+}
+
+/// HTML §8.9.1.5 `PluginArray` (Blink's `DOMPluginArray`): lazily allocated on
+/// `Navigator` with five fixed PDF viewer `Plugin` slots so indexed, named,
+/// and `MimeType.enabledPlugin` lookups all preserve `[SameObject]` identity.
+#[derive(GcObject)]
+pub struct PluginArray {
+    navigator: Member<Navigator>,
+    plugin_0: Member<Plugin>,
+    plugin_1: Member<Plugin>,
+    plugin_2: Member<Plugin>,
+    plugin_3: Member<Plugin>,
+    plugin_4: Member<Plugin>,
+    wrapper: JsEdge,
+}
+
+/// HTML §8.9.1.5 `MimeTypeArray` (Blink's `DOMMimeTypeArray`): lazily
+/// allocated on `Navigator` with two fixed PDF `MimeType` slots shared by
+/// `navigator.mimeTypes` and every `Plugin` entry.
+#[derive(GcObject)]
+pub struct MimeTypeArray {
+    navigator: Member<Navigator>,
+    mime_0: Member<MimeType>,
+    mime_1: Member<MimeType>,
+    wrapper: JsEdge,
+}
+
+/// HTML §8.9.1.5 `Plugin` (Blink's `DOMPlugin`): one of the five PDF viewer
+/// entries (`index` in `0..5`).
+#[derive(GcObject)]
+pub struct Plugin {
+    navigator: Member<Navigator>,
+    index: u8,
+    wrapper: JsEdge,
+}
+
+/// HTML §8.9.1.5 `MimeType` (Blink's `DOMMimeType`): one of the two PDF MIME
+/// type entries (`index` in `0..2`), whose `enabledPlugin` is `plugins[0]`.
+#[derive(GcObject)]
+pub struct MimeType {
+    navigator: Member<Navigator>,
+    index: u8,
     wrapper: JsEdge,
 }
 
@@ -85,6 +130,8 @@ impl<'gc> Cx<'_, 'gc> {
                 worker: None,
                 user_activation: None,
                 user_agent_data: None,
+                plugins: None,
+                mime_types: None,
                 geolocation: None,
                 wake_lock: None,
                 scheduling: None,
@@ -108,6 +155,8 @@ impl<'gc> Cx<'_, 'gc> {
                 worker: Some(global),
                 user_activation: None,
                 user_agent_data: None,
+                plugins: None,
+                mime_types: None,
                 geolocation: None,
                 wake_lock: None,
                 scheduling: None,
@@ -188,6 +237,171 @@ impl<'gc> Cx<'_, 'gc> {
             .and_then(|navigator| navigator.window.get(self.gc))
     }
 
+    /// `navigator`'s `plugins` (`PluginArray`), the same each time.
+    pub fn navigator_plugins(&self, navigator: Gc<'gc, Navigator>) -> Gc<'gc, PluginArray> {
+        if let Some(plugins) = navigator.plugins.get(self.gc) {
+            return plugins;
+        }
+        let plugins = self.gc.alloc_in(
+            &sites::OTHER,
+            PluginArrayInit {
+                navigator: Some(navigator),
+                plugin_0: None,
+                plugin_1: None,
+                plugin_2: None,
+                plugin_3: None,
+                plugin_4: None,
+                wrapper: (),
+            },
+        );
+        navigator.plugins.set(self.gc, Some(plugins));
+        plugins
+    }
+
+    /// `navigator`'s `mimeTypes` (`MimeTypeArray`), the same each time.
+    pub fn navigator_mime_types(&self, navigator: Gc<'gc, Navigator>) -> Gc<'gc, MimeTypeArray> {
+        if let Some(mime_types) = navigator.mime_types.get(self.gc) {
+            return mime_types;
+        }
+        let mime_types = self.gc.alloc_in(
+            &sites::OTHER,
+            MimeTypeArrayInit {
+                navigator: Some(navigator),
+                mime_0: None,
+                mime_1: None,
+                wrapper: (),
+            },
+        );
+        navigator.mime_types.set(self.gc, Some(mime_types));
+        mime_types
+    }
+
+    /// The `index`-th `Plugin` in `array` (`0..5`), lazily allocated and cached
+    /// for identity across indexed, named, and `enabledPlugin` reads.
+    pub fn plugin_array_item(
+        &self,
+        array: Gc<'gc, PluginArray>,
+        index: u8,
+    ) -> Option<Gc<'gc, Plugin>> {
+        let slot = match index {
+            0 => &array.plugin_0,
+            1 => &array.plugin_1,
+            2 => &array.plugin_2,
+            3 => &array.plugin_3,
+            4 => &array.plugin_4,
+            _ => return None,
+        };
+        if let Some(plugin) = slot.get(self.gc) {
+            return Some(plugin);
+        }
+        let plugin = self.gc.alloc_in(
+            &sites::OTHER,
+            PluginInit {
+                navigator: array.navigator.get(self.gc),
+                index,
+                wrapper: (),
+            },
+        );
+        slot.set(self.gc, Some(plugin));
+        Some(plugin)
+    }
+
+    /// The `index`-th `MimeType` in `array` (`0..2`), lazily allocated and
+    /// cached for identity across `navigator.mimeTypes` and `Plugin` reads.
+    pub fn mime_type_array_item(
+        &self,
+        array: Gc<'gc, MimeTypeArray>,
+        index: u8,
+    ) -> Option<Gc<'gc, MimeType>> {
+        let slot = match index {
+            0 => &array.mime_0,
+            1 => &array.mime_1,
+            _ => return None,
+        };
+        if let Some(mime_type) = slot.get(self.gc) {
+            return Some(mime_type);
+        }
+        let mime_type = self.gc.alloc_in(
+            &sites::OTHER,
+            MimeTypeInit {
+                navigator: array.navigator.get(self.gc),
+                index,
+                wrapper: (),
+            },
+        );
+        slot.set(self.gc, Some(mime_type));
+        Some(mime_type)
+    }
+
+    /// The 0-based index (`0..5`) of `plugin` in the HTML §8.9.1.5 PDF viewer
+    /// plugin list.
+    pub fn plugin_index(&self, plugin: Gc<'gc, Plugin>) -> u8 {
+        plugin.index
+    }
+
+    /// The `index`-th `MimeType` (`0..2`) exposed by `plugin`, shared with its
+    /// window's `navigator.mimeTypes` list per HTML §8.9.1.5.
+    pub fn plugin_mime_type_item(
+        &self,
+        plugin: Gc<'gc, Plugin>,
+        index: u8,
+    ) -> Option<Gc<'gc, MimeType>> {
+        let navigator = plugin.navigator.get(self.gc)?;
+        let mime_types = self.navigator_mime_types(navigator);
+        self.mime_type_array_item(mime_types, index)
+    }
+
+    /// The 0-based index (`0..2`) of `mime_type` in the HTML §8.9.1.5 PDF MIME
+    /// type list.
+    pub fn mime_type_index(&self, mime_type: Gc<'gc, MimeType>) -> u8 {
+        mime_type.index
+    }
+
+    /// `mime_type`'s `enabledPlugin`: always `navigator.plugins[0]` per HTML
+    /// §8.9.1.5.
+    pub fn mime_type_enabled_plugin(&self, mime_type: Gc<'gc, MimeType>) -> Gc<'gc, Plugin> {
+        let navigator = mime_type
+            .navigator
+            .get(self.gc)
+            .expect("a MimeType's navigator");
+        let plugins = self.navigator_plugins(navigator);
+        self.plugin_array_item(plugins, 0)
+            .expect("slot 0 exists in PluginArray")
+    }
+
+    /// The window whose navigator owns `array`; none if detached from a window.
+    pub fn plugin_array_window(&self, array: Gc<'gc, PluginArray>) -> Option<Gc<'gc, Window>> {
+        array
+            .navigator
+            .get(self.gc)
+            .and_then(|navigator| navigator.window.get(self.gc))
+    }
+
+    /// The window whose navigator owns `array`; none if detached from a window.
+    pub fn mime_type_array_window(&self, array: Gc<'gc, MimeTypeArray>) -> Option<Gc<'gc, Window>> {
+        array
+            .navigator
+            .get(self.gc)
+            .and_then(|navigator| navigator.window.get(self.gc))
+    }
+
+    /// The window whose navigator owns `plugin`; none if detached from a window.
+    pub fn plugin_window(&self, plugin: Gc<'gc, Plugin>) -> Option<Gc<'gc, Window>> {
+        plugin
+            .navigator
+            .get(self.gc)
+            .and_then(|navigator| navigator.window.get(self.gc))
+    }
+
+    /// The window whose navigator owns `mime_type`; none if detached from a
+    /// window.
+    pub fn mime_type_window(&self, mime_type: Gc<'gc, MimeType>) -> Option<Gc<'gc, Window>> {
+        mime_type
+            .navigator
+            .get(self.gc)
+            .and_then(|navigator| navigator.window.get(self.gc))
+    }
+
     /// `navigator`'s `scheduling`, the same each time.
     pub fn navigator_scheduling(&self, navigator: Gc<'gc, Navigator>) -> Gc<'gc, Scheduling> {
         if let Some(scheduling) = navigator.scheduling.get(self.gc) {
@@ -260,5 +474,24 @@ impl<'gc> Cx<'_, 'gc> {
         data: Gc<'gc, NavigatorUAData>,
     ) -> &'gc JsEdge {
         &data.into_ref().wrapper
+    }
+
+    pub(crate) fn plugin_array_wrapper_edge(&self, array: Gc<'gc, PluginArray>) -> &'gc JsEdge {
+        &array.into_ref().wrapper
+    }
+
+    pub(crate) fn mime_type_array_wrapper_edge(
+        &self,
+        array: Gc<'gc, MimeTypeArray>,
+    ) -> &'gc JsEdge {
+        &array.into_ref().wrapper
+    }
+
+    pub(crate) fn plugin_wrapper_edge(&self, plugin: Gc<'gc, Plugin>) -> &'gc JsEdge {
+        &plugin.into_ref().wrapper
+    }
+
+    pub(crate) fn mime_type_wrapper_edge(&self, mime_type: Gc<'gc, MimeType>) -> &'gc JsEdge {
+        &mime_type.into_ref().wrapper
     }
 }
