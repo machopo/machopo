@@ -8,9 +8,9 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 72 | 41 | 33 |
+| `RendererMsg` | Browser -> Renderer | 72 | 42 | 33 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 87 | 52 | 36 |
+| `RendererHostMsg` | Renderer -> Browser | 87 | 53 | 36 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 7 |
@@ -82,7 +82,7 @@
 | `StopFrameLoading` | `fixed` | — | — | — |
 | `UpdateScreenRects` | `fixed` | — | — | — |
 | `RequestVisualState` | `fixed` | RendererHostMsg::VisualStateReady | — | browser->renderer |
-| `RequestIdleFrame` | `fixed` | — | — | — |
+| `RequestIdleFrame` | `fixed` | RendererHostMsg::IdleFrameReady | — | browser->renderer |
 | `WebDriver` | `legacy-unbounded` | RendererHostMsg::WebDriverReply | — | browser->renderer |
 | `DevToolsAttach` | `legacy-unbounded` | — | — | browser->renderer |
 | `DevToolsDetach` | `legacy-unbounded` | — | — | browser->renderer |
@@ -197,7 +197,7 @@
 | `ClipboardPasteAck` | `fixed` | for RendererMsg::DeliverClipboardPaste | — | clipboard-token |
 | `WriteClipboard` | `bounded` | — | — | clipboard-token |
 | `UpdateTextInputState` | `fixed` | — | tab-input-state | renderer-scope |
-| `IdleFrameReady` | `fixed` | — | — | — |
+| `IdleFrameReady` | `fixed` | for RendererMsg::RequestIdleFrame | — | renderer-scope |
 | `VisualStateReady` | `fixed` | for RendererMsg::RequestVisualState | — | renderer-scope |
 | `WebDriverReply` | `legacy-unbounded` | for RendererMsg::WebDriver | — | renderer-scope |
 | `DevToolsMessage` | `legacy-unbounded` | — | — | devtools-session |

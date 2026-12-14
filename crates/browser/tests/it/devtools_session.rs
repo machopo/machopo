@@ -50,7 +50,9 @@ fn command(
     params: Value,
 ) -> Vec<RendererHostMsg> {
     let message = json!({ "id": id, "method": method, "params": params });
-    web_contents.devtools_message(SESSION, message.to_string(), false);
+    web_contents
+        .devtools_message(SESSION, message.to_string(), false)
+        .expect("the command is sent");
     let mut seen = until(web_contents, host_rx, |msg| {
         matches!(msg, RendererHostMsg::DevToolsMessage { message, .. }
             if serde_json::from_str::<Value>(message).is_ok_and(|message| message["id"] == id))
@@ -207,7 +209,9 @@ fn the_engines_state_comes_before_the_answer() {
         "method": "Debugger.setPauseOnExceptions",
         "params": { "state": "all" },
     });
-    web_contents.devtools_message(SESSION, message.to_string(), false);
+    web_contents
+        .devtools_message(SESSION, message.to_string(), false)
+        .expect("the command is sent");
     let seen = until(&mut web_contents, &host_rx, |msg| {
         matches!(msg, RendererHostMsg::DevToolsMessage { message, .. }
             if serde_json::from_str::<Value>(message).is_ok_and(|message| message["id"] == 3))
@@ -228,7 +232,9 @@ fn the_engines_state_comes_before_the_answer() {
             && message["params"]["reason"] == "exception"
     });
     let resume = json!({ "id": 4, "method": "Debugger.resume", "params": {} });
-    web_contents.devtools_message(SESSION, resume.to_string(), false);
+    web_contents
+        .devtools_message(SESSION, resume.to_string(), false)
+        .expect("the command is sent");
     web_contents.shutdown();
 }
 
@@ -320,13 +326,17 @@ fn an_agents_state_comes_before_the_answer_while_script_is_paused() {
         "method": "Runtime.evaluate",
         "params": { "expression": "debugger" },
     });
-    web_contents.devtools_message(SESSION, evaluate.to_string(), false);
+    web_contents
+        .devtools_message(SESSION, evaluate.to_string(), false)
+        .expect("the command is sent");
     until(&mut web_contents, &host_rx, |msg| {
         matches!(msg, RendererHostMsg::DevToolsMessage { message, .. }
             if serde_json::from_str::<Value>(message).is_ok_and(|message| message["method"] == "Debugger.paused"))
     });
     let enable = json!({ "id": 3, "method": "Network.enable", "params": {} });
-    web_contents.devtools_message(SESSION, enable.to_string(), false);
+    web_contents
+        .devtools_message(SESSION, enable.to_string(), false)
+        .expect("the command is sent");
     let seen = until(&mut web_contents, &host_rx, |msg| {
         matches!(msg, RendererHostMsg::DevToolsMessage { message, .. }
             if serde_json::from_str::<Value>(message).is_ok_and(|message| message["id"] == 3))
@@ -335,7 +345,9 @@ fn an_agents_state_comes_before_the_answer_while_script_is_paused() {
     let told = states(&seen);
     assert!(agent(told[0], "Network").is_some(), "{seen:?}");
     let resume = json!({ "id": 4, "method": "Debugger.resume", "params": {} });
-    web_contents.devtools_message(SESSION, resume.to_string(), false);
+    web_contents
+        .devtools_message(SESSION, resume.to_string(), false)
+        .expect("the command is sent");
     until(&mut web_contents, &host_rx, |msg| {
         matches!(msg, RendererHostMsg::DevToolsMessage { message, .. }
             if serde_json::from_str::<Value>(message).is_ok_and(|message| message["id"] == 2))
@@ -387,7 +399,9 @@ fn an_answer_given_later_is_sent_once() {
         "method": "CSS.getStyleSheetText",
         "params": { "styleSheetId": added },
     });
-    web_contents.devtools_message(SESSION, asked.to_string(), false);
+    web_contents
+        .devtools_message(SESSION, asked.to_string(), false)
+        .expect("the command is sent");
     let seen = until(&mut web_contents, &host_rx, |msg| {
         matches!(msg, RendererHostMsg::DevToolsMessage { message, .. }
             if serde_json::from_str::<Value>(message).is_ok_and(|message| message["id"] == 3))

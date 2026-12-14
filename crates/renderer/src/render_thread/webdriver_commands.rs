@@ -23,11 +23,21 @@ use dom_api::{
     ElementLocator, FrameLayout, Probed, WebDriverAnswer, WebDriverQuery, WebDriverQueryError,
 };
 use gfx::{PointF, RectF};
+use protocol::control_channel::BrowserSender;
+use protocol::request::Responder;
 use protocol::webdriver::{ErrorKind, Locator, WebDriverCommand, WebDriverError, WebDriverValue};
 
 use super::ActiveRoot;
 use super::documents::engine_frame;
-use super::webdriver::{BOOLEAN_ATTRIBUTES, error, stale};
+use super::webdriver::{BOOLEAN_ATTRIBUTES, Script, error, reply_webdriver, stale};
+
+/// What a WebDriver command did: answered, or started a script, answered
+/// once it settles.
+enum Ran {
+    Answered(WebDriverValue),
+    /// In the document.
+    Script(DocumentId),
+}
 
 /// A child frame an automated check went into: its id, its iframe, and
 /// the iframe's rect in the top-level viewport.
@@ -106,19 +116,27 @@ impl ActiveRoot<'_> {
     /// `RendererMsg::WebDriver` for the DOM's document.
     pub(super) fn run_webdriver(
         &mut self,
-        request_id: u64,
+        answer: Responder<BrowserSender>,
         frame: Option<&str>,
         command: WebDriverCommand,
     ) {
+        let request_id = answer.id();
         let result = self.webdriver_command(request_id, frame, command);
         // What the command scrolled into view, to the frame that embeds
         // this one, before its answer: the browser, asking where this
         // frame is for the answer's place, asks after that frame scrolled.
         self.tell_scroll_to_embedder();
         match result {
-            Ok(None) => {}
-            Ok(Some(value)) => self.reply_webdriver(request_id, Ok(value)),
-            Err(e) => self.reply_webdriver(request_id, Err(e)),
+            Ok(Ran::Script(document)) => {
+                self.root
+                    .webdriver_state
+                    .scripts
+                    .insert(request_id, Script { document, answer });
+                // Answered once it settles: maybe already.
+                self.send_webdriver_results();
+            }
+            Ok(Ran::Answered(value)) => reply_webdriver(answer, Ok(value)),
+            Err(e) => reply_webdriver(answer, Err(e)),
         }
         self.request_next_frame_if_dom_changed();
         self.send_harness_results();
@@ -129,9 +147,9 @@ impl ActiveRoot<'_> {
         request_id: u64,
         frame: Option<&str>,
         command: WebDriverCommand,
-    ) -> Result<Option<WebDriverValue>, WebDriverError> {
+    ) -> Result<Ran, WebDriverError> {
         let cx = self.webdriver_context(frame)?;
-        Ok(Some(match command {
+        Ok(Ran::Answered(match command {
             WebDriverCommand::ExecuteScript {
                 body,
                 args,
@@ -150,15 +168,9 @@ impl ActiveRoot<'_> {
                     .map_err(script_error)?;
                 self.root
                     .webdriver_state
-                    .scripts
-                    .insert(request_id, cx.document);
-                self.root
-                    .webdriver_state
                     .documents
                     .insert(cx.document, cx.frame);
-                // Answered once it settles: maybe already.
-                self.send_webdriver_results();
-                return Ok(None);
+                return Ok(Ran::Script(cx.document));
             }
             WebDriverCommand::FindElements { using, value, from } => {
                 let from = from
@@ -707,17 +719,17 @@ impl ActiveRoot<'_> {
         request_id: u64,
         result: Result<dom_api::WebDriverValue, dom_api::WebDriverScriptError>,
     ) -> bool {
-        let Some(document) = self.root.webdriver_state.scripts.remove(&request_id) else {
+        let Some(script) = self.root.webdriver_state.scripts.remove(&request_id) else {
             self.thread
                 .deferred_webdriver_results
                 .push((request_id, result));
             return false;
         };
         let result = result.map_err(script_error).and_then(|value| {
-            let cx = self.script_context(document);
+            let cx = self.script_context(script.document);
             self.value_out(cx, value)
         });
-        self.reply_webdriver(request_id, result);
+        reply_webdriver(script.answer, result);
         true
     }
 
@@ -727,19 +739,24 @@ impl ActiveRoot<'_> {
         if self.root.webdriver_state.scripts.is_empty() {
             return;
         }
-        let gone: Vec<u64> = self
+        let running: Vec<(u64, DocumentId)> = self
             .root
             .webdriver_state
             .scripts
-            .clone()
+            .iter()
+            .map(|(&request_id, script)| (request_id, script.document))
+            .collect();
+        let gone: Vec<u64> = running
             .into_iter()
             .filter(|&(_, document)| self.script_context(document).is_none())
             .map(|(request_id, _)| request_id)
             .collect();
         for request_id in gone {
-            self.root.webdriver_state.scripts.remove(&request_id);
-            self.reply_webdriver(
-                request_id,
+            let Some(script) = self.root.webdriver_state.scripts.remove(&request_id) else {
+                continue;
+            };
+            reply_webdriver(
+                script.answer,
                 Err(error(
                     ErrorKind::JavascriptError,
                     "the document went away before the script settled",

@@ -3145,16 +3145,9 @@ impl ActiveRoot<'_> {
 
     /// Performs an exact main-thread hit test (`RendererMsg::HitTestAt`) at
     /// `point` (viewport CSS px) and replies with `RendererHostMsg::HitTestResult`.
-    pub(super) fn run_hit_test_at(&mut self, request_id: u64, point: PointF) {
+    pub(super) fn run_hit_test_at(&mut self, answer: Responder<BrowserSender>, point: PointF) {
         let result = self.hit_test_remote_at(point);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self
-            .root
-            .to_browser
-            .send(RendererHostMsg::HitTestResult { request_id, result });
+        answer.respond(|request_id| RendererHostMsg::HitTestResult { request_id, result });
     }
 
     fn hit_test_remote_at(&mut self, point: PointF) -> protocol::renderer::RemoteHitTestResult {
@@ -3742,9 +3735,11 @@ impl ActiveRoot<'_> {
     /// Handles `RendererMsg::DeliverClipboardPaste`: dispatches `paste` and
     /// any text-control insertion, updates rendering/popup/activation state,
     /// and always replies with `RendererHostMsg::ClipboardPasteAck { token }`.
+    /// `answer` is the paste's request, numbered by its token: its ack
+    /// answers it.
     pub(super) fn handle_clipboard_paste(
         &mut self,
-        token: protocol::input::ClipboardToken,
+        answer: Responder<BrowserSender>,
         text: Option<&str>,
     ) {
         if let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame)
@@ -3758,13 +3753,9 @@ impl ActiveRoot<'_> {
         self.sync_text_input_state();
         self.tell_user_activation();
         self.tell_activation_consumed();
-        if let Err(error) = self
-            .root
-            .to_browser
-            .send(RendererHostMsg::ClipboardPasteAck { token })
-        {
-            tracing::debug!(?error, "ClipboardPasteAck wasn't sent");
-        }
+        answer.respond(|token| RendererHostMsg::ClipboardPasteAck {
+            token: protocol::input::ClipboardToken(token),
+        });
     }
 
     /// `RendererMsg::AdvanceFocus` on the DOM: sequential focus navigation

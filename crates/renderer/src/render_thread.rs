@@ -745,7 +745,9 @@ struct LocalRootWidget {
     under_mouse_pre_paints: Option<(DocumentId, u64)>,
     mouse_move_acks: u32,
     pending_move_input: Option<Pending>,
-    idle_frame_wanted: bool,
+    /// `RendererMsg::RequestIdleFrame`s waiting for the main thread to have
+    /// no task and want no frame.
+    idle_frames_wanted: Vec<Responder<BrowserSender>>,
     retried_blocked_scripts: bool,
     pending_input: PendingUserInput,
     webdriver_state: webdriver::WebDriverState,
@@ -1137,11 +1139,11 @@ impl RenderThread {
                 if let Some(mut active) = self.active_root(token) {
                     let needs = active.update_begin_main_frame();
                     if !needs
-                        && active.root.idle_frame_wanted
+                        && !active.root.idle_frames_wanted.is_empty()
                         && !active.thread.scheduler.has_task(TaskQueues::ALL)
                     {
-                        active.root.idle_frame_wanted = false;
-                        active.request_idle_frame();
+                        let answers = std::mem::take(&mut active.root.idle_frames_wanted);
+                        active.request_idle_frame(answers);
                     }
                 }
             }
@@ -1803,7 +1805,7 @@ impl RenderThread {
             under_mouse_pre_paints: None,
             mouse_move_acks: 0,
             pending_move_input: None,
-            idle_frame_wanted: false,
+            idle_frames_wanted: Vec::new(),
             retried_blocked_scripts: false,
             pending_input,
             webdriver_state: webdriver::WebDriverState::new(self.thread.id_prefix),
@@ -2051,7 +2053,7 @@ impl RenderThread {
                 under_mouse_pre_paints: None,
                 mouse_move_acks: 0,
                 pending_move_input: None,
-                idle_frame_wanted: false,
+                idle_frames_wanted: Vec::new(),
                 retried_blocked_scripts: false,
                 pending_input,
                 webdriver_state: webdriver::WebDriverState::new(self.thread.id_prefix),
@@ -2651,13 +2653,10 @@ impl RenderThread {
                 // What answers the commit, made before any early return:
                 // one dropped (its local root gone, or stale) tells the
                 // browser its request failed.
-                let answer = Responder::new(
-                    local_root.map_or_else(
-                        || self.thread.process_to_browser.clone(),
-                        |root| self.thread.process_to_browser.bound(root),
-                    ),
+                let answer = browser_request(
+                    &self.thread.process_to_browser,
+                    local_root,
                     browser_request_id,
-                    RequestOwner::Ui,
                 );
                 let Some(target) = local_root else {
                     return true;
@@ -2748,13 +2747,10 @@ impl RenderThread {
                     crate::blob::adopt_history_state(&self.thread.blob_transport, &mut history);
                 // Dropped with its local root gone, the browser hears the
                 // request failed.
-                let answer = Responder::new(
-                    local_root.map_or_else(
-                        || self.thread.process_to_browser.clone(),
-                        |root| self.thread.process_to_browser.bound(root),
-                    ),
+                let answer = browser_request(
+                    &self.thread.process_to_browser,
+                    local_root,
                     browser_request_id,
-                    RequestOwner::Ui,
                 );
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
                     active.commit_same_document_traversal(
@@ -3082,26 +3078,34 @@ impl RenderThread {
                     }
                 }
             }
+            // Each of the browser's requests below is answered by a
+            // responder made before the local root is looked up: one
+            // dropped (its local root gone) tells the browser it failed.
             RendererMsg::RequestVisualState { request_id } => {
+                let answer =
+                    browser_request(&self.thread.process_to_browser, local_root, request_id);
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
-                    active.request_visual_state(request_id);
+                    active.request_visual_state(answer);
                 }
             }
-            RendererMsg::RequestIdleFrame if self.thread.web_tests => {
-                if let Some(active) = local_root.and_then(|r| self.active_root(r)) {
-                    active.root.idle_frame_wanted = true;
+            RendererMsg::RequestIdleFrame { request_id } => {
+                let answer =
+                    browser_request(&self.thread.process_to_browser, local_root, request_id);
+                if !self.thread.web_tests {
+                    tracing::warn!("RequestIdleFrame without RendererFlags::web_tests; ignored");
+                } else if let Some(active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.root.idle_frames_wanted.push(answer);
                 }
-            }
-            RendererMsg::RequestIdleFrame => {
-                tracing::warn!("RequestIdleFrame without RendererFlags::web_tests; ignored");
             }
             RendererMsg::WebDriver {
                 request_id,
                 frame,
                 command,
             } => {
+                let answer =
+                    browser_request(&self.thread.process_to_browser, local_root, request_id);
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
-                    active.webdriver(request_id, frame.as_deref(), command);
+                    active.webdriver(answer, frame.as_deref(), command);
                 }
             }
             RendererMsg::DevToolsAttach { .. }
@@ -3185,14 +3189,17 @@ impl RenderThread {
                 }
             }
             RendererMsg::HitTestAt { request_id, point } => {
+                let answer =
+                    browser_request(&self.thread.process_to_browser, local_root, request_id);
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
-                    active.run_hit_test_at(request_id, point);
+                    active.run_hit_test_at(answer, point);
                 }
             }
             RendererMsg::DeliverClipboardPaste { token, payload } => {
+                let answer = browser_request(&self.thread.process_to_browser, local_root, token.0);
                 let text = payload.and_then(|p| p.into_utf8().ok());
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
-                    active.handle_clipboard_paste(token, text.as_deref());
+                    active.handle_clipboard_paste(answer, text.as_deref());
                 }
             }
             // A request of the main thread's failed, which isn't a call:
@@ -3365,17 +3372,20 @@ impl ActiveRoot<'_> {
         needs
     }
 
-    fn request_idle_frame(&mut self) {
-        let to_browser = self.root.to_browser.clone();
+    /// Answers `answers` with the next frame that goes to Viz; a frame the
+    /// compositor never swaps (it shut down) drops them, which tells the
+    /// browser they failed.
+    fn request_idle_frame(&mut self, answers: Vec<Responder<BrowserSender>>) {
         self.request_main_frame();
         self.widget()
             .pending_visual_states
             .push(SwapPromise::new(move |frame_token| {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = to_browser.send(RendererHostMsg::IdleFrameReady { frame_token });
+                for answer in answers {
+                    answer.respond(|request_id| RendererHostMsg::IdleFrameReady {
+                        request_id,
+                        frame_token,
+                    });
+                }
             }));
         self.update_begin_main_frame();
     }
@@ -3652,8 +3662,8 @@ impl ActiveRoot<'_> {
         }
     }
 
-    fn request_visual_state(&mut self, request_id: u64) {
-        let promise = visual_state_promise(&self.root.to_browser, request_id);
+    fn request_visual_state(&mut self, answer: Responder<BrowserSender>) {
+        let promise = visual_state_promise(answer);
         self.request_main_frame();
         self.widget().pending_visual_states.push(promise);
     }
@@ -4130,22 +4140,37 @@ impl ActiveRoot<'_> {
     }
 }
 
-/// The promise of a `VisualStateReady` for the request `request_id`, with
-/// the frame's next commit, naming that frame. Whoever in the browser
+/// The promise of a `VisualStateReady` for the request `answer` answers,
+/// with the frame's next commit, naming that frame. Whoever in the browser
 /// asks is answered (as Chromium's `VisualStateRequest`): an automation's
-/// capture, a web test's read back, a test's wait for the page drawn.
-fn visual_state_promise(to_browser: &BrowserSender, request_id: u64) -> SwapPromise {
-    let to_browser = to_browser.clone();
+/// capture, a web test's read back, a test's wait for the page drawn. A
+/// promise the compositor drops unswapped (it shut down) drops `answer`,
+/// which tells the browser the request failed (Chromium's callback run
+/// with `false` as the widget's pipe closes).
+fn visual_state_promise(answer: Responder<BrowserSender>) -> SwapPromise {
     SwapPromise::new(move |frame_token| {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = to_browser.send(RendererHostMsg::VisualStateReady {
+        answer.respond(|request_id| RendererHostMsg::VisualStateReady {
             request_id,
             frame_token,
         });
     })
+}
+
+/// What answers the browser's request `id` of `local_root` (the process's,
+/// if none), on the UI thread that keeps the browser's requests of a tab.
+fn browser_request(
+    process_to_browser: &BrowserSender,
+    local_root: Option<LocalFrameToken>,
+    id: u64,
+) -> Responder<BrowserSender> {
+    Responder::new(
+        local_root.map_or_else(
+            || process_to_browser.clone(),
+            |root| process_to_browser.bound(root),
+        ),
+        id,
+        RequestOwner::Ui,
+    )
 }
 
 /// The page's log's message for a response of `status`, 400 or more.
@@ -5512,6 +5537,53 @@ mod tests {
             })
             .collect();
         assert_eq!(failed, [50, 60]);
+        shutdown_test_thread(thread);
+    }
+
+    /// What the browser asks of a local root that isn't here (gone as the
+    /// request came) is answered by its failure, of the request's number:
+    /// the browser stops waiting for a frame, an exact hit test, a
+    /// paste's end, WebDriver's answer.
+    #[test]
+    fn the_browsers_requests_of_no_local_root_here_fail() {
+        let (mut thread, from_renderer, _viz_rx) = make_test_thread();
+        let gone = LocalFrameToken([0x45; 16]);
+        for msg in [
+            RendererMsg::RequestVisualState { request_id: 70 },
+            RendererMsg::RequestIdleFrame { request_id: 71 },
+            RendererMsg::WebDriver {
+                request_id: 72,
+                frame: None,
+                command: protocol::webdriver::WebDriverCommand::FrameViewport,
+            },
+            RendererMsg::HitTestAt {
+                request_id: 73,
+                point: PointF::new(1.0, 1.0),
+            },
+            RendererMsg::DeliverClipboardPaste {
+                token: protocol::input::ClipboardToken(74),
+                payload: None,
+            },
+        ] {
+            assert!(thread.handle_message(Some(gone), msg));
+        }
+        // An idle frame, which a renderer for tests gives.
+        thread.thread.web_tests = true;
+        assert!(
+            thread.handle_message(Some(gone), RendererMsg::RequestIdleFrame { request_id: 75 })
+        );
+        let failed: Vec<u64> = from_renderer
+            .try_iter()
+            .filter_map(|routed| match routed.msg {
+                RendererHostMsg::RequestFailed {
+                    id,
+                    owner: RequestOwner::Ui,
+                    reason: protocol::request::RequestFailure::Dropped,
+                } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, [70, 71, 72, 73, 74, 75]);
         shutdown_test_thread(thread);
     }
 

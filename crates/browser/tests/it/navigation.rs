@@ -1486,7 +1486,9 @@ fn the_title_goes_before_devtools_hears_the_load() {
         r#"{"id":1,"method":"Page.enable"}"#,
         r#"{"id":2,"method":"Page.setLifecycleEventsEnabled","params":{"enabled":true}}"#,
     ] {
-        web_contents.devtools_message("s", command.into(), false);
+        web_contents
+            .devtools_message("s", command.into(), false)
+            .expect("the command is sent");
     }
     web_contents.navigate(server.url("/"));
     let mut titles = Vec::new();

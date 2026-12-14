@@ -48,6 +48,26 @@ pub(crate) struct AskedOf {
     pub(crate) placed: Placed,
 }
 
+/// What a request of WebDriver's on its way to a renderer is for.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Asking {
+    /// The driver's command, by the driver's id of it.
+    Command(u64),
+    /// Where the frame a command's answer is in is, in the frame embedding
+    /// it.
+    Place(Placing),
+}
+
+impl Asking {
+    /// The driver's id of the command it is for.
+    pub(crate) fn command(&self) -> u64 {
+        match self {
+            Self::Command(id) => *id,
+            Self::Place(placing) => placing.request_id,
+        }
+    }
+}
+
 /// A place on its way up the frames: the browser asked the renderer of
 /// the frame embedding it where the frame it is in is.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,10 +80,6 @@ pub(crate) struct Placing {
     /// In the viewport of the frame asked about.
     pub(crate) place: RectF,
 }
-
-/// The ids of the browser's own questions: no command of the embedder's
-/// has one.
-pub(crate) const OWN_IDS: u64 = 1 << 63;
 
 fn gone(what: impl std::fmt::Display) -> WebDriverError {
     WebDriverError::new(ErrorKind::NoSuchWindow, format!("no frame {what}"))

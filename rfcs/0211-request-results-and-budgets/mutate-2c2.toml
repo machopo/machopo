@@ -1,0 +1,344 @@
+# Stage 2c2 (the browser's requests of a renderer that wait for its
+# answer: visual states, idle frames, WebDriver, hit tests and pastes,
+# answered through the renderer's Responder and failed in their owners'
+# tables; the automation session's replies): each mutant breaks one of
+# the new behaviors.
+timeout = 900
+
+# --- renderer: a request of a local root not here fails ---
+
+[[mutant]]
+name = "renderer: a visual state of no local root isn't failed"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                    active.request_visual_state(answer);
+                }'''
+to = '''                    active.request_visual_state(answer);
+                } else {
+                    answer.forget();
+                }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "the_browsers_requests_of_no_local_root_here_fail"]
+
+[[mutant]]
+name = "renderer: an idle frame without web tests isn't failed"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                if !self.thread.web_tests {
+                    tracing::warn!("RequestIdleFrame without RendererFlags::web_tests; ignored");
+                } else'''
+to = '''                if !self.thread.web_tests {
+                    tracing::warn!("RequestIdleFrame without RendererFlags::web_tests; ignored");
+                    answer.forget();
+                } else'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "the_browsers_requests_of_no_local_root_here_fail"]
+
+[[mutant]]
+name = "renderer: an idle frame of no local root isn't failed"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                    active.root.idle_frames_wanted.push(answer);
+                }'''
+to = '''                    active.root.idle_frames_wanted.push(answer);
+                } else {
+                    answer.forget();
+                }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "the_browsers_requests_of_no_local_root_here_fail"]
+
+[[mutant]]
+name = "renderer: a WebDriver command of no local root isn't failed"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                    active.webdriver(answer, frame.as_deref(), command);
+                }'''
+to = '''                    active.webdriver(answer, frame.as_deref(), command);
+                } else {
+                    answer.forget();
+                }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "the_browsers_requests_of_no_local_root_here_fail"]
+
+[[mutant]]
+name = "renderer: a hit test of no local root isn't failed"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                    active.run_hit_test_at(answer, point);
+                }'''
+to = '''                    active.run_hit_test_at(answer, point);
+                } else {
+                    answer.forget();
+                }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "the_browsers_requests_of_no_local_root_here_fail"]
+
+[[mutant]]
+name = "renderer: a paste of no local root isn't failed"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                    active.handle_clipboard_paste(answer, text.as_deref());
+                }'''
+to = '''                    active.handle_clipboard_paste(answer, text.as_deref());
+                } else {
+                    answer.forget();
+                }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "the_browsers_requests_of_no_local_root_here_fail"]
+
+[[mutant]]
+name = "renderer: the browser's requests are answered by another number"
+file = "crates/renderer/src/render_thread.rs"
+from = '''            |root| process_to_browser.bound(root),
+        ),
+        id,'''
+to = '''            |root| process_to_browser.bound(root),
+        ),
+        id + 1,'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "the_browsers_requests_of_no_local_root_here_fail"]
+
+[[mutant]]
+name = "renderer: an idle frame is answered by another number"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                    answer.respond(|request_id| RendererHostMsg::IdleFrameReady {
+                        request_id,'''
+to = '''                    answer.respond(|request_id| RendererHostMsg::IdleFrameReady {
+                        request_id: request_id + 1,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "forms::"]
+
+[[mutant]]
+name = "renderer: a visual state while paused isn't answered"
+file = "crates/renderer/src/render_thread/devtools.rs"
+from = '''                .pending_visual_states
+                .push(super::visual_state_promise(answer));'''
+to = '''                .pending_visual_states
+                .reserve(0);
+            drop(answer);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "devtools_overlay::the_page_is_drawn_while_paused"]
+
+# --- browser: visual states and idle frames ---
+
+[[mutant]]
+name = "browser: the main frame's visual state let go isn't failed"
+file = "crates/browser/src/web_contents.rs"
+from = '''                self.visual_states.remove(idx);
+                self.post(ContentsEvent::VisualStateFailed { request_id });'''
+to = '''                drop((idx, request_id));'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "a_visual_state_the_renderer_lets_go"]
+
+[[mutant]]
+name = "browser: another frame's visual state let go isn't settled"
+file = "crates/browser/src/web_contents.rs"
+from = '''                if !wait.is_main {
+                    wait.reply = Some(None);
+                }'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "a_visual_state_the_renderer_lets_go"]
+
+[[mutant]]
+name = "browser: a visual state's failure is any renderer's"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    wait.internal_id == id && wait.renderer == renderer && wait.reply.is_none()'''
+to = '''                    wait.internal_id == id && wait.reply.is_none()'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "a_visual_state_the_renderer_lets_go"]
+
+[[mutant]]
+name = "browser: a swap doesn't ask the new renderer for the visual states"
+file = "crates/browser/src/web_contents.rs"
+from = '''        for request_id in visual_state_callers {
+            self.request_visual_state(request_id);
+        }'''
+to = '''        drop(visual_state_callers);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "a_visual_state_the_renderer_lets_go"]
+
+[[mutant]]
+name = "browser: the main frame's idle frame let go isn't failed"
+file = "crates/browser/src/web_contents.rs"
+from = '''                self.idle_frames.remove(idx);
+                self.post(ContentsEvent::IdleFrameFailed);'''
+to = '''                drop(idx);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "an_idle_frame_the_renderer_lets_go"]
+
+[[mutant]]
+name = "browser: an idle frame's answer is any renderer's"
+file = "crates/browser/src/web_contents.rs"
+from = '''                .position(|wait| wait.request_id == request_id && wait.renderer == renderer)'''
+to = '''                .position(|wait| wait.request_id == request_id)'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "an_idle_frame_the_renderer_lets_go"]
+
+[[mutant]]
+name = "browser: an idle frame's failure is any renderer's"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    .position(|wait| wait.request_id == id && wait.renderer == renderer)?;'''
+to = '''                    .position(|wait| wait.request_id == id)?;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "an_idle_frame_the_renderer_lets_go"]
+
+# --- browser: WebDriver ---
+
+[[mutant]]
+name = "browser: a WebDriver command let go isn't failed"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if let Some((_, asking)) = self.webdriver_asked.remove(&(renderer, id)) {
+            self.webdriver_failed.push((asking.command(), reason));
+        }'''
+to = '''        drop((renderer, id, reason));'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "webdriver_commands_the_renderer_wont_answer"]
+
+[[mutant]]
+name = "browser: a swap doesn't fail the places asked"
+file = "crates/browser/src/web_contents.rs"
+from = '''                Asking::Place(placing) => self
+                    .webdriver_failed
+                    .push((placing.request_id, RequestFailure::Dropped)),'''
+to = '''                Asking::Place(_) => {}'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "webdriver_commands_the_renderer_wont_answer"]
+
+[[mutant]]
+name = "browser: the main renderer going doesn't fail what it was asked"
+file = "crates/browser/src/web_contents.rs"
+from = '''            webdriver_failed.push((asking.command(), RequestFailure::Gone));
+            false'''
+to = '''            drop((webdriver_failed.len(), asking.command()));
+            false'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "webdriver_commands_the_renderer_wont_answer"]
+
+[[mutant]]
+name = "browser: a crashed tab's WebDriver command doesn't wait"
+file = "crates/browser/src/web_contents.rs"
+from = '''        let sent = if self.is_crashed() {
+            Ok(())
+        } else {'''
+to = '''        let sent = if self.is_crashed() {
+            Err(SendError::Gone)
+        } else {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "webdriver_commands_the_renderer_wont_answer"]
+
+[[mutant]]
+name = "browser: a WebDriver command is found by the caller's number"
+file = "crates/browser/src/web_contents.rs"
+from = '''                self.webdriver_asked.insert(
+                    (target.renderer, id),'''
+to = '''                self.webdriver_asked.insert(
+                    (target.renderer, request_id),'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "webdriver_commands_the_renderer_wont_answer"]
+
+# --- browser: input ---
+
+[[mutant]]
+name = "browser: a hit test let go doesn't dispatch"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if hit_test.is_some() {
+            self.input_router.on_hit_test_unanswered(&mut host, now);
+        }'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "input_requests_the_renderer_lets_go"]
+
+[[mutant]]
+name = "browser: a paste let go isn't counted as done"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if let Some((root, token)) = paste {
+            self.input_router
+                .on_clipboard_paste_ack(&mut host, root, token, now);
+        }'''
+to = '''        drop(paste);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "input_requests_the_renderer_lets_go"]
+
+[[mutant]]
+name = "browser: an input request's failure is any renderer's"
+file = "crates/browser/src/web_contents.rs"
+from = '''            .filter(|&(root, request)| request == id && renderer_of(root) == Some(renderer));'''
+to = '''            .filter(|&(root, request)| request == id && renderer_of(root).is_some());'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "input_requests_the_renderer_lets_go"]
+
+[[mutant]]
+name = "router: an ask not sent waits"
+file = "crates/browser/src/input_router.rs"
+from = '''        let Some(request_id) = host.send_hit_test_at(asked.root, asked.point) else {
+            self.dispatch_unanswered(host, events, asked, now);
+            return;
+        };'''
+to = '''        let request_id = host.send_hit_test_at(asked.root, asked.point).unwrap_or(0);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "an_ask_unanswered_goes_to_the_frame_asked"]
+
+[[mutant]]
+name = "router: an ask unanswered isn't dispatched"
+file = "crates/browser/src/input_router.rs"
+from = '''        self.dispatch_ask_head(
+            host,
+            &mut events,
+            asked.root,
+            asked.point,
+            asked.tab_to_target,
+        );
+        self.replay_queued(host, events, now);'''
+to = '''        drain_queued_as_acked(host, events);
+        let _ = (asked, now);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "input_router::"]
+
+# --- browser: DevTools ---
+
+[[mutant]]
+name = "browser: a DevTools command of no session is sent"
+file = "crates/browser/src/web_contents.rs"
+from = '''        let handle = self.devtools_handle(session).ok_or(SendError::Gone)?;'''
+to = '''        let Some(handle) = self.devtools_handle(session) else {
+            return Ok(());
+        };'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "a_devtools_command_of_no_session_is_not_sent"]
+
+# --- shell: the automation session's replies ---
+
+[[mutant]]
+name = "shell: a reply let go answers nothing"
+file = "crates/shell/src/automation_session.rs"
+from = '''                RequestFailure::NotSent | RequestFailure::Gone | RequestFailure::Dropped => {
+                    "the browser let the command go unanswered"
+                }'''
+to = '''                RequestFailure::NotSent | RequestFailure::Gone | RequestFailure::Dropped => {
+                    "the answer is longer than a message may be"
+                }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "a_commands_reply_answers_it_once"]
+
+[[mutant]]
+name = "shell: a detached session's commands are answered"
+file = "crates/shell/src/automation_session.rs"
+from = '''        for (_, forwarded) in self.forwarded.extract_if(|(of, _), _| of == session) {
+            forwarded.reply.forget();'''
+to = '''        for (_, forwarded) in self.forwarded.extract_if(|(of, _), _| of == session) {
+            drop(forwarded.reply);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "a_command_passed_to_the_renderer_is_answered_once"]
+
+[[mutant]]
+name = "shell: a disconnected client's commands are answered"
+file = "crates/shell/src/automation_session.rs"
+from = '''            .extract_if(|(session, _), _| !sessions.contains_key(session))
+        {
+            forwarded.reply.forget();'''
+to = '''            .extract_if(|(session, _), _| !sessions.contains_key(session))
+        {
+            drop(forwarded.reply);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "a_command_passed_to_the_renderer_is_answered_once"]
+
+[[mutant]]
+name = "shell: a renderer's answer passed on is answered again"
+file = "crates/shell/src/automation_session.rs"
+from = '''            && let Some(forwarded) = self.forwarded.remove(&(session.to_owned(), id))
+        {
+            forwarded.reply.forget();'''
+to = '''            && let Some(forwarded) = self.forwarded.remove(&(session.to_owned(), id))
+        {
+            drop(forwarded.reply);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "a_command_passed_to_the_renderer_is_answered_once"]
+
+[[mutant]]
+name = "shell: a failed visual state doesn't fail the screenshot"
+file = "crates/shell/src/automation_session.rs"
+from = '''                if let Some(capture) = self.page_captures.remove(request_id) {
+                    capture.reply.answer(failed());
+                } else if'''
+to = '''                if let Some(capture) = self.page_captures.get(request_id) {
+                    let _ = (capture, failed());
+                } else if'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "a_screenshot_whose_frame_is_let_go_fails"]
+
+[[mutant]]
+name = "shell: a WebDriver command's failure isn't answered"
+file = "crates/shell/src/automation_session.rs"
+from = '''                self.webdriver_failed(request_id, webdriver_failure(reason));'''
+to = '''                let _ = (request_id, reason);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "a_webdriver_command_the_renderer_fails_is_answered_so"]
+
+[[mutant]]
+name = "shell: an unsent command's error isn't Chromium's"
+file = "crates/shell/src/automation_session.rs"
+from = '''        SendError::Gone => Error::new(SERVER_ERROR, TARGET_CLOSED),'''
+to = '''        SendError::Gone => Error::new(SERVER_ERROR, TARGET_CRASHED),'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "a_command_the_renderer_doesnt_answer_fails_so"]

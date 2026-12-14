@@ -232,8 +232,10 @@ impl Window {
             .expect("sent");
         let mut text = None;
         while text.is_none() {
+            // The renderer numbers it its way: the contents gives it back
+            // by `id`.
             self.until_from(|from, msg| {
-                from == tab && matches!(msg, RendererHostMsg::WebDriverReply { request_id, .. } if *request_id == id)
+                from == tab && matches!(msg, RendererHostMsg::WebDriverReply { .. })
             });
             for (of, result) in self
                 .view

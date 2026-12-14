@@ -20,7 +20,7 @@ use protocol::renderer::{
     HistoryEntryParams, NavigationLoad, RedirectSummary, RendererHostMsg, RendererMsg, Routed,
     StorageKind, TextInputState, VisualProperties, WindowOpenDisposition,
 };
-use protocol::request::{RequestOwner, RequestRoute, Responder};
+use protocol::request::{RequestFailure, RequestOwner, RequestRoute, Responder};
 use protocol::viz::{
     AggregatedHitTestRegion, BeginFrameArgs, BeginFrameObserver, ContextProvider, DisplayMsg,
     EmbedToken, FrameSinkId, LocalSurfaceId, ParentLocalSurfaceIdAllocator, SurfaceId,
@@ -55,7 +55,7 @@ use crate::site_info::{self, SiteInfo};
 use crate::site_instance::{
     BrowsingInstanceId, BrowsingInstanceSwap, RenderProcessHosts, SiteInstance,
 };
-use crate::webdriver_router::{self, AskedOf, Placed, Placing};
+use crate::webdriver_router::{self, AskedOf, Asking, Placed, Placing};
 use crate::{RenderProcessHost, RendererFlags, RendererId, RendererLauncher, StoragePartition};
 use protocol::webdriver::{ErrorKind, WebDriverCommand, WebDriverError, WebDriverValue};
 
@@ -187,6 +187,11 @@ pub enum ContentsEvent {
         request_id: u64,
         frame_token: Option<u64>,
     },
+    /// A [`WebContents::request_visual_state`] call failed: the main local
+    /// root's renderer let it go unanswered (it drew no frame, or its
+    /// compositor ended), or it wasn't sent. Nothing says what is on the
+    /// screen (Chromium's visual state callback run with `false`).
+    VisualStateFailed { request_id: u64 },
     /// An input event routed by [`WebContents::forward_input_event`] (or a
     /// browser-synthesized `InputEvent::MouseLeave` when `synthetic` is true)
     /// has been acknowledged by its target local root, coalesced, or drained
@@ -200,6 +205,9 @@ pub enum ContentsEvent {
     /// live unthrottled local root in the tab; `frame_token` is the main local
     /// root's idle frame token, if any.
     IdleFrameReady { frame_token: Option<u64> },
+    /// A [`WebContents::request_idle_frame`] call failed: the main local
+    /// root's renderer let it go unanswered, or it wasn't sent.
+    IdleFrameFailed,
     /// Viz published a fresh aggregated hit-test snapshot for the display tree
     /// (`Display::set_hit_test_observer`).
     HitTestRegions(Arc<[AggregatedHitTestRegion]>),
@@ -466,19 +474,21 @@ pub struct WebContents {
     /// The dropdown that was shown is to go (its select did, or its local
     /// root): for the embedder (`take_popup_menu_hidden`).
     popup_menu_hidden: bool,
-    /// WebDriver's commands on their way to a renderer, by request id: the
-    /// one that may answer each (`webdriver_router`).
-    webdriver_asked: HashMap<u64, AskedOf>,
-    /// The places the contents is asking the frames around about, by its
-    /// own question's id.
-    webdriver_placing: HashMap<u64, Placing>,
-    webdriver_own_ids: SequenceNumber<u64>,
-    /// Their answers, as the driver takes them: for the embedder
-    /// (`take_webdriver_replies`).
+    /// WebDriver's requests on their way to a renderer, by the renderer and
+    /// its number of the request: the local root that may answer each
+    /// (`webdriver_router`), and the driver's command it is for (the
+    /// command, or the place of its answer the contents asks the frames
+    /// around about).
+    webdriver_asked: HashMap<(RendererId, u64), (AskedOf, Asking)>,
+    /// Their answers, as the driver takes them, by the driver's id of the
+    /// command: for the embedder (`take_webdriver_replies`).
     webdriver_replies: Vec<(u64, Result<WebDriverValue, WebDriverError>)>,
     /// Those a frame's renderer will never answer, the frame's documents
     /// having left it (`take_webdriver_dropped`).
     webdriver_dropped: Vec<u64>,
+    /// Those that failed: the renderer let them go, or refused their
+    /// answer, or they weren't sent (`take_webdriver_failed`).
+    webdriver_failed: Vec<(u64, RequestFailure)>,
     /// The frames' DevTools sessions that ended (`take_devtools_ended`).
     devtools_ended: Vec<String>,
     /// The session history's length the renderers with the main frame's
@@ -501,10 +511,6 @@ pub struct WebContents {
     /// (`ContentsEvent::FrameTokenChanged`), mirroring Chromium's
     /// `FrameTokenMessageQueue`.
     viz_frame_tokens: HashMap<FrameSinkId, u64>,
-    /// Internal request ids sent to renderers for visual-state waves so they
-    /// never collide with caller-supplied ids or across `A -> B -> A` local
-    /// roots sharing a renderer process.
-    visual_state_ids: SequenceNumber<u64>,
     /// In-flight [`request_visual_state`](Self::request_visual_state) calls
     /// converging across live unthrottled local roots and waiting for Viz
     /// `FrameTokenChanged` confirmation.
@@ -558,6 +564,9 @@ struct PendingIdleFrame {
 
 struct IdleFrameWait {
     local_root: LocalFrameToken,
+    /// The renderer asked, and its request's number.
+    renderer: RendererId,
+    request_id: u64,
     is_main: bool,
 }
 
@@ -636,11 +645,18 @@ impl InputHost for WebContentsInputHost<'_> {
         }
     }
 
-    fn send_hit_test_at(&mut self, root: LocalFrameToken, request_id: u64, point: PointF) {
-        if let Some(host) = self.frame_tree.live_local_root_host(root) {
-            host.handle
-                .send(RendererMsg::HitTestAt { request_id, point });
-        }
+    fn next_request_id(&mut self, root: LocalFrameToken) -> Option<u64> {
+        let host = self.frame_tree.live_local_root_host(root)?;
+        Some(host.handle.next_request_id())
+    }
+
+    fn send_hit_test_at(&mut self, root: LocalFrameToken, point: PointF) -> Option<u64> {
+        let host = self.frame_tree.live_local_root_host(root)?;
+        let request_id = host.handle.next_request_id();
+        host.handle
+            .try_send(RendererMsg::HitTestAt { request_id, point })
+            .ok()
+            .map(|()| request_id)
     }
 
     fn post_input_ack(&mut self, frame_token: Option<u64>, synthetic: bool) {
@@ -667,6 +683,7 @@ struct PendingVisualState {
 
 /// One local root participating in the current visual-state wave.
 struct VisualStateWait {
+    /// The number of the request of `renderer`.
     internal_id: u64,
     local_root: LocalFrameToken,
     renderer: RendererId,
@@ -1335,17 +1352,15 @@ impl WebContents {
             popup_menu: None,
             popup_menu_hidden: false,
             webdriver_asked: HashMap::new(),
-            webdriver_placing: HashMap::new(),
-            webdriver_own_ids: SequenceNumber::starting_at(webdriver_router::OWN_IDS),
             webdriver_replies: Vec::new(),
             webdriver_dropped: Vec::new(),
+            webdriver_failed: Vec::new(),
             devtools_ended: Vec::new(),
             told_history_length: 0,
             fallback_sink: None,
             sink_drawn: false,
             main_frame_activated: false,
             viz_frame_tokens: HashMap::new(),
-            visual_state_ids: SequenceNumber::starting_at(1 << 62),
             visual_states: Vec::new(),
             idle_frames: Vec::new(),
             focus_advance_ids: SequenceNumber::starting_at(1),
@@ -1537,17 +1552,15 @@ impl WebContents {
             popup_menu: None,
             popup_menu_hidden: false,
             webdriver_asked: HashMap::new(),
-            webdriver_placing: HashMap::new(),
-            webdriver_own_ids: SequenceNumber::starting_at(webdriver_router::OWN_IDS),
             webdriver_replies: Vec::new(),
             webdriver_dropped: Vec::new(),
+            webdriver_failed: Vec::new(),
             devtools_ended: Vec::new(),
             told_history_length: 0,
             fallback_sink: None,
             sink_drawn: false,
             main_frame_activated: false,
             viz_frame_tokens: HashMap::new(),
-            visual_state_ids: SequenceNumber::starting_at(1 << 62),
             visual_states: Vec::new(),
             idle_frames: Vec::new(),
             focus_advance_ids: SequenceNumber::starting_at(1),
@@ -3611,9 +3624,27 @@ impl WebContents {
         self.desired_resize = None;
         self.resize_ack_pending = None;
         self.renderer_replaced = true;
-        // Pending visual states targeted the replaced renderer, which is
-        // unloading and answers nothing more (automation resends its own).
-        self.visual_states.clear();
+        // The replaced renderer, unloading, answers nothing more: what each
+        // caller waits for is asked of the new one below, once its local
+        // root is made. A frame drawn from now on shows what is on the
+        // screen, which is what the caller asked for, however many times.
+        let visual_state_callers: Vec<u64> = self
+            .visual_states
+            .drain(..)
+            .map(|pending| pending.caller_id)
+            .collect();
+        // WebDriver's requests of the tab's frames go unanswered: the
+        // embedder decides which commands go again (what changes the page
+        // fails rather than act on another document). The place of an
+        // answer given fails: the frames it was in are gone.
+        for (_, (_, asking)) in self.webdriver_asked.drain() {
+            match asking {
+                Asking::Command(id) => self.webdriver_dropped.push(id),
+                Asking::Place(placing) => self
+                    .webdriver_failed
+                    .push((placing.request_id, RequestFailure::Dropped)),
+            }
+        }
         self.viz_frame_tokens.clear();
         // One that drew nothing leaves nothing to show (Chromium's
         // `TakeFallbackContentFrom` takes none from a view showing
@@ -3660,6 +3691,9 @@ impl WebContents {
                 session: session.id.clone(),
                 state: session.state.clone(),
             });
+        }
+        for request_id in visual_state_callers {
+            self.request_visual_state(request_id);
         }
         Some(replaced)
     }
@@ -5763,8 +5797,10 @@ impl WebContents {
             }
             ContentsEvent::HitTestRegions(regions) => self.set_hit_test_regions(regions),
             ContentsEvent::VisualStateReady { .. }
+            | ContentsEvent::VisualStateFailed { .. }
             | ContentsEvent::InputEventAck { .. }
             | ContentsEvent::IdleFrameReady { .. }
+            | ContentsEvent::IdleFrameFailed
             | ContentsEvent::TakeFocus { .. }
             | ContentsEvent::ReadClipboard { .. }
             | ContentsEvent::WriteClipboard { .. }
@@ -7106,17 +7142,60 @@ impl WebContents {
         };
         if let Some(host) = self.frame_tree.live_local_root_host(target_root) {
             let payload = text.as_deref().map(ClipboardPayload::from_utf8_capped);
-            host.handle
-                .send(RendererMsg::DeliverClipboardPaste { token, payload });
-        } else {
-            let mut host = WebContentsInputHost {
-                tab: self.tab,
-                frame_sink_client_id: self.frame_sink_client_id,
-                frame_tree: &self.frame_tree,
-                on_event: &self.launch.on_event,
-            };
+            if host
+                .handle
+                .try_send(RendererMsg::DeliverClipboardPaste { token, payload })
+                .is_ok()
+            {
+                return;
+            }
+        }
+        // Not sent (its local root, or its renderer, has gone): done, as
+        // one the renderer lets go is.
+        let mut host = WebContentsInputHost {
+            tab: self.tab,
+            frame_sink_client_id: self.frame_sink_client_id,
+            frame_tree: &self.frame_tree,
+            on_event: &self.launch.on_event,
+        };
+        self.input_router
+            .on_clipboard_paste_ack(&mut host, target_root, token, now);
+    }
+
+    /// `renderer` won't answer its request `id`, if that is the input
+    /// router's: a hit test's events go to the local root asked, as when
+    /// it is late; a paste delivered counts as done, and the input held
+    /// behind it goes on. One answered since is nothing.
+    fn input_request_failed(&mut self, renderer: RendererId, id: u64) {
+        let renderer_of = |root| {
+            self.frame_tree
+                .live_local_root_host(root)
+                .map(FrameHost::renderer_id)
+        };
+        let hit_test = self
+            .input_router
+            .pending_hit_test()
+            .filter(|&(root, request)| request == id && renderer_of(root) == Some(renderer));
+        let paste = self
+            .input_router
+            .delivered_paste()
+            .filter(|&(root, token)| token.0 == id && renderer_of(root) == Some(renderer));
+        if hit_test.is_none() && paste.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let mut host = WebContentsInputHost {
+            tab: self.tab,
+            frame_sink_client_id: self.frame_sink_client_id,
+            frame_tree: &self.frame_tree,
+            on_event: &self.launch.on_event,
+        };
+        if hit_test.is_some() {
+            self.input_router.on_hit_test_unanswered(&mut host, now);
+        }
+        if let Some((root, token)) = paste {
             self.input_router
-                .on_clipboard_paste_ack(&mut host, target_root, token, now);
+                .on_clipboard_paste_ack(&mut host, root, token, now);
         }
     }
 
@@ -7227,22 +7306,14 @@ impl WebContents {
     fn on_local_root_gone(&mut self, dead: LocalFrameToken) {
         self.devtools_sessions_after(dead);
         self.text_input_states.remove(&dead);
-        // What WebDriver asked it goes unanswered. The main frame's the
-        // embedder sends again as it sees the renderer replaced.
-        let main = dead == self.frame_tree.root_local_token();
+        // What WebDriver asked it goes unanswered: the embedder decides
+        // what goes again.
         let webdriver_dropped = &mut self.webdriver_dropped;
-        let webdriver_placing = &mut self.webdriver_placing;
-        self.webdriver_asked.retain(|id, asked| {
+        self.webdriver_asked.retain(|_, (asked, asking)| {
             if asked.root != dead {
                 return true;
             }
-            // The contents' own question: the command it was for.
-            let id = webdriver_placing
-                .remove(id)
-                .map_or(*id, |placing| placing.request_id);
-            if !main {
-                webdriver_dropped.push(id);
-            }
+            webdriver_dropped.push(asking.command());
             false
         });
         // Its select's dropdown goes with it.
@@ -7297,20 +7368,16 @@ impl WebContents {
     /// gives one; the main frame if none); only with
     /// `RendererFlags::automation`. Its answer comes by
     /// [`Self::take_webdriver_replies`] with the same `request_id`, or the
-    /// id by [`Self::take_webdriver_dropped`]. An error for a frame that
-    /// has gone: nothing was sent.
+    /// id by [`Self::take_webdriver_dropped`] or
+    /// [`Self::take_webdriver_failed`]. An error for a frame that has
+    /// gone: nothing was sent. A crashed tab's command waits for its next
+    /// renderer, which gets it as one dropped.
     pub fn webdriver(
         &mut self,
         request_id: u64,
         frame: Option<&str>,
         command: WebDriverCommand,
     ) -> Result<(), WebDriverError> {
-        if request_id >= webdriver_router::OWN_IDS {
-            return Err(WebDriverError::new(
-                ErrorKind::InvalidArgument,
-                "a request id of the contents' own",
-            ));
-        }
         let target = webdriver_router::target(&self.frame_tree, frame)?;
         let placed = webdriver_router::placed(&command);
         let command = webdriver_router::command_in(&self.frame_tree, &target, command)?;
@@ -7323,19 +7390,32 @@ impl WebContents {
                 .ok_or_else(|| WebDriverError::new(ErrorKind::NoSuchWindow, "the frame has gone"))?
                 .handle
         };
-        handle.send(RendererMsg::WebDriver {
-            request_id,
-            frame: target.frame,
-            command,
-        });
-        self.webdriver_asked.insert(
-            request_id,
-            AskedOf {
-                renderer: target.renderer,
-                root: target.root,
-                placed,
-            },
-        );
+        let id = handle.next_request_id();
+        let sent = if self.is_crashed() {
+            Ok(())
+        } else {
+            handle.try_send(RendererMsg::WebDriver {
+                request_id: id,
+                frame: target.frame,
+                command,
+            })
+        };
+        match sent {
+            Ok(()) => {
+                self.webdriver_asked.insert(
+                    (target.renderer, id),
+                    (
+                        AskedOf {
+                            renderer: target.renderer,
+                            root: target.root,
+                            placed,
+                        },
+                        Asking::Command(request_id),
+                    ),
+                );
+            }
+            Err(error) => self.webdriver_failed.push((request_id, error.into())),
+        }
         Ok(())
     }
 
@@ -7346,11 +7426,40 @@ impl WebContents {
     }
 
     /// The commands whose frame's documents left the renderer asked (the
-    /// frame went to another, or its renderer ended) before it answered,
-    /// since last asked: it answers nothing more. Not the main frame's,
-    /// whose renderer being replaced the embedder sees for itself.
+    /// frame went to another, the tab's renderer was replaced, or the
+    /// frame's renderer ended) before it answered, since last asked: it
+    /// answers nothing more.
     pub fn take_webdriver_dropped(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.webdriver_dropped)
+    }
+
+    /// The commands that failed since last asked, and why: the renderer
+    /// let one go unanswered (its local root went as it was asked), or
+    /// refused its answer (longer than a message may be), or had gone
+    /// (the main frame's crashed), or the command wasn't sent (the channel
+    /// refused it); or the place of its answer was asked as the tab's
+    /// renderer was replaced ([`RequestFailure::Dropped`]).
+    pub fn take_webdriver_failed(&mut self) -> Vec<(u64, RequestFailure)> {
+        std::mem::take(&mut self.webdriver_failed)
+    }
+
+    /// Where WebDriver's command `request_id` (or the place of its answer)
+    /// is on its way: the renderer asked, and its number of the request,
+    /// for a test standing in for that renderer.
+    pub fn webdriver_request(&self, request_id: u64) -> Option<(RendererId, u64)> {
+        self.webdriver_asked
+            .iter()
+            .find(|(_, (_, asking))| asking.command() == request_id)
+            .map(|(&key, _)| key)
+    }
+
+    /// `renderer` won't answer its WebDriver request `id`, for `reason`:
+    /// the command it is for fails. One answered, or dropped, since is
+    /// nothing.
+    fn webdriver_request_failed(&mut self, renderer: RendererId, id: u64, reason: RequestFailure) {
+        if let Some((_, asking)) = self.webdriver_asked.remove(&(renderer, id)) {
+            self.webdriver_failed.push((asking.command(), reason));
+        }
     }
 
     /// A renderer's answer to a WebDriver command: taken from the one
@@ -7364,35 +7473,25 @@ impl WebContents {
         request_id: u64,
         result: &Result<WebDriverValue, WebDriverError>,
     ) {
+        let key = (renderer, request_id);
         if self
             .webdriver_asked
-            .get(&request_id)
-            .is_none_or(|asked| asked.renderer != renderer || asked.root != sender_root)
+            .get(&key)
+            .is_none_or(|(asked, _)| asked.root != sender_root)
         {
             return;
         }
-        let Some(asked) = self.webdriver_asked.remove(&request_id) else {
+        let Some((asked, asking)) = self.webdriver_asked.remove(&key) else {
             return;
         };
-        // Where a frame is in the one asked: the place goes on from there.
-        if let Some(placing) = self.webdriver_placing.remove(&request_id) {
-            let frame = result.clone().and_then(|value| {
-                webdriver_router::place_of(&value, Placed::Rect).ok_or_else(|| {
-                    WebDriverError::new(ErrorKind::ElementNotInteractable, "the frame has no box")
-                })
-            });
-            match frame {
-                Ok(frame) => self.webdriver_place(
-                    placing.request_id,
-                    placing.value,
-                    placing.placed,
-                    placing.place.offset(frame.x, frame.y),
-                    asked.root,
-                ),
-                Err(e) => self.webdriver_replies.push((placing.request_id, Err(e))),
+        let request_id = match asking {
+            Asking::Command(request_id) => request_id,
+            // Where a frame is in the one asked: the place goes on from there.
+            Asking::Place(placing) => {
+                self.webdriver_placed(placing, &asked, result);
+                return;
             }
-            return;
-        }
+        };
         let result = result
             .clone()
             .and_then(|value| webdriver_router::value_out(&self.frame_tree, &asked, value));
@@ -7409,6 +7508,31 @@ impl WebContents {
                 self.webdriver_place(request_id, value, asked.placed, place, asked.root);
             }
             (_, result) => self.webdriver_replies.push((request_id, result)),
+        }
+    }
+
+    /// The answer to where the frame `placing`'s place is in is, in the
+    /// frame `asked` embedding it: the place goes on from there.
+    fn webdriver_placed(
+        &mut self,
+        placing: Placing,
+        asked: &AskedOf,
+        result: &Result<WebDriverValue, WebDriverError>,
+    ) {
+        let frame = result.clone().and_then(|value| {
+            webdriver_router::place_of(&value, Placed::Rect).ok_or_else(|| {
+                WebDriverError::new(ErrorKind::ElementNotInteractable, "the frame has no box")
+            })
+        });
+        match frame {
+            Ok(frame) => self.webdriver_place(
+                placing.request_id,
+                placing.value,
+                placing.placed,
+                placing.place.offset(frame.x, frame.y),
+                asked.root,
+            ),
+            Err(e) => self.webdriver_replies.push((placing.request_id, Err(e))),
         }
     }
 
@@ -7446,31 +7570,36 @@ impl WebContents {
             ));
             return;
         };
-        let own_id = self.webdriver_own_ids.get_next();
-        host.handle.send(RendererMsg::WebDriver {
-            request_id: own_id,
+        let renderer = host.renderer_id();
+        let id = host.handle.next_request_id();
+        let sent = host.handle.try_send(RendererMsg::WebDriver {
+            request_id: id,
             frame: None,
             command: WebDriverCommand::RemoteFrameViewport {
                 remote: proxy.to_string(),
             },
         });
-        self.webdriver_asked.insert(
-            own_id,
-            AskedOf {
-                renderer: host.renderer_id(),
-                root: parent_root,
-                placed: Placed::Nothing,
-            },
-        );
-        self.webdriver_placing.insert(
-            own_id,
-            Placing {
-                request_id,
-                value,
-                placed,
-                place,
-            },
-        );
+        match sent {
+            Ok(()) => {
+                self.webdriver_asked.insert(
+                    (renderer, id),
+                    (
+                        AskedOf {
+                            renderer,
+                            root: parent_root,
+                            placed: Placed::Nothing,
+                        },
+                        Asking::Place(Placing {
+                            request_id,
+                            value,
+                            placed,
+                            place,
+                        }),
+                    ),
+                );
+            }
+            Err(error) => self.webdriver_failed.push((request_id, error.into())),
+        }
     }
 
     /// Attaches a DevTools session of the browser's to the page
@@ -7580,15 +7709,21 @@ impl WebContents {
 
     /// A DevTools command (JSON) for `session`, which its renderer answers
     /// with `RendererHostMsg::DevToolsMessage`; with `interrupt`, while its
-    /// script runs.
-    pub fn devtools_message(&self, session: &str, message: String, interrupt: bool) {
-        if let Some(handle) = self.devtools_handle(session) {
-            handle.send(RendererMsg::DevToolsMessage {
-                session: session.to_owned(),
-                message,
-                interrupt,
-            });
-        }
+    /// script runs. Why it wasn't sent, if it wasn't: the session or its
+    /// frame's renderer has gone ([`SendError::Gone`]), or the channel
+    /// refused it ([`SendError::Refused`]); no answer comes then.
+    pub fn devtools_message(
+        &self,
+        session: &str,
+        message: String,
+        interrupt: bool,
+    ) -> Result<(), SendError> {
+        let handle = self.devtools_handle(session).ok_or(SendError::Gone)?;
+        handle.try_send(RendererMsg::DevToolsMessage {
+            session: session.to_owned(),
+            message,
+            interrupt,
+        })
     }
 
     /// Whether `renderer`'s local root `local_root` is where `session` is
@@ -7719,6 +7854,10 @@ impl WebContents {
     /// Runs in converging waves so initial cross-process subframe promotions,
     /// parent-allocated resizes, and nested `A -> B -> C` cascades settle every
     /// participating local root's frame before the callback fires.
+    ///
+    /// Each local root's request is numbered by its renderer's
+    /// [`RendererHandle::next_request_id`]; one that fails is
+    /// [`Self::visual_state_failed`].
     pub fn request_visual_state(&mut self, request_id: u64) {
         if self.is_crashed() {
             self.post(ContentsEvent::VisualStateReady {
@@ -7730,10 +7869,12 @@ impl WebContents {
         let main_root = self.frame_tree.root_local_token();
         let main_renderer = self.main_handle().id();
         let main_sink = self.main_frame_sink_id();
-        let internal_id = self.visual_state_ids.get_next();
-        self.main_handle().send(RendererMsg::RequestVisualState {
-            request_id: internal_id,
-        });
+        let internal_id = self.main_handle().next_request_id();
+        let sent = self
+            .main_handle()
+            .try_send(RendererMsg::RequestVisualState {
+                request_id: internal_id,
+            });
         let waves_left = self.frame_tree.max_depth().max(2).saturating_add(2);
         self.visual_states.push(PendingVisualState {
             caller_id: request_id,
@@ -7750,6 +7891,41 @@ impl WebContents {
             main_frame_token: None,
             waves_left,
         });
+        if sent.is_err() {
+            self.visual_state_failed(main_renderer, internal_id);
+        }
+    }
+
+    /// `renderer` won't answer its visual-state request `id` (it let the
+    /// request go, or it wasn't sent). The main local root's fails its
+    /// caller's request ([`ContentsEvent::VisualStateFailed`]): nothing
+    /// says what is on the screen. Another local root's is settled as one
+    /// that drew no frame, and the waves go on without it, as when its
+    /// frame goes (Chromium runs each frame's callback with `false` as its
+    /// pipe closes, and the caller sees the main frame's). One answered,
+    /// or whose local root went, since is nothing.
+    fn visual_state_failed(&mut self, renderer: RendererId, id: u64) {
+        let failed = self
+            .visual_states
+            .iter_mut()
+            .enumerate()
+            .find_map(|(idx, pending)| {
+                let wait = pending.waiting.iter_mut().find(|wait| {
+                    wait.internal_id == id && wait.renderer == renderer && wait.reply.is_none()
+                })?;
+                if !wait.is_main {
+                    wait.reply = Some(None);
+                }
+                Some((idx, wait.is_main, pending.caller_id))
+            });
+        match failed {
+            Some((idx, true, request_id)) => {
+                self.visual_states.remove(idx);
+                self.post(ContentsEvent::VisualStateFailed { request_id });
+            }
+            Some((_, false, _)) => self.advance_visual_states(),
+            None => {}
+        }
     }
 
     /// Whether any live non-root frame still has a pending navigation, an
@@ -7842,6 +8018,7 @@ impl WebContents {
         let main_root = self.frame_tree.root_local_token();
         let main_crashed = self.is_crashed();
         let mut completed = Vec::new();
+        let mut unsent = Vec::new();
         let mut idx = 0usize;
         while idx < self.visual_states.len() {
             let Some(pending) = self.visual_states.get_mut(idx) else {
@@ -7921,10 +8098,15 @@ impl WebContents {
                 pending.waves_left = pending.waves_left.saturating_sub(1);
                 for (local_root, renderer, sink, handle, is_main) in next_targets {
                     pending.dirty_roots.remove(&local_root);
-                    let internal_id = self.visual_state_ids.get_next();
-                    handle.send(RendererMsg::RequestVisualState {
-                        request_id: internal_id,
-                    });
+                    let internal_id = handle.next_request_id();
+                    if handle
+                        .try_send(RendererMsg::RequestVisualState {
+                            request_id: internal_id,
+                        })
+                        .is_err()
+                    {
+                        unsent.push((renderer, internal_id));
+                    }
                     pending.waiting.push(VisualStateWait {
                         internal_id,
                         local_root,
@@ -7943,6 +8125,9 @@ impl WebContents {
                 frame_token,
             });
         }
+        for (renderer, id) in unsent {
+            self.visual_state_failed(renderer, id);
+        }
     }
 
     /// Asks every live unthrottled local root in this tab (with
@@ -7956,6 +8141,7 @@ impl WebContents {
         }
         let main_root = self.frame_tree.root_local_token();
         let mut waiting = Vec::new();
+        let mut unsent = Vec::new();
         for host in self.frame_tree.live_current_local_roots() {
             let is_main = host.local_root == main_root;
             if !is_main {
@@ -7966,9 +8152,19 @@ impl WebContents {
                     continue;
                 }
             }
-            host.handle.send(RendererMsg::RequestIdleFrame);
+            let renderer = host.renderer_id();
+            let request_id = host.handle.next_request_id();
+            if host
+                .handle
+                .try_send(RendererMsg::RequestIdleFrame { request_id })
+                .is_err()
+            {
+                unsent.push((renderer, request_id));
+            }
             waiting.push(IdleFrameWait {
                 local_root: host.local_root,
+                renderer,
+                request_id,
                 is_main,
             });
         }
@@ -7980,11 +8176,43 @@ impl WebContents {
             waiting,
             main_frame_token: None,
         });
+        for (renderer, id) in unsent {
+            self.idle_frame_failed(renderer, id);
+        }
+    }
+
+    /// `renderer` won't answer its idle frame request `id` (it let the
+    /// request go, or it wasn't sent): the main local root's fails the
+    /// call ([`ContentsEvent::IdleFrameFailed`]); another local root's is
+    /// settled, as when that local root goes. One answered since is
+    /// nothing.
+    fn idle_frame_failed(&mut self, renderer: RendererId, id: u64) {
+        let failed = self
+            .idle_frames
+            .iter_mut()
+            .enumerate()
+            .find_map(|(idx, pending)| {
+                let pos = pending
+                    .waiting
+                    .iter()
+                    .position(|wait| wait.request_id == id && wait.renderer == renderer)?;
+                let wait = pending.waiting.remove(pos);
+                Some((idx, wait.is_main))
+            });
+        match failed {
+            Some((idx, true)) => {
+                self.idle_frames.remove(idx);
+                self.post(ContentsEvent::IdleFrameFailed);
+            }
+            Some((_, false)) => self.advance_idle_frames(),
+            None => {}
+        }
     }
 
     fn on_renderer_idle_frame_ready(
         &mut self,
-        sender_root: LocalFrameToken,
+        renderer: RendererId,
+        request_id: u64,
         frame_token: Option<u64>,
     ) {
         let mut matched = false;
@@ -7992,7 +8220,7 @@ impl WebContents {
             if let Some(pos) = pending
                 .waiting
                 .iter()
-                .position(|wait| wait.local_root == sender_root)
+                .position(|wait| wait.request_id == request_id && wait.renderer == renderer)
             {
                 let wait = pending.waiting.remove(pos);
                 if wait.is_main {
@@ -9240,13 +9468,11 @@ impl WebContents {
             } => {
                 self.on_renderer_visual_state_ready(renderer, *request_id, *frame_token);
             }
-            RendererHostMsg::IdleFrameReady { frame_token } => {
-                if let Some(sender_root) = self
-                    .frame_tree
-                    .resolve_sender_local_root(renderer, local_root)
-                {
-                    self.on_renderer_idle_frame_ready(sender_root, *frame_token);
-                }
+            RendererHostMsg::IdleFrameReady {
+                request_id,
+                frame_token,
+            } => {
+                self.on_renderer_idle_frame_ready(renderer, *request_id, *frame_token);
             }
             // For the test harness, and for automated checks.
             RendererHostMsg::ReftestWaitEnded { .. }
@@ -9303,6 +9529,10 @@ impl WebContents {
                 tracing::debug!(id, ?reason, "a renderer failed the browser's request");
                 self.commit_failed(hosts, renderer, *id);
                 self.traversal_failed(hosts, peers, renderer, *id, false);
+                self.visual_state_failed(renderer, *id);
+                self.idle_frame_failed(renderer, *id);
+                self.webdriver_request_failed(renderer, *id, *reason);
+                self.input_request_failed(renderer, *id);
             }
             // The IO thread's, which it keeps.
             RendererHostMsg::RequestFailed { .. } => {}
@@ -9904,6 +10134,17 @@ impl WebContents {
         let remaining_proxies = self.frame_tree.all_proxies();
         let removed_children = self.frame_tree.remove_children_of(root);
         self.teardown_removed_nodes(hosts, removed_children);
+        // What WebDriver asked of the renderer fails with it (its other
+        // local roots' went with the main frame's children, dropped); what
+        // it asks from now on waits for the next renderer (`webdriver`).
+        let webdriver_failed = &mut self.webdriver_failed;
+        self.webdriver_asked.retain(|&(renderer, _), (_, asking)| {
+            if renderer != main_renderer {
+                return true;
+            }
+            webdriver_failed.push((asking.command(), RequestFailure::Gone));
+            false
+        });
         for child_root in self.frame_tree.distinct_local_roots() {
             if child_root.local_root == root_local {
                 continue;
@@ -10225,6 +10466,430 @@ mod tests {
             crate::NetworkContextParams::default(),
         )
         .unwrap()
+    }
+
+    /// A tab whose renderer nothing runs in: what it is sent is read
+    /// back (`drain_detached_messages_for_testing`), and its events.
+    fn detached_tab(
+        flags: RendererFlags,
+    ) -> (
+        WebContents,
+        RenderProcessHosts,
+        crossbeam_channel::Receiver<ContentsEvent>,
+    ) {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let (events_tx, events_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            flags,
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(move |_, event| {
+                let _ = events_tx.send(event);
+            }),
+        )
+        .unwrap();
+        (contents, hosts, events_rx)
+    }
+
+    /// `renderer` let the browser's request `id` go unanswered.
+    fn let_go(
+        contents: &mut WebContents,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        id: u64,
+        reason: RequestFailure,
+    ) {
+        contents.on_renderer_message_for_root(
+            hosts,
+            renderer,
+            None,
+            &RendererHostMsg::RequestFailed {
+                id,
+                owner: RequestOwner::Ui,
+                reason,
+            },
+        );
+    }
+
+    /// A visual state is asked of each renderer by its number of the
+    /// request: the main frame's let go fails the caller's, another frame's
+    /// is settled as one with no frame; a renderer swap asks the new one.
+    #[test]
+    fn a_visual_state_the_renderer_lets_go() {
+        let (mut contents, mut hosts, events) = detached_tab(test_flags());
+        let main = contents.renderer_id();
+        let main_id = |contents: &WebContents| {
+            contents.visual_states[0]
+                .waiting
+                .iter()
+                .find(|wait| wait.is_main)
+                .map(|wait| (wait.renderer, wait.internal_id))
+                .unwrap()
+        };
+
+        contents.request_visual_state(7);
+        let (renderer, id) = main_id(&contents);
+        assert_eq!(renderer, main);
+        // Another frame's, of another renderer.
+        let other = RendererId(main.0 + 100);
+        let child = local_frame_token();
+        let sink = contents.frame_sink_id();
+        contents.visual_states[0].waiting.push(VisualStateWait {
+            internal_id: id,
+            local_root: child,
+            renderer: other,
+            sink,
+            is_main: false,
+            reply: None,
+        });
+        let_go(
+            &mut contents,
+            &mut hosts,
+            other,
+            id,
+            RequestFailure::Dropped,
+        );
+        assert!(contents.visual_states[0].synced_roots.contains(&child));
+        assert_eq!(contents.visual_states[0].waiting.len(), 1);
+        assert!(events.try_iter().all(|event| !matches!(
+            event,
+            ContentsEvent::VisualStateFailed { .. } | ContentsEvent::VisualStateReady { .. }
+        )));
+        // The main frame's, by another number: nothing.
+        let_go(
+            &mut contents,
+            &mut hosts,
+            main,
+            id + 1,
+            RequestFailure::Dropped,
+        );
+        assert_eq!(contents.visual_states.len(), 1);
+        let_go(&mut contents, &mut hosts, main, id, RequestFailure::Dropped);
+        assert!(contents.visual_states.is_empty());
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, ContentsEvent::VisualStateFailed { request_id: 7 }))
+        );
+
+        // Swapped for another renderer: asked of that one.
+        contents.request_visual_state(8);
+        let bi = contents.browsing_instance();
+        let _ = contents.replace_renderer(&mut hosts, &mut Peers::none(), None, false, bi);
+        let swapped = contents.renderer_id();
+        assert_ne!(swapped, main);
+        assert_eq!(contents.visual_states.len(), 1);
+        assert_eq!(contents.visual_states[0].caller_id, 8);
+        let (renderer, id) = main_id(&contents);
+        assert_eq!(renderer, swapped);
+        let asked = hosts
+            .host_by_id(swapped)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        assert!(asked.iter().any(|(_, msg)| matches!(
+            msg,
+            RendererMsg::RequestVisualState { request_id } if *request_id == id
+        )));
+        contents.shutdown(&mut hosts);
+    }
+
+    /// An idle frame is answered by the renderer's number of the request:
+    /// the main frame's let go fails the call.
+    #[test]
+    fn an_idle_frame_the_renderer_lets_go() {
+        let (mut contents, mut hosts, events) = detached_tab(test_flags());
+        let main = contents.renderer_id();
+        let root = contents.frame_tree.root_local_token();
+        let asked = |contents: &WebContents| {
+            let wait = &contents.idle_frames[0].waiting[0];
+            (wait.renderer, wait.request_id)
+        };
+        let ready = |request_id| RendererHostMsg::IdleFrameReady {
+            request_id,
+            frame_token: Some(3),
+        };
+
+        contents.request_idle_frame();
+        let (renderer, id) = asked(&contents);
+        assert_eq!(renderer, main);
+        // Another number, or another renderer's: nothing.
+        let other = RendererId(main.0 + 100);
+        contents.on_renderer_message_for_root(&mut hosts, main, Some(root), &ready(id + 1));
+        contents.on_renderer_message_for_root(&mut hosts, other, Some(root), &ready(id));
+        let_go(
+            &mut contents,
+            &mut hosts,
+            other,
+            id,
+            RequestFailure::Dropped,
+        );
+        assert_eq!(contents.idle_frames.len(), 1);
+        contents.on_renderer_message_for_root(&mut hosts, main, Some(root), &ready(id));
+        assert!(contents.idle_frames.is_empty());
+        assert!(events.try_iter().any(|event| matches!(
+            event,
+            ContentsEvent::IdleFrameReady {
+                frame_token: Some(3)
+            }
+        )));
+
+        contents.request_idle_frame();
+        let (_, id) = asked(&contents);
+        let_go(&mut contents, &mut hosts, main, id, RequestFailure::Dropped);
+        assert!(contents.idle_frames.is_empty());
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, ContentsEvent::IdleFrameFailed))
+        );
+        contents.shutdown(&mut hosts);
+    }
+
+    /// WebDriver's commands are the renderer's requests by its numbers:
+    /// one it lets go, or whose answer it can't send, fails; a renderer
+    /// swap gives the commands back to be sent again and fails the places
+    /// asked; the main frame's renderer going fails what it was asked; a
+    /// crashed tab's command waits for the next renderer.
+    #[test]
+    fn webdriver_commands_the_renderer_wont_answer() {
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        let main = contents.renderer_id();
+        let viewport = || WebDriverCommand::FrameViewport;
+        // The caller's numbers, not the renderer's.
+
+        contents.webdriver(101, None, viewport()).unwrap();
+        contents.webdriver(102, None, viewport()).unwrap();
+        let (renderer, one) = contents.webdriver_request(101).unwrap();
+        assert_eq!(renderer, main);
+        let (_, two) = contents.webdriver_request(102).unwrap();
+        assert_ne!(one, two);
+        let sent: Vec<u64> = hosts
+            .host_by_id(main)
+            .unwrap()
+            .drain_detached_messages_for_testing()
+            .into_iter()
+            .filter_map(|(_, msg)| match msg {
+                RendererMsg::WebDriver { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [one, two]);
+        // Another renderer's failure of the number: nothing.
+        let other = RendererId(main.0 + 100);
+        let_go(
+            &mut contents,
+            &mut hosts,
+            other,
+            one,
+            RequestFailure::Dropped,
+        );
+        assert!(contents.take_webdriver_failed().is_empty());
+        let_go(
+            &mut contents,
+            &mut hosts,
+            main,
+            one,
+            RequestFailure::ReplyRefused,
+        );
+        let_go(
+            &mut contents,
+            &mut hosts,
+            main,
+            two,
+            RequestFailure::Dropped,
+        );
+        assert_eq!(
+            contents.take_webdriver_failed(),
+            [
+                (101, RequestFailure::ReplyRefused),
+                (102, RequestFailure::Dropped)
+            ]
+        );
+        assert_eq!(contents.webdriver_request(101), None);
+
+        // A swap: the command goes back, the place asked fails.
+        contents.webdriver(103, None, viewport()).unwrap();
+        let root = contents.frame_tree.root_local_token();
+        contents.webdriver_asked.insert(
+            (main, 1_000),
+            (
+                AskedOf {
+                    renderer: main,
+                    root,
+                    placed: Placed::Nothing,
+                },
+                Asking::Place(Placing {
+                    request_id: 104,
+                    value: WebDriverValue::Null,
+                    placed: Placed::Rect,
+                    place: RectF::new(0.0, 0.0, 1.0, 1.0),
+                }),
+            ),
+        );
+        let bi = contents.browsing_instance();
+        let _ = contents.replace_renderer(&mut hosts, &mut Peers::none(), None, false, bi);
+        assert_eq!(contents.take_webdriver_dropped(), [103]);
+        assert_eq!(
+            contents.take_webdriver_failed(),
+            [(104, RequestFailure::Dropped)]
+        );
+        assert!(contents.webdriver_asked.is_empty());
+
+        // The main frame's renderer goes.
+        let main = contents.renderer_id();
+        contents.webdriver(105, None, viewport()).unwrap();
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            main,
+            None,
+            &RendererHostMsg::RendererGone,
+        );
+        assert!(contents.is_crashed());
+        assert_eq!(
+            contents.take_webdriver_failed(),
+            [(105, RequestFailure::Gone)]
+        );
+        // Asked of the crashed tab: it waits for the next renderer.
+        contents.webdriver(106, None, viewport()).unwrap();
+        assert!(contents.take_webdriver_failed().is_empty());
+        let bi = contents.browsing_instance();
+        let _ = contents.replace_renderer(&mut hosts, &mut Peers::none(), None, false, bi);
+        assert_eq!(contents.take_webdriver_dropped(), [106]);
+        contents.shutdown(&mut hosts);
+    }
+
+    /// A DevTools command of a session that isn't attached isn't sent:
+    /// the session's renderer is gone, as far as it goes.
+    #[test]
+    fn a_devtools_command_of_no_session_is_not_sent() {
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        assert_eq!(
+            contents.devtools_message("s", "{}".to_owned(), false),
+            Err(SendError::Gone)
+        );
+        contents.devtools_attach("s");
+        assert_eq!(
+            contents.devtools_message("s", "{}".to_owned(), false),
+            Ok(())
+        );
+        contents.shutdown(&mut hosts);
+    }
+
+    /// The input router's requests the renderer lets go: an exact hit
+    /// test's events go to the frame asked, a paste counts as done. Only
+    /// the renderer asked, by its number.
+    #[test]
+    fn input_requests_the_renderer_lets_go() {
+        use gfx::Transform;
+        use protocol::input::Modifiers;
+        use protocol::viz::HitTestFlags;
+
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        let main = contents.renderer_id();
+        let other = RendererId(main.0 + 100);
+        let root = contents.frame_tree.root_local_token();
+        contents.resize(Size::new(400, 300), 1.0);
+        // A region of the main frame's Viz can't tell: its renderer is asked.
+        let region = |flags, child_count| AggregatedHitTestRegion {
+            frame_sink_id: contents.frame_sink_id(),
+            flags,
+            rect: RectF::new(0.0, 0.0, 400.0, 300.0),
+            child_count,
+            transform: Transform::IDENTITY,
+            device_scale_factor: 1.0,
+            sorting_context_id: 0,
+        };
+        contents.set_hit_test_regions(Arc::from([
+            region(HitTestFlags::MINE, 1),
+            region(HitTestFlags::MINE.union(HitTestFlags::ASK), 0),
+        ]));
+        let _ = hosts
+            .host_by_id(main)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+
+        contents.forward_input_event(InputEvent::mouse_move(10.0, 10.0));
+        let (asked, id) = contents.input_router.pending_hit_test().unwrap();
+        assert_eq!(asked, root);
+        let_go(
+            &mut contents,
+            &mut hosts,
+            other,
+            id,
+            RequestFailure::Dropped,
+        );
+        let_go(
+            &mut contents,
+            &mut hosts,
+            main,
+            id + 1,
+            RequestFailure::Dropped,
+        );
+        assert!(contents.input_router.pending_hit_test().is_some());
+        let_go(&mut contents, &mut hosts, main, id, RequestFailure::Dropped);
+        assert_eq!(contents.input_router.pending_hit_test(), None);
+        // Dispatched to the frame asked: awaiting its ack.
+        assert_eq!(contents.input_router.input_in_flight(), 1);
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            main,
+            Some(root),
+            &RendererHostMsg::InputEventAck {
+                frame_token: None,
+                wheel_outcome: None,
+                key_scroll: None,
+            },
+        );
+        assert_eq!(contents.input_router.input_in_flight(), 0);
+
+        // A paste delivered.
+        contents.set_mac(false);
+        contents.forward_input_event(InputEvent::Key(protocol::input::KeyboardEvent {
+            down: true,
+            key: "v".to_owned(),
+            code: String::new(),
+            text: String::new(),
+            location: 0,
+            key_code: 0,
+            repeat: false,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::NONE
+            },
+            clipboard_token: None,
+            mac_shortcuts: false,
+        }));
+        let token = contents.input_router.pending_paste_token().unwrap();
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            main,
+            Some(root),
+            &RendererHostMsg::RequestClipboardPaste { token },
+        );
+        contents.deliver_clipboard_paste(token, Some("pasted".to_owned()));
+        assert_eq!(contents.input_router.delivered_paste(), Some((root, token)));
+        let_go(
+            &mut contents,
+            &mut hosts,
+            other,
+            token.0,
+            RequestFailure::Dropped,
+        );
+        assert!(contents.input_router.delivered_paste().is_some());
+        let_go(
+            &mut contents,
+            &mut hosts,
+            main,
+            token.0,
+            RequestFailure::Dropped,
+        );
+        assert_eq!(contents.input_router.delivered_paste(), None);
+        contents.shutdown(&mut hosts);
     }
 
     fn test_commit_params() -> CommitParams {

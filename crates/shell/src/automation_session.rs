@@ -70,10 +70,12 @@ use protocol::automation::{
     NavigationHistory, QueriedElement, QueryResult, Rect, Response, SERVER_ERROR,
     SESSION_NOT_FOUND, TargetInfo, WindowInput,
 };
+use protocol::control_channel::SendError;
 use protocol::devtools_network::{request_json, response_json, wall_time};
 use protocol::input::{InputEvent, KeyboardEvent, Modifiers, MouseButton, ScrollDelta};
 use protocol::network::{CompletionStatus, RequestDestination, ResourceRequest, ResourceResponse};
 use protocol::renderer::RendererHostMsg;
+use protocol::request::{ReplyWay, RequestFailure, Responder};
 use protocol::viz::{CopyOutputRequest, CopyOutputResult, DisplayMsg, VizMsg};
 use protocol::webdriver::{ErrorKind, Locator, WebDriverCommand, WebDriverError, WebDriverValue};
 use protocol::{DevToolsFrameToken, TabId};
@@ -144,26 +146,67 @@ impl std::fmt::Debug for Outbox {
     }
 }
 
-/// Where a command's answer goes, once it has one.
+/// Where a command's answer goes, once it has one. Dropped unanswered (a
+/// capture Viz let go of, input for a window that has gone) it answers
+/// with an error, as a renderer's [`Responder`] does, so the client never
+/// waits for an answer that won't come; one no one waits for any more is
+/// let go of with [`forget`](Self::forget).
 #[derive(Debug)]
-pub struct Reply {
+pub struct Reply(Responder<Outbox>);
+
+/// A command's client numbers it, in its session: where its answer goes.
+#[derive(Debug)]
+pub struct CommandOf {
     id: i32,
     session_id: Option<String>,
-    outbox: Outbox,
+}
+
+/// A client's outbox answers its commands ([`Reply`]).
+impl ReplyWay for Outbox {
+    type Msg = Result<Value, Error>;
+    type Route = CommandOf;
+
+    fn send_reply(&self, command: &CommandOf, result: Self::Msg) -> Result<(), SendError> {
+        let response = Message::Response(Response {
+            id: command.id,
+            session_id: command.session_id.clone(),
+            result,
+        });
+        if self.send(response) {
+            Ok(())
+        } else {
+            Err(SendError::Gone)
+        }
+    }
+
+    fn request_failed(_: u64, _: &CommandOf, reason: RequestFailure) -> Self::Msg {
+        Err(Error::new(
+            SERVER_ERROR,
+            match reason {
+                RequestFailure::ReplyRefused => "the answer is longer than a message may be",
+                RequestFailure::NotSent | RequestFailure::Gone | RequestFailure::Dropped => {
+                    "the browser let the command go unanswered"
+                }
+            },
+        ))
+    }
 }
 
 impl Reply {
     pub fn answer(self, result: Result<Value, Error>) {
-        self.outbox.send(Message::Response(Response {
-            id: self.id,
-            session_id: self.session_id,
-            result,
-        }));
+        self.0.respond(|_| result);
     }
 
     /// The command did what it asked: `{}`.
     pub fn done(self) {
         self.answer(Ok(json!({})));
+    }
+
+    /// Lets the command go unanswered, telling nothing: its client no
+    /// longer waits (its session detached, or it disconnected), or its
+    /// answer went another way (the renderer's, passed on as it is).
+    pub fn forget(self) {
+        self.0.forget();
     }
 }
 
@@ -213,45 +256,15 @@ struct Forwarded {
     order: u64,
 }
 
-/// A request of the automation's own for a tab's renderer, waiting for
-/// its answer: what to send again should another renderer take the tab's
-/// place first (`resend_to_renderer`), in the order they were sent.
+/// A WebDriver method's command for a tab's renderer, by request id,
+/// waiting for its answer: what to send again should the frame's
+/// documents leave the renderer first (`webdriver_dropped`). An automated
+/// check's query and scroll are WebDriver's work in the renderer too.
 struct SentToRenderer {
     tab: TabId,
-    renderer: browser::RendererId,
-    request: RendererRequest,
-}
-
-/// What [`SentToRenderer`] sends.
-enum RendererRequest {
-    /// A visual state (`Machopo.captureWindow`, a page's capture, the one
-    /// after `Machopo.scrollIntoViewIfNeeded`'s scroll), by id.
-    VisualState(u64),
-    /// A WebDriver method's, by request id: an automated check's query and
-    /// scroll are WebDriver's work in the renderer too.
-    WebDriver {
-        id: u64,
-        frame: Option<String>,
-        command: WebDriverCommand,
-    },
-}
-
-impl RendererRequest {
-    /// Which answer it waits for: its kind of id, and the id.
-    fn answer(&self) -> (Answer, u64) {
-        match self {
-            Self::VisualState(id) => (Answer::VisualState, *id),
-            Self::WebDriver { id, .. } => (Answer::WebDriver, *id),
-        }
-    }
-}
-
-/// The renderer's answers [`SentToRenderer`] waits for, each kind with ids
-/// of its own.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Answer {
-    VisualState,
-    WebDriver,
+    id: u64,
+    frame: Option<String>,
+    command: WebDriverCommand,
 }
 
 /// Whether a WebDriver command may run the page's script or change the
@@ -284,6 +297,33 @@ const MAY_RUN_SCRIPT: &[&str] = &[
 /// crashed, before it answered: clients match them verbatim.
 const TARGET_CLOSED: &str = "Inspected target navigated or closed";
 const TARGET_CRASHED: &str = "Target crashed";
+
+/// The error of a DevTools command that wasn't sent to its renderer: the
+/// session's frame, or its renderer, has gone ([`TARGET_CLOSED`]), or the
+/// command is longer than a message may be.
+fn unsent(error: SendError) -> Error {
+    match error {
+        SendError::Gone => Error::new(SERVER_ERROR, TARGET_CLOSED),
+        SendError::Refused => {
+            Error::new(SERVER_ERROR, "the command is longer than a message may be")
+        }
+    }
+}
+
+/// The error of a WebDriver command its renderer didn't answer.
+fn webdriver_failure(reason: RequestFailure) -> Error {
+    match reason {
+        RequestFailure::NotSent => {
+            Error::new(SERVER_ERROR, "the command is longer than a message may be")
+        }
+        RequestFailure::ReplyRefused => {
+            Error::new(SERVER_ERROR, "the answer is longer than a message may be")
+        }
+        RequestFailure::Gone => Error::new(SERVER_ERROR, "the frame's renderer has gone"),
+        // Its frame's document went as it was asked.
+        RequestFailure::Dropped => Error::new(SERVER_ERROR, TARGET_CLOSED),
+    }
+}
 
 /// Maximum browser-emitted DevTools `Log.entryAdded` entries retained per
 /// target for replay when a client calls `Log.enable` after the event fired.
@@ -518,8 +558,8 @@ pub struct AutomationSession {
     browser_logs: HashMap<(TabId, String), VecDeque<BrowserLogEntry>>,
     /// Numbers the commands forwarded from 1, in the order they came.
     forward_order: SequenceNumber<u64>,
-    /// The automation's own requests for tabs' renderers, waiting for
-    /// their answers, in the order they were sent.
+    /// The WebDriver commands for tabs' renderers, waiting for their
+    /// answers, in the order they were sent.
     sent: Vec<SentToRenderer>,
     /// `Browser.close` was answered: the embedder ends the browser.
     close: bool,
@@ -880,7 +920,9 @@ impl AutomationSession {
             contents.devtools_detach(session);
         }
         self.update_cache_disabled(browser, tab);
-        self.forwarded.retain(|(of, _), _| of != session);
+        for (_, forwarded) in self.forwarded.extract_if(|(of, _), _| of == session) {
+            forwarded.reply.forget();
+        }
         let (frame, parent) = was.map_or((None, None), |was| (was.frame, was.parent));
         self.detached_from(client, session, tab, frame, parent);
     }
@@ -1305,8 +1347,12 @@ impl AutomationSession {
         }
         // Its commands' answers have no one to go to.
         let sessions = &self.sessions;
-        self.forwarded
-            .retain(|(session, _), _| sessions.contains_key(session));
+        for (_, forwarded) in self
+            .forwarded
+            .extract_if(|(session, _), _| !sessions.contains_key(session))
+        {
+            forwarded.reply.forget();
+        }
     }
 
     /// Carries out what a remote debugging connection asks; input it hands
@@ -1507,11 +1553,15 @@ impl AutomationSession {
             reason = "command_from checked that client is present in self.clients"
         )]
         let outbox = self.clients[&client].outbox.clone();
-        Reply {
-            id: command.id,
-            session_id: command.session_id.clone(),
+        // The client numbers its commands, as `CommandOf` has it.
+        Reply(Responder::new(
             outbox,
-        }
+            0,
+            CommandOf {
+                id: command.id,
+                session_id: command.session_id.clone(),
+            },
+        ))
     }
 
     /// Carries out the driver's `command`: what it tells (a navigation it
@@ -1639,7 +1689,6 @@ impl AutomationSession {
                 }
             }
             RendererHostMsg::VisualStateReady { request_id, .. } => {
-                self.answered(Answer::VisualState, *request_id);
                 if let Some(capture) = self.page_captures.remove(request_id) {
                     copy_page(browser, capture);
                 } else if let Some((_, reply)) = self.copies.remove(request_id) {
@@ -1685,11 +1734,12 @@ impl AutomationSession {
             return;
         };
         let client = attached.client;
-        // An answer: no longer waited for.
+        // An answer, passed on below: no longer waited for.
         if let Some(id) = object.get("id").and_then(Value::as_i64)
             && let Ok(id) = i32::try_from(id)
+            && let Some(forwarded) = self.forwarded.remove(&(session.to_owned(), id))
         {
-            self.forwarded.remove(&(session.to_owned(), id));
+            forwarded.reply.forget();
         }
         self.send(
             client,
@@ -1926,10 +1976,23 @@ impl AutomationSession {
             | ContentsEvent::VisualStateReady { .. }
             | ContentsEvent::InputEventAck { .. }
             | ContentsEvent::IdleFrameReady { .. }
+            | ContentsEvent::IdleFrameFailed
             | ContentsEvent::HitTestRegions(_)
             | ContentsEvent::ReadClipboard { .. }
             | ContentsEvent::WriteClipboard { .. }
             | ContentsEvent::TextInputStateChanged(_) => {}
+            // Nothing says what the page shows: what waited for it fails,
+            // as one whose renderer went.
+            ContentsEvent::VisualStateFailed { request_id } => {
+                let failed = || Err(Error::new(SERVER_ERROR, TARGET_CLOSED));
+                if let Some(capture) = self.page_captures.remove(request_id) {
+                    capture.reply.answer(failed());
+                } else if let Some((_, reply)) = self.copies.remove(request_id) {
+                    reply.answer(failed());
+                } else if let Some((_, reply)) = self.scrolls.remove(request_id) {
+                    reply.answer(failed());
+                }
+            }
             ContentsEvent::TakeFocus { .. } => {
                 // Direct page key injection (`Input.dispatchKeyEvent` /
                 // WebDriver `ElementSendKeys`) bypasses `BrowserView::key` and
@@ -2342,15 +2405,6 @@ impl AutomationSession {
                 }
             }
         }
-        if !self.sent.is_empty() {
-            for &tab in &now {
-                if let Some(contents) = browser.view_mut().contents_mut(tab)
-                    && !contents.is_crashed()
-                {
-                    self.resend_to_renderer(contents);
-                }
-            }
-        }
         for client in &discovering {
             let Some(known) = self.clients.get(client) else {
                 continue;
@@ -2477,26 +2531,40 @@ impl AutomationSession {
                 }
                 continue;
             }
-            contents.devtools_message(&key.0, forwarded.message.clone(), forwarded.interrupt);
+            let sent =
+                contents.devtools_message(&key.0, forwarded.message.clone(), forwarded.interrupt);
+            if let Err(error) = sent {
+                if let Some(forwarded) = self.forwarded.remove(&key) {
+                    forwarded.reply.answer(Err(unsent(error)));
+                }
+                continue;
+            }
             forwarded.renderer = renderer;
         }
     }
 
-    /// `request` has gone to `contents`' renderer, and waits for its
-    /// answer.
-    fn sent_to(&mut self, contents: &WebContents, request: RendererRequest) {
+    /// The WebDriver command `id`, for `frame` of `contents`' tab, has gone
+    /// to its renderer, and waits for its answer.
+    fn sent_to(
+        &mut self,
+        contents: &WebContents,
+        id: u64,
+        frame: Option<String>,
+        command: WebDriverCommand,
+    ) {
         self.sent.push(SentToRenderer {
             tab: contents.tab(),
-            renderer: contents.renderer_id(),
-            request,
+            id,
+            frame,
+            command,
         });
     }
 
     /// What the tabs have of WebDriver's commands since last asked: the
     /// answers (the contents takes each from the renderer of the frame it
-    /// was for, and names frames as the driver does), and the commands a
-    /// child frame's renderer will never answer, its documents having left
-    /// it.
+    /// was for, and names frames as the driver does), the commands a
+    /// frame's renderer will never answer, its documents having left it
+    /// (sent again in the order they were first), and those that failed.
     fn webdriver_answers(&mut self, browser: &mut BrowserWindow) {
         let tabs: Vec<TabId> = browser.view().tabs().map(WebContents::tab).collect();
         for tab in tabs {
@@ -2504,13 +2572,31 @@ impl AutomationSession {
                 continue;
             };
             let replies = contents.take_webdriver_replies();
-            let dropped = contents.take_webdriver_dropped();
+            let mut dropped = contents.take_webdriver_dropped();
+            let failed = contents.take_webdriver_failed();
             for (request_id, result) in replies {
                 self.webdriver_answered(tab, request_id, result, browser);
             }
+            // The ids count up as the commands come.
+            dropped.sort_unstable();
             for request_id in dropped {
                 self.webdriver_dropped(tab, request_id, browser);
             }
+            for (request_id, reason) in failed {
+                self.webdriver_failed(request_id, webdriver_failure(reason));
+            }
+        }
+    }
+
+    /// The WebDriver command `request_id` fails with `error`: what waits for
+    /// it is answered so.
+    fn webdriver_failed(&mut self, request_id: u64, error: Error) {
+        self.answered(request_id);
+        self.element_captures.remove(&request_id);
+        self.probes.remove(&request_id);
+        self.scrolling.remove(&request_id);
+        if let Some((_, reply)) = self.webdriver.remove(&request_id) {
+            reply.answer(Err(error));
         }
     }
 
@@ -2525,16 +2611,9 @@ impl AutomationSession {
         // Switch To Frame's answer is the frame's id, null for the tab's
         // own window.
         let switched = self.sent.iter().any(|sent| {
-            matches!(
-                &sent.request,
-                RendererRequest::WebDriver {
-                    id,
-                    command: WebDriverCommand::SwitchToFrame { .. },
-                    ..
-                } if *id == request_id
-            )
+            sent.id == request_id && matches!(sent.command, WebDriverCommand::SwitchToFrame { .. })
         });
-        self.answered(Answer::WebDriver, request_id);
+        self.answered(request_id);
         let Some((_, reply)) = self.webdriver.remove(&request_id) else {
             return;
         };
@@ -2594,7 +2673,6 @@ impl AutomationSession {
             let state = self.visual_states.get_next();
             self.scrolls.insert(state, (tab, reply));
             contents.request_visual_state(state);
-            self.sent_to(contents, RendererRequest::VisualState(state));
             return;
         }
         let window = self.target_id(tab).unwrap_or_default();
@@ -2616,12 +2694,12 @@ impl AutomationSession {
     /// fails rather than act on another document, and the others go to
     /// where the frame is now ("no such window" if it is nowhere).
     fn webdriver_dropped(&mut self, tab: TabId, request_id: u64, browser: &mut BrowserWindow) {
-        let Some((frame, command)) = self.sent.iter().find_map(|sent| match &sent.request {
-            RendererRequest::WebDriver { id, frame, command } if *id == request_id => {
-                Some((frame.clone(), command.clone()))
-            }
-            _ => None,
-        }) else {
+        let Some((frame, command)) = self
+            .sent
+            .iter()
+            .find(|sent| sent.id == request_id)
+            .map(|sent| (sent.frame.clone(), sent.command.clone()))
+        else {
             return;
         };
         let failed = if changes_page(&command) {
@@ -2635,68 +2713,13 @@ impl AutomationSession {
             }
         };
         if let Err(e) = failed {
-            self.answered(Answer::WebDriver, request_id);
-            self.element_captures.remove(&request_id);
-            self.probes.remove(&request_id);
-            self.scrolling.remove(&request_id);
-            if let Some((_, reply)) = self.webdriver.remove(&request_id) {
-                reply.answer(Err(e));
-            }
+            self.webdriver_failed(request_id, e);
         }
     }
 
     /// The renderer has answered: nothing to send again.
-    fn answered(&mut self, answer: Answer, id: u64) {
-        self.sent
-            .retain(|sent| sent.request.answer() != (answer, id));
-    }
-
-    /// The automation's own requests on their way to a renderer
-    /// `contents`' has replaced, as `forward_to_renderer` has DevTools'
-    /// commands: a WebDriver command that may change the page fails
-    /// ([`TARGET_CLOSED`]); the others go to this renderer, in the order
-    /// they were sent. The one before, unloading, answers nothing more.
-    fn resend_to_renderer(&mut self, contents: &mut WebContents) {
-        let tab = contents.tab();
-        let renderer = contents.renderer_id();
-        let mut failed = Vec::new();
-        let mut gone = Vec::new();
-        for sent in &mut self.sent {
-            if sent.tab != tab || sent.renderer == renderer {
-                continue;
-            }
-            sent.renderer = renderer;
-            match &sent.request {
-                RendererRequest::VisualState(id) => contents.request_visual_state(*id),
-                RendererRequest::WebDriver { id, command, .. } if changes_page(command) => {
-                    failed.push(*id);
-                }
-                // Its frame went with the renderer before.
-                RendererRequest::WebDriver { id, frame, command } => {
-                    if let Err(e) = contents.webdriver(*id, frame.as_deref(), command.clone()) {
-                        gone.push((*id, e));
-                    }
-                }
-            }
-        }
-        for (id, e) in gone {
-            self.answered(Answer::WebDriver, id);
-            self.element_captures.remove(&id);
-            self.probes.remove(&id);
-            self.scrolling.remove(&id);
-            if let Some((_, reply)) = self.webdriver.remove(&id) {
-                reply.answer(Err(e.into()));
-            }
-        }
-        for id in failed {
-            self.answered(Answer::WebDriver, id);
-            self.element_captures.remove(&id);
-            self.probes.remove(&id);
-            self.scrolling.remove(&id);
-            if let Some((_, reply)) = self.webdriver.remove(&id) {
-                reply.answer(Err(Error::new(SERVER_ERROR, TARGET_CLOSED)));
-            }
-        }
+    fn answered(&mut self, id: u64) {
+        self.sent.retain(|sent| sent.id != id);
     }
 
     fn attached(&self, tab: TabId) -> bool {
@@ -3195,7 +3218,9 @@ impl AutomationSession {
         }
         let message = json!({ "id": command.id, "method": name, "params": params }).to_string();
         let interrupt = INTERRUPTING.contains(&name);
-        contents.devtools_message(session, message.clone(), interrupt);
+        if let Err(error) = contents.devtools_message(session, message.clone(), interrupt) {
+            return Dispatched::Now(Err(unsent(error)));
+        }
         let forwarded = Forwarded {
             reply: self.reply(client, command),
             tab,
@@ -3329,7 +3354,6 @@ impl AutomationSession {
         };
         let state = self.visual_states.get_next();
         contents.request_visual_state(state);
-        self.sent_to(contents, RendererRequest::VisualState(state));
         self.page_captures
             .insert(state, PageCapture { tab, reply, clip });
     }
@@ -3433,14 +3457,7 @@ impl AutomationSession {
                 } else {
                     self.probes.insert(id);
                 }
-                self.sent_to(
-                    contents,
-                    RendererRequest::WebDriver {
-                        id,
-                        frame: params.frame.clone(),
-                        command: request,
-                    },
-                );
+                self.sent_to(contents, id, params.frame.clone(), request);
                 Dispatched::Later
             }
             Method::MachopoCaptureWindow(params) if params.now => {
@@ -3455,7 +3472,6 @@ impl AutomationSession {
                 };
                 self.copies.insert(state, (tab, reply));
                 contents.request_visual_state(state);
-                self.sent_to(contents, RendererRequest::VisualState(state));
                 Dispatched::Later
             }
             Method::MachopoSetBlockPopups(params) => {
@@ -3527,14 +3543,7 @@ impl AutomationSession {
         if matches!(command.method, Method::MachopoCaptureElementScreenshot(_)) {
             self.element_captures.insert(request_id);
         }
-        self.sent_to(
-            contents,
-            RendererRequest::WebDriver {
-                id: request_id,
-                frame,
-                command: request,
-            },
-        );
+        self.sent_to(contents, request_id, frame, request);
         Dispatched::Later
     }
 
@@ -3990,6 +3999,107 @@ fn copy_output(browser: &BrowserWindow, reply: Reply) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An outbox that keeps what it is given, or refuses it.
+    fn keeping_outbox(accepts: bool) -> (Outbox, Arc<std::sync::Mutex<Vec<Message>>>) {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&sent);
+        let outbox = Outbox::new(move |message| {
+            kept.lock().unwrap().push(message);
+            accepts
+        });
+        (outbox, sent)
+    }
+
+    fn reply_to(outbox: &Outbox, id: i32) -> Reply {
+        Reply(Responder::new(
+            outbox.clone(),
+            0,
+            CommandOf {
+                id,
+                session_id: Some("s".to_owned()),
+            },
+        ))
+    }
+
+    fn results(sent: &std::sync::Mutex<Vec<Message>>) -> Vec<(i32, Result<Value, String>)> {
+        sent.lock()
+            .unwrap()
+            .drain(..)
+            .map(|message| match message {
+                Message::Response(Response {
+                    id,
+                    session_id,
+                    result,
+                }) => {
+                    assert_eq!(session_id.as_deref(), Some("s"));
+                    (id, result.map_err(|error| error.message))
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// A command's answer goes to its client, in its session; one let go
+    /// of unanswered answers with an error, so the client doesn't wait;
+    /// one forgotten (no one waits) tells nothing; an outbox that refuses
+    /// it is not a failure to tell of.
+    #[test]
+    fn a_commands_reply_answers_it_once() {
+        let (outbox, sent) = keeping_outbox(true);
+        reply_to(&outbox, 1).answer(Ok(json!({"x": 1})));
+        reply_to(&outbox, 2).done();
+        drop(reply_to(&outbox, 3));
+        reply_to(&outbox, 4).forget();
+        assert_eq!(
+            results(&sent),
+            [
+                (1, Ok(json!({"x": 1}))),
+                (2, Ok(json!({}))),
+                (
+                    3,
+                    Err("the browser let the command go unanswered".to_owned())
+                ),
+            ]
+        );
+        let (refusing, sent) = keeping_outbox(false);
+        reply_to(&refusing, 5).done();
+        assert_eq!(results(&sent), [(5, Ok(json!({})))]);
+    }
+
+    /// What a client is told of a command the browser couldn't send to
+    /// its renderer, or that the renderer didn't answer: Chromium's
+    /// error for a target gone where it has one.
+    #[test]
+    fn a_command_the_renderer_doesnt_answer_fails_so() {
+        let message = |error: Error| (error.code, error.message);
+        assert_eq!(
+            message(unsent(SendError::Gone)),
+            (SERVER_ERROR, TARGET_CLOSED.to_owned())
+        );
+        assert_eq!(
+            message(unsent(SendError::Refused)),
+            (
+                SERVER_ERROR,
+                "the command is longer than a message may be".to_owned()
+            )
+        );
+        assert_eq!(
+            [
+                RequestFailure::NotSent,
+                RequestFailure::Gone,
+                RequestFailure::Dropped,
+                RequestFailure::ReplyRefused,
+            ]
+            .map(|reason| message(webdriver_failure(reason)).1),
+            [
+                "the command is longer than a message may be",
+                "the frame's renderer has gone",
+                TARGET_CLOSED,
+                "the answer is longer than a message may be",
+            ]
+        );
+    }
 
     #[test]
     fn a_windows_exit_code_is_told_as_chromium_does() {

@@ -30,7 +30,7 @@
 (* against it (`python3 scripts/sanity.py tla` checks them; after reading  *)
 (* the model again, `python3 scripts/sanity.py tla --update` writes them): *)
 (***************************************************************************)
-\* describes crates/protocol/src/request.rs sha256:a36485008632e2eec3e09dd7deea880903ca9f5950b5ce0a9ce6e10681483353
+\* describes crates/protocol/src/request.rs sha256:807065ed961470d6f729326c744b828520d08c1c62eb61855bf82839395d8de9
 \* describes crates/base/src/sequence_manager/sync_replies.rs sha256:e95eca622bdb47085e52f26d6721066ad0fb17366e29f4dce350347363516e4f
 EXTENDS Naturals, Sequences, FiniteSets
 

@@ -1453,7 +1453,9 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
         }
     })
     .to_string();
-    view.web_contents().devtools_message("s1", eval, false);
+    view.web_contents()
+        .devtools_message("s1", eval, false)
+        .expect("the command is sent");
     let deadline = Instant::now() + TIMEOUT;
     while {
         let tree = view.web_contents().frame_tree();
@@ -3621,7 +3623,10 @@ impl OopifDisplayHarness {
             }
         })
         .to_string();
-        self.view.web_contents().devtools_message("s1", msg, false);
+        self.view
+            .web_contents()
+            .devtools_message("s1", msg, false)
+            .expect("the command is sent");
         let deadline = Instant::now() + TIMEOUT;
         while !self.devtools_answers.contains_key(&id) {
             assert!(Instant::now() < deadline, "CDP eval timed out: {expr}");
@@ -7385,7 +7390,9 @@ fn run_oopif_resize_sync_grow_shrink_rapid_and_gutter_timeout(launcher: Renderer
             "params": { "expression": format!("(() => {{ {expr} }})()"), "returnByValue": true }
         })
         .to_string();
-        view.web_contents().devtools_message("s1", msg, false);
+        view.web_contents()
+            .devtools_message("s1", msg, false)
+            .expect("the command is sent");
     };
 
     // Load a.test + b.test (100x80 green).
@@ -8186,7 +8193,9 @@ fn run_oopif_nested_aba_resize_and_crash_early_unblock(launcher: RendererLaunche
             "params": { "expression": format!("(() => {{ {expr} }})()"), "returnByValue": true }
         })
         .to_string();
-        view.web_contents().devtools_message("s1", msg, false);
+        view.web_contents()
+            .devtools_message("s1", msg, false)
+            .expect("the command is sent");
     };
 
     view.navigate(&a_url);

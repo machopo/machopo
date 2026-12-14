@@ -203,8 +203,11 @@ impl InputEvent {
 /// Single-use capability token minted by the browser for one trusted
 /// clipboard shortcut (`Copy`, `Cut`, or `Paste`), bound in the browser's
 /// `InputRouter` to the target `(RendererId, LocalFrameToken)` and revoked on
-/// acknowledgment, consumption, timeout, or renderer loss. `0` is never minted
-/// by the browser and is rejected as `BadMessageReason::InvalidClipboardRequest`.
+/// acknowledgment, consumption, timeout, or renderer loss. It is a number of
+/// the browser's requests of that renderer (`RequestIds`, which start at
+/// 1): a paste's is the number of its `DeliverClipboardPaste`, which the
+/// renderer's failure of it names. `0` is never minted by the browser and
+/// is rejected as `BadMessageReason::InvalidClipboardRequest`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct ClipboardToken(pub u64);
 

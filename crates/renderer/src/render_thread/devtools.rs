@@ -709,6 +709,7 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
     let interrupter = engine.set_devtools_queue(Box::new(DevToolsQueueHandle {
         scheduler: thread.scheduler.clone(),
         views: thread.devtools_views.clone(),
+        to_browser: thread.process_to_browser.clone(),
         cannot_render: Cell::new(false),
     }));
     thread.scheduler.set_interrupter(interrupter);
@@ -822,6 +823,9 @@ fn devtools_send(
 struct DevToolsQueueHandle {
     scheduler: Arc<MainThreadScheduler>,
     views: Rc<DevToolsViews>,
+    /// The process's way to the browser, which answers the frames the
+    /// browser asks for while script is paused.
+    to_browser: BrowserSender,
     /// The frame can't be drawn in this pause: the operation that called
     /// the paused script holds the layout (script paused in a
     /// `ResizeObserver` callback in the middle of the frame's layout).
@@ -973,12 +977,20 @@ impl dom_api::DevToolsQueue for DevToolsQueueHandle {
         let Some(task) = self.scheduler.try_next(TaskQueues::RENDERING) else {
             return;
         };
-        let target = match &task {
-            MainThreadTask::Compositor { local_root, .. } => *local_root,
-            MainThreadTask::Browser {
-                local_root: Some(local_root),
-                msg,
-            } if matches!(msg.as_ref(), RendererMsg::RequestVisualState { .. }) => *local_root,
+        // What answers a frame asked for, made as its task is taken: one
+        // dropped by a return below tells the browser it failed.
+        let (target, answer) = match &task {
+            MainThreadTask::Compositor { local_root, .. } => (*local_root, None),
+            MainThreadTask::Browser { local_root, msg } => {
+                let RendererMsg::RequestVisualState { request_id } = **msg else {
+                    return;
+                };
+                let answer = super::browser_request(&self.to_browser, *local_root, request_id);
+                let Some(local_root) = *local_root else {
+                    return;
+                };
+                (local_root, Some(answer))
+            }
             _ => return,
         };
         let Some(view) = self.views.for_token(target) else {
@@ -1010,6 +1022,18 @@ impl dom_api::DevToolsQueue for DevToolsQueueHandle {
             }
             return;
         };
+        if let Some(answer) = answer {
+            frame
+                .widget
+                .pending_visual_states
+                .push(super::visual_state_promise(answer));
+            frame
+                .widget
+                .layer_tree_host
+                .set_needs_begin_main_frame(true);
+            page.show_root(previous);
+            return;
+        }
         match task {
             MainThreadTask::Compositor {
                 task: compositor::ToMainThread::BeginMainFrame { scroll, .. },
@@ -1033,19 +1057,6 @@ impl dom_api::DevToolsQueue for DevToolsQueueHandle {
                 let mut promises = std::mem::take(&mut widget.pending_input_acks);
                 promises.append(&mut widget.pending_visual_states);
                 widget.layer_tree_host.commit(promises);
-            }
-            MainThreadTask::Browser { msg, .. }
-                if matches!(msg.as_ref(), RendererMsg::RequestVisualState { .. }) =>
-            {
-                let RendererMsg::RequestVisualState { request_id } = *msg else {
-                    unreachable!()
-                };
-                let promise = super::visual_state_promise(&view.to_browser, request_id);
-                frame.widget.pending_visual_states.push(promise);
-                frame
-                    .widget
-                    .layer_tree_host
-                    .set_needs_begin_main_frame(true);
             }
             _ => unreachable!("the rendering's queue has main frames and frames asked for"),
         }

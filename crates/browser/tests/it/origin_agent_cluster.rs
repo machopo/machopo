@@ -639,7 +639,9 @@ window.addEventListener('message', (e) => {
         "params": { "expression": format!("window.open('{popup_optin_url}'); 'opened'"), "returnByValue": true }
     })
     .to_string();
-    tab.contents.devtools_message("s1", cmd, false);
+    tab.contents
+        .devtools_message("s1", cmd, false)
+        .expect("the command is sent");
     let mut pending = Vec::new();
     let open_deadline = Instant::now() + TIMEOUT;
     while pending.is_empty() {

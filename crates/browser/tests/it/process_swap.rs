@@ -380,7 +380,9 @@ fn script_engine_mismatch_and_pre_commit_devtools_command_swap_renderers() {
         tab_launched(launcher, false, gfx::SystemColors::DEFAULT, in_memory());
     let initial = web_contents.renderer_id();
     web_contents.devtools_attach("s");
-    web_contents.devtools_message("s", r#"{"id":1,"method":"Runtime.enable"}"#.into(), false);
+    web_contents
+        .devtools_message("s", r#"{"id":1,"method":"Runtime.enable"}"#.into(), false)
+        .expect("the command is sent");
     let in_wasm = load(&mut web_contents, &host_rx, &server.url("/wasm"));
     assert_ne!(
         in_wasm, initial,

@@ -83,6 +83,11 @@ enum Event {
         request_id: u64,
         frame_token: Option<u64>,
     },
+    /// A `WebContents::request_visual_state` call failed: the main local
+    /// root's renderer let it go.
+    VisualStateFailed {
+        request_id: u64,
+    },
     /// An input event routed by `WebContents` was acknowledged, coalesced, or
     /// drained on crash/detach/swap.
     InputEventAck {
@@ -94,6 +99,9 @@ enum Event {
     IdleFrameReady {
         frame_token: Option<u64>,
     },
+    /// A `WebContents::request_idle_frame` call failed: the main local
+    /// root's renderer let it go.
+    IdleFrameFailed,
     /// Validated clipboard read from a renderer paste shortcut.
     ReadClipboard(protocol::input::ClipboardToken),
     /// Validated clipboard write from a renderer copy/cut shortcut.
@@ -491,9 +499,13 @@ fn drive_with_partition(
                     frame_token,
                     synthetic,
                 },
+                ContentsEvent::VisualStateFailed { request_id } => {
+                    Event::VisualStateFailed { request_id }
+                }
                 ContentsEvent::IdleFrameReady { frame_token } => {
                     Event::IdleFrameReady { frame_token }
                 }
+                ContentsEvent::IdleFrameFailed => Event::IdleFrameFailed,
                 ContentsEvent::ReadClipboard { token } => Event::ReadClipboard(token),
                 ContentsEvent::WriteClipboard { text } => Event::WriteClipboard(text),
                 ContentsEvent::NavigationStarted(_)
@@ -838,8 +850,19 @@ fn drive_with_partition(
                 }
                 acked_frame = acked_frame.max(frame_token);
             }
+            // What waits for the frame would wait for good.
+            Ok(Event::VisualStateFailed { request_id })
+                if load_frame_asked.is_some_and(|(_, asked, _)| asked == request_id)
+                    || post_input_state_asked == Some(request_id) =>
+            {
+                break Err("the renderer let the request for the page's frame go".into());
+            }
+            Ok(Event::VisualStateFailed { .. }) => {}
             Ok(Event::IdleFrameReady { frame_token }) => {
                 idle_frame = Some(frame_token);
+            }
+            Ok(Event::IdleFrameFailed) => {
+                break Err("the renderer let the request for an idle frame go".into());
             }
             Ok(Event::Bad(renderer, reason)) => {
                 hosts.kill_renderer(renderer, reason);

@@ -1244,3 +1244,201 @@ fn window_block_popups_setting_controls_unprompted_popups() {
     )
     .unwrap();
 }
+
+/// A screenshot of what the renderer let go of the request for (its local
+/// root went as the request came) fails, as one whose target closed.
+#[test]
+fn a_screenshot_whose_frame_is_let_go_fails() {
+    let (mut browser, _host_rx, _context_lost) = browser();
+    let (outbox, messages) = unbounded();
+    let mut session = AutomationSession::new(&browser, outbox);
+    let attach = Method::TargetAttachToTarget(AttachToTarget {
+        target_id: session.target_id(TabId(0)).expect("the tab is seen"),
+        flatten: true,
+    });
+    session.command(command(1, attach), &mut browser);
+    let id = answer(&messages, 1).expect("answered").unwrap()["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let capture = Command {
+        id: 2,
+        session_id: Some(id),
+        method: Method::PageCaptureScreenshot(Default::default()),
+    };
+    session.command(capture, &mut browser);
+    // The session's first visual state: its numbers start at 1. Another's
+    // failure is not this one's.
+    let failed = |request_id| browser::ContentsEvent::VisualStateFailed { request_id };
+    session.on_contents_event(TabId(0), &failed(2), &mut browser);
+    assert!(answer(&messages, 2).is_none());
+    session.on_contents_event(TabId(0), &failed(1), &mut browser);
+    let failed = answer(&messages, 2).expect("answered");
+    assert_eq!(failed.unwrap_err(), "Inspected target navigated or closed");
+    browser.shutdown();
+}
+
+/// A command passed to the renderer is answered once, by the renderer's
+/// answer as it is; one its client no longer waits for (its session
+/// detached, or it disconnected) by nothing, the renderer's answer
+/// included.
+#[test]
+fn a_command_passed_to_the_renderer_is_answered_once() {
+    #[derive(Debug, PartialEq)]
+    enum Then {
+        Detach,
+        Disconnect,
+        Wait,
+    }
+    let (mut browser, host_rx, _context_lost) = browser();
+    let mut session = AutomationSession::new(&browser, Outbox::new(|_| true));
+    let target_id = session.target_id(TabId(0)).expect("the tab is seen");
+    let evaluate = |id, session_id: &str| Command {
+        id,
+        session_id: Some(session_id.to_owned()),
+        method: Method::Other {
+            name: "Runtime.evaluate".into(),
+            params: serde_json::json!({ "expression": "1 + 1" }),
+        },
+    };
+    for then in [Then::Detach, Then::Disconnect, Then::Wait] {
+        let (outbox, messages) = unbounded::<Message>();
+        let (accepted, client) = unbounded::<Option<ClientId>>();
+        session.client_event(
+            ClientEvent::Connect {
+                outbox: Outbox::from(outbox),
+                page: None,
+                accepted: Box::new(move |client| accepted.send(client).unwrap()),
+            },
+            &mut browser,
+        );
+        let client = client.recv().unwrap().expect("connected");
+        let attach = Method::TargetAttachToTarget(AttachToTarget {
+            target_id: target_id.clone(),
+            flatten: true,
+        });
+        session.client_event(
+            ClientEvent::Command(client, Ok(command(1, attach))),
+            &mut browser,
+        );
+        let id = answer(&messages, 1).expect("answered").unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        session.client_event(
+            ClientEvent::Command(client, Ok(evaluate(2, &id))),
+            &mut browser,
+        );
+        match then {
+            Then::Detach => {
+                let detach =
+                    Method::TargetDetachFromTarget(protocol::automation::DetachFromTarget {
+                        session_id: Some(id.clone()),
+                        target_id: None,
+                    });
+                session.client_event(
+                    ClientEvent::Command(client, Ok(command(3, detach))),
+                    &mut browser,
+                );
+            }
+            Then::Disconnect => {
+                session.client_event(ClientEvent::Disconnect(client), &mut browser);
+            }
+            Then::Wait => {}
+        }
+        // The renderer answers: the evaluation is done.
+        let start = std::time::Instant::now();
+        let mut answered = false;
+        while !answered {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the renderer answers"
+            );
+            let Ok((tab, event)) = host_rx.recv_timeout(Duration::from_millis(50)) else {
+                continue;
+            };
+            if let Some(tab) = tab
+                && !matches!(event, browser::ContentsEvent::Renderer { .. })
+            {
+                session.on_contents_event(tab, &event, &mut browser);
+            }
+            for (tab, msg) in browser.view_mut().on_contents_event(tab, event) {
+                answered |= matches!(
+                    &msg,
+                    RendererHostMsg::DevToolsMessage { session, message }
+                        if *session == id && message.contains(r#""id":2"#)
+                );
+                session.on_renderer_message(tab, &msg, &mut browser);
+            }
+        }
+        // All the client was told since it attached, at once: a wait for
+        // one answer passes over what comes before it.
+        let told: Vec<Message> = messages.try_iter().collect();
+        if then == Then::Detach {
+            assert!(
+                told.iter().any(|message| matches!(
+                    message,
+                    Message::Response(response) if response.id == 3 && response.result.is_ok()
+                )),
+                "{told:?}"
+            );
+        }
+        let of_evaluate: Vec<&Message> = told
+            .iter()
+            .filter(|message| match message {
+                Message::Response(response) => response.id == 2,
+                Message::Raw { object, .. } => object.get("id") == Some(&serde_json::json!(2)),
+                _ => false,
+            })
+            .collect();
+        if then == Then::Wait {
+            // The renderer's, whatever it says.
+            assert!(
+                matches!(&of_evaluate[..], [Message::Raw { .. }]),
+                "{then:?}: {told:?}"
+            );
+        } else {
+            assert!(of_evaluate.is_empty(), "{then:?}: {told:?}");
+        }
+    }
+    browser.shutdown();
+}
+
+/// A WebDriver command its renderer didn't answer fails, saying why: here
+/// its answer was longer than a message may be.
+#[test]
+fn a_webdriver_command_the_renderer_fails_is_answered_so() {
+    let (mut browser, _host_rx, _context_lost) = browser();
+    let (outbox, messages) = unbounded();
+    let mut session = AutomationSession::new(&browser, outbox);
+    let query = Method::MachopoQueryElement(QueryElement {
+        selector: "#b".into(),
+        frame: None,
+    });
+    assert!(session.command(command(1, query), &mut browser).is_none());
+    // The session's first WebDriver command: its numbers start at 1.
+    let (renderer, id) = browser
+        .view_mut()
+        .contents_mut(TabId(0))
+        .unwrap()
+        .webdriver_request(1)
+        .expect("asked of the renderer");
+    let failed = browser::ContentsEvent::Renderer {
+        renderer,
+        local_root: None,
+        msg: RendererHostMsg::RequestFailed {
+            id,
+            owner: protocol::request::RequestOwner::Ui,
+            reason: protocol::request::RequestFailure::ReplyRefused,
+        },
+    };
+    for (tab, msg) in browser.view_mut().on_contents_event(Some(TabId(0)), failed) {
+        session.on_renderer_message(tab, &msg, &mut browser);
+    }
+    session.sync(&mut browser);
+    assert_eq!(
+        answer(&messages, 1),
+        Some(Err("the answer is longer than a message may be".to_owned()))
+    );
+    browser.shutdown();
+}

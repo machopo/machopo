@@ -1422,11 +1422,11 @@ impl ReplyWay for RendererSender {
     type Msg = RendererMsg;
     type Route = RequestRoute;
 
-    fn send_reply(&self, route: RequestRoute, msg: RendererMsg) -> Result<(), SendError> {
+    fn send_reply(&self, route: &RequestRoute, msg: RendererMsg) -> Result<(), SendError> {
         self.send(route.local_root, msg)
     }
 
-    fn request_failed(id: u64, route: RequestRoute, reason: RequestFailure) -> RendererMsg {
+    fn request_failed(id: u64, route: &RequestRoute, reason: RequestFailure) -> RendererMsg {
         RendererMsg::RequestFailed {
             id,
             worker: route.worker,

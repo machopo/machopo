@@ -12,7 +12,7 @@
 | 第 2b2 段：blob、WebSocket、`SharedWorker`、選單 | 完成 | 2026-12-14 |
 | 第 2b3 段：IndexedDB | 完成 | 2026-12-14 |
 | 第 2c1 段：Browser 的編號、導覽、port、shared worker、`versionchange` | 完成 | 2026-12-14 |
-| 第 2c2 段：visual state、hit test、貼上、WebDriver、CDP、截圖 | 還沒開始 | |
+| 第 2c2 段：visual state、hit test、貼上、WebDriver、CDP、截圖 | 完成 | 2026-12-14 |
 | 第 3 段：期限和沒有回應 | 還沒開始 | |
 | 第 4 段：預算表 | 還沒開始 | |
 
@@ -237,3 +237,45 @@
 - **新的測試**：`browser` 的 IO thread 照 `owner` 交出失敗（port、UI；IndexedDB 的經過 IO thread 打開資料庫）、放掉的 host 聽到一次不在、port router 的失敗關掉等著的那一端（holder 和 writer）、shared worker 的啟動失敗（兩個 renderer 同號時是失敗的那一個的）、`versionchange` 失敗時關掉連線、發起的 renderer 不在時導覽不再等、`EveryTab` 的路由；`browser` 的 `request_results`（3 個：renderer 開始的和 Browser 開始的 commit 失敗時退回、traversal 失敗時載入它的 entry）；`renderer` 的沒有那個 local root 的 commit 失敗、時間窗的結束不看 local root、shared worker 的啟動回答一次、`versionchange` 帶著它的回答、`port_bridge` 的失敗；`dom_js` 的 `versionchange` 由 ack 回答。多分頁的測試的 harness 照 shell 把 `EveryTab` 交給每一個分頁；shell 的 `EveryTab` 把 `RendererGone` 以外的也交給有 frame 在上面的分頁的觀察者（`browser_view::a_pages_navigation_shows_in_the_address_field_once_it_commits` 等的是時間窗的結束）。
 - **測試（2026-12-14，Linux）**：`cargo test -p protocol -p dom_api -p browser -p renderer -p dom_js -p shell` 通過：`protocol` 72、19；`dom_api` 65、265；`browser` 的 lib 213 個、`it` 382 個；`renderer` 的 lib 252 個；`dom_js` 10、911（1 個 ignored）、1；`shell` 117、14、1041、6 個（情境跳過）。
 - **靜態檢查**：`cargo fmt --check`，`protocol`、`dom_api`、`browser`、`renderer`、`dom_js`、`shell` 的 clippy（`--all-targets -D warnings`）通過；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`、`tla` 和 `protocol_overview.py --check` 通過。`test.py boundary` 和 `bench.py ipc` 照決定 12 在 2c 做完（2c2 之後）時跑。
+
+## 第 2c2 段：visual state、hit test、貼上、WebDriver、CDP、截圖
+
+### 做了什麼
+
+- **編號**：visual state、idle frame、WebDriver（包括 `WebContents` 自己問上一層的位置）、`HitTestAt` 和貼上的 token 都取 renderer 的 `RequestIds`，`WebContents` 用 (renderer, 編號) 找、對回呼叫者的編號（`webdriver_asked` 的 key；`visual_state_ids`、`webdriver_placing`、`WebDriver` 的 `OWN_IDS`、`InputRouter` 自己的兩個計數拿掉）。`RequestIdleFrame` 和 `IdleFrameReady` 帶編號。`ClipboardToken` 的號碼就是送 `DeliverClipboardPaste` 的那個請求的編號。
+- **renderer**：這五種的 `Responder` 在找 local root 之前做好，local root 不在時被丟掉、送失敗。visual state 和 idle frame 的放進 swap promise（idle frame 的 bool 改成 `Responder` 的清單；沒有 `web_tests` 的 renderer 放掉它），`ExecuteScript` 的放進等它的表（`webdriver::Script`），`HitTestAt` 和貼上的在處理完回答。DevTools 暫停時的 visual state 走同一個 `Responder`。
+- **Browser 的失敗**（`RequestFailed { owner: Ui }`，送不出去時就地走同一條）：main frame 的 visual state 失敗時 `ContentsEvent::VisualStateFailed`，別的 local root 的當成沒有 frame 的回答、波次照走；idle frame 同樣（`IdleFrameFailed`）；WebDriver 的進 `take_webdriver_failed`（帶原因）；`HitTestAt` 走逾時的那條路（送給被問的 local root），貼上的 ack 當成到了。
+- **換 main frame 的 renderer**：visual state 從表裡拿出來、向新的 renderer 再要一次；WebDriver 的指令進 `take_webdriver_dropped`，在問位置的以 `Dropped` 失敗。main frame 的 renderer 不在時它的 WebDriver 請求以 `Gone` 失敗；分頁當掉時的新指令先不送，等下一個 renderer 時交回。
+- **CDP**：`devtools_message` 回傳送的結果，找不到 session 的是 `Gone`；shell 當場以 `TARGET_CLOSED`（被拒的是「命令超過訊息的上限」）回答。renderer 那一側不變（見下面）。
+- **shell**：automation 的 `Reply` 換成 `Responder<Outbox>`（`Outbox` 實作 `ReplyWay`，路由是命令的 id 和 session）：沒回答就被丟掉時 client 收到 `the browser let the command go unanswered`，detach、斷線、renderer 的回答照原樣轉出去時 `forget`。截圖、複製、捲動的 visual state 失敗時回 `TARGET_CLOSED`；WebDriver 的失敗照原因回錯誤；交回的指令照編號的順序重送。shell 自己的重送（`RendererRequest`、`resend_to_renderer`）拿掉：visual state 由 `WebContents` 再要，`SentToRenderer` 只剩 WebDriver。headless 的 visual state、idle frame 失敗時結束、回錯誤（原本換 renderer 時一直等）。
+- **`ReplyWay` 的路由用參照傳**（`type Route` 不再 `Copy`）：shell 的路由帶 session 的字串。
+- **`let _` 的舊債**少 3 個：`render_thread.rs` 12→10、`documents.rs` 46→45、`webdriver.rs` 的那一列拿掉。
+
+### 和第 2c2 段開始時說的不同
+
+- CDP：開始時說 renderer 找不到 session 或 local root 時自己回錯誤，實作時查到那只發生在 local root 已經被 Browser 拿掉時，回的錯誤也送不到，拿掉（RFC 的決定 13 改了那一段）。
+- 截圖的 `Reply` 換成 `Responder`：做的時候每一個 automation 的命令的 `Reply` 都換了，不只截圖：沒回答就被丟掉的命令都回錯誤，detach、斷線時 `forget` 的是所有轉給 renderer 的命令。
+- 分頁當掉時的 WebDriver 指令：決定 13 沒寫到。原本送給已經不在的 renderer（送不到），shell 在換 renderer 時自己重送；現在不送，換 renderer 時由 `WebContents` 交回，照一般的規則重送或失敗。
+- `BrowserView` 不再把 `IdleFrameReady` 轉給觀察者：沒有人用，帶編號之後也對不上。
+
+### 已知、留著的
+
+- Browser 送不出去的 visual state、idle frame、WebDriver、貼上，headless 的兩個失敗和 shell 的命令送不出去只靠審查，記在 `docs/test-gaps.md`（第 2c1 段的那一列加上，和新的一列）。
+- script 停在從排版裡跑的地方（frame 借給它用著）時要的 visual state：暫停時畫不出，原本那個請求被拿走就丟了（等的一方一直等），現在 `Responder` 被丟掉、失敗（截圖回 `Inspected target navigated or closed`）。留到暫停之後再做要把它放回 renderer 的佇列，沒有測試做得出那個暫停，先記在 `docs/limitations.md`。
+
+### 做過的檢查
+
+- **Mutation test（2026-12-14，Linux，34/34 抓到）**：spec 是這個資料夾的 `mutate-2c2.toml`。
+  - `renderer`（9）：沒有那個 local root 的 visual state、idle frame（有和沒有 `web_tests`）、WebDriver、`HitTestAt`、貼上不說失敗就放掉；回答用別的編號；idle frame 的回答用別的編號；DevTools 暫停時的 visual state 不放進 swap promise。
+  - `browser` 的 visual state、idle frame（7）：main frame 的失敗不告訴呼叫者、別的 local root 的不當成回答、失敗和回答不看 renderer、換 renderer 時不再要一次。
+  - WebDriver（5）：失敗不交出、換 renderer 時問位置的不失敗、main frame 的 renderer 不在時不失敗、分頁當掉時的指令不等、用呼叫者的編號找。
+  - 輸入（5）：`HitTestAt` 失敗時不送、貼上的失敗不當成 ack、失敗不看 renderer；`InputRouter` 送不出去的也等、沒回答的不送。
+  - CDP（1）：沒有 session 的命令當成送了。
+  - `shell`（7）：沒回答就丟掉的 `Reply` 不回錯誤、detach 和斷線時回錯誤、renderer 的回答轉出去之後再回一次錯誤、visual state 失敗時截圖不回答、WebDriver 的失敗不回答、送不出去的錯誤不是 Chromium 的。
+  - 第一次跑 33 個，30 個抓到。用呼叫者的編號找 WebDriver 的那個寫錯了（改了等於沒改），換成真的用呼叫者的編號，又沒抓到：`RendererLauncher::Detached` 的分頁裡 renderer 的編號也從 1 開始，和呼叫者的一樣，測試改用 101 開始的編號。session detach 的那個沒抓到：測試等 detach 的回答時把它前面的錯誤也讀掉了，改成一次讀完 client 收到的。轉出去之後再回一次的沒有測試，補了 session 一直等、收到一次 renderer 的回答的那一種。另外補了 DevTools 暫停時的那個（`devtools_overlay::the_page_is_drawn_while_paused` 抓到）。
+- **新的測試**：`renderer` 的沒有那個 local root 的五種（和 `web_tests` 的 idle frame）回失敗；`browser` 的 `InputRouter` 的 `ASK` 送不出去、沒回答時送給被問的 local root，貼上的 token 是請求的編號；`WebContents` 的 visual state（main frame 的失敗、別的 local root 的當成回答、換 renderer 時再要一次）、idle frame、WebDriver（失敗、換 renderer、renderer 不在、當掉的分頁）、輸入的失敗、沒有 session 的 CDP 命令；`shell` 的 `Reply` 回答一次、兩個錯誤的對照，`windowless` 的截圖的 visual state 失敗、轉給 renderer 的命令回答一次（detach、斷線時不回答）、WebDriver 的失敗照原因回答。`browser_view` 的測試的 harness 等分頁的任何 `WebDriverReply`（renderer 的編號不是呼叫者的）；`site_per_process` 的兩個 WebDriver 測試用 `webdriver_request` 拿到 renderer 的編號。
+- **測試（2026-12-14，Linux）**：`cargo test -p protocol -p browser -p renderer -p shell` 通過：`protocol` 72、19；`browser` 的 lib 219 個、`it` 382 個；`renderer` 的 lib 253 個；`shell` 119、14、1044、6 個（情境跳過）。第一次整套跑時 `shell` 的 `blob_registry::indexed_db_blobs_persist_across_reopen_self_copy_delete_and_keypaths` 失敗一次（`open profile 2: InUse`，占用的是自己），單獨跑 5 次都過，第二次整套也過；RFC 0193 記過同一個失敗，`docs/test-gaps.md` 的 `dom_storage` 那一列是同一個原因（關閉不等背景 thread 放掉 profile 的鎖），和這一段無關。
+- **靜態檢查**：`cargo fmt --check`，`protocol`、`browser`、`renderer`、`shell` 的 clippy（`--all-targets -D warnings`）通過（`InputRouter` 的 `Default` 拿掉兩個計數之後在 macOS 以外可以 derive，那裡 `mac` 是 false，加 `cfg_attr` 的 `#[expect]`）；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`、`tla` 和 `protocol_overview.py --check` 通過。
+- **第 2c 段做完時：`test.py boundary`（2026-12-14，Linux）**：65 個情境，64 個照預期；`long-window-name` 非預期地通過，和第 2a、2b 段時一樣（Browser 長了 122 MiB，上限 128 MiB），照當時的決定不改。`--explore 20`：20 個都照預期（3 個通過；17 個是 renderer 因為 `DetachUnknownFrame`、`SrcdocOfUnknownFrame` 被結束，和這套的種子預期的一樣）。
+- **第 2c 段做完時：`bench.py ipc --against 425b131c`（2026-12-14，Linux，AMD Ryzen AI 9 HX 370，接電源）**：和 branch 開出來的地方比。每邊 3 次輪流時中位數的比（現在 ÷ `425b131c`）`fetch-body` 1.05、`script` 1.04、`frame-round-trip` 1.01、`cookie-round-trip` 0.98、`post-message` 0.99，`fetch-body` 的 95% 區間只碰在端點；這兩段都沒有改非同步載入的路，那兩個 case 每邊再跑 5 次：`fetch-body` 0.99、`script` 0.95，區間都重疊。吞吐量和來回的時間不變；熱路徑計數（`shell` 的 `hot_paths::`）在上面的 `shell` 的測試裡通過。
+- **第 2 段做完時（2026-12-14，Linux）**：`cargo test --workspace` 通過（70 個 binary，7,555 個通過、2 個 ignored）；`cargo fmt --check` 和 `cargo clippy --workspace --all-targets -- -D warnings` 通過；`python3 scripts/test.py tla` 每個 crate 的模型都照預期（`Requests` 的 42 列，`none` 的三種大小是 878、28,369、1,658 個 distinct state，和第 2c1 段一樣：這一段沒有改模型）。

@@ -65,7 +65,13 @@ pub(crate) trait InputHost {
         remote: RemoteFrameToken,
     ) -> Option<LocalFrameToken>;
     fn send_input_event(&mut self, root: LocalFrameToken, event: InputEvent);
-    fn send_hit_test_at(&mut self, root: LocalFrameToken, request_id: u64, point: PointF);
+    /// The number of the browser's next request of `root`'s renderer
+    /// (`RendererHandle::next_request_id`); `None` if `root` isn't live.
+    fn next_request_id(&mut self, root: LocalFrameToken) -> Option<u64>;
+    /// Asks `root` what is at `point` (`RendererMsg::HitTestAt`): the
+    /// request's number, or `None` if it wasn't sent (`root` isn't live,
+    /// or its renderer has gone).
+    fn send_hit_test_at(&mut self, root: LocalFrameToken, point: PointF) -> Option<u64>;
     fn post_input_ack(&mut self, frame_token: Option<u64>, synthetic: bool);
 }
 
@@ -168,6 +174,15 @@ enum QueuedEvent {
     SyntheticLeave,
 }
 
+/// Where an `ASK` goes: the local root asked, the point in its viewport,
+/// and the transform from the tab's to it.
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    root: LocalFrameToken,
+    point: PointF,
+    tab_to_target: Transform,
+}
+
 #[derive(Debug)]
 struct PendingAsk {
     request_id: u64,
@@ -189,7 +204,6 @@ pub(crate) struct InputRouter {
     in_flight: HashMap<LocalFrameToken, VecDeque<InFlightEvent>>,
     pending_ask: Option<PendingAsk>,
     ask_timeout: Option<Duration>,
-    next_hit_test_id: u64,
     cursor: CursorManager,
     /// `true` while a cross-process sequential focus handoff (`AdvanceFocus`)
     /// is unresolved: keeps `input_in_flight() > 0`, holds acks, and queues
@@ -201,7 +215,6 @@ pub(crate) struct InputRouter {
     /// Whether macOS clipboard shortcuts (`Cmd+C/X/V`) are used instead of
     /// Windows/Linux (`Ctrl+C/X/V`, `Ctrl/Shift+Insert`, `Shift+Delete`).
     mac: bool,
-    next_clipboard_token: u64,
     /// Live single-use `Copy`/`Cut` write tokens bound to the local root that
     /// received the trusted shortcut `keydown`.
     pending_write_tokens: HashMap<ClipboardToken, LocalFrameToken>,
@@ -211,6 +224,13 @@ pub(crate) struct InputRouter {
     pending_paste: Option<PendingPaste>,
 }
 
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(
+        clippy::derivable_impls,
+        reason = "`mac` is false only off macOS: a derived default would be wrong there"
+    )
+)]
 impl Default for InputRouter {
     fn default() -> Self {
         Self {
@@ -220,13 +240,11 @@ impl Default for InputRouter {
             in_flight: HashMap::new(),
             pending_ask: None,
             ask_timeout: None,
-            next_hit_test_id: 1,
             cursor: CursorManager::default(),
             focus_advance_active: false,
             focus_advance_held_acks: Vec::new(),
             focus_advance_queue: VecDeque::new(),
             mac: cfg!(target_os = "macos"),
-            next_clipboard_token: 1,
             pending_write_tokens: HashMap::new(),
             pending_paste: None,
         }
@@ -319,6 +337,22 @@ impl InputRouter {
             return Some(paste.target_root);
         }
         None
+    }
+
+    /// The local root a paste was delivered to, and its token (the
+    /// number of its `DeliverClipboardPaste`), while its ack is awaited.
+    pub(crate) fn delivered_paste(&self) -> Option<(LocalFrameToken, ClipboardToken)> {
+        self.pending_paste
+            .as_ref()
+            .filter(|paste| paste.delivered)
+            .map(|paste| (paste.target_root, paste.token))
+    }
+
+    /// The token of the paste awaited, delivered or not: what the
+    /// renderer sends back, for tests that stand in for it.
+    #[cfg(test)]
+    pub(crate) fn pending_paste_token(&self) -> Option<ClipboardToken> {
+        self.pending_paste.as_ref().map(|paste| paste.token)
     }
 
     /// Handles `RendererHostMsg::ClipboardPasteAck { token }` from
@@ -596,18 +630,17 @@ impl InputRouter {
                         && ask.hops < MAX_ASK_HOPS
                         && let Some(next_root) = host.local_root_for_sink(sub_target.frame_sink_id)
                     {
-                        let next_id = self.next_request_id();
-                        let hops = ask.hops.saturating_add(1);
-                        self.pending_ask = Some(PendingAsk {
-                            request_id: next_id,
-                            queried_root: next_root,
-                            queried_point: sub_target.local_css_point,
-                            queried_tab_to_target: tab_to_sub,
-                            sent_at: now,
-                            events: ask.events,
-                            hops,
-                        });
-                        host.send_hit_test_at(next_root, next_id, sub_target.local_css_point);
+                        self.ask(
+                            host,
+                            Asked {
+                                root: next_root,
+                                point: sub_target.local_css_point,
+                                tab_to_target: tab_to_sub,
+                            },
+                            ask.events,
+                            ask.hops.saturating_add(1),
+                            now,
+                        );
                         return;
                     }
                     let final_root = host
@@ -647,20 +680,8 @@ impl InputRouter {
             .pending_ask
             .as_ref()
             .is_some_and(|ask| now.saturating_duration_since(ask.sent_at) >= limit)
-            && let Some(mut ask) = self.pending_ask.take()
         {
-            if host.is_main_crashed() {
-                drain_queued_as_acked(host, ask.events);
-            } else {
-                self.dispatch_ask_head(
-                    host,
-                    &mut ask.events,
-                    ask.queried_root,
-                    ask.queried_point,
-                    ask.queried_tab_to_target,
-                );
-                self.replay_queued(host, ask.events, now);
-            }
+            self.on_hit_test_unanswered(host, now);
         }
         let paste_limit = limit.max(INTERACTIVE_PASTE_TIMEOUT);
         if self
@@ -946,22 +967,79 @@ impl InputRouter {
         drain_queued_as_acked(host, queued);
     }
 
-    fn next_request_id(&mut self) -> u64 {
-        let id = self.next_hit_test_id;
-        self.next_hit_test_id = id.wrapping_add(1);
-        if self.next_hit_test_id == 0 {
-            self.next_hit_test_id = 1;
-        }
-        id
+    /// Asks `asked.root`'s renderer what is at `asked.point` for `events`,
+    /// which wait for its answer; if it can't be asked, they go to that
+    /// local root now, as when the answer is late.
+    fn ask(
+        &mut self,
+        host: &mut impl InputHost,
+        asked: Asked,
+        events: VecDeque<QueuedEvent>,
+        hops: u8,
+        now: Instant,
+    ) {
+        let Some(request_id) = host.send_hit_test_at(asked.root, asked.point) else {
+            self.dispatch_unanswered(host, events, asked, now);
+            return;
+        };
+        self.pending_ask = Some(PendingAsk {
+            request_id,
+            queried_root: asked.root,
+            queried_point: asked.point,
+            queried_tab_to_target: asked.tab_to_target,
+            sent_at: now,
+            events,
+            hops,
+        });
     }
 
-    fn next_clipboard_token(&mut self) -> ClipboardToken {
-        let id = self.next_clipboard_token;
-        self.next_clipboard_token = id.wrapping_add(1);
-        if self.next_clipboard_token == 0 {
-            self.next_clipboard_token = 1;
+    /// The local root asked what is at a point, and the request's number,
+    /// while its answer is awaited.
+    pub(crate) fn pending_hit_test(&self) -> Option<(LocalFrameToken, u64)> {
+        self.pending_ask
+            .as_ref()
+            .map(|ask| (ask.queried_root, ask.request_id))
+    }
+
+    /// The pending `ASK` won't be answered in time (it is late, or the
+    /// renderer let it go): its events go to the local root asked (Chromium's
+    /// `RenderWidgetTargeter` falls back to the target it asked as its
+    /// request times out or its pipe closes).
+    pub(crate) fn on_hit_test_unanswered(&mut self, host: &mut impl InputHost, now: Instant) {
+        let Some(ask) = self.pending_ask.take() else {
+            return;
+        };
+        self.dispatch_unanswered(
+            host,
+            ask.events,
+            Asked {
+                root: ask.queried_root,
+                point: ask.queried_point,
+                tab_to_target: ask.queried_tab_to_target,
+            },
+            now,
+        );
+    }
+
+    fn dispatch_unanswered(
+        &mut self,
+        host: &mut impl InputHost,
+        mut events: VecDeque<QueuedEvent>,
+        asked: Asked,
+        now: Instant,
+    ) {
+        if host.is_main_crashed() {
+            drain_queued_as_acked(host, events);
+            return;
         }
-        ClipboardToken(id)
+        self.dispatch_ask_head(
+            host,
+            &mut events,
+            asked.root,
+            asked.point,
+            asked.tab_to_target,
+        );
+        self.replay_queued(host, events, now);
     }
 
     fn send_tracked(
@@ -1040,8 +1118,8 @@ impl InputRouter {
                 let mut paste_token = None;
                 if key.down
                     && let Some(action) = clipboard_shortcut(&key.key, key.modifiers, self.mac)
+                    && let Some(token) = host.next_request_id(target).map(ClipboardToken)
                 {
-                    let token = self.next_clipboard_token();
                     key.clipboard_token = Some(token);
                     match action {
                         ClipboardAction::Copy | ClipboardAction::Cut => {
@@ -1143,38 +1221,26 @@ impl InputRouter {
         });
         let found = self.hit_test.find_target_for_location(main_sink, tab_pt);
         if found.is_none() && behind {
-            let request_id = self.next_request_id();
-            let mut events = VecDeque::new();
-            events.push_back(QueuedEvent::Input(event));
-            self.pending_ask = Some(PendingAsk {
-                request_id,
-                queried_root: main_root,
-                queried_point: tab_pt,
-                queried_tab_to_target: Transform::IDENTITY,
-                sent_at: now,
-                events,
-                hops: 0,
-            });
-            host.send_hit_test_at(main_root, request_id, tab_pt);
+            let events = VecDeque::from([QueuedEvent::Input(event)]);
+            let asked = Asked {
+                root: main_root,
+                point: tab_pt,
+                tab_to_target: Transform::IDENTITY,
+            };
+            self.ask(host, asked, events, 0, now);
             return;
         }
         if let Some(target) = found {
             if (target.ask || behind)
                 && let Some(queried_root) = host.local_root_for_sink(target.frame_sink_id)
             {
-                let request_id = self.next_request_id();
-                let mut events = VecDeque::new();
-                events.push_back(QueuedEvent::Input(event));
-                self.pending_ask = Some(PendingAsk {
-                    request_id,
-                    queried_root,
-                    queried_point: target.local_css_point,
-                    queried_tab_to_target: target.tab_css_to_target_css,
-                    sent_at: now,
-                    events,
-                    hops: 0,
-                });
-                host.send_hit_test_at(queried_root, request_id, target.local_css_point);
+                let events = VecDeque::from([QueuedEvent::Input(event)]);
+                let asked = Asked {
+                    root: queried_root,
+                    point: target.local_css_point,
+                    tab_to_target: target.tab_css_to_target_css,
+                };
+                self.ask(host, asked, events, 0, now);
                 return;
             }
             if let Some(target_root) = host.local_root_for_sink(target.frame_sink_id) {
@@ -1491,6 +1557,10 @@ mod tests {
         posted_acks: Vec<(Option<u64>, bool)>,
         /// The child local roots the frames around them say show.
         shown: Vec<LocalFrameToken>,
+        /// The last number of a request of the fake's renderers.
+        request_ids: u64,
+        /// The hit tests that aren't sent (the renderer has gone).
+        unsendable: bool,
     }
 
     impl FakeHost {
@@ -1509,6 +1579,8 @@ mod tests {
                 sent_hit_tests: Vec::new(),
                 posted_acks: Vec::new(),
                 shown: Vec::new(),
+                request_ids: 0,
+                unsendable: false,
             };
             host.add_root(ROOT_A, SINK_A);
             host
@@ -1626,8 +1698,20 @@ mod tests {
             self.sent_input.push((root, event));
         }
 
-        fn send_hit_test_at(&mut self, root: LocalFrameToken, request_id: u64, point: PointF) {
+        fn next_request_id(&mut self, root: LocalFrameToken) -> Option<u64> {
+            self.live_roots.contains(&root).then(|| {
+                self.request_ids += 1;
+                self.request_ids
+            })
+        }
+
+        fn send_hit_test_at(&mut self, root: LocalFrameToken, point: PointF) -> Option<u64> {
+            let request_id = self.next_request_id(root)?;
+            if self.unsendable {
+                return None;
+            }
             self.sent_hit_tests.push((root, request_id, point));
+            Some(request_id)
         }
 
         fn post_input_ack(&mut self, frame_token: Option<u64>, synthetic: bool) {
@@ -2181,6 +2265,38 @@ mod tests {
             host.sent_input,
             vec![(ROOT_A, InputEvent::mouse_move(70.0, 60.0))]
         );
+    }
+
+    /// An `ASK` whose renderer won't answer goes as one that is late: its
+    /// events to the local root asked, at once if it couldn't be sent,
+    /// else as the renderer lets it go; with no timeout set either way.
+    #[test]
+    fn an_ask_unanswered_goes_to_the_frame_asked() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        let mut router = InputRouter::default();
+        router.set_hit_test_regions(snapshot_a_b(HitTestFlags::MINE.union(HitTestFlags::ASK)));
+        let t0 = Instant::now();
+        let at = InputEvent::mouse_move(70.0, 60.0);
+
+        // Not sent.
+        host.unsendable = true;
+        router.forward_input_event(&mut host, at.clone(), t0);
+        assert_eq!(router.pending_hit_test(), None);
+        assert_eq!(host.sent_input, vec![(ROOT_A, at.clone())]);
+        host.sent_input.clear();
+
+        // Sent, and let go: the number is the renderer's request's.
+        host.unsendable = false;
+        router.forward_input_event(&mut host, at.clone(), t0);
+        let [(ROOT_A, request_id, _)] = host.sent_hit_tests[..] else {
+            panic!("expected HitTestAt to A: {:?}", host.sent_hit_tests);
+        };
+        assert_eq!(router.pending_hit_test(), Some((ROOT_A, request_id)));
+        assert!(host.sent_input.is_empty());
+        router.on_hit_test_unanswered(&mut host, t0);
+        assert_eq!(router.pending_hit_test(), None);
+        assert_eq!(host.sent_input, vec![(ROOT_A, at)]);
     }
 
     #[test]
@@ -3108,6 +3224,8 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         };
         assert_ne!(paste_token.0, 0);
+        // The number of the renderer's request it is delivered by.
+        assert_eq!(paste_token.0, host.request_ids);
         host.sent_input.clear();
 
         // Trailing KeyUp + Enter arrive 0 ms later -> queued, NOT sent yet!
@@ -3129,10 +3247,12 @@ mod tests {
         assert_eq!(router.input_in_flight(), 3);
 
         // Browser delivers clipboard -> target resolved once, then ClipboardPasteAck releases queue.
+        assert_eq!(router.delivered_paste(), None);
         assert_eq!(
             router.take_paste_delivery_target(paste_token, t0),
             Some(ROOT_A)
         );
+        assert_eq!(router.delivered_paste(), Some((ROOT_A, paste_token)));
         assert_eq!(router.take_paste_delivery_target(paste_token, t0), None);
         router.on_clipboard_paste_ack(&mut host, ROOT_A, paste_token, t0);
         assert_eq!(host.posted_acks, vec![(Some(11), false)]);

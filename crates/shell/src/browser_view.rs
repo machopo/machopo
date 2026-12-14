@@ -2356,10 +2356,11 @@ impl BrowserView {
                     )]
                 })
                 .unwrap_or_default(),
-            // Aggregated idle frame across all live unthrottled local roots.
-            ContentsEvent::IdleFrameReady { frame_token } => tab
-                .map(|tab| vec![(tab, RendererHostMsg::IdleFrameReady { frame_token })])
-                .unwrap_or_default(),
+            // The automation's, which takes them as they come: only the
+            // test harness asks for an idle frame.
+            ContentsEvent::VisualStateFailed { .. }
+            | ContentsEvent::IdleFrameReady { .. }
+            | ContentsEvent::IdleFrameFailed => Vec::new(),
             // Latest Viz aggregated hit-test snapshot for cross-process routing.
             ContentsEvent::HitTestRegions(regions) => {
                 self.set_hit_test_regions(regions);

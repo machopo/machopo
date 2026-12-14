@@ -267,7 +267,9 @@ impl OopifTab {
             "params": { "expression": expression, "returnByValue": true }
         })
         .to_string();
-        self.contents.devtools_message("s1", msg, false);
+        self.contents
+            .devtools_message("s1", msg, false)
+            .expect("the command is sent");
         self.wait_for(|tab| tab.devtools_answers.contains_key(&id));
         self.devtools_answers.remove(&id).expect("answer present")["result"]["result"]["value"]
             .clone()
@@ -1173,7 +1175,9 @@ fn speculative_child_crash_leaves_current_document_intact() {
         "params": { "expression": format!("document.getElementById('f').src = '{c_url}';") }
     })
     .to_string();
-    tab.contents.devtools_message("s1", msg, false);
+    tab.contents
+        .devtools_message("s1", msg, false)
+        .expect("the command is sent");
 
     let deadline = Instant::now() + TIMEOUT;
     let mut spec_renderer: Option<RendererId> = None;
@@ -4199,11 +4203,6 @@ fn run_webdriver_works_in_a_frame_of_another_renderer(launcher: RendererLauncher
                 .webdriver(40 + n as u64, Some(gone), WebDriverCommand::FrameViewport);
         assert_eq!(refused.map_err(|e| e.kind), Err(ErrorKind::NoSuchWindow));
     }
-    // The ids of the contents' own questions aren't the embedder's.
-    let own = tab
-        .contents
-        .webdriver(1 << 63, None, WebDriverCommand::FrameViewport);
-    assert_eq!(own.map_err(|e| e.kind), Err(ErrorKind::InvalidArgument));
     assert!(tab.contents.take_webdriver_replies().is_empty());
     tab.shutdown();
 }
@@ -4298,37 +4297,57 @@ fn webdriver_takes_the_asked_renderers_answer_alone() {
         is_async: true,
     };
     tab.contents.webdriver(1, Some(&id), never()).unwrap();
+    // The renderer's number of it, of its requests.
+    let (asked, sent) = tab.contents.webdriver_request(1).unwrap();
+    assert_eq!(asked, renderer_b);
     let answer = |request_id| RendererHostMsg::WebDriverReply {
         request_id,
         result: Ok(WebDriverValue::Null),
     };
     // The page's renderer answering for it, or the frame's renderer for a
-    // command nobody sent: neither is taken.
-    tab.contents
-        .on_renderer_message_for_root(&mut tab.hosts, renderer_a, Some(root_a), &answer(1));
-    tab.contents
-        .on_renderer_message_for_root(&mut tab.hosts, renderer_b, Some(root_b), &answer(2));
+    // request nobody sent: neither is taken.
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        renderer_a,
+        Some(root_a),
+        &answer(sent),
+    );
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        renderer_b,
+        Some(root_b),
+        &answer(sent + 1),
+    );
     assert!(tab.contents.take_webdriver_replies().is_empty());
     assert!(!tab.contents.is_crashed());
-    tab.contents
-        .on_renderer_message_for_root(&mut tab.hosts, renderer_b, Some(root_b), &answer(1));
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        renderer_b,
+        Some(root_b),
+        &answer(sent),
+    );
     assert_eq!(
         tab.contents.take_webdriver_replies(),
         vec![(1, Ok(WebDriverValue::Null))]
     );
     // Once taken, a second answer is nobody's.
-    tab.contents
-        .on_renderer_message_for_root(&mut tab.hosts, renderer_b, Some(root_b), &answer(1));
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        renderer_b,
+        Some(root_b),
+        &answer(sent),
+    );
     assert!(tab.contents.take_webdriver_replies().is_empty());
     // A window the frame's renderer names is one of its own: the page's
     // frame, another renderer's, is none it can give.
     tab.contents.webdriver(5, Some(&id), never()).unwrap();
+    let (_, sent) = tab.contents.webdriver_request(5).unwrap();
     tab.contents.on_renderer_message_for_root(
         &mut tab.hosts,
         renderer_b,
         Some(root_b),
         &RendererHostMsg::WebDriverReply {
-            request_id: 5,
+            request_id: sent,
             result: Ok(WebDriverValue::Frame(root_a.to_string())),
         },
     );
@@ -4341,6 +4360,7 @@ fn webdriver_takes_the_asked_renderers_answer_alone() {
 
     // The frame goes to another site's renderer with a command on its way.
     tab.contents.webdriver(3, Some(&id), never()).unwrap();
+    let (_, sent) = tab.contents.webdriver_request(3).unwrap();
     assert!(tab.contents.take_webdriver_dropped().is_empty());
     tab.eval_main(&format!("document.getElementById('f').src = '{c_url}'"));
     let mut dropped = Vec::new();
@@ -4365,8 +4385,12 @@ fn webdriver_takes_the_asked_renderers_answer_alone() {
         Ok(WebDriverValue::String("child-c".into()))
     );
     // The renderer it left answers nothing more.
-    tab.contents
-        .on_renderer_message_for_root(&mut tab.hosts, renderer_b, Some(root_b), &answer(3));
+    tab.contents.on_renderer_message_for_root(
+        &mut tab.hosts,
+        renderer_b,
+        Some(root_b),
+        &answer(sent),
+    );
     assert!(tab.contents.take_webdriver_replies().is_empty());
     tab.shutdown();
 }

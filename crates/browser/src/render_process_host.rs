@@ -447,15 +447,15 @@ impl RendererHandle {
     }
 
     pub fn send(&self, msg: RendererMsg) {
-        if matches!(msg, RendererMsg::DevToolsMessage { .. }) {
-            self.devtools_commanded.store(true, Ordering::Relaxed);
-        }
-        log_unsent(self.to_renderer.send(Some(self.local_root), msg), "message");
+        log_unsent(self.try_send(msg), "message");
     }
 
     /// Sends `msg`, a request the browser waits on: why it wasn't sent
     /// (gone, or refused by the channel) is the request's failure.
     pub(crate) fn try_send(&self, msg: RendererMsg) -> Result<(), SendError> {
+        if matches!(msg, RendererMsg::DevToolsMessage { .. }) {
+            self.devtools_commanded.store(true, Ordering::Relaxed);
+        }
         self.to_renderer.send(Some(self.local_root), msg)
     }
 

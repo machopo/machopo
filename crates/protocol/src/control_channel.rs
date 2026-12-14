@@ -162,12 +162,16 @@ impl ReplyWay for BrowserSender {
     type Msg = RendererHostMsg;
     type Route = RequestOwner;
 
-    fn send_reply(&self, _owner: RequestOwner, msg: RendererHostMsg) -> Result<(), SendError> {
+    fn send_reply(&self, _owner: &RequestOwner, msg: RendererHostMsg) -> Result<(), SendError> {
         self.send(msg)
     }
 
-    fn request_failed(id: u64, owner: RequestOwner, reason: RequestFailure) -> RendererHostMsg {
-        RendererHostMsg::RequestFailed { id, owner, reason }
+    fn request_failed(id: u64, owner: &RequestOwner, reason: RequestFailure) -> RendererHostMsg {
+        RendererHostMsg::RequestFailed {
+            id,
+            owner: *owner,
+            reason,
+        }
     }
 }
 

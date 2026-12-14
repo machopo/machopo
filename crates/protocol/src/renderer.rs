@@ -1405,8 +1405,10 @@ pub enum RendererMsg {
     /// then has gone to Viz. A frame that shows what input led to, for the
     /// test harness: its ack's frame may come before tasks the input
     /// queued (a link's `hashchange`), as a main frame is asked for as a
-    /// task ends.
-    RequestIdleFrame,
+    /// task ends. A renderer without the flag lets the request go
+    /// unanswered (the browser hears it failed).
+    /// @boundary size=fixed; reply=RendererHostMsg::IdleFrameReady; auth=browser->renderer
+    RequestIdleFrame { request_id: u64 },
     /// With `RendererFlags::automation`: WebDriver's work in a frame of the
     /// tab (`frame`, a frame id `WebDriverCommand::SwitchToFrame` gave; the
     /// top-level one if none), answered with `WebDriverReply` (a script
@@ -2592,7 +2594,11 @@ pub enum RendererHostMsg {
     UpdateTextInputState(TextInputState),
     /// The answer to `RendererMsg::RequestIdleFrame`: the frame that went
     /// to Viz, if one did (its token, as an input's ack names its frame).
-    IdleFrameReady { frame_token: Option<u64> },
+    /// @boundary size=fixed; reply=for RendererMsg::RequestIdleFrame; auth=renderer-scope
+    IdleFrameReady {
+        request_id: u64,
+        frame_token: Option<u64>,
+    },
     /// The answer to `RendererMsg::RequestVisualState`: the frame showing
     /// it has gone to Viz before this, by its token (`None` if none could
     /// be drawn, e.g. for an empty viewport), so a caller can wait for

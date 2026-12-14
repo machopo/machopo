@@ -447,7 +447,8 @@ fn blocked_popups_lifecycle_across_navigation_reload_subframe_and_crash() {
         r#"{"id":1,"method":"Runtime.evaluate","params":{"expression":"window.navChild()"}}"#
             .to_owned(),
         false,
-    );
+    )
+    .expect("the command is sent");
     wait_until(&mut tab, &rx, |t| t.title() == "child2-loaded");
     assert_eq!(tab.blocked_popups().len(), 1);
     assert_eq!(tab.blocked_popup_total(), 1);

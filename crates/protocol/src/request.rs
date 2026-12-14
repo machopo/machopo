@@ -99,15 +99,16 @@ pub trait ReplyWay {
     /// Where on the side that asked a request's answer goes: a renderer's
     /// local root and thread ([`RequestRoute`]) for the browser's answers,
     /// the browser's thread that keeps it ([`RequestOwner`]) for a
-    /// renderer's.
-    type Route: Copy + std::fmt::Debug;
+    /// renderer's, an automation client's command and session for the
+    /// browser's answers to it.
+    type Route: std::fmt::Debug;
 
     /// Sends `msg`, of a request of `route`.
-    fn send_reply(&self, route: Self::Route, msg: Self::Msg) -> Result<(), SendError>;
+    fn send_reply(&self, route: &Self::Route, msg: Self::Msg) -> Result<(), SendError>;
 
     /// What tells the side that asked that its request `id`, of `route`,
     /// failed for `reason`.
-    fn request_failed(id: u64, route: Self::Route, reason: RequestFailure) -> Self::Msg;
+    fn request_failed(id: u64, route: &Self::Route, reason: RequestFailure) -> Self::Msg;
 }
 
 /// What answers the request `id` once: with its answer
@@ -158,7 +159,7 @@ impl<W: ReplyWay> Responder<W> {
         let Some(way) = self.way.take() else {
             return Err(SendError::Gone);
         };
-        match way.send_reply(self.route, part(self.id)) {
+        match way.send_reply(&self.route, part(self.id)) {
             Ok(()) => {
                 self.way = Some(way);
                 Ok(self)
@@ -185,7 +186,7 @@ impl<W: ReplyWay> Responder<W> {
         let Some(way) = self.way.take() else {
             return Ok(());
         };
-        let sent = way.send_reply(self.route, reply(self.id));
+        let sent = way.send_reply(&self.route, reply(self.id));
         if sent == Err(SendError::Refused) {
             self.fail(&way, RequestFailure::ReplyRefused);
         }
@@ -196,8 +197,8 @@ impl<W: ReplyWay> Responder<W> {
     /// that has gone waits for nothing; the failure is of fixed size, so
     /// the channel doesn't refuse it.
     fn fail(&self, way: &W, reason: RequestFailure) {
-        let failed = W::request_failed(self.id, self.route, reason);
-        if way.send_reply(self.route, failed) == Err(SendError::Refused) {
+        let failed = W::request_failed(self.id, &self.route, reason);
+        if way.send_reply(&self.route, failed) == Err(SendError::Refused) {
             tracing::error!(id = self.id, ?reason, "a request's failure was refused");
         }
     }
@@ -254,7 +255,7 @@ mod tests {
         type Msg = Msg;
         type Route = RequestRoute;
 
-        fn send_reply(&self, route: RequestRoute, msg: Msg) -> Result<(), SendError> {
+        fn send_reply(&self, route: &RequestRoute, msg: Msg) -> Result<(), SendError> {
             self.tried.set(self.tried.get().saturating_add(1));
             match (self.refuse, &msg) {
                 (Refuse::Answers, Msg::Answer(_)) => return Err(SendError::Refused),
@@ -265,7 +266,7 @@ mod tests {
             Ok(())
         }
 
-        fn request_failed(id: u64, route: RequestRoute, reason: RequestFailure) -> Msg {
+        fn request_failed(id: u64, route: &RequestRoute, reason: RequestFailure) -> Msg {
             Msg::Failed(id, route.worker, reason)
         }
     }
