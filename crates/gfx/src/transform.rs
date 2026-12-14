@@ -257,9 +257,17 @@ impl Transform {
 
     /// The 2D offset if this is a pure 2D translation.
     pub fn as_translation(&self) -> Option<PointF> {
+        self.to_2d_translation()
+            .map(|[x, y]| PointF::new(f32_from_f64(x), f32_from_f64(y)))
+    }
+
+    /// The 2D offset, unrounded, if this is the identity or a pure 2D
+    /// translation (Chromium's `gfx::Transform::IsIdentityOr2dTranslation`
+    /// and `To2dTranslation`).
+    pub fn to_2d_translation(&self) -> Option<[f64; 2]> {
         let m = &self.0;
         (self.is_2d() && m[0] == 1.0 && m[1] == 0.0 && m[4] == 0.0 && m[5] == 1.0)
-            .then(|| PointF::new(f32_from_f64(m[12]), f32_from_f64(m[13])))
+            .then_some([m[12], m[13]])
     }
 
     /// Whether a 2D rect on `z = 0` stays axis-aligned after mapping
@@ -1411,5 +1419,24 @@ mod tests {
                 .project_point_3d(PointF::new(0.0, 0.0))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn only_the_identity_and_2d_translations_are_2d_translations() {
+        assert_eq!(Transform::IDENTITY.to_2d_translation(), Some([0.0, 0.0]));
+        assert_eq!(
+            Transform::translate(1.5, -2.0).to_2d_translation(),
+            Some([1.5, -2.0])
+        );
+        let not = [
+            Transform::scale(2.0, 1.0),
+            Transform::scale(1.0, 2.0),
+            Transform::from_2d_f64(1.0, 0.5, 0.0, 1.0, 0.0, 0.0),
+            Transform::from_2d_f64(1.0, 0.0, 0.5, 1.0, 0.0, 0.0),
+            Transform::translate_3d(1.0, 2.0, 3.0),
+        ];
+        for t in not {
+            assert_eq!(t.to_2d_translation(), None, "{t:?}");
+        }
     }
 }

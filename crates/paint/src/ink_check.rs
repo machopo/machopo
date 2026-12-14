@@ -34,9 +34,6 @@ pub(crate) struct LineOwner {
 pub(crate) struct InkCheck {
     owner: Option<Owner>,
     line: Option<LineOwner>,
-    /// Each transform node's matrix to the root: worked out once a paint,
-    /// for its first item checked.
-    to_root: Option<Vec<Transform>>,
 }
 
 impl InkCheck {
@@ -103,7 +100,7 @@ impl InkCheck {
             return;
         }
         let trees = &pre.trees;
-        let to_root = self.to_root.get_or_insert_with(|| trees.to_root());
+        let to_root = trees.to_root();
         let place = |transform: TransformNodeId, rect: RectF| bounds(&to_root[transform.0], rect);
         let mut shown = place(state.transform, item.visual_rect);
         // The clips inside the box's: its own overflow clip, a child

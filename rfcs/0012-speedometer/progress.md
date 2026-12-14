@@ -69,6 +69,7 @@
 | `innerWidth`、`innerHeight` 不排版自己的 document：子 frame 只排版外面的 frame、從 iframe 拿大小，main frame 只在第一次 layout 之前排版自己（Chromium `main` 的 `LocalDOMWindow::GetViewportSize`；RFC 0018 照「先更新 layout」做，讀錯了它）。NewsSite-Next 的 `resize` handler 每個 iteration 約 38 ms（RFC 0067 的取樣）。用 transition 看 style 有沒有算，和 Chrome for Testing 152 一樣（`0 / 1 / 1 / 1 / 1 / 0 / 0`） | `cargo test -p shell --test it geometry::reading_the_size_styles_nothing`、`cargo test -p renderer --lib frame_view::tests::the_main_frames_viewport_size_lays_it_out_only_first`、`cargo test -p dom_api --test it geometry::the_window_lays_out_for_its_scroll_not_its_size` |
 | `Window.scrollTo` 捲到 (0, 0) 時不更新 layout（Blink 的 `LocalDOMWindow::scrollTo`：(0, 0) 不會被夾住）；只有一軸、非有限的數、`scrollBy` 和 `Element.scrollTo` 照舊先 layout。NewsSite-Nuxt 每次換頁都捲到頂，但 Speedometer 的時間不變：省下的 layout 移到下一個 frame（量測的紀錄的「`Window.scrollTo(0, 0)` 不更新 layout」） | `cargo test -p dom_api --test it geometry::the_window_scrolls_to_its_origin_without_a_layout`、`cargo test -p shell --test it geometry::scrolling_the_window_to_its_top_before_a_layout` |
 | SVG 圖片用 frame 的 UA stylesheet，不再每張圖從文字 parse 一次（2026-10-21 Windows 的取樣：每次約 0.3 到 1 ms，TodoMVC 的勾選框是 SVG 圖片，12 個 TodoMVC suite 每個 iteration 合計約 9 ms） | `cargo test -p renderer --lib frame_view::tests::an_svg_image_shares_the_user_agent_style_sheet`（debug build 的 `style::user_agent_style_sheets_parsed_for_testing`） |
+| paint 的 transform 到 root 的矩陣、背面朝外、不可逆和 2D 平移的位移在 pre-paint 之後照 node 的順序算一次存著，`unscrolled` 有矩陣真的改變時才重算；`to_ancestor` 在只隔著平移的 node 之間用位移相減（3D transform 讓 Complex-DOM 的 suite 慢 15%，量測的紀錄的「3D transform 讓 Complex-DOM 的 suite 變慢的修正」） | `cargo test -p gfx --lib transform::`、`cargo test -p paint --lib property_trees::`、`cargo test -p paint --test it property_trees:: layerize::` |
 
 ## 做過的檢查
 
@@ -147,6 +148,19 @@
   - `mutants-svg-user-agent.toml`（SVG 圖片共用 UA stylesheet，3 條，每條 3 到 8 秒）：frame 傳一份重新 parse 的、SVG 圖片自己 parse、計數不加，全部抓到。最後一條要測試先確認建 frame 自己的 engine 時計數加一，否則計數不動時「沒有重新 parse」永遠成立。
   - `mutants-scroll-origin.toml`（`Window.scrollTo(0, 0)` 不更新 layout，7 條）：一律 layout、只看 left、只看 top、任一軸是 0、缺的軸當 0、捲到別處，由 `dom_api` 的測試抓到；不捲動由 `shell` 的測試抓到（`dom_api` 的假 client 只記錄被問了什麼）。全部抓到。
 - **跑過的**：
+  - 3D transform 的退步修正（2026-12-14，Fedora 45）：`sanity.py deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`。mutation test 四份：
+    - transform 快取 16 個：15 個由 `paint` 的測試抓到，「父節點的背面朝外不傳下去」由 `test.py wpt css/css-transforms/` 抓到。
+    - 平移的位移和 debug 的檢查 12 個：全部抓到。
+    - `to_2d_translation` 6 個：由 `gfx` 的單元測試全部抓到。
+    - `unscrolled` 只在矩陣改變時重算 5 個：全部抓到。「捲動的容器改了不算」原本沒抓到（現有的測試裡，compositor 捲動的容器都和移動的 sticky 一起改），補了只有捲動容器的測試。一律重算是等價的（只差在做多少工作），沒有列。
+    - 為了守住原本沒有測試守的 3D 規則，補了 4 個 `paint` 的測試：背面朝外或在 `scaleZ(0)` 裡的捲動容器不成為 layer；攤平之後不可逆的乘積算 singular；flat leaf 裡的盒子背面朝不朝外只看自己的矩陣；flat leaf 裡的巢狀 3D context 保留深度。
+  - 3D transform 的退步修正的其他檢查：
+    - `cargo test --workspace --no-fail-fast` 70 個測試 binary、7460 個全部通過，`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 沒有問題。
+    - `test.py reftest` 168 個都和預期一樣。
+    - `test.py wpt css/css-transforms/ css/css-overflow/ css/css-position/ css/filter-effects/ intersection-observer/` 10850 個檢查，6 個和預期不同，拿掉修正的 `main` 上也是同樣 6 個，沒有修：
+      - `position-sticky-transforms.html` 有 2 個 UNEXPECTED-PASS，它的 `.ini` 在 3D transform 做進來之後沒有更新。
+      - `intersection-observer/cross-origin-iframe.sub.html` 的「First rAF」。
+      - `filter-effects` 的 `backdrop-filter-scale-transform.html`、`drop-shadow-clipped-001.html`、`will-change-blur-filter-under-clip.html`。
   - `Window.scrollTo(0, 0)` 不更新 layout（2026-10-23，Windows 11）：`cargo test -p dom_api -p shell` 全部通過；`sanity.py deps`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`。
   - `innerWidth`、`innerHeight` 不排版自己的 document（2026-10-21，Windows 11）：`cargo test -p dom -p dom_api -p dom_js -p dom_wasm -p renderer -p shell` 全部通過（`LayoutClient` 多了有預設的 `viewport_size`）；`cargo fmt -p dom -p dom_api -p renderer -p shell --check`；`sanity.py deps`、`boundary`、`unsafe`、`tests`、`docs`；`test.py wpt css/cssom-view/` 243 個：第一次（2 分 48 秒，緊接在上面的 `cargo test` 之後、先 build release 的 kun）有 4 個 TIMEOUT（`scrollWidthHeight-child-border-within-padding.tentative.html`、`scrollParent-shadow-tree.html`、`scrollIntoView-stuck.tentative.html`、`table-with-border-client-width-height.html`，都沒有用到 `innerWidth`、`innerHeight`），單獨跑這 4 個和整個目錄再跑一次（24 秒）都是 0 個和預期不同，推測是機器忙時的逾時，沒有再追。測試頁的預期值先在 Chrome for Testing 152（headless，經過 `bench` 的 CDP pipe）跑兩次確認。沒有重量 Speedometer。
   - SVG 圖片共用 UA stylesheet（2026-10-21，Windows 11）：`cargo test -p renderer -p style`（79、4、455 個）、`cargo fmt -p renderer -p style --check`；`sanity.py deps`、`boundary`（新的 thread-local 計數加進允許的清單）、`unsafe`、`tests`、`docs`。沒有重量 Speedometer。
@@ -160,6 +174,73 @@
 ## 量測的紀錄
 
 新的在前。2026-10-13 的盤點時，Complex-DOM 和 NewsSite 在 kun 上還少算了用 `var()` 的 style 和 `::before`、`::after` 的 box，那時以前的比較表裡它們的比值偏低；「2d-2 之後的 trace」的 `ParseHTML` 被高估，以最後一次為準。
+
+### 3D transform 讓 Complex-DOM 的 suite 變慢的修正（2026-12-14，Fedora 45，接電源）
+
+使用者要求直接在 `main` 上修（下一則的原因）。修了三件事，都沒有 commit：
+- paint 的 `PropertyTrees` 在 pre-paint 之後照 node 的順序一次算好每個 transform node 到 root 的矩陣、背面朝外和不可逆，存著給一幀裡的每次讀，用同樣的 buffer（cc 的 `TransformTree::UpdateAllTransforms` 和 `TransformCachedNodeData`）；`unscrolled` 改了 node 之後重算。debug build 每次讀的時候比對 node 和算的時候的輸入。
+- 同一個快取記每個 node 到最近的不只是 2D 平移的 node 的位移；`to_ancestor` 在只隔著平移的兩個 node 之間用位移相減，不走那條鏈、不乘矩陣（Blink 的 `GeometryMapperTransformCache`）。`gfx::Transform` 為此多了 `to_2d_translation`（Chromium 的 `To2dTranslation`），其他照舊用 4×4 算。
+- `PrePaint::unscrolled` 把 compositor 捲動的容器放回捲動的原點、把它移動的 sticky 放回原位時，逐位元比較換上去的矩陣，有一個真的變了才重算快取；都沒變時，複製過來的快取就是對的。
+
+試過讓 `gfx::Transform` 認得 2D 的矩陣、只算 2D 那 6 項（和 4×4 的算法逐位元相同），兩種做法都比不做慢，拿掉了：
+- 種類存在矩陣旁（Firefox 的 `Matrix4x4Flagged`；Chromium 的 `gfx::Transform` 是旗標加 union，也一樣大）：一個 byte 的種類讓 `Transform` 從 128 bytes 變成 136 bytes。x86-64 預設的 SSE2 對 128 bytes 以內的複製直接展開成 8 個 store，超過就呼叫 `memcpy`（`perf` 的 `PrePaint::unscrolled` 裡有 `mov $0x88,%edx; call memcpy`）。`then`、`update_transforms`、`to_ancestor` 合計比沒有種類時少了約 16 個 cycle 樣本，但 `memmove` 多了差不多一樣多（Svelte +19.7、Preact +17.0）。
+- 種類每次從元素判斷（WebKit 的 `TransformationMatrix` 判斷 2D 的方式）：矩陣維持 128 bytes，但判斷種類的指令比省下的乘法多，見下面同一場的比較。
+
+`bench.py speedometer --against 7324cf8e`，只跑 6 個 Complex-DOM 的 suite（兩個版本輪流各 3 次，各 10 個 iteration），每一版的幾何平均：
+
+| 版本 | 幾何平均 |
+| --- | ---: |
+| 修之前（`6461e8d3`，下一則） | +15.3% |
+| 第一版：pre-paint 之後算一次存著（遞迴、每個 node 記住） | +4.7% |
+| 改成照 node 的順序一次算完、重用 buffer | +2.2% |
+| 加上存在矩陣旁的種類和平移的位移 | +5.2% |
+| 種類改成每次從元素判斷 | +2.7% |
+| 拿掉種類，只留快取和平移的位移 | +2.2% |
+
+第一版對 RFC 0207 之前的 `933222eb`（`third_party.toml` 相同）也是 +4.7%，所以剩下的差距都在 RFC 0207 和 0209，不在 RFC 0204 和 0206。
+
+兩次量測之間的雜訊大約是 ±2%（同一版的 Angular 三次是 31.4、29.6、29.0），後面三版的總時間分不出來，所以把三版做成不掛在 branch 上的 commit（`git commit-tree`），在同一場裡用 `--against` 互比，再用 `--sample` 比 Svelte 和 Preact 的 renderer main thread 在計時區間裡的指令數（百萬個指令，三次的平均；同一版在兩場裡差不到 1%）：
+
+| 版本 | 總時間（對每次判斷種類的那版） | 更新 lifecycle 的指令（Svelte / Preact） | main thread 的指令（Svelte / Preact） |
+| --- | ---: | ---: | ---: |
+| 只有快取 | −0.2% | 186 / 182 | 834 / 943 |
+| 快取和平移的位移 | +0.3% | 170 / 173 | 823 / 923 |
+| 每次判斷種類 | — | 182–185 / 183–185 | 834 / 937–940 |
+
+平移的位移讓 `to_ancestor` 少了 18–19 個樣本、`layerize_with` 少了 11–16 個。每次判斷種類多了 `Kind::of` 17–20 個、`is_invertible` 11–14 個（原本 inline 的，判斷種類之後不 inline 了）、`update_transforms` 10–12 個，只省下 `then` 5–8 個和 `map_rect` 4 個，把位移省下的抵銷掉。
+
+快取和平移的位移那一版：
+
+| suite | `7324cf8e` | 修正之後 | 變化 |
+| --- | ---: | ---: | ---: |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM | 35.4 | 35.9 | +1.4% |
+| TodoMVC-React-Complex-DOM | 28.4 | 28.7 | +1.2% |
+| TodoMVC-Angular-Complex-DOM | 27.4 | 28.0 | +2.0% |
+| TodoMVC-Preact-Complex-DOM | 13.1 | 13.8 | +5.3% |
+| TodoMVC-Svelte-Complex-DOM | 12.2 | 12.9 | +4.9% |
+| TodoMVC-Lit-Complex-DOM | 17.7 | 17.4 | −1.4% |
+
+renderer 的最高記憶體在 −1.9% 到 +2.4% 之間。取樣（三次的平均）：main thread 的 cycle Svelte 多 4.0%、Preact 多 5.2%，指令多 8.2%、8.7%。多出來的都在更新 lifecycle 裡（約 57 個指令樣本），style 和 layout 都沒有變，是 3D transform 本身的工作（4×4 的 `f64` 矩陣、攤平、背面朝外、不可逆），以 Preact 的指令樣本計（含呼叫的函式，有重疊）：
+- `update_transforms` 32
+- `unscrolled` 18
+- `layerize_with` 17
+- `then` 17
+- `to_ancestor` 14
+- `map_rect` 8
+
+其中 `update_transforms` 一幀算兩次：pre-paint 之後一次（約 16），`unscrolled` 又整個算一次（約 17）。最後讓 `unscrolled` 沒有矩陣改變時不重算，對上一版在同一場比（`--against` 上一版的 commit 物件）：
+
+| | 上一版 | `unscrolled` 不重算（最後的） |
+| --- | ---: | ---: |
+| 總時間（6 個 suite 的幾何平均） | — | −0.2% |
+| 更新 lifecycle 的指令（Svelte / Preact） | 170 / 172 | 154 / 154 |
+| main thread 的指令（Svelte / Preact） | 825 / 924 | 803 / 912 |
+
+`unscrolled` 底下的 `update_transforms` 從 16、15 個樣本變成 0：這些頁面的每一幀，compositor 捲動的容器都在原點、sticky 都沒有移動。總時間在雜訊內，三次的指令都一致地少，而且是少做一次工作、不是多一個機制，所以留下來。
+
+修正之後和 Chrome 比（使用者要求的，工作目錄的修正，`d66cf5cd` 加上沒有 commit 的改動；`bench.py speedometer` 跑一次，各 10 個 iteration，環境和下一則相同）：machopo 合計 709.4 ms、Chrome 672.6 ms，20 個 suite 的比值的幾何平均 1.090（`7324cf8e` 是 1.079，修之前的 `6461e8d3` 是 1.135）。Complex-DOM 的 suite 的比值（括號裡是 `7324cf8e`、`6461e8d3` 的）：ES6-Webpack 1.37（1.40、1.51）、Svelte 1.28（1.16、1.47）、Lit 1.23（1.14、1.31）、Preact 1.18（1.17、1.40）、Angular 1.17（1.17、1.26）、React 1.11（1.17、1.29）。每個 suite 只跑一次，Chrome 自己的也會差（Preact 的 Chrome 這次 11.5 ms，下一則 13.9 ms），單一 suite 的比值看方向就好。這次的頁面 server 有 10 次 `BrokenPipeError`（送檔案時瀏覽器已經關了連線），20 個 suite 都有 10 個 iteration 的結果。
+
+使用者在 2026-12-14 決定接受剩下的退步（上一版對 `7324cf8e` 是 +2.2%，最後一版對上一版 −0.2%，最後一版沒有直接對 `7324cf8e` 量）：剩下的是 3D transform 本身的工作，4×4 的矩陣（6 個元素變 16 個，一次乘法從 12 次變 64 次；`[f32; 6]` 的 24 bytes 變成 `[f64; 16]` 的 128 bytes，`memmove` 多了約 7 到 9 個指令樣本）、攤平、背面朝外和不可逆的判斷。Chromium 和 WebKit 的 4×4 也是 `double`；Chromium 把只有縮放和平移的 2D 矩陣另外存成 `float` 的 `AxisTransform2d`，Firefox 的矩陣是 `float`（Stylo 用 `f64` 算再轉成 `f32`）。讓 2D 的矩陣算得比較便宜的兩種做法都試過，都沒有比較快（上面）；整個矩陣改成 `f32` 要動到 compositor 和 Viz 的格式，還要處理長頁面座標的精度，沒有試。
 
 ### RFC 0204 到 0210 之後：3D transform 讓 Complex-DOM 的 suite 變慢（2026-12-14，Fedora 45，接電源）
 
@@ -202,7 +283,7 @@
 - `to_root()` 和 `backface_culled()` 每次呼叫都把整棵 transform tree 重算一次，配置新的 `Vec`。一幀裡 paint 的 `painted`、`chunks_to_display_list`、`layerize` 的 `painted_rect` 和 hit test 的區域各自再算一次。
 - `can_be_layer` 每問一個節點，就經過 `is_backface_culled` 和 `is_singular` 把整棵重算兩次；`composited_scrollers` 對每個使用者能捲動的節點各問一次，所以成本是節點數乘上捲動節點數。
 
-只有 Complex-DOM 的 suite 變慢，是因為它們的頁面節點和捲動的容器多（推）。怎麼修還沒有決定。
+只有 Complex-DOM 的 suite 變慢，是因為它們的頁面節點和捲動的容器多（推）。修正見上一則。
 
 ### EventSource、BroadcastChannel、top layer、dialog 和 popover 之後（2026-12-13，Fedora 45，接電源）
 

@@ -281,8 +281,8 @@ fn composited_perspective_of(
     sticky_of: &[Option<TransformNodeId>],
 ) -> Vec<Option<TransformNodeId>> {
     let to_root = trees.to_root();
-    let backface_culled = trees.backface_culled(&to_root);
-    let singular = trees.singular_transforms(&to_root);
+    let backface_culled = trees.backface_culled();
+    let singular = trees.singular_transforms();
     let mut out = vec![None; trees.transform.len()];
     let mut chain = Vec::new();
     for index in 0..trees.transform.len() {
@@ -1016,7 +1016,7 @@ fn painted_rect(
 ) -> RectF {
     let outside = trees.clip_chain(around);
     let to_root = trees.to_root();
-    let backface_culled = trees.backface_culled(&to_root);
+    let backface_culled = trees.backface_culled();
     // What maps a space into the layer's: where that is only moved, the
     // root's moved back, as always; else the matrices up to it (a layer's
     // content is under its space), or through the root's.

@@ -328,6 +328,44 @@ fn a_scroller_turned_or_scaled_is_a_layer() {
     assert_eq!(paint::composited_scrollers(&p.pre.trees), [false]);
 }
 
+/// A scroller showing its back with `backface-visibility: hidden`, or in a
+/// box scaled to nothing in depth, is drawn nowhere and isn't a layer,
+/// though its own transform to the root can be inverted (flattened by its
+/// own transform, for the second). Facing the viewer, or in a box scaled
+/// to something, it is.
+#[test]
+fn a_scroller_turned_away_or_in_a_box_scaled_flat_isnt_a_layer() {
+    for (style, layer) in [
+        ("transform: rotateY(180deg)", true),
+        (
+            "transform: rotateY(180deg); backface-visibility: hidden",
+            false,
+        ),
+    ] {
+        let p = scroller(style);
+        assert_eq!(
+            paint::composited_scrollers(&p.pre.trees),
+            [layer],
+            "{style}"
+        );
+    }
+    for (outer, layer) in [("scaleZ(2)", true), ("scaleZ(0)", false)] {
+        let p = paint_html(&format!(
+            "<style>html, body {{ margin: 0 }} div {{ width: 100px }}</style>
+             <div style='transform: {outer}'>
+               <div style='height: 100px; overflow: auto; transform: translateX(1px)'>
+                 <div style='height: 300px; background-color: green'></div>
+               </div>
+             </div>"
+        ));
+        assert_eq!(
+            paint::composited_scrollers(&p.pre.trees),
+            [layer],
+            "{outer}"
+        );
+    }
+}
+
 /// A scroller in a turned scroller is a layer: turned with it, the outer
 /// one's clip is on its axes too (its quads cut to it); turned another
 /// way, neither the outer clip's axes nor the root's are its, and the
@@ -1056,16 +1094,22 @@ fn unscrolled_unmoves_the_sticky_boxes_the_compositor_moves() {
         None,
     );
     let names = names(&ids);
-    let matrix = |pre: &PrePaint, id: &str| {
+    let index = |pre: &PrePaint, id: &str| {
         pre.trees
             .transform
             .iter()
-            .find(|node| {
+            .position(|node| {
                 node.sticky
                     .is_some_and(|s| names.get(&s.key.0).is_some_and(|name| name == id))
             })
-            .map(|node| node.matrix)
             .unwrap()
+    };
+    let matrix = |pre: &PrePaint, id: &str| pre.trees.transform[index(pre, id)].matrix;
+    // The box's transform to the root and its parent's.
+    let to_root = |pre: &PrePaint, id: &str| {
+        let node = index(pre, id);
+        let parent = pre.trees.transform[node].parent.unwrap();
+        (pre.trees.to_root()[node], pre.trees.to_root()[parent.0])
     };
     // Scrolled 500: the first at 0 moves 500 down, the flattened one at
     // 320 (after 20 and three 100px containers) 180.
@@ -1074,6 +1118,153 @@ fn unscrolled_unmoves_the_sticky_boxes_the_compositor_moves() {
     let unscrolled = pre.unscrolled(&Default::default());
     assert_eq!(matrix(&unscrolled, "viewport"), Transform::IDENTITY);
     assert_eq!(matrix(&unscrolled, "flattened"), matrix(&pre, "flattened"));
+    // What the nodes come to follows them: unmoved, the box is where its
+    // parent is.
+    let (moved, parent) = to_root(&pre, "viewport");
+    assert_ne!(moved, parent);
+    let (unmoved, parent) = to_root(&unscrolled, "viewport");
+    assert_eq!(unmoved, parent);
+}
+
+/// What paint paints with: a container the compositor scrolls at its
+/// scroll origin, and what is in it follows; at the origin already,
+/// nothing moves.
+#[test]
+fn unscrolled_unscrolls_the_containers_the_compositor_scrolls() {
+    let (view, ids) = page::lay_out(
+        "<style>html, body { margin: 0 }</style>
+         <div id=c style='height: 100px; overflow: auto'><div style='height: 300px'></div></div>",
+        VIEWPORT,
+    );
+    let pre_paint = |by: f32| {
+        let scroll: paint::ScrollOffsets = [(ids["c"], gfx::PointF::new(0.0, by))]
+            .into_iter()
+            .collect();
+        paint::pre_paint_frame_tree(
+            &view,
+            &scroll,
+            &Default::default(),
+            &Default::default(),
+            1.0,
+            gfx::PointF::new(0.0, 0.0),
+            None,
+        )
+    };
+    let composited: gfx::NodeIdHashSet = [ids["c"]].into_iter().collect();
+    let translation = |pre: &PrePaint| {
+        pre.trees
+            .scroll_nodes()
+            .find(|(_, node)| node.element == ids["c"])
+            .unwrap()
+            .1
+            .scroll_translation
+    };
+    let scrolled = pre_paint(50.0);
+    let node = translation(&scrolled).0;
+    assert_eq!(
+        scrolled.trees.to_root()[node],
+        Transform::translate(0.0, -50.0)
+    );
+    let unscrolled = scrolled.unscrolled(&composited);
+    assert_eq!(unscrolled.trees.to_root()[node], Transform::IDENTITY);
+    let at_origin = pre_paint(0.0);
+    let unscrolled = at_origin.unscrolled(&composited);
+    assert_eq!(unscrolled.trees.to_root(), at_origin.trees.to_root());
+}
+
+/// What the transform nodes come to is worked out once a pre-paint, and
+/// read many times: a node changed after it and read through is caught on
+/// the read (debug builds).
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a transform node changed since `update_transforms`")]
+fn a_transform_node_changed_after_pre_paint_is_caught_on_the_read() {
+    let mut p = paint_html("<div style='transform: translateX(5px)'></div>");
+    let last = p.pre.trees.transform.len() - 1;
+    p.pre.trees.transform[last].matrix = Transform::translate(6.0, 0.0);
+    let _ = p.pre.trees.to_root();
+}
+
+/// `id`'s box in `p`'s tree: its own transform node and its content's.
+fn transform_nodes(p: &Painted, id: &str) -> (usize, usize) {
+    fn box_of(fragment: &std::sync::Arc<BoxFragment>, node: NodeId) -> Option<&BoxFragment> {
+        if fragment.node == Some(node) && fragment.pseudo.is_none() {
+            return Some(fragment);
+        }
+        fragment
+            .children
+            .iter()
+            .find_map(|child| box_of(&child.fragment, node))
+    }
+    let properties = p.pre.properties(box_of(&p.view, p.ids[id]).unwrap());
+    (
+        properties.local.transform.0,
+        properties.contents.transform.0,
+    )
+}
+
+/// A box turned edge-on (`rotateX(90deg)`, a matrix that can be inverted)
+/// flattens what is in it onto a line: their transform to the root can't
+/// be inverted, and they are hidden as under `scale(0)`.
+#[test]
+fn what_is_flattened_onto_a_line_is_singular() {
+    let p = paint_html(
+        "<div id=outer style='transform: rotateX(90deg)'>
+           <div id=inner style='transform: translateX(1px)'>a</div>
+         </div>",
+    );
+    let (outer, _) = transform_nodes(&p, "outer");
+    let (inner, _) = transform_nodes(&p, "inner");
+    let singular = p.pre.trees.singular_transforms();
+    assert!(!singular[outer]);
+    assert!(p.pre.trees.transform[inner].matrix.is_invertible());
+    assert!(singular[inner]);
+}
+
+/// A box in a flat leaf of a 3D rendering context is on the leaf's plane:
+/// whether it faces away is by its own transform there, not by the
+/// context's turn (a leaf turned around with it shows the box's front).
+#[test]
+fn a_box_in_a_flat_leaf_faces_away_by_its_own_transform() {
+    let p = paint_html(
+        "<div style='transform-style: preserve-3d; transform: rotateY(180deg)'>
+           <div style='transform: translateX(1px)'>
+             <div id=box style='backface-visibility: hidden; transform: translateX(2px)'>a</div>
+           </div>
+         </div>",
+    );
+    let (node, _) = transform_nodes(&p, "box");
+    assert!(p.pre.trees.transform[node].backface_hidden);
+    assert!(p.pre.trees.to_root()[node].is_back_face_visible());
+    assert!(!p.pre.trees.backface_culled()[node]);
+}
+
+/// A 3D rendering context in a flat leaf of another, under the leaf's
+/// `perspective`: on the leaf's plane (its transform flattened), then
+/// through the perspective and its own transform, its depth kept.
+#[test]
+fn a_3d_context_in_a_flat_leaf_keeps_its_depth_on_the_leafs_plane() {
+    let p = paint_html(
+        "<div style='transform-style: preserve-3d; perspective: 500px'>
+           <div id=leaf style='transform: rotateY(40deg); perspective: 300px'>
+             <div id=nested style='transform-style: preserve-3d; transform: rotateX(30deg)'>a</div>
+           </div>
+         </div>",
+    );
+    let (leaf, perspective) = transform_nodes(&p, "leaf");
+    let (nested, _) = transform_nodes(&p, "nested");
+    let trees = &p.pre.trees;
+    assert_eq!(
+        trees.transform[nested].parent.map(|n| n.0),
+        Some(perspective)
+    );
+    assert_eq!(
+        trees.to_root()[nested],
+        trees.to_root()[leaf]
+            .flatten()
+            .then(&trees.transform[perspective].matrix)
+            .then(&trees.transform[nested].matrix)
+    );
 }
 
 /// A sticky box's layer is under the clips around the box, which don't move
@@ -2569,8 +2760,7 @@ fn preserve_3d_layerizes_distinct_planes_merges_coplanar_and_flattens_nested_3d(
            <div style='width: 100px; height: 100px; background: green'></div>
          </div>",
     );
-    let bf_to_root = bf_p3d.pre.trees.to_root();
-    let bf_culled = bf_p3d.pre.trees.backface_culled(&bf_to_root);
+    let bf_culled = bf_p3d.pre.trees.backface_culled();
     let bf_layers = paint::layerize(
         &bf_p3d.artifact,
         &bf_p3d.pre.trees,

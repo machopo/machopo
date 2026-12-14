@@ -238,7 +238,7 @@ pub fn main_thread_scroll_hit_test_region(
             &artifact.hit_test,
             pre,
             composited,
-            &to_root,
+            to_root,
             &scroller_of,
             &sticky,
         );
@@ -246,7 +246,7 @@ pub fn main_thread_scroll_hit_test_region(
         // moved by one under: where it is.
         for (chunk, rect) in over {
             let mover = mover_of[artifact.hit_test.chunks[chunk].state.transform.0];
-            let space = RegionSpace::of(trees, &to_root, mover);
+            let space = RegionSpace::of(trees, to_root, mover);
             if let Some(rect) = space.root_rect(enclosing(rect).inset(-1.0)) {
                 region.push(mover, rect);
             }
@@ -266,8 +266,8 @@ pub fn main_thread_scroll_hit_test_region(
             continue;
         }
         let moved_by = mover_of[node.transform.0];
-        let space = RegionSpace::of(trees, &to_root, moved_by);
-        let Some(to) = space.map_from(trees, &to_root, node.transform) else {
+        let space = RegionSpace::of(trees, to_root, moved_by);
+        let Some(to) = space.map_from(trees, to_root, node.transform) else {
             continue;
         };
         let mut rect = enclosing(to.map_rect(enclosing(node.border_box)));
@@ -275,7 +275,7 @@ pub fn main_thread_scroll_hit_test_region(
             let clip = &trees.clip[clip.0];
             if let Some(clip_rect) = clip.rect
                 && mover_of[clip.transform.0] == moved_by
-                && let Some(to) = space.map_from(trees, &to_root, clip.transform)
+                && let Some(to) = space.map_from(trees, to_root, clip.transform)
             {
                 rect = rect.intersect(&to.map_rect(clip_rect));
             }
@@ -319,8 +319,8 @@ pub fn wheel_event_handler_region(
     for chunk in data.chunks.iter().filter(|chunk| chunk.wheel) {
         let state = chunk.state;
         let moved_by = mover_of[state.transform.0];
-        let space = RegionSpace::of(trees, &to_root, moved_by);
-        let Some(to) = space.map_from(trees, &to_root, state.transform) else {
+        let space = RegionSpace::of(trees, to_root, moved_by);
+        let Some(to) = space.map_from(trees, to_root, state.transform) else {
             continue;
         };
         // The clips that move with it, where rects are worked out.
@@ -331,7 +331,7 @@ pub fn wheel_event_handler_region(
                 let clip = &trees.clip[clip.0];
                 let rect = clip.rect?;
                 (mover_of[clip.transform.0] == moved_by)
-                    .then(|| space.map_from(trees, &to_root, clip.transform))
+                    .then(|| space.map_from(trees, to_root, clip.transform))
                     .flatten()
                     .map(|to| to.map_rect(rect))
             })
@@ -480,8 +480,8 @@ pub fn frame_attribution_region(
             continue;
         }
         let moved_by = mover_of[state.transform.0];
-        let space = RegionSpace::of(trees, &to_root, moved_by);
-        let Some(to) = space.map_from(trees, &to_root, state.transform) else {
+        let space = RegionSpace::of(trees, to_root, moved_by);
+        let Some(to) = space.map_from(trees, to_root, state.transform) else {
             continue;
         };
         let chain = trees.clip_chain(state.clip);
@@ -493,7 +493,7 @@ pub fn frame_attribution_region(
                 let clip = &trees.clip[clip.0];
                 let rect = clip.rect?;
                 let to = (mover_of[clip.transform.0] == moved_by)
-                    .then(|| space.map_from(trees, &to_root, clip.transform))
+                    .then(|| space.map_from(trees, to_root, clip.transform))
                     .flatten()?;
                 Some((to.map_rect(rect), to.preserves_2d_axis_alignment()))
             })
@@ -637,14 +637,14 @@ pub fn remote_frame_hit_test_ask(
                     })
                 });
 
-            let mut self_rect = bounds_in_document(pre, &to_root, state.transform, rect);
-            if let Some(clip) = clip_bounds_in_mover(pre, &to_root, &mover_of, state.clip, rf_mover)
+            let mut self_rect = bounds_in_document(pre, to_root, state.transform, rect);
+            if let Some(clip) = clip_bounds_in_mover(pre, to_root, &mover_of, state.clip, rf_mover)
             {
                 self_rect = self_rect.intersect(&clip);
             }
             let doc_clip = clip_bounds_in_mover(
                 pre,
-                &to_root,
+                to_root,
                 &mover_of,
                 state.clip,
                 (Mover::Document, false),
@@ -773,7 +773,7 @@ pub fn remote_frame_hit_test_ask(
             cull: None,
             visit: RemoteAskVisitor {
                 pre,
-                to_root: &to_root,
+                to_root,
                 mover_of: &mover_of,
                 candidates: &mut candidates,
             },
@@ -1103,8 +1103,8 @@ const DEPTH_EPS: f64 = 1e-4;
 pub fn hit_test(layout_view: &BoxFragment, pre: &PrePaint, point: PointF) -> HitTestResult {
     let _span = trace_event::trace_event!("HitTest");
     let to_root = pre.trees.to_root();
-    let backface_culled = pre.trees.backface_culled(&to_root);
-    let singular = pre.trees.singular_transforms(&to_root);
+    let backface_culled = pre.trees.backface_culled();
+    let singular = pre.trees.singular_transforms();
     /// Active 3D rendering context frame during single-target hit testing.
     struct SingleContext3d {
         ctx_id: u32,
@@ -1208,9 +1208,9 @@ pub fn hit_test(layout_view: &BoxFragment, pre: &PrePaint, point: PointF) -> Hit
         cull: None,
         visit: SingleHitVisitor {
             pre,
-            to_root: &to_root,
-            backface_culled: &backface_culled,
-            singular: &singular,
+            to_root,
+            backface_culled,
+            singular,
             point,
             contexts: Vec::new(),
         },
@@ -1239,13 +1239,13 @@ pub fn hit_test_remote_frame(
     let fragment = find_element_fragment(layout_view, pre, owner)?;
     let properties = pre.properties(fragment);
     let to_root = pre.trees.to_root();
-    let backface_culled = pre.trees.backface_culled(&to_root);
-    let singular = pre.trees.singular_transforms(&to_root);
+    let backface_culled = pre.trees.backface_culled();
+    let singular = pre.trees.singular_transforms();
     let local_pt = point_in_state(
         pre,
-        &to_root,
-        &backface_culled,
-        &singular,
+        to_root,
+        backface_culled,
+        singular,
         point,
         properties.contents,
     )?;
@@ -1293,8 +1293,8 @@ fn find_element_fragment<'a>(
 /// element under another's text comes before it. Nothing for the canvas.
 pub fn hit_test_all(layout_view: &BoxFragment, pre: &PrePaint, point: PointF) -> Vec<NodeId> {
     let to_root = pre.trees.to_root();
-    let backface_culled = pre.trees.backface_culled(&to_root);
-    let singular = pre.trees.singular_transforms(&to_root);
+    let backface_culled = pre.trees.backface_culled();
+    let singular = pre.trees.singular_transforms();
 
     /// Active 3D rendering context frame during list-based hit testing.
     struct AllHitsContext3d {
@@ -1420,9 +1420,9 @@ pub fn hit_test_all(layout_view: &BoxFragment, pre: &PrePaint, point: PointF) ->
         cull: None,
         visit: AllHitsVisitor {
             pre,
-            to_root: &to_root,
-            backface_culled: &backface_culled,
-            singular: &singular,
+            to_root,
+            backface_culled,
+            singular,
             point,
             nodes: Vec::new(),
             contexts: Vec::new(),
@@ -1449,15 +1449,15 @@ impl VisualOverflow {
     pub(crate) fn of(artifact: &PaintArtifact, pre: &PrePaint) -> Self {
         let trees = &pre.trees;
         let to_root = trees.to_root();
-        let backface_culled = trees.backface_culled(&to_root);
-        let singular = trees.singular_transforms(&to_root);
+        let backface_culled = trees.backface_culled();
+        let singular = trees.singular_transforms();
         let mut by_element: NodeIdHashMap<Vec<RectF>> = NodeIdHashMap::default();
         for chunk in &artifact.chunks {
             let state = chunk.state;
             if backface_culled[state.transform.0] || singular[state.transform.0] {
                 continue;
             }
-            let clip = clip_bounds(pre, &to_root, state.clip);
+            let clip = clip_bounds(pre, to_root, state.clip);
             // Each filter's reach, as far as its matrix stretches it (as
             // raster invalidation grows what an item touches).
             let reach: f32 = effects(pre, state.effect)
@@ -1474,7 +1474,7 @@ impl VisualOverflow {
                 let Some(client) = item.client else {
                     continue;
                 };
-                let mut rect = bounds_in_document(pre, &to_root, state.transform, item.visual_rect);
+                let mut rect = bounds_in_document(pre, to_root, state.transform, item.visual_rect);
                 if let Some(clip) = clip {
                     rect = rect.intersect(&clip);
                 }
@@ -1510,8 +1510,8 @@ pub(crate) fn occluded(
 ) -> bool {
     let _span = trace_event::trace_event!("LayoutObject::HitTestForOcclusion");
     let to_root = pre.trees.to_root();
-    let backface_culled = pre.trees.backface_culled(&to_root);
-    let singular = pre.trees.singular_transforms(&to_root);
+    let backface_culled = pre.trees.backface_culled();
+    let singular = pre.trees.singular_transforms();
     let target_ctx = pre.trees.transform[target_transform.0].sorting_context_id;
     let mut overflow_seen = NodeIdHashSet::default();
     if target_ctx == 0 {
@@ -1529,7 +1529,7 @@ pub(crate) fn occluded(
                 if effects(pre, found.state.effect).any(|e| pre.trees.effect[e.0].opacity == 0.0) {
                     return false;
                 }
-                let area = match clip_bounds(pre, &to_root, found.state.clip) {
+                let area = match clip_bounds(pre, to_root, found.state.clip) {
                     Some(clip) => rect.intersect(&clip),
                     None => rect,
                 };
@@ -1539,11 +1539,11 @@ pub(crate) fn occluded(
                 let overlaps_area = if shape || area.is_empty() {
                     false
                 } else if let Some(corners) =
-                    in_document(pre, &to_root, found.state.transform, found.rect.rect)
+                    in_document(pre, to_root, found.state.transform, found.rect.rect)
                 {
                     overlaps(corners, area)
                 } else {
-                    !bounds_in_document(pre, &to_root, found.state.transform, found.rect.rect)
+                    !bounds_in_document(pre, to_root, found.state.transform, found.rect.rect)
                         .intersect(&area)
                         .is_empty()
                 };
@@ -1581,7 +1581,7 @@ pub(crate) fn occluded(
             if effects(pre, found.state.effect).any(|e| pre.trees.effect[e.0].opacity == 0.0) {
                 return false;
             }
-            let area = match clip_bounds(pre, &to_root, found.state.clip) {
+            let area = match clip_bounds(pre, to_root, found.state.clip) {
                 Some(clip) => rect.intersect(&clip),
                 None => rect,
             };
@@ -1589,7 +1589,7 @@ pub(crate) fn occluded(
             let mut overlap_poly: Option<Vec<PointF>> = None;
             if !shape && !area.is_empty() {
                 if let Some(corners) =
-                    in_document(pre, &to_root, found.state.transform, found.rect.rect)
+                    in_document(pre, to_root, found.state.transform, found.rect.rect)
                 {
                     if overlaps(corners, area) {
                         let clipped = clip_polygon_to_rect(&corners, area);
@@ -1599,7 +1599,7 @@ pub(crate) fn occluded(
                     }
                 } else {
                     let inter =
-                        bounds_in_document(pre, &to_root, found.state.transform, found.rect.rect)
+                        bounds_in_document(pre, to_root, found.state.transform, found.rect.rect)
                             .intersect(&area);
                     if !inter.is_empty() {
                         overlap_poly = Some(rect_corners(inter));
@@ -1627,7 +1627,7 @@ pub(crate) fn occluded(
             let occludes = if cand_ctx == target_ctx {
                 plane_in_front_over_polygon(
                     pre,
-                    &to_root,
+                    to_root,
                     found.state.transform,
                     target_transform,
                     &poly,

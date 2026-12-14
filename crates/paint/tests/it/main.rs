@@ -19,6 +19,7 @@ mod intersection;
 mod layerize;
 mod page;
 mod paint_controller;
+mod property_trees;
 mod raster_invalidation;
 mod stacking;
 mod svg;

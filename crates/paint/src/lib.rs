@@ -693,6 +693,7 @@ fn pre_paint_tree(
     pre.empty_unused();
     pre.scroll_in_place(scroll, child_frames);
     pre.sticky_in_place(sticky);
+    pre.trees.update_transforms();
     // What it gave is what a pre-paint from scratch gives, but for the ids,
     // and it holds the nodes and records that one does.
     #[cfg(debug_assertions)]
@@ -726,6 +727,15 @@ fn pre_paint_tree(
         );
     }
     pre
+}
+
+/// Puts `matrix` on `node`, saying whether that changed its bits: the
+/// transform cache compares the bits its matrices were worked out from.
+fn replace_matrix(trees: &mut PropertyTrees, node: TransformNodeId, matrix: Transform) -> bool {
+    let slot = &mut trees.transform[node.0].matrix;
+    let changed = slot.0.map(f64::to_bits) != matrix.0.map(f64::to_bits);
+    *slot = matrix;
+    changed
 }
 
 impl PrePaint {
@@ -1022,13 +1032,20 @@ impl PrePaint {
     /// are other matrices.
     pub fn unscrolled(&self, composited: &NodeIdHashSet) -> PrePaint {
         let mut trees = self.trees.clone();
+        // Whether a matrix changed: at the scroll origin, and with no
+        // sticky box moved, none does, and the transform cache the trees
+        // were cloned with is still theirs.
+        let mut moved = false;
         for (_, node) in self.trees.scroll_nodes() {
             // At the scroll origin: the compositor's position, from the
             // scrollable overflow's left and top, takes the offset and the
             // origin.
             if composited.contains(&node.element) {
-                trees.transform[node.scroll_translation.0].matrix =
-                    Transform::translate(f64::from(node.origin.x), f64::from(node.origin.y));
+                moved |= replace_matrix(
+                    &mut trees,
+                    node.scroll_translation,
+                    Transform::translate(f64::from(node.origin.x), f64::from(node.origin.y)),
+                );
             }
         }
         // The sticky boxes the compositor moves as their scrollports
@@ -1047,8 +1064,11 @@ impl PrePaint {
             .enumerate()
         {
             if sticky {
-                trees.transform[index].matrix = Transform::IDENTITY;
+                moved |= replace_matrix(&mut trees, TransformNodeId(index), Transform::IDENTITY);
             }
+        }
+        if moved {
+            trees.update_transforms();
         }
         let child_frames = self
             .child_frames
@@ -1171,10 +1191,7 @@ impl PrePaint {
     /// and the scroll nodes. For debug builds' checks.
     pub fn assert_resolves_as(&self, other: &PrePaint) {
         let (to_root, other_to_root) = (self.trees.to_root(), other.trees.to_root());
-        let (culled, other_culled) = (
-            self.trees.backface_culled(&to_root),
-            other.trees.backface_culled(&other_to_root),
-        );
+        let (culled, other_culled) = (self.trees.backface_culled(), other.trees.backface_culled());
         assert_eq!(self.records.len(), other.records.len(), "fragments");
         assert_eq!(
             self.out_of_flow_effects.len(),
@@ -1209,20 +1226,20 @@ impl PrePaint {
             check_ctx(properties.local.transform, theirs.local.transform);
             check_ctx(properties.contents.transform, theirs.contents.transform);
             assert_eq!(
-                self.resolve(&to_root, &culled, properties.local),
-                other.resolve(&other_to_root, &other_culled, theirs.local)
+                self.resolve(to_root, culled, properties.local),
+                other.resolve(other_to_root, other_culled, theirs.local)
             );
             assert_eq!(
-                self.resolve(&to_root, &culled, properties.contents),
-                other.resolve(&other_to_root, &other_culled, theirs.contents)
+                self.resolve(to_root, culled, properties.contents),
+                other.resolve(other_to_root, other_culled, theirs.contents)
             );
             assert_eq!(
                 properties
                     .scroll
-                    .map(|s| self.resolve_scroll(&to_root, &culled, s)),
+                    .map(|s| self.resolve_scroll(to_root, culled, s)),
                 theirs
                     .scroll
-                    .map(|s| other.resolve_scroll(&other_to_root, &other_culled, s))
+                    .map(|s| other.resolve_scroll(other_to_root, other_culled, s))
             );
         }
         assert_eq!(
@@ -1232,8 +1249,8 @@ impl PrePaint {
         );
         for (node, state) in self.svg_states.iter() {
             assert_eq!(
-                self.resolve(&to_root, &culled, *state),
-                other.resolve(&other_to_root, &other_culled, other.svg_states[node])
+                self.resolve(to_root, culled, *state),
+                other.resolve(other_to_root, other_culled, other.svg_states[node])
             );
         }
         assert_eq!(
@@ -1246,12 +1263,12 @@ impl PrePaint {
             assert_eq!(frame.viewport_scroll, theirs.viewport_scroll);
             assert_eq!(frame.document_size, theirs.document_size);
             assert_eq!(
-                self.resolve(&to_root, &culled, frame.state),
-                other.resolve(&other_to_root, &other_culled, theirs.state)
+                self.resolve(to_root, culled, frame.state),
+                other.resolve(other_to_root, other_culled, theirs.state)
             );
             assert_eq!(
-                self.resolve_scroll(&to_root, &culled, frame.scroll),
-                other.resolve_scroll(&other_to_root, &other_culled, theirs.scroll)
+                self.resolve_scroll(to_root, culled, frame.scroll),
+                other.resolve_scroll(other_to_root, other_culled, theirs.scroll)
             );
         }
         let scrolls = |pre: &PrePaint, to_root: &[Transform], culled: &[bool]| {
@@ -1261,8 +1278,8 @@ impl PrePaint {
                 .collect::<std::collections::BTreeSet<_>>()
         };
         assert_eq!(
-            scrolls(self, &to_root, &culled),
-            scrolls(other, &other_to_root, &other_culled),
+            scrolls(self, to_root, culled),
+            scrolls(other, other_to_root, other_culled),
             "scroll nodes"
         );
     }
@@ -5651,9 +5668,8 @@ pub(crate) fn chunks_to_display_list(
 ) -> DisplayItemList {
     let to_layer_4x4 = space.to_layer_4x4(trees);
     let to_layer = |transform: TransformNodeId| project_2d_affine(&to_layer_4x4(transform));
-    let to_root = trees.to_root();
-    let backface_culled = trees.backface_culled(&to_root);
-    let singular = trees.singular_transforms(&to_root);
+    let backface_culled = trees.backface_culled();
+    let singular = trees.singular_transforms();
     let outside = trees.clip_chain(space.clip).len();
     let handed = trees.effect_chain(space.effect).len();
     // The clips `clips` (inside the layer's), each in its space.

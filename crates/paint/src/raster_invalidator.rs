@@ -151,7 +151,7 @@ impl PaintedLayer {
         let mut chunks = Vec::new();
         let mut items = Vec::new();
         let to_root = trees.to_root();
-        let backface_culled = trees.backface_culled(&to_root);
+        let backface_culled = trees.backface_culled();
         let from_root = to_root[space.transform.0]
             .inverse_2d_projection()
             .unwrap_or(Transform::IDENTITY);

@@ -313,8 +313,8 @@ struct Mapper<'a> {
     document: NodeId,
     viewport: SizeF,
     implicit: ImplicitRoot,
-    to_root: Vec<gfx::Transform>,
-    backface_culled: Vec<bool>,
+    to_root: &'a [gfx::Transform],
+    backface_culled: &'a [bool],
     /// The clips that are scroll containers' (the viewports of child
     /// frames' too): what a scroll margin grows.
     scroll_clips: HashSet<ClipNodeId>,
@@ -323,7 +323,7 @@ struct Mapper<'a> {
 impl<'a> Mapper<'a> {
     fn new(pre: &'a PrePaint, document: NodeId, viewport: SizeF) -> Self {
         let to_root = pre.trees.to_root();
-        let backface_culled = pre.trees.backface_culled(&to_root);
+        let backface_culled = pre.trees.backface_culled();
         Self {
             pre,
             document,
