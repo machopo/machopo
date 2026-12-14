@@ -191,6 +191,25 @@ client-hints/accept-ch.wildcard.https.sub.html
 client-hints/accept-ch-malformed-header.https.html
 client-hints/accept-ch/non-secure.http.html
 client-hints/sandbox/iframe.https.html
+# W3C Beacon API (`navigator.sendBeacon()`): all `beacon/` tests except
+# `beacon/headers/header-content-type-and-body.html` (which polls
+# `performance.getEntriesByName` and requires Resource Timing; all six
+# `BodyInit` Content-Type and body combinations are covered in `shell`).
+beacon/beacon-basic.https.window.js
+beacon/beacon-cors.https.window.js
+beacon/beacon-navigate.https.window.js
+beacon/beacon-redirect.https.window.js
+beacon/beacon-url-encoding-euc-kr.https.html
+beacon/idlharness.any.js
+beacon/headers/header-origin-same-origin.html
+beacon/headers/header-referrer-no-referrer-when-downgrade.https.html
+beacon/headers/header-referrer-no-referrer.html
+beacon/headers/header-referrer-origin-when-cross-origin.html
+beacon/headers/header-referrer-origin.html
+beacon/headers/header-referrer-same-origin.html
+beacon/headers/header-referrer-strict-origin-when-cross-origin.https.html
+beacon/headers/header-referrer-strict-origin.https.html
+beacon/headers/header-referrer-unsafe-url.https.html
 # `SharedArrayBuffer`s posted within an agent cluster and across one.
 html/infrastructure/safe-passing-of-structured-data/shared-array-buffers/
 # The base URL of an `about:blank` or srcdoc document: its creator's, its

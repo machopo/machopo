@@ -1598,6 +1598,12 @@ pub trait ScriptEngine: ParserHost {
     /// flight.
     fn fetch_response(&mut self, id: u64, response: Result<crate::FetchedResponse, ()>) -> bool;
 
+    /// Releases any per-context 64 KiB keepalive payload quota reserved for
+    /// fetch or beacon `id` once its network load finishes, fails, or cancels.
+    fn fetch_keepalive_finished(&mut self, id: u64) {
+        let _ = id;
+    }
+
     /// Response headers arrived for an active streaming `XMLHttpRequest`
     /// numbered `id`, delivered in its owning window's realm with a microtask
     /// checkpoint. Returns whether an active XHR matched `id`.
@@ -2411,6 +2417,12 @@ pub trait WorkerEngine {
     /// error), in a task of its own: its promise settled, a microtask
     /// checkpoint after. Nothing if it was aborted.
     fn fetch_response(&mut self, id: u64, response: Result<crate::FetchedResponse, ()>);
+
+    /// Releases any per-context 64 KiB keepalive payload quota reserved for
+    /// worker fetch `id` once its network load finishes, fails, or cancels.
+    fn fetch_keepalive_finished(&mut self, id: u64) {
+        let _ = id;
+    }
 
     /// Response headers arrived for an active streaming `XMLHttpRequest`
     /// numbered `id` in this worker global.

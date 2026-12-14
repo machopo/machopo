@@ -17,14 +17,19 @@ use std::sync::Arc;
 
 use dom::{
     EventTargetImpl, ExecutionContext, FetchHostRequest, FetchRecord, FetchRequest, GlobalRoot,
-    HeadersGuard, NodeId, ObjectRef, RequestCredentials, RequestRedirect, ResponseData,
-    ResponseType, Window, WorkerGlobalScope,
+    HeadersGuard, Navigator, NodeId, ObjectRef, RequestCache, RequestCredentials, RequestMode,
+    RequestRedirect, ResponseData, ResponseType, Window, WorkerGlobalScope,
 };
 use elise::{Gc, Persistent};
 use protocol::header_list;
-use protocol::network::{CredentialsMode, ResponseTainting, cors_filtered_headers};
+use protocol::network::{
+    CredentialsMode, ResponseTainting, cors_filtered_headers, is_cors_safelisted_request_header,
+};
 
-use crate::typed::{FetchRequestInitTaken, FetchStartOutcome, OpFront, RequestInput, ScriptHost};
+use crate::body::ExtractedBody;
+use crate::typed::{
+    BodyArg, FetchRequestInitTaken, FetchStartOutcome, OpFront, RequestInput, ScriptHost,
+};
 use crate::{ApiCx, ApiError};
 
 /// Pull-driven outcome shared by streaming `Blob` and `fetch()` response reads.
@@ -185,6 +190,20 @@ fn start<'gc, O: OpFront>(
         // A scheme fetch doesn't load.
         _ => return reject(failed_to_fetch(), moved_input),
     }
+    // Fetch §4.5: keepalive requests share a per-ExecutionContext 64 KiB
+    // in-flight payload quota with `navigator.sendBeacon()`.
+    let keepalive_bytes = if data.keepalive {
+        let bytes = data.body.as_ref().map_or(0, dom::BodyData::len);
+        if !cx.can_reserve_keepalive_bytes(context, bytes) {
+            return reject(
+                ApiError::type_error("Failed to fetch: keepalive request exceeds 64 KiB quota."),
+                moved_input,
+            );
+        }
+        bytes
+    } else {
+        0
+    };
     let disturb_request = data.body.is_some().then(|| Persistent::new(cx.gc, request));
     // Headers of one name go as one, their values joined, in the name's
     // first case (Blink's `FetchHeaderList` does the same for the network).
@@ -215,6 +234,11 @@ fn start<'gc, O: OpFront>(
     };
     let promise = cx.new_promise_number();
     let record = cx.add_fetch(context, signal, promise, data.redirect, data.credentials);
+    let fetch_id = cx.fetch_state(record).id;
+    if data.keepalive {
+        let reserved = cx.try_reserve_keepalive_bytes(context, fetch_id, keepalive_bytes);
+        debug_assert!(reserved, "quota checked immediately above");
+    }
     // (Making the `Request` moved the input's body: script can't reach
     // this one.)
     // For Window clients, snapshot the active document's referrer policy now
@@ -230,7 +254,7 @@ fn start<'gc, O: OpFront>(
         data.referrer_policy
     };
     cx.request_fetch(FetchHostRequest::Start(FetchRequest {
-        id: cx.fetch_state(record).id,
+        id: fetch_id,
         document,
         url: data.url,
         method: data.method,
@@ -246,12 +270,119 @@ fn start<'gc, O: OpFront>(
         keepalive: data.keepalive,
         use_cors_preflight: false,
         is_xhr: false,
+        is_beacon: false,
     }));
     Ok(FetchStartOutcome {
         result: Ok(promise),
         moved_input,
         disturb_request,
     })
+}
+
+/// W3C Beacon `navigator.sendBeacon(url, data?)` (Blink's
+/// `NavigatorBeacon::SendBeaconImpl`): parses `url` in UTF-8 against the
+/// document's API base URL (`http:`/`https:` only), rejects `ReadableStream`,
+/// checks the shared 64 KiB `ExecutionContext` keepalive quota, and queues a
+/// fire-and-forget keepalive `POST` with `credentials: include` (`no-cors`
+/// unless `Content-Type` is not CORS-safelisted).
+pub(crate) fn send_beacon<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Navigator>,
+    url: &str,
+    data: Option<&BodyArg<O::Node>>,
+) -> Result<bool, ApiError> {
+    let window = cx
+        .navigator_window(this)
+        .expect("sendBeacon is exposed on Window Navigator");
+    let context = cx.window_context(window);
+    let document = cx.window_document(window);
+    let base = cx.context_base_url(context);
+    // W3C Beacon §3.1 step 3: always parse in UTF-8 (never the document's
+    // encoding).
+    let parsed = url::Url::options()
+        .base_url(base.as_ref())
+        .parse(url)
+        .map_err(|_| {
+            ApiError::type_error(
+                "Failed to execute 'sendBeacon' on 'Navigator': The URL argument is ill-formed or unsupported.",
+            )
+        })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ApiError::type_error(
+            "Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).",
+        ));
+    }
+
+    let mut mode = RequestMode::NoCors;
+    let mut headers = Vec::new();
+    let (body, transmitted_bytes) = if let Some(body_arg) = data {
+        match crate::body::extract(op, cx, body_arg) {
+            ExtractedBody::Stream => {
+                return Err(ApiError::type_error(
+                    "Failed to execute 'sendBeacon' on 'Navigator': sendBeacon() with a Stream body is not supported.",
+                ));
+            }
+            ExtractedBody::Static(body_data, content_type) => {
+                if matches!(body_data, dom::BodyData::Broken) {
+                    return Ok(false);
+                }
+                let bytes = body_data.len();
+                if let Some(ct) = content_type {
+                    if !is_cors_safelisted_request_header("content-type", &ct) {
+                        mode = RequestMode::Cors;
+                    }
+                    headers.push(("Content-Type".to_owned(), ct));
+                }
+                (Some(body_data), bytes)
+            }
+        }
+    } else {
+        (None, 0)
+    };
+
+    if cx.is_discarded(document) {
+        return Ok(false);
+    }
+
+    let fetch_id = cx.new_promise_number();
+    if !cx.try_reserve_keepalive_bytes(context, fetch_id, transmitted_bytes) {
+        return Ok(false);
+    }
+
+    let origin = crate::frame::origin(cx, document);
+    let is_tuple_origin = origin.as_ref().is_some_and(url::Origin::is_tuple);
+    let initiator = match origin {
+        Some(origin) if origin.is_tuple() => origin.ascii_serialization(),
+        _ => "null".to_owned(),
+    };
+    let referrer = if is_tuple_origin {
+        document_referrer_url(cx, document)
+    } else {
+        None
+    };
+    let referrer_policy = cx.context_referrer_policy(context).effective();
+
+    cx.request_fetch(FetchHostRequest::Start(FetchRequest {
+        id: fetch_id,
+        document: Some(cx.node_id(document)),
+        url: parsed.into(),
+        method: "POST".to_owned(),
+        headers,
+        body,
+        mode,
+        credentials: RequestCredentials::Include,
+        redirect: RequestRedirect::Follow,
+        cache: RequestCache::Default,
+        initiator,
+        referrer,
+        referrer_policy,
+        keepalive: true,
+        use_cors_preflight: false,
+        is_xhr: false,
+        is_beacon: true,
+    }));
+    Ok(true)
 }
 
 /// Resolves a Window document's HTTP(S) referrer source URL (W3C Referrer
@@ -313,6 +444,7 @@ pub(crate) fn abort_fetch<H: ScriptHost>(
             return None;
         }
         let state = cx.fetch_state(record);
+        cx.release_keepalive_bytes(cx.fetch_context(record), state.id);
         cx.request_fetch(FetchHostRequest::Cancel(state.id));
         Some(state.promise)
     });
@@ -348,10 +480,18 @@ pub fn did_receive_response<H: ScriptHost>(
         let state = cx.fetch_state(record);
         let signal = cx.fetch_signal(record);
         let Ok(response) = response else {
+            cx.release_keepalive_bytes(context, id);
             return Some((state.promise, None));
         };
         let (response, stream_id) =
             make_response(cx, context, state.redirect, state.credentials, response);
+        // Release keepalive quota immediately when no streaming response body
+        // remains open (inline, null-body, or opaque responses); streaming
+        // responses release on `ResourceComplete` or stream cancellation
+        // (Fetch §4.5 `done` flag).
+        if stream_id.is_none() {
+            cx.release_keepalive_bytes(context, id);
+        }
         if cx.with_response_data(response, |data| {
             matches!(data.response_type, ResponseType::Basic | ResponseType::Cors)
         }) {

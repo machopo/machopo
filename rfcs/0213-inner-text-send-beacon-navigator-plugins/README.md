@@ -172,6 +172,12 @@
 4. **`sendBeacon()` 網路管線與 64 KiB 配額（`4A`）**：複用既有 `FetchHostRequest::Start`／`RendererHostMsg::FetchResource`（`keepalive: true`、零新 IPC 訊息），於 `dom::ExecutionContext` 實作 `sendBeacon()` 與 `fetch(..., { keepalive: true })` 共用的 64 KiB（`65_536` bytes）in-flight 配額記帳與回應扣回，並在呼叫返回前立即沖刷送出以確保緊接 `iframe.remove()` 或卸載時由 Browser 保活送完（不選 4B／4C）。
 5. **分階段切分（`5A`）**：分三階段——第 1 階段 `NavigatorPlugins`、第 2 階段 `sendBeacon()`＋64 KiB 配額、第 3 階段 `innerText`／`outerText`＋`about:demo`／情境與文件收尾；每階段獨立驗證與 mutation test 並停下審核（不選 5B／5C）。
 
+第 2 階段細部實作決定（2026-12-14 逐條確認）：
+
+6. **WPT `header-content-type-and-body.html` 與 Resource Timing（`2-1A`）**：維持「沒有 Resource Timing」為獨立議題，本階段不為單一 WPT 撰寫半套只報 `beacon` 的 `PerformanceResourceTiming`；`beacon/` 其餘測試全部納管，`header-content-type-and-body.html` 暫不納管（待未來 Resource Timing RFC 一併補齊），同時在 `crates/dom_js` 與 `crates/shell` 整合測試直接覆蓋 6 種 `BodyInit` 的 `Content-Type` 與 body 傳送（不選 2-1B）。
+7. **Keepalive 64 KiB 配額釋放時機（`2-2A`）**：嚴格對齊 Fetch §4.5 `done` 旗標（process response end-of-body）與 Chromium `ResourceFetcher::DidFinishLoading`，在 `ExecutionContext` 以 `fetch_id -> usize` 記帳，直到整筆載入真正結束（串流 `fetch()` 於 `ResourceComplete`／取消／錯誤／`AbortSignal` 中止，非串流 `sendBeacon()` 於 `ResourceLoaded` 完成或失敗）才扣回額度，讓 `fetch/api/request/request-keepalive-quota.html` 全數轉綠並移除 `.ini`（不選 2-2B）。
+8. **`sendBeacon()` 回應傳輸模式與 DevTools 類型（`2-3A`）**：在內部 `dom::FetchRequest`／`dom::SentFetch` 新增 `is_beacon: bool`（零新 IPC 訊息），`renderer` 設 `stream_response = false` 走非串流單一 `ResourceLoaded` 釋放配額並丟棄回應，DevTools `NetworkAgent` 標記資源類型為 `"Ping"`，並維持透過 `sent_fetches` 納入 `requests_in_flight`（不選 2-3B）。
+
 ## 待決定
 
 無（核心設計已全數確認；各階段實作細節若有跨模組取捨再於該階段開始前確認）。

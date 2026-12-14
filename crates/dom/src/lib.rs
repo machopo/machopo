@@ -195,9 +195,10 @@ pub use eventsource::{
 };
 pub use execution_context::ExecutionContext;
 pub use fetch::{
-    FetchHostRequest, FetchRecord, FetchRequest, FetchState, Referrer, ReferrerPolicy, Request,
-    RequestCache, RequestCredentials, RequestData, RequestMode, RequestPriority, RequestRedirect,
-    Response, ResponseData, ResponseType, SentFetch, SentImage, SentScript,
+    FetchHostRequest, FetchRecord, FetchRequest, FetchState, MAX_KEEPALIVE_BYTES, Referrer,
+    ReferrerPolicy, Request, RequestCache, RequestCredentials, RequestData, RequestMode,
+    RequestPriority, RequestRedirect, Response, ResponseData, ResponseType, SentFetch, SentImage,
+    SentScript,
 };
 pub use file_reader::{
     FileReaderData, FileReaderResult, FileReaderState, ProgressEventData, ReadAs, ReadStep,

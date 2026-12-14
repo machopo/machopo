@@ -800,7 +800,7 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/renderer/src/render_thread.rs": 12,
     "crates/renderer/src/render_thread/css_agent.rs": 1,
     "crates/renderer/src/render_thread/devtools.rs": 4,
-    "crates/renderer/src/render_thread/documents.rs": 66,
+    "crates/renderer/src/render_thread/documents.rs": 65,
     "crates/renderer/src/render_thread/dom_agent.rs": 1,
     "crates/renderer/src/render_thread/log_agent.rs": 1,
     "crates/renderer/src/render_thread/network_agent.rs": 1,

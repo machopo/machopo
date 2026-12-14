@@ -361,9 +361,11 @@ pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> ResourceReq
     resource.load_flags = cache_load_flags(request.cache);
     resource.keepalive = request.keepalive;
     resource.use_cors_preflight = request.use_cors_preflight;
-    // Both async `fetch()` and async `XMLHttpRequest` use `ipc::data_pipe`
-    // response streaming; synchronous XHR clears this flag before sending.
-    resource.stream_response = true;
+    // Async `fetch()` and async `XMLHttpRequest` use `ipc::data_pipe` response
+    // streaming; beacons ignore the response body and use single-message
+    // completion so no data pipe is allocated, and synchronous XHR clears this
+    // flag before sending.
+    resource.stream_response = !request.is_beacon;
     resource
 }
 
@@ -769,5 +771,36 @@ mod tests {
         );
         assert!(urls.is_revoked(5, &"blob:null/4".parse().unwrap()));
         assert!(!urls.is_revoked(4, &"blob:null/2".parse().unwrap()));
+    }
+
+    #[test]
+    fn beacon_fetch_resource_request_disables_streaming() {
+        let base = dom::FetchRequest {
+            id: 1,
+            document: Some(dom::NodeId::from_raw(1)),
+            url: "https://a.test/beacon".into(),
+            method: "POST".into(),
+            headers: Vec::new(),
+            body: None,
+            mode: dom::RequestMode::NoCors,
+            credentials: dom::RequestCredentials::Include,
+            redirect: dom::RequestRedirect::Follow,
+            cache: dom::RequestCache::Default,
+            initiator: "https://a.test".into(),
+            referrer: None,
+            referrer_policy: dom::ReferrerPolicy::Default,
+            keepalive: true,
+            use_cors_preflight: false,
+            is_xhr: false,
+            is_beacon: true,
+        };
+        let beacon = fetch_resource_request(&base);
+        assert!(!beacon.stream_response);
+        assert!(beacon.keepalive);
+
+        let mut normal = base;
+        normal.is_beacon = false;
+        let fetched = fetch_resource_request(&normal);
+        assert!(fetched.stream_response);
     }
 }

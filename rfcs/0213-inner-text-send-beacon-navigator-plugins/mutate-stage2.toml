@@ -1,0 +1,139 @@
+# Stage 2 mutation test spec (temporary; remove before merging RFC 0213).
+test = ["cargo", "test", "-p", "dom_js", "--test", "it", "send_beacon::"]
+timeout = 300
+
+[[mutant]]
+name = "keepalive_can_reserve_bypass"
+file = "crates/dom/src/fetch.rs"
+from = """        let allowed = budget
+            .total_bytes
+            .checked_add(bytes)
+            .is_some_and(|next| next <= MAX_KEEPALIVE_BYTES);
+        cell.set(budget);
+        allowed"""
+to = """        let _ = (bytes, MAX_KEEPALIVE_BYTES);
+        let allowed = true;
+        cell.set(budget);
+        allowed"""
+
+[[mutant]]
+name = "keepalive_reserve_no_add"
+file = "crates/dom/src/fetch.rs"
+from = """        if allowed {
+            // `allowed` checked `total_bytes + bytes <= MAX_KEEPALIVE_BYTES`.
+            budget.total_bytes = budget.total_bytes.saturating_add(bytes);"""
+to = """        if allowed {
+            // mutant: skip accumulating reserved bytes.
+            let _ = bytes;"""
+
+[[mutant]]
+name = "keepalive_release_no_sub"
+file = "crates/dom/src/fetch.rs"
+from = """        let released = if let Some(bytes) = budget.inflight.remove(&fetch_id) {
+            budget.total_bytes = budget.total_bytes.saturating_sub(bytes);
+            true"""
+to = """        let released = if let Some(_bytes) = budget.inflight.remove(&fetch_id) {
+            true"""
+
+[[mutant]]
+name = "fetch_keepalive_quota_gate"
+file = "crates/dom_api/src/fetch.rs"
+from = """        if !cx.can_reserve_keepalive_bytes(context, bytes) {
+            return reject("""
+to = """        if false && !cx.can_reserve_keepalive_bytes(context, bytes) {
+            return reject("""
+
+[[mutant]]
+name = "fetch_abort_releases_keepalive"
+file = "crates/dom_api/src/fetch.rs"
+from = """        let state = cx.fetch_state(record);
+        cx.release_keepalive_bytes(cx.fetch_context(record), state.id);
+        cx.request_fetch(FetchHostRequest::Cancel(state.id));"""
+to = """        let state = cx.fetch_state(record);
+        cx.request_fetch(FetchHostRequest::Cancel(state.id));"""
+
+[[mutant]]
+name = "fetch_stream_holds_keepalive"
+file = "crates/dom_api/src/fetch.rs"
+from = """        if stream_id.is_none() {
+            cx.release_keepalive_bytes(context, id);
+        }"""
+to = """        {
+            cx.release_keepalive_bytes(context, id);
+        }"""
+
+[[mutant]]
+name = "send_beacon_scheme_check"
+file = "crates/dom_api/src/fetch.rs"
+from = '    if !matches!(parsed.scheme(), "http" | "https") {'
+to = '    if !matches!(parsed.scheme(), "http" | "https" | "ftp") {'
+
+[[mutant]]
+name = "send_beacon_rejects_stream"
+file = "crates/dom_api/src/fetch.rs"
+from = """            ExtractedBody::Stream => {
+                return Err(ApiError::type_error(
+                    "Failed to execute 'sendBeacon' on 'Navigator': sendBeacon() with a Stream body is not supported.",
+                ));
+            }"""
+to = """            ExtractedBody::Stream => {
+                return Ok(false);
+            }"""
+
+[[mutant]]
+name = "send_beacon_cors_non_safelisted"
+file = "crates/dom_api/src/fetch.rs"
+from = """                    if !is_cors_safelisted_request_header("content-type", &ct) {
+                        mode = RequestMode::Cors;
+                    }"""
+to = """                    if false && !is_cors_safelisted_request_header("content-type", &ct) {
+                        mode = RequestMode::Cors;
+                    }"""
+
+[[mutant]]
+name = "send_beacon_credentials_include"
+file = "crates/dom_api/src/fetch.rs"
+from = """        mode,
+        credentials: RequestCredentials::Include,
+        redirect: RequestRedirect::Follow,"""
+to = """        mode,
+        credentials: RequestCredentials::SameOrigin,
+        redirect: RequestRedirect::Follow,"""
+
+[[mutant]]
+name = "send_beacon_keepalive_flag"
+file = "crates/dom_api/src/fetch.rs"
+from = """        referrer_policy,
+        keepalive: true,
+        use_cors_preflight: false,
+        is_xhr: false,
+        is_beacon: true,"""
+to = """        referrer_policy,
+        keepalive: false,
+        use_cors_preflight: false,
+        is_xhr: false,
+        is_beacon: true,"""
+
+[[mutant]]
+name = "send_beacon_discarded_document"
+file = "crates/dom_api/src/fetch.rs"
+from = """    if cx.is_discarded(document) {
+        return Ok(false);
+    }"""
+to = """    if false && cx.is_discarded(document) {
+        return Ok(false);
+    }"""
+
+[[mutant]]
+name = "beacon_non_streaming_loader"
+file = "crates/renderer/src/loader.rs"
+from = "    resource.stream_response = !request.is_beacon;"
+to = "    resource.stream_response = true;"
+test = ["cargo", "test", "-p", "renderer", "--lib", "beacon_fetch_resource_request_disables_streaming"]
+
+[[mutant]]
+name = "ping_devtools_resource_type"
+file = "crates/renderer/src/render_thread/network_agent.rs"
+from = '            NetworkResourceKind::Ping => "Ping",'
+to = '            NetworkResourceKind::Ping => "Fetch",'
+test = ["cargo", "test", "-p", "renderer", "--lib", "ping_resource_kind_reports_ping_type"]

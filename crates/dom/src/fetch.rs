@@ -7,10 +7,23 @@
 //! once (no streams). Fetch's algorithms are `dom_api`'s.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 
 use elise::{Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member};
 
 use crate::{Cx, EventTargetImpl, Headers, sites};
+
+/// Fetch §4.5 / W3C Beacon per-context in-flight keepalive payload limit
+/// (64 KiB, Blink's `ResourceFetcher::kDefaultKeepaliveBytesLimit`).
+pub const MAX_KEEPALIVE_BYTES: usize = 65_536;
+
+/// Per-[`crate::ExecutionContext`] in-flight keepalive byte accounting shared
+/// by `fetch(..., { keepalive: true })` and `navigator.sendBeacon()`.
+#[derive(Default)]
+pub(crate) struct KeepaliveBudget {
+    total_bytes: usize,
+    inflight: HashMap<u64, usize>,
+}
 
 /// Fetch's response type (`Response.type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -252,6 +265,10 @@ pub struct FetchRequest {
     /// response delivery and reports DevTools resource type `"XHR"` while
     /// keeping `Sec-Fetch-Dest: empty`).
     pub is_xhr: bool,
+    /// True when originated by `navigator.sendBeacon()` (fire-and-forget
+    /// keepalive `POST` using non-streaming completion and DevTools resource
+    /// type `"Ping"` while keeping `Sec-Fetch-Dest: empty`).
+    pub is_beacon: bool,
 }
 
 /// What the host is to do with `fetch()`'s requests, in order: the DOM's
@@ -272,7 +289,9 @@ pub struct SentFetch {
     pub fetch: u64,
     pub document: crate::NodeId,
     pub url: String,
+    pub keepalive: bool,
     pub is_xhr: bool,
+    pub is_beacon: bool,
 }
 
 impl crate::Dom {
@@ -626,6 +645,91 @@ impl<'gc> Cx<'_, 'gc> {
         fetches.remove(self.gc, index);
         self.remove_fetch_abort_algorithm(self.fetch_signal(record), record);
         true
+    }
+
+    /// Returns whether `context` can reserve `bytes` within the shared 64 KiB
+    /// keepalive payload budget without mutating it. Zero-byte payloads always
+    /// fit even when the budget is already full (Fetch §4.5 / W3C Beacon).
+    pub fn can_reserve_keepalive_bytes(
+        &self,
+        context: Gc<'gc, crate::ExecutionContext>,
+        bytes: u64,
+    ) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let Ok(bytes) = usize::try_from(bytes) else {
+            return false;
+        };
+        let cell = &*context.into_ref().keepalive_budget;
+        let budget = cell.take();
+        let allowed = budget
+            .total_bytes
+            .checked_add(bytes)
+            .is_some_and(|next| next <= MAX_KEEPALIVE_BYTES);
+        cell.set(budget);
+        allowed
+    }
+
+    /// Reserves `bytes` against `context`'s shared 64 KiB keepalive budget
+    /// under `fetch_id`, returning `false` without mutating state if the quota
+    /// would be exceeded. Zero-byte payloads always succeed without inserting
+    /// an entry.
+    pub fn try_reserve_keepalive_bytes(
+        &self,
+        context: Gc<'gc, crate::ExecutionContext>,
+        fetch_id: u64,
+        bytes: u64,
+    ) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let Ok(bytes) = usize::try_from(bytes) else {
+            return false;
+        };
+        let cell = &*context.into_ref().keepalive_budget;
+        let mut budget = cell.take();
+        let allowed = budget
+            .total_bytes
+            .checked_add(bytes)
+            .is_some_and(|next| next <= MAX_KEEPALIVE_BYTES);
+        if allowed {
+            // `allowed` checked `total_bytes + bytes <= MAX_KEEPALIVE_BYTES`.
+            budget.total_bytes = budget.total_bytes.saturating_add(bytes);
+            if let Some(prev) = budget.inflight.insert(fetch_id, bytes) {
+                budget.total_bytes = budget.total_bytes.saturating_sub(prev);
+            }
+        }
+        cell.set(budget);
+        allowed
+    }
+
+    /// Releases any in-flight keepalive bytes reserved under `fetch_id` in
+    /// `context` (idempotent). Returns `true` if a reservation existed.
+    pub fn release_keepalive_bytes(
+        &self,
+        context: Gc<'gc, crate::ExecutionContext>,
+        fetch_id: u64,
+    ) -> bool {
+        let cell = &*context.into_ref().keepalive_budget;
+        let mut budget = cell.take();
+        let released = if let Some(bytes) = budget.inflight.remove(&fetch_id) {
+            budget.total_bytes = budget.total_bytes.saturating_sub(bytes);
+            true
+        } else {
+            false
+        };
+        cell.set(budget);
+        released
+    }
+
+    /// Current total in-flight keepalive bytes reserved in `context`.
+    pub fn inflight_keepalive_bytes(&self, context: Gc<'gc, crate::ExecutionContext>) -> usize {
+        let cell = &*context.into_ref().keepalive_budget;
+        let budget = cell.take();
+        let total = budget.total_bytes;
+        cell.set(budget);
+        total
     }
 
     /// A request for the host (`FetchHostRequest`), queued.

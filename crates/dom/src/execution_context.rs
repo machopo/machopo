@@ -64,6 +64,9 @@ pub struct ExecutionContext {
     pub(crate) message_ports: Member<HeapVector<crate::EventTargetImpl>>,
     /// Its `fetch()`s in flight (`fetch`), in the order made.
     pub(crate) fetches: Member<HeapVector<crate::FetchRecord>>,
+    /// Shared 64 KiB in-flight keepalive payload budget (`fetch(..., {
+    /// keepalive: true })` and `navigator.sendBeacon()`). Taken and put back.
+    pub(crate) keepalive_budget: LocalExternal<Cell<crate::fetch::KeepaliveBudget>>,
     /// Its `Worker`s not terminated (`worker`): alive till then, as their
     /// workers run till then (Chrome's `DedicatedWorker::
     /// HasPendingActivity`), found by their workers' numbers.
@@ -134,6 +137,9 @@ impl<'gc> Cx<'_, 'gc> {
                 posted_messages: None,
                 message_ports: None,
                 fetches: None,
+                keepalive_budget: LocalExternal::new(Cell::new(
+                    crate::fetch::KeepaliveBudget::default(),
+                )),
                 workers: None,
                 xhrs: None,
                 websockets: None,

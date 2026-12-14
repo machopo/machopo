@@ -593,7 +593,9 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
                             fetch: request.id,
                             document,
                             url: request.url,
+                            keepalive: request.keepalive,
                             is_xhr: request.is_xhr,
+                            is_beacon: request.is_beacon,
                         },
                     );
                 }

@@ -937,3 +937,146 @@ fn streaming_fetch_chunked_byob_cancel_abort_truncated_and_worker() {
         "AbortController.abort() should close the server socket"
     );
 }
+
+/// End-to-end `navigator.sendBeacon()` over a real HTTP server: verifies all
+/// six `BodyInit` variants' `Content-Type` headers and body bytes, plus
+/// immediate `iframe.remove()` survival across a 307 redirect.
+#[test]
+fn send_beacon_all_body_types_and_iframe_removal_with_redirect() {
+    let server = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                page(
+                    r#"
+                    const ab = new ArrayBuffer(6);
+                    new Uint8Array(ab).set([0x31, 0, 0x32, 0, 0x33, 0]);
+                    const u8 = new Uint8Array([9, 8, 7]);
+                    const fd = new FormData();
+                    fd.append('field', new Blob(['hi']));
+                    const sp = new URLSearchParams('k1=v1&k2=v2');
+
+                    log.push(
+                        navigator.sendBeacon('/b-empty'),
+                        navigator.sendBeacon('/b-str', 'hi!'),
+                        navigator.sendBeacon('/b-ab', ab),
+                        navigator.sendBeacon('/b-view', u8),
+                        navigator.sendBeacon('/b-blob', new Blob(['123'], { type: 'text/plain' })),
+                        navigator.sendBeacon('/b-fd', fd),
+                        navigator.sendBeacon('/b-sp', sp),
+                    );
+
+                    // Immediate iframe.remove() after sendBeacon() across a 307 redirect.
+                    const iframe = document.createElement('iframe');
+                    document.documentElement.appendChild(iframe);
+                    log.push(iframe.contentWindow.navigator.sendBeacon('/b-redir', 'survived'));
+                    iframe.remove();
+
+                    // Keep the headless browser's NetworkContext alive until all
+                    // eight beacons (including the detached 307 redirect hop) have
+                    // completed on the server and applied their marker cookies.
+                    const markers = ['b0=1', 'b1=1', 'b2=1', 'b3=1', 'b4=1', 'b5=1', 'b6=1', 'b7=1'];
+                    while (!markers.every(m => document.cookie.includes(m))) {
+                        await new Promise(resolve => setTimeout(resolve, 15));
+                    }
+                    "#,
+                ),
+            ),
+        ),
+        (
+            "/b-empty",
+            Route::ok("text/plain", "ok").with_header("Set-Cookie", "b0=1; Path=/"),
+        ),
+        (
+            "/b-str",
+            Route::ok("text/plain", "ok").with_header("Set-Cookie", "b1=1; Path=/"),
+        ),
+        (
+            "/b-ab",
+            Route::ok("text/plain", "ok").with_header("Set-Cookie", "b2=1; Path=/"),
+        ),
+        (
+            "/b-view",
+            Route::ok("text/plain", "ok").with_header("Set-Cookie", "b3=1; Path=/"),
+        ),
+        (
+            "/b-blob",
+            Route::ok("text/plain", "ok").with_header("Set-Cookie", "b4=1; Path=/"),
+        ),
+        (
+            "/b-fd",
+            Route::ok("text/plain", "ok").with_header("Set-Cookie", "b5=1; Path=/"),
+        ),
+        (
+            "/b-sp",
+            Route::ok("text/plain", "ok").with_header("Set-Cookie", "b6=1; Path=/"),
+        ),
+        ("/b-redir", Route::redirect(307, "/b-redir-dest")),
+        (
+            "/b-redir-dest",
+            Route::ok("text/plain", "ok").with_header("Set-Cookie", "b7=1; Path=/"),
+        ),
+    ]);
+
+    assert_eq!(
+        report(&server.url("/")),
+        "true / true / true / true / true / true / true / true"
+    );
+
+    let reqs = server.requests();
+    let find = |target: &str| {
+        reqs.iter()
+            .find(|r| r.target == target)
+            .unwrap_or_else(|| panic!("missing request {target}"))
+    };
+
+    let r_empty = find("/b-empty");
+    assert_eq!(r_empty.method, "POST");
+    assert_eq!(r_empty.header("content-type"), None);
+    assert!(r_empty.body.is_empty());
+
+    let r_str = find("/b-str");
+    assert_eq!(r_str.method, "POST");
+    assert_eq!(
+        r_str.header("content-type"),
+        Some("text/plain;charset=UTF-8")
+    );
+    assert_eq!(r_str.body, b"hi!");
+
+    let r_ab = find("/b-ab");
+    assert_eq!(r_ab.header("content-type"), None);
+    assert_eq!(r_ab.body, b"1\x002\x003\x00");
+
+    let r_view = find("/b-view");
+    assert_eq!(r_view.header("content-type"), None);
+    assert_eq!(r_view.body, &[9, 8, 7]);
+
+    let r_blob = find("/b-blob");
+    assert_eq!(r_blob.header("content-type"), Some("text/plain"));
+    assert_eq!(r_blob.body, b"123");
+
+    let r_fd = find("/b-fd");
+    assert!(
+        r_fd.header("content-type")
+            .is_some_and(|v| v.starts_with("multipart/form-data; boundary="))
+    );
+    let fd_body = String::from_utf8_lossy(&r_fd.body);
+    assert!(fd_body.contains("name=\"field\"; filename=\"blob\""));
+    assert!(fd_body.contains("hi"));
+
+    let r_sp = find("/b-sp");
+    assert_eq!(
+        r_sp.header("content-type"),
+        Some("application/x-www-form-urlencoded;charset=UTF-8")
+    );
+    assert_eq!(r_sp.body, b"k1=v1&k2=v2");
+
+    let r_redir = find("/b-redir-dest");
+    assert_eq!(r_redir.method, "POST");
+    assert_eq!(
+        r_redir.header("content-type"),
+        Some("text/plain;charset=UTF-8")
+    );
+    assert_eq!(r_redir.body, b"survived");
+}

@@ -86,6 +86,7 @@ mod scripts;
 mod scrolling;
 mod select;
 mod selections;
+mod send_beacon;
 mod shadow_dom;
 mod shared_memory;
 mod streams;

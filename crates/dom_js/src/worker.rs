@@ -445,6 +445,16 @@ impl WorkerEngine for V8WorkerEngine {
         self.perform_microtask_checkpoint();
     }
 
+    fn fetch_keepalive_finished(&mut self, id: u64) {
+        let Some(global) = self.global.clone() else {
+            return;
+        };
+        self.state().dom.mutate(|cx| {
+            let context = cx.worker_global_context(global.get(cx.gc));
+            cx.release_keepalive_bytes(context, id);
+        });
+    }
+
     fn xhr_response_head(&mut self, id: u64, head: dom_api::XhrResponseHead) {
         let Some(global) = self.global.clone() else {
             return;

@@ -891,6 +891,7 @@ pub(crate) fn send<'gc, O: OpFront>(
         keepalive: false,
         use_cors_preflight: upload_listener,
         is_xhr: true,
+        is_beacon: false,
     };
 
     Ok(Some(SendScript {

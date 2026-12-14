@@ -47,6 +47,7 @@ fn fetch(id: u64) -> FetchHostRequest {
         keepalive: false,
         use_cors_preflight: false,
         is_xhr: false,
+        is_beacon: false,
     })
 }
 

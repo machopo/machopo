@@ -623,6 +623,10 @@ struct ThreadState {
     /// Inline streaming-protocol `fetch()` heads (`body_pipe == None` or null-body
     /// status) awaiting their trailing `ResourceComplete` message.
     inline_fetch_heads: documents::InlineFetchHeads,
+    /// Streaming `keepalive` `fetch()` loads awaiting `ResourceComplete` or
+    /// stream cancellation before releasing their 64 KiB `ExecutionContext`
+    /// quota (`request_id -> fetch_id`).
+    keepalive_fetches: documents::KeepaliveFetches,
     /// Lazy background thread decoding and validating fetched `@font-face`
     /// payloads inside the renderer process.
     font_decoder: Arc<crate::font_decoder::FontDecoder>,
@@ -928,7 +932,10 @@ impl RenderThread {
         );
         let fetch_stream_agents = documents::FetchStreamAgents::default();
         let inline_fetch_heads = documents::InlineFetchHeads::default();
+        let keepalive_fetches = documents::KeepaliveFetches::default();
         let fetch_wake_scheduler = Arc::downgrade(&scheduler);
+        let fetch_cancel_scheduler = Arc::downgrade(&scheduler);
+        let fetch_cancel_keepalive = keepalive_fetches.clone();
         let fetch_cancel_browser = to_browser.clone();
         let fetch_finish_urls = request_urls.clone();
         let fetch_finish_agents = fetch_stream_agents.clone();
@@ -939,6 +946,11 @@ impl RenderThread {
                 }
             }),
             move |request_id| {
+                if let Some(fetch) = fetch_cancel_keepalive.borrow_mut().remove(&request_id)
+                    && let Some(scheduler) = fetch_cancel_scheduler.upgrade()
+                {
+                    scheduler.post_keepalive_finished(fetch);
+                }
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "legacy unhandled send result"
@@ -1007,6 +1019,7 @@ impl RenderThread {
                 fetch_streams,
                 fetch_stream_agents,
                 inline_fetch_heads,
+                keepalive_fetches,
                 font_decoder,
                 web_fonts,
                 workers,
@@ -1534,6 +1547,12 @@ impl RenderThread {
             MainThreadTask::FetchFailed { local_root, fetch } => {
                 if let Some(mut active) = self.active_root(local_root) {
                     active.fetch_went_nowhere(fetch);
+                }
+                true
+            }
+            MainThreadTask::KeepaliveFinished { fetch } => {
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.fetch_keepalive_finished(fetch);
                 }
                 true
             }
@@ -2754,6 +2773,15 @@ impl RenderThread {
                             .inline_fetch_heads
                             .borrow_mut()
                             .remove(&request_id);
+                        if let Some(fetch_id) = self
+                            .thread
+                            .keepalive_fetches
+                            .borrow_mut()
+                            .remove(&request_id)
+                            && let Some(engine) = self.engine.as_mut()
+                        {
+                            engine.fetch_keepalive_finished(fetch_id);
+                        }
                         match crate::fetch_stream::FetchStreamManager::on_complete(
                             &self.thread.fetch_streams,
                             request_id,

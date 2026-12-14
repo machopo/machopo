@@ -154,6 +154,18 @@ pub(crate) struct NetworkAgent {
     log_agent: Rc<LogAgent>,
 }
 
+/// CDP `Network.ResourceType` override for requests sharing
+/// `RequestDestination::Empty` (Blink's `InspectorNetworkAgent`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NetworkResourceKind {
+    /// Derived from `ResourceRequest::destination`.
+    Default,
+    /// `XMLHttpRequest` (`"XHR"`).
+    Xhr,
+    /// `navigator.sendBeacon()` (`"Ping"`).
+    Ping,
+}
+
 impl NetworkAgent {
     pub(crate) fn new(to_browser: BrowserSender, prefix: u64, log_agent: Rc<LogAgent>) -> Self {
         Self {
@@ -222,7 +234,7 @@ impl NetworkAgent {
         &self,
         request_id: u64,
         request: &ResourceRequest,
-        is_xhr: bool,
+        resource_kind: NetworkResourceKind,
         frame: RequestFrame,
         initiator: Option<&Initiator>,
     ) {
@@ -231,10 +243,10 @@ impl NetworkAgent {
             return;
         }
         let id = self.request_id(request_id);
-        let kind = if is_xhr {
-            "XHR"
-        } else {
-            resource_type(request.destination)
+        let kind = match resource_kind {
+            NetworkResourceKind::Xhr => "XHR",
+            NetworkResourceKind::Ping => "Ping",
+            NetworkResourceKind::Default => resource_type(request.destination),
         };
         let loader_id = frame.loader_id;
         let initiator = Initiator::to_json(initiator);
@@ -825,7 +837,7 @@ mod tests {
         let (agent, from) = agent();
         assert!(!agent.enabled());
         let request = ResourceRequest::new("https://a.test/i.png", RequestDestination::Image);
-        agent.will_send(1, &request, false, frame(), None);
+        agent.will_send(1, &request, NetworkResourceKind::Default, frame(), None);
         agent.did_finish(1, &Ok(response("https://a.test/i.png", "image/png", b"x")));
         assert!(sent(&from).is_empty());
         assert!(agent.handle("s", &command("Network.enable", json!({}))));
@@ -848,7 +860,13 @@ mod tests {
             url: "https://a.test/".into(),
             line: 1,
         };
-        agent.will_send(7, &request, false, frame(), Some(&parser));
+        agent.will_send(
+            7,
+            &request,
+            NetworkResourceKind::Default,
+            frame(),
+            Some(&parser),
+        );
         let redirect = RedirectInfo {
             new_url: "https://a.test/t.css".into(),
             new_method: "GET".into(),
@@ -910,7 +928,7 @@ mod tests {
         assert!(sent(&from).is_empty());
 
         let image = ResourceRequest::new("https://a.test/i.png", RequestDestination::Image);
-        agent.will_send(8, &image, false, frame(), None);
+        agent.will_send(8, &image, NetworkResourceKind::Default, frame(), None);
         agent.did_finish(
             8,
             &Ok(response(
@@ -948,7 +966,7 @@ mod tests {
         let mut post = ResourceRequest::new("https://a.test/post", RequestDestination::Empty);
         post.method = "POST".into();
         post.body = Some(b"x=12345".into());
-        agent.will_send(1, &post, false, frame(), None);
+        agent.will_send(1, &post, NetworkResourceKind::Default, frame(), None);
         let told = sent(&from);
         let of = |session: &str| {
             told.iter()
@@ -981,7 +999,7 @@ mod tests {
             ),
             (&json!("net::ERR_CONNECTION_REFUSED"), &json!(false))
         );
-        agent.will_send(2, &post, false, frame(), None);
+        agent.will_send(2, &post, NetworkResourceKind::Default, frame(), None);
         sent(&from);
         agent.did_cancel(2);
         agent.did_cancel(2);
@@ -1128,5 +1146,19 @@ mod tests {
         assert!(next.cache_disabled());
         assert!(next.wants_stacks());
         assert_eq!(next.state("a"), Some(state));
+    }
+
+    #[test]
+    fn ping_resource_kind_reports_ping_type() {
+        let (agent, from) = agent();
+        agent.handle("s", &command("Network.enable", json!({})));
+        sent(&from);
+        let mut ping = ResourceRequest::new("https://a.test/beacon", RequestDestination::Empty);
+        ping.method = "POST".into();
+        ping.keepalive = true;
+        agent.will_send(9, &ping, NetworkResourceKind::Ping, frame(), None);
+        let told = sent(&from);
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].1["params"]["type"], "Ping");
     }
 }

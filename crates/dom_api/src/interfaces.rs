@@ -1558,6 +1558,9 @@ crate::declare! {
         attribute mimeTypes: MimeTypeArray, get = navigator::mime_types;
         attribute pdfViewerEnabled: bool, get = navigator::pdf_viewer_enabled;
         method javaEnabled() -> bool = navigator::java_enabled;
+        // W3C Beacon API (`Navigator.sendBeacon`).
+        #[front]
+        method sendBeacon(url: DomString, data?: NullableBody) -> bool = fetch::send_beacon;
         // HTML's `NavigatorUserActivation`; `[SameObject]`.
         attribute userActivation: UserActivation, get = navigator::user_activation;
         // The other specs' partials Chrome has on the desktop, each

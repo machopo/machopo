@@ -1073,6 +1073,21 @@ impl ScriptEngine for V8Engine {
         true
     }
 
+    fn fetch_keepalive_finished(&mut self, id: u64) {
+        let frames = self.frames_as_made();
+        let dom = &mut self.state().dom;
+        dom.mutate(|cx| {
+            for (_, _, document) in &frames {
+                let Some(window) = cx.window_of(document.get(cx.gc)) else {
+                    continue;
+                };
+                if cx.release_keepalive_bytes(cx.window_context(window), id) {
+                    break;
+                }
+            }
+        });
+    }
+
     fn xhr_response_head(&mut self, id: u64, head: dom_api::XhrResponseHead) -> bool {
         let frames = self.frames_as_made();
         let found = {

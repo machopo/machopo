@@ -960,6 +960,10 @@ impl ActiveRoot<'_> {
         sent.sort_unstable();
         for request_id in sent {
             dom.take_sent_fetch(request_id);
+            self.thread
+                .keepalive_fetches
+                .borrow_mut()
+                .remove(&request_id);
             cancel_request(
                 &self.root.to_browser,
                 &self.root.network_agent,
@@ -4758,6 +4762,7 @@ impl ActiveRoot<'_> {
         if let Some(engine) = self.engine.as_mut()
             && !engine.fetch_response(fetch, Err(()))
         {
+            engine.fetch_keepalive_finished(fetch);
             engine.xhr_response_complete(fetch, false);
         }
         self.send_harness_results();
@@ -4794,6 +4799,12 @@ impl ActiveRoot<'_> {
             let record_for_devtools = self.root.network_agent.enabled();
             let is_null_body = matches!(head.status, 101 | 103 | 204 | 205 | 304);
             let fetched = if !is_null_body && let Some(body_pipe) = body_pipe {
+                if sent.keepalive {
+                    self.thread
+                        .keepalive_fetches
+                        .borrow_mut()
+                        .insert(request_id, sent.fetch);
+                }
                 if record_for_devtools {
                     self.thread
                         .fetch_stream_agents
@@ -4944,6 +4955,15 @@ impl ActiveRoot<'_> {
             self.send_harness_results();
             return;
         };
+        if let Some(fetch_id) = self
+            .thread
+            .keepalive_fetches
+            .borrow_mut()
+            .remove(&request_id)
+            && let Some(engine) = self.engine.as_mut()
+        {
+            engine.fetch_keepalive_finished(fetch_id);
+        }
         if self.thread.fetch_streams.borrow().contains(request_id) {
             if let crate::fetch_stream::FetchCompleteOutcome::Ready(event) =
                 crate::fetch_stream::FetchStreamManager::on_complete(
@@ -5082,6 +5102,10 @@ impl ActiveRoot<'_> {
         for request_id in gone {
             dom.take_sent_fetch(request_id);
             self.thread.xhr_streams.borrow_mut().remove(&request_id);
+            self.thread
+                .keepalive_fetches
+                .borrow_mut()
+                .remove(&request_id);
             cancel_request(
                 &self.root.to_browser,
                 &self.root.network_agent,
@@ -5116,6 +5140,12 @@ impl ActiveRoot<'_> {
             .as_mut()
             .and_then(|engine| engine.dom_mut().take_sent_fetch(request_id))
         {
+            if sent.is_beacon {
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.fetch_keepalive_finished(sent.fetch);
+                }
+                return true;
+            }
             self.fetch_answered(sent.fetch, result);
             return true;
         }
@@ -5411,7 +5441,7 @@ impl ActiveRoot<'_> {
                 self.root.network_agent.will_send(
                     request_id,
                     &request,
-                    false,
+                    super::network_agent::NetworkResourceKind::Default,
                     at,
                     initiator.as_ref(),
                 );
@@ -6400,8 +6430,13 @@ impl RendererLoadSink {
                 loader_id: crate::loader::devtools_loader_id(origin.loader, document),
                 document_url,
             };
-            self.network_agent
-                .will_send(request_id, &request, false, at, initiator.as_ref());
+            self.network_agent.will_send(
+                request_id,
+                &request,
+                super::network_agent::NetworkResourceKind::Default,
+                at,
+                initiator.as_ref(),
+            );
         }
         let loader = origin.loader.map_or(0, |loader| loader.loader);
         self.request_urls.sent_by_sink(request_id, self.local_root);
@@ -6458,6 +6493,10 @@ pub(super) type InlineFetchHeads = std::cell::RefCell<
         Option<(Box<protocol::network::ResponseHead>, protocol::BigBuffer)>,
     >,
 >;
+
+/// Active streaming `keepalive` `fetch()` loads awaiting `ResourceComplete` or
+/// stream cancellation (`request_id -> fetch_id`).
+pub(super) type KeepaliveFetches = Rc<std::cell::RefCell<std::collections::HashMap<u64, u64>>>;
 
 pub(super) fn finish_fetch_stream(
     request_urls: &crate::loader::RequestUrls,
@@ -6548,10 +6587,17 @@ impl dom_api::LoadSink for RendererLoadSink {
                 loader_id: crate::loader::devtools_loader_id(origin.loader, document),
                 document_url,
             };
+            let resource_kind = if request.is_xhr {
+                super::network_agent::NetworkResourceKind::Xhr
+            } else if request.is_beacon {
+                super::network_agent::NetworkResourceKind::Ping
+            } else {
+                super::network_agent::NetworkResourceKind::Default
+            };
             self.network_agent.will_send(
                 request_id,
                 &resource,
-                request.is_xhr,
+                resource_kind,
                 at,
                 initiator.as_ref(),
             );
@@ -6560,16 +6606,22 @@ impl dom_api::LoadSink for RendererLoadSink {
         // none, for a document it gave none.
         let loader = origin.loader.map_or(0, |loader| loader.loader);
         self.request_urls.sent_by_sink(request_id, self.local_root);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_browser.send(RendererHostMsg::FetchResource {
-            request_id,
-            worker: None,
-            loader,
-            request: resource,
-        });
+        if self
+            .to_browser
+            .send(RendererHostMsg::FetchResource {
+                request_id,
+                worker: None,
+                loader,
+                request: resource,
+            })
+            .is_err()
+        {
+            self.request_urls.cancelled(request_id);
+            self.network_agent.did_cancel(request_id);
+            self.scheduler
+                .post_fetch_failed(self.local_root, request.id);
+            return None;
+        }
         Some(request_id)
     }
 
@@ -6620,8 +6672,13 @@ impl dom_api::LoadSink for RendererLoadSink {
                 loader_id: crate::loader::devtools_loader_id(origin.loader, document),
                 document_url,
             };
-            self.network_agent
-                .will_send(devtools_id, &resource, true, at, initiator.as_ref());
+            self.network_agent.will_send(
+                devtools_id,
+                &resource,
+                super::network_agent::NetworkResourceKind::Xhr,
+                at,
+                initiator.as_ref(),
+            );
             true
         } else {
             false

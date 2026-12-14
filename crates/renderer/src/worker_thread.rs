@@ -268,6 +268,9 @@ pub(crate) enum WorkerTask {
     BlobPipeReadable { read_id: u64 },
     /// A pull-driven streaming `fetch()` `ipc::data_pipe` became readable or closed.
     FetchStreamReadable { stream_id: u64 },
+    /// Releases the shared 64 KiB keepalive quota reserved for `fetch_id` after
+    /// a streaming worker `fetch()` pipe was cancelled before `ResourceComplete`.
+    KeepaliveFinished { fetch_id: u64 },
     /// Synthetic local `WebSocket` failure events buffered during a DOM call.
     WebSocketLocalEvents,
     /// A streaming `EventSource` `ipc::data_pipe` became readable or closed.
@@ -288,6 +291,7 @@ impl WorkerTask {
             | Self::XhrBody { .. }
             | Self::BlobPipeReadable { .. }
             | Self::FetchStreamReadable { .. }
+            | Self::KeepaliveFinished { .. }
             | Self::WebSocketLocalEvents
             | Self::EventSourceReadable { .. }
             | Self::EventSourceLocalEvents
@@ -1219,6 +1223,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             request_id,
             WorkerFetch {
                 id: request.id,
+                keepalive: request.keepalive,
                 is_xhr: request.is_xhr,
             },
         );
@@ -1610,8 +1615,13 @@ fn run(thread: WorkerThread) {
     ));
     engine
         .set_broadcast_channel_close_hook(crate::broadcast_channel::close_hook(to_browser.clone()));
-    let fetch_streams =
-        new_worker_fetch_streams(&tasks, to_browser.clone(), WorkerToken::Dedicated(token));
+    let keepalive_fetches: Rc<RefCell<HashMap<u64, u64>>> = Rc::new(RefCell::new(HashMap::new()));
+    let fetch_streams = new_worker_fetch_streams(
+        &tasks,
+        to_browser.clone(),
+        WorkerToken::Dedicated(token),
+        Rc::clone(&keepalive_fetches),
+    );
     engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
         &fetch_streams,
     ));
@@ -1700,6 +1710,7 @@ fn run(thread: WorkerThread) {
         &websockets,
         &event_sources,
         &fetch_streams,
+        &keepalive_fetches,
         &fetches,
         &xhr_streams,
         &module_fetches,
@@ -1876,8 +1887,13 @@ fn run_shared(thread: SharedWorkerThread) {
     ));
     engine
         .set_broadcast_channel_close_hook(crate::broadcast_channel::close_hook(to_browser.clone()));
-    let fetch_streams =
-        new_worker_fetch_streams(&tasks, to_browser.clone(), WorkerToken::Shared(token));
+    let keepalive_fetches: Rc<RefCell<HashMap<u64, u64>>> = Rc::new(RefCell::new(HashMap::new()));
+    let fetch_streams = new_worker_fetch_streams(
+        &tasks,
+        to_browser.clone(),
+        WorkerToken::Shared(token),
+        Rc::clone(&keepalive_fetches),
+    );
     engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
         &fetch_streams,
     ));
@@ -1983,6 +1999,7 @@ fn run_shared(thread: SharedWorkerThread) {
         &websockets,
         &event_sources,
         &fetch_streams,
+        &keepalive_fetches,
         &fetches,
         &xhr_streams,
         &module_fetches,
@@ -2092,6 +2109,7 @@ fn worker_xhr_waker(
 #[derive(Clone, Copy)]
 struct WorkerFetch {
     id: u64,
+    keepalive: bool,
     is_xhr: bool,
 }
 
@@ -2099,8 +2117,10 @@ fn new_worker_fetch_streams(
     tasks: &Arc<WorkerScheduler>,
     to_browser: BrowserSender,
     worker_token: WorkerToken,
+    keepalive_fetches: Rc<RefCell<HashMap<u64, u64>>>,
 ) -> Rc<RefCell<crate::fetch_stream::FetchStreamManager>> {
     let wake_tasks = Arc::downgrade(tasks);
+    let cancel_tasks = Arc::downgrade(tasks);
     crate::fetch_stream::FetchStreamManager::new(
         Arc::new(move |stream_id| {
             if let Some(tasks) = wake_tasks.upgrade() {
@@ -2108,6 +2128,11 @@ fn new_worker_fetch_streams(
             }
         }),
         move |request_id| {
+            if let Some(fetch_id) = keepalive_fetches.borrow_mut().remove(&request_id)
+                && let Some(tasks) = cancel_tasks.upgrade()
+            {
+                post_task(&tasks, WorkerTask::KeepaliveFinished { fetch_id });
+            }
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "legacy unhandled send result"
@@ -2219,6 +2244,7 @@ fn run_worker_loop(
     websockets: &Rc<RefCell<crate::websocket::WebSocketManager>>,
     event_sources: &Rc<RefCell<crate::eventsource::EventSourceManager>>,
     fetch_streams: &Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
+    keepalive_fetches: &Rc<RefCell<HashMap<u64, u64>>>,
     fetches: &RefCell<HashMap<u64, WorkerFetch>>,
     xhr_streams: &RefCell<HashMap<u64, WorkerXhrStream>>,
     module_fetches: &RefCell<HashSet<u64>>,
@@ -2386,6 +2412,9 @@ fn run_worker_loop(
                     engine.fetch_stream_event(stream_id, event);
                 }
             }
+            WorkerTask::KeepaliveFinished { fetch_id } => {
+                engine.fetch_keepalive_finished(fetch_id);
+            }
             WorkerTask::Browser(msg) => match *msg {
                 RendererMsg::ResourceResponseHead {
                     request_id,
@@ -2416,6 +2445,9 @@ fn run_worker_loop(
                         fetches.borrow_mut().remove(&request_id);
                         let is_null_body = matches!(head.status, 101 | 103 | 204 | 205 | 304);
                         let fetched = if !is_null_body && let Some(body_pipe) = body_pipe {
+                            if entry.keepalive {
+                                keepalive_fetches.borrow_mut().insert(request_id, entry.id);
+                            }
                             let fetched = crate::loader::fetched_response_from_head(
                                 &head,
                                 dom_api::FetchedResponseBody::Stream(request_id),
@@ -2485,6 +2517,9 @@ fn run_worker_loop(
                         maybe_finish_worker_xhr_stream(engine, fetches, xhr_streams, request_id);
                         continue;
                     };
+                    if let Some(fetch_id) = keepalive_fetches.borrow_mut().remove(&request_id) {
+                        engine.fetch_keepalive_finished(fetch_id);
+                    }
                     match crate::fetch_stream::FetchStreamManager::on_complete(
                         fetch_streams,
                         request_id,

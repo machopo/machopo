@@ -79,6 +79,9 @@ pub(crate) enum MainThreadTask {
         local_root: LocalFrameToken,
         fetch: u64,
     },
+    /// Releases the shared 64 KiB keepalive quota reserved for `fetch` after a
+    /// streaming `fetch()` response pipe was cancelled before `ResourceComplete`.
+    KeepaliveFinished { fetch: u64 },
     /// What the browser asked of the page's DevTools sessions.
     DevTools(DevToolsQueued),
     /// From the thread of the dedicated worker numbered `id`: what it
@@ -803,6 +806,13 @@ impl MainThreadScheduler {
         );
     }
 
+    pub(crate) fn post_keepalive_finished(&self, fetch: u64) {
+        self.post_best_effort(
+            TaskQueue::Browser,
+            MainThreadTask::KeepaliveFinished { fetch },
+        );
+    }
+
     /// The network error of request `request_id`, which went nowhere (a
     /// revoked blob URL's script): after the browser's messages posted
     /// before, as the browser's answer would have been, with its error
@@ -1439,6 +1449,9 @@ mod tests {
                 format!("font display timeout {face_id}")
             }
             MainThreadTask::FetchFailed { fetch, .. } => format!("fetch failed {fetch}"),
+            MainThreadTask::KeepaliveFinished { fetch, .. } => {
+                format!("keepalive finished {fetch}")
+            }
             MainThreadTask::Worker { id, .. } => format!("worker {id}"),
             MainThreadTask::SharedWorkerConnect { .. } => "shared worker connect".to_owned(),
             MainThreadTask::PortMessages => "ports".to_owned(),
