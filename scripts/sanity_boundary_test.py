@@ -1,5 +1,6 @@
-"""Tests of `sanity.py boundary`'s process-boundary rule checks in small
-synthetic workspaces.
+"""Tests of `sanity.py boundary`'s process-boundary rule checks, and of
+`sanity.py tla`'s models' fingerprints of the protocols they describe, in
+small synthetic workspaces.
 
     python3 scripts/sanity_boundary_test.py [-k NAME]
 """
@@ -456,6 +457,79 @@ class ChannelsAndBadMessage(unittest.TestCase):
         probs = sanity.protocol_boundary_annotation_problems(self.root, root_enums=enums)
         self.assertTrue(any("unknown `@boundary` key `bogus`" in p for p in probs), probs)
         self.assertTrue(any("missing `reply=...`" in p for p in probs), probs)
+
+
+    def test_sync_calls_are_listed_as_annotated(self) -> None:
+        def write(listed: str) -> None:
+            self.write(
+                "crates/protocol/src/demo.rs",
+                f"""\
+                pub enum DemoMsg {{
+                    /// @boundary size=fixed; reply=Answer (sync); auth=frame-owner
+                    Ask {{ request_id: u64 }},
+                    /// @boundary size=fixed; reply=Done; auth=frame-owner
+                    Start {{ request_id: u64 }},
+                }}
+
+                impl DemoMsg {{
+                    pub fn sync_request_id(&self) -> Option<u64> {{
+                        match self {{
+                            {listed}
+                            _ => None,
+                        }}
+                    }}
+                }}
+                """,
+            )
+
+        def problems() -> list[str]:
+            return sanity.sync_call_list_problems(
+                self.root, rel="crates/protocol/src/demo.rs", enum_name="DemoMsg"
+            )
+
+        write("Self::Ask { request_id } => Some(*request_id),")
+        self.assertEqual(problems(), [])
+        write("")
+        probs = problems()
+        self.assertEqual(len(probs), 1, probs)
+        self.assertIn("`DemoMsg::Ask` has a `(sync)` reply but isn't in", probs[0])
+        write("Self::Ask { request_id } | Self::Start { request_id } => Some(*request_id),")
+        probs = problems()
+        self.assertEqual(len(probs), 1, probs)
+        self.assertIn("`DemoMsg::Start` is in `sync_request_id` but has no `(sync)` reply", probs[0])
+
+
+class TlaFingerprints(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def write(self, rel: str, text: str) -> None:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+
+    def test_a_described_file_that_changed_fails_until_updated(self) -> None:
+        self.write("crates/demo/src/protocol.rs", "fn answer() {}\n")
+        zero = "0" * 64
+        model = f"---- MODULE M ----\n\\* describes crates/demo/src/protocol.rs sha256:{zero}\n====\n"
+        self.write("crates/demo/tla/M.tla", model)
+        probs = sanity.tla_fingerprint_problems(self.root)
+        self.assertEqual(len(probs), 1, probs)
+        self.assertIn("crates/demo/src/protocol.rs changed since the model was read against it", probs[0])
+        self.assertEqual(sanity.tla_fingerprint_problems(self.root, update=True), [])
+        self.assertEqual(sanity.tla_fingerprint_problems(self.root), [])
+        updated = (self.root / "crates/demo/tla/M.tla").read_text(encoding="utf-8")
+        self.assertNotIn(zero, updated)
+        self.assertTrue(updated.startswith("---- MODULE M ----\n\\* describes crates/demo/src/protocol.rs sha256:"))
+        self.write("crates/demo/src/protocol.rs", "fn answer() { changed() }\n")
+        self.assertEqual(len(sanity.tla_fingerprint_problems(self.root)), 1)
+        (self.root / "crates/demo/src/protocol.rs").unlink()
+        probs = sanity.tla_fingerprint_problems(self.root, update=True)
+        self.assertEqual(probs, ["crates/demo/tla/M.tla: describes crates/demo/src/protocol.rs, which isn't there"])
 
 
 if __name__ == "__main__":

@@ -65,7 +65,7 @@ mod websocket;
 
 pub use bad_message::{BadMessageGuard, BadMessageReason};
 pub use content_settings::ContentSettings;
-pub use dom_storage::{CommitOptions, DomStorageContext, ToRenderer};
+pub use dom_storage::{CommitOptions, DomStorageContext, OpenAnswer, ToRenderer};
 pub use frame_tree::{FrameTree, FrameTreeNodeId};
 pub use gpu_memory::{shared_image_limits, tile_memory_limit};
 pub use navigation_controller::{FrameNavigationEntry, NavigationController, NavigationEntry};

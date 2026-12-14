@@ -1072,6 +1072,9 @@ struct GlobalHost {
 /// Outcome of blocking on a worker subresource fetch (`GlobalHost::load_with_timeout`).
 enum SyncLoad {
     Done(Box<LoadResult>),
+    /// Its request wasn't sent (the channel refused it, or the browser has
+    /// gone): a network error, nothing waited for.
+    NotSent,
     TimedOut,
     Stopped,
 }
@@ -1079,11 +1082,11 @@ enum SyncLoad {
 impl GlobalHost {
     /// Loads `request` and waits for it, following its redirects; what
     /// else comes meanwhile put off. None if the worker is stopped first
-    /// (its load closed).
+    /// (its load closed), or the request wasn't sent.
     fn load(&self, request: ResourceRequest) -> Option<LoadResult> {
         match self.load_with_timeout(request, None) {
             SyncLoad::Done(result) => Some(*result),
-            SyncLoad::TimedOut | SyncLoad::Stopped => None,
+            SyncLoad::NotSent | SyncLoad::TimedOut | SyncLoad::Stopped => None,
         }
     }
 
@@ -1101,16 +1104,15 @@ impl GlobalHost {
         let request_id = self.next_request_id();
         let worker = Some(self.token);
         let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_browser.send(RendererHostMsg::FetchResource {
+        let sent = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker,
             loader: self.loader,
             request,
         });
+        if sent.is_err() {
+            return SyncLoad::NotSent;
+        }
         // Only the browser's answers and the order to stop are looked at:
         // its other tasks stay queued, in order. Other loads' answers (a
         // `fetch()`'s or a concurrent async XHR's pipe wakeups) are taken out
@@ -1252,6 +1254,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         resource.stream_response = false;
         match self.load_with_timeout(resource, timeout) {
             SyncLoad::Done(result) => crate::loader::sync_xhr_outcome(*result),
+            SyncLoad::NotSent => dom_api::SyncXhrOutcome::NetworkError,
             SyncLoad::TimedOut => dom_api::SyncXhrOutcome::Timeout,
             SyncLoad::Stopped => dom_api::SyncXhrOutcome::Aborted,
         }
@@ -2948,5 +2951,60 @@ mod tests {
         platform(Normal, Some(due));
         post_task(&tasks, WorkerTask::DomTask { number: 2 });
         assert_eq!(taken(&tasks), ["platform Normal", "dom 2", "platform Low"]);
+    }
+
+    /// A worker's synchronous XHR whose request isn't sent (the browser
+    /// has gone, or the channel refused it) is a network error at once: it
+    /// doesn't wait for an answer that won't come.
+    #[test]
+    fn a_workers_sync_xhr_not_sent_is_a_network_error() {
+        use dom_api::WorkerGlobalHost;
+
+        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let (to_browser, browser) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        drop(browser);
+        let host = GlobalHost {
+            id: 1,
+            token: WorkerToken::Dedicated(DedicatedWorkerToken([1; 16])),
+            owner: Owner::Main,
+            scheduler: renderer.scheduler.clone(),
+            to_browser: BrowserSender::from(to_browser),
+            tasks: Arc::new(WorkerScheduler::default()),
+            origin: "https://a.example".to_owned(),
+            loader: 1,
+            owner_origin: "https://a.example".to_owned(),
+            script_url: None,
+            owner_referrer_policy: Default::default(),
+            last_request: Rc::default(),
+            fetches: Rc::default(),
+            xhr_streams: Rc::default(),
+            module_fetches: Rc::default(),
+            blob_urls: RefCell::default(),
+            closing: Rc::default(),
+            shared: Arc::default(),
+        };
+        let request = dom::FetchRequest {
+            id: 1,
+            document: None,
+            url: "https://a.example/".to_owned(),
+            method: "GET".to_owned(),
+            headers: Vec::new(),
+            body: None,
+            mode: dom::RequestMode::default(),
+            credentials: dom::RequestCredentials::default(),
+            redirect: dom::RequestRedirect::default(),
+            cache: dom::RequestCache::default(),
+            initiator: "https://a.example".to_owned(),
+            referrer: None,
+            referrer_policy: dom::ReferrerPolicy::Default,
+            keepalive: false,
+            use_cors_preflight: false,
+            is_xhr: true,
+        };
+        assert!(matches!(
+            host.fetch_xhr_sync(&request, None),
+            dom_api::SyncXhrOutcome::NetworkError
+        ));
     }
 }

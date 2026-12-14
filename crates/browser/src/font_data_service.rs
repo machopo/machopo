@@ -4,18 +4,20 @@
 //! and passes on. Its own thread, as Chromium's runs on a sequence that
 //! may wait: the first answer of a family opens each of its files, a few
 //! milliseconds no renderer's other messages wait behind. The answer goes
-//! straight to the renderer, whose main thread waits for it.
+//! straight to the renderer, whose main thread waits for it; one the channel
+//! refuses (a file that couldn't be attached), or a question not answered
+//! (a bad one, or no font thread), is told it failed in its place.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crossbeam_channel::Sender;
-use protocol::control_channel::SendError;
 use protocol::font::{
     FONT_FILES_PER_CALL, FONT_UNIQUE_NAME_MAX_BYTES, FaceStyle, FontFace, FontFamilyFaces,
     FontNames,
 };
 use protocol::renderer::RendererMsg;
+use protocol::request::Responder;
 use renderer::RendererSender;
 use text::{SystemFontManager, SystemFonts};
 
@@ -27,52 +29,21 @@ use crate::bad_message::BadMessageReason;
 pub(crate) const SERVES_SYSTEM_FONTS: bool =
     cfg!(any(target_os = "linux", target_os = "macos", windows));
 
-/// A renderer's question, checked.
+/// A renderer's question.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FontRequest {
-    Family { family: u32, request_id: u64 },
-    Fallback { script: [u8; 4], request_id: u64 },
-    Files { files: Vec<u32>, request_id: u64 },
-    UniqueName { name: String, request_id: u64 },
+    Family { family: u32 },
+    Fallback { script: [u8; 4] },
+    Files { files: Vec<u32> },
+    UniqueName { name: String },
 }
 
-impl FontRequest {
-    /// The answer that answers nothing, for a question that is no
-    /// question: the main thread that asked waits no more.
-    fn nothing(self) -> RendererMsg {
-        match self {
-            Self::Family { request_id, .. } => RendererMsg::FontFamily {
-                request_id,
-                faces: None,
-            },
-            Self::Fallback { request_id, .. } => RendererMsg::FontFallback {
-                request_id,
-                families: Vec::new(),
-            },
-            Self::Files { request_id, .. } => RendererMsg::FontFiles {
-                request_id,
-                files: Vec::new(),
-            },
-            Self::UniqueName { request_id, .. } => RendererMsg::FontUniqueName {
-                request_id,
-                face: None,
-            },
-        }
-    }
-
-    /// Answers nothing to `renderer`, whose question was bad.
-    pub(crate) fn refuse(self, renderer: &RendererSender) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = renderer.send(None, self.nothing());
-    }
-}
+/// What answers a renderer's question, once.
+pub(crate) type FontResponder = Responder<RendererSender>;
 
 /// The font thread, and what the IO thread checks a question by.
 pub(crate) struct FontDataService {
-    requests: Sender<(RendererSender, FontRequest)>,
+    requests: Sender<(FontResponder, FontRequest)>,
     names: FontNames,
     /// How many files the font thread has numbered: no renderer was given
     /// a number past them.
@@ -95,7 +66,7 @@ impl FontDataService {
     pub(crate) fn start(
         fonts: impl FnOnce() -> SystemFontManager + Send + 'static,
     ) -> Option<Self> {
-        let (requests, asked) = crossbeam_channel::unbounded::<(RendererSender, FontRequest)>();
+        let (requests, asked) = crossbeam_channel::unbounded::<(FontResponder, FontRequest)>();
         let (named, names) = crossbeam_channel::bounded(1);
         let files_numbered = Arc::new(AtomicU32::new(0));
         let numbered = files_numbered.clone();
@@ -108,26 +79,16 @@ impl FontDataService {
                     reason = "legacy unhandled send result"
                 )]
                 let _ = named.send(font_names(fonts.names()));
-                while let Ok((renderer, request)) = asked.recv() {
-                    let answer = answer(&mut fonts, request);
-                    // Before the renderer has the numbers, the IO thread
-                    // takes them.
-                    numbered.store(fonts.files_numbered(), Ordering::Release);
-                    if let Some(request_id) = send(&renderer, answer) {
-                        // Files the channel refused: it hears of none,
-                        // and waits no more.
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "legacy unhandled send result"
-                        )]
-                        let _ = renderer.send(
-                            None,
-                            RendererMsg::FontFiles {
-                                request_id,
-                                files: Vec::new(),
-                            },
-                        );
-                    }
+                while let Ok((responder, request)) = asked.recv() {
+                    // A renderer that has gone waits for nothing; one whose
+                    // answer was refused is told the question failed.
+                    responder.respond(|request_id| {
+                        let answer = answer(&mut fonts, request, request_id);
+                        // Before the renderer has the numbers (the answer
+                        // is sent once made), the IO thread takes them.
+                        numbered.store(fonts.files_numbered(), Ordering::Release);
+                        answer
+                    });
                 }
             })
             .ok()?;
@@ -144,12 +105,12 @@ impl FontDataService {
         &self.names
     }
 
-    /// `request` from the renderer `renderer` is, on the IO thread: to the
-    /// font thread if it is one the renderer may ask, else answered with
-    /// nothing, and why it was bad.
+    /// `request` from a renderer, which `responder` answers, on the IO
+    /// thread: to the font thread if it is one the renderer may ask, else
+    /// failed (`responder` dropped), and why it was bad.
     pub(crate) fn ask(
         &self,
-        renderer: &RendererSender,
+        responder: FontResponder,
         request: FontRequest,
     ) -> Result<(), BadMessageReason> {
         let good = match &request {
@@ -167,61 +128,37 @@ impl FontDataService {
             }
         };
         if !good {
-            request.refuse(renderer);
             return Err(BadMessageReason::FontRequest);
         }
-        if let Err(crossbeam_channel::SendError((renderer, request))) =
-            self.requests.send((renderer.clone(), request))
-        {
-            // No font thread: nothing to give.
-            request.refuse(&renderer);
-        }
+        // No font thread: the question, with its responder, dropped, and
+        // so failed.
+        let _no_font_thread = self.requests.send((responder, request));
         Ok(())
     }
 }
 
-/// `request`'s answer.
-fn answer(fonts: &mut SystemFontManager, request: FontRequest) -> RendererMsg {
+/// `request`'s answer, the question numbered `request_id`.
+fn answer(fonts: &mut SystemFontManager, request: FontRequest, request_id: u64) -> RendererMsg {
     match request {
-        FontRequest::Family { family, request_id } => RendererMsg::FontFamily {
+        FontRequest::Family { family } => RendererMsg::FontFamily {
             request_id,
             faces: fonts.family(family).map(family_faces),
         },
-        FontRequest::Fallback { script, request_id } => RendererMsg::FontFallback {
+        FontRequest::Fallback { script } => RendererMsg::FontFallback {
             request_id,
             families: fonts.fallback(script),
         },
-        FontRequest::Files { files, request_id } => RendererMsg::FontFiles {
+        FontRequest::Files { files } => RendererMsg::FontFiles {
             request_id,
             files: files
                 .iter()
                 .map(|&file| ipc::file::ReadOnlyFile::open(fonts.file(file)?).ok())
                 .collect(),
         },
-        FontRequest::UniqueName { name, request_id } => RendererMsg::FontUniqueName {
+        FontRequest::UniqueName { name } => RendererMsg::FontUniqueName {
             request_id,
             face: fonts.unique_name(&name),
         },
-    }
-}
-
-/// Sends `answer`; if it was of files the channel refused, the question it
-/// answered.
-fn send(renderer: &RendererSender, answer: RendererMsg) -> Option<u64> {
-    let request_id = match &answer {
-        RendererMsg::FontFiles { request_id, .. } => Some(*request_id),
-        _ => None,
-    };
-    unanswered(renderer.send(None, answer), request_id)
-}
-
-/// The question `request_id` still waits if its answer was `sent` so: the
-/// channel refused it (a file that couldn't be attached). A renderer that
-/// has gone waits for nothing.
-fn unanswered(sent: Result<(), SendError>, request_id: Option<u64>) -> Option<u64> {
-    match sent {
-        Err(SendError::Refused) => request_id,
-        Ok(()) | Err(SendError::Gone) => None,
     }
 }
 
@@ -251,18 +188,5 @@ fn family_faces(faces: text::FontFamilyFaces) -> FontFamilyFaces {
                 width: face.width,
             })
             .collect(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_files_the_channel_refused_leave_their_question_waiting() {
-        assert_eq!(unanswered(Err(SendError::Refused), Some(3)), Some(3));
-        assert_eq!(unanswered(Err(SendError::Refused), None), None);
-        assert_eq!(unanswered(Err(SendError::Gone), Some(3)), None);
-        assert_eq!(unanswered(Ok(()), Some(3)), None);
     }
 }

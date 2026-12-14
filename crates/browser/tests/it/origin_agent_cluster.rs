@@ -663,7 +663,9 @@ window.addEventListener('message', (e) => {
         }),
     )
     .expect("popup tab created");
-    tab.contents.window_opened(&params, &popup, initial_loader);
+    tab.contents
+        .window_opened(&params, &popup, initial_loader)
+        .unwrap();
     let deadline = Instant::now() + TIMEOUT;
     while !popup.title().starts_with("POP:") {
         let remaining = deadline.saturating_duration_since(Instant::now());

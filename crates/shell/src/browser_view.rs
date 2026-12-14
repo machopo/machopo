@@ -29,6 +29,7 @@ use compositor::{
 };
 use crossbeam_channel::Sender;
 use gfx::{Color, PointF, Rect, RectF, Size, SizeF};
+use protocol::control_channel::SendError;
 use protocol::input::{InputEvent, Modifiers, MouseButton, ScrollDelta};
 use protocol::message_name::Named;
 use protocol::renderer::{CursorType, PopupMenuResult, RendererHostMsg, WindowOpenDisposition};
@@ -820,7 +821,9 @@ impl BrowserView {
     /// `Browser::AddNewContents`: a new window script in `opener` asked for
     /// (`WebContents::take_new_windows`). Always replies to `opener`'s
     /// renderer (`window_opened`, `window_ignored`, or `window_not_opened`),
-    /// because the renderer waits synchronously for `NewWindowCreated`.
+    /// because the renderer waits synchronously for `NewWindowCreated`. A
+    /// window whose answer didn't get there is closed: `window.open`
+    /// returned `null`, and no page has it.
     fn open_window(&mut self, opener: TabId, params: NewWindowParams) {
         if self.tabs.position(|c| c.tab() == opener).is_none() || self.factory.is_none() {
             if let Some(opener) = self.contents(opener) {
@@ -846,10 +849,10 @@ impl BrowserView {
             contents.set_opens_windows(true);
             contents.set_block_popups_override(self.block_popups_override);
             contents.navigate_opened(&mut self.hosts, &params.open_url_params());
-            if let Some(opener) = self.contents(opener) {
-                opener.window_ignored(&params);
-            }
-            self.add_opened(opener, contents, true);
+            let answered = self
+                .contents(opener)
+                .map_or(Ok(()), |opener| opener.window_ignored(&params));
+            self.add_or_close_opened(opener, contents, answered);
             return;
         }
         let created = {
@@ -876,8 +879,32 @@ impl BrowserView {
         // Reply before `add_opened`: activating the new tab sends `Resize`,
         // `WasShown`, and `SetFocus` to its local root, which must arrive
         // after `NewWindowCreated` unblocks the renderer and creates the root.
-        if let Some(opener) = self.contents(opener) {
-            opener.window_opened(&params, &contents, initial_loader);
+        let answered = self.contents(opener).map_or(Ok(()), |opener| {
+            opener.window_opened(&params, &contents, initial_loader)
+        });
+        self.add_or_close_opened(opener, contents, answered);
+    }
+
+    /// The window `opener`'s script opened, in the foreground, if its
+    /// renderer was `answered`; else shut down, not shown.
+    fn add_or_close_opened(
+        &mut self,
+        opener: TabId,
+        mut contents: WebContents,
+        answered: Result<(), SendError>,
+    ) {
+        if let Err(error) = answered {
+            tracing::warn!(
+                ?error,
+                "a new window's answer didn't get to its opener; closed"
+            );
+            match &mut self.factory {
+                Some(factory) => factory.destroy(&mut self.hosts, contents),
+                None => {
+                    contents.shutdown(&mut self.hosts);
+                }
+            }
+            return;
         }
         self.add_opened(opener, contents, true);
     }

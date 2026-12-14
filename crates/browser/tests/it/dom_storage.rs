@@ -7,10 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use browser::{
-    CommitOptions, DomStorageContext, NetworkContextParams, Profile, StoragePartition, ToRenderer,
+    CommitOptions, DomStorageContext, NetworkContextParams, OpenAnswer, Profile, StoragePartition,
+    ToRenderer,
 };
 use net::test_server::Route;
 use protocol::TabId;
+use protocol::control_channel::SendError;
 use protocol::renderer::{
     OpenedStorageArea, RendererHostMsg, RendererMsg, StorageChange, StorageKind,
 };
@@ -71,7 +73,15 @@ impl Renderer {
         tab: TabId,
         key: &StorageKey,
     ) -> Option<OpenedStorageArea> {
-        context.open(self.id, self.to.clone(), kind, tab, key.clone(), 77);
+        let to = self.to.clone();
+        let answer: OpenAnswer = Box::new(move |area| {
+            to(RendererMsg::StorageAreaOpened {
+                request_id: 77,
+                area,
+            });
+            Ok(())
+        });
+        context.open(self.id, self.to.clone(), kind, tab, key.clone(), answer);
         loop {
             match self
                 .told
@@ -225,6 +235,60 @@ fn a_renderer_that_forgot_its_areas_gets_them_again() {
     change(&context, 1, area, set("k", "old"));
     context.forget(1);
     assert_eq!(open(&context, 1, &key).unwrap().items, items(&[("k", "v")]));
+}
+
+/// An area whose answer didn't get to the renderer (the channel refused
+/// it, or the renderer had gone) isn't the renderer's: the next time it
+/// opens the area it is given the items, and a change of the area the
+/// answer named changes nothing. One the renderer had already stays its.
+#[test]
+fn an_area_whose_answer_didnt_get_there_isnt_the_renderers() {
+    let context = DomStorageContext::new(&Profile::in_memory()).unwrap();
+    let key = first_party("https://a.example/");
+    let writer = Renderer::new(2);
+    let written = writer.open(&context, &key).unwrap().area;
+    change(&context, 2, written, set("k", "v"));
+    let renderer = Renderer::new(1);
+    for error in [SendError::Refused, SendError::Gone] {
+        let (named, name) = crossbeam_channel::bounded(1);
+        let refused: OpenAnswer = Box::new(move |area| {
+            named.send(area).unwrap();
+            Err(error)
+        });
+        context.open(
+            1,
+            renderer.to.clone(),
+            StorageKind::Local,
+            TabId(0),
+            key.clone(),
+            refused,
+        );
+        let refused = name.recv_timeout(TIMEOUT).unwrap().unwrap();
+        assert_eq!(refused.items, items(&[("k", "v")]));
+        change(&context, 1, refused.area, set("k", "lost"));
+        let opened = renderer.open(&context, &key).unwrap();
+        assert_ne!(opened.area, refused.area);
+        assert_eq!(opened.items, items(&[("k", "v")]), "{error:?}");
+        context.forget(1);
+    }
+    // Refused when the renderer had it: still its.
+    let had = renderer.open(&context, &key).unwrap().area;
+    let refused: OpenAnswer = Box::new(|_| Err(SendError::Refused));
+    context.open(
+        1,
+        renderer.to.clone(),
+        StorageKind::Local,
+        TabId(0),
+        key.clone(),
+        refused,
+    );
+    assert_eq!(
+        renderer.open(&context, &key),
+        Some(OpenedStorageArea {
+            area: had,
+            items: None
+        })
+    );
 }
 
 /// The profile's folder keeps the items: a new context of it has them,

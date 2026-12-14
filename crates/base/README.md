@@ -91,7 +91,7 @@ let task = manager.next(|q| wanted(q), timeout); // 擁有它的 thread
 - **優先權**（`Spec::priority`，Chromium 的 `TaskQueue::QueuePriority`；這裡只有 `Normal` 和 `Low` 兩級）：要的那幾個 queue 裡，優先權最高、有 task 的那一級先取，同一級裡照號碼。`Low` 的 queue 只在要的其他 queue 都沒有排進去的 task 時才取，沒有等待的上限（Chromium 的 `TaskQueueSelector` 也是嚴格照優先權）：放進去的要是晚做也不影響行為的工作。還沒到期的延後 task 不算：它到期、排進 queue 之後才擋住 `Low` 的。延後的 task 到期之後照它的 queue 的優先權。
 - **等待**：`next` 等到有 task、要的 queue 的延後 task 到期，或 `timeout`；`try_next` 不等；`try_next_by` 也不等，照給的時刻算哪些延後的 task 到期了（測試自己的時鐘，Chromium 的 `TaskEnvironment` 的 mock time：`dom` 的 `TaskTokens` 用）；`wait_for` 只回答最早的在哪個 queue、不取，也不看延後的 task（只給沒有延後 task 的 queue 用）。
 - **在同一把鎖底下做的**：`post_with` 照使用的人的狀態決定 post 什麼；`Spec::taken` 在 task 被取走的同時告訴使用的人（例如「同一種只排一個」的紀錄要在取走時清掉，分開做的話別的 thread 剛好在中間檢查，會以為還在而不再 post）；`with_extra` 讀寫那份狀態；`take_matching` 照順序拿出一個 queue 裡符合的、其餘的順序不變；`put_back` 放回最前面。
-- **同步等回答**（mojo 的 `[Sync]` 呼叫）：`sync_wait(id, give_up)` 只等那個編號的回答，task 都留在 queue 裡；thread 不在了、或 `give_up` 照使用的人的狀態說放棄時回 `None`。`post_reply` 交回答。
+- **同步等回答**（mojo 的 `[Sync]` 呼叫）：呼叫在送出之前用 `expect_reply(id)` 登記（回答可能在等之前就到），送不出去時 `forget_reply(id)`；`sync_wait(id, give_up)` 只等那個編號的回答，task 都留在 queue 裡；沒登記的、thread 不在了、或 `give_up` 照使用的人的狀態說放棄時回 `None`，放棄的編號拿掉。`post_reply` 交回答：只留給登記了、還沒有回答的呼叫，其他的（放棄了的、沒送出的、第二個、沒人問的）到了就丟掉，表裡不留。這張表（`sequence_manager/sync_replies.rs`）由 `crates/protocol/tla/Requests.tla` 描述，改它要一起看模型（`sanity.py tla`）。
 - **`close`**：擁有它的 thread 不在了：queue 清掉，之後 post 回 `Closed`。
 
 ## `census`

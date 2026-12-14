@@ -24,6 +24,7 @@ use protocol::renderer::{
     CompositorMsg, FrameLoadType, FrameReplicationState, HistoryEntryParams, NavigationLoad,
     RendererHostMsg, RendererMsg, Routed, VisualProperties,
 };
+use protocol::request::{RequestRoute, Responder};
 use protocol::viz::{
     BeginFrameArgs, CompositorFrameSinkMsg, CompositorFrameSinkSender, ContextLostObserver,
     ContextProvider, EmbedToken, FrameSinkId, InvalidFrameSinkMsg, ToSink, VizMsg,
@@ -443,11 +444,6 @@ impl RendererHandle {
             self.devtools_commanded.store(true, Ordering::Relaxed);
         }
         log_unsent(self.to_renderer.send(Some(self.local_root), msg), "message");
-    }
-
-    /// Sends a process-level message (`local_root: None`) to this renderer.
-    pub(crate) fn send_process(&self, msg: RendererMsg) {
-        log_unsent(self.to_renderer.send(None, msg), "process message");
     }
 
     /// `WidgetInputHandler::DispatchEvent`: input goes to the renderer's
@@ -2009,8 +2005,22 @@ impl RenderProcessHost {
     /// ([`RendererLauncher::Detached`]), handled as one off a channel is,
     /// before this returns. Nothing, for any other renderer.
     pub(crate) fn deliver(&mut self, routed: Routed<RendererHostMsg>) {
-        if let Some((host, _)) = &mut self.detached {
+        if let Some((host, receiver)) = &mut self.detached {
+            // A renderer's thread waits for its sync call's answer from
+            // before it sends the call: what speaks for it, too.
+            if let Some(request_id) = routed.msg.sync_request_id() {
+                receiver.expect_reply_for_testing(request_id);
+            }
             host.on_message(routed);
+        }
+    }
+
+    /// The detached renderer waits for the answer to its sync call
+    /// `request_id`, as a renderer's thread does from before it sends it.
+    #[cfg(test)]
+    pub(crate) fn expect_detached_reply_for_testing(&self, request_id: u64) {
+        if let Some((_, receiver)) = &self.detached {
+            receiver.expect_reply_for_testing(request_id);
         }
     }
 
@@ -2046,7 +2056,8 @@ impl RenderProcessHost {
     /// as when a renderer goes: what it had is let go, and the tab is
     /// told (`RendererGone`).
     pub(crate) fn deliver_gone(&mut self) {
-        if let Some((host, _)) = self.detached.take() {
+        if let Some((host, receiver)) = self.detached.take() {
+            receiver.close_for_testing();
             host.on_channel_closed();
         }
     }
@@ -2800,6 +2811,51 @@ impl LoadKey {
     }
 }
 
+/// Where a load's result goes, all at once: a sync load's by its
+/// responder, which tells the main thread's call it failed if the answer
+/// is refused or never comes (dropped unsent); any other's as a message of
+/// its own.
+enum LoadAnswer {
+    Sync(Responder<RendererSender>),
+    Message(RendererSender, LoadKey),
+}
+
+impl LoadAnswer {
+    fn new(to_renderer: &RendererSender, load: LoadKey) -> Self {
+        match load {
+            LoadKey::SyncResource(request_id) => Self::Sync(Responder::new(
+                to_renderer.clone(),
+                request_id,
+                RequestRoute::default(),
+            )),
+            LoadKey::Resource { .. } | LoadKey::WorkerScript(_) => {
+                Self::Message(to_renderer.clone(), load)
+            }
+        }
+    }
+
+    /// Tells the renderer the load is over, with `result` and, for a sync
+    /// load, the redirects it followed.
+    fn send(self, redirects: Vec<RedirectInfo>, result: LoadResult) {
+        match self {
+            Self::Sync(responder) => {
+                responder.respond(|request_id| RendererMsg::SyncResourceResponse {
+                    request_id,
+                    redirects,
+                    result,
+                });
+            }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
+            Self::Message(to_renderer, load) => {
+                let _ = to_renderer.send(None, load.answer(result));
+            }
+        }
+    }
+}
+
 /// A renderer's loads in flight, which the IO thread and the
 /// `NetworkService` thread (taking out one that is over) share.
 type Loads = Arc<Mutex<HashMap<LoadKey, HeldLoad>>>;
@@ -2891,20 +2947,28 @@ impl IoThreadHost {
         (self.forward)(Ok(routed));
     }
 
-    /// A question of the system's fonts, to the font thread, which
-    /// answers the renderer; a bad one answered with nothing all the same,
+    /// The question `request_id` of the system's fonts, to the font
+    /// thread, which answers the renderer; a bad one failed all the same,
     /// so the main thread waits no more.
-    fn ask_fonts(&self, request: FontRequest) {
+    fn ask_fonts(&self, request_id: u64, request: FontRequest) {
+        let responder = self.responder(request_id);
         let asked = match self.fonts {
-            Some(fonts) => fonts.ask(&self.to_renderer, request),
-            None => {
-                request.refuse(&self.to_renderer);
-                Err(BadMessageReason::FontRequest)
-            }
+            Some(fonts) => fonts.ask(responder, request),
+            None => Err(BadMessageReason::FontRequest),
         };
         if let Err(reason) = asked {
             (self.forward)(Err(reason));
         }
+    }
+
+    /// What answers the renderer's main thread's request `request_id`
+    /// once, or tells it the request failed.
+    fn responder(&self, request_id: u64) -> Responder<RendererSender> {
+        Responder::new(
+            self.to_renderer.clone(),
+            request_id,
+            RequestRoute::default(),
+        )
     }
 
     fn fetch(
@@ -3352,28 +3416,20 @@ impl IoThreadHost {
                     loader,
                     &url,
                 );
-                let answer = self.to_renderer.clone();
+                // Dropped uncalled (a bad request, or the network service
+                // letting it go), its responder tells the call it failed.
+                let responder = self.responder(request_id);
                 let done = move |cookies| {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "legacy unhandled send result"
-                    )]
-                    let _ = answer.send(
-                        None,
-                        RendererMsg::Cookies {
-                            request_id,
-                            cookies,
-                        },
-                    );
+                    responder.respond(|request_id| RendererMsg::Cookies {
+                        request_id,
+                        cookies,
+                    });
                 };
                 match checked {
                     Ok((url, trusted)) => {
                         self.network.get_cookies_for_script(url, trusted, done);
                     }
-                    Err(reason) => {
-                        done(String::new());
-                        (self.forward)(Err(reason));
-                    }
+                    Err(reason) => (self.forward)(Err(reason)),
                 }
             }
             RendererHostMsg::SetCookie { loader, url, line } => {
@@ -3399,41 +3455,31 @@ impl IoThreadHost {
                     loader,
                     &url,
                 );
-                let answer = self.to_renderer.clone();
+                let responder = self.responder(request_id);
                 let done = move |enabled| {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "legacy unhandled send result"
-                    )]
-                    let _ = answer.send(
-                        None,
-                        RendererMsg::CookiesEnabled {
-                            request_id,
-                            enabled,
-                        },
-                    );
+                    responder.respond(|request_id| RendererMsg::CookiesEnabled {
+                        request_id,
+                        enabled,
+                    });
                 };
                 match checked {
                     Ok((url, trusted)) => {
                         self.network.cookies_enabled_for(url, trusted, done);
                     }
-                    Err(reason) => {
-                        done(false);
-                        (self.forward)(Err(reason));
-                    }
+                    Err(reason) => (self.forward)(Err(reason)),
                 }
             }
             RendererHostMsg::GetFontFamily { family, request_id } => {
-                self.ask_fonts(FontRequest::Family { family, request_id });
+                self.ask_fonts(request_id, FontRequest::Family { family });
             }
             RendererHostMsg::GetFontFallback { script, request_id } => {
-                self.ask_fonts(FontRequest::Fallback { script, request_id });
+                self.ask_fonts(request_id, FontRequest::Fallback { script });
             }
             RendererHostMsg::GetFontFiles { files, request_id } => {
-                self.ask_fonts(FontRequest::Files { files, request_id });
+                self.ask_fonts(request_id, FontRequest::Files { files });
             }
             RendererHostMsg::GetFontUniqueName { name, request_id } => {
-                self.ask_fonts(FontRequest::UniqueName { name, request_id });
+                self.ask_fonts(request_id, FontRequest::UniqueName { name });
             }
             RendererHostMsg::FollowRedirect { request_id, worker } => {
                 if let Some(load) = self
@@ -3590,13 +3636,7 @@ impl IoThreadHost {
             LoadKey::Resource { worker, request_id } if request.stream_response => {
                 send_streaming_result(&self.to_renderer, request_id, worker, Err(err));
             }
-            _ => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.to_renderer.send(None, load.answer(Err(err)));
-            }
+            _ => LoadAnswer::new(&self.to_renderer, load).send(Vec::new(), Err(err)),
         };
         if request.body.is_some() && request.body_parts.is_some() {
             reply_error(NetError::new(NetErrorCode::AccessDenied, request.url));
@@ -4249,11 +4289,7 @@ fn fetch_for_renderer(
         if let Some((worker, request_id)) = streaming {
             send_streaming_result(to_renderer, request_id, worker, err);
         } else {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = to_renderer.send(None, load.answer(err));
+            LoadAnswer::new(to_renderer, load).send(Vec::new(), err);
         }
         return;
     }
@@ -4322,13 +4358,9 @@ fn fetch_for_renderer(
                 },
             }
         } else {
-            let answered = to_renderer.clone();
+            let answer = LoadAnswer::new(to_renderer, load);
             network.load_blob_url_async(&request, Some(blob_partition), move |result| {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = answered.send(None, load.answer(checked(result)));
+                answer.send(Vec::new(), checked(result));
             });
         }
         return;
@@ -4390,12 +4422,12 @@ fn fetch_for_renderer(
                     done,
                 )
             }
-            LoadKey::SyncResource(request_id) => {
+            LoadKey::SyncResource(_) => {
                 let redirects = Arc::new(Mutex::new(Vec::new()));
                 let recorded = redirects.clone();
                 let follow_loads = loads.clone();
                 let sync_over = loads.clone();
-                let sync_answered = to_renderer.clone();
+                let answer = LoadAnswer::new(to_renderer, load);
                 network.fetch_with_redirects_and_options(
                     request,
                     options,
@@ -4420,18 +4452,7 @@ fn fetch_for_renderer(
                         let hops = std::mem::take(
                             &mut *redirects.lock().unwrap_or_else(PoisonError::into_inner),
                         );
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "legacy unhandled send result"
-                        )]
-                        let _ = sync_answered.send(
-                            None,
-                            RendererMsg::SyncResourceResponse {
-                                request_id,
-                                redirects: hops,
-                                result,
-                            },
-                        );
+                        answer.send(hops, result);
                     },
                 )
             }
@@ -7133,6 +7154,15 @@ pub(crate) mod tests {
         Box::leak(Box::new(service))
     }
 
+    /// `msg`, a sync call, sent as the renderer's thread sends it: its
+    /// answer waited for from before.
+    fn ask(host: &mut IoThreadHost, renderer: &renderer::RendererReceiver, msg: RendererHostMsg) {
+        if let Some(request_id) = msg.sync_request_id() {
+            renderer.expect_reply_for_testing(request_id);
+        }
+        host.on_message(routed(msg));
+    }
+
     /// The answer to call `request_id` that reaches `renderer`, waited
     /// for no longer than a test would.
     fn reply(renderer: &'static renderer::RendererReceiver, request_id: u64) -> RendererMsg {
@@ -7166,10 +7196,14 @@ pub(crate) mod tests {
         let fonts = test_font_service();
         host.fonts = Some(fonts);
         let renderer = &*Box::leak(Box::new(renderer));
-        host.on_message(routed(RendererHostMsg::GetFontFamily {
-            family: family_named(fonts, "Ahem"),
-            request_id: 1,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontFamily {
+                family: family_named(fonts, "Ahem"),
+                request_id: 1,
+            },
+        );
         let RendererMsg::FontFamily {
             faces: Some(faces), ..
         } = reply(renderer, 1)
@@ -7179,10 +7213,14 @@ pub(crate) mod tests {
         assert_eq!(faces.name, "Ahem");
         assert_eq!(faces.faces.len(), 1);
         assert_eq!(faces.faces[0].index, 0);
-        host.on_message(routed(RendererHostMsg::GetFontFiles {
-            files: vec![faces.faces[0].file],
-            request_id: 2,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontFiles {
+                files: vec![faces.faces[0].file],
+                request_id: 2,
+            },
+        );
         let RendererMsg::FontFiles { files, .. } = reply(renderer, 2) else {
             panic!("no files");
         };
@@ -7195,10 +7233,14 @@ pub(crate) mod tests {
         ))
         .unwrap();
         assert_eq!(&file.map().expect("mapped")[..], &ahem[..]);
-        host.on_message(routed(RendererHostMsg::GetFontFallback {
-            script: *b"Latn",
-            request_id: 3,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontFallback {
+                script: *b"Latn",
+                request_id: 3,
+            },
+        );
         assert!(matches!(
             reply(renderer, 3),
             RendererMsg::FontFallback { families, .. } if families.is_empty()
@@ -7208,8 +7250,8 @@ pub(crate) mod tests {
 
     /// What the browser gave no number, more files than go with a message,
     /// no file, a script that is no tag, and any question from a renderer
-    /// it doesn't serve the fonts are bad: answered with nothing, so the
-    /// renderer waits no more, and told to the UI thread as the reason.
+    /// it doesn't serve the fonts are bad: failed (let go unanswered), so
+    /// the renderer waits no more, and told to the UI thread as the reason.
     #[test]
     fn the_io_thread_refuses_font_questions_of_nothing_it_gave() {
         let (mut host, forwarded, renderer) = io_thread_host();
@@ -7222,29 +7264,42 @@ pub(crate) mod tests {
                 Some(BadMessageReason::FontRequest),
                 "{request_id}"
             );
-            match reply(renderer, request_id) {
-                RendererMsg::FontFamily { faces, .. } => assert!(faces.is_none()),
-                RendererMsg::FontFallback { families, .. } => assert!(families.is_empty()),
-                RendererMsg::FontFiles { files, .. } => assert!(files.is_empty()),
-                RendererMsg::FontUniqueName { face, .. } => assert!(face.is_none()),
-                other => panic!("{other:?}"),
-            }
+            assert!(matches!(
+                reply(renderer, request_id),
+                RendererMsg::RequestFailed {
+                    id,
+                    worker: None,
+                    reason: protocol::request::RequestFailure::Dropped,
+                } if id == request_id
+            ));
         };
-        host.on_message(routed(RendererHostMsg::GetFontFamily {
-            family: fonts.names().families,
-            request_id: 1,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontFamily {
+                family: fonts.names().families,
+                request_id: 1,
+            },
+        );
         refused(1);
         // No family answered yet: no file numbered.
-        host.on_message(routed(RendererHostMsg::GetFontFiles {
-            files: vec![0],
-            request_id: 2,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontFiles {
+                files: vec![0],
+                request_id: 2,
+            },
+        );
         refused(2);
-        host.on_message(routed(RendererHostMsg::GetFontFamily {
-            family: family_named(fonts, "Lato"),
-            request_id: 3,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontFamily {
+                family: family_named(fonts, "Lato"),
+                request_id: 3,
+            },
+        );
         let RendererMsg::FontFamily {
             faces: Some(faces), ..
         } = reply(renderer, 3)
@@ -7252,55 +7307,91 @@ pub(crate) mod tests {
             panic!("no faces");
         };
         let file = faces.faces[0].file;
-        host.on_message(routed(RendererHostMsg::GetFontFiles {
-            files: vec![file.checked_add(1).unwrap()],
-            request_id: 4,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontFiles {
+                files: vec![file.checked_add(1).unwrap()],
+                request_id: 4,
+            },
+        );
         refused(4);
-        host.on_message(routed(RendererHostMsg::GetFontFiles {
-            files: vec![file; 17],
-            request_id: 5,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontFiles {
+                files: vec![file; 17],
+                request_id: 5,
+            },
+        );
         refused(5);
-        host.on_message(routed(RendererHostMsg::GetFontFiles {
-            files: Vec::new(),
-            request_id: 6,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontFiles {
+                files: Vec::new(),
+                request_id: 6,
+            },
+        );
         refused(6);
-        host.on_message(routed(RendererHostMsg::GetFontFallback {
-            script: *b"La1n",
-            request_id: 7,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontFallback {
+                script: *b"La1n",
+                request_id: 7,
+            },
+        );
         refused(7);
-        host.on_message(routed(RendererHostMsg::GetFontUniqueName {
-            name: String::new(),
-            request_id: 10,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontUniqueName {
+                name: String::new(),
+                request_id: 10,
+            },
+        );
         refused(10);
-        host.on_message(routed(RendererHostMsg::GetFontUniqueName {
-            name: "a".repeat(protocol::font::FONT_UNIQUE_NAME_MAX_BYTES + 1),
-            request_id: 11,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontUniqueName {
+                name: "a".repeat(protocol::font::FONT_UNIQUE_NAME_MAX_BYTES + 1),
+                request_id: 11,
+            },
+        );
         refused(11);
         // Sixteen of it is one message's worth.
-        host.on_message(routed(RendererHostMsg::GetFontFiles {
-            files: vec![file; 16],
-            request_id: 8,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontFiles {
+                files: vec![file; 16],
+                request_id: 8,
+            },
+        );
         assert!(matches!(
             reply(renderer, 8),
             RendererMsg::FontFiles { files, .. } if files.len() == 16 && files.iter().all(Option::is_some)
         ));
         host.fonts = None;
-        host.on_message(routed(RendererHostMsg::GetFontFamily {
-            family: 0,
-            request_id: 9,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontFamily {
+                family: 0,
+                request_id: 9,
+            },
+        );
         refused(9);
-        host.on_message(routed(RendererHostMsg::GetFontUniqueName {
-            name: "Ahem".to_owned(),
-            request_id: 12,
-        }));
+        ask(
+            &mut host,
+            renderer,
+            RendererHostMsg::GetFontUniqueName {
+                name: "Ahem".to_owned(),
+                request_id: 12,
+            },
+        );
         refused(12);
         assert!(forwarded.try_recv().is_err());
     }

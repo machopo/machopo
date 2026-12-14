@@ -22,6 +22,7 @@ use dom_api::{DevToolsInterrupter, DevToolsQueued, PlatformTaskPriority};
 use protocol::control_channel::{ChannelLink, SendError, send_over, to_renderer};
 use protocol::message_name::Named;
 use protocol::renderer::{RendererMsg, Routed};
+use protocol::request::{ReplyWay, RequestFailure, RequestIds};
 use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerToken};
 
 /// One task for the renderer main thread.
@@ -352,9 +353,10 @@ pub struct MainThreadScheduler {
     /// The dedicated workers' numbers, from 1: the renderer's, as any
     /// thread may make one (a worker makes its own).
     worker_ids: WorkerIds,
-    /// The numbers of the main thread's calls that wait for the browser
-    /// (`sync_call`), from 1.
-    call_ids: CallIds,
+    /// The numbers of the renderer's requests that wait for the browser's
+    /// answer, from 1: one count for all its threads (the browser tells a
+    /// request failed by its number alone).
+    request_ids: RequestIds,
     /// A task for the engine's platform tasks ready waits
     /// (`platform_task_waker`), of each priority: V8 posts many at once,
     /// from its threads.
@@ -375,16 +377,6 @@ impl PlatformTasksPosted {
             PlatformTaskPriority::Normal => &self.normal,
             PlatformTaskPriority::Low => &self.low,
         }
-    }
-}
-
-/// The numbers of the calls that wait, from 1.
-#[derive(Debug)]
-struct CallIds(AtomicSequenceNumber<u64>);
-
-impl Default for CallIds {
-    fn default() -> Self {
-        Self(AtomicSequenceNumber::<u64>::starting_at(1))
     }
 }
 
@@ -861,11 +853,16 @@ impl MainThreadScheduler {
 
     /// A process-level call to the browser that waits for its answer (a mojo
     /// `[Sync]` call): `send` sends the message with the number given, and the
-    /// main thread waits for the answer of that number, which the browser's
+    /// calling thread waits for the answer of that number, which the browser's
     /// sender puts aside for it (`post_reply`), every task left queued, in
-    /// order. None if the renderer is shutting down or has gone first: nothing
+    /// order. Fails at once if the message wasn't sent; fails as the browser
+    /// says it does (`RequestFailed`, its answer refused or let go of); and
+    /// fails if the renderer is shutting down or has gone first: nothing
     /// will answer.
-    pub(crate) fn sync_call(&self, send: impl FnOnce(u64)) -> Option<RendererMsg> {
+    pub(crate) fn sync_call(
+        &self,
+        send: impl FnOnce(u64) -> Result<(), SendError>,
+    ) -> Result<RendererMsg, RequestFailure> {
         self.sync_call_of(None, send)
     }
 
@@ -875,17 +872,27 @@ impl MainThreadScheduler {
     pub(crate) fn sync_call_of(
         &self,
         local_root: Option<LocalFrameToken>,
-        send: impl FnOnce(u64),
-    ) -> Option<RendererMsg> {
+        send: impl FnOnce(u64) -> Result<(), SendError>,
+    ) -> Result<RendererMsg, RequestFailure> {
         // The whole of the wait, with the message sent in it: what the
         // tests that count the main thread's waits for the browser count.
         let _span = trace_event::trace_event!("SyncCall");
-        let id = self.call_ids.0.get_next();
-        send(id);
-        self.state.sync_wait(id, |extra| {
+        let id = self.request_ids.next();
+        // Before it is sent: its answer may come before `sync_wait` looks.
+        self.state.expect_reply(id);
+        if let Err(error) = send(id) {
+            self.state.forget_reply(id);
+            return Err(error.into());
+        }
+        let reply = self.state.sync_wait(id, |extra| {
             extra.shutting_down
                 || local_root.is_some_and(|root| extra.destroyed_roots.contains(&root))
-        })
+        });
+        match reply {
+            Some(RendererMsg::RequestFailed { reason, .. }) => Err(reason),
+            Some(reply) => Ok(reply),
+            None => Err(RequestFailure::Gone),
+        }
     }
 
     /// The browser's answer to the call numbered `id` (`sync_call`), for
@@ -1240,6 +1247,10 @@ impl RendererSender {
             RendererMsg::DedicatedWorkerScript { worker, .. } => {
                 Some(WorkerToken::Dedicated(*worker))
             }
+            RendererMsg::RequestFailed {
+                worker: Some(worker),
+                ..
+            } => Some(*worker),
             _ => None,
         };
         if let Some(worker) = worker_target {
@@ -1251,8 +1262,14 @@ impl RendererSender {
             }
             return Ok(());
         }
-        // An answer the main thread waits for, not a task.
-        if let RendererMsg::StorageAreaOpened { request_id, .. }
+        // An answer the main thread waits for, not a task; or that the
+        // request it waits for failed.
+        if let RendererMsg::RequestFailed {
+            id: request_id,
+            worker: None,
+            ..
+        }
+        | RendererMsg::StorageAreaOpened { request_id, .. }
         | RendererMsg::Cookies { request_id, .. }
         | RendererMsg::CookiesEnabled { request_id, .. }
         | RendererMsg::FontFamily { request_id, .. }
@@ -1351,6 +1368,24 @@ impl RendererSender {
     }
 }
 
+/// The browser answers a renderer's requests by its sender
+/// (`protocol::request::Responder`).
+impl ReplyWay for RendererSender {
+    type Msg = RendererMsg;
+
+    fn send_reply(
+        &self,
+        local_root: Option<LocalFrameToken>,
+        msg: RendererMsg,
+    ) -> Result<(), SendError> {
+        self.send(local_root, msg)
+    }
+
+    fn request_failed(id: u64, worker: Option<WorkerToken>, reason: RequestFailure) -> RendererMsg {
+        RendererMsg::RequestFailed { id, worker, reason }
+    }
+}
+
 /// The renderer main thread has gone, and its queue with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RendererGone;
@@ -1363,9 +1398,23 @@ pub struct RendererReceiver {
 }
 
 impl RendererReceiver {
-    /// The browser's answer to the call numbered `request_id`, waited for
-    /// as the main thread waits for it, for tests that stand in for a
-    /// renderer.
+    /// The renderer has gone, for tests that stand in for one: what is
+    /// sent to it from now on fails, as once its main thread has gone.
+    pub fn close_for_testing(&self) {
+        self.scheduler.close();
+    }
+
+    /// The call numbered `request_id` waits for its answer, as the main
+    /// thread's do from before they are sent, for tests that stand in for a
+    /// renderer: an answer to a call no thread waits for is dropped.
+    pub fn expect_reply_for_testing(&self, request_id: u64) {
+        self.scheduler.state.expect_reply(request_id);
+    }
+
+    /// The browser's answer to the call numbered `request_id`
+    /// ([`expect_reply_for_testing`](Self::expect_reply_for_testing)'s),
+    /// waited for as the main thread waits for it, for tests that stand in
+    /// for a renderer.
     pub fn reply_for_testing(&self, request_id: u64) -> Option<RendererMsg> {
         self.scheduler
             .state
@@ -1589,14 +1638,14 @@ mod tests {
     }
 
     /// A call that waits takes its own answer alone: tasks posted before
-    /// and after it stay queued, in order, and another call's answer
-    /// stays for that call.
+    /// and after it stay queued, in order, and an answer to a call no one
+    /// waits for (one never asked, or one given up) is dropped, not kept.
     #[test]
     fn a_call_that_waits_takes_its_answer_alone() {
         let (sender, _compositor, receiver) = channel();
         let scheduler = receiver.scheduler.clone();
         sender.send(None, RendererMsg::WasHidden).unwrap();
-        // The next call's answer, there before this one's comes.
+        // An answer to a call not asked yet: no one's.
         sender.send(None, opened(2, 2)).unwrap();
         let reply = within({
             let scheduler = scheduler.clone();
@@ -1609,12 +1658,13 @@ mod tests {
                         sender.send(None, RendererMsg::WasShown).unwrap();
                         sender.send(None, opened(id, 1)).unwrap();
                     });
+                    Ok(())
                 })
             }
         });
         assert!(matches!(
             reply,
-            Some(RendererMsg::StorageAreaOpened {
+            Ok(RendererMsg::StorageAreaOpened {
                 area: Some(protocol::renderer::OpenedStorageArea { area: 1, .. }),
                 ..
             })
@@ -1623,13 +1673,116 @@ mod tests {
             .map(|task| kind(&task))
             .collect();
         assert_eq!(all, ["browser", "browser"]);
-        // The other answer was kept for its own call.
+        assert!(receiver.take_replies_for_testing().is_empty());
+    }
+
+    /// An answer that comes as the call is sent, before it waits, is kept
+    /// for it: the call waits for it from before it is sent.
+    #[test]
+    fn a_call_takes_an_answer_that_comes_as_it_is_sent() {
+        let (sender, _compositor, receiver) = channel();
+        let scheduler = receiver.scheduler.clone();
+        let reply = within(move || {
+            scheduler.sync_call(|id| {
+                sender.send(None, opened(id, 4)).unwrap();
+                Ok(())
+            })
+        });
         assert!(matches!(
-            within(move || scheduler.sync_call(|_| {})),
-            Some(RendererMsg::StorageAreaOpened {
-                area: Some(protocol::renderer::OpenedStorageArea { area: 2, .. }),
+            reply,
+            Ok(RendererMsg::StorageAreaOpened {
+                area: Some(protocol::renderer::OpenedStorageArea { area: 4, .. }),
                 ..
             })
+        ));
+    }
+
+    /// A call whose message wasn't sent fails at once, and why: it waits
+    /// for nothing, and an answer to it is no one's.
+    #[test]
+    fn a_call_not_sent_fails_at_once() {
+        let (sender, _compositor, receiver) = channel();
+        let scheduler = receiver.scheduler.clone();
+        for (error, failure) in [
+            (SendError::Refused, RequestFailure::NotSent),
+            (SendError::Gone, RequestFailure::Gone),
+        ] {
+            let mut asked = 0;
+            let reply = within({
+                let scheduler = scheduler.clone();
+                move || {
+                    let reply = scheduler.sync_call(|id| {
+                        asked = id;
+                        Err(error)
+                    });
+                    (reply, asked)
+                }
+            });
+            assert_eq!(reply.0.err(), Some(failure));
+            sender.send(None, opened(reply.1, 1)).unwrap();
+            assert!(receiver.take_replies_for_testing().is_empty());
+        }
+    }
+
+    /// The browser saying a call failed, in its answer's place, ends the
+    /// call with why.
+    #[test]
+    fn a_call_the_browser_says_failed_fails() {
+        let (sender, _compositor, receiver) = channel();
+        let scheduler = receiver.scheduler.clone();
+        for reason in [RequestFailure::Dropped, RequestFailure::ReplyRefused] {
+            let reply = within({
+                let scheduler = scheduler.clone();
+                let sender = sender.clone();
+                move || {
+                    scheduler.sync_call(|id| {
+                        std::thread::spawn(move || {
+                            sender
+                                .send(
+                                    None,
+                                    RendererMsg::RequestFailed {
+                                        id,
+                                        worker: None,
+                                        reason,
+                                    },
+                                )
+                                .unwrap();
+                        });
+                        Ok(())
+                    })
+                }
+            });
+            assert_eq!(reply.err(), Some(reason));
+        }
+        assert!(scheduler.try_next(TaskQueues::ALL).is_none());
+    }
+
+    /// A worker's request that failed is told to the worker's thread, not
+    /// to the main thread's calls.
+    #[test]
+    fn a_workers_failed_request_goes_to_its_thread() {
+        let (sender, _compositor, receiver) = channel();
+        let worker = WorkerToken::Dedicated(DedicatedWorkerToken([42; 16]));
+        let tasks = Arc::new(crate::worker_thread::WorkerScheduler::default());
+        receiver
+            .scheduler
+            .add_worker_route(worker, Arc::clone(&tasks));
+        receiver.expect_reply_for_testing(1);
+        sender
+            .send(
+                None,
+                RendererMsg::RequestFailed {
+                    id: 1,
+                    worker: Some(worker),
+                    reason: RequestFailure::Dropped,
+                },
+            )
+            .unwrap();
+        assert!(receiver.take_replies_for_testing().is_empty());
+        assert!(matches!(
+            tasks.try_next(|_| true),
+            Some(crate::worker_thread::WorkerTask::Browser(msg))
+                if matches!(*msg, RendererMsg::RequestFailed { id: 1, worker: Some(w), .. } if w == worker)
         ));
     }
 
@@ -1644,10 +1797,11 @@ mod tests {
             move || {
                 scheduler.sync_call(|_| {
                     std::thread::spawn(move || sender.send(None, RendererMsg::Shutdown).unwrap());
+                    Ok(())
                 })
             }
         });
-        assert!(reply.is_none());
+        assert_eq!(reply.err(), Some(RequestFailure::Gone));
         assert!(matches!(
             scheduler.try_next(TaskQueues::ALL),
             Some(MainThreadTask::Browser { msg, .. }) if matches!(msg.as_ref(), RendererMsg::Shutdown)
@@ -1655,7 +1809,14 @@ mod tests {
 
         let (sender, _compositor, receiver) = channel();
         let scheduler = receiver.scheduler.clone();
-        assert!(within(move || scheduler.sync_call(|_| scheduler.close())).is_none());
+        assert_eq!(
+            within(move || scheduler.sync_call(|_| {
+                scheduler.close();
+                Ok(())
+            }))
+            .err(),
+            Some(RequestFailure::Gone)
+        );
         assert!(sender.send(None, opened(1, 1)).is_err());
     }
 
@@ -1790,10 +1951,11 @@ mod tests {
                             .unwrap();
                         destroyed.send(()).unwrap();
                     });
+                    Ok(())
                 })
             }
         });
-        assert!(reply_a.is_none());
+        assert_eq!(reply_a.err(), Some(RequestFailure::Gone));
         // The call gives up as soon as the root is marked destroyed, which
         // `send` does before it posts the synthetic Detach: what it posted
         // is all there once it has returned.
@@ -1828,12 +1990,13 @@ mod tests {
                     std::thread::spawn(move || {
                         sender.send(None, opened(id, 99)).unwrap();
                     });
+                    Ok(())
                 })
             }
         });
         assert!(matches!(
             reply_b,
-            Some(RendererMsg::StorageAreaOpened {
+            Ok(RendererMsg::StorageAreaOpened {
                 area: Some(protocol::renderer::OpenedStorageArea { area: 99, .. }),
                 ..
             })

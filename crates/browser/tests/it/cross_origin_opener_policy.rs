@@ -228,7 +228,9 @@ impl Tabs {
             events,
         )
         .expect("the popup is made");
-        opener.window_opened(&params, &opened, initial_loader);
+        opener
+            .window_opened(&params, &opened, initial_loader)
+            .unwrap();
         opened
     }
 
@@ -432,7 +434,7 @@ fn a_same_origin_pages_frames_of_another_origin_open_windows_with_no_opener() {
                 "{path}, the iframe's: {of_another_origin}"
             );
             assert_eq!(params.name, if expected { "" } else { "asked" });
-            tab.window_ignored(&params);
+            tab.window_ignored(&params).unwrap();
         }
         tab.shutdown(&mut tabs.hosts);
     }

@@ -174,6 +174,38 @@ fn create_new_window_enforces_opens_windows_popup_blocker_and_automation() {
     auto_tab.shutdown(&mut hosts);
 }
 
+/// The answer to a window opened as its opener's renderer went doesn't get
+/// there, and the embedder is told so: it closes the window, which no page
+/// has.
+#[test]
+fn a_window_whose_opener_went_is_told_unanswered() {
+    let server = server(&[("/", Route::ok("text/html", "<!DOCTYPE html>"))]);
+    let (mut tab, host_rx) = crate::visible_url::tab();
+    crate::visible_url::load(&mut tab, &host_rx, &server.url("/"));
+    tab.set_opens_windows(true);
+    let opener = tab.frame_tree().root_local_token();
+    let ask = |request_id| RendererHostMsg::CreateNewWindow {
+        request_id,
+        opener,
+        url: server.url("/next"),
+        name: String::new(),
+        user_gesture: true,
+        noopener: false,
+        noreferrer: false,
+        referrer_policy: Default::default(),
+        post_data: None,
+    };
+    tab.on_renderer_message(&ask(1));
+    tab.on_renderer_message(&ask(2));
+    let [answered, unanswered] =
+        <[_; 2]>::try_from(tab.take_new_windows()).expect("two new windows");
+    assert_eq!(tab.window_ignored(&answered), Ok(()));
+    // As one whose channel is over.
+    tab.deliver_renderer_gone();
+    assert!(tab.window_ignored(&unanswered).is_err());
+    tab.shutdown();
+}
+
 /// A sandboxed iframe without `allow-popups` that sends `CreateNewWindow`
 /// anyway is terminated as a compromised renderer.
 #[test]
@@ -287,7 +319,7 @@ fn a_cross_site_iframes_window_keeps_its_opener() {
     let [params] = <[_; 1]>::try_from(tab.take_new_windows()).expect("one new window");
     assert!(!params.noopener, "the iframe's renderer holds its origin");
     assert_eq!(params.url, b_url);
-    tab.window_ignored(&params);
+    tab.window_ignored(&params).unwrap();
     tab.shutdown();
 }
 
@@ -450,7 +482,9 @@ fn new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap() 
         Some("renamed_before_swap")
     );
 
-    opener.window_opened(&params, &opened, initial_loader);
+    opener
+        .window_opened(&params, &opened, initial_loader)
+        .unwrap();
     let old_renderer = opened.renderer_id();
     opened.navigate(&mut hosts, b_url.clone());
 

@@ -31,6 +31,7 @@ use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{
     CursorType, MenuItem, MenuItemKind, PopupMenu, PopupMenuResult, RendererHostMsg,
 };
+use protocol::request::RequestFailure;
 use protocol::{DevToolsFrameToken, LocalFrameToken};
 use url::Url;
 
@@ -6170,11 +6171,7 @@ impl dom_api::FrameClient for RendererFrameClient {
         let reply = self
             .scheduler
             .sync_call_of(Some(self.local_root), |request_id| {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.to_browser.send(RendererHostMsg::CreateNewWindow {
+                self.to_browser.send(RendererHostMsg::CreateNewWindow {
                     request_id,
                     opener: asked.opener,
                     url: asked.url.to_owned(),
@@ -6186,10 +6183,12 @@ impl dom_api::FrameClient for RendererFrameClient {
                     post_data: asked
                         .post_data
                         .map(|(ct, body)| crate::blob::to_post_data(ct.to_owned(), body)),
-                });
+                })
             });
+        // A call that failed opened nothing, as one the popup blocker
+        // blocked: `null`, and the user's activation is kept.
         match reply {
-            Some(RendererMsg::NewWindowCreated {
+            Ok(RendererMsg::NewWindowCreated {
                 reply:
                     CreateNewWindowReply::Created {
                         page,
@@ -6212,16 +6211,16 @@ impl dom_api::FrameClient for RendererFrameClient {
                 focused,
                 initial_loader,
             ))),
-            Some(RendererMsg::NewWindowCreated {
+            Ok(RendererMsg::NewWindowCreated {
                 reply: CreateNewWindowReply::Ignored,
                 ..
             }) => dom_api::NewWindow::Ignored,
-            Some(RendererMsg::NewWindowCreated {
+            Ok(RendererMsg::NewWindowCreated {
                 reply: CreateNewWindowReply::Blocked,
                 ..
             })
-            | Some(_)
-            | None => dom_api::NewWindow::Blocked,
+            | Ok(_)
+            | Err(_) => dom_api::NewWindow::Blocked,
         }
     }
 
@@ -6682,21 +6681,15 @@ impl dom_api::LoadSink for RendererLoadSink {
         let mut sync_request_id = 0u64;
         let reply = self.scheduler.sync_call_of(Some(self.local_root), |id| {
             sync_request_id = id;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self.to_browser.send(RendererHostMsg::FetchResourceSync {
+            self.to_browser.send(RendererHostMsg::FetchResourceSync {
                 request_id: id,
                 loader,
                 request: resource,
-            });
+            })
         });
         match reply {
-            Some(protocol::renderer::RendererMsg::SyncResourceResponse {
-                redirects,
-                result,
-                ..
+            Ok(protocol::renderer::RendererMsg::SyncResourceResponse {
+                redirects, result, ..
             }) => {
                 if devtools_reported {
                     for hop in &redirects {
@@ -6706,18 +6699,22 @@ impl dom_api::LoadSink for RendererLoadSink {
                 }
                 crate::loader::sync_xhr_outcome(result)
             }
-            _ => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.to_browser.send(RendererHostMsg::CancelSyncResource {
-                    request_id: sync_request_id,
-                });
+            // Failed (or answered otherwise): a network error, XHR's
+            // `NetworkError`. A load the browser may still have goes.
+            failed => {
+                if !matches!(failed, Err(RequestFailure::NotSent)) {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy unhandled send result"
+                    )]
+                    let _ = self.to_browser.send(RendererHostMsg::CancelSyncResource {
+                        request_id: sync_request_id,
+                    });
+                }
                 if devtools_reported {
                     self.network_agent.did_cancel(devtools_id);
                 }
-                dom_api::SyncXhrOutcome::Aborted
+                dom_api::SyncXhrOutcome::NetworkError
             }
         }
     }
@@ -6879,16 +6876,14 @@ impl dom_api::StorageHost for RendererStorageHost {
         let reply = self
             .scheduler
             .sync_call_of(Some(self.local_root), |request_id| {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.to_browser.send(RendererHostMsg::OpenStorageArea {
+                self.to_browser.send(RendererHostMsg::OpenStorageArea {
                     frame,
                     kind,
                     request_id,
-                });
-            })?;
+                })
+            })
+            // Failed: none, HTML's `SecurityError`; asked again next time.
+            .ok()?;
         match reply {
             protocol::renderer::RendererMsg::StorageAreaOpened { area, .. } => area,
             _ => None,
@@ -6948,18 +6943,15 @@ pub(super) struct RendererCookieHost {
 impl dom_api::CookieHost for RendererCookieHost {
     fn cookies(&self, loader: u64, url: &str) -> String {
         let reply = self.scheduler.sync_call(|request_id| {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self.to_browser.send(RendererHostMsg::GetCookies {
+            self.to_browser.send(RendererHostMsg::GetCookies {
                 loader,
                 url: url.to_owned(),
                 request_id,
-            });
+            })
         });
+        // Failed: none, as for no cookie.
         match reply {
-            Some(protocol::renderer::RendererMsg::Cookies { cookies, .. }) => cookies,
+            Ok(protocol::renderer::RendererMsg::Cookies { cookies, .. }) => cookies,
             _ => String::new(),
         }
     }
@@ -6978,19 +6970,16 @@ impl dom_api::CookieHost for RendererCookieHost {
 
     fn cookies_enabled(&self, loader: u64, url: &str) -> bool {
         let reply = self.scheduler.sync_call(|request_id| {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self.to_browser.send(RendererHostMsg::CookiesEnabled {
+            self.to_browser.send(RendererHostMsg::CookiesEnabled {
                 loader,
                 url: url.to_owned(),
                 request_id,
-            });
+            })
         });
+        // Failed: not enabled.
         matches!(
             reply,
-            Some(protocol::renderer::RendererMsg::CookiesEnabled { enabled: true, .. })
+            Ok(protocol::renderer::RendererMsg::CookiesEnabled { enabled: true, .. })
         )
     }
 }
@@ -7280,4 +7269,182 @@ fn compute_intersections(
         }
         due
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use dom_api::{CookieHost, StorageHost};
+    use protocol::renderer::{RendererMsg, Routed};
+    use protocol::request::RequestFailure;
+
+    use super::*;
+
+    /// A browser that answers each call the renderer sends it with
+    /// `answer`: what the renderer's hosts give its pages then.
+    fn browser_answering(
+        answer: impl Fn(&RendererHostMsg) -> RendererMsg + Send + 'static,
+    ) -> (
+        BrowserSender,
+        std::sync::Arc<crate::task_queue::MainThreadScheduler>,
+    ) {
+        let (to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let (to_browser, asked) = crossbeam_channel::unbounded::<Routed<RendererHostMsg>>();
+        std::thread::spawn(move || {
+            for Routed { local_root, msg } in asked {
+                if to_renderer.send(local_root, answer(&msg)).is_err() {
+                    return;
+                }
+            }
+        });
+        (BrowserSender::from(to_browser), renderer.scheduler.clone())
+    }
+
+    /// Fails the call `msg` for `reason`, in its answer's place.
+    fn failed(msg: &RendererHostMsg, reason: RequestFailure) -> RendererMsg {
+        RendererMsg::RequestFailed {
+            id: msg.sync_request_id().expect("a sync call"),
+            worker: None,
+            reason,
+        }
+    }
+
+    /// A cookie read that fails is no cookie, and cookies not enabled.
+    #[test]
+    fn a_cookie_call_that_fails_is_no_cookie() {
+        for reason in [RequestFailure::Dropped, RequestFailure::ReplyRefused] {
+            let (to_browser, scheduler) = browser_answering(move |msg| failed(msg, reason));
+            let host = RendererCookieHost {
+                to_browser,
+                scheduler,
+            };
+            assert_eq!(host.cookies(1, "https://a.example/"), "");
+            assert!(!host.cookies_enabled(1, "https://a.example/"));
+        }
+        // What the browser answers otherwise is given.
+        let (to_browser, scheduler) = browser_answering(|msg| match msg {
+            RendererHostMsg::GetCookies { request_id, .. } => RendererMsg::Cookies {
+                request_id: *request_id,
+                cookies: "a=b".to_owned(),
+            },
+            RendererHostMsg::CookiesEnabled { request_id, .. } => RendererMsg::CookiesEnabled {
+                request_id: *request_id,
+                enabled: true,
+            },
+            other => panic!("{other:?}"),
+        });
+        let host = RendererCookieHost {
+            to_browser,
+            scheduler,
+        };
+        assert_eq!(host.cookies(1, "https://a.example/"), "a=b");
+        assert!(host.cookies_enabled(1, "https://a.example/"));
+    }
+
+    /// A storage area that fails to open is none (HTML's `SecurityError`).
+    #[test]
+    fn a_storage_area_that_fails_to_open_is_none() {
+        let root = LocalFrameToken([1; 16]);
+        let (to_browser, scheduler) =
+            browser_answering(|msg| failed(msg, RequestFailure::ReplyRefused));
+        let host = RendererStorageHost {
+            local_root: root,
+            to_browser,
+            scheduler,
+        };
+        assert!(
+            host.open_storage_area(root, dom::StorageKind::Local)
+                .is_none()
+        );
+        let (to_browser, scheduler) = browser_answering(|msg| match msg {
+            RendererHostMsg::OpenStorageArea { request_id, .. } => RendererMsg::StorageAreaOpened {
+                request_id: *request_id,
+                area: Some(protocol::renderer::OpenedStorageArea {
+                    area: 3,
+                    items: None,
+                }),
+            },
+            other => panic!("{other:?}"),
+        });
+        let host = RendererStorageHost {
+            local_root: root,
+            to_browser,
+            scheduler,
+        };
+        assert_eq!(
+            host.open_storage_area(root, dom::StorageKind::Session)
+                .map(|opened| opened.area),
+            Some(3)
+        );
+    }
+
+    /// A synchronous XHR whose call fails is a network error, XHR's
+    /// `NetworkError`; the browser told to let go of its load, unless the
+    /// request wasn't sent.
+    #[test]
+    fn a_sync_xhr_whose_call_fails_is_a_network_error() {
+        use dom_api::LoadSink;
+
+        let (cancelled, cancels) = crossbeam_channel::unbounded();
+        let (to_browser, scheduler) = browser_answering(move |msg| match msg {
+            RendererHostMsg::CancelSyncResource { request_id } => {
+                cancelled.send(*request_id).unwrap();
+                // Not a call: whatever it gets is no one's.
+                RendererMsg::WasShown
+            }
+            msg => failed(msg, RequestFailure::ReplyRefused),
+        });
+        let log_agent = Rc::new(super::super::log_agent::LogAgent::new(to_browser.clone()));
+        let mut sink = RendererLoadSink {
+            local_root: LocalFrameToken([1; 16]),
+            to_browser: to_browser.clone(),
+            scheduler,
+            request_urls: crate::loader::RequestUrls::default(),
+            blob_urls: crate::loader::BlobUrls::new(to_browser.clone()),
+            network_agent: Rc::new(super::super::network_agent::NetworkAgent::new(
+                to_browser, 1, log_agent,
+            )),
+            xhr_streams: XhrStreams::default(),
+        };
+        let request = dom::FetchRequest {
+            id: 1,
+            document: Some(dom::NodeId::from_raw(1)),
+            url: "https://a.example/".to_owned(),
+            method: "GET".to_owned(),
+            headers: Vec::new(),
+            body: None,
+            mode: dom::RequestMode::default(),
+            credentials: dom::RequestCredentials::default(),
+            redirect: dom::RequestRedirect::default(),
+            cache: dom::RequestCache::default(),
+            initiator: "https://a.example".to_owned(),
+            referrer: None,
+            referrer_policy: dom::ReferrerPolicy::Default,
+            keepalive: false,
+            use_cors_preflight: false,
+            is_xhr: true,
+        };
+        let outcome = sink.fetch_sync(FrameId(0), &request, &dom_api::FetchOrigin::default());
+        assert!(matches!(outcome, dom_api::SyncXhrOutcome::NetworkError));
+        assert!(
+            cancels
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok()
+        );
+    }
+
+    /// A font call that fails is a font the system doesn't have.
+    #[test]
+    fn a_font_call_that_fails_is_no_font() {
+        use text::FontDataService;
+
+        let (to_browser, scheduler) = browser_answering(|msg| failed(msg, RequestFailure::Dropped));
+        let mut fonts = crate::font_data::BrowserFontDataService {
+            to_browser,
+            scheduler,
+        };
+        assert!(fonts.family(0).is_none());
+        assert!(fonts.fallback(*b"Latn").is_empty());
+        assert!(fonts.files(&[0]).iter().all(Option::is_none));
+        assert!(fonts.unique_name("Ahem").is_none());
+    }
 }

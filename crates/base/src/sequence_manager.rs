@@ -19,10 +19,14 @@
 //! tasks as it selects the next one): a task posted while another ran past
 //! a timer's time comes before the timer.
 
+mod sync_replies;
+
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+use self::sync_replies::{SyncReplies, Waited};
 
 /// How soon a queue's tasks are taken among the queues asked for
 /// (Chromium's `TaskQueue::QueuePriority`, which has more).
@@ -117,9 +121,9 @@ struct State<S: Spec> {
     next: u64,
     /// The thread has gone: nothing is posted any more.
     closed: bool,
-    /// The answers to the thread's calls that wait
-    /// ([`SequenceManager::sync_wait`]), by number: not tasks.
-    replies: HashMap<u64, S::Reply>,
+    /// The thread's calls that wait ([`SequenceManager::sync_wait`]) and
+    /// their answers: not tasks.
+    replies: SyncReplies<S::Reply>,
     extra: S::Extra,
 }
 
@@ -131,7 +135,7 @@ impl<S: Spec> Default for State<S> {
             delayed_order: 0,
             next: 0,
             closed: false,
-            replies: HashMap::new(),
+            replies: SyncReplies::default(),
             extra: S::Extra::default(),
         }
     }
@@ -434,16 +438,35 @@ impl<S: Spec> SequenceManager<S> {
         state.earliest(&wanted).is_some()
     }
 
-    /// Waits for the answer numbered `id` (a mojo `[Sync]` call's), every
-    /// task left queued, in order. None once the thread has gone, or as
-    /// `give_up` says of the user's state: nothing will answer.
+    /// The call numbered `id` waits for its answer from now on: what
+    /// answers it is kept for [`sync_wait`](Self::sync_wait), whenever it
+    /// comes. Before the call is sent, so its answer can't come first.
+    pub fn expect_reply(&self, id: u64) {
+        self.lock().replies.expect(id);
+    }
+
+    /// The call numbered `id` doesn't wait any more (it wasn't sent): an
+    /// answer to it is dropped.
+    pub fn forget_reply(&self, id: u64) {
+        self.lock().replies.forget(id);
+    }
+
+    /// Waits for the answer numbered `id` (a mojo `[Sync]` call's,
+    /// [`expect_reply`](Self::expect_reply)'s), every task left queued, in
+    /// order. None once the thread has gone, or as `give_up` says of the
+    /// user's state: nothing will answer, and an answer that comes later is
+    /// dropped. Either way the call is over: it waits no more.
     pub fn sync_wait(&self, id: u64, give_up: impl Fn(&S::Extra) -> bool) -> Option<S::Reply> {
         let mut state = self.lock();
         loop {
-            if let Some(reply) = state.replies.remove(&id) {
-                return Some(reply);
+            match state.replies.take(id) {
+                Waited::Answered(reply) => return Some(reply),
+                // Not expected: no answer is kept for it.
+                Waited::Over => return None,
+                Waited::Waiting => {}
             }
             if state.closed || give_up(&state.extra) {
+                state.replies.forget(id);
                 return None;
             }
             state = self
@@ -456,20 +479,21 @@ impl<S: Spec> SequenceManager<S> {
     /// The answers no call has waited for yet, taken, by number: for a
     /// test that stands in for the threads that would wait.
     pub fn take_replies(&self) -> Vec<(u64, S::Reply)> {
-        let mut replies: Vec<_> = self.lock().replies.drain().collect();
-        replies.sort_unstable_by_key(|(id, _)| *id);
-        replies
+        self.lock().replies.take_answered()
     }
 
     /// The answer to the call numbered `id` ([`sync_wait`](Self::sync_wait)),
-    /// for that call alone.
+    /// for that call alone; dropped if no call waits for it (given up, or
+    /// answered already).
     pub fn post_reply(&self, id: u64, reply: S::Reply) -> Result<(), Closed> {
         {
             let mut state = self.lock();
             if state.closed {
                 return Err(Closed);
             }
-            state.replies.insert(id, reply);
+            if !state.replies.post(id, reply) {
+                return Ok(());
+            }
         }
         // Multiple threads (e.g. the main thread and a dedicated worker calling
         // `BrowserFontDataService`) may `sync_wait` concurrently for distinct
@@ -487,6 +511,7 @@ impl<S: Spec> SequenceManager<S> {
             for queue in &mut state.queues {
                 queue.clear();
             }
+            state.replies.close();
         }
         self.ready.notify_all();
         self.replies_ready.notify_all();
@@ -693,6 +718,8 @@ mod tests {
     fn a_call_takes_its_answer_alone_or_gives_up() {
         let manager = Arc::new(SequenceManager::<Test>::default());
         manager.post(Queue::A, 1).unwrap();
+        manager.expect_reply(7);
+        manager.expect_reply(9);
         let answering = manager.clone();
         let answer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
@@ -727,15 +754,54 @@ mod tests {
     fn answers_no_call_waited_for_are_taken_by_number() {
         let manager = SequenceManager::<Test>::default();
         manager.post(Queue::A, 1).unwrap();
+        manager.expect_reply(7);
+        manager.expect_reply(8);
         manager.post_reply(8, "eight").unwrap();
         manager.post_reply(7, "seven").unwrap();
         assert_eq!(manager.take_replies(), [(7, "seven"), (8, "eight")]);
         assert_eq!(manager.take_replies(), []);
         assert_eq!(drain(&manager), [1]);
+        manager.expect_reply(7);
         manager.post_reply(7, "again").unwrap();
         assert_eq!(manager.take_replies(), [(7, "again")]);
         manager.close();
         assert_eq!(manager.sync_wait(7, |extra| extra.give_up), None);
+    }
+
+    /// An answer is kept only for a call that waits for it: one to a call
+    /// given up, one not sent, a second one, and one to a number never
+    /// asked are dropped as they come, none left behind.
+    #[test]
+    fn answers_no_call_waits_for_are_dropped() {
+        let manager = SequenceManager::<Test>::default();
+        manager.expect_reply(1);
+        manager.with_extra(|extra| extra.give_up = true);
+        assert_eq!(manager.sync_wait(1, |extra| extra.give_up), None);
+        manager.with_extra(|extra| extra.give_up = false);
+        manager.post_reply(1, "late").unwrap();
+        manager.expect_reply(2);
+        manager.forget_reply(2);
+        manager.post_reply(2, "not sent").unwrap();
+        manager.expect_reply(3);
+        manager.post_reply(3, "first").unwrap();
+        manager.post_reply(3, "second").unwrap();
+        manager.post_reply(4, "never asked").unwrap();
+        assert_eq!(manager.take_replies(), [(3, "first")]);
+        assert!(manager.lock().replies.is_empty());
+        // Not expected: nothing to wait for.
+        assert_eq!(manager.sync_wait(5, |_| false), None);
+    }
+
+    /// The thread gone, no answer is kept.
+    #[test]
+    fn closing_lets_every_call_go() {
+        let manager = SequenceManager::<Test>::default();
+        manager.expect_reply(1);
+        manager.expect_reply(2);
+        manager.post_reply(2, "two").unwrap();
+        manager.close();
+        assert!(manager.lock().replies.is_empty());
+        assert_eq!(manager.post_reply(1, "one"), Err(Closed));
     }
 
     /// Tasks taken out of a queue come in order, the rest staying in
@@ -805,6 +871,7 @@ mod tests {
             let mut handles = Vec::new();
             for offset in 0..WAITERS {
                 let id = round * WAITERS + offset + 1;
+                manager.expect_reply(id);
                 let manager = manager.clone();
                 let barrier = barrier.clone();
                 let tx = tx.clone();
@@ -855,6 +922,7 @@ mod tests {
         let manager = Arc::new(SequenceManager::<Test>::default());
         for round in 0..20 {
             let barrier = Arc::new(Barrier::new(3));
+            manager.expect_reply(1000 + round);
             let sync_mgr = manager.clone();
             let sync_bar = barrier.clone();
             let sync_thread = std::thread::spawn(move || {

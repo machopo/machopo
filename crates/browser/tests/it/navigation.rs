@@ -8198,7 +8198,7 @@ mod query_element {
                 });
                 for params in web_contents.take_new_windows() {
                     created += 1;
-                    web_contents.window_ignored(&params);
+                    web_contents.window_ignored(&params).unwrap();
                 }
             }
             // The click's task is over by the visual state it then gives.
@@ -8223,7 +8223,7 @@ mod query_element {
                 });
                 for params in web_contents.take_new_windows() {
                     created += 1;
-                    web_contents.window_ignored(&params);
+                    web_contents.window_ignored(&params).unwrap();
                 }
             }
             assert_eq!(asked, Vec::from_iter(opened), "{tokens} {button:?}");

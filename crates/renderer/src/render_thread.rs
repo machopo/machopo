@@ -3068,8 +3068,10 @@ impl RenderThread {
                     active.handle_clipboard_paste(token, text.as_deref());
                 }
             }
-            // The sender puts it aside for the call waiting for it.
-            RendererMsg::StorageAreaOpened { .. }
+            // The sender puts it aside for the call waiting for it (or a
+            // worker's thread's).
+            RendererMsg::RequestFailed { .. }
+            | RendererMsg::StorageAreaOpened { .. }
             | RendererMsg::Cookies { .. }
             | RendererMsg::CookiesEnabled { .. }
             | RendererMsg::FontFamily { .. }

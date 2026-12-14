@@ -14,6 +14,7 @@
 //! | [`broadcast_channel`] | `third_party/blink/public/mojom/broadcastchannel/` same-storage-key channel registration and message delivery |
 //! | [`prescan`] | HTML `<meta>` prescan for charset and script engine kind |
 //! | [`renderer`] | `content/common/{widget,frame}.mojom`, `blink.mojom.Widget` |
+//! | [`request`] | (Firefox's IPDL resolvers) what makes a request that waits for an answer end in one result |
 //! | [`viz`] | `services/viz/public/mojom/compositing/*.mojom` |
 //! | [`network`] | `services/network/public/mojom` |
 //! | [`header_list`] | HTTP header list shared between browser and renderer |
@@ -67,6 +68,7 @@ pub mod permissions_policy;
 pub mod prescan;
 mod relay_buffer;
 pub mod renderer;
+pub mod request;
 pub mod sandbox;
 pub mod viz;
 pub mod webdriver;

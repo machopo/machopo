@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use base::SequenceNumber;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use protocol::TabId;
+use protocol::control_channel::SendError;
 use protocol::renderer::{
     OpenedStorageArea, PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE, PER_STORAGE_AREA_QUOTA, RendererMsg,
     StorageChange, StorageKind, storage_quota_for,
@@ -42,6 +43,13 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE items (
 /// The way to a renderer's main thread, for the answers and the changes
 /// it is told of (the renderer's end of its `StorageArea` pipes).
 pub type ToRenderer = Arc<dyn Fn(RendererMsg) + Send + Sync>;
+
+/// The answer to a renderer's frame opening its area
+/// ([`DomStorageContext::open`]): sends it the area, or none, once, and
+/// says if the channel refused it (or the renderer has gone), when the
+/// renderer doesn't have the area. Dropped unsent, it tells the renderer
+/// its call failed.
+pub type OpenAnswer = Box<dyn FnOnce(Option<OpenedStorageArea>) -> Result<(), SendError> + Send>;
 
 /// The browser's handle on the profile's Web Storage: `localStorage`'s,
 /// and each tab's `sessionStorage` (Chromium's `SessionStorageImpl`, in
@@ -99,7 +107,7 @@ enum Task {
         renderer: u64,
         to_renderer: ToRenderer,
         area: AreaKey,
-        request_id: u64,
+        answer: OpenAnswer,
     },
     Change {
         renderer: u64,
@@ -176,10 +184,11 @@ impl DomStorageContext {
 
     /// Renderer `renderer`'s frame of `key` opens its area of `kind` (a
     /// `sessionStorage`'s in tab `tab`'s namespace): the renderer is told
-    /// (`StorageAreaOpened`, numbered `request_id`) its area, with its
-    /// items unless it has it already, or none for an opaque origin's key
-    /// (no storage, HTML's `SecurityError`). It is told of the changes to
-    /// a `localStorage` area from then on, through `to_renderer`.
+    /// (`answer`) its area, with its items unless it has it already, or
+    /// none for an opaque origin's key (no storage, HTML's
+    /// `SecurityError`). It is told of the changes to a `localStorage` area
+    /// from then on, through `to_renderer`. An area whose answer didn't get
+    /// there isn't the renderer's: the next time, it is given its items.
     pub fn open(
         &self,
         renderer: u64,
@@ -187,7 +196,7 @@ impl DomStorageContext {
         kind: StorageKind,
         tab: TabId,
         key: StorageKey,
-        request_id: u64,
+        answer: OpenAnswer,
     ) {
         let namespace = match kind {
             StorageKind::Local => None,
@@ -197,7 +206,7 @@ impl DomStorageContext {
             renderer,
             to_renderer,
             area: AreaKey { namespace, key },
-            request_id,
+            answer,
         });
     }
 
@@ -419,13 +428,18 @@ impl LocalStorage {
                     renderer,
                     to_renderer,
                     area,
-                    request_id,
+                    answer,
                 } => {
-                    let opened = self.open(renderer, to_renderer.clone(), area);
-                    to_renderer(RendererMsg::StorageAreaOpened {
-                        request_id,
-                        area: opened,
-                    });
+                    let opened = self.open(renderer, to_renderer, area.clone());
+                    // The area the renderer is given its items of now.
+                    let made = opened
+                        .as_ref()
+                        .and_then(|opened| opened.items.is_some().then_some(opened.area));
+                    if answer(opened).is_err()
+                        && let Some(made) = made
+                    {
+                        self.not_opened(renderer, &area, made);
+                    }
                 }
                 Task::Change {
                     renderer,
@@ -509,6 +523,16 @@ impl LocalStorage {
             area,
             items: Some(items),
         })
+    }
+
+    /// Renderer `renderer` wasn't told it has `area`, of `place`, which it
+    /// was opened as: it doesn't, and opens it anew next time, given its
+    /// items (none would leave it an empty copy).
+    fn not_opened(&mut self, renderer: u64, place: &AreaKey, area: u64) {
+        if let Some(areas) = self.renderers.get_mut(&renderer) {
+            areas.by_key.remove(place);
+            areas.keys.remove(&area);
+        }
     }
 
     fn change(

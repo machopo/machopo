@@ -8,9 +8,10 @@
     python scripts/sanity.py tests     # each crate's integration tests are one binary, `tests/it/`
     python scripts/sanity.py numerics  # integer arithmetic and casts say what overflow does
     python scripts/sanity.py docs      # the mechanical rules of docs/README.md
+    python scripts/sanity.py tla       # each TLA+ model was read against the Rust it describes as it is
 
-None takes arguments; each prints what breaks its rule, file and line, and
-what to do. Each command's rules are below,
+None takes arguments but `tla --update`; each prints what breaks its rule,
+file and line, and what to do. Each command's rules are below,
 and in `sanity.py <command> -h`. The tools around the build are in `ci.py`,
 the test runs `cargo test` leaves out in `test.py`.
 
@@ -20,6 +21,7 @@ Standard library only. Every command exits non-zero on failure.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import inspect
 import os
 import re
@@ -316,6 +318,12 @@ PROTOCOL_ALLOWED = {
     "crates/protocol/src/prescan.rs": {
         "mut found: impl FnMut(&[(Vec<u8>, Vec<u8>)]) -> Option<T>,":
             "HTML's prescan walk over a document's start, which both sides run: a function, not a message",
+    },
+    "crates/protocol/src/request.rs": {
+        "pub fn respond(self, reply: impl FnOnce(u64) -> W::Msg) {":
+            "the answering side's `Responder` makes its answer: a function's argument, not a message",
+        "pub fn try_respond(mut self, reply: impl FnOnce(u64) -> W::Msg) -> Result<(), SendError> {":
+            "the answering side's `Responder` makes its answer: a function's argument, not a message",
     },
 }
 
@@ -779,10 +787,10 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/browser/src/broadcast_channel.rs": 1,
     "crates/browser/src/content_settings.rs": 2,
     "crates/browser/src/dom_storage.rs": 1,
-    "crates/browser/src/font_data_service.rs": 3,
+    "crates/browser/src/font_data_service.rs": 1,
     "crates/browser/src/indexed_db.rs": 3,
     "crates/browser/src/port_router.rs": 1,
-    "crates/browser/src/render_process_host.rs": 30,
+    "crates/browser/src/render_process_host.rs": 25,
     "crates/browser/src/shared_worker.rs": 1,
     "crates/browser/src/web_contents.rs": 15,
     "crates/browser/src/websocket.rs": 2,
@@ -794,13 +802,12 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/renderer/src/broadcast_channel.rs": 3,
     "crates/renderer/src/child_process.rs": 4,
     "crates/renderer/src/eventsource.rs": 3,
-    "crates/renderer/src/font_data.rs": 4,
     "crates/renderer/src/loader.rs": 3,
     "crates/renderer/src/port_bridge.rs": 1,
     "crates/renderer/src/render_thread.rs": 12,
     "crates/renderer/src/render_thread/css_agent.rs": 1,
     "crates/renderer/src/render_thread/devtools.rs": 4,
-    "crates/renderer/src/render_thread/documents.rs": 65,
+    "crates/renderer/src/render_thread/documents.rs": 60,
     "crates/renderer/src/render_thread/dom_agent.rs": 1,
     "crates/renderer/src/render_thread/log_agent.rs": 1,
     "crates/renderer/src/render_thread/network_agent.rs": 1,
@@ -808,7 +815,7 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/renderer/src/render_thread/page_agent.rs": 1,
     "crates/renderer/src/render_thread/webdriver.rs": 1,
     "crates/renderer/src/websocket.rs": 11,
-    "crates/renderer/src/worker_thread.rs": 23,
+    "crates/renderer/src/worker_thread.rs": 22,
     "crates/viz/src/thread.rs": 3,
     "crates/viz/src/wgpu_renderer.rs": 1,
 }
@@ -1225,6 +1232,44 @@ def protocol_boundary_annotation_problems(
     return problems
 
 
+def sync_call_list_problems(
+    root: Path = ROOT,
+    *,
+    rel: str = "crates/protocol/src/renderer.rs",
+    enum_name: str = "RendererHostMsg",
+    function: str = "sync_request_id",
+) -> list[str]:
+    """The renderer's sync calls, listed in code (`RendererHostMsg::sync_request_id`,
+    what speaks for a renderer registers its answer by), are the variants whose
+    `@boundary` names a `(sync)` reply: no more, no fewer."""
+    path = root / rel
+    if not path.is_file():
+        return []
+    text = strip_cfg_test_modules(path.read_text(encoding="utf-8"))
+    annotated = set()
+    for variant in parse_enum_variants(text, enum_name):
+        tags, _ = parse_boundary_tags(variant["doc"])
+        if tags is not None and tags.get("reply", "").endswith("(sync)"):
+            annotated.add(variant["name"])
+    m = re.search(rf"\bfn\s+{function}\s*\(", text)
+    if m is None:
+        return [f"{rel}: `{enum_name}::{function}` lists the sync calls, and isn't there"] if annotated else []
+    start = text.index("{", m.end())
+    depth, i = 0, start
+    while i < len(text):
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        i += 1
+        if depth == 0:
+            break
+    listed = set(re.findall(r"\bSelf::(\w+)", text[start:i]))
+    problems = []
+    for name in sorted(annotated - listed):
+        problems.append(f"{rel}: `{enum_name}::{name}` has a `(sync)` reply but isn't in `{function}`")
+    for name in sorted(listed - annotated):
+        problems.append(f"{rel}: `{enum_name}::{name}` is in `{function}` but has no `(sync)` reply")
+    return problems
+
+
 def cmd_boundary(args: argparse.Namespace) -> int:
     """The renderer stays behind the process boundary: its crates don't
     depend on the browser's nor reach Viz but through their frame sink and
@@ -1306,6 +1351,7 @@ def cmd_boundary(args: argparse.Namespace) -> int:
     problems += cross_process_channel_problems(ROOT)
     problems += bad_message_legacy_problems(ROOT)
     problems += protocol_boundary_annotation_problems(ROOT)
+    problems += sync_call_list_problems(ROOT)
 
     for problem in problems:
         print(problem)
@@ -1488,6 +1534,59 @@ def numerics_problems(root: Path) -> list[str]:
                     want = f'#![allow(<the lints>, reason = "{TESTS_REASON}")]'
                 problems.append(f"{rel}: a {'crate' if path in roots else 'test'} root needs {want}")
     return problems
+
+
+# A TLA+ model's line naming the Rust it describes, and that file's SHA-256
+# when the model was last read against it.
+TLA_DESCRIBES = re.compile(r"^\\\* describes (\S+) sha256:([0-9a-f]{64})$", re.M)
+
+
+def tla_fingerprint_problems(root: Path = ROOT, *, update: bool = False) -> list[str]:
+    """Each `crates/*/tla/*.tla` model's `\\* describes <path> sha256:<hex>`
+    lines against the files as they are: one that changed is a protocol the
+    model may no longer describe. With `update`, writes them as they are."""
+    problems: list[str] = []
+    for model in sorted(root.glob("crates/*/tla/*.tla")):
+        rel = model.relative_to(root).as_posix()
+        text = model.read_text(encoding="utf-8")
+
+        def checked(m: re.Match) -> str:
+            described = root / m.group(1)
+            if not described.is_file():
+                problems.append(f"{rel}: describes {m.group(1)}, which isn't there")
+                return m.group(0)
+            digest = hashlib.sha256(described.read_bytes()).hexdigest()
+            if digest == m.group(2):
+                return m.group(0)
+            if update:
+                return f"\\* describes {m.group(1)} sha256:{digest}"
+            problems.append(
+                f"{rel}: {m.group(1)} changed since the model was read against it: read the model "
+                f"again (change it if the protocol did), then `python3 scripts/sanity.py tla --update`"
+            )
+            return m.group(0)
+
+        new = TLA_DESCRIBES.sub(checked, text)
+        if update and new != text:
+            with open(model, "w", encoding="utf-8", newline="\n") as f:
+                f.write(new)
+    return problems
+
+
+def cmd_tla(args: argparse.Namespace) -> int:
+    """A TLA+ model (`crates/*/tla/*.tla`) names the Rust files it describes
+    with their SHA-256 (`\\* describes <path> sha256:<hex>`), as they were when
+    the model was last read against them: a file that changed since fails,
+    until the model is read again (and changed, if the protocol did) and
+    `--update` writes the files' SHA-256 as they are. Run the models
+    themselves with `python3 scripts/test.py tla`."""
+    problems = tla_fingerprint_problems(ROOT, update=args.update)
+    for problem in problems:
+        print(problem)
+    if problems:
+        return 1
+    print("each TLA+ model was read against the Rust it describes as it is")
+    return 0
 
 
 def cmd_numerics(args: argparse.Namespace) -> int:
@@ -1834,14 +1933,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True, metavar="command")
 
-    def command(name: str, func, help: str) -> None:
+    def command(name: str, func, help: str) -> argparse.ArgumentParser:
         """A subcommand, described by its function's docstring in its `-h`."""
-        sub.add_parser(
+        parser = sub.add_parser(
             name,
             help=help,
             description=inspect.cleandoc(func.__doc__),
             formatter_class=argparse.RawDescriptionHelpFormatter,
-        ).set_defaults(func=func)
+        )
+        parser.set_defaults(func=func)
+        return parser
 
     command("unsafe", cmd_unsafe, "check that unsafe stays in bindings, ipc and gc")
     command("deps", cmd_deps, "check that V8 stays in bindings, dom_js and gc_bench")
@@ -1850,6 +1951,8 @@ def main() -> int:
     command("tests", cmd_tests, "check that each crate's integration tests are one binary, tests/it/")
     command("numerics", cmd_numerics, "check that integer arithmetic and casts say what overflow does")
     command("docs", cmd_docs, "dates, test counts, paths, test commands and sections in the docs")
+    command("tla", cmd_tla, "check that each TLA+ model was read against the Rust it describes as it is").add_argument(
+        "--update", action="store_true", help="write the described files' SHA-256 as they are")
 
     # Every command's own help, so that `sanity.py -h` explains each rule.
     parser.epilog = "\n".join(f"--- {name} ---\n\n{p.format_help()}" for name, p in sub.choices.items())

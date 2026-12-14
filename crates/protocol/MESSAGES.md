@@ -8,7 +8,7 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 70 | 40 | 33 |
+| `RendererMsg` | Browser -> Renderer | 71 | 41 | 33 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 86 | 51 | 36 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
@@ -74,6 +74,7 @@
 | `FontFallback` | `legacy-unbounded` | for RendererHostMsg::GetFontFallback (sync) | — | browser->renderer |
 | `FontFiles` | `legacy-unbounded+files` | for RendererHostMsg::GetFontFiles (sync) | — | browser->renderer |
 | `FontUniqueName` | `fixed` | for RendererHostMsg::GetFontUniqueName (sync) | — | browser->renderer |
+| `RequestFailed` | `fixed` | for any RendererHostMsg request, in its answer's place | — | browser->renderer |
 | `StorageAreaChanged` | `legacy-unbounded` | — | — | browser->renderer |
 | `StorageAreaChangeFailed` | `legacy-unbounded` | — | — | browser->renderer |
 | `UpdateVisualProperties` | `fixed` | — | — | — |

@@ -483,7 +483,7 @@ document.getElementById('reload-btn').onclick = () => {{
         params.noopener,
         "_blank without rel=opener implies noopener"
     );
-    web_contents.window_ignored(&params);
+    web_contents.window_ignored(&params).unwrap();
     let opened = params.open_url_params();
     let (mut opened_tab, opened_rx) = tab_in(part);
     opened_tab.navigate_opened(&opened);

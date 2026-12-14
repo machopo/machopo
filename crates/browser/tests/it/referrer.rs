@@ -360,7 +360,7 @@ fn window_open_noreferrer_omits_referer_while_noopener_keeps_it() {
     loop {
         for params in opener.take_new_windows() {
             assert!(params.noopener);
-            opener.window_ignored(&params);
+            opener.window_ignored(&params).unwrap();
             requested.push(params);
         }
         if requested.len() >= 2 {
@@ -836,7 +836,7 @@ fn element_referrerpolicy_and_rel_noreferrer_end_to_end() {
     let deadline = std::time::Instant::now() + crate::navigation::TIMEOUT;
     loop {
         for params in tab.take_new_windows() {
-            tab.window_ignored(&params);
+            tab.window_ignored(&params).unwrap();
             requested.push(params);
         }
         if requested.len() >= 2 {

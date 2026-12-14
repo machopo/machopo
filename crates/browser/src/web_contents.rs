@@ -7,6 +7,7 @@ use base::{AtomicSequenceNumber, SequenceNumber};
 use crossbeam_channel::Sender;
 use gfx::{PointF, RectF, Size, SizeF};
 use ipc::TimeTicks;
+use protocol::control_channel::SendError;
 use protocol::input::{ClipboardToken, InputEvent};
 use protocol::network::{
     BlockedByResponseReason, CompletionStatus, LoadFlags, LoadResult, NetError, NetErrorCode,
@@ -19,6 +20,7 @@ use protocol::renderer::{
     HistoryEntryParams, NavigationLoad, RedirectSummary, RendererHostMsg, RendererMsg, Routed,
     StorageKind, TextInputState, VisualProperties, WindowOpenDisposition,
 };
+use protocol::request::{RequestRoute, Responder};
 use protocol::viz::{
     AggregatedHitTestRegion, BeginFrameArgs, BeginFrameObserver, ContextProvider, DisplayMsg,
     EmbedToken, FrameSinkId, LocalSurfaceId, ParentLocalSurfaceIdAllocator, SurfaceId,
@@ -2903,7 +2905,14 @@ impl WebContents {
         self.popup_allowed_on_page = false;
     }
 
-    fn answer_new_window(&self, params: &NewWindowParams, reply: CreateNewWindowReply) {
+    /// Answers the renderer's `CreateNewWindow`; if the answer didn't get
+    /// there, the call failed (the channel refused it, and the renderer is
+    /// told so) and the window is the embedder's to close.
+    fn answer_new_window(
+        &self,
+        params: &NewWindowParams,
+        reply: CreateNewWindowReply,
+    ) -> Result<(), SendError> {
         let handle = self
             .frame_tree
             .lookup_local(params.opener_renderer, params.opener)
@@ -2912,10 +2921,12 @@ impl WebContents {
                 LocalLookup::Speculative(_) | LocalLookup::Retired => None,
             })
             .unwrap_or_else(|| self.main_handle());
-        handle.send(RendererMsg::NewWindowCreated {
-            request_id: params.request_id,
-            reply,
-        });
+        let route = RequestRoute {
+            local_root: Some(handle.local_root()),
+            worker: None,
+        };
+        Responder::new(handle.sender(), params.request_id, route)
+            .try_respond(|request_id| RendererMsg::NewWindowCreated { request_id, reply })
     }
 
     /// The embedder opens the new windows script asks for, answering each
@@ -3010,12 +3021,14 @@ impl WebContents {
     /// `params`' same-process window opened (`opened` its tab, with
     /// `initial_loader` registered for its initial `about:blank`): the
     /// renderer that asked creates its page and local root synchronously.
+    /// An error: the answer didn't get there, and `window.open` returned
+    /// `null`; the embedder closes the tab rather than leave it nobody's.
     pub fn window_opened(
         &self,
         params: &NewWindowParams,
         opened: &WebContents,
         initial_loader: u64,
-    ) {
+    ) -> Result<(), SendError> {
         let reply = if params.noopener {
             CreateNewWindowReply::Ignored
         } else {
@@ -3030,18 +3043,25 @@ impl WebContents {
                 initial_loader,
             }
         };
-        self.answer_new_window(params, reply);
+        self.answer_new_window(params, reply)
     }
 
     /// `params`' `noopener` (or process-lock-isolated) window opened in an
     /// independent browsing context group: `window.open` returns `null`.
-    pub fn window_ignored(&self, params: &NewWindowParams) {
-        self.answer_new_window(params, CreateNewWindowReply::Ignored);
+    /// An error: the answer didn't get there, and the page had no user
+    /// activation consumed; the embedder closes the tab, as a window that
+    /// didn't open.
+    pub fn window_ignored(&self, params: &NewWindowParams) -> Result<(), SendError> {
+        self.answer_new_window(params, CreateNewWindowReply::Ignored)
     }
 
     /// `params`' window didn't open (the embedder couldn't make its tab).
     pub fn window_not_opened(&self, params: &NewWindowParams) {
-        self.answer_new_window(params, CreateNewWindowReply::Blocked);
+        // Refused, the renderer is told the call failed: `null` all the
+        // same.
+        if let Err(error) = self.answer_new_window(params, CreateNewWindowReply::Blocked) {
+            tracing::warn!(?error, "a window that didn't open wasn't answered");
+        }
     }
 
     /// Whether a page may navigate a frame to `url` (the main frame, or a
@@ -7948,9 +7968,11 @@ impl WebContents {
     /// `sessionStorage` (`kind`; `RenderFrameHostImpl::BindDomStorage` with
     /// the frame's storage key, which the renderer doesn't say, and this
     /// tab's namespace): the area goes to the requesting renderer as the
-    /// answer `request_id` it waits for; none for a frame that has gone
-    /// (its iframe removed or recently swapped as the message came), which
-    /// still receives an answer so the renderer never deadlocks.
+    /// answer `request_id` it waits for. A frame that has gone (its iframe
+    /// removed or recently swapped as the message came), or has no storage
+    /// key, gets none: its request is failed as its responder goes
+    /// unanswered (HTML's `SecurityError`, as for no area), as is a bad
+    /// one, so the renderer never deadlocks.
     fn open_storage_area(
         &mut self,
         hosts: &mut RenderProcessHosts,
@@ -7965,7 +7987,7 @@ impl WebContents {
             Some(LocalLookup::Speculative(_)) | None => {
                 // Spoofing another renderer's live frame token is a bad
                 // message; an unknown token from a detached same-renderer
-                // child still receives a `None` reply as before.
+                // child is given no area.
                 if self.frame_tree.node_of_local(frame).is_some() {
                     return self.received_bad_message_from(
                         hosts,
@@ -7976,20 +7998,17 @@ impl WebContents {
                 None
             }
         };
+        let sender = hosts
+            .host_by_id(renderer)
+            .map_or_else(|| self.main_handle().sender(), RenderProcessHost::sender);
+        // Dropped unanswered (a frame with no host, or a bad message), it
+        // tells the renderer its call failed.
+        let responder = Responder::new(sender, request_id, RequestRoute::default());
         let Some(node) = node else {
-            if let Some(host) = hosts.host_by_id(renderer) {
-                host.send_process(RendererMsg::StorageAreaOpened {
-                    request_id,
-                    area: None,
-                });
-            } else {
-                self.main_handle()
-                    .send_process(RendererMsg::StorageAreaOpened {
-                        request_id,
-                        area: None,
-                    });
-            }
-            return;
+            return responder.respond(|request_id| RendererMsg::StorageAreaOpened {
+                request_id,
+                area: None,
+            });
         };
         let Some((site_instance, handle)) = self
             .frame_tree
@@ -8007,11 +8026,10 @@ impl WebContents {
             let _ = sender.send(None, msg);
         });
         let Some(key) = self.frame_tree.storage_key(node).cloned() else {
-            to_renderer(RendererMsg::StorageAreaOpened {
+            return responder.respond(|request_id| RendererMsg::StorageAreaOpened {
                 request_id,
                 area: None,
             });
-            return;
         };
         let lock = hosts
             .host(&site_instance)
@@ -8024,13 +8042,16 @@ impl WebContents {
             let lock = lock.cloned();
             return self.lock_mismatch(hosts, renderer, &lock, &requested_label, "a storage area");
         }
+        let answer = move |area| {
+            responder.try_respond(|request_id| RendererMsg::StorageAreaOpened { request_id, area })
+        };
         self.partition.dom_storage().open(
             handle.renderer_id(),
             to_renderer,
             kind,
             self.tab,
             key,
-            request_id,
+            Box::new(answer),
         );
     }
 

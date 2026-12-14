@@ -1,0 +1,269 @@
+# Stage 2a (sync calls end with a result): each mutant breaks one of the new
+# behaviors.
+timeout = 600
+
+[[mutant]]
+name = "base: an answer to a call no one waits for is kept"
+file = "crates/base/src/sequence_manager/sync_replies.rs"
+from = '''            Some(Some(_)) | None => false,'''
+to = '''            Some(Some(_)) => false,
+            None => {
+                self.calls.insert(id, Some(reply));
+                true
+            }'''
+test = ["cargo", "test", "-q", "-p", "base", "--lib", "sequence_manager"]
+
+[[mutant]]
+name = "base: a second answer replaces the first"
+file = "crates/base/src/sequence_manager/sync_replies.rs"
+from = '''            Some(slot @ None) => {
+                *slot = Some(reply);
+                true
+            }
+            Some(Some(_)) | None => false,'''
+to = '''            Some(slot) => {
+                *slot = Some(reply);
+                true
+            }
+            None => false,'''
+test = ["cargo", "test", "-q", "-p", "base", "--lib", "sequence_manager"]
+
+[[mutant]]
+name = "base: closing keeps the calls"
+file = "crates/base/src/sequence_manager/sync_replies.rs"
+from = '''        self.closed = true;
+        self.calls.clear();'''
+to = '''        self.closed = true;'''
+test = ["cargo", "test", "-q", "-p", "base", "--lib", "sequence_manager"]
+
+[[mutant]]
+name = "base: a call waits once the thread has gone"
+file = "crates/base/src/sequence_manager/sync_replies.rs"
+from = '''        if !self.closed {
+            self.calls.entry(id).or_insert(None);
+        }'''
+to = '''        let _ = self.closed;
+        self.calls.entry(id).or_insert(None);'''
+test = ["cargo", "test", "-q", "-p", "base", "--lib", "sequence_manager"]
+
+[[mutant]]
+name = "base: a call that gave up still waits"
+file = "crates/base/src/sequence_manager.rs"
+from = '''            if state.closed || give_up(&state.extra) {
+                state.replies.forget(id);
+                return None;
+            }'''
+to = '''            if state.closed || give_up(&state.extra) {
+                return None;
+            }'''
+test = ["cargo", "test", "-q", "-p", "base", "--lib", "sequence_manager"]
+
+[[mutant]]
+name = "base: a call no one expects waits"
+file = "crates/base/src/sequence_manager.rs"
+from = '''                Waited::Over => return None,'''
+to = '''                Waited::Over => {}'''
+test = ["cargo", "test", "-q", "-p", "base", "--lib", "sequence_manager"]
+
+[[mutant]]
+name = "protocol: an unanswered request isn't told failed"
+file = "crates/protocol/src/request.rs"
+from = '''        if let Some(way) = self.way.take() {
+            self.fail(&way, RequestFailure::Dropped);
+        }'''
+to = '''        let _ = self.way.take();'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "request::"]
+
+[[mutant]]
+name = "protocol: a refused answer isn't told failed"
+file = "crates/protocol/src/request.rs"
+from = '''        if sent == Err(SendError::Refused) {
+            self.fail(&way, RequestFailure::ReplyRefused);
+        }'''
+to = '''        let _ = &way;'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "request::"]
+
+[[mutant]]
+name = "protocol: a side that has gone is told a failure"
+file = "crates/protocol/src/request.rs"
+from = '''        if sent == Err(SendError::Refused) {'''
+to = '''        if sent.is_err() {'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "request::"]
+
+[[mutant]]
+name = "protocol: a request the channel refused is told as gone"
+file = "crates/protocol/src/request.rs"
+from = '''            SendError::Refused => Self::NotSent,'''
+to = '''            SendError::Refused => Self::Gone,'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "request::"]
+
+[[mutant]]
+name = "renderer: a call waits only once it is sent"
+file = "crates/renderer/src/task_queue.rs"
+from = '''        self.state.expect_reply(id);
+        if let Err(error) = send(id) {
+            self.state.forget_reply(id);
+            return Err(error.into());
+        }'''
+to = '''        if let Err(error) = send(id) {
+            self.state.forget_reply(id);
+            return Err(error.into());
+        }
+        self.state.expect_reply(id);'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "task_queue::"]
+
+[[mutant]]
+name = "renderer: a call not sent waits"
+file = "crates/renderer/src/task_queue.rs"
+from = '''        if let Err(error) = send(id) {
+            self.state.forget_reply(id);
+            return Err(error.into());
+        }'''
+to = '''        let _ = send(id);'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "task_queue::"]
+
+[[mutant]]
+name = "renderer: a call not sent keeps its answer"
+file = "crates/renderer/src/task_queue.rs"
+from = '''            self.state.forget_reply(id);
+            return Err(error.into());'''
+to = '''            return Err(error.into());'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "task_queue::"]
+
+[[mutant]]
+name = "renderer: the browser's failure is taken as an answer"
+file = "crates/renderer/src/task_queue.rs"
+from = '''            Some(RendererMsg::RequestFailed { reason, .. }) => Err(reason),
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "task_queue::"]
+
+[[mutant]]
+name = "renderer: the browser's failure isn't given to the waiting call"
+file = "crates/renderer/src/task_queue.rs"
+from = '''        if let RendererMsg::RequestFailed {
+            id: request_id,
+            worker: None,
+            ..
+        }
+        | RendererMsg::StorageAreaOpened { request_id, .. }'''
+to = '''        if let RendererMsg::StorageAreaOpened { request_id, .. }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "task_queue::"]
+
+[[mutant]]
+name = "renderer: a worker's failure goes to the main thread"
+file = "crates/renderer/src/task_queue.rs"
+from = '''            RendererMsg::RequestFailed {
+                worker: Some(worker),
+                ..
+            } => Some(*worker),
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "task_queue::"]
+
+[[mutant]]
+name = "renderer: a failed cookie read is a cookie"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''            Ok(protocol::renderer::RendererMsg::Cookies { cookies, .. }) => cookies,
+            _ => String::new(),'''
+to = '''            Ok(protocol::renderer::RendererMsg::Cookies { cookies, .. }) => cookies,
+            _ => "failed=1".to_owned(),'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::documents::tests"]
+
+[[mutant]]
+name = "renderer: a failed cookiesEnabled is true"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''        matches!(
+            reply,
+            Ok(protocol::renderer::RendererMsg::CookiesEnabled { enabled: true, .. })
+        )'''
+to = '''        !matches!(
+            reply,
+            Ok(protocol::renderer::RendererMsg::CookiesEnabled { enabled: false, .. })
+        )'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::documents::tests"]
+
+[[mutant]]
+name = "renderer: a failed sync XHR isn't let go of"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                if !matches!(failed, Err(RequestFailure::NotSent)) {'''
+to = '''                if matches!(failed, Err(RequestFailure::NotSent)) {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::documents::tests"]
+
+[[mutant]]
+name = "renderer: a failed sync XHR is aborted"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                if devtools_reported {
+                    self.network_agent.did_cancel(devtools_id);
+                }
+                dom_api::SyncXhrOutcome::NetworkError'''
+to = '''                if devtools_reported {
+                    self.network_agent.did_cancel(devtools_id);
+                }
+                dom_api::SyncXhrOutcome::Aborted'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::documents::tests"]
+
+[[mutant]]
+name = "renderer: a failed font call is a font"
+file = "crates/renderer/src/font_data.rs"
+from = '''            Ok(RendererMsg::FontFamily { faces, .. }) => faces.map(family_faces),
+            _ => None,'''
+to = '''            Ok(RendererMsg::FontFamily { faces, .. }) => faces.map(family_faces),
+            _ => Some(text::FontFamilyFaces {
+                name: String::new(),
+                faces: Vec::new(),
+            }),'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "render_thread::documents::tests"]
+
+[[mutant]]
+name = "renderer: a worker's load not sent waits"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        if sent.is_err() {
+            return SyncLoad::NotSent;
+        }'''
+to = '''        let _ = sent;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "worker_thread::"]
+
+[[mutant]]
+name = "browser: an area whose answer didn't get there is kept as the renderer's"
+file = "crates/browser/src/dom_storage.rs"
+from = '''                        self.not_opened(renderer, &area, made);'''
+to = '''                        let _ = made;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "dom_storage::"]
+
+[[mutant]]
+name = "browser: a new window's answer is told sent"
+file = "crates/browser/src/web_contents.rs"
+from = '''        Responder::new(handle.sender(), params.request_id, route)
+            .try_respond(|request_id| RendererMsg::NewWindowCreated { request_id, reply })'''
+to = '''        Responder::new(handle.sender(), params.request_id, route)
+            .respond(|request_id| RendererMsg::NewWindowCreated { request_id, reply });
+        Ok(())'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "window_open::"]
+
+[[mutant]]
+name = "browser: a bad font question is left unanswered"
+file = "crates/browser/src/font_data_service.rs"
+from = '''        if !good {
+            return Err(BadMessageReason::FontRequest);
+        }'''
+to = '''        if !good {
+            std::mem::forget(responder);
+            return Err(BadMessageReason::FontRequest);
+        }'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "browser: a sync load's answer isn't sent"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            Self::Sync(responder) => {
+                responder.respond(|request_id| RendererMsg::SyncResourceResponse {
+                    request_id,
+                    redirects,
+                    result,
+                });
+            }'''
+to = '''            Self::Sync(responder) => {
+                let _ = (responder, redirects, result);
+            }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "hot_paths::a_sync_xhr"]

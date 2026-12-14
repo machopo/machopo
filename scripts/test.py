@@ -22,6 +22,8 @@
     python scripts/test.py ipc fuzz [--minutes M] | miri | models
                                        # the channels' core: its fuzzers (cargo-fuzz), its tests under Miri,
                                        # what its threads share under loom and shuttle
+    python scripts/test.py tla [--crate NAME]
+                                       # every crate's TLA+ models (crates/*/tla/), checked with TLC
     python scripts/test.py browser fuzz [--minutes M] [--jobs N] [--side-by-side] [--shrink]
                                        # the browser's side of a tab against whatever a renderer sends:
                                        # bytes decoded, and messages made as their types say
@@ -1650,6 +1652,32 @@ def ipc_nightly() -> str:
     return re.search(r'^channel\s*=\s*"([^"]+)"', text, re.M).group(1)
 
 
+def cmd_tla(args: argparse.Namespace) -> int:
+    """Every crate's TLA+ models: each `crates/<crate>/tla/check.py`, which
+    checks its models with TLC as they are and with each part taken out
+    (its `-h` says which, and where TLC and Java come from: it downloads
+    TLC's jar once, pinned, into target/tla/). `--crate` runs one crate's.
+    Whether each model was read against the Rust it describes as it is,
+    `sanity.py tla` says.
+
+    Non-zero on a failure."""
+    checks = sorted(ROOT.glob("crates/*/tla/check.py"))
+    if args.crate:
+        checks = [check for check in checks if check.parent.parent.name == args.crate]
+        if not checks:
+            print(f"crates/{args.crate} has no tla/check.py")
+            return 1
+    failed = []
+    for check in checks:
+        command = [sys.executable, str(check)]
+        print(f"--- {' '.join(command)}", flush=True)
+        if subprocess.run(command, cwd=ROOT).returncode != 0:
+            failed.append(check.relative_to(ROOT).as_posix())
+    for check in failed:
+        print(f"failed: {check}")
+    return 1 if failed else 0
+
+
 def cmd_ipc(args: argparse.Namespace) -> int:
     """The checks of `ipc`'s core that `cargo test` doesn't run.
 
@@ -2240,6 +2268,9 @@ def main() -> int:
 
     cdp = command("cdp", cmd_cdp, "machopo's answers to DevTools' domains against Chrome's")
     cdp.add_argument("cases", nargs="*", metavar="CASE", help="run only these cases (default: all)")
+
+    tla = command("tla", cmd_tla, "every crate's TLA+ models, checked with TLC")
+    tla.add_argument("--crate", metavar="NAME", help="only this crate's (crates/NAME/tla/)")
 
     ipc = command("ipc", cmd_ipc, "the channels' core: its fuzzers, its tests under Miri, its threads under loom and shuttle, its proofs and models")
     ipc.add_argument("what", choices=["fuzz", "miri", "models", "tla", "verus"], help="which check")

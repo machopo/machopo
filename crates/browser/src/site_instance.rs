@@ -1161,6 +1161,10 @@ mod tests {
             kind: StorageKind::Local,
             request_id: 77,
         };
+        hosts
+            .host(&second)
+            .unwrap()
+            .expect_detached_reply_for_testing(77);
         assert_eq!(hosts.route(renderer, Some(ROOT_A), &open), Route::Retired);
         let reply = hosts.host(&second).unwrap().detached_reply_for_testing(77);
         assert!(matches!(

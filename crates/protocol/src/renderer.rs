@@ -1305,6 +1305,17 @@ pub enum RendererMsg {
         request_id: u64,
         face: Option<(u32, u32)>,
     },
+    /// The renderer's request `id` (`RendererHostMsg`'s, numbered from the
+    /// renderer's one count) failed for `reason`, in its answer's place:
+    /// the browser let it go unanswered, or the channel refused its answer
+    /// (`protocol::request::Responder`). Of `worker`'s thread if a worker
+    /// waits for it. A sync call's waiter takes it as it takes an answer.
+    /// @boundary size=fixed; reply=for any RendererHostMsg request, in its answer's place; auth=browser->renderer
+    RequestFailed {
+        id: u64,
+        worker: Option<crate::WorkerToken>,
+        reason: crate::request::RequestFailure,
+    },
     /// A change to the `localStorage` area `area`, which this renderer
     /// opened (`StorageAreaObserver::KeyChanged`, `KeyDeleted`,
     /// `AllDeleted`), in the order the browser made them: the value before
@@ -2631,6 +2642,26 @@ impl RendererHostMsg {
                 | Self::PortLaneLeft { .. }
                 | Self::ClosePort { .. }
         )
+    }
+
+    /// The number of the sync call (`[Sync]`) this is, whose answer the
+    /// renderer's thread that sent it waits for: what one speaking for a
+    /// renderer registers before it sends, as the renderer does (an answer
+    /// to a call no thread waits for is dropped). Every variant whose
+    /// `@boundary` has a `(sync)` reply, and no other (`sanity.py boundary`).
+    pub fn sync_request_id(&self) -> Option<u64> {
+        match self {
+            Self::CreateNewWindow { request_id, .. }
+            | Self::FetchResourceSync { request_id, .. }
+            | Self::OpenStorageArea { request_id, .. }
+            | Self::GetCookies { request_id, .. }
+            | Self::CookiesEnabled { request_id, .. }
+            | Self::GetFontFamily { request_id, .. }
+            | Self::GetFontFallback { request_id, .. }
+            | Self::GetFontFiles { request_id, .. }
+            | Self::GetFontUniqueName { request_id, .. } => Some(*request_id),
+            _ => None,
+        }
     }
 
     /// The refusal reply for a synchronous (`[Sync]`) UI-thread call that

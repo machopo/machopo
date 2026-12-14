@@ -3,7 +3,8 @@
 //! `FontDataService`): each a call the main thread waits for, every task
 //! left queued, as a cookie read is. What the browser gives is kept by the
 //! text's font collection, so each family, script and file is asked for
-//! once.
+//! once. A call that fails (not sent, or the browser's answer refused or
+//! let go of) is taken as a font the system doesn't have.
 
 use std::sync::Arc;
 
@@ -25,49 +26,35 @@ pub(crate) struct BrowserFontDataService {
 impl text::FontDataService for BrowserFontDataService {
     fn family(&mut self, family: u32) -> Option<text::FontFamilyFaces> {
         let reply = self.scheduler.sync_call(|request_id| {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self
-                .to_browser
-                .send(RendererHostMsg::GetFontFamily { family, request_id });
+            self.to_browser
+                .send(RendererHostMsg::GetFontFamily { family, request_id })
         });
         match reply {
-            Some(RendererMsg::FontFamily { faces, .. }) => faces.map(family_faces),
+            Ok(RendererMsg::FontFamily { faces, .. }) => faces.map(family_faces),
             _ => None,
         }
     }
 
     fn fallback(&mut self, script: [u8; 4]) -> Vec<u32> {
         let reply = self.scheduler.sync_call(|request_id| {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self
-                .to_browser
-                .send(RendererHostMsg::GetFontFallback { script, request_id });
+            self.to_browser
+                .send(RendererHostMsg::GetFontFallback { script, request_id })
         });
         match reply {
-            Some(RendererMsg::FontFallback { families, .. }) => families,
+            Ok(RendererMsg::FontFallback { families, .. }) => families,
             _ => Vec::new(),
         }
     }
 
     fn files(&mut self, files: &[u32]) -> Vec<Option<text::FontFileBytes>> {
         let reply = self.scheduler.sync_call(|request_id| {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self.to_browser.send(RendererHostMsg::GetFontFiles {
+            self.to_browser.send(RendererHostMsg::GetFontFiles {
                 files: files.to_vec(),
                 request_id,
-            });
+            })
         });
         match reply {
-            Some(RendererMsg::FontFiles { files, .. }) => files
+            Ok(RendererMsg::FontFiles { files, .. }) => files
                 .into_iter()
                 .map(|file| {
                     // Mapped for as long as the collection has it: the
@@ -86,17 +73,13 @@ impl text::FontDataService for BrowserFontDataService {
             return None;
         }
         let reply = self.scheduler.sync_call(|request_id| {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self.to_browser.send(RendererHostMsg::GetFontUniqueName {
+            self.to_browser.send(RendererHostMsg::GetFontUniqueName {
                 name: name.to_owned(),
                 request_id,
-            });
+            })
         });
         match reply {
-            Some(RendererMsg::FontUniqueName { face, .. }) => face,
+            Ok(RendererMsg::FontUniqueName { face, .. }) => face,
             _ => None,
         }
     }
