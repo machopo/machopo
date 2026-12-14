@@ -15,3 +15,10 @@ intermittent = """whether the renderer's queue gets past its limit before Viz ta
 frames: 6 of 7 runs on the ci build, 2026-12-13 (the one that passed was
 in the whole suite's run; its renderer reached 1.3 GiB)"""
 limitation = "隔離"
+
+# On macOS (Apple Silicon unified memory / Metal), Viz consumes frames fast
+# enough that the renderer's channel stays under 256 MiB, while the Metal
+# textures for 24 2048x2048 canvases count toward the browser's phys_footprint
+# (~1,850 MiB, past the 512 MiB limit; 5 of 5 runs on the ci build, 2026-12-14).
+[expected.mac]
+result = ["browser-memory"]

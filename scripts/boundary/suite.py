@@ -121,7 +121,13 @@ def parse_expectation(name: str, table: dict, platform: str, sections: set[str])
         for key in sorted(set(table.get(other, {})) - (EXPECTED_KEYS - set(PLATFORMS))):
             raise ScenarioError(f"{name}: [expected.{other}] has unknown key {key!r}")
     chosen = {key: value for key, value in table.items() if key not in PLATFORMS}
-    chosen.update(table.get(platform, {}))
+    platform_table = table.get(platform, {})
+    # A platform table replacing `result` does not inherit the default's
+    # `intermittent` explanation (it may be deterministic on this platform,
+    # or intermittent for a platform-specific reason of its own).
+    if "result" in platform_table and "intermittent" not in platform_table:
+        chosen.pop("intermittent", None)
+    chosen.update(platform_table)
     result = chosen.get("result", [])
     if not isinstance(result, list):
         raise ScenarioError(f"{name}: an expected result is a list of tags, or a list of such lists")

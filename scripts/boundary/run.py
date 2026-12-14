@@ -22,6 +22,7 @@ but waited for only briefly: a browser too busy to answer keeps the list
 it last gave, and its memory is still read.
 """
 
+import collections
 import shutil
 import subprocess
 import sys
@@ -123,6 +124,13 @@ def attach_to_tab(pipe: common.CdpPipe) -> tuple[str, str]:
         if time.monotonic() > deadline:
             raise RuntimeError(f"{pipe.name} has no tab")
         time.sleep(0.05)
+
+
+def folded_notes(items: list[str]) -> list[str]:
+    """Counts repeated notes in order of first appearance, so a flood scenario
+    hitting a per-process thread cap prints one summary line instead of thousands."""
+    counts = collections.Counter(items)
+    return [f"{text} ({count} times)" if count > 1 else text for text, count in counts.items()]
 
 
 def run(scenario: suite.Scenario, kind: str, binary: Path | None, server: Server, folder: Path) -> suite.Outcome:
@@ -240,7 +248,7 @@ def run(scenario: suite.Scenario, kind: str, binary: Path | None, server: Server
             if reports.step is not None:
                 step, of, action = reports.step
                 notes.append(f"the page's list got to step {step} of {of} ({action})")
-            notes.extend(reports.events)
+            notes.extend(folded_notes(reports.events))
             notes.extend(f"the page threw: {text}" + (f" ({count} times)" if count > 1 else "")
                          for text, count in reports.errors.items())
             renderer_mib = max(renderer_samples) / MIB if renderer_samples else None

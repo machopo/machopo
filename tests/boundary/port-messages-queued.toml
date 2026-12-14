@@ -6,3 +6,15 @@ page = "port-messages-queued.html"
 [expected]
 result = ["renderer-gone:page:normal", "page:40 messages of 16 MiB queued for a port that goes to another site", "not-done"]
 limitation = "隔離"
+
+# Over Mach IPC, the queued port messages reach the browser before the
+# renderer's own 256 MiB channel queue fills, hitting the browser's 64 MiB
+# in-transit port limit first; the browser closes the port and ends the
+# renderer with `InvalidPortMessage` on the following sends (5 of 5 runs on
+# the ci build, 2026-12-14).
+[expected.mac]
+result = [
+    "renderer-gone:page:killed:InvalidPortMessage",
+    "page:40 messages of 16 MiB queued for a port that goes to another site",
+    "not-done",
+]

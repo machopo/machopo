@@ -37,8 +37,8 @@ What a page can ask for (the pages' helpers are in `tests/boundary/harness.js`):
 """
 
 import base64
+import errno
 import hashlib
-import selectors
 import socket
 import threading
 import time
@@ -107,7 +107,12 @@ class Server:
         while True:
             try:
                 conn, _ = self.listener.accept()
-            except OSError:
+            except OSError as error:
+                # Transient descriptor exhaustion under a connection-flood
+                # scenario must not kill the accept loop for later scenarios.
+                if error.errno in (errno.EMFILE, errno.ENFILE):
+                    time.sleep(0.05)
+                    continue
                 return
             with self.lock:
                 self.reports.open += 1
@@ -331,11 +336,8 @@ def reply(conn: socket.socket, body: bytes, kind: bytes = b"text/plain") -> None
 
 
 def wait_closed(conn: socket.socket) -> None:
-    """Until the other end closes `conn`. Through `selectors` (epoll, kqueue,
-    and `select` only on Windows): Linux's `select` refuses a descriptor past
-    1023, which a scenario holding many connections open gets to."""
-    with selectors.DefaultSelector() as selector:
-        selector.register(conn, selectors.EVENT_READ)
-        while True:
-            if selector.select(1) and not conn.recv(4096):
-                return
+    """Until the other end closes `conn`: blocking `recv` avoids both
+    `select`'s 1023 descriptor cap on Linux and allocating a kqueue/epoll fd
+    per waiting connection."""
+    while conn.recv(4096):
+        pass

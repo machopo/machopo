@@ -4,3 +4,18 @@ page = "shared-worker-messages.html"
 # What relaying big messages costs the browser, which doesn't grow with the
 # messages: about 124 MiB here (Chrome's 63).
 memory_limit_mib = 256
+
+# On macOS, the page's tight loop of 20 x 16 MiB posts often fills the
+# browser's 64 MiB per-port in-transit queue before the new shared worker
+# process finishes starting and claims its port, closing the pipe so the
+# page never gets 20 replies (4 failures and 1 pass of 5 runs on the ci
+# build, 2026-12-14).
+[expected.mac]
+result = [
+    ["page:20 messages of 16 MiB to a shared worker"],
+    [],
+]
+intermittent = """whether the shared worker claims its port before the page's first 64 MiB
+of posts hit the browser's in-transit port limit (4 failures and 1 pass of
+5 runs on the ci build, 2026-12-14)"""
+limitation = "事件"

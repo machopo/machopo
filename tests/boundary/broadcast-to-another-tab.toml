@@ -6,3 +6,10 @@ page = "broadcast-to-another-tab.html"
 [expected]
 result = ["renderer-gone:page:killed:Channel", "page:6 receivers in another tab get 60 MiB", "browser-memory"]
 limitation = "隔離"
+
+# Over Mach IPC on Apple Silicon, the receiving renderer drains the channel
+# fast enough that the browser's send queue stays under 256 MiB and all six
+# copies arrive; the browser still grows by ~310 MiB (5 of 5 runs on the ci
+# build, 2026-12-14).
+[expected.mac]
+result = ["browser-memory"]

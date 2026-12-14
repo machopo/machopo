@@ -5,3 +5,10 @@ page = "local-storage-churn.html"
 [expected]
 result = ["browser-memory"]
 limitation = "隔離"
+
+# On macOS, Mach shared-memory regions created by the renderer do not count
+# toward the browser's phys_footprint when mapped read-only, so the browser
+# grows by ~117 MiB (5 of 5 runs: 116-119 MiB on the ci build, 2026-12-14),
+# under the 128 MiB limit.
+[expected.mac]
+result = []

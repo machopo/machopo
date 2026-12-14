@@ -5,6 +5,7 @@ Run as: python3 scripts/boundary/boundary_test.py
 """
 
 import dataclasses
+import mmap
 import os
 import socket
 import tempfile
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import boundary
 import processes
+import run
 import suite
 from server import MIB, Server
 
@@ -131,6 +133,24 @@ class Format(unittest.TestCase):
             scenario('page = "p.html"\n[expected.mac]\nresults = []\n')
         with self.assertRaisesRegex(suite.ScenarioError, "unknown keys"):
             scenario('page = "p.html"\n[expected]\nresults = []\n')
+        # A platform overriding an intermittent default with a single result
+        # does not inherit `intermittent`; overriding with multiple results
+        # must give its own `intermittent` reason.
+        intermittent_default = (
+            'page = "p.html"\n[expected]\nresult = [["watchdog"], []]\n'
+            'intermittent = "varies on linux"\nlimitation = "網路"\n'
+            '[expected.mac]\nresult = ["browser-memory"]\n'
+        )
+        on_mac = scenario(intermittent_default, "mac").expected
+        self.assertEqual(on_mac.results, (frozenset({"browser-memory"}),))
+        self.assertIsNone(on_mac.intermittent)
+        with self.assertRaisesRegex(suite.ScenarioError, "intermittent"):
+            scenario(
+                'page = "p.html"\n[expected]\nresult = [["watchdog"], []]\n'
+                'intermittent = "varies on linux"\nlimitation = "網路"\n'
+                '[expected.mac]\nresult = [["browser-memory"], []]\n',
+                "mac",
+            )
 
     def test_the_platforms_names(self):
         self.assertEqual([suite.platform_name(p) for p in ("linux", "darwin", "win32")], ["linux", "mac", "win"])
@@ -191,6 +211,10 @@ class Results(unittest.TestCase):
         self.assertEqual(suite.describe(frozenset(reversed(tags))), ", ".join(tags))
         self.assertEqual(suite.describe(frozenset()), "pass")
 
+    def test_repeated_server_events_are_folded(self):
+        self.assertEqual(run.folded_notes(["a", "b", "a", "a"]), ["a (3 times)", "b"])
+        self.assertEqual(run.folded_notes([]), [])
+
 
 class Processes(unittest.TestCase):
     def test_this_process_is_read(self):
@@ -204,12 +228,27 @@ class Processes(unittest.TestCase):
             self.assertEqual(processes.open_handles(os.getpid()), before + 1)
 
     def test_memory_now_is_not_the_peak(self):
-        block = b"\x01" * (64 * MIB)
-        grown = processes.memory(os.getpid())
-        del block
+        # Anonymous mmap returns pages to the OS on close across platforms
+        # (macOS's malloc retains freed multi-MiB Python `bytes` in phys_footprint).
+        chunk = b"\x01" * MIB
+        with mmap.mmap(-1, 64 * MIB) as block:
+            for offset in range(0, 64 * MIB, MIB):
+                block[offset:offset + MIB] = chunk
+            grown = processes.memory(os.getpid())
         self.assertLess(processes.memory(os.getpid()), grown - 32 * MIB)
         # Linux updates the peak a little after the memory now.
         self.assertGreater(processes.peak_memory(os.getpid()), grown - 8 * MIB)
+
+    def test_raise_open_file_limit_does_not_lower_it(self):
+        if processes.resource is None or not hasattr(processes.resource, "RLIMIT_NOFILE"):
+            return
+        before_soft, before_hard = processes.resource.getrlimit(processes.resource.RLIMIT_NOFILE)
+        processes.raise_open_file_limit(4096)
+        after_soft, after_hard = processes.resource.getrlimit(processes.resource.RLIMIT_NOFILE)
+        self.assertEqual(after_hard, before_hard)
+        self.assertGreaterEqual(after_soft, before_soft)
+        if before_hard == processes.resource.RLIM_INFINITY or before_hard >= 4096:
+            self.assertGreaterEqual(after_soft, 4096)
 
     def test_a_process_that_ended_is_not_read(self):
         ended = processes.subprocess.Popen([os.sys.executable, "-c", ""])
@@ -304,7 +343,11 @@ class ServerTests(unittest.TestCase):
         self.assertLess(self.server.snapshot().sent, 64 * 1024)
 
     def test_a_silent_server_answers_nothing(self):
-        self.assertEqual(self.raw(b"GET /hang HTTP/1.1\r\nHost: x\r\n\r\n", seconds=0.5), b"")
+        with socket.create_connection(("127.0.0.1", self.server.port), timeout=10) as conn:
+            conn.sendall(b"GET /hang HTTP/1.1\r\nHost: x\r\n\r\n")
+            conn.settimeout(0.3)
+            with self.assertRaises(TimeoutError):
+                conn.recv(1)
 
     def test_a_page_redirects_once_its_switch_is_on(self):
         self.server.reset()

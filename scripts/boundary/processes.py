@@ -18,6 +18,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[assignment]
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 import common  # noqa: E402
 
@@ -66,12 +71,33 @@ def open_handles(pid: int) -> int | None:
     return None
 
 
+def raise_open_file_limit(minimum: int = 10240) -> None:
+    """Raises the soft `RLIMIT_NOFILE` to at least `minimum` (clamped by the
+    hard limit) on POSIX. macOS ships with a soft limit of 256, which leaves
+    neither the suite's server nor the browser enough descriptors for
+    connection-flood scenarios or the 256 / 1024 `files_limit` checks."""
+    if resource is None or not hasattr(resource, "RLIMIT_NOFILE"):
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft >= minimum:
+        return
+    target = minimum if hard == resource.RLIM_INFINITY else min(hard, minimum)
+    if target <= soft:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (OSError, ValueError):
+        pass
+
+
 def macos_rusage_field(pid: int, index: int) -> int | None:
     class RusageInfoV4(ctypes.Structure):
         _fields_ = [("uuid", ctypes.c_uint8 * 16), ("fields", ctypes.c_uint64 * 40)]
 
     info = RusageInfoV4()
     libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    libproc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    libproc.proc_pid_rusage.restype = ctypes.c_int
     if libproc.proc_pid_rusage(pid, common.RUSAGE_INFO_V4, ctypes.byref(info)) != 0:
         return None
     return info.fields[index]
@@ -82,6 +108,10 @@ def macos_open_files(pid: int) -> int | None:
     room the list may need (the size of its table, more than are open),
     then for the list, whose length is what it wrote."""
     libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    libproc.proc_pidinfo.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int,
+    ]
+    libproc.proc_pidinfo.restype = ctypes.c_int
     room = libproc.proc_pidinfo(pid, PROC_PIDLISTFDS, 0, None, 0)
     if room <= 0:
         return None

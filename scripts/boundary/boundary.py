@@ -28,6 +28,7 @@ import random
 import sys
 from pathlib import Path
 
+import processes
 import run
 import suite
 from server import Server
@@ -125,6 +126,7 @@ def main(filters: list[str], browser: str, build: bool, explore: int = 0) -> int
     if browser == "chrome":
         common.download_chrome()
     RESULTS.mkdir(parents=True, exist_ok=True)
+    processes.raise_open_file_limit()
     server = Server(suite.SCENARIOS)
     unexpected = []
     outcomes = []

@@ -157,3 +157,17 @@ mutation test 的結果在下面「做過的檢查」各段；spec 已刪，要�
 
 - rebase 到 `main` 之後，`main` 上對 boundary 的 crate 打開的 lint 抓到這份加的兩處用索引的地方（`targetCrashed` 的 `badMessageReason`、`automation_session.rs` 找 client），改成不會 panic 的寫法；`crash()` 裡只在 Linux 編的那一行丟掉了 `set_dumpable_behavior` 的結果，`main` 的 lint 原本就因它失敗，改成失敗時記一行警告，再照樣 abort。rebase 後 `cargo test --workspace` 7420 個通過、0 個失敗、2 個略過；`browser` 的 fuzz crate 也編過。
 - CI 上 `hot_paths::a_font_familys_first_use` 失敗（第 2 階段的「字型的測試」）。`0205` 推上去時 CI 就已經失敗，當時只看了 nightly 的 `browser-fuzz`，沒有看到。
+
+### macOS 跨平台補驗（2026-12-14，Apple M4）
+
+- **`shell` 整合測試與 IPC bench 工具**：`cargo test -p shell --test it -- hot_paths:: automation_pipe::` 82 個通過、0 個失敗（含 `a_font_familys_first_use` 與跨平台 thread 名稱正規化）；`python3 scripts/bench/ipc/ipc_test.py` 17 個通過（1 個因本機未下載 Chrome for Testing 略過）。
+- **macOS harness 修正**：
+  - macOS 預設軟上限 `RLIMIT_NOFILE` 為 256，導致 `fetches-to-a-silent-server` 等連線壓力測試既打爆共用 `Server` 的 fd，又讓 Browser 無法超過 `files_limit`（256 / 1024）；`processes.py` 新增 `raise_open_file_limit(10240)` 並於 `boundary.py` 啟動伺服器前呼叫，同時補上 `libproc` 呼叫的 `argtypes`／`restype`。
+  - `server.py` 的 `wait_closed` 原本每條等待連線開一個 kqueue fd，改用 blocking `recv` 省掉額外 fd；`_serve` 遇到 `EMFILE`／`ENFILE` 改為暫停重試而不結束 accept 迴圈。
+  - `boundary_test.py` 的 `test_memory_now_is_not_the_peak` 改以匿名 `mmap` 配置再關閉（macOS `malloc` 釋放 64 MiB `bytes` 不會立即自 `ri_phys_footprint` 退還）；`suite.py` 修正平台表覆寫 `result` 時不再誤繼承預設的 `intermittent`；`run.py` 的 `folded_notes` 折疊重複的 server 事件（macOS 上 `small-fetches-at-once` 撞到約 4,096 的 per-process pthread 上限時不再印出 3,860 行重複訊息）。
+- **補齊 8 份 `[expected.mac]`**（各重跑 5 次驗證，外加 7 個時序敏感情境與 `frame-churn-quiet` 3 輪重跑全數符合預期）：
+  - Mach IPC／排程消費較快，送端或收端通道未累積到 256 MiB 上限：`broadcast-to-another-tab`（5/5 `browser-memory`，~310 MiB）、`post-messages-at-once`（5/5 `browser-memory`，~370 MiB）、`port-messages-queued`（5/5 先撞 Browser 64 MiB port 佇列上限而以 `InvalidPortMessage` 結束，~82 MiB）。
+  - Apple Silicon 統一記憶體／Metal 的 GPU texture 計入 Browser `ri_phys_footprint`：`canvases-every-frame`（5/5 `browser-memory`，~1,850 MiB）、`render-passes`（5/5 `browser-memory` 與畫面逾時，~355 MiB，與 Windows DX12 相同）。
+  - macOS 唯讀映射 renderer 建立的 Mach 共用記憶體 region 不計入 Browser `ri_phys_footprint`，加上 warm-up 排除啟動開銷後低於預設 128 MiB：`local-storage-churn`（5/5 通過，116–119 MiB）、`long-window-name`（5/5 通過，75–77 MiB）。
+  - `shared-worker-messages`（4/5 失敗、1/5 通過）：主頁緊湊迴圈在新的 shared worker process 領走 port 前就塞滿 Browser 64 MiB in-transit port 佇列上限而關閉 pipe（記為 `intermittent`，`limitation = "事件"`）。
+- **結果**：`python3 scripts/boundary/boundary_test.py` 35 個通過（含三平台解析全部 65 份情境）；`caffeinate -i python3 scripts/test.py boundary --no-build` 65 個情境跑完、0 個非預期（約 9 分鐘）。harness 改動的 4 條 mutation test 全部抓到（第一輪 `wait_closed` 提前回傳未抓到，於 `test_a_silent_server_answers_nothing` 補上 `TimeoutError` 斷言區分超時與提早 EOF 後全抓到）。
