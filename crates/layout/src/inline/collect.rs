@@ -335,6 +335,23 @@ pub(super) fn insert_bidi_controls<'a>(
     (new_text, new_runs, new_tags)
 }
 
+/// Runs phase-I white-space collapsing and `text-transform` on `items`,
+/// returning only the text from runs whose computed `visibility` is `visible`.
+/// Used by `inner_text` for unboxed `<option>` subtrees inside a menu-list
+/// `<select>`.
+pub(crate) fn collapsed_visible_text(items: &[InlineItem]) -> String {
+    let Some((text, runs, _)) = collapse_white_space(items) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for (range, style, ..) in runs {
+        if style.visibility == computed_style::Visibility::Visible {
+            out.push_str(&text[range]);
+        }
+    }
+    out
+}
+
 /// css-text's white space processing, phase I, across element boundaries
 /// (like Blink's `InlineItemsBuilder`): the processed text, where `\n` is
 /// a forced break, the byte range each item's style covers, and where each

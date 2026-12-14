@@ -1,8 +1,8 @@
 # RFC 0213：`HTMLElement.innerText`／`outerText`、`navigator.sendBeacon()` 與 HTML §8.9.1.5 `navigator.plugins`／`mimeTypes`／`pdfViewerEnabled`
 
 - 開始日期：2026-12-14
-- 狀態：👍 已接受：2026-12-14
-- 細節：無
+- 狀態：✅ 已完成：2026-12-14
+- 細節：無（進度、驗收與突變測試結果見 [progress.md](progress.md)）
 
 ## 摘要
 
@@ -31,10 +31,12 @@
 - Browser 側跨多個獨立 `ExecutionContext` 共享的 64 KiB keepalive 配額或全域佇列上限（留由 [RFC 0211](../0211-request-results-and-budgets/README.md) 與後續邊界預算機制統一控管）。
 - CSP `connect-src` 攔截 `sendBeacon()`（machopo 尚未實作 `connect-src`）。
 
-### 預計解決的 `docs/limitations.md` 條目
+### 已解決的 `docs/limitations.md` 條目
 
-- 「Bindings 和 DOM API」的 `navigator`：移除「沒有 `plugins`、`mimeTypes`、`javaEnabled()`、`pdfViewerEnabled`」，改註記已照 HTML §8.9.1.5 暴露標準 PDF viewer 清單（`pdfViewerEnabled = true`、5 筆 `Plugin` 與 2 筆 `MimeType`；尚無內建 PDF 檢視器）以及 `sendBeacon()`（與 `fetch(keepalive)` 共用 per-`ExecutionContext` 64 KiB 配額）。
-- 「Bindings 和 DOM API」／HTML 元素：若無既記缺項則於適當位置記錄 `innerText`／`outerText` 剩餘邊角限制（若有）。
+- 「Bindings 和 DOM API」的 `navigator`：移除「沒有 `plugins`、`mimeTypes`、`javaEnabled()`、`pdfViewerEnabled`」，改註記已照 HTML §8.9.1.5 暴露標準 PDF viewer 清單（`pdfViewerEnabled = true`、5 筆 `Plugin` 與 2 筆 `MimeType`、`javaEnabled() = false`；尚無內建 PDF 檢視器）以及 `sendBeacon()`（與 `fetch(keepalive)` 共用每 `ExecutionContext` 64 KiB 配額）。
+- 「Bindings 和 DOM API」的 Navigation Timing 與 `fetch()` keepalive：更新卸載保活與 per-`ExecutionContext` 64 KiB 上限說明。
+- 「Bindings 和 DOM API」的 `HTMLElement`：移除「沒有 `innerText`、`outerText`」，改註記僅對 JS 暴露與剩餘正交邊角限制（`::first-line`／`::first-letter`、未展開 `<details>` 折疊內容、語系特定 `text-transform`）。
+- 「WebDriver 和自動化」與 `crates/driver/README.md`：更新 `link text`／`partial link text` 說明（`innerText` 已具備，僅 WebDriver 定位器尚未接線）。
 
 ## 設計概要
 
@@ -57,8 +59,8 @@
 - 於 `crates/dom/src/navigator.rs` 新增四個輕量 `GcObject`（掛在 `Navigator` 的惰性 `Option<Member<...>>` 欄位上，未存取時零配置）：
   - `PluginArray`：持有 `navigator: Member<Navigator>` 與固定 5 槽惰性快取 `[Option<Member<Plugin>>; 5]`（確保每次 `plugins[i]`、`plugins.item(i)`、`plugins.namedItem(name)` 與 `mimeType.enabledPlugin` 傳回同一 `Plugin` 實例）。
   - `MimeTypeArray`：持有 `navigator: Member<Navigator>` 與固定 2 槽惰性快取 `[Option<Member<MimeType>>; 2]`。
-  - `Plugin`：持有 `navigator: Member<Navigator>`、`index: u8`（`0..5`）與固定 2 槽惰性快取 `[Option<Member<MimeType>>; 2]`（各 `Plugin` 擁有指向自身 `enabledPlugin` 或共用 `MimeType` 集合；依 HTML §8.9.1.5 與 WPT `plugins-and-mimetypes.html`，`navigator.mimeTypes[j].enabledPlugin === navigator.plugins[0]`，`plugin.item(j).type === navigator.mimeTypes[j].type`）。
-  - `MimeType`：持有 `navigator: Member<Navigator>`、`plugin: Member<Plugin>`、`index: u8`（`0..2`）。
+  - `Plugin`：持有 `navigator: Member<Navigator>` 與 `index: u8`（`0..5`），透過 `Navigator` 的 `MimeTypeArray` 共用 2 筆 `MimeType` 實例（依 HTML §8.9.1.5 與 WPT `plugins-and-mimetypes.html`，`navigator.mimeTypes[j].enabledPlugin === navigator.plugins[0]`，`plugin.item(j) === navigator.mimeTypes[j]`）。
+  - `MimeType`：持有 `plugin: Member<Plugin>` 與 `index: u8`（`0..2`）。
 - 靜態常數表（HTML §8.9.1.5）：
   - 5 個 plugin 名稱：`"PDF Viewer"`、`"Chrome PDF Viewer"`、`"Chromium PDF Viewer"`、`"Microsoft Edge PDF Viewer"`、`"WebKit built-in PDF"`；`description = "Portable Document Format"`、`filename = "internal-pdf-viewer"`。
   - 2 個 MIME type：`"application/pdf"`、`"text/pdf"`；`description = "Portable Document Format"`、`suffixes = "pdf"`。
@@ -74,64 +76,52 @@
 
 - **共用 64 KiB Keepalive 配額（`crates/dom/src/fetch.rs`）**：
   - 常數 `MAX_KEEPALIVE_BYTES: usize = 65_536`（64 KiB）。
-  - `ExecutionContext` 維護 `inflight_keepalive_bytes: Cell<usize>`（或 `RefCell` 與 `inflight_keepalive_map: HashMap<u64, usize>` 依請求編號記錄已扣額度，避免重複扣減或溢位，整數算術使用 `checked_add`／`saturating_sub`）。
-  - `sendBeacon()` 與 `fetch(..., { keepalive: true })` 啟動前皆檢查：若負載長度 `len > 0` 且 `inflight + len > MAX_KEEPALIVE_BYTES`：
+  - `ExecutionContext` 維護 `KeepaliveBudget`（`total_bytes: usize` 與 `inflight: HashMap<u64, usize>` 依請求編號記錄已扣額度，整數算術使用 `checked_add`／`saturating_add`／`saturating_sub`，避免重複扣減或溢位）。
+  - `sendBeacon()` 與 `fetch(..., { keepalive: true })` 啟動前皆檢查：若 `total_bytes + len > MAX_KEEPALIVE_BYTES`：
     - `sendBeacon()` 同步回傳 `false`（不發請求、不扣額度）；
     - `fetch(..., { keepalive: true })` 回傳 rejected `TypeError` Promise（符合 Fetch §4.5）。
-  - 當 `len == 0` 時，即使 `inflight == MAX_KEEPALIVE_BYTES`，`inflight + 0 <= MAX_KEEPALIVE_BYTES` 仍放行（對應 `beacon-basic.https.window.js`）。
-  - 請求完成、失敗或中止時，依請求編號從 `inflight_keepalive_map` 移除並扣回 `inflight_keepalive_bytes`。
-- **`navigator.sendBeacon(url, data?)` 演算法（`crates/dom_api/src/navigator.rs`／`fetch.rs`）**：
+  - 當 `len == 0` 時，即使 `total_bytes == MAX_KEEPALIVE_BYTES`，`total_bytes + 0 <= MAX_KEEPALIVE_BYTES` 仍放行（對應 `beacon-basic.https.window.js`）。
+  - 請求完成、失敗或中止時（含串流 `fetch()` 直到 `ResourceComplete`／取消／錯誤／`AbortSignal` 結束，與非串流 `sendBeacon()` 於 `ResourceLoaded`），依請求編號從 `inflight` 移除並扣回 `total_bytes`。
+- **`navigator.sendBeacon(url, data?)` 演算法（`crates/dom_api/src/fetch.rs`）**：
   - 僅暴露於 `Window` 的 `Navigator`（不暴露於 `WorkerNavigator`、不進 WIT），參數 `(url: USVString, data?: BodyInit? = null) -> bool`。
   - 步驟依 W3C Beacon §3.1：
-    1. 取得 `this` 所屬 `Window` 的 `Document` 與 relevant settings object 的 API base URL；解析 `url`（失敗丟 `TypeError`，注意 WPT `beacon-url-encoding-euc-kr.https.html` 驗證 URL 以 UTF-8 解析而非文件編碼）。
-    2. 檢查解析後 URL scheme 必為 `"http"` 或 `"https"`（否則丟 `TypeError`）。
+    1. 取得 `this` 所屬 `Window` 的 `Document` 與 relevant settings object 的 API base URL；以 UTF-8 解析 `url`（失敗丟 `TypeError`，符合 WPT `beacon-url-encoding-euc-kr.https.html`）。
+    2. 檢查解析後 URL scheme 必為 `"http"` 或 `"https"`（否則丟 `TypeError`）；若文件已 `is_discarded`，依規範回傳 `false`。
     3. 若 `data` 非 `null`/`undefined`：呼叫 `dom_api::body::extract_body` 取出 `ExtractedBody`；若為 `ExtractedBody::Stream`（`ReadableStream`）立刻丟 `TypeError`；否則取得 `BodyData` 與 `content_type: Option<String>`，以 `BodyData::total_len()` 取得精確 byte 長度（含遠端 `Blob` 亦為 O(1) 零同步讀取）。
-    4. 計算 `transmitted_bytes` 並向 `ExecutionContext` 檢查 64 KiB keepalive 配額；超限立即回傳 `false`。
+    4. 計算 `transmitted_bytes` 並向 `ExecutionContext` 檢查與預扣 64 KiB keepalive 配額；超限立即回傳 `false`。
     5. 決定 `RequestMode`：若 `content_type` 為 `None` 或 `protocol::network::is_cors_safelisted_request_header("content-type", ct)` 為真則設為 `RequestMode::NoCors`，否則設為 `RequestMode::Cors`。
-    6. 建構 `FetchRequest`：`method = "POST"`、`keepalive = true`、`credentials = RequestCredentials::Include`、`redirect = RequestRedirect::Follow`、`cache = RequestCache::Default`、`referrer = document_referrer_url(...)`、`referrer_policy` 取文件當下快照、`headers` 在有 `content_type` 時附掛 `("Content-Type", ct)`、`is_xhr = false`，加上 `is_beacon: true`（或 `FetchKind::Beacon`）不建 Promise 且完成時丟棄回應 body 只釋放配額。
-    7. 透過 `#[then_script]`（或既有操作尾端 `send_fetch_requests` 沖刷機制）確保在 `sendBeacon()` 返回 JS 之前，請求已透過 `LoadSink` 送入 Browser 的 `IoThreadHost`，使緊接著執行的 `iframe.remove()` 或頁面導覽離開不會取消該 keepalive 請求。
+    6. 建構 `FetchRequest`：`method = "POST"`、`keepalive = true`、`credentials = RequestCredentials::Include`、`redirect = RequestRedirect::Follow`、`cache = RequestCache::Default`、`referrer = document_referrer_url(...)`、`referrer_policy` 取文件當下快照、`headers` 在有 `content_type` 時附掛 `("Content-Type", ct)`、`is_xhr = false`、`is_beacon = true`（不建 Promise 且完成時丟棄回應 body 只釋放配額）。
+    7. 操作尾端經既有的 `Microtasks::FETCHES` 沖刷機制在 `sendBeacon()` 返回 JS 前透過 `LoadSink` 送入 Browser 的 `IoThreadHost`，使緊接著執行的 `iframe.remove()` 或頁面導覽離開不會取消該 keepalive 請求。
     8. 回傳 `true`。
-- **Renderer／Browser 核對（`crates/renderer/src/loader.rs`、`crates/browser/src/render_process_host.rs`）**：
-  - 確認 `is_beacon` 請求走既有 `RendererHostMsg::FetchResource`（`stream_response: false`、`keepalive: true`、`destination: RequestDestination::Empty`），回應回來時通知 `dom_api` 釋放該 `request_id` 的 keepalive 配額並丟棄回應內容；若文件已卸載，`CancelResource { client_gone: true }` 保留 Browser 端 `outlives_client` 繼續完成請求（含 redirect 與 CORS preflight）。
+- **Renderer／Browser 串接（`crates/renderer/src/loader.rs`、`crates/renderer/src/render_thread/network_agent.rs`）**：
+  - `is_beacon` 請求複用既有 `RendererHostMsg::FetchResource`（`stream_response: false`、`keepalive: true`、`destination: RequestDestination::Empty`），DevTools `NetworkAgent` 標記資源類型為 `"Ping"`，回應回來時通知 `dom_api` 釋放該 `request_id` 的 keepalive 配額並丟棄回應內容；若文件已卸載，`CancelResource { client_gone: true }` 保留 Browser 端 `outlives_client` 繼續完成請求（含 redirect 與 CORS preflight）。
 
 ### 3. HTML §3.2.6.1 `HTMLElement.innerText` 與 `outerText`（`crates/layout`、`crates/renderer`、`crates/dom_api`）
 
-- **`crates/layout` 的 `inner_text` 模組**：
-  - 新增 `BoxTree::rendered_text(&self, cx: &dom::Cx<'_, '_>, element: NodeId) -> Option<String>`，並透過 `FrameLayout::rendered_text(&self, cx: &dom::Cx<'_, '_>, element: NodeId) -> Option<String>` 暴露給 `dom_api`（`renderer::frame_view` 委派至 `BoxTree`）。
-  - **是否被渲染判定（HTML §3.2.6.1 step 1）**：若 `element` 未連線、無 layout，或在 `BoxTree` 中無對應渲染節點且不是已渲染的 `display: contents` 元素（例如本身或祖先為 `display: none`，或位於不產生盒子的元素內部），回傳 `None`，由 `dom_api` 直接回退 `textContent`。
+- **`crates/layout` 的 `inner_text` 模組（`crates/layout/src/inner_text.rs`）**：
+  - 新增 `BoxTree::rendered_text<'gc>(&self, cx: &Cx<'_, 'gc>, token: &LocalToken, element: NodeRef<'gc>) -> Option<String>`，並透過 `FrameLayout::rendered_text<'gc>(&self, cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Option<String>` 暴露給 `dom_api`（`crates/renderer/src/frame_view.rs` 委派至 `BoxTree`）。
+  - `InlineContent`（`crates/layout/src/inline/content.rs`）將 `run_starts` 升級為 `run_ranges: Vec<Range<usize>>` 並新增 `rendered_text_for_node(node, out)`，直接切取該 text node 的已摺疊與套用 `text-transform` 區段（跳過 `controls` bidi 控制字元、pseudo-element runs 與 `visibility != Visible`，且不讓原子內聯 `\u{FFFC}` 滲入文字）。
+  - `SvgSource`／`SourceText`（`crates/layout/src/svg.rs`、`crates/layout/src/svg_text.rs`）於擷取階段保留 `visibility == Visible` 的文字供 `SvgSource::collect_rendered_text` 收集（略過 `<defs>`、`SourceKind::Hidden` 與 `<stop>` 等非繪製元素）。
+  - **是否被渲染判定（HTML §3.2.6.1 step 1）**：檢查 `is_connected`、計算樣式、`display: none`（含 `contents_is_none`）、祖先是否含 non-traversing replaced HTML 元素或 `<svg>`，以及未分配到 `<slot>` 的 shadow host 子節點（`<select>` 的 `<option>`／`<optgroup>` 例外）；未渲染時回傳 `None`，由 `dom_api` 回退 `textContent`。
   - **渲染文字收集（HTML §3.2.6.1 "rendered text collection steps"）**：
-    - 沿 DOM 樹序走訪子孫，輸出混合項列 `Vec<Item>`（`Text(String)` 或 `RequiredLineBreak(u8)`）：
-      - **Text node**：查 `BoxTree` 中該 text node 所屬的 `InlineContent`；若無渲染盒或樣式 `visibility != Visible`（`Hidden`／`Collapse`）則略過；否則從 `InlineLayout::text` 依該 text node 的 run 範圍切出已做完 CSS Text 3 空白摺疊與 `text-transform` 的文字（跳過 `controls` bidi 控制字元與 pseudo-element runs，並依 CSS Text 3 去除軟換行尾端懸掛空白與處理保留換行）。
-      - **`<br>`**：若已渲染且 `visibility == Visible`，推進 `Item::Text("\n")`。
-      - **不可進子孫的元素／replaced 控制項**：`<textarea>`、`<input>`、`<img>`、`<canvas>`、`<iframe>`、`<svg>`、`<noscript>`、`<script>`、`<style>`、`<template>` 等依規範不收集一般子孫文字；`<select>` 依 HTML §3.2.6.1 僅收集其下 `<option>` 與 `<optgroup>` 子孫之文字（每個 `<option>` 作為獨立換行區塊，配合 `getter-tests.js` 核對細節）。
-      - **CSS `table-cell`**：若可見且不是該 `table-row` 中最後一個可見 cell，於其子項尾端附加 `Item::Text("\t")`。
-      - **CSS `table-row`**：若可見且不是該 table／row-group 最後一個可見 row（含 `visibility: collapse` 隱藏列跳過），於其子項尾端附加 `Item::Text("\n")`。
-      - **`<p>` 元素**：若已渲染，於其子項前後各加 `RequiredLineBreak(2)`。
-      - **Block-level 容器**（`display` 為 `block`、`flex`、`grid`、`table`、`table-caption`、`list-item`、`flow-root` 等非 inline／非 `display: contents`／非 `inline-block`/`inline-flex`/`inline-grid`/`inline-table`）：於其子項前後各加 `RequiredLineBreak(1)`。
-      - **浮動／絕對定位元素與 `::before`/`::after`**：不將 CSS generated content（`::before`/`::after`/`::marker`）的文字加入輸出（僅尊重它們在 `InlineContent` 中已對相鄰真實 text node 產生的空白摺疊效果）。
-    - **收尾正規化**：移除開頭與結尾所有 `RequiredLineBreak`（與空字串相鄰折疊後再移），將連續多個 `RequiredLineBreak(a), RequiredLineBreak(b)` 合併為 `max(a, b)` 個 `'\n'`，串接成最終 `String`。
-- **Getter 與 Setter（`crates/dom_api/src/element.rs` 與 `interfaces.rs`）**：
-  - `HTMLElement` 新增：
-    - `#[ce_reactions] attribute innerText: LegacyNullToEmptyString`（僅 JS、不進 WIT）；
-    - `#[ce_reactions] attribute outerText: LegacyNullToEmptyString`（僅 JS、不進 WIT）。
-  - **Getter**：先檢查 `is_connected` 與是否有 layout，若有則 `update_style_and_layout` 並呼叫 `FrameLayout::rendered_text`；回傳 `None` 時依 HTML §3.2.6.1 直接回傳 `node::text_content`（不摺疊空白）。
-  - **`rendered_text_fragment(cx, document, value)`（HTML §3.2.6.1）**：建立 `DocumentFragment`，掃描 `value`，遇 `\r\n`、`\r`、`\n` 即先將累積的非空文字建為 `Text` 節點附加，再建 HTML `<br>` 元素附加；尾端非空文字建為 `Text` 節點附加（空字串回傳空 fragment）。
-  - **`innerText` setter**：呼叫 `rendered_text_fragment` 並以 `replace_all` 取代 `this` 的全部子節點（`[CEReactions]`，空字串清空子節點）。
-  - **`outerText` setter**：若 `this` 無 parent 丟 `NoModificationAllowedError` `DOMException`；記下 `prev = previous_sibling` 與 `next = next_sibling`；建立 `fragment = rendered_text_fragment(...)`，若 fragment 無子節點則先插入一個空 `Text("")` 節點；以 `replace` 將 `this` 換成 `fragment`；依 HTML §3.2.6.1 合併邊界相鄰 `Text` 節點（若新插入尾端與 `next` 同為 `Text` 則合併並移除 `next`；若 `prev` 與新插入開頭同為 `Text` 則合併入 `prev` 並移除重複節點）。
+    - 沿 DOM 樹序走訪子孫，輸出 `Vec<Item>`（`Text(String)` 或 `RequiredLineBreak(u8)`）：
+      - **Text node**：查 `BoxTree::texts` 所屬的 `InlineContent`，呼叫 `rendered_text_for_node`。
+      - **`<br>`**：略過子節點，若 `visibility == Visible` 輸出 `Item::Text("\n")`。
+      - **Non-traversing replaced HTML 元素**：`<img>`、`<iframe>`、`<canvas>`、`<input>`、`<textarea>`、`<audio>`、`<video>`、`<embed>`、`<object>` 不遍歷 light-DOM 子節點（不改動 `tree_builder::is_replaced`）。
+      - **`<select>`／`<optgroup>`／`<option>`**：依 HTML §3.2.6.1 僅收集後代 `<option>` 與 `<optgroup>`（略過巢狀 `<optgroup>` 與直接掛於 `<select>` 下的裸文字）；對未進 `BoxTree` 的菜單式 `<select size="1">` `<option>` 呼叫 `inline::collect::collapsed_visible_text`（與正常排版共用 CSS Text 3 phase-I 摺疊與 `text-transform`）。
+      - **CSS `table-cell` 與 `table-row`**：非最後一個可見 cell 附加 `"\t"`，非最後一個可見 row（依 DOM 順序而非視覺 `thead`/`tfoot` 重排）附加 `"\n"`；`visibility != Visible` 僅透傳子項而不加分隔或換行。
+      - **`<p>` 與 block-level 容器**：`<p>` 前後各加 `RequiredLineBreak(2)`，其餘 block-level 容器前後各加 `RequiredLineBreak(1)`。
+    - **收尾正規化（`finalize_items`）**：移除空字串與開頭／結尾的 `RequiredLineBreak`，將相鄰多個 `RequiredLineBreak` 合併為 `max(count)` 個 `'\n'` 後串接。
+- **Getter 與 Setter（`crates/dom_api/src/inner_text.rs` 與 `interfaces.rs`）**：
+  - `HTMLElement` 新增 `#[ce_reactions] attribute innerText: LegacyNullToEmptyString` 與 `outerText`（僅對 JS 暴露、不進 WIT；`Element`/`SVGElement`/MathML 不暴露）。
+  - **Getter**：呼叫 `cx.with_layout(this, |layout| layout.rendered_text(cx, this))`（內部已守住 `is_connected` 並更新該 frame 的 style 與 layout）；回傳 `None` 時直接回退 `cx.text_content(this)`。
+  - **`rendered_text_fragment(cx, document, value)`**：掃描 `value`，遇 `\r\n`、`\r`、`\n` 先附掛非空 `Text` 再附掛 HTML `<br>`，尾端非空文字附掛 `Text`（空字串回傳空 fragment）。
+  - **`innerText` setter**：以 `cx.replace_all(this, Some(fragment))` 替換全部子節點（`[CEReactions]`）。
+  - **`outerText` setter**：無 parent 時拋 `NoModificationAllowedError` `DOMException`；若 fragment 為空先插一個空 `Text("")`；呼叫 `cx.replace_child(parent, fragment, this)` 後，僅針對 `next` 與 `previous` 兩個替換邊界呼叫 `cx.replace_data`＋`cx.remove` 合併相鄰 `Text` 節點（觸發 `MutationObserver` `characterData` 紀錄並維持 live `Range`，不對父節點做全樹 `normalize()`）。
 
 ### 測試
 
-- **單元與整合測試**：
-  - 第 1 階段：`crates/dom_js` 新增 `navigator_plugins.rs` 測試 `pdfViewerEnabled`、`plugins`（5 項順序／屬性／`item`/`namedItem`/indexed/named/`refresh`/`[LegacyUnenumerableNamedProperties]` 不可列舉）、`mimeTypes`（2 項／`enabledPlugin === plugins[0]`）、`javaEnabled()`、`[SameObject]` 與 `--expose-gc` 強制 GC 存活；同步更新 `dom_api::table` 與 `dom_wasm::wit` 黃金介面檢查（確認 WIT 零變動）。
-  - 第 2 階段：`crates/dom_js` 與 `crates/browser`／`crates/shell` 整合測試：`sendBeacon()` 各型別 `BodyInit`（`null`/空字串/字串/`ArrayBuffer`/`Uint8Array`/`Blob`/`FormData`/`URLSearchParams`）、`ReadableStream` 與非 HTTP(S) URL 丟 `TypeError`、64 KiB 累計配額（滿額時 0 bytes 仍 `true`、1 byte `false`、回應完成後釋放配額）、與 `fetch(keepalive)` 共用配額、CORS safelisted `no-cors` vs 非 safelisted `cors` preflight＋`credentials: include`、以及 `iframe.remove()` 後 Browser 仍送完請求。
-  - 第 3 階段：`crates/layout` 單元／整合測試與 `crates/dom_js` 整合測試：`innerText`/`outerText` getter（未連線／`display: none` 回退 `textContent`、`display: contents`、`visibility: hidden`/`collapse`、`white-space` 全模式、`text-transform`、`<br>`、`<p>`、block 合併換行、表格 `\t`/`\n`、`<select>`/`<option>`、`<textarea>`/`<input>`、`::before`/`::after` 不輸出）與 setter（`\r\n`/`\r`/`\n` 轉 `<br>`、空字串、`outerText` 無 parent 丟 `NoModificationAllowedError`、相鄰 `Text` 合併、`[CEReactions]`）。
-- **WPT**：
-  - 第 1 階段：跑並納管 `html/webappapis/system-state-and-capabilities/the-navigator-object/plugins-and-mimetypes.html`（並複驗同目錄既有測試）。
-  - 第 2 階段：跑並納管 `beacon/` 全目錄（並複驗 `fetch/api/basic/keepalive.any.js`）。
-  - 第 3 階段：跑並納管 `html/dom/elements/the-innertext-and-outertext-properties/` 全目錄。
-- **情境、展示與 Mutation test**：
-  - 每階段獨立撰寫與執行 mutation test，確保每條核心邏輯由測試守住。
-  - 第 3 階段於 `resources/demo.html` 補展示區塊並新增情境測試；因第 1 階段新增 `PluginArray`／`MimeTypeArray`／`Plugin`／`MimeType` 四個 GC 物件，整份 RFC merge 回 `main` 後於 GitHub Actions 手動觸發 `nightly.yml`（`gc`）。
+完整驗收結果、WPT 紀錄與三階段突變測試結果見 [progress.md](progress.md)。
 
 ### 分階段
 
@@ -177,6 +167,10 @@
 6. **WPT `header-content-type-and-body.html` 與 Resource Timing（`2-1A`）**：維持「沒有 Resource Timing」為獨立議題，本階段不為單一 WPT 撰寫半套只報 `beacon` 的 `PerformanceResourceTiming`；`beacon/` 其餘測試全部納管，`header-content-type-and-body.html` 暫不納管（待未來 Resource Timing RFC 一併補齊），同時在 `crates/dom_js` 與 `crates/shell` 整合測試直接覆蓋 6 種 `BodyInit` 的 `Content-Type` 與 body 傳送（不選 2-1B）。
 7. **Keepalive 64 KiB 配額釋放時機（`2-2A`）**：嚴格對齊 Fetch §4.5 `done` 旗標（process response end-of-body）與 Chromium `ResourceFetcher::DidFinishLoading`，在 `ExecutionContext` 以 `fetch_id -> usize` 記帳，直到整筆載入真正結束（串流 `fetch()` 於 `ResourceComplete`／取消／錯誤／`AbortSignal` 中止，非串流 `sendBeacon()` 於 `ResourceLoaded` 完成或失敗）才扣回額度，讓 `fetch/api/request/request-keepalive-quota.html` 全數轉綠並移除 `.ini`（不選 2-2B）。
 8. **`sendBeacon()` 回應傳輸模式與 DevTools 類型（`2-3A`）**：在內部 `dom::FetchRequest`／`dom::SentFetch` 新增 `is_beacon: bool`（零新 IPC 訊息），`renderer` 設 `stream_response = false` 走非串流單一 `ResourceLoaded` 釋放配額並丟棄回應，DevTools `NetworkAgent` 標記資源類型為 `"Ping"`，並維持透過 `sent_fetches` 納入 `requests_in_flight`（不選 2-3B）。
+
+第 3 階段細部實作決定（2026-12-14 確認）：
+
+9. **未實作 replaced 媒體元素與菜單式 `<select>` `<option>` 的處理層級（`3-2A`）**：不動 `crates/layout/src/tree_builder.rs` 的 `is_replaced` 與既有排版（零 layout／reftest 回歸風險），於 `crates/layout/src/inner_text.rs` 中將 `<audio>`／`<video>`／`<object>`／`<embed>` 視為不遍歷 light-DOM 子節點的 replaced 元素，並對未進 `BoxTree` 的菜單式 `<select size="1">` `<option>` 直接呼叫同 crate 既有的 `inline::collect::collapse_white_space`（同一套 CSS Text 3 phase-I 摺疊與 `text-transform`；不選 3-2B）；另延續 `2-1A` 原則，WPT 中依賴正交未實作功能（`::first-line`／`::first-letter`、`<details>` 折疊、`<svg><foreignObject>`、`lang="tr"` 語系大小寫）的子測試僅記最小 `.ini`，而 `outerText` 寫入對 `parent == None` 拋 `NoModificationAllowedError`、其餘交由 `replace_child` 照 HTML §3.2.6.1 檢查。
 
 ## 待決定
 

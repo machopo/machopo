@@ -105,6 +105,7 @@ mod html;
 mod hyperlink;
 mod idle;
 mod image;
+mod inner_text;
 mod input;
 mod intersection_observer;
 mod layout;

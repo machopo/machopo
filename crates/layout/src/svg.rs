@@ -121,6 +121,44 @@ impl SvgSource {
         };
         (source, cx.into_lookups())
     }
+
+    /// Appends the rendered visible text of all drawn `<text>` descendants
+    /// (excluding `<defs>`, unused `<symbol>`, `display: none` subtrees, and
+    /// disabled viewports), for HTML `innerText` collection.
+    pub(crate) fn collect_rendered_text(&self, out: &mut String) {
+        if self.viewport.disabled {
+            return;
+        }
+        for child in &self.children {
+            collect_source_node_text(child, out);
+        }
+    }
+}
+
+fn collect_source_node_text(node: &SourceNode, out: &mut String) {
+    match &node.kind {
+        SourceKind::Hidden => {}
+        SourceKind::Text(text) => out.push_str(text.visible_text()),
+        SourceKind::Svg(viewport) => {
+            if viewport.disabled {
+                return;
+            }
+            for child in &node.children {
+                collect_source_node_text(child, out);
+            }
+        }
+        SourceKind::Group | SourceKind::Use(..) | SourceKind::Symbol(_) => {
+            for child in &node.children {
+                collect_source_node_text(child, out);
+            }
+        }
+        SourceKind::Rect
+        | SourceKind::Circle
+        | SourceKind::Ellipse
+        | SourceKind::Line(_)
+        | SourceKind::Poly { .. }
+        | SourceKind::Path => {}
+    }
 }
 
 /// `element` as it is drawn: as itself, or in a `<use>`'s copy, drawn as

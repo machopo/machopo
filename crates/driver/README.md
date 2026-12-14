@@ -33,7 +33,7 @@ Status、New Session、Delete Session、Get / Set Timeouts、Navigate To、Get C
 - Get Current URL、Get Title、Get Window Handle 在分頁的 renderer 當掉時回答 `tab crashed`（chromedriver 也是）；導覽照樣進行，它會啟動新的 renderer。
 - Get Current URL 是分頁顯示的文件 commit 的網址（session history 的目前那一筆，chromedriver 是 `document.URL`），不是 window 的 target 的 `url`：Browser 發起、還在路上的導覽（`pageLoadStrategy` 是 `none` 時 Navigate To 立刻回答），target 的 `url` 已經是要去的網址（網址列顯示的）。
 - Get Title 是分頁的標題：renderer 在每個 task 之後把改了的 `document.title` 告訴 browser。
-- 找元素只有 `css selector` 和 `tag name`；`link text`、`partial link text`、`xpath` 回答 `unsupported operation`：連結文字要元素畫出來的文字（`innerText`），`xpath` 要 XPath，machopo 都還沒有。
+- 找元素只有 `css selector` 和 `tag name`；`link text`、`partial link text`、`xpath` 回答 `unsupported operation`：連結文字尚未接線至元素的渲染文字（`innerText`），`xpath` 要 XPath（machopo 還沒有）。
 - Set Window Rect 改給了的部分（`x`、`y`、`width`、`height` 各自，wdspec 的 `test_partial_input`），沒給的不變；沒有平台視窗時位置只是記下來，網頁的 `screenX`、`screenY` 照樣跟著它。沒有最小化、最大化、全螢幕。
 - Element Send Keys 不能挑檔案（machopo 沒有檔案）。
 - Perform Actions 只有 machopo 有的輸入：`pointerType` 是 `pen`、`touch`，或滑鼠的第 3、4 個按鍵（上一頁、下一頁）時回答 `unsupported operation`；同一個請求裡兩個 sequence 用同一個 id 是 `invalid argument`。

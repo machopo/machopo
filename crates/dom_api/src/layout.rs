@@ -216,6 +216,15 @@ pub trait FrameLayout: Any {
         Vec::new()
     }
 
+    /// Rendered text of `element` per HTML § 3.2.6.1 (`HTMLElement.innerText`
+    /// and `outerText` getters; Blink's `ElementInnerTextCollector`), as last
+    /// laid out. Returns `None` when `element` is not being rendered or no
+    /// layout is present, signalling the caller to fall back to `textContent`.
+    fn rendered_text<'gc>(&self, cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Option<String> {
+        let _ = (cx, element);
+        None
+    }
+
     /// The first place a caret can be in editing host `host`, as last laid
     /// out (`layout::first_caret_position`: a text and an offset, or a
     /// parent and a child's index); its start by default.

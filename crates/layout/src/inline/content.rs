@@ -257,7 +257,7 @@ pub(crate) struct InlineContent {
     /// visual order (bidi) doesn't keep.
     pub(super) element_spans: Vec<(Option<usize>, Option<usize>)>,
     pub(super) tag_bytes: Vec<usize>,
-    pub(super) run_starts: Vec<usize>,
+    pub(super) run_ranges: Vec<std::ops::Range<usize>>,
     /// Whether each run, by its brush, is bidi control characters
     /// (`insert_bidi_controls`): read by the bidi algorithm, not content
     /// (Blink's opaque `kBidiControl` items): not drawn, hit or counted.
@@ -473,7 +473,8 @@ impl InlineContent {
             }
         }
         let tag_bytes: Vec<usize> = tags.iter().map(|&(byte, _)| byte).collect();
-        let run_starts: Vec<usize> = runs.iter().map(|(range, ..)| range.start).collect();
+        let run_ranges: Vec<std::ops::Range<usize>> =
+            runs.iter().map(|(range, ..)| range.clone()).collect();
         // (Not a text node's own: those come back to the DOM.)
         let controls: Vec<bool> = runs
             .iter()
@@ -880,7 +881,7 @@ impl InlineContent {
             elements,
             element_spans,
             tag_bytes,
-            run_starts,
+            run_ranges,
             controls,
             atomics,
             out_of_flow,
@@ -897,6 +898,29 @@ impl InlineContent {
             truncates,
             clamp: None,
         })
+    }
+
+    /// Appends the processed text of every visible run belonging to `node`
+    /// (excluding bidi control runs and pseudo-element runs), in logical order
+    /// (HTML § 3.2.6.1 rendered text collection).
+    pub(crate) fn rendered_text_for_node(&self, node: NodeId, out: &mut String) {
+        for (brush, source) in self.sources.iter().enumerate() {
+            if self.controls.get(brush).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(source) = source.as_ref() else {
+                continue;
+            };
+            if source.node != node {
+                continue;
+            }
+            if self.styles[brush].0.visibility != computed_style::Visibility::Visible {
+                continue;
+            }
+            if let Some(range) = self.run_ranges.get(brush) {
+                out.push_str(&self.layout.text[range.clone()]);
+            }
+        }
     }
 
     /// Leaves the first line unindented: these lines don't start their

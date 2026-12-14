@@ -1883,6 +1883,54 @@
         });
       })();
     </script>
+    <div class="script" id="inner-text-beacon-plugins-demo">
+      <p><code>HTMLElement.innerText</code> / <code>outerText</code>,
+         <code>navigator.sendBeacon()</code>, and
+         <code>navigator.plugins</code> / <code>mimeTypes</code> /
+         <code>pdfViewerEnabled</code>: reads layout-rendered text (applying
+         <code>text-transform</code>, skipping <code>display: none</code> and
+         <code>visibility: hidden</code>, joining table cells with tabs and
+         rows with newlines), writes newlines as <code>&lt;br&gt;</code>, and
+         exposes the standard five-entry PDF viewer list.</p>
+      <div id="itbp-sample">
+        <p><span style="text-transform: uppercase">hello</span> <span style="display: none">skip</span><span style="visibility: hidden">hide</span>world</p>
+        <table><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>
+      </div>
+      <div id="itbp-edit"><span id="itbp-target">before</span></div>
+      <p><button id="itbp-check-btn" type="button">Check innerText, beacon &amp; plugins</button></p>
+      <p id="itbp-note">Not checked yet.</p>
+    </div>
+    <script>
+      (() => {
+        const note = document.getElementById("itbp-note");
+        document.getElementById("itbp-check-btn").addEventListener("click", () => {
+          const sample = document.getElementById("itbp-sample");
+          const rendered = sample.innerText;
+          const edit = document.getElementById("itbp-edit");
+          edit.innerText = "Line 1\nLine 2";
+          const wroteBr = edit.innerHTML === "Line 1<br>Line 2";
+          const repl = document.createElement("span");
+          edit.textContent = "";
+          edit.append("L-", repl, "-R");
+          repl.outerText = "MID";
+          const outerOk = edit.childNodes.length === 1 && edit.textContent === "L-MID-R";
+          let badSchemeThrew = false;
+          try {
+            navigator.sendBeacon("about:blank", "x");
+          } catch (err) {
+            badSchemeThrew = err instanceof TypeError;
+          }
+          const pluginsOk =
+            navigator.pdfViewerEnabled === true &&
+            navigator.javaEnabled() === false &&
+            navigator.plugins.length === 5 &&
+            navigator.mimeTypes.length === 2 &&
+            navigator.mimeTypes["application/pdf"].enabledPlugin === navigator.plugins[0];
+          note.textContent =
+            `rendered=${JSON.stringify(rendered)}, br=${wroteBr}, outer=${outerOk}, scheme=${badSchemeThrew}, plugins=${pluginsOk}`;
+        });
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

@@ -280,7 +280,7 @@ impl InlineContent {
     /// Where run `brush` is among the tags: after those at or before its
     /// first byte.
     fn run_seq(&self, brush: usize) -> usize {
-        let start = self.run_starts[brush];
+        let start = self.run_ranges[brush].start;
         self.tag_bytes.partition_point(|&byte| byte <= start)
     }
 
@@ -986,12 +986,11 @@ impl InlineContent {
         let make = || {
             // The shaped runs with some of its bytes: from its first byte
             // to the next run's, or the text's end.
-            let bytes = self.run_starts[index]
+            let bytes = self.run_ranges[index].start
                 ..self
-                    .run_starts
+                    .run_ranges
                     .get(index.saturating_add(1))
-                    .copied()
-                    .unwrap_or(usize::MAX);
+                    .map_or(usize::MAX, |range| range.start);
             let first = shaped
                 .runs
                 .partition_point(|run| run.text_range.end <= bytes.start);

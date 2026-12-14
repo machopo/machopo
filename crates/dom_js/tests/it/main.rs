@@ -54,6 +54,7 @@ mod images;
 mod ime;
 mod indexed_query;
 mod info_front;
+mod inner_text;
 mod intersection_observers;
 mod links;
 mod markup;

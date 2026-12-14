@@ -2542,6 +2542,17 @@ impl FrameView {
             .unwrap_or_default()
     }
 
+    /// Rendered text of `element` per HTML § 3.2.6.1 (`BoxTree::rendered_text`);
+    /// `None` without a built box tree or when `element` is not being rendered.
+    pub(crate) fn rendered_text<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        token: &LocalToken,
+        element: NodeRef<'gc>,
+    ) -> Option<String> {
+        self.box_tree.as_ref()?.rendered_text(cx, token, element)
+    }
+
     /// The first place a caret can be in editing host `host`, as last laid
     /// out (`layout::first_caret_position`); its start without a layout.
     pub(crate) fn first_caret_position<'gc>(
@@ -3953,6 +3964,11 @@ impl dom_api::FrameLayout for Frame {
 
     fn text_rects(&self, text: NodeId, start: u32, end: u32) -> Vec<RectF> {
         self.selected().text_rects(text, start, end)
+    }
+
+    fn rendered_text<'gc>(&self, cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Option<String> {
+        self.shared
+            .with_token(|token| self.selected().rendered_text(cx, token, element))
     }
 
     fn first_caret_position<'gc>(

@@ -49,7 +49,7 @@ mod source;
 mod tests;
 mod widths;
 
-pub(crate) use self::collect::InlineItem;
+pub(crate) use self::collect::{InlineItem, collapsed_visible_text};
 pub(crate) use self::content::{
     AtomicInlines, AtomicLayout, FloatBand, FloatBands, InlineContent, Owner, PassedUp, TextPlaced,
 };

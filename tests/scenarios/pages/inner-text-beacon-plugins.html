@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>innerText, sendBeacon, and NavigatorPlugins Scenario</title>
+<div id="box">
+  <p>  first   <span style="text-transform: uppercase">line</span>  </p>
+  <div>second<br>third</div>
+</div>
+<p id="result">pending</p>
+<script>
+  (() => {
+    const out = document.getElementById("result");
+    const box = document.getElementById("box");
+    const renderedOk =
+      box.innerText === "first LINE\n\nsecond\nthird" &&
+      box.outerText === box.innerText;
+    const beaconOk = navigator.sendBeacon(location.href, "scenario-beacon") === true;
+    const quotaRejected = navigator.sendBeacon(location.href, "x".repeat(65537)) === false;
+    const zeroAllowed = navigator.sendBeacon(location.href, "") === true;
+    const pluginsOk =
+      navigator.pdfViewerEnabled === true &&
+      navigator.javaEnabled() === false &&
+      navigator.plugins.length === 5 &&
+      navigator.plugins["PDF Viewer"] === navigator.plugins[0] &&
+      navigator.mimeTypes.length === 2 &&
+      navigator.mimeTypes["application/pdf"].enabledPlugin === navigator.plugins[0];
+    const checks = [renderedOk, beaconOk, quotaRejected, zeroAllowed, pluginsOk];
+    out.textContent = checks.every(Boolean) ? "PASS" : "FAIL:" + checks.join(",");
+  })();
+</script>

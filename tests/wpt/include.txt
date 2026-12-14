@@ -7587,3 +7587,6 @@ html/semantics/popovers/popover-undefined-remove-crash.html
 html/semantics/popovers/popovertarget-reflection.html
 html/semantics/popovers/togglePopover.html
 html/semantics/popovers/toggleevent-interface.html
+
+# `HTMLElement.innerText` and `HTMLElement.outerText` getters and setters.
+html/dom/elements/the-innertext-and-outertext-properties/

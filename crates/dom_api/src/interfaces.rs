@@ -78,7 +78,7 @@ use crate::{
     document_loader, document_type, dom_implementation, effect, element, event, event_target,
     eventsource, fetch, file_reader, focus, font_loading, form_data, forms, frame, frame_ops,
     geolocation, geometry, handlers, headers, history, html, hyperlink, idle, image, indexed_db,
-    intersection_observer, location, markup, media_query_list, menu_list, message,
+    inner_text, intersection_observer, location, markup, media_query_list, menu_list, message,
     mutation_observer, navigator, node, parent_node, performance, permissions_policy, popover,
     query, range, reflect, request, resize_observer, response, screen, script, scroll, select,
     selection, shadow_root, slot, storage, svg, svg_geometry, table, text_control, text_encoding,
@@ -2912,6 +2912,12 @@ crate::declare! {
         attribute offsetLeft: i32, get = geometry::offset_left;
         attribute offsetWidth: i32, get = geometry::offset_width;
         attribute offsetHeight: i32, get = geometry::offset_height;
+
+        // HTML § 3.2.6.1's `innerText` and `outerText`.
+        #[ce_reactions]
+        attribute innerText: LegacyNullToEmptyString, get = inner_text::inner_text, set = inner_text::set_inner_text;
+        #[ce_reactions]
+        attribute outerText: LegacyNullToEmptyString, get = inner_text::outer_text, set = inner_text::set_outer_text;
 
         // HTML's `GlobalEventHandlers`: a `<body>`'s or `<frameset>`'s window-reflecting ones are its window's.
         #[front]

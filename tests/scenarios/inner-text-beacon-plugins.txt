@@ -1,0 +1,12 @@
+# about:demo's innerText/outerText, sendBeacon scheme check, and
+# NavigatorPlugins panel, followed by an HTTP page verifying sendBeacon(),
+# 64 KiB keepalive quota rejection, and layout-backed innerText/outerText.
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #inner-text-beacon-plugins-demo
+click #itbp-check-btn
+wait-text #itbp-note "rendered=\"HELLO world\\n\\nA\\tB\\nC\\tD\", br=true, outer=true, scheme=true, plugins=true"
+navigate-site a.test pages/inner-text-beacon-plugins.html
+wait-loaded
+wait-text #result "PASS"

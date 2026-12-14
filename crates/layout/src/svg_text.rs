@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use computed_style::{ComputedStyle, Display, LengthPercentage, TextAnchor};
+use computed_style::{ComputedStyle, Display, LengthPercentage, TextAnchor, Visibility};
 use gfx::NodeId;
 use gfx::{FontData, PointF, RectF, SizeF};
 
@@ -27,6 +27,9 @@ pub(crate) struct SourceText {
     runs: Vec<SourceRun>,
     /// In logical order.
     clusters: Vec<SourceCluster>,
+    /// Whitespace-processed visible text of this `<text>` element, for
+    /// HTML `innerText` collection.
+    visible_text: Arc<str>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -245,12 +248,24 @@ impl SourceText {
         }
         clusters.sort_by_key(|c| c.char_index);
         clusters.dedup_by_key(|c| c.char_index);
+        let visible_text: String = content
+            .chars()
+            .zip(&owners)
+            .filter(|&(_, &owner)| elements[owner].style.visibility == Visibility::Visible)
+            .map(|(c, _)| c)
+            .collect();
         Some(Self {
             elements,
             chars,
             runs,
             clusters,
+            visible_text: visible_text.into(),
         })
+    }
+
+    /// Whitespace-processed visible text of this `<text>` element.
+    pub(crate) fn visible_text(&self) -> &str {
+        &self.visible_text
     }
 }
 

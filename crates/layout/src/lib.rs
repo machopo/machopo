@@ -63,6 +63,7 @@ mod fragment;
 mod geometry;
 mod ink;
 mod inline;
+mod inner_text;
 mod list_items;
 mod logical;
 mod platform_fonts;

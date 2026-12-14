@@ -121,7 +121,7 @@ pub(crate) fn is_replaced<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool
 
 /// Whether `element` is an outermost `<svg>`, a replaced element: one
 /// whose parent isn't an SVG element, nor the root of a `<use>`'s copy.
-fn is_svg_root<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
+pub(crate) fn is_svg_root<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     let is_svg = |node: NodeRef<'gc>| {
         dom.qualified_name(node)
             .is_some_and(|name| name.namespace() == names::SVG_NAMESPACE)
@@ -363,7 +363,7 @@ fn is_html<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>, local: NameId) -> bool
 /// (css-display 3, "Unusual Elements"): a replaced element or a form
 /// control, whose children (if any) aren't its content; laid out as any
 /// other element otherwise for now, but not their children.
-fn contents_is_none<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
+pub(crate) fn contents_is_none<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     use names::local;
     [
         local::IMG,

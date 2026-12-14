@@ -26,6 +26,7 @@ mod grid;
 mod ink;
 mod inline;
 mod inline_block;
+mod inner_text;
 mod line_breaks;
 mod line_clamp;
 mod lists;
