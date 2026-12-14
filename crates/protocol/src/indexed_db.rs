@@ -1397,13 +1397,18 @@ pub enum IdbWireOpResult {
 }
 
 /// Renderer-to-browser IndexedDB request forwarded by `IoThreadHost` directly
-/// to the profile's background `indexed_db` thread.
+/// to the profile's background `indexed_db` thread. A request's
+/// `request_id`, and a transaction's `transaction_id`, is its number among
+/// the renderer's requests; each ends in its answer or a
+/// `RendererMsg::RequestFailed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 #[wire_len(check_message_limit)]
 pub enum IdbHostRequest {
     /// @boundary size=fixed; reply=IdbClientEvent::DatabasesResult; auth=loader-origin
     Databases { source: IdbSource, request_id: u64 },
-    /// @boundary size=legacy-unbounded; reply=IdbClientEvent::OpenSuccess/OpenError/UpgradeNeeded; retain=idb-conn; auth=loader-origin
+    /// `Blocked`, `UpgradeNeeded` and its `versionchange` transaction's end
+    /// are parts of the answer.
+    /// @boundary size=legacy-unbounded; reply=IdbClientEvent::OpenSuccess/OpenError; retain=idb-conn; auth=loader-origin
     Open {
         source: IdbSource,
         request_id: u64,
@@ -1411,6 +1416,7 @@ pub enum IdbHostRequest {
         name: IdbString,
         version: Option<u64>,
     },
+    /// `Blocked` is a part of the answer.
     /// @boundary size=legacy-unbounded; reply=IdbClientEvent::DeleteSuccess/DeleteError; auth=loader-origin
     DeleteDatabase {
         source: IdbSource,
@@ -1428,7 +1434,8 @@ pub enum IdbHostRequest {
         source: IdbSource,
         connection_id: u64,
     },
-    /// @boundary size=legacy-unbounded; retain=idb-tx; auth=loader-origin
+    /// Its end answers it.
+    /// @boundary size=legacy-unbounded; reply=IdbClientEvent::TransactionComplete/TransactionAbort; retain=idb-tx; auth=loader-origin
     BeginTransaction {
         source: IdbSource,
         connection_id: u64,
@@ -1437,6 +1444,9 @@ pub enum IdbHostRequest {
         #[wire_len(legacy_unbounded)]
         scope: Vec<i64>,
     },
+    /// Answered by its transaction's abort if that comes first. A
+    /// `PopulateIndex` numbered 0 is the renderer's own step, which it
+    /// doesn't wait on.
     /// @boundary size=legacy-unbounded; reply=IdbClientEvent::OpResult; retain=idb-tx; auth=loader-origin
     SubmitOp {
         source: IdbSource,
@@ -1524,10 +1534,11 @@ pub enum IdbClientEvent {
         #[wire_len(legacy_unbounded)]
         result: Result<IdbWireOpResult, IdbWireError>,
     },
+    /// @boundary size=fixed; reply=for IdbHostRequest::BeginTransaction; auth=browser->renderer
     TransactionComplete {
         transaction_id: u64,
     },
-    /// @boundary size=legacy-unbounded; auth=browser->renderer
+    /// @boundary size=legacy-unbounded; reply=for IdbHostRequest::BeginTransaction; auth=browser->renderer
     TransactionAbort {
         transaction_id: u64,
         #[wire_len(legacy_unbounded)]

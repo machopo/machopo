@@ -19,8 +19,8 @@ use crate::store::{
     read_sqlite_blob_chunk,
 };
 use crate::{
-    ClientId, ConnectionId, CursorId, DbInstanceId, IdbError, IdbEvent, QuerySource, RequestId,
-    TargetedEvent, TransactionId, TxOp, TxOpResult,
+    ClientId, ConnectionId, CursorId, DbInstanceId, IdbError, IdbEvent, QuerySource, Reply,
+    RequestId, TargetedEvent, TransactionId, TxOp, TxOpResult,
 };
 
 // High bit separates engine-allocated `versionchange` transaction ids from
@@ -57,34 +57,46 @@ enum ConnRequestPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ConnectionIdKey(u64);
 
-struct ConnRequest {
+struct ConnRequest<R> {
     client: ClientId,
-    request_id: RequestId,
+    reply: R,
     name: IdbString,
     kind: ConnRequestKind,
     phase: ConnRequestPhase,
 }
 
-struct ActiveUpgrade {
+impl<R: Reply> ConnRequest<R> {
+    fn request_id(&self) -> RequestId {
+        RequestId(self.reply.id())
+    }
+}
+
+/// The `versionchange` transaction an `open` runs: the `open` is answered as
+/// it ends.
+struct ActiveUpgrade<R> {
     client: ClientId,
-    request_id: RequestId,
+    /// The `open`'s.
+    reply: R,
     connection_id: ConnectionId,
     transaction_id: TransactionId,
     old_version: u64,
 }
 
-struct QueuedOp {
-    request_id: RequestId,
+struct QueuedOp<R> {
+    reply: R,
     op: TxOp,
 }
 
-struct TxState {
+struct TxState<R> {
     client: ClientId,
     connection_id: ConnectionId,
     transaction_id: TransactionId,
+    /// The transaction's own request, answered by its end; none for a
+    /// `versionchange` one, whose end is part of its `open`'s.
+    reply: Option<R>,
     mode: IdbTransactionMode,
     scope: BTreeSet<i64>,
-    queued_ops: VecDeque<QueuedOp>,
+    queued_ops: VecDeque<QueuedOp<R>>,
     cursors: HashMap<CursorId, CursorState>,
     /// Set to `Some(store_id)` after `ScanStoreRecords` returns records inside
     /// a `versionchange` transaction so queued operations and commit wait for
@@ -94,10 +106,40 @@ struct TxState {
     abort_requested: Option<IdbError>,
 }
 
-enum ActiveTx {
+/// A transaction's key: its client's own number, so two clients' numbers
+/// never meet.
+type TxKey = (ClientId, TransactionId);
+
+enum ActiveTx<R> {
     None,
-    ReadOnly(BTreeMap<u64, TxState>),
-    Write(Box<TxState>),
+    ReadOnly(BTreeMap<TxKey, TxState<R>>),
+    Write(Box<TxState<R>>),
+}
+
+impl<R: Reply> TxState<R> {
+    fn key(&self) -> TxKey {
+        (self.client, self.transaction_id)
+    }
+
+    /// Its client is gone: nothing it holds says anything.
+    fn forget(self) {
+        if let Some(reply) = self.reply {
+            reply.forget();
+        }
+        for queued in self.queued_ops {
+            queued.reply.forget();
+        }
+    }
+}
+
+impl<R: Reply> ActiveTx<R> {
+    fn forget(self) {
+        match self {
+            Self::None => {}
+            Self::ReadOnly(map) => map.into_values().for_each(TxState::forget),
+            Self::Write(tx) => tx.forget(),
+        }
+    }
 }
 
 /// Aggregate memory cap across uncommitted blobs detached on transaction abort
@@ -235,20 +277,20 @@ fn record_op_blobs(
     }
 }
 
-struct DbSlot {
+struct DbSlot<R> {
     instance_id: DbInstanceId,
     name: IdbString,
     filename: String,
     store: Option<DatabaseStore>,
     open_connections: BTreeMap<u64, ConnectionState>,
-    connection_queue: VecDeque<ConnRequest>,
-    active_upgrade: Option<ActiveUpgrade>,
-    active_tx: ActiveTx,
-    pending_txs: VecDeque<TxState>,
+    connection_queue: VecDeque<ConnRequest<R>>,
+    active_upgrade: Option<ActiveUpgrade<R>>,
+    active_tx: ActiveTx<R>,
+    pending_txs: VecDeque<TxState<R>>,
     last_used: u64,
 }
 
-impl DbSlot {
+impl<R> DbSlot<R> {
     fn new(instance_id: DbInstanceId, name: IdbString, filename: String, last_used: u64) -> Self {
         Self {
             instance_id,
@@ -275,13 +317,14 @@ impl DbSlot {
 
 /// Synchronous state machine behind [`crate::IndexedDbContext`]. Exposed
 /// directly so pure Rust tests can drive interleavings deterministically.
-pub struct IndexedDbEngine {
+/// Each request's [`Reply`] stays with the request until it is answered.
+pub struct IndexedDbEngine<R = u64> {
     dir: Option<PathBuf>,
     max_idle_dbs: usize,
     catalog: Option<Catalog>,
-    dbs: HashMap<DbKey, DbSlot>,
+    dbs: HashMap<DbKey, DbSlot<R>>,
     conn_index: HashMap<ConnectionId, (ClientId, DbKey)>,
-    tx_index: HashMap<TransactionId, (ClientId, DbKey)>,
+    tx_index: HashMap<TxKey, DbKey>,
     next_conn_id: u64,
     next_upgrade_tx_id: u64,
     next_instance_id: u64,
@@ -291,7 +334,7 @@ pub struct IndexedDbEngine {
     lru_tick: u64,
 }
 
-impl IndexedDbEngine {
+impl<R: Reply> IndexedDbEngine<R> {
     /// Creates an engine backed by SQLite files under `dir`, or dedicated
     /// in-memory databases when `dir` is `None`. Removes leftover retired
     /// `db-*.deleted-*.sqlite*` files left behind in `dir` at startup.
@@ -542,14 +585,16 @@ impl IndexedDbEngine {
     pub fn databases(
         &mut self,
         client: ClientId,
-        request_id: RequestId,
+        request: R,
         storage_key: &StorageKey,
-        out: &mut Vec<TargetedEvent>,
+        out: &mut Vec<TargetedEvent<R>>,
     ) {
+        let request_id = RequestId(request.id());
         let Some(sk) = storage_key.serialize() else {
-            emit(
+            answer(
                 out,
                 client,
+                request,
                 IdbEvent::DatabasesResult {
                     request_id,
                     result: Err(IdbError::Security),
@@ -587,9 +632,10 @@ impl IndexedDbEngine {
             list.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(list)
         };
-        emit(
+        answer(
             out,
             client,
+            request,
             IdbEvent::DatabasesResult { request_id, result },
         );
     }
@@ -597,16 +643,18 @@ impl IndexedDbEngine {
     pub fn open_database(
         &mut self,
         client: ClientId,
-        request_id: RequestId,
+        request: R,
         storage_key: &StorageKey,
         name: IdbString,
         version: Option<u64>,
-        out: &mut Vec<TargetedEvent>,
+        out: &mut Vec<TargetedEvent<R>>,
     ) {
+        let request_id = RequestId(request.id());
         let Some(sk) = storage_key.serialize() else {
-            emit(
+            answer(
                 out,
                 client,
+                request,
                 IdbEvent::OpenError {
                     request_id,
                     error: IdbError::Security,
@@ -617,9 +665,10 @@ impl IndexedDbEngine {
         if let Some(requested) = version
             && (requested == 0 || requested > MAX_DB_VERSION)
         {
-            emit(
+            answer(
                 out,
                 client,
+                request,
                 IdbEvent::OpenError {
                     request_id,
                     error: IdbError::Data,
@@ -632,7 +681,7 @@ impl IndexedDbEngine {
         let slot = self.ensure_slot(&db_key, &name, tick);
         slot.connection_queue.push_back(ConnRequest {
             client,
-            request_id,
+            reply: request,
             name,
             kind: ConnRequestKind::Open { version },
             phase: ConnRequestPhase::Queued,
@@ -643,15 +692,17 @@ impl IndexedDbEngine {
     pub fn delete_database(
         &mut self,
         client: ClientId,
-        request_id: RequestId,
+        request: R,
         storage_key: &StorageKey,
         name: IdbString,
-        out: &mut Vec<TargetedEvent>,
+        out: &mut Vec<TargetedEvent<R>>,
     ) {
+        let request_id = RequestId(request.id());
         let Some(sk) = storage_key.serialize() else {
-            emit(
+            answer(
                 out,
                 client,
+                request,
                 IdbEvent::DeleteError {
                     request_id,
                     error: IdbError::Security,
@@ -662,9 +713,10 @@ impl IndexedDbEngine {
         let db_key = make_db_key(sk, &name);
         if !self.dbs.contains_key(&db_key) {
             let Some(dir) = self.dir.clone() else {
-                emit(
+                answer(
                     out,
                     client,
+                    request,
                     IdbEvent::DeleteSuccess {
                         request_id,
                         old_version: 0,
@@ -679,9 +731,10 @@ impl IndexedDbEngine {
                 {
                     let _ = catalog.remove(&db_key.storage_key, &db_key.encoded_name);
                 }
-                emit(
+                answer(
                     out,
                     client,
+                    request,
                     IdbEvent::DeleteSuccess {
                         request_id,
                         old_version: 0,
@@ -694,7 +747,7 @@ impl IndexedDbEngine {
         let slot = self.ensure_slot(&db_key, &name, tick);
         slot.connection_queue.push_back(ConnRequest {
             client,
-            request_id,
+            reply: request,
             name,
             kind: ConnRequestKind::Delete,
             phase: ConnRequestPhase::Queued,
@@ -707,7 +760,7 @@ impl IndexedDbEngine {
         client: ClientId,
         connection_id: ConnectionId,
         request_id: RequestId,
-        out: &mut Vec<TargetedEvent>,
+        out: &mut Vec<TargetedEvent<R>>,
     ) {
         let Some((owner, db_key)) = self.conn_index.get(&connection_id).cloned() else {
             return;
@@ -717,7 +770,7 @@ impl IndexedDbEngine {
         }
         if let Some(slot) = self.dbs.get_mut(&db_key)
             && let Some(front) = slot.connection_queue.front_mut()
-            && front.request_id == request_id
+            && front.request_id() == request_id
             && let ConnRequestPhase::WaitingForClose { pending_acks, .. } = &mut front.phase
         {
             pending_acks.remove(&ConnectionIdKey(connection_id.0));
@@ -729,7 +782,7 @@ impl IndexedDbEngine {
         &mut self,
         client: ClientId,
         connection_id: ConnectionId,
-        out: &mut Vec<TargetedEvent>,
+        out: &mut Vec<TargetedEvent<R>>,
     ) {
         let Some((owner, db_key)) = self.conn_index.get(&connection_id).cloned() else {
             return;
@@ -754,15 +807,17 @@ impl IndexedDbEngine {
         &mut self,
         client: ClientId,
         connection_id: ConnectionId,
-        transaction_id: TransactionId,
+        transaction: R,
         mode: IdbTransactionMode,
         scope: Vec<i64>,
-        out: &mut Vec<TargetedEvent>,
+        out: &mut Vec<TargetedEvent<R>>,
     ) {
-        if self.tx_index.contains_key(&transaction_id) {
-            emit(
+        let transaction_id = TransactionId(transaction.id());
+        if self.tx_index.contains_key(&(client, transaction_id)) {
+            answer(
                 out,
                 client,
+                transaction,
                 IdbEvent::TransactionAbort {
                     transaction_id,
                     error: IdbError::InvalidState,
@@ -771,9 +826,10 @@ impl IndexedDbEngine {
             return;
         }
         let Some((owner, db_key)) = self.conn_index.get(&connection_id).cloned() else {
-            emit(
+            answer(
                 out,
                 client,
+                transaction,
                 IdbEvent::TransactionAbort {
                     transaction_id,
                     error: IdbError::InvalidState,
@@ -782,9 +838,10 @@ impl IndexedDbEngine {
             return;
         };
         if owner != client {
-            emit(
+            answer(
                 out,
                 client,
+                transaction,
                 IdbEvent::TransactionAbort {
                     transaction_id,
                     error: IdbError::InvalidState,
@@ -793,9 +850,10 @@ impl IndexedDbEngine {
             return;
         }
         if matches!(mode, IdbTransactionMode::VersionChange) {
-            emit(
+            answer(
                 out,
                 client,
+                transaction,
                 IdbEvent::TransactionAbort {
                     transaction_id,
                     error: IdbError::InvalidAccess,
@@ -804,9 +862,10 @@ impl IndexedDbEngine {
             return;
         }
         if scope.is_empty() {
-            emit(
+            answer(
                 out,
                 client,
+                transaction,
                 IdbEvent::TransactionAbort {
                     transaction_id,
                     error: IdbError::InvalidAccess,
@@ -815,9 +874,10 @@ impl IndexedDbEngine {
             return;
         }
         let Some(slot) = self.dbs.get_mut(&db_key) else {
-            emit(
+            answer(
                 out,
                 client,
+                transaction,
                 IdbEvent::TransactionAbort {
                     transaction_id,
                     error: IdbError::InvalidState,
@@ -834,9 +894,10 @@ impl IndexedDbEngine {
             .get(&connection_id.0)
             .is_none_or(|conn| conn.close_pending);
         if upgrade_on_same_conn || conn_closing {
-            emit(
+            answer(
                 out,
                 client,
+                transaction,
                 IdbEvent::TransactionAbort {
                     transaction_id,
                     error: IdbError::InvalidState,
@@ -845,9 +906,10 @@ impl IndexedDbEngine {
             return;
         }
         let Some(store) = slot.store.as_ref() else {
-            emit(
+            answer(
                 out,
                 client,
+                transaction,
                 IdbEvent::TransactionAbort {
                     transaction_id,
                     error: IdbError::InvalidState,
@@ -858,9 +920,10 @@ impl IndexedDbEngine {
         let mut scope_set = BTreeSet::new();
         for store_id in scope {
             if !store.has_store(store_id) {
-                emit(
+                answer(
                     out,
                     client,
+                    transaction,
                     IdbEvent::TransactionAbort {
                         transaction_id,
                         error: IdbError::NotFound,
@@ -877,6 +940,7 @@ impl IndexedDbEngine {
             client,
             connection_id,
             transaction_id,
+            reply: Some(transaction),
             mode,
             scope: scope_set,
             queued_ops: VecDeque::new(),
@@ -886,7 +950,7 @@ impl IndexedDbEngine {
             abort_requested: None,
         });
         self.tx_index
-            .insert(transaction_id, (client, db_key.clone()));
+            .insert((client, transaction_id), db_key.clone());
         self.pump_db(&db_key, out);
     }
 
@@ -894,14 +958,16 @@ impl IndexedDbEngine {
         &mut self,
         client: ClientId,
         transaction_id: TransactionId,
-        request_id: RequestId,
+        request: R,
         op: TxOp,
-        out: &mut Vec<TargetedEvent>,
+        out: &mut Vec<TargetedEvent<R>>,
     ) {
-        let Some((owner, db_key)) = self.tx_index.get(&transaction_id).cloned() else {
-            emit(
+        let request_id = RequestId(request.id());
+        let Some(db_key) = self.tx_index.get(&(client, transaction_id)).cloned() else {
+            answer(
                 out,
                 client,
+                request,
                 IdbEvent::OpResult {
                     transaction_id,
                     request_id,
@@ -910,22 +976,11 @@ impl IndexedDbEngine {
             );
             return;
         };
-        if owner != client {
-            emit(
-                out,
-                client,
-                IdbEvent::OpResult {
-                    transaction_id,
-                    request_id,
-                    result: Err(IdbError::TransactionInactive),
-                },
-            );
-            return;
-        }
         if !self.dbs.contains_key(&db_key) {
-            emit(
+            answer(
                 out,
                 client,
+                request,
                 IdbEvent::OpResult {
                     transaction_id,
                     request_id,
@@ -948,7 +1003,7 @@ impl IndexedDbEngine {
                 active_tx: ActiveTx::Write(tx),
                 ..
             } = slot
-            && tx.transaction_id == transaction_id
+            && tx.key() == (client, transaction_id)
             && tx.abort_requested.is_none()
             && let TxOp::PopulateIndex { store_id, .. } = &op
             && tx.awaiting_backfill == Some(*store_id)
@@ -970,39 +1025,48 @@ impl IndexedDbEngine {
         };
 
         match backfill_reply {
+            // A backfill numbered 0 is the renderer's own step, which it
+            // doesn't wait on; one that fails ends the `versionchange`
+            // transaction, which answers it.
             BackfillReply::Populated => {
                 if request_id.0 != 0 {
-                    emit(
+                    answer(
                         out,
                         client,
+                        request,
                         IdbEvent::OpResult {
                             transaction_id,
                             request_id,
                             result: Ok(crate::TxOpResult::Unit),
                         },
                     );
+                } else {
+                    request.forget();
                 }
                 self.pump_db(&db_key, out);
                 return;
             }
             BackfillReply::Abort(err) => {
+                request.forget();
                 self.finish_write_abort(&db_key, err, out);
                 self.pump_db(&db_key, out);
                 return;
             }
             BackfillReply::Corrupt(msg) => {
+                request.forget();
                 self.handle_runtime_corruption(&db_key, msg, out);
                 self.pump_db(&db_key, out);
                 return;
             }
             BackfillReply::NotApplicable(op) => {
                 if let Some(slot) = self.dbs.get_mut(&db_key)
-                    && let Some(tx) = find_tx_mut(slot, transaction_id)
+                    && let Some(tx) = find_tx_mut(slot, (client, transaction_id))
                 {
                     if tx.commit_requested || tx.abort_requested.is_some() {
-                        emit(
+                        answer(
                             out,
                             client,
+                            request,
                             IdbEvent::OpResult {
                                 transaction_id,
                                 request_id,
@@ -1011,7 +1075,7 @@ impl IndexedDbEngine {
                         );
                         return;
                     }
-                    tx.queued_ops.push_back(QueuedOp { request_id, op });
+                    tx.queued_ops.push_back(QueuedOp { reply: request, op });
                 }
             }
         }
@@ -1022,16 +1086,13 @@ impl IndexedDbEngine {
         &mut self,
         client: ClientId,
         transaction_id: TransactionId,
-        out: &mut Vec<TargetedEvent>,
+        out: &mut Vec<TargetedEvent<R>>,
     ) {
-        let Some((owner, db_key)) = self.tx_index.get(&transaction_id).cloned() else {
+        let Some(db_key) = self.tx_index.get(&(client, transaction_id)).cloned() else {
             return;
         };
-        if owner != client {
-            return;
-        }
         if let Some(slot) = self.dbs.get_mut(&db_key)
-            && let Some(tx) = find_tx_mut(slot, transaction_id)
+            && let Some(tx) = find_tx_mut(slot, (client, transaction_id))
             && tx.abort_requested.is_none()
         {
             tx.commit_requested = true;
@@ -1044,16 +1105,13 @@ impl IndexedDbEngine {
         client: ClientId,
         transaction_id: TransactionId,
         error: IdbError,
-        out: &mut Vec<TargetedEvent>,
+        out: &mut Vec<TargetedEvent<R>>,
     ) {
-        let Some((owner, db_key)) = self.tx_index.get(&transaction_id).cloned() else {
+        let Some(db_key) = self.tx_index.get(&(client, transaction_id)).cloned() else {
             return;
         };
-        if owner != client {
-            return;
-        }
         if let Some(slot) = self.dbs.get_mut(&db_key)
-            && let Some(tx) = find_tx_mut(slot, transaction_id)
+            && let Some(tx) = find_tx_mut(slot, (client, transaction_id))
             && tx.abort_requested.is_none()
         {
             tx.abort_requested = Some(error);
@@ -1064,7 +1122,7 @@ impl IndexedDbEngine {
     /// Drops all connections, pending open/delete requests, and active/queued
     /// transactions belonging to `client`, suppressing outbound events aimed at
     /// that disconnected client while advancing waiters from other clients.
-    pub fn forget_client(&mut self, client: ClientId, out: &mut Vec<TargetedEvent>) {
+    pub fn forget_client(&mut self, client: ClientId, out: &mut Vec<TargetedEvent<R>>) {
         let mut affected = Vec::new();
         for (db_key, slot) in &self.dbs {
             let touches = slot.open_connections.values().any(|c| c.client == client)
@@ -1077,14 +1135,18 @@ impl IndexedDbEngine {
                 affected.push(db_key.clone());
             }
         }
+        // The client waits on none of its requests any more: each is
+        // forgotten, not failed.
         let mut scratch = Vec::new();
         for db_key in affected {
             let mut drop_new_db_file = false;
             if let Some(slot) = self.dbs.get_mut(&db_key) {
-                slot.connection_queue.retain(|req| req.client != client);
-                if let Some(upgrade) = slot.active_upgrade.as_ref()
-                    && upgrade.client == client
-                {
+                let (gone, kept) = std::mem::take(&mut slot.connection_queue)
+                    .into_iter()
+                    .partition::<VecDeque<_>, _>(|req| req.client == client);
+                slot.connection_queue = kept;
+                gone.into_iter().for_each(|req| req.reply.forget());
+                if let Some(upgrade) = slot.active_upgrade.take_if(|u| u.client == client) {
                     if upgrade.old_version == 0 {
                         drop_new_db_file = true;
                     }
@@ -1098,10 +1160,10 @@ impl IndexedDbEngine {
                         );
                         let _ = store.rollback_write();
                     }
-                    slot.active_tx = ActiveTx::None;
-                    slot.active_upgrade = None;
+                    std::mem::replace(&mut slot.active_tx, ActiveTx::None).forget();
+                    upgrade.reply.forget();
                     slot.open_connections.remove(&conn_id.0);
-                    self.tx_index.remove(&tx_id);
+                    self.tx_index.remove(&(client, tx_id));
                     self.conn_index.remove(&conn_id);
                 }
 
@@ -1109,14 +1171,15 @@ impl IndexedDbEngine {
                 match &mut slot.active_tx {
                     ActiveTx::None => {}
                     ActiveTx::ReadOnly(map) => {
-                        let doomed: Vec<u64> = map
-                            .values()
-                            .filter(|tx| tx.client == client)
-                            .map(|tx| tx.transaction_id.0)
+                        let doomed: Vec<TxKey> = map
+                            .keys()
+                            .filter(|(owner, _)| *owner == client)
+                            .copied()
                             .collect();
-                        for tx_id_raw in doomed {
-                            if let Some(tx) = map.remove(&tx_id_raw) {
-                                self.tx_index.remove(&tx.transaction_id);
+                        for key in doomed {
+                            if let Some(tx) = map.remove(&key) {
+                                self.tx_index.remove(&key);
+                                tx.forget();
                             }
                         }
                         if map.is_empty() {
@@ -1127,7 +1190,7 @@ impl IndexedDbEngine {
                         }
                     }
                     ActiveTx::Write(tx) if tx.client == client => {
-                        let tx_id = tx.transaction_id;
+                        let key = tx.key();
                         if let Some(store) = slot.store.as_mut() {
                             detach_active_uncommitted_blobs(
                                 &mut self.blob_instances,
@@ -1136,21 +1199,21 @@ impl IndexedDbEngine {
                             );
                             let _ = store.rollback_write();
                         }
-                        slot.active_tx = ActiveTx::None;
-                        self.tx_index.remove(&tx_id);
+                        std::mem::replace(&mut slot.active_tx, ActiveTx::None).forget();
+                        self.tx_index.remove(&key);
                     }
                     ActiveTx::Write(_) => {}
                 }
 
                 // Drop client's queued transactions.
-                slot.pending_txs.retain(|tx| {
-                    if tx.client == client {
-                        self.tx_index.remove(&tx.transaction_id);
-                        false
-                    } else {
-                        true
-                    }
-                });
+                let (gone, kept) = std::mem::take(&mut slot.pending_txs)
+                    .into_iter()
+                    .partition::<VecDeque<_>, _>(|tx| tx.client == client);
+                slot.pending_txs = kept;
+                for tx in gone {
+                    self.tx_index.remove(&tx.key());
+                    tx.forget();
+                }
 
                 // Remove client's open connections and clear any pending acks.
                 let doomed_conns: Vec<u64> = slot
@@ -1180,12 +1243,14 @@ impl IndexedDbEngine {
             for event in scratch.drain(..) {
                 if event.client != client {
                     out.push(event);
+                } else if let Some(reply) = event.reply {
+                    reply.forget();
                 }
             }
         }
     }
 
-    fn pump_db(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent>) {
+    fn pump_db(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent<R>>) {
         loop {
             let mut progressed = false;
 
@@ -1206,7 +1271,7 @@ impl IndexedDbEngine {
         self.finalize_if_idle(db_key);
     }
 
-    fn advance_transactions(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent>) -> bool {
+    fn advance_transactions(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent<R>>) -> bool {
         let mut progressed = false;
 
         // Abort queued transactions before starting them so they never hold a
@@ -1216,18 +1281,15 @@ impl IndexedDbEngine {
             while let Some(mut tx) = slot.pending_txs.pop_front() {
                 if let Some(err) = tx.abort_requested.take() {
                     fail_queued_ops(&mut tx, IdbError::Abort, out);
-                    emit(
-                        out,
-                        tx.client,
-                        IdbEvent::TransactionAbort {
-                            transaction_id: tx.transaction_id,
-                            error: err,
-                        },
-                    );
+                    let event = IdbEvent::TransactionAbort {
+                        transaction_id: tx.transaction_id,
+                        error: err,
+                    };
+                    end_tx(&mut tx, out, event);
                     if let Some(conn) = slot.open_connections.get_mut(&tx.connection_id.0) {
                         conn.tx_count = conn.tx_count.saturating_sub(1);
                     }
-                    self.tx_index.remove(&tx.transaction_id);
+                    self.tx_index.remove(&tx.key());
                     progressed = true;
                 } else {
                     retained.push_back(tx);
@@ -1270,7 +1332,7 @@ impl IndexedDbEngine {
                                 && let Some(tx) = slot.pending_txs.pop_front()
                             {
                                 let mut map = BTreeMap::new();
-                                map.insert(tx.transaction_id.0, tx);
+                                map.insert(tx.key(), tx);
                                 slot.active_tx = ActiveTx::ReadOnly(map);
                                 progressed = true;
                             }
@@ -1287,7 +1349,7 @@ impl IndexedDbEngine {
                         && let Some(tx) = slot.pending_txs.pop_front()
                         && let ActiveTx::ReadOnly(map) = &mut slot.active_tx
                     {
-                        map.insert(tx.transaction_id.0, tx);
+                        map.insert(tx.key(), tx);
                         progressed = true;
                     }
                 }
@@ -1337,10 +1399,10 @@ impl IndexedDbEngine {
         progressed
     }
 
-    fn drive_active_readonly(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent>) -> bool {
+    fn drive_active_readonly(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent<R>>) -> bool {
         let mut progressed = false;
         let mut corrupt_msg: Option<String> = None;
-        let mut finished: Vec<(ConnectionId, TransactionId)> = Vec::new();
+        let mut finished: Vec<(ConnectionId, TxKey)> = Vec::new();
         let mut end_snapshot = false;
 
         if let Some(slot) = self.dbs.get_mut(db_key) {
@@ -1356,30 +1418,28 @@ impl IndexedDbEngine {
                 return false;
             };
             let instance_id = *instance_id;
-            let ids: Vec<u64> = map.keys().copied().collect();
-            for tx_id_raw in ids {
-                let Some(tx) = map.get_mut(&tx_id_raw) else {
+            let keys: Vec<TxKey> = map.keys().copied().collect();
+            for key in keys {
+                let Some(tx) = map.get_mut(&key) else {
                     continue;
                 };
                 if let Some(err) = tx.abort_requested.take() {
                     fail_queued_ops(tx, IdbError::Abort, out);
-                    emit(
-                        out,
-                        tx.client,
-                        IdbEvent::TransactionAbort {
-                            transaction_id: tx.transaction_id,
-                            error: err,
-                        },
-                    );
-                    finished.push((tx.connection_id, tx.transaction_id));
-                    map.remove(&tx_id_raw);
+                    let event = IdbEvent::TransactionAbort {
+                        transaction_id: tx.transaction_id,
+                        error: err,
+                    };
+                    end_tx(tx, out, event);
+                    finished.push((tx.connection_id, key));
+                    map.remove(&key);
                     progressed = true;
                     continue;
                 }
-                while let Some(queued) = tx.queued_ops.pop_front() {
+                while let Some(QueuedOp { reply, op }) = tx.queued_ops.pop_front() {
                     progressed = true;
+                    let request_id = RequestId(reply.id());
                     let mut deferred_gc = Vec::new();
-                    let exec_res = authorize_op(tx.mode, &tx.scope, &queued.op)
+                    let exec_res = authorize_op(tx.mode, &tx.scope, &op)
                         .map_err(StoreError::Idb)
                         .and_then(|()| {
                             let active_map = self
@@ -1390,7 +1450,7 @@ impl IndexedDbEngine {
                                 |num: i64| active_map.is_some_and(|m| m.contains_key(&num));
                             store.execute_op(
                                 instance_id,
-                                queued.op,
+                                op,
                                 &mut tx.cursors,
                                 &is_active,
                                 &mut deferred_gc,
@@ -1406,26 +1466,31 @@ impl IndexedDbEngine {
                                 deferred_gc,
                                 &result,
                             );
-                            emit(
+                            answer(
                                 out,
                                 tx.client,
+                                reply,
                                 IdbEvent::OpResult {
                                     transaction_id: tx.transaction_id,
-                                    request_id: queued.request_id,
+                                    request_id,
                                     result: Ok(result),
                                 },
                             );
                         }
-                        Err(StoreError::Idb(err)) => emit(
+                        Err(StoreError::Idb(err)) => answer(
                             out,
                             tx.client,
+                            reply,
                             IdbEvent::OpResult {
                                 transaction_id: tx.transaction_id,
-                                request_id: queued.request_id,
+                                request_id,
                                 result: Err(err),
                             },
                         ),
+                        // The transaction's abort, as the database is
+                        // razed, answers it with the rest.
                         Err(StoreError::Corrupt(msg)) => {
+                            reply.forget();
                             corrupt_msg = Some(msg);
                             break;
                         }
@@ -1435,15 +1500,12 @@ impl IndexedDbEngine {
                     break;
                 }
                 if tx.commit_requested {
-                    emit(
-                        out,
-                        tx.client,
-                        IdbEvent::TransactionComplete {
-                            transaction_id: tx.transaction_id,
-                        },
-                    );
-                    finished.push((tx.connection_id, tx.transaction_id));
-                    map.remove(&tx_id_raw);
+                    let event = IdbEvent::TransactionComplete {
+                        transaction_id: tx.transaction_id,
+                    };
+                    end_tx(tx, out, event);
+                    finished.push((tx.connection_id, key));
+                    map.remove(&key);
                     progressed = true;
                 }
             }
@@ -1453,16 +1515,16 @@ impl IndexedDbEngine {
                     corrupt_msg = Some(msg);
                 }
             }
-            if corrupt_msg.is_none() {
-                for (conn_id, tx_id) in finished {
-                    if let Some(conn) = slot.open_connections.get_mut(&conn_id.0) {
-                        conn.tx_count = conn.tx_count.saturating_sub(1);
-                    }
-                    self.tx_index.remove(&tx_id);
+            // Those that ended are out of the index even when the database
+            // turned out corrupt: razing it ends only those still in `map`.
+            for (conn_id, key) in finished {
+                if let Some(conn) = slot.open_connections.get_mut(&conn_id.0) {
+                    conn.tx_count = conn.tx_count.saturating_sub(1);
                 }
-                if end_snapshot {
-                    slot.active_tx = ActiveTx::None;
-                }
+                self.tx_index.remove(&key);
+            }
+            if corrupt_msg.is_none() && end_snapshot {
+                slot.active_tx = ActiveTx::None;
             }
         }
 
@@ -1477,7 +1539,7 @@ impl IndexedDbEngine {
         progressed
     }
 
-    fn drive_active_write(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent>) -> bool {
+    fn drive_active_write(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent<R>>) -> bool {
         enum Finish {
             Continue,
             Commit,
@@ -1507,17 +1569,18 @@ impl IndexedDbEngine {
             } else {
                 let mut outcome = Finish::Continue;
                 while tx.awaiting_backfill.is_none()
-                    && let Some(queued) = tx.queued_ops.pop_front()
+                    && let Some(QueuedOp { reply, op }) = tx.queued_ops.pop_front()
                 {
                     progressed = true;
+                    let request_id = RequestId(reply.id());
                     let scan_store_id = matches!(tx.mode, IdbTransactionMode::VersionChange)
-                        .then_some(&queued.op)
+                        .then_some(&op)
                         .and_then(|op| match op {
                             TxOp::ScanStoreRecords { store_id } => Some(*store_id),
                             _ => None,
                         });
                     let mut deferred_gc = Vec::new();
-                    let exec_res = authorize_op(tx.mode, &tx.scope, &queued.op)
+                    let exec_res = authorize_op(tx.mode, &tx.scope, &op)
                         .map_err(StoreError::Idb)
                         .and_then(|()| {
                             let active_map = self
@@ -1528,7 +1591,7 @@ impl IndexedDbEngine {
                                 |num: i64| active_map.is_some_and(|m| m.contains_key(&num));
                             store.execute_op(
                                 instance_id,
-                                queued.op,
+                                op,
                                 &mut tx.cursors,
                                 &is_active,
                                 &mut deferred_gc,
@@ -1547,26 +1610,31 @@ impl IndexedDbEngine {
                             if let Some(store_id) = scan_store_id {
                                 tx.awaiting_backfill = Some(store_id);
                             }
-                            emit(
+                            answer(
                                 out,
                                 tx.client,
+                                reply,
                                 IdbEvent::OpResult {
                                     transaction_id: tx.transaction_id,
-                                    request_id: queued.request_id,
+                                    request_id,
                                     result: Ok(result),
                                 },
                             );
                         }
-                        Err(StoreError::Idb(err)) => emit(
+                        Err(StoreError::Idb(err)) => answer(
                             out,
                             tx.client,
+                            reply,
                             IdbEvent::OpResult {
                                 transaction_id: tx.transaction_id,
-                                request_id: queued.request_id,
+                                request_id,
                                 result: Err(err),
                             },
                         ),
+                        // The transaction's abort, as the database is
+                        // razed, answers it with the rest.
                         Err(StoreError::Corrupt(msg)) => {
+                            reply.forget();
                             outcome = Finish::Corrupt(msg);
                             break;
                         }
@@ -1599,11 +1667,11 @@ impl IndexedDbEngine {
         }
     }
 
-    fn finish_write_commit(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent>) {
+    fn finish_write_commit(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent<R>>) {
         let Some(slot) = self.dbs.get_mut(db_key) else {
             return;
         };
-        let ActiveTx::Write(tx) = std::mem::replace(&mut slot.active_tx, ActiveTx::None) else {
+        let ActiveTx::Write(mut tx) = std::mem::replace(&mut slot.active_tx, ActiveTx::None) else {
             return;
         };
         let commit_res = slot.store.as_mut().map(DatabaseStore::commit_write);
@@ -1627,7 +1695,7 @@ impl IndexedDbEngine {
             .take_if(|u| u.transaction_id == tx.transaction_id);
         let final_meta = slot.store.as_ref().map(DatabaseStore::metadata);
         let filename = slot.filename.clone();
-        self.tx_index.remove(&tx.transaction_id);
+        self.tx_index.remove(&tx.key());
         let mut close_pending = false;
         if let Some(conn) = slot.open_connections.get_mut(&tx.connection_id.0) {
             conn.tx_count = conn.tx_count.saturating_sub(1);
@@ -1648,45 +1716,42 @@ impl IndexedDbEngine {
             {
                 tracing::warn!(error = %err.into_message(), "failed to update IndexedDB catalog after upgrade commit");
             }
-            emit(
-                out,
-                tx.client,
-                IdbEvent::TransactionComplete {
-                    transaction_id: tx.transaction_id,
-                },
-            );
+            let event = IdbEvent::TransactionComplete {
+                transaction_id: tx.transaction_id,
+            };
+            end_tx(&mut tx, out, event);
+            let request_id = RequestId(upgrade.reply.id());
             if close_pending {
                 if let Some(slot) = self.dbs.get_mut(db_key) {
                     slot.open_connections.remove(&upgrade.connection_id.0);
                 }
                 self.conn_index.remove(&upgrade.connection_id);
-                emit(
+                answer(
                     out,
                     upgrade.client,
+                    upgrade.reply,
                     IdbEvent::OpenError {
-                        request_id: upgrade.request_id,
+                        request_id,
                         error: IdbError::Abort,
                     },
                 );
             } else if let Some(metadata) = final_meta {
-                emit(
+                answer(
                     out,
                     upgrade.client,
+                    upgrade.reply,
                     IdbEvent::OpenSuccess {
-                        request_id: upgrade.request_id,
+                        request_id,
                         connection_id: upgrade.connection_id,
                         metadata,
                     },
                 );
             }
         } else {
-            emit(
-                out,
-                tx.client,
-                IdbEvent::TransactionComplete {
-                    transaction_id: tx.transaction_id,
-                },
-            );
+            let event = IdbEvent::TransactionComplete {
+                transaction_id: tx.transaction_id,
+            };
+            end_tx(&mut tx, out, event);
         }
         if let Err(msg) = self.try_flush_pending_gc(db_key) {
             self.handle_runtime_corruption(db_key, msg, out);
@@ -1697,7 +1762,7 @@ impl IndexedDbEngine {
         &mut self,
         db_key: &DbKey,
         error: IdbError,
-        out: &mut Vec<TargetedEvent>,
+        out: &mut Vec<TargetedEvent<R>>,
     ) {
         let Some(slot) = self.dbs.get_mut(db_key) else {
             return;
@@ -1717,29 +1782,28 @@ impl IndexedDbEngine {
         let upgrade = slot
             .active_upgrade
             .take_if(|u| u.transaction_id == tx.transaction_id);
-        self.tx_index.remove(&tx.transaction_id);
+        self.tx_index.remove(&tx.key());
         if let Some(conn) = slot.open_connections.get_mut(&tx.connection_id.0) {
             conn.tx_count = conn.tx_count.saturating_sub(1);
         }
-        emit(
-            out,
-            tx.client,
-            IdbEvent::TransactionAbort {
-                transaction_id: tx.transaction_id,
-                error,
-            },
-        );
+        let event = IdbEvent::TransactionAbort {
+            transaction_id: tx.transaction_id,
+            error,
+        };
+        end_tx(&mut tx, out, event);
         if let Some(upgrade) = upgrade {
             slot.open_connections.remove(&upgrade.connection_id.0);
             self.conn_index.remove(&upgrade.connection_id);
             if upgrade.old_version == 0 {
                 let _ = self.destroy_db_backing(db_key);
             }
-            emit(
+            let request_id = RequestId(upgrade.reply.id());
+            answer(
                 out,
                 upgrade.client,
+                upgrade.reply,
                 IdbEvent::OpenError {
-                    request_id: upgrade.request_id,
+                    request_id,
                     error: IdbError::Abort,
                 },
             );
@@ -1752,7 +1816,7 @@ impl IndexedDbEngine {
         &mut self,
         db_key: &DbKey,
         err: StoreError,
-        out: &mut Vec<TargetedEvent>,
+        out: &mut Vec<TargetedEvent<R>>,
     ) {
         match err {
             StoreError::Corrupt(msg) => self.handle_runtime_corruption(db_key, msg, out),
@@ -1761,18 +1825,15 @@ impl IndexedDbEngine {
                     && let Some(mut tx) = slot.pending_txs.pop_front()
                 {
                     fail_queued_ops(&mut tx, IdbError::Abort, out);
-                    emit(
-                        out,
-                        tx.client,
-                        IdbEvent::TransactionAbort {
-                            transaction_id: tx.transaction_id,
-                            error: idb_err,
-                        },
-                    );
+                    let event = IdbEvent::TransactionAbort {
+                        transaction_id: tx.transaction_id,
+                        error: idb_err,
+                    };
+                    end_tx(&mut tx, out, event);
                     if let Some(conn) = slot.open_connections.get_mut(&tx.connection_id.0) {
                         conn.tx_count = conn.tx_count.saturating_sub(1);
                     }
-                    self.tx_index.remove(&tx.transaction_id);
+                    self.tx_index.remove(&tx.key());
                 }
             }
         }
@@ -1803,7 +1864,11 @@ impl IndexedDbEngine {
         true
     }
 
-    fn advance_connection_queue(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent>) -> bool {
+    fn advance_connection_queue(
+        &mut self,
+        db_key: &DbKey,
+        out: &mut Vec<TargetedEvent<R>>,
+    ) -> bool {
         let is_upgrade_active = self
             .dbs
             .get(db_key)
@@ -1836,34 +1901,35 @@ impl IndexedDbEngine {
                 if let Some(slot) = self.dbs.get_mut(db_key)
                     && let Some(req) = slot.connection_queue.pop_front()
                 {
+                    let request_id = req.request_id();
                     let event = if is_delete {
                         IdbEvent::DeleteError {
-                            request_id: req.request_id,
+                            request_id,
                             error: err,
                         }
                     } else {
                         IdbEvent::OpenError {
-                            request_id: req.request_id,
+                            request_id,
                             error: err,
                         }
                     };
-                    emit(out, req.client, event);
+                    answer(out, req.client, req.reply, event);
                 }
                 return true;
             }
         }
 
-        enum QueueAction {
+        enum QueueAction<R> {
             Idle,
             Progressed,
-            DirectOpen(ConnRequest),
+            DirectOpen(ConnRequest<R>),
             StartUpgrade {
-                req: ConnRequest,
+                req: ConnRequest<R>,
                 old_version: u64,
                 target_version: u64,
             },
             DeleteNow {
-                req: ConnRequest,
+                req: ConnRequest<R>,
                 old_version: u64,
             },
         }
@@ -1887,11 +1953,13 @@ impl IndexedDbEngine {
                         match requested {
                             Some(v) if v < current => {
                                 if let Some(req) = slot.connection_queue.pop_front() {
-                                    emit(
+                                    let request_id = req.request_id();
+                                    answer(
                                         out,
                                         req.client,
+                                        req.reply,
                                         IdbEvent::OpenError {
-                                            request_id: req.request_id,
+                                            request_id,
                                             error: IdbError::Version,
                                         },
                                     );
@@ -1907,7 +1975,7 @@ impl IndexedDbEngine {
                                 .pop_front()
                                 .map_or(QueueAction::Idle, QueueAction::DirectOpen),
                             Some(target) => {
-                                let req_id = front.request_id;
+                                let req_id = front.request_id();
                                 let pending_acks = dispatch_version_change(
                                     &slot.open_connections,
                                     req_id,
@@ -1928,7 +1996,7 @@ impl IndexedDbEngine {
                         }
                     } else {
                         let target = requested.unwrap_or(1);
-                        let req_id = front.request_id;
+                        let req_id = front.request_id();
                         let pending_acks = dispatch_version_change(
                             &slot.open_connections,
                             req_id,
@@ -1956,7 +2024,7 @@ impl IndexedDbEngine {
                                 old_version: 0,
                             })
                     } else {
-                        let req_id = front.request_id;
+                        let req_id = front.request_id();
                         let pending_acks = dispatch_version_change(
                             &slot.open_connections,
                             req_id,
@@ -1996,7 +2064,7 @@ impl IndexedDbEngine {
                             })
                     } else if pending_acks.is_empty() && !*blocked_sent {
                         let client = front.client;
-                        let request_id = front.request_id;
+                        let request_id = front.request_id();
                         if let Some(front_mut) = slot.connection_queue.front_mut()
                             && let ConnRequestPhase::WaitingForClose { blocked_sent, .. } =
                                 &mut front_mut.phase
@@ -2036,7 +2104,7 @@ impl IndexedDbEngine {
                             })
                     } else if pending_acks.is_empty() && !*blocked_sent {
                         let client = front.client;
-                        let request_id = front.request_id;
+                        let request_id = front.request_id();
                         if let Some(front_mut) = slot.connection_queue.front_mut()
                             && let ConnRequestPhase::WaitingForClose { blocked_sent, .. } =
                                 &mut front_mut.phase
@@ -2076,24 +2144,15 @@ impl IndexedDbEngine {
                 true
             }
             QueueAction::DeleteNow { req, old_version } => {
-                match self.destroy_db_backing(db_key) {
-                    Ok(()) => emit(
-                        out,
-                        req.client,
-                        IdbEvent::DeleteSuccess {
-                            request_id: req.request_id,
-                            old_version,
-                        },
-                    ),
-                    Err(error) => emit(
-                        out,
-                        req.client,
-                        IdbEvent::DeleteError {
-                            request_id: req.request_id,
-                            error,
-                        },
-                    ),
-                }
+                let request_id = req.request_id();
+                let event = match self.destroy_db_backing(db_key) {
+                    Ok(()) => IdbEvent::DeleteSuccess {
+                        request_id,
+                        old_version,
+                    },
+                    Err(error) => IdbEvent::DeleteError { request_id, error },
+                };
+                answer(out, req.client, req.reply, event);
                 true
             }
         }
@@ -2102,15 +2161,17 @@ impl IndexedDbEngine {
     fn complete_direct_open(
         &mut self,
         db_key: &DbKey,
-        req: ConnRequest,
-        out: &mut Vec<TargetedEvent>,
+        req: ConnRequest<R>,
+        out: &mut Vec<TargetedEvent<R>>,
     ) {
+        let request_id = req.request_id();
         let Some(conn_id) = self.alloc_conn_id() else {
-            emit(
+            answer(
                 out,
                 req.client,
+                req.reply,
                 IdbEvent::OpenError {
-                    request_id: req.request_id,
+                    request_id,
                     error: IdbError::Unknown("connection id overflow".to_owned()),
                 },
             );
@@ -2132,11 +2193,12 @@ impl IndexedDbEngine {
         );
         self.conn_index
             .insert(conn_id, (req.client, db_key.clone()));
-        emit(
+        answer(
             out,
             req.client,
+            req.reply,
             IdbEvent::OpenSuccess {
-                request_id: req.request_id,
+                request_id,
                 connection_id: conn_id,
                 metadata,
             },
@@ -2146,18 +2208,20 @@ impl IndexedDbEngine {
     fn start_upgrade(
         &mut self,
         db_key: &DbKey,
-        req: ConnRequest,
+        req: ConnRequest<R>,
         old_version: u64,
         target_version: u64,
-        out: &mut Vec<TargetedEvent>,
+        out: &mut Vec<TargetedEvent<R>>,
     ) {
+        let request_id = req.request_id();
         let (Some(conn_id), Some(tx_id)) = (self.alloc_conn_id(), self.alloc_upgrade_tx_id())
         else {
-            emit(
+            answer(
                 out,
                 req.client,
+                req.reply,
                 IdbEvent::OpenError {
-                    request_id: req.request_id,
+                    request_id,
                     error: IdbError::Unknown("id counter overflow".to_owned()),
                 },
             );
@@ -2178,11 +2242,12 @@ impl IndexedDbEngine {
         }) {
             match err {
                 StoreError::Corrupt(msg) => {
-                    emit(
+                    answer(
                         out,
                         req.client,
+                        req.reply,
                         IdbEvent::OpenError {
-                            request_id: req.request_id,
+                            request_id,
                             error: IdbError::Unknown(msg.clone()),
                         },
                     );
@@ -2192,13 +2257,11 @@ impl IndexedDbEngine {
                     if old_version == 0 {
                         let _ = self.destroy_db_backing(db_key);
                     }
-                    emit(
+                    answer(
                         out,
                         req.client,
-                        IdbEvent::OpenError {
-                            request_id: req.request_id,
-                            error,
-                        },
+                        req.reply,
+                        IdbEvent::OpenError { request_id, error },
                     );
                 }
             }
@@ -2215,7 +2278,7 @@ impl IndexedDbEngine {
         );
         slot.active_upgrade = Some(ActiveUpgrade {
             client: req.client,
-            request_id: req.request_id,
+            reply: req.reply,
             connection_id: conn_id,
             transaction_id: tx_id,
             old_version,
@@ -2224,6 +2287,7 @@ impl IndexedDbEngine {
             client: req.client,
             connection_id: conn_id,
             transaction_id: tx_id,
+            reply: None,
             mode: IdbTransactionMode::VersionChange,
             scope: BTreeSet::new(),
             queued_ops: VecDeque::new(),
@@ -2234,12 +2298,12 @@ impl IndexedDbEngine {
         }));
         self.conn_index
             .insert(conn_id, (req.client, db_key.clone()));
-        self.tx_index.insert(tx_id, (req.client, db_key.clone()));
+        self.tx_index.insert((req.client, tx_id), db_key.clone());
         emit(
             out,
             req.client,
             IdbEvent::UpgradeNeeded {
-                request_id: req.request_id,
+                request_id,
                 connection_id: conn_id,
                 transaction_id: tx_id,
                 old_version,
@@ -2459,7 +2523,7 @@ impl IndexedDbEngine {
         &mut self,
         db_key: &DbKey,
         reason: String,
-        out: &mut Vec<TargetedEvent>,
+        out: &mut Vec<TargetedEvent<R>>,
     ) {
         tracing::warn!(storage_key = %db_key.storage_key, %reason, "IndexedDB database corrupt at runtime: aborting and razing");
         let err = IdbError::Unknown(reason);
@@ -2468,50 +2532,28 @@ impl IndexedDbEngine {
             match std::mem::replace(&mut slot.active_tx, ActiveTx::None) {
                 ActiveTx::None => {}
                 ActiveTx::ReadOnly(map) => {
-                    for (_, mut tx) in map {
-                        fail_queued_ops(&mut tx, err.clone(), out);
-                        emit(
-                            out,
-                            tx.client,
-                            IdbEvent::TransactionAbort {
-                                transaction_id: tx.transaction_id,
-                                error: err.clone(),
-                            },
-                        );
-                        self.tx_index.remove(&tx.transaction_id);
+                    for (key, mut tx) in map {
+                        abort_razed(&mut tx, &err, out);
+                        self.tx_index.remove(&key);
                     }
                 }
                 ActiveTx::Write(mut tx) => {
-                    fail_queued_ops(&mut tx, err.clone(), out);
-                    emit(
-                        out,
-                        tx.client,
-                        IdbEvent::TransactionAbort {
-                            transaction_id: tx.transaction_id,
-                            error: err.clone(),
-                        },
-                    );
-                    self.tx_index.remove(&tx.transaction_id);
+                    abort_razed(&mut tx, &err, out);
+                    self.tx_index.remove(&tx.key());
                 }
             }
             while let Some(mut tx) = slot.pending_txs.pop_front() {
-                fail_queued_ops(&mut tx, err.clone(), out);
-                emit(
-                    out,
-                    tx.client,
-                    IdbEvent::TransactionAbort {
-                        transaction_id: tx.transaction_id,
-                        error: err.clone(),
-                    },
-                );
-                self.tx_index.remove(&tx.transaction_id);
+                abort_razed(&mut tx, &err, out);
+                self.tx_index.remove(&tx.key());
             }
             if let Some(upgrade) = slot.active_upgrade.take() {
-                emit(
+                let request_id = RequestId(upgrade.reply.id());
+                answer(
                     out,
                     upgrade.client,
+                    upgrade.reply,
                     IdbEvent::OpenError {
-                        request_id: upgrade.request_id,
+                        request_id,
                         error: err.clone(),
                     },
                 );
@@ -2526,17 +2568,18 @@ impl IndexedDbEngine {
                 );
             }
             while let Some(req) = slot.connection_queue.pop_front() {
+                let request_id = req.request_id();
                 let event = match req.kind {
                     ConnRequestKind::Open { .. } => IdbEvent::OpenError {
-                        request_id: req.request_id,
+                        request_id,
                         error: err.clone(),
                     },
                     ConnRequestKind::Delete => IdbEvent::DeleteError {
-                        request_id: req.request_id,
+                        request_id,
                         error: err.clone(),
                     },
                 };
-                emit(out, req.client, event);
+                answer(out, req.client, req.reply, event);
             }
             if let Some(mut store) = slot.store.take() {
                 store.raze();
@@ -2601,7 +2644,7 @@ impl IndexedDbEngine {
         }
     }
 
-    fn ensure_slot(&mut self, db_key: &DbKey, name: &IdbString, tick: u64) -> &mut DbSlot {
+    fn ensure_slot(&mut self, db_key: &DbKey, name: &IdbString, tick: u64) -> &mut DbSlot<R> {
         if !self.dbs.contains_key(db_key) {
             let instance_id = self
                 .evicted_live_instances
@@ -2726,12 +2769,12 @@ impl IndexedDbEngine {
     }
 }
 
-fn dispatch_version_change(
+fn dispatch_version_change<R>(
     open_connections: &BTreeMap<u64, ConnectionState>,
     request_id: RequestId,
     old_version: u64,
     new_version: Option<u64>,
-    out: &mut Vec<TargetedEvent>,
+    out: &mut Vec<TargetedEvent<R>>,
 ) -> BTreeSet<ConnectionIdKey> {
     let mut pending_acks = BTreeSet::new();
     for (&conn_id_raw, conn) in open_connections {
@@ -2752,37 +2795,52 @@ fn dispatch_version_change(
     pending_acks
 }
 
-fn find_tx_mut(slot: &mut DbSlot, transaction_id: TransactionId) -> Option<&mut TxState> {
+fn find_tx_mut<R: Reply>(slot: &mut DbSlot<R>, key: TxKey) -> Option<&mut TxState<R>> {
     match &mut slot.active_tx {
         ActiveTx::None => {}
         ActiveTx::ReadOnly(map) => {
-            if let Some(tx) = map.get_mut(&transaction_id.0) {
+            if let Some(tx) = map.get_mut(&key) {
                 return Some(tx);
             }
         }
         ActiveTx::Write(tx) => {
-            if tx.transaction_id == transaction_id {
+            if tx.key() == key {
                 return Some(tx);
             }
         }
     }
-    slot.pending_txs
-        .iter_mut()
-        .find(|tx| tx.transaction_id == transaction_id)
+    slot.pending_txs.iter_mut().find(|tx| tx.key() == key)
 }
 
-fn fail_queued_ops(tx: &mut TxState, error: IdbError, out: &mut Vec<TargetedEvent>) {
-    while let Some(queued) = tx.queued_ops.pop_front() {
-        emit(
+fn fail_queued_ops<R: Reply>(
+    tx: &mut TxState<R>,
+    error: IdbError,
+    out: &mut Vec<TargetedEvent<R>>,
+) {
+    while let Some(QueuedOp { reply, .. }) = tx.queued_ops.pop_front() {
+        let request_id = RequestId(reply.id());
+        answer(
             out,
             tx.client,
+            reply,
             IdbEvent::OpResult {
                 transaction_id: tx.transaction_id,
-                request_id: queued.request_id,
+                request_id,
                 result: Err(error.clone()),
             },
         );
     }
+}
+
+/// Ends `tx` as its database is razed: its queued operations fail, then it
+/// aborts.
+fn abort_razed<R: Reply>(tx: &mut TxState<R>, error: &IdbError, out: &mut Vec<TargetedEvent<R>>) {
+    fail_queued_ops(tx, error.clone(), out);
+    let event = IdbEvent::TransactionAbort {
+        transaction_id: tx.transaction_id,
+        error: error.clone(),
+    };
+    end_tx(tx, out, event);
 }
 
 fn authorize_op(
@@ -2861,6 +2919,29 @@ fn make_db_key(storage_key: String, name: &IdbString) -> DbKey {
     }
 }
 
-fn emit(out: &mut Vec<TargetedEvent>, client: ClientId, event: IdbEvent) {
-    out.push(TargetedEvent { client, event });
+/// A notification, or what comes before an `open`'s answer.
+fn emit<R>(out: &mut Vec<TargetedEvent<R>>, client: ClientId, event: IdbEvent) {
+    out.push(TargetedEvent {
+        client,
+        event,
+        reply: None,
+    });
+}
+
+/// `event` answers the request `reply` is.
+fn answer<R>(out: &mut Vec<TargetedEvent<R>>, client: ClientId, reply: R, event: IdbEvent) {
+    out.push(TargetedEvent {
+        client,
+        event,
+        reply: Some(reply),
+    });
+}
+
+/// Ends `tx` with `event`: its own request's answer, or, for a
+/// `versionchange` transaction, a part of its `open`'s.
+fn end_tx<R>(tx: &mut TxState<R>, out: &mut Vec<TargetedEvent<R>>, event: IdbEvent) {
+    match tx.reply.take() {
+        Some(reply) => answer(out, tx.client, reply, event),
+        None => emit(out, tx.client, event),
+    }
 }

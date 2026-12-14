@@ -1237,8 +1237,13 @@ pub enum RendererMsg {
     /// Process-level (`local_root: None`).
     TerminateSharedWorker { worker: crate::SharedWorkerToken },
     /// Dispatches a plain trusted `error` `Event` on the `SharedWorker` client
-    /// handle `client_id` owned by this local root.
+    /// handle `client_id` owned by this local root: its connection failed.
     SharedWorkerError { client_id: u64 },
+    /// The `SharedWorker` client handle `client_id` owned by this local
+    /// root is connected: the worker runs and has its port (or closed
+    /// itself before, its port closed with it, as no `error` says).
+    /// Chromium's `SharedWorkerClient::OnConnected`.
+    SharedWorkerConnected { client_id: u64 },
     /// The answer to `RendererHostMsg::OpenStorageArea` (`StorageArea`'s
     /// binding and its `GetAll`): the frame's area, or none if its
     /// document may have none (an opaque origin's) or the frame has gone.
@@ -1473,8 +1478,8 @@ pub enum RendererMsg {
     },
     /// `blink.mojom.PopupMenuClient`'s `DidAcceptIndices` and `DidCancel`:
     /// the dropdown the renderer asked for (`RendererHostMsg::
-    /// ShowPopupMenu`) closed, with its result.
-    PopupMenuClosed(PopupMenuResult),
+    /// ShowPopupMenu` `id`) closed, with its result.
+    PopupMenuClosed { id: u64, result: PopupMenuResult },
     /// Asks this local root to perform an exact `paint::hit_test` at `point`
     /// (in its viewport CSS px) because the compositor's `HitTestRegion` had
     /// `HitTestFlags::ASK` set (irregular clip or overlapping local content).
@@ -2150,12 +2155,16 @@ pub enum RendererHostMsg {
     /// `ChromeClient::OpenPopupMenu` with an `ExternalPopupMenu`: a
     /// collapsed select's list, which the browser shows over the page
     /// until it is closed (`RendererMsg::PopupMenuClosed`) or hidden. A
-    /// new one replaces the one shown.
+    /// new one replaces the one shown. `id` is the request's number.
     /// @boundary size=legacy-unbounded; reply=RendererMsg::PopupMenuClosed; retain=popup-menu; auth=renderer-scope
-    ShowPopupMenu(#[wire_len(legacy_unbounded)] PopupMenu),
+    ShowPopupMenu {
+        id: u64,
+        #[wire_len(legacy_unbounded)]
+        menu: PopupMenu,
+    },
     /// The select whose list is shown went away (lost the focus, was
-    /// removed, its document went): the browser closes the list, and
-    /// sends no result.
+    /// removed, its document went), or its list closed on a press outside
+    /// it: the browser closes the list, and sends no result.
     HidePopupMenu,
     /// `LocalFrameHost::TakeFocus` (`WebContentsDelegate::TakeFocus`): Tab
     /// went past the page's last focusable element (Shift+Tab, `reverse`,
@@ -2308,7 +2317,8 @@ pub enum RendererHostMsg {
     /// Connects a `Window` document (`loader`, `client_id`) to a `SharedWorker`
     /// (Chromium's `blink::mojom::SharedWorkerConnector::Connect`), carrying
     /// the newly exported worker-side `port`. Routed to the owning `local_root`.
-    /// @boundary size=legacy-unbounded; retain=worker-table; auth=loader-origin
+    /// `client_id` is the request's number.
+    /// @boundary size=legacy-unbounded; reply=RendererMsg::SharedWorkerConnected/SharedWorkerError; retain=worker-table; auth=loader-origin
     ConnectSharedWorker {
         loader: u64,
         client_id: u64,

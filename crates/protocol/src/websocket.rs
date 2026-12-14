@@ -53,8 +53,9 @@ pub enum WebSocketMessageKind {
 #[wire_len(check_message_limit)]
 pub enum WebSocketHostRequest {
     /// Starts a WebSocket connection using the trusted security state bound to
-    /// `(loader, worker)`.
-    /// @boundary size=legacy-unbounded; retain=ws-conn; auth=loader-origin
+    /// `(loader, worker)`. `socket_id` is the request's number: the
+    /// connection's events are the parts of its answer, `Closed` the answer.
+    /// @boundary size=legacy-unbounded; reply=WebSocketClientEvent::Closed; retain=ws-conn; auth=loader-origin
     Open {
         socket_id: u64,
         loader: u64,

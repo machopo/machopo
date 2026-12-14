@@ -624,7 +624,8 @@ fn exposed_and_functional_in_dedicated_and_shared_workers_even_when_insecure() {
     let mut seen_ids = Vec::new();
     for kind in [dom::WorkerKind::Dedicated, dom::WorkerKind::Shared] {
         let mut engine = V8WorkerEngine::new(EngineSettings { web_tests: true }, kind);
-        engine.set_websocket_id_counter(std::sync::Arc::clone(&shared_ids));
+        let ids = std::sync::Arc::clone(&shared_ids);
+        engine.set_websocket_ids(Box::new(move || ids.get_next()));
         let tokens = dom::TaskTokens::default();
         engine.set_task_waker(tokens.waker());
         let commands = Rc::new(RefCell::new(Vec::<WebSocketCommand>::new()));

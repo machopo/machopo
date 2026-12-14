@@ -450,8 +450,10 @@ pub struct WebContents {
     /// tab to the front (`take_focus_requested`).
     focus_requested: bool,
     /// The local root whose select has a dropdown open (Chromium's
-    /// `PopupMenuHelper` is its frame's): where its result goes back.
-    popup_root: Option<LocalFrameToken>,
+    /// `PopupMenuHelper` is its frame's), and what answers it with its
+    /// result. Dropped unanswered, it tells the renderer the dropdown was
+    /// canceled.
+    popup_root: Option<(LocalFrameToken, Responder<RendererSender>)>,
     /// A dropdown a local root asked for, placed in the tab's viewport,
     /// for the embedder to show (`take_popup_menu`).
     popup_menu: Option<protocol::renderer::PopupMenu>,
@@ -6828,12 +6830,22 @@ impl WebContents {
     /// The dropdown the renderer asked for closed (Chromium's
     /// `PopupMenuHelper` answering the `PopupMenuClient`).
     pub fn popup_menu_closed(&mut self, result: protocol::renderer::PopupMenuResult) {
-        // To the local root that asked: one that went since asked nothing
-        // any more.
-        if let Some(root) = self.popup_root.take()
-            && let Some(host) = self.frame_tree.live_local_root_host(root)
-        {
-            host.handle.send(RendererMsg::PopupMenuClosed(result));
+        if let Some(open) = self.popup_root.take() {
+            self.answer_popup(open, result);
+        }
+    }
+
+    /// Tells the local root `root` its dropdown closed with `result`: one
+    /// that went since asked nothing any more.
+    fn answer_popup(
+        &self,
+        (root, answer): (LocalFrameToken, Responder<RendererSender>),
+        result: protocol::renderer::PopupMenuResult,
+    ) {
+        if self.frame_tree.live_local_root_host(root).is_some() {
+            answer.respond(|id| RendererMsg::PopupMenuClosed { id, result });
+        } else {
+            answer.forget();
         }
     }
 
@@ -7089,8 +7101,8 @@ impl WebContents {
             false
         });
         // Its select's dropdown goes with it.
-        if self.popup_root == Some(dead) {
-            self.popup_root = None;
+        if let Some((_, answer)) = self.popup_root.take_if(|(root, _)| *root == dead) {
+            answer.forget();
             self.popup_menu = None;
             self.popup_menu_hidden = true;
         }
@@ -8738,21 +8750,37 @@ impl WebContents {
             // The embedder shows the dropdown, over the page: the select's
             // box is in its own local root's viewport, which the tab's
             // isn't when its frame is in another renderer.
-            RendererHostMsg::ShowPopupMenu(menu) => {
+            RendererHostMsg::ShowPopupMenu { id, menu } => {
                 let Some(sender_root) = self
                     .frame_tree
                     .resolve_sender_local_root(renderer, local_root)
                 else {
                     return;
                 };
-                // One dropdown a tab: another root's gives way.
-                if self.popup_root.is_some_and(|open| open != sender_root) {
-                    self.popup_menu_closed(protocol::renderer::PopupMenuResult::Canceled {
-                        by_press: false,
-                    });
-                    self.popup_menu_hidden = true;
+                let Some(host) = hosts.host_by_id(renderer) else {
+                    return;
+                };
+                let answer = Responder::new(
+                    host.sender(),
+                    *id,
+                    RequestRoute {
+                        local_root: Some(sender_root),
+                        worker: None,
+                    },
+                );
+                match self.popup_root.take() {
+                    // The root closed the one it had as it asked.
+                    Some((open, earlier)) if open == sender_root => earlier.forget(),
+                    // One dropdown a tab: another root's gives way.
+                    Some(other) => {
+                        let canceled =
+                            protocol::renderer::PopupMenuResult::Canceled { by_press: false };
+                        self.answer_popup(other, canceled);
+                        self.popup_menu_hidden = true;
+                    }
+                    None => {}
                 }
-                self.popup_root = Some(sender_root);
+                self.popup_root = Some((sender_root, answer));
                 let bounds = {
                     let host = WebContentsInputHost {
                         tab: self.tab,
@@ -8780,8 +8808,12 @@ impl WebContents {
                 let sender_root = self
                     .frame_tree
                     .resolve_sender_local_root(renderer, local_root);
-                if sender_root.is_some() && sender_root == self.popup_root {
-                    self.popup_root = None;
+                // The renderer closed it itself: it waits for no result.
+                if let Some(sender_root) = sender_root
+                    && let Some((_, answer)) =
+                        self.popup_root.take_if(|(root, _)| *root == sender_root)
+                {
+                    answer.forget();
                     self.popup_menu = None;
                     self.popup_menu_hidden = true;
                 }
@@ -8943,6 +8975,19 @@ impl WebContents {
                         BadMessageReason::UnknownLocalRoot,
                     );
                 };
+                let Some(host) = hosts.host_by_id(renderer) else {
+                    return;
+                };
+                // To the client's local root: dropped unanswered (its
+                // document went), it tells the connection failed.
+                let answer = Responder::new(
+                    host.sender(),
+                    *client_id,
+                    RequestRoute {
+                        local_root: Some(client_root),
+                        worker: None,
+                    },
+                );
                 let request = crate::shared_worker::ConnectRequest {
                     client: crate::shared_worker::ClientEntry {
                         renderer,
@@ -8950,6 +8995,7 @@ impl WebContents {
                         loader: *loader,
                         client_id: *client_id,
                     },
+                    answer,
                     url: url.clone(),
                     name: name.clone(),
                     module: *module,
@@ -10337,6 +10383,200 @@ mod tests {
             ),
             "{sent:?}"
         );
+        contents.shutdown(&mut hosts);
+    }
+
+    /// A select's dropdown is answered with its request's number: closed,
+    /// with its result; replaced by its local root's next one, or hidden by
+    /// the renderer, with nothing (the renderer closed it itself).
+    #[test]
+    fn a_dropdown_is_answered_by_its_number() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        let root_host = contents.frame_tree.root_host().clone();
+        let renderer = root_host.renderer_id();
+        let root = root_host.local_token;
+        let _ = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        let show = |id| RendererHostMsg::ShowPopupMenu {
+            id,
+            menu: protocol::renderer::PopupMenu {
+                bounds: gfx::RectF::new(0.0, 0.0, 100.0, 20.0),
+                font_size: 13.0,
+                color: gfx::Color::BLACK,
+                items: Vec::new(),
+                selected: None,
+                right_aligned: false,
+            },
+        };
+        let accepted = protocol::renderer::PopupMenuResult::Accepted {
+            index: 0,
+            by_keyboard: false,
+        };
+
+        contents.on_renderer_message_for_root(&mut hosts, renderer, Some(root), &show(1));
+        contents.on_renderer_message_for_root(&mut hosts, renderer, Some(root), &show(2));
+        contents.popup_menu_closed(accepted);
+        let answers = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        assert!(
+            matches!(
+                answers.as_slice(),
+                [(
+                    Some(at),
+                    RendererMsg::PopupMenuClosed {
+                        id: 2,
+                        result: protocol::renderer::PopupMenuResult::Accepted { .. },
+                    }
+                )] if *at == root
+            ),
+            "{answers:?}"
+        );
+
+        contents.on_renderer_message_for_root(&mut hosts, renderer, Some(root), &show(3));
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(root),
+            &RendererHostMsg::HidePopupMenu,
+        );
+        contents.popup_menu_closed(accepted);
+        let answers = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        assert!(answers.is_empty(), "{answers:?}");
+        contents.shutdown(&mut hosts);
+    }
+
+    /// One dropdown a tab: another local root's gives way, canceled with
+    /// its own number (and one with nowhere to go is canceled with its);
+    /// one whose local root went is told nothing (the renderer forgets it
+    /// with the root).
+    #[test]
+    fn a_dropdown_gives_way_to_another_roots() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        let parent_host = contents.frame_tree.root_host().clone();
+        let renderer = parent_host.renderer_id();
+        let root = parent_host.local_token;
+        // A child frame that is a local root of its own in the same renderer
+        // (a page of the site within one of another).
+        let child = contents
+            .frame_tree
+            .add_child_from(
+                renderer,
+                root,
+                local_frame_token(),
+                "child",
+                false,
+                SandboxFlags::NONE,
+                &protocol::permissions_policy::WireContainerPolicy::empty(),
+            )
+            .unwrap()
+            .unwrap();
+        let child_root = local_frame_token();
+        let child_host = FrameHost::new_local_root(
+            Rc::clone(&parent_host.site_instance),
+            hosts.host_by_id(renderer).unwrap().handle_for(child_root),
+            child_root,
+            FrameSinkId {
+                client_id: 1,
+                sink_id: 2,
+            },
+        );
+        let _ = contents.frame_tree.set_speculative_host(child, child_host);
+        contents.frame_tree.committing_on(
+            child,
+            child_root,
+            1,
+            "https://a.example/",
+            CommittedOrigin {
+                origin: url::Url::parse("https://a.example/").unwrap().origin(),
+                local: false,
+            },
+            SandboxFlags::NONE,
+            net::policy_container::PolicyContainer::default(),
+        );
+        contents
+            .frame_tree
+            .did_commit_on(child, child_root, 1, "https://a.example/")
+            .unwrap();
+        assert!(
+            contents
+                .frame_tree
+                .live_local_root_host(child_root)
+                .is_some()
+        );
+        let _ = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        let show = |id| RendererHostMsg::ShowPopupMenu {
+            id,
+            menu: protocol::renderer::PopupMenu {
+                bounds: gfx::RectF::new(0.0, 0.0, 100.0, 20.0),
+                font_size: 13.0,
+                color: gfx::Color::BLACK,
+                items: Vec::new(),
+                selected: None,
+                right_aligned: false,
+            },
+        };
+
+        contents.on_renderer_message_for_root(&mut hosts, renderer, Some(root), &show(1));
+        contents.on_renderer_message_for_root(&mut hosts, renderer, Some(child_root), &show(2));
+        let answers = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        let canceled = protocol::renderer::PopupMenuResult::Canceled { by_press: false };
+        assert!(
+            matches!(
+                answers.as_slice(),
+                [
+                    (Some(first), RendererMsg::PopupMenuClosed { id: 1, result: a }),
+                    (Some(second), RendererMsg::PopupMenuClosed { id: 2, result: b }),
+                ] if *first == root && *second == child_root && *a == canceled && *b == canceled
+            ),
+            "{answers:?}"
+        );
+
+        contents.on_renderer_message_for_root(&mut hosts, renderer, Some(root), &show(3));
+        contents.on_local_root_gone(root);
+        contents
+            .popup_menu_closed(protocol::renderer::PopupMenuResult::Canceled { by_press: false });
+        let answers = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        assert!(answers.is_empty(), "{answers:?}");
         contents.shutdown(&mut hosts);
     }
 

@@ -310,11 +310,29 @@ pub(crate) enum NetWsCommand {
     Abort,
 }
 
+/// Where a connection's events go: to the renderer that opened it, as the
+/// parts of its answer, `Closed` the last (Chromium's `WebSocket` holds its
+/// `WebSocketClient` remote the same way).
+pub trait WebSocketEvents: Send {
+    /// The connection's next event.
+    fn event(&mut self, event: WebSocketClientEvent);
+
+    /// The connection ended without its `Closed`, as its owner aborted it
+    /// or let go of its handle: no one waits for the rest.
+    fn aborted(&mut self) {}
+}
+
+impl<F: FnMut(WebSocketClientEvent) + Send> WebSocketEvents for F {
+    fn event(&mut self, event: WebSocketClientEvent) {
+        self(event);
+    }
+}
+
 pub(crate) struct WebSocketJob {
     pub(crate) open: WebSocketOpenParams,
     pub(crate) commands: mpsc::UnboundedReceiver<NetWsCommand>,
     pub(crate) flow: Arc<SharedFlowState>,
-    pub(crate) on_event: Box<dyn FnMut(WebSocketClientEvent) + Send>,
+    pub(crate) on_event: Box<dyn WebSocketEvents>,
 }
 
 enum MaybeTlsStream {
@@ -370,7 +388,7 @@ struct PendingInbound {
 
 pub(crate) fn emit_closed(
     flow: &SharedFlowState,
-    on_event: &mut (dyn FnMut(WebSocketClientEvent) + Send),
+    on_event: &mut dyn WebSocketEvents,
     socket_id: u64,
     failed: bool,
     was_clean: bool,
@@ -378,7 +396,7 @@ pub(crate) fn emit_closed(
     reason: String,
 ) {
     flow.terminated.store(true, Ordering::Release);
-    on_event(WebSocketClientEvent::Closed {
+    on_event.event(WebSocketClientEvent::Closed {
         socket_id,
         failed,
         was_clean,
@@ -527,7 +545,7 @@ fn flush_pending_inbound(
     pending: &mut Option<PendingInbound>,
     receive_quota: &mut u32,
     flow: &SharedFlowState,
-    on_event: &mut (dyn FnMut(WebSocketClientEvent) + Send),
+    on_event: &mut dyn WebSocketEvents,
 ) {
     let Some(mut item) = pending.take() else {
         return;
@@ -535,7 +553,7 @@ fn flush_pending_inbound(
     // Empty text/binary frames consume zero quota bytes so they are never
     // stalled even when the byte window is momentarily full.
     if item.bytes.is_empty() {
-        on_event(WebSocketClientEvent::MessageChunk {
+        on_event.event(WebSocketClientEvent::MessageChunk {
             socket_id,
             kind: item.kind,
             fin: true,
@@ -560,7 +578,7 @@ fn flush_pending_inbound(
             .try_update(Ordering::Release, Ordering::Relaxed, |current| {
                 Some(current.saturating_add(take_u32))
             });
-        on_event(WebSocketClientEvent::MessageChunk {
+        on_event.event(WebSocketClientEvent::MessageChunk {
             socket_id,
             kind: item.kind,
             fin,
@@ -722,7 +740,7 @@ pub(crate) async fn run_connection(
     };
 
     flow.opened.store(true, Ordering::Release);
-    on_event(WebSocketClientEvent::Opened {
+    on_event.event(WebSocketClientEvent::Opened {
         socket_id,
         protocol,
         extensions: String::new(),
@@ -761,6 +779,7 @@ pub(crate) async fn run_connection(
             LoopStep::Command(cmd) => {
                 let Some(cmd) = cmd else {
                     let _ = sink.close().await;
+                    on_event.aborted();
                     return;
                 };
                 match cmd {
@@ -801,7 +820,7 @@ pub(crate) async fn run_connection(
                                 Ordering::Relaxed,
                                 |current| Some(current.saturating_sub(len)),
                             );
-                            on_event(WebSocketClientEvent::SendAck {
+                            on_event.event(WebSocketClientEvent::SendAck {
                                 socket_id,
                                 bytes: len,
                             });
@@ -845,6 +864,7 @@ pub(crate) async fn run_connection(
                     }
                     NetWsCommand::Abort => {
                         let _ = sink.close().await;
+                        on_event.aborted();
                         return;
                     }
                 }
@@ -900,7 +920,7 @@ pub(crate) async fn run_connection(
                             return;
                         };
                         if !client_close_sent {
-                            on_event(WebSocketClientEvent::Closing {
+                            on_event.event(WebSocketClientEvent::Closing {
                                 socket_id,
                                 code,
                                 reason: reason.clone(),
@@ -1656,5 +1676,102 @@ mod tests {
         ));
         h1.abort();
         h2.abort();
+    }
+
+    /// What a sink is told: each event, and `None` for `aborted`.
+    struct Recorder(std_mpsc::Sender<Option<WebSocketClientEvent>>);
+
+    impl WebSocketEvents for Recorder {
+        fn event(&mut self, event: WebSocketClientEvent) {
+            let _ = self.0.send(Some(event));
+        }
+
+        fn aborted(&mut self) {
+            let _ = self.0.send(None);
+        }
+    }
+
+    /// A connection its owner aborts, or lets go of, once open ends
+    /// without its `Closed`, and its sink is told so (no one waits for the
+    /// rest); one aborted in its handshake ends with a failed `Closed`, and
+    /// isn't told it was aborted. Then the sink goes: nothing follows.
+    #[test]
+    fn ws_aborted_after_open_tells_its_sink() {
+        let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
+        let (addr_tx, addr_rx) = std_mpsc::channel();
+        network.runtime_handle().spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _ = addr_tx.send(listener.local_addr().unwrap());
+            // Two that open, then one whose handshake is never answered.
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    while let Some(Ok(_)) = ws.next().await {}
+                });
+            }
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            while tcp.read(&mut buf).await.is_ok_and(|read| read > 0) {}
+        });
+        let addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let origin = Url::parse(&format!("http://{addr}/")).unwrap().origin();
+        let connect = |socket_id| {
+            let (tx, rx) = std_mpsc::channel();
+            let handle = network.connect_websocket(
+                WebSocketOpenParams {
+                    socket_id,
+                    url: Url::parse(&format!("ws://{addr}/")).unwrap(),
+                    protocols: Vec::new(),
+                    origin: origin.clone(),
+                    top_frame_origin: Some(origin.clone()),
+                    trusted: TrustedParams::default(),
+                },
+                Box::new(Recorder(tx)),
+            );
+            (handle, rx)
+        };
+        let next = |rx: &std_mpsc::Receiver<_>| rx.recv_timeout(Duration::from_secs(5));
+
+        let (aborted, rx) = connect(1);
+        assert!(matches!(
+            next(&rx),
+            Ok(Some(WebSocketClientEvent::Opened { .. }))
+        ));
+        aborted.abort();
+        assert!(matches!(next(&rx), Ok(None)));
+        assert!(matches!(
+            next(&rx),
+            Err(std_mpsc::RecvTimeoutError::Disconnected)
+        ));
+
+        let (dropped, rx) = connect(2);
+        assert!(matches!(
+            next(&rx),
+            Ok(Some(WebSocketClientEvent::Opened { .. }))
+        ));
+        drop(dropped);
+        assert!(matches!(next(&rx), Ok(None)));
+        assert!(matches!(
+            next(&rx),
+            Err(std_mpsc::RecvTimeoutError::Disconnected)
+        ));
+
+        let (handshaking, rx) = connect(3);
+        handshaking.abort();
+        assert!(matches!(
+            next(&rx),
+            Ok(Some(WebSocketClientEvent::Closed {
+                socket_id: 3,
+                failed: true,
+                was_clean: false,
+                code: 1006,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            next(&rx),
+            Err(std_mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 }

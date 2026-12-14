@@ -158,12 +158,9 @@ impl WebSocketManager {
                     self.push_local_closed(socket_id);
                     return;
                 };
-                self.sockets.insert(socket_id, SocketEntry::new());
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ =
+                let earlier = self.sockets.insert(socket_id, SocketEntry::new());
+                debug_assert!(earlier.is_none(), "request {socket_id} sent twice");
+                let sent =
                     self.to_browser
                         .send(RendererHostMsg::WebSocket(WebSocketHostRequest::Open {
                             socket_id,
@@ -172,6 +169,12 @@ impl WebSocketManager {
                             url,
                             protocols,
                         }));
+                // Not sent: the browser never had it, so nothing to abort;
+                // it fails as the browser's failure would.
+                if sent.is_err() {
+                    self.sockets.remove(&socket_id);
+                    self.push_local_closed(socket_id);
+                }
             }
             WebSocketCommand::Send { socket_id, payload } => {
                 let Some(entry) = self.sockets.get_mut(&socket_id) else {
@@ -867,11 +870,38 @@ impl WebSocketManager {
         self.push_local_closed(socket_id);
     }
 
+    /// Socket `id`'s request failed on the browser's side (an event of it
+    /// the channel refused, or the browser let it go unanswered), if it is
+    /// one of this thread's: it fails as one the network failed (1006),
+    /// with `error` unless the page closed it already, and its end in the
+    /// browser, which may go on, is aborted.
+    pub(crate) fn request_failed(&mut self, id: u64) -> bool {
+        let Some(entry) = self.sockets.remove(&id) else {
+            return false;
+        };
+        self.cancel_entry_blob_read(&entry);
+        match self
+            .to_browser
+            .send(RendererHostMsg::WebSocket(WebSocketHostRequest::Abort {
+                socket_id: id,
+            })) {
+            // Not sent: the renderer goes, and its sockets in the browser
+            // with it.
+            Ok(()) | Err(_) => {}
+        }
+        self.push_closed(id, !entry.close_queued);
+        true
+    }
+
     fn push_local_closed(&mut self, socket_id: u64) {
+        self.push_closed(socket_id, true);
+    }
+
+    fn push_closed(&mut self, socket_id: u64, failed: bool) {
         self.local_events.push((
             socket_id,
             WebSocketEvent::Closed {
-                failed: true,
+                failed,
                 was_clean: false,
                 code: 1006,
                 reason: String::new(),
@@ -906,8 +936,13 @@ mod tests {
     fn test_manager() -> TestManager {
         let (tx, rx) = crossbeam_channel::unbounded();
         let sender: BrowserSender = tx.into();
-        let transport = Arc::new(RendererBlobTransport::new(sender.clone()));
-        let blob_readers = BlobReaderManager::new(Arc::clone(&transport), None, Arc::new(|_| {}));
+        let transport = Arc::new(RendererBlobTransport::new(sender.clone(), Arc::default()));
+        let blob_readers = BlobReaderManager::new(
+            Arc::clone(&transport),
+            None,
+            Arc::new(|_| {}),
+            Box::new(|_, _| {}),
+        );
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_clone = Arc::clone(&wakes);
         let manager = WebSocketManager::new(
@@ -1132,6 +1167,100 @@ mod tests {
             [(2, WebSocketEvent::BinaryMessage { data, quota_bytes: 16 })]
                 if data.len() == WEBSOCKET_FLOW_WINDOW_BYTES as usize + 16
         ));
+    }
+
+    fn open(manager: &Rc<RefCell<WebSocketManager>>, socket_id: u64) {
+        manager.borrow_mut().handle_command(WebSocketCommand::Open {
+            socket_id,
+            loader: Some(1),
+            url: "ws://example.test/".to_owned(),
+            protocols: Vec::new(),
+        });
+    }
+
+    /// A socket whose request failed on the browser's side fails as one
+    /// the network failed: `error` (unless the page closed it), then
+    /// `close` with 1006, and its end in the browser is aborted. A number
+    /// no socket has isn't one of its.
+    #[test]
+    fn a_socket_whose_request_failed_fails_in_place() {
+        let (manager, _, _, rx, wakes) = test_manager();
+        open(&manager, 5);
+        open(&manager, 6);
+        manager
+            .borrow_mut()
+            .handle_command(WebSocketCommand::Close {
+                socket_id: 6,
+                code: Some(1000),
+                reason: String::new(),
+            });
+        while rx.try_recv().is_ok() {}
+
+        assert!(!manager.borrow_mut().request_failed(99));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        for socket_id in [5, 6] {
+            assert!(manager.borrow_mut().request_failed(socket_id));
+            assert!(matches!(
+                rx.try_recv().unwrap().msg,
+                RendererHostMsg::WebSocket(WebSocketHostRequest::Abort { socket_id: aborted })
+                    if aborted == socket_id
+            ));
+        }
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        let events = manager.borrow_mut().take_local_events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    (
+                        5,
+                        WebSocketEvent::Closed {
+                            failed: true,
+                            was_clean: false,
+                            code: 1006,
+                            ..
+                        }
+                    ),
+                    (
+                        6,
+                        WebSocketEvent::Closed {
+                            failed: false,
+                            was_clean: false,
+                            code: 1006,
+                            ..
+                        }
+                    ),
+                ]
+            ),
+            "{events:?}"
+        );
+        // It went: a later failure of the number isn't its.
+        assert!(!manager.borrow_mut().request_failed(5));
+    }
+
+    /// A socket whose `Open` isn't sent fails at once, as the browser's
+    /// failure would, and leaves nothing to abort: the browser never had
+    /// it.
+    #[test]
+    fn a_socket_not_sent_fails_with_nothing_to_abort() {
+        let (manager, _, _, rx, wakes) = test_manager();
+        drop(rx);
+        open(&manager, 3);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            manager.borrow_mut().take_local_events().as_slice(),
+            [(
+                3,
+                WebSocketEvent::Closed {
+                    failed: true,
+                    was_clean: false,
+                    code: 1006,
+                    ..
+                }
+            )]
+        ));
+        assert!(!manager.borrow_mut().request_failed(3));
     }
 
     #[test]

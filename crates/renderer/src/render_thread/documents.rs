@@ -38,7 +38,7 @@ use url::Url;
 use super::document_body::{BodyRead, DocumentBody, NavigationBody};
 use super::network_agent::RequestFrame;
 use super::page_agent::{FrameInfo, FrameResources};
-use super::{ActiveRoot, RenderThread, SwapPromise};
+use super::{ActiveRoot, RenderThread, ShownPopup, SwapPromise};
 use crate::document;
 use crate::frame_view::{Frame, FrameView};
 use crate::initiator::Initiator;
@@ -2897,7 +2897,7 @@ impl ActiveRoot<'_> {
     }
 
     fn owns_popup_node(&mut self, select: dom::NodeId) -> bool {
-        if self.root.popup == Some(select) {
+        if self.root.popup.is_some_and(|popup| popup.select == select) {
             return true;
         }
         let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
@@ -2915,18 +2915,27 @@ impl ActiveRoot<'_> {
     }
 
     pub(super) fn hide_popup(&mut self, select: dom::NodeId) {
-        if self.root.popup == Some(select) {
-            self.root.popup = None;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self.root.to_browser.send(RendererHostMsg::HidePopupMenu);
+        if self
+            .root
+            .popup
+            .take_if(|popup| popup.select == select)
+            .is_some()
+        {
+            self.send_hide_popup();
+        }
+    }
+
+    /// Tells the browser to close the dropdown shown, which the renderer
+    /// closed itself.
+    fn send_hide_popup(&mut self) {
+        match self.root.to_browser.send(RendererHostMsg::HidePopupMenu) {
+            // Not sent: the renderer goes, and the dropdown with it.
+            Ok(()) | Err(_) => {}
         }
     }
 
     pub(super) fn check_popup_alive(&mut self) {
-        let gone = self.root.popup.is_some_and(|select| {
+        let gone = self.root.popup.is_some_and(|ShownPopup { select, .. }| {
             self.engine.as_mut().is_none_or(|engine| {
                 !engine.dom_mut().read(|cx| {
                     cx.node_by_id(select)
@@ -2934,13 +2943,9 @@ impl ActiveRoot<'_> {
                 })
             })
         });
-        if gone && let Some(select) = self.root.popup.take() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self.root.to_browser.send(RendererHostMsg::HidePopupMenu);
-            self.close_popup(select, PopupMenuResult::Canceled { by_press: false });
+        if gone && let Some(popup) = self.root.popup.take() {
+            self.send_hide_popup();
+            self.close_popup(popup.select, PopupMenuResult::Canceled { by_press: false });
         }
     }
 
@@ -2952,7 +2957,7 @@ impl ActiveRoot<'_> {
             return;
         }
         if let Some(other) = self.root.popup.take() {
-            self.close_popup(other, canceled);
+            self.close_popup(other.select, canceled);
         }
         let menu = engine_frame(self.engine, self.root.root_frame).and_then(|(dom, frame)| {
             dom.mutate(|cx| frame.update_style_and_layout(cx));
@@ -2991,15 +2996,19 @@ impl ActiveRoot<'_> {
         });
         match menu {
             Some(menu) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self
+                let id = self.thread.scheduler.next_request_id();
+                let sent = self
                     .root
                     .to_browser
-                    .send(RendererHostMsg::ShowPopupMenu(menu));
-                self.root.popup = Some(select);
+                    .send(RendererHostMsg::ShowPopupMenu { id, menu });
+                self.root.popup = Some(ShownPopup { select, id });
+                // Not sent: it is canceled in a task of its own, as the
+                // browser's answer would come.
+                if let Err(error) = sent {
+                    self.thread
+                        .scheduler
+                        .post_not_sent(Some(self.root.token), id, error);
+                }
             }
             None => self.close_popup(select, canceled),
         }
@@ -3107,13 +3116,9 @@ impl ActiveRoot<'_> {
                 button: dom_api::MouseButton::Primary,
                 ..
             }
-        ) && let Some(select) = self.root.popup.take()
+        ) && let Some(ShownPopup { select, .. }) = self.root.popup.take()
         {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self.root.to_browser.send(RendererHostMsg::HidePopupMenu);
+            self.send_hide_popup();
             self.close_popup(select, PopupMenuResult::Canceled { by_press: true });
             self.root.popup_closed_by_press = Some(select);
         }
@@ -6954,17 +6959,28 @@ impl dom_api::StorageHost for RendererStorageHost {
 /// Process-level outbound IndexedDB request sink installed once per engine.
 pub(super) struct RendererIndexedDbSink {
     pub(super) to_browser: BrowserSender,
+    pub(super) scheduler: std::sync::Arc<crate::task_queue::MainThreadScheduler>,
 }
 
 impl dom_api::IndexedDbSink for RendererIndexedDbSink {
+    /// A request that isn't sent fails, after the tasks posted before, as
+    /// one the browser said failed would; a transaction's step that isn't
+    /// sent fails the transaction, and the browser, which waits on the
+    /// step, is told to let it go.
     fn send(&self, mut request: protocol::indexed_db::IdbHostRequest, blobs: Vec<dom::BlobData>) {
         let guards = crate::blob::encode_idb_request_blobs(&mut request, &blobs);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_browser.send(RendererHostMsg::IndexedDb(request));
+        let failed = crate::blob::idb_not_sent(&request);
+        let sent = self.to_browser.send(RendererHostMsg::IndexedDb(request));
         drop(guards);
+        if let (Err(error), Some(failed)) = (sent, failed) {
+            if let Some(abort) = failed.abort_request()
+                && let Err(error) = self.to_browser.send(RendererHostMsg::IndexedDb(abort))
+            {
+                // Gone, there is nothing to let go; an abort is short.
+                tracing::debug!(?error, "an IndexedDB abort was not sent");
+            }
+            self.scheduler.post_not_sent(None, failed.id, error);
+        }
     }
 }
 

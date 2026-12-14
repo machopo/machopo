@@ -1794,14 +1794,6 @@ impl RenderProcessHost {
         log_unsent(self.to_renderer.send(None, msg), "process message");
     }
 
-    /// Sends a local-root-scoped message (`Some(local_root)`) to the renderer.
-    pub(crate) fn send_to_root(&self, local_root: LocalFrameToken, msg: RendererMsg) {
-        log_unsent(
-            self.to_renderer.send(Some(local_root), msg),
-            "local-root message",
-        );
-    }
-
     /// Clones the non-blocking [`RendererSender`] for this host.
     pub(crate) fn sender(&self) -> RendererSender {
         self.to_renderer.clone()
@@ -3048,10 +3040,23 @@ impl IoThreadHost {
     /// What answers the renderer's main thread's request `request_id`
     /// once, or tells it the request failed.
     fn responder(&self, request_id: u64) -> Responder<RendererSender> {
+        self.responder_of(request_id, None)
+    }
+
+    /// What answers request `request_id` of `worker`'s thread (the main
+    /// thread's, if none) once, or tells that thread the request failed.
+    fn responder_of(
+        &self,
+        request_id: u64,
+        worker: Option<WorkerToken>,
+    ) -> Responder<RendererSender> {
         Responder::new(
             self.to_renderer.clone(),
             request_id,
-            RequestRoute::default(),
+            RequestRoute {
+                local_root: None,
+                worker,
+            },
         )
     }
 
@@ -3809,6 +3814,10 @@ impl IoThreadHost {
             }
             IdbSource::Worker(token) => (IdbScopeKey::Worker(token), 0, Some(token), 0),
         };
+        // Dropped unanswered (a bad request), it tells the context that
+        // asked that its request failed.
+        let answer =
+            crate::indexed_db::IdbAnswer::of(&request, worker, scope_id, &self.to_renderer);
 
         let storage_key = {
             let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3825,12 +3834,7 @@ impl IoThreadHost {
             if let Some(WorkerToken::Shared(_)) = worker {
                 self.idb_scopes.remove(&scope_key);
             }
-            crate::indexed_db::IndexedDbHost::abort_stale_request(
-                &request,
-                worker,
-                scope_id,
-                &self.to_renderer,
-            );
+            crate::indexed_db::IndexedDbHost::abort_stale_request(&request, answer);
             return;
         };
 
@@ -3847,12 +3851,7 @@ impl IoThreadHost {
                 scope_id,
                 self.to_renderer.clone(),
             ) else {
-                crate::indexed_db::IndexedDbHost::abort_stale_request(
-                    &request,
-                    worker,
-                    scope_id,
-                    &self.to_renderer,
-                );
+                crate::indexed_db::IndexedDbHost::abort_stale_request(&request, answer);
                 return;
             };
             self.idb_scopes.insert(scope_key, (expected_loader, fresh));
@@ -3871,13 +3870,8 @@ impl IoThreadHost {
             }
         };
 
-        self.indexed_db.dispatch(
-            client,
-            storage_key,
-            request,
-            staged_blobs,
-            &(worker, scope_id, &self.to_renderer),
-        );
+        self.indexed_db
+            .dispatch(client, storage_key, request, staged_blobs, answer);
     }
 
     fn handle_websocket(&self, request: protocol::websocket::WebSocketHostRequest) {
@@ -3927,9 +3921,12 @@ impl IoThreadHost {
                         Err(BadMessageReason::UnknownLoader)
                     }
                 };
+                // Dropped unanswered (a bad request), it tells the thread
+                // that opened the socket that it failed.
+                let answer = self.responder_of(socket_id, worker);
                 match authorized {
                     Ok(None) => {
-                        crate::websocket::send_failed_closed(&self.to_renderer, worker, socket_id);
+                        crate::websocket::answer_failed(answer, worker);
                         Ok(())
                     }
                     Ok(Some((origin, trusted))) => {
@@ -3940,8 +3937,7 @@ impl IoThreadHost {
                             .map(|parsed| parsed.origin());
                         self.websockets.open(
                             &self.network,
-                            &self.to_renderer,
-                            socket_id,
+                            answer,
                             worker,
                             &url,
                             protocols,
@@ -4055,62 +4051,31 @@ impl IoThreadHost {
                 offset,
                 len,
             } => {
+                // Dropped unanswered (a bad request), it tells the thread
+                // that reads that the read failed.
+                let answer = self.responder_of(request_id, worker);
+                let started = |result, pipe| {
+                    move |request_id| RendererMsg::Blob {
+                        worker,
+                        event: BlobClientEvent::ReadStarted {
+                            request_id,
+                            result,
+                            pipe,
+                        },
+                    }
+                };
                 if let Some(token) = worker {
                     let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
                     if lookup_worker(&loaders, &self.workers, token).is_none() {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "legacy unhandled send result"
-                        )]
-                        let _ = self.to_renderer.send(
-                            None,
-                            RendererMsg::Blob {
-                                worker: Some(token),
-                                event: BlobClientEvent::ReadStarted {
-                                    request_id,
-                                    result: Err(BlobError::ShuttingDown),
-                                    pipe: None,
-                                },
-                            },
-                        );
+                        answer.respond(started(Err(BlobError::ShuttingDown), None));
                         return;
                     }
                 }
                 match self.blobs.read_range_for_renderer(rid, id, offset, len) {
                     Ok(stream) => {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "legacy unhandled send result"
-                        )]
-                        let _ = self.to_renderer.send(
-                            None,
-                            RendererMsg::Blob {
-                                worker,
-                                event: BlobClientEvent::ReadStarted {
-                                    request_id,
-                                    result: Ok(stream.expected_len),
-                                    pipe: Some(stream.consumer),
-                                },
-                            },
-                        );
+                        answer.respond(started(Ok(stream.expected_len), Some(stream.consumer)));
                     }
-                    Err(ReadError::Blob(err)) => {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "legacy unhandled send result"
-                        )]
-                        let _ = self.to_renderer.send(
-                            None,
-                            RendererMsg::Blob {
-                                worker,
-                                event: BlobClientEvent::ReadStarted {
-                                    request_id,
-                                    result: Err(err),
-                                    pipe: None,
-                                },
-                            },
-                        );
-                    }
+                    Err(ReadError::Blob(err)) => answer.respond(started(Err(err), None)),
                     Err(ReadError::Capability(_)) => {
                         (self.forward)(Err(BadMessageReason::InvalidBlobRequest));
                     }
@@ -4126,27 +4091,21 @@ impl IoThreadHost {
                 worker,
                 name,
             } => {
+                let answer = self.responder_of(request_id, worker);
                 if !self.web_tests {
                     (self.forward)(Err(BadMessageReason::InvalidBlobRequest));
                     return;
                 }
+                let acquired = |result| {
+                    move |request_id| RendererMsg::Blob {
+                        worker,
+                        event: BlobClientEvent::TestBlobAcquired { request_id, result },
+                    }
+                };
                 if let Some(token) = worker {
                     let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
                     if lookup_worker(&loaders, &self.workers, token).is_none() {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "legacy unhandled send result"
-                        )]
-                        let _ = self.to_renderer.send(
-                            None,
-                            RendererMsg::Blob {
-                                worker: Some(token),
-                                event: BlobClientEvent::TestBlobAcquired {
-                                    request_id,
-                                    result: None,
-                                },
-                            },
-                        );
+                        answer.respond(acquired(None));
                         return;
                     }
                 }
@@ -4157,17 +4116,7 @@ impl IoThreadHost {
                         .ok()
                         .map(|wire_id| (wire_id, size, fixture.mime_type))
                 });
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.to_renderer.send(
-                    None,
-                    RendererMsg::Blob {
-                        worker,
-                        event: BlobClientEvent::TestBlobAcquired { request_id, result },
-                    },
-                );
+                answer.respond(acquired(result));
             }
         }
     }
@@ -5376,7 +5325,8 @@ pub(crate) mod tests {
         assert!(renderer.drain_browser_messages_for_testing().is_empty());
         assert!(forwarded.try_recv().is_err());
 
-        // Reading or dropping an ungranted blob reports `BadMessageReason::InvalidBlobRequest`.
+        // Reading or dropping an ungranted blob reports `BadMessageReason::InvalidBlobRequest`;
+        // the read, let go of unanswered, is told it failed.
         host.on_message(routed(RendererHostMsg::Blob(BlobHostRequest::Read {
             request_id: 13,
             worker: None,
@@ -5388,6 +5338,39 @@ pub(crate) mod tests {
             forwarded.try_recv().ok().and_then(Result::err),
             Some(BadMessageReason::InvalidBlobRequest)
         );
+        let sent = renderer.drain_browser_messages_for_testing();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [(
+                    None,
+                    RendererMsg::RequestFailed {
+                        id: 13,
+                        worker: None,
+                        reason: protocol::request::RequestFailure::Dropped,
+                    }
+                )]
+            ),
+            "{sent:?}"
+        );
+        // A known worker's is told on that worker's thread: none of it
+        // reaches the main thread, where nothing waits for it.
+        let owner = host.loaders.lock().unwrap().params[&1].clone();
+        let known = WorkerToken::Dedicated(DedicatedWorkerToken([14; 16]));
+        host.workers
+            .insert(known, Worker::for_child(1, &owner, false, false, None));
+        host.on_message(routed(RendererHostMsg::Blob(BlobHostRequest::Read {
+            request_id: 14,
+            worker: Some(known),
+            id: WireBlobId::Host(777_777),
+            offset: 0,
+            len: 5,
+        })));
+        assert_eq!(
+            forwarded.try_recv().ok().and_then(Result::err),
+            Some(BadMessageReason::InvalidBlobRequest)
+        );
+        assert!(renderer.drain_browser_messages_for_testing().is_empty());
         host.on_message(routed(RendererHostMsg::Blob(BlobHostRequest::Drop {
             id: WireBlobId::Host(777_777),
         })));
@@ -5415,8 +5398,9 @@ pub(crate) mod tests {
         use protocol::renderer::BeginNavigationKind;
         use protocol::{FrameToken, LocalFrameToken};
 
-        let (mut host, forwarded, _renderer) = io_thread_host();
-        // `web_tests` defaults to false: `AcquireTestBlob` is a bad message.
+        let (mut host, forwarded, renderer) = io_thread_host();
+        // `web_tests` defaults to false: `AcquireTestBlob` is a bad message,
+        // and the request is told it failed.
         host.on_message(routed(RendererHostMsg::Blob(
             BlobHostRequest::AcquireTestBlob {
                 request_id: 1,
@@ -5427,6 +5411,21 @@ pub(crate) mod tests {
         assert_eq!(
             forwarded.try_recv().ok().and_then(Result::err),
             Some(BadMessageReason::InvalidBlobRequest)
+        );
+        let sent = renderer.drain_browser_messages_for_testing();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [(
+                    None,
+                    RendererMsg::RequestFailed {
+                        id: 1,
+                        worker: None,
+                        ..
+                    }
+                )]
+            ),
+            "{sent:?}"
         );
 
         // Forged `resolved_token` on navigation `PostData` is rejected on the IO thread.

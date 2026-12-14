@@ -2487,6 +2487,24 @@ impl ScriptEngine for V8Engine {
         self.state().caches.indexed_db.sink = Some(sink);
     }
 
+    fn set_indexed_db_ids(&mut self, ids: dom_api::IndexedDbIds) {
+        self.state().caches.indexed_db.ids = Some(ids);
+    }
+
+    fn indexed_db_request_failure(
+        &mut self,
+        id: u64,
+    ) -> Option<(u64, protocol::indexed_db::IdbClientEvent)> {
+        let state = self.state();
+        let scopes = &state.caches.indexed_db.scopes;
+        state.dom.read(|cx| {
+            scopes.iter().find_map(|(&scope_id, context)| {
+                dom_api::indexed_db_request_failure(cx, context.get(cx.gc), id)
+                    .map(|event| (scope_id, event))
+            })
+        })
+    }
+
     fn indexed_db_event(&mut self, scope_id: u64, event: dom_api::AdoptedIdbEvent) {
         let frames = self.frames_as_made();
         let target = self.state().dom.read(|cx| {
@@ -2990,14 +3008,16 @@ fn create_test_remote_blob(
     let global_resolver = v8::Global::new(scope, resolver);
     let started = if let Some(state) = bindings::isolate_state_mut::<State>(scope) {
         let blobs = &mut state.caches.blob_reads;
-        if blobs.sink.is_some() {
-            let id = blobs.next_id();
+        // Numbered by what asks (the renderer's count of requests): the
+        // answer, or that the request failed, comes with it.
+        if let Some(id) = blobs
+            .sink
+            .as_deref()
+            .and_then(|sink| sink.acquire_test_blob(&name))
+        {
             blobs
                 .pending_test_blobs
                 .insert(id, (context, global_resolver));
-            if let Some(sink) = blobs.sink.as_deref() {
-                sink.acquire_test_blob(id, &name);
-            }
             Ok(())
         } else {
             Err(global_resolver)

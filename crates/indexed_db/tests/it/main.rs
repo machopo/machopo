@@ -30,6 +30,8 @@ use protocol::indexed_db::{
 use site::StorageKey;
 use url::Url;
 
+mod replies;
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TempDir(PathBuf);
@@ -87,7 +89,7 @@ fn open_and_upgrade(
     on_upgrade: impl FnOnce(&mut IndexedDbEngine, TransactionId, &mut Vec<TargetedEvent>),
 ) -> (ConnectionId, IdbDatabaseMetadata) {
     let mut events = Vec::new();
-    engine.open_database(client, RequestId(req_id), sk, name, version, &mut events);
+    engine.open_database(client, req_id, sk, name, version, &mut events);
     assert_eq!(events.len(), 1, "expected UpgradeNeeded, got {events:?}");
     let (conn_id, tx_id) = match &events[0].event {
         IdbEvent::UpgradeNeeded {
@@ -133,7 +135,7 @@ fn run_op(
     op: TxOp,
 ) -> Result<TxOpResult, IdbError> {
     let mut events = Vec::new();
-    engine.submit_op(client, tx_id, RequestId(req_id), op, &mut events);
+    engine.submit_op(client, tx_id, req_id, op, &mut events);
     assert_eq!(events.len(), 1, "expected single OpResult, got {events:?}");
     match events.pop().unwrap().event {
         IdbEvent::OpResult {
@@ -169,22 +171,16 @@ fn opaque_storage_key_rejected_with_security_error() {
     let client = ClientId(1);
     let mut events = Vec::new();
 
-    engine.databases(client, RequestId(1), &opaque, &mut events);
-    engine.open_database(
-        client,
-        RequestId(2),
-        &opaque,
-        s("app"),
-        Some(1),
-        &mut events,
-    );
-    engine.delete_database(client, RequestId(3), &opaque, s("app"), &mut events);
+    engine.databases(client, 1, &opaque, &mut events);
+    engine.open_database(client, 2, &opaque, s("app"), Some(1), &mut events);
+    engine.delete_database(client, 3, &opaque, s("app"), &mut events);
 
     assert_eq!(
         events,
         vec![
             TargetedEvent {
                 client,
+                reply: Some(1),
                 event: IdbEvent::DatabasesResult {
                     request_id: RequestId(1),
                     result: Err(IdbError::Security),
@@ -192,6 +188,7 @@ fn opaque_storage_key_rejected_with_security_error() {
             },
             TargetedEvent {
                 client,
+                reply: Some(2),
                 event: IdbEvent::OpenError {
                     request_id: RequestId(2),
                     error: IdbError::Security,
@@ -199,6 +196,7 @@ fn opaque_storage_key_rejected_with_security_error() {
             },
             TargetedEvent {
                 client,
+                reply: Some(3),
                 event: IdbEvent::DeleteError {
                     request_id: RequestId(3),
                     error: IdbError::Security,
@@ -215,10 +213,10 @@ fn version_validation_and_mismatch() {
     let client = ClientId(1);
     let mut events = Vec::new();
 
-    engine.open_database(client, RequestId(1), &sk, s("db"), Some(0), &mut events);
+    engine.open_database(client, 1, &sk, s("db"), Some(0), &mut events);
     engine.open_database(
         client,
-        RequestId(2),
+        2,
         &sk,
         s("db"),
         Some(MAX_DB_VERSION + 1),
@@ -243,7 +241,7 @@ fn version_validation_and_mismatch() {
     assert_eq!(meta.version, 3);
 
     events.clear();
-    engine.open_database(client, RequestId(4), &sk, s("db"), Some(2), &mut events);
+    engine.open_database(client, 4, &sk, s("db"), Some(2), &mut events);
     assert_eq!(
         events[0].event,
         IdbEvent::OpenError {
@@ -253,8 +251,8 @@ fn version_validation_and_mismatch() {
     );
 
     events.clear();
-    engine.open_database(client, RequestId(5), &sk, s("db"), None, &mut events);
-    engine.open_database(client, RequestId(6), &sk, s("db"), Some(3), &mut events);
+    engine.open_database(client, 5, &sk, s("db"), None, &mut events);
+    engine.open_database(client, 6, &sk, s("db"), Some(3), &mut events);
     assert!(matches!(events[0].event, IdbEvent::OpenSuccess { .. }));
     assert!(matches!(events[1].event, IdbEvent::OpenSuccess { .. }));
 }
@@ -487,7 +485,7 @@ fn schema_lifecycle_and_utf16_name_ordering() {
         engine.close_connection(client, c, &mut ev);
     }
     let mut ev = Vec::new();
-    engine.databases(client, RequestId(200), &sk, &mut ev);
+    engine.databases(client, 200, &sk, &mut ev);
     let IdbEvent::DatabasesResult {
         result: Ok(list), ..
     } = &ev[0].event
@@ -515,14 +513,7 @@ fn versionchange_abort_and_close_during_upgrade() {
     let mut events = Vec::new();
 
     // Abort initial open (old_version == 0): file must be deleted and absent from databases().
-    engine.open_database(
-        client,
-        RequestId(1),
-        &sk,
-        s("ephemeral"),
-        Some(2),
-        &mut events,
-    );
+    engine.open_database(client, 1, &sk, s("ephemeral"), Some(2), &mut events);
     let IdbEvent::UpgradeNeeded {
         transaction_id: tx1,
         ..
@@ -545,7 +536,7 @@ fn versionchange_abort_and_close_during_upgrade() {
     .unwrap();
     // Uncommitted new DB must not appear in `databases()`.
     events.clear();
-    engine.databases(client, RequestId(3), &sk, &mut events);
+    engine.databases(client, 3, &sk, &mut events);
     assert_eq!(
         events[0].event,
         IdbEvent::DatabasesResult {
@@ -560,6 +551,7 @@ fn versionchange_abort_and_close_during_upgrade() {
         vec![
             TargetedEvent {
                 client,
+                reply: None,
                 event: IdbEvent::TransactionAbort {
                     transaction_id: tx1,
                     error: IdbError::Abort,
@@ -567,6 +559,7 @@ fn versionchange_abort_and_close_during_upgrade() {
             },
             TargetedEvent {
                 client,
+                reply: Some(1),
                 event: IdbEvent::OpenError {
                     request_id: RequestId(1),
                     error: IdbError::Abort,
@@ -625,7 +618,7 @@ fn versionchange_abort_and_close_during_upgrade() {
     engine.close_connection(client, c1, &mut events);
 
     events.clear();
-    engine.open_database(client, RequestId(20), &sk, s("keep"), Some(2), &mut events);
+    engine.open_database(client, 20, &sk, s("keep"), Some(2), &mut events);
     let IdbEvent::UpgradeNeeded {
         transaction_id: tx2,
         ..
@@ -663,7 +656,7 @@ fn versionchange_abort_and_close_during_upgrade() {
     );
 
     events.clear();
-    engine.open_database(client, RequestId(30), &sk, s("keep"), None, &mut events);
+    engine.open_database(client, 30, &sk, s("keep"), None, &mut events);
     let IdbEvent::OpenSuccess {
         connection_id: c2,
         metadata,
@@ -679,7 +672,7 @@ fn versionchange_abort_and_close_during_upgrade() {
     engine.begin_transaction(
         client,
         c2,
-        TransactionId(1),
+        1,
         IdbTransactionMode::ReadOnly,
         vec![store_id],
         &mut events,
@@ -704,7 +697,7 @@ fn versionchange_abort_and_close_during_upgrade() {
 
     // Closing the connection inside onupgradeneeded still commits v3, then returns OpenError(Abort).
     events.clear();
-    engine.open_database(client, RequestId(40), &sk, s("keep"), Some(3), &mut events);
+    engine.open_database(client, 40, &sk, s("keep"), Some(3), &mut events);
     let IdbEvent::UpgradeNeeded {
         connection_id: c3,
         transaction_id: tx3,
@@ -722,12 +715,14 @@ fn versionchange_abort_and_close_during_upgrade() {
         vec![
             TargetedEvent {
                 client,
+                reply: None,
                 event: IdbEvent::TransactionComplete {
                     transaction_id: tx3,
                 },
             },
             TargetedEvent {
                 client,
+                reply: Some(40),
                 event: IdbEvent::OpenError {
                     request_id: RequestId(40),
                     error: IdbError::Abort,
@@ -736,7 +731,7 @@ fn versionchange_abort_and_close_during_upgrade() {
         ]
     );
     events.clear();
-    engine.databases(client, RequestId(41), &sk, &mut events);
+    engine.databases(client, 41, &sk, &mut events);
     assert_eq!(
         events[0].event,
         IdbEvent::DatabasesResult {
@@ -804,7 +799,7 @@ fn crud_autoincrement_and_savepoint_rollback() {
     engine.begin_transaction(
         client,
         conn,
-        tx,
+        tx.0,
         IdbTransactionMode::ReadWrite,
         vec![auto_store, manual_store],
         &mut ev,
@@ -1327,7 +1322,7 @@ fn indexes_unique_multientry_backfill_and_savepoint() {
     engine.begin_transaction(
         client,
         conn,
-        tx,
+        tx.0,
         IdbTransactionMode::ReadWrite,
         vec![store_id],
         &mut ev,
@@ -1632,7 +1627,7 @@ fn cursors_four_directions_continue_primary_key_and_live_mutation() {
     engine.begin_transaction(
         client,
         conn,
-        tx,
+        tx.0,
         IdbTransactionMode::ReadWrite,
         vec![store_id],
         &mut ev,
@@ -1983,7 +1978,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
     engine.begin_transaction(
         c1_client,
         conn,
-        ro1,
+        ro1.0,
         IdbTransactionMode::ReadOnly,
         vec![store_a],
         &mut ev,
@@ -1991,7 +1986,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
     engine.begin_transaction(
         c1_client,
         conn,
-        ro2,
+        ro2.0,
         IdbTransactionMode::ReadOnly,
         vec![store_a],
         &mut ev,
@@ -2029,7 +2024,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
     engine.begin_transaction(
         c1_client,
         conn,
-        rw3,
+        rw3.0,
         IdbTransactionMode::ReadWrite,
         vec![store_a],
         &mut ev,
@@ -2037,7 +2032,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
     engine.begin_transaction(
         c1_client,
         conn,
-        ro4,
+        ro4.0,
         IdbTransactionMode::ReadOnly,
         vec![store_a],
         &mut ev,
@@ -2045,7 +2040,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
     engine.submit_op(
         c1_client,
         ro4,
-        RequestId(13),
+        13,
         TxOp::Get {
             source: QuerySource::ObjectStore { store_id: store_a },
             range: IdbKeyRange::only(k_num(1.0)),
@@ -2055,7 +2050,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
     engine.submit_op(
         c1_client,
         rw3,
-        RequestId(12),
+        12,
         TxOp::Put {
             store_id: store_a,
             record: RecordInput {
@@ -2114,6 +2109,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
         ev,
         vec![TargetedEvent {
             client: c1_client,
+            reply: Some(ro1.0),
             event: IdbEvent::TransactionComplete {
                 transaction_id: ro1
             },
@@ -2167,7 +2163,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
     engine.begin_transaction(
         c1_client,
         conn,
-        w1,
+        w1.0,
         IdbTransactionMode::ReadWrite,
         vec![store_a],
         &mut ev,
@@ -2175,7 +2171,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
     engine.begin_transaction(
         c1_client,
         conn,
-        w2,
+        w2.0,
         IdbTransactionMode::ReadWrite,
         vec![store_a],
         &mut ev,
@@ -2183,7 +2179,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
     engine.submit_op(
         c1_client,
         w2,
-        RequestId(22),
+        22,
         TxOp::Count {
             source: QuerySource::ObjectStore { store_id: store_a },
             range: IdbKeyRange::unbounded(),
@@ -2197,6 +2193,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
         vec![
             TargetedEvent {
                 client: c1_client,
+                reply: Some(22),
                 event: IdbEvent::OpResult {
                     transaction_id: w2,
                     request_id: RequestId(22),
@@ -2205,6 +2202,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
             },
             TargetedEvent {
                 client: c1_client,
+                reply: Some(w2.0),
                 event: IdbEvent::TransactionAbort {
                     transaction_id: w2,
                     error: IdbError::Abort,
@@ -2236,7 +2234,7 @@ fn connection_queue_versionchange_ack_blocked_and_delete() {
     let mut ev = Vec::new();
 
     // Deleting a non-existent database succeeds with old_version 0 and touches nothing on disk.
-    engine.delete_database(c1, RequestId(1), &sk, s("missing"), &mut ev);
+    engine.delete_database(c1, 1, &sk, s("missing"), &mut ev);
     assert_eq!(
         ev[0].event,
         IdbEvent::DeleteSuccess {
@@ -2249,11 +2247,12 @@ fn connection_queue_versionchange_ack_blocked_and_delete() {
     // Case A: closing in response to VersionChange before ack avoids firing Blocked.
     let (conn1, _) = open_and_upgrade(&mut engine, c1, &sk, s("shared"), Some(1), 2, |_, _, _| {});
     ev.clear();
-    engine.open_database(c2, RequestId(3), &sk, s("shared"), Some(2), &mut ev);
+    engine.open_database(c2, 3, &sk, s("shared"), Some(2), &mut ev);
     assert_eq!(
         ev,
         vec![TargetedEvent {
             client: c1,
+            reply: None,
             event: IdbEvent::VersionChange {
                 connection_id: conn1,
                 request_id: RequestId(3),
@@ -2280,8 +2279,8 @@ fn connection_queue_versionchange_ack_blocked_and_delete() {
 
     // Case B: ack without closing emits Blocked once; queued open(v2) fails with Version after v3.
     ev.clear();
-    engine.open_database(c1, RequestId(4), &sk, s("shared"), Some(3), &mut ev);
-    engine.open_database(c1, RequestId(5), &sk, s("shared"), Some(2), &mut ev);
+    engine.open_database(c1, 4, &sk, s("shared"), Some(3), &mut ev);
+    engine.open_database(c1, 5, &sk, s("shared"), Some(2), &mut ev);
     assert!(
         matches!(ev[0].event, IdbEvent::VersionChange { connection_id, .. } if connection_id == conn2)
     );
@@ -2291,6 +2290,7 @@ fn connection_queue_versionchange_ack_blocked_and_delete() {
         ev,
         vec![TargetedEvent {
             client: c1,
+            reply: None,
             event: IdbEvent::Blocked {
                 request_id: RequestId(4),
                 old_version: 2,
@@ -2326,7 +2326,7 @@ fn connection_queue_versionchange_ack_blocked_and_delete() {
 
     // delete_database waits for conn3, emits VersionChange(3 -> None), Blocked, then deletes file.
     ev.clear();
-    engine.delete_database(c2, RequestId(6), &sk, s("shared"), &mut ev);
+    engine.delete_database(c2, 6, &sk, s("shared"), &mut ev);
     assert_eq!(
         ev[0].event,
         IdbEvent::VersionChange {
@@ -2389,7 +2389,7 @@ fn forget_client_aborts_uncommitted_write_and_unblocks_waiter() {
     engine.begin_transaction(
         c1,
         conn1,
-        TransactionId(1),
+        1,
         IdbTransactionMode::ReadWrite,
         vec![store_id],
         &mut ev,
@@ -2411,7 +2411,7 @@ fn forget_client_aborts_uncommitted_write_and_unblocks_waiter() {
         },
     )
     .unwrap();
-    engine.open_database(c2, RequestId(4), &sk, s("live"), Some(2), &mut ev);
+    engine.open_database(c2, 4, &sk, s("live"), Some(2), &mut ev);
     ev.clear();
 
     engine.forget_client(c1, &mut ev);
@@ -2516,7 +2516,7 @@ fn persistence_catalog_rebuild_corrupt_recovery_newer_schema_and_lru() {
     {
         let mut engine = IndexedDbEngine::new(Some(tmp.path()), 2);
         let mut ev = Vec::new();
-        engine.databases(client, RequestId(1), &sk_a, &mut ev);
+        engine.databases(client, 1, &sk_a, &mut ev);
         let IdbEvent::DatabasesResult {
             result: Ok(list), ..
         } = &ev[0].event
@@ -2528,7 +2528,7 @@ fn persistence_catalog_rebuild_corrupt_recovery_newer_schema_and_lru() {
 
         // Reopen an evicted database (`db1`) and confirm persisted row.
         ev.clear();
-        engine.open_database(client, RequestId(2), &sk_a, s("db1"), None, &mut ev);
+        engine.open_database(client, 2, &sk_a, s("db1"), None, &mut ev);
         let IdbEvent::OpenSuccess {
             connection_id: c,
             metadata,
@@ -2542,7 +2542,7 @@ fn persistence_catalog_rebuild_corrupt_recovery_newer_schema_and_lru() {
         engine.begin_transaction(
             client,
             c,
-            TransactionId(1),
+            1,
             IdbTransactionMode::ReadOnly,
             vec![store_id],
             &mut ev,
@@ -2591,7 +2591,7 @@ fn persistence_catalog_rebuild_corrupt_recovery_newer_schema_and_lru() {
     {
         let mut engine = IndexedDbEngine::new(Some(tmp.path()), 2);
         let mut ev = Vec::new();
-        engine.open_database(client, RequestId(1), &sk_b, s("db1"), Some(1), &mut ev);
+        engine.open_database(client, 1, &sk_b, s("db1"), Some(1), &mut ev);
         assert!(matches!(
             ev[0].event,
             IdbEvent::UpgradeNeeded {
@@ -2604,13 +2604,13 @@ fn persistence_catalog_rebuild_corrupt_recovery_newer_schema_and_lru() {
 
         // Opening `db2` reconciles stale catalog version 99 back to committed version 1.
         ev.clear();
-        engine.open_database(client, RequestId(2), &sk_a, s("db2"), None, &mut ev);
+        engine.open_database(client, 2, &sk_a, s("db2"), None, &mut ev);
         assert!(matches!(
             &ev[0].event,
             IdbEvent::OpenSuccess { metadata, .. } if metadata.version == 1
         ));
         ev.clear();
-        engine.databases(client, RequestId(3), &sk_a, &mut ev);
+        engine.databases(client, 3, &sk_a, &mut ev);
         let IdbEvent::DatabasesResult {
             result: Ok(list), ..
         } = &ev[0].event
@@ -2636,7 +2636,7 @@ fn persistence_catalog_rebuild_corrupt_recovery_newer_schema_and_lru() {
     }
     let mut engine = IndexedDbEngine::new(Some(tmp.path()), 2);
     let mut ev = Vec::new();
-    engine.open_database(client, RequestId(1), &sk_a, s("db3"), None, &mut ev);
+    engine.open_database(client, 1, &sk_a, s("db3"), None, &mut ev);
     assert!(matches!(
         ev[0].event,
         IdbEvent::OpenError {
@@ -2657,7 +2657,7 @@ fn in_memory_engine_never_evicts_committed_database() {
     let mut ev = Vec::new();
     engine.close_connection(client, c, &mut ev);
     assert_eq!(engine.open_store_count(), 1);
-    engine.databases(client, RequestId(2), &sk, &mut ev);
+    engine.databases(client, 2, &sk, &mut ev);
     assert_eq!(
         ev[0].event,
         IdbEvent::DatabasesResult {
@@ -2676,14 +2676,14 @@ fn context_background_thread_roundtrip_and_shutdown() {
     let sink = Arc::clone(&log);
     let ctx = IndexedDbContext::new(
         None,
-        Arc::new(move |client, event| {
+        Arc::new(move |client, event, _| {
             sink.lock().unwrap().push((client, event));
         }),
     );
     let sk = origin_key("https://ctx.example");
     let client = ClientId(7);
 
-    ctx.open_database(client, RequestId(1), sk.clone(), s("bg"), Some(1));
+    ctx.open_database(client, 1, sk.clone(), s("bg"), Some(1));
     assert!(ctx.flush());
     let tx_id = {
         let guard = log.lock().unwrap();
@@ -2693,7 +2693,7 @@ fn context_background_thread_roundtrip_and_shutdown() {
         }
     };
     ctx.commit_transaction(client, tx_id);
-    ctx.databases(client, RequestId(2), sk);
+    ctx.databases(client, 2, sk);
     assert!(ctx.flush());
     {
         let guard = log.lock().unwrap();
@@ -2719,7 +2719,7 @@ fn stale_index_id_generated_placeholders_backfill_barrier_and_cursor_cap() {
     let client = ClientId(1);
     let mut events = Vec::new();
 
-    engine.open_database(client, RequestId(1), &sk, s("s4"), Some(1), &mut events);
+    engine.open_database(client, 1, &sk, s("s4"), Some(1), &mut events);
     let IdbEvent::UpgradeNeeded {
         connection_id: conn,
         transaction_id: tx,
@@ -2946,7 +2946,7 @@ fn stale_index_id_generated_placeholders_backfill_barrier_and_cursor_cap() {
     engine.submit_op(
         client,
         tx,
-        RequestId(14),
+        14,
         TxOp::GetKey {
             source: QuerySource::Index {
                 store_id: 1,
@@ -2964,7 +2964,7 @@ fn stale_index_id_generated_placeholders_backfill_barrier_and_cursor_cap() {
     engine.submit_op(
         client,
         tx,
-        RequestId(0),
+        0,
         TxOp::PopulateIndex {
             store_id: 1,
             index_id: 4,
@@ -2995,7 +2995,7 @@ fn stale_index_id_generated_placeholders_backfill_barrier_and_cursor_cap() {
     engine.begin_transaction(
         client,
         conn,
-        rtx,
+        rtx.0,
         IdbTransactionMode::ReadOnly,
         vec![1],
         &mut events,
@@ -3037,7 +3037,7 @@ fn stale_index_id_generated_placeholders_backfill_barrier_and_cursor_cap() {
     engine.commit_transaction(client, rtx, &mut events);
     engine.close_connection(client, conn, &mut events);
     events.clear();
-    engine.open_database(client, RequestId(50), &sk, s("s4"), Some(2), &mut events);
+    engine.open_database(client, 50, &sk, s("s4"), Some(2), &mut events);
     let IdbEvent::UpgradeNeeded {
         transaction_id: tx2,
         ..
@@ -3090,7 +3090,7 @@ fn stale_index_id_generated_placeholders_backfill_barrier_and_cursor_cap() {
     engine.submit_op(
         client,
         tx2,
-        RequestId(0),
+        0,
         TxOp::PopulateIndex {
             store_id: 1,
             index_id: 5,
@@ -3253,7 +3253,7 @@ fn schema_v1_catalog_rebuild_and_v2_migration_preserve_existing_records() {
     let mut engine = IndexedDbEngine::new(Some(dir.clone()), 0);
     let mut events = Vec::new();
     // Catalog rebuild with no Catalog file present must retain schema v1 databases.
-    engine.databases(client, RequestId(1), &sk, &mut events);
+    engine.databases(client, 1, &sk, &mut events);
     assert_eq!(
         events[0].event,
         IdbEvent::DatabasesResult {
@@ -3267,7 +3267,7 @@ fn schema_v1_catalog_rebuild_and_v2_migration_preserve_existing_records() {
 
     // Opening migrates v1 -> v2 in place and keeps pre-existing records intact.
     events.clear();
-    engine.open_database(client, RequestId(2), &sk, db_name, Some(1), &mut events);
+    engine.open_database(client, 2, &sk, db_name, Some(1), &mut events);
     let IdbEvent::OpenSuccess {
         connection_id: conn,
         ..
@@ -3280,7 +3280,7 @@ fn schema_v1_catalog_rebuild_and_v2_migration_preserve_existing_records() {
     engine.begin_transaction(
         client,
         conn,
-        tx,
+        tx.0,
         IdbTransactionMode::ReadWrite,
         vec![1],
         &mut events,
@@ -3528,7 +3528,7 @@ fn schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory() 
         engine.begin_transaction(
             client,
             conn,
-            tx,
+            tx.0,
             IdbTransactionMode::ReadWrite,
             vec![1, 2],
             &mut events,
@@ -3658,7 +3658,7 @@ fn schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory() 
         engine.begin_transaction(
             client,
             conn,
-            tx_abort,
+            tx_abort.0,
             IdbTransactionMode::ReadWrite,
             vec![1],
             &mut events,
@@ -3736,7 +3736,7 @@ fn schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory() 
         engine.begin_transaction(
             client,
             conn,
-            tx_after,
+            tx_after.0,
             IdbTransactionMode::ReadWrite,
             vec![1],
             &mut events,
@@ -3809,7 +3809,7 @@ fn schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory() 
         engine.begin_transaction(
             client,
             conn,
-            tx_check,
+            tx_check.0,
             IdbTransactionMode::ReadWrite,
             vec![1],
             &mut events,
@@ -3871,7 +3871,7 @@ fn schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory() 
         engine.begin_transaction(
             client,
             conn,
-            tx_ro,
+            tx_ro.0,
             IdbTransactionMode::ReadOnly,
             vec![1],
             &mut events,
@@ -3902,7 +3902,7 @@ fn schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory() 
         engine.begin_transaction(
             client,
             conn,
-            tx_s2,
+            tx_s2.0,
             IdbTransactionMode::ReadWrite,
             vec![2],
             &mut events,
@@ -4020,7 +4020,7 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
     engine.begin_transaction(
         client,
         conn,
-        tx1,
+        tx1.0,
         IdbTransactionMode::ReadOnly,
         vec![1],
         &mut events,
@@ -4047,7 +4047,7 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
     engine.begin_transaction(
         client,
         conn,
-        tx2,
+        tx2.0,
         IdbTransactionMode::ReadWrite,
         vec![1],
         &mut events,
@@ -4068,7 +4068,7 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
     // Reopening the database through `open_database` while `pinned` stays active
     // must NOT sweep the unlinked pinned row during `ensure_store_loaded`.
     events.clear();
-    engine.open_database(client, RequestId(6), &sk, s("main"), Some(1), &mut events);
+    engine.open_database(client, 6, &sk, s("main"), Some(1), &mut events);
     let IdbEvent::OpenSuccess {
         connection_id: conn_mid,
         ..
@@ -4102,7 +4102,7 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
     assert_eq!(count_blob_rows(&db_path), 1);
 
     events.clear();
-    engine.open_database(client, RequestId(10), &sk, s("main"), Some(1), &mut events);
+    engine.open_database(client, 10, &sk, s("main"), Some(1), &mut events);
     let IdbEvent::OpenSuccess {
         connection_id: conn2,
         ..
@@ -4114,7 +4114,7 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
     engine.begin_transaction(
         client,
         conn2,
-        tx3,
+        tx3.0,
         IdbTransactionMode::ReadWrite,
         vec![1],
         &mut events,
@@ -4162,7 +4162,7 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
 
     // deleteDatabase while `retired_ref` is active renames the file to `*.deleted-*.sqlite`.
     events.clear();
-    engine.delete_database(client, RequestId(13), &sk, s("main"), &mut events);
+    engine.delete_database(client, 13, &sk, s("main"), &mut events);
     assert_eq!(
         events[0].event,
         IdbEvent::DeleteSuccess {
@@ -4228,7 +4228,7 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
     engine.begin_transaction(
         client,
         conn_new,
-        tx4,
+        tx4.0,
         IdbTransactionMode::ReadOnly,
         vec![1],
         &mut events,
@@ -4282,7 +4282,7 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
     // Tampered SQLite blob row length after eviction fails `expected_size` check.
     let (conn3, _) = {
         events.clear();
-        engine.open_database(client, RequestId(20), &sk, s("main"), Some(1), &mut events);
+        engine.open_database(client, 20, &sk, s("main"), Some(1), &mut events);
         match &events[0].event {
             IdbEvent::OpenSuccess {
                 connection_id,
@@ -4296,7 +4296,7 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
     engine.begin_transaction(
         client,
         conn3,
-        tx5,
+        tx5.0,
         IdbTransactionMode::ReadOnly,
         vec![1],
         &mut events,
@@ -4380,7 +4380,7 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
     mem.begin_transaction(
         client,
         mc,
-        TransactionId(1),
+        1,
         IdbTransactionMode::ReadOnly,
         vec![1],
         &mut events,
@@ -4403,7 +4403,7 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
     mem.commit_transaction(client, TransactionId(1), &mut events);
     mem.close_connection(client, mc, &mut events);
     events.clear();
-    mem.delete_database(client, RequestId(5), &sk, s("m"), &mut events);
+    mem.delete_database(client, 5, &sk, s("m"), &mut events);
     assert_eq!(mem.retired_db_count(), 1);
     assert_eq!(
         read_all_blob_chunks(&mut mem, &mref, 5).unwrap(),
@@ -4415,8 +4415,11 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
     // IndexedDbContext background-thread round-trip and post-close ShuttingDown result.
     let captured: Arc<Mutex<Vec<IdbEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&captured);
-    let ctx = IndexedDbContext::new(None, Arc::new(move |_, ev| sink.lock().unwrap().push(ev)));
-    ctx.open_database(client, RequestId(1), sk, s("ctx"), Some(1));
+    let ctx = IndexedDbContext::new(
+        None,
+        Arc::new(move |_, ev, _| sink.lock().unwrap().push(ev)),
+    );
+    ctx.open_database(client, 1, sk, s("ctx"), Some(1));
     assert!(ctx.flush());
     let upgrade_tx = match &captured.lock().unwrap()[0] {
         IdbEvent::UpgradeNeeded { transaction_id, .. } => *transaction_id,
@@ -4425,7 +4428,7 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
     ctx.submit_op(
         client,
         upgrade_tx,
-        RequestId(2),
+        2,
         TxOp::CreateObjectStore {
             store_id: 1,
             name: s("s"),
@@ -4436,7 +4439,7 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
     ctx.submit_op(
         client,
         upgrade_tx,
-        RequestId(3),
+        3,
         TxOp::Put {
             store_id: 1,
             record: RecordInput {
@@ -4455,7 +4458,7 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
     ctx.submit_op(
         client,
         upgrade_tx,
-        RequestId(4),
+        4,
         TxOp::Get {
             source: QuerySource::ObjectStore { store_id: 1 },
             range: IdbKeyRange::only(k_num(1.0)),

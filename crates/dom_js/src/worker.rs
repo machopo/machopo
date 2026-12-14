@@ -625,6 +625,21 @@ impl WorkerEngine for V8WorkerEngine {
         self.perform_microtask_checkpoint();
     }
 
+    fn set_indexed_db_ids(&mut self, ids: dom_api::IndexedDbIds) {
+        self.state().caches.indexed_db.ids = Some(ids);
+    }
+
+    fn indexed_db_request_failure(
+        &mut self,
+        id: u64,
+    ) -> Option<protocol::indexed_db::IdbClientEvent> {
+        let global = self.global.clone()?;
+        self.state().dom.read(|cx| {
+            let context = cx.worker_global_context(global.get(cx.gc));
+            dom_api::indexed_db_request_failure(cx, context, id)
+        })
+    }
+
     fn indexed_db_event(&mut self, event: dom_api::AdoptedIdbEvent) {
         let Some(global) = self.global.clone() else {
             return;
@@ -673,8 +688,8 @@ impl WorkerEngine for V8WorkerEngine {
         self.state().dom.mutate(|cx| cx.crypto_ready(id, outcome));
     }
 
-    fn set_websocket_id_counter(&mut self, ids: std::sync::Arc<base::AtomicSequenceNumber<u64>>) {
-        self.state().dom.set_websocket_id_counter(ids);
+    fn set_websocket_ids(&mut self, ids: dom::WebSocketIds) {
+        self.state().dom.set_websocket_ids(ids);
     }
 
     fn set_websocket_submitter(&mut self, submitter: dom::WebSocketSubmitter) {

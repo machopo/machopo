@@ -8,12 +8,12 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 71 | 41 | 33 |
+| `RendererMsg` | Browser -> Renderer | 72 | 41 | 33 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 86 | 51 | 36 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
-| `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 10 | 7 |
+| `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 7 |
 | `BlobHostRequest` | Renderer -> Browser (Blob) | 4 | 3 | 2 |
 | `BlobClientEvent` | Browser -> Renderer (Blob) | 2 | 2 | 1 |
 | `WebSocketHostRequest` | Renderer -> Browser (WebSocket) | 5 | 3 | 3 |
@@ -66,6 +66,7 @@
 | `SharedWorkerConnect` | `fixed` | — | — | — |
 | `TerminateSharedWorker` | `fixed` | — | — | — |
 | `SharedWorkerError` | `fixed` | — | — | — |
+| `SharedWorkerConnected` | `fixed` | — | — | — |
 | `StorageAreaOpened` | `legacy-unbounded` | for RendererHostMsg::OpenStorageArea (sync) | — | browser->renderer |
 | `NewWindowCreated` | `fixed` | for RendererHostMsg::CreateNewWindow (sync) | — | browser->renderer |
 | `Cookies` | `legacy-unbounded` | for RendererHostMsg::GetCookies (sync) | — | browser->renderer |
@@ -168,7 +169,7 @@
 | `CancelSyncResource` | `fixed` | none | — | renderer-scope |
 | `DedicatedWorkerCreated` | `legacy-unbounded` | RendererMsg::DedicatedWorkerScript | worker-table | loader-origin |
 | `DedicatedWorkerGone` | `fixed` | — | — | — |
-| `ConnectSharedWorker` | `legacy-unbounded` | — | worker-table | loader-origin |
+| `ConnectSharedWorker` | `legacy-unbounded` | RendererMsg::SharedWorkerConnected/SharedWorkerError | worker-table | loader-origin |
 | `SharedWorkerStarted` | `fixed` | — | — | — |
 | `SharedWorkerScriptFailed` | `fixed` | — | — | — |
 | `SharedWorkerGone` | `fixed` | — | — | — |
@@ -223,11 +224,11 @@
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
 | `Databases` | `fixed` | IdbClientEvent::DatabasesResult | — | loader-origin |
-| `Open` | `legacy-unbounded` | IdbClientEvent::OpenSuccess/OpenError/UpgradeNeeded | idb-conn | loader-origin |
+| `Open` | `legacy-unbounded` | IdbClientEvent::OpenSuccess/OpenError | idb-conn | loader-origin |
 | `DeleteDatabase` | `legacy-unbounded` | IdbClientEvent::DeleteSuccess/DeleteError | — | loader-origin |
 | `AckVersionChange` | `fixed` | for IdbClientEvent::VersionChange | — | loader-origin |
 | `CloseConnection` | `fixed` | — | — | — |
-| `BeginTransaction` | `legacy-unbounded` | — | idb-tx | loader-origin |
+| `BeginTransaction` | `legacy-unbounded` | IdbClientEvent::TransactionComplete/TransactionAbort | idb-tx | loader-origin |
 | `SubmitOp` | `legacy-unbounded` | IdbClientEvent::OpResult | idb-tx | loader-origin |
 | `CommitTransaction` | `fixed` | — | — | — |
 | `AbortTransaction` | `legacy-unbounded` | — | — | loader-origin |
@@ -248,8 +249,8 @@
 | `DeleteSuccess` | `fixed` | for IdbHostRequest::DeleteDatabase | — | browser->renderer |
 | `DeleteError` | `legacy-unbounded` | for IdbHostRequest::DeleteDatabase | — | browser->renderer |
 | `OpResult` | `legacy-unbounded` | for IdbHostRequest::SubmitOp | — | browser->renderer |
-| `TransactionComplete` | `fixed` | — | — | — |
-| `TransactionAbort` | `legacy-unbounded` | — | — | browser->renderer |
+| `TransactionComplete` | `fixed` | for IdbHostRequest::BeginTransaction | — | browser->renderer |
+| `TransactionAbort` | `legacy-unbounded` | for IdbHostRequest::BeginTransaction | — | browser->renderer |
 | `ConnectionClosed` | `fixed` | — | — | — |
 
 ## `BlobHostRequest`（Renderer -> Browser (Blob)）
@@ -278,7 +279,7 @@
 
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
-| `Open` | `legacy-unbounded` | — | ws-conn | loader-origin |
+| `Open` | `legacy-unbounded` | WebSocketClientEvent::Closed | ws-conn | loader-origin |
 | `SendChunk` | `legacy-unbounded` | — | ws-conn | renderer-scope |
 | `Close` | `legacy-unbounded` | — | ws-conn | renderer-scope |
 | `AddReceiveQuota` | `fixed` | — | — | — |

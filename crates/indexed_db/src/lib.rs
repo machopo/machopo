@@ -57,7 +57,7 @@ pub const MAX_CURSORS_PER_TRANSACTION: usize = 1_024;
 
 /// Identifies one client host (renderer process) so disconnect cleans up its
 /// open connections, pending open/delete requests, and active transactions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClientId(pub u64);
 
 /// Caller-supplied identifier correlating an asynchronous factory request or
@@ -69,9 +69,38 @@ pub struct RequestId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnectionId(pub u64);
 
-/// Identifier for a transaction scheduled on a connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Identifier for a transaction scheduled on a connection: the client's
+/// own number (the engine keys transactions by client and number), or one
+/// the engine gives a `versionchange` transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TransactionId(pub u64);
+
+/// What answers one request: a factory request (`databases`, `open`,
+/// `deleteDatabase`), an operation, or a transaction (answered by its end).
+/// The engine keeps it with the request until it answers and gives it up
+/// with the answer ([`TargetedEvent::reply`]); a request a client no longer
+/// waits on, or one another answer answers (an operation its transaction's
+/// abort ends), it forgets. Dropped otherwise, it tells the client the
+/// request failed (Chromium's IndexedDB reply callbacks, wrapped to answer
+/// with an error when destroyed unrun).
+pub trait Reply {
+    /// The request's number: a request's [`RequestId`], a transaction's
+    /// [`TransactionId`].
+    fn id(&self) -> u64;
+
+    /// Ends the request with nothing said to its client.
+    fn forget(self);
+}
+
+/// A request known by its number alone: dropped, it tells no one (the
+/// engine's own tests, which read its answers from what it gives back).
+impl Reply for u64 {
+    fn id(&self) -> u64 {
+        *self
+    }
+
+    fn forget(self) {}
+}
 
 /// Caller-supplied identifier for a server-side live cursor scoped to one
 /// transaction (automatically released when the transaction finishes).
@@ -353,9 +382,14 @@ impl TxOpResult {
 
 /// Outbound notification targeted at a specific [`ClientId`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TargetedEvent {
+pub struct TargetedEvent<R = u64> {
     pub client: ClientId,
     pub event: IdbEvent,
+    /// The request `event` answers, given up with it; none for a
+    /// notification (`VersionChange`, `ConnectionClosed`) or what comes
+    /// before an `open`'s answer (`Blocked`, `UpgradeNeeded`, its
+    /// `versionchange` transaction's end).
+    pub reply: Option<R>,
 }
 
 /// Asynchronous reply or lifecycle notification produced by the engine.

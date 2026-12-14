@@ -219,8 +219,13 @@ pub(crate) fn from_protocol(
 impl PortBridge {
     /// `to_browser`: the renderer's own way to the browser (bound to no
     /// local root: the router's messages are the process's).
-    pub(crate) fn new(to_browser: BrowserSender) -> Arc<Self> {
-        let blobs = Arc::new(RendererBlobTransport::new(to_browser.clone()));
+    /// `request_ids`: the renderer's count of requests, which numbers the
+    /// blob transport's.
+    pub(crate) fn new(
+        to_browser: BrowserSender,
+        request_ids: Arc<protocol::request::RequestIds>,
+    ) -> Arc<Self> {
+        let blobs = Arc::new(RendererBlobTransport::new(to_browser.clone(), request_ids));
         Arc::new_cyclic(|this| Self {
             to_browser: Mutex::new(Some(to_browser)),
             blobs: Mutex::new(Some(blobs)),
@@ -630,7 +635,7 @@ mod tests {
 
     fn bridge() -> (Arc<PortBridge>, Sent) {
         let (to_browser, sent) = crossbeam_channel::unbounded();
-        let bridge = PortBridge::new(to_browser.into());
+        let bridge = PortBridge::new(to_browser.into(), Arc::default());
         bridge.set_codec(Arc::new(Bytes));
         (bridge, sent)
     }
@@ -1145,7 +1150,7 @@ mod tests {
         };
 
         let (tx, rx) = crossbeam_channel::unbounded();
-        let bridge = PortBridge::new(tx.into());
+        let bridge = PortBridge::new(tx.into(), Arc::default());
         bridge.set_codec(Arc::new(Bytes));
         let host_msg = |raw_id: u64| TransferableMessage {
             blobs: vec![SerializedBlob {

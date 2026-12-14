@@ -1,0 +1,408 @@
+# Stage 2b3 (IndexedDB: the engine holds each request's reply handle, and
+# each failed request is found in its context's table): each mutant breaks
+# one of the new behaviors.
+timeout = 600
+
+# --- indexed_db: each reply leaves the engine once ---
+
+[[mutant]]
+name = "engine: an answer gives up no reply"
+file = "crates/indexed_db/src/engine.rs"
+from = '''fn answer<R>(out: &mut Vec<TargetedEvent<R>>, client: ClientId, reply: R, event: IdbEvent) {
+    out.push(TargetedEvent {
+        client,
+        event,
+        reply: Some(reply),
+    });
+}'''
+to = '''fn answer<R>(out: &mut Vec<TargetedEvent<R>>, client: ClientId, reply: R, event: IdbEvent) {
+    drop(reply);
+    out.push(TargetedEvent {
+        client,
+        event,
+        reply: None,
+    });
+}'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: a transaction's end isn't its answer"
+file = "crates/indexed_db/src/engine.rs"
+from = '''        Some(reply) => answer(out, tx.client, reply, event),'''
+to = '''        Some(reply) => {
+            drop(reply);
+            emit(out, tx.client, event);
+        }'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: a readonly transaction's commit isn't its answer"
+file = "crates/indexed_db/src/engine.rs"
+from = '''                if tx.commit_requested {
+                    let event = IdbEvent::TransactionComplete {
+                        transaction_id: tx.transaction_id,
+                    };
+                    end_tx(tx, out, event);'''
+to = '''                if tx.commit_requested {
+                    let event = IdbEvent::TransactionComplete {
+                        transaction_id: tx.transaction_id,
+                    };
+                    emit(out, tx.client, event);'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: an aborted transaction's queued operations aren't answered"
+file = "crates/indexed_db/src/engine.rs"
+from = '''        let request_id = RequestId(reply.id());
+        answer(
+            out,
+            tx.client,
+            reply,
+            IdbEvent::OpResult {
+                transaction_id: tx.transaction_id,
+                request_id,
+                result: Err(error.clone()),
+            },
+        );'''
+to = '''        let request_id = RequestId(reply.id());
+        reply.forget();
+        emit(
+            out,
+            tx.client,
+            IdbEvent::OpResult {
+                transaction_id: tx.transaction_id,
+                request_id,
+                result: Err(error.clone()),
+            },
+        );'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: an aborted upgrade doesn't answer its open"
+file = "crates/indexed_db/src/engine.rs"
+from = '''            let request_id = RequestId(upgrade.reply.id());
+            answer(
+                out,
+                upgrade.client,
+                upgrade.reply,
+                IdbEvent::OpenError {'''
+to = '''            let request_id = RequestId(upgrade.reply.id());
+            upgrade.reply.forget();
+            emit(
+                out,
+                upgrade.client,
+                IdbEvent::OpenError {'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: a delete taken off the queue isn't answered"
+file = "crates/indexed_db/src/engine.rs"
+from = '''                    Err(error) => IdbEvent::DeleteError { request_id, error },
+                };
+                answer(out, req.client, req.reply, event);'''
+to = '''                    Err(error) => IdbEvent::DeleteError { request_id, error },
+                };
+                req.reply.forget();
+                emit(out, req.client, event);'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: a backfill numbered 0 is dropped, not forgotten"
+file = "crates/indexed_db/src/engine.rs"
+from = '''                } else {
+                    request.forget();
+                }
+                self.pump_db(&db_key, out);'''
+to = '''                } else {
+                    drop(request);
+                }
+                self.pump_db(&db_key, out);'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: a backfill that fails is dropped, not forgotten"
+file = "crates/indexed_db/src/engine.rs"
+from = '''            BackfillReply::Abort(err) => {
+                request.forget();'''
+to = '''            BackfillReply::Abort(err) => {
+                drop(request);'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+# --- indexed_db: a gone client's replies are forgotten ---
+
+[[mutant]]
+name = "engine: a gone client's transaction is dropped"
+file = "crates/indexed_db/src/engine.rs"
+from = '''        if let Some(reply) = self.reply {
+            reply.forget();
+        }
+        for queued in self.queued_ops {'''
+to = '''        drop(self.reply);
+        for queued in self.queued_ops {'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: a gone client's queued operations are dropped"
+file = "crates/indexed_db/src/engine.rs"
+from = '''        for queued in self.queued_ops {
+            queued.reply.forget();
+        }'''
+to = '''        drop(self.queued_ops);'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: a gone client's queued opens are dropped"
+file = "crates/indexed_db/src/engine.rs"
+from = '''                gone.into_iter().for_each(|req| req.reply.forget());'''
+to = '''                drop(gone);'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: a gone client's upgrade open is dropped"
+file = "crates/indexed_db/src/engine.rs"
+from = '''                    upgrade.reply.forget();
+                    slot.open_connections.remove(&conn_id.0);'''
+to = '''                    drop(upgrade.reply);
+                    slot.open_connections.remove(&conn_id.0);'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: a gone client's upgrade transaction is dropped"
+file = "crates/indexed_db/src/engine.rs"
+from = '''                    std::mem::replace(&mut slot.active_tx, ActiveTx::None).forget();
+                    upgrade.reply.forget();'''
+to = '''                    slot.active_tx = ActiveTx::None;
+                    upgrade.reply.forget();'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: a gone client's running read is dropped"
+file = "crates/indexed_db/src/engine.rs"
+from = '''                                self.tx_index.remove(&key);
+                                tx.forget();'''
+to = '''                                self.tx_index.remove(&key);
+                                drop(tx);'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: a gone client's running write is dropped"
+file = "crates/indexed_db/src/engine.rs"
+from = '''                        std::mem::replace(&mut slot.active_tx, ActiveTx::None).forget();
+                        self.tx_index.remove(&key);'''
+to = '''                        slot.active_tx = ActiveTx::None;
+                        self.tx_index.remove(&key);'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: a gone client's waiting transactions are dropped"
+file = "crates/indexed_db/src/engine.rs"
+from = '''                for tx in gone {
+                    self.tx_index.remove(&tx.key());
+                    tx.forget();
+                }'''
+to = '''                for tx in gone {
+                    self.tx_index.remove(&tx.key());
+                    drop(tx);
+                }'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+# --- indexed_db: a transaction is its client's number ---
+
+[[mutant]]
+name = "engine: another client's transaction number is a duplicate"
+file = "crates/indexed_db/src/engine.rs"
+from = '''        if self.tx_index.contains_key(&(client, transaction_id)) {'''
+to = '''        if self.tx_index.keys().any(|(_, t)| *t == transaction_id) {'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+[[mutant]]
+name = "engine: a running write is found by its number alone"
+file = "crates/indexed_db/src/engine.rs"
+from = '''            if tx.key() == key {
+                return Some(tx);
+            }'''
+to = '''            if tx.transaction_id == key.1 {
+                return Some(tx);
+            }'''
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it", "replies::"]
+
+# --- browser: what answers each request ---
+
+[[mutant]]
+name = "browser: a transaction has no answer"
+file = "crates/browser/src/indexed_db.rs"
+from = '''            IdbHostRequest::BeginTransaction { transaction_id, .. } => *transaction_id,
+            IdbHostRequest::AckVersionChange { .. }'''
+to = '''            IdbHostRequest::BeginTransaction { .. } => return None,
+            IdbHostRequest::AckVersionChange { .. }'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "indexed_db::"]
+
+[[mutant]]
+name = "browser: a backfill fails like a request"
+file = "crates/browser/src/indexed_db.rs"
+from = '''            (IdbHostRequest::SubmitOp { .. }, 0) => AnswerWay::Backfill(to_renderer.clone()),'''
+to = '''            (IdbHostRequest::SubmitOp { .. }, u64::MAX) => AnswerWay::Backfill(to_renderer.clone()),'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "indexed_db::"]
+
+[[mutant]]
+name = "browser: an answer for a gone client fails"
+file = "crates/browser/src/indexed_db.rs"
+from = '''                    // Its client has gone: no one waits on the answer.
+                    if let Some(answer) = answer {
+                        answer.forget();
+                    }'''
+to = '''                    // Its client has gone: no one waits on the answer.
+                    drop(answer);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "indexed_db::"]
+
+[[mutant]]
+name = "browser: a staging queue let go of fails its writes"
+file = "crates/browser/src/indexed_db.rs"
+from = '''                StagedTxItem::Ready { answer, .. } | StagedTxItem::PendingRemote { answer, .. } => {
+                    answer.forget();
+                }'''
+to = '''                StagedTxItem::Ready { answer, .. } | StagedTxItem::PendingRemote { answer, .. } => {
+                    drop(answer);
+                }'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "indexed_db::"]
+
+[[mutant]]
+name = "browser: an aborted transaction's staged writes fail"
+file = "crates/browser/src/indexed_db.rs"
+from = '''                if let Some(queue) = removed {
+                    queue.forget();
+                }'''
+to = '''                drop(removed);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "indexed_db::"]
+
+[[mutant]]
+name = "browser: a gone client's staged writes fail"
+file = "crates/browser/src/indexed_db.rs"
+from = '''        removed.into_iter().for_each(TxStagingQueue::forget);'''
+to = '''        drop(removed);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "indexed_db::"]
+
+[[mutant]]
+name = "browser: the partition's teardown forgets staged writes"
+file = "crates/browser/src/indexed_db.rs"
+from = '''            .drain()
+            .collect();
+        drop(drained);'''
+to = '''            .drain()
+            .collect();
+        drained.into_iter().for_each(|(_, queue)| queue.forget());'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "indexed_db::"]
+
+# --- renderer: numbered with the renderer's requests; not sent, failed ---
+
+[[mutant]]
+name = "renderer: a backfill not sent fails itself"
+file = "crates/renderer/src/blob.rs"
+from = '''        // A backfill, numbered 0, is the transaction's own step.
+        IdbHostRequest::SubmitOp {
+            source,
+            transaction_id,
+            request_id: 0,
+            ..
+        }
+        | IdbHostRequest::CommitTransaction {'''
+to = '''        IdbHostRequest::CommitTransaction {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "indexed_db"]
+
+[[mutant]]
+name = "renderer: a commit not sent doesn't abort"
+file = "crates/renderer/src/blob.rs"
+from = '''        } => (transaction_id, Some((source, transaction_id))),'''
+to = '''        } => (transaction_id, None),'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "indexed_db"]
+
+[[mutant]]
+name = "renderer: a transaction not begun fails nothing"
+file = "crates/renderer/src/blob.rs"
+from = '''        IdbHostRequest::BeginTransaction { transaction_id, .. }
+        | IdbHostRequest::AbortTransaction { transaction_id, .. } => (transaction_id, None),
+        IdbHostRequest::AckVersionChange { .. }'''
+to = '''        IdbHostRequest::AbortTransaction { transaction_id, .. } => (transaction_id, None),
+        IdbHostRequest::BeginTransaction { .. }
+        | IdbHostRequest::AckVersionChange { .. }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "indexed_db"]
+
+[[mutant]]
+name = "renderer: the main thread's request not sent fails nothing"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''            self.scheduler.post_not_sent(None, failed.id, error);
+        }
+    }
+}
+
+pub(super) struct RendererCookieHost {'''
+to = '''            drop((error, failed.id));
+        }
+    }
+}
+
+pub(super) struct RendererCookieHost {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "indexed_db"]
+
+[[mutant]]
+name = "renderer: the main thread's engine numbers its own"
+file = "crates/renderer/src/render_thread/devtools.rs"
+from = '''    engine.set_indexed_db_ids(thread.blob_transport.indexed_db_ids());'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "indexed_db"]
+
+[[mutant]]
+name = "renderer: the main thread doesn't ask the engine's table"
+file = "crates/renderer/src/render_thread.rs"
+from = '''            .and_then(|engine| engine.indexed_db_request_failure(id))'''
+to = '''            .and_then(|engine| engine.indexed_db_request_failure(id).filter(|_| false))'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "indexed_db"]
+
+# --- dom_api / dom_js: what fails in the context's table ---
+
+[[mutant]]
+name = "dom_js: the engine numbers its own when given the renderer's"
+file = "crates/dom_js/src/indexed_db.rs"
+from = '''        if let Some(ids) = &self.ids {
+            return ids();
+        }'''
+to = '''        if let Some(ids) = &self.ids {
+            drop(ids);
+        }'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "indexed_db_failures"]
+
+[[mutant]]
+name = "dom: a databases() promise isn't found"
+file = "crates/dom/src/indexed_db.rs"
+from = '''        let found = map.iter().any(|&(req, _)| req == request_id);'''
+to = '''        let found = map.iter().any(|&(req, _)| req == request_id && false);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "indexed_db_failures"]
+
+[[mutant]]
+name = "dom_api: a failed open fails as an operation"
+file = "crates/dom_api/src/indexed_db.rs"
+from = '''        if is_open {
+            return Some(IdbClientEvent::OpenError {'''
+to = '''        if is_open && false {
+            return Some(IdbClientEvent::OpenError {'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "indexed_db_failures"]
+
+[[mutant]]
+name = "dom_api: a failed operation names no transaction"
+file = "crates/dom_api/src/indexed_db.rs"
+from = '''        return Some(IdbClientEvent::OpResult {
+            transaction_id,
+            request_id: id,'''
+to = '''        return Some(IdbClientEvent::OpResult {
+            transaction_id: transaction_id.wrapping_add(1),
+            request_id: id,'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "indexed_db_failures"]
+
+[[mutant]]
+name = "dom_api: a failed transaction isn't found"
+file = "crates/dom_api/src/indexed_db.rs"
+from = '''    cx.idb_find_transaction(context, id)?;
+    Some(IdbClientEvent::TransactionAbort {'''
+to = '''    cx.idb_find_transaction(context, id).filter(|_| false)?;
+    Some(IdbClientEvent::TransactionAbort {'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "indexed_db_failures"]

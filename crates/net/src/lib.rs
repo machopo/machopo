@@ -116,7 +116,8 @@ pub use file::{file_path, file_url};
 pub use host_mapping::{HostMapping, HostMappingRules};
 pub use url_loader::concat;
 pub use websocket::{
-    WebSocketHandle, WebSocketOpenParams, is_blocked_port, is_mixed_content_websocket,
+    WebSocketEvents, WebSocketHandle, WebSocketOpenParams, is_blocked_port,
+    is_mixed_content_websocket,
 };
 
 /// The most of a response's body written and not yet read: Chromium's
@@ -816,7 +817,7 @@ impl NetworkContext {
     pub fn connect_websocket(
         &self,
         open: WebSocketOpenParams,
-        on_event: Box<dyn FnMut(protocol::websocket::WebSocketClientEvent) + Send>,
+        on_event: Box<dyn WebSocketEvents>,
     ) -> WebSocketHandle {
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let flow = Arc::new(Default::default());

@@ -221,17 +221,6 @@ impl WorkerHostPool<'_> {
             .and_then(|hosted| hosted.host.loader_params(loader))
     }
 
-    pub(crate) fn send_to_root(
-        &self,
-        renderer: RendererId,
-        local_root: LocalFrameToken,
-        msg: RendererMsg,
-    ) {
-        if let Some(hosted) = self.hosts.get(&renderer) {
-            hosted.host.send_to_root(local_root, msg);
-        }
-    }
-
     pub(crate) fn send_process(&self, renderer: RendererId, msg: RendererMsg) {
         if let Some(hosted) = self.hosts.get(&renderer) {
             hosted.host.send_process(msg);

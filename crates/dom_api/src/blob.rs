@@ -69,9 +69,11 @@ pub trait BlobReadSink {
     fn cancel_read(&self, read_id: u64);
 
     /// Test-only hook (honored solely when `web_tests` is enabled) requesting a
-    /// browser-owned named fixture blob grant asynchronously.
-    fn acquire_test_blob(&self, request_id: u64, name: &str) {
-        let _ = (request_id, name);
+    /// browser-owned named fixture blob grant asynchronously: the request's
+    /// number, which its answer comes with; none, if there's no one to ask.
+    fn acquire_test_blob(&self, name: &str) -> Option<u64> {
+        let _ = name;
+        None
     }
 }
 

@@ -13,22 +13,26 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::Arc;
 
 use base::AtomicSequenceNumber;
 use elise::{Gc, GcObject, HeapVector, LocalExternal, Member, Persistent};
 
 use crate::{BlobData, Cx, Dom, Event, EventTargetImpl, ExecutionContext, NodeRef, sites};
 
-/// Per-renderer socket identifier counter (defaults to a `Dom`-local sequence
-/// starting at `1`; the renderer installs one shared `Arc` across its main
-/// thread and worker threads so sibling contexts never collide on the browser
-/// control channel without introducing process-global state).
-pub(crate) struct WebSocketIdSource(pub(crate) Arc<AtomicSequenceNumber<u64>>);
+/// Where a new socket's id comes from: the renderer's count of the requests
+/// it waits on the browser for, which its main thread and worker threads
+/// share, so sibling contexts never collide on the browser control channel
+/// and the browser tells a socket failed by its id alone.
+pub type WebSocketIds = Box<dyn Fn() -> u64>;
+
+/// The [`WebSocketIds`] of a `Dom` (one of its own from 1 until the
+/// renderer installs the renderer's).
+pub(crate) struct WebSocketIdSource(pub(crate) WebSocketIds);
 
 impl Default for WebSocketIdSource {
     fn default() -> Self {
-        Self(Arc::new(AtomicSequenceNumber::<u64>::starting_at(1)))
+        let ids = AtomicSequenceNumber::<u64>::starting_at(1);
+        Self(Box::new(move || ids.get_next()))
     }
 }
 
@@ -209,7 +213,7 @@ impl<'gc> Cx<'_, 'gc> {
         url: String,
         origin: String,
     ) -> (Gc<'gc, EventTargetImpl>, u64) {
-        let socket_id = self.changes.websocket_ids.0.get_next();
+        let socket_id = (self.changes.websocket_ids.0)();
         let target = self.create_event_target();
         let state = WebSocketState {
             socket_id,
@@ -443,9 +447,10 @@ impl<'gc> Cx<'_, 'gc> {
 }
 
 impl Dom {
-    /// Shares a per-renderer socket identifier counter across the main thread
-    /// and every worker thread sharing one browser control channel.
-    pub fn set_websocket_id_counter(&mut self, ids: Arc<AtomicSequenceNumber<u64>>) {
+    /// Numbers its sockets from `ids`, the renderer's count of requests,
+    /// shared with the main thread and every worker thread on one browser
+    /// control channel.
+    pub fn set_websocket_ids(&mut self, ids: WebSocketIds) {
         self.changes.websocket_ids = WebSocketIdSource(ids);
     }
 

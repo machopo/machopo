@@ -15,8 +15,8 @@ use ::blob_storage::{
 };
 use ::indexed_db::{
     BlobInput, ClientId, ConnectionId, CursorId, DbInstanceId, IdbError, IdbEvent,
-    IndexBackfillEntry, IndexKeys, IndexedDbContext, QuerySource, RecordInput, RequestId,
-    StoredBlobRef, TransactionId, TxOp, TxOpResult,
+    IndexBackfillEntry, IndexKeys, QuerySource, RecordInput, Reply, RequestId, StoredBlobRef,
+    TransactionId, TxOp, TxOpResult,
 };
 use bytes::Bytes;
 use ipc::data_pipe::{Consumer, Read};
@@ -25,12 +25,14 @@ use protocol::blob::{
     BLOB_READ_CHUNK_BYTES, BlobDataWire, BlobError, MAX_BLOB_BYTE_LENGTH, MAX_BLOB_ITEMS,
     MAX_INLINE_BLOB_UPLOAD_BYTES, SerializedBlob, WireFileInfo, serialized_blobs_valid,
 };
+use protocol::control_channel::SendError;
 use protocol::indexed_db::{
     EncodedIdbKey, IdbClientEvent, IdbHostRequest, IdbKeyPath, IdbWireCursorEntry, IdbWireError,
     IdbWireIndexBackfillEntry, IdbWireIndexKeys, IdbWireOp, IdbWireOpResult, IdbWireQuerySource,
     IdbWireRecord, IdbWireResolvedIndexKeys, IdbWireValue, MAX_IPC_PAYLOAD_BYTES,
 };
 use protocol::renderer::RendererMsg;
+use protocol::request::{RequestRoute, Responder};
 use protocol::{SharedWorkerToken, WorkerToken};
 use renderer::RendererSender;
 use site::StorageKey;
@@ -43,6 +45,107 @@ const MAX_SCOPE_STORES: usize = 100_000;
 const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 
 type TxKey = (ClientId, TransactionId);
+
+/// The profile's IndexedDB thread, holding each request's [`IdbAnswer`].
+type IndexedDbContext = ::indexed_db::IndexedDbContext<IdbAnswer>;
+
+/// What answers one IndexedDB request (an `IDBFactory` request, an
+/// operation, or a transaction, which its end answers) of one execution
+/// context: made as the request arrives, kept with it, in the staging queue
+/// and then the engine, till it is answered (Chromium's IndexedDB mojo reply
+/// callbacks, which answer with an error when destroyed unrun).
+pub(crate) struct IdbAnswer {
+    way: AnswerWay,
+    worker: Option<WorkerToken>,
+    scope_id: u64,
+}
+
+/// How an [`IdbAnswer`]'s answer goes back.
+enum AnswerWay {
+    /// A request's: answered once, or failed.
+    Request(Responder<RendererSender>),
+    /// A backfill's (numbered 0), the renderer's own step of its
+    /// `versionchange` transaction, which nothing waits on: an answer goes
+    /// as it comes, and none says nothing.
+    Backfill(RendererSender),
+}
+
+impl IdbAnswer {
+    /// The answer to `request`, if it waits for one: closing a connection,
+    /// acknowledging a `versionchange`, committing or aborting a transaction
+    /// and forgetting a scope don't.
+    pub(crate) fn of(
+        request: &IdbHostRequest,
+        worker: Option<WorkerToken>,
+        scope_id: u64,
+        to_renderer: &RendererSender,
+    ) -> Option<Self> {
+        let id = match request {
+            IdbHostRequest::Databases { request_id, .. }
+            | IdbHostRequest::Open { request_id, .. }
+            | IdbHostRequest::DeleteDatabase { request_id, .. }
+            | IdbHostRequest::SubmitOp { request_id, .. } => *request_id,
+            IdbHostRequest::BeginTransaction { transaction_id, .. } => *transaction_id,
+            IdbHostRequest::AckVersionChange { .. }
+            | IdbHostRequest::CloseConnection { .. }
+            | IdbHostRequest::CommitTransaction { .. }
+            | IdbHostRequest::AbortTransaction { .. }
+            | IdbHostRequest::ForgetScope { .. } => return None,
+        };
+        let way = match (request, id) {
+            (IdbHostRequest::SubmitOp { .. }, 0) => AnswerWay::Backfill(to_renderer.clone()),
+            _ => AnswerWay::Request(Responder::new(
+                to_renderer.clone(),
+                id,
+                RequestRoute {
+                    local_root: None,
+                    worker,
+                },
+            )),
+        };
+        Some(Self {
+            way,
+            worker,
+            scope_id,
+        })
+    }
+
+    fn respond(self, event: IdbClientEvent) {
+        // Refused, the request was told it failed; gone, no one waits.
+        match self.try_respond(event) {
+            Ok(()) | Err(SendError::Refused | SendError::Gone) => {}
+        }
+    }
+
+    /// [`respond`](Self::respond), saying if the answer didn't get there.
+    fn try_respond(self, event: IdbClientEvent) -> Result<(), SendError> {
+        let msg = RendererMsg::IndexedDb {
+            worker: self.worker,
+            scope_id: self.scope_id,
+            event,
+        };
+        match self.way {
+            AnswerWay::Request(responder) => responder.try_respond(|_| msg),
+            AnswerWay::Backfill(to_renderer) => to_renderer.send(None, msg),
+        }
+    }
+}
+
+impl Reply for IdbAnswer {
+    fn id(&self) -> u64 {
+        match &self.way {
+            AnswerWay::Request(responder) => responder.id(),
+            AnswerWay::Backfill(_) => 0,
+        }
+    }
+
+    fn forget(self) {
+        match self.way {
+            AnswerWay::Request(responder) => responder.forget(),
+            AnswerWay::Backfill(_) => {}
+        }
+    }
+}
 
 /// Pre-validated `Blob` / `File` payload extracted from an inbound IndexedDB
 /// write request on `IoThreadHost` before leaving the renderer's IPC ordering
@@ -110,23 +213,6 @@ impl Drop for IdbBlobLease {
     }
 }
 
-#[derive(Clone)]
-struct OwnedReplyTarget {
-    worker: Option<WorkerToken>,
-    scope_id: u64,
-    to_renderer: RendererSender,
-}
-
-impl OwnedReplyTarget {
-    fn from_ref(target: &(Option<WorkerToken>, u64, &RendererSender)) -> Self {
-        Self {
-            worker: target.0,
-            scope_id: target.1,
-            to_renderer: target.2.clone(),
-        }
-    }
-}
-
 enum WriteOpTemplate {
     Put {
         store_id: i64,
@@ -191,14 +277,12 @@ enum ReadyOutcome {
 
 enum StagedTxItem {
     Ready {
-        request_id: RequestId,
-        reply_to: OwnedReplyTarget,
+        answer: IdbAnswer,
         outcome: ReadyOutcome,
     },
     PendingRemote {
         seq: u64,
-        request_id: RequestId,
-        reply_to: OwnedReplyTarget,
+        answer: IdbAnswer,
         ready: Option<ReadyOutcome>,
         abort: Option<TaskAbort>,
     },
@@ -208,6 +292,21 @@ enum StagedTxItem {
 struct TxStagingQueue {
     generation: u64,
     items: VecDeque<StagedTxItem>,
+}
+
+impl TxStagingQueue {
+    /// Its transaction aborted, or its client has gone: the operations it
+    /// holds are answered by the transaction's end, or by no one.
+    fn forget(self) {
+        for item in self.items {
+            match item {
+                StagedTxItem::Ready { answer, .. } | StagedTxItem::PendingRemote { answer, .. } => {
+                    answer.forget();
+                }
+                StagedTxItem::Commit => {}
+            }
+        }
+    }
 }
 
 struct StagingState {
@@ -351,14 +450,16 @@ impl IndexedDbHost {
         let event_ctx_slot = Arc::clone(&ctx_slot);
         let context = Arc::new(IndexedDbContext::new(
             dir,
-            Arc::new(move |client, event| {
+            Arc::new(move |client, event, answer: Option<IdbAnswer>| {
                 let ctx = event_ctx_slot
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .as_ref()
                     .and_then(Weak::upgrade);
-                let mut collector = BlobCollector::new(ctx);
+                let mut collector = BlobCollector::new(ctx.clone());
                 let Some(mut wire_event) = to_wire_event(event, &mut collector) else {
+                    // Dropped unanswered, the answer tells the client the
+                    // request failed.
                     return;
                 };
                 let (counts, resolved) = collector.finish(&event_blobs);
@@ -367,22 +468,16 @@ impl IndexedDbHost {
                     guard.clients.get(&client).cloned()
                 };
                 let Some(route) = route else {
+                    // Its client has gone: no one waits on the answer.
+                    if let Some(answer) = answer {
+                        answer.forget();
+                    }
                     drop(resolved);
                     return;
                 };
+                let mut answer = answer;
                 if resolved.is_none() {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "legacy unhandled send result"
-                    )]
-                    let _ = route.to_renderer.send(
-                        None,
-                        RendererMsg::IndexedDb {
-                            worker: route.worker,
-                            scope_id: route.scope_id,
-                            event: wire_event,
-                        },
-                    );
+                    deliver_event(client, &route, answer.take(), ctx.as_deref(), wire_event);
                     return;
                 }
                 event_live_renderers.export_blobs_and_send(
@@ -391,20 +486,13 @@ impl IndexedDbHost {
                     resolved.as_ref(),
                     |wire_blobs| {
                         fill_event_blobs(&mut wire_event, wire_blobs, &counts);
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "legacy unhandled send result"
-                        )]
-                        let _ = route.to_renderer.send(
-                            None,
-                            RendererMsg::IndexedDb {
-                                worker: route.worker,
-                                scope_id: route.scope_id,
-                                event: wire_event,
-                            },
-                        );
+                        deliver_event(client, &route, answer.take(), ctx.as_deref(), wire_event);
                     },
                 );
+                // Still here, the renderer has gone, and nothing waits on it.
+                if let Some(answer) = answer {
+                    answer.forget();
+                }
                 drop(resolved);
             }),
         ));
@@ -448,112 +536,98 @@ impl IndexedDbHost {
 
     /// Forwards an already-authorized request for `client` using the trusted
     /// `storage_key` resolved on `IoThreadHost` and any pre-resolved write
-    /// blobs extracted via [`resolve_write_blobs`].
+    /// blobs extracted via [`resolve_write_blobs`], with what answers it
+    /// ([`IdbAnswer::of`]).
     pub(crate) fn dispatch(
         &self,
         client: ClientId,
         storage_key: StorageKey,
         request: IdbHostRequest,
         staged_blobs: Vec<StagedBlobInput>,
-        reply_to: &(Option<WorkerToken>, u64, &RendererSender),
+        answer: Option<IdbAnswer>,
     ) {
         let max_name_units = MAX_IPC_PAYLOAD_BYTES / 2;
-        match request {
-            IdbHostRequest::Databases { request_id, .. } => {
-                self.context
-                    .databases(client, RequestId(request_id), storage_key);
+        match (request, answer) {
+            (IdbHostRequest::Databases { .. }, Some(answer)) => {
+                self.context.databases(client, answer, storage_key);
             }
-            IdbHostRequest::Open {
-                request_id,
-                name,
-                version,
-                ..
-            } => {
+            (IdbHostRequest::Open { name, version, .. }, Some(answer)) => {
                 if name.len() > max_name_units {
-                    send_event(
-                        reply_to,
-                        IdbClientEvent::OpenError {
-                            request_id,
-                            error: IdbWireError::PayloadTooLarge,
-                        },
-                    );
-                    return;
-                }
-                self.context.open_database(
-                    client,
-                    RequestId(request_id),
-                    storage_key,
-                    name,
-                    version,
-                );
-            }
-            IdbHostRequest::DeleteDatabase {
-                request_id, name, ..
-            } => {
-                if name.len() > max_name_units {
-                    send_event(
-                        reply_to,
-                        IdbClientEvent::DeleteError {
-                            request_id,
-                            error: IdbWireError::PayloadTooLarge,
-                        },
-                    );
+                    let request_id = answer.id();
+                    answer.respond(IdbClientEvent::OpenError {
+                        request_id,
+                        error: IdbWireError::PayloadTooLarge,
+                    });
                     return;
                 }
                 self.context
-                    .delete_database(client, RequestId(request_id), storage_key, name);
+                    .open_database(client, answer, storage_key, name, version);
             }
-            IdbHostRequest::AckVersionChange {
-                connection_id,
-                request_id,
-                ..
-            } => {
+            (IdbHostRequest::DeleteDatabase { name, .. }, Some(answer)) => {
+                if name.len() > max_name_units {
+                    let request_id = answer.id();
+                    answer.respond(IdbClientEvent::DeleteError {
+                        request_id,
+                        error: IdbWireError::PayloadTooLarge,
+                    });
+                    return;
+                }
+                self.context
+                    .delete_database(client, answer, storage_key, name);
+            }
+            (
+                IdbHostRequest::AckVersionChange {
+                    connection_id,
+                    request_id,
+                    ..
+                },
+                _,
+            ) => {
                 self.context.ack_version_change(
                     client,
                     ConnectionId(connection_id),
                     RequestId(request_id),
                 );
             }
-            IdbHostRequest::CloseConnection { connection_id, .. } => {
+            (IdbHostRequest::CloseConnection { connection_id, .. }, _) => {
                 // Keep per-transaction blob staging queues intact: closing a
                 // connection only marks `close_pending` so transactions that
                 // already started finish pre-fetching and commit cleanly.
                 self.context
                     .close_connection(client, ConnectionId(connection_id));
             }
-            IdbHostRequest::BeginTransaction {
-                connection_id,
-                transaction_id,
-                mode,
-                scope,
-                ..
-            } => {
+            (
+                IdbHostRequest::BeginTransaction {
+                    connection_id,
+                    transaction_id,
+                    mode,
+                    scope,
+                    ..
+                },
+                Some(answer),
+            ) => {
                 if scope.len() > MAX_SCOPE_STORES {
-                    send_event(
-                        reply_to,
-                        IdbClientEvent::TransactionAbort {
-                            transaction_id,
-                            error: IdbWireError::PayloadTooLarge,
-                        },
-                    );
+                    answer.respond(IdbClientEvent::TransactionAbort {
+                        transaction_id,
+                        error: IdbWireError::PayloadTooLarge,
+                    });
                     return;
                 }
                 self.context.begin_transaction(
                     client,
                     ConnectionId(connection_id),
-                    TransactionId(transaction_id),
+                    answer,
                     mode,
                     scope,
                 );
             }
-            IdbHostRequest::SubmitOp {
-                transaction_id,
-                request_id,
-                op,
-                ..
-            } => {
+            (
+                IdbHostRequest::SubmitOp {
+                    transaction_id, op, ..
+                },
+                Some(answer),
+            ) => {
                 let tx_id = TransactionId(transaction_id);
-                let req_id = RequestId(request_id);
                 let is_populate = matches!(op, IdbWireOp::PopulateIndex { .. });
                 match validate_and_stage_op(op, staged_blobs, max_name_units) {
                     StagedOpPlan::Immediate(result) => {
@@ -568,28 +642,19 @@ impl IndexedDbHost {
                         };
                         let mut guard = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
                         if let Some(queue) = guard.queues.get_mut(&(client, tx_id)) {
-                            queue.items.push_back(StagedTxItem::Ready {
-                                request_id: req_id,
-                                reply_to: OwnedReplyTarget::from_ref(reply_to),
-                                outcome,
-                            });
+                            queue
+                                .items
+                                .push_back(StagedTxItem::Ready { answer, outcome });
                         } else {
-                            dispatch_ready_outcome(
-                                &self.context,
-                                client,
-                                tx_id,
-                                req_id,
-                                reply_to,
-                                outcome,
-                            );
+                            dispatch_ready_outcome(&self.context, client, tx_id, answer, outcome);
                         }
                     }
                     StagedOpPlan::NeedsPrefetch { template, blobs } => {
-                        self.enqueue_remote_write(client, tx_id, req_id, template, blobs, reply_to);
+                        self.enqueue_remote_write(client, tx_id, answer, template, blobs);
                     }
                 }
             }
-            IdbHostRequest::CommitTransaction { transaction_id, .. } => {
+            (IdbHostRequest::CommitTransaction { transaction_id, .. }, _) => {
                 let tx_id = TransactionId(transaction_id);
                 let mut guard = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(queue) = guard.queues.get_mut(&(client, tx_id)) {
@@ -598,11 +663,14 @@ impl IndexedDbHost {
                     self.context.commit_transaction(client, tx_id);
                 }
             }
-            IdbHostRequest::AbortTransaction {
-                transaction_id,
-                error,
-                ..
-            } => {
+            (
+                IdbHostRequest::AbortTransaction {
+                    transaction_id,
+                    error,
+                    ..
+                },
+                _,
+            ) => {
                 let tx_id = TransactionId(transaction_id);
                 let removed = {
                     let mut guard = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
@@ -611,20 +679,30 @@ impl IndexedDbHost {
                         .abort_transaction(client, tx_id, from_wire_error(error));
                     removed
                 };
-                drop(removed);
+                // The abort answers what it held.
+                if let Some(queue) = removed {
+                    queue.forget();
+                }
             }
-            IdbHostRequest::ForgetScope { .. } => {}
+            // Never: `IdbAnswer::of` gives one to every request that waits.
+            (
+                IdbHostRequest::Databases { .. }
+                | IdbHostRequest::Open { .. }
+                | IdbHostRequest::DeleteDatabase { .. }
+                | IdbHostRequest::BeginTransaction { .. }
+                | IdbHostRequest::SubmitOp { .. },
+                None,
+            )
+            | (IdbHostRequest::ForgetScope { .. }, _) => {}
         }
     }
 
-    /// Sends an immediate `Abort` reply for factory requests that raced ahead
-    /// of loader or worker teardown.
-    pub(crate) fn abort_stale_request(
-        request: &IdbHostRequest,
-        worker: Option<WorkerToken>,
-        scope_id: u64,
-        to_renderer: &RendererSender,
-    ) {
+    /// Answers with `Abort` a request that raced ahead of its loader's or
+    /// worker's teardown.
+    pub(crate) fn abort_stale_request(request: &IdbHostRequest, answer: Option<IdbAnswer>) {
+        let Some(answer) = answer else {
+            return;
+        };
         let event = match request {
             IdbHostRequest::Databases { request_id, .. } => IdbClientEvent::DatabasesResult {
                 request_id: *request_id,
@@ -657,42 +735,35 @@ impl IndexedDbHost {
             | IdbHostRequest::CloseConnection { .. }
             | IdbHostRequest::CommitTransaction { .. }
             | IdbHostRequest::AbortTransaction { .. }
-            | IdbHostRequest::ForgetScope { .. } => return,
+            | IdbHostRequest::ForgetScope { .. } => {
+                // `IdbAnswer::of` makes none for these.
+                answer.forget();
+                return;
+            }
         };
-        send_event(&(worker, scope_id, to_renderer), event);
+        answer.respond(event);
     }
 
     fn enqueue_remote_write(
         &self,
         client: ClientId,
         tx_id: TransactionId,
-        request_id: RequestId,
+        answer: IdbAnswer,
         template: WriteOpTemplate,
         staged_blobs: Vec<StagedBlobInput>,
-        reply_to: &(Option<WorkerToken>, u64, &RendererSender),
     ) {
         let tx_key = (client, tx_id);
-        let owned_reply = OwnedReplyTarget::from_ref(reply_to);
         let ids = {
             let mut guard = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
             let next_seq = guard.next_seq;
             let Some(updated_seq) = next_seq.checked_add(1) else {
                 let outcome = ReadyOutcome::OpError(unknown_blob_error());
                 if let Some(queue) = guard.queues.get_mut(&tx_key) {
-                    queue.items.push_back(StagedTxItem::Ready {
-                        request_id,
-                        reply_to: owned_reply,
-                        outcome,
-                    });
+                    queue
+                        .items
+                        .push_back(StagedTxItem::Ready { answer, outcome });
                 } else {
-                    dispatch_ready_outcome(
-                        &self.context,
-                        client,
-                        tx_id,
-                        request_id,
-                        reply_to,
-                        outcome,
-                    );
+                    dispatch_ready_outcome(&self.context, client, tx_id, answer, outcome);
                 }
                 return;
             };
@@ -706,8 +777,7 @@ impl IndexedDbHost {
                         &self.context,
                         client,
                         tx_id,
-                        request_id,
-                        reply_to,
+                        answer,
                         ReadyOutcome::OpError(unknown_blob_error()),
                     );
                     return;
@@ -726,8 +796,7 @@ impl IndexedDbHost {
             if let Some(queue) = guard.queues.get_mut(&tx_key) {
                 queue.items.push_back(StagedTxItem::PendingRemote {
                     seq: next_seq,
-                    request_id,
-                    reply_to: owned_reply,
+                    answer,
                     ready: None,
                     abort: None,
                 });
@@ -820,12 +889,12 @@ impl IndexedDbHost {
             }
             self.context.forget_client(client);
         }
-        drop(removed);
+        removed.into_iter().for_each(TxStagingQueue::forget);
     }
 
     /// Aborts all queued remote blob pre-fetches and drops their held
-    /// [`BlobLease`]s. Called during partition teardown before
-    /// `BlobStorageContext::close`.
+    /// [`BlobLease`]s, and their operations, failed. Called during partition
+    /// teardown before `BlobStorageContext::close`.
     pub(crate) fn clear_staging(&self) {
         let drained: Vec<(TxKey, TxStagingQueue)> = self
             .staging
@@ -913,25 +982,25 @@ fn dispatch_ready_outcome(
     context: &IndexedDbContext,
     client: ClientId,
     tx_id: TransactionId,
-    request_id: RequestId,
-    reply_to: &(Option<WorkerToken>, u64, &RendererSender),
+    answer: IdbAnswer,
     outcome: ReadyOutcome,
 ) {
     match outcome {
         ReadyOutcome::Submit(tx_op) => {
-            context.submit_op(client, tx_id, request_id, tx_op);
+            context.submit_op(client, tx_id, answer, tx_op);
         }
         ReadyOutcome::OpError(error) => {
-            send_event(
-                reply_to,
-                IdbClientEvent::OpResult {
-                    transaction_id: tx_id.0,
-                    request_id: request_id.0,
-                    result: Err(error),
-                },
-            );
+            let request_id = answer.id();
+            answer.respond(IdbClientEvent::OpResult {
+                transaction_id: tx_id.0,
+                request_id,
+                result: Err(error),
+            });
         }
         ReadyOutcome::AbortTx(error) => {
+            // A backfill, which no one waits on: the transaction's abort
+            // answers its `open`.
+            answer.forget();
             context.abort_transaction(client, tx_id, error);
         }
     }
@@ -956,23 +1025,15 @@ fn drain_ready_front(
             break;
         };
         match item {
-            StagedTxItem::Ready {
-                request_id,
-                reply_to,
-                outcome,
-            } => {
-                let target = (reply_to.worker, reply_to.scope_id, &reply_to.to_renderer);
-                dispatch_ready_outcome(context, client, tx_id, request_id, &target, outcome);
-            }
-            StagedTxItem::PendingRemote {
-                request_id,
-                reply_to,
+            StagedTxItem::Ready { answer, outcome }
+            | StagedTxItem::PendingRemote {
+                answer,
                 ready: Some(outcome),
                 ..
             } => {
-                let target = (reply_to.worker, reply_to.scope_id, &reply_to.to_renderer);
-                dispatch_ready_outcome(context, client, tx_id, request_id, &target, outcome);
+                dispatch_ready_outcome(context, client, tx_id, answer, outcome);
             }
+            // `front_ready` stops at it; dropped, its answer would fail it.
             StagedTxItem::PendingRemote { ready: None, .. } => {}
             StagedTxItem::Commit => {
                 context.commit_transaction(client, tx_id);
@@ -1176,19 +1237,58 @@ fn fill_event_blobs(event: &mut IdbClientEvent, wire_blobs: Vec<SerializedBlob>,
     }
 }
 
-fn send_event(target: &(Option<WorkerToken>, u64, &RendererSender), event: IdbClientEvent) {
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "legacy unhandled send result"
-    )]
-    let _ = target.2.send(
-        None,
-        RendererMsg::IndexedDb {
-            worker: target.0,
-            scope_id: target.1,
-            event,
-        },
-    );
+/// Sends `event` to `client`: as the answer to the request `answer` is, or,
+/// without one, as a notification or a part of an `open`'s answer.
+fn deliver_event(
+    client: ClientId,
+    route: &ClientRoute,
+    answer: Option<IdbAnswer>,
+    context: Option<&IndexedDbContext>,
+    event: IdbClientEvent,
+) {
+    let Some(answer) = answer else {
+        let upgrade = match &event {
+            IdbClientEvent::UpgradeNeeded { transaction_id, .. } => Some(*transaction_id),
+            _ => None,
+        };
+        let sent = route.to_renderer.send(
+            None,
+            RendererMsg::IndexedDb {
+                worker: route.worker,
+                scope_id: route.scope_id,
+                event,
+            },
+        );
+        match (sent, upgrade, context) {
+            // A renderer that never hears of the upgrade would wait on its
+            // `open` for good: the upgrade's abort answers it.
+            (Err(SendError::Refused), Some(transaction_id), Some(context)) => {
+                context.abort_transaction(
+                    client,
+                    TransactionId(transaction_id),
+                    IdbError::Unknown("the upgrade's metadata was too long to send".to_owned()),
+                );
+            }
+            // Every other part and notification is of a fixed size, which
+            // the channel takes; a renderer that has gone waits for nothing.
+            (Err(error), _, _) => {
+                tracing::debug!(?error, "an IndexedDB notification was not sent");
+            }
+            (Ok(()), _, _) => {}
+        }
+        return;
+    };
+    let opened = match &event {
+        IdbClientEvent::OpenSuccess { connection_id, .. } => Some(*connection_id),
+        _ => None,
+    };
+    if answer.try_respond(event) == Err(SendError::Refused)
+        && let (Some(connection_id), Some(context)) = (opened, context)
+    {
+        // The renderer was told the `open` failed: no one holds the
+        // connection to close it.
+        context.close_connection(client, ConnectionId(connection_id));
+    }
 }
 
 fn to_wire_error(err: IdbError) -> IdbWireError {
@@ -1829,6 +1929,7 @@ mod tests {
     use net::{NetworkContext, NetworkContextParams};
     use protocol::blob::{BlobPartWire, WireBlobId};
     use protocol::indexed_db::{IdbKey, IdbKeyRange, IdbSource, IdbString, IdbTransactionMode};
+    use protocol::request::RequestFailure;
 
     use super::*;
 
@@ -1949,6 +2050,8 @@ mod tests {
         from_browser: renderer::RendererReceiver,
         storage_key: StorageKey,
         pending: VecDeque<IdbClientEvent>,
+        /// The requests the renderer was told failed, in order.
+        failed: Vec<(u64, RequestFailure)>,
     }
 
     impl Harness {
@@ -1980,7 +2083,25 @@ mod tests {
                 from_browser,
                 storage_key: StorageKey::first_party(&origin),
                 pending: VecDeque::new(),
+                failed: Vec::new(),
             }
+        }
+
+        fn take_messages(&mut self) {
+            for (_, msg) in self.from_browser.drain_browser_messages_for_testing() {
+                match msg {
+                    RendererMsg::IndexedDb { event, .. } => self.pending.push_back(event),
+                    RendererMsg::RequestFailed { id, reason, .. } => self.failed.push((id, reason)),
+                    _ => {}
+                }
+            }
+        }
+
+        /// The requests the renderer was told failed since the last call.
+        fn failed_now(&mut self) -> Vec<(u64, RequestFailure)> {
+            assert!(self.host.context.flush());
+            self.take_messages();
+            std::mem::take(&mut self.failed)
         }
 
         fn source() -> IdbSource {
@@ -1991,13 +2112,18 @@ mod tests {
         }
 
         fn dispatch(&self, request: IdbHostRequest, staged: Vec<StagedBlobInput>) {
-            self.host.dispatch(
-                self.client,
-                self.storage_key.clone(),
-                request,
-                staged,
-                &(None, 1, &self.to_renderer),
-            );
+            self.dispatch_as(self.client, request, staged);
+        }
+
+        fn dispatch_as(
+            &self,
+            client: ClientId,
+            request: IdbHostRequest,
+            staged: Vec<StagedBlobInput>,
+        ) {
+            let answer = IdbAnswer::of(&request, None, 1, &self.to_renderer);
+            self.host
+                .dispatch(client, self.storage_key.clone(), request, staged, answer);
         }
 
         fn next_event(&mut self) -> IdbClientEvent {
@@ -2006,11 +2132,7 @@ mod tests {
             }
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                for (_, msg) in self.from_browser.drain_browser_messages_for_testing() {
-                    if let RendererMsg::IndexedDb { event, .. } = msg {
-                        self.pending.push_back(event);
-                    }
-                }
+                self.take_messages();
                 if let Some(ev) = self.pending.pop_front() {
                     return ev;
                 }
@@ -2023,11 +2145,7 @@ mod tests {
         }
 
         fn drain_now(&mut self) -> Vec<IdbClientEvent> {
-            for (_, msg) in self.from_browser.drain_browser_messages_for_testing() {
-                if let RendererMsg::IndexedDb { event, .. } = msg {
-                    self.pending.push_back(event);
-                }
-            }
+            self.take_messages();
             self.pending.drain(..).collect()
         }
 
@@ -2519,6 +2637,69 @@ mod tests {
         h.shutdown();
     }
 
+    /// Each request the context holds when it closes is told it failed, by
+    /// its own number (a transaction by its own); a gone client's are not,
+    /// nor a step numbered 0, which is the renderer's own.
+    #[test]
+    fn a_closing_context_fails_what_it_holds_but_not_a_gone_clients() {
+        let mut h = Harness::new(None);
+        let conn = h.open_with_store(1, "held");
+        h.begin_rw(conn, 10);
+        h.begin_rw(conn, 11);
+        h.dispatch(put_request(11, 12, 1.0, b"v", Vec::new()), Vec::new());
+        h.dispatch(
+            IdbHostRequest::SubmitOp {
+                source: Harness::source(),
+                transaction_id: 11,
+                request_id: 0,
+                op: IdbWireOp::Clear { store_id: 1 },
+            },
+            Vec::new(),
+        );
+        // An `open` at a new version waits on the connection's close.
+        let open = |request_id, version| IdbHostRequest::Open {
+            source: Harness::source(),
+            request_id,
+            name: IdbString::from_utf8("held"),
+            version: Some(version),
+        };
+        h.dispatch(open(13, 2), Vec::new());
+        assert!(matches!(
+            h.next_event(),
+            IdbClientEvent::VersionChange { .. }
+        ));
+        // Another client's waits behind it, and that client goes.
+        let other = h
+            .host
+            .register_client(h.renderer_id, None, 2, h.to_renderer.clone())
+            .unwrap();
+        h.dispatch_as(other, open(20, 1), Vec::new());
+        h.host.forget_client(other);
+        assert_eq!(h.failed_now(), []);
+        // One it sent as it went is answered to no one.
+        h.dispatch_as(
+            other,
+            IdbHostRequest::Databases {
+                source: Harness::source(),
+                request_id: 21,
+            },
+            Vec::new(),
+        );
+        assert_eq!(h.failed_now(), []);
+        assert_eq!(h.drain_now(), []);
+
+        h.host.close();
+        assert!(h.host.closed_by(Instant::now() + Duration::from_secs(5)));
+        h.take_messages();
+        let mut failed = std::mem::take(&mut h.failed);
+        failed.sort_unstable_by_key(|(id, _)| *id);
+        assert_eq!(
+            failed,
+            [10, 11, 12, 13].map(|id| (id, RequestFailure::Dropped))
+        );
+        h.shutdown();
+    }
+
     #[test]
     fn abort_forget_client_and_clear_staging_drop_queued_prefetches() {
         let mut h = Harness::new(None);
@@ -2560,6 +2741,8 @@ mod tests {
             }
         ));
         assert!(h.host.staging.lock().unwrap().queues.is_empty());
+        // The abort answers the writes it held.
+        assert_eq!(h.failed_now(), []);
 
         // Reusing TransactionId(20) gets a fresh generation immune to gate1's completion.
         h.begin_rw(conn, 20);
@@ -2585,9 +2768,32 @@ mod tests {
         GatedChunkReader::release(&gate1);
         h.host.clear_staging();
         assert!(h.host.staging.lock().unwrap().queues.is_empty());
+        // A write the partition's teardown drops fails.
+        assert_eq!(h.failed_now(), [(3, RequestFailure::Dropped)]);
         GatedChunkReader::release(&gate2);
+        // A gone client's transaction and the writes it staged tell no one.
+        let (reader3, gate3) = GatedChunkReader::new(b"gone".to_vec());
+        let lease3 = h
+            .blobs
+            .register_reader(Arc::new(reader3), 0, 4, None)
+            .unwrap();
+        h.dispatch(
+            put_request(20, 4, 4.0, b"v4", Vec::new()),
+            vec![StagedBlobInput {
+                size: 4,
+                content_type: String::new(),
+                file: None,
+                data: StagedBlobData::Remote {
+                    lease: lease3,
+                    offset: 0,
+                    len: 4,
+                },
+            }],
+        );
+        GatedChunkReader::wait_started(&gate3);
         h.host.forget_client(h.client);
-        assert!(h.host.context.flush());
+        assert_eq!(h.failed_now(), []);
+        GatedChunkReader::release(&gate3);
         h.shutdown();
     }
 

@@ -313,7 +313,8 @@ pub use validity::{CompiledPattern, PatternOutcome, PendingPattern, ValidityFlag
 pub use wake_lock::{WakeLock, WakeLockSentinelData};
 pub use websocket::{
     CloseEventData, CloseEventFields, WebSocketBinaryType, WebSocketCommand, WebSocketData,
-    WebSocketEvent, WebSocketReadyState, WebSocketSendPayload, WebSocketState, WebSocketSubmitter,
+    WebSocketEvent, WebSocketIds, WebSocketReadyState, WebSocketSendPayload, WebSocketState,
+    WebSocketSubmitter,
 };
 pub use window::{
     AnimationFrame, DueNativeTimer, ElementTask, ElementTaskKind, Location, MAX_WRITE_DEPTH,

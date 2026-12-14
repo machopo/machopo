@@ -20,6 +20,7 @@ use protocol::network::{
     CredentialsMode, LoadResult, RequestDestination, RequestMode, ResourceRequest,
 };
 use protocol::renderer::{RendererMsg, Routed, SharedWorkerInit};
+use protocol::request::Responder;
 use protocol::viz::VizMsg;
 use protocol::{LocalFrameToken, PortId, SharedWorkerToken, WorkerToken};
 use renderer::{RendererFlags, RendererSender};
@@ -78,10 +79,14 @@ pub(crate) struct ClientEntry {
 }
 
 /// A client waiting for main-script fetch and `SharedWorkerStarted`, holding a
-/// browser-claimed `PortId` in [`PortRouting`].
+/// browser-claimed `PortId` in [`PortRouting`], and what answers its
+/// connection: `SharedWorkerConnected` or `SharedWorkerError`. Dropped
+/// unanswered (its document went), it tells the renderer, which stops
+/// waiting.
 struct PendingClient {
     client: ClientEntry,
     port: PortId,
+    answer: Responder<RendererSender>,
 }
 
 /// Inputs captured from the connecting `WebContents` to launch a worker-only
@@ -123,6 +128,8 @@ impl WorkerProcessLaunch {
 /// Parameters for a single `RendererHostMsg::ConnectSharedWorker` request.
 pub(crate) struct ConnectRequest {
     pub(crate) client: ClientEntry,
+    /// What answers the connection, to the client's local root.
+    pub(crate) answer: Responder<RendererSender>,
     pub(crate) url: String,
     pub(crate) name: String,
     pub(crate) module: bool,
@@ -201,6 +208,7 @@ impl SharedWorkerService {
     ) -> Result<(), BadMessageReason> {
         let ConnectRequest {
             client,
+            answer,
             url,
             name,
             module,
@@ -216,8 +224,13 @@ impl SharedWorkerService {
         if !ports.claim(client.renderer, &[port]) {
             return Err(BadMessageReason::InvalidPortMessage);
         }
+        let waiting = PendingClient {
+            client,
+            port,
+            answer,
+        };
         let Ok(parsed_url) = url::Url::parse(&url) else {
-            reject_client(pool, &ports, client, port);
+            reject_client(&ports, waiting);
             return Ok(());
         };
         let is_data_url = parsed_url.scheme() == "data";
@@ -236,7 +249,7 @@ impl SharedWorkerService {
             _ => false,
         };
         if !allowed {
-            reject_client(pool, &ports, client, port);
+            reject_client(&ports, waiting);
             return Ok(());
         }
 
@@ -267,19 +280,19 @@ impl SharedWorkerService {
             && let Some(existing) = self.workers.get_mut(&token)
         {
             if existing.options != options {
-                reject_client(pool, &ports, client, port);
+                reject_client(&ports, waiting);
                 return Ok(());
             }
             match &mut existing.state {
                 HostState::FetchingScript { pending, .. } | HostState::Starting { pending, .. } => {
-                    pending.push(PendingClient { client, port });
+                    pending.push(waiting);
                     return Ok(());
                 }
                 HostState::Running { renderer, clients } => {
                     let worker_renderer = *renderer;
                     clients.push(client);
                     let to_renderer = pool.sender(worker_renderer);
-                    deliver_connect(&ports, worker_renderer, to_renderer, token, port);
+                    deliver_connect(&ports, worker_renderer, to_renderer, token, waiting);
                     return Ok(());
                 }
             }
@@ -369,7 +382,7 @@ impl SharedWorkerService {
                 state: HostState::FetchingScript {
                     _load: load_handle,
                     request_url: parsed_url.into(),
-                    pending: vec![PendingClient { client, port }],
+                    pending: vec![waiting],
                     owner_params: Box::new(owner_params),
                     blob_maker,
                     launch: Box::new(launch),
@@ -410,18 +423,17 @@ impl SharedWorkerService {
         let owner_params = *owner_params;
         let launch = *launch;
 
-        let fail_all =
-            |this: &mut Self, pool: &mut WorkerHostPool<'_>, pending: Vec<PendingClient>| {
-                if let Some(key) = &host.key {
-                    this.by_key.remove(key);
-                }
-                for waiting in pending {
-                    reject_client(pool, &host.ports, waiting.client, waiting.port);
-                }
-            };
+        let fail_all = |this: &mut Self, pending: Vec<PendingClient>| {
+            if let Some(key) = &host.key {
+                this.by_key.remove(key);
+            }
+            for waiting in pending {
+                reject_client(&host.ports, waiting);
+            }
+        };
 
         let Ok(response) = &result else {
-            fail_all(self, pool, pending);
+            fail_all(self, pending);
             return;
         };
         let embedder_policy = resolve_worker_embedder_policy(
@@ -450,7 +462,7 @@ impl SharedWorkerService {
             renderer::decode_classic_worker_script(&result)
         };
         let Some((source, final_url)) = decoded else {
-            fail_all(self, pool, pending);
+            fail_all(self, pending);
             return;
         };
         let is_blob = is_blob_url(&response.head.url);
@@ -497,7 +509,7 @@ impl SharedWorkerService {
         ) {
             Some(renderer) => renderer,
             None => {
-                fail_all(self, pool, pending);
+                fail_all(self, pending);
                 return;
             }
         };
@@ -631,13 +643,7 @@ impl SharedWorkerService {
         let mut clients = Vec::with_capacity(pending.len());
         for waiting in pending {
             clients.push(waiting.client);
-            deliver_connect(
-                &host.ports,
-                renderer,
-                to_renderer.clone(),
-                token,
-                waiting.port,
-            );
+            deliver_connect(&host.ports, renderer, to_renderer.clone(), token, waiting);
         }
         host.state = HostState::Running { renderer, clients };
     }
@@ -667,7 +673,7 @@ impl SharedWorkerService {
         pool.unregister_shared_worker(renderer, token);
         if let HostState::Starting { pending, .. } = host.state {
             for waiting in pending {
-                reject_client(pool, &host.ports, waiting.client, waiting.port);
+                reject_client(&host.ports, waiting);
             }
         }
         self.release_worker_ref(pool, renderer);
@@ -675,7 +681,9 @@ impl SharedWorkerService {
 
     /// Handles `RendererHostMsg::SharedWorkerGone` (`self.close()` inside the
     /// worker): removes the worker from deduplication, drops any still-pending
-    /// ports without firing `error`, and releases the worker ref count.
+    /// ports without firing `error` (their clients are told they connected:
+    /// a worker that ran and closed itself didn't fail to start, as in
+    /// Chromium, WebKit and Firefox), and releases the worker ref count.
     pub(crate) fn on_worker_gone(
         &mut self,
         pool: &mut WorkerHostPool<'_>,
@@ -699,6 +707,9 @@ impl SharedWorkerService {
         if let HostState::Starting { pending, .. } = host.state {
             for waiting in pending {
                 let _ = host.ports.route(|router| router.dropped(&[waiting.port]));
+                waiting
+                    .answer
+                    .respond(|client_id| RendererMsg::SharedWorkerConnected { client_id });
             }
         }
         self.release_worker_ref(pool, renderer);
@@ -712,7 +723,10 @@ impl SharedWorkerService {
         renderer: RendererId,
         loader: u64,
     ) {
-        self.remove_clients_matching(pool, |client| {
+        // The renderer replaced the document before the browser hears it
+        // went: a connection of it waiting is told it failed, which ends
+        // the renderer's waiting (its object went with the document).
+        self.remove_clients_matching(pool, Tell::Failed, |client| {
             client.renderer == renderer && client.loader == loader
         });
     }
@@ -726,7 +740,8 @@ impl SharedWorkerService {
         renderer: RendererId,
         local_root: LocalFrameToken,
     ) {
-        self.remove_clients_matching(pool, |client| {
+        // The renderer forgets the connections of a local root as it goes.
+        self.remove_clients_matching(pool, Tell::Nothing, |client| {
             client.renderer == renderer && client.local_root == local_root
         });
     }
@@ -749,12 +764,12 @@ impl SharedWorkerService {
                 }
                 if let HostState::Starting { pending, .. } = host.state {
                     for waiting in pending {
-                        reject_client(pool, &host.ports, waiting.client, waiting.port);
+                        reject_client(&host.ports, waiting);
                     }
                 }
             }
         }
-        self.remove_clients_matching(pool, |client| client.renderer == renderer);
+        self.remove_clients_matching(pool, Tell::Nothing, |client| client.renderer == renderer);
     }
 
     /// Drops all tracked hosts, cancelling in-flight script fetches and
@@ -767,6 +782,8 @@ impl SharedWorkerService {
                 HostState::FetchingScript { pending, .. } | HostState::Starting { pending, .. } => {
                     for waiting in pending {
                         let _ = host.ports.route(|router| router.dropped(&[waiting.port]));
+                        // The browser goes, and the renderers with it.
+                        waiting.answer.forget();
                     }
                 }
                 HostState::Running { .. } => {}
@@ -802,21 +819,26 @@ impl SharedWorkerService {
     fn remove_clients_matching(
         &mut self,
         pool: &mut WorkerHostPool<'_>,
+        tell: Tell,
         matches_gone: impl Fn(&ClientEntry) -> bool,
     ) {
         let mut empty = Vec::new();
         for (&token, host) in &mut self.workers {
             let now_empty = match &mut host.state {
                 HostState::FetchingScript { pending, .. } | HostState::Starting { pending, .. } => {
-                    let mut dropped_ports = Vec::new();
-                    pending.retain(|entry| {
-                        if matches_gone(&entry.client) {
-                            dropped_ports.push(entry.port);
-                            false
-                        } else {
-                            true
+                    let (gone, staying) = std::mem::take(pending)
+                        .into_iter()
+                        .partition::<Vec<_>, _>(|entry| matches_gone(&entry.client));
+                    *pending = staying;
+                    let mut dropped_ports = Vec::with_capacity(gone.len());
+                    for entry in gone {
+                        dropped_ports.push(entry.port);
+                        match tell {
+                            // Dropped unanswered, as no answer will come.
+                            Tell::Failed => drop(entry.answer),
+                            Tell::Nothing => entry.answer.forget(),
                         }
-                    });
+                    }
                     if !dropped_ports.is_empty() {
                         let _ = host.ports.route(|router| router.dropped(&dropped_ports));
                     }
@@ -856,23 +878,38 @@ impl SharedWorkerService {
     }
 }
 
-fn reject_client(
-    pool: &WorkerHostPool<'_>,
-    ports: &PortRouting,
-    client: ClientEntry,
-    port: PortId,
-) {
-    let _ = ports.route(|router| router.dropped(&[port]));
-    pool.send_to_root(
-        client.renderer,
-        client.local_root,
-        RendererMsg::SharedWorkerError {
-            client_id: client.client_id,
-        },
-    );
+/// What the renderer is told of connections whose client went.
+#[derive(Clone, Copy)]
+enum Tell {
+    /// That they failed: it still waits for them.
+    Failed,
+    /// Nothing: it forgets them itself.
+    Nothing,
 }
 
+fn reject_client(ports: &PortRouting, waiting: PendingClient) {
+    let _ = ports.route(|router| router.dropped(&[waiting.port]));
+    waiting
+        .answer
+        .respond(|client_id| RendererMsg::SharedWorkerError { client_id });
+}
+
+/// Gives the worker client `waiting`'s port, and tells the client it is
+/// connected (its port closed, if the worker's renderer has gone: as one
+/// that closed itself, no `error`).
 fn deliver_connect(
+    ports: &PortRouting,
+    worker_renderer: RendererId,
+    to_renderer: Option<RendererSender>,
+    token: SharedWorkerToken,
+    waiting: PendingClient,
+) {
+    let PendingClient { port, answer, .. } = waiting;
+    deliver_port(ports, worker_renderer, to_renderer, token, port);
+    answer.respond(|client_id| RendererMsg::SharedWorkerConnected { client_id });
+}
+
+fn deliver_port(
     ports: &PortRouting,
     worker_renderer: RendererId,
     to_renderer: Option<RendererSender>,
@@ -1119,6 +1156,14 @@ mod tests {
             port: PortId,
         ) -> Result<(), BadMessageReason> {
             let launch = self.launch(partition);
+            let answer = protocol::request::Responder::new(
+                self.hosts.host_by_id(renderer).unwrap().sender(),
+                client_id,
+                protocol::request::RequestRoute {
+                    local_root: Some(local_root),
+                    worker: None,
+                },
+            );
             self.hosts.connect_shared_worker(ConnectRequest {
                 client: ClientEntry {
                     renderer,
@@ -1126,6 +1171,7 @@ mod tests {
                     loader,
                     client_id,
                 },
+                answer,
                 url: url.to_owned(),
                 name: name.to_owned(),
                 module,
@@ -1533,6 +1579,44 @@ mod tests {
             })
             .collect();
         assert_eq!(connected, [port1, port2]);
+        // Each client is told it connected, at its local root.
+        for (renderer, root, client) in [(r1, root1, 1), (r2, root2, 2)] {
+            let sent = f
+                .hosts
+                .host_by_id(renderer)
+                .unwrap()
+                .drain_detached_messages_for_testing();
+            assert!(
+                sent.iter().any(|(to, m)| *to == Some(root)
+                    && matches!(m, RendererMsg::SharedWorkerConnected { client_id } if *client_id == client)),
+                "{sent:?}"
+            );
+        }
+        // One that joins it running is told at once.
+        let (port5, _) = f.export_port(&p, r1, 5);
+        f.connect(
+            &p,
+            r1,
+            root1,
+            l1,
+            5,
+            "https://a.test/sw.js",
+            "ok",
+            false,
+            CredentialsMode::SameOrigin,
+            port5,
+        )
+        .unwrap();
+        assert!(
+            f.drain_messages(worker_r).iter().any(
+                |m| matches!(m, RendererMsg::SharedWorkerConnect { port, .. } if *port == port5)
+            )
+        );
+        assert!(
+            f.drain_messages(r1)
+                .iter()
+                .any(|m| matches!(m, RendererMsg::SharedWorkerConnected { client_id: 5 }))
+        );
 
         // Closing client port peer alone does NOT remove document ownership.
         assert!(p.ports().route(|r| r.close(r1, PortId([101; 16]))));
@@ -1667,7 +1751,8 @@ mod tests {
         );
         assert_eq!(f.hosts.shared_worker_process_count(), 1);
 
-        // `SharedWorkerGone` while Starting closes port without firing SharedWorkerError.
+        // `SharedWorkerGone` while Starting closes port without firing
+        // SharedWorkerError: the client is told it connected.
         f.hosts
             .handle_process_message(wr2, &RendererHostMsg::SharedWorkerGone { worker: t2 });
         let msgs = f.drain_messages(r1);
@@ -1680,9 +1765,80 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m, RendererMsg::SharedWorkerError { client_id: 2 }))
         );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, RendererMsg::SharedWorkerConnected { client_id: 2 }))
+        );
         assert_eq!(f.hosts.shared_worker_count(), 1);
         assert_eq!(f.hosts.shared_worker_process_count(), 1);
 
+        p.close();
+    }
+
+    /// A connection waiting for its worker whose document went is told it
+    /// failed (the renderer still waits for it); one whose local root went
+    /// is told nothing (the renderer forgets those as the root goes).
+    #[test]
+    fn a_waiting_connection_whose_client_went_ends_as_the_renderer_waits() {
+        let mut f = Fixture::new();
+        let p = f.partition.clone();
+        let (r1, root1, l1) = f.add_client(&p, "https://a.test/");
+        let (r2, root2, l2) = f.add_client(&p, "https://a.test/");
+        let (port1, _) = f.export_port(&p, r1, 1);
+        let (port2, _) = f.export_port(&p, r2, 2);
+        for (renderer, root, loader, client, port) in
+            [(r1, root1, l1, 1, port1), (r2, root2, l2, 2, port2)]
+        {
+            f.connect(
+                &p,
+                renderer,
+                root,
+                loader,
+                client,
+                "https://a.test/sw.js",
+                "",
+                false,
+                CredentialsMode::SameOrigin,
+                port,
+            )
+            .unwrap();
+        }
+
+        f.hosts.shared_worker_document_gone(r1, l1);
+        let sent = f
+            .hosts
+            .host_by_id(r1)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        assert!(
+            sent.iter().any(|(to, m)| *to == Some(root1)
+                && matches!(
+                    m,
+                    RendererMsg::RequestFailed {
+                        id: 1,
+                        worker: None,
+                        reason: protocol::request::RequestFailure::Dropped,
+                    }
+                )),
+            "{sent:?}"
+        );
+
+        let site = std::rc::Rc::clone(&f._sites[1]);
+        let host = f
+            .hosts
+            .release_local_root(&site, root2)
+            .expect("its only local root");
+        let sent = host.drain_detached_messages_for_testing();
+        assert!(
+            !sent.iter().any(|(_, m)| matches!(
+                m,
+                RendererMsg::RequestFailed { .. }
+                    | RendererMsg::SharedWorkerError { .. }
+                    | RendererMsg::SharedWorkerConnected { .. }
+            )),
+            "{sent:?}"
+        );
+        assert_eq!(f.hosts.shared_worker_count(), 0);
         p.close();
     }
 

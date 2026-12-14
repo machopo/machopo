@@ -30,6 +30,9 @@ pub(crate) struct IdbState {
     pub(crate) sink: Option<Box<dyn dom_api::IndexedDbSink>>,
     pub(crate) scopes: HashMap<u64, Persistent<ExecutionContext>>,
     next_scope_id: u64,
+    /// The renderer's count of requests, once installed; its own from 1
+    /// until then (an engine no renderer runs).
+    pub(crate) ids: Option<dom_api::IndexedDbIds>,
     next_id: u64,
 }
 
@@ -39,6 +42,7 @@ impl Default for IdbState {
             sink: None,
             scopes: HashMap::new(),
             next_scope_id: 1,
+            ids: None,
             next_id: 1,
         }
     }
@@ -62,6 +66,9 @@ impl IdbState {
     }
 
     pub(crate) fn next_id(&mut self) -> u64 {
+        if let Some(ids) = &self.ids {
+            return ids();
+        }
         let id = self.next_id;
         self.next_id = id.saturating_add(1);
         id

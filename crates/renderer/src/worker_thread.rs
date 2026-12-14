@@ -516,6 +516,11 @@ pub(crate) struct Workers {
     /// `ConnectSharedWorker` for `blob:` URLs revoked earlier in the same task.
     blob_urls: RefCell<Option<crate::loader::BlobUrls>>,
     running: RefCell<HashMap<u64, Running>>,
+    /// The `SharedWorker` connections waiting for the browser's answer
+    /// (`SharedWorkerConnected` or `SharedWorkerError`), by the request's
+    /// number (the client object's): the local root each is of, which
+    /// forgets them as it goes (main thread only).
+    connecting: RefCell<HashMap<u64, LocalFrameToken>>,
     /// The workers' threads, joined as the renderer goes (each ends soon
     /// after it is stopped).
     threads: RefCell<Vec<JoinHandle<()>>>,
@@ -556,8 +561,20 @@ impl Workers {
             begin_frame: RefCell::new(None),
             blob_urls: RefCell::new(None),
             running: RefCell::new(HashMap::new()),
+            connecting: RefCell::new(HashMap::new()),
             threads: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Whether `SharedWorker` connection `id` waits for the browser's
+    /// answer.
+    pub(crate) fn connecting(&self, id: u64) -> bool {
+        self.connecting.borrow().contains_key(&id)
+    }
+
+    /// `SharedWorker` connection `id` got its answer.
+    pub(crate) fn connected(&self, id: u64) {
+        self.connecting.borrow_mut().remove(&id);
     }
 
     /// Returns a shared handle to the main thread's `loader -> local_root` map
@@ -595,9 +612,14 @@ impl Workers {
         *self.blob_urls.borrow_mut() = Some(blob_urls);
     }
 
-    /// Removes loader mappings belonging to a destroyed `local_root`.
+    /// Removes loader mappings belonging to a destroyed `local_root`, and
+    /// its `SharedWorker` connections waiting (the browser forgets them
+    /// with it).
     pub(crate) fn forget_local_root_loaders(&self, local_root: LocalFrameToken) {
         self.loader_roots
+            .borrow_mut()
+            .retain(|_, root| *root != local_root);
+        self.connecting
             .borrow_mut()
             .retain(|_, root| *root != local_root);
     }
@@ -792,12 +814,10 @@ impl Workers {
         // Export writes `ExportPort` on the same control channel strictly
         // before `ConnectSharedWorker`.
         let port = dom_api::PortBridge::export(bridge.as_ref(), start.port);
-        let client_id = self.scheduler.next_worker_id();
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self
+        let client_id = self.scheduler.next_request_id();
+        let earlier = self.connecting.borrow_mut().insert(client_id, local_root);
+        debug_assert!(earlier.is_none(), "request {client_id} sent twice");
+        let sent = self
             .to_browser
             .bound(local_root)
             .send(RendererHostMsg::ConnectSharedWorker {
@@ -809,6 +829,12 @@ impl Workers {
                 credentials: crate::loader::script_credentials(start.credentials),
                 port,
             });
+        // Not sent: it fails in a task of its own, as the browser's
+        // `SharedWorkerError` would come (the object isn't made yet).
+        if let Err(error) = sent {
+            self.scheduler
+                .post_not_sent(Some(local_root), client_id, error);
+        }
         Some(client_id)
     }
 }
@@ -1415,18 +1441,26 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         Some(self.token)
     }
 
+    /// A request that isn't sent fails as on the main thread
+    /// (`RendererIndexedDbSink`).
     fn send_indexed_db(
         &self,
         mut request: protocol::indexed_db::IdbHostRequest,
         blobs: Vec<dom::BlobData>,
     ) {
         let guards = crate::blob::encode_idb_request_blobs(&mut request, &blobs);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_browser.send(RendererHostMsg::IndexedDb(request));
+        let failed = crate::blob::idb_not_sent(&request);
+        let sent = self.to_browser.send(RendererHostMsg::IndexedDb(request));
         drop(guards);
+        if let (Err(_), Some(failed)) = (&sent, failed) {
+            if let Some(abort) = failed.abort_request()
+                && let Err(error) = self.to_browser.send(RendererHostMsg::IndexedDb(abort))
+            {
+                // Gone, there is nothing to let go; an abort is short.
+                tracing::debug!(?error, "an IndexedDB abort was not sent");
+            }
+            self.not_sent(failed.id, sent);
+        }
     }
 }
 
@@ -1609,6 +1643,7 @@ fn run(thread: WorkerThread) {
                 post_task(&tasks, WorkerTask::BlobPipeReadable { read_id });
             }
         }),
+        not_sent_in(&tasks, WorkerToken::Dedicated(token)),
     );
     engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&blob_readers));
     let ws_wake_tasks = Arc::downgrade(&tasks);
@@ -1622,7 +1657,8 @@ fn run(thread: WorkerThread) {
             }
         }),
     );
-    engine.set_websocket_id_counter(blob_transport.websocket_ids());
+    engine.set_websocket_ids(blob_transport.websocket_ids());
+    engine.set_indexed_db_ids(blob_transport.indexed_db_ids());
     engine.set_websocket_submitter(crate::websocket::WebSocketManager::submitter(&websockets));
     let es_readable_tasks = Arc::downgrade(&tasks);
     let es_local_tasks = Arc::downgrade(&tasks);
@@ -1879,6 +1915,7 @@ fn run_shared(thread: SharedWorkerThread) {
                 post_task(&tasks, WorkerTask::BlobPipeReadable { read_id });
             }
         }),
+        not_sent_in(&tasks, WorkerToken::Shared(token)),
     );
     engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&blob_readers));
     let ws_wake_tasks = Arc::downgrade(&tasks);
@@ -1892,7 +1929,8 @@ fn run_shared(thread: SharedWorkerThread) {
             }
         }),
     );
-    engine.set_websocket_id_counter(blob_transport.websocket_ids());
+    engine.set_websocket_ids(blob_transport.websocket_ids());
+    engine.set_indexed_db_ids(blob_transport.indexed_db_ids());
     engine.set_websocket_submitter(crate::websocket::WebSocketManager::submitter(&websockets));
     let es_readable_tasks = Arc::downgrade(&tasks);
     let es_local_tasks = Arc::downgrade(&tasks);
@@ -2259,6 +2297,48 @@ fn maybe_finish_worker_xhr_stream(
 /// failed: a module's, its response a network error; another's (a
 /// `fetch()`'s, an XHR's, an `EventSource`'s, which stream), its end with
 /// one, which its stream's table takes if it has it.
+/// What fails a request of `worker`'s that the channel didn't take: as one
+/// the browser said failed would, in a task of its own after those posted
+/// before (the caller may be in script).
+fn not_sent_in(tasks: &Arc<WorkerScheduler>, worker: WorkerToken) -> crate::blob::NotSent {
+    let tasks = Arc::downgrade(tasks);
+    Box::new(move |id, error| {
+        if let Some(tasks) = tasks.upgrade() {
+            post_task(
+                &tasks,
+                WorkerTask::Browser(Box::new(RendererMsg::RequestFailed {
+                    id,
+                    worker: Some(worker),
+                    reason: error.into(),
+                })),
+            );
+        }
+    })
+}
+
+/// What the browser would have sent had worker `worker`'s request `id`
+/// failed, by the table of its kind that has it: a blob read's
+/// `NotReadableError`, a test blob's none, a load's network error. None for
+/// a socket's, which fails in place (its end in the browser aborted too).
+fn worker_request_failure(
+    id: u64,
+    worker: WorkerToken,
+    websockets: &RefCell<crate::websocket::WebSocketManager>,
+    blob_readers: &RefCell<crate::blob::BlobReaderManager>,
+    module_fetches: &HashSet<u64>,
+) -> Option<RendererMsg> {
+    if websockets.borrow_mut().request_failed(id) {
+        return None;
+    }
+    if let Some(event) = blob_readers.borrow().request_failure(id) {
+        return Some(RendererMsg::Blob {
+            worker: Some(worker),
+            event,
+        });
+    }
+    Some(worker_load_failure(id, module_fetches, worker))
+}
+
 fn worker_load_failure(id: u64, module_fetches: &HashSet<u64>, worker: WorkerToken) -> RendererMsg {
     let error = NetError::new(NetErrorCode::Failed, String::new());
     let streaming = !module_fetches.contains(&id);
@@ -2659,11 +2739,29 @@ fn run_worker_loop(
                         }
                     }
                 }
-                // A request of its failed: as the browser's network error
-                // would have come, after what is queued.
+                // A request of its failed: as the browser's answer would
+                // have come, after what is queued.
                 RendererMsg::RequestFailed { id, .. } => {
-                    let failure = worker_load_failure(id, &module_fetches.borrow(), worker_token);
-                    post_task(tasks, WorkerTask::Browser(Box::new(failure)));
+                    // An IndexedDB request's is in the engine's table.
+                    let failure = engine
+                        .indexed_db_request_failure(id)
+                        .map(|event| RendererMsg::IndexedDb {
+                            worker: Some(worker_token),
+                            scope_id: 0,
+                            event,
+                        })
+                        .or_else(|| {
+                            worker_request_failure(
+                                id,
+                                worker_token,
+                                websockets,
+                                blob_readers,
+                                &module_fetches.borrow(),
+                            )
+                        });
+                    if let Some(failure) = failure {
+                        post_task(tasks, WorkerTask::Browser(Box::new(failure)));
+                    }
                 }
                 // An answer to a load it no longer waits for.
                 _ => {}
@@ -2816,8 +2914,7 @@ mod tests {
 
         fn crypto_ready(&mut self, _: u64, _: dom::CryptoOutcome) {}
 
-        fn set_websocket_id_counter(&mut self, _: std::sync::Arc<base::AtomicSequenceNumber<u64>>) {
-        }
+        fn set_websocket_ids(&mut self, _: dom::WebSocketIds) {}
 
         fn set_websocket_submitter(&mut self, _: dom::WebSocketSubmitter) {}
 
@@ -2912,7 +3009,10 @@ mod tests {
             WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
             Arc::new(CanvasEncoder::new(scheduler.clone())),
             Arc::new(CryptoWorker::new(scheduler.clone())),
-            Arc::new(crate::blob::RendererBlobTransport::new(to_browser.clone())),
+            Arc::new(crate::blob::RendererBlobTransport::new(
+                to_browser.clone(),
+                scheduler.request_ids(),
+            )),
             scheduler,
             to_browser,
             Owner::Main,
@@ -3142,5 +3242,108 @@ mod tests {
                 if w == worker
                     && status.error.as_ref().is_some_and(|error| error.code == NetErrorCode::Failed)
         ));
+    }
+
+    /// A worker's request the browser says failed ends as its kind does,
+    /// found in the table of its kind: a socket's fails in place (its end
+    /// in the browser aborted), a blob read's with `NotReadableError`, any
+    /// other as a load's network error.
+    #[test]
+    fn a_workers_failed_request_ends_in_the_table_of_its_kind() {
+        use protocol::blob::{BlobClientEvent, BlobError, BlobHostRequest, WireBlobId};
+        use protocol::websocket::WebSocketHostRequest;
+
+        let worker = WorkerToken::Dedicated(DedicatedWorkerToken([2; 16]));
+        let (to_browser, browser) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        let to_browser = protocol::control_channel::BrowserSender::from(to_browser);
+        let transport = Arc::new(crate::blob::RendererBlobTransport::new(
+            to_browser.clone(),
+            Arc::default(),
+        ));
+        let blob_readers = crate::blob::BlobReaderManager::new(
+            Arc::clone(&transport),
+            Some(worker),
+            Arc::new(|_| {}),
+            Box::new(|_, _| {}),
+        );
+        let websockets = crate::websocket::WebSocketManager::new(
+            to_browser,
+            Rc::clone(&blob_readers),
+            Some((worker, 1)),
+            Box::new(|| {}),
+        );
+        websockets
+            .borrow_mut()
+            .handle_command(dom::WebSocketCommand::Open {
+                socket_id: 5,
+                loader: Some(1),
+                url: "ws://a.test/".to_owned(),
+                protocols: Vec::new(),
+            });
+        let blob = transport.adopt_host_blob(WireBlobId::Host(2), 5, String::new());
+        let dom::BlobBacking::Remote { handle, .. } = blob.backing() else {
+            panic!("{blob:?}");
+        };
+        crate::blob::BlobReaderManager::sink(&blob_readers).start_read(
+            1,
+            handle.clone(),
+            0,
+            5,
+            true,
+        );
+        let read = browser
+            .try_iter()
+            .find_map(|routed| match routed.msg {
+                RendererHostMsg::Blob(BlobHostRequest::Read { request_id, .. }) => Some(request_id),
+                _ => None,
+            })
+            .unwrap();
+        let modules = HashSet::new();
+        let failure = |id| worker_request_failure(id, worker, &websockets, &blob_readers, &modules);
+
+        assert!(failure(5).is_none());
+        assert!(browser.try_iter().any(|routed| matches!(
+            routed.msg,
+            RendererHostMsg::WebSocket(WebSocketHostRequest::Abort { socket_id: 5 })
+        )));
+        assert!(matches!(
+            failure(read),
+            Some(RendererMsg::Blob {
+                worker: Some(w),
+                event: BlobClientEvent::ReadStarted {
+                    request_id,
+                    result: Err(BlobError::NotReadable),
+                    ..
+                },
+            }) if w == worker && request_id == read
+        ));
+        assert!(matches!(
+            failure(77),
+            Some(RendererMsg::ResourceComplete { request_id: 77, worker: Some(w), .. })
+                if w == worker
+        ));
+    }
+
+    /// What tells a worker's tables a request wasn't sent fails it in a
+    /// task of the worker's, as the browser's failure would come.
+    #[test]
+    fn a_workers_request_not_sent_fails_in_its_task() {
+        let worker = WorkerToken::Shared(SharedWorkerToken([3; 16]));
+        let tasks = Arc::new(WorkerScheduler::default());
+        let not_sent = not_sent_in(&tasks, worker);
+        not_sent(4, protocol::control_channel::SendError::Gone);
+        assert!(matches!(
+            tasks.try_next(|_| true),
+            Some(WorkerTask::Browser(msg))
+                if matches!(*msg, RendererMsg::RequestFailed {
+                    id: 4,
+                    worker: Some(w),
+                    reason: protocol::request::RequestFailure::Gone,
+                } if w == worker)
+        ));
+        drop(tasks);
+        // Its thread gone: nothing.
+        not_sent(5, protocol::control_channel::SendError::Gone);
     }
 }

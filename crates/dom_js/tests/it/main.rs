@@ -52,6 +52,7 @@ mod html_elements;
 mod idle;
 mod images;
 mod ime;
+mod indexed_db_failures;
 mod indexed_query;
 mod info_front;
 mod inner_text;

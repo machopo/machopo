@@ -17,8 +17,8 @@ use protocol::message_name::Named;
 use protocol::network::{LoadResult, RedirectInfo};
 use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{
-    FocusedFrameTarget, FrameReplicationState, HistoryEntryParams, RendererHostMsg, RendererMsg,
-    VisualProperties,
+    FocusedFrameTarget, FrameReplicationState, HistoryEntryParams, PopupMenuResult,
+    RendererHostMsg, RendererMsg, VisualProperties,
 };
 use protocol::viz::{BeginFrameArgs, CompositorFrameSinkSender, FrameSinkId};
 use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken};
@@ -258,7 +258,7 @@ pub(crate) fn install_port_bridge(
     if scheduler.port_bridge().is_some() {
         return;
     }
-    let bridge = crate::port_bridge::PortBridge::new(to_browser);
+    let bridge = crate::port_bridge::PortBridge::new(to_browser, scheduler.request_ids());
     if let Some(make_codec) = script_engine.message_codec {
         bridge.set_codec(make_codec());
     }
@@ -736,7 +736,7 @@ struct LocalRootWidget {
     intersections_due: Option<f64>,
     resize_loop_error: bool,
     animations_running: bool,
-    popup: Option<dom::NodeId>,
+    popup: Option<ShownPopup>,
     popup_closed_by_press: Option<dom::NodeId>,
     pending_mouse_move: Option<MouseMove>,
     cursor: protocol::renderer::CursorType,
@@ -767,6 +767,15 @@ use crate::frame_view::{SentChildVisualProperties, should_send_child_visual_prop
 
 /// Short-lived static split borrow of one [`LocalRootWidget`], its
 /// [`PageState`], the process-wide `engine`, and [`ThreadState`].
+/// A select's dropdown the browser shows (`ShowPopupMenu`), and the
+/// request's number: only its result closes it, not one that crossed a
+/// later request (Chromium's `ExternalPopupMenu` is its own mojo client).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct ShownPopup {
+    select: dom::NodeId,
+    id: u64,
+}
+
 struct ActiveRoot<'a> {
     root: &'a mut LocalRootWidget,
     page: &'a mut PageState,
@@ -890,15 +899,24 @@ impl RenderThread {
             .port_bridge()
             .and_then(|bridge| bridge.blob_transport())
             .unwrap_or_else(|| {
-                Arc::new(crate::blob::RendererBlobTransport::new(to_browser.clone()))
+                Arc::new(crate::blob::RendererBlobTransport::new(
+                    to_browser.clone(),
+                    scheduler.request_ids(),
+                ))
             });
         let blob_wake_scheduler = Arc::downgrade(&scheduler);
+        let blob_failed_scheduler = Arc::downgrade(&scheduler);
         let blob_readers = crate::blob::BlobReaderManager::new(
             Arc::clone(&blob_transport),
             None,
             Arc::new(move |read_id| {
                 if let Some(scheduler) = blob_wake_scheduler.upgrade() {
                     scheduler.post_blob_pipe_readable(read_id);
+                }
+            }),
+            Box::new(move |id, error| {
+                if let Some(scheduler) = blob_failed_scheduler.upgrade() {
+                    scheduler.post_not_sent(None, id, error);
                 }
             }),
         );
@@ -1265,7 +1283,7 @@ impl RenderThread {
                 let owner = self.owner_of_node(select).or_else(|| {
                     self.local_roots
                         .iter()
-                        .find(|r| r.popup == Some(select))
+                        .find(|r| r.popup.is_some_and(|popup| popup.select == select))
                         .map(|r| r.token)
                 });
                 if let Some(owner) = owner
@@ -2365,9 +2383,12 @@ impl RenderThread {
     /// What the browser would have sent had the main thread's request `id`
     /// failed, by the table of its kind that has it (the ids are the
     /// renderer's one count's, so one at most): an `EventSource`'s or a
-    /// load's end with a network error, a navigation's drop (of local root
-    /// `local_root`'s, where the browser routes it). None for one no table
-    /// has: answered, cancelled, or of a local root gone.
+    /// load's end with a network error, a blob read's `NotReadableError`, a
+    /// `SharedWorker`'s `error`, an IndexedDB request's `UnknownError`, and
+    /// of local root `local_root`'s (where the browser routes them) a
+    /// navigation's drop and a dropdown's cancel. None for a socket's,
+    /// failed in place, and for one no table has: answered, cancelled, or
+    /// of a local root gone.
     fn request_failure(
         &mut self,
         local_root: Option<LocalFrameToken>,
@@ -2383,11 +2404,46 @@ impl RenderThread {
         if let Some(failure) = self.thread.request_urls.failure(id) {
             return Some(failure);
         }
-        let frame = self.active_root(local_root?)?.navigating_frame(id)?;
-        Some(RendererMsg::NavigationDropped {
-            frame: protocol::FrameToken::Local(frame),
-            id,
-        })
+        // A socket's fails in place: its end in the browser is aborted too.
+        if self.thread.websockets.borrow_mut().request_failed(id) {
+            return None;
+        }
+        if let Some(event) = self.thread.blob_readers.borrow().request_failure(id) {
+            return Some(RendererMsg::Blob {
+                worker: None,
+                event,
+            });
+        }
+        if self.thread.workers.connecting(id) {
+            return Some(RendererMsg::SharedWorkerError { client_id: id });
+        }
+        if let Some((scope_id, event)) = self
+            .engine
+            .as_mut()
+            .and_then(|engine| engine.indexed_db_request_failure(id))
+        {
+            return Some(RendererMsg::IndexedDb {
+                worker: None,
+                scope_id,
+                event,
+            });
+        }
+        let mut active = self.active_root(local_root?)?;
+        if let Some(frame) = active.navigating_frame(id) {
+            return Some(RendererMsg::NavigationDropped {
+                frame: protocol::FrameToken::Local(frame),
+                id,
+            });
+        }
+        // A dropdown's: as the user dismissed it.
+        active
+            .root
+            .popup
+            .is_some_and(|popup| popup.id == id)
+            .then_some(RendererMsg::PopupMenuClosed {
+                id,
+                result: PopupMenuResult::Canceled { by_press: false },
+            })
     }
 
     /// Returns false on shutdown.
@@ -2865,10 +2921,14 @@ impl RenderThread {
                 self.thread.shared_workers.terminate(worker);
             }
             RendererMsg::SharedWorkerError { client_id } => {
+                self.thread.workers.connected(client_id);
                 if let Some(engine) = self.engine.as_mut() {
                     engine.shared_worker_error(client_id);
                     self.send_harness_results();
                 }
+            }
+            RendererMsg::SharedWorkerConnected { client_id } => {
+                self.thread.workers.connected(client_id);
             }
             RendererMsg::IndexedDb {
                 worker: None,
@@ -3076,11 +3136,11 @@ impl RenderThread {
                     active.advance_focus(request_id, from, reverse);
                 }
             }
-            RendererMsg::PopupMenuClosed(result) => {
+            RendererMsg::PopupMenuClosed { id, result } => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r))
-                    && let Some(select) = active.root.popup.take()
+                    && let Some(popup) = active.root.popup.take_if(|popup| popup.id == id)
                 {
-                    active.close_popup(select, result);
+                    active.close_popup(popup.select, result);
                     active.handle_popup_requests();
                     active.request_next_frame_if_dom_changed();
                     active.send_harness_results();
@@ -4143,6 +4203,11 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// The IndexedDB transaction a [`StubEngine`] waits on, of its document
+    /// scope [`STUB_IDB_SCOPE`].
+    const STUB_IDB_TRANSACTION: u64 = 1 << 40;
+    const STUB_IDB_SCOPE: u64 = 3;
+
     struct StubRoot {
         page: dom_api::PageId,
         token: LocalFrameToken,
@@ -4802,6 +4867,23 @@ mod tests {
             let drained = std::mem::take(&mut self.events);
             (!drained.is_empty()).then(|| drained.join("\n"))
         }
+        fn set_indexed_db_ids(&mut self, ids: dom_api::IndexedDbIds) {
+            self.record(format!("indexed_db id {}", ids()));
+        }
+        fn indexed_db_request_failure(
+            &mut self,
+            id: u64,
+        ) -> Option<(u64, protocol::indexed_db::IdbClientEvent)> {
+            (id == STUB_IDB_TRANSACTION).then(|| {
+                (
+                    STUB_IDB_SCOPE,
+                    protocol::indexed_db::IdbClientEvent::TransactionAbort {
+                        transaction_id: id,
+                        error: protocol::indexed_db::IdbWireError::Unknown(String::new()),
+                    },
+                )
+            })
+        }
         fn local_root_take_harness_results(&mut self, _: dom_api::FrameId) -> Option<String> {
             None
         }
@@ -4921,6 +5003,358 @@ mod tests {
             referrer_policy: protocol::network::ReferrerPolicy::Default,
             permissions_policy: protocol::permissions_policy::WirePermissionsPolicy::default(),
         }
+    }
+
+    fn start_shared_worker(thread: &RenderThread) -> u64 {
+        thread
+            .thread
+            .workers
+            .host()
+            .start_shared_worker(dom_api::SharedWorkerStart {
+                url: Url::parse("https://a.test/sw.js").unwrap(),
+                name: String::new(),
+                module: false,
+                credentials: dom::ScriptCors::Anonymous,
+                owner_origin: None,
+                owner_document: None,
+                owner_loader: Some(7),
+                port: dom::PortEnd::pair().0,
+            })
+            .unwrap()
+    }
+
+    /// A `SharedWorker`'s connection waits for the browser's answer: one
+    /// that failed fires its `error`, as the browser's `SharedWorkerError`
+    /// would, and one answered either way, or of a local root gone, isn't
+    /// waited for. One not sent fails in a task of its own.
+    #[test]
+    fn a_shared_workers_connection_waits_for_its_answer() {
+        let (mut thread, from_renderer, _viz_rx) = make_test_thread();
+        let (to_browser, from_bridge) = crossbeam_channel::unbounded();
+        install_port_bridge(
+            &thread.thread.scheduler,
+            BrowserSender::from(to_browser),
+            StubEngine::factory(),
+        );
+        let root = LocalFrameToken([0x45; 16]);
+        thread.thread.workers.record_loader_root(7, root);
+        let [failed, connected, errored, gone] = [(); 4].map(|()| start_shared_worker(&thread));
+        let sent: Vec<u64> = from_renderer
+            .try_iter()
+            .filter_map(|routed| match routed.msg {
+                RendererHostMsg::ConnectSharedWorker { client_id, .. } => Some(client_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [failed, connected, errored, gone]);
+        drop(from_bridge);
+
+        assert!(matches!(
+            thread.request_failure(Some(root), failed),
+            Some(RendererMsg::SharedWorkerError { client_id }) if client_id == failed
+        ));
+        thread.handle_message(
+            Some(root),
+            RendererMsg::SharedWorkerError { client_id: failed },
+        );
+        assert!(thread.request_failure(Some(root), failed).is_none());
+        thread.handle_message(
+            Some(root),
+            RendererMsg::SharedWorkerConnected {
+                client_id: connected,
+            },
+        );
+        assert!(thread.request_failure(Some(root), connected).is_none());
+        thread.handle_message(
+            Some(root),
+            RendererMsg::SharedWorkerError { client_id: errored },
+        );
+        assert!(thread.request_failure(Some(root), errored).is_none());
+        assert!(thread.thread.workers.connecting(gone));
+        thread.thread.workers.forget_local_root_loaders(root);
+        assert!(!thread.thread.workers.connecting(gone));
+
+        // Not sent: its failure comes after what is queued, to its local
+        // root, and finds it waiting.
+        drop(from_renderer);
+        thread.thread.workers.record_loader_root(7, root);
+        let unsent = start_shared_worker(&thread);
+        let posted = std::iter::from_fn(|| thread.thread.scheduler.try_next(TaskQueues::ALL))
+            .find_map(|task| match task {
+                MainThreadTask::Browser { local_root, msg } => Some((local_root, *msg)),
+                _ => None,
+            });
+        assert!(
+            matches!(
+                posted,
+                Some((Some(to), RendererMsg::RequestFailed { id, worker: None, .. }))
+                    if to == root && id == unsent
+            ),
+            "{posted:?}"
+        );
+        assert!(matches!(
+            thread.request_failure(Some(root), unsent),
+            Some(RendererMsg::SharedWorkerError { client_id }) if client_id == unsent
+        ));
+        shutdown_test_thread(thread);
+    }
+
+    /// A blob read's and a socket's request of the main thread's that the
+    /// browser says failed are found in their tables: the read ends with
+    /// `NotReadableError`, the socket fails in place (its end in the
+    /// browser aborted). A read not sent fails in a task of its own.
+    #[test]
+    fn a_failed_blob_read_and_socket_end_in_their_tables() {
+        use protocol::blob::{BlobClientEvent, BlobError, BlobHostRequest, WireBlobId};
+        use protocol::websocket::WebSocketHostRequest;
+
+        let (mut thread, from_renderer, _viz_rx) = make_test_thread();
+        let blob =
+            thread
+                .thread
+                .blob_transport
+                .adopt_host_blob(WireBlobId::Host(2), 5, String::new());
+        let dom::BlobBacking::Remote { handle, .. } = blob.backing() else {
+            panic!("{blob:?}");
+        };
+        let sink = crate::blob::BlobReaderManager::sink(&thread.thread.blob_readers);
+        sink.start_read(1, handle.clone(), 0, 5, true);
+        let read = from_renderer
+            .try_iter()
+            .find_map(|routed| match routed.msg {
+                RendererHostMsg::Blob(BlobHostRequest::Read { request_id, .. }) => Some(request_id),
+                _ => None,
+            })
+            .unwrap();
+        let socket = read + 1000;
+        thread
+            .thread
+            .websockets
+            .borrow_mut()
+            .handle_command(dom::WebSocketCommand::Open {
+                socket_id: socket,
+                loader: Some(1),
+                url: "ws://a.test/".to_owned(),
+                protocols: Vec::new(),
+            });
+
+        assert!(matches!(
+            thread.request_failure(None, read),
+            Some(RendererMsg::Blob {
+                worker: None,
+                event: BlobClientEvent::ReadStarted {
+                    request_id,
+                    result: Err(BlobError::NotReadable),
+                    ..
+                },
+            }) if request_id == read
+        ));
+        assert!(thread.request_failure(None, socket).is_none());
+        assert!(from_renderer.try_iter().any(|routed| matches!(
+            routed.msg,
+            RendererHostMsg::WebSocket(WebSocketHostRequest::Abort { socket_id })
+                if socket_id == socket
+        )));
+        assert!(!thread.thread.websockets.borrow_mut().request_failed(socket));
+
+        drop(from_renderer);
+        sink.start_read(2, handle.clone(), 0, 5, true);
+        let posted = std::iter::from_fn(|| thread.thread.scheduler.try_next(TaskQueues::ALL))
+            .find_map(|task| match task {
+                MainThreadTask::Browser { local_root, msg } => Some((local_root, *msg)),
+                _ => None,
+            });
+        let Some((
+            None,
+            RendererMsg::RequestFailed {
+                id, worker: None, ..
+            },
+        )) = posted
+        else {
+            panic!("{posted:?}");
+        };
+        assert!(matches!(
+            thread.request_failure(None, id),
+            Some(RendererMsg::Blob { event: BlobClientEvent::ReadStarted { request_id, .. }, .. })
+                if request_id == id
+        ));
+        drop(sink);
+        shutdown_test_thread(thread);
+    }
+
+    /// The engine's sockets are numbered by the renderer's count of
+    /// requests, so the browser's failure for one is found in the sockets'
+    /// table and no other.
+    #[test]
+    fn the_engines_sockets_are_numbered_with_the_renderers_requests() {
+        let (mut thread, _from_renderer, _viz_rx) = make_test_thread();
+        thread.ensure_engine(false);
+        let before = thread.thread.scheduler.next_request_id();
+        let engine = thread.engine.as_mut().unwrap();
+        let socket = engine.dom_mut().mutate(|cx| {
+            let document = cx.create_document(true);
+            let window = cx.create_window(document);
+            let (_, socket) = cx.create_websocket(
+                cx.window_context(window),
+                "ws://a.test/".to_owned(),
+                "http://a.test".to_owned(),
+            );
+            socket
+        });
+        assert_eq!(Some(socket), before.checked_add(1));
+        assert_eq!(
+            thread.thread.scheduler.next_request_id(),
+            socket.checked_add(1).unwrap()
+        );
+        shutdown_test_thread(thread);
+    }
+
+    /// The engine's IndexedDB requests take their numbers from the
+    /// renderer's count; one that failed is found in the engine's table,
+    /// and fails in its document's scope.
+    #[test]
+    fn indexed_db_requests_are_the_renderers_and_fail_in_the_engines_table() {
+        let (mut thread, _from_renderer, _viz_rx) = make_test_thread();
+        let before = thread.thread.scheduler.next_request_id();
+        thread.ensure_engine(false);
+        let events = take_stub_events(&mut thread);
+        let first = before.checked_add(1).unwrap();
+        assert!(
+            events.contains(&format!("indexed_db id {first}")),
+            "{events:?}"
+        );
+        assert!(matches!(
+            thread.request_failure(None, STUB_IDB_TRANSACTION),
+            Some(RendererMsg::IndexedDb {
+                worker: None,
+                scope_id: STUB_IDB_SCOPE,
+                event: protocol::indexed_db::IdbClientEvent::TransactionAbort { transaction_id, .. },
+            }) if transaction_id == STUB_IDB_TRANSACTION
+        ));
+        assert!(
+            thread
+                .request_failure(None, STUB_IDB_TRANSACTION + 1)
+                .is_none()
+        );
+        shutdown_test_thread(thread);
+    }
+
+    /// An IndexedDB request the main thread's sink doesn't send fails in a
+    /// task of its own; a transaction's own step fails the transaction; a
+    /// message nothing waits on, nothing.
+    #[test]
+    fn an_indexed_db_request_not_sent_fails_after_what_is_queued() {
+        use dom_api::IndexedDbSink;
+        use protocol::indexed_db::{IdbHostRequest, IdbSource, IdbWireOp};
+
+        let (thread, _from_renderer, _viz_rx) = make_test_thread();
+        let (to_browser, from_renderer) = crossbeam_channel::unbounded();
+        drop(from_renderer);
+        let sink = documents::RendererIndexedDbSink {
+            to_browser: BrowserSender::from(to_browser),
+            scheduler: thread.thread.scheduler.clone(),
+        };
+        let source = IdbSource::Document {
+            loader: 7,
+            scope_id: 1,
+        };
+        let op = |request_id| IdbHostRequest::SubmitOp {
+            source,
+            transaction_id: 9,
+            request_id,
+            op: IdbWireOp::Clear { store_id: 1 },
+        };
+        sink.send(op(5), Vec::new());
+        sink.send(op(0), Vec::new());
+        sink.send(
+            IdbHostRequest::CloseConnection {
+                source,
+                connection_id: 1,
+            },
+            Vec::new(),
+        );
+        let failed: Vec<u64> =
+            std::iter::from_fn(|| thread.thread.scheduler.try_next(TaskQueues::ALL))
+                .filter_map(|task| match task {
+                    MainThreadTask::Browser {
+                        local_root: None,
+                        msg,
+                    } => match *msg {
+                        RendererMsg::RequestFailed {
+                            id, worker: None, ..
+                        } => Some(id),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(failed, [5, 9]);
+        shutdown_test_thread(thread);
+    }
+
+    /// A select's dropdown is closed by its own request's answer only, not
+    /// one that crossed a later request; one whose request failed is
+    /// canceled, as if the user dismissed it.
+    #[test]
+    fn a_dropdown_closes_by_its_own_answer() {
+        let (mut thread, _from_renderer, _viz_rx) = make_test_thread();
+        let root = LocalFrameToken([0x46; 16]);
+        thread.handle_message(
+            None,
+            RendererMsg::CreateLocalRoot {
+                opened_by_script: false,
+                opener: None,
+                local_root: root,
+                devtools_frame_token: DevToolsFrameToken([0x23; 16]),
+                page: PageToken(0x24),
+                is_main_frame: true,
+                parent: None,
+                replication: FrameReplicationState::default(),
+                replaces: None,
+                frame_sink_id: FrameSinkId {
+                    client_id: 1,
+                    sink_id: 1,
+                },
+                visual_properties: VisualProperties::default(),
+                hidden: false,
+                focused: true,
+                is_focused_frame: true,
+            },
+        );
+        let shown = ShownPopup {
+            select: dom::NodeId::from_raw(3),
+            id: 9,
+        };
+        thread.local_roots[0].popup = Some(shown);
+        let accepted = PopupMenuResult::Accepted {
+            index: 0,
+            by_keyboard: false,
+        };
+        thread.handle_message(
+            Some(root),
+            RendererMsg::PopupMenuClosed {
+                id: 8,
+                result: accepted,
+            },
+        );
+        assert_eq!(thread.local_roots[0].popup, Some(shown));
+        assert!(thread.request_failure(Some(root), 8).is_none());
+
+        let failure = thread.request_failure(Some(root), 9);
+        assert!(
+            matches!(
+                failure,
+                Some(RendererMsg::PopupMenuClosed {
+                    id: 9,
+                    result: PopupMenuResult::Canceled { by_press: false },
+                })
+            ),
+            "{failure:?}"
+        );
+        thread.handle_message(Some(root), failure.unwrap());
+        assert_eq!(thread.local_roots[0].popup, None);
+        assert!(thread.request_failure(Some(root), 9).is_none());
+        shutdown_test_thread(thread);
     }
 
     /// A request of the main thread's the browser says failed ends as its

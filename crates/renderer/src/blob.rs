@@ -2,7 +2,7 @@
 //! grants and per-thread incremental `ipc::data_pipe` stream draining.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -14,13 +14,14 @@ use dom::{
 use dom_api::{BlobPullResult, BlobReadEvent, BlobReadSink};
 use ipc::data_pipe::{Consumer, Read};
 use protocol::blob::{
-    BLOB_READ_CHUNK_BYTES, BlobClientEvent, BlobDataWire, BlobHostRequest, BlobPartWire,
+    BLOB_READ_CHUNK_BYTES, BlobClientEvent, BlobDataWire, BlobError, BlobHostRequest, BlobPartWire,
     BlobUrlData, MAX_BLOB_BYTE_LENGTH, MAX_BLOB_ITEMS, MAX_INLINE_BLOB_UPLOAD_BYTES,
     SerializedBlob, WireBlobId, WireFileInfo,
 };
-use protocol::control_channel::BrowserSender;
+use protocol::control_channel::{BrowserSender, SendError};
 use protocol::network::{PostData, RequestBodyPart};
 use protocol::renderer::RendererHostMsg;
+use protocol::request::RequestIds;
 use protocol::{BigBuffer, WorkerToken};
 
 const _: () = assert!(MAX_REMOTE_BLOB_BYTE_LENGTH == MAX_BLOB_BYTE_LENGTH);
@@ -240,6 +241,58 @@ pub(crate) fn encode_idb_request_blobs(
     }
 }
 
+/// What fails if an IndexedDB request isn't sent ([`idb_not_sent`]).
+pub(crate) struct IdbNotSent {
+    /// The request numbered so: the request, or the transaction a step of
+    /// its own (a backfill, its commit or abort) is of.
+    pub(crate) id: u64,
+    /// The transaction to abort in the browser, which waits on the step.
+    pub(crate) abort: Option<(protocol::indexed_db::IdbSource, u64)>,
+}
+
+impl IdbNotSent {
+    /// What tells the browser to let go of the transaction that waits on
+    /// the step that wasn't sent.
+    pub(crate) fn abort_request(&self) -> Option<protocol::indexed_db::IdbHostRequest> {
+        let (source, transaction_id) = self.abort?;
+        Some(protocol::indexed_db::IdbHostRequest::AbortTransaction {
+            source,
+            transaction_id,
+            error: protocol::indexed_db::IdbWireError::Unknown(String::new()),
+        })
+    }
+}
+
+/// What fails if `request` isn't sent (the channel refuses one longer than
+/// a message may be): none for one nothing waits on (acknowledging a
+/// `versionchange`, closing a connection, forgetting a scope).
+pub(crate) fn idb_not_sent(request: &protocol::indexed_db::IdbHostRequest) -> Option<IdbNotSent> {
+    use protocol::indexed_db::IdbHostRequest;
+    let (id, abort) = match *request {
+        IdbHostRequest::Databases { request_id, .. }
+        | IdbHostRequest::Open { request_id, .. }
+        | IdbHostRequest::DeleteDatabase { request_id, .. } => (request_id, None),
+        // A backfill, numbered 0, is the transaction's own step.
+        IdbHostRequest::SubmitOp {
+            source,
+            transaction_id,
+            request_id: 0,
+            ..
+        }
+        | IdbHostRequest::CommitTransaction {
+            source,
+            transaction_id,
+        } => (transaction_id, Some((source, transaction_id))),
+        IdbHostRequest::SubmitOp { request_id, .. } => (request_id, None),
+        IdbHostRequest::BeginTransaction { transaction_id, .. }
+        | IdbHostRequest::AbortTransaction { transaction_id, .. } => (transaction_id, None),
+        IdbHostRequest::AckVersionChange { .. }
+        | IdbHostRequest::CloseConnection { .. }
+        | IdbHostRequest::ForgetScope { .. } => return None,
+    };
+    Some(IdbNotSent { id, abort })
+}
+
 /// Immediately extracts and adopts every `SerializedBlob` attached to an
 /// inbound [`protocol::indexed_db::IdbClientEvent`] in record order so dropping
 /// the event on a torn-down or inactive context deterministically releases all
@@ -375,10 +428,10 @@ pub(crate) fn to_post_data(content_type: String, body: &BodyData) -> PostData {
 pub(crate) struct RendererBlobTransport {
     to_browser: BrowserSender,
     next_client_id: AtomicSequenceNumber<u64>,
-    next_read_id: AtomicSequenceNumber<u64>,
-    /// Shared across the main thread and every worker thread in one renderer
-    /// so `WebSocket` ids never collide on the single browser control channel.
-    next_websocket_id: Arc<AtomicSequenceNumber<u64>>,
+    /// The renderer's count of requests waiting for the browser's answer:
+    /// what numbers a read and each thread's `WebSocket`s, as every such
+    /// request, so the browser tells one failed by its number alone.
+    request_ids: Arc<RequestIds>,
     /// Shared across the main thread and every worker thread in one renderer
     /// so `BroadcastChannel` ids never collide on the single browser control
     /// channel.
@@ -391,12 +444,11 @@ pub(crate) struct RendererBlobTransport {
 impl RendererBlobTransport {
     /// Creates a per-renderer transport sending Blob registry IPC messages on
     /// `to_browser`.
-    pub(crate) fn new(to_browser: BrowserSender) -> Self {
+    pub(crate) fn new(to_browser: BrowserSender, request_ids: Arc<RequestIds>) -> Self {
         Self {
             to_browser,
             next_client_id: AtomicSequenceNumber::<u64>::starting_at(1),
-            next_read_id: AtomicSequenceNumber::<u64>::starting_at(1),
-            next_websocket_id: Arc::new(AtomicSequenceNumber::<u64>::starting_at(1)),
+            request_ids,
             next_broadcast_channel_id: Arc::new(AtomicSequenceNumber::<u64>::starting_at(1)),
             broadcast_attachments: Arc::new(
                 crate::broadcast_channel::LocalBroadcastAttachments::default(),
@@ -404,9 +456,18 @@ impl RendererBlobTransport {
         }
     }
 
-    /// Returns this renderer's shared `WebSocket` socket identifier allocator.
-    pub(crate) fn websocket_ids(&self) -> Arc<AtomicSequenceNumber<u64>> {
-        Arc::clone(&self.next_websocket_id)
+    /// Where a thread's `WebSocket`s take their ids: the renderer's count of
+    /// requests.
+    pub(crate) fn websocket_ids(&self) -> dom::WebSocketIds {
+        let ids = Arc::clone(&self.request_ids);
+        Box::new(move || ids.next())
+    }
+
+    /// Where a thread's IndexedDB requests and transactions take their
+    /// numbers: the renderer's count of requests.
+    pub(crate) fn indexed_db_ids(&self) -> dom_api::IndexedDbIds {
+        let ids = Arc::clone(&self.request_ids);
+        Box::new(move || ids.next())
     }
 
     /// Returns this renderer's shared `BroadcastChannel` identifier allocator.
@@ -432,20 +493,17 @@ impl RendererBlobTransport {
         BlobData::from_remote(RemoteBlob::new(from_wire_id(id), transport), size, type_)
     }
 
-    /// Sends a streaming range-read request and returns its unique request ID.
+    /// Sends a streaming range-read request: its number, and whether it
+    /// went.
     pub(crate) fn request_read(
         &self,
         worker: Option<WorkerToken>,
         id: RemoteBlobId,
         offset: u64,
         len: u64,
-    ) -> u64 {
-        let request_id = self.next_read_id.get_next();
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self
+    ) -> (u64, Result<(), SendError>) {
+        let request_id = self.request_ids.next();
+        let sent = self
             .to_browser
             .send(RendererHostMsg::Blob(BlobHostRequest::Read {
                 request_id,
@@ -454,27 +512,25 @@ impl RendererBlobTransport {
                 offset,
                 len,
             }));
-        request_id
+        (request_id, sent)
     }
 
-    /// Sends a `web_tests`-only request to export a named fixture blob.
+    /// Sends a `web_tests`-only request to export a named fixture blob: its
+    /// number, and whether it went.
     pub(crate) fn acquire_test_blob(
         &self,
         worker: Option<WorkerToken>,
-        request_id: u64,
         name: String,
-    ) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self
+    ) -> (u64, Result<(), SendError>) {
+        let request_id = self.request_ids.next();
+        let sent = self
             .to_browser
             .send(RendererHostMsg::Blob(BlobHostRequest::AcquireTestBlob {
                 request_id,
                 worker,
                 name,
             }));
+        (request_id, sent)
     }
 }
 
@@ -592,9 +648,22 @@ pub(crate) struct BlobReaderManager {
     transport: Arc<RendererBlobTransport>,
     worker: Option<WorkerToken>,
     wake: Arc<dyn Fn(u64) + Send + Sync>,
+    /// Fails a request of this thread's that didn't go, in a task of its
+    /// own (the caller may be in script).
+    not_sent: NotSent,
     active: HashMap<u64, ActiveRead>,
+    /// The reads waiting for the browser's `ReadStarted`, by the request's
+    /// number: the read each is of.
     ipc_to_read: HashMap<u64, u64>,
+    /// The `web_tests` fixture blobs waiting for `TestBlobAcquired`, by the
+    /// request's number.
+    test_blobs: HashSet<u64>,
 }
+
+/// What fails request `id` of a thread's, which the channel didn't take
+/// (`error`): in a task of its own, after those posted before, as the
+/// browser's failure would come.
+pub(crate) type NotSent = Box<dyn Fn(u64, SendError)>;
 
 impl BlobReaderManager {
     pub(crate) fn transport(&self) -> Arc<RendererBlobTransport> {
@@ -605,14 +674,36 @@ impl BlobReaderManager {
         transport: Arc<RendererBlobTransport>,
         worker: Option<WorkerToken>,
         wake: Arc<dyn Fn(u64) + Send + Sync>,
+        not_sent: NotSent,
     ) -> Rc<RefCell<Self>> {
         Rc::new(RefCell::new(Self {
             transport,
             worker,
             wake,
+            not_sent,
             active: HashMap::new(),
             ipc_to_read: HashMap::new(),
+            test_blobs: HashSet::new(),
         }))
+    }
+
+    /// What the browser would have answered request `id` of this thread's,
+    /// which failed, if it is a read's or a fixture blob's: as one that
+    /// can't be read (`NotReadableError`), as no fixture.
+    pub(crate) fn request_failure(&self, id: u64) -> Option<BlobClientEvent> {
+        if self.ipc_to_read.contains_key(&id) {
+            return Some(BlobClientEvent::ReadStarted {
+                request_id: id,
+                result: Err(BlobError::NotReadable),
+                pipe: None,
+            });
+        }
+        self.test_blobs
+            .contains(&id)
+            .then_some(BlobClientEvent::TestBlobAcquired {
+                request_id: id,
+                result: None,
+            })
     }
 
     /// Creates the [`BlobReadSink`] bridge handed to the thread's script engine.
@@ -697,6 +788,9 @@ impl BlobReaderManager {
                     .map_or(BlobDispatch::None, |ev| BlobDispatch::Read(read_id, ev))
             }
             BlobClientEvent::TestBlobAcquired { request_id, result } => {
+                if !this.borrow_mut().test_blobs.remove(&request_id) {
+                    return BlobDispatch::None;
+                }
                 let transport = Arc::clone(&this.borrow().transport);
                 let blob = result
                     .map(|(id, size, mime_type)| transport.adopt_host_blob(id, size, mime_type));
@@ -885,11 +979,10 @@ impl BlobReaderManager {
         len: u64,
         report_progress: bool,
     ) {
-        let ipc_request_id = self
-            .transport
-            .request_read(self.worker, handle.id(), offset, len);
-        self.ipc_to_read.insert(ipc_request_id, read_id);
-        self.active.insert(
+        let (ipc_request_id, sent) =
+            self.transport
+                .request_read(self.worker, handle.id(), offset, len);
+        self.record(
             read_id,
             ActiveRead {
                 _handle: handle,
@@ -901,6 +994,7 @@ impl BlobReaderManager {
                     buf: Vec::new(),
                 },
             },
+            sent,
         );
     }
 
@@ -911,11 +1005,10 @@ impl BlobReaderManager {
         offset: u64,
         len: u64,
     ) {
-        let ipc_request_id = self
-            .transport
-            .request_read(self.worker, handle.id(), offset, len);
-        self.ipc_to_read.insert(ipc_request_id, read_id);
-        self.active.insert(
+        let (ipc_request_id, sent) =
+            self.transport
+                .request_read(self.worker, handle.id(), offset, len);
+        self.record(
             read_id,
             ActiveRead {
                 _handle: handle,
@@ -928,7 +1021,20 @@ impl BlobReaderManager {
                     early_outcome: None,
                 },
             },
+            sent,
         );
+    }
+
+    /// Keeps read `read_id` until it ends, its request waiting for the
+    /// browser's answer; one that didn't go fails in a task of its own.
+    fn record(&mut self, read_id: u64, read: ActiveRead, sent: Result<(), SendError>) {
+        let request_id = read.ipc_request_id;
+        let earlier = self.ipc_to_read.insert(request_id, read_id);
+        debug_assert!(earlier.is_none(), "request {request_id} sent twice");
+        self.active.insert(read_id, read);
+        if let Err(error) = sent {
+            (self.not_sent)(request_id, error);
+        }
     }
 
     pub(crate) fn pull_read(&mut self, read_id: u64, max_bytes: usize) -> BlobPullResult {
@@ -1003,10 +1109,15 @@ impl BlobReadSink for RendererBlobReadSink {
         self.0.borrow_mut().cancel_read(read_id);
     }
 
-    fn acquire_test_blob(&self, request_id: u64, name: &str) {
-        let mgr = self.0.borrow();
-        mgr.transport
-            .acquire_test_blob(mgr.worker, request_id, name.to_owned());
+    fn acquire_test_blob(&self, name: &str) -> Option<u64> {
+        let mut mgr = self.0.borrow_mut();
+        let (request_id, sent) = mgr.transport.acquire_test_blob(mgr.worker, name.to_owned());
+        let fresh = mgr.test_blobs.insert(request_id);
+        debug_assert!(fresh, "request {request_id} sent twice");
+        if let Err(error) = sent {
+            (mgr.not_sent)(request_id, error);
+        }
+        Some(request_id)
     }
 }
 
@@ -1014,6 +1125,7 @@ impl BlobReadSink for RendererBlobReadSink {
 mod tests {
     use dom::BlobComposePart;
     use protocol::blob::{BlobError, WireBlobId};
+    use protocol::indexed_db::{IdbHostRequest, IdbSource, IdbWireError, IdbWireOp};
     use protocol::renderer::RendererMsg;
     use protocol::{DedicatedWorkerToken, WorkerToken};
 
@@ -1022,7 +1134,7 @@ mod tests {
     #[test]
     fn transport_registers_before_returning_and_drops_from_other_thread() {
         let (tx, rx) = crossbeam_channel::unbounded();
-        let transport = Arc::new(RendererBlobTransport::new(tx.into()));
+        let transport = Arc::new(RendererBlobTransport::new(tx.into(), Arc::default()));
         let host = transport.adopt_host_blob(WireBlobId::Host(5), 12, "text/plain".into());
         let sub = host.slice(2, 8, String::new());
         let composed = BlobData::compose_default(
@@ -1037,7 +1149,8 @@ mod tests {
             panic!("expected client alias");
         };
 
-        let req_id = transport.request_read(None, composed_id, 1, 4);
+        let (req_id, sent) = transport.request_read(None, composed_id, 1, 4);
+        assert_eq!(sent, Ok(()));
         std::thread::spawn(move || {
             drop(composed);
         })
@@ -1095,8 +1208,13 @@ mod tests {
     #[test]
     fn blob_reader_manager_detects_truncation_cancel_and_unknown_reply() {
         let (tx, rx) = crossbeam_channel::unbounded();
-        let transport = Arc::new(RendererBlobTransport::new(tx.into()));
-        let mgr = BlobReaderManager::new(Arc::clone(&transport), None, Arc::new(|_| {}));
+        let transport = Arc::new(RendererBlobTransport::new(tx.into(), Arc::default()));
+        let mgr = BlobReaderManager::new(
+            Arc::clone(&transport),
+            None,
+            Arc::new(|_| {}),
+            Box::new(|_, _| {}),
+        );
         let sink = BlobReaderManager::sink(&mgr);
 
         // Unknown request IDs are silently ignored.
@@ -1166,6 +1284,229 @@ mod tests {
         );
     }
 
+    fn remote_handle(transport: &Arc<RendererBlobTransport>) -> RemoteBlob {
+        let blob = transport.adopt_host_blob(WireBlobId::Host(2), 5, String::new());
+        match blob.backing() {
+            BlobBacking::Remote { handle, .. } => handle.clone(),
+            other => panic!("expected remote, got {other:?}"),
+        }
+    }
+
+    /// A socket's number and a read's are the renderer's one count of
+    /// requests': no two of its requests have one number, whatever their
+    /// kinds.
+    #[test]
+    fn sockets_and_reads_are_numbered_by_one_count() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let ids = Arc::new(RequestIds::default());
+        let transport = Arc::new(RendererBlobTransport::new(tx.into(), Arc::clone(&ids)));
+        let socket = (transport.websocket_ids())();
+        let blob = remote_handle(&transport);
+        let (read, _) = transport.request_read(None, blob.id(), 0, 1);
+        let (test_blob, _) = transport.acquire_test_blob(None, String::new());
+        let next = ids.next();
+        assert_eq!(
+            [read, test_blob, next],
+            [socket + 1, socket + 2, socket + 3]
+        );
+    }
+
+    /// A read and a test blob whose request failed end as the browser's
+    /// failure would: the read with an error (`NotReadableError`), the
+    /// test blob with none. One answered, and a number neither has, isn't
+    /// theirs.
+    #[test]
+    fn a_failed_request_ends_as_its_kind_does() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let transport = Arc::new(RendererBlobTransport::new(tx.into(), Arc::default()));
+        let mgr = BlobReaderManager::new(
+            Arc::clone(&transport),
+            None,
+            Arc::new(|_| {}),
+            Box::new(|_, _| {}),
+        );
+        let sink = BlobReaderManager::sink(&mgr);
+        sink.start_read(1, remote_handle(&transport), 0, 5, true);
+        let read = decode_read_request(rx.try_recv().unwrap().msg).0;
+        let test_blob = sink.acquire_test_blob("fixture").unwrap();
+        assert_ne!(read, test_blob);
+
+        let failure = mgr.borrow().request_failure(read).unwrap();
+        assert!(
+            matches!(
+                failure,
+                BlobClientEvent::ReadStarted {
+                    request_id,
+                    result: Err(BlobError::NotReadable),
+                    pipe: None,
+                } if request_id == read
+            ),
+            "{failure:?}"
+        );
+        assert!(matches!(
+            BlobReaderManager::on_client_event(&mgr, failure),
+            BlobDispatch::Read(1, BlobReadEvent::Error)
+        ));
+        assert!(mgr.borrow().request_failure(read).is_none());
+
+        let failure = mgr.borrow().request_failure(test_blob).unwrap();
+        assert!(
+            matches!(
+                failure,
+                BlobClientEvent::TestBlobAcquired { request_id, result: None }
+                    if request_id == test_blob
+            ),
+            "{failure:?}"
+        );
+        assert!(matches!(
+            BlobReaderManager::on_client_event(&mgr, failure),
+            BlobDispatch::TestBlob { request_id, blob: None } if request_id == test_blob
+        ));
+        assert!(mgr.borrow().request_failure(test_blob).is_none());
+        // An answer again, or of a number never asked: nothing.
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::TestBlobAcquired {
+                    request_id: test_blob,
+                    result: None,
+                },
+            ),
+            BlobDispatch::None
+        ));
+        assert!(mgr.borrow().request_failure(test_blob + read + 1).is_none());
+    }
+
+    /// What fails of an IndexedDB request that isn't sent: the request, or
+    /// the transaction a step of its own is of, which the browser is told
+    /// to abort if it waits on the step; nothing for what nothing waits on.
+    #[test]
+    fn an_indexed_db_request_not_sent_fails_itself_or_its_transaction() {
+        let source = IdbSource::Document {
+            loader: 7,
+            scope_id: 1,
+        };
+        let op = |request_id| IdbHostRequest::SubmitOp {
+            source,
+            transaction_id: 9,
+            request_id,
+            op: IdbWireOp::Clear { store_id: 1 },
+        };
+        let aborts_9 = Some(IdbHostRequest::AbortTransaction {
+            source,
+            transaction_id: 9,
+            error: IdbWireError::Unknown(String::new()),
+        });
+        let cases = [
+            (
+                IdbHostRequest::Databases {
+                    source,
+                    request_id: 1,
+                },
+                Some((1, None)),
+            ),
+            (
+                IdbHostRequest::Open {
+                    source,
+                    request_id: 2,
+                    name: protocol::indexed_db::IdbString::from_utf8("db"),
+                    version: None,
+                },
+                Some((2, None)),
+            ),
+            (
+                IdbHostRequest::DeleteDatabase {
+                    source,
+                    request_id: 3,
+                    name: protocol::indexed_db::IdbString::from_utf8("db"),
+                },
+                Some((3, None)),
+            ),
+            (op(4), Some((4, None))),
+            // A backfill and the commit are the transaction's own steps,
+            // which the browser waits on.
+            (op(0), Some((9, aborts_9.clone()))),
+            (
+                IdbHostRequest::CommitTransaction {
+                    source,
+                    transaction_id: 9,
+                },
+                Some((9, aborts_9)),
+            ),
+            (
+                IdbHostRequest::BeginTransaction {
+                    source,
+                    connection_id: 1,
+                    transaction_id: 9,
+                    mode: protocol::indexed_db::IdbTransactionMode::ReadOnly,
+                    scope: vec![1],
+                },
+                Some((9, None)),
+            ),
+            (
+                IdbHostRequest::AbortTransaction {
+                    source,
+                    transaction_id: 9,
+                    error: IdbWireError::Abort,
+                },
+                Some((9, None)),
+            ),
+            (
+                IdbHostRequest::AckVersionChange {
+                    source,
+                    connection_id: 1,
+                    request_id: 2,
+                },
+                None,
+            ),
+            (
+                IdbHostRequest::CloseConnection {
+                    source,
+                    connection_id: 1,
+                },
+                None,
+            ),
+            (IdbHostRequest::ForgetScope { scope_id: 1 }, None),
+        ];
+        for (request, expected) in cases {
+            let failed = idb_not_sent(&request).map(|failed| (failed.id, failed.abort_request()));
+            assert_eq!(failed, expected, "{request:?}");
+        }
+    }
+
+    /// A read or a test blob whose request isn't sent is told by its
+    /// number, which the table still has: its failure comes as the
+    /// browser's would.
+    #[test]
+    fn a_request_not_sent_is_told() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        drop(rx);
+        let transport = Arc::new(RendererBlobTransport::new(tx.into(), Arc::default()));
+        let told = Rc::new(RefCell::new(Vec::new()));
+        let mgr = BlobReaderManager::new(
+            Arc::clone(&transport),
+            None,
+            Arc::new(|_| {}),
+            Box::new({
+                let told = Rc::clone(&told);
+                move |id, error| told.borrow_mut().push((id, error))
+            }),
+        );
+        let sink = BlobReaderManager::sink(&mgr);
+        sink.start_read(1, remote_handle(&transport), 0, 5, true);
+        let test_blob = sink.acquire_test_blob("fixture").unwrap();
+        let told = told.take();
+        let [(read, SendError::Gone), (blob, SendError::Gone)] = told.as_slice() else {
+            panic!("{told:?}");
+        };
+        assert_eq!(*blob, test_blob);
+        assert!(matches!(
+            mgr.borrow().request_failure(*read),
+            Some(BlobClientEvent::ReadStarted { request_id, .. }) if request_id == *read
+        ));
+        assert!(mgr.borrow().request_failure(test_blob).is_some());
+    }
+
     fn decode_read_request(msg: RendererHostMsg) -> (u64, Option<WorkerToken>, u64, u64) {
         match msg {
             RendererHostMsg::Blob(BlobHostRequest::Read {
@@ -1182,7 +1523,7 @@ mod tests {
     #[test]
     fn streaming_read_applies_backpressure_and_serves_sync_then_async() {
         let (tx, rx) = crossbeam_channel::unbounded();
-        let transport = Arc::new(RendererBlobTransport::new(tx.into()));
+        let transport = Arc::new(RendererBlobTransport::new(tx.into(), Arc::default()));
         let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
         let woken_cb = Arc::clone(&woken);
         let worker = Some(WorkerToken::Dedicated(DedicatedWorkerToken([7; 16])));
@@ -1190,6 +1531,7 @@ mod tests {
             Arc::clone(&transport),
             worker,
             Arc::new(move |id| woken_cb.lock().unwrap().push(id)),
+            Box::new(|_, _| {}),
         );
         let sink = BlobReaderManager::sink(&mgr);
         let blob = transport.adopt_host_blob(WireBlobId::Host(9), 10, String::new());
@@ -1281,8 +1623,13 @@ mod tests {
     #[test]
     fn streaming_read_validates_lengths_early_outcomes_and_cancel() {
         let (tx, rx) = crossbeam_channel::unbounded();
-        let transport = Arc::new(RendererBlobTransport::new(tx.into()));
-        let mgr = BlobReaderManager::new(Arc::clone(&transport), None, Arc::new(|_| {}));
+        let transport = Arc::new(RendererBlobTransport::new(tx.into(), Arc::default()));
+        let mgr = BlobReaderManager::new(
+            Arc::clone(&transport),
+            None,
+            Arc::new(|_| {}),
+            Box::new(|_, _| {}),
+        );
         let sink = BlobReaderManager::sink(&mgr);
         let blob = transport.adopt_host_blob(WireBlobId::Host(12), 10, String::new());
         let BlobBacking::Remote { handle, .. } = blob.backing() else {
@@ -1536,7 +1883,7 @@ mod tests {
         };
 
         let (tx, rx) = crossbeam_channel::unbounded();
-        let transport = Arc::new(RendererBlobTransport::new(tx.into()));
+        let transport = Arc::new(RendererBlobTransport::new(tx.into(), Arc::default()));
         let shared: Arc<dyn RemoteBlobTransport> = Arc::clone(&transport) as _;
         let remote = RemoteBlob::new(RemoteBlobId::Host(11), shared);
         let inline_blob = BlobData::new(b"abc".to_vec(), "text/plain".to_owned());

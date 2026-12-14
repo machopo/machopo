@@ -1476,6 +1476,7 @@ fn blob_stream_remote_lazy_async_sync_byob_cancel_error_and_gc() {
         cancels: Vec<u64>,
         replies: VecDeque<BlobPullResult>,
         acquired: Vec<(u64, String)>,
+        requests: u64,
     }
 
     struct MockSink(Rc<RefCell<MockSinkState>>);
@@ -1492,11 +1493,12 @@ fn blob_stream_remote_lazy_async_sync_byob_cancel_error_and_gc() {
         fn cancel_read(&self, read_id: u64) {
             self.0.borrow_mut().cancels.push(read_id);
         }
-        fn acquire_test_blob(&self, request_id: u64, name: &str) {
-            self.0
-                .borrow_mut()
-                .acquired
-                .push((request_id, name.to_owned()));
+        fn acquire_test_blob(&self, name: &str) -> Option<u64> {
+            let mut state = self.0.borrow_mut();
+            state.requests += 1;
+            let request_id = state.requests;
+            state.acquired.push((request_id, name.to_owned()));
+            Some(request_id)
         }
     }
 

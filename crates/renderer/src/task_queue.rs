@@ -355,8 +355,10 @@ pub struct MainThreadScheduler {
     worker_ids: WorkerIds,
     /// The numbers of the renderer's requests that wait for the browser's
     /// answer, from 1: one count for all its threads (the browser tells a
-    /// request failed by its number alone).
-    request_ids: RequestIds,
+    /// request failed by its number alone). Shared: the blob transport,
+    /// which the port bridge here holds, counts with it too, and can't
+    /// hold the scheduler back.
+    request_ids: Arc<RequestIds>,
     /// A task for the engine's platform tasks ready waits
     /// (`platform_task_waker`), of each priority: V8 posts many at once,
     /// from its threads.
@@ -697,6 +699,13 @@ impl MainThreadScheduler {
     /// tells one failed by its number alone.
     pub(crate) fn next_request_id(&self) -> u64 {
         self.request_ids.next()
+    }
+
+    /// The count `next_request_id` numbers with, for what numbers requests
+    /// without the scheduler (the blob transport, each engine's
+    /// `WebSocket`s).
+    pub(crate) fn request_ids(&self) -> Arc<RequestIds> {
+        Arc::clone(&self.request_ids)
     }
 
     /// A new dedicated worker's local number, from 1, for the JS `Worker`

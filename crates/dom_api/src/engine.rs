@@ -2080,6 +2080,23 @@ pub trait ScriptEngine: ParserHost {
         let _ = (scope_id, event);
     }
 
+    /// Installs where the main thread's IndexedDB requests take their
+    /// numbers (an engine without IndexedDB drops it).
+    fn set_indexed_db_ids(&mut self, ids: crate::IndexedDbIds) {
+        let _ = ids;
+    }
+
+    /// The document scope whose IndexedDB request `id` it is, and what
+    /// tells it the request failed ([`crate::indexed_db_request_failure`]);
+    /// none if no document waits on `id`.
+    fn indexed_db_request_failure(
+        &mut self,
+        id: u64,
+    ) -> Option<(u64, protocol::indexed_db::IdbClientEvent)> {
+        let _ = id;
+        None
+    }
+
     /// Registers the per-thread remote blob streaming sink.
     fn set_blob_read_sink(&mut self, sink: Box<dyn crate::BlobReadSink>) {
         let _ = sink;
@@ -2448,6 +2465,24 @@ pub trait WorkerEngine {
         let _ = event;
     }
 
+    /// Installs where the worker's IndexedDB requests take their numbers:
+    /// the renderer's count of requests, shared with the main thread and
+    /// sibling worker threads (an engine without IndexedDB drops it).
+    fn set_indexed_db_ids(&mut self, ids: crate::IndexedDbIds) {
+        let _ = ids;
+    }
+
+    /// What tells the worker its IndexedDB request `id` failed
+    /// ([`crate::indexed_db_request_failure`]); none if it doesn't wait on
+    /// `id`.
+    fn indexed_db_request_failure(
+        &mut self,
+        id: u64,
+    ) -> Option<protocol::indexed_db::IdbClientEvent> {
+        let _ = id;
+        None
+    }
+
     /// Registers the worker thread's remote blob streaming sink.
     fn set_blob_read_sink(&mut self, sink: Box<dyn crate::BlobReadSink>) {
         let _ = sink;
@@ -2503,9 +2538,10 @@ pub trait WorkerEngine {
     /// Delivers the off-thread result of the worker's `SubtleCrypto` job `id`.
     fn crypto_ready(&mut self, id: u64, outcome: dom::CryptoOutcome);
 
-    /// Installs the per-renderer `WebSocket` id allocator shared with the main
-    /// thread and sibling worker threads on the same control channel.
-    fn set_websocket_id_counter(&mut self, ids: std::sync::Arc<base::AtomicSequenceNumber<u64>>);
+    /// Installs where the worker's `WebSocket` ids come from: the renderer's
+    /// count of requests, shared with the main thread and sibling worker
+    /// threads on the same control channel.
+    fn set_websocket_ids(&mut self, ids: dom::WebSocketIds);
 
     /// Installs the callback forwarding validated `WebSocket` commands
     /// immediately to the worker thread's `WebSocketManager`.

@@ -1,0 +1,447 @@
+# Stage 2b2 (blob reads, WebSockets, SharedWorker connections and
+# <select> dropdowns answer each request once, and each failed one is
+# found in the table of its kind): each mutant breaks one of the new
+# behaviors.
+timeout = 600
+
+# --- net: a connection that ends without its `Closed` says so ---
+
+[[mutant]]
+name = "net: an open connection aborted doesn't tell its sink"
+file = "crates/net/src/websocket.rs"
+from = '''                    NetWsCommand::Abort => {
+                        let _ = sink.close().await;
+                        on_event.aborted();'''
+to = '''                    NetWsCommand::Abort => {
+                        let _ = sink.close().await;'''
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "websocket::"]
+
+[[mutant]]
+name = "net: an open connection let go of doesn't tell its sink"
+file = "crates/net/src/websocket.rs"
+from = '''                let Some(cmd) = cmd else {
+                    let _ = sink.close().await;
+                    on_event.aborted();'''
+to = '''                let Some(cmd) = cmd else {
+                    let _ = sink.close().await;'''
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "websocket::"]
+
+# --- browser: WebSocket ---
+
+[[mutant]]
+name = "browser: a socket's Closed is sent as a part"
+file = "crates/browser/src/websocket.rs"
+from = '''        if last {
+            answer.respond(msg);'''
+to = '''        if last && false {
+            answer.respond(msg);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib"]
+
+[[mutant]]
+name = "browser: a socket's part sent leaves nothing to answer with"
+file = "crates/browser/src/websocket.rs"
+from = '''            self.answer = answer.send_part(msg).ok();'''
+to = '''            drop(answer.send_part(msg));'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib"]
+
+[[mutant]]
+name = "browser: an aborted socket is told it failed"
+file = "crates/browser/src/websocket.rs"
+from = '''        if let Some(answer) = self.answer.take() {
+            answer.forget();
+        }'''
+to = '''        drop(self.answer.take());'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib"]
+
+[[mutant]]
+name = "browser: a socket past the limit is dropped unanswered"
+file = "crates/browser/src/websocket.rs"
+from = '''            answer_failed(answer, worker);
+            return Ok(());'''
+to = '''            drop(answer);
+            return Ok(());'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "websocket_host_"]
+
+# --- browser: blob ---
+
+[[mutant]]
+name = "browser: a bad blob read is forgotten"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                    Err(ReadError::Capability(_)) => {
+                        (self.forward)(Err(BadMessageReason::InvalidBlobRequest));'''
+to = '''                    Err(ReadError::Capability(_)) => {
+                        answer.forget();
+                        (self.forward)(Err(BadMessageReason::InvalidBlobRequest));'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "blob_"]
+
+[[mutant]]
+name = "browser: a test blob outside web tests is forgotten"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                let answer = self.responder_of(request_id, worker);
+                if !self.web_tests {
+                    (self.forward)(Err(BadMessageReason::InvalidBlobRequest));'''
+to = '''                let answer = self.responder_of(request_id, worker);
+                if !self.web_tests {
+                    answer.forget();
+                    (self.forward)(Err(BadMessageReason::InvalidBlobRequest));'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "blob_"]
+
+# --- browser: SharedWorker ---
+
+[[mutant]]
+name = "browser: a connection given its port isn't told it connected"
+file = "crates/browser/src/shared_worker.rs"
+from = '''    answer.respond(|client_id| RendererMsg::SharedWorkerConnected { client_id });'''
+to = '''    answer.forget();'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "shared_worker::"]
+
+[[mutant]]
+name = "browser: a worker that closed itself fails its connections"
+file = "crates/browser/src/shared_worker.rs"
+from = '''                    .respond(|client_id| RendererMsg::SharedWorkerConnected { client_id });'''
+to = '''                    .respond(|client_id| RendererMsg::SharedWorkerError { client_id });'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "shared_worker::"]
+
+[[mutant]]
+name = "browser: a rejected connection is forgotten"
+file = "crates/browser/src/shared_worker.rs"
+from = '''    waiting
+        .answer
+        .respond(|client_id| RendererMsg::SharedWorkerError { client_id });'''
+to = '''    waiting.answer.forget();'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "shared_worker::"]
+
+[[mutant]]
+name = "browser: a connection whose document went is forgotten"
+file = "crates/browser/src/shared_worker.rs"
+from = '''        self.remove_clients_matching(pool, Tell::Failed, |client| {'''
+to = '''        self.remove_clients_matching(pool, Tell::Nothing, |client| {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "shared_worker::"]
+
+[[mutant]]
+name = "browser: a connection whose local root went is told it failed"
+file = "crates/browser/src/shared_worker.rs"
+from = '''                            Tell::Nothing => entry.answer.forget(),'''
+to = '''                            Tell::Nothing => drop(entry.answer),'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "shared_worker::"]
+
+# --- browser: <select> dropdown ---
+
+[[mutant]]
+name = "browser: a closed dropdown isn't answered"
+file = "crates/browser/src/web_contents.rs"
+from = '''            answer.respond(|id| RendererMsg::PopupMenuClosed { id, result });'''
+to = '''            answer.forget();'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "a_dropdown_"]
+
+[[mutant]]
+name = "browser: a dropdown its root replaced is told it failed"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    Some((open, earlier)) if open == sender_root => earlier.forget(),'''
+to = '''                    Some((open, earlier)) if open == sender_root => drop(earlier),'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "a_dropdown_"]
+
+[[mutant]]
+name = "browser: another root's dropdown is forgotten as it gives way"
+file = "crates/browser/src/web_contents.rs"
+from = '''                        self.answer_popup(other, canceled);'''
+to = '''                        let _ = canceled;
+                        other.1.forget();'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "a_dropdown_"]
+
+[[mutant]]
+name = "browser: a hidden dropdown is told it failed"
+file = "crates/browser/src/web_contents.rs"
+from = '''                        self.popup_root.take_if(|(root, _)| *root == sender_root)
+                {
+                    answer.forget();'''
+to = '''                        self.popup_root.take_if(|(root, _)| *root == sender_root)
+                {
+                    drop(answer);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "a_dropdown_"]
+
+[[mutant]]
+name = "browser: a dropdown whose root went is told it failed"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if let Some((_, answer)) = self.popup_root.take_if(|(root, _)| *root == dead) {
+            answer.forget();'''
+to = '''        if let Some((_, answer)) = self.popup_root.take_if(|(root, _)| *root == dead) {
+            drop(answer);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "a_dropdown_"]
+
+# --- renderer: blob ---
+
+[[mutant]]
+name = "renderer: a failed read isn't found"
+file = "crates/renderer/src/blob.rs"
+from = '''        if self.ipc_to_read.contains_key(&id) {
+            return Some(BlobClientEvent::ReadStarted {'''
+to = '''        if self.ipc_to_read.contains_key(&id) && false {
+            return Some(BlobClientEvent::ReadStarted {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a failed test blob isn't found"
+file = "crates/renderer/src/blob.rs"
+from = '''        self.test_blobs
+            .contains(&id)
+            .then_some(BlobClientEvent::TestBlobAcquired {'''
+to = '''        (self.test_blobs.contains(&id) && false)
+            .then_some(BlobClientEvent::TestBlobAcquired {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a read not sent waits"
+file = "crates/renderer/src/blob.rs"
+from = '''        self.active.insert(read_id, read);
+        if let Err(error) = sent {
+            (self.not_sent)(request_id, error);
+        }'''
+to = '''        self.active.insert(read_id, read);
+        let _ = sent;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a test blob not sent waits"
+file = "crates/renderer/src/blob.rs"
+from = '''        debug_assert!(fresh, "request {request_id} sent twice");
+        if let Err(error) = sent {
+            (mgr.not_sent)(request_id, error);
+        }'''
+to = '''        debug_assert!(fresh, "request {request_id} sent twice");
+        let _ = sent;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a test blob's answer again is taken"
+file = "crates/renderer/src/blob.rs"
+from = '''                if !this.borrow_mut().test_blobs.remove(&request_id) {'''
+to = '''                if !(this.borrow_mut().test_blobs.remove(&request_id) || true) {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: sockets are numbered by a count of their own"
+file = "crates/renderer/src/blob.rs"
+from = '''        let ids = Arc::clone(&self.request_ids);
+        Box::new(move || ids.next())'''
+to = '''        let ids = Arc::new(RequestIds::default());
+        Box::new(move || ids.next())'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: the main thread's failed read isn't looked for"
+file = "crates/renderer/src/render_thread.rs"
+from = '''        if let Some(event) = self.thread.blob_readers.borrow().request_failure(id) {
+            return Some(RendererMsg::Blob {
+                worker: None,'''
+to = '''        if let Some(event) = self.thread.blob_readers.borrow().request_failure(id).filter(|_| false) {
+            return Some(RendererMsg::Blob {
+                worker: None,'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: the main thread's read not sent waits"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                if let Some(scheduler) = blob_failed_scheduler.upgrade() {
+                    scheduler.post_not_sent(None, id, error);
+                }'''
+to = '''                let _ = (&blob_failed_scheduler, id, error);'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+# --- renderer: WebSocket ---
+
+[[mutant]]
+name = "renderer: a failed socket the page closed fires error"
+file = "crates/renderer/src/websocket.rs"
+from = '''        self.push_closed(id, !entry.close_queued);'''
+to = '''        self.push_closed(id, true);'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a failed socket isn't aborted"
+file = "crates/renderer/src/websocket.rs"
+from = '''        match self
+            .to_browser
+            .send(RendererHostMsg::WebSocket(WebSocketHostRequest::Abort {
+                socket_id: id,
+            })) {
+            // Not sent: the renderer goes, and its sockets in the browser
+            // with it.
+            Ok(()) | Err(_) => {}
+        }'''
+to = '''        let _ = &self.to_browser;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a socket not sent never closes"
+file = "crates/renderer/src/websocket.rs"
+from = '''                if sent.is_err() {
+                    self.sockets.remove(&socket_id);
+                    self.push_local_closed(socket_id);
+                }'''
+to = '''                if sent.is_err() {
+                    self.sockets.remove(&socket_id);
+                }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a socket not sent stays in the table"
+file = "crates/renderer/src/websocket.rs"
+from = '''                if sent.is_err() {
+                    self.sockets.remove(&socket_id);
+                    self.push_local_closed(socket_id);
+                }'''
+to = '''                if sent.is_err() {
+                    self.push_local_closed(socket_id);
+                }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: the main thread's failed socket isn't looked for"
+file = "crates/renderer/src/render_thread.rs"
+from = '''        if self.thread.websockets.borrow_mut().request_failed(id) {
+            return None;
+        }'''
+to = '''        if false {
+            return None;
+        }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a worker's failed socket isn't looked for"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''    if websockets.borrow_mut().request_failed(id) {
+        return None;
+    }'''
+to = '''    if false {
+        let _ = websockets;
+        return None;
+    }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a worker's failed read isn't looked for"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''    if let Some(event) = blob_readers.borrow().request_failure(id) {
+        return Some(RendererMsg::Blob {
+            worker: Some(worker),'''
+to = '''    if let Some(event) = blob_readers.borrow().request_failure(id).filter(|_| false) {
+        return Some(RendererMsg::Blob {
+            worker: Some(worker),'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a worker's request not sent waits"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                WorkerTask::Browser(Box::new(RendererMsg::RequestFailed {
+                    id,
+                    worker: Some(worker),
+                    reason: error.into(),
+                })),'''
+to = '''                WorkerTask::Browser(Box::new(RendererMsg::RequestFailed {
+                    id: id.wrapping_add(1),
+                    worker: Some(worker),
+                    reason: error.into(),
+                })),'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+# --- renderer: SharedWorker ---
+
+[[mutant]]
+name = "renderer: a connection isn't waited for"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        let earlier = self.connecting.borrow_mut().insert(client_id, local_root);'''
+to = '''        let earlier: Option<LocalFrameToken> = None;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a connection not sent waits"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        if let Err(error) = sent {
+            self.scheduler
+                .post_not_sent(Some(local_root), client_id, error);
+        }'''
+to = '''        let _ = sent;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: an answered connection is still waited for"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''    pub(crate) fn connected(&self, id: u64) {
+        self.connecting.borrow_mut().remove(&id);
+    }'''
+to = '''    pub(crate) fn connected(&self, id: u64) {
+        let _ = id;
+    }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a gone root's connections are still waited for"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        self.connecting
+            .borrow_mut()
+            .retain(|_, root| *root != local_root);'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a failed connection isn't looked for"
+file = "crates/renderer/src/render_thread.rs"
+from = '''        if self.thread.workers.connecting(id) {'''
+to = '''        if self.thread.workers.connecting(id) && false {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a connection told it connected is still waited for"
+file = "crates/renderer/src/render_thread.rs"
+from = '''            RendererMsg::SharedWorkerConnected { client_id } => {
+                self.thread.workers.connected(client_id);
+            }'''
+to = '''            RendererMsg::SharedWorkerConnected { client_id } => {
+                let _ = client_id;
+            }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a connection told it failed is still waited for"
+file = "crates/renderer/src/render_thread.rs"
+from = '''            RendererMsg::SharedWorkerError { client_id } => {
+                self.thread.workers.connected(client_id);'''
+to = '''            RendererMsg::SharedWorkerError { client_id } => {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+# --- renderer: <select> dropdown ---
+
+[[mutant]]
+name = "renderer: another request's answer closes the dropdown"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                    && let Some(popup) = active.root.popup.take_if(|popup| popup.id == id)'''
+to = '''                    && let Some(popup) = active.root.popup.take_if(|popup| popup.id == id || true)'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "renderer: a failed dropdown isn't found"
+file = "crates/renderer/src/render_thread.rs"
+from = '''            .is_some_and(|popup| popup.id == id)
+            .then_some(RendererMsg::PopupMenuClosed {'''
+to = '''            .is_some_and(|popup| popup.id == id && false)
+            .then_some(RendererMsg::PopupMenuClosed {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+
+[[mutant]]
+name = "browser: a worker's blob read fails on the main thread"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                let answer = self.responder_of(request_id, worker);
+                let started = |result, pipe| {'''
+to = '''                let answer = self.responder_of(request_id, None);
+                let started = |result, pipe| {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib"]
+
+[[mutant]]
+name = "renderer: the main thread's sockets are numbered by a count of their own"
+file = "crates/renderer/src/render_thread/devtools.rs"
+from = '''    engine
+        .dom_mut()
+        .set_websocket_ids(thread.blob_transport.websocket_ids());'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]

@@ -15,29 +15,32 @@ use site::StorageKey;
 
 use crate::{
     ClientId, ConnectionId, DEFAULT_MAX_IDLE_DBS, DbInstanceId, IdbError, IdbEvent,
-    IndexedDbEngine, RequestId, TransactionId, TxOp,
+    IndexedDbEngine, Reply, RequestId, TransactionId, TxOp,
 };
 
 /// Callback receiving outbound IndexedDB replies and lifecycle events from the
-/// background thread, addressed by [`ClientId`].
-pub type OnEvent = Arc<dyn Fn(ClientId, IdbEvent) + Send + Sync>;
+/// background thread, addressed by [`ClientId`], with the [`Reply`] of the
+/// request an event answers ([`crate::TargetedEvent::reply`]).
+pub type OnEvent<R = u64> = Arc<dyn Fn(ClientId, IdbEvent, Option<R>) + Send + Sync>;
 
-enum Command {
+/// A request's [`Reply`] rides its command: a command the thread never runs
+/// (sent after `close`, or still queued when the thread ends) drops it.
+enum Command<R> {
     Databases {
         client: ClientId,
-        request_id: RequestId,
+        request: R,
         storage_key: StorageKey,
     },
     Open {
         client: ClientId,
-        request_id: RequestId,
+        request: R,
         storage_key: StorageKey,
         name: IdbString,
         version: Option<u64>,
     },
     DeleteDatabase {
         client: ClientId,
-        request_id: RequestId,
+        request: R,
         storage_key: StorageKey,
         name: IdbString,
     },
@@ -53,14 +56,14 @@ enum Command {
     BeginTransaction {
         client: ClientId,
         connection_id: ConnectionId,
-        transaction_id: TransactionId,
+        transaction: R,
         mode: IdbTransactionMode,
         scope: Vec<i64>,
     },
     SubmitOp {
         client: ClientId,
         transaction_id: TransactionId,
-        request_id: RequestId,
+        request: R,
         op: TxOp,
     },
     CommitTransaction {
@@ -91,8 +94,8 @@ enum Command {
     Close,
 }
 
-struct Shared {
-    to_thread: Sender<Command>,
+struct Shared<R> {
+    to_thread: Sender<Command<R>>,
     closed: AtomicBool,
     // Disconnected when the worker thread returns after draining queued work.
     ended: Receiver<()>,
@@ -100,23 +103,34 @@ struct Shared {
 
 /// Cloneable handle to one profile's background IndexedDB thread (Chromium's
 /// `content::IndexedDBContextImpl`).
-#[derive(Clone)]
-pub struct IndexedDbContext {
-    shared: Arc<Shared>,
+pub struct IndexedDbContext<R = u64> {
+    shared: Arc<Shared<R>>,
 }
 
-impl IndexedDbContext {
+impl<R> Clone for IndexedDbContext<R> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl<R: Reply + Send + 'static> IndexedDbContext<R> {
     /// Starts a background IndexedDB service storing files under `dir` (or in
     /// dedicated per-database in-memory SQLite instances when `dir` is `None`).
     #[must_use]
-    pub fn new(dir: Option<PathBuf>, on_event: OnEvent) -> Self {
+    pub fn new(dir: Option<PathBuf>, on_event: OnEvent<R>) -> Self {
         Self::with_max_idle_dbs(dir, DEFAULT_MAX_IDLE_DBS, on_event)
     }
 
     /// Like [`Self::new`], overriding the LRU cap on idle file-backed SQLite
     /// connections.
     #[must_use]
-    pub fn with_max_idle_dbs(dir: Option<PathBuf>, max_idle_dbs: usize, on_event: OnEvent) -> Self {
+    pub fn with_max_idle_dbs(
+        dir: Option<PathBuf>,
+        max_idle_dbs: usize,
+        on_event: OnEvent<R>,
+    ) -> Self {
         let (to_thread, rx) = crossbeam_channel::unbounded();
         let (end_tx, ended) = crossbeam_channel::bounded::<()>(0);
         let spawn = thread::Builder::new()
@@ -137,10 +151,10 @@ impl IndexedDbContext {
         }
     }
 
-    pub fn databases(&self, client: ClientId, request_id: RequestId, storage_key: StorageKey) {
+    pub fn databases(&self, client: ClientId, request: R, storage_key: StorageKey) {
         self.send(Command::Databases {
             client,
-            request_id,
+            request,
             storage_key,
         });
     }
@@ -148,14 +162,14 @@ impl IndexedDbContext {
     pub fn open_database(
         &self,
         client: ClientId,
-        request_id: RequestId,
+        request: R,
         storage_key: StorageKey,
         name: IdbString,
         version: Option<u64>,
     ) {
         self.send(Command::Open {
             client,
-            request_id,
+            request,
             storage_key,
             name,
             version,
@@ -165,13 +179,13 @@ impl IndexedDbContext {
     pub fn delete_database(
         &self,
         client: ClientId,
-        request_id: RequestId,
+        request: R,
         storage_key: StorageKey,
         name: IdbString,
     ) {
         self.send(Command::DeleteDatabase {
             client,
-            request_id,
+            request,
             storage_key,
             name,
         });
@@ -201,30 +215,24 @@ impl IndexedDbContext {
         &self,
         client: ClientId,
         connection_id: ConnectionId,
-        transaction_id: TransactionId,
+        transaction: R,
         mode: IdbTransactionMode,
         scope: Vec<i64>,
     ) {
         self.send(Command::BeginTransaction {
             client,
             connection_id,
-            transaction_id,
+            transaction,
             mode,
             scope,
         });
     }
 
-    pub fn submit_op(
-        &self,
-        client: ClientId,
-        transaction_id: TransactionId,
-        request_id: RequestId,
-        op: TxOp,
-    ) {
+    pub fn submit_op(&self, client: ClientId, transaction_id: TransactionId, request: R, op: TxOp) {
         self.send(Command::SubmitOp {
             client,
             transaction_id,
-            request_id,
+            request,
             op,
         });
     }
@@ -319,7 +327,7 @@ impl IndexedDbContext {
         )
     }
 
-    fn send(&self, command: Command) {
+    fn send(&self, command: Command<R>) {
         if self.shared.closed.load(Ordering::Relaxed) {
             return;
         }
@@ -329,29 +337,33 @@ impl IndexedDbContext {
     }
 }
 
-fn run_loop(mut engine: IndexedDbEngine, rx: Receiver<Command>, on_event: OnEvent) {
+fn run_loop<R: Reply>(
+    mut engine: IndexedDbEngine<R>,
+    rx: Receiver<Command<R>>,
+    on_event: OnEvent<R>,
+) {
     let mut events = Vec::new();
     while let Ok(command) = rx.recv() {
         events.clear();
         match command {
             Command::Databases {
                 client,
-                request_id,
+                request,
                 storage_key,
-            } => engine.databases(client, request_id, &storage_key, &mut events),
+            } => engine.databases(client, request, &storage_key, &mut events),
             Command::Open {
                 client,
-                request_id,
+                request,
                 storage_key,
                 name,
                 version,
-            } => engine.open_database(client, request_id, &storage_key, name, version, &mut events),
+            } => engine.open_database(client, request, &storage_key, name, version, &mut events),
             Command::DeleteDatabase {
                 client,
-                request_id,
+                request,
                 storage_key,
                 name,
-            } => engine.delete_database(client, request_id, &storage_key, name, &mut events),
+            } => engine.delete_database(client, request, &storage_key, name, &mut events),
             Command::AckVersionChange {
                 client,
                 connection_id,
@@ -364,13 +376,13 @@ fn run_loop(mut engine: IndexedDbEngine, rx: Receiver<Command>, on_event: OnEven
             Command::BeginTransaction {
                 client,
                 connection_id,
-                transaction_id,
+                transaction,
                 mode,
                 scope,
             } => engine.begin_transaction(
                 client,
                 connection_id,
-                transaction_id,
+                transaction,
                 mode,
                 scope,
                 &mut events,
@@ -378,9 +390,9 @@ fn run_loop(mut engine: IndexedDbEngine, rx: Receiver<Command>, on_event: OnEven
             Command::SubmitOp {
                 client,
                 transaction_id,
-                request_id,
+                request,
                 op,
-            } => engine.submit_op(client, transaction_id, request_id, op, &mut events),
+            } => engine.submit_op(client, transaction_id, request, op, &mut events),
             Command::CommitTransaction {
                 client,
                 transaction_id,
@@ -415,7 +427,7 @@ fn run_loop(mut engine: IndexedDbEngine, rx: Receiver<Command>, on_event: OnEven
             Command::Close => break,
         }
         for targeted in events.drain(..) {
-            on_event(targeted.client, targeted.event);
+            on_event(targeted.client, targeted.event, targeted.reply);
         }
     }
 }

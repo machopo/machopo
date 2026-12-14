@@ -242,10 +242,10 @@ pub use image::{
 };
 pub use indexed_db::{
     AdoptedIdbEvent, IdbBackfillInput, IdbBackfillRecord, IdbCursorField, IdbKeyPathOwner,
-    IdbPreparedCursorUpdate, IdbPreparedPut, IdbPutFailure, IdbSourceObject, IndexedDbSink,
-    deactivate_context as deactivate_indexed_db_context,
+    IdbPreparedCursorUpdate, IdbPreparedPut, IdbPutFailure, IdbSourceObject, IndexedDbIds,
+    IndexedDbSink, deactivate_context as deactivate_indexed_db_context,
     deactivate_pending_transactions as deactivate_indexed_db_transactions,
-    handle_event as handle_indexed_db_event,
+    handle_event as handle_indexed_db_event, request_failure as indexed_db_request_failure,
 };
 pub use input::{
     EventHandler, KeyInput, KeyResult, MouseAction, MouseButton, MouseInput, WheelInput,

@@ -35,6 +35,66 @@ pub trait IndexedDbSink {
     fn send(&self, request: IdbHostRequest, blobs: Vec<dom::BlobData>);
 }
 
+/// Where a thread's IndexedDB requests and transactions take their numbers:
+/// the renderer's count of the requests it waits on the browser for, which
+/// its threads share, so the browser tells one failed by its number alone.
+pub type IndexedDbIds = Box<dyn Fn() -> u64>;
+
+/// What tells `context` its request `id` failed: the failure its kind's
+/// answer would carry, with `UnknownError` (Chromium's IndexedDB callbacks
+/// destroyed unrun answer so); none if `id` isn't one `context` waits on.
+/// A `databases()` call rejects, an `open` or `deleteDatabase` fires
+/// `error` (the two are handled alike), an operation fires `error` (which
+/// aborts its transaction unless the page prevents it), and a transaction
+/// aborts.
+pub fn request_failure<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    context: Gc<'gc, ExecutionContext>,
+    id: u64,
+) -> Option<IdbClientEvent> {
+    let error = || IdbWireError::Unknown(String::new());
+    if cx.idb_has_databases_promise(context, id) {
+        return Some(IdbClientEvent::DatabasesResult {
+            request_id: id,
+            result: Err(error()),
+        });
+    }
+    if let Some(request) = cx.idb_find_request(context, id) {
+        let is_open = cx.with_idb_state(request, |state| {
+            matches!(
+                state,
+                IdbTargetState::Request {
+                    is_open_request: true,
+                    ..
+                }
+            )
+        })?;
+        if is_open {
+            return Some(IdbClientEvent::OpenError {
+                request_id: id,
+                error: error(),
+            });
+        }
+        let transaction = cx.idb_target_transaction(request)?;
+        let transaction_id = cx
+            .with_idb_state(transaction, |state| match state {
+                IdbTargetState::Transaction { transaction_id, .. } => Some(*transaction_id),
+                _ => None,
+            })
+            .flatten()?;
+        return Some(IdbClientEvent::OpResult {
+            transaction_id,
+            request_id: id,
+            result: Err(error()),
+        });
+    }
+    cx.idb_find_transaction(context, id)?;
+    Some(IdbClientEvent::TransactionAbort {
+        transaction_id: id,
+        error: error(),
+    })
+}
+
 /// Inbound [`IdbClientEvent`] paired with immediately adopted RAII
 /// `dom::BlobData` side tables (one entry per returned record carrying a
 /// value), so dropping the event on any early return releases host grants.

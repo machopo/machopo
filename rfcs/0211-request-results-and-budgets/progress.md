@@ -9,7 +9,8 @@
 | 第 1 段：送的結果 | 完成 | 2026-12-14 |
 | 第 2a 段：型別、編號、模型和同步呼叫 | 完成 | 2026-12-14 |
 | 第 2b1 段：編號、找到等的表、載入和導覽 | 完成 | 2026-12-14 |
-| 第 2b2 段：blob、IndexedDB、WebSocket、`SharedWorker`、選單 | 還沒開始 | |
+| 第 2b2 段：blob、WebSocket、`SharedWorker`、選單 | 完成 | 2026-12-14 |
+| 第 2b3 段：IndexedDB | 完成 | 2026-12-14 |
 | 第 2c 段：Browser 等 renderer 的 | 還沒開始 | |
 | 第 3 段：期限和沒有回應 | 還沒開始 | |
 | 第 4 段：預算表 | 還沒開始 | |
@@ -119,3 +120,76 @@
 - **模型**：`python3 crates/protocol/tla/check.py`：沒有拿掉東西的成立（同步的 `Calls` 2 時 878 個狀態、3 時 28,369 個，非同步的 `Calls` 2 時 1,658 個），十一種拿掉一部分的各自找到它列的反例（三種大小各一次，共 36 次）。
 - **靜態檢查**：`cargo fmt --check`、`base`、`protocol`、`renderer`、`browser`、`shell` 的 clippy（`-D warnings`）通過；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`、`tla` 和 `protocol_overview.py --check` 通過。
 - **`test.py boundary`（2026-12-14，Linux）**：放不進一則訊息的 5 個情境（`image-`、`script-`、`upload-`、`sync-xhr-`、`worker-sync-xhr-over-a-message`），都在 2 秒內結束。`image-over-a-message` 的頁面的檢查變成通過（`<img>` 觸發 `error`），預期改成只剩 Browser 的記憶體；其他 4 個的結果不變，失敗的樣子變了：`<script>` 是 `error`，上傳（頁面和 worker）是 `TypeError: Failed to fetch`，worker 的同步 XHR 是 `NetworkError`（原本 worker 一直等）。情境的註解跟著改。整套和 `--explore` 照原定在 2b 做完時跑。
+
+## 第 2b2 段：blob、WebSocket、`SharedWorker`、選單
+
+### 做了什麼
+
+- **編號**：blob 的讀、web tests 的 `AcquireTestBlob`、`WebSocket` 的連線、`SharedWorker` 的連線和 `<select>` 的選單都用 renderer 的那一個 `RequestIds`。blob 的 transport 和 `PortBridge` 拿著它；`WebSocket` 的編號由 `dom` 的 `set_websocket_ids` 從外面給（原本 `dom` 自己一個計數，renderer 再給每個 renderer 一個），main thread 和每個 worker 的 engine 都接到同一個。`ShowPopupMenu` 和 `PopupMenuClosed` 帶著編號。
+- **Browser 的 blob**：`Read` 和 `AcquireTestBlob` 在處理之前做出 `Responder`（worker 的路由到那個 worker），每條路都用它回答；壞訊息的那兩條（沒有權限的 blob、web tests 以外的 `AcquireTestBlob`）不回答，`Responder` 送 `Dropped`。
+- **`WebSocket`**：`net` 給事件的 callback 換成 `WebSocketEvents`（閉包照樣是），加上 `aborted`：連上之後被 `Abort` 或 command 的 channel 關掉、不送 `Closed` 就結束時呼叫（握手中的取消照舊送 `Closed`）。Browser 的 `ToRenderer` 拿著 `Responder`：`Closed` 是回答，之前的事件是部分，被拒的部分讓連線失敗；`aborted` 時 forget。超過上限的連線照舊回 `Closed`（1006），經過 `Responder`。renderer 的 `WebSocketManager` 的表收到 `RequestFailed` 時拿掉那一條、取消它的 blob 的讀、送 `Abort`，頁面看到 `error` 和 `close`（1006；已經呼叫 `close()` 的只有 `close`）；`Open` 送不出去時同樣就地失敗，不送 `Abort`。
+- **`SharedWorker`**：新的 `RendererMsg::SharedWorkerConnected { client_id }`，port 交給 client 之後送，`client_id` 是請求的編號；worker 在連上之前自己結束時也送它（決定 10）。Browser 的等 worker 啟動的那一筆（`PendingClient`）拿著 `Responder`：被拒時回 `SharedWorkerError`；client 的文件不在時放掉（`Dropped`，renderer 那一筆拿掉；engine 已經先拿掉那個 frame，頁面看不到 `error`）；client 的 local root 或 renderer 不在時 forget（renderer 那一筆隨著 local root 拿掉）。renderer 的 `Workers` 多一張 `connecting`（編號 → local root），`SharedWorkerConnected` 或 `SharedWorkerError` 來時拿掉，`RequestFailed` 時是 `SharedWorkerError`，送不出去時排給自己。
+- **選單**：Browser 的 `WebContents` 開著的選單拿著它的 local root 和 `Responder`。同一個 local root 再開一個時前一個 forget（renderer 已經換掉它）；別的 local root 的讓位時回取消；`HidePopupMenu` 和 local root 不在時 forget。renderer 的 local root 記著開著的選單的 select 和編號（`ShownPopup`），只收那個編號的 `PopupMenuClosed`；`RequestFailed` 時當成取消；`ShowPopupMenu` 送不出去時排給自己。
+- **找到等的表**：main thread 依序問 `EventSource`、載入、`WebSocket`（就地失敗，不回訊息）、blob、`SharedWorker` 的連線、導覽、選單；worker 的 thread 依序問 `WebSocket`、blob、它的載入（`worker_request_failure`）。
+- **斷言**：`WebSocket` 的連線、blob 的讀和測試用的 blob、`SharedWorker` 的連線登記時 debug build 斷言同一個編號不登記兩次。
+- **`let _` 的舊債**少 15 個：`render_process_host.rs` 13→8、`browser` 的 `websocket.rs` 2→0、`renderer` 的 `blob.rs` 4→2、`documents.rs` 56→52、`renderer` 的 `websocket.rs` 11→10、`worker_thread.rs` 19→18；Browser 的兩個 `send_to_root`（`RenderProcessHost`、`WorkerHostPool`）沒有使用者，拿掉。
+
+### 和第 2b2 段開始時說的不同
+
+- 沒有。
+
+### 已知、留著的
+
+- worker 的 blob 的讀在 Browser 失敗（`Dropped`）只走得到壞訊息的那條路，那時 renderer 會被結束；測試只看得到它沒有排給 main thread（worker 的路由在 renderer 的 crate 裡，Browser 的測試接不上）。
+- `SharedWorker` 的回答的路由（client 的 local root）和不帶 local root 的一樣：renderer 處理 `SharedWorkerConnected`、`SharedWorkerError` 和它的 `RequestFailed` 都不看 local root。照原本 `SharedWorkerError` 的路由送；那個 mutant 是等價的，不在 spec 裡。
+- 只靠審查的兩處寫在 `docs/test-gaps.md`：選單送不出去（併進 main thread 送不出去的那一列）、worker 的 `WebSocket` 的編號。
+
+### 做過的檢查
+
+- **Mutation test（2026-12-14，Linux，45/45 抓到）**：spec 是這個資料夾的 `mutate-2b2.toml`。
+  - `net`（2）：連上之後被 abort、被放掉時不告訴給事件的一方。
+  - `browser`（17）：`WebSocket` 的 `Closed` 當成部分送、送完部分沒有留下回答用的、被 abort 的回失敗、超過上限的不回答；壞的 blob 的讀和 web tests 以外的測試用 blob 被 forget、worker 的 blob 的讀的失敗排給 main thread；`SharedWorker` 交了 port 不說連上、自己結束的 worker 讓連線失敗、被拒的 forget、文件不在的 forget、local root 不在的回失敗；選單關了不回答、同一個 local root 換掉的回失敗、別的 local root 的讓位時 forget、藏起來的回失敗、local root 不在的回失敗。
+  - `renderer` 的 blob（8）：找不到失敗的讀、找不到失敗的測試用 blob、讀和測試用 blob 送不出去照樣等、測試用 blob 的回答收兩次、main thread 和 worker 不問 blob 的表、main thread 的讀送不出去照樣等。
+  - `renderer` 的 `WebSocket`（9）：連線用自己的計數（blob 的 transport 給的、main thread 的 engine 接的）、頁面已經 `close()` 的失敗照樣觸發 `error`、失敗的沒有 `Abort`、送不出去的永遠不 `close`、送不出去的留在表裡、main thread 和 worker 不問 `WebSocket` 的表、worker 的請求送不出去照樣等。
+  - `renderer` 的 `SharedWorker`（7）：不記等著的連線、送不出去照樣等、回答之後還在等、local root 不在之後還在等、不問連線的表、`SharedWorkerConnected` 和 `SharedWorkerError` 之後還在等。
+  - `renderer` 的選單（2）：別的請求的回答關掉選單、找不到失敗的選單。
+  - 先列了 48 個，跑完 43 個都抓到之後，照「改了什麼」逐處列出路由和接線的 5 個另外跑，都沒抓到：worker 的 blob 的讀和 main thread 的 `WebSocket` 的編號補了測試之後抓到；`SharedWorker` 的回答的路由是等價的（上面）；worker 的 `WebSocket` 的編號和選單送不出去沒有測試走得到，記在 `docs/test-gaps.md`。三個都從 spec 拿掉。
+- **新的測試**：`net` 的連上之後被 abort、被放掉時告訴給事件的一方；`browser` 的 `WebSocket` 的事件回答它的 `Open`、blob 的壞的讀和 web tests 以外的測試用 blob 回 `Dropped`（worker 的不排給 main thread）、`SharedWorker` 連上時回答（啟動時和執行中）、worker 不在時說連上、client 不在時照路由說失敗或不說、選單照編號回答、別的 local root 的選單讓位；`renderer` 的 blob 的連線和讀用一個計數、失敗照種類、送不出去、`WebSocket` 失敗時就地失敗、送不出去沒有東西要 abort、worker 的失敗在它那一種的表裡結束、worker 的請求送不出去、`SharedWorker` 的連線等它的回答、main thread 的 blob 的讀和 `WebSocket` 在它們的表裡結束、選單只收自己的回答、engine 的 `WebSocket` 用 renderer 的計數；`dom_js` 的 engine 照 `set_websocket_ids` 給的編號。
+- **測試（2026-12-14，Linux）**：`cargo test -p net -p protocol -p dom -p dom_api -p renderer -p browser -p dom_js -p shell` 通過：`net` 188、199；`protocol` 72、19；`dom` 28、356；`dom_api` 65、265；`renderer` 的 lib 245 個；`browser` 的 lib 205 個、`it` 379 個；`dom_js` 10、908（1 個 ignored）、1；`shell` 117、14、1041、6 個（情境跳過）。
+- **靜態檢查**：`cargo fmt --check`，`net`、`protocol`、`dom`、`dom_api`、`renderer`、`browser`、`dom_js`、`shell` 的 clippy（`--all-targets -D warnings`）通過；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`、`tla` 和 `protocol_overview.py --check` 通過。`test.py boundary`、`--explore` 和 `bench.py ipc` 照原定在 2b 做完（2b3 之後）時跑。
+
+## 第 2b3 段：IndexedDB
+
+### 做了什麼
+
+- **引擎拿著回答的一方**（決定 11）：`indexed_db` 的 `Reply`（`id`、`forget`），`IndexedDbEngine<R>`、`IndexedDbContext<R>`（預設 `u64`，給測試）。它放在排著的 `open`／`deleteDatabase`、transaction（升級的沒有：它的結束是 `open` 的部分）和排著的操作那一筆，回答時跟著事件交出去（`TargetedEvent::reply`）；`VersionChange`、`Blocked`、`UpgradeNeeded` 和升級的 transaction 的結束不帶。拿掉一筆的每條路：回答（中止的 transaction 排著的操作在中止之前各自回答失敗）；`forget`（`forget_client` 的排著的 `open`、升級、跑著的讀和寫、等著的 transaction 和它們排著的操作；編號 0 的 backfill；失敗的 backfill 和讀到損壞的操作，由 transaction 的中止一起回答）；或跟著引擎被丟掉。
+- **transaction 的 key 是 (client, transaction)**：`tx_index` 和唯讀的那一組都是，拿掉另外的擁有者檢查。兩個 renderer（或同一個 renderer 的兩個 worker）的同一個編號不再相撞，`docs/limitations.md` 的那一條拿掉。唯讀的 transaction 在同一輪遇到損壞時，已經結束的照樣從 `tx_index` 拿掉（原本留著）。
+- **Browser**：`IdbAnswer`（`Responder<RendererSender>` 加上 worker 和 scope 的路由）。IO thread 收到請求時做出（`IdbAnswer::of`：`Databases`、`Open`、`DeleteDatabase`、`SubmitOp` 照請求的編號，`BeginTransaction` 照 transaction 的編號；`AckVersionChange`、`CloseConnection`、`CommitTransaction`、`AbortTransaction`、`ForgetScope` 不等回答），過期的請求用它回 `Abort`。暫存寫入的佇列的每一項拿著它：transaction 中止和 client 不在時 forget，partition 關掉時丟掉（`Dropped`）。引擎的事件：client 不在時 forget；不帶回答的照路由送，`UpgradeNeeded` 被拒時中止那個升級；帶回答的 `try_respond`，`OpenSuccess` 被拒時關掉那個連線（renderer 收到的是失敗，沒有人會關它）。拿掉 `OwnedReplyTarget` 和 `send_event`。
+- **renderer**：IndexedDB 的編號取 renderer 的 `RequestIds`（`dom_api::IndexedDbIds`，`ScriptEngine`、`WorkerEngine` 的 `set_indexed_db_ids`，main thread 和每個 worker 的 engine 都接）。送不出去時（main thread 的 `RendererIndexedDbSink`、worker 的 `send_indexed_db`）排一個 `RequestFailed` 給自己：請求照它的編號；transaction 自己的步驟（編號 0 的 backfill、commit）照 transaction 的編號，並先叫 Browser 中止它（Browser 等著那一步）；`BeginTransaction`、`AbortTransaction` 照 transaction 的編號；其他的沒有。`RequestFailed` 找到等它的 context（`dom_api::indexed_db_request_failure`：`databases()` 的 promise、`open` 和 `deleteDatabase`、操作、transaction），做出那一種原本的失敗（`UnknownError`）；main thread 在 `SharedWorker` 的連線之後、導覽之前問，worker 在它自己的表之前問。
+- **協定**：`IdbHostRequest` 的文件寫明每個請求的回答和部分，`TransactionComplete`、`TransactionAbort` 標成 `BeginTransaction` 的回答（`MESSAGES.md`）。
+- **`let _` 的舊債**少 5 個：`browser` 的 `indexed_db.rs` 3→0、`documents.rs` 52→51、`worker_thread.rs` 18→17。
+
+### 和第 2b3 段開始時說的不同
+
+- 編號 0 的 backfill（renderer 自己的步驟，沒有人等它的回答）決定 11 沒寫到：Browser 給它的回答的一方只送回答、被丟掉時不說失敗（`AnswerWay::Backfill`）。它送不出去或失敗時，由它的 transaction 的中止讓 `open` 失敗。
+
+### 已知、留著的
+
+- `UpgradeNeeded` 被通道拒絕（資料庫的 metadata 超過 128 MiB）時，Browser 中止那個升級，頁面的 `open` 收到的是 `AbortError`、不是 `UnknownError`：照引擎原本中止升級的路回答，不另外做一條。
+- `forget_client` 把 pump 出來的、給那個 client 的事件帶的回答 forget：那時它的每一筆都已經拿掉，讀起來到不了，留著是防禦；不在 spec 裡。Browser 的 `ReadyOutcome::AbortTx` 的 forget 也不在 spec 裡：只有 `PopulateIndex` 走得到，renderer 送的都是編號 0，它的回答的一方 forget 和丟掉一樣（編號不是 0 的，由 transaction 的中止一起回答）。
+- 只靠審查的三處寫在 `docs/test-gaps.md`：資料庫在執行中損壞（新的一列）、回答被通道拒絕（新的一列）、transaction 自己的步驟送不出去時的中止和 worker 那一側的接線（併進原本的兩列）。
+
+### 做過的檢查
+
+- **Mutation test（2026-12-14，Linux，36/36 抓到）**：spec 是這個資料夾的 `mutate-2b3.toml`。
+  - `indexed_db`（18）：回答不交出回答的一方、transaction 的結束不是它的回答、唯讀的 commit 不是回答、中止的 transaction 排著的操作不回答、中止的升級不回答 `open`、從佇列拿下的 `deleteDatabase` 不回答、編號 0 的 backfill 和失敗的 backfill 被丟掉；client 不在時丟掉它的 transaction、排著的操作、排著的 `open`、升級的 `open`、升級的 transaction、跑著的讀、跑著的寫、等著的 transaction；別的 client 的同一個編號算重複、跑著的寫只照編號找。
+  - `browser`（7）：transaction 沒有回答的一方、backfill 像請求一樣失敗、client 不在時回答失敗、暫存佇列放掉時寫入失敗、中止的 transaction 的暫存寫入失敗、client 不在時暫存寫入失敗、partition 關掉時 forget 暫存寫入。
+  - `renderer`（6）：backfill 送不出去時讓它自己失敗、commit 送不出去不中止、`BeginTransaction` 送不出去什麼都不失敗、main thread 送不出去照樣等、main thread 的 engine 用自己的計數、main thread 不問 engine 的表。
+  - `dom`、`dom_api`、`dom_js`（5）：engine 給了 renderer 的計數照樣自己數、找不到 `databases()` 的 promise、失敗的 `open` 當成操作、失敗的操作的 transaction 不對、找不到失敗的 transaction。
+  - 第一次跑時一個編不過（`end_tx` 的 `R` 沒有 `Reply`，叫不了 `forget`），改成丟掉之後重跑抓到。
+- **新的測試**：`indexed_db` 的 `replies`（5 個：每個回答交出它的請求的那一個、client 不在的 forget 不失敗、引擎被丟掉時它拿著的都丟掉、兩個 client 用同一個編號、沒有人等的 backfill 被 forget）；`browser` 的 context 關掉時它拿著的失敗、client 不在的不失敗、編號 0 的不失敗，transaction 中止和 client 不在時暫存寫入不失敗、partition 關掉時失敗；`renderer` 的 `idb_not_sent` 的每一種、main thread 送不出去排給自己、engine 的編號取 renderer 的計數、失敗在 engine 的表裡找到；`dom_js` 的 `indexed_db_failures`（2 個：`databases()`、`open`、`deleteDatabase` 失敗是 `UnknownError`；失敗的操作觸發 `error`、失敗的 transaction 中止）。
+- **測試（2026-12-14，Linux）**：`cargo test -p indexed_db -p protocol -p dom -p dom_api -p browser -p dom_js -p shell` 和 `cargo test -p renderer --lib` 通過：`indexed_db` 22；`protocol` 72、19；`dom` 28、356；`dom_api` 65、265；`renderer` 的 lib 248 個；`browser` 的 lib 206 個、`it` 379 個；`dom_js` 10、910（1 個 ignored）、1；`shell` 117、14、1041、6 個（情境跳過）。第一次一起跑時 `indexed_db` 的 `it` 連結失敗（`rust-lld` 找不到兩個 `drop_glue` 的隱藏符號，單獨編得過）：增量編譯的舊產物，`cargo clean -p indexed_db` 之後沒有再發生。
+- **成本（2026-12-14，Linux，決定 11 說的一次性量測）**：暫時在 `bench.py ipc` 加一個頁面（一個 transaction `put` 1 萬筆，再用另一個 transaction 一筆筆 `get` 回來；每個請求的 µs，熱身 2 次、量 10 次，每邊 5 個 machopo 輪流），量完拿掉。`main` 在這個 branch 開出來之後有別的程式改動，所以和開出來的地方（`425b131c`）比：17.2 µs（16.9–17.3）對現在的 17.6 µs（17.4–17.8），1.02 倍；再和 `HEAD`（2b1，沒有 2b2、2b3）比：19.4 µs（19.3–19.6）對 17.4 µs（17.3–17.6），0.90 倍。2b1 以前沒有改到 IndexedDB 的檔案，兩次的方向相反，版本之間的差比要量的大：2b3 的成本在這個量測裡看不出來。讀程式，每個請求多的是 IO thread clone 一個 `RendererSender`（一個 `Arc`）、命令和事件多搬約 100 bytes、renderer 的編號多一次間接呼叫和一個 atomic 的計數。
+- **靜態檢查**：`cargo fmt --check`，`indexed_db`、`protocol`、`dom`、`dom_api`、`renderer`、`browser`、`dom_js`、`shell` 的 clippy（`--all-targets -D warnings`）通過；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`、`tla` 和 `protocol_overview.py --check` 通過。
+- **第 2b 段做完時：`test.py boundary`（2026-12-14，Linux）**：65 個情境，63 個照預期，2 個非預期地通過。`indexeddb-transactions-in-two-sites` 是這一段修好的（兩個網站的 transaction 不再相撞），預期改成通過、註解跟著改；`long-window-name` 和第 2a 段時一樣（Browser 長了 116–122 MiB，上限 128 MiB；在 `425b131c` 上也通過），照當時的決定不改。`--explore 20`：20 個都照預期（5 個通過；15 個是 renderer 因為 `DetachUnknownFrame`、`SrcdocOfUnknownFrame` 被結束，和這套的種子預期的一樣）。
+- **第 2b 段做完時：`bench.py ipc --against 425b131c`（2026-12-14，Linux，AMD Ryzen AI 9 HX 370，接電源，每邊 3 次輪流）**：和 branch 開出來的地方比（`main` 之後有別的程式改動），中位數的比（現在 ÷ `425b131c`）`fetch-body` 1.02、`script` 1.00、`frame-round-trip` 1.02、`cookie-round-trip` 1.01、`post-message` 0.98，95% 區間都重疊：吞吐量和來回的時間不變。

@@ -652,7 +652,7 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
         .set_crypto_submitter(thread.crypto_worker.main_submitter());
     engine
         .dom_mut()
-        .set_websocket_id_counter(thread.blob_transport.websocket_ids());
+        .set_websocket_ids(thread.blob_transport.websocket_ids());
     engine
         .dom_mut()
         .set_websocket_submitter(crate::websocket::WebSocketManager::submitter(
@@ -684,7 +684,9 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
     }));
     engine.set_indexed_db_sink(Box::new(super::documents::RendererIndexedDbSink {
         to_browser: thread.process_to_browser.clone(),
+        scheduler: thread.scheduler.clone(),
     }));
+    engine.set_indexed_db_ids(thread.blob_transport.indexed_db_ids());
     engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&thread.blob_readers));
     engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
         &thread.fetch_streams,

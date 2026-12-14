@@ -1377,6 +1377,21 @@ impl<'gc> Cx<'_, 'gc> {
         data.databases_promises.set(Some(map));
     }
 
+    /// Whether `request_id` is a `databases()` call `context` waits on.
+    pub fn idb_has_databases_promise(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        request_id: u64,
+    ) -> bool {
+        let Some(data) = context.indexed_db.get(self.gc) else {
+            return false;
+        };
+        let map = data.databases_promises.take().unwrap_or_default();
+        let found = map.iter().any(|&(req, _)| req == request_id);
+        data.databases_promises.set(Some(map));
+        found
+    }
+
     pub fn idb_take_databases_promise(
         &self,
         context: Gc<'gc, ExecutionContext>,

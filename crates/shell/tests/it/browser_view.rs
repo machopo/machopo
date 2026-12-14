@@ -2034,7 +2034,7 @@ fn another_sites_renderer_has_none_of_the_ui_the_one_before_had() {
     window.view.mouse_input(MouseButton::Left, false);
     window.load(&server.url("/select"));
     window.click(10.0, TOP + 10.0);
-    window.until(|msg| matches!(msg, RendererHostMsg::ShowPopupMenu(_)));
+    window.until(|msg| matches!(msg, RendererHostMsg::ShowPopupMenu { .. }));
     assert!(window.view.popup_menu().is_some());
     window.load(&other);
     assert!(window.view.popup_menu().is_none(), "the dropdown");
@@ -2122,7 +2122,7 @@ fn a_selects_dropdown_is_over_the_page() {
 fn a_selects_dropdown(mut window: Window) {
     let server = server(&[("/", SELECT)]);
     window.load(&server.url("/"));
-    let shown = |msg: &RendererHostMsg| matches!(msg, RendererHostMsg::ShowPopupMenu(_));
+    let shown = |msg: &RendererHostMsg| matches!(msg, RendererHostMsg::ShowPopupMenu { .. });
     window.click(10.0, TOP + 10.0);
     window.until(shown);
     let rect = window.view.popup_menu().expect("shown").rect();
@@ -2191,13 +2191,17 @@ fn only_the_tab_shown_has_a_dropdown() {
         selected: None,
         right_aligned: false,
     };
-    window
-        .view
-        .on_renderer_message(SECOND, &RendererHostMsg::ShowPopupMenu(menu.clone()));
+    window.view.on_renderer_message(
+        SECOND,
+        &RendererHostMsg::ShowPopupMenu {
+            id: 1,
+            menu: menu.clone(),
+        },
+    );
     assert!(window.view.popup_menu().is_none());
     window
         .view
-        .on_renderer_message(TabId(0), &RendererHostMsg::ShowPopupMenu(menu));
+        .on_renderer_message(TabId(0), &RendererHostMsg::ShowPopupMenu { id: 2, menu });
     assert!(window.view.popup_menu().is_some());
     window.close();
 }
@@ -2212,7 +2216,7 @@ fn a_selects_dropdown_in_a_fixed_bar() {
     window.load(&server.url("/"));
     window.until_out(TabId(0), "500");
     window.click(10.0, TOP + 40.0);
-    window.until(|msg| matches!(msg, RendererHostMsg::ShowPopupMenu(_)));
+    window.until(|msg| matches!(msg, RendererHostMsg::ShowPopupMenu { .. }));
     let rect = window.view.popup_menu().expect("shown").rect();
     assert_eq!((rect.x, rect.y), (0.0, TOP + 50.0));
 }
@@ -2238,7 +2242,7 @@ fn a_press_that_keeps_the_focus_closes_the_dropdown() {
     let server = server(&[("/", SELECT_AND_STILL)]);
     window.load(&server.url("/"));
     window.click(10.0, TOP + 10.0);
-    window.until(|msg| matches!(msg, RendererHostMsg::ShowPopupMenu(_)));
+    window.until(|msg| matches!(msg, RendererHostMsg::ShowPopupMenu { .. }));
     // Beside the list, on the element.
     window.click(300.0, TOP + 40.0);
     window.until(|msg| matches!(msg, RendererHostMsg::HidePopupMenu));
@@ -2261,7 +2265,7 @@ fn a_right_to_left_dropdown() {
     window.click(10.0, TOP + 10.0);
     let mut shown = None;
     window.until(|msg| match msg {
-        RendererHostMsg::ShowPopupMenu(menu) => {
+        RendererHostMsg::ShowPopupMenu { menu, .. } => {
             shown = Some(menu.clone());
             true
         }
@@ -2333,7 +2337,7 @@ fn a_blurred_selects_dropdown(mut window: Window) {
     let server = server(&[("/", BLURRED_SELECT)]);
     window.load(&server.url("/"));
     window.click(10.0, TOP + 10.0);
-    window.until(|msg| matches!(msg, RendererHostMsg::ShowPopupMenu(_)));
+    window.until(|msg| matches!(msg, RendererHostMsg::ShowPopupMenu { .. }));
     window.until(|msg| matches!(msg, RendererHostMsg::HidePopupMenu));
     assert!(window.view.popup_menu().is_none());
     window.close();
@@ -2349,7 +2353,7 @@ fn a_removed_selects_dropdown(mut window: Window) {
     let server = server(&[("/", REMOVED_SELECT)]);
     window.load(&server.url("/"));
     window.click(10.0, TOP + 10.0);
-    window.until(|msg| matches!(msg, RendererHostMsg::ShowPopupMenu(_)));
+    window.until(|msg| matches!(msg, RendererHostMsg::ShowPopupMenu { .. }));
     window.until(|msg| matches!(msg, RendererHostMsg::HidePopupMenu));
     assert!(window.view.popup_menu().is_none());
     window.close();
@@ -2976,19 +2980,22 @@ fn popup_blocker_bubble_close_triggers_and_floating_sidebar_and_opaque() {
     open_bubble(&mut window);
     window.view.on_renderer_message(
         tab0,
-        &RendererHostMsg::ShowPopupMenu(protocol::renderer::PopupMenu {
-            bounds: RectF::new(10.0, 10.0, 100.0, 24.0),
-            font_size: 13.0,
-            color: Color::BLACK,
-            selected: Some(0),
-            right_aligned: false,
-            items: vec![protocol::renderer::MenuItem {
-                label: "one".into(),
-                kind: protocol::renderer::MenuItemKind::Option,
-                enabled: true,
-                rtl: false,
-            }],
-        }),
+        &RendererHostMsg::ShowPopupMenu {
+            id: 1,
+            menu: protocol::renderer::PopupMenu {
+                bounds: RectF::new(10.0, 10.0, 100.0, 24.0),
+                font_size: 13.0,
+                color: Color::BLACK,
+                selected: Some(0),
+                right_aligned: false,
+                items: vec![protocol::renderer::MenuItem {
+                    label: "one".into(),
+                    kind: protocol::renderer::MenuItemKind::Option,
+                    enabled: true,
+                    rtl: false,
+                }],
+            },
+        },
     );
     assert!(!window.view.is_popup_bubble_open());
     assert!(window.view.popup_menu().is_some());

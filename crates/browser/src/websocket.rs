@@ -9,9 +9,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use net::{NetworkContext, WebSocketHandle, WebSocketOpenParams};
+use net::{NetworkContext, WebSocketEvents, WebSocketHandle, WebSocketOpenParams};
 use protocol::WorkerToken;
 use protocol::renderer::RendererMsg;
+use protocol::request::Responder;
 use protocol::websocket::{
     MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKETS_PER_RENDERER, WEBSOCKET_CHUNK_BYTES,
     WebSocketClientEvent, WebSocketHostRequest, WebSocketMessageKind, is_valid_client_close,
@@ -58,8 +59,7 @@ impl WebSockets {
     pub(crate) fn open(
         &self,
         network: &NetworkContext,
-        to_renderer: &RendererSender,
-        socket_id: u64,
+        answer: Responder<RendererSender>,
         worker: Option<WorkerToken>,
         raw_url: &str,
         protocols: Vec<String>,
@@ -69,8 +69,7 @@ impl WebSockets {
     ) -> Result<(), BadMessageReason> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).open(
             network,
-            to_renderer,
-            socket_id,
+            answer,
             worker,
             raw_url,
             protocols,
@@ -300,8 +299,7 @@ impl WebSocketHost {
     fn open(
         &mut self,
         network: &NetworkContext,
-        to_renderer: &RendererSender,
-        socket_id: u64,
+        answer: Responder<RendererSender>,
         worker: Option<WorkerToken>,
         raw_url: &str,
         protocols: Vec<String>,
@@ -310,6 +308,7 @@ impl WebSocketHost {
         trusted: protocol::network::TrustedParams,
     ) -> Result<(), BadMessageReason> {
         self.reap_terminated();
+        let socket_id = answer.id();
         let Ok(url) = Url::parse(raw_url) else {
             return Err(BadMessageReason::InvalidWebSocketRequest);
         };
@@ -322,11 +321,10 @@ impl WebSocketHost {
         }
         if self.active.len() >= MAX_WEBSOCKETS_PER_RENDERER {
             self.recently_closed.insert(socket_id);
-            send_failed_closed(to_renderer, worker, socket_id);
+            answer_failed(answer, worker);
             return Ok(());
         }
         self.recently_closed.remove(socket_id);
-        let sender = to_renderer.clone();
         let handle = network.connect_websocket(
             WebSocketOpenParams {
                 socket_id,
@@ -336,12 +334,9 @@ impl WebSocketHost {
                 top_frame_origin,
                 trusted,
             },
-            Box::new(move |event| {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = sender.send(None, RendererMsg::WebSocket { worker, event });
+            Box::new(ToRenderer {
+                answer: Some(answer),
+                worker,
             }),
         );
         self.active.insert(
@@ -469,33 +464,163 @@ impl WebSocketHost {
     }
 }
 
-pub(crate) fn send_failed_closed(
-    to_renderer: &RendererSender,
-    worker: Option<WorkerToken>,
-    socket_id: u64,
-) {
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "legacy unhandled send result"
-    )]
-    let _ = to_renderer.send(
-        None,
-        RendererMsg::WebSocket {
-            worker,
-            event: WebSocketClientEvent::Closed {
-                socket_id,
-                failed: true,
-                was_clean: false,
-                code: 1006,
-                reason: String::new(),
-            },
+/// Answers the `Open` `answer` is of with a failed connection (1006): the
+/// page sees `error`, then `close`.
+pub(crate) fn answer_failed(answer: Responder<RendererSender>, worker: Option<WorkerToken>) {
+    answer.respond(|socket_id| RendererMsg::WebSocket {
+        worker,
+        event: WebSocketClientEvent::Closed {
+            socket_id,
+            failed: true,
+            was_clean: false,
+            code: 1006,
+            reason: String::new(),
         },
-    );
+    });
+}
+
+/// What tells the renderer of one socket's events, as the network service
+/// has them: the parts of the answer to its `Open`, `Closed` the answer.
+/// One the channel refuses fails the socket, and the renderer aborts it
+/// then; one aborted (by the renderer, or as its worker or the renderer
+/// went) tells no one, as no one waits.
+struct ToRenderer {
+    answer: Option<Responder<RendererSender>>,
+    worker: Option<WorkerToken>,
+}
+
+impl WebSocketEvents for ToRenderer {
+    fn event(&mut self, event: WebSocketClientEvent) {
+        // None after a part the channel didn't take: the rest goes nowhere.
+        let Some(answer) = self.answer.take() else {
+            return;
+        };
+        let last = matches!(event, WebSocketClientEvent::Closed { .. });
+        let worker = self.worker;
+        let msg = move |_| RendererMsg::WebSocket { worker, event };
+        if last {
+            answer.respond(msg);
+        } else {
+            self.answer = answer.send_part(msg).ok();
+        }
+    }
+
+    fn aborted(&mut self) {
+        if let Some(answer) = self.answer.take() {
+            answer.forget();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use protocol::request::{RequestFailure, RequestRoute};
+
     use super::*;
+
+    fn socket_answer(to_renderer: &RendererSender, socket_id: u64) -> ToRenderer {
+        ToRenderer {
+            answer: Some(Responder::new(
+                to_renderer.clone(),
+                socket_id,
+                RequestRoute::default(),
+            )),
+            worker: None,
+        }
+    }
+
+    fn opened(socket_id: u64) -> WebSocketClientEvent {
+        WebSocketClientEvent::Opened {
+            socket_id,
+            protocol: String::new(),
+            extensions: String::new(),
+        }
+    }
+
+    /// A socket's events go to the renderer as the parts of the answer to
+    /// its `Open`, `Closed` the answer: nothing follows it, not even a
+    /// failure as the connection lets go of its sink. One aborted tells the
+    /// renderer nothing; one let go of before its `Closed` (the network
+    /// service went) tells it the socket failed.
+    #[test]
+    fn a_sockets_events_answer_its_open() {
+        let (to_renderer, _, renderer) = renderer::channel();
+        let mut answered = socket_answer(&to_renderer, 1);
+        answered.event(opened(1));
+        answered.event(WebSocketClientEvent::Closed {
+            socket_id: 1,
+            failed: false,
+            was_clean: true,
+            code: 1000,
+            reason: String::new(),
+        });
+        answered.event(opened(1));
+        drop(answered);
+        let sent = renderer.drain_browser_messages_for_testing();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [
+                    (
+                        None,
+                        RendererMsg::WebSocket {
+                            worker: None,
+                            event: WebSocketClientEvent::Opened { socket_id: 1, .. },
+                        }
+                    ),
+                    (
+                        None,
+                        RendererMsg::WebSocket {
+                            worker: None,
+                            event: WebSocketClientEvent::Closed { socket_id: 1, .. },
+                        }
+                    ),
+                ]
+            ),
+            "{sent:?}"
+        );
+
+        let mut aborted = socket_answer(&to_renderer, 2);
+        aborted.event(opened(2));
+        aborted.aborted();
+        drop(aborted);
+        let sent = renderer.drain_browser_messages_for_testing();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [(
+                    None,
+                    RendererMsg::WebSocket {
+                        event: WebSocketClientEvent::Opened { socket_id: 2, .. },
+                        ..
+                    }
+                )]
+            ),
+            "{sent:?}"
+        );
+
+        let mut dropped = socket_answer(&to_renderer, 3);
+        dropped.event(opened(3));
+        drop(dropped);
+        let sent = renderer.drain_browser_messages_for_testing();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [
+                    (_, RendererMsg::WebSocket { .. }),
+                    (
+                        None,
+                        RendererMsg::RequestFailed {
+                            id: 3,
+                            worker: None,
+                            reason: RequestFailure::Dropped,
+                        }
+                    ),
+                ]
+            ),
+            "{sent:?}"
+        );
+    }
 
     #[test]
     fn outbound_utf8_validator_handles_multibyte_splits_and_rejects_invalid_sequences() {
