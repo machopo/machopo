@@ -77,6 +77,8 @@ pub struct Options {
     /// `--user-data-dir`'s; in memory without it, each run alone with its
     /// own (as chromedriver gives each session a new folder).
     pub profile: browser::Profile,
+    /// `--hang-timeout`'s: a test's in place of the defaults.
+    pub hang_timeouts: Option<browser::HangTimeouts>,
 }
 
 impl Default for Options {
@@ -93,6 +95,7 @@ impl Default for Options {
             process_per_tab: false,
             remote_debugging: None,
             profile: browser::Profile::in_memory(),
+            hang_timeouts: None,
         }
     }
 }
@@ -253,6 +256,9 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
             let _ = host_tx.send((tab, msg));
         }),
     )?;
+    if let Some(timeouts) = options.hang_timeouts {
+        browser.view_mut().set_hang_timeouts(timeouts);
+    }
     start_blank(&mut browser);
 
     let (outbox, messages) = unbounded::<Message>();

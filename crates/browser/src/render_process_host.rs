@@ -41,6 +41,7 @@ use renderer::{
 use crate::StoragePartition;
 use crate::bad_message::BadMessageReason;
 use crate::font_data_service::{FontDataService, FontRequest, SERVES_SYSTEM_FONTS};
+use crate::hang_monitor::Responsiveness;
 use crate::navigation_controller::SavedHistoryState;
 use crate::origin_bound::{OriginBound, RedirectChain};
 use crate::site_info::SiteInfo;
@@ -474,16 +475,15 @@ impl RendererHandle {
 
     /// `WidgetInputHandler::DispatchEvent`: input goes to the renderer's
     /// compositor thread, routed to this local root.
-    pub fn send_input_event(&self, event: InputEvent) {
-        // An input event refused is one whose ack never comes: the input
-        // router waits on it as on one the renderer doesn't answer.
-        log_unsent(
-            self.to_compositor.send(
-                Some(self.local_root),
-                CompositorMsg::HandleInputEvent(event),
-            ),
-            "input",
+    /// Whether it was sent: one that wasn't gets no ack.
+    pub fn send_input_event(&self, event: InputEvent) -> bool {
+        let sent = self.to_compositor.send(
+            Some(self.local_root),
+            CompositorMsg::HandleInputEvent(event),
         );
+        let ok = sent.is_ok();
+        log_unsent(sent, "input");
+        ok
     }
 
     /// Delivers `BeginFrame`s to this local root's compositor.
@@ -699,6 +699,8 @@ pub struct RenderProcessHost {
     /// The script engine locked to this process from its first main-frame
     /// commit (or implicitly `JavaScript` once a DevTools command is sent).
     script_engine: Option<ScriptEngineKind>,
+    /// Whether it is responding, as the tabs it has frames of work out.
+    responsiveness: Responsiveness,
 }
 
 /// A loader refused: its top-level site isn't the renderer's lock's.
@@ -1740,6 +1742,7 @@ impl RenderProcessHost {
             view_sinks,
             site_info: None,
             script_engine: None,
+            responsiveness: Responsiveness::default(),
         })
     }
 
@@ -2238,6 +2241,15 @@ impl RenderProcessHost {
         true
     }
 
+    /// Whether it is responding, as the tabs it has frames of work out.
+    pub(crate) fn responsiveness(&self) -> &Responsiveness {
+        &self.responsiveness
+    }
+
+    pub(crate) fn responsiveness_mut(&mut self) -> &mut Responsiveness {
+        &mut self.responsiveness
+    }
+
     /// How the renderer ended, if it has: its process's exit, and why the
     /// browser ended it for what it sent. None for one of this process's
     /// threads that ended for another reason.
@@ -2264,87 +2276,89 @@ impl RenderProcessHost {
     /// The tab's next document commits in another renderer and this host has
     /// no remaining local roots: this one is told to unload the document it
     /// shows (its `pagehide` and `unload`) and to shut down, and is given
-    /// [`UNLOAD_TIMEOUT`] before it is ended, without the tab waiting.
+    /// [`UNLOAD_TIMEOUT`] before it is ended, on a thread of its own: the
+    /// tab doesn't wait. The script of a renderer of this process is
+    /// stopped after that, and its thread left running after
+    /// [`CHILD_EXIT_WAIT`] more.
     pub(crate) fn unload(mut self) {
         self.gone = true;
         self.let_go();
         self.send_process(RendererMsg::Unload);
-        if self.detached.is_some() {
-            // Nothing at the other end to wait for.
-            self.clear_forward();
-            return;
-        }
-        let deadline = std::time::Instant::now().checked_add(UNLOAD_TIMEOUT);
-        if let Err(e) = std::thread::Builder::new()
-            .name("UnloadTimer".into())
-            .spawn(move || self.end_after_unload(deadline))
-        {
-            // The host went with the closure: ended at once, as a renderer
-            // replaced after a crash is.
-            tracing::error!("no thread to wait for a renderer to unload: {e}");
-        }
+        drop(self.end_in_background(
+            "UnloadTimer",
+            EndAfter {
+                process: UNLOAD_TIMEOUT,
+                stop_script_after: UNLOAD_TIMEOUT,
+                leave_after: CHILD_EXIT_WAIT,
+            },
+        ));
     }
 
-    /// Waits until `deadline` for a renderer told to unload to end, then
-    /// ends it: a process is killed; the script of a renderer of this
-    /// process is stopped, again and again till its thread ends, and one
-    /// that doesn't end even so (in native code) is left running.
-    fn end_after_unload(mut self, deadline: Option<std::time::Instant>) {
-        let wait = deadline.map_or(std::time::Duration::ZERO, |deadline| {
-            deadline.saturating_duration_since(std::time::Instant::now())
-        });
-        if let Some((child, link)) = self.child.take() {
-            self.exit = Some(end_child(child, &link, Some(wait)).info);
-            self.clear_forward();
-            return;
-        }
-        let Some(thread) = &self.renderer_thread else {
-            self.clear_forward();
-            return;
-        };
-        let asked = std::time::Instant::now();
-        while !thread.is_finished() && asked.elapsed() < wait {
-            std::thread::sleep(SCRIPT_STOP_INTERVAL);
-        }
-        if let Some(terminator) = &self.terminator {
-            let stopping = std::time::Instant::now();
-            while !thread.is_finished() {
-                if stopping.elapsed() >= CHILD_EXIT_WAIT {
-                    tracing::warn!("a renderer thread told to unload left running");
-                    self.renderer_thread.take();
-                    self.io_thread.take();
-                    self.clear_forward();
-                    return;
-                }
-                terminator.terminate();
-                std::thread::sleep(SCRIPT_STOP_INTERVAL);
-            }
-        }
-        self.join_threads();
-        self.clear_forward();
-    }
-
-    /// Asks the renderer to exit and waits for it (a tab closed), a
-    /// process for [`CHILD_EXIT_WAIT`] at most.
+    /// Asks the renderer to exit (the last frame it had of a tab closed),
+    /// and ends it on a thread of its own, as one told to unload is: the
+    /// UI doesn't wait for a renderer to end (Chromium's process launcher
+    /// thread and `BackgroundReaper`). Its process is given
+    /// [`CHILD_EXIT_WAIT`], then killed; the script of a renderer of this
+    /// process is stopped at once, again and again, and its thread left
+    /// running after [`shutdown::LIMIT`](crate::shutdown::LIMIT). Asked
+    /// first, not killed at once, so that it writes its trace. One told to
+    /// end already (to unload), or gone, isn't asked again.
     ///
-    /// Returns `true` if every joined renderer-side thread exited cleanly, or
-    /// `false` if any in-process renderer or IO thread panicked.
-    pub fn shutdown(&mut self) -> bool {
-        self.gone = true;
-        self.ask_to_shut_down();
-        let clean = self.join_threads();
-        if let Some((child, link)) = self.child.take() {
-            end_child(child, &link, Some(CHILD_EXIT_WAIT));
+    /// The thread, if there is something to end: it ends with whether the
+    /// renderer's threads in this process ended, and without panicking.
+    pub fn shutdown(&mut self) -> Option<JoinHandle<bool>> {
+        if !self.gone {
+            self.gone = true;
+            self.let_go();
+            self.ask_to_shut_down();
         }
         // A renderer with nothing at the other end lets go of what it had
-        // as one whose channel closed does, which its IO thread does last
-        // (joined above): else the partition's registries keep its sender,
-        // and the queue behind it, for the partition's life.
+        // as one whose channel closed does: else the partition's registries
+        // keep its sender, and the queue behind it, for the partition's life.
         if let Some((host, _)) = self.detached.take() {
             host.on_channel_closed();
         }
+        self.end_in_background(
+            "RendererShutdown",
+            EndAfter {
+                process: CHILD_EXIT_WAIT,
+                stop_script_after: std::time::Duration::ZERO,
+                leave_after: crate::shutdown::LIMIT,
+            },
+        )
+    }
+
+    /// Hands what is left to end of the renderer (its process, or its
+    /// threads in this one) to a thread named `name`, which ends it as
+    /// `after` says: none if nothing is left. The channel stays open till
+    /// then, so that what it was told last (to unload) isn't cut short.
+    fn end_in_background(&mut self, name: &str, after: EndAfter) -> Option<JoinHandle<bool>> {
+        let ending = Ending {
+            renderer_thread: self.renderer_thread.take(),
+            io_thread: self.io_thread.take(),
+            terminator: self.terminator.take(),
+            child: self.child.take(),
+            _to_renderer: self.to_renderer.clone(),
+            _to_compositor: self.to_compositor.clone(),
+        };
         self.clear_forward();
-        clean
+        if ending.child.is_none() && ending.renderer_thread.is_none() && ending.io_thread.is_none()
+        {
+            return None;
+        }
+        let asked = std::time::Instant::now();
+        match std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || ending.end(asked, after))
+        {
+            Ok(thread) => Some(thread),
+            Err(e) => {
+                // What it had went with the closure: a process is killed
+                // at once, threads are left.
+                tracing::error!("no thread to end a renderer on: {e}");
+                None
+            }
+        }
     }
 
     /// Asks the renderer to exit, without waiting: machopo, ending, asks
@@ -2440,6 +2454,24 @@ pub enum GaveUp {
     LeftRunning,
 }
 
+/// The threads ending the renderers a closed tab let go of
+/// ([`WebContents::shutdown`](crate::WebContents::shutdown)). Dropped (as
+/// the browser does), they end them on their own.
+pub struct RenderersEnding(pub(crate) Vec<JoinHandle<bool>>);
+
+impl RenderersEnding {
+    /// Waits for them to end: whether every renderer thread of this
+    /// process they waited for ended, and without panicking (not left
+    /// running).
+    pub fn join(self) -> bool {
+        let mut clean = true;
+        for thread in self.0 {
+            clean &= thread.join().unwrap_or(false);
+        }
+        clean
+    }
+}
+
 /// How often the script of a renderer of this process is stopped while
 /// machopo waits for it to end.
 const SCRIPT_STOP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
@@ -2525,7 +2557,84 @@ fn end_child(
 
 impl Drop for RenderProcessHost {
     fn drop(&mut self) {
-        self.shutdown();
+        // What is left is ended on a thread no one waits for.
+        drop(self.shutdown());
+    }
+}
+
+/// How long a renderer the browser let go of is given.
+#[derive(Debug, Clone, Copy)]
+struct EndAfter {
+    /// Its process: then it is killed.
+    process: std::time::Duration,
+    /// Its threads in this process: from then on their script is stopped,
+    /// again and again till they end…
+    stop_script_after: std::time::Duration,
+    /// …and they are left running after this much more (in native code,
+    /// where script can't be stopped).
+    leave_after: std::time::Duration,
+}
+
+/// What is left to end of a renderer the browser let go of, on a thread of
+/// its own ([`RenderProcessHost::end_in_background`]).
+struct Ending {
+    renderer_thread: Option<JoinHandle<()>>,
+    io_thread: Option<JoinHandle<()>>,
+    terminator: Option<renderer::MainThreadTerminator>,
+    child: Option<(ipc::platform::Child, ChannelLink)>,
+    /// The browser's ways to it, kept so that its channel stays open till
+    /// it ends: one told to unload runs its document's handlers first.
+    _to_renderer: RendererSender,
+    _to_compositor: CompositorSender,
+}
+
+impl Ending {
+    /// Ends it, `asked` having been when it was asked to: whether its
+    /// threads ended (weren't left running), and without panicking.
+    fn end(mut self, asked: std::time::Instant, after: EndAfter) -> bool {
+        if let Some((child, link)) = self.child.take() {
+            let wait = after.process.saturating_sub(asked.elapsed());
+            end_child(child, &link, Some(wait));
+        }
+        if let Some(thread) = &self.renderer_thread {
+            while !thread.is_finished() && asked.elapsed() < after.stop_script_after {
+                std::thread::sleep(SCRIPT_STOP_INTERVAL);
+            }
+            if let Some(terminator) = &self.terminator {
+                let stopping = std::time::Instant::now();
+                while !thread.is_finished() {
+                    if stopping.elapsed() >= after.leave_after {
+                        tracing::warn!("a renderer thread asked to end left running");
+                        // Its IO thread ends with it: both are left.
+                        self.renderer_thread.take();
+                        self.io_thread.take();
+                        return false;
+                    }
+                    terminator.terminate();
+                    std::thread::sleep(SCRIPT_STOP_INTERVAL);
+                }
+            }
+        }
+        let mut clean = true;
+        for thread in [self.renderer_thread.take(), self.io_thread.take()]
+            .into_iter()
+            .flatten()
+        {
+            if thread.join().is_err() {
+                tracing::error!("renderer-side thread panicked");
+                clean = false;
+            }
+        }
+        clean
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        // Not ended (no thread to end it on): a process is killed at once.
+        if let Some((child, link)) = self.child.take() {
+            end_child(child, &link, None);
+        }
     }
 }
 
@@ -8703,13 +8812,32 @@ pub(crate) mod tests {
     fn shutdown_reports_panicked_renderer_thread() {
         let mut clean_host = detached();
         clean_host.renderer_thread = Some(std::thread::spawn(|| {}));
-        assert!(clean_host.shutdown(), "clean thread returns true");
+        let ending = clean_host.shutdown().expect("a thread to end");
+        assert!(ending.join().expect("ends"), "clean thread returns true");
 
         let mut panicked_host = detached();
         panicked_host.renderer_thread = Some(std::thread::spawn(|| {
             panic!("simulated renderer thread panic");
         }));
-        assert!(!panicked_host.shutdown(), "panicked thread returns false");
+        let ending = panicked_host.shutdown().expect("a thread to end");
+        assert!(
+            !ending.join().expect("ends"),
+            "panicked thread returns false"
+        );
+    }
+
+    /// A renderer thread that its script being stopped doesn't end (stuck
+    /// outside script, here on a channel) is left running a moment after
+    /// it was asked to end, and isn't counted as ended.
+    #[test]
+    fn shutdown_leaves_a_renderer_thread_that_doesnt_end() {
+        let (release, released) = crossbeam_channel::bounded::<()>(0);
+        let mut host = detached();
+        host.renderer_thread = Some(std::thread::spawn(move || while released.recv().is_ok() {}));
+        host.terminator = Some(renderer::MainThreadTerminator::default());
+        let ending = host.shutdown().expect("a thread to end");
+        assert!(!ending.join().expect("ends"), "left running");
+        drop(release);
     }
 
     #[test]

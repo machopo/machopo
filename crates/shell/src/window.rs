@@ -1152,9 +1152,13 @@ impl ApplicationHandler<ShellEvent> for App {
         let Some(running) = &mut self.running else {
             return;
         };
-        running.browser.view_mut().tick_input_routers();
+        if running.browser.view_mut().tick(Instant::now())
+            && let Some(session) = self.session.as_mut()
+        {
+            session.sync(&mut running.browser);
+        }
         running.apply();
-        if let Some(deadline) = running.browser.view().next_ask_deadline() {
+        if let Some(deadline) = running.browser.view().next_deadline() {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(deadline));
         } else {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);

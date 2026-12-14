@@ -99,6 +99,10 @@ impl bindings::devtools::Queue for Queue {
             .paused(&mut crate::devtools_page::Page::new(isolate, root));
     }
 
+    fn resumed(&self) {
+        self.0.resumed();
+    }
+
     fn waiting(&self, isolate: &mut v8::Isolate, context_group: i32) {
         let root = root_of_context_group(isolate, context_group);
         self.0

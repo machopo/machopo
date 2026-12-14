@@ -108,6 +108,8 @@ pub trait Queue {
     /// message: the renderer's agents tell what script did up to there (the
     /// DOM's changes), with the isolate's state as `answer_here` borrows it.
     fn paused(&self, isolate: &mut v8::Isolate, context_group: i32);
+    /// Script runs again after a pause, its loop over.
+    fn resumed(&self);
     /// Script paused in `context_group` waits for the next: what the last
     /// command changed (script the console ran) is told, and drawn at the
     /// next frame.
@@ -365,6 +367,7 @@ impl Shared {
         }
         queue.put_back(after);
         drop(gone);
+        queue.resumed();
     }
 
     /// While script runs: the messages that are to interrupt it.

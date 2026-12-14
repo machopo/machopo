@@ -2372,6 +2372,11 @@ pub enum RendererHostMsg {
     /// Reports that `SharedWorker` `worker` closed itself (`self.close()`) and
     /// exited. Process-level (`local_root: None`).
     SharedWorkerGone { worker: crate::SharedWorkerToken },
+    /// The renderer's script paused at a DevTools breakpoint (`true`), or
+    /// ran again (`false`): what the renderer leaves unanswered meanwhile
+    /// is the debugger's doing, and doesn't count it as not responding.
+    /// Process-level (`local_root: None`).
+    ScriptPaused { paused: bool },
     /// `BlobURLStore::Register` (`URL.createObjectURL`): `url` stands for
     /// a blob of `bytes` and `mime_type` (its type, maybe empty), scoped to
     /// the creator's `StorageKey` (or opaque creator context) for subresources
@@ -2700,6 +2705,7 @@ impl RendererHostMsg {
                 | Self::SharedWorkerStarted { .. }
                 | Self::SharedWorkerScriptFailed { .. }
                 | Self::SharedWorkerGone { .. }
+                | Self::ScriptPaused { .. }
                 | Self::ExportPort { .. }
                 | Self::PostPortMessage { .. }
                 | Self::ReleasePort { .. }

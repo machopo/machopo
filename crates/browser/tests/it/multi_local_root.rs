@@ -231,7 +231,7 @@ impl SharedBrowser {
 
     fn close_tab(&mut self, tab: TabId) -> bool {
         let mut contents = self.tabs.remove(&tab).expect("tab exists");
-        contents.shutdown(&mut self.hosts)
+        contents.shutdown(&mut self.hosts).join()
     }
 
     /// Processes one event from `events_rx`, routing renderer messages through
@@ -956,7 +956,11 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
     );
     assert_eq!(viz.color(sink_a), Some([0, 255, 0, 255]));
 
-    assert!(host.shutdown(), "host shuts down without thread panic");
+    assert!(
+        host.shutdown()
+            .is_none_or(|ending| ending.join().unwrap_or(false)),
+        "host shuts down without thread panic"
+    );
 }
 
 #[test]

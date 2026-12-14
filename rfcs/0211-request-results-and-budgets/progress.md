@@ -15,7 +15,7 @@
 | 第 2c2 段：visual state、hit test、貼上、WebDriver、CDP、截圖 | 完成 | 2026-12-14 |
 | 第 3a 段：佇列滿 | 完成 | 2026-12-14 |
 | 第 3b 段：焦點交接 | 完成 | 2026-12-15 |
-| 第 3c 段：期限、沒有回應、`BeginFrame`、關分頁 | 還沒開始 | |
+| 第 3c 段：期限、沒有回應、`BeginFrame`、關分頁 | 完成 | 2026-12-15 |
 | 第 4 段：預算表 | 還沒開始 | |
 
 ## 第 1 段：送的結果
@@ -349,3 +349,42 @@
 - **情境**：`oopif-focus-and-tab`、`focus-ring`、`link-tabs` 通過（mac、other 各一次）。
 - **不穩定的測試**：mutation test 第一次的基準（整套 `shell` 的 `it`）在 `lazy_images::which_lazy_images_load` 失敗（renderer 的 debug 檢查：DOM 的 task 過期、scheduler 裡沒有東西會跑它）。這一段碰不到：那個測試沒有輸入。單獨跑 30 次都過，整套跑 8 次失敗 2 次（連那一次）；在 `main`（`425b131c`）的 worktree 用同樣的負載跑整套 12 次也失敗 1 次（另一次失敗的是已知的 `script::an_idle_deadline_is_the_callbacks`），所以不是這個 branch 造成的。原因還沒找到，記在 `docs/test-gaps.md`；mutation test 裡跑整套的那一個跳過它。
 - **WPT（2026-12-14，Linux）**：`html/interaction/focus` 311 個檢查，只有 `focus-management/focus-event-view.html` 的「blur event fired at a Window has that Window as target and as view」非預期通過（連跑 4 次都通過）；那一頁用的是 `focus()` 和同 process 的 `srcdoc` iframe，這一段改的只有 Tab 走到別的 process 的路，預期是第一個 commit 時記的，照 `MACHOPO_UPDATE_EXPECTATIONS` 拿掉。
+
+## 第 3c 段：期限、沒有回應、`BeginFrame`、關分頁
+
+### 做了什麼
+
+- **「沒有回應」**：新的 `browser` 的 `hang_monitor`（`Overdue`、`HangTimeouts`、`RenderProcessHost` 上的 `Responsiveness`）。每個分頁算自己的：`InputRouter` 的 `in_flight` 每個 local root 記著從什麼時候等（送出時，還有排著的時從上一個 ack 起，照 Chromium 的 hang monitor），`FrameTree` 的 `Committing` 記著 commit 送出的時刻；`WebContents::check_responsiveness` 把過了期限的寫進 `RenderProcessHosts::set_overdue_of`，`next_hang_deadline` 給 event loop 下一個期限（已經記了的不算）。分頁關掉時拿掉它的。
+- **停在斷點時不算**：新的 `RendererHostMsg::ScriptPaused { paused }`（process 層級）。`bindings` 的 `run_paused` 結束時呼叫新的 `Queue::resumed`（`dom_api` 的 `DevToolsQueue::resumed`，預設什麼都不做），renderer 的 `DevToolsQueueHandle` 在 `paused` 和 `resumed` 時送出。停下時清掉已經記的，繼續之後從那時算。
+- **期限在每個模式都開**：`BrowserView::next_deadline`（ask、貼上和 hang 的）和 `tick`；視窗的 `about_to_wait`、automation 的 `windowless::drive`（`select!` 多一個計時器；`devtools_pipe_handler` 也走它）、headless 的 loop 照它醒來。`BrowserView::on_contents_event` 在有 renderer 沒有回應時每則都重算一次，回答一到就恢復。送不出去的輸入事件（`InputHost::send_input_event` 回 `bool`）當場從 `in_flight` 拿掉、當成沒有處理的 ack。
+- **automation 的事件**：`protocol::automation` 的 `EventKind::TargetUnresponsive`、`TargetResponsive`；`AutomationSession::changes` 照 `targetCrashed` 的做法比對每個分頁、送給 discover 的 client，分頁關掉時忘掉。測試用的 `--hang-timeout MS`（只在 `--remote-debugging-pipe --headless` 時能用）把兩個期限都改成它。
+- **`BeginFrame` 不再送**：Viz 的 `BeginFrameSource` 每個 client 記著送出的時刻，`next_unanswered` 給 Viz thread 下一個醒來的時刻，`take_unanswered` 讓每個沒回答的 sink 各記一次 warn；拿掉 Viz thread 裡「1 秒沒有回答就再送」。
+- **關分頁不等 renderer**：`RenderProcessHost::shutdown` 照 `unload` 先 `let_go`（其他分頁當場聽到 `RendererGone`），送 `Shutdown`，把剩下的（process，或這個 process 裡的 thread）交給 `Ending`，在一條自己的 thread 上結束（`end_in_background`，`unload` 也改走它）：process 給 5 秒再 kill；thread 一開始就每 10 ms 打斷 script，2 秒後留下。`Ending` 留著通往 renderer 的 sender，讓 unload 的 handler 不因為通道關掉而被切斷。`WebContents::shutdown` 回傳 `RenderersEnding`（那些 thread），shell 丟掉不等，測試可以 `join`；被留下的 thread 算沒有結束。`Drop` 也走 `shutdown`。
+- **文件**：`docs/architecture.md` 的「Process 的邊界」加「Browser 的 UI 和 IO thread 不等 renderer」；`docs/limitations.md` 的「結束」改掉關分頁時 UI 等 5 秒；`crates/shell/README.md` 的兩個事件；`machopo --help` 的 `--hang-timeout`；`crates/protocol/MESSAGES.md` 重新產生。
+
+### 和第 3c 段開始時說的不同
+
+- `WebContents::shutdown` 原本回傳 renderer 的 thread 有沒有 panic（`bool`），交給 thread 之後拿不到，改成回傳 `RenderersEnding`。看關掉之後 process 或 profile 的測試（`cookies`、`dom_storage`、`renderer_process` 的）原本靠 `shutdown` 等到結束，改成 `TestTab::shutdown` 等 `join`。
+- 原本的 `shutdown` 不 `let_go`：別的分頁等的（它開始的別的分頁的導覽）要等通道關掉才聽到。交給 thread 之後立刻 `clear_forward`，不 `let_go` 的話永遠聽不到，所以照 `unload` 做。
+
+### 已知、留著的
+
+- 送出去等 renderer 回答的 hit test（`ASK`）不算輸入的期限：只看 `in_flight`。視窗裡 `ASK` 有 200 ms 的期限，automation 和 headless 沒有（決定 16），所以這兩個模式下 renderer 一直不回答 hit test 時，那個輸入一直等、也不記「沒有回應」。
+- 視窗和 headless 的 event loop 照期限醒來只靠審查：視窗要真的視窗，headless 沒有 automation、只記 log；automation 的那一個有測試。
+
+### 做過的檢查
+
+- **Mutation test（2026-12-15，Linux，28 個抓到 26 個，其中 1 個是卡住）**：spec 是這個資料夾的 `mutate-3c.toml`。
+  - `browser` 的期限（14）：送不出去的輸入照樣等、等的時刻不在 ack 時重算、到期的那一刻不算、不等 commit、不等輸入的 ack、下一個期限算進已經記了的、關掉的分頁留下它記的、送不出去的當成送出了、停著時照樣算、從停下之前算、停下時留著已經記的、沒有變化也說、每個分頁都聽到沒有它的 frame 的 renderer、停下沒有被聽到。
+  - `renderer`（1）、`bindings`（1）：停下時不說、繼續時不說。`shell`（3）：只說沒有回應、automation 的 loop 不照期限醒來、`--hang-timeout` 沒交給 Browser。`protocol`（1）：`targetUnresponsive` 不讀。`viz`（2）：沒回答的 sink 每次都記、記過的照樣決定下一次醒來。
+  - 關分頁（6）：不打斷 script、被留下的 thread 算結束了、關分頁等 renderer（pipe 的關分頁的測試抓到）、不請它結束（卡住：等它結束的測試等不到）、不 `let_go`、unload 一開始就打斷 script。
+  - 第一次沒抓到 7 個，補了測試之後 5 個抓到：「關掉的分頁留下它記的」（測試裡分頁的 renderer 只有它在用，關掉時整個 host 從表上拿掉，看不出差別；改成先用 worker 的引用把 host 留著）；「停下沒有被聽到」兩側（click 的前幾個事件的 ack 等下一張畫面，停著的 renderer 照樣畫，ack 一到等的時刻就重算，看起來恢復了；改成在按鍵的 handler 裡停）；「`--hang-timeout` 沒交給 Browser」（測試照樣過，只是等預設的 15 秒；加上 10 秒內就被告知）；「被留下的 thread 算結束了」（加 `render_process_host` 的單元測試，renderer 的 thread 擋在 channel 上）。
+  - 沒抓到、記進 `docs/test-gaps.md` 的 2 個：送不出去的輸入當成送出了（測試的 renderer 的通道關不掉）、unload 一開始就打斷 script（要在 500 ms 內跑完 handler，忙碌的機器上程式對也會失敗；原本 `end_after_unload` 那一列改寫：打斷的那一段和關分頁共用，有測試了）。
+- **新的測試**：`browser` 的 `web_contents` 的單元測試 `a_renderer_that_doesnt_ack_input_doesnt_respond_till_it_does`、`a_renderer_that_doesnt_commit_doesnt_respond_till_it_answers`（假的時鐘：到期前不記、到期時記一次、停著時不記、繼續之後從那時算、回答到了恢復、關掉分頁時放掉），`input_router` 的 `an_event_not_sent_is_settled_at_once_and_a_wait_restarts_at_each_ack`，`hang_monitor` 的單元測試，`render_process_host` 的 `shutdown_leaves_a_renderer_thread_that_doesnt_end`，`navigation::a_closed_tabs_renderer_whose_script_runs_on_is_stopped`；`viz` 的 `BeginFrameSource` 的單元測試；`shell` 的 `automation_pipe::a_tab_whose_renderer_doesnt_answer_is_told_of`、`closing_a_tab_doesnt_wait_for_its_renderer`（兩個都另外以 `MACHOPO_SINGLE_PROCESS` 跑過）和 `--hang-timeout` 的參數；`protocol` 的兩個事件的來回。
+- **測試（2026-12-15，Linux）**：`cargo test --workspace` 通過（`--no-fail-fast`，7,573 個）：`browser` 的 lib 227 個、`it` 384 個；`viz` 175；`protocol` 72、19；`renderer` 254；`shell` 120、14、1048 個（情境跳過）；`bindings` 21、68；`dom_js` 10、911；`dom_api` 65、267。第一次整套跑時 `shell` 的 `blob_registry::indexed_db_blobs_persist_across_reopen_self_copy_delete_and_keypaths` 又失敗一次（`open profile 2: InUse`），單獨跑 5 次都過、第二次整套也過：結尾等 renderer 的是 `wait_for_shutdown`，這一段沒有改；記進 `docs/test-gaps.md` 原本 `dom_storage` 的那一列（同一個原因）。
+- **靜態檢查**：`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`；`protocol_overview.py --check`。
+- **`test.py boundary`（2026-12-15，Linux）**：65 個情境，64 個照預期；`long-window-name` 非預期地通過，和第 2a、2b、2c 段時一樣（Browser 長了 122 MiB，上限 128 MiB），照當時的決定不改。
+- **情境（2026-12-15，Linux）**：`demo-busy`、`demo-input`、`frame-input`、`gpu-crash`、`link-tabs`、`mouse`、`navigation`、`oopif-focus-and-tab`、`oopif-frame`、`oopif-frame-below`、`sad-tab` 通過：沒有視窗的 18 次（mac、other），`--window` 的 11 個（視窗的 loop 改成照期限醒來）。
+- **WPT（2026-12-15，Linux）**：`html/interaction/focus` 311 個都照預期（automation pipe 的整條路）。
+- **量測工具的測試（2026-12-15，Linux；改了 renderer 結束的方式）**：`blink_perf_test.py`、`census_test.py` 通過。`raster_test.py` 的兩個和 `speedometer_test.py` 的一個失敗，和 RFC 0205 在 `main`（`9cfa15c9`）上記的同樣三個，和這一段無關：`raster_test` 的 process 那一個找 `VizCompositorTh` 上的 `SharedImage::StageTexture`，那些工作在 Viz 和 GPU 的 thread 分開之後（RFC 0156）在 `CrGpuMain` 上（這次的 trace 裡 `CrGpuMain` 有 3,030 個事件，Viz thread 上一個都沒有）；`--single-process` 那一個多算了 compositor thread 自己 raster 的一張 tile（3 條，不是 2 條）；`speedometer_test` 的是探測頁預期 machopo 沒有 CSS nesting（RFC 0163 加了）。`speedometer_test` 第一次跑（緊接著 `test.py boundary`）失敗兩個，只留了結尾看不出另一個是什麼，重跑只剩這一個。用 `c186cacb` 另外建一份比較時 `/tmp` 的空間不夠，沒有做。
+

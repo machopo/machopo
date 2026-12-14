@@ -833,6 +833,19 @@ struct DevToolsQueueHandle {
 }
 
 impl DevToolsQueueHandle {
+    /// Tells the browser script paused, or runs again: what the renderer
+    /// doesn't answer while it is paused doesn't count it as not
+    /// responding. A browser that has gone hears nothing.
+    fn tell_paused(&self, paused: bool) {
+        // Refused only as the renderer ends for its full queue.
+        if let Err(error) = self
+            .to_browser
+            .send(RendererHostMsg::ScriptPaused { paused })
+        {
+            tracing::debug!(?error, paused, "the browser didn't hear script paused");
+        }
+    }
+
     /// The frame the engine lends, unless an operation holds it.
     fn frame(page: &mut dyn dom_api::DevToolsPage) -> Option<(&mut dom::Dom, &mut Frame)> {
         let (dom, layout) = page.dom_and_layout();
@@ -942,6 +955,11 @@ impl dom_api::DevToolsQueue for DevToolsQueueHandle {
         if let Some(view) = self.views.for_root_frame(page.root()) {
             view.dom_agent.take_changes(page.dom());
         }
+        self.tell_paused(true);
+    }
+
+    fn resumed(&self) {
+        self.tell_paused(false);
     }
 
     /// What the last command changed told (the DOM's changes), and a frame

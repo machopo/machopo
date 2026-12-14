@@ -2803,6 +2803,8 @@ pub trait DevToolsQueue {
     /// Script paused: the host tells its sessions what it did up to there
     /// (the DOM's changes), before the pause takes the first message.
     fn paused(&self, page: &mut dyn DevToolsPage);
+    /// Script runs again after a pause ([`DevToolsQueue::paused`]).
+    fn resumed(&self) {}
     /// Script paused waits for the next: what the last command changed
     /// (script the console ran) is told, and drawn at the next frame.
     fn waiting(&self, page: &mut dyn DevToolsPage);

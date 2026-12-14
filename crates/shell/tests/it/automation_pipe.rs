@@ -1041,6 +1041,173 @@ fn discovery_tells_of_the_tabs() {
     assert!(browser.end().success());
 }
 
+/// A page whose script, once the mouse button is let go over `#b` or a
+/// key is pressed, runs on and on.
+const BUSY_ON_INPUT: &str = "<!DOCTYPE html><div id=b style='height: 100px'></div><script>\
+    for (const type of ['mouseup', 'keydown']) addEventListener(type, () => { for (;;) {} });\
+    </script>";
+
+/// Less than the deadline without `--hang-timeout` (15 s), and far more
+/// than the tests' (500 ms): a busy machine is still told of in time.
+const TOLD_WITHIN: Duration = Duration::from_secs(10);
+
+/// The next `Machopo.targetUnresponsive` for input (one for a commit, on a
+/// machine so busy that it took longer than the short deadline, may come
+/// before): its target.
+fn unresponsive_to_input(browser: &mut Browser) -> String {
+    browser.wait_for(|event| match &event.event {
+        EventKind::TargetUnresponsive { target_id, reason } if reason == "input" => {
+            Some(target_id.clone())
+        }
+        _ => None,
+    })
+}
+
+/// The next `Machopo.targetResponsive`: its target.
+fn responsive(browser: &mut Browser) -> String {
+    browser.wait_for(|event| match &event.event {
+        EventKind::TargetResponsive { target_id } => Some(target_id.clone()),
+        _ => None,
+    })
+}
+
+/// A tab whose renderer leaves an input event unanswered past the
+/// deadline (`--hang-timeout`'s, here) is told of to whoever discovers
+/// targets as not responding, and as responding once the answer comes;
+/// or once its script pauses at a breakpoint (which the renderer tells
+/// the browser of, and when it goes on): the deadline doesn't count while
+/// it is paused. The pause is in a key's handler: a click's earlier
+/// events are answered with the next frame, which a paused renderer
+/// still draws, and an answer restarts the wait whether or not the pause
+/// is heard.
+#[test]
+fn a_tab_whose_renderer_doesnt_answer_is_told_of() {
+    let server = server(&[("/", Route::ok("text/html", BUSY_ON_INPUT))]);
+    let mut browser = Browser::start_with(&["--hang-timeout", "500"]);
+    browser
+        .call(
+            None,
+            "Target.setDiscoverTargets",
+            json!({ "discover": true }),
+        )
+        .unwrap();
+    let target = browser.targets()[0].clone();
+    let session = browser.attach_to(&target);
+    browser.navigate(&session, &server.url("/"));
+    browser
+        .call(Some(&session), "Debugger.enable", json!({}))
+        .unwrap();
+    let (x, y) = browser.center("#b");
+    let clicked = Instant::now();
+    browser
+        .call(
+            None,
+            "Machopo.dispatchWindowInput",
+            json!({ "type": "click", "x": x, "y": y }),
+        )
+        .unwrap();
+    assert_eq!(unresponsive_to_input(&mut browser), target);
+    assert!(
+        clicked.elapsed() < TOLD_WITHIN,
+        "told of after {:?}: the default deadline's",
+        clicked.elapsed()
+    );
+    // Its script stopped: the ack comes.
+    browser
+        .call(Some(&session), "Runtime.terminateExecution", json!({}))
+        .unwrap();
+    assert_eq!(responsive(&mut browser), target);
+    browser
+        .call(None, "Machopo.waitForInputHandled", json!({}))
+        .unwrap();
+
+    browser
+        .call(
+            None,
+            "Machopo.dispatchWindowInput",
+            json!({ "type": "key", "key": "a" }),
+        )
+        .unwrap();
+    assert_eq!(unresponsive_to_input(&mut browser), target);
+    // Paused: not counted.
+    browser
+        .call(Some(&session), "Debugger.pause", json!({}))
+        .unwrap();
+    assert_eq!(responsive(&mut browser), target);
+    // Going on: counted again.
+    browser
+        .call(Some(&session), "Debugger.resume", json!({}))
+        .unwrap();
+    assert_eq!(unresponsive_to_input(&mut browser), target);
+    browser
+        .call(Some(&session), "Runtime.terminateExecution", json!({}))
+        .unwrap();
+    assert_eq!(responsive(&mut browser), target);
+    browser
+        .call(None, "Machopo.waitForInputHandled", json!({}))
+        .unwrap();
+    assert!(browser.end().success());
+}
+
+/// Closing a tab doesn't wait for its renderer to end: one whose script
+/// runs on and on is asked to end, and its script stopped (threads of
+/// this process) or its process killed a moment later (5 s), the tab
+/// gone and the others going on meanwhile.
+#[test]
+fn closing_a_tab_doesnt_wait_for_its_renderer() {
+    let server = server(&[("/", Route::ok("text/html", BUSY_ON_INPUT))]);
+    let mut browser = Browser::start_with(&["--hang-timeout", "500"]);
+    let first = browser.targets()[0].clone();
+    let others = renderer_pids(&mut browser);
+    let created = browser
+        .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
+        .unwrap();
+    let target = created["targetId"].as_str().unwrap().to_owned();
+    let session = browser.attach_to(&target);
+    browser.navigate(&session, &server.url("/"));
+    // None with --single-process.
+    let pids: Vec<u64> = renderer_pids(&mut browser)
+        .into_iter()
+        .filter(|pid| !others.contains(pid))
+        .collect();
+    // Before it may end: on Windows its id may soon be another's.
+    let watched = Watched::new(&pids);
+    browser
+        .call(
+            None,
+            "Target.setDiscoverTargets",
+            json!({ "discover": true }),
+        )
+        .unwrap();
+    let (x, y) = browser.center("#b");
+    browser
+        .call(
+            None,
+            "Machopo.dispatchWindowInput",
+            json!({ "type": "click", "x": x, "y": y }),
+        )
+        .unwrap();
+    // Its script runs on.
+    assert_eq!(unresponsive_to_input(&mut browser), target);
+    browser
+        .call(None, "Target.closeTarget", json!({ "targetId": target }))
+        .unwrap();
+    assert!(
+        pids.is_empty() || watched.any_alive(),
+        "the tab closed once its renderer process {pids:?} had ended"
+    );
+    assert_eq!(browser.targets(), [first]);
+    let closed = Instant::now();
+    while watched.any_alive() {
+        assert!(
+            closed.elapsed() < Duration::from_secs(10),
+            "the renderer process {pids:?} is still there"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(browser.end().success());
+}
+
 /// A frame of another site whose renderer has gone is told of as Chrome
 /// tells of it, with how it ended: `targetCrashed` while it is a target,
 /// then `targetDestroyed` (here it is no target any more). The tab goes

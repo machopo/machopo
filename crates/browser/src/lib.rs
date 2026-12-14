@@ -43,6 +43,7 @@ mod dom_storage;
 mod font_data_service;
 mod frame_tree;
 mod gpu_memory;
+mod hang_monitor;
 mod indexed_db;
 mod input_router;
 pub mod loader;
@@ -68,6 +69,7 @@ pub use content_settings::ContentSettings;
 pub use dom_storage::{CommitOptions, DomStorageContext, OpenAnswer, ToRenderer};
 pub use frame_tree::{FrameTree, FrameTreeNodeId};
 pub use gpu_memory::{shared_image_limits, tile_memory_limit};
+pub use hang_monitor::{HangTimeouts, Overdue};
 pub use navigation_controller::{FrameNavigationEntry, NavigationController, NavigationEntry};
 pub use net::{HostMapping, HostMappingRules, NetworkContext, NetworkContextParams};
 pub use profile::{
@@ -75,7 +77,7 @@ pub use profile::{
 };
 pub use render_process_host::{
     ChildProcessTerminationInfo, GaveUp, LocalRootInit, RenderProcessHost, RendererHandle,
-    RendererId, RendererLauncher, RendererProcess,
+    RendererId, RendererLauncher, RendererProcess, RenderersEnding,
 };
 pub use renderer::{
     ChildExit, ChildInit, NEW_CONTENT_RENDERING_DELAY, ParserBudget, QUEUE_FULL_EXIT,

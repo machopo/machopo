@@ -510,6 +510,9 @@ pub struct AutomationSession {
     committed: HashMap<(TabId, DevToolsFrameToken), String>,
     /// The tabs whose renderer has gone, as last told (`targetCrashed`).
     crashed: Vec<TabId>,
+    /// The tabs with a frame in a renderer that isn't responding, and why,
+    /// as last told (`Machopo.targetUnresponsive`).
+    unresponsive: HashMap<TabId, browser::Overdue>,
     /// Each tab's latest navigation that has loaded (`DidFinishLoad`).
     loaded: HashMap<TabId, u64>,
     /// `Machopo.waitForLoad`s, by tab and the navigation they wait for.
@@ -862,6 +865,7 @@ impl AutomationSession {
             starting: HashMap::new(),
             committed: HashMap::new(),
             crashed: Vec::new(),
+            unresponsive: HashMap::new(),
             loaded: HashMap::new(),
             loads: Vec::new(),
             navigates: Vec::new(),
@@ -2370,6 +2374,32 @@ impl AutomationSession {
                     );
                 }
             }
+            let unresponsive = view.unresponsive(tab);
+            if unresponsive != self.unresponsive.get(&tab).copied() {
+                let target_id = self.target(tab);
+                let event = match unresponsive {
+                    Some(reason) => {
+                        self.unresponsive.insert(tab, reason);
+                        EventKind::TargetUnresponsive {
+                            target_id,
+                            reason: reason.as_str().into(),
+                        }
+                    }
+                    None => {
+                        self.unresponsive.remove(&tab);
+                        EventKind::TargetResponsive { target_id }
+                    }
+                };
+                for client in &discovering {
+                    self.send(
+                        *client,
+                        Message::Event(Event {
+                            session_id: None,
+                            event: event.clone(),
+                        }),
+                    );
+                }
+            }
             let crashed = crashed.is_some();
             if crashed != self.crashed.contains(&tab) {
                 if crashed {
@@ -2482,6 +2512,7 @@ impl AutomationSession {
             self.browser_logs.retain(|(tab, _), _| tab != gone);
             self.responded.retain(|(tab, _)| tab != gone);
             self.crashed.retain(|known| known != gone);
+            self.unresponsive.remove(gone);
             self.direct_key_tabs.remove(gone);
         }
         // A tab's own connection ends with the tab, as Chrome's does.

@@ -219,6 +219,13 @@ fn messages_go_both_ways() {
             bad_message: None,
             queue_full: true,
         },
+        EventKind::TargetUnresponsive {
+            target_id: "T".into(),
+            reason: "commit".into(),
+        },
+        EventKind::TargetResponsive {
+            target_id: "T".into(),
+        },
         EventKind::FrameStartedNavigating {
             frame_id: "F".into(),
             url: "about:blank".into(),

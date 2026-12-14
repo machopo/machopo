@@ -37,7 +37,7 @@ use crate::{
     HitTestObserver, OwnedAggregatedFrame,
 };
 
-/// How long a `BeginFrame` may go unanswered before it is logged.
+/// How long a client's `BeginFrame` may go unanswered before it is logged.
 const UNANSWERED: Duration = Duration::from_secs(1);
 
 /// Monotonic identifier assigned by `VizCompositorThread` to each accepted
@@ -419,11 +419,6 @@ where
             let mut first_frames: HashSet<FrameSinkId> = HashSet::new();
 
             let start = Instant::now();
-            // When the last `BeginFrame` went out, and whether it has been
-            // reported as unanswered: a client that never answers stops
-            // every frame after it.
-            let mut sent = start;
-            let mut reported = false;
             // A VSync tick that fired while all interested clients were still
             // busy answering the previous BeginFrame (Chromium's MISSED catch-up).
             let mut missed_vsync: Option<VSyncTick> = None;
@@ -495,8 +490,8 @@ where
                 {
                     cap(tick_at.saturating_duration_since(now));
                 }
-                if begin_frames.is_pending() && !reported {
-                    cap(after(sent, UNANSWERED).saturating_duration_since(now));
+                if let Some(unanswered) = begin_frames.next_unanswered(UNANSWERED) {
+                    cap(unanswered.saturating_duration_since(now));
                 }
 
                 let had_pending_surfaces = core.has_pending_surfaces();
@@ -726,8 +721,6 @@ where
                         begin_frames
                             .issue_with_interval(frame_time_ms(now, start), tick.interval_ms());
                         missed_vsync = None;
-                        sent = now;
-                        reported = false;
                     } else if begin_frames.has_clients_needing_begin_frame() {
                         missed_vsync = Some(tick);
                     }
@@ -739,8 +732,6 @@ where
                 {
                     begin_frames
                         .issue_with_interval(frame_time_ms(now, start), missed.interval_ms());
-                    sent = now;
-                    reported = false;
                 }
                 if !begin_frames.has_clients_needing_begin_frame() {
                     missed_vsync = None;
@@ -763,12 +754,12 @@ where
                     }
                 }
 
-                if begin_frames.is_pending() && !reported && now >= after(sent, UNANSWERED) {
+                for (sink, waited) in begin_frames.take_unanswered(now, UNANSWERED) {
                     tracing::warn!(
-                        waited = ?now.saturating_duration_since(sent),
-                        "viz: a BeginFrame is still unanswered; no other goes out until it is"
+                        ?sink,
+                        ?waited,
+                        "viz: a sink hasn't answered its BeginFrame; it gets no other until it does"
                     );
-                    reported = true;
                 }
             }
 

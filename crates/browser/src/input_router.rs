@@ -64,7 +64,9 @@ pub(crate) trait InputHost {
         parent_root: LocalFrameToken,
         remote: RemoteFrameToken,
     ) -> Option<LocalFrameToken>;
-    fn send_input_event(&mut self, root: LocalFrameToken, event: InputEvent);
+    /// Sends `event` to `root`: whether it was sent. One that wasn't gets
+    /// no ack.
+    fn send_input_event(&mut self, root: LocalFrameToken, event: InputEvent) -> bool;
     /// The number of the browser's next request of `root`'s renderer
     /// (`RendererHandle::next_request_id`); `None` if `root` isn't live.
     fn next_request_id(&mut self, root: LocalFrameToken) -> Option<u64>;
@@ -136,6 +138,17 @@ enum BubbleContext {
     },
 }
 
+/// A local root's input events sent and not yet acked, in order.
+#[derive(Debug)]
+struct InFlight {
+    events: VecDeque<InFlightEvent>,
+    /// Since when it has waited for the next ack: the first event's send,
+    /// then each ack while more are in flight (Chromium's hang monitor
+    /// restarts so). An ack only says the renderer read that event: one
+    /// behind a long task is still the renderer's to answer.
+    since: Instant,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct InFlightEvent {
     /// `true` for browser-synthesized `InputEvent::MouseLeave` (still counted
@@ -201,7 +214,7 @@ pub(crate) struct InputRouter {
     hit_test: viz::HitTestQuery,
     hovered_target: Option<LocalFrameToken>,
     mouse_capture: Option<MouseCapture>,
-    in_flight: HashMap<LocalFrameToken, VecDeque<InFlightEvent>>,
+    in_flight: HashMap<LocalFrameToken, InFlight>,
     pending_ask: Option<PendingAsk>,
     ask_timeout: Option<Duration>,
     cursor: CursorManager,
@@ -392,7 +405,7 @@ impl InputRouter {
         let dispatched: usize = self
             .in_flight
             .values()
-            .fold(0usize, |acc, q| acc.saturating_add(q.len()));
+            .fold(0usize, |acc, q| acc.saturating_add(q.events.len()));
         let queued_ask = self.pending_ask.as_ref().map_or(0usize, |ask| {
             ask.events
                 .iter()
@@ -648,9 +661,11 @@ impl InputRouter {
     ) {
         let entry = match self.in_flight.get_mut(&sender_root) {
             Some(queue) => {
-                let entry = queue.pop_front();
-                if queue.is_empty() {
+                let entry = queue.events.pop_front();
+                if queue.events.is_empty() {
                     self.in_flight.remove(&sender_root);
+                } else {
+                    queue.since = Instant::now();
                 }
                 entry
             }
@@ -660,6 +675,37 @@ impl InputRouter {
             // Unsolicited ack from a renderer with nothing in flight: ignore.
             return;
         };
+        self.settle(
+            host,
+            sender_root,
+            entry,
+            frame_token,
+            wheel_outcome,
+            key_scroll,
+        );
+    }
+
+    /// The local roots that have input in flight, and since when each has
+    /// waited for its next ack.
+    pub(crate) fn ack_waits(&self) -> impl Iterator<Item = (LocalFrameToken, Instant)> + '_ {
+        self.in_flight
+            .iter()
+            .map(|(&root, queue)| (root, queue.since))
+    }
+
+    /// What `sender_root`'s ack of `entry` (or its not being sent, with
+    /// nothing else) means: its clipboard token goes, an unconsumed scroll
+    /// bubbles to the parent, a paste's keydown releases or holds the paste,
+    /// and the embedder hears it acked.
+    fn settle(
+        &mut self,
+        host: &mut impl InputHost,
+        sender_root: LocalFrameToken,
+        entry: InFlightEvent,
+        frame_token: Option<u64>,
+        wheel_outcome: Option<WheelScrollOutcome>,
+        key_scroll: Option<KeyScrollBubble>,
+    ) {
         if let Some(write_token) = entry.clipboard_write_token {
             self.pending_write_tokens.remove(&write_token);
         }
@@ -820,7 +866,7 @@ impl InputRouter {
         self.cursor.remove(dead);
         self.pending_write_tokens.retain(|_, root| *root != dead);
         if let Some(queue) = self.in_flight.remove(&dead) {
-            for entry in queue {
+            for entry in queue.events {
                 if let Some(write_token) = entry.clipboard_write_token {
                     self.pending_write_tokens.remove(&write_token);
                 }
@@ -875,7 +921,7 @@ impl InputRouter {
         let drained: Vec<InFlightEvent> = self
             .in_flight
             .drain()
-            .flat_map(|(_, queue)| queue)
+            .flat_map(|(_, queue)| queue.events)
             .collect();
         for entry in drained {
             host.post_input_ack(None, entry.synthetic);
@@ -985,16 +1031,27 @@ impl InputRouter {
         clipboard_write_token: Option<ClipboardToken>,
         paste_keydown_token: Option<ClipboardToken>,
     ) {
+        let entry = InFlightEvent {
+            synthetic,
+            bubble,
+            clipboard_write_token,
+            paste_keydown_token,
+        };
+        if !host.send_input_event(target, event) {
+            // No ack comes for it (its renderer has gone, or the channel
+            // refused it): it is settled now as one not handled, rather
+            // than waited for until the renderer counts as not responding.
+            self.settle(host, target, entry, None, None, None);
+            return;
+        }
         self.in_flight
             .entry(target)
-            .or_default()
-            .push_back(InFlightEvent {
-                synthetic,
-                bubble,
-                clipboard_write_token,
-                paste_keydown_token,
-            });
-        host.send_input_event(target, event);
+            .or_insert_with(|| InFlight {
+                events: VecDeque::new(),
+                since: Instant::now(),
+            })
+            .events
+            .push_back(entry);
     }
 
     fn send_synthetic_leave(&mut self, host: &mut impl InputHost) {
@@ -1479,6 +1536,8 @@ mod tests {
         request_ids: u64,
         /// The hit tests that aren't sent (the renderer has gone).
         unsendable: bool,
+        /// The input events that aren't sent.
+        unsendable_input: bool,
     }
 
     impl FakeHost {
@@ -1499,6 +1558,7 @@ mod tests {
                 shown: Vec::new(),
                 request_ids: 0,
                 unsendable: false,
+                unsendable_input: false,
             };
             host.add_root(ROOT_A, SINK_A);
             host
@@ -1612,8 +1672,12 @@ mod tests {
                 .filter(|child| self.live_roots.contains(child))
         }
 
-        fn send_input_event(&mut self, root: LocalFrameToken, event: InputEvent) {
+        fn send_input_event(&mut self, root: LocalFrameToken, event: InputEvent) -> bool {
+            if self.unsendable_input {
+                return false;
+            }
             self.sent_input.push((root, event));
+            true
         }
 
         fn next_request_id(&mut self, root: LocalFrameToken) -> Option<u64> {
@@ -2275,6 +2339,44 @@ mod tests {
             host.posted_acks,
             vec![(Some(42), false), (None, false), (None, false)]
         );
+    }
+
+    /// An event that isn't sent (its renderer has gone, or the channel
+    /// refused it) is settled at once, as one not handled: no ack comes,
+    /// and waiting for one would take the renderer for one that doesn't
+    /// answer. What is sent waits from when it was sent, and again from
+    /// each ack while more are in flight.
+    #[test]
+    fn an_event_not_sent_is_settled_at_once_and_a_wait_restarts_at_each_ack() {
+        let mut host = FakeHost::new();
+        let mut router = InputRouter::default();
+        let t0 = Instant::now();
+        host.unsendable_input = true;
+        router.forward_input_event(&mut host, InputEvent::mouse_move(10.0, 10.0), t0);
+        assert_eq!(router.input_in_flight(), 0);
+        assert_eq!(router.ack_waits().count(), 0);
+        assert_eq!(host.posted_acks, vec![(None, false)]);
+
+        host.unsendable_input = false;
+        let sent = Instant::now();
+        router.forward_input_event(&mut host, InputEvent::mouse_move(10.0, 10.0), t0);
+        router.forward_input_event(&mut host, InputEvent::mouse_move(20.0, 20.0), t0);
+        assert_eq!(router.input_in_flight(), 2);
+        let waits: Vec<_> = router.ack_waits().collect();
+        let [(root, since)] = waits[..] else {
+            panic!("one root waits: {waits:?}");
+        };
+        assert_eq!(root, ROOT_A);
+        assert!(since >= sent);
+        let acked = Instant::now();
+        router.on_input_event_ack(&mut host, ROOT_A, None, None, None);
+        let waits: Vec<_> = router.ack_waits().collect();
+        let [(_, since)] = waits[..] else {
+            panic!("one root waits: {waits:?}");
+        };
+        assert!(since >= acked, "the wait restarts at the ack");
+        router.on_input_event_ack(&mut host, ROOT_A, None, None, None);
+        assert_eq!(router.ack_waits().count(), 0);
     }
 
     #[test]

@@ -191,7 +191,7 @@ impl OacTab {
     }
 
     fn shutdown(mut self) {
-        assert!(self.contents.shutdown(&mut self.hosts));
+        assert!(self.contents.shutdown(&mut self.hosts).join());
     }
 }
 
@@ -757,7 +757,7 @@ window.addEventListener('message', (e) => {
         "window.open popup must share opener's BrowsingInstance OAC table"
     );
 
-    assert!(popup.shutdown(&mut tab.hosts));
+    assert!(popup.shutdown(&mut tab.hosts).join());
     tab.shutdown();
 }
 

@@ -2182,8 +2182,22 @@ impl BrowserView {
 
     /// An event from a renderer process or a tab's navigation, on the UI
     /// thread: routed to the owning tab(s), returning the renderer messages
-    /// delivered to live renderers for automation observers.
+    /// delivered to live renderers for automation observers. A renderer
+    /// that wasn't responding may be again: what it hadn't answered may be
+    /// in it.
     pub fn on_contents_event(
+        &mut self,
+        tab: Option<TabId>,
+        event: ContentsEvent,
+    ) -> Vec<(TabId, RendererHostMsg)> {
+        let delivered = self.route_contents_event(tab, event);
+        if self.hosts.any_unresponsive() {
+            self.check_responsiveness(Instant::now());
+        }
+        delivered
+    }
+
+    fn route_contents_event(
         &mut self,
         tab: Option<TabId>,
         event: ContentsEvent,
@@ -2736,6 +2750,47 @@ impl BrowserView {
             .chain(self.others.iter())
             .filter_map(WebContents::next_ask_deadline)
             .min()
+    }
+
+    /// Works out, at `now`, which renderers have left what a tab waits for
+    /// of them past its deadline: they don't respond till they answer.
+    /// Whether that changed why one isn't responding.
+    pub fn check_responsiveness(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for contents in self.tabs.iter().chain(self.others.iter()) {
+            changed |= contents.check_responsiveness(&mut self.hosts, now);
+        }
+        changed
+    }
+
+    /// When the event loop is to wake next, if it is to: an `ASK`'s or a
+    /// paste's timeout, or a renderer's deadline.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let hangs = self
+            .tabs
+            .iter()
+            .chain(self.others.iter())
+            .filter_map(|contents| contents.next_hang_deadline(&self.hosts));
+        self.next_ask_deadline().into_iter().chain(hangs).min()
+    }
+
+    /// What is due at `now`: an `ASK` or paste that timed out, and the
+    /// renderers that haven't answered in time. Whether why a renderer
+    /// isn't responding changed, for automation to tell.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        self.tick_input_routers();
+        self.check_responsiveness(now)
+    }
+
+    /// Why a renderer `tab` has a frame in isn't responding, if one isn't.
+    pub fn unresponsive(&self, tab: TabId) -> Option<browser::Overdue> {
+        self.hosts.unresponsive_for(tab)
+    }
+
+    /// How long the tabs wait for their renderers' answers before one
+    /// counts as not responding: tests make them shorter.
+    pub fn set_hang_timeouts(&mut self, timeouts: browser::HangTimeouts) {
+        self.hosts.set_hang_timeouts(timeouts);
     }
 
     fn leave_hovered_web_view(&mut self, except: Option<TabId>) {

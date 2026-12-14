@@ -276,7 +276,7 @@ impl OopifTab {
     }
 
     fn shutdown(mut self) {
-        assert!(self.contents.shutdown(&mut self.hosts));
+        assert!(self.contents.shutdown(&mut self.hosts).join());
         assert!(
             self.hosts.is_empty(),
             "all renderer hosts must be released on tab close (remaining: {})",

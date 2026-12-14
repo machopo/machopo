@@ -597,6 +597,16 @@ fn drive_with_partition(
                 reftest_wait_timeout.as_secs_f32()
             ));
         }
+        // What the page waits for of its renderers past the deadline is
+        // logged as their not responding; nothing ends for it.
+        let now = Instant::now();
+        if hosts.any_unresponsive()
+            || web_contents
+                .next_hang_deadline(&hosts)
+                .is_some_and(|due| now >= due)
+        {
+            web_contents.check_responsiveness(&mut hosts, now);
+        }
         if let Some(tick_at) = pending_deadline_at {
             let now = Instant::now();
             if now >= tick_at {
@@ -693,10 +703,12 @@ fn drive_with_partition(
             pending_deadline_at = None;
         }
         let frame_wait = FRAME_TIMEOUT.saturating_sub(last_event.elapsed());
+        let hang_deadline = web_contents.next_hang_deadline(&hosts);
         let wait = [
             deadline,
             reftest_waiting.map(|(_, d)| d),
             pending_deadline_at,
+            hang_deadline,
         ]
         .into_iter()
         .flatten()
@@ -969,6 +981,11 @@ fn drive_with_partition(
             Err(e)
                 if e.is_timeout()
                     && pending_deadline_at.is_some()
+                    && last_event.elapsed() < FRAME_TIMEOUT => {}
+            // A renderer's deadline: checked at the top of the loop.
+            Err(e)
+                if e.is_timeout()
+                    && hang_deadline.is_some()
                     && last_event.elapsed() < FRAME_TIMEOUT => {}
             Err(e) => {
                 break Err(format!(

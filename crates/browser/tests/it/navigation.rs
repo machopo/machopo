@@ -110,8 +110,10 @@ impl TestTab {
         self.contents.renderer_exit(&self.hosts)
     }
 
+    /// Closes the tab, and waits for its renderers to end, as a test that
+    /// looks at what is left of them (or opens their profile again) needs.
     pub(crate) fn shutdown(&mut self) {
-        self.contents.shutdown(&mut self.hosts);
+        self.contents.shutdown(&mut self.hosts).join();
     }
 
     pub(crate) fn wait_for_shutdown(
@@ -9936,4 +9938,37 @@ mod permissions_policy {
 
         web_contents.shutdown();
     }
+}
+
+/// A closed tab's renderer, threads of this process whose script runs on
+/// and on, is ended all the same: its script is stopped (a thread can't
+/// be killed), on a thread of its own, the tab not waiting for it.
+#[test]
+fn a_closed_tabs_renderer_whose_script_runs_on_is_stopped() {
+    let page = "<!DOCTYPE html><script>const x = new XMLHttpRequest(); \
+        x.open('GET', '/started', false); x.send(); for (;;) {}</script>";
+    let server = server(&[
+        ("/", Route::ok("text/html", page)),
+        ("/started", Route::ok("text/plain", "")),
+    ]);
+    let (mut web_contents, host_rx) = tab();
+    web_contents.navigate(server.url("/"));
+    // Answered, the request leaves the script nothing to do but run on:
+    // the renderer reads nothing it is told after.
+    let asked = std::time::Instant::now();
+    while !server
+        .requests()
+        .iter()
+        .any(|request| request.target == "/started")
+    {
+        assert!(asked.elapsed() < TIMEOUT, "the page's script didn't start");
+        if let Ok(msg) = next_message(&mut web_contents, &host_rx, Duration::from_millis(10)) {
+            web_contents.on_renderer_message(&msg);
+        }
+    }
+    let TestTab { contents, hosts } = &mut web_contents;
+    let ending = contents.shutdown(hosts);
+    let (ended, ends) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || ended.send(ending.join()));
+    assert_eq!(ends.recv_timeout(TIMEOUT), Ok(true), "stopped and ended");
 }

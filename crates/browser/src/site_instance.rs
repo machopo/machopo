@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
+use std::time::Instant;
 
 use base::AtomicSequenceNumber;
 use protocol::control_channel::SendError;
@@ -25,6 +26,7 @@ use protocol::{LocalFrameToken, SharedWorkerToken, TabId};
 
 use crate::bad_message::BadMessageReason;
 use crate::frame_tree::FrameTreeNodeId;
+use crate::hang_monitor::{HangTimeouts, Overdue};
 use crate::render_process_host::{LoaderParams, RenderProcessHost, RendererId};
 use crate::shared_worker::{ConnectRequest, SharedWorkerService};
 use crate::site_info::SiteInfo;
@@ -350,6 +352,9 @@ pub struct RenderProcessHosts {
     /// and pruned when no live `SiteInstance` remains for a browsing instance.
     origin_agent_clusters:
         HashMap<BrowsingInstanceId, HashMap<url::Origin, OriginAgentClusterState>>,
+    /// How long the tabs wait for these renderers' answers before one
+    /// counts as not responding.
+    hang_timeouts: HangTimeouts,
 }
 
 impl RenderProcessHosts {
@@ -588,6 +593,15 @@ impl RenderProcessHosts {
                 };
                 self.shared_workers.request_failed(&mut pool, renderer, *id);
                 self.prune_origin_agent_clusters();
+            }
+            RendererHostMsg::ScriptPaused { paused } => {
+                if let Some(hosted) = self.hosts.get_mut(&renderer) {
+                    hosted.host.responsiveness_mut().script_paused(
+                        renderer,
+                        *paused,
+                        Instant::now(),
+                    );
+                }
             }
             RendererHostMsg::RendererGone => {
                 let remove = if let Some(hosted) = self.hosts.get_mut(&renderer) {
@@ -876,6 +890,65 @@ impl RenderProcessHosts {
     /// Borrows the host for `renderer`, if it is still in the table.
     pub(crate) fn host_by_id(&self, renderer: RendererId) -> Option<&RenderProcessHost> {
         self.hosts.get(&renderer).map(|hosted| &hosted.host)
+    }
+
+    /// How long the tabs wait for these renderers' answers before one
+    /// counts as not responding.
+    pub fn hang_timeouts(&self) -> HangTimeouts {
+        self.hang_timeouts
+    }
+
+    /// Tests make them shorter.
+    pub fn set_hang_timeouts(&mut self, timeouts: HangTimeouts) {
+        self.hang_timeouts = timeouts;
+    }
+
+    /// What of `tab`'s each renderer has left unanswered past the
+    /// deadline is now what `overdue` says (none for one it doesn't name):
+    /// whether that changed why one isn't responding.
+    pub(crate) fn set_overdue_of(&mut self, tab: TabId, overdue: &[(RendererId, Overdue)]) -> bool {
+        let mut changed = false;
+        for (&renderer, hosted) in &mut self.hosts {
+            let kinds: Vec<Overdue> = overdue
+                .iter()
+                .filter(|&&(of, _)| of == renderer)
+                .map(|&(_, kind)| kind)
+                .collect();
+            changed |= hosted
+                .host
+                .responsiveness_mut()
+                .set_overdue(renderer, tab, &kinds);
+        }
+        changed
+    }
+
+    /// When `renderer`'s wait that began at `since` counts from: none while
+    /// its script is paused, or once it has gone from the table.
+    pub(crate) fn counted_from(&self, renderer: RendererId, since: Instant) -> Option<Instant> {
+        self.host_by_id(renderer)?
+            .responsiveness()
+            .counted_from(since)
+    }
+
+    pub(crate) fn is_overdue(&self, renderer: RendererId, tab: TabId, kind: Overdue) -> bool {
+        self.host_by_id(renderer)
+            .is_some_and(|host| host.responsiveness().is_overdue(tab, kind))
+    }
+
+    /// Whether some renderer isn't responding.
+    pub fn any_unresponsive(&self) -> bool {
+        self.hosts
+            .values()
+            .any(|hosted| hosted.host.responsiveness().unresponsive().is_some())
+    }
+
+    /// Why a renderer `tab` has a frame in isn't responding, if one isn't:
+    /// what automation tells of the tab.
+    pub fn unresponsive_for(&self, tab: TabId) -> Option<Overdue> {
+        self.hosts
+            .values()
+            .filter(|hosted| hosted.local_roots.iter().any(|root| root.tab == tab))
+            .find_map(|hosted| hosted.host.responsiveness().unresponsive())
     }
 
     /// Mutably borrows the host for `renderer`, if it is still in the table.

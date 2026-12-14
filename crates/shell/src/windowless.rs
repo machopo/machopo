@@ -259,7 +259,18 @@ pub fn drive<T>(
 ) -> Ended<T> {
     let mut ui_bf = ui_begin_frame.clone();
     loop {
+        // A renderer's deadline: one that hasn't answered in time doesn't
+        // respond, which the session tells of.
+        let deadline = browser
+            .view()
+            .next_deadline()
+            .map_or_else(crossbeam_channel::never, crossbeam_channel::at);
         select! {
+            recv(deadline) -> _ => {
+                if browser.view_mut().tick(std::time::Instant::now()) {
+                    session.sync(browser);
+                }
+            }
             recv(ui_bf) -> msg => {
                 if msg.is_ok() {
                     browser.on_ui_begin_frame();

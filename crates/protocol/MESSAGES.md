@@ -10,7 +10,7 @@
 | --- | --- | ---: | ---: | ---: |
 | `RendererMsg` | Browser -> Renderer | 72 | 42 | 33 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 87 | 53 | 36 |
+| `RendererHostMsg` | Renderer -> Browser | 88 | 53 | 36 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 7 |
@@ -173,6 +173,7 @@
 | `SharedWorkerStarted` | `fixed` | — | — | — |
 | `SharedWorkerScriptFailed` | `fixed` | — | — | — |
 | `SharedWorkerGone` | `fixed` | — | — | — |
+| `ScriptPaused` | `fixed` | — | — | — |
 | `RegisterBlobUrl` | `legacy-unbounded` | — | blob-registry | loader-origin |
 | `OpenStorageArea` | `fixed` | RendererMsg::StorageAreaOpened (sync) | dom-storage | frame-owner |
 | `GetCookies` | `legacy-unbounded` | RendererMsg::Cookies (sync) | — | loader-origin |

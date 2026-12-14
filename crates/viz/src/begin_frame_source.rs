@@ -3,6 +3,7 @@
 //! of it).
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use base::SequenceNumber;
 use protocol::viz::{
@@ -20,7 +21,15 @@ struct Client {
     needs: bool,
     /// It got one and hasn't answered yet (with a frame or
     /// `DidNotProduceFrame`): it gets no other until it does.
-    pending: bool,
+    pending: Option<Pending>,
+}
+
+/// A `BeginFrame` a client hasn't answered.
+#[derive(Clone, Copy)]
+struct Pending {
+    sent: Instant,
+    /// It has been told of as unanswered ([`BeginFrameSource::take_unanswered`]).
+    told: bool,
 }
 
 /// The clients that may ask for `BeginFrame`s. What paces them is up to
@@ -46,7 +55,7 @@ impl BeginFrameSource {
             Client {
                 send,
                 needs: false,
-                pending: false,
+                pending: None,
             },
         );
     }
@@ -67,7 +76,7 @@ impl BeginFrameSource {
             CompositorFrameSinkMsg::SetNeedsBeginFrame(needs) => client.needs = *needs,
             CompositorFrameSinkMsg::SubmitCompositorFrame { .. }
             | CompositorFrameSinkMsg::DidNotProduceFrame => {
-                client.pending = false;
+                client.pending = None;
             }
             CompositorFrameSinkMsg::CreateSharedImage { .. }
             | CompositorFrameSinkMsg::DestroySharedImage { .. } => {}
@@ -76,7 +85,9 @@ impl BeginFrameSource {
 
     /// Whether some client wants a `BeginFrame` and has answered the last.
     pub fn wants_begin_frame(&self) -> bool {
-        self.clients.values().any(|c| c.needs && !c.pending)
+        self.clients
+            .values()
+            .any(|c| c.needs && c.pending.is_none())
     }
 
     /// Whether any client currently has `SetNeedsBeginFrame(true)`, even if it
@@ -89,7 +100,40 @@ impl BeginFrameSource {
 
     /// Whether a client is still working on a `BeginFrame`.
     pub fn is_pending(&self) -> bool {
-        self.clients.values().any(|c| c.pending)
+        self.clients.values().any(|c| c.pending.is_some())
+    }
+
+    /// When a client's `BeginFrame` not yet told of will have gone
+    /// unanswered for `limit`: the soonest, for the owner to wake then.
+    pub fn next_unanswered(&self, limit: Duration) -> Option<Instant> {
+        self.clients
+            .values()
+            .filter_map(|c| c.pending.filter(|pending| !pending.told))
+            .filter_map(|pending| pending.sent.checked_add(limit))
+            .min()
+    }
+
+    /// The clients whose `BeginFrame` has gone unanswered for `limit` by
+    /// `now`, and for how long, each once a `BeginFrame`: only that client
+    /// waits on it (the others get theirs), and sending it another would
+    /// only queue one more behind a compositor that isn't reading.
+    pub fn take_unanswered(
+        &mut self,
+        now: Instant,
+        limit: Duration,
+    ) -> Vec<(FrameSinkId, Duration)> {
+        let mut unanswered = Vec::new();
+        for (sink, client) in &mut self.clients {
+            let Some(pending) = client.pending.as_mut() else {
+                continue;
+            };
+            let waited = now.saturating_duration_since(pending.sent);
+            if !pending.told && waited >= limit {
+                pending.told = true;
+                unanswered.push((*sink, waited));
+            }
+        }
+        unanswered
     }
 
     /// Sends a `BeginFrame` for `frame_time` (ms) at the default 60 Hz
@@ -108,10 +152,18 @@ impl BeginFrameSource {
             frame_time,
             interval_ms,
         };
+        let now = Instant::now();
         let mut sent: usize = 0;
-        for client in self.clients.values_mut().filter(|c| c.needs && !c.pending) {
+        for client in self
+            .clients
+            .values_mut()
+            .filter(|c| c.needs && c.pending.is_none())
+        {
             (client.send)(args);
-            client.pending = true;
+            client.pending = Some(Pending {
+                sent: now,
+                told: false,
+            });
             sent = sent.saturating_add(1);
         }
         if sent > 0 {
@@ -165,5 +217,67 @@ mod tests {
         // Another sink's messages change nothing.
         source.did_receive(sink(2), &CompositorFrameSinkMsg::SetNeedsBeginFrame(true));
         assert!(!source.wants_begin_frame());
+    }
+
+    #[test]
+    fn a_client_that_doesnt_answer_is_told_of_once_and_holds_up_only_itself() {
+        const LIMIT: Duration = Duration::from_secs(1);
+        let (tx, rx) = unbounded();
+        let mut source = BeginFrameSource::new();
+        for id in [1, 2] {
+            let tx = tx.clone();
+            source.add_client(sink(id), Box::new(move |args| tx.send((id, args)).unwrap()));
+            source.did_receive(sink(id), &CompositorFrameSinkMsg::SetNeedsBeginFrame(true));
+        }
+        assert_eq!(source.next_unanswered(LIMIT), None, "none sent");
+        let before = Instant::now();
+        assert_eq!(source.issue(0.0), 2);
+        let after = Instant::now();
+        let first = source.next_unanswered(LIMIT).unwrap();
+        assert!(first >= before + LIMIT && first <= after + LIMIT);
+        assert!(
+            source.take_unanswered(before, LIMIT).is_empty(),
+            "not yet unanswered for long"
+        );
+
+        // Sink 1 answers and gets the next; sink 2 doesn't, and is told of
+        // once, as it waits on its first.
+        source.did_receive(sink(1), &CompositorFrameSinkMsg::DidNotProduceFrame);
+        assert_eq!(source.issue(16.0), 1);
+        let late = Instant::now() + LIMIT;
+        let mut unanswered = source.take_unanswered(late, LIMIT);
+        unanswered.sort_by_key(|(sink, _)| sink.client_id);
+        assert_eq!(
+            unanswered.iter().map(|(sink, _)| *sink).collect::<Vec<_>>(),
+            [sink(1), sink(2)],
+            "each sink's own BeginFrame"
+        );
+        assert!(
+            unanswered
+                .iter()
+                .all(|(_, waited)| *waited <= late - before)
+        );
+        assert!(
+            source.take_unanswered(late + LIMIT, LIMIT).is_empty(),
+            "told once"
+        );
+        assert_eq!(source.next_unanswered(LIMIT), None);
+        let got: Vec<u32> = rx.try_iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            got.iter().filter(|&&id| id == 2).count(),
+            1,
+            "no other went to sink 2"
+        );
+
+        // An answer and the next BeginFrame start it over.
+        source.did_receive(sink(2), &CompositorFrameSinkMsg::DidNotProduceFrame);
+        source.did_receive(sink(1), &CompositorFrameSinkMsg::DidNotProduceFrame);
+        assert_eq!(source.issue(32.0), 2);
+        assert!(source.next_unanswered(LIMIT).is_some());
+        // A sink that goes holds up nothing.
+        source.remove_client(sink(1));
+        source.remove_client(sink(2));
+        assert_eq!(source.next_unanswered(LIMIT), None);
+        assert!(!source.is_pending());
     }
 }

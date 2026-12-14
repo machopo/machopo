@@ -40,6 +40,7 @@ use crate::frame_tree::{
     ChildReportedGeometry, CommittedOrigin, FrameHost, FrameTree, FrameTreeNodeId, LocalLookup,
     RemoteFrameProxy,
 };
+use crate::hang_monitor::Overdue;
 use crate::input_router::{INTERACTIVE_ASK_TIMEOUT, InputHost, InputRouter};
 use crate::navigation_controller::{
     HistoryLoad, NavigationController, NavigationType, SavedHistoryState,
@@ -49,7 +50,7 @@ use crate::navigation_request::{
 };
 use crate::origin_bound::{OriginBound, RedirectChain};
 use crate::render_process_host::{
-    CommitParams, CommittedDocument, LocalRootInit, RendererHandle, is_file_url,
+    CommitParams, CommittedDocument, LocalRootInit, RendererHandle, RenderersEnding, is_file_url,
 };
 use crate::site_info::{self, SiteInfo};
 use crate::site_instance::{
@@ -641,10 +642,10 @@ impl InputHost for WebContentsInputHost<'_> {
         self.frame_tree.remote_child_local_root(parent_root, remote)
     }
 
-    fn send_input_event(&mut self, root: LocalFrameToken, event: InputEvent) {
-        if let Some(host) = self.frame_tree.live_local_root_host(root) {
-            host.handle.send_input_event(event);
-        }
+    fn send_input_event(&mut self, root: LocalFrameToken, event: InputEvent) -> bool {
+        self.frame_tree
+            .live_local_root_host(root)
+            .is_some_and(|host| host.handle.send_input_event(event))
     }
 
     fn next_request_id(&mut self, root: LocalFrameToken) -> Option<u64> {
@@ -7272,6 +7273,54 @@ impl WebContents {
         self.input_router.next_ask_deadline()
     }
 
+    /// What the tab waits for of its renderers: by renderer, what, and
+    /// since when (Chromium's hang monitor's timers).
+    fn hang_waits(&self) -> impl Iterator<Item = (RendererId, Overdue, Instant)> + '_ {
+        let input = self.input_router.ack_waits().filter_map(|(root, since)| {
+            let host = self.frame_tree.live_local_root_host(root)?;
+            Some((host.handle.id(), Overdue::Input, since))
+        });
+        let commits = self
+            .frame_tree
+            .commit_waits()
+            .map(|(renderer, since)| (renderer, Overdue::Commit, since));
+        input.chain(commits)
+    }
+
+    /// Works out, at `now`, what of the tab's its renderers have left
+    /// unanswered past the deadline: each that has something doesn't
+    /// respond till that answer comes (or its script pauses). Whether that
+    /// changed why one isn't responding.
+    pub fn check_responsiveness(&self, hosts: &mut RenderProcessHosts, now: Instant) -> bool {
+        let mut overdue: Vec<(RendererId, Overdue)> = Vec::new();
+        for (renderer, kind, since) in self.hang_waits() {
+            let Some(from) = hosts.counted_from(renderer, since) else {
+                continue;
+            };
+            if now.saturating_duration_since(from) >= hosts.hang_timeouts().of(kind)
+                && !overdue.contains(&(renderer, kind))
+            {
+                overdue.push((renderer, kind));
+            }
+        }
+        hosts.set_overdue_of(self.tab, &overdue)
+    }
+
+    /// When the next of the tab's waits not yet overdue will be, for the
+    /// event loop to wake then and [`check_responsiveness`].
+    ///
+    /// [`check_responsiveness`]: Self::check_responsiveness
+    pub fn next_hang_deadline(&self, hosts: &RenderProcessHosts) -> Option<Instant> {
+        self.hang_waits()
+            .filter(|&(renderer, kind, _)| !hosts.is_overdue(renderer, self.tab, kind))
+            .filter_map(|(renderer, kind, since)| {
+                hosts
+                    .counted_from(renderer, since)?
+                    .checked_add(hosts.hang_timeouts().of(kind))
+            })
+            .min()
+    }
+
     /// Notifies this tab that the pointer left its web view (into browser
     /// chrome, a popup, another tab, or outside the OS window), synthesizing
     /// `InputEvent::MouseLeave` for whichever local root was hovered.
@@ -9422,7 +9471,8 @@ impl WebContents {
             // Handled at process level by `RenderProcessHosts::handle_process_message`.
             RendererHostMsg::SharedWorkerStarted { .. }
             | RendererHostMsg::SharedWorkerScriptFailed { .. }
-            | RendererHostMsg::SharedWorkerGone { .. } => {}
+            | RendererHostMsg::SharedWorkerGone { .. }
+            | RendererHostMsg::ScriptPaused { .. } => {}
             // The IO thread answers these itself.
             RendererHostMsg::FetchResource { .. }
             | RendererHostMsg::CancelResource { .. }
@@ -10229,14 +10279,17 @@ impl WebContents {
     }
 
     /// The tab closes: every local root in the tab is released, and any host
-    /// whose last local root was released is asked to exit and waited for.
-    /// Returns `true` if every joined renderer-side thread exited without
-    /// panicking (or if another local root still keeps its host alive).
-    pub fn shutdown(&mut self, hosts: &mut RenderProcessHosts) -> bool {
+    /// whose last local root was released is asked to exit, and ended on a
+    /// thread of its own ([`RenderProcessHost::shutdown`]): the tab doesn't
+    /// wait for it, nor does machopo as it ends. What is returned waits,
+    /// for whoever wants to (a test).
+    pub fn shutdown(&mut self, hosts: &mut RenderProcessHosts) -> RenderersEnding {
+        // What it waited for of a renderer another tab keeps is no one's.
+        hosts.set_overdue_of(self.tab, &[]);
         let local_roots = self.frame_tree.distinct_local_roots();
         let proxies = self.frame_tree.all_proxies();
         self.stop_navigations();
-        let mut clean = true;
+        let mut ending = RenderersEnding(Vec::new());
         for host_ref in local_roots {
             if let Some(sink) = host_ref.frame_sink_id {
                 #[expect(
@@ -10247,8 +10300,9 @@ impl WebContents {
             }
             if let Some(mut host) =
                 hosts.release_local_root(&host_ref.site_instance, host_ref.local_root)
+                && let Some(thread) = host.shutdown()
             {
-                clean &= host.shutdown();
+                ending.0.push(thread);
             }
         }
         for (proxy_renderer, proxy) in proxies {
@@ -10260,7 +10314,7 @@ impl WebContents {
         }
         self.frame_tree.reset();
         self.shut_down();
-        clean
+        ending
     }
 
     /// machopo is ending: the tab's navigations stop, and every renderer
@@ -11353,6 +11407,155 @@ mod tests {
         );
         assert!(!contents.is_crashed());
         contents.shutdown(&mut hosts);
+    }
+
+    /// An input event's ack waited for past its deadline has the renderer
+    /// not responding, till the ack comes; while its script is paused at a
+    /// breakpoint the wait doesn't count, and after, counts from then.
+    /// The clock is `now`, as the event loop gives it.
+    #[test]
+    fn a_renderer_that_doesnt_ack_input_doesnt_respond_till_it_does() {
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        let main = contents.renderer_id();
+        let root = contents.frame_tree.root_local_token();
+        let tab = TabId(0);
+        let limit = hosts.hang_timeouts().input;
+        assert_eq!(contents.next_hang_deadline(&hosts), None);
+
+        let sent = Instant::now();
+        contents.forward_input_event(InputEvent::mouse_move(5.0, 5.0));
+        let deadline = contents
+            .next_hang_deadline(&hosts)
+            .expect("an ack waited for");
+        assert!(deadline >= sent + limit && deadline <= Instant::now() + limit);
+        let before = deadline - Duration::from_millis(1);
+        assert!(!contents.check_responsiveness(&mut hosts, before));
+        assert_eq!(hosts.unresponsive_for(tab), None);
+        assert!(!hosts.any_unresponsive());
+        assert!(contents.check_responsiveness(&mut hosts, deadline));
+        assert_eq!(hosts.unresponsive_for(tab), Some(Overdue::Input));
+        assert!(hosts.any_unresponsive());
+        // Told once: the next deadline is another wait's.
+        assert_eq!(contents.next_hang_deadline(&hosts), None);
+        assert!(!contents.check_responsiveness(&mut hosts, deadline + limit));
+
+        // Paused at a breakpoint: not counted.
+        hosts.handle_process_message(main, &RendererHostMsg::ScriptPaused { paused: true });
+        assert_eq!(hosts.unresponsive_for(tab), None);
+        assert_eq!(contents.next_hang_deadline(&hosts), None);
+        assert!(!contents.check_responsiveness(&mut hosts, deadline + limit * 4));
+        assert_eq!(hosts.unresponsive_for(tab), None);
+        // Going on, counted from then.
+        let resumed = Instant::now();
+        hosts.handle_process_message(main, &RendererHostMsg::ScriptPaused { paused: false });
+        let deadline = contents
+            .next_hang_deadline(&hosts)
+            .expect("an ack waited for");
+        assert!(deadline >= resumed + limit && deadline <= Instant::now() + limit);
+        assert!(!contents.check_responsiveness(&mut hosts, deadline - Duration::from_millis(1)));
+        assert!(contents.check_responsiveness(&mut hosts, deadline));
+        assert_eq!(hosts.unresponsive_for(tab), Some(Overdue::Input));
+
+        // The ack: responding again.
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            main,
+            Some(root),
+            &RendererHostMsg::InputEventAck {
+                frame_token: None,
+                wheel_outcome: None,
+                key_scroll: None,
+            },
+        );
+        assert!(contents.check_responsiveness(&mut hosts, deadline + limit));
+        assert_eq!(hosts.unresponsive_for(tab), None);
+        assert!(!hosts.any_unresponsive());
+        assert_eq!(contents.next_hang_deadline(&hosts), None);
+        contents.shutdown(&mut hosts);
+    }
+
+    /// A commit waited for past its deadline has the renderer not
+    /// responding till it is answered; the tab closing lets go of what it
+    /// waited for, of a renderer that stays (a worker keeps it).
+    #[test]
+    fn a_renderer_that_doesnt_commit_doesnt_respond_till_it_answers() {
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        let main = contents.renderer_id();
+        let root = contents.frame_tree.root_local_token();
+        let tab = TabId(0);
+        let limit = hosts.hang_timeouts().commit;
+        let drain = |hosts: &RenderProcessHosts| {
+            hosts
+                .host_by_id(main)
+                .unwrap()
+                .drain_detached_messages_for_testing()
+        };
+        let _ = drain(&hosts);
+        let sent = Instant::now();
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            main,
+            Some(root),
+            &RendererHostMsg::BeginNavigation {
+                frame: FrameToken::Local(root),
+                initiator: root,
+                id: 9,
+                kind: BeginNavigationKind::To {
+                    url: "about:blank".into(),
+                    replace: false,
+                    post_data: None,
+                },
+                devtools_initiator: None,
+                history_in_new_child_frame: false,
+                load_flags: Default::default(),
+                has_user_activation: false,
+                referrer_policy: Default::default(),
+            },
+        );
+        // Sent once the task that began it has ended.
+        contents.on_renderer_message_from(
+            &mut hosts,
+            main,
+            &RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![9] },
+        );
+        let commit = drain(&hosts)
+            .into_iter()
+            .find_map(|(_, msg)| match msg {
+                RendererMsg::CommitNavigation {
+                    browser_request_id, ..
+                } => Some(browser_request_id),
+                _ => None,
+            })
+            .expect("a commit sent");
+        let deadline = contents
+            .next_hang_deadline(&hosts)
+            .expect("a commit waited for");
+        assert!(deadline >= sent + limit && deadline <= Instant::now() + limit);
+        assert!(!contents.check_responsiveness(&mut hosts, deadline - Duration::from_millis(1)));
+        assert!(contents.check_responsiveness(&mut hosts, deadline));
+        assert_eq!(hosts.unresponsive_for(tab), Some(Overdue::Commit));
+
+        let_go(
+            &mut contents,
+            &mut hosts,
+            main,
+            commit,
+            RequestFailure::Dropped,
+        );
+        assert!(contents.check_responsiveness(&mut hosts, deadline));
+        assert_eq!(hosts.unresponsive_for(tab), None);
+
+        // Overdue again, then the tab closes: no one's any more.
+        contents.forward_input_event(InputEvent::mouse_move(5.0, 5.0));
+        let deadline = contents
+            .next_hang_deadline(&hosts)
+            .expect("an ack waited for");
+        assert!(contents.check_responsiveness(&mut hosts, deadline));
+        assert!(hosts.any_unresponsive());
+        assert!(hosts.increment_worker_ref(main));
+        let _ = contents.shutdown(&mut hosts);
+        assert!(hosts.host_by_id(main).is_some(), "the worker keeps it");
+        assert!(!hosts.any_unresponsive());
     }
 
     /// A select's dropdown is answered with its request's number: closed,

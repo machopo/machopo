@@ -58,7 +58,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--single-process | --process-per-tab] [--no-sandbox]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
-       machopo --remote-debugging-pipe [--headless] [--scale F]
+       machopo --remote-debugging-pipe [--headless [--hang-timeout MS]] [--scale F]
            [--host-resolver-rules RULES] [--additional-trust-anchors PEM] [--test-fonts]
            [--num-raster-threads N] [--num-style-threads N] [--user-data-dir DIR]
            [--single-process | --process-per-tab] [--no-sandbox]
@@ -149,6 +149,11 @@ Options:
                       always.
   --headless          With --remote-debugging-pipe: a window without the
                       platform's, as Chrome's switch: nothing shows.
+  --hang-timeout MS   With --remote-debugging-pipe --headless: how long a
+                      renderer may leave a commit or an input event
+                      unanswered before it counts as not responding
+                      (Machopo.targetUnresponsive), for tests; else 30 s
+                      for a commit and 15 s for input.
   --host-resolver-rules RULES
                       With --remote-debugging-pipe: hosts that resolve to a fixed
                       address, or not at all, as Chromium's switch; web
@@ -286,6 +291,9 @@ struct PipeArgs {
     scale: f32,
     host_resolver_rules: Option<String>,
     additional_trust_anchors: Option<PathBuf>,
+    /// `--hang-timeout`: how long a renderer may leave what the browser
+    /// waits for of it unanswered, a test's in place of the defaults.
+    hang_timeout: Option<std::time::Duration>,
     /// `--remote-debugging-io-pipes`: on Windows, the pipe's two handles
     /// (elsewhere it is 3 and 4, whatever this says, as Chrome's).
     io_pipes: Option<String>,
@@ -299,6 +307,7 @@ impl Default for PipeArgs {
             scale: 1.0,
             host_resolver_rules: None,
             additional_trust_anchors: None,
+            hang_timeout: None,
             io_pipes: None,
         }
     }
@@ -314,6 +323,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut pipe = false;
     let mut headless = false;
     let mut io_pipes = None;
+    let mut hang_timeout = None;
     let mut host_resolver_rules = None;
     let mut additional_trust_anchors = None;
     let mut num_raster_threads = None;
@@ -405,6 +415,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
                 );
             }
             "--host-resolver-rules" => host_resolver_rules = Some(value("--host-resolver-rules")?),
+            "--hang-timeout" => {
+                let v = value("--hang-timeout")?;
+                let parsed = v.parse::<u64>().ok().filter(|ms| *ms > 0);
+                hang_timeout = Some(std::time::Duration::from_millis(parsed.ok_or_else(
+                    || format!("--hang-timeout wants milliseconds from 1, like 500, not {v:?}"),
+                )?));
+            }
             "--additional-trust-anchors" => {
                 additional_trust_anchors =
                     Some(PathBuf::from(value("--additional-trust-anchors")?));
@@ -473,6 +490,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
                 .into(),
         );
     }
+    if hang_timeout.is_some() && !(pipe && headless) {
+        return Err("--hang-timeout only applies with --remote-debugging-pipe --headless".into());
+    }
     if remote_debugging_port.is_none() && remote_allow_origins.is_some() {
         return Err("--remote-allow-origins only applies with --remote-debugging-port".into());
     }
@@ -505,6 +525,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             scale,
             host_resolver_rules,
             additional_trust_anchors,
+            hang_timeout,
             io_pipes,
         }),
     })))
@@ -804,6 +825,10 @@ fn main() -> ExitCode {
                     process_per_tab: args.process_per_tab,
                     remote_debugging: args.remote_debugging,
                     profile,
+                    hang_timeouts: args_pipe.hang_timeout.map(|limit| browser::HangTimeouts {
+                        input: limit,
+                        commit: limit,
+                    }),
                     ..Default::default()
                 },
             ),
@@ -1176,6 +1201,24 @@ mod tests {
         assert!(err(&["--additional-trust-anchors", "a.pem"]).contains("only apply with"));
         assert!(err(&["--remote-debugging-io-pipes=1,2"]).contains("only apply with"));
         assert!(err(&["--host-resolver-rules"]).contains("needs a value"));
+        // A test's, so only where the tests drive it.
+        assert!(err(&["--hang-timeout", "500"]).contains("--remote-debugging-pipe --headless"));
+        assert!(
+            err(&["--remote-debugging-pipe", "--hang-timeout", "500"])
+                .contains("--remote-debugging-pipe --headless")
+        );
+        for bad in ["0", "-1", "1.5", "soon"] {
+            assert!(
+                err(&[
+                    "--remote-debugging-pipe",
+                    "--headless",
+                    "--hang-timeout",
+                    bad
+                ])
+                .contains("--hang-timeout wants milliseconds"),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -1196,6 +1239,7 @@ mod tests {
                 scale: 1.0,
                 host_resolver_rules: Some("MAP *.test 127.0.0.1".into()),
                 additional_trust_anchors: Some("ca.pem".into()),
+                hang_timeout: None,
                 io_pipes: Some("12,34".into()),
             })
         );
@@ -1203,6 +1247,18 @@ mod tests {
         assert_eq!(
             run(&["--remote-debugging-pipe", "--headless"]).pipe,
             Some(PipeArgs::default())
+        );
+        assert_eq!(
+            run(&[
+                "--remote-debugging-pipe",
+                "--headless",
+                "--hang-timeout=250"
+            ])
+            .pipe,
+            Some(PipeArgs {
+                hang_timeout: Some(std::time::Duration::from_millis(250)),
+                ..Default::default()
+            })
         );
         assert_eq!(
             run(&["--remote-debugging-pipe", "--headless", "--scale", "2"]).pipe,

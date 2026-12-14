@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use base::AtomicSequenceNumber;
 use net::cross_origin_opener_policy::CrossOriginOpenerPolicy;
@@ -320,6 +321,9 @@ struct Committing {
     /// (forgotten as it commits; let go of with the entry, it hears the
     /// request failed).
     begin: Option<BeginSource>,
+    /// When it was sent: the renderer counts as not responding if it
+    /// hasn't answered long after.
+    sent_at: Instant,
 }
 
 /// A commit the renderer it was sent to won't answer (`take_failed_commit`):
@@ -1859,8 +1863,20 @@ impl FrameTree {
                 loader: None,
                 request: None,
                 begin: None,
+                sent_at: Instant::now(),
             });
         }
+    }
+
+    /// The renderers the tab's frames wait on to commit, and since when
+    /// each commit has waited.
+    pub(crate) fn commit_waits(&self) -> impl Iterator<Item = (RendererId, Instant)> + '_ {
+        self.all_nodes().flat_map(|(_, node)| {
+            node.committing.iter().filter_map(|sent| {
+                let (renderer, _) = sent.request?;
+                Some((renderer, sent.sent_at))
+            })
+        })
     }
 
     /// Records, for an already recorded committing navigation entry on

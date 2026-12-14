@@ -916,6 +916,15 @@ pub enum EventKind {
         /// (`killed`) or its own to the browser (`abnormal`).
         queue_full: bool,
     },
+    /// `Machopo.targetUnresponsive` (machopo's own: Chrome's CDP has no
+    /// such event): a renderer the tab has a frame in has left what the
+    /// browser waits for of it past its deadline, an input event's ack
+    /// (`reason` `input`) or a navigation's commit (`commit`). Nothing ends
+    /// for it; `Machopo.targetResponsive` follows once it answers.
+    TargetUnresponsive { target_id: String, reason: String },
+    /// `Machopo.targetResponsive`: no renderer the tab has a frame in is
+    /// left not responding.
+    TargetResponsive { target_id: String },
     /// `Page.frameStartedNavigating`: a navigation that loads a document
     /// started, whatever started it; `loader_id` is its.
     FrameStartedNavigating {
@@ -950,6 +959,8 @@ impl EventKind {
             EventKind::TargetCreated { .. } => "Target.targetCreated",
             EventKind::TargetDestroyed { .. } => "Target.targetDestroyed",
             EventKind::TargetCrashed { .. } => "Target.targetCrashed",
+            EventKind::TargetUnresponsive { .. } => "Machopo.targetUnresponsive",
+            EventKind::TargetResponsive { .. } => "Machopo.targetResponsive",
             EventKind::FrameStartedNavigating { .. } => "Page.frameStartedNavigating",
             EventKind::NavigatedWithinDocument { .. } => "Page.navigatedWithinDocument",
             EventKind::LifecycleEvent { .. } => "Page.lifecycleEvent",
@@ -981,6 +992,10 @@ impl EventKind {
                 }
                 params
             }
+            EventKind::TargetUnresponsive { target_id, reason } => {
+                json!({ "targetId": target_id, "reason": reason })
+            }
+            EventKind::TargetResponsive { target_id } => json!({ "targetId": target_id }),
             EventKind::FrameStartedNavigating {
                 frame_id,
                 url,
@@ -1027,6 +1042,13 @@ impl EventKind {
                 error_code: params.get("errorCode")?.as_i64()?,
                 bad_message: s("badMessageReason"),
                 queue_full: params.get("queueFull").and_then(Value::as_bool) == Some(true),
+            },
+            "Machopo.targetUnresponsive" => EventKind::TargetUnresponsive {
+                target_id: s("targetId")?,
+                reason: s("reason")?,
+            },
+            "Machopo.targetResponsive" => EventKind::TargetResponsive {
+                target_id: s("targetId")?,
             },
             "Page.frameStartedNavigating" => EventKind::FrameStartedNavigating {
                 frame_id: s("frameId")?,
