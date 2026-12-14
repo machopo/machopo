@@ -52,9 +52,18 @@ W3C Referrer Policy 的 1-byte `#[repr(u8)]` 列舉（`Default`、`NoReferrer`�
 
 ## `structured_headers` 與 `permissions_policy`
 
-- `structured_headers`：無 panic、純 safe Rust 的 RFC 8941 Structured Field Values 子集解析器（Dictionary、List、Inner List、Token、String、Boolean、Integer 與 Parameters），供 `Permissions-Policy` 與後續 Client Hints 共用；非測試碼開啟不可信輸入 panic lint。
-- `permissions_policy`：W3C Permissions Policy 核心引擎（對應 Chromium 的 `//services/network/public/cpp/permissions_policy/`），包含 `PermissionsPolicyFeature`（目前註冊 `geolocation`、`screen-wake-lock`、`cross-origin-isolated`、`sync-xhr`）、`OriginWithPossibleWildcards`（HTTP 標頭子網域萬用字元；`<iframe allow>` 拒收）、四欄 `Allowlist`（`matches_all`、`matches_opaque_src`、`self_if_matches`、`allowed_origins`）、`parse_header`／`parse_header_value`、`parse_allow_attribute` 與 §7.3 繼承／查詢／`iframe.permissionsPolicy` 計算演算法；非測試碼同樣開啟不可信輸入 panic lint。
+- `structured_headers`：無 panic、純 safe Rust 的 RFC 8941 Structured Field Values 子集解析器（Dictionary、List、Inner List、Token、String、Boolean、Integer 與 Parameters），供 `Permissions-Policy` 與 Client Hints 共用；非測試碼開啟不可信輸入 panic lint。
+- `permissions_policy`：W3C Permissions Policy 核心引擎（對應 Chromium 的 `//services/network/public/cpp/permissions_policy/`），包含 `PermissionsPolicyFeature`（目前註冊 `geolocation`、`screen-wake-lock`、`cross-origin-isolated`、`sync-xhr`、11 個 HTTP `ch-ua*` 與 JS 端 `ch-ua-high-entropy-values` 共 16 個 feature）、`OriginWithPossibleWildcards`（HTTP 標頭子網域萬用字元；`<iframe allow>` 拒收）、四欄 `Allowlist`（`matches_all`、`matches_opaque_src`、`self_if_matches`、`allowed_origins`）、`parse_header`／`parse_header_value`、`parse_allow_attribute` 與 §7.3 繼承／查詢／`iframe.permissionsPolicy` 計算演算法；非測試碼同樣開啟不可信輸入 panic lint。
+
+## `user_agent`
+
+全專案單一來源的 User-Agent、UA Client Hints 與語系定義（對應 Chromium 的 `//components/embedder_support/user_agent_utils.cc`、`//services/network/public/cpp/client_hints.cc` 與 `//net/http/http_util.cc`；非測試碼開啟不可信輸入 panic lint）：
+
+- `CHROME_MAJOR`、`user_agent()`：Chrome reduced UA 字串（版本與根目錄 `Cargo.toml` 釘住的 `v8` 主版號同步，單元測試驗證）。
+- `DEFAULT_LANGUAGES`、`format_accept_language`、`default_accept_language()`：HTTP `Accept-Language` q-value 格式化與 `navigator.language(s)` 共用來源。
+- `BrandVersion`、`UserAgentMetadata`、`generate_brand_version_list`：Chromium 正式 GREASE 演算法三品牌（`"Chromium"`、`"Google Chrome"`、GREASE）、`{major}.0.0.0` 與固定平台常數 `platform_version`。
+- `ClientHint`、`ClientHintMask`、`parse_accept_ch_value`、`parse_accept_ch_response`：11 個 UA Client Hints 標頭與對應 `PermissionsPolicyFeature` 的對應、RFC 8941 序列化與 `Accept-CH` 標頭解析。
 
 ## 測試
 
-`cargo test -p site`：registrable domain（萬用字元和例外、punycode、private 的後綴、不認得的頂層網域、不是名稱的），網站（同一個 registrable domain 的 host、scheme、port、沒有 registrable domain 的 host、opaque 的 origin），storage key（最上層的、同一個網站的、別的網站的、中間隔著別的網站的、opaque 的），RFC 8941 Structured Headers 解析，與 Permissions Policy 標頭／`allow` 屬性解析、wildcard 邊界及 §7 繼承矩陣。
+`cargo test -p site`：registrable domain（萬用字元和例外、punycode、private 的後綴、不認得的頂層網域、不是名稱的），網站（同一個 registrable domain 的 host、scheme、port、沒有 registrable domain 的 host、opaque 的 origin），storage key（最上層的、同一個網站的、別的網站的、中間隔著別的網站的、opaque 的），RFC 8941 Structured Headers 解析，Permissions Policy 標頭／`allow` 屬性解析、wildcard 邊界、§7 繼承矩陣與 `ch-ua*`／`ch-ua-high-entropy-values` 預設 allowlist，以及 `user_agent` 的 V8 里程碑一致、GREASE 品牌表、11 個 Client Hints 序列化、`Accept-CH` 解析與 `Accept-Language` 格式化。

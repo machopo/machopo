@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>UA Client Hints Scenario</title>
+<p id="result">loading...</p>
+<script>
+  (async () => {
+    const out = document.getElementById("result");
+    const ua = navigator.userAgentData;
+    const brands = ua.brands;
+    const low = ua.toJSON();
+    const high = await ua.getHighEntropyValues([
+      "architecture",
+      "bitness",
+      "formFactors",
+      "fullVersionList",
+      "model",
+      "platformVersion",
+      "uaFullVersion",
+      "wow64",
+    ]);
+    const ok = [
+      isSecureContext === true,
+      ua instanceof NavigatorUAData,
+      ua === navigator.userAgentData,
+      Object.isFrozen(brands),
+      brands === ua.brands,
+      brands.length === 3,
+      brands.some((b) => b.brand === "Chromium"),
+      brands.some((b) => b.brand === "Google Chrome"),
+      ua.mobile === false,
+      ["Windows", "macOS", "Linux"].includes(ua.platform),
+      low.mobile === false && low.platform === ua.platform && low.brands.length === 3,
+      ["x86", "arm"].includes(high.architecture),
+      high.bitness === "64",
+      Array.isArray(high.formFactors) && high.formFactors[0] === "Desktop",
+      Array.isArray(high.fullVersionList) && high.fullVersionList.length === 3,
+      high.model === "",
+      typeof high.platformVersion === "string",
+      typeof high.uaFullVersion === "string" && high.uaFullVersion.endsWith(".0.0.0"),
+      high.wow64 === false,
+      navigator.languages.join(",") === "en-US,en",
+    ];
+    out.textContent = ok.every(Boolean) ? "PASS" : "FAIL:" + ok.join(",");
+  })();
+</script>

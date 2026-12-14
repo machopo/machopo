@@ -9814,16 +9814,20 @@ mod permissions_policy {
             "<!doctype html>\
              <iframe src=\"{frame_allow_url}\" allow=\"ch-ua-arch\"></iframe>\
              <iframe src=\"{frame_plain_url}\"></iframe>\
+             <iframe src=\"/frame-sandboxed\" sandbox=\"allow-scripts\"></iframe>\
              <script>\
                fetch(\"{sub_url}\").then(() => {{ document.title = 'fetched'; }});\
              </script>"
         );
-        let server_a = server(&[(
-            "/",
-            Route::ok("text/html", page.as_str())
-                .with_header("Accept-CH", "Sec-CH-UA-Arch, Sec-CH-UA-Platform-Version")
-                .with_header("Permissions-Policy", "ch-ua-platform-version=*"),
-        )]);
+        let server_a = server(&[
+            (
+                "/",
+                Route::ok("text/html", page.as_str())
+                    .with_header("Accept-CH", "Sec-CH-UA-Arch, Sec-CH-UA-Platform-Version")
+                    .with_header("Permissions-Policy", "ch-ua-platform-version=*"),
+            ),
+            ("/frame-sandboxed", Route::ok("text/html", "<p>sandbox</p>")),
+        ]);
 
         let (mut web_contents, host_rx) = tab();
         web_contents.navigate(server_a.url("/"));
@@ -9838,6 +9842,23 @@ mod permissions_policy {
             }
             (saw_title && saw_load).then_some(())
         });
+
+        let reqs_a = server_a.requests();
+        let frame_sandboxed = reqs_a
+            .iter()
+            .find(|r| r.target == "/frame-sandboxed")
+            .expect("missing request to /frame-sandboxed");
+        assert!(frame_sandboxed.header("sec-ch-ua").is_some());
+        assert!(
+            frame_sandboxed
+                .header("sec-ch-ua-platform-version")
+                .is_some()
+        );
+        assert_eq!(
+            frame_sandboxed.header("sec-ch-ua-arch"),
+            None,
+            "sandboxed iframe without allow-same-origin must not receive self-only high-entropy hints"
+        );
 
         let reqs = server_b.requests();
         let find = |target: &str| {

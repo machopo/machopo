@@ -3927,6 +3927,9 @@ impl WebContents {
                     Some(parent) => net::ClientHintPolicy::ChildNavigation {
                         parent,
                         container: Arc::from(commit_params.container_policy()),
+                        opaque_origin: commit_params
+                            .sandbox_flags()
+                            .contains(protocol::sandbox::SandboxFlags::ORIGIN),
                     },
                     None => net::ClientHintPolicy::TopLevel,
                 },

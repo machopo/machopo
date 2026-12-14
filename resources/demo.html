@@ -1859,6 +1859,30 @@
         });
       })();
     </script>
+    <div class="script" id="ua-client-hints-demo">
+      <p>UA Client Hints, <code>Accept-Language</code>, and screen coordinates:
+         <code>navigator.languages</code> matches HTTP <code>Accept-Language</code>,
+         <code>navigator.userAgentData</code> is restricted to secure contexts
+         (withheld on <code>about:demo</code>), and clicking reports
+         <code>MouseEvent</code> <code>screenY &gt; clientY</code> (including
+         the tab strip and toolbar offset).</p>
+      <p><button id="uach-check-btn" type="button">Check UA-CH &amp; screen coords</button></p>
+      <p id="uach-note">UA-CH not checked yet.</p>
+    </div>
+    <script>
+      (() => {
+        const note = document.getElementById("uach-note");
+        document.getElementById("uach-check-btn").addEventListener("click", (e) => {
+          const langs = navigator.languages.join(",");
+          const secure = isSecureContext;
+          const uaData = "userAgentData" in navigator;
+          const hasInterface = "NavigatorUAData" in globalThis;
+          const chromeOffset = e.screenY > e.clientY;
+          note.textContent =
+            `langs=${langs}, secure=${secure}, uaData=${uaData}, iface=${hasInterface}, offset=${chromeOffset}`;
+        });
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

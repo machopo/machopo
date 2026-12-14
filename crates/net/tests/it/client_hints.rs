@@ -426,6 +426,7 @@ fn cross_origin_delegation_and_redirect_recomputation() {
                 policy: ClientHintPolicy::ChildNavigation {
                     parent: parent_default,
                     container: container.into(),
+                    opaque_origin: false,
                 },
             },
         )

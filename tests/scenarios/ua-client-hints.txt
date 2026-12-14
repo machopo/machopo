@@ -1,0 +1,13 @@
+# about:demo's inline UA Client Hints / screen coordinates panel (verifying
+# navigator.languages, secure-context withholding on about:demo, and MouseEvent
+# screenY > clientY chrome offset) followed by a loopback secure-context page
+# exercising NavigatorUAData and getHighEntropyValues().
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #ua-client-hints-demo
+click #uach-check-btn
+wait-text #uach-note "langs=en-US,en, secure=false, uaData=false, iface=true, offset=true"
+navigate-paused pages/ua-client-hints.html 65536 0
+wait-loaded
+wait-text #result "PASS"

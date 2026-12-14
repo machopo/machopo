@@ -8522,3 +8522,163 @@ fn oopif_permissions_policy_in_process() {
 fn oopif_permissions_policy_multi_process() {
     run_oopif_permissions_policy(multi_process());
 }
+
+/// Cross-site OOPIF (`http://localhost` -> `http://127.0.0.1`, both distinct
+/// sites and potentially trustworthy secure contexts) end-to-end verification
+/// of UA Client Hints delegation, `Accept-Language`, `navigator.userAgentData`
+/// gated by `ch-ua-high-entropy-values`, and cross-process HTTP `204` iframe
+/// load completion.
+fn run_oopif_client_hints_user_agent_data_and_204(launcher: RendererLauncher) {
+    let b_srv = server(&[
+        (
+            "/sub",
+            Route::ok("text/plain", "sub").with_header("Access-Control-Allow-Origin", "*"),
+        ),
+        (
+            "/frame-allow",
+            Route::ok(
+                "text/html",
+                r#"<!doctype html><script>
+                (async () => {
+                    const ua = navigator.userAgentData;
+                    const vals = await ua.getHighEntropyValues(['architecture', 'bitness']);
+                    parent.postMessage({
+                        id: 'allow',
+                        secure: isSecureContext,
+                        frozen: Object.isFrozen(ua.brands),
+                        sameBrands: ua.brands === ua.brands,
+                        hasArch: 'architecture' in vals,
+                        hasBitness: 'bitness' in vals,
+                        mobile: vals.mobile,
+                    }, '*');
+                })();
+                </script>"#,
+            ),
+        ),
+        (
+            "/frame-plain",
+            Route::ok(
+                "text/html",
+                r#"<!doctype html><script>
+                parent.postMessage({ id: 'plain', ok: true }, '*');
+                </script>"#,
+            ),
+        ),
+        ("/204", Route::new(204, b"")),
+    ]);
+    let b_sub = b_srv.url("/sub");
+    let b_allow = b_srv.url("/frame-allow");
+    let b_plain = b_srv.url("/frame-plain");
+    let b_204 = b_srv.url("/204");
+
+    let top_html = format!(
+        r#"<!doctype html>
+        <iframe id="f-allow" src="{b_allow}" allow="ch-ua-arch"></iframe>
+        <iframe id="f-plain" src="{b_plain}"></iframe>
+        <iframe id="f-204" src="{b_204}" onload="window.__bad204 = true"></iframe>
+        <script>
+        let fetched = false;
+        let loaded = false;
+        let allowMsg = null;
+        let plainOk = false;
+        let selfArch = false;
+        const maybeDone = () => {{
+            if (fetched && loaded && allowMsg && plainOk && selfArch) {{
+                document.title = `DONE:${{allowMsg}}|bad204=${{!!window.__bad204}}`;
+            }}
+        }};
+        navigator.userAgentData.getHighEntropyValues(['architecture']).then(v => {{
+            selfArch = typeof v.architecture === 'string' && v.architecture.length > 0;
+            maybeDone();
+        }});
+        fetch("{b_sub}").then(() => {{ fetched = true; maybeDone(); }});
+        window.addEventListener('load', () => {{ loaded = true; maybeDone(); }});
+        window.addEventListener('message', (e) => {{
+            if (e.data && e.data.id === 'allow') {{
+                allowMsg = `${{e.data.secure}},${{e.data.frozen}},${{e.data.sameBrands}},${{e.data.hasArch}},${{e.data.hasBitness}},${{e.data.mobile}}`;
+            }} else if (e.data && e.data.id === 'plain') {{
+                plainOk = true;
+            }}
+            maybeDone();
+        }});
+        </script>"#
+    );
+    let a_srv = server(&[(
+        "/",
+        Route::ok("text/html", top_html)
+            .with_header("Accept-CH", "Sec-CH-UA-Arch, Sec-CH-UA-Platform-Version")
+            .with_header(
+                "Permissions-Policy",
+                "ch-ua-platform-version=*, ch-ua-high-entropy-values=(self)",
+            ),
+    )]);
+    let a_url = a_srv.url_for_host("localhost", "/");
+
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&a_url);
+    h.until(|view| view.web_contents().title().starts_with("DONE:"));
+
+    assert_eq!(
+        h.view.web_contents().title(),
+        "DONE:true,true,true,false,false,false|bad204=false"
+    );
+
+    // Confirm `localhost` and `127.0.0.1` run in separate renderer processes.
+    assert_eq!(h.view.hosts().len(), 2);
+    let tree = h.view.web_contents().frame_tree();
+    let root = tree.root();
+    let root_r = tree.renderer_id(root).expect("root renderer");
+    let b_children: Vec<_> = tree
+        .children(root)
+        .iter()
+        .copied()
+        .filter(|&c| {
+            tree.url(c)
+                .is_some_and(|u| u.starts_with("http://127.0.0.1:"))
+        })
+        .collect();
+    assert_eq!(b_children.len(), 2);
+    for child in b_children {
+        assert_ne!(
+            tree.renderer_id(child),
+            Some(root_r),
+            "127.0.0.1 child must run out-of-process from localhost parent"
+        );
+    }
+
+    // Verify HTTP headers received by cross-site `127.0.0.1`.
+    let reqs = b_srv.requests();
+    let find = |target: &str| {
+        reqs.iter()
+            .find(|r| r.target == target)
+            .unwrap_or_else(|| panic!("missing request to {target}"))
+    };
+    let sub = find("/sub");
+    assert_eq!(sub.header("accept-language"), Some("en-US,en;q=0.9"));
+    assert!(sub.header("sec-ch-ua").is_some());
+    assert!(sub.header("sec-ch-ua-platform-version").is_some());
+    assert_eq!(sub.header("sec-ch-ua-arch"), None);
+
+    let frame_allow = find("/frame-allow");
+    assert!(frame_allow.header("sec-ch-ua-platform-version").is_some());
+    assert!(frame_allow.header("sec-ch-ua-arch").is_some());
+
+    let frame_plain = find("/frame-plain");
+    assert!(frame_plain.header("sec-ch-ua-platform-version").is_some());
+    assert_eq!(frame_plain.header("sec-ch-ua-arch"), None);
+
+    let frame_204 = find("/204");
+    assert!(frame_204.header("sec-ch-ua").is_some());
+
+    h.shutdown();
+}
+
+#[test]
+fn oopif_client_hints_user_agent_data_and_204_in_process() {
+    run_oopif_client_hints_user_agent_data_and_204(in_process());
+}
+
+#[test]
+fn oopif_client_hints_user_agent_data_and_204_multi_process() {
+    run_oopif_client_hints_user_agent_data_and_204(multi_process());
+}

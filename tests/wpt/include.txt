@@ -172,11 +172,25 @@ html/cross-origin-opener-policy/
 html/cross-origin-embedder-policy/
 # `Permissions-Policy` IDL and historical tests (other `permissions-policy/`
 # files hardcode unimplemented features such as `fullscreen`; feature-specific
-# policy tests live in `geolocation/`, `screen-wake-lock/`, `xhr/`, and
-# `html/cross-origin-embedder-policy/`).
+# policy tests live in `geolocation/`, `screen-wake-lock/`, `xhr/`,
+# `client-hints/permissions-policy/`, and `html/cross-origin-embedder-policy/`).
 permissions-policy/idlharness.window.js
 permissions-policy/historical.html
 permissions-policy/historical-feature-policy-header.html
+# User-Agent Client Hints JS API (`NavigatorUAData`), HTTP `Sec-CH-UA*`
+# headers, `Accept-CH` header parsing/delegation, and `ch-ua-high-entropy-values`
+# Permissions Policy enforcement. Other `client-hints/` tests exercise
+# non-UA hints (`Device-Memory`, `DPR`, `Viewport-Width`, `Sec-CH-Width`),
+# `Critical-CH`, `Clear-Site-Data`, `<meta http-equiv>`, or Service Workers.
+ua-client-hints/
+client-hints/permissions-policy/
+client-hints/sec-ch-ua.http.html
+client-hints/sec-ch-ua.https.html
+client-hints/sec-ch-quotes.https.html
+client-hints/accept-ch.wildcard.https.sub.html
+client-hints/accept-ch-malformed-header.https.html
+client-hints/accept-ch/non-secure.http.html
+client-hints/sandbox/iframe.https.html
 # `SharedArrayBuffer`s posted within an agent cluster and across one.
 html/infrastructure/safe-passing-of-structured-data/shared-array-buffers/
 # The base URL of an `about:blank` or srcdoc document: its creator's, its

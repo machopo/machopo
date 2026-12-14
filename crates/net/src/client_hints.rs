@@ -126,10 +126,11 @@ pub enum ClientHintPolicy {
     Document(Arc<PermissionsPolicy>),
     /// Child frame (`<iframe>`) navigation governed by its parent document's
     /// [`PermissionsPolicy`] combined with the `<iframe>`'s snapshotted
-    /// container policy (`allow` attribute).
+    /// container policy (`allow` attribute) and `sandbox` opaque-origin flag.
     ChildNavigation {
         parent: Arc<PermissionsPolicy>,
         container: Arc<[ParsedDeclaration]>,
+        opaque_origin: bool,
     },
 }
 
@@ -144,19 +145,30 @@ impl ClientHintPolicy {
         match self {
             Self::TopLevel => true,
             Self::Document(policy) => policy.is_feature_enabled_for_origin(feature, target_origin),
-            Self::ChildNavigation { parent, container } => {
+            Self::ChildNavigation {
+                parent,
+                container,
+                opaque_origin,
+            } => {
                 if !parent.inherited_enabled(feature) {
                     return false;
                 }
+                let opaque;
+                let effective_origin = if *opaque_origin {
+                    opaque = Origin::new_opaque();
+                    &opaque
+                } else {
+                    target_origin
+                };
                 if let Some(parent_decl) = parent.header_declaration(feature)
-                    && !parent_decl.matches(target_origin)
+                    && !parent_decl.matches(effective_origin)
                 {
                     return false;
                 }
                 if let Some(container_decl) = container.iter().find(|d| d.feature == feature) {
-                    return container_decl.matches(target_origin);
+                    return container_decl.matches(effective_origin);
                 }
-                parent.is_feature_enabled_for_origin(feature, target_origin)
+                parent.is_feature_enabled_for_origin(feature, effective_origin)
             }
         }
     }
@@ -373,6 +385,7 @@ mod tests {
         let child_with_allow = ClientHintPolicy::ChildNavigation {
             parent: parent_default.clone(),
             container: allow_b,
+            opaque_origin: false,
         };
         assert!(child_with_allow.allows_feature(PermissionsPolicyFeature::ChUaPlatformVersion, &b));
         assert!(
@@ -392,6 +405,7 @@ mod tests {
         let child_no_allow = ClientHintPolicy::ChildNavigation {
             parent: parent_all.clone(),
             container: Arc::from([]),
+            opaque_origin: false,
         };
         assert!(child_no_allow.allows_feature(PermissionsPolicyFeature::ChUaPlatformVersion, &b));
 
@@ -400,6 +414,7 @@ mod tests {
         let child_deny = ClientHintPolicy::ChildNavigation {
             parent: parent_all,
             container: allow_none,
+            opaque_origin: false,
         };
         assert!(!child_deny.allows_feature(PermissionsPolicyFeature::ChUaPlatformVersion, &b));
 
@@ -415,7 +430,19 @@ mod tests {
         let child_blocked = ClientHintPolicy::ChildNavigation {
             parent: parent_none,
             container: allow_all,
+            opaque_origin: false,
         };
         assert!(!child_blocked.allows_feature(PermissionsPolicyFeature::ChUaPlatformVersion, &b));
+
+        // Sandboxed iframe without `allow-same-origin` has an opaque origin:
+        // default-`*` low-entropy hints stay allowed, while default-`self`
+        // high-entropy hints are withheld even for same-origin URLs.
+        let child_sandboxed = ClientHintPolicy::ChildNavigation {
+            parent: parent_default,
+            container: Arc::from([]),
+            opaque_origin: true,
+        };
+        assert!(child_sandboxed.allows_feature(PermissionsPolicyFeature::ChUa, &a));
+        assert!(!child_sandboxed.allows_feature(PermissionsPolicyFeature::ChUaArch, &a));
     }
 }
