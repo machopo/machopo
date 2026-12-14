@@ -20,7 +20,7 @@ use protocol::renderer::{
     HistoryEntryParams, NavigationLoad, RedirectSummary, RendererHostMsg, RendererMsg, Routed,
     StorageKind, TextInputState, VisualProperties, WindowOpenDisposition,
 };
-use protocol::request::{RequestRoute, Responder};
+use protocol::request::{RequestOwner, RequestRoute, Responder};
 use protocol::viz::{
     AggregatedHitTestRegion, BeginFrameArgs, BeginFrameObserver, ContextProvider, DisplayMsg,
     EmbedToken, FrameSinkId, LocalSurfaceId, ParentLocalSurfaceIdAllocator, SurfaceId,
@@ -421,6 +421,12 @@ pub struct WebContents {
     /// traversal), which every place it gives that renderer says
     /// (`entries_heard`): each renderer counts those it made after on top.
     entries_heard: HashMap<RendererId, u64>,
+    /// The traversals within a document sent and not yet answered
+    /// (`CommitSameDocumentNavigation`): by the renderer it was sent to and
+    /// the request's number, with the navigation's. An answer of another
+    /// renderer's, or to a traversal not sent to it, is nothing. As many as
+    /// the traversals the tab's frames are told of at once.
+    same_document_traversals: Vec<SentTraversal>,
     /// How to launch a renderer, again after one has gone.
     launch: Launch,
     /// Cross-process input router, `ASK` hit-test coordinator, per-root
@@ -1023,14 +1029,31 @@ fn inherited_script_engine(
     None
 }
 
-/// Renderer provenance of a navigation being committed: which renderer sent
-/// `BeginNavigation` (so `begin_id` is forgotten when committing into a
-/// different renderer) and which renderer hosted the initiating frame (so
-/// inline `data:` / opaque `blob:` navigations stay with their initiator).
-#[derive(Clone, Copy, Default)]
+/// A traversal within a document sent to `renderer` as its request
+/// `request`, navigation `navigation_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SentTraversal {
+    renderer: RendererId,
+    request: u64,
+    navigation_id: u64,
+}
+
+/// Renderer provenance of a navigation being committed: the renderer's
+/// `BeginNavigation` it answers (so `begin_id` is forgotten when committing
+/// into a different renderer, and that renderer is told if the commit
+/// fails) and which renderer hosted the initiating frame (so inline
+/// `data:` / opaque `blob:` navigations stay with their initiator).
+#[derive(Default)]
 struct CommitSource {
-    begin_renderer: Option<RendererId>,
+    begin: Option<BeginSource>,
     initiator_renderer: Option<RendererId>,
+}
+
+impl CommitSource {
+    /// The renderer that sent `BeginNavigation`, if one did.
+    fn begin_renderer(&self) -> Option<RendererId> {
+        self.begin.as_ref().map(|begin| begin.renderer)
+    }
 }
 
 /// `content::OpenURLParams`: a link to open in another tab, which the new
@@ -1300,6 +1323,7 @@ impl WebContents {
             focused: false,
             cache_disabled: false,
             entries_heard: HashMap::new(),
+            same_document_traversals: Vec::new(),
             launch,
             input_router: InputRouter::default(),
             devtools_sessions: Vec::new(),
@@ -1501,6 +1525,7 @@ impl WebContents {
             focused: false,
             cache_disabled: false,
             entries_heard: HashMap::new(),
+            same_document_traversals: Vec::new(),
             launch,
             input_router: InputRouter::default(),
             devtools_sessions: Vec::new(),
@@ -2008,21 +2033,100 @@ impl WebContents {
                 });
             self.controller.did_start(navigation_id, frame, kind);
             tracing::info!(%url, navigation_id, "navigate within the document");
-            let _ = self.partition.export_blobs_and_send(
-                target_handle.id().0,
-                history_blobs.as_ref(),
-                |wire| {
-                    history.blobs = wire;
-                    target_handle.send(RendererMsg::CommitSameDocumentNavigation {
-                        frame: local_frame,
-                        navigation_id,
-                        document,
-                        url,
-                        history,
+            let renderer = target_handle.id();
+            let request = target_handle.next_request_id();
+            let sent = SentTraversal {
+                renderer,
+                request,
+                navigation_id,
+            };
+            self.same_document_traversals.push(sent);
+            let sent_to =
+                self.partition
+                    .export_blobs_and_send(renderer.0, history_blobs.as_ref(), |wire| {
+                        history.blobs = wire;
+                        target_handle.try_send(RendererMsg::CommitSameDocumentNavigation {
+                            frame: local_frame,
+                            navigation_id,
+                            browser_request_id: request,
+                            document,
+                            url,
+                            history,
+                        })
                     });
-                },
-            );
+            match sent_to {
+                Some(Ok(())) => {}
+                // Refused: it loads the entry's document again instead,
+                // as when the renderer can't traverse.
+                Some(Err(SendError::Refused)) => {
+                    self.traversal_failed(hosts, peers, renderer, request, false);
+                }
+                // The renderer is gone: the traversal goes with it.
+                Some(Err(SendError::Gone)) | None => {
+                    self.traversal_failed(hosts, peers, renderer, request, true);
+                }
+            }
         }
+        true
+    }
+
+    /// The traversal within a document that is `renderer`'s request
+    /// `request` won't commit there: it is taken out, and its entry's
+    /// document loads again (as the renderer's `SameDocumentNavigationFailed`
+    /// asks), or, with the renderer `gone`, it stops. One answered since is
+    /// nothing.
+    fn traversal_failed(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
+        renderer: RendererId,
+        request: u64,
+        gone: bool,
+    ) {
+        let Some(at) = self
+            .same_document_traversals
+            .iter()
+            .position(|sent| sent.renderer == renderer && sent.request == request)
+        else {
+            return;
+        };
+        let sent = self.same_document_traversals.swap_remove(at);
+        if gone {
+            self.controller.did_stop(sent.navigation_id);
+        } else {
+            self.same_document_navigation_failed(hosts, peers, sent.navigation_id);
+        }
+    }
+
+    /// The traversal `navigation_id` didn't commit in the document: its
+    /// entry's document loads again.
+    fn same_document_navigation_failed(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
+        navigation_id: u64,
+    ) {
+        let failed = self.controller.did_fail_same_document(navigation_id);
+        let load = failed.and_then(|(frame, index)| {
+            let item = self.controller.item_at(&self.frame_tree, frame, index)?;
+            Some((frame, index, item.url.clone()))
+        });
+        if let Some((frame, index, url)) = load {
+            self.history_load(hosts, peers, frame, index, url, Asked::default());
+        }
+    }
+
+    /// `renderer`'s answer to the traversal `navigation_id`: the traversal
+    /// taken out, if it was sent to that renderer (none of another's).
+    fn take_traversal(&mut self, renderer: RendererId, navigation_id: u64) -> bool {
+        let Some(at) = self
+            .same_document_traversals
+            .iter()
+            .position(|sent| sent.renderer == renderer && sent.navigation_id == navigation_id)
+        else {
+            return false;
+        };
+        self.same_document_traversals.swap_remove(at);
         true
     }
 
@@ -2483,21 +2587,11 @@ impl WebContents {
         ids: &[u64],
     ) {
         for &id in ids {
+            // One this renderer's script asked of a frame of another tab
+            // (its opener's, or a window it opened): that tab's, which
+            // hears it too, as every tab does.
             let Some((frame, navigation_id)) = self.frame_tree.navigation_of_begin_id(renderer, id)
             else {
-                // One this renderer's script asked of a frame of another
-                // tab (its opener's, or a window it opened): that tab's.
-                let peer = peers.tabs.iter().position(|contents| {
-                    contents
-                        .frame_tree
-                        .navigation_of_begin_id(renderer, id)
-                        .is_some()
-                });
-                if let Some(at) = peer {
-                    self.with_peer(peers, at, |peer, peers| {
-                        peer.cancellation_windows_ended(hosts, peers, renderer, &[id]);
-                    });
-                }
                 continue;
             };
             let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) else {
@@ -2533,7 +2627,7 @@ impl WebContents {
                     if let Some(navigation) = self.frame_tree.take_navigation(frame, navigation_id)
                     {
                         let source = CommitSource {
-                            begin_renderer: navigation.begin.map(BeginSource::commits),
+                            begin: navigation.begin,
                             initiator_renderer: navigation.initiator_renderer,
                         };
                         self.commit(
@@ -3833,7 +3927,7 @@ impl WebContents {
                 document,
                 Some(origin),
                 CommitSource {
-                    begin_renderer: None,
+                    begin: None,
                     initiator_renderer,
                 },
             );
@@ -4828,7 +4922,7 @@ impl WebContents {
         params: &mut CommitParams,
         document: &CommittedDocument,
         origin: &CommittedOrigin,
-        source: CommitSource,
+        source: &CommitSource,
     ) -> Option<(Rc<SiteInstance>, RendererHandle, LocalFrameToken)> {
         let parent = self.frame_tree.parent(frame)?;
         let parent_host = self.frame_tree.host(parent)?.clone();
@@ -4895,7 +4989,7 @@ impl WebContents {
             self.discard_speculative(hosts, frame);
             self.controller.committing_site(navigation_id, site);
             if source
-                .begin_renderer
+                .begin_renderer()
                 .is_some_and(|renderer| renderer != current_host.renderer_id())
             {
                 params.forget_begin_id();
@@ -5400,7 +5494,7 @@ impl WebContents {
                 &mut params,
                 &document,
                 &origin,
-                source,
+                &source,
             )?
         };
         if frame == self.frame_tree.root()
@@ -5498,6 +5592,14 @@ impl WebContents {
             navigation_id,
             permissions_policy,
         );
+        let browser_request_id = target_handle.next_request_id();
+        self.frame_tree.set_committing_request(
+            frame,
+            local_frame,
+            navigation_id,
+            (target_handle.id(), browser_request_id),
+            source.begin,
+        );
         let before = self.frame_tree.take_any_document_load(frame);
         let place = self.controller.commit_place(navigation_id);
         let heard = self
@@ -5507,7 +5609,7 @@ impl WebContents {
             .unwrap_or(0);
         params.set_history_place(place, heard);
         let history_blobs = params.apply_saved_history_for_origin(&committed_origin);
-        let completer = self.partition.export_blobs_and_send(
+        let sent = self.partition.export_blobs_and_send(
             target_handle.id().0,
             history_blobs.as_ref(),
             |wire| {
@@ -5516,6 +5618,7 @@ impl WebContents {
                     local_frame,
                     params,
                     navigation_id,
+                    browser_request_id,
                     document,
                     loader,
                 )
@@ -5525,7 +5628,49 @@ impl WebContents {
         // hears it was aborted after the commit that takes its place (it
         // would commit what it has of it, else).
         drop(before);
-        completer
+        match sent {
+            Some(Ok(completer)) => Some(completer),
+            // Not sent: the renderer is gone (its blobs weren't exported
+            // to it), or the channel refused the commit. It fails as one
+            // the renderer let go of does.
+            Some(Err(_)) | None => {
+                self.commit_failed(hosts, target_handle.id(), browser_request_id);
+                None
+            }
+        }
+    }
+
+    /// The commit that is `renderer`'s request `id` won't be answered (the
+    /// renderer let it go, or it wasn't sent): its navigation is over, as
+    /// one discarded before it commits is. A speculative host it was to
+    /// commit in is discarded (`discard_speculative`, as when a navigation
+    /// replaces it); in the frame's current host the entry goes and the
+    /// navigation stops. The renderer that asked for it is told it was
+    /// dropped. A failure of a commit that went another way since (it
+    /// committed, or was discarded) is nothing.
+    fn commit_failed(&mut self, hosts: &mut RenderProcessHosts, renderer: RendererId, id: u64) {
+        let Some(failed) = self.frame_tree.take_failed_commit(renderer, id) else {
+            return;
+        };
+        tracing::debug!(
+            navigation_id = failed.navigation_id,
+            "a navigation's commit failed"
+        );
+        drop(
+            self.frame_tree
+                .take_document_load(failed.frame, failed.navigation_id),
+        );
+        let speculative = self
+            .frame_tree
+            .speculative_host(failed.frame)
+            .is_some_and(|spec| spec.local_token == failed.local_token);
+        self.controller.did_stop(failed.navigation_id);
+        if speculative {
+            self.discard_speculative(hosts, failed.frame);
+        }
+        if let Some(begin) = failed.begin {
+            begin.dropped();
+        }
     }
 
     /// The renderer locked to `lock` was to be given `what` of `requested`'s
@@ -5900,7 +6045,7 @@ impl WebContents {
             crate::loader::error_page(&error),
         );
         let source = CommitSource {
-            begin_renderer: navigation.begin.take().map(BeginSource::commits),
+            begin: navigation.begin.take(),
             initiator_renderer: navigation.initiator_renderer,
         };
         self.commit(
@@ -6007,7 +6152,7 @@ impl WebContents {
             ..
         } = navigation;
         let source = CommitSource {
-            begin_renderer: begin.map(BeginSource::commits),
+            begin,
             initiator_renderer,
         };
         let Some(response) = response else {
@@ -6270,7 +6415,7 @@ impl WebContents {
             ..
         } = navigation;
         let source = CommitSource {
-            begin_renderer: begin.map(BeginSource::commits),
+            begin,
             initiator_renderer,
         };
         // A blob's document has the policy container of the document that
@@ -8425,6 +8570,13 @@ impl WebContents {
                     },
                     None => None,
                 };
+                // A traversal's answer, of one sent to this renderer
+                // alone (another's is nothing).
+                if let Some(id) = navigation_id
+                    && !self.take_traversal(renderer, *id)
+                {
+                    return;
+                }
                 let node = match self.frame_tree.lookup_local(renderer, *frame) {
                     Some(LocalLookup::Current(node)) => node,
                     Some(LocalLookup::Retired) => return,
@@ -8502,14 +8654,10 @@ impl WebContents {
                     self.replaced(navigation);
                 }
             }
+            // Of a traversal sent to this renderer alone.
             RendererHostMsg::SameDocumentNavigationFailed { navigation_id } => {
-                let failed = self.controller.did_fail_same_document(*navigation_id);
-                let load = failed.and_then(|(frame, index)| {
-                    let item = self.controller.item_at(&self.frame_tree, frame, index)?;
-                    Some((frame, index, item.url.clone()))
-                });
-                if let Some((frame, index, url)) = load {
-                    self.history_load(hosts, peers, frame, index, url, Asked::default());
+                if self.take_traversal(renderer, *navigation_id) {
+                    self.same_document_navigation_failed(hosts, peers, *navigation_id);
                 }
             }
             RendererHostMsg::GoToEntryAtOffset {
@@ -9113,17 +9261,51 @@ impl WebContents {
                 }
             }
             // What was in flight will never be acknowledged; the next
-            // renderer starts with nothing in flight.
+            // renderer starts with nothing in flight. Every tab hears it,
+            // whether that renderer hosts its frames or not, and the
+            // browser lets go of one no tab uses with it.
             RendererHostMsg::RendererGone => {
-                self.partition
-                    .resolved_post_bodies()
-                    .forget_renderer(renderer.0);
-                self.partition.resolved_blobs().forget_renderer(renderer.0);
-                if let Some(host) = hosts.host_by_id_mut(renderer) {
-                    host.ended();
+                if self.has_renderer(renderer) {
+                    self.partition
+                        .resolved_post_bodies()
+                        .forget_renderer(renderer.0);
+                    self.partition.resolved_blobs().forget_renderer(renderer.0);
+                    if let Some(host) = hosts.host_by_id_mut(renderer) {
+                        host.ended();
+                    }
+                    self.renderer_gone_for(hosts, renderer);
                 }
-                self.renderer_gone_for(hosts, renderer);
+                // A traversal sent to it goes with it.
+                let gone: Vec<u64> = self
+                    .same_document_traversals
+                    .iter()
+                    .filter(|sent| sent.renderer == renderer)
+                    .map(|sent| sent.request)
+                    .collect();
+                for request in gone {
+                    self.traversal_failed(hosts, peers, renderer, request, true);
+                }
+                // A navigation it began (of this tab's frame, wherever
+                // the renderer is) waits for its task no more: it won't
+                // say that task ended, and its navigation goes on.
+                let begun = self.frame_tree.begin_ids_in_cancellation_window(renderer);
+                if !begun.is_empty() {
+                    self.cancellation_windows_ended(hosts, peers, renderer, &begun);
+                }
             }
+            // Every tab hears it: the request is found by the renderer and
+            // its number, in this tab's tables or another's.
+            RendererHostMsg::RequestFailed {
+                id,
+                owner: RequestOwner::Ui,
+                reason,
+            } => {
+                tracing::debug!(id, ?reason, "a renderer failed the browser's request");
+                self.commit_failed(hosts, renderer, *id);
+                self.traversal_failed(hosts, peers, renderer, *id, false);
+            }
+            // The IO thread's, which it keeps.
+            RendererHostMsg::RequestFailed { .. } => {}
             RendererHostMsg::DevToolsSessionState { session, state } => {
                 if state.bytes() > DevToolsSessionState::MAX_BYTES {
                     return self.received_bad_message_from(
@@ -10155,8 +10337,8 @@ mod tests {
                 &mut params1,
                 &doc_b1,
                 &origin_b,
-                CommitSource {
-                    begin_renderer: None,
+                &CommitSource {
+                    begin: None,
                     initiator_renderer: None,
                 },
             )
@@ -10188,8 +10370,8 @@ mod tests {
                 &mut params2,
                 &doc_b2,
                 &origin_b,
-                CommitSource {
-                    begin_renderer: None,
+                &CommitSource {
+                    begin: None,
                     initiator_renderer: None,
                 },
             )
@@ -10383,6 +10565,101 @@ mod tests {
             ),
             "{sent:?}"
         );
+        contents.shutdown(&mut hosts);
+    }
+
+    /// A navigation a renderer began of this tab's frame, from a frame of
+    /// its own elsewhere (a child of another site's, setting
+    /// `top.location`), waits for the task that asked no more once that
+    /// renderer has gone, which won't say the task ended: it commits.
+    /// Another renderer's going leaves it waiting.
+    #[test]
+    fn a_navigation_begun_by_a_renderer_that_went_waits_no_more() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        let root_host = contents.frame_tree.root_host().clone();
+        let renderer = root_host.renderer_id();
+        let root = root_host.local_token;
+        let drain = |hosts: &RenderProcessHosts| {
+            hosts
+                .host_by_id(renderer)
+                .unwrap()
+                .drain_detached_messages_for_testing()
+        };
+        let _ = drain(&hosts);
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(root),
+            &RendererHostMsg::BeginNavigation {
+                frame: FrameToken::Local(root),
+                initiator: root,
+                id: 9,
+                kind: BeginNavigationKind::To {
+                    url: "about:blank".into(),
+                    replace: false,
+                    post_data: None,
+                },
+                devtools_initiator: None,
+                history_in_new_child_frame: false,
+                load_flags: Default::default(),
+                has_user_activation: false,
+                referrer_policy: Default::default(),
+            },
+        );
+        // As another renderer's: the one that began it there.
+        let (frame, navigation_id) = contents
+            .frame_tree
+            .navigation_of_begin_id(renderer, 9)
+            .unwrap();
+        let elsewhere = RendererId(renderer.0 + 1);
+        let elsewhere_root = local_frame_token();
+        contents
+            .frame_tree
+            .navigation_mut(frame, navigation_id)
+            .unwrap()
+            .begin = Some(BeginSource::new(
+            elsewhere,
+            FrameToken::Local(elsewhere_root),
+            protocol::request::Responder::new(
+                RendererHandle::detached_for_testing(elsewhere.0, elsewhere_root).sender(),
+                9,
+                protocol::request::RequestRoute::default(),
+            ),
+        ));
+        let _ = drain(&hosts);
+
+        contents.on_renderer_message_from(
+            &mut hosts,
+            RendererId(renderer.0 + 2),
+            &RendererHostMsg::RendererGone,
+        );
+        let sent = drain(&hosts);
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(contents.is_navigating(navigation_id));
+
+        contents.on_renderer_message_from(&mut hosts, elsewhere, &RendererHostMsg::RendererGone);
+        let sent = drain(&hosts);
+        assert!(
+            sent.iter().any(|(_, msg)| matches!(
+                msg,
+                RendererMsg::CommitNavigation { navigation_id: committing, .. }
+                    if *committing == navigation_id
+            )),
+            "{sent:?}"
+        );
+        assert!(!contents.is_crashed());
         contents.shutdown(&mut hosts);
     }
 

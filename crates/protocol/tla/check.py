@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Model-check protocol's requests with TLC: Requests.tla (a call that waits
-for its answer across the channel, the table of the calls that wait, and
-the browser's responder, which answers once or says the request failed).
+for its answer across the channel, either way, the tables of the calls
+that wait, and the responder of the side that answers, which answers once
+or says the request failed).
 It is checked as it is, and with each part of it taken out (its
 `Mutation`): the first must hold, and each mutation must give the
 counterexample listed below.
@@ -40,8 +41,9 @@ REQUESTS = ["TypeOK", "OneResult", "EndsWithResult", "OwnResult", "NoWaitForNoth
 # find violated or None when all must hold, why).
 MODELS = {
     "Requests": {
-        "sizes": [{"Calls": "2", "Async": "FALSE"}, {"Calls": "3", "Async": "FALSE"},
-                  {"Calls": "2", "Async": "TRUE"}],
+        "sizes": [{"Calls": "2", "Async": "FALSE", "Tables": "1"},
+                  {"Calls": "3", "Async": "FALSE", "Tables": "2"},
+                  {"Calls": "2", "Async": "TRUE", "Tables": "2"}],
         "checks": [
             ("none", {}, REQUESTS, None, "requests and their answers"),
             ("register_after_send", {}, ["NoWaitForNothing"], "NoWaitForNothing",
@@ -49,7 +51,7 @@ MODELS = {
             ("not_sent_waits", {}, ["NoWaitForNothing"], "NoWaitForNothing",
              "a call the channel refused waits for an answer to a request never sent"),
             ("no_drop_failure", {}, ["NoWaitForNothing"], "NoWaitForNothing",
-             "a request the browser let go of, unanswered and unsaid: its call waits"),
+             "a request the side that answers let go of, unanswered and unsaid: its call waits"),
             ("no_refused_failure", {}, ["NoWaitForNothing"], "NoWaitForNothing",
              "an answer the channel refused, and nothing in its place: its call waits"),
             ("keep_late_answers", {}, ["TableHoldsOnlyWaiting"], "TableHoldsOnlyWaiting",
@@ -57,7 +59,7 @@ MODELS = {
             ("give_up_keeps_call", {}, ["TableHoldsOnlyWaiting"], "TableHoldsOnlyWaiting",
              "a call that gave up left in the table"),
             ("close_keeps_table", {}, ["EmptyWhenClosed"], "EmptyWhenClosed",
-             "calls left in the table of a thread that has gone"),
+             "calls left in the table of a side whose channel is over"),
             ("reused_number", {}, ["OwnResult"], "OwnResult",
              "a number used again: the next call takes the answer to one that gave up"),
             ("no_refused_part_failure", {}, ["NoWaitForNothing"], "NoWaitForNothing",
@@ -65,7 +67,11 @@ MODELS = {
             ("part_ends_call", {}, ["EndsWithResult"], "EndsWithResult",
              "a part taken as the answer: the call ends before its answer"),
             ("forget_while_waiting", {}, ["NoWaitForNothing"], "NoWaitForNothing",
-             "a request the browser let go of saying nothing while its call waits"),
+             "a request the side that answers let go of saying nothing while its call waits"),
+            ("failure_to_another_table", {"Tables": "2"}, ["NoWaitForNothing"], "NoWaitForNothing",
+             "a failure handed to the tables not of its call's kind: none waits for it, and the call waits"),
+            ("end_told_to_one_table", {"Tables": "2"}, ["NoWaitForNothing"], "NoWaitForNothing",
+             "the channel's end told to one table (the tabs a renderer has frames in): another's call waits"),
         ],
     },
 }

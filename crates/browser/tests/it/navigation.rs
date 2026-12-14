@@ -357,7 +357,8 @@ pub(crate) fn renderer_message(
             local_root,
             msg,
         } => match web_contents.hosts.route(renderer, local_root, &msg) {
-            HostRoute::LocalRoot { .. } | HostRoute::Renderer(_) => {
+            route
+            @ (HostRoute::LocalRoot { .. } | HostRoute::Renderer(_) | HostRoute::EveryTab) => {
                 // A frame of another site is in a renderer of its own (and
                 // a renderer may have more local roots than the main
                 // frame's): its messages are the tab's too, handed over
@@ -367,7 +368,9 @@ pub(crate) fn renderer_message(
                 let of_main_frame = web_contents.is_current_renderer(renderer)
                     && local_root.is_none_or(|root| root == main_root);
                 if !of_main_frame {
-                    if web_contents.has_renderer(renderer) {
+                    // Its going, and its failures, every tab hears, as it
+                    // may have begun a navigation of the tab's frames.
+                    if web_contents.has_renderer(renderer) || route == HostRoute::EveryTab {
                         let TestTab {
                             contents, hosts, ..
                         } = web_contents;

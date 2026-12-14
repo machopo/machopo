@@ -97,11 +97,13 @@ pub fn request_failure<'gc>(
 
 /// Inbound [`IdbClientEvent`] paired with immediately adopted RAII
 /// `dom::BlobData` side tables (one entry per returned record carrying a
-/// value), so dropping the event on any early return releases host grants.
-#[derive(Debug, Clone)]
+/// value), so dropping the event on any early return releases host grants;
+/// and, for an event the browser waits on, what answers it.
+#[derive(Debug)]
 pub struct AdoptedIdbEvent {
     pub event: IdbClientEvent,
     pub record_blobs: Vec<Vec<dom::BlobData>>,
+    pub answer: Option<Box<dyn IdbEventAnswer>>,
 }
 
 impl AdoptedIdbEvent {
@@ -111,8 +113,20 @@ impl AdoptedIdbEvent {
         Self {
             event,
             record_blobs: Vec::new(),
+            answer: None,
         }
     }
+}
+
+/// What answers an event that is the browser's request (`VersionChange`,
+/// which the browser waits on to open or delete the database), made by
+/// the renderer as the event comes: the ack the event's thread sends is
+/// the answer, and [`answered`](Self::answered) says it was sent. Dropped
+/// unanswered (the event went nowhere: its connection closed, or its
+/// context is gone), it tells the browser the request failed, which counts
+/// as the connection closed.
+pub trait IdbEventAnswer: std::fmt::Debug {
+    fn answered(self: Box<Self>);
 }
 
 /// One scanned store record paired with its adopted blob side table handed to
@@ -3484,6 +3498,7 @@ pub fn handle_event<H: ScriptHost>(
     let AdoptedIdbEvent {
         event,
         record_blobs,
+        answer,
     } = adopted;
     match event {
         IdbClientEvent::DatabasesResult { request_id, result } => {
@@ -3498,6 +3513,7 @@ pub fn handle_event<H: ScriptHost>(
             request_id,
             old_version,
             new_version,
+            browser_request_id: _,
         } => {
             let found = host.mutate(|cx| {
                 let ctx = context.get(cx.gc);
@@ -3544,6 +3560,9 @@ pub fn handle_event<H: ScriptHost>(
                         connection_id,
                         request_id,
                     });
+                    if let Some(answer) = answer {
+                        answer.answered();
+                    }
                 }
             }
         }

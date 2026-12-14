@@ -16,8 +16,10 @@ use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use base::AtomicSequenceNumber;
+use protocol::control_channel::SendError;
 use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{RendererHostMsg, RendererMsg};
+use protocol::request::RequestOwner;
 use protocol::viz::{EmbedToken, FrameSinkId};
 use protocol::{LocalFrameToken, SharedWorkerToken, TabId};
 
@@ -160,6 +162,15 @@ pub enum Route {
     /// Process-level message: to every distinct tab hosting this renderer, in
     /// first-seen order.
     Renderer(Vec<TabId>),
+    /// The renderer's going (`RendererGone`), its failure of one of the
+    /// browser's requests (`RequestFailed`), or the end of the task that
+    /// asked for its navigations (`NavigationCancellationWindowEnded`): to
+    /// every tab, after the table's own bookkeeping
+    /// (`handle_process_message`), as any may wait on that renderer
+    /// whether it hosts a local root there or not (a navigation it began of
+    /// another tab's frame), and whether the renderer is in the table still
+    /// or not (one let go of to unload).
+    EveryTab,
     /// From a retired local root of a still-live shared renderer: discarded
     /// (any synchronous call it waited on was refused on the way).
     Retired,
@@ -225,6 +236,20 @@ impl WorkerHostPool<'_> {
         if let Some(hosted) = self.hosts.get(&renderer) {
             hosted.host.send_process(msg);
         }
+    }
+
+    /// Sends `ask(id)`, a request of `renderer`'s process numbered `id`: the
+    /// number, or why it wasn't sent (the renderer gone, or refused).
+    pub(crate) fn send_process_request(
+        &self,
+        renderer: RendererId,
+        ask: impl FnOnce(u64) -> RendererMsg,
+    ) -> Result<u64, SendError> {
+        self.hosts
+            .get(&renderer)
+            .ok_or(SendError::Gone)?
+            .host
+            .send_process_request(ask)
     }
 
     pub(crate) fn sender(&self, renderer: RendererId) -> Option<renderer::RendererSender> {
@@ -550,6 +575,18 @@ impl RenderProcessHosts {
                 };
                 self.shared_workers
                     .on_worker_gone(&mut pool, renderer, *worker);
+                self.prune_origin_agent_clusters();
+            }
+            RendererHostMsg::RequestFailed {
+                id,
+                owner: RequestOwner::Ui,
+                ..
+            } => {
+                let mut pool = WorkerHostPool {
+                    hosts: &mut self.hosts,
+                    shutting_down: self.shutting_down,
+                };
+                self.shared_workers.request_failed(&mut pool, renderer, *id);
                 self.prune_origin_agent_clusters();
             }
             RendererHostMsg::RendererGone => {
@@ -957,7 +994,9 @@ impl RenderProcessHosts {
 
     /// Routes a message from `renderer` (envelope `local_root`, payload `msg`).
     ///
-    /// Process-level messages (`msg.is_process_level()`) are delivered to all
+    /// `RendererGone`, `RequestFailed` and `NavigationCancellationWindowEnded`
+    /// go to every tab ([`Route::EveryTab`]).
+    /// Other process-level messages (`msg.is_process_level()`) are delivered to all
     /// distinct tabs on the renderer when `local_root` is `None`, active, or
     /// retired. Messages from a retired local root are silently dropped after
     /// sending any synchronous refusal (`msg.refusal()`). Any other unknown or
@@ -968,6 +1007,14 @@ impl RenderProcessHosts {
         local_root: Option<LocalFrameToken>,
         msg: &RendererHostMsg,
     ) -> Route {
+        if matches!(
+            msg,
+            RendererHostMsg::RendererGone
+                | RendererHostMsg::RequestFailed { .. }
+                | RendererHostMsg::NavigationCancellationWindowEnded { .. }
+        ) {
+            return Route::EveryTab;
+        }
         let Some(hosted) = self.hosts.get_mut(&renderer) else {
             return Route::Gone;
         };
@@ -1052,7 +1099,6 @@ mod tests {
         );
         for process_msg in [
             RendererHostMsg::RendererReady,
-            RendererHostMsg::RendererGone,
             RendererHostMsg::RevokeBlobUrl {
                 worker: None,
                 loader: 1,
@@ -1081,10 +1127,30 @@ mod tests {
         );
         assert_eq!(hosts.tabs_of(renderer), [tab]);
 
+        // Its going, its failure of the browser's request, and the end
+        // of the task that asked for its navigations: every tab's,
+        // however bound.
+        let failed = RendererHostMsg::RequestFailed {
+            id: 3,
+            owner: protocol::request::RequestOwner::Ui,
+            reason: protocol::request::RequestFailure::Dropped,
+        };
+        let ended = RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![4] };
+        for msg in [&RendererHostMsg::RendererGone, &failed, &ended] {
+            for bound in [None, Some(ROOT_A), Some(UNKNOWN)] {
+                assert_eq!(hosts.route(renderer, bound, msg), Route::EveryTab);
+            }
+        }
+
         assert!(hosts.release_local_root(&instance, ROOT_A).is_some());
         assert!(hosts.is_empty());
         assert_eq!(hosts.route(renderer, Some(ROOT_A), &title), Route::Gone);
         assert_eq!(hosts.tabs_of(renderer), []);
+        // A renderer let go of: its going still reaches every tab.
+        assert_eq!(
+            hosts.route(renderer, None, &RendererHostMsg::RendererGone),
+            Route::EveryTab
+        );
     }
 
     #[test]
@@ -1207,7 +1273,7 @@ mod tests {
         // `tabs_of` and `Route::Renderer` deduplicate `tab`, preserving order.
         assert_eq!(hosts.tabs_of(renderer), [tab, tab_other]);
         assert_eq!(
-            hosts.route(renderer, None, &RendererHostMsg::RendererGone),
+            hosts.route(renderer, None, &RendererHostMsg::RendererReady),
             Route::Renderer(vec![tab, tab_other])
         );
         assert_eq!(
@@ -1573,8 +1639,12 @@ mod tests {
 
         let gone_id = hosts.add_worker_host(detached());
         assert_eq!(
-            hosts.route(gone_id, None, &RendererHostMsg::RendererGone),
+            hosts.route(gone_id, None, &RendererHostMsg::RendererReady),
             Route::Renderer(Vec::new())
+        );
+        assert_eq!(
+            hosts.route(gone_id, None, &RendererHostMsg::RendererGone),
+            Route::EveryTab
         );
         hosts.handle_process_message(gone_id, &RendererHostMsg::RendererGone);
         assert!(hosts.is_empty());

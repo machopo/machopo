@@ -2276,14 +2276,34 @@ impl BrowserView {
                             {
                                 self.on_renderer_message_from(tab, renderer, &msg);
                                 self.forget_replaced_renderer(tab);
-                                // A child OOPIF renderer crashing leaves the main
-                                // tab alive; only forward `RendererGone` to
-                                // automation observers when the main frame crashed.
-                                if !matches!(msg, RendererHostMsg::RendererGone)
-                                    || self.crashed(tab)
-                                {
-                                    delivered.push((tab, msg.clone()));
-                                }
+                                delivered.push((tab, msg.clone()));
+                            }
+                        }
+                        delivered
+                    }
+                    Route::EveryTab => {
+                        self.hosts.handle_process_message(renderer, &msg);
+                        let tabs: Vec<TabId> = self
+                            .tabs
+                            .iter()
+                            .chain(&self.others)
+                            .map(WebContents::tab)
+                            .collect();
+                        let mut delivered = Vec::new();
+                        for tab in tabs {
+                            let hosted = self
+                                .contents(tab)
+                                .is_some_and(|contents| contents.has_renderer(renderer));
+                            self.on_renderer_message_from(tab, renderer, &msg);
+                            if !hosted {
+                                continue;
+                            }
+                            self.forget_replaced_renderer(tab);
+                            // A child OOPIF renderer crashing leaves the main
+                            // tab alive; only forward `RendererGone` to
+                            // automation observers when the main frame crashed.
+                            if !matches!(msg, RendererHostMsg::RendererGone) || self.crashed(tab) {
+                                delivered.push((tab, msg.clone()));
                             }
                         }
                         delivered

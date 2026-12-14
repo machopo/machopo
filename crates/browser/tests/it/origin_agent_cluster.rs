@@ -160,7 +160,7 @@ impl OacTab {
             } => {
                 if matches!(
                     self.hosts.route(renderer, local_root, &msg),
-                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
+                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_) | HostRoute::EveryTab
                 ) && self.contents.has_renderer(renderer)
                 {
                     self.contents.on_renderer_message_for_root(
@@ -714,6 +714,22 @@ window.addEventListener('message', (e) => {
                             );
                         }
                     }
+                }
+                HostRoute::EveryTab => {
+                    let mut peers = Peers::none();
+                    popup.on_renderer_message_for_root_with(
+                        &mut tab.hosts,
+                        &mut peers,
+                        renderer,
+                        local_root,
+                        &msg,
+                    );
+                    tab.contents.on_renderer_message_for_root(
+                        &mut tab.hosts,
+                        renderer,
+                        local_root,
+                        &msg,
+                    );
                 }
                 HostRoute::Retired | HostRoute::Bad(..) | HostRoute::Gone => {}
             },

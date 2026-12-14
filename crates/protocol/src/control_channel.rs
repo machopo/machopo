@@ -14,6 +14,7 @@ use ipc::endpoint::{Config, Link, SendError as LinkError};
 use crate::LocalFrameToken;
 use crate::message_name::Named;
 use crate::renderer::{RendererHostMsg, Routed};
+use crate::request::{ReplyWay, RequestFailure, RequestOwner};
 
 /// The channel's end, as a process's threads send by it.
 pub type ChannelLink = Link<ipc::platform::Channel>;
@@ -149,6 +150,24 @@ impl BrowserSender {
             Way::Local(sender) => sender.send(routed).map_err(|_| SendError::Gone),
             Way::Channel(link) => send_over_in_lane(link, to_browser::HOST, &routed, lane),
         }
+    }
+}
+
+/// A renderer answers the browser's requests by its sender
+/// (`protocol::request::Responder`), of the local root it is bound to; a
+/// request's failure goes the same way, and the browser's IO thread takes
+/// it whatever its local root (one already gone, or retired, too) to the
+/// thread that keeps the request (`owner`).
+impl ReplyWay for BrowserSender {
+    type Msg = RendererHostMsg;
+    type Route = RequestOwner;
+
+    fn send_reply(&self, _owner: RequestOwner, msg: RendererHostMsg) -> Result<(), SendError> {
+        self.send(msg)
+    }
+
+    fn request_failed(id: u64, owner: RequestOwner, reason: RequestFailure) -> RendererHostMsg {
+        RendererHostMsg::RequestFailed { id, owner, reason }
     }
 }
 

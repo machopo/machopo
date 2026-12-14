@@ -111,6 +111,14 @@ impl FakeRenderer {
         self.settle();
     }
 
+    /// The browser goes back an entry in the tab's history: whether it
+    /// had one to go to.
+    pub fn go_back(&mut self) -> bool {
+        let went = self.web_contents.go_back(&mut self.hosts);
+        self.settle();
+        went
+    }
+
     /// The renderer goes, as one whose channel is over.
     pub fn gone(&mut self) {
         self.web_contents.deliver_renderer_gone(&mut self.hosts);
@@ -207,7 +215,7 @@ impl FakeRenderer {
                 local_root,
                 msg,
             } => match hosts.route(renderer, local_root, &msg) {
-                Route::LocalRoot { .. } | Route::Renderer(_) => {
+                Route::LocalRoot { .. } | Route::Renderer(_) | Route::EveryTab => {
                     if web_contents.has_renderer(renderer) {
                         let was_crashed = web_contents.is_crashed();
                         web_contents.on_renderer_message_from(hosts, renderer, &msg);

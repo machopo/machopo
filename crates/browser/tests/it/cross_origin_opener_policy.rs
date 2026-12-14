@@ -80,6 +80,14 @@ fn hand_on(
             let ids = match hosts.route(renderer, local_root, &msg) {
                 Route::LocalRoot { tab, .. } => vec![tab],
                 Route::Renderer(ids) => ids,
+                // Every tab, as the shell has it: one may wait on a
+                // renderer it has no frame in.
+                Route::EveryTab => {
+                    for contents in tabs.iter_mut() {
+                        contents.on_renderer_message_for_root(hosts, renderer, local_root, &msg);
+                    }
+                    return;
+                }
                 _ => Vec::new(),
             };
             for id in ids {

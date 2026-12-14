@@ -24,7 +24,7 @@ use protocol::renderer::{
     CompositorMsg, FrameLoadType, FrameReplicationState, HistoryEntryParams, NavigationLoad,
     RendererHostMsg, RendererMsg, Routed, VisualProperties,
 };
-use protocol::request::{RequestRoute, Responder};
+use protocol::request::{RequestIds, RequestOwner, RequestRoute, Responder};
 use protocol::viz::{
     BeginFrameArgs, CompositorFrameSinkMsg, CompositorFrameSinkSender, ContextLostObserver,
     ContextProvider, EmbedToken, FrameSinkId, InvalidFrameSinkMsg, ToSink, VizMsg,
@@ -420,6 +420,8 @@ pub struct RendererHandle {
     /// a DevTools command before the first commit can materialize a JS engine
     /// in the renderer, locking it to `ScriptEngineKind::JavaScript`.
     devtools_commanded: Arc<AtomicBool>,
+    /// The numbers of the browser's requests of this renderer (its host's).
+    request_ids: Arc<RequestIds>,
 }
 
 impl RendererHandle {
@@ -439,11 +441,22 @@ impl RendererHandle {
         self.to_renderer.clone()
     }
 
+    /// The number of the browser's next request of this renderer.
+    pub(crate) fn next_request_id(&self) -> u64 {
+        self.request_ids.next()
+    }
+
     pub fn send(&self, msg: RendererMsg) {
         if matches!(msg, RendererMsg::DevToolsMessage { .. }) {
             self.devtools_commanded.store(true, Ordering::Relaxed);
         }
         log_unsent(self.to_renderer.send(Some(self.local_root), msg), "message");
+    }
+
+    /// Sends `msg`, a request the browser waits on: why it wasn't sent
+    /// (gone, or refused by the channel) is the request's failure.
+    pub(crate) fn try_send(&self, msg: RendererMsg) -> Result<(), SendError> {
+        self.to_renderer.send(Some(self.local_root), msg)
     }
 
     /// `WidgetInputHandler::DispatchEvent`: input goes to the renderer's
@@ -515,6 +528,7 @@ impl RendererHandle {
                 to_compositor,
                 file_access: Arc::new(AtomicBool::new(false)),
                 devtools_commanded: Arc::new(AtomicBool::new(false)),
+                request_ids: Arc::default(),
             },
             from_browser,
         )
@@ -531,16 +545,19 @@ impl RendererHandle {
     }
 
     /// Sends navigation `navigation_id`'s commit for `frame`
-    /// (`RenderFrameHostImpl::CommitNavigation`), returning a [`LoadCompleter`]
-    /// for its body completion.
+    /// (`RenderFrameHostImpl::CommitNavigation`), the browser's request
+    /// `browser_request_id` of the renderer, returning a [`LoadCompleter`]
+    /// for its body completion; or why it wasn't sent, which is the
+    /// commit's failure.
     pub(crate) fn commit_navigation(
         &self,
         frame: LocalFrameToken,
         params: CommitParams,
         navigation_id: u64,
+        browser_request_id: u64,
         document: CommittedDocument,
         loader: u64,
-    ) -> LoadCompleter {
+    ) -> Result<LoadCompleter, SendError> {
         let completer = LoadCompleter {
             to_renderer: self.to_renderer.clone(),
             local_root: self.local_root,
@@ -553,35 +570,39 @@ impl RendererHandle {
             .initiator
             .filter(|(renderer, _)| *renderer == self.id() && document.url == "about:blank")
             .map(|(_, frame)| frame);
-        self.send(RendererMsg::CommitNavigation {
-            frame,
-            loader,
-            navigation_id,
-            begin_id: params.begin_id,
-            url: document.url,
-            error_page: document.error_page,
-            mime_type: document.mime_type,
-            charset: document.charset,
-            content_language: document.content_language,
-            body: document.body.into(),
-            body_pipe: document.body_pipe,
-            history: params.history,
-            navigation_start: params.navigation_start,
-            loaded: document.loaded.map(Box::new),
-            navigation_type: params.navigation_type,
-            paint_holding: params.paint_holding,
-            sandbox_flags: params.sandbox_flags,
-            script_engine: params.script_engine,
-            frame_name: params.frame_name,
-            cross_origin_isolated: params.cross_origin_isolated,
-            is_secure_context: params.is_secure_context,
-            origin_agent_cluster: params.origin_agent_cluster,
-            origin_source,
-            referrer: document.referrer,
-            referrer_policy: document.policy_container.referrer_policy,
-            permissions_policy: params.permissions_policy,
-        });
-        completer
+        let sent = self.to_renderer.send(
+            Some(self.local_root),
+            RendererMsg::CommitNavigation {
+                frame,
+                loader,
+                navigation_id,
+                browser_request_id,
+                begin_id: params.begin_id,
+                url: document.url,
+                error_page: document.error_page,
+                mime_type: document.mime_type,
+                charset: document.charset,
+                content_language: document.content_language,
+                body: document.body.into(),
+                body_pipe: document.body_pipe,
+                history: params.history,
+                navigation_start: params.navigation_start,
+                loaded: document.loaded.map(Box::new),
+                navigation_type: params.navigation_type,
+                paint_holding: params.paint_holding,
+                sandbox_flags: params.sandbox_flags,
+                script_engine: params.script_engine,
+                frame_name: params.frame_name,
+                cross_origin_isolated: params.cross_origin_isolated,
+                is_secure_context: params.is_secure_context,
+                origin_agent_cluster: params.origin_agent_cluster,
+                origin_source,
+                referrer: document.referrer,
+                referrer_policy: document.policy_container.referrer_policy,
+                permissions_policy: params.permissions_policy,
+            },
+        );
+        sent.map(|()| completer)
     }
 }
 
@@ -595,6 +616,12 @@ pub struct RenderProcessHost {
     to_compositor: CompositorSender,
     file_access: Arc<AtomicBool>,
     devtools_commanded: Arc<AtomicBool>,
+    /// The numbers of the browser's requests of the renderer, from 1: one
+    /// count for every thread that asks it (the UI thread, its IO thread,
+    /// the port router, the IndexedDB thread), as the renderer's failure of
+    /// one names it by its number alone. Shared: those threads each hold
+    /// it, and number a request with one atomic step.
+    request_ids: Arc<RequestIds>,
     /// Told by Viz when the GPU is lost, while this is alive; it tells the
     /// renderer.
     _context_lost: Option<Arc<dyn ContextLostObserver>>,
@@ -1475,6 +1502,7 @@ impl RenderProcessHost {
         let host_broadcast_channels = broadcast_channels.clone();
         let file_access = Arc::new(AtomicBool::new(false));
         let devtools_commanded = Arc::new(AtomicBool::new(false));
+        let request_ids = Arc::new(RequestIds::default());
         let forwarding = Arc::new(AtomicU8::new(Forwarding::All as u8));
         let forward_cb: Arc<Mutex<Option<RendererMessageCallback>>> =
             Arc::new(Mutex::new(Some(on_message)));
@@ -1499,7 +1527,11 @@ impl RenderProcessHost {
         let host = |to_renderer: RendererSender| {
             let forwarding = forwarding.clone();
             let forward_cb = forward_cb.clone();
-            ports.renderer_started(RendererId(renderer_id), to_renderer.clone());
+            ports.renderer_started(
+                RendererId(renderer_id),
+                to_renderer.clone(),
+                request_ids.clone(),
+            );
             broadcast_channels.renderer_started(renderer_id, to_renderer.clone());
             live_renderers.register(renderer_id);
             IoThreadHost {
@@ -1517,15 +1549,18 @@ impl RenderProcessHost {
                 indexed_db,
                 idb_scopes: HashMap::new(),
                 to_renderer,
+                request_ids: request_ids.clone(),
                 fonts,
                 file_access: file_access.clone(),
                 loaders: loaders.clone(),
                 forward: Box::new(move |msg| {
-                    if Forwarding::passes(forwarding.load(Ordering::Acquire), &msg) {
-                        let cb = forward_cb.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(cb) = cb.as_ref() {
-                            cb(RendererId(renderer_id), msg);
-                        }
+                    // What passes is read under the lock `let_go` takes, so
+                    // nothing passed comes after the going it posts.
+                    let cb = forward_cb.lock().unwrap_or_else(PoisonError::into_inner);
+                    if Forwarding::passes(forwarding.load(Ordering::Acquire), &msg)
+                        && let Some(cb) = cb.as_ref()
+                    {
+                        cb(RendererId(renderer_id), msg);
                     }
                 }),
                 loads: loads.clone(),
@@ -1663,6 +1698,7 @@ impl RenderProcessHost {
             to_compositor,
             file_access,
             devtools_commanded,
+            request_ids,
             _context_lost: context_lost,
             renderer_thread,
             io_thread,
@@ -1772,6 +1808,7 @@ impl RenderProcessHost {
             to_compositor: self.to_compositor.clone(),
             file_access: self.file_access.clone(),
             devtools_commanded: self.devtools_commanded.clone(),
+            request_ids: self.request_ids.clone(),
         }
     }
 
@@ -1792,6 +1829,18 @@ impl RenderProcessHost {
     /// Sends a process-level message (`local_root: None`) to the renderer.
     pub(crate) fn send_process(&self, msg: RendererMsg) {
         log_unsent(self.to_renderer.send(None, msg), "process message");
+    }
+
+    /// Sends `ask(id)`, a request of the renderer's whole process numbered
+    /// `id`, its next: the number, or why it wasn't sent (gone, or refused
+    /// by the channel), which is the request's failure.
+    pub(crate) fn send_process_request(
+        &self,
+        ask: impl FnOnce(u64) -> RendererMsg,
+    ) -> Result<u64, SendError> {
+        let id = self.request_ids.next();
+        self.to_renderer.send(None, ask(id))?;
+        Ok(id)
     }
 
     /// Clones the non-blocking [`RendererSender`] for this host.
@@ -1858,6 +1907,31 @@ impl RenderProcessHost {
     }
 
     /// Drops this host's IO-thread forward callback once the host itself ends.
+    /// No tab uses the renderer any more: nothing it says is forwarded
+    /// from here on, and the tabs hear it gone now (`RendererGone`), as what
+    /// one may still wait on it for (a navigation it began of another tab's
+    /// frame, which waits for its task to end) it won't be told. Under the
+    /// forwarding's lock, so whatever its IO thread forwards comes before.
+    /// A renderer gone already (one ended after it crashed) is heard gone
+    /// twice, which the second time finds nothing to do.
+    fn let_go(&self) {
+        let forward = self
+            .clear_forward
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.forwarding
+            .store(Forwarding::Nothing as u8, Ordering::Release);
+        if let Some(forward) = forward.as_ref() {
+            forward(
+                self.id(),
+                Ok(Routed {
+                    local_root: None,
+                    msg: RendererHostMsg::RendererGone,
+                }),
+            );
+        }
+    }
+
     fn clear_forward(&self) {
         *self
             .clear_forward
@@ -2145,8 +2219,7 @@ impl RenderProcessHost {
     /// browser.
     pub fn abandon(mut self) {
         self.gone = true;
-        self.forwarding
-            .store(Forwarding::Nothing as u8, Ordering::Release);
+        self.let_go();
         self.renderer_thread.take();
         self.io_thread.take();
         // A process is ended, not left: nothing waits for one that is
@@ -2163,8 +2236,7 @@ impl RenderProcessHost {
     /// [`UNLOAD_TIMEOUT`] before it is ended, without the tab waiting.
     pub(crate) fn unload(mut self) {
         self.gone = true;
-        self.forwarding
-            .store(Forwarding::Nothing as u8, Ordering::Release);
+        self.let_go();
         self.send_process(RendererMsg::Unload);
         if self.detached.is_some() {
             // Nothing at the other end to wait for.
@@ -2988,6 +3060,8 @@ struct IoThreadHost {
     /// workers), enforcing loader affinity and independent unload cleanup.
     idb_scopes: HashMap<IdbScopeKey, (u64, ::indexed_db::ClientId)>,
     to_renderer: RendererSender,
+    /// The numbers of the browser's requests of the renderer (its host's).
+    request_ids: Arc<RequestIds>,
     /// What answers the renderer's questions of the system's fonts, if it
     /// was given them.
     fonts: Option<&'static FontDataService>,
@@ -3167,9 +3241,34 @@ impl IoThreadHost {
                     router.release_done_with_blobs(renderer, port, resolved_pending)
                 });
             }
-            // Of whatever port: the telling's number says what it answers.
-            RendererHostMsg::PortLaneLeft { serial, .. } => {
-                return self.route_port(|router| router.lane_left(renderer, serial));
+            // Of whatever port: the request's number says what it answers.
+            RendererHostMsg::PortLaneLeft {
+                browser_request_id, ..
+            } => {
+                return self.route_port(|router| router.lane_left(renderer, browser_request_id));
+            }
+            // The renderer's failure of one of the browser's requests, of
+            // whatever local root (one gone since too): to the thread that
+            // keeps the request, which finds it by its number.
+            RendererHostMsg::RequestFailed { id, owner, reason } => {
+                tracing::debug!(
+                    id,
+                    ?owner,
+                    ?reason,
+                    "a renderer failed the browser's request"
+                );
+                return match owner {
+                    RequestOwner::Ports => {
+                        self.route_port(|router| router.request_failed(renderer, id));
+                    }
+                    RequestOwner::IndexedDb => {
+                        self.indexed_db.request_failed(self.renderer_id, id);
+                    }
+                    RequestOwner::Ui => self.forward_on(Routed {
+                        local_root: None,
+                        msg: RendererHostMsg::RequestFailed { id, owner, reason },
+                    }),
+                };
             }
             RendererHostMsg::ClosePort { port } => {
                 return self.route_port(|router| router.close(renderer, port));
@@ -3850,6 +3949,7 @@ impl IoThreadHost {
                 worker,
                 scope_id,
                 self.to_renderer.clone(),
+                self.request_ids.clone(),
             ) else {
                 crate::indexed_db::IndexedDbHost::abort_stale_request(&request, answer);
                 return;
@@ -5134,6 +5234,75 @@ pub(crate) mod tests {
         );
     }
 
+    /// A `versionchange` the renderer fails reaches IndexedDB by the IO
+    /// thread, which keeps it: the connection counts as closed, and the
+    /// `open` that waited on it goes on to its upgrade.
+    #[test]
+    fn the_io_thread_gives_indexed_db_its_failures() {
+        use protocol::indexed_db::{IdbClientEvent, IdbHostRequest, IdbSource, IdbString};
+        use protocol::request::{RequestFailure, RequestOwner};
+
+        let (mut host, forwarded, renderer) = io_thread_host();
+        let wait_event = |want: &dyn Fn(&IdbClientEvent) -> bool| -> IdbClientEvent {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                for (_, msg) in renderer.drain_browser_messages_for_testing() {
+                    if let RendererMsg::IndexedDb { event, .. } = msg
+                        && want(&event)
+                    {
+                        return event;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for an IndexedDB event"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let source = IdbSource::Document {
+            loader: 1,
+            scope_id: 9,
+        };
+        let open = |request_id, version| {
+            routed(RendererHostMsg::IndexedDb(IdbHostRequest::Open {
+                source,
+                request_id,
+                name: IdbString::from_utf8("held"),
+                version: Some(version),
+            }))
+        };
+        host.on_message(open(1, 1));
+        let IdbClientEvent::UpgradeNeeded { transaction_id, .. } =
+            wait_event(&|event| matches!(event, IdbClientEvent::UpgradeNeeded { .. }))
+        else {
+            unreachable!()
+        };
+        host.on_message(routed(RendererHostMsg::IndexedDb(
+            IdbHostRequest::CommitTransaction {
+                source,
+                transaction_id,
+            },
+        )));
+        wait_event(&|event| matches!(event, IdbClientEvent::OpenSuccess { .. }));
+
+        host.on_message(open(2, 2));
+        let IdbClientEvent::VersionChange {
+            browser_request_id, ..
+        } = wait_event(&|event| matches!(event, IdbClientEvent::VersionChange { .. }))
+        else {
+            unreachable!()
+        };
+        host.on_message(routed(RendererHostMsg::RequestFailed {
+            id: browser_request_id,
+            owner: RequestOwner::IndexedDb,
+            reason: RequestFailure::Dropped,
+        }));
+        wait_event(&|event| matches!(event, IdbClientEvent::UpgradeNeeded { request_id: 2, .. }));
+        assert!(forwarded.try_recv().is_err());
+        host.indexed_db.close();
+    }
+
     #[test]
     fn indexed_db_scope_loader_mismatch_opaque_and_stale_loader() {
         use protocol::indexed_db::{IdbClientEvent, IdbHostRequest, IdbSource, IdbWireError};
@@ -6112,7 +6281,12 @@ pub(crate) mod tests {
     ) {
         let (to_renderer, _to_compositor, from_browser) = renderer::channel();
         let (forward, forwarded) = crossbeam_channel::unbounded();
-        ports.renderer_started(RendererId(renderer_id), to_renderer.clone());
+        let request_ids = Arc::new(RequestIds::default());
+        ports.renderer_started(
+            RendererId(renderer_id),
+            to_renderer.clone(),
+            request_ids.clone(),
+        );
         let network = NetworkContext::start(net::NetworkContextParams::default()).unwrap();
         let blobs = ::blob_storage::BlobStorageContext::new(network.runtime_handle());
         let live_renderers = crate::storage_partition::LiveRendererGate::default();
@@ -6143,6 +6317,7 @@ pub(crate) mod tests {
             indexed_db,
             idb_scopes: HashMap::new(),
             to_renderer,
+            request_ids,
             fonts: None,
             file_access: Arc::new(AtomicBool::new(false)),
             loaders: Arc::new(Mutex::new(loaders())),
@@ -6441,7 +6616,7 @@ pub(crate) mod tests {
         };
         begin(1).dropped();
         drop(begin(2));
-        assert_eq!(begin(3).commits(), RendererId(7));
+        begin(3).commits();
         let got = renderer.drain_browser_messages_for_testing();
         assert!(
             matches!(
@@ -6538,6 +6713,77 @@ pub(crate) mod tests {
             peer: id(8),
         }));
         assert!(two_forwarded.try_recv().is_err());
+    }
+
+    /// A renderer's failure of one of the browser's requests goes where
+    /// that request is kept, by its owner: the IO thread's port router's
+    /// and IndexedDB's stay here, and the UI thread's goes on, of no local
+    /// root, for every tab to look for.
+    #[test]
+    fn the_io_thread_keeps_the_failures_of_its_own_requests() {
+        use protocol::PortId;
+        use protocol::request::{RequestFailure, RequestOwner};
+        let ports = crate::port_router::PortRouting::default();
+        let (mut one, one_forwarded, one_renderer) = io_thread_host_of(1, ports.clone());
+        let (mut two, two_forwarded, two_renderer) = io_thread_host_of(2, ports.clone());
+        let id = |byte: u8| PortId([byte; 16]);
+        one.on_message(routed(RendererHostMsg::ExportPort {
+            port: id(2),
+            peer: id(1),
+        }));
+        assert!(ports.ships(RendererId(1), &[id(2)]));
+        assert!(ports.route(|router| router.arrived_at(RendererId(2), &[id(2)])));
+        let _ = one_renderer.drain_browser_messages_for_testing();
+        let _ = two_renderer.drain_browser_messages_for_testing();
+        // `two` gives its end back: `one`, which writes for it, is asked
+        // to stop, and fails that.
+        two.on_message(routed(RendererHostMsg::ReleasePort { port: id(2) }));
+        let asked = one_renderer.drain_browser_messages_for_testing();
+        let [
+            (
+                None,
+                RendererMsg::PortLane {
+                    port,
+                    lane: None,
+                    browser_request_id,
+                },
+            ),
+        ] = asked[..]
+        else {
+            panic!("one is told to stop: {asked:?}");
+        };
+        assert_eq!(port, id(1));
+        let failed = |owner| {
+            routed(RendererHostMsg::RequestFailed {
+                id: browser_request_id,
+                owner,
+                reason: RequestFailure::Dropped,
+            })
+        };
+        one.on_message(failed(RequestOwner::IndexedDb));
+        assert!(two_renderer.drain_browser_messages_for_testing().is_empty());
+        one.on_message(failed(RequestOwner::Ports));
+        let told = two_renderer.drain_browser_messages_for_testing();
+        assert!(
+            matches!(
+                told[..],
+                [(None, RendererMsg::PortReleased { port, .. })] if port == id(2)
+            ),
+            "{told:?}"
+        );
+        assert!(one_forwarded.try_recv().is_err());
+        assert!(two_forwarded.try_recv().is_err());
+        one.on_message(failed(RequestOwner::Ui));
+        assert!(matches!(
+            one_forwarded.try_recv(),
+            Ok(Ok(Routed {
+                local_root: None,
+                msg: RendererHostMsg::RequestFailed {
+                    owner: RequestOwner::Ui,
+                    ..
+                },
+            }))
+        ));
     }
 
     /// The host takes each message by its one way in, with no thread or
@@ -7055,6 +7301,46 @@ pub(crate) mod tests {
                 ..
             }))
         ));
+    }
+
+    /// A host the tabs let go of (unloaded once another renderer took its
+    /// frames, or abandoned once replaced) tells them its renderer went,
+    /// once and at once: what waits on it in a tab it has no frame in (a
+    /// navigation it began there) won't hear from it again.
+    #[test]
+    fn a_renderer_let_go_of_is_heard_gone_once() {
+        for unload in [true, false] {
+            let partition = crate::StoragePartition::new(
+                &crate::Profile::in_memory(),
+                crate::NetworkContextParams::default(),
+            )
+            .unwrap();
+            let (told, tab) = crossbeam_channel::unbounded();
+            let host = detached_in(
+                partition,
+                Box::new(move |renderer, msg| {
+                    let _ = told.send((renderer, msg));
+                }),
+            );
+            let id = RendererId(host.renderer_id);
+            let _ = tab.try_iter().count();
+            if unload {
+                host.unload();
+            } else {
+                host.abandon();
+            }
+            let gone: Vec<RendererId> = tab
+                .try_iter()
+                .filter_map(|(renderer, msg)| match msg {
+                    Ok(Routed {
+                        local_root: None,
+                        msg: RendererHostMsg::RendererGone,
+                    }) => Some(renderer),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(gone, [id], "unload: {unload}");
+        }
     }
 
     fn loader_of(top: Option<&str>) -> LoaderParams {

@@ -152,10 +152,12 @@ enum HostState {
         launch: Box<WorkerProcessLaunch>,
         is_data_url: bool,
     },
-    /// `CreateSharedWorker` has been sent to `renderer`; pending client ports
-    /// remain claimed in [`PortRouting`] until `SharedWorkerStarted`.
+    /// `CreateSharedWorker` has been sent to `renderer`, its request
+    /// `request`; pending client ports remain claimed in [`PortRouting`]
+    /// until `SharedWorkerStarted`.
     Starting {
         renderer: RendererId,
+        request: u64,
         pending: Vec<PendingClient>,
     },
     /// The worker compiled and evaluated its classic or module script and
@@ -552,10 +554,10 @@ impl SharedWorkerService {
             outside_origin.clone(),
             opaque,
         );
-        pool.send_process(
-            renderer,
+        let sent = pool.send_process_request(renderer, |browser_request_id| {
             RendererMsg::CreateSharedWorker(Box::new(SharedWorkerInit {
                 worker: token,
+                browser_request_id,
                 request_url,
                 url: final_url.into(),
                 name: host.name.clone(),
@@ -570,8 +572,18 @@ impl SharedWorkerService {
                 referrer_policy,
                 owner_referrer_policy: owner_params.policy_container.referrer_policy,
                 response_referrer_policy,
-            })),
-        );
+            }))
+        });
+        // Not sent (the renderer gone, or the channel refused the script):
+        // its clients are told it failed, as if the script had, at once
+        // (0 is no request's number: the counts start at 1).
+        let request = match sent {
+            Ok(request) => request,
+            Err(error) => {
+                tracing::warn!(?error, "a shared worker's start was not sent");
+                0
+            }
+        };
         self.workers.insert(
             token,
             SharedWorkerHost {
@@ -579,9 +591,16 @@ impl SharedWorkerService {
                 name: host.name,
                 options: host.options,
                 ports: host.ports,
-                state: HostState::Starting { renderer, pending },
+                state: HostState::Starting {
+                    renderer,
+                    request,
+                    pending,
+                },
             },
         );
+        if sent.is_err() {
+            self.on_script_failed(pool, renderer, token);
+        }
     }
 
     fn acquire_worker_process(
@@ -636,6 +655,7 @@ impl SharedWorkerService {
             HostState::Starting {
                 renderer: hosted,
                 pending,
+                ..
             } if *hosted == renderer => std::mem::take(pending),
             _ => return,
         };
@@ -677,6 +697,32 @@ impl SharedWorkerService {
             }
         }
         self.release_worker_ref(pool, renderer);
+    }
+
+    /// `renderer` won't answer its request `request`: a worker's start
+    /// (`CreateSharedWorker`) fails as if its script had
+    /// ([`Self::on_script_failed`]). A failure of another request, or of a
+    /// worker started since, is nothing.
+    pub(crate) fn request_failed(
+        &mut self,
+        pool: &mut WorkerHostPool<'_>,
+        renderer: RendererId,
+        request: u64,
+    ) {
+        let starting = self.workers.iter().find_map(|(&token, host)| {
+            matches!(
+                host.state,
+                HostState::Starting {
+                    renderer: hosted,
+                    request: asked,
+                    ..
+                } if hosted == renderer && asked == request
+            )
+            .then_some(token)
+        });
+        if let Some(token) = starting {
+            self.on_script_failed(pool, renderer, token);
+        }
     }
 
     /// Handles `RendererHostMsg::SharedWorkerGone` (`self.close()` inside the
@@ -962,6 +1008,7 @@ mod tests {
         TrustedParams,
     };
     use protocol::renderer::RendererHostMsg;
+    use protocol::request::{RequestFailure, RequestOwner};
     use protocol::{LocalFrameToken, PortId, TabId};
 
     use super::*;
@@ -1692,6 +1739,126 @@ mod tests {
                 .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == s4))
         );
 
+        p.close();
+    }
+
+    /// A worker's start its renderer fails (`CreateSharedWorker` let go
+    /// unanswered: its thread didn't start) fails as one whose script
+    /// did: every client waiting on it hears the error. Its renderer's
+    /// failure of another number, or another renderer's of its number,
+    /// is nothing; and once it failed, so is the same failure again.
+    #[test]
+    fn a_start_the_renderer_fails_fails_the_worker() {
+        let mut f = Fixture::new();
+        let p = f.partition.clone();
+        let (r1, root1, l1) = f.add_client(&p, "https://a.test/");
+        let (port1, _) = f.export_port(&p, r1, 1);
+        f.connect(
+            &p,
+            r1,
+            root1,
+            l1,
+            1,
+            "https://a.test/sw.js",
+            "ok",
+            false,
+            CredentialsMode::SameOrigin,
+            port1,
+        )
+        .unwrap();
+        let token = f.only_worker_token();
+        f.hosts.on_shared_worker_script_fetched(
+            token,
+            js_response("https://a.test/sw.js", "onconnect = () => {};", None),
+        );
+        let worker_r = f.hosts.shared_worker_renderer_for_testing(token).unwrap();
+        let request = f
+            .drain_messages(worker_r)
+            .into_iter()
+            .find_map(|m| match m {
+                RendererMsg::CreateSharedWorker(init) => Some(init.browser_request_id),
+                _ => None,
+            })
+            .expect("the worker is started");
+        let failed = |request| RendererHostMsg::RequestFailed {
+            id: request,
+            owner: RequestOwner::Ui,
+            reason: RequestFailure::Dropped,
+        };
+        f.hosts
+            .handle_process_message(worker_r, &failed(request + 1));
+        f.hosts.handle_process_message(r1, &failed(request));
+        assert_eq!(f.hosts.shared_worker_count(), 1);
+        assert!(
+            !f.drain_messages(r1)
+                .iter()
+                .any(|m| matches!(m, RendererMsg::SharedWorkerError { .. }))
+        );
+
+        f.hosts.handle_process_message(worker_r, &failed(request));
+        assert_eq!(f.hosts.shared_worker_count(), 0);
+        assert!(
+            f.drain_messages(r1)
+                .iter()
+                .any(|m| matches!(m, RendererMsg::SharedWorkerError { client_id: 1 }))
+        );
+        f.hosts.handle_process_message(worker_r, &failed(request));
+        assert!(f.drain_messages(r1).is_empty());
+        p.close();
+
+        // Two workers starting in two renderers by the same number (each
+        // renderer counts its own): the failure is of the one in the
+        // renderer that failed it, not of the one the map holds first.
+        let mut f = Fixture::new();
+        let p = f.partition.clone();
+        let mut started = Vec::new();
+        for (client_id, site) in [(1, "https://a.test"), (2, "https://b.test")] {
+            let (client, root, loader) = f.add_client(&p, &format!("{site}/"));
+            let (port, _) = f.export_port(&p, client, client_id);
+            let url = format!("{site}/sw.js");
+            f.connect(
+                &p,
+                client,
+                root,
+                loader,
+                u64::from(client_id),
+                &url,
+                "ok",
+                false,
+                CredentialsMode::SameOrigin,
+                port,
+            )
+            .unwrap();
+            let token = f
+                .hosts
+                .shared_worker_tokens_for_testing()
+                .into_iter()
+                .find(|token| !started.iter().any(|(had, _, _)| had == token))
+                .unwrap();
+            f.hosts
+                .on_shared_worker_script_fetched(token, js_response(&url, "", None));
+            let renderer = f.hosts.shared_worker_renderer_for_testing(token).unwrap();
+            let request = f
+                .drain_messages(renderer)
+                .into_iter()
+                .find_map(|m| match m {
+                    RendererMsg::CreateSharedWorker(init) => Some(init.browser_request_id),
+                    _ => None,
+                })
+                .expect("the worker is started");
+            started.push((token, renderer, request));
+        }
+        let [(_, a, a_request), (_, b, b_request)] = started[..] else {
+            unreachable!()
+        };
+        assert_ne!(a, b);
+        assert_eq!(a_request, b_request);
+        let held = f.hosts.shared_worker_tokens_for_testing();
+        let (first, second) = (held[0], held[1]);
+        let second_renderer = f.hosts.shared_worker_renderer_for_testing(second).unwrap();
+        f.hosts
+            .handle_process_message(second_renderer, &failed(a_request));
+        assert_eq!(f.hosts.shared_worker_tokens_for_testing(), [first]);
         p.close();
     }
 

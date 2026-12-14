@@ -80,7 +80,7 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
 - **換過去的順序**：先從 `protocol` 窮舉每一種請求和它的回答（`request_id` 之外用別的名字的也算：導覽、IndexedDB、WebSocket、blob 的讀、shared worker），列成表，再逐一換；每一種一個反面測試。表和每一種失敗時頁面看到什麼在「已決定的事項」第 8 條，今天的編號和失敗的路在 `details.md` 的「編號和已有的失敗的路」。分三小段：
   - 2a：型別、兩個方向各一個編號、模型和它的指紋、`test.py tla`；renderer 的同步呼叫（字型、cookie、storage、`window.open`、同步 XHR、worker 的同步載入）換過去。
   - 2b：renderer 非同步等的換過去，分三段（決定 9、10、11）：2b1 是統一的編號、`RequestFailed` 找到它的表、`Responder` 回答好幾則、載入（包括 worker 的）和導覽；2b2 是 blob、WebSocket、`SharedWorker` 的連線、`<select>` 的選單；2b3 是 IndexedDB，包括 transaction 的編號改成每個 client 各自的。
-  - 2c：Browser 等 renderer 的，和 Browser 裡的兩個回答。
+  - 2c：Browser 等 renderer 的，和 Browser 裡的兩個回答，分兩段（決定 12）：2c1 是 Browser 的編號、`RendererHostMsg::RequestFailed`、renderer 那一側的 `Responder`、`RendererGone` 送給每一個分頁，和導覽、port 交接、shared worker 啟動、IndexedDB 的 `versionchange`；2c2 是 visual state、idle frame、`HitTestAt`、貼上、WebDriver、CDP 和截圖的 `Reply`。
 - **模型**：`protocol` 的 `tla` 目錄裡的「請求和回答」：兩端、一條有上限的通道（會拒絕、會滿、會關）、回答的一方會丟掉、等的一方會放棄。不變式：每一個登記的請求最後恰好得到一個結果；放棄之後的回答不被交出；通道結束之後表是空的；Browser 的 UI 不等 renderer。每一個不變式同時是 debug build 的斷言。
 
 ### 第 3 段：期限和沒有回應
@@ -111,7 +111,7 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
 ### 分階段
 
 1. **送的結果**：決定 1。
-2. **請求和回答**：決定 2、7、8、9、10、11。先列出每一種請求（從 `protocol` 的訊息窮舉，不從情境），再逐一換過去；分成 2a、2b（2b1、2b2、2b3）、2c 三小段（「詳細設計」的第 2 段）。
+2. **請求和回答**：決定 2、7、8、9、10、11、12。先列出每一種請求（從 `protocol` 的訊息窮舉，不從情境），再逐一換過去；分成 2a、2b（2b1、2b2、2b3）、2c（2c1、2c2）三小段（「詳細設計」的第 2 段）。
 3. **期限和沒有回應**：決定 3、5、6。
 4. **預算表**：決定 4。和 2、3 互不相依。
 
@@ -226,6 +226,13 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
    - **三家都放在引擎的狀態裡**：Chromium 把 mojo 的回答 callback 放進 transaction 排著的 task，被丟掉時回錯誤（`CreateCallbackAbortOnDestruct`、`WrapCallbackWithDefaultInvokeIfNotRun`）；Firefox 的操作本身就是請求的 actor（`NormalTransactionOp : PBackgroundIDBRequestParent`）；WebKit 引擎的操作拿著抓著請求編號的閉包，被丟掉時不送東西（一般的 `Function`）。
    - **成本**：每個請求在收到時多 clone 一個 `RendererSender`、多一個幾十 bytes 的 struct（估計），回答時用掉、不多送訊息；被丟掉時多一則固定大小的 `RequestFailed`。和一次操作的 SQLite、序列化、跨 process 的訊息比可以忽略。`bench.py ipc` 沒有 IndexedDB 的 case：2b3 做完時用一次性的頁面（一個 transaction 寫 1 萬筆再讀回來）和 `main` 比一次，數字記在 `progress.md`。
    - 照決定 8、10 做、不另外選的：transaction 的編號取 renderer 的 `RequestIds`，引擎的 key 是 (client, transaction)；renderer 的 IndexedDB 的編號從外面給（和 `WebSocket` 一樣），送不出去時在本地失敗，`RequestFailed` 找到它的 context、做出那一種原本的失敗訊息（`UnknownError`）。同一張表在讀唯讀的 transaction 時遇到資料庫損壞，同一輪已經結束的 transaction 不會從 `tx_index` 拿掉（2b3 開始時讀程式發現），改 key 時一起修。
+
+12. **2c：Browser 的請求一個 renderer 一個計數，`RendererGone` 送給每一個分頁，發起導覽的 renderer 不在時放掉扣著的 commit，2c 分兩段**（2026-12-14，2c 開始時確認）。程式的清單是 2c 開始時子代理在 `0211`（`f5b96dda`）上逐處讀的（Browser 等 renderer 的 14 種、Browser 裡的兩個回答、各自的計數、renderer 那一側不回答的路），設計用到的自己核對過；三家是自己讀的原始碼（2026-12-14 的 main）。
+   - **一個 renderer 一個計數**：`RenderProcessHost` 建立一個 `RequestIds`（和 renderer 那一側同一個型別），Browser 裡送給這個 renderer 的各處共用（UI thread、IO thread、port router、IndexedDB 的 thread；`Arc`，因為這四條 thread 都要拿號，一個請求一次 `fetch_add`）。`RendererHostMsg::RequestFailed { id, owner, reason }` 的 `owner` 讓 IO thread 交給 UI、port router 或 IndexedDB 的 thread（和 renderer 那一側用 `worker` 轉一樣），UI thread 依序問每個分頁和 shared worker 服務（決定 9 的做法）；每一張表用 (renderer, 編號) 找，別的 renderer 的編號找不到就丟掉。今天各自的計數（hit test、貼上、visual state 的內部編號、port 的 `tellings`、WebDriver 自己的問題）改用它；導覽的 `navigation_id` 是導覽本身的編號，照舊，commit 和同文件的 traversal 另外帶請求的編號。不選整個 Browser 一個計數（WebKit 的 `AtomicObjectIdentifier`）：接線少一點，但每張表還是要對 renderer，全域不重複沒有多換到什麼，而且 renderer 從編號看得出別的網站做了多少請求。三家：Chromium 每個 interface endpoint 一個（`InterfaceEndpointClient::next_request_id_`），Firefox 每條 channel 一個（`MessageChannel::NextSeqno`），WebKit 整個 process 一個、表在每條 connection。
+   - **`RendererGone` 送給每一個分頁和 shared worker 服務**，各自看自己的表：今天只送給有 local root 在那個 renderer 上的分頁（`Hosted::tabs`），它在別的 frame、別的分頁開始的導覽永遠扣著。不選另外記「哪些分頁在等這個 renderer」：每一條加進、拿掉的路都要跟著改，漏一條就又是永遠等。三家都靠建立時本來就有的登記（Chromium 每個物件觀察它的 process、每條 pipe 的斷線處理；Firefox 的 actor 樹跟著 process 一起毀掉；WebKit 的 `WebProcessProxy` 記著用它的頁面），machopo 的對應是 `Hosted::local_roots`，不包含別的 renderer 開始的導覽。
+   - **發起導覽的 renderer 不在時，當成取消的時間窗結束，放掉扣著的 commit，導覽繼續**：時間窗只是讓開始它的 task 能取消它，那個 renderer 不在了就沒有人能取消。不選讓導覽取消：「renderer 開始的導覽跟著 renderer 走」說的是 frame 自己的 renderer，這裡被導覽的 frame 在別的、還活著的 renderer。Chromium 只在 commit 進同一個 `SiteInstanceGroup` 時才等時間窗（`RendererCancellationThrottle`），等的一定是 frame 自己的 renderer，它不在時 `NavigationClient` 斷線、取消導覽；別的 process 導覽這個 frame 走 proxy 的 `OpenURL`，沒有時間窗、不跟著發起者。Firefox 的導覽綁在被導覽的 frame 那個 process 的 `DocumentChannel`，別的 process 發起的經過 parent 轉給它，也不跟著發起者。WebKit 沒查。Chromium 的時間窗有 11 秒的期限（到了就繼續），決定 3 沒有列它，這裡不加。
+   - **2c 分兩段**：2c1 是機制和導覽這一側（Browser 的編號、`RendererHostMsg::RequestFailed`、renderer 那一側的 `Responder`、Browser 送請求的地方讀送的結果、`RendererGone` 送給每一個分頁、commit、時間窗、同文件的 traversal、port 交接、shared worker 啟動、IndexedDB 的 `versionchange`、轉址跟隨的核對、模型加上這個方向）；2c2 是 automation 和輸入這一側（visual state、idle frame、`HitTestAt`、貼上、WebDriver、CDP、截圖的 `Reply`；換 main frame 時 visual state 和 WebDriver 怎麼處理在 2c2 開始時列）。不選一段做完：14 種加上機制，量比 2b 的三段加起來還大。每段各自跑 mutation test，`test.py boundary` 和 `bench.py ipc` 在 2c 做完時跑。
+   - 照決定 2、8 做、不另外選的：renderer 收到 Browser 的請求時做一個 `Responder`（`BrowserSender` 實作 `ReplyWay`，`ReplyWay` 的路由跟著一般化，截圖的 `Reply` 在 2c2 也用它），`active_root` 找不到那些路丟掉就送失敗、不一個個補。commit 失敗照 `discard_speculative` 退回去；發起的 renderer 的 `Responder` 留到 commit 回答才 `forget`（今天送 commit 之前就 `forget`），失敗時告訴它 `NavigationDropped`。commit 和同文件的 traversal 的回答用 (renderer, 編號) 找（今天同一個分頁的任何 renderer 都能結束別的 frame 的 traversal）。`PortReleased` 加編號，`PortReleaseDone` 被拒時關掉那個 port。`CreateSharedWorker` 被拒或被丟掉時照 `on_script_failed`。`versionchange` 被丟掉時當成那個連線關了。
 
 ## 待決定
 

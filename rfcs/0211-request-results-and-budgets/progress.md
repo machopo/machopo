@@ -11,7 +11,8 @@
 | 第 2b1 段：編號、找到等的表、載入和導覽 | 完成 | 2026-12-14 |
 | 第 2b2 段：blob、WebSocket、`SharedWorker`、選單 | 完成 | 2026-12-14 |
 | 第 2b3 段：IndexedDB | 完成 | 2026-12-14 |
-| 第 2c 段：Browser 等 renderer 的 | 還沒開始 | |
+| 第 2c1 段：Browser 的編號、導覽、port、shared worker、`versionchange` | 完成 | 2026-12-14 |
+| 第 2c2 段：visual state、hit test、貼上、WebDriver、CDP、截圖 | 還沒開始 | |
 | 第 3 段：期限和沒有回應 | 還沒開始 | |
 | 第 4 段：預算表 | 還沒開始 | |
 
@@ -193,3 +194,46 @@
 - **靜態檢查**：`cargo fmt --check`，`indexed_db`、`protocol`、`dom`、`dom_api`、`renderer`、`browser`、`dom_js`、`shell` 的 clippy（`--all-targets -D warnings`）通過；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`、`tla` 和 `protocol_overview.py --check` 通過。
 - **第 2b 段做完時：`test.py boundary`（2026-12-14，Linux）**：65 個情境，63 個照預期，2 個非預期地通過。`indexeddb-transactions-in-two-sites` 是這一段修好的（兩個網站的 transaction 不再相撞），預期改成通過、註解跟著改；`long-window-name` 和第 2a 段時一樣（Browser 長了 116–122 MiB，上限 128 MiB；在 `425b131c` 上也通過），照當時的決定不改。`--explore 20`：20 個都照預期（5 個通過；15 個是 renderer 因為 `DetachUnknownFrame`、`SrcdocOfUnknownFrame` 被結束，和這套的種子預期的一樣）。
 - **第 2b 段做完時：`bench.py ipc --against 425b131c`（2026-12-14，Linux，AMD Ryzen AI 9 HX 370，接電源，每邊 3 次輪流）**：和 branch 開出來的地方比（`main` 之後有別的程式改動），中位數的比（現在 ÷ `425b131c`）`fetch-body` 1.02、`script` 1.00、`frame-round-trip` 1.02、`cookie-round-trip` 1.01、`post-message` 0.98，95% 區間都重疊：吞吐量和來回的時間不變。
+
+## 第 2c1 段：Browser 的編號、導覽、port、shared worker、`versionchange`
+
+### 做了什麼
+
+- **編號**：`RenderProcessHost` 建一個 `RequestIds`，送給那個 renderer 的 UI thread、IO thread、port router 和 IndexedDB 共用；port router 原本整個 router 一個的計數（`tellings`）改用它。`PortReleased`、`PortLane`、`CommitNavigation`、`CommitSameDocumentNavigation`、`SharedWorkerInit` 和 IndexedDB 的 `VersionChange` 帶 `browser_request_id`；`PortLaneLeft` 帶它回答的那一個。
+- **失敗**：`RendererHostMsg::RequestFailed { id, owner, reason }`，`RequestOwner` 是 `Ui`、`Ports`、`IndexedDb`。`ReplyWay` 的路由一般化（`type Route`），`BrowserSender` 實作它。IO thread 照 `owner` 交給 port router、IndexedDB，`Ui` 的轉給 UI thread（`local_root: None`）；新的 `Route::EveryTab` 交給每一個分頁和 shared worker 服務，各自用 (renderer, 編號) 找。
+- **`RendererGone` 送給每一個分頁**（`Route::EveryTab`；shell 的 `BrowserView`、headless 和多分頁的測試的 harness 跟著改）。分頁丟掉送給那個 renderer、還在等的同文件的 traversal；別的 renderer 開始、在等時間窗的導覽當成時間窗結束，繼續。`unload()`、`abandon()` 放掉的 host 補送一個 `RendererGone`：之後它說的不再轉，等它的不會再聽到它。
+- **commit**：frame tree 的 `committing` 記著 (renderer, 編號)。renderer 的 `Responder` 由 `DidCommitNavigation` 回答，被丟掉（local root 不在、被別的導覽取代）時 Browser 的 `commit_failed`：speculative 的照 `discard_speculative` 丟掉，在 frame 目前的 host 的拿掉那一筆、停止；發起的 renderer 收到 `NavigationDropped`。送不出去時走同一條路。
+- **同文件的 traversal**：`SentTraversal`（renderer、編號、導覽的編號），回答用 (renderer, 導覽的編號) 找（原本同一個分頁的任何 renderer 都能結束別的 frame 的）；失敗時不是 `Gone` 的重新載入那個 entry 的文件（和 `SameDocumentNavigationFailed` 一樣），`Gone` 的 `did_stop`。
+- **時間窗**：`NavigationCancellationWindowEnded` 不屬於哪一個 local root，每一個分頁都聽到（原本 Browser 轉給同一群的分頁）。
+- **port**：`PortReleased` 失敗（holder 沒交回）關掉那一端，另一端的 holder 收到 `PortClosed`；`PortLane`（叫 writer 停）失敗關掉 writer 自己那一端，它的另一端在路上，到了之後先收到交回的、再收到 `Closed`。
+- **shared worker**：`CreateSharedWorker` 失敗或送不出去時照 `on_script_failed`（renderer 那一側的 `StartAnswer`：腳本跑起來或失敗時回答，重複的啟動 `forget`）。
+- **IndexedDB 的 `versionchange`**：送之前用 (renderer, 編號) 記著它等的連線，renderer 的 `IdbEventAnswer`（`AdoptedIdbEvent.answer`）在 ack 時回答、被丟掉時送失敗；失敗時照 `close_connection`，等它的 `open` 往下走。
+- **renderer**：這幾種請求都做 `Responder`（`port_bridge`、`render_thread`、`documents`、`worker_thread`、`blob` 的 IndexedDB 事件），沒有那個 local root 的 commit 和 traversal 回失敗。轉址跟隨的核對：不跟轉址的路都已經取消（`take_root` 送 `CancelResource`）或是 `EventSource`（Browser 自己跟），`ReceivedRedirect` 加上 debug build 的斷言：還在表裡的請求的 local root 一定在。
+- **模型**：`Requests.tla` 描述兩個方向：等的一方有幾張表（`Tables`），失敗交給每一張（只有等那個編號的那一張會動），通道結束時告訴每一張。新的兩個 mutation（失敗只交給別的表、結束只告訴一張）都找得到反例。
+- **`let _` 的舊債**少 13 個：`documents.rs` 51→46、`worker_thread.rs` 17→9。
+
+### 和第 2c1 段開始時說的不同
+
+- 時間窗的結束不再屬於發起的 local root：原本那個 local root 在時間窗的 task 跑之前就不在時（例如 iframe 導覽最上層之後，Browser 拿掉它的 local root 的訊息先到），結束不會送，被導覽的 frame 扣到那個 renderer 不在為止。決定 12 只說到發起的 renderer 不在的情況。
+- `PortLane` 也帶編號（決定 12 只寫了 `PortReleased`）：叫 writer 停的那一則沒回答時，交回的訊息也一樣永遠等。
+- `unload()`、`abandon()` 補送 `RendererGone`（決定 12 沒寫到）：放掉的 host 之後不轉它的訊息，原本靠它的通道結束告訴等的一方的，聽不到了。
+- main frame 的 commit 失敗時沒有回到原本的文件：main frame 沒有 speculative 的 host，換 renderer 在送 commit 之前就做了。記在 `docs/limitations.md`。
+
+### 已知、留著的
+
+- Browser 送不出去的三處（commit、traversal、shared worker 的啟動）和 `take_failed_commit` 比 renderer 只靠審查，記在 `docs/test-gaps.md`（新的一列）。port 的兩種和 `versionchange` 是固定大小的訊息，renderer 不在時由它不在的那條路收尾，沒有送不出去的那一支。
+
+### 做過的檢查
+
+- **Mutation test（2026-12-14，Linux，28/28 抓到）**：spec 是這個資料夾的 `mutate-2c1.toml`。
+  - `browser` 的 IO thread（3）：port、IndexedDB 的失敗不交給它們，UI 的不轉；host（1）：放掉的不補 `RendererGone`。
+  - port router（4）：holder 的 `PortReleased` 不等、holder 的失敗什麼都不關、別的編號也關、writer 的失敗關掉在路上的那一端。
+  - shared worker（2）：失敗不交給服務、別的 renderer 的失敗讓啟動失敗；IndexedDB（3）：`versionchange` 不等、ack 之後還在等、失敗不關連線。
+  - 導覽（7）：時間窗的結束只交給有 frame 在那個 renderer 上的分頁、commit 不記編號、失敗的 commit 不告訴發起的 renderer、失敗不交給分頁、renderer 不在時不結束時間窗、traversal 收任何編號的回答、被拒的 traversal 丟掉不載入。
+  - `shell`（1）：`EveryTab` 只交給有 frame 在那個 renderer 上的分頁。
+  - `renderer`（6）、`dom_api`（1）：沒有那個 local root 的 commit 不說失敗就放掉、shared worker 的啟動以失敗回答、跑著的 worker 的第二次啟動失敗、沒有東西交回的交回不說失敗就放掉、ack 過的 `versionchange` 失敗、沒有 local root 時不送時間窗的結束；`dom_api` 的 ack 不回答。
+  - 先列了 29 個。第一次跑時 IO thread 交給 IndexedDB 的那個沒抓到（測試只看 port），補了經過 IO thread 打開資料庫、失敗讓等著的 `open` 往下走的測試。整套跑時 3 個沒抓到：shared worker 不比 renderer 的那個，`on_script_failed` 自己比 renderer，只有兩個 renderer 的啟動同號時才看得出來（每個 renderer 自己數，都從 1 開始），補了兩個網站的 worker 同號、讓 map 裡排第二的那個失敗的測試；shell 的那個，`browser_view::` 沒有分頁在等別的 renderer，改跑 opener 導覽跨網站的 popup 的測試（`site_per_process::oopif_popup`）；renderer 不在時結束每一個時間窗的那個是等價的：`cancellation_windows_ended` 用 (renderer, 編號) 再找一次，別的 renderer 的找不到，同號的找到的也是自己的，從 spec 拿掉。
+- **模型（2026-12-14）**：`python3 scripts/test.py tla --crate protocol` 的 42 列都照預期；三種大小的 `none` 各是 878、28,369、1,658 個 distinct state。新的兩個 mutation（失敗只交給別的表、結束只告訴一張）都找到 `NoWaitForNothing` 的反例。
+- **新的測試**：`browser` 的 IO thread 照 `owner` 交出失敗（port、UI；IndexedDB 的經過 IO thread 打開資料庫）、放掉的 host 聽到一次不在、port router 的失敗關掉等著的那一端（holder 和 writer）、shared worker 的啟動失敗（兩個 renderer 同號時是失敗的那一個的）、`versionchange` 失敗時關掉連線、發起的 renderer 不在時導覽不再等、`EveryTab` 的路由；`browser` 的 `request_results`（3 個：renderer 開始的和 Browser 開始的 commit 失敗時退回、traversal 失敗時載入它的 entry）；`renderer` 的沒有那個 local root 的 commit 失敗、時間窗的結束不看 local root、shared worker 的啟動回答一次、`versionchange` 帶著它的回答、`port_bridge` 的失敗；`dom_js` 的 `versionchange` 由 ack 回答。多分頁的測試的 harness 照 shell 把 `EveryTab` 交給每一個分頁；shell 的 `EveryTab` 把 `RendererGone` 以外的也交給有 frame 在上面的分頁的觀察者（`browser_view::a_pages_navigation_shows_in_the_address_field_once_it_commits` 等的是時間窗的結束）。
+- **測試（2026-12-14，Linux）**：`cargo test -p protocol -p dom_api -p browser -p renderer -p dom_js -p shell` 通過：`protocol` 72、19；`dom_api` 65、265；`browser` 的 lib 213 個、`it` 382 個；`renderer` 的 lib 252 個；`dom_js` 10、911（1 個 ignored）、1；`shell` 117、14、1041、6 個（情境跳過）。
+- **靜態檢查**：`cargo fmt --check`，`protocol`、`dom_api`、`browser`、`renderer`、`dom_js`、`shell` 的 clippy（`--all-targets -D warnings`）通過；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`、`tla` 和 `protocol_overview.py --check` 通過。`test.py boundary` 和 `bench.py ipc` 照決定 12 在 2c 做完（2c2 之後）時跑。

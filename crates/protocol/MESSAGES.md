@@ -10,7 +10,7 @@
 | --- | --- | ---: | ---: | ---: |
 | `RendererMsg` | Browser -> Renderer | 72 | 41 | 33 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 86 | 51 | 36 |
+| `RendererHostMsg` | Renderer -> Browser | 87 | 52 | 36 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 7 |
@@ -204,6 +204,7 @@
 | `DevToolsSessionState` | `legacy-unbounded` | — | devtools-session | devtools-session |
 | `SynchronizeChildVisualProperties` | `fixed` | — | — | — |
 | `RendererGone` | `fixed` | — | — | — |
+| `RequestFailed` | `fixed` | for any RendererMsg request, in its answer's place | — | renderer-scope |
 
 ## `CompositorFrameSinkMsg`（Compositor -> Viz）
 

@@ -204,7 +204,7 @@ impl OopifTab {
                 local_root,
                 msg,
             } => match self.hosts.route(renderer, local_root, &msg) {
-                HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
+                HostRoute::LocalRoot { .. } | HostRoute::Renderer(_) | HostRoute::EveryTab
                     if self.contents.has_renderer(renderer) =>
                 {
                     self.contents.on_renderer_message_for_root(
@@ -297,7 +297,7 @@ fn wait_loaded(tab: &mut TestTab, rx: &Receiver<ContentsEvent>) {
             } => {
                 if matches!(
                     tab.hosts.route(renderer, local_root, &msg),
-                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
+                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_) | HostRoute::EveryTab
                 ) {
                     tab.contents
                         .on_renderer_message_from(&mut tab.hosts, renderer, &msg);
@@ -1207,7 +1207,7 @@ fn speculative_child_crash_leaves_current_document_intact() {
                 }
                 if matches!(
                     tab.hosts.route(renderer, local_root, &msg),
-                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
+                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_) | HostRoute::EveryTab
                 ) && tab.contents.has_renderer(renderer)
                 {
                     tab.contents
@@ -2073,7 +2073,7 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
                     local_root,
                     msg,
                 } => match hosts.route(renderer, local_root, &msg) {
-                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
+                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_) | HostRoute::EveryTab
                         if contents.has_renderer(renderer) =>
                     {
                         contents.on_renderer_message_from(hosts, renderer, &msg);
@@ -2632,7 +2632,9 @@ fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
                         local_root,
                         msg,
                     } => match hosts.route(renderer, local_root, &msg) {
-                        HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
+                        HostRoute::LocalRoot { .. }
+                        | HostRoute::Renderer(_)
+                        | HostRoute::EveryTab
                             if contents.has_renderer(renderer) =>
                         {
                             contents

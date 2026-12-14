@@ -31,7 +31,7 @@ use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{
     CursorType, MenuItem, MenuItemKind, PopupMenu, PopupMenuResult, RendererHostMsg,
 };
-use protocol::request::RequestFailure;
+use protocol::request::{RequestFailure, Responder};
 use protocol::{DevToolsFrameToken, LocalFrameToken};
 use url::Url;
 
@@ -169,6 +169,10 @@ pub(super) struct ChildDocument<'a> {
 /// DevTools), and what the browser hears it committed
 /// (`DidCommitNavigation`: its token, the navigation and its URL).
 pub(super) struct ChildCommit<'a> {
+    /// What answers the browser's commit: the frame's
+    /// `DidCommitNavigation`; let go of unanswered (the commit was
+    /// dropped), the browser hears the request failed.
+    pub(super) answer: Responder<BrowserSender>,
     pub(super) time_origin: f64,
     pub(super) timing: crate::navigation_timing::NavigationTiming,
     pub(super) content_language: Option<&'a str>,
@@ -458,6 +462,7 @@ impl ActiveRoot<'_> {
         referrer: &str,
         referrer_policy: protocol::network::ReferrerPolicy,
         permissions_policy: &protocol::permissions_policy::WirePermissionsPolicy,
+        answer: Responder<BrowserSender>,
     ) {
         let _span = trace_event::info_event!("commit_navigation", %url);
         let document_id = crate::frame_view::next_document_id();
@@ -682,18 +687,11 @@ impl ActiveRoot<'_> {
         );
         self.request_main_frame();
         if let Some(frame) = self.root.render_frames.top_local_token() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self
-                .root
-                .to_browser
-                .send(RendererHostMsg::DidCommitNavigation {
-                    frame,
-                    navigation_id,
-                    url: reported_url,
-                });
+            answer.respond(|_| RendererHostMsg::DidCommitNavigation {
+                frame,
+                navigation_id,
+                url: reported_url,
+            });
         }
         self.set_cursor(CursorType::Pointer);
         if self.root.is_main_frame {
@@ -1415,7 +1413,12 @@ impl ActiveRoot<'_> {
     /// document (`ScriptEngine::traverse_within_document`: its URL, state
     /// and mode; `popstate` now, `hashchange` in a task), which scrolls
     /// to the fragment unless the mode is manual. If the frame shows
-    /// another document by now, the browser loads the entry.
+    /// another document by now, the browser loads the entry. `answer`
+    /// answers the browser's request: it committed, or it didn't.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the traversal's parts, with what answers it"
+    )]
     pub(super) fn commit_same_document_traversal(
         &mut self,
         token: LocalFrameToken,
@@ -1424,6 +1427,7 @@ impl ActiveRoot<'_> {
         url: &str,
         history: protocol::renderer::HistoryEntryParams,
         history_state: Option<dom::StoredSerializedValue>,
+        answer: Responder<BrowserSender>,
     ) {
         let frame = self.frame_of_token(token).filter(|frame| {
             self.doc(*frame)
@@ -1436,14 +1440,7 @@ impl ActiveRoot<'_> {
             self.engine.as_mut(),
             self.page.page_id,
         ) else {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self
-                .root
-                .to_browser
-                .send(RendererHostMsg::SameDocumentNavigationFailed { navigation_id });
+            answer.respond(|_| RendererHostMsg::SameDocumentNavigationFailed { navigation_id });
             return;
         };
         // As the browser says: the new entries of the renderer's own it
@@ -1458,14 +1455,10 @@ impl ActiveRoot<'_> {
         );
         // The browser hears it committed before `popstate` fires, as
         // Blink tells it: a navigation a handler asks for comes after.
-        let to_browser = &self.root.to_browser;
+        let mut answer = Some(answer);
         let mut committed = || {
-            if let Some(token) = token {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = to_browser.send(RendererHostMsg::DidCommitSameDocumentNavigation {
+            if let (Some(token), Some(answer)) = (token, answer.take()) {
+                answer.respond(|_| RendererHostMsg::DidCommitSameDocumentNavigation {
                     frame: token,
                     url: new_url.as_str().into(),
                     replace: false,
@@ -1483,14 +1476,9 @@ impl ActiveRoot<'_> {
             history.manual_scroll_restoration,
             &mut committed,
         ) {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self
-                .root
-                .to_browser
-                .send(RendererHostMsg::SameDocumentNavigationFailed { navigation_id });
+            if let Some(answer) = answer {
+                answer.respond(|_| RendererHostMsg::SameDocumentNavigationFailed { navigation_id });
+            }
             return;
         }
         self.request_next_frame_if_dom_changed();
@@ -1937,19 +1925,17 @@ impl ActiveRoot<'_> {
         // as it made this one (`create_window`): what the renderer had of
         // them is let go of after the task (`forget_gone_frames`).
         self.request_main_frame();
-        // The browser hears of it before of the frames it makes.
+        // The browser hears of it before of the frames it makes: the
+        // answer to its commit.
         if let Some(navigation) = navigation {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self
-                .root
-                .to_browser
-                .send(RendererHostMsg::DidCommitNavigation {
-                    frame: navigation.token,
-                    navigation_id: navigation.navigation_id,
-                    url: navigation.url,
+            let (frame, navigation_id, url) =
+                (navigation.token, navigation.navigation_id, navigation.url);
+            navigation
+                .answer
+                .respond(|_| RendererHostMsg::DidCommitNavigation {
+                    frame,
+                    navigation_id,
+                    url,
                 });
         }
         self.start_body(frame, start);
@@ -6335,10 +6321,7 @@ impl RendererFrameClient {
     /// asked for after it (which takes its place) committing first.
     fn end_cancellation_window_after_task(&self, id: u64) {
         self.scheduler
-            .post_internal(InternalTask::NavigationCancellationWindowEnded(
-                self.local_root,
-                id,
-            ));
+            .post_internal(InternalTask::NavigationCancellationWindowEnded(id));
     }
 
     /// Who asked for an iframe's navigation, as DevTools'

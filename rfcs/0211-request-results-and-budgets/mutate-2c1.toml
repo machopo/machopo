@@ -1,0 +1,315 @@
+# Stage 2c1 (the browser's requests of a renderer: numbered by the
+# renderer's one count, answered through the renderer's Responder, each
+# failure found in its owner's table; a renderer's going told to every
+# tab): each mutant breaks one of the new behaviors.
+timeout = 900
+
+# --- browser: the IO thread keeps its own requests' failures ---
+
+[[mutant]]
+name = "io thread: a port request's failure isn't the router's"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                    RequestOwner::Ports => {
+                        self.route_port(|router| router.request_failed(renderer, id));
+                    }'''
+to = '''                    RequestOwner::Ports => {}'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "the_io_thread_keeps_the_failures_of_its_own_requests"]
+
+[[mutant]]
+name = "io thread: an IndexedDB request's failure isn't IndexedDB's"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                    RequestOwner::IndexedDb => {
+                        self.indexed_db.request_failed(self.renderer_id, id);
+                    }'''
+to = '''                    RequestOwner::IndexedDb => {}'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "the_io_thread_gives_indexed_db_its_failures"]
+
+[[mutant]]
+name = "io thread: a UI request's failure isn't passed on"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                    RequestOwner::Ui => self.forward_on(Routed {
+                        local_root: None,
+                        msg: RendererHostMsg::RequestFailed { id, owner, reason },
+                    }),'''
+to = '''                    RequestOwner::Ui => {}'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "the_io_thread_keeps_the_failures_of_its_own_requests"]
+
+[[mutant]]
+name = "host: a renderer let go of isn't heard gone"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        if let Some(forward) = forward.as_ref() {
+            forward(
+                self.id(),
+                Ok(Routed {
+                    local_root: None,
+                    msg: RendererHostMsg::RendererGone,
+                }),
+            );
+        }'''
+to = '''        drop(forward);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "a_renderer_let_go_of_is_heard_gone_once"]
+
+# --- browser: the port router's requests ---
+
+[[mutant]]
+name = "router: a holder's PortReleased isn't waited on"
+file = "crates/browser/src/port_router.rs"
+from = '''            found.release_request = Some(request);'''
+to = '''            found.release_request = None;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "port_router::"]
+
+[[mutant]]
+name = "router: a holder's failed release closes nothing"
+file = "crates/browser/src/port_router.rs"
+from = '''            if port.held == Some(renderer) && port.release_request == Some(request) {
+                Some(id)
+            } else if'''
+to = '''            if false {
+                Some(id)
+            } else if'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "port_router::"]
+
+[[mutant]]
+name = "router: a holder's failure of another number closes its end"
+file = "crates/browser/src/port_router.rs"
+from = '''            if port.held == Some(renderer) && port.release_request == Some(request) {'''
+to = '''            if port.held == Some(renderer) && port.release_request.is_some() {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "port_router::"]
+
+[[mutant]]
+name = "router: a writer's failed lane closes the end on its way"
+file = "crates/browser/src/port_router.rs"
+from = '''            } else if port.leaving == Some((renderer, request)) {
+                Some(port.peer)
+            } else {'''
+to = '''            } else if port.leaving == Some((renderer, request)) {
+                Some(id)
+            } else {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "port_router::"]
+
+# --- browser: the shared worker service's start ---
+
+[[mutant]]
+name = "shared workers: a failed start isn't the service's"
+file = "crates/browser/src/site_instance.rs"
+from = '''                self.shared_workers.request_failed(&mut pool, renderer, *id);'''
+to = '''                let _ = (&mut pool, renderer, *id);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "shared_worker::"]
+
+[[mutant]]
+name = "shared workers: another renderer's failure fails the start"
+file = "crates/browser/src/shared_worker.rs"
+from = '''                } if hosted == renderer && asked == request'''
+to = '''                } if asked == request'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "shared_worker::"]
+
+# --- browser: IndexedDB's versionchange ---
+
+[[mutant]]
+name = "indexed_db: a versionchange isn't waited on"
+file = "crates/browser/src/indexed_db.rs"
+from = '''                            (route.renderer_id, *browser_request_id),'''
+to = '''                            (route.renderer_id, browser_request_id.wrapping_add(1000)),'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "indexed_db::"]
+
+[[mutant]]
+name = "indexed_db: an answered versionchange is still waited on"
+file = "crates/browser/src/indexed_db.rs"
+from = '''                self.stop_waiting(|wait| *wait == answered);'''
+to = '''                let _ = answered;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "indexed_db::"]
+
+[[mutant]]
+name = "indexed_db: a failed versionchange closes nothing"
+file = "crates/browser/src/indexed_db.rs"
+from = '''        if let Some(wait) = wait {
+            self.context.close_connection(wait.client, wait.connection);
+        }'''
+to = '''        drop(wait);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "indexed_db::"]
+
+# --- browser: every tab hears what may be its ---
+
+[[mutant]]
+name = "routing: a navigation's window's end goes to the hosting tabs"
+file = "crates/browser/src/site_instance.rs"
+from = '''            RendererHostMsg::RendererGone
+                | RendererHostMsg::RequestFailed { .. }
+                | RendererHostMsg::NavigationCancellationWindowEnded { .. }
+        ) {'''
+to = '''            RendererHostMsg::RendererGone | RendererHostMsg::RequestFailed { .. }
+        ) {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "site_instance::"]
+
+# The opener navigates the popup of another site: the popup's tab, with
+# no frame in the opener's renderer, waits for its window's end.
+[[mutant]]
+name = "shell: a renderer's going goes to the tabs it has frames in"
+file = "crates/shell/src/browser_view.rs"
+from = '''                            let hosted = self
+                                .contents(tab)
+                                .is_some_and(|contents| contents.has_renderer(renderer));
+                            self.on_renderer_message_from(tab, renderer, &msg);
+                            if !hosted {
+                                continue;
+                            }'''
+to = '''                            let hosted = self
+                                .contents(tab)
+                                .is_some_and(|contents| contents.has_renderer(renderer));
+                            if !hosted {
+                                continue;
+                            }
+                            self.on_renderer_message_from(tab, renderer, &msg);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "site_per_process::oopif_popup"]
+
+# --- browser: a commit, the cancellation window, a traversal ---
+
+[[mutant]]
+name = "commit: its request isn't recorded"
+file = "crates/browser/src/web_contents.rs"
+from = '''            (target_handle.id(), browser_request_id),
+            source.begin,
+        );'''
+to = '''            (target_handle.id(), browser_request_id.wrapping_add(1000)),
+            source.begin,
+        );'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "request_results::"]
+
+[[mutant]]
+name = "commit: a failed one's renderer navigation isn't told"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if let Some(begin) = failed.begin {
+            begin.dropped();
+        }'''
+to = '''        if let Some(begin) = failed.begin {
+            begin.commits();
+        }'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "request_results::"]
+
+[[mutant]]
+name = "commit: a failure isn't the tab's"
+file = "crates/browser/src/web_contents.rs"
+from = '''                self.commit_failed(hosts, renderer, *id);
+                self.traversal_failed(hosts, peers, renderer, *id, false);'''
+to = '''                self.traversal_failed(hosts, peers, renderer, *id, false);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "request_results::"]
+
+[[mutant]]
+name = "window: a renderer's going ends no window"
+file = "crates/browser/src/web_contents.rs"
+from = '''                if !begun.is_empty() {
+                    self.cancellation_windows_ended(hosts, peers, renderer, &begun);
+                }'''
+to = '''                drop(begun);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "a_navigation_begun_by_a_renderer_that_went_waits_no_more"]
+
+[[mutant]]
+name = "traversal: an answer of any number is taken"
+file = "crates/browser/src/web_contents.rs"
+from = '''            .position(|sent| sent.renderer == renderer && sent.navigation_id == navigation_id)
+        else {
+            return false;
+        };
+        self.same_document_traversals.swap_remove(at);
+        true'''
+to = '''            .position(|sent| sent.renderer == renderer && sent.navigation_id == navigation_id)
+        else {
+            return true;
+        };
+        self.same_document_traversals.swap_remove(at);
+        true'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "request_results::"]
+
+[[mutant]]
+name = "traversal: a refused one is dropped, its entry not loaded"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if gone {
+            self.controller.did_stop(sent.navigation_id);
+        } else {'''
+to = '''        if true {
+            self.controller.did_stop(sent.navigation_id);
+        } else {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "request_results::"]
+
+# --- renderer: what answers the browser's requests ---
+
+[[mutant]]
+name = "renderer: a commit of no local root here is let go saying nothing"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                let Some(target) = local_root else {
+                    return true;
+                };
+                if !self.local_roots.iter().any(|r| r.token == target) {
+                    return true;
+                }
+                self.thread.workers.record_loader_root(loader, target);'''
+to = '''                let Some(target) = local_root else {
+                    answer.forget();
+                    return true;
+                };
+                if !self.local_roots.iter().any(|r| r.token == target) {
+                    answer.forget();
+                    return true;
+                }
+                self.thread.workers.record_loader_root(loader, target);'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "a_commit_of_no_local_root_here_fails"]
+
+[[mutant]]
+name = "renderer: a shared worker's start is answered by its failure"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''            Some(answer) => answer.respond(|_| msg),'''
+to = '''            Some(answer) => {
+                drop(answer);
+                let _ = to_browser.send(msg);
+            }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "a_shared_workers_start_is_answered_once"]
+
+[[mutant]]
+name = "renderer: a running shared worker's second start fails"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''            if let Some(answer) = start.0.take() {
+                answer.forget();
+            }'''
+to = '''            drop(start.0.take());'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "a_shared_workers_start_is_answered_once"]
+
+[[mutant]]
+name = "renderer: a release with nothing to give back is let go saying nothing"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''                    // the IO thread re-acquires them in FIFO order.
+                    drop(guards);
+                }'''
+to = '''                    // the IO thread re-acquires them in FIFO order.
+                    drop(guards);
+                } else if let Some(answer) = answer {
+                    answer.forget();
+                }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "port_bridge::"]
+
+[[mutant]]
+name = "renderer: an acked versionchange fails"
+file = "crates/renderer/src/blob.rs"
+from = '''        // The ack is the answer, sent on its own way.
+        self.0.forget();'''
+to = '''        // The ack is the answer, sent on its own way.
+        drop(self);'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "a_versionchange_comes_with_its_answer"]
+
+[[mutant]]
+name = "dom_api: a versionchange acked isn't answered"
+file = "crates/dom_api/src/indexed_db.rs"
+from = '''                    if let Some(answer) = answer {
+                        answer.answered();
+                    }'''
+to = '''                    drop(answer);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "a_versionchange_is_answered_with_its_ack"]
+
+[[mutant]]
+name = "renderer: a window's end with no local root here isn't told"
+file = "crates/renderer/src/render_thread.rs"
+from = '''            InternalTask::NavigationCancellationWindowEnded(id) => {'''
+to = '''            InternalTask::NavigationCancellationWindowEnded(id) => {
+                if self.local_roots.is_empty() {
+                    return;
+                }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "a_navigations_window_ends_with_its_task_whatever_asked"]

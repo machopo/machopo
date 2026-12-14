@@ -6,9 +6,11 @@
 use bytes::Bytes;
 use ipc::data_pipe::{Consumer, Read};
 use protocol::LocalFrameToken;
+use protocol::control_channel::BrowserSender;
 use protocol::network::CompletionStatus;
 use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{FrameLoadType, HistoryEntryParams, NavigationLoad};
+use protocol::request::Responder;
 
 /// What `CommitNavigation` brought, but the body.
 pub(super) struct NavigationCommit {
@@ -58,6 +60,10 @@ pub(super) struct NavigationCommit {
     pub(super) referrer_policy: protocol::network::ReferrerPolicy,
     /// Browser-authoritative Permissions Policy of the committed document.
     pub(super) permissions_policy: protocol::permissions_policy::WirePermissionsPolicy,
+    /// What answers the commit, the browser's request: the frame's
+    /// `DidCommitNavigation`; let go of unanswered (the commit was
+    /// dropped), the browser hears the request failed.
+    pub(super) answer: Responder<BrowserSender>,
 }
 
 /// A document's body as a commit brings it: its start (all of it, for one

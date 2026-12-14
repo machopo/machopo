@@ -57,6 +57,7 @@ use protocol::network::{
     ResourceRequest, ResponseTainting,
 };
 use protocol::renderer::{RendererHostMsg, RendererMsg, SharedWorkerInit};
+use protocol::request::{RequestOwner, Responder};
 use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerToken};
 
 /// Constructor callback for a dedicated or shared [`WorkerEngine`].
@@ -895,17 +896,23 @@ impl SharedWorkers {
     pub(crate) fn create(&mut self, init: SharedWorkerInit) {
         self.reap_finished();
         let token = init.worker;
+        let mut start = StartAnswer(Some(Responder::new(
+            self.to_browser.clone(),
+            init.browser_request_id,
+            RequestOwner::Ui,
+        )));
         let Some(engine) = self.engine else {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self
-                .to_browser
-                .send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
+            start.tell(
+                &self.to_browser,
+                RendererHostMsg::SharedWorkerScriptFailed { worker: token },
+            );
             return;
         };
         if self.running.contains_key(&token) {
+            // Started already: that start's answer is this one's.
+            if let Some(answer) = start.0.take() {
+                answer.forget();
+            }
             return;
         }
         let tasks = Arc::new(WorkerScheduler::default());
@@ -944,6 +951,7 @@ impl SharedWorkers {
                         shared,
                         to_browser,
                         scheduler,
+                        start,
                     });
                 }
             });
@@ -953,16 +961,12 @@ impl SharedWorkers {
                 self.running.insert(token, RunningShared { tasks, shared });
             }
             Err(error) => {
+                // The closure, and the start's answer with it, went with
+                // the error: the browser hears the request failed, as if
+                // the script had.
                 tracing::warn!(%error, "no thread for a shared worker");
                 self.scheduler
                     .remove_worker_route(WorkerToken::Shared(token));
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self
-                    .to_browser
-                    .send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
             }
         }
     }
@@ -1791,6 +1795,7 @@ fn run(thread: WorkerThread) {
         &to_browser,
         worker_token,
         ran == Some(true),
+        &mut StartAnswer(None),
         &mut begin_frame_sub,
     );
     engine.abort_all_websockets();
@@ -1826,6 +1831,31 @@ struct SharedWorkerThread {
     shared: Arc<Shared>,
     to_browser: BrowserSender,
     scheduler: Arc<MainThreadScheduler>,
+    start: StartAnswer,
+}
+
+/// What answers the browser's `CreateSharedWorker`: the worker started
+/// (`SharedWorkerStarted`), its script failed, or it closed before it
+/// started (`SharedWorkerGone`). Let go of unanswered (its thread ended
+/// otherwise, or there was none), the browser hears the request failed,
+/// which it takes as the script failing. None for a dedicated worker's
+/// loop, and once answered: what it says then is no answer.
+pub(crate) struct StartAnswer(Option<Responder<BrowserSender>>);
+
+impl StartAnswer {
+    /// Tells the browser `msg`: the answer, if it is the first.
+    fn tell(&mut self, to_browser: &BrowserSender, msg: RendererHostMsg) {
+        match self.0.take() {
+            Some(answer) => answer.respond(|_| msg),
+            None => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
+                let _ = to_browser.send(msg);
+            }
+        }
+    }
 }
 
 fn run_shared(thread: SharedWorkerThread) {
@@ -1844,6 +1874,7 @@ fn run_shared(thread: SharedWorkerThread) {
         shared,
         to_browser,
         scheduler,
+        mut start,
     } = thread;
     let worker_token = WorkerToken::Shared(token);
     let (mut engine, platform_posted) = setup_worker_engine(
@@ -1862,11 +1893,10 @@ fn run_shared(thread: SharedWorkerThread) {
     }
     let Ok(url) = url::Url::parse(&init.url) else {
         scheduler.remove_worker_route(worker_token);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = to_browser.send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
+        start.tell(
+            &to_browser,
+            RendererHostMsg::SharedWorkerScriptFailed { worker: token },
+        );
         return;
     };
     let origin = if init.opaque {
@@ -2035,11 +2065,10 @@ fn run_shared(thread: SharedWorkerThread) {
     if ran == Some(false) {
         workers.terminate_all();
         scheduler.remove_worker_route(worker_token);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = to_browser.send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
+        start.tell(
+            &to_browser,
+            RendererHostMsg::SharedWorkerScriptFailed { worker: token },
+        );
         return;
     }
     if ran == Some(true) {
@@ -2047,18 +2076,16 @@ fn run_shared(thread: SharedWorkerThread) {
             tasks.close();
             workers.terminate_all();
             scheduler.remove_worker_route(worker_token);
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = to_browser.send(RendererHostMsg::SharedWorkerGone { worker: token });
+            start.tell(
+                &to_browser,
+                RendererHostMsg::SharedWorkerGone { worker: token },
+            );
             return;
         }
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = to_browser.send(RendererHostMsg::SharedWorkerStarted { worker: token });
+        start.tell(
+            &to_browser,
+            RendererHostMsg::SharedWorkerStarted { worker: token },
+        );
     }
     let mut no_begin_frame = None;
     let failed = run_worker_loop(
@@ -2080,6 +2107,7 @@ fn run_shared(thread: SharedWorkerThread) {
         &to_browser,
         worker_token,
         ran == Some(true),
+        &mut start,
         &mut no_begin_frame,
     );
     engine.abort_all_websockets();
@@ -2090,18 +2118,16 @@ fn run_shared(thread: SharedWorkerThread) {
     workers.terminate_all();
     if failed && !shared.stopping() {
         scheduler.remove_worker_route(worker_token);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = to_browser.send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
+        start.tell(
+            &to_browser,
+            RendererHostMsg::SharedWorkerScriptFailed { worker: token },
+        );
     } else if closing.get() && !shared.stopping() {
         scheduler.remove_worker_route(worker_token);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = to_browser.send(RendererHostMsg::SharedWorkerGone { worker: token });
+        start.tell(
+            &to_browser,
+            RendererHostMsg::SharedWorkerGone { worker: token },
+        );
     }
 }
 
@@ -2368,6 +2394,7 @@ fn run_worker_loop(
     to_browser: &BrowserSender,
     worker_token: WorkerToken,
     mut ran: bool,
+    start: &mut StartAnswer,
     begin_frame: &mut Option<compositor::BeginFrameSubscription>,
 ) -> bool {
     let mut failed = false;
@@ -2678,14 +2705,10 @@ fn run_worker_loop(
                                     if !closing.get()
                                         && let WorkerToken::Shared(token) = worker_token
                                     {
-                                        #[expect(
-                                            clippy::let_underscore_must_use,
-                                            reason = "legacy unhandled send result"
-                                        )]
-                                        let _ =
-                                            to_browser.send(RendererHostMsg::SharedWorkerStarted {
-                                                worker: token,
-                                            });
+                                        start.tell(
+                                            to_browser,
+                                            RendererHostMsg::SharedWorkerStarted { worker: token },
+                                        );
                                     }
                                 }
                             }
@@ -3033,6 +3056,95 @@ mod tests {
         });
         workers.terminate_all();
         assert!(ENGINE_GONE.load(Ordering::Acquire));
+    }
+
+    /// A shared worker's start is answered once, by what its thread says
+    /// first (it started, or its script failed): never by its failure,
+    /// which the browser takes as its script failing. A start of one
+    /// running already is that one's, and fails nothing (it would end
+    /// it). A renderer with no engine says its script failed.
+    #[test]
+    fn a_shared_workers_start_is_answered_once() {
+        let init = |worker, browser_request_id| SharedWorkerInit {
+            worker,
+            browser_request_id,
+            request_url: "data:text/javascript,".to_owned(),
+            url: "data:text/javascript,".to_owned(),
+            name: String::new(),
+            origin: "null".to_owned(),
+            owner_origin: "https://a.test".to_owned(),
+            opaque: true,
+            module: false,
+            credentials: protocol::network::CredentialsMode::SameOrigin,
+            source: String::new(),
+            cross_origin_isolated: false,
+            is_secure_context: true,
+            referrer_policy: protocol::network::ReferrerPolicy::Default,
+            owner_referrer_policy: protocol::network::ReferrerPolicy::Default,
+            response_referrer_policy: None,
+        };
+        let shared_workers = |engine| {
+            let scheduler = Arc::new(MainThreadScheduler::default());
+            let (to_browser, from_renderer) = crossbeam_channel::unbounded();
+            let to_browser: protocol::control_channel::BrowserSender = to_browser.into();
+            let workers = SharedWorkers::new(
+                engine,
+                EngineSettings { web_tests: false },
+                Agent::default(),
+                WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+                Arc::new(CanvasEncoder::new(scheduler.clone())),
+                Arc::new(CryptoWorker::new(scheduler.clone())),
+                Arc::new(crate::blob::RendererBlobTransport::new(
+                    to_browser.clone(),
+                    scheduler.request_ids(),
+                )),
+                scheduler,
+                to_browser,
+            );
+            (workers, from_renderer)
+        };
+        let failed = |msgs: &[RendererHostMsg]| {
+            msgs.iter()
+                .filter_map(|msg| match msg {
+                    RendererHostMsg::RequestFailed { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .collect::<Vec<u64>>()
+        };
+        let token = SharedWorkerToken([5; 16]);
+
+        let (mut workers, from_renderer) = shared_workers(None);
+        workers.create(init(token, 2));
+        let sent: Vec<RendererHostMsg> = from_renderer.try_iter().map(|r| r.msg).collect();
+        assert!(
+            matches!(
+                sent[..],
+                [RendererHostMsg::SharedWorkerScriptFailed { worker }] if worker == token
+            ),
+            "{sent:?}"
+        );
+
+        let (mut workers, from_renderer) = shared_workers(Some(slow));
+        workers.create(init(token, 3));
+        workers.create(init(token, 4));
+        let mut sent = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !sent.iter().any(|msg| {
+            matches!(
+                msg,
+                RendererHostMsg::SharedWorkerStarted { .. }
+                    | RendererHostMsg::SharedWorkerScriptFailed { .. }
+            )
+        }) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let routed = from_renderer
+                .recv_timeout(left)
+                .expect("the worker's thread says how it started");
+            sent.push(routed.msg);
+        }
+        workers.terminate_all();
+        sent.extend(from_renderer.try_iter().map(|r| r.msg));
+        assert_eq!(failed(&sent), Vec::<u64>::new(), "{sent:?}");
     }
 
     /// What a task of a worker's is, in short.

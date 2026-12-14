@@ -68,7 +68,7 @@ impl RequestIds {
     }
 }
 
-/// Where a request came from on the side that asked, for its answer to go
+/// Where a renderer's request came from, for the browser's answer to go
 /// back there: the local root it is of (`Routed::local_root`), and the
 /// worker whose thread waits, if one does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -77,21 +77,37 @@ pub struct RequestRoute {
     pub worker: Option<WorkerToken>,
 }
 
-/// The way answers go back to the side that asked, and the message that
-/// says a request failed on it.
+/// Which of the browser's threads keeps a request the browser made of a
+/// renderer: where the renderer's failure of it goes, from the IO thread
+/// that reads it. Each keeps its requests in the table of their kind, as
+/// the renderer's threads do theirs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum RequestOwner {
+    /// The UI thread: a tab's (a commit, a history traversal), or the
+    /// shared workers'.
+    Ui,
+    /// The router of the message pipes between renderers.
+    Ports,
+    /// The IndexedDB thread.
+    IndexedDb,
+}
+
+/// The way answers go back to the side that asked, where on it each goes,
+/// and the message that says a request failed on it.
 pub trait ReplyWay {
     type Msg;
+    /// Where on the side that asked a request's answer goes: a renderer's
+    /// local root and thread ([`RequestRoute`]) for the browser's answers,
+    /// the browser's thread that keeps it ([`RequestOwner`]) for a
+    /// renderer's.
+    type Route: Copy + std::fmt::Debug;
 
-    /// Sends `msg`, of the local root `local_root`.
-    fn send_reply(
-        &self,
-        local_root: Option<LocalFrameToken>,
-        msg: Self::Msg,
-    ) -> Result<(), SendError>;
+    /// Sends `msg`, of a request of `route`.
+    fn send_reply(&self, route: Self::Route, msg: Self::Msg) -> Result<(), SendError>;
 
-    /// What tells the side that asked that its request `id`, of `worker`'s
-    /// thread if a worker's, failed for `reason`.
-    fn request_failed(id: u64, worker: Option<WorkerToken>, reason: RequestFailure) -> Self::Msg;
+    /// What tells the side that asked that its request `id`, of `route`,
+    /// failed for `reason`.
+    fn request_failed(id: u64, route: Self::Route, reason: RequestFailure) -> Self::Msg;
 }
 
 /// What answers the request `id` once: with its answer
@@ -103,11 +119,11 @@ pub struct Responder<W: ReplyWay> {
     /// Taken as it answers.
     way: Option<W>,
     id: u64,
-    route: RequestRoute,
+    route: W::Route,
 }
 
 impl<W: ReplyWay> Responder<W> {
-    pub fn new(way: W, id: u64, route: RequestRoute) -> Self {
+    pub fn new(way: W, id: u64, route: W::Route) -> Self {
         Self {
             way: Some(way),
             id,
@@ -142,7 +158,7 @@ impl<W: ReplyWay> Responder<W> {
         let Some(way) = self.way.take() else {
             return Err(SendError::Gone);
         };
-        match way.send_reply(self.route.local_root, part(self.id)) {
+        match way.send_reply(self.route, part(self.id)) {
             Ok(()) => {
                 self.way = Some(way);
                 Ok(self)
@@ -169,7 +185,7 @@ impl<W: ReplyWay> Responder<W> {
         let Some(way) = self.way.take() else {
             return Ok(());
         };
-        let sent = way.send_reply(self.route.local_root, reply(self.id));
+        let sent = way.send_reply(self.route, reply(self.id));
         if sent == Err(SendError::Refused) {
             self.fail(&way, RequestFailure::ReplyRefused);
         }
@@ -180,8 +196,8 @@ impl<W: ReplyWay> Responder<W> {
     /// that has gone waits for nothing; the failure is of fixed size, so
     /// the channel doesn't refuse it.
     fn fail(&self, way: &W, reason: RequestFailure) {
-        let failed = W::request_failed(self.id, self.route.worker, reason);
-        if way.send_reply(self.route.local_root, failed) == Err(SendError::Refused) {
+        let failed = W::request_failed(self.id, self.route, reason);
+        if way.send_reply(self.route, failed) == Err(SendError::Refused) {
             tracing::error!(id = self.id, ?reason, "a request's failure was refused");
         }
     }
@@ -236,24 +252,21 @@ mod tests {
 
     impl ReplyWay for Way<'_> {
         type Msg = Msg;
+        type Route = RequestRoute;
 
-        fn send_reply(
-            &self,
-            local_root: Option<LocalFrameToken>,
-            msg: Msg,
-        ) -> Result<(), SendError> {
+        fn send_reply(&self, route: RequestRoute, msg: Msg) -> Result<(), SendError> {
             self.tried.set(self.tried.get().saturating_add(1));
             match (self.refuse, &msg) {
                 (Refuse::Answers, Msg::Answer(_)) => return Err(SendError::Refused),
                 (Refuse::Everything(error), _) => return Err(error),
                 _ => {}
             }
-            self.sent.borrow_mut().push((local_root, msg));
+            self.sent.borrow_mut().push((route.local_root, msg));
             Ok(())
         }
 
-        fn request_failed(id: u64, worker: Option<WorkerToken>, reason: RequestFailure) -> Msg {
-            Msg::Failed(id, worker, reason)
+        fn request_failed(id: u64, route: RequestRoute, reason: RequestFailure) -> Msg {
+            Msg::Failed(id, route.worker, reason)
         }
     }
 

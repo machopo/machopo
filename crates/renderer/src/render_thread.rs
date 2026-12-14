@@ -20,6 +20,7 @@ use protocol::renderer::{
     FocusedFrameTarget, FrameReplicationState, HistoryEntryParams, PopupMenuResult,
     RendererHostMsg, RendererMsg, VisualProperties,
 };
+use protocol::request::{RequestOwner, Responder};
 use protocol::viz::{BeginFrameArgs, CompositorFrameSinkSender, FrameSinkId};
 use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken};
 use url::Url;
@@ -1171,17 +1172,18 @@ impl RenderThread {
                     active.intersections_due_now();
                 }
             }
-            InternalTask::NavigationCancellationWindowEnded(root, id) => {
-                if let Some(active) = self.active_root(root) {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "legacy unhandled send result"
-                    )]
-                    let _ = active
-                        .root
-                        .to_browser
-                        .send(RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![id] });
-                }
+            // Told whether its local root is here still or not: the
+            // navigation it asked for may be of another's frame, which
+            // the browser holds till it hears.
+            InternalTask::NavigationCancellationWindowEnded(id) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
+                let _ = self
+                    .thread
+                    .process_to_browser
+                    .send(RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![id] });
             }
             InternalTask::NewContentTimeout(root) => {
                 if let Some(mut active) = self.active_root(root) {
@@ -2617,6 +2619,7 @@ impl RenderThread {
                 frame,
                 loader,
                 navigation_id,
+                browser_request_id,
                 begin_id,
                 url,
                 error_page,
@@ -2645,6 +2648,17 @@ impl RenderThread {
                 // detached-root or stale commits release them cleanly.
                 let history_state =
                     crate::blob::adopt_history_state(&self.thread.blob_transport, &mut history);
+                // What answers the commit, made before any early return:
+                // one dropped (its local root gone, or stale) tells the
+                // browser its request failed.
+                let answer = Responder::new(
+                    local_root.map_or_else(
+                        || self.thread.process_to_browser.clone(),
+                        |root| self.thread.process_to_browser.bound(root),
+                    ),
+                    browser_request_id,
+                    RequestOwner::Ui,
+                );
                 let Some(target) = local_root else {
                     return true;
                 };
@@ -2693,6 +2707,7 @@ impl RenderThread {
                     referrer,
                     referrer_policy,
                     permissions_policy,
+                    answer,
                 };
                 if let Some(mut active) = self.active_root(target) {
                     active.commit_navigation_body(commit, body.into_bytes(), body_pipe);
@@ -2722,6 +2737,7 @@ impl RenderThread {
             RendererMsg::CommitSameDocumentNavigation {
                 frame,
                 navigation_id,
+                browser_request_id,
                 document,
                 url,
                 mut history,
@@ -2730,6 +2746,16 @@ impl RenderThread {
                 // rejected traversals release them cleanly.
                 let history_state =
                     crate::blob::adopt_history_state(&self.thread.blob_transport, &mut history);
+                // Dropped with its local root gone, the browser hears the
+                // request failed.
+                let answer = Responder::new(
+                    local_root.map_or_else(
+                        || self.thread.process_to_browser.clone(),
+                        |root| self.thread.process_to_browser.bound(root),
+                    ),
+                    browser_request_id,
+                    RequestOwner::Ui,
+                );
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
                     active.commit_same_document_traversal(
                         frame,
@@ -2738,6 +2764,7 @@ impl RenderThread {
                         &url,
                         history,
                         history_state,
+                        answer,
                     );
                 }
             }
@@ -2759,15 +2786,26 @@ impl RenderThread {
                     }
                 }
             }
+            // The browser holds the load at the redirect till it hears:
+            // followed here, or cancelled already. A request in no table
+            // was answered, or cancelled (`CancelResource` sent as it was
+            // taken out, as with every request of a local root that goes),
+            // or is an `EventSource`'s, whose redirects the browser follows
+            // itself; one in the table is of a local root that is here.
             RendererMsg::ReceivedRedirect {
                 request_id,
                 worker: None,
                 redirect,
             } => {
-                if let Some(owner) = self.thread.request_urls.owner(request_id)
-                    && let Some(mut active) = self.active_root(owner)
-                {
-                    active.did_receive_redirect(request_id, &redirect);
+                if let Some(owner) = self.thread.request_urls.owner(request_id) {
+                    let active = self.active_root(owner);
+                    debug_assert!(
+                        active.is_some(),
+                        "request {request_id} in flight outlived its local root"
+                    );
+                    if let Some(mut active) = active {
+                        active.did_receive_redirect(request_id, &redirect);
+                    }
                 }
             }
             RendererMsg::ResourceResponse {
@@ -3467,6 +3505,7 @@ impl ActiveRoot<'_> {
             referrer,
             referrer_policy,
             permissions_policy,
+            answer,
         } = commit;
         let time_origin = self
             .thread
@@ -3529,6 +3568,7 @@ impl ActiveRoot<'_> {
                 &referrer,
                 referrer_policy,
                 &permissions_policy,
+                answer,
             )
         } else {
             let Ok(document_url) = Url::parse(&document_url) else {
@@ -3544,6 +3584,7 @@ impl ActiveRoot<'_> {
                     body,
                 },
                 documents::ChildCommit {
+                    answer,
                     time_origin,
                     timing,
                     content_language: content_language.as_deref(),
@@ -3643,6 +3684,7 @@ impl ActiveRoot<'_> {
         referrer: &str,
         referrer_policy: protocol::network::ReferrerPolicy,
         permissions_policy: &protocol::permissions_policy::WirePermissionsPolicy,
+        answer: Responder<BrowserSender>,
     ) -> bool {
         if self
             .root
@@ -3679,6 +3721,7 @@ impl ActiveRoot<'_> {
             referrer,
             referrer_policy,
             permissions_policy,
+            answer,
         );
         true
     }
@@ -4972,6 +5015,7 @@ mod tests {
             frame,
             loader: 1,
             navigation_id,
+            browser_request_id: navigation_id,
             begin_id: None,
             url: url.to_owned(),
             error_page: false,
@@ -5405,6 +5449,69 @@ mod tests {
         assert!(thread.thread.request_urls.failure(1).is_none());
         assert!(thread.thread.request_urls.failure(2).is_none());
         assert!(!thread.thread.event_sources.borrow().owns_request(events));
+        shutdown_test_thread(thread);
+    }
+
+    /// The task that asked for a navigation is over: the browser hears
+    /// so whether the local root that asked is here still or not (it may
+    /// navigate another's frame, which the browser holds till it hears).
+    #[test]
+    fn a_navigations_window_ends_with_its_task_whatever_asked() {
+        let (mut thread, from_renderer, _viz_rx) = make_test_thread();
+        assert!(thread.local_roots.is_empty());
+        thread.run_internal(InternalTask::NavigationCancellationWindowEnded(5));
+        let sent: Vec<_> = from_renderer.try_iter().collect();
+        assert!(
+            matches!(
+                &sent[..],
+                [protocol::renderer::Routed {
+                    local_root: None,
+                    msg: RendererHostMsg::NavigationCancellationWindowEnded { ids },
+                }] if ids[..] == [5]
+            ),
+            "{sent:?}"
+        );
+        shutdown_test_thread(thread);
+    }
+
+    /// A commit, or a same-document traversal, of a local root that
+    /// isn't here (gone as it came) is answered by its failure, of the
+    /// request's number: the browser takes it back.
+    #[test]
+    fn a_commit_of_no_local_root_here_fails() {
+        let (mut thread, from_renderer, _viz_rx) = make_test_thread();
+        let gone = LocalFrameToken([0x44; 16]);
+        let mut commit = commit_msg(gone, 5, "https://a.test/");
+        if let RendererMsg::CommitNavigation {
+            browser_request_id, ..
+        } = &mut commit
+        {
+            *browser_request_id = 50;
+        }
+        assert!(thread.handle_message(Some(gone), commit));
+        assert!(thread.handle_message(
+            Some(gone),
+            RendererMsg::CommitSameDocumentNavigation {
+                frame: gone,
+                navigation_id: 6,
+                browser_request_id: 60,
+                document: 1,
+                url: "https://a.test/#b".to_owned(),
+                history: Default::default(),
+            },
+        ));
+        let failed: Vec<u64> = from_renderer
+            .try_iter()
+            .filter_map(|routed| match routed.msg {
+                RendererHostMsg::RequestFailed {
+                    id,
+                    owner: RequestOwner::Ui,
+                    reason: protocol::request::RequestFailure::Dropped,
+                } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, [50, 60]);
         shutdown_test_thread(thread);
     }
 

@@ -25,7 +25,7 @@ use site::{Site, SiteForCookies, StorageKey};
 
 use crate::bad_message::BadMessageReason;
 use crate::navigation_controller::HistoryPlace;
-use crate::navigation_request::{DocumentLoad, NavigationRequest};
+use crate::navigation_request::{BeginSource, DocumentLoad, NavigationRequest};
 use crate::render_process_host::{LoaderParams, RendererHandle, RendererId};
 use crate::site_instance::SiteInstance;
 
@@ -311,6 +311,25 @@ struct Committing {
     policy_container: PolicyContainer,
     permissions_policy: PermissionsPolicy,
     loader: Option<(RendererId, u64)>,
+    /// The commit as the browser's request of the renderer it was sent to:
+    /// its failure names it by this.
+    request: Option<(RendererId, u64)>,
+    /// The renderer's request it answers (`BeginNavigation`), kept till
+    /// the commit is answered: told the navigation was dropped if the
+    /// commit fails, as it may have waited for it in another renderer
+    /// (forgotten as it commits; let go of with the entry, it hears the
+    /// request failed).
+    begin: Option<BeginSource>,
+}
+
+/// A commit the renderer it was sent to won't answer (`take_failed_commit`):
+/// which navigation, to which host, and the renderer's request it was to
+/// answer.
+pub(crate) struct FailedCommit {
+    pub(crate) frame: FrameTreeNodeId,
+    pub(crate) navigation_id: u64,
+    pub(crate) local_token: LocalFrameToken,
+    pub(crate) begin: Option<BeginSource>,
 }
 
 /// The frame isn't in the tree: it went.
@@ -1737,6 +1756,19 @@ impl FrameTree {
         })
     }
 
+    /// The numbers (`BeginNavigation`'s) of the navigations on their way
+    /// that `renderer` began and that wait for the task that asked for them
+    /// to end (their cancellation window).
+    pub(crate) fn begin_ids_in_cancellation_window(&self, renderer: RendererId) -> Vec<u64> {
+        self.all_nodes()
+            .filter_map(|(_, node)| {
+                let navigation = node.navigation.as_ref()?;
+                let begin = navigation.begin.as_ref()?;
+                (navigation.cancellation_window && begin.renderer == renderer).then_some(begin.id)
+            })
+            .collect()
+    }
+
     /// `frame`'s navigation on its way, if it is `navigation_id`.
     pub(crate) fn navigation_mut(
         &mut self,
@@ -1825,8 +1857,60 @@ impl FrameTree {
                 policy_container,
                 permissions_policy: default_policy,
                 loader: None,
+                request: None,
+                begin: None,
             });
         }
+    }
+
+    /// Records, for an already recorded committing navigation entry on
+    /// `frame`, its commit's number as `renderer`'s request, and the
+    /// renderer's request (`begin`) it answers.
+    pub(crate) fn set_committing_request(
+        &mut self,
+        frame: FrameTreeNodeId,
+        local_token: LocalFrameToken,
+        navigation_id: u64,
+        request: (RendererId, u64),
+        begin: Option<BeginSource>,
+    ) {
+        if let Some(node) = self.node_mut(frame)
+            && let Some(entry) =
+                node.committing.iter_mut().rev().find(|sent| {
+                    sent.navigation_id == navigation_id && sent.local_token == local_token
+                })
+        {
+            entry.request = Some(request);
+            entry.begin = begin;
+        }
+    }
+
+    /// The committing entry whose commit is `renderer`'s request `id`,
+    /// taken out: the renderer won't answer it. None if there is none (it
+    /// committed, or went another way, since).
+    pub(crate) fn take_failed_commit(
+        &mut self,
+        renderer: RendererId,
+        id: u64,
+    ) -> Option<FailedCommit> {
+        let frame = self.all_nodes().find_map(|(frame, node)| {
+            node.committing
+                .iter()
+                .any(|sent| sent.request == Some((renderer, id)))
+                .then_some(frame)
+        })?;
+        let node = self.node_mut(frame)?;
+        let at = node
+            .committing
+            .iter()
+            .position(|sent| sent.request == Some((renderer, id)))?;
+        let sent = node.committing.remove(at);
+        Some(FailedCommit {
+            frame,
+            navigation_id: sent.navigation_id,
+            local_token: sent.local_token,
+            begin: sent.begin,
+        })
     }
 
     /// Records the browser-computed [`PermissionsPolicy`] for an already
@@ -1998,7 +2082,12 @@ impl FrameTree {
                     if node.committing.get(at).is_some_and(|sent| sent.url != url) {
                         return Err(BadMessageReason::CommitOfAnotherUrl);
                     }
-                    let sent = node.committing.remove(at);
+                    let mut sent = node.committing.remove(at);
+                    // What the renderer asked for commits: the commit
+                    // answered it, or its frame goes with the swap.
+                    if let Some(begin) = sent.begin.take() {
+                        begin.commits();
+                    }
                     if is_speculative {
                         // The speculative host is taking over: discard any older
                         // uncommitted navigations for the old host as well.

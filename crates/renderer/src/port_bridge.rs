@@ -20,6 +20,7 @@ use dom::{PortEnd, RemoteBlob};
 use dom_api::{MessageCodec, PortId};
 use protocol::control_channel::BrowserSender;
 use protocol::renderer::{RendererHostMsg, RendererMsg, TransferableMessage};
+use protocol::request::{RequestOwner, Responder};
 
 use crate::blob::RendererBlobTransport;
 
@@ -259,6 +260,18 @@ impl PortBridge {
         self.send_in_lane(msg, None);
     }
 
+    /// What answers the router's request `id`, which waits on this
+    /// renderer: let go of unanswered, the router hears it failed. None
+    /// once the renderer has ended (`close`), when nothing is sent.
+    fn responder(&self, id: u64) -> Option<Responder<BrowserSender>> {
+        let to_browser = self
+            .to_browser
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        Some(Responder::new(to_browser, id, RequestOwner::Ports))
+    }
+
     fn send_in_lane(&self, msg: RendererHostMsg, lane: Option<u32>) {
         #[cfg(test)]
         if matches!(msg, RendererHostMsg::PostPortMessage { .. }) {
@@ -419,7 +432,17 @@ impl PortBridge {
                 // end until `import()` takes it.
                 drop(bridged);
             }
-            RendererMsg::PortLane { port, lane, serial } => {
+            RendererMsg::PortLane {
+                port,
+                lane,
+                browser_request_id,
+            } => {
+                // Told to write in no lane, the router waits for the answer.
+                let answer = if lane.is_none() {
+                    self.responder(*browser_request_id)
+                } else {
+                    None
+                };
                 let bridged = self.lock().bridged.get(port).cloned();
                 let held = bridged
                     .as_ref()
@@ -433,15 +456,25 @@ impl PortBridge {
                         if let Some(held) = held.as_mut() {
                             **held = None;
                         }
-                        self.send(RendererHostMsg::PortLaneLeft {
-                            port: *port,
-                            serial: *serial,
-                        });
+                        if let Some(answer) = answer {
+                            let port = *port;
+                            answer.respond(|browser_request_id| RendererHostMsg::PortLaneLeft {
+                                port,
+                                browser_request_id,
+                            });
+                        }
                     }
                     (None, Some(_)) => {}
                 }
             }
-            RendererMsg::PortReleased { port } => {
+            RendererMsg::PortReleased {
+                port,
+                browser_request_id,
+            } => {
+                // Unanswered (nothing of the port is being given back
+                // here), or with what the channel refuses, the router
+                // hears the request failed, and closes the port.
+                let answer = self.responder(*browser_request_id);
                 let pending = {
                     let mut ports = self.lock();
                     let next = ports.releasing.get_mut(port).and_then(VecDeque::pop_front);
@@ -452,10 +485,13 @@ impl PortBridge {
                 };
                 if let Some(pending) = pending {
                     let (messages, guards): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-                    self.send(RendererHostMsg::PortReleaseDone {
-                        port: *port,
-                        pending: messages,
-                    });
+                    if let Some(answer) = answer {
+                        let port = *port;
+                        answer.respond(|_| RendererHostMsg::PortReleaseDone {
+                            port,
+                            pending: messages,
+                        });
+                    }
                     // Drop adopted/outgoing blob guards only after the browser
                     // release message is queued so host refs stay live until
                     // the IO thread re-acquires them in FIFO order.
@@ -832,7 +868,10 @@ mod tests {
             message: wire("crossed", &[PortId([8; 16])]),
         }));
         assert!(sent(&to_browser).is_empty());
-        assert!(bridge.on_message(&RendererMsg::PortReleased { port: id }));
+        assert!(bridge.on_message(&RendererMsg::PortReleased {
+            port: id,
+            browser_request_id: 1,
+        }));
         let after = sent(&to_browser);
         let [RendererHostMsg::PortReleaseDone { port, pending }] = &after[..] else {
             panic!("what it had: {after:?}");
@@ -842,9 +881,25 @@ mod tests {
             *pending,
             [wire("untaken", &[]), wire("crossed", &[PortId([8; 16])])]
         );
-        // Done once; and it is no port of this renderer's now.
-        assert!(bridge.on_message(&RendererMsg::PortReleased { port: id }));
-        assert!(sent(&to_browser).is_empty());
+        // Done once; and it is no port of this renderer's now: asked
+        // again, it has nothing to give back, and the router hears the
+        // request failed (which closes the port).
+        assert!(bridge.on_message(&RendererMsg::PortReleased {
+            port: id,
+            browser_request_id: 2,
+        }));
+        let failed = sent(&to_browser);
+        assert!(
+            matches!(
+                failed[..],
+                [RendererHostMsg::RequestFailed {
+                    id: 2,
+                    owner: RequestOwner::Ports,
+                    reason: protocol::request::RequestFailure::Dropped,
+                }]
+            ),
+            "{failed:?}"
+        );
         assert!(bridge.on_message(&RendererMsg::PortMessage {
             to: id,
             message: wire("stray", &[]),
@@ -879,7 +934,11 @@ mod tests {
     }
 
     fn lane(port: PortId, lane: Option<u32>, serial: u64) -> RendererMsg {
-        RendererMsg::PortLane { port, lane, serial }
+        RendererMsg::PortLane {
+            port,
+            lane,
+            browser_request_id: serial,
+        }
     }
 
     #[test]
@@ -907,7 +966,13 @@ mod tests {
         // goes in it after.
         assert!(bridge.on_message(&lane(peer, None, 2)));
         let answered = sent(&to_browser);
-        let [RendererHostMsg::PortLaneLeft { port, serial: 2 }] = answered[..] else {
+        let [
+            RendererHostMsg::PortLaneLeft {
+                port,
+                browser_request_id: 2,
+            },
+        ] = answered[..]
+        else {
             panic!("the answer, alone: {answered:?}");
         };
         assert_eq!(port, peer);
@@ -943,7 +1008,13 @@ mod tests {
         assert!(sent(&to_browser).is_empty());
         assert!(bridge.on_message(&lane(unknown, None, 3)));
         let answered = sent(&to_browser);
-        let [RendererHostMsg::PortLaneLeft { port, serial: 3 }] = answered[..] else {
+        let [
+            RendererHostMsg::PortLaneLeft {
+                port,
+                browser_request_id: 3,
+            },
+        ] = answered[..]
+        else {
             panic!("the answer, alone: {answered:?}");
         };
         assert_eq!(port, unknown);
@@ -1056,7 +1127,10 @@ mod tests {
             message: wire("m3", &[]),
         }));
         let _ = sent(&to_browser);
-        assert!(bridge.on_message(&RendererMsg::PortReleased { port: id }));
+        assert!(bridge.on_message(&RendererMsg::PortReleased {
+            port: id,
+            browser_request_id: 1,
+        }));
         let first_done = sent(&to_browser);
         match first_done.as_slice() {
             [RendererHostMsg::PortReleaseDone { port, pending }] if *port == id => {
@@ -1068,7 +1142,10 @@ mod tests {
             }
             other => panic!("expected first PortReleaseDone with [m1, m2, m3], got {other:?}"),
         }
-        assert!(bridge.on_message(&RendererMsg::PortReleased { port: id }));
+        assert!(bridge.on_message(&RendererMsg::PortReleased {
+            port: id,
+            browser_request_id: 1,
+        }));
         let second_done = sent(&to_browser);
         assert!(matches!(
             second_done.as_slice(),
@@ -1191,7 +1268,10 @@ mod tests {
             "grant must stay alive until release completes"
         );
 
-        assert!(bridge.on_message(&RendererMsg::PortReleased { port: moving }));
+        assert!(bridge.on_message(&RendererMsg::PortReleased {
+            port: moving,
+            browser_request_id: 1,
+        }));
         let drained = sent(&rx);
         assert_eq!(drained.len(), 2);
         assert!(matches!(

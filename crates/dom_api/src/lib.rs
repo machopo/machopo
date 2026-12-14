@@ -241,9 +241,9 @@ pub use image::{
     react_to_environment_changes, run_image_updates, send_image_fetches, send_image_fetches_for,
 };
 pub use indexed_db::{
-    AdoptedIdbEvent, IdbBackfillInput, IdbBackfillRecord, IdbCursorField, IdbKeyPathOwner,
-    IdbPreparedCursorUpdate, IdbPreparedPut, IdbPutFailure, IdbSourceObject, IndexedDbIds,
-    IndexedDbSink, deactivate_context as deactivate_indexed_db_context,
+    AdoptedIdbEvent, IdbBackfillInput, IdbBackfillRecord, IdbCursorField, IdbEventAnswer,
+    IdbKeyPathOwner, IdbPreparedCursorUpdate, IdbPreparedPut, IdbPutFailure, IdbSourceObject,
+    IndexedDbIds, IndexedDbSink, deactivate_context as deactivate_indexed_db_context,
     deactivate_pending_transactions as deactivate_indexed_db_transactions,
     handle_event as handle_indexed_db_event, request_failure as indexed_db_request_failure,
 };

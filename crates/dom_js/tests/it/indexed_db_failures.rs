@@ -214,3 +214,107 @@ fn a_failed_operation_fires_error_and_a_failed_transaction_aborts() {
             .is_none()
     );
 }
+
+/// What answers a `versionchange` (the browser's request) in the test:
+/// how each ended, in order.
+#[derive(Debug)]
+struct Answer {
+    ended: Rc<RefCell<Vec<&'static str>>>,
+    answered: bool,
+}
+
+impl dom_api::IdbEventAnswer for Answer {
+    fn answered(mut self: Box<Self>) {
+        self.answered = true;
+        self.ended.borrow_mut().push("answered");
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.ended.borrow_mut().push("dropped");
+        }
+    }
+}
+
+/// A `versionchange` is answered once its event was dispatched, with
+/// the connection's ack: one of a connection closed, or of none here,
+/// isn't, and is let go (the browser hears it failed, and takes the
+/// connection as closed).
+#[test]
+fn a_versionchange_is_answered_with_its_ack() {
+    let mut page = Page::new();
+    page.eval(
+        r#"
+        var db;
+        var open = indexedDB.open('db', 1);
+        open.onsuccess = () => {
+            db = open.result;
+            db.onversionchange = e => log.push('versionchange ' + e.newVersion);
+        };
+        "#,
+    );
+    let sent = page.take_sent();
+    let [IdbHostRequest::Open { request_id, .. }] = sent.as_slice() else {
+        panic!("expected the open, got {sent:?}");
+    };
+    page.engine.indexed_db_event(
+        1,
+        AdoptedIdbEvent::plain(IdbClientEvent::OpenSuccess {
+            request_id: *request_id,
+            connection_id: 1,
+            metadata: IdbDatabaseMetadata {
+                name: IdbString::from_utf8("db"),
+                version: 1,
+                next_store_id: 1,
+                next_index_id: 1,
+                object_stores: Vec::new(),
+            },
+        }),
+    );
+    let ended = Rc::new(RefCell::new(Vec::new()));
+    let version_change = |page: &mut Page, connection_id| {
+        page.engine.indexed_db_event(
+            1,
+            AdoptedIdbEvent {
+                event: IdbClientEvent::VersionChange {
+                    connection_id,
+                    request_id: 50,
+                    old_version: 1,
+                    new_version: Some(2),
+                    browser_request_id: 9,
+                },
+                record_blobs: Vec::new(),
+                answer: Some(Box::new(Answer {
+                    ended: Rc::clone(&ended),
+                    answered: false,
+                })),
+            },
+        );
+    };
+
+    version_change(&mut page, 1);
+    assert_eq!(page.log(), "versionchange 2");
+    let sent = page.take_sent();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [IdbHostRequest::AckVersionChange {
+                connection_id: 1,
+                request_id: 50,
+                ..
+            }]
+        ),
+        "{sent:?}"
+    );
+    assert_eq!(*ended.borrow(), ["answered"]);
+
+    version_change(&mut page, 2);
+    page.eval("db.close();");
+    let _ = page.take_sent();
+    version_change(&mut page, 1);
+    assert_eq!(page.log(), "");
+    assert!(page.take_sent().is_empty());
+    assert_eq!(*ended.borrow(), ["answered", "dropped", "dropped"]);
+}

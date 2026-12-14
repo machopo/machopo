@@ -646,6 +646,10 @@ impl TransferableMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct SharedWorkerInit {
     pub worker: crate::SharedWorkerToken,
+    /// The browser's number for its start (its one count for this
+    /// renderer), which the renderer's failure of it names
+    /// (`RendererHostMsg::RequestFailed`).
+    pub browser_request_id: u64,
     /// Constructor request URL before redirects (used as the root key in the
     /// worker's module map for `type: "module"`).
     #[wire_len(legacy_unbounded)]
@@ -834,18 +838,27 @@ pub enum RendererMsg {
     /// The router sends this renderer no more of `port`'s messages
     /// (`ReleasePort`): those that came before this did, which it gives
     /// back (`PortReleaseDone`). Process-level (`local_root: None`).
-    PortReleased { port: crate::PortId },
+    PortReleased {
+        port: crate::PortId,
+        /// The browser's number for the request (its one count for this
+        /// renderer), which the renderer's failure of it names
+        /// (`RendererHostMsg::RequestFailed`).
+        browser_request_id: u64,
+    },
     /// What this renderer posts through the port whose end here is `port`
     /// goes in `lane` from now on (`BrowserSender::send_in_lane`): shared
     /// memory the renderer the other end is with reads, and nobody else.
     /// None: in no lane (that end is leaving its renderer, or is with
-    /// none), which the renderer answers (`PortLaneLeft`, with `serial`)
-    /// once nothing more of its goes in the lane it had. Process-level
-    /// (`local_root: None`).
+    /// none), which the renderer answers (`PortLaneLeft`, with
+    /// `browser_request_id`) once nothing more of its goes in the lane it
+    /// had. Process-level (`local_root: None`).
     PortLane {
         port: crate::PortId,
         lane: Option<u32>,
-        serial: u64,
+        /// The browser's number for the request (its one count for this
+        /// renderer), which the renderer's failure of it names
+        /// (`RendererHostMsg::RequestFailed`).
+        browser_request_id: u64,
     },
     /// The frame that opened `frame`'s browsing context is `opener` now
     /// (Chromium's `RemoteFrame::UpdateOpener`; none: script disowned it),
@@ -933,6 +946,10 @@ pub enum RendererMsg {
     /// @boundary size=legacy-unbounded+pipe; reply=RendererHostMsg::DidCommitNavigation; auth=browser->renderer
     CommitNavigation {
         frame: crate::LocalFrameToken,
+        /// The browser's number for the request (its one count for this
+        /// renderer), which the renderer's failure of it names
+        /// (`RendererHostMsg::RequestFailed`).
+        browser_request_id: u64,
         /// The loader the document's subresources go through (Chromium's
         /// `subresource_loader_factories`, bound with the browser's params
         /// for the document): its number, for each `FetchResource` of it.
@@ -1094,6 +1111,10 @@ pub enum RendererMsg {
     CommitSameDocumentNavigation {
         frame: crate::LocalFrameToken,
         navigation_id: u64,
+        /// The browser's number for the request (its one count for this
+        /// renderer), which the renderer's failure of it names
+        /// (`RendererHostMsg::RequestFailed`).
+        browser_request_id: u64,
         document: u64,
         #[wire_len(legacy_unbounded)]
         url: String,
@@ -1880,7 +1901,9 @@ pub enum RendererHostMsg {
     /// before them has gone (the loads, the blob URLs it revoked): the
     /// browser may commit them now, which it holds till then (Chromium's
     /// `RendererCancellationThrottle`), so that one the same task replaced
-    /// never commits.
+    /// never commits. The renderer's, of no local root (the one that asked
+    /// may have gone since): every tab hears it, and finds the navigations
+    /// by the renderer and their numbers.
     /// @boundary size=legacy-unbounded; auth=renderer-scope
     NavigationCancellationWindowEnded {
         #[wire_len(legacy_unbounded)]
@@ -1910,7 +1933,10 @@ pub enum RendererHostMsg {
     ReleasePort { port: crate::PortId },
     /// The answer to `PortLane` with no lane and this `serial`: whatever
     /// this renderer posts through `port` after this goes in no lane.
-    PortLaneLeft { port: crate::PortId, serial: u64 },
+    PortLaneLeft {
+        port: crate::PortId,
+        browser_request_id: u64,
+    },
     /// What `PortReleased` asks for: `port`'s messages that reached this
     /// renderer and no script took, in order. They wait in the router,
     /// before any that came since, for the renderer the port goes to.
@@ -2630,9 +2656,24 @@ pub enum RendererHostMsg {
     },
     /// The renderer has gone, exited or crashed. The renderer never sends
     /// it: the browser's IO thread reports it once the renderer's channel
-    /// has closed (`RenderProcessHostImpl::OnChannelError`), so it is the
-    /// last message from that renderer.
+    /// has closed (`RenderProcessHostImpl::OnChannelError`), or the browser
+    /// as it lets go of a renderer no tab uses (to unload, after which it
+    /// hears nothing of it), so it is the last message from that renderer.
+    /// Every tab hears it: any may wait for that renderer (a navigation it
+    /// began of another tab's frame).
     RendererGone,
+    /// The browser's request `id` (a `RendererMsg` that waits for an
+    /// answer, numbered from the browser's one count for this renderer)
+    /// failed for `reason`, in its answer's place: the renderer let it go
+    /// unanswered, or the channel refused its answer
+    /// (`protocol::request::Responder`). `owner`: the browser's thread
+    /// that keeps it, which the IO thread passes it to.
+    /// @boundary size=fixed; reply=for any RendererMsg request, in its answer's place; auth=renderer-scope
+    RequestFailed {
+        id: u64,
+        owner: crate::request::RequestOwner,
+        reason: crate::request::RequestFailure,
+    },
 }
 
 impl RendererHostMsg {
@@ -2644,6 +2685,8 @@ impl RendererHostMsg {
             self,
             Self::RendererReady
                 | Self::RendererGone
+                | Self::RequestFailed { .. }
+                | Self::NavigationCancellationWindowEnded { .. }
                 | Self::RevokeBlobUrl { .. }
                 | Self::SharedWorkerStarted { .. }
                 | Self::SharedWorkerScriptFailed { .. }

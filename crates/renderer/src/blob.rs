@@ -21,7 +21,7 @@ use protocol::blob::{
 use protocol::control_channel::{BrowserSender, SendError};
 use protocol::network::{PostData, RequestBodyPart};
 use protocol::renderer::RendererHostMsg;
-use protocol::request::RequestIds;
+use protocol::request::{RequestIds, RequestOwner, Responder};
 use protocol::{BigBuffer, WorkerToken};
 
 const _: () = assert!(MAX_REMOTE_BLOB_BYTE_LENGTH == MAX_BLOB_BYTE_LENGTH);
@@ -293,14 +293,42 @@ pub(crate) fn idb_not_sent(request: &protocol::indexed_db::IdbHostRequest) -> Op
     Some(IdbNotSent { id, abort })
 }
 
+/// What answers the browser's `VersionChange` (its request of the renderer
+/// by `browser_request_id`): the connection's ack, which its thread sends;
+/// let go of unanswered, the browser hears the request failed.
+#[derive(Debug)]
+struct VersionChangeAnswer(Responder<BrowserSender>);
+
+impl dom_api::IdbEventAnswer for VersionChangeAnswer {
+    fn answered(self: Box<Self>) {
+        // The ack is the answer, sent on its own way.
+        self.0.forget();
+    }
+}
+
 /// Immediately extracts and adopts every `SerializedBlob` attached to an
 /// inbound [`protocol::indexed_db::IdbClientEvent`] in record order so dropping
 /// the event on a torn-down or inactive context deterministically releases all
-/// browser-exported host grants.
+/// browser-exported host grants. A `VersionChange`, which the browser waits
+/// on, gets what answers it as it comes, so the browser hears whichever way
+/// it goes.
 pub(crate) fn adopt_idb_client_event(
     transport: Option<&Arc<RendererBlobTransport>>,
     mut event: protocol::indexed_db::IdbClientEvent,
 ) -> dom_api::AdoptedIdbEvent {
+    let answer = match (&event, transport) {
+        (
+            protocol::indexed_db::IdbClientEvent::VersionChange {
+                browser_request_id, ..
+            },
+            Some(transport),
+        ) => Some(Box::new(VersionChangeAnswer(Responder::new(
+            transport.to_browser.clone(),
+            *browser_request_id,
+            RequestOwner::IndexedDb,
+        ))) as Box<dyn dom_api::IdbEventAnswer>),
+        _ => None,
+    };
     let mut record_blobs = Vec::new();
     if let protocol::indexed_db::IdbClientEvent::OpResult {
         result: Ok(op_result),
@@ -358,6 +386,7 @@ pub(crate) fn adopt_idb_client_event(
     dom_api::AdoptedIdbEvent {
         event,
         record_blobs,
+        answer,
     }
 }
 
@@ -1873,6 +1902,54 @@ mod tests {
                     } if w == worker_token
                 )
         ));
+    }
+
+    /// A `versionchange`, the browser's request, comes with what answers
+    /// it: answered (its ack sent), the browser hears nothing more; let go
+    /// unanswered, that it failed, of IndexedDB's table. Another event
+    /// has no answer, nor does one with nothing to send by.
+    #[test]
+    fn a_versionchange_comes_with_its_answer() {
+        use protocol::indexed_db::IdbClientEvent;
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let transport = Arc::new(RendererBlobTransport::new(tx.into(), Arc::default()));
+        let version_change = |browser_request_id| IdbClientEvent::VersionChange {
+            connection_id: 1,
+            request_id: 2,
+            old_version: 1,
+            new_version: Some(2),
+            browser_request_id,
+        };
+        let answered = adopt_idb_client_event(Some(&transport), version_change(7));
+        answered.answer.expect("an answer").answered();
+        drop(adopt_idb_client_event(Some(&transport), version_change(8)));
+        let sent: Vec<RendererHostMsg> = rx.try_iter().map(|routed| routed.msg).collect();
+        assert!(
+            matches!(
+                sent[..],
+                [RendererHostMsg::RequestFailed {
+                    id: 8,
+                    owner: RequestOwner::IndexedDb,
+                    reason: protocol::request::RequestFailure::Dropped,
+                }]
+            ),
+            "{sent:?}"
+        );
+        assert!(
+            adopt_idb_client_event(None, version_change(9))
+                .answer
+                .is_none()
+        );
+        let blocked = IdbClientEvent::Blocked {
+            request_id: 2,
+            old_version: 1,
+            new_version: Some(2),
+        };
+        assert!(
+            adopt_idb_client_event(Some(&transport), blocked)
+                .answer
+                .is_none()
+        );
     }
 
     #[test]

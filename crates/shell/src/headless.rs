@@ -863,6 +863,10 @@ fn drive_with_partition(
                             continue;
                         }
                     }
+                    // Its going, or its failure of the browser's request:
+                    // the tab's whether the renderer hosts its frames or
+                    // not (it may have begun a navigation of them).
+                    Route::EveryTab => hosts.handle_process_message(renderer, &msg),
                     Route::Bad(_, reason) => {
                         hosts.kill_renderer(renderer, reason);
                         if web_contents.has_renderer(renderer) {

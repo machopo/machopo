@@ -259,7 +259,11 @@ impl SharedBrowser {
                         delivered.push((tab, msg));
                     }
                 }
-                HostRoute::Renderer(tabs) => {
+                route @ (HostRoute::Renderer(_) | HostRoute::EveryTab) => {
+                    let tabs = match route {
+                        HostRoute::Renderer(tabs) => tabs,
+                        _ => self.tabs.keys().copied().collect(),
+                    };
                     for tab in tabs {
                         if let Some(contents) = self.tabs.get_mut(&tab)
                             && contents.is_current_renderer(renderer)
@@ -843,6 +847,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
             frame: handle.local_root(),
             loader: 0,
             navigation_id: nav_id,
+            browser_request_id: nav_id,
             begin_id: None,
             url: url.to_owned(),
             error_page: false,

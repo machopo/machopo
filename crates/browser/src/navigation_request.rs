@@ -22,6 +22,7 @@ use crate::render_process_host::{CommitParams, LoadCompleter, RendererId};
 /// it: the commit, which carries the number, or `NavigationDropped`; let go
 /// of unanswered (the navigation gone some other way), it tells the
 /// requesting local root its request failed.
+#[derive(Debug)]
 pub(crate) struct BeginSource {
     pub(crate) renderer: RendererId,
     pub(crate) frame: FrameToken,
@@ -51,11 +52,9 @@ impl BeginSource {
     }
 
     /// It commits (the commit, in the renderer that asked, carries its
-    /// number; in another, that renderer's frame goes with the swap): the
-    /// renderer that asked.
-    pub(crate) fn commits(self) -> RendererId {
+    /// number; in another, that renderer's frame goes with the swap).
+    pub(crate) fn commits(self) {
         self.answer.forget();
-        self.renderer
     }
 }
 

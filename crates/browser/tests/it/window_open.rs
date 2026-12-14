@@ -31,7 +31,7 @@ fn wait_loaded(tab: &mut TestTab, rx: &Receiver<ContentsEvent>) {
             } => {
                 if matches!(
                     tab.hosts.route(renderer, local_root, &msg),
-                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
+                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_) | HostRoute::EveryTab
                 ) {
                     // Of whichever renderer of the tab's: a frame of
                     // another site is in one of its own.
@@ -142,7 +142,7 @@ fn create_new_window_enforces_opens_windows_popup_blocker_and_automation() {
             } => {
                 if matches!(
                     hosts.route(renderer, local_root, &msg),
-                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_)
+                    HostRoute::LocalRoot { .. } | HostRoute::Renderer(_) | HostRoute::EveryTab
                 ) {
                     auto_tab.on_renderer_message(&mut hosts, &msg);
                     if matches!(msg, RendererHostMsg::DidFinishLoad { .. }) {
@@ -402,6 +402,13 @@ fn new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap() 
                             {
                                 c.on_renderer_message(hosts, &msg);
                             }
+                        }
+                    }
+                    // Every tab, as the shell has it: one may wait on a
+                    // renderer it has no frame in.
+                    HostRoute::EveryTab => {
+                        for c in tabs.iter_mut() {
+                            c.on_renderer_message_from(hosts, renderer, &msg);
                         }
                     }
                     _ => {}

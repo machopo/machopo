@@ -32,7 +32,7 @@ use protocol::indexed_db::{
     IdbWireRecord, IdbWireResolvedIndexKeys, IdbWireValue, MAX_IPC_PAYLOAD_BYTES,
 };
 use protocol::renderer::RendererMsg;
-use protocol::request::{RequestRoute, Responder};
+use protocol::request::{RequestIds, RequestRoute, Responder};
 use protocol::{SharedWorkerToken, WorkerToken};
 use renderer::RendererSender;
 use site::StorageKey;
@@ -402,12 +402,30 @@ struct ClientRoute {
     worker: Option<WorkerToken>,
     scope_id: u64,
     to_renderer: RendererSender,
+    /// The numbers of the browser's requests of the renderer (its host's).
+    request_ids: Arc<RequestIds>,
+}
+
+/// A `versionchange` the browser waits on the renderer to answer (its
+/// connection's ack), by the client, the connection and the request it is
+/// for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VersionChangeWait {
+    client: ClientId,
+    connection: ConnectionId,
+    request: RequestId,
 }
 
 struct RouterState {
     next_client_id: u64,
     clients: HashMap<ClientId, ClientRoute>,
     shared_workers: HashMap<(u64, SharedWorkerToken), ClientId>,
+    /// The `versionchange`s sent and not yet answered, by the renderer and
+    /// the browser's number for the request: a failure names it so. One a
+    /// connection's ack or close answers, or whose client goes, is taken
+    /// out; there are as many as the connections the renderer holds open
+    /// in its clients times the opens and deletes blocked on them.
+    version_changes: HashMap<(u64, u64), VersionChangeWait>,
 }
 
 impl Default for RouterState {
@@ -416,6 +434,7 @@ impl Default for RouterState {
             next_client_id: 1,
             clients: HashMap::new(),
             shared_workers: HashMap::new(),
+            version_changes: HashMap::new(),
         }
     }
 }
@@ -476,6 +495,31 @@ impl IndexedDbHost {
                     return;
                 };
                 let mut answer = answer;
+                // A `versionchange` is the browser's request of the
+                // renderer: numbered from its count, and waited on, before
+                // it is sent (its failure may come before this thread is
+                // back).
+                if let IdbClientEvent::VersionChange {
+                    connection_id,
+                    request_id,
+                    browser_request_id,
+                    ..
+                } = &mut wire_event
+                {
+                    *browser_request_id = route.request_ids.next();
+                    event_router
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .version_changes
+                        .insert(
+                            (route.renderer_id, *browser_request_id),
+                            VersionChangeWait {
+                                client,
+                                connection: ConnectionId(*connection_id),
+                                request: RequestId(*request_id),
+                            },
+                        );
+                }
                 if resolved.is_none() {
                     deliver_event(client, &route, answer.take(), ctx.as_deref(), wire_event);
                     return;
@@ -514,6 +558,7 @@ impl IndexedDbHost {
         worker: Option<WorkerToken>,
         scope_id: u64,
         to_renderer: RendererSender,
+        request_ids: Arc<RequestIds>,
     ) -> Option<ClientId> {
         let mut guard = self.router.write().unwrap_or_else(|e| e.into_inner());
         let raw = guard.next_client_id;
@@ -526,6 +571,7 @@ impl IndexedDbHost {
                 worker,
                 scope_id,
                 to_renderer,
+                request_ids,
             },
         );
         if let Some(WorkerToken::Shared(token)) = worker {
@@ -583,6 +629,12 @@ impl IndexedDbHost {
                 },
                 _,
             ) => {
+                let answered = VersionChangeWait {
+                    client,
+                    connection: ConnectionId(connection_id),
+                    request: RequestId(request_id),
+                };
+                self.stop_waiting(|wait| *wait == answered);
                 self.context.ack_version_change(
                     client,
                     ConnectionId(connection_id),
@@ -590,6 +642,9 @@ impl IndexedDbHost {
                 );
             }
             (IdbHostRequest::CloseConnection { connection_id, .. }, _) => {
+                self.stop_waiting(|wait| {
+                    wait.client == client && wait.connection == ConnectionId(connection_id)
+                });
                 // Keep per-transaction blob staging queues intact: closing a
                 // connection only marks `close_pending` so transactions that
                 // already started finish pre-fetching and commit cleanly.
@@ -915,8 +970,36 @@ impl IndexedDbHost {
             {
                 guard.shared_workers.remove(&(route.renderer_id, token));
             }
+            guard
+                .version_changes
+                .retain(|_, wait| wait.client != client);
         }
         self.drop_client_staging_and_forget(client);
+    }
+
+    /// The `versionchange`s `answered` says no longer wait.
+    fn stop_waiting(&self, answered: impl Fn(&VersionChangeWait) -> bool) {
+        self.router
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .version_changes
+            .retain(|_, wait| !answered(wait));
+    }
+
+    /// The renderer `renderer_id` won't answer the browser's request `id`:
+    /// a `versionchange`, whose connection counts as closed (the renderer
+    /// let the event go unheard, as when its context had gone), so what
+    /// waits on it goes on. One answered or forgotten since is nothing.
+    pub(crate) fn request_failed(&self, renderer_id: u64, id: u64) {
+        let wait = self
+            .router
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .version_changes
+            .remove(&(renderer_id, id));
+        if let Some(wait) = wait {
+            self.context.close_connection(wait.client, wait.connection);
+        }
     }
 
     /// Unregisters a shared worker from either the UI or IO thread.
@@ -926,6 +1009,7 @@ impl IndexedDbHost {
             let client = guard.shared_workers.remove(&(renderer_id, token));
             if let Some(id) = client {
                 guard.clients.remove(&id);
+                guard.version_changes.retain(|_, wait| wait.client != id);
             }
             client
         };
@@ -940,6 +1024,9 @@ impl IndexedDbHost {
             let mut guard = self.router.write().unwrap_or_else(|e| e.into_inner());
             guard
                 .shared_workers
+                .retain(|(rid, _), _| *rid != renderer_id);
+            guard
+                .version_changes
                 .retain(|(rid, _), _| *rid != renderer_id);
             let mut ids = Vec::new();
             guard.clients.retain(|id, route| {
@@ -1352,6 +1439,8 @@ fn to_wire_event(event: IdbEvent, collector: &mut BlobCollector) -> Option<IdbCl
             request_id: request_id.0,
             old_version,
             new_version,
+            // Numbered from its client's renderer's count as it is sent.
+            browser_request_id: 0,
         },
         IdbEvent::Blocked {
             request_id,
@@ -2068,7 +2157,7 @@ mod tests {
             let host = IndexedDbHost::new(&profile, blobs.clone(), live_renderers.clone());
             let (to_renderer, _to_compositor, from_browser) = renderer::channel();
             let client = host
-                .register_client(renderer_id, None, 1, to_renderer.clone())
+                .register_client(renderer_id, None, 1, to_renderer.clone(), Arc::default())
                 .unwrap();
             let origin = url::Url::parse("https://idb.example/").unwrap().origin();
             Self {
@@ -2671,7 +2760,13 @@ mod tests {
         // Another client's waits behind it, and that client goes.
         let other = h
             .host
-            .register_client(h.renderer_id, None, 2, h.to_renderer.clone())
+            .register_client(
+                h.renderer_id,
+                None,
+                2,
+                h.to_renderer.clone(),
+                Arc::default(),
+            )
             .unwrap();
         h.dispatch_as(other, open(20, 1), Vec::new());
         h.host.forget_client(other);
@@ -2697,6 +2792,72 @@ mod tests {
             failed,
             [10, 11, 12, 13].map(|id| (id, RequestFailure::Dropped))
         );
+        h.shutdown();
+    }
+
+    /// A `versionchange` the renderer lets go unheard (the context it was
+    /// for gone as it came) counts as its connection closed: the `open`
+    /// that waited on it goes on to its upgrade. A failure of another
+    /// number, or another renderer's, is nothing; so is one of a
+    /// `versionchange` answered.
+    #[test]
+    fn a_versionchange_the_renderer_fails_closes_its_connection() {
+        let mut h = Harness::new(None);
+        let _conn = h.open_with_store(1, "held");
+        let open = |request_id, version| IdbHostRequest::Open {
+            source: Harness::source(),
+            request_id,
+            name: IdbString::from_utf8("held"),
+            version: Some(version),
+        };
+        h.dispatch(open(13, 2), Vec::new());
+        let IdbClientEvent::VersionChange {
+            browser_request_id, ..
+        } = h.next_event()
+        else {
+            panic!("the connection is told first");
+        };
+        h.host.request_failed(h.renderer_id + 1, browser_request_id);
+        h.host.request_failed(h.renderer_id, browser_request_id + 1);
+        assert!(h.host.context.flush());
+        assert_eq!(h.drain_now(), []);
+
+        h.host.request_failed(h.renderer_id, browser_request_id);
+        assert!(matches!(
+            h.next_event(),
+            IdbClientEvent::UpgradeNeeded { .. }
+        ));
+        h.host.request_failed(h.renderer_id, browser_request_id);
+        assert_eq!(h.failed_now(), []);
+        assert_eq!(h.drain_now(), []);
+        h.shutdown();
+
+        // Answered, the connection left open: the `open` is blocked, and
+        // stays so.
+        let mut h = Harness::new(None);
+        let conn = h.open_with_store(1, "held");
+        h.dispatch(open(13, 2), Vec::new());
+        let IdbClientEvent::VersionChange {
+            browser_request_id, ..
+        } = h.next_event()
+        else {
+            panic!("the connection is told first");
+        };
+        h.dispatch(
+            IdbHostRequest::AckVersionChange {
+                source: Harness::source(),
+                connection_id: conn,
+                request_id: 13,
+            },
+            Vec::new(),
+        );
+        assert!(matches!(
+            h.next_event(),
+            IdbClientEvent::Blocked { request_id: 13, .. }
+        ));
+        h.host.request_failed(h.renderer_id, browser_request_id);
+        assert_eq!(h.failed_now(), []);
+        assert_eq!(h.drain_now(), []);
         h.shutdown();
     }
 

@@ -1484,6 +1484,11 @@ pub enum IdbClientEvent {
     VersionChange {
         connection_id: u64,
         request_id: u64,
+        /// The browser's number for this event, which the renderer's
+        /// failure of it names (`RendererHostMsg::RequestFailed`): one that
+        /// can't take it has no connection to close, and the browser closes
+        /// it for it.
+        browser_request_id: u64,
         old_version: u64,
         new_version: Option<u64>,
     },

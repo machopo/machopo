@@ -22,7 +22,7 @@ use dom_api::{DevToolsInterrupter, DevToolsQueued, PlatformTaskPriority};
 use protocol::control_channel::{ChannelLink, SendError, send_over, to_renderer};
 use protocol::message_name::Named;
 use protocol::renderer::{RendererMsg, Routed};
-use protocol::request::{ReplyWay, RequestFailure, RequestIds};
+use protocol::request::{ReplyWay, RequestFailure, RequestIds, RequestRoute};
 use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerToken};
 
 /// One task for the renderer main thread.
@@ -147,7 +147,9 @@ pub(crate) enum InternalTask {
     Intersections(LocalFrameToken),
     /// The browser may commit navigation numbered so now: the task that
     /// asked for it is over (Blink's `NotifyNavigationCancellationWindowEnded`).
-    NavigationCancellationWindowEnded(LocalFrameToken, u64),
+    /// Of no local root: told whether the one that asked is here still or
+    /// not.
+    NavigationCancellationWindowEnded(u64),
     /// The main frame's new document's delay to be drawn is up
     /// (`RenderWidgetHostImpl`'s `TimeoutMonitor`).
     NewContentTimeout(LocalFrameToken),
@@ -1418,17 +1420,18 @@ impl RendererSender {
 /// (`protocol::request::Responder`).
 impl ReplyWay for RendererSender {
     type Msg = RendererMsg;
+    type Route = RequestRoute;
 
-    fn send_reply(
-        &self,
-        local_root: Option<LocalFrameToken>,
-        msg: RendererMsg,
-    ) -> Result<(), SendError> {
-        self.send(local_root, msg)
+    fn send_reply(&self, route: RequestRoute, msg: RendererMsg) -> Result<(), SendError> {
+        self.send(route.local_root, msg)
     }
 
-    fn request_failed(id: u64, worker: Option<WorkerToken>, reason: RequestFailure) -> RendererMsg {
-        RendererMsg::RequestFailed { id, worker, reason }
+    fn request_failed(id: u64, route: RequestRoute, reason: RequestFailure) -> RendererMsg {
+        RendererMsg::RequestFailed {
+            id,
+            worker: route.worker,
+            reason,
+        }
     }
 }
 

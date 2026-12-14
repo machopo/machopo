@@ -801,7 +801,7 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/renderer/src/render_thread.rs": 12,
     "crates/renderer/src/render_thread/css_agent.rs": 1,
     "crates/renderer/src/render_thread/devtools.rs": 4,
-    "crates/renderer/src/render_thread/documents.rs": 51,
+    "crates/renderer/src/render_thread/documents.rs": 46,
     "crates/renderer/src/render_thread/dom_agent.rs": 1,
     "crates/renderer/src/render_thread/log_agent.rs": 1,
     "crates/renderer/src/render_thread/network_agent.rs": 1,
@@ -809,7 +809,7 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/renderer/src/render_thread/page_agent.rs": 1,
     "crates/renderer/src/render_thread/webdriver.rs": 1,
     "crates/renderer/src/websocket.rs": 10,
-    "crates/renderer/src/worker_thread.rs": 17,
+    "crates/renderer/src/worker_thread.rs": 9,
     "crates/viz/src/thread.rs": 3,
     "crates/viz/src/wgpu_renderer.rs": 1,
 }

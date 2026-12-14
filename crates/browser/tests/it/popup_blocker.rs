@@ -70,7 +70,7 @@ fn wait_loaded(tab: &mut TestTab, rx: &Receiver<ContentsEvent>) {
                         return;
                     }
                 }
-                HostRoute::Renderer(_) => {
+                HostRoute::Renderer(_) | HostRoute::EveryTab => {
                     tab.contents
                         .on_renderer_message_from(&mut tab.hosts, renderer, &msg);
                     if matches!(msg, RendererHostMsg::DidFinishLoad { .. }) {
@@ -111,7 +111,7 @@ fn wait_until(
                         &msg,
                     );
                 }
-                HostRoute::Renderer(_) => {
+                HostRoute::Renderer(_) | HostRoute::EveryTab => {
                     tab.contents
                         .on_renderer_message_from(&mut tab.hosts, renderer, &msg);
                 }
@@ -181,6 +181,7 @@ fn wait_tab_loaded(
                         return;
                     }
                 }
+                HostRoute::EveryTab => tab.on_renderer_message_from(hosts, renderer, &msg),
                 _ => {}
             },
             ev => tab.on_navigation_event(hosts, ev),
