@@ -55,8 +55,8 @@
 
 等回答的訊息（帶 `request_id` 的）每一個都有結果，不會讓等的一方永遠等：
 
-- **回答的一方**用 `Responder`（記著請求的編號和路由）回答。`respond` 消耗它；回答被通道拒絕時改送 `RequestFailed { reason: ReplyRefused }`，沒回答就被丟掉時它的 `Drop` 送 `RequestFailed { reason: Dropped }`，對方不在時什麼都不送。回答沒送到時要撤回什麼的（打開的 storage area、建好的分頁）用 `try_respond` 看送的結果。`RequestFailed` 是固定大小的，通道不會因為大小拒絕它。
-- **等的一方**：renderer 的同步呼叫的訊息列在 `RendererHostMsg::sync_request_id`，`sanity.py boundary` 核對它和 `@boundary` 標了 `(sync)` 回答的一致；新增同步呼叫時兩邊都要加。
+- **回答的一方**用 `Responder`（記著請求的編號和路由）回答。`respond` 消耗它；回答被通道拒絕時改送 `RequestFailed { reason: ReplyRefused }`，沒回答就被丟掉時它的 `Drop` 送 `RequestFailed { reason: Dropped }`，對方不在時什麼都不送。回答沒送到時要撤回什麼的（打開的 storage area、建好的分頁）用 `try_respond` 看送的結果。回答之前的部分（載入的轉址、回應的 head）用 `send_part` 送，它交回 `Responder`；被拒時和回答被拒一樣送 `RequestFailed`、之後不再送。等的一方不再等（取消、載入的 client 不在），或回答走了別的路（導覽在別的 renderer commit，commit 帶著編號）時用 `forget`：什麼都不送。`RequestFailed` 是固定大小的，通道不會因為大小拒絕它。
+- **等的一方**：編號來自整個 renderer 一個的計數（`RequestIds`，renderer 的 `MainThreadScheduler::next_request_id`），送之前在那一種請求的表裡登記（同步呼叫的在 scheduler；非同步的在等它的 thread 上，每一種自己的表），收到 `RequestFailed` 時那條 thread 依序問每一種的表，做出那一種原本的失敗訊息。新增一種非同步的請求時，它的表要回答「這個編號是不是我的」並加進那條 thread 問的順序（main thread 的 `RenderThread::request_failure`，worker 的 `run_worker_loop`）。renderer 的同步呼叫的訊息列在 `RendererHostMsg::sync_request_id`，`sanity.py boundary` 核對它和 `@boundary` 標了 `(sync)` 回答的一致；新增同步呼叫時兩邊都要加。
 - **模型**：`request.rs` 和 `base` 的 `sequence_manager/sync_replies.rs` 由 `tla/Requests.tla` 描述（`tla/check.py` 用 TLC 檢查不變式成立、每一部分拿掉都找得到反例）。模型的開頭記著這兩個檔案的 SHA-256：改了其中一個，看過模型（要改就改、跑 `python3 scripts/test.py tla --crate protocol`）之後用 `python3 scripts/sanity.py tla --update` 更新。
 
 ## 新增或修改跨行程訊息的步驟
@@ -77,6 +77,6 @@ python3 scripts/protocol_overview.py --check
 - `crates/protocol/src/bounded.rs` 的單元測試：對所有基本型別、外部固定型別（`gfx`、`site`、`ipc`、`std`）與有界容器以真實 `ipc::codec::encode(..., NoRegions)` 核對最壞編碼長度 `<= MAX_WIRE_LEN`；驗證建構精確邊界、拒收超長輸入、惡意長度反序列化不預配置過大記憶體與 `BoundedWire` 深度／長度上限。
 - `MaxWireLen` 的 `compile_fail` doctest（隨 `cargo test -p protocol` 執行）：驗證裸 `String`／`Vec` 未加界、單一 variant 總長超逾 `MAX_MESSAGE_WIRE_LEN`、以及新訊息偷嵌未遷移 `legacy_unbounded` struct 皆於編譯期失敗。
 - `crates/protocol/tests/it/boundary.rs`：確認所有跨邊界訊息滿足 `Serialize + DeserializeOwned + MaxWireLen + Send + 'static` 且路由封套預算足夠。
-- `crates/protocol/src/request.rs` 的單元測試：`Responder` 回答一次、丟掉時送失敗、被拒時改送失敗、對方不在時不再送、`SendError` 對到哪一種失敗、編號從 1 開始。
+- `crates/protocol/src/request.rs` 的單元測試：`Responder` 回答一次、丟掉時送失敗、被拒時改送失敗、對方不在時不再送、部分在回答之前、被拒的部分讓請求失敗、`forget` 之後不送、`SendError` 對到哪一種失敗、編號從 1 開始。
 - `python3 scripts/test.py tla --crate protocol`：請求的 TLA+ 模型（本機跑，CI 不跑）。
 - `python3 scripts/sanity_boundary_test.py`：針對 `scripts/sanity.py boundary` 的各項檢查（`MaxWireLen`、`legacy_unbounded`、`let_underscore_must_use`、無界 channel、跨行程通道、`BadMessageGuard::LegacyPending` 與 `@boundary` 標註）的獨立單元測試。

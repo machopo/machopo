@@ -1553,10 +1553,11 @@ impl ActiveRoot<'_> {
     }
 
     /// The browser dropped navigation `id` of frame `token`
-    /// (`NavigationDropped`, including HTTP 204/205 no-content responses): it
-    /// no longer loads, and if it is a child frame its parent's `load` no
-    /// longer waits for it (without firing `iframe.onload`), unless it asked
-    /// for another since.
+    /// (`NavigationDropped`, including HTTP 204/205 no-content responses),
+    /// or it failed: it no longer loads, and if it is a child frame its
+    /// parent's `load` no longer waits for it (without firing
+    /// `iframe.onload`), unless it asked for another since. The page stays
+    /// as it is.
     pub(super) fn navigation_dropped(&mut self, token: LocalFrameToken, id: u64) {
         let Some(frame) = self.frame_of_token(token) else {
             return;
@@ -1573,6 +1574,24 @@ impl ActiveRoot<'_> {
         if let Some(parent) = parent {
             self.finish_load(parent);
         }
+    }
+
+    /// The frame of this local root's whose navigation `id` is on its way
+    /// (sent, not committed or dropped): what a failure of the request
+    /// `id` is of, if a navigation.
+    pub(super) fn navigating_frame(&mut self, id: u64) -> Option<LocalFrameToken> {
+        let engine = self.engine.as_mut()?;
+        let mut frames = Vec::from_iter(self.root.root_frame);
+        while let Some(frame) = frames.pop() {
+            if engine
+                .navigation(frame)
+                .is_some_and(|navigation| navigation.begin_id == id)
+            {
+                return engine.frame_token(frame);
+            }
+            frames.extend(engine.child_frames(frame));
+        }
+        None
     }
 
     /// Child frame `token`'s navigation to a `javascript:` URL, which the
@@ -4582,7 +4601,7 @@ impl ActiveRoot<'_> {
                     combined_update.merge(update);
                     continue;
                 }
-                let request_id = crate::loader::next_request_id();
+                let request_id = self.thread.scheduler.next_request_id();
                 if !self.thread.web_fonts.borrow_mut().mark_fetch_sent(
                     &item.key,
                     self.root.token,
@@ -5431,7 +5450,7 @@ impl ActiveRoot<'_> {
         if self.root.network_agent.cache_disabled() {
             request.load_flags = crate::loader::cache_disabled_load_flags(request.load_flags);
         }
-        let request_id = crate::loader::next_request_id();
+        let request_id = self.thread.scheduler.next_request_id();
         if self.root.network_agent.enabled() {
             let initiator = initiator(self);
             if let Some(at) = self.request_frame(frame) {
@@ -5454,16 +5473,17 @@ impl ActiveRoot<'_> {
         self.thread
             .request_urls
             .sent(request_id, self.root.token, &request);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.root.to_browser.send(RendererHostMsg::FetchResource {
+        let sent = self.root.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: None,
             loader,
             request,
         });
+        if let Err(error) = sent {
+            self.thread
+                .scheduler
+                .post_not_sent(Some(self.root.token), request_id, error);
+        }
     }
 
     /// Where a request goes from, as DevTools names it: `frame` and its
@@ -5733,7 +5753,7 @@ impl dom_api::FrameClient for RendererFrameClient {
         has_user_activation: bool,
         referrer_policy: protocol::network::ReferrerPolicy,
     ) {
-        let id = crate::loader::next_begin_navigation_id();
+        let id = self.scheduler.next_request_id();
         #[expect(
             clippy::let_underscore_must_use,
             reason = "legacy unhandled send result"
@@ -5769,7 +5789,7 @@ impl dom_api::FrameClient for RendererFrameClient {
         content_type: &str,
         body: &dom::BodyData,
     ) {
-        let id = crate::loader::next_begin_navigation_id();
+        let id = self.scheduler.next_request_id();
         #[expect(
             clippy::let_underscore_must_use,
             reason = "legacy unhandled send result"
@@ -6122,12 +6142,8 @@ impl dom_api::FrameClient for RendererFrameClient {
             tracing::warn!(?kind, "a navigation of a frame the browser doesn't know");
             return None;
         };
-        let id = crate::loader::next_begin_navigation_id();
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
+        let id = self.scheduler.next_request_id();
+        let sent = self.to_browser.send(RendererHostMsg::BeginNavigation {
             frame: protocol::FrameToken::Local(frame),
             initiator,
             id,
@@ -6142,7 +6158,14 @@ impl dom_api::FrameClient for RendererFrameClient {
                 asked.referrer_policy
             },
         });
-        self.end_cancellation_window_after_task(id);
+        match sent {
+            Ok(()) => self.end_cancellation_window_after_task(id),
+            // Not sent: dropped, as one the browser dropped, once the
+            // engine has booked it.
+            Err(error) => self
+                .scheduler
+                .post_not_sent(Some(self.local_root), id, error),
+        }
         Some(id)
     }
     /// An iframe's navigation, sent as it is asked: the browser hears of
@@ -6270,12 +6293,8 @@ impl dom_api::FrameClient for RendererFrameClient {
             .then(|| self.iframe_initiator(asked, dom));
         let referrer_policy =
             dom.read(|cx| dom_api::element_referrer_policy(cx, asked.owner.get(cx.gc)));
-        let id = crate::loader::next_begin_navigation_id();
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
+        let id = self.scheduler.next_request_id();
+        let sent = self.to_browser.send(RendererHostMsg::BeginNavigation {
             frame,
             initiator,
             id,
@@ -6290,7 +6309,14 @@ impl dom_api::FrameClient for RendererFrameClient {
             has_user_activation: asked.has_user_activation,
             referrer_policy,
         });
-        self.end_cancellation_window_after_task(id);
+        match sent {
+            Ok(()) => self.end_cancellation_window_after_task(id),
+            // Not sent: dropped, as one the browser dropped, once the
+            // engine has booked it.
+            Err(error) => self
+                .scheduler
+                .post_not_sent(Some(self.local_root), id, error),
+        }
         Some(id)
     }
 }
@@ -6434,17 +6460,18 @@ impl RendererLoadSink {
             );
         }
         let loader = origin.loader.map_or(0, |loader| loader.loader);
-        self.request_urls.sent_by_sink(request_id, self.local_root);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_browser.send(RendererHostMsg::FetchResource {
+        self.request_urls
+            .sent_by_sink(request_id, self.local_root, false);
+        let sent = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: None,
             loader,
             request,
         });
+        if let Err(error) = sent {
+            self.scheduler
+                .post_not_sent(Some(self.local_root), request_id, error);
+        }
     }
 }
 
@@ -6565,7 +6592,7 @@ impl dom_api::LoadSink for RendererLoadSink {
         if self.network_agent.cache_disabled() {
             resource.load_flags = crate::loader::cache_disabled_load_flags(resource.load_flags);
         }
-        let request_id = crate::loader::next_request_id();
+        let request_id = self.scheduler.next_request_id();
         // Told to DevTools as it is sent, before anything of its response
         // can come (Blink's `ResourceLoadObserverForFrame::WillSendRequest`).
         if self.network_agent.enabled()
@@ -6600,7 +6627,8 @@ impl dom_api::LoadSink for RendererLoadSink {
         // Through its document's loader: 0, which the browser knows as
         // none, for a document it gave none.
         let loader = origin.loader.map_or(0, |loader| loader.loader);
-        self.request_urls.sent_by_sink(request_id, self.local_root);
+        self.request_urls
+            .sent_by_sink(request_id, self.local_root, true);
         if self
             .to_browser
             .send(RendererHostMsg::FetchResource {
@@ -6611,6 +6639,10 @@ impl dom_api::LoadSink for RendererLoadSink {
             })
             .is_err()
         {
+            // Not through the request's table, as other requests not sent
+            // fail: a beacon has no fetch of the page's for that to fail,
+            // and only a fetch that went nowhere gives back its keepalive
+            // quota.
             self.request_urls.cancelled(request_id);
             self.network_agent.did_cancel(request_id);
             self.scheduler
@@ -6652,7 +6684,7 @@ impl dom_api::LoadSink for RendererLoadSink {
         // Clear `stream_response` before sending the whole-body synchronous
         // XHR load; DevTools receives `is_xhr = true` explicitly.
         resource.stream_response = false;
-        let devtools_id = crate::loader::next_request_id();
+        let devtools_id = self.scheduler.next_request_id();
         let devtools_reported = if self.network_agent.enabled()
             && let (Some(frame_id), Some(document_url)) =
                 (origin.frame_token.clone(), origin.document_url.clone())
@@ -6750,7 +6782,7 @@ impl dom_api::LoadSink for RendererLoadSink {
             request.mode = RequestMode::Cors;
             request.credentials = crate::loader::script_credentials(cors);
         }
-        let request_id = crate::loader::next_request_id();
+        let request_id = self.scheduler.next_request_id();
         self.send(request_id, document, request, origin);
         Some(request_id)
     }
@@ -6763,7 +6795,7 @@ impl dom_api::LoadSink for RendererLoadSink {
         request_origin: Option<&str>,
         origin: &dom_api::FetchOrigin,
     ) -> Option<u64> {
-        let request_id = crate::loader::next_request_id();
+        let request_id = self.scheduler.next_request_id();
         // A blob URL revoked before (the browser hears of it only as the
         // loop turns): its network error, as the browser's would have
         // been, in a task of its own.
@@ -6772,7 +6804,8 @@ impl dom_api::LoadSink for RendererLoadSink {
             && parsed.scheme() == "blob"
             && self.blob_urls.is_revoked(loader, &parsed)
         {
-            self.request_urls.sent_by_sink(request_id, self.local_root);
+            self.request_urls
+                .sent_by_sink(request_id, self.local_root, false);
             self.scheduler.post_request_failed(request_id, &script.url);
             return Some(request_id);
         }
@@ -6811,7 +6844,7 @@ impl dom_api::LoadSink for RendererLoadSink {
             request.mode = RequestMode::Cors;
             request.credentials = crate::loader::script_credentials(cors);
         }
-        let request_id = crate::loader::next_request_id();
+        let request_id = self.scheduler.next_request_id();
         self.send(request_id, document, request, origin);
         Some(request_id)
     }
@@ -7422,6 +7455,7 @@ mod tests {
             keepalive: false,
             use_cors_preflight: false,
             is_xhr: true,
+            is_beacon: false,
         };
         let outcome = sink.fetch_sync(FrameId(0), &request, &dom_api::FetchOrigin::default());
         assert!(matches!(outcome, dom_api::SyncXhrOutcome::NetworkError));

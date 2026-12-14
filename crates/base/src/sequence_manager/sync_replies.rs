@@ -53,14 +53,14 @@ impl<R> SyncReplies<R> {
     }
 
     /// The answer `reply` to the call `id`: kept for it if it waits and has
-    /// none yet, else dropped. Whether it was kept.
-    pub(super) fn post(&mut self, id: u64, reply: R) -> bool {
+    /// none yet, else given back (for no call: late, or another waiter's).
+    pub(super) fn post(&mut self, id: u64, reply: R) -> Result<(), R> {
         match self.calls.get_mut(&id) {
             Some(slot @ None) => {
                 *slot = Some(reply);
-                true
+                Ok(())
             }
-            Some(Some(_)) | None => false,
+            Some(Some(_)) | None => Err(reply),
         }
     }
 
@@ -112,24 +112,24 @@ mod tests {
         let mut replies = SyncReplies::default();
         replies.expect(1);
         assert_eq!(replies.take(1), Waited::Waiting);
-        assert!(replies.post(1, "one"));
-        assert!(!replies.post(1, "again"));
+        assert_eq!(replies.post(1, "one"), Ok(()));
+        assert_eq!(replies.post(1, "again"), Err("again"));
         assert_eq!(replies.take(1), Waited::Answered("one"));
         assert_eq!(replies.take(1), Waited::Over);
         replies.expect(2);
         replies.forget(2);
-        assert!(!replies.post(2, "given up"));
-        assert!(!replies.post(3, "never asked"));
+        assert_eq!(replies.post(2, "given up"), Err("given up"));
+        assert_eq!(replies.post(3, "never asked"), Err("never asked"));
         assert!(replies.is_empty());
         replies.expect(4);
         replies.expect(5);
-        assert!(replies.post(5, "five"));
+        assert_eq!(replies.post(5, "five"), Ok(()));
         assert_eq!(replies.take_answered(), [(5, "five")]);
         assert_eq!(replies.take(4), Waited::Waiting);
         replies.close();
         assert!(replies.is_empty());
         replies.expect(6);
-        assert!(!replies.post(6, "after the thread went"));
+        assert!(replies.post(6, "after the thread went").is_err());
         assert_eq!(replies.take(6), Waited::Over);
         assert!(replies.is_empty());
     }

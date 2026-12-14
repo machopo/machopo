@@ -70,8 +70,8 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
 ### 第 2 段：請求和回答
 
 - **型別**（`protocol` 裡自己的檔案，模型描述的就是它）：
-  - 請求的一方：`PendingRequests<R>`，一張「編號 → 等的人」的表。`send` 先登記再送，送不出去當場從表裡拿掉、回失敗；收到回答或 `RequestFailed` 時拿掉、交給等的人；通道結束、`DestroyLocalRoot` 或等的一方放棄時，把相關的全部失敗或拿掉。晚到的回答找不到就丟掉。
-  - 回答的一方：`Responder<R>`，從請求做出來，記著編號和請求原本的路由（local root、worker）。`respond(reply)` 消耗它；被拒時改送 `RequestFailed { reason: ReplyRefused }`。沒有回答就被丟掉時，`Drop` 送 `RequestFailed { reason: Dropped }`。
+  - 請求的一方：「編號 → 等的人」的表（非同步的在等它的 thread 上、每一種各一張，就是今天記著它的那一張；同步呼叫的在 scheduler 的 `SyncReplies`，決定 9）。`send` 先登記再送，送不出去當場從表裡拿掉、回失敗；收到回答或 `RequestFailed` 時拿掉、交給等的人；通道結束、`DestroyLocalRoot` 或等的一方放棄時，把相關的全部失敗或拿掉。晚到的回答找不到就丟掉。
+  - 回答的一方：`Responder<R>`，從請求做出來，記著編號和請求原本的路由（local root、worker）。`respond(reply)` 消耗它；被拒時改送 `RequestFailed { reason: ReplyRefused }`。沒有回答就被丟掉時，`Drop` 送 `RequestFailed { reason: Dropped }`。回答之前的部分（轉址、回應的 head）用 `send_part`，被拒時和回答被拒一樣；請求的一方不再等（取消、載入的 client 不在）或回答走了別的路（導覽在別的 renderer commit）時用 `forget`，不送東西。
   - `RequestFailed { id, route, reason }` 兩個方向各一則，固定大小。`reason`：送不出去、對方不在、回答的一方丟掉、回答被拒。
 - **編號**：一個方向一個空間。renderer 這一側今天是每條 thread 自己的計數（`loader::next_request_id` 是 thread-local，同步呼叫的 `call_ids`、blob 的讀、worker 各有一個），換成整個 renderer 一個 atomic 的計數；Browser 這一側（`InputRouter`、commit 等）同樣一個。
 - **同步呼叫**：`sync_call(_of)` 的 `send` 回傳送的結果，被拒時當場回 `Err`；IO thread 收到 `RequestFailed` 時和回答一樣交給 `sync_wait`。呼叫的地方（字型、cookie、storage、`CreateNewWindow`、同步 XHR）各自把 `Err` 變成頁面看到的失敗。
@@ -79,7 +79,7 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
 - **Browser 裡的兩個**：截圖的 `Reply` 和 `net` 的 `send_cookies` 的 `done` 用 `Responder` 的同一個保證（被丟掉時回失敗）。
 - **換過去的順序**：先從 `protocol` 窮舉每一種請求和它的回答（`request_id` 之外用別的名字的也算：導覽、IndexedDB、WebSocket、blob 的讀、shared worker），列成表，再逐一換；每一種一個反面測試。表和每一種失敗時頁面看到什麼在「已決定的事項」第 8 條，今天的編號和失敗的路在 `details.md` 的「編號和已有的失敗的路」。分三小段：
   - 2a：型別、兩個方向各一個編號、模型和它的指紋、`test.py tla`；renderer 的同步呼叫（字型、cookie、storage、`window.open`、同步 XHR、worker 的同步載入）換過去。
-  - 2b：renderer 非同步等的換過去（導覽、載入、blob、IndexedDB、WebSocket、worker、`<select>` 的選單）。
+  - 2b：renderer 非同步等的換過去，分兩段（決定 9）：2b1 是統一的編號、`RequestFailed` 找到它的表、`Responder` 回答好幾則、載入（包括 worker 的）和導覽；2b2 是 blob、IndexedDB、WebSocket、`SharedWorker` 的連線、`<select>` 的選單。
   - 2c：Browser 等 renderer 的，和 Browser 裡的兩個回答。
 - **模型**：`protocol` 的 `tla` 目錄裡的「請求和回答」：兩端、一條有上限的通道（會拒絕、會滿、會關）、回答的一方會丟掉、等的一方會放棄。不變式：每一個登記的請求最後恰好得到一個結果；放棄之後的回答不被交出；通道結束之後表是空的；Browser 的 UI 不等 renderer。每一個不變式同時是 debug build 的斷言。
 
@@ -111,7 +111,7 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
 ### 分階段
 
 1. **送的結果**：決定 1。
-2. **請求和回答**：決定 2、7、8。先列出每一種請求（從 `protocol` 的訊息窮舉，不從情境），再逐一換過去；分成 2a、2b、2c 三小段（「詳細設計」的第 2 段）。
+2. **請求和回答**：決定 2、7、8、9。先列出每一種請求（從 `protocol` 的訊息窮舉，不從情境），再逐一換過去；分成 2a、2b（2b1、2b2）、2c 三小段（「詳細設計」的第 2 段）。
 3. **期限和沒有回應**：決定 3、5、6。
 4. **預算表**：決定 4。和 2、3 互不相依。
 
@@ -208,6 +208,11 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
    - **不在第 2 段**：輸入的 ack、焦點交接和 `BeginFrame` 在第 3 段（輸入的 ack 沒有編號，只照順序對）。`DidFinishLoad`、`RegisterBlobUrl`、`BroadcastChannel` 的登記和送是沒有回答的通知（「不在範圍內」的第二條）。
    - 三家的共同點：很多請求在對方不在時什麼都不給，頁面永遠等（Chromium 的 `indexedDB.databases()`、`navigator.clipboard.readText()`、斷線時的 `SharedWorker`；Firefox 的 IndexedDB、WebSocket；WebKit 的 `SharedWorker`）。這份的做法是每一種都有結果，所以有幾項比三家都多。
 
+9. **2b 的實作：renderer 這一側每一種請求各一張表，`SharedWorker` 連上時回答，2b 分兩段**（2026-12-14，2b 開始時確認）。程式的清單是 2b 開始時子代理在 `0211`（`c0144823`）上逐處讀的；三家是子代理讀的原始碼（Chromium `c51b7bbb`、Firefox `fe174cf2`、WebKit `b5182254`），`SharedWorker` 的三家是自己讀的。
+   - **非同步的請求在等它的 thread 上，每一種各一張表；`RequestFailed` 來時那條 thread 依序問每一種**：今天每一種請求已經各有一張記著它在等的表（載入的 `RequestUrls`、EventSource 的 `by_request`、DOM 裡各 frame 的導覽、IndexedDB 的請求、worker 的 `fetches`……），照舊由那條 thread 擁有、不用鎖，登記時 debug build 斷言同一個編號不登記兩次。沒有通用的 `PendingRequests<W>`：2b 開始時寫了它，給純粹「編號 → 等的人」的表用，動手時 2b1 的表（載入、EventSource、導覽、worker 的載入）每一張都帶著自己的資料和方法，沒有一張用得上它，沒有使用者就拿掉（2026-12-14）；2b2 的表（blob 的讀、WebSocket 的 blob）今天也各是自己的 map。IO thread 收到 `RequestFailed` 時，`worker` 有值的照今天的路交給那個 worker；沒有的先問同步呼叫的表（`SyncReplies`）收不收，不收就排給 main thread。那條 thread 依序問每一種「這個編號是你的嗎」，編號在 renderer 裡不重複，最多一種說是；它在 renderer 這一側做出那一種請求今天的失敗訊息，交給原本處理它的程式，每一種的失敗只有一條路。同步呼叫留在 `SyncReplies`：等的 thread 停著、不跑 task，只能由 IO thread 直接叫醒。這和決定 2 的「同步和非同步用同一張表」字面上不同：每一張表的保證一樣（送之前登記、送不出去當場失敗、放棄的拿掉、晚到的丟掉），模型描述的是這些保證。不選每條 thread 再加一張通用的表（「編號 → 哪一種」，2b 開始時先確認了它，動手時改掉，2026-12-14 確認）：導覽和 IndexedDB 的狀態在 DOM 裡拿不掉，每一筆要記兩份，每一條拿掉的路都要兩邊一起改，漏一條就漏記憶體，載入以外每個請求多一次插入和移除；依序問只在失敗時多查幾次。不選整個 renderer 一張、放在 IO thread：每個請求登記都要拿鎖，載入在熱路徑上，找到之後還是要排 task 給擁有它的 thread。三家：Chromium 每個 interface endpoint 一張（綁在一個 sequence 上），Firefox 每個 actor 一張（actor 在一條 thread 上），都是每一種各一張；WebKit 每條 connection 一張（有鎖，回答再派到各自的 thread）。
+   - **`SharedWorker` 連上時回答 `RendererMsg::SharedWorkerConnected { client_id }`**：固定大小，每次連線多一則；連線的那一筆收到它或 `SharedWorkerError` 時拿掉。不選那一筆留到 `SharedWorker` 物件不在：違反「表裡只有還在等的」，模型和斷言都要開例外。三家：Chromium 有 `SharedWorkerClient::OnConnected`，WebKit 每個物件收到 `NotifyWorkerObjectOfLoadCompletion`（成功時 error 是空的），Firefox 每個物件一個 actor、沒有連上的訊息（actor 在就是連著）。
+   - **2b 分成 2b1 和 2b2**：2b1 是統一的編號、`RequestFailed` 找到它的表、`Responder` 回答好幾則（轉址、head、串流；中間一則被拒時整個請求失敗）、載入（main thread 和 worker，包括 worker 同步載入收 `RequestFailed` 的一半和 `new Worker()` 的 script）、導覽（補上 main frame 被丟掉的路）、模型；2b2 是 blob 的讀、IndexedDB、WebSocket、`SharedWorker` 的連線、`<select>` 的選單。每段各自跑 mutation test，`test.py boundary` 和 `bench.py ipc` 在 2b 做完時跑。
+   - 照決定 2、8 做、不另外選的：編號全部改用 renderer 一個的 `RequestIds`（IndexedDB 在 `dom_js` 的計數照 WebSocket 的做法從外面給；`DedicatedWorkerCreated`、`ShowPopupMenu` 和 `PopupMenuClosed` 加上編號）；每個送請求的地方讀送的結果，送不出去走本地的失敗路；導覽在別的 renderer commit 時 Browser 用掉 `Responder`、不送東西，renderer 那一筆隨著 frame 換出去拿掉；debug build 斷言同一個編號不登記兩次、每一筆只拿掉一次。剪貼簿 renderer 不等（等的是 Browser 的 `InputRouter`），不在 2b。
 
 ## 待決定
 

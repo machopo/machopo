@@ -3635,12 +3635,15 @@ mod tests {
         let make_nav =
             |id: u64, renderer: u64, frame: LocalFrameToken, begin_id: u64| NavigationRequest {
                 id,
-                begin: Some(crate::navigation_request::BeginSource {
-                    renderer: RendererId(renderer),
-                    frame: FrameToken::Local(frame),
-                    id: begin_id,
-                    handle: RendererHandle::detached_for_testing(renderer, frame),
-                }),
+                begin: Some(crate::navigation_request::BeginSource::new(
+                    RendererId(renderer),
+                    FrameToken::Local(frame),
+                    protocol::request::Responder::new(
+                        RendererHandle::detached_for_testing(renderer, frame).sender(),
+                        begin_id,
+                        protocol::request::RequestRoute::default(),
+                    ),
+                )),
                 url: "https://example.test/".into(),
                 redirects: crate::origin_bound::RedirectChain::default(),
                 commit_params: crate::render_process_host::CommitParams::new(

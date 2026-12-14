@@ -10,18 +10,53 @@ use protocol::network::{CompletionStatus, NetError, NetErrorCode, ResponseHead};
 
 use crate::cross_origin_opener_policy::CrossOriginOpenerPolicyStatus;
 use crate::origin_bound::RedirectChain;
-use crate::render_process_host::{CommitParams, LoadCompleter, RendererHandle, RendererId};
+use protocol::renderer::RendererMsg;
+use protocol::request::Responder;
+use renderer::RendererSender;
+
+use crate::render_process_host::{CommitParams, LoadCompleter, RendererId};
 
 /// Which renderer asked for a navigation (`BeginNavigation`), the token
 /// (`Local` or `Remote`) that renderer used for the target frame, its own
-/// per-renderer `begin_id`, and a handle back to the requesting local root so
-/// `NavigationDropped` reaches the exact requester even across processes.
-#[derive(Clone)]
+/// number for it (`begin_id`, the renderer's one count's), and what answers
+/// it: the commit, which carries the number, or `NavigationDropped`; let go
+/// of unanswered (the navigation gone some other way), it tells the
+/// requesting local root its request failed.
 pub(crate) struct BeginSource {
     pub(crate) renderer: RendererId,
     pub(crate) frame: FrameToken,
     pub(crate) id: u64,
-    pub(crate) handle: RendererHandle,
+    answer: Responder<RendererSender>,
+}
+
+impl BeginSource {
+    pub(crate) fn new(
+        renderer: RendererId,
+        frame: FrameToken,
+        answer: Responder<RendererSender>,
+    ) -> Self {
+        Self {
+            renderer,
+            frame,
+            id: answer.id(),
+            answer,
+        }
+    }
+
+    /// The renderer's navigation won't commit: it is told.
+    pub(crate) fn dropped(self) {
+        let frame = self.frame;
+        self.answer
+            .respond(|id| RendererMsg::NavigationDropped { frame, id });
+    }
+
+    /// It commits (the commit, in the renderer that asked, carries its
+    /// number; in another, that renderer's frame goes with the swap): the
+    /// renderer that asked.
+    pub(crate) fn commits(self) -> RendererId {
+        self.answer.forget();
+        self.renderer
+    }
 }
 
 /// A navigation loading: what the browser's navigation `id` is, the

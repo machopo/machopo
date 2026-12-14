@@ -32,15 +32,16 @@ TLC_VERSION = "1.7.4"
 TLC_URL = f"https://github.com/tlaplus/tlaplus/releases/download/v{TLC_VERSION}/tla2tools.jar"
 TLC_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
-REQUESTS = ["TypeOK", "OneResult", "OwnResult", "NoWaitForNothing", "TableHoldsOnlyWaiting",
-            "EmptyWhenClosed"]
+REQUESTS = ["TypeOK", "OneResult", "EndsWithResult", "OwnResult", "NoWaitForNothing",
+            "TableHoldsOnlyWaiting", "EmptyWhenClosed"]
 
 # Each model's sizes (its constants but `Mutation`), and its checks:
 # (mutation, extra constants, invariants checked, the invariant TLC must
 # find violated or None when all must hold, why).
 MODELS = {
     "Requests": {
-        "sizes": [{"Calls": "2"}, {"Calls": "3"}],
+        "sizes": [{"Calls": "2", "Async": "FALSE"}, {"Calls": "3", "Async": "FALSE"},
+                  {"Calls": "2", "Async": "TRUE"}],
         "checks": [
             ("none", {}, REQUESTS, None, "requests and their answers"),
             ("register_after_send", {}, ["NoWaitForNothing"], "NoWaitForNothing",
@@ -59,6 +60,12 @@ MODELS = {
              "calls left in the table of a thread that has gone"),
             ("reused_number", {}, ["OwnResult"], "OwnResult",
              "a number used again: the next call takes the answer to one that gave up"),
+            ("no_refused_part_failure", {}, ["NoWaitForNothing"], "NoWaitForNothing",
+             "a part the channel refused, and nothing in its place: its call waits"),
+            ("part_ends_call", {}, ["EndsWithResult"], "EndsWithResult",
+             "a part taken as the answer: the call ends before its answer"),
+            ("forget_while_waiting", {}, ["NoWaitForNothing"], "NoWaitForNothing",
+             "a request the browser let go of saying nothing while its call waits"),
         ],
     },
 }

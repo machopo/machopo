@@ -324,6 +324,8 @@ PROTOCOL_ALLOWED = {
             "the answering side's `Responder` makes its answer: a function's argument, not a message",
         "pub fn try_respond(mut self, reply: impl FnOnce(u64) -> W::Msg) -> Result<(), SendError> {":
             "the answering side's `Responder` makes its answer: a function's argument, not a message",
+        "pub fn send_part(mut self, part: impl FnOnce(u64) -> W::Msg) -> Result<Self, SendError> {":
+            "the answering side's `Responder` makes a part of its answer: a function's argument, not a message",
     },
 }
 
@@ -398,13 +400,7 @@ STATICS_ALLOWED = {
         "a unit test's flag, set as its worker's engine goes (its module is the tests')",
     ("crates/bindings/src/unified_heap.rs", "RECEIVER_UNWRAPS"): "tests' counters (thread-local)",
     ("crates/renderer/src/frame_view.rs", "NEXT_DOCUMENT_ID"):
-        "the renderer's next document id (thread-local: each renderer's thread its own, as its request ids)",
-    ("crates/renderer/src/loader.rs", "NEXT_REQUEST_ID"):
-        "the renderer's next request id (thread-local: each renderer's thread its own; Blink's "
-        "`CreateUniqueIdentifier`)",
-    ("crates/renderer/src/loader.rs", "NEXT_BEGIN_NAVIGATION_ID"):
-        "the renderer's next navigation number (thread-local: each renderer's thread its own, as "
-        "its request ids)",
+        "the renderer's next document id (thread-local: each renderer's thread its own)",
     ("crates/bindings/src/isolate_state.rs", "INFO_SCOPES"): "tests' counters (thread-local)",
     ("crates/bindings/src/isolate_state.rs", "INFO_HANDLES"): "tests' counters (thread-local)",
     ("crates/dom_js/src/info_front.rs", "SIZE_REPORT_SCOPES"): "tests' counters (thread-local)",
@@ -790,7 +786,7 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/browser/src/font_data_service.rs": 1,
     "crates/browser/src/indexed_db.rs": 3,
     "crates/browser/src/port_router.rs": 1,
-    "crates/browser/src/render_process_host.rs": 25,
+    "crates/browser/src/render_process_host.rs": 13,
     "crates/browser/src/shared_worker.rs": 1,
     "crates/browser/src/web_contents.rs": 15,
     "crates/browser/src/websocket.rs": 2,
@@ -801,13 +797,13 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/renderer/src/blob.rs": 4,
     "crates/renderer/src/broadcast_channel.rs": 3,
     "crates/renderer/src/child_process.rs": 4,
-    "crates/renderer/src/eventsource.rs": 3,
+    "crates/renderer/src/eventsource.rs": 2,
     "crates/renderer/src/loader.rs": 3,
     "crates/renderer/src/port_bridge.rs": 1,
     "crates/renderer/src/render_thread.rs": 12,
     "crates/renderer/src/render_thread/css_agent.rs": 1,
     "crates/renderer/src/render_thread/devtools.rs": 4,
-    "crates/renderer/src/render_thread/documents.rs": 60,
+    "crates/renderer/src/render_thread/documents.rs": 56,
     "crates/renderer/src/render_thread/dom_agent.rs": 1,
     "crates/renderer/src/render_thread/log_agent.rs": 1,
     "crates/renderer/src/render_thread/network_agent.rs": 1,
@@ -815,7 +811,7 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/renderer/src/render_thread/page_agent.rs": 1,
     "crates/renderer/src/render_thread/webdriver.rs": 1,
     "crates/renderer/src/websocket.rs": 11,
-    "crates/renderer/src/worker_thread.rs": 22,
+    "crates/renderer/src/worker_thread.rs": 19,
     "crates/viz/src/thread.rs": 3,
     "crates/viz/src/wgpu_renderer.rs": 1,
 }

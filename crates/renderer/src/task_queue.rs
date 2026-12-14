@@ -692,6 +692,13 @@ impl MainThreadScheduler {
         Ok(())
     }
 
+    /// A new number for a request that waits for the browser's answer, from
+    /// whichever thread sends it: unique in the renderer, so the browser
+    /// tells one failed by its number alone.
+    pub(crate) fn next_request_id(&self) -> u64 {
+        self.request_ids.next()
+    }
+
     /// A new dedicated worker's local number, from 1, for the JS `Worker`
     /// object in whichever thread made it.
     pub(crate) fn next_worker_id(&self) -> u64 {
@@ -805,6 +812,29 @@ impl MainThreadScheduler {
         );
     }
 
+    /// That the main thread's request `id`, of `local_root`, wasn't sent
+    /// (`error`): after the tasks posted before, it fails as one the
+    /// browser said failed would, through its own table (in a task of its
+    /// own: the caller may be in script).
+    pub(crate) fn post_not_sent(
+        &self,
+        local_root: Option<LocalFrameToken>,
+        id: u64,
+        error: protocol::control_channel::SendError,
+    ) {
+        self.post_best_effort(
+            TaskQueue::Browser,
+            MainThreadTask::Browser {
+                local_root,
+                msg: Box::new(RendererMsg::RequestFailed {
+                    id,
+                    worker: None,
+                    reason: error.into(),
+                }),
+            },
+        );
+    }
+
     /// The network error of request `request_id`, which went nowhere (a
     /// revoked blob URL's script): after the browser's messages posted
     /// before, as the browser's answer would have been, with its error
@@ -877,7 +907,7 @@ impl MainThreadScheduler {
         // The whole of the wait, with the message sent in it: what the
         // tests that count the main thread's waits for the browser count.
         let _span = trace_event::trace_event!("SyncCall");
-        let id = self.request_ids.next();
+        let id = self.next_request_id();
         // Before it is sent: its answer may come before `sync_wait` looks.
         self.state.expect_reply(id);
         if let Err(error) = send(id) {
@@ -896,8 +926,8 @@ impl MainThreadScheduler {
     }
 
     /// The browser's answer to the call numbered `id` (`sync_call`), for
-    /// that call alone.
-    fn post_reply(&self, id: u64, reply: RendererMsg) -> Result<(), RendererGone> {
+    /// that call alone; given back if no call waits for it.
+    fn post_reply(&self, id: u64, reply: RendererMsg) -> Result<Option<RendererMsg>, RendererGone> {
         self.state.post_reply(id, reply).map_err(|_| RendererGone)
     }
 
@@ -1262,14 +1292,21 @@ impl RendererSender {
             }
             return Ok(());
         }
-        // An answer the main thread waits for, not a task; or that the
-        // request it waits for failed.
-        if let RendererMsg::RequestFailed {
-            id: request_id,
-            worker: None,
-            ..
-        }
-        | RendererMsg::StorageAreaOpened { request_id, .. }
+        // That a request of the main thread's failed: a call's, which it
+        // waits for as for an answer; else the request's own table's, on
+        // the main thread, as a task.
+        let msg = match msg {
+            RendererMsg::RequestFailed {
+                id, worker: None, ..
+            } => match scheduler.post_reply(id, msg)? {
+                Some(not_a_call) => not_a_call,
+                None => return Ok(()),
+            },
+            msg => msg,
+        };
+        // An answer the main thread waits for, not a task; a late one is
+        // dropped.
+        if let RendererMsg::StorageAreaOpened { request_id, .. }
         | RendererMsg::Cookies { request_id, .. }
         | RendererMsg::CookiesEnabled { request_id, .. }
         | RendererMsg::FontFamily { request_id, .. }
@@ -1279,7 +1316,7 @@ impl RendererSender {
         | RendererMsg::NewWindowCreated { request_id, .. }
         | RendererMsg::SyncResourceResponse { request_id, .. } = msg
         {
-            return scheduler.post_reply(request_id, msg);
+            return scheduler.post_reply(request_id, msg).map(drop);
         }
         let (queued, interrupt) = match msg {
             RendererMsg::DevToolsAttach { session, state } => {
@@ -1783,6 +1820,36 @@ mod tests {
             tasks.try_next(|_| true),
             Some(crate::worker_thread::WorkerTask::Browser(msg))
                 if matches!(*msg, RendererMsg::RequestFailed { id: 1, worker: Some(w), .. } if w == worker)
+        ));
+    }
+
+    /// That a request of the main thread's failed goes to the call that
+    /// waits for it, if one does; else to the main thread's tasks, of its
+    /// local root, for the request's own table there.
+    #[test]
+    fn a_failed_request_no_call_waits_for_is_a_main_thread_task() {
+        let (sender, _compositor, receiver) = channel();
+        let root = LocalFrameToken([5; 16]);
+        receiver.expect_reply_for_testing(1);
+        for id in [1, 2] {
+            sender
+                .send(
+                    Some(root),
+                    RendererMsg::RequestFailed {
+                        id,
+                        worker: None,
+                        reason: RequestFailure::Dropped,
+                    },
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            receiver.take_replies_for_testing().as_slice(),
+            [RendererMsg::RequestFailed { id: 1, .. }]
+        ));
+        assert!(matches!(
+            receiver.drain_browser_messages_for_testing().as_slice(),
+            [(Some(got), RendererMsg::RequestFailed { id: 2, .. })] if *got == root
         ));
     }
 

@@ -1,5 +1,6 @@
 # A `fetch()` upload of 200 MiB, from the page and from a worker: the whole
-# body is in the one message that asks for the request, which is refused.
+# body is in the one message that asks for the request, which is refused:
+# the fetch fails with a `TypeError` (Chrome's goes through).
 page = "upload-over-a-message.html"
 
 [expected]

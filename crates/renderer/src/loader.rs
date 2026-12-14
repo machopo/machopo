@@ -9,15 +9,14 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use base::SequenceNumber;
 use dom_api::FrameId;
 use protocol::LocalFrameToken;
 use protocol::control_channel::BrowserSender;
 use protocol::network::{
-    CredentialsMode, LoadFlags, LoadResult, RedirectMode, RequestDestination, RequestMode,
-    ResourceRequest,
+    CredentialsMode, LoadFlags, LoadResult, NetError, NetErrorCode, RedirectMode,
+    RequestDestination, RequestMode, ResourceRequest,
 };
-use protocol::renderer::RendererHostMsg;
+use protocol::renderer::{RendererHostMsg, RendererMsg};
 
 /// What DevTools calls `document`'s loader (`loaderId`): the navigation
 /// that brought it; for one none brought (a child frame's first
@@ -33,34 +32,32 @@ pub(crate) fn devtools_loader_id(
     )
 }
 
-thread_local! {
-    /// The renderer's next request id: each renderer's thread its own, so
-    /// what the render thread sends and what the engine's load sink sends
-    /// are numbered apart without sharing anything (Blink's
-    /// `CreateUniqueIdentifier`, its process's). A `RefCell`: a
-    /// `SequenceNumber` hands out the next by `&mut`, and no borrow of it
-    /// outlives `next_request_id`.
-    static NEXT_REQUEST_ID: RefCell<SequenceNumber<u64>> =
-        const { RefCell::new(SequenceNumber::starting_at(1)) };
-}
-
-/// A new request id, unique in this renderer.
-pub(crate) fn next_request_id() -> u64 {
-    NEXT_REQUEST_ID.with_borrow_mut(SequenceNumber::get_next)
-}
-
-thread_local! {
-    /// The renderer's number for its next navigation (`BeginNavigation`'s
-    /// `id`): its thread's own, as `NEXT_REQUEST_ID` is, so what the render
-    /// thread sends and what the engine's frame client sends are numbered
-    /// apart without sharing anything.
-    static NEXT_BEGIN_NAVIGATION_ID: RefCell<SequenceNumber<u64>> =
-        const { RefCell::new(SequenceNumber::starting_at(1)) };
-}
-
-/// A new navigation number, unique in this renderer.
-pub(crate) fn next_begin_navigation_id() -> u64 {
-    NEXT_BEGIN_NAVIGATION_ID.with_borrow_mut(SequenceNumber::get_next)
+/// What tells the thread that waits for load `request_id` (of `worker`'s,
+/// if a worker's) that it failed with `error`, as the browser would: a
+/// `streaming` one's end with the error, another's response the error.
+pub(crate) fn load_failure(
+    request_id: u64,
+    worker: Option<protocol::WorkerToken>,
+    streaming: bool,
+    error: NetError,
+) -> RendererMsg {
+    if streaming {
+        RendererMsg::ResourceComplete {
+            request_id,
+            worker,
+            status: protocol::network::CompletionStatus {
+                error: Some(error),
+                encoded_body_length: 0,
+                completion_time: ipc::TimeTicks::now(),
+            },
+        }
+    } else {
+        RendererMsg::ResourceResponse {
+            request_id,
+            worker,
+            result: Err(error),
+        }
+    }
 }
 
 /// Each in-flight request the render thread or a local root's load sink sent,
@@ -80,6 +77,10 @@ pub(crate) struct RequestUrls(Rc<RefCell<HashMap<u64, RequestRecord>>>);
 struct RequestRecord {
     local_root: LocalFrameToken,
     url: Option<String>,
+    /// Its response comes as its head, then how it ended
+    /// (`ResourceResponseHead`, `ResourceComplete`): a `fetch()`'s, an
+    /// XHR's.
+    streaming: bool,
 }
 
 impl RequestUrls {
@@ -90,25 +91,51 @@ impl RequestUrls {
         local_root: LocalFrameToken,
         request: &ResourceRequest,
     ) {
-        self.0.borrow_mut().insert(
+        self.record(
             request_id,
             RequestRecord {
                 local_root,
                 url: Some(request.url.clone()),
+                streaming: request.stream_response,
             },
         );
     }
 
     /// Request `request_id` is being sent by `local_root`'s `LoadSink` (its
-    /// URL is kept on the DOM's own record).
-    pub(crate) fn sent_by_sink(&self, request_id: u64, local_root: LocalFrameToken) {
-        self.0.borrow_mut().insert(
+    /// URL is kept on the DOM's own record), its response `streaming` or
+    /// all at once.
+    pub(crate) fn sent_by_sink(
+        &self,
+        request_id: u64,
+        local_root: LocalFrameToken,
+        streaming: bool,
+    ) {
+        self.record(
             request_id,
             RequestRecord {
                 local_root,
                 url: None,
+                streaming,
             },
         );
+    }
+
+    fn record(&self, request_id: u64, record: RequestRecord) {
+        let earlier = self.0.borrow_mut().insert(request_id, record);
+        // Numbers come from the renderer's one count, never twice: an
+        // earlier record is a bug that would end the wrong request.
+        debug_assert!(earlier.is_none(), "request {request_id} sent twice");
+    }
+
+    /// What the browser would have sent had request `request_id`, in
+    /// flight, failed to load (`NetErrorCode::Failed`): a streaming one's
+    /// end with the error (after its head, its body's), another's response
+    /// the error. None for one not in flight.
+    pub(crate) fn failure(&self, request_id: u64) -> Option<RendererMsg> {
+        let requests = self.0.borrow();
+        let record = requests.get(&request_id)?;
+        let error = NetError::new(NetErrorCode::Failed, record.url.clone().unwrap_or_default());
+        Some(load_failure(request_id, None, record.streaming, error))
     }
 
     /// Which local root sent `request_id`, while it is still in flight.
@@ -567,6 +594,56 @@ pub(crate) fn script_cors(mode: CredentialsMode) -> dom::ScriptCors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A load in flight that failed ends as the browser would end it with
+    /// a network error: a streaming one's with its end, another's with its
+    /// response (named by its URL, if the table has it); one not in flight,
+    /// not at all.
+    #[test]
+    fn a_failed_load_ends_as_its_kind_does() {
+        let urls = RequestUrls::default();
+        let root = LocalFrameToken([1; 16]);
+        let image = ResourceRequest::new("https://a.test/i", RequestDestination::Image);
+        let mut fetch = ResourceRequest::new("https://a.test/f", RequestDestination::Empty);
+        fetch.stream_response = true;
+        urls.sent(1, root, &image);
+        urls.sent(2, root, &fetch);
+        urls.sent_by_sink(3, root, true);
+        urls.sent_by_sink(4, root, false);
+        let failed = |error: &NetError| error.code == NetErrorCode::Failed;
+        assert!(matches!(
+            urls.failure(1),
+            Some(RendererMsg::ResourceResponse { request_id: 1, worker: None, result: Err(error) })
+                if failed(&error) && error.detail == "https://a.test/i"
+        ));
+        for id in [2, 3] {
+            assert!(matches!(
+                urls.failure(id),
+                Some(RendererMsg::ResourceComplete { request_id, worker: None, status })
+                    if request_id == id && status.error.as_ref().is_some_and(failed)
+            ));
+        }
+        assert!(matches!(
+            urls.failure(4),
+            Some(RendererMsg::ResourceResponse { request_id: 4, result: Err(error), .. })
+                if failed(&error)
+        ));
+        urls.answered(1);
+        urls.cancelled(2);
+        assert!(urls.failure(1).is_none());
+        assert!(urls.failure(2).is_none());
+        assert!(urls.failure(9).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "sent twice")]
+    #[cfg(debug_assertions)]
+    fn a_number_sent_twice_is_a_bug() {
+        let urls = RequestUrls::default();
+        let root = LocalFrameToken([1; 16]);
+        urls.sent_by_sink(1, root, false);
+        urls.sent_by_sink(1, root, true);
+    }
 
     #[test]
     fn a_subresource_goes_by_its_documents_load_unless_it_says() {

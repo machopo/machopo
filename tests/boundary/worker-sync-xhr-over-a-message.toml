@@ -1,5 +1,6 @@
-# A synchronous XHR of 200 MiB on a dedicated worker's thread: the worker
-# waits for good for the refused message; the page goes on.
+# A synchronous XHR of 200 MiB on a dedicated worker's thread: the browser
+# says the load whose answer was refused failed, and `send()` throws
+# `NetworkError`, as on the page's main thread.
 page = "worker-sync-xhr-over-a-message.html"
 
 [expected]

@@ -29,6 +29,7 @@ use protocol::viz::{
 use protocol::{
     DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken, TabId,
 };
+use renderer::RendererSender;
 
 use net::cross_origin_opener_policy::CrossOriginOpenerPolicy;
 
@@ -704,13 +705,15 @@ pub struct InitiatorState {
 /// and begin it with what the browser has of it
 /// (`WebContents::begin_initiated_elsewhere`): Chromium finds the initiator
 /// by its token in a table of every frame's (`RenderFrameHostImpl::FromFrameToken`).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct InitiatedElsewhere {
     renderer: RendererId,
     frame_token: FrameToken,
     frame: FrameTreeNodeId,
     initiator: LocalFrameToken,
-    id: u64,
+    /// What answers the renderer's `BeginNavigation`: dropped unanswered
+    /// (the embedder found no tab for it), it tells the navigation failed.
+    answer: Responder<RendererSender>,
     kind: BeginNavigationKind,
     devtools_initiator: Option<String>,
     history_in_new_child_frame: bool,
@@ -776,6 +779,13 @@ struct Asked {
 impl Asked {
     fn begin_id(&self) -> Option<u64> {
         self.begin.as_ref().map(|begin| begin.id)
+    }
+
+    /// The renderer's navigation, if a renderer asked, won't commit.
+    fn dropped(self) {
+        if let Some(begin) = self.begin {
+            begin.dropped();
+        }
     }
 }
 
@@ -2072,7 +2082,7 @@ impl WebContents {
         renderer: RendererId,
         remote: RemoteFrameToken,
         initiator: LocalFrameToken,
-        id: u64,
+        answer: Responder<RendererSender>,
         kind: &BeginNavigationKind,
         devtools_initiator: Option<&str>,
         load_flags: LoadFlags,
@@ -2084,12 +2094,10 @@ impl WebContents {
         else {
             return;
         };
-        let (Some(state), Some(handle)) = (
-            self.initiator_state(initiator),
-            self.frame_tree
-                .host(initiator_node)
-                .map(|host| host.handle.clone()),
-        ) else {
+        if self.frame_tree.host(initiator_node).is_none() {
+            return;
+        }
+        let Some(state) = self.initiator_state(initiator) else {
             return;
         };
         let Some((at, node)) = peers.tabs.iter().enumerate().find_map(|(at, contents)| {
@@ -2098,12 +2106,7 @@ impl WebContents {
         }) else {
             return;
         };
-        let begin = BeginSource {
-            renderer,
-            frame: FrameToken::Remote(remote),
-            id,
-            handle,
-        };
+        let begin = BeginSource::new(renderer, FrameToken::Remote(remote), answer);
         self.with_peer(peers, at, |peer, peers| {
             peer.begin_initiated_navigation(
                 hosts,
@@ -2151,7 +2154,7 @@ impl WebContents {
         renderer: RendererId,
         frame_token: FrameToken,
         initiator: LocalFrameToken,
-        id: u64,
+        answer: Responder<RendererSender>,
         kind: &BeginNavigationKind,
         devtools_initiator: Option<&str>,
         history_in_new_child_frame: bool,
@@ -2210,7 +2213,7 @@ impl WebContents {
                         renderer,
                         remote,
                         initiator,
-                        id,
+                        answer,
                         kind,
                         devtools_initiator,
                         load_flags,
@@ -2251,7 +2254,7 @@ impl WebContents {
                 frame_token,
                 frame,
                 initiator,
-                id,
+                answer,
                 kind: kind.clone(),
                 devtools_initiator: devtools_initiator.map(String::from),
                 history_in_new_child_frame,
@@ -2261,19 +2264,7 @@ impl WebContents {
             });
             return;
         };
-        let Some(begin_handle) = self
-            .frame_tree
-            .host(initiator_node)
-            .map(|host| host.handle.clone())
-        else {
-            return;
-        };
-        let begin = BeginSource {
-            renderer,
-            frame: frame_token,
-            id,
-            handle: begin_handle,
-        };
+        let begin = BeginSource::new(renderer, frame_token, answer);
         self.begin_initiated_navigation(
             hosts,
             peers,
@@ -2323,7 +2314,7 @@ impl WebContents {
             renderer,
             frame_token,
             frame,
-            id,
+            answer,
             kind,
             devtools_initiator,
             history_in_new_child_frame,
@@ -2332,28 +2323,10 @@ impl WebContents {
             referrer_policy,
             ..
         } = navigation;
-        let begin_handle = self
-            .frame_tree
-            .host(frame)
-            .filter(|host| host.renderer_id() == renderer)
-            .map(|host| host.handle.clone())
-            .or_else(|| {
-                self.frame_tree
-                    .parent(frame)
-                    .and_then(|parent| self.frame_tree.host(parent))
-                    .filter(|host| host.renderer_id() == renderer)
-                    .map(|host| host.handle.clone())
-            })
-            .unwrap_or_else(|| self.main_handle().clone());
-        let begin = BeginSource {
-            renderer,
-            frame: frame_token,
-            id,
-            handle: begin_handle,
-        };
+        let begin = BeginSource::new(renderer, frame_token, answer);
         let Some(initiator) = initiator else {
             tracing::warn!("a navigation whose initiator has gone goes nowhere");
-            return self.dropped(&begin);
+            return begin.dropped();
         };
         // Its frame may have gone meanwhile.
         if !self.frame_tree.contains(frame) {
@@ -2407,7 +2380,7 @@ impl WebContents {
             BeginNavigationKind::Reload => None,
         };
         let mut asked = Asked {
-            begin: Some(begin.clone()),
+            begin: Some(begin),
             initiator,
             devtools_initiator: devtools_initiator.map(String::from),
             // A page's `location.reload()` validates; only the browser
@@ -2443,7 +2416,7 @@ impl WebContents {
             BeginNavigationKind::To { url, .. } => {
                 if let Err(why) = self.page_may_navigate_to(url, main_frame, local) {
                     tracing::warn!(%url, why, "a page's navigation goes nowhere");
-                    return self.dropped(&begin);
+                    return asked.dropped();
                 }
                 (url.clone(), FrameLoadType::Standard)
             }
@@ -2452,7 +2425,7 @@ impl WebContents {
             }
             BeginNavigationKind::Reload => match self.frame_tree.url(frame) {
                 Some(url) => (url.to_owned(), FrameLoadType::Reload),
-                None => return self.dropped(&begin),
+                None => return asked.dropped(),
             },
         };
         if main_frame {
@@ -2558,7 +2531,7 @@ impl WebContents {
                     if let Some(navigation) = self.frame_tree.take_navigation(frame, navigation_id)
                     {
                         let source = CommitSource {
-                            begin_renderer: navigation.begin.as_ref().map(|b| b.renderer),
+                            begin_renderer: navigation.begin.map(BeginSource::commits),
                             initiator_renderer: navigation.initiator_renderer,
                         };
                         self.commit(
@@ -2575,14 +2548,6 @@ impl WebContents {
                 }
             }
         }
-    }
-
-    /// The renderer's navigation `begin` won't commit.
-    fn dropped(&self, begin: &BeginSource) {
-        begin.handle.send(RendererMsg::NavigationDropped {
-            frame: begin.frame,
-            id: begin.id,
-        });
     }
 
     /// `RenderFrameHostImpl::OpenURL`: a link the renderer followed to a new
@@ -4387,7 +4352,7 @@ impl WebContents {
 
     fn replaced(&self, before: NavigationRequest) {
         if let Some(begin) = before.begin {
-            self.dropped(&begin);
+            begin.dropped();
         }
     }
 
@@ -5805,8 +5770,8 @@ impl WebContents {
             };
             drop(body);
             self.controller.did_stop(navigation_id);
-            if let Some(begin) = &navigation.begin {
-                self.dropped(begin);
+            if let Some(begin) = navigation.begin {
+                begin.dropped();
             }
             self.sync_remote_frame_loading();
             if let Some(devtools_frame) = self.frame_tree.devtools_token(frame) {
@@ -5933,7 +5898,7 @@ impl WebContents {
             crate::loader::error_page(&error),
         );
         let source = CommitSource {
-            begin_renderer: navigation.begin.as_ref().map(|b| b.renderer),
+            begin_renderer: navigation.begin.take().map(BeginSource::commits),
             initiator_renderer: navigation.initiator_renderer,
         };
         self.commit(
@@ -6040,7 +6005,7 @@ impl WebContents {
             ..
         } = navigation;
         let source = CommitSource {
-            begin_renderer: begin.as_ref().map(|b| b.renderer),
+            begin_renderer: begin.map(BeginSource::commits),
             initiator_renderer,
         };
         let Some(response) = response else {
@@ -6303,7 +6268,7 @@ impl WebContents {
             ..
         } = navigation;
         let source = CommitSource {
-            begin_renderer: begin.as_ref().map(|b| b.renderer),
+            begin_renderer: begin.map(BeginSource::commits),
             initiator_renderer,
         };
         // A blob's document has the policy container of the document that
@@ -8631,20 +8596,36 @@ impl WebContents {
                 load_flags,
                 has_user_activation,
                 referrer_policy,
-            } => self.begin_renderer_navigation(
-                hosts,
-                peers,
-                renderer,
-                *frame,
-                *initiator,
-                *id,
-                kind,
-                devtools_initiator.as_deref(),
-                *history_in_new_child_frame,
-                *load_flags,
-                *has_user_activation,
-                *referrer_policy,
-            ),
+            } => {
+                // To the local root that asked, where the renderer booked
+                // it: dropped unanswered, it tells that the navigation
+                // failed.
+                let Some(host) = hosts.host_by_id(renderer) else {
+                    return;
+                };
+                let answer = Responder::new(
+                    host.sender(),
+                    *id,
+                    RequestRoute {
+                        local_root,
+                        worker: None,
+                    },
+                );
+                self.begin_renderer_navigation(
+                    hosts,
+                    peers,
+                    renderer,
+                    *frame,
+                    *initiator,
+                    answer,
+                    kind,
+                    devtools_initiator.as_deref(),
+                    *history_in_new_child_frame,
+                    *load_flags,
+                    *has_user_activation,
+                    *referrer_policy,
+                );
+            }
             RendererHostMsg::OpenUrl {
                 initiator,
                 url,
@@ -10286,6 +10267,76 @@ mod tests {
             Some(child)
         );
 
+        contents.shutdown(&mut hosts);
+    }
+
+    /// A renderer's navigation the browser lets go of without beginning it
+    /// (its initiator swapped out as it came) is told it failed, at the
+    /// local root that asked: the renderer stops waiting for it.
+    #[test]
+    fn a_navigation_let_go_of_unbegun_is_told_it_failed() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        let root_host = contents.frame_tree.root_host().clone();
+        let renderer = root_host.renderer_id();
+        let root = contents.frame_tree.root();
+        let retired = local_frame_token();
+        contents
+            .frame_tree
+            .retire_child_token(renderer, retired, root);
+        let _ = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(root_host.local_token),
+            &RendererHostMsg::BeginNavigation {
+                frame: FrameToken::Local(root_host.local_token),
+                initiator: retired,
+                id: 9,
+                kind: BeginNavigationKind::To {
+                    url: "https://a.example/".into(),
+                    replace: false,
+                    post_data: None,
+                },
+                devtools_initiator: None,
+                history_in_new_child_frame: false,
+                load_flags: Default::default(),
+                has_user_activation: false,
+                referrer_policy: Default::default(),
+            },
+        );
+        let sent = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [(
+                    Some(at),
+                    RendererMsg::RequestFailed {
+                        id: 9,
+                        worker: None,
+                        reason: protocol::request::RequestFailure::Dropped,
+                    }
+                )] if *at == root_host.local_token
+            ),
+            "{sent:?}"
+        );
         contents.shutdown(&mut hosts);
     }
 

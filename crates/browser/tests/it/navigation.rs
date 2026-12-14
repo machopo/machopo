@@ -5214,6 +5214,54 @@ document.querySelector('base').setAttribute('href', '/later/');
         web_contents.shutdown();
     }
 
+    /// A child frame's navigation the browser lets go of unanswered (here,
+    /// one it takes to be of another tab's frame, whose embedder never
+    /// begins it) is told it failed: its parent's `load` no longer waits
+    /// for it, and the child commits nothing.
+    #[test]
+    fn a_child_frames_navigation_let_go_of_unanswered_goes_nowhere() {
+        let html = "<!DOCTYPE html><script>onload = () => location.href = '/report?loaded'</script>\
+                    <iframe src=/child></iframe>";
+        let server = server(&[
+            ("/", Route::ok("text/html", html)),
+            ("/child", Route::ok("text/html", "<title>c</title>")),
+        ]);
+        let (mut web_contents, host_rx) = tab();
+        let main = web_contents.frame_tree().root_local_token();
+        web_contents.navigate(server.url("/"));
+        let mut let_go = false;
+        let report = loop {
+            let event = host_rx.recv_timeout(TIMEOUT).expect("events come");
+            let Some(mut msg) = renderer_message(&mut web_contents, event) else {
+                continue;
+            };
+            assert!(child_commit(main, &msg).is_none(), "{msg:?}");
+            let child = asked_url(&msg).is_some_and(|url| url.ends_with("/child"));
+            if let RendererHostMsg::BeginNavigation {
+                frame, initiator, ..
+            } = &mut msg
+                && *frame != protocol::FrameToken::Local(main)
+                && child
+            {
+                // No frame of this tab's: the embedder's to find.
+                *initiator = LocalFrameToken([0x77; 16]);
+                web_contents.on_renderer_message(&msg);
+                let elsewhere = web_contents.contents.take_initiated_elsewhere();
+                assert_eq!(elsewhere.len(), 1);
+                drop(elsewhere);
+                let_go = true;
+                continue;
+            }
+            web_contents.on_renderer_message(&msg);
+            if let Some(report) = reported(&msg) {
+                break report;
+            }
+        };
+        assert!(let_go);
+        assert_eq!(report, "loaded");
+        web_contents.shutdown();
+    }
+
     /// A child frame's failed navigation commits the error page, of no
     /// origin: its parent, of the origin that failed, can't read it. The
     /// browser hears of the URL that failed.

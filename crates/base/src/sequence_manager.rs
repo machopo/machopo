@@ -483,23 +483,23 @@ impl<S: Spec> SequenceManager<S> {
     }
 
     /// The answer to the call numbered `id` ([`sync_wait`](Self::sync_wait)),
-    /// for that call alone; dropped if no call waits for it (given up, or
-    /// answered already).
-    pub fn post_reply(&self, id: u64, reply: S::Reply) -> Result<(), Closed> {
+    /// for that call alone; given back if no call waits for it (given up,
+    /// answered already, or not a call: the caller's to deliver or drop).
+    pub fn post_reply(&self, id: u64, reply: S::Reply) -> Result<Option<S::Reply>, Closed> {
         {
             let mut state = self.lock();
             if state.closed {
                 return Err(Closed);
             }
-            if !state.replies.post(id, reply) {
-                return Ok(());
+            if let Err(unwanted) = state.replies.post(id, reply) {
+                return Ok(Some(unwanted));
             }
         }
         // Multiple threads (e.g. the main thread and a dedicated worker calling
         // `BrowserFontDataService`) may `sync_wait` concurrently for distinct
         // reply ids, so wake every reply waiter.
         self.replies_ready.notify_all();
-        Ok(())
+        Ok(None)
     }
 
     /// The thread has gone: what is queued goes, and what is posted from
@@ -772,20 +772,23 @@ mod tests {
     /// given up, one not sent, a second one, and one to a number never
     /// asked are dropped as they come, none left behind.
     #[test]
-    fn answers_no_call_waits_for_are_dropped() {
+    fn answers_no_call_waits_for_are_given_back() {
         let manager = SequenceManager::<Test>::default();
         manager.expect_reply(1);
         manager.with_extra(|extra| extra.give_up = true);
         assert_eq!(manager.sync_wait(1, |extra| extra.give_up), None);
         manager.with_extra(|extra| extra.give_up = false);
-        manager.post_reply(1, "late").unwrap();
+        assert_eq!(manager.post_reply(1, "late"), Ok(Some("late")));
         manager.expect_reply(2);
         manager.forget_reply(2);
-        manager.post_reply(2, "not sent").unwrap();
+        assert_eq!(manager.post_reply(2, "not sent"), Ok(Some("not sent")));
         manager.expect_reply(3);
-        manager.post_reply(3, "first").unwrap();
-        manager.post_reply(3, "second").unwrap();
-        manager.post_reply(4, "never asked").unwrap();
+        assert_eq!(manager.post_reply(3, "first"), Ok(None));
+        assert_eq!(manager.post_reply(3, "second"), Ok(Some("second")));
+        assert_eq!(
+            manager.post_reply(4, "never asked"),
+            Ok(Some("never asked"))
+        );
         assert_eq!(manager.take_replies(), [(3, "first")]);
         assert!(manager.lock().replies.is_empty());
         // Not expected: nothing to wait for.

@@ -1,6 +1,7 @@
 # A `<script>` of 200 MiB, more than one message may carry (128 MiB): the
 # browser takes the whole body before it hands it to the renderer in one
-# message, which is then refused.
+# message, which is then refused: the browser says the load failed in its
+# place, and the script's `error` fires (Chrome's loads).
 page = "script-over-a-message.html"
 
 [expected]

@@ -115,7 +115,10 @@ impl EventSourceManager {
                     Some((token, worker_loader)) => Some((worker_loader, Some(token))),
                     None => loader.map(|doc_loader| (doc_loader, None)),
                 }) else {
-                    self.push_local_abort(connection_id);
+                    self.push_local_failure(
+                        connection_id,
+                        NetError::new(NetErrorCode::Aborted, "EventSource has no active loader"),
+                    );
                     return;
                 };
                 let request_id = (self.next_request_id)();
@@ -149,17 +152,24 @@ impl EventSourceManager {
                         completion: None,
                     },
                 );
-                self.by_request.insert(request_id, connection_id);
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.to_browser.send(RendererHostMsg::FetchResource {
+                let earlier = self.by_request.insert(request_id, connection_id);
+                debug_assert!(earlier.is_none(), "request {request_id} sent twice");
+                let sent = self.to_browser.send(RendererHostMsg::FetchResource {
                     request_id,
                     worker,
                     loader: resolved_loader,
                     request,
                 });
+                // Not sent: a network error, as the browser's would be
+                // (after the task, the connection's own).
+                if sent.is_err() {
+                    self.by_connection.remove(&connection_id);
+                    self.by_request.remove(&request_id);
+                    self.push_local_failure(
+                        connection_id,
+                        NetError::new(NetErrorCode::Failed, url),
+                    );
+                }
             }
             EventSourceCommand::Cancel { connection_id } => {
                 if let Some(entry) = self.by_connection.remove(&connection_id) {
@@ -180,14 +190,12 @@ impl EventSourceManager {
         }
     }
 
-    fn push_local_abort(&mut self, connection_id: u64) {
+    /// Connection `connection_id` ends with `error`, in a task of its own.
+    fn push_local_failure(&mut self, connection_id: u64, error: NetError) {
         self.local_completions.push((
             connection_id,
             CompletionStatus {
-                error: Some(NetError::new(
-                    NetErrorCode::Aborted,
-                    "EventSource has no active loader",
-                )),
+                error: Some(error),
                 encoded_body_length: 0,
                 completion_time: ipc::TimeTicks::now(),
             },
@@ -485,6 +493,31 @@ mod tests {
         assert_eq!(
             local[0].1.error.as_ref().map(|e| e.code),
             Some(NetErrorCode::Aborted)
+        );
+    }
+
+    /// A connection whose request isn't sent ends with a network error, in
+    /// a task of its own, and leaves nothing waiting.
+    #[test]
+    fn a_connection_not_sent_ends_with_a_network_error() {
+        let Harness {
+            mgr,
+            rx,
+            local_wakes,
+            ..
+        } = Harness::new(None);
+        drop(rx);
+        mgr.borrow_mut().handle_command(connect_cmd(1, Some(7), ""));
+        assert!(!mgr.borrow().owns_request(100));
+        assert_eq!(local_wakes.get(), 1);
+        let local = mgr.borrow_mut().take_local_completions();
+        assert!(
+            matches!(
+                local.as_slice(),
+                [(1, CompletionStatus { error: Some(error), .. })]
+                    if error.code == NetErrorCode::Failed
+            ),
+            "{local:?}"
         );
     }
 

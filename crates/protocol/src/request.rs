@@ -6,12 +6,15 @@
 //! disconnection, which is one renderer's whole channel here).
 //!
 //! The side that asks numbers its requests, from one count for all its
-//! threads, and tells each a failure ([`RequestFailure`]) when it isn't
-//! sent or the other side is gone. The side that answers holds a
-//! [`Responder`], which answers once; one refused by the channel, or let go
-//! of unanswered, sends [`RequestFailure::ReplyRefused`] or
-//! [`RequestFailure::Dropped`] in its place, a message of fixed size, which
-//! the channel takes.
+//! threads, keeps each it waits for (in the table of its kind, on the
+//! thread that waits) from before it is sent till its answer or failure
+//! ends it, and tells each a failure ([`RequestFailure`]) when it isn't
+//! sent or the other side is gone. The side that answers holds a [`Responder`],
+//! which answers once, after any parts of the answer (a redirect, a
+//! response's head, a stream's events); a part or answer refused by the
+//! channel, or a responder let go of unanswered, sends
+//! [`RequestFailure::ReplyRefused`] or [`RequestFailure::Dropped`] in its
+//! place, a message of fixed size, which the channel takes.
 //!
 //! What this file does is modeled by `crates/protocol/tla/Requests.tla`,
 //! which names it with its SHA-256: a change here is a change to the model.
@@ -127,6 +130,39 @@ impl<W: ReplyWay> Responder<W> {
         }
     }
 
+    /// Sends a part of the answer (a redirect, a response's head, an event
+    /// of a stream) with what `part` makes of the request's number, the
+    /// request still unanswered: the responder back, to answer it. A part
+    /// the channel refuses fails the request
+    /// ([`RequestFailure::ReplyRefused`]), and nothing more of it is sent;
+    /// to a side that has gone, nothing. Either way, the error.
+    pub fn send_part(mut self, part: impl FnOnce(u64) -> W::Msg) -> Result<Self, SendError> {
+        // Always there: only answering, which consumes the responder, and
+        // dropping it take it.
+        let Some(way) = self.way.take() else {
+            return Err(SendError::Gone);
+        };
+        match way.send_reply(self.route.local_root, part(self.id)) {
+            Ok(()) => {
+                self.way = Some(way);
+                Ok(self)
+            }
+            Err(error) => {
+                if error == SendError::Refused {
+                    self.fail(&way, RequestFailure::ReplyRefused);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Lets the request go unanswered, telling nothing: the side that asked
+    /// stopped waiting (it cancelled the request), or its answer went
+    /// another way (a navigation committed in another renderer).
+    pub fn forget(mut self) {
+        self.way = None;
+    }
+
     /// [`respond`](Self::respond), saying if the answer didn't get there:
     /// for an answerer that undoes what the answer gave.
     pub fn try_respond(mut self, reply: impl FnOnce(u64) -> W::Msg) -> Result<(), SendError> {
@@ -175,7 +211,7 @@ mod tests {
 
     use super::*;
 
-    #[derive(Debug, PartialEq)]
+    #[derive(Debug, Clone, PartialEq)]
     enum Msg {
         Answer(u64),
         Failed(u64, Option<WorkerToken>, RequestFailure),
@@ -310,6 +346,72 @@ mod tests {
         // Each tried once: no failure follows an answer the side that
         // has gone didn't get.
         assert_eq!(tried.get(), 2);
+    }
+
+    /// Parts of an answer go as they come, the request still unanswered;
+    /// the answer ends it.
+    #[test]
+    fn parts_of_an_answer_go_before_it() {
+        let (sent, tried) = (RefCell::default(), Cell::default());
+        let way = Way {
+            sent: &sent,
+            tried: &tried,
+            refuse: Refuse::Nothing,
+        };
+        let responder = Responder::new(way, 5, ROUTE)
+            .send_part(Msg::Answer)
+            .and_then(|responder| responder.send_part(Msg::Answer));
+        responder.unwrap().respond(Msg::Answer);
+        assert_eq!(*sent.borrow(), vec![(Some(ROOT), Msg::Answer(5)); 3]);
+    }
+
+    /// A part the channel refuses fails the request, and nothing more of
+    /// it goes; a side that has gone is told nothing.
+    #[test]
+    fn a_refused_part_fails_the_request() {
+        let (sent, tried) = (RefCell::default(), Cell::default());
+        let way = Way {
+            sent: &sent,
+            tried: &tried,
+            refuse: Refuse::Answers,
+        };
+        assert_eq!(
+            Responder::new(way, 5, ROUTE).send_part(Msg::Answer).err(),
+            Some(SendError::Refused)
+        );
+        assert_eq!(
+            *sent.borrow(),
+            [(
+                Some(ROOT),
+                Msg::Failed(5, Some(WORKER), RequestFailure::ReplyRefused)
+            )]
+        );
+        let gone = Way {
+            sent: &sent,
+            tried: &tried,
+            refuse: Refuse::Everything(SendError::Gone),
+        };
+        tried.set(0);
+        assert_eq!(
+            Responder::new(gone, 6, ROUTE).send_part(Msg::Answer).err(),
+            Some(SendError::Gone)
+        );
+        assert_eq!(tried.get(), 1);
+        assert_eq!(sent.borrow().len(), 1);
+    }
+
+    /// A request the side that asked stopped waiting for is let go of
+    /// telling nothing.
+    #[test]
+    fn a_forgotten_request_tells_nothing() {
+        let (sent, tried) = (RefCell::default(), Cell::default());
+        let way = Way {
+            sent: &sent,
+            tried: &tried,
+            refuse: Refuse::Nothing,
+        };
+        Responder::new(way, 5, ROUTE).forget();
+        assert_eq!(tried.get(), 0);
     }
 
     #[test]

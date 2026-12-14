@@ -915,10 +915,11 @@ impl RenderThread {
         );
         let es_readable_scheduler = Arc::downgrade(&scheduler);
         let es_local_scheduler = Arc::downgrade(&scheduler);
+        let es_request_ids = Arc::clone(&scheduler);
         let event_sources = crate::eventsource::EventSourceManager::new(
             to_browser.clone(),
             None,
-            Box::new(crate::loader::next_request_id),
+            Box::new(move || es_request_ids.next_request_id()),
             Arc::new(move |connection_id| {
                 if let Some(scheduler) = es_readable_scheduler.upgrade() {
                     scheduler.post_event_source_readable(connection_id);
@@ -2361,6 +2362,34 @@ impl RenderThread {
         }
     }
 
+    /// What the browser would have sent had the main thread's request `id`
+    /// failed, by the table of its kind that has it (the ids are the
+    /// renderer's one count's, so one at most): an `EventSource`'s or a
+    /// load's end with a network error, a navigation's drop (of local root
+    /// `local_root`'s, where the browser routes it). None for one no table
+    /// has: answered, cancelled, or of a local root gone.
+    fn request_failure(
+        &mut self,
+        local_root: Option<LocalFrameToken>,
+        id: u64,
+    ) -> Option<RendererMsg> {
+        if self.thread.event_sources.borrow().owns_request(id) {
+            let error = protocol::network::NetError::new(
+                protocol::network::NetErrorCode::Failed,
+                String::new(),
+            );
+            return Some(crate::loader::load_failure(id, None, true, error));
+        }
+        if let Some(failure) = self.thread.request_urls.failure(id) {
+            return Some(failure);
+        }
+        let frame = self.active_root(local_root?)?.navigating_frame(id)?;
+        Some(RendererMsg::NavigationDropped {
+            frame: protocol::FrameToken::Local(frame),
+            id,
+        })
+    }
+
     /// Returns false on shutdown.
     fn handle_message(&mut self, local_root: Option<LocalFrameToken>, msg: RendererMsg) -> bool {
         match msg {
@@ -3066,6 +3095,16 @@ impl RenderThread {
                 let text = payload.and_then(|p| p.into_utf8().ok());
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
                     active.handle_clipboard_paste(token, text.as_deref());
+                }
+            }
+            // A request of the main thread's failed, which isn't a call:
+            // the request's own table says what it was, and its failure is
+            // what the browser would have sent for it.
+            RendererMsg::RequestFailed {
+                id, worker: None, ..
+            } => {
+                if let Some(failure) = self.request_failure(local_root, id) {
+                    return self.handle_message(local_root, failure);
                 }
             }
             // The sender puts it aside for the call waiting for it (or a
@@ -4882,6 +4921,57 @@ mod tests {
             referrer_policy: protocol::network::ReferrerPolicy::Default,
             permissions_policy: protocol::permissions_policy::WirePermissionsPolicy::default(),
         }
+    }
+
+    /// A request of the main thread's the browser says failed ends as its
+    /// kind does, found in the table of its kind: a load's record, a
+    /// streaming load's, and an `EventSource`'s connection are over.
+    #[test]
+    fn a_failed_request_ends_in_the_table_of_its_kind() {
+        use protocol::network::{RequestDestination, ResourceRequest};
+
+        let (mut thread, from_renderer, _viz_rx) = make_test_thread();
+        let root = LocalFrameToken([0x44; 16]);
+        let image = ResourceRequest::new("https://a.test/i", RequestDestination::Image);
+        let mut fetch = ResourceRequest::new("https://a.test/f", RequestDestination::Empty);
+        fetch.stream_response = true;
+        thread.thread.request_urls.sent(1, root, &image);
+        thread.thread.request_urls.sent(2, root, &fetch);
+        thread
+            .thread
+            .event_sources
+            .borrow_mut()
+            .handle_command(dom::EventSourceCommand::Connect {
+                connection_id: 1,
+                document: None,
+                loader: Some(7),
+                url: "https://a.test/events".to_owned(),
+                with_credentials: false,
+                last_event_id: String::new(),
+                initiator: "https://a.test".to_owned(),
+                referrer: None,
+                referrer_policy: dom::ReferrerPolicy::Default,
+            });
+        let Some(RendererHostMsg::FetchResource {
+            request_id: events, ..
+        }) = from_renderer.try_iter().map(|routed| routed.msg).last()
+        else {
+            panic!("the EventSource's request wasn't sent");
+        };
+        for id in [1, 2, events] {
+            assert!(thread.handle_message(
+                Some(root),
+                RendererMsg::RequestFailed {
+                    id,
+                    worker: None,
+                    reason: protocol::request::RequestFailure::Dropped,
+                },
+            ));
+        }
+        assert!(thread.thread.request_urls.failure(1).is_none());
+        assert!(thread.thread.request_urls.failure(2).is_none());
+        assert!(!thread.thread.event_sources.borrow().owns_request(events));
+        shutdown_test_thread(thread);
     }
 
     #[test]

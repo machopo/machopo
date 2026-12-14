@@ -53,7 +53,8 @@ use dom_api::{
 use protocol::control_channel::BrowserSender;
 use protocol::message_name::Named;
 use protocol::network::{
-    CredentialsMode, LoadResult, RequestDestination, RequestMode, ResourceRequest, ResponseTainting,
+    CredentialsMode, LoadResult, NetError, NetErrorCode, RequestDestination, RequestMode,
+    ResourceRequest, ResponseTainting,
 };
 use protocol::renderer::{RendererHostMsg, RendererMsg, SharedWorkerInit};
 use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerToken};
@@ -669,6 +670,7 @@ impl Workers {
             return id;
         };
         let token = MainThreadScheduler::new_dedicated_worker_token();
+        let script_load = self.scheduler.next_request_id();
         let parent_worker = match self.home {
             Owner::Main | Owner::Shared => None,
             Owner::Worker(parent) => Some(parent),
@@ -704,6 +706,7 @@ impl Workers {
                     run(WorkerThread {
                         id,
                         token,
+                        script_load,
                         start,
                         time_origin,
                         agent,
@@ -729,6 +732,27 @@ impl Workers {
                 // Its route there before the browser can answer.
                 self.scheduler
                     .add_worker_route(WorkerToken::Dedicated(token), tasks.clone());
+                let sent = self
+                    .to_browser
+                    .send(RendererHostMsg::DedicatedWorkerCreated {
+                        request_id: script_load,
+                        worker: token,
+                        parent_worker,
+                        loader,
+                        request,
+                    });
+                // Not sent: its thread waits for its script, which fails
+                // as one the browser said failed.
+                if let Err(error) = sent {
+                    post_task(
+                        &tasks,
+                        WorkerTask::Browser(Box::new(RendererMsg::RequestFailed {
+                            id: script_load,
+                            worker: Some(WorkerToken::Dedicated(token)),
+                            reason: error.into(),
+                        })),
+                    );
+                }
                 self.running.borrow_mut().insert(
                     id,
                     Running {
@@ -737,18 +761,6 @@ impl Workers {
                         shared,
                     },
                 );
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self
-                    .to_browser
-                    .send(RendererHostMsg::DedicatedWorkerCreated {
-                        worker: token,
-                        parent_worker,
-                        loader,
-                        request,
-                    });
             }
             Err(error) => {
                 tracing::warn!(%error, "no thread for a worker");
@@ -1051,9 +1063,6 @@ struct GlobalHost {
     /// worker, used as the fallback for static module-graph descendants
     /// (`outside == true`).
     owner_referrer_policy: protocol::network::ReferrerPolicy,
-    /// The last of its loads' request ids, from 1 (the browser knows them
-    /// as the worker's). Shared with the worker's `EventSourceManager`.
-    last_request: Rc<Cell<u64>>,
     /// Its `fetch()`es on their way: each one's number by its request id.
     /// Shared with its loop, which hands their answers to its engine.
     fetches: Rc<RefCell<HashMap<u64, WorkerFetch>>>,
@@ -1104,6 +1113,7 @@ impl GlobalHost {
         let request_id = self.next_request_id();
         let worker = Some(self.token);
         let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
+        let url = request.url.clone();
         let sent = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker,
@@ -1135,6 +1145,11 @@ impl GlobalHost {
                         result,
                         ..
                     } if answered == request_id => break SyncLoad::Done(Box::new(result)),
+                    // A network error, as the browser would have answered.
+                    RendererMsg::RequestFailed { id, .. } if id == request_id => {
+                        let error = NetError::new(NetErrorCode::Failed, url);
+                        break SyncLoad::Done(Box::new(Err(error)));
+                    }
                     RendererMsg::ReceivedRedirect {
                         request_id: redirected,
                         ..
@@ -1177,7 +1192,23 @@ impl GlobalHost {
     }
 
     fn next_request_id(&self) -> u64 {
-        allocate_worker_request_id(&self.last_request)
+        self.scheduler.next_request_id()
+    }
+
+    /// Request `request_id`, of this worker's, if it wasn't sent: after
+    /// the tasks posted before, it fails as one the browser said failed
+    /// would (in a task of its own: the caller may be in script).
+    fn not_sent(&self, request_id: u64, sent: Result<(), protocol::control_channel::SendError>) {
+        if let Err(error) = sent {
+            post_task(
+                &self.tasks,
+                WorkerTask::Browser(Box::new(RendererMsg::RequestFailed {
+                    id: request_id,
+                    worker: Some(self.token),
+                    reason: error.into(),
+                })),
+            );
+        }
     }
 }
 
@@ -1221,7 +1252,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             return;
         }
         let request_id = self.next_request_id();
-        self.fetches.borrow_mut().insert(
+        let earlier = self.fetches.borrow_mut().insert(
             request_id,
             WorkerFetch {
                 id: request.id,
@@ -1229,16 +1260,14 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
                 is_xhr: request.is_xhr,
             },
         );
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_browser.send(RendererHostMsg::FetchResource {
+        debug_assert!(earlier.is_none(), "request {request_id} sent twice");
+        let sent = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: Some(self.token),
             loader: self.loader,
             request: crate::loader::fetch_resource_request(request),
         });
+        self.not_sent(request_id, sent);
     }
 
     fn fetch_xhr_sync(
@@ -1303,17 +1332,15 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         } else {
             referrer_policy
         };
-        self.module_fetches.borrow_mut().insert(request_id);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_browser.send(RendererHostMsg::FetchResource {
+        let first = self.module_fetches.borrow_mut().insert(request_id);
+        debug_assert!(first, "request {request_id} sent twice");
+        let sent = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: Some(self.token),
             loader: self.loader,
             request,
         });
+        self.not_sent(request_id, sent);
         request_id
     }
 
@@ -1416,6 +1443,8 @@ pub(crate) struct Agent {
 struct WorkerThread {
     id: u64,
     token: DedicatedWorkerToken,
+    /// The number of the load of its script, which it waits for first.
+    script_load: u64,
     start: WorkerStart,
     time_origin: std::time::Instant,
     agent: Agent,
@@ -1449,6 +1478,7 @@ fn run(thread: WorkerThread) {
     let WorkerThread {
         id,
         token,
+        script_load,
         start,
         time_origin,
         agent,
@@ -1490,8 +1520,15 @@ fn run(thread: WorkerThread) {
             Some(WorkerTask::Browser(msg)) => {
                 let _span = trace_event::trace_event!("Receive", message = %Named(&*msg));
                 // It asked nothing else yet.
-                if let RendererMsg::DedicatedWorkerScript { result, .. } = *msg {
-                    break result;
+                match *msg {
+                    RendererMsg::DedicatedWorkerScript { result, .. } => break result,
+                    // HTML's "fetch a classic worker script" given a
+                    // network error: the `Worker`'s `error`.
+                    RendererMsg::RequestFailed { id: failed, .. } if failed == script_load => {
+                        owner.post(&scheduler, id, WorkerEvent::ScriptFailed);
+                        return;
+                    }
+                    _ => {}
                 }
             }
             Some(WorkerTask::Stop) | None => return,
@@ -1525,7 +1562,6 @@ fn run(thread: WorkerThread) {
         start.owner_origin.clone().unwrap_or_else(|| url.origin())
     };
     let closing = Rc::new(Cell::new(false));
-    let last_request = Rc::new(Cell::new(0));
     let fetches = Rc::new(RefCell::new(HashMap::new()));
     let module_fetches = Rc::new(RefCell::new(HashSet::new()));
     let xhr_streams = Rc::new(RefCell::new(HashMap::new()));
@@ -1557,7 +1593,6 @@ fn run(thread: WorkerThread) {
             .map_or_else(|| "null".to_owned(), url::Origin::ascii_serialization),
         script_url,
         owner_referrer_policy: start.owner_referrer_policy,
-        last_request: Rc::clone(&last_request),
         fetches: fetches.clone(),
         xhr_streams: xhr_streams.clone(),
         module_fetches: module_fetches.clone(),
@@ -1591,11 +1626,11 @@ fn run(thread: WorkerThread) {
     engine.set_websocket_submitter(crate::websocket::WebSocketManager::submitter(&websockets));
     let es_readable_tasks = Arc::downgrade(&tasks);
     let es_local_tasks = Arc::downgrade(&tasks);
-    let es_req_ids = Rc::clone(&last_request);
+    let es_request_ids = Arc::clone(&scheduler);
     let event_sources = crate::eventsource::EventSourceManager::new(
         to_browser.clone(),
         Some((WorkerToken::Dedicated(token), loader)),
-        Box::new(move || allocate_worker_request_id(&es_req_ids)),
+        Box::new(move || es_request_ids.next_request_id()),
         Arc::new(move |connection_id| {
             if let Some(tasks) = es_readable_tasks.upgrade() {
                 post_task(&tasks, WorkerTask::EventSourceReadable { connection_id });
@@ -1811,7 +1846,6 @@ fn run_shared(thread: SharedWorkerThread) {
         origin.ascii_serialization()
     };
     let closing = Rc::new(Cell::new(false));
-    let last_request = Rc::new(Cell::new(0));
     let fetches = Rc::new(RefCell::new(HashMap::new()));
     let xhr_streams = Rc::new(RefCell::new(HashMap::new()));
     let module_fetches = Rc::new(RefCell::new(HashSet::new()));
@@ -1829,7 +1863,6 @@ fn run_shared(thread: SharedWorkerThread) {
         owner_origin: init.owner_origin,
         script_url,
         owner_referrer_policy: init.owner_referrer_policy,
-        last_request: Rc::clone(&last_request),
         fetches: fetches.clone(),
         xhr_streams: xhr_streams.clone(),
         module_fetches: module_fetches.clone(),
@@ -1863,11 +1896,11 @@ fn run_shared(thread: SharedWorkerThread) {
     engine.set_websocket_submitter(crate::websocket::WebSocketManager::submitter(&websockets));
     let es_readable_tasks = Arc::downgrade(&tasks);
     let es_local_tasks = Arc::downgrade(&tasks);
-    let es_req_ids = Rc::clone(&last_request);
+    let es_request_ids = Arc::clone(&scheduler);
     let event_sources = crate::eventsource::EventSourceManager::new(
         to_browser.clone(),
         Some((WorkerToken::Shared(token), 0)),
-        Box::new(move || allocate_worker_request_id(&es_req_ids)),
+        Box::new(move || es_request_ids.next_request_id()),
         Arc::new(move |connection_id| {
             if let Some(tasks) = es_readable_tasks.upgrade() {
                 post_task(&tasks, WorkerTask::EventSourceReadable { connection_id });
@@ -2222,13 +2255,14 @@ fn maybe_finish_worker_xhr_stream(
     engine.xhr_response_complete(stream.fetch_id, ok);
 }
 
-fn allocate_worker_request_id(last_request: &Cell<u64>) -> u64 {
-    let request_id = last_request
-        .get()
-        .checked_add(1)
-        .expect("fewer than 2^64 loads");
-    last_request.set(request_id);
-    request_id
+/// What the browser would have sent had worker `worker`'s load `id`
+/// failed: a module's, its response a network error; another's (a
+/// `fetch()`'s, an XHR's, an `EventSource`'s, which stream), its end with
+/// one, which its stream's table takes if it has it.
+fn worker_load_failure(id: u64, module_fetches: &HashSet<u64>, worker: WorkerToken) -> RendererMsg {
+    let error = NetError::new(NetErrorCode::Failed, String::new());
+    let streaming = !module_fetches.contains(&id);
+    crate::loader::load_failure(id, Some(worker), streaming, error)
 }
 
 #[expect(
@@ -2625,6 +2659,12 @@ fn run_worker_loop(
                         }
                     }
                 }
+                // A request of its failed: as the browser's network error
+                // would have come, after what is queued.
+                RendererMsg::RequestFailed { id, .. } => {
+                    let failure = worker_load_failure(id, &module_fetches.borrow(), worker_token);
+                    post_task(tasks, WorkerTask::Browser(Box::new(failure)));
+                }
                 // An answer to a load it no longer waits for.
                 _ => {}
             },
@@ -2953,22 +2993,17 @@ mod tests {
         assert_eq!(taken(&tasks), ["platform Normal", "dom 2", "platform Low"]);
     }
 
-    /// A worker's synchronous XHR whose request isn't sent (the browser
-    /// has gone, or the channel refused it) is a network error at once: it
-    /// doesn't wait for an answer that won't come.
-    #[test]
-    fn a_workers_sync_xhr_not_sent_is_a_network_error() {
-        use dom_api::WorkerGlobalHost;
-
-        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
-        let (to_browser, browser) =
-            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
-        drop(browser);
-        let host = GlobalHost {
+    /// A dedicated worker's host of the main thread's `scheduler`, its
+    /// messages to the browser going to `to_browser`.
+    fn worker_host(
+        scheduler: &Arc<MainThreadScheduler>,
+        to_browser: crossbeam_channel::Sender<protocol::renderer::Routed<RendererHostMsg>>,
+    ) -> GlobalHost {
+        GlobalHost {
             id: 1,
             token: WorkerToken::Dedicated(DedicatedWorkerToken([1; 16])),
             owner: Owner::Main,
-            scheduler: renderer.scheduler.clone(),
+            scheduler: scheduler.clone(),
             to_browser: BrowserSender::from(to_browser),
             tasks: Arc::new(WorkerScheduler::default()),
             origin: "https://a.example".to_owned(),
@@ -2976,15 +3011,17 @@ mod tests {
             owner_origin: "https://a.example".to_owned(),
             script_url: None,
             owner_referrer_policy: Default::default(),
-            last_request: Rc::default(),
             fetches: Rc::default(),
             xhr_streams: Rc::default(),
             module_fetches: Rc::default(),
             blob_urls: RefCell::default(),
             closing: Rc::default(),
             shared: Arc::default(),
-        };
-        let request = dom::FetchRequest {
+        }
+    }
+
+    fn fetch_request(is_xhr: bool) -> dom::FetchRequest {
+        dom::FetchRequest {
             id: 1,
             document: None,
             url: "https://a.example/".to_owned(),
@@ -3000,11 +3037,110 @@ mod tests {
             referrer_policy: dom::ReferrerPolicy::Default,
             keepalive: false,
             use_cors_preflight: false,
-            is_xhr: true,
-        };
+            is_xhr,
+            is_beacon: false,
+        }
+    }
+
+    /// A worker's synchronous XHR whose request isn't sent (the browser
+    /// has gone, or the channel refused it) is a network error at once: it
+    /// doesn't wait for an answer that won't come.
+    #[test]
+    fn a_workers_sync_xhr_not_sent_is_a_network_error() {
+        use dom_api::WorkerGlobalHost;
+
+        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let (to_browser, browser) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        drop(browser);
+        let host = worker_host(&renderer.scheduler, to_browser);
         assert!(matches!(
-            host.fetch_xhr_sync(&request, None),
+            host.fetch_xhr_sync(&fetch_request(true), None),
             dom_api::SyncXhrOutcome::NetworkError
+        ));
+    }
+
+    /// A worker's `fetch()` whose request isn't sent fails as one the
+    /// browser said failed, in a task of the worker's own: the caller may
+    /// be in script.
+    #[test]
+    fn a_workers_fetch_not_sent_fails_in_a_task() {
+        use dom_api::WorkerGlobalHost;
+
+        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let (to_browser, browser) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        drop(browser);
+        let host = worker_host(&renderer.scheduler, to_browser);
+        host.start_fetch(&fetch_request(false));
+        let ids: Vec<u64> = host.fetches.borrow().keys().copied().collect();
+        assert!(
+            matches!(
+                host.tasks.try_next(|_| true),
+                Some(WorkerTask::Browser(msg))
+                    if matches!(*msg, RendererMsg::RequestFailed { id, worker: Some(w), .. }
+                        if ids == [id] && w == host.token)
+            ),
+            "{ids:?}"
+        );
+    }
+
+    /// A worker's sync load the browser says failed is a network error,
+    /// nothing else it had queued lost, and nothing cancelled after it.
+    #[test]
+    fn a_workers_sync_load_that_failed_is_a_network_error() {
+        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let (to_browser, browser) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        let host = worker_host(&renderer.scheduler, to_browser);
+        let token = host.token;
+        // The load's number is the one after.
+        let before = renderer.scheduler.next_request_id();
+        let failed = |id| {
+            WorkerTask::Browser(Box::new(RendererMsg::RequestFailed {
+                id,
+                worker: Some(token),
+                reason: protocol::request::RequestFailure::Dropped,
+            }))
+        };
+        post_task(&host.tasks, failed(before));
+        post_task(&host.tasks, failed(before + 1));
+        let request = ResourceRequest::new("https://a.example/s.js", RequestDestination::Script);
+        // What it waits for is queued: the bound is only for a load that
+        // doesn't take it.
+        let bound = Some(std::time::Duration::from_secs(5));
+        let SyncLoad::Done(result) = host.load_with_timeout(request, bound) else {
+            panic!("the load waited on");
+        };
+        assert!(matches!(*result, Err(error) if error.code == NetErrorCode::Failed));
+        assert!(matches!(
+            host.tasks.try_next(|_| true),
+            Some(WorkerTask::Browser(msg))
+                if matches!(*msg, RendererMsg::RequestFailed { id, .. } if id == before)
+        ));
+        let sent: Vec<_> = browser.try_iter().map(|routed| routed.msg).collect();
+        assert!(
+            matches!(sent.as_slice(), [RendererHostMsg::FetchResource { .. }]),
+            "{sent:?}"
+        );
+    }
+
+    /// A worker's module load that failed ends as its response; another
+    /// load, as its stream's end.
+    #[test]
+    fn a_workers_failed_load_ends_as_its_kind_does() {
+        let worker = WorkerToken::Dedicated(DedicatedWorkerToken([1; 16]));
+        let modules = HashSet::from([3]);
+        assert!(matches!(
+            worker_load_failure(3, &modules, worker),
+            RendererMsg::ResourceResponse { request_id: 3, worker: Some(w), result: Err(error) }
+                if w == worker && error.code == NetErrorCode::Failed
+        ));
+        assert!(matches!(
+            worker_load_failure(4, &modules, worker),
+            RendererMsg::ResourceComplete { request_id: 4, worker: Some(w), status }
+                if w == worker
+                    && status.error.as_ref().is_some_and(|error| error.code == NetErrorCode::Failed)
         ));
     }
 }

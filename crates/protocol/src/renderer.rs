@@ -1216,6 +1216,7 @@ pub enum RendererMsg {
     /// `DedicatedWorkerHost`'s `WorkerScriptFetcher`).
     /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::DedicatedWorkerCreated; auth=browser->renderer
     DedicatedWorkerScript {
+        request_id: u64,
         worker: crate::DedicatedWorkerToken,
         #[wire_len(legacy_unbounded)]
         result: LoadResult,
@@ -2287,6 +2288,8 @@ pub enum RendererHostMsg {
     /// `RendererMsg::DedicatedWorkerScript`. Handled on the IO thread.
     /// @boundary size=legacy-unbounded; reply=RendererMsg::DedicatedWorkerScript; retain=worker-table; auth=loader-origin
     DedicatedWorkerCreated {
+        /// The load's number, which its answer and a failure carry.
+        request_id: u64,
         worker: crate::DedicatedWorkerToken,
         /// If a worker created this nested dedicated worker, that parent
         /// worker's token so the browser derives its policy container and

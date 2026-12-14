@@ -2780,7 +2780,10 @@ enum LoadKey {
     SyncResource(u64),
     /// The main script of its dedicated worker (`DedicatedWorkerCreated`),
     /// its redirects followed here (Chromium's `WorkerScriptFetcher`).
-    WorkerScript(DedicatedWorkerToken),
+    WorkerScript {
+        worker: DedicatedWorkerToken,
+        request_id: u64,
+    },
 }
 
 impl LoadKey {
@@ -2789,12 +2792,31 @@ impl LoadKey {
         match self {
             Self::Resource { worker, .. } => worker,
             Self::SyncResource(_) => None,
-            Self::WorkerScript(worker) => Some(WorkerToken::Dedicated(worker)),
+            Self::WorkerScript { worker, .. } => Some(WorkerToken::Dedicated(worker)),
         }
     }
 
-    /// What tells the renderer it is over.
-    fn answer(self, result: LoadResult) -> RendererMsg {
+    /// What answers it once, or tells the thread that waits for it that it
+    /// failed.
+    fn responder(self, to_renderer: &RendererSender) -> Responder<RendererSender> {
+        let request_id = match self {
+            Self::Resource { request_id, .. }
+            | Self::SyncResource(request_id)
+            | Self::WorkerScript { request_id, .. } => request_id,
+        };
+        Responder::new(
+            to_renderer.clone(),
+            request_id,
+            RequestRoute {
+                local_root: None,
+                worker: self.worker(),
+            },
+        )
+    }
+
+    /// What tells the renderer it is over, all at once: with `result` and,
+    /// for a sync load, the redirects it followed.
+    fn answer(self, redirects: Vec<RedirectInfo>, result: LoadResult) -> RendererMsg {
         match self {
             Self::Resource { worker, request_id } => RendererMsg::ResourceResponse {
                 request_id,
@@ -2803,80 +2825,142 @@ impl LoadKey {
             },
             Self::SyncResource(request_id) => RendererMsg::SyncResourceResponse {
                 request_id,
-                redirects: Vec::new(),
+                redirects,
                 result,
             },
-            Self::WorkerScript(worker) => RendererMsg::DedicatedWorkerScript { worker, result },
-        }
-    }
-}
-
-/// Where a load's result goes, all at once: a sync load's by its
-/// responder, which tells the main thread's call it failed if the answer
-/// is refused or never comes (dropped unsent); any other's as a message of
-/// its own.
-enum LoadAnswer {
-    Sync(Responder<RendererSender>),
-    Message(RendererSender, LoadKey),
-}
-
-impl LoadAnswer {
-    fn new(to_renderer: &RendererSender, load: LoadKey) -> Self {
-        match load {
-            LoadKey::SyncResource(request_id) => Self::Sync(Responder::new(
-                to_renderer.clone(),
+            Self::WorkerScript { worker, request_id } => RendererMsg::DedicatedWorkerScript {
                 request_id,
-                RequestRoute::default(),
-            )),
-            LoadKey::Resource { .. } | LoadKey::WorkerScript(_) => {
-                Self::Message(to_renderer.clone(), load)
-            }
-        }
-    }
-
-    /// Tells the renderer the load is over, with `result` and, for a sync
-    /// load, the redirects it followed.
-    fn send(self, redirects: Vec<RedirectInfo>, result: LoadResult) {
-        match self {
-            Self::Sync(responder) => {
-                responder.respond(|request_id| RendererMsg::SyncResourceResponse {
-                    request_id,
-                    redirects,
-                    result,
-                });
-            }
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            Self::Message(to_renderer, load) => {
-                let _ = to_renderer.send(None, load.answer(result));
-            }
+                worker,
+                result,
+            },
         }
     }
 }
 
 /// A renderer's loads in flight, which the IO thread and the
-/// `NetworkService` thread (taking out one that is over) share.
+/// `NetworkService` thread (telling of one as it goes, taking out one that
+/// is over) share.
 type Loads = Arc<Mutex<HashMap<LoadKey, HeldLoad>>>;
 
-/// A load in flight, and what becomes of it as its client goes.
+fn lock_loads(loads: &Loads) -> std::sync::MutexGuard<'_, HashMap<LoadKey, HeldLoad>> {
+    loads.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A load in flight, what tells the renderer of it, and what becomes of it
+/// as its client goes (Chromium's `URLLoader`, which holds its
+/// `URLLoaderClient` remote).
 struct HeldLoad {
-    handle: LoadHandle,
+    /// None while the load starts.
+    handle: Option<LoadHandle>,
     /// A keepalive request that follows redirects: it goes on, following
     /// them, when the renderer or the worker that asked has gone (one whose
     /// redirects script is to see or to refuse has no one to show them).
     outlives_client: bool,
+    /// What tells the renderer of the load: taken out while a part of its
+    /// answer goes, and as it is over.
+    responder: Option<Responder<RendererSender>>,
+    /// A sync load's redirect came before its handle: followed as the
+    /// handle comes.
+    follow_when_started: bool,
 }
 
 impl HeldLoad {
-    /// Its client has gone: stopped, or left to go on.
+    /// Its client has gone: stopped, or left to go on; either way no one
+    /// is told.
     fn client_gone(self) {
-        if self.outlives_client {
-            self.handle.detach();
-        } else {
-            self.handle.cancel();
+        let outlives_client = self.outlives_client;
+        if let Some(handle) = self.forget() {
+            if outlives_client {
+                handle.detach();
+            } else {
+                handle.cancel();
+            }
         }
+    }
+
+    /// The renderer stopped waiting for it: stopped, no one told.
+    fn cancel(self) {
+        if let Some(handle) = self.forget() {
+            handle.cancel();
+        }
+    }
+
+    /// Lets its responder go telling no one: its handle.
+    fn forget(self) -> Option<LoadHandle> {
+        if let Some(responder) = self.responder {
+            responder.forget();
+        }
+        self.handle
+    }
+}
+
+/// Sends a part of load `load`'s answer (a redirect, its response's head)
+/// while the renderer waits for it. One the channel refuses fails the load
+/// (its responder tells the renderer), which stops.
+fn send_load_part(loads: &Loads, load: LoadKey, part: RendererMsg) {
+    let responder = lock_loads(loads)
+        .get_mut(&load)
+        .and_then(|held| held.responder.take());
+    // Sent unlocked: a response's head may be long to write.
+    let Some(responder) = responder else {
+        return;
+    };
+    let sent = responder.send_part(|_| part);
+    let mut held = lock_loads(loads);
+    match sent {
+        Ok(responder) => give_back(&mut held, load, responder),
+        Err(_) => {
+            if let Some(entry) = held.remove(&load) {
+                drop(held);
+                entry.cancel();
+            }
+        }
+    }
+}
+
+/// Puts load `load`'s responder back after a part of its answer went:
+/// unless the load was cancelled as the part went, which tells no one.
+fn give_back(
+    held: &mut HashMap<LoadKey, HeldLoad>,
+    load: LoadKey,
+    responder: Responder<RendererSender>,
+) {
+    match held.get_mut(&load) {
+        Some(entry) => entry.responder = Some(responder),
+        None => responder.forget(),
+    }
+}
+
+/// Answers load `load` with `answer` (built from its id), if the renderer
+/// still waits for it.
+fn answer_load(loads: &Loads, load: LoadKey, answer: impl FnOnce(u64) -> RendererMsg) {
+    let held = lock_loads(loads).remove(&load);
+    if let Some(responder) = held.and_then(|held| held.responder) {
+        responder.respond(answer);
+    }
+}
+
+/// Held by a load's callbacks, which `net` holds: as it lets go of them
+/// without telling how the load ended (its service gone, the load's task
+/// lost), the load's responder goes, telling the renderer it failed. One
+/// that ended, or that the renderer stopped waiting for, is out already.
+struct LoadCallbacks {
+    loads: Loads,
+    load: LoadKey,
+}
+
+impl LoadCallbacks {
+    fn answer(&self, redirects: Vec<RedirectInfo>, result: LoadResult) {
+        answer_load(&self.loads, self.load, |_| {
+            self.load.answer(redirects, result)
+        });
+    }
+}
+
+impl Drop for LoadCallbacks {
+    fn drop(&mut self) {
+        let held = lock_loads(&self.loads).remove(&self.load);
+        drop(held);
     }
 }
 
@@ -3117,12 +3201,14 @@ impl IoThreadHost {
                 );
             }
             RendererHostMsg::DedicatedWorkerCreated {
+                request_id,
                 worker,
                 parent_worker,
                 loader,
                 mut request,
             } => {
                 let token = WorkerToken::Dedicated(worker);
+                let load = LoadKey::WorkerScript { worker, request_id };
                 if self.workers.contains_key(&token) {
                     (self.forward)(Err(BadMessageReason::WorkerTokenInUse));
                     return;
@@ -3140,17 +3226,9 @@ impl IoThreadHost {
                 };
                 match checked {
                     Ok(None) => {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "legacy unhandled send result"
-                        )]
-                        let _ = self.to_renderer.send(
-                            None,
-                            LoadKey::WorkerScript(worker).answer(Err(NetError::new(
-                                NetErrorCode::AccessDenied,
-                                request.url,
-                            ))),
-                        );
+                        let denied = Err(NetError::new(NetErrorCode::AccessDenied, request.url));
+                        load.responder(&self.to_renderer)
+                            .respond(|_| load.answer(Vec::new(), denied));
                     }
                     Ok(Some(created)) => {
                         let is_data_url = request
@@ -3200,7 +3278,7 @@ impl IoThreadHost {
                             &self.file_access,
                             &self.to_renderer,
                             &self.loads,
-                            LoadKey::WorkerScript(worker),
+                            load,
                             request,
                             net::LoadOptions {
                                 upload_body: None,
@@ -3482,13 +3560,11 @@ impl IoThreadHost {
                 self.ask_fonts(request_id, FontRequest::UniqueName { name });
             }
             RendererHostMsg::FollowRedirect { request_id, worker } => {
-                if let Some(load) = self
-                    .loads
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                if let Some(handle) = lock_loads(&self.loads)
                     .get(&LoadKey::Resource { worker, request_id })
+                    .and_then(|load| load.handle.as_ref())
                 {
-                    load.handle.follow_redirect();
+                    handle.follow_redirect();
                 }
             }
             RendererHostMsg::CancelResource {
@@ -3496,25 +3572,18 @@ impl IoThreadHost {
                 worker,
                 client_gone,
             } => {
-                let load = self
-                    .loads
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&LoadKey::Resource { worker, request_id });
+                let load =
+                    lock_loads(&self.loads).remove(&LoadKey::Resource { worker, request_id });
                 match load {
                     Some(load) if client_gone => load.client_gone(),
-                    Some(load) => load.handle.cancel(),
+                    Some(load) => load.cancel(),
                     None => {}
                 }
             }
             RendererHostMsg::CancelSyncResource { request_id } => {
-                if let Some(load) = self
-                    .loads
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&LoadKey::SyncResource(request_id))
-                {
-                    load.handle.cancel();
+                let load = lock_loads(&self.loads).remove(&LoadKey::SyncResource(request_id));
+                if let Some(load) = load {
+                    load.cancel();
                 }
             }
             mut msg @ (RendererHostMsg::BeginNavigation { .. }
@@ -3632,11 +3701,9 @@ impl IoThreadHost {
         loader: u64,
         mut request: ResourceRequest,
     ) {
-        let reply_error = |err: NetError| match load {
-            LoadKey::Resource { worker, request_id } if request.stream_response => {
-                send_streaming_result(&self.to_renderer, request_id, worker, Err(err));
-            }
-            _ => LoadAnswer::new(&self.to_renderer, load).send(Vec::new(), Err(err)),
+        let streaming = request.stream_response;
+        let reply_error = |err: NetError| {
+            answer_at_once(load.responder(&self.to_renderer), load, streaming, Err(err));
         };
         if request.body.is_some() && request.body_parts.is_some() {
             reply_error(NetError::new(NetErrorCode::AccessDenied, request.url));
@@ -4137,22 +4204,20 @@ fn cancel_worker_loads(loads: &Loads, token: WorkerToken) {
     }
 }
 
+/// What hears of a streaming load (`fetch()`, XHR, `EventSource`) and tells
+/// the renderer of it as it goes: its redirects, its response's head and
+/// body's pipe, how it ended.
 struct StreamingResourceClient {
     request_id: u64,
     worker: Option<WorkerToken>,
-    load: LoadKey,
-    loads: Loads,
-    to_renderer: RendererSender,
+    callbacks: LoadCallbacks,
 }
 
 impl UrlLoaderClient for StreamingResourceClient {
     fn on_receive_redirect(&mut self, redirect: RedirectInfo) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_renderer.send(
-            None,
+        send_load_part(
+            &self.callbacks.loads,
+            self.callbacks.load,
             RendererMsg::ReceivedRedirect {
                 request_id: self.request_id,
                 worker: self.worker,
@@ -4162,12 +4227,9 @@ impl UrlLoaderClient for StreamingResourceClient {
     }
 
     fn on_receive_response(&mut self, head: ResponseHead, body: ipc::data_pipe::Consumer) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_renderer.send(
-            None,
+        send_load_part(
+            &self.callbacks.loads,
+            self.callbacks.load,
             RendererMsg::ResourceResponseHead {
                 request_id: self.request_id,
                 worker: self.worker,
@@ -4179,84 +4241,70 @@ impl UrlLoaderClient for StreamingResourceClient {
     }
 
     fn on_complete(&mut self, status: CompletionStatus) {
-        self.loads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.load);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_renderer.send(
-            None,
+        let worker = self.worker;
+        answer_load(&self.callbacks.loads, self.callbacks.load, |request_id| {
             RendererMsg::ResourceComplete {
-                request_id: self.request_id,
-                worker: self.worker,
+                request_id,
+                worker,
                 status,
-            },
-        );
+            }
+        });
     }
 }
 
-fn send_streaming_result(
-    to_renderer: &RendererSender,
-    request_id: u64,
-    worker: Option<WorkerToken>,
+/// Answers load `load`, which `responder` answers, at once with `result`:
+/// a streaming one's as its response's head and how it ended, any other's
+/// all at once.
+fn answer_at_once(
+    responder: Responder<RendererSender>,
+    load: LoadKey,
+    streaming: bool,
     result: LoadResult,
 ) {
+    let LoadKey::Resource { worker, .. } = load else {
+        responder.respond(|_| load.answer(Vec::new(), result));
+        return;
+    };
+    if !streaming {
+        responder.respond(|_| load.answer(Vec::new(), result));
+        return;
+    }
     let completion_time = ipc::TimeTicks::now();
-    match result {
+    let (responder, status) = match result {
         Ok(response) => {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = to_renderer.send(
-                None,
-                RendererMsg::ResourceResponseHead {
-                    request_id,
-                    worker,
-                    head: Box::new(response.head),
-                    body: response.body,
-                    body_pipe: None,
-                },
-            );
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = to_renderer.send(
-                None,
-                RendererMsg::ResourceComplete {
-                    request_id,
-                    worker,
-                    status: CompletionStatus {
-                        error: None,
-                        encoded_body_length: response.encoded_body_length,
-                        completion_time,
-                    },
-                },
-            );
+            let head = responder.send_part(|request_id| RendererMsg::ResourceResponseHead {
+                request_id,
+                worker,
+                head: Box::new(response.head),
+                body: response.body,
+                body_pipe: None,
+            });
+            // Refused, the load failed (and the renderer was told); or the
+            // renderer has gone.
+            let Ok(responder) = head else {
+                return;
+            };
+            let status = CompletionStatus {
+                error: None,
+                encoded_body_length: response.encoded_body_length,
+                completion_time,
+            };
+            (responder, status)
         }
         Err(error) => {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = to_renderer.send(
-                None,
-                RendererMsg::ResourceComplete {
-                    request_id,
-                    worker,
-                    status: CompletionStatus {
-                        error: Some(error),
-                        encoded_body_length: 0,
-                        completion_time,
-                    },
-                },
-            );
+            let status = CompletionStatus {
+                error: Some(error),
+                encoded_body_length: 0,
+                completion_time,
+            };
+            (responder, status)
         }
-    }
+    };
+    responder.respond(|request_id| RendererMsg::ResourceComplete {
+        request_id,
+        worker,
+        status,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4283,27 +4331,24 @@ fn fetch_for_renderer(
         Some(check) => check.check(result),
         None => result,
     };
+    let responder = load.responder(to_renderer);
     if is_file_url(&request.url) && !file_access.load(Ordering::Relaxed) {
         tracing::warn!(url = %request.url, "renderer may not read local files");
         let err = Err(NetError::new(NetErrorCode::AccessDenied, request.url));
-        if let Some((worker, request_id)) = streaming {
-            send_streaming_result(to_renderer, request_id, worker, err);
-        } else {
-            LoadAnswer::new(to_renderer, load).send(Vec::new(), err);
-        }
+        answer_at_once(responder, load, streaming.is_some(), err);
         return;
     }
     // A blob URL's blob, as it is now: answered at once, so a revoke after
     // the request doesn't reach it.
     if is_blob_url(&request.url) {
-        if let Some((worker, request_id)) = streaming {
+        if let Some((worker, _)) = streaming {
             match network.open_blob_url(&request, Some(blob_partition)) {
-                Err(err) => send_streaming_result(to_renderer, request_id, worker, Err(err)),
+                Err(err) => answer_at_once(responder, load, true, Err(err)),
                 Ok(opened) => match opened.body {
-                    net::StreamingBlobBody::Bytes(bytes) => send_streaming_result(
-                        to_renderer,
-                        request_id,
-                        worker,
+                    net::StreamingBlobBody::Bytes(bytes) => answer_at_once(
+                        responder,
+                        load,
+                        true,
                         Ok(protocol::network::ResourceResponse {
                             head: opened.head,
                             encoded_body_length: 0,
@@ -4313,23 +4358,23 @@ fn fetch_for_renderer(
                     net::StreamingBlobBody::Pipe(consumer) => {
                         let (producer, out_consumer) =
                             ipc::data_pipe::create(protocol::blob::BLOB_PIPE_CAPACITY_BYTES);
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "legacy unhandled send result"
-                        )]
-                        let _ = to_renderer.send(
-                            None,
-                            RendererMsg::ResourceResponseHead {
+                        let head =
+                            responder.send_part(|request_id| RendererMsg::ResourceResponseHead {
                                 request_id,
                                 worker,
                                 head: Box::new(opened.head),
                                 body: protocol::BigBuffer::default(),
                                 body_pipe: Some(out_consumer),
-                            },
-                        );
-                        let sender = to_renderer.clone();
+                            });
+                        // Refused (the renderer told the load failed), or
+                        // the renderer has gone: nothing to relay to.
+                        let Ok(responder) = head else {
+                            return;
+                        };
                         let url = request.url;
                         let expected_len = opened.expected_len;
+                        // A relay the runtime drops unfinished drops its
+                        // responder, which tells the renderer.
                         drop(network.runtime_handle().spawn(async move {
                             let error = net::relay_consumer_exact(consumer, producer, expected_len)
                                 .await
@@ -4337,41 +4382,44 @@ fn fetch_for_renderer(
                                 .map(|err| {
                                     NetError::new(NetErrorCode::Failed, format!("{url}: {err}"))
                                 });
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "legacy unhandled send result"
-                            )]
-                            let _ = sender.send(
-                                None,
-                                RendererMsg::ResourceComplete {
-                                    request_id,
-                                    worker,
-                                    status: CompletionStatus {
-                                        error,
-                                        encoded_body_length: 0,
-                                        completion_time: ipc::TimeTicks::now(),
-                                    },
+                            responder.respond(|request_id| RendererMsg::ResourceComplete {
+                                request_id,
+                                worker,
+                                status: CompletionStatus {
+                                    error,
+                                    encoded_body_length: 0,
+                                    completion_time: ipc::TimeTicks::now(),
                                 },
-                            );
+                            });
                         }));
                     }
                 },
             }
         } else {
-            let answer = LoadAnswer::new(to_renderer, load);
             network.load_blob_url_async(&request, Some(blob_partition), move |result| {
-                answer.send(Vec::new(), checked(result));
+                responder.respond(|_| load.answer(Vec::new(), checked(result)));
             });
         }
         return;
     }
-    // Held while the load starts, so one that is over at once finds its
-    // entry to take out.
+    // In before the load starts, so one over at once (or one `net` lets go
+    // of at once) finds its entry to take out; not locked while it starts,
+    // as one `net` lets go of at once takes it out on this thread.
     let outlives_client =
         request.keepalive && request.redirect == protocol::network::RedirectMode::Follow;
-    let mut held = loads.lock().unwrap_or_else(|e| e.into_inner());
-    let over = loads.clone();
-    let answered = to_renderer.clone();
+    lock_loads(loads).insert(
+        load,
+        HeldLoad {
+            handle: None,
+            outlives_client,
+            responder: Some(responder),
+            follow_when_started: false,
+        },
+    );
+    let callbacks = LoadCallbacks {
+        loads: loads.clone(),
+        load,
+    };
     let handle = if let Some((worker, request_id)) = streaming {
         let redirects = if request.event_source.is_some() {
             AtRedirects::Follow
@@ -4385,49 +4433,31 @@ fn fetch_for_renderer(
             StreamingResourceClient {
                 request_id,
                 worker,
-                load,
-                loads: over,
-                to_renderer: answered,
+                callbacks,
             },
         )
     } else {
-        let done = move |result| {
-            over.lock().unwrap_or_else(|e| e.into_inner()).remove(&load);
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = answered.send(None, load.answer(checked(result)));
-        };
         match load {
             LoadKey::Resource { worker, request_id } => {
-                let redirected = to_renderer.clone();
+                let parts = loads.clone();
                 network.fetch_with_redirects_and_options(
                     request,
                     options,
                     move |redirect| {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "legacy unhandled send result"
-                        )]
-                        let _ = redirected.send(
-                            None,
-                            RendererMsg::ReceivedRedirect {
-                                request_id,
-                                worker,
-                                redirect: Box::new(redirect),
-                            },
-                        );
+                        let part = RendererMsg::ReceivedRedirect {
+                            request_id,
+                            worker,
+                            redirect: Box::new(redirect),
+                        };
+                        send_load_part(&parts, load, part);
                     },
-                    done,
+                    move |result| callbacks.answer(Vec::new(), checked(result)),
                 )
             }
             LoadKey::SyncResource(_) => {
                 let redirects = Arc::new(Mutex::new(Vec::new()));
                 let recorded = redirects.clone();
                 let follow_loads = loads.clone();
-                let sync_over = loads.clone();
-                let answer = LoadAnswer::new(to_renderer, load);
                 network.fetch_with_redirects_and_options(
                     request,
                     options,
@@ -4436,36 +4466,36 @@ fn fetch_for_renderer(
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .push(redirect);
-                        if let Some(held_load) = follow_loads
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .get(&load)
-                        {
-                            held_load.handle.follow_redirect();
+                        if let Some(held) = lock_loads(&follow_loads).get_mut(&load) {
+                            match &held.handle {
+                                Some(handle) => handle.follow_redirect(),
+                                None => held.follow_when_started = true,
+                            }
                         }
                     },
                     move |result| {
-                        sync_over
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .remove(&load);
                         let hops = std::mem::take(
                             &mut *redirects.lock().unwrap_or_else(PoisonError::into_inner),
                         );
-                        answer.send(hops, result);
+                        callbacks.answer(hops, result);
                     },
                 )
             }
-            LoadKey::WorkerScript(_) => network.fetch_with_options(request, options, done),
+            LoadKey::WorkerScript { .. } => {
+                network.fetch_with_options(request, options, move |result| {
+                    callbacks.answer(Vec::new(), checked(result))
+                })
+            }
         }
     };
-    held.insert(
-        load,
-        HeldLoad {
-            handle,
-            outlives_client,
-        },
-    );
+    // Still in: its handle, to follow and to cancel it by. Over already:
+    // the handle goes with nothing to do.
+    if let Some(held) = lock_loads(loads).get_mut(&load) {
+        if held.follow_when_started {
+            handle.follow_redirect();
+        }
+        held.handle = Some(handle);
+    }
 }
 
 pub(crate) fn is_file_url(url: &str) -> bool {
@@ -6233,6 +6263,206 @@ pub(crate) mod tests {
         assert!(!asked("/b1") && !asked("/b2"));
     }
 
+    /// A load held in `loads` as `fetch_for_renderer` holds one, of the
+    /// renderer `to_renderer` reaches, not started.
+    fn held_load(loads: &Loads, load: LoadKey, to_renderer: &RendererSender) {
+        lock_loads(loads).insert(
+            load,
+            HeldLoad {
+                handle: None,
+                outlives_client: false,
+                responder: Some(load.responder(to_renderer)),
+                follow_when_started: false,
+            },
+        );
+    }
+
+    fn redirect_of(request_id: u64) -> RendererMsg {
+        let response = ResponseHead {
+            url: "https://a.example/from".to_owned(),
+            status: 302,
+            status_text: "Found".to_owned(),
+            redirected: false,
+            tainting: protocol::network::ResponseTainting::Basic,
+            mime_type: String::new(),
+            charset: None,
+            headers: Vec::new(),
+            timing: None,
+            remote_address: None,
+            protocol: "http/1.1".to_owned(),
+            encoded_headers_length: 0,
+            was_fetched_via_cache: false,
+            effective_referrer: None,
+            permanent_redirect_url: None,
+        };
+        RendererMsg::ReceivedRedirect {
+            request_id,
+            worker: None,
+            redirect: Box::new(RedirectInfo {
+                new_url: "https://a.example/to".to_owned(),
+                new_method: "GET".to_owned(),
+                response,
+            }),
+        }
+    }
+
+    /// A load's parts go as they come and its answer ends it, once: what
+    /// comes after, of a load over, goes nowhere.
+    #[test]
+    fn a_loads_parts_go_before_its_answer_once() {
+        let (to_renderer, _to_compositor, renderer) = renderer::channel();
+        let loads = Loads::default();
+        let load = LoadKey::Resource {
+            worker: None,
+            request_id: 5,
+        };
+        held_load(&loads, load, &to_renderer);
+        send_load_part(&loads, load, redirect_of(5));
+        let callbacks = LoadCallbacks {
+            loads: loads.clone(),
+            load,
+        };
+        callbacks.answer(Vec::new(), Err(NetError::new(NetErrorCode::Failed, "x")));
+        send_load_part(&loads, load, redirect_of(5));
+        callbacks.answer(Vec::new(), Err(NetError::new(NetErrorCode::Failed, "y")));
+        drop(callbacks);
+        let got = renderer.drain_browser_messages_for_testing();
+        assert!(
+            matches!(
+                got.as_slice(),
+                [
+                    (None, RendererMsg::ReceivedRedirect { request_id: 5, .. }),
+                    (None, RendererMsg::ResourceResponse { request_id: 5, result: Err(error), .. }),
+                ] if error.detail == "x"
+            ),
+            "{got:?}"
+        );
+        assert!(lock_loads(&loads).is_empty());
+    }
+
+    /// A load `net` lets go of without telling how it ended tells the
+    /// renderer it failed; one the renderer stopped waiting for, or whose
+    /// renderer has gone, tells nothing.
+    #[test]
+    fn a_load_let_go_of_unanswered_tells_the_renderer_it_failed() {
+        let (to_renderer, _to_compositor, renderer) = renderer::channel();
+        let loads = Loads::default();
+        let load = |request_id| LoadKey::Resource {
+            worker: None,
+            request_id,
+        };
+        held_load(&loads, load(1), &to_renderer);
+        drop(LoadCallbacks {
+            loads: loads.clone(),
+            load: load(1),
+        });
+        let got = renderer.drain_browser_messages_for_testing();
+        assert!(
+            matches!(
+                got.as_slice(),
+                [(
+                    None,
+                    RendererMsg::RequestFailed {
+                        id: 1,
+                        worker: None,
+                        reason: protocol::request::RequestFailure::Dropped,
+                    }
+                )]
+            ),
+            "{got:?}"
+        );
+        held_load(&loads, load(2), &to_renderer);
+        held_load(&loads, load(3), &to_renderer);
+        let cancelled = lock_loads(&loads).remove(&load(2));
+        cancelled.unwrap().cancel();
+        let gone = lock_loads(&loads).remove(&load(3));
+        gone.unwrap().client_gone();
+        for request_id in [2, 3] {
+            drop(LoadCallbacks {
+                loads: loads.clone(),
+                load: load(request_id),
+            });
+        }
+        assert!(renderer.drain_browser_messages_for_testing().is_empty());
+    }
+
+    /// A part sent as the renderer stops waiting for the load goes, and
+    /// nothing after it.
+    #[test]
+    fn a_part_of_a_load_cancelled_as_it_goes_is_the_last() {
+        let (to_renderer, _to_compositor, renderer) = renderer::channel();
+        let loads = Loads::default();
+        let load = LoadKey::Resource {
+            worker: None,
+            request_id: 4,
+        };
+        held_load(&loads, load, &to_renderer);
+        // As `send_load_part` does, the entry going before the part is
+        // back.
+        let responder = lock_loads(&loads)
+            .get_mut(&load)
+            .and_then(|held| held.responder.take())
+            .unwrap();
+        lock_loads(&loads).remove(&load).unwrap().cancel();
+        let responder = responder.send_part(|_| redirect_of(4)).ok().unwrap();
+        give_back(&mut lock_loads(&loads), load, responder);
+        assert!(lock_loads(&loads).is_empty());
+        drop(LoadCallbacks { loads, load });
+        let got = renderer.drain_browser_messages_for_testing();
+        assert!(
+            matches!(
+                got.as_slice(),
+                [(None, RendererMsg::ReceivedRedirect { .. })]
+            ),
+            "{got:?}"
+        );
+    }
+
+    /// A renderer's navigation the browser drops is told so, routed to
+    /// the local root that asked; one let go of unanswered, that it
+    /// failed; one that commits, nothing (the commit carries its number).
+    #[test]
+    fn a_renderers_navigation_is_answered_once() {
+        use crate::navigation_request::BeginSource;
+        let root = LocalFrameToken([3; 16]);
+        let (to_renderer, _to_compositor, renderer) = renderer::channel();
+        let begin = |id| {
+            BeginSource::new(
+                RendererId(7),
+                protocol::FrameToken::Local(root),
+                Responder::new(
+                    to_renderer.clone(),
+                    id,
+                    RequestRoute {
+                        local_root: Some(root),
+                        worker: None,
+                    },
+                ),
+            )
+        };
+        begin(1).dropped();
+        drop(begin(2));
+        assert_eq!(begin(3).commits(), RendererId(7));
+        let got = renderer.drain_browser_messages_for_testing();
+        assert!(
+            matches!(
+                got.as_slice(),
+                [
+                    (Some(a), RendererMsg::NavigationDropped { id: 1, .. }),
+                    (
+                        Some(b),
+                        RendererMsg::RequestFailed {
+                            id: 2,
+                            reason: protocol::request::RequestFailure::Dropped,
+                            ..
+                        }
+                    ),
+                ] if *a == root && *b == root
+            ),
+            "{got:?}"
+        );
+    }
+
     /// A renderer's port messages stop at its host's IO side, at the
     /// router its partition's renderers share: none goes on to the UI
     /// thread, but why one was bad; and a renderer that is gone takes its
@@ -6376,6 +6606,7 @@ pub(crate) mod tests {
         navigate_worker.mode = protocol::network::RequestMode::Navigate;
         navigate_worker.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            request_id: 70,
             worker: dedicated(99),
             parent_worker: None,
             loader: 1,
@@ -6390,6 +6621,7 @@ pub(crate) mod tests {
             ResourceRequest::new("https://a.example/f.html", RequestDestination::Iframe);
         iframe_worker.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            request_id: 70,
             worker: dedicated(100),
             parent_worker: None,
             loader: 1,
@@ -6429,6 +6661,7 @@ pub(crate) mod tests {
         script.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(register_blob(None, "blob:https://a.example/script")));
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            request_id: 70,
             worker: w1,
             parent_worker: None,
             loader: 1,
@@ -6454,6 +6687,7 @@ pub(crate) mod tests {
         let mut dup = ResourceRequest::new("data:text/javascript,2", RequestDestination::Worker);
         dup.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            request_id: 70,
             worker: w1,
             parent_worker: None,
             loader: 1,
@@ -6606,6 +6840,7 @@ pub(crate) mod tests {
             ResourceRequest::new(server.url("/parent.js"), RequestDestination::Worker);
         parent_req.initiator = Some(origin_str.clone());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            request_id: 70,
             worker: parent,
             parent_worker: None,
             loader: 10,
@@ -6632,6 +6867,7 @@ pub(crate) mod tests {
             ResourceRequest::new(server.url("/child-no-coep.js"), RequestDestination::Worker);
         child_req.initiator = Some(origin_str.clone());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            request_id: 70,
             worker: child,
             parent_worker: Some(parent_token),
             loader: 10,
@@ -6642,7 +6878,10 @@ pub(crate) mod tests {
             .loads
             .lock()
             .unwrap()
-            .contains_key(&LoadKey::WorkerScript(child))
+            .contains_key(&LoadKey::WorkerScript {
+                worker: child,
+                request_id: 70,
+            })
         {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -6664,6 +6903,7 @@ pub(crate) mod tests {
             ResourceRequest::new("data:text/javascript,1", RequestDestination::Worker);
         data_req.initiator = Some(origin_str.clone());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            request_id: 70,
             worker: data_w,
             parent_worker: Some(parent_token),
             loader: 10,
@@ -6703,6 +6943,7 @@ pub(crate) mod tests {
             ResourceRequest::new("blob:null/from-data", RequestDestination::Worker);
         nested_req.initiator = Some("null".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            request_id: 70,
             worker: nested_blob,
             parent_worker: Some(data_token),
             loader: 10,
@@ -6734,6 +6975,7 @@ pub(crate) mod tests {
             ResourceRequest::new("data:text/javascript,3", RequestDestination::Worker);
         orphan_req.initiator = Some("null".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            request_id: 70,
             worker: orphan,
             parent_worker: Some(worker_token(99)),
             loader: 10,
@@ -7076,6 +7318,7 @@ pub(crate) mod tests {
         let mut script = ResourceRequest::new("data:text/javascript,1", RequestDestination::Worker);
         script.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            request_id: 70,
             worker: w1,
             parent_worker: None,
             loader: 1,
