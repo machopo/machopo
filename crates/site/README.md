@@ -59,9 +59,9 @@ W3C Referrer Policy 的 1-byte `#[repr(u8)]` 列舉（`Default`、`NoReferrer`�
 
 全專案單一來源的 User-Agent、UA Client Hints 與語系定義（對應 Chromium 的 `//components/embedder_support/user_agent_utils.cc`、`//services/network/public/cpp/client_hints.cc` 與 `//net/http/http_util.cc`；非測試碼開啟不可信輸入 panic lint）：
 
-- `CHROME_MAJOR`、`user_agent()`：Chrome reduced UA 字串（版本與根目錄 `Cargo.toml` 釘住的 `v8` 主版號同步，單元測試驗證）。
+- `PRODUCT_BRAND`、`PRODUCT_VERSION`、`CHROME_MAJOR`、`user_agent()`：混合式 reduced UA 字串（在標準 `AppleWebKit`/`Chrome`/`Safari` 相容 token 前帶入 `Machopo/<版本>`，`Chrome` 主版號與根目錄 `Cargo.toml` 釘住的 `v8` 主版號同步，單元測試驗證）。
 - `DEFAULT_LANGUAGES`、`format_accept_language`、`default_accept_language()`：HTTP `Accept-Language` q-value 格式化與 `navigator.language(s)` 共用來源。
-- `BrandVersion`、`UserAgentMetadata`、`generate_brand_version_list`：Chromium 正式 GREASE 演算法三品牌（`"Chromium"`、`"Google Chrome"`、GREASE）、`{major}.0.0.0` 與固定平台常數 `platform_version`。
+- `BrandVersion`、`UserAgentMetadata`、`generate_brand_version_list`：Chromium 正式 GREASE 演算法三品牌（`"Chromium"`、`"Machopo"`、GREASE）、`{major}.0.0.0` 與固定平台常數 `platform_version`。
 - `ClientHint`、`ClientHintMask`、`parse_accept_ch_value`、`parse_accept_ch_response`：11 個 UA Client Hints 標頭與對應 `PermissionsPolicyFeature` 的對應、RFC 8941 序列化與 `Accept-CH` 標頭解析。
 
 ## 測試

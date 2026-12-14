@@ -26,6 +26,14 @@
 use crate::permissions_policy::PermissionsPolicyFeature;
 use crate::structured_headers::{self, Member};
 
+/// Product brand reported in the `User-Agent` string and UA Client Hints
+/// (`Sec-CH-UA`, `Sec-CH-UA-Full-Version-List`, `navigator.userAgentData`).
+pub const PRODUCT_BRAND: &str = "Machopo";
+
+/// Product version reported alongside [`PRODUCT_BRAND`] in the `User-Agent`
+/// string, kept in sync with the workspace `Cargo.toml`.
+pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// The Chrome milestone of the V8 machopo links: V8 `M.m` ships in Chrome
 /// `M m`, which is the `v8` crate's major version. A unit test holds this
 /// constant to the workspace `Cargo.toml`'s `v8` dependency.
@@ -35,12 +43,16 @@ pub const CHROME_MAJOR: u32 = 152;
 /// `navigator.languages`, and HTTP `Accept-Language`.
 pub const DEFAULT_LANGUAGES: &[&str] = &["en-US", "en"];
 
-/// Reduced Chrome `User-Agent` string for this build target (Chromium's
+/// Hybrid reduced `User-Agent` string for this build target (Chromium's
 /// `embedder_support::GetUserAgent`).
+///
+/// Identifies machopo explicitly (`Machopo/<version>`) while keeping the
+/// standard `AppleWebKit`/`Chrome`/`Safari` compatibility tokens so sites do
+/// not serve degraded pages or reject machopo as a spoofed Google Chrome.
 #[must_use]
 pub fn user_agent() -> String {
     format!(
-        "Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{CHROME_MAJOR}.0.0.0 Safari/537.36",
+        "Mozilla/5.0 ({}) {PRODUCT_BRAND}/{PRODUCT_VERSION} AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{CHROME_MAJOR}.0.0.0 Safari/537.36",
         reduced_ua_platform()
     )
 }
@@ -127,9 +139,9 @@ impl UserAgentMetadata {
     pub fn default_for_platform() -> Self {
         let major = CHROME_MAJOR.to_string();
         let full_version = format!("{CHROME_MAJOR}.0.0.0");
-        let brands = generate_brand_version_list(CHROME_MAJOR, "Google Chrome", &major, false);
+        let brands = generate_brand_version_list(CHROME_MAJOR, PRODUCT_BRAND, &major, false);
         let full_version_list =
-            generate_brand_version_list(CHROME_MAJOR, "Google Chrome", &full_version, true);
+            generate_brand_version_list(CHROME_MAJOR, PRODUCT_BRAND, &full_version, true);
         Self {
             brands,
             full_version_list,
@@ -556,7 +568,7 @@ mod tests {
         assert!(agent.starts_with("Mozilla/5.0 ("), "{agent}");
         assert!(
             agent.ends_with(&format!(
-                ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{CHROME_MAJOR}.0.0.0 Safari/537.36"
+                ") {PRODUCT_BRAND}/{PRODUCT_VERSION} AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{CHROME_MAJOR}.0.0.0 Safari/537.36"
             )),
             "{agent}"
         );
@@ -602,11 +614,11 @@ mod tests {
         let meta = UserAgentMetadata::default_for_platform();
         assert_eq!(
             meta.format_header(ClientHint::Ua),
-            "\"Chromium\";v=\"152\", \"Not?A_Brand\";v=\"24\", \"Google Chrome\";v=\"152\""
+            "\"Chromium\";v=\"152\", \"Not?A_Brand\";v=\"24\", \"Machopo\";v=\"152\""
         );
         assert_eq!(
             meta.format_header(ClientHint::UaFullVersionList),
-            "\"Chromium\";v=\"152.0.0.0\", \"Not?A_Brand\";v=\"24.0.0.0\", \"Google Chrome\";v=\"152.0.0.0\""
+            "\"Chromium\";v=\"152.0.0.0\", \"Not?A_Brand\";v=\"24.0.0.0\", \"Machopo\";v=\"152.0.0.0\""
         );
         assert_eq!(meta.format_header(ClientHint::UaMobile), "?0");
         assert_eq!(meta.format_header(ClientHint::UaWow64), "?0");

@@ -110,7 +110,7 @@ fn user_agent_data_secure_and_insecure_window() {
             brands === ua.brands,
             brands.length,
             brands.every(b => typeof b.brand === 'string' && b.brand.length < 32 && typeof b.version === 'string'),
-            brands.some(b => b.brand === 'Chromium' && b.version === String(brands.find(x => x.brand === 'Google Chrome').version)),
+            brands.some(b => b.brand === 'Chromium' && b.version === String(brands.find(x => x.brand === 'Machopo').version)),
             brands.find(b => b.brand === 'Chromium').version,
             ua.mobile,
             ua.platform,
