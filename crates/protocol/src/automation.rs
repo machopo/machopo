@@ -909,6 +909,10 @@ pub enum EventKind {
         /// machopo's own (`badMessageReason`, Chrome's isn't in CDP): why
         /// the browser ended the renderer for what it sent, if it did.
         bad_message: Option<String>,
+        /// machopo's own (`queueFull`, Chrome's queues have no limit): it
+        /// ended for what waited past a queue's limit, the browser's to it
+        /// (`killed`) or its own to the browser (`abnormal`).
+        queue_full: bool,
     },
     /// `Page.frameStartedNavigating`: a navigation that loads a document
     /// started, whatever started it; `loader_id` is its.
@@ -960,12 +964,18 @@ impl EventKind {
                 status,
                 error_code,
                 bad_message,
+                queue_full,
             } => {
                 let mut params =
                     json!({ "targetId": target_id, "status": status, "errorCode": error_code });
-                // Only when there is one, as Chrome has no such field.
-                if let (Some(reason), Some(fields)) = (bad_message, params.as_object_mut()) {
-                    fields.insert("badMessageReason".into(), reason.as_str().into());
+                // Only when there is one, as Chrome has no such fields.
+                if let Some(fields) = params.as_object_mut() {
+                    if let Some(reason) = bad_message {
+                        fields.insert("badMessageReason".into(), reason.as_str().into());
+                    }
+                    if *queue_full {
+                        fields.insert("queueFull".into(), true.into());
+                    }
                 }
                 params
             }
@@ -1014,6 +1024,7 @@ impl EventKind {
                 status: s("status")?,
                 error_code: params.get("errorCode")?.as_i64()?,
                 bad_message: s("badMessageReason"),
+                queue_full: params.get("queueFull").and_then(Value::as_bool) == Some(true),
             },
             "Page.frameStartedNavigating" => EventKind::FrameStartedNavigating {
                 frame_id: s("frameId")?,

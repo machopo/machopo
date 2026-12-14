@@ -3,7 +3,7 @@
 page = "post-messages-at-once.html"
 
 [expected]
-result = ["renderer-gone:page:normal", "page:6 messages of 60 MiB to a frame of another site", "not-done"]
+result = ["renderer-gone:page:abnormal:QueueFull", "page:6 messages of 60 MiB to a frame of another site", "not-done"]
 limitation = "隔離"
 
 # Over Mach IPC on Apple Silicon, the browser drains the sender's channel

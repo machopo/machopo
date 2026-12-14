@@ -9,7 +9,7 @@ README). A run of one ends with a set of tags, each a way it failed:
 - `renderer-gone:<target>:<status>[:<reason>]`: a renderer went, as
   `Target.targetCrashed` told it (`<target>` is `page` or `iframe`,
   `<status>` Chrome's termination status, `<reason>` machopo's
-  `badMessageReason`);
+  `badMessageReason`, or `QueueFull` for its `queueFull`);
 - `browser-memory`: the browser grew more than the scenario's limit;
 - `browser-files`: the browser had more files open than before the page
   loaded, by more than the scenario's limit;
@@ -198,12 +198,15 @@ def renderer_gone_tag(kind: str, params: dict) -> str:
     """The tag of a renderer that went, from the `Target.targetCrashed` of
     its target (`kind`, the target's type): Chrome's `status`, and
     machopo's `badMessageReason` when the browser ended it for what it
-    sent. The one place a run reads why a renderer went."""
+    sent, or `QueueFull` when it ended for what waited past a queue's limit
+    (`queueFull`). The one place a run reads why a renderer went."""
     tag = f"renderer-gone:{kind}:{params.get('status', 'crashed')}"
     reason = params.get("badMessageReason")
     if reason:
         # `FrameSink(…)`'s detail is the variant's: the reason is its name.
         tag += ":" + re.sub(r"\W.*", "", reason)
+    elif params.get("queueFull"):
+        tag += ":QueueFull"
     return tag
 
 

@@ -358,11 +358,24 @@ impl Handler<Channel> for ChannelHost {
     fn gone(&mut self, gone: Gone) {
         tracing::debug!(?gone, "a renderer's channel is over");
         if let Some(host) = self.host.take() {
-            // Over for what the renderer sent: a bad message as any
-            // other, which the tab ends the renderer for (it may well be
-            // running still).
-            if matches!(gone, Gone::BadMessage(_) | Gone::QueueFull) {
-                (host.forward)(Err(BadMessageReason::Channel));
+            match gone {
+                // Over for what the renderer sent: a bad message as any
+                // other, which the tab ends the renderer for (it may well
+                // be running still).
+                Gone::BadMessage(_) => (host.forward)(Err(BadMessageReason::Channel)),
+                // Over for what the browser sent it and it didn't read:
+                // not responding, which may be another's doing (a tab
+                // that broadcasts to it), not a bad message. The host
+                // ends it as it hears it gone, which comes after this.
+                Gone::QueueFull => {
+                    tracing::warn!(
+                        renderer = host.renderer_id,
+                        "a renderer isn't responding: more than a queue's limit waits for it; \
+                         it is ended"
+                    );
+                    host.queue_full.store(true, Ordering::Release);
+                }
+                Gone::PeerClosed | Gone::Closed => {}
             }
             host.on_channel_closed();
         }
@@ -616,6 +629,11 @@ pub struct RenderProcessHost {
     to_compositor: CompositorSender,
     file_access: Arc<AtomicBool>,
     devtools_commanded: Arc<AtomicBool>,
+    /// The IO thread closed the renderer's channel for what waited for it
+    /// past the queue's limit: set by the IO thread before it forwards
+    /// `RendererGone`, read once as this hears it. Shared as the other
+    /// flags between the two threads are; not on a path a message takes.
+    queue_full: Arc<AtomicBool>,
     /// The numbers of the browser's requests of the renderer, from 1: one
     /// count for every thread that asks it (the UI thread, its IO thread,
     /// the port router, the IndexedDB thread), as the renderer's failure of
@@ -1502,6 +1520,7 @@ impl RenderProcessHost {
         let host_broadcast_channels = broadcast_channels.clone();
         let file_access = Arc::new(AtomicBool::new(false));
         let devtools_commanded = Arc::new(AtomicBool::new(false));
+        let queue_full = Arc::new(AtomicBool::new(false));
         let request_ids = Arc::new(RequestIds::default());
         let forwarding = Arc::new(AtomicU8::new(Forwarding::All as u8));
         let forward_cb: Arc<Mutex<Option<RendererMessageCallback>>> =
@@ -1552,6 +1571,7 @@ impl RenderProcessHost {
                 request_ids: request_ids.clone(),
                 fonts,
                 file_access: file_access.clone(),
+                queue_full: queue_full.clone(),
                 loaders: loaders.clone(),
                 forward: Box::new(move |msg| {
                     // What passes is read under the lock `let_go` takes, so
@@ -1698,6 +1718,7 @@ impl RenderProcessHost {
             to_compositor,
             file_access,
             devtools_commanded,
+            queue_full,
             request_ids,
             _context_lost: context_lost,
             renderer_thread,
@@ -2180,11 +2201,21 @@ impl RenderProcessHost {
     /// has one of its own, is seen to its end. One that crashed has
     /// exited, or is about to; one whose channel went for another reason
     /// (it closed it, the channel refused what it sent) may be running,
-    /// and is killed.
+    /// and is killed. One that didn't read what it was sent is ended at
+    /// once, as one that sent a bad message is, and keeps why: no answer
+    /// of its own is waited for. One already ending keeps how it ended.
     pub(crate) fn ended(&mut self) {
+        let ending = self.gone;
         self.gone = true;
+        let queue_full = !ending && self.queue_full.load(Ordering::Acquire);
         if let Some((child, link)) = self.child.take() {
-            self.exit = Some(end_child(child, &link, Some(GONE_EXIT_WAIT)).info);
+            let wait = (!queue_full).then_some(GONE_EXIT_WAIT);
+            self.exit = Some(end_child(child, &link, wait).info);
+        }
+        if queue_full {
+            self.exit
+                .get_or_insert_with(ChildProcessTerminationInfo::default)
+                .queue_full = true;
         }
     }
 
@@ -2393,6 +2424,11 @@ pub struct ChildProcessTerminationInfo {
     /// The browser ended it for what it sent
     /// ([`RenderProcessHost::kill_for_bad_message`]).
     pub bad_message: Option<BadMessageReason>,
+    /// The browser ended it for what it was sent and didn't read: more
+    /// than a queue's limit waited for it. One that ended itself for what
+    /// it sent and the browser didn't read exits with
+    /// [`renderer::QUEUE_FULL_EXIT`] instead.
+    pub queue_full: bool,
 }
 
 /// What [`RenderProcessHost::wait_for_shutdown`] gave up on.
@@ -2481,6 +2517,7 @@ fn end_child(
             status,
             out_of_memory,
             bad_message: None,
+            queue_full: false,
         },
         killed: !exited,
     }
@@ -3066,6 +3103,9 @@ struct IoThreadHost {
     /// was given them.
     fonts: Option<&'static FontDataService>,
     file_access: Arc<AtomicBool>,
+    /// Set as the channel closes for a queue past its limit
+    /// ([`RenderProcessHost`]'s).
+    queue_full: Arc<AtomicBool>,
     /// The loaders the browser gave the renderer's documents.
     loaders: Arc<Mutex<Loaders>>,
     /// The router of the message pipes between renderers, which the
@@ -6320,6 +6360,7 @@ pub(crate) mod tests {
             request_ids,
             fonts: None,
             file_access: Arc::new(AtomicBool::new(false)),
+            queue_full: Arc::new(AtomicBool::new(false)),
             loaders: Arc::new(Mutex::new(loaders())),
             forward: Box::new(move |msg| {
                 let _ = forward.send(msg);
@@ -8633,6 +8674,29 @@ pub(crate) mod tests {
         );
         assert_eq!(host.set_script_engine(ScriptEngineKind::JavaScript), Ok(()));
         host.kill();
+    }
+
+    #[test]
+    fn a_renderer_gone_for_its_queue_keeps_why_unless_it_was_already_ending() {
+        // The IO thread closed its channel for what it didn't read.
+        let mut host = detached();
+        host.queue_full.store(true, Ordering::Release);
+        host.ended();
+        let exit = host.exit().expect("why is kept");
+        assert!(exit.queue_full);
+        assert_eq!(exit.bad_message, None);
+
+        // Its channel closed for another reason.
+        let mut host = detached();
+        host.ended();
+        assert_eq!(host.exit(), None);
+
+        // Killed before the browser heard it gone: the kill ended it.
+        let mut host = detached();
+        host.queue_full.store(true, Ordering::Release);
+        host.kill();
+        host.ended();
+        assert_eq!(host.exit(), None);
     }
 
     #[test]

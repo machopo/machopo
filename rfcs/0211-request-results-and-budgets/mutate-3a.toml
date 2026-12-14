@@ -1,0 +1,127 @@
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--test", "it", "--", "a_renderer_gone_for_its_queue", "renderer_process::a_process_that_doesnt_read"]
+timeout = 900
+
+[[mutant]]
+name = "browser: queue full is a bad message"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                    host.queue_full.store(true, Ordering::Release);'''
+to = '''                    (host.forward)(Err(BadMessageReason::Channel));'''
+
+[[mutant]]
+name = "browser: the IO thread doesn't say why"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                    host.queue_full.store(true, Ordering::Release);'''
+to = '''                    {}'''
+
+[[mutant]]
+name = "browser: ended ignores the flag"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        let queue_full = !ending && self.queue_full.load(Ordering::Acquire);'''
+to = '''        let queue_full = false;'''
+
+[[mutant]]
+name = "browser: one already ending is told queue full"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        let queue_full = !ending && self.queue_full.load(Ordering::Acquire);'''
+to = '''        let queue_full = self.queue_full.load(Ordering::Acquire);'''
+
+[[mutant]]
+name = "browser: why isn't kept"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                .queue_full = true;'''
+to = '''                .queue_full = false;'''
+
+[[mutant]]
+name = "renderer: queue full exits 0"
+file = "crates/renderer/src/child_process.rs"
+from = '''        Gone::QueueFull => Some(QUEUE_FULL_EXIT),'''
+to = '''        Gone::QueueFull => Some(0),'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "child_process::tests"]
+
+[[mutant]]
+name = "renderer: the browser's end doesn't end it"
+file = "crates/renderer/src/child_process.rs"
+from = '''        Gone::PeerClosed | Gone::BadMessage(_) => cfg!(unix).then_some(0),'''
+to = '''        Gone::PeerClosed | Gone::BadMessage(_) => None,'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "child_process::tests"]
+
+[[mutant]]
+name = "renderer: its own close ends it at once"
+file = "crates/renderer/src/child_process.rs"
+from = '''        Gone::Closed => None,'''
+to = '''        Gone::Closed => Some(0),'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "child_process::tests"]
+
+[[mutant]]
+name = "renderer: exits with 0 whatever the code"
+file = "crates/renderer/src/child_process.rs"
+from = '''            ipc::platform::terminate_current_process_immediately(i32::from(code));'''
+to = '''            ipc::platform::terminate_current_process_immediately({ let _ = code; 0 });'''
+test = ["python3", "scripts/test.py", "boundary", "port-messages-queued"]
+timeout = 1800
+
+[[mutant]]
+name = "renderer: never ends at once"
+file = "crates/renderer/src/child_process.rs"
+from = '''        if let Some(code) = ends_at_once(gone) {'''
+to = '''        if let Some(code) = ends_at_once(gone).filter(|_| false) {'''
+test = ["python3", "scripts/test.py", "boundary", "port-messages-queued"]
+timeout = 1800
+
+[[mutant]]
+name = "shell: queue full isn't killed"
+file = "crates/shell/src/automation_session.rs"
+from = '''    if exit.bad_message.is_some() || exit.queue_full {'''
+to = '''    if exit.bad_message.is_some() {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "automation_session::tests"]
+
+[[mutant]]
+name = "shell: the browser's queue isn't told"
+file = "crates/shell/src/automation_session.rs"
+from = '''    exit.queue_full
+        || exit'''
+to = '''    false
+        || exit'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "automation_session::tests"]
+
+[[mutant]]
+name = "shell: its own queue isn't told"
+file = "crates/shell/src/automation_session.rs"
+from = '''            .is_some_and(|status| status.code() == Some(i32::from(browser::QUEUE_FULL_EXIT)))'''
+to = '''            .is_some_and(|status| status.code() == Some(-1))'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "automation_session::tests"]
+
+[[mutant]]
+name = "shell: windows calls exit 7 a crash"
+file = "crates/shell/src/automation_session.rs"
+from = '''        code if code == u32::from(browser::QUEUE_FULL_EXIT) => "abnormal",'''
+to = '''        code if code == u32::from(browser::QUEUE_FULL_EXIT) => "crashed",'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "automation_session::tests"]
+
+[[mutant]]
+name = "protocol: queueFull isn't sent"
+file = "crates/protocol/src/automation.rs"
+from = '''                    if *queue_full {'''
+to = '''                    if false && *queue_full {'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--test", "it", "automation::"]
+
+[[mutant]]
+name = "protocol: queueFull is always sent"
+file = "crates/protocol/src/automation.rs"
+from = '''                    if *queue_full {'''
+to = '''                    if *queue_full || true {'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--test", "it", "automation::"]
+
+[[mutant]]
+name = "protocol: queueFull isn't read"
+file = "crates/protocol/src/automation.rs"
+from = '''                queue_full: params.get("queueFull").and_then(Value::as_bool) == Some(true),'''
+to = '''                queue_full: false,'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--test", "it", "automation::"]
+
+[[mutant]]
+name = "boundary: no QueueFull tag"
+file = "scripts/boundary/suite.py"
+from = '''    elif params.get("queueFull"):'''
+to = '''    elif False:'''
+test = ["python3", "scripts/boundary/boundary_test.py"]

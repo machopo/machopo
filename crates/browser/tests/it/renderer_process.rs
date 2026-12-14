@@ -90,6 +90,14 @@ fn child() {
                 );
             })
         }
+        // Takes its end of the channel and never reads it: what the
+        // browser sends it waits.
+        Some("a renderer that doesn't read") => {
+            let _channel = ipc::platform::inherited();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
         // Takes its end of the channel, then more memory until it is
         // refused, and ends as a failed allocation ends a Rust program.
         Some("a renderer that runs out of memory") => {
@@ -840,6 +848,52 @@ fn a_process_that_sends_what_no_renderer_does_is_killed() {
         assert_eq!(web_contents.renderer_pid(), None, "{role}");
         web_contents.shutdown();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_that_doesnt_read_is_ended_as_not_responding() {
+    use protocol::control_channel::SendError;
+    let (mut web_contents, host_rx) = tab_launched(
+        launching("a renderer that doesn't read"),
+        false,
+        gfx::SystemColors::DEFAULT,
+        in_memory(),
+    );
+    let pid = web_contents.renderer_pid().expect("a process of its own");
+    // More than the queue's limit (256 MiB) waits for it by the third, the
+    // system's buffer taking a little of the first.
+    web_contents.devtools_attach("S");
+    let long = "x".repeat(90 << 20);
+    let sent: Vec<_> = (0..3)
+        .map(|_| web_contents.devtools_message("S", long.clone(), false))
+        .collect();
+    assert_eq!(sent, [Ok(()), Ok(()), Err(SendError::Gone)]);
+    // The tab hears it gone, and of no bad message: it may be another's
+    // doing that so much waits for it.
+    loop {
+        match host_rx.recv_timeout(TIMEOUT).expect("the tab hears") {
+            browser::ContentsEvent::BadMessage { reason, .. } => {
+                panic!("told of a bad message: {reason:?}")
+            }
+            browser::ContentsEvent::Renderer {
+                msg: RendererHostMsg::RendererGone,
+                ..
+            } => break,
+            browser::ContentsEvent::Renderer { msg, .. } => web_contents.on_renderer_message(&msg),
+            _ => {}
+        }
+    }
+    web_contents.on_renderer_message(&RendererHostMsg::RendererGone);
+    assert!(web_contents.is_crashed());
+    // Ended there and then, as one that sent a bad message is, and why
+    // is kept with how.
+    assert_eq!(ended_by(&web_contents), Some(KILLED));
+    let exit = web_contents.crashed_info().expect("crashed");
+    assert!(exit.queue_full, "{exit:?}");
+    assert_eq!(exit.bad_message, None);
+    assert_eq!(state_of(pid), None, "still there");
+    web_contents.shutdown();
 }
 
 /// What a renderer sends Viz is checked as the browser's IO thread reads

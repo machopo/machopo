@@ -13,7 +13,9 @@
 | 第 2b3 段：IndexedDB | 完成 | 2026-12-14 |
 | 第 2c1 段：Browser 的編號、導覽、port、shared worker、`versionchange` | 完成 | 2026-12-14 |
 | 第 2c2 段：visual state、hit test、貼上、WebDriver、CDP、截圖 | 完成 | 2026-12-14 |
-| 第 3 段：期限和沒有回應 | 還沒開始 | |
+| 第 3a 段：佇列滿 | 完成 | 2026-12-14 |
+| 第 3b 段：焦點交接 | 還沒開始 | |
+| 第 3c 段：期限、沒有回應、`BeginFrame`、關分頁 | 還沒開始 | |
 | 第 4 段：預算表 | 還沒開始 | |
 
 ## 第 1 段：送的結果
@@ -279,3 +281,37 @@
 - **第 2c 段做完時：`test.py boundary`（2026-12-14，Linux）**：65 個情境，64 個照預期；`long-window-name` 非預期地通過，和第 2a、2b 段時一樣（Browser 長了 122 MiB，上限 128 MiB），照當時的決定不改。`--explore 20`：20 個都照預期（3 個通過；17 個是 renderer 因為 `DetachUnknownFrame`、`SrcdocOfUnknownFrame` 被結束，和這套的種子預期的一樣）。
 - **第 2c 段做完時：`bench.py ipc --against 425b131c`（2026-12-14，Linux，AMD Ryzen AI 9 HX 370，接電源）**：和 branch 開出來的地方比。每邊 3 次輪流時中位數的比（現在 ÷ `425b131c`）`fetch-body` 1.05、`script` 1.04、`frame-round-trip` 1.01、`cookie-round-trip` 0.98、`post-message` 0.99，`fetch-body` 的 95% 區間只碰在端點；這兩段都沒有改非同步載入的路，那兩個 case 每邊再跑 5 次：`fetch-body` 0.99、`script` 0.95，區間都重疊。吞吐量和來回的時間不變；熱路徑計數（`shell` 的 `hot_paths::`）在上面的 `shell` 的測試裡通過。
 - **第 2 段做完時（2026-12-14，Linux）**：`cargo test --workspace` 通過（70 個 binary，7,555 個通過、2 個 ignored）；`cargo fmt --check` 和 `cargo clippy --workspace --all-targets -- -D warnings` 通過；`python3 scripts/test.py tla` 每個 crate 的模型都照預期（`Requests` 的 42 列，`none` 的三種大小是 878、28,369、1,658 個 distinct state，和第 2c1 段一樣：這一段沒有改模型）。
+
+## 第 3a 段：佇列滿
+
+### 做了什麼
+
+- **Browser 給 renderer 的佇列滿**：IO thread 的 `ChannelHost::gone` 把 `Gone::QueueFull` 和壞訊息分開：記 warn「沒有回應」、設一個和 UI 共用的旗標（`RenderProcessHost` 的 `queue_full`，`Arc<AtomicBool>`：和 `file_access`、`devtools_commanded` 一樣是兩條 thread 共用的旗標，只在 `RendererGone` 時讀一次），不再轉 `Err(BadMessageReason::Channel)`。UI 的 `ended()` 看到旗標時當場 kill（不等 `GONE_EXIT_WAIT`），`ChildProcessTerminationInfo` 新增 `queue_full`；已經在結束的（先被 kill 的）照 `kill_for_bad_message` 的規則不改寫。`BadMessageReason::Channel` 的說明拿掉「佇列」。
+- **renderer 自己的佇列滿**：`renderer::QUEUE_FULL_EXIT = 7`（`browser` 轉出去）；`ChildHandler::gone` 收到 `QueueFull` 時記 warn，三個平台都以 7 當場結束。什麼時候當場結束拆成 `ends_at_once(Gone) -> Option<u8>`（佇列滿 7、對方不在和壞訊息在 Unix 上 0、自己關的不結束），有單元測試。
+- **automation**：`Target.targetCrashed` 新增 `queueFull: true`（只在佇列滿時有，`protocol` 的 `TargetCrashed` 的 `queue_full`）；Browser 結束的 `status` 是 `killed`，renderer 以 7 結束的是 `abnormal`（POSIX 上本來就是；Windows 上在 `windows_exit_status` 對應，不對應的話照 Chromium 是 `crashed`）。
+- **壓力測試**：`renderer_gone_tag` 在 `queueFull` 時加 `:QueueFull`；五個情境的預期改成 `killed:QueueFull`（`broadcast-to-another-tab`、`images-at-once`）和 `abnormal:QueueFull`（`port-messages-queued`、`post-messages-at-once`、`canvases-every-frame`）。
+- **文件**：`docs/limitations.md` 的「隔離」的 (1) 和結束碼那一句改寫，加上 `--single-process` 不檢查一則訊息和佇列的上限那一條；`docs/architecture.md` 的「renderer process 不在了」和規則 6 的檢查方式；`crates/shell/README.md` 的 `targetCrashed`；`docs/testing.md`、`tests/boundary/README.md` 的標籤；`docs/test-gaps.md` 的 renderer 當場結束那一列。
+
+### 和第 3a 段開始時說的不同
+
+- Windows 上結束碼 7 對應成 `abnormal` 放在 `windows_exit_status`（各平台都跑它的單元測試），不放在 `termination_status`：放在後者時 Linux 上的 mutation 抓不到（POSIX 上非 0 的結束碼本來就是 `abnormal`）。
+- `docs/architecture.md` 的「Process 的邊界」的「UI 和 IO thread 不等 renderer」那一條照決定 14 留到 3c（關分頁時不等做完才成立）；這一段只寫佇列滿。
+
+### 已知、留著的
+
+- renderer 那一側以 7 當場結束只有壓力測試跑到（`ends_at_once` 的單元測試守的是「哪一種以什麼結束」），記在 `docs/test-gaps.md`。
+- Browser 那一側佇列滿時當場 kill、不等 200 ms：不讀的 renderer 自己不會結束，等不等結果都是被 kill，只差 UI thread 多等 200 ms，測試量不到（用時間量在忙的機器上會誤判），靠審查。
+
+### 做過的檢查
+
+- **Mutation test（2026-12-14，Linux，18/18 抓到）**：spec 是這個資料夾的 `mutate-3a.toml`。
+  - `browser`（5）：佇列滿當成壞訊息、IO thread 不設旗標、`ended()` 不看旗標、已經在結束的也記佇列滿、結束的資訊不記。
+  - `renderer`（5）：佇列滿以 0 結束、對方不在時不結束、自己關的也當場結束（`ends_at_once` 的單元測試抓到）；不管哪一種都以 0 結束、從不當場結束（壓力測試的 `port-messages-queued` 抓到：`abnormal:QueueFull` 變成 `normal`）。
+  - `shell`（4）：Browser 的佇列滿不是 `killed`、兩個方向的 `queueFull` 各自不帶、Windows 上 7 是 `crashed`。
+  - `protocol`（3）：`queueFull` 不送、一直送、不讀。壓力測試的腳本（1）：不加 `:QueueFull`。
+  - 沒有放進 spec 的：佇列滿時照樣等 200 ms（「已知、留著的」的第二條）。
+- **新的測試**：`browser` 的 `renderer_process::a_process_that_doesnt_read_is_ended_as_not_responding`（假的 renderer 拿著通道不讀，DevTools 送三則 90 MiB，第三則 `Gone`；分頁沒聽到壞訊息、聽到 `RendererGone`，被 kill、`queue_full`、沒有 `bad_message`、process 不在了；Unix）和 `render_process_host` 的單元測試（旗標 → `queue_full`；沒有旗標 → 沒有；先 kill 的不改寫）；`renderer` 的 `ends_at_once`；`shell` 的兩種佇列滿的 `targetCrashed` 和 Windows 的結束碼 7；`protocol` 的 `queueFull` 來回和只在有的時候送；`boundary_test.py` 的標籤。
+- **測試（2026-12-14，Linux）**：`cargo test -p protocol -p browser -p renderer -p shell` 通過：`protocol` 72、19；`browser` 的 lib 220 個、`it` 383 個；`renderer` 的 lib 254 個；`shell` 120、14、1044、6 個（情境跳過）。`boundary_test.py` 33 個通過。
+- **靜態檢查**：`browser`、`renderer`、`shell`、`protocol` 的 clippy（`--all-targets -D warnings`）；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 通過。
+- **`test.py boundary`（2026-12-14，Linux）**：改到的五個情境第一次照新的結果非預期失敗（`killed:QueueFull`、`abnormal:QueueFull`，`errorCode` 1792 = 7 << 8），改了預期之後五個都照預期。`images-at-once` 是兩種之一的預期：8 次裡 4 次 `killed:QueueFull`、4 次只有 `browser-memory`（之前記的是 4 次裡 3 次走佇列滿，看 IO thread 拿 body 的快慢）。
+

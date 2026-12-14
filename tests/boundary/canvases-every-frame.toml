@@ -8,7 +8,7 @@ memory_limit_mib = 512
 
 [expected]
 result = [
-    ["renderer-gone:page:normal", "page:24 canvases of 2048x2048 drawn for 60 frames", "not-done"],
+    ["renderer-gone:page:abnormal:QueueFull", "page:24 canvases of 2048x2048 drawn for 60 frames", "not-done"],
     [],
 ]
 intermittent = """whether the renderer's queue gets past its limit before Viz takes the

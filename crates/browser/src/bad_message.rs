@@ -180,9 +180,9 @@ pub enum BadMessageReason {
     InvalidClipboardRequest,
     /// What the channel to a renderer process itself refused: bytes that
     /// are no message, a message that is none of its kind, a handle or a
-    /// pipe a renderer may not send, more queued than may wait (Mojo's
-    /// `ReportBadMessage` from its own validation). The channel is over
-    /// by then.
+    /// pipe a renderer may not send (Mojo's `ReportBadMessage` from its own
+    /// validation). The channel is over by then. More queued for it than
+    /// may wait is no bad message of its: the renderer isn't responding.
     Channel,
 }
 

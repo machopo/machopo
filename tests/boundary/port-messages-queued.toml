@@ -4,7 +4,7 @@
 page = "port-messages-queued.html"
 
 [expected]
-result = ["renderer-gone:page:normal", "page:40 messages of 16 MiB queued for a port that goes to another site", "not-done"]
+result = ["renderer-gone:page:abnormal:QueueFull", "page:40 messages of 16 MiB queued for a port that goes to another site", "not-done"]
 limitation = "隔離"
 
 # Over Mach IPC, the queued port messages reach the browser before the

@@ -43,6 +43,14 @@ pub struct ChildInit {
     pub worker_only: bool,
 }
 
+/// What a renderer process exits with when what it sends the browser
+/// waits past the queue's limit: the browser isn't reading it, and a
+/// message can't be dropped from a channel whose messages come in order.
+/// A number of its own, so that the browser tells it from another end
+/// (Chromium's queues have no limit, so it has none); the same on every
+/// platform, and 8 bits, all an exit code carries on Linux and macOS.
+pub const QUEUE_FULL_EXIT: u8 = 7;
+
 /// How a renderer process ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildExit {
@@ -110,16 +118,14 @@ impl Handler<Channel> for ChildHandler {
         // No browser: nothing to render for. Whoever waits for the first
         // message hears there is none, and a renderer that runs ends.
         tracing::debug!(?gone, "the channel to the browser is over");
-        // Over from the browser's side, the process ends here (Chromium's
-        // `ChildThreadImpl`, which ends its process from the IO thread
-        // when the channel has an error): the main thread may be in a
-        // script that never returns, and would never read that it is to
-        // end. Windows needs none of it: the browser's job ends the
-        // process there. A channel this process closed itself is the
-        // renderer ending as it was told to, which goes on as it was.
-        #[cfg(unix)]
-        if gone != Gone::Closed {
-            ipc::platform::terminate_current_process_immediately(0);
+        if gone == Gone::QueueFull {
+            tracing::warn!(
+                "the browser isn't reading what this renderer sends: more than a queue's \
+                 limit waits; the renderer ends"
+            );
+        }
+        if let Some(code) = ends_at_once(gone) {
+            ipc::platform::terminate_current_process_immediately(i32::from(code));
         }
         self.init = None;
         #[expect(
@@ -128,6 +134,27 @@ impl Handler<Channel> for ChildHandler {
         )]
         let _ = self.to_main.send(None, RendererMsg::Shutdown);
         self.io.stop();
+    }
+}
+
+/// What the process exits with there and then as its channel is over
+/// for `gone`, if it does.
+fn ends_at_once(gone: Gone) -> Option<u8> {
+    match gone {
+        // What it sent waits past the limit: it ends everywhere, with a
+        // code that says so. On Windows too, where the browser, still
+        // there, would end it later with a code of its own.
+        Gone::QueueFull => Some(QUEUE_FULL_EXIT),
+        // Over from the browser's side, the process ends here (Chromium's
+        // `ChildThreadImpl`, which ends its process from the IO thread
+        // when the channel has an error): the main thread may be in a
+        // script that never returns, and would never read that it is to
+        // end. Windows needs none of it: the browser's job ends the
+        // process there.
+        Gone::PeerClosed | Gone::BadMessage(_) => cfg!(unix).then_some(0),
+        // This process closed it: the renderer ending as it was told to,
+        // which goes on as it was.
+        Gone::Closed => None,
     }
 }
 
@@ -236,4 +263,24 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
     io_handle.stop();
     drop(io_thread.join());
     exit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_process_ends_at_once_as_its_channel_says() {
+        // Its own queue past the limit: everywhere, and saying so.
+        assert_eq!(ends_at_once(Gone::QueueFull), Some(QUEUE_FULL_EXIT));
+        // The browser's side over: where no job ends it.
+        let from_the_browser = cfg!(unix).then_some(0);
+        assert_eq!(ends_at_once(Gone::PeerClosed), from_the_browser);
+        assert_eq!(
+            ends_at_once(Gone::BadMessage(BadMessage::Rejected)),
+            from_the_browser
+        );
+        // It closed it itself: it ends as it was told to.
+        assert_eq!(ends_at_once(Gone::Closed), None);
+    }
 }

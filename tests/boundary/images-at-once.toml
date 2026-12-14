@@ -1,12 +1,12 @@
 # Eight `<img>` of 120 MiB at once: each fits a message, but when the
 # browser has them queued for the renderer together, past the 256 MiB a
-# channel may have queued, it ends the renderer as if it had sent a bad
-# message.
+# channel may have queued, it ends the renderer as one that isn't
+# responding.
 page = "images-at-once.html"
 
 [expected]
 result = [
-    ["renderer-gone:page:killed:Channel", "page:8 images of 120 MiB at once", "not-done", "browser-memory"],
+    ["renderer-gone:page:killed:QueueFull", "page:8 images of 120 MiB at once", "not-done", "browser-memory"],
     ["browser-memory"],
 ]
 intermittent = """whether the bodies are queued for the renderer at the same time: it

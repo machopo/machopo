@@ -66,7 +66,7 @@ mod web_fonts;
 mod websocket;
 mod worker_thread;
 
-pub use child_process::{ChildExit, ChildInit, run_child_process};
+pub use child_process::{ChildExit, ChildInit, QUEUE_FULL_EXIT, run_child_process};
 pub use compositor::CompositorSender;
 pub use render_thread::{
     MainThreadTerminator, NEW_CONTENT_RENDERING_DELAY, ParserBudget, RendererEndpoints,

@@ -181,6 +181,13 @@ class Results(unittest.TestCase):
         self.assertEqual(
             suite.renderer_gone_tag("page", {"status": "killed", "badMessageReason": "FrameSink(NoRenderPass)"}),
             "renderer-gone:page:killed:FrameSink")
+        # What waited past a queue's limit: the browser's to it, or its own.
+        self.assertEqual(suite.renderer_gone_tag("page", {"status": "killed", "queueFull": True}),
+                         "renderer-gone:page:killed:QueueFull")
+        self.assertEqual(suite.renderer_gone_tag("page", {"status": "abnormal", "queueFull": True}),
+                         "renderer-gone:page:abnormal:QueueFull")
+        self.assertEqual(suite.renderer_gone_tag("page", {"status": "normal", "queueFull": False}),
+                         "renderer-gone:page:normal")
         # Chrome's "oom", "failed to launch": its words, which tags take.
         self.assertTrue(suite.TAG.fullmatch(suite.renderer_gone_tag("page", {"status": "failed to launch"})))
 

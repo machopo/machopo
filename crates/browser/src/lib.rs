@@ -78,8 +78,8 @@ pub use render_process_host::{
     RendererId, RendererLauncher, RendererProcess,
 };
 pub use renderer::{
-    ChildExit, ChildInit, NEW_CONTENT_RENDERING_DELAY, ParserBudget, RendererFlags,
-    ScriptEngineFactory, run_child_process,
+    ChildExit, ChildInit, NEW_CONTENT_RENDERING_DELAY, ParserBudget, QUEUE_FULL_EXIT,
+    RendererFlags, ScriptEngineFactory, run_child_process,
 };
 pub use site_instance::{BrowsingInstanceId, RenderProcessHosts, Route, SiteInstance};
 pub use storage_partition::StoragePartition;

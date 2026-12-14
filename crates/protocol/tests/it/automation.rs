@@ -203,12 +203,21 @@ fn messages_go_both_ways() {
             status: "crashed".into(),
             error_code: 0,
             bad_message: None,
+            queue_full: false,
         },
         EventKind::TargetCrashed {
             target_id: "T".into(),
             status: "killed".into(),
             error_code: 9,
             bad_message: Some("UnknownLoader".into()),
+            queue_full: false,
+        },
+        EventKind::TargetCrashed {
+            target_id: "T".into(),
+            status: "abnormal".into(),
+            error_code: 0x700,
+            bad_message: None,
+            queue_full: true,
         },
         EventKind::FrameStartedNavigating {
             frame_id: "F".into(),
@@ -238,9 +247,9 @@ fn messages_go_both_ways() {
         });
         assert_eq!(Message::from_json(&message.to_json()), Some(message));
     }
-    // machopo's own field only when there is something in it: Chrome's
-    // event has no such key.
-    let crashed = |bad_message: Option<&str>| {
+    // machopo's own fields only when there is something in them: Chrome's
+    // event has no such keys.
+    let crashed = |bad_message: Option<&str>, queue_full| {
         Message::Event(Event {
             session_id: None,
             event: EventKind::TargetCrashed {
@@ -248,12 +257,16 @@ fn messages_go_both_ways() {
                 status: "crashed".into(),
                 error_code: 6,
                 bad_message: bad_message.map(str::to_owned),
+                queue_full,
             },
         })
         .to_json()
     };
-    assert!(!crashed(None).contains("badMessageReason"));
-    assert!(crashed(Some("Channel")).contains(r#""badMessageReason":"Channel""#));
+    let neither = crashed(None, false);
+    assert!(!neither.contains("badMessageReason"));
+    assert!(!neither.contains("queueFull"));
+    assert!(crashed(Some("Channel"), false).contains(r#""badMessageReason":"Channel""#));
+    assert!(crashed(None, true).contains(r#""queueFull":true"#));
     for result in [Ok(json!({ "a": 1 })), Err(Error::new(-32000, "no"))] {
         let message = Message::Response(Response {
             id: 9,

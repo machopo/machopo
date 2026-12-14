@@ -29,7 +29,7 @@ A run ends with a set of tags, each a way it failed; none is a pass:
 
 | Tag | What happened |
 | --- | --- |
-| `renderer-gone:<target>:<status>[:<reason>]` | A renderer went, as `Target.targetCrashed` says: `<target>` is `page` (the tab's) or `iframe` (a frame's of another site), `<status>` Chrome's termination status (`killed`, `crashed`, `abnormal`, `oom`, ...), `<reason>` the browser's reason when it ended the renderer for what it sent (`Channel`, `UnknownLoader`, ...). |
+| `renderer-gone:<target>:<status>[:<reason>]` | A renderer went, as `Target.targetCrashed` says: `<target>` is `page` (the tab's) or `iframe` (a frame's of another site), `<status>` Chrome's termination status (`killed`, `crashed`, `abnormal`, `oom`, ...), `<reason>` the browser's reason when it ended the renderer for what it sent (`Channel`, `UnknownLoader`, ...), or `QueueFull` when it ended for what waited past a queue's limit (`killed:QueueFull` for the browser's queue to it, `abnormal:QueueFull` for its own to the browser). |
 | `browser-memory` | The browser grew by more than the scenario's limit: from its memory before the page loaded to its peak during the run. |
 | `browser-files` | The browser had more files open (sockets, pipes; on Windows, handles of any kind) than before the page loaded, by more than the scenario's limit. |
 | `browser-ended` | The browser ended before the run did. |
@@ -71,7 +71,7 @@ result = ["renderer-gone:page:oom"]
 
   ```toml
   [expected]
-  result = [["renderer-gone:page:killed:Channel"], []]
+  result = [["renderer-gone:page:killed:QueueFull"], []]
   intermittent = "whether the four bodies are queued for the renderer at the same time"
   limitation = "隔離"
   ```

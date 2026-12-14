@@ -628,9 +628,10 @@ fn loading_failed(navigation_id: u64, error: &protocol::network::NetError) -> Va
 }
 
 /// `Target.targetCrashed` for `target`, whose renderer ended as `exit`
-/// says: Chrome's status and error code (below), and machopo's own field
+/// says: Chrome's status and error code (below), and machopo's own fields
 /// for a renderer the browser ended for what it sent (Chromium keeps that
-/// reason in a crash key and UMA, which DevTools has no view of).
+/// reason in a crash key and UMA, which DevTools has no view of), and for
+/// one that ended for what waited past a queue's limit.
 fn target_crashed(target_id: String, exit: browser::ChildProcessTerminationInfo) -> EventKind {
     let (status, error_code) = termination_status(&exit);
     EventKind::TargetCrashed {
@@ -638,7 +639,18 @@ fn target_crashed(target_id: String, exit: browser::ChildProcessTerminationInfo)
         status: status.into(),
         error_code,
         bad_message: exit.bad_message.map(|reason| format!("{reason:?}")),
+        queue_full: ended_for_its_queue(&exit),
     }
+}
+
+/// The renderer ended for what waited past a queue's limit: the browser
+/// ended it for what it didn't read, or it ended itself for what the
+/// browser didn't.
+fn ended_for_its_queue(exit: &browser::ChildProcessTerminationInfo) -> bool {
+    exit.queue_full
+        || exit
+            .status
+            .is_some_and(|status| status.code() == Some(i32::from(browser::QUEUE_FULL_EXIT)))
 }
 
 /// How a renderer ended, as Chrome's `targetCrashed` says it: its
@@ -646,14 +658,15 @@ fn target_crashed(target_id: String, exit: browser::ChildProcessTerminationInfo)
 /// `TerminationStatusToString` does, and its error code (the wait status
 /// on POSIX, the exit code on Windows, as Chromium's `exit_code` is).
 /// Where machopo tells more than Chromium does: one the browser ended for
-/// what it sent is killed however its process then ended (it exits on its
-/// own when it sees its channel closed, which can come before the kill);
-/// out of memory however the process ended (Chromium says so for the
-/// Windows sandbox's limit only; V8's heap running out crashes its
-/// renderer, and machopo's exits with its own code); and a renderer of this
-/// process's threads, which has no process to read.
+/// what it sent, or for what it didn't read, is killed however its process
+/// then ended (it exits on its own when it sees its channel closed, which
+/// can come before the kill); out of memory however the process ended
+/// (Chromium says so for the Windows sandbox's limit only; V8's heap
+/// running out crashes its renderer, and machopo's exits with its own
+/// code); and a renderer of this process's threads, which has no process
+/// to read.
 fn termination_status(exit: &browser::ChildProcessTerminationInfo) -> (&'static str, i64) {
-    if exit.bad_message.is_some() {
+    if exit.bad_message.is_some() || exit.queue_full {
         return ("killed", exit.status.map_or(0, error_code));
     }
     let Some(status) = exit.status else {
@@ -703,11 +716,14 @@ fn error_code(status: std::process::ExitStatus) -> i64 {
 }
 
 /// Chromium's Windows `GetTerminationStatus`: any exit code it doesn't
-/// name is a crash, there being no signals.
+/// name is a crash, there being no signals; but for a renderer's that
+/// ended itself for what the browser didn't read, abnormal as it is on
+/// POSIX (an exit of its own, not a crash).
 #[cfg(any(windows, test))]
 fn windows_exit_status(code: u32) -> &'static str {
     match code {
         0 => "normal",
+        code if code == u32::from(browser::QUEUE_FULL_EXIT) => "abnormal",
         // `kProcessKilledExitCode` (`TerminateProcess`'s, as the task
         // manager and machopo end a process), `kKeyboardInterruptExitCode`,
         // `kDebuggerInactiveExitCode`, `kDebuggerTerminatedExitCode`.
@@ -4108,6 +4124,12 @@ mod tests {
         assert_eq!(windows_exit_status(0xC000_013A), "killed");
         assert_eq!(windows_exit_status(7012), "oom");
         assert_eq!(windows_exit_status(0xC000_0428), "integrity failure");
+        // A renderer that ended itself for what the browser didn't read:
+        // abnormal, as on POSIX, and not a crash.
+        assert_eq!(
+            windows_exit_status(u32::from(browser::QUEUE_FULL_EXIT)),
+            "abnormal"
+        );
         // Not one Chromium names: abort's, an access violation, and an
         // exit of the process's own.
         for code in [0xC000_0409, 0xC000_0005, 3] {
@@ -4182,7 +4204,62 @@ mod tests {
         let crashed = target_crashed("T".into(), Default::default());
         assert!(matches!(
             crashed,
-            EventKind::TargetCrashed { status, bad_message: None, .. } if status == "crashed"
+            EventKind::TargetCrashed { status, bad_message: None, queue_full: false, .. }
+                if status == "crashed"
         ));
+    }
+
+    #[test]
+    fn a_renderer_ended_for_a_queue_past_its_limit_says_so() {
+        let said = |exit| {
+            let EventKind::TargetCrashed {
+                status,
+                error_code,
+                bad_message,
+                queue_full,
+                ..
+            } = target_crashed("T".into(), exit)
+            else {
+                unreachable!()
+            };
+            assert_eq!(bad_message, None, "not a bad message");
+            (status, error_code, queue_full)
+        };
+        // The browser's queue to it: killed, however it then ended.
+        let killed = browser::ChildProcessTerminationInfo {
+            queue_full: true,
+            ..Default::default()
+        };
+        assert_eq!(said(killed), ("killed".into(), 0, true));
+        // Its own to the browser: it ended itself, abnormally everywhere.
+        let code = browser::QUEUE_FULL_EXIT;
+        #[cfg(unix)]
+        let exited = {
+            use std::os::unix::process::ExitStatusExt as _;
+            std::process::ExitStatus::from_raw(i32::from(code) << 8)
+        };
+        #[cfg(windows)]
+        let exited = {
+            use std::os::windows::process::ExitStatusExt as _;
+            std::process::ExitStatus::from_raw(u32::from(code))
+        };
+        let ended_itself = browser::ChildProcessTerminationInfo {
+            status: Some(exited),
+            ..Default::default()
+        };
+        assert_eq!(
+            said(ended_itself),
+            ("abnormal".into(), error_code(exited), true)
+        );
+        // A code of its own among a renderer process's.
+        let others = [
+            0,
+            crate::NO_CHANNEL_EXIT,
+            3,
+            4,
+            crate::renderer_sandbox::NO_SANDBOX_EXIT,
+            dom_js::OUT_OF_MEMORY_EXIT,
+        ];
+        assert!(!others.contains(&code));
     }
 }

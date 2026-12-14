@@ -1018,6 +1018,7 @@ fn discovery_tells_of_the_tabs() {
             status,
             error_code,
             bad_message,
+            ..
         } => Some((
             target_id.clone(),
             status.clone(),
@@ -1132,6 +1133,7 @@ fn a_frames_renderer_that_goes_is_told_of_with_how() {
             status,
             error_code,
             bad_message,
+            ..
         } => {
             assert_eq!(*target_id, frame, "only the frame's renderer has gone");
             Some((status.clone(), *error_code, bad_message.clone()))
