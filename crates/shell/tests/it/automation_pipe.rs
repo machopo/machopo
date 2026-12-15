@@ -1638,6 +1638,83 @@ fn the_process_info_of_a_single_process() {
     assert!(browser.end().success());
 }
 
+/// What the browser keeps for each renderer is read against its budgets: a
+/// page's script, which the browser takes whole, was charged to the page's
+/// renderer and given back as it was sent; once its tab is closed and the
+/// renderer has given everything back, it isn't read any more.
+#[test]
+fn what_each_renderer_has_kept_is_read() {
+    let script = format!("//{}", "x".repeat(100_000));
+    let server = server(&[
+        (
+            "/",
+            Route::ok("text/html", "<!DOCTYPE html><script src=/a.js></script>"),
+        ),
+        ("/a.js", Route::ok("text/javascript", script.clone())),
+    ]);
+    let mut browser = Browser::start();
+    let created = browser
+        .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
+        .unwrap();
+    let target = created["targetId"].as_str().unwrap().to_owned();
+    let session = browser.attach_to(&target);
+    browser.navigate(&session, &server.url("/"));
+    let budget_of = |renderer: &Value, name: &str| -> Value {
+        renderer["budgets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|budget| budget["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {name} in {renderer}"))
+    };
+    let read = browser
+        .call(None, "Machopo.getRendererBudgets", json!({}))
+        .unwrap();
+    let page = read["renderers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|renderer| {
+            budget_of(renderer, "bodies")["peak"].as_u64() >= Some(script.len() as u64)
+        })
+        .unwrap_or_else(|| panic!("no renderer took the script: {read}"))
+        .clone();
+    assert_eq!(page["ended"], false, "{page}");
+    assert_eq!(
+        page["pid"].is_u64(),
+        std::env::var_os(SINGLE_PROCESS).is_none(),
+        "{page}"
+    );
+    let bodies = budget_of(&page, "bodies");
+    assert_eq!(bodies["used"], 0, "{bodies}");
+    assert_eq!(bodies["limit"], 256 << 20);
+    assert_eq!(budget_of(&page, "blobs")["limit"], 256 << 20);
+
+    browser
+        .call(None, "Target.closeTarget", json!({ "targetId": target }))
+        .unwrap();
+    let closed = Instant::now();
+    loop {
+        let read = browser
+            .call(None, "Machopo.getRendererBudgets", json!({}))
+            .unwrap();
+        let renderers = read["renderers"].as_array().unwrap();
+        if !renderers
+            .iter()
+            .any(|renderer| renderer["rendererId"] == page["rendererId"])
+        {
+            break;
+        }
+        assert!(
+            closed.elapsed() < Duration::from_secs(10),
+            "still read once its tab closed: {read}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(browser.end().success());
+}
+
 /// For the `Machopo` domain's tests: a button and what it did, something far
 /// below, and stripes of different heights, so every scroll position looks
 /// different.

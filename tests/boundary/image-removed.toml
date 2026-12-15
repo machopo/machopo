@@ -1,5 +1,5 @@
 # An `<img>` of 200 MiB loading as the page drops it: the browser goes on
-# taking the whole body.
+# taking the body, until it is more than a message carries.
 page = "image-removed.html"
 
 [expected]

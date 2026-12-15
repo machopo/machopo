@@ -2,8 +2,9 @@
 //! `base/`): integer conversions that say what overflow does
 //! ([`numerics`]), sequence numbers that panic rather than wrap
 //! ([`SequenceNumber`], [`AtomicSequenceNumber`]), and a thread's task
-//! queues ([`sequence_manager`]), the renderer's and each worker's. The rules for integer
-//! arithmetic are in this crate's README.
+//! queues ([`sequence_manager`]), the renderer's and each worker's; and
+//! budgets that what is charged to them gives back as it goes ([`budget`]).
+//! The rules for integer arithmetic are in this crate's README.
 
 #![cfg_attr(
     test,
@@ -16,6 +17,7 @@
     )
 )]
 
+pub mod budget;
 pub mod census;
 pub mod numerics;
 mod sequence;

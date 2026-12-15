@@ -11,7 +11,9 @@ the browser's memory and open files, and ends the browser if it is past
 the watchdog's limit. The run ends a moment after the page says it is
 done, at the scenario's timeout, or a moment after the tab's renderer goes
 (its page can't say it is done then). Then the page is asked to run a
-script (does it answer), and the browser is closed.
+script (does it answer); machopo is asked what it kept for each renderer
+against its budgets, and, its tabs closed but a blank one, whether the
+renderers that ended gave it all back. Then the browser is closed.
 
 "The browser" is the process that isn't a renderer's: machopo's one
 process (its network and Viz are threads of it), and all of Chrome's
@@ -49,6 +51,9 @@ HARD_LIMIT_MIB = 10 * 1024
 # what came last, and what the browser was still doing.
 SETTLE_SECONDS = 2.0
 SAMPLE_SECONDS = 1.0
+# How long renderers whose tabs closed have to end and give back what the
+# browser kept for them: a load cancelled, a blob let go.
+GIVEN_BACK_SECONDS = 5.0
 
 
 class Browser:
@@ -131,6 +136,31 @@ def folded_notes(items: list[str]) -> list[str]:
     hitting a per-process thread cap prints one summary line instead of thousands."""
     counts = collections.Counter(items)
     return [f"{text} ({count} times)" if count > 1 else text for text, count in counts.items()]
+
+
+def check_budgets(pipe: common.CdpPipe, tags: set[str], notes: list[str]) -> None:
+    """What machopo kept for each renderer against its budgets: the most of
+    each noted, past its limit tagged; then, the tabs closed but a new
+    blank one, what those renderers didn't give back once they ended."""
+    reading = pipe.call("Machopo.getRendererBudgets", timeout=5)
+    tags |= suite.budgets_over(reading)
+    notes.extend(suite.budget_notes(reading))
+    renderers = {renderer["rendererId"] for renderer in reading.get("renderers", [])}
+    blank = pipe.call("Target.createTarget", {"url": "about:blank"}, timeout=5)["targetId"]
+    for info in pipe.call("Target.getTargets", timeout=5)["targetInfos"]:
+        if info.get("type") == "page" and info["targetId"] != blank:
+            pipe.call("Target.closeTarget", {"targetId": info["targetId"]}, timeout=5)
+    deadline = time.monotonic() + GIVEN_BACK_SECONDS
+    while True:
+        held, all_ended = suite.budgets_held(pipe.call("Machopo.getRendererBudgets", timeout=5), renderers)
+        if (all_ended and not held) or time.monotonic() > deadline:
+            break
+        time.sleep(0.1)
+    tags |= held
+    if held:
+        notes.append(f"{', '.join(sorted(held))}: not given back {GIVEN_BACK_SECONDS:.0f} s after the tabs closed")
+    if not all_ended:
+        notes.append(f"a renderer hadn't ended {GIVEN_BACK_SECONDS:.0f} s after the tabs closed")
 
 
 def run(scenario: suite.Scenario, kind: str, binary: Path | None, server: Server, folder: Path) -> suite.Outcome:
@@ -240,6 +270,11 @@ def run(scenario: suite.Scenario, kind: str, binary: Path | None, server: Server
                         tags.add("unresponsive")
                         notes.append(f"the page didn't answer: {error}")
                 take_events()
+                if kind == "machopo" and not browser.ended():
+                    try:
+                        check_budgets(pipe, tags, notes)
+                    except RuntimeError as error:
+                        notes.append(f"the budgets weren't read: {error}")
             reports = server.snapshot()
             for name, (state, detail) in reports.checks.items():
                 if state != "pass":

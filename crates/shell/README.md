@@ -130,6 +130,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | `Machopo.waitForInputHandled` | 給目前的分頁的輸入都處理完（ack），而且 Tab 交給別的 process 的 iframe 的焦點落地了（或走出頁面）才回答：Browser 不扣住交接期間的輸入，接著打的字要等它才會落在新的 frame 上；分頁換了 renderer（導覽到別的網站）或輸入處理期間分頁關閉（例如 `click` 呼叫 `window.close()`）時，不再繼續等待並立即回答 |
 | `Machopo.getTitle` | 目前的分頁的標題，分頁列上顯示的（`title`） |
 | `Machopo.getCursor` | 滑鼠所在的地方的游標，用 CSS 的關鍵字（`cursor`：`default` 是箭頭、`pointer` 是手指、`text` 是 I 形；`all-scroll` 和 `move` 一樣）：網頁上是 renderer 要的，工具列上是工具列的 |
+| `Machopo.getRendererBudgets` | Browser 替每個 renderer 留著的東西照它的預算記的帳：每個還在的 renderer，和已經結束、但記在它身上的還沒還清的（`renderers`：`rendererId`、有自己的 process 時的 `pid`、`ended`、`budgets`：每一項的 `name`（`bodies` 是替它收齊、還沒送出去的 body，`blobs` 是它建立、還有人拿著的 blob）、`used`、`peak`、`limit`）。Chrome 沒有這種預算 |
 | `Machopo.queryElement` | `selector` 在 `frame`（frame 的 id，沒給是頁面自己）的文件裡找到的元素：視窗座標的框（沒有框是 `null`）和 `textContent`，以及網頁 view 在視窗裡的位置、視窗的 scale。在 renderer 裡是 WebDriver 的一個原生指令（不跑頁面的 script），和 WebDriver 的方法走同一條路送到 frame 的文件所在的 renderer |
 | `Machopo.scrollIntoViewIfNeeded` | 把 `frame` 裡的元素捲進畫面（在它的 frame 裡，再把外面每一層 iframe 捲進來，到它的 renderer 最上面那一層為止），畫出捲完的 frame 之後回答 |
 | `Machopo.captureWindow` | 下一個顯示了目前狀態的 frame（`now: true` 是下一個畫出來的），整個視窗：寬、高（physical px）和 base64 的 RGBA |

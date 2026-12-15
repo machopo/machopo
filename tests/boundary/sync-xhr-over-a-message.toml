@@ -1,6 +1,6 @@
 # A synchronous XHR of 200 MiB on the page's main thread, which waits for
-# the one message with the whole body, which is refused: the browser says
-# the call failed in its place, and the XHR is a network error.
+# the one message with the whole body: the browser stops taking it once it
+# is more than one carries, and the XHR is a network error.
 page = "sync-xhr-over-a-message.html"
 timeout = 20
 

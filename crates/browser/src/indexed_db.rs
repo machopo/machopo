@@ -2376,6 +2376,7 @@ mod tests {
         blobs
             .register_from_renderer(
                 rid,
+                &Arc::new(base::budget::Budget::new(u64::MAX)),
                 42,
                 vec![BlobPartWire::Data(BigBuffer::from(vec![b'x'; 32]))],
             )

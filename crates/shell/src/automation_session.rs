@@ -2910,6 +2910,40 @@ impl AutomationSession {
                 .collect();
                 return Dispatched::Now(Ok(json!({ "processInfo": infos })));
             }
+            Method::MachopoGetRendererBudgets => {
+                // What the browser keeps for each renderer against its
+                // budgets (machopo's own: Chrome has no such budgets).
+                let renderers: Vec<Value> = browser
+                    .view()
+                    .hosts()
+                    .renderer_budgets()
+                    .into_iter()
+                    .map(|renderer| {
+                        let budgets: Vec<Value> = renderer
+                            .items
+                            .iter()
+                            .map(|item| {
+                                json!({
+                                    "name": item.item.name(),
+                                    "used": item.used,
+                                    "peak": item.peak,
+                                    "limit": item.limit,
+                                })
+                            })
+                            .collect();
+                        let mut entry = json!({
+                            "rendererId": renderer.renderer.number(),
+                            "ended": renderer.ended,
+                            "budgets": budgets,
+                        });
+                        if let (Some(pid), Some(map)) = (renderer.pid, entry.as_object_mut()) {
+                            map.insert("pid".to_owned(), json!(pid));
+                        }
+                        entry
+                    })
+                    .collect();
+                return Dispatched::Now(Ok(json!({ "renderers": renderers })));
+            }
             Method::BrowserClose => {
                 self.close = true;
                 return Dispatched::Now(Ok(json!({})));

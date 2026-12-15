@@ -877,6 +877,11 @@ pub enum NetErrorCode {
     /// Blocked locally by a client security policy such as Mixed Content Level 2
     /// or Fetch §2.9 bad-port restrictions (Chromium's `ERR_BLOCKED_BY_CLIENT`).
     BlockedByClient,
+    /// The browser has no room for what the load needs it to keep: a body
+    /// it takes whole that one message can't carry, or that is past what
+    /// it keeps for the renderer (Chromium's, for a process past its
+    /// loads).
+    InsufficientResources,
 }
 
 impl NetErrorCode {
@@ -907,6 +912,7 @@ impl NetErrorCode {
             Self::CertInvalid => "ERR_CERT_INVALID",
             Self::ContentDecodingFailed => "ERR_CONTENT_DECODING_FAILED",
             Self::CacheMiss => "ERR_CACHE_MISS",
+            Self::InsufficientResources => "ERR_INSUFFICIENT_RESOURCES",
         }
     }
 }

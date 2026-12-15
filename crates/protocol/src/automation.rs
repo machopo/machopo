@@ -190,6 +190,11 @@ pub enum Method {
     /// window, as the CSS keyword for it (`default` for the arrow,
     /// `pointer` for the hand, `text` for the I-beam); `{cursor}`.
     MachopoGetCursor,
+    /// `Machopo.getRendererBudgets`: what the browser keeps for each
+    /// renderer against its budgets, every live renderer's and an ended
+    /// one's that isn't all given back; `{renderers: [{rendererId, pid?,
+    /// ended, budgets: [{name, used, peak, limit}]}]}`.
+    MachopoGetRendererBudgets,
     /// `Machopo.waitForInputHandled`: answered once the tab shown has handled
     /// every input event given it (with the frame showing what each did),
     /// and a focus traversal a Tab started to another frame's renderer has
@@ -284,6 +289,7 @@ impl Method {
             Method::MachopoWaitForInputHandled => "Machopo.waitForInputHandled",
             Method::MachopoGetTitle => "Machopo.getTitle",
             Method::MachopoGetCursor => "Machopo.getCursor",
+            Method::MachopoGetRendererBudgets => "Machopo.getRendererBudgets",
             Method::MachopoCaptureWindow(_) => "Machopo.captureWindow",
             Method::MachopoSetBlockPopups(_) => "Machopo.setBlockPopups",
             Method::MachopoExecuteScript(_) => "Machopo.executeScript",
@@ -353,7 +359,8 @@ impl Method {
             | Method::MachopoWaitForLoad
             | Method::MachopoWaitForInputHandled
             | Method::MachopoGetTitle
-            | Method::MachopoGetCursor => return Value::Object(Map::new()),
+            | Method::MachopoGetCursor
+            | Method::MachopoGetRendererBudgets => return Value::Object(Map::new()),
         };
         #[expect(
             clippy::expect_used,
@@ -403,6 +410,7 @@ impl Method {
             "Machopo.waitForInputHandled" => none(params, Method::MachopoWaitForInputHandled)?,
             "Machopo.getTitle" => none(params, Method::MachopoGetTitle)?,
             "Machopo.getCursor" => none(params, Method::MachopoGetCursor)?,
+            "Machopo.getRendererBudgets" => none(params, Method::MachopoGetRendererBudgets)?,
             "Machopo.captureWindow" => Method::MachopoCaptureWindow(typed(params)?),
             "Machopo.setBlockPopups" => Method::MachopoSetBlockPopups(typed(params)?),
             "Machopo.executeScript" => Method::MachopoExecuteScript(typed(params)?),

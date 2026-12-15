@@ -1,7 +1,8 @@
-# Eight `<img>` of 120 MiB at once: each fits a message, but when the
-# browser has them queued for the renderer together, past the 256 MiB a
-# channel may have queued, it ends the renderer as one that isn't
-# responding.
+# Eight `<img>` of 120 MiB at once: each fits a message. The browser takes
+# no more than 256 MiB of them for the renderer at once (the rest fail),
+# but those it has sent count no more: when it has them queued for the
+# renderer together, past the 256 MiB a channel may have queued, it ends
+# the renderer as one that isn't responding.
 page = "images-at-once.html"
 
 [expected]

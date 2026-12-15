@@ -3,7 +3,15 @@ page = "random-actions.html"
 seed = 2
 files_limit = 1024
 
-# As random-actions-1, a little past step 2800.
+# As random-actions-1, a little past step 2800; or, on a busy machine,
+# earlier, at a frame its parent navigates as it moves back (as
+# frame-churn).
 [expected]
-result = ["renderer-gone:page:killed:DetachUnknownFrame", "not-done"]
+result = [
+    ["renderer-gone:page:killed:DetachUnknownFrame", "not-done"],
+    ["renderer-gone:page:killed:SrcdocOfUnknownFrame", "not-done"],
+]
+intermittent = """which crossing comes first: srcdoc a little past step 1100 in 1 of 5 runs
+on the ci build, in the whole suite; on its own, the detach at step 2801
+(4 of 4, 2026-12-15)"""
 limitation = "隔離"

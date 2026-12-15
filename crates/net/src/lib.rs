@@ -90,6 +90,7 @@ mod websocket;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use base::budget::{Budget, Charge};
 use ipc::TimeTicks;
 use ipc::data_pipe;
 use protocol::network::{
@@ -123,6 +124,13 @@ pub use websocket::{
 /// The most of a response's body written and not yet read: Chromium's
 /// default (`network::features::GetDataPipeDefaultAllocationSize`).
 pub const BODY_PIPE_CAPACITY: usize = 512 * 1024;
+
+/// The most of a body the browser takes whole for a load that hands it on
+/// in one message (a renderer's script, image or synchronous XHR, a
+/// `blob:` URL's): what one message carries. Past it the load fails as it
+/// gets there, rather than once all of it is in and the message is
+/// refused.
+pub const MAX_WHOLE_BODY_BYTES: usize = protocol::bounded::MAX_MESSAGE_WIRE_LEN;
 
 type Done = Box<dyn FnOnce(LoadResult) + Send>;
 type OnRedirect = Box<dyn FnMut(RedirectInfo) + Send>;
@@ -159,9 +167,11 @@ pub enum AtRedirects {
 /// Who hears of a load.
 enum Listener {
     /// [`NetworkContext::fetch`]'s and `fetch_with_redirects`': once, with
-    /// the whole body.
+    /// the whole body, charged to `budget` (if it has one) until `done` is
+    /// over.
     Whole {
         on_redirect: Option<OnRedirect>,
+        budget: Option<Arc<Budget>>,
         done: Done,
     },
     /// [`NetworkContext::load`]'s.
@@ -585,15 +595,19 @@ impl NetworkContext {
         request: ResourceRequest,
         done: impl FnOnce(LoadResult) + Send + 'static,
     ) -> LoadHandle {
-        self.fetch_with_body(request, None, done)
+        self.fetch_with_body(request, None, None, done)
     }
 
     /// Like [`fetch`](Self::fetch), attaching a browser-resolved streaming
-    /// [`UploadBody`].
+    /// [`UploadBody`]; the body, as it comes, is charged to `budget` (what
+    /// the browser keeps for the renderer that asked) until `done` has
+    /// handed it on. Past it, or past [`MAX_WHOLE_BODY_BYTES`], the load
+    /// fails with `ERR_INSUFFICIENT_RESOURCES`.
     pub fn fetch_with_body(
         &self,
         request: ResourceRequest,
         upload_body: Option<UploadBody>,
+        budget: Option<Arc<Budget>>,
         done: impl FnOnce(LoadResult) + Send + 'static,
     ) -> LoadHandle {
         self.fetch_with_options(
@@ -602,15 +616,18 @@ impl NetworkContext {
                 upload_body,
                 client_hints: ClientHintContext::default(),
             },
+            budget,
             done,
         )
     }
 
-    /// Like [`fetch`](Self::fetch), attaching browser-internal [`LoadOptions`].
+    /// Like [`fetch_with_body`](Self::fetch_with_body), attaching
+    /// browser-internal [`LoadOptions`].
     pub fn fetch_with_options(
         &self,
         request: ResourceRequest,
         options: LoadOptions,
+        budget: Option<Arc<Budget>>,
         done: impl FnOnce(LoadResult) + Send + 'static,
     ) -> LoadHandle {
         self.start_load(
@@ -618,6 +635,7 @@ impl NetworkContext {
             options,
             Listener::Whole {
                 on_redirect: None,
+                budget,
                 done: Box::new(done),
             },
         )
@@ -634,15 +652,17 @@ impl NetworkContext {
         on_redirect: impl FnMut(RedirectInfo) + Send + 'static,
         done: impl FnOnce(LoadResult) + Send + 'static,
     ) -> LoadHandle {
-        self.fetch_with_redirects_and_body(request, None, on_redirect, done)
+        self.fetch_with_redirects_and_body(request, None, None, on_redirect, done)
     }
 
     /// Like [`fetch_with_redirects`](Self::fetch_with_redirects), attaching a
-    /// browser-resolved streaming [`UploadBody`].
+    /// browser-resolved streaming [`UploadBody`], and charging the body to
+    /// `budget` as [`fetch_with_body`](Self::fetch_with_body) does.
     pub fn fetch_with_redirects_and_body(
         &self,
         request: ResourceRequest,
         upload_body: Option<UploadBody>,
+        budget: Option<Arc<Budget>>,
         on_redirect: impl FnMut(RedirectInfo) + Send + 'static,
         done: impl FnOnce(LoadResult) + Send + 'static,
     ) -> LoadHandle {
@@ -652,17 +672,19 @@ impl NetworkContext {
                 upload_body,
                 client_hints: ClientHintContext::default(),
             },
+            budget,
             on_redirect,
             done,
         )
     }
 
-    /// Like [`fetch_with_redirects`](Self::fetch_with_redirects), attaching
-    /// browser-internal [`LoadOptions`].
+    /// Like [`fetch_with_redirects_and_body`](Self::fetch_with_redirects_and_body),
+    /// attaching browser-internal [`LoadOptions`].
     pub fn fetch_with_redirects_and_options(
         &self,
         request: ResourceRequest,
         options: LoadOptions,
+        budget: Option<Arc<Budget>>,
         on_redirect: impl FnMut(RedirectInfo) + Send + 'static,
         done: impl FnOnce(LoadResult) + Send + 'static,
     ) -> LoadHandle {
@@ -671,6 +693,7 @@ impl NetworkContext {
             options,
             Listener::Whole {
                 on_redirect: Some(Box::new(on_redirect)),
+                budget,
                 done: Box::new(done),
             },
         )
@@ -978,14 +1001,19 @@ impl NetworkContext {
 
     /// Loads the `blob:` URL `request`, resolving authorization synchronously on
     /// the calling thread; inline blobs invoke `done` immediately, while
-    /// streaming sources drain asynchronously on the shared tokio runtime.
+    /// streaming sources drain asynchronously on the shared tokio runtime,
+    /// into a buffer charged to `budget` (what the browser keeps for the
+    /// renderer that asked) until `done` has handed it on. One past the
+    /// budget, or past [`MAX_WHOLE_BODY_BYTES`], fails at once with
+    /// `ERR_INSUFFICIENT_RESOURCES`.
     pub fn load_blob_url_async(
         &self,
         request: &ResourceRequest,
         requester: Option<&BlobPartition>,
+        budget: Option<&Arc<Budget>>,
         done: impl FnOnce(LoadResult) + Send + 'static,
     ) {
-        self.load_blob_url_async_inner(request, requester, true, done);
+        self.load_blob_url_async_inner(request, requester, true, budget, done);
     }
 
     /// UI-thread-ordered variant of [`Self::load_blob_url_async`] for
@@ -994,9 +1022,10 @@ impl NetworkContext {
         &self,
         request: &ResourceRequest,
         requester: &BlobPartition,
+        budget: Option<&Arc<Budget>>,
         done: impl FnOnce(LoadResult) + Send + 'static,
     ) {
-        self.load_blob_url_async_inner(request, Some(requester), false, done);
+        self.load_blob_url_async_inner(request, Some(requester), false, budget, done);
     }
 
     fn load_blob_url_async_inner(
@@ -1004,6 +1033,7 @@ impl NetworkContext {
         request: &ResourceRequest,
         requester: Option<&BlobPartition>,
         check_revoked: bool,
+        budget: Option<&Arc<Budget>>,
         done: impl FnOnce(LoadResult) + Send + 'static,
     ) {
         let start = ipc::TimeTicks::now();
@@ -1021,6 +1051,10 @@ impl NetworkContext {
                         let url = request.url.clone();
                         let head = opened.head;
                         let expected_len = opened.expected_len;
+                        let charge = match charge_whole_body(&url, expected_len, budget) {
+                            Ok(charge) => charge,
+                            Err(err) => return done(Err(err)),
+                        };
                         drop(self.runtime_handle.spawn(async move {
                             let result = match drain_consumer_exact(consumer, expected_len).await {
                                 Ok(bytes) => Ok(ResourceResponse {
@@ -1034,6 +1068,8 @@ impl NetworkContext {
                                 )),
                             };
                             done(result);
+                            // Handed on, or gone.
+                            drop(charge);
                         }));
                     }
                 }
@@ -1081,8 +1117,10 @@ async fn run(
     match listener {
         Listener::Whole {
             mut on_redirect,
+            budget,
             done,
         } => {
+            let mut charge = budget.as_ref().map(Budget::empty_charge);
             let redirects = on_redirect.as_mut().map(|tell| Redirects {
                 tell: &mut **tell,
                 state,
@@ -1099,13 +1137,16 @@ async fn run(
             )
             .await
             {
-                Ok(response) => collect(response).await,
+                Ok(response) => collect(response, charge.as_mut()).await,
                 Err(err) => Err(err),
             };
             if let Err(err) = &result {
                 log_failure(&request, err);
             }
             done(result);
+            // The body is handed on (in the message `done` sent) or gone:
+            // the browser keeps none of it for the renderer now.
+            drop(charge);
         }
         Listener::Client {
             mut client,
@@ -1145,15 +1186,57 @@ async fn run(
     }
 }
 
-/// `response` with all of its body, read into one buffer.
-async fn collect(response: url_loader::Response) -> LoadResult {
+/// A charge to `budget` for a body of `len` the browser is to take whole,
+/// if there is room for it.
+fn charge_whole_body(
+    url: &str,
+    len: u64,
+    budget: Option<&Arc<Budget>>,
+) -> Result<Option<Charge>, NetError> {
+    if usize::try_from(len).map_or(true, |len| len > MAX_WHOLE_BODY_BYTES) {
+        return Err(more_than_a_message(url));
+    }
+    budget
+        .map(|budget| budget.try_charge(len))
+        .transpose()
+        .map_err(|_| past_the_budget(url))
+}
+
+fn more_than_a_message(url: &str) -> NetError {
+    NetError::new(
+        NetErrorCode::InsufficientResources,
+        format!("{url}: the body is more than a message carries"),
+    )
+}
+
+fn past_the_budget(url: &str) -> NetError {
+    NetError::new(
+        NetErrorCode::InsufficientResources,
+        format!("{url}: the body is past what the browser keeps for the renderer"),
+    )
+}
+
+/// `response` with all of its body, read into one buffer, each piece
+/// charged to `charge` as it comes; a body past [`MAX_WHOLE_BODY_BYTES`] or
+/// past the charge's budget fails as it gets there.
+async fn collect(response: url_loader::Response, mut charge: Option<&mut Charge>) -> LoadResult {
     let url_loader::Response {
         mut head,
         mut body,
         local,
     } = response;
     let mut pieces = Vec::new();
+    let mut len: usize = 0;
     while let Some(piece) = body.next().await? {
+        len = len
+            .checked_add(piece.len())
+            .filter(|&len| len <= MAX_WHOLE_BODY_BYTES)
+            .ok_or_else(|| more_than_a_message(head.url.as_str()))?;
+        if let Some(charge) = charge.as_deref_mut() {
+            charge
+                .grow(u64::try_from(piece.len()).unwrap_or(u64::MAX))
+                .map_err(|_| past_the_budget(head.url.as_str()))?;
+        }
         pieces.push(piece);
     }
     let end = TimeTicks::now();

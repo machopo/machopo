@@ -19,6 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base::budget::Budget;
 use blob_storage::{
     BlobExternalLease, BlobReadStream, BlobStorageConfig, BlobStorageContext, CapabilityError,
     ReadError, RendererId,
@@ -29,6 +30,11 @@ use protocol::BigBuffer;
 use protocol::blob::{BlobError, BlobPartWire, WireBlobId};
 use tokio::runtime::{Builder, Handle};
 use tokio::sync::oneshot;
+
+/// A renderer's share that never runs out, for the tests of the partition's.
+fn budget() -> Arc<Budget> {
+    Arc::new(Budget::new(u64::MAX))
+}
 
 struct TestRuntime {
     handle: Handle,
@@ -317,6 +323,7 @@ fn composite_flattening_survives_parent_drop_and_drops_lease_outside_mutex() {
 
     ctx.register_from_renderer(
         r1,
+        &budget(),
         1,
         vec![
             BlobPartWire::Blob {
@@ -337,6 +344,7 @@ fn composite_flattening_survives_parent_drop_and_drops_lease_outside_mutex() {
     // Nested composition referencing `Client(1)` flattens cleanly.
     ctx.register_from_renderer(
         r1,
+        &budget(),
         2,
         vec![
             BlobPartWire::Data(BigBuffer::from(b"<".to_vec())),
@@ -402,14 +410,21 @@ fn capability_isolation_namespaces_double_export_and_cross_context() {
         CapabilityError::InvalidId
     );
     assert_eq!(
-        ctx.register_from_renderer(r1, 0, Vec::new()).unwrap_err(),
+        ctx.register_from_renderer(r1, &budget(), 0, Vec::new())
+            .unwrap_err(),
         CapabilityError::InvalidId
     );
 
-    ctx.register_from_renderer(r1, 1, vec![BlobPartWire::Data(BigBuffer::from(b"secret"))])
-        .expect("register client 1");
+    ctx.register_from_renderer(
+        r1,
+        &budget(),
+        1,
+        vec![BlobPartWire::Data(BigBuffer::from(b"secret"))],
+    )
+    .expect("register client 1");
     assert_eq!(
-        ctx.register_from_renderer(r1, 1, Vec::new()).unwrap_err(),
+        ctx.register_from_renderer(r1, &budget(), 1, Vec::new())
+            .unwrap_err(),
         CapabilityError::DuplicateClientId
     );
 
@@ -449,6 +464,7 @@ fn capability_isolation_namespaces_double_export_and_cross_context() {
     assert_eq!(
         ctx.register_from_renderer(
             r2,
+            &budget(),
             1,
             vec![BlobPartWire::Blob {
                 id: WireBlobId::Client(1),
@@ -506,8 +522,13 @@ fn capability_isolation_namespaces_double_export_and_cross_context() {
             .unwrap_err(),
         CapabilityError::UnknownBlob
     );
-    ctx.register_from_renderer(r1, 1, vec![BlobPartWire::Data(BigBuffer::from(b"fresh"))])
-        .expect("rebind dropped client alias");
+    ctx.register_from_renderer(
+        r1,
+        &budget(),
+        1,
+        vec![BlobPartWire::Data(BigBuffer::from(b"fresh"))],
+    )
+    .expect("rebind dropped client alias");
     assert_eq!(
         drain_stream(
             ctx.read_range_for_renderer(r2, r2_host, 0, 6)
@@ -541,6 +562,7 @@ fn limits_broken_propagation_and_conservative_memory_accounting() {
     assert_eq!(
         ctx.register_from_renderer(
             r1,
+            &budget(),
             1,
             vec![BlobPartWire::Data(BigBuffer::from(vec![0; 17]))]
         )
@@ -556,6 +578,7 @@ fn limits_broken_propagation_and_conservative_memory_accounting() {
     // Exceeding `max_blob_items` creates a zero-byte `Broken(TooManyItems)` entry.
     ctx.register_from_renderer(
         r1,
+        &budget(),
         1,
         vec![
             BlobPartWire::Data(BigBuffer::from(b"a")),
@@ -575,6 +598,7 @@ fn limits_broken_propagation_and_conservative_memory_accounting() {
     assert_eq!(
         ctx.register_from_renderer(
             r1,
+            &budget(),
             2,
             vec![BlobPartWire::Blob {
                 id: WireBlobId::Client(1),
@@ -588,6 +612,7 @@ fn limits_broken_propagation_and_conservative_memory_accounting() {
     // Valid slice propagates the broken error cleanly.
     ctx.register_from_renderer(
         r1,
+        &budget(),
         2,
         vec![BlobPartWire::Blob {
             id: WireBlobId::Client(1),
@@ -605,6 +630,7 @@ fn limits_broken_propagation_and_conservative_memory_accounting() {
     // Slice-and-drop-parent keeps charging sliced memory so the budget cannot be bypassed.
     ctx.register_from_renderer(
         r1,
+        &budget(),
         3,
         vec![BlobPartWire::Data(BigBuffer::from(vec![7; 10]))],
     )
@@ -612,6 +638,7 @@ fn limits_broken_propagation_and_conservative_memory_accounting() {
     assert_eq!(ctx.total_memory_bytes(), 10);
     ctx.register_from_renderer(
         r1,
+        &budget(),
         4,
         vec![BlobPartWire::Blob {
             id: WireBlobId::Client(3),
@@ -627,8 +654,13 @@ fn limits_broken_propagation_and_conservative_memory_accounting() {
         BlobError::OutOfMemory
     );
     // Renderer registration records `Broken(OutOfMemory)`.
-    ctx.register_from_renderer(r1, 5, vec![BlobPartWire::Data(BigBuffer::from(b"x"))])
-        .expect("broken oom");
+    ctx.register_from_renderer(
+        r1,
+        &budget(),
+        5,
+        vec![BlobPartWire::Data(BigBuffer::from(b"x"))],
+    )
+    .expect("broken oom");
     assert_eq!(
         ctx.read_range_for_renderer(r1, WireBlobId::Client(5), 0, 1)
             .unwrap_err(),
@@ -646,6 +678,7 @@ fn limits_broken_propagation_and_conservative_memory_accounting() {
     let host_file = ctx.export_to_renderer(r1, &file_lease).expect("export");
     ctx.register_from_renderer(
         r1,
+        &budget(),
         6,
         vec![
             BlobPartWire::Blob {
@@ -670,6 +703,7 @@ fn limits_broken_propagation_and_conservative_memory_accounting() {
     // Expanding a 2-item composite twice hits `max_blob_items = 3` inside `slice_items`.
     ctx.register_from_renderer(
         r1,
+        &budget(),
         7,
         vec![
             BlobPartWire::Blob {
@@ -687,6 +721,7 @@ fn limits_broken_propagation_and_conservative_memory_accounting() {
     .expect("two-item file composite");
     ctx.register_from_renderer(
         r1,
+        &budget(),
         8,
         vec![
             BlobPartWire::Blob {
@@ -863,8 +898,13 @@ fn forget_renderer_releases_exclusive_entries_and_aborts_stalled_reads() {
     let r2_shared = ctx.export_to_renderer(r2, &shared).expect("export r2");
     drop(shared);
 
-    ctx.register_from_renderer(r1, 9, vec![BlobPartWire::Data(BigBuffer::from(b"temp"))])
-        .expect("client 9");
+    ctx.register_from_renderer(
+        r1,
+        &budget(),
+        9,
+        vec![BlobPartWire::Data(BigBuffer::from(b"temp"))],
+    )
+    .expect("client 9");
     let mut stalled = ctx
         .read_range_for_renderer(r1, r1_exclusive, 0, 64)
         .expect("stalled r1 read");
@@ -918,8 +958,13 @@ fn graceful_shutdown_close_and_dropped_runtime_never_panic() {
         // Post-close renderer registration records a `Broken(ShuttingDown)` alias so teardown
         // `drop_renderer_blob` remains valid.
         let r1 = RendererId(1);
-        ctx.register_from_renderer(r1, 1, vec![BlobPartWire::Data(BigBuffer::from(b"late"))])
-            .expect("late broken registration");
+        ctx.register_from_renderer(
+            r1,
+            &budget(),
+            1,
+            vec![BlobPartWire::Data(BigBuffer::from(b"late"))],
+        )
+        .expect("late broken registration");
         assert_eq!(
             ctx.read_range_for_renderer(r1, WireBlobId::Client(1), 0, 4)
                 .unwrap_err(),
@@ -1052,6 +1097,7 @@ fn reader_item_streams_slices_composites_errors_and_releases_lease_before_closed
     let host_id = ctx.export_to_renderer(r1, &lease).expect("export");
     ctx.register_from_renderer(
         r1,
+        &budget(),
         1,
         vec![
             BlobPartWire::Data(BigBuffer::from(b"[".to_vec())),
@@ -1155,4 +1201,67 @@ fn reader_item_streams_slices_composites_errors_and_releases_lease_before_closed
         assert_eq!(shutdown_ctx.active_read_count(), 0);
         assert!(close_sig.is_dropped());
     }
+}
+
+/// The blobs a renderer makes are charged to its share until no one has
+/// them, wherever they went: past its share one is broken though the
+/// partition has room, and a blob made of another's is charged to the
+/// renderer that made it.
+#[test]
+fn a_renderers_blobs_are_charged_to_it_until_no_one_has_them() {
+    let rt = TestRuntime::start();
+    let ctx = BlobStorageContext::new(rt.handle());
+    let (r1, r2) = (RendererId(1), RendererId(2));
+    let (share1, share2) = (Arc::new(Budget::new(10)), Arc::new(Budget::new(10)));
+    let data = |bytes: &[u8]| BlobPartWire::Data(BigBuffer::from(bytes.to_vec()));
+
+    ctx.register_from_renderer(r1, &share1, 1, vec![data(b"abcdef")])
+        .expect("client 1");
+    assert_eq!(share1.used(), 6);
+    ctx.register_from_renderer(r1, &share1, 2, vec![data(b"ghijk")])
+        .expect("client 2");
+    assert_eq!(
+        ctx.read_range_for_renderer(r1, WireBlobId::Client(2), 0, 1)
+            .unwrap_err(),
+        ReadError::Blob(BlobError::OutOfMemory)
+    );
+    assert_eq!((share1.used(), ctx.total_memory_bytes()), (6, 6));
+
+    let lease = ctx
+        .acquire_from_renderer(r1, WireBlobId::Client(1))
+        .expect("r1's blob");
+    let given = ctx.export_to_renderer(r2, &lease).expect("given to r2");
+    drop(lease);
+    assert_eq!((share1.used(), share2.used()), (6, 0));
+    ctx.register_from_renderer(
+        r2,
+        &share2,
+        1,
+        vec![BlobPartWire::Blob {
+            id: given,
+            offset: 0,
+            len: 4,
+        }],
+    )
+    .expect("r2's slice of it");
+    assert_eq!((share1.used(), share2.used()), (6, 4));
+
+    ctx.forget_renderer(r1);
+    assert_eq!(share1.used(), 6, "r2 has it");
+    ctx.drop_renderer_blob(r2, given).expect("r2 lets go");
+    assert_eq!(share1.used(), 0);
+    ctx.forget_renderer(r2);
+    assert_eq!((share2.used(), ctx.total_memory_bytes()), (0, 0));
+
+    let lease = ctx
+        .register_bytes_for(Bytes::from_static(b"0123456789"), &share1)
+        .expect("fits r1's share");
+    assert_eq!(
+        ctx.register_bytes_for(Bytes::from_static(b"x"), &share1)
+            .unwrap_err(),
+        BlobError::OutOfMemory
+    );
+    assert_eq!((share1.used(), ctx.total_memory_bytes()), (10, 10));
+    drop(lease);
+    assert_eq!((share1.used(), ctx.total_memory_bytes()), (0, 0));
 }

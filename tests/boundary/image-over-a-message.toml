@@ -1,7 +1,7 @@
 # An `<img>` of 200 MiB, more than one message may carry (128 MiB): the
-# browser takes the whole body before it hands it to the renderer in one
-# message, which is then refused; the browser says the load failed in its
-# place, and the image's `error` fires.
+# browser takes the body to hand it to the renderer in one message, and
+# stops once it is more than one carries; the load fails, and the image's
+# `error` fires. What it held until then is past the browser's limit.
 page = "image-over-a-message.html"
 
 [expected]

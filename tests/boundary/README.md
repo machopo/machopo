@@ -20,8 +20,11 @@ Its tab loads the page from the suite's server; once a second the harness
 reads the browser's memory and open files. The run ends a moment after the
 page says it is done, at the scenario's timeout, or a moment after the
 tab's renderer goes; then the page is asked
-to run a script, and machopo is closed. Each renderer's memory is read
-too, and recorded, not compared. Results and logs go to
+to run a script. machopo is asked what it kept for each renderer against
+the renderer's budgets (`Machopo.getRendererBudgets`), and the most of each
+is recorded; then its tabs are closed but a new blank one, and it has 5 s
+for the renderers that ended to have given it all back. Then machopo is
+closed. Each renderer's memory is read too, and recorded, not compared. Results and logs go to
 `target/boundary-results/`; with `--browser chrome`, each line is followed
 by machopo's last run of the scenario.
 
@@ -37,6 +40,8 @@ A run ends with a set of tags, each a way it failed; none is a pass:
 | `page:<check>` | A check the page made (below) failed, or never settled. |
 | `not-done` | The page didn't say it was done within the timeout. |
 | `unresponsive` | The page didn't answer a script at the end. |
+| `budget:<item>:over` | What machopo kept for a renderer of `<item>` (`bodies`, the bodies it takes whole for it until they are sent; `blobs`, the blobs it made) was at its most past the renderer's budget: what is charged is checked against it, so this is the accounting gone wrong. |
+| `budget:<item>:held` | A renderer that ended once its tab closed hadn't given all of `<item>` back 5 s after. |
 
 ## A scenario
 

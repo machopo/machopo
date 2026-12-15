@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use base::budget::{Budget, Charge};
 use bytes::Bytes;
 use ipc::data_pipe::{self, Consumer};
 use protocol::blob::{
@@ -351,6 +352,10 @@ enum EntryState {
         items: Arc<[BlobItem]>,
         logical_len: u64,
         memory_bytes: u64,
+        /// `memory_bytes`, charged to the renderer that made it until no one
+        /// has it (wherever it went); none for the browser's own. Given back
+        /// as the entry goes.
+        _charge: Option<Charge>,
     },
     Broken {
         logical_len: u64,
@@ -604,11 +609,34 @@ impl BlobStorageContext {
         }])
     }
 
+    /// Registers an immutable in-memory byte buffer a renderer made (sent
+    /// to another), its bytes charged to `charge_to` (that renderer's) until
+    /// no one has it: past that budget it fails with
+    /// [`BlobError::OutOfMemory`], as past the partition's.
+    pub fn register_bytes_for(
+        &self,
+        data: Bytes,
+        charge_to: &Arc<Budget>,
+    ) -> Result<BlobLease, BlobError> {
+        if data.is_empty() {
+            return self.register_items(Vec::new());
+        }
+        self.register_items_charged(vec![BlobItem::Bytes(data)], Some(charge_to))
+    }
+
     /// Registers an already-flat list of browser-internal [`BlobItem`]s.
     ///
     /// Zero-length items are discarded so unused buffers, readers, or external
     /// leases are released immediately outside the registry lock.
     pub fn register_items(&self, items: Vec<BlobItem>) -> Result<BlobLease, BlobError> {
+        self.register_items_charged(items, None)
+    }
+
+    fn register_items_charged(
+        &self,
+        items: Vec<BlobItem>,
+        charge_to: Option<&Arc<Budget>>,
+    ) -> Result<BlobLease, BlobError> {
         let mut kept = Vec::with_capacity(items.len());
         let mut discarded = Vec::new();
         let mut logical_len: u64 = 0;
@@ -662,6 +690,16 @@ impl BlobStorageContext {
                     drop(discarded);
                     return Err(BlobError::OutOfMemory);
                 };
+                let charge = match charge_to.map(|budget| budget.try_charge(memory_bytes)) {
+                    None => None,
+                    Some(Ok(charge)) => Some(charge),
+                    Some(Err(_)) => {
+                        drop(state);
+                        drop(arc_items);
+                        drop(discarded);
+                        return Err(BlobError::OutOfMemory);
+                    }
+                };
                 let id = alloc_blob_id(&mut state).map_err(|_| BlobError::OutOfMemory)?;
                 state.total_memory_bytes = next_memory;
                 state.entries.insert(
@@ -672,6 +710,7 @@ impl BlobStorageContext {
                             items: Arc::clone(&arc_items),
                             logical_len,
                             memory_bytes,
+                            _charge: charge,
                         },
                     },
                 );
@@ -769,12 +808,14 @@ impl BlobStorageContext {
     /// `client_id`, out-of-range slice bounds, or inline payload above
     /// `max_inline_upload_bytes`) return `Err(CapabilityError)` without binding
     /// `client_id`. Operational limits (`max_blob_items`, `max_blob_byte_length`,
-    /// partition memory budget, referencing a `Broken` source, or registry
-    /// shutdown) succeed and record a zero-byte `Broken` entry so legitimate
-    /// resource exhaustion fails on read instead of killing the renderer.
+    /// partition memory budget, `charge_to` (the renderer's share of it),
+    /// referencing a `Broken` source, or registry shutdown) succeed and
+    /// record a zero-byte `Broken` entry so legitimate resource exhaustion
+    /// fails on read instead of killing the renderer.
     pub fn register_from_renderer(
         &self,
         renderer: RendererId,
+        charge_to: &Arc<Budget>,
         client_id: u64,
         parts: Vec<BlobPartWire>,
     ) -> Result<(), CapabilityError> {
@@ -914,19 +955,24 @@ impl BlobStorageContext {
             } else {
                 drop(resolved);
             }
+            // In the partition's budget, and in the renderer's share of it.
+            let fits = || {
+                let next = state
+                    .total_memory_bytes
+                    .checked_add(memory_bytes)
+                    .filter(|&sum| sum <= self.inner.config.partition_memory_budget_bytes)?;
+                Some((next, charge_to.try_charge(memory_bytes).ok()?))
+            };
             let new_state = if let Some(error) = broken {
                 discarded_items = flat;
                 EntryState::Broken { logical_len, error }
-            } else if let Some(next_total_mem) = state
-                .total_memory_bytes
-                .checked_add(memory_bytes)
-                .filter(|&sum| sum <= self.inner.config.partition_memory_budget_bytes)
-            {
+            } else if let Some((next_total_mem, charge)) = fits() {
                 state.total_memory_bytes = next_total_mem;
                 EntryState::Ready {
                     items: flat.into(),
                     logical_len,
                     memory_bytes,
+                    _charge: Some(charge),
                 }
             } else {
                 discarded_items = flat;

@@ -326,6 +326,9 @@ impl SharedWorkerService {
 
         let is_blob = is_blob_url(parsed_url.as_str());
         let network = launch.partition.network().clone();
+        // The script, taken whole, is charged to the renderer that asked
+        // for the worker: the worker's renderer isn't started yet.
+        let bodies = pool.bodies_budget(client.renderer);
         let blob_maker = is_blob.then(|| network.blob_url_policy_container(parsed_url.as_str()));
         let on_event = launch.on_event.clone();
         let post_result = move |result: LoadResult| {
@@ -353,6 +356,7 @@ impl SharedWorkerService {
             network.load_blob_url_ui_ordered_async(
                 &resource_request,
                 &creator_blob_partition,
+                bodies.as_ref(),
                 post_result,
             );
             None
@@ -367,6 +371,7 @@ impl SharedWorkerService {
                     upload_body: None,
                     client_hints,
                 },
+                bodies,
                 post_result,
             ))
         };
@@ -2006,6 +2011,56 @@ mod tests {
             "{sent:?}"
         );
         assert_eq!(f.hosts.shared_worker_count(), 0);
+        p.close();
+    }
+
+    /// A worker's script, taken whole before the worker's renderer starts,
+    /// is charged to the renderer of the client that asked for the worker.
+    #[test]
+    fn a_workers_script_is_charged_to_the_client_that_asked() {
+        use net::test_server::{Route, TestServer};
+        let server = TestServer::start(HashMap::from([(
+            "/sw.js".to_owned(),
+            Route::ok("text/javascript", vec![b' '; 100]),
+        )]))
+        .unwrap();
+        let mut f = Fixture::new();
+        let p = f.partition.clone();
+        let (r1, root1, l1) = f.add_client(&p, &server.url("/"));
+        let (port1, _) = f.export_port(&p, r1, 1);
+        f.connect(
+            &p,
+            r1,
+            root1,
+            l1,
+            1,
+            &server.url("/sw.js"),
+            "charged",
+            false,
+            CredentialsMode::SameOrigin,
+            port1,
+        )
+        .unwrap();
+        let event = f
+            .events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let ContentsEvent::SharedWorkerScriptFetched { worker, result } = event else {
+            panic!("expected SharedWorkerScriptFetched, got {event:?}");
+        };
+        assert!(result.is_ok(), "{result:?}");
+        let bodies = &f.hosts.host_by_id(r1).unwrap().budget().bodies;
+        assert_eq!(bodies.peak(), 100);
+        // The worker's renderer has budgets of its own, read as each is.
+        f.hosts.on_shared_worker_script_fetched(worker, *result);
+        let started = f.hosts.shared_worker_renderer_for_testing(worker).unwrap();
+        let read: Vec<RendererId> = f
+            .hosts
+            .renderer_budgets()
+            .into_iter()
+            .map(|reading| reading.renderer)
+            .collect();
+        assert_eq!(read, [r1, started]);
         p.close();
     }
 

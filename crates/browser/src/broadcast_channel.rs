@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ::blob_storage::{BlobStorageContext, RendererId as BlobRendererId};
+use base::budget::Budget;
 use protocol::WorkerToken;
 use protocol::broadcast_channel::{
     BroadcastChannelEvent, BroadcastWireMessage, MAX_CHANNELS_PER_RENDERER,
@@ -202,6 +203,7 @@ impl BroadcastChannelService {
     pub(crate) fn post_message(
         &self,
         sender_renderer_id: u64,
+        charge_to: &Arc<Budget>,
         channel_id: u64,
         local_token: Option<u64>,
         message: BroadcastWireMessage,
@@ -212,6 +214,7 @@ impl BroadcastChannelService {
         let resolved_blobs = resolve_serialized_blobs(
             &self.blobs,
             BlobRendererId(sender_renderer_id),
+            charge_to,
             &message.blobs,
         )
         .map_err(|_| BadMessageReason::InvalidBroadcastChannelRequest)?;
@@ -370,6 +373,10 @@ fn remove_subscriber(
 
 #[cfg(test)]
 mod tests {
+    fn budget() -> Arc<Budget> {
+        Arc::new(Budget::new(u64::MAX))
+    }
+
     use bytes::Bytes;
     use crossbeam_channel::Receiver;
     use protocol::BigBuffer;
@@ -465,6 +472,7 @@ mod tests {
         service
             .post_message(
                 1,
+                &budget(),
                 10,
                 Some(99),
                 BroadcastWireMessage {
@@ -534,7 +542,7 @@ mod tests {
         // channel 12 still receives broadcasts from renderer 2.
         service.forget_worker(1, worker_a);
         service
-            .post_message(2, 20, None, BroadcastWireMessage::default())
+            .post_message(2, &budget(), 20, None, BroadcastWireMessage::default())
             .unwrap();
         let after_worker_gone = drain_events(&rx1);
         assert_eq!(after_worker_gone.len(), 2);
@@ -562,7 +570,7 @@ mod tests {
         // Disconnecting renderer 1 clears all its buckets cleanly.
         service.forget_renderer(1);
         service
-            .post_message(2, 20, None, BroadcastWireMessage::default())
+            .post_message(2, &budget(), 20, None, BroadcastWireMessage::default())
             .unwrap();
         assert!(drain_events(&rx1).is_empty());
     }
@@ -596,7 +604,7 @@ mod tests {
         );
 
         service
-            .post_message(1, 2, Some(5), BroadcastWireMessage::default())
+            .post_message(1, &budget(), 2, Some(5), BroadcastWireMessage::default())
             .unwrap();
         let events = drain_events(&rx1);
         assert_eq!(events.len(), 2);
@@ -623,7 +631,7 @@ mod tests {
         // Unregistering and posting still releases `local_token`.
         service.unregister(1, 2);
         service
-            .post_message(1, 2, Some(6), BroadcastWireMessage::default())
+            .post_message(1, &budget(), 2, Some(6), BroadcastWireMessage::default())
             .unwrap();
         let after_unreg = drain_events(&rx1);
         assert_eq!(
@@ -660,9 +668,12 @@ mod tests {
             file: None,
             data: BlobDataWire::Data(BigBuffer::from(Bytes::from(big))),
         };
+        // The sender made the blob: it is charged to the sender.
+        let sender = budget();
         service
             .post_message(
                 1,
+                &sender,
                 1,
                 Some(7),
                 BroadcastWireMessage {
@@ -682,6 +693,8 @@ mod tests {
                 BroadcastChannelEvent::ReleaseLocalAttachment { local_token: 7 }
             )]
         );
+
+        assert_eq!(sender.used(), 80 * 1024);
 
         // Both cross-process recipients receive distinct host blob grants.
         for (rid, rx) in [(2u64, &rx2), (3u64, &rx3)] {
@@ -712,5 +725,6 @@ mod tests {
         }
         // After both recipients drop their host grants, no live blob memory remains.
         assert_eq!(blobs.total_memory_bytes(), 0);
+        assert_eq!(sender.used(), 0);
     }
 }

@@ -1,5 +1,5 @@
 # A `<script>` of 200 MiB whose server stops before its last byte: the
-# browser holds what came, waiting for the whole body.
+# browser holds what came, until it is more than a message carries.
 page = "script-stalled.html"
 
 [expected]

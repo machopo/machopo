@@ -55,7 +55,7 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
 - **期限**：導覽 30 秒沒有 commit、輸入 15 秒沒有 ack 時，那個 renderer 記成「沒有回應」，不結束（Chromium 的做法）；`BeginFrame` 不再送，沒有回答的那個 sink 記一行 warn。renderer 停在 DevTools 的斷點時不記「沒有回應」。
 - **焦點交接**：Tab 走到別的 process 的 iframe 時，原本有焦點的元素先 blur，Browser 轉送之後不等、不扣輸入；鍵盤照 Browser 當時的 focused frame 送，對方回報焦點落地之後才換（Chromium 的做法）。交接期間打的字落在原本的文件上；測試在 Tab 之後要等焦點落地再打字。
 - **佇列滿**：Browser 照樣關掉通道、結束那個 renderer，log 和 automation 說的是「沒有回應：佇列滿」，不是壞訊息；renderer 自己的佇列滿時以一個專門的結束碼當場結束（三個平台都是）。
-- **預算**：`RenderProcessHost` 為每個 renderer 建一份預算表，記帳拿到一個 `Charge`，`Charge` 被丟掉時還回去；超過時那個請求失敗（載入是網路錯誤，blob 是壞掉的 blob），不結束 renderer。automation pipe 讀得到每個 renderer 每一項現在和最高的量。
+- **預算**：`RenderProcessHost` 為每個 renderer 建一份預算表，記帳拿到一個 `Charge`，`Charge` 被丟掉時還回去；超過時那個請求失敗（載入是網路錯誤，blob 是壞掉的 blob），不結束 renderer。automation pipe 讀得到每個 renderer 每一項現在、最高的量和上限。
 
 ## 詳細設計
 
@@ -95,17 +95,19 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
 
 ### 第 4 段：預算表
 
-- **型別**：`base` 裡的 `RendererBudget`（`net` 依賴 `base`，`blob_storage` 依賴 `protocol`，實作時看哪一個兩邊都拿得到），每一項是上限、現在的量、最高的量，三個 atomic；`try_charge(item, bytes) -> Result<Charge, OverBudget>`，`Charge` 可以再加（body 一塊一塊來），`Drop` 時還。`RenderProcessHost` 建立，交給 `net`（每個載入的 client）和 blob 的 context（renderer 登記時）。
-- **`net`**：`collect` 每收一塊記一次帳，超過一則訊息放得下的量或這個 renderer 的合計就停、載入失敗；`Charge` 跟著結果，送出去之後還。
-- **blob**：`DEFAULT_PARTITION_MEMORY_BUDGET_BYTES` 改成 1 GiB，每個 renderer 的份額 256 MiB；`register_items`、`register_from_renderer`、`register_bytes` 記在建立的 renderer 身上，`Charge` 放在 entry 裡，entry 釋放時還。`net` 的 `MAX_DRAIN_BYTES` 拆成自己的常數。
-- **automation**：一個 machopo 自己的方法回每個 renderer 每一項現在和最高的量；`scripts/boundary` 的情境加上斷言。
+（第 4 段開始時照決定 17 改過：泛用的部分放 `base`，記哪一個 renderer 的放 `browser`；blob 每次登記時帶著要記的表；`createObjectURL` 的內容留給 B2。）
+
+- **型別**：`base::budget` 的 `Budget` 是一項的上限、現在的量、最高的量（三個 atomic，加減用 checked，失敗不動帳）；`try_charge(bytes) -> Result<Charge, OverBudget>`，`empty_charge()` 先拿一個 0 的、`Charge::grow` 再加（body 一塊一塊來），`Drop` 時還。`browser` 的 `RendererBudget` 是一個 renderer 的兩項：`bodies`（上限是那個 renderer 的 channel 佇列能放的 256 MiB，收齊的 body 接著放進去）和 `blobs`（256 MiB）。`RenderProcessHost` 建立，IO thread 那一側拿一份；`net` 和 `blob_storage` 只看到 `Arc<Budget>`，不知道是哪一個 renderer 的。
+- **`net`**：`fetch_with_body` 和 `blob:` 的載入多一個 `Option<Arc<Budget>>`。`collect` 每收一塊記一次帳，超過一則訊息放得下的量（`MAX_WHOLE_BODY_BYTES`，128 MiB 扣掉信封）或這一項的上限就停、載入以 `ERR_INSUFFICIENT_RESOURCES` 失敗；`Charge` 在交出結果之後才丟，所以帳一直記到結果送出去。`blob:` 的載入知道長度，開始讀之前一次記滿，超過就當場失敗；`MAX_DRAIN_BYTES` 是同一個訊息的上限。記在哪一個 renderer 身上照決定 17：renderer 自己的非串流載入、`blob:` 的載入、它要的 SharedWorker 的 script；導覽的 `blob:` 不記。
+- **blob**：`DEFAULT_PARTITION_MEMORY_BUDGET_BYTES` 改成 1 GiB，每個 renderer 的份額 `RENDERER_BLOB_MEMORY_BUDGET_BYTES` 256 MiB。`register_from_renderer`、`register_bytes_for`（整份送進訊息的 blob、`BroadcastChannel` 的）帶著建立的 renderer 的表，partition 的合計和那個 renderer 的份額都放得下才登記，不然是壞掉的 blob；`Charge` 放在 entry 裡，entry 釋放（沒有人拿著）時還。
+- **automation**：`Machopo.getRendererBudgets` 回每個 renderer（id、pid、`ended`）每一項現在、最高的量和上限。Browser 對每一份表留一個 `Weak`，renderer 結束之後還有東西記在上面的照樣列出。`scripts/boundary` 結束時讀，照決定 17 判斷 `budget:<項目>:over` 和 `budget:<項目>:held`。
 
 ### 測試
 
 - 每一種請求一個反面測試：K2 的假的 renderer 讓請求被拒、對方不在、回答的一方丟掉，等的一方收到失敗；頁面看得到的寫成 K2 的情境（現在記成預期的那幾個改成新的結果）。
 - TLA+ 模型照 `ipc` 的模型的做法：照原樣檢查一次，再把每一部分拿掉各檢查一次，每次都要找到列好的反例。模型的不變式同時是 debug build 的斷言。
 - 期限用假的時鐘測：到期之前沒有動作、到期時記、停在斷點時不記。
-- 預算表的加減和上限有單元測試和 property test（`checked_*`、還兩次、沒還）。
+- 預算表的加減和上限有單元測試，加上對著模型窮舉短的操作序列和多 thread 同時記帳的測試（決定 17，不加 property test 的依賴）。
 - 每段結束跑 `test.py boundary`（RFC 0203 的「已決定的事項」第 16 條）和 mutation test；第 2 段改到的協定跑 `test.py tla`。
 - 效能：第 1、2、4 段結束時跑 K2 的熱路徑計數（成功的路上訊息數不變）和 `bench.py ipc`（吞吐量不變）。
 
@@ -258,11 +260,18 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
    - **關分頁走導覽離開時的那條路**（改了決定 14 的「關分頁時 UI 不等 renderer 結束」）：決定 14 選期限的 tick 時漏看了：導覽離開時被換掉的 renderer 已經由一條 `UnloadTimer` thread 結束（`RenderProcessHost::unload`，500 ms，照 Chromium 的 `kUnloadTimeout`），選 tick 的理由「不多一條 thread、不多一套機制」不成立。改成 `shutdown` 送 `Shutdown` 之後把結束交給同樣的一條 thread 就返回：分開的 process 照今天等 5 秒再 kill；`--single-process` 的 thread 每 10 ms 打斷一次 script，2 秒後留下。Browser 結束時不等它們（決定 14 原本要併進 Browser 的 2 秒期限）：Chromium 的 reaper 也不 join，Browser 結束時通道跟著關，child 自己結束，單 process 的 thread 跟著 process 結束。Chromium 的形狀一樣：`~ChildProcessLauncher` 把結束丟到 process launcher 的 thread（註解說 `EnsureProcessTerminated` 可能睡 2 秒，不能在 UI 和 IO thread 上做），直接 `SIGTERM`，還沒結束的每個 process 一條不 join 的 `BackgroundReaper` thread，2 秒後 `SIGKILL`；單 process 時 `Cleanup` 直接返回，renderer thread 永遠留著。和 Chromium 不同的：先請 renderer 自己結束（決定 14：讓它寫完 trace），單 process 時打斷 script。不選決定 14 的 tick、把 unload 也搬過去：只剩一套機制，但多一份結束中的清單，單 process 時 event loop 在那 2 秒裡每 10 ms 醒一次，unload 也要改。不選 tick 只管關分頁：兩套機制。
    - 照這樣做、不另外選的：三個 event loop 照 `BrowserView` 的下一個期限醒來（今天只有視窗的會，automation 的 `select!` 加一個計時器）；送不出去的輸入事件當場從 `in_flight` 拿掉，當成沒有處理的 ack（今天先記再送、不看結果，期限一到就誤記成沒有回應）。
 
+17. **第 4 段：收齊的 body 照發起的 renderer 記帳、超過時是 `ERR_INSUFFICIENT_RESOURCES`、`createObjectURL` 留給 B2、壓力測試在 renderer 結束之後看帳還清、窮舉的測試不加依賴**（2026-12-15，第 4 段開始時確認）。程式是在 `f7daec02` 上讀的；三家照「先例」和 `details.md` 的「每個 renderer 的帳」（2026-12-14 讀的，這次沒有重讀）。
+   - **記帳的範圍**：Browser 收齊整個 body 的路有四條。renderer 自己的不走串流的載入（子資源、同步 XHR、worker 的 script）和它的 `blob:` 載入（從 `blob_storage` 讀進一個 buffer，是一份複本）記在那個 renderer；SharedWorker 的 script 收齊時 worker 的 renderer 還沒開，記在要求開它的 client 的 renderer（是它發起的）；導覽到 `blob:` 由 Browser 開始、收的時候還不知道哪個 renderer commit，不記，只有一則訊息的上限（一個 frame 同時只有一個導覽），寫進 `docs/limitations.md`。走串流的導覽和 `fetch` 經過固定容量的 data pipe，不記。不選只記 renderer 自己的兩條：開很多個 SharedWorker 就繞過預算。
+   - **超過時**：新的 `NetErrorCode::InsufficientResources`（`ERR_INSUFFICIENT_RESOURCES`），超過一則訊息和超過預算都用它；頁面看到的和今天一樣（`TypeError`、`error`、`NetworkError`），log 和 DevTools 分得出原因。Chromium 在一個 process 超過 2,700 個載入時用它、不結束 process；Firefox、WebKit 沒找到載入的上限。不選照舊 `ERR_FAILED`：分不出是預算。
+   - **`createObjectURL` 的內容留給 B2**：今天整個 blob 的內容送給 Browser、由 `net` 留著，不在 `blob_storage` 裡。路線圖（RFC 0203 的 `roadmap.md`）把它排在 B2，要定的是「只登記、內容留在 renderer」還是「照樣送、算進 blob 的預算」；前者的話現在接進帳是白做。`docs/limitations.md` 的那一條和 `object-urls-at-once` 的預期不變。不選這一段就用 `register_bytes` 記在那個 renderer：Chromium 的 blob 在 Browser（全域 2 GiB 加磁碟，放不下的壞掉，那個情境裡 Chrome 留約 500 MiB），但 B2 還沒定。
+   - **壓力測試怎麼讀**：automation pipe 的 `Machopo.getRendererBudgets` 回每個 renderer（id、process 的 pid）每一項現在、最高的量和上限。分頁開著時帳本來就不是 0（頁面拿著 blob、卡住的 body 拿著收到的），要等 renderer 結束；所以 Browser 對每一份表留一個 `Weak`，renderer 結束之後帳還沒還清的照樣列出、標 `ended`，表不在了就拿掉。`test.py boundary` 結束時讀一次（記下最高的量，超過上限是 `budget:<項目>:over`），開一個空白分頁、關掉其他的，最多等 5 秒到沒有結束的 renderer 還有帳，不然是 `budget:<項目>:held`；Browser 的 RSS 和看門狗照決定 18（RFC 0203）留著。不選每一項記一個 Browser 的合計、關掉之後看歸 0：說不出是哪個 renderer 沒還，每次記帳多一個 atomic 的操作。不選只在分頁開著時讀：抓不到 renderer 結束時沒還的（取消的載入、放掉的 blob），那是最可能漏的地方。三家沒有預算表，也沒有對應的讀法。
+   - **屬性測試不加依賴**：`base` 沒有依賴（它的 `Cargo.toml`），workspace 也沒有用 `proptest`。一個測試窮舉短的操作序列（記帳、加量、還，數量在上限附近）對照一個簡單的模型，另一個讓幾條 thread 同時記帳和還（任何時候都不超過上限、最後歸 0）。還兩次由型別擋下（`Charge` 只在 `Drop` 時還）。不選加 `proptest`：多一串依賴，隨機的序列不比窮舉短的序列多抓到什麼。
+
 ## 待決定
 
 開始那一段時定、不改變上面的決定的：
 
-- 名字和數值：讀帳的方法。
+- （沒有）
 
 ## 之後的可能
 

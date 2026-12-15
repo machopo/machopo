@@ -44,6 +44,7 @@ use crate::font_data_service::{FontDataService, FontRequest, SERVES_SYSTEM_FONTS
 use crate::hang_monitor::Responsiveness;
 use crate::navigation_controller::SavedHistoryState;
 use crate::origin_bound::{OriginBound, RedirectChain};
+use crate::renderer_budget::RendererBudget;
 use crate::site_info::SiteInfo;
 
 /// A renderer process to start: its command, and what its starter gives
@@ -634,6 +635,9 @@ pub struct RenderProcessHost {
     /// `RendererGone`, read once as this hears it. Shared as the other
     /// flags between the two threads are; not on a path a message takes.
     queue_full: Arc<AtomicBool>,
+    /// What the browser keeps for the renderer, against its budgets
+    /// (shared with its IO thread, the network service and the blobs).
+    budget: RendererBudget,
     /// The numbers of the browser's requests of the renderer, from 1: one
     /// count for every thread that asks it (the UI thread, its IO thread,
     /// the port router, the IndexedDB thread), as the renderer's failure of
@@ -1448,6 +1452,13 @@ pub type RendererMessageCallback =
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RendererId(pub(crate) u64);
 
+impl RendererId {
+    /// Its number, as automation names the renderer.
+    pub fn number(self) -> u64 {
+        self.0
+    }
+}
+
 /// The next renderer's number (Chromium's `ChildProcessHost` id), which
 /// its blob URLs are registered under: unique among this browser's.
 static RENDERER_IDS: AtomicSequenceNumber<u64> = AtomicSequenceNumber::<u64>::starting_at(1);
@@ -1523,6 +1534,7 @@ impl RenderProcessHost {
         let file_access = Arc::new(AtomicBool::new(false));
         let devtools_commanded = Arc::new(AtomicBool::new(false));
         let queue_full = Arc::new(AtomicBool::new(false));
+        let budget = RendererBudget::new();
         let request_ids = Arc::new(RequestIds::default());
         let forwarding = Arc::new(AtomicU8::new(Forwarding::All as u8));
         let forward_cb: Arc<Mutex<Option<RendererMessageCallback>>> =
@@ -1574,6 +1586,7 @@ impl RenderProcessHost {
                 fonts,
                 file_access: file_access.clone(),
                 queue_full: queue_full.clone(),
+                budget: budget.clone(),
                 loaders: loaders.clone(),
                 forward: Box::new(move |msg| {
                     // What passes is read under the lock `let_go` takes, so
@@ -1721,6 +1734,7 @@ impl RenderProcessHost {
             file_access,
             devtools_commanded,
             queue_full,
+            budget,
             request_ids,
             _context_lost: context_lost,
             renderer_thread,
@@ -2150,6 +2164,11 @@ impl RenderProcessHost {
             receiver.close_for_testing();
             host.on_channel_closed();
         }
+    }
+
+    /// What the browser keeps for the renderer, against its budgets.
+    pub(crate) fn budget(&self) -> &RendererBudget {
+        &self.budget
     }
 
     /// The renderer's process, if it has one of its own.
@@ -3215,6 +3234,8 @@ struct IoThreadHost {
     /// Set as the channel closes for a queue past its limit
     /// ([`RenderProcessHost`]'s).
     queue_full: Arc<AtomicBool>,
+    /// What the browser keeps for the renderer ([`RenderProcessHost`]'s).
+    budget: RendererBudget,
     /// The loaders the browser gave the renderer's documents.
     loaders: Arc<Mutex<Loaders>>,
     /// The router of the message pipes between renderers, which the
@@ -3292,6 +3313,7 @@ impl IoThreadHost {
     ) {
         fetch_for_renderer(
             &self.network,
+            &self.budget.bodies,
             blob_partition,
             &self.file_access,
             &self.to_renderer,
@@ -3317,6 +3339,7 @@ impl IoThreadHost {
         let resolved = crate::storage_partition::resolve_serialized_blobs(
             &self.blobs,
             ::blob_storage::RendererId(self.renderer_id),
+            &self.budget.blobs,
             blobs,
         )
         .map_err(|_| BadMessageReason::InvalidBlobRequest)?;
@@ -3527,6 +3550,7 @@ impl IoThreadHost {
                         self.workers.insert(token, known);
                         fetch_for_renderer(
                             &self.network,
+                            &self.budget.bodies,
                             &created.creator_blob_partition,
                             &self.file_access,
                             &self.to_renderer,
@@ -4263,6 +4287,7 @@ impl IoThreadHost {
                 message,
             } => self.broadcast_channels.post_message(
                 self.renderer_id,
+                &self.budget.blobs,
                 channel_id,
                 local_token,
                 message,
@@ -4287,7 +4312,7 @@ impl IoThreadHost {
             BlobHostRequest::Register { client_id, parts } => {
                 if self
                     .blobs
-                    .register_from_renderer(rid, client_id, parts)
+                    .register_from_renderer(rid, &self.budget.blobs, client_id, parts)
                     .is_err()
                 {
                     (self.forward)(Err(BadMessageReason::InvalidBlobRequest));
@@ -4506,8 +4531,12 @@ fn answer_at_once(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Starts `load`, `request` of the renderer's, answered through
+/// `to_renderer`; a body taken whole is charged to `bodies` until it is
+/// sent.
 fn fetch_for_renderer(
     network: &NetworkContext,
+    bodies: &Arc<base::budget::Budget>,
     blob_partition: &BlobPartition,
     file_access: &AtomicBool,
     to_renderer: &RendererSender,
@@ -4594,9 +4623,14 @@ fn fetch_for_renderer(
                 },
             }
         } else {
-            network.load_blob_url_async(&request, Some(blob_partition), move |result| {
-                responder.respond(|_| load.answer(Vec::new(), checked(result)));
-            });
+            network.load_blob_url_async(
+                &request,
+                Some(blob_partition),
+                Some(bodies),
+                move |result| {
+                    responder.respond(|_| load.answer(Vec::new(), checked(result)));
+                },
+            );
         }
         return;
     }
@@ -4641,6 +4675,7 @@ fn fetch_for_renderer(
                 network.fetch_with_redirects_and_options(
                     request,
                     options,
+                    Some(bodies.clone()),
                     move |redirect| {
                         let part = RendererMsg::ReceivedRedirect {
                             request_id,
@@ -4659,6 +4694,7 @@ fn fetch_for_renderer(
                 network.fetch_with_redirects_and_options(
                     request,
                     options,
+                    Some(bodies.clone()),
                     move |redirect| {
                         recorded
                             .lock()
@@ -4680,7 +4716,7 @@ fn fetch_for_renderer(
                 )
             }
             LoadKey::WorkerScript { .. } => {
-                network.fetch_with_options(request, options, move |result| {
+                network.fetch_with_options(request, options, Some(bodies.clone()), move |result| {
                     callbacks.answer(Vec::new(), checked(result))
                 })
             }
@@ -5564,6 +5600,84 @@ pub(crate) mod tests {
         )));
         assert!(!host.idb_scopes.contains_key(&IdbScopeKey::Document(9)));
         host.indexed_db.close();
+    }
+
+    /// What the renderer has the browser keep is charged to it: a blob it
+    /// registers, one it sends whole in a message, a body taken whole for
+    /// it until it is sent.
+    #[test]
+    fn what_a_renderer_has_kept_is_charged_to_it() {
+        use net::test_server::{Route, TestServer};
+        use protocol::blob::{BlobDataWire, BlobHostRequest, BlobPartWire, SerializedBlob};
+
+        let (mut host, forwarded, _renderer) = io_thread_host();
+        let budget = host.budget.clone();
+        host.on_message(routed(RendererHostMsg::Blob(BlobHostRequest::Register {
+            client_id: 1,
+            parts: vec![BlobPartWire::Data(protocol::BigBuffer::from(
+                b"hello".to_vec(),
+            ))],
+        })));
+        assert_eq!(budget.blobs.used(), 5);
+
+        let size = crate::storage_partition::MAX_INLINE_RESOLVED_BLOB_BYTES + 1;
+        let mut sent = vec![SerializedBlob {
+            size: size as u64,
+            content_type: String::new(),
+            file: None,
+            data: BlobDataWire::Data(protocol::BigBuffer::from(vec![0; size])),
+        }];
+        let resolved = host.resolve_wire_blobs(&mut sent, None).unwrap();
+        assert_eq!(budget.blobs.used(), 5 + size as u64);
+        drop(resolved);
+        assert_eq!(budget.blobs.used(), 5);
+
+        // A subresource's, a sync XHR's, a dedicated worker's script's: each
+        // larger than the one before, so the most charged tells each was.
+        let server = TestServer::start(HashMap::from([
+            ("/a".to_owned(), Route::ok("text/plain", vec![b'x'; 100])),
+            ("/b".to_owned(), Route::ok("text/plain", vec![b'x'; 200])),
+            ("/c".to_owned(), Route::ok("text/plain", vec![b'x'; 300])),
+        ]))
+        .unwrap();
+        let loads = [
+            (
+                LoadKey::Resource {
+                    worker: None,
+                    request_id: 1,
+                },
+                "/a",
+                100,
+            ),
+            (LoadKey::SyncResource(2), "/b", 200),
+            (
+                LoadKey::WorkerScript {
+                    worker: DedicatedWorkerToken([3; 16]),
+                    request_id: 3,
+                },
+                "/c",
+                300,
+            ),
+        ];
+        for (load, path, len) in loads {
+            host.fetch(
+                load,
+                &a_example_partition(),
+                ResourceRequest::new(server.url(path), RequestDestination::Script),
+                net::LoadOptions::default(),
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while budget.bodies.peak() < len || budget.bodies.used() > 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{path}: {:?}",
+                    budget.bodies
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(budget.bodies.peak(), len);
+        }
+        assert!(forwarded.try_recv().is_err());
     }
 
     #[test]
@@ -6470,6 +6584,7 @@ pub(crate) mod tests {
             fonts: None,
             file_access: Arc::new(AtomicBool::new(false)),
             queue_full: Arc::new(AtomicBool::new(false)),
+            budget: RendererBudget::new(),
             loaders: Arc::new(Mutex::new(loaders())),
             forward: Box::new(move |msg| {
                 let _ = forward.send(msg);
@@ -6544,6 +6659,7 @@ pub(crate) mod tests {
             let partition = a_example_partition();
             fetch_for_renderer(
                 &host.network,
+                &host.budget.bodies,
                 &partition,
                 &host.file_access,
                 &host.to_renderer,

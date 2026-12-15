@@ -4094,7 +4094,10 @@ impl WebContents {
             let post = self.poster();
             self.partition
                 .network()
-                .load_blob_url_async(&request, None, move |result| {
+                // Not charged to a renderer: the browser started the
+                // navigation, and which renderer commits it isn't known yet
+                // (a frame has one navigation at a time).
+                .load_blob_url_async(&request, None, None, move |result| {
                     post(ContentsEvent::NavigationBlobLoaded {
                         frame,
                         devtools_frame,

@@ -1,6 +1,6 @@
 # A synchronous XHR of 200 MiB on a dedicated worker's thread: the browser
-# says the load whose answer was refused failed, and `send()` throws
-# `NetworkError`, as on the page's main thread.
+# stops taking the body once it is more than a message carries, and
+# `send()` throws `NetworkError`, as on the page's main thread.
 page = "worker-sync-xhr-over-a-message.html"
 
 [expected]

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 use base::AtomicSequenceNumber;
+use base::budget::Budget;
 use blob_storage::{BlobLease, BlobStorageContext, CapabilityError, RendererId};
 use bytes::Bytes;
 use ipc::data_pipe::Consumer;
@@ -238,6 +239,7 @@ impl ResolvedBlobs {
 pub(crate) fn resolve_serialized_blobs(
     blobs: &BlobStorageContext,
     renderer: RendererId,
+    charge_to: &Arc<Budget>,
     wire: &[SerializedBlob],
 ) -> Result<Option<ResolvedBlobs>, CapabilityError> {
     if wire.is_empty() {
@@ -260,7 +262,7 @@ pub(crate) fn resolve_serialized_blobs(
                 if bytes.len() <= MAX_INLINE_RESOLVED_BLOB_BYTES {
                     ResolvedBlobData::Inline(bytes)
                 } else {
-                    match blobs.register_bytes(bytes) {
+                    match blobs.register_bytes_for(bytes, charge_to) {
                         Ok(lease) => ResolvedBlobData::Lease {
                             lease,
                             offset: 0,
@@ -735,6 +737,10 @@ mod tests {
 
     use super::*;
 
+    fn budget() -> Arc<Budget> {
+        Arc::new(Budget::new(u64::MAX))
+    }
+
     fn test_network() -> NetworkContext {
         NetworkContext::start(NetworkContextParams::default()).unwrap()
     }
@@ -764,6 +770,7 @@ mod tests {
         let at_limit = resolve_serialized_blobs(
             &blobs,
             rid,
+            &budget(),
             &[inline_wire(MAX_INLINE_RESOLVED_BLOB_BYTES, 1)],
         )
         .unwrap()
@@ -776,9 +783,10 @@ mod tests {
 
         // 64 KiB + 1 promotes into BlobStorageContext against the partition budget.
         let over_len = MAX_INLINE_RESOLVED_BLOB_BYTES + 1;
-        let promoted = resolve_serialized_blobs(&blobs, rid, &[inline_wire(over_len, 2)])
-            .unwrap()
-            .unwrap();
+        let promoted =
+            resolve_serialized_blobs(&blobs, rid, &budget(), &[inline_wire(over_len, 2)])
+                .unwrap()
+                .unwrap();
         assert!(matches!(
             promoted.as_slice()[0].data,
             ResolvedBlobData::Lease { offset: 0, len, .. } if len == over_len as u64
@@ -786,7 +794,7 @@ mod tests {
         assert_eq!(blobs.total_memory_bytes(), over_len as u64);
 
         // Exceeding the remaining partition budget degrades to Broken instead of a bad message.
-        let oom = resolve_serialized_blobs(&blobs, rid, &[inline_wire(over_len, 3)])
+        let oom = resolve_serialized_blobs(&blobs, rid, &budget(), &[inline_wire(over_len, 3)])
             .unwrap()
             .unwrap();
         assert_eq!(oom.as_slice()[0].data, ResolvedBlobData::Broken);
@@ -809,7 +817,7 @@ mod tests {
                 len: 3,
             },
         };
-        let resolved_slice = resolve_serialized_blobs(&blobs, rid, &[slice_wire])
+        let resolved_slice = resolve_serialized_blobs(&blobs, rid, &budget(), &[slice_wire])
             .unwrap()
             .unwrap();
         assert!(matches!(
@@ -834,7 +842,7 @@ mod tests {
                 len: 0,
             },
         };
-        let resolved_zero = resolve_serialized_blobs(&blobs, rid, &[zero_slice])
+        let resolved_zero = resolve_serialized_blobs(&blobs, rid, &budget(), &[zero_slice])
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -853,7 +861,7 @@ mod tests {
             },
         };
         assert_eq!(
-            resolve_serialized_blobs(&blobs, rid, &[out_of_range]),
+            resolve_serialized_blobs(&blobs, rid, &budget(), &[out_of_range]),
             Err(CapabilityError::OutOfRange)
         );
 
@@ -867,13 +875,14 @@ mod tests {
                 len: 1,
             },
         };
-        assert!(resolve_serialized_blobs(&blobs, rid, &[unknown]).is_err());
+        assert!(resolve_serialized_blobs(&blobs, rid, &budget(), &[unknown]).is_err());
 
         // An async composite client alias that hit OOM is stored as a 0-byte broken entry;
         // referencing it with its precomputed logical size must downgrade to Broken, not fail.
         blobs
             .register_from_renderer(
                 rid,
+                &budget(),
                 5,
                 vec![BlobPartWire::Data(BigBuffer::from(vec![9; 90 * 1024]))],
             )
@@ -888,7 +897,7 @@ mod tests {
                 len: 90 * 1024,
             },
         };
-        let resolved_broken = resolve_serialized_blobs(&blobs, rid, &[broken_client])
+        let resolved_broken = resolve_serialized_blobs(&blobs, rid, &budget(), &[broken_client])
             .unwrap()
             .unwrap();
         assert_eq!(resolved_broken.as_slice()[0].data, ResolvedBlobData::Broken);

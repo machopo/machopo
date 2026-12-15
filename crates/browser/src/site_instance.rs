@@ -28,6 +28,7 @@ use crate::bad_message::BadMessageReason;
 use crate::frame_tree::FrameTreeNodeId;
 use crate::hang_monitor::{HangTimeouts, Overdue};
 use crate::render_process_host::{LoaderParams, RenderProcessHost, RendererId};
+use crate::renderer_budget::{RendererBudgetReading, RendererBudgets};
 use crate::shared_worker::{ConnectRequest, SharedWorkerService};
 use crate::site_info::SiteInfo;
 
@@ -224,10 +225,21 @@ impl OriginAgentClusterState {
 /// the UI thread without interior mutability.
 pub(crate) struct WorkerHostPool<'a> {
     hosts: &'a mut HashMap<RendererId, Hosted>,
+    budgets: &'a mut RendererBudgets,
     shutting_down: bool,
 }
 
 impl WorkerHostPool<'_> {
+    /// What `renderer`'s bodies taken whole are charged to.
+    pub(crate) fn bodies_budget(
+        &self,
+        renderer: RendererId,
+    ) -> Option<std::sync::Arc<base::budget::Budget>> {
+        self.hosts
+            .get(&renderer)
+            .map(|hosted| hosted.host.budget().bodies.clone())
+    }
+
     pub(crate) fn loader_params(&self, renderer: RendererId, loader: u64) -> Option<LoaderParams> {
         self.hosts
             .get(&renderer)
@@ -275,6 +287,7 @@ impl WorkerHostPool<'_> {
     pub(crate) fn add_worker_host(&mut self, host: RenderProcessHost) -> RendererId {
         self.hosts.retain(|_, hosted| hosted.in_use());
         let renderer = host.id();
+        self.budgets.add(renderer, host.pid(), host.budget());
         self.hosts.insert(
             renderer,
             Hosted {
@@ -355,6 +368,8 @@ pub struct RenderProcessHosts {
     /// How long the tabs wait for these renderers' answers before one
     /// counts as not responding.
     hang_timeouts: HangTimeouts,
+    /// Every renderer's budgets, while anything holds them.
+    budgets: RendererBudgets,
 }
 
 impl RenderProcessHosts {
@@ -376,6 +391,7 @@ impl RenderProcessHosts {
     ) -> Rc<SiteInstance> {
         self.hosts.retain(|_, hosted| hosted.in_use());
         let renderer = host.id();
+        self.budgets.add(renderer, host.pid(), host.budget());
         let instance = Rc::new(SiteInstance {
             browsing_instance,
             renderer,
@@ -404,6 +420,7 @@ impl RenderProcessHosts {
     pub fn add_worker_host(&mut self, host: RenderProcessHost) -> RendererId {
         self.hosts.retain(|_, hosted| hosted.in_use());
         let renderer = host.id();
+        self.budgets.add(renderer, host.pid(), host.budget());
         self.hosts.insert(
             renderer,
             Hosted {
@@ -472,6 +489,7 @@ impl RenderProcessHosts {
     ) -> Result<(), BadMessageReason> {
         let mut pool = WorkerHostPool {
             hosts: &mut self.hosts,
+            budgets: &mut self.budgets,
             shutting_down: self.shutting_down,
         };
         let result = self.shared_workers.connect(&mut pool, request);
@@ -488,6 +506,7 @@ impl RenderProcessHosts {
     ) {
         let mut pool = WorkerHostPool {
             hosts: &mut self.hosts,
+            budgets: &mut self.budgets,
             shutting_down: self.shutting_down,
         };
         self.shared_workers
@@ -501,6 +520,7 @@ impl RenderProcessHosts {
     pub(crate) fn shared_worker_document_gone(&mut self, renderer: RendererId, loader: u64) {
         let mut pool = WorkerHostPool {
             hosts: &mut self.hosts,
+            budgets: &mut self.budgets,
             shutting_down: self.shutting_down,
         };
         self.shared_workers
@@ -560,6 +580,7 @@ impl RenderProcessHosts {
             RendererHostMsg::SharedWorkerStarted { worker } => {
                 let mut pool = WorkerHostPool {
                     hosts: &mut self.hosts,
+                    budgets: &mut self.budgets,
                     shutting_down: self.shutting_down,
                 };
                 self.shared_workers.on_started(&mut pool, renderer, *worker);
@@ -567,6 +588,7 @@ impl RenderProcessHosts {
             RendererHostMsg::SharedWorkerScriptFailed { worker } => {
                 let mut pool = WorkerHostPool {
                     hosts: &mut self.hosts,
+                    budgets: &mut self.budgets,
                     shutting_down: self.shutting_down,
                 };
                 self.shared_workers
@@ -576,6 +598,7 @@ impl RenderProcessHosts {
             RendererHostMsg::SharedWorkerGone { worker } => {
                 let mut pool = WorkerHostPool {
                     hosts: &mut self.hosts,
+                    budgets: &mut self.budgets,
                     shutting_down: self.shutting_down,
                 };
                 self.shared_workers
@@ -589,6 +612,7 @@ impl RenderProcessHosts {
             } => {
                 let mut pool = WorkerHostPool {
                     hosts: &mut self.hosts,
+                    budgets: &mut self.budgets,
                     shutting_down: self.shutting_down,
                 };
                 self.shared_workers.request_failed(&mut pool, renderer, *id);
@@ -616,6 +640,7 @@ impl RenderProcessHosts {
                 }
                 let mut pool = WorkerHostPool {
                     hosts: &mut self.hosts,
+                    budgets: &mut self.budgets,
                     shutting_down: self.shutting_down,
                 };
                 self.shared_workers.renderer_gone(&mut pool, renderer);
@@ -647,6 +672,7 @@ impl RenderProcessHosts {
         }
         let mut pool = WorkerHostPool {
             hosts: &mut self.hosts,
+            budgets: &mut self.budgets,
             shutting_down: self.shutting_down,
         };
         self.shared_workers.renderer_gone(&mut pool, renderer);
@@ -903,6 +929,14 @@ impl RenderProcessHosts {
         self.hang_timeouts = timeouts;
     }
 
+    /// What the browser keeps for each renderer, against its budgets: every
+    /// live renderer's, and an ended one's while something it had kept
+    /// isn't let go (a blob another renderer has).
+    pub fn renderer_budgets(&self) -> Vec<RendererBudgetReading> {
+        self.budgets
+            .read(|renderer| self.hosts.contains_key(&renderer))
+    }
+
     /// What of `tab`'s each renderer has left unanswered past the
     /// deadline is now what `overdue` says (none for one it doesn't name):
     /// whether that changed why one isn't responding.
@@ -1037,6 +1071,7 @@ impl RenderProcessHosts {
         {
             let mut pool = WorkerHostPool {
                 hosts: &mut self.hosts,
+                budgets: &mut self.budgets,
                 shutting_down: self.shutting_down,
             };
             self.shared_workers

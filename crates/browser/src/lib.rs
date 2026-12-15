@@ -53,6 +53,7 @@ mod origin_bound;
 mod port_router;
 mod profile;
 mod render_process_host;
+mod renderer_budget;
 mod shared_worker;
 pub mod shutdown;
 mod site_info;
@@ -83,6 +84,7 @@ pub use renderer::{
     ChildExit, ChildInit, NEW_CONTENT_RENDERING_DELAY, ParserBudget, QUEUE_FULL_EXIT,
     RendererFlags, ScriptEngineFactory, run_child_process,
 };
+pub use renderer_budget::{BudgetItem, BudgetReading, RendererBudgetReading};
 pub use site_instance::{BrowsingInstanceId, RenderProcessHosts, Route, SiteInstance};
 pub use storage_partition::StoragePartition;
 pub use user_agent::{UserAgentMetadata, user_agent, user_agent_metadata};

@@ -24,3 +24,4 @@ mod referrer;
 mod resend;
 mod sec_fetch;
 mod timing;
+mod whole_bodies;

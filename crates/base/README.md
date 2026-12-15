@@ -1,6 +1,6 @@
 # base
 
-對應 Chromium 的 `base/`：各個 crate 共用、和瀏覽器無關的小工具，沒有依賴。現在有整數轉型（`numerics`）和序號（`SequenceNumber`、`AtomicSequenceNumber`）。
+對應 Chromium 的 `base/`：各個 crate 共用、和瀏覽器無關的小工具，沒有依賴。現在有整數轉型（`numerics`）、序號（`SequenceNumber`、`AtomicSequenceNumber`）和預算（`budget`）。
 
 ## 整數運算寫明溢位時怎麼辦
 
@@ -64,6 +64,23 @@ let request = next_request.get_next();
 - `AtomicSequenceNumber<T>` 放在 `static` 裡、任何 thread 都能用（`&self`），`T` 是 `u32`、`u64`、`usize`；每個值只發一次，不保證和其他記憶體的順序（`Relaxed`）。
 - 要循環的 ID（例如 timer 的 handle）不用它們，寫自己的規則。
 
+## `budget`
+
+一個上限、現在記了多少、最多同時記過多少（Chromium 沒有對應的：它的載入走串流，blob 只有整個 Browser 的一個上限）。記帳拿到一個 `Charge`，它被丟掉時還回去，所以同一筆不會還兩次、拿著時也不會忘了還。好幾條 thread 共用一份（`Arc<Budget>`），不在熱路徑上（一個載入、一個 blob 一次）。
+
+```rust
+use base::budget::Budget;
+
+let budget = Arc::new(Budget::new(256 << 20));
+let mut charge = budget.try_charge(0)?;  // 放不下時是 OverBudget，什麼都沒記
+charge.grow(piece_len)?;                // 一塊一塊來的 body；放不下時照舊
+drop(charge);                           // 還回去
+let (used, peak, limit) = (budget.used(), budget.peak(), budget.limit());
+```
+
+- 加減用 `checked_*`：超過 `u64` 的和放不下一樣是 `OverBudget`。
+- `std::mem::forget` 一個 `Charge` 會讓它一直記著：不要這樣做。
+
 ## `sequence_manager`
 
 一條 thread 的 task queue（Chromium 的 `base::sequence_manager::SequenceManager`，連同它的 `ThreadController` 的等待）：任何 thread 都能 post，擁有它的那一條 thread 一次取一個，取它要的那幾個 queue 裡最早 post 的，優先權高的 queue 先。每條跑 task 的 thread 一份：renderer 的 main thread、每個 dedicated worker。
@@ -100,7 +117,7 @@ binding 呼叫的計數（`census` feature，預設關）：`count(Kind)` 記這
 
 ## 測試
 
-`sequence_manager` 的單元測試用兩個 queue、加一個低優先權的 queue 的小 `Spec`：順序、優先權（低的讓給其他 queue 晚 post 的 task、只擋到期的、延後的到期後還是低的）、延後的 task 取的時候才排、照給的時刻取、等待、同步等回答、`take_matching` 和 `put_back`、`post_with`、`close`。
+`budget` 的單元測試窮舉五步以內的記帳、加量、還（數量在上限附近），每一步對照一個簡單的模型（每一筆記了多少、合計、最多），另外讓八條 thread 同時記帳和還（任何時候都不超過上限，最後歸 0）。`sequence_manager` 的單元測試用兩個 queue、加一個低優先權的 queue 的小 `Spec`：順序、優先權（低的讓給其他 queue 晚 post 的 task、只擋到期的、延後的到期後還是低的）、延後的 task 取的時候才排、照給的時刻取、等待、同步等回答、`take_matching` 和 `put_back`、`post_with`、`close`。
 
 ```sh
 cargo test -p base

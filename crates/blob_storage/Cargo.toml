@@ -15,6 +15,8 @@ doctest = false
 workspace = true
 
 [dependencies]
+# What the blobs a renderer made are charged to (`base::budget`).
+base.workspace = true
 bytes.workspace = true
 ipc.workspace = true
 protocol.workspace = true

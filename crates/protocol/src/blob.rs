@@ -25,8 +25,15 @@ pub const MAX_BLOB_BYTE_LENGTH: u64 = (1_u64 << 53) - 1;
 /// renderer-initiated blob registration request (64 MiB).
 pub const MAX_INLINE_BLOB_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
-/// Default per-`StoragePartition` budget for in-memory blob items (256 MiB).
-pub const DEFAULT_PARTITION_MEMORY_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+/// Default per-`StoragePartition` budget for in-memory blob items (1 GiB):
+/// four renderers' worth of [`RENDERER_BLOB_MEMORY_BUDGET_BYTES`], so no
+/// one renderer uses it all.
+pub const DEFAULT_PARTITION_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// What the in-memory blob items one renderer made may come to (256 MiB),
+/// so one renderer can't use up its partition's: a blob it made stays on
+/// it, wherever it went, until no one has it.
+pub const RENDERER_BLOB_MEMORY_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Default maximum number of concurrent streaming blob reads per renderer.
 pub const MAX_CONCURRENT_READS_PER_RENDERER: usize = 64;

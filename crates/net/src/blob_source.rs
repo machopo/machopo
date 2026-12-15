@@ -10,12 +10,13 @@ use std::task::{Context, Poll, Waker};
 use bytes::Bytes;
 use hyper::body::{Body, Frame, SizeHint};
 use ipc::data_pipe::{Consumer, Producer, Read};
-use protocol::blob::{BLOB_READ_CHUNK_BYTES, BlobError, DEFAULT_PARTITION_MEMORY_BUDGET_BYTES};
+use protocol::blob::{BLOB_READ_CHUNK_BYTES, BlobError};
 use tokio::sync::Notify;
 
 /// Upper bound on materialising a streaming `blob:` URL into a single buffer
-/// for callers that do not consume a response pipe progressively.
-const MAX_DRAIN_BYTES: u64 = DEFAULT_PARTITION_MEMORY_BUDGET_BYTES;
+/// for callers that do not consume a response pipe progressively: what is
+/// handed on in one message.
+const MAX_DRAIN_BYTES: u64 = crate::MAX_WHOLE_BODY_BYTES as u64;
 
 /// Browser-owned handle to an immutable byte blob readable over an
 /// `ipc::data_pipe::Consumer`.

@@ -17,7 +17,11 @@ README). A run of one ends with a set of tags, each a way it failed:
 - `watchdog`: the harness ended the browser for the memory it had;
 - `page:<check>`: a check the page made failed, or never settled;
 - `not-done`: the page didn't say it was done in time;
-- `unresponsive`: the page didn't answer a script at the end.
+- `unresponsive`: the page didn't answer a script at the end;
+- `budget:<item>:over`: what the browser kept for a renderer was past its
+  budget for `<item>` (machopo's `Machopo.getRendererBudgets`) at its most;
+- `budget:<item>:held`: a renderer that ended once its tabs closed hadn't
+  given all of `<item>` back a moment after.
 
 No tag is a pass. A run is as expected when its tags are those its
 expectation lists (one of the lists, for an intermittent one): a scenario
@@ -51,7 +55,7 @@ PLATFORMS = {"linux": "linux", "mac": "darwin", "win": "win32"}
 
 TAG = re.compile(
     r"renderer-gone:(page|iframe):[a-z ]+(:\w+)?|browser-memory|browser-files|browser-ended|watchdog"
-    r"|page:.+|not-done|unresponsive"
+    r"|page:.+|not-done|unresponsive|budget:\w+:(over|held)"
 )
 
 SCENARIO_KEYS = {"page", "seed", "timeout", "memory_limit_mib", "files_limit", "expected"}
@@ -208,6 +212,48 @@ def renderer_gone_tag(kind: str, params: dict) -> str:
     elif params.get("queueFull"):
         tag += ":QueueFull"
     return tag
+
+
+def budgets_over(reading: dict) -> set[str]:
+    """The tags of what the browser kept for a renderer past its budget
+    at its most, from an answer of `Machopo.getRendererBudgets`."""
+    return {
+        f"budget:{budget['name']}:over"
+        for renderer in reading.get("renderers", [])
+        for budget in renderer.get("budgets", [])
+        if budget.get("peak", 0) > budget.get("limit", 0)
+    }
+
+
+def budgets_held(reading: dict, renderers: set[int]) -> tuple[set[str], bool]:
+    """The tags of what those of `renderers` (their ids) that ended haven't
+    given back, from an answer of `Machopo.getRendererBudgets`; and whether
+    all of them have ended (an ended one that gave everything back isn't
+    in the answer)."""
+    held = set()
+    all_ended = True
+    for renderer in reading.get("renderers", []):
+        if renderer.get("rendererId") not in renderers:
+            continue
+        if not renderer.get("ended"):
+            all_ended = False
+            continue
+        held |= {f"budget:{budget['name']}:held" for budget in renderer.get("budgets", [])
+                 if budget.get("used", 0) > 0}
+    return held, all_ended
+
+
+def budget_notes(reading: dict) -> list[str]:
+    """A line for each renderer: what the browser kept for it at its most,
+    of each budget, to be recorded."""
+    lines = []
+    for renderer in reading.get("renderers", []):
+        budgets = ", ".join(
+            f"{budget['name']} {budget.get('peak', 0) / (1 << 20):.1f} of {budget.get('limit', 0) / (1 << 20):.0f} MiB"
+            for budget in renderer.get("budgets", []))
+        pid = f" (pid {renderer['pid']})" if "pid" in renderer else ""
+        lines.append(f"renderer {renderer.get('rendererId')}{pid} kept at most: {budgets}")
+    return lines
 
 
 def memory_growth(start: int, peak_before: int | None, peak_after: int | None, samples: list[int]) -> int:

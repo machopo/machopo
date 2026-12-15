@@ -191,6 +191,40 @@ class Results(unittest.TestCase):
         # Chrome's "oom", "failed to launch": its words, which tags take.
         self.assertTrue(suite.TAG.fullmatch(suite.renderer_gone_tag("page", {"status": "failed to launch"})))
 
+    def test_a_budget_past_its_limit_is_tagged(self):
+        reading = {"renderers": [
+            {"rendererId": 1, "ended": False, "budgets": [
+                {"name": "bodies", "used": 0, "peak": 11, "limit": 10},
+                {"name": "blobs", "used": 3, "peak": 10, "limit": 10}]},
+            {"rendererId": 2, "ended": False, "budgets": [{"name": "blobs", "used": 0, "peak": 0, "limit": 10}]},
+        ]}
+        self.assertEqual(suite.budgets_over(reading), {"budget:bodies:over"})
+        self.assertEqual(suite.budgets_over({"renderers": []}), set())
+        self.assertTrue(all(suite.TAG.fullmatch(tag) for tag in suite.budgets_over(reading)))
+
+    def test_what_an_ended_renderer_holds_is_tagged(self):
+        reading = {"renderers": [
+            {"rendererId": 1, "ended": True, "budgets": [
+                {"name": "bodies", "used": 0, "peak": 5, "limit": 10},
+                {"name": "blobs", "used": 3, "peak": 5, "limit": 10}]},
+            # Not the scenario's: the blank tab's.
+            {"rendererId": 3, "ended": False, "budgets": [{"name": "blobs", "used": 4, "peak": 4, "limit": 10}]},
+        ]}
+        self.assertEqual(suite.budgets_held(reading, {1, 2}), ({"budget:blobs:held"}, True))
+        # One not ended yet: what it holds isn't counted until it has.
+        still = {"renderers": [{"rendererId": 2, "ended": False,
+                                "budgets": [{"name": "blobs", "used": 4, "peak": 4, "limit": 10}]}]}
+        self.assertEqual(suite.budgets_held(still, {1, 2}), (set(), False))
+        # Ended and given back: not in the answer.
+        self.assertEqual(suite.budgets_held({"renderers": []}, {1, 2}), (set(), True))
+        self.assertTrue(suite.TAG.fullmatch("budget:blobs:held"))
+
+    def test_each_renderers_budgets_are_noted(self):
+        reading = {"renderers": [{"rendererId": 4, "pid": 77, "ended": False, "budgets": [
+            {"name": "bodies", "used": 0, "peak": 3 << 20, "limit": 256 << 20}]}]}
+        self.assertEqual(suite.budget_notes(reading),
+                         ["renderer 4 (pid 77) kept at most: bodies 3.0 of 256 MiB"])
+
     def test_growth_is_from_the_start_to_the_peak_in_the_scenario(self):
         # The process's peak before the scenario is no part of it.
         self.assertEqual(suite.memory_growth(100, 500, 500, [120, 150, 130]), 50)

@@ -16,7 +16,7 @@
 | 第 3a 段：佇列滿 | 完成 | 2026-12-14 |
 | 第 3b 段：焦點交接 | 完成 | 2026-12-15 |
 | 第 3c 段：期限、沒有回應、`BeginFrame`、關分頁 | 完成 | 2026-12-15 |
-| 第 4 段：預算表 | 還沒開始 | |
+| 第 4 段：預算表 | 完成 | 2026-12-15 |
 
 ## 第 1 段：送的結果
 
@@ -388,3 +388,47 @@
 - **WPT（2026-12-15，Linux）**：`html/interaction/focus` 311 個都照預期（automation pipe 的整條路）。
 - **量測工具的測試（2026-12-15，Linux；改了 renderer 結束的方式）**：`blink_perf_test.py`、`census_test.py` 通過。`raster_test.py` 的兩個和 `speedometer_test.py` 的一個失敗，和 RFC 0205 在 `main`（`9cfa15c9`）上記的同樣三個，和這一段無關：`raster_test` 的 process 那一個找 `VizCompositorTh` 上的 `SharedImage::StageTexture`，那些工作在 Viz 和 GPU 的 thread 分開之後（RFC 0156）在 `CrGpuMain` 上（這次的 trace 裡 `CrGpuMain` 有 3,030 個事件，Viz thread 上一個都沒有）；`--single-process` 那一個多算了 compositor thread 自己 raster 的一張 tile（3 條，不是 2 條）；`speedometer_test` 的是探測頁預期 machopo 沒有 CSS nesting（RFC 0163 加了）。`speedometer_test` 第一次跑（緊接著 `test.py boundary`）失敗兩個，只留了結尾看不出另一個是什麼，重跑只剩這一個。用 `c186cacb` 另外建一份比較時 `/tmp` 的空間不夠，沒有做。
 
+## 第 4 段：預算表
+
+### 做了什麼
+
+- **`base::budget`**：`Budget`（上限、現在和最高的量，三個 atomic；加用 `try_update` 加 checked、超過上限或溢位時不動帳）、`OverBudget`、`Charge`（`try_charge`、`empty_charge`、`grow`，`Drop` 時還）。
+- **`browser` 的 `RendererBudget`**：每個 renderer 兩項，`bodies`（上限是 `ipc` 的佇列的 256 MiB）和 `blobs`（`RENDERER_BLOB_MEMORY_BUDGET_BYTES`，256 MiB）。`RenderProcessHost` 建立，IO thread 那一側拿一份；`RenderProcessHosts` 的 `RendererBudgets` 對每一份留 `Weak`（分頁的、worker 的 host 加進來時），`renderer_budgets()` 讀每一份還有人拿著的，host 不在了的標 `ended`。
+- **`net`**：新的 `NetErrorCode::InsufficientResources`（`ERR_INSUFFICIENT_RESOURCES`）和 `MAX_WHOLE_BODY_BYTES`（一則訊息放得下的 body）。`fetch_with_body`、`fetch_with_redirects_and_body` 多一個 `Option<Arc<Budget>>`；`collect` 每收一塊先看合計有沒有超過一則訊息、再記帳，超過就停、以它失敗；`Charge` 在交出結果之後才丟。`load_blob_url_async`、`load_blob_url_ui_ordered_async` 多一個 `Option<&Arc<Budget>>`，開始讀之前照長度一次記滿；`MAX_DRAIN_BYTES` 改成同一個訊息的上限。
+- **記在誰身上**：`fetch_for_renderer` 的子資源、同步 XHR、dedicated worker 的 script 和 `blob:` 的載入記在那個 renderer 身上；SharedWorker 的 script（`blob:` 的和網路的）記在要它的 client 的 renderer 身上（`WorkerHostPool::bodies_budget`）；導覽的 `blob:` 不記（`web_contents` 的註解寫原因）。
+- **`blob_storage`**：依賴 `base`。`EntryState::Ready` 帶著 `Option<Charge>`，entry 拿掉時一起丟；`register_from_renderer(renderer, charge_to, …)` partition 的合計和那份預算都放得下才登記，不然是 `Broken(OutOfMemory)`；新的 `register_bytes_for(bytes, charge_to)`，`resolve_serialized_blobs`（整份送進訊息的 blob）和 `BroadcastChannel` 的 `post_message` 用它記在送的 renderer 身上。`DEFAULT_PARTITION_MEMORY_BUDGET_BYTES` 改成 1 GiB。
+- **automation**：`Machopo.getRendererBudgets`（`protocol::automation` 的 `MachopoGetRendererBudgets`，`shell` 的 `automation_session` 回答）；`RendererId::number` 給它用。
+- **壓力測試**：`scripts/boundary` 的 `suite.budgets_over`、`budgets_held`、`budget_notes`，`run.py` 的 `check_budgets`（只對 machopo）：讀一次、記下每個 renderer 最多記了多少，開一個空白分頁、關掉其他的，最多等 5 秒。`TAG` 多 `budget:<項目>:(over|held)`。
+- **文件**：`docs/limitations.md` 的「網路」兩條和 `Blob` 的上限；`docs/architecture.md` 的 `base`、`blob_storage` 兩列；`crates/base/README.md` 的 `budget`；`crates/blob_storage/README.md` 的配額；`crates/shell/README.md` 的方法；`tests/boundary/README.md` 的兩個 tag 和結束時做的事。
+- **壓力測試的情境**：`image-over-a-message`、`image-removed`、`images-at-once`、`script-over-a-message`、`script-left-behind`、`script-stalled`、`sync-xhr-over-a-message`、`worker-scripts-stalled`、`worker-sync-xhr-over-a-message`、`blob-fetch-over-a-message` 的預期不變，註解改成現在的做法（收到超過一則訊息就停、`blob:` 不開始讀）；`random-actions-2` 標成 intermittent（下面「做過的檢查」）。
+
+### 和第 4 段開始時說的不同
+
+- **型別放的地方**：「詳細設計」原本寫 `base` 裡的 `RendererBudget`。做成 `base` 裡泛用的 `Budget`（一項）和 `browser` 裡的 `RendererBudget`（一個 renderer 的兩項）：`net` 和 `blob_storage` 只要一項，不需要知道是哪一個 renderer、有哪幾項。
+- **blob 的預算在每次登記時帶著**，不是 renderer 登記到 blob 的 context 時交過去：整份送進訊息的 blob 和 `BroadcastChannel` 的走 `register_bytes_for`，不經過 renderer 的那一份登記。`register_items`、`register_bytes` 照舊不記，留給 Browser 自己建立的（測試的 fixture）；IndexedDB 讀出來的是 `register_reader`，本來就不算記憶體。
+- **`MAX_DRAIN_BYTES`** 原本要拆成自己的常數，做成等於 `MAX_WHOLE_BODY_BYTES`：讀出來的整個放進一則訊息，上限就是訊息的。
+- **`budget:<項目>:over`** 只有記帳出錯時才會出現：超過上限的記帳被拒，最高的量不會超過上限。照決定 17 留著，當成記帳的檢查。
+
+### 已知、留著的
+
+- SharedWorker 的 script 的帳在結果交給 UI thread 時就還了，在 worker 的 renderer 收到之前：這段時間 body 在 UI thread 的事件和 worker 的啟動裡，不算在誰身上。
+- 導覽到 `blob:` URL 時讀出來的不記，只有一則訊息的上限（決定 17）；`URL.createObjectURL` 的內容不記，留給 B2（`docs/limitations.md` 的「隔離」已經寫著）。
+- `bodies` 送出去就還，排在給 renderer 的佇列裡的不算：`images-at-once` 照樣可能因為佇列滿結束 renderer（「隔離」的 (1)，留給 B 軌道）。每個 renderer 各有 256 MiB，renderer 多的時候 Browser 的合計沒有上限。
+- `RenderProcessHosts::add_worker_host`（公開的，只有 `browser` 的整合測試用；production 走 `WorkerHostPool::add_worker_host`）也把預算加進表裡，沒有測試看它。
+
+### 做過的檢查
+
+- **Mutation test（2026-12-15，Linux，24 個都抓到）**：spec 是這個資料夾的 `mutate-4.toml`。
+  - `base`（4）：記帳不看上限、不記最高的量、丟掉時不還、`grow` 不加。`Charge::grow` 裡加總溢位時還回去的那一支沒有改：那一份記帳的量不會大於合計，合計先溢位、`take` 先失敗，走不到那裡。
+  - `net`（6）：收的 body 不看一則訊息的上限、不記帳、交出結果之前就還；`blob:` 的讀不先檢查、不看訊息的上限、交出之前就還。
+  - `blob_storage`（2）：renderer 登記的不記、`register_bytes_for` 不記。
+  - `browser`（10）：renderer 登記的 blob、整份送進訊息的 blob、`BroadcastChannel` 的 blob 記到別的地方；子資源、同步 XHR、dedicated worker 的 script 不記；SharedWorker 的 script 不記在 client 身上；worker 的 renderer 沒有加進表裡；結束的讀成還在；沒有人拿著的留在表裡。
+  - `shell`（2）：`used` 回最高的量、每個都回 `ended`。
+  - 第一次跑時一個 mutant 的指令給 `cargo test` 兩個 filter（要放在 `--` 後面），原本的程式就失敗、沒有開始，改了之後重跑。寫 spec 之前補了兩處測試：`render_process_host` 的測試原本只載入一個子資源，同步 XHR 和 dedicated worker 的 script 的兩個 mutant 抓不到，改成三種各載入一次、一次比一次大，看最高的量；`BroadcastChannel` 的測試加上看送的一方的帳，SharedWorker 的測試加上看 worker 的 renderer 在表上。
+- **新的測試**：`base` 的 `budget` 的 7 個（其中 `every_short_sequence_matches_the_model` 對著模型窮舉上限 3、量 0 到 4、長 5 的序列，十萬個以上；`threads_at_once_stay_within_the_limit` 8 條 thread 各 2 萬次）；`net` 的 `whole_bodies::` 5 個（記到交出之後、超過預算、gzip 解壓之後超過一則訊息、`blob:` 記到交出之後、`blob:` 超過預算或訊息當場失敗）；`blob_storage` 的 `a_renderers_blobs_are_charged_to_it_until_no_one_has_them`；`browser` 的 `renderer_budget` 的單元測試、`render_process_host` 的 `what_a_renderer_has_kept_is_charged_to_it`、`shared_worker` 的 `a_workers_script_is_charged_to_the_client_that_asked`，`broadcast_channel` 的測試多看送的一方的帳；`shell` 的 `automation_pipe::what_each_renderer_has_kept_is_read`（另外以 `MACHOPO_SINGLE_PROCESS` 跑過）；`protocol` 的方法的來回；`scripts/boundary/boundary_test.py` 的 3 個（`budgets_over`、`budgets_held`、`budget_notes`）。
+- **靜態檢查**：`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`；`protocol_overview.py --check`。
+- **`test.py boundary`（2026-12-15，Linux）**：65 個情境，63 個照預期，沒有 `budget:` 的 tag（關掉分頁之後 5 秒內都還清了）。`long-window-name` 非預期地通過，和之前幾段一樣（Browser 長了 121 MiB，上限 128 MiB），照當時的決定不改。`random-actions-2` 非預期地以 `SrcdocOfUnknownFrame` 在第 1100 步左右結束（預期是第 2801 步的 `DetachUnknownFrame`）；單獨重跑 4 次都照預期。兩種都是「隔離」第 (8) 種同一個交錯，看哪一個先到（`frame-churn` 也是兩種都有），renderer 在讀帳之前就被結束了，和這一段無關；標成 intermittent，寫明次數。記到的最高量：`images-at-once` 的 `bodies` 到 256.0 MiB（上限，幾張圖失敗；這次沒有因為佇列滿結束）；超過一則訊息的那幾個（`image-over-a-message`、`image-removed`、`script-*`、`sync-xhr-*`、`worker-sync-xhr-*`）停在 127.7 到 127.8 MiB；`worker-scripts-stalled` 兩個 body 合計 201.4 MiB；`script-gzip` 120.0 MiB；`blob-fetch-over-a-message` 是 0（不開始讀）；`blobs` 每個情境都是 0（頁面的 blob 留在 renderer，`createObjectURL` 的不記）。
+- **測試（2026-12-15，Linux）**：`cargo test --workspace --no-fail-fast` 通過（7,591 個）：`browser` 的 lib 230 個、`it` 384 個；`net` 188、204；`base` 31；`protocol` 72、19；`shell` 120、1,049 個（情境跳過）。熱路徑計數（`shell` 的 `hot_paths::`）在裡面，都通過。
+- **量測工具的測試（2026-12-15，Linux；automation pipe 多一個方法）**：`blink_perf_test.py`、`census_test.py` 通過。`raster_test.py` 的兩個和 `speedometer_test.py` 的一個失敗，和第 3c 段記的同樣三個（`StageTexture` 在 `CrGpuMain` 上、`--single-process` 多一條 raster thread、探測頁以為沒有 CSS nesting），和這一段無關。
+- **WPT（2026-12-15，Linux）**：`FileAPI/url`、`FileAPI/blob`、`workers/shared-worker-from-blob-url.window.js`、`workers/SharedWorker_blobUrl.html` 760 個檢查，只有 `FileAPI/url/url-lifetime.html` 的兩個非預期通過，RFC 0191 的 `progress.md` 已經記過。`xhr/` 2,713 個檢查，`send-content-type-string.htm` 的「Content-Type 1」非預期通過、「Content-Type 2」非預期失敗：兩個 iframe 哪一個先 `load` 決定子測試的編號，現在 HTML 的那一個先到（XML 的那一個照樣失敗，導覽還沒有 XML parser）；連跑 5 次都一樣，把這一段的改動 stash 起來在 `f7daec02` 上跑 3 次也一樣，不是這一段造成的，沒有改 `.ini`。
+- **`bench.py ipc --against 425b131c`（2026-12-15，Linux，AMD Ryzen AI 9 HX 370，接電源）**：和 branch 開出來的地方比。每邊 3 次輪流時中位數的比（現在 ÷ `425b131c`）`fetch-body` 0.96、`script` 1.04、`frame-round-trip` 1.01、`cookie-round-trip` 1.00、`post-message` 0.99；`script` 的 95% 區間沒有重疊（909.1–952.4 對 963.9–1000.0 MiB/s），它是這一段改到的路（收齊的 body 每一塊記一次帳），每邊再跑 5 次：0.98（952.4–1012.7 對 909.1–987.7），區間重疊。吞吐量和來回的時間不變；熱路徑計數在上面的 `cargo test --workspace` 裡。

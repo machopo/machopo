@@ -74,6 +74,7 @@ fn every_method() -> Vec<Method> {
         Method::MachopoSwitchToFrame(SwitchToFrame::default()),
         Method::MachopoSetBlockPopups(SetBlockPopups { enabled: true }),
         Method::MachopoSetBlockPopups(SetBlockPopups { enabled: false }),
+        Method::MachopoGetRendererBudgets,
     ]
 }
 
