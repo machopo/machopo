@@ -4,8 +4,7 @@
 //! comes as its head and the pipe its body comes through
 //! (`RendererMsg::ResourceResponseHead` with `collect`, or
 //! `SyncResourceResponse`, `DedicatedWorkerScript` or `CreateSharedWorker`
-//! with a pipe; what of the body came with the head, if any, first), then
-//! how it ended (`ResourceComplete`). This reads the pipe as it fills, on
+//! with a pipe), then how it ended (`ResourceComplete`). This reads the pipe as it fills, on
 //! the thread that writes it, into one buffer, and hands the thread that
 //! asked the message it waits for, the body whole, as for a body that came
 //! whole: the download doesn't wait for a busy main thread, a sync wait
@@ -18,7 +17,6 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::data_pipe::{Consumer, Read};
-use protocol::BigBuffer;
 use protocol::network::{
     CompletionStatus, NetError, NetErrorCode, RedirectInfo, ResourceResponse, ResponseHead,
 };
@@ -119,33 +117,28 @@ impl BodyCollector {
         self.loads.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Starts collecting load `load`'s body, for `answer`: `first`, then
-    /// what comes by `pipe` (none: nothing more). `on_readable` is called
-    /// (on the thread that writes the pipe) each time more of it can be
-    /// read, and is to call [`read`](Self::read). What to hand over at
-    /// once, if anything: a failure, the body being past the limit already.
+    /// Starts collecting load `load`'s body, for `answer`: what comes by
+    /// `pipe`. `on_readable` is called (on the thread that writes the
+    /// pipe) each time more of it can be read, and is to call
+    /// [`read`](Self::read). What to hand over at once, if anything: a
+    /// failure, no memory for the body or the body being past the limit
+    /// already.
     pub(crate) fn start(
         &self,
         load: LoadId,
         answer: Answer,
         head: Box<ResponseHead>,
-        first: BigBuffer,
-        mut pipe: Option<Consumer>,
+        mut pipe: Consumer,
         on_readable: impl Fn() + Send + Sync + 'static,
     ) -> Option<RendererMsg> {
         // Watched before it is in: a pipe readable already calls at once,
         // which mustn't find the loads locked (it finds nothing to read);
         // the read below takes what came, and asks for the next call.
-        if let Some(pipe) = &mut pipe {
-            pipe.watch(on_readable);
-        }
+        pipe.watch(on_readable);
         let mut body = Vec::new();
-        let reserved = expected_len(&head)
-            .unwrap_or(0)
-            .min(self.limit)
-            .max(first.len());
-        let kept = append(&mut body, &first, reserved, self.limit, &head.url);
-        drop(first);
+        // Room for all of it at once, as far as its `Content-Length` says.
+        let reserved = expected_len(&head).unwrap_or(0).min(self.limit);
+        let kept = append(&mut body, &[], reserved, self.limit, &head.url);
         let mut loads = self.loads();
         if loads.closed {
             drop(loads);
@@ -165,7 +158,7 @@ impl BodyCollector {
                 answer,
                 head,
                 body,
-                pipe,
+                pipe: Some(pipe),
                 ended: None,
             })),
         );
@@ -486,7 +479,7 @@ pub(crate) mod tests {
             result: Ok(protocol::network::ResourceResponse {
                 head: *head(&[]),
                 encoded_body_length: 0,
-                body: BigBuffer::default(),
+                body: protocol::BigBuffer::default(),
             }),
             body_pipe,
             cross_origin_isolated: false,
@@ -497,22 +490,16 @@ pub(crate) mod tests {
         }
     }
 
-    /// A load of `collector`'s started with `first` and a pipe: its
-    /// writer, and what was handed over at once.
+    /// A load of `collector`'s started with `first` in its pipe already:
+    /// the pipe's writer, and what was handed over at once.
     fn started(
         collector: &BodyCollector,
         load: LoadId,
         first: &'static [u8],
     ) -> (Producer, Option<RendererMsg>) {
-        let (producer, consumer) = data_pipe::create(64);
-        let at_once = collector.start(
-            load,
-            Answer::Resource,
-            head(&[]),
-            BigBuffer::from_static(first),
-            Some(consumer),
-            || {},
-        );
+        let (mut producer, consumer) = data_pipe::create(64);
+        write(&mut producer, first);
+        let at_once = collector.start(load, Answer::Resource, head(&[]), consumer, || {});
         (producer, at_once)
     }
 
@@ -603,13 +590,13 @@ pub(crate) mod tests {
             response: *head(&[]),
         };
         let sync = |collector: &BodyCollector| {
-            let (producer, consumer) = data_pipe::create(64);
+            let (mut producer, consumer) = data_pipe::create(64);
+            write(&mut producer, b"ab");
             let at_once = collector.start(
                 LOAD,
                 Answer::Sync(vec![redirect.clone()]),
                 head(&[]),
-                BigBuffer::from_static(b"ab"),
-                Some(consumer),
+                consumer,
                 || {},
             );
             assert!(at_once.is_none());
@@ -665,13 +652,13 @@ pub(crate) mod tests {
         let load = (Some(WorkerToken::Dedicated(worker)), 7);
         let collector = BodyCollector::default();
         let script = || {
-            let (producer, consumer) = data_pipe::create(64);
+            let (mut producer, consumer) = data_pipe::create(64);
+            write(&mut producer, b"ab");
             let at_once = collector.start(
                 load,
                 Answer::DedicatedWorkerScript(worker),
                 head(&[]),
-                BigBuffer::from_static(b"ab"),
-                Some(consumer),
+                consumer,
                 || {},
             );
             assert!(at_once.is_none());
@@ -712,13 +699,13 @@ pub(crate) mod tests {
         let load = (Some(WorkerToken::Shared(worker)), 8);
         let collector = BodyCollector::default();
         let start = || {
-            let (producer, consumer) = data_pipe::create(64);
+            let (mut producer, consumer) = data_pipe::create(64);
+            write(&mut producer, b"ab");
             let at_once = collector.start(
                 load,
                 Answer::SharedWorker(Box::new(shared_worker_start(worker, 8, None))),
                 head(&[]),
-                BigBuffer::from_static(b"ab"),
-                Some(consumer),
+                consumer,
                 || {},
             );
             assert!(at_once.is_none());
@@ -899,7 +886,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_first_part_past_the_limit_fails_at_once() {
+    fn a_body_past_the_limit_as_it_starts_fails_at_once() {
         let collector = BodyCollector::with_limit(1);
         let (mut producer, at_once) = started(&collector, LOAD, b"ab");
         let got = failure_of(LOAD, at_once);
@@ -918,8 +905,7 @@ pub(crate) mod tests {
             LOAD,
             Answer::Resource,
             head(&[("content-length", &usize::MAX.to_string())]),
-            BigBuffer::from_static(b"ab"),
-            Some(consumer),
+            consumer,
             || {},
         );
         let got = failure_of(LOAD, at_once);
@@ -947,8 +933,7 @@ pub(crate) mod tests {
             LOAD,
             Answer::Resource,
             head(&[("content-length", &usize::MAX.to_string())]),
-            BigBuffer::from_static(b"ab"),
-            Some(consumer),
+            consumer,
             || {},
         );
         assert!(at_once.is_none());
@@ -958,17 +943,13 @@ pub(crate) mod tests {
     fn a_pipe_readable_at_once_is_read() {
         let collector = BodyCollector::default();
         let (mut producer, consumer) = data_pipe::create(64);
+        write(&mut producer, b"ab");
         write(&mut producer, b"cd");
         drop(producer);
         let (calls, called) = std::sync::mpsc::channel();
-        let at_once = collector.start(
-            LOAD,
-            Answer::Resource,
-            head(&[]),
-            BigBuffer::from_static(b"ab"),
-            Some(consumer),
-            move || calls.send(()).unwrap(),
-        );
+        let at_once = collector.start(LOAD, Answer::Resource, head(&[]), consumer, move || {
+            calls.send(()).unwrap()
+        });
         assert!(at_once.is_none());
         assert_eq!(called.try_iter().count(), 1);
         let response = result_of(LOAD, collector.on_message(complete(LOAD, None))).unwrap();
@@ -980,14 +961,9 @@ pub(crate) mod tests {
         let collector = BodyCollector::default();
         let (mut producer, consumer) = data_pipe::create(64);
         let (calls, called) = std::sync::mpsc::channel();
-        let at_once = collector.start(
-            LOAD,
-            Answer::Resource,
-            head(&[]),
-            BigBuffer::from_static(b"ab"),
-            Some(consumer),
-            move || calls.send(()).unwrap(),
-        );
+        let at_once = collector.start(LOAD, Answer::Resource, head(&[]), consumer, move || {
+            calls.send(()).unwrap()
+        });
         assert!(at_once.is_none());
         assert_eq!(called.try_iter().count(), 0);
         write(&mut producer, b"cd");
@@ -995,23 +971,6 @@ pub(crate) mod tests {
         assert!(collector.read(LOAD).is_none());
         drop(producer);
         assert_eq!(called.try_iter().count(), 1);
-    }
-
-    #[test]
-    fn a_body_without_a_pipe_is_whole_as_its_end_comes() {
-        let collector = BodyCollector::default();
-        let at_once = collector.start(
-            LOAD,
-            Answer::Resource,
-            head(&[]),
-            BigBuffer::from_static(b"ab"),
-            None,
-            || {},
-        );
-        assert!(at_once.is_none());
-        let response = result_of(LOAD, collector.on_message(complete(LOAD, None))).unwrap();
-        assert_eq!(&*response.body, b"ab");
-        assert_eq!(collector.len_for_testing(), 0);
     }
 
     #[test]

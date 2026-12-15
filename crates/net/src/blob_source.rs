@@ -9,14 +9,9 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use hyper::body::{Body, Frame, SizeHint};
-use ipc::data_pipe::{Consumer, Producer, Read};
+use ipc::data_pipe::{Consumer, Read};
 use protocol::blob::{BLOB_READ_CHUNK_BYTES, BlobError};
 use tokio::sync::Notify;
-
-/// Upper bound on materialising a streaming `blob:` URL into a single buffer
-/// for callers that do not consume a response pipe progressively: what is
-/// handed on in one message.
-const MAX_DRAIN_BYTES: u64 = crate::MAX_WHOLE_BODY_BYTES as u64;
 
 /// Browser-owned handle to an immutable byte blob readable over an
 /// `ipc::data_pipe::Consumer`.
@@ -234,98 +229,47 @@ impl Body for UploadBodyStream {
     }
 }
 
-/// Drains `consumer` asynchronously on the caller's tokio runtime, succeeding
-/// iff strictly `expected_len` bytes arrive before `Read::Done`.
-pub async fn drain_consumer_exact(
-    mut consumer: Consumer,
-    expected_len: u64,
-) -> Result<Bytes, BlobError> {
-    let expected = (expected_len <= MAX_DRAIN_BYTES)
-        .then(|| usize::try_from(expected_len).ok())
-        .flatten()
-        .ok_or(BlobError::OutOfMemory)?;
-    if expected == 0 {
-        return Ok(Bytes::new());
-    }
-    let notify = Arc::new(Notify::new());
-    let wake = Arc::clone(&notify);
-    consumer.watch(move || {
-        wake.notify_one();
-    });
-    let mut out = Vec::new();
-    let initial = expected.min(BLOB_READ_CHUNK_BYTES);
-    out.try_reserve(initial)
-        .map_err(|_| BlobError::OutOfMemory)?;
-    loop {
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        match consumer.read(BLOB_READ_CHUNK_BYTES) {
-            Read::Data(chunk) => {
-                let Some(next_len) = out.len().checked_add(chunk.len()) else {
-                    return Err(BlobError::NotReadable);
-                };
-                if next_len > expected {
-                    return Err(BlobError::NotReadable);
-                }
-                out.try_reserve(chunk.len())
-                    .map_err(|_| BlobError::OutOfMemory)?;
-                out.extend_from_slice(&chunk);
-            }
-            Read::Done => {
-                return if out.len() == expected {
-                    Ok(Bytes::from(out))
-                } else {
-                    Err(BlobError::NotReadable)
-                };
-            }
-            Read::Empty => notified.await,
-        }
-    }
+/// A blob's bytes read from its storage's pipe, a piece at a time: a
+/// `blob:` URL's body, which is to be `len` long, no more and no less.
+pub(crate) struct BlobSourceBody {
+    consumer: Consumer,
+    readable: Arc<Notify>,
+    remaining: u64,
 }
 
-/// Forwards bytes from `consumer` into `producer` with backpressure, returning
-/// `Ok(())` iff strictly `expected_len` bytes arrive before `Read::Done` (or
-/// early when `producer`'s peer drops the pipe).
-pub async fn relay_consumer_exact(
-    mut consumer: Consumer,
-    mut producer: Producer,
-    expected_len: u64,
-) -> Result<(), BlobError> {
-    let notify = Arc::new(Notify::new());
-    let wake = Arc::clone(&notify);
-    consumer.watch(move || {
-        wake.notify_one();
-    });
-    let mut forwarded: u64 = 0;
-    loop {
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        match consumer.read(BLOB_READ_CHUNK_BYTES) {
-            Read::Data(chunk) => {
-                let Ok(chunk_len) = u64::try_from(chunk.len()) else {
-                    return Err(BlobError::NotReadable);
-                };
-                let Some(next) = forwarded.checked_add(chunk_len) else {
-                    return Err(BlobError::NotReadable);
-                };
-                if next > expected_len {
-                    return Err(BlobError::NotReadable);
+impl BlobSourceBody {
+    pub(crate) fn new(mut consumer: Consumer, len: u64) -> Self {
+        let readable = Arc::new(Notify::new());
+        let wake = Arc::clone(&readable);
+        consumer.watch(move || wake.notify_one());
+        Self {
+            consumer,
+            readable,
+            remaining: len,
+        }
+    }
+
+    /// The next piece; `None` once all of it came. Unreadable if the blob's
+    /// storage gives more than its length, or ends short of it.
+    pub(crate) async fn next(&mut self) -> Result<Option<Bytes>, BlobError> {
+        loop {
+            // Enabled before the read: a piece that comes after it wakes
+            // the wait below.
+            let readable = self.readable.notified();
+            tokio::pin!(readable);
+            readable.as_mut().enable();
+            match self.consumer.read(BLOB_READ_CHUNK_BYTES) {
+                Read::Data(piece) => {
+                    self.remaining = u64::try_from(piece.len())
+                        .ok()
+                        .and_then(|len| self.remaining.checked_sub(len))
+                        .ok_or(BlobError::NotReadable)?;
+                    return Ok(Some(piece));
                 }
-                if producer.write(chunk).await.is_err() {
-                    return Ok(());
-                }
-                forwarded = next;
+                Read::Done if self.remaining == 0 => return Ok(None),
+                Read::Done => return Err(BlobError::NotReadable),
+                Read::Empty => readable.await,
             }
-            Read::Done => {
-                return if forwarded == expected_len {
-                    Ok(())
-                } else {
-                    Err(BlobError::NotReadable)
-                };
-            }
-            Read::Empty => notified.await,
         }
     }
 }
@@ -391,35 +335,65 @@ mod tests {
         });
     }
 
+    /// `data` from a blob's storage, which says it is `len` long.
+    fn body(data: &'static [u8], len: u64) -> BlobSourceBody {
+        let (mut producer, consumer) = ipc::data_pipe::create(64);
+        if !data.is_empty() {
+            producer.try_write(Bytes::from_static(data)).unwrap();
+        }
+        BlobSourceBody::new(consumer, len)
+    }
+
+    /// What `body` gives up to its end, and how it ended.
+    async fn read(mut body: BlobSourceBody) -> (Vec<u8>, Result<(), BlobError>) {
+        let mut read = Vec::new();
+        loop {
+            match body.next().await {
+                Ok(Some(piece)) => read.extend_from_slice(&piece),
+                Ok(None) => return (read, Ok(())),
+                Err(err) => return (read, Err(err)),
+            }
+        }
+    }
+
     #[test]
-    fn relay_and_drain_reject_truncated_pipe_and_accept_exact_length() {
+    fn a_blobs_body_is_its_length_no_more_and_no_less() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         rt.block_on(async {
-            let (mut src_tx, src_rx) = ipc::data_pipe::create(32);
-            let (dst_tx, _dst_rx) = ipc::data_pipe::create(32);
-            src_tx.try_write(Bytes::from_static(b"ab")).unwrap();
-            drop(src_tx);
+            assert_eq!(read(body(b"hello", 5)).await, (b"hello".to_vec(), Ok(())));
+            assert_eq!(read(body(b"", 0)).await, (Vec::new(), Ok(())));
             assert_eq!(
-                relay_consumer_exact(src_rx, dst_tx, 5).await,
-                Err(BlobError::NotReadable)
+                read(body(b"ab", 5)).await,
+                (b"ab".to_vec(), Err(BlobError::NotReadable))
             );
-
-            let (mut ok_src_tx, ok_src_rx) = ipc::data_pipe::create(32);
-            let (ok_dst_tx, mut ok_dst_rx) = ipc::data_pipe::create(32);
-            ok_src_tx.try_write(Bytes::from_static(b"hello")).unwrap();
-            drop(ok_src_tx);
-            assert_eq!(relay_consumer_exact(ok_src_rx, ok_dst_tx, 5).await, Ok(()));
-            assert_eq!(ok_dst_rx.read(16), Read::Data(Bytes::from_static(b"hello")));
-
-            let (mut short_tx, short_rx) = ipc::data_pipe::create(32);
-            short_tx.try_write(Bytes::from_static(b"x")).unwrap();
-            drop(short_tx);
             assert_eq!(
-                drain_consumer_exact(short_rx, 3).await,
-                Err(BlobError::NotReadable)
+                read(body(b"hello", 3)).await,
+                (Vec::new(), Err(BlobError::NotReadable))
             );
+        });
+    }
+
+    #[test]
+    fn a_blobs_body_waits_for_its_storage() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (mut producer, consumer) = ipc::data_pipe::create(64);
+            let reading = tokio::spawn(read(BlobSourceBody::new(consumer, 4)));
+            tokio::task::yield_now().await;
+            producer.try_write(Bytes::from_static(b"ab")).unwrap();
+            tokio::task::yield_now().await;
+            producer.try_write(Bytes::from_static(b"cd")).unwrap();
+            drop(producer);
+            // A body not woken as its storage writes waits for good.
+            let read = tokio::time::timeout(std::time::Duration::from_secs(10), reading)
+                .await
+                .expect("woken as it comes");
+            assert_eq!(read.unwrap(), (b"abcd".to_vec(), Ok(())));
         });
     }
 }

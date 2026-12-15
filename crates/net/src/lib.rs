@@ -9,8 +9,8 @@
 //! `URLLoaderClient`): the response's head with a data pipe its body comes
 //! through, then how it ended, on that thread; and gives a [`LoadHandle`]
 //! that can cancel the load. One who takes the body in one piece reads the
-//! pipe to its end (Chromium's network service gives every body a pipe);
-//! only a `blob:` URL's is answered whole.
+//! pipe to its end (Chromium's network service gives every body a pipe); a
+//! `blob:` URL's is loaded so too ([`NetworkContext::load_blob_url`]).
 //!
 //! Two layers, as in Chromium's `//net`:
 //! - [`url_loader`] (`URLRequest`): the scheme, following redirects, and
@@ -90,22 +90,17 @@ mod websocket;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use base::budget::{Budget, Charge};
 use ipc::TimeTicks;
 use ipc::data_pipe;
 use protocol::network::{
     CompletionStatus, LoadResult, NetError, NetErrorCode, RedirectInfo, ResourceRequest,
-    ResourceResponse, ResponseHead, TrustedParams,
+    ResponseHead, TrustedParams,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
-pub use blob::{
-    BlobContent, BlobPartition, BlobUrlTaken, StreamingBlobBody, StreamingBlobResponse,
-};
-pub use blob_source::{
-    BlobSource, UploadBody, UploadBodyPart, drain_consumer_exact, relay_consumer_exact,
-};
+pub use blob::{BlobContent, BlobPartition, BlobUrlTaken};
+pub use blob_source::{BlobSource, UploadBody, UploadBodyPart};
 pub use client_hints::{ClientHintContext, ClientHintPolicy, MAX_ACCEPT_CH_ORIGINS};
 pub use cookies::{
     CanonicalCookie, CookieInclusionStatus, CookieMonster, CookieOptions, CookieSameSite,
@@ -124,12 +119,6 @@ pub use websocket::{
 /// The most of a response's body written and not yet read: Chromium's
 /// default (`network::features::GetDataPipeDefaultAllocationSize`).
 pub const BODY_PIPE_CAPACITY: usize = 512 * 1024;
-
-/// The most of a body the browser takes whole for a load that hands it on
-/// in one message (a `blob:` URL's): what one message carries. Past it the
-/// load fails at once, rather than once all of it is in and the message is
-/// refused.
-pub const MAX_WHOLE_BODY_BYTES: usize = protocol::bounded::MAX_MESSAGE_WIRE_LEN;
 
 /// `network::mojom::URLLoaderClient`: what hears of a load started with
 /// [`NetworkContext::load`], on the `NetworkService` thread, in order: the
@@ -841,10 +830,11 @@ impl NetworkContext {
         self.blob_urls.revoke_all_of(owner);
     }
 
-    /// Loads the `blob:` URL `request` is for, now, on the calling thread:
-    /// for `requester` (a subresource: only a URL in the same partition and
-    /// not revoked), or for a navigation (`None`).
-    pub fn load_blob_url(
+    /// Reads the `blob:` URL `request` is for, now, on the calling thread:
+    /// a blob in memory's, for `requester` (a subresource: only a URL in the
+    /// same partition and not revoked), or for a navigation (`None`); one in
+    /// the blob storage isn't read so.
+    pub fn read_blob_url(
         &self,
         request: &ResourceRequest,
         requester: Option<&BlobPartition>,
@@ -856,118 +846,79 @@ impl NetworkContext {
         })
     }
 
-    /// Opens the `blob:` URL `request` synchronously on the calling thread
-    /// (preserving revoke ordering), returning either inline bytes or a lazy
-    /// streaming `ipc::data_pipe::Consumer`.
-    pub fn open_blob_url(
+    /// Loads the `blob:` URL `request` is for as a load of any other scheme
+    /// (Chromium's `BlobURLLoader`): `client` hears of its head with a data
+    /// pipe its body comes through, a blob in memory's too, then of its
+    /// end, on the `NetworkService` thread. For `requester` (a subresource:
+    /// only a URL in the same partition and not revoked), or for a
+    /// navigation (`None`). The URL is looked up now, on the calling
+    /// thread, so a revoke after the request doesn't reach it.
+    pub fn load_blob_url(
         &self,
         request: &ResourceRequest,
         requester: Option<&BlobPartition>,
-    ) -> Result<StreamingBlobResponse, NetError> {
-        let start = ipc::TimeTicks::now();
-        self.blob_urls
-            .open(request, requester, true)
-            .map(|mut response| {
-                response.head.timing = Some(url_loader::local_timing(start));
-                response
-            })
+        client: impl UrlLoaderClient + 'static,
+    ) -> LoadHandle {
+        self.start_blob_url_load(request, requester, true, Box::new(client))
     }
 
-    /// Loads the `blob:` URL `request`, resolving authorization synchronously on
-    /// the calling thread; inline blobs invoke `done` immediately, while
-    /// streaming sources drain asynchronously on the shared tokio runtime,
-    /// into a buffer charged to `budget` (what the browser keeps for the
-    /// renderer that asked) until `done` has handed it on. One past the
-    /// budget, or past [`MAX_WHOLE_BODY_BYTES`], fails at once with
-    /// `ERR_INSUFFICIENT_RESOURCES`.
-    pub fn load_blob_url_async(
-        &self,
-        request: &ResourceRequest,
-        requester: Option<&BlobPartition>,
-        budget: Option<&Arc<Budget>>,
-        done: impl FnOnce(LoadResult) + Send + 'static,
-    ) {
-        self.load_blob_url_async_inner(request, requester, true, budget, done);
-    }
-
-    /// UI-thread-ordered variant of [`Self::load_blob_url_async`] for
-    /// consumers governed by [`Self::forget_blob_url`].
-    pub fn load_blob_url_ui_ordered_async(
-        &self,
-        request: &ResourceRequest,
-        requester: &BlobPartition,
-        budget: Option<&Arc<Budget>>,
-        done: impl FnOnce(LoadResult) + Send + 'static,
-    ) {
-        self.load_blob_url_async_inner(request, Some(requester), false, budget, done);
-    }
-
-    fn load_blob_url_async_inner(
-        &self,
-        request: &ResourceRequest,
-        requester: Option<&BlobPartition>,
-        check_revoked: bool,
-        budget: Option<&Arc<Budget>>,
-        done: impl FnOnce(LoadResult) + Send + 'static,
-    ) {
-        let start = ipc::TimeTicks::now();
-        match self.blob_urls.open(request, requester, check_revoked) {
-            Err(err) => done(Err(err)),
-            Ok(mut opened) => {
-                opened.head.timing = Some(url_loader::local_timing(start));
-                match opened.body {
-                    StreamingBlobBody::Bytes(bytes) => done(Ok(ResourceResponse {
-                        head: opened.head,
-                        encoded_body_length: 0,
-                        body: bytes.into(),
-                    })),
-                    StreamingBlobBody::Pipe(consumer) => {
-                        let url = request.url.clone();
-                        let head = opened.head;
-                        let expected_len = opened.expected_len;
-                        let charge = match charge_whole_body(&url, expected_len, budget) {
-                            Ok(charge) => charge,
-                            Err(err) => return done(Err(err)),
-                        };
-                        drop(self.runtime_handle.spawn(async move {
-                            let result = match drain_consumer_exact(consumer, expected_len).await {
-                                Ok(bytes) => Ok(ResourceResponse {
-                                    head,
-                                    encoded_body_length: 0,
-                                    body: bytes.into(),
-                                }),
-                                Err(err) => Err(NetError::new(
-                                    NetErrorCode::Failed,
-                                    format!("{url}: {err}"),
-                                )),
-                            };
-                            done(result);
-                            // Handed on, or gone.
-                            drop(charge);
-                        }));
-                    }
-                }
-            }
-        }
-    }
-
-    /// Loads the `blob:` URL `request` within `requester`'s partition for a
-    /// UI-thread-ordered consumer (such as `SharedWorker` script resolution):
-    /// still enforces partition ownership, while relying on UI-thread
-    /// [`Self::forget_blob_url`] ordering rather than the earlier IO-thread
-    /// `revoked` flag.
+    /// [`Self::load_blob_url`] for a consumer [`Self::forget_blob_url`]
+    /// governs (a shared worker's script): still only a URL in
+    /// `requester`'s partition, but one the IO thread revoked after the
+    /// request reached the UI thread is still there.
     pub fn load_blob_url_ui_ordered(
         &self,
         request: &ResourceRequest,
         requester: &BlobPartition,
-    ) -> LoadResult {
+        client: impl UrlLoaderClient + 'static,
+    ) -> LoadHandle {
+        self.start_blob_url_load(request, Some(requester), false, Box::new(client))
+    }
+
+    fn start_blob_url_load(
+        &self,
+        request: &ResourceRequest,
+        requester: Option<&BlobPartition>,
+        check_revoked: bool,
+        mut client: Box<dyn UrlLoaderClient>,
+    ) -> LoadHandle {
         let start = ipc::TimeTicks::now();
-        self.blob_urls
-            .load_ui_ordered(request, requester)
-            .map(|mut response| {
-                response.head.timing = Some(url_loader::local_timing(start));
-                response
-            })
+        let opened = self
+            .blob_urls
+            .open(request, requester, check_revoked)
+            .map(|mut opened| {
+                opened.head.timing = Some(url_loader::local_timing(start));
+                opened
+            });
+        let url = request.url.clone();
+        let task = self.runtime_handle.spawn(async move {
+            let status = match opened {
+                Ok(opened) => {
+                    let body = url_loader::Body::blob(&url, opened.body, opened.expected_len);
+                    let response = url_loader::Response {
+                        head: opened.head,
+                        body,
+                    };
+                    stream_body(response, &mut *client).await
+                }
+                Err(err) => CompletionStatus {
+                    error: Some(err),
+                    encoded_body_length: 0,
+                    completion_time: TimeTicks::now(),
+                },
+            };
+            if let Some(err) = &status.error {
+                log_failure(&url, err);
+            }
+            client.on_complete(status);
+        });
+        let state = LoadState {
+            task: Some(task.abort_handle()),
+            ..LoadState::default()
+        };
+        LoadHandle {
+            state: Arc::new(Mutex::new(state)),
+        }
     }
 }
 
@@ -1019,39 +970,9 @@ async fn run(
         },
     };
     if let Some(err) = &status.error {
-        log_failure(&request, err);
+        log_failure(&request.url, err);
     }
     client.on_complete(status);
-}
-
-/// A charge to `budget` for a body of `len` the browser is to take whole,
-/// if there is room for it.
-fn charge_whole_body(
-    url: &str,
-    len: u64,
-    budget: Option<&Arc<Budget>>,
-) -> Result<Option<Charge>, NetError> {
-    if usize::try_from(len).map_or(true, |len| len > MAX_WHOLE_BODY_BYTES) {
-        return Err(more_than_a_message(url));
-    }
-    budget
-        .map(|budget| budget.try_charge(len))
-        .transpose()
-        .map_err(|_| past_the_budget(url))
-}
-
-fn more_than_a_message(url: &str) -> NetError {
-    NetError::new(
-        NetErrorCode::InsufficientResources,
-        format!("{url}: the body is more than a message carries"),
-    )
-}
-
-fn past_the_budget(url: &str) -> NetError {
-    NetError::new(
-        NetErrorCode::InsufficientResources,
-        format!("{url}: the body is past what the browser keeps for the renderer"),
-    )
 }
 
 /// Tells `client` of `response`'s head and writes its body into the pipe
@@ -1089,6 +1010,6 @@ async fn stream_body(
     }
 }
 
-fn log_failure(request: &ResourceRequest, err: &NetError) {
-    tracing::debug!(url = %request.url, code = err.code.name(), detail = %err.detail, "load failed");
+fn log_failure(url: &str, err: &NetError) {
+    tracing::debug!(url = %url, code = err.code.name(), detail = %err.detail, "load failed");
 }

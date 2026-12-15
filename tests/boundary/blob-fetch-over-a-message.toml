@@ -1,6 +1,7 @@
-# `fetch()` of a `blob:` URL of 200 MiB: the browser would answer with the
-# whole blob in one message, more than one carries, so the fetch fails
-# before the blob is read.
+# `fetch()` of a `blob:` URL of 200 MiB that the page made in memory. Its
+# load would come by a pipe, as any body does; but registering the URL
+# puts the whole blob in the renderer's message to the browser, more than
+# one carries: the URL is never there, and the fetch fails.
 page = "blob-fetch-over-a-message.html"
 # A blob given a URL is the browser's to keep (as Chrome's blob storage,
 # which grows by 270 MiB here): its 200 MiB, and some.

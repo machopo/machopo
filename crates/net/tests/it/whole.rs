@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crossbeam_channel::unbounded;
 use ipc::data_pipe::{Consumer, Read};
-use net::{AtRedirects, LoadHandle, LoadOptions, NetworkContext, UrlLoaderClient};
+use net::{AtRedirects, BlobPartition, LoadHandle, LoadOptions, NetworkContext, UrlLoaderClient};
 use protocol::network::{
     CompletionStatus, LoadResult, NetError, NetErrorCode, RedirectInfo, ResourceRequest,
     ResourceResponse, ResponseHead,
@@ -56,6 +56,23 @@ pub(crate) fn fetch_with_redirects(
         AtRedirects::Wait,
         Whole::new(Some(Box::new(on_redirect)), Box::new(done)),
     )
+}
+
+/// Loads the `blob:` URL `request` is for, for `requester`, and gives
+/// `done` the response with all of its body, or why there is none.
+pub(crate) fn fetch_blob(
+    network: &NetworkContext,
+    request: &ResourceRequest,
+    requester: &BlobPartition,
+    done: impl FnOnce(LoadResult) + Send + 'static,
+) -> LoadHandle {
+    network.load_blob_url(request, Some(requester), whole(done))
+}
+
+/// A client that gives `done` the response with all of its body, or why
+/// there is none, for a load another way.
+pub(crate) fn whole(done: impl FnOnce(LoadResult) + Send + 'static) -> impl UrlLoaderClient {
+    Whole::new(None, Box::new(done))
 }
 
 struct Whole {

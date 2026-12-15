@@ -9,6 +9,7 @@
     reason = "tests"
 )]
 
+mod blob_loads;
 mod client;
 mod client_hints;
 mod content_encoding;
@@ -25,4 +26,3 @@ mod resend;
 mod sec_fetch;
 mod timing;
 mod whole;
-mod whole_bodies;

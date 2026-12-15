@@ -224,30 +224,16 @@ impl EventSourceManager {
     }
 
     /// Attaches the response `body_pipe` once `event_source_response_head`
-    /// accepts a `200 text/event-stream` response, registers its readable
-    /// waker, and schedules an initial drain pass. Returns a terminal
-    /// [`CompletionStatus`] immediately if `body_pipe` is `None` and
-    /// `ResourceComplete` had already arrived.
-    pub(crate) fn attach_pipe(
-        &mut self,
-        connection_id: u64,
-        body_pipe: Option<Consumer>,
-    ) -> Option<CompletionStatus> {
-        let entry = self.by_connection.get_mut(&connection_id)?;
-        if let Some(mut pipe) = body_pipe {
-            let wake = Arc::clone(&self.wake_readable);
-            pipe.watch(move || wake(connection_id));
-            entry.body_pipe = Some(pipe);
-            (self.wake_readable)(connection_id);
-            return None;
-        }
-        if let Some(status) = entry.completion.take() {
-            let request_id = entry.request_id;
-            self.by_connection.remove(&connection_id);
-            self.by_request.remove(&request_id);
-            return Some(status);
-        }
-        None
+    /// accepts a `200 text/event-stream` response, and registers its
+    /// readable waker, which schedules a drain pass at once if the pipe has
+    /// something to read (or has ended) already.
+    pub(crate) fn attach_pipe(&mut self, connection_id: u64, mut body_pipe: Consumer) {
+        let Some(entry) = self.by_connection.get_mut(&connection_id) else {
+            return;
+        };
+        let wake = Arc::clone(&self.wake_readable);
+        body_pipe.watch(move || wake(connection_id));
+        entry.body_pipe = Some(body_pipe);
     }
 
     /// Reads at most [`BYTES_PER_TASK`] bytes from `connection_id`'s pipe (or
@@ -534,7 +520,7 @@ mod tests {
         producer.try_write(bytes::Bytes::from(payload)).unwrap();
         drop(producer);
 
-        assert!(h.mgr.borrow_mut().attach_pipe(1, Some(consumer)).is_none());
+        h.mgr.borrow_mut().attach_pipe(1, consumer);
         // `ResourceComplete` arriving early defers until the pipe is fully drained.
         assert!(h.mgr.borrow_mut().on_complete(100, ok_status()).is_none());
 
@@ -574,7 +560,7 @@ mod tests {
             .handle_command(connect_cmd(1, Some(7), ""));
         let _ = h.rx.try_recv().unwrap();
         let (_producer, consumer) = ipc::data_pipe::create(1024);
-        assert!(h.mgr.borrow_mut().attach_pipe(1, Some(consumer)).is_none());
+        h.mgr.borrow_mut().attach_pipe(1, consumer);
 
         let err_status = CompletionStatus {
             error: Some(NetError::new(NetErrorCode::ConnectionReset, "reset")),

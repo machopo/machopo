@@ -4832,8 +4832,7 @@ impl ActiveRoot<'_> {
         &mut self,
         request_id: u64,
         head: Box<protocol::network::ResponseHead>,
-        body: protocol::BigBuffer,
-        body_pipe: Option<ipc::data_pipe::Consumer>,
+        body_pipe: ipc::data_pipe::Consumer,
     ) {
         let Some(sent) = self
             .engine
@@ -4855,7 +4854,17 @@ impl ActiveRoot<'_> {
             }
             let record_for_devtools = self.root.network_agent.enabled();
             let is_null_body = matches!(head.status, 101 | 103 | 204 | 205 | 304);
-            let fetched = if !is_null_body && let Some(body_pipe) = body_pipe {
+            let fetched = if is_null_body {
+                let fetched = crate::loader::fetched_response_from_head(
+                    &head,
+                    dom_api::FetchedResponseBody::Inline(std::sync::Arc::from(&[][..])),
+                );
+                self.thread.inline_fetch_heads.borrow_mut().insert(
+                    request_id,
+                    record_for_devtools.then_some((head, protocol::BigBuffer::default())),
+                );
+                fetched
+            } else {
                 if sent.keepalive {
                     self.thread
                         .keepalive_fetches
@@ -4880,21 +4889,6 @@ impl ActiveRoot<'_> {
                     record_for_devtools,
                 );
                 fetched
-            } else {
-                let inline = if is_null_body {
-                    std::sync::Arc::from(&[][..])
-                } else {
-                    std::sync::Arc::from(&body[..])
-                };
-                let fetched = crate::loader::fetched_response_from_head(
-                    &head,
-                    dom_api::FetchedResponseBody::Inline(inline),
-                );
-                self.thread
-                    .inline_fetch_heads
-                    .borrow_mut()
-                    .insert(request_id, record_for_devtools.then_some((head, body)));
-                fetched
             };
             if let Some(engine) = self.engine.as_mut() {
                 engine.fetch_response(sent.fetch, Ok(fetched));
@@ -4909,7 +4903,7 @@ impl ActiveRoot<'_> {
             ActiveXhrStream {
                 fetch_id: sent.fetch,
                 head,
-                body_pipe,
+                body_pipe: Some(body_pipe),
                 completion: None,
                 devtools_bytes: Vec::new(),
                 record_for_devtools,
@@ -4917,18 +4911,6 @@ impl ActiveRoot<'_> {
         );
         if let Some(engine) = self.engine.as_mut() {
             engine.xhr_response_head(sent.fetch, xhr_head);
-        }
-        let still_active = self.thread.xhr_streams.borrow().contains_key(&request_id);
-        if !body.is_empty() && still_active {
-            let chunk = body.into_bytes();
-            if record_for_devtools
-                && let Some(stream) = self.thread.xhr_streams.borrow_mut().get_mut(&request_id)
-            {
-                stream.devtools_bytes.push(chunk.clone());
-            }
-            if let Some(engine) = self.engine.as_mut() {
-                engine.xhr_response_chunk(sent.fetch, &chunk);
-            }
         }
         self.read_xhr_stream(request_id);
         self.send_harness_results();

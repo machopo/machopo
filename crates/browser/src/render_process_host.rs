@@ -989,14 +989,6 @@ pub(crate) fn resolve_worker_embedder_policy(
 }
 
 impl WorkerScriptCheck {
-    /// The main script's `result`, as [`check_head`](Self::check_head)
-    /// finds its head.
-    fn check(&self, result: LoadResult) -> LoadResult {
-        let response = result?;
-        self.check_head(&response.head)?;
-        Ok(response)
-    }
-
     /// The main script's response, `head`, refused if the worker has no
     /// embedder policy compatible with cross-origin isolation where its
     /// owner has (HTML's "check a global object's embedder policy";
@@ -3083,8 +3075,7 @@ impl LoadKey {
                 request_id,
                 worker,
                 head: Box::new(head),
-                body: protocol::BigBuffer::default(),
-                body_pipe: Some(body),
+                body_pipe: body,
                 collect,
             },
         }
@@ -3415,7 +3406,6 @@ impl IoThreadHost {
     ) {
         fetch_for_renderer(
             &self.network,
-            &self.budget.bodies,
             blob_partition,
             &self.file_access,
             &self.to_renderer,
@@ -3652,7 +3642,6 @@ impl IoThreadHost {
                         self.workers.insert(token, known);
                         fetch_for_renderer(
                             &self.network,
-                            &self.budget.bodies,
                             &created.creator_blob_partition,
                             &self.file_access,
                             &self.to_renderer,
@@ -4082,7 +4071,7 @@ impl IoThreadHost {
     ) {
         let streaming = request.stream_response;
         let reply_error = |err: NetError| {
-            answer_at_once(load.responder(&self.to_renderer), load, streaming, Err(err));
+            answer_at_once(load.responder(&self.to_renderer), load, streaming, err);
         };
         if request.body.is_some() && request.body_parts.is_some() {
             reply_error(NetError::new(NetErrorCode::AccessDenied, request.url));
@@ -4627,69 +4616,37 @@ impl UrlLoaderClient for ResourceClient {
     }
 }
 
-/// Answers load `load`, which `responder` answers, at once with `result`:
-/// a streaming one's as its response's head and how it ended, any other's
-/// all at once.
+/// Answers load `load`, which `responder` answers, at once with `error`:
+/// a streaming one's as how it ended, any other's as its one answer.
 fn answer_at_once(
     responder: Responder<RendererSender>,
     load: LoadKey,
     streaming: bool,
-    result: LoadResult,
+    error: NetError,
 ) {
-    let LoadKey::Resource { worker, .. } = load else {
-        responder.respond(|_| load.answer(Vec::new(), result));
-        return;
-    };
-    if !streaming {
-        responder.respond(|_| load.answer(Vec::new(), result));
-        return;
-    }
-    let completion_time = ipc::TimeTicks::now();
-    let (responder, status) = match result {
-        Ok(response) => {
-            let head = responder.send_part(|request_id| RendererMsg::ResourceResponseHead {
-                request_id,
-                worker,
-                head: Box::new(response.head),
-                body: response.body,
-                body_pipe: None,
-                collect: false,
-            });
-            // Refused, the load failed (and the renderer was told); or the
-            // renderer has gone.
-            let Ok(responder) = head else {
-                return;
-            };
-            let status = CompletionStatus {
-                error: None,
-                encoded_body_length: response.encoded_body_length,
-                completion_time,
-            };
-            (responder, status)
-        }
-        Err(error) => {
-            let status = CompletionStatus {
-                error: Some(error),
-                encoded_body_length: 0,
-                completion_time,
-            };
-            (responder, status)
+    let worker = match load {
+        LoadKey::Resource { worker, .. } if streaming => worker,
+        _ => {
+            responder.respond(|_| load.answer(Vec::new(), Err(error)));
+            return;
         }
     };
     responder.respond(|request_id| RendererMsg::ResourceComplete {
         request_id,
         worker,
-        status,
+        status: CompletionStatus {
+            error: Some(error),
+            encoded_body_length: 0,
+            completion_time: ipc::TimeTicks::now(),
+        },
     });
 }
 
 #[allow(clippy::too_many_arguments)]
 /// Starts `load`, `request` of the renderer's, answered through
-/// `to_renderer`; a body taken whole is charged to `bodies` until it is
-/// sent.
+/// `to_renderer`.
 fn fetch_for_renderer(
     network: &NetworkContext,
-    bodies: &Arc<base::budget::Budget>,
     blob_partition: &BlobPartition,
     file_access: &AtomicBool,
     to_renderer: &RendererSender,
@@ -4699,93 +4656,14 @@ fn fetch_for_renderer(
     options: net::LoadOptions,
     script_check: Option<WorkerScriptCheck>,
 ) {
-    let streaming = match load {
-        LoadKey::Resource { worker, request_id }
-            if request.stream_response && script_check.is_none() =>
-        {
-            Some((worker, request_id))
-        }
-        _ => None,
-    };
+    let streaming = matches!(load, LoadKey::Resource { .. })
+        && request.stream_response
+        && script_check.is_none();
     let responder = load.responder(to_renderer);
     if is_file_url(&request.url) && !file_access.load(Ordering::Relaxed) {
         tracing::warn!(url = %request.url, "renderer may not read local files");
-        let err = Err(NetError::new(NetErrorCode::AccessDenied, request.url));
-        answer_at_once(responder, load, streaming.is_some(), err);
-        return;
-    }
-    // A blob URL's blob, as it is now: answered at once, so a revoke after
-    // the request doesn't reach it.
-    if is_blob_url(&request.url) {
-        if let Some((worker, _)) = streaming {
-            match network.open_blob_url(&request, Some(blob_partition)) {
-                Err(err) => answer_at_once(responder, load, true, Err(err)),
-                Ok(opened) => match opened.body {
-                    net::StreamingBlobBody::Bytes(bytes) => answer_at_once(
-                        responder,
-                        load,
-                        true,
-                        Ok(protocol::network::ResourceResponse {
-                            head: opened.head,
-                            encoded_body_length: 0,
-                            body: bytes.into(),
-                        }),
-                    ),
-                    net::StreamingBlobBody::Pipe(consumer) => {
-                        let (producer, out_consumer) =
-                            ipc::data_pipe::create(protocol::blob::BLOB_PIPE_CAPACITY_BYTES);
-                        let head =
-                            responder.send_part(|request_id| RendererMsg::ResourceResponseHead {
-                                request_id,
-                                worker,
-                                head: Box::new(opened.head),
-                                body: protocol::BigBuffer::default(),
-                                body_pipe: Some(out_consumer),
-                                collect: false,
-                            });
-                        // Refused (the renderer told the load failed), or
-                        // the renderer has gone: nothing to relay to.
-                        let Ok(responder) = head else {
-                            return;
-                        };
-                        let url = request.url;
-                        let expected_len = opened.expected_len;
-                        // A relay the runtime drops unfinished drops its
-                        // responder, which tells the renderer.
-                        drop(network.runtime_handle().spawn(async move {
-                            let error = net::relay_consumer_exact(consumer, producer, expected_len)
-                                .await
-                                .err()
-                                .map(|err| {
-                                    NetError::new(NetErrorCode::Failed, format!("{url}: {err}"))
-                                });
-                            responder.respond(|request_id| RendererMsg::ResourceComplete {
-                                request_id,
-                                worker,
-                                status: CompletionStatus {
-                                    error,
-                                    encoded_body_length: 0,
-                                    completion_time: ipc::TimeTicks::now(),
-                                },
-                            });
-                        }));
-                    }
-                },
-            }
-        } else {
-            network.load_blob_url_async(
-                &request,
-                Some(blob_partition),
-                Some(bodies),
-                move |result| {
-                    let result = match &script_check {
-                        Some(check) => check.check(result),
-                        None => result,
-                    };
-                    responder.respond(|_| load.answer(Vec::new(), result));
-                },
-            );
-        }
+        let err = NetError::new(NetErrorCode::AccessDenied, request.url);
+        answer_at_once(responder, load, streaming, err);
         return;
     }
     // In before the load starts, so one over at once (or one `net` lets go
@@ -4807,37 +4685,35 @@ fn fetch_for_renderer(
         loads: loads.clone(),
         load,
     };
-    let handle = if streaming.is_some() {
+    let (client, redirects) = if streaming {
         let redirects = if request.event_source.is_some() {
             AtRedirects::Follow
         } else {
             AtRedirects::Wait
         };
-        network.load_with_options(
-            request,
-            options,
-            redirects,
-            ResourceClient::new(callbacks, false),
-        )
+        (ResourceClient::new(callbacks, false), redirects)
     } else {
         match load {
             // A sync load's redirects its client follows.
-            LoadKey::Resource { .. } | LoadKey::SyncResource(_) => network.load_with_options(
-                request,
-                options,
-                AtRedirects::Wait,
-                ResourceClient::new(callbacks, true),
-            ),
+            LoadKey::Resource { .. } | LoadKey::SyncResource(_) => {
+                (ResourceClient::new(callbacks, true), AtRedirects::Wait)
+            }
             // A worker's script's `net` follows: its thread waits for
             // nothing but its script (Chromium's `WorkerScriptFetcher`
             // follows them in the browser).
-            LoadKey::WorkerScript { .. } => network.load_with_options(
-                request,
-                options,
-                AtRedirects::Follow,
+            LoadKey::WorkerScript { .. } => (
                 ResourceClient::for_worker_script(callbacks, script_check),
+                AtRedirects::Follow,
             ),
         }
+    };
+    // A blob URL's blob, as it is now: looked up at once, so a revoke after
+    // the request doesn't reach it (Chromium's `BlobURLLoader`, a loader as
+    // any other scheme's).
+    let handle = if is_blob_url(&request.url) {
+        network.load_blob_url(&request, Some(blob_partition), client)
+    } else {
+        network.load_with_options(request, options, redirects, client)
     };
     // Still in: its handle, to follow and to cancel it by. Over already:
     // the handle goes with nothing to do.
@@ -5167,9 +5043,10 @@ pub(crate) mod tests {
                 embedder_policy: Arc::new(OnceLock::new()),
                 referrer_policy: Arc::new(OnceLock::new()),
             };
+            let head = response(url, coep).expect("a response").head;
             check
-                .check(response(url, coep))
-                .map(|_| *check.embedder_policy.get().expect("kept"))
+                .check_head(&head)
+                .map(|()| *check.embedder_policy.get().expect("kept"))
                 .map_err(|error| error.blocked_by_response)
         };
         let checked = |owner, url: &str, coep| checked_by(owner, None, url, coep);
@@ -5720,9 +5597,8 @@ pub(crate) mod tests {
     }
 
     /// What the renderer has the browser keep is charged to it: a blob it
-    /// registers, one it sends whole in a message, a body taken whole for
-    /// it until it is sent (a `blob:` URL's; a subresource's, a sync
-    /// XHR's and a worker's script's come by their pipes, which aren't).
+    /// registers, one it sends whole in a message. (A body comes by its
+    /// pipe, a `blob:` URL's too: the browser keeps none of it.)
     #[test]
     fn what_a_renderer_has_kept_is_charged_to_it() {
         use protocol::blob::{BlobDataWire, BlobHostRequest, BlobPartWire, SerializedBlob};
@@ -5748,36 +5624,6 @@ pub(crate) mod tests {
         assert_eq!(budget.blobs.used(), 5 + size as u64);
         drop(resolved);
         assert_eq!(budget.blobs.used(), 5);
-
-        // A `blob:` URL's body the browser collects from the blob's pipe
-        // (the blob the renderer registered).
-        let url = "blob:https://a.example/kept";
-        host.on_message(routed(RendererHostMsg::RegisterBlobUrl {
-            worker: None,
-            loader: 1,
-            url: url.to_owned(),
-            mime_type: "text/plain".to_owned(),
-            data: protocol::blob::BlobUrlData::Blob {
-                id: protocol::blob::WireBlobId::Client(1),
-                offset: 0,
-                len: 5,
-            },
-        }));
-        host.fetch(
-            LoadKey::Resource {
-                worker: None,
-                request_id: 3,
-            },
-            &a_example_partition(),
-            ResourceRequest::new(url, RequestDestination::Script),
-            net::LoadOptions::default(),
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while budget.bodies.peak() < 5 || budget.bodies.used() > 0 {
-            assert!(std::time::Instant::now() < deadline, "{:?}", budget.bodies);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert_eq!(budget.bodies.peak(), 5);
         assert!(forwarded.try_recv().is_err());
     }
 
@@ -6704,7 +6550,7 @@ pub(crate) mod tests {
     fn blob_loads_in(host: &IoThreadHost, partition: &BlobPartition, url: &str) -> bool {
         let request = ResourceRequest::new(url, RequestDestination::Empty);
         host.network
-            .load_blob_url(&request, Some(partition))
+            .read_blob_url(&request, Some(partition))
             .is_ok()
     }
 
@@ -6760,7 +6606,6 @@ pub(crate) mod tests {
             let partition = a_example_partition();
             fetch_for_renderer(
                 &host.network,
-                &host.budget.bodies,
                 &partition,
                 &host.file_access,
                 &host.to_renderer,
@@ -6968,8 +6813,7 @@ pub(crate) mod tests {
             request_id,
             worker: None,
             head: Box::new(redirect.response),
-            body: protocol::BigBuffer::from_static(b"ab"),
-            body_pipe: Some(body_pipe),
+            body_pipe,
             collect: true,
         }
     }
@@ -7082,10 +6926,11 @@ pub(crate) mod tests {
         assert!(lock_loads(&loads).is_empty());
     }
 
-    /// A subresource's body comes by its pipe, a short one too: the
-    /// browser keeps no more of it than the pipe holds (which, as for a
-    /// streaming load, isn't charged), and the renderer's thread is handed
-    /// it whole. A load with no response is handed its failure.
+    /// A subresource's body comes by its pipe, a short one too, a `blob:`
+    /// URL's too (its blob in memory, or in the blob storage): the browser
+    /// keeps no more of it than the pipe holds, and the renderer's thread
+    /// is handed it whole. A load with no response (a `blob:` URL that
+    /// isn't there, or is another partition's) is handed its failure.
     #[test]
     fn a_body_comes_by_its_pipe_and_is_handed_over_whole() {
         use net::test_server::{Route, TestServer};
@@ -7104,11 +6949,28 @@ pub(crate) mod tests {
             ),
         ]))
         .unwrap();
-        let (host, _forwarded, renderer) = io_thread_host();
+        let (mut host, _forwarded, renderer) = io_thread_host();
+        let stored = stored_blob_url_of(&mut host, "stored", b"stored");
         for (request_id, url, body) in [
             (1, server.url("/long"), Some(long.as_slice())),
             (2, server.url("/short"), Some(b"short".as_slice())),
             (3, refused_url(), None),
+            (4, blob_url_of(&host, "long", &long), Some(long.as_slice())),
+            (5, stored, Some(b"stored".as_slice())),
+            (6, "blob:https://a.example/none".to_owned(), None),
+            (
+                7,
+                blob_url_in(
+                    &host,
+                    &BlobPartition::StorageKey(site::StorageKey::first_party(
+                        &url::Url::parse("https://b.example/").unwrap().origin(),
+                    )),
+                    "b.example",
+                    "theirs",
+                    b"theirs",
+                ),
+                None,
+            ),
         ] {
             host.fetch(
                 LoadKey::Resource {
@@ -7151,7 +7013,6 @@ pub(crate) mod tests {
                 _ => panic!("{url}: {result:?}"),
             }
         }
-        assert_eq!(host.budget.bodies.peak(), 0);
         assert!(lock_loads(&host.loads).is_empty());
     }
 
@@ -7183,6 +7044,12 @@ pub(crate) mod tests {
             (2, server.url("/short"), Some(b"short".as_slice()), 0),
             (3, refused_url(), None, 0),
             (4, server.url("/gone"), None, 1),
+            (
+                5,
+                blob_url_of(&host, "long", &long),
+                Some(long.as_slice()),
+                0,
+            ),
         ] {
             renderer.expect_reply_for_testing(request_id);
             host.fetch(
@@ -7224,7 +7091,6 @@ pub(crate) mod tests {
             let queued = renderer.drain_browser_messages_for_testing();
             assert!(queued.is_empty(), "{url}: {queued:?}");
         }
-        assert_eq!(host.budget.bodies.peak(), 0);
         assert!(lock_loads(&host.loads).is_empty());
     }
 
@@ -7263,6 +7129,12 @@ pub(crate) mod tests {
             ),
             (2, server.url("/w.js"), Coep::RequireCorp, refused),
             (3, refused_url(), Coep::UnsafeNone, Err(None)),
+            (
+                4,
+                blob_url_of(&host, "w.js", &long),
+                Coep::UnsafeNone,
+                Ok(long.as_slice()),
+            ),
         ] {
             let worker = dedicated(u8::try_from(request_id).unwrap());
             renderer.add_worker_for_testing(WorkerToken::Dedicated(worker));
@@ -7280,7 +7152,6 @@ pub(crate) mod tests {
             };
             fetch_for_renderer(
                 &host.network,
-                &host.budget.bodies,
                 &a_example_partition(),
                 &host.file_access,
                 &host.to_renderer,
@@ -7330,7 +7201,6 @@ pub(crate) mod tests {
             let queued = renderer.drain_browser_messages_for_testing();
             assert!(queued.is_empty(), "{url}: {queued:?}");
         }
-        assert_eq!(host.budget.bodies.peak(), 0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !lock_loads(&host.loads).is_empty() {
             assert!(std::time::Instant::now() < deadline, "a load was left");
@@ -7351,6 +7221,60 @@ pub(crate) mod tests {
         assert!(lock_loads(&loads)[&load].follow_when_started);
     }
 
+    /// A `blob:` URL of a blob in memory, `body`, that a.example's
+    /// documents may load.
+    fn blob_url_of(host: &IoThreadHost, name: &str, body: &[u8]) -> String {
+        blob_url_in(host, &a_example_partition(), "a.example", name, body)
+    }
+
+    /// [`blob_url_of`] in `partition`, of `site`.
+    fn blob_url_in(
+        host: &IoThreadHost,
+        partition: &BlobPartition,
+        site: &str,
+        name: &str,
+        body: &[u8],
+    ) -> String {
+        let url = format!("blob:https://{site}/{name}");
+        host.network
+            .register_blob_url(
+                1,
+                None,
+                partition.clone(),
+                &url,
+                "text/javascript".to_owned(),
+                bytes::Bytes::copy_from_slice(body),
+                net::policy_container::PolicyContainer::default(),
+            )
+            .unwrap();
+        url
+    }
+
+    /// A `blob:` URL of a blob in the blob storage, `body`, as a document
+    /// of a.example registers one it made.
+    fn stored_blob_url_of(host: &mut IoThreadHost, name: &str, body: &[u8]) -> String {
+        use protocol::blob::{BlobHostRequest, BlobPartWire, BlobUrlData, WireBlobId};
+
+        let client_id = 1 + u64::from(name.bytes().fold(0_u8, u8::wrapping_add));
+        host.on_message(routed(RendererHostMsg::Blob(BlobHostRequest::Register {
+            client_id,
+            parts: vec![BlobPartWire::Data(protocol::BigBuffer::from(body.to_vec()))],
+        })));
+        let url = format!("blob:https://a.example/{name}");
+        host.on_message(routed(RendererHostMsg::RegisterBlobUrl {
+            worker: None,
+            loader: 1,
+            url: url.clone(),
+            mime_type: "text/javascript".to_owned(),
+            data: BlobUrlData::Blob {
+                id: WireBlobId::Client(client_id),
+                offset: 0,
+                len: u64::try_from(body.len()).unwrap(),
+            },
+        }));
+        url
+    }
+
     /// A URL on a port nothing listens on: its loads have no response.
     fn refused_url() -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7358,8 +7282,8 @@ pub(crate) mod tests {
     }
 
     /// A streaming load's head and pipe go on to the thread that asked,
-    /// which reads the body itself, and then its end; one with no response
-    /// is told only how it ended.
+    /// which reads the body itself, and then its end, a `blob:` URL's too;
+    /// one with no response is told only how it ended.
     #[test]
     fn a_streaming_load_is_told_as_it_goes() {
         use net::test_server::{Route, TestServer};
@@ -7370,9 +7294,12 @@ pub(crate) mod tests {
         )]))
         .unwrap();
         let (host, _forwarded, renderer) = io_thread_host();
-        for (request_id, url, responds) in
-            [(1, server.url("/body"), true), (2, refused_url(), false)]
-        {
+        for (request_id, url, responds) in [
+            (1, server.url("/body"), true),
+            (2, refused_url(), false),
+            (3, blob_url_of(&host, "body", b"body"), true),
+            (4, "blob:https://a.example/none".to_owned(), false),
+        ] {
             let mut request = ResourceRequest::new(url.clone(), RequestDestination::Empty);
             request.stream_response = true;
             host.fetch(
@@ -7404,11 +7331,7 @@ pub(crate) mod tests {
                         [
                             (
                                 None,
-                                RendererMsg::ResourceResponseHead {
-                                    collect: false,
-                                    body_pipe: Some(_),
-                                    ..
-                                }
+                                RendererMsg::ResourceResponseHead { collect: false, .. }
                             ),
                             (
                                 None,
@@ -7861,7 +7784,7 @@ pub(crate) mod tests {
         );
         assert!(
             network
-                .load_blob_url(&request, Some(&a_example_partition()))
+                .read_blob_url(&request, Some(&a_example_partition()))
                 .is_err()
         );
         assert!(matches!(
@@ -8046,13 +7969,20 @@ pub(crate) mod tests {
             data_part
         );
         assert!(host.workers[&nested_blob_token].opaque);
-        assert!(
-            host.workers[&nested_blob_token]
-                .embedder_policy
-                .get()
-                .is_some(),
-            "nested blob worker loaded from parent data: worker's opaque store"
-        );
+        // Its script, from `data_w`'s opaque store, sets its policy as its
+        // head comes from `net`'s thread.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while host.workers[&nested_blob_token]
+            .embedder_policy
+            .get()
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "nested blob worker loaded from parent data: worker's opaque store"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         // Sibling `data:` worker cannot read `data_w`'s blob URL.
         let sibling_data = dedicated(15);
         let sibling_part = BlobPartition::Opaque {
@@ -8501,7 +8431,7 @@ pub(crate) mod tests {
             );
         }
         // Same-StorageKey cross-renderer blob is readable (and kept intact).
-        let read_theirs = host.network.load_blob_url(
+        let read_theirs = host.network.read_blob_url(
             &ResourceRequest::new("blob:https://a.example/theirs", RequestDestination::Empty),
             Some(&same_key),
         );

@@ -129,8 +129,6 @@ pub(crate) enum HeldCommit {
     Response,
     /// Its load failed without a response, as `end` says: its error page.
     Failed,
-    /// A blob URL's blob, whole, or how getting it failed.
-    Blob(Box<protocol::network::LoadResult>),
     /// A document of the browser's own (`about:blank`, `about:srcdoc`).
     Page(
         Box<crate::render_process_host::CommittedDocument>,

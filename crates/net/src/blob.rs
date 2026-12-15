@@ -289,18 +289,6 @@ impl BlobUrlRegistry {
         self.load_inner(request, requester, true)
     }
 
-    /// Loads `request` within `requester`'s partition using UI-thread revoke
-    /// ordering (`forget` removes the entry on the UI thread strictly after
-    /// earlier messages such as `ConnectSharedWorker`, so an IO-thread
-    /// `revoke` sent after `new SharedWorker(blobUrl)` does not race ahead).
-    pub(crate) fn load_ui_ordered(
-        &self,
-        request: &ResourceRequest,
-        requester: &BlobPartition,
-    ) -> LoadResult {
-        self.load_inner(request, Some(requester), false)
-    }
-
     pub(crate) fn open(
         &self,
         request: &ResourceRequest,

@@ -20,7 +20,6 @@ use base::sequence_manager::{QueuePriority, SequenceManager, Spec};
 use compositor::{CompositorReceiver, CompositorSender, ToMainThread};
 use dom_api::{DevToolsInterrupter, DevToolsQueued, PlatformTaskPriority};
 use ipc::data_pipe::Consumer;
-use protocol::BigBuffer;
 use protocol::control_channel::{ChannelLink, SendError, send_over, to_renderer};
 use protocol::message_name::Named;
 use protocol::network::ResponseHead;
@@ -1186,7 +1185,6 @@ impl RendererSender {
                 request_id,
                 worker,
                 head,
-                body,
                 body_pipe,
                 collect: true,
             } => Ok(Self::collect(
@@ -1194,7 +1192,6 @@ impl RendererSender {
                 (worker, request_id),
                 Answer::Resource,
                 head,
-                body,
                 body_pipe,
             )),
             RendererMsg::SyncResourceResponse {
@@ -1207,8 +1204,7 @@ impl RendererSender {
                 (None, request_id),
                 Answer::Sync(redirects),
                 Box::new(response.head),
-                response.body,
-                Some(body_pipe),
+                body_pipe,
             )),
             RendererMsg::DedicatedWorkerScript {
                 request_id,
@@ -1220,8 +1216,7 @@ impl RendererSender {
                 (Some(WorkerToken::Dedicated(worker)), request_id),
                 Answer::DedicatedWorkerScript(worker),
                 Box::new(response.head),
-                response.body,
-                Some(body_pipe),
+                body_pipe,
             )),
             RendererMsg::CreateSharedWorker(mut init) if init.body_pipe.is_some() => {
                 // Set again as the start is handed over.
@@ -1232,25 +1227,24 @@ impl RendererSender {
                         "the script is being collected",
                     )),
                 );
-                match script {
-                    Ok(response) => {
+                match (script, init.body_pipe.take()) {
+                    (Ok(response), Some(pipe)) => {
                         let load = (
                             Some(WorkerToken::Shared(init.worker)),
                             init.browser_request_id,
                         );
-                        let pipe = init.body_pipe.take();
                         Ok(Self::collect(
                             scheduler,
                             load,
                             Answer::SharedWorker(init),
                             Box::new(response.head),
-                            response.body,
                             pipe,
                         ))
                     }
                     // A failure has no body to collect.
-                    Err(error) => {
-                        init.result = Err(error);
+                    (script, pipe) => {
+                        init.result = script;
+                        init.body_pipe = pipe;
                         Err(RendererMsg::CreateSharedWorker(init))
                     }
                 }
@@ -1283,8 +1277,7 @@ impl RendererSender {
         load: LoadId,
         answer: Answer,
         head: Box<ResponseHead>,
-        first: BigBuffer,
-        pipe: Option<Consumer>,
+        pipe: Consumer,
     ) -> Option<RendererMsg> {
         // Not the scheduler itself: the pipe, which the collector keeps,
         // keeps what it calls.
@@ -1301,7 +1294,7 @@ impl RendererSender {
         };
         scheduler
             .bodies
-            .start(load, answer, head, first, pipe, on_readable)
+            .start(load, answer, head, pipe, on_readable)
     }
 
     /// [`deliver`](Self::deliver) within the process, the collector past:
@@ -1676,6 +1669,9 @@ mod tests {
         let (to_main, _to_compositor, receiver) = crate::channel();
         for (request_id, end_first) in [(1, false), (2, true)] {
             let (mut producer, consumer) = ipc::data_pipe::create(64);
+            producer
+                .try_write(bytes::Bytes::from_static(b"ab"))
+                .unwrap();
             to_main
                 .send(
                     None,
@@ -1683,8 +1679,7 @@ mod tests {
                         request_id,
                         worker: None,
                         head: crate::body_collector::tests::head(&[]),
-                        body: protocol::BigBuffer::from_static(b"ab"),
-                        body_pipe: Some(consumer),
+                        body_pipe: consumer,
                         collect: true,
                     },
                 )
@@ -1955,8 +1950,7 @@ mod tests {
                         request_id: 1,
                         worker: None,
                         head: crate::body_collector::tests::head(&[]),
-                        body: protocol::BigBuffer::from_static(b"ab"),
-                        body_pipe: Some(consumer),
+                        body_pipe: consumer,
                         collect: true,
                     },
                 )

@@ -1698,7 +1698,6 @@ fn what_each_renderer_has_kept_is_read() {
         std::env::var_os(SINGLE_PROCESS).is_none(),
         "{page}"
     );
-    assert_eq!(budget_of(&page, "bodies")["limit"], 256 << 20);
     assert_eq!(budget_of(&page, "blobs")["limit"], 256 << 20);
 
     browser

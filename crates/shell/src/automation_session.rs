@@ -73,7 +73,7 @@ use protocol::automation::{
 use protocol::control_channel::SendError;
 use protocol::devtools_network::{request_json, response_json, wall_time};
 use protocol::input::{InputEvent, KeyboardEvent, Modifiers, MouseButton, ScrollDelta};
-use protocol::network::{CompletionStatus, RequestDestination, ResourceRequest, ResourceResponse};
+use protocol::network::{CompletionStatus, RequestDestination, ResourceRequest};
 use protocol::renderer::RendererHostMsg;
 use protocol::request::{ReplyWay, RequestFailure, Responder};
 use protocol::viz::{CopyOutputRequest, CopyOutputResult, DisplayMsg, VizMsg};
@@ -2132,17 +2132,8 @@ impl AutomationSession {
                 navigation_id,
                 head,
                 ..
-            }
-            | ContentsEvent::NavigationBlobLoaded {
-                devtools_frame,
-                navigation_id,
-                result: Ok(ResourceResponse { head, .. }),
-                ..
             } => {
-                // A blob URL's has no end after it.
-                if matches!(event, ContentsEvent::NavigationResponseStarted { .. }) {
-                    self.responded.insert((tab, *navigation_id));
-                }
+                self.responded.insert((tab, *navigation_id));
                 let frame_id = devtools_frame.to_string();
                 let timestamp = head
                     .timing
@@ -2173,12 +2164,6 @@ impl AutomationSession {
                     CompletionStatus {
                         error: Some(error), ..
                     },
-                ..
-            }
-            | ContentsEvent::NavigationBlobLoaded {
-                devtools_frame,
-                navigation_id,
-                result: Err(error),
                 ..
             } if !self.responded.remove(&(tab, *navigation_id)) => {
                 let error_text = error.error_text();
@@ -2232,7 +2217,6 @@ impl AutomationSession {
                 self.responded.remove(&(tab, *navigation_id));
             }
             ContentsEvent::NavigationBodyReadable { .. }
-            | ContentsEvent::NavigationBlobLoaded { .. }
             | ContentsEvent::SharedWorkerScriptFetched { .. }
             | ContentsEvent::SharedWorkerScriptEnded { .. } => {}
         }

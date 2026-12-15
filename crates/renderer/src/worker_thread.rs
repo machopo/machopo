@@ -2572,21 +2572,15 @@ fn run_worker_loop(
                 RendererMsg::ResourceResponseHead {
                     request_id,
                     head,
-                    body,
                     body_pipe,
                     ..
                 } => {
                     let es_conn = event_sources.borrow().connection_for_request(request_id);
                     if let Some(connection_id) = es_conn {
-                        let accepted = engine.event_source_response_head(connection_id, *head)
-                            && (body.is_empty() || engine.event_source_chunk(connection_id, &body));
-                        if accepted {
-                            let completed = event_sources
+                        if engine.event_source_response_head(connection_id, *head) {
+                            event_sources
                                 .borrow_mut()
                                 .attach_pipe(connection_id, body_pipe);
-                            if let Some(status) = completed {
-                                engine.event_source_complete(connection_id, status.error);
-                            }
                         }
                         continue;
                     }
@@ -2597,7 +2591,12 @@ fn run_worker_loop(
                     if !entry.is_xhr {
                         fetches.borrow_mut().remove(&request_id);
                         let is_null_body = matches!(head.status, 101 | 103 | 204 | 205 | 304);
-                        let fetched = if !is_null_body && let Some(body_pipe) = body_pipe {
+                        let fetched = if is_null_body {
+                            crate::loader::fetched_response_from_head(
+                                &head,
+                                dom_api::FetchedResponseBody::Inline(std::sync::Arc::from(&[][..])),
+                            )
+                        } else {
                             if entry.keepalive {
                                 keepalive_fetches.borrow_mut().insert(request_id, entry.id);
                             }
@@ -2613,16 +2612,6 @@ fn run_worker_loop(
                                 false,
                             );
                             fetched
-                        } else {
-                            let inline = if is_null_body {
-                                std::sync::Arc::from(&[][..])
-                            } else {
-                                std::sync::Arc::from(&body[..])
-                            };
-                            crate::loader::fetched_response_from_head(
-                                &head,
-                                dom_api::FetchedResponseBody::Inline(inline),
-                            )
                         };
                         engine.fetch_response(entry.id, Ok(fetched));
                         continue;
@@ -2633,15 +2622,11 @@ fn run_worker_loop(
                         request_id,
                         WorkerXhrStream {
                             fetch_id,
-                            body_pipe,
+                            body_pipe: Some(body_pipe),
                             completion: None,
                         },
                     );
                     engine.xhr_response_head(fetch_id, xhr_head);
-                    let still_active = xhr_streams.borrow().contains_key(&request_id);
-                    if !body.is_empty() && still_active {
-                        engine.xhr_response_chunk(fetch_id, &body);
-                    }
                     read_worker_xhr_stream(engine, tasks, fetches, xhr_streams, request_id);
                 }
                 RendererMsg::ResourceComplete {

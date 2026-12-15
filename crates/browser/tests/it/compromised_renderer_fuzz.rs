@@ -229,7 +229,7 @@ fn messages_made_reach_what_takes_the_pages_loader() {
     let page = page();
     let loads = |url: &str| {
         let request = ResourceRequest::new(url, RequestDestination::Document);
-        partition.network().load_blob_url(&request, None).is_ok()
+        partition.network().read_blob_url(&request, None).is_ok()
     };
     let mut registered = 0;
     for seed in 0..1000 {

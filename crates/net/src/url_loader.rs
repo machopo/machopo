@@ -14,6 +14,8 @@ use protocol::network::{
 use url::Url;
 
 use crate::Redirects;
+use crate::blob::StreamingBlobBody;
+use crate::blob_source::BlobSourceBody;
 use crate::cors::Cors;
 use crate::file::FileBody;
 use crate::http::{HttpBody, HttpTransport, RawResponse};
@@ -57,6 +59,8 @@ enum Source {
     /// Boxed: much bigger than the others, and one per load.
     Http(Box<HttpBody>),
     File(FileBody),
+    /// A `blob:` URL's blob in the browser's blob storage, and its URL.
+    Blob(BlobSourceBody, String),
 }
 
 impl Body {
@@ -73,6 +77,18 @@ impl Body {
             ahead: None,
             source: Source::File(file),
             discarded: false,
+        }
+    }
+
+    /// A `blob:` URL's (`url`'s) body: its blob's bytes, `len` of them.
+    pub(crate) fn blob(url: &str, body: StreamingBlobBody, len: u64) -> Self {
+        match body {
+            StreamingBlobBody::Bytes(bytes) => Self::whole(bytes),
+            StreamingBlobBody::Pipe(consumer) => Self {
+                ahead: None,
+                source: Source::Blob(BlobSourceBody::new(consumer, len), url.to_owned()),
+                discarded: false,
+            },
         }
     }
 
@@ -107,7 +123,7 @@ impl Body {
     pub(crate) fn encoded_length(&self) -> u64 {
         match &self.source {
             Source::Http(body) => body.encoded_length(),
-            Source::Over | Source::File(_) => 0,
+            Source::Over | Source::File(_) | Source::Blob(..) => 0,
         }
     }
 
@@ -133,6 +149,10 @@ impl Body {
             Source::Over => Ok(None),
             Source::Http(body) => body.next().await,
             Source::File(body) => body.next().await,
+            Source::Blob(body, url) => body
+                .next()
+                .await
+                .map_err(|err| NetError::new(NetErrorCode::Failed, format!("{url}: {err}"))),
         }
     }
 }

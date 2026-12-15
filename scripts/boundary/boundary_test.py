@@ -194,18 +194,16 @@ class Results(unittest.TestCase):
     def test_a_budget_past_its_limit_is_tagged(self):
         reading = {"renderers": [
             {"rendererId": 1, "ended": False, "budgets": [
-                {"name": "bodies", "used": 0, "peak": 11, "limit": 10},
-                {"name": "blobs", "used": 3, "peak": 10, "limit": 10}]},
-            {"rendererId": 2, "ended": False, "budgets": [{"name": "blobs", "used": 0, "peak": 0, "limit": 10}]},
+                {"name": "blobs", "used": 3, "peak": 11, "limit": 10}]},
+            {"rendererId": 2, "ended": False, "budgets": [{"name": "blobs", "used": 0, "peak": 10, "limit": 10}]},
         ]}
-        self.assertEqual(suite.budgets_over(reading), {"budget:bodies:over"})
+        self.assertEqual(suite.budgets_over(reading), {"budget:blobs:over"})
         self.assertEqual(suite.budgets_over({"renderers": []}), set())
         self.assertTrue(all(suite.TAG.fullmatch(tag) for tag in suite.budgets_over(reading)))
 
     def test_what_an_ended_renderer_holds_is_tagged(self):
         reading = {"renderers": [
             {"rendererId": 1, "ended": True, "budgets": [
-                {"name": "bodies", "used": 0, "peak": 5, "limit": 10},
                 {"name": "blobs", "used": 3, "peak": 5, "limit": 10}]},
             # Not the scenario's: the blank tab's.
             {"rendererId": 3, "ended": False, "budgets": [{"name": "blobs", "used": 4, "peak": 4, "limit": 10}]},
@@ -221,9 +219,9 @@ class Results(unittest.TestCase):
 
     def test_each_renderers_budgets_are_noted(self):
         reading = {"renderers": [{"rendererId": 4, "pid": 77, "ended": False, "budgets": [
-            {"name": "bodies", "used": 0, "peak": 3 << 20, "limit": 256 << 20}]}]}
+            {"name": "blobs", "used": 0, "peak": 3 << 20, "limit": 256 << 20}]}]}
         self.assertEqual(suite.budget_notes(reading),
-                         ["renderer 4 (pid 77) kept at most: bodies 3.0 of 256 MiB"])
+                         ["renderer 4 (pid 77) kept at most: blobs 3.0 of 256 MiB"])
 
     def test_growth_is_from_the_start_to_the_peak_in_the_scenario(self):
         # The process's peak before the scenario is no part of it.

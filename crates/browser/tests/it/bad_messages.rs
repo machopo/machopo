@@ -96,7 +96,7 @@ fn blob_body(cx: &Context, url: &str) -> Option<Vec<u8>> {
     let navigation = ResourceRequest::new(url, RequestDestination::Document);
     cx.partition
         .network()
-        .load_blob_url(&navigation, None)
+        .read_blob_url(&navigation, None)
         .ok()
         .map(|response| response.body.to_vec())
 }

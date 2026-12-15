@@ -230,16 +230,6 @@ pub(crate) struct WorkerHostPool<'a> {
 }
 
 impl WorkerHostPool<'_> {
-    /// What `renderer`'s bodies taken whole are charged to.
-    pub(crate) fn bodies_budget(
-        &self,
-        renderer: RendererId,
-    ) -> Option<std::sync::Arc<base::budget::Budget>> {
-        self.hosts
-            .get(&renderer)
-            .map(|hosted| hosted.host.budget().bodies.clone())
-    }
-
     pub(crate) fn loader_params(&self, renderer: RendererId, loader: u64) -> Option<LoaderParams> {
         self.hosts
             .get(&renderer)

@@ -205,7 +205,7 @@ fn a_local_scheme_is_timed_without_a_connection_and_named() {
         .unwrap();
     let before = TimeTicks::now();
     let response = network
-        .load_blob_url(
+        .read_blob_url(
             &ResourceRequest::new(url, RequestDestination::Empty),
             Some(&partition),
         )

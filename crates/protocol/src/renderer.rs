@@ -675,9 +675,9 @@ pub struct SharedWorkerInit {
     /// The main script's response (classic or module root), which the
     /// worker's thread checks and decodes as a dedicated worker's (status,
     /// MIME type, `nosniff`; Chromium's `WorkerClassicScriptLoader`): its
-    /// head, with its body whole (a `blob:` URL's) or empty, the body in
-    /// `body_pipe`; or a failure, the body not all come. Its URL, after
-    /// redirects, is the worker's (`self.location.href`).
+    /// head, its body empty, the body in `body_pipe`; or a failure, the
+    /// body not all come. Its URL, after redirects, is the worker's
+    /// (`self.location.href`).
     #[wire_len(legacy_unbounded)]
     pub result: crate::network::LoadResult,
     /// The pipe the main script's body comes by, then
@@ -994,9 +994,9 @@ pub enum RendererMsg {
         #[wire_len(legacy_unbounded)]
         body: BigBuffer,
         /// The rest of the body, as it comes (Chromium's `response_body`,
-        /// a data pipe's consumer handle): a document that came over the
-        /// network has one, which may be over already; a page of the
-        /// browser's own, an error page or a blob's comes whole. To a
+        /// a data pipe's consumer handle): a document that `net` loaded (a
+        /// `blob:` URL's too) has one, which may be over already; a page of
+        /// the browser's own or an error page comes whole. To a
         /// renderer in a process of its own the pipe crosses with the
         /// message: its bytes go as messages of the channel's, into a pipe
         /// of that process, whose consumer is what is read here.
@@ -1167,9 +1167,8 @@ pub enum RendererMsg {
     },
     /// Response headers and body pipe for a streaming `FetchResource`
     /// (`ResourceRequest::stream_response == true`;
-    /// `URLLoaderClient::OnReceiveResponse`). `body` holds inline bytes when
-    /// no `body_pipe` is needed (e.g. a `blob:` URL); otherwise the body
-    /// streams through `body_pipe` until `Read::Done`. Followed by
+    /// `URLLoaderClient::OnReceiveResponse`): the body, a `blob:` URL's
+    /// too, streams through `body_pipe` until `Read::Done`. Followed by
     /// [`Self::ResourceComplete`].
     ///
     /// With `collect`, the start of the answer to one that doesn't stream:
@@ -1186,9 +1185,7 @@ pub enum RendererMsg {
         worker: Option<crate::WorkerToken>,
         #[wire_len(legacy_unbounded)]
         head: Box<ResponseHead>,
-        #[wire_len(legacy_unbounded)]
-        body: BigBuffer,
-        body_pipe: Option<ipc::data_pipe::Consumer>,
+        body_pipe: ipc::data_pipe::Consumer,
         /// The body is for the renderer's IO thread to collect.
         collect: bool,
     },

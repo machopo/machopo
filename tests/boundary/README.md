@@ -40,7 +40,7 @@ A run ends with a set of tags, each a way it failed; none is a pass:
 | `page:<check>` | A check the page made (below) failed, or never settled. |
 | `not-done` | The page didn't say it was done within the timeout. |
 | `unresponsive` | The page didn't answer a script at the end. |
-| `budget:<item>:over` | What machopo kept for a renderer of `<item>` (`bodies`, the bodies it takes whole for it until they are sent; `blobs`, the blobs it made) was at its most past the renderer's budget: what is charged is checked against it, so this is the accounting gone wrong. |
+| `budget:<item>:over` | What machopo kept for a renderer of `<item>` (`blobs`, the blobs it made) was at its most past the renderer's budget: what is charged is checked against it, so this is the accounting gone wrong. |
 | `budget:<item>:held` | A renderer that ended once its tab closed hadn't given all of `<item>` back 5 s after. |
 
 ## A scenario

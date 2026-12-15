@@ -69,8 +69,7 @@ use protocol::webdriver::{ErrorKind, WebDriverCommand, WebDriverError, WebDriver
 /// redirect to [`WebContents::on_navigation_redirected`], its response to
 /// [`WebContents::on_navigation_response_started`], its body's data to
 /// [`WebContents::on_navigation_body_readable`] and its end to
-/// [`WebContents::on_navigation_completed`], a blob URL's whole to
-/// [`WebContents::on_navigation_blob_loaded`]; a bad message to
+/// [`WebContents::on_navigation_completed`]; a bad message to
 /// [`WebContents::received_bad_message`]), as Chromium's IPC and its
 /// `NavigationURLLoader` post to the UI thread. A navigation's events
 /// aren't renderer messages: a renderer mustn't be able to send them.
@@ -129,19 +128,10 @@ pub enum ContentsEvent {
         navigation_id: u64,
         status: CompletionStatus,
     },
-    /// Navigation `navigation_id` of `frame` to a blob URL has its blob,
-    /// whole, or failed (`BlobURLLoaderFactory`): it commits on the UI
-    /// thread.
-    NavigationBlobLoaded {
-        frame: FrameTreeNodeId,
-        devtools_frame: DevToolsFrameToken,
-        navigation_id: u64,
-        result: LoadResult,
-    },
     /// The response of browser-owned `SharedWorker` `worker`'s main script
     /// (posted with `tab = None` so it still resolves even if the initiating
-    /// tab closed mid-fetch): its head and the pipe its body comes by, its
-    /// body whole (a `blob:` URL's), or why there is none.
+    /// tab closed mid-fetch): its head and the pipe its body comes by, or
+    /// why there is none.
     SharedWorkerScriptFetched {
         worker: protocol::SharedWorkerToken,
         result: Box<LoadResult>,
@@ -2647,15 +2637,6 @@ impl WebContents {
                         );
                     }
                 }
-                Some(HeldCommit::Blob(result)) => {
-                    self.on_navigation_blob_loaded_with(
-                        hosts,
-                        peers,
-                        frame,
-                        navigation_id,
-                        *result,
-                    );
-                }
                 Some(HeldCommit::Page(document, origin)) => {
                     if let Some(navigation) = self.frame_tree.take_navigation(frame, navigation_id)
                     {
@@ -4101,11 +4082,10 @@ impl WebContents {
             // Its frame went.
             Err(_) => return,
         }
-        // A blob URL's blob, as it is now (`BlobURLLoaderFactory`); inline
-        // blobs complete immediately while remote sources drain asynchronously.
-        if crate::render_process_host::is_blob_url(&request.url) {
-            // Its document's policy container is its maker's, as the blob
-            // is now.
+        // A blob URL's document has the policy container of what made the
+        // blob, as the blob is now.
+        let is_blob = crate::render_process_host::is_blob_url(&request.url);
+        if is_blob {
             let policy_container = self
                 .partition
                 .network()
@@ -4113,21 +4093,6 @@ impl WebContents {
             if let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) {
                 navigation.blob_policy_container = policy_container;
             }
-            let post = self.poster();
-            self.partition
-                .network()
-                // Not charged to a renderer: the browser started the
-                // navigation, and which renderer commits it isn't known yet
-                // (a frame has one navigation at a time).
-                .load_blob_url_async(&request, None, None, move |result| {
-                    post(ContentsEvent::NavigationBlobLoaded {
-                        frame,
-                        devtools_frame,
-                        navigation_id,
-                        result,
-                    });
-                });
-            return;
         }
         // Its redirects, its response and its end, to the UI thread
         // (`NavigationURLLoader` tells its `NavigationRequest`).
@@ -4151,15 +4116,23 @@ impl WebContents {
             );
             return;
         }
-        let load = self.partition.network().load_with_options(
-            request,
-            net::LoadOptions {
-                upload_body,
-                client_hints,
-            },
-            net::AtRedirects::Wait,
-            client,
-        );
+        // A blob URL's blob, as it is now: looked up at once, then loaded as
+        // a response of any other scheme (`BlobURLLoaderFactory`).
+        let load = if is_blob {
+            self.partition
+                .network()
+                .load_blob_url(&request, None, client)
+        } else {
+            self.partition.network().load_with_options(
+                request,
+                net::LoadOptions {
+                    upload_body,
+                    client_hints,
+                },
+                net::AtRedirects::Wait,
+                client,
+            )
+        };
         if let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) {
             navigation.load.set(load);
         }
@@ -5757,9 +5730,9 @@ impl WebContents {
         self.received_bad_message_from(hosts, renderer, BadMessageReason::ProcessLockMismatch);
     }
 
-    /// One of a navigation's events (its redirect, response, body's data,
-    /// end, or a blob URL's whole), on the UI thread, to the method that
-    /// takes it; any other is no navigation's, and is left.
+    /// One of a navigation's events (its redirect, response, body's data or
+    /// end), on the UI thread, to the method that takes it; any other is no
+    /// navigation's, and is left.
     pub fn on_navigation_event_with(
         &mut self,
         hosts: &mut RenderProcessHosts,
@@ -5808,12 +5781,6 @@ impl WebContents {
                 status,
                 ..
             } => self.on_navigation_completed_with(hosts, peers, frame, navigation_id, status),
-            ContentsEvent::NavigationBlobLoaded {
-                frame,
-                navigation_id,
-                result,
-                ..
-            } => self.on_navigation_blob_loaded_with(hosts, peers, frame, navigation_id, result),
             ContentsEvent::SharedWorkerScriptFetched {
                 worker,
                 result,
@@ -6215,6 +6182,7 @@ impl WebContents {
             end,
             mut opener_policy,
             initiator_policy_container,
+            blob_policy_container,
             request_referrer_policy,
             is_post,
             post_data,
@@ -6240,10 +6208,15 @@ impl WebContents {
         // `NavigationRequest` does before its throttles): its error page
         // commits in its place, the response's body let go.
         // A local scheme's document (`data:`) has its initiator's policy
-        // container, or an empty one; any other its response's, its
-        // embedder policy in a secure context alone.
-        let inherited_policy_container =
-            is_local_scheme(&head.url).then(|| initiator_policy_container.unwrap_or_default());
+        // container, or an empty one; a blob's, the policy container of the
+        // document that made it (Chromium's blob URL's); any other its
+        // response's, its embedder policy in a secure context alone.
+        let blob = crate::render_process_host::is_blob_url(&head.url);
+        let inherited_policy_container = if blob {
+            Some(blob_policy_container)
+        } else {
+            is_local_scheme(&head.url).then(|| initiator_policy_container.unwrap_or_default())
+        };
         let document_embedder_policy = inherited_policy_container.map_or_else(
             || self.embedder_policy_of_response(frame, &head.url, &head.headers),
             |inherited| inherited.embedder_policy,
@@ -6315,17 +6288,25 @@ impl WebContents {
         }
         // A top-level document's opener policy, its response compared with
         // the step before (Chromium's `EnforceCOOP`); a sandboxed popup is
-        // refused one with any, and swaps all the same.
+        // refused a response with any, and swaps all the same. A blob's
+        // document has its maker's, but its response has none: not refused
+        // (Chromium's `SanitizeResponse` reads the response's headers).
         let policy = match opener_policy.as_mut() {
             Some(status) => {
-                let (policy, origin) =
-                    cross_origin_opener_policy::of_response(&head.url, &head.headers);
+                let (policy, origin) = if blob {
+                    let origin = url::Url::parse(&head.url)
+                        .map_or_else(|_| url::Origin::new_opaque(), |url| url.origin());
+                    (blob_policy_container.opener_policy, origin)
+                } else {
+                    cross_origin_opener_policy::of_response(&head.url, &head.headers)
+                };
                 status.response(policy, origin);
                 policy
             }
             None => CrossOriginOpenerPolicy::UnsafeNone,
         };
         if let Some(status) = opener_policy.as_mut()
+            && !blob
             && cross_origin_opener_policy::refuses_sandboxed(commit_params.sandbox_flags(), policy)
         {
             status.force_swap();
@@ -6382,13 +6363,20 @@ impl WebContents {
             content_encoding,
             end,
         };
-        let policy_container =
-            inherited_policy_container.unwrap_or(net::policy_container::PolicyContainer {
+        let policy_container = match inherited_policy_container {
+            // Its maker's opener policy is a top-level document's alone.
+            Some(inherited) if blob => net::policy_container::PolicyContainer {
+                opener_policy: policy,
+                ..inherited
+            },
+            Some(inherited) => inherited,
+            None => net::policy_container::PolicyContainer {
                 opener_policy: policy,
                 embedder_policy: document_embedder_policy,
                 referrer_policy: net::referrer::parse_header(&head.headers).unwrap_or_default(),
                 ..Default::default()
-            });
+            },
+        };
         let origin_agent_cluster_header = if inherited_policy_container.is_some() {
             net::origin_agent_cluster::OriginAgentClusterValue::Absent
         } else {
@@ -6451,151 +6439,6 @@ impl WebContents {
             self.frame_tree
                 .set_document_load(frame, DocumentLoad::new(navigation_id, load, completer));
         }
-    }
-
-    /// Navigation `navigation_id` of `frame` to a blob URL has its blob,
-    /// whole, or failed (on the UI thread): it commits, unless another
-    /// navigation has replaced it, or its frame went.
-    pub fn on_navigation_blob_loaded_with(
-        &mut self,
-        hosts: &mut RenderProcessHosts,
-        peers: &mut Peers<'_>,
-        frame: FrameTreeNodeId,
-        navigation_id: u64,
-        result: LoadResult,
-    ) {
-        if let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id)
-            && navigation.cancellation_window
-        {
-            navigation.held = Some(HeldCommit::Blob(Box::new(result)));
-            return;
-        }
-        let Some(navigation) = self.frame_tree.take_navigation(frame, navigation_id) else {
-            return;
-        };
-        let NavigationRequest {
-            begin,
-            mut commit_params,
-            url,
-            redirects,
-            initiator_renderer,
-            mut opener_policy,
-            blob_policy_container,
-            request_referrer_policy,
-            ..
-        } = navigation;
-        let source = CommitSource {
-            begin,
-            initiator_renderer,
-        };
-        // A blob's document has the policy container of the document that
-        // made it (Chromium's blob URL's); a top-level one's opener policy
-        // is compared as a response's; its error page is an error page's.
-        let main_frame = opener_policy.is_some();
-        if let Some(status) = opener_policy.as_mut() {
-            if result.is_ok() {
-                let origin = url::Url::parse(&url)
-                    .map_or_else(|_| url::Origin::new_opaque(), |url| url.origin());
-                status.response(blob_policy_container.opener_policy, origin);
-            } else {
-                status.error_page();
-            }
-            commit_params.set_opener_policy_swap(status.requires_swap());
-        }
-        // A child frame's blob of a maker without an embedder policy its
-        // parent's requires (its document's is its maker's).
-        if result.is_ok()
-            && let Some(reason) = self.embedder_policy_refuses(
-                frame,
-                &url,
-                &[],
-                Some(blob_policy_container.embedder_policy),
-            )
-        {
-            let error = NetError::blocked_by_response(
-                reason,
-                format!("{url}: its parent's Cross-Origin-Embedder-Policy refuses it"),
-            );
-            tracing::warn!(%url, ?reason, "a frame's blob refused");
-            self.commit_refused(
-                hosts,
-                peers,
-                frame,
-                navigation_id,
-                commit_params,
-                source,
-                url,
-                error,
-            );
-            return;
-        }
-        let document = match result {
-            Ok(response) => {
-                let head = response.head;
-                let content_language = head
-                    .headers
-                    .iter()
-                    .find(|(name, _)| name == "content-language")
-                    .map(|(_, value)| value.clone());
-                let loaded = NavigationLoad {
-                    status: head.status,
-                    status_text: head.status_text.clone(),
-                    encoded_headers_length: head.encoded_headers_length,
-                    timing: head.timing,
-                    redirects: RedirectSummary::default(),
-                    protocol: head.protocol.clone(),
-                    content_encoding: None,
-                    end: Some(CompletionStatus {
-                        error: None,
-                        encoded_body_length: response.encoded_body_length,
-                        completion_time: head
-                            .timing
-                            .map_or_else(TimeTicks::now, |timing| timing.response_end),
-                    }),
-                };
-                CommittedDocument {
-                    url: head.url,
-                    mime_type: head.mime_type,
-                    charset: head.charset,
-                    content_language,
-                    body: response.body.into_bytes(),
-                    body_pipe: None,
-                    loaded: Some(loaded),
-                    redirects,
-                    error_page: false,
-                    policy_container: net::policy_container::PolicyContainer {
-                        opener_policy: if main_frame {
-                            blob_policy_container.opener_policy
-                        } else {
-                            CrossOriginOpenerPolicy::UnsafeNone
-                        },
-                        ..blob_policy_container
-                    },
-                    origin_agent_cluster_header:
-                        net::origin_agent_cluster::OriginAgentClusterValue::Absent,
-                    permissions_policy_header: None,
-                    referrer: head.effective_referrer.unwrap_or_default(),
-                    request_referrer_policy,
-                    is_post: false,
-                    post_data: None,
-                    post_initiator: None,
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%url, code = error.code.name(), detail = %error.detail, "navigation failed");
-                CommittedDocument::error_page(url, crate::loader::error_page(&error))
-            }
-        };
-        self.commit(
-            hosts,
-            peers,
-            frame,
-            navigation_id,
-            commit_params,
-            document,
-            None,
-            source,
-        );
     }
 
     /// `RenderWidgetHostImpl::SynchronizeVisualProperties`. Allocates a new
@@ -10722,18 +10565,6 @@ impl WebContents {
     /// reach.
     pub fn go_to_offset(&mut self, hosts: &mut RenderProcessHosts, offset: isize) -> bool {
         self.go_to_offset_with(hosts, &mut Peers::none(), offset)
-    }
-
-    /// `on_navigation_blob_loaded_with`, for a tab with no others of its browsing instance to
-    /// reach.
-    pub fn on_navigation_blob_loaded(
-        &mut self,
-        hosts: &mut RenderProcessHosts,
-        frame: FrameTreeNodeId,
-        navigation_id: u64,
-        result: LoadResult,
-    ) {
-        self.on_navigation_blob_loaded_with(hosts, &mut Peers::none(), frame, navigation_id, result)
     }
 
     /// `on_navigation_body_readable_with`, for a tab with no others of its browsing instance to

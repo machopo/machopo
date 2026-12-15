@@ -146,7 +146,7 @@ enum HostState {
     /// leaves the load to run until its response, which, no worker taking
     /// it, is dropped with its body's pipe: that stops the load.
     FetchingScript {
-        _load: Option<LoadHandle>,
+        _load: LoadHandle,
         request_url: String,
         pending: Vec<PendingClient>,
         owner_params: Box<LoaderParams>,
@@ -335,6 +335,12 @@ impl SharedWorkerService {
         let network = launch.partition.network().clone();
         let blob_maker = is_blob.then(|| network.blob_url_policy_container(parsed_url.as_str()));
 
+        let script_client = SharedWorkerScriptClient {
+            worker: token,
+            on_event: launch.on_event.clone(),
+            responded: false,
+            ended: false,
+        };
         let load_handle = if is_blob {
             let creator_blob_partition =
                 if owner_params.origin.is_tuple() && parsed_url.origin().is_tuple() {
@@ -346,47 +352,26 @@ impl SharedWorkerService {
                         worker: None,
                     }
                 };
-            // The script, taken whole, is charged to the renderer that
-            // asked for the worker: the worker's renderer isn't started yet.
-            let bodies = pool.bodies_budget(client.renderer);
-            let on_event = launch.on_event.clone();
-            network.load_blob_url_ui_ordered_async(
+            network.load_blob_url_ui_ordered(
                 &resource_request,
                 &creator_blob_partition,
-                bodies.as_ref(),
-                move |result: LoadResult| {
-                    let cb = on_event.lock().unwrap_or_else(PoisonError::into_inner);
-                    cb(
-                        None,
-                        ContentsEvent::SharedWorkerScriptFetched {
-                            worker: token,
-                            result: Box::new(result),
-                            body_pipe: None,
-                        },
-                    );
-                },
-            );
-            None
+                script_client,
+            )
         } else {
             let client_hints = net::ClientHintContext {
                 top_level_origin: owner_params.top_level_origin.clone(),
                 policy: net::ClientHintPolicy::Document(owner_params.permissions_policy.clone()),
             };
             // Its redirects `net` follows, as a dedicated worker's.
-            Some(network.load_with_options(
+            network.load_with_options(
                 resource_request,
                 net::LoadOptions {
                     upload_body: None,
                     client_hints,
                 },
                 AtRedirects::Follow,
-                SharedWorkerScriptClient {
-                    worker: token,
-                    on_event: launch.on_event.clone(),
-                    responded: false,
-                    ended: false,
-                },
-            ))
+                script_client,
+            )
         };
 
         if let Some(key) = &share_key {
@@ -1364,6 +1349,44 @@ mod tests {
             assert_eq!(tokens.len(), 1, "expected 1 worker token, got {tokens:?}");
             tokens[0]
         }
+
+        /// The start a worker's renderer is handed once its script, loaded
+        /// by `net` on its own thread, has come and ended.
+        fn started_worker(&mut self) -> SharedWorkerInit {
+            let event = self
+                .events
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let ContentsEvent::SharedWorkerScriptFetched {
+                worker,
+                result,
+                body_pipe,
+            } = event
+            else {
+                panic!("expected the script's head, got {event:?}");
+            };
+            self.hosts
+                .on_shared_worker_script_fetched(worker, *result, body_pipe);
+            let event = self
+                .events
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let ContentsEvent::SharedWorkerScriptEnded { status, .. } = event else {
+                panic!("expected the script's end, got {event:?}");
+            };
+            self.hosts.on_shared_worker_script_ended(worker, status);
+            let renderer = self
+                .hosts
+                .shared_worker_renderer_for_testing(worker)
+                .unwrap();
+            self.drain_messages(renderer)
+                .into_iter()
+                .find_map(|m| match m {
+                    RendererMsg::CreateSharedWorker(init) => Some(*init),
+                    _ => None,
+                })
+                .expect("the worker's start")
+        }
     }
 
     fn js_response(url: &str, body: &str, coep: Option<&str>) -> LoadResult {
@@ -2132,7 +2155,7 @@ mod tests {
 
     /// A worker's script from the network comes to the worker's renderer
     /// by its pipe, with its head: the browser keeps no more of it than the
-    /// pipe holds, and charges none of it to the client that asked. The
+    /// pipe holds. The
     /// load's end follows, as the end of the start's request, the
     /// worker's, and the renderer's IO thread hands the start over with
     /// the body whole. A load with no response fails the worker.
@@ -2215,7 +2238,6 @@ mod tests {
         let response = init.result.as_ref().unwrap();
         assert_eq!(response.head.url, server.url("/sw.js"));
         assert!(*response.body == *long, "{} bytes", response.body.len());
-        assert_eq!(f.hosts.host_by_id(r1).unwrap().budget().bodies.peak(), 0);
         // The worker's renderer has budgets of its own, read as each is.
         let read: Vec<RendererId> = f
             .hosts
@@ -2337,11 +2359,12 @@ mod tests {
         assert!(events.try_recv().is_err());
     }
 
-    /// A `blob:` URL's script comes whole, without a pipe, charged to the
-    /// renderer of the client that asked while it is taken: the worker's
-    /// renderer isn't started yet.
+    /// A `blob:` URL's script, its blob in the blob storage, comes to the
+    /// worker's renderer by its pipe, as a script from the network does:
+    /// the load's end follows, and the renderer's IO thread hands the start
+    /// over with the body whole.
     #[test]
-    fn a_blob_urls_script_is_charged_to_the_client_that_asked() {
+    fn a_blob_urls_script_comes_by_its_pipe_as_any_other() {
         struct Source(bytes::Bytes);
         impl net::BlobSource for Source {
             fn len(&self) -> u64 {
@@ -2387,27 +2410,16 @@ mod tests {
             l1,
             1,
             blob_url,
-            "charged",
+            "piped",
             false,
             CredentialsMode::SameOrigin,
             port1,
         )
         .unwrap();
-        let event = f
-            .events
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
-        let ContentsEvent::SharedWorkerScriptFetched {
-            result,
-            body_pipe: None,
-            ..
-        } = event
-        else {
-            panic!("expected the script whole, got {event:?}");
-        };
-        assert_eq!(*result.unwrap().body, *script);
-        let bodies = &f.hosts.host_by_id(r1).unwrap().budget().bodies;
-        assert_eq!(bodies.peak(), u64::try_from(script.len()).unwrap());
+        let init = f.started_worker();
+        let response = init.result.as_ref().unwrap();
+        assert_eq!(response.head.url, blob_url);
+        assert_eq!(*response.body, *script);
         p.close();
     }
 
@@ -2446,7 +2458,10 @@ mod tests {
             port1,
         )
         .unwrap();
-        let event = f.events.try_recv().unwrap();
+        let event = f
+            .events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
         let ContentsEvent::SharedWorkerScriptFetched {
             worker,
             result,
@@ -2459,7 +2474,7 @@ mod tests {
             result.is_ok(),
             "UI-ordered blob load must succeed before forget_blob_url"
         );
-        assert!(body_pipe.is_none());
+        assert!(body_pipe.is_some());
         f.hosts
             .on_shared_worker_script_fetched(worker, *result, body_pipe);
         assert!(f.hosts.shared_worker_renderer_for_testing(worker).is_some());
@@ -2480,9 +2495,17 @@ mod tests {
             port2,
         )
         .unwrap();
-        let event = f.events.try_recv().unwrap();
-        let ContentsEvent::SharedWorkerScriptFetched { result, .. } = event else {
-            panic!("expected SharedWorkerScriptFetched");
+        // The first's end may come before the second's failure.
+        let result = loop {
+            let event = f
+                .events
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            match event {
+                ContentsEvent::SharedWorkerScriptEnded { .. } => {}
+                ContentsEvent::SharedWorkerScriptFetched { result, .. } => break result,
+                event => panic!("expected SharedWorkerScriptFetched, got {event:?}"),
+            }
         };
         assert!(result.is_err());
 
@@ -2955,25 +2978,7 @@ mod tests {
             p5,
         )
         .unwrap();
-        let ContentsEvent::SharedWorkerScriptFetched {
-            worker: tb1,
-            result: rb1,
-            body_pipe: pb1,
-        } = f.events.try_recv().unwrap()
-        else {
-            panic!("expected SharedWorkerScriptFetched for insecure blob");
-        };
-        f.hosts.on_shared_worker_script_fetched(tb1, *rb1, pb1);
-        let wb1 = f.hosts.shared_worker_renderer_for_testing(tb1).unwrap();
-        let init_b1 = f
-            .drain_messages(wb1)
-            .into_iter()
-            .find_map(|m| match m {
-                RendererMsg::CreateSharedWorker(init) => Some(*init),
-                _ => None,
-            })
-            .expect("CreateSharedWorker for insecure blob");
-        assert!(!init_b1.is_secure_context);
+        assert!(!f.started_worker().is_secure_context);
 
         let sec_blob = "blob:https://a.test/33333333-3333-3333-3333-333333333333";
         p.network()
@@ -3004,25 +3009,7 @@ mod tests {
             p6,
         )
         .unwrap();
-        let ContentsEvent::SharedWorkerScriptFetched {
-            worker: tb2,
-            result: rb2,
-            body_pipe: pb2,
-        } = f.events.try_recv().unwrap()
-        else {
-            panic!("expected SharedWorkerScriptFetched for secure blob");
-        };
-        f.hosts.on_shared_worker_script_fetched(tb2, *rb2, pb2);
-        let wb2 = f.hosts.shared_worker_renderer_for_testing(tb2).unwrap();
-        let init_b2 = f
-            .drain_messages(wb2)
-            .into_iter()
-            .find_map(|m| match m {
-                RendererMsg::CreateSharedWorker(init) => Some(*init),
-                _ => None,
-            })
-            .expect("CreateSharedWorker for secure blob");
-        assert!(init_b2.is_secure_context);
+        assert!(f.started_worker().is_secure_context);
 
         p.close();
     }

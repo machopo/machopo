@@ -11,7 +11,9 @@
 | 1c `bench.py ipc` 的 `small-scripts`、`medium-scripts`，量門檻；量完改成一律開 pipe | ✅ | 2026-12-15 |
 | 2a main thread 的同步 XHR | ✅ | 2026-12-15 |
 | 2b worker 的主 script（dedicated、shared） | ✅ | 2026-12-15 |
-| 3 `blob:`、beacon、兩個分頁的基準 case 和驗收 | 還沒開始 | |
+| 3a `blob:` | ✅ | 2026-12-15 |
+| 3b beacon | 還沒開始 | |
+| 3c 兩個分頁的基準 case 和驗收 | 還沒開始 | |
 
 ## 驗收
 
@@ -19,9 +21,11 @@
 | --- | --- |
 | 模型成立，每一部分拿掉都找得到反例 | `python3 scripts/test.py tla --crate protocol` |
 | renderer 收齊的一方：pipe 的結尾和好的結束都到了才交出一則 `ResourceResponse`（哪一個先到都一樣；main thread 的同步 XHR 交出一則帶著轉址的 `SyncResourceResponse`，直接給等著的 main thread、不排 task）；壞的結束、`RequestFailed` 當場交出失敗、放掉 pipe；別的載入的結束照舊交出去；超過上限（測試裡調小）或配置失敗是網路錯誤、放掉 pipe，那一筆留到結束來了再拿掉（好的結束先到的當場拿掉）；`Content-Length` 先配好（不超過上限）；renderer 結束（`Shutdown`、main thread 走了）時放掉每一個、之後的也不收；dedicated worker 的主 script 收齊才交出一則 `DedicatedWorkerScript` 給 worker 的 thread，shared worker 的 `CreateSharedWorker` 收齊才交給 main thread（失敗的、整個來的當場交），之前收到結束那個 worker 的 `TerminateSharedWorker` 時放掉它和 pipe、別的 worker 的不動；shared worker 的 thread 檢查和解碼 script（status、MIME、nosniff，classic 的 `data:`、`blob:` 不限），不過的告訴 Browser script 失敗、不建 engine | `cargo test -p renderer --lib -- body_collector task_queue::tests::a_ worker_thread::tests::a_` |
-| Browser：已經送出要收齊的開頭的載入被取消、client 走了、送開頭時同時被取消，都送失敗（同步的載入也是）；不串流的載入的 body 不論長短都經過 pipe 整個交給 renderer，不記在預算上；沒有回應的交出一則失敗；串流的照舊（開頭和結束交給發出請求的 thread）；同步的載入由 Browser 跟著轉址（在 handle 存好之前到的也是）、記下來和開頭一起送，沒有回應的失敗也帶著；worker 的主 script 照開頭檢查 COEP、記下 worker 的政策，body 經過 pipe（經過轉址、長的也是），開頭送出後被取消時送失敗；shared worker 的主 script 的開頭和 pipe 隨 `CreateSharedWorker` 交給 worker 的 renderer、結束隨後轉給它（不記在 client 的預算上），沒有回應的、client 沒結束就被放掉的是失敗，`blob:` 的整個交、記在 client 的預算上；MIME type 不對的也交給 worker 的 renderer 去擋 | `cargo test -p browser --lib -- render_process_host::tests::a_ shared_worker::tests::` |
+| Browser：已經送出要收齊的開頭的載入被取消、client 走了、送開頭時同時被取消，都送失敗（同步的載入也是）；不串流的載入的 body 不論長短都經過 pipe 整個交給 renderer，不記在預算上；沒有回應的交出一則失敗；串流的照舊（開頭和結束交給發出請求的 thread）；同步的載入由 Browser 跟著轉址（在 handle 存好之前到的也是）、記下來和開頭一起送，沒有回應的失敗也帶著；worker 的主 script 照開頭檢查 COEP、記下 worker 的政策，body 經過 pipe（經過轉址、長的也是），開頭送出後被取消時送失敗；shared worker 的主 script 的開頭和 pipe 隨 `CreateSharedWorker` 交給 worker 的 renderer、結束隨後轉給它，沒有回應的、client 沒結束就被放掉的是失敗；MIME type 不對的也交給 worker 的 renderer 去擋；`blob:` URL 的（子資源、同步的、worker 的主 script、串流的、shared worker 的主 script）也一樣經過 pipe，不在請求的一方的 partition 裡的、不在了的是失敗；Browser 沒有 `bodies` 這個預算 | `cargo test -p browser --lib -- render_process_host::tests::a_ shared_worker::tests::` |
+| `net` 的 `blob:` URL 的載入：開頭（有時間）、pipe、結束，在記憶體裡的（比 pipe 長的）和在 blob storage 裡的都是；storage 給的比 blob 長或短是失敗（訊息帶網址）；不在的沒有開頭；子資源只載入自己的 partition 的、撤銷之後不載入，導覽和 UI thread 排的（shared worker 的主 script）到 UI thread 忘掉之前都載入 | `cargo test -p net --test it blob_loads`、`cargo test -p net --lib blob_source` |
+| 導覽到 `blob:` URL：文件有做它的文件的 policy container（top-level 的 COOP 照它比）；被 sandbox 的 popup 照樣載入做它的文件有 COOP 的 blob（回應本身沒有 COOP） | `cargo test -p browser --test it cross_origin_opener_policy:: cross_origin_embedder_policy::a_blob` |
 | 1 KiB 和 1 MiB 的 script、worker 自己的 script 和 `importScripts`、main thread 的同步 XHR 的訊息和複製（開頭、pipe、結束；main 或 worker 只收到一則，同步的只醒一次） | `cargo test -p shell --test it hot_paths::` |
-| 200 MiB 的 `<script>`、`<img>`、main thread 和 worker 的同步 XHR 成功，8 個 120 MiB 的 `<img>` 同時載入不結束 renderer，1100 MiB 的 `<img>` 在 renderer 的上限停下、renderer 照常；dedicated 和 shared worker 的 200 MiB 的主 script 跑得起來，停住時 Browser 只留 pipe 的量 | `python3 scripts/test.py boundary script image sync-xhr worker shared-worker` |
+| 200 MiB 的 `<script>`、`<img>`、main thread 和 worker 的同步 XHR、`blob:` URL 的 `fetch()` 成功，8 個 120 MiB 的 `<img>` 同時載入不結束 renderer，1100 MiB 的 `<img>` 在 renderer 的上限停下、renderer 照常；dedicated 和 shared worker 的 200 MiB 的主 script 跑得起來，停住時 Browser 只留 pipe 的量 | `python3 scripts/test.py boundary script image sync-xhr worker shared-worker blob` |
 | 很多個小的子資源、幾個中的子資源的載入時間（和 Chrome，或 `--against` 別的版本） | `python3 scripts/bench.py ipc --cases small-scripts,medium-scripts` |
 
 ## 做過的檢查
@@ -189,3 +193,42 @@ mutation test（`mutants-2b.toml`，26 條，都抓到）：
 壓力測試（`ci` profile）：整套 66 個，`long-window-name` 以外都照預期：它非預期地通過，和 1c 記的一樣，不是這裡改的。`worker-scripts-stalled` 通過（Browser 長了 34 MiB；shared worker 的 renderer 是 renderer 2），`sync-xhr-over-a-message`、`worker-sync-xhr-over-a-message` 照舊通過，每一個 renderer 的 body 預算最多 0。之後加的 `worker-script-over-a-message` 通過（Browser 長了 16 MiB，renderer 最多 702 MiB）；`--browser chrome`（Chrome for Testing 152.0.7977.82）也通過（長了 32 MiB）。`python3 scripts/boundary/boundary_test.py` 39 個通過。
 
 WPT（`test.py wpt workers/ xhr/`，770 個測試、3,812 個子測試）：非預期的只有 `xhr/send-content-type-string.htm` 的兩個 iframe 先後互換（1c 記的那個），沒有改 `.ini`；`workers/baseurl/alpha/xhr-in-moduleworker.html` 是 `.ini` 列著的 known intermittent。
+
+### 3a（2026-12-15，Linux：Fedora 45，Ryzen AI 9 HX 370，24 核、62 GiB，Rust 1.99.0）
+
+做了什麼：
+- `net`：`blob:` 的載入只剩一個入口（第 14 條）：`NetworkContext::load_blob_url(request, requester, client)` 和 shared worker 的主 script 用的 `load_blob_url_ui_ordered`，在呼叫的 thread 上當場查表（和 revoke 的先後照舊），之後在 network 的 thread 上用 `stream_body` 寫進一條新的 pipe（容量 `BODY_PIPE_CAPACITY`），和網路的載入一樣告訴 `UrlLoaderClient`；開頭的時間照本機的 scheme 記。在記憶體裡的 blob 是 `url_loader::Body::whole`，blob storage 的是新的 `Source::Blob`（`blob_source::BlobSourceBody`：讀 storage 給的 pipe，比 blob 長或短是 `NotReadable`，變成帶網址的 `Failed`）。拿掉 `load_blob_url_async`、`load_blob_url_ui_ordered_async`、同步的 `load_blob_url_ui_ordered`、`open_blob_url`、`drain_consumer_exact`、`relay_consumer_exact`、`charge_whole_body`、`MAX_WHOLE_BODY_BYTES`；只讀在記憶體裡的 blob 的同步的那一個改名 `read_blob_url`（只剩測試用）。
+- Browser：`fetch_for_renderer` 的兩個 `blob:` 分支拿掉，`blob:` 的也用同一個 `ResourceClient`，只差呼叫 `load_blob_url`（帶 renderer 的 blob partition）；`answer_at_once` 只剩回答錯誤。shared worker 的 `blob:` 主 script 用 `SharedWorkerScriptClient`（`HostState::FetchingScript` 的 `_load` 不再是 `Option`）。導覽到 `blob:` URL 用 `NavigationClient`，照網路的導覽走 `NavigationResponseStarted`、`commit_response`：拿掉 `ContentsEvent::NavigationBlobLoaded`、`HeldCommit::Blob`、`on_navigation_blob_loaded*`；blob 的 policy container 和 top-level 的 COOP 的比較搬進 `commit_response`。`bodies` 的預算拿掉（第 15 條：`BudgetItem::Bodies`、`RendererBudget::bodies`、`bodies_budget`、`WorkerScriptCheck::check`）。
+- 協定：`ResourceResponseHead` 拿掉 `body`（`legacy_unbounded` 少一個，`sanity.py` 的 `renderer.rs` 從 134 降成 133），`body_pipe` 不再是 `Option`。
+- renderer：`EventSource`、`fetch()`、XHR 收到開頭時一定有 pipe，拿掉開頭帶著的那一段 body 的處理；`fetch()` 的沒有 body 的 status（101、103、204、205、304）照舊不登記串流。收齊的一方的 `start` 拿掉 `first`，pipe 不再是 `Option`（每一條路都帶 pipe）；`Content-Length` 先配好照舊。
+- `shell` 的 `automation_session.rs`：`blob:` 的導覽現在也有結束，DevTools 的 Network 收到 `loadingFinished`（原本只有 `responseReceived`，和網路的導覽一樣了）。
+- 文件：`limitations.md` 的「網路」拿掉 Browser 收齊 `blob:` 的 body 的那段和「隔離」的 (1) 的兩個 `blob:` 的例子；`architecture.md`、`test-gaps.md`、`shell` 的 `README.md`、`tests/boundary/README.md`、`boundary_test.py` 跟著拿掉 `bodies`。模型：`Bodies.tla` 讀過，開頭的部分本來就是 0 個位元組、整個的只有失敗，不用改，指紋更新。
+
+做的時候發現的：
+- 照網路的導覽走之後，被 sandbox 的 popup 導覽到「做它的文件有 COOP」的 blob 會被擋（`CoopSandboxedIframeCannotNavigateToCoopPage`）：blob 的文件的 COOP 是做它的文件的，原本的 `blob:` 的路不擋。Chromium 的 `SanitizeResponse` 只看回應本身的 header（記得的，這次沒有讀），blob 的回應沒有 COOP，不擋。改成 blob 的不擋，`cross_origin_opener_policy::documents_and_popups_have_their_opener_policy_and_a_sandboxed_popup_none` 加上這一種。
+- 壓力測試 `blob-fetch-over-a-message` 照第 3 段的測試計畫拿掉預期之後還是失敗：失敗的地方不是載入，是登記。頁面在記憶體裡做的 200 MiB 的 blob，`createObjectURL` 時 renderer 把整個 blob 放在 `RegisterBlobUrl` 裡，超過一則訊息、送不出去（renderer 記一行 `a message the channel refused was dropped`），網址不存在，`fetch()` 是 `ERR_FILE_NOT_FOUND`。原本的預期說的「Browser 整個交回放不進一則訊息」也不是它失敗的原因（讀程式：`main` 的 renderer 一樣整個放進 `RegisterBlobUrl`）。預期放回去，說明改成登記；`limitations.md` 的「網路」記上這一項（三家的做法照讀到的原始碼：Chromium 的 `PublicURLManager::RegisterUrl` 只送 blob 的參照，位元組在 `BlobBytesProvider` 後面由 Browser 要；Firefox 的 `BroadcastBlobURLRegistration` 送 `IPCBlob` 的 stream；WebKit 建 `Blob` 時 `RegisterInternalBlobURL` 送部分，`createObjectURL` 只送兩個網址）。`createObjectURL()` 的登記在 `README.md` 的「不在範圍內」（B2），所以分階段的表、測試計畫和「預計解決的條目」裡的這一項照它改，留了理由。
+
+新的測試：
+- `net`：`tests/it/blob_loads.rs`（拿掉的 `whole_bodies.rs` 換成它）5 個：在記憶體裡的、比 pipe 長的 blob 經過 pipe（開頭有時間、protocol 是 `blob`）；blob storage 的；storage 給的比 blob 長或短是失敗、訊息帶網址；不在的沒有開頭（`FileNotFound`）；子資源只載入自己的 partition 的、撤銷之後不載入，導覽和 UI thread 排的到 UI thread 忘掉之前都載入。`blob_source.rs` 2 個（剛好 blob 的長度、不多不少；storage 還沒寫時等它，等不到 10 秒失敗）。
+- `browser`：`render_process_host.rs` 的 `a_body_comes_by_its_pipe_and_is_handed_over_whole` 加上在記憶體裡的、blob storage 的、不在的、別的 partition 的 `blob:` URL；`a_sync_loads_body_comes_by_its_pipe_and_answers_its_wait_once`、`a_workers_script_comes_by_its_pipe_and_its_head_is_checked`、`a_streaming_load_is_told_as_it_goes` 各加上 `blob:` 的；`shared_worker.rs` 的 `a_blob_urls_script_is_charged_to_the_client_that_asked` 改成 `a_blob_urls_script_comes_by_its_pipe_as_any_other`（fixture 加 `started_worker`：等開頭和結束、交出 worker 的開始）；`cross_origin_opener_policy` 上面那一種。
+
+跟著改的測試：
+- `browser` 的 `what_a_renderer_has_kept_is_charged_to_it` 只剩 blob；`blob_url_ui_ordered_survives_io_revoke_until_ui_forget`、`shared_worker_rejects_mismatched_secure_context_and_propagates_flag`、`nested_worker_inherits_parent_worker_coep_and_opaque_blob_partition` 改成等 network 的 thread 的回答（原本同步拿到）。`bad_messages.rs`、`compromised_renderer_fuzz.rs` 和 `render_process_host.rs` 讀 blob 的地方改叫 `read_blob_url`。
+- `renderer` 的 `body_collector.rs`：測試的 `started` 把開頭寫進 pipe；`a_first_part_past_the_limit_fails_at_once` 改名 `a_body_past_the_limit_as_it_starts_fails_at_once`；拿掉 `a_body_without_a_pipe_is_whole_as_its_end_comes`（沒有不帶 pipe 的了）。`task_queue.rs`、`eventsource.rs` 的測試跟著新的型別。
+- `shell` 的 `automation_pipe::what_each_renderer_has_kept_is_read` 拿掉 `bodies`；`boundary_test.py` 的三個 fixture 改成 `blobs`。
+
+mutation test（`mutants-3a.toml`，跑的時候 21 條，18 條抓到）：
+- `net`（9 條，`blob_loads`、`blob_source`）：子資源的載入不看撤銷；UI thread 排的看撤銷；開頭沒有時間；沒告訴結束；讀失敗的訊息沒有網址；在記憶體裡的 body 少一半；比 blob 長的照收；比 blob 短的當成讀完；storage 寫了不叫醒（等滿 10 秒）。
+- Browser（8 條）：renderer 的 `blob:` 載入送給網路、不帶 partition（`a_body_comes_by_its_pipe`）；shared worker 的 `blob:` 主 script 看撤銷、送給網路（`shared_worker::tests::a_blob_urls_script`、`blob_url_ui_ordered`）；導覽送給網路、sandbox 的 popup 擋 blob、blob 的文件的 COOP 照回應的、policy container 不是做它的文件的（`cross_origin_opener_policy::`、`cross_origin_embedder_policy::a_blob`）。
+- 收齊的一方（1 條）：不照 `Content-Length` 先配（`no_memory_for_the_body_fails_it`）。
+- 沒抓到 3 條：
+  - `EventSource` 接上 pipe 之後自己再排一次讀：拿掉也一樣，`Consumer::watch` 在 pipe 已經能讀（或已經結束）時當場叫一次。等價，是 3a 之前就有的多一次，拿掉了，清單裡也拿掉（所以清單現在是 20 條）。
+  - main thread 和 worker 的 `fetch()` 收到沒有 body 的 status 時不登記串流：頁面看不出來（`dom_api` 照 status 把 body 設成 null），拿掉時串流表裡留一筆沒人讀、也不會拿掉的；測試摸不到 renderer 的串流表。3a 之前就有、這裡只是重排，記進 `docs/test-gaps.md` 的「能補、還沒補的測試空缺」。
+
+壓力測試（`ci` profile，`test.py boundary blob object`）：`object-churn`、`object-urls-at-once` 照預期；`blob-fetch-over-a-message` 照（放回去的）預期，見上面。每一個 renderer 的 `blobs` 最多 0。
+
+WPT（`test.py wpt FileAPI/ fetch/api/basic/ fetch/range/blob.any.js fetch/orb/ fetch/corb/ html/cross-origin-opener-policy/ html/cross-origin-embedder-policy/ html/browsers/browsing-the-web/navigating-across-documents/ workers/ eventsource/`，1,104 個測試、5,725 個子測試）：沒有非預期的失敗；非預期地通過 4 個子測試，再跑 3 次都一樣，拿掉三個 `.ini`：`FileAPI/url/url-lifetime.html`（「Terminating worker revokes its URLs」「Removing an iframe revokes its URLs」）、`navigating-across-documents/abort-document-load.html`、`redirect-to-unparseable-url.html`。沒有確認是不是這一段造成的（`.ini` 是 11 月寫的，要確認得在之前的版本上建一份再跑，沒有做）；`url-lifetime` 的兩個和 `blob:` 的載入有關，可能是這一段。`replace-before-load/iframe-src.html`、`workers/baseurl/alpha/xhr-in-moduleworker.html` 是 `.ini` 列著的 known intermittent。
+
+不穩定的測試：`browser` 的 `dom_storage::a_pages_local_storage_lasts_in_the_profiles_folder` 在整個 `browser` 的測試裡失敗一次（`docs/test-gaps.md` 記著的 `InUse`），整個 `it` 再跑 3 次都過。
+
+跑過的檢查：`cargo test -p net`（191 個單元測試、209 個整合測試）、`-p browser`（237、387 個）、`-p renderer`（280 個）、`-p protocol`（72、19、6 個）、`-p shell`（120、14、1,054 個）；`cargo clippy -p net -p browser -p renderer -p protocol -p shell --all-targets -- -D warnings`；`cargo fmt --check`；`sanity.py` 的 `unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`docs`、`tla`；`protocol_overview.py --check`；`test.py tla --crate protocol`（模型和八個 mutation 都照預期）；`boundary_test.py`（39 個）；壓力測試和 WPT 同上。

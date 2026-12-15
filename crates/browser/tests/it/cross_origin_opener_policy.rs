@@ -277,8 +277,9 @@ fn rename(tabs: &mut Tabs, tab: &mut WebContents, name: &str) {
 /// `allow-popups`, its sandbox propagating to it) is refused a document
 /// whose response has a policy: its navigation is blocked by the response
 /// (Chromium's `kCoopSandboxedIFrameCannotNavigateToCoopPage`) and its
-/// error page commits. One with none commits; a popup that isn't
-/// sandboxed commits either.
+/// error page commits. One with none commits, a blob of a maker with one
+/// too (its response has none); a popup that isn't sandboxed commits
+/// either.
 #[test]
 fn documents_and_popups_have_their_opener_policy_and_a_sandboxed_popup_none() {
     let server = server(&[
@@ -304,7 +305,8 @@ fn documents_and_popups_have_their_opener_policy_and_a_sandboxed_popup_none() {
         ),
     ]);
     let mut tabs = Tabs::new();
-    let mut opener = tabs.tab(0);
+    let partition = in_memory();
+    let mut opener = tabs.tab_in(0, partition.clone());
     opener.navigate(&mut tabs.hosts, server.url("/"));
     let child_url = server.url("/child");
     pump_until(&mut [&mut opener], &mut tabs.hosts, &tabs.events, &|tabs| {
@@ -349,6 +351,27 @@ fn documents_and_popups_have_their_opener_policy_and_a_sandboxed_popup_none() {
     // sandboxed without `allow-same-origin`: that it wasn't refused says
     // it is no error page.)
     tabs.load(1, &mut [&mut opener, &mut sandboxed], &elsewhere("/plain"));
+    // Nor to a blob whose maker had one: the blob's document has its
+    // maker's, but its response has none (Chromium's `SanitizeResponse`
+    // reads the response's headers).
+    let maker = url::Url::parse(&elsewhere("/")).unwrap();
+    let blob = format!("blob:{}made", maker.as_str());
+    partition
+        .network()
+        .register_blob_url(
+            0,
+            None,
+            net::BlobPartition::StorageKey(site::StorageKey::first_party(&maker.origin())),
+            &blob,
+            "text/html".to_owned(),
+            b"<p>blob</p>".to_vec().into(),
+            net::policy_container::PolicyContainer {
+                opener_policy: CrossOriginOpenerPolicy::SameOrigin,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    tabs.load(1, &mut [&mut opener, &mut sandboxed], &blob);
     // Nor through a redirect with one, whatever the document's
     // (Chromium's `SanitizeResponse` as it redirects).
     sandboxed.navigate(&mut tabs.hosts, elsewhere("/through"));

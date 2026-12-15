@@ -511,7 +511,7 @@ PROTOCOL_LEGACY_UNBOUNDED = {
     "crates/protocol/src/indexed_db.rs": 73,
     "crates/protocol/src/input.rs": 4,
     "crates/protocol/src/network.rs": 33,
-    "crates/protocol/src/renderer.rs": 134,
+    "crates/protocol/src/renderer.rs": 133,
     "crates/protocol/src/viz.rs": 14,
     "crates/protocol/src/webdriver.rs": 26,
     "crates/protocol/src/websocket.rs": 9,

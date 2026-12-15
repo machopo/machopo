@@ -1,15 +1,15 @@
 //! What the browser keeps for each renderer, each kind with its own budget
 //! (the renderer's [`RenderProcessHost`](crate::RenderProcessHost) makes
-//! them): a page that asks for more fails that request, as a network error
-//! or a broken blob, and its renderer goes on. Chromium has no such budget
-//! for a renderer: its loads stream, and its blobs have one limit for the
-//! browser (`storage::BlobMemoryController`).
+//! them): a page that asks for more fails that request, as a broken blob,
+//! and its renderer goes on. Chromium has no such budget for a renderer:
+//! its blobs have one limit for the browser
+//! (`storage::BlobMemoryController`). A body the browser keeps for none: a
+//! load's comes through a data pipe, which holds no more than its capacity.
 //!
 //! Each is shared, as an `Arc`: what it keeps can be let go on any thread
-//! (a body on the network service's, a blob's last reference on the IO
-//! thread or the UI thread), and lives past the renderer (a blob another
-//! renderer was given). Not on a path a message takes: once a load, once a
-//! blob.
+//! (a blob's last reference on the IO thread or the UI thread), and lives
+//! past the renderer (a blob another renderer was given). Not on a path a
+//! message takes: once a blob.
 
 use std::sync::{Arc, Weak};
 
@@ -21,10 +21,6 @@ use crate::RendererId;
 /// it.
 #[derive(Debug, Clone)]
 pub(crate) struct RendererBudget {
-    /// The bodies the browser takes whole for the renderer and hasn't sent
-    /// it yet: as much as its channel's queue may hold, where they go
-    /// next.
-    pub(crate) bodies: Arc<Budget>,
     /// The in-memory blobs the renderer made, until no one has them.
     pub(crate) blobs: Arc<Budget>,
 }
@@ -32,27 +28,20 @@ pub(crate) struct RendererBudget {
 impl RendererBudget {
     pub(crate) fn new() -> Self {
         Self {
-            bodies: Arc::new(Budget::new(
-                u64::try_from(ipc::core::channel::MAX_QUEUED_BYTES).unwrap_or(u64::MAX),
-            )),
             blobs: Arc::new(Budget::new(
                 protocol::blob::RENDERER_BLOB_MEMORY_BUDGET_BYTES,
             )),
         }
     }
 
-    fn items(&self) -> [(BudgetItem, &Arc<Budget>); 2] {
-        [
-            (BudgetItem::Bodies, &self.bodies),
-            (BudgetItem::Blobs, &self.blobs),
-        ]
+    fn items(&self) -> [(BudgetItem, &Arc<Budget>); 1] {
+        [(BudgetItem::Blobs, &self.blobs)]
     }
 }
 
 /// A kind of thing the browser keeps for a renderer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetItem {
-    Bodies,
     Blobs,
 }
 
@@ -60,7 +49,6 @@ impl BudgetItem {
     /// Its name, as automation reads it.
     pub fn name(self) -> &'static str {
         match self {
-            Self::Bodies => "bodies",
             Self::Blobs => "blobs",
         }
     }
@@ -99,7 +87,7 @@ pub(crate) struct RendererBudgets {
 struct KeptBudgets {
     renderer: RendererId,
     pid: Option<u32>,
-    items: [(BudgetItem, Weak<Budget>); 2],
+    items: [(BudgetItem, Weak<Budget>); 1],
 }
 
 impl KeptBudgets {
@@ -173,7 +161,7 @@ mod tests {
                 .iter()
                 .map(|item| item.item)
                 .collect::<Vec<_>>(),
-            [BudgetItem::Bodies, BudgetItem::Blobs]
+            [BudgetItem::Blobs]
         );
         drop(budget);
         let ended = budgets.read(|_| false);

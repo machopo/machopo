@@ -2821,7 +2821,6 @@ impl RenderThread {
                 request_id,
                 worker: None,
                 head,
-                body,
                 body_pipe,
                 ..
             } => {
@@ -2833,27 +2832,13 @@ impl RenderThread {
                 if let Some(connection_id) = es_conn {
                     if let Some(engine) = self.engine.as_mut() {
                         let accepted = engine.dom_mut().mutate(|cx| {
-                            if !dom_api::event_source_response_head(cx, connection_id, *head) {
-                                return false;
-                            }
-                            if !body.is_empty()
-                                && !dom_api::event_source_chunk(cx, connection_id, &body)
-                            {
-                                return false;
-                            }
-                            true
+                            dom_api::event_source_response_head(cx, connection_id, *head)
                         });
                         if accepted {
-                            let completed = self
-                                .thread
+                            self.thread
                                 .event_sources
                                 .borrow_mut()
                                 .attach_pipe(connection_id, body_pipe);
-                            if let Some(status) = completed {
-                                engine.dom_mut().mutate(|cx| {
-                                    dom_api::event_source_complete(cx, connection_id, status.error);
-                                });
-                            }
                         }
                         self.send_harness_results();
                     } else {
@@ -2865,7 +2850,7 @@ impl RenderThread {
                 } else if let Some(owner) = self.thread.request_urls.owner(request_id)
                     && let Some(mut active) = self.active_root(owner)
                 {
-                    active.did_receive_resource_head(request_id, head, body, body_pipe);
+                    active.did_receive_resource_head(request_id, head, body_pipe);
                 }
             }
             RendererMsg::ResourceComplete {

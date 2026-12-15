@@ -39,7 +39,7 @@ RFC 0203 的規則 1（一則訊息有上限，大的內容不放在訊息裡）
 ### 預計解決的 `docs/limitations.md` 條目
 
 - 「網路」的「不走串流的載入……由 Browser 收齊整個 body」：拿掉載入的部分；上傳（B2）和 `WebSocket`（B3）的部分留著。
-- 「網路」的「放不進一則訊息（128 MiB）的內容是網路錯誤」：拿掉 `<script>`、`<img>`、同步 XHR、`importScripts`、`fetch()` 讀 `blob:` URL；上傳和 `postMessage` 的留著。
+- 「網路」的「放不進一則訊息（128 MiB）的內容是網路錯誤」：拿掉 `<script>`、`<img>`、同步 XHR、`importScripts`、`blob:` URL 的 worker 主 script；上傳、`postMessage` 和 `createObjectURL()` 登記頁面在記憶體裡做的大 blob（B2）的留著。原本寫拿掉「`fetch()` 讀 `blob:` URL」，3a 時（2026-12-15）發現 128 MiB 以上的那種失敗在 `createObjectURL()` 的登記（renderer 把整個 blob 放在一則訊息裡），不在載入，登記是 B2 的範圍（「不在範圍內」），改。
 - 「隔離」的「頁面的內容能讓 Browser 的記憶體沒有上限地長」：拿掉不走串流的載入。
 - 「隔離」的「正常的頁面會讓 renderer 被 Browser 結束的情況」的 (1)：拿掉同時載入好幾個大的 `<img>`；`BroadcastChannel` 的留著（B4）。
 
@@ -80,15 +80,17 @@ RFC 0203 的規則 1（一則訊息有上限，大的內容不放在訊息裡）
 
 ### 第 3 段：`blob:`、beacon 和驗收
 
-- **`blob:`**：不串流的 `blob:` 載入（`load_blob_url_async`）、串流的 `fetch()` 讀在記憶體裡的 blob（今天整個放在 `ResourceResponseHead` 裡）、導覽到 `blob:` URL（今天整個放在 `CommitNavigation` 裡）：走 pipe（`open_blob_url` 已經開得出 pipe，導覽已經有 `body_pipe`）。原本寫「超過門檻的走 pipe」，1c 拿掉門檻之後（2026-12-15）改；在記憶體裡的 blob 是不是也一律開 pipe，第 3 段開始時定（Chromium 的 `BlobURLLoader::OnGotMetadata` 一律開，容量照 blob 的大小）。
-- **`sendBeacon`**：不讀 body，Browser 不收也不送。
-- **驗收**：`bench.py ipc` 加 RFC 0203 第 21 條的「分頁 A 用 data pipe 高速下載、分頁 B 量小訊息的來回和輸入的延遲」；全部的 case（包括第 1 段加的兩個）`--against` 改之前的 commit，照第 4 條的規則判斷要不要另開 data pipe 換成 ring 的一份。
+分三步（「已決定的事項」第 18 條）。
+
+- **`blob:`**（3a）：不串流的 `blob:` 載入（`load_blob_url_async`）、串流的 `fetch()` 讀在記憶體裡的 blob（今天整個放在 `ResourceResponseHead` 裡）、導覽到 `blob:` URL（今天整個放在 `CommitNavigation` 裡）、shared worker 的 `blob:` 主 script：走 pipe，由 `net` 的一個入口用 `UrlLoaderClient` 回答，在記憶體裡的也一律開（第 14 條）；`bodies` 的預算拿掉（第 15 條）。原本寫「超過門檻的走 pipe」，1c 拿掉門檻之後（2026-12-15）改。
+- **`sendBeacon`**（3b）：照今天由 renderer 收齊再丟，只改說它不開 pipe 的註解（第 16 條）。原本寫「不讀 body，Browser 不收也不送」，1c 之後 beacon 的 body 由 renderer 收齊再丟，第 3 段開始時（2026-12-15）定成照這樣（Chromium）。
+- **驗收**（3c）：`bench.py ipc` 加 RFC 0203 第 21 條的「分頁 A 用 data pipe 高速下載、分頁 B 量小訊息的來回」（`cookie-round-trip-while-loading`，第 17 條；原本也寫輸入的延遲，headless 量不到，不量）；全部的 case（包括第 1 段加的兩個）`--against` 改之前的 commit（`main`），照第 4 條的規則判斷要不要另開 data pipe 換成 ring 的一份。
 
 ### 測試
 
 - **模型**：`test.py tla` 跑，每個 `Mutation` 有它要給的反例（同 `ipc` 的模型）；不變式同時是 debug build 的斷言（收齊的一方交出一次、長度相符）。
 - **單元測試**：Browser：不串流的載入的 body 一律走 pipe、整個交給要它的 thread，沒有回應的交出失敗，串流的照舊；收齊的一方：開頭之後結束先到、pipe 先讀完、超過上限、配置失敗、只有失敗、通道斷掉；同步的等待在收齊之前不醒。
-- **壓力測試**（`test.py boundary`）：`script-over-a-message`、`script-gzip`、`script-stalled`、`script-left-behind`、`image-over-a-message`、`images-at-once`、`image-removed`、`sync-xhr-over-a-message`、`worker-sync-xhr-over-a-message`、`worker-scripts-stalled`、`blob-fetch-over-a-message` 的預期改成通過（頁面的檢查照 Chromium：200 MiB 的 script 載入成功）；加一個超過 renderer 上限的 body 是網路錯誤的情境，和一個 dedicated、shared worker 的 200 MiB 主 script 跑得起來的情境（`worker-script-over-a-message`，2b 加的：原本的情境只看 script 停住時 Browser 留多少）。
+- **壓力測試**（`test.py boundary`）：`script-over-a-message`、`script-gzip`、`script-stalled`、`script-left-behind`、`image-over-a-message`、`images-at-once`、`image-removed`、`sync-xhr-over-a-message`、`worker-sync-xhr-over-a-message`、`worker-scripts-stalled` 的預期改成通過（頁面的檢查照 Chromium：200 MiB 的 script 載入成功），`blob-fetch-over-a-message` 的預期照舊、說明改成登記送不出去（原本也列在這裡，3a 時發現它失敗在 `createObjectURL()` 的登記，是 B2 的範圍）；加一個超過 renderer 上限的 body 是網路錯誤的情境，和一個 dedicated、shared worker 的 200 MiB 主 script 跑得起來的情境（`worker-script-over-a-message`，2b 加的：原本的情境只看 script 停住時 Browser 留多少）。
 - **熱路徑**（`docs/hot-paths.md`）：`a_small_script`、`a_workers_imported_script`、`a_large_script` 改成開頭、pipe 和結束（main thread 的 task 數不變），數字照實改；`a_sync_xhr` 第 2 段改。原本小的這兩個不變，1c 改成一律開 pipe 之後跟著改（第 1 條）。
 - **WPT**：改到的目錄在本機跑（`fetch/`、`xhr/`、`workers/`、`html/semantics/scripting-1/`、`css/css-fonts/` 的載入、`FileAPI/` 的 `blob:` URL）。
 - **mutation test**：每一段的新行為。
@@ -102,7 +104,9 @@ RFC 0203 的規則 1（一則訊息有上限，大的內容不放在訊息裡）
 | 1c | `bench.py ipc` 的 `small-scripts`、`medium-scripts`，量門檻；量完改成一律開 pipe | 門檻留不留的數字；Browser 不收齊任何非同步的子資源的 body |
 | 2a | main thread 的同步 XHR | 200 MiB 的同步 XHR（main thread）成功 |
 | 2b | worker 的主 script（dedicated、shared） | worker 的 200 MiB 的 script 成功 |
-| 3 | `blob:`、beacon、兩個分頁的基準 case 和驗收 | 壓力測試的預期全部改完；`bench.py ipc --against` 的數字和第 4 條的判斷 |
+| 3a | `blob:` | Browser 不收齊任何 body，`blob:` 的也走 pipe（原本也寫「200 MiB 的 `blob:` 的 `fetch()` 成功」：頁面做的 200 MiB 的 blob 在 `createObjectURL()` 登記時就送不出去，是 B2 的範圍，3a 時拿掉） |
+| 3b | beacon | 程式和文件說的是 beacon 今天的樣子（renderer 收齊再丟） |
+| 3c | 兩個分頁的基準 case 和驗收 | 壓力測試的預期全部改完；`bench.py ipc --against` 的數字和第 4 條的判斷 |
 
 ## 缺點
 
@@ -132,7 +136,7 @@ RFC 0203 的規則 1（一則訊息有上限，大的內容不放在訊息裡）
 
 ## 已決定的事項
 
-2026-12-15 確認（「理由和其他做法」的四點；第 5 到第 9 條是第 1 段開始前定的，第 10 到第 13 條是第 2 段開始前定的）：
+2026-12-15 確認（「理由和其他做法」的四點；第 5 到第 9 條是第 1 段開始前定的，第 10 到第 13 條是第 2 段開始前定的，第 14 到第 18 條是第 3 段開始前定的）：
 
 1. **一律開 pipe**（2026-12-15，1c 量過之後改；原本是「小而到齊的 body 照舊一則訊息，其餘走 data pipe」）：Browser 收到回應就把回應的開頭和 data pipe 一則訊息送，body 都走 pipe，之後一則結束（Chromium，連空的 body 也給 pipe）；沒有回應的載入照舊一則訊息帶著失敗。Browser 替一個載入留的不超過 pipe 的容量，和串流的載入一樣。原本選讀到結尾或門檻（門檻是 pipe 的容量，512 KiB）：讀到結尾的整個 body 跟著回應一則訊息送，讀滿的開頭跟著回應送、剩下的走 pipe；一個 1 KiB 的 script 的回答維持 1 則訊息（一律開 pipe 是 5 則：開頭、`PipeOpened`、`PipeData`、`PipeEnded`、結束；machopo 的 pipe 每一段是一則通道上的訊息，不是 Chromium 的共用記憶體），64 KiB 到 512 KiB 的 body 留在 region 裡（每個位元組複製三次，走 pipe 六次）。照 RFC 0203 的「量過再改」，第 1 段量這兩種的差（第 9 條），規則是一律開 pipe 在任一個 case 比較慢、而且兩邊的 95% 區間不重疊才留門檻。量到的（`--runs 5`，`progress.md` 的 1c）：`small-scripts` 一律開 pipe 每個 script 177.0 µs（95% 區間 175.0–180.5），留門檻 181.7 µs（174.5–192.5），量不到差；`medium-scripts` 一律開 pipe 912.6 MiB/s（888.9–944.9），留門檻 1000.0 MiB/s（930.2–1025.6），中位數慢 9%，區間重疊。照規則改成一律開 pipe（它和原本的目標 5 衝突，2026-12-15 確認照規則）：Browser 和 renderer 對這些載入只剩一種回答，`net` 少一種載入方式（1a 做的「讀到結尾或門檻」拿掉）。代價：目標 5 原本的「訊息數和複製次數不比今天多」做不到，改成看 main thread 的 task 數和吞吐量；64 KiB 到 512 KiB 的 body 可能慢到 9%（沒有確定）。不選 Browser 收齊、分幾則送（WebKit）：RFC 0203 的第 6 條已經不選（Browser 不替伺服器收齊 body）。
 2. **renderer 的 IO thread 收齊，一次交出去**：位元組到的地方（renderer 的 IO thread；`--single-process` 時寫 pipe 的那條 thread）把 pipe 的每一段讀出來（不複製）、接到同一塊上，pipe 讀完而且結束到了，才把整個回應交給要它的 thread 或同步等的一方，形式和今天的整個回應一樣。原本寫成收下來就不複製，第 1 段開始時（2026-12-15）發現交出去的 `BigBuffer` 是一塊連續的記憶體，pipe 收到的卻是一段一段的，總要有一次接起來：那次複製在哪裡做是第 7 條。不選要它的 thread 自己讀（今天的 `fetch()`；Chromium 的圖片、stylesheet，Firefox 的 script）：thread 忙的時候 pipe 滿了下載就停，同步的等待要邊等邊讀。不選另開一條 thread（Chromium 的 `BackgroundResourceFetch` 和 `SyncLoadContext`）：比在 IO thread 收多一次 thread 的交接和一條 thread，而位元組本來就在 IO thread 上寫進 pipe。
@@ -147,10 +151,15 @@ RFC 0203 的規則 1（一則訊息有上限，大的內容不放在訊息裡）
 11. **dedicated worker 的主 script 由 IO thread 收齊**（2026-12-15，第 2 段開始前）：和第 2 條同一個收齊的一方、同一個上限，worker thread 照舊等一則 `DedicatedWorkerScript`。不選 worker thread 自己讀 pipe（Chromium：拿到開頭和 pipe 才起 worker thread，`WorkerMainScriptLoader` 在 worker thread 上讀、邊讀邊解碼）：worker thread 閒著在等，不會像 main thread 那樣卡住下載，但要多一套讀 pipe 和上限的程式；邊讀邊解碼是「之後的可能」的邊收邊處理。對照：Firefox 先起 worker thread，由跑它的 content process 的 main thread 開 channel、讀，worker thread 在 sync loop 裡等；WebKit 由建立者的 web process 讀（是 main thread 是從 loader 的 context 推的），整份到了才起 thread。
 12. **shared worker 的主 script，Browser 不看 body，renderer 檢查和解碼**（2026-12-15，第 2 段開始前；回答原本「待決定」的「今天 Browser 解碼是為了什麼」）：今天 Browser 收齊、用 renderer 的 `decode_*_worker_script` 查 status、MIME、nosniff 和解碼，只為了兩件事：script 不對就不挑或開 worker 的 process，`CreateSharedWorker` 帶解碼好的 `source`。改成 `CreateSharedWorker` 帶回應的開頭和 pipe，IO thread 收齊之後交給 main thread，renderer 照 dedicated worker 同一套規則檢查和解碼，不過的照今天語法錯誤的路（`SharedWorkerScriptFailed`）告訴 clients。Browser 照舊只從開頭決定 COEP、referrer policy 和 process。代價：status 或 MIME 不對的 script 也會先挑或開一個 worker 的 process（只在出錯時）；請求是 `SameOrigin`（或 `data:`、`blob:`），晚一點查不會洩漏跨來源的資料。不選 Browser 只看開頭、照舊在挑 process 之前查：規則分在 Browser 和 renderer 兩處，Browser 還是要用 renderer 的函式或另寫一份。對照（讀原始碼）：Chromium 的 Browser 只看轉址（`worker_script_fetcher.cc` 裡沒有 MIME 的檢查），status 在 worker thread 拿到開頭時查，MIME 和 nosniff 讀完之後查（`worker_main_script_loader.cc`、`worker_classic_script_loader.cc`）；Firefox 的 MIME 和 nosniff 在 parent 的 `nsHttpChannel` 查，status 在 content process；WebKit 在抓 script 的 web process 查（shared worker 的是 client 的那一個）。
 13. **第 2 段分兩步**（2026-12-15）：2a main thread 的同步 XHR；2b dedicated 和 shared worker 的主 script。兩步各自有測試和 mutation test；2b 用 2a 加在收齊的一方的「收完交出哪一種」。這是 machopo 自己怎麼排工作，沒有三家的對照。
+14. **`blob:` 的載入由 `net` 的一個入口用 `UrlLoaderClient` 回答，在記憶體裡的也一律開 pipe**（2026-12-15，第 3 段開始前；回答原本「待決定」的「在記憶體裡的 blob 是不是也一律開 pipe」）：今天四條路各自處理：串流的 `fetch()`、XHR 讀在記憶體裡的 blob 時整個放在 `ResourceResponseHead.body`，讀 Browser 的 `blob_storage` 的自己 relay 進 pipe；不串流的（`<script>`、`<img>`、同步 XHR、dedicated worker 的主 script）由 `load_blob_url_async` 收齊、記在 `bodies` 上；導覽收齊之後放進 `CommitNavigation`；shared worker 的主 script 收齊、記在 client 的 `bodies` 上；放不進一則訊息（128 MiB）的都失敗。改成 `net` 一個入口：在呼叫的 thread 上當場解析（照舊保住和 revoke 的先後），之後在 network 的 thread 上把 body（在記憶體裡的 `Bytes`，或 `blob_storage` 的 pipe）寫進一條新的 pipe，用 `UrlLoaderClient` 回答（`on_receive_response` 帶開頭和 pipe，之後 `on_complete`），和網路的載入一樣。呼叫的地方用各自現成的 client（`ResourceClient`、`NavigationClient`、`SharedWorkerScriptClient`），`blob:` 的特別分支拿掉；導覽到 `blob:` 照網路的導覽讀開頭、commit，blob 自己的 policy container 和 COEP 的檢查搬到那裡。容量照網路的 body（512 KiB）：machopo 的 pipe 的容量是額度，不先配記憶體，不用照 blob 的大小選。`ResourceResponseHead.body` 之後一律是空的，拿掉（少一個 `legacy_unbounded` 的欄位）。代價：小的 blob 從 1 則訊息變成 5 則（開頭、`PipeOpened`、`PipeData`、`PipeEnded`、結束）；第 1 條量過網路上的小 script 量不到差，`blob:` 沒有網路的時間蓋過，差可能看得到，但 `blob:` 的子資源不在常見的熱路徑上（推測，沒有量）。Chromium 也是幾則（推的，沒有數過）：`OnReceiveResponse` 帶 pipe 的 handle、「寫了幾個」的通知、寫的一端關掉、`OnComplete`；差在位元組在 pipe 的共用記憶體裡，不在訊息裡（第 4 條的 ring）。不選每個呼叫的地方自己開 pipe、relay（今天串流的 `fetch()` 的寫法擴到其他三處）：四份差不多的程式，`net` 照舊有收齊的 API。不選在記憶體裡的小 blob 照舊一則訊息：Browser 和 renderer 多一種回答，和第 1 條的理由相反。對照（讀原始碼）：Chromium 的 `BlobURLLoader` 是一個 `URLLoader`，`OnCalculatedSize` 一律 `OnReceiveResponse(head, pipe)`，容量是 `BlobUtils::GetDataPipeCapacity`（blob 的大小和 2 MiB 取小的，至少 1 KiB），導覽也用 blob 的 loader factory（`NavigationURLLoaderImpl::Start`）；Firefox 的 `blob:` 是一種 channel（`BlobURLChannel`），content process 裡用非同步的 input stream 讀，blob 不在這個 process 時先用 `SendBlobURLDataRequest` 向 parent 要；WebKit 在 Network process 的 `NetworkDataTaskBlob` 讀（和 HTTP 的 data task 同一個介面），用 512 KiB 的 buffer 經 `didReceiveData` 送（每次一個 buffer 是從程式推的）。
+15. **拿掉 `bodies` 這個預算**（2026-12-15，第 3 段開始前）：第 14 條之後 Browser 不替 renderer 收齊任何 body，`bodies` 沒有東西可記。拿掉 `BudgetItem::Bodies`、`Machopo.getRendererBudgets` 的回答裡的 `bodies`、壓力測試的 `budget:bodies:*` 和報告的那一欄。不選留著：永遠是 0 的記帳。這是 machopo 自己的記帳，沒有三家的對照。
+16. **beacon 的回應照今天由 renderer 收齊再丟**（2026-12-15，第 3 段開始前）：1c 之後 beacon 不串流，Browser 開 pipe，renderer 的 IO thread 收齊（最多 1 GiB，第 3 條）才交給 main thread，main thread 丟掉，和其他不串流的載入同一條路。只改說它不開 pipe 的註解。代價：伺服器回大的 body 時，renderer 為了沒人讀的資料暫時多用最多 1 GiB；Browser 只留 pipe 的量。不選回應的開頭一到就放掉 body（Firefox；beacon 改成和 `fetch(..., {keepalive: true})` 一樣串流，main thread 收到開頭時丟掉 pipe）：renderer 的串流的路要多認一種請求，DevTools 的 Network 裡 beacon 可能變成失敗或取消（Chrome 是完成）。不選由 Browser 丟掉 body：請求要多一個「不要 body」的欄位，協定要改。對照：Chromium 的 `SendBeaconCommon` 以 `RawResource::Fetch(..., nullptr)` 發，`ResponseBodyLoader` 照樣讀、`RawResource::AppendData` 放進 resource（讀了；沒有 client 時 `CancelTimerFired` 會不會取消它，沒有讀到）；Firefox 的 `BeaconStreamListener::OnStartRequest` 回 `NS_ERROR_ABORT`、`OnDataAvailable` 是 `MOZ_ASSERT(false)`（讀了）；WebKit 的 beacon 是 `CachedResource::Type::Beacon` 的 `CachedRawResource`，走一般的 `ScheduleResourceLoad`，body 怎麼處理沒有讀到（`PingLoad.cpp` 抓不到）。
+17. **兩個分頁的基準 case 是 `cookie-round-trip-while-loading`，和 `main` 比**（2026-12-15，第 3 段開始前；回答原本「待決定」的「兩個分頁的基準 case 的做法」）：頁面放一個別的網站的 iframe（自己的 renderer process），iframe 一直載入 32 MiB 的不串流 `<script>`（這份改的路；改之前是一則大訊息），頁面同時量 `cookie-round-trip`（讀要經過 Browser 的 IO thread 和 network 的 thread，和下載共用）；和沒有下載的 `cookie-round-trip` 比，也 `--against` 比。不選兩個真的分頁：`bench.py ipc` 一個 case 一頁，要改工具，Chrome 會節流背景分頁的 timer（記得的，沒有讀原始碼），兩邊比不起來；別的網站的 iframe 一樣是另一個 renderer、共用 Browser 的 thread。不選量輸入的延遲：headless 下頁面量不到從 Browser 收到輸入到 handler 的時間。比較的「改之前」是 `main`（`506a95fc`，只有這份 RFC 的草稿）：`bench.py ipc --against 506a95fc --runs 5`，在 `../machopo-against` checkout、build 在 `target/against`（2026-12-15 確認可以用），頁面用工作目錄的，新的 case 兩邊都量得到。量測的方法沒有三家的對照。
+18. **第 3 段分三步**（2026-12-15）：3a `blob:`（第 14、15 條）；3b beacon（第 16 條）；3c 新的基準 case、全部的 case `--against` 和照第 4 條的判斷、收尾。每一步各自有測試和 mutation test。這是 machopo 自己怎麼排工作，沒有三家的對照。
 
 ## 待決定
 
-- 每一段開始時定的：第 3 段在記憶體裡的 blob 是不是也一律開 pipe、兩個分頁的基準 case 的做法。
+（沒有）
 
 ## 之後的可能
 
