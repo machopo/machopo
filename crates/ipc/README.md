@@ -40,7 +40,7 @@ match consumer.read(64 * 1024) {
 - **寫是 async、讀不等待**：寫的一側在 network service 的 tokio 上，背壓就是 `write` 在那裡等；讀的一側是有自己的 event loop 的 thread（renderer 的 main thread），不放 executor：`read` 回現在有的，`watch` 給的 callback 在管道變成可讀時被呼叫一次（Mojo 的 `SimpleWatcher`），由它排一個 task 來讀。
 - **`watch` 什麼時候呼叫**：開始 watch 時已經可讀（有資料、或 producer 已經不在）就當場呼叫；之後每次 `read` 回 `Empty`，下一次寫或 producer 的結束呼叫一次（在 producer 的 thread 上）。讀到 `Empty` 或 `Done` 才要求下一次通知，讀了自己那一份就停的 task 要自己排下一個。callback 在放開鎖之後呼叫。
 - **兩端的結束**：`Producer` drop 是結尾，consumer 讀完剩下的才是 `Done`；`Consumer` drop 時沒讀的丟掉，producer 的 `write`（等著的也是）回 `Closed`。
-- **不等的寫**：`Producer::try_write` 整段寫進去或完全不寫（`Full`、`Closed`），不等。給「事先被告知有多少空間」的寫的一端用：送的一端守著容量，所以 `Full` 就是對方的錯。
+- **不等的寫**：`Producer::try_write` 整段寫進去或完全不寫（`Full`、`Closed`），不等。給知道有空間的寫的一端用（今天是測試一次把管道寫好）；跨 process 的管道收的那一側不經過它，讀的一方直接讀 ring（下面的「跨 process 的管道」）。
 - **讀進呼叫的人的 buffer**：`Consumer::read_into(&mut vec, max)` 把最多 `max` 個接在 `vec` 後面（Mojo 的 `ReadData`），回 `ReadInto::Data(n)`、`Empty`、`Done`；`vec` 長不了那麼多時回錯誤、什麼都不讀。背後是 ring 的管道直接從 ring 複製到那裡，`read` 則先複製成一段自己的 `Bytes`；單一 process 的管道兩種一樣（`read` 不複製，`read_into` 接上去那一次）。要整個 body 的讀者（renderer 收齊 body 的 `body_collector`）用它，少一次複製。
 - **`Consumer` 放在訊息裡就跟著訊息過通道**（Mojo 的訊息裡的 handle）：`Consumer` 能序列化，但只有這個 crate 的 `codec` 做得完。序列化時它把管道從值裡取走（留下的值讀起來是已經結束的管道，drop 不關任何東西）；同一個值序列化第二次是錯誤。別的格式（JSON、純 postcard）序列化它會被拒絕，管道還給那個值；反過來也只有從 `ipc` 的訊息裡讀得出來。做法是一個保留的名字（`$ipc::data_pipe::Consumer`）讓 codec 認出它，管道本身在那一次呼叫裡經過一個 thread-local 交到 codec 手上（serde 的資料模型裡放不了一條管道）；別的型別用了那個名字拿不到管道。`Consumer::capacity()` 是它的容量。
 - **讀了多少的掛勾**：`Consumer::observe` 給一個 `ReadObserver`，之後每次讀到資料、讀到結尾都告訴它，`Consumer` drop 時它跟著 drop。跨 process 的管道收的那一側用它回報和取消；單一 process 時不掛。

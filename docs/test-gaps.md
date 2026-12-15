@@ -386,6 +386,7 @@
 - **文字分析留著 ICU4X 的 line segmenter**（`text` 的 `Analyzer::line_segmenter`）：每次都重建一個結果一樣（每種斷行規則拿到的是不是自己的那一個有測試），只是每次分析多在 ICU 的資料裡找一次字典和模型（Editor-TipTap 約 0.3 ms）。要守的話數建了幾次。
 - **文字分析不查表的三條路**（`text` 的 `analysis`：`emoji.rs` 的 `may_make_emoji`、`script.rs` 的 `stays_latin`、`mod.rs` 的 `alone_in_grapheme`）：範圍縮小、或永遠不走這三條路時結果一樣（走了的時候 debug build 和查表的比對，範圍太大有測試對 ICU 的資料抓到），只是每個字元多查幾張表：Speedometer 的 Editor-TipTap 約慢兩成（2026-12-05 量的：95.8 對 81.4 ms）。要守的話數每一條走了幾次。
 - **`layout` 從盒子找一個元素的 fragment、捲動容器和它們的順序**（`BoxTree::fragment_of`：游標所在的 block、iframe 的 child frame 的大小；`scroll_anchor_offset` 找捲動容器的 `port_on`、`scroll_containers_in_tree_order`）：改回從根走時答案一樣（`layout` 的 `Page` 每次檢查都和從根走的逐 bit 比），只是 layout 之後每次多走整棵樹。經過 `Geometry` 的查詢有計數（`entered_for_testing`、`lines_for_testing`），這幾個不經過它。要數：`BoxTree::path` 往下走的步數，在兄弟多十倍的頁面上斷言不變。
+- **收齊 body 時從 ring 直接讀到 body 的後面**（`renderer` 的 `body_collector.rs` 用 `ipc` 的 `Consumer::read_into`）：改回 `read` 再接上去時結果一樣，每個位元組多複製一次；多的那一次在 `ipc` 之外、不是 span，`shell` 的 `hot_paths` 數到的 `ipc::CopyFromRing` 照舊。時間上也看不出來：原本 renderer 的 IO thread 先從 ring 複製成一段 `Bytes`、收齊時再接上去，換成這個讀法時，`bench.py ipc` 的 `script`、`medium-scripts` 的區間和之前重疊（2026-12-16 量的）。要守的話數 renderer 的 IO thread 複製的位元組，不只 `ipc` 裡的 span。
 
 
 ## 等價、不用處理的 mutation

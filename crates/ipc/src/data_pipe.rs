@@ -383,10 +383,9 @@ impl Producer {
 
 impl Producer {
     /// Writes all of `data` now, or none of it: never waits. For a writer
-    /// that is told how much room there is before it is given the bytes
-    /// (the receiving end of a pipe between processes, whose sender keeps
-    /// to the capacity): [`TryWriteError::Full`] is then the sender's
-    /// mistake.
+    /// that knows there is room, as a test filling a pipe does; the
+    /// receiving end of a pipe between processes doesn't write here, its
+    /// reader reads the ring.
     pub fn try_write(&mut self, data: Bytes) -> Result<(), TryWriteError> {
         let wake = {
             let mut state = self.shared.lock();

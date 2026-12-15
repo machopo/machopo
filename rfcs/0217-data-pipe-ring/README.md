@@ -1,13 +1,13 @@
 # RFC 0217：data pipe 的位元組放進共用記憶體的 ring
 
 - 開始日期：2026-12-15
-- 狀態：🚧 已排程：2026-12-15（進度在 [`progress.md`](progress.md)）
+- 狀態：✅ 已完成：2026-12-16（驗收和做過的檢查在 [`progress.md`](progress.md)）
 - 起因：[RFC 0215](../0215-subresource-response-bodies/README.md) 的「已決定的事項」第 4 條和「之後的可能」；[RFC 0203](../0203-process-boundary-roadmap/README.md) 的「之後的可能」（不是路線圖的子 RFC：路線圖不再加新的子 RFC）
 - 細節：[`details.md`](details.md)（今天的程式、RFC 0215 驗收時量到的、Chromium、Firefox、WebKit 的做法）
 
 ## 摘要
 
-跨 process 的 data pipe 的位元組不再放在通道上的訊息裡：開 pipe 時 Browser 給那條 pipe 一塊共用記憶體（region），當成 ring 用，位元組寫在裡面，訊息只帶「寫了幾個」「讀了幾個」（Chromium 的做法）。renderer 拿到的 mapping 只能讀。讀的一方直接從 ring 複製到它要的地方，由 renderer 收齊的 body 每個位元組從複製四次加上 kernel 的兩次，變成兩次。ring 照 body 的長度選大小，用完回到池子給下一條 pipe，空著的超過一點備用就放掉；每個 renderer 同時拿著的有上限，超過或建不出來的載入是網路錯誤，沒有退回訊息的路。分兩段：先讓 renderer 的 IO thread 從 ring 讀（B-1），量過再讓讀的一方直接讀（B-2）。
+跨 process 的 data pipe 的位元組不再放在通道上的訊息裡：開 pipe 時 Browser 給那條 pipe 一塊共用記憶體（region），當成 ring 用，位元組寫在裡面，訊息只帶「寫了幾個」「讀了幾個」（Chromium 的做法）。renderer 拿到的 mapping 只能讀。讀的一方直接從 ring 複製到它要的地方，由 renderer 收齊的 body 每個位元組從複製四次加上 kernel 的兩次，變成兩次。ring 照 body 的長度選大小，用完回到池子給下一條 pipe，空著的超過一點備用就放掉；每個 renderer 同時拿著的有上限，超過或建不出來的載入是網路錯誤，沒有退回訊息的路。分兩段做：先讓 renderer 的 IO thread 從 ring 讀（B-1），量過再讓讀的一方直接讀（B-2），B-2 比較快，留著。
 
 ## 動機
 
@@ -29,12 +29,12 @@ RFC 0215 之後，要整個 body 的載入都走 data pipe，而 machopo 的 dat
 - **renderer 的 main thread 多的約 7.6%**（`details.md`）：這份量不回來時另外查（第 6 條）。
 - **`--single-process`**：兩端在同一個 process，pipe 本來就不複製，不變。
 - **region 其他的用法**：`BigBuffer`、`SharedBuffer`、lane 怎麼用不變。
-- **`ipc` 其他只長不縮的**（Browser 和 renderer 寫的 region 池、lane、編碼和接收訊息的 buffer）：「之後的可能」（第 14 條）；做完時記進 `docs/limitations.md`。
+- **`ipc` 其他只長不縮的**（Browser 和 renderer 寫的 region 池、lane、編碼和接收訊息的 buffer）：「之後的可能」（第 14 條）；記在 `docs/limitations.md` 的「隔離」。
 - **邊收邊處理**：RFC 0215 的「之後的可能」。
 
 ### 預計解決的 `docs/limitations.md` 條目
 
-無：這份改的是複製的次數（在 `docs/hot-paths.md` 的「子資源」那幾列）和留著的記憶體，今天的限制裡沒有寫到這兩件。做完時會多兩條限制：ring 用完時的載入失敗（「缺點」的第 3 點），和 `ipc` 其他只長不縮的（第 14 條）。
+無：這份改的是複製的次數（在 `docs/hot-paths.md` 的「子資源」那幾列）和留著的記憶體，原本的限制裡沒有寫到這兩件。多了兩條限制：ring 用完時的載入失敗（「網路」；「缺點」的第 3 點），和 `ipc` 其他只長不縮的（「隔離」；第 14 條）。
 
 ### 和其他 RFC 的先後
 
@@ -42,14 +42,14 @@ B2 也改 `crates/ipc/src/data_pipe.rs` 和 `endpoint`：這份排在 B2 之前�
 
 ## 設計概要
 
-給網頁的作者：看不出差別。只有一個新的失敗：同一個 renderer 同時開著的 pipe 用完 ring 的上限時（照第 7、8、13 條的起點，不知道長度或大的 body 同時超過 512 條，64 KiB 以下的超過 4,096 條），之後的載入是網路錯誤（Chromium 在一個 process 同時進行中的請求超過 2,700 個時也是網路錯誤）。
+給網頁的作者：看不出差別。只有一個新的失敗：同一個 renderer 同時開著的 pipe 用完 ring 的上限時（照第 7、8、13 條，不知道長度或大的 body 同時超過 512 條，64 KiB 以下的超過 4,096 條），之後的載入是網路錯誤（Chromium 在一個 process 同時進行中的請求超過 2,700 個時也是網路錯誤）。
 
 給之後改這部分程式的人：
 
 - **開 pipe**：Browser 從那條通道的 ring 池子拿一塊 region（照 body 的長度選大小，第 7 條），讓它跟著開 pipe 的訊息過去；renderer map 成只能讀的（`create(len, false)`，`soundness.md` 的 K2）。拿不到時 pipe 不開，帶著它的那則訊息送不出去（`SendError::Refused`），上層照今天送不出去的路變成網路錯誤（第 4 條）。
 - **寫**：Browser 的 IO thread 照額度（`core::credit`，今天的）把來源的位元組寫進 ring 的空的那一段（繞回時分兩段），送 `PipeData`，只帶寫了幾個。讀寫的位置兩邊各自從數量算，不放在共用記憶體裡（Chromium 也是）。
-- **讀**：第 1 段（B-1）renderer 的 IO thread 收到 `PipeData` 時從 ring 複製成 `Bytes`、寫進 renderer 這一側的 pipe，上面的程式不改；第 2 段（B-2）讀的一方直接從 ring 讀，收齊的一方複製進它的 body。讀了多少照今天送 `PipeRead`。
-- **還**：讀的一端放掉 pipe 時一律送一則 `PipeClosed`（讀到結尾的也送），寫的一端收到時那條 pipe 的 ring 回到池子，下一條 pipe 用；池子裡空著的超過備用的量（起點 8 MiB）時從最長的放掉，送 `Withdrawn` 叫對方 unmap（第 3、10、13 條）。
+- **讀**：renderer 的 IO thread 收到 `PipeData` 時只記寫了多少、叫醒讀的一方；讀的一方在自己的 thread 上直接從 ring 複製，收齊的一方接在它的 body 後面（B-2）。讀了多少照今天送 `PipeRead`。先做的 B-1（IO thread 從 ring 複製成 `Bytes`、寫進 renderer 這一側的 pipe）量過之後換成 B-2（第 2 條）。
+- **還**：讀的一端放掉 pipe 時一律送一則 `PipeClosed`（讀到結尾的也送），寫的一端收到時那條 pipe 的 ring 回到池子，下一條 pipe 用；池子裡空著的超過備用的量（8 MiB）時從最長的放掉，送 `Withdrawn` 叫對方 unmap（第 3、10、13 條）。
 - **拿掉的**：`PipeData` 帶位元組的路，和 `ipc::CopyToMessage`、`ipc::CopyFromMessage` 在 pipe 上的那兩種複製。
 
 ## 詳細設計
@@ -67,7 +67,7 @@ B2 也改 `crates/ipc/src/data_pipe.rs` 和 `endpoint`：這份排在 B2 之前�
 
 - **另一個池子**：ring 不和 `BigBuffer` 的池子共用（第 7 條），用同一套大小和選塊的規則（`class_len`、`best_fit`、`admits`，Verus 證明過），上限另外設（`Config` 多一項）。
 - **生命週期**：開 pipe 時拿出來，到讀的一端的 `PipeClosed` 到為止都屬於那條 pipe；這段期間寫的一端寫空的那一段，讀的一端讀有資料的那一段。之後回到池子；池子裡空著的合計超過備用的量時，從最長的拿掉、送 `Withdrawn`，到不超過為止（第 3、13 條）。這是 `ipc` 第一次有「出去了還在寫」的 region：今天的規則（`soundness.md` 的 I10）是出去了就不再寫。新增一條不變式：寫的一端只寫 `core::ring` 說空的那幾段，只經過指標複製（和 `Pool::put` 一樣），不把 region 借成 slice；對方的 mapping 只能讀（K2）。
-- **讀的一端**：ring 在它的表裡（`Table`），讀時照 I3 只複製出來（`copy_out`），位置和長度照 G1 檢查。renderer 信任 Browser（I5），但不靠它：讀的程式和讀任何對方寫的 region 是同一份。
+- **讀的一端**：ring 在它的表裡（`Table`），讀的一方在自己的 thread 上照 I3 只複製出來（`copy_out_of_ring`，接在它的 `Vec` 後面），位置和長度照 G1 檢查。renderer 信任 Browser（I5），但不靠它：讀的程式和讀任何對方寫的 region 是同一份。
 
 ### 訊息（`core::control`）
 
@@ -104,8 +104,9 @@ B2 也改 `crates/ipc/src/data_pipe.rs` 和 `endpoint`：這份排在 B2 之前�
 
 ### 讀的一端
 
-- **第 1 段（B-1）**：renderer 的 IO thread 收到 `PipeData` 時，從 ring 複製那幾個位元組成一個 `Bytes`（新的 copy span `ipc::CopyFromRing`），寫進 renderer 這一側的 pipe（今天的 `Producer::try_write`）。讀的一方和 `PipeRead` 都和今天一樣。
-- **第 2 段（B-2）**：renderer 這一側的 `Consumer` 多一種背後是 ring 的：`PipeData` 只延長可讀的數量、叫醒 `watch`；`read` 從 ring 複製成 `Bytes`；新的讀法把位元組直接複製進呼叫的人給的 buffer，`body_collector` 用它接成一塊（今天的 `extend_from_slice` 那一次）。讀了多少照 `ReadReport` 送 `PipeRead`，從讀的那條 thread 送（`Sender::send` 哪條 thread 都可以）。串流的 `fetch()` 的複製在讀它的 thread 上（main thread），取代它今天從 `Bytes` 的那一次（第 17 條）。
+renderer 這一側的 `Consumer` 背後是 ring（`data_pipe::ring`）：IO thread 收到 `PipeData` 只延長可讀的數量、叫醒 `watch`（`RingProducer::wrote`；說寫了的加上還沒讀的比 ring 長是 `PipeOverrun`）。讀的一方在自己的 thread 上從 ring 複製（新的 copy span `ipc::CopyFromRing`）：`read` 複製成 `Bytes`；`read_into` 直接接在呼叫的人的 buffer 後面，`body_collector` 用它，收齊的 body 沒有另外接成一塊的那一次。讀了多少照 `ReadReport` 送 `PipeRead`，從讀的那條 thread 送（`Sender::send` 哪條 thread 都可以）。串流的 `fetch()` 的複製在讀它的 thread 上（main thread 或 worker 的 thread），取代它從 `Bytes` 的那一次（第 17 條）。讀的一方放掉 pipe 時先標成關掉、才送 `PipeClosed`：IO thread 看到同一塊 ring 被下一條 pipe 要時，前一條已經不讀了。
+
+第 1 段先做 B-1：renderer 的 IO thread 收到 `PipeData` 時從 ring 複製成 `Bytes`，寫進 renderer 這一側（同一個 process 的那一種）的 pipe，讀的一方和原本一樣。B-1 是 B-2 的前半；第 2 段量過 B-2 比較快，留 B-2（第 2 條）。
 
 ### 平台
 
@@ -120,7 +121,7 @@ B2 也改 `crates/ipc/src/data_pipe.rs` 和 `endpoint`：這份排在 B2 之前�
 - **跨 process**：renderer 寫不了 ring（`process_channel.rs`、`pipe_in_message.rs`）；`--single-process` 不變。
 - **熱路徑**：`docs/hot-paths.md` 的計數測試（`crates/shell/tests/it/hot_paths.rs`）改成 ring 的複製和訊息數；加上新建的 ring 的數目：同一個工作量跑第二輪時新建幾塊（第 15 條）。
 - **壓力測試**（`test.py boundary`）：整套照舊；加一個情境（`pipes-past-the-ring-limit`）：用真的上限，超過的載入是網路錯誤、「失敗」的表每一列照表上的失敗（導覽是 `ERR_INSUFFICIENT_RESOURCES` 的錯誤頁，第 16 條）、放掉之後載入得了、Browser 的記憶體在預設的 128 MiB 以內。原本寫的是在測試裡把上限調小；改成真的上限，因為整套的情境都是對著真的上限跑（「剛好超過」），調小要多一個只給測試用的開關。body 用 1 KiB 的 gzip：解開之後多長不知道，每個拿一塊 512 KiB 的 ring，但 Browser 真的寫的只有 1 KiB，記憶體檢查量到的是留著的，不是每個載入自己的 data pipe（1 MiB 的 body 時 Browser 多 943 MiB，大部分是 network service 那一側每個載入的 512 KiB，是「沒有同時的載入數的上限」那條已知限制）。
-- **量測**：`bench.py ipc` 全部的 case，`--against` RFC 0215 做完時（`b00791b2`）；`medium-scripts` 另外和 RFC 0215 之前（`506a95fc`）比（第 6 條）；1c 比容量 512 KiB 和 2 MiB（第 8 條），和備用的量：`medium-scripts` 的 8 MiB 對全部留著，每個 case 數新建的 ring（第 15 條）。
+- **量測**：`bench.py ipc` 全部的 case。1c 量 B-1 對 RFC 0215 做完時（`b00791b2`）、容量 512 KiB 對 2 MiB（第 8 條）、備用的量（`medium-scripts` 的 8 MiB 對全部留著，每個 case 數新建的 ring，第 15 條）；2b 量 B-2 對 B-1（第 2 條），和驗收：B-2 對 `b00791b2`、`medium-scripts` 對 RFC 0215 之前（`506a95fc`）（第 6 條）。數字在 `progress.md`。
 - **WPT**：在本機跑 `fetch/`、`xhr/`、`workers/`、`html/semantics/scripting-1/`、`FileAPI/`。
 - **mutation test**：每一步的新行為。
 - `crates/ipc/soundness.md`：新的 `unsafe` 和不變式（`core/region.rs` 寫 ring 的地方）；只能靠審查的寫進 `docs/test-gaps.md`。
@@ -139,16 +140,16 @@ B2 也改 `crates/ipc/src/data_pipe.rs` 和 `endpoint`：這份排在 B2 之前�
 
 - **`ipc` 多一種 region 的用法和新的 `unsafe`**：「出去了還在寫」的 region，第一次有一塊共用記憶體同時被這一端寫、被對方讀。範圍算術靠 Verus，其餘靠不變式、fuzz、Miri 和審查。
 - **每條開著的 pipe 佔一塊 region**：沒有空的可以用時要建、封、送 handle、兩邊各 map 一次；用完回到池子，空著的超過備用的量就放掉，所以一陣很多載入過去之後，下一陣又要建。開著的 pipe 多時最多佔到上限（256 MiB，Windows 上是預訂的記憶體），長期留的是備用的量。
-- **新的、頁面看得到的失敗**：同時開著的 pipe 超過上限時載入是網路錯誤。machopo 沒有「同時進行中的載入數」的上限（C2），也沒有每個 host 6 條連線，所以這個數由頁面決定；照長度建讓小的 body 不太佔額度，上限高到一般的頁面碰不到（大的 512 條），做完時記進 `docs/limitations.md`。
-- **B-2 把串流的讀者的複製搬到讀它的 thread**：`fetch()` 的是 main thread，取代它今天從 `Bytes` 的那一次，次數不變（第 17 條）。
-- **不保證量得回來**：`perf` 看到多的主要是 IO thread，但 `medium-scripts` 的吞吐量可能受 main thread 限制，main thread 多的 7.6% 原因不明（第 6 條）。
+- **新的、頁面看得到的失敗**：同時開著的 pipe 超過上限時載入是網路錯誤。machopo 沒有「同時進行中的載入數」的上限（C2），也沒有每個 host 6 條連線，所以這個數由頁面決定；照長度建讓小的 body 不太佔額度，上限高到一般的頁面碰不到（大的 512 條），記在 `docs/limitations.md` 的「網路」。
+- **B-2 把串流的讀者的複製搬到讀它的 thread**：`fetch()` 的是 main thread，取代它原本從 `Bytes` 的那一次，次數不變（第 17 條）；2b 量到 `fetch-body` 反而快了 10%。
+- **`medium-scripts` 只回到區間重疊**：`perf` 看到 RFC 0215 多的主要是 IO thread，這份拿掉了；驗收時和 RFC 0215 之前區間重疊，但中位數還慢 3%。RFC 0215 看到 main thread 多的約 7.6%，原因不明，這份沒有查（第 6 條）。
 
 ## 理由和其他做法
 
 完整的比較在 `details.md` 的「做法的比較」和「ring 的大小和上限」。
 
 - **做法**（第 1 條）：A（每段借池子的一塊 region，Firefox 和 WebKit 在 macOS 上的形狀）回到 RFC 0215 之前的三次，改得最少，但要和 `BigBuffer` 搶池子、每段多一則 `Released`，之後要做 B 時白做。C（不用共用記憶體，直接編進 frame、收的一側不複製就拿走）留著 kernel 的兩次，要動 `core::frame`、`channel` 和每個平台讀的緩衝區，macOS 上不一定做得到。B-2 是唯一做到兩次、沒有 kernel 複製的。
-- **分段**（第 2 條）：B-1 是 B-2 的前半，先量 B-1 不多做事；B-2 多的機制量到有差才留。
+- **分段**（第 2 條）：B-1 是 B-2 的前半，先量 B-1 不多做事；B-2 多的機制量到有差才留，量到 `fetch-body` 快了 10%，留著。
 - **退路**（第 4 條）：拿不到 ring 時可以退回今天的 `PipeData` 帶位元組，頁面不會失敗；不留，只有一條路。
 - **大小和上限**（第 7、13 條）：一律等於容量（Chromium）在圖片多的頁面上就碰到上限；限條數（Chromium 的 2,700）讓 Browser 最多留約 1.3 GiB（512 KiB）到 5.3 GiB（2 MiB）。用完會縮，所以上限可以高到一般的頁面碰不到，又不長期佔著。
 
@@ -163,11 +164,11 @@ B2 也改 `crates/ipc/src/data_pipe.rs` 和 `endpoint`：這份排在 B2 之前�
 2026-12-15 逐條確認（第 9 到第 14 條是第 1 段開始前定的，第 15、16 條是 1b 開始前定的；第 13 條改了第 3、7 條）：
 
 1. **做法是 B-2**（2026-12-15）：每條 pipe 一塊 region 當 ring，讀的一方直接從 ring 複製到它要的地方。由 renderer 收齊的 body 每個位元組複製兩次，沒有 kernel 的複製；`PipeData` 只帶數量。不選 A（每段借池子的一塊 region，三次）：要和 `BigBuffer` 搶池子、每段多一則 `Released`，之後還是要做 B。不選 B-1 就停（三次）：少的那一次是收齊的一方本來就要做的接成一塊。不選 C（直接編進 frame、收的一側不複製就拿走，兩次加 kernel 兩次）：kernel 的複製和每段一次系統呼叫留著，要動每個平台讀的緩衝區，macOS 的 Mach 訊息不一定做得到。對照（讀原始碼，`details.md`）：Chromium 是 B（`mojo/core/ipcz_driver/data_pipe.cc`），寫的一側預設先寫進暫存區再複製進 ring，所以也是兩次；Firefox 的 HTTP 回應是一則一則的訊息，超過 64 KiB 的那則新建一塊共用記憶體（A 的形狀，但每則新建），它的 `DataPipe` 是 ring、用在 `nsIInputStream`；WebKit 在 macOS 上每則新建一塊、收的一方不複製，在 Linux 上放在訊息裡。
-2. **分兩段：先 B-1，量過再 B-2**（2026-12-15）：B-1 是 B-2 的前半（ring、每條 pipe 的 region、`PipeData` 只帶數量、上限和失敗），分開做不多做事。B-2 多的機制（`Consumer` 背後是 ring 的那一種、直接複製進 buffer 的讀法）量到少掉一次複製確實有差才留，不然留在 B-1。不選直接做 B-2：量不到兩者的差，多的機制留不留沒有根據。這是 machopo 自己怎麼排工作，沒有三家的對照。
+2. **分兩段：先 B-1，量過再 B-2**（2026-12-15）：B-1 是 B-2 的前半（ring、每條 pipe 的 region、`PipeData` 只帶數量、上限和失敗），分開做不多做事。B-2 多的機制（`Consumer` 背後是 ring 的那一種、直接複製進 buffer 的讀法）量到少掉一次複製確實有差才留，不然留在 B-1。不選直接做 B-2：量不到兩者的差，多的機制留不留沒有根據。這是 machopo 自己怎麼排工作，沒有三家的對照。**2b 量過，留 B-2**（2026-12-16）：B-2 對 B-1（`bench.py ipc --against 03948f8e --runs 5`）`fetch-body` 快了 10%、區間不重疊，其他 case 區間重疊；收齊 body 的 `script`、`medium-scripts` 少的那一次複製在時間上看不出來（數字在 `progress.md`）。
 3. **ring 用完回到池子重複用，空著的超過備用的量就放掉**（2026-12-15；原本是「到通道結束才放掉」，第 1 段開始前改成留一點備用，第 13 條）：同一條通道的 ring 回到池子，下一條 pipe 用；空著的不用再建、封、送 handle、map，今天的 region 池子也是重複用的。不選每條新建、用完就放（Chromium：`DataPipe::CreatePair` 每次 `UnsafeSharedMemoryRegion::Create`）：每個載入多幾次系統呼叫。不選全部留到通道結束（原本選的）：用過的 ring 一直佔著，最多到上限，上限就不能定高（第 13 條）。
 4. **超過上限或建不出 region 的載入失敗，不留退路**（2026-12-15）：頁面看到網路錯誤，走今天送不出去的路（`SendError::Refused` → A1 的 `ReplyRefused`）。`PipeData` 帶位元組的路拿掉，`ipc` 的 pipe 只有一條路。不選超過時退回 `PipeData` 帶位元組（像 `BigBuffer` 沒有空塊時放在訊息裡）：頁面不會因此失敗，但留著兩條路和今天的複製；使用者確認不要退路。對照：Chromium 建不出共用記憶體時 `URLLoader` 以 `ERR_INSUFFICIENT_RESOURCES` 結束（`url_loader.cc`），沒有別的路；Firefox 的 `MessageBufferWriter` 建不出共用記憶體時放回訊息裡。
 5. **ring 的範圍算術用 Verus 證明**（2026-12-15）：繞回、切成兩段、寫的不碰還沒讀的。和 `core::fit`、`core::credit` 一樣是 `verus!` 裡跑的程式。不選只靠測試和 fuzz：算錯是寫到對方正在讀的地方，測試只有剛好碰到那個長度和位置才看得到。這是 machopo 自己的驗證方式，三家沒有可以對照的證明。
-6. **驗收**（2026-12-15）：`medium-scripts` 回到 RFC 0215 之前（`506a95fc`）的數字（兩邊的 95% 區間重疊或更快），其他 case 和 RFC 0215 做完時（`b00791b2`）比不能變差（區間不重疊算變差）。量不回來時記下結果，renderer 的 main thread 多的約 7.6% 另外查，不在這份。不選在這份裡接著查：這份的範圍是 pipe 的傳輸。量測的方法沒有三家的對照。
+6. **驗收**（2026-12-15）：`medium-scripts` 回到 RFC 0215 之前（`506a95fc`）的數字（兩邊的 95% 區間重疊或更快），其他 case 和 RFC 0215 做完時（`b00791b2`）比不能變差（區間不重疊算變差）。量不回來時記下結果，renderer 的 main thread 多的約 7.6% 另外查，不在這份。不選在這份裡接著查：這份的範圍是 pipe 的傳輸。量測的方法沒有三家的對照。**2b 驗收過了**（2026-12-16，B-2）：對 `b00791b2` 沒有變差的，`fetch-body`、`medium-scripts` 變快、區間不重疊；`medium-scripts` 對 `506a95fc` 區間重疊（中位數還慢 3%）。數字在 `progress.md`。
 7. **ring 照 body 的長度建**（2026-12-15；上限原本是容量 × 128（64 MiB），第 1 段開始前改成 256 MiB，第 13 條）：知道長度的用 `class_len` 放得下的最小的那一種（64 KiB 起，最多到容量），不知道的（沒有 `Content-Length`、壓縮過的）用容量；每個 renderer 同時拿著的 ring 合計有上限（第 13 條），和 `BigBuffer` 的池子分開算。大部分子資源的 body 小、長度知道，64 KiB 以下的 body 同時能開的 pipe 是一律等於容量時的八倍（`details.md` 的「ring 的大小和上限」）。不選一律等於容量、上限 32 MiB（P1）：同時 65 個載入就失敗，圖片多的頁面在一般使用下會壞（machopo 沒有同時的載入數的上限，也沒有每個 host 6 條連線）。不選照 Chromium 限條數（P5）：Browser 最多替一個 renderer 留約 1.3 GiB（512 KiB）到 5.3 GiB，Windows 建時就預訂；同時的載入數的上限是 C2。不選和 `BigBuffer` 的池子一起算：pipe 多的時候把導覽的 body、WebSocket 這些擠到訊息裡。對照：Chromium 每條 pipe 一律 2 MiB（64 位元的桌面平台，`loading_params.cc`），沒有記憶體的預算，間接的上限是每個 process 2,700 個請求（`network_context.h`）；Firefox 的窗口 1 MiB、每則新建；WebKit 沒有看到窗口。
 8. **容量在 1c 量過再定**（2026-12-15）：B-1 做好時 512 KiB 和 2 MiB 各量一次 `bench.py ipc`。2 MiB 沒有明顯比較快（區間重疊）就用 512 KiB；比較快就由使用者決定接不接受 2 MiB（上限 256 MiB 時大的 body 同時 128 條；原本寫的「一個 renderer 最多長期留 256 MiB」，第 13 條之後只在那麼多 pipe 同時開著時才佔）。數字定了寫進這一條。對照：Chromium 給回應的 body 的 pipe 在 64 位元的桌面平台是 2 MiB、ChromeOS 和 32 位元是 512 KiB（`loading_params.cc`）；RFC 0215 定 512 KiB 時寫的「照 Chromium」只對了後者。**1c 量過，留 512 KiB**（2026-12-16）：2 MiB 對 512 KiB（B-1，`bench.py ipc --against 03948f8e --runs 5`，只有 body 超過 512 KiB 的三個 case）`fetch-body`、`cookie-round-trip-while-loading` 區間重疊，`script`（8 MiB）慢了 5%、區間不重疊（數字在 `progress.md`）。
 9. **ring 用今天的 `Granted` 交過去，`PipeOpened` 帶 region 的編號**（2026-12-15，第 1 段開始前）：新建的 ring 先送 `Granted`（帶 handle，對方記進它的表），重複用的只送 `PipeOpened`。`PipeOpened` 的 `capacity` 拿掉，額度就是那塊的長度。handle 怎麼交、交出去之前不提到它（`Regions.tla` 的 `use_before_grant`）、表怎麼檢查編號，都是 `BigBuffer` 已經在用、驗證過的。不選 `PipeOpened` 新建時自己帶 handle：只在第一次少一則訊息，開 pipe 要多一套收 handle 和檢查的程式，「先交出、再提到」要在 pipe 這邊再做一次。對照（讀原始碼）：Chromium 的 `DataPipe::Serialize` 和 Firefox 的 `DataPipe` 的 `WriteParam(mShmemHandle)` 都讓 handle 跟著 pipe 一起序列化，它們每條 pipe 新建，沒有重複用，所以沒有「只帶編號」；WebKit 沒有 ring。
