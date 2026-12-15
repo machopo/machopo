@@ -9,6 +9,7 @@
     reason = "tests"
 )]
 
+mod buffered;
 mod client;
 mod client_hints;
 mod content_encoding;

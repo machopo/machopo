@@ -1,0 +1,96 @@
+# Step 1a: `net`'s load that hands a short body whole and a long one as
+# its first part and a pipe (`load_buffered`, `buffered::fill`).
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--test", "it", "buffered::"]
+timeout = 300
+
+[[mutant]]
+name = "the piece past the threshold kept whole"
+file = "crates/net/src/buffered.rs"
+from = '''let over = (piece.len() > room).then(|| piece.split_off(room));'''
+to = '''let over = (piece.len() > room).then(Bytes::new);'''
+
+[[mutant]]
+name = "one byte more kept before telling"
+file = "crates/net/src/buffered.rs"
+from = '''let room = BODY_PIPE_CAPACITY.saturating_sub(kept);'''
+to = '''let room = BODY_PIPE_CAPACITY.saturating_sub(kept) + 1;'''
+
+[[mutant]]
+name = "a body of exactly the threshold told as a part"
+file = "crates/net/src/buffered.rs"
+from = '''let over = (piece.len() > room).then(|| piece.split_off(room));'''
+to = '''let over = (piece.len() >= room).then(|| piece.split_off(room));'''
+
+[[mutant]]
+name = "a failure before the threshold taken for the body's end"
+file = "crates/net/src/buffered.rs"
+from = '''            Err(err) => return Filling::Whole(Err(err)),'''
+to = '''            Err(_) => break,'''
+
+[[mutant]]
+name = "past the budget goes on"
+file = "crates/net/src/buffered.rs"
+from = '''                .is_err()'''
+to = '''                .is_err_and(|_| false)'''
+
+[[mutant]]
+name = "the body not charged"
+file = "crates/net/src/buffered.rs"
+from = '''                .grow(u64::try_from(piece.len()).unwrap_or(u64::MAX))'''
+to = '''                .grow(0)'''
+
+[[mutant]]
+name = "a whole body not timed to its end"
+file = "crates/net/src/buffered.rs"
+from = '''        timing.response_end = end;'''
+to = '''        let _ = end;'''
+
+[[mutant]]
+name = "the rest of the piece past the threshold not written"
+file = "crates/net/src/buffered.rs"
+from = '''    let mut first = (!first.is_empty()).then_some(first);'''
+to = '''    let mut first: Option<Bytes> = None;'''
+
+[[mutant]]
+name = "a whole body's charge given back before it is told"
+file = "crates/net/src/lib.rs"
+from = '''                    client.on_whole(result);
+                    // The body is handed on (in the message the client
+                    // sent) or gone.
+                    drop(charge);'''
+to = '''                    drop(charge);
+                    client.on_whole(result);'''
+
+[[mutant]]
+name = "the first part's charge kept while the rest comes"
+file = "crates/net/src/lib.rs"
+from = '''                    // Its first part is handed on: of the body the browser
+                    // keeps now only what the pipe holds, as for a
+                    // streaming load.
+                    drop(charge);
+                    let status = buffered::pump(&url, over, &mut body, producer).await;'''
+to = '''                    let status = buffered::pump(&url, over, &mut body, producer).await;
+                    drop(charge);'''
+
+[[mutant]]
+name = "redirects not waited at"
+file = "crates/net/src/lib.rs"
+from = '''            budget,
+        } => {
+            let result = {
+                let mut tell = |redirect| client.on_receive_redirect(redirect);
+                let redirects = (at_redirects == AtRedirects::Wait).then(|| Redirects {'''
+to = '''            budget,
+        } => {
+            let result = {
+                let mut tell = |redirect| client.on_receive_redirect(redirect);
+                let redirects = (at_redirects != AtRedirects::Wait).then(|| Redirects {'''
+
+[[mutant]]
+name = "a local scheme's whole response timed as if its head came first"
+file = "crates/net/src/buffered.rs"
+from = '''        if local {
+            timing.receive_headers_end = end;
+        }'''
+to = '''        let _ = local;'''

@@ -271,7 +271,7 @@ Wave 4   C2 (M)          E1 (M)
 - render pass 超過上限時 compositor 怎麼辦：合併、不畫超過的、還是把上限調大。Chromium 實測 1,100 個正常。
 - 「守規矩的對端」的 fuzzer 怎麼產生輸入（要是合法的頁面，不是位元組的變異）。
 
-**B1**（已於 2026-12-15 在 [RFC 0215](../0215-subresource-response-bodies/README.md) 確認四條決定，在它的「已決定的事項」：小而到齊的 body 照舊一則訊息、其餘走 data pipe，門檻 512 KiB；renderer 的 IO thread 收齊；renderer 這一側每個載入 1 GiB 的上限；data pipe 不換成 ring）
+**B1**（已於 2026-12-15 在 [RFC 0215](../0215-subresource-response-bodies/README.md) 確認四條決定，在它的「已決定的事項」：小而到齊的 body 照舊一則訊息、其餘走 data pipe，門檻 512 KiB；renderer 的 IO thread 收齊；renderer 這一側每個載入 1 GiB 的上限；data pipe 不換成 ring，驗收時照它的第 4 條的規則判斷要不要另開一份）
 
 - body 由誰收齊。選項：(a) 全部走 data pipe，renderer 收齊（Chromium）；(b) 同 (a)，但小而且已經到齊的 body 跟著回應的開頭一起送（Firefox 對小的回應不做流量控制是同一個想法）；(c) 留在 Browser 收齊，加上大小的上限，分成幾則訊息送（WebKit 的做法，只是它收在另一個 process）。看法：(b)。成本的分析在 `details.md` 的「改走 data pipe 的成本」。
 - renderer 這一側誰讀 pipe（看法：IO thread 收齊才交給 main thread）；收齊時的上限，和超過時是 `error` 還是結束 renderer。
