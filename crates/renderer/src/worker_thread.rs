@@ -1283,7 +1283,11 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         request.mode = RequestMode::NoCors;
         request.credentials = CredentialsMode::SameOrigin;
         request.initiator = Some(self.origin.clone());
-        request.referrer = self.script_url.clone();
+        request.referrer = crate::loader::sanitize_referrer_for_request(
+            self.script_url.as_deref(),
+            RequestDestination::Script,
+            request.initiator.as_deref(),
+        );
         let result = self.load(request)?;
         let script = worker_script(&result)?;
         Some(dom_api::ImportedScript {
@@ -1384,10 +1388,14 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         } else {
             self.origin.clone()
         });
-        request.referrer = match importer {
-            Some(url) => matches!(url.scheme(), "http" | "https").then(|| url.as_str().to_owned()),
-            None => self.script_url.clone(),
-        };
+        let raw_referrer = importer
+            .map(url::Url::as_str)
+            .or(self.script_url.as_deref());
+        request.referrer = crate::loader::sanitize_referrer_for_request(
+            raw_referrer,
+            destination,
+            request.initiator.as_deref(),
+        );
         request.referrer_policy = if outside {
             referrer_policy
                 .or_fallback(self.owner_referrer_policy)
@@ -2861,7 +2869,11 @@ fn script_request(start: &WorkerStart) -> Option<ResourceRequest> {
             .as_ref()
             .map_or_else(|| "null".to_owned(), url::Origin::ascii_serialization),
     );
-    request.referrer = start.owner_referrer.clone();
+    request.referrer = crate::loader::sanitize_referrer_for_request(
+        start.owner_referrer.as_deref(),
+        RequestDestination::Worker,
+        request.initiator.as_deref(),
+    );
     // Window owners snapshot `.effective()` so a later `<meta name="referrer">`
     // cannot race with `DidUpdateReferrerPolicy`. Worker owners have no `<meta>`
     // and keep `Default` so Browser's authoritative `TrustedParams::referrer_policy`

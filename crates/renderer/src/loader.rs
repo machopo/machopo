@@ -358,6 +358,34 @@ impl BlobUrls {
     }
 }
 
+/// Sanitizes a candidate referrer URL before attaching it to an outgoing
+/// [`ResourceRequest`] (Chromium's `Referrer::SanitizeForRequest` plus
+/// strict origin-lock enforcement for [`RequestDestination::Empty`]):
+/// - strips credentials/fragment and downgrades URLs past
+///   [`protocol::network::MAX_REFERRER_URL`] to `origin + "/"`,
+/// - drops non-HTTP(S) / non-tuple URLs to `None`, and
+/// - for [`RequestDestination::Empty`] (`fetch()`, XHR, `sendBeacon`,
+///   `EventSource`), drops the referrer when `initiator` is opaque (`None`
+///   or `"null"`) or does not match the referrer's serialized tuple origin,
+///   keeping the renderer in lockstep with the browser's `InvalidReferrer`
+///   guard.
+pub(crate) fn sanitize_referrer_for_request(
+    raw: Option<&str>,
+    destination: RequestDestination,
+    initiator: Option<&str>,
+) -> Option<protocol::network::BoundedReferrerUrl> {
+    let sanitized = protocol::network::sanitize_referrer_url(raw?)?;
+    if destination == RequestDestination::Empty {
+        let lock = initiator?;
+        let parsed = url::Url::parse(&sanitized).ok()?;
+        let origin = parsed.origin();
+        if !origin.is_tuple() || origin.ascii_serialization() != lock {
+            return None;
+        }
+    }
+    Some(sanitized)
+}
+
 /// The network service's request for a `fetch()`'s, or `None` when the URL
 /// exceeds [`protocol::MAX_URL_BYTES`].
 pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> Option<ResourceRequest> {
@@ -365,7 +393,11 @@ pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> Option<Reso
     resource.method.clone_from(&request.method);
     resource.headers.clone_from(&request.headers);
     resource.initiator = Some(request.initiator.clone());
-    resource.referrer.clone_from(&request.referrer);
+    resource.referrer = sanitize_referrer_for_request(
+        request.referrer.as_deref(),
+        RequestDestination::Empty,
+        Some(&request.initiator),
+    );
     resource.referrer_policy = request.referrer_policy;
     match request.body.as_ref() {
         None => {}
@@ -940,5 +972,107 @@ mod tests {
             from_renderer.try_recv().is_err(),
             "oversized blob URLs must not emit IPC"
         );
+    }
+
+    #[test]
+    fn sanitize_referrer_for_request_bounds_and_enforces_empty_origin_lock() {
+        use protocol::network::MAX_REFERRER_URL;
+
+        // Long fragment is stripped before measuring the 4096-byte cap.
+        let long_hash = format!(
+            "https://user:pass@a.test/dir/page?q=1#{}",
+            "h".repeat(64 * 1024)
+        );
+        assert_eq!(
+            sanitize_referrer_for_request(
+                Some(&long_hash),
+                RequestDestination::Empty,
+                Some("https://a.test"),
+            )
+            .as_deref(),
+            Some("https://a.test/dir/page?q=1")
+        );
+
+        // Exact 4096-byte URL is preserved; 4097-byte URL downgrades to origin.
+        let prefix = "https://a.test/";
+        let exact = format!("{prefix}{}", "p".repeat(MAX_REFERRER_URL - prefix.len()));
+        assert_eq!(
+            sanitize_referrer_for_request(
+                Some(&exact),
+                RequestDestination::Empty,
+                Some("https://a.test"),
+            )
+            .as_deref(),
+            Some(exact.as_str())
+        );
+        let over = format!("{exact}x");
+        assert_eq!(
+            sanitize_referrer_for_request(
+                Some(&over),
+                RequestDestination::Empty,
+                Some("https://a.test"),
+            )
+            .as_deref(),
+            Some("https://a.test/")
+        );
+
+        // `Empty` rejects opaque or mismatched initiators; non-`Empty` allows
+        // cross-origin HTTP(S) referrers (e.g. external stylesheet/module).
+        assert_eq!(
+            sanitize_referrer_for_request(
+                Some("https://a.test/page"),
+                RequestDestination::Empty,
+                Some("null"),
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_referrer_for_request(
+                Some("https://a.test/page"),
+                RequestDestination::Empty,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_referrer_for_request(
+                Some("https://other.test/page"),
+                RequestDestination::Empty,
+                Some("https://a.test"),
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_referrer_for_request(
+                Some("https://cdn.test/mod.js#top"),
+                RequestDestination::Script,
+                Some("https://a.test"),
+            )
+            .as_deref(),
+            Some("https://cdn.test/mod.js")
+        );
+
+        // `fetch_resource_request` applies the same sanitization end-to-end.
+        let req = dom::FetchRequest {
+            id: 1,
+            document: Some(dom::NodeId::from_raw(1)),
+            url: "https://a.test/tiny".into(),
+            method: "GET".into(),
+            headers: Vec::new(),
+            body: None,
+            mode: dom::RequestMode::Cors,
+            credentials: dom::RequestCredentials::SameOrigin,
+            redirect: dom::RequestRedirect::Follow,
+            cache: dom::RequestCache::Default,
+            initiator: "https://a.test".into(),
+            referrer: Some(over),
+            referrer_policy: dom::ReferrerPolicy::Default,
+            keepalive: false,
+            use_cors_preflight: false,
+            is_xhr: false,
+            is_beacon: false,
+        };
+        let resource = fetch_resource_request(&req).unwrap();
+        assert_eq!(resource.referrer.as_deref(), Some("https://a.test/"));
     }
 }

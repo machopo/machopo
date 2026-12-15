@@ -1,23 +1,20 @@
-# Eleven hundred small elements with `backdrop-filter`: a render pass each,
-# past the 1,024 the browser's Viz takes from a renderer. On the ci build
-# (debug assertions) the compositor's own check of the frame panics before
-# it is sent, and the page has no frames after; a release build's renderer
-# sends it and is ended for it (`FrameSink(TooManyRenderPasses)`).
+# Eleven hundred small elements with `backdrop-filter`: the compositor caps
+# render passes at 1,024 (including the root pass) by culling off-screen
+# surfaces and flattening overflowing surfaces inline into their parent pass,
+# so all 10 frames draw cleanly without panicking or triggering
+# `FrameSink(TooManyRenderPasses)`.
 page = "render-passes.html"
 
-[expected]
-result = ["page:1,100 backdrop filters drawn"]
+# On Windows DX12 (both discrete GPU and WARP), the 1,100 CreateSharedImage
+# allocations commit ~1.1 GiB of browser private bytes and remain unreleased
+# while the renderer stays up.
+[expected.win]
+result = ["browser-memory"]
 limitation = "隔離"
 
-# On Windows DX12 (both discrete GPU and WARP), the 1,100 CreateSharedImage
-# allocations sent before the compositor thread panics commit ~960 MiB of
-# browser private bytes and remain unreleased while the renderer stays up.
-[expected.win]
-result = ["browser-memory", "page:1,100 backdrop filters drawn"]
-
 # On macOS Metal (Apple Silicon unified memory), the 1,100 CreateSharedImage
-# allocations sent before the compositor thread panics count ~355 MiB toward
-# the browser's phys_footprint and remain unreleased while the renderer stays up
-# (5 of 5 runs on the ci build, 2026-12-14).
+# allocations count ~355 MiB toward the browser's phys_footprint and remain
+# unreleased while the renderer stays up.
 [expected.mac]
-result = ["browser-memory", "page:1,100 backdrop filters drawn"]
+result = ["browser-memory"]
+limitation = "隔離"

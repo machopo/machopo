@@ -1,7 +1,7 @@
 # RFC 0218：壞訊息理由逐一對過與交錯生命週期原語（A4）
 
 - 開始日期：2026-12-15
-- 狀態：👍 已接受：2026-12-15
+- 狀態：🚧 已排程：2026-12-15
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 A4（`roadmap.md` 的「軌道 A：把結果做對（不改資料怎麼走）」）；依賴 K1（[RFC 0204](../0204-process-boundary-checks/README.md)），與正在進行的 [RFC 0217](../0217-data-pipe-ring/README.md)／主幹線 B2 無核心模組衝突可並行
 - 細節：[`details.md`](details.md)（37 項 `LegacyPending` 逐一盤點、Referrer 9 處裝填點、Compositor pass 建構、Frame Race A／B／C、WebSocket／MessagePort／Viz `SinkAuth` 交錯追蹤、剩餘送端缺口與瀏覽器對照）
 

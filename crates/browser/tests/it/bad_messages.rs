@@ -305,6 +305,34 @@ const CASES: &[Case] = &[
         comes: Comes::Refused(BadMessageReason::InvalidSrcdoc),
         then: nothing_else,
     },
+    Case {
+        name: "a fetch request carrying a cross-origin referrer URL",
+        from: At::Committed,
+        sends: |cx| {
+            let origin = url::Url::parse(&cx.page().url)
+                .expect("page URL")
+                .origin()
+                .ascii_serialization();
+            let mut request =
+                ResourceRequest::try_new(&cx.page().url, RequestDestination::Empty).unwrap();
+            request.mode = RequestMode::Cors;
+            request.initiator = Some(origin);
+            request.referrer = Some(
+                protocol::network::BoundedReferrerUrl::try_new(
+                    "https://elsewhere.test/spoof".to_owned(),
+                )
+                .expect("spoofed referrer fits wire bound"),
+            );
+            RendererHostMsg::FetchResource {
+                request_id: 1,
+                worker: None,
+                loader: cx.page().loader,
+                request,
+            }
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidReferrer),
+        then: nothing_else,
+    },
 ];
 
 #[test]

@@ -1934,13 +1934,25 @@ impl LayerTreeHostImpl {
         let mut resources = Vec::new();
         let mut passes = Vec::new();
         let mut root = PassQuads::default();
+        let mut budget = PassBudget {
+            remaining: protocol::viz::MAX_RENDER_PASSES.saturating_sub(1),
+            flattened: 0,
+        };
         drawing.draw_group(
             0,
             &Target::root(scale, scroll),
             &mut root,
             &mut passes,
+            &mut budget,
             &mut resources,
         );
+        if budget.flattened > 0 {
+            tracing::warn!(
+                flattened = budget.flattened,
+                limit = protocol::viz::MAX_RENDER_PASSES,
+                "compositor: render pass limit reached; flattened excess surfaces into parent pass"
+            );
+        }
         let PassQuads {
             quads,
             states,
@@ -2352,6 +2364,14 @@ impl ActivationSync {
     }
 }
 
+/// Remaining sub-pass slots before hitting [`protocol::viz::MAX_RENDER_PASSES`]
+/// (one slot is always reserved for the root pass).
+#[derive(Clone, Copy)]
+struct PassBudget {
+    remaining: usize,
+    flattened: usize,
+}
+
 /// A pass's quads (front to back), their states, and activation dependencies
 /// collected from drawn surface quads in the pass.
 struct PassQuads {
@@ -2629,6 +2649,7 @@ impl Drawing<'_> {
         target: &Target,
         out: &mut PassQuads,
         passes: &mut Vec<CompositorRenderPass>,
+        budget: &mut PassBudget,
         resources: &mut Vec<TransferableResource>,
     ) -> RectF {
         let mut content = RectF::default();
@@ -2651,15 +2672,65 @@ impl Drawing<'_> {
                     let Some(layer) = self.tree.layers.get(layer) else {
                         continue;
                     };
-                    let drawn = self.draw_layer(layer, group, target, out, resources);
+                    let drawn = self.draw_layer(layer, group, target, out, resources, false);
                     if let Some((rect, clip)) = drawn {
                         add(&mut content, rect, clip);
                     }
                 }
                 Item::Surface(child) => {
-                    let drawn = self.draw_surface(child, group, target, out, passes, resources);
+                    let drawn =
+                        self.draw_surface(child, group, target, out, passes, budget, resources);
                     if let Some((rect, clip)) = drawn {
                         add(&mut content, rect, clip);
+                    }
+                }
+            }
+        }
+        content
+    }
+
+    /// Draws `index` and all its descendant surfaces inline into `parent`'s
+    /// pass (`target`, `out`) without allocating any render pass. Used once a
+    /// frame exhausts its [`protocol::viz::MAX_RENDER_PASSES`] budget:
+    /// per-surface effects (`filter`, `backdrop-filter`, mask) degrade while
+    /// visible layers keep their transforms, clips, opacity, and paint order.
+    fn draw_group_flattened(
+        &self,
+        index: usize,
+        parent: &Group,
+        target: &Target,
+        out: &mut PassQuads,
+        resources: &mut Vec<TransferableResource>,
+    ) -> RectF {
+        let mut content = RectF::default();
+        let Some(group) = self.groups.get(index) else {
+            return content;
+        };
+        let add = |content: &mut RectF, rect: RectF, clip: Option<RectF>| {
+            let rect = clip.map_or(rect, |clip| rect.intersect(&clip));
+            if !rect.is_empty() {
+                *content = if content.is_empty() {
+                    rect
+                } else {
+                    content.union(&rect)
+                };
+            }
+        };
+        for item in group.items.iter().rev() {
+            match *item {
+                Item::Layer(layer) => {
+                    let Some(layer) = self.tree.layers.get(layer) else {
+                        continue;
+                    };
+                    let drawn = self.draw_layer(layer, parent, target, out, resources, true);
+                    if let Some((rect, clip)) = drawn {
+                        add(&mut content, rect, clip);
+                    }
+                }
+                Item::Surface(child) => {
+                    let rect = self.draw_group_flattened(child, parent, target, out, resources);
+                    if !rect.is_empty() {
+                        add(&mut content, rect, None);
                     }
                 }
             }
@@ -2677,10 +2748,17 @@ impl Drawing<'_> {
         target: &Target,
         out: &mut PassQuads,
         resources: &mut Vec<TransferableResource>,
+        flattened: bool,
     ) -> Option<(RectF, Option<RectF>)> {
         let tree = self.tree;
         let scale = tree.device_scale_factor;
         let properties = layer.properties();
+        // Mask layers (`BlendMode::DstIn`) rely on an isolated render surface
+        // and would violate `InvalidFrameSinkMsg::RootBlendMode` or punch holes
+        // into the parent pass if flattened inline.
+        if flattened && properties.blend_mode != BlendMode::SrcOver {
+            return None;
+        }
         if tree
             .property_trees
             .is_backface_culled(properties.transform, self.offsets)
@@ -2847,7 +2925,7 @@ impl Drawing<'_> {
                     RectF::from_size(size)
                 };
                 debug_assert!(
-                    clips.in_layer.is_none(),
+                    flattened || clips.in_layer.is_none(),
                     "a surface layer cannot apply in_layer clip without shifting child origin"
                 );
                 if rect.is_empty() || rect.intersect(&visible).is_empty() {
@@ -2922,6 +3000,15 @@ impl Drawing<'_> {
     /// `target`) into a pass of its own, which goes into `passes`, and
     /// appends the quad drawing it to `out`. What that quad covers in
     /// `target`'s pixels, and the scissor it is cut to there.
+    ///
+    /// Off-screen or empty surfaces are culled and release their reserved pass
+    /// slot; once [`protocol::viz::MAX_RENDER_PASSES`] is reached, overflowing
+    /// surfaces flatten inline into `parent`'s pass instead of exceeding Viz's
+    /// limit.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors draw_group threading passes, budget, and resources cleanly"
+    )]
     fn draw_surface(
         &self,
         index: usize,
@@ -2929,14 +3016,24 @@ impl Drawing<'_> {
         target: &Target,
         out: &mut PassQuads,
         passes: &mut Vec<CompositorRenderPass>,
+        budget: &mut PassBudget,
         resources: &mut Vec<TransferableResource>,
     ) -> Option<(RectF, Option<RectF>)> {
         let trees = &self.tree.property_trees;
         let group = self.groups.get(index)?;
         let effect = trees.effect.get(group.effect.0)?;
         let surface = Target::surface(self, effect)?;
+        let Some(next_remaining) = budget.remaining.checked_sub(1) else {
+            budget.flattened = budget.flattened.saturating_add(1);
+            let rect = self.draw_group_flattened(index, parent, target, out, resources);
+            return (!rect.is_empty()).then_some((rect, None));
+        };
+        let budget_before = *budget;
+        let passes_before = passes.len();
+        let resources_before = resources.len();
+        budget.remaining = next_remaining;
         let mut drawn = PassQuads::default();
-        let content = self.draw_group(index, &surface, &mut drawn, passes, resources);
+        let content = self.draw_group(index, &surface, &mut drawn, passes, budget, resources);
         // What its filter draws, past what was drawn too (cc's render
         // surface's content rect, through `FilterOperations::MapRect`):
         // room for Viz's blur to spread into, clear at the texture's edges.
@@ -3004,20 +3101,12 @@ impl Drawing<'_> {
         } else {
             grow(content, filters_reach(&filters))
         };
-        let output_rect = pass_rect(content)?;
-        // Its effect's own: Viz keeps its texture while frames have it.
-        let id =
-            RenderPassId(u64::try_from(group.effect.0).map_or(u64::MAX, |e| e.saturating_add(2)));
-        passes.push(CompositorRenderPass {
-            filters,
-            backdrop_filters,
-            backdrop_filter_bounds,
-            id,
-            output_rect,
-            damage_rect: output_rect,
-            shared_quad_state_list: drawn.states,
-            quad_list: drawn.quads,
-        });
+        let Some(output_rect) = pass_rect(content) else {
+            passes.truncate(passes_before);
+            resources.truncate(resources_before);
+            *budget = budget_before;
+            return None;
+        };
         let to_target = match (target.space, surface.space) {
             (ClipSpace::Node(parent_transform), ClipSpace::Node(child_transform))
                 if trees.is_fixed(child_transform) == trees.is_fixed(parent_transform) =>
@@ -3055,10 +3144,56 @@ impl Drawing<'_> {
             Some(cut) => output_rect.intersect(&map_rect(&effect_to_surface, cut)),
             None => output_rect,
         };
-        if rect.is_empty() {
+        let clip_rect = clips.rect.map(|clip| target.rect(clip));
+        let target_rect = map_rect(&to_target, rect);
+        let clipped_in_target = clip_rect.map_or(target_rect, |clip| target_rect.intersect(&clip));
+        if rect.is_empty() || clipped_in_target.is_empty() {
+            passes.truncate(passes_before);
+            resources.truncate(resources_before);
+            *budget = budget_before;
             return None;
         }
-        let clip_rect = clips.rect.map(|clip| target.rect(clip));
+        // Cull surfaces completely outside the viewport (expanded by ancestor
+        // pixel-moving filters) so off-screen elements never consume pass slots
+        // or allocate offscreen textures.
+        let scale = self.tree.device_scale_factor;
+        let doc_to_screen =
+            Transform::translate(f64::from(-self.scroll.x), f64::from(-self.scroll.y))
+                .then(&Transform::scale(f64::from(scale), f64::from(scale)));
+        let seen = match effect.parent {
+            Some(parent_effect) => grown_by_filters(
+                trees,
+                self.offsets,
+                parent_effect,
+                &doc_to_screen,
+                self.viewport,
+            ),
+            None => self.viewport,
+        };
+        let on_screen = Transform::translate(f64::from(-self.scroll.x), f64::from(-self.scroll.y))
+            .then(&target.to_document);
+        if map_rect(&on_screen, clipped_in_target)
+            .intersect(&seen)
+            .is_empty()
+        {
+            passes.truncate(passes_before);
+            resources.truncate(resources_before);
+            *budget = budget_before;
+            return None;
+        }
+        // Its effect's own: Viz keeps its texture while frames have it.
+        let id =
+            RenderPassId(u64::try_from(group.effect.0).map_or(u64::MAX, |e| e.saturating_add(2)));
+        passes.push(CompositorRenderPass {
+            filters,
+            backdrop_filters,
+            backdrop_filter_bounds,
+            id,
+            output_rect,
+            damage_rect: output_rect,
+            shared_quad_state_list: drawn.states,
+            quad_list: drawn.quads,
+        });
         let surface_ctx = trees
             .transform
             .get(effect.transform.0)
@@ -3096,7 +3231,7 @@ impl Drawing<'_> {
             material: Material::RenderPass { render_pass_id: id },
         });
         out.activation.merge(drawn.activation);
-        Some((map_rect(&to_target, rect), clip_rect))
+        Some((target_rect, clip_rect))
     }
 }
 
@@ -8439,5 +8574,369 @@ mod tests {
         let ht = frame.hit_test.as_ref().expect("hit test list");
         assert_eq!(ht.regions.len(), 1);
         assert_eq!(ht.regions[0].sorting_context_id, 1);
+    }
+
+    #[test]
+    fn offscreen_render_surfaces_are_culled_without_consuming_pass_budget() {
+        use compositor_paint::ImageFilter;
+        use protocol::viz::MAX_RENDER_PASSES;
+
+        let mut trees = PropertyTrees::default();
+        let mut layers = Vec::new();
+        let visible_count = 10usize;
+        let offscreen_count = MAX_RENDER_PASSES + 200;
+
+        // Place 10 visible backdrop-filter elements inside the 200x200 viewport.
+        for i in 0..visible_count {
+            let t_id = TransformNodeId(trees.transform.len());
+            trees.transform.push(TransformNode {
+                parent: Some(TransformNodeId(0)),
+                matrix: gfx::Transform::translate((i * 12) as f64, 0.0),
+                ..TransformNode::default()
+            });
+            let e_id = trees.effect.len();
+            trees.effect.push(crate::EffectNode {
+                transform: t_id,
+                backdrop_filter: Some(ImageFilter::Blur { sigma: 1.0 }),
+                backdrop_filter_bounds: Some(gfx::RRectF::from_rect(RectF::new(
+                    0.0, 0.0, 10.0, 10.0,
+                ))),
+                ..effect(0, 1.0, Some(crate::RenderSurfaceReason::BackdropFilter))
+            });
+            let mut layer = empty_layer_in((i + 1) as u32, e_id);
+            layer.properties.transform = t_id;
+            layers.push(layer);
+        }
+
+        // Place 1,224 off-screen backdrop-filter elements well below the viewport.
+        // Because `draw_group` walks front-to-back, putting them after the visible
+        // ones forces them to be visited FIRST so any leaked pass budget would
+        // exhaust MAX_RENDER_PASSES before reaching the 10 visible surfaces.
+        for j in 0..offscreen_count {
+            let t_id = TransformNodeId(trees.transform.len());
+            trees.transform.push(TransformNode {
+                parent: Some(TransformNodeId(0)),
+                matrix: gfx::Transform::translate(0.0, 2000.0 + (j * 20) as f64),
+                ..TransformNode::default()
+            });
+            let e_id = trees.effect.len();
+            trees.effect.push(crate::EffectNode {
+                transform: t_id,
+                backdrop_filter: Some(ImageFilter::Blur { sigma: 1.0 }),
+                backdrop_filter_bounds: Some(gfx::RRectF::from_rect(RectF::new(
+                    0.0, 0.0, 10.0, 10.0,
+                ))),
+                ..effect(0, 1.0, Some(crate::RenderSurfaceReason::BackdropFilter))
+            });
+            let mut layer = empty_layer_in((visible_count + j + 1) as u32, e_id);
+            layer.properties.transform = t_id;
+            layers.push(layer);
+        }
+
+        let (mut host, frames) = host();
+        host.set_viewport_rect_and_scale(Size::new(200, 200), 1.0, LocalSurfaceId::default());
+        host.set_layers(layers, trees);
+        host.composite();
+        let frame = frames.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(frame.check(false), Ok(()));
+        assert_eq!(
+            frame.render_pass_list.len(),
+            visible_count + 1,
+            "off-screen surfaces must be culled and release their pass slots"
+        );
+        let root = frame.root_pass().unwrap();
+        assert_eq!(
+            root.quad_list
+                .iter()
+                .filter(|q| pass_drawn(q).is_some())
+                .count(),
+            visible_count
+        );
+    }
+
+    #[test]
+    fn render_surfaces_beyond_viz_limit_flatten_into_parent_pass() {
+        use compositor_paint::ImageFilter;
+        use protocol::viz::MAX_RENDER_PASSES;
+
+        let total = MAX_RENDER_PASSES + 76; // 1,100 visible surfaces
+        let mut trees = PropertyTrees::default();
+        let mut layers = Vec::with_capacity(total);
+        for i in 0..total {
+            let x = ((i % 40) * 10) as f64;
+            let y = ((i / 40) * 10) as f64;
+            let t_id = TransformNodeId(trees.transform.len());
+            trees.transform.push(TransformNode {
+                parent: Some(TransformNodeId(0)),
+                matrix: gfx::Transform::translate(x, y),
+                ..TransformNode::default()
+            });
+            let e_id = trees.effect.len();
+            trees.effect.push(crate::EffectNode {
+                transform: t_id,
+                backdrop_filter: Some(ImageFilter::Blur { sigma: 1.0 }),
+                backdrop_filter_bounds: Some(gfx::RRectF::from_rect(RectF::new(
+                    0.0, 0.0, 10.0, 10.0,
+                ))),
+                ..effect(0, 0.5, Some(crate::RenderSurfaceReason::BackdropFilter))
+            });
+            let mut list = DisplayItemList::new();
+            list.push_op(PaintOp::DrawRect {
+                rect: RectF::new(0.0, 0.0, 10.0, 10.0),
+                flags: PaintFlags::fill(Color::rgb(200, 50, 50)),
+            });
+            list.finalize();
+            layers.push(PictureLayer {
+                id: LayerId((i + 1) as u32),
+                bounds: SizeF::new(10.0, 10.0),
+                display_list: Arc::new(list),
+                contents_opaque: true,
+                background_color: Color::rgb(200, 50, 50),
+                invalidation: None,
+                properties: LayerProperties {
+                    transform: t_id,
+                    effect: crate::EffectNodeId(e_id),
+                    ..Default::default()
+                },
+            });
+        }
+
+        let (mut host, frames) = host();
+        host.set_viewport_rect_and_scale(Size::new(500, 500), 1.0, LocalSurfaceId::default());
+        host.set_layers(layers, trees);
+        host.composite();
+        let frame = frames.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(frame.check(false), Ok(()));
+        assert_eq!(frame.render_pass_list.len(), MAX_RENDER_PASSES);
+
+        let root = frame.root_pass().unwrap();
+        let render_pass_quads = root
+            .quad_list
+            .iter()
+            .filter(|q| matches!(q.material, Material::RenderPass { .. }))
+            .count();
+        let flattened_solid_quads = root
+            .quad_list
+            .iter()
+            .filter(|q| matches!(q.material, Material::SolidColor { .. }))
+            .count();
+        assert_eq!(render_pass_quads, MAX_RENDER_PASSES - 1);
+        assert_eq!(
+            flattened_solid_quads,
+            total - (MAX_RENDER_PASSES - 1),
+            "overflowing surfaces must inline their visible quads into root pass"
+        );
+        // Flattened quads preserve the effect's opacity (0.5).
+        for q in root
+            .quad_list
+            .iter()
+            .filter(|q| matches!(q.material, Material::SolidColor { .. }))
+        {
+            assert_eq!(
+                root.shared_quad_state_list[q.shared_quad_state].opacity,
+                0.5
+            );
+        }
+    }
+
+    #[test]
+    fn nested_render_surfaces_beyond_limit_flatten_without_dangling_passes() {
+        use compositor_paint::ImageFilter;
+        use protocol::viz::MAX_RENDER_PASSES;
+
+        let mut trees = PropertyTrees::default();
+        // Outer container render surface (EffectNodeId(1)) wrapping 1,050 child
+        // render surfaces so the outer pass must reserve its own slot before
+        // recursing into children.
+        trees.effect.push(crate::EffectNode {
+            filter: Some(ImageFilter::Blur { sigma: 1.0 }),
+            ..effect(0, 1.0, Some(crate::RenderSurfaceReason::Filter))
+        });
+
+        let child_count = MAX_RENDER_PASSES + 26;
+        let mut layers = Vec::with_capacity(child_count);
+        for i in 0..child_count {
+            let e_id = trees.effect.len();
+            trees.effect.push(crate::EffectNode {
+                backdrop_filter: Some(ImageFilter::Blur { sigma: 1.0 }),
+                backdrop_filter_bounds: Some(gfx::RRectF::from_rect(RectF::new(
+                    0.0, 0.0, 10.0, 10.0,
+                ))),
+                ..effect(1, 1.0, Some(crate::RenderSurfaceReason::BackdropFilter))
+            });
+            let mut list = DisplayItemList::new();
+            list.push_op(PaintOp::DrawRect {
+                rect: RectF::new(0.0, 0.0, 10.0, 10.0),
+                flags: PaintFlags::fill(Color::rgb(20, 120, 200)),
+            });
+            list.finalize();
+            layers.push(PictureLayer {
+                id: LayerId((i + 1) as u32),
+                bounds: SizeF::new(10.0, 10.0),
+                display_list: Arc::new(list),
+                contents_opaque: true,
+                background_color: Color::rgb(20, 120, 200),
+                invalidation: None,
+                properties: LayerProperties {
+                    transform: TransformNodeId(0),
+                    effect: crate::EffectNodeId(e_id),
+                    ..Default::default()
+                },
+            });
+        }
+
+        // Add a nested grandchild surface inside the first child (visited last
+        // in front-to-back order, so both child and grandchild are flattened).
+        let grandchild_effect = trees.effect.len();
+        trees.effect.push(crate::EffectNode {
+            backdrop_filter: Some(ImageFilter::Blur { sigma: 1.0 }),
+            backdrop_filter_bounds: Some(gfx::RRectF::from_rect(RectF::new(0.0, 0.0, 10.0, 10.0))),
+            ..effect(2, 1.0, Some(crate::RenderSurfaceReason::BackdropFilter))
+        });
+        let mut grandchild_list = DisplayItemList::new();
+        grandchild_list.push_op(PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 10.0, 10.0),
+            flags: PaintFlags::fill(Color::rgb(220, 180, 30)),
+        });
+        grandchild_list.finalize();
+        layers.insert(
+            1,
+            PictureLayer {
+                id: LayerId((child_count + 1) as u32),
+                bounds: SizeF::new(10.0, 10.0),
+                display_list: Arc::new(grandchild_list),
+                contents_opaque: true,
+                background_color: Color::rgb(220, 180, 30),
+                invalidation: None,
+                properties: LayerProperties {
+                    transform: TransformNodeId(0),
+                    effect: crate::EffectNodeId(grandchild_effect),
+                    ..Default::default()
+                },
+            },
+        );
+
+        let (mut host, frames) = host();
+        host.set_viewport_rect_and_scale(Size::new(200, 200), 1.0, LocalSurfaceId::default());
+        host.set_layers(layers, trees);
+        host.composite();
+        let frame = frames.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(frame.check(false), Ok(()));
+        assert_eq!(frame.render_pass_list.len(), MAX_RENDER_PASSES);
+
+        // Outer container pass sits directly before root pass and contains
+        // 1,022 child RenderPassDrawQuads + (child_count - 1,022) flattened child
+        // quads + 1 flattened grandchild quad.
+        let outer = &frame.render_pass_list[MAX_RENDER_PASSES - 2];
+        let child_rp_quads = outer
+            .quad_list
+            .iter()
+            .filter(|q| matches!(q.material, Material::RenderPass { .. }))
+            .count();
+        let flattened_quads = outer
+            .quad_list
+            .iter()
+            .filter(|q| matches!(q.material, Material::SolidColor { .. }))
+            .count();
+        assert_eq!(child_rp_quads, MAX_RENDER_PASSES - 2);
+        assert_eq!(flattened_quads, child_count - (MAX_RENDER_PASSES - 2) + 1);
+        assert!(outer.quad_list.iter().any(|q| {
+            matches!(
+                q.material,
+                Material::SolidColor { color } if color == Color::rgb(220, 180, 30)
+            )
+        }));
+    }
+
+    #[test]
+    fn flattened_mask_surface_skips_dst_in_mask_to_preserve_root_blend_mode() {
+        use compositor_paint::ImageFilter;
+        use protocol::viz::{BlendMode, MAX_RENDER_PASSES};
+
+        let mut trees = PropertyTrees::default();
+        let mut layers = Vec::new();
+
+        // Put the clip-path mask surface first in paint order so front-to-back
+        // traversal visits it LAST, after all 1,023 sub-pass slots are spent.
+        let mask_effect = trees.effect.len();
+        trees
+            .effect
+            .push(effect(0, 1.0, Some(crate::RenderSurfaceReason::ClipPath)));
+        let mut content_list = DisplayItemList::new();
+        content_list.push_op(PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 20.0, 20.0),
+            flags: PaintFlags::fill(Color::rgb(0, 200, 0)),
+        });
+        content_list.finalize();
+        layers.push(PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(20.0, 20.0),
+            display_list: Arc::new(content_list),
+            contents_opaque: true,
+            background_color: Color::rgb(0, 200, 0),
+            invalidation: None,
+            properties: LayerProperties {
+                transform: TransformNodeId(0),
+                effect: crate::EffectNodeId(mask_effect),
+                ..Default::default()
+            },
+        });
+        let mut mask_list = DisplayItemList::new();
+        mask_list.push_op(PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 20.0, 20.0),
+            flags: PaintFlags::fill(Color::WHITE),
+        });
+        mask_list.finalize();
+        layers.push(PictureLayer {
+            id: LayerId(2),
+            bounds: SizeF::new(20.0, 20.0),
+            display_list: Arc::new(mask_list),
+            contents_opaque: false,
+            background_color: Color::TRANSPARENT,
+            invalidation: None,
+            properties: LayerProperties {
+                transform: TransformNodeId(0),
+                effect: crate::EffectNodeId(mask_effect),
+                blend_mode: BlendMode::DstIn,
+                ..Default::default()
+            },
+        });
+
+        // Add 1,023 visible backdrop-filter surfaces painted on top to consume
+        // the entire sub-pass budget before reaching the ClipPath surface.
+        for i in 0..(MAX_RENDER_PASSES - 1) {
+            let e_id = trees.effect.len();
+            trees.effect.push(crate::EffectNode {
+                backdrop_filter: Some(ImageFilter::Blur { sigma: 1.0 }),
+                backdrop_filter_bounds: Some(gfx::RRectF::from_rect(RectF::new(
+                    0.0, 0.0, 10.0, 10.0,
+                ))),
+                ..effect(0, 1.0, Some(crate::RenderSurfaceReason::BackdropFilter))
+            });
+            layers.push(empty_layer_in((i + 3) as u32, e_id));
+        }
+
+        let (mut host, frames) = host();
+        host.set_viewport_rect_and_scale(Size::new(200, 200), 1.0, LocalSurfaceId::default());
+        host.set_layers(layers, trees);
+        host.composite();
+        let frame = frames.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(frame.check(false), Ok(()));
+        assert_eq!(frame.render_pass_list.len(), MAX_RENDER_PASSES);
+
+        let root = frame.root_pass().unwrap();
+        assert!(
+            root.shared_quad_state_list
+                .iter()
+                .all(|s| s.blend_mode == BlendMode::SrcOver),
+            "root pass must never receive DstIn quads when mask surfaces flatten"
+        );
+        // The green content layer of the flattened mask surface is still drawn.
+        assert!(root.quad_list.iter().any(|q| {
+            matches!(
+                q.material,
+                Material::SolidColor { color } if color == Color::rgb(0, 200, 0)
+            )
+        }));
     }
 }

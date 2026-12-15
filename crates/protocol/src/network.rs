@@ -133,11 +133,10 @@ pub struct ResourceRequest {
     #[wire_len(legacy_unbounded)]
     pub initiator: Option<String>,
     /// Candidate referrer URL before policy stripping (`None` represents
-    /// Fetch's `"no-referrer"`). Navigations always populate this
-    /// authoritatively in the browser; subresource requests from a renderer
-    /// are validated in `check_request` before reaching `net`.
-    #[wire_len(legacy_unbounded)]
-    pub referrer: Option<String>,
+    /// Fetch's `"no-referrer"`). Bounded to [`MAX_REFERRER_URL`] (4096 bytes)
+    /// on the wire; both renderer and browser sanitize oversized URLs down to
+    /// `origin + "/"` (W3C Referrer Policy §8.3 step 6).
+    pub referrer: Option<BoundedReferrerUrl>,
     /// Request-level referrer policy (W3C Referrer Policy, Chromium's
     /// `ResourceRequest::referrer_policy`). [`ReferrerPolicy::Default`] falls
     /// back to [`TrustedParams::referrer_policy`].
@@ -232,10 +231,19 @@ pub struct TrustedParams {
     pub referrer_policy: ReferrerPolicy,
 }
 
-/// Maximum byte length of a renderer-supplied candidate referrer URL accepted
-/// over IPC before the network service strips it and applies the 4096-byte
-/// referrer cap.
-pub const MAX_REFERRER_URL: usize = 64 * 1024;
+/// Maximum byte length of a candidate referrer URL carried over IPC, matching
+/// W3C Referrer Policy §8.3 step 6 (Chromium's `kMaxReferrerLength`).
+pub const MAX_REFERRER_URL: usize = 4096;
+
+/// Candidate referrer URL bounded to [`MAX_REFERRER_URL`] UTF-8 bytes on the wire.
+pub type BoundedReferrerUrl = crate::BoundedString<MAX_REFERRER_URL>;
+
+/// Sanitizes a candidate referrer URL into a [`BoundedReferrerUrl`] fitting
+/// within [`MAX_REFERRER_URL`] bytes (W3C Referrer Policy §8.3 step 6 & §8.4).
+pub fn sanitize_referrer_url(raw: &str) -> Option<BoundedReferrerUrl> {
+    let sanitized = site::sanitize_referrer_url(raw, MAX_REFERRER_URL)?;
+    BoundedReferrerUrl::try_new(sanitized).ok()
+}
 
 /// Maximum byte length of an HTML form `POST` body accepted over IPC
 /// (aligned with `MAX_RESIZABLE_ARRAY_BUFFER_BYTES`).
@@ -1171,5 +1179,36 @@ mod post_data_tests {
             last_event_id: Some("a".repeat(MAX_LAST_EVENT_ID_BYTES + 1)),
         });
         assert!(!over_id.is_valid_event_source_request());
+    }
+
+    #[test]
+    fn bounded_referrer_url_enforces_4096_byte_wire_limit_and_sanitizes() {
+        assert_eq!(MAX_REFERRER_URL, 4096);
+        let prefix = "https://a.example/";
+        let exact = format!("{prefix}{}", "p".repeat(MAX_REFERRER_URL - prefix.len()));
+        assert_eq!(exact.len(), MAX_REFERRER_URL);
+        assert_eq!(
+            sanitize_referrer_url(&exact).as_deref(),
+            Some(exact.as_str())
+        );
+
+        let over = format!("{exact}x");
+        assert_eq!(over.len(), MAX_REFERRER_URL + 1);
+        assert!(BoundedReferrerUrl::try_new(over.clone()).is_err());
+        assert_eq!(
+            sanitize_referrer_url(&over).as_deref(),
+            Some("https://a.example/")
+        );
+
+        // Wire deserialization rejects a forged string exceeding `MAX_REFERRER_URL`.
+        let forged = "a".repeat(MAX_REFERRER_URL + 1);
+        let mut wire = Vec::new();
+        ipc::codec::encode(&forged, &mut ipc::codec::NoRegions, &mut wire).expect("encode");
+        let decoded: Result<BoundedReferrerUrl, _> =
+            ipc::codec::decode(&wire, &mut ipc::codec::NoRegions);
+        assert!(
+            decoded.is_err(),
+            "BoundedReferrerUrl must reject 4097-byte wire string"
+        );
     }
 }

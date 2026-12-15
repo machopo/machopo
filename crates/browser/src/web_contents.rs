@@ -3985,7 +3985,9 @@ impl WebContents {
             protocol::BoundedUrl::try_new(url.clone()).unwrap_or_else(|_| protocol::blocked_url());
         let mut request = ResourceRequest::new(bounded_url, destination);
         request.mode = protocol::network::RequestMode::Navigate;
-        request.referrer = nav_referrer;
+        request.referrer = nav_referrer
+            .as_deref()
+            .and_then(protocol::network::sanitize_referrer_url);
         request.referrer_policy = nav_request_policy;
         let mut trusted = self
             .frame_tree

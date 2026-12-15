@@ -325,7 +325,13 @@ impl SharedWorkerService {
             CredentialsMode::SameOrigin
         };
         resource_request.initiator = Some(origin_lock(&owner_params.origin));
-        resource_request.referrer = owner_params.origin.is_tuple().then_some(referrer).flatten();
+        resource_request.referrer = owner_params
+            .origin
+            .is_tuple()
+            .then_some(referrer)
+            .flatten()
+            .as_deref()
+            .and_then(protocol::network::sanitize_referrer_url);
         let mut trusted = if owner_params.origin.is_tuple() {
             owner_params.trusted.clone()
         } else {

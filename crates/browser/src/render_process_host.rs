@@ -1059,9 +1059,10 @@ fn lookup_worker<'a>(
 struct CheckedRequest {
     trusted: TrustedParams,
     blob_partition: BlobPartition,
-    /// Validated and stripped (`http:`/`https:`, without credentials/fragment)
-    /// candidate referrer URL to pass to `net`.
-    referrer: Option<String>,
+    /// Validated and stripped (`http:`/`https:`, without credentials/fragment,
+    /// bounded to [`protocol::network::MAX_REFERRER_URL`]) candidate referrer
+    /// URL to pass to `net`.
+    referrer: Option<protocol::network::BoundedReferrerUrl>,
     /// Browser-authoritative Client Hints delegation context for `net`.
     client_hints: net::ClientHintContext,
 }
@@ -1070,7 +1071,7 @@ struct CheckedRequest {
 /// (`parent_worker == None`) or an existing worker (`parent_worker == Some`).
 struct CheckedWorkerCreate {
     trusted: TrustedParams,
-    referrer: Option<String>,
+    referrer: Option<protocol::network::BoundedReferrerUrl>,
     client_hints: net::ClientHintContext,
     owner_params: LoaderParams,
     owner_opaque: bool,
@@ -1082,7 +1083,8 @@ struct CheckedWorkerCreate {
 /// (Chromium's `Referrer::SanitizeForRequest` plus strict `origin_lock`
 /// matching for `fetch()`, `RequestDestination::Empty`):
 /// - forbids raw `Referer` headers inside `request.headers`,
-/// - rejects candidate referrer URLs longer than `MAX_REFERRER_URL`,
+/// - relies on [`protocol::network::BoundedReferrerUrl`] to enforce the
+///   [`protocol::network::MAX_REFERRER_URL`] (4096-byte) wire cap,
 /// - drops unparseable or non-HTTP(S) candidate URLs to `None`,
 /// - for `RequestDestination::Empty` (`fetch()`), forces `None` in opaque
 ///   contexts and rejects any tuple-origin mismatch against `lock`, and
@@ -1091,7 +1093,7 @@ fn sanitize_referrer(
     request: &ResourceRequest,
     opaque: bool,
     lock: &str,
-) -> Result<Option<String>, BadMessageReason> {
+) -> Result<Option<protocol::network::BoundedReferrerUrl>, BadMessageReason> {
     if request
         .headers
         .iter()
@@ -1102,9 +1104,6 @@ fn sanitize_referrer(
     let Some(raw) = request.referrer.as_deref() else {
         return Ok(None);
     };
-    if raw.len() > protocol::network::MAX_REFERRER_URL {
-        return Err(BadMessageReason::InvalidReferrer);
-    }
     let Ok(parsed) = url::Url::parse(raw) else {
         return Ok(None);
     };
@@ -1120,7 +1119,7 @@ fn sanitize_referrer(
             return Err(BadMessageReason::InvalidReferrer);
         }
     }
-    Ok(net::referrer::strip_url(&parsed, false))
+    Ok(protocol::network::sanitize_referrer_url(raw))
 }
 
 /// A request's trusted params and [`BlobPartition`], its loader's or worker's,
@@ -5212,7 +5211,7 @@ pub(crate) mod tests {
 
     #[test]
     fn check_request_validates_and_sanitizes_referrer_and_sets_trusted_policy() {
-        use protocol::network::{MAX_REFERRER_URL, ReferrerPolicy};
+        use protocol::network::{BoundedReferrerUrl, MAX_REFERRER_URL, ReferrerPolicy};
         let mut loaders = loaders();
         loaders
             .params
@@ -5225,7 +5224,9 @@ pub(crate) mod tests {
         let make = |dest: RequestDestination, initiator: &str, referrer: Option<String>| {
             let mut req = ResourceRequest::try_new("https://b.example/x", dest).unwrap();
             req.initiator = Some(initiator.to_owned());
-            req.referrer = referrer;
+            req.referrer = referrer.map(|raw| {
+                BoundedReferrerUrl::try_new(raw).expect("test referrer fits BoundedReferrerUrl")
+            });
             req
         };
 
@@ -5239,7 +5240,7 @@ pub(crate) mod tests {
             Err(BadMessageReason::ReferrerHeaderFromRenderer)
         );
 
-        // `MAX_REFERRER_URL` accepted; `MAX_REFERRER_URL + 1` rejected.
+        // `MAX_REFERRER_URL` (4096 bytes) accepted; `MAX_REFERRER_URL + 1` rejected at type/wire layer.
         let prefix = "https://a.example/";
         let exact = format!("{prefix}{}", "p".repeat(MAX_REFERRER_URL - prefix.len()));
         assert_eq!(exact.len(), MAX_REFERRER_URL);
@@ -5261,21 +5262,7 @@ pub(crate) mod tests {
         assert_eq!(ok.trusted.referrer_policy, ReferrerPolicy::Origin);
 
         let too_long = format!("{exact}x");
-        assert_eq!(
-            check_request(
-                7,
-                &loaders,
-                &workers,
-                None,
-                1,
-                &make(
-                    RequestDestination::Empty,
-                    "https://a.example",
-                    Some(too_long)
-                ),
-            ),
-            Err(BadMessageReason::InvalidReferrer)
-        );
+        assert!(BoundedReferrerUrl::try_new(too_long).is_err());
 
         // Non-HTTP(S) candidate referrer URLs sanitize to `None`.
         for local in [

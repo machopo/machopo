@@ -4664,22 +4664,14 @@ impl ActiveRoot<'_> {
                 ) {
                     continue;
                 }
-                let http_doc_url = document_url.as_deref().and_then(|raw| {
-                    let mut parsed = Url::parse(raw).ok()?;
-                    if !matches!(parsed.scheme(), "http" | "https") {
-                        return None;
-                    }
-                    parsed.set_fragment(None);
-                    parsed.set_username("").ok()?;
-                    parsed.set_password(None).ok()?;
-                    Some(String::from(parsed))
-                });
+                let http_doc_url = document_url
+                    .as_deref()
+                    .and_then(protocol::network::sanitize_referrer_url);
                 let referrer = match item.referrer.as_deref() {
                     Some(sheet_url) => {
-                        if let Ok(parsed) = Url::parse(sheet_url)
-                            && matches!(parsed.scheme(), "http" | "https")
+                        if let Some(sanitized) = protocol::network::sanitize_referrer_url(sheet_url)
                         {
-                            Some(String::from(parsed))
+                            Some(sanitized)
                         } else if sheet_url.is_empty()
                             || sheet_url.eq_ignore_ascii_case("about:srcdoc")
                         {
@@ -4711,7 +4703,7 @@ impl ActiveRoot<'_> {
                     stylesheet: item.referrer.map(Arc::from),
                     importer: None,
                     cache_mode,
-                    referrer,
+                    referrer: referrer.map(protocol::BoundedString::into_inner),
                     referrer_policy,
                 };
                 sink.send(request_id, item.document, request, &origin);
@@ -6957,7 +6949,11 @@ impl dom_api::LoadSink for RendererLoadSink {
             return None;
         };
         request.initiator = Some(request_origin.to_owned());
-        request.referrer = origin.referrer.clone();
+        request.referrer = crate::loader::sanitize_referrer_for_request(
+            origin.referrer.as_deref(),
+            RequestDestination::Image,
+            Some(request_origin),
+        );
         request.referrer_policy = origin.referrer_policy;
         // By CORS when `crossorigin` is set, making allowed responses
         // origin-clean and disallowed ones network errors.
@@ -7001,7 +6997,11 @@ impl dom_api::LoadSink for RendererLoadSink {
             return Some(request_id);
         };
         request.initiator = Some(request_origin.to_owned());
-        request.referrer = origin.referrer.clone();
+        request.referrer = crate::loader::sanitize_referrer_for_request(
+            origin.referrer.as_deref(),
+            RequestDestination::Script,
+            Some(request_origin),
+        );
         request.referrer_policy = origin.referrer_policy;
         // A module's (and a `crossorigin` one's) by CORS, its credentials
         // mode the module map's or the attribute's.
@@ -7027,7 +7027,11 @@ impl dom_api::LoadSink for RendererLoadSink {
             return None;
         };
         request.initiator = Some(request_origin.to_owned());
-        request.referrer = origin.referrer.clone();
+        request.referrer = crate::loader::sanitize_referrer_for_request(
+            origin.referrer.as_deref(),
+            RequestDestination::Style,
+            Some(request_origin),
+        );
         request.referrer_policy = origin.referrer_policy;
         // By CORS, which an origin that allows it makes origin-clean (and
         // one that doesn't, a network error).

@@ -87,6 +87,7 @@ pub use bounded::{
     utf16_len_within,
 };
 pub use ipc::shared_buffer::{SharedBuffer, Writer as SharedBufferWriter};
+pub use network::BoundedReferrerUrl;
 pub use protocol_macros::MaxWireLen;
 pub use relay_buffer::RelayBuffer;
 use serde::{Deserialize, Serialize};

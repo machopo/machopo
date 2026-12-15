@@ -1,9 +1,5 @@
-# `location.hash` of 16 MiB, then a `fetch()`: the referrer is the URL, past
-# 64 KiB, and the browser ends the renderer.
+# `location.hash` of 16 MiB, then a `fetch()`: the renderer strips the fragment
+# before sending the candidate referrer over IPC, so the fetch succeeds cleanly.
 page = "long-hash-referrer.html"
 # The page's URL is the browser's too (Chrome's grows by 129 MiB here).
 memory_limit_mib = 256
-
-[expected]
-result = ["renderer-gone:page:killed:InvalidReferrer", "page:a fetch from a URL of 16 MiB", "not-done"]
-limitation = "隔離"

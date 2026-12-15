@@ -10,6 +10,8 @@ use url::Url;
 /// `kMaxReferrerLength`).
 pub const MAX_REFERRER_LENGTH: usize = 4096;
 
+const _: () = assert!(MAX_REFERRER_LENGTH == protocol::network::MAX_REFERRER_URL);
+
 /// Parses a `Referrer-Policy` response header list (W3C Referrer Policy §8.1):
 /// splits every `Referrer-Policy` field value on `,`, trims HTTP whitespace,
 /// ignores empty or unrecognized tokens, and returns the **last** valid policy.

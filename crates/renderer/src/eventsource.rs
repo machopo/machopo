@@ -140,7 +140,11 @@ impl EventSourceManager {
                 request.redirect = RedirectMode::Follow;
                 request.headers = vec![("Accept".to_owned(), "text/event-stream".to_owned())];
                 request.initiator = Some(initiator);
-                request.referrer = referrer;
+                request.referrer = crate::loader::sanitize_referrer_for_request(
+                    referrer.as_deref(),
+                    RequestDestination::Empty,
+                    request.initiator.as_deref(),
+                );
                 request.referrer_policy = referrer_policy;
                 request.load_flags = LoadFlags {
                     disable_cache: true,

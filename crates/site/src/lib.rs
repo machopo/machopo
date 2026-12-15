@@ -357,6 +357,35 @@ pub fn is_potentially_trustworthy_url(url: &Url) -> bool {
     }
 }
 
+/// Sanitizes a candidate referrer URL to fit within `max_bytes` UTF-8 bytes
+/// (W3C Referrer Policy §8.3 step 6 & §8.4, Chromium's
+/// `Referrer::SanitizeForRequest`):
+/// - rejects unparseable URLs, non-HTTP(S) schemes, and non-tuple origins,
+/// - strips username, password, and fragment,
+/// - keeps the stripped full URL when its serialized byte length is at most
+///   `max_bytes`,
+/// - otherwise downgrades to `origin + "/"` when that fits within `max_bytes`,
+///   or returns `None` if even the origin exceeds `max_bytes`.
+pub fn sanitize_referrer_url(raw: &str, max_bytes: usize) -> Option<String> {
+    let mut parsed = Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let origin = parsed.origin();
+    if !origin.is_tuple() {
+        return None;
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_fragment(None);
+    let stripped = String::from(parsed);
+    if stripped.len() <= max_bytes {
+        return Some(stripped);
+    }
+    let origin_referrer = format!("{}/", origin.ascii_serialization());
+    (origin_referrer.len() <= max_bytes).then_some(origin_referrer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,5 +475,59 @@ mod tests {
         assert!(is_potentially_trustworthy_origin(
             &Url::parse("http://sub.localhost./").unwrap().origin()
         ));
+    }
+
+    #[test]
+    fn sanitize_referrer_url_strips_and_downgrades_at_limit() {
+        for rejected in [
+            "",
+            "not a url",
+            "about:blank",
+            "about:srcdoc",
+            "data:text/html,hi",
+            "blob:https://a.example/uuid",
+            "file:///tmp/page.html",
+            "ftp://a.example/file",
+            "ws://a.example/socket",
+        ] {
+            assert_eq!(sanitize_referrer_url(rejected, 4096), None, "{rejected}");
+        }
+
+        // Credentials and fragment are stripped before measuring the byte limit.
+        let with_long_hash = format!(
+            "https://user:pass@a.example/dir/page?q=1#{}",
+            "h".repeat(8192)
+        );
+        assert_eq!(
+            sanitize_referrer_url(&with_long_hash, 4096).as_deref(),
+            Some("https://a.example/dir/page?q=1")
+        );
+
+        // Exact `max_bytes` stays intact; `max_bytes + 1` downgrades to `origin + "/"`.
+        let prefix = "https://a.example/";
+        let exact = format!("{prefix}{}", "p".repeat(4096 - prefix.len()));
+        assert_eq!(exact.len(), 4096);
+        assert_eq!(
+            sanitize_referrer_url(&exact, 4096).as_deref(),
+            Some(exact.as_str())
+        );
+
+        let over = format!("{exact}x");
+        assert_eq!(over.len(), 4097);
+        assert_eq!(
+            sanitize_referrer_url(&over, 4096).as_deref(),
+            Some("https://a.example/")
+        );
+
+        // Origin equal to `max_bytes` stays; origin longer than `max_bytes` becomes `None`.
+        let origin = "https://a.example/";
+        assert_eq!(
+            sanitize_referrer_url("https://a.example/longer/path", origin.len()).as_deref(),
+            Some(origin)
+        );
+        assert_eq!(
+            sanitize_referrer_url("https://a.example/longer/path", origin.len() - 1),
+            None
+        );
     }
 }

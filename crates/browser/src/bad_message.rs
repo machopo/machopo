@@ -112,10 +112,10 @@ pub enum BadMessageReason {
     /// A request whose renderer-supplied header list contains a forbidden
     /// `Referer` header.
     ReferrerHeaderFromRenderer,
-    /// A request whose renderer-supplied referrer URL exceeds
-    /// `protocol::network::MAX_REFERRER_URL` or (for `fetch()`,
-    /// `RequestDestination::Empty`) names an origin different from its loader's
-    /// origin lock.
+    /// A `fetch()` (`RequestDestination::Empty`) request whose renderer-supplied
+    /// referrer URL names an origin different from its loader's origin lock
+    /// (length is bounded at the wire layer by
+    /// `protocol::network::BoundedReferrerUrl`).
     InvalidReferrer,
     /// Script's cookies through the loader of a document of an opaque
     /// origin, which has none (`RestrictedCookieManager`'s "Access is
@@ -331,8 +331,9 @@ impl BadMessageReason {
             Self::ReferrerHeaderFromRenderer => BadMessageGuard::CompromisedOnly {
                 note: "Fetch forbidden-request-header filter strips Referer before ResourceRequest creation",
             },
-            Self::InvalidReferrer => BadMessageGuard::LegacyPending {
-                note: "sender-side referrer URL truncation to MAX_REFERRER_URL pending",
+            Self::InvalidReferrer => BadMessageGuard::SenderChecked {
+                check: "renderer sanitizes every ResourceRequest.referrer via loader::sanitize_referrer_for_request (BoundedReferrerUrl 4096-byte cap + Empty origin-lock check)",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/browser/tests/it/referrer.rs",
             },
             Self::CookiesOfOpaqueOrigin => BadMessageGuard::LegacyPending {
                 note: "sender-side opaque-origin cookie guard audit and regression test pending",
@@ -546,7 +547,6 @@ mod tests {
         "InvalidEventSourceRequest",
         "InvalidPortMessage",
         "InvalidPostData",
-        "InvalidReferrer",
         "InvalidWebSocketRequest",
         "NavigationByUnknownFrame",
         "NavigationOfUnknownFrame",

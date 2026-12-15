@@ -10,9 +10,13 @@ use crossbeam_channel::unbounded;
 use net::test_server::{Request, Route, TestServer};
 use net::{HostMappingRules, NetworkContext, NetworkContextParams};
 use protocol::network::{
-    CredentialsMode, LoadResult, RedirectMode, ReferrerPolicy, RequestDestination, RequestMode,
-    ResourceRequest, TrustedParams,
+    BoundedReferrerUrl, CredentialsMode, LoadResult, RedirectMode, ReferrerPolicy,
+    RequestDestination, RequestMode, ResourceRequest, TrustedParams,
 };
+
+fn ref_url(raw: &str) -> BoundedReferrerUrl {
+    BoundedReferrerUrl::try_new(raw.to_owned()).expect("test referrer fits 4096 bytes")
+}
 
 fn server(routes: &[(&str, Route)]) -> TestServer {
     TestServer::start(
@@ -72,7 +76,7 @@ fn trusted_fallback_request_override_and_effective_referrer() {
     )
     .unwrap();
     fallback.initiator = Some(src_origin.clone());
-    fallback.referrer = Some(src_url.clone());
+    fallback.referrer = Some(ref_url(&src_url));
     fallback.trusted = Some(TrustedParams {
         initiator: Some(src_origin.clone()),
         referrer_policy: ReferrerPolicy::Origin,
@@ -98,7 +102,7 @@ fn trusted_fallback_request_override_and_effective_referrer() {
     overridden.mode = RequestMode::Cors;
     overridden.credentials = CredentialsMode::SameOrigin;
     overridden.initiator = Some(src_origin.clone());
-    overridden.referrer = Some(src_url);
+    overridden.referrer = Some(ref_url(&src_url));
     overridden.referrer_policy = ReferrerPolicy::UnsafeUrl;
     overridden.trusted = Some(TrustedParams {
         initiator: Some(src_origin),
@@ -172,7 +176,7 @@ fn redirect_monotonic_stripping_and_header_override() {
     r1.mode = RequestMode::Cors;
     r1.credentials = CredentialsMode::SameOrigin;
     r1.initiator = Some(origin_a.clone());
-    r1.referrer = Some(full_a.clone());
+    r1.referrer = Some(ref_url(&full_a));
     r1.referrer_policy = ReferrerPolicy::Origin;
     let resp = load(&network, r1).expect("r1");
     assert_eq!(
@@ -194,7 +198,7 @@ fn redirect_monotonic_stripping_and_header_override() {
     r2.mode = RequestMode::Cors;
     r2.credentials = CredentialsMode::SameOrigin;
     r2.initiator = Some(origin_a.clone());
-    r2.referrer = Some(full_a.clone());
+    r2.referrer = Some(ref_url(&full_a));
     r2.referrer_policy = ReferrerPolicy::SameOrigin;
     let resp = load(&network, r2).expect("r2");
     assert_eq!(
@@ -211,7 +215,7 @@ fn redirect_monotonic_stripping_and_header_override() {
     r3.mode = RequestMode::Cors;
     r3.credentials = CredentialsMode::SameOrigin;
     r3.initiator = Some(origin_a.clone());
-    r3.referrer = Some(full_a.clone());
+    r3.referrer = Some(ref_url(&full_a));
     r3.referrer_policy = ReferrerPolicy::NoReferrer;
     let resp = load(&network, r3).expect("r3");
     assert_eq!(resp.head.effective_referrer, None);
@@ -229,7 +233,7 @@ fn redirect_monotonic_stripping_and_header_override() {
     r4.mode = RequestMode::Cors;
     r4.credentials = CredentialsMode::SameOrigin;
     r4.initiator = Some(origin_a.clone());
-    r4.referrer = Some(full_a.clone());
+    r4.referrer = Some(ref_url(&full_a));
     r4.referrer_policy = ReferrerPolicy::UnsafeUrl;
     let resp = load(&network, r4).expect("r4");
     assert_eq!(resp.head.effective_referrer, None);
@@ -243,7 +247,7 @@ fn redirect_monotonic_stripping_and_header_override() {
     r5.mode = RequestMode::Cors;
     r5.credentials = CredentialsMode::SameOrigin;
     r5.initiator = Some(origin_a.clone());
-    r5.referrer = Some(full_a.clone());
+    r5.referrer = Some(ref_url(&full_a));
     r5.referrer_policy = ReferrerPolicy::UnsafeUrl;
     let resp = load(&network, r5).expect("r5");
     assert_eq!(
@@ -260,7 +264,7 @@ fn redirect_monotonic_stripping_and_header_override() {
     r6.redirect = RedirectMode::Manual;
     r6.credentials = CredentialsMode::SameOrigin;
     r6.initiator = Some(origin_a);
-    r6.referrer = Some(full_a.clone());
+    r6.referrer = Some(ref_url(&full_a));
     r6.referrer_policy = ReferrerPolicy::OriginWhenCrossOrigin;
     let resp = load(&network, r6).expect("r6");
     assert_eq!(
@@ -294,7 +298,7 @@ fn cors_preflight_receives_hop_referer() {
     req.credentials = CredentialsMode::SameOrigin;
     req.headers = vec![("x-custom".to_owned(), "1".to_owned())];
     req.initiator = Some(origin_a.clone());
-    req.referrer = Some(full_a.clone());
+    req.referrer = Some(ref_url(&full_a));
     req.referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
     assert!(load(&network, req).is_ok());
 
@@ -317,7 +321,7 @@ fn cors_preflight_receives_hop_referer() {
     no_ref.credentials = CredentialsMode::SameOrigin;
     no_ref.headers = vec![("x-custom".to_owned(), "1".to_owned())];
     no_ref.initiator = Some(origin_a);
-    no_ref.referrer = Some(full_a);
+    no_ref.referrer = Some(ref_url(&full_a));
     no_ref.referrer_policy = ReferrerPolicy::NoReferrer;
     assert!(load(&network, no_ref).is_ok());
     assert_eq!(
@@ -356,7 +360,7 @@ fn http_cache_respects_vary_referer_and_reports_current_effective_referrer() {
         )
         .unwrap();
         req.initiator = Some(origin.clone());
-        req.referrer = Some(referer.to_owned());
+        req.referrer = Some(ref_url(referer));
         req.referrer_policy = ReferrerPolicy::UnsafeUrl;
         req.trusted = Some(TrustedParams {
             top_frame_site: Some("http://a.test".to_owned()),
@@ -522,7 +526,7 @@ fn data_url_computes_effective_referrer() {
     let mut req =
         ResourceRequest::try_new("data:text/html,hi", RequestDestination::Document).unwrap();
     req.mode = RequestMode::Navigate;
-    req.referrer = Some("https://a.test/dir/page.html".to_owned());
+    req.referrer = Some(ref_url("https://a.test/dir/page.html"));
     req.referrer_policy = ReferrerPolicy::Default;
     let resp = load(&network, req).expect("data url loads");
     assert_eq!(

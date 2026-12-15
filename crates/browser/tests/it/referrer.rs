@@ -1498,3 +1498,124 @@ fn css_stylesheet_background_image_referrer_and_policy() {
         "inline style in about:srcdoc walks past srcdoc and inherits parent origin policy"
     );
 }
+
+#[test]
+fn long_hash_and_long_url_subresources_sanitize_referrer_without_killing_renderer() {
+    let page = "<!doctype html><body><script>\
+        (async () => {\
+          location.hash = 'h'.repeat(10000);\
+          await fetch('/from-hash');\
+          history.pushState(null, '', '/dir/' + 'p'.repeat(5000));\
+          await fetch('/from-long-fetch');\
+          await new Promise((resolve) => {\
+            const es = new EventSource('/from-long-sse');\
+            es.onmessage = () => { es.close(); resolve(); };\
+          });\
+          const img = document.createElement('img');\
+          img.src = '/from-long-img.png';\
+          document.body.append(img);\
+          const script = document.createElement('script');\
+          script.src = '/from-long-script.js';\
+          document.body.append(script);\
+          const link = document.createElement('link');\
+          link.rel = 'stylesheet';\
+          link.href = '/from-long-style.css';\
+          document.head.append(link);\
+          await new Promise((resolve) => {\
+            const w = new Worker('/from-long-worker.js');\
+            w.onmessage = () => resolve();\
+          });\
+          document.title = 'LONG_REF_OK';\
+        })();\
+      </script></body>";
+    let server = server(&[
+        ("/dir/start", ServerRoute::ok("text/html", page)),
+        ("/from-hash", ServerRoute::ok("text/plain", "ok")),
+        ("/from-long-fetch", ServerRoute::ok("text/plain", "ok")),
+        (
+            "/from-long-sse",
+            ServerRoute::ok("text/event-stream", "data: ok\n\n"),
+        ),
+        ("/from-long-img.png", ServerRoute::ok("image/png", "")),
+        (
+            "/from-long-script.js",
+            ServerRoute::ok("text/javascript", ""),
+        ),
+        ("/from-long-style.css", ServerRoute::ok("text/css", "")),
+        (
+            "/from-long-worker.js",
+            ServerRoute::ok(
+                "text/javascript",
+                "importScripts('/from-long-import.js'); postMessage('done');",
+            ),
+        ),
+        (
+            "/from-long-import.js",
+            ServerRoute::ok("text/javascript", ""),
+        ),
+    ]);
+
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    let start_url = server.url_for_host("a.test", "/dir/start");
+    let a_origin = server.url_for_host("a.test", "/");
+    let worker_url = server.url_for_host("a.test", "/from-long-worker.js");
+    tabs.load(0, &mut [&mut tab], &start_url);
+
+    let expected_targets = [
+        "/from-hash",
+        "/from-long-fetch",
+        "/from-long-sse",
+        "/from-long-img.png",
+        "/from-long-script.js",
+        "/from-long-style.css",
+        "/from-long-worker.js",
+        "/from-long-import.js",
+    ];
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        if tabs[0].title() != "LONG_REF_OK" {
+            return false;
+        }
+        let reqs = server.requests();
+        expected_targets
+            .iter()
+            .all(|target| reqs.iter().any(|r| r.target == *target))
+    });
+    assert!(
+        !tab.is_crashed(),
+        "conforming long-URL page must stay alive"
+    );
+
+    let reqs = server.requests();
+    let referer_of = |target: &str| {
+        reqs.iter()
+            .rfind(|r| r.target == target)
+            .and_then(|r| r.header("referer"))
+            .map(str::to_owned)
+    };
+    // Stripping the 10 KiB fragment leaves the path under 4096 bytes.
+    assert_eq!(
+        referer_of("/from-hash").as_deref(),
+        Some(start_url.as_str()),
+        "long fragment is stripped before enforcing the 4096-byte referrer cap"
+    );
+    // Past 4096 bytes after pushState, all subresources downgrade to `origin + "/"`.
+    for target in [
+        "/from-long-fetch",
+        "/from-long-sse",
+        "/from-long-img.png",
+        "/from-long-script.js",
+        "/from-long-style.css",
+        "/from-long-worker.js",
+    ] {
+        assert_eq!(
+            referer_of(target).as_deref(),
+            Some(a_origin.as_str()),
+            "{target} must downgrade >4096-byte referrer to origin"
+        );
+    }
+    assert_eq!(
+        referer_of("/from-long-import.js").as_deref(),
+        Some(worker_url.as_str())
+    );
+}

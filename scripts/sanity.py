@@ -510,7 +510,7 @@ PROTOCOL_LEGACY_UNBOUNDED = {
     "crates/protocol/src/font.rs": 4,
     "crates/protocol/src/indexed_db.rs": 73,
     "crates/protocol/src/input.rs": 4,
-    "crates/protocol/src/network.rs": 32,
+    "crates/protocol/src/network.rs": 31,
     "crates/protocol/src/renderer.rs": 93,
     "crates/protocol/src/viz.rs": 14,
     "crates/protocol/src/webdriver.rs": 26,
@@ -943,7 +943,7 @@ CROSS_PROCESS_CHANNEL_CALL = re.compile(
 
 # Shrink-only count of `BadMessageGuard::LegacyPending` entries in
 # `crates/browser/src/bad_message.rs` (excluding its `#[cfg(test)]` module).
-BAD_MESSAGE_LEGACY_PENDING_ALLOWED = 37
+BAD_MESSAGE_LEGACY_PENDING_ALLOWED = 36
 
 
 def browser_unbounded_channel_problems(
