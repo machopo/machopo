@@ -51,7 +51,7 @@
 | 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 規則 |
 | --- | --- | --- | --- | --- | --- |
 | **[A1（RFC 0211）](../0211-request-results-and-budgets/README.md)** 送不出去的要有結果 | 送的函式不再把「被拒絕」回報成功；導入統一的「等回答的請求」型別（還沒回答就被丟掉時自動送出失敗），每一種等回答的請求在訊息送不出去時得到失敗，同步的等待也收得到；沒有逾時的等待補上期限或失敗的路（commit、跨 process 的焦點交接、`BeginFrame` 的回答、port 的交接，並避開 DevTools 斷點暫停誤殺與 UI thread 同步互等）；導入每個 renderer 的預算表型別（純 Rust `checked_*` 加 RAII 守衛，不用 Verus）並定下跨行程共用預算（如 `BlobStorageContext`）的 per-renderer 份額與所有權移轉記帳規則，`net` 收齊的 body 一超過送得出去的大小就停，收齊而還沒送的合計算進每個 renderer 的預算；K2 的壓力測試新增預算表的精細斷言（帳上的數字經過 automation pipe 讀）並保留真實 Browser RSS 峰值檢查與看門狗（雙軌並存）；佇列滿仍然關掉通道，但記成「沒有回應」；renderer 因為通道斷掉而結束時留下原因 | M–L | K1 | `protocol`、`ipc`、`browser`、`renderer`、`net`、`viz`、`blob_storage` | 2、3 |
-| **A2** 頁面的狀態加上限 | URL 的長度；session history 的筆數、`history.state` 的大小、`pushState` 的次數；`window.name`、frame 的名字、`srcdoc`；標題由 renderer 先截；`localStorage` 的寫入批次照 key 合併；被擋下的彈出視窗不留 POST body；先查清楚很長的 URL 在 Browser 裡為什麼放大約 100 倍 | M | K1 | `browser`、`renderer`、`dom_api`、`protocol` | 1、3、4 |
+| **[A2（RFC 0216）](../0216-page-state-limits/README.md)** 頁面的狀態加上限 | URL 的長度；session history 的筆數、`history.state` 的大小、`pushState` 的次數；`window.name`、frame 的名字、`srcdoc`；標題由 renderer 先截；`localStorage` 的寫入批次照 key 合併；被擋下的彈出視窗不留 POST body；先查清楚很長的 URL 在 Browser 裡為什麼放大約 100 倍 | M | K1 | `browser`、`renderer`、`dom_api`、`protocol` | 1、3、4 |
 | **A3** 跟著主人結束 | 文件離開、元素移除時取消不走串流的子資源；`blob:` URL 的載入可以取消；WebSocket 中止之後不留著連線；renderer 結束時它的 frame sink 從 Viz 拿掉；送不出去的訊息帶著的 port 和 blob 的授權收回；停在啟動中的 shared worker、每個 worker 的紀錄、晚到的同步回答清掉；`keepalive` 的請求有配額 | M | K1 | `renderer`、`browser`、`net`、`viz` | 5 |
 | **A4** 壞訊息的理由逐一對過 | 48 種理由每一種確認守規矩的 renderer 碰不到，包含訊息在路上交錯的情況（frame 被換掉或移除之後的編號、worker 結束之後的 WebSocket、embed 被換掉之後的 surface；抽出端點層級退役編號與 ack barrier 輕量原語共用模型，不強把 frame tree 級聯拆除與 port 移交塞進同一高階狀態機）：referrer 由 renderer 先縮短；compositor 送之前照 render pass 的上限處理；port 排著的量超過時讓送的一方知道，不是之後當成壞訊息；blob 的段數、表單的檔案數、WebSocket 的 URL、IndexedDB 的名字在 renderer 先檢查；每一種各有「頁面碰不到」的測試 | M–L | K1（和 A1、A2、A3 可以同時做） | `renderer`、`compositor`、`dom_api`、`browser` | 4 |
 
@@ -256,7 +256,7 @@ Wave 4   C2 (M)          E1 (M)
 - 每一個沒有逾時的等待，期限是多少、到了之後頁面看到什麼；補逾時時如何避開 DevTools 停在斷點（nested pause loop）期間誤殺正常分頁／port，以及如何避免送往 Browser UI thread 的同步呼叫（`CreateNewWindow`、`OpenStorageArea`）與 UI thread 等 renderer 回覆形成互等（`README.md` 第 19 條）。
 - `--single-process` 時這三個上限不適用，要不要讓它適用（看法：要，至少在測試裡，否則同一個頁面在兩種模式下結果不一樣）。
 
-**A2**
+**A2**（已於 2026-12-15 在 [RFC 0216](../0216-page-state-limits/README.md) 確認六條決定，在它的「已決定的事項」：URL 2 MiB 上限與 100× UI 顯示／塑形放大修法；Session History 50 筆、穩定 CDP `Entry.id`、`history.state` 單筆 16 MiB／分頁 64 MiB 淘汰與 10 秒 200 次限速；`window.name`／`<iframe name>` 跨行程 64 KiB 超限送 `""`；`<iframe srcdoc>` `BoundedBigBuffer<16 MiB>`＋分頁 64 MiB；`document.title` 由 renderer 先截 4,096 UTF-16＋Browser 判 `InvalidTitle`；`localStorage` 批次依 key 合併＋Storage IPC 加界＋`BlockedPopup` 不留 POST body）
 
 - 每一個上限的數字和超過時的行為，三家不一樣（`details.md` 的「頁面的狀態」）。看法：照 Chromium 的數字和行為，Chromium 沒有而另外兩家有的（`history.state` 的大小）照比較嚴的那一家。
 - `window.name` 三家都沒有上限，machopo 要不要有（看法：要，Browser 會把它複製給每個 proxy）。
