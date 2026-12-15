@@ -1,0 +1,249 @@
+# RFC 0218：壞訊息理由逐一對過與交錯生命週期原語（A4）
+
+- 開始日期：2026-12-15
+- 狀態：👍 已接受：2026-12-15
+- 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 A4（`roadmap.md` 的「軌道 A：把結果做對（不改資料怎麼走）」）；依賴 K1（[RFC 0204](../0204-process-boundary-checks/README.md)），與正在進行的 [RFC 0217](../0217-data-pipe-ring/README.md)／主幹線 B2 無核心模組衝突可並行
+- 細節：[`details.md`](details.md)（37 項 `LegacyPending` 逐一盤點、Referrer 9 處裝填點、Compositor pass 建構、Frame Race A／B／C、WebSocket／MessagePort／Viz `SinkAuth` 交錯追蹤、剩餘送端缺口與瀏覽器對照）
+
+## 摘要
+
+將 [RFC 0203](../0203-process-boundary-roadmap/README.md) 的規則 4（兩邊都檢查：守規矩的 renderer 不管頁面做什麼都不被 Browser 判成壞訊息結束）全面落地，把 `BadMessageReason` 編譯期窮舉表剩餘的 37 項 `LegacyPending` 一次收斂至 **0**，並抽出輕量端點退役追蹤與 ack barrier 原語（附兩份 TLA+ 模型）根治跨行程物件生命週期交錯誤殺：
+
+1. **Referrer 兩端對齊 4,096 bytes**：renderer 全部 9 條 `ResourceRequest` 建立路徑走共用 W3C Referrer Policy §8.3 清洗 helper（先剝帳密與 `#fragment`，超過 `4,096` bytes 降級為 `origin + "/"`），`ResourceRequest.referrer` 收斂為 `Option<BoundedString<4096>>`，Browser 檢查同步對齊 4,096 bytes。
+2. **Compositor `MAX_RENDER_PASSES`（1,024）送端 cull 與降級攤平**：維持 protocol 單幀上限 `1,024`，在 `compositor` 建置 pass 時先略過畫面外／零面積群組，滿 1,023 個子 pass 後將超額群組降級攤平直接畫進父 pass，消除 debug build panic 與 release build `FrameSink(TooManyRenderPasses)` 誤殺。
+3. **輕量 `RetiredSet<K>`＋單調 `epoch` ack barrier 原語（附 `Retirement.tla` 與 `Frames.tla`）**：統一解決 Frame 三條交錯競態（Race A `Remote` 未查退役表、Race B `SwapRemoteToLocal`～`CommitNavigation` `Speculative` 視窗、Race C `detach_nodes` 未退役子孫與 `add_child_from` 未退役新子 token）、WebSocket worker 終止交錯與固定 1,024 FIFO 驅逐，以及 Viz `SinkAuth` 單幀捲出裁切誤 prune。
+4. **MessagePort 超限溫和關閉與 Transfer 交錯修復**：保留 64 MiB／256 MiB 運送佇列保護，將超限關閉改為正常生命週期終止（雙邊送 `PortClosed`＋`RetiredSet` 寬容在途 `ships()`，送端超額早停），並修齊 3 處巢狀 port transfer 與 `MAX_PENDING_RELEASES = 64` 誤殺 bug。
+5. **`LegacyPending` 全數清零（37 → 0）**：補齊 `UnknownLoader`（4 處 `loader: 0`）、`InvalidBlobRequest`（3 處缺口含 Browser 2 處漏查 `broken_error()`）、`InvalidPostData`（4,096 項）、`DevToolsSessionStateTooLarge`（1 MiB）、`Channel`（`WebDriverValue` 送端深度限制），並完成其餘 13 種理由的稽核、常規頁回歸測試與假 renderer 反面測試。
+
+## 動機
+
+目前 `crates/browser/src/bad_message.rs` 共有 53 種 `BadMessageReason`（5 種 `SenderChecked`、11 種 `CompromisedOnly`、**37 種 `LegacyPending`**）。經由 [RFC 0203](../0203-process-boundary-roadmap/details.md) 的實測與本次針對最新 `main` 的全碼盤點（詳見 [`details.md`](details.md)），未遭攻破的正常頁面仍可透過四大類原因讓誠實的 renderer 被 Browser 判為壞訊息殺掉：
+
+- **僅 Browser 端檢查上限（無送端對應保護）**：
+  - **Referrer**：`long-hash-referrer`（16 MiB `#fragment`）與 `long-url-referrer`（100 KiB `pushState`）呼叫 `fetch()` 時，renderer 原樣送上完整 URL，Browser 在剝 `#fragment` 前先驗 `> 64 KiB` 即殺 `InvalidReferrer`。
+  - **Render pass**：`render-passes.html`（1,100 個 12×12 `backdrop-filter`）超過 `MAX_RENDER_PASSES = 1024`，compositor `fit_to_limits` 只裁 quads 不處理 pass，debug build `debug_assert` panic 停幀、release build 送出後被殺 `FrameSink(TooManyRenderPasses)`。
+  - **Blob／表單／DevTools／WebDriver／無 loader 文件**：`to_request_body_parts` 未查 4,096 項／64 MiB inline、Browser 2 處漏查 `lease.broken_error()`、`register_composite` 忽略 send 失敗、表單漏查 4,096 項（~2,047 檔即殺 `InvalidPostData`）、`SessionStates::tell` 未查 1 MiB（`DevToolsSessionStateTooLarge`）、`WebDriverValue` 缺送端深度限制（~63 層撞 `ipc::codec::MAX_DEPTH = 128` 殺 `Channel`）、4 處無 loader 文件 fallback 送 `loader: 0`（`UnknownLoader`）。
+- **Frame 與導覽交錯競態（波及 12 種 `*UnknownFrame`、`CommitOfNoNavigation` 與 `ProcessLockMismatch`）**：
+  - `frame-churn`、`srcdoc-frame-removed`、`random-actions-1`/`2`/`2272246602` 與 `test.py boundary --explore` 穩定重現 `DetachUnknownFrame`／`SrcdocOfUnknownFrame`（及實測過的 `CommitOfNoNavigation`），根因為 Race A（`resolve_owner_child_token` `Remote` 分支不查 `retired_remote_tokens`）、Race B（`SwapRemoteToLocal` 與 `CommitNavigation` 之間的 `Speculative` 視窗把所有訊息含 `OpenStorageArea` 誤判成未知／`ProcessLockMismatch`）與 Race C（`detach_nodes` 移除子樹不退役子孫、`add_child_from` 遇 retired parent 不退役新子 token）。
+- **WebSocket 與 Viz `SinkAuth` 交錯競態**：
+  - `websocket-workers-churn` 必殺 `InvalidWebSocketRequest`（worker 離線拒 `Open` 走 `answer_failed` 沒入 `recently_closed`），且固定 1,024 筆 FIFO `recently_closed` 在高頻開關時會驅逐舊 id；
+  - `SinkAuth::validate_message` 看到任何一幀沒引用 revoked `(child_sink, embed_token)` 就清除它，跨站 iframe 捲出視窗一幀再捲回即殺 `FrameSink(EmbedsSurface)`。
+- **MessagePort 運送佇列超限與巢狀 Transfer 協議錯誤（`InvalidPortMessage`）**：
+  - `port-messages-past-the-limit`（及 macOS `port-messages-queued`）超過 64 MiB 運送佇列時 `PortRouter` 靜默刪除 port，緊接的 UI thread `RouteMessageEvent` 驗 `ships()` 必殺送端；另有 `close_end` 漏通知 `port.home`、巢狀 port 轉移固定順序必殺、前手尚未完成釋放競態、與 `MAX_PENDING_RELEASES = 64` 誤判 `Action::Bad`。
+
+### 目標
+
+1. 守規矩的 renderer 不論頁面行為如何，不再觸發任何 `BadMessageReason`。
+2. `crates/browser/src/bad_message.rs` 與 `scripts/sanity.py` 的 `BAD_MESSAGE_LEGACY_PENDING_ALLOWED` 從 **37 降至 0**，全部 53 種理由皆歸類為 `SenderChecked` 或 `CompromisedOnly` 且附常規頁回歸測試與假 renderer 反面測試。
+3. 落地輕量端點退役原語 `RetiredSet<K>`＋`epoch` ack barrier，新增 `Retirement.tla` 與 `Frames.tla` 兩份 TLA+ 模型並由 TLC 驗證所有不變式與 `Mutation` 反例，納入 `sanity.py tla` 指紋保護。
+4. 讓 `tests/boundary/` 對應 A4 的壓力情境（`long-hash-referrer`、`long-url-referrer`、`render-passes`［解除停幀與誤殺］、`port-messages-past-the-limit`、`frame-churn`、`srcdoc-frame-removed`、`random-actions-1`、`random-actions-2`、`random-actions-2272246602`、`websocket-workers-churn`）轉為不誤殺並更新預期，並擴充 `random-actions.html` 探索覆蓋率。
+
+### 不在範圍內
+
+- **大訊息與多接收端佇列滿（`QueueFull`）**：`broadcast-to-another-tab`、`post-messages-at-once`、`port-messages-queued`（640 MiB 撞 256 MiB 通道佇列）與 `canvases-every-frame` 歸屬 **B4／B5**；A4 只負責消除其中的 `InvalidPortMessage`（macOS）與 `TooManyRenderPasses` 誤殺。
+- **單幀 1,000+ 個小元素各自配置 `CreateSharedImage` 造成 Win/Mac `browser-memory`**：歸屬 **B5** 的 per-process shared image 預算。
+- **WebSocket 改逐 frame 轉送與收訊背壓**：歸屬 **B3**；A4 只修 `InvalidWebSocketRequest` 的交錯誤殺與退役回收。
+- **授權檢查與被攻破 renderer 存取本機管理 port（規則 8）**：歸屬 **E1**。
+- **一般非 `BadMessageReason` 的資源跟隨主人清理（規則 5）**：歸屬 **A3**。
+
+### 預計解決的 `docs/limitations.md` 條目
+
+- 「隔離」的「正常的頁面會讓 renderer 被 Browser 結束的情況」：
+  - 刪除 **(2)**（文件的 URL 超過 64 KiB 之後發的請求：referrer 未先縮短）
+  - 更新 **(3)**（對 `MessagePort` 送超過 64 MiB 再 transfer 不再觸發壞訊息殺 renderer；超限改為溫和關閉該 port，640 MiB 撞通道佇列仍留待 B4）
+  - 刪除 **(5)**（一個畫面裡超過 1,023 個 render pass 被當成壞訊息／debug panic）
+  - 刪除 **(7)**（上一層移除正在換 process 的 iframe：`DetachUnknownFrame`／`SrcdocOfUnknownFrame`）
+  - 刪除 **(8)**（worker 開 WebSocket 還在建立時 worker 被終止：`InvalidWebSocketRequest`）
+
+## 設計概要
+
+從寫網頁的人與使用者的角度看：
+
+- 頁面在 16 MiB `location.hash` 或 100 KiB `pushState` URL 下發 `fetch()`／XHR／資源載入時，會與 Chrome 一致自動將 `Referer` 降級為 `origin + "/"`，不再讓分頁當掉。
+- 單一畫面出現超過 1,023 個可見 `backdrop-filter`／`filter` 元素時，前 1,023 個保留離屏特效，超出部分自動降級直接畫進父層，頁面維持流暢繪製不白屏、不當掉。
+- 快速建立／導覽／切換 `srcdoc`／移除跨站 iframe、跨站 iframe 捲出又捲回視窗、或快速建立與終止正在開 WebSocket 的 worker 時，頁面與分頁正常運作，不再偶發當成壞訊息崩潰。
+- 對尚未交接的 `MessagePort` 預先塞入超過 64 MiB 再 transfer、或在轉移途中包含巢狀 `MessagePort` 時，超限改為溫和關閉該 port，不再殺掉發送端分頁。
+- 對已脫離文件的初始 `about:blank` 建 worker／發請求、上傳含 >4,096 段的複合 blob／multipart 表單、或以 WebDriver 傳回深層巢狀物件時，回傳標準錯誤而非結束分頁。
+
+從之後改程式的人看：
+
+- `crates/protocol` 新增的 `retirement` 模組提供輕量的 `RetiredSet<K>`＋`Epoch` 原語，搭配 `crates/protocol/tla/` 新增的 `Retirement.tla` 與 `Frames.tla`；之後新增任何雙端有編號物件（如 Audio／WebGPU handle）只需複用 `RetiredSet<K>` 與 ack barrier，不必手寫有漏洞的固定 FIFO。
+- `crates/browser/src/bad_message.rs` 的 `LEGACY_PENDING_ALLOWED` 歸零（`BAD_MESSAGE_LEGACY_PENDING_ALLOWED = 0`），任何新增 `BadMessageReason` 必為 `SenderChecked` 或 `CompromisedOnly` 並附回歸測試。
+
+## 詳細設計
+
+### 1. Referrer 兩端對齊 4,096 bytes（決定 1A）
+
+- **常數與線材型別**（`crates/protocol/src/network.rs`）：
+  - `pub const MAX_REFERRER_URL: usize = 4096;`（與 `crates/net/src/referrer.rs` 的 `MAX_REFERRER_LENGTH = 4096` 以 compile-time assert 綁定相等）。
+  - `ResourceRequest.referrer` 改為 `Option<BoundedString<MAX_REFERRER_URL>>`（移除 `#[wire_len(legacy_unbounded)]`，`scripts/sanity.py` `network.rs` 32→31）。
+- **共用送端清洗 helper**（`crates/protocol/src/network.rs` 或 `crates/renderer` 共用模組，無須依賴 `net`）：
+  - `pub fn sanitize_referrer_for_ipc(raw: &str, initiator_lock: Option<&url::Origin>, require_same_origin: bool) -> Option<BoundedReferrerUrl>`：
+    1. 用 `url::Url::parse(raw)` 解析，僅接受 HTTP(S) tuple origin（對齊 `net::referrer::strip_url`），剝除 username、password 與 `#fragment`。
+    2. 若 `require_same_origin`（`RequestDestination::Empty`：`fetch`／XHR／`sendBeacon`／`EventSource`）且非 opaque，核對 `parsed.origin() == lock`，不符回 `None`。
+    3. 若序列化長度 `<= MAX_REFERRER_URL`（4,096），封裝為 `BoundedString::try_new(s)` 回傳；否則降級為 `format!("{}/", parsed.origin().ascii_serialization())`，若降級後仍 `<= MAX_REFERRER_URL` 回傳，否則回 `None`。
+- **涵蓋全部 9 處 renderer 裝填路徑**（見 [`details.md`](details.md)）：`loader.rs`（`fetch`/XHR/`sendBeacon`/worker `fetch`/sync XHR）、`eventsource.rs`、`worker_thread.rs`（worker 主腳本、`importScripts`、worker module import）、`documents.rs`（`<img>`/CSS 背景圖、`<script>`/module、`<link rel=stylesheet>`、`@font-face` 含 `sheet_url` 分支）。
+- **Browser 驗證**（`crates/browser/src/render_process_host.rs` `sanitize_referrer`）：保留檢查 `raw.len() <= MAX_REFERRER_URL`（編譯期已守住）與 `RequestDestination::Empty` origin lock 檢查，將 `InvalidReferrer` 升為 `BadMessageGuard::SenderChecked`。
+
+### 2. Compositor `MAX_RENDER_PASSES` 送端 cull 與降級攤平（決定 2A）
+
+- **維持 protocol 上限**：`crates/protocol/src/viz.rs` 保持 `MAX_RENDER_PASSES = 1024`。
+- **Compositor 建置階段守衛**（`crates/compositor/src/layer_tree_host_impl.rs`）：
+  1. **畫面外與零面積 cull**：在 `render_surfaces`／`draw_group` 遞迴進入子 `Group` 之前，計算該群組投影到 root viewport 的可見外框；若與 root viewport 不相交或寬高為 0（且無子孫需要為父 pass 提供可見內容），直接略過不建立子 `CompositorRenderPass`。
+  2. **超額降級攤平（inline）**：於 `draw_group` 維護剩餘子 pass 預算 `remaining_sub_passes: usize`（初始值 `MAX_RENDER_PASSES - 1 = 1023`，保留 1 格給 root pass）。
+     - 當 `remaining_sub_passes > 0`：扣除 1 格並照常建立子 `CompositorRenderPass` 與對應 `RenderPassDrawQuad`。
+     - 當 `remaining_sub_passes == 0`：該 `Group` **不建立新 pass**，直接把其自身圖層與子群組以正確合成的 transform／clip 攤平錄製進目前正在繪製的父 `CompositorRenderPass`（捨棄該超額群組的離屏濾鏡／`backdrop-filter`／獨立 surface，保留其內容繪製）。
+  3. 保留 `debug_assert_eq!(frame.check(true), Ok(()))` 作為送端不變式防線，確認任何輸入（包含 1,100+ `backdrop-filter` 與深層巢狀群組）均滿足 `render_pass_list.len() <= MAX_RENDER_PASSES` 且不再觸發 panic 或 `TooManyRenderPasses`。
+
+### 3. 輕量 `RetiredSet<K>`＋`epoch` ack barrier 原語與交錯修復（決定 3A）
+
+- **輕量原語模組**（於 `crates/protocol/src/` 新增 `retirement.rs`）：
+  - 純資料結構、零執行緒／通道耦合、不依賴 `browser` 或 `renderer`：
+    ```rust
+    /// Monotonic barrier epoch paired with retired object IDs so the browser
+    /// tolerates in-flight renderer messages until the renderer acknowledges
+    /// applying the retirement, then reclaims entries deterministically.
+    pub struct RetiredSet<K: Eq + Hash> {
+        next_epoch: u64,
+        acked_epoch: u64,
+        entries: HashMap<K, u64>,
+        by_epoch: VecDeque<(u64, K)>,
+    }
+    ```
+  - 核心方法（全部使用 `checked_add`／飽和防溢位）：
+    - `retire(&mut self, key: K) -> u64`：配發遞增 `epoch`（或重用同一批次 `epoch`），寫入 `entries` 與 `by_epoch`，回傳須通知對端的 `epoch`。
+    - `contains(&self, key: &K) -> bool`：O(1) 查詢 `key` 是否處於退役寬限期內。
+    - `ack(&mut self, epoch: u64) -> Result<(), InvalidAck>`：驗證 `epoch <= current_epoch`（偽造超前 epoch 拒絕），若 `epoch > acked_epoch` 則推進 `acked_epoch` 並從 `by_epoch` 前端彈出所有 `<= acked_epoch` 項目（僅在 `entries.get(&k) == Some(&e)` 時移除，避免誤刪重入項）。
+    - `len(&self) -> usize`、`current_epoch(&self) -> u64`、`clear(&mut self)`。
+  - 若 renderer 持續不回 ack（例如卡死或惡意蓄意不 ack），由既有 Hang Monitor（A1）與 `RetiredSet` 容量警戒／測試覆蓋，不採靜默驅逐以免破壞安全性不變式。
+- **三個子系統接線**：
+  1. **Viz `SinkAuth`（`crates/browser/src/render_process_host.rs`、`crates/protocol/src/viz.rs`、`crates/compositor/`）**：
+     - `CompositorFrameMetadata` 新增 `pub embed_epoch: u64`（8 bytes 固定長度）。
+     - `SinkAuth::revoke_embed` 改呼叫 `revoked.retire((child_sink, embed_token))` 取得 `epoch`，隨 `SetRemoteFrameSurface`／`ChildFrameCrashed` 下發給父 renderer；父 main thread 套用後將最高已套用 `embed_epoch` 傳給 compositor，由下一幀 `CompositorFrameMetadata.embed_epoch` 帶回。
+     - `SinkAuth::validate_message` 移除原本「單幀未引用即 `retain` 清除」的錯誤邏輯，改為 `revoked.ack(frame.metadata.embed_epoch)`；捲出視窗再捲回絕不提前清除 `revoked`，徹底根除 `FrameSink(EmbedsSurface)` 誤殺。
+  2. **FrameTree 與跨行程切換（`crates/browser/src/frame_tree.rs`、`crates/browser/src/web_contents.rs`、`crates/renderer/src/render_thread/documents.rs`、`crates/dom_api/src/frame_ops.rs`）**：
+     - 將 `retired_child_tokens` 與 `retired_remote_tokens` 遷移為 per-renderer `RetiredSet<LocalFrameToken>` 與 `RetiredSet<RemoteFrameToken>`（或共用 frame-lifecycle `epoch` 隨 `SwapLocalToRemote`／`SwapRemoteToLocal`／`DestroyLocalRoot` 下發，由 renderer main thread 處理完該控制訊息後於下一次控制回報或 `AckFrameLifecycleEpoch(u64)` 確認回收）。
+     - **修 Race A**：`resolve_owner_child_token` 的 `FrameToken::Remote` 分支統一查詢 `retired_remote_tokens`，命中時回傳 `OwnerChildLookup::Retired`（靜默忽略 `DidDetachFrame`／`DidChangeSrcDoc`／`DidChangeFramePolicy`，不誤殺）。
+     - **修 Race B**：收斂 `SwapRemoteToLocal`～`CommitNavigation` 之間的 `Speculative` 視窗：
+       - `resolve_owner_child_token`、`resolve_local_frame` 與 `web_contents.rs` 各路由點（`BeginNavigation`、`OpenUrl`、`CreateNewWindow`、`GoToEntryAtOffset`、`DidFocusFrame`、`DidUpdateReferrerPolicy`、`DidCommitSameDocumentNavigation`、`DidOpenDocumentInputStream`、`DidChangeName`、`UpdateState`、`OpenStorageArea`）明確區分 `LocalLookup::Speculative(node_id)` 與 `None`：對 owner 的 `DidDetachFrame`/`DidChangeSrcDoc`/`DidChangeFramePolicy` 直接作用在該節點（移除時同步取消其 speculative 導覽並退役 `new_local`）；對 child 在 commit 前發出的暫態／`javascript:` 操作安全容忍或取消而非誤殺 `*UnknownFrame`／`CommitOfNoNavigation`／`ProcessLockMismatch`；同時確保 `SwapRemoteToLocal` 與對應 `CommitNavigation` 避免於中間暴露不必要的多餘 task 切分。
+     - **修 Race C**：`detach_nodes` 移除任何子樹時，把該子樹內所有節點對應的 local tokens 與 remote proxies 全數寫入對應 renderer 的 `RetiredSet`；`add_child_from` 遇 `parent` 為 `Retired` 時同步將新 `frame` token 記入 `RetiredSet`；`unload_frame` 執行 `pagehide`/`unload` 期間不再向 Browser 補送過期狀態變更，且即使在途送出也由 `RetiredSet` 安全吸收。
+  3. **WebSocket（`crates/browser/src/websocket.rs`、`crates/browser/src/render_process_host.rs`、`crates/renderer/src/websocket.rs`）**：
+     - 當 `DedicatedWorkerGone`／`unregister_shared_worker` 與 `WebSocketHostRequest::Open` 交錯走 `answer_failed` 時，同步呼叫 `self.websockets.retire(socket_id)`，使後續在途 `Close`／`Abort`／`SendChunk`／`AddReceiveQuota` 命中共用 `RetiredSet` 靜默吸收，不再殺 `InvalidWebSocketRequest`。
+     - 以 `RetiredSet<u64>`＋`epoch` ack barrier 取代固定 1,024 筆 FIFO `recently_closed`：Browser 在每次送出 `WebSocketClientEvent::Closed`／`Open` 失敗時附帶遞增 `epoch`；renderer 處理完並通知對應 owner thread（main／worker）或該 worker 已終止後，回報 `AckWebSocketEpoch(u64)` 回收退役項目，徹底消除 1,024 筆驅逐誤殺。
+
+### 4. MessagePort 超限溫和關閉與 Transfer 交錯修復（決定 4A）
+
+- **`PortRouter` 整合 `RetiredSet<PortId>`**（`crates/browser/src/port_router.rs`）：
+  - 維持 `PORT_QUEUE_LIMIT = 64 << 20` 與 `SENDER_QUEUE_LIMIT = 256 << 20`。
+  - `close_end(id)` 同時通知 `port.home`（若存在且非主動關閉端）與 `peer.home` 送出 `PortClosed { port, epoch }`，並將該 `PortId` 寫入對應 renderer 的 `RetiredSet<PortId>`（待 renderer 收到 `PortClosed` 並 ack 後回收）。
+  - `ships(renderer, ports)` 與 carrier 處理（`RouteMessageEvent`、`PostPortMessage`、`ConnectSharedWorker`、`web_contents.rs`、`shared_worker.rs`）：區分「已退役（超限／對端關閉）的合法 `PortId`」與「從未核發／不屬此 renderer 的偽造 `PortId`」——前者不再判 `InvalidPortMessage`，改以已關閉端點交給對端（或靜默丟棄該筆殘留傳輸），後者維持 `InvalidPortMessage`。
+  - **送端提早截止**（`crates/renderer/src/port_bridge.rs`）：`PortBridge::export` 在 `flush(peer)` 累積送出量已超過 `PORT_QUEUE_LIMIT`（64 MiB）時提早停止無效灌水並關閉本地端點，減少無謂 IPC 拷貝。
+  - **修復 3 處巢狀 port transfer 與 `MAX_PENDING_RELEASES` bug**：
+    1. `PortReleaseDone { port: X, pending }` 驗夾帶的巢狀 port `N` 時，合法接納 `N.held == Some(R)`（R 剛為 `pending` 內的 N 送出 `ReleasePort{N}`）與 `N.held == Some(Q)`（前手 Q 尚未完成 `PortReleaseDone{N}` 的合法競態，將 N 掛接至目標運送鏈而非判 `Action::Bad`）。
+    2. `ReleasePort` 達 `MAX_PENDING_RELEASES = 64` 時，改為呼叫 `close_end` 溫和關閉該 port 並通知雙方，不再 `Action::Bad` 殺無辜轉移者。
+    3. IO thread `renderer_gone(R)` 與 UI thread 殘留 `RouteMessageEvent` 交錯時，已退場 renderer 的殘留事件直接忽略而不誤記 `InvalidPortMessage`。
+
+### 5. `BadMessageReason` 37 項 `LegacyPending` 全數清零（決定 5A）
+
+- **補齊 5 項實質送端／Browser 缺口**：
+  1. **`UnknownLoader`**：修正 4 處無 loader 文件 fallback 成 `loader: 0`（`worker_thread.rs:1052`、`documents.rs:6637, 6808, 6854`），改於送端直接回本地網路／建立錯誤。
+  2. **`InvalidBlobRequest`**：
+     - `crates/renderer/src/blob.rs` `to_request_body_parts` 加入 `parts.len() <= MAX_BLOB_ITEMS`（4,096）與 inline 累積位元組 `<= MAX_INLINE_BLOB_UPLOAD_BYTES`（64 MiB）檢查（超限以 `RequestBodyPart::Broken` 或本地失敗處理）；
+     - `crates/dom/src/blob.rs` `BlobData::compose` 檢查 `wire_parts.len() <= MAX_BLOB_ITEMS`；
+     - `crates/renderer/src/blob.rs` `register_composite` 不再忽略 `to_browser.send(...)` 的 `Err`，送失敗直接回 `Broken` 不留下無效 `Client(id)`；
+     - Browser `crates/browser/src/storage_partition.rs`（`resolve_request_body_parts`）與 `crates/browser/src/render_process_host.rs`（`RegisterBlobUrl`）對齊 `resolve_serialized_blobs` 與 `resolve_write_blobs`，先檢查 `lease.broken_error().is_some()` 放行 0-byte `Broken` stub，不再因複合 blob 預算超額轉 `Broken` 後再上傳／建 URL 而誤殺 renderer。
+  3. **`InvalidPostData`**：`crates/dom_api/src/forms.rs` 與 `crates/renderer/src/blob.rs` `to_post_data` 補查 `parts.len() <= MAX_BLOB_ITEMS`（4,096），超限拒絕送出。
+  4. **`DevToolsSessionStateTooLarge`**：`crates/renderer/src/render_thread/devtools.rs` `SessionStates::tell` 送前檢查 `state.bytes() <= DevToolsSessionState::MAX_BYTES`（1 MiB），超限截斷或拒絕保存超長條目並記錄警告。
+  5. **`Channel`（`WebDriverValue` 深度）**：在 renderer 端建立 `protocol::webdriver::Value`（`crates/renderer/src/render_thread/webdriver.rs` 與 `crates/dom_js/src/webdriver.rs`）加上明確巢狀深度上限（例如 `MAX_WEBDRIVER_VALUE_DEPTH = 40`，確保線材編碼遠低於 `ipc::codec::MAX_DEPTH = 128`，超過回 WebDriver 錯誤），並靜態盤點確認無其他遞迴 `protocol` 型別。
+  6. **`DocumentOpenedAtAnotherOrigin` / `SameDocumentToAnotherUrl`**：稽核子 frame `javascript:` commit 後 Browser `CommittedOrigin`／URL 與 DOM 的一致性，修掉任何不對齊邊角並補回歸測試。
+- **稽核剩餘 13 種並收斂 `LEGACY_PENDING_ALLOWED` 至空**：
+  - `UnknownFrameSink`、`UnknownLocalRoot` 轉 `CompromisedOnly`。
+  - `InvalidEventSourceRequest`、`InvalidBroadcastChannelRequest`、`NewTabOfSandboxedFrame`、`CookiesOfOpaqueOrigin`、`CookieUrlMismatch`、`BlobUrlOriginMismatch`、`FontRequest`（補 `font_data.rs` 防禦與 ISO-15924 驗證）、`CommitOfAnotherUrl`（確認 `reported_url` 不因超 2 MiB fallback 與 Browser 分歧）、`InitiatorMismatch`、`PostMessageInvalidSourceOrigin` 逐一完成稽核、補齊常規頁回歸測試與假 renderer 反面測試，全數轉 `SenderChecked`。
+  - `scripts/sanity.py` 的 `BAD_MESSAGE_LEGACY_PENDING_ALLOWED` 降至 **0**，`crates/browser/src/bad_message.rs` 的 `LEGACY_PENDING_ALLOWED` 清空為 `&[]`。
+
+### 6. TLA+ 模型（決定 6A）與探索器擴充
+
+- **`Retirement.tla`**（新增於 `crates/protocol/tla/`）：
+  - `\* describes` 指向 `crates/protocol` 新增的 `retirement` 原語檔與 SHA-256 指紋。
+  - 狀態：Browser `live`／`retired`（附 `epoch`）、`browser_to_renderer` 與 `renderer_to_browser` 雙向 FIFO 佇列、renderer 已知 `known` 與已送 ack。
+  - 不變式：`TypeOK`、`NoFalseBadMessage`（守規矩 renderer 在途合法訊息絕不誤判壞訊息）、`ForgedAlwaysRejected`（未曾核發編號必判壞訊息）、`ReclaimedAfterAck`（通道清空且 ack 後 `retired` 為空）。
+  - `Mutation` 反例：至少涵蓋「未等 ack 即清除（模擬單幀 prune）」、「固定小容量 FIFO 驅逐」、「漏記退役（模擬 worker `answer_failed`）」、「無條件放行未知編號（破壞 `ForgedAlwaysRejected`）」。
+- **`Frames.tla`**（新增於 `crates/protocol/tla/`）：
+  - `\* describes` 指向 `crates/browser` 抽出的精簡 Frame 生命週期狀態轉換原語模組（例如 `frame_lifecycle` 模組），不綁整個 `frame_tree.rs` 或 `web_contents.rs`。
+  - 模型化主／子／孫三層 frame、跨行程 `SwapLocalToRemote`、`SwapRemoteToLocal`＋`CommitNavigation` 兩步交錯、子樹移除與 `unload` 訊息。
+  - 不變式：`TypeOK`、`NoFalseFrameBadMessage`（涵蓋 Race A／B／C）、`ConvergesWhenQuiescent`（通道清空後兩端 live 集合一致）。
+  - `Mutation` 反例：涵蓋「`Remote` 分支忘查退役表（Race A）」、「`Speculative` 誤判未知（Race B）」、「`detach_nodes` 漏退役子孫（Race C）」。
+- **Windows `check.py` 相容性**：`crates/protocol/tla/check.py` 補上 `JAVA_HOME/bin/java.exe` 候選路徑。
+- **擴充 `tests/boundary/pages/random-actions.html`**：在既有 K2 隨機探索器補上長 referrer `fetch`、巢狀 `MessagePort` transfer、worker WebSocket churn、nested iframe `srcdoc`/移除組合，於第 4 階段跑 `--explore 20` 驗證 0 非預期。
+
+### 測試
+
+- **TLA+ 模型檢查**：本機執行 `python3 scripts/test.py tla`（驗證 `Retirement.tla` 與 `Frames.tla` 全部 `none` 通過且全部 `Mutation` 觸發預期反例）與 `python3 scripts/sanity.py tla`。
+- **單元與整合測試（`cargo test`）**：
+  - `protocol`：`BoundedReferrerUrl`、`RetiredSet<K>` 狀態機與邊界測試、6 支 `MaxWireLen` `compile_fail` doctest。
+  - `compositor`：畫面外 cull 與 >1,024 `backdrop-filter`／巢狀 group 降級攤平測試（`frame.check(true) == Ok(())`）。
+  - `browser`：`FrameTree` Race A／B／C、`SinkAuth` 捲出再捲回 `embed_epoch`、`WebSocketHost` worker 交錯與 >1,024 關閉、`PortRouter` 64 MiB 超限＋巢狀 transfer＋64 次 pending release、`bad_messages.rs` 假 renderer 擴充覆蓋、以及全部 53 種 `BadMessageReason` 對應常規頁回歸測試。
+  - `renderer`／`dom_api`／`shell`：9 處 referrer 清洗、4 處無 loader 本地失敗、broken blob 上傳／`createObjectURL`、>4,096 項表單、`DevToolsSessionState` 1 MiB、`WebDriverValue` 深巢狀回錯。
+- **Mutation test**：四個階段各寫暫存 `mutate-stage{1..4}.toml` 跑 `python3 scripts/test.py mutate`（全數抓到），結案前刪除並記結果於 `progress.md`。
+- **壓力測試（`python3 scripts/test.py boundary`）**：驗證全部 10 份 A4 目標情境與 `--explore 20` 結果。
+- **WPT**：本機跑受影響目錄（`referrer-policy/`、`webmessaging/`、`websockets/`、`html/semantics/embedded-content/the-iframe-element/`、`FileAPI/`、`html/semantics/forms/form-submission-0/`）。
+
+### 分階段
+
+| 階段 | 內容 | 結束時看得到的 |
+| --- | --- | --- |
+| 第 1 階段 | Referrer 兩端對齊 4,096 bytes（`Option<BoundedString<4096>>`＋9 處清洗）＋Compositor `MAX_RENDER_PASSES` 畫面外 cull 與降級攤平 | `long-hash-referrer.toml`、`long-url-referrer.toml` 全轉綠；`render-passes.toml` 不再 debug panic 或殺 `TooManyRenderPasses`；`InvalidReferrer` 升 `SenderChecked`、`network.rs` `legacy_unbounded` 32→31 |
+| 第 2 階段 | 輕量 `RetiredSet<K>`＋`epoch` ack barrier、TLA+ 模型（`Retirement.tla`、`Frames.tla`＋`check.py` Windows 修正）、Frame Race A／B／C、WebSocket 交錯與 Viz `SinkAuth` | `test.py tla` 與 `sanity.py tla` 全過；`frame-churn`、`srcdoc-frame-removed`、`random-actions-1`/`2`/`2272246602`、`websocket-workers-churn` 全轉綠；15 種 Frame／WS／Viz `BadMessageReason` 升 `SenderChecked` |
+| 第 3 階段 | MessagePort 64 MiB 超限溫和關閉（複用 `RetiredSet`＋雙邊 `PortClosed`＋送端早停）＋修復 3 處巢狀 port transfer 與 `MAX_PENDING_RELEASES` bug | `port-messages-past-the-limit.toml` 不再殺 renderer（macOS `port-messages-queued` 不再觸發 `InvalidPortMessage`）；`InvalidPortMessage` 升 `SenderChecked` |
+| 第 4 階段 | 補齊剩餘 5 項實質缺口（`UnknownLoader`、`InvalidBlobRequest`、`InvalidPostData`、`DevToolsSessionStateTooLarge`、`WebDriverValue` 深度）＋稽核其餘 13 種並補齊測試＋擴充 `random-actions.html` 與結案文件 | `BAD_MESSAGE_LEGACY_PENDING_ALLOWED` **37 → 0**；`test.py boundary --explore 20` 0 非預期；`docs/limitations.md`、`docs/architecture.md` 與 `sanity.py` 全數收斂 |
+
+## 缺點
+
+- **單幀超 1,023 個可見離屏特效時降級視覺**：超出部分雖正常繪製但不套離屏濾鏡（真實網頁幾乎不觸發）。
+- **單通道 `epoch` ack barrier 的維護紀律**：`RetiredSet` 需確保各子系統僅在所有相關 thread（含 compositor／worker）皆已套用退役且不會再發舊編號後才送 ack；透過 `Retirement.tla`／`Frames.tla`、`sanity.py tla` 指紋與 mutation test 守住。
+- **本機 TLA+ 驗證需 JDK**：開發機跑 `python3 scripts/test.py tla` 須安裝 JDK（CI 僅跑 `sanity.py tla` 指紋）。
+- **第 4 階段測試撰寫面較廣**：需逐一為剩餘 20 種 `BadMessageReason` 補齊常規頁回歸測試與假 renderer 反面測試。
+
+## 理由和其他做法
+
+完整逐項比較與程式碼證據見 [`details.md`](details.md)。六項核心取捨：
+
+1. **Referrer（兩端 4,096 B＋`BoundedString<4096>` vs 只在 64 KiB 截斷）**：對齊 W3C／Chromium `kMaxReferrerLength = 4096`，避免多傳 4–64 KiB 終會丟棄的片段並順手收掉 1 筆 `legacy_unbounded`。
+2. **Render pass（維持 1,024＋送端 cull 與降級攤平 vs 事後硬砍或調大上限）**：維持 1,024 守住規則 1 與無獨立 GPU process 下的 Viz 單幀保護，降級攤平保留可見內容且不浪費先畫再丟的 CPU。
+3. **退役追蹤（`RetiredSet<K>`＋`epoch` ack barrier vs 永不回收／調大 FIFO vs 類 Mojo 獨立 pipe）**：在 machopo 單控制通道架構下以最低成本（8-byte `u64` 捎帶）重現 Chrome 靜默丟棄＋即時回收語意，既不洩漏記憶體也不重寫整個 IPC 層。
+4. **MessagePort（保留 64 MiB 保護改溫和關閉＋修 transfer bug vs 移除 64 MiB 上限）**：保留規則 3 防線並立即消除誤殺，大訊息送達能力交由 B4 串流／流控處理。
+5. **`LegacyPending` 收斂（A4 一次從 37 清零 vs 留 20 種給 E1）**：符合路線圖對 A4 規則 4 收口的定義，且不把 `loader: 0` 與 broken blob 上傳等真實 bug 拖到 Wave 4。
+6. **TLA+ 切分（`Retirement.tla`＋`Frames.tla` 兩份獨立模型 vs 單一大模型）**：落實 RFC 0203 決定 #20，狀態空間小、秒級窮舉且指紋只鎖獨立小檔。
+
+不做的話：誠實的網頁仍會因長 URL `fetch`、大量 `backdrop-filter`、跨站 iframe 動態切換／移除、worker 終止開 WebSocket、或預塞 `MessagePort` 而被 Browser 當成惡意行程殺掉，規則 4 無法閉環。
+
+## 先例
+
+詳見 [`details.md`](details.md) 的「各瀏覽器的做法」。
+
+- **照做的**：Chromium `SecurityPolicy::GenerateReferrer`／`URLRequestJob` 兩端 4,096 字降 origin；Chromium 對所有 `bad_message::ReceivedBadMessage` 堅持送端先檢、不以殺 renderer 代替常規錯誤；A1（[RFC 0211](../0211-request-results-and-budgets/README.md)）與 B1（[RFC 0215](../0215-subresource-response-bodies/README.md)）的 `crates/protocol/tla/` `Mutation`＋`\* describes` TLA+ 驗證慣例。
+- **刻意與 Chromium 不同的**：
+  - Chromium 無 1,024 render pass 硬上限、無 64 MiB port router 上限，並靠 Mojo 多工獨立 interface pipe 天然隔離物件銷毀交錯；
+  - machopo 因無獨立 GPU process 與採單一共享控制通道，維持 `MAX_RENDER_PASSES = 1024`（送端降級攤平）與 `PORT_QUEUE_LIMIT = 64 MiB`（溫和關閉），並以 `RetiredSet<K>`＋`epoch` ack barrier 在單通道上等價重現 Chrome 的交錯安全性。
+
+## 已決定的事項
+
+2026-12-15 確認：
+
+1. **決定 1（1A）— Referrer 兩端對齊 4,096 bytes**：renderer 全部 9 條 `ResourceRequest` 建立路徑先剝帳密與 `#fragment`，超過 `4,096` bytes 降級為 `origin + "/"`（仍超限或非 tuple 歸 `None`，並確認 `Empty` origin lock）；`ResourceRequest.referrer` 改為 `Option<BoundedString<4096>>`，Browser 上限同步收斂至 `4,096` bytes。不選只在 64 KiB 截斷。
+2. **決定 2（2A）— Compositor `MAX_RENDER_PASSES = 1024` 送端 cull 與降級攤平**：維持 protocol 上限 1,024，於 `compositor` 建 pass 時略過畫面外／零面積 group，達 1,023 個子 pass 後超額 group 直接攤平畫進父 pass。不選事後硬砍（元素消失）或拿掉／調大上限而不做降級。
+3. **決定 3（3A）— 輕量 `RetiredSet<K>`＋單調 `epoch` ack barrier 原語**：抽出共用 `RetiredSet<K>` 與 `epoch` ack 回收，整合至 Viz `SinkAuth`（`CompositorFrameMetadata.embed_epoch`）、`FrameTree`（補齊 Race A／B／C）與 `WebSocketHost`（補齊 worker 離線拒 `Open` 登記並取代固定 1,024 FIFO）。不選永不回收或不切分改造 Mojo 獨立 pipe。
+4. **決定 4（4A）— MessagePort 超限改溫和關閉並修齊 transfer 協議**：保留 64 MiB／256 MiB 保護，將超限／關閉納入 `RetiredSet` 並雙邊送 `PortClosed`、`ships()` 寬容已退役 port、送端超額早停，並修掉 3 處巢狀 port transfer 與 `MAX_PENDING_RELEASES = 64` 誤殺 bug。不選移除 64 MiB 上限。
+5. **決定 5（5A）— `BadMessageReason` 37 項 `LegacyPending` 一次清零**：補齊 `UnknownLoader`、`InvalidBlobRequest`、`InvalidPostData`、`DevToolsSessionStateTooLarge`、`WebDriverValue` 深度與其餘 13 種稽核＋回歸／反面測試，將 `BAD_MESSAGE_LEGACY_PENDING_ALLOWED` 降至 `0`。不選留給 E1。
+6. **決定 6（6A）— 兩份聚焦的 TLA+ 模型（`Retirement.tla`＋`Frames.tla`）**：沿用 `crates/protocol/tla/` 的 `Mutation` 反例與 `\* describes` 指紋慣例並補齊 `check.py` Windows `java.exe` 偵測。不選單一合併大模型。
+
+## 待決定
+
+各階段開始前確認該階段細部介面（例如第 2 階段 `AckFrameLifecycleEpoch`／`AckWebSocketEpoch` 採用獨立輕量訊息或捎帶欄位、worker thread 終止後如何對齊 WebSocket epoch ack，第 4 階段 `WebDriverValue` 精確深度上限常數）。
+
+## 之後的可能
+
+- **B3** 在 A4 補齊 WebSocket 交錯與 `RetiredSet` 的基礎上改為逐 frame 轉送與收訊背壓。
+- **B4** 在 A4 消除 `InvalidPortMessage` 的基礎上補齊大 `MessagePort`／`postMessage`／`BroadcastChannel` 的串流與流控，讓 `port-messages-past-the-limit` 與 `port-messages-queued` 從「溫和關閉不殺行程」進一步做到「大訊息完整送達」。
+- **B5** 補齊 per-process shared image 預算，解決 `render-passes.toml` 在 Windows DX12／macOS Metal 上因千張小紋理觸發的 `browser-memory`。
+- **E1** 在規則 4 `LegacyPending = 0` 的基礎上專心落實規則 8 授權檢查與 `127.0.0.1` 本機管理 port 阻擋。

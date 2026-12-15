@@ -53,7 +53,7 @@
 | **[A1（RFC 0211）](../0211-request-results-and-budgets/README.md)** 送不出去的要有結果 | 送的函式不再把「被拒絕」回報成功；導入統一的「等回答的請求」型別（還沒回答就被丟掉時自動送出失敗），每一種等回答的請求在訊息送不出去時得到失敗，同步的等待也收得到；沒有逾時的等待補上期限或失敗的路（commit、跨 process 的焦點交接、`BeginFrame` 的回答、port 的交接，並避開 DevTools 斷點暫停誤殺與 UI thread 同步互等）；導入每個 renderer 的預算表型別（純 Rust `checked_*` 加 RAII 守衛，不用 Verus）並定下跨行程共用預算（如 `BlobStorageContext`）的 per-renderer 份額與所有權移轉記帳規則，`net` 收齊的 body 一超過送得出去的大小就停，收齊而還沒送的合計算進每個 renderer 的預算；K2 的壓力測試新增預算表的精細斷言（帳上的數字經過 automation pipe 讀）並保留真實 Browser RSS 峰值檢查與看門狗（雙軌並存）；佇列滿仍然關掉通道，但記成「沒有回應」；renderer 因為通道斷掉而結束時留下原因 | M–L | K1 | `protocol`、`ipc`、`browser`、`renderer`、`net`、`viz`、`blob_storage` | 2、3 |
 | **[A2（RFC 0216）](../0216-page-state-limits/README.md)** 頁面的狀態加上限 | URL 的長度；session history 的筆數、`history.state` 的大小、`pushState` 的次數；`window.name`、frame 的名字、`srcdoc`；標題由 renderer 先截；`localStorage` 的寫入批次照 key 合併；被擋下的彈出視窗不留 POST body；先查清楚很長的 URL 在 Browser 裡為什麼放大約 100 倍 | M | K1 | `browser`、`renderer`、`dom_api`、`protocol` | 1、3、4 |
 | **A3** 跟著主人結束 | 文件離開、元素移除時取消不走串流的子資源；`blob:` URL 的載入可以取消；WebSocket 中止之後不留著連線；renderer 結束時它的 frame sink 從 Viz 拿掉；送不出去的訊息帶著的 port 和 blob 的授權收回；停在啟動中的 shared worker、每個 worker 的紀錄、晚到的同步回答清掉；`keepalive` 的請求有配額 | M | K1 | `renderer`、`browser`、`net`、`viz` | 5 |
-| **A4** 壞訊息的理由逐一對過 | 48 種理由每一種確認守規矩的 renderer 碰不到，包含訊息在路上交錯的情況（frame 被換掉或移除之後的編號、worker 結束之後的 WebSocket、embed 被換掉之後的 surface；抽出端點層級退役編號與 ack barrier 輕量原語共用模型，不強把 frame tree 級聯拆除與 port 移交塞進同一高階狀態機）：referrer 由 renderer 先縮短；compositor 送之前照 render pass 的上限處理；port 排著的量超過時讓送的一方知道，不是之後當成壞訊息；blob 的段數、表單的檔案數、WebSocket 的 URL、IndexedDB 的名字在 renderer 先檢查；每一種各有「頁面碰不到」的測試 | M–L | K1（和 A1、A2、A3 可以同時做） | `renderer`、`compositor`、`dom_api`、`browser` | 4 |
+| **[A4（RFC 0218）](../0218-bad-message-guards-and-interleaving/README.md)** 壞訊息的理由逐一對過 | 48 種理由每一種確認守規矩的 renderer 碰不到，包含訊息在路上交錯的情況（frame 被換掉或移除之後的編號、worker 結束之後的 WebSocket、embed 被換掉之後的 surface；抽出端點層級退役編號與 ack barrier 輕量原語共用模型，不強把 frame tree 級聯拆除與 port 移交塞進同一高階狀態機）：referrer 由 renderer 先縮短；compositor 送之前照 render pass 的上限處理；port 排著的量超過時讓送的一方知道，不是之後當成壞訊息；blob 的段數、表單的檔案數、WebSocket 的 URL、IndexedDB 的名字在 renderer 先檢查；每一種各有「頁面碰不到」的測試 | M–L | K1（和 A1、A2、A3 可以同時做） | `renderer`、`compositor`、`dom_api`、`browser` | 4 |
 
 ### 軌道 B：大的資料怎麼走
 
@@ -256,7 +256,7 @@ Wave 4   C2 (M)          E1 (M)
 - 每一個沒有逾時的等待，期限是多少、到了之後頁面看到什麼；補逾時時如何避開 DevTools 停在斷點（nested pause loop）期間誤殺正常分頁／port，以及如何避免送往 Browser UI thread 的同步呼叫（`CreateNewWindow`、`OpenStorageArea`）與 UI thread 等 renderer 回覆形成互等（`README.md` 第 19 條）。
 - `--single-process` 時這三個上限不適用，要不要讓它適用（看法：要，至少在測試裡，否則同一個頁面在兩種模式下結果不一樣）。
 
-**A2**（已於 2026-12-15 在 [RFC 0216](../0216-page-state-limits/README.md) 確認六條決定，在它的「已決定的事項」：URL 2 MiB 上限與 100× UI 顯示／塑形放大修法；Session History 50 筆、穩定 CDP `Entry.id`、`history.state` 單筆 16 MiB／分頁 64 MiB 淘汰與 10 秒 200 次限速；`window.name`／`<iframe name>` 跨行程 64 KiB 超限送 `""`；`<iframe srcdoc>` `BoundedBigBuffer<16 MiB>`＋分頁 64 MiB；`document.title` 由 renderer 先截 4,096 UTF-16＋Browser 判 `InvalidTitle`；`localStorage` 批次依 key 合併＋Storage IPC 加界＋`BlockedPopup` 不留 POST body）
+**A2**（已於 2026-12-15 在 [RFC 0216](../0216-page-state-limits/README.md) 完成，確認決定 `1A`–`6A` 與階段細部決定：URL 2 MiB 上限與 100× UI 顯示／塑形放大修法；Session History 50 筆、穩定 CDP `Entry.id`、`history.state` 單筆 16 MiB／分頁 64 MiB 淘汰與 10 秒 200 次限速；`window.name`／`<iframe name>` 跨行程 64 KiB 超限送 `""`；`<iframe srcdoc>` `BoundedBigBuffer<16 MiB>`＋分頁 64 MiB；`document.title` 由 renderer 先截 4,096 UTF-16＋Browser 判 `InvalidTitle`；`localStorage` 批次依 key 合併＋Storage IPC 加界＋`BlockedPopup` 不留 POST body）
 
 - 每一個上限的數字和超過時的行為，三家不一樣（`details.md` 的「頁面的狀態」）。看法：照 Chromium 的數字和行為，Chromium 沒有而另外兩家有的（`history.state` 的大小）照比較嚴的那一家。
 - `window.name` 三家都沒有上限，machopo 要不要有（看法：要，Browser 會把它複製給每個 proxy）。
@@ -265,7 +265,7 @@ Wave 4   C2 (M)          E1 (M)
 
 - Browser 要不要自己知道哪個載入屬於哪份文件（Chromium 的 loader factory 跟著 frame 走），還是只靠 renderer 送取消。看法：兩個都要，renderer 送的是快的那條路，Browser 的是保底。
 
-**A4**
+**A4**（已於 2026-12-15 在 [RFC 0218](../0218-bad-message-guards-and-interleaving/README.md) 確認六條決定 `1A`–`6A`，在它的「已決定的事項」：Referrer 兩端對齊 4,096 bytes＋`Option<BoundedString<4096>>`；Compositor 維持 `MAX_RENDER_PASSES = 1024` 並於送端畫面外 cull＋超額降級攤平進父 pass；輕量 `RetiredSet<K>`＋`epoch` ack barrier 原語統一收斂 Frame Race A／B／C、WebSocket 交錯與 Viz `SinkAuth`；`PortRouter` 保留 64 MiB 保護並將超限改為溫和關閉且修齊 3 處巢狀 transfer bug；`BAD_MESSAGE_LEGACY_PENDING_ALLOWED` 一次從 37 清零；新增 `Retirement.tla` 與 `Frames.tla` 兩份 TLA+ 模型）
 
 - 兩邊都能結束的物件，「結束之後晚到的訊息」現在各做各的而且各有漏洞：frame 是一張剛退役的編號的表（只有兩則訊息會查），WebSocket 是最近關閉的 1,024 個，port 和嵌入的 surface 又各是一套。依 `README.md` 的「已決定的事項」第 20 條，只抽輕量的端點層級退役編號寬限期與 ack barrier 原語共用一個 TLA+ 模型，不強將 frame tree 級聯拆除與 port 跨行程移交塞進同一個高階狀態機（原本看法 (b) 打算統一成單一高階型別，但各物件拓撲差異過大）。
 - render pass 超過上限時 compositor 怎麼辦：合併、不畫超過的、還是把上限調大。Chromium 實測 1,100 個正常。
