@@ -1186,8 +1186,9 @@ pub enum RendererMsg {
     /// End of a streaming `FetchResource` (`URLLoaderClient::OnComplete`):
     /// sent after `body_pipe` is closed, or instead of
     /// [`Self::ResourceResponseHead`] if the load failed before a response;
-    /// and of one whose body the IO thread collects.
-    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::FetchResource; auth=browser->renderer
+    /// and of one whose body the IO thread collects (a `FetchResource`'s or
+    /// a `FetchResourceSync`'s).
+    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::FetchResource/FetchResourceSync; auth=browser->renderer
     ResourceComplete {
         request_id: u64,
         worker: Option<crate::WorkerToken>,
@@ -1236,13 +1237,22 @@ pub enum RendererMsg {
     /// never has to round-trip `FollowRedirect`, and are returned in hop order
     /// for DevTools reporting. Routed directly to the main thread's sync reply
     /// waiter rather than queued as a task.
-    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::FetchResourceSync (sync); auth=browser->renderer
+    ///
+    /// With a `body_pipe`, the start of the answer: `result` is the
+    /// response's head (its body empty), the body comes through the pipe,
+    /// and [`Self::ResourceComplete`] follows. The renderer's IO thread
+    /// collects the body and hands the waiting main thread this message
+    /// whole, without a pipe, as for a body that came whole (Chromium's
+    /// `SyncLoadContext` reads a sync load's body pipe on a thread of its
+    /// own and wakes the main thread once).
+    /// @boundary size=legacy-unbounded+pipe; reply=for RendererHostMsg::FetchResourceSync (sync); auth=browser->renderer
     SyncResourceResponse {
         request_id: u64,
         #[wire_len(legacy_unbounded)]
         redirects: Vec<RedirectInfo>,
         #[wire_len(legacy_unbounded)]
         result: LoadResult,
+        body_pipe: Option<ipc::data_pipe::Consumer>,
     },
     /// The main script of the dedicated worker `worker`
     /// (`DedicatedWorkerCreated`'s), loaded, or why it wasn't (Chromium's
@@ -2395,8 +2405,11 @@ pub enum RendererHostMsg {
     /// A synchronous subresource load from the renderer main thread
     /// (synchronous `XMLHttpRequest`). Redirects are followed automatically on
     /// the browser side and answered with `RendererMsg::SyncResourceResponse`
-    /// carrying the same `request_id`. Handled on the IO thread; it never
-    /// reaches the UI thread.
+    /// carrying the same `request_id`: its head and body pipe, then
+    /// `RendererMsg::ResourceComplete`, which the renderer's IO thread turns
+    /// into one whole `SyncResourceResponse`; or that alone, a failure, if
+    /// the load had no response. Handled on the IO thread; it never reaches
+    /// the UI thread.
     /// @boundary size=legacy-unbounded; reply=RendererMsg::SyncResourceResponse (sync); retain=loader-table; auth=loader-origin
     FetchResourceSync {
         request_id: u64,

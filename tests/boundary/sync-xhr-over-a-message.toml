@@ -1,9 +1,5 @@
 # A synchronous XHR of 200 MiB on the page's main thread, which waits for
-# the one message with the whole body: the browser stops taking it once it
-# is more than one carries, and the XHR is a network error.
+# the whole body: the browser keeps no more of it than a data pipe holds,
+# and the renderer's IO thread collects it before the main thread wakes.
 page = "sync-xhr-over-a-message.html"
 timeout = 20
-
-[expected]
-result = ["page:a synchronous XHR of 200 MiB", "browser-memory"]
-limitation = "網路"

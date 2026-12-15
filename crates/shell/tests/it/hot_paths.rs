@@ -528,8 +528,10 @@ fn a_storage_areas_first_use() {
 }
 
 /// A synchronous `XMLHttpRequest` of 1 KiB on the main thread: as a
-/// script's load, but the main thread waits for the answer, which it
-/// takes as it waits.
+/// script's load (its response's head with the body's pipe, then its
+/// end, the body collected on the renderer's IO thread, copied three
+/// times across processes), but the main thread waits for the answer,
+/// whole, which it takes as it waits: one wait, no task.
 #[test]
 fn a_sync_xhr() {
     let routes = [
@@ -544,13 +546,15 @@ fn a_sync_xhr() {
         counted.lines(false, KIB),
         [
             "1 Receive RendererHostMsg::FetchResourceSync [Chrome_IOThread]",
+            "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOThread]",
             "1 Receive RendererMsg::SyncResourceResponse [Chrome_ChildIOThread]",
             "1 Send RendererHostMsg::FetchResourceSync [CrRendererMain]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::SyncResourceResponse [NetworkService]",
             "1 SyncCall [CrRendererMain]",
             "1 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
-            "1 KiB ipc::CopyToFrame [NetworkService]",
-            "1 KiB ipc::CopyToMessage [NetworkService]",
+            "1 KiB ipc::CopyToFrame [Chrome_IOThread]",
+            "1 KiB ipc::CopyToMessage [Chrome_IOThread]",
         ]
     );
     let counted = count("sync-xhr", THREADS, &routes, "/", MARKS, &body);
@@ -559,6 +563,7 @@ fn a_sync_xhr() {
         [
             "1 Receive RendererHostMsg::FetchResourceSync [Chrome_IOThread]",
             "1 Send RendererHostMsg::FetchResourceSync [CrRendererMain]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::SyncResourceResponse [NetworkService]",
             "1 SyncCall [CrRendererMain]",
         ]

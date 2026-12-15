@@ -1639,23 +1639,23 @@ fn the_process_info_of_a_single_process() {
 }
 
 /// What the browser keeps for each renderer is read against its budgets: a
-/// page's sync XHR's body, which the browser takes whole, was charged to the
-/// page's renderer and given back as it was sent; once its tab is closed and
-/// the renderer has given everything back, it isn't read any more.
+/// blob the page sends whole in a message, which the browser keeps for it
+/// until it is handed on, was charged to the page's renderer and given
+/// back; once its tab is closed and the renderer has given everything
+/// back, it isn't read any more.
 #[test]
 fn what_each_renderer_has_kept_is_read() {
-    let text = "x".repeat(100_000);
-    let server = server(&[
-        (
-            "/",
-            Route::ok(
-                "text/html",
-                "<!DOCTYPE html><script>const x = new XMLHttpRequest(); \
-                 x.open('GET', '/a.txt', false); x.send();</script>",
+    let len = 100_000;
+    let server = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!DOCTYPE html><script>new BroadcastChannel('a')\
+                 .postMessage(new Blob(['x'.repeat({len})]));</script>"
             ),
         ),
-        ("/a.txt", Route::ok("text/plain", text.clone())),
-    ]);
+    )]);
     let mut browser = Browser::start();
     let created = browser
         .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
@@ -1672,25 +1672,33 @@ fn what_each_renderer_has_kept_is_read() {
             .cloned()
             .unwrap_or_else(|| panic!("no {name} in {renderer}"))
     };
-    let read = browser
-        .call(None, "Machopo.getRendererBudgets", json!({}))
-        .unwrap();
-    let page = read["renderers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|renderer| budget_of(renderer, "bodies")["peak"].as_u64() >= Some(text.len() as u64))
-        .unwrap_or_else(|| panic!("no renderer took the text: {read}"))
-        .clone();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let page = loop {
+        let read = browser
+            .call(None, "Machopo.getRendererBudgets", json!({}))
+            .unwrap();
+        if let Some(page) = read["renderers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|renderer| budget_of(renderer, "blobs")["peak"].as_u64() >= Some(len))
+            && budget_of(page, "blobs")["used"] == 0
+        {
+            break page.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no renderer kept the blob: {read}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(page["ended"], false, "{page}");
     assert_eq!(
         page["pid"].is_u64(),
         std::env::var_os(SINGLE_PROCESS).is_none(),
         "{page}"
     );
-    let bodies = budget_of(&page, "bodies");
-    assert_eq!(bodies["used"], 0, "{bodies}");
-    assert_eq!(bodies["limit"], 256 << 20);
+    assert_eq!(budget_of(&page, "bodies")["limit"], 256 << 20);
     assert_eq!(budget_of(&page, "blobs")["limit"], 256 << 20);
 
     browser

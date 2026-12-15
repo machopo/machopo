@@ -9,7 +9,7 @@
 | 1a 模型；`net` 的「讀到結尾或門檻」（`net` 的部分 1c 拿掉） | ✅ | 2026-12-15 |
 | 1b 協定、Browser、renderer 的 IO thread 收齊和上限（非同步的載入，和 worker 的同步 XHR、`importScripts`） | ✅ | 2026-12-15 |
 | 1c `bench.py ipc` 的 `small-scripts`、`medium-scripts`，量門檻；量完改成一律開 pipe | ✅ | 2026-12-15 |
-| 2a main thread 的同步 XHR | 🚧 | |
+| 2a main thread 的同步 XHR | ✅ | 2026-12-15 |
 | 2b worker 的主 script（dedicated、shared） | 還沒開始 | |
 | 3 `blob:`、beacon、兩個分頁的基準 case 和驗收 | 還沒開始 | |
 
@@ -18,10 +18,10 @@
 | 項目 | 怎麼驗證 |
 | --- | --- |
 | 模型成立，每一部分拿掉都找得到反例 | `python3 scripts/test.py tla --crate protocol` |
-| renderer 收齊的一方：pipe 的結尾和好的結束都到了才交出一則 `ResourceResponse`（哪一個先到都一樣）；壞的結束、`RequestFailed` 當場交出失敗、放掉 pipe；別的載入的結束照舊交出去；超過上限（測試裡調小）或配置失敗是網路錯誤、放掉 pipe，那一筆留到結束來了再拿掉（好的結束先到的當場拿掉）；`Content-Length` 先配好（不超過上限）；renderer 結束（`Shutdown`、main thread 走了）時放掉每一個、之後的也不收 | `cargo test -p renderer --lib -- body_collector task_queue::tests::a_` |
-| Browser：已經送出要收齊的開頭的載入被取消、client 走了、送開頭時同時被取消，都送失敗；不串流的載入的 body 不論長短都經過 pipe 整個交給 renderer，不記在預算上；沒有回應的交出一則失敗；串流的照舊（開頭和結束交給發出請求的 thread） | `cargo test -p browser --lib -- render_process_host::tests::a_` |
-| 1 KiB 和 1 MiB 的 script、worker 的 `importScripts` 的訊息和複製（開頭、pipe、結束；main 或 worker 只收到一則） | `cargo test -p shell --test it hot_paths::` |
-| 200 MiB 的 `<script>`、`<img>`、worker 的同步 XHR 成功，8 個 120 MiB 的 `<img>` 同時載入不結束 renderer，1100 MiB 的 `<img>` 在 renderer 的上限停下、renderer 照常 | `python3 scripts/test.py boundary script image sync-xhr worker` |
+| renderer 收齊的一方：pipe 的結尾和好的結束都到了才交出一則 `ResourceResponse`（哪一個先到都一樣；main thread 的同步 XHR 交出一則帶著轉址的 `SyncResourceResponse`，直接給等著的 main thread、不排 task）；壞的結束、`RequestFailed` 當場交出失敗、放掉 pipe；別的載入的結束照舊交出去；超過上限（測試裡調小）或配置失敗是網路錯誤、放掉 pipe，那一筆留到結束來了再拿掉（好的結束先到的當場拿掉）；`Content-Length` 先配好（不超過上限）；renderer 結束（`Shutdown`、main thread 走了）時放掉每一個、之後的也不收 | `cargo test -p renderer --lib -- body_collector task_queue::tests::a_` |
+| Browser：已經送出要收齊的開頭的載入被取消、client 走了、送開頭時同時被取消，都送失敗（同步的載入也是）；不串流的載入的 body 不論長短都經過 pipe 整個交給 renderer，不記在預算上；沒有回應的交出一則失敗；串流的照舊（開頭和結束交給發出請求的 thread）；同步的載入由 Browser 跟著轉址（在 handle 存好之前到的也是）、記下來和開頭一起送，沒有回應的失敗也帶著 | `cargo test -p browser --lib -- render_process_host::tests::a_` |
+| 1 KiB 和 1 MiB 的 script、worker 的 `importScripts`、main thread 的同步 XHR 的訊息和複製（開頭、pipe、結束；main 或 worker 只收到一則，同步的只醒一次） | `cargo test -p shell --test it hot_paths::` |
+| 200 MiB 的 `<script>`、`<img>`、main thread 和 worker 的同步 XHR 成功，8 個 120 MiB 的 `<img>` 同時載入不結束 renderer，1100 MiB 的 `<img>` 在 renderer 的上限停下、renderer 照常 | `python3 scripts/test.py boundary script image sync-xhr worker` |
 | 很多個小的子資源、幾個中的子資源的載入時間（和 Chrome，或 `--against` 別的版本） | `python3 scripts/bench.py ipc --cases small-scripts,medium-scripts` |
 
 ## 做過的檢查
@@ -114,3 +114,35 @@ WPT（`test.py wpt fetch/ xhr/ workers/ html/semantics/scripting-1/ css/css-font
 - 非預期地失敗只有 `xhr/send-content-type-string.htm` 的「Content-Type 2」（「Content-Type 1」非預期地通過）：RFC 0211 的 `progress.md` 記過的那個，兩個 iframe 哪一個先 `load` 決定子測試的編號，在 RFC 0211 之前的 `f7daec02` 上也一樣，沒有改 `.ini`。
 - 非預期地通過 7 個，再跑 3 次都一樣，照跑到的改了 `.ini`（拿掉 5 個檔案、2 個檔案各拿掉一個子測試）：`html/semantics/scripting-1/` 的 `module/instantiation-error-8.html`、`moving-between-documents-during-evaluation.html`、`template-for/template-for-reverse.html`；`workers/semantics/` 的 `encodings/003.html`、`xhr/005.html`、`structured-clone/dedicated.html` 和 `shared.html` 的「A subclass instance will be received as its closest transferable superclass」。沒有確認是不是這一段造成的：WPT 從 2026-12-11 起不在每天的 CI 上，這幾個 `.ini` 是 11 月或 12-10 寫的，之間別的 RFC 可能已經讓它們通過；要確認得在 0215 之前的版本上建一份再跑，沒有做。後兩個是 structured clone，`template-for` 是 HTML 的 partial update，看起來和載入無關。
 - `fetch/api/cors/cors-keepalive.any.html` 和 `workers/baseurl/alpha/xhr-in-moduleworker.html` 是 `.ini` 列著的 known intermittent。
+
+### 2a（2026-12-15，Linux：Fedora 45，Ryzen AI 9 HX 370，24 核、62 GiB，Rust 1.99.0）
+
+做了什麼：
+- 協定：`SyncResourceResponse` 加上 `body_pipe`（第 10 條）：有 pipe 時 `result` 是回應的開頭、`body` 是空的，之後一則 `ResourceComplete`；沒有回應的照舊一則失敗、沒有 pipe。`@boundary` 改成 `legacy-unbounded+pipe`，`ResourceComplete` 也是 `FetchResourceSync` 的回答。
+- Browser：同步的載入改走和其他不串流的載入同一個 `ResourceClient`（`AtRedirects::Wait`）。轉址照舊由 Browser 自己跟：`ResourceClient` 記下來（`followed`），收到回應時和開頭一起放進 `SyncResourceResponse`，沒有回應的失敗也帶著；跟轉址的 `follow_redirect` 是原本 `SyncResource` 那個 closure 裡的程式搬出來的（handle 還沒存好時記 `follow_when_started`）。`LoadKey` 加 `request_id()` 和 `start()`（照種類做開頭的訊息）；帶 pipe 的 `SyncResourceResponse` 也算開頭送出了（`body_started`），之後被取消時送 `RequestFailed`。不記在預算上了。
+- renderer：收齊的一方的表多記一項「收完交出哪一種」（`Answer::Resource`、`Answer::Sync(redirects)`），`whole`、`failed` 照它做 `ResourceResponse` 或 `SyncResourceResponse`；`deliver_locally` 認得帶 pipe 的 `SyncResourceResponse`，和 `collect` 的開頭走同一個 `collect`。收完的 `SyncResourceResponse` 照舊經過 `route_locally` 的 `post_reply` 交給等著的 main thread，它只醒一次、不排 task。`RequestFailed` 照第 6 條原樣交出去，同步的等待本來就收它（`NetworkError`）。
+- 模型：`Bodies.tla` 只改開頭的說明（加上同步 XHR：它的開頭就是模型裡的「part」，協定的結構沒變），指紋更新。
+- `net` 的 `fetch_with_redirects`、`fetch_with_redirects_and_body`、`fetch_with_redirects_and_options` 在 `net` 外面沒有人用了（只剩 `net` 的 `tests/it/redirects.rs`）。沒有拿掉：2b 之後 `fetch_with_options`（`Listener::Whole`）在 `net` 外面也沒有人用，到時候連同收齊和預算一起拿掉，`redirects.rs` 換成 client 的 API。
+
+跟著改的測試：
+- `browser` 的 `what_a_renderer_has_kept_is_charged_to_it` 拿掉同步 XHR 的那一個（不記了），剩 dedicated worker 的 script（2b 再改）。
+- `shell` 的 `automation_pipe::what_each_renderer_has_kept_is_read`：1c 改成同步 XHR，現在它不記在預算上了。先試 100 KB 的 `blob:`（在記憶體裡的 blob 直接整個交出，不記）、頁面留著的 `Blob`（只在 renderer 裡，不向 Browser 登記），都讀不到；改成 `BroadcastChannel` 送一個 100 KB 的 `Blob`：Browser 收到時記在 `blobs` 上、交出去就還，讀 `peak`。這條路 2b 和第 3 段都不動。
+- `hot_paths::a_sync_xhr`：多一則 `ResourceComplete`，複製的三個 span 從 network service 的 thread 移到 Browser 的 IO thread（和 `a_small_script` 一樣），main thread 照舊一次 `SyncCall`。
+- 壓力測試 `sync-xhr-over-a-message` 拿掉預期，說明改成和 worker 的那個一樣。
+
+新的測試：
+- `browser` 的 `render_process_host.rs`：`a_sync_loads_body_comes_by_its_pipe_and_answers_its_wait_once`（經過真的 network service：1.5 MiB 經過一次轉址、短的、連不上的、轉址到連不上的，各只收到一則 `SyncResourceResponse`，轉址數對、body 對，main thread 的佇列是空的，預算的最高點是 0）；`a_sync_loads_redirect_before_its_handle_is_followed_as_it_comes`；`a_load_whose_body_started_tells_the_renderer_it_failed_as_it_stops` 加上同步的載入（等著的呼叫收到 `RequestFailed`）。
+- `renderer`：`body_collector.rs` 的 `a_sync_loads_body_or_failure_is_its_answer`（結束先到、pipe 先到各一次，壞的結束，超過上限）；`task_queue.rs` 的 `a_sync_loads_wait_is_answered_once_its_body_is_whole`（body 收齊之前等的呼叫拿不到東西，之後一則，不排 task）。
+
+mutation test（`mutants-2a.toml`，15 條，都抓到）：
+- Browser（7 條，`a_sync_loads_*`、`a_load_whose_body_started_*`）：同步的開頭沒帶 pipe；轉址沒記；轉址沒跟（等滿 30 秒）；轉址告訴 renderer 而不是自己跟；handle 存好之前到的轉址沒記 `follow_when_started`；帶 pipe 的 `SyncResourceResponse` 不算開頭送出了；沒有回應的失敗沒帶轉址。
+- renderer 的接線（3 條，同一組 Browser 的測試，它們用同一個 process 裡的 renderer）：帶 pipe 的 `SyncResourceResponse` 沒交給收齊的一方；收成 `Answer::Resource`（等滿 30 秒）；轉址在收齊的一方弄丟。
+- 收齊的一方（5 條，`body_collector::tests::a_sync`，最後一條加上 `task_queue::tests::a_sync`）：pipe 後到、結束後到、超過上限、壞的結束各自交出 `ResourceResponse` 而不是 `SyncResourceResponse`；`answered` 把同步的做成 `ResourceResponse`。
+
+壓力測試（`ci` profile）：`test.py boundary script image sync-xhr worker` 13 個都照預期；`sync-xhr-over-a-message` 通過（Browser 長了 19 MiB，原本到 128 MiB 就失敗；renderer 496 MiB），每一個 renderer 的 body 預算最多 0。`worker-scripts-stalled` 照舊是 `browser-memory`，2b 做。
+
+WPT（`test.py wpt xhr/`，434 個測試、2,279 個子測試）：非預期的只有 `xhr/send-content-type-string.htm` 的兩個 iframe 先後互換（1c 記的那個），沒有改 `.ini`。
+
+注意到的：`shell` 的整個 `it` 用 `MACHOPO_SINGLE_PROCESS=1` 跑時，`automation_pipe::discovery_tells_of_the_tabs` 和 `a_frames_renderer_that_goes_is_told_of_with_how` 失敗：兩個都要 renderer 是自己的 process（讀 pid、讓它 abort、從外面殺掉），單一 process 時沒有 pid，和這一步無關；其他 1,052 個通過。
+
+跑過的檢查：`cargo test -p renderer`（276 個單元測試）、`-p browser`（234 個單元測試、387 個整合測試）、`-p protocol`（72、19、6 個）、`-p net`（190 個單元測試、209 個整合測試）；`cargo test -p shell --test it`（1,054 個）；`cargo clippy -p renderer -p browser -p protocol -p shell --all-targets -- -D warnings`；`cargo fmt --check`；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`、`tla`；`protocol_overview.py --check`；`test.py tla --crate protocol`（模型和八個 mutation 都照預期）；壓力測試和 WPT 同上。

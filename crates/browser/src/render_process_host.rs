@@ -3025,22 +3025,61 @@ impl LoadKey {
         }
     }
 
-    /// What answers it once, or tells the thread that waits for it that it
-    /// failed.
-    fn responder(self, to_renderer: &RendererSender) -> Responder<RendererSender> {
-        let request_id = match self {
+    /// The renderer's number for it.
+    fn request_id(self) -> u64 {
+        match self {
             Self::Resource { request_id, .. }
             | Self::SyncResource(request_id)
             | Self::WorkerScript { request_id, .. } => request_id,
-        };
+        }
+    }
+
+    /// What answers it once, or tells the thread that waits for it that it
+    /// failed.
+    fn responder(self, to_renderer: &RendererSender) -> Responder<RendererSender> {
         Responder::new(
             to_renderer.clone(),
-            request_id,
+            self.request_id(),
             RequestRoute {
                 local_root: None,
                 worker: self.worker(),
             },
         )
+    }
+
+    /// What tells the renderer of its response, `head`, and the pipe its
+    /// body comes by, `body` (`collect`: for the renderer's IO thread to
+    /// collect, the thread that asked taking the body whole), with the
+    /// redirects a sync load followed.
+    fn start(
+        self,
+        head: ResponseHead,
+        body: ipc::data_pipe::Consumer,
+        collect: bool,
+        redirects: Vec<RedirectInfo>,
+    ) -> RendererMsg {
+        match self {
+            Self::SyncResource(request_id) => RendererMsg::SyncResourceResponse {
+                request_id,
+                redirects,
+                result: Ok(protocol::network::ResourceResponse {
+                    head,
+                    encoded_body_length: 0,
+                    body: protocol::BigBuffer::default(),
+                }),
+                body_pipe: Some(body),
+            },
+            Self::Resource { .. } | Self::WorkerScript { .. } => {
+                RendererMsg::ResourceResponseHead {
+                    request_id: self.request_id(),
+                    worker: self.worker(),
+                    head: Box::new(head),
+                    body: protocol::BigBuffer::default(),
+                    body_pipe: Some(body),
+                    collect,
+                }
+            }
+        }
     }
 
     /// What tells the renderer it is over, all at once: with `result` and,
@@ -3056,6 +3095,7 @@ impl LoadKey {
                 request_id,
                 redirects,
                 result,
+                body_pipe: None,
             },
             Self::WorkerScript { worker, request_id } => RendererMsg::DedicatedWorkerScript {
                 request_id,
@@ -3150,6 +3190,10 @@ fn send_load_part(loads: &Loads, load: LoadKey, part: RendererMsg) {
     let starts_body = matches!(
         part,
         RendererMsg::ResourceResponseHead { collect: true, .. }
+            | RendererMsg::SyncResourceResponse {
+                body_pipe: Some(_),
+                ..
+            }
     );
     let responder = lock_loads(loads)
         .get_mut(&load)
@@ -3190,6 +3234,17 @@ fn part_sent(
                 drop(held);
                 entry.cancel();
             }
+        }
+    }
+}
+
+/// Follows the redirect load `load` waits at: at once, or as its handle
+/// comes, if it isn't in yet.
+fn follow_redirect(loads: &Loads, load: LoadKey) {
+    if let Some(held) = lock_loads(loads).get_mut(&load) {
+        match &held.handle {
+            Some(handle) => handle.follow_redirect(),
+            None => held.follow_when_started = true,
         }
     }
 }
@@ -4465,26 +4520,44 @@ fn cancel_worker_loads(loads: &Loads, token: WorkerToken) {
 /// redirects, its response's head and the body's pipe, how it ended. A
 /// streaming load's body (`fetch()`, XHR, `EventSource`) the thread that
 /// asked reads as it comes; one taken whole (`collect`: a script's, a
-/// stylesheet's, an image's) the renderer's IO thread collects and hands
-/// that thread whole. As in Chromium, whose network service gives every
-/// body a pipe, an empty one too.
+/// stylesheet's, an image's, a sync XHR's) the renderer's IO thread
+/// collects and hands that thread whole. As in Chromium, whose network
+/// service gives every body a pipe, an empty one too.
 struct ResourceClient {
-    request_id: u64,
-    worker: Option<WorkerToken>,
     callbacks: LoadCallbacks,
     collect: bool,
+    /// The redirects a sync load followed, which go with its response:
+    /// the main thread waits for nothing but its answer.
+    followed: Vec<RedirectInfo>,
     /// Its response's head went.
     responded: bool,
 }
 
+impl ResourceClient {
+    fn new(callbacks: LoadCallbacks, collect: bool) -> Self {
+        Self {
+            callbacks,
+            collect,
+            followed: Vec::new(),
+            responded: false,
+        }
+    }
+}
+
 impl UrlLoaderClient for ResourceClient {
     fn on_receive_redirect(&mut self, redirect: RedirectInfo) {
+        let load = self.callbacks.load;
+        if let LoadKey::SyncResource(_) = load {
+            self.followed.push(redirect);
+            follow_redirect(&self.callbacks.loads, load);
+            return;
+        }
         send_load_part(
             &self.callbacks.loads,
-            self.callbacks.load,
+            load,
             RendererMsg::ReceivedRedirect {
-                request_id: self.request_id,
-                worker: self.worker,
+                request_id: load.request_id(),
+                worker: load.worker(),
                 redirect: Box::new(redirect),
             },
         );
@@ -4492,17 +4565,12 @@ impl UrlLoaderClient for ResourceClient {
 
     fn on_receive_response(&mut self, head: ResponseHead, body: ipc::data_pipe::Consumer) {
         self.responded = true;
+        let load = self.callbacks.load;
+        let followed = std::mem::take(&mut self.followed);
         send_load_part(
             &self.callbacks.loads,
-            self.callbacks.load,
-            RendererMsg::ResourceResponseHead {
-                request_id: self.request_id,
-                worker: self.worker,
-                head: Box::new(head),
-                body: protocol::BigBuffer::default(),
-                body_pipe: Some(body),
-                collect: self.collect,
-            },
+            load,
+            load.start(head, body, self.collect, followed),
         );
     }
 
@@ -4513,10 +4581,11 @@ impl UrlLoaderClient for ResourceClient {
             let error = status
                 .error
                 .unwrap_or_else(|| NetError::new(NetErrorCode::Failed, "the load had no response"));
-            self.callbacks.answer(Vec::new(), Err(error));
+            self.callbacks
+                .answer(std::mem::take(&mut self.followed), Err(error));
             return;
         }
-        let worker = self.worker;
+        let worker = self.callbacks.load.worker();
         answer_load(&self.callbacks.loads, self.callbacks.load, |request_id| {
             RendererMsg::ResourceComplete {
                 request_id,
@@ -4707,7 +4776,7 @@ fn fetch_for_renderer(
         loads: loads.clone(),
         load,
     };
-    let handle = if let Some((worker, request_id)) = streaming {
+    let handle = if streaming.is_some() {
         let redirects = if request.event_source.is_some() {
             AtRedirects::Follow
         } else {
@@ -4717,58 +4786,18 @@ fn fetch_for_renderer(
             request,
             options,
             redirects,
-            ResourceClient {
-                request_id,
-                worker,
-                callbacks,
-                collect: false,
-                responded: false,
-            },
+            ResourceClient::new(callbacks, false),
         )
     } else {
         match load {
             // Its script check is a worker's main script's, which is not of
-            // this kind.
-            LoadKey::Resource { worker, request_id } => network.load_with_options(
+            // these kinds. A sync load's redirects its client follows.
+            LoadKey::Resource { .. } | LoadKey::SyncResource(_) => network.load_with_options(
                 request,
                 options,
                 AtRedirects::Wait,
-                ResourceClient {
-                    request_id,
-                    worker,
-                    callbacks,
-                    collect: true,
-                    responded: false,
-                },
+                ResourceClient::new(callbacks, true),
             ),
-            LoadKey::SyncResource(_) => {
-                let redirects = Arc::new(Mutex::new(Vec::new()));
-                let recorded = redirects.clone();
-                let follow_loads = loads.clone();
-                network.fetch_with_redirects_and_options(
-                    request,
-                    options,
-                    Some(bodies.clone()),
-                    move |redirect| {
-                        recorded
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push(redirect);
-                        if let Some(held) = lock_loads(&follow_loads).get_mut(&load) {
-                            match &held.handle {
-                                Some(handle) => handle.follow_redirect(),
-                                None => held.follow_when_started = true,
-                            }
-                        }
-                    },
-                    move |result| {
-                        let hops = std::mem::take(
-                            &mut *redirects.lock().unwrap_or_else(PoisonError::into_inner),
-                        );
-                        callbacks.answer(hops, result);
-                    },
-                )
-            }
             LoadKey::WorkerScript { .. } => {
                 network.fetch_with_options(request, options, Some(bodies.clone()), move |result| {
                     callbacks.answer(Vec::new(), checked(result))
@@ -5658,7 +5687,8 @@ pub(crate) mod tests {
 
     /// What the renderer has the browser keep is charged to it: a blob it
     /// registers, one it sends whole in a message, a body taken whole for
-    /// it until it is sent (a subresource's comes by its pipe, which isn't).
+    /// it until it is sent (a subresource's and a sync XHR's come by their
+    /// pipes, which aren't).
     #[test]
     fn what_a_renderer_has_kept_is_charged_to_it() {
         use net::test_server::{Route, TestServer};
@@ -5686,24 +5716,20 @@ pub(crate) mod tests {
         drop(resolved);
         assert_eq!(budget.blobs.used(), 5);
 
-        // A sync XHR's, a dedicated worker's script's: the second larger
-        // than the first, so the most charged tells each was.
-        let server = TestServer::start(HashMap::from([
-            ("/b".to_owned(), Route::ok("text/plain", vec![b'x'; 200])),
-            ("/c".to_owned(), Route::ok("text/plain", vec![b'x'; 300])),
-        ]))
+        // A dedicated worker's script's.
+        let server = TestServer::start(HashMap::from([(
+            "/c".to_owned(),
+            Route::ok("text/plain", vec![b'x'; 300]),
+        )]))
         .unwrap();
-        let loads = [
-            (LoadKey::SyncResource(2), "/b", 200),
-            (
-                LoadKey::WorkerScript {
-                    worker: DedicatedWorkerToken([3; 16]),
-                    request_id: 3,
-                },
-                "/c",
-                300,
-            ),
-        ];
+        let loads = [(
+            LoadKey::WorkerScript {
+                worker: DedicatedWorkerToken([3; 16]),
+                request_id: 3,
+            },
+            "/c",
+            300,
+        )];
         for (load, path, len) in loads {
             host.fetch(
                 load,
@@ -6922,7 +6948,7 @@ pub(crate) mod tests {
     /// cancelled or its client gone, and as its start goes too: the
     /// renderer's IO thread collects its body, which the pipe's end alone
     /// doesn't say is whole. Its collector then lets the failure go on, as
-    /// for a load whose body came whole.
+    /// for a load whose body came whole; a sync load's, to its wait.
     #[test]
     fn a_load_whose_body_started_tells_the_renderer_it_failed_as_it_stops() {
         let (to_renderer, _to_compositor, renderer) = renderer::channel();
@@ -6965,6 +6991,34 @@ pub(crate) mod tests {
         let sent = responder.send_part(|_| body_started(3, consumer));
         part_sent(&loads, load(3), sent, true);
         failed(3);
+        // A sync load's too: its wait takes the failure.
+        renderer.expect_reply_for_testing(4);
+        held_load(&loads, LoadKey::SyncResource(4), &to_renderer);
+        let RendererMsg::ReceivedRedirect { redirect, .. } = redirect_of(4) else {
+            unreachable!()
+        };
+        let (_producer, consumer) = ipc::data_pipe::create(64);
+        send_load_part(
+            &loads,
+            LoadKey::SyncResource(4),
+            LoadKey::SyncResource(4).start(redirect.response, consumer, true, Vec::new()),
+        );
+        lock_loads(&loads)
+            .remove(&LoadKey::SyncResource(4))
+            .unwrap()
+            .cancel();
+        let replies = renderer.take_replies_for_testing();
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [RendererMsg::RequestFailed {
+                    id: 4,
+                    worker: None,
+                    ..
+                }]
+            ),
+            "{replies:?}"
+        );
         assert!(lock_loads(&loads).is_empty());
     }
 
@@ -7039,6 +7093,92 @@ pub(crate) mod tests {
         }
         assert_eq!(host.budget.bodies.peak(), 0);
         assert!(lock_loads(&host.loads).is_empty());
+    }
+
+    /// A sync XHR's body comes by its pipe too, and the main thread's wait
+    /// is answered once: with the redirects the browser followed and the
+    /// body whole, none of it charged; nothing else reaches the main
+    /// thread. One with no response is answered with its failure, and the
+    /// redirects it followed.
+    #[test]
+    fn a_sync_loads_body_comes_by_its_pipe_and_answers_its_wait_once() {
+        use net::test_server::{Route, TestServer};
+
+        let long: Vec<u8> = (0..net::BODY_PIPE_CAPACITY * 3)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let server = TestServer::start(HashMap::from([
+            ("/moved".to_owned(), Route::redirect(302, "/long")),
+            ("/long".to_owned(), Route::ok("text/plain", long.clone())),
+            (
+                "/short".to_owned(),
+                Route::ok("text/plain", b"short".to_vec()),
+            ),
+            ("/gone".to_owned(), Route::redirect(302, &refused_url())),
+        ]))
+        .unwrap();
+        let (host, _forwarded, renderer) = io_thread_host();
+        for (request_id, url, body, hops) in [
+            (1, server.url("/moved"), Some(long.as_slice()), 1),
+            (2, server.url("/short"), Some(b"short".as_slice()), 0),
+            (3, refused_url(), None, 0),
+            (4, server.url("/gone"), None, 1),
+        ] {
+            renderer.expect_reply_for_testing(request_id);
+            host.fetch(
+                LoadKey::SyncResource(request_id),
+                &a_example_partition(),
+                ResourceRequest::new(url.clone(), RequestDestination::Empty),
+                net::LoadOptions::default(),
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let replies = loop {
+                let replies = renderer.take_replies_for_testing();
+                if !replies.is_empty() {
+                    break replies;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{url} wasn't answered"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            let [
+                RendererMsg::SyncResourceResponse {
+                    request_id: id,
+                    redirects,
+                    result,
+                    body_pipe: None,
+                },
+            ] = replies.as_slice()
+            else {
+                panic!("{url}: {replies:?}");
+            };
+            assert_eq!(*id, request_id);
+            assert_eq!(redirects.len(), hops, "{url}");
+            match (result, body) {
+                (Ok(response), Some(body)) => assert_eq!(&*response.body, body, "{url}"),
+                (Err(_), None) => {}
+                _ => panic!("{url}: {result:?}"),
+            }
+            let queued = renderer.drain_browser_messages_for_testing();
+            assert!(queued.is_empty(), "{url}: {queued:?}");
+        }
+        assert_eq!(host.budget.bodies.peak(), 0);
+        assert!(lock_loads(&host.loads).is_empty());
+    }
+
+    /// A sync load's redirect that comes before the load's handle is kept
+    /// (`net` tells of it as the load starts) is followed once the handle
+    /// is: `net` waits at it either way.
+    #[test]
+    fn a_sync_loads_redirect_before_its_handle_is_followed_as_it_comes() {
+        let (to_renderer, _to_compositor, _renderer) = renderer::channel();
+        let loads = Loads::default();
+        let load = LoadKey::SyncResource(1);
+        held_load(&loads, load, &to_renderer);
+        follow_redirect(&loads, load);
+        assert!(lock_loads(&loads)[&load].follow_when_started);
     }
 
     /// A URL on a port nothing listens on: its loads have no response.

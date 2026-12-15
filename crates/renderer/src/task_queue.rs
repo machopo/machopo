@@ -19,13 +19,16 @@ use base::AtomicSequenceNumber;
 use base::sequence_manager::{QueuePriority, SequenceManager, Spec};
 use compositor::{CompositorReceiver, CompositorSender, ToMainThread};
 use dom_api::{DevToolsInterrupter, DevToolsQueued, PlatformTaskPriority};
+use ipc::data_pipe::Consumer;
+use protocol::BigBuffer;
 use protocol::control_channel::{ChannelLink, SendError, send_over, to_renderer};
 use protocol::message_name::Named;
+use protocol::network::ResponseHead;
 use protocol::renderer::{RendererMsg, Routed};
 use protocol::request::{ReplyWay, RequestFailure, RequestIds, RequestRoute};
 use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerToken};
 
-use crate::body_collector::BodyCollector;
+use crate::body_collector::{Answer, BodyCollector, LoadId};
 
 /// One task for the renderer main thread.
 pub(crate) enum MainThreadTask {
@@ -1178,7 +1181,7 @@ impl RendererSender {
         local_root: Option<LocalFrameToken>,
         msg: RendererMsg,
     ) -> Result<(), RendererGone> {
-        let msg = match msg {
+        let started = match msg {
             RendererMsg::ResourceResponseHead {
                 request_id,
                 worker,
@@ -1186,29 +1189,35 @@ impl RendererSender {
                 body,
                 body_pipe,
                 collect: true,
-            } => {
-                let load = (worker, request_id);
-                // Not the scheduler itself: the pipe, which the collector
-                // keeps, keeps what it calls.
-                let collector = Arc::downgrade(scheduler);
-                let on_readable = move || {
-                    if let Some(scheduler) = collector.upgrade()
-                        && let Some(answer) = scheduler.bodies.read(load)
-                    {
-                        match Self::route_locally(&scheduler, None, answer) {
-                            // A thread that has gone takes nothing.
-                            Ok(()) | Err(RendererGone) => {}
-                        }
-                    }
-                };
-                match scheduler
-                    .bodies
-                    .start(load, head, body, body_pipe, on_readable)
-                {
-                    Some(answer) => answer,
-                    None => return Ok(()),
-                }
-            }
+            } => Ok(Self::collect(
+                scheduler,
+                (worker, request_id),
+                Answer::Resource,
+                head,
+                body,
+                body_pipe,
+            )),
+            RendererMsg::SyncResourceResponse {
+                request_id,
+                redirects,
+                result: Ok(response),
+                body_pipe: Some(body_pipe),
+            } => Ok(Self::collect(
+                scheduler,
+                (None, request_id),
+                Answer::Sync(redirects),
+                Box::new(response.head),
+                response.body,
+                Some(body_pipe),
+            )),
+            msg => Err(msg),
+        };
+        let msg = match started {
+            Ok(Some(answer)) => answer,
+            Ok(None) => return Ok(()),
+            Err(msg) => msg,
+        };
+        let msg = match msg {
             // The renderer ends: no body is to be handed over.
             RendererMsg::Shutdown => {
                 scheduler.bodies.close();
@@ -1220,6 +1229,34 @@ impl RendererSender {
             },
         };
         Self::route_locally(scheduler, local_root, msg)
+    }
+
+    /// Hands load `load`'s body, for `answer`, to the collector: what to
+    /// deliver at once, if anything.
+    fn collect(
+        scheduler: &Arc<MainThreadScheduler>,
+        load: LoadId,
+        answer: Answer,
+        head: Box<ResponseHead>,
+        first: BigBuffer,
+        pipe: Option<Consumer>,
+    ) -> Option<RendererMsg> {
+        // Not the scheduler itself: the pipe, which the collector keeps,
+        // keeps what it calls.
+        let collector = Arc::downgrade(scheduler);
+        let on_readable = move || {
+            if let Some(scheduler) = collector.upgrade()
+                && let Some(answer) = scheduler.bodies.read(load)
+            {
+                match Self::route_locally(&scheduler, None, answer) {
+                    // A thread that has gone takes nothing.
+                    Ok(()) | Err(RendererGone) => {}
+                }
+            }
+        };
+        scheduler
+            .bodies
+            .start(load, answer, head, first, pipe, on_readable)
     }
 
     /// [`deliver`](Self::deliver) within the process, the collector past:
@@ -1610,6 +1647,65 @@ mod tests {
                 "{got:?}"
             );
         }
+    }
+
+    /// A sync load's body that comes by its pipe is collected before the
+    /// main thread's wait is answered: no answer until the body is whole,
+    /// then one, whole; nothing is queued as a task.
+    #[test]
+    fn a_sync_loads_wait_is_answered_once_its_body_is_whole() {
+        let (to_main, _to_compositor, receiver) = crate::channel();
+        receiver.expect_reply_for_testing(1);
+        let (mut producer, consumer) = ipc::data_pipe::create(64);
+        let head = crate::body_collector::tests::head(&[]);
+        to_main
+            .send(
+                None,
+                RendererMsg::SyncResourceResponse {
+                    request_id: 1,
+                    redirects: Vec::new(),
+                    result: Ok(protocol::network::ResourceResponse {
+                        head: *head,
+                        encoded_body_length: 0,
+                        body: protocol::BigBuffer::default(),
+                    }),
+                    body_pipe: Some(consumer),
+                },
+            )
+            .unwrap();
+        producer
+            .try_write(bytes::Bytes::from_static(b"ab"))
+            .unwrap();
+        drop(producer);
+        assert!(receiver.take_replies_for_testing().is_empty());
+        to_main
+            .send(
+                None,
+                RendererMsg::ResourceComplete {
+                    request_id: 1,
+                    worker: None,
+                    status: protocol::network::CompletionStatus {
+                        error: None,
+                        encoded_body_length: 2,
+                        completion_time: ipc::TimeTicks::now(),
+                    },
+                },
+            )
+            .unwrap();
+        let replies = receiver.take_replies_for_testing();
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [RendererMsg::SyncResourceResponse {
+                    request_id: 1,
+                    result: Ok(response),
+                    body_pipe: None,
+                    ..
+                }] if &*response.body == b"ab"
+            ),
+            "{replies:?}"
+        );
+        assert!(receiver.drain_browser_messages_for_testing().is_empty());
     }
 
     /// The renderer ending, as it is told to or as its main thread goes,

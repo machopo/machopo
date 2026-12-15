@@ -1,13 +1,15 @@
 //! Bodies the renderer collects where their bytes arrive: a load whose
 //! body the thread that asked takes whole (a script's, a stylesheet's, an
-//! image's, `importScripts`') comes as its head and the pipe its body
-//! comes through (`RendererMsg::ResourceResponseHead` with `collect`;
-//! what of the body came with the head, if any, first), then how it ended
-//! (`ResourceComplete`). This reads the pipe as it fills, on the thread
-//! that writes it, into one buffer, and hands the thread that asked one
-//! `ResourceResponse`, as for a body that came whole: the download doesn't
-//! wait for a busy main thread, and that thread does nothing more than for
-//! a body that came whole. Chromium reads a script's or a font's body off
+//! image's, `importScripts`', a sync XHR's) comes as its head and the pipe
+//! its body comes through (`RendererMsg::ResourceResponseHead` with
+//! `collect`, or `SyncResourceResponse` with a pipe; what of the body came
+//! with the head, if any, first), then how it ended (`ResourceComplete`).
+//! This reads the pipe as it fills, on the thread that writes it, into one
+//! buffer, and hands the thread that asked the answer it waits for
+//! (`ResourceResponse`, `SyncResourceResponse`), as for a body that came
+//! whole: the download doesn't wait for a busy main thread, a sync wait
+//! wakes once, and that thread does nothing more than for a body that came
+//! whole. Chromium reads a script's or a font's body off
 //! the main thread (`BackgroundURLLoader`) and a sync load's on a thread
 //! of its own (`SyncLoadContext`), and hands each over once.
 
@@ -17,7 +19,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use ipc::data_pipe::{Consumer, Read};
 use protocol::BigBuffer;
 use protocol::WorkerToken;
-use protocol::network::{CompletionStatus, NetError, NetErrorCode, ResourceResponse, ResponseHead};
+use protocol::network::{
+    CompletionStatus, NetError, NetErrorCode, RedirectInfo, ResourceResponse, ResponseHead,
+};
 use protocol::renderer::RendererMsg;
 
 /// The longest body collected: past it the load is a network error.
@@ -31,6 +35,16 @@ pub(crate) const BODY_LIMIT: usize = 1 << 30;
 /// A load, as the browser's answers name it: its worker (none: the main
 /// thread's) and its request id.
 pub(crate) type LoadId = (Option<WorkerToken>, u64);
+
+/// The answer the thread that asked waits for, which hands it the body
+/// whole or its failure.
+pub(crate) enum Answer {
+    /// A `ResourceResponse`.
+    Resource,
+    /// A `SyncResourceResponse`, with the redirects the browser followed:
+    /// the main thread's sync XHR, which waits for nothing else.
+    Sync(Vec<RedirectInfo>),
+}
 
 /// The loads whose bodies are being collected.
 pub(crate) struct BodyCollector {
@@ -60,6 +74,7 @@ enum Collecting {
 }
 
 struct Reading {
+    answer: Answer,
     head: Box<ResponseHead>,
     body: Vec<u8>,
     /// None once read to its end.
@@ -97,14 +112,15 @@ impl BodyCollector {
         self.loads.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Starts collecting load `load`'s body: `first`, then what comes by
-    /// `pipe` (none: nothing more). `on_readable` is called (on the thread
-    /// that writes the pipe) each time more of it can be read, and is to
-    /// call [`read`](Self::read). What to hand over at once, if anything: a
-    /// failure, the body being past the limit already.
+    /// Starts collecting load `load`'s body, for `answer`: `first`, then
+    /// what comes by `pipe` (none: nothing more). `on_readable` is called
+    /// (on the thread that writes the pipe) each time more of it can be
+    /// read, and is to call [`read`](Self::read). What to hand over at
+    /// once, if anything: a failure, the body being past the limit already.
     pub(crate) fn start(
         &self,
         load: LoadId,
+        answer: Answer,
         head: Box<ResponseHead>,
         first: BigBuffer,
         mut pipe: Option<Consumer>,
@@ -134,11 +150,12 @@ impl BodyCollector {
             loads.collecting.insert(load, Collecting::Failed);
             drop(loads);
             drop(pipe);
-            return Some(failed(load, error));
+            return Some(failed(load, answer, error));
         }
         loads.collecting.insert(
             load,
             Collecting::Reading(Box::new(Reading {
+                answer,
                 head,
                 body,
                 pipe,
@@ -167,21 +184,25 @@ impl BodyCollector {
                     return None;
                 };
                 drop(loads);
-                let Reading { head, body, .. } = *reading;
-                Some(whole(load, head, body, status))
+                let Reading {
+                    answer, head, body, ..
+                } = *reading;
+                Some(whole(load, answer, head, body, status))
             }
             Drained::Failed(error) => {
-                // A load whose good end came has nothing more to come.
-                let gone = if reading.ended.is_some() {
-                    loads.collecting.remove(&load)
-                } else {
-                    loads.collecting.insert(load, Collecting::Failed)
+                let ended = reading.ended.is_some();
+                let Some(Collecting::Reading(reading)) = loads.collecting.remove(&load) else {
+                    return None;
                 };
+                // A load whose good end came has nothing more to come.
+                if !ended {
+                    loads.collecting.insert(load, Collecting::Failed);
+                }
                 drop(loads);
                 // Not locked, as everywhere here: freeing what it collected
                 // (up to the limit) mustn't hold up the pipes' writers.
-                drop(gone);
-                Some(failed(load, error))
+                let Reading { answer, .. } = *reading;
+                Some(failed(load, answer, error))
             }
         }
     }
@@ -218,8 +239,10 @@ impl BodyCollector {
                     return None;
                 }
                 drop(loads);
-                let Reading { head, body, .. } = *reading;
-                Some(whole(load, head, body, status))
+                let Reading {
+                    answer, head, body, ..
+                } = *reading;
+                Some(whole(load, answer, head, body, status))
             }
             RendererMsg::ResourceComplete {
                 status:
@@ -229,8 +252,7 @@ impl BodyCollector {
                 ..
             } => {
                 drop(loads);
-                drop(reading);
-                Some(failed(load, error))
+                Some(failed(load, reading.answer, error))
             }
             // The load's failure, as the thread that asked takes it for
             // any load of its.
@@ -322,7 +344,8 @@ fn drain(reading: &mut Reading, limit: usize) -> Drained {
 /// The answer of load `load`, whose body was read whole and which ended
 /// well, as `status` says: as a body that came whole is.
 fn whole(
-    (worker, request_id): LoadId,
+    load: LoadId,
+    answer: Answer,
     mut head: Box<ResponseHead>,
     body: Vec<u8>,
     status: CompletionStatus,
@@ -331,23 +354,37 @@ fn whole(
     if let Some(timing) = &mut head.timing {
         timing.response_end = status.completion_time;
     }
-    RendererMsg::ResourceResponse {
-        request_id,
-        worker,
-        result: Ok(ResourceResponse {
-            head: *head,
-            encoded_body_length: status.encoded_body_length,
-            body: bytes::Bytes::from(body).into(),
-        }),
-    }
+    let response = ResourceResponse {
+        head: *head,
+        encoded_body_length: status.encoded_body_length,
+        body: bytes::Bytes::from(body).into(),
+    };
+    answered(load, answer, Ok(response))
 }
 
 /// The answer of load `load`, which failed with `error`.
-fn failed((worker, request_id): LoadId, error: NetError) -> RendererMsg {
-    RendererMsg::ResourceResponse {
-        request_id,
-        worker,
-        result: Err(error),
+fn failed(load: LoadId, answer: Answer, error: NetError) -> RendererMsg {
+    answered(load, answer, Err(error))
+}
+
+/// The message `answer` is, with `result`.
+fn answered(
+    (worker, request_id): LoadId,
+    answer: Answer,
+    result: Result<ResourceResponse, NetError>,
+) -> RendererMsg {
+    match answer {
+        Answer::Resource => RendererMsg::ResourceResponse {
+            request_id,
+            worker,
+            result,
+        },
+        Answer::Sync(redirects) => RendererMsg::SyncResourceResponse {
+            request_id,
+            redirects,
+            result,
+            body_pipe: None,
+        },
     }
 }
 
@@ -405,6 +442,7 @@ pub(crate) mod tests {
         let (producer, consumer) = data_pipe::create(64);
         let at_once = collector.start(
             load,
+            Answer::Resource,
             head(&[]),
             BigBuffer::from_static(first),
             Some(consumer),
@@ -486,6 +524,72 @@ pub(crate) mod tests {
         assert_eq!(timing.response_end, completion_time);
         assert_ne!(timing.receive_headers_end, completion_time);
         assert_eq!(collector.len_for_testing(), 0);
+    }
+
+    /// A sync load's body, collected, is the main thread's one answer,
+    /// with the redirects the browser followed, whichever of its end and
+    /// its pipe's comes first; so is its failure, as its end says it or as
+    /// the body goes past the limit.
+    #[test]
+    fn a_sync_loads_body_or_failure_is_its_answer() {
+        let redirect = RedirectInfo {
+            new_url: "https://a.example/big.js".to_owned(),
+            new_method: "GET".to_owned(),
+            response: *head(&[]),
+        };
+        let sync = |collector: &BodyCollector| {
+            let (producer, consumer) = data_pipe::create(64);
+            let at_once = collector.start(
+                LOAD,
+                Answer::Sync(vec![redirect.clone()]),
+                head(&[]),
+                BigBuffer::from_static(b"ab"),
+                Some(consumer),
+                || {},
+            );
+            assert!(at_once.is_none());
+            producer
+        };
+        let answer = |msg: Option<RendererMsg>| match msg {
+            Some(RendererMsg::SyncResourceResponse {
+                request_id: 7,
+                redirects,
+                result,
+                body_pipe: None,
+            }) => {
+                assert_eq!(redirects, std::slice::from_ref(&redirect));
+                result
+            }
+            msg => panic!("{msg:?}"),
+        };
+
+        let collector = BodyCollector::default();
+        let mut producer = sync(&collector);
+        write(&mut producer, b"cd");
+        drop(producer);
+        assert!(collector.read(LOAD).is_none());
+        let response = answer(collector.on_message(complete(LOAD, None))).unwrap();
+        assert_eq!(&*response.body, b"abcd");
+
+        // Its end first, then the pipe's.
+        let mut producer = sync(&collector);
+        assert!(collector.on_message(complete(LOAD, None)).is_none());
+        write(&mut producer, b"cd");
+        drop(producer);
+        let response = answer(collector.read(LOAD)).unwrap();
+        assert_eq!(&*response.body, b"abcd");
+
+        let mut producer = sync(&collector);
+        write(&mut producer, b"cd");
+        let error = NetError::new(NetErrorCode::ConnectionReset, "reset");
+        let got = answer(collector.on_message(complete(LOAD, Some(error))));
+        assert_eq!(got.unwrap_err().code, NetErrorCode::ConnectionReset);
+
+        let collector = BodyCollector::with_limit(3);
+        let mut producer = sync(&collector);
+        write(&mut producer, b"cd");
+        let got = answer(collector.read(LOAD));
+        assert_eq!(got.unwrap_err().code, NetErrorCode::InsufficientResources);
     }
 
     #[test]
@@ -630,6 +734,7 @@ pub(crate) mod tests {
         let (mut producer, consumer) = data_pipe::create(64);
         let at_once = collector.start(
             LOAD,
+            Answer::Resource,
             head(&[("content-length", &usize::MAX.to_string())]),
             BigBuffer::from_static(b"ab"),
             Some(consumer),
@@ -658,6 +763,7 @@ pub(crate) mod tests {
         let (_producer, consumer) = data_pipe::create(64);
         let at_once = collector.start(
             LOAD,
+            Answer::Resource,
             head(&[("content-length", &usize::MAX.to_string())]),
             BigBuffer::from_static(b"ab"),
             Some(consumer),
@@ -675,6 +781,7 @@ pub(crate) mod tests {
         let (calls, called) = std::sync::mpsc::channel();
         let at_once = collector.start(
             LOAD,
+            Answer::Resource,
             head(&[]),
             BigBuffer::from_static(b"ab"),
             Some(consumer),
@@ -693,6 +800,7 @@ pub(crate) mod tests {
         let (calls, called) = std::sync::mpsc::channel();
         let at_once = collector.start(
             LOAD,
+            Answer::Resource,
             head(&[]),
             BigBuffer::from_static(b"ab"),
             Some(consumer),
@@ -710,7 +818,14 @@ pub(crate) mod tests {
     #[test]
     fn a_body_without_a_pipe_is_whole_as_its_end_comes() {
         let collector = BodyCollector::default();
-        let at_once = collector.start(LOAD, head(&[]), BigBuffer::from_static(b"ab"), None, || {});
+        let at_once = collector.start(
+            LOAD,
+            Answer::Resource,
+            head(&[]),
+            BigBuffer::from_static(b"ab"),
+            None,
+            || {},
+        );
         assert!(at_once.is_none());
         let response = result_of(LOAD, collector.on_message(complete(LOAD, None))).unwrap();
         assert_eq!(&*response.body, b"ab");
