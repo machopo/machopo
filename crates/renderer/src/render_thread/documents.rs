@@ -5180,6 +5180,9 @@ impl ActiveRoot<'_> {
             .and_then(|engine| engine.dom_mut().take_sent_fetch(request_id))
         {
             if sent.is_beacon {
+                // No one reads a beacon's response: it came whole, as any
+                // load taken whole does, and is dropped, giving back the
+                // beacon's keepalive quota.
                 if let Some(engine) = self.engine.as_mut() {
                     engine.fetch_keepalive_finished(sent.fetch);
                 }

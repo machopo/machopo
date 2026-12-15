@@ -388,10 +388,12 @@ pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> ResourceReq
     resource.load_flags = cache_load_flags(request.cache);
     resource.keepalive = request.keepalive;
     resource.use_cors_preflight = request.use_cors_preflight;
-    // Async `fetch()` and async `XMLHttpRequest` use `ipc::data_pipe` response
-    // streaming; beacons ignore the response body and use single-message
-    // completion so no data pipe is allocated, and synchronous XHR clears this
-    // flag before sending.
+    // Async `fetch()` and async `XMLHttpRequest` stream their response to the
+    // script that reads it. A beacon's has no reader: it comes as any load
+    // taken whole (its pipe collected on the IO thread), and main drops it,
+    // giving back its keepalive quota, as Blink's `SendBeaconCommon` lets a
+    // `RawResource` with no client read its body. A synchronous XHR clears
+    // this flag before sending.
     resource.stream_response = !request.is_beacon;
     resource
 }

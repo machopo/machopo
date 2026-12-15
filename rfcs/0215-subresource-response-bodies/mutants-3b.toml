@@ -1,0 +1,27 @@
+# Step 3b: a beacon's response, which no one reads, comes as any load taken
+# whole (its pipe collected by the renderer) and is dropped, giving back the
+# beacon's keepalive quota.
+timeout = 1800
+
+[[mutant]]
+name = "a beacon's quota not given back as its response comes"
+file = "crates/renderer/src/render_thread/documents.rs"
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "fetch::a_beacons_response"]
+from = '''                if let Some(engine) = self.engine.as_mut() {
+                    engine.fetch_keepalive_finished(sent.fetch);
+                }
+                return true;'''
+to = '''                let _ = sent.fetch;
+                return true;'''
+
+[[mutant]]
+# The page can't tell: a streamed beacon's response is dropped unread, its
+# load cancelled, and the quota comes back then. Only the server (its
+# response cut short) and DevTools could; the flag's own test guards it.
+name = "a beacon's response streamed"
+file = "crates/renderer/src/loader.rs"
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "beacon_fetch_resource_request_disables_streaming"]
+from = '''    resource.stream_response = !request.is_beacon;'''
+to = '''    resource.stream_response = true;'''

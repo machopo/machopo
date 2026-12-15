@@ -12,7 +12,7 @@
 | 2a main thread 的同步 XHR | ✅ | 2026-12-15 |
 | 2b worker 的主 script（dedicated、shared） | ✅ | 2026-12-15 |
 | 3a `blob:` | ✅ | 2026-12-15 |
-| 3b beacon | 還沒開始 | |
+| 3b beacon | ✅ | 2026-12-15 |
 | 3c 兩個分頁的基準 case 和驗收 | 還沒開始 | |
 
 ## 驗收
@@ -232,3 +232,17 @@ WPT（`test.py wpt FileAPI/ fetch/api/basic/ fetch/range/blob.any.js fetch/orb/ 
 不穩定的測試：`browser` 的 `dom_storage::a_pages_local_storage_lasts_in_the_profiles_folder` 在整個 `browser` 的測試裡失敗一次（`docs/test-gaps.md` 記著的 `InUse`），整個 `it` 再跑 3 次都過。
 
 跑過的檢查：`cargo test -p net`（191 個單元測試、209 個整合測試）、`-p browser`（237、387 個）、`-p renderer`（280 個）、`-p protocol`（72、19、6 個）、`-p shell`（120、14、1,054 個）；`cargo clippy -p net -p browser -p renderer -p protocol -p shell --all-targets -- -D warnings`；`cargo fmt --check`；`sanity.py` 的 `unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`docs`、`tla`；`protocol_overview.py --check`；`test.py tla --crate protocol`（模型和八個 mutation 都照預期）；`boundary_test.py`（39 個）；壓力測試和 WPT 同上。
+
+### 3b（2026-12-15，同上的機器）
+
+做了什麼：照第 16 條，beacon 的回應照今天由 renderer 收齊再丟，程式的行為不變。`renderer` 的 `loader.rs` 說 beacon「用一則訊息、不開 pipe」的註解改成今天的樣子（不串流，和其他不串流的載入一樣經過 pipe 由 IO thread 收齊，main thread 丟掉、還 keepalive 的額度；Blink 的 `SendBeaconCommon` 也讓沒有 client 的 `RawResource` 讀 body），`documents.rs` 丟掉它的地方加一行為什麼。`limitations.md` 的「網路」記上 beacon 的回應沒有人讀也收齊再丟（Chromium 也讀；Firefox 收到開頭就停）。
+
+新的測試：`shell` 的 `fetch::a_beacons_response_is_read_and_its_quota_given_back`：用掉整個 64 KiB 的額度的 beacon，回應的 body 2 MiB（比 pipe 的容量大）；回應來之前第二個 beacon 被拒絕、沒有送出，之後整個額度的 beacon 送得出去。原本沒有測試守著 beacon 的額度在回應之後還回來。
+
+mutation test（`mutants-3b.toml`，2 條，都抓到）：
+- 回應來時不還 beacon 的額度：新的測試（頁面等不到，30 秒逾時）。
+- beacon 改成串流：頁面看不出來（串流的回應沒有人讀，Response 丟掉時取消載入，額度在那時還），所以新的測試抓不到；看得出來的只有伺服器（回應被切斷）和 DevTools。`loader.rs` 原本的 `beacon_fetch_resource_request_disables_streaming` 抓到。
+
+WPT（`test.py wpt beacon/`，16 個測試、96 個子測試）：都照預期。
+
+跑過的檢查：`cargo test -p renderer`（280 個）、`-p shell`（120、14、1,055 個）；`cargo clippy -p renderer -p shell --all-targets -- -D warnings`；`cargo fmt --check`；`sanity.py` 的 `boundary`、`tests`、`numerics`、`docs`。

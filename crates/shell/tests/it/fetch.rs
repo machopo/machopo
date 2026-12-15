@@ -938,6 +938,38 @@ fn streaming_fetch_chunked_byob_cancel_abort_truncated_and_worker() {
     );
 }
 
+/// A beacon's response has no reader, but it is read to its end all the
+/// same, a body more than a pipe holds included, and the beacon's
+/// keepalive quota comes back then: before, a second beacon is refused
+/// and not sent; after, one of the whole quota goes.
+#[test]
+fn a_beacons_response_is_read_and_its_quota_given_back() {
+    let server = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                page(
+                    "log.push(navigator.sendBeacon('/first', 'f'.repeat(65536)));
+                     log.push(navigator.sendBeacon('/refused', 's'));
+                     while (!navigator.sendBeacon('/after', 'a'.repeat(65536))) {
+                         await new Promise(resolve => setTimeout(resolve, 15));
+                     }
+                     log.push('given back');",
+                ),
+            ),
+        ),
+        ("/first", Route::ok("text/plain", "x".repeat(2 << 20))),
+        ("/refused", Route::ok("text/plain", "ok")),
+        ("/after", Route::ok("text/plain", "ok")),
+    ]);
+    assert_eq!(report(&server.url("/")), "true / false / given back");
+    let requests = server.requests();
+    let sent = |target: &str| requests.iter().find(|r| r.target == target);
+    assert_eq!(sent("/first").map(|r| r.body.len()), Some(65536));
+    assert!(sent("/refused").is_none());
+}
+
 /// End-to-end `navigator.sendBeacon()` over a real HTTP server: verifies all
 /// six `BodyInit` variants' `Content-Type` headers and body bytes, plus
 /// immediate `iframe.remove()` survival across a 307 redirect.
