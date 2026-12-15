@@ -2091,7 +2091,21 @@ impl BrowserView {
                 }
                 UiMessage::ResizeSidebar(width) => self.resize_sidebar(width),
                 UiMessage::Navigate(typed) => {
-                    if let Some(url) = fixup_url(&typed, &self.cwd) {
+                    // When the omnibox displayed a 32 KiB prefix of a longer
+                    // visible URL and the user pressed Enter without editing
+                    // it, navigate to the full URL instead of the truncated
+                    // prefix (matching Chromium's `OmniboxEditModel`).
+                    let unmodified_truncated = self
+                        .tabs
+                        .active()
+                        .visible_url()
+                        .filter(|visible| {
+                            let shown = crate::omnibox::display_url(visible);
+                            shown.len() < visible.len() && typed == shown
+                        })
+                        .map(str::to_owned);
+                    if let Some(url) = unmodified_truncated.or_else(|| fixup_url(&typed, &self.cwd))
+                    {
                         self.chrome.blur_omnibox();
                         self.navigate(&url);
                     }
@@ -2901,7 +2915,7 @@ impl BrowserView {
         UiState {
             titles: self.tabs.iter().map(tab_title).collect(),
             active: self.tabs.active_index(),
-            url: active.visible_url().unwrap_or_default().to_owned(),
+            url: crate::omnibox::display_url(active.visible_url().unwrap_or_default()).to_owned(),
             can_go_back: controller.can_go_back(),
             can_go_forward: controller.can_go_forward(),
             mac: self.mac,
@@ -3431,18 +3445,24 @@ impl BrowserView {
     }
 }
 
+/// Maximum number of UTF-16 code units shown in a tab title (Chromium's
+/// `content::kMaxTitleChars`).
+pub(crate) const MAX_TITLE_DISPLAY_CHARS: usize = 4096;
+
 /// What a tab is called: its page's title, or its URL while it has none:
 /// the page shown's (`GetNavigationEntryForTitle` keeps the old page's
 /// till the new one commits), the one it loads while it has shown none.
+/// Truncated to [`MAX_TITLE_DISPLAY_CHARS`] UTF-16 code units so the tab strip
+/// never shapes multi-megabyte fallback URLs.
 fn tab_title(contents: &WebContents) -> String {
-    match contents.title() {
+    let raw = match contents.title() {
         "" => contents
             .last_committed_url()
             .or(contents.visible_url())
-            .unwrap_or("machopo")
-            .to_owned(),
-        title => title.to_owned(),
-    }
+            .unwrap_or("machopo"),
+        title => title,
+    };
+    protocol::truncate_utf16_units(raw, MAX_TITLE_DISPLAY_CHARS).to_owned()
 }
 
 /// A mouse button as the UI's events have it.

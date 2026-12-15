@@ -432,7 +432,7 @@ impl BlobUrlRegistry {
             });
         Ok(StreamingBlobResponse {
             head: ResponseHead {
-                url: request.url.clone(),
+                url: request.url.as_str().to_owned(),
                 status,
                 status_text: status_text.to_owned(),
                 redirected: false,
@@ -548,7 +548,7 @@ mod tests {
     }
 
     fn get(url: &str) -> ResourceRequest {
-        ResourceRequest::new(url, RequestDestination::Empty)
+        ResourceRequest::try_new(url, RequestDestination::Empty).expect("valid test url")
     }
 
     fn ranged(range: &str) -> ResourceRequest {
@@ -805,10 +805,11 @@ mod tests {
                 PolicyContainer::default(),
             )
             .unwrap();
-        let mut req = ResourceRequest::new(
+        let mut req = ResourceRequest::try_new(
             "blob:https://a.test/src",
             protocol::network::RequestDestination::Empty,
-        );
+        )
+        .expect("valid test url");
         req.headers.push(("Range".into(), "bytes=2-4".into()));
         let opened = registry.open(&req, Some(&partition_a()), true).unwrap();
         assert_eq!(opened.head.status, 206);

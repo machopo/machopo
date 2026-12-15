@@ -692,6 +692,11 @@ impl Workers {
                 .post(&self.scheduler, id, WorkerEvent::ScriptFailed);
             return id;
         };
+        let Some(request) = script_request(&start) else {
+            self.home
+                .post(&self.scheduler, id, WorkerEvent::ScriptFailed);
+            return id;
+        };
         let token = MainThreadScheduler::new_dedicated_worker_token();
         let script_load = self.scheduler.next_request_id();
         let parent_worker = match self.home {
@@ -700,7 +705,6 @@ impl Workers {
         };
         let tasks = Arc::new(WorkerScheduler::default());
         let shared = Arc::new(Shared::default());
-        let request = script_request(&start);
         let loader = self.loaders.of(&start);
         let begin_frame = self.begin_frame.borrow().as_ref().and_then(|registrar| {
             let local_root = self
@@ -811,6 +815,17 @@ impl Workers {
         {
             blob_urls.flush_revoked_url(&start.url);
         }
+        let Ok(url) = protocol::BoundedUrl::try_new(start.url.as_str()) else {
+            let client_id = self.scheduler.next_request_id();
+            let earlier = self.connecting.borrow_mut().insert(client_id, local_root);
+            debug_assert!(earlier.is_none(), "request {client_id} sent twice");
+            self.scheduler.post_not_sent(
+                Some(local_root),
+                client_id,
+                protocol::control_channel::SendError::Refused,
+            );
+            return Some(client_id);
+        };
         let bridge = self.scheduler.port_bridge()?;
         // Export writes `ExportPort` on the same control channel strictly
         // before `ConnectSharedWorker`.
@@ -824,7 +839,7 @@ impl Workers {
             .send(RendererHostMsg::ConnectSharedWorker {
                 loader,
                 client_id,
-                url: start.url.into(),
+                url,
                 name: start.name,
                 module: start.module,
                 credentials: crate::loader::script_credentials(start.credentials),
@@ -1263,7 +1278,8 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         if self.shared.stopping() {
             return None;
         }
-        let mut request = ResourceRequest::new(url.as_str(), RequestDestination::Script);
+        let mut request =
+            ResourceRequest::try_new(url.as_str(), RequestDestination::Script).ok()?;
         request.mode = RequestMode::NoCors;
         request.credentials = CredentialsMode::SameOrigin;
         request.initiator = Some(self.origin.clone());
@@ -1291,11 +1307,18 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             },
         );
         debug_assert!(earlier.is_none(), "request {request_id} sent twice");
+        let Some(resource) = crate::loader::fetch_resource_request(request) else {
+            self.not_sent(
+                request_id,
+                Err(protocol::control_channel::SendError::Refused),
+            );
+            return;
+        };
         let sent = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: Some(self.token),
             loader: self.loader,
-            request: crate::loader::fetch_resource_request(request),
+            request: resource,
         });
         self.not_sent(request_id, sent);
     }
@@ -1308,7 +1331,9 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         if self.shared.stopping() {
             return dom_api::SyncXhrOutcome::Aborted;
         }
-        let mut resource = crate::loader::fetch_resource_request(request);
+        let Some(mut resource) = crate::loader::fetch_resource_request(request) else {
+            return dom_api::SyncXhrOutcome::NetworkError;
+        };
         // Synchronous worker loads wait for a single whole-body `ResourceResponse`.
         resource.stream_response = false;
         match self.load_with_timeout(resource, timeout) {
@@ -1343,7 +1368,15 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         } else {
             RequestDestination::Script
         };
-        let mut request = ResourceRequest::new(url.as_str(), destination);
+        let Ok(mut request) = ResourceRequest::try_new(url.as_str(), destination) else {
+            let first = self.module_fetches.borrow_mut().insert(request_id);
+            debug_assert!(first, "request {request_id} sent twice");
+            self.not_sent(
+                request_id,
+                Err(protocol::control_channel::SendError::Refused),
+            );
+            return request_id;
+        };
         request.mode = RequestMode::Cors;
         request.credentials = crate::loader::script_credentials(credentials);
         request.initiator = Some(if outside {
@@ -1401,6 +1434,9 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
 
     /// Before any load of it, on the same channel.
     fn register_blob_url(&self, url: &str, data: &dom::BlobData) {
+        let Ok(bounded_url) = protocol::BoundedUrl::try_new(url) else {
+            return;
+        };
         self.blob_urls.borrow_mut().insert(url.to_owned());
         #[expect(
             clippy::let_underscore_must_use,
@@ -1409,7 +1445,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         let _ = self.to_browser.send(RendererHostMsg::RegisterBlobUrl {
             worker: Some(self.token),
             loader: self.loader,
-            url: url.to_owned(),
+            url: bounded_url,
             mime_type: data.type_().to_owned(),
             data: crate::blob::to_blob_url_data(data),
         });
@@ -1425,6 +1461,9 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         if crate::loader::has_url_fragment(url) {
             return;
         }
+        let Ok(bounded_url) = protocol::BoundedUrl::try_new(url) else {
+            return;
+        };
         self.blob_urls.borrow_mut().remove(url);
         #[expect(
             clippy::let_underscore_must_use,
@@ -1433,7 +1472,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         let _ = self.to_browser.send(RendererHostMsg::RevokeBlobUrl {
             worker: Some(self.token),
             loader: self.loader,
-            url: url.to_owned(),
+            url: bounded_url,
         });
     }
 
@@ -2800,8 +2839,9 @@ enum MainScript {
 /// same-origin (HTML's "fetch a classic worker script"), a module
 /// worker's of its `credentials` ("fetch a module worker script graph"'s
 /// root).
-fn script_request(start: &WorkerStart) -> ResourceRequest {
-    let mut request = ResourceRequest::new(start.url.as_str(), RequestDestination::Worker);
+fn script_request(start: &WorkerStart) -> Option<ResourceRequest> {
+    let mut request =
+        ResourceRequest::try_new(start.url.as_str(), RequestDestination::Worker).ok()?;
     match start.module {
         None => {
             request.mode = RequestMode::SameOrigin;
@@ -2831,7 +2871,7 @@ fn script_request(start: &WorkerStart) -> ResourceRequest {
     } else {
         protocol::network::ReferrerPolicy::Default
     };
-    request
+    Some(request)
 }
 
 /// A worker's script, its main one or one `importScripts()` asked for.
@@ -3380,7 +3420,8 @@ mod tests {
         };
         post_task(&host.tasks, failed(before));
         post_task(&host.tasks, failed(before + 1));
-        let request = ResourceRequest::new("https://a.example/s.js", RequestDestination::Script);
+        let request =
+            ResourceRequest::try_new("https://a.example/s.js", RequestDestination::Script).unwrap();
         // What it waits for is queued: the bound is only for a load that
         // doesn't take it.
         let bound = Some(std::time::Duration::from_secs(5));

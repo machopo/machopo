@@ -1217,7 +1217,7 @@ mod tests {
             RendererHostMsg::RevokeBlobUrl {
                 worker: None,
                 loader: 1,
-                url: "blob:x".into(),
+                url: protocol::BoundedUrl::try_new("blob:x").unwrap(),
             },
         ] {
             assert_eq!(
@@ -1319,7 +1319,7 @@ mod tests {
                 &RendererHostMsg::RevokeBlobUrl {
                     worker: None,
                     loader: 1,
-                    url: "blob:y".into(),
+                    url: protocol::BoundedUrl::try_new("blob:y").unwrap(),
                 }
             ),
             Route::Renderer(vec![tab_b])

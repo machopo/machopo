@@ -24,7 +24,7 @@ fn params() -> NetworkContextParams {
 }
 
 fn fetch(network: &NetworkContext, url: &str, destination: RequestDestination) -> LoadResult {
-    load(network, ResourceRequest::new(url, destination))
+    load(network, ResourceRequest::try_new(url, destination).unwrap())
 }
 
 /// What the service answers `request`.
@@ -507,7 +507,8 @@ fn a_fetch_sends_its_headers() {
         ("/moved", Route::redirect(307, "/plain")),
     ]);
     let network = NetworkContext::start(params()).unwrap();
-    let mut request = ResourceRequest::new(server.url("/moved"), RequestDestination::Empty);
+    let mut request =
+        ResourceRequest::try_new(server.url("/moved"), RequestDestination::Empty).unwrap();
     request.headers = vec![
         ("X-One".into(), "caf\u{e9}".into()),
         ("Accept".into(), "text/x-machopo".into()),
@@ -533,7 +534,7 @@ fn a_fetch_sends_its_headers() {
 /// A request of script's (with an initiator, `origin`) of `url`, in
 /// `mode`.
 fn script(url: String, origin: &str, mode: RequestMode) -> ResourceRequest {
-    let mut request = ResourceRequest::new(url, RequestDestination::Empty);
+    let mut request = ResourceRequest::try_new(url, RequestDestination::Empty).unwrap();
     request.initiator = Some(origin.to_owned());
     request.mode = mode;
     request.credentials = CredentialsMode::SameOrigin;
@@ -1080,7 +1081,7 @@ fn a_location_is_utf_8() {
 
 /// A request of `method` with `body` (and a `Content-Type` for it).
 fn send(url: String, method: &str, body: Option<&str>) -> ResourceRequest {
-    let mut request = ResourceRequest::new(url, RequestDestination::Empty);
+    let mut request = ResourceRequest::try_new(url, RequestDestination::Empty).unwrap();
     request.method = method.into();
     if let Some(body) = body {
         request.body = Some(body.as_bytes().to_vec().into());
@@ -1219,20 +1220,23 @@ fn redirect_modes() {
         ("/nowhere", Route::new(302, "")),
     ]);
     let network = NetworkContext::start(params()).unwrap();
-    let mut error = ResourceRequest::new(server.url("/moved"), RequestDestination::Empty);
+    let mut error =
+        ResourceRequest::try_new(server.url("/moved"), RequestDestination::Empty).unwrap();
     error.redirect = RedirectMode::Error;
     assert_eq!(
         load(&network, error).unwrap_err().code,
         NetErrorCode::Failed
     );
-    let mut manual = ResourceRequest::new(server.url("/moved"), RequestDestination::Empty);
+    let mut manual =
+        ResourceRequest::try_new(server.url("/moved"), RequestDestination::Empty).unwrap();
     manual.redirect = RedirectMode::Manual;
     let response = load(&network, manual).unwrap();
     assert_eq!(response.head.status, 302);
     assert_eq!(response.head.url, server.url("/moved"));
     assert!(!response.head.redirected);
     // A redirect status without a `Location` is one too.
-    let mut error = ResourceRequest::new(server.url("/nowhere"), RequestDestination::Empty);
+    let mut error =
+        ResourceRequest::try_new(server.url("/nowhere"), RequestDestination::Empty).unwrap();
     error.redirect = RedirectMode::Error;
     assert!(load(&network, error).is_err());
     let targets: Vec<String> = server.requests().into_iter().map(|r| r.target).collect();
@@ -1283,7 +1287,7 @@ fn a_load_is_cancelled() {
     let start = |tx: crossbeam_channel::Sender<&'static str>, name: &'static str| {
         crate::whole::fetch(
             &network,
-            ResourceRequest::new(server.url("/slow"), RequestDestination::Empty),
+            ResourceRequest::try_new(server.url("/slow"), RequestDestination::Empty).unwrap(),
             move |_| {
                 let _ = tx.send(name);
             },
@@ -1328,7 +1332,7 @@ fn http1_preserves_custom_and_empty_reason_phrases() {
     let get = |path: &str| {
         load(
             &network,
-            ResourceRequest::new(server.url(path), RequestDestination::Empty),
+            ResourceRequest::try_new(server.url(path), RequestDestination::Empty).unwrap(),
         )
         .unwrap()
         .head

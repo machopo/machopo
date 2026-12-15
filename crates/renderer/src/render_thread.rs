@@ -2686,7 +2686,7 @@ impl RenderThread {
                     navigation_id,
                     begin_id,
                     origin_document,
-                    url,
+                    url: String::from(url),
                     error_page,
                     mime_type,
                     charset,
@@ -3261,7 +3261,14 @@ impl RenderThread {
                         }
                         protocol::renderer::StorageChange::Clear => dom::StorageMutation::Clear,
                     };
-                    engine.storage_area_changed(area, mutation, old_value, changed, url, source);
+                    engine.storage_area_changed(
+                        area,
+                        mutation,
+                        old_value,
+                        changed,
+                        String::from(url),
+                        source,
+                    );
                 }
             }
             RendererMsg::Shutdown => return false,
@@ -5059,7 +5066,7 @@ mod tests {
             navigation_id,
             browser_request_id: navigation_id,
             begin_id: None,
-            url: url.to_owned(),
+            url: protocol::BoundedUrl::try_new(url).unwrap(),
             error_page: false,
             mime_type: "text/html".to_owned(),
             charset: None,
@@ -5452,8 +5459,10 @@ mod tests {
 
         let (mut thread, from_renderer, _viz_rx) = make_test_thread();
         let root = LocalFrameToken([0x44; 16]);
-        let image = ResourceRequest::new("https://a.test/i", RequestDestination::Image);
-        let mut fetch = ResourceRequest::new("https://a.test/f", RequestDestination::Empty);
+        let image =
+            ResourceRequest::try_new("https://a.test/i", RequestDestination::Image).unwrap();
+        let mut fetch =
+            ResourceRequest::try_new("https://a.test/f", RequestDestination::Empty).unwrap();
         fetch.stream_response = true;
         thread.thread.request_urls.sent(1, root, &image);
         thread.thread.request_urls.sent(2, root, &fetch);
@@ -5538,7 +5547,7 @@ mod tests {
                 navigation_id: 6,
                 browser_request_id: 60,
                 document: 1,
-                url: "https://a.test/#b".to_owned(),
+                url: protocol::BoundedUrl::try_new("https://a.test/#b").unwrap(),
                 history: Default::default(),
             },
         ));

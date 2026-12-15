@@ -642,7 +642,7 @@ fn browser_view_kills_cross_renderer_forged_initiator_and_drops_gone_initiator()
             initiator: LocalFrameToken([0xDE; 16]),
             id: 1,
             kind: BeginNavigationKind::To {
-                url: a_server.url("/after"),
+                url: protocol::BoundedUrl::try_new(a_server.url("/after")).unwrap(),
                 replace: false,
                 post_data: None,
             },
@@ -663,7 +663,7 @@ fn browser_view_kills_cross_renderer_forged_initiator_and_drops_gone_initiator()
             initiator: b_frame,
             id: 2,
             kind: BeginNavigationKind::To {
-                url: a_server.url("/after"),
+                url: protocol::BoundedUrl::try_new(a_server.url("/after")).unwrap(),
                 replace: false,
                 post_data: None,
             },

@@ -660,7 +660,9 @@ mod tests {
 
     #[test]
     fn only_a_renderers_cross_origin_no_cors_subresource_is_looked_at() {
-        let mut request = ResourceRequest::new("https://b.example/x", RequestDestination::Image);
+        let mut request =
+            ResourceRequest::try_new("https://b.example/x", RequestDestination::Image)
+                .expect("valid test url");
         request.initiator = Some("https://a.example".to_owned());
         assert!(applies(&request, ResponseTainting::Opaque));
         assert!(!applies(&request, ResponseTainting::Basic));

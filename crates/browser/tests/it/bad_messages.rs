@@ -85,7 +85,7 @@ fn a_blob_url(cx: &Context, url: String) -> RendererHostMsg {
     RendererHostMsg::RegisterBlobUrl {
         worker: None,
         loader: cx.page().loader,
-        url,
+        url: protocol::BoundedUrl::try_new(url).unwrap(),
         mime_type: "text/html".into(),
         data: protocol::blob::BlobUrlData::Data(b"<script>steal()</script>".into()),
     }
@@ -93,7 +93,7 @@ fn a_blob_url(cx: &Context, url: String) -> RendererHostMsg {
 
 /// What a navigation to `url` would load, of the blob URLs registered.
 fn blob_body(cx: &Context, url: &str) -> Option<Vec<u8>> {
-    let navigation = ResourceRequest::new(url, RequestDestination::Document);
+    let navigation = ResourceRequest::try_new(url, RequestDestination::Document).unwrap();
     cx.partition
         .network()
         .read_blob_url(&navigation, None)
@@ -125,7 +125,7 @@ const CASES: &[Case] = &[
         from: At::Start,
         sends: |_| RendererHostMsg::SetCookie {
             loader: 999,
-            url: "https://example.test/".into(),
+            url: protocol::BoundedUrl::try_new("https://example.test/").unwrap(),
             line: "a=b".into(),
         },
         comes: Comes::Refused(BadMessageReason::UnknownLoader),
@@ -157,7 +157,8 @@ const CASES: &[Case] = &[
         name: "a request through the page's loader with no initiator",
         from: At::Committed,
         sends: |cx| {
-            let mut request = ResourceRequest::new(&cx.page().url, RequestDestination::Empty);
+            let mut request =
+                ResourceRequest::try_new(&cx.page().url, RequestDestination::Empty).unwrap();
             request.mode = RequestMode::Cors;
             RendererHostMsg::FetchResource {
                 request_id: 1,

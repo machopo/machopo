@@ -73,7 +73,8 @@ mod tests {
     use super::*;
 
     fn request(destination: RequestDestination, trusted: Option<TrustedParams>) -> ResourceRequest {
-        let mut request = ResourceRequest::new("https://c.example/x", destination);
+        let mut request =
+            ResourceRequest::try_new("https://c.example/x", destination).expect("valid test url");
         request.trusted = trusted;
         request
     }

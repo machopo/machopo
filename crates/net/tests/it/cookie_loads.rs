@@ -119,7 +119,7 @@ fn load(network: &NetworkContext, request: ResourceRequest) {
 }
 
 fn request(url: String, trusted: Option<TrustedParams>) -> ResourceRequest {
-    let mut request = ResourceRequest::new(url, RequestDestination::Empty);
+    let mut request = ResourceRequest::try_new(url, RequestDestination::Empty).unwrap();
     request.trusted = trusted;
     request
 }

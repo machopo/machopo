@@ -261,7 +261,7 @@ document.body.append(child);
     // and does not get browser-initiated `Sec-Fetch-User` without activation.
     web_contents.on_renderer_message(&RendererHostMsg::OpenUrl {
         initiator: web_contents.frame_tree().root_local_token(),
-        url: other.url("/opened"),
+        url: protocol::BoundedUrl::try_new(other.url("/opened")).unwrap(),
         disposition: WindowOpenDisposition::NewForegroundTab,
         new_window: true,
         has_user_activation: false,

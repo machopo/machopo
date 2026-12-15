@@ -32,7 +32,7 @@ fn load(request: ResourceRequest) -> LoadResult {
 }
 
 fn get(url: &str) -> LoadResult {
-    load(ResourceRequest::new(url, RequestDestination::Empty))
+    load(ResourceRequest::try_new(url, RequestDestination::Empty).unwrap())
 }
 
 fn gzip(data: &[u8]) -> Vec<u8> {
@@ -82,7 +82,8 @@ fn a_gzipped_body_is_undone_and_its_headers_and_size_kept() {
 #[test]
 fn a_range_asks_for_no_coding() {
     let server = server(&[("/text", Route::ok("text/plain", "hello"))]);
-    let mut request = ResourceRequest::new(server.url("/text"), RequestDestination::Empty);
+    let mut request =
+        ResourceRequest::try_new(server.url("/text"), RequestDestination::Empty).unwrap();
     request.headers.push(("Range".into(), "bytes=0-1".into()));
     load(request).unwrap();
     assert_eq!(

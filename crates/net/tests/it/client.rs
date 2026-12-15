@@ -79,7 +79,7 @@ fn start(
 }
 
 fn get(url: &str) -> ResourceRequest {
-    ResourceRequest::new(url, RequestDestination::Document)
+    ResourceRequest::try_new(url, RequestDestination::Document).unwrap()
 }
 
 fn next(events: &Receiver<Event>) -> Event {

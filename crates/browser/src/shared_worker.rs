@@ -308,8 +308,12 @@ impl SharedWorkerService {
         }
 
         let token = SharedWorkerToken(random_token());
-        let mut resource_request =
-            ResourceRequest::new(parsed_url.as_str(), RequestDestination::SharedWorker);
+        let Ok(mut resource_request) =
+            ResourceRequest::try_new(parsed_url.as_str(), RequestDestination::SharedWorker)
+        else {
+            reject_client(&ports, waiting);
+            return Ok(());
+        };
         resource_request.mode = RequestMode::SameOrigin;
         // Classic shared worker main scripts always fetch with `same-origin`
         // credentials regardless of `options.credentials` (which is still kept

@@ -70,7 +70,8 @@ fn trustworthy_gets_headers_and_untrustworthy_gets_none() {
     let origin = server.url("").trim_end_matches('/').to_owned();
 
     // Trustworthy `127.0.0.1`: same-origin CORS fetch.
-    let mut same_origin = ResourceRequest::new(server.url("/ok"), RequestDestination::Empty);
+    let mut same_origin =
+        ResourceRequest::try_new(server.url("/ok"), RequestDestination::Empty).unwrap();
     same_origin.mode = RequestMode::Cors;
     same_origin.initiator = Some(origin.clone());
     same_origin.trusted = Some(TrustedParams {
@@ -84,10 +85,11 @@ fn trustworthy_gets_headers_and_untrustworthy_gets_none() {
     );
 
     // Non-trustworthy `http://a.test`: all four headers omitted.
-    let mut untrustworthy = ResourceRequest::new(
+    let mut untrustworthy = ResourceRequest::try_new(
         server.url_for_host("a.test", "/ok"),
         RequestDestination::Image,
-    );
+    )
+    .unwrap();
     untrustworthy.initiator = Some("http://a.test".to_owned());
     untrustworthy.trusted = Some(TrustedParams {
         initiator: Some("http://a.test".to_owned()),
@@ -127,10 +129,11 @@ fn redirect_chains_downgrade_site_and_omit_on_untrustworthy_hops() {
     let origin = origin_server.url("").trim_end_matches('/').to_owned();
 
     // Page-initiated: 127.0.0.1 -> http://a.test (omitted) -> 127.0.0.1 (cross-site).
-    let mut downgraded = ResourceRequest::new(
+    let mut downgraded = ResourceRequest::try_new(
         start_server.url("/to-untrustworthy"),
         RequestDestination::Image,
-    );
+    )
+    .unwrap();
     downgraded.initiator = Some(origin.clone());
     downgraded.trusted = Some(TrustedParams {
         initiator: Some(origin.clone()),
@@ -149,10 +152,11 @@ fn redirect_chains_downgrade_site_and_omit_on_untrustworthy_hops() {
     );
 
     // Page-initiated: 127.0.0.1 -> a.localhost -> 127.0.0.1 -> cross-site.
-    let mut cross_bounce = ResourceRequest::new(
+    let mut cross_bounce = ResourceRequest::try_new(
         start_server.url("/to-other-site"),
         RequestDestination::Script,
-    );
+    )
+    .unwrap();
     cross_bounce.initiator = Some(origin.clone());
     cross_bounce.trusted = Some(TrustedParams {
         initiator: Some(origin),
@@ -170,10 +174,11 @@ fn redirect_chains_downgrade_site_and_omit_on_untrustworthy_hops() {
 
     // Browser-initiated navigation (`initiator: None`, `has_user_activation: true`):
     // 127.0.0.1 -> http://a.test (omitted) -> 127.0.0.1 (stays `none` + `?1`).
-    let mut browser_nav = ResourceRequest::new(
+    let mut browser_nav = ResourceRequest::try_new(
         start_server.url("/to-untrustworthy"),
         RequestDestination::Document,
-    );
+    )
+    .unwrap();
     browser_nav.mode = RequestMode::Navigate;
     browser_nav.trusted = Some(TrustedParams {
         initiator: None,
@@ -204,10 +209,11 @@ fn cors_preflight_options_sends_fetch_metadata_on_trustworthy_targets() {
     let network = network();
 
     // Trustworthy cross-site preflight (127.0.0.1 -> a.localhost).
-    let mut cross = ResourceRequest::new(
+    let mut cross = ResourceRequest::try_new(
         api.url_for_host("a.localhost", "/api"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     cross.mode = RequestMode::Cors;
     cross.credentials = CredentialsMode::SameOrigin;
     cross.headers.push(("x-custom".to_owned(), "1".to_owned()));
@@ -228,7 +234,8 @@ fn cors_preflight_options_sends_fetch_metadata_on_trustworthy_targets() {
     );
 
     // Trustworthy same-site preflight (127.0.0.1:9999 -> 127.0.0.1:api_port).
-    let mut same_site = ResourceRequest::new(api.url("/api"), RequestDestination::Empty);
+    let mut same_site =
+        ResourceRequest::try_new(api.url("/api"), RequestDestination::Empty).unwrap();
     same_site.mode = RequestMode::Cors;
     same_site.credentials = CredentialsMode::SameOrigin;
     same_site
@@ -246,10 +253,11 @@ fn cors_preflight_options_sends_fetch_metadata_on_trustworthy_targets() {
     );
 
     // Untrustworthy preflight (`http://a.test`) gets no Sec-Fetch-* on OPTIONS or GET.
-    let mut insecure = ResourceRequest::new(
+    let mut insecure = ResourceRequest::try_new(
         api.url_for_host("a.test", "/api"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     insecure.mode = RequestMode::Cors;
     insecure.credentials = CredentialsMode::SameOrigin;
     insecure
@@ -309,10 +317,11 @@ fn cors_preflight_options_sends_fetch_metadata_on_trustworthy_targets() {
         ),
     ]);
     let origin = bounced_api.url("").trim_end_matches('/').to_owned();
-    let mut cross_bounce = ResourceRequest::new(
+    let mut cross_bounce = ResourceRequest::try_new(
         hop.url_for_host("b.localhost", "/go-cross"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     cross_bounce.mode = RequestMode::Cors;
     cross_bounce.credentials = CredentialsMode::SameOrigin;
     cross_bounce
@@ -336,7 +345,7 @@ fn cors_preflight_options_sends_fetch_metadata_on_trustworthy_targets() {
     // Same-site cross-origin redirect back to the initiator's origin taints
     // `Origin: null` for CORS, while `Sec-Fetch-Site` stays `same-site`.
     let mut same_site_bounce =
-        ResourceRequest::new(hop.url("/go-same-site"), RequestDestination::Empty);
+        ResourceRequest::try_new(hop.url("/go-same-site"), RequestDestination::Empty).unwrap();
     same_site_bounce.mode = RequestMode::Cors;
     same_site_bounce.credentials = CredentialsMode::SameOrigin;
     same_site_bounce
@@ -376,7 +385,8 @@ fn http_cache_varies_on_sec_fetch_site() {
     let top_site = "http://127.0.0.1".to_owned();
 
     // First request: same-origin.
-    let mut first = ResourceRequest::new(server.url("/data"), RequestDestination::Image);
+    let mut first =
+        ResourceRequest::try_new(server.url("/data"), RequestDestination::Image).unwrap();
     first.initiator = Some(origin.clone());
     first.trusted = Some(TrustedParams {
         top_frame_site: Some(top_site.clone()),
@@ -391,7 +401,8 @@ fn http_cache_varies_on_sec_fetch_site() {
 
     // Cross-site initiator under the same cache partition: `Vary: Sec-Fetch-Site`
     // misses the cache and hits the server again.
-    let mut second = ResourceRequest::new(server.url("/data"), RequestDestination::Image);
+    let mut second =
+        ResourceRequest::try_new(server.url("/data"), RequestDestination::Image).unwrap();
     second.initiator = Some("http://b.localhost".to_owned());
     second.trusted = Some(TrustedParams {
         top_frame_site: Some(top_site.clone()),
@@ -407,7 +418,8 @@ fn http_cache_varies_on_sec_fetch_site() {
 fn subresource_with_navigate_mode_is_refused_by_cors() {
     let server = server(&[("/x", Route::ok("text/plain", "no"))]);
     let network = network();
-    let mut request = ResourceRequest::new(server.url("/x"), RequestDestination::Empty);
+    let mut request =
+        ResourceRequest::try_new(server.url("/x"), RequestDestination::Empty).unwrap();
     request.mode = RequestMode::Navigate;
     request.initiator = Some("http://a.localhost".to_owned());
     assert!(load(&network, request).is_err());

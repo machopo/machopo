@@ -18,6 +18,16 @@ use crate::theme::{BrowserTheme, ColorToken, SizeToken};
 
 pub use ui::Clipboard;
 
+/// Maximum number of UTF-16 code units shown in the address bar (Chromium's
+/// `content::kMaxURLDisplayChars`).
+pub const MAX_URL_DISPLAY_CHARS: usize = 32 * 1024;
+
+/// Truncates `url` to at most [`MAX_URL_DISPLAY_CHARS`] UTF-16 code units on a
+/// valid Unicode scalar boundary for address bar display and editing.
+pub fn display_url(url: &str) -> &str {
+    protocol::truncate_utf16_units(url, MAX_URL_DISPLAY_CHARS)
+}
+
 /// What a key did in the field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyResult {
@@ -88,13 +98,15 @@ impl Omnibox {
         self.mac = mac;
     }
 
-    /// The page's URL. Shown unless the user is editing. Whether the field
-    /// shows anything differently.
+    /// The page's URL, truncated to [`MAX_URL_DISPLAY_CHARS`] UTF-16 code
+    /// units. Shown unless the user is editing. Whether the field shows
+    /// anything differently.
     pub fn set_url(&mut self, text: &mut TextContexts, url: &str) -> bool {
-        if self.url == url {
+        let shown = display_url(url);
+        if self.url == shown {
             return false;
         }
-        self.url = url.to_owned();
+        self.url = shown.to_owned();
         if self.focused {
             return false;
         }
@@ -813,5 +825,32 @@ mod tests {
             text_area(&theme, size, 32.0),
             RectF::new(pad, 0.0, 200.0 - pad - 32.0, 30.0)
         );
+    }
+
+    #[test]
+    fn set_url_truncates_to_max_url_display_chars_and_dedups_prefix() {
+        let mut field = Field::new("", true);
+        let prefix = "https://a.test/";
+        let base = format!(
+            "{prefix}{}",
+            "a".repeat(MAX_URL_DISPLAY_CHARS - prefix.len())
+        );
+        let long_a = format!("{base}tail-one");
+        let long_b = format!("{base}tail-two");
+
+        assert!(field.omnibox.set_url(&mut field.text, &long_a));
+        assert_eq!(field.omnibox.text(), base);
+        assert!(
+            !field.omnibox.set_url(&mut field.text, &long_b),
+            "identical truncated prefix must not trigger a repaint"
+        );
+
+        // Non-BMP emoji (2 UTF-16 code units) straddling the limit is excluded cleanly.
+        let mut straddle = "b".repeat(MAX_URL_DISPLAY_CHARS - 1);
+        straddle.push('😀');
+        straddle.push('z');
+        assert!(field.omnibox.set_url(&mut field.text, &straddle));
+        assert_eq!(field.omnibox.text().len(), MAX_URL_DISPLAY_CHARS - 1);
+        assert!(field.omnibox.text().encode_utf16().count() <= MAX_URL_DISPLAY_CHARS);
     }
 }

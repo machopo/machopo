@@ -17,12 +17,12 @@ use std::time::{Duration, Instant};
 
 use base::SequenceNumber;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use protocol::TabId;
 use protocol::control_channel::SendError;
 use protocol::renderer::{
     OpenedStorageArea, PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE, PER_STORAGE_AREA_QUOTA, RendererMsg,
     StorageChange, StorageKind, storage_quota_for,
 };
+use protocol::{BoundedUrl, TabId};
 use site::StorageKey;
 use sql::Database;
 use sql::rusqlite::params;
@@ -114,7 +114,7 @@ enum Task {
         area: u64,
         change: StorageChange,
         source: u64,
-        url: String,
+        url: BoundedUrl,
     },
     Forget {
         renderer: u64,
@@ -219,7 +219,7 @@ impl DomStorageContext {
         area: u64,
         change: StorageChange,
         source: u64,
-        url: String,
+        url: BoundedUrl,
     ) {
         self.send(Task::Change {
             renderer,
@@ -541,7 +541,7 @@ impl LocalStorage {
         area: u64,
         change: StorageChange,
         source: u64,
-        url: String,
+        url: BoundedUrl,
     ) {
         let Some(place) = self
             .renderers

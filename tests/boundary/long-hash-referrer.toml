@@ -5,5 +5,5 @@ page = "long-hash-referrer.html"
 memory_limit_mib = 256
 
 [expected]
-result = ["renderer-gone:page:killed:InvalidReferrer", "page:a fetch from a URL of 16 MiB", "not-done", "browser-memory"]
+result = ["renderer-gone:page:killed:InvalidReferrer", "page:a fetch from a URL of 16 MiB", "not-done"]
 limitation = "隔離"

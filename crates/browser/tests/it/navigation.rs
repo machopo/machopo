@@ -1205,7 +1205,7 @@ pub(crate) fn next_commit(
             } => committed = Some((navigation_id, url)),
             RendererHostMsg::UpdateTitle(title) => {
                 let (id, url) = committed.expect("commit before title");
-                return (id, url, title);
+                return (id, String::from(url), title);
             }
             _ => {}
         }
@@ -1632,7 +1632,7 @@ fn a_link_to_a_new_tab_is_handed_to_the_embedder() {
     let open = |web_contents: &mut TestTab, url: &str, disposition| {
         web_contents.on_renderer_message(&RendererHostMsg::OpenUrl {
             initiator: main,
-            url: url.into(),
+            url: protocol::BoundedUrl::try_new(url).unwrap(),
             disposition,
             new_window: true,
             has_user_activation: false,
@@ -1691,7 +1691,7 @@ fn page_navigates(web_contents: &mut TestTab, url: &str) {
         initiator: main,
         id: 1,
         kind: BeginNavigationKind::To {
-            url: url.into(),
+            url: protocol::BoundedUrl::try_new(url).unwrap(),
             replace: false,
             post_data: None,
         },
@@ -1711,7 +1711,7 @@ fn a_page_may_not_navigate_to_a_data_url() {
     page_navigates(&mut web_contents, "data:text/html,x");
     web_contents.on_renderer_message(&RendererHostMsg::OpenUrl {
         initiator: web_contents.frame_tree().root_local_token(),
-        url: "data:text/html,x".into(),
+        url: protocol::BoundedUrl::try_new("data:text/html,x").unwrap(),
         disposition: WindowOpenDisposition::NewForegroundTab,
         new_window: true,
         has_user_activation: false,
@@ -1744,7 +1744,7 @@ fn invalid_post_data_kills_renderer() {
             initiator: main,
             id: 1,
             kind: BeginNavigationKind::To {
-                url: url.to_owned(),
+                url: protocol::BoundedUrl::try_new(url).unwrap(),
                 replace: false,
                 post_data: Some(protocol::network::PostData::inline(
                     ct.to_owned(),
@@ -1771,7 +1771,7 @@ fn invalid_post_data_kills_renderer() {
         web_contents.on_renderer_message(&RendererHostMsg::CreateNewWindow {
             request_id: 9,
             opener: main,
-            url: url.to_owned(),
+            url: protocol::BoundedUrl::try_new(url).unwrap(),
             name: String::new(),
             user_gesture: true,
             noopener: true,
@@ -1798,7 +1798,7 @@ fn invalid_post_data_kills_renderer() {
     web_contents.on_renderer_message(&RendererHostMsg::CreateNewWindow {
         request_id: 10,
         opener: main,
-        url: "https://a.test/pop".to_owned(),
+        url: protocol::BoundedUrl::try_new("https://a.test/pop").unwrap(),
         name: String::new(),
         user_gesture: true,
         noopener: true,
@@ -2115,7 +2115,7 @@ mod links {
 
     fn committed(msg: &RendererHostMsg) -> Option<String> {
         match msg {
-            RendererHostMsg::DidCommitNavigation { url, .. } => Some(url.clone()),
+            RendererHostMsg::DidCommitNavigation { url, .. } => Some(url.as_str().to_owned()),
             _ => None,
         }
     }
@@ -3276,7 +3276,10 @@ document.querySelector('base').setAttribute('href', '/later/');
             (x.as_str(), y.as_str()),
             (&*format!("{url}#x"), &*format!("{url}#y"))
         );
-        assert_eq!(history(&web_contents), (vec![url, x, y.clone()], Some(2)));
+        assert_eq!(
+            history(&web_contents),
+            (vec![url, String::from(x), y.as_str().to_owned()], Some(2))
+        );
         assert_eq!(web_contents.last_committed_url(), Some(y.as_str()));
         assert_eq!(server.requests().len(), 1);
         web_contents.shutdown();
@@ -3385,7 +3388,13 @@ document.querySelector('base').setAttribute('href', '/later/');
         assert!(!opens("missing.html"), "an error page");
         assert!(failed(&mut web_contents).is_empty());
         web_contents.navigate(server.url("/"));
-        assert_eq!(failed(&mut web_contents), [url("s.css")]);
+        assert_eq!(
+            failed(&mut web_contents)
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            [url("s.css")]
+        );
         web_contents.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4792,7 +4801,7 @@ document.querySelector('base').setAttribute('href', '/later/');
     fn same_document(msg: &RendererHostMsg) -> Option<(String, bool)> {
         match msg {
             RendererHostMsg::DidCommitSameDocumentNavigation { url, replace, .. } => {
-                Some((url.clone(), *replace))
+                Some((url.as_str().to_owned(), *replace))
             }
             _ => None,
         }
@@ -5125,7 +5134,7 @@ document.querySelector('base').setAttribute('href', '/later/');
     ) -> Option<(LocalFrameToken, String)> {
         match msg {
             RendererHostMsg::DidCommitNavigation { frame, url, .. } if *frame != main => {
-                Some((*frame, url.clone()))
+                Some((*frame, url.as_str().to_owned()))
             }
             _ => None,
         }
@@ -5672,7 +5681,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             let (mut opener, _opener_rx, frame) = with_sandboxed_frame(&server, tokens);
             opener.on_renderer_message(&RendererHostMsg::OpenUrl {
                 initiator: frame,
-                url: server.url("/new"),
+                url: protocol::BoundedUrl::try_new(server.url("/new")).unwrap(),
                 disposition: WindowOpenDisposition::NewForegroundTab,
                 new_window,
                 has_user_activation: false,
@@ -5901,7 +5910,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             match msg {
                 RendererHostMsg::DidChangeSrcDoc { srcdoc, .. } => told.push(srcdoc.clone()),
                 RendererHostMsg::DidCommitNavigation { frame, url, .. } if *frame != main => {
-                    committed.push((*frame, url.clone()));
+                    committed.push((*frame, url.as_str().to_owned()));
                 }
                 _ => {}
             }
@@ -6117,7 +6126,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         for url in [server.url("/other?q"), "about:blank".to_owned()] {
             web_contents.on_renderer_message(&RendererHostMsg::DidOpenDocumentInputStream {
                 frame: main,
-                url: Some(url.clone()),
+                url: Some(protocol::BoundedUrl::try_new(&url).unwrap()),
             });
             assert_eq!(web_contents.frame_tree().url(root), Some(&*url));
             assert_eq!(web_contents.last_committed_url(), Some(&*url));
@@ -6323,7 +6332,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             |_, _| RendererHostMsg::CreateNewWindow {
                 request_id: 1,
                 opener: LocalFrameToken([0xEE; 16]),
-                url: "https://a.test/".into(),
+                url: protocol::BoundedUrl::try_new("https://a.test/").unwrap(),
                 name: String::new(),
                 user_gesture: true,
                 noopener: false,
@@ -6338,7 +6347,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             // A new tab asked by a frame not there.
             |_, _| RendererHostMsg::OpenUrl {
                 initiator: LocalFrameToken([0xEE; 16]),
-                url: "https://a.test/".into(),
+                url: protocol::BoundedUrl::try_new("https://a.test/").unwrap(),
                 disposition: WindowOpenDisposition::NewForegroundTab,
                 new_window: true,
                 has_user_activation: false,
@@ -6349,7 +6358,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             |_, _| RendererHostMsg::DidCommitNavigation {
                 frame: LocalFrameToken([0xEE; 16]),
                 navigation_id: 1,
-                url: "https://a.test/".into(),
+                url: protocol::BoundedUrl::try_new("https://a.test/").unwrap(),
             },
             // The `srcdoc` of a frame not there, or of the main frame.
             |_, _| RendererHostMsg::DidChangeSrcDoc {
@@ -6376,7 +6385,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             // URL of another origin.
             |_, _| RendererHostMsg::DidCommitSameDocumentNavigation {
                 frame: LocalFrameToken([0xEE; 16]),
-                url: "about:blank#x".into(),
+                url: protocol::BoundedUrl::try_new("about:blank#x").unwrap(),
                 replace: false,
                 state: None,
                 blobs: Vec::new(),
@@ -6385,7 +6394,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             },
             |main, _| RendererHostMsg::DidCommitSameDocumentNavigation {
                 frame: main,
-                url: "https://elsewhere.test/".into(),
+                url: protocol::BoundedUrl::try_new("https://elsewhere.test/").unwrap(),
                 replace: false,
                 state: None,
                 blobs: Vec::new(),
@@ -6400,7 +6409,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             },
             |main, _| RendererHostMsg::DidOpenDocumentInputStream {
                 frame: main,
-                url: Some("https://elsewhere.test/".into()),
+                url: Some(protocol::BoundedUrl::try_new("https://elsewhere.test/").unwrap()),
             },
             // A traversal of a frame not there's history.
             |_, _| RendererHostMsg::GoToEntryAtOffset {
@@ -6419,17 +6428,17 @@ document.querySelector('base').setAttribute('href', '/later/');
             |main, _| RendererHostMsg::DidCommitNavigation {
                 frame: main,
                 navigation_id: 1 << 40,
-                url: "https://a.test/".into(),
+                url: protocol::BoundedUrl::try_new("https://a.test/").unwrap(),
             },
             |main, _| RendererHostMsg::DidCommitNavigation {
                 frame: main,
                 navigation_id: protocol::renderer::RENDERER_COMMIT,
-                url: "javascript:1".into(),
+                url: protocol::BoundedUrl::try_new("javascript:1").unwrap(),
             },
             |_, child| RendererHostMsg::DidCommitNavigation {
                 frame: child,
                 navigation_id: protocol::renderer::RENDERER_COMMIT,
-                url: "https://a.test/".into(),
+                url: protocol::BoundedUrl::try_new("https://a.test/").unwrap(),
             },
         ];
         for bad in bads {
@@ -9971,4 +9980,124 @@ fn a_closed_tabs_renderer_whose_script_runs_on_is_stopped() {
     let (ended, ends) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || ended.send(ending.join()));
     assert_eq!(ends.recv_timeout(TIMEOUT), Ok(true), "stopped and ended");
+}
+
+/// Cross-process URL limit (2 MiB):
+/// - Same-document `location.hash` > 2 MiB stays intact inside the renderer
+///   while the browser receives `about:blank#blocked`, preserves the frame's
+///   URL without killing the renderer, and keeps `document.cookie` working.
+/// - `fetch()` with a > 2 MiB URL rejects cleanly locally without hitting the
+///   server.
+/// - A browser-initiated navigation above 2 MiB commits an `InvalidUrl` error
+///   page (`about:blank#blocked`) cleanly.
+/// - A real `about:blank` document setting `#blocked` still commits
+///   `about:blank#blocked` rather than treating it as omitted.
+#[test]
+fn oversized_url_limits_across_browser_and_same_document() {
+    fn wait_for<T>(
+        web_contents: &mut TestTab,
+        host_rx: &Receiver<ContentsEvent>,
+        mut wanted: impl FnMut(&RendererHostMsg) -> Option<T>,
+    ) -> T {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let msg = next_message(web_contents, host_rx, remaining).expect("renderer answers");
+            web_contents.on_renderer_message(&msg);
+            if let Some(found) = wanted(&msg) {
+                return found;
+            }
+        }
+    }
+
+    let page = format!(
+        r#"<!doctype html><title>start</title><script>
+(async () => {{
+  const big = 'a'.repeat(3 * 1024 * 1024);
+  location.hash = big;
+  const hashLen = location.hash.length;
+  document.cookie = 'kept=yes';
+  const cookie = document.cookie;
+  let fetchRejected = false;
+  try {{
+    await fetch('/oversized?' + 'b'.repeat({}));
+  }} catch (_) {{
+    fetchRejected = true;
+  }}
+  document.title = hashLen + '|' + cookie + '|' + fetchRejected;
+}})();
+</script>"#,
+        protocol::MAX_URL_BYTES
+    );
+    let server = server(&[
+        ("/", Route::ok("text/html", page)),
+        ("/oversized", Route::ok("text/plain", "nope")),
+    ]);
+    let (mut web_contents, host_rx) = tab();
+    let base_url = server.url("/");
+    web_contents.navigate(base_url.clone());
+
+    let done_title = wait_for(&mut web_contents, &host_rx, |msg| match msg {
+        RendererHostMsg::UpdateTitle(t) if t != "start" => Some(t.clone()),
+        _ => None,
+    });
+    let expected_hash_len = 3 * 1024 * 1024 + 1;
+    assert_eq!(done_title, format!("{expected_hash_len}|kept=yes|true"));
+    assert!(
+        !web_contents.is_crashed(),
+        "oversized same-document URL must not kill renderer"
+    );
+    assert_eq!(
+        web_contents.last_committed_url(),
+        Some(base_url.as_str()),
+        "browser keeps the existing frame URL when same-document URL exceeds 2 MiB"
+    );
+    assert_eq!(
+        web_contents.visible_url(),
+        Some(base_url.as_str()),
+        "visible_url stays on the kept URL"
+    );
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|r| r.target.starts_with("/oversized")),
+        "oversized fetch URL must be rejected before reaching the server"
+    );
+
+    // Browser-initiated navigation exceeding 2 MiB commits an InvalidUrl error page.
+    let too_long_nav = format!("{}?{}", base_url, "z".repeat(protocol::MAX_URL_BYTES));
+    web_contents.navigate(too_long_nav);
+    let committed_url = wait_for(&mut web_contents, &host_rx, |msg| match msg {
+        RendererHostMsg::DidCommitNavigation { url, .. } => Some(url.as_str().to_owned()),
+        _ => None,
+    });
+    assert_eq!(committed_url, protocol::BLOCKED_URL);
+    assert!(!web_contents.is_crashed());
+
+    // Genuine `about:blank` setting `#blocked` updates its URL to `about:blank#blocked`.
+    web_contents.navigate("about:blank");
+    wait_for(&mut web_contents, &host_rx, |msg| match msg {
+        RendererHostMsg::DidCommitNavigation { url, .. } if url.as_str() == "about:blank" => {
+            Some(())
+        }
+        _ => None,
+    });
+    let main = web_contents.frame_tree().root_local_token();
+    web_contents.on_renderer_message(&RendererHostMsg::DidCommitSameDocumentNavigation {
+        frame: main,
+        url: protocol::blocked_url(),
+        replace: false,
+        state: None,
+        blobs: Vec::new(),
+        resolved_blobs_token: None,
+        navigation_id: None,
+    });
+    assert!(!web_contents.is_crashed());
+    assert_eq!(
+        web_contents.last_committed_url(),
+        Some(protocol::BLOCKED_URL)
+    );
+
+    web_contents.shutdown();
 }

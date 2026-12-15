@@ -14,7 +14,7 @@ fn process_level_and_refusal_messages() {
         RendererHostMsg::RevokeBlobUrl {
             worker: None,
             loader: 1,
-            url: "blob:https://a.example/1".into(),
+            url: protocol::BoundedUrl::try_new("blob:https://a.example/1").expect("short url"),
         }
         .is_process_level()
     );
@@ -43,7 +43,7 @@ fn process_level_and_refusal_messages() {
     let create = RendererHostMsg::CreateNewWindow {
         request_id: 77,
         opener: LocalFrameToken([2; 16]),
-        url: "https://a.example/child".into(),
+        url: protocol::BoundedUrl::try_new("https://a.example/child").expect("short url"),
         name: "panel".into(),
         user_gesture: true,
         noopener: false,

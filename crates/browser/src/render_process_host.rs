@@ -592,7 +592,8 @@ impl RendererHandle {
                 navigation_id,
                 browser_request_id,
                 begin_id: params.begin_id,
-                url: document.url,
+                url: protocol::BoundedUrl::try_new(document.url)
+                    .unwrap_or_else(|_| protocol::blocked_url()),
                 error_page: document.error_page,
                 mime_type: document.mime_type,
                 charset: document.charset,
@@ -3672,14 +3673,16 @@ impl IoThreadHost {
                     .network
                     .revoke_blob_urls_of_worker(self.renderer_id, token)
                 {
-                    self.forward_on(Routed {
-                        local_root: None,
-                        msg: RendererHostMsg::RevokeBlobUrl {
-                            worker: Some(token),
-                            loader: removed_loader,
-                            url,
-                        },
-                    });
+                    if let Ok(url) = protocol::BoundedUrl::try_new(url) {
+                        self.forward_on(Routed {
+                            local_root: None,
+                            msg: RendererHostMsg::RevokeBlobUrl {
+                                worker: Some(token),
+                                loader: removed_loader,
+                                url,
+                            },
+                        });
+                    }
                 }
                 if let Some((_, client)) = self.idb_scopes.remove(&IdbScopeKey::Worker(token)) {
                     self.indexed_db.forget_client(client);
@@ -3701,14 +3704,16 @@ impl IoThreadHost {
                     .network
                     .revoke_blob_urls_of_worker(self.renderer_id, token)
                 {
-                    self.forward_on(Routed {
-                        local_root: None,
-                        msg: RendererHostMsg::RevokeBlobUrl {
-                            worker: Some(token),
-                            loader: 0,
-                            url,
-                        },
-                    });
+                    if let Ok(url) = protocol::BoundedUrl::try_new(url) {
+                        self.forward_on(Routed {
+                            local_root: None,
+                            msg: RendererHostMsg::RevokeBlobUrl {
+                                worker: Some(token),
+                                loader: 0,
+                                url,
+                            },
+                        });
+                    }
                 }
                 self.idb_scopes.remove(&IdbScopeKey::Worker(token));
                 self.indexed_db
@@ -4811,7 +4816,8 @@ pub(crate) mod tests {
     }
 
     fn request(initiator: Option<&str>) -> ResourceRequest {
-        let mut request = ResourceRequest::new("https://b.example/x", RequestDestination::Image);
+        let mut request =
+            ResourceRequest::try_new("https://b.example/x", RequestDestination::Image).unwrap();
         request.initiator = initiator.map(str::to_owned);
         request
     }
@@ -5117,7 +5123,8 @@ pub(crate) mod tests {
 
         let valid = || {
             let mut req =
-                ResourceRequest::new("https://b.example/events", RequestDestination::Empty);
+                ResourceRequest::try_new("https://b.example/events", RequestDestination::Empty)
+                    .unwrap();
             req.initiator = Some("https://a.example".to_owned());
             req.mode = RequestMode::Cors;
             req.stream_response = true;
@@ -5177,7 +5184,7 @@ pub(crate) mod tests {
         let workers = HashMap::new();
 
         let make = |dest: RequestDestination, initiator: &str, referrer: Option<String>| {
-            let mut req = ResourceRequest::new("https://b.example/x", dest);
+            let mut req = ResourceRequest::try_new("https://b.example/x", dest).unwrap();
             req.initiator = Some(initiator.to_owned());
             req.referrer = referrer;
             req
@@ -5816,7 +5823,7 @@ pub(crate) mod tests {
             initiator: frame,
             id: 1,
             kind: BeginNavigationKind::To {
-                url: "https://example.test/upload".to_owned(),
+                url: protocol::BoundedUrl::try_new("https://example.test/upload").unwrap(),
                 replace: false,
                 post_data: Some(forged),
             },
@@ -5858,7 +5865,7 @@ pub(crate) mod tests {
             initiator: frame,
             id: 2,
             kind: BeginNavigationKind::To {
-                url: "https://example.test/upload".to_owned(),
+                url: protocol::BoundedUrl::try_new("https://example.test/upload").unwrap(),
                 replace: false,
                 post_data: Some(post),
             },
@@ -5908,7 +5915,7 @@ pub(crate) mod tests {
             initiator: frame,
             id: 3,
             kind: BeginNavigationKind::To {
-                url: "https://example.test/upload".to_owned(),
+                url: protocol::BoundedUrl::try_new("https://example.test/upload").unwrap(),
                 replace: false,
                 post_data: Some(bad_post),
             },
@@ -5971,7 +5978,7 @@ pub(crate) mod tests {
                 socket_id: 1,
                 loader: 999,
                 worker: None,
-                url: "ws://127.0.0.1:9999/".to_owned(),
+                url: protocol::BoundedUrl::try_new("ws://127.0.0.1:9999/").unwrap(),
                 protocols: Vec::new(),
             },
         )));
@@ -5991,7 +5998,7 @@ pub(crate) mod tests {
                     socket_id: 2,
                     loader: 1,
                     worker: None,
-                    url: url.to_owned(),
+                    url: protocol::BoundedUrl::try_new(url).unwrap(),
                     protocols,
                 },
             )));
@@ -6058,7 +6065,7 @@ pub(crate) mod tests {
                 socket_id: 10,
                 loader: 1,
                 worker: None,
-                url: format!("ws://{addr}/chat"),
+                url: protocol::BoundedUrl::try_new(format!("ws://{addr}/chat")).unwrap(),
                 protocols: Vec::new(),
             },
         )));
@@ -6078,7 +6085,7 @@ pub(crate) mod tests {
                 socket_id: 10,
                 loader: 1,
                 worker: None,
-                url: format!("ws://{addr}/dup"),
+                url: protocol::BoundedUrl::try_new(format!("ws://{addr}/dup")).unwrap(),
                 protocols: Vec::new(),
             },
         )));
@@ -6186,7 +6193,7 @@ pub(crate) mod tests {
                 socket_id: 100,
                 loader: 1,
                 worker: None,
-                url: format!("ws://{silent_addr}/hold"),
+                url: protocol::BoundedUrl::try_new(format!("ws://{silent_addr}/hold")).unwrap(),
                 protocols: Vec::new(),
             },
         )));
@@ -6215,7 +6222,7 @@ pub(crate) mod tests {
                 socket_id: overflow_id,
                 loader: 1,
                 worker: None,
-                url: format!("ws://{silent_addr}/overflow"),
+                url: protocol::BoundedUrl::try_new(format!("ws://{silent_addr}/overflow")).unwrap(),
                 protocols: Vec::new(),
             },
         )));
@@ -6548,7 +6555,7 @@ pub(crate) mod tests {
     }
 
     fn blob_loads_in(host: &IoThreadHost, partition: &BlobPartition, url: &str) -> bool {
-        let request = ResourceRequest::new(url, RequestDestination::Empty);
+        let request = ResourceRequest::try_new(url, RequestDestination::Empty).unwrap();
         host.network
             .read_blob_url(&request, Some(partition))
             .is_ok()
@@ -6566,7 +6573,7 @@ pub(crate) mod tests {
         RendererHostMsg::RegisterBlobUrl {
             worker,
             loader,
-            url: url.to_owned(),
+            url: protocol::BoundedUrl::try_new(url).unwrap(),
             mime_type: "text/plain".to_owned(),
             data: protocol::blob::BlobUrlData::Data(b"blob".into()),
         }
@@ -6601,7 +6608,8 @@ pub(crate) mod tests {
         let (mut host, _forwarded, _renderer) = io_thread_host();
         let start = |host: &IoThreadHost, n: u8, keepalive: bool| {
             let mut request =
-                ResourceRequest::new(server.url(&format!("/a{n}")), RequestDestination::Empty);
+                ResourceRequest::try_new(server.url(&format!("/a{n}")), RequestDestination::Empty)
+                    .unwrap();
             request.keepalive = keepalive;
             let partition = a_example_partition();
             fetch_for_renderer(
@@ -7588,7 +7596,8 @@ pub(crate) mod tests {
             Some(BadMessageReason::UnknownLoader)
         );
 
-        let mut document = ResourceRequest::new("https://a.example/", RequestDestination::Document);
+        let mut document =
+            ResourceRequest::try_new("https://a.example/", RequestDestination::Document).unwrap();
         document.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(RendererHostMsg::FetchResource {
             request_id: 2,
@@ -7602,7 +7611,7 @@ pub(crate) mod tests {
         );
 
         let mut navigate_subresource =
-            ResourceRequest::new("https://a.example/x", RequestDestination::Empty);
+            ResourceRequest::try_new("https://a.example/x", RequestDestination::Empty).unwrap();
         navigate_subresource.mode = protocol::network::RequestMode::Navigate;
         navigate_subresource.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(RendererHostMsg::FetchResource {
@@ -7617,7 +7626,7 @@ pub(crate) mod tests {
         );
 
         let mut navigate_worker =
-            ResourceRequest::new("https://a.example/w.js", RequestDestination::Worker);
+            ResourceRequest::try_new("https://a.example/w.js", RequestDestination::Worker).unwrap();
         navigate_worker.mode = protocol::network::RequestMode::Navigate;
         navigate_worker.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
@@ -7633,7 +7642,8 @@ pub(crate) mod tests {
         );
 
         let mut iframe_worker =
-            ResourceRequest::new("https://a.example/f.html", RequestDestination::Iframe);
+            ResourceRequest::try_new("https://a.example/f.html", RequestDestination::Iframe)
+                .unwrap();
         iframe_worker.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
             request_id: 70,
@@ -7649,7 +7659,7 @@ pub(crate) mod tests {
 
         host.on_message(routed(RendererHostMsg::GetCookies {
             loader: 9,
-            url: "https://a.example/".to_owned(),
+            url: protocol::BoundedUrl::try_new("https://a.example/").unwrap(),
             request_id: 4,
         }));
         assert_eq!(
@@ -7672,7 +7682,8 @@ pub(crate) mod tests {
         let w1_token = WorkerToken::Dedicated(w1);
         let w5_token = worker_token(5);
         let mut script =
-            ResourceRequest::new("blob:https://a.example/script", RequestDestination::Worker);
+            ResourceRequest::try_new("blob:https://a.example/script", RequestDestination::Worker)
+                .unwrap();
         script.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(register_blob(None, "blob:https://a.example/script")));
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
@@ -7699,7 +7710,8 @@ pub(crate) mod tests {
         assert!(blob_loads(&host, "blob:https://a.example/documents"));
 
         // Duplicate dedicated worker token is rejected as a bad message.
-        let mut dup = ResourceRequest::new("data:text/javascript,2", RequestDestination::Worker);
+        let mut dup =
+            ResourceRequest::try_new("data:text/javascript,2", RequestDestination::Worker).unwrap();
         dup.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
             request_id: 70,
@@ -7722,7 +7734,8 @@ pub(crate) mod tests {
         host.on_message(routed(RendererHostMsg::RevokeBlobUrl {
             worker: Some(w1_token),
             loader: 1,
-            url: "blob:https://a.example/doc-revoked-by-worker#frag".to_owned(),
+            url: protocol::BoundedUrl::try_new("blob:https://a.example/doc-revoked-by-worker#frag")
+                .unwrap(),
         }));
         assert!(blob_loads(
             &host,
@@ -7732,7 +7745,8 @@ pub(crate) mod tests {
         host.on_message(routed(RendererHostMsg::RevokeBlobUrl {
             worker: Some(w1_token),
             loader: 1,
-            url: "blob:https://a.example/doc-revoked-by-worker".to_owned(),
+            url: protocol::BoundedUrl::try_new("blob:https://a.example/doc-revoked-by-worker")
+                .unwrap(),
         }));
         assert!(!blob_loads(
             &host,
@@ -7778,10 +7792,11 @@ pub(crate) mod tests {
 
         let network = host.network.clone();
         host.on_channel_closed();
-        let request = ResourceRequest::new(
+        let request = ResourceRequest::try_new(
             "blob:https://a.example/documents",
             RequestDestination::Empty,
-        );
+        )
+        .unwrap();
         assert!(
             network
                 .read_blob_url(&request, Some(&a_example_partition()))
@@ -7852,7 +7867,7 @@ pub(crate) mod tests {
         let parent = dedicated(11);
         let parent_token = WorkerToken::Dedicated(parent);
         let mut parent_req =
-            ResourceRequest::new(server.url("/parent.js"), RequestDestination::Worker);
+            ResourceRequest::try_new(server.url("/parent.js"), RequestDestination::Worker).unwrap();
         parent_req.initiator = Some(origin_str.clone());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
             request_id: 70,
@@ -7879,7 +7894,8 @@ pub(crate) mod tests {
         let child = dedicated(12);
         let child_token = WorkerToken::Dedicated(child);
         let mut child_req =
-            ResourceRequest::new(server.url("/child-no-coep.js"), RequestDestination::Worker);
+            ResourceRequest::try_new(server.url("/child-no-coep.js"), RequestDestination::Worker)
+                .unwrap();
         child_req.initiator = Some(origin_str.clone());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
             request_id: 70,
@@ -7915,7 +7931,7 @@ pub(crate) mod tests {
         let data_w = dedicated(13);
         let data_token = WorkerToken::Dedicated(data_w);
         let mut data_req =
-            ResourceRequest::new("data:text/javascript,1", RequestDestination::Worker);
+            ResourceRequest::try_new("data:text/javascript,1", RequestDestination::Worker).unwrap();
         data_req.initiator = Some(origin_str.clone());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
             request_id: 70,
@@ -7955,7 +7971,7 @@ pub(crate) mod tests {
         let nested_blob = dedicated(14);
         let nested_blob_token = WorkerToken::Dedicated(nested_blob);
         let mut nested_req =
-            ResourceRequest::new("blob:null/from-data", RequestDestination::Worker);
+            ResourceRequest::try_new("blob:null/from-data", RequestDestination::Worker).unwrap();
         nested_req.initiator = Some("null".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
             request_id: 70,
@@ -7994,7 +8010,7 @@ pub(crate) mod tests {
         // Missing parent worker fails without blaming the renderer.
         let orphan = dedicated(16);
         let mut orphan_req =
-            ResourceRequest::new("data:text/javascript,3", RequestDestination::Worker);
+            ResourceRequest::try_new("data:text/javascript,3", RequestDestination::Worker).unwrap();
         orphan_req.initiator = Some("null".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
             request_id: 70,
@@ -8377,7 +8393,8 @@ pub(crate) mod tests {
             Some(BadMessageReason::UnknownLoader)
         );
         let w1 = dedicated(1);
-        let mut script = ResourceRequest::new("data:text/javascript,1", RequestDestination::Worker);
+        let mut script =
+            ResourceRequest::try_new("data:text/javascript,1", RequestDestination::Worker).unwrap();
         script.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
             request_id: 70,
@@ -8432,7 +8449,8 @@ pub(crate) mod tests {
         }
         // Same-StorageKey cross-renderer blob is readable (and kept intact).
         let read_theirs = host.network.read_blob_url(
-            &ResourceRequest::new("blob:https://a.example/theirs", RequestDestination::Empty),
+            &ResourceRequest::try_new("blob:https://a.example/theirs", RequestDestination::Empty)
+                .unwrap(),
             Some(&same_key),
         );
         assert_eq!(read_theirs.unwrap().body.as_ref(), b"theirs");
@@ -9540,7 +9558,7 @@ pub(crate) mod tests {
         for bad in [
             RendererHostMsg::DidCommitSameDocumentNavigation {
                 frame,
-                url: "https://a.test/#1".to_owned(),
+                url: protocol::BoundedUrl::try_new("https://a.test/#1").unwrap(),
                 replace: false,
                 state: Some(protocol::BigBuffer::from(vec![1])),
                 blobs: Vec::new(),
@@ -9549,7 +9567,7 @@ pub(crate) mod tests {
             },
             RendererHostMsg::DidCommitSameDocumentNavigation {
                 frame,
-                url: "https://a.test/#2".to_owned(),
+                url: protocol::BoundedUrl::try_new("https://a.test/#2").unwrap(),
                 replace: false,
                 state: None,
                 blobs: vec![inline_blob.clone()],
@@ -9558,7 +9576,7 @@ pub(crate) mod tests {
             },
             RendererHostMsg::DidCommitSameDocumentNavigation {
                 frame,
-                url: "https://a.test/#3".to_owned(),
+                url: protocol::BoundedUrl::try_new("https://a.test/#3").unwrap(),
                 replace: false,
                 state: Some(protocol::BigBuffer::from(vec![1])),
                 blobs: vec![inline_blob.clone()],
@@ -9583,7 +9601,7 @@ pub(crate) mod tests {
         // Valid history pushState with inline blob forwards a handoff token.
         host.on_message(routed(RendererHostMsg::DidCommitSameDocumentNavigation {
             frame,
-            url: "https://a.test/pushed".to_owned(),
+            url: protocol::BoundedUrl::try_new("https://a.test/pushed").unwrap(),
             replace: false,
             state: Some(protocol::BigBuffer::from(vec![1, 2, 3])),
             blobs: vec![inline_blob],

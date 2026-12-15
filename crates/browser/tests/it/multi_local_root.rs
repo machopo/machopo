@@ -851,7 +851,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
             navigation_id: nav_id,
             browser_request_id: nav_id,
             begin_id: None,
-            url: url.to_owned(),
+            url: protocol::BoundedUrl::try_new(url).unwrap(),
             error_page: false,
             mime_type: "text/html".to_owned(),
             charset: Some("utf-8".to_owned()),

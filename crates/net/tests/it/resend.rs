@@ -35,7 +35,7 @@ fn load(network: &NetworkContext, request: ResourceRequest) -> Result<ResourceRe
 fn get(network: &NetworkContext, url: &str) -> Result<ResourceResponse, NetError> {
     load(
         network,
-        ResourceRequest::new(url, RequestDestination::Document),
+        ResourceRequest::try_new(url, RequestDestination::Document).unwrap(),
     )
 }
 
@@ -107,7 +107,7 @@ fn a_post_sent_again_sends_its_body_again() {
     ]);
     let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
     get(&network, &server.url("/a")).expect("the first load succeeds");
-    let mut post = ResourceRequest::new(server.url("/b"), RequestDestination::Empty);
+    let mut post = ResourceRequest::try_new(server.url("/b"), RequestDestination::Empty).unwrap();
     post.method = "POST".into();
     post.body = Some(b"x=1".into());
     load(&network, post).expect("the POST succeeds");
@@ -173,7 +173,7 @@ fn a_request_goes_out_again_until_it_opens_a_connection() {
         let tx = tx.clone();
         crate::whole::fetch(
             &network,
-            ResourceRequest::new(server.url("/a"), RequestDestination::Document),
+            ResourceRequest::try_new(server.url("/a"), RequestDestination::Document).unwrap(),
             move |result| {
                 let _ = tx.send(result);
             },

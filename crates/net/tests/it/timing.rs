@@ -26,7 +26,7 @@ fn get(network: &NetworkContext, url: &str) -> ResourceResponse {
     let (tx, rx) = unbounded();
     crate::whole::fetch(
         network,
-        ResourceRequest::new(url, RequestDestination::Document),
+        ResourceRequest::try_new(url, RequestDestination::Document).unwrap(),
         move |result| {
             let _ = tx.send(result);
         },
@@ -206,7 +206,7 @@ fn a_local_scheme_is_timed_without_a_connection_and_named() {
     let before = TimeTicks::now();
     let response = network
         .read_blob_url(
-            &ResourceRequest::new(url, RequestDestination::Empty),
+            &ResourceRequest::try_new(url, RequestDestination::Empty).unwrap(),
             Some(&partition),
         )
         .unwrap();

@@ -237,7 +237,7 @@ fn blocked_popups_record_cap_and_reopen_with_user_activation() {
         tab.on_renderer_message(&RendererHostMsg::CreateNewWindow {
             request_id: 100 + i as u64,
             opener,
-            url: srv.url(&format!("/p{i}")),
+            url: protocol::BoundedUrl::try_new(srv.url(&format!("/p{i}"))).unwrap(),
             name: String::new(),
             user_gesture: false,
             noopener: false,
@@ -288,7 +288,7 @@ fn blocked_popups_record_cap_and_reopen_with_user_activation() {
     tab.on_renderer_message(&RendererHostMsg::CreateNewWindow {
         request_id: 200,
         opener,
-        url: srv.url("/override-allow"),
+        url: protocol::BoundedUrl::try_new(srv.url("/override-allow")).unwrap(),
         name: String::new(),
         user_gesture: false,
         noopener: false,
@@ -334,7 +334,7 @@ fn blocked_popup_sanitizes_disallowed_urls_and_ignores_non_window_embedders() {
     tab.on_renderer_message(&RendererHostMsg::CreateNewWindow {
         request_id: 1,
         opener,
-        url: srv.url("/silent"),
+        url: protocol::BoundedUrl::try_new(srv.url("/silent")).unwrap(),
         name: String::new(),
         user_gesture: false,
         noopener: false,
@@ -359,7 +359,7 @@ fn blocked_popup_sanitizes_disallowed_urls_and_ignores_non_window_embedders() {
         tab.on_renderer_message(&RendererHostMsg::CreateNewWindow {
             request_id: 10 + idx as u64,
             opener,
-            url: (*url).to_owned(),
+            url: protocol::BoundedUrl::try_new(*url).unwrap(),
             name: String::new(),
             user_gesture: false,
             noopener: false,
@@ -430,7 +430,7 @@ fn blocked_popups_lifecycle_across_navigation_reload_subframe_and_crash() {
     let opener = tab.frame_tree().root_local_token();
     tab.on_renderer_message(&RendererHostMsg::DidCommitSameDocumentNavigation {
         frame: opener,
-        url: srv.url("/#sec"),
+        url: protocol::BoundedUrl::try_new(srv.url("/#sec")).unwrap(),
         replace: false,
         state: None,
         blobs: Vec::new(),
@@ -465,7 +465,7 @@ fn blocked_popups_lifecycle_across_navigation_reload_subframe_and_crash() {
     tab.on_renderer_message(&RendererHostMsg::CreateNewWindow {
         request_id: 50,
         opener: opener2,
-        url: srv.url("/p2"),
+        url: protocol::BoundedUrl::try_new(srv.url("/p2")).unwrap(),
         name: String::new(),
         user_gesture: false,
         noopener: false,
@@ -484,7 +484,7 @@ fn blocked_popups_lifecycle_across_navigation_reload_subframe_and_crash() {
     tab.on_renderer_message(&RendererHostMsg::CreateNewWindow {
         request_id: 51,
         opener: opener3,
-        url: srv.url("/p3"),
+        url: protocol::BoundedUrl::try_new(srv.url("/p3")).unwrap(),
         name: String::new(),
         user_gesture: false,
         noopener: false,
@@ -547,7 +547,7 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
             &RendererHostMsg::CreateNewWindow {
                 request_id: 1,
                 opener: opener1,
-                url: srv.url("/first"),
+                url: protocol::BoundedUrl::try_new(srv.url("/first")).unwrap(),
                 name: String::new(),
                 user_gesture: false,
                 noopener: false,
@@ -572,7 +572,7 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
             &RendererHostMsg::CreateNewWindow {
                 request_id: 2,
                 opener: opener2,
-                url: srv.url("/from-tab2"),
+                url: protocol::BoundedUrl::try_new(srv.url("/from-tab2")).unwrap(),
                 name: String::new(),
                 user_gesture: false,
                 noopener: false,
@@ -596,7 +596,7 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
             &RendererHostMsg::CreateNewWindow {
                 request_id: 3,
                 opener: opener2,
-                url: srv.url("/blocked-after-revoke"),
+                url: protocol::BoundedUrl::try_new(srv.url("/blocked-after-revoke")).unwrap(),
                 name: String::new(),
                 user_gesture: false,
                 noopener: false,
@@ -651,7 +651,7 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
             &RendererHostMsg::CreateNewWindow {
                 request_id: 39,
                 opener,
-                url: srv.url("/with-gesture"),
+                url: protocol::BoundedUrl::try_new(srv.url("/with-gesture")).unwrap(),
                 name: String::new(),
                 user_gesture: true,
                 noopener: false,
@@ -669,7 +669,7 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
             &RendererHostMsg::CreateNewWindow {
                 request_id: 4,
                 opener,
-                url: srv.url("/persisted"),
+                url: protocol::BoundedUrl::try_new(srv.url("/persisted")).unwrap(),
                 name: String::new(),
                 user_gesture: false,
                 noopener: false,
@@ -698,7 +698,7 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
             &RendererHostMsg::CreateNewWindow {
                 request_id: 5,
                 opener: opaque_opener,
-                url: srv.url("/from-opaque"),
+                url: protocol::BoundedUrl::try_new(srv.url("/from-opaque")).unwrap(),
                 name: String::new(),
                 user_gesture: false,
                 noopener: false,
@@ -796,7 +796,7 @@ fn oopif_unprompted_popup_checks_top_level_origin_permission() {
         &RendererHostMsg::CreateNewWindow {
             request_id: 1,
             opener: child_token,
-            url: pop_url.clone(),
+            url: protocol::BoundedUrl::try_new(pop_url.clone()).unwrap(),
             name: String::new(),
             user_gesture: false,
             noopener: false,
@@ -819,7 +819,7 @@ fn oopif_unprompted_popup_checks_top_level_origin_permission() {
         &RendererHostMsg::CreateNewWindow {
             request_id: 2,
             opener: child_token,
-            url: pop_url.clone(),
+            url: protocol::BoundedUrl::try_new(pop_url.clone()).unwrap(),
             name: String::new(),
             user_gesture: false,
             noopener: false,
@@ -871,7 +871,7 @@ fn sandboxed_blocked_popup_preserves_sandbox_flags_on_reopen() {
     tab.on_renderer_message(&RendererHostMsg::CreateNewWindow {
         request_id: 1,
         opener: child,
-        url: srv.url("/target"),
+        url: protocol::BoundedUrl::try_new(srv.url("/target")).unwrap(),
         name: String::new(),
         user_gesture: false,
         noopener: false,
@@ -900,5 +900,46 @@ fn sandboxed_blocked_popup_preserves_sandbox_flags_on_reopen() {
     );
 
     reopened.shutdown();
+    tab.shutdown();
+}
+
+#[test]
+fn blocked_popup_truncates_display_url_while_preserving_open_params() {
+    let srv = server(&[("/", Route::ok("text/html", "<p>opener</p>"))]);
+    let (mut tab, rx) = tab_launched(
+        RendererLauncher::InProcess(SCRIPT_ENGINES),
+        false,
+        gfx::SystemColors::DEFAULT,
+        in_memory(),
+    );
+    tab.set_opens_windows(true);
+    tab.navigate(srv.url("/"));
+    wait_loaded(&mut tab, &rx);
+
+    let long_url = srv.url(&format!("/popup?q={}", "a".repeat(8000)));
+    let main = tab.frame_tree().root_local_token();
+    tab.on_renderer_message(&RendererHostMsg::CreateNewWindow {
+        request_id: 1,
+        opener: main,
+        url: protocol::BoundedUrl::try_new(&long_url).unwrap(),
+        name: String::new(),
+        user_gesture: false,
+        noopener: false,
+        noreferrer: false,
+        referrer_policy: Default::default(),
+        post_data: None,
+    });
+    assert_eq!(tab.blocked_popups().len(), 1);
+    let blocked = &tab.blocked_popups()[0];
+    assert_eq!(
+        blocked.display_url.encode_utf16().count(),
+        4096,
+        "BlockedPopup.display_url must be truncated to 4,096 UTF-16 code units"
+    );
+    assert_eq!(
+        blocked.open_params.url, long_url,
+        "open_params.url preserves the full bounded URL for reopening"
+    );
+
     tab.shutdown();
 }

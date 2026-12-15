@@ -158,6 +158,10 @@ impl WebSocketManager {
                     self.push_local_closed(socket_id);
                     return;
                 };
+                let Ok(url) = protocol::BoundedUrl::try_new(url) else {
+                    self.push_local_closed(socket_id);
+                    return;
+                };
                 let earlier = self.sockets.insert(socket_id, SocketEntry::new());
                 debug_assert!(earlier.is_none(), "request {socket_id} sent twice");
                 let sent =
@@ -1313,6 +1317,34 @@ mod tests {
             manager.borrow_mut().take_local_events().as_slice(),
             [(
                 4,
+                WebSocketEvent::Closed {
+                    failed: true,
+                    was_clean: false,
+                    code: 1006,
+                    ..
+                }
+            )]
+        ));
+    }
+
+    #[test]
+    fn oversized_url_fails_locally_without_sending_ipc() {
+        let (manager, _, _, rx, wakes) = test_manager();
+        manager.borrow_mut().handle_command(WebSocketCommand::Open {
+            socket_id: 9,
+            loader: Some(1),
+            url: format!("ws://example.test/{}", "a".repeat(protocol::MAX_URL_BYTES)),
+            protocols: Vec::new(),
+        });
+        assert!(
+            rx.try_recv().is_err(),
+            "oversized WebSocket URL must not send Open IPC"
+        );
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            manager.borrow_mut().take_local_events().as_slice(),
+            [(
+                9,
                 WebSocketEvent::Closed {
                     failed: true,
                     was_clean: false,

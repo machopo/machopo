@@ -190,7 +190,7 @@ fn about_blank_of_another_sites_origin_commits_in_that_sites_renderer() {
         initiator: child_local,
         id: 1,
         kind: protocol::renderer::BeginNavigationKind::To {
-            url: "about:blank".into(),
+            url: protocol::BoundedUrl::try_new("about:blank").unwrap(),
             replace: false,
             post_data: None,
         },

@@ -820,10 +820,27 @@ struct PlanKey {
     coords: SmallVec<[i16; 4]>,
 }
 
+/// Scratch buffer capacity threshold (in elements) above which reusable
+/// shaping buffers are dropped after a single huge run instead of staying
+/// resident on [`ShapeContext`]. At 65,536 elements, `harfrust::Buffer` stays
+/// under ~2.5 MiB and `word_scratch` under ~1 MiB for normal pages.
+const MAX_SCRATCH_CAP: usize = 65_536;
+
 #[derive(Default)]
 struct WordScratch {
     glyphs: Vec<GlyphRecord>,
     offsets: Vec<GlyphOffset>,
+}
+
+impl WordScratch {
+    fn release_if_oversized(&mut self) {
+        if self.glyphs.capacity() > MAX_SCRATCH_CAP {
+            self.glyphs = Vec::new();
+        }
+        if self.offsets.capacity() > MAX_SCRATCH_CAP {
+            self.offsets = Vec::new();
+        }
+    }
 }
 
 /// Reusable text shaping context owning the Unicode analyzer, HarfBuzz
@@ -1147,7 +1164,7 @@ impl ShapeContext {
 
         if can_split {
             let mark = shaped.mark();
-            if shape_words(
+            let split_ok = shape_words(
                 &mut harf,
                 words,
                 word_scratch,
@@ -1159,7 +1176,9 @@ impl ShapeContext {
                 &effective_features,
                 selector,
                 shaped,
-            ) {
+            );
+            word_scratch.release_if_oversized();
+            if split_ok {
                 return;
             }
             shaped.truncate(mark);
@@ -1424,7 +1443,13 @@ impl Harf<'_> {
                 .point_size(Some(self.point_size)),
         );
 
-        f(buffer, &coords)
+        let out = f(buffer, &coords);
+        // Release oversized HarfBuzz scratch storage after a single huge run so
+        // it does not pin tens of MiB permanently on `ShapeContext`.
+        if run_text.len() > MAX_SCRATCH_CAP || buffer.len() > MAX_SCRATCH_CAP {
+            *buffer = harfrust::Buffer::new();
+        }
+        out
     }
 }
 
@@ -2450,4 +2475,54 @@ fn merge_variations(
         set(v.tag, v.value);
     }
     out.into_boxed_slice()
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+    use crate::fonts::FontContext;
+
+    #[test]
+    fn shape_context_releases_oversized_scratch_buffers() {
+        let mut fonts = FontContext::new_test_fonts();
+        let mut ctx = ShapeContext::new();
+        let fams = fonts.resolve_families_direct(&[gfx::FontFamily::Named("Ahem".into())]);
+        let style = ShapeStyle::new(&fams, 14.0);
+
+        // Normal run retains reusable HarfBuzz buffer contents until next clear.
+        let _ = ctx.shape(
+            &mut fonts,
+            &ShapeInput::single("hello world", &style, AnalysisOptions::default()),
+        );
+        assert!(
+            ctx.stats().words_shaped > 0,
+            "Lato must exercise the word-shaping path"
+        );
+        assert!(
+            !ctx.buffer.is_empty(),
+            "short runs keep the reusable HarfBuzz buffer allocated"
+        );
+        assert!(ctx.word_scratch.glyphs.capacity() <= MAX_SCRATCH_CAP);
+
+        // Single huge word exceeding MAX_SCRATCH_CAP resets both HarfBuzz buffer
+        // and word_scratch back to empty allocations once shaping finishes.
+        let huge = "a".repeat(MAX_SCRATCH_CAP + 128);
+        let shaped = ctx.shape(
+            &mut fonts,
+            &ShapeInput::single(&huge, &style, AnalysisOptions::default()),
+        );
+        assert_eq!(shaped.glyphs.len(), huge.len());
+        assert!(
+            ctx.buffer.is_empty(),
+            "oversized HarfBuzz buffer must be replaced after shaping"
+        );
+        assert!(
+            ctx.word_scratch.glyphs.capacity() <= MAX_SCRATCH_CAP,
+            "oversized word_scratch.glyphs must be released"
+        );
+        assert!(
+            ctx.word_scratch.offsets.capacity() <= MAX_SCRATCH_CAP,
+            "oversized word_scratch.offsets must be released"
+        );
+    }
 }

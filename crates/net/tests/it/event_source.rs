@@ -28,7 +28,7 @@ fn server(routes: &[(&str, Route)]) -> TestServer {
 }
 
 fn es_request(url: &str, initiator: &str, last_event_id: Option<&str>) -> ResourceRequest {
-    let mut req = ResourceRequest::new(url, RequestDestination::Empty);
+    let mut req = ResourceRequest::try_new(url, RequestDestination::Empty).unwrap();
     req.initiator = Some(initiator.to_owned());
     req.mode = RequestMode::Cors;
     req.credentials = CredentialsMode::SameOrigin;
@@ -102,7 +102,8 @@ fn cross_origin_last_event_id_skips_preflight_sends_utf8_and_bypasses_cache() {
     // Contrast: ordinary fetch() (no `event_source`) with `Last-Event-ID`
     // MUST still send a CORS preflight (and fail here since server lacks
     // Access-Control-Allow-Headers).
-    let mut normal = ResourceRequest::new(srv.url("/events"), RequestDestination::Empty);
+    let mut normal =
+        ResourceRequest::try_new(srv.url("/events"), RequestDestination::Empty).unwrap();
     normal.initiator = Some("https://other.example".to_owned());
     normal.mode = RequestMode::Cors;
     normal.headers = vec![("Last-Event-ID".to_owned(), "1".to_owned())];

@@ -741,7 +741,7 @@ fn waiting_for_a_load_waits_for_the_shown_tabs() {
     // Another tab's load, however late a navigation, is another tab's.
     let other = RendererHostMsg::DidFinishLoad {
         navigation_id: 99,
-        failed_subresources: Vec::new(),
+        failed_subresources: protocol::FailedSubresourceList::new(),
         reftest_wait: false,
     };
     session.on_renderer_message(TabId(0), &other, &mut browser);

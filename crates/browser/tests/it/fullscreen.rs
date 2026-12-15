@@ -235,7 +235,7 @@ fn fullscreen_chain_generation_navigation_detach_and_hide() {
     // 4. Same-document navigation on top preserves fullscreen!
     r.send(RendererHostMsg::DidCommitSameDocumentNavigation {
         frame: top.frame,
-        url: srv.url("/a#frag"),
+        url: protocol::BoundedUrl::try_new(srv.url("/a#frag")).unwrap(),
         replace: false,
         state: None,
         blobs: Vec::new(),

@@ -851,6 +851,12 @@ fn redirect_target(url: &Url, raw: &RawResponse) -> Result<Option<Url>, NetError
     if next.fragment().is_none() {
         next.set_fragment(url.fragment());
     }
+    if next.as_str().len() > protocol::MAX_URL_BYTES {
+        return Err(NetError::new(
+            NetErrorCode::InvalidUrl,
+            "redirect URL exceeds maximum length",
+        ));
+    }
     Ok(Some(next))
 }
 
@@ -990,4 +996,43 @@ fn split(
         permanent_redirect_url: None,
     };
     (head, raw.body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::HttpBody;
+
+    fn redirect_response(base: &Url, location: String) -> RawResponse {
+        RawResponse {
+            status: 302,
+            status_text: "Found".to_owned(),
+            headers: vec![("location".to_owned(), location)],
+            body: HttpBody::stored(base.clone(), Vec::new(), None),
+            timing: local_timing(TimeTicks::now()),
+            remote_address: None,
+            protocol: "http/1.1",
+            encoded_headers_length: 0,
+            from_cache: false,
+        }
+    }
+
+    #[test]
+    fn redirect_target_enforces_max_url_bytes() {
+        let base = Url::parse("https://example.test/start").unwrap();
+        let prefix = "https://example.test/";
+        let exact_path = format!("/{}", "a".repeat(protocol::MAX_URL_BYTES - prefix.len()));
+        let exact = redirect_target(&base, &redirect_response(&base, exact_path))
+            .unwrap()
+            .expect("redirect at exact MAX_URL_BYTES succeeds");
+        assert_eq!(exact.as_str().len(), protocol::MAX_URL_BYTES);
+
+        let too_long_path = format!(
+            "/{}",
+            "a".repeat(protocol::MAX_URL_BYTES - prefix.len() + 1)
+        );
+        let err = redirect_target(&base, &redirect_response(&base, too_long_path))
+            .expect_err("redirect exceeding MAX_URL_BYTES must fail");
+        assert_eq!(err.code, NetErrorCode::InvalidUrl);
+    }
 }

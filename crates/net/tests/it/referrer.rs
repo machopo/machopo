@@ -66,10 +66,11 @@ fn trusted_fallback_request_override_and_effective_referrer() {
     let src_url = server.url_for_host("a.test", "/dir/page.html?q=1#frag");
 
     // Request policy `Default` falls back to `TrustedParams::referrer_policy`.
-    let mut fallback = ResourceRequest::new(
+    let mut fallback = ResourceRequest::try_new(
         server.url_for_host("a.test", "/ok"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     fallback.initiator = Some(src_origin.clone());
     fallback.referrer = Some(src_url.clone());
     fallback.trusted = Some(TrustedParams {
@@ -89,10 +90,11 @@ fn trusted_fallback_request_override_and_effective_referrer() {
     );
 
     // Explicit request policy overrides `TrustedParams::referrer_policy`.
-    let mut overridden = ResourceRequest::new(
+    let mut overridden = ResourceRequest::try_new(
         server.url_for_host("b.test", "/ok"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     overridden.mode = RequestMode::Cors;
     overridden.credentials = CredentialsMode::SameOrigin;
     overridden.initiator = Some(src_origin.clone());
@@ -162,10 +164,11 @@ fn redirect_monotonic_stripping_and_header_override() {
     let origin_a_slash = format!("{origin_a}/");
 
     // 1. Hop 1 strips to origin (`Origin`); redirect's `unsafe-url` cannot restore path.
-    let mut r1 = ResourceRequest::new(
+    let mut r1 = ResourceRequest::try_new(
         redir_server.url_for_host("a.test", "/to-a-unsafe"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     r1.mode = RequestMode::Cors;
     r1.credentials = CredentialsMode::SameOrigin;
     r1.initiator = Some(origin_a.clone());
@@ -183,10 +186,11 @@ fn redirect_monotonic_stripping_and_header_override() {
 
     // 2. Hop 1 is same-origin under `SameOrigin` (full kept); redirect's
     //    `unsafe-url` lets hop 2 carry the full URL cross-origin.
-    let mut r2 = ResourceRequest::new(
+    let mut r2 = ResourceRequest::try_new(
         redir_server.url_for_host("a.test", "/to-b-unsafe"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     r2.mode = RequestMode::Cors;
     r2.credentials = CredentialsMode::SameOrigin;
     r2.initiator = Some(origin_a.clone());
@@ -199,10 +203,11 @@ fn redirect_monotonic_stripping_and_header_override() {
     );
 
     // 3. Hop 1 omits (`NoReferrer`); redirect's `unsafe-url` stays omitted.
-    let mut r3 = ResourceRequest::new(
+    let mut r3 = ResourceRequest::try_new(
         redir_server.url_for_host("a.test", "/to-a-unsafe"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     r3.mode = RequestMode::Cors;
     r3.credentials = CredentialsMode::SameOrigin;
     r3.initiator = Some(origin_a.clone());
@@ -216,10 +221,11 @@ fn redirect_monotonic_stripping_and_header_override() {
     );
 
     // 4. Hop 1 keeps full (`UnsafeUrl`); redirect's `no-referrer` strips hop 2.
-    let mut r4 = ResourceRequest::new(
+    let mut r4 = ResourceRequest::try_new(
         redir_server.url_for_host("a.test", "/to-a-none"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     r4.mode = RequestMode::Cors;
     r4.credentials = CredentialsMode::SameOrigin;
     r4.initiator = Some(origin_a.clone());
@@ -229,10 +235,11 @@ fn redirect_monotonic_stripping_and_header_override() {
     assert_eq!(resp.head.effective_referrer, None);
 
     // 5. Invalid redirect `Referrer-Policy` header preserves prior policy.
-    let mut r5 = ResourceRequest::new(
+    let mut r5 = ResourceRequest::try_new(
         redir_server.url_for_host("a.test", "/to-a-invalid"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     r5.mode = RequestMode::Cors;
     r5.credentials = CredentialsMode::SameOrigin;
     r5.initiator = Some(origin_a.clone());
@@ -245,10 +252,11 @@ fn redirect_monotonic_stripping_and_header_override() {
     );
 
     // 6. Manual redirect preserves `effective_referrer` from the first hop.
-    let mut r6 = ResourceRequest::new(
+    let mut r6 = ResourceRequest::try_new(
         redir_server.url_for_host("a.test", "/to-a-plain"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     r6.redirect = RedirectMode::Manual;
     r6.credentials = CredentialsMode::SameOrigin;
     r6.initiator = Some(origin_a);
@@ -277,10 +285,11 @@ fn cors_preflight_receives_hop_referer() {
         .to_owned();
     let full_a = server.url_for_host("a.test", "/app/view");
 
-    let mut req = ResourceRequest::new(
+    let mut req = ResourceRequest::try_new(
         server.url_for_host("b.test", "/api"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     req.mode = RequestMode::Cors;
     req.credentials = CredentialsMode::SameOrigin;
     req.headers = vec![("x-custom".to_owned(), "1".to_owned())];
@@ -299,10 +308,11 @@ fn cors_preflight_receives_hop_referer() {
         Some(expected.as_str())
     );
 
-    let mut no_ref = ResourceRequest::new(
+    let mut no_ref = ResourceRequest::try_new(
         server.url_for_host("b.test", "/api"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     no_ref.mode = RequestMode::Cors;
     no_ref.credentials = CredentialsMode::SameOrigin;
     no_ref.headers = vec![("x-custom".to_owned(), "1".to_owned())];
@@ -340,10 +350,11 @@ fn http_cache_respects_vary_referer_and_reports_current_effective_referrer() {
     let ref_two = server.url_for_host("a.test", "/two");
 
     let make = |path: &str, referer: &str| {
-        let mut req = ResourceRequest::new(
+        let mut req = ResourceRequest::try_new(
             server.url_for_host("a.test", path),
             RequestDestination::Empty,
-        );
+        )
+        .unwrap();
         req.initiator = Some(origin.clone());
         req.referrer = Some(referer.to_owned());
         req.referrer_policy = ReferrerPolicy::UnsafeUrl;
@@ -417,7 +428,7 @@ fn origin_header_respects_referrer_policy_for_non_cors_requests() {
     let url_b = server.url_for_host("b.test", "/post");
 
     let send = |url: &str, mode: RequestMode, policy: ReferrerPolicy, initiator: &str| {
-        let mut req = ResourceRequest::new(url, RequestDestination::Empty);
+        let mut req = ResourceRequest::try_new(url, RequestDestination::Empty).unwrap();
         req.method = "POST".to_owned();
         req.mode = mode;
         req.credentials = CredentialsMode::SameOrigin;
@@ -508,7 +519,8 @@ fn origin_header_respects_referrer_policy_for_non_cors_requests() {
 #[test]
 fn data_url_computes_effective_referrer() {
     let network = network();
-    let mut req = ResourceRequest::new("data:text/html,hi", RequestDestination::Document);
+    let mut req =
+        ResourceRequest::try_new("data:text/html,hi", RequestDestination::Document).unwrap();
     req.mode = RequestMode::Navigate;
     req.referrer = Some("https://a.test/dir/page.html".to_owned());
     req.referrer_policy = ReferrerPolicy::Default;
@@ -539,7 +551,7 @@ fn navigate_post_origin_header_and_redirects() {
                     initiator: Option<&str>,
                     policy: ReferrerPolicy|
      -> Option<String> {
-        let mut req = ResourceRequest::new(url, RequestDestination::Document);
+        let mut req = ResourceRequest::try_new(url, RequestDestination::Document).unwrap();
         req.mode = RequestMode::Navigate;
         req.method = method.to_owned();
         req.referrer_policy = policy;
@@ -643,10 +655,11 @@ fn navigate_post_origin_header_and_redirects() {
         .to_owned();
 
     // `a.test` -> `a.test/to-b` (307) -> `b.test/ok`: initiator == first hop, NOT tainted.
-    let mut untainted = ResourceRequest::new(
+    let mut untainted = ResourceRequest::try_new(
         hop_server.url_for_host("a.test", "/to-b"),
         RequestDestination::Document,
-    );
+    )
+    .unwrap();
     untainted.mode = RequestMode::Navigate;
     untainted.method = "POST".to_owned();
     untainted.headers.push((
@@ -665,10 +678,11 @@ fn navigate_post_origin_header_and_redirects() {
     assert_eq!(req1.header("origin"), Some(hop_origin_a.as_str()));
 
     // `a.test` -> `b.test/to-c` (307) -> `c.test/ok`: cross-origin hop from non-initiator => TAINTED (`null`).
-    let mut tainted = ResourceRequest::new(
+    let mut tainted = ResourceRequest::try_new(
         hop_server.url_for_host("b.test", "/to-c"),
         RequestDestination::Document,
-    );
+    )
+    .unwrap();
     tainted.mode = RequestMode::Navigate;
     tainted.method = "POST".to_owned();
     tainted.headers.push((

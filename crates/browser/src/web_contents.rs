@@ -2073,7 +2073,7 @@ impl WebContents {
                             navigation_id,
                             browser_request_id: request,
                             document,
-                            url,
+                            url: protocol::bounded_same_document_url(&url),
                             history,
                         })
                     });
@@ -2547,7 +2547,7 @@ impl WebContents {
                     tracing::warn!(%url, why, "a page's navigation goes nowhere");
                     return asked.dropped();
                 }
-                (url.clone(), FrameLoadType::Standard)
+                (url.as_str().to_owned(), FrameLoadType::Standard)
             }
             BeginNavigationKind::Reload if main_frame => {
                 return self.reload_as(hosts, peers, asked);
@@ -2958,8 +2958,13 @@ impl WebContents {
         } else {
             (asked_url.to_owned(), post_data.cloned())
         };
+        // Cap `display_url` at 4,096 UTF-16 code units so the popup blocker
+        // bubble never shapes multi-megabyte URLs while keeping the full
+        // bounded URL on `open_params` if the user chooses to open it.
+        const MAX_BLOCKED_POPUP_DISPLAY_URL_CHARS: usize = 4096;
         self.blocked_popups.push(BlockedPopup {
-            display_url: url.clone(),
+            display_url: protocol::truncate_utf16_units(&url, MAX_BLOCKED_POPUP_DISPLAY_URL_CHARS)
+                .to_owned(),
             open_params: OpenUrlParams {
                 url,
                 disposition: WindowOpenDisposition::NewForegroundTab,
@@ -3862,14 +3867,25 @@ impl WebContents {
         } else {
             (asked.post_data.clone(), None)
         };
-        let page = self.about_document(
-            frame,
-            &url,
-            &asked,
-            initiator_policy_container,
-            nav_referrer.as_deref(),
-            effective_nav_policy,
-        );
+        let (url, page) = if url.len() > protocol::MAX_URL_BYTES {
+            let error = NetError::new(NetErrorCode::InvalidUrl, "URL exceeds maximum length");
+            let html = crate::loader::error_page(&error);
+            let document = CommittedDocument::error_page(protocol::BLOCKED_URL.to_owned(), html);
+            (
+                protocol::BLOCKED_URL.to_owned(),
+                Some((document, CommittedOrigin::opaque())),
+            )
+        } else {
+            let page = self.about_document(
+                frame,
+                &url,
+                &asked,
+                initiator_policy_container,
+                nav_referrer.as_deref(),
+                effective_nav_policy,
+            );
+            (url, page)
+        };
         self.post(ContentsEvent::NavigationStarted(NavigationStarted {
             frame: devtools_frame,
             main_frame,
@@ -3976,7 +3992,9 @@ impl WebContents {
         } else {
             RequestDestination::Iframe
         };
-        let mut request = ResourceRequest::new(url.clone(), destination);
+        let bounded_url =
+            protocol::BoundedUrl::try_new(url.clone()).unwrap_or_else(|_| protocol::blocked_url());
+        let mut request = ResourceRequest::new(bounded_url, destination);
         request.mode = protocol::network::RequestMode::Navigate;
         request.referrer = nav_referrer;
         request.referrer_policy = nav_request_policy;
@@ -8964,14 +8982,18 @@ impl WebContents {
                 }
                 self.on_fullscreen_frames_gone(&[node]);
                 if node == self.frame_tree.root() {
-                    self.committed_url = Some(url.clone());
+                    self.committed_url = Some(url.as_str().to_owned());
                     // The new document's window has no activation yet.
                     self.main_frame_activated = false;
                     self.clear_blocked_popups();
                 }
                 self.broadcast_replication_state(hosts, node);
-                self.controller
-                    .did_commit(&self.frame_tree, node, *navigation_id, url.clone());
+                self.controller.did_commit(
+                    &self.frame_tree,
+                    node,
+                    *navigation_id,
+                    url.as_str().to_owned(),
+                );
                 let place = self.controller.current_place(&self.frame_tree, node);
                 self.frame_tree.set_history_place(node, place);
                 // The entries may have changed since the commit was sent
@@ -9024,19 +9046,35 @@ impl WebContents {
                     let count = self.entries_heard.entry(renderer).or_insert(0);
                     *count = count.saturating_add(1);
                 }
-                if let Err(reason) = self.frame_tree.did_commit_same_document(node, url) {
-                    return self.received_bad_message_from(hosts, renderer, reason);
-                }
-                if node == self.frame_tree.root() {
-                    self.committed_url = Some(url.clone());
-                }
+                let current_is_about_blank = self
+                    .frame_tree
+                    .url(node)
+                    .is_none_or(|cur| crate::loader::about_path(cur) == Some("blank"));
+                let effective_url =
+                    if url.as_str() == protocol::BLOCKED_URL && !current_is_about_blank {
+                        // Oversized same-document URL (> MAX_URL_BYTES): keep the
+                        // frame's existing URL without ending the renderer
+                        // (Chromium's `kBlockedURL` handling).
+                        self.frame_tree
+                            .url(node)
+                            .unwrap_or("about:blank")
+                            .to_owned()
+                    } else {
+                        if let Err(reason) = self.frame_tree.did_commit_same_document(node, url) {
+                            return self.received_bad_message_from(hosts, renderer, reason);
+                        }
+                        if node == self.frame_tree.root() {
+                            self.committed_url = Some(url.as_str().to_owned());
+                        }
+                        url.as_str().to_owned()
+                    };
                 match navigation_id {
                     Some(id) => {
                         self.controller.did_commit_history_same_document(
                             &self.frame_tree,
                             node,
                             *id,
-                            url.clone(),
+                            effective_url,
                         );
                         // The renderer took the place as the traversal
                         // started; the new entries of its own heard of
@@ -9046,7 +9084,7 @@ impl WebContents {
                     None => self.controller.did_commit_same_document_with_blobs(
                         &self.frame_tree,
                         node,
-                        url.clone(),
+                        effective_url,
                         *replace,
                         state.clone(),
                         state_blobs,
@@ -9072,10 +9110,13 @@ impl WebContents {
                         return self.received_bad_message_from(hosts, renderer, reason);
                     }
                     if node == self.frame_tree.root() {
-                        self.committed_url = Some(url.clone());
+                        self.committed_url = Some(url.as_str().to_owned());
                     }
-                    self.controller
-                        .did_open_document(&self.frame_tree, node, url.clone());
+                    self.controller.did_open_document(
+                        &self.frame_tree,
+                        node,
+                        url.as_str().to_owned(),
+                    );
                 }
                 // What a page asked the frame to load stops, as the user's
                 // stop does (`Document::open`'s `StopAllLoaders`); one the
@@ -9578,7 +9619,7 @@ impl WebContents {
                         client_id: *client_id,
                     },
                     answer,
-                    url: url.clone(),
+                    url: url.as_str().to_owned(),
                     name: name.clone(),
                     module: *module,
                     credentials: *credentials,
@@ -11404,7 +11445,7 @@ mod tests {
                 initiator: retired,
                 id: 9,
                 kind: BeginNavigationKind::To {
-                    url: "https://a.example/".into(),
+                    url: protocol::BoundedUrl::try_new("https://a.example/").unwrap(),
                     replace: false,
                     post_data: None,
                 },
@@ -11475,7 +11516,7 @@ mod tests {
                 initiator: root,
                 id: 9,
                 kind: BeginNavigationKind::To {
-                    url: "about:blank".into(),
+                    url: protocol::BoundedUrl::try_new("about:blank").unwrap(),
                     replace: false,
                     post_data: None,
                 },
@@ -11623,7 +11664,7 @@ mod tests {
                 initiator: root,
                 id: 9,
                 kind: BeginNavigationKind::To {
-                    url: "about:blank".into(),
+                    url: protocol::BoundedUrl::try_new("about:blank").unwrap(),
                     replace: false,
                     post_data: None,
                 },

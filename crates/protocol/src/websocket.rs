@@ -60,8 +60,7 @@ pub enum WebSocketHostRequest {
         socket_id: u64,
         loader: u64,
         worker: Option<WorkerToken>,
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
         #[wire_len(legacy_unbounded)]
         protocols: Vec<String>,
     },

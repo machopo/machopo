@@ -68,7 +68,7 @@ fn document(origin: &str, site: &str, embedder: CrossOriginEmbedderPolicy) -> Tr
 
 /// A `no-cors` request of `url` by the document `trusted` is of.
 fn no_cors(url: String, trusted: TrustedParams) -> ResourceRequest {
-    let mut request = ResourceRequest::new(url, RequestDestination::Image);
+    let mut request = ResourceRequest::try_new(url, RequestDestination::Image).unwrap();
     request.mode = RequestMode::NoCors;
     request.initiator = trusted.initiator.clone();
     request.trusted = Some(trusted);

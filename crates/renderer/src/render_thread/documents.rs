@@ -687,10 +687,12 @@ impl ActiveRoot<'_> {
         );
         self.request_main_frame();
         if let Some(frame) = self.root.render_frames.top_local_token() {
+            let url = protocol::BoundedUrl::try_new(reported_url)
+                .unwrap_or_else(|_| protocol::blocked_url());
             answer.respond(|_| RendererHostMsg::DidCommitNavigation {
                 frame,
                 navigation_id,
-                url: reported_url,
+                url,
             });
         }
         self.set_cursor(CursorType::Pointer);
@@ -1460,7 +1462,7 @@ impl ActiveRoot<'_> {
             if let (Some(token), Some(answer)) = (token, answer.take()) {
                 answer.respond(|_| RendererHostMsg::DidCommitSameDocumentNavigation {
                     frame: token,
-                    url: new_url.as_str().into(),
+                    url: protocol::bounded_same_document_url(new_url.as_str()),
                     replace: false,
                     state: None,
                     blobs: Vec::new(),
@@ -1611,6 +1613,8 @@ impl ActiveRoot<'_> {
         // renderer's synchronous commit, which the browser hears of
         // after): its URL is the frame's.
         if let Some(token) = self.child_token(frame) {
+            let url =
+                protocol::BoundedUrl::try_new(reported).unwrap_or_else(|_| protocol::blocked_url());
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "legacy unhandled send result"
@@ -1621,7 +1625,7 @@ impl ActiveRoot<'_> {
                 .send(RendererHostMsg::DidCommitNavigation {
                     frame: token,
                     navigation_id: RENDERER_COMMIT,
-                    url: reported,
+                    url,
                 });
         }
         self.send_harness_results();
@@ -1928,8 +1932,12 @@ impl ActiveRoot<'_> {
         // The browser hears of it before of the frames it makes: the
         // answer to its commit.
         if let Some(navigation) = navigation {
-            let (frame, navigation_id, url) =
-                (navigation.token, navigation.navigation_id, navigation.url);
+            let (frame, navigation_id, url) = (
+                navigation.token,
+                navigation.navigation_id,
+                protocol::BoundedUrl::try_new(navigation.url)
+                    .unwrap_or_else(|_| protocol::blocked_url()),
+            );
             navigation
                 .answer
                 .respond(|_| RendererHostMsg::DidCommitNavigation {
@@ -4382,7 +4390,9 @@ impl ActiveRoot<'_> {
                 .read(|cx| document::root_has_class(cx, next.document.get(cx.gc), "reftest-wait"));
         next.waiting_for_reftest = reftest_wait;
         // The DOM's, which whoever found each noted.
-        let failed_subresources = dom.read(|cx| cx.take_failed_loads(next.document.get(cx.gc)));
+        let failed_subresources = protocol::bounded_failed_subresources(
+            dom.read(|cx| cx.take_failed_loads(next.document.get(cx.gc))),
+        );
         #[expect(
             clippy::let_underscore_must_use,
             reason = "legacy unhandled send result"
@@ -4631,7 +4641,8 @@ impl ActiveRoot<'_> {
                 let revoked_blob = parsed.as_ref().is_none_or(|url| {
                     url.scheme() == "blob" && self.thread.blob_urls.is_revoked(loader_id, url)
                 });
-                if revoked_blob {
+                let bounded_font_url = protocol::BoundedUrl::try_new(&item.key.url).ok();
+                if revoked_blob || bounded_font_url.is_none() {
                     let update = self.thread.shared.with_text(|text| {
                         self.thread.web_fonts.borrow_mut().fail_queued_fetch(
                             &item.key,
@@ -4642,6 +4653,9 @@ impl ActiveRoot<'_> {
                     combined_update.merge(update);
                     continue;
                 }
+                let Some(bounded_font_url) = bounded_font_url else {
+                    continue;
+                };
                 let request_id = self.thread.scheduler.next_request_id();
                 if !self.thread.web_fonts.borrow_mut().mark_fetch_sent(
                     &item.key,
@@ -4682,7 +4696,7 @@ impl ActiveRoot<'_> {
                     } else {
                         item.referrer_policy
                     };
-                let mut request = ResourceRequest::new(&item.key.url, RequestDestination::Font);
+                let mut request = ResourceRequest::new(bounded_font_url, RequestDestination::Font);
                 request.mode = RequestMode::Cors;
                 request.credentials = protocol::network::CredentialsMode::SameOrigin;
                 request.initiator = Some(request_origin);
@@ -5604,7 +5618,11 @@ impl ActiveRoot<'_> {
                 self.root.css_agent.refetched(key, None, None);
                 continue;
             };
-            let mut request = ResourceRequest::new(url.as_str(), RequestDestination::Style);
+            let Ok(mut request) = ResourceRequest::try_new(url.as_str(), RequestDestination::Style)
+            else {
+                self.root.css_agent.refetched(key, None, None);
+                continue;
+            };
             request.initiator = self.document_origin(frame);
             if let Some(include) = cors {
                 request.mode = RequestMode::Cors;
@@ -5779,6 +5797,9 @@ impl dom_api::FrameClient for RendererFrameClient {
         has_user_activation: bool,
         referrer_policy: protocol::network::ReferrerPolicy,
     ) {
+        let Ok(url) = protocol::BoundedUrl::try_new(url) else {
+            return;
+        };
         let id = self.scheduler.next_request_id();
         #[expect(
             clippy::let_underscore_must_use,
@@ -5789,7 +5810,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             initiator,
             id,
             kind: protocol::renderer::BeginNavigationKind::To {
-                url: url.to_owned(),
+                url,
                 replace,
                 post_data: None,
             },
@@ -5815,6 +5836,9 @@ impl dom_api::FrameClient for RendererFrameClient {
         content_type: &str,
         body: &dom::BodyData,
     ) {
+        let Ok(url) = protocol::BoundedUrl::try_new(url) else {
+            return;
+        };
         let id = self.scheduler.next_request_id();
         #[expect(
             clippy::let_underscore_must_use,
@@ -5825,7 +5849,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             initiator,
             id,
             kind: protocol::renderer::BeginNavigationKind::To {
-                url: url.to_owned(),
+                url,
                 replace,
                 post_data: Some(crate::blob::to_post_data(content_type.to_owned(), body)),
             },
@@ -6024,21 +6048,31 @@ impl dom_api::FrameClient for RendererFrameClient {
         use dom::FrameNavigation;
         use protocol::renderer::BeginNavigationKind;
         let kind = match asked.navigation {
-            FrameNavigation::To { url, replace } => BeginNavigationKind::To {
-                url: url.clone(),
-                replace: *replace,
-                post_data: None,
-            },
+            FrameNavigation::To { url, replace } => {
+                let Ok(url) = protocol::BoundedUrl::try_new(url.clone()) else {
+                    return None;
+                };
+                BeginNavigationKind::To {
+                    url,
+                    replace: *replace,
+                    post_data: None,
+                }
+            }
             FrameNavigation::Post {
                 url,
                 replace,
                 content_type,
                 body,
-            } => BeginNavigationKind::To {
-                url: url.clone(),
-                replace: *replace,
-                post_data: Some(crate::blob::to_post_data(content_type.clone(), body)),
-            },
+            } => {
+                let Ok(url) = protocol::BoundedUrl::try_new(url.clone()) else {
+                    return None;
+                };
+                BeginNavigationKind::To {
+                    url,
+                    replace: *replace,
+                    post_data: Some(crate::blob::to_post_data(content_type.clone(), body)),
+                }
+            }
             FrameNavigation::Reload => BeginNavigationKind::Reload,
             FrameNavigation::SameDocument {
                 url,
@@ -6068,7 +6102,7 @@ impl dom_api::FrameClient for RendererFrameClient {
                         self.to_browser
                             .send(RendererHostMsg::DidCommitSameDocumentNavigation {
                                 frame,
-                                url: url.clone(),
+                                url: protocol::bounded_same_document_url(url),
                                 replace: *replace,
                                 state: wire_state,
                                 blobs: wire_blobs,
@@ -6095,7 +6129,9 @@ impl dom_api::FrameClient for RendererFrameClient {
                         .to_browser
                         .send(RendererHostMsg::DidOpenDocumentInputStream {
                             frame,
-                            url: url.clone(),
+                            url: url
+                                .as_deref()
+                                .and_then(|u| protocol::BoundedUrl::try_new(u).ok()),
                         });
                 }
                 return None;
@@ -6116,13 +6152,16 @@ impl dom_api::FrameClient for RendererFrameClient {
                     tracing::warn!(url, "a new tab a frame the browser doesn't know asked for");
                     return None;
                 };
+                let Ok(url) = protocol::BoundedUrl::try_new(url.clone()) else {
+                    return None;
+                };
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "legacy unhandled send result"
                 )]
                 let _ = self.to_browser.send(RendererHostMsg::OpenUrl {
                     initiator,
-                    url: url.clone(),
+                    url,
                     disposition,
                     new_window: *new_window,
                     has_user_activation: asked.has_user_activation,
@@ -6264,13 +6303,16 @@ impl dom_api::FrameClient for RendererFrameClient {
 
     fn create_new_window(&mut self, asked: &dom_api::NewWindowAsked<'_>) -> dom_api::NewWindow {
         use protocol::renderer::{CreateNewWindowReply, RendererMsg};
+        let Ok(url) = protocol::BoundedUrl::try_new(asked.url) else {
+            return dom_api::NewWindow::Blocked;
+        };
         let reply = self
             .scheduler
             .sync_call_of(Some(self.local_root), |request_id| {
                 self.to_browser.send(RendererHostMsg::CreateNewWindow {
                     request_id,
                     opener: asked.opener,
-                    url: asked.url.to_owned(),
+                    url,
                     name: asked.name.to_owned(),
                     user_gesture: asked.user_gesture,
                     noopener: asked.noopener,
@@ -6342,7 +6384,10 @@ impl dom_api::FrameClient for RendererFrameClient {
         if asked.here {
             return None;
         }
-        let url = child_navigation_url(asked.navigation.clone());
+        let Ok(url) = protocol::BoundedUrl::try_new(child_navigation_url(asked.navigation.clone()))
+        else {
+            return None;
+        };
         let kind = protocol::renderer::BeginNavigationKind::To {
             url,
             replace: false,
@@ -6657,7 +6702,11 @@ impl dom_api::LoadSink for RendererLoadSink {
                 .post_fetch_failed(self.local_root, request.id);
             return None;
         }
-        let mut resource = crate::loader::fetch_resource_request(request);
+        let Some(mut resource) = crate::loader::fetch_resource_request(request) else {
+            self.scheduler
+                .post_fetch_failed(self.local_root, request.id);
+            return None;
+        };
         resource.load_flags = crate::loader::subresource_load_flags(&resource, origin.cache_mode);
         if self.network_agent.cache_disabled() {
             resource.load_flags = crate::loader::cache_disabled_load_flags(resource.load_flags);
@@ -6746,7 +6795,9 @@ impl dom_api::LoadSink for RendererLoadSink {
         if fetch_of_revoked_blob(&self.blob_urls, loader, request) {
             return dom_api::SyncXhrOutcome::NetworkError;
         }
-        let mut resource = crate::loader::fetch_resource_request(request);
+        let Some(mut resource) = crate::loader::fetch_resource_request(request) else {
+            return dom_api::SyncXhrOutcome::NetworkError;
+        };
         resource.load_flags = crate::loader::subresource_load_flags(&resource, origin.cache_mode);
         if self.network_agent.cache_disabled() {
             resource.load_flags = crate::loader::cache_disabled_load_flags(resource.load_flags);
@@ -6842,7 +6893,9 @@ impl dom_api::LoadSink for RendererLoadSink {
         // From no document, no origin: the browser takes no request
         // without one.
         let request_origin = request_origin?;
-        let mut request = ResourceRequest::new(url, RequestDestination::Image);
+        let Ok(mut request) = ResourceRequest::try_new(url, RequestDestination::Image) else {
+            return None;
+        };
         request.initiator = Some(request_origin.to_owned());
         request.referrer = origin.referrer.clone();
         request.referrer_policy = origin.referrer_policy;
@@ -6880,7 +6933,13 @@ impl dom_api::LoadSink for RendererLoadSink {
             return Some(request_id);
         }
         let request_origin = request_origin?;
-        let mut request = ResourceRequest::new(&script.url, RequestDestination::Script);
+        let Ok(mut request) = ResourceRequest::try_new(&script.url, RequestDestination::Script)
+        else {
+            self.request_urls
+                .sent_by_sink(request_id, self.local_root, false);
+            self.scheduler.post_request_failed(request_id, "");
+            return Some(request_id);
+        };
         request.initiator = Some(request_origin.to_owned());
         request.referrer = origin.referrer.clone();
         request.referrer_policy = origin.referrer_policy;
@@ -6904,7 +6963,9 @@ impl dom_api::LoadSink for RendererLoadSink {
         origin: &dom_api::FetchOrigin,
     ) -> Option<u64> {
         let request_origin = request_origin?;
-        let mut request = ResourceRequest::new(url, RequestDestination::Style);
+        let Ok(mut request) = ResourceRequest::try_new(url, RequestDestination::Style) else {
+            return None;
+        };
         request.initiator = Some(request_origin.to_owned());
         request.referrer = origin.referrer.clone();
         request.referrer_policy = origin.referrer_policy;
@@ -7011,7 +7072,7 @@ impl dom_api::StorageHost for RendererStorageHost {
             area: change.area,
             change: mutation,
             source: change.source,
-            url: change.url,
+            url: protocol::BoundedUrl::try_new(change.url).unwrap_or_default(),
         });
     }
 }
@@ -7054,12 +7115,25 @@ pub(super) struct RendererCookieHost {
     pub(super) scheduler: std::sync::Arc<crate::task_queue::MainThreadScheduler>,
 }
 
+impl RendererCookieHost {
+    /// Strips `#fragment` (which cookies never consult per RFC 6265 §5.1.4)
+    /// before enforcing [`protocol::MAX_URL_BYTES`], so a document carrying an
+    /// oversized `location.hash` can still read and write `document.cookie`.
+    fn bounded_cookie_url(url: &str) -> Option<protocol::BoundedUrl> {
+        let without_fragment = url.split('#').next().unwrap_or(url);
+        protocol::BoundedUrl::try_new(without_fragment).ok()
+    }
+}
+
 impl dom_api::CookieHost for RendererCookieHost {
     fn cookies(&self, loader: u64, url: &str) -> String {
+        let Some(url) = Self::bounded_cookie_url(url) else {
+            return String::new();
+        };
         let reply = self.scheduler.sync_call(|request_id| {
             self.to_browser.send(RendererHostMsg::GetCookies {
                 loader,
-                url: url.to_owned(),
+                url,
                 request_id,
             })
         });
@@ -7071,22 +7145,28 @@ impl dom_api::CookieHost for RendererCookieHost {
     }
 
     fn set_cookie(&self, loader: u64, url: &str, line: &str) {
+        let Some(url) = Self::bounded_cookie_url(url) else {
+            return;
+        };
         #[expect(
             clippy::let_underscore_must_use,
             reason = "legacy unhandled send result"
         )]
         let _ = self.to_browser.send(RendererHostMsg::SetCookie {
             loader,
-            url: url.to_owned(),
+            url,
             line: line.to_owned(),
         });
     }
 
     fn cookies_enabled(&self, loader: u64, url: &str) -> bool {
+        let Some(url) = Self::bounded_cookie_url(url) else {
+            return false;
+        };
         let reply = self.scheduler.sync_call(|request_id| {
             self.to_browser.send(RendererHostMsg::CookiesEnabled {
                 loader,
-                url: url.to_owned(),
+                url,
                 request_id,
             })
         });
@@ -7561,5 +7641,39 @@ mod tests {
         assert!(fonts.fallback(*b"Latn").is_empty());
         assert!(fonts.files(&[0]).iter().all(Option::is_none));
         assert!(fonts.unique_name("Ahem").is_none());
+    }
+
+    /// `RendererCookieHost` strips `#fragment` before enforcing
+    /// `protocol::MAX_URL_BYTES`, so a page carrying an oversized
+    /// `location.hash` still reads and writes cookies while an oversized
+    /// non-fragment URL fails locally without sending sync IPC.
+    #[test]
+    fn cookie_url_strips_fragment_before_enforcing_max_url_bytes() {
+        let with_huge_hash = format!(
+            "https://a.example/path?q=1#{}",
+            "a".repeat(protocol::MAX_URL_BYTES + 1024)
+        );
+        assert_eq!(
+            RendererCookieHost::bounded_cookie_url(&with_huge_hash).as_deref(),
+            Some("https://a.example/path?q=1")
+        );
+
+        let prefix = "https://a.example/";
+        let exact_path = format!(
+            "{prefix}{}",
+            "a".repeat(protocol::MAX_URL_BYTES - prefix.len())
+        );
+        assert_eq!(
+            RendererCookieHost::bounded_cookie_url(&exact_path)
+                .as_deref()
+                .map(str::len),
+            Some(protocol::MAX_URL_BYTES)
+        );
+
+        let over_path = format!(
+            "{prefix}{}",
+            "a".repeat(protocol::MAX_URL_BYTES - prefix.len() + 1)
+        );
+        assert!(RendererCookieHost::bounded_cookie_url(&over_path).is_none());
     }
 }

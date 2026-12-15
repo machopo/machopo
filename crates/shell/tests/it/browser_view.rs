@@ -1932,7 +1932,7 @@ fn links_open_tabs_where_the_click_says() {
     let mut first = None;
     window.until(|msg| match msg {
         RendererHostMsg::OpenUrl { url, .. } => {
-            first = Some(url.clone());
+            first = Some(url.as_str().to_owned());
             true
         }
         _ => false,
@@ -2838,7 +2838,7 @@ fn popup_blocker_indicator_bubble_reopen_permission_and_pixels() {
         &RendererHostMsg::CreateNewWindow {
             request_id: 99,
             opener,
-            url: server.url("/p3"),
+            url: protocol::BoundedUrl::try_new(server.url("/p3")).unwrap(),
             name: String::new(),
             user_gesture: false,
             noopener: true,
@@ -3018,7 +3018,7 @@ fn popup_blocker_bubble_close_triggers_and_floating_sidebar_and_opaque() {
         tab0,
         &RendererHostMsg::DidCommitSameDocumentNavigation {
             frame: root_tok,
-            url: server.url("/#frag"),
+            url: protocol::BoundedUrl::try_new(server.url("/#frag")).unwrap(),
             replace: false,
             state: None,
             blobs: Vec::new(),
@@ -3725,5 +3725,78 @@ fn mouse_pointer_and_wheel_screen_coords_include_window_and_chrome_offset() {
     let expected_sy = 90.0 + TOP + 60.0;
     let pair = format!("200,60,{expected_sx},{expected_sy}");
     window.until_out(TabId(0), &format!("150,90|{pair}|{pair}|{pair}"));
+    window.close();
+}
+
+/// Long URLs above 32 KiB are truncated in the omnibox (32 KiB UTF-16) and
+/// empty-title tab fallback (4,096 UTF-16), while pressing Enter without
+/// modifying the truncated omnibox navigates to the full `visible_url` and
+/// editing the text navigates to the edited URL instead.
+#[test]
+fn long_url_ui_truncation_and_unmodified_enter_navigates_full_url() {
+    let long_target = format!("/page?q={}", "a".repeat(40_000));
+    let server = TestServer::start(HashMap::from([
+        (
+            long_target.clone(),
+            Route::ok("text/html", "<!doctype html><p>long</p>"),
+        ),
+        (
+            "/edited".to_owned(),
+            Route::ok("text/html", "<!doctype html><title>edited</title>"),
+        ),
+    ]))
+    .expect("test server starts");
+    let full_url = server.url(&long_target);
+    assert!(full_url.len() > shell::omnibox::MAX_URL_DISPLAY_CHARS);
+
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    window.load(&full_url);
+
+    // Browser keeps full visible_url while omnibox and empty-title tab title are truncated.
+    assert_eq!(
+        window.view.web_contents().visible_url(),
+        Some(full_url.as_str())
+    );
+    let shown_url = shell::omnibox::display_url(&full_url);
+    assert_eq!(window.view.omnibox().text(), shown_url);
+    assert_eq!(
+        window.view.omnibox().text().len(),
+        shell::omnibox::MAX_URL_DISPLAY_CHARS
+    );
+    assert_eq!(window.view.title().len(), 4096);
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.target == long_target)
+            .count(),
+        1
+    );
+
+    // Focus omnibox and press Enter without editing: reloads the FULL URL, not the 32 KiB prefix.
+    window.shortcut("l");
+    window.key(NamedKey::Enter);
+    window.until(|msg| matches!(msg, RendererHostMsg::DidFinishLoad { .. }));
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.target == long_target)
+            .count(),
+        2,
+        "unmodified Enter on a truncated omnibox URL must navigate to the full visible_url"
+    );
+
+    // Editing the omnibox text navigates to the edited URL.
+    let edited_url = server.url("/edited");
+    window.shortcut("l");
+    window.type_text(&edited_url);
+    window.key(NamedKey::Enter);
+    window.until(|msg| matches!(msg, RendererHostMsg::UpdateTitle(t) if t == "edited"));
+    assert_eq!(
+        window.view.web_contents().visible_url(),
+        Some(edited_url.as_str())
+    );
+
     window.close();
 }

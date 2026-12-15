@@ -1672,7 +1672,8 @@ impl AutomationSession {
                     .contents(tab)
                     .and_then(|contents| contents.frame_tree().devtools_token_of_local(*frame))
                 {
-                    self.committed.insert((tab, devtools_frame), url.clone());
+                    self.committed
+                        .insert((tab, devtools_frame), url.as_str().to_owned());
                     self.browser_logs.remove(&(tab, devtools_frame.to_string()));
                 }
             }
@@ -1685,16 +1686,27 @@ impl AutomationSession {
                 navigation_id,
                 ..
             } => {
-                let Some(devtools_frame) = browser
-                    .view()
-                    .contents(tab)
-                    .and_then(|contents| contents.frame_tree().devtools_token_of_local(*frame))
+                let Some((devtools_frame, kept_url)) =
+                    browser.view().contents(tab).and_then(|contents| {
+                        let tree = contents.frame_tree();
+                        let node = tree.node_of_local(*frame)?;
+                        let devtools = tree.devtools_token(node)?;
+                        let kept = tree.url(node).map(str::to_owned);
+                        Some((devtools, kept))
+                    })
                 else {
                     return;
                 };
+                // Oversized same-document URLs arrive as `BLOCKED_URL`; report
+                // the URL the browser kept on the frame tree instead.
+                let effective_url = if url.as_str() == protocol::BLOCKED_URL {
+                    kept_url.unwrap_or_else(|| url.as_str().to_owned())
+                } else {
+                    url.as_str().to_owned()
+                };
                 let before = self
                     .committed
-                    .insert((tab, devtools_frame), url.clone())
+                    .insert((tab, devtools_frame), effective_url.clone())
                     .unwrap_or_default();
                 // Whichever frame's (the browser's for a child frame too;
                 // Chrome's renderer tells it).
@@ -1702,7 +1714,7 @@ impl AutomationSession {
                 let navigation_type = if navigation_id.is_some() {
                     // Back or forward between the document's entries.
                     "other"
-                } else if without_fragment(&before) == without_fragment(url) {
+                } else if without_fragment(&before) == without_fragment(&effective_url) {
                     "fragment"
                 } else {
                     "historyApi"
@@ -1712,7 +1724,7 @@ impl AutomationSession {
                     |attached| attached.page,
                     EventKind::NavigatedWithinDocument {
                         frame_id,
-                        url: url.clone(),
+                        url: effective_url,
                         navigation_type: navigation_type.into(),
                     },
                 );
@@ -2073,7 +2085,13 @@ impl AutomationSession {
                         .and_then(|initiator| serde_json::from_str::<Value>(initiator).ok())
                         .unwrap_or_else(|| json!({ "type": "other" }));
                     let request =
-                        ResourceRequest::new(started.url.clone(), RequestDestination::Iframe);
+                        ResourceRequest::try_new(started.url.clone(), RequestDestination::Iframe)
+                            .unwrap_or_else(|_| {
+                                ResourceRequest::new(
+                                    protocol::blocked_url(),
+                                    RequestDestination::Iframe,
+                                )
+                            });
                     self.to_network(
                         tab,
                         "Network.requestWillBeSent",
@@ -2101,10 +2119,13 @@ impl AutomationSession {
             } => {
                 let frame_id = devtools_frame.to_string();
                 let request = {
-                    let mut request = ResourceRequest::new(
+                    let mut request = ResourceRequest::try_new(
                         redirect.new_url.clone(),
                         RequestDestination::Document,
-                    );
+                    )
+                    .unwrap_or_else(|_| {
+                        ResourceRequest::new(protocol::blocked_url(), RequestDestination::Document)
+                    });
                     request.method.clone_from(&redirect.new_method);
                     request
                 };
@@ -2435,7 +2456,14 @@ impl AutomationSession {
                 // Its request (`NetworkHandler::NavigationRequestWillBeSent`);
                 // the browser's own pages make none.
                 if !url.starts_with("about:") {
-                    let request = ResourceRequest::new(url.clone(), RequestDestination::Document);
+                    let request =
+                        ResourceRequest::try_new(url.clone(), RequestDestination::Document)
+                            .unwrap_or_else(|_| {
+                                ResourceRequest::new(
+                                    protocol::blocked_url(),
+                                    RequestDestination::Document,
+                                )
+                            });
                     self.to_network(
                         tab,
                         "Network.requestWillBeSent",

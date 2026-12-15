@@ -171,7 +171,7 @@ impl FakeRenderer {
                     ..
                 } if *frame == main => Some(Committed {
                     frame: *frame,
-                    url: url.clone(),
+                    url: url.as_str().to_owned(),
                     loader: *loader,
                     navigation_id: *navigation_id,
                 }),
@@ -183,7 +183,7 @@ impl FakeRenderer {
         self.send(RendererHostMsg::DidCommitNavigation {
             frame: committed.frame,
             navigation_id: committed.navigation_id,
-            url: committed.url.clone(),
+            url: protocol::BoundedUrl::try_new(&committed.url).unwrap(),
         });
         Some(committed)
     }

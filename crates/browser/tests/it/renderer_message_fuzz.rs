@@ -129,7 +129,7 @@ fn an_inputs_messages_reach_the_tab() {
     // browser never gave.
     let cookie = RendererHostMsg::SetCookie {
         loader: 999,
-        url: "https://example.test/".into(),
+        url: protocol::BoundedUrl::try_new("https://example.test/").unwrap(),
         line: "a=b".into(),
     };
     assert_eq!(

@@ -973,8 +973,7 @@ pub enum RendererMsg {
         begin_id: Option<u64>,
         /// The final URL, after redirects; a failed navigation's URL, for
         /// an error page.
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
         /// The document is the browser's error page for `url`: it commits
         /// at `ERROR_PAGE_URL` (an opaque origin, so that no other document
         /// may read why the load failed), and tells the browser of `url`.
@@ -1125,8 +1124,7 @@ pub enum RendererMsg {
         /// (`RendererHostMsg::RequestFailed`).
         browser_request_id: u64,
         document: u64,
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
         #[wire_len(legacy_unbounded)]
         history: HistoryEntryParams,
     },
@@ -1397,8 +1395,7 @@ pub enum RendererMsg {
         #[wire_len(legacy_unbounded)]
         old_value: Option<String>,
         changed: bool,
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
         source: Option<u64>,
     },
     /// The browser refused this renderer's change to the `localStorage`
@@ -1782,8 +1779,7 @@ pub enum BeginNavigationKind {
     /// current one's place in the session history if `replace`
     /// (`location.replace`; Chromium's `should_replace_current_entry`).
     To {
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
         replace: bool,
         /// Optional HTTP(S) `POST` body from HTML form submission.
         #[wire_len(legacy_unbounded)]
@@ -1921,12 +1917,11 @@ pub enum RendererHostMsg {
     /// browser's navigation `navigation_id` (`CommitNavigation`'s), at
     /// `url` (a failed one's, for an error page), or of its own
     /// (`RENDERER_COMMIT`).
-    /// @boundary size=legacy-unbounded; reply=for RendererMsg::CommitNavigation; retain=frame-tree; auth=frame-owner
+    /// @boundary size=bounded(2MiB); reply=for RendererMsg::CommitNavigation; retain=frame-tree; auth=frame-owner
     DidCommitNavigation {
         frame: crate::LocalFrameToken,
         navigation_id: u64,
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
     },
     /// `DidCommitSameDocumentNavigation`: the document frame `frame` shows
     /// navigated within itself, without loading anything (to a fragment: a
@@ -1942,8 +1937,7 @@ pub enum RendererHostMsg {
     /// @boundary size=legacy-unbounded; retain=session-history; auth=frame-owner
     DidCommitSameDocumentNavigation {
         frame: crate::LocalFrameToken,
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
         replace: bool,
         #[wire_len(legacy_unbounded)]
         state: Option<BigBuffer>,
@@ -1961,11 +1955,10 @@ pub enum RendererHostMsg {
     /// opened it); the session history's current entry takes it. What the
     /// frame's documents asked the browser to load and hasn't committed
     /// stops, as the user's stop does.
-    /// @boundary size=legacy-unbounded; retain=session-history; auth=frame-owner
+    /// @boundary size=bounded(2MiB); retain=session-history; auth=frame-owner
     DidOpenDocumentInputStream {
         frame: crate::LocalFrameToken,
-        #[wire_len(legacy_unbounded)]
-        url: Option<String>,
+        url: Option<crate::BoundedUrl>,
     },
     /// The renderer shows another document than the one the browser's
     /// `CommitSameDocumentNavigation` was for: the browser loads the entry
@@ -2127,11 +2120,10 @@ pub enum RendererHostMsg {
     /// `FrameHost::CreateNewWindow`), which a frame sandboxed without
     /// `allow-popups` may not and whose sandbox goes to it; else one the
     /// user's keys asked for, of no sandbox.
-    /// @boundary size=legacy-unbounded; auth=frame-owner
+    /// @boundary size=bounded(2MiB); auth=frame-owner
     OpenUrl {
         initiator: crate::LocalFrameToken,
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
         disposition: WindowOpenDisposition,
         new_window: bool,
         /// Whether the initiating frame's window had transient user activation
@@ -2160,8 +2152,7 @@ pub enum RendererHostMsg {
     CreateNewWindow {
         request_id: u64,
         opener: crate::LocalFrameToken,
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
         #[wire_len(legacy_unbounded)]
         name: String,
         user_gesture: bool,
@@ -2474,8 +2465,7 @@ pub enum RendererHostMsg {
     ConnectSharedWorker {
         loader: u64,
         client_id: u64,
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
         #[wire_len(legacy_unbounded)]
         name: String,
         module: bool,
@@ -2512,8 +2502,7 @@ pub enum RendererHostMsg {
     RegisterBlobUrl {
         worker: Option<crate::WorkerToken>,
         loader: u64,
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
         #[wire_len(legacy_unbounded)]
         mime_type: String,
         #[wire_len(legacy_unbounded)]
@@ -2538,11 +2527,10 @@ pub enum RendererHostMsg {
     /// the loader's trusted params. Answered with `Cookies` of the same
     /// `request_id`, which the main thread waits for. Handled on the IO
     /// thread: `url` of another origin than the loader's is a bad message.
-    /// @boundary size=legacy-unbounded; reply=RendererMsg::Cookies (sync); auth=loader-origin
+    /// @boundary size=bounded(2MiB); reply=RendererMsg::Cookies (sync); auth=loader-origin
     GetCookies {
         loader: u64,
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
         request_id: u64,
     },
     /// `document.cookie`'s setter (`SetCookieFromString`): `line` set as
@@ -2551,19 +2539,17 @@ pub enum RendererHostMsg {
     /// @boundary size=legacy-unbounded; retain=cookie-jar; auth=loader-origin
     SetCookie {
         loader: u64,
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
         #[wire_len(legacy_unbounded)]
         line: String,
     },
     /// `navigator.cookieEnabled` (`CookiesEnabledFor`): whether the cookie
     /// policy lets the document at `url` have unpartitioned cookies,
     /// through `loader`, as `GetCookies`. Answered with `CookiesEnabled`.
-    /// @boundary size=legacy-unbounded; reply=RendererMsg::CookiesEnabled (sync); auth=loader-origin
+    /// @boundary size=bounded(2MiB); reply=RendererMsg::CookiesEnabled (sync); auth=loader-origin
     CookiesEnabled {
         loader: u64,
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
         request_id: u64,
     },
     /// The faces of the system's font family `family` (a number of the
@@ -2614,8 +2600,7 @@ pub enum RendererHostMsg {
         #[wire_len(legacy_unbounded)]
         change: StorageChange,
         source: u64,
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
     },
     /// The renderer has none of its areas any more (its DOM replaced by
     /// another engine's): the next `OpenLocalStorage` of a frame gives the
@@ -2648,25 +2633,23 @@ pub enum RendererHostMsg {
     /// `worker`, if a worker asked), no longer stands for its blob. Sent
     /// after the loads asked for before it. Handled on the IO thread and
     /// forwarded to the UI thread to forget the URL for future navigations.
-    /// @boundary size=legacy-unbounded; auth=loader-origin
+    /// @boundary size=bounded(2MiB); auth=loader-origin
     RevokeBlobUrl {
         worker: Option<crate::WorkerToken>,
         loader: u64,
-        #[wire_len(legacy_unbounded)]
-        url: String,
+        url: crate::BoundedUrl,
     },
     /// `DidFinishLoad`: the document and every subresource it asked for
     /// have loaded or failed, `load` dispatched. Sent after the task that
     /// ended the load, whatever is drawn (Chromium's, which no frame
     /// waits for): a tab hidden meanwhile draws none. Who needs the pixels
     /// asks for a frame (`RequestVisualState`).
-    /// @boundary size=legacy-unbounded; auth=renderer-scope
+    /// @boundary size=bounded(256KiB); auth=renderer-scope
     DidFinishLoad {
         navigation_id: u64,
         /// The subresources that failed (URLs, or the `href` / `src` as
         /// written when it didn't resolve). For logs and tests.
-        #[wire_len(legacy_unbounded)]
-        failed_subresources: Vec<String>,
+        failed_subresources: crate::FailedSubresourceList,
         /// With `RendererFlags::web_tests`: the root element still has the
         /// `reftest-wait` class, so the test isn't ready yet;
         /// `ReftestWaitEnded` follows once script removes it.

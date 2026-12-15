@@ -352,6 +352,18 @@ impl<const MAX_BYTES: usize> AsRef<str> for BoundedString<MAX_BYTES> {
     }
 }
 
+impl<const MAX_BYTES: usize> std::borrow::Borrow<str> for BoundedString<MAX_BYTES> {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<const MAX_BYTES: usize> From<BoundedString<MAX_BYTES>> for String {
+    fn from(value: BoundedString<MAX_BYTES>) -> Self {
+        value.0
+    }
+}
+
 impl<const MAX_BYTES: usize> fmt::Display for BoundedString<MAX_BYTES> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -366,6 +378,12 @@ impl<const MAX_BYTES: usize> PartialEq<str> for BoundedString<MAX_BYTES> {
 
 impl<const MAX_BYTES: usize> PartialEq<&str> for BoundedString<MAX_BYTES> {
     fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl<const MAX_BYTES: usize> PartialEq<String> for BoundedString<MAX_BYTES> {
+    fn eq(&self, other: &String) -> bool {
         self.0 == *other
     }
 }
@@ -402,6 +420,99 @@ impl<'de, const MAX_BYTES: usize> Deserialize<'de> for BoundedString<MAX_BYTES> 
 
 impl<const MAX_BYTES: usize> MaxWireLen for BoundedString<MAX_BYTES> {
     const MAX_WIRE_LEN: usize = checked_add(varint_max_len(MAX_BYTES), MAX_BYTES);
+}
+
+/// Maximum UTF-8 byte length of a URL crossing the process boundary
+/// (Chromium's `url::kMaxURLChars`, 2 MiB).
+pub const MAX_URL_BYTES: usize = 2 << 20;
+
+/// Sentinel reported to the browser when a same-document URL update exceeds
+/// [`MAX_URL_BYTES`] (Chromium's `content::kBlockedURL`). The browser keeps
+/// the frame's existing URL without ending the renderer.
+pub const BLOCKED_URL: &str = "about:blank#blocked";
+
+/// Cross-process URL string capped at [`MAX_URL_BYTES`] UTF-8 bytes.
+pub type BoundedUrl = BoundedString<MAX_URL_BYTES>;
+
+/// Maximum number of failed subresource URLs reported in `DidFinishLoad`
+/// (diagnostic logs and tests).
+pub const MAX_FAILED_SUBRESOURCES: usize = 64;
+
+/// Maximum UTF-8 byte length of one failed subresource URL reported in
+/// `DidFinishLoad`.
+pub const MAX_FAILED_SUBRESOURCE_URL_BYTES: usize = 4096;
+
+/// Bounded list of failed subresource URLs reported in `DidFinishLoad`.
+pub type FailedSubresourceList =
+    BoundedVec<BoundedString<MAX_FAILED_SUBRESOURCE_URL_BYTES>, MAX_FAILED_SUBRESOURCES>;
+
+/// Returns [`BLOCKED_URL`] as a [`BoundedUrl`].
+pub fn blocked_url() -> BoundedUrl {
+    const _: () = assert!(BLOCKED_URL.len() <= MAX_URL_BYTES);
+    BoundedUrl::try_new(BLOCKED_URL).unwrap_or_else(|_| BoundedUrl::new())
+}
+
+/// Packs a same-document URL update for IPC: URLs within [`MAX_URL_BYTES`] are
+/// sent verbatim; oversized URLs are replaced with [`BLOCKED_URL`] so the
+/// browser preserves the frame's existing URL without killing the renderer.
+pub fn bounded_same_document_url(url: &str) -> BoundedUrl {
+    BoundedUrl::try_new(url).unwrap_or_else(|_| blocked_url())
+}
+
+/// Truncates `s` to at most `max_bytes` UTF-8 bytes without splitting a
+/// Unicode scalar value.
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let end = s.floor_char_boundary(max_bytes);
+    s.get(..end).unwrap_or("")
+}
+
+/// Truncates `s` to at most `max_units` UTF-16 code units without splitting a
+/// Unicode scalar value (matching Chromium's UTF-16 display/title limits).
+pub fn truncate_utf16_units(s: &str, max_units: usize) -> &str {
+    let mut units = 0usize;
+    for (byte_index, ch) in s.char_indices() {
+        let next = units.saturating_add(ch.len_utf16());
+        if next > max_units {
+            return s.get(..byte_index).unwrap_or("");
+        }
+        units = next;
+    }
+    s
+}
+
+/// Returns whether `s` has at most `max_units` UTF-16 code units.
+pub fn utf16_len_within(s: &str, max_units: usize) -> bool {
+    let mut units = 0usize;
+    for ch in s.chars() {
+        units = units.saturating_add(ch.len_utf16());
+        if units > max_units {
+            return false;
+        }
+    }
+    true
+}
+
+/// Packs diagnostic failed-subresource URLs into [`FailedSubresourceList`],
+/// keeping at most [`MAX_FAILED_SUBRESOURCES`] entries and truncating each
+/// entry to [`MAX_FAILED_SUBRESOURCE_URL_BYTES`].
+pub fn bounded_failed_subresources<I, S>(urls: I) -> FailedSubresourceList
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = FailedSubresourceList::new();
+    for url in urls.into_iter().take(MAX_FAILED_SUBRESOURCES) {
+        let capped = truncate_utf8_bytes(url.as_ref(), MAX_FAILED_SUBRESOURCE_URL_BYTES);
+        if let Ok(item) = BoundedString::try_new(capped)
+            && out.try_push(item).is_err()
+        {
+            break;
+        }
+    }
+    out
 }
 
 /// Vector whose element count is at most `MAX_LEN` on both construction and
@@ -1182,5 +1293,41 @@ mod tests {
             deep_packed.decode(),
             Err(ipc::core::frame::BadMessage::TooDeep)
         );
+    }
+
+    #[test]
+    fn url_and_utf16_truncation_helpers_respect_exact_boundaries() {
+        // BoundedUrl boundary: MAX_URL_BYTES fits; MAX_URL_BYTES + 1 falls back to BLOCKED_URL.
+        let at_limit = "a".repeat(MAX_URL_BYTES);
+        assert_eq!(bounded_same_document_url(&at_limit).as_str(), at_limit);
+        let over_limit = "a".repeat(MAX_URL_BYTES + 1);
+        assert_eq!(bounded_same_document_url(&over_limit).as_str(), BLOCKED_URL);
+        assert_eq!(blocked_url().as_str(), BLOCKED_URL);
+
+        // UTF-8 truncation never splits multibyte characters (3-byte CJK, 4-byte emoji).
+        assert_eq!(truncate_utf8_bytes("ab中😀", 4), "ab");
+        assert_eq!(truncate_utf8_bytes("ab中😀", 5), "ab中");
+        assert_eq!(truncate_utf8_bytes("ab中😀", 8), "ab中");
+        assert_eq!(truncate_utf8_bytes("ab中😀", 9), "ab中😀");
+
+        // UTF-16 truncation counts non-BMP emoji as 2 code units and never splits a surrogate pair.
+        assert_eq!(truncate_utf16_units("a😀b", 0), "");
+        assert_eq!(truncate_utf16_units("a😀b", 1), "a");
+        assert_eq!(truncate_utf16_units("a😀b", 2), "a");
+        assert_eq!(truncate_utf16_units("a😀b", 3), "a😀");
+        assert_eq!(truncate_utf16_units("a😀b", 4), "a😀b");
+        assert!(utf16_len_within("a😀b", 4));
+        assert!(!utf16_len_within("a😀b", 3));
+        assert!(utf16_len_within("a😀", 3));
+        assert!(!utf16_len_within("a😀", 2));
+
+        // FailedSubresourceList caps count at 64 and entry length at 4096 bytes.
+        let long = "x".repeat(MAX_FAILED_SUBRESOURCE_URL_BYTES + 50);
+        let many: Vec<&str> =
+            std::iter::repeat_n(long.as_str(), MAX_FAILED_SUBRESOURCES + 5).collect();
+        let packed = bounded_failed_subresources(many);
+        assert_eq!(packed.len(), MAX_FAILED_SUBRESOURCES);
+        assert_eq!(packed[0].len(), MAX_FAILED_SUBRESOURCE_URL_BYTES);
+        assert!(encoded_len(&packed) <= FailedSubresourceList::MAX_WIRE_LEN);
     }
 }

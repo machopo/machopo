@@ -10,7 +10,7 @@
 | --- | --- | ---: | ---: | ---: |
 | `RendererMsg` | Browser -> Renderer | 75 | 45 | 33 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 91 | 56 | 36 |
+| `RendererHostMsg` | Renderer -> Browser | 91 | 56 | 29 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 7 |
@@ -122,9 +122,9 @@
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
 | `RendererReady` | `fixed` | — | — | — |
-| `DidCommitNavigation` | `legacy-unbounded` | for RendererMsg::CommitNavigation | frame-tree | frame-owner |
+| `DidCommitNavigation` | `bounded(2MiB)` | for RendererMsg::CommitNavigation | frame-tree | frame-owner |
 | `DidCommitSameDocumentNavigation` | `legacy-unbounded` | — | session-history | frame-owner |
-| `DidOpenDocumentInputStream` | `legacy-unbounded` | — | session-history | frame-owner |
+| `DidOpenDocumentInputStream` | `bounded(2MiB)` | — | session-history | frame-owner |
 | `SameDocumentNavigationFailed` | `fixed` | — | — | — |
 | `GoToEntryAtOffset` | `fixed` | — | — | — |
 | `NavigationCancellationWindowEnded` | `legacy-unbounded` | — | — | renderer-scope |
@@ -142,7 +142,7 @@
 | `UpdateState` | `fixed` | — | — | — |
 | `StopLoading` | `fixed` | — | — | — |
 | `BeginNavigation` | `legacy-unbounded` | RendererMsg::CommitNavigation/NavigationDropped | nav-request | frame-owner |
-| `OpenUrl` | `legacy-unbounded` | — | — | frame-owner |
+| `OpenUrl` | `bounded(2MiB)` | — | — | frame-owner |
 | `CreateNewWindow` | `legacy-unbounded` | RendererMsg::NewWindowCreated (sync) | popup-blocker | frame-owner |
 | `RequestClose` | `fixed` | — | — | — |
 | `RequestFocus` | `fixed` | — | — | — |
@@ -182,9 +182,9 @@
 | `ScriptPaused` | `fixed` | — | — | — |
 | `RegisterBlobUrl` | `legacy-unbounded` | — | blob-registry | loader-origin |
 | `OpenStorageArea` | `fixed` | RendererMsg::StorageAreaOpened (sync) | dom-storage | frame-owner |
-| `GetCookies` | `legacy-unbounded` | RendererMsg::Cookies (sync) | — | loader-origin |
+| `GetCookies` | `bounded(2MiB)` | RendererMsg::Cookies (sync) | — | loader-origin |
 | `SetCookie` | `legacy-unbounded` | — | cookie-jar | loader-origin |
-| `CookiesEnabled` | `legacy-unbounded` | RendererMsg::CookiesEnabled (sync) | — | loader-origin |
+| `CookiesEnabled` | `bounded(2MiB)` | RendererMsg::CookiesEnabled (sync) | — | loader-origin |
 | `GetFontFamily` | `fixed` | RendererMsg::FontFamily (sync) | — | renderer-scope |
 | `GetFontFallback` | `fixed` | RendererMsg::FontFallback (sync) | — | renderer-scope |
 | `GetFontFiles` | `legacy-unbounded` | RendererMsg::FontFiles (sync) | — | renderer-scope |
@@ -195,8 +195,8 @@
 | `Blob` | `legacy-unbounded` | — | — | sub-protocol |
 | `WebSocket` | `legacy-unbounded` | — | — | sub-protocol |
 | `BroadcastChannel` | `legacy-unbounded` | — | — | sub-protocol |
-| `RevokeBlobUrl` | `legacy-unbounded` | — | — | loader-origin |
-| `DidFinishLoad` | `legacy-unbounded` | — | — | renderer-scope |
+| `RevokeBlobUrl` | `bounded(2MiB)` | — | — | loader-origin |
+| `DidFinishLoad` | `bounded(256KiB)` | — | — | renderer-scope |
 | `ReftestWaitEnded` | `fixed` | — | — | — |
 | `TestharnessResults` | `legacy-unbounded` | — | — | web-tests-only |
 | `HitTestResult` | `fixed` | for RendererMsg::HitTestAt | — | renderer-scope |

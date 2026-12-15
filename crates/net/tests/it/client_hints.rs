@@ -62,7 +62,7 @@ fn fetch_with(
 }
 
 fn nav_request(url: String) -> ResourceRequest {
-    let mut req = ResourceRequest::new(url, RequestDestination::Document);
+    let mut req = ResourceRequest::try_new(url, RequestDestination::Document).unwrap();
     req.mode = RequestMode::Navigate;
     req.trusted = Some(TrustedParams {
         is_main_frame_navigation: true,
@@ -144,10 +144,11 @@ fn author_accept_language_preserved_and_cors_preflight_excludes_hints_and_langua
     ));
 
     // Simple cross-origin CORS GET with no custom headers must NOT trigger a preflight.
-    let mut simple = ResourceRequest::new(
+    let mut simple = ResourceRequest::try_new(
         server.url_for_host("b.localhost", "/api"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     simple.mode = RequestMode::Cors;
     simple.credentials = CredentialsMode::Omit;
     simple.initiator = Some(origin.ascii_serialization());
@@ -166,10 +167,11 @@ fn author_accept_language_preserved_and_cors_preflight_excludes_hints_and_langua
     );
 
     // Preflighted CORS PUT with explicit author `Accept-Language: fr-FR`.
-    let mut custom = ResourceRequest::new(
+    let mut custom = ResourceRequest::try_new(
         server.url_for_host("b.localhost", "/api"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     custom.method = "PUT".to_owned();
     custom.mode = RequestMode::Cors;
     custom.credentials = CredentialsMode::Omit;
@@ -238,10 +240,11 @@ fn accept_ch_persists_only_from_main_frame_non_204_and_clears_on_empty() {
         .origin();
 
     // Subresource Accept-CH is ignored.
-    let mut sub = ResourceRequest::new(
+    let mut sub = ResourceRequest::try_new(
         server.url_for_host("a.localhost", "/subresource-optin"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     sub.initiator = Some(a_origin.ascii_serialization());
     assert!(fetch_with(&network, sub, ClientHintContext::default()).is_ok());
 
@@ -376,10 +379,11 @@ fn cross_origin_delegation_and_redirect_recomputation() {
         parse_header_value("ch-ua-platform-version=*, ch-ua=()", &a),
         a.clone(),
     ));
-    let mut sub = ResourceRequest::new(
+    let mut sub = ResourceRequest::try_new(
         server.url_for_host("b.localhost", "/sub"),
         RequestDestination::Empty,
-    );
+    )
+    .unwrap();
     sub.initiator = Some(a.ascii_serialization());
     assert!(
         fetch_with(
@@ -409,10 +413,11 @@ fn cross_origin_delegation_and_redirect_recomputation() {
         a.clone(),
     ));
     let container = parse_allow_attribute("ch-ua-arch", &a, Some(&b));
-    let mut child_nav = ResourceRequest::new(
+    let mut child_nav = ResourceRequest::try_new(
         server.url_for_host("b.localhost", "/bounce"),
         RequestDestination::Iframe,
-    );
+    )
+    .unwrap();
     child_nav.mode = RequestMode::Navigate;
     child_nav.trusted = Some(TrustedParams {
         is_main_frame_navigation: false,
@@ -471,7 +476,8 @@ fn http_cache_vary_respects_accept_language_and_client_hints() {
     };
 
     let lang_req = || {
-        let mut req = ResourceRequest::new(server.url("/lang"), RequestDestination::Empty);
+        let mut req =
+            ResourceRequest::try_new(server.url("/lang"), RequestDestination::Empty).unwrap();
         req.trusted = Some(TrustedParams {
             top_frame_site: Some("http://127.0.0.1".to_owned()),
             frame_site: Some("http://127.0.0.1".to_owned()),

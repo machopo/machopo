@@ -924,7 +924,7 @@ fn drive_with_partition(
                         failed_subresources: failed,
                         reftest_wait,
                     } if is_main => {
-                        failed_subresources = failed;
+                        failed_subresources = failed.into_iter().map(String::from).collect();
                         if reftest_wait {
                             reftest_waiting =
                                 Some((0, crate::automation::deadline(reftest_wait_timeout)));

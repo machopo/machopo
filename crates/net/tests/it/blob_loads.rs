@@ -61,7 +61,7 @@ fn load(content: BlobContent) -> LoadResult {
     let (tx, rx) = unbounded();
     let _handle = crate::whole::fetch_blob(
         &network,
-        &ResourceRequest::new(URL, RequestDestination::Empty),
+        &ResourceRequest::try_new(URL, RequestDestination::Empty).unwrap(),
         &partition(),
         move |result| {
             let _ = tx.send(result);
@@ -124,7 +124,7 @@ fn a_blob_url_loads_for_its_partition_until_it_is_revoked() {
     let other = BlobPartition::StorageKey(site::StorageKey::first_party(
         &url::Url::parse("http://other.test/").unwrap().origin(),
     ));
-    let request = ResourceRequest::new(URL, RequestDestination::Empty);
+    let request = ResourceRequest::try_new(URL, RequestDestination::Empty).unwrap();
     let load = |requester: Option<&BlobPartition>| {
         answered(|done| network.load_blob_url(&request, requester, crate::whole::whole(done)))
     };
@@ -174,7 +174,7 @@ fn a_blob_url_not_there_fails_without_a_response() {
     let (tx, rx) = unbounded();
     let _handle = crate::whole::fetch_blob(
         &network,
-        &ResourceRequest::new(URL, RequestDestination::Empty),
+        &ResourceRequest::try_new(URL, RequestDestination::Empty).unwrap(),
         &partition(),
         move |result| {
             let _ = tx.send(result);

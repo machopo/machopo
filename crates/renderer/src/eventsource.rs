@@ -121,8 +121,15 @@ impl EventSourceManager {
                     );
                     return;
                 };
+                let Ok(mut request) = ResourceRequest::try_new(&url, RequestDestination::Empty)
+                else {
+                    self.push_local_failure(
+                        connection_id,
+                        NetError::new(NetErrorCode::InvalidUrl, "URL exceeds maximum length"),
+                    );
+                    return;
+                };
                 let request_id = (self.next_request_id)();
-                let mut request = ResourceRequest::new(&url, RequestDestination::Empty);
                 request.method = "GET".to_owned();
                 request.mode = RequestMode::Cors;
                 request.credentials = if with_credentials {
@@ -589,5 +596,26 @@ mod tests {
                 client_gone: false,
             }
         ));
+    }
+
+    #[test]
+    fn oversized_url_fails_locally_without_sending_ipc() {
+        let h = Harness::new(None);
+        let mut cmd = connect_cmd(9, Some(7), "");
+        if let EventSourceCommand::Connect { url, .. } = &mut cmd {
+            *url = format!("https://a.test/{}", "a".repeat(protocol::MAX_URL_BYTES));
+        }
+        h.mgr.borrow_mut().handle_command(cmd);
+        assert!(
+            h.rx.try_recv().is_err(),
+            "oversized EventSource URL must not send FetchResource"
+        );
+        let completed = h.mgr.borrow_mut().take_local_completions();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].0, 9);
+        assert_eq!(
+            completed[0].1.error.as_ref().map(|e| e.code),
+            Some(NetErrorCode::InvalidUrl)
+        );
     }
 }

@@ -836,7 +836,8 @@ mod tests {
     fn nothing_is_told_without_a_session() {
         let (agent, from) = agent();
         assert!(!agent.enabled());
-        let request = ResourceRequest::new("https://a.test/i.png", RequestDestination::Image);
+        let request =
+            ResourceRequest::try_new("https://a.test/i.png", RequestDestination::Image).unwrap();
         agent.will_send(1, &request, NetworkResourceKind::Default, frame(), None);
         agent.did_finish(1, &Ok(response("https://a.test/i.png", "image/png", b"x")));
         assert!(sent(&from).is_empty());
@@ -855,7 +856,8 @@ mod tests {
         let (agent, from) = agent();
         agent.handle("s", &command("Network.enable", json!({})));
         sent(&from);
-        let request = ResourceRequest::new("https://a.test/s.css", RequestDestination::Style);
+        let request =
+            ResourceRequest::try_new("https://a.test/s.css", RequestDestination::Style).unwrap();
         let parser = Initiator::Parser {
             url: "https://a.test/".into(),
             line: 1,
@@ -927,7 +929,8 @@ mod tests {
         agent.did_finish(7, &Ok(response("https://a.test/t.css", "text/css", b"")));
         assert!(sent(&from).is_empty());
 
-        let image = ResourceRequest::new("https://a.test/i.png", RequestDestination::Image);
+        let image =
+            ResourceRequest::try_new("https://a.test/i.png", RequestDestination::Image).unwrap();
         agent.will_send(8, &image, NetworkResourceKind::Default, frame(), None);
         agent.did_finish(
             8,
@@ -963,7 +966,8 @@ mod tests {
             &command("Network.enable", json!({ "maxPostDataSize": 10 })),
         );
         sent(&from);
-        let mut post = ResourceRequest::new("https://a.test/post", RequestDestination::Empty);
+        let mut post =
+            ResourceRequest::try_new("https://a.test/post", RequestDestination::Empty).unwrap();
         post.method = "POST".into();
         post.body = Some(b"x=12345".into());
         agent.will_send(1, &post, NetworkResourceKind::Default, frame(), None);
@@ -1153,7 +1157,8 @@ mod tests {
         let (agent, from) = agent();
         agent.handle("s", &command("Network.enable", json!({})));
         sent(&from);
-        let mut ping = ResourceRequest::new("https://a.test/beacon", RequestDestination::Empty);
+        let mut ping =
+            ResourceRequest::try_new("https://a.test/beacon", RequestDestination::Empty).unwrap();
         ping.method = "POST".into();
         ping.keepalive = true;
         agent.will_send(9, &ping, NetworkResourceKind::Ping, frame(), None);

@@ -228,7 +228,7 @@ fn messages_made_reach_what_takes_the_pages_loader() {
     let (_, partition) = shared();
     let page = page();
     let loads = |url: &str| {
-        let request = ResourceRequest::new(url, RequestDestination::Document);
+        let request = ResourceRequest::try_new(url, RequestDestination::Document).unwrap();
         partition.network().read_blob_url(&request, None).is_ok()
     };
     let mut registered = 0;

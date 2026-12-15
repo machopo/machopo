@@ -50,7 +50,7 @@ fn child() {
                 local_root: None,
                 msg: RendererHostMsg::SetCookie {
                     loader: 999,
-                    url: "https://example.test/".into(),
+                    url: protocol::BoundedUrl::try_new("https://example.test/").unwrap(),
                     line: "a=b".into(),
                 },
             };

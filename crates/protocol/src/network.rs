@@ -116,8 +116,7 @@ impl EventSourceRequest {
 /// `network::ResourceRequest`, trimmed to what we use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct ResourceRequest {
-    #[wire_len(legacy_unbounded)]
-    pub url: String,
+    pub url: crate::BoundedUrl,
     /// Normalized (`GET`, `POST`...), a token, not a forbidden method.
     #[wire_len(legacy_unbounded)]
     pub method: String,
@@ -402,9 +401,9 @@ impl CrossOriginEmbedderPolicy {
 impl ResourceRequest {
     /// A `GET` of `url` for `destination`, with no headers of script's, no
     /// initiator and no body, following redirects.
-    pub fn new(url: impl Into<String>, destination: RequestDestination) -> Self {
+    pub fn new(url: crate::BoundedUrl, destination: RequestDestination) -> Self {
         Self {
-            url: url.into(),
+            url,
             method: "GET".to_owned(),
             destination,
             headers: Vec::new(),
@@ -423,6 +422,15 @@ impl ResourceRequest {
             event_source: None,
             trusted: None,
         }
+    }
+
+    /// Fallible constructor accepting an unchecked URL string, rejecting URLs
+    /// past [`crate::MAX_URL_BYTES`].
+    pub fn try_new(
+        url: impl Into<String>,
+        destination: RequestDestination,
+    ) -> Result<Self, crate::TooLong> {
+        Ok(Self::new(crate::BoundedUrl::try_new(url)?, destination))
     }
 
     /// Validates untrusted renderer fields when [`Self::event_source`] is set,
@@ -1098,7 +1106,8 @@ mod post_data_tests {
     fn validates_event_source_request_constraints() {
         let valid = || {
             let mut req =
-                ResourceRequest::new("https://example.test/events", RequestDestination::Empty);
+                ResourceRequest::try_new("https://example.test/events", RequestDestination::Empty)
+                    .unwrap();
             req.mode = RequestMode::Cors;
             req.stream_response = true;
             req.headers = vec![("Accept".to_owned(), "text/event-stream".to_owned())];

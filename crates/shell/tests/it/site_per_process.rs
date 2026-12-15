@@ -412,7 +412,7 @@ fn run_browser_view_oopif_crash_and_shutdown(launcher: RendererLauncher) {
             local_root: Some(child_local),
             msg: RendererHostMsg::DidFinishLoad {
                 navigation_id: 999_999,
-                failed_subresources: Vec::new(),
+                failed_subresources: protocol::FailedSubresourceList::new(),
                 reftest_wait: false,
             },
         },

@@ -1,7 +1,7 @@
 # RFC 0216：頁面的狀態加上限（A2）
 
 - 開始日期：2026-12-15
-- 狀態：👍 已接受：2026-12-15
+- 狀態：🚧 已排程：2026-12-15
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 A2（`roadmap.md` 的「軌道 A：把結果做對（不改資料怎麼走）」）；依賴 K1（[RFC 0204](../0204-process-boundary-checks/README.md)），與 B1（[RFC 0215](../0215-subresource-response-bodies/README.md)）無核心模組衝突可並行
 - 細節：[`details.md`](details.md)（100× 長 URL 放大根因精算、各項目現況程式碼盤點、`legacy_unbounded` 欄位清單，以及 Chromium／Firefox／WebKit 對照）
 
@@ -206,12 +206,14 @@ RFC 0203 的盤點（[details.md](../0203-process-boundary-roadmap/details.md) �
 4. **決定 4（4A）— `<iframe srcdoc>` 採 `BoundedBigBuffer<16 MiB>` 與單分頁 64 MiB 總量**：`DidChangeSrcDoc.srcdoc` 改用 `BoundedBigBuffer<{ 16 << 20 }>`（> 64 KiB 走 shared memory region），送端先檢 16 MiB、Browser 驗 UTF-8（`BadMessageReason::InvalidSrcdoc`）並以 `FrameTree` 64 MiB 總量鎖死多 iframe 堆積，同時消除非 `srcdoc` 導覽冗餘空 `DidChangeSrcDoc`。不選 2 MiB 內聯 `BoundedString`。
 5. **決定 5（5A）— `document.title` 由 renderer 先截 4,096 UTF-16 code units + Browser 判 `InvalidTitle`**：DOM 保留完整標題，renderer 送 `UpdateTitle` 前安全截斷至 4,096 UTF-16 code units 並截斷後去重；線材改為 `BoundedString<12288>`，Browser 驗長不符回 `BadMessageReason::InvalidTitle`。不選沿用 Unicode scalar values 以對齊 Chromium `kMaxTitleChars`。
 6. **決定 6（6A）— `localStorage` 批次依 key 合併、Storage IPC 加界與 `BlockedPopup` 不留 POST body**：`dom_storage.rs` 改採 `{ clear_all_first, changed_values: BTreeMap<String, Option<String>>, due }` 合併且略過 `changed == false` 寫入（維持跨分頁 `storage` 事件廣播）；Storage IPC 10 處欄位改用 `BoundedString<MAX_STORAGE_ENTRY_UTF8_BYTES>` 與 `BoundedUrl`；`BlockedPopup` 一律設 `open_params.post_data = None` 並截斷 `display_url` 至 4,096 UTF-16 code units。不選保留小型 POST body。
+7. **第 1 階段細部決定**：
+   - **`Omnibox` 截斷後未修改按 Enter**：`BrowserView` 收到 `UiMessage::Navigate(typed)` 時，若目前分頁的 `visible_url` 原先被截斷至 32 KiB 且 `typed == display_url(visible_url)`，則對原本完整的 `visible_url` 發起重新導覽，不讓 `Chrome`/`Omnibox` 多存第二份 2 MiB 字串；改過文字才走 `fixup_url`（對齊 Chromium `OmniboxEditModel`）。
+   - **`ShapeContext` scratch 縮容門檻**：設為 `65_536` 個元素（`harfrust::Buffer` 約 2.5 MiB、`word_scratch` 約 1 MiB），超過即於塑形後重建釋放，一般頁面零重配。
+   - **同文件超 2 MiB URL 辨識**：沿用 `about:blank#blocked` 哨兵字串（不新增 `url_omitted` IPC 欄位），Browser 於 frame 目前非 `about:blank` 頁面時保留原 URL 且不殺 renderer（對齊 Chromium `kBlockedURL`）；`RendererCookieHost` 送出前先剝除 `#fragment` 再檢驗 `<= 2 MiB`，讓長 `#hash` 頁面可正常讀寫 `document.cookie`。
 
 ## 待決定
 
-- 各階段實作時確認的細部問題：
-  - 第 1 階段：`Omnibox` 顯示截斷至 32 KiB 時，使用者未修改直接按 Enter 是否應對原本 `<= 2 MiB` 完整 URL 發起重新導覽；`ShapeContext` scratch buffer 縮容門檻的精確值。
-  - 第 2 階段：`DidCommitSameDocumentNavigation` 超過 2 MiB 時以明確 `url_omitted: bool` 欄位或保留 `about:blank#blocked` 哨兵字串分辨。
+- 後續階段實作前確認的細部問題：
   - 第 3 階段：`FrameTree` `srcdoc` 超過單分頁 64 MiB 時，該次 `about:srcdoc` 導覽應 commit 空白文件或錯誤頁。
 
 ## 之後的可能

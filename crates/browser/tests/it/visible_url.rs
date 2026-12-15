@@ -57,7 +57,7 @@ pub(crate) fn committed(web_contents: &mut TestTab, id: u64, url: &str) {
     web_contents.on_renderer_message(&RendererHostMsg::DidCommitNavigation {
         frame: web_contents.frame_tree().root_local_token(),
         navigation_id: id,
-        url: url.into(),
+        url: protocol::BoundedUrl::try_new(url).unwrap(),
     });
 }
 
@@ -78,7 +78,7 @@ pub(crate) fn page_navigates(web_contents: &mut TestTab, begin_id: u64, url: &st
         initiator: main,
         id: begin_id,
         kind: BeginNavigationKind::To {
-            url: url.into(),
+            url: protocol::BoundedUrl::try_new(url).unwrap(),
             replace: false,
             post_data: None,
         },

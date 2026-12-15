@@ -50,7 +50,7 @@ fn begin(main: LocalFrameToken, id: u64, url: &str) -> RendererHostMsg {
         initiator: main,
         id,
         kind: BeginNavigationKind::To {
-            url: url.to_owned(),
+            url: protocol::BoundedUrl::try_new(url).unwrap(),
             replace: false,
             post_data: None,
         },
@@ -139,7 +139,7 @@ fn a_commit_the_renderer_fails_is_taken_back() {
     renderer.send(RendererHostMsg::DidCommitNavigation {
         frame: main,
         navigation_id,
-        url: next,
+        url: protocol::BoundedUrl::try_new(next).unwrap(),
     });
     assert_eq!(renderer.refused, [BadMessageReason::CommitOfNoNavigation]);
     renderer.shutdown();
@@ -192,7 +192,7 @@ fn a_traversal_the_renderer_fails_loads_its_entry() {
     let pushed = format!("{page}#pushed");
     renderer.send(RendererHostMsg::DidCommitSameDocumentNavigation {
         frame: main,
-        url: pushed.clone(),
+        url: protocol::BoundedUrl::try_new(pushed.clone()).unwrap(),
         replace: false,
         state: None,
         blobs: Vec::new(),
@@ -219,7 +219,7 @@ fn a_traversal_the_renderer_fails_loads_its_entry() {
     // Not its number: left.
     renderer.send(RendererHostMsg::DidCommitSameDocumentNavigation {
         frame: main,
-        url: page.clone(),
+        url: protocol::BoundedUrl::try_new(page.clone()).unwrap(),
         replace: false,
         state: None,
         blobs: Vec::new(),

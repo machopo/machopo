@@ -10,13 +10,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use dom_api::FrameId;
-use protocol::LocalFrameToken;
 use protocol::control_channel::BrowserSender;
 use protocol::network::{
     CredentialsMode, LoadFlags, LoadResult, NetError, NetErrorCode, RedirectMode,
     RequestDestination, RequestMode, ResourceRequest,
 };
 use protocol::renderer::{RendererHostMsg, RendererMsg};
+use protocol::{BoundedUrl, LocalFrameToken};
 
 /// What DevTools calls `document`'s loader (`loaderId`): the navigation
 /// that brought it; for one none brought (a child frame's first
@@ -95,7 +95,7 @@ impl RequestUrls {
             request_id,
             RequestRecord {
                 local_root,
-                url: Some(request.url.clone()),
+                url: Some(request.url.as_str().to_owned()),
                 streaming: request.stream_response,
             },
         );
@@ -202,7 +202,7 @@ struct BlobUrlState {
     /// with the next).
     live: HashMap<String, (FrameId, u64)>,
     /// Revoked since the browser last heard, in order (`(loader, url)`).
-    revoked: Vec<(u64, String)>,
+    revoked: Vec<(u64, BoundedUrl)>,
     /// Every `(loader, url)` already queued or sent for revocation so repeated
     /// revokes from the same loader emit a single IPC and an opaque-origin
     /// loader cannot poison another loader's local check.
@@ -226,6 +226,9 @@ impl BlobUrls {
     /// `owner`'s realm made, through its document's `loader`: the browser
     /// hears now, before any load of it.
     pub(crate) fn register(&self, url: &str, owner: FrameId, loader: u64, data: &dom::BlobData) {
+        let Ok(bounded_url) = BoundedUrl::try_new(url) else {
+            return;
+        };
         self.state
             .borrow_mut()
             .live
@@ -237,7 +240,7 @@ impl BlobUrls {
         let _ = self.to_browser.send(RendererHostMsg::RegisterBlobUrl {
             worker: None,
             loader,
-            url: url.to_owned(),
+            url: bounded_url,
             mime_type: data.type_().to_owned(),
             data: crate::blob::to_blob_url_data(data),
         });
@@ -252,6 +255,9 @@ impl BlobUrls {
         if loader == 0 || has_url_fragment(url) {
             return;
         }
+        let Ok(bounded_url) = BoundedUrl::try_new(url) else {
+            return;
+        };
         let mut state = self.state.borrow_mut();
         if state
             .live
@@ -264,7 +270,7 @@ impl BlobUrls {
             if url::Url::parse(url).is_ok_and(|parsed| parsed.origin().is_tuple()) {
                 state.pending_tuple.insert(url.to_owned());
             }
-            state.revoked.push((loader, url.to_owned()));
+            state.revoked.push((loader, bounded_url));
         }
     }
 
@@ -310,7 +316,7 @@ impl BlobUrls {
             let mut state = self.state.borrow_mut();
             let mut i = 0;
             while i < state.revoked.len() {
-                if state.revoked[i].1 == key {
+                if state.revoked[i].1.as_str() == key {
                     matching.push(state.revoked.remove(i));
                 } else {
                     i = i.saturating_add(1);
@@ -352,9 +358,10 @@ impl BlobUrls {
     }
 }
 
-/// The network service's request for a `fetch()`'s.
-pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> ResourceRequest {
-    let mut resource = ResourceRequest::new(&request.url, RequestDestination::Empty);
+/// The network service's request for a `fetch()`'s, or `None` when the URL
+/// exceeds [`protocol::MAX_URL_BYTES`].
+pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> Option<ResourceRequest> {
+    let mut resource = ResourceRequest::try_new(&request.url, RequestDestination::Empty).ok()?;
     resource.method.clone_from(&request.method);
     resource.headers.clone_from(&request.headers);
     resource.initiator = Some(request.initiator.clone());
@@ -395,7 +402,7 @@ pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> ResourceReq
     // `RawResource` with no client read its body. A synchronous XHR clears
     // this flag before sending.
     resource.stream_response = !request.is_beacon;
-    resource
+    Some(resource)
 }
 
 /// The load flags of `request`, a subresource of a document whose load has
@@ -605,8 +612,10 @@ mod tests {
     fn a_failed_load_ends_as_its_kind_does() {
         let urls = RequestUrls::default();
         let root = LocalFrameToken([1; 16]);
-        let image = ResourceRequest::new("https://a.test/i", RequestDestination::Image);
-        let mut fetch = ResourceRequest::new("https://a.test/f", RequestDestination::Empty);
+        let image =
+            ResourceRequest::try_new("https://a.test/i", RequestDestination::Image).unwrap();
+        let mut fetch =
+            ResourceRequest::try_new("https://a.test/f", RequestDestination::Empty).unwrap();
         fetch.stream_response = true;
         urls.sent(1, root, &image);
         urls.sent(2, root, &fetch);
@@ -651,7 +660,8 @@ mod tests {
     fn a_subresource_goes_by_its_documents_load_unless_it_says() {
         use dom::SubresourceCacheMode as Mode;
         let request = |headers: &[(&str, &str)]| {
-            let mut request = ResourceRequest::new("https://a.test/i", RequestDestination::Image);
+            let mut request =
+                ResourceRequest::try_new("https://a.test/i", RequestDestination::Image).unwrap();
             request.headers = headers
                 .iter()
                 .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
@@ -768,7 +778,7 @@ mod tests {
                     url,
                     mime_type,
                     data: protocol::blob::BlobUrlData::Data(bytes),
-                } => (loader, url, mime_type, bytes.to_vec()),
+                } => (loader, url.into(), mime_type, bytes.to_vec()),
                 other => panic!("{other:?}"),
             })
             .collect();
@@ -819,7 +829,7 @@ mod tests {
                         worker: None,
                         loader,
                         url,
-                    } => (loader, url),
+                    } => (loader, url.into()),
                     other => panic!("{other:?}"),
                 })
                 .collect()
@@ -873,13 +883,62 @@ mod tests {
             is_xhr: false,
             is_beacon: true,
         };
-        let beacon = fetch_resource_request(&base);
+        let beacon = fetch_resource_request(&base).unwrap();
         assert!(!beacon.stream_response);
         assert!(beacon.keepalive);
 
         let mut normal = base;
         normal.is_beacon = false;
-        let fetched = fetch_resource_request(&normal);
+        let fetched = fetch_resource_request(&normal).unwrap();
         assert!(fetched.stream_response);
+    }
+
+    #[test]
+    fn oversized_urls_are_rejected_locally_for_fetch_and_blob_urls() {
+        let make_fetch = |url: String| dom::FetchRequest {
+            id: 1,
+            document: Some(dom::NodeId::from_raw(1)),
+            url,
+            method: "GET".into(),
+            headers: Vec::new(),
+            body: None,
+            mode: dom::RequestMode::Cors,
+            credentials: dom::RequestCredentials::SameOrigin,
+            redirect: dom::RequestRedirect::Follow,
+            cache: dom::RequestCache::Default,
+            initiator: "https://a.test".into(),
+            referrer: None,
+            referrer_policy: dom::ReferrerPolicy::Default,
+            keepalive: false,
+            use_cors_preflight: false,
+            is_xhr: false,
+            is_beacon: false,
+        };
+        let prefix = "https://a.test/";
+        let exact = format!(
+            "{prefix}{}",
+            "a".repeat(protocol::MAX_URL_BYTES - prefix.len())
+        );
+        assert!(fetch_resource_request(&make_fetch(exact)).is_some());
+        let over = format!(
+            "{prefix}{}",
+            "a".repeat(protocol::MAX_URL_BYTES - prefix.len() + 1)
+        );
+        assert!(fetch_resource_request(&make_fetch(over)).is_none());
+
+        let (to_browser, from_renderer) = crossbeam_channel::unbounded();
+        let urls = BlobUrls::new(to_browser.into());
+        let blob = dom::BlobData::from_shared(std::sync::Arc::from(&b"hi"[..]), "a/b".to_owned());
+        let huge_blob_url = format!(
+            "blob:https://a.test/{}",
+            "x".repeat(protocol::MAX_URL_BYTES)
+        );
+        urls.register(&huge_blob_url, FrameId(1), 3, &blob);
+        urls.revoke(3, &huge_blob_url);
+        urls.flush_revoked();
+        assert!(
+            from_renderer.try_recv().is_err(),
+            "oversized blob URLs must not emit IPC"
+        );
     }
 }

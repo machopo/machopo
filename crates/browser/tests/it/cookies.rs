@@ -300,7 +300,7 @@ fn a_new_tabs_navigation_is_the_pages_that_opened_it() {
     // The renderer's, for a link of the page's (a click of the user's).
     opener.on_renderer_message(&RendererHostMsg::OpenUrl {
         initiator: opener.frame_tree().root_local_token(),
-        url: server.url_for_host("b.localhost", "/check"),
+        url: protocol::BoundedUrl::try_new(server.url_for_host("b.localhost", "/check")).unwrap(),
         disposition: WindowOpenDisposition::NewForegroundTab,
         new_window: true,
         has_user_activation: false,
@@ -340,7 +340,7 @@ fn a_new_tabs_about_blank_is_of_the_page_that_opened_it() {
     titles_until(&mut opener, &opener_rx, |title| title == "opener");
     opener.on_renderer_message(&RendererHostMsg::OpenUrl {
         initiator: opener.frame_tree().root_local_token(),
-        url: "about:blank".into(),
+        url: protocol::BoundedUrl::try_new("about:blank").unwrap(),
         disposition: WindowOpenDisposition::NewForegroundTab,
         new_window: true,
         has_user_activation: false,

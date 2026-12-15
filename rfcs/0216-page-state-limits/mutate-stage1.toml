@@ -1,0 +1,180 @@
+# Stage 1 mutation tests: 2 MiB URL bounds, same-document sentinel, UI truncation,
+# ShapeCache / ShapeContext oversized guards, redirect cap, and cookie fragment strip.
+timeout = 300
+
+[[mutant]]
+name = "bounded_same_document_url always blocks"
+file = "crates/protocol/src/bounded.rs"
+from = '''BoundedUrl::try_new(url).unwrap_or_else(|_| blocked_url())'''
+to = '''{ let _ = url; blocked_url() }'''
+test = ["cargo", "test", "-q", "-p", "protocol", "url_and_utf16_truncation_helpers_respect_exact_boundaries"]
+
+[[mutant]]
+name = "truncate_utf16_units off-by-one"
+file = "crates/protocol/src/bounded.rs"
+from = '''        if next > max_units {
+            return s.get(..byte_index).unwrap_or("");
+        }'''
+to = '''        if next >= max_units {
+            return s.get(..byte_index).unwrap_or("");
+        }'''
+test = ["cargo", "test", "-q", "-p", "protocol", "url_and_utf16_truncation_helpers_respect_exact_boundaries"]
+
+[[mutant]]
+name = "utf16_len_within counts chars instead of utf16 units"
+file = "crates/protocol/src/bounded.rs"
+from = '''        units = units.saturating_add(ch.len_utf16());'''
+to = '''        units = units.saturating_add(1);'''
+test = ["cargo", "test", "-q", "-p", "protocol", "url_and_utf16_truncation_helpers_respect_exact_boundaries"]
+
+[[mutant]]
+name = "bounded_failed_subresources skips byte truncation"
+file = "crates/protocol/src/bounded.rs"
+from = '''        let capped = truncate_utf8_bytes(url.as_ref(), MAX_FAILED_SUBRESOURCE_URL_BYTES);'''
+to = '''        let capped = url.as_ref();'''
+test = ["cargo", "test", "-q", "-p", "protocol", "url_and_utf16_truncation_helpers_respect_exact_boundaries"]
+
+[[mutant]]
+name = "net redirect_target drops max url check"
+file = "crates/net/src/url_loader.rs"
+from = '''    if next.as_str().len() > protocol::MAX_URL_BYTES {
+        return Err(NetError::new(
+            NetErrorCode::InvalidUrl,
+            "redirect URL exceeds maximum length",
+        ));
+    }'''
+to = '''    if false && next.as_str().len() > protocol::MAX_URL_BYTES {
+        return Err(NetError::new(
+            NetErrorCode::InvalidUrl,
+            "redirect URL exceeds maximum length",
+        ));
+    }'''
+test = ["cargo", "test", "-q", "-p", "net", "redirect_target_enforces_max_url_bytes"]
+
+[[mutant]]
+name = "net redirect_target off-by-one at exact max"
+file = "crates/net/src/url_loader.rs"
+from = '''    if next.as_str().len() > protocol::MAX_URL_BYTES {'''
+to = '''    if next.as_str().len() >= protocol::MAX_URL_BYTES {'''
+test = ["cargo", "test", "-q", "-p", "net", "redirect_target_enforces_max_url_bytes"]
+
+[[mutant]]
+name = "ShapeCache insert skips oversized guard"
+file = "crates/text/src/shape/cache.rs"
+from = '''        if key.chars > CHARACTERS {
+            return;
+        }'''
+to = '''        if false && key.chars > CHARACTERS {
+            return;
+        }'''
+test = ["cargo", "test", "-q", "-p", "text", "oversized_single_entry_is_not_cached_and_does_not_evict"]
+
+[[mutant]]
+name = "ShapeCache insert off-by-one at exact CHARACTERS"
+file = "crates/text/src/shape/cache.rs"
+from = '''        if key.chars > CHARACTERS {
+            return;
+        }'''
+to = '''        if key.chars >= CHARACTERS {
+            return;
+        }'''
+test = ["cargo", "test", "-q", "-p", "text", "oversized_single_entry_is_not_cached_and_does_not_evict"]
+
+[[mutant]]
+name = "ShapeContext drops oversized harfrust buffer reset"
+file = "crates/text/src/shape/mod.rs"
+from = '''        if run_text.len() > MAX_SCRATCH_CAP || buffer.len() > MAX_SCRATCH_CAP {
+            *buffer = harfrust::Buffer::new();
+        }'''
+to = '''        if false && (run_text.len() > MAX_SCRATCH_CAP || buffer.len() > MAX_SCRATCH_CAP) {
+            *buffer = harfrust::Buffer::new();
+        }'''
+test = ["cargo", "test", "-q", "-p", "text", "shape_context_releases_oversized_scratch_buffers"]
+
+[[mutant]]
+name = "ShapeContext drops oversized word_scratch release"
+file = "crates/text/src/shape/mod.rs"
+from = '''        if self.glyphs.capacity() > MAX_SCRATCH_CAP {
+            self.glyphs = Vec::new();
+        }'''
+to = '''        if false && self.glyphs.capacity() > MAX_SCRATCH_CAP {
+            self.glyphs = Vec::new();
+        }'''
+test = ["cargo", "test", "-q", "-p", "text", "shape_context_releases_oversized_scratch_buffers"]
+
+[[mutant]]
+name = "Omnibox display_url skips truncation"
+file = "crates/shell/src/omnibox.rs"
+from = '''pub fn display_url(url: &str) -> &str {
+    protocol::truncate_utf16_units(url, MAX_URL_DISPLAY_CHARS)
+}'''
+to = '''pub fn display_url(url: &str) -> &str {
+    url
+}'''
+test = ["cargo", "test", "-q", "-p", "shell", "set_url_truncates_to_max_url_display_chars_and_dedups_prefix"]
+
+[[mutant]]
+name = "BrowserView unmodified Enter navigates truncated prefix"
+file = "crates/shell/src/browser_view.rs"
+from = '''                    let unmodified_truncated = self
+                        .tabs
+                        .active()
+                        .visible_url()
+                        .filter(|visible| {
+                            let shown = crate::omnibox::display_url(visible);
+                            shown.len() < visible.len() && typed == shown
+                        })
+                        .map(str::to_owned);'''
+to = '''                    let unmodified_truncated: Option<String> = None;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "long_url_ui_truncation_and_unmodified_enter_navigates_full_url"]
+
+[[mutant]]
+name = "BrowserView tab_title skips 4096 truncation"
+file = "crates/shell/src/browser_view.rs"
+from = '''    protocol::truncate_utf16_units(raw, MAX_TITLE_DISPLAY_CHARS).to_owned()'''
+to = '''    raw.to_owned()'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "long_url_ui_truncation_and_unmodified_enter_navigates_full_url"]
+
+[[mutant]]
+name = "WebContents same-document ignores BLOCKED_URL sentinel"
+file = "crates/browser/src/web_contents.rs"
+from = '''                let effective_url = if url.as_str() == protocol::BLOCKED_URL
+                    && !current_is_about_blank
+                {'''
+to = '''                let effective_url = if false && url.as_str() == protocol::BLOCKED_URL
+                    && !current_is_about_blank
+                {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "oversized_url_limits_across_browser_and_same_document"]
+
+[[mutant]]
+name = "WebContents same-document skips current_is_about_blank check"
+file = "crates/browser/src/web_contents.rs"
+from = '''                let effective_url = if url.as_str() == protocol::BLOCKED_URL
+                    && !current_is_about_blank
+                {'''
+to = '''                let effective_url = if url.as_str() == protocol::BLOCKED_URL
+                {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "oversized_url_limits_across_browser_and_same_document"]
+
+[[mutant]]
+name = "WebContents start_navigation drops MAX_URL_BYTES check"
+file = "crates/browser/src/web_contents.rs"
+from = '''        let (url, page) = if url.len() > protocol::MAX_URL_BYTES {'''
+to = '''        let (url, page) = if false && url.len() > protocol::MAX_URL_BYTES {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "oversized_url_limits_across_browser_and_same_document"]
+
+[[mutant]]
+name = "WebContents record_blocked_popup skips display_url truncation"
+file = "crates/browser/src/web_contents.rs"
+from = '''            display_url: protocol::truncate_utf16_units(&url, MAX_BLOCKED_POPUP_DISPLAY_URL_CHARS)
+                .to_owned(),'''
+to = '''            display_url: url.clone(),'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "blocked_popup_truncates_display_url_while_preserving_open_params"]
+
+[[mutant]]
+name = "RendererCookieHost skips fragment stripping before MAX_URL_BYTES"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''        let without_fragment = url.split('#').next().unwrap_or(url);
+        protocol::BoundedUrl::try_new(without_fragment).ok()'''
+to = '''        protocol::BoundedUrl::try_new(url).ok()'''
+test = ["cargo", "test", "-q", "-p", "renderer", "cookie_url_strips_fragment_before_enforcing_max_url_bytes"]

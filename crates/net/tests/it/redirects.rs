@@ -54,7 +54,7 @@ fn start(network: &NetworkContext, request: ResourceRequest) -> Load {
 }
 
 fn get(url: &str) -> ResourceRequest {
-    ResourceRequest::new(url, RequestDestination::Document)
+    ResourceRequest::try_new(url, RequestDestination::Document).unwrap()
 }
 
 fn network() -> NetworkContext {

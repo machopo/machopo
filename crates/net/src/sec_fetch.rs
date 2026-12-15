@@ -217,7 +217,7 @@ mod tests {
             (RequestDestination::Empty, "empty"),
         ];
         for (destination, expected) in destinations {
-            let mut request = ResourceRequest::new("https://a.example/", destination);
+            let mut request = ResourceRequest::try_new("https://a.example/", destination).unwrap();
             request.initiator = Some("https://a.example".to_owned());
             let headers = collect(&request, &[], "https://a.example/");
             assert_eq!(header(&headers, "Sec-Fetch-Dest"), Some(expected));
@@ -230,7 +230,8 @@ mod tests {
             (RequestMode::Navigate, "navigate"),
         ];
         for (mode, expected) in modes {
-            let mut request = ResourceRequest::new("https://a.example/", RequestDestination::Empty);
+            let mut request =
+                ResourceRequest::try_new("https://a.example/", RequestDestination::Empty).unwrap();
             request.mode = mode;
             request.initiator = Some("https://a.example".to_owned());
             let headers = collect(&request, &[], "https://a.example/");
@@ -240,7 +241,8 @@ mod tests {
 
     #[test]
     fn only_potentially_trustworthy_targets_get_headers() {
-        let mut request = ResourceRequest::new("https://a.example/", RequestDestination::Empty);
+        let mut request =
+            ResourceRequest::try_new("https://a.example/", RequestDestination::Empty).unwrap();
         request.mode = RequestMode::Cors;
         request.initiator = Some("https://a.example".to_owned());
 
@@ -276,7 +278,7 @@ mod tests {
     #[test]
     fn site_relations_and_redirect_chains() {
         let site = |initiator: Option<&str>, chain: &[&str], target: &str| {
-            let mut request = ResourceRequest::new(target, RequestDestination::Empty);
+            let mut request = ResourceRequest::try_new(target, RequestDestination::Empty).unwrap();
             request.mode = RequestMode::Cors;
             request.trusted = Some(TrustedParams {
                 initiator: initiator.map(str::to_owned),
@@ -393,7 +395,7 @@ mod tests {
     fn trusted_initiator_takes_precedence_over_request_initiator() {
         // Browser navigation (`trusted.initiator: None`) wins even if `request.initiator` were set.
         let mut browser_nav =
-            ResourceRequest::new("https://a.example/", RequestDestination::Document);
+            ResourceRequest::try_new("https://a.example/", RequestDestination::Document).unwrap();
         browser_nav.mode = RequestMode::Navigate;
         browser_nav.initiator = Some("https://a.example".to_owned());
         browser_nav.trusted = Some(TrustedParams {
@@ -404,7 +406,8 @@ mod tests {
         assert_eq!(header(&headers, "Sec-Fetch-Site"), Some("none"));
 
         // Opaque trusted context (`Some("null")`) wins over a tuple `request.initiator`.
-        let mut opaque = ResourceRequest::new("https://a.example/", RequestDestination::Empty);
+        let mut opaque =
+            ResourceRequest::try_new("https://a.example/", RequestDestination::Empty).unwrap();
         opaque.initiator = Some("https://a.example".to_owned());
         opaque.trusted = Some(TrustedParams {
             initiator: Some("null".to_owned()),
@@ -416,7 +419,8 @@ mod tests {
 
     #[test]
     fn sec_fetch_user_only_for_user_activated_navigations() {
-        let mut nav = ResourceRequest::new("https://a.example/", RequestDestination::Document);
+        let mut nav =
+            ResourceRequest::try_new("https://a.example/", RequestDestination::Document).unwrap();
         nav.mode = RequestMode::Navigate;
         nav.trusted = Some(TrustedParams {
             has_user_activation: true,
@@ -460,7 +464,8 @@ mod tests {
 
     #[test]
     fn preflight_headers_use_cors_empty_and_respect_chain_and_trust() {
-        let mut request = ResourceRequest::new("https://b.example/api", RequestDestination::Script);
+        let mut request =
+            ResourceRequest::try_new("https://b.example/api", RequestDestination::Script).unwrap();
         request.mode = RequestMode::Cors;
         request.trusted = Some(TrustedParams {
             initiator: Some("https://a.example".to_owned()),

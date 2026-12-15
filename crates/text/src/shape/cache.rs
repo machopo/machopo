@@ -338,6 +338,12 @@ impl ShapeCache {
     }
 
     pub(crate) fn insert(&mut self, key: CacheKey<'_>, shaped: Arc<ShapedText>) {
+        // Skip caching a single entry larger than the entire cache budget;
+        // otherwise it would evict every smaller entry and stay pinned until
+        // another oversized run arrived.
+        if key.chars > CHARACTERS {
+            return;
+        }
         let entry = Entry {
             doc_fonts_id: key.doc_fonts_id,
             text: key.text.into(),
@@ -618,5 +624,28 @@ mod tests {
         cache.clear(&mut words);
         assert!(!has(&mut cache, "before"));
         assert!(!has(&mut cache, "after"));
+    }
+
+    #[test]
+    fn oversized_single_entry_is_not_cached_and_does_not_evict() {
+        let mut cache = ShapeCache::default();
+        put(&mut cache, "keep");
+        let over: String = std::iter::repeat_n('x', CHARACTERS + 1).collect();
+        put(&mut cache, &over);
+        assert!(
+            !has(&mut cache, &over),
+            "single entry larger than CHARACTERS must not be cached"
+        );
+        assert!(
+            has(&mut cache, "keep"),
+            "oversized entry must not evict existing cached entries"
+        );
+
+        let exact: String = std::iter::repeat_n('y', CHARACTERS).collect();
+        put(&mut cache, &exact);
+        assert!(
+            has(&mut cache, &exact),
+            "entry at exact CHARACTERS boundary is still cached"
+        );
     }
 }

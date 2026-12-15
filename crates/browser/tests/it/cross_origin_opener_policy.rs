@@ -214,7 +214,7 @@ impl Tabs {
             &RendererHostMsg::CreateNewWindow {
                 request_id: u64::from(tab),
                 opener: frame,
-                url: String::new(),
+                url: protocol::BoundedUrl::new(),
                 name: name.to_owned(),
                 user_gesture: true,
                 noopener: false,
@@ -449,7 +449,7 @@ fn a_same_origin_pages_frames_of_another_origin_open_windows_with_no_opener() {
                 &RendererHostMsg::CreateNewWindow {
                     request_id: 1,
                     opener: frame,
-                    url: String::new(),
+                    url: protocol::BoundedUrl::new(),
                     name: "asked".into(),
                     user_gesture: true,
                     noopener: false,

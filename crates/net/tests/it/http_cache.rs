@@ -40,7 +40,7 @@ fn in_frame(top: &str, frame: &str) -> Option<TrustedParams> {
 
 /// An image request of `url` in a page of `http://a.test`.
 fn image(url: &str) -> ResourceRequest {
-    let mut request = ResourceRequest::new(url, RequestDestination::Image);
+    let mut request = ResourceRequest::try_new(url, RequestDestination::Image).unwrap();
     request.trusted = in_frame("http://a.test", "http://a.test");
     request
 }
@@ -269,7 +269,8 @@ fn no_site_no_cache() {
         Route::ok("image/png", "pixels").with_header("Cache-Control", "max-age=60"),
     )]);
     let network = network();
-    let untrusted = || ResourceRequest::new(server.url("/i"), RequestDestination::Image);
+    let untrusted =
+        || ResourceRequest::try_new(server.url("/i"), RequestDestination::Image).unwrap();
     body(&network, untrusted());
     body(&network, untrusted());
     let opaque = || {

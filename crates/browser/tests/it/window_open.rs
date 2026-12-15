@@ -83,7 +83,7 @@ fn create_new_window_enforces_opens_windows_popup_blocker_and_automation() {
     let ask = |request_id, user_gesture| RendererHostMsg::CreateNewWindow {
         request_id,
         opener,
-        url: server.url("/next"),
+        url: protocol::BoundedUrl::try_new(server.url("/next")).unwrap(),
         name: "pop".into(),
         user_gesture,
         noopener: false,
@@ -159,7 +159,7 @@ fn create_new_window_enforces_opens_windows_popup_blocker_and_automation() {
         &RendererHostMsg::CreateNewWindow {
             request_id: 4,
             opener,
-            url: server.url("/auto"),
+            url: protocol::BoundedUrl::try_new(server.url("/auto")).unwrap(),
             name: String::new(),
             user_gesture: false,
             noopener: false,
@@ -187,7 +187,7 @@ fn a_window_whose_opener_went_is_told_unanswered() {
     let ask = |request_id| RendererHostMsg::CreateNewWindow {
         request_id,
         opener,
-        url: server.url("/next"),
+        url: protocol::BoundedUrl::try_new(server.url("/next")).unwrap(),
         name: String::new(),
         user_gesture: true,
         noopener: false,
@@ -244,7 +244,7 @@ fn create_new_window_without_allow_popups_kills_renderer() {
     tab.on_renderer_message(&RendererHostMsg::CreateNewWindow {
         request_id: 1,
         opener: child,
-        url: server.url("/escaped"),
+        url: protocol::BoundedUrl::try_new(server.url("/escaped")).unwrap(),
         name: String::new(),
         user_gesture: true,
         noopener: false,
@@ -307,7 +307,7 @@ fn a_cross_site_iframes_window_keeps_its_opener() {
         &RendererHostMsg::CreateNewWindow {
             request_id: 11,
             opener: child,
-            url: b_url.clone(),
+            url: protocol::BoundedUrl::try_new(b_url.clone()).unwrap(),
             name: "cross".into(),
             user_gesture: true,
             noopener: false,
@@ -434,7 +434,7 @@ fn new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap() 
         &RendererHostMsg::CreateNewWindow {
             request_id: 5,
             opener: opener_tok,
-            url: String::new(),
+            url: protocol::BoundedUrl::new(),
             name: "initial_name".into(),
             user_gesture: true,
             noopener: false,
@@ -537,7 +537,7 @@ fn initiated_elsewhere_parks_unknown_initiator_and_starts_or_drops() {
         initiator: other,
         id: 10,
         kind: BeginNavigationKind::To {
-            url: server.url("/after"),
+            url: protocol::BoundedUrl::try_new(server.url("/after")).unwrap(),
             replace: false,
             post_data: None,
         },
@@ -561,7 +561,7 @@ fn initiated_elsewhere_parks_unknown_initiator_and_starts_or_drops() {
         initiator: other,
         id: 11,
         kind: BeginNavigationKind::To {
-            url: server.url("/after"),
+            url: protocol::BoundedUrl::try_new(server.url("/after")).unwrap(),
             replace: false,
             post_data: None,
         },

@@ -132,7 +132,13 @@ fn open(context: &DomStorageContext, renderer: u64, key: &StorageKey) -> Option<
 
 /// Renderer `renderer`'s change, by its `Storage` 5 of a page.
 fn change(context: &DomStorageContext, renderer: u64, area: u64, made: StorageChange) {
-    context.change(renderer, area, made, 5, "https://a.example/page".to_owned());
+    context.change(
+        renderer,
+        area,
+        made,
+        5,
+        protocol::BoundedUrl::try_new("https://a.example/page").unwrap(),
+    );
 }
 
 fn set(key: &str, value: &str) -> StorageChange {

@@ -384,7 +384,7 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
         },
         RendererHostMsg::DidCommitSameDocumentNavigation {
             frame: main_token,
-            url: format!("{}#spoof", srv.url("/")),
+            url: protocol::BoundedUrl::try_new(format!("{}#spoof", srv.url("/"))).unwrap(),
             replace: false,
             state: None,
             blobs: Vec::new(),
@@ -396,7 +396,7 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
             initiator: main_token,
             id: 99,
             kind: BeginNavigationKind::To {
-                url: srv.url("/other"),
+                url: protocol::BoundedUrl::try_new(srv.url("/other")).unwrap(),
                 replace: false,
                 post_data: None,
             },
@@ -408,7 +408,7 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
         },
         RendererHostMsg::OpenUrl {
             initiator: main_token,
-            url: srv.url("/other"),
+            url: protocol::BoundedUrl::try_new(srv.url("/other")).unwrap(),
             disposition: WindowOpenDisposition::NewForegroundTab,
             new_window: true,
             has_user_activation: true,
@@ -418,7 +418,7 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
         RendererHostMsg::CreateNewWindow {
             request_id: 42,
             opener: main_token,
-            url: srv.url("/other"),
+            url: protocol::BoundedUrl::try_new(srv.url("/other")).unwrap(),
             name: "popup".into(),
             user_gesture: true,
             noopener: false,
@@ -2338,7 +2338,7 @@ fn parent_navigation_and_owner_ops_using_retired_child_token_succeed_while_swap_
             initiator: old_local_two,
             id: 9001,
             kind: BeginNavigationKind::To {
-                url: nope_url.clone(),
+                url: protocol::BoundedUrl::try_new(nope_url.clone()).unwrap(),
                 replace: false,
                 post_data: None,
             },
@@ -2428,7 +2428,7 @@ fn parent_navigation_and_owner_ops_using_retired_child_token_succeed_while_swap_
             initiator: root_token,
             id: 9003,
             kind: BeginNavigationKind::To {
-                url: two_b_url.clone(),
+                url: protocol::BoundedUrl::try_new(two_b_url.clone()).unwrap(),
                 replace: false,
                 post_data: None,
             },
@@ -3767,7 +3767,7 @@ fn a_navigation_of_a_proxy_that_is_gone_is_dropped() {
             initiator,
             id: 77,
             kind: protocol::renderer::BeginNavigationKind::To {
-                url: b_url.clone(),
+                url: protocol::BoundedUrl::try_new(b_url.clone()).unwrap(),
                 replace: false,
                 post_data: None,
             },
