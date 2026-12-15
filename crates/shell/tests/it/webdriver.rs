@@ -1935,3 +1935,109 @@ fn clearing_cookies_deletes_every_sites() {
     assert_eq!(session.get("/cookie"), json!([]));
     session.delete();
 }
+
+/// Fullscreen Window (`POST /window/fullscreen`) enters browser fullscreen
+/// (leaving DOM `fullscreenElement` null), is idempotent, works while switched
+/// to a child iframe, returns `no such window` once the window is closed, and
+/// `Set Window Rect` (including `{}` and partial rects) exits fullscreen.
+#[test]
+fn fullscreen_window_and_set_window_rect_exit_fullscreen() {
+    let server = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><style>html, body { margin: 0 } #btn { width: 120px; height: 40px }</style>\
+                 <button id=btn onclick='document.documentElement.requestFullscreen()'>fs</button>\
+                 <iframe id=f src='/child'></iframe>",
+            ),
+        ),
+        (
+            "/child",
+            Route::ok("text/html", "<!DOCTYPE html><p>child</p>"),
+        ),
+    ]);
+    let addr = driver();
+    let (session, _) = Session::new(addr, json!({}));
+    ok(session.navigate(&server.url("/")));
+
+    let initial = json!({ "x": 15, "y": 25, "width": 640, "height": 480 });
+    assert_eq!(ok(session.post("/window/rect", initial.clone())), initial);
+
+    // Enter browser fullscreen via WebDriver Fullscreen Window.
+    let fs = ok(session.post("/window/fullscreen", json!({})));
+    assert!(fs["width"].as_i64().unwrap() > 0 && fs["height"].as_i64().unwrap() > 0);
+    // Browser fullscreen does not set DOM document.fullscreenElement.
+    assert_eq!(
+        ok(session.execute("return document.fullscreenElement === null")),
+        json!(true)
+    );
+    // Idempotent second call.
+    assert_eq!(ok(session.post("/window/fullscreen", json!({}))), fs);
+
+    // Empty SetWindowRect `{}` exits fullscreen and restores saved normal bounds.
+    assert_eq!(ok(session.post("/window/rect", json!({}))), initial);
+
+    // Enter DOM fullscreen via trusted click, then verify empty SetWindowRect
+    // `{}` actually sends `windowState: "normal"` and exits DOM fullscreen too.
+    let btn = ok(session.post(
+        "/element",
+        json!({ "using": "css selector", "value": "#btn" }),
+    ));
+    let btn_id = btn
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .as_str()
+        .unwrap();
+    ok(session.post(&format!("/element/{btn_id}/click"), json!({})));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ok(session.execute("return document.fullscreenElement !== null")) != json!(true) {
+        assert!(Instant::now() < deadline, "DOM fullscreen did not enter");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Calling WebDriver Fullscreen Window while DOM fullscreen is active must
+    // send `windowState: "fullscreen"` and preserve DOM `fullscreenElement`.
+    ok(session.post("/window/fullscreen", json!({})));
+    assert_eq!(
+        ok(session.execute("return document.fullscreenElement !== null")),
+        json!(true)
+    );
+    assert_eq!(ok(session.post("/window/rect", json!({}))), initial);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ok(session.execute("return document.fullscreenElement === null")) != json!(true) {
+        assert!(
+            Instant::now() < deadline,
+            "empty SetWindowRect must exit active fullscreen"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Re-enter fullscreen and exit with a partial SetWindowRect.
+    ok(session.post("/window/fullscreen", json!({})));
+    assert_eq!(
+        ok(session.post("/window/rect", json!({ "width": 520 }))),
+        json!({ "x": 15, "y": 25, "width": 520, "height": 480 })
+    );
+
+    // Fullscreen Window still works when focused on a child iframe.
+    ok(session.post("/frame", json!({ "id": 0 })));
+    let fs_in_frame = ok(session.post("/window/fullscreen", json!({})));
+    assert!(fs_in_frame["width"].as_i64().unwrap() > 0);
+    ok(session.post("/frame", json!({ "id": null })));
+
+    // Open a second tab, close the current one so the handle is stale -> no such window.
+    let second = ok(session.post("/window/new", json!({ "type": "tab" })))["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(session.call("DELETE", "/window", None));
+    assert_eq!(
+        error(session.post("/window/fullscreen", json!({}))),
+        (404, "no such window".into())
+    );
+    ok(session.post("/window", json!({ "handle": second })));
+    session.delete();
+}

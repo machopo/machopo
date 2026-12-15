@@ -16,7 +16,7 @@ use browser::{ContentsEvent, ContentsEventCallback};
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
 use gfx::Size;
 use protocol::TabId;
-use protocol::automation::Message;
+use protocol::automation::{Message, WindowState};
 use protocol::input::MouseButton;
 use protocol::viz::{ContextLostObserver, ContextProvider};
 use winit::keyboard::ModifiersState;
@@ -412,15 +412,43 @@ fn give(browser: &mut BrowserWindow, input: Input, scale: f32) {
             view.set_modifiers(ModifiersState::empty());
         }
         Input::SetBounds {
+            window_state,
             origin,
             width,
             height,
         } => {
-            // No platform window to move: where it is is only kept.
-            if let Some(origin) = origin {
-                browser.view_mut().move_to(origin);
+            match window_state {
+                Some(WindowState::Fullscreen) => {
+                    let view = browser.view_mut();
+                    view.set_browser_fullscreen(true);
+                    if let Some(info) = view.screen_info() {
+                        view.move_to(gfx::PointF::new(info.rect.x, info.rect.y));
+                        browser.resize(physical(info.rect.width, info.rect.height, scale), scale);
+                    }
+                }
+                Some(WindowState::Normal) => {
+                    let saved = browser.view_mut().exit_all_fullscreen();
+                    if let Some(target_origin) = origin.or_else(|| saved.map(|(o, _)| o)) {
+                        browser.view_mut().move_to(target_origin);
+                    }
+                    let target_size = match (width, height) {
+                        (Some(w), Some(h)) => Some((w, h)),
+                        _ => saved.map(|(_, s)| (s.width, s.height)),
+                    };
+                    if let Some((w, h)) = target_size {
+                        browser.resize(physical(w, h, scale), scale);
+                    }
+                }
+                None => {
+                    // No platform window to move: where it is is only kept.
+                    if let Some(origin) = origin {
+                        browser.view_mut().move_to(origin);
+                    }
+                    if let (Some(w), Some(h)) = (width, height) {
+                        browser.resize(physical(w, h, scale), scale);
+                    }
+                }
             }
-            browser.resize(physical(width, height, scale), scale);
         }
     }
 }

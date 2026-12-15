@@ -58,7 +58,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use base::SequenceNumber;
-use base::numerics::{clamp_round, f32_from_f64, saturated_cast};
+use base::numerics::{clamp_round, f32_from_f64};
 use base64::Engine;
 use browser::{ContentsEvent, WebContents};
 use crossbeam_channel::Sender;
@@ -68,7 +68,7 @@ use protocol::automation::{
     self, CaptureResult, Command, DispatchKeyEvent, DispatchMouseEvent, Error, Event, EventKind,
     INVALID_PARAMS, METHOD_NOT_FOUND, Message, Method, NavigateResult, NavigationEntry,
     NavigationHistory, QueriedElement, QueryResult, Rect, Response, SERVER_ERROR,
-    SESSION_NOT_FOUND, TargetInfo, WindowInput,
+    SESSION_NOT_FOUND, TargetInfo, WindowInput, WindowState,
 };
 use protocol::control_channel::SendError;
 use protocol::devtools_network::{request_json, response_json, wall_time};
@@ -110,11 +110,12 @@ pub enum Input {
         modifiers: ModifiersState,
         text: Option<String>,
     },
-    /// The window's size, and where it is on the screen if `origin`.
+    /// The window's state, size, and/or screen position (CSS px).
     SetBounds {
+        window_state: Option<WindowState>,
         origin: Option<PointF>,
-        width: f32,
-        height: f32,
+        width: Option<f32>,
+        height: Option<f32>,
     },
 }
 
@@ -2805,12 +2806,17 @@ impl AutomationSession {
     fn bounds(browser: &BrowserWindow) -> Value {
         let view = browser.view();
         let (size, scale, origin) = (view.size(), view.scale(), view.origin());
+        let window_state = if view.wants_window_fullscreen() {
+            "fullscreen"
+        } else {
+            "normal"
+        };
         json!({
             "left": clamp_round::<i32>(origin.x),
             "top": clamp_round::<i32>(origin.y),
             "width": clamp_round::<u32>(size.width as f32 / scale),
             "height": clamp_round::<u32>(size.height as f32 / scale),
-            "windowState": "normal",
+            "windowState": window_state,
         })
     }
 
@@ -2967,36 +2973,87 @@ impl AutomationSession {
                         "Browser window not found",
                     )));
                 }
-                let bounds = Self::bounds(browser);
-                let width = params.bounds.width.unwrap_or(saturated_cast(
-                    bounds
-                        .get("width")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_default(),
-                ));
-                let height = params.bounds.height.unwrap_or(saturated_cast(
-                    bounds
-                        .get("height")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_default(),
-                ));
-                let (left, top) = (params.bounds.left, params.bounds.top);
-                let origin = (left.is_some() || top.is_some()).then(|| {
-                    let at = |given: Option<i32>, key: &str| {
-                        given.unwrap_or(saturated_cast(
-                            bounds.get(key).and_then(Value::as_i64).unwrap_or_default(),
-                        )) as f32
-                    };
-                    PointF::new(at(left, "left"), at(top, "top"))
-                });
+                let has_geometry = params.bounds.left.is_some()
+                    || params.bounds.top.is_some()
+                    || params.bounds.width.is_some()
+                    || params.bounds.height.is_some();
+                if params.bounds.window_state == Some(WindowState::Fullscreen) && has_geometry {
+                    return Dispatched::Now(Err(invalid(
+                        "The 'fullscreen' windowState cannot be combined with 'left', 'top', 'width' or 'height'",
+                    )));
+                }
+                if params.bounds.window_state == Some(WindowState::Fullscreen) {
+                    return Dispatched::Input(Input::SetBounds {
+                        window_state: Some(WindowState::Fullscreen),
+                        origin: None,
+                        width: None,
+                        height: None,
+                    });
+                }
+                let view = browser.view();
+                let is_fullscreen = view.wants_window_fullscreen();
+                let window_state = match params.bounds.window_state {
+                    Some(state) => Some(state),
+                    None if is_fullscreen && has_geometry => Some(WindowState::Normal),
+                    None => None,
+                };
+                if window_state.is_none() && !has_geometry {
+                    return Dispatched::Now(Ok(json!({})));
+                }
+                let (base_origin, base_size) = if window_state == Some(WindowState::Normal) {
+                    view.saved_normal_bounds().unwrap_or_else(|| {
+                        let size = view.size();
+                        let scale = view.scale();
+                        (
+                            view.origin(),
+                            gfx::SizeF::new(size.width as f32 / scale, size.height as f32 / scale),
+                        )
+                    })
+                } else {
+                    let size = view.size();
+                    let scale = view.scale();
+                    (
+                        view.origin(),
+                        gfx::SizeF::new(size.width as f32 / scale, size.height as f32 / scale),
+                    )
+                };
+                let origin =
+                    (params.bounds.left.is_some() || params.bounds.top.is_some()).then(|| {
+                        PointF::new(
+                            params.bounds.left.map_or(base_origin.x, |x| x as f32),
+                            params.bounds.top.map_or(base_origin.y, |y| y as f32),
+                        )
+                    });
                 // Viz draws the window into one texture: no side past
                 // `MAX_TEXTURE_SIZE` device pixels (Chrome takes any size).
                 let largest =
                     (protocol::viz::MAX_TEXTURE_SIZE as f32 / browser.view().scale()).floor();
+                let (width, height) =
+                    if params.bounds.width.is_some() || params.bounds.height.is_some() {
+                        (
+                            Some(
+                                params
+                                    .bounds
+                                    .width
+                                    .map_or(base_size.width, |w| w as f32)
+                                    .min(largest),
+                            ),
+                            Some(
+                                params
+                                    .bounds
+                                    .height
+                                    .map_or(base_size.height, |h| h as f32)
+                                    .min(largest),
+                            ),
+                        )
+                    } else {
+                        (None, None)
+                    };
                 return Dispatched::Input(Input::SetBounds {
+                    window_state,
                     origin,
-                    width: (width as f32).min(largest),
-                    height: (height as f32).min(largest),
+                    width,
+                    height,
                 });
             }
             Method::TargetGetTargets => {

@@ -46,6 +46,8 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 
 網址列右側的 popup blocker 圖示與浮動氣泡（網頁沒有使用者手勢而開窗被擋下，或當頁已切換為「一律允許」時出現，Horizontal 與 Sidebar 共用）：點擊圖示開啟或收合氣泡（不搶走網址列輸入焦點，游標維持箭頭）；氣泡開著時點連結以獨立前景分頁重開並自清單移除（上限 25 筆，超過以滾輪捲動並顯示其餘筆數）、可為頂層 tuple origin 切換「一律允許／繼續封鎖」（寫入 profile 的 `ContentSettings` 資料庫；opaque origin 隱藏切換選項）；按 Esc、點擊氣泡外區域、切換或關閉分頁、切換版面、視窗改大小或失去 focus、主框架跨文件導覽、開啟 `<select>` 下拉清單或 renderer 當掉時關閉；收合側邊欄浮出期間指標移進氣泡不會讓側邊欄縮回。
 
+網頁進入 DOM 全螢幕（`Element.requestFullscreen()`）時：分頁列、工具列與側邊欄（含浮出側邊欄）全面隱藏，網頁鋪滿視窗（圓角歸零），關閉開啟中的下拉清單與 popup blocker 氣泡，並於互動真視窗頂部中央顯示 3 秒自動隱藏的固定深色半透明退出提示氣泡（`"Press Esc to exit full screen"`，獨立圖層疊在網頁之上、滑鼠穿透、不搶焦點；自動化模式關閉）。全螢幕期間按單次實體 `Escape`（忽略長按重複）由 Browser 端強制攔截並直接退出全螢幕，不送往網頁（網頁無法取消）；切換或關閉分頁、主框架跨文件導覽或透過系統手勢離開 OS 全螢幕時同步退出。
+
 **網址列**（有 focus 時）
 
 | 動作 | macOS | Windows、Linux |
@@ -122,8 +124,8 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | `Page.captureScreenshot` | 分頁的網頁 view，下一個顯示了它目前狀態的 frame 畫出來時（physical px；所有活著且未節流的 local root 經多波視覺同步且由 Viz 回報 `FrameTokenChanged` 確認收下後才回答，沒有新的東西要畫時也一樣：上一次 commit 的 frame 不一定已經畫了），PNG 的 base64（`data`）；只有 `format: "png"`，沒有 `clip` 等其他參數；分頁要是顯示的那個，不然 -32000 |
 | `Input.dispatchMouseEvent` | 直接交給分頁的 renderer（Chromium DevTools 的 `InputHandler`，不經過視窗）：`type` 是 `mouseMoved`（沒有按鈕）、`mousePressed`、`mouseReleased`（`button` 是 `left`、`middle`、`right`）、`mouseWheel`（`deltaX`、`deltaY`，CSS px；和真的滾輪一樣先經過 compositor），`x`、`y` 是網頁的 CSS px，`buttons`（按著的鈕，DOM 的位元）、`clickCount`（連按的第幾下）沒給是 0，`modifiers` 照 CDP；renderer 處理完（ack；移動在下一個 frame 分派之後）才回答 |
 | `Input.dispatchKeyEvent` | 一樣直接交給分頁的 renderer，不經過瀏覽器的快捷鍵：`type` 是 `keyDown`（`text` 是它打出的字，網頁有 `keypress`）、`rawKeyDown`（不打字）、`keyUp`，沒有 `char`；`key`、`code`、`location`（0 到 3）是 DOM 的，`windowsVirtualKeyCode` 是 `keyCode`，`autoRepeat`，`modifiers` 照 CDP；renderer 處理完（ack）才回答，和 Chrome 一樣不等 Tab 交給別的 process 的 iframe 的焦點落地：接著打的字可能落在原本的文件上 |
-| `Browser.getWindowForTarget` | machopo 唯一的視窗：`windowId` 是 1，`bounds` 是視窗的位置和大小（CSS px，大小包括分頁列和工具列） |
-| `Browser.setWindowBounds` | 改視窗的位置和大小（`left`、`top`、`width`、`height`，沒給的不變；大小每邊不超過 `protocol::viz::MAX_TEXTURE_SIZE` 實體像素，Viz 把視窗畫成一張 texture；沒有平台視窗時位置只記下來），視窗變成那個大小才回答；`windowState` 是 -32602 |
+| `Browser.getWindowForTarget` | machopo 唯一的視窗：`windowId` 是 1，`bounds` 是視窗的位置、大小（CSS px，大小包括分頁列和工具列）與 `windowState`（`"normal"` 或 `"fullscreen"`） |
+| `Browser.setWindowBounds` | 改視窗的 `windowState`（`"normal"` 或 `"fullscreen"`；不支援的 `"minimized"`／`"maximized"`，或 `"fullscreen"` 與幾何欄位併用皆回 -32602）與位置、大小（`left`、`top`、`width`、`height`，沒給的不變或於退出全螢幕時還原先前保存的正常視窗幾何；全螢幕下單獨給幾何欄位會原子地先退出全螢幕再套用；大小每邊不超過 `protocol::viz::MAX_TEXTURE_SIZE` 實體像素，Viz 把視窗畫成一張 texture；沒有平台視窗時位置只記下來），視窗變成目標狀態與大小才回答 |
 | `Machopo.navigateFromAddressBar` | 像在網址列輸入之後按 Enter |
 | `Machopo.waitForLoad` | 分頁最新的導覽載入完（`DidFinishLoad`：renderer 在 `load` 跑完的那個 task 之後送，不等畫面，藏在後面的分頁也一樣）才回答；已經載入完的立刻回答。帶 session 時是那個 session 的分頁，沒帶時是顯示的分頁。頁面可能還沒畫出來：自動化的點擊、按鍵和滾輪照樣送進它（renderer 在 `automation` 時不丟還沒畫出來的文件的輸入，像 chromedriver 帶的 `--allow-pre-commit-input`；新文件畫出來之前 compositor 把滾輪交給 main thread，不拿舊文件的 layer 處理）；截圖（`Page.captureScreenshot`、`Machopo.captureWindow`）自己要一張新的 frame |
 | `Machopo.dispatchWindowInput` | 給視窗輸入（視窗的 CSS px）：`move`（滑鼠移到那裡）、`click`（主按鍵按下、放開，一串連點的第一下）、`dblclick`（在那裡連點兩下，第二下是 double click）、`wheel`（`deltaX`、`deltaY`）、`key`（`key` 是 winit 的 `NamedKey` 的名字或一個字元，`modifiers` 照 CDP：Alt 1、Ctrl 2、Meta 4、Shift 8，`text` 是它打出的字）；給了才回答 |

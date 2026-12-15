@@ -1,7 +1,7 @@
 # RFC 0214：Fullscreen API（含 OOPIF 跨行程協調、全螢幕退出提示氣泡與 WebDriver `Fullscreen Window`）
 
 - 開始日期：2026-12-14
-- 狀態：🚧 已排程：2026-12-14
+- 狀態：✅ 已完成：2026-12-15
 - 細節：無（設計比較與細節併入本份）
 
 ## 摘要
@@ -45,8 +45,9 @@
 
 - `crates/site/src/permissions_policy.rs`：新增 `PermissionsPolicyFeature::Fullscreen = 16`（`"fullscreen"`，預設 `DefaultAllowlist::SelfOnly`），更新 `ALL` 與 `ALL_BITS`。
 - `crates/css`／`crates/style`／`crates/style_resolver`：新增 `PseudoClass::Fullscreen`（`:fullscreen`）、`FlatTree::pseudo_bits` 使用 `PSEUDO_FULLSCREEN = 1 << 30`、`AttributeChanges::FULLSCREEN = 1 << 21`、`:modal` 匹配條件擴充為 `is_modal_dialog || is_fullscreen`（`inert` 計算維持僅看 `is_modal_dialog`），並於 `crates/style_resolver/resources/html.css` 加入 WHATWG Fullscreen UA stylesheet。
-- `crates/dom`／`crates/dom_api`／`crates/dom_js`：擴充 `TopLayerData`（`is_fullscreen: Cell<bool>`）與 `DocumentData`（全螢幕堆疊、進入前捲動快照與 pending Promise／事件佇列），實作 `Element.requestFullscreen`、`Document.exitFullscreen`、`Document.fullscreenEnabled`、`Document.fullscreen`、`DocumentOrShadowRoot.fullscreenElement`、`onfullscreenchange`／`onfullscreenerror` 與 `HTMLIFrameElement.allowFullscreen`。
-- `crates/protocol`／`crates/browser`／`crates/renderer`：新增固定長度 `#[derive(MaxWireLen)]` 全螢幕協調訊息（零新增 `legacy_unbounded`），由 `WebContents`／`FrameTree` 維護單一權威跨行程全螢幕狀態機與祖先鏈同步。
+- `crates/dom`／`crates/dom_api`／`crates/dom_js`：擴充 `TopLayerData`（`is_fullscreen`、`is_direct_fullscreen`、`is_ancestor_fullscreen`）與 `DocumentData`（全螢幕堆疊、進入前捲動快照與 pending Promise／事件佇列），實作 `Element.requestFullscreen`、`Document.exitFullscreen`、`Document.fullscreenEnabled`、`Document.fullscreen`、`DocumentOrShadowRoot.fullscreenElement`、`onfullscreenchange`／`onfullscreenerror` 與 `HTMLIFrameElement.allowFullscreen`。
+- `crates/layout`／`crates/paint`／`crates/renderer`：於 `replaced_taffy_style` 保留 out-of-flow replaced 元素的百分比高度（使全螢幕 `<iframe>`／`<img>`／`<canvas>` 填滿視窗高度而非退回 150 px）、於 `paint`（`PrePaint`／`Painter`／`hit_test`／`intersection`）對 `iframe::backdrop` 隔離 `pseudo.is_none()` 與 `!hit.hit_backdrop`、於 `FrameView::update_style_and_layout_inner` 清除子 frame 過期 `pre` 快取，並於 `BeginMainFrame` 接通 `run_fullscreen_steps`。
+- `crates/protocol`／`crates/browser`：新增固定長度 `#[derive(MaxWireLen)]` 全螢幕協調訊息（零新增 `legacy_unbounded`），由 `WebContents`／`FullscreenCoordinator` 維護單一權威跨行程全螢幕狀態機與祖先鏈同步。
 - `crates/shell`／`crates/driver`：`BrowserView` 區分 `browser_fullscreen` 與 `tab_fullscreen` 雙旗標管理 chrome 隱藏、`winit::Window::set_fullscreen`、Browser 層 `Escape` 攔截、新增 `fullscreen_bubble.rs`（`ExclusiveAccessBubble`），並擴充 `protocol::automation::Bounds::window_state`、`AutomationSession` 與 `driver::session` 支援 WebDriver `Fullscreen Window`。
 
 ## 詳細設計
@@ -62,43 +63,43 @@
 - `crates/css/src/selector.rs` 新增 `PseudoClass::Fullscreen`（`"fullscreen"`）。
 - `crates/dom/src/style.rs` 新增 `AttributeChanges::FULLSCREEN: u32 = 1 << 21`；`crates/style/src/parallel.rs` 使用 `PSEUDO_FULLSCREEN: u32 = 1 << 30`（不加寬 `u32`）。
 - `crates/style` 的 `:modal` 選擇器（單執行緒 `selector.rs` 與平行 `parallel.rs`）改以 `cx.is_modal_element(node)` 判斷（`is_modal_dialog || is_fullscreen`）；文件 `inert` 計算維持僅檢查 `cx.topmost_modal_dialog(document)`，確保全螢幕元素不會讓背景節點變 `inert`。
-- `crates/style_resolver/resources/html.css` 新增 WHATWG Fullscreen UA 規則（對齊 Chromium `fullscreen.css`）：
-  - `:fullscreen:not(:root)`：`position: fixed !important; inset: 0 !important; width: 100% !important; height: 100% !important; margin: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; transform: none !important;`（搭配既有 Top Layer 掛載於 `LAYOUT_VIEW`）。
-  - `::backdrop` 已有 `position: fixed; inset: 0;`，補上 `:fullscreen::backdrop { background: black; }`（使 `<dialog>` 在同時全螢幕時以全螢幕黑底為主，對齊規範層疊順序）。
+- `crates/style_resolver/resources/html.css` 新增 WHATWG Fullscreen UA 規則（對齊 Chromium `fullscreen.css`，使用 `*|*` 讓 `<svg>` 與 `<math>` 同樣命中）：
+  - `*|*:not(:root):fullscreen`：`position: fixed !important; inset: 0 !important; width: 100% !important; height: 100% !important; margin: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; transform: none !important; object-fit: contain;`（搭配既有 Top Layer 掛載於 `LAYOUT_VIEW`；`crates/layout/src/lib.rs` 的 `replaced_taffy_style` 保留 out-of-flow replaced 元素的百分比／`stretch` 高度，使全螢幕 `<iframe>`／`<img>`／`<canvas>` 填滿完整視窗高度而非退回預設 150 px）。
+  - `*|*::backdrop` 已有 `position: fixed; inset: 0;`，補上 `*|*:not(:root):fullscreen::backdrop { background: black; }`（使 `<dialog>` 在同時全螢幕時以全螢幕黑底為主，對齊規範層疊順序）。
   - `iframe:fullscreen`：`border: none !important; padding: 0 !important;`。
-  - 若元素為 `:root`（`<html>`），依規範與 WPT `fullscreen-root-fills-page.html`／`fullscreen-root-block-size.html` 維持 root block 捲動行為，不被 `:not(:root)` 壓平。
+  - `crates/paint`（`PrePaint::child_frame`、`PrePaint::walk`、`Painter::content`、`hit_test_remote_frame`、`Walker::lines` 與 `collect_remote_frame_boxes`）嚴格以 `fragment.pseudo.is_none()` 與 `!hit.hit_backdrop` 隔離全螢幕 `<iframe>` 的 `::backdrop`，確保 `::backdrop` 永遠不會被當作嵌入或遠端子 frame 排版、繪製、命中或計入幾何。
+  - 若元素為 `:root`（`<html>`），依規範與 WPT `fullscreen-root-fills-page.html`／`fullscreen-root-block-size.html` 維持 root block 捲動行為，不被 `:not(:root)` 壓平（`style_resolver` 的 top-layer `position: absolute` 覆寫亦略過 `:root`）。
 
 ### 3. DOM 狀態機、Top Layer 整合與 Shadow DOM Retargeting
 
-- `dom::top_layer::TopLayerData` 新增 `is_fullscreen: Cell<bool>`（零新增 `GcObject`，`Node` 維持 `56 B`）。
+- `dom::top_layer::TopLayerData` 新增 `is_fullscreen`、`is_direct_fullscreen` 與 `is_ancestor_fullscreen`（`Cell<bool>`，零新增 `GcObject`，`Node` 維持 `56 B`）：當一個被直接全螢幕的 `<iframe>` 其內部子文件也進出全螢幕時，子文件退出僅清除 `is_ancestor_fullscreen` 而不誤退 `<iframe>` 本身（WHATWG Fullscreen iframe fullscreen flag）。
 - `DocumentData` 維護：
   - `top_layer_elements` 作為單一渲染排序堆疊；同一元素可同時具 `is_fullscreen` 與 `is_modal`／`popover_open`，僅在三種旗標全為 `false` 時才從 `top_layer_elements` 移出（避免退出全螢幕時誤刪仍開啟的 modal `<dialog>`，反之關閉 `<dialog>` 時也不誤刪仍在全螢幕的元素）。
-  - `fullscreen_elements`（或由 `top_layer_elements` 過濾 `is_fullscreen` 的有序清單）：頂端元素為 `fullscreenElement`；巢狀請求把新元素推到 Top Layer 最頂端並設 `is_fullscreen = true`，退出時只移除頂端（或被移除／跨文件移動的那一筆）。
-  - `saved_fullscreen_scroll: Option<(f32, f32)>`：於該文件從「無全螢幕元素」進入第一個全螢幕元素時記錄 viewport 捲動座標，於「最後一個全螢幕元素離開」時還原並 clamp 至合法可捲動範圍。
+  - `fullscreen_elements`（由 `top_layer_elements` 過濾 `is_fullscreen` 的有序清單）：頂端元素為 `fullscreenElement`；巢狀請求把新元素推到 Top Layer 最頂端並設 `is_fullscreen = true`，退出時只移除頂端（或被移除／跨文件移動的那一筆）。
+  - `saved_fullscreen_scroll: Option<(f32, f32)>`：於該文件從「無全螢幕元素」進入第一個全螢幕元素時記錄 viewport 捲動座標，於「最後一個全螢幕元素離開」時還原並 clamp 至合法可捲動範圍；若真視窗 OS 全螢幕退出時 viewport 尚未縮回導致捲動被夾住，保留目標座標並在後續 viewport resize 時由 `restore_scroll_after_viewport_resize` 補捲到位。
 - **前置與 element ready check**（WHATWG Fullscreen §4）：
   - 元素必須 connected，且須為 HTML namespace 元素（**排除 `<dialog>`**）、SVG `<svg>` 元素或 MathML `<math>` 元素（拒絕 `<dialog>`、其他 SVG 子元素如 `<rect>`／`<text>` 與非元素節點，且拒絕已顯示中之 popover；WPT `element-request-fullscreen-namespaces.html`、`element-request-fullscreen-svg-*.html`、`element-request-fullscreen-dialog.html` 與 `fullscreen-request-preconditions.html` 直接驗證此白名單）。
   - 同文件重複請求已於全螢幕堆疊中但非頂端的元素時，依 WHATWG Fullscreen 將該元素重排移至 Top Layer 頂端；重複請求已是頂端全螢幕元素時靜默 resolve 且不派發 `fullscreenchange`（WPT `fullscreen-reordering.html`、`element-request-fullscreen-same-element.html`）。
-  - `crates/style_resolver/resources/html.css` 的 `:fullscreen:not(:root)` 另包含非 `!important` 的 `object-fit: contain;`（讓作者 `:fullscreen` 規則可覆寫；WPT `fullscreen-ua-stylesheet.html`）。
   - 拒絕非 fully active 文件、缺 `PermissionsPolicyFeature::Fullscreen`、缺 transient user activation（依 WHATWG Fullscreen 規範，所有 `requestFullscreen()` 皆要求 transient activation 並消耗之，WPT `element-request-fullscreen-consume-user-activation.html` 驗證）、以及包含正在全螢幕子孫之特殊邊角（ready check）。
   - 進入全螢幕時依規範呼叫既有 `hide_all_popovers_until` 隱藏開啟中的 `popover="auto"`（WPT `fullscreen-hides-popovers.html`）。
 - **`DocumentOrShadowRoot.fullscreenElement` Shadow DOM retargeting**：對文件頂端全螢幕元素套用 DOM retarget 演算法（若該元素位於閉合或開放 shadow tree 內，外層 `document.fullscreenElement` 回傳其 shadow host，該 `shadowRoot.fullscreenElement` 回傳實際元素；WPT `shadowroot-fullscreen-element.html`）。
-- **事件與 Promise 時序**：`requestFullscreen()` 與 `exitFullscreen()` 回傳 `Promise<undefined>`；狀態變更排入下一個 animation frame（`BeginMainFrame` 之前置步驟，對應 WHATWG Fullscreen「run the fullscreen steps」），於 style／layout 之前同步更新全螢幕堆疊、依文件順序派發 `fullscreenchange`（`bubbles: true, composed: true`）或 `fullscreenerror`（`bubbles: true, composed: true`），再 resolve／reject 對應 Promise（WPT `element-request-fullscreen-timing.html`、`document-exit-fullscreen-timing.html`）。
-- **元素離樹／搬移**：於 `dom` 節點移除（`removed_connected`）與 `adopt` 跨文件移動時，若被移除子樹包含 `is_fullscreen` 元素，立即依規範執行 *unfullscreen an element* 並通知 Browser 協調退出（WPT `fullscreen/model/remove-*.html`、`move-*.html`）。
+- **事件與 Promise 時序**：`requestFullscreen()` 與 `exitFullscreen()` 回傳 `Promise<undefined>`；收到 Browser 授權／退出回覆後立即更新 DOM 全螢幕堆疊，將對應 Promise 與 `fullscreenchange` 排入文件佇列，於下一個 `BeginMainFrame` 的 `run_fullscreen_steps`（`update_animations` 之後、`run_animation_frames` 之前）中先結算延遲 Promise 並執行 `perform_microtask_checkpoint()`，緊接依樹序派發 `fullscreenchange`／`fullscreenerror`（`bubbles: true, composed: true`），確保 `await requestFullscreen(); await fullScreenChange();`、`window.event` 與跨行程 5-frame OOPIF 時序一致；若子 `<iframe>` 在 pending Promise 結算前即被移除，於 `frame_ops::frames_gone` 銷毀 realm 前先以 `resolver.get_creation_context` 在原 iframe realm 內 reject `TypeError`（不派發 `fullscreenerror`）。
+- **元素離樹／搬移與子 frame hit-test 快取**：於 `dom` 節點移除與 `adopt` 跨文件移動時，透過 `ElementChange::FullscreenElementRemoved { document, element, was_top }` 依 WHATWG Fullscreen removing steps 處理：移除非頂端元素時靜默移除且不發事件；移除頂端元素且仍有底層元素時非同步完整退出並以 `document` 為目標派發單一 `fullscreenchange`；移除唯一元素時立刻復原捲動、通知 Browser 並派發 `fullscreenchange`（WPT `fullscreen/model/remove-*.html`、`move-*.html`）。另於 `FrameView::update_style_and_layout_inner` 在清除子 frame 的 `needs_pre_paint` 時同步清除子 frame 獨立建立的 `child.pre` 快取（搭配 `update_pre_paint` 的 `Arc::ptr_eq` 過期防禦），確保子文件內 `elementsFromPoint()`／testdriver 點擊檢查永不命中改動前的舊 fragment。
 
 ### 4. 跨行程 IPC 與 Browser `FrameTree` 權威協調
 
 `protocol::renderer` 新增全固定長度 `#[derive(MaxWireLen)]` 訊息（零新增 `legacy_unbounded`，均補 `/// @boundary` 與更新 `crates/protocol/MESSAGES.md`）：
 
-- `RendererHostMsg::EnterFullscreen { request_id: u64, frame: LocalFrameToken }`
-  - `/// @boundary size=fixed; reply=RendererMsg::FullscreenEntered/FullscreenRejected; retain=frame-tree; auth=renderer-frame`
+- `RendererHostMsg::RequestFullscreen { request_id: u64, frame: LocalFrameToken }`
+  - `/// @boundary size=fixed; reply=RendererMsg::EnterFullscreen/FullscreenRejected; retain=frame-tree; auth=renderer-frame`
   - 驗證送訊 renderer 擁有該 `frame`（否則記 `BadMessageReason::InvalidFullscreenRequest` 並於 `crates/browser/src/bad_message.rs` 登記為 `SenderChecked`）；Browser 檢查分頁為活躍前景分頁、節點存在且 `PermissionsPolicyFeature::Fullscreen` 允許。
-  - 若通過：Browser 記錄 `WebContents::fullscreen_state`（目標 `FrameTreeNodeId`、祖先鏈與單調 `generation`）、觸發 `ContentsEvent::FullscreenChanged(true)` 讓 `BrowserView` 進入 DOM 全螢幕，向**目標節點與每個跨行程祖先節點**下發 `RendererMsg::EnterFullscreen { request_id, frame, is_target, target_child_remote }`（同行程祖先則由該 local root 一次處理）；若遭拒則回覆 `RendererMsg::FullscreenRejected { request_id }`。
-- `RendererHostMsg::ExitFullscreen { request_id: u64, frame: LocalFrameToken }`
-  - `/// @boundary size=fixed; reply=RendererMsg::FullscreenExited; retain=frame-tree; auth=renderer-frame`
-  - 處理網頁端 `document.exitFullscreen()`（包含從頂層退出整條跨站鏈，或子 frame 內巢狀退出一層後仍維持全螢幕的區分）。
-- `RendererHostMsg::DidExitFullscreenLocal { frame: LocalFrameToken }`
+  - 若通過：Browser 經 `FullscreenCoordinator` 記錄目標 `FrameTreeNodeId`、祖先鏈與單調 `generation`、觸發 `ContentsEvent::FullscreenChanged(true)` 讓 `BrowserView` 進入 DOM 全螢幕，向**目標節點與每個跨行程祖先節點**下發 `RendererMsg::EnterFullscreen { generation, frame, target: FullscreenEnterTarget }`（涵蓋 `Target { request_id }` 與 `Ancestor { child: FrameToken }`）；若遭拒則回覆 `RendererMsg::FullscreenRejected { request_id, frame }`。
+- `RendererHostMsg::ExitFullscreen { request_id: u64, frame: LocalFrameToken, exits_document: bool }`
+  - `/// @boundary size=fixed; reply=RendererMsg::ExitFullscreen; retain=frame-tree; auth=renderer-frame`
+  - 處理網頁端 `document.exitFullscreen()` 與頂端離樹全退（包含從頂層退出整條跨站鏈，或子 frame 內巢狀退出一層後仍維持全螢幕的區分）。
+- `RendererHostMsg::DidExitFullscreenLocal { frame: LocalFrameToken, generation: u64 }`
   - `/// @boundary size=fixed; retain=frame-tree; auth=renderer-frame`
-  - 當 renderer 因全螢幕元素離樹或已無剩餘全螢幕元素而本地退出時通知 Browser 收起祖先鏈與還原視窗。
+  - 當 renderer 因全螢幕元素離樹或已無剩餘全螢幕元素而本地退出時通知 Browser 收起祖先鏈與還原視窗（過期 `generation` 靜默忽略）。
 - `RendererMsg::EnterFullscreen`／`RendererMsg::FullscreenRejected`／`RendererMsg::ExitFullscreen`
   - Browser 主動退出條件（全部統一走 `WebContents::exit_fullscreen()`）：使用者按 `Escape`、切換至別的分頁、主 frame 或全螢幕鏈上任一 frame 跨文件導覽 commit、目標或祖先子行程崩潰（`renderer_gone_for`）、分頁關閉或視窗離開系統全螢幕。
 
@@ -123,19 +124,7 @@
 
 ### 測試
 
-- **單元與整合測試**：
-  - `site`：`PermissionsPolicyFeature::Fullscreen` 標頭／`<iframe allow>`／`<iframe allowfullscreen>` 優先序與繼承測試。
-  - `css`／`style`：`:fullscreen`、`:modal`（全螢幕匹配 `:modal` 但不置 `inert`）、UA stylesheet、單／平行 style 交叉檢查與 invalidation。
-  - `dom`／`dom_api`／`dom_js`：ready check、元素 namespace 白名單、巢狀堆疊、隱藏 auto popover、Shadow DOM `fullscreenElement` retargeting、離樹／搬移自動退出、捲動復原、Promise 與事件順序。
-  - `browser`／`shell`：單行程與真實多行程 OOPIF 跨站 `<iframe>` 全螢幕進入／退出／導覽／子崩潰／切分頁／`Escape` 攔截、`ExclusiveAccessBubble` 排版與 3 秒到期、以及 `browser_fullscreen` 與 `tab_fullscreen` 疊加狀態機測試。
-  - `driver`：WebDriver `Fullscreen Window` 進入與 `SetWindowRect` 退出還原測試。
-- **WPT 與情境**：
-  - 於 `tests/wpt/include.txt` 納管 `fullscreen/`（排除需 Keyboard Lock API 與 Multi-Screen `options.screen` 的子測試並於 `.ini` 註明原因），以及執行 `wdspec` 的 `fullscreen_window` 相關測試。
-  - 於 `resources/demo.html`（`about:demo`）新增 `#fullscreen-demo` 區塊，於 `tests/scenarios/` 新增 `fullscreen.txt` 情境，並於真視窗執行 `python3 scripts/test.py scenarios --window fullscreen` 檢視截圖。
-- **Mutation test 與靜態檢查**：
-  - 每個階段撰寫 mutation spec 並執行 `python3 scripts/test.py mutate`；執行 `sanity.py`（`docs`、`deps`、`boundary`、`numerics`、`spans`、`tests`、`unsafe`）與 `scripts/protocol_overview.py --check`。
-  - 因擴充 `TopLayerData`／`DocumentData` GC 欄位，merge 後手動於 GitHub Actions 觸發 `nightly.yml` 驗證 GC `matrix`／`fuzz`。
-- **需人工確認項目**：macOS／Windows 真視窗下全螢幕進出過渡、`Escape` 實體按鍵體驗、以及頂部 3 秒提示氣泡的視覺位置與清晰度。
+完整驗收項目、單元／整合測試、mutation test（四階段累計全數抓到）、WPT `fullscreen/` 與 `wdspec` 納管結果、以及真視窗情境檢查詳見 [`progress.md`](progress.md)；目前仍然成立的已知限制集中記於 `docs/limitations.md`，測試守不住的邊界與手動確認項目記於 `docs/test-gaps.md`。因擴充 `TopLayerData`／`DocumentData` GC 欄位，merge 回 `main` 後須於 GitHub Actions 手動觸發 `nightly.yml` 驗證 GC `matrix`／`fuzz`。
 
 ### 分階段
 
@@ -187,11 +176,14 @@
 10. **決定 3-1A（`ExclusiveAccessBubble` 樣式、深淺主題與文案）**：採固定深色半透明圓角藥丸（不隨系統淺／深主題反白），頂部水平置中距頂緣 `16 CSS px`，高度自適應（左右內距 `16 px`、上下內距 `10 px`、圓角 `20 px`、`SHADOW_MARGIN = 12 px`），指標穿透、不搶焦點；文案為 `"Press "` + `[Esc]` 鍵帽框 + `" to exit full screen"`；於 `theme::ColorToken` 新增 `FullscreenBubbleBackground`（`rgba(32, 33, 36, 224)`）、`FullscreenBubbleBorder`（`rgba(255, 255, 255, 38)`）、`FullscreenBubbleText`（`#FFFFFF`）、`FullscreenBubbleKeyBorder`（`rgba(255, 255, 255, 160)`）與 `FullscreenBubbleKeyBackground`（`rgba(255, 255, 255, 24)`），深淺主題共用高對比浮動色系。理由：對齊 Chromium `ExclusiveAccessBubbleViews`／`SubtleNotificationView`，在純黑影片與純白網頁上皆具清晰對比且不刺眼。
 11. **決定 3-2A（`winit` 真視窗切換與 OS 原生退出同步）**：`window.rs` 以 `applied_fullscreen` 與 `os_fullscreen_confirmed` 兩階段鎖存同步 `winit::window::Fullscreen::Borderless(None)`；僅在確認曾進入 OS 全螢幕（`os_fullscreen_confirmed == true`）後觀察到 `window.fullscreen().is_none()` 時，才判定為 OS 原生退出並呼叫 `BrowserView::on_os_exited_fullscreen()` 同步退出 DOM 全螢幕。理由：純 safe Rust 即可兼顧 Windows／Linux 即時性與 macOS 非同步過渡安全，對齊 Chromium `NativeWidgetNSWindowBridge`。
 
+2026-12-15 確認（第 4 階段）：
+
+12. **決定 4-1A（Headless `Browser.setWindowBounds({ windowState: "fullscreen" })` 目標尺寸）**：`BrowserView::screen_info` 有值時展開至 `screen_info.rect`；headless 預設 `screen_info == None` 時維持目前視窗尺寸，僅保存 `saved_normal_bounds` 並將 `browser_fullscreen` 設為 `true`。理由：對齊 Chromium Headless（`HeadlessWindowTreeHost`），免去無謂大尺寸離屏紋理重建並讓 `window.size` 與 `screen.width × screen.height` 維持自洽。
+13. **決定 4-2A（WebDriver `SetWindowRect` 退出全螢幕還原時序與 CDP `Bounds` 參數規則）**：`Browser.setWindowBounds` 支援 `windowState: "normal" | "fullscreen"`（其餘值及 `"fullscreen"` 併用幾何欄位均回 `INVALID_PARAMS`），並在單次原子命令內處理退出 `browser_fullscreen` 與套用目標幾何；WebDriver `SetWindowRect` 於目前處於全螢幕時（包含全 `null` 的 `{}`）送出 `windowState: "normal"` 並套用指定欄位；真視窗在尺寸將改變時等待對應 `Resized` 後回覆。理由：單次往返不閃動，完整對齊 W3C WebDriver §11.7 與 Chromium `BrowserHandler::SetWindowBounds`。
+
 ## 待決定
 
-各階段開工前逐條確認的細部設計問題：
-
-- **第 4 階段前**：headless 模式下 `Browser.setWindowBounds({ windowState: "fullscreen" })` 應採用的目標視窗尺寸（沿用虛擬螢幕尺寸或固定預設大小），以及 WebDriver `SetWindowRect` 退出全螢幕後的還原時序。
+無（本 RFC 所有設計與階段細部決定皆已確認）。
 
 ## 之後的可能
 

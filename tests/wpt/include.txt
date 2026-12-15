@@ -87,8 +87,8 @@ geolocation/
 screen-wake-lock/
 
 # Read-only `ScreenOrientation` surface (`idlharness`, argument validation, and
-# the tests that exercise non-fullscreen behavior; the remaining files in
-# `screen-orientation/` require `Element.requestFullscreen()` or window
+# the tests that exercise non-locking behavior; the remaining files in
+# `screen-orientation/` require screen orientation locking or window
 # minimization).
 screen-orientation/idlharness.window.js
 screen-orientation/lock-bad-argument.html
@@ -171,9 +171,10 @@ html/cross-origin-opener-policy/
 # credentialless>`) expected to fail, or `disabled` where it would time out.
 html/cross-origin-embedder-policy/
 # `Permissions-Policy` IDL and historical tests (other `permissions-policy/`
-# files hardcode unimplemented features such as `fullscreen`; feature-specific
-# policy tests live in `geolocation/`, `screen-wake-lock/`, `xhr/`,
-# `client-hints/permissions-policy/`, and `html/cross-origin-embedder-policy/`).
+# files hardcode unimplemented features such as `payment` or `accelerometer`;
+# feature-specific policy tests live in `fullscreen/`, `geolocation/`,
+# `screen-wake-lock/`, `xhr/`, `client-hints/permissions-policy/`, and
+# `html/cross-origin-embedder-policy/`).
 permissions-policy/idlharness.window.js
 permissions-policy/historical.html
 permissions-policy/historical-feature-policy-header.html
@@ -7590,3 +7591,9 @@ html/semantics/popovers/toggleevent-interface.html
 
 # `HTMLElement.innerText` and `HTMLElement.outerText` getters and setters.
 html/dom/elements/the-innertext-and-outertext-properties/
+
+# Fullscreen API (`Element.requestFullscreen()`, `Document.exitFullscreen()`,
+# `fullscreenEnabled`, `fullscreenElement`, `:fullscreen` / `::backdrop`,
+# OOPIF coordination). Out-of-scope timeout tests (Keyboard Lock, `<object>`,
+# empty `<video>`/`<frameset>` crashtests) are disabled in `metadata/`.
+fullscreen/

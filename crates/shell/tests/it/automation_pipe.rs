@@ -4734,3 +4734,141 @@ fn http_204_and_205_navigate_returns_aborted_and_does_not_hang_wait_for_load() {
 
     assert!(browser.end().success());
 }
+
+/// CDP `Browser.getWindowForTarget` and `Browser.setWindowBounds` `windowState`
+/// (`"normal"` / `"fullscreen"`), error handling, atomic exit on geometry, and
+/// stacking with DOM Element Fullscreen.
+#[test]
+fn window_state_fullscreen_and_normal_via_cdp() {
+    let page = r#"<!DOCTYPE html>
+<style>html, body { margin: 0 } #btn { width: 120px; height: 40px; background: #0a5 }</style>
+<button id="btn">fs</button>
+<p id="out">none</p>
+<script>
+const btn = document.getElementById('btn');
+const out = document.getElementById('out');
+document.addEventListener('fullscreenchange', () => {
+  out.textContent = document.fullscreenElement ? document.fullscreenElement.id : 'none';
+});
+btn.addEventListener('click', () => { btn.requestFullscreen(); });
+</script>"#;
+    let server = server(&[("/", Route::ok("text/html", page))]);
+    let mut browser = Browser::start();
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+
+    let get_bounds = |browser: &mut Browser| {
+        browser
+            .call(None, "Browser.getWindowForTarget", json!({}))
+            .unwrap()["bounds"]
+            .clone()
+    };
+    let set_bounds = |browser: &mut Browser, bounds: Value| {
+        browser.call(
+            None,
+            "Browser.setWindowBounds",
+            json!({ "windowId": 1, "bounds": bounds }),
+        )
+    };
+
+    // Baseline normal bounds.
+    set_bounds(
+        &mut browser,
+        json!({ "left": 12, "top": 24, "width": 640, "height": 480 }),
+    )
+    .unwrap();
+    assert_eq!(
+        get_bounds(&mut browser),
+        json!({ "left": 12, "top": 24, "width": 640, "height": 480, "windowState": "normal" })
+    );
+
+    // Unsupported windowState values and fullscreen+geometry fail with INVALID_PARAMS.
+    for bad in [
+        json!({ "windowState": "minimized" }),
+        json!({ "windowState": "maximized" }),
+        json!({ "windowState": "bogus" }),
+        json!({ "windowState": "fullscreen", "width": 500 }),
+        json!({ "windowState": "fullscreen", "left": 0 }),
+    ] {
+        assert_eq!(
+            set_bounds(&mut browser, bad).unwrap_err().code,
+            INVALID_PARAMS
+        );
+    }
+
+    // Enter browser fullscreen (idempotent) and restore via windowState: "normal".
+    set_bounds(&mut browser, json!({ "windowState": "fullscreen" })).unwrap();
+    assert_eq!(get_bounds(&mut browser)["windowState"], "fullscreen");
+    set_bounds(&mut browser, json!({ "windowState": "fullscreen" })).unwrap();
+    assert_eq!(get_bounds(&mut browser)["windowState"], "fullscreen");
+    set_bounds(&mut browser, json!({ "windowState": "normal" })).unwrap();
+    assert_eq!(
+        get_bounds(&mut browser),
+        json!({ "left": 12, "top": 24, "width": 640, "height": 480, "windowState": "normal" })
+    );
+
+    // Geometry-only while fullscreen exits fullscreen atomically and keeps unspecified fields.
+    set_bounds(&mut browser, json!({ "windowState": "fullscreen" })).unwrap();
+    assert_eq!(get_bounds(&mut browser)["windowState"], "fullscreen");
+    set_bounds(&mut browser, json!({ "width": 500 })).unwrap();
+    assert_eq!(
+        get_bounds(&mut browser),
+        json!({ "left": 12, "top": 24, "width": 500, "height": 480, "windowState": "normal" })
+    );
+
+    // Stack browser fullscreen + DOM fullscreen: Escape exits DOM fullscreen
+    // while keeping browser windowState == "fullscreen", then "normal" exits it.
+    set_bounds(&mut browser, json!({ "windowState": "fullscreen" })).unwrap();
+    assert_eq!(get_bounds(&mut browser)["windowState"], "fullscreen");
+    browser.click("#btn");
+    let deadline = Instant::now() + TIMEOUT;
+    while browser.query("#out")["element"]["text"] != "btn" {
+        assert!(Instant::now() < deadline, "DOM fullscreen did not enter");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(get_bounds(&mut browser)["windowState"], "fullscreen");
+    browser
+        .call(
+            None,
+            "Machopo.dispatchWindowInput",
+            json!({ "type": "key", "key": "Escape" }),
+        )
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while browser.query("#out")["element"]["text"] != "none" {
+        assert!(
+            Instant::now() < deadline,
+            "Escape did not exit DOM fullscreen"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        get_bounds(&mut browser)["windowState"],
+        "fullscreen",
+        "exiting DOM fullscreen must preserve stacked browser fullscreen"
+    );
+    set_bounds(&mut browser, json!({ "windowState": "normal" })).unwrap();
+    assert_eq!(get_bounds(&mut browser)["windowState"], "normal");
+
+    // DOM fullscreen alone sets windowState == "fullscreen", and
+    // windowState == "normal" exits DOM fullscreen too.
+    browser.click("#btn");
+    let deadline = Instant::now() + TIMEOUT;
+    while browser.query("#out")["element"]["text"] != "btn" {
+        assert!(Instant::now() < deadline, "DOM fullscreen did not re-enter");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(get_bounds(&mut browser)["windowState"], "fullscreen");
+    set_bounds(&mut browser, json!({ "windowState": "normal" })).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while browser.query("#out")["element"]["text"] != "none" {
+        assert!(
+            Instant::now() < deadline,
+            "windowState: normal did not exit DOM fullscreen"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(get_bounds(&mut browser)["windowState"], "normal");
+
+    assert!(browser.end().success());
+}

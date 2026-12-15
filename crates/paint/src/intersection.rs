@@ -737,7 +737,8 @@ fn collect_remote_frame_boxes(
     wanted: &NodeIdHashSet,
     found: &mut NodeIdHashMap<(RectF, PropertyTreeState, bool)>,
 ) {
-    if let Some(node) = fragment.node
+    if fragment.pseudo.is_none()
+        && let Some(node) = fragment.node
         && wanted.contains(&node)
     {
         let properties = pre.properties(fragment);

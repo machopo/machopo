@@ -377,6 +377,9 @@ pub struct BrowserView {
     /// stacks with `tab_fullscreen` so exiting DOM fullscreen preserves an
     /// already-fullscreen browser window.
     browser_fullscreen: bool,
+    /// Window origin and size (CSS px) saved right before entering
+    /// `browser_fullscreen`, restored when returning to `"normal"`.
+    saved_normal_bounds: Option<(PointF, SizeF)>,
     /// Active tab in DOM Element Fullscreen (`Element.requestFullscreen()`).
     tab_fullscreen: Option<TabId>,
     /// Whether interactive fullscreen exit hint bubbles (`ExclusiveAccessBubble`)
@@ -513,6 +516,7 @@ impl BrowserView {
             block_popups_override: None,
             wrap_next_take_focus: None,
             browser_fullscreen: false,
+            saved_normal_bounds: None,
             tab_fullscreen: None,
             show_fullscreen_bubble: false,
             fullscreen_bubble_until: None,
@@ -532,9 +536,49 @@ impl BrowserView {
     }
 
     /// Sets browser-level fullscreen state (independent of DOM Element
-    /// Fullscreen).
+    /// Fullscreen), saving current normal bounds when entering from non-fullscreen.
     pub fn set_browser_fullscreen(&mut self, fullscreen: bool) {
-        self.browser_fullscreen = fullscreen;
+        if fullscreen {
+            if !self.browser_fullscreen && !self.size.is_empty() {
+                let scale = if self.scale > 0.0 && self.scale.is_finite() {
+                    self.scale
+                } else {
+                    1.0
+                };
+                self.saved_normal_bounds = Some((
+                    self.origin,
+                    SizeF::new(
+                        self.size.width as f32 / scale,
+                        self.size.height as f32 / scale,
+                    ),
+                ));
+            }
+            self.browser_fullscreen = true;
+        } else {
+            self.browser_fullscreen = false;
+            self.saved_normal_bounds = None;
+        }
+    }
+
+    /// Exits browser-level and any active tab-level fullscreen (for CDP
+    /// `windowState: "normal"` / WebDriver `SetWindowRect`), returning the
+    /// saved pre-fullscreen normal bounds if any.
+    pub fn exit_all_fullscreen(&mut self) -> Option<(PointF, SizeF)> {
+        self.browser_fullscreen = false;
+        let saved = self.saved_normal_bounds.take();
+        self.exit_tab_fullscreen();
+        saved
+    }
+
+    /// Normal window origin and size (CSS px) saved before entering browser
+    /// fullscreen, if any.
+    pub fn saved_normal_bounds(&self) -> Option<(PointF, SizeF)> {
+        self.saved_normal_bounds
+    }
+
+    /// Hosting platform monitor metrics, if reported by the platform window.
+    pub fn screen_info(&self) -> Option<protocol::renderer::ScreenInfo> {
+        self.screen_info
     }
 
     /// Whether the platform window should be in OS borderless fullscreen:
@@ -576,19 +620,11 @@ impl BrowserView {
         false
     }
 
-    /// Earliest timer deadline requiring an event-loop wakeup across input
-    /// router `ASK` timeouts and the fullscreen exit hint bubble.
-    pub fn next_wake_deadline(&self) -> Option<Instant> {
-        [self.next_ask_deadline(), self.fullscreen_bubble_until]
-            .into_iter()
-            .flatten()
-            .min()
-    }
-
     /// Synchronizes browser state when the OS window exited fullscreen
     /// externally (for example via the macOS green button, menu bar, or WM).
     pub fn on_os_exited_fullscreen(&mut self) {
         self.browser_fullscreen = false;
+        self.saved_normal_bounds = None;
         self.exit_tab_fullscreen();
     }
 
@@ -621,10 +657,10 @@ impl BrowserView {
             return;
         };
         self.fullscreen_bubble_until = None;
+        self.relayout();
         if let Some(contents) = self.contents_mut(tab) {
             contents.exit_fullscreen();
         }
-        self.relayout();
         self.update();
     }
 

@@ -443,6 +443,16 @@ requestAnimationFrame(() => {
     setTimeout(() => {
       log.push('err-timeout-after-raf:' + sawRaf);
       publish();
+      // Phase 1b: once the frame is idle (no DOM/scroll/observer changes),
+      // queue a bare `fullscreenerror` from a timer and verify that
+      // `request_next_frame_if_dom_changed` still schedules BeginMainFrame.
+      setTimeout(() => {
+        document.addEventListener('fullscreenerror', () => {
+          log.push('idle-err-fired');
+          publish();
+        }, { once: true });
+        enter.requestFullscreen().catch(() => {});
+      }, 80);
     }, 0);
     requestAnimationFrame(() => {
       sawRaf = true;
@@ -514,16 +524,12 @@ race.addEventListener('click', () => {
     let mut h = FullscreenHarness::start(in_process(), Size::new(640, 480));
     h.view.navigate(&srv.url("/"));
 
-    // Wait for Phase 1 (fullscreenerror -> same-frame rAF -> timeout).
-    h.wait_for(|h| {
-        h.view
-            .web_contents()
-            .title()
-            .contains("err-timeout-after-raf:")
-    });
+    // Wait for Phase 1 + Phase 1b (idle fullscreenerror with zero DOM mutations).
+    h.wait_for(|h| h.view.web_contents().title().contains("idle-err-fired"));
     let title = h.view.web_contents().title().to_owned();
     assert!(
-        title.contains("err-catch|err-event:true|err-raf|err-timeout-after-raf:true"),
+        title
+            .contains("err-catch|err-event:true|err-raf|err-timeout-after-raf:true|idle-err-fired"),
         "unexpected fullscreenerror timing log: {title}"
     );
     assert!(!h.view.web_contents().is_fullscreen());
@@ -791,11 +797,17 @@ sync();
         .contents_mut(TabId(0))
         .unwrap()
         .devtools_attach("fs-test");
-    h.view.contents_mut(TabId(0)).unwrap().devtools_message(
-        "fs-test",
-        r#"{"id":1,"method":"Runtime.evaluate","params":{"expression":"window.__parentExit()"}}"#
-            .to_owned(),
-        false,
+    assert!(
+        h.view
+            .contents_mut(TabId(0))
+            .unwrap()
+            .devtools_message(
+                "fs-test",
+                r#"{"id":1,"method":"Runtime.evaluate","params":{"expression":"window.__parentExit()"}}"#
+                    .to_owned(),
+                false,
+            )
+            .is_ok()
     );
     h.wait_for(|h| {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(h.view.web_contents().title()) else {
@@ -834,11 +846,17 @@ sync();
     assert_eq!(h.fullscreen_events, vec![true, false, true]);
 
     // Ask b.test to call document.exitFullscreen() -> a.test restores #outer, tab stays fullscreen!
-    h.view.contents_mut(TabId(0)).unwrap().devtools_message(
-        "fs-test",
-        r#"{"id":2,"method":"Runtime.evaluate","params":{"expression":"window.__childExit()"}}"#
-            .to_owned(),
-        false,
+    assert!(
+        h.view
+            .contents_mut(TabId(0))
+            .unwrap()
+            .devtools_message(
+                "fs-test",
+                r#"{"id":2,"method":"Runtime.evaluate","params":{"expression":"window.__childExit()"}}"#
+                    .to_owned(),
+                false,
+            )
+            .is_ok()
     );
     h.wait_for(|h| {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(h.view.web_contents().title()) else {
@@ -884,11 +902,17 @@ sync();
         };
         h.view.web_contents().is_fullscreen() && v["aFs"] == "fb" && v["bFs"] == "vid"
     });
-    h.view.contents_mut(TabId(0)).unwrap().devtools_message(
-        "fs-test",
-        r#"{"id":3,"method":"Runtime.evaluate","params":{"expression":"window.__removeUnderneath(); window.__childExit()"}}"#
-            .to_owned(),
-        false,
+    assert!(
+        h.view
+            .contents_mut(TabId(0))
+            .unwrap()
+            .devtools_message(
+                "fs-test",
+                r#"{"id":3,"method":"Runtime.evaluate","params":{"expression":"window.__removeUnderneath(); window.__childExit()"}}"#
+                    .to_owned(),
+                false,
+            )
+            .is_ok()
     );
     h.wait_for(|h| {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(h.view.web_contents().title()) else {
@@ -1111,7 +1135,7 @@ sync();
     // 4. 3-second ExclusiveAccessBubble deadline auto-hides the pill without exiting fullscreen.
     let deadline = h
         .view
-        .next_wake_deadline()
+        .next_deadline()
         .expect("fullscreen bubble deadline scheduled");
     assert!(
         !h.view

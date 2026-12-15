@@ -1133,7 +1133,12 @@ impl FrameView {
 
     /// Pre-paint of the last layout, if it is out of date.
     pub(crate) fn update_pre_paint(&mut self) {
-        if self.pre.is_none() || self.needs_pre_paint || self.scroll.needs_pre_paint {
+        let stale = self
+            .pre
+            .as_ref()
+            .zip(self.fragment.as_ref())
+            .is_some_and(|((pre_frag, _), cur_frag)| !Arc::ptr_eq(pre_frag, cur_frag));
+        if self.pre.is_none() || stale || self.needs_pre_paint || self.scroll.needs_pre_paint {
             let fragment = self.fragment.clone().expect("just laid out");
             let previous = self.pre.take().map(|(_, pre)| pre);
             let children = self.child_frames();
@@ -1464,7 +1469,17 @@ impl FrameView {
                     self.needs_pre_paint = true;
                 }
                 // It is pre-painted and painted with this frame (`child_frames`),
-                // never on its own: what it needed, this frame does now.
+                // never on its own: what it needed, this frame does now. Clear
+                // any standalone pre-paint cache created for direct child-frame
+                // hit tests (`elementsFromPoint` / `elementFromPoint`) so later
+                // queries rebuild against the updated fragment and scroll state.
+                if laid_out
+                    || child.paint_dirty
+                    || child.needs_pre_paint
+                    || child.scroll.needs_pre_paint
+                {
+                    child.pre = None;
+                }
                 child.paint_dirty = false;
                 child.needs_pre_paint = false;
                 child.scroll.needs_pre_paint = false;
@@ -8283,5 +8298,62 @@ mod tests {
         assert!(ta_state.editable);
         assert!(ta_state.ime_enabled);
         assert!(ta_state.caret_rect.is_some());
+    }
+
+    /// Calling `elements_at()` directly on an in-process child `FrameView`
+    /// populates `child.pre`. When the child DOM subsequently mutates and the
+    /// parent's `update_style_and_layout` lays out the child and clears
+    /// `child.needs_pre_paint`, `child.pre` must also be cleared so subsequent
+    /// `elements_at()` calls rebuild against the new fragment tree instead of
+    /// returning stale pre-mutation hits.
+    #[test]
+    fn child_frame_elements_at_invalidates_pre_paint_cache_after_mutation() {
+        let (mut page, child_doc) = page_with_child(
+            "<!doctype html><body style='margin: 0'>\
+             <div id=under style='position: fixed; left: 0; top: 0; width: 100px; height: 50px'></div>\
+             <div id=cover style='position: fixed; left: 0; top: 0; width: 100px; height: 50px'></div>\
+             </body>",
+        );
+        let (under_id, cover_id) = page.dom.read(|cx| {
+            let doc = cx.node_by_id(child_doc).unwrap();
+            let body = cx.last_child(cx.last_child(doc).unwrap()).unwrap();
+            let under = cx.first_child(body).unwrap();
+            let cover = cx.next_sibling(under).unwrap();
+            (cx.node_id(under), cx.node_id(cover))
+        });
+
+        // Populate child's standalone `pre` cache via `elements_at`.
+        let initial = page
+            .view
+            .children
+            .first_mut()
+            .expect("child view")
+            .elements_at(PointF::new(20.0, 20.0));
+        assert_eq!(initial.first().copied(), Some(cover_id));
+
+        // Hide `#cover` in the child document and run the parent's layout update
+        // (which clears `child.needs_pre_paint` after propagating to parent).
+        page.dom.mutate(|cx| {
+            let cover = cx.node_by_id(cover_id).unwrap();
+            cx.set_attribute(
+                cover,
+                "style",
+                "display: none; position: fixed; left: 0; top: 0; width: 100px; height: 50px",
+            );
+        });
+        page.update(SIZE, 1.0);
+
+        // `elements_at` must rebuild `child.pre` and hit `#under`, NOT `#cover`.
+        let after = page
+            .view
+            .children
+            .first_mut()
+            .expect("child view")
+            .elements_at(PointF::new(20.0, 20.0));
+        assert_eq!(
+            after.first().copied(),
+            Some(under_id),
+            "stale child FrameView::pre cache must not return removed/hidden #cover: {after:?}"
+        );
     }
 }

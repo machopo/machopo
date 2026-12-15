@@ -930,6 +930,9 @@ pub struct DocumentData {
     /// "run the fullscreen steps" (Blink's `Fullscreen::event_queue_`).
     pub(crate) pending_fullscreen_events:
         LocalExternal<RefCell<Vec<top_layer::PendingFullscreenEvent>>>,
+    /// Fullscreen enter/exit promise IDs waiting to resolve after
+    /// `fullscreenchange` is dispatched in `run_fullscreen_steps`.
+    pub(crate) pending_fullscreen_promises: LocalExternal<RefCell<Vec<u64>>>,
 }
 
 /// A document's readiness (HTML's "current document readiness",

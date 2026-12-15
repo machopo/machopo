@@ -3452,6 +3452,28 @@ pub(crate) fn resolve_promise_with_read(
     resolver.resolve(scope, value);
 }
 
+fn build_rejection_reason<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    error: &ApiError,
+) -> Option<v8::Local<'s, v8::Value>> {
+    v8::tc_scope!(let tc, scope);
+    {
+        let mut inner = crate::state::scope(tc)?;
+        match error {
+            ApiError::Type(message) => crate::throw_type_error(inner.scope(), message),
+            ApiError::Range(message) => crate::strings::throw_range_error(inner.scope(), message),
+            ApiError::Dom(exception) => exception::throw_dom_exception(
+                &mut inner,
+                exception.name.name(),
+                &exception.message,
+            ),
+            ApiError::Aborted(signal) => throw_abort_reason(&mut inner, &signal.0),
+            ApiError::Thrown => throw_script_threw(inner.scope()),
+        }
+    }
+    tc.exception()
+}
+
 pub(crate) fn settle_promises(
     scope: &mut Scope<'_, '_, '_>,
     promises: &[u64],
@@ -3470,36 +3492,32 @@ pub(crate) fn settle_promises(
     if resolvers.is_empty() {
         return;
     }
-    let reason = error.and_then(|error| {
-        v8::tc_scope!(let tc, scope.scope());
-        {
-            let mut inner = crate::state::scope(tc)?;
-            match error {
-                ApiError::Type(message) => crate::throw_type_error(inner.scope(), message),
-                ApiError::Range(message) => {
-                    crate::strings::throw_range_error(inner.scope(), message)
-                }
-                ApiError::Dom(exception) => exception::throw_dom_exception(
-                    &mut inner,
-                    exception.name.name(),
-                    &exception.message,
-                ),
-                ApiError::Aborted(signal) => throw_abort_reason(&mut inner, &signal.0),
-                ApiError::Thrown => throw_script_threw(inner.scope()),
-            }
-        }
-        tc.exception()
-    });
     let scope = scope.scope();
+    let current_ctx = scope.get_current_context();
+    let mut cached_reason: Option<Option<v8::Local<'_, v8::Value>>> = None;
     for resolver in resolvers {
         let resolver = v8::Local::new(scope, resolver);
-        match reason {
-            Some(reason) => resolver.reject(scope, reason),
+        match error {
+            Some(err) => {
+                let target_ctx = resolver.get_creation_context(scope).unwrap_or(current_ctx);
+                if target_ctx == current_ctx {
+                    let reason =
+                        *cached_reason.get_or_insert_with(|| build_rejection_reason(scope, err));
+                    if let Some(reason) = reason {
+                        resolver.reject(scope, reason);
+                    }
+                } else {
+                    let target_scope = &mut v8::ContextScope::new(scope, target_ctx);
+                    if let Some(reason) = build_rejection_reason(target_scope, err) {
+                        resolver.reject(target_scope, reason);
+                    }
+                }
+            }
             None => {
                 let undefined = v8::undefined(scope);
-                resolver.resolve(scope, undefined.into())
+                resolver.resolve(scope, undefined.into());
             }
-        };
+        }
     }
 }
 

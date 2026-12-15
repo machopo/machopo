@@ -21,7 +21,7 @@ use browser::{ContentsEvent, NetworkContextParams};
 use crossbeam_channel::unbounded;
 use gfx::{PointF, RectF, Size};
 use protocol::TabId;
-use protocol::automation::Message;
+use protocol::automation::{Message, WindowState};
 use protocol::input::{MouseButton, ScrollDelta};
 use protocol::renderer::CursorType;
 use protocol::viz::{ContextLostObserver, ContextProvider, DisplayMsg, VizMsg};
@@ -805,10 +805,94 @@ impl App {
                 return;
             }
             Input::SetBounds {
+                window_state,
                 origin,
                 width,
                 height,
             } => {
+                match window_state {
+                    Some(WindowState::Fullscreen) => {
+                        let was_fs = running.window.fullscreen().is_some();
+                        let before = running.window.inner_size();
+                        let monitor_size = running.window.current_monitor().map(|m| m.size());
+                        self.asked_size = None;
+                        running.browser.view_mut().set_browser_fullscreen(true);
+                        running.apply();
+                        if was_fs {
+                            done.done();
+                        } else {
+                            let after = running.window.inner_size();
+                            if after != before {
+                                running.window_is_now(after);
+                                running.browser.resize(size_of(after), f32_from_f64(scale));
+                                running.apply();
+                                done.done();
+                            } else if monitor_size == Some(before) {
+                                done.done();
+                            } else {
+                                self.resized = Some(done);
+                            }
+                        }
+                        return;
+                    }
+                    Some(WindowState::Normal) => {
+                        let was_fs = running.window.fullscreen().is_some();
+                        let before = running.window.inner_size();
+                        let saved = running.browser.view_mut().exit_all_fullscreen();
+                        running.apply();
+                        if let Some(origin) = origin {
+                            let position = LogicalPosition::new(origin.x, origin.y);
+                            running
+                                .window
+                                .set_outer_position(position.to_physical::<i32>(scale));
+                            running.browser.view_mut().move_to(origin);
+                            running.sync_screen_info();
+                        }
+                        let after_exit = running.window.inner_size();
+                        if let (Some(w), Some(h)) = (width, height) {
+                            let wanted: PhysicalSize<u32> =
+                                LogicalSize::new(w, h).to_physical(scale);
+                            self.asked_size = Some((wanted, std::time::Instant::now()));
+                            if after_exit == wanted {
+                                if after_exit != before {
+                                    running.window_is_now(after_exit);
+                                    running
+                                        .browser
+                                        .resize(size_of(after_exit), f32_from_f64(scale));
+                                    running.apply();
+                                }
+                                done.done();
+                            } else if let Some(applied) = running.window.request_inner_size(wanted)
+                            {
+                                running.window_is_now(applied);
+                                running
+                                    .browser
+                                    .resize(size_of(applied), f32_from_f64(scale));
+                                running.apply();
+                                done.done();
+                            } else {
+                                self.resized = Some(done);
+                            }
+                        } else if !was_fs {
+                            done.done();
+                        } else if after_exit != before {
+                            running.window_is_now(after_exit);
+                            running
+                                .browser
+                                .resize(size_of(after_exit), f32_from_f64(scale));
+                            running.apply();
+                            done.done();
+                        } else if saved.is_some_and(|(_, s)| {
+                            LogicalSize::new(s.width, s.height).to_physical::<u32>(scale) == before
+                        }) {
+                            done.done();
+                        } else {
+                            self.resized = Some(done);
+                        }
+                        return;
+                    }
+                    None => {}
+                }
                 // The view takes the `Moved` that follows as it takes the
                 // platform's; it has the position at once meanwhile.
                 if let Some(origin) = origin {
@@ -819,6 +903,10 @@ impl App {
                     running.browser.view_mut().move_to(origin);
                     running.sync_screen_info();
                 }
+                let Some((width, height)) = width.zip(height) else {
+                    done.done();
+                    return;
+                };
                 let size = LogicalSize::new(width, height);
                 let wanted: PhysicalSize<u32> = size.to_physical(scale);
                 let now = running.window.inner_size();

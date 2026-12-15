@@ -53,7 +53,7 @@ W3C Referrer Policy 的 1-byte `#[repr(u8)]` 列舉（`Default`、`NoReferrer`�
 ## `structured_headers` 與 `permissions_policy`
 
 - `structured_headers`：無 panic、純 safe Rust 的 RFC 8941 Structured Field Values 子集解析器（Dictionary、List、Inner List、Token、String、Boolean、Integer 與 Parameters），供 `Permissions-Policy` 與 Client Hints 共用；非測試碼開啟不可信輸入 panic lint。
-- `permissions_policy`：W3C Permissions Policy 核心引擎（對應 Chromium 的 `//services/network/public/cpp/permissions_policy/`），包含 `PermissionsPolicyFeature`（目前註冊 `geolocation`、`screen-wake-lock`、`cross-origin-isolated`、`sync-xhr`、11 個 HTTP `ch-ua*` 與 JS 端 `ch-ua-high-entropy-values` 共 16 個 feature）、`OriginWithPossibleWildcards`（HTTP 標頭子網域萬用字元；`<iframe allow>` 拒收）、四欄 `Allowlist`（`matches_all`、`matches_opaque_src`、`self_if_matches`、`allowed_origins`）、`parse_header`／`parse_header_value`、`parse_allow_attribute` 與 §7.3 繼承／查詢／`iframe.permissionsPolicy` 計算演算法；非測試碼同樣開啟不可信輸入 panic lint。
+- `permissions_policy`：W3C Permissions Policy 核心引擎（對應 Chromium 的 `//services/network/public/cpp/permissions_policy/`），包含 `PermissionsPolicyFeature`（目前註冊 `geolocation`、`screen-wake-lock`、`cross-origin-isolated`、`sync-xhr`、11 個 HTTP `ch-ua*`、JS 端 `ch-ua-high-entropy-values` 與 `fullscreen` 共 17 個 feature）、`OriginWithPossibleWildcards`（HTTP 標頭子網域萬用字元；`<iframe allow>` 拒收）、四欄 `Allowlist`（`matches_all`、`matches_opaque_src`、`self_if_matches`、`allowed_origins`）、`parse_header`／`parse_header_value`、`parse_allow_attribute` 與 §7.3 繼承／查詢／`iframe.permissionsPolicy` 計算演算法；非測試碼同樣開啟不可信輸入 panic lint。
 
 ## `user_agent`
 

@@ -627,9 +627,18 @@ pub struct SetWindowBounds {
     pub bounds: Bounds,
 }
 
-/// `Browser.Bounds`: the window's, CSS px; what isn't given stays. machopo's
-/// window has no state of its own to set (`windowState`): that is
-/// `INVALID_PARAMS` when given.
+/// `Browser.WindowState`: window state supported by machopo (`"normal"` and
+/// `"fullscreen"`). Unsupported values such as `"minimized"` or `"maximized"`
+/// are rejected with `INVALID_PARAMS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowState {
+    Normal,
+    Fullscreen,
+}
+
+/// `Browser.Bounds`: the window's position, size (CSS px), and optional
+/// `windowState`. What isn't given stays.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Bounds {
@@ -641,6 +650,8 @@ pub struct Bounds {
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_state: Option<WindowState>,
 }
 
 /// `Machopo.dispatchWindowInput`'s: `type` is `move` (the pointer to `x`,

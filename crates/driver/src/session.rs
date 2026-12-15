@@ -47,7 +47,7 @@ use protocol::automation::{
     DispatchMouseEvent, ElementClickPointParams, ElementParams, EventKind, ExecuteScript,
     FindElements, FrameParams, GetTargetInfo, Method, NamedElementParams, Navigate,
     NavigateToHistoryEntry, Reload, SendKeysParams, SetDiscoverTargets, SetLifecycleEventsEnabled,
-    SetWindowBounds, SwitchToFrame, TargetParams,
+    SetWindowBounds, SwitchToFrame, TargetParams, WindowState,
 };
 use serde_json::{Map, Value, json};
 use webdriver::capabilities::{BrowserCapabilities, Capabilities, CapabilitiesMatching};
@@ -243,6 +243,9 @@ impl Dispatcher {
             }
             WebDriverCommand::SetWindowRect(params) => session
                 .set_window_rect(params)
+                .map(WebDriverResponse::WindowRect),
+            WebDriverCommand::FullscreenWindow => session
+                .fullscreen_window()
                 .map(WebDriverResponse::WindowRect),
             WebDriverCommand::ExecuteScript(params) => session.execute(params, false).map(value),
             WebDriverCommand::ExecuteAsyncScript(params) => {
@@ -1007,15 +1010,20 @@ impl Session {
         Ok(captured["data"].clone())
     }
 
-    /// Get Window Rect: machopo's window's position and size, CSS px.
-    fn window_rect(&mut self) -> Result<WindowRectResponse> {
+    /// Current CDP `Browser.Bounds` object for the session's window.
+    fn window_bounds(&mut self) -> Result<Value> {
         let found = self.machopo.call(
             None,
             Method::BrowserGetWindowForTarget(GetTargetInfo {
                 target_id: Some(self.window.clone()),
             }),
         )?;
-        let bounds = found.map_err(|_| no_such_window())?["bounds"].clone();
+        Ok(found.map_err(|_| no_such_window())?["bounds"].clone())
+    }
+
+    /// Get Window Rect: machopo's window's position and size, CSS px.
+    fn window_rect(&mut self) -> Result<WindowRectResponse> {
+        let bounds = self.window_bounds()?;
         // machopo's window bounds, i32s (and sizes within 8192).
         let at = |key: &str| saturated_cast::<i32, _>(bounds[key].as_i64().unwrap_or_default());
         Ok(WindowRectResponse {
@@ -1026,16 +1034,37 @@ impl Session {
         })
     }
 
-    /// Set Window Rect: what is given of the position and the size (the
-    /// rest stays, as wdspec's `test_partial_input` has it); the rect then.
+    /// Fullscreen Window (W3C WebDriver §11.7.5): enters browser-level
+    /// fullscreen and returns the updated window rect.
+    fn fullscreen_window(&mut self) -> Result<WindowRectResponse> {
+        self.window_bounds()?;
+        self.machopo.call_ok(
+            None,
+            Method::BrowserSetWindowBounds(SetWindowBounds {
+                window_id: WINDOW_ID,
+                bounds: Bounds {
+                    window_state: Some(WindowState::Fullscreen),
+                    ..Bounds::default()
+                },
+            }),
+        )?;
+        self.window_rect()
+    }
+
+    /// Set Window Rect: exits fullscreen first if active, applies what is given
+    /// of the position and the size (the rest stays, as wdspec's
+    /// `test_partial_input` has it), and returns the resulting rect.
     fn set_window_rect(&mut self, params: WindowRectParameters) -> Result<WindowRectResponse> {
-        self.window_rect()?;
+        let current = self.window_bounds()?;
+        let is_fullscreen =
+            current.get("windowState").and_then(Value::as_str) == Some("fullscreen");
         let bounds = Bounds {
             left: params.x,
             top: params.y,
             // The crate took only non-negative ones.
             width: params.width.map(i32::unsigned_abs),
             height: params.height.map(i32::unsigned_abs),
+            window_state: is_fullscreen.then_some(WindowState::Normal),
         };
         if bounds != Bounds::default() {
             self.machopo.call_ok(

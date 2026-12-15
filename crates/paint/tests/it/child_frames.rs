@@ -1294,3 +1294,184 @@ fn child_frame_canvas_does_not_overwrite_outer_canvas_background() {
         "in-process child iframe must not overwrite outer document canvas_background"
     );
 }
+
+/// A top-layer `<iframe>`'s `::backdrop` shares the originating element's
+/// `NodeId` (`pseudo == Some(Backdrop)`). Pre-paint, paint, hit-testing, and
+/// remote-frame geometry must treat ONLY the real `<iframe>` fragment
+/// (`pseudo.is_none()`) as the embedded/remote child frame, never `::backdrop`;
+/// and a fullscreen `<iframe>` must fill the full 800×600 viewport (`height: 100%`).
+#[test]
+fn fullscreen_iframe_backdrop_is_not_treated_as_child_frame() {
+    let mut page = crate::page::Page::with(
+        "<style>
+            html, body { margin: 0; }
+            #f { position: fixed; left: 0; top: 0; width: 100px; height: 60px; border: 0; padding: 0; }
+            #f::backdrop { background: rgb(10, 20, 30); pointer-events: auto; }
+        </style>
+        <iframe id=f></iframe>",
+        |cx, doc| {
+            // Put `<iframe>` in the top layer at 100×60 while its `::backdrop`
+            // fills the full 800×600 viewport so backdrop vs iframe geometry
+            // and hit-testing are directly distinguishable.
+            let f = crate::page::find(cx, doc, "f");
+            cx.add_to_top_layer(doc, f);
+        },
+    );
+    let view = page.lay_out(VIEWPORT);
+    let f_id = page.id("f");
+    assert_eq!(view.top_layer.len(), 2);
+    assert_eq!(
+        view.top_layer[0].pseudo,
+        Some(computed_style::PseudoId::Backdrop)
+    );
+    assert_eq!(view.top_layer[1].pseudo, None);
+
+    // 1. In-process child frame: backdrop paints its own color and hit-tests
+    //    to `f` with `hit_backdrop: true` (NOT child document), while the real
+    //    100x60 iframe paints and hit-tests the child document.
+    let (mut child_tree, child_doc) = page.frame(CHILD, |_, _| {});
+    let child_view = child_tree.layout(SizeF::new(100.0, 60.0), &mut page.text);
+    let child_frames = ChildFrames::from_iter([(
+        f_id,
+        ChildFrame {
+            layout_view: child_view.clone(),
+            document: child_doc,
+            viewport_scroll: PointF::new(0.0, 0.0),
+            user_scrollable_x: true,
+            user_scrollable_y: true,
+            scroll: Default::default(),
+            document_size: layout::document_size(&child_view),
+        },
+    )]);
+    let pre_no_children = paint::pre_paint(&view, &Default::default(), 1.0);
+    let pre = paint::pre_paint_frame_tree(
+        &view,
+        &Default::default(),
+        &Default::default(),
+        &child_frames,
+        1.0,
+        PointF::new(0.0, 0.0),
+        None,
+    );
+    // Walking the child frame once (on the real `<iframe>` only, NOT also on
+    // `::backdrop`) adds only one child frame's two transform nodes (content
+    // offset + child viewport scroll), never four.
+    assert_eq!(
+        pre.trees.transform.len(),
+        pre_no_children.trees.transform.len() + 2,
+        "PrePaint::walk must not walk child frame on iframe::backdrop"
+    );
+    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &());
+    let painted = fills(&pre, &artifact);
+    // Child document's `#c` (navy) must be painted ONCE (only inside 100x60 iframe,
+    // never duplicated inside the 800x600 backdrop).
+    let navy_rects: Vec<_> = painted
+        .iter()
+        .filter(|(_, _, color)| *color == NAVY)
+        .map(|(_, rect, _)| *rect)
+        .collect();
+    assert_eq!(navy_rects, vec![RectF::new(7.0, 0.0, 50.0, 20.0)]);
+    // Backdrop fills the full 800x600 viewport with rgb(10, 20, 30).
+    assert!(
+        painted
+            .iter()
+            .any(|(_, rect, color)| *color == Color::rgb(10, 20, 30)
+                && *rect == RectF::new(0.0, 0.0, 800.0, 600.0)),
+        "backdrop fill missing: {painted:?}"
+    );
+    // Hit inside backdrop (outside 100x60 iframe): hits originating iframe backdrop.
+    let backdrop_hit = paint::hit_test(&view, &pre, PointF::new(400.0, 300.0));
+    assert_eq!(backdrop_hit.node, Some(f_id));
+    assert!(backdrop_hit.hit_backdrop);
+    // Hit inside 100x60 iframe: enters child document `#c`.
+    let inner_hit = paint::hit_test(&view, &pre, PointF::new(20.0, 10.0));
+    assert!(!inner_hit.hit_backdrop);
+    assert_ne!(inner_hit.node, Some(f_id));
+
+    // 2. Remote (OOPIF) iframe: `::backdrop` must NOT emit a RemoteFrame item,
+    //    must NOT claim remote-frame geometry (size stays 100x60, not 800x600),
+    //    and hit-testing outside the 100x60 iframe must NOT hit the remote frame.
+    struct OneRemote(NodeId);
+    impl paint::BackgroundImages for OneRemote {
+        fn image(&self, _: &str) -> Option<(gfx::ImageData, gfx::Size)> {
+            None
+        }
+        fn remote_frame(&self, element: NodeId) -> Option<paint::RemoteFramePaint> {
+            (element == self.0).then_some(paint::RemoteFramePaint::Live)
+        }
+    }
+    let pre_remote = paint::pre_paint(&view, &Default::default(), 1.0);
+    let art_remote = paint::paint(
+        &view,
+        &pre_remote,
+        layout::document_size(&view),
+        &OneRemote(f_id),
+    );
+    let remote_items: Vec<_> = art_remote
+        .items
+        .iter()
+        .filter(|i| matches!(i.kind, DisplayItemKind::RemoteFrame { .. }))
+        .collect();
+    assert_eq!(
+        remote_items.len(),
+        1,
+        "only the real <iframe> box (not ::backdrop) may emit a RemoteFrame display item"
+    );
+    let geoms = paint::remote_frame_geometries(&view, &pre_remote, VIEWPORT, None, &[f_id]);
+    assert_eq!(geoms.len(), 1);
+    assert_eq!(geoms[0].size, SizeF::new(100.0, 60.0));
+    // Hit-test at (400, 300) on backdrop vs (20, 10) on remote iframe.
+    let mut remote_set = gfx::NodeIdHashSet::default();
+    remote_set.insert(f_id);
+    let on_backdrop =
+        paint::hit_test_remote_frame(&view, &pre_remote, PointF::new(400.0, 300.0), &remote_set);
+    assert_eq!(on_backdrop, None);
+    let on_iframe =
+        paint::hit_test_remote_frame(&view, &pre_remote, PointF::new(20.0, 10.0), &remote_set);
+    assert_eq!(on_iframe.map(|(n, _)| n), Some(f_id));
+
+    // 3. Fullscreen `<iframe>`: UA `:not(:root):fullscreen` applies
+    //    `width: 100% !important; height: 100% !important`, filling the full
+    //    800×600 viewport (NOT falling back to 150px replaced default height),
+    //    and still emits only ONE RemoteFrame item.
+    page.change(|cx, doc| {
+        let f = cx.node_by_id(f_id).unwrap();
+        cx.enter_fullscreen_element(doc, f);
+    });
+    let fs_view = page.lay_out(VIEWPORT);
+    let fs_pre = paint::pre_paint(&fs_view, &Default::default(), 1.0);
+    let fs_geoms = paint::remote_frame_geometries(&fs_view, &fs_pre, VIEWPORT, None, &[f_id]);
+    assert_eq!(fs_geoms[0].size, VIEWPORT);
+    let fs_art = paint::paint(
+        &fs_view,
+        &fs_pre,
+        layout::document_size(&fs_view),
+        &OneRemote(f_id),
+    );
+    assert_eq!(
+        fs_art
+            .items
+            .iter()
+            .filter(|i| matches!(i.kind, DisplayItemKind::RemoteFrame { .. }))
+            .count(),
+        1
+    );
+
+    // 4. Remote `<iframe>` with `pointer-events: none` whose `::backdrop` is
+    //    interactive: hitting `(20, 10)` hits `::backdrop` (sharing `f_id`),
+    //    so `hit_test_remote_frame` must NOT route clicks to the remote frame.
+    page.change(|cx, _| {
+        let f = cx.node_by_id(f_id).unwrap();
+        cx.set_attribute(f, "style", "pointer-events: none");
+    });
+    let pe_view = page.lay_out(VIEWPORT);
+    let pe_pre = paint::pre_paint(&pe_view, &Default::default(), 1.0);
+    let pe_hit = paint::hit_test(&pe_view, &pe_pre, PointF::new(20.0, 10.0));
+    assert_eq!(pe_hit.node, Some(f_id));
+    assert!(pe_hit.hit_backdrop);
+    assert_eq!(
+        paint::hit_test_remote_frame(&pe_view, &pe_pre, PointF::new(20.0, 10.0), &remote_set),
+        None,
+        "hitting iframe::backdrop must not route pointer events into a remote frame"
+    );
+}

@@ -50,11 +50,12 @@ pub enum ElementChange {
     /// and focus restoration) once the attribute mutation completes.
     PopoverAttributeChanged(NodeId),
     /// A fullscreen element was disconnected from `document` (WHATWG Fullscreen
-    /// removing steps): queues `fullscreenchange` and, if `document` now has no
-    /// remaining fullscreen element, triggers exit coordination.
+    /// removing steps): when it was topmost (`was_top`) or emptied the stack,
+    /// triggers fullscreen exit and queues `fullscreenchange`.
     FullscreenElementRemoved {
         document: NodeId,
         element: NodeId,
+        was_top: bool,
     },
 }
 

@@ -276,8 +276,14 @@ fn update_element_changes<H: FrameHost>(host: &mut H) {
                 crate::popover::hide_popover_on_attribute_change(host, element);
                 continue;
             }
-            ElementChange::FullscreenElementRemoved { document, element } => {
-                crate::fullscreen::handle_fullscreen_element_removed(host, document, element);
+            ElementChange::FullscreenElementRemoved {
+                document,
+                element,
+                was_top,
+            } => {
+                crate::fullscreen::handle_fullscreen_element_removed(
+                    host, document, element, was_top,
+                );
                 continue;
             }
             ElementChange::MetaReferrer(meta) => {

@@ -1,0 +1,21 @@
+# about:demo's Fullscreen API section: entering fullscreen promotes the
+# target to the top layer with `:fullscreen` and `:modal` matching and hides
+# browser chrome; pressing browser-intercepted `Escape` or clicking Exit
+# leaves fullscreen and restores browser chrome.
+window size=800x600
+navigate about:demo
+wait-loaded
+scroll-to #fullscreen-demo
+wait-text #fs-note "Not in fullscreen (fullscreenEnabled: true)."
+capture before-enter
+click #fs-enter-btn
+wait-text #fs-note "Fullscreen active (:fullscreen=true, :modal=true)."
+expect-differs before-enter
+screenshot fullscreen-active
+key Escape
+wait-text #fs-note "Exited fullscreen."
+screenshot fullscreen-exited
+click #fs-enter-btn
+wait-text #fs-note "Fullscreen active (:fullscreen=true, :modal=true)."
+click #fs-exit-btn
+wait-text #fs-note "Exited fullscreen."

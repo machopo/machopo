@@ -7,6 +7,7 @@ use protocol::automation::{
     ExecuteScript, GetTargetInfo, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, Message,
     Method, Navigate, NavigateToHistoryEntry, Reload, Response, SetBlockPopups, SetDiscoverTargets,
     SetLifecycleEventsEnabled, SetWindowBounds, SwitchToFrame, TargetInfo, TargetParams,
+    WindowState,
 };
 use serde_json::{Value, json};
 
@@ -54,6 +55,14 @@ fn every_method() -> Vec<Method> {
                 top: Some(20),
                 width: Some(640),
                 height: None,
+                window_state: Some(WindowState::Normal),
+            },
+        }),
+        Method::BrowserSetWindowBounds(SetWindowBounds {
+            window_id: 1,
+            bounds: Bounds {
+                window_state: Some(WindowState::Fullscreen),
+                ..Bounds::default()
             },
         }),
         Method::MachopoExecuteScript(ExecuteScript {
@@ -438,4 +447,37 @@ fn error_data_is_preserved_in_json() {
     });
     let parsed_plain: Value = serde_json::from_str(&without_data.to_json()).unwrap();
     assert!(parsed_plain["error"].get("data").is_none());
+}
+
+#[test]
+fn window_state_uses_cdp_lowercase_wire_names() {
+    for (wire, expected) in [
+        ("normal", WindowState::Normal),
+        ("fullscreen", WindowState::Fullscreen),
+    ] {
+        let json = format!(
+            r#"{{"id":1,"method":"Browser.setWindowBounds","params":{{"windowId":1,"bounds":{{"windowState":"{wire}"}}}}}}"#
+        );
+        let parsed = Command::from_json(&json).expect("valid windowState");
+        assert_eq!(
+            parsed.method,
+            Method::BrowserSetWindowBounds(SetWindowBounds {
+                window_id: 1,
+                bounds: Bounds {
+                    window_state: Some(expected),
+                    ..Bounds::default()
+                },
+            })
+        );
+        let encoded: Value = serde_json::from_str(&parsed.to_json()).unwrap();
+        assert_eq!(encoded["params"]["bounds"]["windowState"], wire);
+    }
+
+    for invalid in ["minimized", "maximized", "Fullscreen", "Normal"] {
+        let json = format!(
+            r#"{{"id":1,"method":"Browser.setWindowBounds","params":{{"windowId":1,"bounds":{{"windowState":"{invalid}"}}}}}}"#
+        );
+        let (_, err) = Command::from_json(&json).unwrap_err();
+        assert_eq!(err.code, INVALID_PARAMS, "{invalid}");
+    }
 }

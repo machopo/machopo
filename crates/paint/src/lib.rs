@@ -507,7 +507,11 @@ impl PrePaint {
     /// The child frame `fragment`'s iframe shows, if pre-paint went into
     /// one.
     pub(crate) fn child_frame(&self, fragment: &BoxFragment) -> Option<&EmbeddedFrame> {
-        self.child_frames.get(&fragment.node?)
+        fragment
+            .pseudo
+            .is_none()
+            .then(|| self.child_frames.get(&fragment.node?))
+            .flatten()
     }
 
     /// `point`, in the root space, in the viewport of the child frame
@@ -1684,9 +1688,10 @@ impl PrePaint {
         }
         let replaced = fragment.object_rect.is_some()
             || fragment.svg.is_some()
-            || fragment
-                .node
-                .is_some_and(|n| context.child_frames.contains_key(&n));
+            || (fragment.pseudo.is_none()
+                && fragment
+                    .node
+                    .is_some_and(|n| context.child_frames.contains_key(&n)));
         // A replaced element's `overflow: clip` (the UA stylesheet's) cuts
         // its content to its content box, below: Chrome's UA
         // `overflow-clip-margin: content-box`, which machopo has no property
@@ -1849,7 +1854,9 @@ impl PrePaint {
             scroll_node,
             context,
         );
-        if let Some(frame) = fragment.node.and_then(|n| context.child_frames.get(&n)) {
+        if fragment.pseudo.is_none()
+            && let Some(frame) = fragment.node.and_then(|n| context.child_frames.get(&n))
+        {
             self.walk_child_frame(fragment, offset, walk_state, scroll_node, context, frame);
             frames_below = true;
         }
@@ -3455,6 +3462,7 @@ impl Painter<'_> {
             self.document(&frame.layout_view, frame.document_size, frame.state, false);
             self.hit_testable = outer;
         } else if visible
+            && fragment.pseudo.is_none()
             && let Some(node) = fragment.node
             && let Some(remote) = self.images.remote_frame(node)
         {

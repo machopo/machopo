@@ -1931,6 +1931,72 @@
         });
       })();
     </script>
+    <style>
+      #fs-stage {
+        border: 2px solid #1a73e8;
+        border-radius: 6px;
+        padding: 12px;
+        background: #e8f0fe;
+        color: #202124;
+      }
+      #fs-stage:fullscreen {
+        border: none;
+        border-radius: 0;
+        padding: 32px;
+        background: #1a237e;
+        color: #ffffff;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+      }
+      #fs-stage::backdrop {
+        background: #0d1117;
+      }
+    </style>
+    <div class="script" id="fullscreen-demo">
+      <p>Fullscreen API: <code>Element.requestFullscreen()</code> promotes an element to the top
+         layer with <code>:fullscreen</code>, <code>:modal</code>, and <code>::backdrop</code>,
+         hides browser chrome, and lets either <code>document.exitFullscreen()</code> or a
+         browser-intercepted <code>Escape</code> press restore the window.</p>
+      <div id="fs-stage">
+        <p id="fs-stage-label">Fullscreen stage (windowed).</p>
+        <p>
+          <button id="fs-enter-btn" type="button">Enter fullscreen</button>
+          <button id="fs-exit-btn" type="button">Exit fullscreen</button>
+        </p>
+      </div>
+      <p id="fs-note">Not checked yet.</p>
+    </div>
+    <script>
+      (() => {
+        const stage = document.getElementById("fs-stage");
+        const label = document.getElementById("fs-stage-label");
+        const note = document.getElementById("fs-note");
+        note.textContent = `Not in fullscreen (fullscreenEnabled: ${document.fullscreenEnabled}).`;
+        document.getElementById("fs-enter-btn").addEventListener("click", () => {
+          stage.requestFullscreen().catch((err) => {
+            note.textContent = `Fullscreen rejected: ${err.name}.`;
+          });
+        });
+        document.getElementById("fs-exit-btn").addEventListener("click", () => {
+          if (document.fullscreenElement) {
+            document.exitFullscreen();
+          }
+        });
+        document.addEventListener("fullscreenchange", () => {
+          if (document.fullscreenElement === stage) {
+            label.textContent = "Fullscreen stage (active — press Esc or click Exit).";
+            note.textContent =
+              `Fullscreen active (:fullscreen=${stage.matches(":fullscreen")}, :modal=${stage.matches(":modal")}).`;
+          } else {
+            label.textContent = "Fullscreen stage (windowed).";
+            note.textContent = "Exited fullscreen.";
+          }
+        });
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

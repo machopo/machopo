@@ -126,7 +126,9 @@ pub fn send_image_fetches_for(
 /// HTML, to spare a fetch and an event: whatwg/html#4646).
 pub fn react_to_environment_changes<H: ScriptHost>(host: &mut H, document: &dom::NodeRoot) {
     host.mutate(|cx| {
-        for element in cx.responsive_images(document.get(cx.gc)) {
+        let doc = document.get(cx.gc);
+        crate::fullscreen::restore_scroll_after_viewport_resize(cx, doc);
+        for element in cx.responsive_images(doc) {
             select_again(cx, element);
         }
     });

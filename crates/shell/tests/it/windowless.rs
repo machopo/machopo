@@ -778,9 +778,10 @@ fn the_windows_bounds_are_css_px() {
     assert_eq!(
         input,
         Input::SetBounds {
+            window_state: None,
             origin: None,
-            width: 100.0,
-            height: 150.0
+            width: Some(100.0),
+            height: Some(150.0),
         }
     );
     // Only one coordinate: the other stays where the window is.
@@ -796,11 +797,177 @@ fn the_windows_bounds_are_css_px() {
     assert_eq!(
         input,
         Input::SetBounds {
+            window_state: None,
             origin: Some(PointF::new(-30.0, 20.0)),
-            width: 200.0,
-            height: 150.0
+            width: None,
+            height: None,
         }
     );
+    browser.shutdown();
+}
+
+/// CDP `Browser.setWindowBounds` / `Browser.getWindowForTarget` `windowState`
+/// handling: rejects `fullscreen` combined with geometry, preserves
+/// pre-fullscreen normal bounds across idempotent calls, and restores saved
+/// origin/size (with explicit overrides) on `normal` or geometry-only exit.
+#[test]
+fn cdp_window_state_fullscreen_and_normal_bounds_roundtrip() {
+    use gfx::{RectF, SizeF};
+    use protocol::automation::WindowState;
+    use protocol::renderer::ScreenInfo;
+
+    let (mut browser, _host_rx, _context_lost) = browser_at(2.0);
+    let (outbox, messages) = unbounded();
+    let mut session = AutomationSession::new(&browser, outbox);
+
+    browser.view_mut().move_to(PointF::new(15.0, 25.0));
+    browser.view_mut().set_screen_info(Some(ScreenInfo {
+        rect: RectF::new(0.0, 0.0, 1280.0, 720.0),
+        color_depth: 24,
+    }));
+
+    // Starts in `normal` windowState.
+    let get = || Method::BrowserGetWindowForTarget(GetTargetInfo::default());
+    session.command(command(1, get()), &mut browser);
+    let bounds = answer(&messages, 1).unwrap().unwrap()["bounds"].clone();
+    assert_eq!(bounds["windowState"], "normal");
+
+    // Empty `{}` while normal answers immediately with no Input emitted.
+    let empty = Method::BrowserSetWindowBounds(SetWindowBounds {
+        window_id: 1,
+        bounds: Bounds::default(),
+    });
+    assert!(session.command(command(2, empty), &mut browser).is_none());
+    assert!(answer(&messages, 2).unwrap().is_ok());
+
+    // `fullscreen` combined with any geometry is rejected with INVALID_PARAMS.
+    for bad in [
+        Bounds {
+            window_state: Some(WindowState::Fullscreen),
+            width: Some(500),
+            ..Bounds::default()
+        },
+        Bounds {
+            window_state: Some(WindowState::Fullscreen),
+            left: Some(10),
+            ..Bounds::default()
+        },
+    ] {
+        let req = Method::BrowserSetWindowBounds(SetWindowBounds {
+            window_id: 1,
+            bounds: bad,
+        });
+        assert!(session.command(command(3, req), &mut browser).is_none());
+        let err = answer(&messages, 3).unwrap().unwrap_err();
+        assert!(err.contains("fullscreen"), "unexpected error: {err}");
+    }
+
+    // Enter fullscreen: emits Input::SetBounds with window_state: Fullscreen.
+    let enter = Method::BrowserSetWindowBounds(SetWindowBounds {
+        window_id: 1,
+        bounds: Bounds {
+            window_state: Some(WindowState::Fullscreen),
+            ..Bounds::default()
+        },
+    });
+    let (input, _) = session.command(command(4, enter), &mut browser).unwrap();
+    assert_eq!(
+        input,
+        Input::SetBounds {
+            window_state: Some(WindowState::Fullscreen),
+            origin: None,
+            width: None,
+            height: None,
+        }
+    );
+
+    // Entering browser fullscreen saves pre-fullscreen bounds; resizing to
+    // monitor and re-entering fullscreen keeps the original saved bounds.
+    browser.view_mut().set_browser_fullscreen(true);
+    assert_eq!(
+        browser.view().saved_normal_bounds(),
+        Some((PointF::new(15.0, 25.0), SizeF::new(200.0, 150.0)))
+    );
+    browser.view_mut().move_to(PointF::new(0.0, 0.0));
+    browser.resize(Size::new(2560, 1440), 2.0);
+    browser.view_mut().set_browser_fullscreen(true);
+    assert_eq!(
+        browser.view().saved_normal_bounds(),
+        Some((PointF::new(15.0, 25.0), SizeF::new(200.0, 150.0)))
+    );
+
+    session.command(command(5, get()), &mut browser);
+    let bounds = answer(&messages, 5).unwrap().unwrap()["bounds"].clone();
+    assert_eq!(bounds["windowState"], "fullscreen");
+
+    // Geometry-only while fullscreen exits fullscreen and uses saved normal
+    // height (150), NOT monitor height (720).
+    let partial_w = Method::BrowserSetWindowBounds(SetWindowBounds {
+        window_id: 1,
+        bounds: Bounds {
+            width: Some(500),
+            ..Bounds::default()
+        },
+    });
+    let (input, _) = session
+        .command(command(6, partial_w), &mut browser)
+        .unwrap();
+    assert_eq!(
+        input,
+        Input::SetBounds {
+            window_state: Some(WindowState::Normal),
+            origin: None,
+            width: Some(500.0),
+            height: Some(150.0),
+        }
+    );
+
+    // Partial origin while fullscreen falls back to saved normal top (25), NOT 0.
+    let partial_x = Method::BrowserSetWindowBounds(SetWindowBounds {
+        window_id: 1,
+        bounds: Bounds {
+            left: Some(40),
+            ..Bounds::default()
+        },
+    });
+    let (input, _) = session
+        .command(command(7, partial_x), &mut browser)
+        .unwrap();
+    assert_eq!(
+        input,
+        Input::SetBounds {
+            window_state: Some(WindowState::Normal),
+            origin: Some(PointF::new(40.0, 25.0)),
+            width: None,
+            height: None,
+        }
+    );
+
+    // Explicit `windowState: "normal"` restores saved bounds and clears flag.
+    let exit = Method::BrowserSetWindowBounds(SetWindowBounds {
+        window_id: 1,
+        bounds: Bounds {
+            window_state: Some(WindowState::Normal),
+            ..Bounds::default()
+        },
+    });
+    let (input, _) = session.command(command(8, exit), &mut browser).unwrap();
+    assert_eq!(
+        input,
+        Input::SetBounds {
+            window_state: Some(WindowState::Normal),
+            origin: None,
+            width: None,
+            height: None,
+        }
+    );
+    let saved = browser.view_mut().exit_all_fullscreen();
+    assert_eq!(
+        saved,
+        Some((PointF::new(15.0, 25.0), SizeF::new(200.0, 150.0)))
+    );
+    assert!(!browser.view().wants_window_fullscreen());
+    assert!(browser.view().saved_normal_bounds().is_none());
     browser.shutdown();
 }
 

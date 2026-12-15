@@ -31,6 +31,7 @@
 /webdriver/tests/classic/switch_to_parent_frame
 /webdriver/tests/classic/get_window_rect
 /webdriver/tests/classic/set_window_rect
+/webdriver/tests/classic/fullscreen_window
 /webdriver/tests/classic/element_click
 /webdriver/tests/classic/element_send_keys
 /webdriver/tests/classic/element_clear

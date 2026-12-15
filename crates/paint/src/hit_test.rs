@@ -1235,6 +1235,9 @@ pub fn hit_test_remote_frame(
         return None;
     }
     let hit = hit_test(layout_view, pre, point);
+    if hit.hit_backdrop {
+        return None;
+    }
     let owner = hit.node.filter(|n| remote_owners.contains(n))?;
     let fragment = find_element_fragment(layout_view, pre, owner)?;
     let properties = pre.properties(fragment);
@@ -2326,7 +2329,8 @@ impl<V: WalkVisitor> Walker<'_, V> {
                 return None;
             }
             return self.child_frame(frame);
-        } else if let Some(node) = fragment.node
+        } else if fragment.pseudo.is_none()
+            && let Some(node) = fragment.node
             && fragment.svg.is_none()
             && self.finds(&fragment.style)
             && self.visit.remote_frame(node)

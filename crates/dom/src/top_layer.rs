@@ -281,6 +281,13 @@ pub(crate) struct TopLayerData {
     pub(crate) is_modal: Cell<bool>,
     pub(crate) popover_open: Cell<bool>,
     pub(crate) is_fullscreen: Cell<bool>,
+    /// Whether `element.requestFullscreen()` directly entered fullscreen on
+    /// this element (as opposed to solely acting as an ancestor `<iframe>` for
+    /// a descendant fullscreen frame).
+    pub(crate) is_direct_fullscreen: Cell<bool>,
+    /// Whether this element is currently hosting a descendant fullscreen frame
+    /// (WHATWG Fullscreen "iframe fullscreen flag").
+    pub(crate) is_ancestor_fullscreen: Cell<bool>,
     /// Whether the currently open popover was opened in `"auto"` state (tracked
     /// independently of live attribute value so attribute mutations still hide
     /// from `DocumentData::auto_popover_list`).
@@ -353,6 +360,8 @@ impl<'gc> Cx<'_, 'gc> {
                 is_modal: Cell::new(false),
                 popover_open: Cell::new(false),
                 is_fullscreen: Cell::new(false),
+                is_direct_fullscreen: Cell::new(false),
+                is_ancestor_fullscreen: Cell::new(false),
                 popover_opened_as_auto: Cell::new(false),
                 popover_showing_or_hiding: Cell::new(false),
                 popover_invoker: None,
@@ -1037,6 +1046,18 @@ impl<'gc> Cx<'_, 'gc> {
     /// `document`'s top layer (WHATWG Fullscreen "fullscreen an element").
     /// Returns `true` if the fullscreen state or top-layer ordering changed.
     pub fn enter_fullscreen_element(&self, document: NodeRef<'gc>, element: NodeRef<'gc>) -> bool {
+        self.enter_fullscreen_element_with_role(document, element, false)
+    }
+
+    /// Sets `element`'s fullscreen flag and records whether it entered as a
+    /// direct target (`is_ancestor == false`) or an ancestor `<iframe>` hosting
+    /// a descendant fullscreen frame (`is_ancestor == true`).
+    pub fn enter_fullscreen_element_with_role(
+        &self,
+        document: NodeRef<'gc>,
+        element: NodeRef<'gc>,
+        is_ancestor: bool,
+    ) -> bool {
         debug_assert_eq!(self.kind(document), NodeKind::Document);
         debug_assert_eq!(self.kind(element), NodeKind::Element);
         let data = self.top_layer_data(element);
@@ -1071,6 +1092,11 @@ impl<'gc> Cx<'_, 'gc> {
             top_layer_changed = true;
         }
         let was_fullscreen = data.is_fullscreen.replace(true);
+        if is_ancestor {
+            data.is_ancestor_fullscreen.set(true);
+        } else {
+            data.is_direct_fullscreen.set(true);
+        }
         self.see(crate::form::TOP_LAYER_SEEN);
         if top_layer_changed {
             doc_data
@@ -1095,6 +1121,37 @@ impl<'gc> Cx<'_, 'gc> {
         !was_fullscreen || top_layer_changed
     }
 
+    /// Marks the direct or ancestor fullscreen role on an element already
+    /// topmost in the fullscreen stack.
+    pub fn mark_fullscreen_role(&self, element: NodeRef<'gc>, is_ancestor: bool) {
+        if let Some(data) = self.existing_top_layer_data(element)
+            && data.is_fullscreen.get()
+        {
+            if is_ancestor {
+                data.is_ancestor_fullscreen.set(true);
+            } else {
+                data.is_direct_fullscreen.set(true);
+            }
+        }
+    }
+
+    /// When a descendant inside a directly-fullscreened `<iframe>` exits
+    /// fullscreen, clears only the ancestor flag and returns `true` so the
+    /// `<iframe>` remains directly fullscreen.
+    pub fn clear_ancestor_fullscreen_if_direct(&self, element: NodeRef<'gc>) -> bool {
+        let Some(data) = self.existing_top_layer_data(element) else {
+            return false;
+        };
+        if data.is_fullscreen.get()
+            && data.is_direct_fullscreen.get()
+            && data.is_ancestor_fullscreen.get()
+        {
+            data.is_ancestor_fullscreen.set(false);
+            return true;
+        }
+        false
+    }
+
     /// Clears `element`'s fullscreen flag and removes it from `document`'s top
     /// layer if it is not also open as a modal dialog or popover (WHATWG
     /// Fullscreen "unfullscreen an element"). Returns `true` if `element` had
@@ -1105,6 +1162,8 @@ impl<'gc> Cx<'_, 'gc> {
         }
         let keep_in_top_layer = self.existing_top_layer_data(element).is_some_and(|data| {
             data.is_fullscreen.set(false);
+            data.is_direct_fullscreen.set(false);
+            data.is_ancestor_fullscreen.set(false);
             data.is_modal.get() || data.popover_open.get()
         });
         self.state_changed(
@@ -1173,10 +1232,29 @@ impl<'gc> Cx<'_, 'gc> {
         })
     }
 
-    /// Whether `document` has queued pending fullscreen events.
+    /// Whether `document` has queued pending fullscreen events or deferred
+    /// fullscreen promises awaiting `BeginMainFrame`.
     pub fn has_pending_fullscreen_events(&self, document: NodeRef<'gc>) -> bool {
-        self.document_data(document)
-            .is_some_and(|data| !data.pending_fullscreen_events.borrow().is_empty())
+        self.document_data(document).is_some_and(|data| {
+            !data.pending_fullscreen_events.borrow().is_empty()
+                || !data.pending_fullscreen_promises.borrow().is_empty()
+        })
+    }
+
+    /// Appends a fullscreen promise ID to resolve once `run_fullscreen_steps`
+    /// dispatches `document`'s pending fullscreen events.
+    pub fn push_pending_fullscreen_promise(&self, document: NodeRef<'gc>, promise: u64) {
+        self.ensure_document_data(document)
+            .pending_fullscreen_promises
+            .borrow_mut()
+            .push(promise);
+    }
+
+    /// Drains `document`'s pending fullscreen promise IDs in FIFO order.
+    pub fn take_pending_fullscreen_promises(&self, document: NodeRef<'gc>) -> Vec<u64> {
+        self.document_data(document).map_or_else(Vec::new, |data| {
+            std::mem::take(&mut *data.pending_fullscreen_promises.borrow_mut())
+        })
     }
 
     /// Queues a task on `document`'s window to run WHATWG Fullscreen
@@ -1300,6 +1378,8 @@ impl<'gc> Cx<'_, 'gc> {
                     data.in_top_layer.set(false);
                     let modal = data.is_modal.replace(false);
                     let fullscreen = data.is_fullscreen.replace(false);
+                    data.is_direct_fullscreen.set(false);
+                    data.is_ancestor_fullscreen.set(false);
                     (modal, fullscreen)
                 });
         doc_data
@@ -1765,6 +1845,10 @@ impl<'gc> Cx<'_, 'gc> {
         data.popover_showing_or_hiding.set(false);
         data.requesting_close.set(false);
         let was_fullscreen = data.is_fullscreen.get();
+        let was_top = was_fullscreen
+            && self
+                .fullscreen_element(document)
+                .is_some_and(|top| Gc::ptr_eq(top, node));
         if data.in_top_layer.get() {
             let _ = self.remove_from_top_layer(document, node);
         } else {
@@ -1773,6 +1857,8 @@ impl<'gc> Cx<'_, 'gc> {
                 self.sync_topmost_modal_dialog(document);
             }
             if data.is_fullscreen.replace(false) {
+                data.is_direct_fullscreen.set(false);
+                data.is_ancestor_fullscreen.set(false);
                 self.state_changed(node, AttributeChanges::FULLSCREEN | AttributeChanges::MODAL);
             }
         }
@@ -1780,6 +1866,7 @@ impl<'gc> Cx<'_, 'gc> {
             self.record_element_change(crate::ElementChange::FullscreenElementRemoved {
                 document: self.node_id(document),
                 element: self.node_id(node),
+                was_top,
             });
         }
     }
@@ -2429,6 +2516,7 @@ mod tests {
                 changes.contains(&crate::ElementChange::FullscreenElementRemoved {
                     document: cx.node_id(doc),
                     element: cx.node_id(inner),
+                    was_top: true,
                 })
             );
         });

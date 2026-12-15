@@ -136,8 +136,9 @@ pub(crate) fn exit_fullscreen<H: ScriptHost>(
     });
     let (promise, exits_document) = checked?;
 
-    let handled =
-        host.with_frames(|frames, dom| frames.exit_fullscreen(dom, &this, promise, exits_document));
+    let handled = host.with_frames(|frames, dom| {
+        frames.exit_fullscreen(dom, &this, Some(promise), exits_document, false)
+    });
     if !handled {
         host.mutate(|cx| cx.queue_fullscreen_exit_task(this.get(cx.gc), promise));
     }
@@ -196,7 +197,17 @@ pub(crate) fn shadow_fullscreen_element<'gc>(
 /// with `bubbles: true, composed: true` at the element (falling back to
 /// `document` if disconnected or adopted into another document).
 pub fn run_fullscreen_steps<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
-    let pending = host.mutate(|cx| cx.take_pending_fullscreen_events(document.get(cx.gc)));
+    let (pending, promises) = host.mutate(|cx| {
+        let doc = document.get(cx.gc);
+        (
+            cx.take_pending_fullscreen_events(doc),
+            cx.take_pending_fullscreen_promises(doc),
+        )
+    });
+    if !promises.is_empty() {
+        host.settle_promises(&promises, None);
+        host.perform_microtask_checkpoint();
+    }
     for (kind, element_id) in pending {
         let event_type = match kind {
             FullscreenEventKind::Change => names::event::FULLSCREENCHANGE,
@@ -269,6 +280,7 @@ pub fn handle_browser_enter_fullscreen<H: ScriptHost>(
                 Some(pending.promise),
                 true,
                 true,
+                false,
             );
             if !entered
                 && host.read(|cx| cx.fullscreen_element(pending.document.get(cx.gc)).is_none())
@@ -299,7 +311,8 @@ pub fn handle_browser_enter_fullscreen<H: ScriptHost>(
             host.with_frames(|frames, _| {
                 frames.set_fullscreen_generation(frame_id, generation);
             });
-            let entered = apply_fullscreen_enter_inner(host, &doc_root, &owner, None, true, true);
+            let entered =
+                apply_fullscreen_enter_inner(host, &doc_root, &owner, None, true, true, true);
             if !entered && host.read(|cx| cx.fullscreen_element(doc_root.get(cx.gc)).is_none()) {
                 host.with_frames(|frames, dom| {
                     frames.did_exit_fullscreen_local_with_gen(dom, frame_id, generation);
@@ -343,14 +356,20 @@ pub fn handle_browser_exit_fullscreen<H: ScriptHost>(
         if let Some(req_id) = request_id
             && let Some(pending) = frames.take_fullscreen_exit(dom, root, frame, req_id)
         {
-            return Some((pending.frame, pending.document, Some(pending.promise)));
+            return Some((
+                pending.frame,
+                pending.document,
+                pending.promise,
+                pending.target_document,
+            ));
         }
         let (frame_id, doc_root) = frames.frame_and_document_of_token_in(dom, root, frame)?;
-        Some((frame_id, doc_root, None))
+        Some((frame_id, doc_root, None, false))
     });
-    let Some((frame_id, doc_root, promise)) = resolved else {
+    let Some((frame_id, doc_root, promise, target_document)) = resolved else {
         return;
     };
+    let from_explicit_exit = request_id.is_some();
 
     host.with_frames(|frames, _| {
         if clear_all {
@@ -360,7 +379,7 @@ pub fn handle_browser_exit_fullscreen<H: ScriptHost>(
         }
     });
 
-    let now_empty = host.mutate(|cx| {
+    let (now_empty, queued_event) = host.mutate(|cx| {
         let doc = doc_root.get(cx.gc);
         if clear_all {
             let mut topmost_id = None;
@@ -372,17 +391,32 @@ pub fn handle_browser_exit_fullscreen<H: ScriptHost>(
             }
             if let Some(el_id) = topmost_id {
                 restore_scroll_if_exited(cx, doc);
-                cx.push_pending_fullscreen_event(doc, FullscreenEventKind::Change, el_id);
+                let event_target = if target_document {
+                    cx.node_id(doc)
+                } else {
+                    el_id
+                };
+                cx.push_pending_fullscreen_event(doc, FullscreenEventKind::Change, event_target);
+                (true, true)
+            } else {
+                (true, false)
             }
-            true
         } else {
+            let mut queued = false;
             if let Some(el) = cx.fullscreen_element(doc) {
+                // When a descendant inside a directly-fullscreened `<iframe>`
+                // exits fullscreen, clear only the ancestor flag and keep the
+                // `<iframe>` fullscreen without emitting `fullscreenchange`.
+                if !from_explicit_exit && cx.clear_ancestor_fullscreen_if_direct(el) {
+                    return (false, false);
+                }
                 let el_id = cx.node_id(el);
                 let _ = cx.exit_fullscreen_element(doc, el);
                 restore_scroll_if_exited(cx, doc);
                 cx.push_pending_fullscreen_event(doc, FullscreenEventKind::Change, el_id);
+                queued = true;
             }
-            cx.fullscreen_element(doc).is_none()
+            (cx.fullscreen_element(doc).is_none(), queued)
         }
     });
 
@@ -392,7 +426,11 @@ pub fn handle_browser_exit_fullscreen<H: ScriptHost>(
         });
     }
     if let Some(promise) = promise {
-        host.settle_promises(&[promise], None);
+        if queued_event {
+            host.mutate(|cx| cx.push_pending_fullscreen_promise(doc_root.get(cx.gc), promise));
+        } else {
+            host.settle_promises(&[promise], None);
+        }
     }
 }
 
@@ -405,16 +443,37 @@ pub(crate) fn run_fullscreen_request_task<H: ScriptHost>(
     promise: u64,
 ) {
     let document = host.read(|cx| cx.root(cx.window_document(window.get(cx.gc))));
-    let _ = apply_fullscreen_enter_inner(host, &document, element, Some(promise), true, false);
+    let _ =
+        apply_fullscreen_enter_inner(host, &document, element, Some(promise), true, false, false);
 }
 
-/// Completes a deferred `Document.exitFullscreen()` task on `document`
-/// (standalone `dom_js` fallback when no browser coordinator is attached).
+/// Completes a deferred `Document.exitFullscreen()` task (or removal-triggered
+/// full exit when `promise == 0`) on `document` (standalone `dom_js` fallback
+/// when no browser coordinator is attached).
 pub(crate) fn run_fullscreen_exit_task<H: ScriptHost>(
     host: &mut H,
     document: &NodeRoot,
     promise: u64,
 ) {
+    if promise == 0 {
+        let exited = host.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            let mut any = false;
+            while let Some(el) = cx.fullscreen_element(doc) {
+                any = true;
+                let _ = cx.exit_fullscreen_element(doc, el);
+            }
+            if any {
+                restore_scroll_if_exited(cx, doc);
+                cx.push_pending_fullscreen_event(doc, FullscreenEventKind::Change, cx.node_id(doc));
+            }
+            any
+        });
+        if exited {
+            run_fullscreen_steps(host, document);
+        }
+        return;
+    }
     apply_fullscreen_exit_inner(host, document, Some(promise), false);
 }
 
@@ -428,6 +487,7 @@ fn apply_fullscreen_enter_inner<H: ScriptHost>(
     promise: Option<u64>,
     granted: bool,
     defer_events: bool,
+    is_ancestor: bool,
 ) -> bool {
     enum EnterPrecheck {
         Reject(NodeId),
@@ -464,6 +524,7 @@ fn apply_fullscreen_enter_inner<H: ScriptHost>(
             return false;
         }
         EnterPrecheck::AlreadyTopmost => {
+            host.mutate(|cx| cx.mark_fullscreen_role(element.get(cx.gc), is_ancestor));
             if let Some(promise) = promise {
                 host.settle_promises(&[promise], None);
             }
@@ -491,12 +552,11 @@ fn apply_fullscreen_enter_inner<H: ScriptHost>(
             return Err(el_id);
         }
         if cx.fullscreen_element(doc).is_none()
-            && cx.saved_fullscreen_scroll(doc).is_none()
             && let Some(scroll) = cx.with_layout(doc, |layout| layout.viewport().scroll)
         {
             cx.set_saved_fullscreen_scroll(doc, Some((scroll.x, scroll.y)));
         }
-        let _ = cx.enter_fullscreen_element(doc, el);
+        let _ = cx.enter_fullscreen_element_with_role(doc, el, is_ancestor);
         cx.push_pending_fullscreen_event(doc, FullscreenEventKind::Change, el_id);
         Ok(())
     });
@@ -505,9 +565,11 @@ fn apply_fullscreen_enter_inner<H: ScriptHost>(
         Ok(()) => {
             if !defer_events {
                 run_fullscreen_steps(host, document);
-            }
-            if let Some(promise) = promise {
-                host.settle_promises(&[promise], None);
+                if let Some(promise) = promise {
+                    host.settle_promises(&[promise], None);
+                }
+            } else if let Some(promise) = promise {
+                host.mutate(|cx| cx.push_pending_fullscreen_promise(document.get(cx.gc), promise));
             }
             true
         }
@@ -547,45 +609,72 @@ fn apply_fullscreen_exit_inner<H: ScriptHost>(
     }
 }
 
-/// Post-removal hook (`ElementChange::FullscreenElementRemoved`): queues
-/// `fullscreenchange` (whose target will fall back to `document` since the
-/// removed element is disconnected), restores viewport scroll, and notifies
-/// the browser when no fullscreen elements remain.
+/// Post-removal hook (`ElementChange::FullscreenElementRemoved`): per WHATWG
+/// Fullscreen removing steps, if disconnecting the element emptied the stack,
+/// restores viewport scroll, queues `fullscreenchange` (falling back to
+/// `document`), and notifies the browser; if it was topmost while underlying
+/// elements remain, asynchronously triggers a full exit; if it was non-topmost
+/// with elements above it, silently removes it without firing an event.
 pub(crate) fn handle_fullscreen_element_removed<H: ScriptHost>(
     host: &mut H,
     document_id: NodeId,
     element_id: NodeId,
+    was_top: bool,
 ) {
     let doc_info = host.mutate(|cx| {
         let doc = cx.node_by_id(document_id)?;
-        restore_scroll_if_exited(cx, doc);
-        cx.push_pending_fullscreen_event(doc, FullscreenEventKind::Change, element_id);
-        Some((cx.root(doc), cx.fullscreen_element(doc).is_none()))
+        let is_empty = cx.fullscreen_element(doc).is_none();
+        if is_empty {
+            restore_scroll_if_exited(cx, doc);
+            cx.push_pending_fullscreen_event(doc, FullscreenEventKind::Change, element_id);
+        }
+        Some((cx.root(doc), is_empty))
     });
     let Some((doc_root, is_empty)) = doc_info else {
         return;
     };
-    let defers = host.with_frames(|frames, dom| {
-        let defers = frames.defers_fullscreen_events(dom, &doc_root);
-        if is_empty {
+    if is_empty {
+        let defers = host.with_frames(|frames, dom| {
+            let defers = frames.defers_fullscreen_events(dom, &doc_root);
             frames.did_exit_fullscreen_local(dom, &doc_root);
+            defers
+        });
+        if !defers {
+            host.mutate(|cx| cx.queue_fullscreen_steps_task(doc_root.get(cx.gc)));
         }
-        defers
-    });
-    if !defers {
-        host.mutate(|cx| cx.queue_fullscreen_steps_task(doc_root.get(cx.gc)));
+    } else if was_top {
+        let handled = host
+            .with_frames(|frames, dom| frames.exit_fullscreen(dom, &doc_root, None, true, true));
+        if !handled {
+            host.mutate(|cx| cx.queue_fullscreen_exit_task(doc_root.get(cx.gc), 0));
+        }
     }
 }
 
 fn restore_scroll_if_exited<'gc>(cx: &ApiCx<'_, 'gc>, doc: NodeRef<'gc>) {
     if cx.fullscreen_element(doc).is_none()
-        && let Some((x, y)) = cx.take_saved_fullscreen_scroll(doc)
+        && let Some((x, y)) = cx.saved_fullscreen_scroll(doc)
     {
         let doc_id = cx.node_id(doc);
-        cx.lend_layout(doc, |layout| {
+        // Flush layout at the current viewport size before clamping the
+        // restored scroll offset, and retain the target offset until a
+        // subsequent OS un-fullscreen viewport resize lets it fit.
+        let _ = cx.with_layout(doc, |_| ());
+        let reached = cx.lend_layout(doc, |layout| {
             layout.scroll_to(doc_id, doc_id, PointF::new(x, y));
+            let after = layout.viewport().scroll;
+            (after.x - x).abs() <= 1.0 && (after.y - y).abs() <= 1.0
         });
+        if reached != Some(false) {
+            cx.set_saved_fullscreen_scroll(doc, None);
+        }
     }
+}
+
+/// Completes a deferred fullscreen scroll restoration once the viewport has
+/// resized back from OS fullscreen (Blink's `FullscreenController::UpdateSize`).
+pub(crate) fn restore_scroll_after_viewport_resize<'gc>(cx: &ApiCx<'_, 'gc>, doc: NodeRef<'gc>) {
+    restore_scroll_if_exited(cx, doc);
 }
 
 fn reject_and_queue_error<H: ScriptHost>(

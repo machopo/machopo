@@ -268,8 +268,24 @@ pub fn frames_gone<H: FrameHost>(
     direct: &[(FrameId, FrameToken)],
     gone: &[FrameId],
 ) -> Vec<LocalFrame<H::Engine>> {
+    let (reject_fs, mut resolve_fs) =
+        host.with_frames(|frames, _| frames.take_pending_fullscreen_promises_for_frames(gone));
     let removed = host.with_frames(|frames, _| frames.take_gone(local_root, direct, gone));
     let documents: Vec<NodeRoot> = removed.iter().map(|frame| frame.document.clone()).collect();
+    host.mutate(|cx| {
+        for document in &documents {
+            resolve_fs.extend(cx.take_pending_fullscreen_promises(document.get(cx.gc)));
+        }
+    });
+    if !reject_fs.is_empty() {
+        host.settle_promises(
+            &reject_fs,
+            Some(crate::ApiError::type_error("Fullscreen request failed")),
+        );
+    }
+    if !resolve_fs.is_empty() {
+        host.settle_promises(&resolve_fs, None);
+    }
     host.terminate_workers(&documents);
     host.with_frames(|frames, _| {
         if let Some(sink) = frames

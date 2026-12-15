@@ -923,3 +923,90 @@ fn viewport_scroll_saved_on_first_enter_and_restored_on_final_exit() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0], (doc_id, doc_id, PointF::new(5.0, 310.0)));
 }
+
+#[test]
+fn removing_topmost_vs_non_topmost_fullscreen_element_and_direct_iframe_flag() {
+    let mut page = Page::new("https://a.test/");
+    page.eval(
+        r#"
+        globalThis.events = [];
+        const a = document.createElement('div');
+        a.id = 'a';
+        const b = document.createElement('div');
+        b.id = 'b';
+        document.body.append(a, b);
+        globalThis.a = a;
+        globalThis.b = b;
+        document.addEventListener('fullscreenchange', (e) => {
+            events.push(e.target === document ? 'doc' : e.target.id);
+        });
+        0;
+        "#,
+    );
+
+    // Stack `a` (bottom) then `b` (top).
+    activate(&mut page);
+    page.eval("a.requestFullscreen(); 0");
+    run_tasks(&mut page);
+    activate(&mut page);
+    page.eval("b.requestFullscreen(); 0");
+    run_tasks(&mut page);
+    assert_eq!(page.eval("events.join(',')"), "a,b");
+
+    // Removing non-topmost `a` silently unfullscreens `a`, leaves `b` fullscreen,
+    // and fires NO `fullscreenchange`.
+    page.eval("events.length = 0; a.remove(); 0");
+    run_tasks(&mut page);
+    assert_eq!(
+        page.eval(
+            "[document.fullscreenElement === b, a.matches(':fullscreen'), events.length].join('|')"
+        ),
+        "true|false|0"
+    );
+
+    // Re-append `a` and stack `b` -> `a` (so `a` is now topmost while `b` remains).
+    // Removing topmost `a` while `b` remains triggers full exit and fires ONE
+    // `fullscreenchange` targeting `document`.
+    page.eval("document.body.appendChild(a); 0");
+    activate(&mut page);
+    page.eval("a.requestFullscreen(); 0");
+    run_tasks(&mut page);
+    page.eval("events.length = 0; a.remove(); 0");
+    run_tasks(&mut page);
+    assert_eq!(
+        page.eval("[document.fullscreenElement === null, b.matches(':fullscreen'), events.join(',')].join('|')"),
+        "true|false|doc"
+    );
+
+    // Direct-fullscreen `<iframe>` flag: when an `<iframe>` was directly
+    // fullscreened AND later also marked as an ancestor of a child fullscreen
+    // element, clearing the ancestor role keeps the `<iframe>` fullscreen; an
+    // ancestor-only `<iframe>` returns `false` so normal exit runs.
+    let doc_id = page.engine.documents_in_tree_order()[0];
+    page.eval(
+        "globalThis.fr = document.createElement('iframe'); \
+         globalThis.fr2 = document.createElement('iframe'); \
+         document.body.append(fr, fr2); 0",
+    );
+    page.engine.dom_mut().mutate(|cx| {
+        let doc = cx.node_by_id(doc_id).unwrap();
+        let body = cx.last_child(cx.last_child(doc).unwrap()).unwrap();
+        let fr2 = cx.last_child(body).unwrap();
+        let fr = cx.previous_sibling(fr2).unwrap();
+        cx.enter_fullscreen_element_with_role(doc, fr, false);
+        cx.mark_fullscreen_role(fr, true);
+        assert!(
+            cx.clear_ancestor_fullscreen_if_direct(fr),
+            "directly-fullscreened iframe must remain fullscreen when child exits"
+        );
+        assert_eq!(
+            cx.fullscreen_element(doc).map(|n| cx.node_id(n)),
+            Some(cx.node_id(fr))
+        );
+        // Second call: no longer marked as ancestor, returns false so normal exit runs.
+        assert!(!cx.clear_ancestor_fullscreen_if_direct(fr));
+        // Ancestor-only iframe (never directly fullscreened) must return false.
+        cx.enter_fullscreen_element_with_role(doc, fr2, true);
+        assert!(!cx.clear_ancestor_fullscreen_if_direct(fr2));
+    });
+}

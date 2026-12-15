@@ -155,11 +155,15 @@ pub(crate) struct PendingFullscreenRequest {
     pub(crate) promise: u64,
 }
 
-/// An in-flight `Document.exitFullscreen()` awaiting browser coordination.
+/// An in-flight `Document.exitFullscreen()` or removal-triggered fullscreen
+/// exit awaiting browser coordination.
 pub(crate) struct PendingFullscreenExit {
     pub(crate) frame: FrameId,
     pub(crate) document: NodeRoot,
-    pub(crate) promise: u64,
+    pub(crate) promise: Option<u64>,
+    /// `true` when triggered by disconnecting the topmost fullscreen element
+    /// while underlying elements remain: `fullscreenchange` targets `document`.
+    pub(crate) target_document: bool,
 }
 
 impl<E: FrameEngine> Default for Frames<E> {
@@ -978,8 +982,9 @@ impl<E: FrameEngine> Frames<E> {
         &mut self,
         dom: &Dom,
         document: &NodeRoot,
-        promise: u64,
+        promise: Option<u64>,
         exits_document: bool,
+        target_document: bool,
     ) -> bool {
         let doc_id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
         let Some((frame_id, local_root, token)) = self.of_document(dom, doc_id).and_then(|frame| {
@@ -1003,6 +1008,7 @@ impl<E: FrameEngine> Frames<E> {
                     frame: frame_id,
                     document: document.clone(),
                     promise,
+                    target_document,
                 },
             );
         }
@@ -1081,6 +1087,39 @@ impl<E: FrameEngine> Frames<E> {
         {
             client.did_exit_fullscreen_local(token, generation);
         }
+    }
+
+    /// Drains pending fullscreen enter/exit promise IDs belonging to any frame
+    /// in `gone`, returning `(enter_promises_to_reject, exit_promises_to_resolve)`
+    /// so callers can settle them in each frame's realm before dropping realms.
+    pub(crate) fn take_pending_fullscreen_promises_for_frames(
+        &mut self,
+        gone: &[FrameId],
+    ) -> (Vec<u64>, Vec<u64>) {
+        if gone.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut reject = Vec::new();
+        self.pending_fullscreen_requests.retain(|_, req| {
+            if gone.contains(&req.frame) {
+                reject.push(req.promise);
+                false
+            } else {
+                true
+            }
+        });
+        let mut resolve = Vec::new();
+        self.pending_fullscreen_exits.retain(|_, req| {
+            if gone.contains(&req.frame) {
+                if let Some(promise) = req.promise {
+                    resolve.push(promise);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        (reject, resolve)
     }
 
     fn clear_fullscreen_for_frame(&mut self, frame: FrameId) {
