@@ -6,13 +6,14 @@
 //! while UI-thread `SharedWorker` shutdown can also abort worker sockets
 //! immediately without an IPC round-trip.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use net::{NetworkContext, WebSocketEvents, WebSocketHandle, WebSocketOpenParams};
 use protocol::WorkerToken;
 use protocol::renderer::RendererMsg;
 use protocol::request::Responder;
+use protocol::retirement::{MAX_RETIRED_ENTRIES, RetiredOverflow, RetiredSet};
 use protocol::websocket::{
     MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKETS_PER_RENDERER, WEBSOCKET_CHUNK_BYTES,
     WebSocketClientEvent, WebSocketHostRequest, WebSocketMessageKind, is_valid_client_close,
@@ -23,17 +24,14 @@ use url::{Origin, Url};
 
 use crate::BadMessageReason;
 
-/// Bounded history of socket IDs recently closed or aborted on the browser
-/// side so legitimate in-flight messages that crossed `Closed` on the wire are
-/// dropped rather than falsely flagging a [`BadMessageReason`].
-const RECENTLY_CLOSED_LIMIT: usize = 1024;
-
 /// Cheaply cloned per-renderer handle wrapping [`WebSocketHost`].
 #[derive(Clone, Default)]
 pub(crate) struct WebSockets(Arc<Mutex<WebSocketHost>>);
 
 impl WebSockets {
-    /// Immediately aborts every live socket belonging to `worker`.
+    /// Immediately aborts every live socket belonging to `worker` and retires
+    /// their IDs under `Some(worker)` until the worker thread sends
+    /// [`WebSocketHostRequest::WorkerDone`].
     pub(crate) fn abort_worker(&self, worker: WorkerToken) {
         self.0
             .lock()
@@ -48,6 +46,20 @@ impl WebSockets {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .abort_all();
+    }
+
+    /// Retires `answer.id()` under `worker` and answers its `Open` with a
+    /// failed `Closed` (1006) carrying the retirement barrier epoch (used when
+    /// a worker terminates while its `Open` races over IPC).
+    pub(crate) fn retire_and_answer_failed(
+        &self,
+        answer: Responder<RendererSender>,
+        worker: Option<WorkerToken>,
+    ) -> Result<(), BadMessageReason> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retire_and_answer_failed(answer, worker)
     }
 
     /// Opens a WebSocket after the caller has authorized `(loader, worker)`
@@ -67,20 +79,71 @@ impl WebSockets {
         top_frame_origin: Option<Origin>,
         trusted: protocol::network::TrustedParams,
     ) -> Result<(), BadMessageReason> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).open(
-            network,
-            answer,
-            worker,
-            raw_url,
-            protocols,
-            origin,
-            top_frame_origin,
-            trusted,
-        )
+        let socket_id = answer.id();
+        let url = {
+            let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.retired_overflowed {
+                answer.forget();
+                return Err(BadMessageReason::InvalidWebSocketRequest);
+            }
+            let Ok(url) = Url::parse(raw_url) else {
+                return Err(BadMessageReason::InvalidWebSocketRequest);
+            };
+            if !matches!(url.scheme(), "ws" | "wss")
+                || url.fragment().is_some()
+                || !is_valid_subprotocol_list(&protocols)
+                || guard.active.contains_key(&socket_id)
+            {
+                return Err(BadMessageReason::InvalidWebSocketRequest);
+            }
+            if guard.active.len() >= MAX_WEBSOCKETS_PER_RENDERER {
+                return guard.retire_and_answer_failed(answer, worker);
+            }
+            guard.remove_retired(socket_id);
+            guard
+                .active
+                .insert(socket_id, LiveSocket::Opening { worker });
+            url
+        };
+        // Connect outside the mutex: if `NetworkContext` has already shut down,
+        // `connect_websocket` invokes `ToRenderer::event(Closed)` synchronously
+        // on this thread, which re-acquires the mutex to retire `socket_id`.
+        let handle = network.connect_websocket(
+            WebSocketOpenParams {
+                socket_id,
+                url,
+                protocols,
+                origin,
+                top_frame_origin,
+                trusted,
+            },
+            Box::new(ToRenderer {
+                answer: Some(answer),
+                worker,
+                host: Some(self.clone()),
+            }),
+        );
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.active.get_mut(&socket_id) {
+            Some(slot @ LiveSocket::Opening { .. }) => {
+                *slot = LiveSocket::Open(ActiveSocket {
+                    worker,
+                    handle,
+                    outbound: None,
+                    client_closed: false,
+                });
+            }
+            _ => {
+                // Already closed synchronously/asynchronously or aborted by
+                // worker shutdown while connecting.
+                handle.abort();
+            }
+        }
+        Ok(())
     }
 
     /// Handles a post-open [`WebSocketHostRequest`] (`SendChunk`, `Close`,
-    /// `AddReceiveQuota`, or `Abort`).
+    /// `AddReceiveQuota`, `Abort`, `AckEpoch`, or `WorkerDone`).
     pub(crate) fn handle_existing(
         &self,
         request: WebSocketHostRequest,
@@ -93,9 +156,20 @@ impl WebSockets {
 
     #[cfg(test)]
     pub(crate) fn active_count(&self) -> usize {
-        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.reap_terminated();
-        guard.active.len()
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retired_count(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retired_lookup
+            .len()
     }
 
     #[cfg(test)]
@@ -111,13 +185,33 @@ impl WebSockets {
             .active
             .insert(
                 socket_id,
-                ActiveSocket {
+                LiveSocket::Open(ActiveSocket {
                     worker,
                     handle,
                     outbound: None,
                     client_closed: false,
-                },
+                }),
             );
+    }
+}
+
+enum LiveSocket {
+    Opening { worker: Option<WorkerToken> },
+    Open(ActiveSocket),
+}
+
+impl LiveSocket {
+    const fn worker(&self) -> Option<WorkerToken> {
+        match self {
+            Self::Opening { worker } => *worker,
+            Self::Open(entry) => entry.worker,
+        }
+    }
+
+    fn abort(self) {
+        if let Self::Open(entry) = self {
+            entry.handle.abort();
+        }
     }
 }
 
@@ -223,146 +317,198 @@ impl OutboundMessage {
 }
 
 #[derive(Default)]
-struct RecentlyClosed {
-    set: HashSet<u64>,
-    order: VecDeque<u64>,
-}
-
-impl RecentlyClosed {
-    fn insert(&mut self, socket_id: u64) {
-        if !self.set.insert(socket_id) {
-            return;
-        }
-        self.order.push_back(socket_id);
-        while self.order.len() > RECENTLY_CLOSED_LIMIT {
-            if let Some(oldest) = self.order.pop_front() {
-                self.set.remove(&oldest);
-            }
-        }
-    }
-
-    fn contains(&self, socket_id: u64) -> bool {
-        self.set.contains(&socket_id)
-    }
-
-    fn remove(&mut self, socket_id: u64) {
-        self.set.remove(&socket_id);
-    }
-}
-
-#[derive(Default)]
 struct WebSocketHost {
-    active: HashMap<u64, ActiveSocket>,
-    recently_closed: RecentlyClosed,
+    active: HashMap<u64, LiveSocket>,
+    /// Per-thread (`None` = renderer main thread, `Some(w)` = worker thread)
+    /// retired socket IDs awaiting an explicit `AckEpoch` or `WorkerDone`
+    /// barrier. Separating scopes prevents a fast thread from reclaiming IDs
+    /// still live on a slower thread.
+    retired: HashMap<Option<WorkerToken>, RetiredSet<u64>>,
+    /// O(1) secondary lookup mapping each currently retired `socket_id` to its
+    /// owning thread scope; `retired_lookup.len()` also enforces the global
+    /// per-renderer [`MAX_RETIRED_ENTRIES`] cap across all workers.
+    retired_lookup: HashMap<u64, Option<WorkerToken>>,
+    /// Sticky overflow flag when a retirement exceeded [`MAX_RETIRED_ENTRIES`]
+    /// on a network or worker-teardown callback; surfaced as
+    /// [`BadMessageReason::InvalidWebSocketRequest`] on the next renderer
+    /// request.
+    retired_overflowed: bool,
 }
 
 impl WebSocketHost {
-    fn reap_terminated(&mut self) {
-        let mut finished = Vec::new();
-        for (&socket_id, entry) in &self.active {
-            if entry.handle.is_terminated() {
-                finished.push(socket_id);
-            }
+    fn try_retire(
+        &mut self,
+        worker: Option<WorkerToken>,
+        socket_id: u64,
+    ) -> Result<u64, RetiredOverflow> {
+        if self.retired_overflowed {
+            return Err(RetiredOverflow {
+                len: self.retired_lookup.len(),
+                capacity: MAX_RETIRED_ENTRIES,
+            });
         }
-        for socket_id in finished {
-            self.active.remove(&socket_id);
-            self.recently_closed.insert(socket_id);
+        let is_new_global = !self.retired_lookup.contains_key(&socket_id);
+        if is_new_global && self.retired_lookup.len() >= MAX_RETIRED_ENTRIES {
+            self.retired_overflowed = true;
+            return Err(RetiredOverflow {
+                len: self.retired_lookup.len(),
+                capacity: MAX_RETIRED_ENTRIES,
+            });
+        }
+        if !self.retired.contains_key(&worker) && self.retired.len() >= MAX_RETIRED_ENTRIES {
+            self.retired_overflowed = true;
+            return Err(RetiredOverflow {
+                len: self.retired.len(),
+                capacity: MAX_RETIRED_ENTRIES,
+            });
+        }
+        if let Some(&old_owner) = self.retired_lookup.get(&socket_id)
+            && old_owner != worker
+            && let Some(old_set) = self.retired.get_mut(&old_owner)
+        {
+            old_set.remove(&socket_id);
+        }
+        let epoch = match self
+            .retired
+            .entry(worker)
+            .or_default()
+            .try_retire(socket_id)
+        {
+            Ok(epoch) => epoch,
+            Err(overflow) => {
+                self.retired_overflowed = true;
+                return Err(overflow);
+            }
+        };
+        self.retired_lookup.insert(socket_id, worker);
+        Ok(epoch)
+    }
+
+    fn is_retired(&self, socket_id: u64) -> bool {
+        self.retired_lookup.contains_key(&socket_id)
+    }
+
+    fn remove_retired(&mut self, socket_id: u64) {
+        if let Some(owner) = self.retired_lookup.remove(&socket_id)
+            && let Some(set) = self.retired.get_mut(&owner)
+        {
+            set.remove(&socket_id);
         }
     }
 
-    fn abort_worker(&mut self, worker: WorkerToken) {
+    fn ack_epoch(
+        &mut self,
+        worker: Option<WorkerToken>,
+        epoch: u64,
+    ) -> Result<(), BadMessageReason> {
+        if self.retired_overflowed {
+            return Err(BadMessageReason::InvalidWebSocketRequest);
+        }
+        let Some(set) = self.retired.get_mut(&worker) else {
+            return if epoch == 0 {
+                Ok(())
+            } else {
+                Err(BadMessageReason::InvalidWebSocketRequest)
+            };
+        };
+        let Ok(reclaimed) = set.ack_reclaimed(epoch) else {
+            return Err(BadMessageReason::InvalidWebSocketRequest);
+        };
+        for key in reclaimed {
+            if self.retired_lookup.get(&key) == Some(&worker) {
+                self.retired_lookup.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_worker(&mut self, worker: WorkerToken) -> Result<(), BadMessageReason> {
+        if self.retired_overflowed {
+            return Err(BadMessageReason::InvalidWebSocketRequest);
+        }
         let mut doomed = Vec::new();
         for (&socket_id, entry) in &self.active {
-            if entry.worker == Some(worker) {
+            if entry.worker() == Some(worker) {
                 doomed.push(socket_id);
             }
         }
         for socket_id in doomed {
             if let Some(entry) = self.active.remove(&socket_id) {
-                entry.handle.abort();
-                self.recently_closed.insert(socket_id);
+                entry.abort();
+            }
+        }
+        if let Some(set) = self.retired.remove(&Some(worker)) {
+            for key in set.keys() {
+                if self.retired_lookup.get(key) == Some(&Some(worker)) {
+                    self.retired_lookup.remove(key);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn abort_worker(&mut self, worker: WorkerToken) {
+        let mut doomed = Vec::new();
+        for (&socket_id, entry) in &self.active {
+            if entry.worker() == Some(worker) {
+                doomed.push(socket_id);
+            }
+        }
+        for socket_id in doomed {
+            if let Some(entry) = self.active.remove(&socket_id) {
+                entry.abort();
+                // Overflow sets the sticky `retired_overflowed` flag and is
+                // reported on the renderer's next WebSocket request.
+                if self.try_retire(Some(worker), socket_id).is_err() {
+                    break;
+                }
             }
         }
     }
 
     fn abort_all(&mut self) {
-        for (socket_id, entry) in self.active.drain() {
-            entry.handle.abort();
-            self.recently_closed.insert(socket_id);
+        for (_, entry) in self.active.drain() {
+            entry.abort();
         }
+        self.retired.clear();
+        self.retired_lookup.clear();
+        self.retired_overflowed = false;
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "keeps authoritative origin, top_frame_origin, and trusted params explicit"
-    )]
-    fn open(
+    fn retire_and_answer_failed(
         &mut self,
-        network: &NetworkContext,
         answer: Responder<RendererSender>,
         worker: Option<WorkerToken>,
-        raw_url: &str,
-        protocols: Vec<String>,
-        origin: Origin,
-        top_frame_origin: Option<Origin>,
-        trusted: protocol::network::TrustedParams,
     ) -> Result<(), BadMessageReason> {
-        self.reap_terminated();
+        if self.retired_overflowed {
+            answer.forget();
+            return Err(BadMessageReason::InvalidWebSocketRequest);
+        }
         let socket_id = answer.id();
-        let Ok(url) = Url::parse(raw_url) else {
+        let Ok(retire_epoch) = self.try_retire(worker, socket_id) else {
+            answer.forget();
             return Err(BadMessageReason::InvalidWebSocketRequest);
         };
-        if !matches!(url.scheme(), "ws" | "wss")
-            || url.fragment().is_some()
-            || !is_valid_subprotocol_list(&protocols)
-            || self.active.contains_key(&socket_id)
-        {
-            return Err(BadMessageReason::InvalidWebSocketRequest);
-        }
-        if self.active.len() >= MAX_WEBSOCKETS_PER_RENDERER {
-            self.recently_closed.insert(socket_id);
-            answer_failed(answer, worker);
-            return Ok(());
-        }
-        self.recently_closed.remove(socket_id);
-        let handle = network.connect_websocket(
-            WebSocketOpenParams {
-                socket_id,
-                url,
-                protocols,
-                origin,
-                top_frame_origin,
-                trusted,
-            },
-            Box::new(ToRenderer {
-                answer: Some(answer),
-                worker,
-            }),
-        );
-        self.active.insert(
-            socket_id,
-            ActiveSocket {
-                worker,
-                handle,
-                outbound: None,
-                client_closed: false,
-            },
-        );
+        answer_failed_with_epoch(answer, worker, retire_epoch);
         Ok(())
     }
 
     fn handle_existing(&mut self, request: WebSocketHostRequest) -> Result<(), BadMessageReason> {
-        self.reap_terminated();
+        if self.retired_overflowed {
+            return Err(BadMessageReason::InvalidWebSocketRequest);
+        }
         match request {
             WebSocketHostRequest::Open { .. } => Err(BadMessageReason::InvalidWebSocketRequest),
+            WebSocketHostRequest::AckEpoch { worker, epoch } => self.ack_epoch(worker, epoch),
+            WebSocketHostRequest::WorkerDone { worker } => self.finish_worker(worker),
             WebSocketHostRequest::SendChunk {
                 socket_id,
                 kind,
                 fin,
                 data,
             } => {
-                let Some(entry) = self.active.get_mut(&socket_id) else {
-                    return if self.recently_closed.contains(socket_id) {
+                let Some(LiveSocket::Open(entry)) = self.active.get_mut(&socket_id) else {
+                    return if self.is_retired(socket_id) {
                         Ok(())
                     } else {
                         Err(BadMessageReason::InvalidWebSocketRequest)
@@ -422,8 +568,8 @@ impl WebSocketHost {
                 if !is_valid_client_close(code, &reason) {
                     return Err(BadMessageReason::InvalidWebSocketRequest);
                 }
-                let Some(entry) = self.active.get_mut(&socket_id) else {
-                    return if self.recently_closed.contains(socket_id) {
+                let Some(LiveSocket::Open(entry)) = self.active.get_mut(&socket_id) else {
+                    return if self.is_retired(socket_id) {
                         Ok(())
                     } else {
                         Err(BadMessageReason::InvalidWebSocketRequest)
@@ -437,8 +583,8 @@ impl WebSocketHost {
                 Ok(())
             }
             WebSocketHostRequest::AddReceiveQuota { socket_id, bytes } => {
-                let Some(entry) = self.active.get(&socket_id) else {
-                    return if self.recently_closed.contains(socket_id) {
+                let Some(LiveSocket::Open(entry)) = self.active.get(&socket_id) else {
+                    return if self.is_retired(socket_id) {
                         Ok(())
                     } else {
                         Err(BadMessageReason::InvalidWebSocketRequest)
@@ -451,10 +597,12 @@ impl WebSocketHost {
             }
             WebSocketHostRequest::Abort { socket_id } => {
                 if let Some(entry) = self.active.remove(&socket_id) {
-                    entry.handle.abort();
-                    self.recently_closed.insert(socket_id);
+                    // Renderer-initiated abort: the renderer already dropped
+                    // `socket_id` before sending `Abort` on the FIFO channel,
+                    // so no retirement entry is needed.
+                    entry.abort();
                     Ok(())
-                } else if self.recently_closed.contains(socket_id) {
+                } else if self.is_retired(socket_id) {
                     Ok(())
                 } else {
                     Err(BadMessageReason::InvalidWebSocketRequest)
@@ -464,9 +612,13 @@ impl WebSocketHost {
     }
 }
 
-/// Answers the `Open` `answer` is of with a failed connection (1006): the
-/// page sees `error`, then `close`.
-pub(crate) fn answer_failed(answer: Responder<RendererSender>, worker: Option<WorkerToken>) {
+/// Answers the `Open` `answer` is of with a failed connection (1006) carrying
+/// `retire_epoch`: the page sees `error`, then `close`.
+fn answer_failed_with_epoch(
+    answer: Responder<RendererSender>,
+    worker: Option<WorkerToken>,
+    retire_epoch: u64,
+) {
     answer.respond(|socket_id| RendererMsg::WebSocket {
         worker,
         event: WebSocketClientEvent::Closed {
@@ -475,6 +627,7 @@ pub(crate) fn answer_failed(answer: Responder<RendererSender>, worker: Option<Wo
             was_clean: false,
             code: 1006,
             reason: String::new(),
+            retire_epoch,
         },
     });
 }
@@ -487,6 +640,7 @@ pub(crate) fn answer_failed(answer: Responder<RendererSender>, worker: Option<Wo
 struct ToRenderer {
     answer: Option<Responder<RendererSender>>,
     worker: Option<WorkerToken>,
+    host: Option<WebSockets>,
 }
 
 impl WebSocketEvents for ToRenderer {
@@ -495,12 +649,52 @@ impl WebSocketEvents for ToRenderer {
         let Some(answer) = self.answer.take() else {
             return;
         };
-        let last = matches!(event, WebSocketClientEvent::Closed { .. });
         let worker = self.worker;
-        let msg = move |_| RendererMsg::WebSocket { worker, event };
-        if last {
-            answer.respond(msg);
+        if let WebSocketClientEvent::Closed {
+            socket_id,
+            failed,
+            was_clean,
+            code,
+            reason,
+            ..
+        } = event
+        {
+            if let Some(host) = &self.host {
+                // Serialize retirement + channel enqueue under the host lock so
+                // `Closed` events for the same renderer always arrive in
+                // strictly monotonic `retire_epoch` order across network tasks.
+                let mut guard = host.0.lock().unwrap_or_else(PoisonError::into_inner);
+                let retire_epoch = if guard.active.remove(&socket_id).is_some() {
+                    guard.try_retire(worker, socket_id).unwrap_or(0)
+                } else {
+                    0
+                };
+                answer.respond(move |_| RendererMsg::WebSocket {
+                    worker,
+                    event: WebSocketClientEvent::Closed {
+                        socket_id,
+                        failed,
+                        was_clean,
+                        code,
+                        reason,
+                        retire_epoch,
+                    },
+                });
+            } else {
+                answer.respond(move |_| RendererMsg::WebSocket {
+                    worker,
+                    event: WebSocketClientEvent::Closed {
+                        socket_id,
+                        failed,
+                        was_clean,
+                        code,
+                        reason,
+                        retire_epoch: 0,
+                    },
+                });
+            }
         } else {
+            let msg = move |_| RendererMsg::WebSocket { worker, event };
             self.answer = answer.send_part(msg).ok();
         }
     }
@@ -526,6 +720,7 @@ mod tests {
                 RequestRoute::default(),
             )),
             worker: None,
+            host: None,
         }
     }
 
@@ -553,6 +748,7 @@ mod tests {
             was_clean: true,
             code: 1000,
             reason: String::new(),
+            retire_epoch: 0,
         });
         answered.event(opened(1));
         drop(answered);
@@ -658,5 +854,148 @@ mod tests {
         // Overlong encoding rejected cleanly inside a single chunk.
         let mut overlong = OutboundMessage::new(WebSocketMessageKind::Text, 2);
         assert!(!overlong.push_utf8(&[0xC0, 0xAF], true));
+    }
+
+    #[test]
+    fn retired_set_survives_more_than_1500_closes_and_reclaims_on_ack() {
+        let websockets = WebSockets::default();
+        let (to_renderer, _, renderer) = renderer::channel();
+        let mut last_epoch = 0u64;
+        for id in 1..=1500u64 {
+            let answer = Responder::new(to_renderer.clone(), id, RequestRoute::default());
+            assert_eq!(websockets.retire_and_answer_failed(answer, None), Ok(()));
+        }
+        for (_, msg) in renderer.drain_browser_messages_for_testing() {
+            if let RendererMsg::WebSocket {
+                event: WebSocketClientEvent::Closed { retire_epoch, .. },
+                ..
+            } = msg
+            {
+                assert!(retire_epoch > last_epoch);
+                last_epoch = retire_epoch;
+            }
+        }
+        assert_eq!(last_epoch, 1500);
+        assert_eq!(websockets.retired_count(), 1500);
+
+        // Even the oldest socket (ID 1, past the old 1,024 FIFO window) is
+        // still absorbed until acknowledged.
+        assert_eq!(
+            websockets.handle_existing(WebSocketHostRequest::Close {
+                socket_id: 1,
+                code: Some(1000),
+                reason: String::new(),
+            }),
+            Ok(())
+        );
+
+        // Partial ack reclaims 1..=1000 while keeping 1001..=1500.
+        assert_eq!(
+            websockets.handle_existing(WebSocketHostRequest::AckEpoch {
+                worker: None,
+                epoch: 1000,
+            }),
+            Ok(())
+        );
+        assert_eq!(websockets.retired_count(), 500);
+        assert_eq!(
+            websockets.handle_existing(WebSocketHostRequest::Close {
+                socket_id: 1,
+                code: Some(1000),
+                reason: String::new(),
+            }),
+            Err(BadMessageReason::InvalidWebSocketRequest)
+        );
+        assert_eq!(
+            websockets.handle_existing(WebSocketHostRequest::Close {
+                socket_id: 1001,
+                code: Some(1000),
+                reason: String::new(),
+            }),
+            Ok(())
+        );
+
+        // Full ack reclaims the rest; forged future epoch is rejected.
+        assert_eq!(
+            websockets.handle_existing(WebSocketHostRequest::AckEpoch {
+                worker: None,
+                epoch: last_epoch,
+            }),
+            Ok(())
+        );
+        assert_eq!(websockets.retired_count(), 0);
+        assert_eq!(
+            websockets.handle_existing(WebSocketHostRequest::AckEpoch {
+                worker: None,
+                epoch: last_epoch + 1,
+            }),
+            Err(BadMessageReason::InvalidWebSocketRequest)
+        );
+    }
+
+    #[test]
+    fn retired_overflow_terminates_instead_of_silently_evicting() {
+        let websockets = WebSockets::default();
+        let (to_renderer, _, _renderer) = renderer::channel();
+        for id in 1..=(MAX_RETIRED_ENTRIES as u64) {
+            let answer = Responder::new(to_renderer.clone(), id, RequestRoute::default());
+            assert_eq!(websockets.retire_and_answer_failed(answer, None), Ok(()));
+        }
+        assert_eq!(websockets.retired_count(), MAX_RETIRED_ENTRIES);
+        // Entry 1 must still be retained (no silent FIFO eviction).
+        assert_eq!(
+            websockets.handle_existing(WebSocketHostRequest::Abort { socket_id: 1 }),
+            Ok(())
+        );
+        // One more unacknowledged retirement overflows and rejects the renderer.
+        let extra = Responder::new(
+            to_renderer,
+            (MAX_RETIRED_ENTRIES as u64) + 1,
+            RequestRoute::default(),
+        );
+        assert_eq!(
+            websockets.retire_and_answer_failed(extra, None),
+            Err(BadMessageReason::InvalidWebSocketRequest)
+        );
+        assert_eq!(
+            websockets.handle_existing(WebSocketHostRequest::Abort { socket_id: 1 }),
+            Err(BadMessageReason::InvalidWebSocketRequest)
+        );
+    }
+
+    #[test]
+    fn retired_overflow_enforces_global_cap_across_multiple_workers() {
+        let websockets = WebSockets::default();
+        let (to_renderer, _, _renderer) = renderer::channel();
+        let half = (MAX_RETIRED_ENTRIES / 2) as u64;
+        let worker_a = Some(WorkerToken::Dedicated(
+            protocol::DedicatedWorkerToken::parse("0000000000000000000000000000000a").unwrap(),
+        ));
+        let worker_b = Some(WorkerToken::Dedicated(
+            protocol::DedicatedWorkerToken::parse("0000000000000000000000000000000b").unwrap(),
+        ));
+        for id in 1..=half {
+            let answer = Responder::new(to_renderer.clone(), id, RequestRoute::default());
+            assert_eq!(websockets.retire_and_answer_failed(answer, None), Ok(()));
+        }
+        for id in (half + 1)..=(MAX_RETIRED_ENTRIES as u64) {
+            let answer = Responder::new(to_renderer.clone(), id, RequestRoute::default());
+            assert_eq!(
+                websockets.retire_and_answer_failed(answer, worker_a),
+                Ok(())
+            );
+        }
+        assert_eq!(websockets.retired_count(), MAX_RETIRED_ENTRIES);
+        // Each individual bucket is only half full, yet the next retirement on
+        // a third scope must trip the per-renderer global cap.
+        let extra = Responder::new(
+            to_renderer,
+            (MAX_RETIRED_ENTRIES as u64) + 1,
+            RequestRoute::default(),
+        );
+        assert_eq!(
+            websockets.retire_and_answer_failed(extra, worker_b),
+            Err(BadMessageReason::InvalidWebSocketRequest)
+        );
     }
 }

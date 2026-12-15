@@ -69,6 +69,9 @@ pub(crate) struct OopifTab {
     viz_log: Arc<Mutex<VizLog>>,
     devtools_answers: HashMap<i64, Value>,
     next_cdp_id: i64,
+    hold_lifecycle_acks: bool,
+    held_lifecycle_acks: Vec<(RendererId, Option<LocalFrameToken>, RendererHostMsg)>,
+    acked_lifecycle_epoch: HashMap<RendererId, u64>,
 }
 
 impl OopifTab {
@@ -185,7 +188,35 @@ impl OopifTab {
             viz_log,
             devtools_answers: HashMap::new(),
             next_cdp_id: 1,
+            hold_lifecycle_acks: false,
+            held_lifecycle_acks: Vec::new(),
+            acked_lifecycle_epoch: HashMap::new(),
         }
+    }
+
+    /// Withhold `AckFrameLifecycleEpoch` messages from renderers so tests can
+    /// deterministically exercise the pre-ack in-flight retirement window
+    /// before the browser reclaims retired frame tokens.
+    pub(crate) fn set_hold_lifecycle_acks(&mut self, hold: bool) {
+        self.hold_lifecycle_acks = hold;
+    }
+
+    /// Resume delivering `AckFrameLifecycleEpoch` messages and dispatch any
+    /// acknowledgements queued while held.
+    pub(crate) fn flush_lifecycle_acks(&mut self) {
+        self.hold_lifecycle_acks = false;
+        let held = std::mem::take(&mut self.held_lifecycle_acks);
+        for (renderer, local_root, msg) in held {
+            let _ = self.dispatch_renderer_event(renderer, local_root, msg);
+        }
+    }
+
+    /// Highest `AckFrameLifecycleEpoch` delivered to `WebContents` from `renderer`.
+    pub(crate) fn acked_lifecycle_epoch(&self, renderer: RendererId) -> u64 {
+        self.acked_lifecycle_epoch
+            .get(&renderer)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn viz<R>(&self, f: impl FnOnce(&VizLog) -> R) -> R {
@@ -196,6 +227,44 @@ impl OopifTab {
         self.contents.navigate(&mut self.hosts, url);
     }
 
+    fn dispatch_renderer_event(
+        &mut self,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        msg: RendererHostMsg,
+    ) -> Option<RendererHostMsg> {
+        match self.hosts.route(renderer, local_root, &msg) {
+            HostRoute::LocalRoot { .. } | HostRoute::Renderer(_) | HostRoute::EveryTab
+                if self.contents.has_renderer(renderer) =>
+            {
+                if let RendererHostMsg::AckFrameLifecycleEpoch(epoch) = msg {
+                    let entry = self.acked_lifecycle_epoch.entry(renderer).or_default();
+                    *entry = (*entry).max(epoch);
+                }
+                self.contents.on_renderer_message_for_root(
+                    &mut self.hosts,
+                    renderer,
+                    local_root,
+                    &msg,
+                );
+                if let RendererHostMsg::DevToolsMessage { session, message } = &msg
+                    && session == "s1"
+                    && let Ok(val) = serde_json::from_str::<Value>(message)
+                    && let Some(id) = val.get("id").and_then(Value::as_i64)
+                {
+                    self.devtools_answers.insert(id, val);
+                }
+                Some(msg)
+            }
+            HostRoute::Bad(_, reason) if self.contents.has_renderer(renderer) => {
+                self.contents
+                    .received_bad_message_from(&mut self.hosts, renderer, reason);
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn step(&mut self, timeout: Duration) -> Option<RendererHostMsg> {
         let (_, event) = self.events_rx.recv_timeout(timeout).ok()?;
         match event {
@@ -203,32 +272,15 @@ impl OopifTab {
                 renderer,
                 local_root,
                 msg,
-            } => match self.hosts.route(renderer, local_root, &msg) {
-                HostRoute::LocalRoot { .. } | HostRoute::Renderer(_) | HostRoute::EveryTab
-                    if self.contents.has_renderer(renderer) =>
+            } => {
+                if self.hold_lifecycle_acks
+                    && matches!(msg, RendererHostMsg::AckFrameLifecycleEpoch(_))
                 {
-                    self.contents.on_renderer_message_for_root(
-                        &mut self.hosts,
-                        renderer,
-                        local_root,
-                        &msg,
-                    );
-                    if let RendererHostMsg::DevToolsMessage { session, message } = &msg
-                        && session == "s1"
-                        && let Ok(val) = serde_json::from_str::<Value>(message)
-                        && let Some(id) = val.get("id").and_then(Value::as_i64)
-                    {
-                        self.devtools_answers.insert(id, val);
-                    }
-                    Some(msg)
+                    self.held_lifecycle_acks.push((renderer, local_root, msg));
+                    return None;
                 }
-                HostRoute::Bad(_, reason) if self.contents.has_renderer(renderer) => {
-                    self.contents
-                        .received_bad_message_from(&mut self.hosts, renderer, reason);
-                    None
-                }
-                _ => None,
-            },
+                self.dispatch_renderer_event(renderer, local_root, msg)
+            }
             ContentsEvent::BadMessage { renderer, reason } => {
                 if self.contents.has_renderer(renderer) {
                     self.contents
@@ -2314,7 +2366,10 @@ fn parent_navigation_and_owner_ops_using_retired_child_token_succeed_while_swap_
     assert_eq!(tab.contents.frame_tree().renderer_id(child), Some(r_a));
 
     // Move `two` to c.test so `old_local_two` is retired and replaced by a
-    // remote proxy in Process A (`r_a`).
+    // remote proxy in Process A (`r_a`). Hold lifecycle acks from `r_a` so
+    // steps 1-5 deterministically observe the pre-ack in-flight swap window.
+    let prev_ack = tab.acked_lifecycle_epoch(r_a);
+    tab.set_hold_lifecycle_acks(true);
     tab.eval_main(&format!(
         "document.querySelector('[name=two]').src = '{two_c_url}'; 0"
     ));
@@ -2475,6 +2530,22 @@ fn parent_navigation_and_owner_ops_using_retired_child_token_succeed_while_swap_
         },
     );
     assert!(!tab.contents.is_crashed());
+
+    // 6. Once `r_a` acknowledges the retirement epoch, `old_local_two` is
+    //    reclaimed and reusing it must terminate `r_a` as a bad message.
+    tab.flush_lifecycle_acks();
+    tab.wait_for(|tab| tab.acked_lifecycle_epoch(r_a) > prev_ack);
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        r_a,
+        &RendererHostMsg::DidDetachFrame {
+            frame: FrameToken::Local(old_local_two),
+        },
+    );
+    assert!(
+        tab.contents.is_crashed(),
+        "reusing a retired token after its epoch ack must be rejected"
+    );
 
     tab.shutdown();
 }
@@ -2826,7 +2897,9 @@ fn oopif_focus_bad_messages_and_retired_token_races() {
     let old_local_two = tab.contents.frame_tree().local_token(child_two).unwrap();
     assert_ne!(r_a, r_b);
 
-    // Move `two` to c.test so `old_local_two` becomes retired in r_a.
+    // Move `two` to c.test so `old_local_two` becomes retired in r_a. Hold
+    // lifecycle acks so step 1 tests the pre-ack in-flight window.
+    tab.set_hold_lifecycle_acks(true);
     tab.eval_main(&format!(
         "document.querySelector('[name=two]').src = '{two_c_url}'; 0"
     ));
@@ -2852,6 +2925,7 @@ fn oopif_focus_bad_messages_and_retired_token_races() {
     );
     assert!(!tab.contents.is_crashed());
     assert_eq!(tab.contents.focused_frame(), root);
+    tab.flush_lifecycle_acks();
 
     // 2. Spoofed `DidFocusFrame` from r_b naming root's token kills ONLY r_b.
     tab.contents.on_renderer_message_for_root(
@@ -2987,6 +3061,7 @@ fn oopif_focus_bad_messages_and_retired_token_races() {
         .frame_tree()
         .proxy_token_in(child_two, r_a)
         .expect("r_a holds remote proxy for child_two");
+    tab.set_hold_lifecycle_acks(true);
     tab.eval_main(&format!(
         "document.querySelector('[name=two]').src = '{two_same_url}'; 0"
     ));
@@ -3007,6 +3082,7 @@ fn oopif_focus_bad_messages_and_retired_token_races() {
     );
     assert!(!tab.contents.is_crashed());
     assert_eq!(tab.contents.focused_frame(), root);
+    tab.flush_lifecycle_acks();
 
     tab.shutdown();
 }
@@ -3364,6 +3440,7 @@ fn oopif_tab_security_hop_limit_and_crashed_skip() {
         .frame_tree()
         .proxy_token_in(child_c, r_a)
         .unwrap();
+    tab.set_hold_lifecycle_acks(true);
     tab.eval_main(&format!(
         "document.getElementById('fc').src = '{a_local_url}'; 0"
     ));
@@ -3386,6 +3463,7 @@ fn oopif_tab_security_hop_limit_and_crashed_skip() {
     );
     assert!(!tab.contents.is_crashed());
     assert!(!tab.contents.focus_advance_pending());
+    tab.flush_lifecycle_acks();
 
     // 5. Bogus RemoteFrameToken from r_b kills ONLY r_b (turning `fb` into a sad frame).
     tab.contents.on_renderer_message_for_root(

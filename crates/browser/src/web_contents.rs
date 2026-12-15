@@ -2296,6 +2296,18 @@ impl WebContents {
         let frame = match frame_token {
             FrameToken::Local(local) => match self.frame_tree.lookup_local(renderer, local) {
                 Some(LocalLookup::Current(node)) => node,
+                Some(LocalLookup::Speculative(node)) => {
+                    // Race B: parent navigating its same-process `SwapRemoteToLocal`
+                    // speculative child before `DidCommitNavigation` arrives.
+                    if matches!(kind, BeginNavigationKind::To { .. })
+                        && self.frame_tree.parent(node).is_some()
+                        && self.frame_tree.parent_owned_by_renderer(node, renderer)
+                    {
+                        node
+                    } else {
+                        return;
+                    }
+                }
                 Some(LocalLookup::Retired) => {
                     // A parent's `iframe.src = ...` (`BeginNavigationKind::To`)
                     // can race an in-flight `SwapLocalToRemote` while `renderer`
@@ -2312,7 +2324,7 @@ impl WebContents {
                     };
                     node
                 }
-                Some(LocalLookup::Speculative(_)) | None => {
+                None => {
                     return self.received_bad_message_from(
                         hosts,
                         renderer,
@@ -2320,15 +2332,23 @@ impl WebContents {
                     );
                 }
             },
-            // A proxy the renderer doesn't have (any more): the browser
-            // may have deleted it as the navigation was on its way (script
-            // navigates any window it holds: a sibling's, gone since), so
-            // it is dropped, as a message on a `RemoteFrameHost` whose
-            // proxy is gone is in Chromium. No renderer names another's
-            // proxy: the tokens aren't to be guessed, and are looked up by
-            // the renderer they were given to.
+            // A proxy the renderer doesn't have (any more): if recently retired
+            // via `SwapRemoteToLocal` (Race A), resolve the still-live child for
+            // parent-initiated `To` navigations or drop if detached; otherwise
+            // forward to cross-tab peer lookup (or drop if gone).
             FrameToken::Remote(remote) => {
-                let Some(node) = self.frame_tree.node_of_remote(renderer, remote) else {
+                if let Some(node) = self.frame_tree.node_of_remote(renderer, remote) {
+                    node
+                } else if self.frame_tree.is_retired_remote_token(renderer, remote) {
+                    if !matches!(kind, BeginNavigationKind::To { .. }) {
+                        return;
+                    }
+                    let Some(node) = self.frame_tree.live_swapped_remote_child(renderer, remote)
+                    else {
+                        return;
+                    };
+                    node
+                } else {
                     return self.begin_navigation_of_peer(
                         hosts,
                         peers,
@@ -2342,20 +2362,12 @@ impl WebContents {
                         has_user_activation,
                         referrer_policy,
                     );
-                };
-                node
+                }
             }
         };
         let initiator_node = match self.frame_tree.lookup_local(renderer, initiator) {
             Some(LocalLookup::Current(node)) => Some(node),
-            Some(LocalLookup::Retired) => return,
-            Some(LocalLookup::Speculative(_)) => {
-                return self.received_bad_message_from(
-                    hosts,
-                    renderer,
-                    BadMessageReason::NavigationByUnknownFrame,
-                );
-            }
+            Some(LocalLookup::Retired | LocalLookup::Speculative(_)) => return,
             None => {
                 // If `initiator` is a live frame in THIS tab owned by a
                 // different renderer, the sender spoofed another process's
@@ -2674,8 +2686,8 @@ impl WebContents {
     ) {
         let initiator = match self.frame_tree.lookup_local(renderer, initiator) {
             Some(LocalLookup::Current(node)) => node,
-            Some(LocalLookup::Retired) => return,
-            Some(LocalLookup::Speculative(_)) | None => {
+            Some(LocalLookup::Retired | LocalLookup::Speculative(_)) => return,
+            None => {
                 return self.received_bad_message_from(
                     hosts,
                     renderer,
@@ -2761,7 +2773,7 @@ impl WebContents {
         }
         let opener_node = match self.frame_tree.lookup_local(renderer, asked.opener) {
             Some(LocalLookup::Current(node)) => node,
-            Some(LocalLookup::Retired) => {
+            Some(LocalLookup::Retired | LocalLookup::Speculative(_)) => {
                 if let Some(host) = hosts.host_by_id(renderer) {
                     host.send_process(RendererMsg::NewWindowCreated {
                         request_id: asked.request_id,
@@ -2770,7 +2782,7 @@ impl WebContents {
                 }
                 return;
             }
-            Some(LocalLookup::Speculative(_)) | None => {
+            None => {
                 return self.received_bad_message_from(
                     hosts,
                     renderer,
@@ -3480,19 +3492,27 @@ impl WebContents {
         // but for the main frame's own, which the local root takes the place
         // of (the window that renderer's frames hold of it stays the same).
         if let Some(existing) = &target
-            && let Some(target_rph) = hosts.host(existing)
+            && let Some(target_renderer) = hosts.host(existing).map(RenderProcessHost::id)
         {
-            let target_renderer = target_rph.id();
             if related {
                 init.replaces = self
                     .frame_tree
                     .remove_proxy(root_node, target_renderer)
                     .map(|proxy| proxy.token);
             }
-            for proxy in self.frame_tree.remove_all_proxies_for(target_renderer) {
-                target_rph.send_process(RendererMsg::DeleteRemoteFrame {
-                    remote: proxy.token,
-                });
+            let removed_proxies = self.frame_tree.remove_all_proxies_for(target_renderer);
+            if !removed_proxies.is_empty() {
+                let retire_epoch = hosts
+                    .next_frame_lifecycle_epoch(target_renderer)
+                    .unwrap_or(0);
+                if let Some(target_rph) = hosts.host_by_id(target_renderer) {
+                    for proxy in removed_proxies {
+                        target_rph.send_process(RendererMsg::DeleteRemoteFrame {
+                            remote: proxy.token,
+                            retire_epoch,
+                        });
+                    }
+                }
             }
         }
         let new_instance = if let Some(existing) = target
@@ -3588,6 +3608,7 @@ impl WebContents {
             if let Some(rph) = hosts.host_by_id(proxy_renderer) {
                 rph.send_process(RendererMsg::DeleteRemoteFrame {
                     remote: proxy.token,
+                    retire_epoch: 0,
                 });
             }
         }
@@ -4831,18 +4852,34 @@ impl WebContents {
     /// invalidating its Viz sink, removing it from `hosts` (unloading or
     /// abandoning if it was the last local root on its process), and cleaning
     /// up any proxies for its renderer if this tab no longer uses that
-    /// renderer.
+    /// renderer. Returns the parent embedder's new `embed_epoch` if an active
+    /// embed grant was retired so the caller can deliver it to the parent.
     fn release_local_root_host(
         &mut self,
         hosts: &mut RenderProcessHosts,
         host: &FrameHost,
         parent_embedder: Option<(RendererId, FrameSinkId)>,
         abandon: bool,
-    ) {
+    ) -> Option<(RendererId, FrameSinkId, u64)> {
+        let mut revoked_epoch = None;
         if let Some(sink) = host.frame_sink_id {
             hosts.revoke_all_embeds(host.renderer_id(), sink);
             if let Some((parent_renderer, parent_sink)) = parent_embedder {
-                hosts.revoke_embed(parent_renderer, parent_sink, sink);
+                match hosts.revoke_embed(parent_renderer, parent_sink, sink) {
+                    Ok(Some(epoch)) => {
+                        revoked_epoch = Some((parent_renderer, parent_sink, epoch));
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.received_bad_message_from(
+                            hosts,
+                            parent_renderer,
+                            BadMessageReason::FrameSink(
+                                protocol::viz::InvalidFrameSinkMsg::EmbedsSurface,
+                            ),
+                        );
+                    }
+                }
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "legacy unhandled send result"
@@ -4870,26 +4907,51 @@ impl WebContents {
             }
         }
         self.cleanup_unused_renderer_proxies(hosts, host.renderer_id());
+        revoked_epoch
     }
 
     /// If `renderer` no longer hosts any node (`current` or `speculative`) in
     /// this tab, deletes all proxies belonging to `renderer` in this tab's
-    /// frame tree and drops any retired child tokens for `renderer`.
+    /// frame tree and retires those proxy tokens until `renderer` acknowledges
+    /// `DeleteRemoteFrame` (keeping any earlier retired tokens intact while
+    /// `renderer` stays alive).
     fn cleanup_unused_renderer_proxies(
         &mut self,
-        hosts: &RenderProcessHosts,
+        hosts: &mut RenderProcessHosts,
         renderer: RendererId,
     ) {
         if self.frame_tree.has_renderer(renderer) {
             return;
         }
-        self.frame_tree.clear_retired_tokens_for(renderer);
         self.entries_heard.remove(&renderer);
         let removed_proxies = self.frame_tree.remove_all_proxies_for(renderer);
+        if removed_proxies.is_empty() || hosts.host_by_id(renderer).is_none() {
+            return;
+        }
+        let epoch = hosts.next_frame_lifecycle_epoch(renderer);
+        let items = removed_proxies.iter().map(|proxy| {
+            (
+                crate::frame_lifecycle::RetiredFrameToken::Remote(proxy.token),
+                None,
+            )
+        });
+        let retire_epoch = match self.frame_tree.retire_batch_at(renderer, items, epoch) {
+            Ok(Some(e)) => e,
+            Ok(None) => 0,
+            Err(_) => {
+                self.received_bad_message_from(
+                    hosts,
+                    renderer,
+                    BadMessageReason::DetachUnknownFrame,
+                );
+                return;
+            }
+        };
         if let Some(rph) = hosts.host_by_id(renderer) {
             for proxy in removed_proxies {
                 rph.send_process(RendererMsg::DeleteRemoteFrame {
                     remote: proxy.token,
+                    retire_epoch,
                 });
             }
         }
@@ -4914,6 +4976,21 @@ impl WebContents {
             return;
         };
         if spec.is_local_root() {
+            if !spec.crashed {
+                let spec_renderer = spec.renderer_id();
+                let epoch = hosts.next_frame_lifecycle_epoch(spec_renderer);
+                if self
+                    .frame_tree
+                    .retire_child_token_at(spec_renderer, spec.local_token, None, epoch)
+                    .is_err()
+                {
+                    self.received_bad_message_from(
+                        hosts,
+                        spec_renderer,
+                        BadMessageReason::CommitOfUnknownFrame,
+                    );
+                }
+            }
             self.release_local_root_host(hosts, &spec, None, false);
         } else if !spec.crashed {
             // An uncommitted `SwapRemoteToLocal` had already replaced the
@@ -4931,12 +5008,28 @@ impl WebContents {
                     site_instance: Rc::clone(&spec.site_instance),
                 },
             );
-            self.frame_tree
-                .retire_child_token(spec_renderer, spec.local_token, frame);
+            let epoch = hosts.next_frame_lifecycle_epoch(spec_renderer);
+            let retire_epoch = match self.frame_tree.retire_child_token_at(
+                spec_renderer,
+                spec.local_token,
+                Some(frame),
+                epoch,
+            ) {
+                Ok(e) => e,
+                Err(_) => {
+                    self.received_bad_message_from(
+                        hosts,
+                        spec_renderer,
+                        BadMessageReason::DetachUnknownFrame,
+                    );
+                    return;
+                }
+            };
             spec.handle.send(RendererMsg::SwapLocalToRemote {
                 frame: spec.local_token,
                 remote,
                 replication,
+                retire_epoch,
             });
         }
     }
@@ -5091,8 +5184,24 @@ impl WebContents {
             }
             self.discard_speculative(hosts, frame);
             let old_proxy = self.frame_tree.remove_proxy(frame, parent_renderer)?;
-            self.frame_tree
-                .retire_remote_token(parent_renderer, old_proxy.token, frame);
+            let epoch = hosts.next_frame_lifecycle_epoch(parent_renderer);
+            let retire_epoch = match self.frame_tree.retire_remote_token_at(
+                parent_renderer,
+                old_proxy.token,
+                Some(frame),
+                epoch,
+            ) {
+                Ok(e) => e,
+                Err(_) => {
+                    self.received_bad_message_from(
+                        hosts,
+                        parent_renderer,
+                        BadMessageReason::DetachUnknownFrame,
+                    );
+                    self.controller.did_stop(navigation_id);
+                    return None;
+                }
+            };
             let devtools_frame_token = self.frame_tree.devtools_token(frame)?;
             let new_local = local_frame_token();
             let spec_host = parent_host.child(new_local);
@@ -5102,6 +5211,7 @@ impl WebContents {
                 new_local,
                 devtools_frame_token,
                 sandbox,
+                retire_epoch,
             });
             self.frame_tree
                 .set_speculative_host(frame, spec_host.clone());
@@ -5311,11 +5421,13 @@ impl WebContents {
         {
             let _ = self.frame_tree.remove_proxy(node, new_renderer);
         }
+        let mut revoked_parent_embed = None;
         if old_host.is_local_root() {
             // Immediately revoke old cross-process child hierarchy and sink
             // without keeping cross-origin fallback content (matching Chromium
             // `RenderWidgetHostViewChildFrame::TakeFallbackContentFrom`).
-            self.release_local_root_host(hosts, &old_host, parent_embedder, false);
+            revoked_parent_embed =
+                self.release_local_root_host(hosts, &old_host, parent_embedder, false);
             // Still with frames in the tree, the renderer it left mirrors
             // it: a proxy where its local root was.
             if self.frame_tree.has_renderer(old_host.renderer_id()) {
@@ -5333,13 +5445,29 @@ impl WebContents {
                     site_instance: Rc::clone(&old_host.site_instance),
                 },
             );
-            self.frame_tree
-                .retire_child_token(old_renderer, old_host.local_token, node);
-            old_host.handle.send(RendererMsg::SwapLocalToRemote {
-                frame: old_host.local_token,
-                remote,
-                replication,
-            });
+            let epoch = hosts.next_frame_lifecycle_epoch(old_renderer);
+            match self.frame_tree.retire_child_token_at(
+                old_renderer,
+                old_host.local_token,
+                Some(node),
+                epoch,
+            ) {
+                Ok(retire_epoch) => {
+                    old_host.handle.send(RendererMsg::SwapLocalToRemote {
+                        frame: old_host.local_token,
+                        remote,
+                        replication,
+                        retire_epoch,
+                    });
+                }
+                Err(_) => {
+                    self.received_bad_message_from(
+                        hosts,
+                        old_renderer,
+                        BadMessageReason::DetachUnknownFrame,
+                    );
+                }
+            }
         }
         let Some(new_host) = self.frame_tree.host(node).cloned() else {
             return;
@@ -5354,12 +5482,24 @@ impl WebContents {
             {
                 // Authorize IO thread `SinkAuth` and Viz `FrameSinkHierarchy`
                 // strictly before telling the parent to embed `surface_id`.
-                hosts.grant_embed(
+                let embed_epoch = match hosts.grant_embed(
                     embedder_renderer,
                     embedder_sink,
                     surface_id.frame_sink_id,
                     surface_id.local_surface_id.embed_token,
-                );
+                ) {
+                    Ok(epoch) => epoch,
+                    Err(_) => {
+                        self.received_bad_message_from(
+                            hosts,
+                            embedder_renderer,
+                            BadMessageReason::FrameSink(
+                                protocol::viz::InvalidFrameSinkMsg::EmbedsSurface,
+                            ),
+                        );
+                        return;
+                    }
+                };
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "legacy unhandled send result"
@@ -5371,6 +5511,7 @@ impl WebContents {
                 parent_host.handle.send(RendererMsg::SetRemoteFrameSurface {
                     remote: proxy.token,
                     surface_id: Some(surface_id),
+                    embed_epoch,
                 });
                 self.mark_visual_state_dirty(parent_host.local_root);
             }
@@ -5381,6 +5522,15 @@ impl WebContents {
             }
         } else {
             self.frame_tree.set_child_reported_geometry(node, None);
+            if let Some((parent_renderer, parent_sink, embed_epoch)) = revoked_parent_embed
+                && let Some(parent_host) = self
+                    .frame_tree
+                    .live_local_root_for_sink(parent_renderer, parent_sink)
+            {
+                parent_host
+                    .handle
+                    .send(RendererMsg::SetEmbedEpoch { embed_epoch });
+            }
         }
         if focused_in_subtree {
             // Either `node` itself swapped to a new host or its focused
@@ -8602,8 +8752,8 @@ impl WebContents {
     ) {
         let node = match self.frame_tree.lookup_local(renderer, frame) {
             Some(LocalLookup::Current(node)) => Some(node),
-            Some(LocalLookup::Retired) => None,
-            Some(LocalLookup::Speculative(_)) | None => {
+            Some(LocalLookup::Retired | LocalLookup::Speculative(_)) => None,
+            None => {
                 // Spoofing another renderer's live frame token is a bad
                 // message; an unknown token from a detached same-renderer
                 // child is given no area.
@@ -9114,8 +9264,8 @@ impl WebContents {
                 }
                 let node = match self.frame_tree.lookup_local(renderer, *frame) {
                     Some(LocalLookup::Current(node)) => node,
-                    Some(LocalLookup::Retired) => return,
-                    Some(LocalLookup::Speculative(_)) | None => {
+                    Some(LocalLookup::Retired | LocalLookup::Speculative(_)) => return,
+                    None => {
                         return self.received_bad_message_from(
                             hosts,
                             renderer,
@@ -9182,8 +9332,8 @@ impl WebContents {
             RendererHostMsg::DidOpenDocumentInputStream { frame, url } => {
                 let node = match self.frame_tree.lookup_local(renderer, *frame) {
                     Some(LocalLookup::Current(node)) => node,
-                    Some(LocalLookup::Retired) => return,
-                    Some(LocalLookup::Speculative(_)) | None => {
+                    Some(LocalLookup::Retired | LocalLookup::Speculative(_)) => return,
+                    None => {
                         return self.received_bad_message_from(
                             hosts,
                             renderer,
@@ -9226,8 +9376,8 @@ impl WebContents {
             } => {
                 let node = match self.frame_tree.lookup_local(renderer, *frame) {
                     Some(LocalLookup::Current(node)) => node,
-                    Some(LocalLookup::Retired) => return,
-                    Some(LocalLookup::Speculative(_)) | None => {
+                    Some(LocalLookup::Retired | LocalLookup::Speculative(_)) => return,
+                    None => {
                         return self.received_bad_message_from(
                             hosts,
                             renderer,
@@ -9252,14 +9402,38 @@ impl WebContents {
                     sandboxed.then_some(node),
                 );
             }
+            RendererHostMsg::AckFrameLifecycleEpoch(epoch) => {
+                match hosts.validate_frame_lifecycle_ack(renderer, *epoch) {
+                    Some(Err(reason)) => {
+                        self.received_bad_message_from(hosts, renderer, reason);
+                    }
+                    Some(Ok(())) => {
+                        hosts.ack_frame_lifecycle_epoch(renderer, *epoch);
+                        let _ = self.frame_tree.ack_frame_lifecycle_epoch(renderer, *epoch);
+                    }
+                    None => {
+                        if self
+                            .frame_tree
+                            .ack_frame_lifecycle_epoch_strict(renderer, *epoch)
+                            .is_err()
+                        {
+                            self.received_bad_message_from(
+                                hosts,
+                                renderer,
+                                BadMessageReason::UnknownLocalRoot,
+                            );
+                        }
+                    }
+                }
+            }
             RendererHostMsg::NavigationCancellationWindowEnded { ids } => {
                 self.cancellation_windows_ended(hosts, peers, renderer, ids);
             }
             RendererHostMsg::DidChangeName { frame, name } => {
                 let node = match self.frame_tree.lookup_local(renderer, *frame) {
-                    Some(LocalLookup::Current(node)) => node,
+                    Some(LocalLookup::Current(node) | LocalLookup::Speculative(node)) => node,
                     Some(LocalLookup::Retired) => return,
-                    Some(LocalLookup::Speculative(_)) | None => {
+                    None => {
                         return self.received_bad_message_from(
                             hosts,
                             renderer,
@@ -9283,8 +9457,8 @@ impl WebContents {
             } => {
                 let node = match self.frame_tree.lookup_local(renderer, *frame) {
                     Some(LocalLookup::Current(node)) => node,
-                    Some(LocalLookup::Retired) => return,
-                    Some(LocalLookup::Speculative(_)) | None => {
+                    Some(LocalLookup::Retired | LocalLookup::Speculative(_)) => return,
+                    None => {
                         return self.received_bad_message_from(
                             hosts,
                             renderer,
@@ -9907,7 +10081,31 @@ impl WebContents {
                     container_policy,
                 ) {
                     Ok(Some(node)) => self.create_proxies_for_child_frame(hosts, node),
-                    Ok(None) => {}
+                    Ok(None) => {
+                        // Race C: parent was already retired or speculative;
+                        // retire the newly created child token so subsequent
+                        // racing messages for it are absorbed until acked.
+                        let epoch = hosts.next_frame_lifecycle_epoch(renderer);
+                        match self
+                            .frame_tree
+                            .retire_child_token_at(renderer, *frame, None, epoch)
+                        {
+                            Ok(retire_epoch) => {
+                                if let Some(rph) = hosts.host_by_id(renderer) {
+                                    rph.send_process(RendererMsg::RetireFrameEpoch {
+                                        retire_epoch,
+                                    });
+                                }
+                            }
+                            Err(_) => {
+                                self.received_bad_message_from(
+                                    hosts,
+                                    renderer,
+                                    BadMessageReason::FrameParentUnknown,
+                                );
+                            }
+                        }
+                    }
                     Err(reason) => self.received_bad_message_from(hosts, renderer, reason),
                 }
             }
@@ -9956,8 +10154,8 @@ impl WebContents {
                             rph.set_loader_referrer_policy(loader_id, *policy);
                         }
                     }
-                    Some(LocalLookup::Retired) => {}
-                    Some(LocalLookup::Speculative(_)) | None => {
+                    Some(LocalLookup::Retired | LocalLookup::Speculative(_)) => {}
+                    None => {
                         self.received_bad_message_from(
                             hosts,
                             renderer,
@@ -10066,8 +10264,8 @@ impl WebContents {
                         let sender_root = host.local_root;
                         self.set_focused_frame(node, Some(sender_root), false);
                     }
-                    Some(LocalLookup::Retired) => {}
-                    Some(LocalLookup::Speculative(_)) | None => {
+                    Some(LocalLookup::Retired | LocalLookup::Speculative(_)) => {}
+                    None => {
                         self.received_bad_message_from(
                             hosts,
                             renderer,
@@ -10243,6 +10441,20 @@ impl WebContents {
     ) {
         let removed_ids: Vec<FrameTreeNodeId> = removed.iter().map(|node| node.id).collect();
         self.on_fullscreen_frames_gone(&removed_ids);
+        // Race C: retire every detached node's local (`current` + `speculative`)
+        // and remote proxy tokens under their owning renderers before releasing
+        // local roots or deleting proxies.
+        let (retired_epochs, overflowed) = self
+            .frame_tree
+            .retire_removed_nodes(&removed, |r| hosts.next_frame_lifecycle_epoch(r));
+        for overflow_renderer in overflowed {
+            self.received_bad_message_from(
+                hosts,
+                overflow_renderer,
+                BadMessageReason::DetachUnknownFrame,
+            );
+        }
+        let mut epoch_delivered: Vec<RendererId> = Vec::new();
         for node in removed {
             if let Some((old_renderer, old_loader)) = node.current_loader {
                 hosts.shared_worker_document_gone(old_renderer, old_loader);
@@ -10250,20 +10462,52 @@ impl WebContents {
             for nav_id in node.pending_navigations {
                 self.controller.did_stop(nav_id);
             }
-            for (_, proxy) in node.proxies {
-                if let Some(host) = hosts.host(&proxy.site_instance) {
+            for (proxy_renderer, proxy) in node.proxies {
+                if let Some(host) = hosts.host_by_id(proxy_renderer) {
+                    let retire_epoch = retired_epochs.get(&proxy_renderer).copied().unwrap_or(0);
                     host.send_process(RendererMsg::DeleteRemoteFrame {
                         remote: proxy.token,
+                        retire_epoch,
                     });
+                    if retire_epoch > 0 && !epoch_delivered.contains(&proxy_renderer) {
+                        epoch_delivered.push(proxy_renderer);
+                    }
                 }
             }
             if node.current.is_local_root() {
-                self.release_local_root_host(hosts, &node.current, node.parent_embedder, false);
+                let r = node.current.renderer_id();
+                if let Some((parent_renderer, parent_sink, embed_epoch)) =
+                    self.release_local_root_host(hosts, &node.current, node.parent_embedder, false)
+                    && let Some(parent_host) = self
+                        .frame_tree
+                        .live_local_root_for_sink(parent_renderer, parent_sink)
+                {
+                    parent_host
+                        .handle
+                        .send(RendererMsg::SetEmbedEpoch { embed_epoch });
+                }
+                if hosts.host_by_id(r).is_some() && !epoch_delivered.contains(&r) {
+                    // `release_local_root_host` sent `DestroyLocalRoot` carrying
+                    // an epoch strictly greater than `retired_epochs[r]`.
+                    epoch_delivered.push(r);
+                }
             }
             if let Some(spec) = node.speculative
                 && spec.is_local_root()
             {
+                let r = spec.renderer_id();
                 self.release_local_root_host(hosts, &spec, None, false);
+                if hosts.host_by_id(r).is_some() && !epoch_delivered.contains(&r) {
+                    epoch_delivered.push(r);
+                }
+            }
+        }
+        for (renderer, retire_epoch) in retired_epochs {
+            if retire_epoch > 0
+                && !epoch_delivered.contains(&renderer)
+                && let Some(rph) = hosts.host_by_id(renderer)
+            {
+                rph.send_process(RendererMsg::RetireFrameEpoch { retire_epoch });
             }
         }
         self.advance_visual_states();
@@ -10400,6 +10644,7 @@ impl WebContents {
             } else {
                 None
             };
+            let mut crashed_embed_epoch = 0u64;
             if let Some((sink, local_token, is_local_root, site_instance, local_root)) = release {
                 for nav_id in self.frame_tree.take_committing_ids_for(node, local_token) {
                     self.controller.did_stop(nav_id);
@@ -10407,7 +10652,19 @@ impl WebContents {
                 if let Some(sink) = sink {
                     hosts.revoke_all_embeds(renderer, sink);
                     if let Some((parent_renderer, parent_sink)) = parent_embedder {
-                        hosts.revoke_embed(parent_renderer, parent_sink, sink);
+                        match hosts.revoke_embed(parent_renderer, parent_sink, sink) {
+                            Ok(Some(epoch)) => crashed_embed_epoch = epoch,
+                            Ok(None) => {}
+                            Err(_) => {
+                                self.received_bad_message_from(
+                                    hosts,
+                                    parent_renderer,
+                                    BadMessageReason::FrameSink(
+                                        protocol::viz::InvalidFrameSinkMsg::EmbedsSurface,
+                                    ),
+                                );
+                            }
+                        }
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "legacy unhandled send result"
@@ -10441,6 +10698,7 @@ impl WebContents {
                 let parent_local_root = parent_host.local_root;
                 parent_host.handle.send(RendererMsg::ChildFrameCrashed {
                     remote: proxy.token,
+                    embed_epoch: crashed_embed_epoch,
                 });
                 self.mark_visual_state_dirty(parent_local_root);
             }
@@ -10514,6 +10772,7 @@ impl WebContents {
             {
                 rph.send_process(RendererMsg::DeleteRemoteFrame {
                     remote: proxy.token,
+                    retire_epoch: 0,
                 });
             }
         }
@@ -10577,6 +10836,7 @@ impl WebContents {
             if let Some(rph) = hosts.host_by_id(proxy_renderer) {
                 rph.send_process(RendererMsg::DeleteRemoteFrame {
                     remote: proxy.token,
+                    retire_epoch: 0,
                 });
             }
         }
@@ -10659,6 +10919,7 @@ impl WebContents {
             if let Some(rph) = hosts.host_by_id(proxy_renderer) {
                 rph.send_process(RendererMsg::DeleteRemoteFrame {
                     remote: proxy.token,
+                    retire_epoch: 0,
                 });
             }
         }
@@ -11495,6 +11756,204 @@ mod tests {
         assert_eq!(
             contents.frame_tree.live_swapped_child(r_parent, spec_token),
             Some(child)
+        );
+
+        contents.shutdown(&mut hosts);
+    }
+
+    /// End-to-end Race B + Race C + AckFrameLifecycleEpoch verification on
+    /// `WebContents`:
+    /// - During a `SwapRemoteToLocal` speculative window, parent `DidChangeSrcDoc`,
+    ///   `DidChangeFramePolicy`, `DidChangeName`, and child pre-commit
+    ///   `OpenStorageArea` / `DidFocusFrame` / `DidUpdateReferrerPolicy` /
+    ///   `UpdateState` / `DidCommitSameDocumentNavigation` /
+    ///   `DidOpenDocumentInputStream` / `DidCreateChildFrame` all succeed or
+    ///   absorb cleanly without killing the renderer.
+    /// - Parent `DidDetachFrame` hitting the `Speculative` token cancels the
+    ///   navigation, detaches the node, and retires both `current` and
+    ///   `speculative` tokens until `AckFrameLifecycleEpoch` reclaims them.
+    /// - Forged future `AckFrameLifecycleEpoch` kills the renderer.
+    #[test]
+    fn speculative_window_and_retired_parent_child_interleavings_avoid_bad_messages() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+
+        let parent_host = contents.frame_tree.root_host().clone();
+        let r_parent = parent_host.renderer_id();
+        let root_token = parent_host.local_token;
+        let child = contents
+            .frame_tree
+            .add_child_from(
+                r_parent,
+                root_token,
+                local_frame_token(),
+                &protocol::bounded_frame_name("child"),
+                false,
+                SandboxFlags::NONE,
+                &protocol::permissions_policy::WireContainerPolicy::empty(),
+            )
+            .unwrap()
+            .unwrap();
+
+        // Move `child` to remote process, then install a same-parent
+        // `SwapRemoteToLocal` speculative host (`spec_token`) in `r_parent`.
+        let remote_token = local_frame_token();
+        let remote_host = FrameHost::detached_for_testing(r_parent.0 + 1, remote_token);
+        let _ = contents.frame_tree.set_speculative_host(child, remote_host);
+        let b_origin = CommittedOrigin {
+            origin: url::Url::parse("https://b.example/").unwrap().origin(),
+            local: false,
+        };
+        contents.frame_tree.committing_on(
+            child,
+            remote_token,
+            1,
+            "https://b.example/",
+            b_origin,
+            SandboxFlags::NONE,
+            net::policy_container::PolicyContainer::default(),
+        );
+        contents
+            .frame_tree
+            .did_commit_on(child, remote_token, 1, "https://b.example/")
+            .unwrap();
+
+        let spec_token = local_frame_token();
+        let _ = contents
+            .frame_tree
+            .set_speculative_host(child, parent_host.child(spec_token));
+
+        // Parent updates srcdoc, policy, and name during the Speculative window.
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_parent,
+            Some(root_token),
+            &RendererHostMsg::DidChangeSrcDoc {
+                frame: protocol::FrameToken::Local(spec_token),
+                srcdoc: protocol::BoundedBigBuffer::try_new(protocol::BigBuffer::from(
+                    b"<p>spec</p>".to_vec(),
+                ))
+                .unwrap(),
+            },
+        );
+        assert_eq!(contents.frame_tree.srcdoc(child), Some("<p>spec</p>"));
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_parent,
+            Some(root_token),
+            &RendererHostMsg::DidChangeName {
+                frame: spec_token,
+                name: protocol::bounded_frame_name("renamed"),
+            },
+        );
+        assert_eq!(contents.frame_tree.name(child), Some("renamed"));
+
+        // Child pre-commit racing messages are absorbed cleanly (and
+        // OpenStorageArea replies with `area: None` without ProcessLockMismatch).
+        for msg in [
+            RendererHostMsg::DidFocusFrame { frame: spec_token },
+            RendererHostMsg::DidUpdateReferrerPolicy {
+                frame: spec_token,
+                policy: protocol::network::ReferrerPolicy::NoReferrer,
+            },
+            RendererHostMsg::UpdateState {
+                frame: spec_token,
+                manual_scroll_restoration: true,
+            },
+            RendererHostMsg::DidOpenDocumentInputStream {
+                frame: spec_token,
+                url: None,
+            },
+            RendererHostMsg::OpenStorageArea {
+                frame: spec_token,
+                kind: StorageKind::Local,
+                request_id: 77,
+            },
+        ] {
+            contents.on_renderer_message_for_root(&mut hosts, r_parent, Some(root_token), &msg);
+            assert!(
+                !contents.is_crashed(),
+                "pre-commit speculative message killed renderer: {msg:?}"
+            );
+        }
+
+        // Race C: creating a grandchild under speculative `spec_token` retires
+        // `late_gc` so follow-up focus messages targeting `late_gc` absorb.
+        let late_gc = local_frame_token();
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_parent,
+            Some(root_token),
+            &RendererHostMsg::DidCreateChildFrame {
+                parent: spec_token,
+                frame: late_gc,
+                name: protocol::bounded_frame_name("gc"),
+                created_by_script: false,
+                sandbox: SandboxFlags::NONE,
+                container_policy: protocol::permissions_policy::WireContainerPolicy::empty(),
+            },
+        );
+        assert_eq!(
+            contents.frame_tree.lookup_local(r_parent, late_gc),
+            Some(LocalLookup::Retired)
+        );
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_parent,
+            Some(root_token),
+            &RendererHostMsg::DidFocusFrame { frame: late_gc },
+        );
+        assert!(!contents.is_crashed());
+
+        // Parent detaching `spec_token` removes the node and retires `spec_token`.
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_parent,
+            Some(root_token),
+            &RendererHostMsg::DidDetachFrame {
+                frame: protocol::FrameToken::Local(spec_token),
+            },
+        );
+        assert!(!contents.is_crashed());
+        assert!(!contents.frame_tree.contains(child));
+        assert_eq!(
+            contents.frame_tree.lookup_local(r_parent, spec_token),
+            Some(LocalLookup::Retired)
+        );
+
+        // Acking issued epochs reclaims `late_gc` and `spec_token`; forged
+        // future epoch kills the renderer.
+        let epoch_now = hosts.next_frame_lifecycle_epoch(r_parent).unwrap();
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_parent,
+            None,
+            &RendererHostMsg::AckFrameLifecycleEpoch(epoch_now),
+        );
+        assert!(!contents.is_crashed());
+        assert_eq!(contents.frame_tree.lookup_local(r_parent, late_gc), None);
+        assert_eq!(contents.frame_tree.lookup_local(r_parent, spec_token), None);
+
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_parent,
+            None,
+            &RendererHostMsg::AckFrameLifecycleEpoch(epoch_now + 1),
+        );
+        assert!(
+            contents.is_crashed(),
+            "forged future AckFrameLifecycleEpoch must kill renderer"
         );
 
         contents.shutdown(&mut hosts);

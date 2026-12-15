@@ -21,6 +21,7 @@ use protocol::control_channel::SendError;
 use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{RendererHostMsg, RendererMsg};
 use protocol::request::RequestOwner;
+use protocol::retirement::RetiredSet;
 use protocol::viz::{EmbedToken, FrameSinkId};
 use protocol::{LocalFrameToken, SharedWorkerToken, TabId};
 
@@ -122,13 +123,23 @@ struct Hosted {
     /// process (`RenderProcessHost::IncrementWorkerRefCount`).
     worker_ref_count: usize,
     /// Tokens of local roots released via `release_local_root` while this host
-    /// remained alive. Because every `CreateLocalRoot` allocates a fresh
-    /// 128-bit `LocalFrameToken`, retired tokens never collide with future
-    /// local roots and need no close handshake.
-    retired_roots: HashSet<LocalFrameToken>,
+    /// remained alive, retained until the renderer acknowledges the monotonic
+    /// `frame_lifecycle_epoch` carried by `DestroyLocalRoot`.
+    retired_roots: RetiredSet<LocalFrameToken>,
+    /// Per-renderer monotonic frame lifecycle retirement epoch shared across
+    /// every tab using this renderer process.
+    frame_lifecycle_epoch: u64,
+    /// Sticky overflow flag when `retired_roots` hit `MAX_RETIRED_ENTRIES`.
+    retired_roots_overflowed: bool,
 }
 
 impl Hosted {
+    fn next_frame_lifecycle_epoch(&mut self) -> Option<u64> {
+        let next = self.frame_lifecycle_epoch.checked_add(1)?;
+        self.frame_lifecycle_epoch = next;
+        Some(next)
+    }
+
     fn in_use(&self) -> bool {
         self.site_instances.iter().any(|w| w.strong_count() > 0) || self.worker_ref_count > 0
     }
@@ -285,7 +296,9 @@ impl WorkerHostPool<'_> {
                 site_instances: Vec::new(),
                 local_roots: Vec::new(),
                 worker_ref_count: 1,
-                retired_roots: HashSet::new(),
+                retired_roots: RetiredSet::new(),
+                frame_lifecycle_epoch: 0,
+                retired_roots_overflowed: false,
             },
         );
         renderer
@@ -397,7 +410,9 @@ impl RenderProcessHosts {
                     node,
                 }],
                 worker_ref_count: 0,
-                retired_roots: HashSet::new(),
+                retired_roots: RetiredSet::new(),
+                frame_lifecycle_epoch: 0,
+                retired_roots_overflowed: false,
             },
         );
         self.prune_origin_agent_clusters();
@@ -418,7 +433,9 @@ impl RenderProcessHosts {
                 site_instances: Vec::new(),
                 local_roots: Vec::new(),
                 worker_ref_count: 1,
-                retired_roots: HashSet::new(),
+                retired_roots: RetiredSet::new(),
+                frame_lifecycle_epoch: 0,
+                retired_roots_overflowed: false,
             },
         );
         self.prune_origin_agent_clusters();
@@ -624,6 +641,9 @@ impl RenderProcessHosts {
                 };
                 self.shared_workers.request_failed(&mut pool, renderer, *id);
                 self.prune_origin_agent_clusters();
+            }
+            RendererHostMsg::AckFrameLifecycleEpoch(epoch) => {
+                self.ack_frame_lifecycle_epoch(renderer, *epoch);
             }
             RendererHostMsg::ScriptPaused { paused } => {
                 if let Some(hosted) = self.hosts.get_mut(&renderer) {
@@ -1000,28 +1020,32 @@ impl RenderProcessHosts {
         self.hosts.get_mut(&renderer).map(|hosted| &mut hosted.host)
     }
 
-    /// Authorizes `parent` sink inside `renderer` to embed `child` with `token`.
+    /// Authorizes `parent` sink inside `renderer` to embed `child` with `token`,
+    /// returning the parent sink's latest `embed_epoch` barrier.
     pub(crate) fn grant_embed(
         &self,
         renderer: RendererId,
         parent: FrameSinkId,
         child: FrameSinkId,
         token: EmbedToken,
-    ) {
-        if let Some(host) = self.host_by_id(renderer) {
-            host.grant_embed(parent, child, token);
+    ) -> Result<u64, protocol::retirement::RetiredOverflow> {
+        match self.host_by_id(renderer) {
+            Some(host) => host.grant_embed(parent, child, token),
+            None => Ok(0),
         }
     }
 
-    /// Revokes `parent` sink's authorization inside `renderer` to embed `child`.
+    /// Revokes `parent` sink's authorization inside `renderer` to embed `child`,
+    /// returning the new `embed_epoch` barrier if an active grant was revoked.
     pub(crate) fn revoke_embed(
         &self,
         renderer: RendererId,
         parent: FrameSinkId,
         child: FrameSinkId,
-    ) {
-        if let Some(host) = self.host_by_id(renderer) {
-            host.revoke_embed(parent, child);
+    ) -> Result<Option<u64>, protocol::retirement::RetiredOverflow> {
+        match self.host_by_id(renderer) {
+            Some(host) => host.revoke_embed(parent, child),
+            None => Ok(None),
         }
     }
 
@@ -1094,8 +1118,16 @@ impl RenderProcessHosts {
             || (hosted.worker_ref_count > 0 && !hosted.host.is_ending())
         {
             if removed {
-                hosted.retired_roots.insert(local_root);
-                hosted.host.destroy_local_root(local_root, swap);
+                let epoch = hosted.next_frame_lifecycle_epoch().unwrap_or(0);
+                if epoch == 0
+                    || hosted
+                        .retired_roots
+                        .try_retire_at_with(epoch, local_root, ())
+                        .is_err()
+                {
+                    hosted.retired_roots_overflowed = true;
+                }
+                hosted.host.destroy_local_root(local_root, swap, epoch);
             }
             return None;
         }
@@ -1107,10 +1139,47 @@ impl RenderProcessHosts {
         removed
     }
 
+    /// Allocates the next monotonic frame lifecycle retirement epoch for
+    /// `renderer` across all tabs sharing that process. Returns `None` if
+    /// `renderer` is absent or the 64-bit epoch counter would overflow.
+    pub(crate) fn next_frame_lifecycle_epoch(&mut self, renderer: RendererId) -> Option<u64> {
+        self.hosts
+            .get_mut(&renderer)
+            .and_then(Hosted::next_frame_lifecycle_epoch)
+    }
+
+    /// Validates an `AckFrameLifecycleEpoch(epoch)` received from `renderer`.
+    /// Returns `None` if `renderer` is absent from this registry; otherwise
+    /// returns `Err(UnknownLocalRoot)` when `epoch` exceeds the highest epoch
+    /// issued to `renderer` or when `retired_roots` overflowed.
+    pub(crate) fn validate_frame_lifecycle_ack(
+        &self,
+        renderer: RendererId,
+        epoch: u64,
+    ) -> Option<Result<(), BadMessageReason>> {
+        let hosted = self.hosts.get(&renderer)?;
+        if hosted.retired_roots_overflowed || epoch > hosted.frame_lifecycle_epoch {
+            Some(Err(BadMessageReason::UnknownLocalRoot))
+        } else {
+            Some(Ok(()))
+        }
+    }
+
+    /// Applies a validated `AckFrameLifecycleEpoch(epoch)` to `renderer`'s
+    /// process-level `retired_roots`.
+    pub(crate) fn ack_frame_lifecycle_epoch(&mut self, renderer: RendererId, epoch: u64) {
+        if let Some(hosted) = self.hosts.get_mut(&renderer)
+            && !hosted.retired_roots_overflowed
+            && epoch <= hosted.frame_lifecycle_epoch
+        {
+            let _ = hosted.retired_roots.ack_up_to(epoch);
+        }
+    }
+
     /// Routes a message from `renderer` (envelope `local_root`, payload `msg`).
     ///
-    /// `RendererGone`, `RequestFailed` and `NavigationCancellationWindowEnded`
-    /// go to every tab ([`Route::EveryTab`]).
+    /// `RendererGone`, `RequestFailed`, `NavigationCancellationWindowEnded`,
+    /// and valid `AckFrameLifecycleEpoch` go to every tab ([`Route::EveryTab`]).
     /// Other process-level messages (`msg.is_process_level()`) are delivered to all
     /// distinct tabs on the renderer when `local_root` is `None`, active, or
     /// retired. Messages from a retired local root are silently dropped after
@@ -1122,6 +1191,14 @@ impl RenderProcessHosts {
         local_root: Option<LocalFrameToken>,
         msg: &RendererHostMsg,
     ) -> Route {
+        if let RendererHostMsg::AckFrameLifecycleEpoch(epoch) = msg {
+            if let Some(hosted) = self.hosts.get(&renderer)
+                && (hosted.retired_roots_overflowed || *epoch > hosted.frame_lifecycle_epoch)
+            {
+                return Route::Bad(hosted.tabs(), BadMessageReason::UnknownLocalRoot);
+            }
+            return Route::EveryTab;
+        }
         if matches!(
             msg,
             RendererHostMsg::RendererGone
@@ -1133,6 +1210,9 @@ impl RenderProcessHosts {
         let Some(hosted) = self.hosts.get_mut(&renderer) else {
             return Route::Gone;
         };
+        if hosted.retired_roots_overflowed {
+            return Route::Bad(hosted.tabs(), BadMessageReason::UnknownLocalRoot);
+        }
         let active = local_root.and_then(|token| hosted.find_local_root(token));
         let retired = local_root.is_some_and(|token| hosted.retired_roots.contains(&token));
         if msg.is_process_level() && (local_root.is_none() || active.is_some() || retired) {

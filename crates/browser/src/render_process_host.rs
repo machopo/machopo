@@ -169,12 +169,13 @@ impl Forwarding {
 ///   still appear in an in-flight frame racing with an asynchronous child
 ///   detach, swap, or crash. Those are allowed past the IO thread (Viz
 ///   silently skips rendering them via its live `FrameSinkHierarchy`), and
-///   pruned as soon as the parent submits a frame that no longer references
-///   them.
+///   reclaimed once the parent submits a frame whose `embed_epoch`
+///   acknowledges the revocation.
 #[derive(Default)]
 struct ParentEmbedAuth {
     active: HashMap<FrameSinkId, EmbedToken>,
-    revoked: HashSet<(FrameSinkId, EmbedToken)>,
+    revoked: protocol::retirement::RetiredSet<(FrameSinkId, EmbedToken)>,
+    overflowed: bool,
 }
 
 /// The `FrameSinkId`s granted by the browser to a renderer process's local
@@ -195,28 +196,44 @@ impl SinkAuth {
         parent: FrameSinkId,
         child: FrameSinkId,
         token: EmbedToken,
-    ) {
+    ) -> Result<u64, protocol::retirement::RetiredOverflow> {
         let entry = self.embeds.entry(parent).or_default();
         if let Some(old) = entry.active.insert(child, token)
             && old != token
+            && let Err(err) = entry.revoked.try_retire((child, old))
         {
-            entry.revoked.insert((child, old));
+            entry.overflowed = true;
+            return Err(err);
         }
-        entry.revoked.remove(&(child, token));
+        let _ = entry.revoked.remove(&(child, token));
+        Ok(entry.revoked.current_epoch())
     }
 
-    pub(crate) fn revoke_embed(&mut self, parent: FrameSinkId, child: FrameSinkId) {
-        if let Some(entry) = self.embeds.get_mut(&parent)
-            && let Some(old) = entry.active.remove(&child)
-        {
-            entry.revoked.insert((child, old));
+    pub(crate) fn revoke_embed(
+        &mut self,
+        parent: FrameSinkId,
+        child: FrameSinkId,
+    ) -> Result<Option<u64>, protocol::retirement::RetiredOverflow> {
+        let Some(entry) = self.embeds.get_mut(&parent) else {
+            return Ok(None);
+        };
+        let Some(old) = entry.active.remove(&child) else {
+            return Ok(None);
+        };
+        match entry.revoked.try_retire((child, old)) {
+            Ok(epoch) => Ok(Some(epoch)),
+            Err(err) => {
+                entry.overflowed = true;
+                Err(err)
+            }
         }
     }
 
     pub(crate) fn revoke_all_embeds(&mut self, parent: FrameSinkId) {
         if let Some(entry) = self.embeds.get_mut(&parent) {
-            for (child, token) in entry.active.drain() {
-                entry.revoked.insert((child, token));
+            let drained: Vec<_> = entry.active.drain().map(|pair| (pair, ())).collect();
+            if entry.revoked.try_retire_batch_with(drained).is_err() {
+                entry.overflowed = true;
             }
         }
     }
@@ -230,7 +247,18 @@ impl SinkAuth {
             return Err(BadMessageReason::UnknownFrameSink);
         }
         if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = msg {
-            let mut referenced_revoked: Vec<(FrameSinkId, EmbedToken)> = Vec::new();
+            let embed_epoch = frame.metadata.embed_epoch;
+            if let Some(entry) = self.embeds.get_mut(&frame_sink_id) {
+                if entry.overflowed || entry.revoked.ack(embed_epoch).is_err() {
+                    return Err(BadMessageReason::FrameSink(
+                        InvalidFrameSinkMsg::EmbedsSurface,
+                    ));
+                }
+            } else if embed_epoch != 0 {
+                return Err(BadMessageReason::FrameSink(
+                    InvalidFrameSinkMsg::EmbedsSurface,
+                ));
+            }
             let entry = self.embeds.get(&frame_sink_id);
             for surface in frame
                 .embedded_surfaces()
@@ -240,24 +268,12 @@ impl SinkAuth {
                 let child = surface.frame_sink_id;
                 let token = surface.local_surface_id.embed_token;
                 let active_ok = entry.is_some_and(|e| e.active.get(&child) == Some(&token));
-                if active_ok {
-                    continue;
-                }
                 let revoked_ok = entry.is_some_and(|e| e.revoked.contains(&(child, token)));
-                if revoked_ok {
-                    referenced_revoked.push((child, token));
-                    continue;
+                if !active_ok && !revoked_ok {
+                    return Err(BadMessageReason::FrameSink(
+                        InvalidFrameSinkMsg::EmbedsSurface,
+                    ));
                 }
-                return Err(BadMessageReason::FrameSink(
-                    InvalidFrameSinkMsg::EmbedsSurface,
-                ));
-            }
-            if let Some(entry) = self.embeds.get_mut(&frame_sink_id)
-                && !entry.revoked.is_empty()
-            {
-                entry
-                    .revoked
-                    .retain(|pair| referenced_revoked.contains(pair));
             }
         }
         Ok(())
@@ -1796,25 +1812,38 @@ impl RenderProcessHost {
     }
 
     /// Authorizes `parent` (owned by this renderer) to embed `child` with
-    /// `token` in its `CompositorFrame`s.
-    pub(crate) fn grant_embed(&self, parent: FrameSinkId, child: FrameSinkId, token: EmbedToken) {
-        if let Some(view_sinks) = &self.view_sinks {
-            view_sinks
+    /// `token` in its `CompositorFrame`s, returning the parent sink's latest
+    /// `embed_epoch` barrier to send to the parent renderer.
+    pub(crate) fn grant_embed(
+        &self,
+        parent: FrameSinkId,
+        child: FrameSinkId,
+        token: EmbedToken,
+    ) -> Result<u64, protocol::retirement::RetiredOverflow> {
+        match &self.view_sinks {
+            Some(view_sinks) => view_sinks
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .grant_embed(parent, child, token);
+                .grant_embed(parent, child, token),
+            None => Ok(0),
         }
     }
 
     /// Revokes `parent`'s authorization to embed `child`, retaining the old
-    /// `(child, token)` in `revoked` until `parent` submits a frame no longer
-    /// referencing it so asynchronous teardown never false-kills `parent`.
-    pub(crate) fn revoke_embed(&self, parent: FrameSinkId, child: FrameSinkId) {
-        if let Some(view_sinks) = &self.view_sinks {
-            view_sinks
+    /// `(child, token)` in `revoked` until `parent` submits a frame carrying
+    /// the returned `embed_epoch` barrier so asynchronous teardown (or scrolling
+    /// off-screen and back) never false-kills `parent`.
+    pub(crate) fn revoke_embed(
+        &self,
+        parent: FrameSinkId,
+        child: FrameSinkId,
+    ) -> Result<Option<u64>, protocol::retirement::RetiredOverflow> {
+        match &self.view_sinks {
+            Some(view_sinks) => view_sinks
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .revoke_embed(parent, child);
+                .revoke_embed(parent, child),
+            None => Ok(None),
         }
     }
 
@@ -1848,10 +1877,12 @@ impl RenderProcessHost {
         &self,
         local_root: LocalFrameToken,
         swap: Option<protocol::renderer::RemoteMainFrame>,
+        retire_epoch: u64,
     ) {
         self.send_process(RendererMsg::DestroyLocalRoot {
             local_root,
             swap: swap.map(Box::new),
+            retire_epoch,
         });
     }
 
@@ -4332,10 +4363,7 @@ impl IoThreadHost {
                 // that opened the socket that it failed.
                 let answer = self.responder_of(socket_id, worker);
                 match authorized {
-                    Ok(None) => {
-                        crate::websocket::answer_failed(answer, worker);
-                        Ok(())
-                    }
+                    Ok(None) => self.websockets.retire_and_answer_failed(answer, worker),
                     Ok(Some((origin, trusted))) => {
                         let top_frame_origin = trusted
                             .top_frame_site
@@ -6195,7 +6223,9 @@ pub(crate) mod tests {
         )));
         assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
 
-        // Abort socket 10; a subsequent racing SendChunk is dropped silently without BadMessage.
+        // Renderer-initiated Abort removes socket 10 immediately without
+        // leaking a retirement entry; a subsequent SendChunk after client Abort
+        // is rejected as InvalidWebSocketRequest.
         host.on_message(routed(RendererHostMsg::WebSocket(
             WebSocketHostRequest::Abort { socket_id: 10 },
         )));
@@ -6207,7 +6237,7 @@ pub(crate) mod tests {
                 data: protocol::BigBuffer::from(b"late".to_vec()),
             },
         )));
-        assert!(forwarded.try_recv().is_err());
+        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
 
         // Enforce `MAX_WEBSOCKETS_PER_RENDERER`: the 256th socket receives a
         // failed Closed event instead of terminating the renderer.
@@ -6252,7 +6282,7 @@ pub(crate) mod tests {
                 protocols: Vec::new(),
             },
         )));
-        loop {
+        let overflow_epoch = loop {
             if let (
                 None,
                 WebSocketClientEvent::Closed {
@@ -6260,17 +6290,21 @@ pub(crate) mod tests {
                     failed: true,
                     was_clean: false,
                     code: 1006,
+                    retire_epoch,
                     ..
                 },
             ) = recv_ws()
                 && socket_id == overflow_id
             {
-                break;
+                break retire_epoch;
             }
-        }
+        };
+        assert!(overflow_epoch > 0);
         assert!(forwarded.try_recv().is_err());
 
-        // `DedicatedWorkerGone` drops sockets owned by that worker alone.
+        // `DedicatedWorkerGone` drops sockets owned by that worker alone and
+        // retires their IDs so a racing Close from the worker is absorbed.
+        let worker_token = WorkerToken::Dedicated(dedicated(77));
         host.on_message(routed(RendererHostMsg::DedicatedWorkerGone {
             worker: dedicated(77),
         }));
@@ -6278,6 +6312,43 @@ pub(crate) mod tests {
             host.websockets.active_count(),
             MAX_WEBSOCKETS_PER_RENDERER - 1
         );
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Close {
+                socket_id: 101,
+                code: Some(1000),
+                reason: String::new(),
+            },
+        )));
+        assert!(forwarded.try_recv().is_err());
+
+        // A worker `Open` racing after `DedicatedWorkerGone` receives a failed
+        // `Closed` (dropped by the renderer router if the worker route is gone)
+        // and enters the retirement set so its subsequent `Close` / `Abort` is
+        // absorbed until `WorkerDone` reclaims it.
+        let racing_worker_socket = overflow_id + 1;
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Open {
+                socket_id: racing_worker_socket,
+                loader: 1,
+                worker: Some(worker_token),
+                url: protocol::BoundedUrl::try_new(format!("ws://{silent_addr}/raced")).unwrap(),
+                protocols: Vec::new(),
+            },
+        )));
+        assert!(forwarded.try_recv().is_err());
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Close {
+                socket_id: racing_worker_socket,
+                code: Some(1000),
+                reason: String::new(),
+            },
+        )));
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Abort {
+                socket_id: racing_worker_socket,
+            },
+        )));
+        assert!(forwarded.try_recv().is_err());
 
         // Sending a racing Close for the rejected overflow socket does not report BadMessage.
         host.on_message(routed(RendererHostMsg::WebSocket(
@@ -6288,6 +6359,54 @@ pub(crate) mod tests {
             },
         )));
         assert!(forwarded.try_recv().is_err());
+
+        // Main-thread `AckEpoch` reclaims only main-thread retired sockets;
+        // worker retired sockets stay protected until `WorkerDone`.
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::AckEpoch {
+                worker: None,
+                epoch: overflow_epoch,
+            },
+        )));
+        assert!(forwarded.try_recv().is_err());
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Close {
+                socket_id: overflow_id,
+                code: Some(1000),
+                reason: String::new(),
+            },
+        )));
+        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Abort {
+                socket_id: racing_worker_socket,
+            },
+        )));
+        assert!(forwarded.try_recv().is_err());
+
+        // `WorkerDone` reclaims the worker's retired bucket; subsequent use is
+        // rejected as InvalidWebSocketRequest.
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::WorkerDone {
+                worker: worker_token,
+            },
+        )));
+        assert!(forwarded.try_recv().is_err());
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::Abort {
+                socket_id: racing_worker_socket,
+            },
+        )));
+        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
+
+        // Forged future `AckEpoch` is rejected.
+        host.on_message(routed(RendererHostMsg::WebSocket(
+            WebSocketHostRequest::AckEpoch {
+                worker: None,
+                epoch: overflow_epoch + 1,
+            },
+        )));
+        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
 
         // Dropping `IoThreadHost` aborts every remaining socket immediately.
         let shared_ws = host.websockets.clone();
@@ -8820,7 +8939,9 @@ pub(crate) mod tests {
         let token_b = EmbedToken([0xBB; 16]);
         let forged_token = EmbedToken([0xFF; 16]);
 
-        let frame_with = |embedded: Option<(FrameSinkId, EmbedToken)>| -> CompositorFrameSinkMsg {
+        let frame_with = |embedded: Option<(FrameSinkId, EmbedToken)>,
+                          embed_epoch: u64|
+         -> CompositorFrameSinkMsg {
             let area = gfx::RectF::new(0.0, 0.0, 100.0, 100.0);
             let material = match embedded {
                 Some((sink, token)) => Material::Surface {
@@ -8845,6 +8966,7 @@ pub(crate) mod tests {
                         device_scale_factor: 1.0,
                         frame_token: 1,
                         root_background_color: gfx::Color::WHITE,
+                        embed_epoch,
                         ..Default::default()
                     },
                     resource_list: Vec::new(),
@@ -8876,7 +8998,7 @@ pub(crate) mod tests {
             &sinks,
             ToSink {
                 frame_sink_id: parent,
-                msg: frame_with(Some((child, token_a))),
+                msg: frame_with(Some((child, token_a)), 0),
             },
         );
         assert_eq!(
@@ -8887,16 +9009,19 @@ pub(crate) mod tests {
         );
 
         // Authorizing (child, token_a) permits exact match only.
-        sinks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .grant_embed(parent, child, token_a);
+        assert_eq!(
+            sinks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .grant_embed(parent, child, token_a),
+            Ok(0)
+        );
         assert!(
             check_frame_sink(
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with(Some((child, token_a))),
+                    msg: frame_with(Some((child, token_a)), 0),
                 }
             )
             .is_ok()
@@ -8907,7 +9032,7 @@ pub(crate) mod tests {
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with(Some((child, forged_token))),
+                    msg: frame_with(Some((child, forged_token)), 0),
                 }
             )
             .err(),
@@ -8921,7 +9046,7 @@ pub(crate) mod tests {
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with(Some((other_child, token_a))),
+                    msg: frame_with(Some((other_child, token_a)), 0),
                 }
             )
             .err(),
@@ -8930,40 +9055,67 @@ pub(crate) mod tests {
             ))
         );
 
-        // Rotating token_a -> token_b keeps token_a in `revoked` for in-flight
-        // frames until the parent submits a frame referencing token_b.
-        sinks
+        // Rotating token_a -> token_b keeps token_a in `revoked` until the
+        // parent acknowledges `epoch_rot` via `CompositorFrameMetadata.embed_epoch`.
+        let epoch_rot = sinks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .grant_embed(parent, child, token_b);
+            .grant_embed(parent, child, token_b)
+            .unwrap();
+        assert_eq!(epoch_rot, 1);
         assert!(
             check_frame_sink(
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with(Some((child, token_a))),
+                    msg: frame_with(Some((child, token_a)), 0),
                 }
             )
             .is_ok(),
             "in-flight frame with just-rotated token must not false-kill parent"
         );
+        // Scrolling the iframe off-screen (frames with no child surface) while
+        // still at embed_epoch 0 must NOT prematurely prune token_a.
+        for _ in 0..5 {
+            assert!(
+                check_frame_sink(
+                    &sinks,
+                    ToSink {
+                        frame_sink_id: parent,
+                        msg: frame_with(None, 0),
+                    }
+                )
+                .is_ok()
+            );
+        }
         assert!(
             check_frame_sink(
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with(Some((child, token_b))),
+                    msg: frame_with(Some((child, token_a)), 0),
+                }
+            )
+            .is_ok(),
+            "scrolling off-screen and back before embed_epoch ack must stay valid"
+        );
+        // Once the parent acks `epoch_rot`, token_b works and token_a is reclaimed.
+        assert!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with(Some((child, token_b)), epoch_rot),
                 }
             )
             .is_ok()
         );
-        // After a frame that no longer references token_a, token_a is pruned.
         assert_eq!(
             check_frame_sink(
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with(Some((child, token_a))),
+                    msg: frame_with(Some((child, token_a)), epoch_rot),
                 }
             )
             .err(),
@@ -8972,18 +9124,21 @@ pub(crate) mod tests {
             ))
         );
 
-        // Revoking child allows an in-flight frame referencing token_b, then
-        // prunes once the parent submits a clean frame without child.
-        sinks
+        // Revoking child allows in-flight frames at `epoch_rot` (even across
+        // off-screen frames) until the parent acks `epoch_rev`.
+        let epoch_rev = sinks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .revoke_embed(parent, child);
+            .revoke_embed(parent, child)
+            .unwrap()
+            .unwrap();
+        assert_eq!(epoch_rev, 2);
         assert!(
             check_frame_sink(
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with(Some((child, token_b))),
+                    msg: frame_with(None, epoch_rot),
                 }
             )
             .is_ok()
@@ -8993,7 +9148,17 @@ pub(crate) mod tests {
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with(None),
+                    msg: frame_with(Some((child, token_b)), epoch_rot),
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with(None, epoch_rev),
                 }
             )
             .is_ok()
@@ -9003,7 +9168,22 @@ pub(crate) mod tests {
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with(Some((child, token_b))),
+                    msg: frame_with(Some((child, token_b)), epoch_rev),
+                }
+            )
+            .err(),
+            Some(BadMessageReason::FrameSink(
+                InvalidFrameSinkMsg::EmbedsSurface
+            ))
+        );
+
+        // Forged future embed_epoch is rejected as a bad message.
+        assert_eq!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: parent,
+                    msg: frame_with(None, epoch_rev + 1),
                 }
             )
             .err(),
@@ -9036,7 +9216,7 @@ pub(crate) mod tests {
         let token_a = EmbedToken([0x41; 16]);
         let wrong_token = EmbedToken([0x99; 16]);
 
-        let frame_with_hit_test = |regions: Vec<HitTestRegion>| {
+        let frame_with_hit_test = |regions: Vec<HitTestRegion>, embed_epoch: u64| {
             let area = gfx::RectF::new(0.0, 0.0, 100.0, 100.0);
             CompositorFrameSinkMsg::SubmitCompositorFrame {
                 local_surface_id: LocalSurfaceId::default(),
@@ -9045,6 +9225,7 @@ pub(crate) mod tests {
                         device_scale_factor: 1.0,
                         frame_token: 1,
                         root_background_color: gfx::Color::WHITE,
+                        embed_epoch,
                         ..Default::default()
                     },
                     resource_list: Vec::new(),
@@ -9089,7 +9270,7 @@ pub(crate) mod tests {
 
         let mut auth = SinkAuth::default();
         auth.add_owned(parent);
-        auth.grant_embed(parent, child, token_a);
+        let _ = auth.grant_embed(parent, child, token_a).unwrap();
         let sinks: ViewSinks = Arc::new(Mutex::new(auth));
 
         // Authorized hit-test region without a Material::Surface (e.g. opacity: 0) succeeds.
@@ -9098,7 +9279,7 @@ pub(crate) mod tests {
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with_hit_test(vec![region_for(child, token_a)]),
+                    msg: frame_with_hit_test(vec![region_for(child, token_a)], 0),
                 }
             )
             .is_ok()
@@ -9110,7 +9291,7 @@ pub(crate) mod tests {
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with_hit_test(vec![region_for(spoofed, token_a)]),
+                    msg: frame_with_hit_test(vec![region_for(spoofed, token_a)], 0),
                 }
             )
             .err(),
@@ -9125,7 +9306,7 @@ pub(crate) mod tests {
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with_hit_test(vec![region_for(child, wrong_token)]),
+                    msg: frame_with_hit_test(vec![region_for(child, wrong_token)], 0),
                 }
             )
             .err(),
@@ -9140,10 +9321,10 @@ pub(crate) mod tests {
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with_hit_test(vec![
-                        region_for(child, token_a);
-                        MAX_HIT_TEST_REGIONS + 1
-                    ]),
+                    msg: frame_with_hit_test(
+                        vec![region_for(child, token_a); MAX_HIT_TEST_REGIONS + 1],
+                        0,
+                    ),
                 }
             )
             .err(),
@@ -9152,17 +9333,19 @@ pub(crate) mod tests {
             ))
         );
 
-        // Revoked child stays permitted for in-flight hit_test frames, then pruned.
-        sinks
+        // Revoked child stays permitted for in-flight hit_test frames until acked.
+        let epoch_rev = sinks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .revoke_embed(parent, child);
+            .revoke_embed(parent, child)
+            .unwrap()
+            .unwrap();
         assert!(
             check_frame_sink(
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with_hit_test(vec![region_for(child, token_a)]),
+                    msg: frame_with_hit_test(vec![region_for(child, token_a)], 0),
                 }
             )
             .is_ok()
@@ -9172,7 +9355,7 @@ pub(crate) mod tests {
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with_hit_test(Vec::new()),
+                    msg: frame_with_hit_test(Vec::new(), epoch_rev),
                 }
             )
             .is_ok()
@@ -9182,7 +9365,7 @@ pub(crate) mod tests {
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with_hit_test(vec![region_for(child, token_a)]),
+                    msg: frame_with_hit_test(vec![region_for(child, token_a)], epoch_rev),
                 }
             )
             .err(),
@@ -9224,7 +9407,7 @@ pub(crate) mod tests {
                 embed_token: token,
             },
         };
-        let frame_with_deps = |deps: Vec<SurfaceId>, deadline: u32| {
+        let frame_with_deps = |deps: Vec<SurfaceId>, deadline: u32, embed_epoch: u64| {
             let area = gfx::RectF::new(0.0, 0.0, 100.0, 100.0);
             CompositorFrameSinkMsg::SubmitCompositorFrame {
                 local_surface_id: LocalSurfaceId::default(),
@@ -9235,6 +9418,7 @@ pub(crate) mod tests {
                         root_background_color: gfx::Color::WHITE,
                         activation_dependencies: deps,
                         deadline_in_frames: deadline,
+                        embed_epoch,
                         ..Default::default()
                     },
                     resource_list: Vec::new(),
@@ -9261,7 +9445,7 @@ pub(crate) mod tests {
 
         let mut auth = SinkAuth::default();
         auth.add_owned(parent);
-        auth.grant_embed(parent, child, token_a);
+        let _ = auth.grant_embed(parent, child, token_a).unwrap();
         let sinks: ViewSinks = Arc::new(Mutex::new(auth));
 
         assert!(
@@ -9272,6 +9456,7 @@ pub(crate) mod tests {
                     msg: frame_with_deps(
                         vec![dep_for(child, token_a)],
                         DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
+                        0,
                     ),
                 }
             )
@@ -9286,6 +9471,7 @@ pub(crate) mod tests {
                     msg: frame_with_deps(
                         vec![dep_for(spoofed, token_a)],
                         DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
+                        0,
                     ),
                 }
             )
@@ -9302,6 +9488,7 @@ pub(crate) mod tests {
                     msg: frame_with_deps(
                         vec![dep_for(child, wrong_token)],
                         DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
+                        0,
                     ),
                 }
             )
@@ -9319,6 +9506,7 @@ pub(crate) mod tests {
                     msg: frame_with_deps(
                         vec![dep_for(child, token_a); MAX_ACTIVATION_DEPENDENCIES + 1],
                         DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
+                        0,
                     ),
                 }
             )
@@ -9335,6 +9523,7 @@ pub(crate) mod tests {
                     msg: frame_with_deps(
                         vec![dep_for(child, token_a)],
                         MAX_ACTIVATION_DEADLINE_IN_FRAMES + 1,
+                        0,
                     ),
                 }
             )
@@ -9344,11 +9533,13 @@ pub(crate) mod tests {
             ))
         );
 
-        // Revoked child stays permitted for in-flight dependency frames, then pruned.
-        sinks
+        // Revoked child stays permitted for in-flight dependency frames until acked.
+        let epoch_rev = sinks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .revoke_embed(parent, child);
+            .revoke_embed(parent, child)
+            .unwrap()
+            .unwrap();
         assert!(
             check_frame_sink(
                 &sinks,
@@ -9357,6 +9548,7 @@ pub(crate) mod tests {
                     msg: frame_with_deps(
                         vec![dep_for(child, token_a)],
                         DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
+                        0,
                     ),
                 }
             )
@@ -9367,7 +9559,7 @@ pub(crate) mod tests {
                 &sinks,
                 ToSink {
                     frame_sink_id: parent,
-                    msg: frame_with_deps(Vec::new(), 0),
+                    msg: frame_with_deps(Vec::new(), 0, epoch_rev),
                 }
             )
             .is_ok()
@@ -9380,6 +9572,7 @@ pub(crate) mod tests {
                     msg: frame_with_deps(
                         vec![dep_for(child, token_a)],
                         DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
+                        epoch_rev,
                     ),
                 }
             )

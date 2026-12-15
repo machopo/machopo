@@ -61,6 +61,14 @@
 - **模型**：`request.rs` 和 `base` 的 `sequence_manager/sync_replies.rs` 由 `tla/Requests.tla` 描述（`tla/check.py` 用 TLC 檢查不變式成立、每一部分拿掉都找得到反例；兩個方向都是它：等的一方有幾張表，失敗交給它那一種的表，通道結束時告訴每一張表）。模型的開頭記著這兩個檔案的 SHA-256：改了其中一個，看過模型（要改就改、跑 `python3 scripts/test.py tla --crate protocol`）之後用 `python3 scripts/sanity.py tla --update` 更新。
 - **子資源的 body 的模型**：`tla/Bodies.tla` 描述要整個 body 的載入：Browser 送回應的開頭和 data pipe、寫 pipe、之後送結束（沒有回應的整個放在回答裡）；renderer 的 IO thread 收齊，pipe 的結尾和好的結束都到了才交出去，失敗或超過上限時放掉 pipe；已經送出開頭的載入被取消時送失敗。檢查等的一方只拿到一次、拿到的是全部的 body，IO thread 留的不超過上限，沒有東西在等不會來的。開頭記著它描述的 renderer 的 `body_collector.rs` 的 SHA-256，規則和上一條一樣（Browser 的回答一方在 `render_process_host.rs`，那個檔案常為別的事改，不記，由它的測試守）。
 
+## 退休集合與 epoch ack barrier：`retirement`
+
+當 Browser 撤銷某個交給 renderer 的識別碼（frame token、local root、WebSocket id、Viz 嵌入授權）時，在途訊息可能仍在單條 FIFO 通道上與撤銷通知交錯；`crates/protocol/src/retirement.rs` 提供共用的 `RetiredSet<K, V>` 原語避免誤殺正常 renderer，同時防止表無限成長或被惡意灌爆：
+
+- **確定性回收（epoch ack barrier）**：每次撤銷配發嚴格單調遞增的 `retire_epoch: u64`（帶在撤銷訊息上）；renderer 依 FIFO 順序處理完該撤銷後合併回送 ack（Frame 走 `RendererHostMsg::AckFrameLifecycleEpoch`、WebSocket 走 `WebSocketHostRequest::AckEpoch` 與 `WorkerDone`、Viz `SinkAuth` 搭便車於 `CompositorFrameMetadata.embed_epoch`），Browser 據此回收 `<= acked_epoch` 的所有舊條目。偽造大於 `current_epoch` 的 ack 一律回傳 `InvalidAck` 並當成壞訊息終止該 renderer。
+- **硬性上限**：每個 renderer 的每個子系統受 `MAX_RETIRED_ENTRIES`（65,536）約束；超限時 `try_retire` 回傳 `Err(RetiredOverflow)`，由 Browser 終止卡住或惡意不回 ack 的 renderer，不靜默淘汰仍在途的合法識別碼。
+- **模型**：`tla/Retirement.tla`（記 `crates/protocol/src/retirement.rs` 的 SHA-256）驗證 FIFO 通道下「在途合法訊息永不誤殺（`NoFalseBadMessage`）」、「收 ack 後回收且偽造／過期識別碼必拒（`ForgedAlwaysRejected`）」與有界性；`tla/Frames.tla`（記 `crates/browser/src/frame_lifecycle.rs` 的 SHA-256）驗證跨行程換頁、子樹移除與 `Speculative` 視窗下的三種 Frame 交錯不變式。修改對應原始檔後規則同 `Requests.tla`（跑 `python3 scripts/test.py tla --crate protocol` 並以 `python3 scripts/sanity.py tla --update` 更新雜湊）。
+
 ## 新增或修改跨行程訊息的步驟
 
 1. **定義型別**：加上 `#[derive(MaxWireLen)]`（頂層訊息 enum 須帶 `#[wire_len(check_message_limit)]`），所有變長欄位改用有界容器或 `BoundedWire<T, MAX>`，不引入裸 `String`、`Vec<T>`、`Vec<u8>` 或新增 `#[wire_len(legacy_unbounded)]`。大小由頁面或伺服器決定的大內容改走 `ipc::data_pipe::Consumer` 或專用通道，不塞進單一訊息。
@@ -80,5 +88,6 @@ python3 scripts/protocol_overview.py --check
 - `MaxWireLen` 的 `compile_fail` doctest（隨 `cargo test -p protocol` 執行）：驗證裸 `String`／`Vec` 未加界、單一 variant 總長超逾 `MAX_MESSAGE_WIRE_LEN`、以及新訊息偷嵌未遷移 `legacy_unbounded` struct 皆於編譯期失敗。
 - `crates/protocol/tests/it/boundary.rs`：確認所有跨邊界訊息滿足 `Serialize + DeserializeOwned + MaxWireLen + Send + 'static` 且路由封套預算足夠。
 - `crates/protocol/src/request.rs` 的單元測試：`Responder` 回答一次、丟掉時送失敗、被拒時改送失敗、對方不在時不再送、部分在回答之前、被拒的部分讓請求失敗、`forget` 之後不送、`SendError` 對到哪一種失敗、編號從 1 開始。
-- `python3 scripts/test.py tla --crate protocol`：請求和子資源的 body 的 TLA+ 模型（本機跑，CI 不跑）。
+- `crates/protocol/src/retirement.rs` 的單元測試：驗證 `RetiredSet` 單調 epoch、批次同 epoch 撤銷、`ack`／`ack_up_to` 回收、偽造未來 epoch 觸發 `InvalidAck` 與 `MAX_RETIRED_ENTRIES` 溢位觸發 `RetiredOverflow`。
+- `python3 scripts/test.py tla --crate protocol`：請求、子資源 body、退休集合與 Frame 生命週期的 TLA+ 模型（`Requests`、`Bodies`、`Retirement`、`Frames`；本機跑，CI 不跑）。
 - `python3 scripts/sanity_boundary_test.py`：針對 `scripts/sanity.py boundary` 的各項檢查（`MaxWireLen`、`legacy_unbounded`、`let_underscore_must_use`、無界 channel、跨行程通道、`BadMessageGuard::LegacyPending` 與 `@boundary` 標註）的獨立單元測試。

@@ -98,38 +98,38 @@
 ### 3. 輕量 `RetiredSet<K>`＋`epoch` ack barrier 原語與交錯修復（決定 3A）
 
 - **輕量原語模組**（於 `crates/protocol/src/` 新增 `retirement.rs`）：
-  - 純資料結構、零執行緒／通道耦合、不依賴 `browser` 或 `renderer`：
+  - 純資料結構、零執行緒／通道耦合、零 closure（守住 `sanity.py boundary`）、不依賴 `browser` 或 `renderer`：
     ```rust
     /// Monotonic barrier epoch paired with retired object IDs so the browser
     /// tolerates in-flight renderer messages until the renderer acknowledges
     /// applying the retirement, then reclaims entries deterministically.
-    pub struct RetiredSet<K: Eq + Hash> {
-        next_epoch: u64,
+    pub struct RetiredSet<K: Eq + Hash, V = ()> {
+        max_entries: usize,
+        current_epoch: u64,
         acked_epoch: u64,
-        entries: HashMap<K, u64>,
+        entries: HashMap<K, (u64, V)>,
         by_epoch: VecDeque<(u64, K)>,
     }
     ```
-  - 核心方法（全部使用 `checked_add`／飽和防溢位）：
-    - `retire(&mut self, key: K) -> u64`：配發遞增 `epoch`（或重用同一批次 `epoch`），寫入 `entries` 與 `by_epoch`，回傳須通知對端的 `epoch`。
-    - `contains(&self, key: &K) -> bool`：O(1) 查詢 `key` 是否處於退役寬限期內。
-    - `ack(&mut self, epoch: u64) -> Result<(), InvalidAck>`：驗證 `epoch <= current_epoch`（偽造超前 epoch 拒絕），若 `epoch > acked_epoch` 則推進 `acked_epoch` 並從 `by_epoch` 前端彈出所有 `<= acked_epoch` 項目（僅在 `entries.get(&k) == Some(&e)` 時移除，避免誤刪重入項）。
-    - `len(&self) -> usize`、`current_epoch(&self) -> u64`、`clear(&mut self)`。
-  - 若 renderer 持續不回 ack（例如卡死或惡意蓄意不 ack），由既有 Hang Monitor（A1）與 `RetiredSet` 容量警戒／測試覆蓋，不採靜默驅逐以免破壞安全性不變式。
+  - 核心方法（全部使用 `checked_add`／飽和防溢位，預設硬上限 `MAX_RETIRED_ENTRIES = 65_536`）：
+    - `try_retire`／`try_retire_with`／`try_retire_at_with`／`try_retire_batch_with`／`try_retire_batch_at_with` -> `Result<u64, RetiredOverflow>`：配發遞增（或外部共享遞增）`epoch`，寫入 `entries` 與 `by_epoch`；達上限時回傳 `Err(RetiredOverflow)` 由 Browser 顯式結束 renderer，絕不靜默驅逐舊項。
+    - `contains(&self, key: &K) -> bool`、`get(&self, key: &K) -> Option<&V>`：O(1) 查詢 `key` 是否處於退役寬限期內。
+    - `ack(&mut self, epoch: u64) -> Result<(), InvalidAck>`（與回傳回收鍵列表的 `ack_reclaimed`、`ack_up_to`、`ack_up_to_reclaimed`）：驗證 `epoch <= current_epoch`（偽造超前 epoch 拒絕），若 `epoch > acked_epoch` 則推進 `acked_epoch` 並從 `by_epoch` 前端彈出所有 `<= acked_epoch` 項目（僅在 `entries.get(&k)` 的 epoch 相符時移除，避免誤刪重入項）。
+    - `len(&self) -> usize`、`current_epoch(&self) -> u64`、`acked_epoch(&self) -> u64`、`clear(&mut self)`。
 - **三個子系統接線**：
   1. **Viz `SinkAuth`（`crates/browser/src/render_process_host.rs`、`crates/protocol/src/viz.rs`、`crates/compositor/`）**：
      - `CompositorFrameMetadata` 新增 `pub embed_epoch: u64`（8 bytes 固定長度）。
-     - `SinkAuth::revoke_embed` 改呼叫 `revoked.retire((child_sink, embed_token))` 取得 `epoch`，隨 `SetRemoteFrameSurface`／`ChildFrameCrashed` 下發給父 renderer；父 main thread 套用後將最高已套用 `embed_epoch` 傳給 compositor，由下一幀 `CompositorFrameMetadata.embed_epoch` 帶回。
+     - `SinkAuth::revoke_embed` 改呼叫 `revoked.try_retire((child_sink, embed_token))` 取得 `epoch`，隨 `SetRemoteFrameSurface`／`ChildFrameCrashed`（或獨立 `SetEmbedEpoch`）下發給父 renderer；父 main thread 套用後將最高已套用 `embed_epoch` 傳給 compositor，由下一幀 `CompositorFrameMetadata.embed_epoch` 帶回。
      - `SinkAuth::validate_message` 移除原本「單幀未引用即 `retain` 清除」的錯誤邏輯，改為 `revoked.ack(frame.metadata.embed_epoch)`；捲出視窗再捲回絕不提前清除 `revoked`，徹底根除 `FrameSink(EmbedsSurface)` 誤殺。
-  2. **FrameTree 與跨行程切換（`crates/browser/src/frame_tree.rs`、`crates/browser/src/web_contents.rs`、`crates/renderer/src/render_thread/documents.rs`、`crates/dom_api/src/frame_ops.rs`）**：
-     - 將 `retired_child_tokens` 與 `retired_remote_tokens` 遷移為 per-renderer `RetiredSet<LocalFrameToken>` 與 `RetiredSet<RemoteFrameToken>`（或共用 frame-lifecycle `epoch` 隨 `SwapLocalToRemote`／`SwapRemoteToLocal`／`DestroyLocalRoot` 下發，由 renderer main thread 處理完該控制訊息後於下一次控制回報或 `AckFrameLifecycleEpoch(u64)` 確認回收）。
-     - **修 Race A**：`resolve_owner_child_token` 的 `FrameToken::Remote` 分支統一查詢 `retired_remote_tokens`，命中時回傳 `OwnerChildLookup::Retired`（靜默忽略 `DidDetachFrame`／`DidChangeSrcDoc`／`DidChangeFramePolicy`，不誤殺）。
+  2. **FrameTree 與跨行程切換（`crates/browser/src/frame_lifecycle.rs`、`crates/browser/src/frame_tree.rs`、`crates/browser/src/web_contents.rs`、`crates/browser/src/site_instance.rs`、`crates/renderer/src/render_thread/`）**：
+     - 抽出 `crates/browser/src/frame_lifecycle.rs` 作為共用狀態機，以每 renderer 共用單調 `frame_lifecycle_epoch: u64` 搭配 `RetiredSet<RetiredFrameToken, Option<FrameTreeNodeId>>`（以及 `Hosted.retired_roots` 同步遷移為 `RetiredSet<LocalFrameToken>`）；`SwapLocalToRemote`、`SwapRemoteToLocal`、`DestroyLocalRoot`、`DeleteRemoteFrame` 與 `RetireFrameEpoch` 攜帶 `retire_epoch`，renderer main thread 處理後於事件迴圈空閒或達水位 64 時合併回送 `RendererHostMsg::AckFrameLifecycleEpoch(u64)` 確定性回收（偽造未來 epoch 立刻回報壞訊息）。
+     - **修 Race A**：`classify_owner_child_token` 的 `FrameToken::Remote` 分支統一查詢 `FrameLifecycle`，命中已退役 remote proxy 時回傳 `OwnerChildResolution::Retired`（靜默忽略 `DidDetachFrame`／`DidChangeSrcDoc`／`DidChangeFramePolicy`，`BeginNavigation` 則走 remote fallback）。
      - **修 Race B**：收斂 `SwapRemoteToLocal`～`CommitNavigation` 之間的 `Speculative` 視窗：
-       - `resolve_owner_child_token`、`resolve_local_frame` 與 `web_contents.rs` 各路由點（`BeginNavigation`、`OpenUrl`、`CreateNewWindow`、`GoToEntryAtOffset`、`DidFocusFrame`、`DidUpdateReferrerPolicy`、`DidCommitSameDocumentNavigation`、`DidOpenDocumentInputStream`、`DidChangeName`、`UpdateState`、`OpenStorageArea`）明確區分 `LocalLookup::Speculative(node_id)` 與 `None`：對 owner 的 `DidDetachFrame`/`DidChangeSrcDoc`/`DidChangeFramePolicy` 直接作用在該節點（移除時同步取消其 speculative 導覽並退役 `new_local`）；對 child 在 commit 前發出的暫態／`javascript:` 操作安全容忍或取消而非誤殺 `*UnknownFrame`／`CommitOfNoNavigation`／`ProcessLockMismatch`；同時確保 `SwapRemoteToLocal` 與對應 `CommitNavigation` 避免於中間暴露不必要的多餘 task 切分。
-     - **修 Race C**：`detach_nodes` 移除任何子樹時，把該子樹內所有節點對應的 local tokens 與 remote proxies 全數寫入對應 renderer 的 `RetiredSet`；`add_child_from` 遇 `parent` 為 `Retired` 時同步將新 `frame` token 記入 `RetiredSet`；`unload_frame` 執行 `pagehide`/`unload` 期間不再向 Browser 補送過期狀態變更，且即使在途送出也由 `RetiredSet` 安全吸收。
-  3. **WebSocket（`crates/browser/src/websocket.rs`、`crates/browser/src/render_process_host.rs`、`crates/renderer/src/websocket.rs`）**：
-     - 當 `DedicatedWorkerGone`／`unregister_shared_worker` 與 `WebSocketHostRequest::Open` 交錯走 `answer_failed` 時，同步呼叫 `self.websockets.retire(socket_id)`，使後續在途 `Close`／`Abort`／`SendChunk`／`AddReceiveQuota` 命中共用 `RetiredSet` 靜默吸收，不再殺 `InvalidWebSocketRequest`。
-     - 以 `RetiredSet<u64>`＋`epoch` ack barrier 取代固定 1,024 筆 FIFO `recently_closed`：Browser 在每次送出 `WebSocketClientEvent::Closed`／`Open` 失敗時附帶遞增 `epoch`；renderer 處理完並通知對應 owner thread（main／worker）或該 worker 已終止後，回報 `AckWebSocketEpoch(u64)` 回收退役項目，徹底消除 1,024 筆驅逐誤殺。
+       - `resolve_owner_child_token`、`resolve_local_frame` 與 `web_contents.rs` 各路由點（`BeginNavigation`、`OpenUrl`、`CreateNewWindow`、`GoToEntryAtOffset`、`DidFocusFrame`、`DidUpdateReferrerPolicy`、`DidCommitSameDocumentNavigation`、`DidOpenDocumentInputStream`、`DidChangeName`、`UpdateState`、`OpenStorageArea`）明確區分 `Speculative(node_id)` 與未知 token：對 owner 的 `DidDetachFrame` 取消導覽、退役 `new_local` 並移除節點；`DidChangeSrcDoc`／`DidChangeFramePolicy`／`DidChangeName` 直接更新該節點；對 child 在 commit 前發出的暫態請求安全回空或靜默吸收，並在 renderer `LocalRootWidget.uncommitted_swapped_locals` 阻擋未 commit `SwapRemoteToLocal` 的非預期 `javascript:` commit。
+     - **修 Race C**：`teardown_removed_nodes` 移除子樹時將全部節點的 local tokens 與 remote proxies 退役寫入對應 renderer 的 `FrameLifecycle`；`DidCreateChildFrame` 命中 `Retired` 或 `Speculative` 父節點時同步將新 `frame` token 退役並發送 `RetireFrameEpoch`；`discard_speculative` 退役 `spec.local_token`；`cleanup_unused_renderer_proxies` 不在存活 renderer 上提前清空退役表並將刪除的 proxy 帶 `retire_epoch` 退役。
+  3. **WebSocket（`crates/browser/src/websocket.rs`、`crates/browser/src/render_process_host.rs`、`crates/net/src/websocket.rs`、`crates/renderer/src/websocket.rs`、`crates/renderer/src/worker_thread.rs`）**：
+     - 當 `DedicatedWorkerGone`／`unregister_shared_worker` 或達 `MAX_WEBSOCKETS_PER_RENDERER` 拒收 `WebSocketHostRequest::Open` 走 `retire_and_answer_failed` 時，同步退役 `socket_id`，使後續在途 `Close`／`Abort`／`SendChunk`／`AddReceiveQuota` 靜默吸收，不再殺 `InvalidWebSocketRequest`。
+     - 以 per-thread `HashMap<Option<WorkerToken>, RetiredSet<u64>>`（共享 per-renderer 全域 `MAX_RETIRED_ENTRIES` 上限，取代固定 1,024 筆 FIFO `RecentlyClosed`）配合 `WebSocketClientEvent::Closed { ..., retire_epoch }` 與 `WebSocketHostRequest::{AckEpoch { worker, epoch }, WorkerDone { worker }}`：因 main thread 與各 dedicated worker thread 為獨立執行緒，分桶避免跨執行緒 ack 提早回收尚未處理的退役項；`ToRenderer::event(Closed)` 於鎖內序列化配號與送訊保證跨 tokio task 嚴格單調；並以 `LiveSocket::{Opening, Open}` 避免 `NetworkContext` 關閉時同步 `emit_closed` 造成鎖重入死鎖。renderer 端於空閒或達水位 64 合併回送 `AckEpoch`，worker 結束（含 `Drop`）時於 `abort_all()` 後發送 `WorkerDone` 整桶回收。
 
 ### 4. MessagePort 超限溫和關閉與 Transfer 交錯修復（決定 4A）
 
@@ -169,11 +169,11 @@
   - 不變式：`TypeOK`、`NoFalseBadMessage`（守規矩 renderer 在途合法訊息絕不誤判壞訊息）、`ForgedAlwaysRejected`（未曾核發編號必判壞訊息）、`ReclaimedAfterAck`（通道清空且 ack 後 `retired` 為空）。
   - `Mutation` 反例：至少涵蓋「未等 ack 即清除（模擬單幀 prune）」、「固定小容量 FIFO 驅逐」、「漏記退役（模擬 worker `answer_failed`）」、「無條件放行未知編號（破壞 `ForgedAlwaysRejected`）」。
 - **`Frames.tla`**（新增於 `crates/protocol/tla/`）：
-  - `\* describes` 指向 `crates/browser` 抽出的精簡 Frame 生命週期狀態轉換原語模組（例如 `frame_lifecycle` 模組），不綁整個 `frame_tree.rs` 或 `web_contents.rs`。
-  - 模型化主／子／孫三層 frame、跨行程 `SwapLocalToRemote`、`SwapRemoteToLocal`＋`CommitNavigation` 兩步交錯、子樹移除與 `unload` 訊息。
-  - 不變式：`TypeOK`、`NoFalseFrameBadMessage`（涵蓋 Race A／B／C）、`ConvergesWhenQuiescent`（通道清空後兩端 live 集合一致）。
-  - `Mutation` 反例：涵蓋「`Remote` 分支忘查退役表（Race A）」、「`Speculative` 誤判未知（Race B）」、「`detach_nodes` 漏退役子孫（Race C）」。
-- **Windows `check.py` 相容性**：`crates/protocol/tla/check.py` 補上 `JAVA_HOME/bin/java.exe` 候選路徑。
+  - `\* describes` 指向 `crates/browser/src/frame_lifecycle.rs` 的 SHA-256 指紋，不綁整個 `frame_tree.rs` 或 `web_contents.rs`。
+  - 模型化主／子／孫三層 frame、跨行程 `SwapLocalToRemote`、`SwapRemoteToLocal`＋`CommitNavigation` 兩步交錯、子樹移除與 `RetireFrameEpoch` 訊息。實作期間 TLC 曾針對 `NoFalseBadMessage` 抓到關鍵協定條件：`SwapRemoteToLocal(R1 -> L2)` 必須與緊隨其後的 `CommitNavigation(L2)` 配對入列於同一條 FIFO 通道，使回應 pre-commit `DidCreateChildFrame(L2, LG)` 的 `RetireFrameEpoch` 必排在 `CommitNavigation(L2)` 取代 placeholder 文件並銷毀 `LG` 之後（與 `web_contents.rs` 實作一致，模型明確納入後通過全部檢查）。
+  - 不變式：`TypeOK`、`NoFalseBadMessage`（涵蓋 Race A／B／C）、`ConvergesWhenQuiescent`（通道清空後兩端 live 集合一致）。
+  - `Mutation` 反例：涵蓋「`Remote` 分支忘查退役表（Race A）」、「`Speculative` 誤判未知（Race B）」、「`detach_nodes` 漏退役子孫（Race C）」、「子節點附於已退役父節點未退役」等。
+- **Windows `check.py` 相容性**：`crates/protocol/tla/check.py` 與 `crates/ipc/tla/check.py` 補上 `JAVA_HOME/bin/java.exe` 候選路徑。
 - **擴充 `tests/boundary/pages/random-actions.html`**：在既有 K2 隨機探索器補上長 referrer `fetch`、巢狀 `MessagePort` transfer、worker WebSocket churn、nested iframe `srcdoc`/移除組合，於第 4 階段跑 `--explore 20` 驗證 0 非預期。
 
 ### 測試
@@ -236,10 +236,14 @@
 4. **決定 4（4A）— MessagePort 超限改溫和關閉並修齊 transfer 協議**：保留 64 MiB／256 MiB 保護，將超限／關閉納入 `RetiredSet` 並雙邊送 `PortClosed`、`ships()` 寬容已退役 port、送端超額早停，並修掉 3 處巢狀 port transfer 與 `MAX_PENDING_RELEASES = 64` 誤殺 bug。不選移除 64 MiB 上限。
 5. **決定 5（5A）— `BadMessageReason` 37 項 `LegacyPending` 一次清零**：補齊 `UnknownLoader`、`InvalidBlobRequest`、`InvalidPostData`、`DevToolsSessionStateTooLarge`、`WebDriverValue` 深度與其餘 13 種稽核＋回歸／反面測試，將 `BAD_MESSAGE_LEGACY_PENDING_ALLOWED` 降至 `0`。不選留給 E1。
 6. **決定 6（6A）— 兩份聚焦的 TLA+ 模型（`Retirement.tla`＋`Frames.tla`）**：沿用 `crates/protocol/tla/` 的 `Mutation` 反例與 `\* describes` 指紋慣例並補齊 `check.py` Windows `java.exe` 偵測。不選單一合併大模型。
+7. **第 2 階段細部決定（2026-12-15 確認）**：
+   - **顯式合併 Ack 訊息（A）**：Frame 與 WebSocket 退役控制訊息附帶單調 `retire_epoch: u64`，renderer 處理後批次合併回報最高 epoch（Frame 走 `RendererHostMsg::AckFrameLifecycleEpoch(u64)`；WebSocket 因 main thread 與各 dedicated worker 獨立執行緒而按 `Option<WorkerToken>` 分桶走 `WebSocketHostRequest::AckEpoch { worker, epoch }` 與 `WorkerDone { worker }`），Viz `SinkAuth` 沿用 `CompositorFrameMetadata.embed_epoch` 隨幀捎帶。不選只捎帶於既有訊息（避免 churn 後靜止洩漏）。
+   - **`RetiredSet` 高水位硬上限（A）**：每 renderer 每子系統上限 `MAX_RETIRED_ENTRIES = 65_536`（~2 MiB），達上限由 `try_retire` 回傳 `Err(RetiredOverflow)` 顯式結束 renderer，絕不靜默驅逐舊項。不選無上限。
+   - **Race B `Speculative` 視窗語意（A）**：父端 `DidDetachFrame` 命中 `Speculative` 時取消導覽、退役 `new_local` 並移除節點；`DidChangeSrcDoc`／`DidChangeFramePolicy`／`DidChangeName` 直接更新該節點；子端 commit 前送達的交錯訊息（如 `OpenStorageArea`、`UpdateState`、`DidFocusFrame` 等）安全回空或靜默吸收。不選一律靜默忽略。
 
 ## 待決定
 
-各階段開始前確認該階段細部介面（例如第 2 階段 `AckFrameLifecycleEpoch`／`AckWebSocketEpoch` 採用獨立輕量訊息或捎帶欄位、worker thread 終止後如何對齊 WebSocket epoch ack，第 4 階段 `WebDriverValue` 精確深度上限常數）。
+第 4 階段細部介面（例如 `WebDriverValue` 精確深度上限常數），於該階段開始前確認。
 
 ## 之後的可能
 

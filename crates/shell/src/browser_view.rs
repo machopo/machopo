@@ -2520,6 +2520,11 @@ impl BrowserView {
                                 continue;
                             }
                             self.forget_replaced_renderer(tab);
+                            // Frame lifecycle epoch acks are internal browser
+                            // bookkeeping and not forwarded to automation observers.
+                            if matches!(msg, RendererHostMsg::AckFrameLifecycleEpoch(_)) {
+                                continue;
+                            }
                             // A child OOPIF renderer crashing leaves the main
                             // tab alive; only forward `RendererGone` to
                             // automation observers when the main frame crashed.

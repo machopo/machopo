@@ -45,6 +45,7 @@ pub(crate) struct CommitState {
     pub device_scale_factor: f32,
     pub background_color: Color,
     pub gutter_color: Color,
+    pub embed_epoch: u64,
     pub local_surface_id: LocalSurfaceId,
     /// Which document the layers show.
     pub document_id: DocumentId,
@@ -475,6 +476,7 @@ struct LayerTreeImpl {
     device_scale_factor: f32,
     background_color: Color,
     gutter_color: Color,
+    embed_epoch: u64,
     local_surface_id: LocalSurfaceId,
     document_id: DocumentId,
     viewport_scroll_node: Option<ScrollNode>,
@@ -768,6 +770,7 @@ impl LayerTreeHostImpl {
             device_scale_factor: state.device_scale_factor,
             background_color: state.background_color,
             gutter_color: state.gutter_color,
+            embed_epoch: state.embed_epoch,
             local_surface_id: state.local_surface_id,
             document_id: state.document_id,
             viewport_scroll_node: state.viewport_scroll_node,
@@ -808,6 +811,7 @@ impl LayerTreeHostImpl {
             && previous.device_scale_factor == state.device_scale_factor
             && previous.background_color == state.background_color
             && previous.gutter_color == state.gutter_color
+            && previous.embed_epoch == state.embed_epoch
             && previous.property_trees == state.property_trees
             && previous.layers.len() == layers.len()
             && previous.layers.iter().zip(layers).all(|(was, is)| {
@@ -1998,6 +2002,7 @@ impl LayerTreeHostImpl {
                 gutter_color: tree.gutter_color,
                 activation_dependencies,
                 deadline_in_frames,
+                embed_epoch: tree.embed_epoch,
             },
             resource_list: resources,
             render_pass_list: passes,

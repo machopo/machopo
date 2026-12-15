@@ -96,6 +96,11 @@ impl SocketEntry {
     }
 }
 
+/// Maximum unacknowledged retirement epochs buffered before sending a
+/// coalesced [`WebSocketHostRequest::AckEpoch`] mid-burst (well below the
+/// browser's `MAX_RETIRED_ENTRIES`).
+const ACK_EPOCH_COALESCE_WATERMARK: u64 = 64;
+
 /// Manages active WebSocket streams for a single renderer thread (either the
 /// main thread or one worker thread). Wrapped in `Rc<RefCell<Self>>` so the
 /// synchronous `dom::WebSocketSubmitter` installed on the same thread can feed
@@ -111,6 +116,10 @@ pub(crate) struct WebSocketManager {
     blob_reads: HashMap<u64, u64>,
     local_events: Vec<(u64, WebSocketEvent)>,
     local_wake_pending: bool,
+    ever_sent_open: bool,
+    finished: bool,
+    pending_retire_epoch: u64,
+    acked_retire_epoch: u64,
 }
 
 impl WebSocketManager {
@@ -130,6 +139,10 @@ impl WebSocketManager {
             blob_reads: HashMap::new(),
             local_events: Vec::new(),
             local_wake_pending: false,
+            ever_sent_open: false,
+            finished: false,
+            pending_retire_epoch: 0,
+            acked_retire_epoch: 0,
         }))
     }
 
@@ -144,6 +157,9 @@ impl WebSocketManager {
     /// Handles an immediate command emitted by the DOM layer. Never re-enters `Dom`;
     /// synthetic failures are buffered in `local_events` and drained via `wake_local`.
     pub(crate) fn handle_command(&mut self, command: WebSocketCommand) {
+        if self.finished {
+            return;
+        }
         match command {
             WebSocketCommand::Open {
                 socket_id,
@@ -178,6 +194,8 @@ impl WebSocketManager {
                 if sent.is_err() {
                     self.sockets.remove(&socket_id);
                     self.push_local_closed(socket_id);
+                } else {
+                    self.ever_sent_open = true;
                 }
             }
             WebSocketCommand::Send { socket_id, payload } => {
@@ -460,6 +478,7 @@ impl WebSocketManager {
                 was_clean,
                 code,
                 reason,
+                retire_epoch,
             } => {
                 if let Some(entry) = self.sockets.remove(&socket_id) {
                     self.cancel_entry_blob_read(&entry);
@@ -472,6 +491,16 @@ impl WebSocketManager {
                             reason,
                         },
                     ));
+                }
+                if retire_epoch > self.pending_retire_epoch {
+                    self.pending_retire_epoch = retire_epoch;
+                    if self
+                        .pending_retire_epoch
+                        .saturating_sub(self.acked_retire_epoch)
+                        >= ACK_EPOCH_COALESCE_WATERMARK
+                    {
+                        self.flush_retire_epoch();
+                    }
                 }
             }
         }
@@ -567,6 +596,44 @@ impl WebSocketManager {
         self.blob_reads.clear();
         self.local_events.clear();
         self.local_wake_pending = false;
+    }
+
+    /// Sends a coalesced [`WebSocketHostRequest::AckEpoch`] when any
+    /// browser-originated `Closed` retirement epochs are pending.
+    pub(crate) fn flush_retire_epoch(&mut self) {
+        if self.finished || self.pending_retire_epoch <= self.acked_retire_epoch {
+            return;
+        }
+        let epoch = self.pending_retire_epoch;
+        self.acked_retire_epoch = epoch;
+        let worker = self.worker.map(|(token, _)| token);
+        match self
+            .to_browser
+            .send(RendererHostMsg::WebSocket(WebSocketHostRequest::AckEpoch {
+                worker,
+                epoch,
+            })) {
+            Ok(()) | Err(_) => {}
+        }
+    }
+
+    /// Marks a worker thread's WebSocket manager permanently done after
+    /// `abort_all` and sends [`WebSocketHostRequest::WorkerDone`] if the worker
+    /// ever issued an `Open` request.
+    pub(crate) fn finish_worker(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let Some((worker, _)) = self.worker
+            && self.ever_sent_open
+        {
+            match self.to_browser.send(RendererHostMsg::WebSocket(
+                WebSocketHostRequest::WorkerDone { worker },
+            )) {
+                Ok(()) | Err(_) => {}
+            }
+        }
     }
 
     fn pump_outbound(&mut self, socket_id: u64) {
@@ -914,6 +981,19 @@ impl WebSocketManager {
         if !self.local_wake_pending {
             self.local_wake_pending = true;
             (self.wake_local)();
+        }
+    }
+}
+
+impl Drop for WebSocketManager {
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            if !self.sockets.is_empty() {
+                self.abort_all();
+            }
+            self.finish_worker();
+        } else {
+            self.flush_retire_epoch();
         }
     }
 }
@@ -1353,5 +1433,98 @@ mod tests {
                 }
             )]
         ));
+    }
+
+    #[test]
+    fn closed_events_coalesce_retire_epoch_and_flush_at_watermark() {
+        let (manager, _, _, rx, _) = test_manager();
+        for epoch in 1..=3u64 {
+            let _ = manager
+                .borrow_mut()
+                .on_client_event(WebSocketClientEvent::Closed {
+                    socket_id: epoch,
+                    failed: false,
+                    was_clean: true,
+                    code: 1000,
+                    reason: String::new(),
+                    retire_epoch: epoch,
+                });
+        }
+        // Coalesced: nothing sent before flush below watermark.
+        assert!(rx.try_recv().is_err());
+        manager.borrow_mut().flush_retire_epoch();
+        assert!(matches!(
+            rx.try_recv().unwrap().msg,
+            RendererHostMsg::WebSocket(WebSocketHostRequest::AckEpoch {
+                worker: None,
+                epoch: 3,
+            })
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Reaching watermark triggers an automatic mid-burst flush.
+        let target = 3 + ACK_EPOCH_COALESCE_WATERMARK;
+        let _ = manager
+            .borrow_mut()
+            .on_client_event(WebSocketClientEvent::Closed {
+                socket_id: target,
+                failed: false,
+                was_clean: true,
+                code: 1000,
+                reason: String::new(),
+                retire_epoch: target,
+            });
+        assert!(matches!(
+            rx.try_recv().unwrap().msg,
+            RendererHostMsg::WebSocket(WebSocketHostRequest::AckEpoch {
+                worker: None,
+                epoch,
+            }) if epoch == target
+        ));
+    }
+
+    #[test]
+    fn worker_finish_sends_worker_done_after_abort_all() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let to_browser: BrowserSender = tx.into();
+        let transport = Arc::new(RendererBlobTransport::new(
+            to_browser.clone(),
+            Arc::default(),
+        ));
+        let blob_readers =
+            BlobReaderManager::new(transport, None, Arc::new(|_| {}), Box::new(|_, _| {}));
+        let worker_token = WorkerToken::Dedicated(
+            protocol::DedicatedWorkerToken::parse("0000000000000000000000000000002a").unwrap(),
+        );
+        let manager = WebSocketManager::new(
+            to_browser,
+            blob_readers,
+            Some((worker_token, 1)),
+            Box::new(|| {}),
+        );
+        manager.borrow_mut().handle_command(WebSocketCommand::Open {
+            socket_id: 10,
+            loader: Some(1),
+            url: "ws://example.test/worker".to_owned(),
+            protocols: Vec::new(),
+        });
+        assert!(matches!(
+            rx.try_recv().unwrap().msg,
+            RendererHostMsg::WebSocket(WebSocketHostRequest::Open { socket_id: 10, .. })
+        ));
+        manager.borrow_mut().abort_all();
+        manager.borrow_mut().finish_worker();
+        assert!(matches!(
+            rx.try_recv().unwrap().msg,
+            RendererHostMsg::WebSocket(WebSocketHostRequest::Abort { socket_id: 10 })
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap().msg,
+            RendererHostMsg::WebSocket(WebSocketHostRequest::WorkerDone { worker })
+                if worker == worker_token
+        ));
+        // Idempotent on drop: no duplicate WorkerDone.
+        drop(manager);
+        assert!(rx.try_recv().is_err());
     }
 }

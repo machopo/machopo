@@ -925,6 +925,7 @@ mod tests {
         // What isn't the router's is nobody's here.
         assert!(!bridge.on_message(&RendererMsg::DeleteRemoteFrame {
             remote: protocol::RemoteFrameToken([1; 16]),
+            retire_epoch: 0,
         }));
     }
 

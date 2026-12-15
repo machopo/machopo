@@ -40,6 +40,11 @@ REQUESTS = ["TypeOK", "OneResult", "EndsWithResult", "OwnResult", "NoWaitForNoth
 BODIES = ["TypeOK", "OneResult", "NoStray", "WholeBody", "WithinLimit", "NoWaitForNothing",
           "EntryNotLeft", "WriteNotStuck", "EmptyWhenClosed"]
 
+RETIREMENT = ["TypeOK", "NoFalseBadMessage", "ForgedAlwaysRejected",
+              "AckBounded", "ReclaimedWhenQuiescent"]
+
+FRAMES = ["TypeOK", "NoFalseBadMessage", "ConvergesWhenQuiescent"]
+
 # Each model's sizes (its constants but `Mutation`), and its checks:
 # (mutation, extra constants, invariants checked, the invariant TLC must
 # find violated or None when all must hold, why).
@@ -101,6 +106,43 @@ MODELS = {
              "the IO thread's table kept once the channel is over"),
         ],
     },
+    "Retirement": {
+        "sizes": [{"Objects": "2", "MaxUses": "2"},
+                  {"Objects": "3", "MaxUses": "1"}],
+        "checks": [
+            ("none", {}, RETIREMENT, None, "monotonic epoch retirement barrier"),
+            ("forget_retire", {}, ["NoFalseBadMessage"], "NoFalseBadMessage",
+             "retiring an ID without recording it in RetiredSet kills in-flight messages"),
+            ("single_frame_prune", {}, ["NoFalseBadMessage"], "NoFalseBadMessage",
+             "pruning a retired ID before the peer acks kills a later message sent before the peer saw retirement"),
+            ("fifo_evict", {}, ["NoFalseBadMessage"], "NoFalseBadMessage",
+             "evicting the oldest unacked retired ID from a fixed FIFO kills its in-flight message"),
+            ("early_ack", {}, ["NoFalseBadMessage"], "NoFalseBadMessage",
+             "acknowledging the barrier before stopping local uses lets the browser reclaim while uses follow"),
+            ("no_reclaim", {}, ["ReclaimedWhenQuiescent"], "ReclaimedWhenQuiescent",
+             "ignoring acks leaks retired entries after channels drain"),
+            ("accept_unknown", {}, ["ForgedAlwaysRejected"], "ForgedAlwaysRejected",
+             "silently accepting unknown IDs defeats bad-message detection for forged IDs"),
+        ],
+    },
+    "Frames": {
+        "sizes": [{"MaxOps": "2"}],
+        "checks": [
+            ("none", {}, FRAMES, None, "frame swap, speculative, detach, and child-creation interleavings"),
+            ("race_a_remote_unretired", {}, ["NoFalseBadMessage"], "NoFalseBadMessage",
+             "Race A: forgetting to retire the old RemoteFrameToken on SwapRemoteToLocal kills in-flight parent ops"),
+            ("race_b_speculative_unknown", {}, ["NoFalseBadMessage"], "NoFalseBadMessage",
+             "Race B: rejecting a same-parent Speculative LocalFrameToken before DidCommitNavigation kills parent ops"),
+            ("race_c_descendant_unretired", {}, ["NoFalseBadMessage"], "NoFalseBadMessage",
+             "Race C: failing to retire detached descendant tokens kills racing child frame messages"),
+            ("race_c_child_under_retired_unretired", {}, ["NoFalseBadMessage"], "NoFalseBadMessage",
+             "Race C: absorbing DidCreateChildFrame under a retired/speculative parent without retiring the new child kills its follow-ups"),
+            ("early_ack", {}, ["NoFalseBadMessage"], "NoFalseBadMessage",
+             "acknowledging frame retirement before applying the swap lets the browser reclaim while old tokens remain in use"),
+            ("no_reclaim", {}, ["ConvergesWhenQuiescent"], "ConvergesWhenQuiescent",
+             "ignoring AckFrameLifecycleEpoch leaks retired frame tokens after quiescence"),
+        ],
+    },
 }
 
 
@@ -119,9 +161,13 @@ def tlc_jar() -> Path:
 
 
 def java_binary(given: str | None) -> str:
+    java_exe = "java.exe" if os.name == "nt" else "java"
+    java_home = os.environ.get("JAVA_HOME")
     candidates = [given] if given else [
         shutil.which("java"),
-        os.path.join(os.environ["JAVA_HOME"], "bin", "java") if os.environ.get("JAVA_HOME") else None,
+        os.path.join(java_home, "bin", java_exe) if java_home else None,
+        os.path.join(java_home, "bin", "java") if java_home else None,
+        os.path.expanduser(r"~\scoop\apps\temurin21-jdk\current\bin\java.exe") if os.name == "nt" else None,
         "/opt/homebrew/opt/openjdk/bin/java",
         "/usr/local/opt/openjdk/bin/java",
     ]

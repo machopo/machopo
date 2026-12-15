@@ -155,9 +155,13 @@ def tlc_jar() -> Path:
 
 
 def java_binary(given: str | None) -> str:
+    java_exe = "java.exe" if os.name == "nt" else "java"
+    java_home = os.environ.get("JAVA_HOME")
     candidates = [given] if given else [
         shutil.which("java"),
-        os.path.join(os.environ["JAVA_HOME"], "bin", "java") if os.environ.get("JAVA_HOME") else None,
+        os.path.join(java_home, "bin", java_exe) if java_home else None,
+        os.path.join(java_home, "bin", "java") if java_home else None,
+        os.path.expanduser(r"~\scoop\apps\temurin21-jdk\current\bin\java.exe") if os.name == "nt" else None,
         "/opt/homebrew/opt/openjdk/bin/java",
         "/usr/local/opt/openjdk/bin/java",
     ]

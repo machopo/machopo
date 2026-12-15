@@ -1,0 +1,7 @@
+# As random-actions-1, from a seed `--explore` found: a cross-site frame
+# swapped back into the page's renderer receives a second same-process
+# navigation while the reused speculative host has its first commit still
+# in flight.
+page = "random-actions.html"
+seed = 2883829463
+files_limit = 1024

@@ -90,6 +90,18 @@ pub enum WebSocketHostRequest {
     /// without waiting for a peer close frame (e.g. document unload or worker
     /// termination).
     Abort { socket_id: u64 },
+    /// Acknowledges that the thread identified by `worker` (`None` for the
+    /// renderer main thread) has processed every browser-originated `Closed`
+    /// notification up through `epoch`, allowing the browser to reclaim retired
+    /// socket IDs from that thread's retirement barrier.
+    AckEpoch {
+        worker: Option<WorkerToken>,
+        epoch: u64,
+    },
+    /// Sent by a worker thread as its final WebSocket message after draining
+    /// `Abort`s on exit so the browser can reclaim all retired socket IDs
+    /// belonging to that worker.
+    WorkerDone { worker: WorkerToken },
 }
 
 /// Browser-to-renderer WebSocket lifecycle notification or inbound payload
@@ -131,7 +143,8 @@ pub enum WebSocketClientEvent {
     },
     /// Terminal notification for `socket_id`. When `failed` is `true`, the
     /// renderer transitions `readyState` to `CLOSED`, dispatches `error`, and
-    /// then dispatches `close`.
+    /// then dispatches `close`. `retire_epoch` is the per-thread monotonic
+    /// retirement barrier epoch (`0` when no retirement barrier applies).
     /// @boundary size=legacy-unbounded; auth=browser->renderer
     Closed {
         socket_id: u64,
@@ -140,6 +153,7 @@ pub enum WebSocketClientEvent {
         code: u16,
         #[wire_len(legacy_unbounded)]
         reason: String,
+        retire_epoch: u64,
     },
 }
 

@@ -10,10 +10,3 @@ seed = 1
 # Frames, workers and sockets made and ended by the hundred cost the
 # browser some files (Chrome has 740 to 790 more open here).
 files_limit = 1024
-
-# A frame navigated to the other site and removed while it moves: the
-# browser no longer knows the frame the detach names (the same as
-# frame-churn), here a little past step 1100.
-[expected]
-result = ["renderer-gone:page:killed:DetachUnknownFrame", "not-done"]
-limitation = "隔離"

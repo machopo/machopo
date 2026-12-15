@@ -41,6 +41,7 @@ mod cross_origin_opener_policy;
 mod debug_urls;
 mod dom_storage;
 mod font_data_service;
+mod frame_lifecycle;
 mod frame_tree;
 mod fullscreen;
 mod gpu_memory;

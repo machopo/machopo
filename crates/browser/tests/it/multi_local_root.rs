@@ -923,7 +923,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
     assert_eq!(viz.color(sink_b), Some([0, 0, 255, 255]));
 
     // Destroy root_b while keeping the shared PageToken and root_a alive.
-    host.destroy_local_root(root_b, None);
+    host.destroy_local_root(root_b, None, 0);
     let _ = viz.tx.send(VizMsg::InvalidateFrameSinkId(sink_b));
 
     let frames_before = viz.frames(sink_a);

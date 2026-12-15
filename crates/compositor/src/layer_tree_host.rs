@@ -121,6 +121,8 @@ pub struct LayerTreeHost<P> {
     /// Document canvas background color reported in
     /// `CompositorFrameMetadata::gutter_color` for Viz gutter fills.
     gutter_color: Color,
+    /// Monotonic embed-revocation barrier echoed in `CompositorFrameMetadata`.
+    embed_epoch: u64,
     local_surface_id: LocalSurfaceId,
     /// Which document the layers show (the renderer's navigation id). The
     /// impl side tags what it hands back with the document of the frame it
@@ -150,6 +152,7 @@ impl<P> LayerTreeHost<P> {
             device_scale_factor: 1.0,
             background_color: Color::WHITE,
             gutter_color: Color::TRANSPARENT,
+            embed_epoch: 0,
             local_surface_id: LocalSurfaceId::default(),
             document_id: DocumentId::default(),
             root_scroll_offset: PointF::new(0.0, 0.0),
@@ -261,6 +264,15 @@ impl<P> LayerTreeHost<P> {
         }
     }
 
+    /// Advances the monotonic embed-revocation barrier echoed in
+    /// [`CompositorFrameMetadata::embed_epoch`].
+    pub fn set_embed_epoch(&mut self, epoch: u64) {
+        if epoch > self.embed_epoch {
+            self.embed_epoch = epoch;
+            self.set_needs_commit();
+        }
+    }
+
     pub fn set_needs_commit(&mut self) {
         self.needs_commit = true;
     }
@@ -290,6 +302,7 @@ impl<P> LayerTreeHost<P> {
             device_scale_factor: self.device_scale_factor,
             background_color: self.background_color,
             gutter_color: self.gutter_color,
+            embed_epoch: self.embed_epoch,
             local_surface_id: self.local_surface_id,
             document_id: self.document_id,
             root_scroll_offset: self.root_scroll_offset,

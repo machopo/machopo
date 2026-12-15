@@ -1495,6 +1495,7 @@ impl RendererSender {
             RendererMsg::DestroyLocalRoot {
                 local_root: root,
                 swap,
+                retire_epoch,
             } => {
                 // Unblock any sync call waiting on this local root and any
                 // DevTools pause held by its sessions, without disturbing
@@ -1514,6 +1515,7 @@ impl RendererSender {
                         msg: Box::new(RendererMsg::DestroyLocalRoot {
                             local_root: root,
                             swap,
+                            retire_epoch,
                         }),
                     },
                     false,
@@ -2493,6 +2495,7 @@ mod tests {
                                 RendererMsg::DestroyLocalRoot {
                                     local_root: root_a,
                                     swap: None,
+                                    retire_epoch: 0,
                                 },
                             )
                             .unwrap();

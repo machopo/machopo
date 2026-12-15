@@ -231,32 +231,39 @@ impl BadMessageReason {
     /// variant without classifying it here fails to compile.
     pub const fn sender_guard(self) -> BadMessageGuard {
         match self {
-            Self::FrameParentUnknown => BadMessageGuard::LegacyPending {
-                note: "interleaving when parent frame is swapped out cross-process",
+            Self::FrameParentUnknown => BadMessageGuard::SenderChecked {
+                check: "renderer only sends DidCreateChildFrame from live local frames; FrameLifecycle retires child tokens created under retired or speculative parents until AckFrameLifecycleEpoch",
+                test: "crates/browser/src/frame_tree.rs; crates/browser/src/web_contents.rs; crates/protocol/tla/Frames.tla",
             },
             Self::FrameTokenInUse => BadMessageGuard::CompromisedOnly {
                 note: "renderer mints fresh 128-bit CSPRNG LocalFrameToken per child frame",
             },
-            Self::DetachUnknownFrame => BadMessageGuard::LegacyPending {
-                note: "interleaving when child frame is removed during cross-process navigation",
+            Self::DetachUnknownFrame => BadMessageGuard::SenderChecked {
+                check: "renderer only detaches live child tokens; resolve_owner_child_token resolves Current, same-parent Speculative, and retired Local/Remote tokens until AckFrameLifecycleEpoch",
+                test: "crates/browser/src/frame_tree.rs; crates/browser/src/web_contents.rs; crates/protocol/tla/Frames.tla",
             },
             Self::DetachMainFrame => BadMessageGuard::CompromisedOnly {
                 note: "renderer never sends DidDetachFrame for a main frame token",
             },
-            Self::NavigationOfUnknownFrame => BadMessageGuard::LegacyPending {
-                note: "interleaving when target frame is swapped out cross-process",
+            Self::NavigationOfUnknownFrame => BadMessageGuard::SenderChecked {
+                check: "renderer only navigates live local/remote tokens; BeginNavigation resolves Current, same-parent Speculative, and retired Local/Remote tokens until AckFrameLifecycleEpoch",
+                test: "crates/browser/src/frame_tree.rs; crates/browser/src/web_contents.rs; crates/protocol/tla/Frames.tla",
             },
-            Self::NavigationByUnknownFrame => BadMessageGuard::LegacyPending {
-                note: "interleaving when initiator frame is swapped out cross-process",
+            Self::NavigationByUnknownFrame => BadMessageGuard::SenderChecked {
+                check: "renderer only initiates navigations from live local frames; BeginNavigation, GoToEntryAtOffset, OpenUrl, and CreateNewWindow absorb Retired and Speculative frames until AckFrameLifecycleEpoch",
+                test: "crates/browser/src/frame_tree.rs; crates/browser/src/web_contents.rs",
             },
-            Self::CommitOfUnknownFrame => BadMessageGuard::LegacyPending {
-                note: "interleaving when frame is removed during cross-process navigation",
+            Self::CommitOfUnknownFrame => BadMessageGuard::SenderChecked {
+                check: "renderer only commits frames it owns; DidCommitNavigation accepts Current/Speculative and absorbs Retired tokens retired across swaps and subtree detaches until AckFrameLifecycleEpoch",
+                test: "crates/browser/src/frame_tree.rs; crates/browser/src/web_contents.rs; crates/protocol/tla/Frames.tla",
             },
-            Self::SameDocumentOfUnknownFrame => BadMessageGuard::LegacyPending {
-                note: "interleaving when frame is removed during cross-process navigation",
+            Self::SameDocumentOfUnknownFrame => BadMessageGuard::SenderChecked {
+                check: "renderer only commits same-document navigations on live local frames; DidCommitSameDocumentNavigation absorbs Retired and Speculative tokens until AckFrameLifecycleEpoch",
+                test: "crates/browser/src/web_contents.rs; crates/browser/src/frame_tree.rs",
             },
-            Self::DocumentOpenedInUnknownFrame => BadMessageGuard::LegacyPending {
-                note: "interleaving when frame is removed during cross-process navigation",
+            Self::DocumentOpenedInUnknownFrame => BadMessageGuard::SenderChecked {
+                check: "renderer only reports DidOpenDocumentInputStream for live local frames; browser absorbs Retired and Speculative tokens until AckFrameLifecycleEpoch",
+                test: "crates/browser/src/web_contents.rs; crates/browser/src/frame_tree.rs",
             },
             Self::DocumentOpenedAtAnotherOrigin => BadMessageGuard::LegacyPending {
                 note: "sender-side check audit and conforming-page regression test pending",
@@ -264,11 +271,13 @@ impl BadMessageReason {
             Self::SameDocumentToAnotherUrl => BadMessageGuard::LegacyPending {
                 note: "sender-side URL-rewrite check audit and regression test pending",
             },
-            Self::SrcdocOfUnknownFrame => BadMessageGuard::LegacyPending {
-                note: "interleaving when child frame is replaced without retired-token tracking",
+            Self::SrcdocOfUnknownFrame => BadMessageGuard::SenderChecked {
+                check: "renderer only sends DidChangeSrcDoc for live iframe child tokens; resolve_owner_child_token resolves Current, same-parent Speculative, and retired Local/Remote tokens until AckFrameLifecycleEpoch",
+                test: "crates/browser/src/frame_tree.rs; crates/browser/src/web_contents.rs; crates/protocol/tla/Frames.tla",
             },
-            Self::FramePolicyOfUnknownFrame => BadMessageGuard::LegacyPending {
-                note: "interleaving when child frame is replaced without retired-token tracking",
+            Self::FramePolicyOfUnknownFrame => BadMessageGuard::SenderChecked {
+                check: "renderer only sends DidChangeFramePolicy for live iframe child tokens; resolve_owner_child_token resolves Current, same-parent Speculative, and retired Local/Remote tokens until AckFrameLifecycleEpoch",
+                test: "crates/browser/src/frame_tree.rs; crates/browser/src/web_contents.rs; crates/protocol/tla/Frames.tla",
             },
             Self::InvalidFramePolicy => BadMessageGuard::SenderChecked {
                 check: "renderer builds WireContainerPolicy via WireContainerPolicy::from_site on site::permissions_policy::parse_allow_attribute output",
@@ -277,17 +286,21 @@ impl BadMessageReason {
             Self::NewTabOfSandboxedFrame => BadMessageGuard::LegacyPending {
                 note: "sender-side sandbox allow-popups check and regression test pending",
             },
-            Self::StateOfUnknownFrame => BadMessageGuard::LegacyPending {
-                note: "interleaving when frame is removed during cross-process navigation",
+            Self::StateOfUnknownFrame => BadMessageGuard::SenderChecked {
+                check: "renderer only sends DidChangeName/UpdateState for live local frames; DidChangeName accepts Current/Speculative and absorbs Retired, and UpdateState absorbs Retired/Speculative until AckFrameLifecycleEpoch",
+                test: "crates/browser/src/web_contents.rs; crates/browser/src/frame_tree.rs",
             },
-            Self::FocusUnknownFrame => BadMessageGuard::LegacyPending {
-                note: "interleaving when frame is replaced cross-process",
+            Self::FocusUnknownFrame => BadMessageGuard::SenderChecked {
+                check: "renderer only sends DidFocusFrame/FocusRemoteFrame/AdvanceFocusIntoRemote for live frames; browser absorbs Retired and Speculative local/remote tokens until AckFrameLifecycleEpoch",
+                test: "crates/browser/src/web_contents.rs; crates/browser/src/frame_tree.rs",
             },
-            Self::ReferrerPolicyOfUnknownFrame => BadMessageGuard::LegacyPending {
-                note: "interleaving when frame is removed during cross-process navigation",
+            Self::ReferrerPolicyOfUnknownFrame => BadMessageGuard::SenderChecked {
+                check: "renderer only sends DidUpdateReferrerPolicy for live local frames; browser absorbs Retired and Speculative tokens until AckFrameLifecycleEpoch",
+                test: "crates/browser/src/web_contents.rs; crates/browser/src/frame_tree.rs",
             },
-            Self::CommitOfNoNavigation => BadMessageGuard::LegacyPending {
-                note: "interleaving between concurrent cross-process navigation and commit",
+            Self::CommitOfNoNavigation => BadMessageGuard::SenderChecked {
+                check: "renderer only sends DidCommitNavigation for browser-issued CommitNavigation IDs or javascript: RENDERER_COMMIT on committed child frames (skipping uncommitted SwapRemoteToLocal locals), while retired hosts absorb stale commits",
+                test: "crates/browser/src/frame_tree.rs; crates/renderer/src/render_thread/documents.rs",
             },
             Self::CommitOfAnotherUrl => BadMessageGuard::LegacyPending {
                 note: "sender-side commit URL agreement audit and regression test pending",
@@ -307,8 +320,9 @@ impl BadMessageReason {
             Self::InvalidBlobRequest => BadMessageGuard::LegacyPending {
                 note: "sender-side multipart/inline blob part-count and size caps pending",
             },
-            Self::InvalidWebSocketRequest => BadMessageGuard::LegacyPending {
-                note: "sender-side URL cap and worker-termination interleaving tolerance pending",
+            Self::InvalidWebSocketRequest => BadMessageGuard::SenderChecked {
+                check: "renderer WebSocketManager enforces BoundedUrl, 256 KiB chunks, 64 MiB messages, 2 MiB flow windows, and RFC 6455 close rules; WebSocketHost retains retired socket IDs per thread in RetiredSet until AckEpoch or WorkerDone",
+                test: "crates/browser/src/websocket.rs; crates/browser/src/render_process_host.rs; crates/renderer/src/websocket.rs",
             },
             Self::InvalidEventSourceRequest => BadMessageGuard::LegacyPending {
                 note: "sender-side Last-Event-ID limit check and regression test pending",
@@ -350,8 +364,9 @@ impl BadMessageReason {
             Self::FontRequest => BadMessageGuard::LegacyPending {
                 note: "conforming-page regression test for font lookup limits pending",
             },
-            Self::FrameSink(_) => BadMessageGuard::LegacyPending {
-                note: "compositor render-pass limit and surface embedding lifecycle tolerance pending",
+            Self::FrameSink(_) => BadMessageGuard::SenderChecked {
+                check: "compositor culls off-screen groups and flattens overflow passes to stay within MAX_RENDER_PASSES; SinkAuth retains revoked embed grants in RetiredSet until CompositorFrameMetadata.embed_epoch acknowledges revocation",
+                test: "crates/compositor/src/layer_tree_host_impl.rs; crates/browser/src/render_process_host.rs; crates/protocol/tla/Retirement.tla",
             },
             Self::UnknownFrameSink => BadMessageGuard::LegacyPending {
                 note: "interleaving when frame sink is invalidated while frames are in flight",
@@ -528,36 +543,21 @@ mod tests {
         "BlobUrlOriginMismatch",
         "Channel",
         "CommitOfAnotherUrl",
-        "CommitOfNoNavigation",
-        "CommitOfUnknownFrame",
         "CookieUrlMismatch",
         "CookiesOfOpaqueOrigin",
-        "DetachUnknownFrame",
         "DevToolsSessionStateTooLarge",
         "DocumentOpenedAtAnotherOrigin",
-        "DocumentOpenedInUnknownFrame",
-        "FocusUnknownFrame",
         "FontRequest",
-        "FrameParentUnknown",
-        "FramePolicyOfUnknownFrame",
-        "FrameSink",
         "InitiatorMismatch",
         "InvalidBlobRequest",
         "InvalidBroadcastChannelRequest",
         "InvalidEventSourceRequest",
         "InvalidPortMessage",
         "InvalidPostData",
-        "InvalidWebSocketRequest",
-        "NavigationByUnknownFrame",
-        "NavigationOfUnknownFrame",
         "NewTabOfSandboxedFrame",
         "PostMessageInvalidSourceOrigin",
         "ProcessLockMismatch",
-        "ReferrerPolicyOfUnknownFrame",
-        "SameDocumentOfUnknownFrame",
         "SameDocumentToAnotherUrl",
-        "SrcdocOfUnknownFrame",
-        "StateOfUnknownFrame",
         "UnknownFrameSink",
         "UnknownLoader",
         "UnknownLocalRoot",

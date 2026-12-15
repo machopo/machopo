@@ -690,6 +690,13 @@ struct ThreadState {
         u64,
         Result<dom_api::WebDriverValue, dom_api::WebDriverScriptError>,
     )>,
+    /// Highest frame lifecycle retirement epoch received from the browser
+    /// (`SwapLocalToRemote`, `SwapRemoteToLocal`, `DeleteRemoteFrame`,
+    /// `DestroyLocalRoot`, `RetireFrameEpoch`).
+    pending_frame_lifecycle_epoch: u64,
+    /// Highest frame lifecycle retirement epoch already acknowledged via
+    /// `RendererHostMsg::AckFrameLifecycleEpoch`.
+    acked_frame_lifecycle_epoch: u64,
     /// Compositor thread handle once spawned by the first `CreateLocalRoot`.
     /// Kept last so every `FrameWidget` drops (posting `Shutdown(token)`)
     /// before `CompositorHandle` posts `Exit` and joins.
@@ -765,6 +772,13 @@ struct LocalRootWidget {
     network_agent: Rc<network_agent::NetworkAgent>,
     log_agent: Rc<log_agent::LogAgent>,
     root_frame: Option<dom_api::FrameId>,
+    /// Highest embed-revocation barrier received from the browser for this
+    /// local root, synced into `LayerTreeHost` on commit.
+    embed_epoch: u64,
+    /// Local child tokens installed via `SwapRemoteToLocal` whose initial
+    /// browser `CommitNavigation` has not committed yet, preventing unsolicited
+    /// `RENDERER_COMMIT` (`javascript:`) commits while the host is speculative.
+    uncommitted_swapped_locals: std::collections::HashSet<LocalFrameToken>,
 }
 
 #[cfg(test)]
@@ -1075,8 +1089,40 @@ impl RenderThread {
                 opened_roots,
                 deferred_popups: Vec::new(),
                 deferred_webdriver_results: Vec::new(),
+                pending_frame_lifecycle_epoch: 0,
+                acked_frame_lifecycle_epoch: 0,
                 compositor_handle: None,
             },
+        }
+    }
+
+    fn record_frame_lifecycle_epoch(&mut self, epoch: u64) {
+        const COALESCE_WATERMARK: u64 = 64;
+        if epoch > self.thread.pending_frame_lifecycle_epoch {
+            self.thread.pending_frame_lifecycle_epoch = epoch;
+            if self
+                .thread
+                .pending_frame_lifecycle_epoch
+                .saturating_sub(self.thread.acked_frame_lifecycle_epoch)
+                >= COALESCE_WATERMARK
+            {
+                self.flush_frame_lifecycle_epoch();
+            }
+        }
+    }
+
+    fn flush_frame_lifecycle_epoch(&mut self) {
+        if self.thread.pending_frame_lifecycle_epoch <= self.thread.acked_frame_lifecycle_epoch {
+            return;
+        }
+        let epoch = self.thread.pending_frame_lifecycle_epoch;
+        self.thread.acked_frame_lifecycle_epoch = epoch;
+        match self
+            .thread
+            .process_to_browser
+            .send(RendererHostMsg::AckFrameLifecycleEpoch(epoch))
+        {
+            Ok(()) | Err(_) => {}
         }
     }
 
@@ -1119,6 +1165,10 @@ impl RenderThread {
         loop {
             #[cfg(debug_assertions)]
             self.assert_no_dom_task_lost();
+            if !self.thread.scheduler.has_task(TaskQueues::ALL) {
+                self.thread.websockets.borrow_mut().flush_retire_epoch();
+                self.flush_frame_lifecycle_epoch();
+            }
             self.set_idle(true);
             let wait = self.until_idle();
             let task = self.thread.scheduler.next(TaskQueues::ALL, wait);
@@ -1150,6 +1200,8 @@ impl RenderThread {
                 }
             }
         }
+        self.thread.websockets.borrow_mut().flush_retire_epoch();
+        self.flush_frame_lifecycle_epoch();
         tracing::debug!("renderer main thread exiting");
     }
 
@@ -1823,6 +1875,8 @@ impl RenderThread {
             network_agent,
             log_agent,
             root_frame: None,
+            embed_epoch: 0,
+            uncommitted_swapped_locals: std::collections::HashSet::new(),
         });
 
         if self.engine.is_some() {
@@ -2071,6 +2125,8 @@ impl RenderThread {
                 network_agent: opened.network_agent,
                 log_agent: opened.log_agent,
                 root_frame: Some(root_frame),
+                embed_epoch: 0,
+                uncommitted_swapped_locals: std::collections::HashSet::new(),
             });
 
             if let Some(mut active) = self.active_root(opened.local_root) {
@@ -2337,10 +2393,26 @@ impl RenderThread {
         }
     }
 
+    fn advance_embed_epoch(&mut self, local_root: Option<LocalFrameToken>, embed_epoch: u64) {
+        let Some(token) = local_root else {
+            return;
+        };
+        let Some(root) = self.local_roots.iter_mut().find(|r| r.token == token) else {
+            return;
+        };
+        if embed_epoch > root.embed_epoch {
+            root.embed_epoch = embed_epoch;
+            if let Some(mut active) = self.active_root(token) {
+                active.request_main_frame();
+            }
+        }
+    }
+
     fn handle_child_frame_crashed(
         &mut self,
         local_root: Option<LocalFrameToken>,
         remote: RemoteFrameToken,
+        embed_epoch: u64,
     ) {
         if let Some(engine) = &mut self.engine {
             if engine.child_frame_crashed(remote)
@@ -2348,6 +2420,7 @@ impl RenderThread {
             {
                 active.request_main_frame();
             }
+            self.advance_embed_epoch(local_root, embed_epoch);
             return;
         }
         if let Some(pending) = self
@@ -2358,6 +2431,7 @@ impl RenderThread {
             pending.crashed = true;
             pending.surface_id = None;
         }
+        self.advance_embed_epoch(local_root, embed_epoch);
     }
 
     fn handle_set_remote_frame_surface(
@@ -2365,6 +2439,7 @@ impl RenderThread {
         local_root: Option<LocalFrameToken>,
         remote: RemoteFrameToken,
         surface_id: Option<protocol::viz::SurfaceId>,
+        embed_epoch: u64,
     ) {
         if let Some(engine) = &mut self.engine {
             if engine.set_remote_frame_surface(remote, surface_id)
@@ -2372,6 +2447,7 @@ impl RenderThread {
             {
                 active.request_main_frame();
             }
+            self.advance_embed_epoch(local_root, embed_epoch);
             return;
         }
         if let Some(pending) = self
@@ -2384,6 +2460,7 @@ impl RenderThread {
                 pending.crashed = false;
             }
         }
+        self.advance_embed_epoch(local_root, embed_epoch);
     }
 
     /// What the browser would have sent had the main thread's request `id`
@@ -2488,9 +2565,14 @@ impl RenderThread {
                     is_focused_frame,
                 );
             }
-            RendererMsg::DestroyLocalRoot { local_root, swap } => {
+            RendererMsg::DestroyLocalRoot {
+                local_root,
+                swap,
+                retire_epoch,
+            } => {
                 self.thread.workers.forget_local_root_loaders(local_root);
                 self.handle_destroy_local_root(local_root, swap.map(|swap| *swap));
+                self.record_frame_lifecycle_epoch(retire_epoch);
             }
             RendererMsg::CreateRemoteFrame {
                 page,
@@ -2517,23 +2599,34 @@ impl RenderThread {
                 frame,
                 remote,
                 replication,
+                retire_epoch,
             } => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
                     active.swap_local_to_remote(frame, remote, replication);
                 }
+                self.record_frame_lifecycle_epoch(retire_epoch);
             }
             RendererMsg::SwapRemoteToLocal {
                 remote,
                 new_local,
                 devtools_frame_token,
                 sandbox,
+                retire_epoch,
             } => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
                     active.swap_remote_to_local(remote, new_local, devtools_frame_token, sandbox);
                 }
+                self.record_frame_lifecycle_epoch(retire_epoch);
             }
-            RendererMsg::DeleteRemoteFrame { remote } => {
+            RendererMsg::DeleteRemoteFrame {
+                remote,
+                retire_epoch,
+            } => {
                 self.handle_delete_remote_frame(remote);
+                self.record_frame_lifecycle_epoch(retire_epoch);
+            }
+            RendererMsg::RetireFrameEpoch { retire_epoch } => {
+                self.record_frame_lifecycle_epoch(retire_epoch);
             }
             // The port bridge's, taken as they arrive (`RendererSender`):
             // none reaches the main thread.
@@ -2578,11 +2671,21 @@ impl RenderThread {
             } => {
                 self.handle_did_update_replication_state(remote, replication);
             }
-            RendererMsg::ChildFrameCrashed { remote } => {
-                self.handle_child_frame_crashed(local_root, remote);
+            RendererMsg::ChildFrameCrashed {
+                remote,
+                embed_epoch,
+            } => {
+                self.handle_child_frame_crashed(local_root, remote, embed_epoch);
             }
-            RendererMsg::SetRemoteFrameSurface { remote, surface_id } => {
-                self.handle_set_remote_frame_surface(local_root, remote, surface_id);
+            RendererMsg::SetRemoteFrameSurface {
+                remote,
+                surface_id,
+                embed_epoch,
+            } => {
+                self.handle_set_remote_frame_surface(local_root, remote, surface_id, embed_epoch);
+            }
+            RendererMsg::SetEmbedEpoch { embed_epoch } => {
+                self.advance_embed_epoch(local_root, embed_epoch);
             }
             // A window is posted to once its document is here: there is an
             // engine by then.
@@ -5666,6 +5769,7 @@ mod tests {
             None,
             RendererMsg::ChildFrameCrashed {
                 remote: parent_remote,
+                embed_epoch: 0,
             },
         ));
         assert!(thread.handle_message(
@@ -5685,6 +5789,7 @@ mod tests {
             None,
             RendererMsg::DeleteRemoteFrame {
                 remote: dropped_remote,
+                retire_epoch: 0,
             },
         ));
         assert!(thread.engine.is_none());
@@ -5825,6 +5930,7 @@ mod tests {
                 replication: FrameReplicationState {
                     name: protocol::bounded_frame_name("swapped"),
                 },
+                retire_epoch: 1,
             },
         ));
         assert!(thread.handle_message(
@@ -5840,6 +5946,7 @@ mod tests {
             Some(sub_local),
             RendererMsg::ChildFrameCrashed {
                 remote: child_remote,
+                embed_epoch: 0,
             },
         ));
         assert!(thread.handle_message(
@@ -5849,12 +5956,14 @@ mod tests {
                 new_local: restored_local,
                 devtools_frame_token: DevToolsFrameToken(restored_local.0),
                 sandbox: protocol::sandbox::SandboxFlags::SCRIPTS,
+                retire_epoch: 2,
             },
         ));
         assert!(thread.handle_message(
             None,
             RendererMsg::DeleteRemoteFrame {
                 remote: parent_remote,
+                retire_epoch: 3,
             },
         ));
         assert!(thread.handle_message(
@@ -5862,8 +5971,16 @@ mod tests {
             RendererMsg::DestroyLocalRoot {
                 local_root: sub_local,
                 swap: None,
+                retire_epoch: 4,
             },
         ));
+        thread.flush_frame_lifecycle_epoch();
+        let acked: Vec<_> = from_renderer.try_iter().collect();
+        assert!(
+            acked.iter().any(|r| r.local_root.is_none()
+                && matches!(r.msg, RendererHostMsg::AckFrameLifecycleEpoch(4))),
+            "expected coalesced AckFrameLifecycleEpoch(4): {acked:?}"
+        );
 
         let live_events = take_stub_events(&mut thread);
         assert!(live_events.contains(&format!(
@@ -6363,6 +6480,7 @@ mod tests {
             RendererMsg::SetRemoteFrameSurface {
                 remote,
                 surface_id: Some(surface),
+                embed_epoch: 0,
             },
         );
         assert_eq!(thread.pending_remote_frames.len(), 1);
@@ -6411,6 +6529,7 @@ mod tests {
             RendererMsg::SetRemoteFrameSurface {
                 remote,
                 surface_id: None,
+                embed_epoch: 0,
             },
         );
         let after = thread.local_roots[0]
@@ -6565,6 +6684,7 @@ mod tests {
             RendererMsg::DestroyLocalRoot {
                 local_root: root_a2,
                 swap: None,
+                retire_epoch: 0,
             },
         ));
         assert!(thread.handle_message(
@@ -6572,6 +6692,7 @@ mod tests {
             RendererMsg::DestroyLocalRoot {
                 local_root: root_a1,
                 swap: None,
+                retire_epoch: 0,
             },
         ));
         shutdown_test_thread(thread);

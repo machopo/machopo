@@ -8,15 +8,15 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 75 | 45 | 26 |
+| `RendererMsg` | Browser -> Renderer | 77 | 45 | 26 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 91 | 56 | 24 |
+| `RendererHostMsg` | Renderer -> Browser | 92 | 56 | 24 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 7 |
 | `BlobHostRequest` | Renderer -> Browser (Blob) | 4 | 3 | 2 |
 | `BlobClientEvent` | Browser -> Renderer (Blob) | 2 | 2 | 1 |
-| `WebSocketHostRequest` | Renderer -> Browser (WebSocket) | 5 | 3 | 3 |
+| `WebSocketHostRequest` | Renderer -> Browser (WebSocket) | 7 | 3 | 3 |
 | `WebSocketClientEvent` | Browser -> Renderer (WebSocket) | 5 | 4 | 4 |
 | `BroadcastChannelHostRequest` | Renderer -> Browser (BroadcastChannel) | 3 | 2 | 2 |
 | `BroadcastChannelEvent` | Browser -> Renderer (BroadcastChannel) | 2 | 1 | 1 |
@@ -40,12 +40,14 @@
 | `UpdateOpener` | `fixed` | — | — | — |
 | `RemoteMainFrameState` | `fixed` | — | — | — |
 | `DeleteRemoteFrame` | `fixed` | — | — | — |
+| `RetireFrameEpoch` | `fixed` | — | — | — |
 | `DidUpdateReplicationState` | `bounded(64KiB)` | — | renderer-proxy | browser->renderer |
 | `ChildFrameCrashed` | `fixed` | — | — | — |
 | `PostMessageEvent` | `legacy-unbounded` | — | — | browser->renderer |
 | `RemoteFrameLoading` | `fixed` | — | — | — |
 | `DispatchLoadEventForFrameOwner` | `fixed` | — | — | — |
 | `SetRemoteFrameSurface` | `fixed` | — | — | — |
+| `SetEmbedEpoch` | `fixed` | — | — | — |
 | `CommitNavigation` | `legacy-unbounded+pipe` | RendererHostMsg::DidCommitNavigation | — | browser->renderer |
 | `NavigationLoadCompleted` | `legacy-unbounded` | — | — | browser->renderer |
 | `NavigationDropped` | `fixed` | — | — | — |
@@ -127,6 +129,7 @@
 | `DidOpenDocumentInputStream` | `bounded(2MiB)` | — | session-history | frame-owner |
 | `SameDocumentNavigationFailed` | `fixed` | — | — | — |
 | `GoToEntryAtOffset` | `fixed` | — | — | — |
+| `AckFrameLifecycleEpoch` | `fixed` | — | — | — |
 | `NavigationCancellationWindowEnded` | `legacy-unbounded` | — | — | renderer-scope |
 | `ExportPort` | `fixed` | — | — | — |
 | `PostPortMessage` | `legacy-unbounded` | — | port-router | port-owner |
@@ -292,6 +295,8 @@
 | `Close` | `legacy-unbounded` | — | ws-conn | renderer-scope |
 | `AddReceiveQuota` | `fixed` | — | — | — |
 | `Abort` | `fixed` | — | — | — |
+| `AckEpoch` | `fixed` | — | — | — |
+| `WorkerDone` | `fixed` | — | — | — |
 
 ## `WebSocketClientEvent`（Browser -> Renderer (WebSocket)）
 

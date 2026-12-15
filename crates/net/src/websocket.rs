@@ -395,14 +395,15 @@ pub(crate) fn emit_closed(
     code: u16,
     reason: String,
 ) {
-    flow.terminated.store(true, Ordering::Release);
     on_event.event(WebSocketClientEvent::Closed {
         socket_id,
         failed,
         was_clean,
         code,
         reason,
+        retire_epoch: 0,
     });
+    flow.terminated.store(true, Ordering::Release);
 }
 
 fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {

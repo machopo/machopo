@@ -1028,6 +1028,14 @@ impl ActiveRoot<'_> {
             .filter(|frame| self.child_parent(*frame).is_none())
             .collect();
         self.root.render_frames.remove(&gone);
+        if !self.root.uncommitted_swapped_locals.is_empty() {
+            let pending = std::mem::take(&mut self.root.uncommitted_swapped_locals);
+            for token in pending {
+                if self.child_of_token(token).is_some() {
+                    self.root.uncommitted_swapped_locals.insert(token);
+                }
+            }
+        }
         // Their iframes, which changed the DOM, asked for the frame that
         // shows them made or gone.
         self.cancel_fetches_of_gone_documents();
@@ -1049,6 +1057,7 @@ impl ActiveRoot<'_> {
         else {
             return;
         };
+        self.root.uncommitted_swapped_locals.remove(&frame);
         self.thread.blob_urls.revoke_frame(old_frame);
         self.root.render_frames.remove(&[old_frame]);
         self.forget_gone_frames();
@@ -1073,6 +1082,7 @@ impl ActiveRoot<'_> {
         }) else {
             return;
         };
+        self.root.uncommitted_swapped_locals.insert(new_local);
         self.forget_remote_frame(remote);
         self.root.frames_changed = true;
         self.request_main_frame();
@@ -1590,6 +1600,9 @@ impl ActiveRoot<'_> {
     /// response came (Chrome's goes through a navigation request too).
     /// Nothing if a navigation took its place since, or the frame went.
     pub(super) fn run_child_commit(&mut self, token: LocalFrameToken) {
+        if self.root.uncommitted_swapped_locals.contains(&token) {
+            return;
+        }
         let Some(frame) = self.child_of_token(token) else {
             return;
         };
@@ -1648,6 +1661,11 @@ impl ActiveRoot<'_> {
         navigation: Option<ChildCommit<'_>>,
     ) {
         let _span = trace_event::info_event!("commit_child", %url, %mime_type);
+        if navigation.is_some()
+            && let Some(token) = self.child_token(frame)
+        {
+            self.root.uncommitted_swapped_locals.remove(&token);
+        }
         let Some((parent, owner)) = self.child_parent(frame) else {
             return;
         };
@@ -2842,6 +2860,7 @@ impl ActiveRoot<'_> {
         host.set_root_scroll_origin(gfx::PointF::new(0.0, 0.0));
         host.set_document_id(view.document_id());
         host.set_viewport_scroll_node(None);
+        host.set_embed_epoch(self.root.embed_epoch);
         let promises = std::mem::take(&mut widget.pending_input_acks);
         let _span = trace_event::trace_event!("RenderWidgetHostImpl::ClearDisplayedGraphics");
         widget.layer_tree_host.commit(promises);
@@ -4111,6 +4130,8 @@ impl ActiveRoot<'_> {
         // The transitions and CSS animations this frame's style started,
         // which it shows at their start, start at its time.
         self.start_pending_animations();
+        let embed_epoch = self.root.embed_epoch;
+        self.widget().layer_tree_host.set_embed_epoch(embed_epoch);
         trace_event::in_scope(
             trace_event::trace_event!("ProxyMain::BeginMainFrame::commit"),
             || self.widget().layer_tree_host.commit(promises),

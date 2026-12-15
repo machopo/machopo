@@ -1,21 +1,7 @@
 # As random-actions-1, from a seed `--explore` found: near step 160 the
 # page navigates a frame of the other site to about:blank, which moves it
-# back into the page's renderer, and a task later navigates it again; the
-# browser doesn't know the frame the second names yet.
+# back into the page's renderer, and a task later navigates it again while
+# the swapped-in local frame is still speculative.
 page = "random-actions.html"
 seed = 2272246602
 files_limit = 1024
-
-[expected]
-result = ["renderer-gone:page:killed:SrcdocOfUnknownFrame", "not-done"]
-limitation = "隔離"
-
-# Interleaving depends on IPC/process timing (1 of 4 runs hit
-# SrcdocOfUnknownFrame and 3 of 4 passed on Windows ci build, 2026-12-14).
-[expected.win]
-result = [
-    ["renderer-gone:page:killed:SrcdocOfUnknownFrame", "not-done"],
-    [],
-]
-intermittent = """whether the swap back to local and the following navigation cross in
-flight on Windows (1 SrcdocOfUnknownFrame and 3 passes of 4 runs, 2026-12-14)"""

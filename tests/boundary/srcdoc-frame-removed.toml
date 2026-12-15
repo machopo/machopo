@@ -1,12 +1,5 @@
 # A frame of the other site given a `srcdoc`, which brings it back to the
-# page's process, then removed, a thousand times: removed while it moves,
-# the browser no longer knows the frame the page's message names.
+# page's process, then removed, a thousand times: removals crossing the
+# swap or landing during the speculative commit window detach cleanly
+# without triggering a bad message.
 page = "srcdoc-frame-removed.html"
-
-[expected]
-result = [
-    ["renderer-gone:page:killed:DetachUnknownFrame", "page:frames of the other site given a srcdoc, then removed", "not-done"],
-    [],
-]
-intermittent = "Whether the page's removing a frame crosses its move on the way: 3 of 4 runs."
-limitation = "隔離"

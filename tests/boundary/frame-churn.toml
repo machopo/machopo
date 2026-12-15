@@ -1,26 +1,5 @@
 # Ten seconds of frames of both sites made, navigated, renamed, messaged
-# and removed at random, while half of them navigate themselves: messages
-# about a frame cross on the way, and the browser no longer knows the frame
-# one names when it gets it, and takes it for a bad message.
+# and removed at random, while half of them navigate themselves: in-flight
+# frame operations crossing swaps or detaches are resolved or absorbed by
+# the per-renderer frame retirement barrier until acknowledged.
 page = "frame-churn.html"
-
-[expected]
-result = [
-    ["renderer-gone:page:killed:DetachUnknownFrame", "not-done"],
-    ["renderer-gone:page:killed:SrcdocOfUnknownFrame", "not-done"],
-]
-intermittent = """which crossing comes first in the run's random page: a frame removed as
-it moves, or one its parent navigates as it moves back (4 and 3 of 7 runs
-on the ci build, 2026-12-13)"""
-limitation = "隔離"
-
-# Named-pipe and process scheduling timing on Windows rarely hits the
-# in-flight crossing window (4 of 4 passes on the ci build, 2026-12-14).
-[expected.win]
-result = [
-    ["renderer-gone:page:killed:DetachUnknownFrame", "not-done"],
-    ["renderer-gone:page:killed:SrcdocOfUnknownFrame", "not-done"],
-    [],
-]
-intermittent = """whether an in-flight detach or srcdoc crosses a frame swap on Windows
-(4 of 4 runs passed on the ci build, 2026-12-14)"""

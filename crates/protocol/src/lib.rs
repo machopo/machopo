@@ -69,6 +69,7 @@ pub mod prescan;
 mod relay_buffer;
 pub mod renderer;
 pub mod request;
+pub mod retirement;
 pub mod sandbox;
 pub mod viz;
 pub mod webdriver;

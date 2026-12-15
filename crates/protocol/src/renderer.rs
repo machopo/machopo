@@ -778,6 +778,9 @@ pub enum RendererMsg {
     DestroyLocalRoot {
         local_root: crate::LocalFrameToken,
         swap: Option<Box<RemoteMainFrame>>,
+        /// Per-renderer monotonic frame lifecycle retirement epoch (`0` when no
+        /// retirement barrier applies).
+        retire_epoch: u64,
     },
     /// Creates a remote frame proxy in this renderer process for a frame
     /// whose active document lives in another process (Chromium's
@@ -811,6 +814,8 @@ pub enum RendererMsg {
         frame: crate::LocalFrameToken,
         remote: crate::RemoteFrameToken,
         replication: FrameReplicationState,
+        /// Per-renderer monotonic frame lifecycle retirement epoch.
+        retire_epoch: u64,
     },
     /// Replaces a remote frame proxy attached to an `<iframe>` in this local
     /// root with a fresh local child frame (`new_local`), followed
@@ -821,6 +826,8 @@ pub enum RendererMsg {
         new_local: crate::LocalFrameToken,
         devtools_frame_token: crate::DevToolsFrameToken,
         sandbox: crate::sandbox::SandboxFlags,
+        /// Per-renderer monotonic frame lifecycle retirement epoch.
+        retire_epoch: u64,
     },
     /// A message for the port whose end here is `to`, from the port it is
     /// entangled with in another process: the port router's. The ports it
@@ -883,7 +890,18 @@ pub enum RendererMsg {
     /// Removes a remote frame proxy from this renderer process when the
     /// frame is detached or this process no longer needs the proxy.
     /// Process-level (`local_root: None`).
-    DeleteRemoteFrame { remote: crate::RemoteFrameToken },
+    DeleteRemoteFrame {
+        remote: crate::RemoteFrameToken,
+        /// Per-renderer monotonic frame lifecycle retirement epoch (`0` when no
+        /// retirement barrier applies).
+        retire_epoch: u64,
+    },
+    /// Advances the renderer's frame lifecycle retirement epoch barrier when a
+    /// browser-side frame token retirement (such as detaching a subtree or
+    /// absorbing a `DidCreateChildFrame` under a retired parent) does not carry
+    /// a dedicated swap or proxy deletion message. Process-level
+    /// (`local_root: None`).
+    RetireFrameEpoch { retire_epoch: u64 },
     /// Updates the replicated state (`name`, `origin`, `sandbox`) of a
     /// remote frame proxy in this renderer process (Chromium's `RemoteFrame`
     /// replication updates); also clears any crashed flag on the proxy when
@@ -895,8 +913,13 @@ pub enum RendererMsg {
     },
     /// Tells the parent process that the out-of-process child frame
     /// represented by `remote` has crashed (Chromium's
-    /// `RemoteFrame::ChildProcessGone`). Routed to the parent's `local_root`.
-    ChildFrameCrashed { remote: crate::RemoteFrameToken },
+    /// `RemoteFrame::ChildProcessGone`). `embed_epoch` is the parent sink's
+    /// latest embed-revocation barrier to echo back in the next committed
+    /// `CompositorFrameMetadata`. Routed to the parent's `local_root`.
+    ChildFrameCrashed {
+        remote: crate::RemoteFrameToken,
+        embed_epoch: u64,
+    },
     /// A `postMessage` from a window of another process, for frame
     /// `target`'s window (Chromium's `LocalFrame::PostMessageEvent`):
     /// `source` is the poster's frame's proxy in this renderer process
@@ -935,12 +958,19 @@ pub enum RendererMsg {
     DispatchLoadEventForFrameOwner { remote: crate::RemoteFrameToken },
     /// Tells the parent process which Viz [`SurfaceId`] (including its 128-bit
     /// `EmbedToken`) represents the out-of-process child frame `remote`
-    /// (`None` clears the embedded surface without marking the frame crashed).
+    /// (`None` clears the embedded surface without marking the frame crashed),
+    /// carrying the parent sink's latest `embed_epoch` revocation barrier.
     /// Routed to the parent's `local_root`.
     SetRemoteFrameSurface {
         remote: crate::RemoteFrameToken,
         surface_id: Option<SurfaceId>,
+        embed_epoch: u64,
     },
+    /// Advances a parent local root's embed-revocation barrier `embed_epoch`
+    /// after an embedded child sink was detached or swapped back to local, so
+    /// the next committed `CompositorFrame` reclaims the retired grant in
+    /// `SinkAuth`. Routed to the parent's `local_root`.
+    SetEmbedEpoch { embed_epoch: u64 },
     /// `CommitNavigation`: the browser has the response's head and the
     /// start of its body, and frame `frame` should show it.
     /// @boundary size=legacy-unbounded+pipe; reply=RendererHostMsg::DidCommitNavigation; auth=browser->renderer
@@ -1960,6 +1990,12 @@ pub enum RendererHostMsg {
         /// (`Sec-Fetch-User`).
         has_user_activation: bool,
     },
+    /// Coalesced acknowledgment that the renderer main thread has processed
+    /// every browser-to-renderer frame lifecycle retirement (`SwapLocalToRemote`,
+    /// `SwapRemoteToLocal`, `DeleteRemoteFrame`, `DestroyLocalRoot`,
+    /// `RetireFrameEpoch`) up through the given monotonic epoch. Process-level
+    /// (`local_root: None`), delivered to every tab sharing this renderer.
+    AckFrameLifecycleEpoch(u64),
     /// `NavigationClient`'s `NotifyNavigationCancellationWindowEnded`: the
     /// task that asked for the renderer's navigations `ids`
     /// (`BeginNavigation`'s) is over, and what it asked of the browser
@@ -2785,6 +2821,7 @@ impl RendererHostMsg {
                 | Self::RendererGone
                 | Self::RequestFailed { .. }
                 | Self::NavigationCancellationWindowEnded { .. }
+                | Self::AckFrameLifecycleEpoch(_)
                 | Self::RevokeBlobUrl { .. }
                 | Self::SharedWorkerStarted { .. }
                 | Self::SharedWorkerScriptFailed { .. }

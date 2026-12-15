@@ -492,6 +492,10 @@ pub struct CompositorFrameMetadata {
     /// before forcing activation (`0` activates immediately; default
     /// [`DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES`]).
     pub deadline_in_frames: u32,
+    /// Monotonic embed-revocation ack barrier echoed back to the browser's
+    /// `SinkAuth` so retired `(child_sink, embed_token)` grants are reclaimed
+    /// only after the compositor activates a frame that no longer embeds them.
+    pub embed_epoch: u64,
 }
 
 impl Default for CompositorFrameMetadata {
@@ -503,6 +507,7 @@ impl Default for CompositorFrameMetadata {
             gutter_color: Color::TRANSPARENT,
             activation_dependencies: Vec::new(),
             deadline_in_frames: 0,
+            embed_epoch: 0,
         }
     }
 }

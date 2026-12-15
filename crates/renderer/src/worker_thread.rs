@@ -1846,7 +1846,11 @@ fn run(thread: WorkerThread) {
         &mut begin_frame_sub,
     );
     engine.abort_all_websockets();
-    websockets.borrow_mut().abort_all();
+    {
+        let mut ws = websockets.borrow_mut();
+        ws.abort_all();
+        ws.finish_worker();
+    }
     engine.abort_all_event_sources();
     event_sources.borrow_mut().abort_all();
     engine.abort_all_broadcast_channels();
@@ -2130,6 +2134,12 @@ fn run_shared(thread: SharedWorkerThread) {
     if ran == Some(true) {
         if closing.get() {
             tasks.close();
+            engine.abort_all_websockets();
+            {
+                let mut ws = websockets.borrow_mut();
+                ws.abort_all();
+                ws.finish_worker();
+            }
             workers.terminate_all();
             scheduler.remove_worker_route(worker_token);
             start.tell(
@@ -2167,7 +2177,11 @@ fn run_shared(thread: SharedWorkerThread) {
         &mut no_begin_frame,
     );
     engine.abort_all_websockets();
-    websockets.borrow_mut().abort_all();
+    {
+        let mut ws = websockets.borrow_mut();
+        ws.abort_all();
+        ws.finish_worker();
+    }
     engine.abort_all_event_sources();
     event_sources.borrow_mut().abort_all();
     engine.abort_all_broadcast_channels();
@@ -2494,6 +2508,9 @@ fn run_worker_loop(
             tasks.has_task(|_| true) || !engine.has_dom_task_due_for(5.0),
             "a task of the worker's DOM is due with nothing in its scheduler to run it"
         );
+        if !tasks.has_task(wanted) {
+            websockets.borrow_mut().flush_retire_epoch();
+        }
         let Some(task) = tasks.next(wanted, None) else {
             continue;
         };

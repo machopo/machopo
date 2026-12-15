@@ -98,7 +98,10 @@ fn retired_frame_token_fullscreen_messages_are_ignored_not_bad_messages() {
     assert_eq!(tab.contents.frame_tree().renderer_id(child), Some(r_a));
 
     // Navigate the child frame cross-site so `old_local_child` becomes retired
-    // in Process A via `SwapLocalToRemote`.
+    // in Process A via `SwapLocalToRemote`. Hold lifecycle acks so the late
+    // fullscreen IPCs arrive within the pre-ack in-flight window.
+    let prev_ack = tab.acked_lifecycle_epoch(r_a);
+    tab.set_hold_lifecycle_acks(true);
     tab.eval_main(&format!(
         "document.querySelector('[name=child]').src = '{cross_url}'; 0"
     ));
@@ -135,6 +138,23 @@ fn retired_frame_token_fullscreen_messages_are_ignored_not_bad_messages() {
         "retired token must not trigger bad message"
     );
     assert!(!tab.contents.is_fullscreen());
+
+    // Once Process A acknowledges the retirement epoch, `old_local_child` is
+    // reclaimed and a subsequent fullscreen message naming it must terminate Process A.
+    tab.flush_lifecycle_acks();
+    tab.wait_for(|tab| tab.acked_lifecycle_epoch(r_a) > prev_ack);
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        r_a,
+        &RendererHostMsg::RequestFullscreen {
+            request_id: 3,
+            frame: old_local_child,
+        },
+    );
+    assert!(
+        tab.contents.is_crashed(),
+        "reusing a retired token after its epoch ack must terminate the renderer"
+    );
     tab.contents.shutdown(&mut tab.hosts);
 }
 
