@@ -1,7 +1,7 @@
 # RFC 0211：送不出去的要有結果
 
 - 開始日期：2026-12-14
-- 狀態：👍 已接受：2026-12-14
+- 狀態：✅ 已完成：2026-12-15（驗收和做過的檢查在 [`progress.md`](progress.md)）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 A1（`roadmap.md` 的「軌道 A：把結果做對（不改資料怎麼走）」）；依賴 K1（[RFC 0204](../0204-process-boundary-checks/README.md)），驗收用 K2（[RFC 0205](../0205-boundary-stress-suite/README.md)）的壓力測試
 - 細節：[`details.md`](details.md)（今天的程式的盤點，和 Chromium、Firefox、WebKit 的做法）
 
@@ -35,7 +35,7 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
 - 讓太大的內容**成功**（Chromium 做得到的那些）：不走串流的載入改走 data pipe 是 B1，renderer 送給 Browser 的大內容是 B2，renderer 之間的是 B4，給 Viz 的像素是 B5。這份只讓它們有結果（失敗），不讓 renderer 因此被結束的也是 B 軌道。
 - 沒有回答的通知被拒時怎麼辦：A2、A4 和 B 軌道讓它們在送之前就不超過上限；這份讓被拒看得到，不逐一修。
 - Browser 裡不跨 process 的等待：GPU 卡在 present 時的 swap ack、結束時 join Viz。它們不是 renderer 造成的，寫進 `docs/limitations.md`。
-- 其他子系統（port router、WebSocket、`BroadcastChannel`、DOM storage、Viz 的 shared image）搬進預算表：它們今天各有上限，之後改到它們的子 RFC（B4、B5、C2）再搬。
+- 其他子系統（port router、WebSocket、`BroadcastChannel`、DOM storage、Viz 的 shared image）搬進預算表：它們各有自己的上限，之後改到它們的子 RFC（B4、B5、C2）再搬。
 - 視窗裡「網頁沒有回應」的對話框：「沒有回應」先只記 log 和 automation 的事件。
 - 晚到的回答以外的「跟著主人結束」：A3。
 
@@ -63,49 +63,55 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
 
 - `ipc`：`Placing::pipe` 不再用 `.ok()?` 吞掉 `PipeOpened` 的 `Gone`，通道已關時照實回 `Gone`。
 - `protocol`：`send_over(_in_lane)` 回傳 `Result<(), SendError>`，`SendError { Gone, Refused }`；`Refused` 照舊記一行 error。`BrowserSender`、`RendererSender`、`CompositorSender`、`CompositorFrameSinkSender` 跟著改；`--single-process` 的 `Way::Local` 只會回 `Gone`。
-- 處理送的結果的地方（約 90 個）逐一決定 `Refused` 怎麼辦：等回答的請求在第 2 段換成請求的型別；通知照舊記 log，修它的是 A2、A4 和 B 軌道。`let _` 的舊債照舊。
+- 讀送的結果的地方逐一決定 `Refused` 怎麼辦：暫時把四個 sender 的 `send` 換成每個方法都標 `#[deprecated]` 的型別，由編譯器列出每一處（盤點時估計約 90 個，列出來是 58 處，正式程式 12 處，其他在測試裡；`let _` 照樣編得過，不列）。等回答的請求在第 2 段換成請求的型別；通知照舊記 log，修它的是 A2、A4 和 B 軌道。`let _` 的舊債照舊。
 - Browser 的包裝（`RendererHandle::send…`、`RenderProcessHost::send_process/send_to_root`）把 `Refused` 和 `Gone` 分開記，不再都說「renderer is gone」。
-- compositor：`SubmitCompositorFrame` 被拒時改送 `DidNotProduceFrame`，那個 frame 的 swap promise 照「沒畫」處理；Viz 的 sink 不再因此卡住。字型 thread 的空 `FontFiles` 的退路對 `Refused` 也觸發。
+- compositor：`LayerTreeFrameSink::submit_compositor_frame` 回傳送出去了沒有；送不出去的 frame 不算畫了（swap promise 收到「沒畫」，輸入照舊對著上一個畫出來的文件），`BeginFrame` 回 `DidNotProduceFrame`。原本被拒的 frame 讓 Viz 一直等那個 `BeginFrame` 的回答，那個頁面再也拿不到 `BeginFrame`。字型 thread 的回答被拒時改送空的 `FontFiles`，renderer 不再永遠等（第 2a 段換成 `Responder`：renderer 收到 `RequestFailed`，當成沒有這個字型）。
 
 ### 第 2 段：請求和回答
 
 - **型別**（`protocol` 裡自己的檔案，模型描述的就是它）：
-  - 請求的一方：「編號 → 等的人」的表（非同步的在等它的 thread 上、每一種各一張，就是今天記著它的那一張；同步呼叫的在 scheduler 的 `SyncReplies`，決定 9）。`send` 先登記再送，送不出去當場從表裡拿掉、回失敗；收到回答或 `RequestFailed` 時拿掉、交給等的人；通道結束、`DestroyLocalRoot` 或等的一方放棄時，把相關的全部失敗或拿掉。晚到的回答找不到就丟掉。
+  - 請求的一方：「編號 → 等的人」的表（非同步的在等它的 thread 上、每一種各一張，就是原本記著它的那一張；同步呼叫的在 scheduler 的 `SyncReplies`，決定 9）。`send` 先登記再送，送不出去當場從表裡拿掉、回失敗；收到回答或 `RequestFailed` 時拿掉、交給等的人；通道結束、`DestroyLocalRoot` 或等的一方放棄時，把相關的全部失敗或拿掉。晚到的回答找不到就丟掉。
   - 回答的一方：`Responder<R>`，從請求做出來，記著編號和請求原本的路由（local root、worker）。`respond(reply)` 消耗它；被拒時改送 `RequestFailed { reason: ReplyRefused }`。沒有回答就被丟掉時，`Drop` 送 `RequestFailed { reason: Dropped }`。回答之前的部分（轉址、回應的 head）用 `send_part`，被拒時和回答被拒一樣；請求的一方不再等（取消、載入的 client 不在）或回答走了別的路（導覽在別的 renderer commit）時用 `forget`，不送東西。
-  - `RequestFailed { id, route, reason }` 兩個方向各一則，固定大小。`reason`：送不出去、對方不在、回答的一方丟掉、回答被拒。
-- **編號**：一個方向一個空間。renderer 這一側今天是每條 thread 自己的計數（`loader::next_request_id` 是 thread-local，同步呼叫的 `call_ids`、blob 的讀、worker 各有一個），換成整個 renderer 一個 atomic 的計數；Browser 這一側（`InputRouter`、commit 等）同樣一個。
+  - `RequestFailed` 兩個方向各一則，固定大小：`RendererMsg::RequestFailed { id, worker, reason }` 和 `RendererHostMsg::RequestFailed { id, owner, reason }`，`worker` 和 `owner`（`Ui`、`Ports`、`IndexedDb`）是收的一方交給等它的 thread 用的。`reason`：送不出去、對方不在、回答的一方丟掉、回答被拒。
+- **編號**：一個方向一個空間。renderer 這一側原本是每條 thread 自己的計數（`loader::next_request_id` 是 thread-local，同步呼叫的 `call_ids`、blob 的讀、worker 各有一個），換成整個 renderer 一個 atomic 的計數（`RequestIds`，在 main thread 的 scheduler 上）；Browser 這一側是每個 renderer 一個（`RenderProcessHost` 建立，送給那個 renderer 的 UI thread、IO thread、port router 和 IndexedDB 共用，決定 12），`InputRouter`、visual state、WebDriver、port router 原本各自的計數拿掉。
 - **同步呼叫**：`sync_call(_of)` 的 `send` 回傳送的結果，被拒時當場回 `Err`；IO thread 收到 `RequestFailed` 時和回答一樣交給 `sync_wait`。呼叫的地方（字型、cookie、storage、`CreateNewWindow`、同步 XHR）各自把 `Err` 變成頁面看到的失敗。
 - **Browser 等 renderer 的**：commit、`NavigationCancellationWindowEnded`、同文件的 traversal、shared worker 啟動、`RequestVisualState`、`HitTestAt`、WebDriver 的命令放進 Browser 這一側的表；`RendererGone` 時把那個 renderer 的全部失敗，包括它在別的 frame 開始的。
-- **Browser 裡的兩個**：截圖的 `Reply` 和 `net` 的 `send_cookies` 的 `done` 用 `Responder` 的同一個保證（被丟掉時回失敗）。
-- **換過去的順序**：先從 `protocol` 窮舉每一種請求和它的回答（`request_id` 之外用別的名字的也算：導覽、IndexedDB、WebSocket、blob 的讀、shared worker），列成表，再逐一換；每一種一個反面測試。表和每一種失敗時頁面看到什麼在「已決定的事項」第 8 條，今天的編號和失敗的路在 `details.md` 的「編號和已有的失敗的路」。分三小段：
+- **Browser 裡的回答**：`net` 的 `send_cookies` 的 `done` 和 automation 的每一個命令的 `Reply`（`Responder<Outbox>`，路由是命令的 id 和 session）用 `Responder` 的同一個保證：被丟掉時回失敗，client detach、斷線和 renderer 的回答照原樣轉出去時 `forget`。原本只說截圖的 `Reply`，換的時候每一個命令的都換了：沒回答就被丟掉的命令都回錯誤。
+- **實作時決定沒寫到的幾處**：
+  - IndexedDB 的編號 0 的 backfill 是 renderer 自己的步驟，沒有人等它的回答：Browser 給它的回答的一方只送回答、被丟掉時不說失敗（`AnswerWay::Backfill`）；它送不出去或失敗時，由它的 transaction 的中止讓 `open` 失敗。
+  - 導覽的時間窗的結束（`NavigationCancellationWindowEnded`）不屬於哪一個 local root，每一個分頁都聽到、各自用 (renderer, 編號) 找：原本屬於發起的 local root，那個 local root 在時間窗的 task 跑之前就不在時（iframe 導覽最上層之後，Browser 拿掉它的 local root 的訊息先到），結束不會送，被導覽的 frame 扣到那個 renderer 不在為止。
+  - 叫 writer 停的 `PortLane` 也帶編號：它沒回答時交回的訊息也一樣永遠等。失敗時關掉 writer 自己那一端；它的另一端在路上，到了之後先收到交回的、再收到 `Closed`。
+  - `unload()`、`abandon()` 放掉的 host 補送一個 `RendererGone`：之後 Browser 不轉它的訊息，原本靠它的通道結束告訴等的一方的，聽不到了。
+  - main frame 的 commit 失敗時不回到原本的文件：main frame 沒有 speculative 的 host，換 renderer 在送 commit 之前就做了，分頁停在新的 renderer、停止載入（`docs/limitations.md`）。
+  - 分頁當掉時的 WebDriver 指令先不送，換 renderer 時由 `WebContents` 交回，照一般的規則重送或失敗（原本送給已經不在的 renderer，shell 在換 renderer 時自己重送）。`BrowserView` 不再把 `IdleFrameReady` 轉給觀察者：沒有人用，帶編號之後也對不上。
+- **換過去的順序**：先從 `protocol` 窮舉每一種請求和它的回答（`request_id` 之外用別的名字的也算：導覽、IndexedDB、WebSocket、blob 的讀、shared worker），列成表，再逐一換；每一種一個反面測試。表和每一種失敗時頁面看到什麼在「已決定的事項」第 8 條，原本的編號和失敗的路在 `details.md` 的「編號和已有的失敗的路」。分三小段：
   - 2a：型別、兩個方向各一個編號、模型和它的指紋、`test.py tla`；renderer 的同步呼叫（字型、cookie、storage、`window.open`、同步 XHR、worker 的同步載入）換過去。
   - 2b：renderer 非同步等的換過去，分三段（決定 9、10、11）：2b1 是統一的編號、`RequestFailed` 找到它的表、`Responder` 回答好幾則、載入（包括 worker 的）和導覽；2b2 是 blob、WebSocket、`SharedWorker` 的連線、`<select>` 的選單；2b3 是 IndexedDB，包括 transaction 的編號改成每個 client 各自的。
   - 2c：Browser 等 renderer 的，和 Browser 裡的兩個回答，分兩段（決定 12）：2c1 是 Browser 的編號、`RendererHostMsg::RequestFailed`、renderer 那一側的 `Responder`、`RendererGone` 送給每一個分頁，和導覽、port 交接、shared worker 啟動、IndexedDB 的 `versionchange`；2c2 是 visual state、idle frame、`HitTestAt`、貼上、WebDriver、CDP 和截圖的 `Reply`（決定 13）。
-- **模型**：`protocol` 的 `tla` 目錄裡的「請求和回答」：兩端、一條有上限的通道（會拒絕、會滿、會關）、回答的一方會丟掉、等的一方會放棄。不變式：每一個登記的請求最後恰好得到一個結果；放棄之後的回答不被交出；通道結束之後表是空的；Browser 的 UI 不等 renderer。每一個不變式同時是 debug build 的斷言。
+- **模型**：`protocol` 的 `tla` 目錄裡的「請求和回答」：兩端、一條有上限的通道（會拒絕、會滿、會關）、回答的一方會丟掉、等的一方會放棄；也有回答之前的部分、`forget`、不等前一個結束就發下一個的請求和兩個方向，等的一方有好幾張表（失敗交給每一張，只有等那個編號的那一張會動）。不變式：每一個請求恰好一個結果（`OneResult`）；拿到的是自己的回答（`OwnResult`）；等的一方不等不會來的回答（`NoWaitForNothing`）；表裡只有還在等的（`TableHoldsOnlyWaiting`）；thread 結束時表是空的（`EmptyWhenClosed`）；部分不結束請求（`EndsWithResult`）。模型開頭記著它描述的程式的 SHA-256，`sanity.py tla` 檢查（決定 7）。「Browser 的 UI 不等 renderer」不在模型裡，是第 3 段做到的、寫進 `docs/architecture.md` 的規則。
+- **斷言**：不變式由構造保證（同步呼叫的表只經過 `SyncReplies` 的方法改，`Responder` 只能消耗一次），由單元測試和模型守著；debug build 斷言每一種的表登記時同一個編號不登記兩次，和還在表裡的請求收到轉址時它的 local root 一定在。「每一筆只拿掉一次」沒有斷言：放棄之後晚到的回答找不到那一筆是正常的，拿掉的地方分不出「拿第二次」和「晚到」；一筆只拿得到一次由 map 本身保證。
 
 ### 第 3 段：期限和沒有回應
 
 - **「沒有回應」**：`RenderProcessHost` 上的狀態，進入和恢復各記 log，送 automation 的 `Machopo.targetUnresponsive { targetId, reason }`（`reason` 是 `input` 或 `commit`）和 `Machopo.targetResponsive { targetId }`，給有 frame 在那個 renderer 的每一個分頁；逾期的那個回答到了才恢復。renderer 停在斷點和繼續時各告訴 Browser 一則，停著時不進入、期限不算（決定 16）。
-- **期限**：commit 30 秒、輸入的 ack 15 秒，到了進入「沒有回應」，回答到了恢復；視窗、automation 和 headless 都開，三個 event loop 照 Browser 的下一個期限醒來（今天只有視窗的會），不開新的 thread。送不出去的輸入事件當場從 `in_flight` 拿掉，當成沒有處理的 ack。`BeginFrame` 不再送：Viz 的 `UNANSWERED`（1 秒）的 warn 改成每個 sink 各記一次（決定 16）。
-- **焦點交接**：renderer 這一側 Tab 走到別的 process 的 iframe 時先 blur（`dom_api` 的 `focus.rs`），Browser 轉送 `AdvanceFocus` 之後不等；拿掉 `InputRouter` 的 `focus_advance_queue`、扣住的 ack 和交接期間 `input_in_flight` 不歸零；鍵盤照 Browser 當時的 focused frame 送，對方報焦點落地之後才換。`MAX_FOCUS_ADVANCE_HOPS` 照舊（它防的是互相丟來丟去的迴圈，不是等）。Browser 留著交接的狀態，新的 Tab 取代進行中的那一次；`AdvanceFocus` 用 renderer 的編號和 `Responder`，失敗當成從那個 local root 走出去；`input_in_flight()` 不算交接，`Machopo.waitForInputHandled` 和測試另外等交接結束，`Input.dispatchKeyEvent` 不等（決定 15）。
-- **關分頁時不等 renderer 結束**（決定 14、16）：`RenderProcessHost::shutdown` 送 `Shutdown` 就返回，結束交給一條 thread，和導覽離開時的 `UnloadTimer` 同一條路：分開的 process 等 5 秒再 kill；`--single-process` 的 thread 每 10 ms 打斷一次 script，2 秒後留下。Browser 結束時不等它們。之後 Browser 的 UI 和 IO thread 不等 renderer 的回答、也不等它結束（Browser 自己結束時除外），寫進 `docs/architecture.md` 的「Process 的邊界」。
-- **佇列滿**（決定 5、14）：IO thread 的 `ChannelHost::gone` 把 `QueueFull` 和壞訊息分開，UI 結束 renderer 時帶「佇列滿」而不是 `BadMessageReason::Channel`；`termination_status` 報 `killed` 和 `queueFull: true`。renderer 的 `ChildHandler::gone` 收到 `QueueFull` 時三個平台都以結束碼 7（`QUEUE_FULL_EXIT`）當場結束，Browser 照結束碼報 `abnormal` 和 `queueFull: true`；兩種都記 warn。
+- **期限**：commit 30 秒、輸入的 ack 15 秒，到了進入「沒有回應」，回答到了恢復；視窗、automation 和 headless 都開，三個 event loop 照 Browser 的下一個期限醒來（原本只有視窗的會），不開新的 thread。送不出去的輸入事件當場從 `in_flight` 拿掉，當成沒有處理的 ack。`BeginFrame` 不再送：Viz 的 `UNANSWERED`（1 秒）的 warn 改成每個 sink 各記一次（決定 16）。
+- **焦點交接**：renderer 這一側 Tab 走到別的 process 的 iframe 時先 blur（`dom_api` 的 `focus.rs`），Browser 轉送 `AdvanceFocus` 之後不等；拿掉 `InputRouter` 的 `focus_advance_queue`、扣住的 ack 和交接期間 `input_in_flight` 不歸零；鍵盤照 Browser 當時的 focused frame 送，對方報焦點落地之後才換。`MAX_FOCUS_ADVANCE_HOPS` 照舊（它防的是互相丟來丟去的迴圈，不是等）。Browser 留著交接的狀態，新的 Tab 取代進行中的那一次；`AdvanceFocus` 用 renderer 的編號和 `Responder`，失敗當成從那個 local root 走出去；`input_in_flight()` 不算交接，`Machopo.waitForInputHandled` 和測試另外等交接結束，`Input.dispatchKeyEvent` 不等（決定 15）。從子 frame 的 local root 走出去時，只在有上一層（parent 在別的 process）時清掉焦點：main frame 也清的話，headless 和測試的頁面（不接 `TakeFocus`）按 Tab 走到底時焦點會不見，Blink 也只在 Browser 會接走焦點（`CanTakeFocus`）時清。目標被拿掉（iframe 從文件移除）時，交接直接結束、不從 parent 接著走：拿掉 iframe 的 script 自己決定焦點，Chromium 這時也只是丟掉訊息。
+- **關分頁時不等 renderer 結束**（決定 14、16）：`RenderProcessHost::shutdown` 照 `unload` 先 `let_go`（其他分頁當場聽到 `RendererGone`：交給 thread 之後 Browser 就不轉它的訊息，不 `let_go` 的話等它的永遠聽不到），送 `Shutdown` 就返回，剩下的（process，或這個 process 裡的 thread）交給 `Ending`、在一條自己的 thread 上結束，和導覽離開時同一條路（`end_in_background`，`unload` 也走它；`Ending` 留著通往 renderer 的 sender，unload 的 handler 不因為通道關掉而被切斷）：分開的 process 等 5 秒再 kill；`--single-process` 的 thread 每 10 ms 打斷一次 script，2 秒後留下。Browser 結束時不等它們。`WebContents::shutdown` 回傳 `RenderersEnding`（那些 thread），shell 丟掉不等，看關掉之後的 process 或 profile 的測試 `join` 它（原本回傳 renderer 的 thread 有沒有 panic，交給 thread 之後拿不到）。之後 Browser 的 UI 和 IO thread 不等 renderer 的回答、也不等它結束（Browser 自己結束時除外），寫進 `docs/architecture.md` 的「Process 的邊界」。
+- **佇列滿**（決定 5、14）：IO thread 的 `ChannelHost::gone` 把 `QueueFull` 和壞訊息分開，UI 結束 renderer 時帶「佇列滿」而不是 `BadMessageReason::Channel`；`termination_status` 報 `killed` 和 `queueFull: true`。renderer 的 `ChildHandler::gone` 收到 `QueueFull` 時三個平台都以結束碼 7（`QUEUE_FULL_EXIT`）當場結束，Browser 照結束碼報 `abnormal` 和 `queueFull: true`（Windows 上 7 對應成 `abnormal` 放在 `windows_exit_status`，各平台都跑它的單元測試：放在 `termination_status` 時 Linux 上測不到，POSIX 上非 0 本來就是 `abnormal`）；兩種都記 warn。
 - **`--single-process`**：不檢查一則訊息和佇列的上限，`docs/limitations.md` 加一條。
 - **分三小段**（決定 14）：3a 是佇列滿和 `--single-process` 不檢查上限的那一條；3b 是焦點交接和 `AdvanceFocus` 的結果；3c 是期限、「沒有回應」、`BeginFrame`、送不出去的輸入事件和關分頁時不等。
 
 ### 第 4 段：預算表
 
-（第 4 段開始時照決定 17 改過：泛用的部分放 `base`，記哪一個 renderer 的放 `browser`；blob 每次登記時帶著要記的表；`createObjectURL` 的內容留給 B2。）
-
 - **型別**：`base::budget` 的 `Budget` 是一項的上限、現在的量、最高的量（三個 atomic，加減用 checked，失敗不動帳）；`try_charge(bytes) -> Result<Charge, OverBudget>`，`empty_charge()` 先拿一個 0 的、`Charge::grow` 再加（body 一塊一塊來），`Drop` 時還。`browser` 的 `RendererBudget` 是一個 renderer 的兩項：`bodies`（上限是那個 renderer 的 channel 佇列能放的 256 MiB，收齊的 body 接著放進去）和 `blobs`（256 MiB）。`RenderProcessHost` 建立，IO thread 那一側拿一份；`net` 和 `blob_storage` 只看到 `Arc<Budget>`，不知道是哪一個 renderer 的。
-- **`net`**：`fetch_with_body` 和 `blob:` 的載入多一個 `Option<Arc<Budget>>`。`collect` 每收一塊記一次帳，超過一則訊息放得下的量（`MAX_WHOLE_BODY_BYTES`，128 MiB 扣掉信封）或這一項的上限就停、載入以 `ERR_INSUFFICIENT_RESOURCES` 失敗；`Charge` 在交出結果之後才丟，所以帳一直記到結果送出去。`blob:` 的載入知道長度，開始讀之前一次記滿，超過就當場失敗；`MAX_DRAIN_BYTES` 是同一個訊息的上限。記在哪一個 renderer 身上照決定 17：renderer 自己的非串流載入、`blob:` 的載入、它要的 SharedWorker 的 script；導覽的 `blob:` 不記。
-- **blob**：`DEFAULT_PARTITION_MEMORY_BUDGET_BYTES` 改成 1 GiB，每個 renderer 的份額 `RENDERER_BLOB_MEMORY_BUDGET_BYTES` 256 MiB。`register_from_renderer`、`register_bytes_for`（整份送進訊息的 blob、`BroadcastChannel` 的）帶著建立的 renderer 的表，partition 的合計和那個 renderer 的份額都放得下才登記，不然是壞掉的 blob；`Charge` 放在 entry 裡，entry 釋放（沒有人拿著）時還。
-- **automation**：`Machopo.getRendererBudgets` 回每個 renderer（id、pid、`ended`）每一項現在、最高的量和上限。Browser 對每一份表留一個 `Weak`，renderer 結束之後還有東西記在上面的照樣列出。`scripts/boundary` 結束時讀，照決定 17 判斷 `budget:<項目>:over` 和 `budget:<項目>:held`。
+- **`net`**：收齊整個 body 的 `fetch_with_options`、`fetch_with_redirects_and_options`（和包著它們的 `fetch_with_body`、`fetch_with_redirects_and_body`）和 `blob:` 的載入多一個 `Option<Arc<Budget>>`：只有收齊整個 body 的載入用它，所以是參數，不放進串流的載入也用的 `LoadOptions`。`collect` 每收一塊記一次帳，超過一則訊息放得下的量（`MAX_WHOLE_BODY_BYTES`，128 MiB 扣掉信封）或這一項的上限就停、載入以 `ERR_INSUFFICIENT_RESOURCES` 失敗；`Charge` 在交出結果之後才丟，所以帳一直記到結果送出去。`blob:` 的載入知道長度，開始讀之前一次記滿，超過就當場失敗；`MAX_DRAIN_BYTES` 是同一個訊息的上限。記在哪一個 renderer 身上照決定 17：renderer 自己的非串流載入、`blob:` 的載入、它要的 SharedWorker 的 script；導覽的 `blob:` 不記。
+- **blob**：`DEFAULT_PARTITION_MEMORY_BUDGET_BYTES` 改成 1 GiB，每個 renderer 的份額 `RENDERER_BLOB_MEMORY_BUDGET_BYTES` 256 MiB。`register_from_renderer`、`register_bytes_for`（整份送進訊息的 blob、`BroadcastChannel` 的）帶著建立的 renderer 的表，partition 的合計和那個 renderer 的份額都放得下才登記，不然是壞掉的 blob；`Charge` 放在 entry 裡，entry 釋放（沒有人拿著）時還。預算在每次登記時帶著，不是 renderer 連上 blob 的 context 時交過去：整份送進訊息的 blob 和 `BroadcastChannel` 的不經過 renderer 的那一份登記。`register_items`、`register_bytes` 照舊不記，留給 Browser 自己建立的；IndexedDB 讀出來的是 `register_reader`，不算記憶體。
+- **automation**：`Machopo.getRendererBudgets` 回每個 renderer（id、pid、`ended`）每一項現在、最高的量和上限。Browser 對每一份表留一個 `Weak`，renderer 結束之後還有東西記在上面的照樣列出。`scripts/boundary` 結束時讀，照決定 17 判斷 `budget:<項目>:over` 和 `budget:<項目>:held`。`over` 只有記帳出錯時才會出現（超過上限的記帳被拒，最高的量不會超過上限），留著當記帳的檢查。
 
 ### 測試
 
 - 每一種請求一個反面測試：K2 的假的 renderer 讓請求被拒、對方不在、回答的一方丟掉，等的一方收到失敗；頁面看得到的寫成 K2 的情境（現在記成預期的那幾個改成新的結果）。
-- TLA+ 模型照 `ipc` 的模型的做法：照原樣檢查一次，再把每一部分拿掉各檢查一次，每次都要找到列好的反例。模型的不變式同時是 debug build 的斷言。
+- TLA+ 模型照 `ipc` 的模型的做法：照原樣檢查一次，再把每一部分拿掉各檢查一次，每次都要找到列好的反例。debug build 的斷言見第 2 段的「斷言」。
 - 期限用假的時鐘測：到期之前沒有動作、到期時記、停在斷點時不記。
 - 預算表的加減和上限有單元測試，加上對著模型窮舉短的操作序列和多 thread 同時記帳的測試（決定 17，不加 property test 的依賴）。
 - 每段結束跑 `test.py boundary`（RFC 0203 的「已決定的事項」第 16 條）和 mutation test；第 2 段改到的協定跑 `test.py tla`。
@@ -120,7 +126,7 @@ RFC 0203 的性質 2（每一個請求都會結束）和規則 2（有結果）�
 
 ## 缺點
 
-- 送的結果多一種錯誤，約 90 個呼叫的地方要決定被拒時怎麼辦。
+- 送的結果多一種錯誤，讀送的結果的地方（58 處，正式程式 12 處）要決定被拒時怎麼辦。
 - 每一種請求要換成新的型別，連同它的反面測試；請求的編號從各自的計數改成一個方向一個。
 - 「沒有回應」的期限是新的計時器，要用假的時鐘測，而且要避開 DevTools 和 automation 的忙碌的機器。
 - 焦點交接照 Chromium 之後：Tab 穿過空的或當掉的 iframe 回到同一個頁面時，多一次 blur 和 focus；交接期間打的字落在原本的文件上（Chromium 也是）；靠著扣住輸入的測試要改成等焦點落地。
