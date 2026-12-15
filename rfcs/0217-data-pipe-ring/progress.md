@@ -9,7 +9,7 @@
 | --- | --- | --- |
 | 1a `core::ring`（Verus）、ring 的池子（`Rings`）和放掉空著的（`Pool::trim`）、寫 ring 的 `unsafe` 和 `soundness.md` | ✅ | 2026-12-15 |
 | 1b 訊息、`feed_pipes` 寫 ring、renderer 的 IO thread 從 ring 讀、長度、上限和失敗；`Pipe.tla` 加上 ring | ✅ | 2026-12-15 |
-| 1c 量 B-1、容量、備用的量 | | |
+| 1c 量 B-1、容量、備用的量 | ✅ | 2026-12-16 |
 | 2a B-2 | | |
 | 2b 量 B-2 和驗收、收尾 | | |
 
@@ -103,3 +103,39 @@
 - **WPT**（`python3 scripts/test.py wpt fetch/ xhr/ workers/ html/semantics/scripting-1/ FileAPI/`，1,857 個測試、15,009 個 subtest）：一個不照預期，`xhr/send-content-type-string.htm` 的兩個 subtest 對調。查過：subtest 的編號照兩個 iframe 的 `load` 先後，XML 的那個（導覽還沒有 XML parser，當成 HTML）一定失敗，它先載入完是第 1 個、晚載入完是第 2 個，和 body 無關。在 `.ini` 把兩個都標成 known intermittent，寫上原因。
 - **Miri**（`python3 scripts/test.py ipc miri`，`-Zmiri-strict-provenance`，修 fuzz 的 bug 之前編的；那個修正只動 safe 的程式）：核心的單元測試 67 個（1 個照設計在 Miri 底下跳過），包括 `copy_out_of_ring` 繞過 ring 的結尾的那個；端點的整合測試 35 個，包括 pipe 跟著訊息過去、不照規則的 host 和 child 的；都通過，沒有洩漏。核心的 760 秒，整合的約 2 小時（同時跑著 fuzz、WPT 和情境）。
 - **其他**：`cargo test -p ipc`（lib 102、整合 129）、`-p net -p blob_storage -p protocol`、`-p browser`（239、390）、`-p shell --test it -- hot_paths::`（15）都通過；`cargo clippy -p ipc -p net -p blob_storage -p protocol -p browser -p shell --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`、`tla` 都通過。Verus 證明的三個檔案（`fit.rs`、`credit.rs`、`ring.rs`）這一步沒有動，沒有重跑。
+
+### 1c（2026-12-15 到 16，Linux，AMD Ryzen AI 9 HX 370，接電源）
+
+- **新建的 ring**（第 15 條）：每個 case 開 `MACHOPO_TRACE` 跑一次（`bench.py ipc --cases <case> --runs 1`，12 個 iteration），數 Browser 的 `ipc::NewRing`、`ipc::DropRing`。備用 8 MiB、容量 512 KiB：
+
+  | case | 載入 | 新建 | 放掉 |
+  | --- | --- | --- | --- |
+  | `small-scripts`（200 個 2 KiB） | 2,400 | 84 塊 64 KiB | 0 |
+  | `medium-scripts`（48 個 256 KiB） | 576 | 41 塊 256 KiB、1 塊 64 KiB | 10 塊 256 KiB |
+  | `fetch-body` | 12 | 1 塊 512 KiB | 0 |
+  | `script` | 12 | 1 塊 512 KiB、1 塊 64 KiB | 0 |
+  | `cookie-round-trip-while-loading` | iframe 一直載入，不固定 | 1 塊 512 KiB、1 塊 64 KiB | 0 |
+
+  64 KiB 的那一塊是頁面自己的文件的。`small-scripts` 的 200 個不會同時開著，最多約 84 個；只有 `medium-scripts` 重建，12 個 iteration 一共約 10 塊。開著 trace 會慢，同時開著的數目可能和不開時不同。
+- **B-1 對 RFC 0215 做完時**（`python3 scripts/bench.py ipc --against b00791b2 --runs 5`，每邊 5 次輪流，每次 10 個值；中位數（95% 區間））：沒有變差的；`fetch-body`、`script`、`medium-scripts` 變快，區間不重疊。
+
+  | case | 單位 | `b00791b2` | B-1 | 時間比 |
+  | --- | --- | --- | --- | --- |
+  | `fetch-body` | MiB/s | 2711.9（2560.0–2831.9） | 3232.3（3018.9–3368.4） | 0.84 |
+  | `script` | MiB/s | 981.6（963.9–1012.7） | 1111.1（1081.1–1126.8） | 0.88 |
+  | `small-scripts` | µs | 182.2（179.0–185.5） | 178.3（177.0–181.0） | 0.98 |
+  | `medium-scripts` | MiB/s | 960.0（937.5–983.6） | 1025.6（991.7–1043.5） | 0.94 |
+  | `frame-round-trip` | µs | 30.5（30.0–31.0） | 30.9（30.4–31.8） | 1.01 |
+  | `cookie-round-trip` | µs | 12.0（11.7–12.3） | 12.5（12.2–12.6） | 1.04 |
+  | `cookie-round-trip-while-loading` | µs | 15.5（14.2–16.8） | 14.2（13.6–14.4） | 0.92 |
+  | `post-message` | MiB/s | 1564.8（1553.4–1584.2） | 1568.6（1538.5–1584.2） | 1.00 |
+- **容量 2 MiB 對 512 KiB**（第 8 條；臨時把 `net` 和 `blob:` 的 pipe 容量改成 2 MiB，`python3 scripts/bench.py ipc --against 03948f8e --cases fetch-body,script,cookie-round-trip-while-loading --runs 5`，`03948f8e` 是 B-1；只有這三個 case 的 body 超過 512 KiB）：2 MiB 沒有比較快，`script` 慢了，區間不重疊。容量留 512 KiB。
+
+  | case | 單位 | 512 KiB | 2 MiB | 時間比 |
+  | --- | --- | --- | --- | --- |
+  | `fetch-body` | MiB/s | 3091.9（2963.0–3299.0） | 3047.6（2963.0–3137.3） | 1.01 |
+  | `script` | MiB/s | 1142.9（1126.8–1142.9） | 1088.5（1066.7–1111.1） | 1.05 |
+  | `cookie-round-trip-while-loading` | µs | 14.2（13.6–14.5） | 14.0（13.5–14.7） | 0.99 |
+- **備用：全部留著對 8 MiB**（第 15 條；臨時把 `RING_SPARE` 改成上限，`python3 scripts/bench.py ipc --against 03948f8e --cases medium-scripts --runs 5`）：1021.3（1000.0–1043.5）對 1008.4（967.7–1025.6）MiB/s，時間比 0.99，區間重疊。開 trace 跑一次：全部留著新建 37 塊 256 KiB、1 塊 64 KiB，不放。全部留著不比較快，所以不量 16 MiB，備用留 8 MiB。
+- 三個臨時改動都已還原（`git diff` 只剩 `BODY_PIPE_CAPACITY` 的註解：寫明 512 KiB 是 Chromium 在 ChromeOS 和 32 位元上的、2 MiB 在這裡沒有比較快）。`../machopo-against` 留在 `03948f8e`。
+- **第 1 段做完**（1c 的改動上，Linux）：`cargo test --workspace --no-fail-fast` 7,723 個通過、0 個失敗、2 個 ignored（70 個 binary）；`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py docs` 通過。

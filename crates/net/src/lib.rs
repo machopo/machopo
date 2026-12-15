@@ -116,8 +116,11 @@ pub use websocket::{
     is_mixed_content_websocket,
 };
 
-/// The most of a response's body written and not yet read: Chromium's
-/// default (`network::features::GetDataPipeDefaultAllocationSize`).
+/// The most of a response's body written and not yet read, and so the
+/// longest ring its pipe takes across a channel: Chromium's on ChromeOS
+/// and 32-bit platforms (`GetDataPipeDefaultAllocationSize`). Its 64-bit
+/// desktops' 2 MiB loaded large bodies no faster here, and a renderer's
+/// rings would hold a quarter as many bodies of unknown length at once.
 pub const BODY_PIPE_CAPACITY: usize = 512 * 1024;
 
 /// `network::mojom::URLLoaderClient`: what hears of a load started with
