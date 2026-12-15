@@ -59,7 +59,7 @@
 
 | 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 規則 |
 | --- | --- | --- | --- | --- | --- |
-| **B1** 子資源的回應 | 不走串流的載入（`<script>`、module、stylesheet、`<img>`、CSS 的圖、字型、wasm、同步 XHR、worker 的主 script、`importScripts`、shared worker 的主 script、`fetch(blob:)`、`blob:` 的導覽）不再由 Browser 無上限地收齊、塞進一則訊息；renderer 這一側收齊時的上限；三個同步的等待怎麼收；驗收除單分頁基準外，加測分頁 A 高速 data pipe 下載時分頁 B 的小訊息與輸入延遲 | L | A1、K2 | `net`、`browser`、`renderer`、`protocol`，可能有 `ipc` | 1、3 |
+| **[B1（RFC 0215）](../0215-subresource-response-bodies/README.md)** 子資源的回應 | 不走串流的載入（`<script>`、module、stylesheet、`<img>`、CSS 的圖、字型、wasm、同步 XHR、worker 的主 script、`importScripts`、shared worker 的主 script、`fetch(blob:)`、`blob:` 的導覽）不再由 Browser 無上限地收齊、塞進一則訊息；renderer 這一側收齊時的上限；三個同步的等待怎麼收；驗收除單分頁基準外，加測分頁 A 高速 data pipe 下載時分頁 B 的小訊息與輸入延遲 | L | A1、K2 | `net`、`browser`、`renderer`、`protocol`，可能有 `ipc` | 1、3 |
 | **B2** renderer 送給 Browser 的大內容 | `fetch()`、XHR 上傳的 body；`createObjectURL()` 的內容；對端開的 data pipe 在 `ipc` 裡加上限（容量、條數），連同 IO thread 對全部的 pipe 每輪掃一次的成本；`ipc::codec` 禁止單則訊息重複引用同塊 region（防放大複製）；`ipc::endpoint` 限制每條通道未回報 `Mapped` 的 pending lane 數（防吃 fd）；落實 `BlobStorageContext` per-renderer 份額上限（若 A1 未改） | M–L | A1 | `ipc`、`protocol`、`renderer`、`net`、`browser`、`blob_storage` | 1、3、4、7 |
 | **B3** WebSocket 收訊息 | Browser 替每條連線留的大小有界：逐 frame 轉送、由 renderer 組訊息，或留在 Browser 組但每條連線和合計都有預算；每個 renderer 合計的額度（與 B4／B5／B6 非背壓推播併發加總低於 256 MiB 通道佇列上限） | M | K2 | `net`、`browser`、`renderer`、`dom_api` | 3、6 |
 | **B4** renderer 之間的訊息 | `BroadcastChannel` 的扇出；跨 process 的 `window.postMessage` 和 `MessagePort` 超過一則的內容；連續好幾則大的 `window.postMessage`；port 在 transfer 途中排著的訊息；`window.name` 和 frame 的狀態複製給每個 proxy；`storage` 事件的扇出（各接收端流控與 B3／B5／B6 併發加總低於 256 MiB 通道佇列上限） | M | A1 | `browser`、`renderer`、`protocol` | 1、6 |
@@ -271,7 +271,7 @@ Wave 4   C2 (M)          E1 (M)
 - render pass 超過上限時 compositor 怎麼辦：合併、不畫超過的、還是把上限調大。Chromium 實測 1,100 個正常。
 - 「守規矩的對端」的 fuzzer 怎麼產生輸入（要是合法的頁面，不是位元組的變異）。
 
-**B1**
+**B1**（已於 2026-12-15 在 [RFC 0215](../0215-subresource-response-bodies/README.md) 確認四條決定，在它的「已決定的事項」：小而到齊的 body 照舊一則訊息、其餘走 data pipe，門檻 512 KiB；renderer 的 IO thread 收齊；renderer 這一側每個載入 1 GiB 的上限；data pipe 不換成 ring）
 
 - body 由誰收齊。選項：(a) 全部走 data pipe，renderer 收齊（Chromium）；(b) 同 (a)，但小而且已經到齊的 body 跟著回應的開頭一起送（Firefox 對小的回應不做流量控制是同一個想法）；(c) 留在 Browser 收齊，加上大小的上限，分成幾則訊息送（WebKit 的做法，只是它收在另一個 process）。看法：(b)。成本的分析在 `details.md` 的「改走 data pipe 的成本」。
 - renderer 這一側誰讀 pipe（看法：IO thread 收齊才交給 main thread）；收齊時的上限，和超過時是 `error` 還是結束 renderer。
