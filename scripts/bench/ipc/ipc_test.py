@@ -56,6 +56,13 @@ class PageTests(unittest.TestCase):
         self.assertIn(f'"http://localhost:{self.server.port}/frame"',
                       self.get("/case/post-message")[1].decode())
         self.assertIn('parent.postMessage("ready", "*")', self.get("/frame")[1].decode())
+        # So is the frame that loads: its scripts are as long as the case says.
+        self.assertIn(f'"http://localhost:{self.server.port}/loader"',
+                      self.get("/case/cookie-round-trip-while-loading")[1].decode())
+        with mock.patch.object(ipc, "LOADING_SCRIPT_BYTES", 4321):
+            loader = self.get("/loader")[1].decode()
+        self.assertIn("`/script/4321?loader-${loaded}`", loader)
+        self.assertNotIn("%(", loader)
 
     def test_the_sizes_are_the_pages(self):
         with mock.patch.object(ipc, "FETCH_BYTES", 1234), mock.patch.object(ipc, "ITERATIONS", 7), \
@@ -195,7 +202,7 @@ class RunTests(unittest.TestCase):
     # resolution) can be timed 0, which isn't a value.
     SIZES = {"FETCH_BYTES": 1024 * 1024, "SCRIPT_BYTES": 1024 * 1024, "MESSAGE_BYTES": 4 * 1024 * 1024,
              "SMALL_SCRIPTS": 20, "MEDIUM_SCRIPTS": 4, "ROUND_TRIPS": 50, "WAITS": 100, "WARMUP": 1,
-             "ITERATIONS": 2}
+             "ITERATIONS": 2, "LOADING_SCRIPT_BYTES": 1024 * 1024}
 
     @classmethod
     def setUpClass(cls):
@@ -270,6 +277,24 @@ class RunTests(unittest.TestCase):
             by_case = ipc.run_cases(["cookie-round-trip"], {"machopo": self.binary}, 1, 60)
         got = by_case["cookie-round-trip"]["machopo"][0]
         self.assertTrue(got.get("error", "").startswith("Error: read other=1; ipc=0-0, not ipc=0-0"), got)
+
+    def test_a_frame_that_didnt_load_is_an_error(self):
+        # Its scripts aren't there; it is ready, but loads no more.
+        case = "cookie-round-trip-while-loading"
+        get = ipc.Server.get
+
+        def none(server, path):
+            return (None, "") if path.startswith("/script/") else get(server, path)
+
+        idle = ('<!DOCTYPE html><script>addEventListener("message", () => parent.postMessage(1, "*")); '
+                'parent.postMessage("ready", "*")</script>')
+        for patch, error in ((mock.patch.object(ipc.Server, "get", none), "Error: the frame: script 1 didn't load"),
+                             (mock.patch.object(ipc, "LOADER", idle),
+                              "Error: the frame loaded no script after it was ready")):
+            with patch, contextlib.redirect_stdout(io.StringIO()):
+                by_case = ipc.run_cases([case], {"machopo": self.binary}, 1, 60)
+            got = by_case[case]["machopo"][0]
+            self.assertTrue(got.get("error", "").startswith(error), (error, got))
 
 if __name__ == "__main__":
     unittest.main()

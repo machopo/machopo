@@ -2,7 +2,7 @@
 """`bench.py ipc`: how fast what crosses machopo's process boundary crosses
 it, against Chrome for Testing.
 
-Seven cases (`CASES`), each a page of its own:
+Eight cases (`CASES`), each a page of its own:
 
 - `fetch-body`: a large `fetch()` body (`FETCH_BYTES`) from the network to
   the page, `arrayBuffer()` read whole: MiB/s.
@@ -23,6 +23,11 @@ Seven cases (`CASES`), each a page of its own:
   back (the write a message not waited for, the read waited for: in
   Chrome its network service's answer, the cookies having changed since
   it last asked), `WAITS` in a row: µs each.
+- `cookie-round-trip-while-loading`: `cookie-round-trip` while a frame of
+  another site loads a `<script>` of `LOADING_SCRIPT_BYTES` again and
+  again, each as the last has loaded (`LOADER`): µs each (how much a
+  large download of another renderer's slows a small wait through the
+  browser, the two sharing its threads).
 - `post-message`: a large `postMessage` (an `ArrayBuffer` of
   `MESSAGE_BYTES`, copied, not transferred) to a frame of another site,
   and its small answer: MiB/s.
@@ -78,6 +83,7 @@ SMALL_SCRIPT_BYTES = 2 * 1024
 MEDIUM_SCRIPTS = 48
 MEDIUM_SCRIPT_BYTES = 256 * 1024
 MESSAGE_BYTES = 32 * MIB
+LOADING_SCRIPT_BYTES = 32 * MIB
 ROUND_TRIPS = 500
 WAITS = 1000
 WARMUP = 2
@@ -94,6 +100,7 @@ CASES = {
     "medium-scripts": "MiB/s",
     "frame-round-trip": "µs",
     "cookie-round-trip": "µs",
+    "cookie-round-trip-while-loading": "µs",
     "post-message": "MiB/s",
 }
 
@@ -102,8 +109,9 @@ CASES = {
 RESULTS_PATH = "/__machopo__/results"
 
 # What every case's page runs: its `setup()`, then `iteration(i)` `WARMUP`
-# times untimed and `ITERATIONS` times timed, each one's `value(ms)`
-# posted; or the error that stopped it.
+# times untimed and `ITERATIONS` times timed, then its `finish()` if it has
+# one (a check of what went on beside the iterations, untimed), each
+# iteration's `value(ms)` posted; or the error that stopped it.
 HARNESS = """
 const MIB = 1024 * 1024;
 async function main() {
@@ -115,6 +123,7 @@ async function main() {
     const ms = performance.now() - start;
     if (i >= %(warmup)d) values.push(value(ms));
   }
+  if (typeof finish === "function") await finish();
   return values;
 }
 function report(result) {
@@ -131,6 +140,32 @@ addEventListener("message", e => {
   parent.postMessage(e.data instanceof ArrayBuffer ? e.data.byteLength : e.data, "*");
 });
 parent.postMessage("ready", "*");
+</script>
+"""
+
+# A frame of another site that loads a script of `LOADING_SCRIPT_BYTES`
+# again and again, each as the last has loaded, until it is told to stop:
+# then it answers how many it loaded, once the last has (none left halfway
+# as the browser closes). It says it's ready once the first has loaded,
+# the next on its way; a script that doesn't load, it says instead, and
+# stops.
+LOADER = """<!DOCTYPE html><meta charset="utf-8"><script>
+let loaded = 0, stop = false;
+function next() {
+  const script = document.createElement("script");
+  script.onload = () => {
+    script.remove();
+    loaded++;
+    if (loaded === 1) parent.postMessage("ready", "*");
+    if (stop) parent.postMessage(loaded, "*");
+    else next();
+  };
+  script.onerror = () => parent.postMessage(`script ${loaded + 1} didn't load`, "*");
+  script.src = `/script/%(n)d?loader-${loaded}`;
+  document.head.append(script);
+}
+addEventListener("message", () => { stop = true; });
+next();
 </script>
 """
 
@@ -186,6 +221,20 @@ async function iteration(i) {
 }
 """
 
+# What the cases of cookies share: a cookie written and read back, `WAITS`
+# times.
+COOKIES = """
+const WAITS = %(waits)d;
+async function iteration(i) {
+  for (let k = 0; k < WAITS; k++) {
+    const cookie = `ipc=${i}-${k}`;
+    document.cookie = cookie;
+    if (document.cookie !== cookie) throw new Error(`read ${document.cookie}, not ${cookie}`);
+  }
+}
+const value = ms => ms * 1000 / WAITS;
+"""
+
 SCRIPTS = {
     "fetch-body": """
 const N = %(fetch_bytes)d;
@@ -237,17 +286,31 @@ async function iteration() {
 const value = ms => ms * 1000 / ROUND_TRIPS;
 """,
     "cookie-round-trip": """
-const WAITS = %(waits)d;
 async function setup() {}
-async function iteration(i) {
-  for (let k = 0; k < WAITS; k++) {
-    const cookie = `ipc=${i}-${k}`;
-    document.cookie = cookie;
-    if (document.cookie !== cookie) throw new Error(`read ${document.cookie}, not ${cookie}`);
-  }
+""" + COOKIES,
+    "cookie-round-trip-while-loading": """
+let frame;
+function setup() {
+  return new Promise((resolve, reject) => {
+    const iframe = document.createElement("iframe");
+    addEventListener("message", e => {
+      if (e.data !== "ready") return reject(new Error(`the frame: ${e.data}`));
+      frame = iframe.contentWindow;
+      resolve();
+    }, { once: true });
+    iframe.src = "%(other)s/loader";
+    document.body.append(iframe);
+  });
 }
-const value = ms => ms * 1000 / WAITS;
-""",
+async function finish() {
+  const loaded = await new Promise(resolve => {
+    addEventListener("message", e => resolve(e.data), { once: true });
+    frame.postMessage("stop", "*");
+  });
+  if (typeof loaded !== "number") throw new Error(`the frame: ${loaded}`);
+  if (loaded < 2) throw new Error("the frame loaded no script after it was ready");
+}
+""" + COOKIES,
     "post-message": WITH_FRAME + """
 const N = %(message_bytes)d;
 const buffer = new ArrayBuffer(N);
@@ -285,9 +348,9 @@ def script_body(size: int) -> bytes:
 
 
 class Server(common.Server):
-    """The cases' pages (`/case/<name>`), the frame (`/frame`), and the
-    bodies they load: `/bytes/<n>` (`n` bytes) and `/script/<n>`
-    (`script_body`), each made once."""
+    """The cases' pages (`/case/<name>`), the frames (`/frame`,
+    `/loader`), and the bodies they load: `/bytes/<n>` (`n` bytes) and
+    `/script/<n>` (`script_body`), each made once."""
 
     def __init__(self) -> None:
         super().__init__(RESULTS)
@@ -303,6 +366,8 @@ class Server(common.Server):
             return page(parts[1], self.other()).encode(), "text/html; charset=utf-8"
         if parts == ["frame"]:
             return FRAME.encode(), "text/html; charset=utf-8"
+        if parts == ["loader"]:
+            return (LOADER % {"n": LOADING_SCRIPT_BYTES}).encode(), "text/html; charset=utf-8"
         if len(parts) == 2 and parts[0] in ("bytes", "script") and parts[1].isdigit():
             if path not in self.bodies:
                 size = int(parts[1])
