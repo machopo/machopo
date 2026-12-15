@@ -150,6 +150,7 @@ AMD Ryzen AI 9 HX 370，接電源，每邊 5 次輪流，每次 10 個值；中�
 ### 不穩定的測試
 
 - `shell` 的 `blob_registry::indexed_db_blobs_persist_across_reopen_self_copy_delete_and_keypaths`（1c）和 `browser` 的 `dom_storage::a_pages_local_storage_lasts_in_the_profiles_folder`（3a）各失敗一次：`open profile: InUse`，`docs/test-gaps.md` 記著的同一個原因（結尾等 renderer 的 `wait_for_shutdown`，這份沒有改）；再跑都通過。
+- `shell` 的 `hot_paths::a_large_script`，merge 前 rebase 到 `main`（`f50296eb`）之後跑整個 workspace 時失敗一次：1 MiB 的 script 的三種複製量到 1023 KiB，不是 1024 KiB。原因是這份造成的：測試只算 1 KiB 以上的單次複製（排除每則訊息自己幾十 bytes 的 frame），而 1c 之後這個 body 走 data pipe，一段多大照網路讀到的，機器忙時有一段不到 1 KiB，不算進去，就差一格。改成和 `a_streamed_body` 一樣用 MiB 數：要守的（三次複製、沒有一段走 region、沒有多複製一次）照舊看得到。1 KiB 的 `small-script` 沒有這個問題：測試伺服器一次寫出開頭和 body，loopback 上 body 是一整段到的。改了之後整個 `shell` 的整合測試（1,062 個）連跑三次都通過。
 
 ### 每個階段結束的檢查
 
@@ -160,3 +161,4 @@ AMD Ryzen AI 9 HX 370，接電源，每邊 5 次輪流，每次 10 個值；中�
 | 1 | 70 個測試 binary，7,659 個通過、2 個 ignored |
 | 2 | 70 個，7,668 個通過、2 個 ignored |
 | 3 | 70 個，7,672 個通過、2 個 ignored |
+| merge 前（rebase 到 `main` 的 `f50296eb` 之後） | 70 個，7,703 個通過、1 個失敗（上面的 `hot_paths::a_large_script`，改了之後 `shell` 的整合測試都通過）、2 個 ignored；clippy、fmt、`sanity.py` 和 `protocol_overview.py --check` 都通過 |
