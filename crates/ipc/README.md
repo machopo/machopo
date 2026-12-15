@@ -40,10 +40,12 @@ match consumer.read(64 * 1024) {
 - **寫是 async、讀不等待**：寫的一側在 network service 的 tokio 上，背壓就是 `write` 在那裡等；讀的一側是有自己的 event loop 的 thread（renderer 的 main thread），不放 executor：`read` 回現在有的，`watch` 給的 callback 在管道變成可讀時被呼叫一次（Mojo 的 `SimpleWatcher`），由它排一個 task 來讀。
 - **`watch` 什麼時候呼叫**：開始 watch 時已經可讀（有資料、或 producer 已經不在）就當場呼叫；之後每次 `read` 回 `Empty`，下一次寫或 producer 的結束呼叫一次（在 producer 的 thread 上）。讀到 `Empty` 或 `Done` 才要求下一次通知，讀了自己那一份就停的 task 要自己排下一個。callback 在放開鎖之後呼叫。
 - **兩端的結束**：`Producer` drop 是結尾，consumer 讀完剩下的才是 `Done`；`Consumer` drop 時沒讀的丟掉，producer 的 `write`（等著的也是）回 `Closed`。
-- **不等的寫**：`Producer::try_write` 整段寫進去或完全不寫（`Full`、`Closed`），不等。給「事先被告知有多少空間」的寫的一端用：跨 process 的管道收的那一側，送的一端守著容量，所以 `Full` 就是對方的錯。
+- **不等的寫**：`Producer::try_write` 整段寫進去或完全不寫（`Full`、`Closed`），不等。給「事先被告知有多少空間」的寫的一端用：送的一端守著容量，所以 `Full` 就是對方的錯。
+- **讀進呼叫的人的 buffer**：`Consumer::read_into(&mut vec, max)` 把最多 `max` 個接在 `vec` 後面（Mojo 的 `ReadData`），回 `ReadInto::Data(n)`、`Empty`、`Done`；`vec` 長不了那麼多時回錯誤、什麼都不讀。背後是 ring 的管道直接從 ring 複製到那裡，`read` 則先複製成一段自己的 `Bytes`；單一 process 的管道兩種一樣（`read` 不複製，`read_into` 接上去那一次）。要整個 body 的讀者（renderer 收齊 body 的 `body_collector`）用它，少一次複製。
 - **`Consumer` 放在訊息裡就跟著訊息過通道**（Mojo 的訊息裡的 handle）：`Consumer` 能序列化，但只有這個 crate 的 `codec` 做得完。序列化時它把管道從值裡取走（留下的值讀起來是已經結束的管道，drop 不關任何東西）；同一個值序列化第二次是錯誤。別的格式（JSON、純 postcard）序列化它會被拒絕，管道還給那個值；反過來也只有從 `ipc` 的訊息裡讀得出來。做法是一個保留的名字（`$ipc::data_pipe::Consumer`）讓 codec 認出它，管道本身在那一次呼叫裡經過一個 thread-local 交到 codec 手上（serde 的資料模型裡放不了一條管道）；別的型別用了那個名字拿不到管道。`Consumer::capacity()` 是它的容量。
 - **讀了多少的掛勾**：`Consumer::observe` 給一個 `ReadObserver`，之後每次讀到資料、讀到結尾都告訴它，`Consumer` drop 時它跟著 drop。跨 process 的管道收的那一側用它回報和取消；單一 process 時不掛。
-- **單一 process 的實作**：一把 `Mutex` 裡的 `Bytes` 佇列，加 tokio 的 `Notify` 喚醒等空間的 producer（兩個 thread 真的共用，所以 `Arc`）；寫進來的片段原樣讀出、不複製。拆 process 時管道本身不變、兩個 process 各一條：Browser 那一側的讀出來、一段一段經過控制通道送過去，寫進 renderer 那一側的；renderer 回報讀了多少，Browser 送出而還沒被讀的不超過容量。
+- **單一 process 的實作**：一把 `Mutex` 裡的 `Bytes` 佇列，加 tokio 的 `Notify` 喚醒等空間的 producer（兩個 thread 真的共用，所以 `Arc`）；寫進來的片段原樣讀出、不複製。
+- **跨 process 的管道**：Browser 那一側是單一 process 的那一種，`endpoint` 讀出來寫進對方的 ring（共用記憶體）、用控制訊息說寫了多少。renderer 那一側的 `Consumer` 背後是那塊 ring（`data_pipe::ring`，只在這個 crate 裡建）：IO thread 收到 `PipeData` 只記「寫了多少」、叫醒讀的一方（`RingProducer::wrote`，不複製），讀的一方在自己的 thread 上從 ring 複製出來（`read` 或 `read_into`），讀了多少由它的 `ReadObserver` 回報。ring 的 mapping 由 `Consumer` 拿著，讀了多少只有它在改，所以複製時不拿鎖；Browser 只寫 renderer 讀完、回報過的那一段，不會寫到正在複製的。`Consumer` drop 時先標成關掉、才 drop 它的 `ReadObserver`（送 `PipeClosed`），所以 IO thread 看到同一塊 ring 被下一條管道要時，知道前一條已經不讀了。
 
 ## `core`
 
@@ -185,8 +187,8 @@ let ring = pipes.peer_closed(pipe)?;   // 收到 PipeClosed：ring 空了（ring
 
 // 讀的一端
 let mut pipes = ipc::core::pipe::Incoming::new();
-pipes.opened(pipe, producer)?;         // 收到 PipeOpened；producer 是這一側的 data_pipe
-pipes.get(pipe)?;                      // 收到 PipeData：Some 就從 ring 複製出來（copy_out_of_ring）、try_write
+pipes.opened(pipe, producer)?;         // 收到 PipeOpened；producer 是讀 ring 的 data_pipe 的寫的那一端
+pipes.get(pipe)?;                      // 收到 PipeData：Some 就告訴它寫了多少（讀的一方自己從 ring 複製，copy_out_of_ring）
 pipes.ended(pipe)?;                    // 收到 PipeEnded
 pipes.cancel(pipe);                    // 這一側不要了
 let mut report = ipc::core::pipe::ReadReport::new(capacity);
@@ -197,7 +199,7 @@ if let Some(count) = report.read(n) { /* 送 PipeRead */ }
 - **ring 是那條管道的，直到 `PipeClosed`**：讀的一端說它放掉之前，可能還在從 ring 複製路上的那幾段；寫的一端結束（`end`）時 ring 也不還，收到 `PipeClosed` 才還（`peer_closed`），之後才給下一條管道或放掉。同一條管道關兩次、關一條從沒開過的，是壞訊息（`PipeNotOpen`、`UnknownPipe`）。
 - **額度**：寫的一端送出去、對方還沒說讀了的量不超過容量（ring 的長度），所以不會寫到對方還沒讀的那一段（`core::ring` 的 `write_runs`）。對方回報的比送的多是壞訊息（`PipeOverRead`）。
 - **讀的一端累積到容量的一半才回報**（容量 1 的每個位元組都報）：門檻不超過容量，所以寫的一端額度用完時，讀的一端把手上的讀完一定會回報，不會卡住。
-- **讀的一端手上超過容量**是送的一端的錯：一次說的比 ring 長，或收的一側的 `data_pipe` 的 `try_write` 回 `Full`，當成壞訊息（`PipeOverrun`）。
+- **讀的一端手上超過容量**是送的一端的錯：說寫了的加上還沒讀的比 ring 長（`RingProducer::wrote` 回 `Full`），當成壞訊息（`PipeOverrun`）。
 - **編號只會變大、不重複用**，由寫的一端給。靠這一點分辨兩種情況：給「已經結束的管道」的訊息（讀的一端放掉時資料還在路上、寫的一端結束時回報還在路上）丟掉就好；給「從來沒開過的管道」的訊息是壞訊息（`UnknownPipe`）。重開一個不比之前都大的編號也是壞訊息（`PipeReopened`）。
 - 這兩半接到通道和 `data_pipe` 的那一段在 `endpoint`。
 
@@ -584,7 +586,7 @@ let child = Channel::child(client);                 // 在 child 裡
 | `ipc::CopyToRegion` | 位元組放進 region（`core::region` 的 `put`、`put_from`） |
 | `ipc::CopyToRing` | 管道的位元組寫進它的 ring（`core::region` 的 `Rings::write`） |
 | `ipc::CopyFromRegion` | region 裡的讀出來（`Table::read`；轉送時） |
-| `ipc::CopyFromRing` | 管道的位元組從 ring 讀出來（`core::region` 的 `copy_out_of_ring`） |
+| `ipc::CopyFromRing` | 管道的位元組從 ring 讀出來（`core::region` 的 `copy_out_of_ring`），在讀那條管道的 thread 上 |
 | `ipc::CopyFromSharedBuffer` | `SharedBuffer` 的內容複製出來（`copy_to`、`chunks`） |
 
 一段大的位元組過通道的路是兩次複製（放進 region、讀出來），留在訊息裡的是三次（放進訊息、放進 frame、讀出來）；管道的位元組是兩次（寫進 ring、讀出來）；`SharedBuffer` 是寫的一端直接寫進 region，讀的一端要的時候才複製。

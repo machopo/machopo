@@ -105,7 +105,7 @@ B2 也改 `crates/ipc/src/data_pipe.rs` 和 `endpoint`：這份排在 B2 之前�
 ### 讀的一端
 
 - **第 1 段（B-1）**：renderer 的 IO thread 收到 `PipeData` 時，從 ring 複製那幾個位元組成一個 `Bytes`（新的 copy span `ipc::CopyFromRing`），寫進 renderer 這一側的 pipe（今天的 `Producer::try_write`）。讀的一方和 `PipeRead` 都和今天一樣。
-- **第 2 段（B-2）**：renderer 這一側的 `Consumer` 多一種背後是 ring 的：`PipeData` 只延長可讀的數量、叫醒 `watch`；`read` 從 ring 複製成 `Bytes`；新的讀法把位元組直接複製進呼叫的人給的 buffer，`body_collector` 用它接成一塊（今天的 `extend_from_slice` 那一次）。讀了多少照 `ReadReport` 送 `PipeRead`，從讀的那條 thread 送（`Sender::send` 哪條 thread 都可以）。串流的 `fetch()` 的複製在讀它的 thread 上：會不會讓 main thread 多做事，第 2 段開始前查（「待決定」）。
+- **第 2 段（B-2）**：renderer 這一側的 `Consumer` 多一種背後是 ring 的：`PipeData` 只延長可讀的數量、叫醒 `watch`；`read` 從 ring 複製成 `Bytes`；新的讀法把位元組直接複製進呼叫的人給的 buffer，`body_collector` 用它接成一塊（今天的 `extend_from_slice` 那一次）。讀了多少照 `ReadReport` 送 `PipeRead`，從讀的那條 thread 送（`Sender::send` 哪條 thread 都可以）。串流的 `fetch()` 的複製在讀它的 thread 上（main thread），取代它今天從 `Bytes` 的那一次（第 17 條）。
 
 ### 平台
 
@@ -140,7 +140,7 @@ B2 也改 `crates/ipc/src/data_pipe.rs` 和 `endpoint`：這份排在 B2 之前�
 - **`ipc` 多一種 region 的用法和新的 `unsafe`**：「出去了還在寫」的 region，第一次有一塊共用記憶體同時被這一端寫、被對方讀。範圍算術靠 Verus，其餘靠不變式、fuzz、Miri 和審查。
 - **每條開著的 pipe 佔一塊 region**：沒有空的可以用時要建、封、送 handle、兩邊各 map 一次；用完回到池子，空著的超過備用的量就放掉，所以一陣很多載入過去之後，下一陣又要建。開著的 pipe 多時最多佔到上限（256 MiB，Windows 上是預訂的記憶體），長期留的是備用的量。
 - **新的、頁面看得到的失敗**：同時開著的 pipe 超過上限時載入是網路錯誤。machopo 沒有「同時進行中的載入數」的上限（C2），也沒有每個 host 6 條連線，所以這個數由頁面決定；照長度建讓小的 body 不太佔額度，上限高到一般的頁面碰不到（大的 512 條），做完時記進 `docs/limitations.md`。
-- **B-2 把串流的讀者的複製搬到讀它的 thread**：`fetch()` 的是 main thread（「待決定」）。
+- **B-2 把串流的讀者的複製搬到讀它的 thread**：`fetch()` 的是 main thread，取代它今天從 `Bytes` 的那一次，次數不變（第 17 條）。
 - **不保證量得回來**：`perf` 看到多的主要是 IO thread，但 `medium-scripts` 的吞吐量可能受 main thread 限制，main thread 多的 7.6% 原因不明（第 6 條）。
 
 ## 理由和其他做法
@@ -182,12 +182,11 @@ B2 也改 `crates/ipc/src/data_pipe.rs` 和 `endpoint`：這份排在 B2 之前�
     - **對照**：Firefox 和 WebKit 的大訊息每則新建一塊、用完就放（讀原始碼）；Chromium 的通道每則訊息照長度新配一塊、讀的 buffer 清空時縮回 4 KiB（`mojo/core/channel.cc` 的 `IpczMessage`、`ReadBuffer::Discard`，讀原始碼），`BigBuffer` 也是每則新建（記得的，沒有讀原始碼）；三家都沒有留著重複用的池子，大訊息的配置是它們每則都付的。
 15. **1c 量備用的量時數新建的 ring，並量「全部留著」的對照組**（2026-12-15，1b 開始前；量哪幾個在 1c 開始前改過）：1b 加上 Browser 為每個 renderer 新建和放掉的 ring 的數目，`hot_paths` 的計數測試寫明同一個工作量跑第二輪時新建幾塊；1c 每個 case 數新建的，`medium-scripts` 量全部留著對 8 MiB（臨時改程式量，不留開關，和 B-1 同一次輪流）；全部留著比較快（區間不重疊）才再量 16 MiB。為什麼：兩個 buffer（第 14 條）的教訓是只看時間分不出變慢是哪一個機制，獨立的 microbenchmark 又量不到；新建的數目是確定的，不受雜訊影響。照第 13 條，一陣同時開著的 ring 超過「正在用的加上備用」時，每一陣都重建超過的那些：`small-scripts`（200 個 2 KiB，每個最小的 64 KiB）和 `medium-scripts`（48 個 256 KiB）同時開著的話都超過 8 MiB。**1c 開始前改**：原本三種備用的量（8 MiB、更大的、全部留著）每個 case 都量。開 trace 數過（備用 8 MiB，每個 case 12 個 iteration，開著 trace 的一次）：`small-scripts` 不會 200 個同時開著，新建 84 塊（5.25 MiB）之後不再建；`medium-scripts` 新建 41 塊、放掉 10 塊，一個 iteration 重建不到一塊；其他 case 各一塊。只有 `medium-scripts` 重建，其他 case 三種備用做的事一樣；全部留著是上界，它不比較快，更大的備用也不會。**結果**（2026-12-16）：`medium-scripts` 全部留著對 8 MiB（`bench.py ipc --against 03948f8e --cases medium-scripts --runs 5`）1021.3 對 1008.4 MiB/s，區間重疊；全部留著新建 37 塊、不放，8 MiB 新建 41 塊、放掉 10 塊（各開 trace 一次）。不量 16 MiB，備用留 8 MiB（第 13 條）。不選只看時間（原本的）：看到變慢也說不出是不是重建。不選留一個執行時調備用的開關：只為了量測留機制。對照（讀原始碼）：Chromium 每個載入都新建、關掉就放（`url_loader.cc` 的 `CreateDataPipe`、`data_pipe.cc` 的 `UnsafeSharedMemoryRegion::Create`），Firefox 的 body 在訊息裡、最多 128 KiB 一段，超過 64 KiB 的那一則新建一塊共用記憶體（`nsHttp::kCopyChunkSize`、`MessageBufferWriter`）：重建是它們每個載入（或每段）都付的，是這裡最壞的情況；但這份比的是今天的 machopo，它每個載入都不建。
 16. **導覽因為 ring 用完被拒時 commit `ERR_INSUFFICIENT_RESOURCES` 的錯誤頁**（2026-12-15，1b 開始前）：`CommitNavigation` 送不出去而且是 `SendError::Refused` 時，改 commit 那個錯誤頁（`CommittedDocument::error_page`，內容在訊息裡、沒有 pipe）；`Gone` 照今天的 `commit_failed`。其他帶 pipe 的訊息逐條看過，今天就是網路錯誤（「失敗」的表），補測試。為什麼：目標第 4 點是超過或建不出來的載入是網路錯誤，只有導覽是停下來、什麼都沒發生；原本的文件還拿著它的 ring，同一個網站的導覽一直被拒，到它的載入結束為止。錯誤頁取代原本的文件，它的 ring 回來，重新整理就載入得了。不選照今天停下來：見上。對照：Chromium 建不出 data pipe 時 `URLLoader` 以 `ERR_INSUFFICIENT_RESOURCES` 結束（`url_loader.cc`，讀原始碼），導覽的網路錯誤 commit 錯誤頁（記得的，沒有讀原始碼）；Firefox 建不出共用記憶體時退回放在訊息裡（`MessageBufferWriter`，讀原始碼），導覽不因此失敗；WebKit 沒有讀。
+17. **串流的讀者也直接從 ring 讀**（2026-12-16，第 2 段開始前）：B-2 的 `Consumer` 背後一律是 ring，讀的人在自己的 thread 上從 ring 複製，`fetch()` 的是 main thread。為什麼：1c 之後量 B-1 的 `fetch-body`（32 MiB 的 `arrayBuffer()`），trace 裡 renderer 的 IO thread 每次從 ring 讀出平均約 260 KiB、95% 超過 64 KiB，main thread 一次從串流拿 64 KiB，拿到的 `Bytes` 是切開的，`Vec::from` 照樣複製（`bytes` 只在獨占、沒切開時接手記憶體）：main thread 今天本來就從 `Bytes` 複製每一段，B-2 換成從 ring 複製，次數不變，IO thread 少一次。`perf`（軟體的取樣、沒有呼叫堆疊）：renderer 的 main thread 約 44% 在 memmove、約 10% 在 memset，renderer 的 IO thread 的時間約 main thread 的十分之一。2b 用 `fetch-body` 對 B-1 量，不能變差。不選串流的讀者留在 B-1（只有 `body_collector` 從 ring 讀）：pipe 到 renderer 時還不知道誰讀它，IO thread 得先替它複製、或兩種讀法並存到讀的時候才定，機制多，換到的只是保留 IO thread 的一次複製。對照：Chromium 的 renderer 由讀的那條 thread 從共用記憶體的 pipe 複製出來（記得的，沒有讀原始碼）；`docs/hot-paths.md` 的 Chromium 的三次（進 pipe、pipe 到 `SharedBuffer`、`SharedBuffer` 到 `DOMArrayBuffer`）和這個一致。
 
 ## 待決定
 
-第 2 段開始前：
-
-- **串流的讀者的複製**：`fetch()` 讀 ring 時在 main thread 上複製，會不會比今天多做事（今天 main thread 拿到的是 IO thread 複製好的 `Bytes`）；量 `fetch-body`，看要不要讓串流的讀者留在 B-1 的讀法。
+（沒有）
 
 ## 之後的可能
 
@@ -195,4 +194,5 @@ B2 也改 `crates/ipc/src/data_pipe.rs` 和 `endpoint`：這份排在 B2 之前�
 - **每個 renderer 同時進行中的載入數的上限**（C2）：有了之後，ring 的上限可以照條數重新想。
 - **`net` 直接寫進 ring**（Chromium 的 `BeginWriteData`，但 Chromium 預設也先寫進暫存區）：hyper 交出來的是 `Bytes`，要換讀法，少一次複製。
 - RFC 0215 的「邊收邊處理」。
+- **`fetch()` 的 body 交給 script 時少複製**（第 17 條量到的）：`arrayBuffer()` 經過串流，main thread 上每段約三、四次複製（`Bytes` 或 ring 到 `Vec`、`Vec` 到 chunk 的 `ArrayBuffer`（V8 先清成 0）、chunk 接進收集的 `Vec`，最後交出去），`fetch-body` 的 main thread 約 44% 在 memmove、約 10% 在 memset，比 pipe 本身多得多。可以直接從 ring 讀進 chunk 的 backing store、`arrayBuffer()` 在串流沒被 script 碰過時不經過 chunk。這份只管跨 process 的傳輸，不做。
 - **`ipc` 其他只長不縮的用完會縮**（第 14 條；清單在 `details.md` 的「只長不縮的」）：Browser 寫給 renderer 的 region 池（每個 renderer 最多 64 MiB）、renderer 寫的 region 池和 lane（哪幾塊空著只有 renderer 知道，要它交還）、編碼和接收訊息的 buffer（停在這一端編過或收過最大的一則，最多 128 MiB）。buffer 用完就放在 1a 量過：放在訊息裡的大訊息每則都要從頭長一次，`post-message` 慢了 21%。要做的話，不能讓每則大訊息都付這個代價（例如閒置一段時間才放、或大的內容不再放進訊息裡）。

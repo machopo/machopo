@@ -10,7 +10,7 @@
 | 1a `core::ring`（Verus）、ring 的池子（`Rings`）和放掉空著的（`Pool::trim`）、寫 ring 的 `unsafe` 和 `soundness.md` | ✅ | 2026-12-15 |
 | 1b 訊息、`feed_pipes` 寫 ring、renderer 的 IO thread 從 ring 讀、長度、上限和失敗；`Pipe.tla` 加上 ring | ✅ | 2026-12-15 |
 | 1c 量 B-1、容量、備用的量 | ✅ | 2026-12-16 |
-| 2a B-2 | | |
+| 2a B-2 | ✅ | 2026-12-16 |
 | 2b 量 B-2 和驗收、收尾 | | |
 
 ## 驗收
@@ -35,6 +35,16 @@
 | ring 用完：子資源、同步 XHR、worker 的 script、讀 Browser 那一側的 blob、shared worker 的 script 照「失敗」的表失敗，導覽 commit `ERR_INSUFFICIENT_RESOURCES` 的錯誤頁；放掉之後載入得了 | `python3 scripts/test.py boundary pipes-past-the-ring-limit` |
 | 協定：讀的一端還可能讀時，ring 不為別的 pipe 寫、不放掉；讀到結尾也送關掉 | `python3 scripts/test.py ipc tla`（`Pipe.tla` 的 `NoStrayRead`、`NoStrayWrite`、`CloseHeard`、`RingReturned`） |
 | 新的 `unsafe`（`copy_out_of_ring`）在 Miri 底下 | `python3 scripts/test.py ipc miri` |
+
+### 2a
+
+| 項目 | 怎麼驗證 |
+| --- | --- |
+| renderer 那一側的 `Consumer` 背後是 ring：IO thread 收到 `PipeData` 只記寫了多少、叫醒讀的一方，讀的一方從 ring 複製（`read`），或直接接在自己的 buffer 後面（`read_into`）；照順序、不多讀、讀到結尾才 `Done`；說寫了的加上還沒讀的比 ring 長是壞訊息 | `cargo test -p ipc --lib -- data_pipe::`；`endpoint`、`pipe_in_message` 的測試；`endpoint::a_child_keeps_to_what_its_host_may_send_too` |
+| 讀的一端放掉時，先標成關掉、才送 `PipeClosed`：IO thread 看到同一塊 ring 被下一條管道要時，知道前一條已經不讀了 | `data_pipe::tests::a_ring_is_the_pipes_no_more_before_its_reader_tells_it_let_go`；`endpoint::a_ring_whose_reader_let_go_is_the_next_pipes_with_nothing_more_on_its_way` |
+| 收齊的 body 從 ring 直接讀到 body 的後面（`body_collector`），沒有另外接成一塊的那一次：每個位元組複製 2 次；串流的 body 由讀它的 thread 從 ring 複製（第 17 條） | `cargo test -p shell --test it -- hot_paths::`（`a_streamed_body` 的 `ipc::CopyFromRing [CrRendererMain]`、`a_workers_fetch` 的 `[DedicatedWorker thread]`；收齊的在 `Chrome_ChildIOThread`）；少的那一次複製不是 span，由 2b 的 `bench.py ipc` 量 |
+| `body_collector` 照舊：照 `Content-Length` 先留空間、不超過上限、多一個位元組就失敗 | `cargo test -p renderer --lib -- body_collector` |
+| 讀的一方從 ring 複製（`copy_out_of_ring` 接在呼叫的人的 `Vec` 後面）在 Miri 底下 | `python3 scripts/test.py ipc miri`（核心和 `data_pipe::` 的單元測試，和端點的測試） |
 
 ## 做過的檢查
 
@@ -139,3 +149,13 @@
 - **備用：全部留著對 8 MiB**（第 15 條；臨時把 `RING_SPARE` 改成上限，`python3 scripts/bench.py ipc --against 03948f8e --cases medium-scripts --runs 5`）：1021.3（1000.0–1043.5）對 1008.4（967.7–1025.6）MiB/s，時間比 0.99，區間重疊。開 trace 跑一次：全部留著新建 37 塊 256 KiB、1 塊 64 KiB，不放。全部留著不比較快，所以不量 16 MiB，備用留 8 MiB。
 - 三個臨時改動都已還原（`git diff` 只剩 `BODY_PIPE_CAPACITY` 的註解：寫明 512 KiB 是 Chromium 在 ChromeOS 和 32 位元上的、2 MiB 在這裡沒有比較快）。`../machopo-against` 留在 `03948f8e`。
 - **第 1 段做完**（1c 的改動上，Linux）：`cargo test --workspace --no-fail-fast` 7,723 個通過、0 個失敗、2 個 ignored（70 個 binary）；`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py docs` 通過。
+
+### 2a（2026-12-16，Linux）
+
+- **新的測試**：`data_pipe` 的單元測試，背後是 ring 的那一種（ring 用 `Rings` 寫進一塊 `HeapMemory`）：照寫的位置讀、繞過 ring 的結尾、`read` 和 `read_into` 混著讀、每次讀都回報、結尾之前讀完剩下的；說寫了的加上還沒讀的比 ring 長是 `Full`，讀了才有空間；讀的一方放掉時，它的 `ReadObserver` 被 drop 之前已經標成關掉；沒東西讀之後有新的才叫醒、開始 watch 時可讀就當場叫、結尾也叫；同一個 process 的那一種的 `read_into`。`core::region` 的 `copy_out_of_ring` 接在呼叫的人的 `Vec` 後面、空間不夠就不複製。`body_collector` 照 `Content-Length` 留的空間改從 `start` 測（原本測的 `append` 拿掉了）。`hot_paths` 的 `a_streamed_body`、`a_workers_fetch` 改成在讀的 thread 上 `ipc::CopyFromRing`。
+- **mutation test**（`python3 scripts/test.py mutate rfcs/0217-data-pipe-ring/mutants-2a.toml`，20 條；`ipc` 的用 `cargo test -p ipc`，`body_collector` 的用它的單元測試）：全部抓到。「寫了之後不叫醒讀的一方」第一次編譯不過（`None` 沒寫型別），改好單獨跑之後抓到。沒有列進清單、照程式看是等價的：同一個 process 的那一種 `read_into` 先 `try_reserve`（拿掉時 `extend_from_slice` 照樣長，只是沒有記憶體時 abort 而不是回錯誤，測不到）；`body_collector` 改回 `read` 加上接起來（行為一樣，多一次複製，不是 span：由 2b 的 `bench.py ipc` 量）。
+- **Miri**（`python3 scripts/test.py ipc miri`，這一步起也跑 `data_pipe::` 的單元測試）：核心和 `data_pipe` 的單元測試 73 個（1 個照設計跳過），816 秒；端點的整合測試 35 個，約 2 小時（同時跑著 fuzz、壓力測試和 WPT）；都通過，沒有洩漏。
+- **fuzz**（`python3 scripts/test.py ipc fuzz`，各 5 分鐘）：`endpoint` 847,119 次、`frame` 11,825,332 次、`pipe` 700,064 次、`region` 665,679 次，沒有失敗。
+- **壓力測試**（`python3 scripts/test.py boundary pipes-past-the-ring-limit fetches-unread fetches-unread-at-once`）：照預期。`pipes-past-the-ring-limit` 通過（Browser 多 31 MiB、renderer 最多 146 MiB、開著的檔案 206 個）；`fetches-unread` 通過（29 MiB）；`fetches-unread-at-once` 是預期的 `browser-memory`（381 MiB）。
+- **WPT**（`python3 scripts/test.py wpt fetch/ xhr/ workers/ html/semantics/scripting-1/ FileAPI/`）：16,866 個檢查，都照預期（33 個 known intermittent）。
+- **其他**：`cargo test -p ipc -p renderer -p net -p blob_storage -p browser -p dom_js`、`-p shell --test it -- hot_paths::`（15）通過；`cargo clippy -p ipc -p renderer -p shell --all-targets -- -D warnings`、`cargo fmt`、`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 通過。協定的訊息沒有改，`Pipe.tla` 沒有重跑；Verus 證明的檔案沒有動。

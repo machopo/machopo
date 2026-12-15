@@ -25,7 +25,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use base::AtomicSequenceNumber;
-use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -35,8 +34,8 @@ use crate::core::channel::{self, Gone, Receiver, SendError as ChannelError, Send
 use crate::core::control::{CONTROL_DESTINATION, Control};
 use crate::core::frame::{BadMessage, Message};
 use crate::core::pipe::{Incoming, Outgoing, ReadReport};
-use crate::core::region::{Memory, Pool, Rings, Table, class_len, copy_out_of_ring};
-use crate::data_pipe::{self, Consumer, Producer, Read, ReadObserver, TryWriteError};
+use crate::core::region::{Memory, Pool, Rings, Table, class_len};
+use crate::data_pipe::{self, Consumer, Read, ReadObserver, RingProducer, TryWriteError};
 use crate::shared_buffer::{self, Mapped, Owner, Relayed, Writer};
 
 /// What there is for an endpoint to do.
@@ -959,15 +958,12 @@ impl<P: Platform> Drop for Reporter<P> {
     }
 }
 
-/// What the reading end keeps for a pipe the peer writes: where its bytes
-/// go, and the ring they come in.
-struct Piped<P: Platform> {
-    producer: Producer,
-    /// The ring's mapping, kept till the pipe is over here.
-    memory: Arc<P::Memory>,
+/// What the reading end keeps for a pipe the peer writes: what its
+/// reader is told of the bytes the peer writes into its ring, and which
+/// ring that is. The reader has the ring's mapping, and reads it.
+struct Piped {
+    producer: RingProducer,
     ring: u32,
-    /// All the bytes copied out of the ring: where the next are.
-    received: u64,
 }
 
 /// A message for the layer above, on the IO thread.
@@ -1094,7 +1090,7 @@ pub struct Endpoint<P: Platform> {
     /// into.
     granted: usize,
     /// The pipes the peer writes, and where their bytes go.
-    incoming: Incoming<Piped<P>>,
+    incoming: Incoming<Piped>,
     /// The reading ends of pipes the peer opened, until a message names
     /// them.
     arrived: Vec<(u32, Consumer)>,
@@ -1728,7 +1724,7 @@ fn turn<P: Platform>(
 fn control<P: Platform>(
     inner: &Arc<Inner<P>>,
     table: &mut Table<Arc<P::Memory>>,
-    incoming: &mut Incoming<Piped<P>>,
+    incoming: &mut Incoming<Piped>,
     arrived: &mut Vec<(u32, Consumer)>,
     lanes: &mut Lanes<P>,
     granted: &mut usize,
@@ -1972,18 +1968,9 @@ fn control<P: Platform>(
                 Some((held, true)) => drop(incoming.cancel(held)),
                 None => {}
             }
-            let len = memory.len();
-            let capacity = u32::try_from(len).map_err(|_| BadMessage::Rejected)?;
-            let (producer, mut consumer) = data_pipe::create(len);
-            incoming.opened(
-                pipe,
-                Piped {
-                    producer,
-                    memory,
-                    ring,
-                    received: 0,
-                },
-            )?;
+            let capacity = u32::try_from(memory.len()).map_err(|_| BadMessage::Rejected)?;
+            let (producer, mut consumer) = data_pipe::ring(memory);
+            incoming.opened(pipe, Piped { producer, ring })?;
             consumer.observe(Box::new(Reporter {
                 inner: inner.clone(),
                 pipe,
@@ -1996,26 +1983,13 @@ fn control<P: Platform>(
             let Some(piped) = incoming.get(pipe)? else {
                 return Ok(());
             };
-            // Its reader went: the close is on its way to the peer, which
-            // may give the ring to another pipe once it has it. Nothing
-            // is read out of it for this one. (A reader that goes while
-            // these are copied out has them let go, below.)
-            if piped.producer.is_closed() {
-                incoming.cancel(pipe);
-                return Ok(());
-            }
-            let bytes = usize::try_from(count)
-                .ok()
-                .and_then(|count| copy_out_of_ring(&*piped.memory, piped.received, count))
-                .ok_or(BadMessage::PipeOverrun { pipe })?;
-            piped.received = piped
-                .received
-                .checked_add(u64::from(count))
-                .ok_or(BadMessage::PipeOverrun { pipe })?;
-            match piped.producer.try_write(Bytes::from(bytes)) {
+            // Its reader is told; it copies them out of the ring itself.
+            match piped.producer.wrote(count) {
                 Ok(()) => Ok(()),
                 Err(TryWriteError::Full) => Err(BadMessage::PipeOverrun { pipe }),
-                // Its reader went: the close is on its way to the peer.
+                // Its reader went: the close is on its way to the peer,
+                // which may give the ring to another pipe once it has it.
+                // Nothing more is read out of it for this one.
                 Err(TryWriteError::Closed) => {
                     incoming.cancel(pipe);
                     Ok(())

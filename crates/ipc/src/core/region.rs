@@ -123,42 +123,57 @@ pub fn copy_out<M: Memory + ?Sized>(memory: &M, offset: usize, into: &mut [u8]) 
 }
 
 /// A pipe's `count` bytes from `from` on, in the ring `memory` is (where
-/// [`ring::runs`] says), copied out into a vector of their own. `None`
-/// when the ring doesn't hold that many. As [`copy_out`]: what the peer
-/// writes meanwhile comes out as whatever bytes were there.
+/// [`ring::runs`] says), copied out onto the end of `into`, into room it
+/// has already (its spare capacity: the caller reserves it). `false`, and
+/// nothing copied, when the ring doesn't hold that many or `into` has no
+/// room for them. As [`copy_out`]: what the peer writes meanwhile comes
+/// out as whatever bytes were there.
 pub fn copy_out_of_ring<M: Memory + ?Sized>(
     memory: &M,
     from: u64,
     count: usize,
-) -> Option<Vec<u8>> {
+    into: &mut Vec<u8>,
+) -> bool {
     let len = memory.len();
-    let runs = ring::runs(u64::try_from(len).ok()?, from, u64::try_from(count).ok()?)?;
+    let Some(runs) = u64::try_from(len)
+        .ok()
+        .zip(u64::try_from(count).ok())
+        .and_then(|(len, count)| ring::runs(len, from, count))
+    else {
+        return false;
+    };
     // Both no more than the ring's length, a `usize` (proved, and checked
     // again here, where the copies rest on it).
-    let (at, first) = (
-        usize::try_from(runs.at).ok()?,
-        usize::try_from(runs.first).ok()?,
-    );
-    let second = count.checked_sub(first)?;
+    let (Ok(at), Ok(first)) = (usize::try_from(runs.at), usize::try_from(runs.first)) else {
+        return false;
+    };
+    let Some(second) = count.checked_sub(first) else {
+        return false;
+    };
     let within = at.checked_add(first).is_some_and(|end| end <= len) && second <= len;
-    if !within {
-        return None;
+    if !within || into.spare_capacity_mut().len() < count {
+        return false;
     }
     let _copy = crate::trace::copy_span!("ipc::CopyFromRing", count);
-    let mut bytes = Vec::with_capacity(count);
-    let spare = bytes.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    let spare = into.spare_capacity_mut().as_mut_ptr().cast::<u8>();
     // SAFETY: the first run is `first` bytes from `at` and the second
     // `second` from the start, both within the memory's length (checked
-    // above), which is readable; the vector's spare capacity is `count`
-    // bytes, `first + second`, this process's own and apart from the
-    // memory.
+    // above), which is readable; `into`'s spare capacity is at least
+    // `count` bytes, `first + second` (checked above), this process's own
+    // and apart from the memory.
     unsafe {
         std::ptr::copy_nonoverlapping(memory.ptr().add(at), spare, first);
         std::ptr::copy_nonoverlapping(memory.ptr(), spare.add(first), second);
     }
-    // SAFETY: the `count` bytes of capacity were just written.
-    unsafe { bytes.set_len(count) };
-    Some(bytes)
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "`count` is no more than `into`'s spare capacity: the sum is at most its capacity, a `usize`"
+    )]
+    let filled = into.len() + count;
+    // SAFETY: the `count` bytes of capacity after its length were just
+    // written.
+    unsafe { into.set_len(filled) };
+    true
 }
 
 /// Runs of `N` bytes of a memory one after another, each copied out as
@@ -1215,22 +1230,33 @@ mod tests {
         let (mut rings, table) = rings(1 << 20);
         let (number, len) = rings.take(1).unwrap();
         let memory = table.named(number, 0).unwrap();
-        // Across the end: some at the end, the rest from the start.
+        let out = |from: u64, count: usize, room: usize| {
+            let mut into = b"before".to_vec();
+            into.reserve_exact(room);
+            copy_out_of_ring(memory.as_ref(), from, count, &mut into).then_some(into)
+        };
+        // Across the end: some at the end, the rest from the start, after
+        // what `into` had.
         let from = 3 * len as u64 - 10;
         assert!(rings.write(number, from, 0, &pattern(30, 1)));
         assert_eq!(
-            copy_out_of_ring(memory.as_ref(), from, 30),
-            Some(pattern(30, 1))
+            out(from, 30, 30),
+            Some([&b"before"[..], &pattern(30, 1)].concat())
         );
-        assert_eq!(copy_out_of_ring(memory.as_ref(), from, 0), Some(Vec::new()));
+        assert_eq!(out(from, 0, 0), Some(b"before".to_vec()));
         // The whole ring at once, from where it ends.
         assert!(rings.write(number, len as u64, 0, &pattern(len, 2)));
         assert_eq!(
-            copy_out_of_ring(memory.as_ref(), len as u64, len),
-            Some(pattern(len, 2))
+            out(len as u64, len, len),
+            Some([&b"before"[..], &pattern(len, 2)].concat())
         );
-        // More than the ring holds is no read.
-        assert_eq!(copy_out_of_ring(memory.as_ref(), 0, len + 1), None);
+        // More than the ring holds is no read, and so is more than `into`
+        // has room for.
+        assert_eq!(out(0, len + 1, len + 1), None);
+        let mut into = Vec::with_capacity(29);
+        assert!(into.capacity() < 30);
+        assert!(!copy_out_of_ring(memory.as_ref(), from, 30, &mut into));
+        assert!(into.is_empty());
     }
 
     #[test]

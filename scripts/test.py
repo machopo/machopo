@@ -1691,8 +1691,8 @@ def cmd_ipc(args: argparse.Namespace) -> int:
     target, not the one cargo-fuzz defaults to (a prebuilt cargo-fuzz is
     musl's, which ASan can't link).
 
-    `miri`: the core's unit tests, and the endpoint's tests that use little
-    data, under Miri (`rustup +<the nightly> component add miri`), with
+    `miri`: the core's unit tests and the data pipe's, and the endpoint's
+    tests that use little data, under Miri (`rustup +<the nightly> component add miri`), with
     strict provenance, in a target directory of its own (target/miri).
 
     `models`: what a channel's threads share (its sending side's queue
@@ -1757,11 +1757,12 @@ def cmd_ipc(args: argparse.Namespace) -> int:
             MIRIFLAGS="-Zmiri-strict-provenance",
             CARGO_TARGET_DIR=str(ROOT / "target" / "miri"),
         )
-        # The core's unit tests, then a whole endpoint over the platform
+        # The core's unit tests and the data pipe's (a pipe's reader
+        # copies out of its ring), then a whole endpoint over the platform
         # within one process: its messages each way, and what a peer that
         # isn't ours sends (the tests with little data: Miri is slow).
         commands = [
-            ["cargo", f"+{ipc_nightly()}", "miri", "test", "-p", "ipc", "--lib", "core::"],
+            ["cargo", f"+{ipc_nightly()}", "miri", "test", "-p", "ipc", "--lib", "--", "core::", "data_pipe::"],
             ["cargo", f"+{ipc_nightly()}", "miri", "test", "-p", "ipc", "--test", "it", "--", *IPC_MIRI_ENDPOINT_TESTS],
         ]
         for command in commands:

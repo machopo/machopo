@@ -405,7 +405,9 @@ fn a_large_script() {
 /// A body of 1 MiB the page fetches and reads: the head and the end
 /// are messages, and the body is streamed in a data pipe, which the
 /// browser's IO thread sends on in pieces. Across processes each piece
-/// is copied twice: into the pipe's ring, and out of it.
+/// is copied twice: into the pipe's ring, and out of it, by the thread
+/// that reads the stream (the renderer's IO thread is told only how many
+/// came).
 #[test]
 fn a_streamed_body() {
     let routes = [
@@ -428,7 +430,7 @@ fn a_streamed_body() {
             "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
             "1 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
-            "1 MiB ipc::CopyFromRing [Chrome_ChildIOThread]",
+            "1 MiB ipc::CopyFromRing [CrRendererMain]",
             "1 MiB ipc::CopyToRing [Chrome_IOThread]",
             "1 ipc::NewRing of 512 KiB [NetworkService]",
         ]
@@ -822,8 +824,9 @@ fn a_workers_imported_script() {
 
 /// A dedicated worker's `fetch()` of 1 KiB, read whole: the worker's
 /// thread sends the request, and takes the head and the end as tasks;
-/// the body streams in a data pipe (one piece). The worker's own script
-/// is loaded before the marks, in a pipe whose ring the body has again.
+/// the body streams in a data pipe (one piece), which the worker's
+/// thread copies out of its ring. The worker's own script is loaded
+/// before the marks, in a pipe whose ring the body has again.
 #[test]
 fn a_workers_fetch() {
     let routes = [
@@ -863,7 +866,7 @@ fn a_workers_fetch() {
             "1 Send RendererHostMsg::FetchResource [DedicatedWorker thread]",
             "1 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
-            "1 KiB ipc::CopyFromRing [Chrome_ChildIOThread]",
+            "1 KiB ipc::CopyFromRing [DedicatedWorker thread]",
             "1 KiB ipc::CopyToRing [Chrome_IOThread]",
         ]
     );

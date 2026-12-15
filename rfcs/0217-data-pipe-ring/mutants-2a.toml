@@ -1,0 +1,152 @@
+# Step 2a: the receiving end's consumer reads its pipe's ring itself.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "ipc"]
+timeout = 600
+
+# data_pipe: the reader of a ring
+
+[[mutant]]
+name = "a ring's reader never asks to be woken"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''            state.armed = true;
+            return Err(Read::Empty);'''
+to = '''            return Err(Read::Empty);'''
+
+[[mutant]]
+name = "a ring's reader reads past what was written"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''        let count = usize::try_from(unread).map_or(max, |unread| unread.min(max));'''
+to = '''        let count = max.min(65536);'''
+
+[[mutant]]
+name = "a ring's end before what is left in it is read"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''        let unread = state.unread();
+        if unread == 0 {
+            if state.producer_closed {'''
+to = '''        let unread = state.unread();
+        if unread == 0 || state.producer_closed {
+            if state.producer_closed {'''
+
+[[mutant]]
+name = "a ring's reader never moves past what it read"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''            .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));'''
+to = '''            .saturating_add(0);'''
+
+[[mutant]]
+name = "a ring read from its start"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''                if !copy_out_of_ring(&*ring.memory, from, count, &mut part) {'''
+to = '''                if !copy_out_of_ring(&*ring.memory, from % 2, count, &mut part) {'''
+
+[[mutant]]
+name = "a ring read onto a buffer from its start"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''                if !copy_out_of_ring(&*ring.memory, from, count, into) {'''
+to = '''                if !copy_out_of_ring(&*ring.memory, from % 2, count, into) {'''
+
+[[mutant]]
+name = "no room made in the buffer for a ring's bytes"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''                into.try_reserve(count)?;'''
+to = ''''''
+
+[[mutant]]
+name = "a read onto a buffer never told"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''            observer.read(count);'''
+to = ''''''
+
+[[mutant]]
+name = "a ring's pipe holds nothing"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''            Pipe::Ring(ring) => ring.memory.len(),'''
+to = '''            Pipe::Ring(_) => 0,'''
+
+[[mutant]]
+name = "a ring readable already not told at once"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''                let readable = state.unread() > 0 || state.producer_closed;'''
+to = '''                let readable = state.producer_closed;'''
+
+[[mutant]]
+name = "a ring's reader that let go still taken for its reader"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''            Pipe::Ring(ring) => {
+                let mut state = ring.lock();
+                state.consumer_closed = true;'''
+to = '''            Pipe::Ring(ring) => {
+                let mut state = ring.lock();'''
+
+# data_pipe: the IO thread's end of a ring
+
+[[mutant]]
+name = "a ring written on past its reader"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''            let mut state = self.ring.lock();
+            if state.consumer_closed {
+                return Err(TryWriteError::Closed);
+            }'''
+to = '''            let mut state = self.ring.lock();'''
+
+[[mutant]]
+name = "a ring written on past what it holds"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''            if u64::from(count) > len.saturating_sub(state.unread()) {'''
+to = '''            if u64::from(count) > len {'''
+
+[[mutant]]
+name = "what was written in a ring never told its reader"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''            state.written = written;'''
+to = ''''''
+
+[[mutant]]
+name = "a ring's reader not woken for what was written"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''            state.written = written;
+            state.wake_consumer()'''
+to = '''            state.written = written;
+            None::<OnReadable>'''
+
+[[mutant]]
+name = "a ring's pipe never ends"
+file = "crates/ipc/src/data_pipe.rs"
+from = '''            let mut state = self.ring.lock();
+            state.producer_closed = true;'''
+to = '''            let mut state = self.ring.lock();'''
+
+# endpoint
+
+[[mutant]]
+name = "a host that writes past the ring taken at its word"
+file = "crates/ipc/src/endpoint.rs"
+from = '''                Err(TryWriteError::Full) => Err(BadMessage::PipeOverrun { pipe }),'''
+to = '''                Err(TryWriteError::Full) => Ok(()),'''
+
+# body_collector: read straight onto the body
+
+[[mutant]]
+name = "a body read past the most kept"
+file = "crates/renderer/src/body_collector.rs"
+from = '''            pipe.read_into(&mut reading.body, room)'''
+to = '''            pipe.read_into(&mut reading.body, usize::MAX)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "body_collector"]
+
+[[mutant]]
+name = "a body at the most kept that has more taken whole"
+file = "crates/renderer/src/body_collector.rs"
+from = '''                Read::Data(_) => return Drained::Failed(too_long(&reading.head.url, limit)),'''
+to = '''                Read::Data(_) => Ok(ReadInto::Done),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "body_collector"]
+
+[[mutant]]
+name = "no room made for the body its length says"
+file = "crates/renderer/src/body_collector.rs"
+from = '''        let kept = body.try_reserve(reserved).map_err(|_| no_memory(&head.url));'''
+to = '''        let kept = body.try_reserve(0).map_err(|_| no_memory(&head.url));'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "body_collector"]

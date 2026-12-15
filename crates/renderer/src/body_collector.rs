@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use ipc::data_pipe::{Consumer, Read};
+use ipc::data_pipe::{Consumer, Read, ReadInto};
 use protocol::network::{
     CompletionStatus, NetError, NetErrorCode, RedirectInfo, ResourceResponse, ResponseHead,
 };
@@ -138,7 +138,7 @@ impl BodyCollector {
         let mut body = Vec::new();
         // Room for all of it at once, as far as its `Content-Length` says.
         let reserved = expected_len(&head).unwrap_or(0).min(self.limit);
-        let kept = append(&mut body, &[], reserved, self.limit, &head.url);
+        let kept = body.try_reserve(reserved).map_err(|_| no_memory(&head.url));
         let mut loads = self.loads();
         if loads.closed {
             drop(loads);
@@ -307,52 +307,48 @@ fn expected_len(head: &ResponseHead) -> Option<usize> {
     value.trim().parse().ok()
 }
 
-/// Appends `part` to `body`, first making room for `reserved` bytes if
-/// it has none: past `limit`, or with no memory for it, the body can't be
-/// kept.
-fn append(
-    body: &mut Vec<u8>,
-    part: &[u8],
-    reserved: usize,
-    limit: usize,
-    url: &str,
-) -> Result<(), NetError> {
-    // `body` is never longer than `limit`.
-    if part.len() > limit.saturating_sub(body.len()) {
-        return Err(NetError::new(
-            NetErrorCode::InsufficientResources,
-            format!("{url}: the body is longer than the renderer keeps ({limit} bytes)"),
-        ));
-    }
-    let room = if body.capacity() == 0 {
-        reserved.max(part.len())
-    } else {
-        part.len()
-    };
-    if body.try_reserve(room).is_err() {
-        return Err(NetError::new(
-            NetErrorCode::InsufficientResources,
-            format!("{url}: no memory for the body"),
-        ));
-    }
-    body.extend_from_slice(part);
-    Ok(())
+/// The body is longer than `limit`, the most the renderer keeps.
+fn too_long(url: &str, limit: usize) -> NetError {
+    NetError::new(
+        NetErrorCode::InsufficientResources,
+        format!("{url}: the body is longer than the renderer keeps ({limit} bytes)"),
+    )
 }
 
-/// Reads `reading`'s pipe until it is empty or over.
+/// There was no memory for the body.
+fn no_memory(url: &str) -> NetError {
+    NetError::new(
+        NetErrorCode::InsufficientResources,
+        format!("{url}: no memory for the body"),
+    )
+}
+
+/// Reads `reading`'s pipe until it is empty or over, straight onto the
+/// end of its body (out of the pipe's ring, with no copy of their own
+/// between).
 fn drain(reading: &mut Reading, limit: usize) -> Drained {
     loop {
         let Some(pipe) = reading.pipe.as_mut() else {
             return Drained::Ended;
         };
-        match pipe.read(usize::MAX) {
-            Read::Data(part) => {
-                if let Err(error) = append(&mut reading.body, &part, 0, limit, &reading.head.url) {
-                    return Drained::Failed(error);
-                }
+        // `body` is never longer than `limit`.
+        let room = limit.saturating_sub(reading.body.len());
+        let read = if room == 0 {
+            // As much as may be kept: one byte more is one too many. Not
+            // read onto the body, which would grow for it.
+            match pipe.read(1) {
+                Read::Data(_) => return Drained::Failed(too_long(&reading.head.url, limit)),
+                Read::Empty => Ok(ReadInto::Empty),
+                Read::Done => Ok(ReadInto::Done),
             }
-            Read::Empty => return Drained::Pending,
-            Read::Done => reading.pipe = None,
+        } else {
+            pipe.read_into(&mut reading.body, room)
+        };
+        match read {
+            Ok(ReadInto::Data(_)) => {}
+            Ok(ReadInto::Empty) => return Drained::Pending,
+            Ok(ReadInto::Done) => reading.pipe = None,
+            Err(_) => return Drained::Failed(no_memory(&reading.head.url)),
         }
     }
 }
@@ -921,11 +917,30 @@ pub(crate) mod tests {
         );
         assert_eq!(expected_len(&head(&[("content-type", "300")])), None);
         assert_eq!(expected_len(&head(&[("content-length", "x")])), None);
-        let mut body = Vec::new();
-        append(&mut body, b"ab", 300, 1000, "u").unwrap();
-        assert!(body.capacity() >= 300, "{}", body.capacity());
-        append(&mut body, b"cd", 300, 1000, "u").unwrap();
-        assert_eq!(body, b"abcd");
+        // Made before the first bytes are read onto it.
+        let collector = BodyCollector::default();
+        let (mut producer, consumer) = data_pipe::create(64);
+        write(&mut producer, b"ab");
+        let at_once = collector.start(
+            LOAD,
+            Answer::Resource,
+            head(&[("content-length", "300")]),
+            consumer,
+            || {},
+        );
+        assert!(at_once.is_none());
+        {
+            let loads = collector.loads();
+            let Some(Collecting::Reading(reading)) = loads.collecting.get(&LOAD) else {
+                panic!("load {LOAD:?} isn't being read");
+            };
+            assert_eq!(reading.body, b"ab");
+            assert!(
+                reading.body.capacity() >= 300,
+                "{}",
+                reading.body.capacity()
+            );
+        }
         // No more than the limit, whatever it says.
         let collector = BodyCollector::with_limit(1000);
         let (_producer, consumer) = data_pipe::create(64);

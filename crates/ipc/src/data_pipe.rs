@@ -8,13 +8,15 @@
 //! renderer's main thread) posts itself a task for it.
 //!
 //! Both ends are in one process: what is written is kept as the `Bytes`
-//! it came in, and read out without a copy. Between two processes there
-//! is one of these in each, and the bytes go from the one to the other in
-//! a ring of shared memory as long as this one's capacity (`core::pipe`):
-//! the sending side writes them in, and the receiving side copies them
-//! out and writes them with [`Producer::try_write`]. The ring is sized by
-//! the body's length when its writer knows it
-//! ([`Consumer::set_expected_len`]).
+//! it came in, and read out without a copy. Between two processes the
+//! bytes go from the one to the other in a ring of shared memory
+//! (`core::pipe`): the sending side reads them out of a pipe of its own
+//! and writes them into the ring, and the receiving side's consumer reads
+//! the ring itself, copying them out on whichever thread reads it
+//! ([`Consumer::read_into`] straight onto the end of the reader's own
+//! buffer); the receiving end's IO thread is told only how many were
+//! written. The ring is sized by the body's length when its writer knows
+//! it ([`Consumer::set_expected_len`]).
 //!
 //! A [`Consumer`] in a message crosses with it: serializing it, which
 //! only this crate's codec can, takes the pipe out of the value and opens
@@ -22,13 +24,15 @@
 //! the consumer of the pipe that end made (Mojo's handles in a message).
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{TryReserveError, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 use tokio::sync::Notify;
+
+use crate::core::region::{Memory, copy_out_of_ring};
 
 /// A pipe that holds at most `capacity` unread bytes (at least one).
 pub fn create(capacity: usize) -> (Producer, Consumer) {
@@ -49,7 +53,33 @@ pub fn create(capacity: usize) -> (Producer, Consumer) {
             shared: shared.clone(),
         },
         Consumer::of(Ends {
-            shared,
+            pipe: Pipe::Local(shared),
+            observer: None,
+            expected_len: None,
+        }),
+    )
+}
+
+/// A pipe whose bytes the peer writes into `memory`, a ring as long as the
+/// most the pipe holds unread: the receiving end of a pipe between
+/// processes. The producer is told how many were written; the consumer
+/// copies them out of the ring on the thread that reads it.
+pub(crate) fn ring(memory: Arc<dyn Memory + Send + Sync>) -> (RingProducer, Consumer) {
+    let ring = Arc::new(Ring {
+        memory,
+        state: Mutex::new(RingState {
+            written: 0,
+            read: 0,
+            producer_closed: false,
+            consumer_closed: false,
+            on_readable: None,
+            armed: false,
+        }),
+    });
+    (
+        RingProducer { ring: ring.clone() },
+        Consumer::of(Ends {
+            pipe: Pipe::Ring(ring),
             observer: None,
             expected_len: None,
         }),
@@ -96,6 +126,18 @@ pub enum Read {
 pub trait ReadObserver: Send {
     /// `count` bytes were read.
     fn read(&mut self, count: usize);
+}
+
+/// What [`Consumer::read_into`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadInto {
+    /// This many bytes, never 0, went onto the end of the buffer.
+    Data(usize),
+    /// Nothing yet; the producer may write more.
+    Empty,
+    /// Nothing more: everything written has been read, and the producer is
+    /// gone.
+    Done,
 }
 
 /// What the consumer gave to be called when the pipe becomes readable.
@@ -162,6 +204,137 @@ impl State {
     )]
     fn taken(&mut self, part: &Bytes) {
         self.unread -= part.len();
+    }
+}
+
+/// Both ends of a pipe whose bytes are in a ring ([`ring`]): the IO
+/// thread's, told how many the peer wrote, and the reader's. Its bytes
+/// are never behind the lock: the reader copies out of the ring with the
+/// lock let go, as only it moves `read`, and the peer writes no byte it
+/// hasn't read (it is told only of reads that are done).
+struct Ring {
+    memory: Arc<dyn Memory + Send + Sync>,
+    state: Mutex<RingState>,
+}
+
+impl Ring {
+    fn lock(&self) -> MutexGuard<'_, RingState> {
+        // Nothing panics while holding it; recover cleanly if poisoned.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Where the next of the unread bytes are, and how many to read of
+    /// them, `max` at most (at least one): or, with none, what reading
+    /// finds instead, asking to be told of more if it is
+    /// [`Read::Empty`].
+    fn unread(&self, max: usize) -> Result<(u64, usize), Read> {
+        let mut state = self.lock();
+        let unread = state.unread();
+        if unread == 0 {
+            if state.producer_closed {
+                return Err(Read::Done);
+            }
+            state.armed = true;
+            return Err(Read::Empty);
+        }
+        // No more than the ring's length, a `usize`.
+        let count = usize::try_from(unread).map_or(max, |unread| unread.min(max));
+        Ok((state.read, count))
+    }
+
+    /// `count` of the unread bytes were copied out.
+    fn read(&self, count: usize) {
+        let mut state = self.lock();
+        state.read = state
+            .read
+            .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+    }
+}
+
+struct RingState {
+    /// All the bytes the peer said it wrote: those past `read` are in the
+    /// ring, unread.
+    written: u64,
+    /// All the bytes the consumer copied out: never past `written`.
+    read: u64,
+    producer_closed: bool,
+    consumer_closed: bool,
+    on_readable: Option<OnReadable>,
+    /// As [`State::armed`].
+    armed: bool,
+}
+
+impl RingState {
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "`read` never passes `written`: a read takes no more than there is unread"
+    )]
+    fn unread(&self) -> u64 {
+        self.written - self.read
+    }
+
+    /// As [`State::wake_consumer`].
+    fn wake_consumer(&mut self) -> Option<OnReadable> {
+        if !std::mem::take(&mut self.armed) {
+            return None;
+        }
+        self.on_readable.clone()
+    }
+}
+
+/// The receiving IO thread's end of a pipe whose bytes are in a ring
+/// ([`ring`]): told how many the peer wrote. Dropping it ends the stream.
+pub(crate) struct RingProducer {
+    ring: Arc<Ring>,
+}
+
+impl RingProducer {
+    /// The peer wrote `count` more bytes into the ring.
+    /// [`TryWriteError::Full`] if they don't fit beside those not yet
+    /// read, which the peer, keeping to the reads it was told of, never
+    /// writes: its mistake.
+    pub(crate) fn wrote(&self, count: u32) -> Result<(), TryWriteError> {
+        let wake = {
+            let mut state = self.ring.lock();
+            if state.consumer_closed {
+                return Err(TryWriteError::Closed);
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            let len = u64::try_from(self.ring.memory.len()).unwrap_or(u64::MAX);
+            // `unread` is never past the ring's length: a room of 0 if it were.
+            if u64::from(count) > len.saturating_sub(state.unread()) {
+                return Err(TryWriteError::Full);
+            }
+            let Some(written) = state.written.checked_add(u64::from(count)) else {
+                return Err(TryWriteError::Full);
+            };
+            state.written = written;
+            state.wake_consumer()
+        };
+        if let Some(on_readable) = wake {
+            on_readable();
+        }
+        Ok(())
+    }
+
+    /// The consumer is gone: nothing written would be read.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.ring.lock().consumer_closed
+    }
+}
+
+impl Drop for RingProducer {
+    fn drop(&mut self) {
+        let wake = {
+            let mut state = self.ring.lock();
+            state.producer_closed = true;
+            state.wake_consumer()
+        };
+        if let Some(on_readable) = wake {
+            on_readable();
+        }
     }
 }
 
@@ -273,10 +446,18 @@ pub struct Consumer {
 
 /// A consumer's hold on its pipe.
 struct Ends {
-    shared: Arc<Shared>,
+    pipe: Pipe,
     observer: Option<Box<dyn ReadObserver>>,
     /// How many bytes the producer will write in all, when it knows.
     expected_len: Option<u64>,
+}
+
+/// Where a consumer's bytes are.
+enum Pipe {
+    /// In this process, as they were written.
+    Local(Arc<Shared>),
+    /// In a ring the peer writes.
+    Ring(Arc<Ring>),
 }
 
 impl Consumer {
@@ -305,7 +486,10 @@ impl Consumer {
     /// How many unread bytes the pipe holds at most; 0 once it was taken
     /// out.
     pub fn capacity(&mut self) -> usize {
-        self.ends().map_or(0, |ends| ends.shared.lock().capacity)
+        self.ends().map_or(0, |ends| match &ends.pipe {
+            Pipe::Local(shared) => shared.lock().capacity,
+            Pipe::Ring(ring) => ring.memory.len(),
+        })
     }
 
     /// How many bytes the producer will write in all, if its writer said
@@ -327,37 +511,113 @@ impl Consumer {
     }
 
     /// Takes at most `max` bytes (at least one) of what was written, without
-    /// waiting: a chunk as it was written, or its first `max` bytes.
-    /// [`Read::Empty`] asks for the watcher to be called once there is more.
+    /// waiting: a chunk as it was written, or its first `max` bytes; out of
+    /// a ring, as many as there are, copied. [`Read::Empty`] asks for the
+    /// watcher to be called once there is more.
     pub fn read(&mut self, max: usize) -> Read {
         let max = max.max(1);
         let Some(ends) = self.ends() else {
             return Read::Done;
         };
-        let part = {
-            let mut state = ends.shared.lock();
-            let Some(mut front) = state.chunks.pop_front() else {
-                if state.producer_closed {
+        let part = match &ends.pipe {
+            Pipe::Local(shared) => {
+                let part = {
+                    let mut state = shared.lock();
+                    let Some(mut front) = state.chunks.pop_front() else {
+                        if state.producer_closed {
+                            return Read::Done;
+                        }
+                        state.armed = true;
+                        return Read::Empty;
+                    };
+                    let part = if front.len() > max {
+                        let head = front.split_to(max);
+                        state.chunks.push_front(front);
+                        head
+                    } else {
+                        front
+                    };
+                    state.taken(&part);
+                    part
+                };
+                shared.writable.notify_one();
+                part
+            }
+            Pipe::Ring(ring) => {
+                let (from, count) = match ring.unread(max) {
+                    Ok(unread) => unread,
+                    Err(found) => return found,
+                };
+                let mut part = Vec::with_capacity(count);
+                // Never false: `count` is unread, so in the ring, and the
+                // vector has room for it.
+                if !copy_out_of_ring(&*ring.memory, from, count, &mut part) {
                     return Read::Done;
                 }
-                state.armed = true;
-                return Read::Empty;
-            };
-            let part = if front.len() > max {
-                let head = front.split_to(max);
-                state.chunks.push_front(front);
-                head
-            } else {
-                front
-            };
-            state.taken(&part);
-            part
+                ring.read(count);
+                Bytes::from(part)
+            }
         };
-        ends.shared.writable.notify_one();
         if let Some(observer) = &mut ends.observer {
             observer.read(part.len());
         }
         Read::Data(part)
+    }
+
+    /// Reads at most `max` bytes (at least one) of what was written onto
+    /// the end of `into`, without waiting (Mojo's `ReadData`): out of a
+    /// ring, copied there once, where [`read`](Self::read) copies them
+    /// into bytes of their own first. An error, and nothing read, if
+    /// `into` can't grow by them. [`ReadInto::Empty`] asks for the watcher
+    /// to be called once there is more.
+    pub fn read_into(
+        &mut self,
+        into: &mut Vec<u8>,
+        max: usize,
+    ) -> Result<ReadInto, TryReserveError> {
+        let max = max.max(1);
+        let Some(ends) = self.ends() else {
+            return Ok(ReadInto::Done);
+        };
+        let count = match &ends.pipe {
+            Pipe::Local(shared) => {
+                // What the next read takes: no other reader takes it first.
+                let next = shared
+                    .lock()
+                    .chunks
+                    .front()
+                    .map(|front| front.len().min(max));
+                if let Some(next) = next {
+                    into.try_reserve(next)?;
+                }
+                return Ok(match self.read(next.unwrap_or(max)) {
+                    Read::Data(part) => {
+                        into.extend_from_slice(&part);
+                        ReadInto::Data(part.len())
+                    }
+                    Read::Empty => ReadInto::Empty,
+                    Read::Done => ReadInto::Done,
+                });
+            }
+            Pipe::Ring(ring) => {
+                let (from, count) = match ring.unread(max) {
+                    Ok(unread) => unread,
+                    Err(Read::Empty) => return Ok(ReadInto::Empty),
+                    Err(_) => return Ok(ReadInto::Done),
+                };
+                into.try_reserve(count)?;
+                // Never false, as in `read`.
+                if !copy_out_of_ring(&*ring.memory, from, count, into) {
+                    return Ok(ReadInto::Done);
+                }
+                ring.read(count);
+                count
+            }
+        };
+        if let Some(observer) = &mut ends.observer {
+            observer.read(count);
+        }
+        Ok(ReadInto::Data(count))
     }
 
     /// Has `observer` told of every read from now on, and of the end.
@@ -381,12 +641,21 @@ impl Consumer {
             return;
         };
         let on_readable: OnReadable = Arc::new(on_readable);
-        let readable = {
-            let mut state = ends.shared.lock();
-            state.on_readable = Some(on_readable.clone());
-            let readable = state.readable();
-            state.armed = !readable;
-            readable
+        let readable = match &ends.pipe {
+            Pipe::Local(shared) => {
+                let mut state = shared.lock();
+                state.on_readable = Some(on_readable.clone());
+                let readable = state.readable();
+                state.armed = !readable;
+                readable
+            }
+            Pipe::Ring(ring) => {
+                let mut state = ring.lock();
+                state.on_readable = Some(on_readable.clone());
+                let readable = state.unread() > 0 || state.producer_closed;
+                state.armed = !readable;
+                readable
+            }
         };
         if readable {
             on_readable();
@@ -395,15 +664,27 @@ impl Consumer {
 }
 
 impl Drop for Ends {
+    // Before the observer goes, which tells the peer the pipe was let go:
+    // its ring is the peer's to give another pipe then, and the IO thread
+    // knows this pipe is not the one to write it.
     fn drop(&mut self) {
-        {
-            let mut state = self.shared.lock();
-            state.consumer_closed = true;
-            state.chunks.clear();
-            state.unread = 0;
-            state.on_readable = None;
+        match &self.pipe {
+            Pipe::Local(shared) => {
+                {
+                    let mut state = shared.lock();
+                    state.consumer_closed = true;
+                    state.chunks.clear();
+                    state.unread = 0;
+                    state.on_readable = None;
+                }
+                shared.writable.notify_one();
+            }
+            Pipe::Ring(ring) => {
+                let mut state = ring.lock();
+                state.consumer_closed = true;
+                state.on_readable = None;
+            }
         }
-        self.shared.writable.notify_one();
     }
 }
 
@@ -497,7 +778,222 @@ impl fmt::Debug for Consumer {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
+    use crate::core::region::{HeapMemory, MIN_REGION_LEN, Rings};
+
+    const LEN: usize = MIN_REGION_LEN;
+
+    /// A ring as a peer writes it, and the pipe over it: what the peer
+    /// sent, and how much of it the reader has yet to read as the peer
+    /// knows (all it sent: the reports aren't followed).
+    struct Peer {
+        rings: Rings<Arc<HeapMemory>>,
+        sent: u64,
+        producer: RingProducer,
+    }
+
+    impl Peer {
+        fn new() -> (Self, Consumer) {
+            let mut rings = Rings::new(LEN, 0);
+            let memory = Arc::new(HeapMemory::new(LEN));
+            rings.add(1, memory.clone()).unwrap();
+            assert_eq!(rings.take(LEN), Some((1, LEN)));
+            let (producer, consumer) = ring(memory);
+            let peer = Self {
+                rings,
+                sent: 0,
+                producer,
+            };
+            (peer, consumer)
+        }
+
+        /// Writes `bytes` after what the reader read (`read` of all
+        /// sent), and tells the pipe.
+        fn send(&mut self, read: u64, bytes: &[u8]) -> Result<(), TryWriteError> {
+            assert!(self.rings.write(1, self.sent, self.sent - read, bytes));
+            self.sent += bytes.len() as u64;
+            self.producer.wrote(bytes.len() as u32)
+        }
+    }
+
+    /// `len` bytes that tell `salt`'s apart, and their places.
+    fn pattern(len: usize, salt: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| ((i as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8 ^ salt)
+            .collect()
+    }
+
+    /// Tells `reads` how much each read took, and `closed`, as it goes,
+    /// whether the ring was already the pipe's no more.
+    struct Told {
+        reads: mpsc::Sender<usize>,
+        closed: Option<(Arc<Ring>, mpsc::Sender<bool>)>,
+    }
+
+    impl ReadObserver for Told {
+        fn read(&mut self, count: usize) {
+            self.reads.send(count).unwrap();
+        }
+    }
+
+    impl Drop for Told {
+        fn drop(&mut self) {
+            if let Some((ring, closed)) = &self.closed {
+                closed.send(ring.lock().consumer_closed).unwrap();
+            }
+        }
+    }
+
+    fn told(consumer: &mut Consumer) -> mpsc::Receiver<usize> {
+        let (reads, told) = mpsc::channel();
+        consumer.observe(Box::new(Told {
+            reads,
+            closed: None,
+        }));
+        told
+    }
+
+    #[test]
+    fn a_rings_bytes_are_read_where_they_were_written_however_they_are_read() {
+        let (mut peer, mut consumer) = Peer::new();
+        let reads = told(&mut consumer);
+        assert_eq!(consumer.capacity(), LEN);
+        assert_eq!(consumer.read(10), Read::Empty);
+        // Most of the ring, read in parts, the first part onto what the
+        // buffer had.
+        let first = pattern(LEN - 100, 1);
+        peer.send(0, &first).unwrap();
+        let mut into = b"had".to_vec();
+        assert_eq!(
+            consumer.read_into(&mut into, 1000),
+            Ok(ReadInto::Data(1000))
+        );
+        assert_eq!(into, [&b"had"[..], &first[..1000]].concat());
+        assert_eq!(
+            consumer.read(LEN),
+            Read::Data(Bytes::copy_from_slice(&first[1000..]))
+        );
+        // Across the ring's end: read whole, and in parts.
+        let second = pattern(300, 2);
+        peer.send(LEN as u64 - 100, &second).unwrap();
+        assert_eq!(consumer.read(usize::MAX), Read::Data(Bytes::from(second)));
+        let third = pattern(LEN, 3);
+        peer.send(LEN as u64 + 200, &third).unwrap();
+        let mut into = Vec::new();
+        assert_eq!(consumer.read_into(&mut into, 0), Ok(ReadInto::Data(1)));
+        assert_eq!(
+            consumer.read_into(&mut into, LEN - 2),
+            Ok(ReadInto::Data(LEN - 2))
+        );
+        assert_eq!(consumer.read_into(&mut into, LEN), Ok(ReadInto::Data(1)));
+        assert_eq!(into, third);
+        assert_eq!(consumer.read_into(&mut into, LEN), Ok(ReadInto::Empty));
+        // Each read told of, as it was.
+        let counts: Vec<usize> = reads.try_iter().collect();
+        assert_eq!(counts, [1000, LEN - 1100, 300, 1, LEN - 2, 1]);
+        // The end: read after what is left.
+        peer.send(2 * LEN as u64 + 200, b"last").unwrap();
+        drop(peer);
+        assert_eq!(consumer.read(2), Read::Data(Bytes::from_static(b"la")));
+        let mut into = Vec::new();
+        assert_eq!(consumer.read_into(&mut into, 10), Ok(ReadInto::Data(2)));
+        assert_eq!(into, b"st");
+        assert_eq!(consumer.read(10), Read::Done);
+        assert_eq!(consumer.read_into(&mut into, 10), Ok(ReadInto::Done));
+    }
+
+    #[test]
+    fn a_ring_takes_no_more_than_it_holds_beside_what_is_unread() {
+        let (mut peer, mut consumer) = Peer::new();
+        assert_eq!(
+            peer.producer.wrote(LEN as u32 + 1),
+            Err(TryWriteError::Full)
+        );
+        peer.send(0, &pattern(LEN - 1, 1)).unwrap();
+        assert_eq!(peer.producer.wrote(2), Err(TryWriteError::Full));
+        assert_eq!(peer.producer.wrote(0), Ok(()));
+        // Room as the reader reads.
+        let mut into = Vec::new();
+        assert_eq!(consumer.read_into(&mut into, 1), Ok(ReadInto::Data(1)));
+        peer.send(1, &[7, 8]).unwrap();
+        assert_eq!(peer.producer.wrote(1), Err(TryWriteError::Full));
+        assert_eq!(consumer.read_into(&mut into, LEN), Ok(ReadInto::Data(LEN)));
+        assert_eq!(into, [pattern(LEN - 1, 1), vec![7, 8]].concat());
+    }
+
+    #[test]
+    fn a_ring_is_the_pipes_no_more_before_its_reader_tells_it_let_go() {
+        let (mut peer, mut consumer) = Peer::new();
+        let (reads, _) = mpsc::channel();
+        let (closed, was_closed) = mpsc::channel();
+        let Some(Ends {
+            pipe: Pipe::Ring(ring),
+            ..
+        }) = consumer.ends()
+        else {
+            panic!("not a ring's");
+        };
+        let ring = ring.clone();
+        consumer.observe(Box::new(Told {
+            reads,
+            closed: Some((ring, closed)),
+        }));
+        peer.send(0, b"unread").unwrap();
+        assert!(!peer.producer.is_closed());
+        drop(consumer);
+        // Closed before the observer went, which tells the peer.
+        assert_eq!(was_closed.try_recv(), Ok(true));
+        assert!(peer.producer.is_closed());
+        assert_eq!(peer.producer.wrote(1), Err(TryWriteError::Closed));
+    }
+
+    #[test]
+    fn a_ring_wakes_its_reader_once_there_is_more_after_it_found_none() {
+        let (mut peer, mut consumer) = Peer::new();
+        let (calls, called) = mpsc::channel();
+        consumer.watch(move || calls.send(()).unwrap());
+        // Nothing to read: not called till there is.
+        assert!(called.try_recv().is_err());
+        peer.send(0, b"ab").unwrap();
+        assert!(called.try_recv().is_ok());
+        // Not again till a read found none.
+        peer.send(0, b"cd").unwrap();
+        assert!(called.try_recv().is_err());
+        assert_eq!(consumer.read(10), Read::Data(Bytes::from_static(b"abcd")));
+        assert_eq!(consumer.read(10), Read::Empty);
+        peer.send(4, b"e").unwrap();
+        assert!(called.try_recv().is_ok());
+        // Readable already: at once.
+        let (calls, called) = mpsc::channel();
+        consumer.watch(move || calls.send(()).unwrap());
+        assert!(called.try_recv().is_ok());
+        let mut into = Vec::new();
+        assert_eq!(consumer.read_into(&mut into, 10), Ok(ReadInto::Data(1)));
+        assert_eq!(consumer.read_into(&mut into, 10), Ok(ReadInto::Empty));
+        // The end wakes it too.
+        drop(peer);
+        assert!(called.try_recv().is_ok());
+        assert_eq!(consumer.read(10), Read::Done);
+    }
+
+    #[test]
+    fn a_pipe_in_this_process_is_read_onto_a_buffer_as_it_is_read() {
+        let (mut producer, mut consumer) = create(16);
+        let reads = told(&mut consumer);
+        let mut into = b"had".to_vec();
+        assert_eq!(consumer.read_into(&mut into, 10), Ok(ReadInto::Empty));
+        producer.try_write(Bytes::from_static(b"abcdef")).unwrap();
+        producer.try_write(Bytes::from_static(b"gh")).unwrap();
+        assert_eq!(consumer.read_into(&mut into, 4), Ok(ReadInto::Data(4)));
+        assert_eq!(consumer.read_into(&mut into, 10), Ok(ReadInto::Data(2)));
+        drop(producer);
+        assert_eq!(consumer.read_into(&mut into, 10), Ok(ReadInto::Data(2)));
+        assert_eq!(consumer.read_into(&mut into, 10), Ok(ReadInto::Done));
+        assert_eq!(into, b"hadabcdefgh");
+        assert_eq!(reads.try_iter().collect::<Vec<_>>(), [4, 2, 2]);
+    }
 
     #[test]
     fn partial_read_preserves_remaining_chunk_bytes() {

@@ -188,9 +188,16 @@ impl Ends {
                             // The writer may have the ring for another
                             // pipe once it hears of the close.
                             assert!(!self.closed, "a pipe let go is read from its ring");
-                            let bytes =
-                                copy_out_of_ring(&*self.memory, self.received, count as usize)
-                                    .expect("no more than the ring holds at once");
+                            let mut bytes = Vec::with_capacity(count as usize);
+                            assert!(
+                                copy_out_of_ring(
+                                    &*self.memory,
+                                    self.received,
+                                    count as usize,
+                                    &mut bytes
+                                ),
+                                "no more than the ring holds at once"
+                            );
                             self.received += u64::from(count);
                             match producer.try_write(Bytes::from(bytes)) {
                                 Ok(()) => {}
