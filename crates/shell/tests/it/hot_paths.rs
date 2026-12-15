@@ -326,9 +326,13 @@ fn added_script(url: &str) -> String {
     )
 }
 
-/// A classic script of 1 MiB: as one of 1 KiB, but for its body, which
-/// goes in a region of shared memory the message names (no frame takes
-/// it), and is copied twice: into the region, and out of it.
+/// A classic script of 1 MiB: past a data pipe's capacity, so its head
+/// and the body's first 512 KiB come in one message (the first part in a
+/// region of shared memory the message names, copied into it and out of
+/// it), the rest in a data pipe, as a streamed body's (copied three
+/// times), and then its end. The renderer's IO thread collects the body
+/// and hands the main thread one answer; within one process, the network
+/// service's thread does as it writes the pipe.
 #[test]
 fn a_large_script() {
     let routes = [
@@ -344,25 +348,31 @@ fn a_large_script() {
     let body = between_marks(&added_script("/one-mib.js"));
     let counted = count("large-script", PROCESS, &routes, "/", MARKS, &body);
     assert_eq!(
-        counted.lines(false, MIB),
+        counted.lines(false, KIB),
         [
             "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
-            "1 Receive RendererMsg::ResourceResponse [Chrome_ChildIOThread]",
+            "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOThread]",
             "1 Receive RendererMsg::ResourceResponse [CrRendererMain]",
+            "1 Receive RendererMsg::ResourceResponseHead [Chrome_ChildIOThread]",
             "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
-            "1 Send RendererMsg::ResourceResponse [NetworkService]",
-            "1 MiB ipc::CopyFromRegion [Chrome_ChildIOThread]",
-            "1 MiB ipc::CopyToRegion [NetworkService]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
+            "512 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
+            "512 KiB ipc::CopyFromRegion [Chrome_ChildIOThread]",
+            "512 KiB ipc::CopyToFrame [Chrome_IOThread]",
+            "512 KiB ipc::CopyToMessage [Chrome_IOThread]",
+            "512 KiB ipc::CopyToRegion [NetworkService]",
         ]
     );
     let counted = count("large-script", THREADS, &routes, "/", MARKS, &body);
     assert_eq!(
-        counted.lines(false, MIB),
+        counted.lines(false, KIB),
         [
             "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
             "1 Receive RendererMsg::ResourceResponse [CrRendererMain]",
             "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
-            "1 Send RendererMsg::ResourceResponse [NetworkService]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
         ]
     );
 }

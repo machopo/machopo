@@ -1,16 +1,4 @@
-# Eight `<img>` of 120 MiB at once: each fits a message. The browser takes
-# no more than 256 MiB of them for the renderer at once (the rest fail),
-# but those it has sent count no more: when it has them queued for the
-# renderer together, past the 256 MiB a channel may have queued, it ends
-# the renderer as one that isn't responding.
+# Eight `<img>` of 120 MiB at once: the browser keeps no more of each body
+# than a data pipe holds, and the renderer collects them (about 1 GiB of
+# its memory); no message with a body waits in the channel's queue to it.
 page = "images-at-once.html"
-
-[expected]
-result = [
-    ["renderer-gone:page:killed:QueueFull", "page:8 images of 120 MiB at once", "not-done", "browser-memory"],
-    ["browser-memory"],
-]
-intermittent = """whether the bodies are queued for the renderer at the same time: it
-depends on how fast its IO thread takes each (3 of 4 runs on the ci build,
-2026-12-13; 12 of 120 MiB and 16 of 100 MiB, 1 of 2)"""
-limitation = "隔離"

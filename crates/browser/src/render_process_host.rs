@@ -11,7 +11,9 @@ use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Received};
 use ipc::platform::Channel;
-use net::{AtRedirects, BlobPartition, LoadHandle, NetworkContext, UrlLoaderClient};
+use net::{
+    AtRedirects, BlobPartition, BufferedLoaderClient, LoadHandle, NetworkContext, UrlLoaderClient,
+};
 use protocol::control_channel::{self, ChannelLink, SendError, send_over, to_browser, to_renderer};
 use protocol::input::InputEvent;
 use protocol::message_name::Named;
@@ -3091,6 +3093,10 @@ struct HeldLoad {
     /// A sync load's redirect came before its handle: followed as the
     /// handle comes.
     follow_when_started: bool,
+    /// Its body's first part and pipe went, for the renderer to collect: the
+    /// renderer's IO thread collects the body and waits for how the load
+    /// ended, so a load stopped from here on tells it that it failed.
+    body_started: bool,
 }
 
 impl HeldLoad {
@@ -3114,19 +3120,38 @@ impl HeldLoad {
         }
     }
 
-    /// Lets its responder go telling no one: its handle.
+    /// Lets its responder go telling no one, unless its body started (see
+    /// [`end_unanswered`]): its handle.
     fn forget(self) -> Option<LoadHandle> {
         if let Some(responder) = self.responder {
-            responder.forget();
+            end_unanswered(responder, self.body_started);
         }
         self.handle
     }
 }
 
-/// Sends a part of load `load`'s answer (a redirect, its response's head)
-/// while the renderer waits for it. One the channel refuses fails the load
-/// (its responder tells the renderer), which stops.
+/// Lets the responder of a load no one waits for any more go. One whose
+/// body started tells the renderer the load failed: the thread that asked
+/// may have gone, but the renderer's IO thread collects the body, and the
+/// pipe's end alone doesn't say the body is whole; without an end it would
+/// keep what it collected until the channel is over. Any other tells no
+/// one.
+fn end_unanswered(responder: Responder<RendererSender>, body_started: bool) {
+    if body_started {
+        drop(responder);
+    } else {
+        responder.forget();
+    }
+}
+
+/// Sends a part of load `load`'s answer (a redirect, its response's head,
+/// its body's start) while the renderer waits for it. One the channel
+/// refuses fails the load (its responder tells the renderer), which stops.
 fn send_load_part(loads: &Loads, load: LoadKey, part: RendererMsg) {
+    let starts_body = matches!(
+        part,
+        RendererMsg::ResourceResponseHead { collect: true, .. }
+    );
     let responder = lock_loads(loads)
         .get_mut(&load)
         .and_then(|held| held.responder.take());
@@ -3135,28 +3160,38 @@ fn send_load_part(loads: &Loads, load: LoadKey, part: RendererMsg) {
         return;
     };
     let sent = responder.send_part(|_| part);
+    part_sent(loads, load, sent, starts_body);
+}
+
+/// After a part of load `load`'s answer went (`starts_body`: its body's
+/// start), its responder back, unless the load was cancelled as the part
+/// went: [`end_unanswered`] then. One the channel refused fails the load
+/// (its responder told the renderer), which stops.
+fn part_sent(
+    loads: &Loads,
+    load: LoadKey,
+    sent: Result<Responder<RendererSender>, SendError>,
+    starts_body: bool,
+) {
     let mut held = lock_loads(loads);
     match sent {
-        Ok(responder) => give_back(&mut held, load, responder),
+        Ok(responder) => match held.get_mut(&load) {
+            Some(entry) => {
+                entry.responder = Some(responder);
+                entry.body_started |= starts_body;
+            }
+            None => {
+                // Not with the loads locked: it may send.
+                drop(held);
+                end_unanswered(responder, starts_body);
+            }
+        },
         Err(_) => {
             if let Some(entry) = held.remove(&load) {
                 drop(held);
                 entry.cancel();
             }
         }
-    }
-}
-
-/// Puts load `load`'s responder back after a part of its answer went:
-/// unless the load was cancelled as the part went, which tells no one.
-fn give_back(
-    held: &mut HashMap<LoadKey, HeldLoad>,
-    load: LoadKey,
-    responder: Responder<RendererSender>,
-) {
-    match held.get_mut(&load) {
-        Some(entry) => entry.responder = Some(responder),
-        None => responder.forget(),
     }
 }
 
@@ -4459,6 +4494,69 @@ impl UrlLoaderClient for StreamingResourceClient {
                 head: Box::new(head),
                 body: protocol::BigBuffer::default(),
                 body_pipe: Some(body),
+                collect: false,
+            },
+        );
+    }
+
+    fn on_complete(&mut self, status: CompletionStatus) {
+        let worker = self.worker;
+        answer_load(&self.callbacks.loads, self.callbacks.load, |request_id| {
+            RendererMsg::ResourceComplete {
+                request_id,
+                worker,
+                status,
+            }
+        });
+    }
+}
+
+/// What hears of a load whose body is taken whole (a script's, a
+/// stylesheet's, an image's) and tells the renderer of it as it goes: its
+/// redirects; then its body whole, if it ended within a data pipe's
+/// capacity, or its response's head, the body's first part and its pipe,
+/// and how it ended. The renderer's IO thread collects a body that comes
+/// by its pipe, and hands the thread that asked it whole (Chromium's
+/// network service gives every body a pipe, and its renderer reads it).
+struct BufferedResourceClient {
+    request_id: u64,
+    worker: Option<WorkerToken>,
+    callbacks: LoadCallbacks,
+}
+
+impl BufferedLoaderClient for BufferedResourceClient {
+    fn on_receive_redirect(&mut self, redirect: RedirectInfo) {
+        send_load_part(
+            &self.callbacks.loads,
+            self.callbacks.load,
+            RendererMsg::ReceivedRedirect {
+                request_id: self.request_id,
+                worker: self.worker,
+                redirect: Box::new(redirect),
+            },
+        );
+    }
+
+    fn on_whole(&mut self, result: LoadResult) {
+        self.callbacks.answer(Vec::new(), result);
+    }
+
+    fn on_receive_response(
+        &mut self,
+        head: ResponseHead,
+        first: Bytes,
+        rest: ipc::data_pipe::Consumer,
+    ) {
+        send_load_part(
+            &self.callbacks.loads,
+            self.callbacks.load,
+            RendererMsg::ResourceResponseHead {
+                request_id: self.request_id,
+                worker: self.worker,
+                head: Box::new(head),
+                body: first.into(),
+                body_pipe: Some(rest),
+                collect: true,
             },
         );
     }
@@ -4501,6 +4599,7 @@ fn answer_at_once(
                 head: Box::new(response.head),
                 body: response.body,
                 body_pipe: None,
+                collect: false,
             });
             // Refused, the load failed (and the renderer was told); or the
             // renderer has gone.
@@ -4592,6 +4691,7 @@ fn fetch_for_renderer(
                                 head: Box::new(opened.head),
                                 body: protocol::BigBuffer::default(),
                                 body_pipe: Some(out_consumer),
+                                collect: false,
                             });
                         // Refused (the renderer told the load failed), or
                         // the renderer has gone: nothing to relay to.
@@ -4646,6 +4746,7 @@ fn fetch_for_renderer(
             outlives_client,
             responder: Some(responder),
             follow_when_started: false,
+            body_started: false,
         },
     );
     let callbacks = LoadCallbacks {
@@ -4670,23 +4771,19 @@ fn fetch_for_renderer(
         )
     } else {
         match load {
-            LoadKey::Resource { worker, request_id } => {
-                let parts = loads.clone();
-                network.fetch_with_redirects_and_options(
-                    request,
-                    options,
-                    Some(bodies.clone()),
-                    move |redirect| {
-                        let part = RendererMsg::ReceivedRedirect {
-                            request_id,
-                            worker,
-                            redirect: Box::new(redirect),
-                        };
-                        send_load_part(&parts, load, part);
-                    },
-                    move |result| callbacks.answer(Vec::new(), checked(result)),
-                )
-            }
+            // Its script check is a worker's main script's, which is not of
+            // this kind.
+            LoadKey::Resource { worker, request_id } => network.load_buffered(
+                request,
+                options,
+                Some(bodies.clone()),
+                AtRedirects::Wait,
+                BufferedResourceClient {
+                    request_id,
+                    worker,
+                    callbacks,
+                },
+            ),
             LoadKey::SyncResource(_) => {
                 let redirects = Arc::new(Mutex::new(Vec::new()));
                 let recorded = redirects.clone();
@@ -6713,6 +6810,7 @@ pub(crate) mod tests {
                 outlives_client: false,
                 responder: Some(load.responder(to_renderer)),
                 follow_when_started: false,
+                body_started: false,
             },
         );
     }
@@ -6844,8 +6942,8 @@ pub(crate) mod tests {
             .and_then(|held| held.responder.take())
             .unwrap();
         lock_loads(&loads).remove(&load).unwrap().cancel();
-        let responder = responder.send_part(|_| redirect_of(4)).ok().unwrap();
-        give_back(&mut lock_loads(&loads), load, responder);
+        let sent = responder.send_part(|_| redirect_of(4));
+        part_sent(&loads, load, sent, false);
         assert!(lock_loads(&loads).is_empty());
         drop(LoadCallbacks { loads, load });
         let got = renderer.drain_browser_messages_for_testing();
@@ -6856,6 +6954,128 @@ pub(crate) mod tests {
             ),
             "{got:?}"
         );
+    }
+
+    fn body_started(request_id: u64, body_pipe: ipc::data_pipe::Consumer) -> RendererMsg {
+        let RendererMsg::ReceivedRedirect { redirect, .. } = redirect_of(request_id) else {
+            unreachable!()
+        };
+        RendererMsg::ResourceResponseHead {
+            request_id,
+            worker: None,
+            head: Box::new(redirect.response),
+            body: protocol::BigBuffer::from_static(b"ab"),
+            body_pipe: Some(body_pipe),
+            collect: true,
+        }
+    }
+
+    /// A load whose body started stops telling the renderer it failed,
+    /// cancelled or its client gone, and as its start goes too: the
+    /// renderer's IO thread collects its body, which the pipe's end alone
+    /// doesn't say is whole. Its collector then lets the failure go on, as
+    /// for a load whose body came whole.
+    #[test]
+    fn a_load_whose_body_started_tells_the_renderer_it_failed_as_it_stops() {
+        let (to_renderer, _to_compositor, renderer) = renderer::channel();
+        let loads = Loads::default();
+        let load = |request_id| LoadKey::Resource {
+            worker: None,
+            request_id,
+        };
+        let failed = |request_id| {
+            let got = renderer.drain_browser_messages_for_testing();
+            assert!(
+                matches!(
+                    got.as_slice(),
+                    [(None, RendererMsg::RequestFailed { id, worker: None, .. })] if *id == request_id
+                ),
+                "{got:?}"
+            );
+        };
+        for (request_id, client_gone) in [(1, false), (2, true)] {
+            held_load(&loads, load(request_id), &to_renderer);
+            let (_producer, consumer) = ipc::data_pipe::create(64);
+            send_load_part(&loads, load(request_id), body_started(request_id, consumer));
+            let held = lock_loads(&loads).remove(&load(request_id)).unwrap();
+            if client_gone {
+                held.client_gone();
+            } else {
+                held.cancel();
+            }
+            failed(request_id);
+        }
+        // As `send_load_part` does, the entry going before the start is
+        // back.
+        held_load(&loads, load(3), &to_renderer);
+        let responder = lock_loads(&loads)
+            .get_mut(&load(3))
+            .and_then(|held| held.responder.take())
+            .unwrap();
+        lock_loads(&loads).remove(&load(3)).unwrap().cancel();
+        let (_producer, consumer) = ipc::data_pipe::create(64);
+        let sent = responder.send_part(|_| body_started(3, consumer));
+        part_sent(&loads, load(3), sent, true);
+        failed(3);
+        assert!(lock_loads(&loads).is_empty());
+    }
+
+    /// A subresource's body past a data pipe's capacity comes by its pipe:
+    /// the browser keeps no more of it than the pipe holds, and the
+    /// renderer's thread is handed it whole, as a short one.
+    #[test]
+    fn a_long_body_comes_by_its_pipe_and_is_handed_over_whole() {
+        use net::test_server::{Route, TestServer};
+
+        let long: Vec<u8> = (0..net::BODY_PIPE_CAPACITY * 3)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let server = TestServer::start(HashMap::from([
+            (
+                "/long".to_owned(),
+                Route::ok("text/javascript", long.clone()),
+            ),
+            (
+                "/short".to_owned(),
+                Route::ok("text/javascript", b"short".to_vec()),
+            ),
+        ]))
+        .unwrap();
+        let (host, _forwarded, renderer) = io_thread_host();
+        for (request_id, path, body) in [(1, "/long", long.as_slice()), (2, "/short", b"short")] {
+            host.fetch(
+                LoadKey::Resource {
+                    worker: None,
+                    request_id,
+                },
+                &a_example_partition(),
+                ResourceRequest::new(server.url(path), RequestDestination::Script),
+                net::LoadOptions::default(),
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let got = loop {
+                let got = renderer.drain_browser_messages_for_testing();
+                if !got.is_empty() {
+                    break got;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{path} wasn't answered"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert!(
+                matches!(
+                    got.as_slice(),
+                    [(None, RendererMsg::ResourceResponse { request_id: id, result: Ok(response), .. })]
+                        if *id == request_id && &*response.body == body
+                ),
+                "{path}: {got:?}"
+            );
+        }
+        assert!(host.budget.bodies.peak() <= net::BODY_PIPE_CAPACITY as u64);
+        assert_eq!(host.budget.bodies.used(), 0);
+        assert!(lock_loads(&host.loads).is_empty());
     }
 
     /// A renderer's navigation the browser drops is told so, routed to

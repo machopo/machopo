@@ -1162,6 +1162,17 @@ pub enum RendererMsg {
     /// no `body_pipe` is needed (e.g. a `blob:` URL); otherwise the body
     /// streams through `body_pipe` until `Read::Done`. Followed by
     /// [`Self::ResourceComplete`].
+    ///
+    /// With `collect`, the start of the answer to one that doesn't stream,
+    /// whose body went past a data pipe's capacity before it ended: `body`
+    /// is its first part, and the rest comes through `body_pipe` (a body
+    /// that ends within the capacity comes whole in
+    /// [`Self::ResourceResponse`] instead). The renderer's IO thread
+    /// collects the body and hands the thread that asked one
+    /// [`Self::ResourceResponse`], as for a body that came whole: no other
+    /// thread sees this, or its end (Chromium's `BackgroundURLLoader` reads
+    /// a script's or a font's body off the main thread and hands it over in
+    /// one task).
     /// @boundary size=legacy-unbounded+pipe; reply=for RendererHostMsg::FetchResource; auth=browser->renderer
     ResourceResponseHead {
         request_id: u64,
@@ -1171,10 +1182,13 @@ pub enum RendererMsg {
         #[wire_len(legacy_unbounded)]
         body: BigBuffer,
         body_pipe: Option<ipc::data_pipe::Consumer>,
+        /// The body is for the renderer's IO thread to collect.
+        collect: bool,
     },
     /// End of a streaming `FetchResource` (`URLLoaderClient::OnComplete`):
     /// sent after `body_pipe` is closed, or instead of
-    /// [`Self::ResourceResponseHead`] if the load failed before a response.
+    /// [`Self::ResourceResponseHead`] if the load failed before a response;
+    /// and of one whose body the IO thread collects.
     /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::FetchResource; auth=browser->renderer
     ResourceComplete {
         request_id: u64,
@@ -2336,7 +2350,9 @@ pub enum RendererHostMsg {
     UpdateTitle(#[wire_len(legacy_unbounded)] String),
     /// A subresource load (Blink's `ResourceFetcher` through a
     /// `URLLoaderFactory`). Answered with `RendererMsg::ResourceResponse`,
-    /// after a `RendererMsg::ReceivedRedirect` for each redirect.
+    /// after a `RendererMsg::ReceivedRedirect` for each redirect; a
+    /// streaming one, or one whose body goes past a data pipe's capacity,
+    /// with `ResourceResponseHead` and `ResourceComplete`.
     /// Handled on the IO thread; it never reaches the UI thread.
     /// @boundary size=legacy-unbounded; reply=RendererMsg::ResourceResponse/ResourceResponseHead; retain=loader-table; auth=loader-origin
     FetchResource {

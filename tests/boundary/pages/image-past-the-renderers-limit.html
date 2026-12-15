@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>An image larger than the renderer collects</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // Zeros, not an image: `error`, past what the renderer collects of one
+  // body (a network error) or as it fails to decode.
+  await expect('an image of 1100 MiB settles', image(1100), 'error', 50);
+  await expect('a small fetch afterwards', fetch('/tiny').then(response => response.text()), 'ok', 10);
+  done();
+})();
+</script>

@@ -33,6 +33,7 @@
 )]
 
 mod blob;
+mod body_collector;
 mod broadcast_channel;
 mod canvas;
 mod canvas_encoder;

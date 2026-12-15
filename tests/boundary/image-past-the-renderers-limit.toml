@@ -1,0 +1,6 @@
+# An `<img>` of 1100 MiB, past the 1 GiB the renderer collects of one body:
+# the browser keeps no more of it than a data pipe holds, the renderer
+# stops at its limit and the load is a network error; the renderer goes
+# on. (Chrome's renderer stays near 200 MiB: it stops before the end, as
+# the zeros are no image.)
+page = "image-past-the-renderers-limit.html"

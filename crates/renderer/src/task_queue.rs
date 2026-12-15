@@ -25,6 +25,8 @@ use protocol::renderer::{RendererMsg, Routed};
 use protocol::request::{ReplyWay, RequestFailure, RequestIds, RequestRoute};
 use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerToken};
 
+use crate::body_collector::BodyCollector;
+
 /// One task for the renderer main thread.
 pub(crate) enum MainThreadTask {
     /// A message from the browser (`content.mojom.Frame`,
@@ -365,6 +367,9 @@ pub struct MainThreadScheduler {
     /// (`platform_task_waker`), of each priority: V8 posts many at once,
     /// from its threads.
     platform_tasks_posted: PlatformTasksPosted,
+    /// The bodies collected where they arrive, for loads whose threads
+    /// take them whole: what the browser sends of them stops here.
+    bodies: BodyCollector,
 }
 
 /// Whether a task for an engine's platform tasks ready waits in its
@@ -1068,9 +1073,11 @@ impl MainThreadScheduler {
         self.state.put_back(TaskQueue::DevTools, back);
     }
 
-    /// The main thread has gone: what is posted from now on fails.
+    /// The main thread has gone: what is posted from now on fails, and no
+    /// body is collected for it or its workers.
     pub(crate) fn close(&self) {
         self.state.close();
+        self.bodies.close();
     }
 }
 
@@ -1164,9 +1171,61 @@ impl RendererSender {
         }
     }
 
-    /// [`deliver`](Self::deliver) within the process: to the main thread's
-    /// queue, a sync call's answer, or the port bridge.
+    /// [`deliver`](Self::deliver) within the process: a body to collect
+    /// to its collector, the rest [`route`](Self::route_locally)d.
     fn deliver_locally(
+        scheduler: &Arc<MainThreadScheduler>,
+        local_root: Option<LocalFrameToken>,
+        msg: RendererMsg,
+    ) -> Result<(), RendererGone> {
+        let msg = match msg {
+            RendererMsg::ResourceResponseHead {
+                request_id,
+                worker,
+                head,
+                body,
+                body_pipe,
+                collect: true,
+            } => {
+                let load = (worker, request_id);
+                // Not the scheduler itself: the pipe, which the collector
+                // keeps, keeps what it calls.
+                let collector = Arc::downgrade(scheduler);
+                let on_readable = move || {
+                    if let Some(scheduler) = collector.upgrade()
+                        && let Some(answer) = scheduler.bodies.read(load)
+                    {
+                        match Self::route_locally(&scheduler, None, answer) {
+                            // A thread that has gone takes nothing.
+                            Ok(()) | Err(RendererGone) => {}
+                        }
+                    }
+                };
+                match scheduler
+                    .bodies
+                    .start(load, head, body, body_pipe, on_readable)
+                {
+                    Some(answer) => answer,
+                    None => return Ok(()),
+                }
+            }
+            // The renderer ends: no body is to be handed over.
+            RendererMsg::Shutdown => {
+                scheduler.bodies.close();
+                RendererMsg::Shutdown
+            }
+            msg => match scheduler.bodies.on_message(msg) {
+                Some(msg) => msg,
+                None => return Ok(()),
+            },
+        };
+        Self::route_locally(scheduler, local_root, msg)
+    }
+
+    /// [`deliver`](Self::deliver) within the process, the collector past:
+    /// to the main thread's queue, a sync call's answer, a worker's thread,
+    /// or the port bridge.
+    fn route_locally(
         scheduler: &MainThreadScheduler,
         local_root: Option<LocalFrameToken>,
         msg: RendererMsg,
@@ -1499,6 +1558,92 @@ impl RendererReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A body that comes by its pipe is collected where it arrives: the
+    /// main thread is handed it whole, once, whichever of the pipe's end
+    /// and the load's comes first.
+    #[test]
+    fn a_body_that_comes_by_its_pipe_is_handed_over_whole() {
+        let (to_main, _to_compositor, receiver) = crate::channel();
+        for (request_id, end_first) in [(1, false), (2, true)] {
+            let (mut producer, consumer) = ipc::data_pipe::create(64);
+            to_main
+                .send(
+                    None,
+                    RendererMsg::ResourceResponseHead {
+                        request_id,
+                        worker: None,
+                        head: crate::body_collector::tests::head(&[]),
+                        body: protocol::BigBuffer::from_static(b"ab"),
+                        body_pipe: Some(consumer),
+                        collect: true,
+                    },
+                )
+                .unwrap();
+            let end = || RendererMsg::ResourceComplete {
+                request_id,
+                worker: None,
+                status: protocol::network::CompletionStatus {
+                    error: None,
+                    encoded_body_length: 4,
+                    completion_time: ipc::TimeTicks::now(),
+                },
+            };
+            if end_first {
+                to_main.send(None, end()).unwrap();
+            }
+            producer
+                .try_write(bytes::Bytes::from_static(b"cd"))
+                .unwrap();
+            drop(producer);
+            if !end_first {
+                assert!(receiver.drain_browser_messages_for_testing().is_empty());
+                to_main.send(None, end()).unwrap();
+            }
+            let got = receiver.drain_browser_messages_for_testing();
+            assert!(
+                matches!(
+                    got.as_slice(),
+                    [(None, RendererMsg::ResourceResponse { request_id: id, result: Ok(response), .. })]
+                        if *id == request_id && &*response.body == b"abcd"
+                ),
+                "{got:?}"
+            );
+        }
+    }
+
+    /// The renderer ending, as it is told to or as its main thread goes,
+    /// lets go of the bodies it collects: their writers stop.
+    #[test]
+    fn a_renderer_that_ends_collects_no_body() {
+        for told in [true, false] {
+            let (to_main, _to_compositor, receiver) = crate::channel();
+            let (mut producer, consumer) = ipc::data_pipe::create(64);
+            to_main
+                .send(
+                    None,
+                    RendererMsg::ResourceResponseHead {
+                        request_id: 1,
+                        worker: None,
+                        head: crate::body_collector::tests::head(&[]),
+                        body: protocol::BigBuffer::from_static(b"ab"),
+                        body_pipe: Some(consumer),
+                        collect: true,
+                    },
+                )
+                .unwrap();
+            if told {
+                to_main.send(None, RendererMsg::Shutdown).unwrap();
+            } else {
+                receiver.close_for_testing();
+            }
+            assert_eq!(
+                producer.try_write(bytes::Bytes::from_static(b"cd")),
+                Err(ipc::data_pipe::TryWriteError::Closed),
+                "told: {told}"
+            );
+        }
+    }
 
     fn message(session: &str, message: &str, interrupt: bool) -> RendererMsg {
         RendererMsg::DevToolsMessage {

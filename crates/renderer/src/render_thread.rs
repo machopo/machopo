@@ -2815,12 +2815,15 @@ impl RenderThread {
                     active.did_receive_resource(request_id, asked, result);
                 }
             }
+            // A streaming one's: the IO thread takes those whose body it
+            // collects.
             RendererMsg::ResourceResponseHead {
                 request_id,
                 worker: None,
                 head,
                 body,
                 body_pipe,
+                ..
             } => {
                 let es_conn = self
                     .thread

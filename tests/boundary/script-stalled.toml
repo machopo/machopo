@@ -1,7 +1,3 @@
 # A `<script>` of 200 MiB whose server stops before its last byte: the
-# browser holds what came, until it is more than a message carries.
+# browser keeps no more of what came than a data pipe holds.
 page = "script-stalled.html"
-
-[expected]
-result = ["browser-memory"]
-limitation = "網路"

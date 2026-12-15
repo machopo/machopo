@@ -1,7 +1,4 @@
 # A `<script>` of 120 MiB, gzip (about 120 KiB on the wire): the browser
-# decodes all of it and holds it, whatever its size on the wire.
+# decodes it into a data pipe, keeping no more of it than the pipe holds,
+# and the renderer collects it.
 page = "script-gzip.html"
-
-[expected]
-result = ["browser-memory"]
-limitation = "網路"

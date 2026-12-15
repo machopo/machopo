@@ -1,7 +1,4 @@
-# An `<img>` of 200 MiB loading as the page drops it: the browser goes on
-# taking the body, until it is more than a message carries.
+# An `<img>` of 200 MiB loading as the page drops it: the renderer goes on
+# collecting the body, and the browser keeps no more of it than a data
+# pipe holds.
 page = "image-removed.html"
-
-[expected]
-result = ["browser-memory"]
-limitation = "網路"

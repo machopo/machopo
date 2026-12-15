@@ -40,11 +40,16 @@
 (* channel is over the table is empty. `Mutation` takes one part out;      *)
 (* check.py lists the counterexample each must give.                       *)
 (*                                                                         *)
+(* The browser's responders (`HeldLoad`, in the browser's                  *)
+(* render_process_host.rs, a file that changes for much else) are not      *)
+(* named below: that file's tests hold them to the model.                  *)
+(*                                                                         *)
 (* The Rust it describes, and its SHA-256 when the model was last read     *)
 (* against it (`python3 scripts/sanity.py tla` checks them; after reading  *)
 (* the model again, `python3 scripts/sanity.py tla --update` writes them): *)
 (***************************************************************************)
 \* describes crates/net/src/buffered.rs sha256:59af49f69bdb823b63fe0caa532f814e2bc0230fed7ff6871dc753d9d758086e
+\* describes crates/renderer/src/body_collector.rs sha256:efea961f51eb313b3d64203bff5dc915c890a05ed8332353dea48cbd2e823615
 EXTENDS Naturals, Sequences
 
 CONSTANTS

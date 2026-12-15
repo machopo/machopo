@@ -1,8 +1,4 @@
-# A synchronous XHR of 200 MiB on a dedicated worker's thread: the browser
-# stops taking the body once it is more than a message carries, and
-# `send()` throws `NetworkError`, as on the page's main thread.
+# A synchronous XHR of 200 MiB on a dedicated worker's thread, which waits
+# for the whole body: the browser keeps no more of it than a data pipe
+# holds, and the renderer's IO thread collects it before the worker wakes.
 page = "worker-sync-xhr-over-a-message.html"
-
-[expected]
-result = ["page:a synchronous XHR of 200 MiB in a worker", "browser-memory"]
-limitation = "網路"
