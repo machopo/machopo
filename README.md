@@ -1,5 +1,10 @@
 # machopo
 
+[![CI][ci-badge]][ci-url]
+[![WPT & Benchmarks][site-badge]][site-url]
+[![Discord][discord-badge]][discord-url]
+[![License][license-badge]](#license)
+
 A WebAssembly browser from the future: wasmtime runs WebAssembly scripts,
 V8 runs JavaScript, and the DOM lives on its own garbage collector
 ([elise](https://github.com/wusyong/elise)), which wasm's GC objects share.
@@ -83,3 +88,11 @@ scripts (`crates/dom_wasm/wit/machopo-dom.wit`). Files copied from other
 projects keep their licenses: `crates/dom/fixed_names.txt` is from
 web_atoms (`MIT OR Apache-2.0`); the fonts and pages used in tests are
 listed in `resources/test_fonts/README.md` and `tests/sites/README.md`.
+
+[ci-badge]: https://img.shields.io/github/actions/workflow/status/machopo/machopo/ci.yml?branch=main&label=CI
+[ci-url]: https://github.com/machopo/machopo/actions/workflows/ci.yml
+[site-badge]: https://img.shields.io/badge/WPT%20%26%20Benchmarks-machopo.org-blue
+[site-url]: https://machopo.org
+[discord-badge]: https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white
+[discord-url]: https://discord.gg/CwTkBx48kg
+[license-badge]: https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue
