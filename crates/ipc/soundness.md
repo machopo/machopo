@@ -9,7 +9,7 @@
 - **記憶體安全**：不寫 `unsafe` 的程式碼只透過 `ipc` 的 API，不可能造成 undefined behavior，不管通道另一端的 process 送什麼、在共用記憶體裡寫什麼。
 - **通道的性質**（下面的 G1 到 G10）：不被信任的對端能做到的最壞的事，是讓它自己的那條通道被關掉。
 
-**這是論證，不是證明。** 機械化證明過的只有兩小塊算術（池子選哪一塊、管道的額度，Verus）；協定用小的模型窮舉過（TLA+、loom）；其餘靠 fuzz、Miri、跨 process 的測試、mutation test 和人工審查。kernel 的行為證明不了，寫成假設，每一條有測試在那個平台上守著。
+**這是論證，不是證明。** 機械化證明過的只有三小塊算術（池子選哪一塊、管道的額度、管道的位元組在 ring 的哪裡，Verus）；協定用小的模型窮舉過（TLA+、loom）；其餘靠 fuzz、Miri、跨 process 的測試、mutation test 和人工審查。kernel 的行為證明不了，寫成假設，每一條有測試在那個平台上守著。
 
 **分兩層是為了能驗證**：核心（`src/core/`）不做系統呼叫、不分平台（`python3 scripts/sanity.py deps` 檢查），所以能整個放進 Miri、fuzzer 和 loom；平台層（`src/platform/`）只做四件事（搬位元組和 handle、等、建和 map 共用記憶體、啟動時交接一端（通道的一端，或被 pipe 驅動的 process 的兩端），Windows 上啟動時也把 child 放進 job；macOS 和 Linux 上另有一個當場結束自己這個 process 的函式；三個平台都另有一個讀磁碟剩下多少空間的函式，給 HTTP cache 算它的大小），裡面沒有對訊息內容的判斷。
 
@@ -24,7 +24,7 @@
 
 | | 性質 | 由哪裡守住 | 怎麼驗證 |
 | --- | --- | --- | --- |
-| G1 | **記憶體**：不管對方在共用記憶體裡寫什麼、在訊息裡給什麼編號和長度，這一端讀寫的都在它自己 map 的那一塊裡面 | `core/region.rs`：訊息提到的編號和長度由 `Table::named` 檢查（超過是 `OutsideRegion`、不在表裡是 `UnknownRegion`），`Table::read` 和訊息帶來的 `SharedBuffer` 都經過它；之後從 `SharedBuffer` 讀的每一段（`copy_out`、`chunks_out`）再和訊息說的長度比一次。`Pool::put` 寫的和 `Pool::take` 交出去的那一塊由 `core/fit.rs` 的 `best_fit` 選，夠長是證明過的。mapping 不會比物件長：I2 和假設 K1 | `core/region.rs` 的單元測試；`crates/ipc/tests/it/shared_buffer.rs`；`region` fuzzer（對著一個簡單的模型，開 ASan）；核心在 Miri 底下；`fit.rs` 的 Verus 證明；三個平台各自的 `no_more_than_a_region_has_is_mapped` |
+| G1 | **記憶體**：不管對方在共用記憶體裡寫什麼、在訊息裡給什麼編號和長度，這一端讀寫的都在它自己 map 的那一塊裡面 | `core/region.rs`：訊息提到的編號和長度由 `Table::named` 檢查（超過是 `OutsideRegion`、不在表裡是 `UnknownRegion`），`Table::read` 和訊息帶來的 `SharedBuffer` 都經過它；之後從 `SharedBuffer` 讀的每一段（`copy_out`、`chunks_out`）再和訊息說的長度比一次。`Pool::put` 寫的和 `Pool::take` 交出去的那一塊由 `core/fit.rs` 的 `best_fit` 選，夠長是證明過的；`Rings::write` 寫的兩段由 `core/ring.rs` 的 `write_runs` 算，在 ring 裡面是證明過的。mapping 不會比物件長：I2 和假設 K1 | `core/region.rs` 的單元測試；`crates/ipc/tests/it/shared_buffer.rs`；`region` fuzzer（對著一個簡單的模型，開 ASan）；核心在 Miri 底下；`fit.rs`、`ring.rs` 的 Verus 證明；三個平台各自的 `no_more_than_a_region_has_is_mapped` |
 | G2 | **壞的輸入**：從通道讀到的任何位元組，結果只有兩種：照規則處理，或當成壞訊息關掉通道。不 panic、不卡住、不 stack overflow，用掉的記憶體有上限 | `core/frame.rs`：長度上限（`MAX_PAYLOAD_LEN`）、照實際收到的量配置、序號、handle 的個數；`codec.rs`：巢狀深度上限（`MAX_DEPTH`）；`core/channel.rs`：目的地要認得；`endpoint.rs`：上層解不出來就是壞訊息 | `frame`、`endpoint` 兩個 fuzzer（任何輸入都不 panic，怎麼切結果都一樣）；`crates/ipc/tests/it/codec.rs`；`crates/ipc/tests/it/endpoint.rs` 裡亂送的對端；跨 process 的 `what_a_child_may_not_send_closes_its_channel` |
 | G3 | **handle**：沒有權限的一端送的訊息，不會讓收的一端留下任何 handle；有權限的一端送的，每個 handle 最多變成值裡的一個檔案，沒被拿走的跟著訊息關掉 | `core/frame.rs` 的 `Decoder`：對方不能附時，有 handle 到了就是 `HandlesNotAllowed`，到了的全部丟掉；個數超過是 `TooManyHandles`。交給核心的 handle 一定是 kernel 搬進來的：I4。給上層的訊息的 handle 由 `endpoint.rs` 照值說的第幾個交出去，交過的就不在了，再提到或提到沒有的是 `UnknownHandle`；不是檔案的是 `Rejected`（macOS 上 memory entry 和 fileport 互相不認：`a_regions_handle_is_no_file_and_a_files_port_no_region`） | `frame` fuzzer（沒有權限的一端留不下 handle，留著的不比到了的多）；跨 process 的 `what_a_child_may_not_send_closes_its_channel`；macOS 的 `a_receive_right_isnt_a_handle`；Windows 的 `a_child_gives_no_handle_and_a_host_takes_no_value_for_one`；值裡的檔案：`crates/ipc/tests/it/file_in_message.rs` |
 | G4 | **region 的歸屬**：一塊 region 只在建它時指定的那條通道的表裡；收回之後不在任何表裡。**通道（lane）的 region** 建的時候指定一個寫的對端和一個讀的對端：它只在 host 對寫的那條通道的表、寫的對端的那條通道的池子、和讀的對端的表裡，讀的對端換不了人，通道關掉（讀的不在了）之後它不再被任何訊息提到，也不會成為另一個對端的 | 池子和表是每個端點自己的（`endpoint.rs`），兩個方向的 region 都由能附 handle 的一端編號；對方提到沒給過它的、還沒寫過的、還兩次的、這一端拿去寫還沒送出去的（I10）都是壞訊息（`UnknownRegion`、`RegionNotOut`）。通道的 region：host 在寫的那條通道記它屬於哪條通道（`Lanes`），寫的對端說它 map 好了（`Mapped`，一塊只認一次）才把唯讀的 handle 交給讀的對端，並在讀的那條通道記下「這個編號是哪個端點的哪一塊」（`Relay::source`）；訊息要用編號轉交時四件事都對才轉（`Placing::relay`：目的地是那條通道的讀者（比端點的流水號，I13，不比位址）、來源是登記的那一塊、它沒有正被讀、通道沒關），不然複製一份到這條通道自己的 region（`place_from`）。讀的對端說「讀完了」只對訊息提過、還沒說過的那一塊有效（`RegionNotOut`）。通道的編號只用一次（比之前開過的都大才開）。通道關掉或寫的那條通道結束時，讀的對端被告知拿掉 mapping（`Withdrawn`）。一個 Browser 對好幾個 renderer 時「哪個 port 的訊息進哪條通道」由上層守（G10） | `crates/ipc/tla/Regions.tla`、`crates/ipc/tla/Lanes.tla`；`region`、`endpoint` fuzzer（後者有一個寫的對端是 fuzzer、讀的對端是我們的通道，讀的那條通道不能斷、讀到的要是 host 轉的）；`crates/ipc/tests/it/endpoint.rs`、`crates/ipc/tests/it/lanes.rs` |
@@ -73,6 +73,7 @@ macOS 那一層的測試在 `src/platform/macos/` 各檔的單元測試和 `crat
 | I11 | **值裡的 region 和管道一樣，只在同一條 thread 的同一次序列化或解碼裡交接**：`SharedBuffer` 把它的編號經過一個 thread-local 交給 codec，codec 把訊息提到的 region 經過另一個交給值 | codec 不是這條通道的（別的序列化器、別的通道）時編號留在原地，`SharedBuffer` 的 region 還是它的；解碼時交出之後再清一次。記憶體安全不靠這一條（能寫 region 的 `Writer` 在這之前已經沒有了）：放錯的後果是一塊 region 不被還回來，或訊息被拒絕。`crates/ipc/tests/it/shared_buffer.rs` 的 `a_region_crosses_once_and_only_its_own_channel` |
 | I12 | **值裡的檔案和管道一樣，只在同一條 thread 的同一次序列化或解碼裡交接**：`ReadOnlyFile` 把另一個 handle 經過一個 thread-local 交給 codec，codec 把訊息的 handle 經過同一個交給值 | `ReadOnlyFile` 的 `Serialize` 之後不管 codec 拿走了沒有都清掉，解碼時交出之後再清一次，所以別的序列化器碰不到上一次留下的；值自己的 handle 不交出去（送的是另一個）。`crates/ipc/tests/it/file_in_message.rs` 的 `only_the_codec_sends_a_file_and_only_to_an_end_that_attaches`。放錯的後果是一個檔案被當成別的值的，不是記憶體錯誤 |
 | I9 | **值裡的管道只在同一條 thread 的同一次序列化或解碼裡交接**：`Consumer` 經過一個 thread-local 交給 codec（或從 codec 交給值），交接的兩邊一定把它拿走或還回去，不留給下一個值 | `data_pipe` 的 `Serialize`（codec 沒拿走就還給值）、codec 解碼時交出之後再清一次；`crates/ipc/tests/it/pipe_in_message.rs` 的「只有 codec 序列化」「冒用名字的型別」兩個測試。沒有 `unsafe`：放錯地方的後果是一條管道提早結束，不是記憶體錯誤 |
+| I14 | **管道的 ring 交出去之後還在寫：只經過 `Rings::write` 的指標複製，只寫 `core::ring` 說空的那幾段，不借成 slice**（I10 的例外：今天唯一「出去了還寫」的 region） | `Rings` 沒有交出 slice 或記憶體的方法，它的 region 也不經過 `Pool::lend`、`Pool::released`；`write` 只寫被 pipe 拿著的（出去了的：ring 不會被 `put` 或 `lend`），位置是 `write_runs` 照那條 pipe 送出的和對方還沒讀的數算的，和還沒讀的不重疊是證明過的。那兩個數由寫的一端自己記（`core::credit`）；對方說讀了的比送的多是壞訊息（G9），所以對方能讓這一端覆蓋的只有它說它讀完了的。一塊 ring 回到池子只經過 `give_back`：呼叫的人（端點）在讀的一端說它放掉那條 pipe 之後才還，之前那塊不會被別的 pipe 寫。對方的 mapping 只能讀（K2）。`core/region.rs` 的單元測試（`a_ring_isnt_written_over_what_its_reader_has_yet_to_read`、`only_a_pipes_ring_is_written`）；`region` fuzzer（對著模型，每一步檢查每條 pipe 還沒讀的位元組沒變）；`ring.rs` 的 Verus 證明；Miri；審查 |
 | I13 | **端點用流水號認，不用位址**：通道的 region 登記的來源和目的地是端點建立時拿的號碼（`Inner::id`，整個 process 不重複） | 端點之間只用 `Weak` 互指（兩個端點可以互有通道），所以一個端點可能先被釋放、位址被新的端點拿去；用位址比的話，舊通道的 region 會被當成新端點的。`AtomicSequenceNumber`（用完會 panic，不會繞回來）。審查 |
 
 ## 每一處 `unsafe`
@@ -85,6 +86,7 @@ macOS 那一層的測試在 `src/platform/macos/` 各檔的單元測試和 `crat
 | --- | --- |
 | `core/region.rs` 的 `unsafe trait Memory` | 實作的人保證：值活著的期間 `ptr()` 起 `len()` 個位元組可讀（放進 `Pool` 的還要可寫），兩者不變；這個 process 裡沒有別的參照指進那一段。`Arc<M>` 的實作只是轉給裡面的值，`Arc` 讓它活著、不搬動 |
 | `core/region.rs` 的 `Pool::put`（複製進 region） | 目的地是 `best_fit` 選的那一塊，它的長度至少是要寫的長度（Verus 證明的後置條件），`Memory` 保證那一段可寫；來源是這個 process 自己的 slice，和 region 不重疊 |
+| `core/region.rs` 的 `Rings::write`（寫進管道的 ring） | I14：兩段的位置和長度由 `core/ring.rs` 的 `write_runs` 算：第一段從 `at` 起、不超過 ring 的結尾，第二段從開頭起，合起來不超過 ring 的長度（Verus 證明的後置條件）；ring 在池子裡，`Memory` 保證整段可寫。它被 pipe 拿著，`Rings` 不把它借成 slice，這個 process 裡寫它的只有 `&mut self` 的 `write`；來源是這個 process 自己的 slice，和 ring 不重疊。對方同時經過只能讀的 mapping 讀它：讀到的是位元組 |
 | `core/region.rs` 的 `Pool::put_from`（從對方寫的 region 複製進這一端的 region） | 目的地同 `Pool::put`；來源的長度在複製之前和它的記憶體比過，`Memory` 保證那一段可讀。兩塊是兩個不同物件的 mapping（一塊是這一端建給自己寫的，一塊是對端寫的），不重疊。來源的對端可能同時在寫：同 `Table::read`，讀到的是位元組 |
 | `core/region.rs` 的 `copy_out`（從 region 複製到呼叫的人的 slice） | 位置加長度先和記憶體的長度比過（溢位或超過就不複製）；目的地是呼叫的人自己的 `&mut [u8]`，和 region 不重疊。對方可能同時在寫：同 `Table::read` |
 | `core/region.rs` 的 `chunks_out`、`ChunksOut::next`（一段一段以值讀出來） | 建的時候確認「位置加段數乘每段的長度」在記憶體裡面（乘和加都檢查溢位），之後每拿一段就少算一段，所以每次讀的 `N` 個位元組都在裡面；借著記憶體的生命週期，讀的期間 mapping 還在。讀成 `[u8; N]`：位元組不用對齊、任何內容都合法。對方可能同時在寫：同 `Table::read` |
@@ -176,10 +178,10 @@ macOS 那一層的測試在 `src/platform/macos/` 各檔的單元測試和 `crat
 | --- | --- | --- |
 | `cargo test -p ipc`：單元測試、惡意的對端、跨 process 的測試、fuzzer 找到過的輸入（`crates/ipc/fuzz/regressions/`） | 全部；每個平台的假設 | 每次；CI 每天在 Linux 上跑，macOS 和 Windows 的平台層只在開發機上跑 |
 | fuzz（`python3 scripts/test.py ipc fuzz`：`endpoint`、`frame`、`pipe`、`region` 四個 target，開 ASan） | G1、G2、G3、G4、G9 | 改核心時在本機 |
-| Miri（`python3 scripts/test.py ipc miri`：核心的單元測試，和端點經過同一個 process 裡的平台的幾個測試，包括 `shared_buffer` 和通道（`lanes`）的） | 核心的 `unsafe`（G1、I3、I10） | 改核心時在本機 |
+| Miri（`python3 scripts/test.py ipc miri`：核心的單元測試，和端點經過同一個 process 裡的平台的幾個測試，包括 `shared_buffer` 和通道（`lanes`）的） | 核心的 `unsafe`（G1、I3、I10、I14） | 改核心時在本機 |
 | loom、shuttle（`python3 scripts/test.py ipc models`） | G5、G6、G7：送出的佇列和它的鎖、通道的結束 | 改到這幾處時在本機 |
 | TLA+（`python3 scripts/test.py ipc tla`：四個模型，各自再拿掉每一部分確認找得到反例） | G4、G6、G7、G9、G10 的協定 | 改協定時，模型一起改 |
-| Verus（`python3 scripts/test.py ipc verus`） | `core/fit.rs`、`core/credit.rs` 的算術 | 改這兩個檔案時 |
+| Verus（`python3 scripts/test.py ipc verus`） | `core/fit.rs`、`core/credit.rs`、`core/ring.rs` 的算術 | 改這三個檔案時 |
 | mutation test（`python3 scripts/test.py mutate`） | 每一個檢查真的有測試守著 | 每一段工作做完時 |
 | `python3 scripts/sanity.py unsafe`、`deps` | `unsafe` 不出 `ipc`；I1 | 每一段工作做完時 |
 
@@ -202,7 +204,7 @@ Miri 和 fuzzer 碰不到平台層（系統呼叫）：那一層靠跨 process �
 ## 修改時要審查的
 
 - **新增 `unsafe`**：寫 `// SAFETY:`，在上面的表加一列；如果靠 kernel 的行為，加一條假設和守它的測試。
-- **改 `core/region.rs` 的存取，或 `shared_buffer.rs`**：I3 還成立嗎（有沒有把對方能寫的位元組借出去）；I10 還成立嗎（`held` 的每一個轉換、誰能把一塊 region 還給池子、`Writer` 以外有沒有東西拿得到可寫的 slice）；長度的檢查在複製之前嗎。跑 `region` fuzzer 和 Miri。
+- **改 `core/region.rs` 的存取，或 `shared_buffer.rs`**：I3 還成立嗎（有沒有把對方能寫的位元組借出去）；I10 還成立嗎（`held` 的每一個轉換、誰能把一塊 region 還給池子、`Writer` 以外有沒有東西拿得到可寫的 slice）；I14 還成立嗎（`Rings` 有沒有交出 slice 或記憶體、`write` 寫的是不是只有 `write_runs` 算的那幾段、ring 什麼時候回到池子）；長度的檢查在複製之前嗎。跑 `region` fuzzer 和 Miri。
 - **改通道**（`endpoint.rs` 的 `Lanes`、`Relay`、`Placing::relay`，`control.rs` 的那幾則，平台的 `create_lane`、`lane_reader`）：G4 的每一條還在嗎（讀的對端拿到 handle 之前寫的對端 map 好了嗎、`relay` 的四個條件、`Released` 只認訊息提過的、關掉之後 `withdrawn`）；讀的對端拿到的 handle 在那個平台上無論如何寫不了嗎（K2）；鎖的順序（不同時拿兩個端點的 `out`，放掉 `Relayed` 在鎖外面）；改 `Lanes.tla`；跑 `endpoint` fuzzer 和 `crates/ipc/tests/it/lanes.rs`。協定的上半（router 的序號和等回覆）改了也要改模型。
 - **改訊息的格式或檢查**（`core/frame.rs`、`core/control.rs`、`codec.rs`）：每一個上限還在嗎；跑 `frame`、`endpoint` fuzzer；協定變了的話改 TLA+ 的模型。
 - **改送出的佇列、鎖或通道的結束**（`core/channel.rs`）：跑 loom 和 shuttle；鎖底下不能等（I6）。

@@ -141,7 +141,8 @@ let memory = table.named(number, len)?;     // 只檢查、不讀：之後由拿
 - **拿去寫的那一塊在交給訊息之前只屬於拿的人**：`take` 之後池子記著它被「拿著」，到 `lend`（訊息提到它了，從此和 `put` 的一樣由對方說讀完）或 `give_back` 為止。這段期間對方說它「讀完了」是壞訊息：沒有訊息提過它，放掉的話下一個拿的人會寫同一塊。
 - **收的一端只檢查兩件事**：編號在不在表裡（`UnknownRegion`）、長度有沒有超過那一塊（`OutsideRegion`）。內容一律複製到自己的記憶體才用：對方還能寫那一塊。
 - **對方能寫的記憶體不變成 `&[u8]`**：只經過指標複製出來，`Table::read`（整段）、`copy_out`（一段，到給的 slice）、`chunks_out`（一段一段以值交出去）。這一端自己寫的 region，被拿著的期間可以是 slice（`bytes_mut`、`bytes`，`unsafe`，只有 `shared_buffer::Writer` 用）。
-- **總量有上限**：`Pool::new(limit)`，超過的 `add` 被拒絕。只有空的那一塊拿得走（`remove`）。
+- **總量有上限**：`Pool::new(limit)`，超過的 `add` 被拒絕。只有空的那一塊拿得走（`remove`）；`trim(keep)` 把空著的從最長的拿走，直到空著的合計不超過 `keep`（交出拿走的，給呼叫的人告訴對方）。
+- **管道的 ring**（`Rings`，端點還沒用）：一條管道一塊 region，大小、選塊和上限都照 `Pool`，但沒有 `put`、`lend`、`released`，也不交出 slice。`take(len)` 之後那一塊是那條管道的，到 `give_back` 為止；這段期間對方在讀，這一端只經過 `write(number, sent, unread, bytes)` 的指標複製寫，寫在 `core::ring` 的 `write_runs` 說空的那幾段，放不下時什麼都不寫、回 `false`。`trim` 把空著的超過備用的量的拿走（`Pool::trim`）。
 - **交出去和還回來都是訊息**（`core::control` 的 `Granted` 和 `Released`）：共用記憶體裡沒有雙方都寫的狀態，「可以再用了」只經過訊息。
 - `HeapMemory`：一般配置的記憶體當成 region，給同一個 process 裡的兩端和測試用（Miri 跑得起來）。
 
@@ -208,6 +209,13 @@ if let Some(count) = report.read(n) { /* 送 PipeRead */ }
 - `class_len`：回來的是一種合法的長度、放得下、而且是最小的一種；超過最大的才回 `None`。
 - `best_fit`：回來的那一塊是空的、夠長、而且沒有更短的空塊也夠長；回 `None` 時真的沒有任何一塊可以。
 - `admits`：就是「總量加這一塊不超過上限」，加法不溢位。
+
+### `core::ring`：管道的位元組在 ring 的哪裡，Verus 證明過的
+
+管道的第 `k` 個位元組在長度 `L` 的 ring 的 `k % L`（`place`），兩端各自從數量算，不放在共用記憶體裡（Chromium 的 `mojo/core/ipcz_driver/ring_buffer.cc` 也是）。
+
+- `runs`：一段連續的位元組在 ring 裡最多是兩段，先到結尾、再從開頭；每一個位元組都在 `place` 說的地方。比 ring 長、或沒有 ring 時回 `None`。
+- `write_runs`：送出 `sent` 個、對方還有最後 `unread` 個沒讀時，接著寫 `count` 個的那兩段：和還沒讀的不重疊。放不下（兩者合起來比 ring 長）、或數字不是一條管道會有的（沒讀的比送的多、比 ring 長）時回 `None`。
 
 ## `codec`
 
@@ -570,6 +578,7 @@ let child = Channel::child(client);                 // 在 child 裡
 | `ipc::CopyToMessage` | 值裡的位元組寫進訊息（`codec` 的 inline 的位元組；轉送時從 region 讀出來的；過通道的 data pipe 的一段放進控制訊息） |
 | `ipc::CopyFromMessage` | 訊息裡的位元組讀進值（`codec`）；過通道的 data pipe 的一段從訊息拿出來 |
 | `ipc::CopyToRegion` | 位元組放進 region（`core::region` 的 `put`、`put_from`） |
+| `ipc::CopyToRing` | 位元組寫進管道的 ring（`core::region` 的 `Rings::write`） |
 | `ipc::CopyFromRegion` | region 裡的讀出來（`Table::read`；轉送時） |
 | `ipc::CopyFromSharedBuffer` | `SharedBuffer` 的內容複製出來（`copy_to`、`chunks`） |
 
@@ -598,7 +607,7 @@ python3 scripts/test.py ipc models   # 通道的 thread 共用的東西在 loom 
 `src/core/region.rs` 的單元測試（記憶體是 `HeapMemory`，Miri 底下也跑）：長度對到哪一種 region；寫進去的就是對方讀到的；放進最短的放得下的空塊；出去了的在對方讀完之前不會再被寫、被拒絕的那一筆沒有碰到它；還一塊沒出去的、還兩次、不是這個池子的都是壞訊息；`take` 的那一塊到 `give_back` 之前是拿的人的；被拿著的那一塊對方說讀完是壞訊息、交給訊息（`lend`）只能一次、之後才由對方還，`put` 的和還回去的不算被拿著，別的 region 離開池子時「拿著」跟著它自己的那一塊；拿的人寫的 slice 就是對方讀到的，訊息提到的編號和長度只檢查不讀（`named`），任何一段都複製得出來、超出去的不行（`copy_out`），一段一段以值讀的也是（`chunks_out`：段數乘長度溢位的、最後一段超出去的都不給）；不在表裡的編號、超過那一塊的長度（多一個位元組、`u32::MAX`）不讀，整塊和零個位元組可以；從表拿掉的不能再提、號碼被佔的不換掉原來那一塊；池子只收合法長度、不重複、總量以內的（剛好到上限可以）；只有空的拿得走、拿走之後其他的編號和狀態不變。
 
 ```sh
-python3 scripts/test.py ipc verus    # core/fit.rs 的證明（cargo verus verify -p ipc）
+python3 scripts/test.py ipc verus    # core/fit.rs、credit.rs、ring.rs 的證明（cargo verus verify -p ipc）
 ```
 
 要裝 Verus（版本和裝法見 `test.py ipc -h`）；它用自己的 toolchain 編整個 crate，約一秒，第一次約一分鐘。

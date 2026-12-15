@@ -26,7 +26,7 @@ region（`core::region`）今天的用法是「一塊一筆」：池子（`Pool`
 
 ## RFC 0215 驗收時量到的
 
-`python3 scripts/bench.py ipc --against 506a95fc --runs 5`（2026-12-15，Linux，AMD Ryzen AI 9 HX 370，接電源；`506a95fc` 是 RFC 0215 之前的 `main`）。中位數和 95% 區間；吞吐量的三個 case 又量了一次。數字抄自 RFC 0215 的 `progress.md` 的「`bench.py ipc`」。
+`python3 scripts/bench.py ipc --against 506a95fc --runs 5`（2026-12-15，Linux，AMD Ryzen AI 9 HX 370，接電源；`506a95fc` 是 RFC 0215 之前的 `main`）。中位數和 95% 區間；吞吐量的三個 case 又量了一次。數字抄自 [RFC 0215 的進度](../0215-subresource-response-bodies/progress.md)的「`bench.py ipc`」。
 
 | case | 單位 | 改之前 | 0215 之後 | 0215 之後的時間 ÷ 改之前的 |
 | --- | --- | --- | --- | --- |
@@ -107,7 +107,31 @@ ring 照長度建時，知道長度的 body 用剛好放得下的 region 大小�
 | P4 | 照長度 | 2 MiB | 256 MiB | 4,096 | 128 | 256 MiB |
 | P5（Chromium） | 一律等於容量，限條數 | 2 MiB | 2,700 條 | 2,700 | 2,700 | 約 5.3 GiB |
 
+上面是第 1 段開始前比較的五種（`README.md` 的第 7 條）。第 13 條改成用完會縮之後：
+
+| | ring 多大 | 容量 | 上限 | 同時幾條才失敗：小 body | 不知道長度或大的 | 長期留的 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 第 13 條 | 照長度 | 512 KiB | 256 MiB | 4,096 | 512 | 正在用的 + 8 MiB 備用 |
+
 machopo 沒有「一個 renderer 同時進行中的載入數」的上限（`docs/limitations.md` 的「網路」），也沒有每個 host 6 條連線的限制，所以同時開著的 pipe 的條數由頁面決定；這是 P1 在圖片多的頁面上會失敗的原因。ring 用完留著重複用，所以「最多留的」也是 Browser 長期替那個 renderer 留著的量；Windows 建 region 時就預訂整塊。
+
+## 只長不縮的
+
+2026-12-15 從 `crates/ipc/src` 逐項列出會長的東西（`endpoint.rs`、`core/` 底下每個 struct 的欄位、`data_pipe.rs`、`shared_buffer.rs`、三個平台讀寫的 buffer），看它會不會縮回來。都是讀程式得到的，沒有跑過。`ipc` 以上的佇列（Browser 的 IO thread 交給 UI thread、`net`、Viz 的，port router）不在這裡：那是 RFC 0203 路線圖的 C2。
+
+| | 是什麼 | 最多停在多少 | 什麼時候放掉 | 這份 |
+| --- | --- | --- | --- | --- |
+| 1 | Browser 寫給 renderer 的 region 池（`BigBuffer`：`history.state`、IndexedDB 的值、剪貼簿……） | 每個 renderer 64 MiB（`REGION_LIMIT`），兩邊都 map 著 | renderer 結束 | 之後的可能（第 14 條） |
+| 2 | renderer 寫給 Browser 的 region 池（`BigBuffer` 和 tile 的 `PixelBuffer` 共用；Browser 建、renderer 寫） | 每個 renderer 64 MiB（`peer_region_limit`） | renderer 結束 | 之後的可能（第 14 條） |
+| 3 | renderer 之間的 lane（`postMessage` 的大內容），和 2 共用額度 | 同上 | 那一對其中一個結束（`LaneClosed`） | 之後的可能（第 14 條） |
+| 4 | `endpoint` 編碼訊息的 buffer（`Out.scratch`，每次 `clear()`） | 這一端編過最大的一則，最多 128 MiB | 通道結束 | 之後的可能（第 14 條：用完就放在 1a 量過，`post-message` 變慢） |
+| 5 | `core::frame` 接起分段的 buffer（`Decoder.partial`，接完 `drain()`）：一則比一次讀到的多（Linux 一次讀 256 KiB）就分段 | 收過最大的一則分段的，最多 128 MiB | 通道結束 | 之後的可能（同上） |
+| 6 | `core::channel` 送出的佇列的格子（`VecDeque<Pending>`，`pop_front`）：對方不讀時排著的訊息，每則一格 56 bytes | 排過最多的則數；最壞是每則 20 bytes 的訊息排滿 256 MiB，約 1,300 萬格、750 MB | 通道結束 | 不改：只在 renderer 不讀時排得起來，排滿就關掉通道、跟著放掉；要留到幾百 MB 得刻意排上千萬則小訊息。記在 `docs/limitations.md` 的「隔離」 |
+| 7 | 同一個 process 裡的 data pipe 的格子（`VecDeque<Bytes>`，每段一格 32 bytes） | 那條 pipe 排過最多的段數 | pipe 關掉 | 不改：只活到 pipe 關掉 |
+
+已經會縮、或大小固定的：送出時組 frame 的 buffer（`core::channel` 的 `scratch`，超過 `SCRATCH_KEPT`（64 KiB）的用完就丟，測試 `a_large_messages_buffer_isnt_kept`）；三個平台讀的 buffer（Linux 256 KiB、Windows `RECORD_MAX`、macOS inline 64 KiB，大小固定）；同一個 process 裡的 data pipe 的位元組（讀完的那段就放掉）；pipe、lane、region 的表（只記編號，留下的容量幾 KiB）；pipe、region 的編號（只增不減是刻意的：認得出過期的訊息）。
+
+6 另外一點：排著的時候實際用的比算的多。佇列的上限（256 MiB）算的是 frame 的位元組，每則另有 56 bytes 的格子和一次配置，全是小訊息時實際用的是算的兩三倍。
 
 ## 參考資料
 

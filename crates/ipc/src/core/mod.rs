@@ -12,6 +12,7 @@ pub mod fit;
 pub mod frame;
 pub mod pipe;
 pub mod region;
+pub mod ring;
 mod sync;
 
 #[cfg(test)]

@@ -12,7 +12,9 @@
 //! it through pointers, into memory of this end's own ([`copy_out`]). A
 //! region this end writes is a slice only for whoever took it out of the
 //! pool, and only until it is sent ([`bytes_mut`]): the peer reads it, and
-//! writes nothing.
+//! writes nothing. A pipe's region ([`Rings`]) is never a slice: this end
+//! copies into the part of it the peer has read while the peer reads the
+//! rest.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -20,15 +22,16 @@ use std::sync::Arc;
 pub use super::fit::{MAX_REGION_LEN, MIN_REGION_LEN, class_len};
 use super::fit::{Slot, admits, best_fit};
 use super::frame::BadMessage;
+use super::ring;
 
 /// A length of memory another process may see too.
 ///
 /// # Safety
 ///
 /// For as long as the value lives, `ptr()` is valid for reads of `len()`
-/// bytes, and for writes of them when the value is put in a [`Pool`];
-/// neither changes. Nothing else in this process holds a reference into
-/// the memory.
+/// bytes, and for writes of them when the value is put in a [`Pool`] (or
+/// [`Rings`]); neither changes. Nothing else in this process holds a
+/// reference into the memory.
 #[expect(clippy::len_without_is_empty, reason = "a region is never empty")]
 pub unsafe trait Memory {
     fn ptr(&self) -> *mut u8;
@@ -271,10 +274,23 @@ impl<M: Memory> Pool<M> {
     /// ([`Pool::lend`]) or given back; the peer saying it read it frees
     /// nothing.
     pub fn take(&mut self, len: usize) -> Option<u32> {
+        self.take_with_len(len).map(|(number, _)| number)
+    }
+
+    /// `take`, with the region's length.
+    fn take_with_len(&mut self, len: usize) -> Option<(u32, usize)> {
         let i = best_fit(&self.slots, len)?;
-        self.slots.get_mut(i)?.out = true;
+        let slot = self.slots.get_mut(i)?;
+        slot.out = true;
+        let len = slot.len;
         *self.held.get_mut(i)? = true;
-        Some(self.regions.get(i)?.0)
+        Some((self.regions.get(i)?.0, len))
+    }
+
+    /// The memory of region `number` while it is out.
+    fn out(&self, number: u32) -> Option<&M> {
+        let i = self.index(number)?;
+        self.slots.get(i)?.out.then_some(&self.regions.get(i)?.1)
     }
 
     /// A message is about to name the region `number`, which its taker
@@ -390,6 +406,132 @@ impl<M: Memory> Pool<M> {
         self.held.swap_remove(i);
         self.total = self.total.saturating_sub(slot.len);
         Some(self.regions.swap_remove(i).1)
+    }
+
+    /// Free regions leave the pool, the longest first, until those left
+    /// free hold `keep` bytes or fewer: the ones that left, for the peer
+    /// to be told to let go of and their mappings to be dropped. The
+    /// longest first, for the fewest to tell. What is out stays.
+    pub fn trim(&mut self, keep: usize) -> Vec<(u32, M)> {
+        let mut free: Vec<(u32, usize)> = self.free().collect();
+        // No more than `total`, a `usize`.
+        let mut kept = free
+            .iter()
+            .fold(0usize, |sum, (_, len)| sum.saturating_add(*len));
+        free.sort_by_key(|&(_, len)| std::cmp::Reverse(len));
+        let mut gone = Vec::new();
+        for (number, len) in free {
+            if kept <= keep {
+                break;
+            }
+            if let Some(memory) = self.remove(number) {
+                kept = kept.saturating_sub(len);
+                gone.push((number, memory));
+            }
+        }
+        gone
+    }
+}
+
+/// The regions this end writes pipes' bytes into, a pipe to a region
+/// (Chromium's data pipe has a region of its own, made with it and gone
+/// with its ends; these are kept for the pipes that come after, up to a
+/// spare amount). From when a pipe opens until its reader says it let the
+/// pipe go, its region is the pipe's: this end writes the bytes it sends
+/// where the reader has read ([`Rings::write`]), as the reader reads the
+/// rest. So the region is never a slice of this end's, only copied into.
+/// What chooses a region and what bounds them all is [`Pool`]'s; nothing
+/// else of it applies (a region here is never lent to a message, and the
+/// peer gives none back with [`Pool::released`]).
+pub struct Rings<M> {
+    pool: Pool<M>,
+    /// The bytes of free rings kept for the pipes to come: past it, they
+    /// are let go ([`Rings::trim`]).
+    spare: usize,
+}
+
+impl<M: Memory> Rings<M> {
+    /// Rings of `limit` bytes at most in all, of which `spare` are kept
+    /// free.
+    pub const fn new(limit: usize, spare: usize) -> Self {
+        Self {
+            pool: Pool::new(limit),
+            spare,
+        }
+    }
+
+    /// A ring joins, free. `memory` is writable.
+    pub fn add(&mut self, number: u32, memory: M) -> Result<(), AddError> {
+        self.pool.add(number, memory)
+    }
+
+    /// The bytes of rings held, free or a pipe's.
+    pub const fn total(&self) -> usize {
+        self.pool.total()
+    }
+
+    /// A free ring of `len` bytes or more, the shortest there is, now a
+    /// pipe's: its number and its length, which is the most the pipe
+    /// holds unread. `None` when no free one is long enough.
+    pub fn take(&mut self, len: usize) -> Option<(u32, usize)> {
+        self.pool.take_with_len(len)
+    }
+
+    /// `bytes` written into ring `number`, a pipe's, as the bytes after
+    /// the `sent` it sent before, of which its reader has yet to read the
+    /// last `unread`: where [`ring::write_runs`] says, on none of those.
+    /// `false`, and nothing written, when the ring isn't a pipe's or the
+    /// bytes don't fit beside the unread ones.
+    pub fn write(&mut self, number: u32, sent: u64, unread: u64, bytes: &[u8]) -> bool {
+        // Out is a pipe's: a ring is never put or lent.
+        let Some(memory) = self.pool.out(number) else {
+            return false;
+        };
+        let (Ok(len), Ok(count)) = (u64::try_from(memory.len()), u64::try_from(bytes.len())) else {
+            return false;
+        };
+        let Some(runs) = ring::write_runs(len, sent, unread, count) else {
+            return false;
+        };
+        // Both no more than the ring's length, a `usize`.
+        let (Ok(at), Ok(first)) = (usize::try_from(runs.at), usize::try_from(runs.first)) else {
+            return false;
+        };
+        let Some((head, tail)) = bytes.split_at_checked(first) else {
+            return false;
+        };
+        debug_assert!(
+            at.checked_add(head.len())
+                .is_some_and(|end| end <= memory.len())
+                && tail.len() <= memory.len()
+        );
+        let _copy = crate::trace::copy_span!("ipc::CopyToRing", bytes.len());
+        // SAFETY: `write_runs` puts the first run at `at`, `first` bytes
+        // up to the ring's end at most, and the rest (`tail`, its `second`
+        // bytes) from its start, no more than its length (proved); the
+        // ring is in the pool, so writable for its length. It is a pipe's
+        // (out): never a slice, so nothing else in this process
+        // reaches the bytes, and only `&mut self` writes them. `bytes` is
+        // this process's own memory, apart from the ring. The peer reads
+        // the ring meanwhile, by a mapping it can't write through: what
+        // it reads are bytes.
+        unsafe {
+            let ring = memory.ptr();
+            std::ptr::copy_nonoverlapping(head.as_ptr(), ring.add(at), head.len());
+            std::ptr::copy_nonoverlapping(tail.as_ptr(), ring, tail.len());
+        }
+        true
+    }
+
+    /// Ring `number`'s pipe is over and its reader let it go: free again,
+    /// for the next pipe. `false` when it wasn't a pipe's.
+    pub fn give_back(&mut self, number: u32) -> bool {
+        self.pool.give_back(number)
+    }
+
+    /// The free rings past the spare amount leave ([`Pool::trim`]).
+    pub fn trim(&mut self) -> Vec<(u32, M)> {
+        self.pool.trim(self.spare)
     }
 }
 
@@ -899,5 +1041,168 @@ mod tests {
         assert_eq!(pool.put(&[4]), None);
         assert_eq!(pool.released(2), Ok(()));
         assert_eq!(pool.released(3), Ok(()));
+    }
+
+    #[test]
+    fn free_regions_past_what_is_kept_leave_the_longest_first() {
+        let mut pool = Pool::new(4 << 20);
+        for (number, len) in [(1, 64 * KIB), (2, 256 * KIB), (3, 64 * KIB), (4, 128 * KIB)] {
+            pool.add(number, HeapMemory::new(len)).unwrap();
+        }
+        // The longest is out: it stays.
+        assert_eq!(pool.put(&pattern(200 * KIB, 0)), Some(2));
+        // Free: 256 KiB. Keeping 100 KiB lets the 128 go, then a 64.
+        let gone: Vec<_> = pool
+            .trim(100 * KIB)
+            .into_iter()
+            .map(|(n, m)| (n, m.len()))
+            .collect();
+        assert_eq!(gone[0], (4, 128 * KIB));
+        assert_eq!(gone.len(), 2);
+        assert_eq!(gone[1].1, 64 * KIB);
+        assert_eq!(pool.free().count(), 1);
+        assert_eq!(pool.total(), 256 * KIB + 64 * KIB);
+        // Within what is kept, none leave; nor what is out, with none.
+        assert!(pool.trim(64 * KIB).is_empty());
+        assert_eq!(pool.trim(0).len(), 1);
+        assert!(pool.trim(0).is_empty());
+        assert_eq!(pool.total(), 256 * KIB);
+        assert_eq!(pool.released(2), Ok(()));
+    }
+
+    /// Rings over regions this end writes, and the table the reader has
+    /// them in: 64 KiB is number 1, 256 KiB number 2.
+    fn rings(spare: usize) -> (Rings<Arc<HeapMemory>>, Table<Arc<HeapMemory>>) {
+        let mut rings = Rings::new(1 << 20, spare);
+        let mut table = Table::new();
+        for (number, len) in [(1, 64 * KIB), (2, 256 * KIB)] {
+            let memory = Arc::new(HeapMemory::new(len));
+            rings.add(number, memory.clone()).unwrap();
+            assert!(table.insert(number, memory));
+        }
+        (rings, table)
+    }
+
+    /// The `count` bytes of ring `number` a reader that read `read` reads
+    /// next, by `ring::runs`.
+    fn read_ring(table: &Table<Arc<HeapMemory>>, number: u32, read: u64, count: u64) -> Vec<u8> {
+        let memory = table.named(number, 0).unwrap();
+        let runs = ring::runs(memory.len() as u64, read, count).unwrap();
+        let mut out = vec![0; count as usize];
+        let (head, tail) = out.split_at_mut(runs.first as usize);
+        assert!(copy_out(memory.as_ref(), runs.at as usize, head));
+        assert!(copy_out(memory.as_ref(), 0, tail));
+        out
+    }
+
+    #[test]
+    fn a_ring_is_its_pipes_until_given_back() {
+        let (mut rings, _table) = rings(1 << 20);
+        assert_eq!(rings.take(10), Some((1, 64 * KIB)));
+        assert_eq!(rings.take(10), Some((2, 256 * KIB)));
+        assert_eq!(rings.take(10), None);
+        assert!(rings.give_back(1));
+        assert!(!rings.give_back(1));
+        assert!(!rings.give_back(9));
+        assert_eq!(rings.take(64 * KIB), Some((1, 64 * KIB)));
+        assert_eq!(rings.total(), 320 * KIB);
+    }
+
+    #[test]
+    fn what_is_written_into_a_ring_is_what_its_reader_reads() {
+        let (mut rings, table) = rings(1 << 20);
+        let (number, len) = rings.take(1).unwrap();
+        let len = len as u64;
+        let source = pattern(5 * len as usize, 3);
+        let (mut sent, mut read) = (0u64, 0u64);
+        let mut out = Vec::new();
+        // Written in pieces that cross the ring's end, read in others.
+        while read < source.len() as u64 {
+            let unread = sent - read;
+            let count = (len - unread)
+                .min(len / 3 + 7)
+                .min(source.len() as u64 - sent);
+            let bytes = &source[sent as usize..(sent + count) as usize];
+            assert!(rings.write(number, sent, unread, bytes));
+            sent += count;
+            let take = (sent - read).min(len / 5 + 3);
+            out.extend(read_ring(&table, number, read, take));
+            read += take;
+        }
+        assert_eq!(out, source);
+    }
+
+    #[test]
+    fn a_ring_isnt_written_over_what_its_reader_has_yet_to_read() {
+        let (mut rings, table) = rings(1 << 20);
+        let (number, len) = rings.take(1).unwrap();
+        let len = len as u64;
+        // Half sent and none read, from a little before the end.
+        let (sent, unread) = (3 * len - 10, len / 2);
+        assert!(rings.write(number, sent - unread, 0, &pattern(unread as usize, 1)));
+        let before = read_ring(&table, number, 0, len);
+        // One byte more than the free half is nothing written.
+        assert!(!rings.write(
+            number,
+            sent,
+            unread,
+            &pattern((len - unread + 1) as usize, 2)
+        ));
+        // Nor counts no pipe has.
+        assert!(!rings.write(number, 5, 6, &[1]));
+        assert!(!rings.write(number, sent, len + 1, &[]));
+        assert_eq!(read_ring(&table, number, 0, len), before);
+        // The free half, exactly, leaves what is unread as it was.
+        assert!(rings.write(number, sent, unread, &pattern((len - unread) as usize, 2)));
+        assert_eq!(
+            read_ring(&table, number, sent - unread, unread),
+            pattern(unread as usize, 1)
+        );
+    }
+
+    #[test]
+    fn only_a_pipes_ring_is_written() {
+        let (mut rings, table) = rings(1 << 20);
+        // Free, and not a ring at all.
+        assert!(!rings.write(1, 0, 0, &[7]));
+        assert!(!rings.write(9, 0, 0, &[7]));
+        let (number, _) = rings.take(1).unwrap();
+        assert!(rings.write(number, 0, 0, &[7]));
+        assert!(rings.give_back(number));
+        assert!(!rings.write(number, 1, 0, &[8]));
+        assert_eq!(read_ring(&table, number, 0, 2), [7, 0]);
+    }
+
+    #[test]
+    fn free_rings_past_the_spare_leave_and_a_pipes_stays() {
+        let (mut rings, _table) = rings(64 * KIB);
+        assert_eq!(rings.take(64 * KIB + 1), Some((2, 256 * KIB)));
+        // Free: 64 KiB, the spare.
+        assert!(rings.trim().is_empty());
+        assert!(rings.give_back(2));
+        let gone: Vec<_> = rings.trim().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(gone, [2]);
+        assert_eq!(rings.total(), 64 * KIB);
+        assert_eq!(rings.take(64 * KIB + 1), None);
+        assert_eq!(rings.take(1), Some((1, 64 * KIB)));
+    }
+
+    #[test]
+    fn rings_take_no_more_than_their_limit() {
+        let mut rings = Rings::new(320 * KIB, 0);
+        assert_eq!(rings.add(1, HeapMemory::new(64 * KIB)), Ok(()));
+        assert_eq!(rings.add(2, HeapMemory::new(256 * KIB)), Ok(()));
+        assert_eq!(
+            rings.add(3, HeapMemory::new(64 * KIB)),
+            Err(AddError::OverLimit)
+        );
+        assert_eq!(
+            rings.add(2, HeapMemory::new(64 * KIB)),
+            Err(AddError::Duplicate)
+        );
+        assert_eq!(
+            rings.add(4, HeapMemory::new(100 * KIB)),
+            Err(AddError::NotAClass)
+        );
     }
 }

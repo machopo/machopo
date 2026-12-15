@@ -1,9 +1,10 @@
 //! What the fuzzer runs on the regions (`fuzz/fuzz_targets/region.rs`
 //! includes this file): a pool and a table driven by the input against a
-//! plain model of them, and the input read as a payload that names
-//! regions and as one of the core's own messages. Nothing a peer sends
-//! may panic or reach outside a region (the fuzzer runs with ASan), and a
-//! region is never written while what was put in it is still out. The
+//! plain model of them, the same for pipes' rings, and the input read as
+//! a payload that names regions and as one of the core's own messages.
+//! Nothing a peer sends may panic or reach outside a region (the fuzzer
+//! runs with ASan), a region is never written while what was put in it is
+//! still out, and a ring never over what its reader has yet to read. The
 //! tests here replay `fuzz/regressions/region/`.
 
 use std::collections::BTreeMap;
@@ -14,8 +15,10 @@ use ipc::codec::{self, NoRegions};
 use ipc::core::control::Control;
 use ipc::core::frame::BadMessage;
 use ipc::core::region::{
-    AddError, HeapMemory, MAX_REGION_LEN, MIN_REGION_LEN, Pool, Table, class_len,
+    AddError, HeapMemory, MAX_REGION_LEN, MIN_REGION_LEN, Memory, Pool, Rings, Table, class_len,
+    copy_out,
 };
+use ipc::core::ring;
 use serde::{Deserialize, Serialize};
 
 type Shared = Arc<HeapMemory>;
@@ -230,6 +233,216 @@ impl Ends {
     }
 }
 
+/// What the model knows of a ring: its length, and the pipe it is, if
+/// it is one's.
+struct KnownRing {
+    len: usize,
+    pipe: Option<RingPipe>,
+}
+
+/// A pipe on a ring: which, how many bytes were written, and how many
+/// its reader read.
+struct RingPipe {
+    id: u8,
+    sent: u64,
+    read: u64,
+}
+
+/// Byte `k` of pipe `id`.
+fn piped(id: u8, k: u64) -> u8 {
+    (k as u8).wrapping_mul(31) ^ (k >> 8) as u8 ^ id
+}
+
+const RING_LIMIT: usize = 8 * MIN_REGION_LEN;
+const RING_SPARE: usize = 2 * MIN_REGION_LEN;
+
+/// Rings and the table their reader has them in, and the model.
+struct RingEnds {
+    rings: Rings<Shared>,
+    table: Table<Shared>,
+    known: BTreeMap<u32, KnownRing>,
+    pipes: u8,
+}
+
+impl RingEnds {
+    fn new() -> Self {
+        Self {
+            rings: Rings::new(RING_LIMIT, RING_SPARE),
+            table: Table::new(),
+            known: BTreeMap::new(),
+            pipes: 0,
+        }
+    }
+
+    fn free(&self) -> impl Iterator<Item = (u32, usize)> {
+        self.known
+            .iter()
+            .filter(|(_, known)| known.pipe.is_none())
+            .map(|(number, known)| (*number, known.len))
+    }
+
+    /// The `count` bytes from `from` of ring `number`, as its reader reads
+    /// them.
+    fn read(&self, number: u32, from: u64, count: u64) -> Vec<u8> {
+        let memory = self.table.named(number, 0).unwrap();
+        let runs = ring::runs(memory.len() as u64, from, count).unwrap();
+        let mut out = vec![0; count as usize];
+        let (head, tail) = out.split_at_mut(runs.first as usize);
+        assert!(copy_out(memory.as_ref(), runs.at as usize, head));
+        assert!(copy_out(memory.as_ref(), 0, tail));
+        out
+    }
+
+    fn step(&mut self, op: u8, number: u32, amount: usize) {
+        match op % 6 {
+            0 => {
+                let len = match amount % 4 {
+                    0 => MIN_REGION_LEN,
+                    1 => 2 * MIN_REGION_LEN,
+                    2 => 4 * MIN_REGION_LEN,
+                    _ => amount % (3 * MIN_REGION_LEN),
+                };
+                let memory = Arc::new(HeapMemory::new(len));
+                let total: usize = self.known.values().map(|known| known.len).sum();
+                let expected = if self.known.contains_key(&number) {
+                    Err(AddError::Duplicate)
+                } else if class_len(len) != Some(len) {
+                    Err(AddError::NotAClass)
+                } else if total + len > RING_LIMIT {
+                    Err(AddError::OverLimit)
+                } else {
+                    Ok(())
+                };
+                assert_eq!(self.rings.add(number, memory.clone()), expected);
+                if expected.is_ok() {
+                    assert!(self.table.insert(number, memory));
+                    self.known.insert(number, KnownRing { len, pipe: None });
+                }
+            }
+            1 => {
+                let want = amount % (5 * MIN_REGION_LEN);
+                let fit = self
+                    .free()
+                    .filter(|(_, len)| *len >= want)
+                    .map(|(_, len)| len)
+                    .min();
+                match self.rings.take(want) {
+                    Some((taken, len)) => {
+                        let known = self.known.get_mut(&taken).unwrap();
+                        assert!(known.pipe.is_none(), "a pipe's ring taken for another");
+                        assert_eq!(Some(len), fit, "not the shortest that holds it");
+                        assert_eq!(known.len, len);
+                        self.pipes = self.pipes.wrapping_add(1);
+                        known.pipe = Some(RingPipe {
+                            id: self.pipes,
+                            sent: 0,
+                            read: 0,
+                        });
+                    }
+                    None => assert_eq!(fit, None, "a free ring holds it"),
+                }
+            }
+            2 => {
+                // The writer writes as much as it likes, by the counts it
+                // keeps: past what is free is nothing written.
+                let count = amount as u64 % (2 * MIN_REGION_LEN as u64 + 2);
+                let Some(known) = self.known.get_mut(&number) else {
+                    assert!(!self.rings.write(number, 0, 0, &[1]));
+                    return;
+                };
+                let Some(pipe) = &mut known.pipe else {
+                    assert!(!self.rings.write(number, 0, 0, &[1]));
+                    return;
+                };
+                let unread = pipe.sent - pipe.read;
+                let bytes: Vec<u8> = (pipe.sent..pipe.sent + count)
+                    .map(|k| piped(pipe.id, k))
+                    .collect();
+                let fits = unread + count <= known.len as u64;
+                assert_eq!(self.rings.write(number, pipe.sent, unread, &bytes), fits);
+                if fits {
+                    pipe.sent += count;
+                }
+            }
+            3 => {
+                // The reader reads some of what is unread.
+                let Some(KnownRing {
+                    pipe: Some(pipe), ..
+                }) = self.known.get(&number)
+                else {
+                    return;
+                };
+                let count = amount as u64 % (pipe.sent - pipe.read + 1);
+                let read = self.read(number, pipe.read, count);
+                let expected: Vec<u8> = (pipe.read..pipe.read + count)
+                    .map(|k| piped(pipe.id, k))
+                    .collect();
+                assert!(
+                    read == expected,
+                    "ring {number} read other bytes than written"
+                );
+                if let Some(KnownRing {
+                    pipe: Some(pipe), ..
+                }) = self.known.get_mut(&number)
+                {
+                    pipe.read += count;
+                }
+            }
+            4 => {
+                let was_pipes = self
+                    .known
+                    .get(&number)
+                    .is_some_and(|known| known.pipe.is_some());
+                assert_eq!(self.rings.give_back(number), was_pipes);
+                if was_pipes {
+                    self.known.get_mut(&number).unwrap().pipe = None;
+                }
+            }
+            _ => {
+                let free_before: usize = self.free().map(|(_, len)| len).sum();
+                let gone = self.rings.trim();
+                let mut left = free_before;
+                for (gone_number, memory) in &gone {
+                    let known = self
+                        .known
+                        .remove(gone_number)
+                        .expect("a ring never added left");
+                    assert!(known.pipe.is_none(), "a pipe's ring left");
+                    assert_eq!(memory.len(), known.len);
+                    assert!(
+                        left > RING_SPARE,
+                        "left when the free ones were within the spare"
+                    );
+                    // The longest first.
+                    assert!(self.free().all(|(_, len)| len <= known.len));
+                    left -= known.len;
+                    assert!(self.table.remove(*gone_number).is_some());
+                }
+                assert!(left <= RING_SPARE, "{left} bytes of free rings kept");
+            }
+        }
+        self.check();
+    }
+
+    /// What every pipe's reader has yet to read is what was written, and
+    /// the rings count what the model does.
+    fn check(&self) {
+        let total: usize = self.known.values().map(|known| known.len).sum();
+        assert_eq!(self.rings.total(), total);
+        assert!(total <= RING_LIMIT);
+        for (number, known) in &self.known {
+            if let Some(pipe) = &known.pipe {
+                let unread = self.read(*number, pipe.read, pipe.sent - pipe.read);
+                let expected: Vec<u8> = (pipe.read..pipe.sent).map(|k| piped(pipe.id, k)).collect();
+                assert!(
+                    unread == expected,
+                    "ring {number} written over what is unread"
+                );
+            }
+        }
+    }
+}
+
 /// A message with bytes at several depths, as a peer's payload is read.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Message {
@@ -288,9 +501,11 @@ pub fn run(data: &[u8]) {
         assert_eq!(again, data);
     }
     let mut ends = Ends::new();
+    let mut rings = RingEnds::new();
     for step in data.as_chunks::<5>().0.iter().take(64) {
         let amount = usize::from(step[2]) | usize::from(step[3]) << 8 | usize::from(step[4]) << 16;
         ends.step(step[0], u32::from(step[1] % 6), amount);
+        rings.step(step[0], u32::from(step[1] % 6), amount);
     }
 }
 
