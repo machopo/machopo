@@ -989,19 +989,22 @@ pub(crate) fn resolve_worker_embedder_policy(
 }
 
 impl WorkerScriptCheck {
-    /// The main script's `result`, refused if the worker has no embedder
-    /// policy compatible with cross-origin isolation where its owner has
-    /// (HTML's "check a global object's embedder policy"; Chromium's
-    /// `DedicatedWorkerHost::CheckCOEP`, which fails the script's load):
-    /// else the worker's policy kept.
+    /// The main script's `result`, as [`check_head`](Self::check_head)
+    /// finds its head.
     fn check(&self, result: LoadResult) -> LoadResult {
         let response = result?;
-        let policy = resolve_worker_embedder_policy(
-            &response.head.url,
-            &response.head.headers,
-            self.owner,
-            self.blob_maker,
-        );
+        self.check_head(&response.head)?;
+        Ok(response)
+    }
+
+    /// The main script's response, `head`, refused if the worker has no
+    /// embedder policy compatible with cross-origin isolation where its
+    /// owner has (HTML's "check a global object's embedder policy";
+    /// Chromium's `DedicatedWorkerHost::CheckCOEP`, which fails the
+    /// script's load as its head comes): else the worker's policy kept.
+    fn check_head(&self, head: &ResponseHead) -> Result<(), NetError> {
+        let policy =
+            resolve_worker_embedder_policy(&head.url, &head.headers, self.owner, self.blob_maker);
         if self
             .owner
             .embedder_policy
@@ -1012,19 +1015,15 @@ impl WorkerScriptCheck {
                 protocol::network::BlockedByResponseReason::CoepFrameResourceNeedsCoepHeader,
                 format!(
                     "{}: a worker without the Cross-Origin-Embedder-Policy its owner's requires",
-                    response.head.url
+                    head.url
                 ),
             ));
         }
-        let referrer_policy = resolve_worker_referrer_policy(
-            &response.head.url,
-            &response.head.headers,
-            self.owner,
-            self.blob_maker,
-        );
+        let referrer_policy =
+            resolve_worker_referrer_policy(&head.url, &head.headers, self.owner, self.blob_maker);
         self.embedder_policy.get_or_init(|| policy);
         self.referrer_policy.get_or_init(|| referrer_policy);
-        Ok(response)
+        Ok(())
     }
 }
 
@@ -3049,8 +3048,9 @@ impl LoadKey {
 
     /// What tells the renderer of its response, `head`, and the pipe its
     /// body comes by, `body` (`collect`: for the renderer's IO thread to
-    /// collect, the thread that asked taking the body whole), with the
-    /// redirects a sync load followed.
+    /// collect, the thread that asked taking the body whole; a sync load's
+    /// and a worker's script's always are), with the redirects a sync load
+    /// followed.
     fn start(
         self,
         head: ResponseHead,
@@ -3069,16 +3069,24 @@ impl LoadKey {
                 }),
                 body_pipe: Some(body),
             },
-            Self::Resource { .. } | Self::WorkerScript { .. } => {
-                RendererMsg::ResourceResponseHead {
-                    request_id: self.request_id(),
-                    worker: self.worker(),
-                    head: Box::new(head),
+            Self::WorkerScript { worker, request_id } => RendererMsg::DedicatedWorkerScript {
+                request_id,
+                worker,
+                result: Ok(protocol::network::ResourceResponse {
+                    head,
+                    encoded_body_length: 0,
                     body: protocol::BigBuffer::default(),
-                    body_pipe: Some(body),
-                    collect,
-                }
-            }
+                }),
+                body_pipe: Some(body),
+            },
+            Self::Resource { worker, request_id } => RendererMsg::ResourceResponseHead {
+                request_id,
+                worker,
+                head: Box::new(head),
+                body: protocol::BigBuffer::default(),
+                body_pipe: Some(body),
+                collect,
+            },
         }
     }
 
@@ -3101,6 +3109,7 @@ impl LoadKey {
                 request_id,
                 worker,
                 result,
+                body_pipe: None,
             },
         }
     }
@@ -3191,6 +3200,10 @@ fn send_load_part(loads: &Loads, load: LoadKey, part: RendererMsg) {
         part,
         RendererMsg::ResourceResponseHead { collect: true, .. }
             | RendererMsg::SyncResourceResponse {
+                body_pipe: Some(_),
+                ..
+            }
+            | RendererMsg::DedicatedWorkerScript {
                 body_pipe: Some(_),
                 ..
             }
@@ -4529,7 +4542,9 @@ struct ResourceClient {
     /// The redirects a sync load followed, which go with its response:
     /// the main thread waits for nothing but its answer.
     followed: Vec<RedirectInfo>,
-    /// Its response's head went.
+    /// A dedicated worker's main script's check of its response's head.
+    script_check: Option<WorkerScriptCheck>,
+    /// Its response's head went, or its failure did.
     responded: bool,
 }
 
@@ -4539,7 +4554,16 @@ impl ResourceClient {
             callbacks,
             collect,
             followed: Vec::new(),
+            script_check: None,
             responded: false,
+        }
+    }
+
+    /// A dedicated worker's main script's, its head checked by `check`.
+    fn for_worker_script(callbacks: LoadCallbacks, check: Option<WorkerScriptCheck>) -> Self {
+        Self {
+            script_check: check,
+            ..Self::new(callbacks, true)
         }
     }
 }
@@ -4565,6 +4589,13 @@ impl UrlLoaderClient for ResourceClient {
 
     fn on_receive_response(&mut self, head: ResponseHead, body: ipc::data_pipe::Consumer) {
         self.responded = true;
+        if let Some(check) = &self.script_check
+            && let Err(error) = check.check_head(&head)
+        {
+            // Refused as its head comes: its body, unread, stops the load.
+            self.callbacks.answer(Vec::new(), Err(error));
+            return;
+        }
         let load = self.callbacks.load;
         let followed = std::mem::take(&mut self.followed);
         send_load_part(
@@ -4676,10 +4707,6 @@ fn fetch_for_renderer(
         }
         _ => None,
     };
-    let checked = move |result: LoadResult| match &script_check {
-        Some(check) => check.check(result),
-        None => result,
-    };
     let responder = load.responder(to_renderer);
     if is_file_url(&request.url) && !file_access.load(Ordering::Relaxed) {
         tracing::warn!(url = %request.url, "renderer may not read local files");
@@ -4751,7 +4778,11 @@ fn fetch_for_renderer(
                 Some(blob_partition),
                 Some(bodies),
                 move |result| {
-                    responder.respond(|_| load.answer(Vec::new(), checked(result)));
+                    let result = match &script_check {
+                        Some(check) => check.check(result),
+                        None => result,
+                    };
+                    responder.respond(|_| load.answer(Vec::new(), result));
                 },
             );
         }
@@ -4790,19 +4821,22 @@ fn fetch_for_renderer(
         )
     } else {
         match load {
-            // Its script check is a worker's main script's, which is not of
-            // these kinds. A sync load's redirects its client follows.
+            // A sync load's redirects its client follows.
             LoadKey::Resource { .. } | LoadKey::SyncResource(_) => network.load_with_options(
                 request,
                 options,
                 AtRedirects::Wait,
                 ResourceClient::new(callbacks, true),
             ),
-            LoadKey::WorkerScript { .. } => {
-                network.fetch_with_options(request, options, Some(bodies.clone()), move |result| {
-                    callbacks.answer(Vec::new(), checked(result))
-                })
-            }
+            // A worker's script's `net` follows: its thread waits for
+            // nothing but its script (Chromium's `WorkerScriptFetcher`
+            // follows them in the browser).
+            LoadKey::WorkerScript { .. } => network.load_with_options(
+                request,
+                options,
+                AtRedirects::Follow,
+                ResourceClient::for_worker_script(callbacks, script_check),
+            ),
         }
     };
     // Still in: its handle, to follow and to cancel it by. Over already:
@@ -5687,11 +5721,10 @@ pub(crate) mod tests {
 
     /// What the renderer has the browser keep is charged to it: a blob it
     /// registers, one it sends whole in a message, a body taken whole for
-    /// it until it is sent (a subresource's and a sync XHR's come by their
-    /// pipes, which aren't).
+    /// it until it is sent (a `blob:` URL's; a subresource's, a sync
+    /// XHR's and a worker's script's come by their pipes, which aren't).
     #[test]
     fn what_a_renderer_has_kept_is_charged_to_it() {
-        use net::test_server::{Route, TestServer};
         use protocol::blob::{BlobDataWire, BlobHostRequest, BlobPartWire, SerializedBlob};
 
         let (mut host, forwarded, _renderer) = io_thread_host();
@@ -5716,38 +5749,35 @@ pub(crate) mod tests {
         drop(resolved);
         assert_eq!(budget.blobs.used(), 5);
 
-        // A dedicated worker's script's.
-        let server = TestServer::start(HashMap::from([(
-            "/c".to_owned(),
-            Route::ok("text/plain", vec![b'x'; 300]),
-        )]))
-        .unwrap();
-        let loads = [(
-            LoadKey::WorkerScript {
-                worker: DedicatedWorkerToken([3; 16]),
+        // A `blob:` URL's body the browser collects from the blob's pipe
+        // (the blob the renderer registered).
+        let url = "blob:https://a.example/kept";
+        host.on_message(routed(RendererHostMsg::RegisterBlobUrl {
+            worker: None,
+            loader: 1,
+            url: url.to_owned(),
+            mime_type: "text/plain".to_owned(),
+            data: protocol::blob::BlobUrlData::Blob {
+                id: protocol::blob::WireBlobId::Client(1),
+                offset: 0,
+                len: 5,
+            },
+        }));
+        host.fetch(
+            LoadKey::Resource {
+                worker: None,
                 request_id: 3,
             },
-            "/c",
-            300,
-        )];
-        for (load, path, len) in loads {
-            host.fetch(
-                load,
-                &a_example_partition(),
-                ResourceRequest::new(server.url(path), RequestDestination::Script),
-                net::LoadOptions::default(),
-            );
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while budget.bodies.peak() < len || budget.bodies.used() > 0 {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "{path}: {:?}",
-                    budget.bodies
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            assert_eq!(budget.bodies.peak(), len);
+            &a_example_partition(),
+            ResourceRequest::new(url, RequestDestination::Script),
+            net::LoadOptions::default(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while budget.bodies.peak() < 5 || budget.bodies.used() > 0 {
+            assert!(std::time::Instant::now() < deadline, "{:?}", budget.bodies);
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        assert_eq!(budget.bodies.peak(), 5);
         assert!(forwarded.try_recv().is_err());
     }
 
@@ -7019,6 +7049,36 @@ pub(crate) mod tests {
             ),
             "{replies:?}"
         );
+        // A worker's script's too: its thread waits for its start.
+        let worker = dedicated(5);
+        renderer.add_worker_for_testing(WorkerToken::Dedicated(worker));
+        let script = LoadKey::WorkerScript {
+            worker,
+            request_id: 5,
+        };
+        held_load(&loads, script, &to_renderer);
+        let RendererMsg::ReceivedRedirect { redirect, .. } = redirect_of(5) else {
+            unreachable!()
+        };
+        let (_producer, consumer) = ipc::data_pipe::create(64);
+        send_load_part(
+            &loads,
+            script,
+            script.start(redirect.response, consumer, true, Vec::new()),
+        );
+        lock_loads(&loads).remove(&script).unwrap().cancel();
+        let got = renderer.drain_worker_messages_for_testing(WorkerToken::Dedicated(worker));
+        assert!(
+            matches!(
+                got.as_slice(),
+                [RendererMsg::RequestFailed {
+                    id: 5,
+                    worker: Some(WorkerToken::Dedicated(to)),
+                    ..
+                }] if *to == worker
+            ),
+            "{got:?}"
+        );
         assert!(lock_loads(&loads).is_empty());
     }
 
@@ -7166,6 +7226,116 @@ pub(crate) mod tests {
         }
         assert_eq!(host.budget.bodies.peak(), 0);
         assert!(lock_loads(&host.loads).is_empty());
+    }
+
+    /// A dedicated worker's main script comes by its pipe, its redirects
+    /// followed by `net` (the worker's thread waits for nothing else), and
+    /// the worker's thread is handed it whole, none of it charged. One
+    /// whose head its check refuses (its owner requires an embedder policy
+    /// it hasn't) is handed the refusal; one with no response its failure.
+    #[test]
+    fn a_workers_script_comes_by_its_pipe_and_its_head_is_checked() {
+        use net::policy_container::PolicyContainer;
+        use net::test_server::{Route, TestServer};
+        use protocol::network::{BlockedByResponseReason, CrossOriginEmbedderPolicy as Coep};
+
+        let long: Vec<u8> = (0..net::BODY_PIPE_CAPACITY * 3)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let server = TestServer::start(HashMap::from([
+            ("/moved".to_owned(), Route::redirect(302, "/w.js")),
+            (
+                "/w.js".to_owned(),
+                Route::ok("text/javascript", long.clone()),
+            ),
+        ]))
+        .unwrap();
+        let (host, _forwarded, renderer) = io_thread_host();
+        let refused = Err(Some(
+            BlockedByResponseReason::CoepFrameResourceNeedsCoepHeader,
+        ));
+        for (request_id, url, owner_policy, expected) in [
+            (
+                1,
+                server.url("/moved"),
+                Coep::UnsafeNone,
+                Ok(long.as_slice()),
+            ),
+            (2, server.url("/w.js"), Coep::RequireCorp, refused),
+            (3, refused_url(), Coep::UnsafeNone, Err(None)),
+        ] {
+            let worker = dedicated(u8::try_from(request_id).unwrap());
+            renderer.add_worker_for_testing(WorkerToken::Dedicated(worker));
+            let embedder_policy = Arc::new(OnceLock::new());
+            let referrer_policy = Arc::new(OnceLock::new());
+            let check = WorkerScriptCheck {
+                owner: PolicyContainer {
+                    embedder_policy: owner_policy,
+                    is_web_secure_context: true,
+                    ..PolicyContainer::default()
+                },
+                blob_maker: None,
+                embedder_policy: embedder_policy.clone(),
+                referrer_policy: referrer_policy.clone(),
+            };
+            fetch_for_renderer(
+                &host.network,
+                &host.budget.bodies,
+                &a_example_partition(),
+                &host.file_access,
+                &host.to_renderer,
+                &host.loads,
+                LoadKey::WorkerScript { worker, request_id },
+                ResourceRequest::new(url.clone(), RequestDestination::Worker),
+                net::LoadOptions::default(),
+                Some(check),
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let got = loop {
+                let got =
+                    renderer.drain_worker_messages_for_testing(WorkerToken::Dedicated(worker));
+                if !got.is_empty() {
+                    break got;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{url} wasn't answered"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            let [
+                RendererMsg::DedicatedWorkerScript {
+                    request_id: id,
+                    result,
+                    body_pipe: None,
+                    ..
+                },
+            ] = got.as_slice()
+            else {
+                panic!("{url}: {got:?}");
+            };
+            assert_eq!(*id, request_id);
+            match (result, expected) {
+                (Ok(response), Ok(body)) => {
+                    assert_eq!(&*response.body, body, "{url}");
+                    // The worker's policies, from its script's head.
+                    assert_eq!(embedder_policy.get(), Some(&Coep::UnsafeNone));
+                    assert!(referrer_policy.get().is_some());
+                }
+                (Err(error), Err(blocked)) => {
+                    assert_eq!(error.blocked_by_response, blocked, "{url}")
+                }
+                _ => panic!("{url}: {result:?}"),
+            }
+            let queued = renderer.drain_browser_messages_for_testing();
+            assert!(queued.is_empty(), "{url}: {queued:?}");
+        }
+        assert_eq!(host.budget.bodies.peak(), 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !lock_loads(&host.loads).is_empty() {
+            assert!(std::time::Instant::now() < deadline, "a load was left");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     /// A sync load's redirect that comes before the load's handle is kept

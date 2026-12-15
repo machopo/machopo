@@ -88,7 +88,7 @@ RFC 0203 的規則 1（一則訊息有上限，大的內容不放在訊息裡）
 
 - **模型**：`test.py tla` 跑，每個 `Mutation` 有它要給的反例（同 `ipc` 的模型）；不變式同時是 debug build 的斷言（收齊的一方交出一次、長度相符）。
 - **單元測試**：Browser：不串流的載入的 body 一律走 pipe、整個交給要它的 thread，沒有回應的交出失敗，串流的照舊；收齊的一方：開頭之後結束先到、pipe 先讀完、超過上限、配置失敗、只有失敗、通道斷掉；同步的等待在收齊之前不醒。
-- **壓力測試**（`test.py boundary`）：`script-over-a-message`、`script-gzip`、`script-stalled`、`script-left-behind`、`image-over-a-message`、`images-at-once`、`image-removed`、`sync-xhr-over-a-message`、`worker-sync-xhr-over-a-message`、`worker-scripts-stalled`、`blob-fetch-over-a-message` 的預期改成通過（頁面的檢查照 Chromium：200 MiB 的 script 載入成功）；加一個超過 renderer 上限的 body 是網路錯誤的情境。
+- **壓力測試**（`test.py boundary`）：`script-over-a-message`、`script-gzip`、`script-stalled`、`script-left-behind`、`image-over-a-message`、`images-at-once`、`image-removed`、`sync-xhr-over-a-message`、`worker-sync-xhr-over-a-message`、`worker-scripts-stalled`、`blob-fetch-over-a-message` 的預期改成通過（頁面的檢查照 Chromium：200 MiB 的 script 載入成功）；加一個超過 renderer 上限的 body 是網路錯誤的情境，和一個 dedicated、shared worker 的 200 MiB 主 script 跑得起來的情境（`worker-script-over-a-message`，2b 加的：原本的情境只看 script 停住時 Browser 留多少）。
 - **熱路徑**（`docs/hot-paths.md`）：`a_small_script`、`a_workers_imported_script`、`a_large_script` 改成開頭、pipe 和結束（main thread 的 task 數不變），數字照實改；`a_sync_xhr` 第 2 段改。原本小的這兩個不變，1c 改成一律開 pipe 之後跟著改（第 1 條）。
 - **WPT**：改到的目錄在本機跑（`fetch/`、`xhr/`、`workers/`、`html/semantics/scripting-1/`、`css/css-fonts/` 的載入、`FileAPI/` 的 `blob:` URL）。
 - **mutation test**：每一段的新行為。

@@ -2527,8 +2527,17 @@ impl BrowserView {
                 self.bad_message_on(tabs, renderer, reason);
                 Vec::new()
             }
-            ContentsEvent::SharedWorkerScriptFetched { worker, result } => {
-                self.hosts.on_shared_worker_script_fetched(worker, *result);
+            ContentsEvent::SharedWorkerScriptFetched {
+                worker,
+                result,
+                body_pipe,
+            } => {
+                self.hosts
+                    .on_shared_worker_script_fetched(worker, *result, body_pipe);
+                Vec::new()
+            }
+            ContentsEvent::SharedWorkerScriptEnded { worker, status } => {
+                self.hosts.on_shared_worker_script_ended(worker, status);
                 Vec::new()
             }
             // For DevTools.

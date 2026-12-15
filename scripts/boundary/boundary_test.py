@@ -334,6 +334,13 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.get("/big?mib=2.5"), bytes(int(2.5 * MIB)))
         self.assertEqual(self.server.snapshot().sent, int(2.5 * MIB))
 
+    def test_a_script_body_is_spaces_then_its_script(self):
+        got = self.get("/big?mib=1.5&js")
+        self.assertEqual(len(got), int(1.5 * MIB))
+        script = got.lstrip(b" ")
+        self.assertTrue(script.startswith(b"if (self.postMessage)"), script[:40])
+        self.assertTrue(script.endswith(b"postMessage('ran');\n"), script[-40:])
+
     def test_a_body_is_sent_at_its_rate(self):
         began = time.monotonic()
         self.assertEqual(len(self.get("/big?mib=3&rate=8")), 3 * MIB)

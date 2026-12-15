@@ -25,7 +25,7 @@ fn keep_alive_server(routes: &[(&str, Route)]) -> TestServer {
 
 fn load(network: &NetworkContext, request: ResourceRequest) -> Result<ResourceResponse, NetError> {
     let (tx, rx) = unbounded();
-    network.fetch(request, move |result| {
+    crate::whole::fetch(network, request, move |result| {
         let _ = tx.send(result);
     });
     rx.recv_timeout(Duration::from_secs(30))
@@ -171,7 +171,8 @@ fn a_request_goes_out_again_until_it_opens_a_connection() {
     let (tx, rx) = unbounded();
     for _ in 0..3 {
         let tx = tx.clone();
-        network.fetch(
+        crate::whole::fetch(
+            &network,
             ResourceRequest::new(server.url("/a"), RequestDestination::Document),
             move |result| {
                 let _ = tx.send(result);

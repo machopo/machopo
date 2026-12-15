@@ -1,8 +1,5 @@
 # A dedicated worker whose script is 200 MiB that stall before their last
-# byte, and one whose `importScripts` is: the browser holds both bodies,
-# each until it is more than a message carries.
+# byte, one whose `importScripts` is, and a shared worker whose script is:
+# the browser keeps no more of any than a data pipe holds, and the
+# renderer's IO thread collects them (the shared worker's, its renderer's).
 page = "worker-scripts-stalled.html"
-
-[expected]
-result = ["browser-memory"]
-limitation = "網路"

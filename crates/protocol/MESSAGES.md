@@ -55,14 +55,14 @@
 | `ReceivedRedirect` | `legacy-unbounded` | RendererHostMsg::FollowRedirect | — | browser->renderer |
 | `ResourceResponse` | `legacy-unbounded` | for RendererHostMsg::FetchResource | — | browser->renderer |
 | `ResourceResponseHead` | `legacy-unbounded+pipe` | for RendererHostMsg::FetchResource | — | browser->renderer |
-| `ResourceComplete` | `legacy-unbounded` | for RendererHostMsg::FetchResource/FetchResourceSync | — | browser->renderer |
+| `ResourceComplete` | `legacy-unbounded` | for RendererHostMsg::FetchResource/FetchResourceSync/DedicatedWorkerCreated and RendererMsg::CreateSharedWorker | — | browser->renderer |
 | `IndexedDb` | `legacy-unbounded` | — | — | sub-protocol |
 | `Blob` | `legacy-unbounded` | — | — | sub-protocol |
 | `WebSocket` | `legacy-unbounded` | — | — | sub-protocol |
 | `BroadcastChannel` | `legacy-unbounded` | — | — | sub-protocol |
 | `SyncResourceResponse` | `legacy-unbounded+pipe` | for RendererHostMsg::FetchResourceSync (sync) | — | browser->renderer |
-| `DedicatedWorkerScript` | `legacy-unbounded` | for RendererHostMsg::DedicatedWorkerCreated | — | browser->renderer |
-| `CreateSharedWorker` | `legacy-unbounded` | RendererHostMsg::SharedWorkerStarted/SharedWorkerScriptFailed | — | browser->renderer |
+| `DedicatedWorkerScript` | `legacy-unbounded+pipe` | for RendererHostMsg::DedicatedWorkerCreated | — | browser->renderer |
+| `CreateSharedWorker` | `legacy-unbounded+pipe` | RendererHostMsg::SharedWorkerStarted/SharedWorkerScriptFailed | — | browser->renderer |
 | `SharedWorkerConnect` | `fixed` | — | — | — |
 | `TerminateSharedWorker` | `fixed` | — | — | — |
 | `SharedWorkerError` | `fixed` | — | — | — |

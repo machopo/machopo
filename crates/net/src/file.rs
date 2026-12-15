@@ -62,7 +62,6 @@ pub(crate) async fn load(url: Url) -> Result<Response, NetError> {
             permanent_redirect_url: None,
         },
         body,
-        local: true,
     })
 }
 

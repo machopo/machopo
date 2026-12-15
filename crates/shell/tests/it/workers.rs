@@ -1601,8 +1601,10 @@ fn shared_worker_module_graph_destinations_credentials_data_and_errors() {
         `;
         const dataRes = await ask('data:text/javascript,' + encodeURIComponent(dataSrc), { type: 'module' });
 
-        // Non-JS MIME type on blob: module SharedWorker is rejected strictly.
-        const badBlob = URL.createObjectURL(new Blob(['export const z = 1;'], { type: 'text/plain' }));
+        // Non-JS MIME type on blob: module SharedWorker is rejected strictly
+        // (as a classic one's would run: a script either may be).
+        const badBlob = URL.createObjectURL(new Blob(
+          [`self.onconnect = e => e.ports[0].postMessage('ran');`], { type: 'text/plain' }));
         const badBlobRes = await waitErr(badBlob, { type: 'module' });
         URL.revokeObjectURL(badBlob);
 

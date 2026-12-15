@@ -37,7 +37,7 @@ fn network() -> NetworkContext {
 
 fn load(network: &NetworkContext, request: ResourceRequest) -> LoadResult {
     let (tx, rx) = unbounded();
-    network.fetch(request, move |result| {
+    crate::whole::fetch(network, request, move |result| {
         let _ = tx.send(result);
     });
     rx.recv_timeout(Duration::from_secs(30))

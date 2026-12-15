@@ -24,7 +24,8 @@ fn network() -> NetworkContext {
 
 fn get(network: &NetworkContext, url: &str) -> ResourceResponse {
     let (tx, rx) = unbounded();
-    network.fetch(
+    crate::whole::fetch(
+        network,
         ResourceRequest::new(url, RequestDestination::Document),
         move |result| {
             let _ = tx.send(result);
@@ -163,8 +164,11 @@ fn the_response_ends_once_its_body_has_come() {
     );
 }
 
+/// A local scheme's response has no connection: its head is timed as the
+/// load starts, its end as its body is over (as Chromium's
+/// `DataURLLoader`'s and `FileURLLoader`'s).
 #[test]
-fn a_local_scheme_is_timed_as_a_whole_and_named() {
+fn a_local_scheme_is_timed_without_a_connection_and_named() {
     let network = network();
     let before = TimeTicks::now();
     let response = get(&network, "data:text/plain,hi");
@@ -173,10 +177,6 @@ fn a_local_scheme_is_timed_as_a_whole_and_named() {
     assert_eq!(
         (timing_of(&response).dns, timing_of(&response).connect),
         (None, None)
-    );
-    assert_eq!(
-        timing_of(&response).receive_headers_end,
-        timing_of(&response).response_end
     );
     assert_in_order(&timing_of(&response), before, TimeTicks::now());
 

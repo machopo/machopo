@@ -30,7 +30,7 @@ fn fetch(network: &NetworkContext, url: &str, destination: RequestDestination) -
 /// What the service answers `request`.
 fn load(network: &NetworkContext, request: ResourceRequest) -> LoadResult {
     let (tx, rx) = unbounded();
-    network.fetch(request, move |result| {
+    crate::whole::fetch(network, request, move |result| {
         let _ = tx.send(result);
     });
     rx.recv_timeout(Duration::from_secs(30))
@@ -1281,7 +1281,8 @@ fn a_load_is_cancelled() {
     let network = NetworkContext::start(params()).unwrap();
     let (tx, rx) = unbounded();
     let start = |tx: crossbeam_channel::Sender<&'static str>, name: &'static str| {
-        network.fetch(
+        crate::whole::fetch(
+            &network,
             ResourceRequest::new(server.url("/slow"), RequestDestination::Empty),
             move |_| {
                 let _ = tx.send(name);

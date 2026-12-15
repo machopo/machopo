@@ -46,13 +46,13 @@ fn fetch_with(
     client_hints: ClientHintContext,
 ) -> LoadResult {
     let (tx, rx) = unbounded();
-    network.fetch_with_options(
+    crate::whole::fetch_with_options(
+        network,
         request,
         LoadOptions {
             upload_body: None,
             client_hints,
         },
-        None,
         move |result| {
             let _ = tx.send(result);
         },

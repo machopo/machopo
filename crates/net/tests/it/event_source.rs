@@ -48,7 +48,7 @@ fn es_request(url: &str, initiator: &str, last_event_id: Option<&str>) -> Resour
 
 fn fetch_sync(network: &NetworkContext, req: ResourceRequest) -> LoadResult {
     let (tx, rx) = bounded(1);
-    let _handle = network.fetch(req, move |res| {
+    let _handle = crate::whole::fetch(network, req, move |res| {
         let _ = tx.send(res);
     });
     rx.recv_timeout(Duration::from_secs(10))

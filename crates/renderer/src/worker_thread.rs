@@ -1877,6 +1877,23 @@ fn run_shared(thread: SharedWorkerThread) {
         mut start,
     } = thread;
     let worker_token = WorkerToken::Shared(token);
+    // Its script, checked and decoded here, as a dedicated worker's is
+    // (Chromium's `WorkerClassicScriptLoader` on the worker's thread): one
+    // that fails is told as a script that doesn't compile is, before an
+    // engine is made for it.
+    let decoded = if init.module {
+        decode_module_worker_script(&init.result)
+    } else {
+        decode_classic_worker_script(&init.result)
+    };
+    let Some((source, url)) = decoded else {
+        scheduler.remove_worker_route(worker_token);
+        start.tell(
+            &to_browser,
+            RendererHostMsg::SharedWorkerScriptFailed { worker: token },
+        );
+        return;
+    };
     let (mut engine, platform_posted) = setup_worker_engine(
         make,
         settings,
@@ -1891,14 +1908,6 @@ fn run_shared(thread: SharedWorkerThread) {
     if shared.stopping() {
         return;
     }
-    let Ok(url) = url::Url::parse(&init.url) else {
-        scheduler.remove_worker_route(worker_token);
-        start.tell(
-            &to_browser,
-            RendererHostMsg::SharedWorkerScriptFailed { worker: token },
-        );
-        return;
-    };
     let origin = if init.opaque {
         url::Origin::new_opaque()
     } else {
@@ -2037,7 +2046,7 @@ fn run_shared(thread: SharedWorkerThread) {
         let request_url = url::Url::parse(&init.request_url).unwrap_or_else(|_| url.clone());
         let root = dom_api::module::FetchedModule {
             url: url.clone(),
-            source: init.source,
+            source,
             referrer_policy: init.response_referrer_policy,
         };
         engine.run_module_graph(
@@ -2048,7 +2057,7 @@ fn run_shared(thread: SharedWorkerThread) {
     } else {
         Some(
             engine.run_classic_script(&ClassicScript {
-                source: &init.source,
+                source: &source,
                 url: url.as_str(),
                 base_url: None,
                 line: 1,
@@ -2860,7 +2869,7 @@ struct WorkerScript {
 /// JavaScript MIME type for `http:`/`https:` per HTML's "fetch a classic
 /// worker script", allowing any MIME type for `data:` and `blob:`) and decodes
 /// its text using BOM/charset with UTF-8 fallback. Returns `(source, final_url)`.
-pub fn decode_classic_worker_script(result: &LoadResult) -> Option<(String, url::Url)> {
+pub(crate) fn decode_classic_worker_script(result: &LoadResult) -> Option<(String, url::Url)> {
     let response = result.as_ref().ok()?;
     let script = worker_script(result)?;
     if matches!(script.url.scheme(), "http" | "https")
@@ -2874,7 +2883,7 @@ pub fn decode_classic_worker_script(result: &LoadResult) -> Option<(String, url:
 /// Validates a browser-fetched module worker root script (2xx status and strict
 /// JavaScript MIME type per HTML's "fetch a single module script") and decodes
 /// it as UTF-8 with BOM removal. Returns `(source, final_url)`.
-pub fn decode_module_worker_script(result: &LoadResult) -> Option<(String, url::Url)> {
+pub(crate) fn decode_module_worker_script(result: &LoadResult) -> Option<(String, url::Url)> {
     let fetched = crate::loader::module_loaded(result)?;
     Some((fetched.source, fetched.url))
 }
@@ -3018,6 +3027,45 @@ mod tests {
         Box::new(Slow)
     }
 
+    /// A worker's script its thread takes (the browser reads none): one
+    /// whose load failed, whose status isn't ok, or that isn't JavaScript
+    /// is refused, though a classic `data:` or `blob:` URL's may be any
+    /// type (a module's may not). Its URL is its response's, after
+    /// redirects.
+    #[test]
+    fn a_workers_script_is_checked_and_decoded_on_its_thread() {
+        let script = |url: &str, status: u16, mime: &str| -> LoadResult {
+            Ok(protocol::network::ResourceResponse {
+                head: protocol::network::ResponseHead {
+                    url: url.to_owned(),
+                    status,
+                    mime_type: mime.to_owned(),
+                    ..*crate::body_collector::tests::head(&[])
+                },
+                encoded_body_length: 0,
+                body: protocol::BigBuffer::from_static(b"\xEF\xBB\xBFonconnect = 1;"),
+            })
+        };
+        let http = "https://a.test/after.js";
+        let data = "data:text/plain,onconnect = 1;";
+        let classic = decode_classic_worker_script;
+        let module = decode_module_worker_script;
+        for decode in [classic, module] {
+            let (source, url) = decode(&script(http, 200, "text/javascript")).unwrap();
+            assert_eq!(source, "onconnect = 1;");
+            assert_eq!(url.as_str(), http);
+            assert!(decode(&script(http, 404, "text/javascript")).is_none());
+            assert!(decode(&script(http, 200, "text/plain")).is_none());
+            let failed = Err(protocol::network::NetError::new(
+                protocol::network::NetErrorCode::ConnectionReset,
+                "reset",
+            ));
+            assert!(decode(&failed).is_none());
+        }
+        assert!(classic(&script(data, 200, "text/plain")).is_some());
+        assert!(module(&script(data, 200, "text/plain")).is_none());
+    }
+
     /// As the renderer goes, it stops its workers and waits for their
     /// threads: each has let go of its engine by then.
     #[test]
@@ -3062,21 +3110,29 @@ mod tests {
     /// first (it started, or its script failed): never by its failure,
     /// which the browser takes as its script failing. A start of one
     /// running already is that one's, and fails nothing (it would end
-    /// it). A renderer with no engine says its script failed.
+    /// it). A renderer with no engine says its script failed, and so does
+    /// a thread whose script it refuses, before it makes an engine.
     #[test]
     fn a_shared_workers_start_is_answered_once() {
         let init = |worker, browser_request_id| SharedWorkerInit {
             worker,
             browser_request_id,
             request_url: "data:text/javascript,".to_owned(),
-            url: "data:text/javascript,".to_owned(),
             name: String::new(),
             origin: "null".to_owned(),
             owner_origin: "https://a.test".to_owned(),
             opaque: true,
             module: false,
             credentials: protocol::network::CredentialsMode::SameOrigin,
-            source: String::new(),
+            result: Ok(protocol::network::ResourceResponse {
+                head: protocol::network::ResponseHead {
+                    url: "data:text/javascript,".to_owned(),
+                    ..*crate::body_collector::tests::head(&[])
+                },
+                encoded_body_length: 0,
+                body: protocol::BigBuffer::default(),
+            }),
+            body_pipe: None,
             cross_origin_isolated: false,
             is_secure_context: true,
             referrer_policy: protocol::network::ReferrerPolicy::Default,
@@ -3123,6 +3179,28 @@ mod tests {
             ),
             "{sent:?}"
         );
+
+        let (mut workers, from_renderer) = shared_workers(Some(slow));
+        let mut refused = init(token, 2);
+        refused.result = Err(protocol::network::NetError::new(
+            protocol::network::NetErrorCode::ConnectionReset,
+            "reset",
+        ));
+        workers.create(refused);
+        let said = from_renderer
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the worker's thread says its script failed");
+        assert!(
+            matches!(
+                said.msg,
+                RendererHostMsg::SharedWorkerScriptFailed { worker } if worker == token
+            ),
+            "{:?}",
+            said.msg
+        );
+        workers.terminate_all();
+        let sent: Vec<RendererHostMsg> = from_renderer.try_iter().map(|r| r.msg).collect();
+        assert!(sent.is_empty(), "{sent:?}");
 
         let (mut workers, from_renderer) = shared_workers(Some(slow));
         workers.create(init(token, 3));

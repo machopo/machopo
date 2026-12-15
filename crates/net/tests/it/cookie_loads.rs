@@ -108,7 +108,7 @@ fn first_party(site: &str) -> TrustedParams {
 /// Loads `request` and waits for it.
 fn load(network: &NetworkContext, request: ResourceRequest) {
     let (done, answered) = unbounded();
-    network.fetch(request, move |result| {
+    crate::whole::fetch(network, request, move |result| {
         let _ = done.send(result.is_ok());
     });
     assert!(

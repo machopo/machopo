@@ -1,0 +1,5 @@
+# A dedicated worker and a shared worker whose scripts are 200 MiB, more
+# than one message may carry (128 MiB): the browser keeps no more of either
+# than a data pipe holds, and the renderer's IO thread collects them (the
+# shared worker's, its own renderer's); each runs its script.
+page = "worker-script-over-a-message.html"

@@ -1,12 +1,13 @@
 ------------------------------- MODULE Bodies -------------------------------
 (***************************************************************************)
 (* The body of a load a renderer takes whole (a script's, an image's, a    *)
-(* sync XHR's), from the browser's network service to the thread that      *)
-(* waits for it. As its response comes, the browser tells it as a part of  *)
-(* the answer (the response's head and a data pipe the body comes through: *)
-(* Chromium's network service gives every body a pipe), then writes the    *)
-(* body into the pipe, then sends the answer: how it ended. A load with no *)
-(* response is answered whole, with its failure.                           *)
+(* sync XHR's, a worker's main script's), from the browser's network       *)
+(* service to the thread that waits for it. As its response comes, the     *)
+(* browser tells it as a part of the answer (the response's head and a     *)
+(* data pipe the body comes through: Chromium's network service gives      *)
+(* every body a pipe), then writes the body into the pipe, then sends the  *)
+(* answer: how it ended. A load with no response is answered whole, with   *)
+(* its failure.                                                            *)
 (*                                                                         *)
 (* The renderer's IO thread, where both come, collects it: it keeps each   *)
 (* load whose part came in a table of its own, reads its pipe, and hands   *)
@@ -25,6 +26,13 @@
 (* its body is all there, failed or was cancelled: only the answer tells   *)
 (* them apart. The pipe and the channel each keep their order, but not     *)
 (* with each other: the answer may come before the pipe's last bytes.      *)
+(*                                                                         *)
+(* A shared worker's start is the part of its script's answer, which the   *)
+(* browser's UI thread sends, and then its end, on the same channel. The   *)
+(* worker ended before its script is whole (the browser's end of it comes  *)
+(* after the part) lets the entry go and drops the pipe; the answer,       *)
+(* after, goes on as any other, to no one. That end is not modelled: the   *)
+(* collector's and the IO thread's tests hold it.                          *)
 (*                                                                         *)
 (* The pipe is a queue of bytes the browser writes no more than `Capacity` *)
 (* ahead of the reader, which ends, and which the reader may drop (the     *)
@@ -48,7 +56,7 @@
 (* against it (`python3 scripts/sanity.py tla` checks them; after reading  *)
 (* the model again, `python3 scripts/sanity.py tla --update` writes them): *)
 (***************************************************************************)
-\* describes crates/renderer/src/body_collector.rs sha256:80d213ed06321cf6f877faf4c409aaad1cdf5dc2a2b1321d806322adf063283c
+\* describes crates/renderer/src/body_collector.rs sha256:452b8b66cb98184a5967c1c869ea65c645f0e2ebd94da62ea098257a9e727363
 EXTENDS Naturals, Sequences
 
 CONSTANTS

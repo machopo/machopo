@@ -1,4 +1,4 @@
-//! A load that waits at each redirect (`fetch_with_redirects`) until its
+//! A load that waits at each redirect (`AtRedirects::Wait`) until its
 //! handle follows it, against a local test server.
 
 use std::collections::HashMap;
@@ -36,7 +36,8 @@ struct Load {
 fn start(network: &NetworkContext, request: ResourceRequest) -> Load {
     let (redirect_tx, redirects) = unbounded();
     let (done_tx, done) = unbounded();
-    let handle = network.fetch_with_redirects(
+    let handle = crate::whole::fetch_with_redirects(
+        network,
         request,
         move |redirect| {
             let _ = redirect_tx.send(redirect);
@@ -200,7 +201,7 @@ fn a_load_that_follows_by_itself_tells_of_no_redirect() {
     ]);
     let network = network();
     let (tx, rx) = unbounded();
-    network.fetch(get(&server.url("/a")), move |result| {
+    crate::whole::fetch(&network, get(&server.url("/a")), move |result| {
         let _ = tx.send(result);
     });
     let response = rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();

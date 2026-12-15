@@ -4,9 +4,11 @@
 <body>
 <script>
 (async () => {
-  // A worker whose own script stalls, and one whose importScripts does.
+  // A worker whose own script stalls, one whose importScripts does, and a
+  // shared worker whose own script does.
   new Worker('/big?mib=200&stall&n=' + Math.random());
   new Worker('/pages/stalled-worker.js');
+  new SharedWorker('/big?mib=200&stall&n=' + Math.random());
   await sleep(3000);
   done();
 })();

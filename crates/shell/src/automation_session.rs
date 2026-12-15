@@ -2233,7 +2233,8 @@ impl AutomationSession {
             }
             ContentsEvent::NavigationBodyReadable { .. }
             | ContentsEvent::NavigationBlobLoaded { .. }
-            | ContentsEvent::SharedWorkerScriptFetched { .. } => {}
+            | ContentsEvent::SharedWorkerScriptFetched { .. }
+            | ContentsEvent::SharedWorkerScriptEnded { .. } => {}
         }
     }
 

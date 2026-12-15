@@ -10,7 +10,7 @@
 | 1b 協定、Browser、renderer 的 IO thread 收齊和上限（非同步的載入，和 worker 的同步 XHR、`importScripts`） | ✅ | 2026-12-15 |
 | 1c `bench.py ipc` 的 `small-scripts`、`medium-scripts`，量門檻；量完改成一律開 pipe | ✅ | 2026-12-15 |
 | 2a main thread 的同步 XHR | ✅ | 2026-12-15 |
-| 2b worker 的主 script（dedicated、shared） | 還沒開始 | |
+| 2b worker 的主 script（dedicated、shared） | ✅ | 2026-12-15 |
 | 3 `blob:`、beacon、兩個分頁的基準 case 和驗收 | 還沒開始 | |
 
 ## 驗收
@@ -18,10 +18,10 @@
 | 項目 | 怎麼驗證 |
 | --- | --- |
 | 模型成立，每一部分拿掉都找得到反例 | `python3 scripts/test.py tla --crate protocol` |
-| renderer 收齊的一方：pipe 的結尾和好的結束都到了才交出一則 `ResourceResponse`（哪一個先到都一樣；main thread 的同步 XHR 交出一則帶著轉址的 `SyncResourceResponse`，直接給等著的 main thread、不排 task）；壞的結束、`RequestFailed` 當場交出失敗、放掉 pipe；別的載入的結束照舊交出去；超過上限（測試裡調小）或配置失敗是網路錯誤、放掉 pipe，那一筆留到結束來了再拿掉（好的結束先到的當場拿掉）；`Content-Length` 先配好（不超過上限）；renderer 結束（`Shutdown`、main thread 走了）時放掉每一個、之後的也不收 | `cargo test -p renderer --lib -- body_collector task_queue::tests::a_` |
-| Browser：已經送出要收齊的開頭的載入被取消、client 走了、送開頭時同時被取消，都送失敗（同步的載入也是）；不串流的載入的 body 不論長短都經過 pipe 整個交給 renderer，不記在預算上；沒有回應的交出一則失敗；串流的照舊（開頭和結束交給發出請求的 thread）；同步的載入由 Browser 跟著轉址（在 handle 存好之前到的也是）、記下來和開頭一起送，沒有回應的失敗也帶著 | `cargo test -p browser --lib -- render_process_host::tests::a_` |
-| 1 KiB 和 1 MiB 的 script、worker 的 `importScripts`、main thread 的同步 XHR 的訊息和複製（開頭、pipe、結束；main 或 worker 只收到一則，同步的只醒一次） | `cargo test -p shell --test it hot_paths::` |
-| 200 MiB 的 `<script>`、`<img>`、main thread 和 worker 的同步 XHR 成功，8 個 120 MiB 的 `<img>` 同時載入不結束 renderer，1100 MiB 的 `<img>` 在 renderer 的上限停下、renderer 照常 | `python3 scripts/test.py boundary script image sync-xhr worker` |
+| renderer 收齊的一方：pipe 的結尾和好的結束都到了才交出一則 `ResourceResponse`（哪一個先到都一樣；main thread 的同步 XHR 交出一則帶著轉址的 `SyncResourceResponse`，直接給等著的 main thread、不排 task）；壞的結束、`RequestFailed` 當場交出失敗、放掉 pipe；別的載入的結束照舊交出去；超過上限（測試裡調小）或配置失敗是網路錯誤、放掉 pipe，那一筆留到結束來了再拿掉（好的結束先到的當場拿掉）；`Content-Length` 先配好（不超過上限）；renderer 結束（`Shutdown`、main thread 走了）時放掉每一個、之後的也不收；dedicated worker 的主 script 收齊才交出一則 `DedicatedWorkerScript` 給 worker 的 thread，shared worker 的 `CreateSharedWorker` 收齊才交給 main thread（失敗的、整個來的當場交），之前收到結束那個 worker 的 `TerminateSharedWorker` 時放掉它和 pipe、別的 worker 的不動；shared worker 的 thread 檢查和解碼 script（status、MIME、nosniff，classic 的 `data:`、`blob:` 不限），不過的告訴 Browser script 失敗、不建 engine | `cargo test -p renderer --lib -- body_collector task_queue::tests::a_ worker_thread::tests::a_` |
+| Browser：已經送出要收齊的開頭的載入被取消、client 走了、送開頭時同時被取消，都送失敗（同步的載入也是）；不串流的載入的 body 不論長短都經過 pipe 整個交給 renderer，不記在預算上；沒有回應的交出一則失敗；串流的照舊（開頭和結束交給發出請求的 thread）；同步的載入由 Browser 跟著轉址（在 handle 存好之前到的也是）、記下來和開頭一起送，沒有回應的失敗也帶著；worker 的主 script 照開頭檢查 COEP、記下 worker 的政策，body 經過 pipe（經過轉址、長的也是），開頭送出後被取消時送失敗；shared worker 的主 script 的開頭和 pipe 隨 `CreateSharedWorker` 交給 worker 的 renderer、結束隨後轉給它（不記在 client 的預算上），沒有回應的、client 沒結束就被放掉的是失敗，`blob:` 的整個交、記在 client 的預算上；MIME type 不對的也交給 worker 的 renderer 去擋 | `cargo test -p browser --lib -- render_process_host::tests::a_ shared_worker::tests::` |
+| 1 KiB 和 1 MiB 的 script、worker 自己的 script 和 `importScripts`、main thread 的同步 XHR 的訊息和複製（開頭、pipe、結束；main 或 worker 只收到一則，同步的只醒一次） | `cargo test -p shell --test it hot_paths::` |
+| 200 MiB 的 `<script>`、`<img>`、main thread 和 worker 的同步 XHR 成功，8 個 120 MiB 的 `<img>` 同時載入不結束 renderer，1100 MiB 的 `<img>` 在 renderer 的上限停下、renderer 照常；dedicated 和 shared worker 的 200 MiB 的主 script 跑得起來，停住時 Browser 只留 pipe 的量 | `python3 scripts/test.py boundary script image sync-xhr worker shared-worker` |
 | 很多個小的子資源、幾個中的子資源的載入時間（和 Chrome，或 `--against` 別的版本） | `python3 scripts/bench.py ipc --cases small-scripts,medium-scripts` |
 
 ## 做過的檢查
@@ -146,3 +146,46 @@ WPT（`test.py wpt xhr/`，434 個測試、2,279 個子測試）：非預期的�
 注意到的：`shell` 的整個 `it` 用 `MACHOPO_SINGLE_PROCESS=1` 跑時，`automation_pipe::discovery_tells_of_the_tabs` 和 `a_frames_renderer_that_goes_is_told_of_with_how` 失敗：兩個都要 renderer 是自己的 process（讀 pid、讓它 abort、從外面殺掉），單一 process 時沒有 pid，和這一步無關；其他 1,052 個通過。
 
 跑過的檢查：`cargo test -p renderer`（276 個單元測試）、`-p browser`（234 個單元測試、387 個整合測試）、`-p protocol`（72、19、6 個）、`-p net`（190 個單元測試、209 個整合測試）；`cargo test -p shell --test it`（1,054 個）；`cargo clippy -p renderer -p browser -p protocol -p shell --all-targets -- -D warnings`；`cargo fmt --check`；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`、`tla`；`protocol_overview.py --check`；`test.py tla --crate protocol`（模型和八個 mutation 都照預期）；壓力測試和 WPT 同上。
+
+### 2b（2026-12-15，Linux：Fedora 45，Ryzen AI 9 HX 370，24 核、62 GiB，Rust 1.99.0）
+
+做了什麼：
+- 協定：`DedicatedWorkerScript` 加上 `body_pipe`（第 10 條，和 2a 的 `SyncResourceResponse` 一樣）。`SharedWorkerInit` 的 `url` 和 `source` 換成 `result`（回應的開頭；`blob:` 的帶整個 body）和 `body_pipe`（第 12 條），worker 的網址是回應的網址（轉址之後的）；它帶 pipe，所以不再 `Clone`、`PartialEq`。兩則的 `@boundary` 改成 `legacy-unbounded+pipe`；`ResourceComplete` 也是 `DedicatedWorkerCreated` 的、`CreateSharedWorker` 的（它的 `browser_request_id`、worker 的 token）回答。
+- Browser，dedicated worker：主 script 改走 `ResourceClient`（`for_worker_script`，`AtRedirects::Follow`，轉址照舊由 `net` 跟）。COEP 的檢查從收齊之後改成開頭到的時候（`WorkerScriptCheck::check_head`，Chromium 的 `DedicatedWorkerHost::CheckCOEP` 也是看開頭）：擋下的回答失敗、放掉 pipe（載入停下）；過的記下 worker 的 COEP 和 referrer policy。`LoadKey::start` 做帶 pipe 的 `DedicatedWorkerScript`，它也算開頭送出了，之後被取消時送 `RequestFailed`。`blob:` 的照舊整個收、照舊檢查。
+- Browser，shared worker：`SharedWorkerService` 用 `load_with_options` 載入主 script，新的 `SharedWorkerScriptClient` 在 network service 的 thread 上依序告訴 UI thread：回應的開頭和 pipe（`ContentsEvent::SharedWorkerScriptFetched` 多一個 `body_pipe`），或沒有回應的失敗；之後是結束（新的 `ContentsEvent::SharedWorkerScriptEnded`）；沒有結束就被放掉（載入的 task 沒了）時補一個失敗，因為收 body 的 renderer 等著結束。UI thread 照舊只從開頭決定 COEP、referrer policy、process，不再呼叫 renderer 的 `decode_*_worker_script`，把開頭和 pipe 放進 `CreateSharedWorker`，記下那個 worker 的「結束要送到哪個 renderer、哪個請求的」（`script_ends`），結束來了就送 `ResourceComplete`（`request_id` 是 `browser_request_id`，`worker` 是它的 token）；worker 在那之前不在了也照送，renderer 那邊收齊的一方等著它。不記在 client 的預算上了（`blob:` 的照舊記）。結束經過 UI thread 轉送，是因為開頭到了 UI thread 才挑 process：兩則都由 UI thread 照順序送，先後不會亂。`web_contents.rs`、`shell` 的 `browser_view.rs` 和 `automation_session.rs` 處理新的事件，`site_instance.rs` 多一個 `on_shared_worker_script_ended`。
+- renderer：收齊的一方的「收完交出哪一種」多兩種：`Answer::DedicatedWorkerScript(worker)`、`Answer::SharedWorker(init)`（收完把 `result` 換成整個 body、拿掉 pipe）。`deliver_locally` 認得帶 pipe 的 `DedicatedWorkerScript`（交給 worker 的 thread）和 `CreateSharedWorker`（交給 main thread；失敗的、沒有 pipe 的照舊直接交）。shared worker 的 thread 在建 engine 之前用 `decode_classic_worker_script`、`decode_module_worker_script` 檢查和解碼（原本 Browser 呼叫的那兩個，改成 `pub(crate)`），不過的照語法錯誤的路回報 `SharedWorkerScriptFailed`（Chromium 也是在 worker thread 上查 status、MIME 和解碼）。
+- 做的時候發現的：`CreateSharedWorker` 在 IO thread 等 script 的時候，Browser 若結束那個 worker（client 都走了）送 `TerminateSharedWorker`，它不經過收齊的一方、先到 main thread，main thread 那時沒有這個 worker、什麼都不做；script 收齊之後 `CreateSharedWorker` 才到，建出一個沒有人要的 worker。改成收齊的一方看到 `TerminateSharedWorker` 時放掉那個 worker 正在收的（連同 pipe，Browser 的載入因此停下），`TerminateSharedWorker` 照舊交出去，之後到的 `ResourceComplete` 沒有去處、丟掉（Chromium 結束 worker 時也取消它的主 script 的載入）。這是第 12 條的做法帶出來的順序問題，不是設計改變，沒有改 RFC 正文。
+- `shared_worker.rs` 的 `HostState::FetchingScript` 的註解說「丟掉 `_load` 會取消載入」，但 `net` 的 `LoadHandle` 被丟掉時載入繼續跑；照現在的行為改寫：沒有 worker 收的回應連同 pipe 被丟掉，載入在那裡停下。
+- `net`：照 2a 記的，拿掉在 `net` 外面已經沒有人用的整個 body 的 API：`fetch`、`fetch_with_body`、`fetch_with_options`、`fetch_with_redirects`、`fetch_with_redirects_and_body`、`fetch_with_redirects_and_options`、`Listener::Whole`（`Listener` 只剩 client，改成 struct）和 `collect`；`url_loader::Response` 的 `local` 跟著拿掉（只有 `collect` 讀它，1c 記的本機 scheme 的時間）。`charge_whole_body`、`MAX_WHOLE_BODY_BYTES` 留給 `blob:`（第 3 段）。`net` 的整合測試改用新的 `tests/it/whole.rs`：用 client 的 API 載入、在自己的 thread 上把 pipe 讀到結尾，交回和原本 `fetch` 一樣的 `LoadResult`（`response_end` 照 renderer 收齊的一方記成結束的時間）；`whole_bodies.rs` 拿掉只測被拿掉的行為的三個（網路的 body 記在預算上、超過預算、超過一則訊息），留 `blob:` 的；`timing.rs` 的 `a_local_scheme_is_timed_as_a_whole_and_named` 改成 `a_local_scheme_is_timed_without_a_connection_and_named`，不再要開頭和結束同一個時間。
+- 模型：`Bodies.tla` 改開頭的說明（加上 worker 的主 script；shared worker 的開頭和結束由 UI thread 送；worker 在 script 收齊之前結束時放掉那一筆和 pipe，沒有放進模型，由收齊的一方和 IO thread 的測試守），指紋更新。
+
+跟著改的測試：
+- `browser` 的 `what_a_renderer_has_kept_is_charged_to_it`：dedicated worker 的 script 不記了，改成 renderer 登記的 `blob:` URL 的 body（Browser 從 blob 的 pipe 收齊、記在預算上）。
+- `browser` 的 `shared_worker.rs`：`a_workers_script_is_charged_to_the_client_that_asked` 改成 `a_workers_script_comes_by_its_pipe_to_the_workers_renderer`；`module_worker_preserves_request_url_and_rejects_non_js_mime_on_data` 改成 `..._leaves_its_mime_type_to_its_renderer`（`text/plain` 的 `data:` module 照樣送 `CreateSharedWorker`，worker 的 renderer 回報失敗時 client 收到 `error`）；呼叫 `on_shared_worker_script_fetched` 的都多一個 `body_pipe`。
+- `renderer` 的 `a_shared_workers_start_is_answered_once` 的 `SharedWorkerInit` 改用 `result`。
+- `hot_paths::a_workers_imported_script`：worker 自己的 script 也多一則 `ResourceComplete`（`Receive`、`Send` 各兩則）。
+- `shell` 的 `workers::shared_worker_module_graph_destinations_credentials_data_and_errors`：`text/plain` 的 `blob:` module 的內容從 `export const z = 1;` 改成 classic、module 都能跑的 script：原本的內容當 classic 跑也是語法錯誤，module 被當成 classic 解碼時結果一樣是 `err`，測試看不出來（寫 mutation test 的時候看到的）。
+- 壓力測試 `worker-scripts-stalled` 拿掉預期，頁面多一個主 script 停住的 shared worker。
+- 新的壓力測試 `worker-script-over-a-message`：dedicated 和 shared worker 的主 script 各 200 MiB、跑得起來（分階段的表裡 2b 做完時看得到的）。原本的 `/big` 只有零，載入成功之後也是語法錯誤，頁面分不出載入失敗；`scripts/boundary/server.py` 的 `/big` 加上 `js`：前面是空白、最後一行 script 告訴頁面它跑了（`boundary_test.py` 加 `test_a_script_body_is_spaces_then_its_script`）。
+
+新的測試：
+- `browser` 的 `render_process_host.rs`：`a_workers_script_comes_by_its_pipe_and_its_head_is_checked`（經過真的 network service：1.5 MiB 經過一次轉址的交給 worker 的 thread 一則、body 對、worker 的 COEP 和 referrer policy 記下了；owner 要 `require-corp` 而回應沒有的，失敗是 `CoepFrameResourceNeedsCoepHeader`；連不上的；main thread 的佇列是空的，預算的最高點是 0）；`a_load_whose_body_started_tells_the_renderer_it_failed_as_it_stops` 加上 worker 的 script（worker 的 thread 收到 `RequestFailed`）。
+- `browser` 的 `shared_worker.rs`：`a_workers_script_comes_by_its_pipe_to_the_workers_renderer`（經過真的 network service，3 倍 pipe 容量的 script 經過一次轉址：事件帶開頭和 pipe、body 是空的；worker 的 renderer（同一個 process 裡的）在結束之前什麼都沒交出，結束送到之後交出一則 `CreateSharedWorker`、body 對、沒有 pipe；client 的預算最高點是 0；回應沒來的是失敗、client 收到 `error`）；`a_blob_urls_script_is_charged_to_the_client_that_asked`（`BlobSource` 的 blob，整個交、沒有 pipe、記在 client 上）；`a_script_client_let_go_of_tells_a_failure`。
+- `renderer`：`body_collector.rs` 的 `a_workers_script_or_failure_is_its_answer`、`a_shared_workers_start_comes_with_its_script_or_goes_with_the_worker`（收齊、失敗，`TerminateSharedWorker` 放掉那個 worker 的、不動別的 worker 的，之後的結束照原樣交出）；`task_queue.rs` 的 `a_workers_script_is_handed_to_its_thread_once_whole`、`a_shared_workers_start_is_handed_over_with_its_script`（收齊之前 main thread 拿不到；整個來的、失敗的當場交；結束 worker 之後 main thread 只收到 `TerminateSharedWorker`，pipe 被關掉）；`worker_thread.rs` 的 `a_workers_script_is_checked_and_decoded_on_its_thread`（status、MIME、失敗、`data:` 的 classic 和 module、BOM、網址是回應的），`a_shared_workers_start_is_answered_once` 加上 thread 擋下 script 的（回報失敗、不建 engine）。
+
+mutation test（`mutants-2b.toml`，26 條，都抓到）：
+- Browser，dedicated worker（6 條，`a_workers_script*`、`a_load_whose_body_started_*`）：開頭沒帶 pipe；開頭沒檢查；`for_worker_script` 沒留下檢查；worker 的 COEP 沒記下；轉址停下來等（等滿 30 秒）；帶 pipe 的 `DedicatedWorkerScript` 不算開頭送出了。
+- Browser，shared worker（9 條，`shared_worker::tests::a_`）：client 送的開頭沒帶 pipe；沒記回應來了；沒有回應的當成結束；沒有結束就被放掉時什麼都不說；結束之後被放掉又說一次失敗；轉址停下來等；結束沒記要送給哪個 renderer；結束的請求編號錯；`blob:` 的沒記在 client 上。
+- renderer 的接線（4 條，`task_queue::tests::a_workers_script`、`a_shared`）：帶 pipe 的 `DedicatedWorkerScript`、`CreateSharedWorker` 沒交給收齊的一方；失敗的 `CreateSharedWorker` 被丟掉；收齊的那一筆記成 window 的。
+- 收齊的一方（5 條，`body_collector::tests::a_workers`、`a_shared`）：dedicated worker 的回答沒有它的 token；收完的 `CreateSharedWorker` 沒放進 body；`TerminateSharedWorker` 什麼都不放掉、把別的 worker 的也放掉、自己被吞掉。
+- shared worker 的 thread（2 條）：擋下 script 時沒回報失敗（`worker_thread::tests::a_shared`）；module 的 script 用 classic 的規則解碼（`shell` 的 `workers::shared_worker_module_graph_*`，改了 `blob:` 的內容之後才抓得到，見上面）。
+
+模型（`test.py tla --crate protocol`）：不拿掉任何部分時，一個載入 765 個狀態、兩個載入 347,591 個，都成立；八個 mutation 在兩個規模上都給出預期的反例。
+
+跑完 mutation test 之後改的：`sanity.py boundary` 擋下 `on_script_ended` 新加的 `let _ =`（`#[expect(clippy::let_underscore_must_use)]`，不准多新的），改用 `WorkerHostPool::send_process`（送不出去時記 log，和結束 worker 的 `TerminateSharedWorker` 一樣）；`SharedWorkerInit` 拿掉兩個、加一個 `legacy_unbounded` 欄位，`PROTOCOL_LEGACY_UNBOUNDED` 的 `renderer.rs` 從 135 降成 134。規格裡「結束的請求編號錯」那一條的 `from` 跟著改，用 `--only` 再跑一次，抓到。
+
+跑過的檢查（第 2 段做完）：`cargo test --workspace --no-fail-fast`（70 個 binary、7,668 個測試通過、2 個 ignored）；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`（`net` 的測試裡改用 helper 之後多出來的 `&network` 用 `clippy --fix` 拿掉）；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`、`tla`；`protocol_overview.py --check`；`test.py tla --crate protocol`（上面）。
+
+壓力測試（`ci` profile）：整套 66 個，`long-window-name` 以外都照預期：它非預期地通過，和 1c 記的一樣，不是這裡改的。`worker-scripts-stalled` 通過（Browser 長了 34 MiB；shared worker 的 renderer 是 renderer 2），`sync-xhr-over-a-message`、`worker-sync-xhr-over-a-message` 照舊通過，每一個 renderer 的 body 預算最多 0。之後加的 `worker-script-over-a-message` 通過（Browser 長了 16 MiB，renderer 最多 702 MiB）；`--browser chrome`（Chrome for Testing 152.0.7977.82）也通過（長了 32 MiB）。`python3 scripts/boundary/boundary_test.py` 39 個通過。
+
+WPT（`test.py wpt workers/ xhr/`，770 個測試、3,812 個子測試）：非預期的只有 `xhr/send-content-type-string.htm` 的兩個 iframe 先後互換（1c 記的那個），沒有改 `.ini`；`workers/baseurl/alpha/xhr-in-moduleworker.html` 是 `.ini` 列著的 known intermittent。

@@ -7,9 +7,10 @@
 //! [`NetworkContext`] is the handle callers keep. Its [`load`] tells a
 //! [`UrlLoaderClient`] of the load as it goes (Chromium's
 //! `URLLoaderClient`): the response's head with a data pipe its body comes
-//! through, then how it ended. Its [`fetch`] answers once, with the whole
-//! body, for those who take it in one piece. Both call back on that
-//! thread, and give a [`LoadHandle`] that can cancel the load.
+//! through, then how it ended, on that thread; and gives a [`LoadHandle`]
+//! that can cancel the load. One who takes the body in one piece reads the
+//! pipe to its end (Chromium's network service gives every body a pipe);
+//! only a `blob:` URL's is answered whole.
 //!
 //! Two layers, as in Chromium's `//net`:
 //! - [`url_loader`] (`URLRequest`): the scheme, following redirects, and
@@ -31,7 +32,6 @@
 //! domains reach the local wptserve over HTTPS.
 //!
 //! [`load`]: NetworkContext::load
-//! [`fetch`]: NetworkContext::fetch
 
 // What the network answers reaches this crate's code in the browser's process, where a
 // panic ends every tab: each place that can panic says why it doesn't
@@ -126,14 +126,10 @@ pub use websocket::{
 pub const BODY_PIPE_CAPACITY: usize = 512 * 1024;
 
 /// The most of a body the browser takes whole for a load that hands it on
-/// in one message (a renderer's script, image or synchronous XHR, a
-/// `blob:` URL's): what one message carries. Past it the load fails as it
-/// gets there, rather than once all of it is in and the message is
+/// in one message (a `blob:` URL's): what one message carries. Past it the
+/// load fails at once, rather than once all of it is in and the message is
 /// refused.
 pub const MAX_WHOLE_BODY_BYTES: usize = protocol::bounded::MAX_MESSAGE_WIRE_LEN;
-
-type Done = Box<dyn FnOnce(LoadResult) + Send>;
-type OnRedirect = Box<dyn FnMut(RedirectInfo) + Send>;
 
 /// `network::mojom::URLLoaderClient`: what hears of a load started with
 /// [`NetworkContext::load`], on the `NetworkService` thread, in order: the
@@ -164,21 +160,11 @@ pub enum AtRedirects {
     Wait,
 }
 
-/// Who hears of a load.
-enum Listener {
-    /// [`NetworkContext::fetch`]'s and `fetch_with_redirects`': once, with
-    /// the whole body, charged to `budget` (if it has one) until `done` is
-    /// over.
-    Whole {
-        on_redirect: Option<OnRedirect>,
-        budget: Option<Arc<Budget>>,
-        done: Done,
-    },
-    /// [`NetworkContext::load`]'s.
-    Client {
-        client: Box<dyn UrlLoaderClient>,
-        at_redirects: AtRedirects,
-    },
+/// Who hears of a load ([`NetworkContext::load`]'s client), and what the
+/// load does at redirects.
+struct Listener {
+    client: Box<dyn UrlLoaderClient>,
+    at_redirects: AtRedirects,
 }
 
 /// What the `NetworkService` thread is given to do.
@@ -580,121 +566,9 @@ impl NetworkContext {
         self.start_load(
             request,
             options,
-            Listener::Client {
+            Listener {
                 client: Box::new(client),
                 at_redirects,
-            },
-        )
-    }
-
-    /// Loads `request` and calls `done` with the result, on the
-    /// `NetworkService` thread, unless the handle cancels it first. Never
-    /// blocks. It follows redirects by itself.
-    pub fn fetch(
-        &self,
-        request: ResourceRequest,
-        done: impl FnOnce(LoadResult) + Send + 'static,
-    ) -> LoadHandle {
-        self.fetch_with_body(request, None, None, done)
-    }
-
-    /// Like [`fetch`](Self::fetch), attaching a browser-resolved streaming
-    /// [`UploadBody`]; the body, as it comes, is charged to `budget` (what
-    /// the browser keeps for the renderer that asked) until `done` has
-    /// handed it on. Past it, or past [`MAX_WHOLE_BODY_BYTES`], the load
-    /// fails with `ERR_INSUFFICIENT_RESOURCES`.
-    pub fn fetch_with_body(
-        &self,
-        request: ResourceRequest,
-        upload_body: Option<UploadBody>,
-        budget: Option<Arc<Budget>>,
-        done: impl FnOnce(LoadResult) + Send + 'static,
-    ) -> LoadHandle {
-        self.fetch_with_options(
-            request,
-            LoadOptions {
-                upload_body,
-                client_hints: ClientHintContext::default(),
-            },
-            budget,
-            done,
-        )
-    }
-
-    /// Like [`fetch_with_body`](Self::fetch_with_body), attaching
-    /// browser-internal [`LoadOptions`].
-    pub fn fetch_with_options(
-        &self,
-        request: ResourceRequest,
-        options: LoadOptions,
-        budget: Option<Arc<Budget>>,
-        done: impl FnOnce(LoadResult) + Send + 'static,
-    ) -> LoadHandle {
-        self.start_load(
-            request,
-            options,
-            Listener::Whole {
-                on_redirect: None,
-                budget,
-                done: Box::new(done),
-            },
-        )
-    }
-
-    /// Like [`fetch`](Self::fetch), but the load stops at each redirect it
-    /// would follow: `on_redirect` hears of it (on the `NetworkService`
-    /// thread), and the load waits there until the handle's
-    /// [`follow_redirect`](LoadHandle::follow_redirect)
-    /// (`URLLoaderClient::OnReceiveRedirect`).
-    pub fn fetch_with_redirects(
-        &self,
-        request: ResourceRequest,
-        on_redirect: impl FnMut(RedirectInfo) + Send + 'static,
-        done: impl FnOnce(LoadResult) + Send + 'static,
-    ) -> LoadHandle {
-        self.fetch_with_redirects_and_body(request, None, None, on_redirect, done)
-    }
-
-    /// Like [`fetch_with_redirects`](Self::fetch_with_redirects), attaching a
-    /// browser-resolved streaming [`UploadBody`], and charging the body to
-    /// `budget` as [`fetch_with_body`](Self::fetch_with_body) does.
-    pub fn fetch_with_redirects_and_body(
-        &self,
-        request: ResourceRequest,
-        upload_body: Option<UploadBody>,
-        budget: Option<Arc<Budget>>,
-        on_redirect: impl FnMut(RedirectInfo) + Send + 'static,
-        done: impl FnOnce(LoadResult) + Send + 'static,
-    ) -> LoadHandle {
-        self.fetch_with_redirects_and_options(
-            request,
-            LoadOptions {
-                upload_body,
-                client_hints: ClientHintContext::default(),
-            },
-            budget,
-            on_redirect,
-            done,
-        )
-    }
-
-    /// Like [`fetch_with_redirects_and_body`](Self::fetch_with_redirects_and_body),
-    /// attaching browser-internal [`LoadOptions`].
-    pub fn fetch_with_redirects_and_options(
-        &self,
-        request: ResourceRequest,
-        options: LoadOptions,
-        budget: Option<Arc<Budget>>,
-        on_redirect: impl FnMut(RedirectInfo) + Send + 'static,
-        done: impl FnOnce(LoadResult) + Send + 'static,
-    ) -> LoadHandle {
-        self.start_load(
-            request,
-            options,
-            Listener::Whole {
-                on_redirect: Some(Box::new(on_redirect)),
-                budget,
-                done: Box::new(done),
             },
         )
     }
@@ -1114,76 +988,40 @@ async fn run(
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 ) {
-    match listener {
-        Listener::Whole {
-            mut on_redirect,
-            budget,
-            done,
-        } => {
-            let mut charge = budget.as_ref().map(Budget::empty_charge);
-            let redirects = on_redirect.as_mut().map(|tell| Redirects {
-                tell: &mut **tell,
-                state,
-            });
-            let result = match url_loader::load(
-                &transport,
-                &cookies,
-                &cache,
-                &client_hints_config,
-                &client_hints,
-                &request,
-                upload_body,
-                redirects,
-            )
-            .await
-            {
-                Ok(response) => collect(response, charge.as_mut()).await,
-                Err(err) => Err(err),
-            };
-            if let Err(err) = &result {
-                log_failure(&request, err);
-            }
-            done(result);
-            // The body is handed on (in the message `done` sent) or gone:
-            // the browser keeps none of it for the renderer now.
-            drop(charge);
-        }
-        Listener::Client {
-            mut client,
-            at_redirects,
-        } => {
-            let result = {
-                let mut tell = |redirect| client.on_receive_redirect(redirect);
-                let redirects = (at_redirects == AtRedirects::Wait).then(|| Redirects {
-                    tell: &mut tell,
-                    state,
-                });
-                url_loader::load(
-                    &transport,
-                    &cookies,
-                    &cache,
-                    &client_hints_config,
-                    &client_hints,
-                    &request,
-                    upload_body,
-                    redirects,
-                )
-                .await
-            };
-            let status = match result {
-                Ok(response) => stream_body(response, &mut *client).await,
-                Err(err) => CompletionStatus {
-                    error: Some(err),
-                    encoded_body_length: 0,
-                    completion_time: TimeTicks::now(),
-                },
-            };
-            if let Some(err) = &status.error {
-                log_failure(&request, err);
-            }
-            client.on_complete(status);
-        }
+    let Listener {
+        mut client,
+        at_redirects,
+    } = listener;
+    let result = {
+        let mut tell = |redirect| client.on_receive_redirect(redirect);
+        let redirects = (at_redirects == AtRedirects::Wait).then(|| Redirects {
+            tell: &mut tell,
+            state,
+        });
+        url_loader::load(
+            &transport,
+            &cookies,
+            &cache,
+            &client_hints_config,
+            &client_hints,
+            &request,
+            upload_body,
+            redirects,
+        )
+        .await
+    };
+    let status = match result {
+        Ok(response) => stream_body(response, &mut *client).await,
+        Err(err) => CompletionStatus {
+            error: Some(err),
+            encoded_body_length: 0,
+            completion_time: TimeTicks::now(),
+        },
+    };
+    if let Some(err) = &status.error {
+        log_failure(&request, err);
     }
+    client.on_complete(status);
 }
 
 /// A charge to `budget` for a body of `len` the browser is to take whole,
@@ -1214,44 +1052,6 @@ fn past_the_budget(url: &str) -> NetError {
         NetErrorCode::InsufficientResources,
         format!("{url}: the body is past what the browser keeps for the renderer"),
     )
-}
-
-/// `response` with all of its body, read into one buffer, each piece
-/// charged to `charge` as it comes; a body past [`MAX_WHOLE_BODY_BYTES`] or
-/// past the charge's budget fails as it gets there.
-async fn collect(response: url_loader::Response, mut charge: Option<&mut Charge>) -> LoadResult {
-    let url_loader::Response {
-        mut head,
-        mut body,
-        local,
-    } = response;
-    let mut pieces = Vec::new();
-    let mut len: usize = 0;
-    while let Some(piece) = body.next().await? {
-        len = len
-            .checked_add(piece.len())
-            .filter(|&len| len <= MAX_WHOLE_BODY_BYTES)
-            .ok_or_else(|| more_than_a_message(head.url.as_str()))?;
-        if let Some(charge) = charge.as_deref_mut() {
-            charge
-                .grow(u64::try_from(piece.len()).unwrap_or(u64::MAX))
-                .map_err(|_| past_the_budget(head.url.as_str()))?;
-        }
-        pieces.push(piece);
-    }
-    let end = TimeTicks::now();
-    if let Some(timing) = &mut head.timing {
-        // A local scheme's response is timed whole: no head before the body.
-        if local {
-            timing.receive_headers_end = end;
-        }
-        timing.response_end = end;
-    }
-    Ok(ResourceResponse {
-        head,
-        encoded_body_length: body.encoded_length(),
-        body: url_loader::concat(pieces).into(),
-    })
 }
 
 /// Tells `client` of `response`'s head and writes its body into the pipe

@@ -49,6 +49,10 @@ from pathlib import Path
 
 MIB = 1 << 20
 BLOCK = bytes(MIB)
+SPACES = b" " * MIB
+# The end of a `js` body: a script, spaces before it, that tells the page it
+# ran, from a dedicated worker or to a shared worker's client.
+SCRIPT_END = b"if (self.postMessage) postMessage('ran'); self.onconnect = e => e.ports[0].postMessage('ran');\n"
 
 
 @dataclass
@@ -299,14 +303,25 @@ class Server:
         total = int(float(params.get("mib", "1")) * MIB)
         rate = float(params.get("rate", "0")) * MIB
         stall = "stall" in params
-        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\n"
+        # `js`: a script that runs (spaces, then `SCRIPT_END`), not zeros.
+        js = "js" in params
+        kind = b"text/javascript" if js else b"application/octet-stream"
+        fill, end = (SPACES, SCRIPT_END) if js else (BLOCK, b"")
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: " + kind + b"\r\nCache-Control: no-store\r\n"
                      b"Access-Control-Allow-Origin: *\r\nContent-Length: " + str(total).encode() + b"\r\n\r\n")
         send = total - 1 if stall else total
+        filled = max(total - len(end), 0)
         done = 0
         start = time.monotonic()
         while done < send:
             n = min(MIB, send - done)
-            conn.sendall(BLOCK[:n])
+            if done + n <= filled:
+                piece = fill[:n]
+            else:
+                # The last piece: what is left of the fill, then of the end.
+                spaces = max(filled - done, 0)
+                piece = fill[:spaces] + end[done + spaces - filled : done + n - filled]
+            conn.sendall(piece)
             done += n
             self._count(sent=n)
             if rate and done / rate > time.monotonic() - start:

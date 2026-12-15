@@ -643,7 +643,8 @@ impl TransferableMessage {
 
 /// Startup payload for a classic `SharedWorker` launched inside a
 /// worker-only renderer (`RendererMsg::CreateSharedWorker`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+/// Not `Clone`: it carries its script's body's data pipe.
+#[derive(Debug, Serialize, Deserialize, MaxWireLen)]
 pub struct SharedWorkerInit {
     pub worker: crate::SharedWorkerToken,
     /// The browser's number for its start (its one count for this
@@ -654,9 +655,6 @@ pub struct SharedWorkerInit {
     /// worker's module map for `type: "module"`).
     #[wire_len(legacy_unbounded)]
     pub request_url: String,
-    /// Final response URL after redirects (`self.location.href` and API base URL).
-    #[wire_len(legacy_unbounded)]
-    pub url: String,
     /// Worker name (`self.name`).
     #[wire_len(legacy_unbounded)]
     pub name: String,
@@ -674,9 +672,20 @@ pub struct SharedWorkerInit {
     pub module: bool,
     /// `WorkerOptions.credentials` (used for descendant static module fetches).
     pub credentials: crate::network::CredentialsMode,
-    /// Decoded main script source (classic or module root).
+    /// The main script's response (classic or module root), which the
+    /// worker's thread checks and decodes as a dedicated worker's (status,
+    /// MIME type, `nosniff`; Chromium's `WorkerClassicScriptLoader`): its
+    /// head, with its body whole (a `blob:` URL's) or empty, the body in
+    /// `body_pipe`; or a failure, the body not all come. Its URL, after
+    /// redirects, is the worker's (`self.location.href`).
     #[wire_len(legacy_unbounded)]
-    pub source: String,
+    pub result: crate::network::LoadResult,
+    /// The pipe the main script's body comes by, then
+    /// [`RendererMsg::ResourceComplete`] (`browser_request_id`'s, the
+    /// worker's): the renderer's IO thread collects it and hands the start
+    /// over whole, without a pipe (Chromium's `WorkerMainScriptLoadParams`
+    /// carries the head and the body's pipe).
+    pub body_pipe: Option<ipc::data_pipe::Consumer>,
     /// Whether the worker global scope has `crossOriginIsolated == true`.
     pub cross_origin_isolated: bool,
     /// Whether the worker global scope is a secure context
@@ -1186,9 +1195,11 @@ pub enum RendererMsg {
     /// End of a streaming `FetchResource` (`URLLoaderClient::OnComplete`):
     /// sent after `body_pipe` is closed, or instead of
     /// [`Self::ResourceResponseHead`] if the load failed before a response;
-    /// and of one whose body the IO thread collects (a `FetchResource`'s or
-    /// a `FetchResourceSync`'s).
-    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::FetchResource/FetchResourceSync; auth=browser->renderer
+    /// and of one whose body the IO thread collects (a `FetchResource`'s, a
+    /// `FetchResourceSync`'s, a `DedicatedWorkerCreated`'s script's, a
+    /// `CreateSharedWorker`'s script's: its `browser_request_id`, the
+    /// worker's token).
+    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::FetchResource/FetchResourceSync/DedicatedWorkerCreated and RendererMsg::CreateSharedWorker; auth=browser->renderer
     ResourceComplete {
         request_id: u64,
         worker: Option<crate::WorkerToken>,
@@ -1257,17 +1268,25 @@ pub enum RendererMsg {
     /// The main script of the dedicated worker `worker`
     /// (`DedicatedWorkerCreated`'s), loaded, or why it wasn't (Chromium's
     /// `DedicatedWorkerHost`'s `WorkerScriptFetcher`).
-    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::DedicatedWorkerCreated; auth=browser->renderer
+    ///
+    /// With a `body_pipe`, the start of the answer: `result` is the
+    /// response's head (its body empty), the body comes through the pipe,
+    /// and [`Self::ResourceComplete`] follows. The renderer's IO thread
+    /// collects the body and hands the worker's thread this message whole,
+    /// without a pipe (Chromium's `WorkerMainScriptLoadParams` carries the
+    /// head and the body's pipe).
+    /// @boundary size=legacy-unbounded+pipe; reply=for RendererHostMsg::DedicatedWorkerCreated; auth=browser->renderer
     DedicatedWorkerScript {
         request_id: u64,
         worker: crate::DedicatedWorkerToken,
         #[wire_len(legacy_unbounded)]
         result: LoadResult,
+        body_pipe: Option<ipc::data_pipe::Consumer>,
     },
     /// Launches a classic `SharedWorker` thread inside this renderer process
     /// (Chromium's `blink::mojom::SharedWorkerFactory::CreateSharedWorker`).
     /// Process-level (`local_root: None`).
-    /// @boundary size=legacy-unbounded; reply=RendererHostMsg::SharedWorkerStarted/SharedWorkerScriptFailed; auth=browser->renderer
+    /// @boundary size=legacy-unbounded+pipe; reply=RendererHostMsg::SharedWorkerStarted/SharedWorkerScriptFailed; auth=browser->renderer
     CreateSharedWorker(#[wire_len(legacy_unbounded)] Box<SharedWorkerInit>),
     /// Delivers a newly connected client's `MessagePort` end to `worker`,
     /// firing a trusted `connect` `MessageEvent` on its
@@ -2426,7 +2445,11 @@ pub enum RendererHostMsg {
     /// `DedicatedWorkerHostFactory::CreateWorkerHost`): the browser knows it
     /// as the renderer's from now on (its requests are let through), and
     /// loads its main script, `request`, answering
-    /// `RendererMsg::DedicatedWorkerScript`. Handled on the IO thread.
+    /// `RendererMsg::DedicatedWorkerScript`: its head and body pipe, then
+    /// `RendererMsg::ResourceComplete`, which the renderer's IO thread turns
+    /// into one whole `DedicatedWorkerScript`; or that alone, a failure, if
+    /// the load had no response or its head was refused. Handled on the IO
+    /// thread.
     /// @boundary size=legacy-unbounded; reply=RendererMsg::DedicatedWorkerScript; retain=worker-table; auth=loader-origin
     DedicatedWorkerCreated {
         /// The load's number, which its answer and a failure carry.

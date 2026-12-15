@@ -138,12 +138,21 @@ pub enum ContentsEvent {
         navigation_id: u64,
         result: LoadResult,
     },
-    /// Main script fetch completion for browser-owned `SharedWorker` `worker`
+    /// The response of browser-owned `SharedWorker` `worker`'s main script
     /// (posted with `tab = None` so it still resolves even if the initiating
-    /// tab closed mid-fetch).
+    /// tab closed mid-fetch): its head and the pipe its body comes by, its
+    /// body whole (a `blob:` URL's), or why there is none.
     SharedWorkerScriptFetched {
         worker: protocol::SharedWorkerToken,
         result: Box<LoadResult>,
+        body_pipe: Option<ipc::data_pipe::Consumer>,
+    },
+    /// How the load of browser-owned `SharedWorker` `worker`'s main script,
+    /// whose response came with a pipe, ended: told on to the renderer that
+    /// collects its body.
+    SharedWorkerScriptEnded {
+        worker: protocol::SharedWorkerToken,
+        status: protocol::network::CompletionStatus,
     },
     /// The browser refused navigation `navigation_id` of child frame
     /// `frame` the response it had (its `frame-ancestors` or
@@ -5805,8 +5814,15 @@ impl WebContents {
                 result,
                 ..
             } => self.on_navigation_blob_loaded_with(hosts, peers, frame, navigation_id, result),
-            ContentsEvent::SharedWorkerScriptFetched { worker, result } => {
-                hosts.on_shared_worker_script_fetched(worker, *result);
+            ContentsEvent::SharedWorkerScriptFetched {
+                worker,
+                result,
+                body_pipe,
+            } => {
+                hosts.on_shared_worker_script_fetched(worker, *result, body_pipe);
+            }
+            ContentsEvent::SharedWorkerScriptEnded { worker, status } => {
+                hosts.on_shared_worker_script_ended(worker, status);
             }
             ContentsEvent::FirstFrame(sink) => self.first_frame(sink),
             ContentsEvent::FrameTokenChanged(sink, token, local_surface_id) => {

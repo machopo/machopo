@@ -1,0 +1,295 @@
+# Step 2b: a worker's main script by its pipe (the browser's `ResourceClient`
+# and `LoadKey::start` for a dedicated worker's, its head checked; the shared
+# worker's client, start and end; the renderer's `deliver_locally`, the
+# collector's answers and the worker's end, and the shared worker's thread
+# checking and decoding its script).
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "render_process_host::tests::a_workers_script",
+        "render_process_host::tests::a_load_whose_body_started"]
+timeout = 1200
+
+[[mutant]]
+name = "a worker's script's head sent without its pipe"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            Self::WorkerScript { worker, request_id } => RendererMsg::DedicatedWorkerScript {
+                request_id,
+                worker,
+                result: Ok(protocol::network::ResourceResponse {
+                    head,
+                    encoded_body_length: 0,
+                    body: protocol::BigBuffer::default(),
+                }),
+                body_pipe: Some(body),'''
+to = '''            Self::WorkerScript { worker, request_id } => RendererMsg::DedicatedWorkerScript {
+                request_id,
+                worker,
+                result: Ok(protocol::network::ResourceResponse {
+                    head,
+                    encoded_body_length: 0,
+                    body: protocol::BigBuffer::default(),
+                }),
+                body_pipe: {
+                    drop(body);
+                    None
+                },'''
+
+[[mutant]]
+name = "a worker's script's head not checked"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        if let Some(check) = &self.script_check
+            && let Err(error) = check.check_head(&head)'''
+to = '''        if let Some(check) = &self.script_check
+            && false
+            && let Err(error) = check.check_head(&head)'''
+
+[[mutant]]
+name = "a worker's script's check not kept"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            script_check: check,
+            ..Self::new(callbacks, true)'''
+to = '''            script_check: {
+                drop(check);
+                None
+            },
+            ..Self::new(callbacks, true)'''
+
+[[mutant]]
+name = "a worker's policies not kept from its head"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        self.embedder_policy.get_or_init(|| policy);'''
+to = '''        drop(policy);'''
+
+[[mutant]]
+name = "a worker's script's redirects waited at"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                AtRedirects::Follow,
+                ResourceClient::for_worker_script(callbacks, script_check),'''
+to = '''                AtRedirects::Wait,
+                ResourceClient::for_worker_script(callbacks, script_check),'''
+
+[[mutant]]
+name = "a worker's script's pipe not marked as its body's start"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            | RendererMsg::DedicatedWorkerScript {
+                body_pipe: Some(_),
+                ..
+            }
+    );'''
+to = '''    );'''
+
+[[mutant]]
+name = "a shared worker's script's head sent without its pipe"
+file = "crates/browser/src/shared_worker.rs"
+from = '''                body: protocol::BigBuffer::default(),
+            })),
+            body_pipe: Some(body),
+        });'''
+to = '''                body: protocol::BigBuffer::default(),
+            })),
+            body_pipe: {
+                drop(body);
+                None
+            },
+        });'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "shared_worker::tests::a_"]
+
+[[mutant]]
+name = "a shared worker's response not marked as come"
+file = "crates/browser/src/shared_worker.rs"
+from = '''    fn on_receive_response(&mut self, head: ResponseHead, body: ipc::data_pipe::Consumer) {
+        self.responded = true;'''
+to = '''    fn on_receive_response(&mut self, head: ResponseHead, body: ipc::data_pipe::Consumer) {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "shared_worker::tests::a_"]
+
+[[mutant]]
+name = "a shared worker's load with no response told as ended"
+file = "crates/browser/src/shared_worker.rs"
+from = '''        let event = if self.responded {'''
+to = '''        let event = if true {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "shared_worker::tests::a_"]
+
+[[mutant]]
+name = "a shared worker's client let go of tells nothing"
+file = "crates/browser/src/shared_worker.rs"
+from = '''        if !self.ended {
+            self.on_complete(CompletionStatus {'''
+to = '''        if false {
+            self.on_complete(CompletionStatus {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "shared_worker::tests::a_"]
+
+[[mutant]]
+name = "a shared worker's client tells a failure after its end"
+file = "crates/browser/src/shared_worker.rs"
+from = '''    fn on_complete(&mut self, status: CompletionStatus) {
+        self.ended = true;'''
+to = '''    fn on_complete(&mut self, status: CompletionStatus) {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "shared_worker::tests::a_"]
+
+[[mutant]]
+name = "a shared worker's script's redirects waited at"
+file = "crates/browser/src/shared_worker.rs"
+from = '''                AtRedirects::Follow,
+                SharedWorkerScriptClient {'''
+to = '''                AtRedirects::Wait,
+                SharedWorkerScriptClient {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "shared_worker::tests::a_"]
+
+[[mutant]]
+name = "a shared worker's script's end not kept for its renderer"
+file = "crates/browser/src/shared_worker.rs"
+from = '''            self.script_ends.insert(token, (renderer, request));'''
+to = '''            drop((renderer, request));'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "shared_worker::tests::a_"]
+
+[[mutant]]
+name = "a shared worker's script's end as another request's"
+file = "crates/browser/src/shared_worker.rs"
+from = '''            RendererMsg::ResourceComplete {
+                request_id: request,'''
+to = '''            RendererMsg::ResourceComplete {
+                request_id: request.wrapping_add(1),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "shared_worker::tests::a_"]
+
+[[mutant]]
+name = "a shared worker's blob: script not charged"
+file = "crates/browser/src/shared_worker.rs"
+from = '''            let bodies = pool.bodies_budget(client.renderer);'''
+to = '''            let bodies: Option<Arc<base::budget::Budget>> = None;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "shared_worker::tests::a_"]
+
+[[mutant]]
+name = "a worker's script handed on with its pipe"
+file = "crates/renderer/src/task_queue.rs"
+from = '''            RendererMsg::DedicatedWorkerScript {
+                request_id,
+                worker,
+                result: Ok(response),
+                body_pipe: Some(body_pipe),
+            } => Ok(Self::collect('''
+to = '''            RendererMsg::DedicatedWorkerScript {
+                request_id,
+                worker,
+                result: Ok(response),
+                body_pipe: Some(body_pipe),
+            } if false => Ok(Self::collect('''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "task_queue::tests::a_workers_script"]
+
+[[mutant]]
+name = "a worker's script's answer without its token"
+file = "crates/renderer/src/body_collector.rs"
+from = '''        Answer::DedicatedWorkerScript(worker) => RendererMsg::DedicatedWorkerScript {
+            request_id,
+            worker,'''
+to = '''        Answer::DedicatedWorkerScript(_) => RendererMsg::DedicatedWorkerScript {
+            request_id,
+            worker: protocol::DedicatedWorkerToken([0; 16]),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "body_collector::tests::a_workers"]
+
+[[mutant]]
+name = "a shared worker's start handed on with its pipe"
+file = "crates/renderer/src/task_queue.rs"
+from = '''            RendererMsg::CreateSharedWorker(mut init) if init.body_pipe.is_some() => {'''
+to = '''            RendererMsg::CreateSharedWorker(mut init) if init.body_pipe.is_some() && false => {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "task_queue::tests::a_shared"]
+
+[[mutant]]
+name = "a shared worker's failed start dropped"
+file = "crates/renderer/src/task_queue.rs"
+from = '''                    Err(error) => {
+                        init.result = Err(error);
+                        Err(RendererMsg::CreateSharedWorker(init))
+                    }'''
+to = '''                    Err(error) => {
+                        drop((init, error));
+                        Ok(None)
+                    }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "task_queue::tests::a_shared"]
+
+[[mutant]]
+name = "a shared worker's start keyed as a window's"
+file = "crates/renderer/src/task_queue.rs"
+from = '''                        let load = (
+                            Some(WorkerToken::Shared(init.worker)),
+                            init.browser_request_id,
+                        );'''
+to = '''                        let load = (None, init.browser_request_id);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "task_queue::tests::a_shared"]
+
+[[mutant]]
+name = "a shared worker's start handed over without its script"
+file = "crates/renderer/src/body_collector.rs"
+from = '''        Answer::SharedWorker(mut init) => {
+            init.result = result;'''
+to = '''        Answer::SharedWorker(mut init) => {
+            drop(result);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "body_collector::tests::a_shared"]
+
+[[mutant]]
+name = "a shared worker's end lets go of no start"
+file = "crates/renderer/src/body_collector.rs"
+from = '''                    .extract_if(|(of, _), _| *of == worker)'''
+to = '''                    .extract_if(|(of, _), _| *of == worker && false)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "body_collector::tests::a_shared"]
+
+[[mutant]]
+name = "a shared worker's end lets go of every start"
+file = "crates/renderer/src/body_collector.rs"
+from = '''                    .extract_if(|(of, _), _| *of == worker)'''
+to = '''                    .extract_if(|(of, _), _| of.is_some() || worker.is_some())'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "body_collector::tests::a_shared"]
+
+[[mutant]]
+name = "a shared worker's end swallowed"
+file = "crates/renderer/src/body_collector.rs"
+from = '''                // Let go of outside the lock, as `close`'s are.
+                drop(gone);
+                return Some(msg);'''
+to = '''                // Let go of outside the lock, as `close`'s are.
+                drop(gone);
+                return None;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "body_collector::tests::a_shared"]
+
+[[mutant]]
+name = "a shared worker's script refused by its thread said nothing of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''    let Some((source, url)) = decoded else {
+        scheduler.remove_worker_route(worker_token);
+        start.tell(
+            &to_browser,
+            RendererHostMsg::SharedWorkerScriptFailed { worker: token },
+        );
+        return;
+    };'''
+to = '''    let Some((source, url)) = decoded else {
+        scheduler.remove_worker_route(worker_token);
+        return;
+    };'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "worker_thread::tests::a_shared"]
+
+[[mutant]]
+name = "a shared module worker's script decoded as a classic one's"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''    let decoded = if init.module {'''
+to = '''    let decoded = if false {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "shared_worker_module_graph"]

@@ -1,12 +1,13 @@
 //! Bodies the renderer collects where their bytes arrive: a load whose
 //! body the thread that asked takes whole (a script's, a stylesheet's, an
-//! image's, `importScripts`', a sync XHR's) comes as its head and the pipe
-//! its body comes through (`RendererMsg::ResourceResponseHead` with
-//! `collect`, or `SyncResourceResponse` with a pipe; what of the body came
-//! with the head, if any, first), then how it ended (`ResourceComplete`).
-//! This reads the pipe as it fills, on the thread that writes it, into one
-//! buffer, and hands the thread that asked the answer it waits for
-//! (`ResourceResponse`, `SyncResourceResponse`), as for a body that came
+//! image's, `importScripts`', a sync XHR's, a worker's main script's)
+//! comes as its head and the pipe its body comes through
+//! (`RendererMsg::ResourceResponseHead` with `collect`, or
+//! `SyncResourceResponse`, `DedicatedWorkerScript` or `CreateSharedWorker`
+//! with a pipe; what of the body came with the head, if any, first), then
+//! how it ended (`ResourceComplete`). This reads the pipe as it fills, on
+//! the thread that writes it, into one buffer, and hands the thread that
+//! asked the message it waits for, the body whole, as for a body that came
 //! whole: the download doesn't wait for a busy main thread, a sync wait
 //! wakes once, and that thread does nothing more than for a body that came
 //! whole. Chromium reads a script's or a font's body off
@@ -18,11 +19,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::data_pipe::{Consumer, Read};
 use protocol::BigBuffer;
-use protocol::WorkerToken;
 use protocol::network::{
     CompletionStatus, NetError, NetErrorCode, RedirectInfo, ResourceResponse, ResponseHead,
 };
-use protocol::renderer::RendererMsg;
+use protocol::renderer::{RendererMsg, SharedWorkerInit};
+use protocol::{DedicatedWorkerToken, WorkerToken};
 
 /// The longest body collected: past it the load is a network error.
 /// Above what each of the body's users takes itself (V8's longest string,
@@ -44,6 +45,12 @@ pub(crate) enum Answer {
     /// A `SyncResourceResponse`, with the redirects the browser followed:
     /// the main thread's sync XHR, which waits for nothing else.
     Sync(Vec<RedirectInfo>),
+    /// A `DedicatedWorkerScript`, worker `.0`'s main script, which its
+    /// thread waits for before it runs anything.
+    DedicatedWorkerScript(DedicatedWorkerToken),
+    /// A `CreateSharedWorker`, `.0` with its script's `result` set as it is
+    /// handed over: the shared worker starts with its script.
+    SharedWorker(Box<SharedWorkerInit>),
 }
 
 /// The loads whose bodies are being collected.
@@ -217,6 +224,22 @@ impl BodyCollector {
                 request_id, worker, ..
             } => (*worker, *request_id),
             RendererMsg::RequestFailed { id, worker, .. } => (*worker, *id),
+            RendererMsg::TerminateSharedWorker { worker } => {
+                // Its start, waiting here for its script, is let go of:
+                // handed over after this, it would start the worker this
+                // ends (as Chromium's ending a worker cancels its main
+                // script's load). Its pipe going stops the load; the load's
+                // end, after, is no one's.
+                let worker = Some(WorkerToken::Shared(*worker));
+                let gone: Vec<_> = self
+                    .loads()
+                    .collecting
+                    .extract_if(|(of, _), _| *of == worker)
+                    .collect();
+                // Let go of outside the lock, as `close`'s are.
+                drop(gone);
+                return Some(msg);
+            }
             _ => return Some(msg),
         };
         let mut loads = self.loads();
@@ -385,6 +408,17 @@ fn answered(
             result,
             body_pipe: None,
         },
+        Answer::DedicatedWorkerScript(worker) => RendererMsg::DedicatedWorkerScript {
+            request_id,
+            worker,
+            result,
+            body_pipe: None,
+        },
+        Answer::SharedWorker(mut init) => {
+            init.result = result;
+            init.body_pipe = None;
+            RendererMsg::CreateSharedWorker(init)
+        }
     }
 }
 
@@ -430,6 +464,37 @@ pub(crate) mod tests {
             effective_referrer: None,
             permanent_redirect_url: None,
         })
+    }
+
+    /// Shared worker `worker`'s start, its request `request`, as the
+    /// browser sends it: its script's head, the body to come.
+    pub(crate) fn shared_worker_start(
+        worker: protocol::SharedWorkerToken,
+        request: u64,
+        body_pipe: Option<data_pipe::Consumer>,
+    ) -> SharedWorkerInit {
+        SharedWorkerInit {
+            worker,
+            browser_request_id: request,
+            request_url: "https://a.example/start.js".to_owned(),
+            name: "named".to_owned(),
+            origin: "https://a.example".to_owned(),
+            owner_origin: "https://a.example".to_owned(),
+            opaque: false,
+            module: false,
+            credentials: protocol::network::CredentialsMode::SameOrigin,
+            result: Ok(protocol::network::ResourceResponse {
+                head: *head(&[]),
+                encoded_body_length: 0,
+                body: BigBuffer::default(),
+            }),
+            body_pipe,
+            cross_origin_isolated: false,
+            is_secure_context: true,
+            referrer_policy: protocol::network::ReferrerPolicy::Default,
+            owner_referrer_policy: protocol::network::ReferrerPolicy::Default,
+            response_referrer_policy: None,
+        }
     }
 
     /// A load of `collector`'s started with `first` and a pipe: its
@@ -590,6 +655,123 @@ pub(crate) mod tests {
         write(&mut producer, b"cd");
         let got = answer(collector.read(LOAD));
         assert_eq!(got.unwrap_err().code, NetErrorCode::InsufficientResources);
+    }
+
+    /// A dedicated worker's script, collected, is its thread's one
+    /// answer; so is its failure.
+    #[test]
+    fn a_workers_script_or_failure_is_its_answer() {
+        let worker = DedicatedWorkerToken([3; 16]);
+        let load = (Some(WorkerToken::Dedicated(worker)), 7);
+        let collector = BodyCollector::default();
+        let script = || {
+            let (producer, consumer) = data_pipe::create(64);
+            let at_once = collector.start(
+                load,
+                Answer::DedicatedWorkerScript(worker),
+                head(&[]),
+                BigBuffer::from_static(b"ab"),
+                Some(consumer),
+                || {},
+            );
+            assert!(at_once.is_none());
+            producer
+        };
+        let answer = |msg: Option<RendererMsg>| match msg {
+            Some(RendererMsg::DedicatedWorkerScript {
+                request_id: 7,
+                worker: to,
+                result,
+                body_pipe: None,
+            }) if to == worker => result,
+            msg => panic!("{msg:?}"),
+        };
+
+        let mut producer = script();
+        write(&mut producer, b"cd");
+        drop(producer);
+        assert!(collector.read(load).is_none());
+        let response = answer(collector.on_message(complete(load, None))).unwrap();
+        assert_eq!(&*response.body, b"abcd");
+
+        let _producer = script();
+        let error = NetError::new(NetErrorCode::ConnectionReset, "reset");
+        let got = answer(collector.on_message(complete(load, Some(error))));
+        assert_eq!(got.unwrap_err().code, NetErrorCode::ConnectionReset);
+        assert_eq!(collector.len_for_testing(), 0);
+    }
+
+    /// A shared worker's start waits for its script and is handed over
+    /// with it whole, or with its failure, the rest of the start as it
+    /// came. Ending the worker lets go of the start that waits (its pipe
+    /// goes) and of none of another's; the load's end, after, is passed
+    /// on as no one's.
+    #[test]
+    fn a_shared_workers_start_comes_with_its_script_or_goes_with_the_worker() {
+        let worker = protocol::SharedWorkerToken([4; 16]);
+        let load = (Some(WorkerToken::Shared(worker)), 8);
+        let collector = BodyCollector::default();
+        let start = || {
+            let (producer, consumer) = data_pipe::create(64);
+            let at_once = collector.start(
+                load,
+                Answer::SharedWorker(Box::new(shared_worker_start(worker, 8, None))),
+                head(&[]),
+                BigBuffer::from_static(b"ab"),
+                Some(consumer),
+                || {},
+            );
+            assert!(at_once.is_none());
+            producer
+        };
+        let answer = |msg: Option<RendererMsg>| match msg {
+            Some(RendererMsg::CreateSharedWorker(mut init)) => {
+                assert!(init.body_pipe.is_none());
+                // The rest of the start as it came (it isn't `PartialEq`:
+                // it can carry a pipe).
+                let set = || Err(NetError::new(NetErrorCode::Failed, ""));
+                let result = std::mem::replace(&mut init.result, set());
+                let mut expected = shared_worker_start(worker, 8, None);
+                expected.result = set();
+                assert_eq!(format!("{init:?}"), format!("{expected:?}"));
+                result
+            }
+            msg => panic!("{msg:?}"),
+        };
+
+        let mut producer = start();
+        write(&mut producer, b"cd");
+        drop(producer);
+        assert!(collector.read(load).is_none());
+        let response = answer(collector.on_message(complete(load, None))).unwrap();
+        assert_eq!(&*response.body, b"abcd");
+        assert_eq!(response.head.url, head(&[]).url);
+
+        let _producer = start();
+        let error = NetError::new(NetErrorCode::ConnectionReset, "reset");
+        let got = answer(collector.on_message(complete(load, Some(error))));
+        assert_eq!(got.unwrap_err().code, NetErrorCode::ConnectionReset);
+        assert_eq!(collector.len_for_testing(), 0);
+
+        let mut producer = start();
+        let other = protocol::SharedWorkerToken([5; 16]);
+        let (mut others, _) = started(&collector, (Some(WorkerToken::Shared(other)), 8), b"");
+        let terminate = collector.on_message(RendererMsg::TerminateSharedWorker { worker });
+        assert!(
+            matches!(
+                terminate,
+                Some(RendererMsg::TerminateSharedWorker { worker: of }) if of == worker
+            ),
+            "{terminate:?}"
+        );
+        assert!(dropped(&mut producer));
+        assert!(!dropped(&mut others));
+        assert_eq!(collector.len_for_testing(), 1);
+        let after = collector.on_message(complete(load, None));
+        assert!(
+            matches!(after, Some(RendererMsg::ResourceComplete { .. })),
+            "{after:?}"
+        );
     }
 
     #[test]

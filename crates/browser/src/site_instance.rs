@@ -497,12 +497,13 @@ impl RenderProcessHosts {
         result
     }
 
-    /// Completes a browser-initiated `SharedWorker` main-script fetch on the UI
-    /// thread (`ContentsEvent::SharedWorkerScriptFetched`).
+    /// Takes the response of a browser-initiated `SharedWorker`'s main
+    /// script on the UI thread (`ContentsEvent::SharedWorkerScriptFetched`).
     pub fn on_shared_worker_script_fetched(
         &mut self,
         worker: SharedWorkerToken,
         result: protocol::network::LoadResult,
+        body_pipe: Option<ipc::data_pipe::Consumer>,
     ) {
         let mut pool = WorkerHostPool {
             hosts: &mut self.hosts,
@@ -510,8 +511,24 @@ impl RenderProcessHosts {
             shutting_down: self.shutting_down,
         };
         self.shared_workers
-            .on_script_fetched(&mut pool, worker, result);
+            .on_script_fetched(&mut pool, worker, result, body_pipe);
         self.prune_origin_agent_clusters();
+    }
+
+    /// Tells how a browser-initiated `SharedWorker`'s main script's load
+    /// ended to the renderer collecting its body, on the UI thread
+    /// (`ContentsEvent::SharedWorkerScriptEnded`).
+    pub fn on_shared_worker_script_ended(
+        &mut self,
+        worker: SharedWorkerToken,
+        status: protocol::network::CompletionStatus,
+    ) {
+        let pool = WorkerHostPool {
+            hosts: &mut self.hosts,
+            budgets: &mut self.budgets,
+            shutting_down: self.shutting_down,
+        };
+        self.shared_workers.on_script_ended(&pool, worker, status);
     }
 
     /// Removes all `SharedWorker` client registrations owned by document

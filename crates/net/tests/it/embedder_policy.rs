@@ -78,7 +78,7 @@ fn no_cors(url: String, trusted: TrustedParams) -> ResourceRequest {
 /// Loads `request`: why it was blocked, if it was; it loads otherwise.
 fn load(network: &NetworkContext, request: ResourceRequest) -> Option<BlockedByResponseReason> {
     let (done, answered) = unbounded();
-    network.fetch(request, move |result| {
+    crate::whole::fetch(network, request, move |result| {
         let _ = done.send(result.map(|_| ()));
     });
     match answered

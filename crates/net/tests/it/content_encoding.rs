@@ -24,7 +24,7 @@ fn server(routes: &[(&str, Route)]) -> TestServer {
 fn load(request: ResourceRequest) -> LoadResult {
     let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
     let (tx, rx) = unbounded();
-    network.fetch(request, move |result| {
+    crate::whole::fetch(&network, request, move |result| {
         let _ = tx.send(result);
     });
     rx.recv_timeout(Duration::from_secs(30))

@@ -30,9 +30,6 @@ const SNIFF_LENGTH: usize = 1024;
 pub(crate) struct Response {
     pub(crate) head: ResponseHead,
     pub(crate) body: Body,
-    /// A local scheme's: its head and its body come together, so a whole
-    /// response is timed as one.
-    pub(crate) local: bool,
 }
 
 impl Response {
@@ -41,7 +38,6 @@ impl Response {
         Self {
             head: response.head,
             body: Body::whole(response.body.into_bytes()),
-            local: false,
         }
     }
 }
@@ -218,7 +214,6 @@ pub(crate) async fn load(
     let local = |response: Result<Response, NetError>| {
         response.map(|mut response| {
             response.head.timing = Some(local_timing(start));
-            response.local = true;
             response
         })
     };
@@ -942,11 +937,7 @@ async fn respond(
         }
     };
     head.permanent_redirect_url = permanent_redirect_url;
-    Ok(Response {
-        head,
-        body,
-        local: false,
-    })
+    Ok(Response { head, body })
 }
 
 /// `raw`'s head, of type `mime`, and its body.

@@ -1210,6 +1210,51 @@ impl RendererSender {
                 response.body,
                 Some(body_pipe),
             )),
+            RendererMsg::DedicatedWorkerScript {
+                request_id,
+                worker,
+                result: Ok(response),
+                body_pipe: Some(body_pipe),
+            } => Ok(Self::collect(
+                scheduler,
+                (Some(WorkerToken::Dedicated(worker)), request_id),
+                Answer::DedicatedWorkerScript(worker),
+                Box::new(response.head),
+                response.body,
+                Some(body_pipe),
+            )),
+            RendererMsg::CreateSharedWorker(mut init) if init.body_pipe.is_some() => {
+                // Set again as the start is handed over.
+                let script = std::mem::replace(
+                    &mut init.result,
+                    Err(protocol::network::NetError::new(
+                        protocol::network::NetErrorCode::Failed,
+                        "the script is being collected",
+                    )),
+                );
+                match script {
+                    Ok(response) => {
+                        let load = (
+                            Some(WorkerToken::Shared(init.worker)),
+                            init.browser_request_id,
+                        );
+                        let pipe = init.body_pipe.take();
+                        Ok(Self::collect(
+                            scheduler,
+                            load,
+                            Answer::SharedWorker(init),
+                            Box::new(response.head),
+                            response.body,
+                            pipe,
+                        ))
+                    }
+                    // A failure has no body to collect.
+                    Err(error) => {
+                        init.result = Err(error);
+                        Err(RendererMsg::CreateSharedWorker(init))
+                    }
+                }
+            }
             msg => Err(msg),
         };
         let msg = match started {
@@ -1580,6 +1625,33 @@ impl RendererReceiver {
         out
     }
 
+    /// What the browser sends worker `token` is kept for its thread from
+    /// now on ([`drain_worker_messages_for_testing`](Self::drain_worker_messages_for_testing)
+    /// takes it), for tests that stand in for a renderer: else it is
+    /// dropped, as for a worker that is no more.
+    pub fn add_worker_for_testing(&self, token: WorkerToken) {
+        self.scheduler.add_worker_route(
+            token,
+            Arc::new(crate::worker_thread::WorkerScheduler::default()),
+        );
+    }
+
+    /// Drains what the browser has sent worker `token`
+    /// ([`add_worker_for_testing`](Self::add_worker_for_testing)'s) without
+    /// blocking, for tests that stand in for a renderer.
+    pub fn drain_worker_messages_for_testing(&self, token: WorkerToken) -> Vec<RendererMsg> {
+        let Some(tasks) = self.scheduler.lock_routes().get(&token).cloned() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Some(task) = tasks.try_next(|_| true) {
+            if let crate::worker_thread::WorkerTask::Browser(msg) = task {
+                out.push(*msg);
+            }
+        }
+        out
+    }
+
     /// Takes the browser's answers to calls no thread has waited for,
     /// without blocking, for tests that stand in for a renderer.
     pub fn take_replies_for_testing(&self) -> Vec<RendererMsg> {
@@ -1706,6 +1778,167 @@ mod tests {
             "{replies:?}"
         );
         assert!(receiver.drain_browser_messages_for_testing().is_empty());
+    }
+
+    /// A dedicated worker's script that comes by its pipe is collected
+    /// before the worker's thread is handed it, whole, once; nothing goes
+    /// to the main thread.
+    #[test]
+    fn a_workers_script_is_handed_to_its_thread_once_whole() {
+        let (to_main, _to_compositor, receiver) = crate::channel();
+        let worker = DedicatedWorkerToken([42; 16]);
+        let token = WorkerToken::Dedicated(worker);
+        receiver.add_worker_for_testing(token);
+        let (mut producer, consumer) = ipc::data_pipe::create(64);
+        let head = crate::body_collector::tests::head(&[]);
+        to_main
+            .send(
+                None,
+                RendererMsg::DedicatedWorkerScript {
+                    request_id: 1,
+                    worker,
+                    result: Ok(protocol::network::ResourceResponse {
+                        head: *head,
+                        encoded_body_length: 0,
+                        body: protocol::BigBuffer::default(),
+                    }),
+                    body_pipe: Some(consumer),
+                },
+            )
+            .unwrap();
+        producer
+            .try_write(bytes::Bytes::from_static(b"ab"))
+            .unwrap();
+        drop(producer);
+        assert!(receiver.drain_worker_messages_for_testing(token).is_empty());
+        to_main
+            .send(
+                None,
+                RendererMsg::ResourceComplete {
+                    request_id: 1,
+                    worker: Some(token),
+                    status: protocol::network::CompletionStatus {
+                        error: None,
+                        encoded_body_length: 2,
+                        completion_time: ipc::TimeTicks::now(),
+                    },
+                },
+            )
+            .unwrap();
+        let got = receiver.drain_worker_messages_for_testing(token);
+        assert!(
+            matches!(
+                got.as_slice(),
+                [RendererMsg::DedicatedWorkerScript {
+                    request_id: 1,
+                    result: Ok(response),
+                    body_pipe: None,
+                    ..
+                }] if &*response.body == b"ab"
+            ),
+            "{got:?}"
+        );
+        assert!(receiver.drain_browser_messages_for_testing().is_empty());
+    }
+
+    /// A shared worker's start whose script comes by its pipe is handed to
+    /// the main thread once its script is whole; one that comes whole, or
+    /// failed, at once. One ended before is never handed over: only the
+    /// end of the worker comes, and the load's end, after, goes nowhere.
+    #[test]
+    fn a_shared_workers_start_is_handed_over_with_its_script() {
+        use crate::body_collector::tests::shared_worker_start;
+        use protocol::SharedWorkerToken;
+
+        let end = |request_id, worker| RendererMsg::ResourceComplete {
+            request_id,
+            worker: Some(WorkerToken::Shared(worker)),
+            status: protocol::network::CompletionStatus {
+                error: None,
+                encoded_body_length: 2,
+                completion_time: ipc::TimeTicks::now(),
+            },
+        };
+        let (to_main, _to_compositor, receiver) = crate::channel();
+        let main = || -> Vec<RendererMsg> {
+            receiver
+                .drain_browser_messages_for_testing()
+                .into_iter()
+                .map(|(_, msg)| msg)
+                .collect()
+        };
+
+        let worker = SharedWorkerToken([6; 16]);
+        let (mut producer, consumer) = ipc::data_pipe::create(64);
+        let start = shared_worker_start(worker, 3, Some(consumer));
+        to_main
+            .send(None, RendererMsg::CreateSharedWorker(Box::new(start)))
+            .unwrap();
+        producer
+            .try_write(bytes::Bytes::from_static(b"ab"))
+            .unwrap();
+        drop(producer);
+        assert!(main().is_empty());
+        to_main.send(None, end(3, worker)).unwrap();
+        let got = main();
+        let [RendererMsg::CreateSharedWorker(init)] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        assert_eq!((init.worker, init.browser_request_id), (worker, 3));
+        assert!(init.body_pipe.is_none());
+        assert_eq!(&*init.result.as_ref().unwrap().body, b"ab");
+
+        let whole = shared_worker_start(SharedWorkerToken([7; 16]), 4, None);
+        let (_producer, consumer) = ipc::data_pipe::create(64);
+        let mut failed = shared_worker_start(SharedWorkerToken([8; 16]), 5, Some(consumer));
+        failed.result = Err(protocol::network::NetError::new(
+            protocol::network::NetErrorCode::ConnectionReset,
+            "reset",
+        ));
+        for start in [whole, failed] {
+            to_main
+                .send(None, RendererMsg::CreateSharedWorker(Box::new(start)))
+                .unwrap();
+        }
+        let got = main();
+        let [
+            RendererMsg::CreateSharedWorker(whole),
+            RendererMsg::CreateSharedWorker(failed),
+        ] = got.as_slice()
+        else {
+            panic!("{got:?}");
+        };
+        assert!(whole.result.is_ok());
+        assert!(failed.result.is_err());
+
+        let ended = SharedWorkerToken([9; 16]);
+        let (mut producer, consumer) = ipc::data_pipe::create(64);
+        to_main
+            .send(
+                None,
+                RendererMsg::CreateSharedWorker(Box::new(shared_worker_start(
+                    ended,
+                    6,
+                    Some(consumer),
+                ))),
+            )
+            .unwrap();
+        to_main
+            .send(None, RendererMsg::TerminateSharedWorker { worker: ended })
+            .unwrap();
+        assert_eq!(
+            producer.try_write(bytes::Bytes::from_static(b"ab")),
+            Err(ipc::data_pipe::TryWriteError::Closed)
+        );
+        to_main.send(None, end(6, ended)).unwrap();
+        let got = main();
+        assert!(
+            matches!(
+                got.as_slice(),
+                [RendererMsg::TerminateSharedWorker { worker }] if *worker == ended
+            ),
+            "{got:?}"
+        );
     }
 
     /// The renderer ending, as it is told to or as its main thread goes,

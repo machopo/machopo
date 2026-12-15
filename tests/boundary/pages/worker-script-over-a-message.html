@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<title>Worker scripts larger than a message</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const url = () => '/big?mib=200&js&n=' + Math.random();
+  const worker = new Worker(url());
+  await expect('a dedicated worker whose script is 200 MiB runs it',
+               message(worker).then(event => event.data), 'ran', 30);
+  const shared = new SharedWorker(url());
+  await expect('a shared worker whose script is 200 MiB runs it',
+               message(shared.port).then(event => event.data), 'ran', 30);
+  done();
+})();
+</script>

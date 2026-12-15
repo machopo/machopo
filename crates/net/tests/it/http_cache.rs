@@ -52,7 +52,7 @@ fn with_header(mut request: ResourceRequest, name: &str, value: &str) -> Resourc
 
 fn load(network: &NetworkContext, request: ResourceRequest) -> LoadResult {
     let (tx, rx) = unbounded();
-    network.fetch(request, move |result| {
+    crate::whole::fetch(network, request, move |result| {
         let _ = tx.send(result);
     });
     rx.recv_timeout(Duration::from_secs(30))
@@ -527,7 +527,7 @@ fn loads_at_once_for_one_key_reach_the_server_once() {
     let (tx, rx) = unbounded();
     for _ in 0..3 {
         let tx = tx.clone();
-        network.fetch(image(&server.url("/slow")), move |result| {
+        crate::whole::fetch(&network, image(&server.url("/slow")), move |result| {
             let _ = tx.send(result);
         });
     }
@@ -790,7 +790,7 @@ fn clearing_drops_what_is_stored_and_what_is_being_stored() {
     assert_eq!(hits(&server, "/i"), 2);
     // Cleared while its body comes: not kept.
     let (tx, rx) = unbounded();
-    network.fetch(image(&server.url("/slow")), move |result| {
+    crate::whole::fetch(&network, image(&server.url("/slow")), move |result| {
         let _ = tx.send(result);
     });
     std::thread::sleep(Duration::from_millis(100));
@@ -889,7 +889,7 @@ fn clearing_a_cache_on_disk_clears_the_disk() {
     assert_eq!(hits(&server, "/i"), 2);
     // Cleared while its body comes: not kept, now or after.
     let (tx, rx) = unbounded();
-    network.fetch(image(&server.url("/slow")), move |result| {
+    crate::whole::fetch(&network, image(&server.url("/slow")), move |result| {
         let _ = tx.send(result);
     });
     std::thread::sleep(Duration::from_millis(100));
@@ -941,7 +941,7 @@ fn a_load_cut_short_leaves_nothing_on_disk() {
     let dir = scratch("cut-short");
     let network = on_disk(&dir, 0);
     // The browser goes while the body comes.
-    network.fetch(image(&server.url("/i")), |_| {});
+    crate::whole::fetch(&network, image(&server.url("/i")), |_| {});
     std::thread::sleep(Duration::from_millis(200));
     drop(network);
     let network = on_disk(&dir, 0);

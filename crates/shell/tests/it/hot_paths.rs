@@ -732,10 +732,11 @@ fn a_font_familys_first_use() {
 }
 
 /// A dedicated worker that imports a script of 1 KiB as it starts: the
-/// browser fetches the worker's script, which the worker's thread takes;
-/// the import is a load the worker's thread waits for, its body collected
-/// by the renderer's IO thread as a page's script's, and the answer taken
-/// as it waits (not a task).
+/// browser fetches the worker's script, its head and body's pipe, then its
+/// end, which the renderer's IO thread collects and the worker's thread
+/// takes whole; the import is a load the worker's thread waits for, its
+/// body collected by the renderer's IO thread as a page's script's, and
+/// the answer taken as it waits (not a task).
 #[test]
 fn a_workers_imported_script() {
     let routes = [
@@ -762,12 +763,12 @@ fn a_workers_imported_script() {
             "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
             "1 Receive RendererMsg::DedicatedWorkerScript [Chrome_ChildIOThread]",
             "1 Receive RendererMsg::DedicatedWorkerScript [DedicatedWorker thread]",
-            "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOThread]",
+            "2 Receive RendererMsg::ResourceComplete [Chrome_ChildIOThread]",
             "1 Receive RendererMsg::ResourceResponseHead [Chrome_ChildIOThread]",
             "1 Send RendererHostMsg::DedicatedWorkerCreated [CrRendererMain]",
             "1 Send RendererHostMsg::FetchResource [DedicatedWorker thread]",
             "1 Send RendererMsg::DedicatedWorkerScript [NetworkService]",
-            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "2 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
             "1 SyncCall [DedicatedWorker thread]",
             "1 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
@@ -785,7 +786,7 @@ fn a_workers_imported_script() {
             "1 Send RendererHostMsg::DedicatedWorkerCreated [CrRendererMain]",
             "1 Send RendererHostMsg::FetchResource [DedicatedWorker thread]",
             "1 Send RendererMsg::DedicatedWorkerScript [NetworkService]",
-            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "2 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
             "1 SyncCall [DedicatedWorker thread]",
         ]
