@@ -33,7 +33,7 @@ fn eval(engine: &mut V8Engine, frame: FrameId, expr: &str) -> String {
 
 fn replication(name: &str, _host: &str) -> FrameReplicationState {
     FrameReplicationState {
-        name: name.to_owned(),
+        name: dom_api::bounded_frame_name(name),
     }
 }
 

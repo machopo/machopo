@@ -711,7 +711,7 @@ struct NewWindowAsked<'a> {
     request_id: u64,
     opener: LocalFrameToken,
     url: &'a str,
-    name: &'a str,
+    name: &'a protocol::BoundedFrameName,
     user_gesture: bool,
     noopener: bool,
     noreferrer: bool,
@@ -1128,7 +1128,7 @@ pub struct NewWindowParams {
     /// initial `about:blank`).
     pub url: String,
     /// Its name (`window.name`): empty for none.
-    pub name: String,
+    pub name: protocol::BoundedFrameName,
     /// It opens in a browsing context group of its own, with no opener,
     /// its navigation the browser's (`opener_suppressed`): a new tab as a
     /// link's (`open_url_params`), not one in the opener's renderer.
@@ -2868,7 +2868,6 @@ impl WebContents {
                     } else {
                         asked.referrer_policy
                     },
-                    asked.post_data,
                 );
                 return;
             }
@@ -2908,9 +2907,9 @@ impl WebContents {
             opener_renderer: renderer,
             url,
             name: if suppressed {
-                String::new()
+                protocol::BoundedFrameName::new()
             } else {
-                asked.name.to_owned()
+                asked.name.clone()
             },
             noopener,
             initiator: origin,
@@ -2923,10 +2922,6 @@ impl WebContents {
         });
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "stores the validated opener state needed to later open a blocked popup"
-    )]
     fn record_blocked_popup(
         &mut self,
         asked_url: &str,
@@ -2935,7 +2930,6 @@ impl WebContents {
         policy_container: net::policy_container::PolicyContainer,
         referrer: Option<String>,
         referrer_policy: protocol::network::ReferrerPolicy,
-        post_data: Option<&protocol::network::PostData>,
     ) {
         self.blocked_popup_total = self.blocked_popup_total.saturating_add(1);
         if self.blocked_popups.len() >= MAX_BLOCKED_POPUPS {
@@ -2943,13 +2937,15 @@ impl WebContents {
         }
         // Validate before storing so the popup blocker UI never displays or
         // later opens a URL a page may not navigate to (matching `noopener`).
-        let (url, post_data) = if asked_url.is_empty() {
-            ("about:blank".to_owned(), None)
+        // Blocked popups never retain POST bodies (which can be up to 64 MiB
+        // and hold blob leases): if the user later opens one, it opens as GET.
+        let url = if asked_url.is_empty() {
+            "about:blank".to_owned()
         } else if let Err(why) = self.page_may_navigate_to(asked_url, true, initiator.local) {
             tracing::warn!(url = asked_url, why, "a page's blocked popup goes nowhere");
-            ("about:blank".to_owned(), None)
+            "about:blank".to_owned()
         } else {
-            (asked_url.to_owned(), post_data.cloned())
+            asked_url.to_owned()
         };
         // Cap `display_url` at 4,096 UTF-16 code units so the popup blocker
         // bubble never shapes multi-megabyte URLs while keeping the full
@@ -2967,7 +2963,7 @@ impl WebContents {
                 has_user_activation: true,
                 referrer,
                 referrer_policy,
-                post_data,
+                post_data: None,
             },
         });
     }
@@ -4572,7 +4568,8 @@ impl WebContents {
         // the new browsing instance never receives the previous group's name
         // (HTML `#resetBCName`).
         if swap.is_some_and(BrowsingInstanceSwap::clears_name) {
-            self.frame_tree.set_name(root, String::new());
+            self.frame_tree
+                .set_name(root, protocol::BoundedFrameName::new());
         }
         if needs_swap {
             if let Some(swap) = swap {
@@ -5272,8 +5269,12 @@ impl WebContents {
             self.controller.did_stop(navigation_id);
             return None;
         }
-        if let Some(name) = self.frame_tree.name(frame).filter(|n| !n.is_empty()) {
-            params.set_frame_name(name.to_owned());
+        if let Some(name) = self
+            .frame_tree
+            .bounded_name(frame)
+            .filter(|n| !n.is_empty())
+        {
+            params.set_frame_name(name.clone());
         }
         params.forget_begin_id();
         Some((target_instance, handle, local_root))
@@ -5542,9 +5543,9 @@ impl WebContents {
             )?
         };
         if frame == self.frame_tree.root()
-            && let Some(name) = self.frame_tree.name(frame)
+            && let Some(name) = self.frame_tree.bounded_name(frame)
         {
-            params.set_frame_name(name.to_owned());
+            params.set_frame_name(name.clone());
         }
         let local = origin.local;
         if frame == self.frame_tree.root() {
@@ -9886,6 +9887,13 @@ impl WebContents {
                 }
             }
             RendererHostMsg::DidChangeSrcDoc { frame, srcdoc } => {
+                let Ok(srcdoc) = std::str::from_utf8(srcdoc.as_ref()) else {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::InvalidSrcdoc,
+                    );
+                };
                 let node = match self.frame_tree.resolve_owner_child_token(
                     renderer,
                     *frame,
@@ -11228,7 +11236,7 @@ mod tests {
                 root_renderer,
                 root_token,
                 local_frame_token(),
-                "one",
+                &protocol::bounded_frame_name("one"),
                 false,
                 SandboxFlags::NONE,
                 &protocol::permissions_policy::WireContainerPolicy::empty(),
@@ -11265,7 +11273,7 @@ mod tests {
                 root_renderer,
                 root_token,
                 local_frame_token(),
-                "two",
+                &protocol::bounded_frame_name("two"),
                 false,
                 SandboxFlags::NONE,
                 &protocol::permissions_policy::WireContainerPolicy::empty(),
@@ -11363,7 +11371,7 @@ mod tests {
                 r_parent,
                 parent_host.local_token,
                 local_frame_token(),
-                "child",
+                &protocol::bounded_frame_name("child"),
                 false,
                 SandboxFlags::NONE,
                 &protocol::permissions_policy::WireContainerPolicy::empty(),
@@ -11834,7 +11842,7 @@ mod tests {
                 renderer,
                 root,
                 local_frame_token(),
-                "child",
+                &protocol::bounded_frame_name("child"),
                 false,
                 SandboxFlags::NONE,
                 &protocol::permissions_policy::WireContainerPolicy::empty(),
@@ -12014,7 +12022,7 @@ mod tests {
                 r_parent,
                 parent_host.local_token,
                 local_frame_token(),
-                "child",
+                &protocol::bounded_frame_name("child"),
                 false,
                 SandboxFlags::NONE,
                 &protocol::permissions_policy::WireContainerPolicy::empty(),
@@ -12287,7 +12295,7 @@ mod tests {
                 r_parent,
                 root_token,
                 local_frame_token(),
-                "child",
+                &protocol::bounded_frame_name("child"),
                 false,
                 SandboxFlags::NONE,
                 &protocol::permissions_policy::WireContainerPolicy::empty(),
@@ -12775,12 +12783,19 @@ mod tests {
         let seen_names = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_cb = Arc::clone(&seen_names);
         let _guard = CreateLocalRootObserverGuard::install(move |init| {
-            seen_cb.lock().unwrap().push(init.replication.name.clone());
+            seen_cb
+                .lock()
+                .unwrap()
+                .push(init.replication.name.as_str().to_owned());
         });
 
         // 1. Same-BrowsingInstance cross-site swap (renderer-initiated, no COOP)
         //    preserves `window.name` in `CreateLocalRoot`.
-        assert!(contents.frame_tree.set_name(root, "carry-me".to_owned()));
+        assert!(
+            contents
+                .frame_tree
+                .set_name(root, protocol::bounded_frame_name("carry-me"))
+        );
         let doc_b = CommittedDocument::page("https://b.example/".to_owned(), "<p>b</p>".to_owned());
         let mut params_same_bi = test_commit_params();
         assert!(contents.prepare_main_frame_commit(
@@ -12824,7 +12839,11 @@ mod tests {
         // 3. COOP swap (`BrowsingInstanceSwap::OpenerPolicy`) also clears
         //    `window.name` BEFORE `CreateLocalRoot` is sent.
         seen_names.lock().unwrap().clear();
-        assert!(contents.frame_tree.set_name(root, "coop-secret".to_owned()));
+        assert!(
+            contents
+                .frame_tree
+                .set_name(root, protocol::bounded_frame_name("coop-secret"))
+        );
         let mut params_coop = test_commit_params();
         params_coop.set_opener_policy_swap(true);
         assert!(contents.prepare_main_frame_commit(

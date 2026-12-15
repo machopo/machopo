@@ -300,7 +300,7 @@ impl FrameLayout for RecordingLayout {
 
 fn replication(name: &str, _host: &str, _sandbox: SandboxFlags) -> FrameReplicationState {
     FrameReplicationState {
-        name: name.to_owned(),
+        name: dom_api::bounded_frame_name(name),
     }
 }
 
@@ -1158,7 +1158,7 @@ fn a_local_root_in_the_main_proxys_place_is_the_main_frame() {
     // frame.
     let back = RemoteFrameToken([0x33; 16]);
     let mut init = proxy(page, back, None, true);
-    init.replication.name = "returned".to_owned();
+    init.replication.name = dom_api::bounded_frame_name("returned");
     engine
         .local_root(root)
         .unwrap()

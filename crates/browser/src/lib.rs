@@ -69,7 +69,7 @@ mod websocket;
 pub use bad_message::{BadMessageGuard, BadMessageReason};
 pub use content_settings::ContentSettings;
 pub use dom_storage::{CommitOptions, DomStorageContext, OpenAnswer, ToRenderer};
-pub use frame_tree::{FrameTree, FrameTreeNodeId};
+pub use frame_tree::{FrameTree, FrameTreeNodeId, MAX_TAB_SRCDOC_BYTES};
 pub use gpu_memory::{shared_image_limits, tile_memory_limit};
 pub use hang_monitor::{HangTimeouts, Overdue};
 pub use navigation_controller::{

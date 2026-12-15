@@ -298,9 +298,49 @@ struct LocalStorage {
     rates: HashMap<String, CommitRate>,
 }
 
+/// Pending SQLite mutations for one `localStorage` area, coalesced by key
+/// (matching Chromium's `StorageAreaImpl::CommitBatch`).
 struct Batch {
-    changes: Vec<StorageChange>,
+    /// Whether a `Clear` occurred before the current `changed_values` map;
+    /// `commit` deletes all stored rows for this storage key first.
+    clear_all_first: bool,
+    /// Final pending state per key: `Some(value)` to upsert, `None` to delete.
+    changed_values: BTreeMap<String, Option<String>>,
     due: Instant,
+}
+
+impl Batch {
+    fn apply(&mut self, change: &StorageChange) {
+        match change {
+            StorageChange::Set { key, value } => {
+                self.changed_values
+                    .insert(key.as_str().to_owned(), Some(value.as_str().to_owned()));
+            }
+            StorageChange::Remove { key } => {
+                if self.clear_all_first {
+                    self.changed_values.remove(key.as_str());
+                } else {
+                    self.changed_values.insert(key.as_str().to_owned(), None);
+                }
+            }
+            StorageChange::Clear => {
+                self.clear_all_first = true;
+                self.changed_values.clear();
+            }
+        }
+    }
+
+    /// Net bytes written when this batch commits, used to update the area's
+    /// write rate limiter.
+    fn commit_bytes(&self) -> usize {
+        self.changed_values
+            .iter()
+            .map(|(key, value)| match value {
+                Some(value) => storage_quota_for(key, value),
+                None => storage_quota_for(key, ""),
+            })
+            .fold(0, usize::saturating_add)
+    }
 }
 
 /// An area's commits and the bytes they wrote since its first change
@@ -556,7 +596,9 @@ impl LocalStorage {
             StorageChange::Set { key, value } => {
                 if !items.fits(key, value) {
                     // The renderer's copy goes back to the browser's.
-                    let value = items.items.get(key).cloned();
+                    let value = items.items.get(key.as_str()).and_then(|existing| {
+                        protocol::BoundedStorageString::try_new(existing).ok()
+                    });
                     if let Some(areas) = self.renderers.get(&renderer) {
                         (areas.to_renderer)(RendererMsg::StorageAreaChangeFailed {
                             area,
@@ -567,7 +609,7 @@ impl LocalStorage {
                     return;
                 }
                 let old = items.insert(key, value);
-                let changed = old.as_ref() != Some(value);
+                let changed = old.as_deref() != Some(value.as_str());
                 (old, changed)
             }
             StorageChange::Remove { key } => {
@@ -586,7 +628,10 @@ impl LocalStorage {
             // documents are all in it.
             return;
         }
-        self.write(&place, &change);
+        if changed {
+            self.write(&place, &change);
+        }
+        let old_value = old_value.and_then(|old| protocol::BoundedStorageString::try_new(old).ok());
         // Every renderer with the area, the one that made the change too
         // (its `Storage` told, to skip): each fires `storage` at its
         // documents of the area (`StorageAreaObserver`).
@@ -664,15 +709,16 @@ impl LocalStorage {
         })
     }
 
-    /// `change` of a `localStorage` area kept on disk, in its area's batch,
-    /// which is due once its delay has passed from the first change in it.
+    /// `change` of a `localStorage` area kept on disk, coalesced into its
+    /// area's batch, which is due once its delay has passed from the first
+    /// change in it.
     fn write(&mut self, place: &AreaKey, change: &StorageChange) {
         let Some(serialized) = place.key.serialize() else {
             return;
         };
         let now = Instant::now();
-        if !self.batches.contains_key(&serialized) {
-            let rate = self.rates.entry(serialized.clone()).or_insert(CommitRate {
+        let batch = self.batches.entry(serialized.clone()).or_insert_with(|| {
+            let rate = self.rates.entry(serialized).or_insert(CommitRate {
                 start: now,
                 commits: 0,
                 bytes: 0,
@@ -682,21 +728,17 @@ impl LocalStorage {
                 rate,
                 now.saturating_duration_since(rate.start),
             );
-            self.batches.insert(
-                serialized.clone(),
-                Batch {
-                    changes: Vec::new(),
-                    // A wait too long to count: an hour (or none).
-                    due: now
-                        .checked_add(delay)
-                        .or_else(|| now.checked_add(Duration::from_secs(3600)))
-                        .unwrap_or(now),
-                },
-            );
-        }
-        if let Some(batch) = self.batches.get_mut(&serialized) {
-            batch.changes.push(change.clone());
-        }
+            Batch {
+                clear_all_first: false,
+                changed_values: BTreeMap::new(),
+                // A wait too long to count: an hour (or none).
+                due: now
+                    .checked_add(delay)
+                    .or_else(|| now.checked_add(Duration::from_secs(3600)))
+                    .unwrap_or(now),
+            }
+        });
+        batch.apply(change);
     }
 
     /// The batch of the area written as `serialized`, written in one
@@ -705,15 +747,7 @@ impl LocalStorage {
         let Some(batch) = self.batches.remove(serialized) else {
             return;
         };
-        let bytes = batch
-            .changes
-            .iter()
-            .map(|change| match change {
-                StorageChange::Set { key, value } => storage_quota_for(key, value),
-                StorageChange::Remove { key } => storage_quota_for(key, ""),
-                StorageChange::Clear => 0,
-            })
-            .fold(0, usize::saturating_add);
+        let bytes = batch.commit_bytes();
         if let Some(rate) = self.rates.get_mut(serialized) {
             rate.commits = rate.commits.saturating_add(1);
             rate.bytes = rate
@@ -722,19 +756,21 @@ impl LocalStorage {
         }
         let connection = self.database().connection();
         let written = connection.transaction().and_then(|transaction| {
-            for change in &batch.changes {
-                match change {
-                    StorageChange::Set { key, value } => transaction.execute(
+            if batch.clear_all_first {
+                transaction.execute(
+                    "DELETE FROM items WHERE storage_key = ?1",
+                    params![serialized],
+                )?;
+            }
+            for (key, value) in &batch.changed_values {
+                match value {
+                    Some(value) => transaction.execute(
                         "INSERT OR REPLACE INTO items (storage_key, key, value) VALUES (?1, ?2, ?3)",
                         params![serialized, key, value],
                     ),
-                    StorageChange::Remove { key } => transaction.execute(
+                    None => transaction.execute(
                         "DELETE FROM items WHERE storage_key = ?1 AND key = ?2",
                         params![serialized, key],
-                    ),
-                    StorageChange::Clear => transaction.execute(
-                        "DELETE FROM items WHERE storage_key = ?1",
-                        params![serialized],
                     ),
                 }?;
             }
@@ -839,6 +875,120 @@ mod tests {
         assert_eq!(
             commit_delay(&unlimited, &rate(1000, 1 << 30), secs(0)),
             Duration::ZERO
+        );
+    }
+
+    /// Pending SQLite writes coalesce by key (retaining only the latest value
+    /// per key and billing `CommitRate::bytes` once per coalesced entry),
+    /// unchanged writes skip queuing a batch, `Remove` without a prior `Clear`
+    /// keeps a delete tombstone for on-disk rows, and `Clear` drops prior
+    /// entries and causes subsequent `Remove`s to elide per-key deletes.
+    #[test]
+    fn batch_coalesces_by_key_tracks_clear_and_skips_unchanged_writes() {
+        let mut storage = LocalStorage::new(Profile::in_memory(), CommitOptions::default());
+        let key = StorageKey::first_party(
+            &url::Url::parse("https://coalesce.example/")
+                .unwrap()
+                .origin(),
+        );
+        let serialized = key.serialize().unwrap();
+        let place = AreaKey {
+            namespace: None,
+            key: key.clone(),
+        };
+        let to_renderer: ToRenderer = Arc::new(|_| {});
+        let area = storage
+            .open(1, to_renderer, place.clone())
+            .expect("area opens")
+            .area;
+        let url = BoundedUrl::try_new("https://coalesce.example/").unwrap();
+        let set = |k: &str, v: &str| StorageChange::Set {
+            key: protocol::BoundedStorageString::try_new(k).unwrap(),
+            value: protocol::BoundedStorageString::try_new(v).unwrap(),
+        };
+        let remove = |k: &str| StorageChange::Remove {
+            key: protocol::BoundedStorageString::try_new(k).unwrap(),
+        };
+
+        // 1. Unchanged operations on an empty area queue no batch at all.
+        storage.change(1, area, remove("missing"), 1, url.clone());
+        storage.change(1, area, StorageChange::Clear, 1, url.clone());
+        assert!(storage.batches.is_empty());
+
+        // 2. 100 overwrites of the same key coalesce to 1 entry and 1× rate.bytes.
+        for i in 0..100u32 {
+            storage.change(1, area, set("k", &format!("val-{i:03}")), 1, url.clone());
+        }
+        {
+            let batch = storage.batches.get(&serialized).expect("batch queued");
+            assert!(!batch.clear_all_first);
+            assert_eq!(batch.changed_values.len(), 1);
+            assert_eq!(
+                batch.changed_values.get("k"),
+                Some(&Some("val-099".to_owned()))
+            );
+            assert_eq!(batch.commit_bytes(), storage_quota_for("k", "val-099"));
+        }
+        storage.commit(&serialized);
+        assert!(storage.batches.is_empty());
+        assert_eq!(
+            storage.rates.get(&serialized).map(|r| (r.commits, r.bytes)),
+            Some((1, storage_quota_for("k", "val-099") as u64))
+        );
+        assert_eq!(
+            storage.read(&place),
+            BTreeMap::from([("k".to_owned(), "val-099".to_owned())])
+        );
+
+        // 3. Repeating the identical value (`changed == false`) queues no batch.
+        storage.change(1, area, set("k", "val-099"), 1, url.clone());
+        assert!(storage.batches.is_empty());
+
+        // 4. `Set` then `Remove` on a key without `Clear` keeps a `None` tombstone
+        //    so `commit` deletes the previously committed row from SQLite.
+        storage.change(1, area, set("k", "temp"), 1, url.clone());
+        storage.change(1, area, remove("k"), 1, url.clone());
+        storage.change(1, area, set("stay", "yes"), 1, url.clone());
+        {
+            let batch = storage.batches.get(&serialized).expect("batch queued");
+            assert!(!batch.clear_all_first);
+            assert_eq!(batch.changed_values.get("k"), Some(&None));
+            assert_eq!(
+                batch.changed_values.get("stay"),
+                Some(&Some("yes".to_owned()))
+            );
+            assert_eq!(
+                batch.commit_bytes(),
+                storage_quota_for("k", "") + storage_quota_for("stay", "yes")
+            );
+        }
+        storage.commit(&serialized);
+        assert_eq!(
+            storage.read(&place),
+            BTreeMap::from([("stay".to_owned(), "yes".to_owned())])
+        );
+
+        // 5. `Clear` sets `clear_all_first`, drops earlier pending values, and lets
+        //    subsequent `Remove` remove keys from `changed_values` instead of
+        //    queuing redundant per-key `DELETE`s.
+        storage.change(1, area, set("before", "gone"), 1, url.clone());
+        storage.change(1, area, StorageChange::Clear, 1, url.clone());
+        storage.change(1, area, set("ephemeral", "1"), 1, url.clone());
+        storage.change(1, area, remove("ephemeral"), 1, url.clone());
+        storage.change(1, area, set("after", "kept"), 1, url);
+        {
+            let batch = storage.batches.get(&serialized).expect("batch queued");
+            assert!(batch.clear_all_first);
+            assert_eq!(batch.changed_values.len(), 1);
+            assert_eq!(
+                batch.changed_values.get("after"),
+                Some(&Some("kept".to_owned()))
+            );
+        }
+        storage.commit(&serialized);
+        assert_eq!(
+            storage.read(&place),
+            BTreeMap::from([("after".to_owned(), "kept".to_owned())])
         );
     }
 }

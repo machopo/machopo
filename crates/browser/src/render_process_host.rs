@@ -2684,7 +2684,7 @@ pub(crate) struct CommitParams {
     script_engine: ScriptEngineKind,
     /// The main frame's browsing context's name (`window.name`), for its new
     /// window in a renderer that may not know it.
-    frame_name: Option<String>,
+    frame_name: Option<protocol::BoundedFrameName>,
     /// The browser started it (the address bar, automation: Chromium's
     /// browser-initiated navigations), not a page.
     browser_initiated: bool,
@@ -2912,7 +2912,7 @@ impl CommitParams {
     }
 
     /// The main frame's document: its browsing context is named `name`.
-    pub(crate) fn set_frame_name(&mut self, name: String) {
+    pub(crate) fn set_frame_name(&mut self, name: protocol::BoundedFrameName) {
         self.frame_name = Some(name);
     }
 
@@ -6999,7 +6999,7 @@ pub(crate) mod tests {
                     request_id,
                 },
                 &a_example_partition(),
-                ResourceRequest::new(url.clone(), RequestDestination::Script),
+                ResourceRequest::try_new(url.clone(), RequestDestination::Script).unwrap(),
                 net::LoadOptions::default(),
             );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -7076,7 +7076,7 @@ pub(crate) mod tests {
             host.fetch(
                 LoadKey::SyncResource(request_id),
                 &a_example_partition(),
-                ResourceRequest::new(url.clone(), RequestDestination::Empty),
+                ResourceRequest::try_new(url.clone(), RequestDestination::Empty).unwrap(),
                 net::LoadOptions::default(),
             );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -7178,7 +7178,7 @@ pub(crate) mod tests {
                 &host.to_renderer,
                 &host.loads,
                 LoadKey::WorkerScript { worker, request_id },
-                ResourceRequest::new(url.clone(), RequestDestination::Worker),
+                ResourceRequest::try_new(url.clone(), RequestDestination::Worker).unwrap(),
                 net::LoadOptions::default(),
                 Some(check),
             );
@@ -7285,7 +7285,7 @@ pub(crate) mod tests {
         host.on_message(routed(RendererHostMsg::RegisterBlobUrl {
             worker: None,
             loader: 1,
-            url: url.clone(),
+            url: protocol::BoundedUrl::try_new(url.clone()).unwrap(),
             mime_type: "text/javascript".to_owned(),
             data: BlobUrlData::Blob {
                 id: WireBlobId::Client(client_id),
@@ -7321,7 +7321,8 @@ pub(crate) mod tests {
             (3, blob_url_of(&host, "body", b"body"), true),
             (4, "blob:https://a.example/none".to_owned(), false),
         ] {
-            let mut request = ResourceRequest::new(url.clone(), RequestDestination::Empty);
+            let mut request =
+                ResourceRequest::try_new(url.clone(), RequestDestination::Empty).unwrap();
             request.stream_response = true;
             host.fetch(
                 LoadKey::Resource {

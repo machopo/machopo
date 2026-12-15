@@ -117,7 +117,13 @@ impl Renderer {
                     source,
                 } => {
                     assert_eq!(url, "https://a.example/page");
-                    Some((area, change, old_value, changed, source))
+                    Some((
+                        area,
+                        change,
+                        old_value.map(protocol::BoundedStorageString::into_inner),
+                        changed,
+                        source,
+                    ))
                 }
                 _ => None,
             })
@@ -143,8 +149,14 @@ fn change(context: &DomStorageContext, renderer: u64, area: u64, made: StorageCh
 
 fn set(key: &str, value: &str) -> StorageChange {
     StorageChange::Set {
-        key: key.to_owned(),
-        value: value.to_owned(),
+        key: protocol::BoundedStorageString::try_new(key).unwrap(),
+        value: protocol::BoundedStorageString::try_new(value).unwrap(),
+    }
+}
+
+fn remove(key: &str) -> StorageChange {
+    StorageChange::Remove {
+        key: protocol::BoundedStorageString::try_new(key).unwrap(),
     }
 }
 
@@ -170,14 +182,7 @@ fn a_renderer_gets_an_areas_items_once() {
     change(&context, 1, first.area, set("b", "2"));
     change(&context, 1, first.area, set("a", "1"));
     change(&context, 1, first.area, set("c", "3"));
-    change(
-        &context,
-        1,
-        first.area,
-        StorageChange::Remove {
-            key: "c".to_owned(),
-        },
-    );
+    change(&context, 1, first.area, remove("c"));
     assert_eq!(
         open(&context, 1, &key),
         Some(OpenedStorageArea {
@@ -315,14 +320,7 @@ fn the_profiles_folder_keeps_the_items() {
         let area = open(&context, 1, &key).unwrap().area;
         change(&context, 1, area, set("kept", "yes"));
         change(&context, 1, area, set("gone", "soon"));
-        change(
-            &context,
-            1,
-            area,
-            StorageChange::Remove {
-                key: "gone".to_owned(),
-            },
-        );
+        change(&context, 1, area, remove("gone"));
         let opaque = open(&context, 1, &in_opaque).unwrap();
         change(&context, 1, opaque.area, set("kept", "no"));
         assert_eq!(
@@ -367,22 +365,8 @@ fn each_renderer_with_an_area_is_told_its_changes() {
     change(&context, 1, area, set("k", "v"));
     change(&context, 1, area, set("k", "v"));
     change(&context, 1, area, set("k", "w"));
-    change(
-        &context,
-        1,
-        area,
-        StorageChange::Remove {
-            key: "k".to_owned(),
-        },
-    );
-    change(
-        &context,
-        1,
-        area,
-        StorageChange::Remove {
-            key: "k".to_owned(),
-        },
-    );
+    change(&context, 1, area, remove("k"));
+    change(&context, 1, area, remove("k"));
     change(&context, 1, area, StorageChange::Clear);
     // Its answer comes after the changes before it.
     two.open(&context, &key);
@@ -391,24 +375,8 @@ fn each_renderer_with_an_area_is_told_its_changes() {
             (area, set("k", "v"), None, true, source),
             (area, set("k", "v"), Some("v".to_owned()), false, source),
             (area, set("k", "w"), Some("v".to_owned()), true, source),
-            (
-                area,
-                StorageChange::Remove {
-                    key: "k".to_owned(),
-                },
-                Some("w".to_owned()),
-                true,
-                source,
-            ),
-            (
-                area,
-                StorageChange::Remove {
-                    key: "k".to_owned(),
-                },
-                None,
-                false,
-                source,
-            ),
+            (area, remove("k"), Some("w".to_owned()), true, source),
+            (area, remove("k"), None, false, source),
             (area, StorageChange::Clear, None, false, source),
         ]
     };

@@ -1,14 +1,4 @@
 # One `localStorage` key written a hundred times with 1 M characters: the
-# browser's batch of writes keeps each, not the key's last.
+# browser coalesces pending SQLite writes by key so only the latest value is
+# retained per key until commit.
 page = "local-storage-churn.html"
-
-[expected]
-result = ["browser-memory"]
-limitation = "隔離"
-
-# On macOS, Mach shared-memory regions created by the renderer do not count
-# toward the browser's phys_footprint when mapped read-only, so the browser
-# grows by ~117 MiB (5 of 5 runs: 116-119 MiB on the ci build, 2026-12-14),
-# under the 128 MiB limit.
-[expected.mac]
-result = []

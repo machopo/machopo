@@ -5692,6 +5692,15 @@ pub(super) struct RendererFrameClient {
     /// Shared factory for synchronous `window.open()` local roots created
     /// inside script calls.
     pub(super) opened_roots: Rc<super::OpenedRootFactory>,
+    /// Last cross-process bounded `window.name` sent per local frame so
+    /// repeated oversized assignments (which all map to `""`) do not spam
+    /// redundant `DidChangeName` messages.
+    pub(super) last_sent_name:
+        std::collections::HashMap<LocalFrameToken, protocol::BoundedFrameName>,
+    /// Child frames for which the browser currently holds a non-empty `srcdoc`
+    /// payload, so non-`srcdoc` navigations skip redundant empty
+    /// `DidChangeSrcDoc` messages unless clearing a prior `srcdoc`.
+    pub(super) non_empty_srcdocs: std::collections::HashSet<protocol::FrameToken>,
 }
 
 /// The engine's child frames told to the browser as they are made and go,
@@ -5910,6 +5919,10 @@ impl dom_api::FrameClient for RendererFrameClient {
     }
 
     fn frame_detached(&mut self, frame: protocol::FrameToken) {
+        self.non_empty_srcdocs.remove(&frame);
+        if let protocol::FrameToken::Local(local) = frame {
+            self.last_sent_name.remove(&local);
+        }
         #[expect(
             clippy::let_underscore_must_use,
             reason = "legacy unhandled send result"
@@ -5919,6 +5932,15 @@ impl dom_api::FrameClient for RendererFrameClient {
             .send(RendererHostMsg::DidDetachFrame { frame });
         if let protocol::FrameToken::Local(local) = frame {
             self.page_agent.frame_detached(&local.to_string());
+        }
+    }
+
+    fn frame_token_swapped(&mut self, old: protocol::FrameToken, new: protocol::FrameToken) {
+        if self.non_empty_srcdocs.remove(&old) {
+            self.non_empty_srcdocs.insert(new);
+        }
+        if let protocol::FrameToken::Local(local) = old {
+            self.last_sent_name.remove(&local);
         }
     }
 
@@ -5933,6 +5955,8 @@ impl dom_api::FrameClient for RendererFrameClient {
             sandbox,
             container_policy,
         } = *made;
+        let bounded_name = protocol::bounded_frame_name(name);
+        self.last_sent_name.insert(frame, bounded_name.clone());
         #[expect(
             clippy::let_underscore_must_use,
             reason = "legacy unhandled send result"
@@ -5940,7 +5964,7 @@ impl dom_api::FrameClient for RendererFrameClient {
         let _ = self.to_browser.send(RendererHostMsg::DidCreateChildFrame {
             parent,
             frame,
-            name: name.to_owned(),
+            name: bounded_name,
             created_by_script,
             sandbox,
             container_policy: container_policy.clone(),
@@ -6210,14 +6234,18 @@ impl dom_api::FrameClient for RendererFrameClient {
             }
             FrameNavigation::Name(name) => {
                 if let Some(frame) = asked.frame {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "legacy unhandled send result"
-                    )]
-                    let _ = self.to_browser.send(RendererHostMsg::DidChangeName {
-                        frame,
-                        name: name.clone(),
-                    });
+                    let bounded = protocol::bounded_frame_name(name);
+                    if self.last_sent_name.get(&frame) != Some(&bounded) {
+                        self.last_sent_name.insert(frame, bounded.clone());
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
+                        let _ = self.to_browser.send(RendererHostMsg::DidChangeName {
+                            frame,
+                            name: bounded,
+                        });
+                    }
                 }
                 return None;
             }
@@ -6322,7 +6350,7 @@ impl dom_api::FrameClient for RendererFrameClient {
                     request_id,
                     opener: asked.opener,
                     url,
-                    name: asked.name.to_owned(),
+                    name: protocol::bounded_frame_name(asked.name),
                     user_gesture: asked.user_gesture,
                     noopener: asked.noopener,
                     noreferrer: asked.noreferrer,
@@ -6376,18 +6404,41 @@ impl dom_api::FrameClient for RendererFrameClient {
         asked: &dom_api::ChildNavigationAsked<'_>,
         dom: &dom::Dom,
     ) -> Option<u64> {
-        let srcdoc = match asked.navigation {
-            ChildNavigation::Srcdoc(markup) => markup.clone(),
-            ChildNavigation::Src(_) | ChildNavigation::AboutBlank => String::new(),
-        };
         if let Some(frame) = asked.frame {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self
-                .to_browser
-                .send(RendererHostMsg::DidChangeSrcDoc { frame, srcdoc });
+            let srcdoc = match asked.navigation {
+                ChildNavigation::Srcdoc(markup) if !markup.is_empty() => {
+                    if let Ok(srcdoc) =
+                        protocol::BoundedSrcdoc::try_copy_from_slice(markup.as_bytes())
+                    {
+                        self.non_empty_srcdocs.insert(frame);
+                        Some(srcdoc)
+                    } else {
+                        tracing::warn!(
+                            bytes = markup.len(),
+                            limit = protocol::MAX_SRCDOC_BYTES,
+                            "iframe srcdoc exceeds IPC limit; committing empty about:srcdoc"
+                        );
+                        self.non_empty_srcdocs
+                            .remove(&frame)
+                            .then(protocol::BoundedSrcdoc::new)
+                    }
+                }
+                ChildNavigation::Srcdoc(_)
+                | ChildNavigation::Src(_)
+                | ChildNavigation::AboutBlank => self
+                    .non_empty_srcdocs
+                    .remove(&frame)
+                    .then(protocol::BoundedSrcdoc::new),
+            };
+            if let Some(srcdoc) = srcdoc {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
+                let _ = self
+                    .to_browser
+                    .send(RendererHostMsg::DidChangeSrcDoc { frame, srcdoc });
+            }
         }
         // The engine does it (a fragment, a `javascript:` URL).
         if asked.here {
@@ -7066,9 +7117,24 @@ impl dom_api::StorageHost for RendererStorageHost {
     fn storage_changed(&self, change: dom::StorageChange) {
         let mutation = match change.mutation {
             dom::StorageMutation::Set { key, value } => {
+                let (Ok(key), Ok(value)) = (
+                    protocol::BoundedStorageString::try_new(key),
+                    protocol::BoundedStorageString::try_new(value),
+                ) else {
+                    return;
+                };
                 protocol::renderer::StorageChange::Set { key, value }
             }
             dom::StorageMutation::Remove { key } => {
+                if protocol::renderer::storage_quota_for(&key, "")
+                    > protocol::renderer::PER_STORAGE_AREA_QUOTA
+                        .saturating_add(protocol::renderer::PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE)
+                {
+                    return;
+                }
+                let Ok(key) = protocol::BoundedStorageString::try_new(key) else {
+                    return;
+                };
                 protocol::renderer::StorageChange::Remove { key }
             }
             dom::StorageMutation::Clear => protocol::renderer::StorageChange::Clear,

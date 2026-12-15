@@ -154,7 +154,7 @@ fn fullscreen_chain_generation_navigation_detach_and_hide() {
         r.send(RendererHostMsg::DidCreateChildFrame {
             parent: top.frame,
             frame: child,
-            name: String::new(),
+            name: protocol::BoundedFrameName::new(),
             created_by_script: true,
             sandbox: SandboxFlags::NONE,
             container_policy: WireContainerPolicy::empty(),

@@ -484,6 +484,50 @@ pub const MAX_TITLE_UTF8_BYTES: usize = checked_mul(MAX_TITLE_UTF16_UNITS, 3);
 /// UTF-16 code units.
 pub type BoundedTitle = BoundedString<MAX_TITLE_UTF8_BYTES>;
 
+/// Maximum UTF-8 byte length of a browsing context target name (`window.name` /
+/// `<iframe name>`) crossing the process boundary (64 KiB).
+pub const MAX_FRAME_NAME_BYTES: usize = 64 * 1024;
+
+/// Cross-process browsing context target name capped at
+/// [`MAX_FRAME_NAME_BYTES`] UTF-8 bytes.
+pub type BoundedFrameName = BoundedString<MAX_FRAME_NAME_BYTES>;
+
+/// Maximum UTF-8 byte length of an `<iframe srcdoc>` payload crossing the
+/// process boundary (16 MiB).
+pub const MAX_SRCDOC_BYTES: usize = 16 << 20;
+
+/// Cross-process `<iframe srcdoc>` markup payload capped at
+/// [`MAX_SRCDOC_BYTES`] bytes (carried via shared memory above the codec's
+/// region threshold).
+pub type BoundedSrcdoc = BoundedBigBuffer<MAX_SRCDOC_BYTES>;
+
+/// Worst-case UTF-8 byte length of a single Web Storage key or value that fits
+/// within `PER_STORAGE_AREA_QUOTA + PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE`
+/// (each UTF-16 code unit counts as 2 bytes against quota and encodes to at
+/// most 3 UTF-8 bytes).
+pub const MAX_STORAGE_ENTRY_UTF8_BYTES: usize = checked_mul(
+    checked_add(
+        crate::renderer::PER_STORAGE_AREA_QUOTA,
+        crate::renderer::PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE,
+    )
+    .div_ceil(2),
+    3,
+);
+
+const _: () = assert!(MAX_STORAGE_ENTRY_UTF8_BYTES == 15_882_240);
+
+/// Cross-process Web Storage key or value string capped at
+/// [`MAX_STORAGE_ENTRY_UTF8_BYTES`] UTF-8 bytes.
+pub type BoundedStorageString = BoundedString<MAX_STORAGE_ENTRY_UTF8_BYTES>;
+
+/// Packs a browsing context target name (`window.name` / `<iframe name>`) for
+/// IPC: names within [`MAX_FRAME_NAME_BYTES`] are sent verbatim; oversized
+/// names are replaced with `""` so distinct long names never collide on a
+/// truncated prefix.
+pub fn bounded_frame_name(name: &str) -> BoundedFrameName {
+    BoundedFrameName::try_new(name).unwrap_or_default()
+}
+
 /// Returns [`BLOCKED_URL`] as a [`BoundedUrl`].
 pub fn blocked_url() -> BoundedUrl {
     const _: () = assert!(BLOCKED_URL.len() <= MAX_URL_BYTES);
@@ -1446,5 +1490,86 @@ mod tests {
         );
         blobs.clear();
         assert!(blobs.is_empty());
+    }
+
+    #[test]
+    fn frame_name_srcdoc_and_storage_bounds_enforce_exact_limits() {
+        assert_eq!(MAX_FRAME_NAME_BYTES, 64 * 1024);
+        assert_eq!(MAX_SRCDOC_BYTES, 16 << 20);
+        assert_eq!(MAX_STORAGE_ENTRY_UTF8_BYTES, 15_882_240);
+
+        // BoundedFrameName accepts 64 KiB exact; bounded_frame_name maps +1 to "".
+        let at_name = "n".repeat(MAX_FRAME_NAME_BYTES);
+        assert_eq!(bounded_frame_name(&at_name).as_str(), at_name);
+        let over_name = "n".repeat(MAX_FRAME_NAME_BYTES + 1);
+        assert_eq!(bounded_frame_name(&over_name).as_str(), "");
+        assert_eq!(
+            BoundedFrameName::try_new(over_name.clone()).unwrap_err(),
+            TooLong {
+                len: MAX_FRAME_NAME_BYTES + 1,
+                max: MAX_FRAME_NAME_BYTES,
+            }
+        );
+        let mut over_name_wire = Vec::new();
+        ipc::codec::encode(&over_name, &mut ipc::codec::NoRegions, &mut over_name_wire).unwrap();
+        assert!(
+            ipc::codec::decode::<BoundedFrameName>(&over_name_wire, &mut ipc::codec::NoRegions)
+                .is_err()
+        );
+
+        // BoundedSrcdoc accepts 16 MiB exact and rejects 16 MiB + 1 on construct and decode.
+        let at_srcdoc = BoundedSrcdoc::try_new(vec![b'a'; MAX_SRCDOC_BYTES]).expect("exact 16 MiB");
+        assert_eq!(at_srcdoc.len(), MAX_SRCDOC_BYTES);
+        assert_eq!(
+            BoundedSrcdoc::try_new(vec![b'a'; MAX_SRCDOC_BYTES + 1]).unwrap_err(),
+            TooLong {
+                len: MAX_SRCDOC_BYTES + 1,
+                max: MAX_SRCDOC_BYTES,
+            }
+        );
+        let mut over_srcdoc_wire = Vec::new();
+        ipc::codec::encode(
+            &BigBuffer::from(vec![b'a'; MAX_SRCDOC_BYTES + 1]),
+            &mut ipc::codec::NoRegions,
+            &mut over_srcdoc_wire,
+        )
+        .unwrap();
+        assert!(
+            ipc::codec::decode::<BoundedSrcdoc>(&over_srcdoc_wire, &mut ipc::codec::NoRegions)
+                .is_err()
+        );
+
+        // BoundedStorageString accepts 15,882,240 bytes (worst-case 3-byte UTF-8 for
+        // 10 MiB + 100 KiB UTF-16 quota) and rejects +1 on construct and decode.
+        let max_utf16_units = (crate::renderer::PER_STORAGE_AREA_QUOTA
+            + crate::renderer::PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE)
+            / 2;
+        let max_cjk = "中".repeat(max_utf16_units);
+        assert_eq!(max_cjk.len(), MAX_STORAGE_ENTRY_UTF8_BYTES);
+        let at_storage =
+            BoundedStorageString::try_new(max_cjk.clone()).expect("exact storage byte limit");
+        assert_eq!(at_storage.len(), MAX_STORAGE_ENTRY_UTF8_BYTES);
+        let over_storage = format!("{max_cjk}a");
+        assert_eq!(
+            BoundedStorageString::try_new(over_storage.clone()).unwrap_err(),
+            TooLong {
+                len: MAX_STORAGE_ENTRY_UTF8_BYTES + 1,
+                max: MAX_STORAGE_ENTRY_UTF8_BYTES,
+            }
+        );
+        let mut over_storage_wire = Vec::new();
+        ipc::codec::encode(
+            &over_storage,
+            &mut ipc::codec::NoRegions,
+            &mut over_storage_wire,
+        )
+        .unwrap();
+        assert!(
+            ipc::codec::decode::<BoundedStorageString>(
+                &over_storage_wire,
+                &mut ipc::codec::NoRegions
+            )
+            .is_err()
+        );
     }
 }

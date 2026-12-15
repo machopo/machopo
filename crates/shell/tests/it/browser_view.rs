@@ -2839,7 +2839,7 @@ fn popup_blocker_indicator_bubble_reopen_permission_and_pixels() {
             request_id: 99,
             opener,
             url: protocol::BoundedUrl::try_new(server.url("/p3")).unwrap(),
-            name: String::new(),
+            name: protocol::BoundedFrameName::new(),
             user_gesture: false,
             noopener: true,
             noreferrer: false,

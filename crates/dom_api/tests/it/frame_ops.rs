@@ -585,7 +585,7 @@ fn a_proxy_told_of_is_made_once() {
         previous_sibling: None,
         is_main_frame: false,
         replication: dom_api::FrameReplicationState {
-            name: name.to_owned(),
+            name: dom_api::bounded_frame_name(name),
         },
     };
     let named = |dom: &crate::TestDom| {
@@ -628,7 +628,7 @@ fn a_child_swapped_for_a_proxy_hands_its_realm_on() {
                 LocalFrameToken(local),
                 RemoteFrameToken([9; 16]),
                 dom_api::FrameReplicationState {
-                    name: "swapped".to_owned(),
+                    name: dom_api::bounded_frame_name("swapped"),
                 },
             )
         })
@@ -1306,7 +1306,7 @@ fn what_the_browser_tells_of_a_proxy_is_its_windows() {
     let mut frames = Frames::new();
     let tree = make_tree(&mut dom, &mut frames, false);
     let told = dom_api::FrameReplicationState {
-        name: "far".to_owned(),
+        name: dom_api::bounded_frame_name("far"),
     };
     assert!(!frames.update_replication_state(&mut dom, RemoteFrameToken([77; 16]), &told));
     assert!(frames.mark_remote_crashed(&dom, RemoteFrameToken(REMOTE)));
@@ -1548,7 +1548,7 @@ fn a_main_frame_gone_to_another_process_leaves_a_proxy() {
         previous_sibling: None,
         is_main_frame: true,
         replication: dom_api::FrameReplicationState {
-            name: "moved".to_owned(),
+            name: dom_api::bounded_frame_name("moved"),
         },
     };
 
@@ -1712,7 +1712,7 @@ fn a_local_roots_first_document_takes_its_place_in_the_tree() {
         (),
     );
     let named = |name: &str| dom_api::FrameReplicationState {
-        name: name.to_owned(),
+        name: dom_api::bounded_frame_name(name),
     };
     frames.configure_local_root(
         &mut dom,

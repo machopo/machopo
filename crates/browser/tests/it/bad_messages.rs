@@ -110,7 +110,7 @@ fn a_child_frame_with_policy(cx: &Context, decl: WirePolicyDeclaration) -> Rende
     RendererHostMsg::DidCreateChildFrame {
         parent: cx.page().frame,
         frame: LocalFrameToken([0xCA; 16]),
-        name: String::new(),
+        name: protocol::BoundedFrameName::new(),
         created_by_script: false,
         sandbox: SandboxFlags::NONE,
         container_policy,
@@ -292,6 +292,17 @@ const CASES: &[Case] = &[
             )
         },
         comes: Comes::Refused(BadMessageReason::InvalidTitle),
+        then: nothing_else,
+    },
+    Case {
+        name: "a DidChangeSrcDoc payload carrying invalid UTF-8 bytes",
+        from: At::Committed,
+        sends: |cx| RendererHostMsg::DidChangeSrcDoc {
+            frame: protocol::FrameToken::Local(cx.page().frame),
+            srcdoc: protocol::BoundedSrcdoc::try_copy_from_slice(&[0xFF, 0xFE])
+                .expect("two bytes fit BoundedSrcdoc"),
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidSrcdoc),
         then: nothing_else,
     },
 ];

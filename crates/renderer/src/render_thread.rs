@@ -546,6 +546,8 @@ impl OpenedRootFactory {
             scheduler: self.scheduler.clone(),
             own_history_entries: own_history_entries.clone(),
             opened_roots: Rc::clone(self),
+            last_sent_name: Default::default(),
+            non_empty_srcdocs: Default::default(),
         });
         let storage_host = Box::new(documents::RendererStorageHost {
             local_root,
@@ -2702,7 +2704,7 @@ impl RenderThread {
                     is_secure_context,
                     origin_agent_cluster,
                     script_engine,
-                    frame_name,
+                    frame_name: frame_name.map(protocol::BoundedFrameName::into_inner),
                     referrer,
                     referrer_policy,
                     permissions_policy,
@@ -3240,7 +3242,11 @@ impl RenderThread {
             | RendererMsg::SyncResourceResponse { .. } => {}
             RendererMsg::StorageAreaChangeFailed { area, key, value } => {
                 if let Some(engine) = self.engine.as_mut() {
-                    engine.storage_change_failed(area, &key, value);
+                    engine.storage_change_failed(
+                        area,
+                        &key,
+                        value.map(protocol::BoundedStorageString::into_inner),
+                    );
                 }
             }
             RendererMsg::StorageAreaChanged {
@@ -3254,17 +3260,22 @@ impl RenderThread {
                 if let Some(engine) = self.engine.as_mut() {
                     let mutation = match change {
                         protocol::renderer::StorageChange::Set { key, value } => {
-                            dom::StorageMutation::Set { key, value }
+                            dom::StorageMutation::Set {
+                                key: key.into_inner(),
+                                value: value.into_inner(),
+                            }
                         }
                         protocol::renderer::StorageChange::Remove { key } => {
-                            dom::StorageMutation::Remove { key }
+                            dom::StorageMutation::Remove {
+                                key: key.into_inner(),
+                            }
                         }
                         protocol::renderer::StorageChange::Clear => dom::StorageMutation::Clear,
                     };
                     engine.storage_area_changed(
                         area,
                         mutation,
-                        old_value,
+                        old_value.map(protocol::BoundedStorageString::into_inner),
                         changed,
                         String::from(url),
                         source,
@@ -5638,7 +5649,7 @@ mod tests {
                 previous_sibling: None,
                 is_main_frame: true,
                 replication: FrameReplicationState {
-                    name: "initial".to_owned(),
+                    name: protocol::bounded_frame_name("initial"),
                 },
             },
         ));
@@ -5647,7 +5658,7 @@ mod tests {
             RendererMsg::DidUpdateReplicationState {
                 remote: parent_remote,
                 replication: FrameReplicationState {
-                    name: "updated-parent".to_owned(),
+                    name: protocol::bounded_frame_name("updated-parent"),
                 },
             },
         ));
@@ -5697,7 +5708,7 @@ mod tests {
                 is_main_frame: false,
                 parent: Some(parent_remote),
                 replication: FrameReplicationState {
-                    name: "oopif-child".to_owned(),
+                    name: protocol::bounded_frame_name("oopif-child"),
                 },
                 replaces: None,
                 frame_sink_id: FrameSinkId {
@@ -5812,7 +5823,7 @@ mod tests {
                 frame: child_local,
                 remote: child_remote,
                 replication: FrameReplicationState {
-                    name: "swapped".to_owned(),
+                    name: protocol::bounded_frame_name("swapped"),
                 },
             },
         ));
@@ -5821,7 +5832,7 @@ mod tests {
             RendererMsg::DidUpdateReplicationState {
                 remote: child_remote,
                 replication: FrameReplicationState {
-                    name: "swapped-2".to_owned(),
+                    name: protocol::bounded_frame_name("swapped-2"),
                 },
             },
         ));
@@ -5913,6 +5924,8 @@ mod tests {
             scheduler: receiver.scheduler.clone(),
             own_history_entries: OwnHistoryEntries::default(),
             opened_roots: opened_roots.clone(),
+            last_sent_name: Default::default(),
+            non_empty_srcdocs: Default::default(),
         };
 
         let mut dom = dom::Dom::new();
@@ -5948,7 +5961,7 @@ mod tests {
             protocol::sandbox::SandboxFlags::SCRIPTS,
             protocol::permissions_policy::WireContainerPolicy::empty(),
         );
-        let nav = dom_api::ChildNavigation::Src("https://c.test/".to_owned());
+        let nav_src = dom_api::ChildNavigation::Src("https://c.test/".to_owned());
         let _ = sub_client.navigate_child(
             &dom_api::ChildNavigationAsked {
                 frame: Some(FrameToken::Remote(remote)),
@@ -5956,7 +5969,37 @@ mod tests {
                 owner: &iframe,
                 document: None,
                 initial: false,
-                navigation: &nav,
+                navigation: &nav_src,
+                here: false,
+                stack: None,
+                has_user_activation: false,
+            },
+            &dom,
+        );
+        let nav_srcdoc = dom_api::ChildNavigation::Srcdoc("<p>hi</p>".to_owned());
+        let _ = sub_client.navigate_child(
+            &dom_api::ChildNavigationAsked {
+                frame: Some(FrameToken::Remote(remote)),
+                parent: Some(local_root),
+                owner: &iframe,
+                document: None,
+                initial: false,
+                navigation: &nav_srcdoc,
+                here: false,
+                stack: None,
+                has_user_activation: false,
+            },
+            &dom,
+        );
+        let nav_clear = dom_api::ChildNavigation::Src("https://d.test/".to_owned());
+        let _ = sub_client.navigate_child(
+            &dom_api::ChildNavigationAsked {
+                frame: Some(FrameToken::Remote(remote)),
+                parent: Some(local_root),
+                owner: &iframe,
+                document: None,
+                initial: false,
+                navigation: &nav_clear,
                 here: false,
                 stack: None,
                 has_user_activation: false,
@@ -5982,18 +6025,36 @@ mod tests {
             }) if *frame == FrameToken::Remote(remote)
                 && *sandbox == protocol::sandbox::SandboxFlags::SCRIPTS
         ));
+        // Initial `Src` navigation without a prior `srcdoc` skips `DidChangeSrcDoc`.
         assert!(matches!(
             sub_msgs.get(1),
-            Some(RendererHostMsg::DidChangeSrcDoc { frame, .. })
+            Some(RendererHostMsg::BeginNavigation { frame, .. })
                 if *frame == FrameToken::Remote(remote)
         ));
+        // Non-empty `Srcdoc` sends `DidChangeSrcDoc` followed by `BeginNavigation`.
         assert!(matches!(
             sub_msgs.get(2),
+            Some(RendererHostMsg::DidChangeSrcDoc { frame, srcdoc })
+                if *frame == FrameToken::Remote(remote) && srcdoc.as_ref() == b"<p>hi</p>"
+        ));
+        assert!(matches!(
+            sub_msgs.get(3),
+            Some(RendererHostMsg::BeginNavigation { frame, .. })
+                if *frame == FrameToken::Remote(remote)
+        ));
+        // Switching back to `Src` sends a single empty `DidChangeSrcDoc` to clear prior `srcdoc`.
+        assert!(matches!(
+            sub_msgs.get(4),
+            Some(RendererHostMsg::DidChangeSrcDoc { frame, srcdoc })
+                if *frame == FrameToken::Remote(remote) && srcdoc.is_empty()
+        ));
+        assert!(matches!(
+            sub_msgs.get(5),
             Some(RendererHostMsg::BeginNavigation { frame, .. })
                 if *frame == FrameToken::Remote(remote)
         ));
         assert!(matches!(
-            sub_msgs.get(3),
+            sub_msgs.get(6),
             Some(RendererHostMsg::DidDetachFrame { frame })
                 if *frame == FrameToken::Remote(remote)
         ));
@@ -6022,6 +6083,173 @@ mod tests {
         assert!(matches!(
             main_msgs.get(1),
             Some(RendererHostMsg::RequestClose)
+        ));
+
+        // Frame name 64 KiB cap + dedup of repeated oversized names, srcdoc > 16 MiB
+        // fallback + swap preservation, and oversized storage Remove suppression.
+        let over_name = "n".repeat(protocol::MAX_FRAME_NAME_BYTES + 1);
+        let exact_name = "e".repeat(protocol::MAX_FRAME_NAME_BYTES);
+        let send_name = |client: &mut documents::RendererFrameClient, frame, value: String| {
+            let nav = dom::FrameNavigation::Name(value);
+            let _ = client.navigate(
+                &dom_api::NavigationAsked {
+                    frame: Some(frame),
+                    initiator: Some(frame),
+                    top: true,
+                    document: &doc,
+                    navigation: &nav,
+                    has_user_activation: false,
+                    referrer_policy: protocol::network::ReferrerPolicy::Default,
+                    noreferrer: false,
+                },
+                &dom,
+            );
+        };
+        send_name(&mut main_client, local_root, over_name.clone());
+        send_name(&mut main_client, local_root, over_name.clone());
+        send_name(&mut main_client, local_root, exact_name.clone());
+        send_name(&mut main_client, local_root, over_name.clone());
+        send_name(&mut main_client, local_root, over_name.clone());
+        let name_msgs: Vec<_> = rx.try_iter().map(|r| r.msg).collect();
+        assert_eq!(
+            name_msgs.len(),
+            3,
+            "repeated oversized names must deduplicate: {name_msgs:?}"
+        );
+        assert!(
+            matches!(&name_msgs[0], RendererHostMsg::DidChangeName { name, .. } if name.is_empty())
+        );
+        assert!(
+            matches!(&name_msgs[1], RendererHostMsg::DidChangeName { name, .. } if name.len() == protocol::MAX_FRAME_NAME_BYTES)
+        );
+        assert!(
+            matches!(&name_msgs[2], RendererHostMsg::DidChangeName { name, .. } if name.is_empty())
+        );
+
+        // Oversized child frame name maps to "" and seeds last_sent_name so a subsequent
+        // oversized window.name assignment sends no duplicate DidChangeName.
+        let child_local = LocalFrameToken([0x99; 16]);
+        main_client.child_frame_created(
+            &dom_api::ChildFrameMade {
+                parent: local_root,
+                parent_devtools: DevToolsFrameToken(local_root.0),
+                frame: child_local,
+                name: &over_name,
+                created_by_script: true,
+                stack: None,
+                sandbox: protocol::sandbox::SandboxFlags::NONE,
+                container_policy: &protocol::permissions_policy::WireContainerPolicy::empty(),
+            },
+            &dom,
+        );
+        send_name(&mut main_client, child_local, over_name);
+        let child_msgs: Vec<_> = rx.try_iter().map(|r| r.msg).collect();
+        assert_eq!(child_msgs.len(), 1);
+        assert!(matches!(
+            &child_msgs[0],
+            RendererHostMsg::DidCreateChildFrame { name, .. } if name.is_empty()
+        ));
+
+        // Srcdoc > 16 MiB clears any prior non-empty srcdoc (even after a token swap)
+        // while still initiating `about:srcdoc`, and a fresh oversized srcdoc emits no
+        // redundant empty `DidChangeSrcDoc`.
+        let set_srcdoc = |client: &mut documents::RendererFrameClient, frame, markup: String| {
+            let nav = dom_api::ChildNavigation::Srcdoc(markup);
+            let _ = client.navigate_child(
+                &dom_api::ChildNavigationAsked {
+                    frame: Some(frame),
+                    parent: Some(local_root),
+                    owner: &iframe,
+                    document: None,
+                    initial: false,
+                    navigation: &nav,
+                    here: false,
+                    stack: None,
+                    has_user_activation: false,
+                },
+                &dom,
+            );
+        };
+        let swapped_remote = RemoteFrameToken([0xAA; 16]);
+        set_srcdoc(
+            &mut main_client,
+            FrameToken::Local(child_local),
+            "<p>old</p>".to_owned(),
+        );
+        main_client.frame_token_swapped(
+            FrameToken::Local(child_local),
+            FrameToken::Remote(swapped_remote),
+        );
+        let _ = rx.try_iter().count();
+        let over_srcdoc = "s".repeat(protocol::MAX_SRCDOC_BYTES + 1);
+        set_srcdoc(
+            &mut main_client,
+            FrameToken::Remote(swapped_remote),
+            over_srcdoc.clone(),
+        );
+        let clear_msgs: Vec<_> = rx.try_iter().map(|r| r.msg).collect();
+        assert_eq!(clear_msgs.len(), 2, "{clear_msgs:?}");
+        assert!(matches!(
+            &clear_msgs[0],
+            RendererHostMsg::DidChangeSrcDoc { frame, srcdoc }
+                if *frame == FrameToken::Remote(swapped_remote) && srcdoc.is_empty()
+        ));
+        assert!(matches!(
+            &clear_msgs[1],
+            RendererHostMsg::BeginNavigation { frame, .. }
+                if *frame == FrameToken::Remote(swapped_remote)
+        ));
+        // Second oversized srcdoc has no prior non-empty srcdoc -> no DidChangeSrcDoc.
+        set_srcdoc(
+            &mut main_client,
+            FrameToken::Remote(swapped_remote),
+            over_srcdoc,
+        );
+        let second_over: Vec<_> = rx.try_iter().map(|r| r.msg).collect();
+        assert_eq!(second_over.len(), 1, "{second_over:?}");
+        assert!(matches!(
+            &second_over[0],
+            RendererHostMsg::BeginNavigation { .. }
+        ));
+
+        // StorageHost drops oversized Remove keys (> 10 MiB + 100 KiB UTF-16 quota).
+        let storage_host = documents::RendererStorageHost {
+            local_root,
+            to_browser: bound.clone(),
+            scheduler: receiver.scheduler.clone(),
+        };
+        dom_api::StorageHost::storage_changed(
+            &storage_host,
+            dom::StorageChange {
+                area: 1,
+                mutation: dom::StorageMutation::Remove {
+                    key: "k".repeat(6 << 20), // 12 MiB UTF-16 quota > 10.1 MiB allowance
+                },
+                source: 1,
+                url: "https://a.test/".to_owned(),
+            },
+        );
+        assert!(
+            rx.try_iter().next().is_none(),
+            "oversized Remove key must not send IPC"
+        );
+        dom_api::StorageHost::storage_changed(
+            &storage_host,
+            dom::StorageChange {
+                area: 1,
+                mutation: dom::StorageMutation::Remove {
+                    key: "ok".to_owned(),
+                },
+                source: 1,
+                url: "https://a.test/".to_owned(),
+            },
+        );
+        assert!(matches!(
+            rx.try_iter().next().map(|r| r.msg),
+            Some(RendererHostMsg::ChangeStorage {
+                change: protocol::renderer::StorageChange::Remove { key },
+                ..
+            }) if key == "ok"
         ));
     }
 

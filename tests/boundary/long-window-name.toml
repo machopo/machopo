@@ -1,13 +1,4 @@
-# `window.name` of 25 M characters: the browser keeps it, with no limit.
+# `window.name` of 25 M characters: local reads keep the full string while
+# cross-process replication caps frame names at 64 KiB (mapping oversized names
+# to `""`).
 page = "long-window-name.html"
-
-[expected]
-result = ["browser-memory"]
-limitation = "隔離"
-
-# On macOS, Mach shared-memory regions created by the renderer do not count
-# toward the browser's phys_footprint when mapped read-only, so the 25 M
-# character name grows the browser by ~75 MiB (5 of 5 runs on the ci build,
-# 2026-12-14), under the 128 MiB limit.
-[expected.mac]
-result = []

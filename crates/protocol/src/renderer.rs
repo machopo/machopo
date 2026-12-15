@@ -394,14 +394,11 @@ pub enum StorageKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum StorageChange {
     Set {
-        #[wire_len(legacy_unbounded)]
-        key: String,
-        #[wire_len(legacy_unbounded)]
-        value: String,
+        key: crate::BoundedStorageString,
+        value: crate::BoundedStorageString,
     },
     Remove {
-        #[wire_len(legacy_unbounded)]
-        key: String,
+        key: crate::BoundedStorageString,
     },
     Clear,
 }
@@ -419,8 +416,7 @@ pub const ERROR_PAGE_URL: &str = "chrome-error://chromewebdata/";
 /// within the same browsing instance, never another site's origin or sandbox.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct FrameReplicationState {
-    #[wire_len(legacy_unbounded)]
-    pub name: String,
+    pub name: crate::BoundedFrameName,
 }
 
 /// The proxy a main frame leaves in a renderer process as its document
@@ -430,7 +426,6 @@ pub struct FrameReplicationState {
 pub struct RemoteMainFrame {
     pub token: crate::RemoteFrameToken,
     pub devtools_frame_token: crate::DevToolsFrameToken,
-    #[wire_len(legacy_unbounded)]
     pub replication: FrameReplicationState,
     pub opener: Option<crate::FrameToken>,
 }
@@ -724,7 +719,7 @@ pub enum RendererMsg {
     /// (Chromium's `AgentSchedulingGroup::CreateView` / `CreateFrame`): used
     /// uniformly for every local root, including the first one after launch.
     /// Process-level (`local_root: None`).
-    /// @boundary size=legacy-unbounded; retain=renderer-root; auth=browser->renderer
+    /// @boundary size=bounded(64KiB); retain=renderer-root; auth=browser->renderer
     CreateLocalRoot {
         /// Fresh, never-reused instance token for all IPC and compositor
         /// routing of this local root.
@@ -743,7 +738,6 @@ pub enum RendererMsg {
         parent: Option<crate::RemoteFrameToken>,
         /// Initial replicated state (`name`, `origin`, `sandbox`) for this
         /// local root.
-        #[wire_len(legacy_unbounded)]
         replication: FrameReplicationState,
         /// The proxy of this frame in this renderer process, which the local
         /// root takes the place of as its first document commits (Chromium's
@@ -780,17 +774,16 @@ pub enum RendererMsg {
     /// `new_remote_frame_token`): the windows here that reach it (what it
     /// opened, what opened it) keep the same window. Process-level
     /// (`local_root: None`).
-    /// @boundary size=legacy-unbounded; auth=browser->renderer
+    /// @boundary size=bounded(64KiB); auth=browser->renderer
     DestroyLocalRoot {
         local_root: crate::LocalFrameToken,
-        #[wire_len(legacy_unbounded)]
         swap: Option<Box<RemoteMainFrame>>,
     },
     /// Creates a remote frame proxy in this renderer process for a frame
     /// whose active document lives in another process (Chromium's
     /// `AgentSchedulingGroup::CreateRemoteMainFrame` /
     /// `CreateRemoteChildFrame`). Process-level (`local_root: None`).
-    /// @boundary size=legacy-unbounded; retain=renderer-proxy; auth=browser->renderer
+    /// @boundary size=bounded(64KiB); retain=renderer-proxy; auth=browser->renderer
     CreateRemoteFrame {
         page: crate::PageToken,
         token: crate::RemoteFrameToken,
@@ -804,7 +797,6 @@ pub enum RendererMsg {
         /// the parent's document isn't here to give its tree's order.
         previous_sibling: Option<crate::FrameToken>,
         is_main_frame: bool,
-        #[wire_len(legacy_unbounded)]
         replication: FrameReplicationState,
         /// The frame that opened its browsing context, as this renderer
         /// process knows it (Chromium's `opener_frame_token`): what its
@@ -814,11 +806,10 @@ pub enum RendererMsg {
     /// Replaces a local frame in this local root with a remote frame proxy
     /// without destroying its owning `<iframe>` element (Blink's
     /// `Frame::Swap`). Routed to the owning `local_root`.
-    /// @boundary size=legacy-unbounded; retain=renderer-proxy; auth=browser->renderer
+    /// @boundary size=bounded(64KiB); retain=renderer-proxy; auth=browser->renderer
     SwapLocalToRemote {
         frame: crate::LocalFrameToken,
         remote: crate::RemoteFrameToken,
-        #[wire_len(legacy_unbounded)]
         replication: FrameReplicationState,
     },
     /// Replaces a remote frame proxy attached to an `<iframe>` in this local
@@ -897,10 +888,9 @@ pub enum RendererMsg {
     /// remote frame proxy in this renderer process (Chromium's `RemoteFrame`
     /// replication updates); also clears any crashed flag on the proxy when
     /// a live document commits. Process-level (`local_root: None`).
-    /// @boundary size=legacy-unbounded; retain=renderer-proxy; auth=browser->renderer
+    /// @boundary size=bounded(64KiB); retain=renderer-proxy; auth=browser->renderer
     DidUpdateReplicationState {
         remote: crate::RemoteFrameToken,
-        #[wire_len(legacy_unbounded)]
         replication: FrameReplicationState,
     },
     /// Tells the parent process that the out-of-process child frame
@@ -1037,8 +1027,7 @@ pub enum RendererMsg {
         /// the browser keeps it: its new window has it, in a renderer that
         /// may not know it (Chromium's `FrameReplicationState::name`).
         /// None for a child frame's document.
-        #[wire_len(legacy_unbounded)]
-        frame_name: Option<String>,
+        frame_name: Option<crate::BoundedFrameName>,
         /// The document's realm has the cross-origin isolated capability
         /// (HTML's; Blink's `CrossOriginIsolatedCapability`), as the
         /// browser worked it out: its browsing instance is cross-origin
@@ -1388,13 +1377,11 @@ pub enum RendererMsg {
     /// renderer's own number for the `Storage` that made it, if this
     /// renderer did (`ChangeStorage`'s, which it has made in its copy
     /// already).
-    /// @boundary size=legacy-unbounded; auth=browser->renderer
+    /// @boundary size=bounded(48MiB); auth=browser->renderer
     StorageAreaChanged {
         area: u64,
-        #[wire_len(legacy_unbounded)]
         change: StorageChange,
-        #[wire_len(legacy_unbounded)]
-        old_value: Option<String>,
+        old_value: Option<crate::BoundedStorageString>,
         changed: bool,
         url: crate::BoundedUrl,
         source: Option<u64>,
@@ -1404,13 +1391,11 @@ pub enum RendererMsg {
     /// item would have grown past the area's quota and allowance (another
     /// renderer filled it meanwhile). `key` is `value` in the browser's
     /// area (`StorageAreaObserver::KeyChangeFailed`).
-    /// @boundary size=legacy-unbounded; auth=browser->renderer
+    /// @boundary size=bounded(32MiB); auth=browser->renderer
     StorageAreaChangeFailed {
         area: u64,
-        #[wire_len(legacy_unbounded)]
-        key: String,
-        #[wire_len(legacy_unbounded)]
-        value: Option<String>,
+        key: crate::BoundedStorageString,
+        value: Option<crate::BoundedStorageString>,
     },
     /// `UpdateVisualProperties`.
     UpdateVisualProperties(VisualProperties),
@@ -2054,11 +2039,10 @@ pub enum RendererHostMsg {
     /// context's name (`window.name`), which the browser keeps for its
     /// next documents, in this renderer or another
     /// (`FrameReplicationState::name`).
-    /// @boundary size=legacy-unbounded; retain=frame-tree; auth=frame-owner
+    /// @boundary size=bounded(64KiB); retain=frame-tree; auth=frame-owner
     DidChangeName {
         frame: crate::LocalFrameToken,
-        #[wire_len(legacy_unbounded)]
-        name: String,
+        name: crate::BoundedFrameName,
     },
     /// `FrameHost::UpdateState`: script in `frame` changed its item's
     /// scroll restoration mode in the current entry
@@ -2153,8 +2137,7 @@ pub enum RendererHostMsg {
         request_id: u64,
         opener: crate::LocalFrameToken,
         url: crate::BoundedUrl,
-        #[wire_len(legacy_unbounded)]
-        name: String,
+        name: crate::BoundedFrameName,
         user_gesture: bool,
         noopener: bool,
         /// Whether the window-open request suppresses the referrer
@@ -2183,12 +2166,11 @@ pub enum RendererHostMsg {
     /// its iframe's `name` then (its name from now on; empty without one);
     /// `created_by_script`: script running inserted it (not the parser).
     /// What its place in the session history goes by comes of them.
-    /// @boundary size=legacy-unbounded; retain=frame-tree; auth=frame-owner
+    /// @boundary size=bounded; retain=frame-tree; auth=frame-owner
     DidCreateChildFrame {
         parent: crate::LocalFrameToken,
         frame: crate::LocalFrameToken,
-        #[wire_len(legacy_unbounded)]
-        name: String,
+        name: crate::BoundedFrameName,
         created_by_script: bool,
         /// Its iframe's `sandbox` flags then (Chromium's `FramePolicy` of
         /// `CreateChildFrame`): what its documents are sandboxed by, with
@@ -2224,11 +2206,10 @@ pub enum RendererHostMsg {
     /// is `srcdoc` now (empty without one), as the frame was made and as
     /// the attribute changes: the browser keeps it, for the frame's
     /// `about:srcdoc` documents to commit.
-    /// @boundary size=legacy-unbounded; retain=frame-tree; auth=frame-owner
+    /// @boundary size=bounded(16MiB); retain=frame-tree; auth=frame-owner
     DidChangeSrcDoc {
         frame: crate::FrameToken,
-        #[wire_len(legacy_unbounded)]
-        srcdoc: String,
+        srcdoc: crate::BoundedSrcdoc,
     },
     /// `postMessage` to a window of another process, for the browser to
     /// route (Chromium's `RemoteFrameHost::RouteMessageEvent`): `source` is
@@ -2594,10 +2575,9 @@ pub enum RendererHostMsg {
     /// renderer's number for the `Storage` that made it and its document's
     /// URL (`StorageAreaSource`), for the `storage` events. Handled on the
     /// IO thread; one of an area that isn't the renderer's changes nothing.
-    /// @boundary size=legacy-unbounded; retain=dom-storage; auth=renderer-scope
+    /// @boundary size=bounded(34MiB); retain=dom-storage; auth=renderer-scope
     ChangeStorage {
         area: u64,
-        #[wire_len(legacy_unbounded)]
         change: StorageChange,
         source: u64,
         url: crate::BoundedUrl,

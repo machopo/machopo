@@ -185,6 +185,9 @@ pub enum BadMessageReason {
     /// An `UpdateTitle` message whose UTF-16 code-unit length exceeds
     /// `protocol::MAX_TITLE_UTF16_UNITS` (Chromium's `kMaxTitleChars`).
     InvalidTitle,
+    /// A `DidChangeSrcDoc` message whose `BoundedSrcdoc` payload is not valid
+    /// UTF-8.
+    InvalidSrcdoc,
     /// What the channel to a renderer process itself refused: bytes that
     /// are no message, a message that is none of its kind, a handle or a
     /// pipe a renderer may not send (Mojo's `ReportBadMessage` from its own
@@ -385,6 +388,10 @@ impl BadMessageReason {
                 check: "dom_api::document_loader::tell_title and RendererFrameClient::title_changed truncate titles to protocol::MAX_TITLE_UTF16_UNITS before sending UpdateTitle",
                 test: "crates/browser/tests/it/bad_messages.rs; crates/browser/tests/it/navigation.rs",
             },
+            Self::InvalidSrcdoc => BadMessageGuard::SenderChecked {
+                check: "RendererFrameClient::navigate_child constructs BoundedSrcdoc from valid UTF-8 &str bytes (or empty BoundedSrcdoc::new())",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/browser/tests/it/navigation.rs",
+            },
             Self::Channel => BadMessageGuard::LegacyPending {
                 note: "sender-side message wire-size and nesting-depth bounds pending across legacy messages",
             },
@@ -445,6 +452,7 @@ impl BadMessageReason {
             Self::InvalidClipboardRequest => "InvalidClipboardRequest",
             Self::InvalidFullscreenRequest => "InvalidFullscreenRequest",
             Self::InvalidTitle => "InvalidTitle",
+            Self::InvalidSrcdoc => "InvalidSrcdoc",
             Self::Channel => "Channel",
         }
     }
@@ -508,6 +516,7 @@ mod tests {
         BadMessageReason::InvalidClipboardRequest,
         BadMessageReason::InvalidFullscreenRequest,
         BadMessageReason::InvalidTitle,
+        BadMessageReason::InvalidSrcdoc,
         BadMessageReason::Channel,
     ];
 

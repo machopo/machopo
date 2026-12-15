@@ -1,7 +1,7 @@
 # RFC 0216：頁面的狀態加上限（A2）
 
 - 開始日期：2026-12-15
-- 狀態：🚧 已排程：2026-12-15
+- 狀態：✅ 已完成：2026-12-15
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 A2（`roadmap.md` 的「軌道 A：把結果做對（不改資料怎麼走）」）；依賴 K1（[RFC 0204](../0204-process-boundary-checks/README.md)），與 B1（[RFC 0215](../0215-subresource-response-bodies/README.md)）無核心模組衝突可並行
 - 細節：[`details.md`](details.md)（100× 長 URL 放大根因精算、各項目現況程式碼盤點、`legacy_unbounded` 欄位清單，以及 Chromium／Firefox／WebKit 對照）
 
@@ -59,35 +59,35 @@ RFC 0203 的盤點（[details.md](../0203-process-boundary-roadmap/details.md) �
 - 超過 2 MiB 的 URL 無法用於跨文件導覽、開窗、`fetch()`、XHR、WebSocket 或 cookie／blob 註冊；同文件改動仍於 renderer 本地生效，但回報 Browser 時改為 `about:blank#blocked`（保留原本可見 URL）。
 - `history.length` 最多 50 筆（新增超出時剪除最舊條目）；單筆 `history.state` 超過 16 MiB（或超過 1,024 個序列化 blob）會拋出 `DataCloneError`；同一分頁所有條目合計超過 64 MiB 時，自動清空最舊條目的 `saved` state 而保留導覽條目；10 秒內 `pushState`/`replaceState` 超過 200 次時，後續呼叫靜默忽略並印一次 console 警告。
 - 設定 130 MiB 的 `<iframe name>` 不再導致 `DidCreateChildFrame` 超限被丟棄進而誤殺 renderer；超過 64 KiB 的名稱在跨行程同步時改以空字串 `""` 表示。
-- `<iframe srcdoc>` 單筆上限 16 MiB、同分頁所有 frame 合計上限 64 MiB，超過時載入空／錯誤文件而不崩潰。
+- `<iframe srcdoc>` 單筆上限 16 MiB、同分頁所有 frame 合計上限 64 MiB，超過時 commit 空白同源 `about:srcdoc` 文件而不崩潰。
 - 反覆寫入同一個 `localStorage` key 時，磁碟寫入批次只保留該 key 最後一次結果（`Clear` 清空先前待寫項目），記憶體與寫入配額不再膨脹，但其他分頁仍收到每一次實際變更的 `storage` 事件。
 - 被 popup blocker 擋下的表單彈窗不再於 Browser 保留 64 MiB POST body；使用者手動從氣泡點開時改以 GET 開啟。
 
 從之後改程式的人看：
 
 - `protocol::MAX_URL_BYTES`（2 MiB）、`protocol::MAX_FRAME_NAME_BYTES`（64 KiB）、`protocol::MAX_SRCDOC_BYTES`（16 MiB）、`protocol::MAX_HISTORY_STATE_BYTES`（16 MiB）、`protocol::MAX_HISTORY_STATE_BLOBS`（1,024）、`protocol::MAX_TITLE_UTF16_UNITS`（4,096；線材 `MAX_TITLE_UTF8_BYTES = 12_288`）、`protocol::MAX_STORAGE_ENTRY_UTF8_BYTES`（15,882,240）全部集中定義於 `crates/protocol`，透過 `BoundedString`／`BoundedBigBuffer`／`BoundedVec` 於編譯期守住 `MaxWireLen`。
-- 新增 `BadMessageReason::InvalidTitle`、`BadMessageReason::InvalidSrcdoc`（及 URL／History state 等必要 bad message 變體）一律直接登記為 `BadMessageGuard::Covered` 並附送端檢查與假 renderer 反面測試，不增加 `LegacyPending`。
+- 新增 `BadMessageReason::InvalidTitle` 與 `BadMessageReason::InvalidSrcdoc` 一律直接登記為 `BadMessageGuard::SenderChecked` 並附送端檢查與假 renderer 反面測試，不增加 `LegacyPending`。
 
 ## 詳細設計
 
 ### 1. URL 上限（2 MiB）與 100× 放大修法（決定 1）
 
-- **常數與型別**（`crates/protocol/src/bounded.rs` 或 `crates/protocol/src/renderer.rs`）：
+- **常數與型別**（`crates/protocol/src/bounded.rs`）：
   - `pub const MAX_URL_BYTES: usize = 2 << 20;`（2 MiB UTF-8 bytes，對齊 Chromium `url::kMaxURLChars`）。
   - `pub type BoundedUrl = BoundedString<MAX_URL_BYTES>;`（型別別名，不新增 wrapper 開銷）。
 - **涵蓋的跨行程 URL 欄位**（避開 B1 修改中的 `ResponseHead`／`RedirectInfo`／`SharedWorkerInit` 與 A4 負責的 `ResourceRequest.referrer`）：
-  - `RendererMsg`：`CommitNavigation.url`、`CommitSameDocumentNavigation.url`、`StorageAreaChanged.url`（`CommitNavigation.referrer` 亦確認上限不超過 `MAX_REFERRER_URL` 或 `MAX_URL_BYTES`）。
-  - `RendererHostMsg`：`BeginNavigationKind::To.url`、`DidCommitNavigation.url`、`DidCommitSameDocumentNavigation.url`、`DidOpenDocumentInputStream.url`、`OpenUrl.url`、`CreateNewWindow.url`、`ConnectSharedWorker.url`、`RegisterBlobUrl.url`、`RevokeBlobUrl.url`、`GetCookies.url`、`SetCookie.url`、`CookiesEnabled.url`、`ChangeStorage.url`、`DidFinishLoad.failed_subresources`（改為有界列表，如 `BoundedVec<BoundedUrl, 64>` 或 `BoundedString<MAX_URL_BYTES>`）。
+  - `RendererMsg`：`CommitNavigation.url`、`CommitSameDocumentNavigation.url`、`StorageAreaChanged.url`。
+  - `RendererHostMsg`：`BeginNavigationKind::To.url`、`DidCommitNavigation.url`、`DidCommitSameDocumentNavigation.url`、`DidOpenDocumentInputStream.url`、`OpenUrl.url`、`CreateNewWindow.url`、`ConnectSharedWorker.url`、`RegisterBlobUrl.url`、`RevokeBlobUrl.url`、`GetCookies.url`、`SetCookie.url`、`CookiesEnabled.url`、`ChangeStorage.url`、`DidFinishLoad.failed_subresources`（改為有界列表 `FailedSubresourceList = BoundedVec<BoundedString<4096>, 64>`）。
   - `network.rs`：`ResourceRequest.url`；`websocket.rs`：`WebSocketHostRequest::Open.url`。
 - **超限處理（規則 4 兩端檢查）**：
-  - **同文件改動**（`location.hash`、`history.pushState`/`replaceState`、`document.open`）：renderer 在本地 `Document` 保留完整 URL；送出 `DidCommitSameDocumentNavigation` 或 `DidOpenDocumentInputStream` 前，若 `url.len() > MAX_URL_BYTES`，改送 `about:blank#blocked`（同 Chromium `kBlockedURL`）並附 `url_omitted: bool`（或由 Browser 辨識 `about:blank#blocked` 且同文件原本非該 URL 時保留原 `FrameTreeNode.url`／`committed_url`／`NavigationEntry.url`，同時仍照常推進歷史條目與儲存 `history.state`）。
-  - **跨文件導覽／開窗／子資源／WebSocket／Cookie／Blob URL**：renderer 在建構 IPC 前檢查 `url.len() <= MAX_URL_BYTES`；超過時導覽／開窗直接略過（或失敗）、`fetch`/XHR/WebSocket 拒絕並回網路錯誤或 `SyntaxError`、Cookie 操作回空／無效、Blob URL 拒絕。
+  - **同文件改動**（`location.hash`、`history.pushState`/`replaceState`、`document.open`）：renderer 在本地 `Document` 保留完整 URL；送出 `DidCommitSameDocumentNavigation` 或 `DidOpenDocumentInputStream` 前，若 `url.len() > MAX_URL_BYTES`，改送 `about:blank#blocked`（同 Chromium `kBlockedURL`），由 Browser 辨識 `about:blank#blocked` 且該 frame 目前非 `about:blank` 頁面時保留原 `FrameTreeNode.url`／`committed_url`／`NavigationEntry.url`，同時仍照常推進歷史條目與儲存 `history.state`、不殺 renderer。
+  - **跨文件導覽／開窗／子資源／WebSocket／Cookie／Blob URL**：renderer 在建構 IPC 前檢查 `url.len() <= MAX_URL_BYTES`（`RendererCookieHost` 送出前先剝除 `#fragment` 再檢驗）；超過時導覽／開窗直接略過（或失敗）、`fetch`/XHR/WebSocket 拒絕並回網路錯誤或 `SyntaxError`、Cookie 操作回空／無效、Blob URL 拒絕；`net` 端轉址目標超限亦回 `NetErrorCode::InvalidUrl`。
   - **Storage 事件 `url`**：`ChangeStorage.url` 超過 2 MiB 時改送空字串 `""`。
 - **100× Browser 放大根治（`crates/shell` + `crates/text`）**：
-  - `crates/shell/src/omnibox.rs`：新增 `pub const MAX_URL_DISPLAY_CHARS: usize = 32 * 1024;`（對齊 Chromium `content::kMaxURLDisplayChars`）。`Omnibox::set_url` 仍以截斷後的顯示字串餵給 `SingleLineEditor`（保留原始完整 URL 不必存第二份超大字串，或僅在未超長時保留供還原；超過 32 KiB 顯示前 32 KiB，使用者聚焦編輯時亦僅編輯顯示字串，未編輯直接按 Enter 導覽仍走原 URL 或確認編輯狀態）。
-  - `crates/shell/src/browser_view.rs`：`tab_title()` 回退到 URL 時截斷至 `4,096` UTF-16 code units；`crates/shell/src/popup_bubble.rs` 與 `crates/browser/src/web_contents.rs` 的 `BlockedPopup.display_url` 截斷至 `4,096` UTF-16 code units。
+  - `crates/shell/src/omnibox.rs`：新增 `pub const MAX_URL_DISPLAY_CHARS: usize = 32 * 1024;`（對齊 Chromium `content::kMaxURLDisplayChars`）。`Omnibox::set_url` 僅以截斷後的顯示字串餵給 `SingleLineEditor`（同前綴去重、不另存第二份超大字串）；`BrowserView` 收到 `UiMessage::Navigate(typed)` 時，若目前分頁的 `visible_url` 遭截斷且 `typed == display_url(visible_url)`，直接對原本完整的 `visible_url` 導覽，改過文字才走 `fixup_url`。
+  - `crates/shell/src/browser_view.rs`：`tab_title()` 回退到 URL 時截斷至 `4,096` UTF-16 code units；`crates/browser/src/web_contents.rs` 的 `BlockedPopup.display_url` 截斷至 `4,096` UTF-16 code units。
   - `crates/text/src/shape/cache.rs`：`ShapeCache::insert` 加上守衛 `if key.chars > CHARACTERS { return; }`，避免單筆巨型字串清空整個 cache 並將自己永久釘死在 `entries`/`older`。
-  - `crates/text/src/shape/mod.rs`：`ShapeContext` 在塑形完成後，若 `buffer`（`harfrust::Buffer`）或 `word_scratch.glyphs` 的容量超過正常縮容門檻（例如 65,536 個元素 ≈ 2.5 MiB），呼叫 `shrink_to`／重建釋放超大暫存緩衝，不再永久常駐數百 MiB。
+  - `crates/text/src/shape/mod.rs`：`ShapeContext` 在塑形完成後，若 `buffer`（`harfrust::Buffer`）或 `word_scratch.glyphs` 的容量超過縮容門檻 `65,536` 個元素，立即重建釋放超大暫存緩衝，不再永久常駐數百 MiB。
 
 ### 2. Session History、State 大小與 `pushState`/`replaceState` 限速（決定 2）
 
@@ -115,17 +115,17 @@ RFC 0203 的盤點（[details.md](../0203-process-boundary-roadmap/details.md) �
 
 - **常數與型別**：`pub const MAX_SRCDOC_BYTES: usize = 16 << 20;`、`DidChangeSrcDoc.srcdoc: BoundedBigBuffer<MAX_SRCDOC_BYTES>`。
 - **送端規則與去冗餘 IPC**：
-  - `crates/renderer/src/render_thread/documents.rs`（`navigate_child`）：追蹤子 frame 是否有非空 `srcdoc`，僅在設定 `srcdoc` 或從有 `srcdoc` 清除回空時才送 `DidChangeSrcDoc`，一般 `Src`／`AboutBlank` 導覽不再多發空訊息。
-  - 若 `srcdoc.len() > MAX_SRCDOC_BYTES`，送端不送超大內容（不觸發通道拒收），改送空 `srcdoc` 或標記讓該次 `about:srcdoc` 導覽以空／錯誤文件處理。
+  - `crates/renderer/src/render_thread/documents.rs`（`navigate_child`）：以 `non_empty_srcdocs: HashSet<FrameToken>` 追蹤子 frame 是否有非空 `srcdoc`（並經由 `FrameClient::frame_token_swapped` 在 `SwapLocalToRemote`／`SwapRemoteToLocal` 換 token 時同步移轉，於 `frame_detached` 清除），僅在設定非空 `srcdoc` 或從有 `srcdoc` 清除回空時才送 `DidChangeSrcDoc`，一般 `Src`／`AboutBlank` 導覽不再多發空訊息。
+  - 若 `srcdoc.len() > MAX_SRCDOC_BYTES`，送端不送超大內容（若先前有非空 `srcdoc` 則送空 `DidChangeSrcDoc("")` 清除），接著照常發起 `about:srcdoc` 導覽，由 Browser commit 空白同源 `about:srcdoc` 文件。
 - **Browser 驗證與單分頁 64 MiB 總量保護**：
-  - `crates/browser/src/web_contents.rs` 收到 `DidChangeSrcDoc` 後先以 `std::str::from_utf8` 驗證合法 UTF-8，不合法則判 `BadMessageReason::InvalidSrcdoc`（`BadMessageGuard::Covered`）。
-  - `crates/browser/src/frame_tree.rs` 維護 `total_srcdoc_bytes: usize`（`MAX_TAB_SRCDOC_BYTES = 64 << 20`），於新增、更新、節點移除、跨站置換與樹重建時精確加減；若本次更新將使總量超過 64 MiB，則拒絕留存該筆新 `srcdoc`（清空該節點 `srcdoc` 或標記超限，使 `about:srcdoc` 導覽 commit 錯誤頁／空頁而非撐爆 Browser）。
+  - `crates/browser/src/web_contents.rs` 收到 `DidChangeSrcDoc` 後先以 `std::str::from_utf8` 驗證合法 UTF-8，不合法則判 `BadMessageReason::InvalidSrcdoc`（`BadMessageGuard::SenderChecked`）。
+  - `crates/browser/src/frame_tree.rs` 維護 `total_srcdoc_bytes: usize`（`MAX_TAB_SRCDOC_BYTES = 64 << 20`），於 `set_srcdoc`、`detach_nodes` 與 `reset_with_host` 精確加減（並在清空或超限時呼叫 `shrink_to_fit()`）；若本次更新將使總量超過 64 MiB，則拒絕留存該筆新 `srcdoc` 並清空該節點 `srcdoc`（記警告 log），使隨後的 `about:srcdoc` 導覽 commit 空白同源 `about:srcdoc` 文件而非撐爆 Browser。
 
 ### 5. `document.title`（決定 5）
 
-- **常數與共用 helper**：`pub const MAX_TITLE_UTF16_UNITS: usize = 4096;`、`pub const MAX_TITLE_UTF8_BYTES: usize = MAX_TITLE_UTF16_UNITS * 3;`（`12,288` bytes），於 `crates/protocol/src/renderer.rs` 提供 `truncate_utf16_units(s: &str, max_units: usize) -> &str` 與 `utf16_len_within(s: &str, max_units: usize) -> bool`（依 `char::len_utf16()` 切在合法 Unicode scalar 邊界）。
+- **常數與共用 helper**：`pub const MAX_TITLE_UTF16_UNITS: usize = 4096;`、`pub const MAX_TITLE_UTF8_BYTES: usize = MAX_TITLE_UTF16_UNITS * 3;`（`12,288` bytes），於 `crates/protocol/src/bounded.rs` 提供 `truncate_utf16_units(s: &str, max_units: usize) -> &str` 與 `utf16_len_within(s: &str, max_units: usize) -> bool`（依 `char::len_utf16()` 切在合法 Unicode scalar 邊界）。
 - **Renderer 先截與去重**：`crates/dom_api/src/document_loader.rs` 的 `tell_title` 在寫入 `told_title` 與呼叫 `client.title_changed` 前，先對摺疊空白後的標題呼叫 `truncate_utf16_units(&title, MAX_TITLE_UTF16_UNITS)`，再與 `told_title` 比對去重；DOM 內 `document.title` getter 仍回傳完整未截斷值。
-- **Browser 嚴格驗證**：`RendererHostMsg::UpdateTitle` 改為 `BoundedString<MAX_TITLE_UTF8_BYTES>`；`crates/browser/src/web_contents.rs` 收到後檢查 `utf16_len_within(title.as_str(), MAX_TITLE_UTF16_UNITS)`，超過則回 `BadMessageReason::InvalidTitle`（`BadMessageGuard::Covered` + 假 renderer 測試），不再默默截斷。
+- **Browser 嚴格驗證**：`RendererHostMsg::UpdateTitle` 改為 `BoundedString<MAX_TITLE_UTF8_BYTES>`；`crates/browser/src/web_contents.rs` 收到後檢查 `utf16_len_within(title.as_str(), MAX_TITLE_UTF16_UNITS)`，超過則回 `BadMessageReason::InvalidTitle`（`BadMessageGuard::SenderChecked` + 假 renderer 測試），不再默默截斷。
 
 ### 6. `localStorage` 批次合併、Storage IPC 加界與 `BlockedPopup`（決定 6）
 
@@ -142,9 +142,9 @@ RFC 0203 的盤點（[details.md](../0203-process-boundary-roadmap/details.md) �
   - `write()` 規則：`Clear` → `clear_all_first = true; changed_values.clear();`；`Set { key, value }` → `changed_values.insert(key, Some(value))`；`Remove { key }` → 若 `clear_all_first` 則 `changed_values.remove(&key)`，否則 `changed_values.insert(key, None)`。
   - `commit()` 執行順序：若 `clear_all_first` 先 `DELETE FROM items WHERE storage_key = ?1`，再逐筆對 `changed_values` 執行 `INSERT OR REPLACE`（`Some`）或 `DELETE`（`None`）；`rate.bytes` 只統計合併後的淨寫入量。
   - 跨分頁事件不變：每次實際變更仍向所有打開該 area 的 renderer 送 `RendererMsg::StorageAreaChanged`，確保 `storage-events-to-another-tab` 全部事件送達。
-- **Storage IPC 加界**（`crates/protocol/src/renderer.rs`）：
-  - `pub const MAX_STORAGE_ENTRY_UTF8_BYTES: usize = (PER_STORAGE_AREA_QUOTA + PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE) * 3 / 2;`（`15,882,240` bytes）。
-  - `StorageChange::{Set { key, value }, Remove { key }}`、`StorageAreaChanged.old_value`、`StorageAreaChangeFailed.{key, value}` 改為 `BoundedString<MAX_STORAGE_ENTRY_UTF8_BYTES>`；`ChangeStorage.url` 與 `StorageAreaChanged.url` 改為 `BoundedUrl`（合計收掉 10 筆 `legacy_unbounded`）。
+- **Storage IPC 加界**（`crates/protocol/src/bounded.rs` 與 `crates/protocol/src/renderer.rs`）：
+  - `pub const MAX_STORAGE_ENTRY_UTF8_BYTES: usize = (PER_STORAGE_AREA_QUOTA + PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE).div_ceil(2) * 3;`（`15,882,240` bytes）。
+  - `StorageChange::{Set { key, value }, Remove { key }}`、`StorageAreaChanged.old_value`、`StorageAreaChangeFailed.{key, value}` 改為 `BoundedStorageString = BoundedString<MAX_STORAGE_ENTRY_UTF8_BYTES>`；`ChangeStorage.url` 與 `StorageAreaChanged.url` 改為 `BoundedUrl`。
   - renderer 在送 `Remove { key }` 前檢查 `storage_quota_for(key, "") <= PER_STORAGE_AREA_QUOTA + PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE`（超限的 key 不可能存在於 area，直接本地 no-op）。
 - **`BlockedPopup` 剝除 POST body**（`crates/browser/src/web_contents.rs`）：
   - `record_blocked_popup` 固定將儲存的 `open_params.post_data = None`（不留 64 MiB body 與 blob），並將 `display_url` 截斷至 `4,096` UTF-16 code units。
@@ -173,7 +173,7 @@ RFC 0203 的盤點（[details.md](../0203-process-boundary-roadmap/details.md) �
 
 - **本地與跨邊界視角在極端長值上略有落差**：超過 2 MiB 的同文件 `location.hash`、超過 64 KiB 的 `window.name`、超過 4,096 UTF-16 的 `document.title` 在同一文件內讀回完整值，但跨 process 複製、重新整理或 Browser UI 看不到超出部分（URL 與 title 與 Chromium 行為一致；`window.name` 跨行程超 64 KiB 為極端情境）。
 - **單分頁 64 MiB 淘汰保護**：極端頁面上存入超過 64 MiB 歷史 state 後退回很舊條目時，`history.state` 會退回 `null`（而非整頁拋例外中斷）。
-- **大面積 `protocol` 型別遷移**：URL、history、title、name、srcdoc、storage 合計修改約 40 筆 `legacy_unbounded` 欄位，涉及 `protocol`／`browser`／`renderer`／`dom_api` 多處建構與解構，機械修改面廣（但與 B1 的核心回應路徑分離）。
+- **大面積 `protocol` 型別遷移**：URL、history、title、name、srcdoc、storage 合計移除 42 筆 `legacy_unbounded` 欄位（`network.rs` 33→32、`websocket.rs` 9→8、`renderer.rs` 133→93），涉及 `protocol`／`browser`／`renderer`／`dom_api` 多處建構與解構，機械修改面廣（但與 B1 的核心回應路徑分離）。
 - **被擋彈窗不留 POST body**：使用者從 popup blocker 氣泡手動開啟原本帶 POST body 的被擋表單彈窗時改以 GET 開啟。
 
 ## 理由和其他做法
@@ -210,11 +210,12 @@ RFC 0203 的盤點（[details.md](../0203-process-boundary-roadmap/details.md) �
    - **`Omnibox` 截斷後未修改按 Enter**：`BrowserView` 收到 `UiMessage::Navigate(typed)` 時，若目前分頁的 `visible_url` 原先被截斷至 32 KiB 且 `typed == display_url(visible_url)`，則對原本完整的 `visible_url` 發起重新導覽，不讓 `Chrome`/`Omnibox` 多存第二份 2 MiB 字串；改過文字才走 `fixup_url`（對齊 Chromium `OmniboxEditModel`）。
    - **`ShapeContext` scratch 縮容門檻**：設為 `65_536` 個元素（`harfrust::Buffer` 約 2.5 MiB、`word_scratch` 約 1 MiB），超過即於塑形後重建釋放，一般頁面零重配。
    - **同文件超 2 MiB URL 辨識**：沿用 `about:blank#blocked` 哨兵字串（不新增 `url_omitted` IPC 欄位），Browser 於 frame 目前非 `about:blank` 頁面時保留原 URL 且不殺 renderer（對齊 Chromium `kBlockedURL`）；`RendererCookieHost` 送出前先剝除 `#fragment` 再檢驗 `<= 2 MiB`，讓長 `#hash` 頁面可正常讀寫 `document.cookie`。
+8. **第 3 階段細部決定**：
+   - **`<iframe srcdoc>` 超過上限時的導覽結果（選項 A）**：單筆超過 16 MiB 時 renderer 送空 `DidChangeSrcDoc("")` 再照常導覽 `about:srcdoc`；單分頁 `FrameTree` 總量將超過 64 MiB 時，`FrameTree::set_srcdoc` 拒絕留存新內容並將該節點清空為 `""`（記警告 log），隨後的 `about:srcdoc` 導覽 commit 空白同源 `about:srcdoc` 文件（保留父框架 origin 與 `PolicyContainer`，正常觸發 `onload`）。不選 commit opaque 錯誤頁（需在 IPC 與 `FrameTreeNode` 多維護「超限 vs 合法空字串」旗標且會破壞同源 `contentDocument`）。
 
 ## 待決定
 
-- 後續階段實作前確認的細部問題：
-  - 第 3 階段：`FrameTree` `srcdoc` 超過單分頁 64 MiB 時，該次 `about:srcdoc` 導覽應 commit 空白文件或錯誤頁。
+無（所有設計與分階段細部決定皆已確認）。
 
 ## 之後的可能
 

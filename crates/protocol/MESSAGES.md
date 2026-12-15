@@ -8,9 +8,9 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 75 | 45 | 33 |
+| `RendererMsg` | Browser -> Renderer | 75 | 45 | 26 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 91 | 56 | 28 |
+| `RendererHostMsg` | Renderer -> Browser | 91 | 56 | 24 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 7 |
@@ -28,10 +28,10 @@
 
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
-| `CreateLocalRoot` | `legacy-unbounded` | — | renderer-root | browser->renderer |
-| `DestroyLocalRoot` | `legacy-unbounded` | — | — | browser->renderer |
-| `CreateRemoteFrame` | `legacy-unbounded` | — | renderer-proxy | browser->renderer |
-| `SwapLocalToRemote` | `legacy-unbounded` | — | renderer-proxy | browser->renderer |
+| `CreateLocalRoot` | `bounded(64KiB)` | — | renderer-root | browser->renderer |
+| `DestroyLocalRoot` | `bounded(64KiB)` | — | — | browser->renderer |
+| `CreateRemoteFrame` | `bounded(64KiB)` | — | renderer-proxy | browser->renderer |
+| `SwapLocalToRemote` | `bounded(64KiB)` | — | renderer-proxy | browser->renderer |
 | `SwapRemoteToLocal` | `fixed` | — | — | — |
 | `PortMessage` | `legacy-unbounded` | — | — | browser->renderer |
 | `PortClosed` | `fixed` | — | — | — |
@@ -40,7 +40,7 @@
 | `UpdateOpener` | `fixed` | — | — | — |
 | `RemoteMainFrameState` | `fixed` | — | — | — |
 | `DeleteRemoteFrame` | `fixed` | — | — | — |
-| `DidUpdateReplicationState` | `legacy-unbounded` | — | renderer-proxy | browser->renderer |
+| `DidUpdateReplicationState` | `bounded(64KiB)` | — | renderer-proxy | browser->renderer |
 | `ChildFrameCrashed` | `fixed` | — | — | — |
 | `PostMessageEvent` | `legacy-unbounded` | — | — | browser->renderer |
 | `RemoteFrameLoading` | `fixed` | — | — | — |
@@ -76,8 +76,8 @@
 | `FontFiles` | `legacy-unbounded+files` | for RendererHostMsg::GetFontFiles (sync) | — | browser->renderer |
 | `FontUniqueName` | `fixed` | for RendererHostMsg::GetFontUniqueName (sync) | — | browser->renderer |
 | `RequestFailed` | `fixed` | for any RendererHostMsg request, in its answer's place | — | browser->renderer |
-| `StorageAreaChanged` | `legacy-unbounded` | — | — | browser->renderer |
-| `StorageAreaChangeFailed` | `legacy-unbounded` | — | — | browser->renderer |
+| `StorageAreaChanged` | `bounded(48MiB)` | — | — | browser->renderer |
+| `StorageAreaChangeFailed` | `bounded(32MiB)` | — | — | browser->renderer |
 | `UpdateVisualProperties` | `fixed` | — | — | — |
 | `StopFrameLoading` | `fixed` | — | — | — |
 | `UpdateScreenRects` | `fixed` | — | — | — |
@@ -138,7 +138,7 @@
 | `RouteCloseEvent` | `fixed` | — | — | — |
 | `FocusPage` | `fixed` | — | — | — |
 | `DidFocusRemoteFrame` | `fixed` | — | — | — |
-| `DidChangeName` | `legacy-unbounded` | — | frame-tree | frame-owner |
+| `DidChangeName` | `bounded(64KiB)` | — | frame-tree | frame-owner |
 | `UpdateState` | `fixed` | — | — | — |
 | `StopLoading` | `fixed` | — | — | — |
 | `BeginNavigation` | `legacy-unbounded` | RendererMsg::CommitNavigation/NavigationDropped | nav-request | frame-owner |
@@ -146,10 +146,10 @@
 | `CreateNewWindow` | `legacy-unbounded` | RendererMsg::NewWindowCreated (sync) | popup-blocker | frame-owner |
 | `RequestClose` | `fixed` | — | — | — |
 | `RequestFocus` | `fixed` | — | — | — |
-| `DidCreateChildFrame` | `legacy-unbounded` | — | frame-tree | frame-owner |
+| `DidCreateChildFrame` | `bounded` | — | frame-tree | frame-owner |
 | `DidChangeFramePolicy` | `bounded` | — | frame-tree | frame-owner |
 | `DidUpdateReferrerPolicy` | `fixed` | — | — | — |
-| `DidChangeSrcDoc` | `legacy-unbounded` | — | frame-tree | frame-owner |
+| `DidChangeSrcDoc` | `bounded(16MiB)` | — | frame-tree | frame-owner |
 | `RouteMessageEvent` | `legacy-unbounded` | — | — | frame-owner |
 | `DidDetachFrame` | `fixed` | — | — | — |
 | `SetCursor` | `fixed` | — | — | — |
@@ -189,7 +189,7 @@
 | `GetFontFallback` | `fixed` | RendererMsg::FontFallback (sync) | — | renderer-scope |
 | `GetFontFiles` | `legacy-unbounded` | RendererMsg::FontFiles (sync) | — | renderer-scope |
 | `GetFontUniqueName` | `legacy-unbounded` | RendererMsg::FontUniqueName (sync) | — | renderer-scope |
-| `ChangeStorage` | `legacy-unbounded` | — | dom-storage | renderer-scope |
+| `ChangeStorage` | `bounded(34MiB)` | — | dom-storage | renderer-scope |
 | `ForgetStorageAreas` | `fixed` | — | — | — |
 | `IndexedDb` | `legacy-unbounded` | — | — | sub-protocol |
 | `Blob` | `legacy-unbounded` | — | — | sub-protocol |

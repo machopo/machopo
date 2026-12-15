@@ -748,6 +748,8 @@ fn bind_local_root_on(
         scheduler: thread.scheduler.clone(),
         own_history_entries: page.own_history_entries.clone(),
         opened_roots: Rc::clone(&thread.opened_roots),
+        last_sent_name: Default::default(),
+        non_empty_srcdocs: Default::default(),
     }));
     lr.set_storage_host(Box::new(super::documents::RendererStorageHost {
         local_root: root.token,

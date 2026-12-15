@@ -20,7 +20,9 @@ use protocol::permissions_policy::WireContainerPolicy;
 use protocol::renderer::{FocusedFrameTarget, FrameReplicationState, VisualProperties};
 use protocol::sandbox::SandboxFlags;
 use protocol::viz::{FrameSinkId, SurfaceId};
-use protocol::{DevToolsFrameToken, FrameToken, LocalFrameToken, RemoteFrameToken};
+use protocol::{
+    BoundedFrameName, DevToolsFrameToken, FrameToken, LocalFrameToken, RemoteFrameToken,
+};
 use site::permissions_policy::{ParsedDeclaration, PermissionsPolicy};
 use site::{Site, SiteForCookies, StorageKey};
 
@@ -29,6 +31,10 @@ use crate::navigation_controller::HistoryPlace;
 use crate::navigation_request::{BeginSource, DocumentLoad, NavigationRequest};
 use crate::render_process_host::{LoaderParams, RendererHandle, RendererId};
 use crate::site_instance::SiteInstance;
+
+/// Maximum combined `srcdoc` byte size retained across all child frames of one
+/// tab (64 MiB).
+pub const MAX_TAB_SRCDOC_BYTES: usize = 64 << 20;
 
 /// Browser-side stable identifier for a node in a [`FrameTree`] (Chromium's
 /// `FrameTreeNode::frame_tree_node_id`). Globally unique across the browser
@@ -222,7 +228,7 @@ struct FrameTreeNode {
     /// Its browsing context's name (`window.name`), as its renderer last
     /// told (`FrameTreeNode::frame_name`, replicated to the renderers):
     /// its next document's in another renderer has it.
-    name: String,
+    name: BoundedFrameName,
     /// Its document's URL, as the renderer last committed one the browser
     /// loaded (a failed one's for an error page); none before (its initial
     /// `about:blank`). The `about:` documents a child frame's renderer
@@ -387,7 +393,7 @@ impl FrameTreeNode {
             speculative: None,
             proxies: HashMap::new(),
             unique_name,
-            name: String::new(),
+            name: BoundedFrameName::new(),
             url: None,
             committed_real_load: false,
             history_place: None,
@@ -459,6 +465,9 @@ pub struct FrameTree {
     /// `FrameTree::focused_frame_tree_node_id_`). Always refers to a node in
     /// the tree; defaults to `root`.
     focused_frame: FrameTreeNodeId,
+    /// Total UTF-8 byte length of `srcdoc` markup currently retained across
+    /// all descendant nodes in this tab (capped at [`MAX_TAB_SRCDOC_BYTES`]).
+    total_srcdoc_bytes: usize,
 }
 
 impl FrameTree {
@@ -491,6 +500,7 @@ impl FrameTree {
             retired_child_tokens: HashMap::new(),
             retired_remote_tokens: HashMap::new(),
             focused_frame: root,
+            total_srcdoc_bytes: 0,
         }
     }
 
@@ -1609,21 +1619,61 @@ impl FrameTree {
         self.node(frame).map(|node| node.srcdoc.as_str())
     }
 
+    /// Combined byte length of `srcdoc` markup retained across all child
+    /// frames in this tab.
+    pub fn total_srcdoc_bytes(&self) -> usize {
+        self.total_srcdoc_bytes
+    }
+
     /// `frame`'s iframe's `srcdoc` is `srcdoc` now (`DidChangeSrcDoc`). A
     /// frame the tree doesn't have, or the main frame (which has no
-    /// iframe), is a bad message.
+    /// iframe), is a bad message. If accepting `srcdoc` would push this tab
+    /// past [`MAX_TAB_SRCDOC_BYTES`], clears `frame`'s stored `srcdoc` so the
+    /// subsequent `about:srcdoc` navigation commits an empty same-origin
+    /// document.
     pub(crate) fn set_srcdoc(
         &mut self,
         frame: FrameTreeNodeId,
         srcdoc: &str,
     ) -> Result<(), BadMessageReason> {
-        match self.node_mut(frame) {
-            Some(node) if node.parent.is_some() => {
-                srcdoc.clone_into(&mut node.srcdoc);
-                Ok(())
+        let Some(old_len) = self
+            .node(frame)
+            .filter(|node| node.parent.is_some())
+            .map(|node| node.srcdoc.len())
+        else {
+            return Err(BadMessageReason::SrcdocOfUnknownFrame);
+        };
+        let without_old = self.total_srcdoc_bytes.saturating_sub(old_len);
+        let Some(next_total) = without_old
+            .checked_add(srcdoc.len())
+            .filter(|&total| total <= MAX_TAB_SRCDOC_BYTES)
+        else {
+            tracing::warn!(
+                bytes = srcdoc.len(),
+                current = without_old,
+                limit = MAX_TAB_SRCDOC_BYTES,
+                "tab srcdoc budget exceeded; clearing iframe srcdoc"
+            );
+            if let Some(node) = self.node_mut(frame) {
+                node.srcdoc.clear();
+                node.srcdoc.shrink_to_fit();
             }
-            _ => Err(BadMessageReason::SrcdocOfUnknownFrame),
+            self.total_srcdoc_bytes = without_old;
+            return Ok(());
+        };
+        if let Some(node) = self.node_mut(frame) {
+            if srcdoc.is_empty() {
+                node.srcdoc.clear();
+                node.srcdoc.shrink_to_fit();
+            } else {
+                srcdoc.clone_into(&mut node.srcdoc);
+                if node.srcdoc.capacity() > srcdoc.len().saturating_mul(2) {
+                    node.srcdoc.shrink_to_fit();
+                }
+            }
         }
+        self.total_srcdoc_bytes = next_total;
+        Ok(())
     }
 
     /// `frame`'s iframe's `sandbox` flags and parsed `<iframe allow>` container
@@ -2295,7 +2345,7 @@ impl FrameTree {
         renderer: RendererId,
         parent: LocalFrameToken,
         frame: LocalFrameToken,
-        name: &str,
+        name: &BoundedFrameName,
         created_by_script: bool,
         sandbox: SandboxFlags,
         container_policy: &WireContainerPolicy,
@@ -2382,7 +2432,7 @@ impl FrameTree {
         // Its browsing context's name is its container's `name` as it is
         // made (`FrameTreeNode`'s `frame_name`): what the other renderers'
         // proxies of it are found by, before its renderer tells of another.
-        name.clone_into(&mut child.name);
+        child.name = name.clone();
         child.pending_sandbox = sandbox;
         child.sandbox = sandbox;
         child.pending_container_policy = parsed_container_policy;
@@ -2411,11 +2461,12 @@ impl FrameTree {
             .node_of_local(parent)
             .and_then(|id| self.host(id))
             .map_or_else(|| self.root_host().renderer_id(), FrameHost::renderer_id);
+        let bounded_name = protocol::bounded_frame_name(name);
         match self.add_child_from(
             renderer,
             parent,
             frame,
-            name,
+            &bounded_name,
             created_by_script,
             sandbox,
             &WireContainerPolicy::empty(),
@@ -2511,6 +2562,7 @@ impl FrameTree {
         let mut removed = Vec::new();
         while let Some((at, parent_embedder)) = gone.pop() {
             if let Some(node) = self.descendants.remove(&at) {
+                self.total_srcdoc_bytes = self.total_srcdoc_bytes.saturating_sub(node.srcdoc.len());
                 let child_embedder = if node.current.is_local_root() {
                     node.current
                         .frame_sink_id
@@ -2578,9 +2630,14 @@ impl FrameTree {
         self.node(frame).map(|node| node.name.as_str())
     }
 
+    /// `frame`'s bounded browsing context name (`window.name`).
+    pub(crate) fn bounded_name(&self, frame: FrameTreeNodeId) -> Option<&BoundedFrameName> {
+        self.node(frame).map(|node| &node.name)
+    }
+
     /// `frame`'s browsing context is named `name` now. False for a frame
     /// the tree doesn't have.
-    pub(crate) fn set_name(&mut self, frame: FrameTreeNodeId, name: String) -> bool {
+    pub(crate) fn set_name(&mut self, frame: FrameTreeNodeId, name: BoundedFrameName) -> bool {
         let Some(node) = self.node_mut(frame) else {
             return false;
         };
@@ -2625,6 +2682,7 @@ impl FrameTree {
         let devtools_token = self.root_node.devtools_token;
         let local_token = host.local_token;
         self.descendants.clear();
+        self.total_srcdoc_bytes = 0;
         self.by_local.clear();
         self.by_remote.clear();
         self.retired_child_tokens.clear();
@@ -3476,7 +3534,7 @@ mod tests {
             tree.replication_state(child),
             Some(FrameReplicationState {
                 // Its container's `name`, as it was made.
-                name: "sub".to_owned(),
+                name: protocol::bounded_frame_name("sub"),
             })
         );
 
@@ -3491,7 +3549,7 @@ mod tests {
                 r1,
                 local(0),
                 l1,
-                "dup",
+                &protocol::bounded_frame_name("dup"),
                 false,
                 SandboxFlags::NONE,
                 &WireContainerPolicy::empty(),
@@ -3668,7 +3726,7 @@ mod tests {
                 r2,
                 child_r2_token,
                 local(3),
-                "g",
+                &protocol::bounded_frame_name("g"),
                 false,
                 SandboxFlags::NONE,
                 &WireContainerPolicy::empty(),
@@ -4116,7 +4174,7 @@ mod tests {
                 r2,
                 lr_b,
                 local(21),
-                "a2",
+                &protocol::bounded_frame_name("a2"),
                 false,
                 SandboxFlags::NONE,
                 &WireContainerPolicy::empty(),
@@ -4457,5 +4515,66 @@ mod tests {
         assert!(tree.take_non_traversal_navigation(child_b).is_none());
         assert_eq!(tree.navigation(child_b).map(|n| n.id), Some(3));
         assert_eq!(tree.take_any_navigation(child_b).map(|n| n.id), Some(3));
+    }
+
+    #[test]
+    fn srcdoc_tab_budget_accounts_updates_overflow_detach_and_reset() {
+        let (mut tree, root) = tree();
+        assert_eq!(tree.total_srcdoc_bytes(), 0);
+        // Main frame cannot carry srcdoc.
+        assert_eq!(
+            tree.set_srcdoc(root, "nope"),
+            Err(BadMessageReason::SrcdocOfUnknownFrame)
+        );
+
+        let chunk_16m = "x".repeat(16 << 20);
+        let mut children = Vec::new();
+        for i in 1..=5u8 {
+            children.push(add(&mut tree, root, i, "", false, SandboxFlags::NONE).unwrap());
+        }
+
+        // Four 16 MiB srcdocs fill the exact 64 MiB per-tab budget.
+        for (idx, &child) in children[..4].iter().enumerate() {
+            assert_eq!(tree.set_srcdoc(child, &chunk_16m), Ok(()));
+            assert_eq!(tree.total_srcdoc_bytes(), (idx + 1) * (16 << 20));
+            assert_eq!(tree.srcdoc(child).map(str::len), Some(16 << 20));
+        }
+        assert_eq!(tree.total_srcdoc_bytes(), MAX_TAB_SRCDOC_BYTES);
+
+        // Fifth child exceeding 64 MiB by even 1 byte clears to "" without bad message,
+        // leaving the other four frames intact.
+        assert_eq!(tree.set_srcdoc(children[4], "a"), Ok(()));
+        assert_eq!(tree.srcdoc(children[4]), Some(""));
+        assert_eq!(tree.total_srcdoc_bytes(), MAX_TAB_SRCDOC_BYTES);
+        for &child in &children[..4] {
+            assert_eq!(tree.srcdoc(child).map(str::len), Some(16 << 20));
+        }
+
+        // Updating an existing 16 MiB frame to 16 MiB + 1 exceeds 64 MiB: clears that
+        // frame and releases its previous 16 MiB from the tab budget.
+        let over_16m = "y".repeat((16 << 20) + 1);
+        assert_eq!(tree.set_srcdoc(children[0], &over_16m), Ok(()));
+        assert_eq!(tree.srcdoc(children[0]), Some(""));
+        assert_eq!(tree.total_srcdoc_bytes(), 48 << 20);
+
+        // Freed 16 MiB budget is immediately reusable by another child frame.
+        assert_eq!(tree.set_srcdoc(children[4], &chunk_16m), Ok(()));
+        assert_eq!(tree.srcdoc(children[4]).map(str::len), Some(16 << 20));
+        assert_eq!(tree.total_srcdoc_bytes(), MAX_TAB_SRCDOC_BYTES);
+
+        // Clearing a frame to "" frees its bytes.
+        assert_eq!(tree.set_srcdoc(children[1], ""), Ok(()));
+        assert_eq!(tree.total_srcdoc_bytes(), 48 << 20);
+
+        // Detaching a subtree reclaims both the child's and nested grandchild's srcdoc bytes.
+        let grandchild = add(&mut tree, children[2], 99, "", false, SandboxFlags::NONE).unwrap();
+        assert_eq!(tree.set_srcdoc(grandchild, "hello"), Ok(()));
+        assert_eq!(tree.total_srcdoc_bytes(), (48 << 20) + 5);
+        tree.remove(children[2]).unwrap();
+        assert_eq!(tree.total_srcdoc_bytes(), 32 << 20);
+
+        // Resetting the tree zeroes total_srcdoc_bytes.
+        tree.reset();
+        assert_eq!(tree.total_srcdoc_bytes(), 0);
     }
 }

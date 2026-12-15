@@ -1772,7 +1772,7 @@ fn invalid_post_data_kills_renderer() {
             request_id: 9,
             opener: main,
             url: protocol::BoundedUrl::try_new(url).unwrap(),
-            name: String::new(),
+            name: protocol::BoundedFrameName::new(),
             user_gesture: true,
             noopener: true,
             noreferrer: false,
@@ -1799,7 +1799,7 @@ fn invalid_post_data_kills_renderer() {
         request_id: 10,
         opener: main,
         url: protocol::BoundedUrl::try_new("https://a.test/pop").unwrap(),
-        name: String::new(),
+        name: protocol::BoundedFrameName::new(),
         user_gesture: true,
         noopener: true,
         noreferrer: false,
@@ -5896,7 +5896,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         // Its first `srcdoc`, its parent's origin.
         let (child, url) = wait_for(&mut web_contents, &host_rx, |msg| {
             if let RendererHostMsg::DidChangeSrcDoc { srcdoc, .. } = msg {
-                told.push(srcdoc.clone());
+                told.push(std::str::from_utf8(srcdoc.as_ref()).unwrap().to_owned());
             }
             child_commit(main, msg)
         });
@@ -5908,7 +5908,9 @@ document.querySelector('base').setAttribute('href', '/later/');
         let mut committed = vec![(child, url)];
         let report = wait_for(&mut web_contents, &host_rx, |msg| {
             match msg {
-                RendererHostMsg::DidChangeSrcDoc { srcdoc, .. } => told.push(srcdoc.clone()),
+                RendererHostMsg::DidChangeSrcDoc { srcdoc, .. } => {
+                    told.push(std::str::from_utf8(srcdoc.as_ref()).unwrap().to_owned());
+                }
                 RendererHostMsg::DidCommitNavigation { frame, url, .. } if *frame != main => {
                     committed.push((*frame, url.as_str().to_owned()));
                 }
@@ -6296,7 +6298,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             |_, _| RendererHostMsg::DidCreateChildFrame {
                 parent: LocalFrameToken([0xEE; 16]),
                 frame: LocalFrameToken([0xEF; 16]),
-                name: String::new(),
+                name: protocol::BoundedFrameName::new(),
                 created_by_script: false,
                 sandbox: protocol::sandbox::SandboxFlags::NONE,
                 container_policy: protocol::permissions_policy::WireContainerPolicy::empty(),
@@ -6304,7 +6306,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             |main, child| RendererHostMsg::DidCreateChildFrame {
                 parent: main,
                 frame: child,
-                name: String::new(),
+                name: protocol::BoundedFrameName::new(),
                 created_by_script: false,
                 sandbox: protocol::sandbox::SandboxFlags::NONE,
                 container_policy: protocol::permissions_policy::WireContainerPolicy::empty(),
@@ -6333,7 +6335,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 request_id: 1,
                 opener: LocalFrameToken([0xEE; 16]),
                 url: protocol::BoundedUrl::try_new("https://a.test/").unwrap(),
-                name: String::new(),
+                name: protocol::BoundedFrameName::new(),
                 user_gesture: true,
                 noopener: false,
                 noreferrer: false,
@@ -6342,7 +6344,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             },
             |_, _| RendererHostMsg::DidChangeName {
                 frame: LocalFrameToken([0xEE; 16]),
-                name: "x".into(),
+                name: protocol::bounded_frame_name("x"),
             },
             // A new tab asked by a frame not there.
             |_, _| RendererHostMsg::OpenUrl {
@@ -6363,11 +6365,11 @@ document.querySelector('base').setAttribute('href', '/later/');
             // The `srcdoc` of a frame not there, or of the main frame.
             |_, _| RendererHostMsg::DidChangeSrcDoc {
                 frame: protocol::FrameToken::Local(LocalFrameToken([0xEE; 16])),
-                srcdoc: String::new(),
+                srcdoc: protocol::BoundedSrcdoc::new(),
             },
             |main, _| RendererHostMsg::DidChangeSrcDoc {
                 frame: protocol::FrameToken::Local(main),
-                srcdoc: String::new(),
+                srcdoc: protocol::BoundedSrcdoc::new(),
             },
             // The sandbox flags of a frame not there, or of the main frame
             // (whose are no iframe's).
@@ -9602,7 +9604,7 @@ mod permissions_policy {
             Box::new(move |main, _| RendererHostMsg::DidCreateChildFrame {
                 parent: main,
                 frame: LocalFrameToken([0xCA; 16]),
-                name: String::new(),
+                name: protocol::BoundedFrameName::new(),
                 created_by_script: false,
                 sandbox: protocol::sandbox::SandboxFlags::NONE,
                 container_policy: unknown_feature.clone(),
@@ -10207,5 +10209,156 @@ document.title = `p2:${history.length}:${location.search}:${history.state}`;
         web_contents.controller().entry_count(),
         browser::MAX_SESSION_HISTORY_ENTRIES
     );
+    web_contents.shutdown();
+}
+
+/// Oversized `window.name` and `<iframe name>` (> 64 KiB) keep the full value
+/// locally while mapping cross-process names to `""`, and deduplicating
+/// repeated oversized assignments.
+#[test]
+fn oversized_window_name_and_iframe_name_cap_at_64kib_and_preserve_local_read() {
+    let page = r#"<!DOCTYPE html>
+<body>
+<script>
+window.name = 'init';
+const big1 = 'x'.repeat(70000);
+const big2 = 'y'.repeat(70000);
+window.name = big1;
+const localLen = window.name.length;
+window.name = big2;
+const f = document.createElement('iframe');
+f.name = 'z'.repeat(70000);
+f.srcdoc = '<title>loaded</title><p>ok</p>';
+f.onload = () => {
+  document.title = `done:${localLen}:${f.contentDocument.body.textContent}`;
+};
+document.body.append(f);
+</script>
+</body>"#;
+    let server = server(&[("/", Route::ok("text/html", page))]);
+    let (mut web_contents, host_rx) = tab();
+    web_contents.navigate(server.url("/"));
+    let mut name_updates = Vec::new();
+    let mut created_child_names = Vec::new();
+    let title = loop {
+        let msg = next_message(&mut web_contents, &host_rx, TIMEOUT).expect("renderer answers");
+        match &msg {
+            RendererHostMsg::DidChangeName { name, .. } => {
+                name_updates.push(name.as_str().to_owned());
+            }
+            RendererHostMsg::DidCreateChildFrame { name, .. } => {
+                created_child_names.push(name.as_str().to_owned());
+            }
+            _ => {}
+        }
+        web_contents.on_renderer_message(&msg);
+        if let RendererHostMsg::UpdateTitle(t) = msg
+            && t.starts_with("done:")
+        {
+            break t.into_inner();
+        }
+    };
+    assert_eq!(title, "done:70000:ok");
+    assert_eq!(name_updates, vec!["init", ""]);
+    assert_eq!(created_child_names, vec![""]);
+    let tree = web_contents.frame_tree();
+    assert_eq!(tree.name(tree.root()), Some(""));
+    let child = tree.children(tree.root())[0];
+    assert_eq!(tree.name(child), Some(""));
+    assert!(!web_contents.is_crashed());
+    web_contents.shutdown();
+}
+
+/// Normal `<iframe src>` sends zero `DidChangeSrcDoc` messages, an `<iframe srcdoc>`
+/// exceeding 16 MiB clears any prior `srcdoc` and commits an empty same-origin
+/// `about:srcdoc`, and exceeding the 64 MiB per-tab `srcdoc` budget likewise
+/// commits an empty same-origin `about:srcdoc` without ending the renderer.
+#[test]
+fn oversized_srcdoc_and_tab_budget_commit_empty_same_origin_document() {
+    let page = format!(
+        r#"<!DOCTYPE html>
+<body>
+<script>
+const results = [];
+let plainLoaded = false;
+const plain = document.createElement('iframe');
+plain.src = '/sub';
+plain.onload = () => {{ plainLoaded = true; }};
+document.body.append(plain);
+
+const big = document.createElement('iframe');
+big.srcdoc = '<p>prior</p>';
+let step = 0;
+big.onload = () => {{
+  if (step === 0) {{
+    step = 1;
+    results.push('first:' + big.contentDocument.body.textContent);
+    big.srcdoc = '<!--' + 'a'.repeat({over_inner}) + '-->';
+  }} else if (step === 1) {{
+    step = 2;
+    results.push('over:' + big.contentDocument.URL + ':' + (big.contentWindow.origin === window.origin) + ':' + big.contentDocument.body.textContent.length);
+    const chunk = '<!--' + 'b'.repeat({chunk_inner}) + '-->';
+    let remaining = 5;
+    for (let i = 0; i < 5; i++) {{
+      const f = document.createElement('iframe');
+      f.srcdoc = i < 4 ? chunk : '<p>fifth</p>';
+      f.onload = () => {{
+        if (i === 4) {{
+          results.push('fifth:' + f.contentDocument.URL + ':' + (f.contentWindow.origin === window.origin) + ':' + f.contentDocument.body.textContent.length);
+        }}
+        remaining--;
+        if (remaining === 0) {{
+          document.title = 'done:' + plainLoaded + ':' + results.join('|');
+        }}
+      }};
+      document.body.append(f);
+    }}
+  }}
+}};
+document.body.append(big);
+</script>
+</body>"#,
+        over_inner = protocol::MAX_SRCDOC_BYTES + 1 - 7,
+        chunk_inner = protocol::MAX_SRCDOC_BYTES - 7,
+    );
+    let server = server(&[
+        ("/", Route::ok("text/html", page)),
+        ("/sub", Route::ok("text/html", "<p>sub</p>")),
+    ]);
+    let (mut web_contents, host_rx) = tab();
+    web_contents.navigate(server.url("/"));
+    let mut srcdoc_frames = Vec::new();
+    let mut plain_child = None;
+    let title = loop {
+        let msg = next_message(&mut web_contents, &host_rx, TIMEOUT).expect("renderer answers");
+        match &msg {
+            RendererHostMsg::DidCreateChildFrame { frame, .. } if plain_child.is_none() => {
+                plain_child = Some(protocol::FrameToken::Local(*frame));
+            }
+            RendererHostMsg::DidChangeSrcDoc { frame, .. } => {
+                srcdoc_frames.push(*frame);
+            }
+            _ => {}
+        }
+        web_contents.on_renderer_message(&msg);
+        if let RendererHostMsg::UpdateTitle(t) = msg
+            && t.starts_with("done:")
+        {
+            break t.into_inner();
+        }
+    };
+    assert_eq!(
+        title,
+        "done:true:first:prior|over:about:srcdoc:true:0|fifth:about:srcdoc:true:0"
+    );
+    assert!(
+        !srcdoc_frames.contains(&plain_child.expect("plain iframe created")),
+        "plain <iframe src> must not emit DidChangeSrcDoc"
+    );
+    assert_eq!(
+        web_contents.frame_tree().total_srcdoc_bytes(),
+        browser::MAX_TAB_SRCDOC_BYTES
+    );
+    assert!(!web_contents.is_crashed());
     web_contents.shutdown();
 }

@@ -345,7 +345,7 @@ fn new_proxy<'gc>(
     replication: &FrameReplicationState,
     parent: dom::RemoteWindowParent<'gc>,
 ) -> (Persistent<dom::RemoteWindow>, FrameId) {
-    let window = cx.create_remote_window(token.0, replication.name.clone(), parent);
+    let window = cx.create_remote_window(token.0, replication.name.as_str().to_owned(), parent);
     let id = frame_tree::of_remote_window(cx, window).expect("a new remote window's frame");
     frame_tree::set_tokens(cx, id, token.0, devtools_token);
     (Persistent::new(cx.gc, window), id)
@@ -483,7 +483,7 @@ pub fn discard_descendants<H: FrameHost>(host: &mut H, frame: FrameId) {
 pub fn create_remote_frame<H: FrameHost>(host: &mut H, init: RemoteFrameInit) {
     let made = host.with_frames(|frames, dom| {
         if let Some(window) = frames.update_remote_frame(dom, &init) {
-            let name = init.replication.name.clone();
+            let name = init.replication.name.as_str().to_owned();
             dom.mutate(|cx| {
                 cx.set_remote_window_name(window.get(cx.gc), name);
             });
@@ -620,6 +620,15 @@ pub fn swap_local_to_remote<H: FrameHost>(
             surface_id: None,
             crashed: false,
         });
+        if let Some(client) = frames
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+        {
+            client.frame_token_swapped(
+                crate::FrameToken::Local(local_token),
+                crate::FrameToken::Remote(remote_token),
+            );
+        }
     });
     Some(frame_id)
 }
@@ -1125,6 +1134,12 @@ pub fn swap_remote_to_local<H: FrameHost>(
         frames.set(LocalFrame::new(id, realm, document.clone(), true));
         if let Some(data) = frames.local_root_data_mut(local_root) {
             data.changed = true;
+            if let Some(client) = data.client.as_mut() {
+                client.frame_token_swapped(
+                    crate::FrameToken::Remote(remote_token),
+                    crate::FrameToken::Local(new_local),
+                );
+            }
         }
     });
     child_view_created(host, local_root, id, &owner, &document);
@@ -1541,7 +1556,7 @@ impl<E: FrameEngine> Frames<E> {
         if first {
             let name = self
                 .local_root_data(root)
-                .map(|data| data.replication.name.clone());
+                .map(|data| data.replication.name.as_str().to_owned());
             let opener = self
                 .local_root_data_mut(root)
                 .and_then(|data| data.opener.take())

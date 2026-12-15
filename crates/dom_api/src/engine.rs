@@ -253,6 +253,13 @@ pub trait FrameClient {
     /// removed, or the document it was in replaced.
     fn frame_detached(&mut self, frame: crate::FrameToken);
 
+    /// Child frame token `old` was replaced in place by `new` via
+    /// `SwapLocalToRemote` or `SwapRemoteToLocal` while keeping the same owner
+    /// `<iframe>`. Nothing by default.
+    fn frame_token_swapped(&mut self, old: crate::FrameToken, new: crate::FrameToken) {
+        let _ = (old, new);
+    }
+
     /// Local frame `frame` took focus in this local root (`DidFocusFrame`,
     /// Blink's `LocalFrameHost::DidFocusFrame`). Nothing by default.
     fn did_focus_frame(&mut self, frame: crate::LocalFrameToken) {

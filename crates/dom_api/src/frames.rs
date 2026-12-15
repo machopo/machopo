@@ -482,7 +482,7 @@ impl<E: FrameEngine> Frames<E> {
         remote.crashed = false;
         dom.mutate(|cx| {
             if let Some(window) = crate::frame_tree::remote_window(cx, id) {
-                cx.set_remote_window_name(window, replication.name.clone());
+                cx.set_remote_window_name(window, replication.name.as_str().to_owned());
             }
         });
         true

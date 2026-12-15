@@ -215,7 +215,7 @@ impl Tabs {
                 request_id: u64::from(tab),
                 opener: frame,
                 url: protocol::BoundedUrl::new(),
-                name: name.to_owned(),
+                name: protocol::bounded_frame_name(name),
                 user_gesture: true,
                 noopener: false,
                 noreferrer: false,
@@ -265,7 +265,7 @@ fn rename(tabs: &mut Tabs, tab: &mut WebContents, name: &str) {
         &mut tabs.hosts,
         &RendererHostMsg::DidChangeName {
             frame,
-            name: name.to_owned(),
+            name: protocol::bounded_frame_name(name),
         },
     );
 }
@@ -450,7 +450,7 @@ fn a_same_origin_pages_frames_of_another_origin_open_windows_with_no_opener() {
                     request_id: 1,
                     opener: frame,
                     url: protocol::BoundedUrl::new(),
-                    name: "asked".into(),
+                    name: protocol::bounded_frame_name("asked"),
                     user_gesture: true,
                     noopener: false,
                     noreferrer: false,

@@ -290,6 +290,7 @@ pub use protocol::renderer::FocusedFrameTarget;
 /// A document's and a frame's sandbox flags, as the browser has them
 /// (`protocol`'s): what an engine reads of them.
 pub use protocol::sandbox::SandboxFlags;
+pub use protocol::{BoundedFrameName, bounded_frame_name};
 pub use resize_observer::{
     ResizeObserverRound, gather_and_broadcast, has_resize_observations, report_loop_error,
 };

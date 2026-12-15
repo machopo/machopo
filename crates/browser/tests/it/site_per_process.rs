@@ -376,7 +376,7 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
     for msg in [
         RendererHostMsg::DidChangeName {
             frame: main_token,
-            name: "pwned".into(),
+            name: protocol::bounded_frame_name("pwned"),
         },
         RendererHostMsg::UpdateState {
             frame: main_token,
@@ -419,7 +419,7 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
             request_id: 42,
             opener: main_token,
             url: protocol::BoundedUrl::try_new(srv.url("/other")).unwrap(),
-            name: "popup".into(),
+            name: protocol::bounded_frame_name("popup"),
             user_gesture: true,
             noopener: false,
             noreferrer: false,
@@ -434,7 +434,7 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
         RendererHostMsg::DidCreateChildFrame {
             parent: main_token,
             frame: LocalFrameToken([0xFA; 16]),
-            name: "evil".into(),
+            name: protocol::bounded_frame_name("evil"),
             created_by_script: true,
             sandbox: SandboxFlags::NONE,
             container_policy: protocol::permissions_policy::WireContainerPolicy::empty(),
@@ -446,7 +446,7 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
         },
         RendererHostMsg::DidChangeSrcDoc {
             frame: FrameToken::Local(child_token),
-            srcdoc: "<b>evil</b>".into(),
+            srcdoc: protocol::BoundedSrcdoc::try_copy_from_slice(b"<b>evil</b>").unwrap(),
         },
         RendererHostMsg::DidDetachFrame {
             frame: FrameToken::Local(child_token),
@@ -4788,7 +4788,7 @@ fn compromised_oopif_child_cannot_mutate_own_policy_srcdoc_or_detach_itself() {
         r_b2,
         &RendererHostMsg::DidChangeSrcDoc {
             frame: FrameToken::Local(child_token2),
-            srcdoc: "<b>escalated</b>".into(),
+            srcdoc: protocol::BoundedSrcdoc::try_copy_from_slice(b"<b>escalated</b>").unwrap(),
         },
     );
     assert!(tab.contents.frame_tree().is_crashed(child));

@@ -238,7 +238,7 @@ fn blocked_popups_record_cap_and_reopen_with_user_activation() {
             request_id: 100 + i as u64,
             opener,
             url: protocol::BoundedUrl::try_new(srv.url(&format!("/p{i}"))).unwrap(),
-            name: String::new(),
+            name: protocol::BoundedFrameName::new(),
             user_gesture: false,
             noopener: false,
             noreferrer: false,
@@ -289,7 +289,7 @@ fn blocked_popups_record_cap_and_reopen_with_user_activation() {
         request_id: 200,
         opener,
         url: protocol::BoundedUrl::try_new(srv.url("/override-allow")).unwrap(),
-        name: String::new(),
+        name: protocol::BoundedFrameName::new(),
         user_gesture: false,
         noopener: false,
         noreferrer: false,
@@ -335,7 +335,7 @@ fn blocked_popup_sanitizes_disallowed_urls_and_ignores_non_window_embedders() {
         request_id: 1,
         opener,
         url: protocol::BoundedUrl::try_new(srv.url("/silent")).unwrap(),
-        name: String::new(),
+        name: protocol::BoundedFrameName::new(),
         user_gesture: false,
         noopener: false,
         noreferrer: false,
@@ -360,7 +360,7 @@ fn blocked_popup_sanitizes_disallowed_urls_and_ignores_non_window_embedders() {
             request_id: 10 + idx as u64,
             opener,
             url: protocol::BoundedUrl::try_new(*url).unwrap(),
-            name: String::new(),
+            name: protocol::BoundedFrameName::new(),
             user_gesture: false,
             noopener: false,
             noreferrer: false,
@@ -466,7 +466,7 @@ fn blocked_popups_lifecycle_across_navigation_reload_subframe_and_crash() {
         request_id: 50,
         opener: opener2,
         url: protocol::BoundedUrl::try_new(srv.url("/p2")).unwrap(),
-        name: String::new(),
+        name: protocol::BoundedFrameName::new(),
         user_gesture: false,
         noopener: false,
         noreferrer: false,
@@ -485,7 +485,7 @@ fn blocked_popups_lifecycle_across_navigation_reload_subframe_and_crash() {
         request_id: 51,
         opener: opener3,
         url: protocol::BoundedUrl::try_new(srv.url("/p3")).unwrap(),
-        name: String::new(),
+        name: protocol::BoundedFrameName::new(),
         user_gesture: false,
         noopener: false,
         noreferrer: false,
@@ -548,7 +548,7 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
                 request_id: 1,
                 opener: opener1,
                 url: protocol::BoundedUrl::try_new(srv.url("/first")).unwrap(),
-                name: String::new(),
+                name: protocol::BoundedFrameName::new(),
                 user_gesture: false,
                 noopener: false,
                 noreferrer: false,
@@ -573,7 +573,7 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
                 request_id: 2,
                 opener: opener2,
                 url: protocol::BoundedUrl::try_new(srv.url("/from-tab2")).unwrap(),
-                name: String::new(),
+                name: protocol::BoundedFrameName::new(),
                 user_gesture: false,
                 noopener: false,
                 noreferrer: false,
@@ -597,7 +597,7 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
                 request_id: 3,
                 opener: opener2,
                 url: protocol::BoundedUrl::try_new(srv.url("/blocked-after-revoke")).unwrap(),
-                name: String::new(),
+                name: protocol::BoundedFrameName::new(),
                 user_gesture: false,
                 noopener: false,
                 noreferrer: false,
@@ -652,7 +652,7 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
                 request_id: 39,
                 opener,
                 url: protocol::BoundedUrl::try_new(srv.url("/with-gesture")).unwrap(),
-                name: String::new(),
+                name: protocol::BoundedFrameName::new(),
                 user_gesture: true,
                 noopener: false,
                 noreferrer: false,
@@ -670,7 +670,7 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
                 request_id: 4,
                 opener,
                 url: protocol::BoundedUrl::try_new(srv.url("/persisted")).unwrap(),
-                name: String::new(),
+                name: protocol::BoundedFrameName::new(),
                 user_gesture: false,
                 noopener: false,
                 noreferrer: false,
@@ -699,7 +699,7 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
                 request_id: 5,
                 opener: opaque_opener,
                 url: protocol::BoundedUrl::try_new(srv.url("/from-opaque")).unwrap(),
-                name: String::new(),
+                name: protocol::BoundedFrameName::new(),
                 user_gesture: false,
                 noopener: false,
                 noreferrer: false,
@@ -797,7 +797,7 @@ fn oopif_unprompted_popup_checks_top_level_origin_permission() {
             request_id: 1,
             opener: child_token,
             url: protocol::BoundedUrl::try_new(pop_url.clone()).unwrap(),
-            name: String::new(),
+            name: protocol::BoundedFrameName::new(),
             user_gesture: false,
             noopener: false,
             noreferrer: false,
@@ -820,7 +820,7 @@ fn oopif_unprompted_popup_checks_top_level_origin_permission() {
             request_id: 2,
             opener: child_token,
             url: protocol::BoundedUrl::try_new(pop_url.clone()).unwrap(),
-            name: String::new(),
+            name: protocol::BoundedFrameName::new(),
             user_gesture: false,
             noopener: false,
             noreferrer: false,
@@ -872,7 +872,7 @@ fn sandboxed_blocked_popup_preserves_sandbox_flags_on_reopen() {
         request_id: 1,
         opener: child,
         url: protocol::BoundedUrl::try_new(srv.url("/target")).unwrap(),
-        name: String::new(),
+        name: protocol::BoundedFrameName::new(),
         user_gesture: false,
         noopener: false,
         noreferrer: false,
@@ -922,7 +922,7 @@ fn blocked_popup_truncates_display_url_while_preserving_open_params() {
         request_id: 1,
         opener: main,
         url: protocol::BoundedUrl::try_new(&long_url).unwrap(),
-        name: String::new(),
+        name: protocol::BoundedFrameName::new(),
         user_gesture: false,
         noopener: false,
         noreferrer: false,
@@ -941,5 +941,78 @@ fn blocked_popup_truncates_display_url_while_preserving_open_params() {
         "open_params.url preserves the full bounded URL for reopening"
     );
 
+    tab.shutdown();
+}
+
+/// Blocked popups never retain `POST` bodies: even when `CreateNewWindow`
+/// carried valid `PostData`, reopening the blocked popup sends a plain `GET`
+/// request with an empty body.
+#[test]
+fn blocked_popup_strips_post_data_and_reopens_as_get() {
+    let srv = server(&[
+        ("/", Route::ok("text/html", "<p>opener</p>")),
+        (
+            "/post-target",
+            Route::ok("text/html", "<title>reopened-get</title>"),
+        ),
+    ]);
+    let (mut tab, rx) = tab_launched(
+        RendererLauncher::InProcess(SCRIPT_ENGINES),
+        false,
+        gfx::SystemColors::DEFAULT,
+        in_memory(),
+    );
+    tab.set_opens_windows(true);
+    tab.navigate(srv.url("/"));
+    wait_loaded(&mut tab, &rx);
+
+    let main = tab.frame_tree().root_local_token();
+    let post_data = protocol::network::PostData::inline(
+        "text/plain".to_owned(),
+        protocol::BigBuffer::copy_from_slice(b"secret=payload\r\n"),
+    );
+    tab.on_renderer_message(&RendererHostMsg::CreateNewWindow {
+        request_id: 1,
+        opener: main,
+        url: protocol::BoundedUrl::try_new(srv.url("/post-target")).unwrap(),
+        name: protocol::BoundedFrameName::new(),
+        user_gesture: false,
+        noopener: false,
+        noreferrer: false,
+        referrer_policy: Default::default(),
+        post_data: Some(post_data),
+    });
+    assert!(
+        !tab.is_crashed(),
+        "valid PostData must not trigger bad message"
+    );
+    assert!(tab.take_new_windows().is_empty());
+    let params = tab.take_blocked_popup(0).expect("blocked popup recorded");
+
+    let (mut popped, pop_rx) = tab_launched(
+        RendererLauncher::InProcess(SCRIPT_ENGINES),
+        false,
+        gfx::SystemColors::DEFAULT,
+        in_memory(),
+    );
+    popped.navigate_opened(&params);
+    wait_loaded(&mut popped, &pop_rx);
+    assert_eq!(popped.title(), "reopened-get");
+
+    let requests = srv.requests();
+    let req = requests
+        .iter()
+        .find(|r| r.target == "/post-target")
+        .expect("server saw /post-target");
+    assert_eq!(
+        req.method, "GET",
+        "reopened blocked popup must use GET, not POST"
+    );
+    assert!(
+        req.body.is_empty(),
+        "reopened blocked popup must have empty body"
+    );
+
+    popped.shutdown();
     tab.shutdown();
 }

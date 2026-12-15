@@ -47,7 +47,7 @@ fn process_level_and_refusal_messages() {
         request_id: 77,
         opener: LocalFrameToken([2; 16]),
         url: protocol::BoundedUrl::try_new("https://a.example/child").expect("short url"),
-        name: "panel".into(),
+        name: protocol::bounded_frame_name("panel"),
         user_gesture: true,
         noopener: false,
         noreferrer: false,
@@ -64,7 +64,7 @@ fn process_level_and_refusal_messages() {
     ));
     let rename = RendererHostMsg::DidChangeName {
         frame: LocalFrameToken([2; 16]),
-        name: "panel".into(),
+        name: protocol::bounded_frame_name("panel"),
     };
     assert!(!rename.is_process_level());
     assert!(rename.refusal().is_none());
