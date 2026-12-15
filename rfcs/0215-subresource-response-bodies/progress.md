@@ -9,7 +9,8 @@
 | 1a 模型；`net` 的「讀到結尾或門檻」（`net` 的部分 1c 拿掉） | ✅ | 2026-12-15 |
 | 1b 協定、Browser、renderer 的 IO thread 收齊和上限（非同步的載入，和 worker 的同步 XHR、`importScripts`） | ✅ | 2026-12-15 |
 | 1c `bench.py ipc` 的 `small-scripts`、`medium-scripts`，量門檻；量完改成一律開 pipe | ✅ | 2026-12-15 |
-| 2 main thread 的同步 XHR、worker 的主 script | 還沒開始 | |
+| 2a main thread 的同步 XHR | 🚧 | |
+| 2b worker 的主 script（dedicated、shared） | 還沒開始 | |
 | 3 `blob:`、beacon、兩個分頁的基準 case 和驗收 | 還沒開始 | |
 
 ## 驗收
