@@ -2848,6 +2848,32 @@ impl CommitParams {
         }
     }
 
+    /// The params its error page commits with, in its place: the same
+    /// entry, navigation and frame policy, but none of the entry's saved
+    /// state (an error page's opaque origin isn't the one that saved it).
+    /// What the commit works out by its document it works out again.
+    pub(crate) fn for_error_page(&self) -> Self {
+        let history = HistoryEntryParams {
+            index: self.history.index,
+            length: self.history.length,
+            entries_heard: self.history.entries_heard,
+            ..HistoryEntryParams::default()
+        };
+        let mut params = Self::new(
+            self.begin_id,
+            history,
+            self.navigation_start,
+            self.navigation_type,
+            self.sandbox_flags,
+        );
+        params.container_policy.clone_from(&self.container_policy);
+        params.frame_name.clone_from(&self.frame_name);
+        params.browser_initiated = self.browser_initiated;
+        params.opener_policy_swap = self.opener_policy_swap;
+        params.initiator = self.initiator;
+        params
+    }
+
     /// Attaches origin-bound saved history state (`history.state`, resolved
     /// `Blob` / `File` entries, and scroll restoration mode) until commit
     /// filters it against the final authoritative committed origin.

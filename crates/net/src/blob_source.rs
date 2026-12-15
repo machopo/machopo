@@ -234,6 +234,8 @@ impl Body for UploadBodyStream {
 pub(crate) struct BlobSourceBody {
     consumer: Consumer,
     readable: Arc<Notify>,
+    /// The blob's length, all of it.
+    len: u64,
     remaining: u64,
 }
 
@@ -245,8 +247,14 @@ impl BlobSourceBody {
         Self {
             consumer,
             readable,
+            len,
             remaining: len,
         }
+    }
+
+    /// The blob's length: all it gives, whatever was read of it.
+    pub(crate) const fn total_len(&self) -> u64 {
+        self.len
     }
 
     /// The next piece; `None` once all of it came. Unreadable if the blob's

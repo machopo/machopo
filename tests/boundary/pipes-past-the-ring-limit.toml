@@ -1,0 +1,19 @@
+# Five hundred and twenty `fetch()` answered and not read, one after the
+# other, each a KiB gzipped: how long a body is once decoded isn't known
+# ahead, so each body's data pipe holds a ring of shared memory as long as
+# the pipe (512 KiB), and the rings the browser writes a renderer's pipes
+# into are 256 MiB long at most, so the last few find none and are network
+# errors. Then each other kind of load whose body has a pipe fails as a
+# load does: a synchronous XHR, a worker's script, a blob the browser keeps,
+# and a frame's navigation, whose error page commits in its place; and a
+# shared worker's script, once another shared worker of the site holds its
+# process's rings. Once the fetches are let go their rings are free, and the
+# next navigation loads. The browser's memory is what the rings hold, a KiB
+# each, not their length. (Chrome has no such limit: its loads all succeed,
+# and its frame waits for the rest of its stalled body, so that check never
+# settles there.)
+page = "pipes-past-the-ring-limit.html"
+# A connection for each fetch at most, the page's and the shared worker's:
+# the next starts as the last one's body may still be on its way, so how
+# many are used again varies.
+files_limit = 1280

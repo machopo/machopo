@@ -190,6 +190,9 @@ fn wait_readable(consumer: &mut Consumer, timeout: Duration) -> bool {
 }
 
 fn drain_stream(mut stream: BlobReadStream) -> Result<Vec<u8>, Vec<u8>> {
+    // Its pipe says how long it is: what its ring across processes is
+    // sized by.
+    assert_eq!(stream.consumer.expected_len(), Some(stream.expected_len));
     let mut out = Vec::new();
     loop {
         match stream.consumer.read(64) {

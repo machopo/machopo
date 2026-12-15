@@ -290,11 +290,13 @@ impl HttpTransport {
             .collect();
         let decoder =
             content_encoding::Decoder::new(headers_value(&headers, "content-encoding").as_deref());
+        let wire_length = response.content_length();
         let body = HttpBody {
             source: Some(Source::Wire(response)),
             url: url.clone(),
             close_delimited,
             decoder,
+            wire_length,
             encoded_length: 0,
             recorder: None,
             read_timeout: body_read_timeout,
@@ -336,6 +338,9 @@ pub(crate) struct HttpBody {
     /// connection does.
     close_delimited: bool,
     decoder: content_encoding::Decoder,
+    /// How many bytes it takes on the wire, before decoding, if that is
+    /// known ahead (`Content-Length`, or a stored body's pieces).
+    wire_length: Option<u64>,
     /// How many bytes came on the wire so far, before decoding.
     encoded_length: u64,
     /// What keeps the pieces as they come, for the HTTP cache.
@@ -353,11 +358,15 @@ impl HttpBody {
     /// A stored body, its pieces as they came on the wire, in
     /// `content_encoding`.
     pub(crate) fn stored(url: Url, pieces: Vec<Bytes>, content_encoding: Option<&str>) -> Self {
+        let wire_length = pieces.iter().try_fold(0u64, |length, piece| {
+            length.checked_add(u64::try_from(piece.len()).ok()?)
+        });
         Self {
             source: Some(Source::Stored(pieces.into())),
             url,
             close_delimited: false,
             decoder: content_encoding::Decoder::new(content_encoding),
+            wire_length,
             encoded_length: 0,
             recorder: None,
             read_timeout: None,
@@ -453,6 +462,16 @@ impl HttpBody {
     /// was undone): all of them, once it is over; none for a stored one.
     pub(crate) fn encoded_length(&self) -> u64 {
         self.encoded_length
+    }
+
+    /// How long the body will be once decoded, if that is known ahead:
+    /// its length on the wire, when nothing is to decode (a coded body's
+    /// `Content-Length` is the coded length, which says nothing of it).
+    pub(crate) fn expected_len(&self) -> Option<u64> {
+        if self.decoder.decodes() {
+            return None;
+        }
+        self.wire_length
     }
 }
 
@@ -762,6 +781,18 @@ mod tests {
             start: at(origin, start),
             end: at(origin, end),
         }
+    }
+
+    #[test]
+    fn a_bodys_decoded_length_is_known_ahead_only_when_nothing_is_to_decode() {
+        let url = Url::parse("http://a.test/").unwrap();
+        let pieces = vec![Bytes::from_static(b"abc"), Bytes::from_static(b"de")];
+        let stored = |coding| HttpBody::stored(url.clone(), pieces.clone(), coding);
+        assert_eq!(stored(None).expected_len(), Some(5));
+        assert_eq!(stored(Some("identity")).expected_len(), Some(5));
+        // A coded body's length on the wire says nothing of its decoded
+        // one.
+        assert_eq!(stored(Some("gzip")).expected_len(), None);
     }
 
     #[test]

@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<title>Pipes past the rings' limit</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+// How many of `count` loads (promises made one after the other) answered
+// and failed, the answers kept unread.
+async function hold(count, load) {
+  const kept = [];
+  let failed = 0;
+  for (let i = 0; i < count; i++) {
+    try {
+      kept.push(await load(i));
+    } catch (error) {
+      failed++;
+    }
+  }
+  return { kept, failed };
+}
+
+const within = ({ kept, failed }) =>
+  String(kept.length + failed === 520 && kept.length <= 512 && failed >= 8);
+
+const idb = request => new Promise((resolve, reject) => {
+  request.onsuccess = () => resolve(request.result);
+  request.onerror = () => reject(request.error);
+});
+
+(async () => {
+  // A blob the browser keeps (IndexedDB's, longer than stays in a
+  // message), stored before the rings run out.
+  const open = indexedDB.open('boundary-' + Math.random());
+  open.onupgradeneeded = () => open.result.createObjectStore('values');
+  const db = await idb(open);
+  await idb(db.transaction('values', 'readwrite').objectStore('values')
+    .put(new Blob([new Uint8Array(MIB)]), 'blob'));
+  const stored = await idb(db.transaction('values').objectStore('values').get('blob'));
+  // A KiB each, gzipped, of the other site (the page's reports are to go
+  // on): how long a body is once decoded isn't known ahead, so each holds
+  // a ring as long as its pipe.
+  const held = await hold(520, i => fetch(OTHER + '/big?mib=0.001&gzip&n=' + i));
+  window.kept = held;
+  await expect('the fetches past the limit are network errors', within(held), 'true');
+  // Each other load whose body has a pipe: one longer than a free ring
+  // left (the page's own document's) fails as a load does.
+  await expect('a synchronous XHR past the limit is a network error', () => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', '/big?mib=0.001&gzip&n=sync', false);
+    try {
+      xhr.send();
+      return 'sent';
+    } catch (error) {
+      return error.name;
+    }
+  }, 'NetworkError');
+  await expect('a worker whose script is past the limit errs', new Promise(resolve => {
+    const worker = new Worker('/big?mib=1&js&n=worker');
+    worker.onerror = () => resolve('error');
+    worker.onmessage = () => resolve('ran');
+  }), 'error');
+  await expect('a blob the browser keeps is not read past the limit',
+    stored.arrayBuffer().then(() => 'read', error => error.name), 'NotReadableError');
+  // An error page's origin is opaque: its document isn't the page's to see.
+  await expect('a navigation past the limit commits its error page',
+    frame('/big?mib=1&html&stall').then(element => element.contentDocument === null), 'true');
+  // A shared worker's process is its site's: one whose fetches hold its
+  // rings leaves none for the next one's script.
+  window.holder = new SharedWorker('/pages/pipes-past-the-ring-limit-holder.js');
+  const told = await message(window.holder.port);
+  const [kept, failed] = told.data.split(' ').map(Number);
+  await expect('a shared worker\'s fetches past the limit are network errors',
+    within({ kept: { length: kept }, failed }), 'true');
+  await expect('a shared worker whose script is past the limit errs', new Promise(resolve => {
+    const worker = new SharedWorker('/big?mib=1&js&n=shared');
+    worker.onerror = () => resolve('error');
+    worker.port.onmessage = () => resolve('ran');
+  }), 'error');
+  for (const response of held.kept) response.body.cancel();
+  await expect('a navigation after the fetches are let go loads',
+    frame('/big?mib=4&html').then(element => element.contentDocument !== null), 'true');
+  done();
+})();
+</script>

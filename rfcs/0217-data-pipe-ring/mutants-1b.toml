@@ -1,0 +1,260 @@
+# Step 1b: the pipes' bytes in rings, through the endpoint.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "ipc"]
+timeout = 600
+
+# core::pipe
+
+[[mutant]]
+name = "an ended pipe's ring forgotten"
+file = "crates/ipc/src/core/pipe.rs"
+from = '''        self.ended.push((pipe, window.ring));'''
+to = ''''''
+
+[[mutant]]
+name = "where the next bytes go never moves"
+file = "crates/ipc/src/core/pipe.rs"
+from = '''                window.sent = sent;'''
+to = ''''''
+
+[[mutant]]
+name = "a close of a pipe never opened taken for one closed twice"
+file = "crates/ipc/src/core/pipe.rs"
+from = '''    pub fn peer_closed(&mut self, pipe: u32) -> Result<u32, BadMessage> {
+        self.known(pipe)?;'''
+to = '''    pub fn peer_closed(&mut self, pipe: u32) -> Result<u32, BadMessage> {
+'''
+
+# core::region
+
+[[mutant]]
+name = "a pipe's bytes read from the ring's start"
+file = "crates/ipc/src/core/region.rs"
+from = '''    let runs = ring::runs(u64::try_from(len).ok()?, from, u64::try_from(count).ok()?)?;'''
+to = '''    let runs = ring::runs(u64::try_from(len).ok()?, 0, u64::try_from(count).ok()?)?;'''
+
+# endpoint: the writer's end
+
+[[mutant]]
+name = "a ring as long as the pipe whatever the body"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        .map_or(capacity, |len| len.min(capacity));'''
+to = '''        .map_or(capacity, |_| capacity);'''
+
+[[mutant]]
+name = "a ring as long as the body said, past the pipe"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        .map_or(capacity, |len| len.min(capacity));'''
+to = '''        .map_or(capacity, |len| len);'''
+
+[[mutant]]
+name = "a free ring never taken"
+file = "crates/ipc/src/endpoint.rs"
+from = '''    let (ring, ring_len) = match rings.take(class) {'''
+to = '''    let (ring, ring_len) = match None::<(u32, usize)> {'''
+
+[[mutant]]
+name = "a ring made by the end that may not attach"
+file = "crates/ipc/src/endpoint.rs"
+from = '''    if !inner.config.may_attach || !rings.admits(len) {'''
+to = '''    if !rings.admits(len) {'''
+
+[[mutant]]
+name = "bytes written never told"
+file = "crates/ipc/src/endpoint.rs"
+from = '''                        written = written.saturating_add(bytes.len());'''
+to = ''''''
+
+[[mutant]]
+name = "a pipe's end never told"
+file = "crates/ipc/src/endpoint.rs"
+from = '''                let _ = self.inner.control(&Control::PipeEnded { pipe }, Vec::new());'''
+to = ''''''
+
+[[mutant]]
+name = "a closed pipe's ring never given back"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            give_back_ring(inner, &mut out.rings, ring);'''
+to = '''            let _ = ring;'''
+
+[[mutant]]
+name = "free rings kept past the spare"
+file = "crates/ipc/src/endpoint.rs"
+from = '''    for (number, memory) in rings.trim() {'''
+to = '''    for (number, memory) in Vec::<(u32, Arc<P::Memory>)>::new() {'''
+
+[[mutant]]
+name = "a ring let go without the reader told"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        let _dropped = crate::trace::copy_span!("ipc::DropRing", memory.len());
+        let _ = inner.control(&Control::Withdrawn { number }, Vec::new());'''
+to = '''        let _dropped = crate::trace::copy_span!("ipc::DropRing", memory.len());
+        let _ = number;'''
+
+[[mutant]]
+name = "a ring kept that the peer was never told of"
+file = "crates/ipc/src/endpoint.rs"
+from = '''    inner.control(&granted, vec![handle])?;
+    *next_region = after;'''
+to = '''    let _ = inner.control(&granted, vec![handle]);
+    *next_region = after;'''
+
+# endpoint: the reader's end
+
+[[mutant]]
+name = "a reader that goes never closes its pipe"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            .control(&Control::PipeClosed { pipe: self.pipe }, Vec::new());'''
+to = '''            .control(&Control::PipeRead { pipe: self.pipe, count: 0 }, Vec::new());'''
+
+[[mutant]]
+name = "a ring an open pipe has taken again"
+file = "crates/ipc/src/endpoint.rs"
+from = '''                Some((_, false)) => return Err(BadMessage::RingTaken { number: ring }),'''
+to = '''                Some((_, false)) => {}'''
+
+[[mutant]]
+name = "a pipe its reader let go kept as its ring's next is opened"
+file = "crates/ipc/src/endpoint.rs"
+from = '''                Some((held, true)) => drop(incoming.cancel(held)),'''
+to = '''                Some((_, true)) => {}'''
+
+[[mutant]]
+name = "a reader's pipe shorter than its ring"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            let (producer, mut consumer) = data_pipe::create(len);'''
+to = '''            let (producer, mut consumer) = data_pipe::create(len / 2);'''
+
+[[mutant]]
+name = "what was read out of the ring never counted"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            piped.received = piped
+                .received
+                .checked_add(u64::from(count))
+                .ok_or(BadMessage::PipeOverrun { pipe })?;'''
+to = '''            piped.received = piped
+                .received
+                .checked_add(0)
+                .ok_or(BadMessage::PipeOverrun { pipe })?;'''
+
+[[mutant]]
+name = "a host's ring past what it named read"
+file = "crates/ipc/src/endpoint.rs"
+from = '''                .and_then(|count| copy_out_of_ring(&*piped.memory, piped.received, count))
+                .ok_or(BadMessage::PipeOverrun { pipe })?;'''
+to = '''                .and_then(|count| copy_out_of_ring(&*piped.memory, piped.received, count.min(piped.memory.len())))
+                .ok_or(BadMessage::PipeOverrun { pipe })?;'''
+
+# The browser's rings for a renderer: kept up to the spare (the second
+# small script's pipe makes none).
+
+[[mutant]]
+name = "no free ring kept for a renderer"
+file = "crates/protocol/src/control_channel.rs"
+from = '''        ring_spare: if browser { RING_SPARE } else { 0 },'''
+to = '''        ring_spare: 0,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "hot_paths::"]
+
+# net: how long a body is, ahead
+
+[[mutant]]
+name = "a coded body's length on the wire taken for its own"
+file = "crates/net/src/http.rs"
+from = '''        if self.decoder.decodes() {
+            return None;
+        }
+        self.wire_length'''
+to = '''        self.wire_length
+
+
+'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--lib", "--", "url_loader::tests", "http::tests"]
+
+[[mutant]]
+name = "a body of no coding taken for a coded one"
+file = "crates/net/src/content_encoding.rs"
+from = '''        !self.codings.is_empty()'''
+to = '''        self.codings.is_empty()'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--lib", "--", "url_loader::tests", "http::tests"]
+
+[[mutant]]
+name = "a body read ahead whole of no known length"
+file = "crates/net/src/url_loader.rs"
+from = '''            Source::Over => u64::try_from(self.ahead.as_ref().map_or(0, Bytes::len)).ok(),'''
+to = '''            Source::Over => None,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--lib", "--", "url_loader::tests", "http::tests"]
+
+[[mutant]]
+name = "a blob's length not known ahead"
+file = "crates/net/src/url_loader.rs"
+from = '''            Source::Blob(body, _) => Some(body.total_len()),'''
+to = '''            Source::Blob(..) => None,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--lib", "--", "url_loader::tests", "http::tests"]
+
+[[mutant]]
+name = "a discarded body as long as it would have been"
+file = "crates/net/src/url_loader.rs"
+from = '''        if self.discarded {
+            return Some(0);
+        }
+        match &self.source {'''
+to = '''        match &self.source {
+
+
+'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--lib", "--", "url_loader::tests", "http::tests"]
+
+[[mutant]]
+name = "an HTTP body's length on the wire not known"
+file = "crates/net/src/http.rs"
+from = '''        let wire_length = response.content_length();'''
+to = '''        let wire_length = None;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "hot_paths::"]
+
+[[mutant]]
+name = "a body's pipe not told its length"
+file = "crates/net/src/lib.rs"
+from = '''    if let Some(len) = body.expected_len() {
+        consumer.set_expected_len(len);
+    }'''
+to = '''    let _ = body.expected_len();
+
+'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "hot_paths::"]
+
+# blob_storage
+
+[[mutant]]
+name = "a blob's pipe not told its length"
+file = "crates/blob_storage/src/lib.rs"
+from = '''        consumer.set_expected_len(len);'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "blob_storage"]
+
+[[mutant]]
+name = "an empty blob's pipe not told it is empty"
+file = "crates/blob_storage/src/lib.rs"
+from = '''                consumer.set_expected_len(0);'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "blob_storage"]
+
+# browser: a navigation whose commit has no ring
+
+[[mutant]]
+name = "a commit refused for want of a ring fails its navigation"
+file = "crates/browser/src/web_contents.rs"
+from = '''            (Some(Err(SendError::Refused)), Some((params, url, initiator_renderer))) => {'''
+to = '''            (Some(Err(SendError::Refused)), Some((params, url, initiator_renderer))) if false => {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "python3", "scripts/test.py", "boundary", "pipes-past-the-ring-limit"]
+timeout = 2400

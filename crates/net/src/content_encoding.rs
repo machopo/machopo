@@ -52,6 +52,12 @@ impl Decoder {
         }
     }
 
+    /// Whether it undoes any coding: if not, each piece is as it came, and
+    /// the body as long as on the wire.
+    pub(crate) const fn decodes(&self) -> bool {
+        !self.codings.is_empty()
+    }
+
     /// What `piece`, the next of the body, decodes to: perhaps nothing yet.
     pub(crate) fn push(&mut self, piece: Bytes) -> Result<Bytes, String> {
         if self.codings.is_empty() || piece.is_empty() {

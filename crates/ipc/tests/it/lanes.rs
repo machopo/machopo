@@ -44,6 +44,8 @@ fn config(host: bool) -> Config {
         peer_may_attach: !host,
         peer_may_open_pipes: !host,
         region_limit: 4 * TILE,
+        ring_limit: 4 * TILE,
+        ring_spare: 4 * TILE,
         peer_region_limit: 4 * TILE,
         queue_limit: MAX_QUEUED_BYTES,
     }
@@ -476,7 +478,7 @@ fn rogue(to: Local) -> channel::Sender<Local> {
     .0
 }
 
-fn control(sender: &channel::Sender<Local>, control: &Control<'_>) {
+fn control(sender: &channel::Sender<Local>, control: &Control) {
     let mut payload = Vec::new();
     control.encode(&mut payload);
     sender.send(CONTROL_DESTINATION, &payload, vec![]).unwrap();

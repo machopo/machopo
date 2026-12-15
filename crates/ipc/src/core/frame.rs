@@ -63,6 +63,11 @@ pub enum BadMessage {
     PipeOverRead { pipe: u32 },
     /// More of a pipe's bytes sent than its reader has room for.
     PipeOverrun { pipe: u32 },
+    /// A pipe closed that isn't open: closed before, or never opened to
+    /// this peer.
+    PipeNotOpen { pipe: u32 },
+    /// A pipe opened in a ring another open pipe has.
+    RingTaken { number: u32 },
     /// A handle the message didn't come with, or one named twice.
     UnknownHandle { index: u32 },
 }
@@ -99,6 +104,10 @@ impl fmt::Display for BadMessage {
             Self::PipeOverRead { pipe } => write!(f, "more of pipe {pipe} read than was sent"),
             Self::PipeOverrun { pipe } => {
                 write!(f, "more of pipe {pipe} sent than there is room for")
+            }
+            Self::PipeNotOpen { pipe } => write!(f, "pipe {pipe} closed, which isn't open"),
+            Self::RingTaken { number } => {
+                write!(f, "a pipe opened in region {number}, another open pipe's")
             }
             Self::UnknownHandle { index } => {
                 write!(f, "handle {index}, which the message didn't come with")

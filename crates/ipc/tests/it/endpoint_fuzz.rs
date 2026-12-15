@@ -2,8 +2,9 @@
 //! (`fuzz/fuzz_targets/endpoint.rs` includes this file): a host's end,
 //! and a child's end that sends whatever the input says, as frames the
 //! channel takes: to any destination, the core's own among them, with
-//! handles or without, while the host sends large bytes, opens pipes and
-//! grants regions of its own accord, and hands what the child sends in
+//! handles or without, while the host sends large bytes, opens pipes (in
+//! rings it makes, uses again and lets go) and grants regions of its own
+//! accord, and hands what the child sends in
 //! shared memory on to another child, one of ours, to which the child
 //! has a lane. Whatever comes, the host doesn't panic or read outside a
 //! region (the fuzzer runs with ASan), once it says the channel is over
@@ -17,7 +18,7 @@ use bytes::Bytes;
 use ipc::core::channel::{self, Gone, MAX_QUEUED_BYTES};
 use ipc::core::control::CONTROL_DESTINATION;
 use ipc::core::frame::BadMessage;
-use ipc::core::region::{HeapMemory, MIN_REGION_LEN};
+use ipc::core::region::{HeapMemory, MIN_REGION_LEN, class_len};
 use ipc::data_pipe::{self, Consumer};
 use ipc::endpoint::{self, Config, Endpoint, Event, Handler, Link, Received, SendError};
 use ipc::local::{self, Local};
@@ -81,6 +82,8 @@ impl<H: Handler<Local>> Ours<H> {
                 peer_may_attach: !host,
                 peer_may_open_pipes: false,
                 region_limit: 4 * MIN_REGION_LEN,
+                ring_limit: 4 * MIN_REGION_LEN,
+                ring_spare: 4 * MIN_REGION_LEN,
                 peer_region_limit: 4 * MIN_REGION_LEN,
                 queue_limit: MAX_QUEUED_BYTES,
             },
@@ -134,6 +137,17 @@ impl Handler<Local> for Counter {
     }
 }
 
+/// A pipe whose ring would hold `len` was refused: one more ring for it
+/// would be past the limit.
+fn assert_no_ring_for(host: &Link<Local>, len: usize) {
+    let class = class_len(len).unwrap();
+    let (total, free) = host.rings();
+    assert!(
+        total + class > 4 * MIN_REGION_LEN,
+        "a pipe of {len} refused with rings of {total}, {free} free"
+    );
+}
+
 /// One input: steps of an operation, an argument, a length and that many
 /// bytes.
 pub fn run(data: &[u8]) {
@@ -152,6 +166,10 @@ fn run_counting(data: &[u8]) -> (usize, u64) {
             peer_may_attach: false,
             peer_may_open_pipes: false,
             region_limit: 4 * MIN_REGION_LEN,
+            // Few enough for pipes to find none, and a free one let go
+            // as soon as another is.
+            ring_limit: 4 * MIN_REGION_LEN,
+            ring_spare: MIN_REGION_LEN,
             peer_region_limit: 4 * MIN_REGION_LEN,
             queue_limit: MAX_QUEUED_BYTES,
         },
@@ -218,16 +236,23 @@ fn run_counting(data: &[u8]) -> (usize, u64) {
             }
             // A pipe in a message, opened by the message itself.
             5 if arg % 3 == 2 => {
-                let (mut source, consumer) = data_pipe::create(usize::from(*arg).max(1) * 64);
+                let capacity = usize::from(*arg).max(1) * 1024;
+                let (mut source, consumer) = data_pipe::create(capacity);
                 let sent = host.send(
                     0,
                     &Msg::Many(vec![Msg::Text("with a pipe".into()), Msg::Piped(consumer)]),
                 );
-                assert_eq!(
-                    sent.is_err(),
-                    gone.is_some(),
-                    "{sent:?} with the channel {gone:?}"
-                );
+                match sent {
+                    Err(SendError::Refused) => {
+                        assert!(gone.is_none());
+                        assert_no_ring_for(&host, capacity);
+                    }
+                    _ => assert_eq!(
+                        sent.is_err(),
+                        gone.is_some(),
+                        "{sent:?} with the channel {gone:?}"
+                    ),
+                }
                 let written = source.try_write(Bytes::copy_from_slice(bytes));
                 // Not sent: the pipe went with the message.
                 if sent.is_err() && !bytes.is_empty() {
@@ -238,8 +263,18 @@ fn run_counting(data: &[u8]) -> (usize, u64) {
                 }
             }
             5 => {
-                let (mut source, consumer) = data_pipe::create(1 << 16);
-                match host.open_pipe(consumer, u32::from(*arg)) {
+                // Of a length known ahead, or not.
+                let capacity = usize::from(*arg).max(1) * 1024;
+                let (mut source, mut consumer) = data_pipe::create(capacity);
+                if arg % 3 == 1 {
+                    consumer.set_expected_len(bytes.len() as u64);
+                }
+                let ring = if arg % 3 == 1 {
+                    bytes.len().min(capacity)
+                } else {
+                    capacity
+                };
+                match host.open_pipe(consumer) {
                     Ok(pipe) => {
                         assert!(gone.is_none());
                         let _ = host.send(0, &Msg::Stream { pipe });
@@ -248,7 +283,11 @@ fn run_counting(data: &[u8]) -> (usize, u64) {
                             sources.push(source);
                         }
                     }
-                    Err(error) => assert!(matches!(error, SendError::Gone(_)) && gone.is_some()),
+                    Err(SendError::Refused) => {
+                        assert!(gone.is_none());
+                        assert_no_ring_for(&host, ring);
+                    }
+                    Err(SendError::Gone(_)) => assert!(gone.is_some()),
                 }
             }
             6 => host.grant_to_peer(usize::from(*arg) * 1024),
@@ -296,6 +335,15 @@ fn run_counting(data: &[u8]) -> (usize, u64) {
         }
         let (total, free) = host.regions();
         assert!(free <= total && total <= 4 * MIN_REGION_LEN);
+        let (total, free) = host.rings();
+        assert!(free <= total && total <= 4 * MIN_REGION_LEN);
+        assert!(
+            free <= MIN_REGION_LEN,
+            "free rings past the spare are let go"
+        );
+        if gone.is_some() {
+            assert_eq!(total, 0, "rings went with the channel");
+        }
     }
     // The channel's own count: the process's is every test's that relays
     // meanwhile.
@@ -313,7 +361,7 @@ fn seeds_run() {
         step
     };
     let message = |msg: &Msg| postcard::to_allocvec(msg).unwrap();
-    let control = |control: Control<'_>| {
+    let control = |control: Control| {
         let mut payload = Vec::new();
         control.encode(&mut payload);
         payload
@@ -334,7 +382,7 @@ fn seeds_run() {
         step(0, 4, &control(Control::Released(vec![0]))),
         step(0, 4, &control(Control::PipeRead { pipe: 0, count: 10 })),
         step(4, 200, &[]),
-        step(0, 4, &control(Control::PipeCancelled { pipe: 0 })),
+        step(0, 4, &control(Control::PipeClosed { pipe: 0 })),
         step(7, 0, &[]),
     ];
     run(&good.concat());
@@ -432,22 +480,8 @@ fn seeds_run() {
                 writable: false,
             }),
         ),
-        step(
-            0,
-            4,
-            &control(Control::PipeOpened {
-                pipe: 0,
-                capacity: 100,
-            }),
-        ),
-        step(
-            0,
-            4,
-            &control(Control::PipeData {
-                pipe: 0,
-                bytes: b"x",
-            }),
-        ),
+        step(0, 4, &control(Control::PipeOpened { pipe: 0, ring: 0 })),
+        step(0, 4, &control(Control::PipeData { pipe: 0, count: 1 })),
         step(
             0,
             4,
@@ -458,7 +492,12 @@ fn seeds_run() {
         ),
         step(0, 4, &control(Control::PipeRead { pipe: 5, count: 0 })),
         step(0, 4, &control(Control::PipeEnded { pipe: 0 })),
-        step(0, 4, &control(Control::PipeCancelled { pipe: 3 })),
+        step(0, 4, &control(Control::PipeClosed { pipe: 3 })),
+        [
+            step(0, 4, &control(Control::PipeClosed { pipe: 0 })),
+            step(0, 4, &control(Control::PipeClosed { pipe: 0 })),
+        ]
+        .concat(),
         step(0, 4, &[]),
     ];
     for one in &wrong {

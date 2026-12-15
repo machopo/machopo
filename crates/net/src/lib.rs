@@ -983,7 +983,10 @@ async fn stream_body(
 ) -> CompletionStatus {
     let url_loader::Response { head, mut body, .. } = response;
     let url = head.url.clone();
-    let (mut producer, consumer) = data_pipe::create(BODY_PIPE_CAPACITY);
+    let (mut producer, mut consumer) = data_pipe::create(BODY_PIPE_CAPACITY);
+    if let Some(len) = body.expected_len() {
+        consumer.set_expected_len(len);
+    }
     client.on_receive_response(head, consumer);
     let error = loop {
         let piece = match body.next().await {

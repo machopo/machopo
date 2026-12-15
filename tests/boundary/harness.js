@@ -5,8 +5,10 @@
 const MIB = 1 << 20;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // Without a referrer: a page whose URL a scenario makes long is to have its
-// reports arrive as they would from any page.
-const report = query => fetch('/report?' + query, { referrerPolicy: 'no-referrer' }).catch(() => {});
+// reports arrive as they would from any page. The answer's body is let go
+// at once: one unread holds what its pipe holds until it is collected.
+const report = query => fetch('/report?' + query, { referrerPolicy: 'no-referrer' })
+  .then(response => response.body && response.body.cancel()).catch(() => {});
 
 // The other site: the server is at both, and a page at one has its frames
 // of the other in another renderer.

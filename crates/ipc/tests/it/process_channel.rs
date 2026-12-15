@@ -54,6 +54,8 @@ pub(crate) fn config(host: bool) -> Config {
         peer_may_attach: !host,
         peer_may_open_pipes: !host,
         region_limit: 8 << 20,
+        ring_limit: 8 << 20,
+        ring_spare: 8 << 20,
         peer_region_limit: 8 << 20,
         queue_limit: MAX_QUEUED_BYTES,
     }
@@ -115,6 +117,9 @@ impl Handler<Channel> for Echo {
                             Read::Done => break,
                         }
                     }
+                    // Let go before the answer: the host hears of it
+                    // first.
+                    drop(reader);
                     let _ = link.send(0, &Msg::Text(format!("pipe {len} {sum}")));
                 });
                 return Ok(());
@@ -494,7 +499,7 @@ fn a_host_and_a_child_talk() {
     // A pipe.
     let stream = pattern(700 * KIB, 9);
     let (mut source, consumer) = data_pipe::create(128 * KIB);
-    let pipe = host.link.open_pipe(consumer, 128 * KIB as u32).unwrap();
+    let pipe = host.link.open_pipe(consumer).unwrap();
     host.link.send(0, &Msg::Stream { pipe }).unwrap();
     let mut at = 0;
     let started = Instant::now();
@@ -516,6 +521,11 @@ fn a_host_and_a_child_talk() {
     assert_eq!(
         host.next(),
         (0, Msg::Text(format!("pipe {} {sum}", stream.len())))
+    );
+    assert_eq!(
+        host.link.rings(),
+        (128 * KIB, 128 * KIB),
+        "its ring, free for the next pipe"
     );
 
     // The child closes its end: the host hears.

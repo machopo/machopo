@@ -1,40 +1,55 @@
-//! A data pipe across the channel (the place of Mojo's data pipe, which is
-//! a ring in shared memory; here its bytes are messages): the writer's end
-//! sends the pipe's bytes a piece at a time, never more than the pipe's
-//! capacity past what the reader said it read, and the reader says so
-//! each time it has read half the capacity. So a reader that stops
-//! reading stops its writer, with no state the two share but the messages
-//! ([`Control`](super::control::Control)'s `Pipe*`).
+//! A data pipe across the channel (the place of Mojo's data pipe): the
+//! writer's end writes the pipe's bytes into a ring, a region the reader's
+//! end maps only to read ([`super::ring`] says where each byte goes), and
+//! tells it how many; never more than the ring's length past what the
+//! reader said it read, and the reader says so each time it has read half
+//! of it. So a reader that stops reading stops its writer, and the writer
+//! never writes over what the reader has yet to read. The reader says once
+//! that it let the pipe go (`PipeClosed`), whether it read to the end or
+//! not: only then is the ring another pipe's, as only then is nothing of
+//! this pipe's read from it ([`Control`](super::control::Control)'s
+//! `Pipe*`).
 //!
 //! A pipe is a number its writer's end gave it, each higher than the
 //! last and none used twice. That is how either end tells a message for a
-//! pipe that is over (the reader cancelled while bytes were on their way,
+//! pipe that is over (the reader closed it while bytes were on their way,
 //! the writer ended while a report was: let go) from one for a pipe that
 //! never was (a bad message).
 
 use super::credit;
 use super::frame::BadMessage;
 
-/// The most of a pipe's bytes in one message: past this a message costs
-/// more to copy than a second one costs to send, and what is behind it on
-/// the channel (input, frames) waits longer.
-pub const MAX_PIPE_CHUNK: usize = 64 << 10;
-
-/// What a pipe's writer may send: its capacity, less what it sent that
-/// the reader hasn't said it read.
+/// What a pipe's writer may send: its ring's length, less what it sent
+/// that the reader hasn't said it read.
 #[derive(Debug)]
 struct Window {
     capacity: u64,
     unread: u64,
+    /// All it sent: where in the ring the next byte goes.
+    sent: u64,
+    ring: u32,
 }
 
-/// The pipes this end writes (the sending half): their numbers and their
-/// credit.
+/// Where a pipe's next bytes go: its ring, all it sent before, and how
+/// many of those its reader has yet to read (what [`super::ring::write_runs`]
+/// takes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Writing {
+    pub ring: u32,
+    pub sent: u64,
+    pub unread: u64,
+}
+
+/// The pipes this end writes (the sending half): their numbers, their
+/// rings and their credit.
 #[derive(Debug, Default)]
 pub struct Outgoing {
     /// The next pipe's number: one past the highest given out.
     next: u32,
     open: Vec<(u32, Window)>,
+    /// The pipes the writer ended whose readers haven't let them go, and
+    /// their rings.
+    ended: Vec<(u32, u32)>,
 }
 
 impl Outgoing {
@@ -49,56 +64,82 @@ impl Outgoing {
             .map(|(_, window)| window)
     }
 
-    /// A new pipe whose reader holds at most `capacity` unread bytes (at
-    /// least one): its number, for the message that opens it. `None` when
-    /// the numbers are spent.
-    pub fn open(&mut self, capacity: u32) -> Option<u32> {
+    /// A new pipe whose bytes go in `ring`, `len` bytes long (at least
+    /// one): its number, for the message that opens it. `None` when the
+    /// numbers are spent.
+    pub fn open(&mut self, ring: u32, len: usize) -> Option<u32> {
         let pipe = self.next;
         // The last number there is opens no pipe: nothing is past it for
         // `next` to be.
         self.next = pipe.checked_add(1)?;
         let window = Window {
-            capacity: u64::from(capacity.max(1)),
+            capacity: u64::try_from(len.max(1)).unwrap_or(u64::MAX),
             unread: 0,
+            sent: 0,
+            ring,
         };
         self.open.push((pipe, window));
         Some(pipe)
     }
 
-    /// How many of the pipe's bytes may be sent now, in one message: none
-    /// for a pipe that is over.
+    /// How many of the pipe's bytes may be sent now: none for a pipe that
+    /// is over.
     pub fn room(&mut self, pipe: u32) -> usize {
         let room = self
             .window(pipe)
             .map_or(0, |window| credit::room(window.capacity, window.unread));
-        usize::try_from(room).map_or(MAX_PIPE_CHUNK, |room| room.min(MAX_PIPE_CHUNK))
+        // No more than the ring's length, a `usize`.
+        usize::try_from(room).unwrap_or(usize::MAX)
     }
 
-    /// `len` of the pipe's bytes are being sent. `false`, and nothing
-    /// counted, when that is more than there is room for: they aren't to
-    /// be sent.
+    /// Where the open pipe's next bytes go.
+    pub fn writing(&mut self, pipe: u32) -> Option<Writing> {
+        self.window(pipe).map(|window| Writing {
+            ring: window.ring,
+            sent: window.sent,
+            unread: window.unread,
+        })
+    }
+
+    /// `len` of the pipe's bytes were written into its ring. `false`, and
+    /// nothing counted, when that is more than there is room for: they
+    /// aren't to be told of.
     pub fn sent(&mut self, pipe: u32, len: usize) -> bool {
         let Some(window) = self.window(pipe) else {
             return false;
         };
-        let after = u64::try_from(len)
-            .ok()
-            .and_then(|len| credit::sent(window.capacity, window.unread, len));
+        let Ok(len) = u64::try_from(len) else {
+            return false;
+        };
+        let after =
+            credit::sent(window.capacity, window.unread, len).zip(window.sent.checked_add(len));
         match after {
-            Some(unread) => {
+            Some((unread, sent)) => {
                 window.unread = unread;
+                window.sent = sent;
                 true
             }
             None => false,
         }
     }
 
-    /// The writer is done with the pipe, or lets it go. `false` when it
-    /// was over already.
+    /// The writer is done with the pipe, or lets it go: it sends no more,
+    /// and its ring stays the pipe's until the reader closes it. `false`
+    /// when it was over already.
     pub fn end(&mut self, pipe: u32) -> bool {
-        let before = self.open.len();
-        self.open.retain(|(number, _)| *number != pipe);
-        self.open.len() != before
+        let Some(i) = self.open.iter().position(|(number, _)| *number == pipe) else {
+            return false;
+        };
+        let (_, window) = self.open.swap_remove(i);
+        self.ended.push((pipe, window.ring));
+        true
+    }
+
+    /// The pipe's opening never reached the peer: nothing will close it.
+    /// Its ring, free again.
+    pub fn forget(&mut self, pipe: u32) -> Option<u32> {
+        let i = self.open.iter().position(|(number, _)| *number == pipe)?;
+        Some(self.open.swap_remove(i).1.ring)
     }
 
     /// A message about a pipe this end never opened is a bad one.
@@ -127,11 +168,21 @@ impl Outgoing {
         }
     }
 
-    /// The peer wants no more of the pipe: whether it was still open (its
-    /// writer is to stop).
-    pub fn peer_cancelled(&mut self, pipe: u32) -> Result<bool, BadMessage> {
+    /// The peer let the pipe go: its ring, which nothing of the pipe's is
+    /// read from now. A pipe still open is over (its writer has no room
+    /// from now on, and stops). A pipe closed twice, or one the peer was
+    /// never told of, is a bad message.
+    pub fn peer_closed(&mut self, pipe: u32) -> Result<u32, BadMessage> {
         self.known(pipe)?;
-        Ok(self.end(pipe))
+        if let Some(ring) = self.forget(pipe) {
+            return Ok(ring);
+        }
+        let i = self
+            .ended
+            .iter()
+            .position(|(number, _)| *number == pipe)
+            .ok_or(BadMessage::PipeNotOpen { pipe })?;
+        Ok(self.ended.swap_remove(i).1)
     }
 
     /// The pipes still open.
@@ -234,6 +285,11 @@ impl<P> Incoming<P> {
         let i = self.open.iter().position(|(number, _)| *number == pipe)?;
         Some(self.open.swap_remove(i).1)
     }
+
+    /// The pipes open, and what is kept for each.
+    pub fn open_pipes(&self) -> impl Iterator<Item = (u32, &P)> {
+        self.open.iter().map(|(pipe, with)| (*pipe, with))
+    }
 }
 
 #[cfg(test)]
@@ -243,7 +299,7 @@ mod tests {
     #[test]
     fn a_writer_sends_no_more_than_the_reader_has_room_for() {
         let mut pipes = Outgoing::new();
-        let pipe = pipes.open(100).unwrap();
+        let pipe = pipes.open(7, 100).unwrap();
         assert_eq!(pipes.room(pipe), 100);
         assert!(pipes.sent(pipe, 60));
         assert_eq!(pipes.room(pipe), 40);
@@ -263,7 +319,7 @@ mod tests {
     #[test]
     fn a_report_of_more_than_was_sent_is_a_bad_message() {
         let mut pipes = Outgoing::new();
-        let pipe = pipes.open(100).unwrap();
+        let pipe = pipes.open(7, 100).unwrap();
         assert_eq!(
             pipes.peer_read(pipe, 1),
             Err(BadMessage::PipeOverRead { pipe })
@@ -283,29 +339,55 @@ mod tests {
     }
 
     #[test]
-    fn one_message_holds_at_most_a_chunk() {
+    fn the_next_bytes_go_after_all_that_was_sent() {
         let mut pipes = Outgoing::new();
-        let pipe = pipes.open(512 << 10).unwrap();
-        assert_eq!(pipes.room(pipe), MAX_PIPE_CHUNK);
-        for _ in 0..7 {
-            assert!(pipes.sent(pipe, MAX_PIPE_CHUNK));
-        }
-        assert_eq!(pipes.room(pipe), MAX_PIPE_CHUNK);
-        assert!(pipes.sent(pipe, MAX_PIPE_CHUNK - 1));
-        assert_eq!(pipes.room(pipe), 1);
-        // A pipe of no capacity holds a byte.
-        let small = pipes.open(0).unwrap();
+        let pipe = pipes.open(7, 100).unwrap();
+        // The whole ring at once: there is no smaller piece.
+        assert_eq!(pipes.room(pipe), 100);
+        let at = |pipes: &mut Outgoing| pipes.writing(pipe).unwrap();
+        assert_eq!(
+            at(&mut pipes),
+            Writing {
+                ring: 7,
+                sent: 0,
+                unread: 0
+            }
+        );
+        assert!(pipes.sent(pipe, 60));
+        assert!(!pipes.sent(pipe, 41));
+        assert_eq!(
+            at(&mut pipes),
+            Writing {
+                ring: 7,
+                sent: 60,
+                unread: 60
+            },
+            "what wasn't counted moved nothing"
+        );
+        assert_eq!(pipes.peer_read(pipe, 60), Ok(()));
+        assert!(pipes.sent(pipe, 100));
+        assert_eq!(
+            at(&mut pipes),
+            Writing {
+                ring: 7,
+                sent: 160,
+                unread: 100
+            },
+            "what was read gives room; what was sent only grows"
+        );
+        // A ring of none holds a byte.
+        let small = pipes.open(8, 0).unwrap();
         assert_eq!(pipes.room(small), 1);
-        // The largest: its room is still a chunk.
-        let large = pipes.open(u32::MAX).unwrap();
-        assert_eq!(pipes.room(large), MAX_PIPE_CHUNK);
+        assert_eq!(pipes.writing(small).map(|w| w.ring), Some(8));
+        assert!(pipes.end(pipe));
+        assert_eq!(pipes.writing(pipe), None, "an ended pipe writes nothing");
     }
 
     #[test]
     fn pipes_have_numbers_of_their_own_and_credit_of_their_own() {
         let mut pipes = Outgoing::new();
-        let first = pipes.open(10).unwrap();
-        let second = pipes.open(20).unwrap();
+        let first = pipes.open(1, 10).unwrap();
+        let second = pipes.open(2, 20).unwrap();
         assert_eq!((first, second), (0, 1));
         assert!(pipes.sent(first, 10));
         assert_eq!(pipes.room(first), 0);
@@ -317,9 +399,9 @@ mod tests {
         assert_eq!(pipes.open_pipes().collect::<Vec<_>>(), [0, 1]);
         assert!(pipes.end(first));
         assert_eq!(pipes.open_pipes().collect::<Vec<_>>(), [1]);
-        assert_eq!(pipes.open(5), Some(2), "a number isn't used again");
+        assert_eq!(pipes.open(1, 5), Some(2), "a number isn't used again");
         // Ending one in the middle leaves those on both sides of it.
-        let third = pipes.open(30).unwrap();
+        let third = pipes.open(3, 30).unwrap();
         assert!(pipes.sent(second, 7));
         assert!(pipes.end(2));
         assert_eq!(pipes.open_pipes().collect::<Vec<_>>(), [second, third]);
@@ -335,17 +417,17 @@ mod tests {
             Err(BadMessage::UnknownPipe { pipe: 0 })
         );
         assert_eq!(
-            pipes.peer_cancelled(0),
+            pipes.peer_closed(0),
             Err(BadMessage::UnknownPipe { pipe: 0 })
         );
-        let pipe = pipes.open(10).unwrap();
+        let pipe = pipes.open(7, 10).unwrap();
         assert!(pipes.sent(pipe, 10));
         assert_eq!(
             pipes.peer_read(pipe + 1, 0),
             Err(BadMessage::UnknownPipe { pipe: pipe + 1 })
         );
         assert_eq!(
-            pipes.peer_cancelled(pipe + 1),
+            pipes.peer_closed(pipe + 1),
             Err(BadMessage::UnknownPipe { pipe: pipe + 1 })
         );
         // The writer ended it; the reader's report was on its way.
@@ -357,16 +439,52 @@ mod tests {
             Ok(()),
             "whatever it says: there is nothing to give room in"
         );
-        assert_eq!(pipes.peer_cancelled(pipe), Ok(false));
         assert_eq!(pipes.room(pipe), 0);
         assert!(!pipes.sent(pipe, 1));
         assert!(!pipes.sent(pipe, 0));
-        // The reader cancels one that is open: its writer is to stop.
-        let pipe = pipes.open(10).unwrap();
-        assert_eq!(pipes.peer_cancelled(pipe), Ok(true));
-        assert_eq!(pipes.peer_cancelled(pipe), Ok(false));
+        // Its reader lets it go: the ring is free; the writer had stopped.
+        assert_eq!(pipes.peer_closed(pipe), Ok(7));
+        assert_eq!(
+            pipes.peer_read(pipe, 5),
+            Ok(()),
+            "a report before the close"
+        );
+        // The reader closes one that is open: its writer is to stop.
+        let pipe = pipes.open(8, 10).unwrap();
+        assert_eq!(pipes.peer_closed(pipe), Ok(8));
         assert_eq!(pipes.room(pipe), 0);
         assert_eq!(pipes.open_pipes().count(), 0);
+        assert!(!pipes.end(pipe), "over");
+    }
+
+    #[test]
+    fn a_pipe_is_closed_once() {
+        let mut pipes = Outgoing::new();
+        let open = pipes.open(1, 10).unwrap();
+        let ended = pipes.open(2, 10).unwrap();
+        assert!(pipes.end(ended));
+        assert_eq!(pipes.peer_closed(open), Ok(1));
+        assert_eq!(pipes.peer_closed(ended), Ok(2));
+        for pipe in [open, ended] {
+            assert_eq!(
+                pipes.peer_closed(pipe),
+                Err(BadMessage::PipeNotOpen { pipe }),
+                "its ring may be another pipe's by now"
+            );
+        }
+        // One whose opening never went: the peer never heard of it.
+        let forgotten = pipes.open(3, 10).unwrap();
+        assert_eq!(pipes.forget(forgotten), Some(3));
+        assert_eq!(pipes.forget(forgotten), None);
+        assert_eq!(
+            pipes.peer_closed(forgotten),
+            Err(BadMessage::PipeNotOpen { pipe: forgotten })
+        );
+        // An ended one is forgotten by nothing: its reader closes it.
+        let ended = pipes.open(4, 10).unwrap();
+        assert!(pipes.end(ended));
+        assert_eq!(pipes.forget(ended), None);
+        assert_eq!(pipes.peer_closed(ended), Ok(4));
     }
 
     #[test]
@@ -406,7 +524,7 @@ mod tests {
         for capacity in [1u32, 2, 3, 7, 64, 1000] {
             for step in [1usize, 2, 3, 5, 64, 999] {
                 let mut pipes = Outgoing::new();
-                let pipe = pipes.open(capacity).unwrap();
+                let pipe = pipes.open(0, capacity as usize).unwrap();
                 let mut report = ReadReport::new(capacity);
                 let mut held = 0usize;
                 for _ in 0..50 {

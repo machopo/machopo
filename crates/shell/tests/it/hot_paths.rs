@@ -17,8 +17,9 @@ use crate::automation_pipe::{Browser, script, server};
 use crate::trace::{BEGIN, INSTANT, Trace, renderer_files, trace_file};
 
 /// What one run counted between two marks: each slice of the counted
-/// kinds (`Send`, `Receive`, `SyncCall`, `ipc::Copy…`), by name, and on
-/// which thread.
+/// kinds (`Send`, `Receive`, `SyncCall`, `ipc::Copy…`, and the rings a
+/// channel makes and lets go for its data pipes), by name, and on which
+/// thread.
 #[derive(Debug, Default)]
 struct Counted {
     /// Each name and thread, with how many slices.
@@ -39,7 +40,8 @@ impl Counted {
     /// the frame pipeline's messages unless `frames` (what a change on
     /// the page shows costs a frame, which the frame's own test counts).
     /// A copy is `n unit name [thread]`: how many `unit`s the thread
-    /// copied that way, to the nearest, of the copies of 1 KiB or more.
+    /// copied that way, to the nearest, of the copies of 1 KiB or more. A
+    /// ring made or let go is `n name of k KiB [thread]`.
     /// Every message's own bytes are copied into its frame (a few dozen
     /// bytes, left out), a message around a body is longer or shorter as
     /// its headers are, and a streamed body comes in as many pieces as
@@ -53,6 +55,17 @@ impl Counted {
                 || name.contains("CompositorMsg::BeginFrame")
                 || name.contains("CompositorMsg::SharedImagePixelsReturned");
             if frame && !frames {
+                continue;
+            }
+            let ring = name
+                .strip_prefix("ipc::")
+                .filter(|ring| ring.starts_with("NewRing ") || ring.starts_with("DropRing "))
+                .and_then(|ring| ring.split_once(' '));
+            if let Some((ring, bytes)) = ring {
+                let kib = bytes.parse::<u64>().unwrap() / 1024;
+                *messages
+                    .entry(format!("ipc::{ring} of {kib} KiB [{thread}]"))
+                    .or_default() += count;
                 continue;
             }
             let Some((copy, bytes)) = name
@@ -150,9 +163,16 @@ fn between(file: &Path, from: Edge<'_>, to: Edge<'_>) -> Counted {
     let mut counted = Counted::default();
     for trace in &traces {
         for event in &trace.events {
-            let counts = ["Send ", "Receive ", "SyncCall", "ipc::Copy"]
-                .iter()
-                .any(|kind| event.name.starts_with(kind));
+            let counts = [
+                "Send ",
+                "Receive ",
+                "SyncCall",
+                "ipc::Copy",
+                "ipc::NewRing",
+                "ipc::DropRing",
+            ]
+            .iter()
+            .any(|kind| event.name.starts_with(kind));
             let automation = event.name.contains("WebDriver") || event.name.contains("DevTools");
             if event.kind != BEGIN || !counts || automation || event.time < from || event.time >= to
             {
@@ -278,34 +298,38 @@ const MARKS: (Edge<'_>, Edge<'_>) = (Edge::Mark("before"), Edge::Mark("after"));
 /// renderer's IO thread collects the body and hands the main thread one
 /// answer with the whole body (a script's isn't streamed); within one
 /// process, the network service's thread does as it writes the pipe.
-/// Across processes the body is copied three times: into its message,
-/// into the message's frame, and out of it; within one, not at all.
+/// Across processes the body is copied twice: into the pipe's ring of
+/// shared memory, and out of it; within one, not at all. The first pipe
+/// of the renderer's makes the ring (as short as the body allows: its
+/// length is known); the next has it again, let go as the first was read.
 #[test]
 fn a_small_script() {
+    let script = || Route::ok("text/javascript", format!("//{}", "a".repeat(1022)));
     let routes = [
         ("/", Route::ok("text/html", "<!DOCTYPE html>")),
-        (
-            "/one-kib.js",
-            Route::ok("text/javascript", format!("//{}", "a".repeat(1022))),
-        ),
+        ("/one-kib.js", script()),
+        ("/the-first.js", script()),
     ];
     let body = between_marks(&added_script("/one-kib.js"));
     let counted = count("small-script", PROCESS, &routes, "/", MARKS, &body);
+    let lines = [
+        "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+        "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOThread]",
+        "1 Receive RendererMsg::ResourceResponse [CrRendererMain]",
+        "1 Receive RendererMsg::ResourceResponseHead [Chrome_ChildIOThread]",
+        "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
+        "1 Send RendererMsg::ResourceComplete [NetworkService]",
+        "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
+        "1 KiB ipc::CopyFromRing [Chrome_ChildIOThread]",
+        "1 KiB ipc::CopyToRing [Chrome_IOThread]",
+    ];
     assert_eq!(
         counted.lines(false, KIB),
-        [
-            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
-            "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOThread]",
-            "1 Receive RendererMsg::ResourceResponse [CrRendererMain]",
-            "1 Receive RendererMsg::ResourceResponseHead [Chrome_ChildIOThread]",
-            "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
-            "1 Send RendererMsg::ResourceComplete [NetworkService]",
-            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
-            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
-            "1 KiB ipc::CopyToFrame [Chrome_IOThread]",
-            "1 KiB ipc::CopyToMessage [Chrome_IOThread]",
-        ]
+        [&lines[..], &["1 ipc::NewRing of 64 KiB [NetworkService]"]].concat()
     );
+    let again = between_marks_after(&added_script("/the-first.js"), &added_script("/one-kib.js"));
+    let counted = count("small-script-again", PROCESS, &routes, "/", MARKS, &again);
+    assert_eq!(counted.lines(false, KIB), lines);
     let counted = count("small-script", THREADS, &routes, "/", MARKS, &body);
     assert_eq!(
         counted.lines(false, KIB),
@@ -332,10 +356,10 @@ fn added_script(url: &str) -> String {
 }
 
 /// A classic script of 1 MiB: as one of 1 KiB, its body in a data pipe,
-/// in pieces (each copied three times), whatever its length; no part of
-/// it in a region of shared memory. Counted in MiB, as a streamed body
-/// is: its pieces are as the network read them, and one under 1 KiB
-/// isn't counted.
+/// in pieces (each copied twice), whatever its length, in a ring as long
+/// as the pipe holds (shorter than the body). Counted in MiB, as a
+/// streamed body is: its pieces are as the network read them, and one
+/// under 1 KiB isn't counted.
 #[test]
 fn a_large_script() {
     let routes = [
@@ -360,9 +384,9 @@ fn a_large_script() {
             "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
             "1 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
-            "1 MiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
-            "1 MiB ipc::CopyToFrame [Chrome_IOThread]",
-            "1 MiB ipc::CopyToMessage [Chrome_IOThread]",
+            "1 MiB ipc::CopyFromRing [Chrome_ChildIOThread]",
+            "1 MiB ipc::CopyToRing [Chrome_IOThread]",
+            "1 ipc::NewRing of 512 KiB [NetworkService]",
         ]
     );
     let counted = count("large-script", THREADS, &routes, "/", MARKS, &body);
@@ -381,8 +405,7 @@ fn a_large_script() {
 /// A body of 1 MiB the page fetches and reads: the head and the end
 /// are messages, and the body is streamed in a data pipe, which the
 /// browser's IO thread sends on in pieces. Across processes each piece
-/// is copied three times: into its message, into the message's frame,
-/// and out of it.
+/// is copied twice: into the pipe's ring, and out of it.
 #[test]
 fn a_streamed_body() {
     let routes = [
@@ -405,9 +428,9 @@ fn a_streamed_body() {
             "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
             "1 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
-            "1 MiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
-            "1 MiB ipc::CopyToFrame [Chrome_IOThread]",
-            "1 MiB ipc::CopyToMessage [Chrome_IOThread]",
+            "1 MiB ipc::CopyFromRing [Chrome_ChildIOThread]",
+            "1 MiB ipc::CopyToRing [Chrome_IOThread]",
+            "1 ipc::NewRing of 512 KiB [NetworkService]",
         ]
     );
     let counted = count("streamed-body", THREADS, &routes, "/", MARKS, &body);
@@ -531,9 +554,9 @@ fn a_storage_areas_first_use() {
 
 /// A synchronous `XMLHttpRequest` of 1 KiB on the main thread: as a
 /// script's load (its response's head with the body's pipe, then its
-/// end, the body collected on the renderer's IO thread, copied three
-/// times across processes), but the main thread waits for the answer,
-/// whole, which it takes as it waits: one wait, no task.
+/// end, the body collected on the renderer's IO thread, copied twice
+/// across processes), but the main thread waits for the answer, whole,
+/// which it takes as it waits: one wait, no task.
 #[test]
 fn a_sync_xhr() {
     let routes = [
@@ -554,9 +577,9 @@ fn a_sync_xhr() {
             "1 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::SyncResourceResponse [NetworkService]",
             "1 SyncCall [CrRendererMain]",
-            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
-            "1 KiB ipc::CopyToFrame [Chrome_IOThread]",
-            "1 KiB ipc::CopyToMessage [Chrome_IOThread]",
+            "1 KiB ipc::CopyFromRing [Chrome_ChildIOThread]",
+            "1 KiB ipc::CopyToRing [Chrome_IOThread]",
+            "1 ipc::NewRing of 64 KiB [NetworkService]",
         ]
     );
     let counted = count("sync-xhr", THREADS, &routes, "/", MARKS, &body);
@@ -738,7 +761,9 @@ fn a_font_familys_first_use() {
 /// end, which the renderer's IO thread collects and the worker's thread
 /// takes whole; the import is a load the worker's thread waits for, its
 /// body collected by the renderer's IO thread as a page's script's, and
-/// the answer taken as it waits (not a task).
+/// the answer taken as it waits (not a task). The two bodies' pipes have
+/// one ring: the worker's script was read, and its pipe let go, before
+/// it ran.
 #[test]
 fn a_workers_imported_script() {
     let routes = [
@@ -773,9 +798,9 @@ fn a_workers_imported_script() {
             "2 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
             "1 SyncCall [DedicatedWorker thread]",
-            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
-            "1 KiB ipc::CopyToFrame [Chrome_IOThread]",
-            "1 KiB ipc::CopyToMessage [Chrome_IOThread]",
+            "1 KiB ipc::CopyFromRing [Chrome_ChildIOThread]",
+            "1 KiB ipc::CopyToRing [Chrome_IOThread]",
+            "1 ipc::NewRing of 64 KiB [NetworkService]",
         ]
     );
     let counted = count("worker-import", THREADS, &routes, "/", MARKS, &body);
@@ -798,7 +823,7 @@ fn a_workers_imported_script() {
 /// A dedicated worker's `fetch()` of 1 KiB, read whole: the worker's
 /// thread sends the request, and takes the head and the end as tasks;
 /// the body streams in a data pipe (one piece). The worker's own script
-/// is loaded before the marks.
+/// is loaded before the marks, in a pipe whose ring the body has again.
 #[test]
 fn a_workers_fetch() {
     let routes = [
@@ -838,9 +863,8 @@ fn a_workers_fetch() {
             "1 Send RendererHostMsg::FetchResource [DedicatedWorker thread]",
             "1 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
-            "1 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
-            "1 KiB ipc::CopyToFrame [Chrome_IOThread]",
-            "1 KiB ipc::CopyToMessage [Chrome_IOThread]",
+            "1 KiB ipc::CopyFromRing [Chrome_ChildIOThread]",
+            "1 KiB ipc::CopyToRing [Chrome_IOThread]",
         ]
     );
     let counted = count("worker-fetch", THREADS, &routes, "/", MARKS, &body);

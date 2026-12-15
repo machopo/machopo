@@ -118,6 +118,21 @@ impl Body {
         }
     }
 
+    /// How many bytes it gives in all, if that is known ahead: what its
+    /// data pipe's ring across processes is sized by.
+    pub(crate) fn expected_len(&self) -> Option<u64> {
+        if self.discarded {
+            return Some(0);
+        }
+        match &self.source {
+            Source::Over => u64::try_from(self.ahead.as_ref().map_or(0, Bytes::len)).ok(),
+            // What was read ahead is the start of the same body.
+            Source::Http(body) => body.expected_len(),
+            Source::Blob(body, _) => Some(body.total_len()),
+            Source::File(_) => None,
+        }
+    }
+
     /// The bytes it took on the wire so far, before `Content-Encoding` was
     /// undone: none but over the network.
     pub(crate) fn encoded_length(&self) -> u64 {
@@ -1034,5 +1049,22 @@ mod tests {
         let err = redirect_target(&base, &redirect_response(&base, too_long_path))
             .expect_err("redirect exceeding MAX_URL_BYTES must fail");
         assert_eq!(err.code, NetErrorCode::InvalidUrl);
+    }
+
+    #[test]
+    fn a_bodys_length_is_known_ahead_unless_it_is_read_from_a_file() {
+        let whole = Body::whole(Bytes::from_static(b"abcde"));
+        assert_eq!(whole.expected_len(), Some(5));
+        assert_eq!(Body::whole(Bytes::new()).expected_len(), Some(0));
+        // A blob streamed from the browser's storage: its length, before
+        // any of it arrived.
+        let (_producer, consumer) = ipc::data_pipe::create(16);
+        let blob = Body::blob("blob:a", StreamingBlobBody::Pipe(consumer), 700);
+        assert_eq!(blob.expected_len(), Some(700));
+        // One whose bytes go nowhere gives none.
+        let (_producer, consumer) = ipc::data_pipe::create(16);
+        let mut discarded = Body::blob("blob:a", StreamingBlobBody::Pipe(consumer), 700);
+        discarded.discard();
+        assert_eq!(discarded.expected_len(), Some(0));
     }
 }

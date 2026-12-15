@@ -11,11 +11,14 @@
 //! platform and for both kinds of process, because the core's guarantees
 //! rest on it: a region is told of before a message names it and given
 //! back once what named it was read; a pipe is opened before a message
-//! names it, and its bytes go only as far as its reader has room.
+//! names it, its bytes are in its ring before they are told of, and go
+//! only as far as its reader has room; its ring is another pipe's only
+//! once its reader closed it.
 //!
 //! Only one end of a channel makes regions (the one that may attach
 //! handles, a Browser): the numbers of both directions' regions are its
-//! own. It is the one that sends open files too.
+//! own. It is the one that sends open files too, and the one that opens
+//! pipes: their rings are regions of its own.
 
 use std::fs::File;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,7 +35,7 @@ use crate::core::channel::{self, Gone, Receiver, SendError as ChannelError, Send
 use crate::core::control::{CONTROL_DESTINATION, Control};
 use crate::core::frame::{BadMessage, Message};
 use crate::core::pipe::{Incoming, Outgoing, ReadReport};
-use crate::core::region::{Memory, Pool, Table, class_len};
+use crate::core::region::{Memory, Pool, Rings, Table, class_len, copy_out_of_ring};
 use crate::data_pipe::{self, Consumer, Producer, Read, ReadObserver, TryWriteError};
 use crate::shared_buffer::{self, Mapped, Owner, Relayed, Writer};
 
@@ -170,6 +173,13 @@ pub struct Config {
     pub peer_may_open_pipes: bool,
     /// The most bytes of regions this end writes into.
     pub region_limit: usize,
+    /// The most bytes of rings this end writes pipes' bytes into, free or
+    /// a pipe's: past it, a pipe isn't opened. Only for the end that
+    /// makes regions.
+    pub ring_limit: usize,
+    /// The most bytes of free rings kept for the pipes to come: past it,
+    /// a ring a pipe is done with is let go.
+    pub ring_spare: usize,
     /// The most bytes of regions this end makes for the peer to write
     /// into, asked for by either end. Only for the end that makes
     /// regions.
@@ -211,6 +221,8 @@ struct Out<P: Platform> {
     /// The pipes this end writes, and where their bytes come from.
     pipes: Outgoing,
     feeding: Vec<(u32, Consumer)>,
+    /// The rings the pipes' bytes go in, each mapped by the peer to read.
+    rings: Rings<Arc<P::Memory>>,
     /// Regions asked for the peer to write into, for the IO thread to make
     /// (their mappings are its table's).
     to_grant: Vec<usize>,
@@ -295,7 +307,7 @@ impl<P: Platform> Inner<P> {
         self.sender.transport()
     }
 
-    fn control(&self, control: &Control<'_>, handles: Vec<P::Handle>) -> Result<(), SendError> {
+    fn control(&self, control: &Control, handles: Vec<P::Handle>) -> Result<(), SendError> {
         let mut payload = Vec::new();
         control.encode(&mut payload);
         Ok(self.sender.send(CONTROL_DESTINATION, &payload, handles)?)
@@ -375,6 +387,7 @@ struct Placing<'a, P: Platform> {
     next_region: &'a mut u32,
     pipes: &'a mut Outgoing,
     feeding: &'a mut Vec<(u32, Consumer)>,
+    rings: &'a mut Rings<Arc<P::Memory>>,
     /// What this message placed, and the pipes opened for it, to take
     /// back if it isn't sent.
     placed: Vec<u32>,
@@ -392,19 +405,41 @@ struct Placing<'a, P: Platform> {
     gone: Option<Gone>,
 }
 
-/// Opens a pipe to the peer that holds at most `capacity` unread bytes,
-/// fed from `source`: told to the peer now, so before whatever names it.
-/// With `out`'s lock held.
+/// Opens a pipe to the peer, fed from `source`, its bytes in a ring of
+/// this end's: a free one long enough, or one made for it. The ring is as
+/// long as `source`'s capacity, or shorter when the body's length is
+/// known and shorter (the [`class_len`] of it). Told to the peer now, so
+/// before whatever names it. With `out`'s lock held. `Refused` when this
+/// end makes no regions, its rings are at their limit, the platform has
+/// none to give, or the numbers are spent.
 fn open_pipe<P: Platform>(
     inner: &Inner<P>,
     pipes: &mut Outgoing,
     feeding: &mut Vec<(u32, Consumer)>,
+    rings: &mut Rings<Arc<P::Memory>>,
+    next_region: &mut u32,
     mut source: Consumer,
-    capacity: u32,
 ) -> Result<u32, SendError> {
-    let pipe = pipes.open(capacity).ok_or(SendError::Refused)?;
-    if let Err(error) = inner.control(&Control::PipeOpened { pipe, capacity }, Vec::new()) {
-        pipes.end(pipe);
+    let capacity = source.capacity();
+    let len = source
+        .expected_len()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(capacity, |len| len.min(capacity));
+    let class = class_len(len).ok_or(SendError::Refused)?;
+    let (ring, ring_len) = match rings.take(class) {
+        Some(taken) => taken,
+        None => {
+            make_ring(inner, rings, next_region, class)?;
+            rings.take(class).ok_or(SendError::Refused)?
+        }
+    };
+    let Some(pipe) = pipes.open(ring, ring_len) else {
+        give_back_ring(inner, rings, ring);
+        return Err(SendError::Refused);
+    };
+    if let Err(error) = inner.control(&Control::PipeOpened { pipe, ring }, Vec::new()) {
+        pipes.forget(pipe);
+        give_back_ring(inner, rings, ring);
         return Err(error);
     }
     // The IO thread sends what the source has, each time it has more:
@@ -414,6 +449,56 @@ fn open_pipe<P: Platform>(
     source.watch(move || sender.wake());
     feeding.push((pipe, source));
     Ok(pipe)
+}
+
+/// A ring of `len` bytes (a class) made, told to the peer, only to read,
+/// and free in `rings`. With `out`'s lock held: no message of another
+/// thread's is numbered between its making and its telling.
+fn make_ring<P: Platform>(
+    inner: &Inner<P>,
+    rings: &mut Rings<Arc<P::Memory>>,
+    next_region: &mut u32,
+    len: usize,
+) -> Result<(), SendError> {
+    if !inner.config.may_attach || !rings.admits(len) {
+        return Err(SendError::Refused);
+    }
+    let number = *next_region;
+    let after = number.checked_add(1).ok_or(SendError::Refused)?;
+    let granted_len = u32::try_from(len).map_err(|_| SendError::Refused)?;
+    let (memory, handle) = inner
+        .platform()
+        .create(len, false)
+        .ok_or(SendError::Refused)?;
+    let _made = crate::trace::copy_span!("ipc::NewRing", len);
+    let granted = Control::Granted {
+        number,
+        len: granted_len,
+        writable: false,
+    };
+    // Told first: one the peer never heard of (the channel is over, or
+    // won't take it) isn't kept, as nothing would let it go before the
+    // last `Link` does.
+    inner.control(&granted, vec![handle])?;
+    *next_region = after;
+    if rings.add(number, Arc::new(memory)).is_err() {
+        // None is: it is a class, within the limit (as asked above) and
+        // its number is new. Were one, the peer lets it go too.
+        let _ = inner.control(&Control::Withdrawn { number }, Vec::new());
+        return Err(SendError::Refused);
+    }
+    Ok(())
+}
+
+/// A pipe's ring free again, for the next pipe: free rings past the spare
+/// are let go, longest first, and the peer told to unmap them. With
+/// `out`'s lock held: no message names one after.
+fn give_back_ring<P: Platform>(inner: &Inner<P>, rings: &mut Rings<Arc<P::Memory>>, ring: u32) {
+    rings.give_back(ring);
+    for (number, memory) in rings.trim() {
+        let _dropped = crate::trace::copy_span!("ipc::DropRing", memory.len());
+        let _ = inner.control(&Control::Withdrawn { number }, Vec::new());
+    }
 }
 
 impl<P: Platform> Placing<'_, P> {
@@ -575,10 +660,16 @@ impl<P: Platform> Place for Placing<'_, P> {
         true
     }
 
-    fn pipe(&mut self, mut source: Consumer) -> Option<u32> {
-        // As long as the pipe it reads: the peer keeps as much.
-        let capacity = u32::try_from(source.capacity()).ok()?;
-        let pipe = match open_pipe(self.inner, self.pipes, self.feeding, source, capacity) {
+    fn pipe(&mut self, source: Consumer) -> Option<u32> {
+        let opened = open_pipe(
+            self.inner,
+            self.pipes,
+            self.feeding,
+            self.rings,
+            self.next_region,
+            source,
+        );
+        let pipe = match opened {
             Ok(pipe) => pipe,
             Err(SendError::Gone(gone)) => {
                 self.gone = Some(gone);
@@ -593,7 +684,8 @@ impl<P: Platform> Place for Placing<'_, P> {
     fn unpipe(&mut self, number: u32) {
         self.piped.retain(|piped| *piped != number);
         // The peer was told of the pipe: it is told there is nothing to
-        // come. The source goes, and whoever writes it hears.
+        // come, and closes it (its ring comes back then). The source
+        // goes, and whoever writes it hears.
         self.feeding.retain(|(pipe, _)| *pipe != number);
         if self.pipes.end(number) {
             let _ = self
@@ -669,6 +761,7 @@ impl<P: Platform> Link<P> {
             next_region,
             pipes,
             feeding,
+            rings,
             scratch,
             lanes,
             relays,
@@ -681,6 +774,7 @@ impl<P: Platform> Link<P> {
             next_region,
             pipes,
             feeding,
+            rings,
             placed: Vec::new(),
             piped: Vec::new(),
             handles: Vec::new(),
@@ -733,13 +827,20 @@ impl<P: Platform> Link<P> {
         self.0.sender.wake();
     }
 
-    /// Opens a pipe to the peer that holds at most `capacity` unread
-    /// bytes, fed from `source`: its number, for the message that names
-    /// it, which is to be sent after.
-    pub fn open_pipe(&self, source: Consumer, capacity: u32) -> Result<u32, SendError> {
+    /// Opens a pipe to the peer, fed from `source`, in a ring as long as
+    /// its capacity (or its expected length, when that is shorter): its
+    /// number, for the message that names it, which is to be sent after.
+    /// Only for the end that makes regions.
+    pub fn open_pipe(&self, source: Consumer) -> Result<u32, SendError> {
         let mut out = self.0.out();
-        let Out { pipes, feeding, .. } = &mut *out;
-        open_pipe(&self.0, pipes, feeding, source, capacity)
+        let Out {
+            pipes,
+            feeding,
+            rings,
+            next_region,
+            ..
+        } = &mut *out;
+        open_pipe(&self.0, pipes, feeding, rings, next_region, source)
     }
 
     /// Asks for a region of `len` bytes or more for the peer to write its
@@ -781,6 +882,16 @@ impl<P: Platform> Link<P> {
         (out.pool.total(), out.pool.free().map(|(_, len)| len).sum())
     }
 
+    /// The bytes of the rings this end writes pipes' bytes into, and how
+    /// many of them are free.
+    pub fn rings(&self) -> (usize, usize) {
+        let out = self.0.out();
+        (
+            out.rings.total(),
+            out.rings.free().map(|(_, len)| len).sum(),
+        )
+    }
+
     /// The bytes of the regions of `lane` this end writes into, and how
     /// many of them are free.
     pub fn lane_regions(&self, lane: u32) -> (usize, usize) {
@@ -815,13 +926,13 @@ impl<P: Platform> Link<P> {
     }
 }
 
-/// Tells a pipe's writer how much of it was read, and that its reader is
-/// gone.
+/// Tells a pipe's writer how much of it was read, and, once, that its
+/// reader let it go: read to the end or not, nothing more of the pipe's is
+/// read from its ring then.
 struct Reporter<P: Platform> {
     inner: Arc<Inner<P>>,
     pipe: u32,
     report: ReadReport,
-    done: bool,
 }
 
 impl<P: Platform> ReadObserver for Reporter<P> {
@@ -837,20 +948,26 @@ impl<P: Platform> ReadObserver for Reporter<P> {
             );
         }
     }
-
-    fn done(&mut self) {
-        self.done = true;
-    }
 }
 
 impl<P: Platform> Drop for Reporter<P> {
     fn drop(&mut self) {
-        if !self.done {
-            let _ = self
-                .inner
-                .control(&Control::PipeCancelled { pipe: self.pipe }, Vec::new());
-        }
+        // To a channel that is over there is nobody to tell.
+        let _ = self
+            .inner
+            .control(&Control::PipeClosed { pipe: self.pipe }, Vec::new());
     }
+}
+
+/// What the reading end keeps for a pipe the peer writes: where its bytes
+/// go, and the ring they come in.
+struct Piped<P: Platform> {
+    producer: Producer,
+    /// The ring's mapping, kept till the pipe is over here.
+    memory: Arc<P::Memory>,
+    ring: u32,
+    /// All the bytes copied out of the ring: where the next are.
+    received: u64,
 }
 
 /// A message for the layer above, on the IO thread.
@@ -977,7 +1094,7 @@ pub struct Endpoint<P: Platform> {
     /// into.
     granted: usize,
     /// The pipes the peer writes, and where their bytes go.
-    incoming: Incoming<Producer>,
+    incoming: Incoming<Piped<P>>,
     /// The reading ends of pipes the peer opened, until a message names
     /// them.
     arrived: Vec<(u32, Consumer)>,
@@ -1080,6 +1197,7 @@ pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<
             next_region: 0,
             pipes: Outgoing::new(),
             feeding: Vec::new(),
+            rings: Rings::new(config.ring_limit, config.ring_spare),
             to_grant: Vec::new(),
             scratch: Vec::new(),
             lanes: Vec::new(),
@@ -1159,6 +1277,7 @@ impl<P: Platform> Endpoint<P> {
         // keeps the host of a renderer that went until it is loaded
         // again).
         out.pool = Pool::new(self.inner.config.region_limit);
+        out.rings = Rings::new(self.inner.config.ring_limit, self.inner.config.ring_spare);
         out.lanes.clear();
         out.lane_ops.clear();
         // What the peer was to read of other peers' regions it reads no
@@ -1353,42 +1472,63 @@ impl<P: Platform> Endpoint<P> {
         self.inner.control(&granted, vec![handle]).ok()
     }
 
-    /// Sends what the pipes' sources have, as far as their readers have
-    /// room.
+    /// Writes what the pipes' sources have into their rings, as far as
+    /// their readers have room, and tells each reader how much: once a
+    /// pipe a turn.
     fn feed_pipes(&mut self) {
         let mut out = self.inner.out();
-        let Out { pipes, feeding, .. } = &mut *out;
+        let Out {
+            pipes,
+            feeding,
+            rings,
+            ..
+        } = &mut *out;
         feeding.retain_mut(|(pipe, source)| {
             let pipe = *pipe;
-            loop {
+            // A turn writes no more than the ring holds: no report comes
+            // in it.
+            let mut written = 0usize;
+            let (keep, done) = loop {
                 let room = pipes.room(pipe);
                 if room == 0 {
-                    // Out of room, or cancelled by its reader.
-                    return pipes.open_pipes().any(|open| open == pipe);
+                    // Out of room, or closed by its reader.
+                    break (pipes.open_pipes().any(|open| open == pipe), false);
                 }
                 match source.read(room) {
                     Read::Data(bytes) => {
-                        let counted = pipes.sent(pipe, bytes.len());
+                        let counted = pipes
+                            .writing(pipe)
+                            .is_some_and(|at| rings.write(at.ring, at.sent, at.unread, &bytes))
+                            && pipes.sent(pipe, bytes.len());
                         debug_assert!(counted, "a read of no more than the room");
-                        let data = Control::PipeData {
-                            pipe,
-                            bytes: &bytes,
-                        };
-                        // Copied into the message, and from there into
-                        // its frame (`ipc::CopyToFrame`, within).
-                        let _copy = crate::trace::copy_span!("ipc::CopyToMessage", bytes.len());
-                        if self.inner.control(&data, Vec::new()).is_err() {
-                            return false;
+                        if !counted {
+                            // Nothing told can go on from bytes not
+                            // written: what was told is the body.
+                            break (false, true);
                         }
+                        written = written.saturating_add(bytes.len());
                     }
-                    Read::Empty => return true,
-                    Read::Done => {
-                        pipes.end(pipe);
-                        let _ = self.inner.control(&Control::PipeEnded { pipe }, Vec::new());
-                        return false;
-                    }
+                    Read::Empty => break (true, false),
+                    Read::Done => break (false, true),
+                }
+            };
+            if written > 0 {
+                let Ok(count) = u32::try_from(written) else {
+                    return false;
+                };
+                if self
+                    .inner
+                    .control(&Control::PipeData { pipe, count }, Vec::new())
+                    .is_err()
+                {
+                    return false;
                 }
             }
+            if done {
+                pipes.end(pipe);
+                let _ = self.inner.control(&Control::PipeEnded { pipe }, Vec::new());
+            }
+            keep
         });
     }
 }
@@ -1588,7 +1728,7 @@ fn turn<P: Platform>(
 fn control<P: Platform>(
     inner: &Arc<Inner<P>>,
     table: &mut Table<Arc<P::Memory>>,
-    incoming: &mut Incoming<Producer>,
+    incoming: &mut Incoming<Piped<P>>,
     arrived: &mut Vec<(u32, Consumer)>,
     lanes: &mut Lanes<P>,
     granted: &mut usize,
@@ -1815,34 +1955,67 @@ fn control<P: Platform>(
             inner.out().to_grant.push(len);
             Ok(())
         }
-        Control::PipeOpened { pipe, capacity } => {
+        Control::PipeOpened { pipe, ring } => {
             if !inner.config.peer_may_open_pipes {
                 return Err(BadMessage::Rejected);
             }
-            let (producer, mut consumer) =
-                data_pipe::create(usize::try_from(capacity).unwrap_or(usize::MAX));
-            incoming.opened(pipe, producer)?;
+            let memory = table.named(ring, 0)?.clone();
+            // A ring is a pipe's till this end closes it: one an open pipe
+            // has is the peer's mistake, unless that pipe's reader let it
+            // go (the close is what let the peer use the ring again).
+            let holder = incoming
+                .open_pipes()
+                .find(|(_, piped)| piped.ring == ring)
+                .map(|(held, piped)| (held, piped.producer.is_closed()));
+            match holder {
+                Some((_, false)) => return Err(BadMessage::RingTaken { number: ring }),
+                Some((held, true)) => drop(incoming.cancel(held)),
+                None => {}
+            }
+            let len = memory.len();
+            let capacity = u32::try_from(len).map_err(|_| BadMessage::Rejected)?;
+            let (producer, mut consumer) = data_pipe::create(len);
+            incoming.opened(
+                pipe,
+                Piped {
+                    producer,
+                    memory,
+                    ring,
+                    received: 0,
+                },
+            )?;
             consumer.observe(Box::new(Reporter {
                 inner: inner.clone(),
                 pipe,
                 report: ReadReport::new(capacity),
-                done: false,
             }));
             arrived.push((pipe, consumer));
             Ok(())
         }
-        Control::PipeData { pipe, bytes } => {
-            let Some(producer) = incoming.get(pipe)? else {
+        Control::PipeData { pipe, count } => {
+            let Some(piped) = incoming.get(pipe)? else {
                 return Ok(());
             };
-            let copied = {
-                let _copy = crate::trace::copy_span!("ipc::CopyFromMessage", bytes.len());
-                Bytes::copy_from_slice(bytes)
-            };
-            match producer.try_write(copied) {
+            // Its reader went: the close is on its way to the peer, which
+            // may give the ring to another pipe once it has it. Nothing
+            // is read out of it for this one. (A reader that goes while
+            // these are copied out has them let go, below.)
+            if piped.producer.is_closed() {
+                incoming.cancel(pipe);
+                return Ok(());
+            }
+            let bytes = usize::try_from(count)
+                .ok()
+                .and_then(|count| copy_out_of_ring(&*piped.memory, piped.received, count))
+                .ok_or(BadMessage::PipeOverrun { pipe })?;
+            piped.received = piped
+                .received
+                .checked_add(u64::from(count))
+                .ok_or(BadMessage::PipeOverrun { pipe })?;
+            match piped.producer.try_write(Bytes::from(bytes)) {
                 Ok(()) => Ok(()),
                 Err(TryWriteError::Full) => Err(BadMessage::PipeOverrun { pipe }),
-                // Its reader went: the cancel is on its way to the peer.
+                // Its reader went: the close is on its way to the peer.
                 Err(TryWriteError::Closed) => {
                     incoming.cancel(pipe);
                     Ok(())
@@ -1857,10 +2030,14 @@ fn control<P: Platform>(
             arrived.retain(|(number, _)| *number != pipe);
             Ok(())
         }
-        Control::PipeCancelled { pipe } => {
-            // Its source goes at the feeding that follows: a pipe that
-            // isn't open has no room and is let go there.
-            inner.out().pipes.peer_cancelled(pipe).map(drop)
+        Control::PipeClosed { pipe } => {
+            let mut out = inner.out();
+            // Its source, if it was still open, goes at the feeding that
+            // follows: a pipe that isn't open has no room and is let go
+            // there. Its ring is free for the next pipe.
+            let ring = out.pipes.peer_closed(pipe)?;
+            give_back_ring(inner, &mut out.rings, ring);
+            Ok(())
         }
     }
 }

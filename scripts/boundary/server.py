@@ -13,10 +13,11 @@ What a page can ask for (the pages' helpers are in `tests/boundary/harness.js`):
   `?flip=NAME&to=URL`, once the switch NAME is on (`/flip?name=NAME`), a
   redirect to URL instead: a URL that is a page at first and redirects
   later, as a site's can.
-- `/big?mib=N[&rate=R][&stall][&gzip]`: N MiB of zeros, at R MiB a second
-  if given; with `stall`, all but the last byte, and then nothing until the
-  browser closes the connection; with `gzip`, gzip's encoding of them,
-  chunked (a few KiB on the wire for each MiB the browser decodes).
+- `/big?mib=N[&rate=R][&stall][&gzip][&html]`: N MiB of zeros, at R MiB a
+  second if given; with `stall`, all but the last byte, and then nothing
+  until the browser closes the connection; with `gzip`, gzip's encoding of
+  them, chunked (a few KiB on the wire for each MiB the browser decodes);
+  with `html`, an HTML document of spaces instead (a frame's).
 - `/hang`: no answer, until the browser closes the connection.
 - `/bigheader?mib=N`: a response whose one header is N MiB long, sent
   until the browser stops reading.
@@ -303,10 +304,12 @@ class Server:
         total = int(float(params.get("mib", "1")) * MIB)
         rate = float(params.get("rate", "0")) * MIB
         stall = "stall" in params
-        # `js`: a script that runs (spaces, then `SCRIPT_END`), not zeros.
+        # `js`: a script that runs (spaces, then `SCRIPT_END`), not zeros;
+        # `html`, a document of spaces.
         js = "js" in params
-        kind = b"text/javascript" if js else b"application/octet-stream"
-        fill, end = (SPACES, SCRIPT_END) if js else (BLOCK, b"")
+        html = "html" in params
+        kind = b"text/javascript" if js else b"text/html" if html else b"application/octet-stream"
+        fill, end = (SPACES, SCRIPT_END) if js else (SPACES, b"") if html else (BLOCK, b"")
         conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: " + kind + b"\r\nCache-Control: no-store\r\n"
                      b"Access-Control-Allow-Origin: *\r\nContent-Length: " + str(total).encode() + b"\r\n\r\n")
         send = total - 1 if stall else total

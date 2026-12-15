@@ -142,7 +142,7 @@ let memory = table.named(number, len)?;     // 只檢查、不讀：之後由拿
 - **收的一端只檢查兩件事**：編號在不在表裡（`UnknownRegion`）、長度有沒有超過那一塊（`OutsideRegion`）。內容一律複製到自己的記憶體才用：對方還能寫那一塊。
 - **對方能寫的記憶體不變成 `&[u8]`**：只經過指標複製出來，`Table::read`（整段）、`copy_out`（一段，到給的 slice）、`chunks_out`（一段一段以值交出去）。這一端自己寫的 region，被拿著的期間可以是 slice（`bytes_mut`、`bytes`，`unsafe`，只有 `shared_buffer::Writer` 用）。
 - **總量有上限**：`Pool::new(limit)`，超過的 `add` 被拒絕。只有空的那一塊拿得走（`remove`）；`trim(keep)` 把空著的從最長的拿走，直到空著的合計不超過 `keep`（交出拿走的，給呼叫的人告訴對方）。
-- **管道的 ring**（`Rings`，端點還沒用）：一條管道一塊 region，大小、選塊和上限都照 `Pool`，但沒有 `put`、`lend`、`released`，也不交出 slice。`take(len)` 之後那一塊是那條管道的，到 `give_back` 為止；這段期間對方在讀，這一端只經過 `write(number, sent, unread, bytes)` 的指標複製寫，寫在 `core::ring` 的 `write_runs` 說空的那幾段，放不下時什麼都不寫、回 `false`。`trim` 把空著的超過備用的量的拿走（`Pool::trim`）。
+- **管道的 ring**（`Rings`）：一條管道一塊 region，大小、選塊和上限都照 `Pool`，但沒有 `put`、`lend`、`released`，也不交出 slice。`take(len)` 之後那一塊是那條管道的，到 `give_back` 為止；這段期間對方在讀，這一端只經過 `write(number, sent, unread, bytes)` 的指標複製寫，寫在 `core::ring` 的 `write_runs` 說空的那幾段，放不下時什麼都不寫、回 `false`。`trim` 把空著的超過備用的量的拿走（`Pool::trim`）。
 - **交出去和還回來都是訊息**（`core::control` 的 `Granted` 和 `Released`）：共用記憶體裡沒有雙方都寫的狀態，「可以再用了」只經過訊息。
 - `HeapMemory`：一般配置的記憶體當成 region，給同一個 process 裡的兩端和測試用（Miri 跑得起來）。
 
@@ -159,43 +159,46 @@ let memory = table.named(number, len)?;     // 只檢查、不讀：之後由拿
 | `LaneWanted` | 長度、通道 | `Wanted`，要的是某條通道的 |
 | `Mapped` | 編號 | 通道的那一塊，寫的一端 map 好了（建它的一端這時才交給讀的對端） |
 | `LaneClosed` | 通道 | 這條通道結束了；寫的一端收到後回同一則，表示之後的訊息不再提它的 region |
-| `Withdrawn` | 編號 | 這塊（收的一端只讀的）沒有了，拿掉 mapping |
-| `PipeOpened` | 管道的編號、容量 | 送的一端要寫的一條新管道 |
-| `PipeData` | 管道的編號、位元組 | 管道接下來的一段 |
+| `Withdrawn` | 編號 | 這塊（收的一端只讀的：region，或沒有管道在用的 ring）沒有了，拿掉 mapping |
+| `PipeOpened` | 管道的編號、ring 的編號 | 送的一端要寫的一條新管道，位元組在那塊 ring（之前 `Granted` 過的 region）裡；容量就是 ring 的長度 |
+| `PipeData` | 管道的編號、數量 | 管道接下來的這麼多個位元組已經寫在 ring 裡了 |
 | `PipeRead` | 管道的編號、數量 | 讀的一端又讀了這麼多 |
 | `PipeEnded` | 管道的編號 | 寫的一端寫完了 |
-| `PipeCancelled` | 管道的編號 | 讀的一端不要了 |
+| `PipeClosed` | 管道的編號 | 讀的一端放掉了（不要了，或讀到結尾），之後不再讀它的 ring：一條管道送一次 |
 
-`encode` 沒有寫過的內容（多一個位元組、少一個、不認得的種類）都是壞訊息。`PipeData` 的位元組解出來還在讀進來的地方，不複製。收到之後做什麼在 `endpoint`。
+`encode` 沒有寫過的內容（多一個位元組、少一個、不認得的種類）都是壞訊息。收到之後做什麼在 `endpoint`。
 
 ### `core::pipe`：過通道的 data pipe
 
-Mojo 的 data pipe 是共用記憶體裡的 ring；這裡管道的位元組是訊息。兩端各有一半：
+和 Mojo 的 data pipe 一樣，位元組在共用記憶體的 ring 裡：寫的一端寫進一塊 region（ring），讀的一端只能讀那一塊；訊息只說寫了幾個、讀了幾個。兩端各有一半：
 
 ```rust
 // 寫的一端
 let mut pipes = ipc::core::pipe::Outgoing::new();
-let pipe = pipes.open(capacity)?;      // 編號；送 PipeOpened
-let room = pipes.room(pipe);           // 現在可以送幾個位元組（一則最多 64 KiB）
+let pipe = pipes.open(ring, len)?;     // 編號，位元組在 ring 裡；送 PipeOpened
+let room = pipes.room(pipe);           // 現在可以寫幾個位元組
+let at = pipes.writing(pipe)?;         // 接下來寫在 ring 的哪裡：rings.write(at.ring, at.sent, at.unread, bytes)
 pipes.sent(pipe, len);                 // 送 PipeData
 pipes.peer_read(pipe, count)?;         // 收到 PipeRead
-pipes.peer_cancelled(pipe)?;           // 收到 PipeCancelled
-pipes.end(pipe);                       // 送 PipeEnded
+pipes.end(pipe);                       // 送 PipeEnded；ring 還是它的
+let ring = pipes.peer_closed(pipe)?;   // 收到 PipeClosed：ring 空了（rings.give_back）
 
 // 讀的一端
 let mut pipes = ipc::core::pipe::Incoming::new();
 pipes.opened(pipe, producer)?;         // 收到 PipeOpened；producer 是這一側的 data_pipe
-pipes.get(pipe)?;                      // 收到 PipeData：Some 就 try_write
+pipes.get(pipe)?;                      // 收到 PipeData：Some 就從 ring 複製出來（copy_out_of_ring）、try_write
 pipes.ended(pipe)?;                    // 收到 PipeEnded
-pipes.cancel(pipe);                    // 這一側不要了；送 PipeCancelled
+pipes.cancel(pipe);                    // 這一側不要了
 let mut report = ipc::core::pipe::ReadReport::new(capacity);
 if let Some(count) = report.read(n) { /* 送 PipeRead */ }
+// 讀的一端放掉時（不要了、或讀到結尾）送一次 PipeClosed
 ```
 
-- **額度**：寫的一端送出去、對方還沒說讀了的量不超過容量。對方回報的比送的多是壞訊息（`PipeOverRead`）。
+- **ring 是那條管道的，直到 `PipeClosed`**：讀的一端說它放掉之前，可能還在從 ring 複製路上的那幾段；寫的一端結束（`end`）時 ring 也不還，收到 `PipeClosed` 才還（`peer_closed`），之後才給下一條管道或放掉。同一條管道關兩次、關一條從沒開過的，是壞訊息（`PipeNotOpen`、`UnknownPipe`）。
+- **額度**：寫的一端送出去、對方還沒說讀了的量不超過容量（ring 的長度），所以不會寫到對方還沒讀的那一段（`core::ring` 的 `write_runs`）。對方回報的比送的多是壞訊息（`PipeOverRead`）。
 - **讀的一端累積到容量的一半才回報**（容量 1 的每個位元組都報）：門檻不超過容量，所以寫的一端額度用完時，讀的一端把手上的讀完一定會回報，不會卡住。
-- **讀的一端手上超過容量**是送的一端的錯：收的一側的 `data_pipe` 的 `try_write` 回 `Full`，當成壞訊息（`PipeOverrun`）。
-- **編號只會變大、不重複用**，由寫的一端給。靠這一點分辨兩種情況：給「已經結束的管道」的訊息（讀的一端取消時資料還在路上、寫的一端結束時回報還在路上）丟掉就好；給「從來沒開過的管道」的訊息是壞訊息（`UnknownPipe`）。重開一個不比之前都大的編號也是壞訊息（`PipeReopened`）。
+- **讀的一端手上超過容量**是送的一端的錯：一次說的比 ring 長，或收的一側的 `data_pipe` 的 `try_write` 回 `Full`，當成壞訊息（`PipeOverrun`）。
+- **編號只會變大、不重複用**，由寫的一端給。靠這一點分辨兩種情況：給「已經結束的管道」的訊息（讀的一端放掉時資料還在路上、寫的一端結束時回報還在路上）丟掉就好；給「從來沒開過的管道」的訊息是壞訊息（`UnknownPipe`）。重開一個不比之前都大的編號也是壞訊息（`PipeReopened`）。
 - 這兩半接到通道和 `data_pipe` 的那一段在 `endpoint`。
 
 ### `core::credit`：管道的額度，Verus 證明過的
@@ -245,7 +248,7 @@ let (link, endpoint) = ipc::endpoint::endpoint(platform, config);
 
 // 任何 thread：不等。
 link.send(destination, &message)?;              // 大的位元組走 region
-let pipe = link.open_pipe(consumer, capacity)?; // 之後送的訊息裡帶這個編號
+let pipe = link.open_pipe(consumer)?;           // 之後送的訊息裡帶這個編號（只有建 region 的那一端）
 link.grant_to_peer(len);                        // 給對方一塊它寫的 region（只有建 region 的那一端）
 let writer = link.take_region(len);             // 拿一塊空的 region 直接寫（見 `shared_buffer`）
 link.close();
@@ -275,13 +278,14 @@ impl Handler<P> for MyHandler {
   - `Waiter`（每條 IO thread 一個）：`add` 和 `remove`（哪些通道要等）、`interrupter`（別的 thread 打斷它的等待用的）、`wait`（等到有事做：哪一條通道讀到位元組和 handle、又有空間、對方不在了，或是被打斷）。位元組是「借」出來的，平台自己記憶體裡有的（例如 out-of-line 的訊息）不用再複製一次。
 - **一個 process 一條 IO thread**：`IoLoop` 等這個 process 所有的通道，來了什麼就推那一條通道的端點一步。Browser 只開一個，所有 renderer 的端點都交給它；child 開一個，裡面只有它那一條。型別不擋一個 process 開兩個（測試會這樣扮演兩端），這是用法上的規定。
 - **通道被叫醒**（佇列有東西要寫、管道有資料要送、別的 thread 關了它）：迴圈在端點交給它時把 callback 裝到通道上（核心的 `Sender::on_wake`），callback 記下是哪一條、打斷那條 thread 的等待，迴圈推它一步。這一段不經過平台。還沒交給迴圈的通道叫醒沒有作用；交給迴圈時先推一步，所以之前排著的不會掉。「通道被叫醒」（`Event::Woken`）和「等待被打斷」（`Waited::Interrupted`）是兩件事：後者只是迴圈自己有事（有通道被叫醒、有端點交進來、要停）。
-- **迴圈的順序只有一份**（`turn`）：讀到的餵給通道，核心自己的訊息當場處理、其餘的交給 `handler`；這一批讀過的 region 合成一則 `Released`；建好排著要給對方的 region；管道的來源有多少、對方有多少空間就送多少；最後寫出等著的。`run` 就是「等、`turn`」。
+- **迴圈的順序只有一份**（`turn`）：讀到的餵給通道，核心自己的訊息當場處理、其餘的交給 `handler`；這一批讀過的 region 合成一則 `Released`；建好排著要給對方的 region；管道的來源有多少、對方有多少空間就寫多少進 ring，每條管道一輪一則 `PipeData`；最後寫出等著的。`run` 就是「等、`turn`」。
 - **型別在 IO thread 上解**：`handler` 看目的地決定型別，`decode` 時從對方的 region 複製出來。`decode` 的錯誤傳回去，通道就關掉。
 - **先告知、再提到**：一則訊息的大位元組放進 region、新建的 region 的 `Granted`、訊息本身，在同一把鎖底下依序送出，別的 thread 的訊息插不進中間。`open_pipe` 先送 `PipeOpened` 才回傳編號。
 - **只有能附 handle 的一端建 region**（`Config::may_attach`，Browser）：兩個方向的 region 都是它編號。它自己送大資料時，沒有空塊就當場建一塊（不超過 `region_limit`）；對方要寫的那幾塊由它用 `grant_to_peer` 給，或對方要（`Wanted`），兩種加起來不超過 `peer_region_limit`，超過的不建、也不算對方的錯。另一端沒有空塊時大資料就放在訊息裡，同時送一則 `Wanted`（那個長度的），不等回答：下一筆那麼長的就有地方放。建 region 的那一端收到 `Wanted` 是壞訊息（它不向誰要）。
 - **送不出去的訊息**（通道已經結束、太長）放進 region 的那幾塊當場還回池子。
-- **管道**：來源的 `Consumer` 放在訊息的值裡，`send` 就替它開管道（`PipeOpened` 走在那則訊息前面，同一把鎖底下），容量是那條管道自己的；收的一側 `decode` 出來的值裡就是那條管道的 `Consumer`。訊息送不出去時（通道結束了、佇列滿了），為它開的管道結束、來源放掉、告訴對方（對方把替它留的那一端丟掉）；開管道時才發現通道已經結束的，送的一方拿到的是 `SendError::Gone`（和沒帶管道的訊息一樣），不是 `Refused`。`open_pipe` 和 `take_pipe` 是同一件事分開做的版本（訊息裡自己帶編號）。來源有資料時叫醒 IO thread；收的一側收到 `PipeOpened` 時建一條 `data_pipe`、掛上回報的掛勾，讀的一端等訊息提到它時由 `take_pipe` 拿走。讀的一端 drop 就是取消。對方不被信任時不讓它開管道（`peer_may_open_pipes`）：每一條都是這一端要留的記憶體。
-- **通道結束**：`turn` 回 `Some(Gone)` 一次；管道的來源放掉（它們的寫的一端看到讀的不在了）、這一端留著用來送大資料的 region 都放掉（不等最後一個 `Link` 被丟掉：拿著 `Link` 的人可能留很久）、傳輸關掉，之後 `send` 回 `SendError::Gone`。迴圈告訴那個端點的 `handler`（`gone`）、不再等它；其他的通道照常。迴圈被停下來時，還在的每一條都在這一端關掉、`handler` 收到 `Gone::Closed`。
+- **管道**：來源的 `Consumer` 放在訊息的值裡，`send` 就替它開管道（`PipeOpened` 走在那則訊息前面，同一把鎖底下）；收的一側 `decode` 出來的值裡就是那條管道的 `Consumer`。訊息送不出去時（通道結束了、佇列滿了），為它開的管道結束、來源放掉、告訴對方（對方把替它留的那一端丟掉）；開管道時才發現通道已經結束的，送的一方拿到的是 `SendError::Gone`（和沒帶管道的訊息一樣），不是 `Refused`。`open_pipe` 和 `take_pipe` 是同一件事分開做的版本（訊息裡自己帶編號）。來源有資料時叫醒 IO thread；收的一側收到 `PipeOpened` 時建一條和 ring 一樣長的 `data_pipe`、掛上回報的掛勾，讀的一端等訊息提到它時由 `take_pipe` 拿走；收到 `PipeData` 時從 ring 複製那幾個位元組寫進去。讀的一端 drop（不要了，或讀到結尾之後）就送 `PipeClosed`。只有建 region 的那一端開管道：ring 是它的 region；對方不被信任時也不讓它開（`peer_may_open_pipes`）。
+- **管道的 ring**：開管道時拿一塊空的、夠長的 ring，沒有就建一塊（`Granted`，給對方只讀），同一把鎖底下、在 `PipeOpened` 前面。ring 的長度是來源的容量；來源知道 body 有多長（`Consumer::set_expected_len`）而且比較短時，是放得下它的那個大小（最小 64 KiB）。收到 `PipeClosed` 時 ring 空出來，空著的合計超過 `ring_spare` 時從最長的放掉（送 `Withdrawn`，對方拿掉 mapping）；全部的 ring 合計不超過 `ring_limit`，超過時管道開不了、帶著它的訊息送不出去（`SendError::Refused`）。收的一側同一塊 ring 同時只給一條還開著的管道：已經開著的管道的 ring 又被 `PipeOpened` 提到是壞訊息（`RingTaken`），那條的讀的一端已經放掉（`PipeClosed` 還在路上）的不算。
+- **通道結束**：`turn` 回 `Some(Gone)` 一次；管道的來源放掉（它們的寫的一端看到讀的不在了）、這一端留著用來送大資料的 region 和管道的 ring 都放掉（不等最後一個 `Link` 被丟掉：拿著 `Link` 的人可能留很久；之後開管道不再建 ring：先告訴對方、送出去了才留）、傳輸關掉，之後 `send` 回 `SendError::Gone`。迴圈告訴那個端點的 `handler`（`gone`）、不再等它；其他的通道照常。迴圈被停下來時，還在的每一條都在這一端關掉、`handler` 收到 `Gone::Closed`。
 
 ## `shared_buffer`
 
@@ -575,14 +579,17 @@ let child = Channel::child(client);                 // 在 child 裡
 | span | 在哪裡 |
 | --- | --- |
 | `ipc::CopyToFrame` | 訊息的位元組放進 frame（`core::channel` 的送出）：每一則訊息都有，多半只有幾十個位元組 |
-| `ipc::CopyToMessage` | 值裡的位元組寫進訊息（`codec` 的 inline 的位元組；轉送時從 region 讀出來的；過通道的 data pipe 的一段放進控制訊息） |
-| `ipc::CopyFromMessage` | 訊息裡的位元組讀進值（`codec`）；過通道的 data pipe 的一段從訊息拿出來 |
+| `ipc::CopyToMessage` | 值裡的位元組寫進訊息（`codec` 的 inline 的位元組；轉送時從 region 讀出來的） |
+| `ipc::CopyFromMessage` | 訊息裡的位元組讀進值（`codec`） |
 | `ipc::CopyToRegion` | 位元組放進 region（`core::region` 的 `put`、`put_from`） |
-| `ipc::CopyToRing` | 位元組寫進管道的 ring（`core::region` 的 `Rings::write`） |
+| `ipc::CopyToRing` | 管道的位元組寫進它的 ring（`core::region` 的 `Rings::write`） |
 | `ipc::CopyFromRegion` | region 裡的讀出來（`Table::read`；轉送時） |
+| `ipc::CopyFromRing` | 管道的位元組從 ring 讀出來（`core::region` 的 `copy_out_of_ring`） |
 | `ipc::CopyFromSharedBuffer` | `SharedBuffer` 的內容複製出來（`copy_to`、`chunks`） |
 
-一段大的位元組過通道的路是兩次複製（放進 region、讀出來），留在訊息裡的是三次（放進訊息、放進 frame、讀出來）；`SharedBuffer` 是寫的一端直接寫進 region，讀的一端要的時候才複製。
+一段大的位元組過通道的路是兩次複製（放進 region、讀出來），留在訊息裡的是三次（放進訊息、放進 frame、讀出來）；管道的位元組是兩次（寫進 ring、讀出來）；`SharedBuffer` 是寫的一端直接寫進 region，讀的一端要的時候才複製。
+
+同一種 span 還有建 ring 和放掉 ring 的兩個（不是複製，`bytes` 是 ring 的長度）：`ipc::NewRing`（建一塊管道的 ring）、`ipc::DropRing`（空著的超過備用的量，放掉一塊）。數一個工作量建了幾塊 ring，就數它們。
 
 ## `unsafe` 的論證
 

@@ -51,6 +51,16 @@ pub mod to_browser {
 /// makes no more than this however many are asked for.
 const REGION_LIMIT: usize = 64 << 20;
 
+/// The most bytes of the rings the browser writes a renderer's pipes'
+/// bytes into (its bodies' data pipes), held at once: past it, a load
+/// fails. High, as they are held only while that many pipes are open.
+const RING_LIMIT: usize = 256 << 20;
+
+/// The most bytes of free rings the browser keeps for a renderer's pipes
+/// to come: what it holds for a renderer at rest. A ring a pipe is done
+/// with past it is let go, and made again when one is needed.
+const RING_SPARE: usize = 8 << 20;
+
 /// How the browser's end of a renderer's channel is made (`browser`), and
 /// the renderer's. Only the browser attaches handles, so it makes the
 /// shared memory both ways and is the one that opens pipes; a renderer is
@@ -66,6 +76,8 @@ pub const fn config(browser: bool) -> Config {
         peer_may_attach: !browser,
         peer_may_open_pipes: !browser,
         region_limit: REGION_LIMIT,
+        ring_limit: if browser { RING_LIMIT } else { 0 },
+        ring_spare: if browser { RING_SPARE } else { 0 },
         peer_region_limit: if browser { REGION_LIMIT } else { 0 },
         queue_limit: MAX_QUEUED_BYTES,
     }

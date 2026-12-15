@@ -9,9 +9,12 @@
 //!
 //! Both ends are in one process: what is written is kept as the `Bytes`
 //! it came in, and read out without a copy. Between two processes there
-//! is one of these in each, and the bytes go from the one to the other as
-//! messages on the channel, with the same limit (`core::pipe`): the
-//! receiving side writes with [`Producer::try_write`].
+//! is one of these in each, and the bytes go from the one to the other in
+//! a ring of shared memory as long as this one's capacity (`core::pipe`):
+//! the sending side writes them in, and the receiving side copies them
+//! out and writes them with [`Producer::try_write`]. The ring is sized by
+//! the body's length when its writer knows it
+//! ([`Consumer::set_expected_len`]).
 //!
 //! A [`Consumer`] in a message crosses with it: serializing it, which
 //! only this crate's codec can, takes the pipe out of the value and opens
@@ -48,6 +51,7 @@ pub fn create(capacity: usize) -> (Producer, Consumer) {
         Consumer::of(Ends {
             shared,
             observer: None,
+            expected_len: None,
         }),
     )
 }
@@ -87,14 +91,11 @@ pub enum Read {
 
 /// What is told of a consumer's reads ([`Consumer::observe`]): for the
 /// receiving end of a pipe between processes, which has to tell the
-/// sending end how much was read. Dropped with the consumer.
+/// sending end how much was read. Dropped with the consumer: what tells
+/// the sending end the consumer let the pipe go.
 pub trait ReadObserver: Send {
     /// `count` bytes were read.
     fn read(&mut self, count: usize);
-
-    /// The consumer read to the end: the producer is gone and nothing is
-    /// left.
-    fn done(&mut self);
 }
 
 /// What the consumer gave to be called when the pipe becomes readable.
@@ -233,6 +234,11 @@ impl Producer {
         }
         Ok(())
     }
+
+    /// The consumer is gone: nothing written would be read.
+    pub fn is_closed(&self) -> bool {
+        self.shared.lock().consumer_closed
+    }
 }
 
 impl Drop for Producer {
@@ -269,6 +275,8 @@ pub struct Consumer {
 struct Ends {
     shared: Arc<Shared>,
     observer: Option<Box<dyn ReadObserver>>,
+    /// How many bytes the producer will write in all, when it knows.
+    expected_len: Option<u64>,
 }
 
 impl Consumer {
@@ -300,6 +308,24 @@ impl Consumer {
         self.ends().map_or(0, |ends| ends.shared.lock().capacity)
     }
 
+    /// How many bytes the producer will write in all, if its writer said
+    /// ([`Consumer::set_expected_len`]); `None` once the pipe was taken
+    /// out.
+    pub fn expected_len(&mut self) -> Option<u64> {
+        self.ends().and_then(|ends| ends.expected_len)
+    }
+
+    /// The producer will write `len` bytes in all (a body whose length
+    /// its headers gave, a blob's): what a pipe across a channel sizes its
+    /// ring by, so a short body holds less memory. A length that is wrong
+    /// costs only room: a ring shorter than the body has its writer wait
+    /// for its reader more often.
+    pub fn set_expected_len(&mut self, len: u64) {
+        if let Some(ends) = self.ends() {
+            ends.expected_len = Some(len);
+        }
+    }
+
     /// Takes at most `max` bytes (at least one) of what was written, without
     /// waiting: a chunk as it was written, or its first `max` bytes.
     /// [`Read::Empty`] asks for the watcher to be called once there is more.
@@ -312,10 +338,6 @@ impl Consumer {
             let mut state = ends.shared.lock();
             let Some(mut front) = state.chunks.pop_front() else {
                 if state.producer_closed {
-                    drop(state);
-                    if let Some(observer) = &mut ends.observer {
-                        observer.done();
-                    }
                     return Read::Done;
                 }
                 state.armed = true;

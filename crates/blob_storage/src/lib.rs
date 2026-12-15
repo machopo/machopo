@@ -1103,7 +1103,8 @@ impl BlobStorageContext {
                 EntryState::Broken { error, .. } => return Err(*error),
             };
             if len == 0 {
-                let (producer, consumer) = data_pipe::create(1);
+                let (producer, mut consumer) = data_pipe::create(1);
+                consumer.set_expected_len(0);
                 drop(producer);
                 return Ok(BlobReadStream {
                     expected_len: 0,
@@ -1162,7 +1163,8 @@ impl BlobStorageContext {
                 *lease = None;
             }
         }
-        let (producer, consumer) = data_pipe::create(self.inner.config.pipe_capacity_bytes);
+        let (producer, mut consumer) = data_pipe::create(self.inner.config.pipe_capacity_bytes);
+        consumer.set_expected_len(len);
         let guard = Arc::new(ActiveTaskGuard {
             shared: Arc::clone(&self.inner),
             task_id,

@@ -5654,6 +5654,18 @@ impl WebContents {
             .unwrap_or(0);
         params.set_history_place(place, heard);
         let history_blobs = params.apply_saved_history_for_origin(&committed_origin);
+        // What its error page commits with if the channel refuses it: a
+        // document whose body's pipe has no ring (the renderer's rings at
+        // their limit) fails as a load whose body's pipe couldn't be made
+        // does (Chromium's `URLLoader`, `ERR_INSUFFICIENT_RESOURCES`). An
+        // error page's own refusal is its navigation's failure.
+        let error_page = (!document.error_page).then(|| {
+            (
+                params.for_error_page(),
+                document.url.clone(),
+                source.initiator_renderer,
+            )
+        });
         let sent = self.partition.export_blobs_and_send(
             target_handle.id().0,
             history_blobs.as_ref(),
@@ -5673,16 +5685,82 @@ impl WebContents {
         // hears it was aborted after the commit that takes its place (it
         // would commit what it has of it, else).
         drop(before);
-        match sent {
-            Some(Ok(completer)) => Some(completer),
+        match (sent, error_page) {
+            (Some(Ok(completer)), _) => Some(completer),
+            (Some(Err(SendError::Refused)), Some((params, url, initiator_renderer))) => {
+                self.commit_refused_by_channel(
+                    hosts,
+                    peers,
+                    (target_handle.id(), browser_request_id),
+                    params,
+                    url,
+                    initiator_renderer,
+                );
+                None
+            }
             // Not sent: the renderer is gone (its blobs weren't exported
-            // to it), or the channel refused the commit. It fails as one
-            // the renderer let go of does.
-            Some(Err(_)) | None => {
+            // to it), or the channel refused an error page. It fails as
+            // one the renderer let go of does.
+            (Some(Err(_)) | None, _) => {
                 self.commit_failed(hosts, target_handle.id(), browser_request_id);
                 None
             }
         }
+    }
+
+    /// The commit that was to be `request` (a renderer's, by its number)
+    /// the channel refused: it is taken back, as one that failed is, and
+    /// its error page (`params`, for `url`) commits in its place, wherever
+    /// that commits. The navigation goes on to it; its load is over.
+    fn commit_refused_by_channel(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
+        (renderer, id): (RendererId, u64),
+        params: CommitParams,
+        url: String,
+        initiator_renderer: Option<RendererId>,
+    ) {
+        let Some(failed) = self.frame_tree.take_failed_commit(renderer, id) else {
+            return;
+        };
+        drop(
+            self.frame_tree
+                .take_document_load(failed.frame, failed.navigation_id),
+        );
+        // A speculative host made for it goes: the error page's commit
+        // finds its own, as a failed load's does.
+        if self
+            .frame_tree
+            .speculative_host(failed.frame)
+            .is_some_and(|spec| spec.local_token == failed.local_token)
+        {
+            self.discard_speculative(hosts, failed.frame);
+        }
+        let error = NetError::new(
+            NetErrorCode::InsufficientResources,
+            format!("{url}: no shared memory for its body"),
+        );
+        tracing::warn!(
+            url,
+            code = error.code.name(),
+            "a navigation's commit was refused"
+        );
+        let document = CommittedDocument::error_page(url, crate::loader::error_page(&error));
+        let source = CommitSource {
+            begin: failed.begin,
+            initiator_renderer,
+        };
+        self.commit(
+            hosts,
+            peers,
+            failed.frame,
+            failed.navigation_id,
+            params,
+            document,
+            None,
+            source,
+        );
     }
 
     /// The commit that is `renderer`'s request `id` won't be answered (the

@@ -122,6 +122,45 @@ pub fn copy_out<M: Memory + ?Sized>(memory: &M, offset: usize, into: &mut [u8]) 
     true
 }
 
+/// A pipe's `count` bytes from `from` on, in the ring `memory` is (where
+/// [`ring::runs`] says), copied out into a vector of their own. `None`
+/// when the ring doesn't hold that many. As [`copy_out`]: what the peer
+/// writes meanwhile comes out as whatever bytes were there.
+pub fn copy_out_of_ring<M: Memory + ?Sized>(
+    memory: &M,
+    from: u64,
+    count: usize,
+) -> Option<Vec<u8>> {
+    let len = memory.len();
+    let runs = ring::runs(u64::try_from(len).ok()?, from, u64::try_from(count).ok()?)?;
+    // Both no more than the ring's length, a `usize` (proved, and checked
+    // again here, where the copies rest on it).
+    let (at, first) = (
+        usize::try_from(runs.at).ok()?,
+        usize::try_from(runs.first).ok()?,
+    );
+    let second = count.checked_sub(first)?;
+    let within = at.checked_add(first).is_some_and(|end| end <= len) && second <= len;
+    if !within {
+        return None;
+    }
+    let _copy = crate::trace::copy_span!("ipc::CopyFromRing", count);
+    let mut bytes = Vec::with_capacity(count);
+    let spare = bytes.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    // SAFETY: the first run is `first` bytes from `at` and the second
+    // `second` from the start, both within the memory's length (checked
+    // above), which is readable; the vector's spare capacity is `count`
+    // bytes, `first + second`, this process's own and apart from the
+    // memory.
+    unsafe {
+        std::ptr::copy_nonoverlapping(memory.ptr().add(at), spare, first);
+        std::ptr::copy_nonoverlapping(memory.ptr(), spare.add(first), second);
+    }
+    // SAFETY: the `count` bytes of capacity were just written.
+    unsafe { bytes.set_len(count) };
+    Some(bytes)
+}
+
 /// Runs of `N` bytes of a memory one after another, each copied out as
 /// it is asked for ([`chunks_out`]): for whoever takes bytes by value
 /// (a destination that is only written to, and so gives no slice to copy
@@ -468,6 +507,17 @@ impl<M: Memory> Rings<M> {
     /// The bytes of rings held, free or a pipe's.
     pub const fn total(&self) -> usize {
         self.pool.total()
+    }
+
+    /// Whether one more ring of `len` bytes is within the limit: what to
+    /// ask before making one.
+    pub fn admits(&self, len: usize) -> bool {
+        admits(self.pool.total, self.pool.limit, len)
+    }
+
+    /// The free rings, as (number, length).
+    pub fn free(&self) -> impl Iterator<Item = (u32, usize)> {
+        self.pool.free()
     }
 
     /// A free ring of `len` bytes or more, the shortest there is, now a
@@ -1158,6 +1208,29 @@ mod tests {
             read_ring(&table, number, sent - unread, unread),
             pattern(unread as usize, 1)
         );
+    }
+
+    #[test]
+    fn a_pipes_bytes_are_read_out_of_its_ring_where_they_were_written() {
+        let (mut rings, table) = rings(1 << 20);
+        let (number, len) = rings.take(1).unwrap();
+        let memory = table.named(number, 0).unwrap();
+        // Across the end: some at the end, the rest from the start.
+        let from = 3 * len as u64 - 10;
+        assert!(rings.write(number, from, 0, &pattern(30, 1)));
+        assert_eq!(
+            copy_out_of_ring(memory.as_ref(), from, 30),
+            Some(pattern(30, 1))
+        );
+        assert_eq!(copy_out_of_ring(memory.as_ref(), from, 0), Some(Vec::new()));
+        // The whole ring at once, from where it ends.
+        assert!(rings.write(number, len as u64, 0, &pattern(len, 2)));
+        assert_eq!(
+            copy_out_of_ring(memory.as_ref(), len as u64, len),
+            Some(pattern(len, 2))
+        );
+        // More than the ring holds is no read.
+        assert_eq!(copy_out_of_ring(memory.as_ref(), 0, len + 1), None);
     }
 
     #[test]

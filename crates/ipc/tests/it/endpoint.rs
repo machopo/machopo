@@ -73,6 +73,8 @@ fn config(host: bool) -> Config {
         peer_may_attach: !host,
         peer_may_open_pipes: !host,
         region_limit: 4 << 20,
+        ring_limit: 4 << 20,
+        ring_spare: 1 << 20,
         peer_region_limit: 4 << 20,
         queue_limit: MAX_QUEUED_BYTES,
     }
@@ -141,9 +143,11 @@ fn settle(host: &mut End, child: &mut End) {
     }
 }
 
+/// `len` bytes that `salt` tells apart, none the same as those a power of
+/// two before it: bytes read from the wrong place in a ring differ.
 fn pattern(len: usize, salt: u8) -> Bytes {
     (0..len)
-        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(salt))
+        .map(|i| (((i as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8).wrapping_add(salt))
         .collect()
 }
 
@@ -336,18 +340,24 @@ fn feed(
 #[test]
 fn a_pipes_bytes_arrive_in_order_as_far_as_the_reader_has_room() {
     let (mut host, mut child) = ends(None);
-    let (mut source, consumer) = data_pipe::create(1 << 20);
-    let pipe = host.link.open_pipe(consumer, 128 * KIB as u32).unwrap();
+    // Its ring is as long as its source's capacity.
+    let (source, consumer) = data_pipe::create(128 * KIB);
+    let pipe = host.link.open_pipe(consumer).unwrap();
     host.link.send(0, &Msg::Stream { pipe }).unwrap();
     settle(&mut host, &mut child);
     assert_eq!(child.recorder.got, [(0, Msg::Stream { pipe })]);
+    assert_eq!(host.link.rings(), (128 * KIB, 0));
     let mut reader = child.recorder.pipes.pop().unwrap();
     assert_eq!(reader.read(64), Read::Empty);
 
-    // The reader reads nothing: only the pipe's capacity goes.
+    // The reader reads nothing: only the ring's length goes.
     let body = pattern(700 * KIB, 9);
-    source.try_write(body.slice(..400 * KIB)).unwrap();
+    let mut source = Some(source);
+    let mut writer = source.as_mut().unwrap();
+    writer.try_write(body.slice(..128 * KIB)).unwrap();
     settle(&mut host, &mut child);
+    writer = source.as_mut().unwrap();
+    writer.try_write(body.slice(128 * KIB..200 * KIB)).unwrap();
     let written = host.link.platform().written();
     settle(&mut host, &mut child);
     assert_eq!(
@@ -361,11 +371,23 @@ fn a_pipes_bytes_arrive_in_order_as_far_as_the_reader_has_room() {
     }
     assert_eq!(got.len(), 128 * KIB);
 
-    // As it reads, the rest comes.
-    source.try_write(body.slice(400 * KIB..)).unwrap();
-    drop(source);
+    // As it reads, the rest comes, round the ring.
+    let mut at = 200 * KIB;
     let mut turns = 0;
     loop {
+        if at < body.len() {
+            let end = (at + 30 * KIB).min(body.len());
+            if source
+                .as_mut()
+                .unwrap()
+                .try_write(body.slice(at..end))
+                .is_ok()
+            {
+                at = end;
+            }
+        } else {
+            source = None;
+        }
         settle(&mut host, &mut child);
         match reader.read(30 * KIB) {
             Read::Data(bytes) => got.extend_from_slice(&bytes),
@@ -375,13 +397,117 @@ fn a_pipes_bytes_arrive_in_order_as_far_as_the_reader_has_room() {
         turns += 1;
         assert!(turns < 10_000, "stuck with {} bytes", got.len());
     }
+    assert!(source.is_none());
     assert!(got == body[..], "what was read isn't what was written");
+    // Read to its end, its reader goes: its ring is free for the next
+    // pipe.
     settle(&mut host, &mut child);
-    // It read to the end: there is nothing to cancel when it goes.
-    let written = child.link.platform().written();
+    assert_eq!(host.link.rings(), (128 * KIB, 0));
     drop(reader);
     settle(&mut host, &mut child);
-    assert_eq!(child.link.platform().written(), written);
+    assert_eq!(host.link.rings(), (128 * KIB, 128 * KIB));
+    assert_eq!((host.gone, child.gone), (None, None));
+}
+
+#[test]
+fn a_pipes_ring_is_as_long_as_its_body_when_that_is_known_and_shorter() {
+    let (mut host, mut child) = ends(None);
+    let (mut source, mut consumer) = data_pipe::create(512 * KIB);
+    consumer.set_expected_len(100 * KIB as u64);
+    let pipe = host.link.open_pipe(consumer).unwrap();
+    host.link.send(0, &Msg::Stream { pipe }).unwrap();
+    assert_eq!(host.link.rings(), (128 * KIB, 0));
+    // Longer than it said: the rest comes as the reader reads.
+    let body = pattern(300 * KIB, 2);
+    let got = std::cell::RefCell::new(Vec::new());
+    feed(&mut source, &body, &mut host, &mut child, |child| {
+        let reader = child.recorder.pipes.last_mut().unwrap();
+        while let Read::Data(bytes) = reader.read(usize::MAX) {
+            got.borrow_mut().extend_from_slice(&bytes);
+        }
+    });
+    drop(source);
+    settle(&mut host, &mut child);
+    let reader = child.recorder.pipes.last_mut().unwrap();
+    while let Read::Data(bytes) = reader.read(usize::MAX) {
+        got.borrow_mut().extend_from_slice(&bytes);
+    }
+    assert_eq!(reader.read(1), Read::Done);
+    assert!(got.into_inner() == body[..]);
+    // A body of no bytes has the shortest there is.
+    let (_source, mut consumer) = data_pipe::create(512 * KIB);
+    consumer.set_expected_len(0);
+    host.link.open_pipe(consumer).unwrap();
+    assert_eq!(host.link.rings(), (192 * KIB, 0));
+    // One longer than its pipe holds has a ring as long as the pipe.
+    let (_source, mut consumer) = data_pipe::create(64 * KIB);
+    consumer.set_expected_len(1 << 20);
+    host.link.open_pipe(consumer).unwrap();
+    assert_eq!(host.link.rings(), (256 * KIB, 0));
+}
+
+#[test]
+fn a_ring_whose_reader_let_go_is_the_next_pipes_with_nothing_more_on_its_way() {
+    // The reader lets go with nothing of its pipe on its way: the child
+    // still has the pipe as the next one is opened in its ring.
+    let (mut host, mut child) = ends(None);
+    let (_first, consumer) = data_pipe::create(64 * KIB);
+    let pipe = host.link.open_pipe(consumer).unwrap();
+    host.link.send(0, &Msg::Stream { pipe }).unwrap();
+    settle(&mut host, &mut child);
+    drop(child.recorder.pipes.pop());
+    settle(&mut host, &mut child);
+    assert_eq!(host.link.rings(), (64 * KIB, 64 * KIB));
+    let (mut second, consumer) = data_pipe::create(64 * KIB);
+    let pipe = host.link.open_pipe(consumer).unwrap();
+    host.link.send(0, &Msg::Stream { pipe }).unwrap();
+    second.try_write(pattern(10 * KIB, 4)).unwrap();
+    settle(&mut host, &mut child);
+    assert_eq!((host.gone, child.gone), (None, None));
+    assert_eq!(host.link.rings(), (64 * KIB, 0));
+    let reader = child.recorder.pipes.last_mut().unwrap();
+    assert_eq!(reader.read(usize::MAX), Read::Data(pattern(10 * KIB, 4)));
+}
+
+#[test]
+fn rings_are_made_as_pipes_need_them_up_to_the_limit_and_kept_up_to_the_spare() {
+    let (mut host, mut child) = ends(None);
+    // Pipes open at once each have a ring: eight of 512 KiB are the limit.
+    let mut opened = Vec::new();
+    for _ in 0..8 {
+        let (source, consumer) = data_pipe::create(512 * KIB);
+        let pipe = host.link.open_pipe(consumer).unwrap();
+        host.link.send(0, &Msg::Stream { pipe }).unwrap();
+        opened.push(source);
+    }
+    settle(&mut host, &mut child);
+    assert_eq!(host.link.rings(), (4 << 20, 0));
+    assert_eq!(child.endpoint.mapped_regions(), 8);
+    let (_source, consumer) = data_pipe::create(512 * KIB);
+    assert_eq!(host.link.open_pipe(consumer), Err(SendError::Refused));
+    // A shorter one too: none is free, and one more is past the limit.
+    let (_source, consumer) = data_pipe::create(KIB);
+    assert_eq!(host.link.open_pipe(consumer), Err(SendError::Refused));
+    // Each pipe's ring is free once its reader let it go, and the next
+    // pipe has it.
+    drop(opened.pop());
+    drop(child.recorder.pipes.pop());
+    settle(&mut host, &mut child);
+    assert_eq!(host.link.rings(), (4 << 20, 512 * KIB));
+    let (source, consumer) = data_pipe::create(KIB);
+    let pipe = host.link.open_pipe(consumer).unwrap();
+    host.link.send(0, &Msg::Stream { pipe }).unwrap();
+    opened.push(source);
+    assert_eq!(host.link.rings(), (4 << 20, 0));
+    settle(&mut host, &mut child);
+    assert_eq!(child.endpoint.mapped_regions(), 8, "none made, none let go");
+    // The free ones past the spare (1 MiB) are let go, and the child
+    // lets go of its mappings of them.
+    opened.clear();
+    child.recorder.pipes.clear();
+    settle(&mut host, &mut child);
+    assert_eq!(host.link.rings(), (1 << 20, 1 << 20));
+    assert_eq!(child.endpoint.mapped_regions(), 2);
     assert_eq!((host.gone, child.gone), (None, None));
 }
 
@@ -451,7 +577,7 @@ fn pipes_in_a_message_cross_with_it() {
 }
 
 #[test]
-fn a_pipe_crosses_holding_no_more_than_its_own_capacity() {
+fn a_pipe_crosses_holding_no_more_than_its_ring() {
     let (mut host, mut child) = ends(None);
     child.recorder.carrying = true;
     let (mut source, reader) = data_pipe::create(96 * KIB);
@@ -466,8 +592,9 @@ fn a_pipe_crosses_holding_no_more_than_its_own_capacity() {
         .unwrap();
     settle(&mut host, &mut child);
     let mut reader = child.recorder.pipes.pop().unwrap();
-    // The reader reads nothing: what crossed is the pipe's capacity, and
-    // the rest waits in the writer's own pipe, which fills.
+    // The reader reads nothing: what crossed is its ring's length (the
+    // class that holds the pipe's capacity), and the rest waits in the
+    // writer's own pipe, which fills.
     let mut written = 0;
     loop {
         settle(&mut host, &mut child);
@@ -478,13 +605,13 @@ fn a_pipe_crosses_holding_no_more_than_its_own_capacity() {
         }
         assert!(written < 1 << 20, "nothing holds the writer back");
     }
-    assert_eq!(reader.capacity(), 96 * KIB);
+    assert_eq!(reader.capacity(), 128 * KIB);
     let mut at_reader = 0;
     while let Read::Data(bytes) = reader.read(usize::MAX) {
         at_reader += bytes.len();
     }
-    assert_eq!(at_reader, 96 * KIB);
-    assert_eq!(written, 2 * 96 * KIB);
+    assert_eq!(at_reader, 128 * KIB);
+    assert_eq!(written, 96 * KIB + 128 * KIB);
 }
 
 #[test]
@@ -543,19 +670,31 @@ fn a_message_the_channel_cant_take_ends_the_pipes_opened_for_it() {
 
 #[test]
 fn a_child_sends_no_pipe_in_a_message_either() {
-    // The host lets its child open no pipe: one in a message is opened
-    // all the same, and is the end of the channel.
+    // A child makes no regions, so has no ring for a pipe: a message with
+    // one is refused at its end, and the pipe goes with it.
     let (mut host, mut child) = ends(None);
-    let (_source, reader) = data_pipe::create(64 * KIB);
-    let _ = child.link.send(
+    let (mut source, reader) = data_pipe::create(64 * KIB);
+    let sent = child.link.send(
         0,
         &Carrying {
             name: "from a child".into(),
             pipes: vec![reader],
         },
     );
+    assert_eq!(sent, Err(SendError::Refused));
+    assert_eq!(
+        source.try_write(Bytes::from_static(b"x")),
+        Err(TryWriteError::Closed)
+    );
+    // Nor is one left behind for the next.
+    let (_source, reader) = data_pipe::create(64 * KIB);
+    assert_eq!(
+        child.link.open_pipe(reader),
+        Err(SendError::Refused),
+        "no ring"
+    );
     settle(&mut host, &mut child);
-    assert_eq!(host.gone, bad(BadMessage::Rejected));
+    assert_eq!((host.gone, child.gone), (None, None));
     assert!(host.recorder.got.is_empty() && host.recorder.pipes.is_empty());
 }
 
@@ -563,7 +702,7 @@ fn a_child_sends_no_pipe_in_a_message_either() {
 fn a_reader_that_goes_stops_the_pipes_source() {
     let (mut host, mut child) = ends(None);
     let (mut source, consumer) = data_pipe::create(64 * KIB);
-    let pipe = host.link.open_pipe(consumer, 64 * KIB as u32).unwrap();
+    let pipe = host.link.open_pipe(consumer).unwrap();
     host.link.send(0, &Msg::Stream { pipe }).unwrap();
     source.try_write(pattern(10 * KIB, 0)).unwrap();
     settle(&mut host, &mut child);
@@ -577,10 +716,13 @@ fn a_reader_that_goes_stops_the_pipes_source() {
         Err(TryWriteError::Closed)
     );
     assert_eq!((host.gone, child.gone), (None, None));
-    // The channel still carries messages and other pipes.
+    // The channel still carries messages and other pipes: the next in
+    // the ring the first had.
+    let mapped = child.endpoint.mapped_regions();
     let (mut source, consumer) = data_pipe::create(64 * KIB);
-    let second = host.link.open_pipe(consumer, 64 * KIB as u32).unwrap();
+    let second = host.link.open_pipe(consumer).unwrap();
     assert_ne!(second, pipe);
+    assert_eq!(host.link.rings(), (64 * KIB, 0));
     host.link.send(1, &Msg::Stream { pipe: second }).unwrap();
     let body = pattern(200 * KIB, 3);
     let got = std::cell::RefCell::new(Vec::new());
@@ -595,6 +737,7 @@ fn a_reader_that_goes_stops_the_pipes_source() {
     let reader = child.recorder.pipes.last_mut().unwrap();
     assert_eq!(reader.read(1), Read::Done);
     assert!(got.into_inner() == body[..]);
+    assert_eq!(child.endpoint.mapped_regions(), mapped);
 }
 
 #[test]
@@ -661,13 +804,21 @@ fn a_closed_channel_is_over_at_both_ends_and_sends_nothing() {
     // A pipe's source learns its reader is gone.
     let (mut host, mut child) = ends(None);
     let (mut source, consumer) = data_pipe::create(64 * KIB);
-    host.link.open_pipe(consumer, 10).unwrap();
+    host.link.open_pipe(consumer).unwrap();
     source.try_write(pattern(40, 0)).unwrap();
     settle(&mut host, &mut child);
     assert_eq!(source.try_write(pattern(1, 0)), Ok(()));
     host.link.close();
     settle(&mut host, &mut child);
     assert_eq!(source.try_write(pattern(1, 0)), Err(TryWriteError::Closed));
+    // Its ring went with the channel, and a pipe opened after makes none.
+    assert_eq!(host.link.rings(), (0, 0));
+    let (_source, consumer) = data_pipe::create(64 * KIB);
+    assert_eq!(
+        host.link.open_pipe(consumer),
+        Err(SendError::Gone(Gone::Closed))
+    );
+    assert_eq!(host.link.rings(), (0, 0));
     // The peer's end dropped: over at this one.
     let (mut host, child) = ends(None);
     drop(child);
@@ -697,7 +848,7 @@ fn rogue() -> (End, Rogue) {
 }
 
 impl Rogue {
-    fn control(&self, control: &Control<'_>, handles: Vec<local::Region>) {
+    fn control(&self, control: &Control, handles: Vec<local::Region>) {
         let mut payload = Vec::new();
         control.encode(&mut payload);
         let handles = handles.into_iter().map(local::Handle::from).collect();
@@ -836,17 +987,11 @@ fn whatever_a_child_sends_that_ours_wouldnt_closes_the_channel() {
         bad(BadMessage::Rejected),
         "a grant with no region"
     );
-    // Pipes: opening one to the host; reports and cancels of ones the host
-    // never opened; a report of more than it was sent; a message that
-    // names one.
+    // Pipes: opening one to the host; reports and closes of ones the host
+    // never opened; a report of more than it was sent; a pipe closed
+    // twice; a message that names one.
     assert_eq!(
-        host_says(|_, rogue| rogue.control(
-            &Control::PipeOpened {
-                pipe: 0,
-                capacity: 10
-            },
-            vec![]
-        )),
+        host_says(|_, rogue| rogue.control(&Control::PipeOpened { pipe: 0, ring: 0 }, vec![])),
         bad(BadMessage::Rejected)
     );
     assert_eq!(
@@ -854,17 +999,11 @@ fn whatever_a_child_sends_that_ours_wouldnt_closes_the_channel() {
         bad(BadMessage::UnknownPipe { pipe: 0 })
     );
     assert_eq!(
-        host_says(|_, rogue| rogue.control(&Control::PipeCancelled { pipe: 0 }, vec![])),
+        host_says(|_, rogue| rogue.control(&Control::PipeClosed { pipe: 0 }, vec![])),
         bad(BadMessage::UnknownPipe { pipe: 0 })
     );
     assert_eq!(
-        host_says(|_, rogue| rogue.control(
-            &Control::PipeData {
-                pipe: 0,
-                bytes: b"x"
-            },
-            vec![]
-        )),
+        host_says(|_, rogue| rogue.control(&Control::PipeData { pipe: 0, count: 1 }, vec![])),
         bad(BadMessage::UnknownPipe { pipe: 0 })
     );
     assert_eq!(
@@ -874,7 +1013,7 @@ fn whatever_a_child_sends_that_ours_wouldnt_closes_the_channel() {
     assert_eq!(
         host_says(|host, rogue| {
             let (mut source, consumer) = data_pipe::create(KIB);
-            let pipe = host.link.open_pipe(consumer, 100).unwrap();
+            let pipe = host.link.open_pipe(consumer).unwrap();
             source.try_write(pattern(60, 0)).unwrap();
             while host.turn() {}
             rogue.control(&Control::PipeRead { pipe, count: 61 }, vec![]);
@@ -882,6 +1021,27 @@ fn whatever_a_child_sends_that_ours_wouldnt_closes_the_channel() {
         }),
         bad(BadMessage::PipeOverRead { pipe: 0 })
     );
+    for ended in [false, true] {
+        assert_eq!(
+            host_says(|host, rogue| {
+                let (source, consumer) = data_pipe::create(KIB);
+                let pipe = host.link.open_pipe(consumer).unwrap();
+                if ended {
+                    drop(source);
+                    while host.turn() {}
+                    rogue.control(&Control::PipeClosed { pipe }, vec![]);
+                    rogue.control(&Control::PipeClosed { pipe }, vec![]);
+                    None
+                } else {
+                    rogue.control(&Control::PipeClosed { pipe }, vec![]);
+                    rogue.control(&Control::PipeClosed { pipe }, vec![]);
+                    Some(source)
+                }
+            }),
+            bad(BadMessage::PipeNotOpen { pipe: 0 }),
+            "a pipe closed twice (ended: {ended})"
+        );
+    }
     assert_eq!(
         host_says(|_, rogue| rogue.message(0, &Msg::Stream { pipe: 0 })),
         bad(BadMessage::Rejected)
@@ -933,8 +1093,8 @@ fn a_hosts_handles_that_a_value_doesnt_take_go_with_the_message() {
 #[test]
 fn a_child_keeps_to_what_its_host_may_send_too() {
     // The same checks at the child's end, for a host that isn't ours:
-    // bytes past a pipe's capacity, a pipe's number used again, a region
-    // that isn't one.
+    // bytes past a pipe's room, a ring that isn't one or is taken, a
+    // pipe's number used again, a region that isn't one.
     let child_says = |send: &dyn Fn(&Rogue)| {
         let (child_end, host_end) = local::pair(None);
         let (sender, _) = channel::channel(
@@ -951,52 +1111,103 @@ fn a_child_keeps_to_what_its_host_may_send_too() {
         while child.turn() {}
         child.gone
     };
+    let region = |len| std::sync::Arc::new(HeapMemory::new(len));
+    let ring = |rogue: &Rogue, number| {
+        let granted = Control::Granted {
+            number,
+            len: 64 * KIB as u32,
+            writable: false,
+        };
+        rogue.control(&granted, vec![region(64 * KIB)]);
+    };
+    let opened = |rogue: &Rogue, pipe, ring| {
+        rogue.control(&Control::PipeOpened { pipe, ring }, vec![]);
+    };
+    let data = |rogue: &Rogue, pipe, count| {
+        rogue.control(&Control::PipeData { pipe, count }, vec![]);
+    };
+    // Bytes past what its reader has room for, at once or in two.
     assert_eq!(
         child_says(&|rogue| {
-            rogue.control(
-                &Control::PipeOpened {
-                    pipe: 4,
-                    capacity: 10,
-                },
-                vec![],
-            );
-            rogue.control(
-                &Control::PipeData {
-                    pipe: 4,
-                    bytes: &[0; 10],
-                },
-                vec![],
-            );
-            rogue.control(
-                &Control::PipeData {
-                    pipe: 4,
-                    bytes: &[0; 1],
-                },
-                vec![],
-            );
+            ring(rogue, 1);
+            opened(rogue, 4, 1);
+            data(rogue, 4, 64 * KIB as u32 + 1);
         }),
         bad(BadMessage::PipeOverrun { pipe: 4 })
     );
     assert_eq!(
         child_says(&|rogue| {
-            rogue.control(
-                &Control::PipeOpened {
-                    pipe: 4,
-                    capacity: 10,
-                },
-                vec![],
-            );
-            rogue.control(
-                &Control::PipeOpened {
-                    pipe: 4,
-                    capacity: 10,
-                },
-                vec![],
-            );
+            ring(rogue, 1);
+            opened(rogue, 4, 1);
+            data(rogue, 4, 64 * KIB as u32);
+            data(rogue, 4, 1);
+        }),
+        bad(BadMessage::PipeOverrun { pipe: 4 })
+    );
+    // A ring that isn't one; one another open pipe has; a pipe's number
+    // used again.
+    assert_eq!(
+        child_says(&|rogue| opened(rogue, 4, 1)),
+        bad(BadMessage::UnknownRegion { number: 1 })
+    );
+    assert_eq!(
+        child_says(&|rogue| {
+            ring(rogue, 1);
+            opened(rogue, 4, 1);
+            opened(rogue, 5, 1);
+        }),
+        bad(BadMessage::RingTaken { number: 1 })
+    );
+    assert_eq!(
+        child_says(&|rogue| {
+            ring(rogue, 1);
+            ring(rogue, 2);
+            opened(rogue, 4, 1);
+            opened(rogue, 4, 2);
         }),
         bad(BadMessage::PipeReopened { pipe: 4 })
     );
-    let region = |len| std::sync::Arc::new(HeapMemory::new(len));
+    // A ring whose reader let its pipe go is another's, and that one's
+    // is the pipe a third may not have it from.
+    {
+        let (child_end, host_end) = local::pair(None);
+        let (sender, _) = channel::channel(
+            host_end,
+            channel::Config {
+                destinations: 3,
+                may_attach: true,
+                peer_may_attach: false,
+                queue_limit: MAX_QUEUED_BYTES,
+            },
+        );
+        let mut child = End::new(child_end, config(false));
+        let rogue = Rogue { sender };
+        ring(&rogue, 1);
+        opened(&rogue, 4, 1);
+        let naming = postcard::to_allocvec(&Msg::Stream { pipe: 4 }).unwrap();
+        rogue.sender.send(0, &naming, Vec::new()).unwrap();
+        while child.turn() {}
+        drop(child.recorder.pipes.pop().unwrap());
+        opened(&rogue, 5, 1);
+        while child.turn() {}
+        assert_eq!(child.gone, None);
+        opened(&rogue, 6, 1);
+        while child.turn() {}
+        assert_eq!(child.gone, bad(BadMessage::RingTaken { number: 1 }));
+    }
+    // A ring whose pipe ended is another's: nothing wrong, until the
+    // host's end goes.
+    assert_eq!(
+        child_says(&|rogue| {
+            ring(rogue, 1);
+            opened(rogue, 4, 1);
+            data(rogue, 4, 64 * KIB as u32);
+            rogue.control(&Control::PipeEnded { pipe: 4 }, vec![]);
+            opened(rogue, 5, 1);
+            data(rogue, 5, 64 * KIB as u32);
+        }),
+        Some(Gone::PeerClosed)
+    );
     let granted = |writable| Control::Granted {
         number: 1,
         len: 64 * KIB as u32,
@@ -1130,7 +1341,7 @@ fn two_loops_on_two_threads_run_a_channel_until_one_end_closes() {
         host.grant_to_peer(256 * KIB);
         let body = pattern(900 * KIB, 7);
         let (mut source, consumer) = data_pipe::create(128 * KIB);
-        let pipe = host.open_pipe(consumer, 128 * KIB as u32).unwrap();
+        let pipe = host.open_pipe(consumer).unwrap();
         host.send(0, &Msg::Stream { pipe }).unwrap();
         let senders: Vec<_> = (0..3u8)
             .map(|n| {
@@ -1228,7 +1439,7 @@ fn what_an_end_did_before_a_loop_served_it_is_done_when_one_does() {
         let (child, child_endpoint) = endpoint::endpoint(child_end, config(false));
         let body = pattern(50 * KIB, 3);
         let (mut source, consumer) = data_pipe::create(128 * KIB);
-        let pipe = host.open_pipe(consumer, 128 * KIB as u32).unwrap();
+        let pipe = host.open_pipe(consumer).unwrap();
         host.send(0, &Msg::Stream { pipe }).unwrap();
         source.try_write(body.clone()).unwrap();
         drop(source);

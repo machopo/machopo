@@ -8,7 +8,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1a `core::ring`（Verus）、ring 的池子（`Rings`）和放掉空著的（`Pool::trim`）、寫 ring 的 `unsafe` 和 `soundness.md` | ✅ | 2026-12-15 |
-| 1b 訊息、`feed_pipes` 寫 ring、renderer 的 IO thread 從 ring 讀、長度、上限和失敗；兩個模型 | | |
+| 1b 訊息、`feed_pipes` 寫 ring、renderer 的 IO thread 從 ring 讀、長度、上限和失敗；`Pipe.tla` 加上 ring | ✅ | 2026-12-15 |
 | 1c 量 B-1、容量、備用的量 | | |
 | 2a B-2 | | |
 | 2b 量 B-2 和驗收、收尾 | | |
@@ -23,6 +23,18 @@
 | `Rings`：一塊 ring 從 `take` 到 `give_back` 是一條管道的；只有那段期間寫得進去，寫在 `write_runs` 說的地方，放不下時什麼都不寫；空著的超過備用的量時從最長的放掉，管道的不放；上限照 `Pool` | `cargo test -p ipc --lib -- core::region`；`region` fuzzer 和它的 seeds（`cargo test -p ipc --test it region_fuzz`） |
 | `Pool::trim`：空著的從最長的拿走，到不超過要留的量；出去了的不拿 | `cargo test -p ipc --lib -- core::region::tests::free_regions_past` |
 | 新的 `unsafe`（`Rings::write`）在 Miri 底下 | `python3 scripts/test.py ipc miri` |
+
+### 1b
+
+| 項目 | 怎麼驗證 |
+| --- | --- |
+| pipe 的位元組不在訊息裡：寫進 ring、`PipeData` 只帶數量，renderer 的 IO thread 從 ring 複製出來；子資源的 body 複製 2 次 | `cargo test -p shell --test it -- hot_paths::`（`ipc::CopyToRing`、`ipc::CopyFromRing`，沒有 `CopyToMessage`）；`cargo test -p ipc --test it -- endpoint:: process_channel::` |
+| ring 照 body 的長度：知道而且比容量短時是放得下它的大小，不然是容量；`net`（HTTP 沒有解碼的、整個在手上的、`blob:`）和 `blob_storage` 給長度 | `endpoint::a_pipes_ring_is_as_long_as_its_body_when_that_is_known_and_shorter`；`net` 的 `url_loader::tests`、`http::tests`；`blob_storage` 的每個讀（`drain_stream`）；`hot_paths` 的 `1 ipc::NewRing of 64 KiB` |
+| 讀的一端放掉時送一次 `PipeClosed`，之後 ring 才給下一條 pipe；空著的超過 8 MiB 時從最長的放掉（`Withdrawn`）；同一個工作量的第二輪不建 ring | `endpoint::rings_are_made_as_pipes_need_them_up_to_the_limit_and_kept_up_to_the_spare`、`a_reader_that_goes_stops_the_pipes_source`、`a_ring_whose_reader_let_go_is_the_next_pipes_with_nothing_more_on_its_way`；`hot_paths` 的 `a_small_script` 第二次、`a_workers_imported_script`、`a_workers_fetch` |
+| 不照規則的對端：關兩次、關沒開過的、一次說的比 ring 長、ring 被還開著的 pipe 拿著、不是 ring 的編號，都是壞訊息 | `endpoint::whatever_a_child_sends_that_ours_wouldnt_closes_the_channel`、`a_child_keeps_to_what_its_host_may_send_too`；`pipe`、`endpoint` fuzzer |
+| ring 用完：子資源、同步 XHR、worker 的 script、讀 Browser 那一側的 blob、shared worker 的 script 照「失敗」的表失敗，導覽 commit `ERR_INSUFFICIENT_RESOURCES` 的錯誤頁；放掉之後載入得了 | `python3 scripts/test.py boundary pipes-past-the-ring-limit` |
+| 協定：讀的一端還可能讀時，ring 不為別的 pipe 寫、不放掉；讀到結尾也送關掉 | `python3 scripts/test.py ipc tla`（`Pipe.tla` 的 `NoStrayRead`、`NoStrayWrite`、`CloseHeard`、`RingReturned`） |
+| 新的 `unsafe`（`copy_out_of_ring`）在 Miri 底下 | `python3 scripts/test.py ipc miri` |
 
 ## 做過的檢查
 
@@ -67,3 +79,27 @@
     這個 case 沒有空的 region 時 32 MiB 放在訊息裡，放掉了的 buffer 每則都要從頭長一次。microbenchmark 的訊息一則接一則、buffer 沒有清空的時候，量不到這種。使用者決定中途加的都先拿掉，放進「之後的可能」：兩個 buffer 的程式和測試改回 `b00791b2` 的樣子，還沒寫的 Browser 寫的 region 池放掉空著的也不做。
 - **mutation test**（`python3 scripts/test.py mutate rfcs/0217-data-pipe-ring/mutants-1a.toml`，測試指令 `cargo test -p ipc --lib -- core::ring core::region`）：拿掉兩個 buffer 之前 21 條（測試指令多了 `core::frame endpoint::tests`）全部抓到；拿掉之後兩個 buffer 的 4 條跟著拿掉，剩下的 17 條用上面的測試指令再跑一次，全部抓到。`core::ring`：位置差一、第一段超過 ring 的結尾、比 ring 長的一段、寫比空的多一個位元組、沒讀的比送的多或比 ring 長時照樣算（各一條）。`Rings`：寫空著的 ring、不管還沒讀的寫、第一段寫在開頭、第二段往後一個位元組、說的長度是要的不是 ring 的、還一塊不是 pipe 的 ring、不留備用。`Pool::trim`：留得比要的少、短的先放、放掉的不扣、出去了的也算空著。
 
+
+### 1b（2026-12-15，Linux）
+
+- **新的測試**：
+  - `ipc` 的端點：ring 照 body 的長度（`a_pipes_ring_is_as_long_as_its_body_when_that_is_known_and_shorter`，包括說的比 pipe 長、長度 0）；上限和備用（`rings_are_made_as_pipes_need_them_up_to_the_limit_and_kept_up_to_the_spare`）；讀的一端放掉、什麼都沒在路上時 ring 給下一條（`a_ring_whose_reader_let_go_is_the_next_pipes_with_nothing_more_on_its_way`）；child 開不了 pipe、第二次也一樣；通道結束之後 ring 都放掉、再開 pipe 不建；不照規則的 host 和 child（關兩次、關沒開過的、一次說的比 ring 長、`RingTaken`（包括放掉的那條讓出 ring 之後，下一條的 ring 被第三條要）、不是 ring 的編號）。`core::region` 的 `copy_out_of_ring`（繞過結尾、整個 ring、比 ring 長）；`core::pipe` 的關掉（一條關一次、結束的也等關掉才還 ring）。
+  - `pipe` fuzzer 改成真的 ring（讀的一端從 ring 複製；關掉只送一次；ring 還回來之後不寫），`endpoint` fuzzer 加上 ring（每一步檢查空著的不超過備用、合計不超過上限，通道結束之後沒有 ring）。
+  - `net`：`http::tests`（解碼的 body 不知道長度）、`url_loader::tests`（整個在手上的、`blob:`、丟掉的）；`blob_storage` 的每個讀檢查 pipe 說的長度。
+  - `hot_paths`：數 `ipc::NewRing`、`ipc::DropRing`；第二個小 script、worker 的 `fetch()` 不建 ring。
+  - `Pipe.tla`：見下面的模型。
+  - 情境 `pipes-past-the-ring-limit`：一個接一個 520 個 1 KiB 的 gzip `fetch()` 不讀，之後同步 XHR、worker 的 script、讀 IndexedDB 的 blob、導覽、另一個 shared worker 的 script（第一個 shared worker 先把它那個 process 的 ring 用完）照「失敗」的表失敗，放掉之後導覽載入得了。
+- **情境的第一版**：原本是 520 個 1 MiB 的 `fetch()`、記憶體上限 384 MiB，結果 Browser 多了 943 MiB。ring 用到 256 MiB 是對的，多的是 network service 那一側每個載入的 512 KiB data pipe（ring 滿了它也滿）和連線的緩衝區，每個載入約 1.8 MiB，和 `fetches-unread-at-once`（每個 1.85 MiB）一樣，是「沒有同時的載入數的上限」那條已知限制。改成 1 KiB 的 gzip：一樣每個拿 512 KiB 的 ring，Browser 寫到的只有 1 KiB，記憶體在預設的 128 MiB 以內（27 MiB）。另外兩件：頁面自己的文件讀完之後留下一塊空的 64 KiB ring，所以拿來測失敗的載入都要比 64 KiB 長（1 MiB 的 script、不知道長度的 gzip）；harness 回報用的 `fetch()` 的回應不讀，各拿著一塊 ring 到被 GC 為止，上限前剩下的空間只放得下約 7 個，改成回應一到就 cancel 它的 body（`tests/boundary/harness.js` 的 `report`）。
+- **fuzz 找到的 bug**：`endpoint` fuzzer 在 5 分鐘裡找到一個 6 個位元組的輸入：child 送一則帶 handle 的 frame（壞訊息，通道結束、ring 都放掉），之後 Browser 送一則帶 pipe 的訊息，`make_ring` 先把新建的 ring 加進池子才送 `Granted`，送不出去回 `Gone`，那塊 ring 就留在已經結束的通道裡，到最後一個 `Link` 被丟掉為止。改成送出去了才加進池子；`open_pipe` 失敗時還回去的 ring 也照備用的量放掉（和 `PipeClosed` 用同一個 `give_back_ring`）。輸入放進 `crates/ipc/fuzz/regressions/endpoint/a-ring-made-for-a-pipe-after-the-channel-is-over.bin`。
+- **mutation test**（`python3 scripts/test.py mutate rfcs/0217-data-pipe-ring/mutants-1b.toml`，31 條；`ipc` 的用 `cargo test -p ipc`，備用的量和 `net` 給 pipe 長度的用 `hot_paths`，`net` 算長度的用它的單元測試，`blob_storage` 用它的測試，Browser 的錯誤頁用 `test.py boundary pipes-past-the-ring-limit`）：最後全部抓到。第一輪 29 條（Browser 那條另外跑）抓到 26 條，沒抓到的 3 條補了測試：
+  - 不能附 handle 的一端也建 ring：child 的通道本來就不讓它附 handle，第一次照樣是 `Refused`，但 ring 已經在池子裡，第二次帶 pipe 時會用到一塊對方不知道的 ring。測試補上第二次。
+  - 讀的一端不記讀到 ring 的哪裡（每次從開頭複製）：測試的 `pattern` 每 256 個位元組重複，而每段都從 1 KiB 的倍數開始，讀錯地方讀到的位元組一樣。`pattern` 改成不以 2 的次方為週期。
+  - 丟掉的 body 也說它的長度：單元測試丟掉的是整個在手上的 body，它丟掉之後本來就是 0。改成丟掉 `blob:` 的。
+  - 修 fuzz 找到的 bug 之後，`PipeClosed` 的三條對回搬到 `give_back_ring` 的程式，加一條「沒告訴對方的 ring 也留著」：一開始沒抓到（`open_pipe` 失敗時也會照備用的量放掉，fuzzer 只檢查空著的不超過備用），fuzzer 加上「通道結束之後沒有 ring」、端點的測試加上通道結束之後 `rings() == (0, 0)` 之後抓到。
+  - 照程式看是等價的、沒有列進清單（沒有跑）的兩處：`make_ring` 裡的 `admits`（`Pool::add` 也檢查，拿掉只是先建再丟）；`PipeData` 的「讀的一端已經放掉就不複製」（拿掉時照樣複製、`try_write` 回 `Closed`、一樣取消，只多一次複製）。
+- **模型**（`python3 scripts/test.py ipc tla`）：四個模型都成立；`Pipe.tla` 的不變式 `NoStrayRead`、`NoStrayWrite`、`CloseHeard`、`RingReturned` 在五種大小（容量 1 到 6）成立，不照規則的讀的一端（hostile）底下 `NoStrayWrite` 也成立（最大的 22,271,256 個狀態，37 秒）；四個新的 mutation（關掉之後還寫、結束時就還 ring、讀到結尾不送關掉、關掉之前就放掉）在每種大小都有反例。
+- **fuzz**（`python3 scripts/test.py ipc fuzz`，各 5 分鐘，開 ASan）：`frame` 9,878,940 次、`pipe` 648,718 次、`region` 635,131 次，沒有失敗；`endpoint` 找到上面的 bug，修好之後（加上通道結束之後沒有 ring 的檢查）再跑 5 分鐘 917,055 次，沒有失敗。
+- **壓力測試**（`python3 scripts/test.py boundary`，修 fuzz 的 bug 之前）：68 個情境，`long-window-name` 意外通過（Browser 多 116 MiB，上限 128 MiB；使用者說它之前就常常這樣，沒有重跑），其他照預期。`pipes-past-the-ring-limit`：Browser 多 27 MiB、兩個 renderer 最多 168 MiB、開著的檔案 196 個；`fetches-unread-at-once` 多 350 MiB（照預期的 `browser-memory`）。修 fuzz 的 bug 之後再跑 `pipes-past-the-ring-limit`：通過，多 28 MiB、開著的檔案 230 個。
+- **WPT**（`python3 scripts/test.py wpt fetch/ xhr/ workers/ html/semantics/scripting-1/ FileAPI/`，1,857 個測試、15,009 個 subtest）：一個不照預期，`xhr/send-content-type-string.htm` 的兩個 subtest 對調。查過：subtest 的編號照兩個 iframe 的 `load` 先後，XML 的那個（導覽還沒有 XML parser，當成 HTML）一定失敗，它先載入完是第 1 個、晚載入完是第 2 個，和 body 無關。在 `.ini` 把兩個都標成 known intermittent，寫上原因。
+- **Miri**（`python3 scripts/test.py ipc miri`，`-Zmiri-strict-provenance`，修 fuzz 的 bug 之前編的；那個修正只動 safe 的程式）：核心的單元測試 67 個（1 個照設計在 Miri 底下跳過），包括 `copy_out_of_ring` 繞過 ring 的結尾的那個；端點的整合測試 35 個，包括 pipe 跟著訊息過去、不照規則的 host 和 child 的；都通過，沒有洩漏。核心的 760 秒，整合的約 2 小時（同時跑著 fuzz、WPT 和情境）。
+- **其他**：`cargo test -p ipc`（lib 102、整合 129）、`-p net -p blob_storage -p protocol`、`-p browser`（239、390）、`-p shell --test it -- hot_paths::`（15）都通過；`cargo clippy -p ipc -p net -p blob_storage -p protocol -p browser -p shell --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`、`tla` 都通過。Verus 證明的三個檔案（`fit.rs`、`credit.rs`、`ring.rs`）這一步沒有動，沒有重跑。

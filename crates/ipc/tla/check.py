@@ -3,7 +3,7 @@
 its queue's limit, its end told once), Regions.tla (regions made for a
 peer, written, read and given back), Lanes.tla (regions one peer writes
 and one other reads, and when a port's end is given back) and Pipe.tla (a
-data pipe's credit).
+data pipe's credit, and when its ring is another pipe's).
 Each is checked as it is, and with each part of it taken out (its
 `Mutation`): the first must hold, and each mutation must give the
 counterexample listed below.
@@ -37,7 +37,8 @@ CHANNEL = ["TypeOK", "QueueBound", "ToldOnce", "ToldFirstReason", "ReasonStays",
 REGIONS = ["TypeOK", "ReadsWhatWasSent", "ToldBeforeNamed", "NoFalseBad", "OnePeerEver", "TableIsOwn"]
 LANES = ["TypeOK", "ReadsWhatWasSent", "ToldBeforeNamed", "NoFalseBad", "OneReaderEver", "SeesOnlyItsOwn",
          "ToldWhileThere"]
-PIPE = ["TypeOK", "WindowBound", "NoFalseBad", "Accounted", "Conserved", "NotStuck", "CancelHeard"]
+PIPE = ["TypeOK", "WindowBound", "NoFalseBad", "NoStrayRead", "NoStrayWrite", "Accounted", "Conserved",
+        "NotStuck", "CloseHeard", "RingReturned"]
 
 # Each model's sizes (its constants but `Mutation`), and its checks:
 # (mutation, extra constants, invariants checked, the invariant TLC must
@@ -103,16 +104,17 @@ MODELS = {
     },
     "Pipe": {
         "sizes": [
-            {"Capacity": "1", "Total": "3", "MaxChunk": "2"},
-            {"Capacity": "2", "Total": "5", "MaxChunk": "2"},
-            {"Capacity": "3", "Total": "6", "MaxChunk": "2"},
-            {"Capacity": "4", "Total": "6", "MaxChunk": "3"},
-            {"Capacity": "6", "Total": "10", "MaxChunk": "3"},
+            {"Capacity": "1", "Total": "3"},
+            {"Capacity": "2", "Total": "5"},
+            {"Capacity": "3", "Total": "6"},
+            {"Capacity": "4", "Total": "6"},
+            {"Capacity": "6", "Total": "10"},
         ],
         "checks": [
             ("none", {"Hostile": "FALSE"}, PIPE, None, "the pipe's protocol"),
-            ("none", {"Hostile": "TRUE"}, ["TypeOK", "WindowBound"], None,
-             "whatever the reader's end sends, the writer's count stays in the capacity"),
+            ("none", {"Hostile": "TRUE"}, ["TypeOK", "WindowBound", "NoStrayWrite"], None,
+             "whatever the reader's end sends, the writer's count stays in the capacity and it writes no ring "
+             "it has back"),
             ("no_window", {"Hostile": "FALSE"}, ["NoFalseBad"], "NoFalseBad",
              "a writer that sends past its room: the reader finds more than the pipe holds"),
             ("threshold_over_capacity", {"Hostile": "FALSE"}, ["NotStuck"], "NotStuck",
@@ -124,9 +126,15 @@ MODELS = {
             ("stale_report_is_bad", {"Hostile": "FALSE"}, ["NoFalseBad"], "NoFalseBad",
              "a report that crossed the pipe's end closes the channel"),
             ("stale_data_is_bad", {"Hostile": "FALSE"}, ["NoFalseBad"], "NoFalseBad",
-             "bytes that crossed the reader's cancel close the channel"),
-            ("cancel_keeps_writing", {"Hostile": "FALSE"}, ["CancelHeard"], "CancelHeard",
-             "a writer that goes on after its reader cancelled"),
+             "bytes that crossed the reader's close close the channel"),
+            ("close_keeps_writing", {"Hostile": "FALSE"}, ["NoStrayWrite"], "NoStrayWrite",
+             "a writer that goes on after its reader closed writes a ring that is free"),
+            ("give_back_at_end", {"Hostile": "FALSE"}, ["NoStrayRead"], "NoStrayRead",
+             "a ring free as its writer ends: the reader copies out of it what is on its way"),
+            ("no_close_at_end", {"Hostile": "FALSE"}, ["RingReturned"], "RingReturned",
+             "a reader that read to the end and doesn't say so: its ring is never free"),
+            ("withdraw_before_close", {"Hostile": "FALSE"}, ["NoStrayRead"], "NoStrayRead",
+             "a ring let go before the close: the reader copies out of one that isn't the pipe's"),
         ],
     },
 }

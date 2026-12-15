@@ -1,7 +1,7 @@
 //! The core's own messages, at a destination no layer above has
 //! ([`CONTROL_DESTINATION`]): what hands a region over and says one may be
-//! written again ([`super::region`]), and a pipe's bytes and its credit
-//! ([`super::pipe`]). They are bytes laid out by hand, a tag and
+//! written again ([`super::region`]), and how many of a pipe's bytes are
+//! in its ring and how many were read ([`super::pipe`]). They are bytes laid out by hand, a tag and
 //! little-endian fields, so the core needs no serializer to read what a
 //! peer sent it.
 
@@ -12,7 +12,7 @@ pub const CONTROL_DESTINATION: u32 = u32::MAX;
 
 /// One of the core's own messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Control<'a> {
+pub enum Control {
     /// The regions the sender has read what was in: each may be written
     /// again.
     Released(Vec<u32>),
@@ -39,21 +39,25 @@ pub enum Control<'a> {
     /// The lane is over (its reader is gone): its regions are nobody's.
     LaneClosed { lane: u32 },
     /// The region `number`, which the receiver reads, is no more (it was
-    /// of a lane that is over): the receiver unmaps it, and no message
-    /// names it after.
+    /// of a lane that is over, or a ring no pipe has): the receiver unmaps
+    /// it, and no message names it after.
     Withdrawn { number: u32 },
-    /// A pipe the sender will write: the receiver holds at most `capacity`
-    /// of its bytes unread.
-    PipeOpened { pipe: u32, capacity: u32 },
-    /// The pipe's next bytes.
-    PipeData { pipe: u32, bytes: &'a [u8] },
+    /// A pipe the sender will write, its bytes in the region `ring` (one
+    /// the receiver was granted, to read): the receiver holds at most the
+    /// ring's length of them unread. The ring is the pipe's until the
+    /// receiver closes it.
+    PipeOpened { pipe: u32, ring: u32 },
+    /// The pipe's next `count` bytes are in its ring, after those before.
+    PipeData { pipe: u32, count: u32 },
     /// The pipe's reader read `count` more bytes: its writer may send
     /// that many more.
     PipeRead { pipe: u32, count: u64 },
     /// The pipe's writer is done: what was sent is all of it.
     PipeEnded { pipe: u32 },
-    /// The pipe's reader wants no more of it.
-    PipeCancelled { pipe: u32 },
+    /// The pipe's reader let it go, whether it read to its end or not:
+    /// its writer stops if it hasn't, and its ring may be another pipe's.
+    /// Sent once a pipe.
+    PipeClosed { pipe: u32 },
 }
 
 const RELEASED: u8 = 0;
@@ -62,7 +66,7 @@ const PIPE_OPENED: u8 = 2;
 const PIPE_DATA: u8 = 3;
 const PIPE_READ: u8 = 4;
 const PIPE_ENDED: u8 = 5;
-const PIPE_CANCELLED: u8 = 6;
+const PIPE_CLOSED: u8 = 6;
 const WANTED: u8 = 7;
 const LANE_GRANTED: u8 = 8;
 const LANE_WANTED: u8 = 9;
@@ -77,7 +81,7 @@ fn word(bytes: &[u8]) -> Result<u32, BadMessage> {
         .map_err(|_| BadMessage::Rejected)
 }
 
-impl<'a> Control<'a> {
+impl Control {
     /// The message's payload, after what `out` has.
     pub fn encode(&self, out: &mut Vec<u8>) {
         match self {
@@ -124,15 +128,15 @@ impl<'a> Control<'a> {
                 out.push(WITHDRAWN);
                 out.extend_from_slice(&number.to_le_bytes());
             }
-            Self::PipeOpened { pipe, capacity } => {
+            Self::PipeOpened { pipe, ring } => {
                 out.push(PIPE_OPENED);
                 out.extend_from_slice(&pipe.to_le_bytes());
-                out.extend_from_slice(&capacity.to_le_bytes());
+                out.extend_from_slice(&ring.to_le_bytes());
             }
-            Self::PipeData { pipe, bytes } => {
+            Self::PipeData { pipe, count } => {
                 out.push(PIPE_DATA);
                 out.extend_from_slice(&pipe.to_le_bytes());
-                out.extend_from_slice(bytes);
+                out.extend_from_slice(&count.to_le_bytes());
             }
             Self::PipeRead { pipe, count } => {
                 out.push(PIPE_READ);
@@ -143,8 +147,8 @@ impl<'a> Control<'a> {
                 out.push(PIPE_ENDED);
                 out.extend_from_slice(&pipe.to_le_bytes());
             }
-            Self::PipeCancelled { pipe } => {
-                out.push(PIPE_CANCELLED);
+            Self::PipeClosed { pipe } => {
+                out.push(PIPE_CLOSED);
                 out.extend_from_slice(&pipe.to_le_bytes());
             }
         }
@@ -159,8 +163,8 @@ impl<'a> Control<'a> {
     }
 
     /// A payload read back: anything [`Control::encode`] doesn't write is
-    /// a bad message. A pipe's bytes stay where the payload is.
-    pub fn decode(payload: &'a [u8]) -> Result<Self, BadMessage> {
+    /// a bad message.
+    pub fn decode(payload: &[u8]) -> Result<Self, BadMessage> {
         let (&tag, rest) = payload.split_first().ok_or(BadMessage::Rejected)?;
         if tag == RELEASED {
             return match rest.as_chunks() {
@@ -182,9 +186,12 @@ impl<'a> Control<'a> {
             }),
             (PIPE_OPENED, &[a, b, c, d]) => Ok(Self::PipeOpened {
                 pipe: first,
-                capacity: u32::from_le_bytes([a, b, c, d]),
+                ring: u32::from_le_bytes([a, b, c, d]),
             }),
-            (PIPE_DATA, bytes) => Ok(Self::PipeData { pipe: first, bytes }),
+            (PIPE_DATA, &[a, b, c, d]) => Ok(Self::PipeData {
+                pipe: first,
+                count: u32::from_le_bytes([a, b, c, d]),
+            }),
             (PIPE_READ, count) => Ok(Self::PipeRead {
                 pipe: first,
                 count: count
@@ -206,7 +213,7 @@ impl<'a> Control<'a> {
             (LANE_CLOSED, []) => Ok(Self::LaneClosed { lane: first }),
             (WITHDRAWN, []) => Ok(Self::Withdrawn { number: first }),
             (PIPE_ENDED, []) => Ok(Self::PipeEnded { pipe: first }),
-            (PIPE_CANCELLED, []) => Ok(Self::PipeCancelled { pipe: first }),
+            (PIPE_CLOSED, []) => Ok(Self::PipeClosed { pipe: first }),
             _ => Err(BadMessage::Rejected),
         }
     }
@@ -251,17 +258,11 @@ mod tests {
             Control::Mapped { number: u32::MAX },
             Control::LaneClosed { lane: 7 },
             Control::Withdrawn { number: 8 },
-            Control::PipeOpened {
-                pipe: 3,
-                capacity: 512 << 10,
-            },
-            Control::PipeData {
-                pipe: 3,
-                bytes: b"",
-            },
+            Control::PipeOpened { pipe: 3, ring: 9 },
+            Control::PipeData { pipe: 3, count: 0 },
             Control::PipeData {
                 pipe: u32::MAX,
-                bytes: b"some of a body",
+                count: u32::MAX,
             },
             Control::PipeRead { pipe: 3, count: 0 },
             Control::PipeRead {
@@ -269,7 +270,7 @@ mod tests {
                 count: u64::MAX,
             },
             Control::PipeEnded { pipe: 5 },
-            Control::PipeCancelled { pipe: 6 },
+            Control::PipeClosed { pipe: 6 },
         ];
         for control in &messages {
             let mut payload = vec![];
@@ -302,7 +303,7 @@ mod tests {
 
     #[test]
     fn each_field_is_where_it_is_written() {
-        let payload = |control: Control<'_>| {
+        let payload = |control: Control| {
             let mut payload = vec![0xaa];
             control.encode(&mut payload);
             payload
@@ -327,16 +328,16 @@ mod tests {
         assert_eq!(
             payload(Control::PipeOpened {
                 pipe: 0x0102_0304,
-                capacity: 0x0506_0708
+                ring: 0x0506_0708
             }),
             [0xaa, 2, 4, 3, 2, 1, 8, 7, 6, 5]
         );
         assert_eq!(
             payload(Control::PipeData {
                 pipe: 0x0102_0304,
-                bytes: &[9, 8]
+                count: 0x0506_0708
             }),
-            [0xaa, 3, 4, 3, 2, 1, 9, 8]
+            [0xaa, 3, 4, 3, 2, 1, 8, 7, 6, 5]
         );
         assert_eq!(
             payload(Control::PipeRead {
@@ -350,14 +351,14 @@ mod tests {
             [0xaa, 5, 4, 3, 2, 1]
         );
         assert_eq!(
-            payload(Control::PipeCancelled { pipe: 0x0102_0304 }),
+            payload(Control::PipeClosed { pipe: 0x0102_0304 }),
             [0xaa, 6, 4, 3, 2, 1]
         );
     }
 
     #[test]
     fn a_control_message_nobody_writes_is_a_bad_message() {
-        let bad: [&[u8]; 22] = [
+        let bad: [&[u8]; 23] = [
             &[],
             &[8],
             &[8, 0, 0, 0, 0],
@@ -376,12 +377,13 @@ mod tests {
             // PipeOpened: short, long.
             &[2, 0, 0, 0, 0, 0, 0, 0],
             &[2, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            // PipeData: no pipe.
-            &[3, 0, 0, 0],
+            // PipeData: short, long.
+            &[3, 0, 0, 0, 0, 0, 0, 0],
+            &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             // PipeRead: short, long.
             &[4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             &[4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            // PipeEnded, PipeCancelled: short, long.
+            // PipeEnded, PipeClosed: short, long.
             &[5, 0, 0, 0],
             &[5, 0, 0, 0, 0, 0],
             &[6, 0, 0, 0],
