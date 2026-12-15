@@ -11,9 +11,7 @@ use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Received};
 use ipc::platform::Channel;
-use net::{
-    AtRedirects, BlobPartition, BufferedLoaderClient, LoadHandle, NetworkContext, UrlLoaderClient,
-};
+use net::{AtRedirects, BlobPartition, LoadHandle, NetworkContext, UrlLoaderClient};
 use protocol::control_channel::{self, ChannelLink, SendError, send_over, to_browser, to_renderer};
 use protocol::input::InputEvent;
 use protocol::message_name::Named;
@@ -3093,9 +3091,10 @@ struct HeldLoad {
     /// A sync load's redirect came before its handle: followed as the
     /// handle comes.
     follow_when_started: bool,
-    /// Its body's first part and pipe went, for the renderer to collect: the
-    /// renderer's IO thread collects the body and waits for how the load
-    /// ended, so a load stopped from here on tells it that it failed.
+    /// Its response's head and body's pipe went, for the renderer to
+    /// collect: the renderer's IO thread collects the body and waits for
+    /// how the load ended, so a load stopped from here on tells it that it
+    /// failed.
     body_started: bool,
 }
 
@@ -4462,16 +4461,23 @@ fn cancel_worker_loads(loads: &Loads, token: WorkerToken) {
     }
 }
 
-/// What hears of a streaming load (`fetch()`, XHR, `EventSource`) and tells
-/// the renderer of it as it goes: its redirects, its response's head and
-/// body's pipe, how it ended.
-struct StreamingResourceClient {
+/// What hears of a load and tells the renderer of it as it goes: its
+/// redirects, its response's head and the body's pipe, how it ended. A
+/// streaming load's body (`fetch()`, XHR, `EventSource`) the thread that
+/// asked reads as it comes; one taken whole (`collect`: a script's, a
+/// stylesheet's, an image's) the renderer's IO thread collects and hands
+/// that thread whole. As in Chromium, whose network service gives every
+/// body a pipe, an empty one too.
+struct ResourceClient {
     request_id: u64,
     worker: Option<WorkerToken>,
     callbacks: LoadCallbacks,
+    collect: bool,
+    /// Its response's head went.
+    responded: bool,
 }
 
-impl UrlLoaderClient for StreamingResourceClient {
+impl UrlLoaderClient for ResourceClient {
     fn on_receive_redirect(&mut self, redirect: RedirectInfo) {
         send_load_part(
             &self.callbacks.loads,
@@ -4485,6 +4491,7 @@ impl UrlLoaderClient for StreamingResourceClient {
     }
 
     fn on_receive_response(&mut self, head: ResponseHead, body: ipc::data_pipe::Consumer) {
+        self.responded = true;
         send_load_part(
             &self.callbacks.loads,
             self.callbacks.load,
@@ -4494,74 +4501,21 @@ impl UrlLoaderClient for StreamingResourceClient {
                 head: Box::new(head),
                 body: protocol::BigBuffer::default(),
                 body_pipe: Some(body),
-                collect: false,
+                collect: self.collect,
             },
         );
     }
 
     fn on_complete(&mut self, status: CompletionStatus) {
-        let worker = self.worker;
-        answer_load(&self.callbacks.loads, self.callbacks.load, |request_id| {
-            RendererMsg::ResourceComplete {
-                request_id,
-                worker,
-                status,
-            }
-        });
-    }
-}
-
-/// What hears of a load whose body is taken whole (a script's, a
-/// stylesheet's, an image's) and tells the renderer of it as it goes: its
-/// redirects; then its body whole, if it ended within a data pipe's
-/// capacity, or its response's head, the body's first part and its pipe,
-/// and how it ended. The renderer's IO thread collects a body that comes
-/// by its pipe, and hands the thread that asked it whole (Chromium's
-/// network service gives every body a pipe, and its renderer reads it).
-struct BufferedResourceClient {
-    request_id: u64,
-    worker: Option<WorkerToken>,
-    callbacks: LoadCallbacks,
-}
-
-impl BufferedLoaderClient for BufferedResourceClient {
-    fn on_receive_redirect(&mut self, redirect: RedirectInfo) {
-        send_load_part(
-            &self.callbacks.loads,
-            self.callbacks.load,
-            RendererMsg::ReceivedRedirect {
-                request_id: self.request_id,
-                worker: self.worker,
-                redirect: Box::new(redirect),
-            },
-        );
-    }
-
-    fn on_whole(&mut self, result: LoadResult) {
-        self.callbacks.answer(Vec::new(), result);
-    }
-
-    fn on_receive_response(
-        &mut self,
-        head: ResponseHead,
-        first: Bytes,
-        rest: ipc::data_pipe::Consumer,
-    ) {
-        send_load_part(
-            &self.callbacks.loads,
-            self.callbacks.load,
-            RendererMsg::ResourceResponseHead {
-                request_id: self.request_id,
-                worker: self.worker,
-                head: Box::new(head),
-                body: first.into(),
-                body_pipe: Some(rest),
-                collect: true,
-            },
-        );
-    }
-
-    fn on_complete(&mut self, status: CompletionStatus) {
+        if self.collect && !self.responded {
+            // No response: the IO thread has no body to collect, and the
+            // thread that asked waits for the load's one answer.
+            let error = status
+                .error
+                .unwrap_or_else(|| NetError::new(NetErrorCode::Failed, "the load had no response"));
+            self.callbacks.answer(Vec::new(), Err(error));
+            return;
+        }
         let worker = self.worker;
         answer_load(&self.callbacks.loads, self.callbacks.load, |request_id| {
             RendererMsg::ResourceComplete {
@@ -4763,25 +4717,28 @@ fn fetch_for_renderer(
             request,
             options,
             redirects,
-            StreamingResourceClient {
+            ResourceClient {
                 request_id,
                 worker,
                 callbacks,
+                collect: false,
+                responded: false,
             },
         )
     } else {
         match load {
             // Its script check is a worker's main script's, which is not of
             // this kind.
-            LoadKey::Resource { worker, request_id } => network.load_buffered(
+            LoadKey::Resource { worker, request_id } => network.load_with_options(
                 request,
                 options,
-                Some(bodies.clone()),
                 AtRedirects::Wait,
-                BufferedResourceClient {
+                ResourceClient {
                     request_id,
                     worker,
                     callbacks,
+                    collect: true,
+                    responded: false,
                 },
             ),
             LoadKey::SyncResource(_) => {
@@ -5701,7 +5658,7 @@ pub(crate) mod tests {
 
     /// What the renderer has the browser keep is charged to it: a blob it
     /// registers, one it sends whole in a message, a body taken whole for
-    /// it until it is sent.
+    /// it until it is sent (a subresource's comes by its pipe, which isn't).
     #[test]
     fn what_a_renderer_has_kept_is_charged_to_it() {
         use net::test_server::{Route, TestServer};
@@ -5729,23 +5686,14 @@ pub(crate) mod tests {
         drop(resolved);
         assert_eq!(budget.blobs.used(), 5);
 
-        // A subresource's, a sync XHR's, a dedicated worker's script's: each
-        // larger than the one before, so the most charged tells each was.
+        // A sync XHR's, a dedicated worker's script's: the second larger
+        // than the first, so the most charged tells each was.
         let server = TestServer::start(HashMap::from([
-            ("/a".to_owned(), Route::ok("text/plain", vec![b'x'; 100])),
             ("/b".to_owned(), Route::ok("text/plain", vec![b'x'; 200])),
             ("/c".to_owned(), Route::ok("text/plain", vec![b'x'; 300])),
         ]))
         .unwrap();
         let loads = [
-            (
-                LoadKey::Resource {
-                    worker: None,
-                    request_id: 1,
-                },
-                "/a",
-                100,
-            ),
             (LoadKey::SyncResource(2), "/b", 200),
             (
                 LoadKey::WorkerScript {
@@ -7020,11 +6968,12 @@ pub(crate) mod tests {
         assert!(lock_loads(&loads).is_empty());
     }
 
-    /// A subresource's body past a data pipe's capacity comes by its pipe:
-    /// the browser keeps no more of it than the pipe holds, and the
-    /// renderer's thread is handed it whole, as a short one.
+    /// A subresource's body comes by its pipe, a short one too: the
+    /// browser keeps no more of it than the pipe holds (which, as for a
+    /// streaming load, isn't charged), and the renderer's thread is handed
+    /// it whole. A load with no response is handed its failure.
     #[test]
-    fn a_long_body_comes_by_its_pipe_and_is_handed_over_whole() {
+    fn a_body_comes_by_its_pipe_and_is_handed_over_whole() {
         use net::test_server::{Route, TestServer};
 
         let long: Vec<u8> = (0..net::BODY_PIPE_CAPACITY * 3)
@@ -7042,14 +6991,18 @@ pub(crate) mod tests {
         ]))
         .unwrap();
         let (host, _forwarded, renderer) = io_thread_host();
-        for (request_id, path, body) in [(1, "/long", long.as_slice()), (2, "/short", b"short")] {
+        for (request_id, url, body) in [
+            (1, server.url("/long"), Some(long.as_slice())),
+            (2, server.url("/short"), Some(b"short".as_slice())),
+            (3, refused_url(), None),
+        ] {
             host.fetch(
                 LoadKey::Resource {
                     worker: None,
                     request_id,
                 },
                 &a_example_partition(),
-                ResourceRequest::new(server.url(path), RequestDestination::Script),
+                ResourceRequest::new(url.clone(), RequestDestination::Script),
                 net::LoadOptions::default(),
             );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -7060,22 +7013,120 @@ pub(crate) mod tests {
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "{path} wasn't answered"
+                    "{url} wasn't answered"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(5));
             };
-            assert!(
-                matches!(
-                    got.as_slice(),
-                    [(None, RendererMsg::ResourceResponse { request_id: id, result: Ok(response), .. })]
-                        if *id == request_id && &*response.body == body
+            let [
+                (
+                    None,
+                    RendererMsg::ResourceResponse {
+                        request_id: id,
+                        result,
+                        ..
+                    },
                 ),
-                "{path}: {got:?}"
-            );
+            ] = got.as_slice()
+            else {
+                panic!("{url}: {got:?}");
+            };
+            assert_eq!(*id, request_id);
+            match (result, body) {
+                (Ok(response), Some(body)) => assert_eq!(&*response.body, body, "{url}"),
+                (Err(_), None) => {}
+                _ => panic!("{url}: {result:?}"),
+            }
         }
-        assert!(host.budget.bodies.peak() <= net::BODY_PIPE_CAPACITY as u64);
-        assert_eq!(host.budget.bodies.used(), 0);
+        assert_eq!(host.budget.bodies.peak(), 0);
         assert!(lock_loads(&host.loads).is_empty());
+    }
+
+    /// A URL on a port nothing listens on: its loads have no response.
+    fn refused_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/refused", listener.local_addr().unwrap())
+    }
+
+    /// A streaming load's head and pipe go on to the thread that asked,
+    /// which reads the body itself, and then its end; one with no response
+    /// is told only how it ended.
+    #[test]
+    fn a_streaming_load_is_told_as_it_goes() {
+        use net::test_server::{Route, TestServer};
+
+        let server = TestServer::start(HashMap::from([(
+            "/body".to_owned(),
+            Route::ok("text/plain", b"body".to_vec()),
+        )]))
+        .unwrap();
+        let (host, _forwarded, renderer) = io_thread_host();
+        for (request_id, url, responds) in
+            [(1, server.url("/body"), true), (2, refused_url(), false)]
+        {
+            let mut request = ResourceRequest::new(url.clone(), RequestDestination::Empty);
+            request.stream_response = true;
+            host.fetch(
+                LoadKey::Resource {
+                    worker: None,
+                    request_id,
+                },
+                &a_example_partition(),
+                request,
+                net::LoadOptions::default(),
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut got = Vec::new();
+            while !got
+                .iter()
+                .any(|(_, msg)| matches!(msg, RendererMsg::ResourceComplete { .. }))
+            {
+                got.extend(renderer.drain_browser_messages_for_testing());
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{url} wasn't told it ended: {got:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if responds {
+                assert!(
+                    matches!(
+                        got.as_slice(),
+                        [
+                            (
+                                None,
+                                RendererMsg::ResourceResponseHead {
+                                    collect: false,
+                                    body_pipe: Some(_),
+                                    ..
+                                }
+                            ),
+                            (
+                                None,
+                                RendererMsg::ResourceComplete {
+                                    status: CompletionStatus { error: None, .. },
+                                    ..
+                                }
+                            ),
+                        ]
+                    ),
+                    "{url}: {got:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        got.as_slice(),
+                        [(
+                            None,
+                            RendererMsg::ResourceComplete {
+                                status: CompletionStatus { error: Some(_), .. },
+                                ..
+                            }
+                        )]
+                    ),
+                    "{url}: {got:?}"
+                );
+            }
+        }
     }
 
     /// A renderer's navigation the browser drops is told so, routed to

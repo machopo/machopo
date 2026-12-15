@@ -272,12 +272,14 @@ fn between_marks_after(setup: &str, body: &str) -> String {
 /// The page's marks `before` and `after`.
 const MARKS: (Edge<'_>, Edge<'_>) = (Edge::Mark("before"), Edge::Mark("after"));
 
-/// A classic script of 1 KiB the page adds: a request, and its answer
-/// with the whole body (a script's isn't streamed). The request stops at
-/// the browser's IO thread; the answer comes from the network service's
-/// thread, and the renderer's IO thread hands it to the main thread.
-/// Across processes the body is copied three times: into the message,
-/// into its frame, and out of the frame; within one, not at all.
+/// A classic script of 1 KiB the page adds: a request; its response's
+/// head, its body in a data pipe (one piece) and its end, from the network
+/// service's thread. The request stops at the browser's IO thread; the
+/// renderer's IO thread collects the body and hands the main thread one
+/// answer with the whole body (a script's isn't streamed); within one
+/// process, the network service's thread does as it writes the pipe.
+/// Across processes the body is copied three times: into its message,
+/// into the message's frame, and out of it; within one, not at all.
 #[test]
 fn a_small_script() {
     let routes = [
@@ -293,13 +295,15 @@ fn a_small_script() {
         counted.lines(false, KIB),
         [
             "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
-            "1 Receive RendererMsg::ResourceResponse [Chrome_ChildIOThread]",
+            "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOThread]",
             "1 Receive RendererMsg::ResourceResponse [CrRendererMain]",
+            "1 Receive RendererMsg::ResourceResponseHead [Chrome_ChildIOThread]",
             "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
-            "1 Send RendererMsg::ResourceResponse [NetworkService]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
             "1 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
-            "1 KiB ipc::CopyToFrame [NetworkService]",
-            "1 KiB ipc::CopyToMessage [NetworkService]",
+            "1 KiB ipc::CopyToFrame [Chrome_IOThread]",
+            "1 KiB ipc::CopyToMessage [Chrome_IOThread]",
         ]
     );
     let counted = count("small-script", THREADS, &routes, "/", MARKS, &body);
@@ -309,7 +313,8 @@ fn a_small_script() {
             "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
             "1 Receive RendererMsg::ResourceResponse [CrRendererMain]",
             "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
-            "1 Send RendererMsg::ResourceResponse [NetworkService]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
         ]
     );
 }
@@ -326,13 +331,9 @@ fn added_script(url: &str) -> String {
     )
 }
 
-/// A classic script of 1 MiB: past a data pipe's capacity, so its head
-/// and the body's first 512 KiB come in one message (the first part in a
-/// region of shared memory the message names, copied into it and out of
-/// it), the rest in a data pipe, as a streamed body's (copied three
-/// times), and then its end. The renderer's IO thread collects the body
-/// and hands the main thread one answer; within one process, the network
-/// service's thread does as it writes the pipe.
+/// A classic script of 1 MiB: as one of 1 KiB, its body in a data pipe,
+/// in pieces (each copied three times), whatever its length; no part of
+/// it in a region of shared memory.
 #[test]
 fn a_large_script() {
     let routes = [
@@ -357,11 +358,9 @@ fn a_large_script() {
             "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
             "1 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
-            "512 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
-            "512 KiB ipc::CopyFromRegion [Chrome_ChildIOThread]",
-            "512 KiB ipc::CopyToFrame [Chrome_IOThread]",
-            "512 KiB ipc::CopyToMessage [Chrome_IOThread]",
-            "512 KiB ipc::CopyToRegion [NetworkService]",
+            "1024 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
+            "1024 KiB ipc::CopyToFrame [Chrome_IOThread]",
+            "1024 KiB ipc::CopyToMessage [Chrome_IOThread]",
         ]
     );
     let counted = count("large-script", THREADS, &routes, "/", MARKS, &body);
@@ -729,7 +728,8 @@ fn a_font_familys_first_use() {
 
 /// A dedicated worker that imports a script of 1 KiB as it starts: the
 /// browser fetches the worker's script, which the worker's thread takes;
-/// the import is a load the worker's thread waits for, its answer taken
+/// the import is a load the worker's thread waits for, its body collected
+/// by the renderer's IO thread as a page's script's, and the answer taken
 /// as it waits (not a task).
 #[test]
 fn a_workers_imported_script() {
@@ -757,15 +757,17 @@ fn a_workers_imported_script() {
             "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
             "1 Receive RendererMsg::DedicatedWorkerScript [Chrome_ChildIOThread]",
             "1 Receive RendererMsg::DedicatedWorkerScript [DedicatedWorker thread]",
-            "1 Receive RendererMsg::ResourceResponse [Chrome_ChildIOThread]",
+            "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOThread]",
+            "1 Receive RendererMsg::ResourceResponseHead [Chrome_ChildIOThread]",
             "1 Send RendererHostMsg::DedicatedWorkerCreated [CrRendererMain]",
             "1 Send RendererHostMsg::FetchResource [DedicatedWorker thread]",
             "1 Send RendererMsg::DedicatedWorkerScript [NetworkService]",
-            "1 Send RendererMsg::ResourceResponse [NetworkService]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
             "1 SyncCall [DedicatedWorker thread]",
             "1 KiB ipc::CopyFromMessage [Chrome_ChildIOThread]",
-            "1 KiB ipc::CopyToFrame [NetworkService]",
-            "1 KiB ipc::CopyToMessage [NetworkService]",
+            "1 KiB ipc::CopyToFrame [Chrome_IOThread]",
+            "1 KiB ipc::CopyToMessage [Chrome_IOThread]",
         ]
     );
     let counted = count("worker-import", THREADS, &routes, "/", MARKS, &body);
@@ -778,7 +780,8 @@ fn a_workers_imported_script() {
             "1 Send RendererHostMsg::DedicatedWorkerCreated [CrRendererMain]",
             "1 Send RendererHostMsg::FetchResource [DedicatedWorker thread]",
             "1 Send RendererMsg::DedicatedWorkerScript [NetworkService]",
-            "1 Send RendererMsg::ResourceResponse [NetworkService]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
             "1 SyncCall [DedicatedWorker thread]",
         ]
     );

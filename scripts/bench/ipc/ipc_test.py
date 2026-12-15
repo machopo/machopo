@@ -64,6 +64,12 @@ class PageTests(unittest.TestCase):
         self.assertIn("const N = 1234;", text)
         self.assertIn("i < 3 + 7", text)
         self.assertIn("if (i >= 3)", text)
+        with mock.patch.object(ipc, "SMALL_SCRIPTS", 12), mock.patch.object(ipc, "SMALL_SCRIPT_BYTES", 345), \
+                mock.patch.object(ipc, "MEDIUM_SCRIPTS", 6), mock.patch.object(ipc, "MEDIUM_SCRIPT_BYTES", 789):
+            small = self.get("/case/small-scripts")[1].decode()
+            medium = self.get("/case/medium-scripts")[1].decode()
+        self.assertIn("const COUNT = 12;\nconst N = 345;", small)
+        self.assertIn("const COUNT = 6;\nconst N = 789;", medium)
 
     def test_the_bodies_are_as_long_as_their_paths_say(self):
         status, body, kind = self.get("/bytes/1000")
@@ -188,7 +194,8 @@ class RunTests(unittest.TestCase):
     # Each iteration a millisecond or more: one of 0.1 ms (the timer's
     # resolution) can be timed 0, which isn't a value.
     SIZES = {"FETCH_BYTES": 1024 * 1024, "SCRIPT_BYTES": 1024 * 1024, "MESSAGE_BYTES": 4 * 1024 * 1024,
-             "ROUND_TRIPS": 50, "WAITS": 100, "WARMUP": 1, "ITERATIONS": 2}
+             "SMALL_SCRIPTS": 20, "MEDIUM_SCRIPTS": 4, "ROUND_TRIPS": 50, "WAITS": 100, "WARMUP": 1,
+             "ITERATIONS": 2}
 
     @classmethod
     def setUpClass(cls):
@@ -227,7 +234,8 @@ class RunTests(unittest.TestCase):
 
     def test_a_crossing_gone_wrong_is_an_error(self):
         # The frame answers -1 to everything, the bodies are a byte short,
-        # the script doesn't count its run: each case says so, not a number.
+        # the scripts don't count their runs: each case says so, not a
+        # number.
         frame = ('<!DOCTYPE html><script>addEventListener("message", () => parent.postMessage(-1, "*")); '
                  'parent.postMessage("ready", "*")</script>')
         get = ipc.Server.get
@@ -240,13 +248,15 @@ class RunTests(unittest.TestCase):
                 body = body.replace(b"+ 1;", b"+ 0;", 1)
             return body, kind
 
-        cases = ["fetch-body", "script", "frame-round-trip", "post-message"]
+        cases = ["fetch-body", "script", "small-scripts", "medium-scripts", "frame-round-trip", "post-message"]
         with mock.patch.object(ipc, "FRAME", frame), mock.patch.object(ipc.Server, "get", wrong), \
                 contextlib.redirect_stdout(io.StringIO()):
             by_case = ipc.run_cases(cases, {"machopo": self.binary}, 1, 60)
         n = self.SIZES["FETCH_BYTES"]
         for case, error in (("fetch-body", f"Error: {n - 1} bytes, not {n}"),
                             ("script", "Error: the script ran 0 times, not 1"),
+                            ("small-scripts", f"Error: 0 of the {self.SIZES['SMALL_SCRIPTS']} scripts ran"),
+                            ("medium-scripts", f"Error: 0 of the {self.SIZES['MEDIUM_SCRIPTS']} scripts ran"),
                             ("frame-round-trip", "Error: answered -1, not 0"),
                             ("post-message", f"Error: the frame got -1 bytes, not {self.SIZES['MESSAGE_BYTES']}")):
             got = by_case[case]["machopo"][0]

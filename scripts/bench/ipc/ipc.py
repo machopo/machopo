@@ -2,13 +2,19 @@
 """`bench.py ipc`: how fast what crosses machopo's process boundary crosses
 it, against Chrome for Testing.
 
-Five cases (`CASES`), each a page of its own:
+Seven cases (`CASES`), each a page of its own:
 
 - `fetch-body`: a large `fetch()` body (`FETCH_BYTES`) from the network to
   the page, `arrayBuffer()` read whole: MiB/s.
 - `script`: a subresource that isn't streamed, a `<script>` of
   `SCRIPT_BYTES` (a comment, so compiling it costs next to nothing), from
   its element added to its `load` event: MiB/s.
+- `small-scripts`: many small subresources at once, `SMALL_SCRIPTS`
+  `<script>`s of `SMALL_SCRIPT_BYTES` added together, until each has
+  loaded: µs a script (what each load's messages cost).
+- `medium-scripts`: `MEDIUM_SCRIPTS` `<script>`s of
+  `MEDIUM_SCRIPT_BYTES` added together, until each has loaded: MiB/s
+  (what each byte's copies cost, below a data pipe's capacity).
 - `frame-round-trip`: a small message to a frame of another site and its
   answer (`postMessage`, each frame's renderer a process of its own: in
   machopo through the browser both ways), `ROUND_TRIPS` in a row: µs
@@ -67,6 +73,10 @@ MIB = 1024 * 1024
 # on machopo's channels may carry).
 FETCH_BYTES = 32 * MIB
 SCRIPT_BYTES = 8 * MIB
+SMALL_SCRIPTS = 200
+SMALL_SCRIPT_BYTES = 2 * 1024
+MEDIUM_SCRIPTS = 48
+MEDIUM_SCRIPT_BYTES = 256 * 1024
 MESSAGE_BYTES = 32 * MIB
 ROUND_TRIPS = 500
 WAITS = 1000
@@ -80,6 +90,8 @@ UNITS = {"MiB/s": "more", "µs": "less"}
 CASES = {
     "fetch-body": "MiB/s",
     "script": "MiB/s",
+    "small-scripts": "µs",
+    "medium-scripts": "MiB/s",
     "frame-round-trip": "µs",
     "cookie-round-trip": "µs",
     "post-message": "MiB/s",
@@ -148,6 +160,32 @@ function answer(data) {
 }
 """
 
+# What the cases of many scripts share: `COUNT` scripts of `N` bytes,
+# added in one task, each one's `load` waited for; each counts its run.
+MANY_SCRIPTS = """
+async function setup() {}
+function load(src) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.onload = () => {
+      script.remove();
+      resolve();
+    };
+    script.onerror = () => reject(new Error(`${src} didn't load`));
+    script.src = src;
+    document.head.append(script);
+  });
+}
+async function iteration(i) {
+  const before = globalThis.ran || 0;
+  const loads = [];
+  for (let k = 0; k < COUNT; k++) loads.push(load(`/script/${N}?${i}-${k}`));
+  await Promise.all(loads);
+  const ran = (globalThis.ran || 0) - before;
+  if (ran !== COUNT) throw new Error(`${ran} of the ${COUNT} scripts ran`);
+}
+"""
+
 SCRIPTS = {
     "fetch-body": """
 const N = %(fetch_bytes)d;
@@ -175,6 +213,18 @@ function iteration(i) {
   });
 }
 const value = ms => N / MIB / (ms / 1000);
+""",
+    "small-scripts": """
+const COUNT = %(small_scripts)d;
+const N = %(small_script_bytes)d;
+""" + MANY_SCRIPTS + """
+const value = ms => ms * 1000 / COUNT;
+""",
+    "medium-scripts": """
+const COUNT = %(medium_scripts)d;
+const N = %(medium_script_bytes)d;
+""" + MANY_SCRIPTS + """
+const value = ms => COUNT * N / MIB / (ms / 1000);
 """,
     "frame-round-trip": WITH_FRAME + """
 const ROUND_TRIPS = %(round_trips)d;
@@ -215,6 +265,8 @@ def page(case: str, other: str) -> str:
     """Case `case`'s page, its frame of another site at `other` (an origin)."""
     sizes = {
         "fetch_bytes": FETCH_BYTES, "script_bytes": SCRIPT_BYTES, "message_bytes": MESSAGE_BYTES,
+        "small_scripts": SMALL_SCRIPTS, "small_script_bytes": SMALL_SCRIPT_BYTES,
+        "medium_scripts": MEDIUM_SCRIPTS, "medium_script_bytes": MEDIUM_SCRIPT_BYTES,
         "round_trips": ROUND_TRIPS, "waits": WAITS, "other": other,
     }
     harness = HARNESS % {"warmup": WARMUP, "iterations": ITERATIONS, "results": RESULTS_PATH}

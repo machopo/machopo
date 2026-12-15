@@ -1639,18 +1639,22 @@ fn the_process_info_of_a_single_process() {
 }
 
 /// What the browser keeps for each renderer is read against its budgets: a
-/// page's script, which the browser takes whole, was charged to the page's
-/// renderer and given back as it was sent; once its tab is closed and the
-/// renderer has given everything back, it isn't read any more.
+/// page's sync XHR's body, which the browser takes whole, was charged to the
+/// page's renderer and given back as it was sent; once its tab is closed and
+/// the renderer has given everything back, it isn't read any more.
 #[test]
 fn what_each_renderer_has_kept_is_read() {
-    let script = format!("//{}", "x".repeat(100_000));
+    let text = "x".repeat(100_000);
     let server = server(&[
         (
             "/",
-            Route::ok("text/html", "<!DOCTYPE html><script src=/a.js></script>"),
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><script>const x = new XMLHttpRequest(); \
+                 x.open('GET', '/a.txt', false); x.send();</script>",
+            ),
         ),
-        ("/a.js", Route::ok("text/javascript", script.clone())),
+        ("/a.txt", Route::ok("text/plain", text.clone())),
     ]);
     let mut browser = Browser::start();
     let created = browser
@@ -1675,10 +1679,8 @@ fn what_each_renderer_has_kept_is_read() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|renderer| {
-            budget_of(renderer, "bodies")["peak"].as_u64() >= Some(script.len() as u64)
-        })
-        .unwrap_or_else(|| panic!("no renderer took the script: {read}"))
+        .find(|renderer| budget_of(renderer, "bodies")["peak"].as_u64() >= Some(text.len() as u64))
+        .unwrap_or_else(|| panic!("no renderer took the text: {read}"))
         .clone();
     assert_eq!(page["ended"], false, "{page}");
     assert_eq!(

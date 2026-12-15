@@ -1,13 +1,13 @@
 //! Bodies the renderer collects where their bytes arrive: a load whose
 //! body the thread that asked takes whole (a script's, a stylesheet's, an
-//! image's, `importScripts`') but whose body went past a data pipe's
-//! capacity comes as its head, the body's first part and the pipe the
-//! rest comes through (`RendererMsg::ResourceResponseHead` with
-//! `collect`), then how it ended (`ResourceComplete`). This reads the pipe as it fills, on the
-//! thread that writes it, into one buffer, and hands the thread that asked
-//! one `ResourceResponse`, as for a body that came whole: the download
-//! doesn't wait for a busy main thread, and that thread does nothing more
-//! than for a short body. Chromium reads a script's or a font's body off
+//! image's, `importScripts`') comes as its head and the pipe its body
+//! comes through (`RendererMsg::ResourceResponseHead` with `collect`;
+//! what of the body came with the head, if any, first), then how it ended
+//! (`ResourceComplete`). This reads the pipe as it fills, on the thread
+//! that writes it, into one buffer, and hands the thread that asked one
+//! `ResourceResponse`, as for a body that came whole: the download doesn't
+//! wait for a busy main thread, and that thread does nothing more than for
+//! a body that came whole. Chromium reads a script's or a font's body off
 //! the main thread (`BackgroundURLLoader`) and a sync load's on a thread
 //! of its own (`SyncLoadContext`), and hands each over once.
 

@@ -3,8 +3,7 @@
 for its answer across the channel, either way, the tables of the calls
 that wait, and the responder of the side that answers, which answers once
 or says the request failed) and Bodies.tla (the body of a load the renderer
-takes whole: whole in the answer, or its first part and a data pipe the
-renderer's IO thread collects).
+takes whole: through a data pipe the renderer's IO thread collects).
 It is checked as it is, and with each part of it taken out (its
 `Mutation`): the first must hold, and each mutation must give the
 counterexample listed below.
@@ -38,8 +37,8 @@ TLC_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 REQUESTS = ["TypeOK", "OneResult", "EndsWithResult", "OwnResult", "NoWaitForNothing",
             "TableHoldsOnlyWaiting", "EmptyWhenClosed"]
 
-BODIES = ["TypeOK", "OneResult", "NoStray", "WholeBody", "BrowserWithinThreshold", "WithinLimit",
-          "NoWaitForNothing", "EntryNotLeft", "WriteNotStuck", "EmptyWhenClosed"]
+BODIES = ["TypeOK", "OneResult", "NoStray", "WholeBody", "WithinLimit", "NoWaitForNothing",
+          "EntryNotLeft", "WriteNotStuck", "EmptyWhenClosed"]
 
 # Each model's sizes (its constants but `Mutation`), and its checks:
 # (mutation, extra constants, invariants checked, the invariant TLC must
@@ -80,10 +79,10 @@ MODELS = {
         ],
     },
     "Bodies": {
-        "sizes": [{"Calls": "1", "Threshold": "1", "MaxBody": "4", "Capacity": "1", "Limit": "2"},
-                  {"Calls": "2", "Threshold": "1", "MaxBody": "3", "Capacity": "1", "Limit": "2"}],
+        "sizes": [{"Calls": "1", "MaxBody": "4", "Capacity": "1", "Limit": "2"},
+                  {"Calls": "2", "MaxBody": "3", "Capacity": "1", "Limit": "2"}],
         "checks": [
-            ("none", {}, BODIES, None, "a body whole, or its first part and a pipe the IO thread collects"),
+            ("none", {}, BODIES, None, "a body through a pipe the IO thread collects"),
             ("hand_over_at_pipe_end", {}, ["WholeBody"], "WholeBody",
              "the body handed on at the pipe's end, before the answer: one that failed on the way goes as if whole"),
             ("failure_not_looked_up", {}, ["EntryNotLeft"], "EntryNotLeft",
@@ -94,8 +93,6 @@ MODELS = {
              "a load whose part went cancelled saying nothing: its pipe ends, and the IO thread waits for an answer"),
             ("no_limit", {}, ["WithinLimit"], "WithinLimit",
              "the IO thread collects a body past its limit"),
-            ("keep_past_threshold", {}, ["BrowserWithinThreshold"], "BrowserWithinThreshold",
-             "the browser reads one piece more before it tells the part"),
             ("limit_keeps_pipe", {"MaxBody": "4"}, ["WriteNotStuck"], "WriteNotStuck",
              "a body past the limit failed, its pipe kept unread: the browser's write waits for good"),
             ("limit_waits_for_answer", {}, ["EntryNotLeft"], "EntryNotLeft",

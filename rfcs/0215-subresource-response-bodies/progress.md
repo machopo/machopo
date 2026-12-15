@@ -6,9 +6,9 @@
 
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
-| 1a 模型；`net` 的「讀到結尾或門檻」 | ✅ | 2026-12-15 |
+| 1a 模型；`net` 的「讀到結尾或門檻」（`net` 的部分 1c 拿掉） | ✅ | 2026-12-15 |
 | 1b 協定、Browser、renderer 的 IO thread 收齊和上限（非同步的載入，和 worker 的同步 XHR、`importScripts`） | ✅ | 2026-12-15 |
-| 1c `bench.py ipc` 的 `small-scripts`、`medium-scripts`，量門檻 | 還沒開始 | |
+| 1c `bench.py ipc` 的 `small-scripts`、`medium-scripts`，量門檻；量完改成一律開 pipe | ✅ | 2026-12-15 |
 | 2 main thread 的同步 XHR、worker 的主 script | 還沒開始 | |
 | 3 `blob:`、beacon、兩個分頁的基準 case 和驗收 | 還沒開始 | |
 
@@ -18,10 +18,10 @@
 | --- | --- |
 | 模型成立，每一部分拿掉都找得到反例 | `python3 scripts/test.py tla --crate protocol` |
 | renderer 收齊的一方：pipe 的結尾和好的結束都到了才交出一則 `ResourceResponse`（哪一個先到都一樣）；壞的結束、`RequestFailed` 當場交出失敗、放掉 pipe；別的載入的結束照舊交出去；超過上限（測試裡調小）或配置失敗是網路錯誤、放掉 pipe，那一筆留到結束來了再拿掉（好的結束先到的當場拿掉）；`Content-Length` 先配好（不超過上限）；renderer 結束（`Shutdown`、main thread 走了）時放掉每一個、之後的也不收 | `cargo test -p renderer --lib -- body_collector task_queue::tests::a_` |
-| Browser：已經送出要收齊的開頭的載入被取消、client 走了、送開頭時同時被取消，都送失敗；超過 pipe 容量的 body 經過 pipe 整個交給 renderer，Browser 留的不超過容量 | `cargo test -p browser --lib -- render_process_host::tests::a_l` |
-| 1 MiB 的 script 的訊息和複製（開頭、pipe、結束；main 只收到一則） | `cargo test -p shell --test it hot_paths::a_large_script` |
+| Browser：已經送出要收齊的開頭的載入被取消、client 走了、送開頭時同時被取消，都送失敗；不串流的載入的 body 不論長短都經過 pipe 整個交給 renderer，不記在預算上；沒有回應的交出一則失敗；串流的照舊（開頭和結束交給發出請求的 thread） | `cargo test -p browser --lib -- render_process_host::tests::a_` |
+| 1 KiB 和 1 MiB 的 script、worker 的 `importScripts` 的訊息和複製（開頭、pipe、結束；main 或 worker 只收到一則） | `cargo test -p shell --test it hot_paths::` |
 | 200 MiB 的 `<script>`、`<img>`、worker 的同步 XHR 成功，8 個 120 MiB 的 `<img>` 同時載入不結束 renderer，1100 MiB 的 `<img>` 在 renderer 的上限停下、renderer 照常 | `python3 scripts/test.py boundary script image sync-xhr worker` |
-| `net` 的「讀到結尾或門檻」：pipe 的容量以內整個交出、之後什麼都不說；剛好等於容量也整個交出；多一個 byte 就交出剛好容量的開頭和 pipe；其餘的沒人讀就在 network service 等著；容量以內的整個 body、超過的只有開頭記在預算上，交出去就還；超過預算、沒有回應、容量以內就失敗的都整個交出失敗；開頭之後才失敗的在結束裡說；放掉 pipe、取消、在轉址等 | `cargo test -p net --test it buffered::` |
+| 很多個小的子資源、幾個中的子資源的載入時間（和 Chrome，或 `--against` 別的版本） | `python3 scripts/bench.py ipc --cases small-scripts,medium-scripts` |
 
 ## 做過的檢查
 
@@ -72,3 +72,44 @@ mutation test（`mutants-1b.toml`，28 條，都抓到；`test.py mutate` 只報
 - 第一次跑是 29 條，沒抓到「超過上限時 pipe 在鎖裡放掉」：被換掉的那一筆連同 pipe 本來就會放掉，只差拿著鎖的時間，是等價的。順便看出那裡只把 pipe 拿到鎖外面，收到的 body 反而在鎖裡放掉，改成整筆拿出來（和檔案的其他地方一樣），等價的那條拿掉、記進 `docs/test-gaps.md`；排版改了的兩條（超過上限時那一筆留著或拿掉）重跑，都抓到。
 
 跑過的檢查：`cargo test -p renderer`（274 個單元測試）、`-p browser`（231 個單元測試、387 個整合測試）、`-p protocol`（72、19、6 個）；`cargo test -p shell --test it hot_paths::`（15 個）；`cargo clippy -p renderer -p browser -p protocol -p shell --all-targets -- -D warnings`；`cargo fmt --check`；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`、`tla`；`protocol_overview.py --check`；`test.py tla --crate protocol`（模型和九個 mutation 都照預期）；壓力測試同上。
+
+### 1c（2026-12-15，Linux：Fedora 45，Ryzen AI 9 HX 370，24 核、62 GiB，Rust 1.99.0）
+
+做了什麼：
+- `bench.py ipc` 加 `small-scripts`（一次加進 200 個 2 KiB 的 `<script>`，等每個都 `load`，每個 script 幾 µs）和 `medium-scripts`（一次 48 個 256 KiB 的，MiB/s），`ipc_test.py` 跟著加（頁面的大小、一起加的 script 有沒跑的是錯誤；17 個測試）。`medium-scripts` 原本定一次 16 個，對 Chrome 先跑一次時 machopo 一次只要約 5 ms，不到工具要的 10 ms，改成 48 個（`README.md` 第 9 條）。
+- 先對 Chrome for Testing 152 跑了一次（`--runs 1`，`medium-scripts` 還是 16 個）：`small-scripts` machopo 每個 script 204.8 µs、Chrome 612.0 µs；`medium-scripts` 778.5 MiB/s、Chrome 277.1 MiB/s；`script`（8 MiB）846.6 MiB/s、Chrome 544.2 MiB/s。
+- 量門檻：`bench.py ipc --against 0215-threshold-0 --runs 5`。`0215-threshold-0`（`9f603133`）是在 1b 的 commit 上只改 `net` 的 `buffered.rs` 一行（門檻 0，每個 body 都走 pipe）的暫時 commit，只在本機，量完刪掉；`../machopo-against` 停在它上面。
+
+| case | 單位 | 一律開 pipe（門檻 0） | 留門檻（512 KiB） | 留門檻的時間 ÷ 一律開 pipe 的 |
+| --- | --- | --- | --- | --- |
+| `fetch-body` | MiB/s | 2782.6（2644.6–2909.1） | 2819.4（2689.1–2963.0） | 0.99 |
+| `script` | MiB/s | 1045.8（1012.7–1066.7） | 1059.6（1025.6–1066.7） | 0.99 |
+| `small-scripts` | µs | 177.0（175.0–180.5） | 181.7（174.5–192.5） | 1.03 |
+| `medium-scripts` | MiB/s | 912.6（888.9–944.9） | 1000.0（930.2–1025.6） | 0.91 |
+| `frame-round-trip` | µs | 31.2（30.8–31.8） | 30.7（30.0–31.4） | 0.98 |
+| `cookie-round-trip` | µs | 12.1（11.9–12.2） | 12.3（12.0–12.6） | 1.02 |
+| `post-message` | MiB/s | 1608.0（1584.2–1624.4） | 1596.0（1576.4–1616.2） | 1.01 |
+
+  中位數（95% 區間），5 次、每次 10 個值。`medium-scripts` 每一次的中位數：一律開 pipe 805.4、948.6、926.7、909.1、960.0，留門檻 839.2、1043.5、1021.3、1012.7、869.6。
+- 判斷：照第 9 條的規則（一律開 pipe 在任一個 case 比較慢、而且區間不重疊才留門檻），兩個新的 case 的區間都重疊，要改成一律開 pipe。它和目標 5 的「訊息數和複製次數不比今天多」衝突，問了使用者，確認照規則（2026-12-15；`README.md` 第 1 條和目標 5 改寫）。
+- 改成一律開 pipe：`net` 退回 1a 之前（拿掉 `buffered.rs`、`load_buffered`、`BufferedLoaderClient` 和它的 15 個測試）；Browser 的 `BufferedResourceClient` 和串流的 `StreamingResourceClient` 併成 `ResourceClient`（`collect`；要收齊的載入沒有回應時交出一則失敗的 `ResourceResponse`，因為等的一方等的是它；串流的照舊只送 `ResourceComplete`）；模型拿掉門檻（`Threshold`、`kept`、`ReadEnd`、不變式 `BrowserWithinThreshold`、mutation `keep_past_threshold`），Browser 拿到回應就送開頭（`Respond`），開頭記的檔案只剩 `body_collector.rs`。
+- 跟著改的測試：`hot_paths` 的 `a_small_script`、`a_workers_imported_script`（`ResourceResponse` 換成 `ResourceResponseHead` 和 `ResourceComplete`，複製的三個 span 從 network service 的 thread 移到 Browser 的 IO thread，main 或 worker 一樣只收到一則）和 `a_large_script`（1 MiB 都在 pipe 裡，沒有 region）；Browser 的 `what_a_renderer_has_kept_is_charged_to_it` 拿掉子資源的那一個（不記了，由下面的測試守著 `peak() == 0`）；`renderer_process` 的 `what_the_browser_sends_a_renderer_process_that_is_large_goes_by_shared_memory` 原本用 300 KiB 的 script，script 不再整個送，改成 IndexedDB 存一個 300 KiB 的字串再讀回來（不受這份 RFC 影響）。`shell` 的 `automation_pipe::what_each_renderer_has_kept_is_read` 原本拿一個 100 KB 的 script 證明 body 記在 renderer 的預算上，改成 main thread 的同步 XHR（第 2 段會再改）。
+
+注意到的：
+- 1b 記的本機 scheme 的時間：現在每個不串流的 `data:`、`file:` 子資源的 `receive_headers_end` 都是回應的開頭做好的時間（串流的載入本來就這樣記，`fetch()` 也是），不只長的；1a 的 `a_local_scheme_is_timed_whole` 跟著 `net` 的那部分拿掉了。一樣只有 DevTools 的 Network 看得到，沒有改。
+
+模型（`test.py tla --crate protocol`）：不拿掉任何部分時，一個載入 765 個狀態、兩個載入 347,591 個，都成立；八個 mutation 在兩個規模上都給出預期的反例。
+
+新的測試：
+- `browser` 的 `render_process_host.rs`：`a_body_comes_by_its_pipe_and_is_handed_over_whole`（1b 的 `a_long_body_comes_by_its_pipe_and_is_handed_over_whole` 改名，加上短的 body 和連不上的網址）、`a_streaming_load_is_told_as_it_goes`（新的：串流的載入的開頭和結束交給發出請求的 thread，連不上的只收到結束）。
+
+mutation test（`mutants-1c.toml`，6 條，都抓到）：要收齊的載入沒標 `collect`、串流的載入標了 `collect`、開頭沒照 `self.collect` 標（`a_body_comes_by_its_pipe_and_is_handed_over_whole`）；開頭送出了沒記（同上，好的載入被當成沒有回應）；串流的載入沒有回應也交出 `ResourceResponse`、要收齊的載入沒有回應只送結束（`a_streaming_load_is_told_as_it_goes`、`a_body_comes_by_its_pipe_and_is_handed_over_whole`；串流的那兩條等滿 30 秒才失敗）。
+
+壓力測試（`ci` profile）：`test.py boundary script image sync-xhr worker` 13 個都照預期，每一個 renderer 的 body 預算最多 0（1b 是 0.5 MiB，`images-at-once` 2.3 MiB）；`sync-xhr-over-a-message`（main thread）和 `worker-scripts-stalled` 照舊是 `browser-memory`，第 2 段做。整套 66 個，`long-window-name` 以外都照預期：它非預期地通過（Browser 長了 122 MiB，上限 128 MiB），和 RFC 0211 從第 2a 段起記的一樣，不是這裡改的。`--explore 20` 20 個都照預期（8 個 `DetachUnknownFrame`、7 個 `SrcdocOfUnknownFrame`、5 個通過）。
+
+跑過的檢查：`cargo test --workspace --no-fail-fast`（70 個 binary、7,659 個測試通過、2 個 ignored）；之前一次沒有 `--no-fail-fast` 的在 `shell` 停下：`automation_pipe::what_each_renderer_has_kept_is_read`（上面改了）和 `blob_registry::indexed_db_blobs_persist_across_reopen_self_copy_delete_and_keypaths`（`open profile 2: InUse`，`docs/test-gaps.md` 記著的那個，單獨跑和整個 `shell` 的 binary 再跑兩次都過；那一列的次數更新了）。`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`、`tla`；`protocol_overview.py --check`；`test.py tla --crate protocol`（上面）；`scripts/bench/ipc/ipc_test.py`（17 個）。
+
+WPT（`test.py wpt fetch/ xhr/ workers/ html/semantics/scripting-1/ css/css-fonts/`，清單裡的 1,847 個測試、18,240 個子測試；1b 沒有跑，第 1 段結束時一起跑）：
+- 非預期地失敗只有 `xhr/send-content-type-string.htm` 的「Content-Type 2」（「Content-Type 1」非預期地通過）：RFC 0211 的 `progress.md` 記過的那個，兩個 iframe 哪一個先 `load` 決定子測試的編號，在 RFC 0211 之前的 `f7daec02` 上也一樣，沒有改 `.ini`。
+- 非預期地通過 7 個，再跑 3 次都一樣，照跑到的改了 `.ini`（拿掉 5 個檔案、2 個檔案各拿掉一個子測試）：`html/semantics/scripting-1/` 的 `module/instantiation-error-8.html`、`moving-between-documents-during-evaluation.html`、`template-for/template-for-reverse.html`；`workers/semantics/` 的 `encodings/003.html`、`xhr/005.html`、`structured-clone/dedicated.html` 和 `shared.html` 的「A subclass instance will be received as its closest transferable superclass」。沒有確認是不是這一段造成的：WPT 從 2026-12-11 起不在每天的 CI 上，這幾個 `.ini` 是 11 月或 12-10 寫的，之間別的 RFC 可能已經讓它們通過；要確認得在 0215 之前的版本上建一份再跑，沒有做。後兩個是 structured clone，`template-for` 是 HTML 的 partial update，看起來和載入無關。
+- `fetch/api/cors/cors-keepalive.any.html` 和 `workers/baseurl/alpha/xhr-in-moduleworker.html` 是 `.ini` 列著的 known intermittent。

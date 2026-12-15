@@ -1,0 +1,64 @@
+# Step 1c: every body of a load the renderer takes whole by a pipe (the
+# browser's `ResourceClient`, and where `fetch_for_renderer` starts it).
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "render_process_host::tests::a_body_comes_by_its_pipe",
+        "render_process_host::tests::a_streaming_load_is_told_as_it_goes"]
+timeout = 600
+
+[[mutant]]
+name = "a load taken whole not collected"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                AtRedirects::Wait,
+                ResourceClient {
+                    request_id,
+                    worker,
+                    callbacks,
+                    collect: true,'''
+to = '''                AtRedirects::Wait,
+                ResourceClient {
+                    request_id,
+                    worker,
+                    callbacks,
+                    collect: false,'''
+
+[[mutant]]
+name = "a streaming load collected"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            redirects,
+            ResourceClient {
+                request_id,
+                worker,
+                callbacks,
+                collect: false,'''
+to = '''            redirects,
+            ResourceClient {
+                request_id,
+                worker,
+                callbacks,
+                collect: true,'''
+
+[[mutant]]
+name = "the head not marked collected"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                collect: self.collect,'''
+to = '''                collect: false,'''
+
+[[mutant]]
+name = "the head not recorded as gone"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        self.responded = true;
+'''
+to = ''''''
+
+[[mutant]]
+name = "a streaming load with no response answered whole"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        if self.collect && !self.responded {'''
+to = '''        if !self.responded {'''
+
+[[mutant]]
+name = "a load taken whole with no response told only its end"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        if self.collect && !self.responded {'''
+to = '''        if false {'''

@@ -501,17 +501,31 @@ fn losing_the_gpu_has_a_renderer_process_make_its_tiles_again() {
 
 #[test]
 fn what_the_browser_sends_a_renderer_process_that_is_large_goes_by_shared_memory() {
-    // A script of 300 KiB, which the browser loads and sends whole: by a
-    // region the browser makes for this renderer, not in the message.
-    let mut script = String::from("document.title = 'ran';\n//");
-    script.push_str(&"x".repeat(300 << 10));
-    let server = crate::navigation::server(&[
-        (
-            "/page",
-            Route::ok("text/html", "<!DOCTYPE html><script src=/big.js></script>"),
+    // A value of 300 KiB the page keeps in IndexedDB and reads back, which
+    // the browser sends whole: by a region the browser makes for this
+    // renderer, not in the message.
+    let server = crate::navigation::server(&[(
+        "/page",
+        Route::ok(
+            "text/html",
+            "<!DOCTYPE html><script>
+            const LEN = 300 << 10;
+            const open = indexedDB.open('big', 1);
+            open.onupgradeneeded = () => open.result.createObjectStore('values');
+            open.onsuccess = () => {
+              const db = open.result;
+              const put = db.transaction('values', 'readwrite');
+              put.objectStore('values').put('x'.repeat(LEN), 'value');
+              put.oncomplete = () => {
+                const get = db.transaction('values').objectStore('values').get('value');
+                get.onsuccess = () => {
+                  document.title = get.result.length === LEN ? 'ran' : 'wrong';
+                };
+              };
+            };
+            </script>",
         ),
-        ("/big.js", Route::ok("text/javascript", script.as_str())),
-    ]);
+    )]);
     let (mut web_contents, host_rx) = tab_launched(
         as_a_process(),
         false,

@@ -8,11 +8,8 @@
 //! [`UrlLoaderClient`] of the load as it goes (Chromium's
 //! `URLLoaderClient`): the response's head with a data pipe its body comes
 //! through, then how it ended. Its [`fetch`] answers once, with the whole
-//! body, for those who take it in one piece. Its [`load_buffered`] is
-//! between the two: a body that ends within a pipe's capacity comes whole,
-//! a longer one as its head, its first part and a pipe for the rest. All
-//! call back on that thread, and give a [`LoadHandle`] that can cancel the
-//! load.
+//! body, for those who take it in one piece. Both call back on that
+//! thread, and give a [`LoadHandle`] that can cancel the load.
 //!
 //! Two layers, as in Chromium's `//net`:
 //! - [`url_loader`] (`URLRequest`): the scheme, following redirects, and
@@ -35,7 +32,6 @@
 //!
 //! [`load`]: NetworkContext::load
 //! [`fetch`]: NetworkContext::fetch
-//! [`load_buffered`]: NetworkContext::load_buffered
 
 // What the network answers reaches this crate's code in the browser's process, where a
 // panic ends every tab: each place that can panic says why it doesn't
@@ -65,7 +61,6 @@
 
 mod blob;
 mod blob_source;
-mod buffered;
 pub mod client_hints;
 mod content_encoding;
 pub mod cookies;
@@ -96,7 +91,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use base::budget::{Budget, Charge};
-use bytes::Bytes;
 use ipc::TimeTicks;
 use ipc::data_pipe;
 use protocol::network::{
@@ -161,34 +155,6 @@ pub trait UrlLoaderClient: Send {
     fn on_complete(&mut self, status: CompletionStatus);
 }
 
-/// What hears of a load started with [`NetworkContext::load_buffered`], on
-/// the `NetworkService` thread, in order: the redirects it waits at (if it
-/// does); then either [`on_whole`](Self::on_whole) and nothing more, or
-/// [`on_receive_response`](Self::on_receive_response) and then
-/// [`on_complete`](Self::on_complete). A cancelled load tells nothing more.
-///
-/// Chromium's network service hands every body through a data pipe, an
-/// empty one too; here a body that ends within one pipe's capacity comes
-/// whole, which costs the browser no more than a pipe would hold and saves
-/// a small body the pipe's messages.
-pub trait BufferedLoaderClient: Send {
-    /// A redirect the load waits at, as
-    /// [`UrlLoaderClient::on_receive_redirect`].
-    fn on_receive_redirect(&mut self, redirect: RedirectInfo);
-    /// The whole response: its body ended within [`BODY_PIPE_CAPACITY`].
-    /// Or the load failed before its body went past that, or had no
-    /// response.
-    fn on_whole(&mut self, result: LoadResult);
-    /// The body went past [`BODY_PIPE_CAPACITY`] before it ended: the
-    /// response's head, as [`UrlLoaderClient::on_receive_response`]'s, the
-    /// first [`BODY_PIPE_CAPACITY`] bytes of the body, and the pipe the rest
-    /// comes through. Dropping `rest` stops the load.
-    fn on_receive_response(&mut self, head: ResponseHead, first: Bytes, rest: data_pipe::Consumer);
-    /// How a load told of with [`on_receive_response`](Self::on_receive_response)
-    /// ended, as [`UrlLoaderClient::on_complete`].
-    fn on_complete(&mut self, status: CompletionStatus);
-}
-
 /// What a load does at a redirect it would follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AtRedirects {
@@ -212,13 +178,6 @@ enum Listener {
     Client {
         client: Box<dyn UrlLoaderClient>,
         at_redirects: AtRedirects,
-    },
-    /// [`NetworkContext::load_buffered`]'s: the body it holds before
-    /// telling is charged to `budget` (if it has one) until it is told.
-    Buffered {
-        client: Box<dyn BufferedLoaderClient>,
-        at_redirects: AtRedirects,
-        budget: Option<Arc<Budget>>,
     },
 }
 
@@ -624,33 +583,6 @@ impl NetworkContext {
             Listener::Client {
                 client: Box::new(client),
                 at_redirects,
-            },
-        )
-    }
-
-    /// Loads `request`, telling `client` of it as it goes, on the
-    /// `NetworkService` thread, unless the handle cancels it first: its
-    /// body whole if it ends within [`BODY_PIPE_CAPACITY`], else its first
-    /// part and a data pipe for the rest ([`BufferedLoaderClient`]). What
-    /// it holds of the body before telling, no more than
-    /// [`BODY_PIPE_CAPACITY`], is charged to `budget` until it is told;
-    /// past the budget the load fails with `ERR_INSUFFICIENT_RESOURCES`.
-    /// Never blocks.
-    pub fn load_buffered(
-        &self,
-        request: ResourceRequest,
-        options: LoadOptions,
-        budget: Option<Arc<Budget>>,
-        at_redirects: AtRedirects,
-        client: impl BufferedLoaderClient + 'static,
-    ) -> LoadHandle {
-        self.start_load(
-            request,
-            options,
-            Listener::Buffered {
-                client: Box::new(client),
-                at_redirects,
-                budget,
             },
         )
     }
@@ -1251,65 +1183,6 @@ async fn run(
             }
             client.on_complete(status);
         }
-        Listener::Buffered {
-            mut client,
-            at_redirects,
-            budget,
-        } => {
-            let result = {
-                let mut tell = |redirect| client.on_receive_redirect(redirect);
-                let redirects = (at_redirects == AtRedirects::Wait).then(|| Redirects {
-                    tell: &mut tell,
-                    state,
-                });
-                url_loader::load(
-                    &transport,
-                    &cookies,
-                    &cache,
-                    &client_hints_config,
-                    &client_hints,
-                    &request,
-                    upload_body,
-                    redirects,
-                )
-                .await
-            };
-            let mut charge = budget.as_ref().map(Budget::empty_charge);
-            let filling = match result {
-                Ok(response) => buffered::fill(response, charge.as_mut()).await,
-                Err(err) => buffered::Filling::Whole(Err(err)),
-            };
-            match filling {
-                buffered::Filling::Whole(result) => {
-                    if let Err(err) = &result {
-                        log_failure(&request, err);
-                    }
-                    client.on_whole(result);
-                    // The body is handed on (in the message the client
-                    // sent) or gone.
-                    drop(charge);
-                }
-                buffered::Filling::Filled {
-                    head,
-                    first,
-                    over,
-                    mut body,
-                } => {
-                    let url = head.url.clone();
-                    let (producer, consumer) = data_pipe::create(BODY_PIPE_CAPACITY);
-                    client.on_receive_response(head, first, consumer);
-                    // Its first part is handed on: of the body the browser
-                    // keeps now only what the pipe holds, as for a
-                    // streaming load.
-                    drop(charge);
-                    let status = buffered::pump(&url, over, &mut body, producer).await;
-                    if let Some(err) = &status.error {
-                        log_failure(&request, err);
-                    }
-                    client.on_complete(status);
-                }
-            }
-        }
     }
 }
 
@@ -1389,9 +1262,31 @@ async fn stream_body(
 ) -> CompletionStatus {
     let url_loader::Response { head, mut body, .. } = response;
     let url = head.url.clone();
-    let (producer, consumer) = data_pipe::create(BODY_PIPE_CAPACITY);
+    let (mut producer, consumer) = data_pipe::create(BODY_PIPE_CAPACITY);
     client.on_receive_response(head, consumer);
-    buffered::pump(&url, Bytes::new(), &mut body, producer).await
+    let error = loop {
+        let piece = match body.next().await {
+            Ok(Some(piece)) => piece,
+            Ok(None) => break None,
+            Err(err) => break Some(err),
+        };
+        // A reader that went stops the load (Chromium's `URLLoader` fails it
+        // as the body's consumer closes).
+        if let Err(data_pipe::Closed) = producer.write(piece).await {
+            break Some(NetError::new(
+                NetErrorCode::Failed,
+                format!("{url}: the body's reader went"),
+            ));
+        }
+    };
+    // The body is over: the reader finds the pipe's end before the end is
+    // told.
+    drop(producer);
+    CompletionStatus {
+        error,
+        encoded_body_length: body.encoded_length(),
+        completion_time: TimeTicks::now(),
+    }
 }
 
 fn log_failure(request: &ResourceRequest, err: &NetError) {

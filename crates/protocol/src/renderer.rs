@@ -1163,11 +1163,9 @@ pub enum RendererMsg {
     /// streams through `body_pipe` until `Read::Done`. Followed by
     /// [`Self::ResourceComplete`].
     ///
-    /// With `collect`, the start of the answer to one that doesn't stream,
-    /// whose body went past a data pipe's capacity before it ended: `body`
-    /// is its first part, and the rest comes through `body_pipe` (a body
-    /// that ends within the capacity comes whole in
-    /// [`Self::ResourceResponse`] instead). The renderer's IO thread
+    /// With `collect`, the start of the answer to one that doesn't stream:
+    /// its body comes through `body_pipe` (Chromium's network service gives
+    /// every body a pipe). The renderer's IO thread
     /// collects the body and hands the thread that asked one
     /// [`Self::ResourceResponse`], as for a body that came whole: no other
     /// thread sees this, or its end (Chromium's `BackgroundURLLoader` reads
@@ -2349,10 +2347,12 @@ pub enum RendererHostMsg {
     /// @boundary size=legacy-unbounded; retain=frame-tree; auth=renderer-scope
     UpdateTitle(#[wire_len(legacy_unbounded)] String),
     /// A subresource load (Blink's `ResourceFetcher` through a
-    /// `URLLoaderFactory`). Answered with `RendererMsg::ResourceResponse`,
-    /// after a `RendererMsg::ReceivedRedirect` for each redirect; a
-    /// streaming one, or one whose body goes past a data pipe's capacity,
-    /// with `ResourceResponseHead` and `ResourceComplete`.
+    /// `URLLoaderFactory`). Answered with `RendererMsg::ResourceResponseHead`
+    /// and `ResourceComplete`, after a `RendererMsg::ReceivedRedirect` for
+    /// each redirect: a streaming one's body read as it comes, any other's
+    /// collected by the renderer's IO thread, which hands on one
+    /// `ResourceResponse`. One that doesn't stream is answered at once with
+    /// `ResourceResponse` if it had no response, or is a `blob:` URL's.
     /// Handled on the IO thread; it never reaches the UI thread.
     /// @boundary size=legacy-unbounded; reply=RendererMsg::ResourceResponse/ResourceResponseHead; retain=loader-table; auth=loader-origin
     FetchResource {
