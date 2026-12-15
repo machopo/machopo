@@ -190,7 +190,10 @@ pub(crate) fn adopt_history_state(
     transport: &Arc<RendererBlobTransport>,
     history: &mut protocol::renderer::HistoryEntryParams,
 ) -> Option<dom::StoredSerializedValue> {
-    let blobs = from_serialized_blobs(Some(transport), std::mem::take(&mut history.blobs));
+    let blobs = from_serialized_blobs(
+        Some(transport),
+        std::mem::take(&mut history.blobs).into_inner(),
+    );
     history
         .state
         .take()

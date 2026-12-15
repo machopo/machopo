@@ -433,7 +433,7 @@ fn blocked_popups_lifecycle_across_navigation_reload_subframe_and_crash() {
         url: protocol::BoundedUrl::try_new(srv.url("/#sec")).unwrap(),
         replace: false,
         state: None,
-        blobs: Vec::new(),
+        blobs: protocol::BoundedHistoryBlobs::new(),
         resolved_blobs_token: None,
         navigation_id: None,
     });

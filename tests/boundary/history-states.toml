@@ -1,12 +1,5 @@
 # Three hundred `history.pushState()` with 2 M characters of state each:
-# the browser keeps every entry's state, with no limit on its size or on
-# the entries.
+# session history is capped at 50 entries, per-tab saved state is evicted at
+# 64 MiB, and `pushState` is rate-limited to 200 calls per 10 seconds.
 page = "history-states.html"
-# Session history is the browser's, as Chrome's is; Chrome keeps the last
-# 50 entries (with a hundred of 8 MiB, its browser grew by 794 MiB, and
-# machopo's by 998).
 memory_limit_mib = 512
-
-[expected]
-result = ["browser-memory"]
-limitation = "隔離"

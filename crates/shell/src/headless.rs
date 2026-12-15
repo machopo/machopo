@@ -918,7 +918,7 @@ fn drive_with_partition(
                 let is_main = local_root == Some(web_contents.frame_tree().root_local_token());
                 web_contents.on_renderer_message_for_root(&mut hosts, renderer, local_root, &msg);
                 match *msg {
-                    RendererHostMsg::UpdateTitle(t) if is_main => title = Some(t),
+                    RendererHostMsg::UpdateTitle(t) if is_main => title = Some(t.into_inner()),
                     RendererHostMsg::DidFinishLoad {
                         navigation_id,
                         failed_subresources: failed,

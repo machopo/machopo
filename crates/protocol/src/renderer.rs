@@ -280,11 +280,12 @@ impl Default for VisualProperties {
 pub struct HistoryEntryParams {
     /// The classic history API's state, as the renderer's engine serialized
     /// it; `None` is `null`.
+    pub state: Option<crate::BoundedHistoryState>,
+    /// Serialized `Blob` / `File` side-table entries indexed by `state`
+    /// (`SerializedBlob` still carries legacy-unbounded fields; element count
+    /// is capped by `BoundedHistoryBlobs`).
     #[wire_len(legacy_unbounded)]
-    pub state: Option<BigBuffer>,
-    /// Serialized `Blob` / `File` side-table entries indexed by `state`.
-    #[wire_len(legacy_unbounded)]
-    pub blobs: Vec<crate::blob::SerializedBlob>,
+    pub blobs: crate::BoundedHistoryBlobs,
     /// Its scroll restoration mode is `"manual"`.
     pub manual_scroll_restoration: bool,
     /// The entry's index, and how many entries there are.
@@ -1939,10 +1940,9 @@ pub enum RendererHostMsg {
         frame: crate::LocalFrameToken,
         url: crate::BoundedUrl,
         replace: bool,
+        state: Option<crate::BoundedHistoryState>,
         #[wire_len(legacy_unbounded)]
-        state: Option<BigBuffer>,
-        #[wire_len(legacy_unbounded)]
-        blobs: Vec<crate::blob::SerializedBlob>,
+        blobs: crate::BoundedHistoryBlobs,
         /// Browser-internal handoff token assigned on the IO thread after
         /// resolving `blobs`; renderers must always leave this `None`.
         resolved_blobs_token: Option<u64>,
@@ -2361,8 +2361,8 @@ pub enum RendererHostMsg {
     /// each document. The browser lets the next document show over its
     /// last frame for it.
     DidReceiveUserActivation,
-    /// @boundary size=legacy-unbounded; retain=frame-tree; auth=renderer-scope
-    UpdateTitle(#[wire_len(legacy_unbounded)] String),
+    /// @boundary size=bounded(12KiB); retain=frame-tree; auth=renderer-scope
+    UpdateTitle(crate::BoundedTitle),
     /// A subresource load (Blink's `ResourceFetcher` through a
     /// `URLLoaderFactory`). Answered with `RendererMsg::ResourceResponseHead`
     /// and `ResourceComplete`, after a `RendererMsg::ReceivedRedirect` for

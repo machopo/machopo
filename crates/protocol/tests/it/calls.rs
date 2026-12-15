@@ -18,7 +18,10 @@ fn process_level_and_refusal_messages() {
         }
         .is_process_level()
     );
-    assert!(!RendererHostMsg::UpdateTitle("t".into()).is_process_level());
+    assert!(
+        !RendererHostMsg::UpdateTitle(protocol::BoundedTitle::try_new("t").expect("short title"))
+            .is_process_level()
+    );
     assert!(
         !RendererHostMsg::OpenStorageArea {
             frame: LocalFrameToken([1; 16]),
@@ -68,7 +71,11 @@ fn process_level_and_refusal_messages() {
     assert!(!RendererHostMsg::RequestClose.is_process_level());
     assert!(RendererHostMsg::RequestClose.refusal().is_none());
     assert!(RendererHostMsg::RendererReady.refusal().is_none());
-    assert!(RendererHostMsg::UpdateTitle("t".into()).refusal().is_none());
+    assert!(
+        RendererHostMsg::UpdateTitle(protocol::BoundedTitle::try_new("t").expect("short title"))
+            .refusal()
+            .is_none()
+    );
 }
 
 #[test]

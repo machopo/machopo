@@ -265,6 +265,35 @@ const CASES: &[Case] = &[
         comes: Comes::Refused(BadMessageReason::InvalidFullscreenRequest),
         then: nothing_else,
     },
+    Case {
+        // 4,097 ASCII bytes fit BoundedTitle's 12,288-byte wire limit but exceed
+        // MAX_TITLE_UTF16_UNITS (4,096) UTF-16 code units.
+        name: "a document title exceeding MAX_TITLE_UTF16_UNITS ASCII code units",
+        from: At::Committed,
+        sends: |_| {
+            RendererHostMsg::UpdateTitle(
+                protocol::BoundedTitle::try_new("a".repeat(protocol::MAX_TITLE_UTF16_UNITS + 1))
+                    .expect("4097 ASCII bytes fit BoundedTitle wire limit"),
+            )
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidTitle),
+        then: nothing_else,
+    },
+    Case {
+        // 2,049 non-BMP emoji = 4,098 UTF-16 code units (8,196 UTF-8 bytes fits wire limit).
+        name: "a document title exceeding MAX_TITLE_UTF16_UNITS via surrogate pairs",
+        from: At::Committed,
+        sends: |_| {
+            RendererHostMsg::UpdateTitle(
+                protocol::BoundedTitle::try_new(
+                    "😀".repeat(protocol::MAX_TITLE_UTF16_UNITS / 2 + 1),
+                )
+                .expect("8196 UTF-8 bytes fit BoundedTitle wire limit"),
+            )
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidTitle),
+        then: nothing_else,
+    },
 ];
 
 #[test]

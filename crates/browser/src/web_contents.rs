@@ -1199,18 +1199,10 @@ pub struct BlockedPopup {
     pub open_params: OpenUrlParams,
 }
 
-/// The longest title a tab takes, in characters (Chromium's
-/// `kMaxTitleChars`, in UTF-16 code units there): a page can make its
-/// title as long as it likes.
-pub const MAX_TITLE_CHARS: usize = 4096;
-
-/// `title`, cut to `MAX_TITLE_CHARS` characters.
-fn truncated_title(title: &str) -> String {
-    match title.char_indices().nth(MAX_TITLE_CHARS) {
-        Some((end, _)) => title[..end].to_owned(),
-        None => title.to_owned(),
-    }
-}
+/// The longest title a tab takes, in UTF-16 code units (Chromium's
+/// `kMaxTitleChars`): the renderer truncates before sending `UpdateTitle`,
+/// and the browser rejects longer titles with `BadMessageReason::InvalidTitle`.
+pub const MAX_TITLE_CHARS: usize = protocol::MAX_TITLE_UTF16_UNITS;
 
 impl WebContents {
     /// `gpu` is where the renderer puts its tiles on the GPU Viz draws
@@ -2067,7 +2059,8 @@ impl WebContents {
             let sent_to =
                 self.partition
                     .export_blobs_and_send(renderer.0, history_blobs.as_ref(), |wire| {
-                        history.blobs = wire;
+                        history.blobs =
+                            protocol::BoundedHistoryBlobs::try_new(wire).unwrap_or_default();
                         target_handle.try_send(RendererMsg::CommitSameDocumentNavigation {
                             frame: local_frame,
                             navigation_id,
@@ -8939,8 +8932,15 @@ impl WebContents {
                 );
             }
             RendererHostMsg::UpdateTitle(title) => {
+                if !protocol::utf16_len_within(title.as_str(), protocol::MAX_TITLE_UTF16_UNITS) {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::InvalidTitle,
+                    );
+                }
                 if renderer == self.main_handle().id() {
-                    let title = truncated_title(title);
+                    let title = title.as_str().to_owned();
                     self.title = title.clone();
                     self.controller.set_title(title);
                 }
@@ -9081,14 +9081,19 @@ impl WebContents {
                         // since came before it.
                         self.send_history_offset_and_length();
                     }
-                    None => self.controller.did_commit_same_document_with_blobs(
-                        &self.frame_tree,
-                        node,
-                        effective_url,
-                        *replace,
-                        state.clone(),
-                        state_blobs,
-                    ),
+                    None => {
+                        let evicted = self.controller.did_commit_same_document_with_blobs(
+                            &self.frame_tree,
+                            node,
+                            effective_url,
+                            *replace,
+                            state.clone(),
+                            state_blobs,
+                        );
+                        if evicted > 0 {
+                            self.send_history_offset_and_length();
+                        }
+                    }
                 }
                 let place = self.controller.current_place(&self.frame_tree, node);
                 self.frame_tree.set_history_place(node, place);
@@ -11141,7 +11146,7 @@ mod tests {
             None,
             HistoryEntryParams {
                 state: None,
-                blobs: Vec::new(),
+                blobs: protocol::BoundedHistoryBlobs::new(),
                 manual_scroll_restoration: false,
                 index: 0,
                 length: 1,

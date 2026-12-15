@@ -336,6 +336,10 @@ impl<const MAX_BYTES: usize> BoundedString<MAX_BYTES> {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 impl<const MAX_BYTES: usize> Deref for BoundedString<MAX_BYTES> {
@@ -445,6 +449,40 @@ pub const MAX_FAILED_SUBRESOURCE_URL_BYTES: usize = 4096;
 /// Bounded list of failed subresource URLs reported in `DidFinishLoad`.
 pub type FailedSubresourceList =
     BoundedVec<BoundedString<MAX_FAILED_SUBRESOURCE_URL_BYTES>, MAX_FAILED_SUBRESOURCES>;
+
+/// Maximum number of session history entries retained per tab (Chromium's
+/// `content::kMaxSessionHistoryEntries`).
+pub const MAX_SESSION_HISTORY_ENTRIES: usize = 50;
+
+/// Maximum serialized byte size of a single `history.state` value (16 MiB,
+/// matching Firefox's `browser.history.maxStateObjectSize`).
+pub const MAX_HISTORY_STATE_BYTES: usize = 16 << 20;
+
+/// Maximum number of serialized `Blob` / `File` side-table entries carried by
+/// a single `history.state` value.
+pub const MAX_HISTORY_STATE_BLOBS: usize = 1_024;
+
+/// Cross-process serialized `history.state` payload capped at
+/// [`MAX_HISTORY_STATE_BYTES`].
+pub type BoundedHistoryState = BoundedBigBuffer<MAX_HISTORY_STATE_BYTES>;
+
+/// Cross-process `history.state` blob side table capped at
+/// [`MAX_HISTORY_STATE_BLOBS`] entries.
+pub type BoundedHistoryBlobs = BoundedVec<crate::blob::SerializedBlob, MAX_HISTORY_STATE_BLOBS>;
+
+/// Maximum UTF-16 code-unit length of a tab title sent over IPC (Chromium's
+/// `content::kMaxTitleChars`).
+pub const MAX_TITLE_UTF16_UNITS: usize = 4096;
+
+/// Worst-case UTF-8 byte length of a string with at most
+/// [`MAX_TITLE_UTF16_UNITS`] UTF-16 code units (at most 3 UTF-8 bytes per
+/// UTF-16 code unit).
+pub const MAX_TITLE_UTF8_BYTES: usize = checked_mul(MAX_TITLE_UTF16_UNITS, 3);
+
+/// Cross-process document title string capped at [`MAX_TITLE_UTF8_BYTES`]
+/// UTF-8 bytes; the browser additionally verifies [`MAX_TITLE_UTF16_UNITS`]
+/// UTF-16 code units.
+pub type BoundedTitle = BoundedString<MAX_TITLE_UTF8_BYTES>;
 
 /// Returns [`BLOCKED_URL`] as a [`BoundedUrl`].
 pub fn blocked_url() -> BoundedUrl {
@@ -571,6 +609,10 @@ impl<T, const MAX_LEN: usize> BoundedVec<T, MAX_LEN> {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -1329,5 +1371,80 @@ mod tests {
         assert_eq!(packed.len(), MAX_FAILED_SUBRESOURCES);
         assert_eq!(packed[0].len(), MAX_FAILED_SUBRESOURCE_URL_BYTES);
         assert!(encoded_len(&packed) <= FailedSubresourceList::MAX_WIRE_LEN);
+    }
+
+    #[test]
+    fn history_and_title_bounds_enforce_exact_limits() {
+        assert_eq!(MAX_SESSION_HISTORY_ENTRIES, 50);
+        assert_eq!(MAX_TITLE_UTF16_UNITS, 4096);
+        assert_eq!(MAX_TITLE_UTF8_BYTES, 12_288);
+
+        // BoundedTitle accepts 4,096 3-byte CJK chars (12,288 UTF-8 bytes) and rejects +1.
+        let max_cjk = "中".repeat(MAX_TITLE_UTF16_UNITS);
+        assert_eq!(max_cjk.len(), MAX_TITLE_UTF8_BYTES);
+        let bounded = BoundedTitle::try_new(max_cjk.clone()).expect("exact title byte limit");
+        assert!(encoded_len(&bounded) <= BoundedTitle::MAX_WIRE_LEN);
+        assert_eq!(
+            BoundedTitle::try_new(format!("{max_cjk}a")).unwrap_err(),
+            TooLong {
+                len: MAX_TITLE_UTF8_BYTES + 1,
+                max: MAX_TITLE_UTF8_BYTES,
+            }
+        );
+        let mut over_title_wire = Vec::new();
+        ipc::codec::encode(
+            &format!("{max_cjk}a"),
+            &mut ipc::codec::NoRegions,
+            &mut over_title_wire,
+        )
+        .unwrap();
+        assert!(
+            ipc::codec::decode::<BoundedTitle>(&over_title_wire, &mut ipc::codec::NoRegions)
+                .is_err()
+        );
+
+        // BoundedHistoryState accepts 16 MiB and rejects 16 MiB + 1 on construct and decode.
+        let at_state =
+            BoundedHistoryState::try_new(vec![0u8; MAX_HISTORY_STATE_BYTES]).expect("exact 16 MiB");
+        assert_eq!(at_state.len(), MAX_HISTORY_STATE_BYTES);
+        assert_eq!(
+            BoundedHistoryState::try_new(vec![0u8; MAX_HISTORY_STATE_BYTES + 1]).unwrap_err(),
+            TooLong {
+                len: MAX_HISTORY_STATE_BYTES + 1,
+                max: MAX_HISTORY_STATE_BYTES,
+            }
+        );
+
+        // BoundedHistoryBlobs accepts 1,024 entries and rejects 1,025 on construct and decode.
+        let dummy_blob = crate::blob::SerializedBlob {
+            size: 0,
+            content_type: String::new(),
+            file: None,
+            data: crate::blob::BlobDataWire::Broken,
+        };
+        let mut blobs =
+            BoundedHistoryBlobs::try_new(vec![dummy_blob.clone(); MAX_HISTORY_STATE_BLOBS])
+                .expect("exact 1024 blobs");
+        assert_eq!(blobs.len(), MAX_HISTORY_STATE_BLOBS);
+        assert_eq!(
+            blobs.try_push(dummy_blob.clone()),
+            Err(TooLong {
+                len: MAX_HISTORY_STATE_BLOBS + 1,
+                max: MAX_HISTORY_STATE_BLOBS,
+            })
+        );
+        let mut over_blobs_wire = Vec::new();
+        ipc::codec::encode(
+            &vec![dummy_blob; MAX_HISTORY_STATE_BLOBS + 1],
+            &mut ipc::codec::NoRegions,
+            &mut over_blobs_wire,
+        )
+        .unwrap();
+        assert!(
+            ipc::codec::decode::<BoundedHistoryBlobs>(&over_blobs_wire, &mut ipc::codec::NoRegions)
+                .is_err()
+        );
+        blobs.clear();
+        assert!(blobs.is_empty());
     }
 }

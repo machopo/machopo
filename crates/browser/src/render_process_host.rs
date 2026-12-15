@@ -2877,7 +2877,7 @@ impl CommitParams {
     }
 
     pub(crate) fn set_history_blobs_wire(&mut self, blobs: Vec<protocol::blob::SerializedBlob>) {
-        self.history.blobs = blobs;
+        self.history.blobs = protocol::BoundedHistoryBlobs::try_new(blobs).unwrap_or_default();
     }
 
     /// The frame that asked for it, in the renderer it is in.
@@ -3418,9 +3418,9 @@ impl IoThreadHost {
         );
     }
 
-    fn resolve_wire_blobs(
+    fn resolve_wire_blobs_slice(
         &self,
-        blobs: &mut Vec<protocol::blob::SerializedBlob>,
+        blobs: &[protocol::blob::SerializedBlob],
         resolved_token: Option<u64>,
     ) -> Result<Option<crate::storage_partition::ResolvedBlobs>, BadMessageReason> {
         if resolved_token.is_some() {
@@ -3436,6 +3436,15 @@ impl IoThreadHost {
             blobs,
         )
         .map_err(|_| BadMessageReason::InvalidBlobRequest)?;
+        Ok(resolved)
+    }
+
+    fn resolve_wire_blobs(
+        &self,
+        blobs: &mut Vec<protocol::blob::SerializedBlob>,
+        resolved_token: Option<u64>,
+    ) -> Result<Option<crate::storage_partition::ResolvedBlobs>, BadMessageReason> {
+        let resolved = self.resolve_wire_blobs_slice(blobs, resolved_token)?;
         blobs.clear();
         Ok(resolved)
     }
@@ -4028,8 +4037,9 @@ impl IoThreadHost {
                 if !blobs.is_empty() && (state.is_none() || navigation_id.is_some()) {
                     return (self.forward)(Err(BadMessageReason::InvalidBlobRequest));
                 }
-                match self.resolve_wire_blobs(&mut blobs, resolved_blobs_token) {
+                match self.resolve_wire_blobs_slice(blobs.as_slice(), resolved_blobs_token) {
                     Ok(Some(resolved)) => {
+                        blobs.clear();
                         resolved_blobs_token =
                             Some(self.resolved_blobs.insert(self.renderer_id, resolved));
                         self.forward_on(Routed {
@@ -4045,18 +4055,21 @@ impl IoThreadHost {
                             },
                         });
                     }
-                    Ok(None) => self.forward_on(Routed {
-                        local_root,
-                        msg: RendererHostMsg::DidCommitSameDocumentNavigation {
-                            frame,
-                            url,
-                            replace,
-                            state,
-                            blobs,
-                            resolved_blobs_token,
-                            navigation_id,
-                        },
-                    }),
+                    Ok(None) => {
+                        blobs.clear();
+                        self.forward_on(Routed {
+                            local_root,
+                            msg: RendererHostMsg::DidCommitSameDocumentNavigation {
+                                frame,
+                                url,
+                                replace,
+                                state,
+                                blobs,
+                                resolved_blobs_token,
+                                navigation_id,
+                            },
+                        });
+                    }
                     Err(reason) => (self.forward)(Err(reason)),
                 }
             }
@@ -9560,8 +9573,8 @@ pub(crate) mod tests {
                 frame,
                 url: protocol::BoundedUrl::try_new("https://a.test/#1").unwrap(),
                 replace: false,
-                state: Some(protocol::BigBuffer::from(vec![1])),
-                blobs: Vec::new(),
+                state: Some(protocol::BoundedHistoryState::try_new(vec![1]).unwrap()),
+                blobs: protocol::BoundedHistoryBlobs::new(),
                 resolved_blobs_token: Some(1),
                 navigation_id: None,
             },
@@ -9570,7 +9583,7 @@ pub(crate) mod tests {
                 url: protocol::BoundedUrl::try_new("https://a.test/#2").unwrap(),
                 replace: false,
                 state: None,
-                blobs: vec![inline_blob.clone()],
+                blobs: protocol::BoundedHistoryBlobs::try_new(vec![inline_blob.clone()]).unwrap(),
                 resolved_blobs_token: None,
                 navigation_id: None,
             },
@@ -9578,8 +9591,8 @@ pub(crate) mod tests {
                 frame,
                 url: protocol::BoundedUrl::try_new("https://a.test/#3").unwrap(),
                 replace: false,
-                state: Some(protocol::BigBuffer::from(vec![1])),
-                blobs: vec![inline_blob.clone()],
+                state: Some(protocol::BoundedHistoryState::try_new(vec![1]).unwrap()),
+                blobs: protocol::BoundedHistoryBlobs::try_new(vec![inline_blob.clone()]).unwrap(),
                 resolved_blobs_token: None,
                 navigation_id: Some(9),
             },
@@ -9603,8 +9616,8 @@ pub(crate) mod tests {
             frame,
             url: protocol::BoundedUrl::try_new("https://a.test/pushed").unwrap(),
             replace: false,
-            state: Some(protocol::BigBuffer::from(vec![1, 2, 3])),
-            blobs: vec![inline_blob],
+            state: Some(protocol::BoundedHistoryState::try_new(vec![1, 2, 3]).unwrap()),
+            blobs: protocol::BoundedHistoryBlobs::try_new(vec![inline_blob]).unwrap(),
             resolved_blobs_token: None,
             navigation_id: None,
         }));

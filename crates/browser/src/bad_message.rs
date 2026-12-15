@@ -182,6 +182,9 @@ pub enum BadMessageReason {
     /// `DidExitFullscreenLocal`) naming a `LocalFrameToken` that is unknown,
     /// speculative, or routed through the wrong local root.
     InvalidFullscreenRequest,
+    /// An `UpdateTitle` message whose UTF-16 code-unit length exceeds
+    /// `protocol::MAX_TITLE_UTF16_UNITS` (Chromium's `kMaxTitleChars`).
+    InvalidTitle,
     /// What the channel to a renderer process itself refused: bytes that
     /// are no message, a message that is none of its kind, a handle or a
     /// pipe a renderer may not send (Mojo's `ReportBadMessage` from its own
@@ -378,6 +381,10 @@ impl BadMessageReason {
                 check: "dom_api::Frames looks up the committed local frame token and its owning local root before calling FrameClient fullscreen methods",
                 test: "crates/browser/tests/it/fullscreen.rs",
             },
+            Self::InvalidTitle => BadMessageGuard::SenderChecked {
+                check: "dom_api::document_loader::tell_title and RendererFrameClient::title_changed truncate titles to protocol::MAX_TITLE_UTF16_UNITS before sending UpdateTitle",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/browser/tests/it/navigation.rs",
+            },
             Self::Channel => BadMessageGuard::LegacyPending {
                 note: "sender-side message wire-size and nesting-depth bounds pending across legacy messages",
             },
@@ -437,6 +444,7 @@ impl BadMessageReason {
             Self::InvalidPostData => "InvalidPostData",
             Self::InvalidClipboardRequest => "InvalidClipboardRequest",
             Self::InvalidFullscreenRequest => "InvalidFullscreenRequest",
+            Self::InvalidTitle => "InvalidTitle",
             Self::Channel => "Channel",
         }
     }
@@ -499,6 +507,7 @@ mod tests {
         BadMessageReason::InvalidPostData,
         BadMessageReason::InvalidClipboardRequest,
         BadMessageReason::InvalidFullscreenRequest,
+        BadMessageReason::InvalidTitle,
         BadMessageReason::Channel,
     ];
 

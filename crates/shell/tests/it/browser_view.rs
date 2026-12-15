@@ -2672,7 +2672,7 @@ fn local_storage_outlasts_the_engine_taken_for_a_wasm_document() {
     let mut title = String::new();
     window.until(|msg| match msg {
         RendererHostMsg::UpdateTitle(read) if read.starts_with("kept") => {
-            title.clone_from(read);
+            title = read.as_str().to_owned();
             true
         }
         _ => false,
@@ -3021,7 +3021,7 @@ fn popup_blocker_bubble_close_triggers_and_floating_sidebar_and_opaque() {
             url: protocol::BoundedUrl::try_new(server.url("/#frag")).unwrap(),
             replace: false,
             state: None,
-            blobs: Vec::new(),
+            blobs: protocol::BoundedHistoryBlobs::new(),
             resolved_blobs_token: None,
             navigation_id: None,
         },

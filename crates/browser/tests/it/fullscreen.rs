@@ -238,7 +238,7 @@ fn fullscreen_chain_generation_navigation_detach_and_hide() {
         url: protocol::BoundedUrl::try_new(srv.url("/a#frag")).unwrap(),
         replace: false,
         state: None,
-        blobs: Vec::new(),
+        blobs: protocol::BoundedHistoryBlobs::new(),
         resolved_blobs_token: None,
         navigation_id: None,
     });

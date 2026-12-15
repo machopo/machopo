@@ -7,10 +7,86 @@
 //! the document's target element (`:target`), which a fragment sets.
 
 use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use elise::{Gc, GcObject, JsEdge, LocalExternal, Member};
 
 use crate::{AttributeChanges, Cx, DomString, Event, NodeRef, Window, sites};
+
+/// Maximum number of session history entries retained per tab (Chromium's
+/// `content::kMaxSessionHistoryEntries`), mirrored here so renderer-side
+/// optimistic counts match `NavigationController`.
+pub const MAX_SESSION_HISTORY_ENTRIES: u32 = 50;
+
+/// Maximum `history.pushState`/`history.replaceState` calls allowed per
+/// [`HISTORY_STATE_RATE_WINDOW`] per document (Chromium's
+/// `NavigationRateLimiter`).
+pub const HISTORY_STATE_RATE_LIMIT: u32 = 200;
+
+/// Sliding/fixed window duration for [`HistoryRateLimiter`] (10 seconds).
+pub const HISTORY_STATE_RATE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Outcome of consulting [`HistoryRateLimiter`] for a `pushState`/`replaceState`
+/// call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryRateLimitDecision {
+    /// Allowed to mutate URL/state/history and notify the browser.
+    Allow,
+    /// Exceeded the limit for the first time in the current window: silently
+    /// ignore and emit one console warning.
+    BlockAndWarn,
+    /// Exceeded the limit and already warned in the current window: silently
+    /// ignore without logging again.
+    BlockSilent,
+}
+
+/// Per-document rate limiter for `history.pushState` and `history.replaceState`
+/// (Chromium's `NavigationRateLimiter`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HistoryRateLimiter {
+    window_start: Option<Instant>,
+    count: u32,
+    warned: bool,
+}
+
+impl HistoryRateLimiter {
+    pub const fn new() -> Self {
+        Self {
+            window_start: None,
+            count: 0,
+            warned: false,
+        }
+    }
+
+    pub fn check_and_record(&mut self, now: Instant) -> HistoryRateLimitDecision {
+        self.check_and_record_with(now, HISTORY_STATE_RATE_LIMIT, HISTORY_STATE_RATE_WINDOW)
+    }
+
+    pub fn check_and_record_with(
+        &mut self,
+        now: Instant,
+        limit: u32,
+        window: Duration,
+    ) -> HistoryRateLimitDecision {
+        let expired = self
+            .window_start
+            .is_none_or(|start| now.saturating_duration_since(start) >= window);
+        if expired {
+            self.window_start = Some(now);
+            self.count = 0;
+            self.warned = false;
+        }
+        if self.count >= limit {
+            if !self.warned {
+                self.warned = true;
+                return HistoryRateLimitDecision::BlockAndWarn;
+            }
+            return HistoryRateLimitDecision::BlockSilent;
+        }
+        self.count = self.count.saturating_add(1);
+        HistoryRateLimitDecision::Allow
+    }
+}
 
 /// A window's `History`: its document's entry's state.
 #[derive(GcObject)]
@@ -27,6 +103,10 @@ pub struct History {
     fresh: Cell<bool>,
     /// Its scroll restoration mode is `manual`.
     manual_scroll_restoration: Cell<bool>,
+    /// Rate limiter for `pushState` and `replaceState`, scoped to this
+    /// document's `Window`/`History` (persists across same-document updates,
+    /// resets on cross-document navigation).
+    rate_limiter: LocalExternal<Cell<HistoryRateLimiter>>,
     wrapper: JsEdge,
 }
 
@@ -62,12 +142,15 @@ impl SessionHistory {
         if count == 0 {
             return self;
         }
+        let max_len = MAX_SESSION_HISTORY_ENTRIES;
+        let max_index = max_len.saturating_sub(1);
         let index = self
             .index
-            .saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
+            .saturating_add(u32::try_from(count).unwrap_or(u32::MAX))
+            .min(max_index);
         Self {
             index,
-            length: index.saturating_add(1),
+            length: index.saturating_add(1).min(max_len),
         }
     }
 }
@@ -95,6 +178,7 @@ impl<'gc> Cx<'_, 'gc> {
                 state: (),
                 fresh: Cell::new(false),
                 manual_scroll_restoration: Cell::new(false),
+                rate_limiter: LocalExternal::new(Cell::new(HistoryRateLimiter::new())),
                 wrapper: (),
             },
         );
@@ -159,6 +243,29 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub fn set_history_manual_scroll_restoration(&self, history: Gc<'gc, History>, manual: bool) {
         history.manual_scroll_restoration.set(manual);
+    }
+
+    /// Records a `pushState`/`replaceState` attempt on `history` at `now`,
+    /// returning whether it is allowed or throttled.
+    pub fn record_history_state_update_at(
+        &self,
+        history: Gc<'gc, History>,
+        now: Instant,
+    ) -> HistoryRateLimitDecision {
+        let cell = history.into_ref().rate_limiter.get();
+        let mut limiter = cell.get();
+        let decision = limiter.check_and_record(now);
+        cell.set(limiter);
+        decision
+    }
+
+    /// Records a `pushState`/`replaceState` attempt on `history` using the
+    /// current monotonic clock.
+    pub fn record_history_state_update(
+        &self,
+        history: Gc<'gc, History>,
+    ) -> HistoryRateLimitDecision {
+        self.record_history_state_update_at(history, Instant::now())
     }
 
     pub(crate) fn history_wrapper_edge(&self, history: Gc<'gc, History>) -> &'gc JsEdge {
@@ -300,5 +407,106 @@ impl<'gc> Cx<'_, 'gc> {
         for changed in [old, element].into_iter().flatten() {
             self.state_changed(changed, AttributeChanges::TARGET);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_history_after_new_entries_caps_at_max_entries() {
+        assert_eq!(
+            SessionHistory {
+                index: 0,
+                length: 1
+            }
+            .after_new_entries(0),
+            SessionHistory {
+                index: 0,
+                length: 1
+            }
+        );
+        assert_eq!(
+            SessionHistory {
+                index: 0,
+                length: 1
+            }
+            .after_new_entries(49),
+            SessionHistory {
+                index: 49,
+                length: 50
+            }
+        );
+        assert_eq!(
+            SessionHistory {
+                index: 49,
+                length: 50
+            }
+            .after_new_entries(1),
+            SessionHistory {
+                index: 49,
+                length: 50
+            }
+        );
+        // Pushing from middle truncates forward entries and caps at 50 on large jumps.
+        assert_eq!(
+            SessionHistory {
+                index: 10,
+                length: 50
+            }
+            .after_new_entries(1),
+            SessionHistory {
+                index: 11,
+                length: 12
+            }
+        );
+        assert_eq!(
+            SessionHistory {
+                index: 10,
+                length: 50
+            }
+            .after_new_entries(100),
+            SessionHistory {
+                index: 49,
+                length: 50
+            }
+        );
+    }
+
+    #[test]
+    fn history_rate_limiter_enforces_200_per_10s_and_warns_once_per_window() {
+        let mut limiter = HistoryRateLimiter::new();
+        let t0 = Instant::now();
+        for _ in 0..HISTORY_STATE_RATE_LIMIT {
+            assert_eq!(
+                limiter.check_and_record(t0),
+                HistoryRateLimitDecision::Allow
+            );
+        }
+        assert_eq!(
+            limiter.check_and_record(t0),
+            HistoryRateLimitDecision::BlockAndWarn
+        );
+        assert_eq!(
+            limiter.check_and_record(t0 + Duration::from_millis(9_999)),
+            HistoryRateLimitDecision::BlockSilent
+        );
+        // After 10 seconds the window resets, allowing 200 more calls and a fresh warning.
+        let t1 = t0 + HISTORY_STATE_RATE_WINDOW;
+        for _ in 0..HISTORY_STATE_RATE_LIMIT {
+            assert_eq!(
+                limiter.check_and_record(t1),
+                HistoryRateLimitDecision::Allow
+            );
+        }
+        assert_eq!(
+            limiter.check_and_record(t1),
+            HistoryRateLimitDecision::BlockAndWarn
+        );
+        assert_eq!(
+            limiter.check_and_record(t1),
+            HistoryRateLimitDecision::BlockSilent
+        );
     }
 }

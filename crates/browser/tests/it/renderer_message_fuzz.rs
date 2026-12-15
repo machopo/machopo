@@ -117,7 +117,8 @@ fn sends(msgs: &[RendererHostMsg]) -> Vec<u8> {
 fn an_inputs_messages_reach_the_tab() {
     // The harness does what it says: a message goes through the checks
     // where a channel is read and on to the tab, which has its say.
-    let title = RendererHostMsg::UpdateTitle("from nowhere".into());
+    let title =
+        RendererHostMsg::UpdateTitle(protocol::BoundedTitle::try_new("from nowhere").unwrap());
     assert_eq!(
         run(&sends(&[title])),
         Outcome {

@@ -485,7 +485,7 @@ pub(crate) fn titles_until(
         if let RendererHostMsg::UpdateTitle(title) = msg
             && done(&title)
         {
-            return title;
+            return title.into_inner();
         }
     }
 }

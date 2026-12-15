@@ -439,3 +439,69 @@ fn pop_state_and_hash_change_events() {
     );
     assert_eq!(page.eval("PopStateEvent('x')"), "!TypeError");
 }
+
+#[test]
+fn history_state_size_blob_count_and_rate_limits_are_enforced() {
+    let mut page = Page::new("https://example.test/start");
+    page.load();
+    page.engine.set_session_history(SessionHistory {
+        index: 0,
+        length: 1,
+    });
+
+    // State > 16 MiB throws DataCloneError without mutating URL/history or sending IPC.
+    assert_eq!(
+        page.eval("history.pushState('x'.repeat(16 * 1024 * 1024), '', '?oversized')"),
+        "!DataCloneError"
+    );
+    assert_eq!(
+        page.eval("[location.search, history.length, history.state === null].join()"),
+        ",1,true"
+    );
+    assert_eq!(page.navigations(), []);
+
+    // > 1,024 blobs throws DataCloneError; exactly 1,024 blobs succeeds.
+    assert_eq!(
+        page.eval(
+            "history.pushState(Array.from({ length: 1025 }, () => new Blob(['a'])), '', '?too-many-blobs')"
+        ),
+        "!DataCloneError"
+    );
+    assert_eq!(page.navigations(), []);
+    assert_eq!(
+        page.eval(
+            "history.replaceState(Array.from({ length: 1024 }, () => new Blob(['a'])), '', '?ok-blobs'); \
+             [location.search, history.state.length].join()"
+        ),
+        "?ok-blobs,1024"
+    );
+    assert_eq!(page.navigations().len(), 1);
+
+    // 1 call used above; 199 more succeed (total 200 in 10s window), capping history.length at 50.
+    // Calls 201..210 (both pushState and replaceState) are silently ignored with a single warning.
+    assert_eq!(
+        page.eval(
+            "for (var i = 0; i < 205; i++) history.pushState(i, '', '?i=' + i); \
+             history.replaceState('ignored', '', '?replaced-ignored'); \
+             [location.search, history.state, history.length].join()"
+        ),
+        "?i=198,198,50"
+    );
+    assert_eq!(page.navigations().len(), 199);
+
+    let warnings: Vec<_> = page
+        .engine
+        .dom_mut()
+        .take_console_notes()
+        .into_iter()
+        .filter(|note| {
+            note.level == dom::ConsoleLevel::Warning
+                && note.text.contains("Throttling history state changes")
+        })
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "expected exactly one rate-limit warning: {warnings:?}"
+    );
+}

@@ -10,7 +10,7 @@
 | --- | --- | ---: | ---: | ---: |
 | `RendererMsg` | Browser -> Renderer | 75 | 45 | 33 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 91 | 56 | 29 |
+| `RendererHostMsg` | Renderer -> Browser | 91 | 56 | 28 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 7 |
@@ -167,7 +167,7 @@
 | `ExitFullscreen` | `fixed` | RendererMsg::ExitFullscreen | frame-tree | renderer-frame |
 | `DidExitFullscreenLocal` | `fixed` | none | frame-tree | renderer-frame |
 | `DidReceiveUserActivation` | `fixed` | — | — | — |
-| `UpdateTitle` | `legacy-unbounded` | — | frame-tree | renderer-scope |
+| `UpdateTitle` | `bounded(12KiB)` | — | frame-tree | renderer-scope |
 | `FetchResource` | `legacy-unbounded` | RendererMsg::ResourceResponse/ResourceResponseHead | loader-table | loader-origin |
 | `CancelResource` | `fixed` | none | — | renderer-scope |
 | `FollowRedirect` | `fixed` | for RendererMsg::ReceivedRedirect | — | renderer-scope |

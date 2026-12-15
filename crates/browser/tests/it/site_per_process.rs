@@ -365,7 +365,7 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
     tab.contents.on_renderer_message_from(
         &mut tab.hosts,
         rogue,
-        &RendererHostMsg::UpdateTitle("spoofed".into()),
+        &RendererHostMsg::UpdateTitle(protocol::BoundedTitle::try_new("spoofed").unwrap()),
     );
     assert_eq!(tab.title(), "safe");
     tab.contents
@@ -387,7 +387,7 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
             url: protocol::BoundedUrl::try_new(format!("{}#spoof", srv.url("/"))).unwrap(),
             replace: false,
             state: None,
-            blobs: Vec::new(),
+            blobs: protocol::BoundedHistoryBlobs::new(),
             resolved_blobs_token: None,
             navigation_id: None,
         },

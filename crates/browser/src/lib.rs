@@ -72,7 +72,10 @@ pub use dom_storage::{CommitOptions, DomStorageContext, OpenAnswer, ToRenderer};
 pub use frame_tree::{FrameTree, FrameTreeNodeId};
 pub use gpu_memory::{shared_image_limits, tile_memory_limit};
 pub use hang_monitor::{HangTimeouts, Overdue};
-pub use navigation_controller::{FrameNavigationEntry, NavigationController, NavigationEntry};
+pub use navigation_controller::{
+    FrameNavigationEntry, MAX_SESSION_HISTORY_ENTRIES, MAX_TAB_HISTORY_STATE_BYTES,
+    NavigationController, NavigationEntry,
+};
 pub use net::{HostMapping, HostMappingRules, NetworkContext, NetworkContextParams};
 pub use profile::{
     Platform, Profile, ProfileError, default_user_data_dir, user_cache_dir_on, user_data_dir_on,

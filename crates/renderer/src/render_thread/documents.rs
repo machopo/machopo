@@ -1465,7 +1465,7 @@ impl ActiveRoot<'_> {
                     url: protocol::bounded_same_document_url(new_url.as_str()),
                     replace: false,
                     state: None,
-                    blobs: Vec::new(),
+                    blobs: protocol::BoundedHistoryBlobs::new(),
                     resolved_blobs_token: None,
                     navigation_id: Some(navigation_id),
                 });
@@ -5704,13 +5704,14 @@ impl dom_api::FrameClient for RendererFrameClient {
         if !self.is_main_frame {
             return;
         }
+        let capped = protocol::truncate_utf16_units(title, protocol::MAX_TITLE_UTF16_UNITS);
+        let bounded = protocol::BoundedTitle::try_new(capped)
+            .unwrap_or_else(|_| protocol::BoundedTitle::new());
         #[expect(
             clippy::let_underscore_must_use,
             reason = "legacy unhandled send result"
         )]
-        let _ = self
-            .to_browser
-            .send(RendererHostMsg::UpdateTitle(title.to_owned()));
+        let _ = self.to_browser.send(RendererHostMsg::UpdateTitle(bounded));
     }
 
     fn document_lifecycle(
@@ -6084,15 +6085,23 @@ impl dom_api::FrameClient for RendererFrameClient {
                 // (what its reload loads).
                 if let Some(frame) = asked.frame {
                     let (wire_state, wire_blobs, blob_guards) = match state.as_ref() {
-                        Some(stored) => match crate::blob::to_serialized_blobs(&stored.blobs) {
-                            Some((blobs, guards)) => (
-                                Some(protocol::BigBuffer::from(stored.bytes.clone())),
-                                blobs,
-                                guards,
-                            ),
-                            None => (None, Vec::new(), Vec::new()),
+                        Some(stored) => match (
+                            protocol::BoundedHistoryState::try_new(stored.bytes.clone()),
+                            crate::blob::to_serialized_blobs(&stored.blobs),
+                        ) {
+                            (Ok(bounded_state), Some((blobs, guards))) => {
+                                match protocol::BoundedHistoryBlobs::try_new(blobs) {
+                                    Ok(bounded_blobs) => {
+                                        (Some(bounded_state), bounded_blobs, guards)
+                                    }
+                                    Err(_) => {
+                                        (None, protocol::BoundedHistoryBlobs::new(), Vec::new())
+                                    }
+                                }
+                            }
+                            _ => (None, protocol::BoundedHistoryBlobs::new(), Vec::new()),
                         },
-                        None => (None, Vec::new(), Vec::new()),
+                        None => (None, protocol::BoundedHistoryBlobs::new(), Vec::new()),
                     };
                     #[expect(
                         clippy::let_underscore_must_use,

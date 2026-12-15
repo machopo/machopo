@@ -10,6 +10,12 @@ use protocol::renderer::RedirectSummary;
 
 use crate::site_info::SiteInfo;
 
+/// Memory-accounting byte size of an [`OriginBound`] payload, exposed without
+/// revealing the payload's contents across origins.
+pub(crate) trait AccountedBytes {
+    fn accounted_bytes(&self) -> usize;
+}
+
 /// A value authored by a specific [`url::Origin`] that must not cross into a
 /// renderer (or trigger capability grants) without an explicit origin or
 /// process-lock check.
@@ -38,6 +44,15 @@ impl<T> OriginBound<T> {
     )]
     pub(crate) fn origin(&self) -> &url::Origin {
         &self.origin
+    }
+
+    /// Returns the memory-accounting byte size of the wrapped value without
+    /// exposing its contents across origins.
+    pub(crate) fn accounted_bytes(&self) -> usize
+    where
+        T: AccountedBytes,
+    {
+        self.value.accounted_bytes()
     }
 
     /// Consumes the wrapper and returns the value iff `target` is the exact

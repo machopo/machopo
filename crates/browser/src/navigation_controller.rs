@@ -18,8 +18,17 @@ use protocol::renderer::HistoryEntryParams;
 /// (up to `MAX_FORM_POST_BODY_BYTES`) but downgrade to `GET` on replay.
 pub const MAX_HISTORY_POST_BODY_BYTES: usize = 4 << 20;
 
+/// Maximum number of session history entries retained per tab (Chromium's
+/// `content::kMaxSessionHistoryEntries`).
+pub const MAX_SESSION_HISTORY_ENTRIES: usize = protocol::MAX_SESSION_HISTORY_ENTRIES;
+
+/// Maximum total serialized `history.state` (plus inline resolved blob) bytes
+/// retained across all entries in a single tab before evicting saved state
+/// from entries farthest from `current`.
+pub const MAX_TAB_HISTORY_STATE_BYTES: usize = 64 << 20;
+
 use crate::frame_tree::{FrameTree, FrameTreeNodeId};
-use crate::origin_bound::OriginBound;
+use crate::origin_bound::{AccountedBytes, OriginBound};
 use crate::site_info::SiteInfo;
 use net::policy_container::PolicyContainer;
 
@@ -28,7 +37,7 @@ use net::policy_container::PolicyContainer;
 /// origin.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SavedHistoryState {
-    pub(crate) state: Option<protocol::BigBuffer>,
+    pub(crate) state: Option<protocol::BoundedHistoryState>,
     pub(crate) blobs: Option<crate::storage_partition::ResolvedBlobs>,
     pub(crate) manual_scroll_restoration: bool,
 }
@@ -39,9 +48,17 @@ impl SavedHistoryState {
     }
 }
 
+impl AccountedBytes for SavedHistoryState {
+    fn accounted_bytes(&self) -> usize {
+        let state_bytes = self.state.as_ref().map_or(0, |s| s.len());
+        let blob_bytes = self.blobs.as_ref().map_or(0, |b| b.inline_bytes());
+        state_bytes.saturating_add(blob_bytes)
+    }
+}
+
 fn build_saved_history(
     origin: Option<url::Origin>,
-    state: Option<protocol::BigBuffer>,
+    state: Option<protocol::BoundedHistoryState>,
     blobs: Option<crate::storage_partition::ResolvedBlobs>,
     manual_scroll_restoration: bool,
 ) -> Option<OriginBound<SavedHistoryState>> {
@@ -111,7 +128,12 @@ impl FrameNavigationEntry {
 
     /// Returns the serialized `history.state` iff it was authored by `origin`.
     pub fn state_for(&self, origin: &url::Origin) -> Option<&protocol::BigBuffer> {
-        self.saved.as_ref()?.as_for_origin(origin)?.state.as_ref()
+        self.saved
+            .as_ref()?
+            .as_for_origin(origin)?
+            .state
+            .as_ref()
+            .map(protocol::BoundedHistoryState::as_big_buffer)
     }
 
     /// Returns whether scroll restoration is `"manual"` for `origin`.
@@ -124,6 +146,10 @@ impl FrameNavigationEntry {
 
     pub(crate) fn saved_clone(&self) -> Option<OriginBound<SavedHistoryState>> {
         self.saved.clone()
+    }
+
+    fn saved_bytes(&self) -> usize {
+        self.saved.as_ref().map_or(0, OriginBound::accounted_bytes)
     }
 }
 
@@ -255,6 +281,12 @@ pub struct NavigationEntry<'a> {
 }
 
 impl<'a> NavigationEntry<'a> {
+    /// Monotonic unique identifier (Chromium's `NavigationEntry::GetUniqueID`),
+    /// stable even when older entries are pruned.
+    pub fn id(&self) -> u64 {
+        self.entry.id
+    }
+
     /// The main frame's URL.
     pub fn url(&self) -> &'a str {
         &self.root().url
@@ -531,7 +563,7 @@ impl NavigationController {
         (
             HistoryEntryParams {
                 state: None,
-                blobs: Vec::new(),
+                blobs: protocol::BoundedHistoryBlobs::new(),
                 manual_scroll_restoration: false,
                 index: count(index),
                 length: count(length),
@@ -721,15 +753,10 @@ impl NavigationController {
                 (current, len)
             }
             (_, current) => {
-                #[expect(
-                    clippy::arithmetic_side_effects,
-                    reason = "an index of the entries, a Vec's (at most isize::MAX), and one past it"
-                )]
-                let place = {
-                    let index = current.map_or(0, |current| current + 1);
-                    (index, index + 1)
-                };
-                place
+                let next_len = current
+                    .map_or(1, |current| current.saturating_add(2))
+                    .min(MAX_SESSION_HISTORY_ENTRIES);
+                (next_len.saturating_sub(1), next_len)
             }
         }
     }
@@ -946,7 +973,9 @@ impl NavigationController {
         replace: bool,
         state: Option<protocol::BigBuffer>,
     ) {
-        self.did_commit_same_document_with_blobs(tree, frame, url, replace, state, None);
+        let state =
+            state.map(|s| protocol::BoundedHistoryState::try_new(s).expect("test state fits"));
+        let _ = self.did_commit_same_document_with_blobs(tree, frame, url, replace, state, None);
     }
 
     /// Script opened `frame`'s document, which is at `url` now
@@ -987,11 +1016,11 @@ impl NavigationController {
         frame: FrameTreeNodeId,
         url: String,
         replace: bool,
-        state: Option<protocol::BigBuffer>,
+        state: Option<protocol::BoundedHistoryState>,
         state_blobs: Option<crate::storage_partition::ResolvedBlobs>,
-    ) {
+    ) -> usize {
         let Some(path) = path(tree, frame) else {
-            return;
+            return 0;
         };
         let origin = tree.origin(frame).cloned();
         let Some(current) = self.current else {
@@ -999,9 +1028,11 @@ impl NavigationController {
                 let entry = self.new_entry(url, 0, false, origin.clone());
                 let item = self.items.get_mut(&entry.root.item).expect("just made");
                 item.saved = build_saved_history(origin, state, state_blobs, false);
-                self.push(entry);
+                let evicted = self.push(entry);
+                self.enforce_state_budget();
+                return evicted;
             }
-            return;
+            return 0;
         };
         let base = &self.entries[current];
         let before = base
@@ -1020,14 +1051,17 @@ impl NavigationController {
                     item.origin = origin.clone();
                 }
                 item.saved = build_saved_history(origin, state, state_blobs, prev_manual);
-                return;
+                self.enforce_state_budget();
+                return 0;
             }
             None if replace => {
                 let item = self.new_item(url, 0, origin.clone());
                 let entry_item = self.items.get_mut(&item).expect("just made");
                 entry_item.saved = build_saved_history(origin, state, state_blobs, false);
                 self.entries[current].root.place(&path, item);
-                return self.sweep();
+                self.sweep();
+                self.enforce_state_budget();
+                return 0;
             }
             _ => {}
         }
@@ -1055,16 +1089,19 @@ impl NavigationController {
             },
         );
         if !root.place_keeping(&path, item, true) {
-            return self.sweep();
+            self.sweep();
+            return 0;
         }
         let id = self.entry_ids.get_next();
-        self.push(Entry {
+        let evicted = self.push(Entry {
             id,
             title,
             initial: false,
             root,
         });
         self.sweep();
+        self.enforce_state_budget();
+        evicted
     }
 
     /// The traversal `navigation_id` within `frame`'s document committed
@@ -1389,7 +1426,11 @@ impl NavigationController {
     }
 
     /// A new entry after the current one; the ones forward of it go.
-    fn push(&mut self, entry: Entry) {
+    /// If appending exceeds [`MAX_SESSION_HISTORY_ENTRIES`], the oldest entries
+    /// are pruned and pending `HistoryIndex` navigations shift accordingly
+    /// (dropping any whose target was evicted). Returns how many oldest entries
+    /// were pruned.
+    fn push(&mut self, entry: Entry) -> usize {
         #[expect(
             clippy::arithmetic_side_effects,
             reason = "the current entry's index, one of a Vec's: one past it fits"
@@ -1403,9 +1444,85 @@ impl NavigationController {
                 pending.kind = NavigationType::NewEntry;
             }
         }
-        let index = self.entries.len();
         self.entries.push(entry);
-        self.current = Some(index);
+        let evicted = self
+            .entries
+            .len()
+            .saturating_sub(MAX_SESSION_HISTORY_ENTRIES);
+        if evicted > 0 {
+            self.entries.drain(..evicted);
+            self.pending.retain(|_, pending| match &mut pending.kind {
+                NavigationType::HistoryIndex(index) => match index.checked_sub(evicted) {
+                    Some(shifted) => {
+                        *index = shifted;
+                        true
+                    }
+                    None => false,
+                },
+                _ => true,
+            });
+        }
+        self.current = Some(self.entries.len().saturating_sub(1));
+        evicted
+    }
+
+    /// Evicts `saved` history state (and any resolved blobs it retains) from
+    /// entries farthest from `current` (oldest first, never evicting items
+    /// referenced by `current`) until the tab's total saved state bytes fit
+    /// within [`MAX_TAB_HISTORY_STATE_BYTES`].
+    fn enforce_state_budget(&mut self) {
+        self.enforce_state_budget_to(MAX_TAB_HISTORY_STATE_BYTES);
+    }
+
+    fn enforce_state_budget_to(&mut self, limit: usize) {
+        let mut total: usize = self
+            .items
+            .values()
+            .fold(0usize, |acc, item| acc.saturating_add(item.saved_bytes()));
+        if total <= limit {
+            return;
+        }
+        let Some(current) = self.current else {
+            return;
+        };
+        let mut protected = HashSet::new();
+        if let Some(entry) = self.entries.get(current) {
+            entry.root.items(&mut protected);
+        }
+        let mut candidates: Vec<usize> = (0..self.entries.len())
+            .filter(|&idx| idx != current)
+            .collect();
+        candidates.sort_by(|&a, &b| {
+            b.abs_diff(current)
+                .cmp(&a.abs_diff(current))
+                .then_with(|| a.cmp(&b))
+        });
+        for idx in candidates {
+            if total <= limit {
+                break;
+            }
+            let mut entry_items = HashSet::new();
+            if let Some(entry) = self.entries.get(idx) {
+                entry.root.items(&mut entry_items);
+            }
+            let mut item_ids: Vec<u64> = entry_items
+                .into_iter()
+                .filter(|id| !protected.contains(id))
+                .collect();
+            item_ids.sort_unstable();
+            for item_id in item_ids {
+                if total <= limit {
+                    break;
+                }
+                if let Some(item) = self.items.get_mut(&item_id) {
+                    let bytes = item.saved_bytes();
+                    if bytes > 0 {
+                        item.saved = None;
+                        total = total.saturating_sub(bytes);
+                    }
+                }
+            }
+        }
     }
 
     /// Drops the items no entry has a place for any more (an entry gone,
@@ -1677,7 +1794,12 @@ mod tests {
         };
         assert_eq!(
             params(NavigationType::Reload),
-            (Some(vec![2].into()), true, 1, 2)
+            (
+                Some(protocol::BoundedHistoryState::try_new(vec![2]).unwrap()),
+                true,
+                1,
+                2
+            )
         );
         assert_eq!(params(NavigationType::HistoryIndex(0)), (None, true, 0, 2));
         assert_eq!(params(NavigationType::NewEntry), (None, false, 2, 3));
@@ -2576,7 +2698,7 @@ mod tests {
         assert!(saved.as_for_origin(&origin_b).is_none());
         assert_eq!(
             saved.as_for_origin(&origin_a).and_then(|s| s.state.clone()),
-            Some(vec![10].into())
+            Some(protocol::BoundedHistoryState::try_new(vec![10]).unwrap())
         );
 
         // Entry 0 redirects cross-origin to Site B on back traversal.
@@ -2676,5 +2798,209 @@ mod tests {
         assert_eq!(err_entry.origin(), Some(&opaque));
         assert_eq!(err_entry.state_for(&origin_a), None);
         assert_eq!(err_entry.state_for(&opaque), None);
+    }
+
+    #[test]
+    fn session_history_prunes_oldest_entries_at_50_shifts_pending_and_keeps_stable_ids() {
+        let mut tree = new_tree();
+        let root = tree.root();
+        let origin = url::Url::parse("https://a.test/").unwrap().origin();
+        let mut controller = NavigationController::default();
+
+        for i in 1..=MAX_SESSION_HISTORY_ENTRIES {
+            let nav_id = u64::try_from(i).unwrap();
+            commit_origin(
+                &mut controller,
+                &mut tree,
+                root,
+                nav_id,
+                NavigationType::NewEntry,
+                &format!("https://a.test/p{i}"),
+                origin.clone(),
+            );
+        }
+        assert_eq!(controller.entry_count(), MAX_SESSION_HISTORY_ENTRIES);
+        assert_eq!(
+            controller.current_index(),
+            Some(MAX_SESSION_HISTORY_ENTRIES - 1)
+        );
+        // `place` at capacity predicts the pruned position (49, 50), not (50, 51).
+        assert_eq!(
+            controller.place(NavigationType::NewEntry),
+            (MAX_SESSION_HISTORY_ENTRIES - 1, MAX_SESSION_HISTORY_ENTRIES)
+        );
+
+        let id_0 = controller.entry(0).unwrap().id();
+        let id_1 = controller.entry(1).unwrap().id();
+        let id_10 = controller.entry(10).unwrap().id();
+        assert!(id_0 < id_1 && id_1 < id_10);
+
+        // Two pending history traversals: one to entry 0 (will be evicted), one to entry 10 (will shift to 9).
+        controller.did_start(1000, root, NavigationType::HistoryIndex(0));
+        controller.did_start(1001, root, NavigationType::HistoryIndex(10));
+
+        // Same-document push at 50 entries prunes entry 0, shifts pending, and sweeps entry 0's item.
+        let evicted = controller.did_commit_same_document_with_blobs(
+            &tree,
+            root,
+            "https://a.test/p50#pushed".into(),
+            false,
+            None,
+            None,
+        );
+        assert_eq!(evicted, 1);
+        assert_eq!(controller.entry_count(), MAX_SESSION_HISTORY_ENTRIES);
+        assert_eq!(
+            controller.current_index(),
+            Some(MAX_SESSION_HISTORY_ENTRIES - 1)
+        );
+        assert_eq!(controller.entry(0).unwrap().id(), id_1);
+        assert_eq!(controller.entry(0).unwrap().url(), "https://a.test/p2");
+        assert_eq!(controller.entry(9).unwrap().id(), id_10);
+        assert_eq!(controller.items.len(), MAX_SESSION_HISTORY_ENTRIES);
+
+        // Pending traversal to evicted index 0 was cancelled; pending traversal to index 10 shifted to 9.
+        assert_eq!(controller.commit_place(1000), None);
+        assert_eq!(controller.did_fail_same_document(1000), None);
+        assert_eq!(
+            controller.commit_place(1001),
+            Some((9, u32::try_from(MAX_SESSION_HISTORY_ENTRIES).unwrap()))
+        );
+        assert_eq!(controller.did_fail_same_document(1001), Some((root, 9)));
+    }
+
+    #[test]
+    fn tab_history_state_budget_evicts_farthest_first_and_protects_current() {
+        let mut tree = new_tree();
+        let root = tree.root();
+        let origin = url::Url::parse("https://a.test/").unwrap().origin();
+        let mut controller = NavigationController::default();
+
+        commit_origin(
+            &mut controller,
+            &mut tree,
+            root,
+            1,
+            NavigationType::NewEntry,
+            "https://a.test/0",
+            origin.clone(),
+        );
+
+        let chunk = protocol::MAX_HISTORY_STATE_BYTES; // 16 MiB
+        let mk_state = |tag: u8, len: usize| {
+            let mut buf = vec![tag; len];
+            if let Some(first) = buf.first_mut() {
+                *first = tag;
+            }
+            Some(protocol::BoundedHistoryState::try_new(buf).unwrap())
+        };
+
+        // 4 entries * 16 MiB = exactly 64 MiB (MAX_TAB_HISTORY_STATE_BYTES): none evicted.
+        controller.did_commit_same_document_with_blobs(
+            &tree,
+            root,
+            "https://a.test/0".into(),
+            true,
+            mk_state(0, chunk),
+            None,
+        );
+        for i in 1u8..=3 {
+            controller.did_commit_same_document_with_blobs(
+                &tree,
+                root,
+                format!("https://a.test/{i}"),
+                false,
+                mk_state(i, chunk),
+                None,
+            );
+        }
+        for i in 0..4 {
+            assert!(
+                controller
+                    .entry(i)
+                    .unwrap()
+                    .root()
+                    .state_for(&origin)
+                    .is_some(),
+                "entry {i} must remain within exact 64 MiB budget"
+            );
+        }
+
+        // Adding a 5th entry with 1 byte pushes total to 64 MiB + 1 -> evicts entry 0 (farthest/oldest).
+        controller.did_commit_same_document_with_blobs(
+            &tree,
+            root,
+            "https://a.test/4".into(),
+            false,
+            mk_state(4, 1),
+            None,
+        );
+        assert_eq!(controller.entry(0).unwrap().root().state_for(&origin), None);
+        for i in 1..=4 {
+            assert!(
+                controller
+                    .entry(i)
+                    .unwrap()
+                    .root()
+                    .state_for(&origin)
+                    .is_some(),
+                "entry {i} must stay after evicting entry 0"
+            );
+        }
+
+        // Navigate back to middle (index 2, entries 0..=4) and test tie-breaking + current protection:
+        // entries 0 and 4 are both distance 2 from current=2 -> oldest (0) evicted before 4,
+        // and current (2) is never evicted even if its own state is large.
+        controller.did_commit_same_document_with_blobs(
+            &tree,
+            root,
+            "https://a.test/4".into(),
+            true,
+            mk_state(4, chunk),
+            None,
+        );
+        // Entry 1 (16 MiB), 2 (16 MiB), 3 (16 MiB), 4 (16 MiB) = 64 MiB; go back to entry 2.
+        controller.go_to_entry_in_place(2);
+        // Give entry 0 some state via enforce_state_budget_to with a tight limit:
+        // distances from current=2: 0 (dist 2), 4 (dist 2), 1 (dist 1), 3 (dist 1).
+        // Put 10 bytes on entry 0, then enforce limit = 32 MiB:
+        // 0 (10 B) + 1 (16 MiB) + 2 (16 MiB) + 3 (16 MiB) + 4 (16 MiB) = 64 MiB + 10 B.
+        // Eviction order: 0 (dist 2, oldest) -> 4 (dist 2, newer) -> 1 (dist 1, oldest) -> total 32 MiB <= 32 MiB!
+        // Entries 2 (current) and 3 remain!
+        let item0 = controller.entry(0).unwrap().root().item;
+        controller.items.get_mut(&item0).unwrap().saved =
+            build_saved_history(Some(origin.clone()), mk_state(9, 10), None, false);
+        controller.enforce_state_budget_to(2 * chunk);
+        assert_eq!(controller.entry(0).unwrap().root().state_for(&origin), None);
+        assert_eq!(controller.entry(4).unwrap().root().state_for(&origin), None);
+        assert_eq!(controller.entry(1).unwrap().root().state_for(&origin), None);
+        assert!(
+            controller
+                .entry(2)
+                .unwrap()
+                .root()
+                .state_for(&origin)
+                .is_some()
+        );
+        assert!(
+            controller
+                .entry(3)
+                .unwrap()
+                .root()
+                .state_for(&origin)
+                .is_some()
+        );
+
+        // Even with limit = 0, current entry (2) is never evicted.
+        controller.enforce_state_budget_to(0);
+        assert_eq!(controller.entry(3).unwrap().root().state_for(&origin), None);
+        assert!(
+            controller
+                .entry(2)
+                .unwrap()
+                .root()
+                .state_for(&origin)
+                .is_some()
+        );
     }
 }

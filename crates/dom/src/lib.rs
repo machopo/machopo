@@ -222,7 +222,11 @@ pub use frame::{
 pub use frame_tree::Frame;
 pub use geolocation::{GeoRequest, Geolocation, GeolocationPositionError, GeolocationStep};
 pub use headers::{Headers, HeadersGuard};
-pub use history::{HashChangeEventData, History, PopStateEventData, SessionHistory};
+pub use history::{
+    HISTORY_STATE_RATE_LIMIT, HISTORY_STATE_RATE_WINDOW, HashChangeEventData, History,
+    HistoryRateLimitDecision, HistoryRateLimiter, MAX_SESSION_HISTORY_ENTRIES, PopStateEventData,
+    SessionHistory,
+};
 pub use idle::{IdleCallback, IdleDeadline};
 pub use ids::{WindowNamed, id_table_changes_for_testing, id_walks};
 pub use image::{

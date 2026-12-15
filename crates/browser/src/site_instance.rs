@@ -1203,7 +1203,7 @@ mod tests {
         let node = FrameTreeNodeId::new();
         let instance = hosts.add(BrowsingInstanceId::new(), host, ROOT_A, tab, node);
 
-        let title = RendererHostMsg::UpdateTitle("t".into());
+        let title = RendererHostMsg::UpdateTitle(protocol::BoundedTitle::try_new("t").unwrap());
         assert_eq!(
             hosts.route(renderer, Some(ROOT_A), &title),
             Route::LocalRoot {
@@ -1284,7 +1284,7 @@ mod tests {
         // Duplicate active local root is rejected.
         assert!(hosts.share(&first, ROOT_B, tab_b, node_b).is_none());
 
-        let title = RendererHostMsg::UpdateTitle("t".into());
+        let title = RendererHostMsg::UpdateTitle(protocol::BoundedTitle::try_new("t").unwrap());
         assert_eq!(
             hosts.route(renderer, Some(ROOT_A), &title),
             Route::LocalRoot {
@@ -1395,7 +1395,7 @@ mod tests {
             hosts.route(
                 renderer,
                 Some(ROOT_B),
-                &RendererHostMsg::UpdateTitle("sub".into())
+                &RendererHostMsg::UpdateTitle(protocol::BoundedTitle::try_new("sub").unwrap()),
             ),
             Route::LocalRoot {
                 tab,
@@ -1745,7 +1745,11 @@ mod tests {
         let mut hosts = RenderProcessHosts::new();
         let bad_id = hosts.add_worker_host(detached());
         assert_eq!(
-            hosts.route(bad_id, None, &RendererHostMsg::UpdateTitle("bad".into())),
+            hosts.route(
+                bad_id,
+                None,
+                &RendererHostMsg::UpdateTitle(protocol::BoundedTitle::try_new("bad").unwrap()),
+            ),
             Route::Bad(Vec::new(), BadMessageReason::UnknownLocalRoot)
         );
         assert!(hosts.kill_renderer(bad_id, BadMessageReason::UnknownLocalRoot));

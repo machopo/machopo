@@ -3785,9 +3785,8 @@ impl AutomationSession {
                 let controller = contents.controller();
                 let entries = controller
                     .entries()
-                    .enumerate()
-                    .map(|(index, entry)| NavigationEntry {
-                        id: index as u64,
+                    .map(|entry| NavigationEntry {
+                        id: entry.id(),
                         url: entry.url().to_owned(),
                         user_typed_url: entry.url().to_owned(),
                         title: entry.title().to_owned(),
@@ -3804,9 +3803,9 @@ impl AutomationSession {
                 let contents = view.contents(tab).ok_or_else(no_target)?;
                 let controller = contents.controller();
                 let current = controller.current_index();
-                let entry = usize::try_from(params.entry_id)
-                    .ok()
-                    .filter(|index| *index < controller.entry_count());
+                let entry = controller
+                    .entries()
+                    .position(|entry| entry.id() == params.entry_id);
                 let (Some(current), Some(entry)) = (current, entry) else {
                     return Err(Error::new(SERVER_ERROR, "No entry with passed id"));
                 };

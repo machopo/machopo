@@ -21,6 +21,9 @@ use crate::interfaces::{HashChangeEventInit, PopStateEventInit};
 use crate::typed::{ArgType, DomStr, Front, FrontTypes, OpFront, RetType, ScriptHost};
 use crate::{ApiCx, ApiError, DomException, ExceptionName, dispatch};
 
+const _: () =
+    assert!(dom::MAX_SESSION_HISTORY_ENTRIES as usize == protocol::MAX_SESSION_HISTORY_ENTRIES);
+
 /// Whether `document` is fully active: its window's, in its browsing
 /// context still.
 pub(crate) fn is_fully_active<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> bool {
@@ -484,6 +487,18 @@ fn push_or_replace<'gc>(
     replace: bool,
 ) -> Result<(), ApiError> {
     let document = fully_active_document(cx, this)?;
+    if data.bytes.len() > protocol::MAX_HISTORY_STATE_BYTES {
+        return Err(ApiError::Dom(DomException {
+            name: ExceptionName::DataClone,
+            message: "history state serialized size exceeds the 16 MiB limit".into(),
+        }));
+    }
+    if data.blobs.len() > protocol::MAX_HISTORY_STATE_BLOBS {
+        return Err(ApiError::Dom(DomException {
+            name: ExceptionName::DataClone,
+            message: "history state references too many Blob/File entries".into(),
+        }));
+    }
     let current = document_url(cx, document)
         .unwrap_or_else(|| Url::parse("about:blank").expect("about:blank parses"));
     let security = |message: String| {
@@ -509,6 +524,22 @@ fn push_or_replace<'gc>(
             Err(_) => return Err(security(format!("'{url}' is not a valid URL"))),
         },
     };
+    match cx.record_history_state_update(this) {
+        dom::HistoryRateLimitDecision::Allow => {}
+        dom::HistoryRateLimitDecision::BlockAndWarn => {
+            cx.add_console_note_at_script(dom::ConsoleNote {
+                document: Some(cx.node_id(document)),
+                source: dom::ConsoleSource::Other,
+                level: dom::ConsoleLevel::Warning,
+                text: "Throttling history state changes to prevent the browser from hanging."
+                    .to_owned(),
+                url: current.as_str().to_owned(),
+                line: None,
+            });
+            return Ok(());
+        }
+        dom::HistoryRateLimitDecision::BlockSilent => return Ok(()),
+    }
     cx.set_document_url(document, new_url.as_str());
     cx.set_history_state(this, Some(data.clone()));
     let replace = replace || cx.is_initial_about_blank(document);

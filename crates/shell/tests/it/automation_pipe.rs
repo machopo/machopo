@@ -4881,3 +4881,92 @@ btn.addEventListener('click', () => { btn.requestFullscreen(); });
 
     assert!(browser.end().success());
 }
+
+/// CDP `Page.getNavigationHistory` returns stable monotonic `Entry.id` values
+/// and `Page.navigateToHistoryEntry` resolves them by ID even after older
+/// entries are pruned past the 50-entry session history cap.
+#[test]
+fn cdp_navigation_history_entry_ids_stay_stable_after_pruning() {
+    let server = server(&[(
+        "/start",
+        Route::ok(
+            "text/html",
+            "<!DOCTYPE html><script>\
+             for (let i = 0; i < 60; i++) history.pushState(i, '', '?n=' + i);\
+             window.pushMore = () => { for (let i = 60; i < 63; i++) history.pushState(i, '', '?n=' + i); };\
+             </script>",
+        ),
+    )]);
+    let mut browser = Browser::start();
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/start"));
+
+    let history = browser
+        .call(Some(&session), "Page.getNavigationHistory", json!({}))
+        .unwrap();
+    let entries = history["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 50);
+    assert_eq!(history["currentIndex"], 49);
+    // Entry 0..=10 were pruned (/start + n=0..=9), so oldest surviving is ?n=10 with id > 10.
+    let oldest_id = entries[0]["id"].as_u64().unwrap();
+    let target_id = entries[5]["id"].as_u64().unwrap();
+    let target_url = entries[5]["url"].as_str().unwrap().to_owned();
+    assert!(
+        oldest_id > 10,
+        "expected pruned stable id > 10, got {oldest_id}"
+    );
+    assert_eq!(entries[0]["url"], server.url("/start?n=10"));
+    assert_eq!(target_url, server.url("/start?n=15"));
+
+    // Push 3 more entries: oldest_id is evicted, target_id shifts from index 5 to index 2.
+    browser
+        .call(
+            Some(&session),
+            "Runtime.evaluate",
+            json!({ "expression": "window.pushMore(); location.search" }),
+        )
+        .unwrap();
+    browser.wait_for(|event| match &event.event {
+        EventKind::NavigatedWithinDocument { url, .. } if *url == server.url("/start?n=62") => {
+            Some(())
+        }
+        _ => None,
+    });
+
+    let after = browser
+        .call(Some(&session), "Page.getNavigationHistory", json!({}))
+        .unwrap();
+    let after_entries = after["entries"].as_array().unwrap();
+    assert_eq!(after_entries.len(), 50);
+    assert_eq!(after_entries[2]["id"].as_u64(), Some(target_id));
+    assert_eq!(after_entries[2]["url"], target_url);
+
+    // Navigating to the evicted entry ID fails cleanly.
+    let evicted_err = browser
+        .call(
+            Some(&session),
+            "Page.navigateToHistoryEntry",
+            json!({ "entryId": oldest_id }),
+        )
+        .unwrap_err();
+    assert_eq!(evicted_err.message, "No entry with passed id");
+
+    // Navigating to target_id lands on ?n=15 despite its shifted index.
+    browser
+        .call(
+            Some(&session),
+            "Page.navigateToHistoryEntry",
+            json!({ "entryId": target_id }),
+        )
+        .unwrap();
+    let landed = browser.wait_for(|event| match &event.event {
+        EventKind::NavigatedWithinDocument {
+            url,
+            navigation_type,
+            ..
+        } => Some((url.clone(), navigation_type.clone())),
+        _ => None,
+    });
+    assert_eq!(landed, (target_url, "other".into()));
+    assert!(browser.end().success());
+}

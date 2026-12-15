@@ -195,7 +195,7 @@ fn a_traversal_the_renderer_fails_loads_its_entry() {
         url: protocol::BoundedUrl::try_new(pushed.clone()).unwrap(),
         replace: false,
         state: None,
-        blobs: Vec::new(),
+        blobs: protocol::BoundedHistoryBlobs::new(),
         resolved_blobs_token: None,
         navigation_id: None,
     });
@@ -222,7 +222,7 @@ fn a_traversal_the_renderer_fails_loads_its_entry() {
         url: protocol::BoundedUrl::try_new(page.clone()).unwrap(),
         replace: false,
         state: None,
-        blobs: Vec::new(),
+        blobs: protocol::BoundedHistoryBlobs::new(),
         resolved_blobs_token: None,
         navigation_id: Some(navigation_id + 1000),
     });

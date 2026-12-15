@@ -5078,7 +5078,7 @@ mod tests {
                 length: 1,
                 entries_heard: 0,
                 state: None,
-                blobs: Vec::new(),
+                blobs: protocol::BoundedHistoryBlobs::new(),
                 manual_scroll_restoration: false,
             },
             navigation_start: ipc::TimeTicks::now(),

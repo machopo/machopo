@@ -1251,8 +1251,11 @@ fn run_deferred(engine: &mut dyn ScriptEngine, frame: FrameId) -> bool {
 }
 
 /// The title of `loader`'s document (`document_title`) told to `client`
-/// if it isn't the one told last: read again only once the tree changed
-/// since (its first is told, whatever it is).
+/// if its truncated value (`protocol::MAX_TITLE_UTF16_UNITS` UTF-16 code
+/// units) isn't the one told last: read again only once the tree changed
+/// since (its first is told, whatever it is). Truncating before dedup
+/// avoids resending IPCs when script mutates characters past the cap while
+/// keeping `document.title` intact in the DOM.
 pub fn tell_title(dom: &Dom, loader: &mut DocumentLoader, client: &mut dyn crate::FrameClient) {
     let version = dom.read(|cx| cx.tree_version());
     if loader.told_title.is_some() && version == loader.title_version {
@@ -1260,10 +1263,12 @@ pub fn tell_title(dom: &Dom, loader: &mut DocumentLoader, client: &mut dyn crate
     }
     loader.title_version = version;
     let document = &loader.document;
-    let title = dom.read(|cx| crate::document_title(&crate::ApiCx::new(cx), document.get(cx.gc)));
-    if loader.told_title.as_deref() != Some(title.as_str()) {
-        client.title_changed(&title);
-        loader.told_title = Some(title);
+    let full_title =
+        dom.read(|cx| crate::document_title(&crate::ApiCx::new(cx), document.get(cx.gc)));
+    let title = protocol::truncate_utf16_units(&full_title, protocol::MAX_TITLE_UTF16_UNITS);
+    if loader.told_title.as_deref() != Some(title) {
+        client.title_changed(title);
+        loader.told_title = Some(title.to_owned());
     }
 }
 

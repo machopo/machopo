@@ -1205,7 +1205,7 @@ pub(crate) fn next_commit(
             } => committed = Some((navigation_id, url)),
             RendererHostMsg::UpdateTitle(title) => {
                 let (id, url) = committed.expect("commit before title");
-                return (id, String::from(url), title);
+                return (id, String::from(url), title.into_inner());
             }
             _ => {}
         }
@@ -1412,7 +1412,7 @@ onload = () => {
             titles.push(if title.len() > 100 {
                 format!("{} x", title.len())
             } else {
-                title
+                title.into_inner()
             });
         }
     }
@@ -1425,7 +1425,7 @@ onload = () => {
         _ => None,
     })
     .collect();
-    assert_eq!(titles, ["First", "Second", "Third", "5000 x", ""]);
+    assert_eq!(titles, ["First", "Second", "Third", "4096 x", ""]);
     assert!(late.is_empty(), "{late:?}");
     assert_eq!(
         long.map(|title| title.chars().count()),
@@ -1508,7 +1508,7 @@ fn the_title_goes_before_devtools_hears_the_load() {
             _ => {}
         }
     }
-    assert_eq!(titles.last().map(String::as_str), Some("One"), "{titles:?}");
+    assert_eq!(titles.last().map(|t| t.as_str()), Some("One"), "{titles:?}");
     web_contents.shutdown();
 }
 
@@ -4092,7 +4092,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             }
             titles.iter().any(|title| title.parse::<u32>().is_ok())
         });
-        assert_eq!(titles.last().map(String::as_str), Some("1"), "{titles:?}");
+        assert_eq!(titles.last().map(|t| t.as_str()), Some("1"), "{titles:?}");
         web_contents.shutdown();
     }
 
@@ -6388,7 +6388,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 url: protocol::BoundedUrl::try_new("about:blank#x").unwrap(),
                 replace: false,
                 state: None,
-                blobs: Vec::new(),
+                blobs: protocol::BoundedHistoryBlobs::new(),
                 resolved_blobs_token: None,
                 navigation_id: None,
             },
@@ -6397,7 +6397,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 url: protocol::BoundedUrl::try_new("https://elsewhere.test/").unwrap(),
                 replace: false,
                 state: None,
-                blobs: Vec::new(),
+                blobs: protocol::BoundedHistoryBlobs::new(),
                 resolved_blobs_token: None,
                 navigation_id: None,
             },
@@ -9013,7 +9013,7 @@ mod body {
             }
         };
         web_contents.shutdown();
-        title
+        title.into_inner()
     }
 
     #[test]
@@ -9099,7 +9099,7 @@ mod body {
             }
         };
         web_contents.shutdown();
-        title
+        title.into_inner()
     }
 
     /// A child frame's too.
@@ -9158,7 +9158,7 @@ mod body {
             }
         };
         web_contents.shutdown();
-        title
+        title.into_inner()
     }
 
     /// A page whose first script, then `tail`, logs what runs: a timer it
@@ -9358,7 +9358,7 @@ document.addEventListener('readystatechange', () => {
             }
         };
         web_contents.shutdown();
-        title
+        title.into_inner()
     }
 
     /// A body that stops short with an error after its head keeps what
@@ -10089,7 +10089,7 @@ fn oversized_url_limits_across_browser_and_same_document() {
         url: protocol::blocked_url(),
         replace: false,
         state: None,
-        blobs: Vec::new(),
+        blobs: protocol::BoundedHistoryBlobs::new(),
         resolved_blobs_token: None,
         navigation_id: None,
     });
@@ -10099,5 +10099,113 @@ fn oversized_url_limits_across_browser_and_same_document() {
         Some(protocol::BLOCKED_URL)
     );
 
+    web_contents.shutdown();
+}
+
+/// Renderer truncates `document.title` to 4,096 UTF-16 code units (without
+/// splitting a surrogate pair) BEFORE deduplicating against the previously
+/// sent title, while keeping the full title readable in the DOM.
+#[test]
+fn document_title_truncates_utf16_before_dedup_and_preserves_dom_getter() {
+    let page = r#"<!DOCTYPE html>
+<script>
+const prefix = 'a'.repeat(4095);
+// 4095 ASCII + 1 non-BMP emoji (2 UTF-16 units) = 4097 UTF-16 units -> truncates to 4095 'a's.
+document.title = prefix + '\u{1F600}' + 'first';
+onload = () => {
+  // Mutating characters past the 4096 UTF-16 cap must not resend UpdateTitle,
+  // while DOM `document.title` still observes the full updated string.
+  setTimeout(() => {
+    document.title = prefix + '\u{1F600}' + 'second-longer';
+    const observed = document.title.length;
+    setTimeout(() => {
+      document.title = 'done:' + observed;
+    }, 50);
+  }, 50);
+};
+</script>"#;
+    let server = server(&[("/", Route::ok("text/html", page))]);
+    let (mut web_contents, host_rx) = tab();
+    web_contents.navigate(server.url("/"));
+    let mut received = Vec::new();
+    loop {
+        let msg = next_message(&mut web_contents, &host_rx, TIMEOUT).expect("renderer answers");
+        web_contents.on_renderer_message(&msg);
+        if let RendererHostMsg::UpdateTitle(title) = msg {
+            let done = title.starts_with("done:");
+            received.push(title.into_inner());
+            if done {
+                break;
+            }
+        }
+    }
+    assert!(!web_contents.is_crashed());
+    // Exactly two non-empty titles: the truncated 4,095-'a' prefix (sent ONCE,
+    // NOT resent when the tail changed) and the final sentinel carrying the
+    // full DOM length (4095 + 2 + 13 = 4110).
+    let non_empty: Vec<&str> = received
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(
+        non_empty.len(),
+        2,
+        "unexpected UpdateTitle list: {non_empty:?}"
+    );
+    assert_eq!(non_empty[0].len(), 4095);
+    assert!(non_empty[0].bytes().all(|b| b == b'a'));
+    assert_eq!(non_empty[1], "done:4110");
+    web_contents.shutdown();
+}
+
+/// Cross-document navigation resets the per-document `pushState`/`replaceState`
+/// rate limiter, and pruning at 50 entries synchronizes `SetHistoryOffsetAndLength`
+/// back to the renderer.
+#[test]
+fn session_history_pruning_syncs_and_cross_document_navigation_resets_rate_limit() {
+    let page1 = r#"<!DOCTYPE html>
+<script>
+for (let i = 0; i < 210; i++) history.pushState(i, '', '?p1=' + i);
+document.title = `p1:${history.length}:${location.search}`;
+</script>"#;
+    let page2 = r#"<!DOCTYPE html>
+<script>
+history.pushState('fresh', '', '?p2=ok');
+document.title = `p2:${history.length}:${location.search}:${history.state}`;
+</script>"#;
+    let server = server(&[
+        ("/p1", Route::ok("text/html", page1)),
+        ("/p2", Route::ok("text/html", page2)),
+    ]);
+    let (mut web_contents, host_rx) = tab();
+    let wait_title = |web_contents: &mut TestTab, prefix: &str| loop {
+        let msg = next_message(web_contents, &host_rx, TIMEOUT).expect("renderer answers");
+        web_contents.on_renderer_message(&msg);
+        if let RendererHostMsg::UpdateTitle(t) = msg
+            && t.starts_with(prefix)
+        {
+            return t.into_inner();
+        }
+    };
+    web_contents.navigate(server.url("/p1"));
+    let t1 = wait_title(&mut web_contents, "p1:");
+    assert_eq!(t1, "p1:50:?p1=199");
+    assert_eq!(
+        web_contents.controller().entry_count(),
+        browser::MAX_SESSION_HISTORY_ENTRIES
+    );
+    assert_eq!(
+        web_contents.controller().current_index(),
+        Some(browser::MAX_SESSION_HISTORY_ENTRIES - 1)
+    );
+
+    web_contents.navigate(server.url("/p2"));
+    let t2 = wait_title(&mut web_contents, "p2:");
+    assert_eq!(t2, "p2:50:?p2=ok:fresh");
+    assert_eq!(
+        web_contents.controller().entry_count(),
+        browser::MAX_SESSION_HISTORY_ENTRIES
+    );
     web_contents.shutdown();
 }
