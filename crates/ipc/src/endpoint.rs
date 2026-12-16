@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use base::AtomicSequenceNumber;
+use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -33,9 +34,13 @@ pub use crate::core::channel::Wake;
 use crate::core::channel::{self, Gone, Receiver, SendError as ChannelError, Sender, Transport};
 use crate::core::control::{CONTROL_DESTINATION, Control};
 use crate::core::frame::{BadMessage, Message};
+use crate::core::getter::part;
 use crate::core::pipe::{Incoming, Outgoing, ReadReport};
 use crate::core::region::{Memory, Pool, Rings, Table, class_len};
-use crate::data_pipe::{self, Consumer, Read, ReadObserver, RingProducer, TryWriteError};
+use crate::data_pipe::{
+    self, Consumer, Read, ReadObserver, RingEnded, RingProducer, TryWriteError,
+};
+use crate::getter::{Getter, Pull, ReadError};
 use crate::shared_buffer::{self, Mapped, Owner, Relayed, Writer};
 
 /// What there is for an endpoint to do.
@@ -179,6 +184,15 @@ pub struct Config {
     /// The most bytes of free rings kept for the pipes to come: past it,
     /// a ring a pipe is done with is let go.
     pub ring_spare: usize,
+    /// The most bytes of the rings the getters the peer sent are pulled
+    /// through, free or a pipe's: the end that makes regions makes them,
+    /// and the peer writes them. Past it, a pull opens no pipe; at the
+    /// peer, a ring granted past it is a bad message.
+    pub pulled_ring_limit: usize,
+    /// The most bytes of free rings for pulls kept for the pulls to come:
+    /// past it, a ring a pull is done with is let go. Only for the end
+    /// that makes regions.
+    pub pulled_ring_spare: usize,
     /// The most bytes of regions this end makes for the peer to write
     /// into, asked for by either end. Only for the end that makes
     /// regions.
@@ -222,6 +236,20 @@ struct Out<P: Platform> {
     feeding: Vec<(u32, Consumer)>,
     /// The rings the pipes' bytes go in, each mapped by the peer to read.
     rings: Rings<Arc<P::Memory>>,
+    /// The rings the getters' bytes are pulled through: at the end that
+    /// makes regions, those it made for the peer to write and reads; at
+    /// the other, those it was granted, and writes.
+    pulled_rings: Rings<Arc<P::Memory>>,
+    /// The next pull's pipe, at the end that pulls.
+    next_pull: u32,
+    /// The pipes opened to pull through, for the IO thread to take: it
+    /// hears of their bytes.
+    pulls: Vec<(u32, Piped)>,
+    /// The bytes of the getters this end sent, by their numbers, kept for
+    /// the peer to pull till it lets them go.
+    getters: Vec<(u32, Bytes)>,
+    /// The next getter's number.
+    next_getter: u32,
     /// Regions asked for the peer to write into, for the IO thread to make
     /// (their mappings are its table's).
     to_grant: Vec<usize>,
@@ -402,6 +430,10 @@ struct Placing<'a, P: Platform> {
     /// The channel was found over while a pipe in it was opened: what the
     /// message's sender is told, not that the message was refused.
     gone: Option<Gone>,
+    getters: &'a mut Vec<(u32, Bytes)>,
+    next_getter: &'a mut u32,
+    /// The getters kept for this message, to let go if it isn't sent.
+    getters_kept: Vec<u32>,
 }
 
 /// Opens a pipe to the peer, fed from `source`, its bytes in a ring of
@@ -428,7 +460,7 @@ fn open_pipe<P: Platform>(
     let (ring, ring_len) = match rings.take(class) {
         Some(taken) => taken,
         None => {
-            make_ring(inner, rings, next_region, class)?;
+            make_ring(inner, rings, next_region, class, false)?;
             rings.take(class).ok_or(SendError::Refused)?
         }
     };
@@ -450,14 +482,16 @@ fn open_pipe<P: Platform>(
     Ok(pipe)
 }
 
-/// A ring of `len` bytes (a class) made, told to the peer, only to read,
-/// and free in `rings`. With `out`'s lock held: no message of another
-/// thread's is numbered between its making and its telling.
+/// A ring of `len` bytes (a class) made, told to the peer, and free in
+/// `rings`: for the peer only to read, or, `pulled`, to write the bytes
+/// of pulls into. With `out`'s lock held: no message of another thread's
+/// is numbered between its making and its telling.
 fn make_ring<P: Platform>(
     inner: &Inner<P>,
     rings: &mut Rings<Arc<P::Memory>>,
     next_region: &mut u32,
     len: usize,
+    pulled: bool,
 ) -> Result<(), SendError> {
     if !inner.config.may_attach || !rings.admits(len) {
         return Err(SendError::Refused);
@@ -467,13 +501,20 @@ fn make_ring<P: Platform>(
     let granted_len = u32::try_from(len).map_err(|_| SendError::Refused)?;
     let (memory, handle) = inner
         .platform()
-        .create(len, false)
+        .create(len, pulled)
         .ok_or(SendError::Refused)?;
     let _made = crate::trace::copy_span!("ipc::NewRing", len);
-    let granted = Control::Granted {
-        number,
-        len: granted_len,
-        writable: false,
+    let granted = if pulled {
+        Control::RingGranted {
+            number,
+            len: granted_len,
+        }
+    } else {
+        Control::Granted {
+            number,
+            len: granted_len,
+            writable: false,
+        }
     };
     // Told first: one the peer never heard of (the channel is over, or
     // won't take it) isn't kept, as nothing would let it go before the
@@ -702,6 +743,26 @@ impl<P: Platform> Place for Placing<'_, P> {
         self.handles.push(self.inner.platform().send_file(file)?);
         Some(index)
     }
+
+    fn getter(&mut self, bytes: Bytes) -> Option<u32> {
+        // The end that makes regions pulls: nobody pulls from it, as
+        // only it makes the rings to pull through.
+        if self.inner.config.may_attach {
+            return None;
+        }
+        let number = *self.next_getter;
+        // The last number there is names no getter: nothing is past it
+        // for the next to be.
+        *self.next_getter = number.checked_add(1)?;
+        self.getters.push((number, bytes));
+        self.getters_kept.push(number);
+        Some(number)
+    }
+
+    fn ungetter(&mut self, number: u32) {
+        self.getters_kept.retain(|kept| *kept != number);
+        self.getters.retain(|(kept, _)| *kept != number);
+    }
 }
 
 /// An endpoint's sending side, for any thread.
@@ -764,6 +825,8 @@ impl<P: Platform> Link<P> {
             scratch,
             lanes,
             relays,
+            getters,
+            next_getter,
             ..
         } = &mut *out;
         scratch.clear();
@@ -782,6 +845,9 @@ impl<P: Platform> Link<P> {
             relays,
             relayed: Vec::new(),
             gone: None,
+            getters,
+            next_getter,
+            getters_kept: Vec::new(),
         };
         // A pipe that couldn't be opened fails the encoding as anything
         // else does; the channel being over is told as it is.
@@ -801,6 +867,9 @@ impl<P: Platform> Link<P> {
             }
             for number in std::mem::take(&mut placing.relayed) {
                 placing.unrelay(number);
+            }
+            for number in std::mem::take(&mut placing.getters_kept) {
+                placing.ungetter(number);
             }
         }
         Ok(sent?)
@@ -891,6 +960,22 @@ impl<P: Platform> Link<P> {
         )
     }
 
+    /// The bytes of the rings the getters the peer sent are pulled
+    /// through (or, at the other end, this end's are), and how many of
+    /// them are free.
+    pub fn pulled_rings(&self) -> (usize, usize) {
+        let out = self.0.out();
+        (
+            out.pulled_rings.total(),
+            out.pulled_rings.free().map(|(_, len)| len).sum(),
+        )
+    }
+
+    /// How many getters this end sent that the peer hasn't let go of.
+    pub fn getters(&self) -> usize {
+        self.0.out().getters.len()
+    }
+
     /// The bytes of the regions of `lane` this end writes into, and how
     /// many of them are free.
     pub fn lane_regions(&self, lane: u32) -> (usize, usize) {
@@ -932,6 +1017,8 @@ struct Reporter<P: Platform> {
     inner: Arc<Inner<P>>,
     pipe: u32,
     report: ReadReport,
+    /// A pull's, whose ring is this end's.
+    pulled: bool,
 }
 
 impl<P: Platform> ReadObserver for Reporter<P> {
@@ -955,6 +1042,12 @@ impl<P: Platform> Drop for Reporter<P> {
         let _ = self
             .inner
             .control(&Control::PipeClosed { pipe: self.pipe }, Vec::new());
+        // Nothing reads a pull's ring now (the consumer said so before
+        // this goes): the IO thread lets it go, if the peer ended the
+        // pipe. After the close, so the peer hears of that first.
+        if self.pulled {
+            self.inner.sender.wake();
+        }
     }
 }
 
@@ -977,6 +1070,7 @@ pub struct Received<'a, P: Platform> {
     /// The handles that came with it, until its value takes them. Those
     /// it doesn't take go with it.
     handles: Vec<Option<P::Handle>>,
+    next_getter: &'a mut u32,
 }
 
 impl<P: Platform> Received<'_, P> {
@@ -999,6 +1093,7 @@ impl<P: Platform> Received<'_, P> {
                 lanes: self.lanes,
                 arrived: self.arrived,
                 handles: &mut self.handles,
+                next_getter: self.next_getter,
             },
         )
     }
@@ -1024,6 +1119,8 @@ struct Arriving<'a, P: Platform> {
     lanes: &'a Lanes<P>,
     arrived: &'a mut Vec<(u32, Consumer)>,
     handles: &'a mut [Option<P::Handle>],
+    /// The next getter the peer may send: one past the highest it sent.
+    next_getter: &'a mut u32,
 }
 
 impl<P: Platform> Resolve for Arriving<'_, P> {
@@ -1059,6 +1156,23 @@ impl<P: Platform> Resolve for Arriving<'_, P> {
             .file(handle)
             .ok_or(BadMessage::Rejected)
     }
+
+    fn getter(&mut self, number: u32, len: u64) -> Result<Getter, BadMessage> {
+        // Only the end that makes regions pulls: the rings are its.
+        if !self.inner.config.may_attach {
+            return Err(BadMessage::Rejected);
+        }
+        // Each is new: one named again would be let go twice, the second
+        // time while another clone of it may still pull.
+        if number < *self.next_getter {
+            return Err(BadMessage::GetterReused { getter: number });
+        }
+        *self.next_getter = number
+            .checked_add(1)
+            .ok_or(BadMessage::GetterReused { getter: number })?;
+        let from: Arc<dyn Pull> = self.inner.clone();
+        Ok(Getter::of_peer(from, number, len))
+    }
 }
 
 /// What the layer above does with a message.
@@ -1089,13 +1203,24 @@ pub struct Endpoint<P: Platform> {
     /// The bytes of the regions this end made for the peer to write
     /// into.
     granted: usize,
-    /// The pipes the peer writes, and where their bytes go.
-    incoming: Incoming<Piped>,
+    /// The pipes the peer writes.
+    reading: Reading,
     /// The reading ends of pipes the peer opened, until a message names
     /// them.
     arrived: Vec<(u32, Consumer)>,
     /// The lanes the peer writes in.
     lanes: Lanes<P>,
+    /// The next getter the peer may send: one past the highest it sent.
+    next_getter: u32,
+}
+
+/// The pipes the peer writes: the IO thread's.
+struct Reading {
+    /// Where their bytes go.
+    incoming: Incoming<Piped>,
+    /// The rings of pulls the peer ended whose readers may still read:
+    /// free again once they are gone too.
+    draining: Vec<(u32, RingEnded)>,
 }
 
 /// A lane the peer writes in, at the end that makes its regions.
@@ -1216,6 +1341,11 @@ pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<
             pipes: Outgoing::new(),
             feeding: Vec::new(),
             rings: Rings::new(config.ring_limit, config.ring_spare),
+            pulled_rings: Rings::new(config.pulled_ring_limit, config.pulled_ring_spare),
+            next_pull: 0,
+            pulls: Vec::new(),
+            getters: Vec::new(),
+            next_getter: 0,
             to_grant: Vec::new(),
             scratch: Vec::new(),
             lanes: Vec::new(),
@@ -1231,9 +1361,13 @@ pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<
         receiver,
         table: Table::new(),
         granted: 0,
-        incoming: Incoming::new(),
+        reading: Reading {
+            incoming: Incoming::new(),
+            draining: Vec::new(),
+        },
         arrived: Vec::new(),
         lanes: Lanes::new(),
+        next_getter: 0,
     };
     (Link(inner), endpoint)
 }
@@ -1279,6 +1413,7 @@ impl<P: Platform> Endpoint<P> {
         self.lane_ops();
         self.grant();
         self.grant_lanes();
+        self.drain_pulls();
         self.feed_pipes();
         self.inner.sender.flush();
         None
@@ -1296,14 +1431,27 @@ impl<P: Platform> Endpoint<P> {
         // again).
         out.pool = Pool::new(self.inner.config.region_limit);
         out.rings = Rings::new(self.inner.config.ring_limit, self.inner.config.ring_spare);
+        out.pulled_rings = Rings::new(
+            self.inner.config.pulled_ring_limit,
+            self.inner.config.pulled_ring_spare,
+        );
+        // The pipes the peer wrote end: their readers read what came,
+        // then the end (whoever reads a pull checks it has all of it).
+        out.pulls.clear();
+        self.reading = Reading {
+            incoming: Incoming::new(),
+            draining: Vec::new(),
+        };
         out.lanes.clear();
         out.lane_ops.clear();
         // What the peer was to read of other peers' regions it reads no
         // more: their writers are told they may write them again (not
         // with this end's lock held).
         let relays = std::mem::take(&mut out.relays);
+        let getters = std::mem::take(&mut out.getters);
         drop(out);
         drop(relays);
+        drop(getters);
         // And the regions the peer wrote for the peers of other channels
         // are theirs no more.
         self.lanes.withdraw(None);
@@ -1323,15 +1471,16 @@ impl<P: Platform> Endpoint<P> {
             inner,
             receiver,
             table,
-            incoming,
+            reading,
             arrived,
             lanes,
             granted,
+            next_getter,
             ..
         } = self;
         let gone = receiver.feed(bytes, handles.drain(..), |message| {
             if message.destination == CONTROL_DESTINATION {
-                return control(inner, table, incoming, arrived, lanes, granted, message);
+                return control(inner, table, reading, arrived, lanes, granted, message);
             }
             // Whether it may come with any is the core's to say: only from
             // a peer that may attach them.
@@ -1343,6 +1492,7 @@ impl<P: Platform> Endpoint<P> {
                 lanes,
                 arrived,
                 handles: message.handles.into_iter().map(Some).collect(),
+                next_getter,
             })
         });
         if gone.is_some() {
@@ -1490,6 +1640,25 @@ impl<P: Platform> Endpoint<P> {
         self.inner.control(&granted, vec![handle]).ok()
     }
 
+    /// The rings of pulls the peer ended whose readers went: free again.
+    /// After this turn's messages, so a pull ended in it whose reader went
+    /// before is free by the turn's end.
+    fn drain_pulls(&mut self) {
+        let Self { inner, reading, .. } = self;
+        if reading.draining.is_empty() {
+            return;
+        }
+        let mut out = None;
+        reading.draining.retain(|(ring, ended)| {
+            if !ended.is_closed() {
+                return true;
+            }
+            let out = out.get_or_insert_with(|| inner.out());
+            give_back_ring(inner, &mut out.pulled_rings, *ring);
+            false
+        });
+    }
+
     /// Writes what the pipes' sources have into their rings, as far as
     /// their readers have room, and tells each reader how much: once a
     /// pipe a turn.
@@ -1499,8 +1668,16 @@ impl<P: Platform> Endpoint<P> {
             pipes,
             feeding,
             rings,
+            pulled_rings,
             ..
         } = &mut *out;
+        // The end that makes regions writes its own rings; the other, the
+        // rings of the pulls its peer made.
+        let rings = if self.inner.config.may_attach {
+            rings
+        } else {
+            pulled_rings
+        };
         feeding.retain_mut(|(pipe, source)| {
             let pipe = *pipe;
             // A turn writes no more than the ring holds: no report comes
@@ -1746,7 +1923,7 @@ fn turn<P: Platform>(
 fn control<P: Platform>(
     inner: &Arc<Inner<P>>,
     table: &mut Table<Arc<P::Memory>>,
-    incoming: &mut Incoming<Piped>,
+    reading: &mut Reading,
     arrived: &mut Vec<(u32, Consumer)>,
     lanes: &mut Lanes<P>,
     granted: &mut usize,
@@ -1938,10 +2115,14 @@ fn control<P: Platform>(
             }
             // Whoever holds what a message brought in it keeps its
             // mapping till they are done.
-            table
-                .remove(number)
-                .map(drop)
-                .ok_or(BadMessage::UnknownRegion { number })
+            if let Some(memory) = table.remove(number) {
+                drop(memory);
+                return Ok(());
+            }
+            // Or a ring of pulls, which no pull has: the peer let it go
+            // after this end heard its reader close.
+            let ring = inner.out().pulled_rings.remove(number);
+            ring.map(drop).ok_or(BadMessage::UnknownRegion { number })
         }
         Control::Granted {
             number,
@@ -1984,6 +2165,7 @@ fn control<P: Platform>(
             // A ring is a pipe's till this end closes it: one an open pipe
             // has is the peer's mistake, unless that pipe's reader let it
             // go (the close is what let the peer use the ring again).
+            let incoming = &mut reading.incoming;
             let holder = incoming
                 .open_pipes()
                 .find(|(_, piped)| piped.ring == ring)
@@ -2000,11 +2182,14 @@ fn control<P: Platform>(
                 inner: inner.clone(),
                 pipe,
                 report: ReadReport::new(capacity),
+                pulled: false,
             }));
             arrived.push((pipe, consumer));
             Ok(())
         }
         Control::PipeData { pipe, count } => {
+            take_pulls(inner, &mut reading.incoming);
+            let incoming = &mut reading.incoming;
             let Some(piped) = incoming.get(pipe)? else {
                 return Ok(());
             };
@@ -2012,6 +2197,9 @@ fn control<P: Platform>(
             match piped.producer.wrote(count) {
                 Ok(()) => Ok(()),
                 Err(TryWriteError::Full) => Err(BadMessage::PipeOverrun { pipe }),
+                // A pull's reader went: kept for the peer's end, after
+                // which its ring, this end's, is another pull's.
+                Err(TryWriteError::Closed) if inner.config.may_attach => Ok(()),
                 // Its reader went: the close is on its way to the peer,
                 // which may give the ring to another pipe once it has it.
                 // Nothing more is read out of it for this one.
@@ -2023,10 +2211,32 @@ fn control<P: Platform>(
         }
         Control::PipeRead { pipe, count } => inner.out().pipes.peer_read(pipe, count),
         Control::PipeEnded { pipe } => {
-            incoming.ended(pipe)?;
+            take_pulls(inner, &mut reading.incoming);
+            let ended = reading.incoming.ended(pipe)?;
             // Ended with no message having named it (the one it was
             // opened for didn't go): nothing will take it.
             arrived.retain(|(number, _)| *number != pipe);
+            // A pull's ring is free once nothing reads it either: the
+            // peer writes no more there now. Given back at the end of the
+            // turn if nothing does (`drain_pulls`).
+            if inner.config.may_attach
+                && let Some(Piped { producer, ring }) = ended
+            {
+                reading.draining.push((ring, producer.end()));
+            }
+            Ok(())
+        }
+        Control::PipeClosed { pipe } if !inner.config.may_attach => {
+            // A pull's reader let it go. Its writer stops if it hasn't,
+            // and says so: the ring is the peer's to give another pull
+            // only once it knows nothing more is written there.
+            let mut out = inner.out();
+            let open = out.pipes.is_open(pipe);
+            let ring = out.pipes.peer_closed(pipe)?;
+            if open {
+                let _ = inner.control(&Control::PipeEnded { pipe }, Vec::new());
+            }
+            out.pulled_rings.give_back(ring);
             Ok(())
         }
         Control::PipeClosed { pipe } => {
@@ -2038,5 +2248,164 @@ fn control<P: Platform>(
             give_back_ring(inner, &mut out.rings, ring);
             Ok(())
         }
+        Control::RingGranted { number, len } => {
+            // As `Granted`: the end that makes the regions is handed none,
+            // as no handle comes from its peer.
+            let handle = message.handles.pop().ok_or(BadMessage::Rejected)?;
+            let len = usize::try_from(len).map_err(|_| BadMessage::Rejected)?;
+            let memory = inner
+                .platform()
+                .map(handle, len, true)
+                .ok_or(BadMessage::Rejected)?;
+            inner
+                .out()
+                .pulled_rings
+                .add(number, Arc::new(memory))
+                .map_err(|_| BadMessage::Rejected)
+        }
+        Control::GetterRead {
+            getter,
+            pipe,
+            ring,
+            offset,
+            len,
+        } => {
+            // Only the end that makes regions pulls.
+            if inner.config.may_attach {
+                return Err(BadMessage::Rejected);
+            }
+            let mut out = inner.out();
+            let Out {
+                getters,
+                pipes,
+                feeding,
+                pulled_rings,
+                ..
+            } = &mut *out;
+            let bytes = getters
+                .iter()
+                .find(|(number, _)| *number == getter)
+                .map(|(_, bytes)| bytes)
+                .ok_or(BadMessage::UnknownGetter { getter })?;
+            let total = u64::try_from(bytes.len()).map_err(|_| BadMessage::Rejected)?;
+            let end = part(total, offset, len).ok_or(BadMessage::Rejected)?;
+            // `part` proves `offset <= end <= total`, a `usize`.
+            let (Ok(start), Ok(end)) = (usize::try_from(offset), usize::try_from(end)) else {
+                return Err(BadMessage::Rejected);
+            };
+            let source = data_pipe::whole(bytes.slice(start..end));
+            if !pulled_rings.holds(ring) {
+                return Err(BadMessage::UnknownRegion { number: ring });
+            }
+            let ring_len = pulled_rings
+                .take_number(ring)
+                .ok_or(BadMessage::RingTaken { number: ring })?;
+            pipes.pulled(pipe, ring, ring_len)?;
+            // Written from the feeding that follows, as the pipes this
+            // end opens are.
+            feeding.push((pipe, source));
+            Ok(())
+        }
+        Control::GetterReleased { getter } => {
+            if inner.config.may_attach {
+                return Err(BadMessage::Rejected);
+            }
+            let mut out = inner.out();
+            let i = out
+                .getters
+                .iter()
+                .position(|(number, _)| *number == getter)
+                .ok_or(BadMessage::UnknownGetter { getter })?;
+            // A pull of it still being written has its bytes.
+            let gone = out.getters.swap_remove(i);
+            drop(out);
+            drop(gone);
+            Ok(())
+        }
+    }
+}
+
+/// The pipes this end opened to pull through since the IO thread last
+/// took them, now its to hear of: before the peer's message that names
+/// one is read, as the peer heard of each after it was put there.
+fn take_pulls<P: Platform>(inner: &Inner<P>, incoming: &mut Incoming<Piped>) {
+    if !inner.config.may_attach {
+        return;
+    }
+    let pulls = std::mem::take(&mut inner.out().pulls);
+    for (pipe, piped) in pulls {
+        // Numbered as they were put there, each past the last.
+        let opened = incoming.opened(pipe, piped);
+        debug_assert!(opened.is_ok(), "a pull numbered past the last");
+    }
+}
+
+/// The longest ring a pull is made in. A pull's bytes go through it as
+/// its reader reads them, and its reader says what it read each time it
+/// has read half: this keeps the writer a reader's report ahead, and a
+/// longer ring would hold memory for no faster a pull.
+const MAX_PULLED_RING_LEN: usize = 512 << 10;
+
+/// The end that makes regions pulls the getters the peer sent: each read
+/// is a pipe the peer writes into a ring of this end's.
+impl<P: Platform> Pull for Inner<P> {
+    fn pull(self: Arc<Self>, getter: u32, offset: u64, len: u64) -> Result<Consumer, ReadError> {
+        let mut guard = self.out();
+        let out = &mut *guard;
+        let want =
+            usize::try_from(len).map_or(MAX_PULLED_RING_LEN, |len| len.min(MAX_PULLED_RING_LEN));
+        let class = class_len(want).ok_or(ReadError::Refused)?;
+        let (ring, ring_len) = match out.pulled_rings.take(class) {
+            Some(taken) => taken,
+            None => {
+                make_ring(
+                    &self,
+                    &mut out.pulled_rings,
+                    &mut out.next_region,
+                    class,
+                    true,
+                )
+                .map_err(|_| ReadError::Refused)?;
+                out.pulled_rings.take(class).ok_or(ReadError::Refused)?
+            }
+        };
+        let memory = out.pulled_rings.memory(ring).cloned();
+        let capacity = u32::try_from(ring_len).ok();
+        let pipe = out.next_pull;
+        let after = pipe.checked_add(1);
+        let (Some(memory), Some(capacity), Some(after)) = (memory, capacity, after) else {
+            give_back_ring(&self, &mut out.pulled_rings, ring);
+            return Err(ReadError::Refused);
+        };
+        let read = Control::GetterRead {
+            getter,
+            pipe,
+            ring,
+            offset,
+            len,
+        };
+        // With the lock held: the ring was told of before, and the IO
+        // thread finds the pipe here when the peer's answer comes.
+        if self.control(&read, Vec::new()).is_err() {
+            give_back_ring(&self, &mut out.pulled_rings, ring);
+            return Err(ReadError::Refused);
+        }
+        out.next_pull = after;
+        let (producer, mut consumer) = data_pipe::ring(memory);
+        out.pulls.push((pipe, Piped { producer, ring }));
+        drop(guard);
+        consumer.observe(Box::new(Reporter {
+            inner: self,
+            pipe,
+            report: ReadReport::new(capacity),
+            pulled: true,
+        }));
+        consumer.set_expected_len(len);
+        Ok(consumer)
+    }
+
+    fn release(&self, getter: u32) {
+        // To a channel that is over there is nobody to tell.
+        let _ = self.control(&Control::GetterReleased { getter }, Vec::new());
     }
 }

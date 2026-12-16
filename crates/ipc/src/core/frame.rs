@@ -74,6 +74,11 @@ pub enum BadMessage {
     RingTaken { number: u32 },
     /// A handle the message didn't come with, or one named twice.
     UnknownHandle { index: u32 },
+    /// A getter sent with a number not past every one before: named
+    /// again, which an honest end never does (each it sends is new).
+    GetterReused { getter: u32 },
+    /// A getter this end doesn't have: never sent, or let go.
+    UnknownGetter { getter: u32 },
 }
 
 impl fmt::Display for BadMessage {
@@ -118,6 +123,12 @@ impl fmt::Display for BadMessage {
             }
             Self::UnknownHandle { index } => {
                 write!(f, "handle {index}, which the message didn't come with")
+            }
+            Self::GetterReused { getter } => {
+                write!(f, "getter {getter} sent after one numbered as high")
+            }
+            Self::UnknownGetter { getter } => {
+                write!(f, "getter {getter}, which this end doesn't have")
             }
         }
     }

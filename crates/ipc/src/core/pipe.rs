@@ -82,6 +82,34 @@ impl Outgoing {
         Some(pipe)
     }
 
+    /// A pipe the peer opened for this end to write, its bytes in `ring`,
+    /// `len` bytes long (at least one): a pull of a getter of this end's.
+    /// Its number is the peer's, and must be past every one before, as a
+    /// number this end gives out would.
+    pub fn pulled(&mut self, pipe: u32, ring: u32, len: usize) -> Result<(), BadMessage> {
+        if pipe < self.next {
+            return Err(BadMessage::PipeReopened { pipe });
+        }
+        // The last number there is opens no pipe: nothing is past it for
+        // `next` to be.
+        self.next = pipe
+            .checked_add(1)
+            .ok_or(BadMessage::PipeReopened { pipe })?;
+        let window = Window {
+            capacity: u64::try_from(len.max(1)).unwrap_or(u64::MAX),
+            unread: 0,
+            sent: 0,
+            ring,
+        };
+        self.open.push((pipe, window));
+        Ok(())
+    }
+
+    /// Whether the pipe is open: this end may still send of it.
+    pub fn is_open(&self, pipe: u32) -> bool {
+        self.open.iter().any(|(number, _)| *number == pipe)
+    }
+
     /// How many of the pipe's bytes may be sent now: none for a pipe that
     /// is over.
     pub fn room(&mut self, pipe: u32) -> usize {

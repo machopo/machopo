@@ -1,7 +1,9 @@
 //! The core's own messages, at a destination no layer above has
 //! ([`CONTROL_DESTINATION`]): what hands a region over and says one may be
-//! written again ([`super::region`]), and how many of a pipe's bytes are
-//! in its ring and how many were read ([`super::pipe`]). They are bytes laid out by hand, a tag and
+//! written again ([`super::region`]), how many of a pipe's bytes are in
+//! its ring and how many were read ([`super::pipe`]), and what the end
+//! that makes regions pulls of a getter the peer sent it
+//! (`crate::getter`). They are bytes laid out by hand, a tag and
 //! little-endian fields, so the core needs no serializer to read what a
 //! peer sent it.
 
@@ -58,6 +60,24 @@ pub enum Control {
     /// its writer stops if it hasn't, and its ring may be another pipe's.
     /// Sent once a pipe.
     PipeClosed { pipe: u32 },
+    /// A ring the receiver writes the bytes of the pipes the sender pulls
+    /// from it into, its handle with the message: the sender made it,
+    /// reads it, and says which pipe it is whose (`GetterRead`).
+    RingGranted { number: u32, len: u32 },
+    /// The sender pulls `len` bytes from `offset` of the getter `getter`
+    /// the receiver sent it: as the pipe `pipe`, which the receiver writes
+    /// into the ring `ring` (one granted to it, free). The ring is the
+    /// pipe's until the receiver has ended the pipe and the sender closed
+    /// it: when its reader closes first, the receiver stops and ends it.
+    GetterRead {
+        getter: u32,
+        pipe: u32,
+        ring: u32,
+        offset: u64,
+        len: u64,
+    },
+    /// The getter `getter` is let go: none of it is pulled again.
+    GetterReleased { getter: u32 },
 }
 
 const RELEASED: u8 = 0;
@@ -73,6 +93,9 @@ const LANE_WANTED: u8 = 9;
 const MAPPED: u8 = 10;
 const LANE_CLOSED: u8 = 11;
 const WITHDRAWN: u8 = 12;
+const RING_GRANTED: u8 = 13;
+const GETTER_READ: u8 = 14;
+const GETTER_RELEASED: u8 = 15;
 
 fn word(bytes: &[u8]) -> Result<u32, BadMessage> {
     bytes
@@ -151,13 +174,36 @@ impl Control {
                 out.push(PIPE_CLOSED);
                 out.extend_from_slice(&pipe.to_le_bytes());
             }
+            Self::RingGranted { number, len } => {
+                out.push(RING_GRANTED);
+                out.extend_from_slice(&number.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+            }
+            Self::GetterRead {
+                getter,
+                pipe,
+                ring,
+                offset,
+                len,
+            } => {
+                out.push(GETTER_READ);
+                out.extend_from_slice(&getter.to_le_bytes());
+                out.extend_from_slice(&pipe.to_le_bytes());
+                out.extend_from_slice(&ring.to_le_bytes());
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+            }
+            Self::GetterReleased { getter } => {
+                out.push(GETTER_RELEASED);
+                out.extend_from_slice(&getter.to_le_bytes());
+            }
         }
     }
 
     /// How many handles come with the message.
     pub const fn handles(&self) -> usize {
         match self {
-            Self::Granted { .. } | Self::LaneGranted { .. } => 1,
+            Self::Granted { .. } | Self::LaneGranted { .. } | Self::RingGranted { .. } => 1,
             _ => 0,
         }
     }
@@ -214,6 +260,29 @@ impl Control {
             (WITHDRAWN, []) => Ok(Self::Withdrawn { number: first }),
             (PIPE_ENDED, []) => Ok(Self::PipeEnded { pipe: first }),
             (PIPE_CLOSED, []) => Ok(Self::PipeClosed { pipe: first }),
+            (RING_GRANTED, &[a, b, c, d]) => Ok(Self::RingGranted {
+                number: first,
+                len: u32::from_le_bytes([a, b, c, d]),
+            }),
+            (GETTER_READ, rest) => {
+                let (pipe, rest) = rest.split_at_checked(4).ok_or(BadMessage::Rejected)?;
+                let (ring, rest) = rest.split_at_checked(4).ok_or(BadMessage::Rejected)?;
+                let (offset, len) = rest.split_at_checked(8).ok_or(BadMessage::Rejected)?;
+                let long = |bytes: &[u8]| {
+                    bytes
+                        .try_into()
+                        .map(u64::from_le_bytes)
+                        .map_err(|_| BadMessage::Rejected)
+                };
+                Ok(Self::GetterRead {
+                    getter: first,
+                    pipe: word(pipe)?,
+                    ring: word(ring)?,
+                    offset: long(offset)?,
+                    len: long(len)?,
+                })
+            }
+            (GETTER_RELEASED, []) => Ok(Self::GetterReleased { getter: first }),
             _ => Err(BadMessage::Rejected),
         }
     }
@@ -271,6 +340,18 @@ mod tests {
             },
             Control::PipeEnded { pipe: 5 },
             Control::PipeClosed { pipe: 6 },
+            Control::RingGranted {
+                number: 4,
+                len: 1 << 19,
+            },
+            Control::GetterRead {
+                getter: 1,
+                pipe: 2,
+                ring: 3,
+                offset: u64::MAX,
+                len: 1 << 40,
+            },
+            Control::GetterReleased { getter: u32::MAX },
         ];
         for control in &messages {
             let mut payload = vec![];
@@ -280,7 +361,9 @@ mod tests {
                 control.handles(),
                 usize::from(matches!(
                     control,
-                    Control::Granted { .. } | Control::LaneGranted { .. }
+                    Control::Granted { .. }
+                        | Control::LaneGranted { .. }
+                        | Control::RingGranted { .. }
                 ))
             );
         }
@@ -296,7 +379,7 @@ mod tests {
         assert_eq!(
             tags,
             [
-                0, 0, 1, 1, 7, 7, 8, 8, 9, 10, 10, 11, 12, 2, 3, 3, 4, 4, 5, 6
+                0, 0, 1, 1, 7, 7, 8, 8, 9, 10, 10, 11, 12, 2, 3, 3, 4, 4, 5, 6, 13, 14, 15
             ]
         );
     }
@@ -354,11 +437,37 @@ mod tests {
             payload(Control::PipeClosed { pipe: 0x0102_0304 }),
             [0xaa, 6, 4, 3, 2, 1]
         );
+        assert_eq!(
+            payload(Control::RingGranted {
+                number: 0x0102_0304,
+                len: 0x0506_0708
+            }),
+            [0xaa, 13, 4, 3, 2, 1, 8, 7, 6, 5]
+        );
+        assert_eq!(
+            payload(Control::GetterRead {
+                getter: 0x0102_0304,
+                pipe: 0x0506_0708,
+                ring: 0x090a_0b0c,
+                offset: 0x1112_1314_1516_1718,
+                len: 0x2122_2324_2526_2728
+            }),
+            [
+                0xaa, 14, 4, 3, 2, 1, 8, 7, 6, 5, 0x0c, 0x0b, 0x0a, 9, 0x18, 0x17, 0x16, 0x15,
+                0x14, 0x13, 0x12, 0x11, 0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21
+            ]
+        );
+        assert_eq!(
+            payload(Control::GetterReleased {
+                getter: 0x0102_0304
+            }),
+            [0xaa, 15, 4, 3, 2, 1]
+        );
     }
 
     #[test]
     fn a_control_message_nobody_writes_is_a_bad_message() {
-        let bad: [&[u8]; 23] = [
+        let bad: [&[u8]; 32] = [
             &[],
             &[8],
             &[8, 0, 0, 0, 0],
@@ -389,6 +498,23 @@ mod tests {
             &[6, 0, 0, 0],
             &[6, 0, 0, 0, 0, 0],
             &[6],
+            // RingGranted: short, long.
+            &[13, 0, 0, 0, 0, 0, 0, 0],
+            &[13, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            // GetterRead: short in each field, long (28 bytes after the tag).
+            &[14, 0, 0, 0, 0, 0, 0, 0],
+            &[14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[
+                14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+            &[
+                14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0,
+            ],
+            // GetterReleased: short, long.
+            &[15, 0, 0, 0],
+            &[15, 0, 0, 0, 0, 0],
         ];
         for payload in bad {
             assert_eq!(

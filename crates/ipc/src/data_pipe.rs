@@ -60,6 +60,36 @@ pub fn create(capacity: usize) -> (Producer, Consumer) {
     )
 }
 
+/// A pipe that holds `bytes`, all there is (its producer is gone): what
+/// a pull of a getter is written from, kept as the `Bytes` it is.
+pub(crate) fn whole(bytes: Bytes) -> Consumer {
+    let len = bytes.len();
+    let mut chunks = VecDeque::new();
+    // A chunk is never empty: an empty pipe has none.
+    if !bytes.is_empty() {
+        chunks.push_back(bytes);
+    }
+    let shared = Arc::new(Shared {
+        state: Mutex::new(State {
+            chunks,
+            unread: len,
+            capacity: len.max(1),
+            producer_closed: true,
+            consumer_closed: false,
+            on_readable: None,
+            armed: false,
+        }),
+        writable: Notify::new(),
+    });
+    let mut consumer = Consumer::of(Ends {
+        pipe: Pipe::Local(shared),
+        observer: None,
+        expected_len: None,
+    });
+    consumer.set_expected_len(u64::try_from(len).unwrap_or(u64::MAX));
+    consumer
+}
+
 /// A pipe whose bytes the peer writes into `memory`, a ring as long as the
 /// most the pipe holds unread: the receiving end of a pipe between
 /// processes. The producer is told how many were written; the consumer
@@ -320,6 +350,27 @@ impl RingProducer {
     }
 
     /// The consumer is gone: nothing written would be read.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.ring.lock().consumer_closed
+    }
+
+    /// The peer wrote all it will: the consumer reads what is left, then
+    /// [`Read::Done`]. What is kept tells when the consumer is gone too,
+    /// after which nothing reads the ring.
+    pub(crate) fn end(self) -> RingEnded {
+        let ring = self.ring.clone();
+        drop(self);
+        RingEnded { ring }
+    }
+}
+
+/// A ring whose producer ended, while its consumer may still read.
+pub(crate) struct RingEnded {
+    ring: Arc<Ring>,
+}
+
+impl RingEnded {
+    /// The consumer is gone: nothing reads the ring.
     pub(crate) fn is_closed(&self) -> bool {
         self.ring.lock().consumer_closed
     }

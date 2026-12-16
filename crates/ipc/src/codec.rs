@@ -13,6 +13,9 @@
 //! which reads back as the consumer of the pipe the other end made.
 //! And an open file ([`crate::file::ReadOnlyFile`]) in a value goes with
 //! it: its handle is one of the message's, and the payload holds which.
+//! And a getter ([`crate::getter::Getter`]) in a value leaves its bytes
+//! at the sending end, under a number the payload holds with their
+//! length, which reads back as a getter the other end pulls them from.
 //!
 //! Both are wrappers around serde's serializer and deserializer that pass
 //! everything else through, so the regions are arguments, not state
@@ -21,6 +24,8 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::fs::File;
+
+use bytes::Bytes;
 
 use serde::de::{
     self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess,
@@ -32,6 +37,7 @@ use crate::core::frame::BadMessage;
 use crate::core::region::{MIN_REGION_LEN, Memory, Pool, Table};
 use crate::data_pipe::{self, CONSUMER_NAME, Consumer};
 use crate::file::{self as open_file, FILE_NAME};
+use crate::getter::{self, GETTER_NAME, Getter};
 use crate::shared_buffer::{self, BUFFER_NAME, HELD_NAME, LENT_NAME, Relayed};
 
 /// How deep a value read from a peer may nest: every sequence, map,
@@ -102,6 +108,19 @@ pub trait Place {
         drop(file);
         None
     }
+
+    /// Keeps `bytes` for the peer to pull, as a getter: its number.
+    /// `None` when this end sends none (the value doesn't serialize).
+    fn getter(&mut self, bytes: Bytes) -> Option<u32> {
+        drop(bytes);
+        None
+    }
+
+    /// The message the getter `number` was kept for isn't going: its
+    /// bytes go.
+    fn ungetter(&mut self, number: u32) {
+        let _ = number;
+    }
 }
 
 /// Where large bytes are on their way in.
@@ -128,6 +147,13 @@ pub trait Resolve {
     /// the value has taken yet.
     fn file(&mut self, index: u32) -> Result<File, BadMessage> {
         Err(BadMessage::UnknownHandle { index })
+    }
+
+    /// The getter `number` the peer sent, of `len` bytes, which no part
+    /// of a value has named before.
+    fn getter(&mut self, number: u32, len: u64) -> Result<Getter, BadMessage> {
+        let _ = len;
+        Err(BadMessage::UnknownGetter { getter: number })
     }
 }
 
@@ -192,6 +218,7 @@ pub fn encode<T: Serialize + ?Sized>(
         placed: Vec::new(),
         piped: Vec::new(),
         relayed: Vec::new(),
+        getters: Vec::new(),
     });
     let wrapped = Wrapped {
         value,
@@ -203,6 +230,7 @@ pub fn encode<T: Serialize + ?Sized>(
         placed,
         piped,
         relayed,
+        getters,
     } = placing.into_inner();
     if written.is_err() {
         for number in relayed {
@@ -213,6 +241,9 @@ pub fn encode<T: Serialize + ?Sized>(
         }
         for number in piped {
             regions.unpipe(number);
+        }
+        for number in getters {
+            regions.ungetter(number);
         }
         out.truncate(before);
     }
@@ -266,6 +297,7 @@ struct Placing<'r> {
     placed: Vec<u32>,
     piped: Vec<u32>,
     relayed: Vec<u32>,
+    getters: Vec<u32>,
 }
 
 // A `RefCell`, not `&mut`: serde hands a nested value to
@@ -477,6 +509,22 @@ impl<'a, 'r, S: Serializer> Serializer for Ser<'a, 'r, S> {
                 .file(file)
                 .ok_or_else(|| ser::Error::custom("this end attaches no files"))?;
             return self.inner.serialize_newtype_struct(name, &index);
+        }
+        // A getter, which left its bytes beside the value: they are kept
+        // at this end, and their number and length are what is written.
+        if name == GETTER_NAME {
+            let bytes =
+                getter::take_sending().ok_or_else(|| ser::Error::custom("no getter to send"))?;
+            let len = u64::try_from(bytes.len())
+                .map_err(|_| ser::Error::custom("a getter too long to say"))?;
+            let mut placing = self.placing.borrow_mut();
+            let number = placing
+                .regions
+                .getter(bytes)
+                .ok_or_else(|| ser::Error::custom("this end sends no getters"))?;
+            placing.getters.push(number);
+            drop(placing);
+            return self.inner.serialize_newtype_struct(name, &(number, len));
         }
         self.inner.serialize_newtype_struct(
             name,
@@ -860,6 +908,25 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for De<'_, '_, D> {
             let value = visitor.visit_u32(index);
             // A visitor that isn't a file's took none: it goes.
             drop(open_file::take_crossing());
+            return value;
+        }
+        // A getter: the number the peer wrote is the bytes it kept, and
+        // a getter of them goes beside the number to the visitor that
+        // asked by this name.
+        if name == GETTER_NAME {
+            let (number, len) = <(u32, u64) as de::Deserialize>::deserialize(self.inner)?;
+            let arrived = match self.resolving.regions.getter(number, len) {
+                Ok(arrived) => arrived,
+                Err(bad) => {
+                    self.resolving.bad.get_or_insert(bad);
+                    return Err(de::Error::custom("no such getter"));
+                }
+            };
+            getter::set_arriving(arrived);
+            let value = visitor.visit_u32(number);
+            // A visitor that isn't a getter's took none: it goes, and the
+            // peer is told.
+            drop(getter::take_arriving());
             return value;
         }
         // Bytes whose region isn't copied out of: the region goes beside

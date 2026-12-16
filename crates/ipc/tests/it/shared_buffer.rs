@@ -52,6 +52,8 @@ fn config(host: bool) -> Config {
         region_limit: 4 * TILE,
         ring_limit: 4 * TILE,
         ring_spare: 4 * TILE,
+        pulled_ring_limit: 4 * TILE,
+        pulled_ring_spare: 4 * TILE,
         peer_region_limit: 4 * TILE,
         queue_limit: MAX_QUEUED_BYTES,
     }

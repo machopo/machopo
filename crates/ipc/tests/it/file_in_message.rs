@@ -264,6 +264,8 @@ fn config(host: bool) -> Config {
         region_limit: 1 << 20,
         ring_limit: 1 << 20,
         ring_spare: 1 << 20,
+        pulled_ring_limit: 1 << 20,
+        pulled_ring_spare: 1 << 20,
         peer_region_limit: 1 << 20,
         queue_limit: MAX_QUEUED_BYTES,
     }

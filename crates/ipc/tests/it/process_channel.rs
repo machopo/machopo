@@ -56,6 +56,8 @@ pub(crate) fn config(host: bool) -> Config {
         region_limit: 8 << 20,
         ring_limit: 8 << 20,
         ring_spare: 8 << 20,
+        pulled_ring_limit: 8 << 20,
+        pulled_ring_spare: 8 << 20,
         peer_region_limit: 8 << 20,
         queue_limit: MAX_QUEUED_BYTES,
     }
@@ -616,7 +618,7 @@ fn a_child_cant_map_to_write_what_the_host_sends_it() {
 
 /// What a child exits with, waited for: one that doesn't exit is a
 /// failure, not a wait for ever.
-fn exit_code(child: &mut Child) -> i32 {
+pub(crate) fn exit_code(child: &mut Child) -> i32 {
     let waited = Instant::now();
     loop {
         if let Some(status) = child.try_wait().unwrap() {

@@ -1641,6 +1641,11 @@ IPC_MIRI_ENDPOINT_TESTS = [
     "pipe_in_message::",
     "shared_buffer::",
     "lanes::",
+    # Getters, but for the ones with a child process.
+    "getter::a_",
+    "getter::pulls_",
+    "getter::only_",
+    "getter::whatever_",
 ]
 # The Verus release `ipc`'s proofs are checked with (the one elise's are).
 IPC_VERUS_VERSION = "0.2026.10.18.7d82994"

@@ -3,8 +3,10 @@
 //! and a child's end that sends whatever the input says, as frames the
 //! channel takes: to any destination, the core's own among them, with
 //! handles or without, while the host sends large bytes, opens pipes (in
-//! rings it makes, uses again and lets go) and grants regions of its own
-//! accord, and hands what the child sends in
+//! rings it makes, uses again and lets go), grants regions of its own
+//! accord, pulls the getters the child sent (each pull in a ring it
+//! makes for the child to write) and lets them go, and hands what the
+//! child sends in
 //! shared memory on to another child, one of ours, to which the child
 //! has a lane. Whatever comes, the host doesn't panic or read outside a
 //! region (the fuzzer runs with ASan), once it says the channel is over
@@ -21,6 +23,7 @@ use ipc::core::frame::BadMessage;
 use ipc::core::region::{HeapMemory, MIN_REGION_LEN, class_len};
 use ipc::data_pipe::{self, Consumer};
 use ipc::endpoint::{self, Config, Endpoint, Event, Handler, Link, Received, SendError};
+use ipc::getter::{Getter, ReadError};
 use ipc::local::{self, Local};
 use ipc::shared_buffer::SharedBuffer;
 use serde::{Deserialize, Serialize};
@@ -39,11 +42,16 @@ enum Msg {
     /// Bytes the host hands on to the other child as they are, in shared
     /// memory when they came in it.
     Shared(SharedBuffer),
+    /// Bytes the child keeps for the host to pull.
+    Pulled(Getter),
 }
 
 #[derive(Default)]
 struct Counter {
     handed_up: usize,
+    /// The getters the child sent, which the host pulls till it lets them
+    /// go.
+    getters: Vec<Getter>,
     /// The way to the other child, and how many bytes it was sent.
     forward: Option<Link<Local>>,
     forwarded: Vec<usize>,
@@ -84,6 +92,8 @@ impl<H: Handler<Local>> Ours<H> {
                 region_limit: 4 * MIN_REGION_LEN,
                 ring_limit: 4 * MIN_REGION_LEN,
                 ring_spare: 4 * MIN_REGION_LEN,
+                pulled_ring_limit: 4 * MIN_REGION_LEN,
+                pulled_ring_spare: 4 * MIN_REGION_LEN,
                 peer_region_limit: 4 * MIN_REGION_LEN,
                 queue_limit: MAX_QUEUED_BYTES,
             },
@@ -126,6 +136,11 @@ impl Handler<Local> for Counter {
         if let Msg::Stream { pipe } = msg {
             message.take_pipe(pipe).ok_or(BadMessage::Rejected)?;
         }
+        if let Msg::Pulled(getter) = msg {
+            self.getters.push(getter);
+            self.handed_up += 1;
+            return Ok(());
+        }
         if let (Msg::Shared(buffer), Some(forward)) = (&msg, &self.forward) {
             self.forwarded.push(buffer.len());
             forward
@@ -148,15 +163,34 @@ fn assert_no_ring_for(host: &Link<Local>, len: usize) {
     );
 }
 
+/// A pull of `len` was refused: one more ring for it would be past the
+/// limit.
+fn assert_no_pulled_ring_for(host: &Link<Local>, len: u64) {
+    let class = class_len(usize::try_from(len).unwrap_or(usize::MAX).min(512 << 10)).unwrap();
+    let (total, free) = host.pulled_rings();
+    assert!(
+        total + class > 4 * MIN_REGION_LEN,
+        "a pull of {len} refused with rings of {total}, {free} free"
+    );
+}
+
+/// A pull being read: what it was asked for, and what came.
+struct Pulling {
+    reader: Consumer,
+    asked: u64,
+    read: u64,
+}
+
 /// One input: steps of an operation, an argument, a length and that many
 /// bytes.
 pub fn run(data: &[u8]) {
     run_counting(data);
 }
 
-/// `run`: how many things the host handed on to the other child, and how
-/// many of them by the shared memory they came in.
-fn run_counting(data: &[u8]) -> (usize, u64) {
+/// `run`: how many things the host handed on to the other child, how
+/// many of them by the shared memory they came in, and how many bytes the
+/// host pulled.
+fn run_counting(data: &[u8]) -> (usize, u64, u64) {
     let (host_end, child_end) = local::pair(None);
     let (host, mut endpoint) = endpoint::endpoint(
         host_end,
@@ -170,6 +204,8 @@ fn run_counting(data: &[u8]) -> (usize, u64) {
             // as soon as another is.
             ring_limit: 4 * MIN_REGION_LEN,
             ring_spare: MIN_REGION_LEN,
+            pulled_ring_limit: 4 * MIN_REGION_LEN,
+            pulled_ring_spare: MIN_REGION_LEN,
             peer_region_limit: 4 * MIN_REGION_LEN,
             queue_limit: MAX_QUEUED_BYTES,
         },
@@ -203,6 +239,8 @@ fn run_counting(data: &[u8]) -> (usize, u64) {
     let mut gone: Option<Gone> = None;
     let mut handed_up_when_gone = 0;
     let mut sources = Vec::new();
+    let mut pulls: Vec<Pulling> = Vec::new();
+    let mut pulled = 0;
     let mut rest = data;
     while let [op, arg, len, after @ ..] = rest {
         let (bytes, after) = after.split_at(usize::from(*len).min(after.len()));
@@ -290,9 +328,48 @@ fn run_counting(data: &[u8]) -> (usize, u64) {
                     Err(SendError::Gone(_)) => assert!(gone.is_some()),
                 }
             }
+            // A getter the child sent pulled, from somewhere in it, for as
+            // long as the bytes say; or let go.
+            6 if arg % 4 == 3 && !counter.getters.is_empty() => {
+                let i = usize::from(arg >> 2) % counter.getters.len();
+                if arg & 0x40 != 0 {
+                    counter.getters.swap_remove(i);
+                } else {
+                    let getter = &counter.getters[i];
+                    let word = |at: usize| {
+                        bytes
+                            .get(at..at + 4)
+                            .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+                    };
+                    let offset = u64::from(word(0)) % (getter.len() + 1);
+                    let len = u64::from(word(4)) % (getter.len() - offset + 1);
+                    match getter.read(offset, len) {
+                        Ok(mut reader) => {
+                            assert!(gone.is_none() || len == 0);
+                            assert_eq!(reader.expected_len(), Some(len));
+                            pulls.push(Pulling {
+                                reader,
+                                asked: len,
+                                read: 0,
+                            });
+                        }
+                        Err(ReadError::Refused) if gone.is_none() => {
+                            assert_no_pulled_ring_for(&host, len);
+                        }
+                        Err(ReadError::Refused) => {}
+                        Err(ReadError::OutOfRange) => panic!("{offset} and {len} are the getter's"),
+                    }
+                }
+            }
             6 => host.grant_to_peer(usize::from(*arg) * 1024),
             _ => {
                 sources.clear();
+                // Pulls stop, and getters are let go, under whatever the
+                // child does with them.
+                if arg % 2 == 1 {
+                    pulls.clear();
+                    counter.getters.clear();
+                }
                 // The lane is closed under whatever the child does with
                 // it, or another opened.
                 match arg % 8 {
@@ -324,6 +401,20 @@ fn run_counting(data: &[u8]) -> (usize, u64) {
             // And so do the other child and the host's end to it.
             while to_reader.turn() | reader.turn() {}
         }
+        // The pulls are read as far as they go: never past what was asked.
+        pulls.retain_mut(|pull| {
+            loop {
+                match pull.reader.read(usize::MAX) {
+                    data_pipe::Read::Data(bytes) => {
+                        pull.read += bytes.len() as u64;
+                        pulled += bytes.len() as u64;
+                        assert!(pull.read <= pull.asked, "{} of {}", pull.read, pull.asked);
+                    }
+                    data_pipe::Read::Empty => return true,
+                    data_pipe::Read::Done => return false,
+                }
+            }
+        });
         // The other child read each thing the host handed on, as long as
         // the host said it was.
         assert_eq!(reader.handler.0, counter.forwarded);
@@ -344,10 +435,19 @@ fn run_counting(data: &[u8]) -> (usize, u64) {
         if gone.is_some() {
             assert_eq!(total, 0, "rings went with the channel");
         }
+        let (total, free) = host.pulled_rings();
+        assert!(free <= total && total <= 4 * MIN_REGION_LEN);
+        assert!(
+            free <= MIN_REGION_LEN,
+            "free rings of pulls past the spare are let go"
+        );
+        if gone.is_some() {
+            assert_eq!(total, 0, "rings of pulls went with the channel");
+        }
     }
     // The channel's own count: the process's is every test's that relays
     // meanwhile.
-    (counter.forwarded.len(), to_reader.link.relayed())
+    (counter.forwarded.len(), to_reader.link.relayed(), pulled)
 }
 
 #[test]
@@ -432,7 +532,7 @@ fn seeds_run() {
     // in the second lane's region. The third comes with its lane closed,
     // its region the reader's no more, and is copied. (A region named
     // again while its reader still reads is the lanes tests'.)
-    let (forwarded, relayed) = run_counting(&lane.concat());
+    let (forwarded, relayed, _) = run_counting(&lane.concat());
     assert_eq!(forwarded, 4);
     assert_eq!(relayed, 3, "by the memory they came in");
     // A region of a lane is its reader's to say read, not its writer's.
@@ -506,6 +606,84 @@ fn seeds_run() {
             let mut changed = one.clone();
             changed[at] ^= 0x41;
             run(&[&good[..3].concat()[..], &changed, &good[3..].concat()[..]].concat());
+        }
+    }
+    // A child that is pulled from as one of ours is: a getter of 200
+    // bytes sent (`Msg::Pulled`, its number and length), pulled (its
+    // ring granted, the read asked), written and ended; pulled again in
+    // the same ring once the reader went; then let go. Then what ours
+    // wouldn't send, with every byte changed.
+    let pull = |offset: u32, len: u32| [offset.to_le_bytes(), len.to_le_bytes()].concat();
+    let pulled = [
+        step(0, 0, &[6, 0, 0xc8, 0x01]),
+        step(6, 3, &pull(0, 100)),
+        step(
+            0,
+            4,
+            &control(Control::PipeData {
+                pipe: 0,
+                count: 100,
+            }),
+        ),
+        step(0, 4, &control(Control::PipeEnded { pipe: 0 })),
+        step(6, 3, &pull(50, 150)),
+        step(
+            0,
+            4,
+            &control(Control::PipeData {
+                pipe: 1,
+                count: 150,
+            }),
+        ),
+        step(0, 4, &control(Control::PipeEnded { pipe: 1 })),
+        step(6, 0x43, &[]),
+        step(7, 1, &[]),
+    ];
+    assert_eq!(run_counting(&pulled.concat()).2, 250);
+    let wrong = [
+        step(0, 0, &[6, 0, 0xc8, 0x01]),
+        step(
+            0,
+            4,
+            &control(Control::PipeData {
+                pipe: 0,
+                count: 1 << 20,
+            }),
+        ),
+        step(0, 4, &control(Control::PipeData { pipe: 1, count: 1 })),
+        step(0, 4, &control(Control::PipeEnded { pipe: 1 })),
+        step(
+            0,
+            4,
+            &control(Control::RingGranted {
+                number: 9,
+                len: 1 << 16,
+            }),
+        ),
+        step(
+            0,
+            4,
+            &control(Control::GetterRead {
+                getter: 0,
+                pipe: 0,
+                ring: 0,
+                offset: 0,
+                len: 1,
+            }),
+        ),
+        step(0, 4, &control(Control::GetterReleased { getter: 0 })),
+    ];
+    for one in &wrong {
+        run(&[&pulled[..2].concat()[..], one, &pulled[2..].concat()[..]].concat());
+        for at in 3..one.len() {
+            let mut changed = one.clone();
+            changed[at] ^= 0x41;
+            run(&[
+                &pulled[..2].concat()[..],
+                &changed,
+                &pulled[2..].concat()[..],
+            ]
+            .concat());
         }
     }
 }

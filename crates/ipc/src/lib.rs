@@ -46,6 +46,7 @@ pub mod core;
 pub mod data_pipe;
 pub mod endpoint;
 pub mod file;
+pub mod getter;
 pub mod local;
 pub mod platform;
 pub mod shared_buffer;

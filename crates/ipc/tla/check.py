@@ -3,7 +3,9 @@
 its queue's limit, its end told once), Regions.tla (regions made for a
 peer, written, read and given back), Lanes.tla (regions one peer writes
 and one other reads, and when a port's end is given back) and Pipe.tla (a
-data pipe's credit, and when its ring is another pipe's).
+data pipe's credit, and when its ring is another pipe's, whichever end
+the ring is of), and Getter.tla (bytes one end keeps for the other to
+pull, and when it lets them go).
 Each is checked as it is, and with each part of it taken out (its
 `Mutation`): the first must hold, and each mutation must give the
 counterexample listed below.
@@ -37,8 +39,14 @@ CHANNEL = ["TypeOK", "QueueBound", "ToldOnce", "ToldFirstReason", "ReasonStays",
 REGIONS = ["TypeOK", "ReadsWhatWasSent", "ToldBeforeNamed", "NoFalseBad", "OnePeerEver", "TableIsOwn"]
 LANES = ["TypeOK", "ReadsWhatWasSent", "ToldBeforeNamed", "NoFalseBad", "OneReaderEver", "SeesOnlyItsOwn",
          "ToldWhileThere"]
-PIPE = ["TypeOK", "WindowBound", "NoFalseBad", "NoStrayRead", "NoStrayWrite", "Accounted", "Conserved",
-        "NotStuck", "CloseHeard", "RingReturned"]
+PIPE = ["TypeOK", "WindowBound", "HeldBound", "NoFalseBad", "NoStrayRead", "NoStrayWrite", "Accounted",
+        "Conserved", "NotStuck", "CloseHeard", "RingReturned"]
+GETTER = ["TypeOK", "NoFalseBad", "OneHandle", "WholePulls", "Kept", "LetGo"]
+# A pipe whose ring is its writer's (the end that makes regions opens it),
+# and one whose ring is its reader's (that end pulls a getter of its
+# peer's): ends of ours, until a check says which isn't.
+WRITERS = {"Owner": '"writer"', "Hostile": '"none"'}
+READERS = {"Owner": '"reader"', "Hostile": '"none"'}
 
 # Each model's sizes (its constants but `Mutation`), and its checks:
 # (mutation, extra constants, invariants checked, the invariant TLC must
@@ -111,30 +119,67 @@ MODELS = {
             {"Capacity": "6", "Total": "10"},
         ],
         "checks": [
-            ("none", {"Hostile": "FALSE"}, PIPE, None, "the pipe's protocol"),
-            ("none", {"Hostile": "TRUE"}, ["TypeOK", "WindowBound", "NoStrayWrite"], None,
+            ("none", WRITERS, PIPE, None, "the pipe's protocol, the ring the writer's"),
+            ("none", {**WRITERS, "Hostile": '"reader"'}, ["TypeOK", "WindowBound", "NoStrayWrite"], None,
              "whatever the reader's end sends, the writer's count stays in the capacity and it writes no ring "
              "it has back"),
-            ("no_window", {"Hostile": "FALSE"}, ["NoFalseBad"], "NoFalseBad",
+            ("none", READERS, PIPE, None, "a pull's protocol, the ring the reader's"),
+            ("none", {**READERS, "Hostile": '"writer"'}, ["TypeOK", "HeldBound", "NoStrayRead"], None,
+             "whatever the writer's end sends, the reader holds no more than its ring and reads no ring it "
+             "named again"),
+            ("no_window", WRITERS, ["NoFalseBad"], "NoFalseBad",
              "a writer that sends past its room: the reader finds more than the pipe holds"),
-            ("threshold_over_capacity", {"Hostile": "FALSE"}, ["NotStuck"], "NotStuck",
+            ("threshold_over_capacity", WRITERS, ["NotStuck"], "NotStuck",
              "a reader that waits for more than the pipe holds before it reports: the writer never has room again"),
-            ("no_report_reset", {"Hostile": "FALSE"}, ["NoFalseBad"], "NoFalseBad",
+            ("no_report_reset", WRITERS, ["NoFalseBad"], "NoFalseBad",
              "bytes reported twice: the writer is told of more than it sent"),
-            ("no_overread_check", {"Hostile": "TRUE"}, ["WindowBound"], "WindowBound",
+            ("no_overread_check", {**WRITERS, "Hostile": '"reader"'}, ["WindowBound"], "WindowBound",
              "a report of more than was sent gives room the reader doesn't have"),
-            ("stale_report_is_bad", {"Hostile": "FALSE"}, ["NoFalseBad"], "NoFalseBad",
+            ("stale_report_is_bad", WRITERS, ["NoFalseBad"], "NoFalseBad",
              "a report that crossed the pipe's end closes the channel"),
-            ("stale_data_is_bad", {"Hostile": "FALSE"}, ["NoFalseBad"], "NoFalseBad",
+            ("stale_data_is_bad", WRITERS, ["NoFalseBad"], "NoFalseBad",
              "bytes that crossed the reader's close close the channel"),
-            ("close_keeps_writing", {"Hostile": "FALSE"}, ["NoStrayWrite"], "NoStrayWrite",
+            ("close_keeps_writing", WRITERS, ["NoStrayWrite"], "NoStrayWrite",
              "a writer that goes on after its reader closed writes a ring that is free"),
-            ("give_back_at_end", {"Hostile": "FALSE"}, ["NoStrayRead"], "NoStrayRead",
+            ("give_back_at_end", WRITERS, ["NoStrayRead"], "NoStrayRead",
              "a ring free as its writer ends: the reader copies out of it what is on its way"),
-            ("no_close_at_end", {"Hostile": "FALSE"}, ["RingReturned"], "RingReturned",
+            ("no_close_at_end", WRITERS, ["RingReturned"], "RingReturned",
              "a reader that read to the end and doesn't say so: its ring is never free"),
-            ("withdraw_before_close", {"Hostile": "FALSE"}, ["NoStrayRead"], "NoStrayRead",
+            ("withdraw_before_close", WRITERS, ["NoStrayRead"], "NoStrayRead",
              "a ring let go before the close: the reader copies out of one that isn't the pipe's"),
+            ("free_at_close", READERS, ["NoStrayWrite"], "NoStrayWrite",
+             "the reader's ring free as it closes: the writer, still writing, writes a ring that is free"),
+            ("free_at_end", READERS, ["NoStrayRead"], "NoStrayRead",
+             "the reader's ring free as the end comes: the reader copies out of it what it hasn't read"),
+            ("no_end_after_close", READERS, ["RingReturned"], "RingReturned",
+             "a writer that stops at the close and doesn't say so: the reader's ring is never free"),
+            ("no_overrun_check", {**READERS, "Hostile": '"writer"'}, ["HeldBound"], "HeldBound",
+             "a writer's end that says it wrote past the reader's room: the reader holds more than its ring"),
+            ("close_after_free", READERS, ["NoFalseBad"], "NoFalseBad",
+             "the reader's ring named again before its close is said: the writer finds it still the pipe's"),
+        ],
+    },
+    "Getter": {
+        "sizes": [
+            {"Getters": "2", "Pulls": "3", "Pieces": "2"},
+            {"Getters": "3", "Pulls": "3", "Pieces": "1"},
+        ],
+        "checks": [
+            ("none", {"Hostile": "FALSE"}, GETTER, None, "a getter's protocol"),
+            ("none", {"Hostile": "TRUE"}, ["TypeOK", "OneHandle"], None,
+             "whatever the sender's end names, the puller takes each number once"),
+            ("number_again", {"Hostile": "FALSE"}, ["NoFalseBad"], "NoFalseBad",
+             "a sender that names a number twice: the puller takes it for a getter named again"),
+            ("no_reuse_check", {"Hostile": "TRUE"}, ["OneHandle"], "OneHandle",
+             "a number named again taken: the puller has two handles of one getter, and lets it go twice"),
+            ("pull_after_release", {"Hostile": "FALSE"}, ["NoFalseBad"], "NoFalseBad",
+             "a getter pulled after it was let go: the sender no longer has it"),
+            ("pipe_number_again", {"Hostile": "FALSE"}, ["NoFalseBad"], "NoFalseBad",
+             "a pull in a pipe whose number was used: the sender takes it for a pipe opened again"),
+            ("bytes_at_write", {"Hostile": "FALSE"}, ["WholePulls"], "WholePulls",
+             "a pull that looks for its bytes as it writes: a getter let go meanwhile cuts it short"),
+            ("no_release", {"Hostile": "FALSE"}, ["LetGo"], "LetGo",
+             "a getter let go without saying so: the sender keeps its bytes for good"),
         ],
     },
 }

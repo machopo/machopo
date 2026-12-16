@@ -61,6 +61,15 @@ const RING_LIMIT: usize = 256 << 20;
 /// with past it is let go, and made again when one is needed.
 const RING_SPARE: usize = 8 << 20;
 
+/// The most bytes of the rings the browser reads what it pulls of a
+/// renderer's getters (its uploads' bodies) through, held at once: past
+/// it, a pull fails. Each is a pull's while its body is read.
+const PULLED_RING_LIMIT: usize = 64 << 20;
+
+/// The most bytes of free rings for pulls the browser keeps for a
+/// renderer's pulls to come.
+const PULLED_RING_SPARE: usize = 8 << 20;
+
 /// How the browser's end of a renderer's channel is made (`browser`), and
 /// the renderer's. Only the browser attaches handles, so it makes the
 /// shared memory both ways and is the one that opens pipes; a renderer is
@@ -78,6 +87,8 @@ pub const fn config(browser: bool) -> Config {
         region_limit: REGION_LIMIT,
         ring_limit: if browser { RING_LIMIT } else { 0 },
         ring_spare: if browser { RING_SPARE } else { 0 },
+        pulled_ring_limit: PULLED_RING_LIMIT,
+        pulled_ring_spare: if browser { PULLED_RING_SPARE } else { 0 },
         peer_region_limit: if browser { REGION_LIMIT } else { 0 },
         queue_limit: MAX_QUEUED_BYTES,
     }

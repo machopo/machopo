@@ -10,6 +10,7 @@ pub mod control;
 pub mod credit;
 pub mod fit;
 pub mod frame;
+pub mod getter;
 pub mod pipe;
 pub mod region;
 pub mod ring;

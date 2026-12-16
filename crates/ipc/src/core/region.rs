@@ -341,6 +341,20 @@ impl<M: Memory> Pool<M> {
         Some((self.regions.get(i)?.0, len))
     }
 
+    /// The free region `number`, now out to the caller: its length.
+    /// `None` when it isn't this pool's or isn't free. Not held, as
+    /// `take`'s are: only [`Rings`] take by number, and a ring is never
+    /// lent nor released by the peer, which is all holding guards.
+    fn take_number(&mut self, number: u32) -> Option<usize> {
+        let i = self.index(number)?;
+        let slot = self.slots.get_mut(i)?;
+        if slot.out {
+            return None;
+        }
+        slot.out = true;
+        Some(slot.len)
+    }
+
     /// The memory of region `number` while it is out.
     fn out(&self, number: u32) -> Option<&M> {
         let i = self.index(number)?;
@@ -497,6 +511,12 @@ impl<M: Memory> Pool<M> {
 /// What chooses a region and what bounds them all is [`Pool`]'s; nothing
 /// else of it applies (a region here is never lent to a message, and the
 /// peer gives none back with [`Pool::released`]).
+///
+/// The rings the peer writes the bytes of what this end pulls from it
+/// into are kept the same way, at both ends: the end that made them takes
+/// one for each pull and reads it ([`Rings::memory`], for the pull's
+/// reader, which only copies out of it), the other writes it
+/// ([`Rings::take_number`], [`Rings::write`]).
 pub struct Rings<M> {
     pool: Pool<M>,
     /// The bytes of free rings kept for the pipes to come: past it, they
@@ -542,6 +562,29 @@ impl<M: Memory> Rings<M> {
         self.pool.take_with_len(len)
     }
 
+    /// The free ring `number`, now a pipe's: its length. `None` when it
+    /// isn't one of these or isn't free. For the end that writes the rings
+    /// of the pipes the peer pulls, which says whose ring each is.
+    pub fn take_number(&mut self, number: u32) -> Option<usize> {
+        self.pool.take_number(number)
+    }
+
+    /// The memory of ring `number`, free or a pipe's.
+    pub fn memory(&self, number: u32) -> Option<&M> {
+        self.pool.memory(number)
+    }
+
+    /// Whether ring `number` is one of these.
+    pub fn holds(&self, number: u32) -> bool {
+        self.pool.memory(number).is_some()
+    }
+
+    /// A free ring leaves. `None` when it isn't one of these or is a
+    /// pipe's.
+    pub fn remove(&mut self, number: u32) -> Option<M> {
+        self.pool.remove(number)
+    }
+
     /// `bytes` written into ring `number`, a pipe's, as the bytes after
     /// the `sent` it sent before, of which its reader has yet to read the
     /// last `unread`: where [`ring::write_runs`] says, on none of those.
@@ -578,8 +621,10 @@ impl<M: Memory> Rings<M> {
         // (out): never a slice, so nothing else in this process
         // reaches the bytes, and only `&mut self` writes them. `bytes` is
         // this process's own memory, apart from the ring. The peer reads
-        // the ring meanwhile, by a mapping it can't write through: what
-        // it reads are bytes.
+        // the ring meanwhile: what it reads are bytes. A ring this end
+        // made the peer maps only to read; one the peer made for this end
+        // to write what it pulls, the peer could write too, and doesn't
+        // (it is the end this one trusts).
         unsafe {
             let ring = memory.ptr();
             std::ptr::copy_nonoverlapping(head.as_ptr(), ring.add(at), head.len());

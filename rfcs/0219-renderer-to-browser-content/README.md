@@ -106,7 +106,7 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
 
 **給之後改這部分程式的人**：
 
-- **把手**（`ipc::data_pipe`，新的；Chromium 的 `network::mojom::DataPipeGetter`）：
+- **把手**（`ipc::getter` 的 `Getter`，新的；Chromium 的 `network::mojom::DataPipeGetter`）：
   - 送的一方用 `Bytes` 做一個把手，放進訊息。
   - 收的一方拿到的把手有 `len()`，和 `read(offset, len) -> Consumer`。
   - 編碼時，送的那一端把位元組記在它的端點上，給一個編號。收的一方放掉最後一個把手時，告訴送的那一端放掉位元組。
@@ -131,7 +131,9 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
 
 照「已決定的事項」寫。
 
-### 把手（`ipc::data_pipe`）
+### 把手（`ipc::getter`）
+
+實作時放在自己的模組，不放進 `ipc::data_pipe`：它不是一條管道，而是「每次要時開一條」的東西，自己有序列化的名字、thread-local 和 `Pull` 的介面。
 
 - **送的一方**：
   - 用 `Bytes` 做（renderer 已經有的 `Arc<[u8]>` 包成 `Bytes`，不複製）。
@@ -159,6 +161,9 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
   - 這一種 renderer 可寫，Browser 只讀。
   - 另外一個池子：ring 不能換方向，而且一邊用完不擠掉另一邊。
   - 每個 renderer 合計最多 64 MiB（第 4 條）。
+- **handle 怎麼給**（第 8 條）：新建的 ring 先用一則控制訊息 `RingGranted { number, len }` 送 handle，同一把鎖底下再送 `GetterRead`；重用的不再送。renderer 把它放進自己寫的 ring 的表，不放進放訊息的池子。
+  - 實作時寫成自己的一則，不是 `Granted` 多一種：`Granted` 的 `writable` 是一個位元組的真假，分「放進表」和「放進池子」兩條路；再多一種要把它改成三種值，`Granted` 的格式和兩端處理它的程式都要跟著改。另一則訊息不動 `Granted`。
+  - 和 `Granted` 一樣不另外檢查是哪一端收到：能附 handle 的一端收不到對方的 handle，沒有 handle 就是壞訊息。
 - **ring 什麼時候回到池子**：ring 是讀的一方（Browser）的，寫的是 renderer。所以 Browser 讀完或關掉 pipe 之後，要等 renderer 的回答才能把 ring 給下一條：
   - Browser 讀到結尾（收過 `PipeEnded` 而且讀完）：renderer 已經不會再寫，ring 馬上回池子。
   - Browser 先關（`PipeClosed`）：renderer 收到後停下來，回 `PipeEnded`，之後 ring 才回池子。
@@ -228,19 +233,21 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
 - **證明**：Verus（第 5 條）。
   - ring 的池子的額度：兩種 ring 都用，合計不超過上限，加減不溢位；
   - 把手的範圍算術。
-- **模型**：TLA+（第 5 條）。
-  - `crates/ipc/tla/Pipe.tla` 加上「寫的一方不可信」和「ring 是讀的一方的」：
+- **模型**：TLA+（第 5、7 條）。
+  - `crates/ipc/tla/Pipe.tla` 加上「寫的一方不可信」和「ring 是讀的一方的」兩個常數：
     - 寫的超過額度一定被抓到；
     - 讀的不讀到沒寫的；
     - ring 等寫的一方回答之後才給下一條；
     - 守規矩的兩方不卡住。
-  - 把手的生命週期：放掉之後不會再被拉；通道斷了兩邊都放。
-  - 寫成新的模組還是加進 `Pipe.tla`，第 1b 段開始前定。
+  - 把手的生命週期另外寫一個 `Getter.tla`（放在 `crates/ipc/tla/`）：放掉之後不會再被拉；通道斷了兩邊都放。
 - **單元測試、Miri、fuzz**：
   - 把手、renderer 寫的 ring 的池子、重複的 region、lane 的上限各有單元測試；
   - blob 網址「還在拉」的四種交錯各有單元測試（第 5 條）；
   - `test.py ipc miri`；
-  - `endpoint`、`pipe`、`region` 三個 fuzzer 加上不可信的寫的一方。
+  - `endpoint`、`region` 兩個 fuzzer 加上不可信的寫的一方：
+    - `endpoint`：fuzzer 是送把手、被拉的 child，任意的 `PipeData`、`PipeEnded`、ring 裡的位元組；host 照輸入拉任何一段、放掉把手、讀；
+    - `region`：ring 照對方給的編號拿（`take_number`）、被對方收回（`remove`）。
+  - `pipe` fuzzer 實作時不加（2026-12-16）：它的讀的一端是 RFC 0217 第 2a 段之前的樣子（收到 `PipeData` 就從 ring 複製出來），端點用的 `data_pipe::ring` 只在 crate 裡面建得了，fuzz target 叫不到。加在這裡測到的是 fuzzer 自己的模型；真的讀的一端對著不可信的寫的一方，由 `endpoint` fuzzer 走。
 - **跨 process**：`crates/ipc/tests/it/` 的 process 測試：
   - renderer 拉得到、轉址再拉一次；
   - renderer 不能自己開 pipe；
@@ -279,7 +286,7 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
 
 ## 缺點
 
-- **`ipc` 多一個原語和一種 region 的用法**：Browser 做、renderer 寫、Browser 讀的 ring，加上跨通道的把手。比今天多一組訊息（`GetterRead`、`GetterReleased`）和一個模型。
+- **`ipc` 多一個原語和一種 region 的用法**：Browser 做、renderer 寫、Browser 讀的 ring，加上跨通道的把手。比今天多一組訊息（`RingGranted`、`GetterRead`、`GetterReleased`）和一個模型。
 - **每一次嘗試多一個來回**：64 KiB 以上的上傳，送出 header 之後等 renderer 的 IO thread 寫第一段。和網路相比很小，第 0 段和第 2c 段量 `small-uploads`。
 - **重送靠 renderer 還在**：
   - 請求的主人不在時，請求本來就取消（規則 5），所以沒有新的失敗。
@@ -427,7 +434,7 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
      - 不選直接改：多一個要維護的索引，而成本沒量過（RFC 0203 路線圖這一層的選擇第 6 條）。
      - 這是 machopo 自己的實作，沒有三家的對照。
 5. **驗證用 TLA+ 加 Verus**（2026-12-16）：
-   - TLA+：擴充 `crates/ipc/tla/Pipe.tla`，或寫一個新的模組（第 1b 段開始前定）。要涵蓋：寫的一方不可信、ring 是讀的一方的、把手的生命週期。
+   - TLA+：要涵蓋寫的一方不可信、ring 是讀的一方的、把手的生命週期。怎麼分模組在第 7 條。
    - Verus：
      - ring 的池子的額度，兩種 ring 共用這套算術：合計不超過上限，加減不溢位；
      - 把手的範圍。
@@ -445,12 +452,31 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
    - 和 Chrome 的數字只記錄。
 
    不選只看情境：RFC 0203 路線圖這一層的選擇第 6 條要量過再改，第 2 條的門檻也靠這個量來決定。量測的方法沒有三家的對照。
+7. **TLA+ 的寫法：`Pipe.tla` 加方向，把手另寫**（2026-12-16，第 1b 段開始前）：
+   - `Pipe.tla` 加兩個常數：ring 是寫的一方的（今天）還是讀的一方的（這份），不守規矩的是讀的一方還是寫的一方。window、回報、結束、關的規則是同一份 `core::pipe`，兩個方向共用一份模型，不會各改各的。今天的 check 不變，`check.py` 多幾列。
+   - 把手的生命週期另外寫一個小模組 `Getter.tla`：編號只增、放掉之後再提是壞訊息、每一次嘗試一條新的 pipe、放掉時還在拉。狀態數不和 pipe 的相乘。
+
+   不選的：
+   - 全部寫成新的模組：同一個協定變成兩份要各自維護，狀態數是 pipe 乘以把手。
+   - 全部加進 `Pipe.tla`：把手的狀態和 pipe 的相乘，今天的 check 要用常數把把手關掉才不會變慢，模組最大、最難讀。
+
+   三家沒有形式化的模型，沒有可以對照的。
+8. **新 ring 的 handle 先用 `Granted` 給**（2026-12-16，第 1b 段開始前）：
+   - 照 RFC 0217 的 `make_ring`：同一把鎖底下，新的 ring 先用一則控制訊息送 handle，再送 `GetterRead`。`Granted` 多一種「renderer 寫的 ring」，renderer 不把它放進放訊息的池子。（實作時寫成自己的一則 `RingGranted`，理由在「renderer 寫的 ring」的「handle 怎麼給」。）
+   - 重用的 ring 不再送：用完的 ring 留給下一次拉，空著的留到 8 MiB。
+   - 和今天同一條規則：訊息只提之前給過的 region（`crates/ipc/soundness.md` 的 G4）。成本是新建 ring 時多一則小的控制訊息。
+
+   不選跟著 `GetterRead` 送：`GetterRead` 要多帶 ring 的長度，renderer 要多檢查「沒見過的 ring 一定附 handle、見過的一定沒附」，換來的只是新建 ring 時少一則訊息。
+
+   對照（讀，`data_pipe_getter.mojom`、`data_pipe_element_reader.cc`）：
+   - Chromium 是跟著送：`DataPipeGetter::Read(handle<data_pipe_producer>)` 每次新建一條 pipe，寫的那一端跟著 `Read` 送，pipe 不重用。
+   - machopo 的 ring 重用，所以 handle 只在新建時送一次，先給比較單純。
+   - Firefox、WebKit 的上傳不拉，沒有對應的做法。
 
 ## 待決定
 
 各段開始前：
 
-- 1b：TLA+ 寫成新的模組還是加進 `Pipe.tla`；`GetterRead` 帶新 ring 的 handle 的方式（照 RFC 0217 的 `Granted` 先給，還是跟著 `GetterRead`）。
 - 2a：`body` 和 `body_parts` 合不合併；`net` 的 `to_vec()` 拿不拿掉。
 
 ## 之後的可能

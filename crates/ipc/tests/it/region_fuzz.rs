@@ -1,6 +1,7 @@
 //! What the fuzzer runs on the regions (`fuzz/fuzz_targets/region.rs`
 //! includes this file): a pool and a table driven by the input against a
-//! plain model of them, the same for pipes' rings, and the input read as
+//! plain model of them, the same for pipes' rings (taken for a pipe this
+//! end opens or one its peer names, and withdrawn), and the input read as
 //! a payload that names regions and as one of the core's own messages.
 //! Nothing a peer sends may panic or reach outside a region (the fuzzer
 //! runs with ASan), a region is never written while what was put in it is
@@ -294,7 +295,7 @@ impl RingEnds {
     }
 
     fn step(&mut self, op: u8, number: u32, amount: usize) {
-        match op % 6 {
+        match op % 8 {
             0 => {
                 let len = match amount % 4 {
                     0 => MIN_REGION_LEN,
@@ -396,6 +397,41 @@ impl RingEnds {
                 assert_eq!(self.rings.give_back(number), was_pipes);
                 if was_pipes {
                     self.known.get_mut(&number).unwrap().pipe = None;
+                }
+            }
+            6 => {
+                // The peer names the ring a pull of it is to write: taken
+                // if it is one of these and no pipe's.
+                assert_eq!(self.rings.holds(number), self.known.contains_key(&number));
+                let expected = self
+                    .known
+                    .get(&number)
+                    .filter(|known| known.pipe.is_none())
+                    .map(|known| known.len);
+                assert_eq!(self.rings.take_number(number), expected);
+                if expected.is_some() {
+                    self.pipes = self.pipes.wrapping_add(1);
+                    self.known.get_mut(&number).unwrap().pipe = Some(RingPipe {
+                        id: self.pipes,
+                        sent: 0,
+                        read: 0,
+                    });
+                }
+            }
+            7 => {
+                // The peer withdraws a ring: gone if it is one of these
+                // and no pipe's.
+                let free = self
+                    .known
+                    .get(&number)
+                    .is_some_and(|known| known.pipe.is_none());
+                let gone = self.rings.remove(number);
+                assert_eq!(gone.is_some(), free);
+                if let Some(memory) = gone {
+                    let known = self.known.remove(&number).unwrap();
+                    assert_eq!(memory.len(), known.len);
+                    assert!(self.rings.memory(number).is_none());
+                    assert!(self.table.remove(number).is_some());
                 }
             }
             _ => {
@@ -515,7 +551,7 @@ fn seeds_run() {
     // Each operation, on regions there and not.
     let mut steps = Vec::new();
     for round in 0..40u8 {
-        for op in 0..7u8 {
+        for op in 0..8u8 {
             let amount =
                 (usize::from(round) * 7919 + usize::from(op) * 30011) % (3 * MIN_REGION_LEN);
             steps.extend([
