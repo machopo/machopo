@@ -45,11 +45,59 @@ use protocol::blob::WireFileInfo;
 use protocol::indexed_db::{
     EncodedIdbKey, IdbCursorDirection, IdbDatabaseInfo, IdbDatabaseMetadata, IdbIndexMetadata,
     IdbKeyPath, IdbKeyRange, IdbObjectStoreMetadata, IdbString, IdbWireIndexKeys,
+    MAX_IDB_CONNECTIONS_PER_RENDERER, MAX_IDB_DATABASES_PER_STORAGE_KEY,
+    MAX_IDB_DATABASES_WIRE_BYTES, MAX_IDB_INDEXES_PER_STORE, MAX_IDB_METADATA_WIRE_BYTES,
+    MAX_IDB_OBJECT_STORES, MAX_IDB_OPEN_DISK_DBS,
 };
 
 /// Default LRU cap on idle file-backed SQLite database connections kept open in
 /// memory. Active databases and in-memory databases are never evicted.
 pub const DEFAULT_MAX_IDLE_DBS: usize = 64;
+
+/// Default maximum queued payload bytes per renderer inside
+/// [`IndexedDbContext`] before rejecting further queued work with
+/// [`IdbError::PayloadTooLarge`].
+pub const DEFAULT_MAX_QUEUE_BYTES_PER_RENDERER: usize = 64 * 1024 * 1024;
+
+/// Default maximum queued operations per renderer inside [`IndexedDbContext`]
+/// before rejecting further queued work with [`IdbError::PayloadTooLarge`].
+pub const DEFAULT_MAX_QUEUE_OPS_PER_RENDERER: usize = 4_096;
+
+/// Resource limits enforced by [`IndexedDbEngine`] and [`IndexedDbContext`].
+///
+/// Production callers use [`Self::default`], which matches the shared wire
+/// constants in `protocol::indexed_db`; tests can construct smaller limits to
+/// exercise exhaustion and eviction deterministically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexedDbLimits {
+    pub max_idle_dbs: usize,
+    pub max_open_disk_dbs: usize,
+    pub max_connections_per_renderer: usize,
+    pub max_databases_per_storage_key: usize,
+    pub max_databases_wire_bytes: usize,
+    pub max_object_stores: usize,
+    pub max_indexes_per_store: usize,
+    pub max_metadata_wire_bytes: usize,
+    pub max_queue_bytes_per_renderer: usize,
+    pub max_queue_ops_per_renderer: usize,
+}
+
+impl Default for IndexedDbLimits {
+    fn default() -> Self {
+        Self {
+            max_idle_dbs: DEFAULT_MAX_IDLE_DBS,
+            max_open_disk_dbs: MAX_IDB_OPEN_DISK_DBS,
+            max_connections_per_renderer: MAX_IDB_CONNECTIONS_PER_RENDERER,
+            max_databases_per_storage_key: MAX_IDB_DATABASES_PER_STORAGE_KEY,
+            max_databases_wire_bytes: MAX_IDB_DATABASES_WIRE_BYTES,
+            max_object_stores: MAX_IDB_OBJECT_STORES,
+            max_indexes_per_store: MAX_IDB_INDEXES_PER_STORE,
+            max_metadata_wire_bytes: MAX_IDB_METADATA_WIRE_BYTES,
+            max_queue_bytes_per_renderer: DEFAULT_MAX_QUEUE_BYTES_PER_RENDERER,
+            max_queue_ops_per_renderer: DEFAULT_MAX_QUEUE_OPS_PER_RENDERER,
+        }
+    }
+}
 
 /// Maximum number of live server-side cursors permitted concurrently within a
 /// single transaction.

@@ -832,7 +832,6 @@ MUST_USE_BOUNDARY_CRATES = ("browser", "compositor", "protocol", "renderer", "vi
 LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/browser/src/broadcast_channel.rs": 1,
     "crates/browser/src/content_settings.rs": 2,
-    "crates/browser/src/dom_storage.rs": 1,
     "crates/browser/src/font_data_service.rs": 1,
     "crates/browser/src/port_router.rs": 1,
     "crates/browser/src/render_process_host.rs": 8,
@@ -953,10 +952,8 @@ def let_underscore_must_use_problems(
 # `std::sync::mpsc::channel()`). New browser-side queues must be bounded.
 BROWSER_UNBOUNDED_CHANNELS_ALLOWED = {
     "crates/browser/src/content_settings.rs": 1,
-    "crates/browser/src/dom_storage.rs": 1,
     "crates/browser/src/font_data_service.rs": 1,
     "crates/browser/src/render_process_host.rs": 1,
-    "crates/indexed_db/src/context.rs": 1,
     "crates/net/src/cookies/sqlite_persistent_cookie_store.rs": 1,
     "crates/net/src/http_cache/sql_store.rs": 1,
     "crates/net/src/lib.rs": 2,

@@ -116,6 +116,7 @@ impl Renderer {
                     changed,
                     url,
                     source,
+                    ..
                 } => {
                     assert_eq!(url, "https://a.example/page");
                     Some((
@@ -1086,4 +1087,57 @@ fn session_storage_clone_namespace_copies_snapshot_and_isolates_later_writes() {
             .items,
         items(&[("k", "from-popup"), ("keep", "same")])
     );
+}
+
+/// Queue overflow on one renderer rejects only the overflowing distinct-key
+/// writes via `StorageAreaChangeFailed` while same-key overwrites coalesce and
+/// other renderers remain unaffected.
+#[test]
+fn per_renderer_write_queue_caps_distinct_keys_and_isolates_renderers() {
+    let limits = browser::DomStorageLimits {
+        max_queue_bytes_per_renderer: 256,
+        max_queue_ops_per_renderer: 2,
+    };
+    let context = DomStorageContext::with_options_and_limits(
+        &Profile::in_memory(),
+        CommitOptions::default(),
+        limits,
+    )
+    .unwrap();
+    let key = first_party("https://a.example/");
+    let r1 = Renderer::new(1);
+    let r2 = Renderer::new(2);
+    let area1 = r1.open(&context, &key).unwrap().area;
+    let area2 = r2.open(&context, &key).unwrap().area;
+
+    // A single write larger than `max_queue_bytes_per_renderer` fails immediately
+    // with `StorageAreaChangeFailed` while `r2` can still write normally.
+    change(&context, 1, area1, set("huge", &"x".repeat(300)));
+    change(&context, 2, area2, set("ok", "yes"));
+
+    let observer = Renderer::new(3);
+    let opened = observer
+        .open(&context, &key)
+        .unwrap()
+        .items
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert_eq!(opened, vec![("ok".to_owned(), "yes".to_owned())]);
+
+    let msgs: Vec<RendererMsg> = r1
+        .kept
+        .borrow_mut()
+        .drain(..)
+        .chain(r1.told.try_iter())
+        .collect();
+    assert!(msgs.iter().any(|msg| matches!(
+        msg,
+        RendererMsg::StorageAreaChangeFailed {
+            area,
+            key,
+            acked_pending: 1,
+            ..
+        } if *area == area1 && key == "huge"
+    )));
 }

@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 
 use protocol::blob::BlobError;
-use protocol::indexed_db::{IdbDatabaseInfo, IdbString, IdbTransactionMode, MAX_DB_VERSION};
+use protocol::indexed_db::{
+    BoundedIdbDatabases, IdbDatabaseInfo, IdbString, IdbTransactionMode, MAX_DB_VERSION,
+    MAX_IDB_NAME_UTF16_UNITS,
+};
 use site::StorageKey;
 
 use crate::catalog::{
@@ -15,12 +18,12 @@ use crate::catalog::{
     sweep_retired_files,
 };
 use crate::store::{
-    CursorState, DatabaseStore, OpenStoreError, StoreError, open_retired_readonly,
+    CursorState, DatabaseStore, OpenStoreError, SchemaLimits, StoreError, open_retired_readonly,
     read_sqlite_blob_chunk,
 };
 use crate::{
-    ClientId, ConnectionId, CursorId, DbInstanceId, IdbError, IdbEvent, QuerySource, Reply,
-    RequestId, TargetedEvent, TransactionId, TxOp, TxOpResult,
+    ClientId, ConnectionId, CursorId, DbInstanceId, IdbError, IdbEvent, IndexedDbLimits,
+    QuerySource, Reply, RequestId, TargetedEvent, TransactionId, TxOp, TxOpResult,
 };
 
 // High bit separates engine-allocated `versionchange` transaction ids from
@@ -321,10 +324,12 @@ impl<R> DbSlot<R> {
 /// Each request's [`Reply`] stays with the request until it is answered.
 pub struct IndexedDbEngine<R = u64> {
     dir: Option<PathBuf>,
-    max_idle_dbs: usize,
+    limits: IndexedDbLimits,
     catalog: Option<Catalog>,
     dbs: HashMap<DbKey, DbSlot<R>>,
-    conn_index: HashMap<ConnectionId, (ClientId, DbKey)>,
+    conn_index: HashMap<ConnectionId, (ClientId, u64, DbKey)>,
+    client_renderers: HashMap<ClientId, u64>,
+    renderer_conn_counts: HashMap<u64, usize>,
     tx_index: HashMap<TxKey, DbKey>,
     next_conn_id: u64,
     next_upgrade_tx_id: u64,
@@ -341,15 +346,29 @@ impl<R: Reply> IndexedDbEngine<R> {
     /// `db-*.deleted-*.sqlite*` files left behind in `dir` at startup.
     #[must_use]
     pub fn new(dir: Option<PathBuf>, max_idle_dbs: usize) -> Self {
+        Self::with_limits(
+            dir,
+            IndexedDbLimits {
+                max_idle_dbs,
+                ..IndexedDbLimits::default()
+            },
+        )
+    }
+
+    /// Creates an engine using custom [`IndexedDbLimits`].
+    #[must_use]
+    pub fn with_limits(dir: Option<PathBuf>, limits: IndexedDbLimits) -> Self {
         if let Some(dir) = dir.as_deref() {
             sweep_retired_files(dir);
         }
         Self {
             dir,
-            max_idle_dbs,
+            limits,
             catalog: None,
             dbs: HashMap::new(),
             conn_index: HashMap::new(),
+            client_renderers: HashMap::new(),
+            renderer_conn_counts: HashMap::new(),
             tx_index: HashMap::new(),
             next_conn_id: 1,
             next_upgrade_tx_id: UPGRADE_TX_ID_BASE.saturating_add(1),
@@ -359,6 +378,51 @@ impl<R: Reply> IndexedDbEngine<R> {
             evicted_live_instances: HashMap::new(),
             lru_tick: 0,
         }
+    }
+
+    /// Associates `client` with its owning `renderer_id` so per-renderer
+    /// connection limits account across all frames and workers hosted in the
+    /// same renderer process. Unregistered clients default to renderer `0`.
+    pub fn set_client_renderer(&mut self, client: ClientId, renderer_id: u64) {
+        self.client_renderers.insert(client, renderer_id);
+    }
+
+    /// Returns the number of currently open IndexedDB connections owned by
+    /// `renderer_id`.
+    #[must_use]
+    pub fn active_connection_count_for_renderer(&self, renderer_id: u64) -> usize {
+        self.renderer_conn_counts
+            .get(&renderer_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn renderer_for_client(&self, client: ClientId) -> u64 {
+        self.client_renderers.get(&client).copied().unwrap_or(0)
+    }
+
+    fn schema_limits(&self) -> SchemaLimits {
+        SchemaLimits {
+            max_object_stores: self.limits.max_object_stores,
+            max_indexes_per_store: self.limits.max_indexes_per_store,
+            max_metadata_wire_bytes: self.limits.max_metadata_wire_bytes,
+        }
+    }
+
+    fn insert_conn_index(&mut self, conn_id: ConnectionId, client: ClientId, db_key: DbKey) {
+        let renderer_id = self.renderer_for_client(client);
+        self.conn_index
+            .insert(conn_id, (client, renderer_id, db_key));
+        let count = self.renderer_conn_counts.entry(renderer_id).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    fn remove_conn_index(&mut self, conn_id: ConnectionId) {
+        remove_conn_index_entry(
+            &mut self.conn_index,
+            &mut self.renderer_conn_counts,
+            conn_id,
+        );
     }
 
     /// Returns the number of per-database SQLite instances currently held open.
@@ -470,8 +534,14 @@ impl<R: Reply> IndexedDbEngine<R> {
         if !dir.join(&filename).is_file() {
             return Err(BlobError::NotReadable);
         }
-        let mut store = DatabaseStore::open(Some(&dir), &filename, &db_key.storage_key, &name)
-            .map_err(|_| BlobError::NotReadable)?;
+        let mut store = DatabaseStore::open(
+            Some(&dir),
+            &filename,
+            &db_key.storage_key,
+            &name,
+            self.schema_limits(),
+        )
+        .map_err(|_| BlobError::NotReadable)?;
         if store.committed_version() == 0 {
             // Backing file was replaced as `.corrupt` after eviction; drop the
             // retired instance entry so stale handles stay unreadable.
@@ -488,20 +558,25 @@ impl<R: Reply> IndexedDbEngine<R> {
                 .max(store.next_blob_number());
         }
         let result = store.read_blob_chunk(blob_number, expected_size, offset, max_len);
-        if self.max_idle_dbs > 0 {
-            let tick = self.bump_tick();
-            if let Some(slot) = self.dbs.get_mut(&db_key) {
-                if slot.instance_id == instance_id && slot.store.is_none() {
-                    slot.store = Some(store);
-                    slot.last_used = tick;
-                }
-            } else {
-                self.evicted_live_instances.remove(&db_key);
-                let mut slot = DbSlot::new(instance_id, name, filename, tick);
-                slot.store = Some(store);
-                self.dbs.insert(db_key, slot);
+        if self.limits.max_idle_dbs > 0 && self.limits.max_open_disk_dbs > 0 {
+            if self.open_store_count() >= self.limits.max_open_disk_dbs {
+                self.evict_idle_file_dbs_to(self.limits.max_open_disk_dbs.saturating_sub(1));
             }
-            self.evict_idle_file_dbs();
+            if self.open_store_count() < self.limits.max_open_disk_dbs {
+                let tick = self.bump_tick();
+                if let Some(slot) = self.dbs.get_mut(&db_key) {
+                    if slot.instance_id == instance_id && slot.store.is_none() {
+                        slot.store = Some(store);
+                        slot.last_used = tick;
+                    }
+                } else {
+                    self.evicted_live_instances.remove(&db_key);
+                    let mut slot = DbSlot::new(instance_id, name, filename, tick);
+                    slot.store = Some(store);
+                    self.dbs.insert(db_key, slot);
+                }
+                self.evict_idle_file_dbs();
+            }
         }
         result
     }
@@ -556,8 +631,13 @@ impl<R: Reply> IndexedDbEngine<R> {
                 if has_pending
                     && let Some(dir) = self.dir.as_deref()
                     && dir.join(&filename).is_file()
-                    && let Ok(mut store) =
-                        DatabaseStore::open(Some(dir), &filename, &db_key.storage_key, &name)
+                    && let Ok(mut store) = DatabaseStore::open(
+                        Some(dir),
+                        &filename,
+                        &db_key.storage_key,
+                        &name,
+                        self.schema_limits(),
+                    )
                 {
                     if store.committed_version() == 0 {
                         drop(store);
@@ -638,6 +718,10 @@ impl<R: Reply> IndexedDbEngine<R> {
             list.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(list)
         };
+        let result = result.and_then(|list| {
+            self.check_databases_wire_limit(&list)?;
+            Ok(list)
+        });
         answer(
             out,
             client,
@@ -656,6 +740,18 @@ impl<R: Reply> IndexedDbEngine<R> {
         out: &mut Vec<TargetedEvent<R>>,
     ) {
         let request_id = RequestId(request.id());
+        if name.0.len() > MAX_IDB_NAME_UTF16_UNITS {
+            answer(
+                out,
+                client,
+                request,
+                IdbEvent::OpenError {
+                    request_id,
+                    error: IdbError::PayloadTooLarge,
+                },
+            );
+            return;
+        }
         let Some(sk) = storage_key.serialize() else {
             answer(
                 out,
@@ -704,6 +800,18 @@ impl<R: Reply> IndexedDbEngine<R> {
         out: &mut Vec<TargetedEvent<R>>,
     ) {
         let request_id = RequestId(request.id());
+        if name.0.len() > MAX_IDB_NAME_UTF16_UNITS {
+            answer(
+                out,
+                client,
+                request,
+                IdbEvent::DeleteError {
+                    request_id,
+                    error: IdbError::PayloadTooLarge,
+                },
+            );
+            return;
+        }
         let Some(sk) = storage_key.serialize() else {
             answer(
                 out,
@@ -768,7 +876,7 @@ impl<R: Reply> IndexedDbEngine<R> {
         request_id: RequestId,
         out: &mut Vec<TargetedEvent<R>>,
     ) {
-        let Some((owner, db_key)) = self.conn_index.get(&connection_id).cloned() else {
+        let Some((owner, _, db_key)) = self.conn_index.get(&connection_id).cloned() else {
             return;
         };
         if owner != client {
@@ -790,7 +898,7 @@ impl<R: Reply> IndexedDbEngine<R> {
         connection_id: ConnectionId,
         out: &mut Vec<TargetedEvent<R>>,
     ) {
-        let Some((owner, db_key)) = self.conn_index.get(&connection_id).cloned() else {
+        let Some((owner, _, db_key)) = self.conn_index.get(&connection_id).cloned() else {
             return;
         };
         if owner != client {
@@ -831,7 +939,7 @@ impl<R: Reply> IndexedDbEngine<R> {
             );
             return;
         }
-        let Some((owner, db_key)) = self.conn_index.get(&connection_id).cloned() else {
+        let Some((owner, _, db_key)) = self.conn_index.get(&connection_id).cloned() else {
             answer(
                 out,
                 client,
@@ -1197,7 +1305,7 @@ impl<R: Reply> IndexedDbEngine<R> {
             }
             for (conn_id_raw, conn) in slot.open_connections {
                 let connection_id = ConnectionId(conn_id_raw);
-                self.conn_index.remove(&connection_id);
+                self.remove_conn_index(connection_id);
                 emit(
                     out,
                     conn.client,
@@ -1330,7 +1438,11 @@ impl<R: Reply> IndexedDbEngine<R> {
                     upgrade.reply.forget();
                     slot.open_connections.remove(&conn_id.0);
                     self.tx_index.remove(&(client, tx_id));
-                    self.conn_index.remove(&conn_id);
+                    remove_conn_index_entry(
+                        &mut self.conn_index,
+                        &mut self.renderer_conn_counts,
+                        conn_id,
+                    );
                 }
 
                 // Abort client's active non-upgrade transactions.
@@ -1390,7 +1502,11 @@ impl<R: Reply> IndexedDbEngine<R> {
                     .collect();
                 for conn_id_raw in doomed_conns {
                     slot.open_connections.remove(&conn_id_raw);
-                    self.conn_index.remove(&ConnectionId(conn_id_raw));
+                    remove_conn_index_entry(
+                        &mut self.conn_index,
+                        &mut self.renderer_conn_counts,
+                        ConnectionId(conn_id_raw),
+                    );
                     if let Some(front) = slot.connection_queue.front_mut()
                         && let ConnRequestPhase::WaitingForClose { pending_acks, .. } =
                             &mut front.phase
@@ -1414,6 +1530,7 @@ impl<R: Reply> IndexedDbEngine<R> {
                 }
             }
         }
+        self.client_renderers.remove(&client);
     }
 
     fn pump_db(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent<R>>) {
@@ -1891,7 +2008,7 @@ impl<R: Reply> IndexedDbEngine<R> {
                 if let Some(slot) = self.dbs.get_mut(db_key) {
                     slot.open_connections.remove(&upgrade.connection_id.0);
                 }
-                self.conn_index.remove(&upgrade.connection_id);
+                self.remove_conn_index(upgrade.connection_id);
                 answer(
                     out,
                     upgrade.client,
@@ -1959,7 +2076,7 @@ impl<R: Reply> IndexedDbEngine<R> {
         end_tx(&mut tx, out, event);
         if let Some(upgrade) = upgrade {
             slot.open_connections.remove(&upgrade.connection_id.0);
-            self.conn_index.remove(&upgrade.connection_id);
+            self.remove_conn_index(upgrade.connection_id);
             if upgrade.old_version == 0 {
                 let _ = self.destroy_db_backing(db_key);
             }
@@ -2020,7 +2137,11 @@ impl<R: Reply> IndexedDbEngine<R> {
         }
         for id_raw in done {
             slot.open_connections.remove(&id_raw);
-            self.conn_index.remove(&ConnectionId(id_raw));
+            remove_conn_index_entry(
+                &mut self.conn_index,
+                &mut self.renderer_conn_counts,
+                ConnectionId(id_raw),
+            );
             if let Some(front) = slot.connection_queue.front_mut()
                 && let ConnRequestPhase::WaitingForClose { pending_acks, .. } = &mut front.phase
             {
@@ -2050,20 +2171,46 @@ impl<R: Reply> IndexedDbEngine<R> {
             )
         });
         if is_queued {
-            let is_delete = self.dbs.get(db_key).is_some_and(|slot| {
-                matches!(
-                    slot.connection_queue.front().map(|r| &r.kind),
-                    Some(ConnRequestKind::Delete)
-                )
+            let queued_info = self.dbs.get(db_key).and_then(|slot| {
+                let front = slot.connection_queue.front()?;
+                let open_target = match front.kind {
+                    ConnRequestKind::Open { version } => Some(version.unwrap_or(1)),
+                    ConnRequestKind::Delete => None,
+                };
+                Some((
+                    front.client,
+                    front.name.clone(),
+                    open_target,
+                    slot.store.is_none(),
+                ))
             });
-            let load_name = self
-                .dbs
-                .get(db_key)
-                .and_then(|slot| slot.connection_queue.front().map(|r| r.name.clone()));
-            let Some(name) = load_name else {
+            let Some((client, name, open_target, store_unloaded)) = queued_info else {
                 return false;
             };
-            if let Err(err) = self.ensure_store_loaded(db_key, &name) {
+            let is_delete = open_target.is_none();
+            if !is_delete && store_unloaded {
+                let renderer_id = self.renderer_for_client(client);
+                if self.active_connection_count_for_renderer(renderer_id)
+                    >= self.limits.max_connections_per_renderer
+                {
+                    if let Some(slot) = self.dbs.get_mut(db_key)
+                        && let Some(req) = slot.connection_queue.pop_front()
+                    {
+                        let request_id = req.request_id();
+                        answer(
+                            out,
+                            req.client,
+                            req.reply,
+                            IdbEvent::OpenError {
+                                request_id,
+                                error: IdbError::PayloadTooLarge,
+                            },
+                        );
+                    }
+                    return true;
+                }
+            }
+            if let Err(err) = self.ensure_store_loaded(db_key, &name, open_target) {
                 if let Some(slot) = self.dbs.get_mut(db_key)
                     && let Some(req) = slot.connection_queue.pop_front()
                 {
@@ -2331,6 +2478,21 @@ impl<R: Reply> IndexedDbEngine<R> {
         out: &mut Vec<TargetedEvent<R>>,
     ) {
         let request_id = req.request_id();
+        let renderer_id = self.renderer_for_client(req.client);
+        if self.active_connection_count_for_renderer(renderer_id)
+            >= self.limits.max_connections_per_renderer
+        {
+            answer(
+                out,
+                req.client,
+                req.reply,
+                IdbEvent::OpenError {
+                    request_id,
+                    error: IdbError::PayloadTooLarge,
+                },
+            );
+            return;
+        }
         let Some(conn_id) = self.alloc_conn_id() else {
             answer(
                 out,
@@ -2357,8 +2519,7 @@ impl<R: Reply> IndexedDbEngine<R> {
                 tx_count: 0,
             },
         );
-        self.conn_index
-            .insert(conn_id, (req.client, db_key.clone()));
+        self.insert_conn_index(conn_id, req.client, db_key.clone());
         answer(
             out,
             req.client,
@@ -2380,6 +2541,24 @@ impl<R: Reply> IndexedDbEngine<R> {
         out: &mut Vec<TargetedEvent<R>>,
     ) {
         let request_id = req.request_id();
+        let renderer_id = self.renderer_for_client(req.client);
+        if self.active_connection_count_for_renderer(renderer_id)
+            >= self.limits.max_connections_per_renderer
+        {
+            if old_version == 0 {
+                let _ = self.destroy_db_backing(db_key);
+            }
+            answer(
+                out,
+                req.client,
+                req.reply,
+                IdbEvent::OpenError {
+                    request_id,
+                    error: IdbError::PayloadTooLarge,
+                },
+            );
+            return;
+        }
         let (Some(conn_id), Some(tx_id)) = (self.alloc_conn_id(), self.alloc_upgrade_tx_id())
         else {
             answer(
@@ -2462,8 +2641,7 @@ impl<R: Reply> IndexedDbEngine<R> {
             commit_requested: false,
             abort_requested: None,
         }));
-        self.conn_index
-            .insert(conn_id, (req.client, db_key.clone()));
+        self.insert_conn_index(conn_id, req.client, db_key.clone());
         self.tx_index.insert((req.client, tx_id), db_key.clone());
         emit(
             out,
@@ -2494,7 +2672,81 @@ impl<R: Reply> IndexedDbEngine<R> {
         Ok(self.catalog.as_mut())
     }
 
-    fn ensure_store_loaded(&mut self, db_key: &DbKey, name: &IdbString) -> Result<(), IdbError> {
+    fn check_databases_wire_limit(&self, list: &[IdbDatabaseInfo]) -> Result<(), IdbError> {
+        let vec = list.to_vec();
+        let encoded =
+            BoundedIdbDatabases::try_encode(&vec).map_err(|_| IdbError::PayloadTooLarge)?;
+        if encoded.wire_len() > self.limits.max_databases_wire_bytes {
+            return Err(IdbError::PayloadTooLarge);
+        }
+        Ok(())
+    }
+
+    fn check_new_database_limit(
+        &mut self,
+        db_key: &DbKey,
+        name: &IdbString,
+        target_version: u64,
+    ) -> Result<(), IdbError> {
+        let filename = filename_for(&db_key.storage_key, &db_key.encoded_name);
+        let mut existing: Vec<IdbDatabaseInfo> = if let Some(dir) = self.dir.clone() {
+            if dir.join(&filename).exists() {
+                return Ok(());
+            }
+            if dir.exists() {
+                match self.ensure_catalog()? {
+                    Some(catalog) => catalog
+                        .list(&db_key.storage_key)
+                        .map_err(|err| IdbError::Unknown(err.into_message()))?,
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        if existing.iter().any(|info| info.name == *name) {
+            return Ok(());
+        }
+        let mut seen: BTreeSet<IdbString> = existing.iter().map(|info| info.name.clone()).collect();
+        for (key, slot) in &self.dbs {
+            if key.storage_key != db_key.storage_key {
+                continue;
+            }
+            if slot.store.is_none() {
+                continue;
+            }
+            let version = slot
+                .store
+                .as_ref()
+                .map_or(0, DatabaseStore::committed_version);
+            if version == 0 && slot.active_upgrade.is_none() {
+                continue;
+            }
+            if seen.insert(slot.name.clone()) {
+                existing.push(IdbDatabaseInfo {
+                    name: slot.name.clone(),
+                    version: version.max(1),
+                });
+            }
+        }
+        if existing.len() >= self.limits.max_databases_per_storage_key {
+            return Err(IdbError::PayloadTooLarge);
+        }
+        existing.push(IdbDatabaseInfo {
+            name: name.clone(),
+            version: target_version,
+        });
+        self.check_databases_wire_limit(&existing)
+    }
+
+    fn ensure_store_loaded(
+        &mut self,
+        db_key: &DbKey,
+        name: &IdbString,
+        create_target_version: Option<u64>,
+    ) -> Result<(), IdbError> {
         if self
             .dbs
             .get(db_key)
@@ -2506,18 +2758,31 @@ impl<R: Reply> IndexedDbEngine<R> {
             }
             return Ok(());
         }
+        if let Some(target_version) = create_target_version {
+            self.check_new_database_limit(db_key, name, target_version)?;
+        }
+        if self.dir.is_some() {
+            if self.open_store_count() >= self.limits.max_open_disk_dbs {
+                self.evict_idle_file_dbs_to(self.limits.max_open_disk_dbs.saturating_sub(1));
+            }
+            if self.open_store_count() >= self.limits.max_open_disk_dbs {
+                return Err(IdbError::PayloadTooLarge);
+            }
+        }
         let filename = filename_for(&db_key.storage_key, &db_key.encoded_name);
         if self.dir.is_some() {
             let _ = self.ensure_catalog()?;
         }
         let dir_ref = self.dir.as_deref();
-        let mut store = DatabaseStore::open(dir_ref, &filename, &db_key.storage_key, name)
-            .map_err(|err| match err {
-                OpenStoreError::NewerSchema(msg) | OpenStoreError::Failed(msg) => {
-                    tracing::warn!(%filename, %msg, "failed to open IndexedDB database");
-                    IdbError::Unknown(msg)
-                }
-            })?;
+        let schema_limits = self.schema_limits();
+        let mut store =
+            DatabaseStore::open(dir_ref, &filename, &db_key.storage_key, name, schema_limits)
+                .map_err(|err| match err {
+                    OpenStoreError::NewerSchema(msg) | OpenStoreError::Failed(msg) => {
+                        tracing::warn!(%filename, %msg, "failed to open IndexedDB database");
+                        IdbError::Unknown(msg)
+                    }
+                })?;
         let committed = store.committed_version();
         let existing_instance_id = self.dbs.get(db_key).map(|slot| slot.instance_id);
         let mut rotated_instance: Option<DbInstanceId> = None;
@@ -2730,7 +2995,7 @@ impl<R: Reply> IndexedDbEngine<R> {
             }
             for (conn_id_raw, conn) in slot.open_connections {
                 let connection_id = ConnectionId(conn_id_raw);
-                self.conn_index.remove(&connection_id);
+                self.remove_conn_index(connection_id);
                 emit(
                     out,
                     conn.client,
@@ -2804,8 +3069,32 @@ impl<R: Reply> IndexedDbEngine<R> {
                     }
                 }
             }
-            if idle_count <= self.max_idle_dbs {
+            if idle_count <= self.limits.max_idle_dbs {
                 break;
+            }
+            let Some((_, victim)) = oldest else {
+                break;
+            };
+            self.remove_live_slot(&victim);
+        }
+        self.evict_idle_file_dbs_to(self.limits.max_open_disk_dbs);
+    }
+
+    fn evict_idle_file_dbs_to(&mut self, max_open: usize) {
+        if self.dir.is_none() {
+            return;
+        }
+        while self.open_store_count() > max_open {
+            let mut oldest: Option<(u64, DbKey)> = None;
+            for (key, slot) in &self.dbs {
+                if slot.store.is_some()
+                    && slot.is_idle()
+                    && oldest
+                        .as_ref()
+                        .is_none_or(|(tick, _)| slot.last_used < *tick)
+                {
+                    oldest = Some((slot.last_used, key.clone()));
+                }
             }
             let Some((_, victim)) = oldest else {
                 break;
@@ -2936,6 +3225,24 @@ impl<R: Reply> IndexedDbEngine<R> {
     fn bump_tick(&mut self) -> u64 {
         self.lru_tick = self.lru_tick.saturating_add(1);
         self.lru_tick
+    }
+}
+
+fn remove_conn_index_entry(
+    conn_index: &mut HashMap<ConnectionId, (ClientId, u64, DbKey)>,
+    renderer_conn_counts: &mut HashMap<u64, usize>,
+    conn_id: ConnectionId,
+) {
+    if let Some((_, renderer_id, _)) = conn_index.remove(&conn_id) {
+        let empty = if let Some(count) = renderer_conn_counts.get_mut(&renderer_id) {
+            *count = count.saturating_sub(1);
+            *count == 0
+        } else {
+            false
+        };
+        if empty {
+            renderer_conn_counts.remove(&renderer_id);
+        }
     }
 }
 

@@ -1128,6 +1128,8 @@ struct GlobalHost {
     module_fetches: Rc<RefCell<HashSet<u64>>>,
     /// The blob URLs it registered and hasn't revoked.
     blob_urls: RefCell<HashSet<String>>,
+    /// Per-worker outbound IndexedDB `SubmitOp` throttle.
+    idb_throttle: Rc<RefCell<crate::blob::IdbSubmitThrottle>>,
     /// Set by `close()`: its loop ends after the task that closed it.
     closing: Rc<Cell<bool>>,
     shared: Arc<Shared>,
@@ -1508,31 +1510,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
     /// A request that isn't sent fails as on the main thread
     /// (`RendererIndexedDbSink`).
     fn send_indexed_db(&self, request: dom_api::OutboundIdbRequest) {
-        let (packed, guards) = crate::blob::pack_idb_host_request(request);
-        let (sent, failed) = match packed {
-            Ok(wire_request) => {
-                let failed = crate::blob::idb_not_sent(&wire_request);
-                let sent = self
-                    .to_browser
-                    .send(RendererHostMsg::IndexedDb(wire_request));
-                drop(guards);
-                match (sent, failed) {
-                    (Err(error), Some(failed)) => (Err(error), failed),
-                    _ => return,
-                }
-            }
-            Err(failed) => {
-                drop(guards);
-                (Err(protocol::control_channel::SendError::Refused), failed)
-            }
-        };
-        if let Some(abort) = failed.abort_request()
-            && let Err(error) = self.to_browser.send(RendererHostMsg::IndexedDb(abort))
-        {
-            // Gone, there is nothing to let go; an abort is short.
-            tracing::debug!(?error, "an IndexedDB abort was not sent");
-        }
-        self.not_sent(failed.id, sent);
+        self.idb_throttle.borrow_mut().send(request);
     }
 }
 
@@ -1684,6 +1662,10 @@ fn run(thread: WorkerThread) {
     } else {
         start.owner_referrer_policy
     };
+    let idb_throttle = Rc::new(RefCell::new(crate::blob::IdbSubmitThrottle::new(
+        to_browser.clone(),
+        not_sent_in(&tasks, worker_token),
+    )));
     let host = GlobalHost {
         id,
         token: worker_token,
@@ -1703,6 +1685,7 @@ fn run(thread: WorkerThread) {
         xhr_streams: xhr_streams.clone(),
         module_fetches: module_fetches.clone(),
         blob_urls: RefCell::new(HashSet::new()),
+        idb_throttle: Rc::clone(&idb_throttle),
         closing: closing.clone(),
         shared: shared.clone(),
     };
@@ -1853,6 +1836,7 @@ fn run(thread: WorkerThread) {
         &workers,
         &canvas_encoder,
         &blob_readers,
+        &idb_throttle,
         &websockets,
         &event_sources,
         &fetch_streams,
@@ -1998,6 +1982,10 @@ fn run_shared(thread: SharedWorkerThread) {
     let module_fetches = Rc::new(RefCell::new(HashSet::new()));
     let script_url =
         (!init.opaque && matches!(url.scheme(), "http" | "https")).then(|| url.as_str().to_owned());
+    let idb_throttle = Rc::new(RefCell::new(crate::blob::IdbSubmitThrottle::new(
+        to_browser.clone(),
+        not_sent_in(&tasks, worker_token),
+    )));
     let host = GlobalHost {
         id: 0,
         token: worker_token,
@@ -2014,6 +2002,7 @@ fn run_shared(thread: SharedWorkerThread) {
         xhr_streams: xhr_streams.clone(),
         module_fetches: module_fetches.clone(),
         blob_urls: RefCell::new(HashSet::new()),
+        idb_throttle: Rc::clone(&idb_throttle),
         closing: closing.clone(),
         shared: shared.clone(),
     };
@@ -2184,6 +2173,7 @@ fn run_shared(thread: SharedWorkerThread) {
         &workers,
         &canvas_encoder,
         &blob_readers,
+        &idb_throttle,
         &websockets,
         &event_sources,
         &fetch_streams,
@@ -2475,6 +2465,7 @@ fn run_worker_loop(
     workers: &Workers,
     canvas_encoder: &CanvasEncoder,
     blob_readers: &Rc<RefCell<crate::blob::BlobReaderManager>>,
+    idb_throttle: &Rc<RefCell<crate::blob::IdbSubmitThrottle>>,
     websockets: &Rc<RefCell<crate::websocket::WebSocketManager>>,
     event_sources: &Rc<RefCell<crate::eventsource::EventSourceManager>>,
     fetch_streams: &Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
@@ -2814,6 +2805,7 @@ fn run_worker_loop(
                     });
                 }
                 RendererMsg::IndexedDb { event, .. } => {
+                    idb_throttle.borrow_mut().on_client_event(0, &event);
                     let transport = blob_readers.borrow().transport();
                     let adopted = crate::blob::adopt_idb_client_event(Some(&transport), event);
                     engine.indexed_db_event(adopted);
@@ -2845,6 +2837,7 @@ fn run_worker_loop(
                 // A request of its failed: as the browser's answer would
                 // have come, after what is queued.
                 RendererMsg::RequestFailed { id, .. } => {
+                    idb_throttle.borrow_mut().on_request_failed(id);
                     // An IndexedDB request's is in the engine's table.
                     let failure = engine
                         .indexed_db_request_failure(id)
@@ -3365,13 +3358,20 @@ mod tests {
         scheduler: &Arc<MainThreadScheduler>,
         to_browser: crossbeam_channel::Sender<protocol::renderer::Routed<RendererHostMsg>>,
     ) -> GlobalHost {
+        let tasks = Arc::new(WorkerScheduler::default());
+        let token = WorkerToken::Dedicated(DedicatedWorkerToken([1; 16]));
+        let browser = BrowserSender::from(to_browser);
+        let idb_throttle = Rc::new(RefCell::new(crate::blob::IdbSubmitThrottle::new(
+            browser.clone(),
+            not_sent_in(&tasks, token),
+        )));
         GlobalHost {
             id: 1,
-            token: WorkerToken::Dedicated(DedicatedWorkerToken([1; 16])),
+            token,
             owner: Owner::Main,
             scheduler: scheduler.clone(),
-            to_browser: BrowserSender::from(to_browser),
-            tasks: Arc::new(WorkerScheduler::default()),
+            to_browser: browser,
+            tasks,
             origin: "https://a.example".to_owned(),
             loader: 1,
             owner_origin: "https://a.example".to_owned(),
@@ -3381,6 +3381,7 @@ mod tests {
             xhr_streams: Rc::default(),
             module_fetches: Rc::default(),
             blob_urls: RefCell::default(),
+            idb_throttle,
             closing: Rc::default(),
             shared: Arc::default(),
         }

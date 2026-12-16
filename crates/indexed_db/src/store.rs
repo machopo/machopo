@@ -7,9 +7,11 @@ use std::path::Path;
 
 use protocol::blob::{BlobError, MAX_BLOB_ITEMS, WireFileInfo};
 use protocol::indexed_db::{
-    EncodedIdbKey, IdbCursorDirection, IdbDatabaseMetadata, IdbIndexMetadata, IdbKey, IdbKeyPath,
-    IdbKeyRange, IdbObjectStoreMetadata, IdbString, IdbWireError, IdbWireIndexKey,
-    IdbWireIndexKeys, KEY_GENERATOR_EXHAUSTED, MAX_IPC_PAYLOAD_BYTES, MAX_KEY_GENERATOR_VALUE,
+    BoundedIdbMetadata, EncodedIdbKey, IdbCursorDirection, IdbDatabaseMetadata, IdbIndexMetadata,
+    IdbKey, IdbKeyPath, IdbKeyRange, IdbObjectStoreMetadata, IdbString, IdbWireError,
+    IdbWireIndexKey, IdbWireIndexKeys, KEY_GENERATOR_EXHAUSTED, MAX_IDB_INDEXES_PER_STORE,
+    MAX_IDB_METADATA_WIRE_BYTES, MAX_IDB_NAME_UTF16_UNITS, MAX_IDB_OBJECT_STORES,
+    MAX_IDB_RESULT_WIRE_BYTES, MAX_IPC_PAYLOAD_BYTES, MAX_KEY_GENERATOR_VALUE,
     advance_key_generator,
 };
 use sql::Database;
@@ -195,6 +197,75 @@ pub(crate) struct CursorState {
     exhausted: bool,
 }
 
+/// Per-database schema bounds enforced by [`DatabaseStore`] before committing
+/// structural DDL mutations so database metadata always fits in IPC bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SchemaLimits {
+    pub(crate) max_object_stores: usize,
+    pub(crate) max_indexes_per_store: usize,
+    pub(crate) max_metadata_wire_bytes: usize,
+}
+
+impl Default for SchemaLimits {
+    fn default() -> Self {
+        Self {
+            max_object_stores: MAX_IDB_OBJECT_STORES,
+            max_indexes_per_store: MAX_IDB_INDEXES_PER_STORE,
+            max_metadata_wire_bytes: MAX_IDB_METADATA_WIRE_BYTES,
+        }
+    }
+}
+
+/// Fixed wire-framing estimate charged per result entry (covers postcard tags,
+/// length varints, and struct delimiters so millions of 0-byte records fail
+/// fast before exceeding [`MAX_IDB_RESULT_WIRE_BYTES`]).
+const WIRE_OVERHEAD_PER_RECORD_BYTES: usize = 64;
+
+/// Fixed wire-framing estimate charged per [`StoredBlobRef`] slot returned
+/// inside a query or cursor result.
+const WIRE_OVERHEAD_PER_BLOB_BYTES: usize = 64;
+
+/// Tracks both raw payload bytes (bounded by [`MAX_IPC_PAYLOAD_BYTES`]) and
+/// wire-estimated bytes including per-record / per-blob framing overhead
+/// (bounded by [`MAX_IDB_RESULT_WIRE_BYTES`]).
+#[derive(Default)]
+struct ResultBudget {
+    raw: usize,
+    wire: usize,
+}
+
+impl ResultBudget {
+    fn charge(&mut self, raw_bytes: usize, fixed_overhead: usize) -> Result<(), IdbError> {
+        self.raw = self
+            .raw
+            .checked_add(raw_bytes)
+            .ok_or(IdbError::PayloadTooLarge)?;
+        if self.raw > MAX_IPC_PAYLOAD_BYTES {
+            return Err(IdbError::PayloadTooLarge);
+        }
+        let wire_cost = raw_bytes
+            .checked_add(fixed_overhead)
+            .ok_or(IdbError::PayloadTooLarge)?;
+        self.wire = self
+            .wire
+            .checked_add(wire_cost)
+            .ok_or(IdbError::PayloadTooLarge)?;
+        if self.wire > MAX_IDB_RESULT_WIRE_BYTES {
+            return Err(IdbError::PayloadTooLarge);
+        }
+        Ok(())
+    }
+
+    fn charge_blobs(&mut self, blobs: &[StoredBlobRef]) -> Result<(), IdbError> {
+        let meta_bytes = blobs_metadata_bytes(blobs).ok_or(IdbError::PayloadTooLarge)?;
+        let blob_overhead = blobs
+            .len()
+            .checked_mul(WIRE_OVERHEAD_PER_BLOB_BYTES)
+            .ok_or(IdbError::PayloadTooLarge)?;
+        self.charge(meta_bytes, blob_overhead)
+    }
+}
+
 /// Wraps one per-database SQLite file (or `:memory:` database) and caches its
 /// metadata for fast validation and `IDBDatabaseMetadata` snapshots.
 pub(crate) struct DatabaseStore {
@@ -209,6 +280,7 @@ pub(crate) struct DatabaseStore {
     next_blob_number: i64,
     committed_next_blob_number: i64,
     stores: BTreeMap<i64, StoreRecord>,
+    schema_limits: SchemaLimits,
 }
 
 /// Opens a retired on-disk schema v2 database strictly read-only without
@@ -501,6 +573,7 @@ impl DatabaseStore {
         filename: &str,
         storage_key: &str,
         name: &IdbString,
+        schema_limits: SchemaLimits,
     ) -> Result<Self, OpenStoreError> {
         let mut db = Database::open(dir, filename).map_err(map_open_err)?;
         db.migrate(DB_MIGRATIONS).map_err(map_open_err)?;
@@ -548,6 +621,7 @@ impl DatabaseStore {
             next_blob_number: 1,
             committed_next_blob_number: 1,
             stores: BTreeMap::new(),
+            schema_limits,
         };
         store.reload_metadata().map_err(|err| match err {
             StoreError::Corrupt(msg) | StoreError::Idb(IdbError::Unknown(msg)) => {
@@ -1076,6 +1150,15 @@ impl DatabaseStore {
         }
     }
 
+    fn check_metadata_wire_limit(&self, metadata: &IdbDatabaseMetadata) -> Result<(), StoreError> {
+        let encoded =
+            BoundedIdbMetadata::try_encode(metadata).map_err(|_| IdbError::PayloadTooLarge)?;
+        if encoded.wire_len() > self.schema_limits.max_metadata_wire_bytes {
+            return Err(IdbError::PayloadTooLarge.into());
+        }
+        Ok(())
+    }
+
     fn create_object_store(
         &mut self,
         id: i64,
@@ -1083,6 +1166,12 @@ impl DatabaseStore {
         key_path: Option<IdbKeyPath>,
         auto_increment: bool,
     ) -> Result<IdbObjectStoreMetadata, StoreError> {
+        if name.0.len() > MAX_IDB_NAME_UTF16_UNITS {
+            return Err(IdbError::PayloadTooLarge.into());
+        }
+        if key_path.as_ref().is_some_and(|kp| !kp.is_within_bounds()) {
+            return Err(IdbError::PayloadTooLarge.into());
+        }
         if id < self.next_store_id || self.stores.contains_key(&id) {
             return Err(IdbError::Data.into());
         }
@@ -1098,6 +1187,19 @@ impl DatabaseStore {
         if self.stores.values().any(|store| store.name == name) {
             return Err(IdbError::Constraint.into());
         }
+        if self.stores.len() >= self.schema_limits.max_object_stores {
+            return Err(IdbError::PayloadTooLarge.into());
+        }
+        let mut candidate = self.metadata();
+        candidate.next_store_id = next_store_id;
+        candidate.object_stores.push(IdbObjectStoreMetadata {
+            id,
+            name: name.clone(),
+            key_path: key_path.clone(),
+            auto_increment,
+            indexes: Vec::new(),
+        });
+        self.check_metadata_wire_limit(&candidate)?;
         let encoded_name = name.encode_sortable();
         let encoded_kp = key_path
             .as_ref()
@@ -1183,6 +1285,9 @@ impl DatabaseStore {
         store_id: i64,
         new_name: IdbString,
     ) -> Result<(), StoreError> {
+        if new_name.0.len() > MAX_IDB_NAME_UTF16_UNITS {
+            return Err(IdbError::PayloadTooLarge.into());
+        }
         let Some(existing) = self.stores.get(&store_id) else {
             return Err(IdbError::NotFound.into());
         };
@@ -1192,6 +1297,14 @@ impl DatabaseStore {
         if self.stores.values().any(|store| store.name == new_name) {
             return Err(IdbError::Constraint.into());
         }
+        let mut candidate = self.metadata();
+        for store in &mut candidate.object_stores {
+            if store.id == store_id {
+                store.name = new_name.clone();
+                break;
+            }
+        }
+        self.check_metadata_wire_limit(&candidate)?;
         let encoded_name = new_name.encode_sortable();
         self.with_savepoint(|conn| {
             conn.execute(
@@ -1221,6 +1334,9 @@ impl DatabaseStore {
         multi_entry: bool,
         backfill: Vec<IndexBackfillEntry>,
     ) -> Result<IdbIndexMetadata, StoreError> {
+        if name.0.len() > MAX_IDB_NAME_UTF16_UNITS || !key_path.is_within_bounds() {
+            return Err(IdbError::PayloadTooLarge.into());
+        }
         if id < self.next_index_id || self.stores.values().any(|s| s.indexes.contains_key(&id)) {
             return Err(IdbError::Data.into());
         }
@@ -1237,7 +1353,25 @@ impl DatabaseStore {
         if store.indexes.values().any(|index| index.name == name) {
             return Err(IdbError::Constraint.into());
         }
+        if store.indexes.len() >= self.schema_limits.max_indexes_per_store {
+            return Err(IdbError::PayloadTooLarge.into());
+        }
         validate_backfill_entries(&backfill)?;
+        let mut candidate = self.metadata();
+        candidate.next_index_id = next_index_id;
+        for store_meta in &mut candidate.object_stores {
+            if store_meta.id == store_id {
+                store_meta.indexes.push(IdbIndexMetadata {
+                    id,
+                    name: name.clone(),
+                    key_path: key_path.clone(),
+                    unique,
+                    multi_entry,
+                });
+                break;
+            }
+        }
+        self.check_metadata_wire_limit(&candidate)?;
 
         let encoded_name = name.encode_sortable();
         let encoded_kp = key_path.encode_blob().map_err(|_| IdbError::Syntax)?;
@@ -1334,6 +1468,9 @@ impl DatabaseStore {
         index_id: i64,
         new_name: IdbString,
     ) -> Result<(), StoreError> {
+        if new_name.0.len() > MAX_IDB_NAME_UTF16_UNITS {
+            return Err(IdbError::PayloadTooLarge.into());
+        }
         let Some(store) = self.stores.get(&store_id) else {
             return Err(IdbError::NotFound.into());
         };
@@ -1346,6 +1483,19 @@ impl DatabaseStore {
         if store.indexes.values().any(|index| index.name == new_name) {
             return Err(IdbError::Constraint.into());
         }
+        let mut candidate = self.metadata();
+        for store_meta in &mut candidate.object_stores {
+            if store_meta.id == store_id {
+                for index in &mut store_meta.indexes {
+                    if index.id == index_id {
+                        index.name = new_name.clone();
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        self.check_metadata_wire_limit(&candidate)?;
         let encoded_name = new_name.encode_sortable();
         self.with_savepoint(|conn| {
             conn.execute(
@@ -1681,7 +1831,7 @@ impl DatabaseStore {
         };
         let conn = self.db.connection();
         let mut raw_rows = Vec::new();
-        let mut total_bytes: usize = 0;
+        let mut budget = ResultBudget::default();
         {
             let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
             let rows = stmt
@@ -1691,25 +1841,14 @@ impl DatabaseStore {
                 .map_err(map_sqlite_err)?;
             for row in rows {
                 let (row_id, value) = row.map_err(map_sqlite_err)?;
-                total_bytes = total_bytes
-                    .checked_add(value.len())
-                    .ok_or(IdbError::PayloadTooLarge)?;
-                if total_bytes > MAX_IPC_PAYLOAD_BYTES {
-                    return Err(IdbError::PayloadTooLarge.into());
-                }
+                budget.charge(value.len(), WIRE_OVERHEAD_PER_RECORD_BYTES)?;
                 raw_rows.push((row_id, value));
             }
         }
         let mut out = Vec::with_capacity(raw_rows.len());
         for (row_id, value) in raw_rows {
             let blobs = load_record_blobs(conn, instance_id, row_id)?;
-            let meta_bytes = blobs_metadata_bytes(&blobs).ok_or(IdbError::PayloadTooLarge)?;
-            total_bytes = total_bytes
-                .checked_add(meta_bytes)
-                .ok_or(IdbError::PayloadTooLarge)?;
-            if total_bytes > MAX_IPC_PAYLOAD_BYTES {
-                return Err(IdbError::PayloadTooLarge.into());
-            }
+            budget.charge_blobs(&blobs)?;
             out.push(StoredValue { value, blobs });
         }
         Ok(out)
@@ -1753,7 +1892,7 @@ impl DatabaseStore {
         };
         let conn = self.db.connection();
         let mut raw_rows = Vec::new();
-        let mut total_bytes: usize = 0;
+        let mut budget = ResultBudget::default();
         {
             let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
             let rows = stmt
@@ -1771,25 +1910,14 @@ impl DatabaseStore {
                     .len()
                     .checked_add(value.len())
                     .ok_or(IdbError::PayloadTooLarge)?;
-                total_bytes = total_bytes
-                    .checked_add(entry_bytes)
-                    .ok_or(IdbError::PayloadTooLarge)?;
-                if total_bytes > MAX_IPC_PAYLOAD_BYTES {
-                    return Err(IdbError::PayloadTooLarge.into());
-                }
+                budget.charge(entry_bytes, WIRE_OVERHEAD_PER_RECORD_BYTES)?;
                 raw_rows.push((row_id, decode_stored_key(raw_key)?, value));
             }
         }
         let mut out = Vec::with_capacity(raw_rows.len());
         for (row_id, key, value) in raw_rows {
             let blobs = load_record_blobs(conn, instance_id, row_id)?;
-            let meta_bytes = blobs_metadata_bytes(&blobs).ok_or(IdbError::PayloadTooLarge)?;
-            total_bytes = total_bytes
-                .checked_add(meta_bytes)
-                .ok_or(IdbError::PayloadTooLarge)?;
-            if total_bytes > MAX_IPC_PAYLOAD_BYTES {
-                return Err(IdbError::PayloadTooLarge.into());
-            }
+            budget.charge_blobs(&blobs)?;
             out.push(RecordEntry { key, value, blobs });
         }
         Ok(out)
@@ -1833,15 +1961,10 @@ impl DatabaseStore {
             .query_map(params_from_iter(bind), |row| row.get::<_, Vec<u8>>(0))
             .map_err(map_sqlite_err)?;
         let mut out = Vec::new();
-        let mut total_bytes: usize = 0;
+        let mut budget = ResultBudget::default();
         for row in rows {
             let raw = row.map_err(map_sqlite_err)?;
-            total_bytes = total_bytes
-                .checked_add(raw.len())
-                .ok_or(IdbError::PayloadTooLarge)?;
-            if total_bytes > MAX_IPC_PAYLOAD_BYTES {
-                return Err(IdbError::PayloadTooLarge.into());
-            }
+            budget.charge(raw.len(), WIRE_OVERHEAD_PER_RECORD_BYTES)?;
             out.push(decode_stored_key(raw)?);
         }
         Ok(out)
@@ -1884,7 +2007,7 @@ impl DatabaseStore {
         }
         let conn = self.db.connection();
         let mut raw_rows = Vec::new();
-        let mut total_bytes: usize = 0;
+        let mut budget = ResultBudget::default();
         {
             let mut stmt = conn
                 .prepare_cached(
@@ -1906,25 +2029,14 @@ impl DatabaseStore {
                     .len()
                     .checked_add(value.len())
                     .ok_or(IdbError::PayloadTooLarge)?;
-                total_bytes = total_bytes
-                    .checked_add(entry_bytes)
-                    .ok_or(IdbError::PayloadTooLarge)?;
-                if total_bytes > MAX_IPC_PAYLOAD_BYTES {
-                    return Err(IdbError::PayloadTooLarge.into());
-                }
+                budget.charge(entry_bytes, WIRE_OVERHEAD_PER_RECORD_BYTES)?;
                 raw_rows.push((row_id, decode_stored_key(raw_key)?, value));
             }
         }
         let mut out = Vec::with_capacity(raw_rows.len());
         for (row_id, key, value) in raw_rows {
             let blobs = load_record_blobs(conn, instance_id, row_id)?;
-            let meta_bytes = blobs_metadata_bytes(&blobs).ok_or(IdbError::PayloadTooLarge)?;
-            total_bytes = total_bytes
-                .checked_add(meta_bytes)
-                .ok_or(IdbError::PayloadTooLarge)?;
-            if total_bytes > MAX_IPC_PAYLOAD_BYTES {
-                return Err(IdbError::PayloadTooLarge.into());
-            }
+            budget.charge_blobs(&blobs)?;
             out.push(RecordEntry { key, value, blobs });
         }
         Ok(out)
@@ -2259,6 +2371,14 @@ impl DatabaseStore {
                     }
                     None => (None, Vec::new()),
                 };
+                let mut budget = ResultBudget::default();
+                let entry_raw = raw_key
+                    .len()
+                    .checked_add(raw_pk.len())
+                    .and_then(|n| n.checked_add(value.as_ref().map_or(0, Vec::len)))
+                    .ok_or(IdbError::PayloadTooLarge)?;
+                budget.charge(entry_raw, WIRE_OVERHEAD_PER_RECORD_BYTES)?;
+                budget.charge_blobs(&blobs)?;
                 let key = decode_stored_key(raw_key)?;
                 let primary_key = decode_stored_key(raw_pk)?;
                 state.position = Some(key.clone());
@@ -2451,5 +2571,55 @@ fn map_open_err(err: sql::Error) -> OpenStoreError {
     match err {
         sql::Error::Newer { .. } => OpenStoreError::NewerSchema(err.to_string()),
         other => OpenStoreError::Failed(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_budget_allows_single_64mib_record_but_caps_empty_record_flood() {
+        let mut single = ResultBudget::default();
+        assert_eq!(
+            single.charge(MAX_IPC_PAYLOAD_BYTES, WIRE_OVERHEAD_PER_RECORD_BYTES),
+            Ok(())
+        );
+        assert_eq!(
+            single.charge(1, WIRE_OVERHEAD_PER_RECORD_BYTES),
+            Err(IdbError::PayloadTooLarge)
+        );
+
+        let mut empty_flood = ResultBudget::default();
+        let max_empty = MAX_IDB_RESULT_WIRE_BYTES / WIRE_OVERHEAD_PER_RECORD_BYTES;
+        for _ in 0..max_empty {
+            assert_eq!(
+                empty_flood.charge(0, WIRE_OVERHEAD_PER_RECORD_BYTES),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            empty_flood.charge(0, WIRE_OVERHEAD_PER_RECORD_BYTES),
+            Err(IdbError::PayloadTooLarge)
+        );
+
+        let mut blob_flood = ResultBudget::default();
+        let blob_ref = StoredBlobRef {
+            instance_id: DbInstanceId(1),
+            blob_number: Some(1),
+            size: 1,
+            content_type: String::new(),
+            file: None,
+        };
+        let batch = vec![blob_ref; 1024];
+        let mut batches = 0usize;
+        while blob_flood.charge_blobs(&batch).is_ok() {
+            batches += 1;
+            assert!(batches <= MAX_IDB_RESULT_WIRE_BYTES / (1024 * WIRE_OVERHEAD_PER_BLOB_BYTES));
+        }
+        assert_eq!(
+            batches,
+            MAX_IDB_RESULT_WIRE_BYTES / (1024 * WIRE_OVERHEAD_PER_BLOB_BYTES)
+        );
     }
 }

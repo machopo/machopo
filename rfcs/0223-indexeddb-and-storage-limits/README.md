@@ -194,11 +194,15 @@
 5. **（`1-1A`）`scripts/sanity.py` 對 `BoundedWire` 內部型別的檢核方式**：新增獨立的 `PROTOCOL_BOUNDED_WIRE_INNER_TYPES` 清單（與僅限 in-process 的 `PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED` 分開），列出 17 個僅透過 `BoundedWire<T, MAX>` 跨行程傳遞的 `crates/protocol/src/indexed_db.rs` 內部 payload 型別；同時檢查條目不可過期且不可與 `PROTOCOL_ROOT_MESSAGE_LIMIT` 重疊，並於 `scripts/sanity_boundary_test.py` 補上單元測試。
 6. **（`1-2A`）`BoundedWire` 在假 renderer 測試中的覆蓋方式**：`crates/browser/tests/it/message_generator.rs` 維持不改（既有的 `BoundedBigBuffer<MAX>` 反序列化路徑已直接餵入 `BoundedWire::decode()` 測試惡意位元組）；另於 `crates/protocol/tests/it/boundary.rs` 與 `crates/browser/src/indexed_db.rs` 補上損毀／超長 `BoundedWire` 負面測試，驗證 Browser IO 執行緒立即回報 `BadMessageReason::InvalidIndexedDbRequest`。
 
+2026-12-16 確認（第 2 階段細部決定）：
+
+7. **（`2-1A`）`dom_storage` 佇列合併寫入與 `dom/src/storage.rs` `pending` 對齊**：將 `crates/dom/src/storage.rs` 的 `Area::pending` 由 `VecDeque<Option<String>>` 改為比照 Blink `CachedStorageArea` 的 per-key 計數表（`HashMap<String, usize>` 加 `pending_clears: usize`），並在 `RendererMsg::StorageAreaChanged` 加上固定長度欄位 `acked_pending: u32`（預設 `1`）。當 `dom_storage` per-renderer 佇列合併 $k$ 筆同 `(area, key)` 寫入時，背景執行緒對寫入者回送 1 則帶 `acked_pending = k` 的事件（其他分頁仍收 1 則正常事件），避免交錯 key 寫入時的確認漂移且不增加額外事件。
+8. **（`2-2A`）`IndexedDbContext` per-renderer 排程與 `IndexedDbEngine` 暫停掛勾**：將 `renderer_id: u64` 帶入 `IndexedDbContext`（單元測試單一 renderer 預設 `0`），把背景工作佇列切為高優先控制佇列（`ForgetClient`、`AbortTransaction`、`CloseConnection`、`AckVersionChange`、`DeleteForStorageKey`、`ReadBlobChunk`、`ReleaseBlob`、`Flush`、`Close`）與 per-renderer 有界佇列（每 renderer `64 MiB`／`4_096` 筆，超限即不阻擋回報 `IdbError::PayloadTooLarge`），以 `VecDeque<u64>` round-robin 輪詢並預留 `paused_renderers: HashSet<u64>` 掛勾供第 3 階段結果視窗流控直接串接。
+
 ## 待決定
 
 各階段開工前逐段確認的細部實作事項：
 
-- **第 2 階段**：`dom_storage` 佇列合併寫入時如何對齊 `dom/src/storage.rs` 的 `entry.pending` 逐筆確認（如 `StorageAreaChanged` 附帶 `acked_pending: u32` 或僅於滿額時合併）；`IndexedDbContext` 在 `IndexedDbEngine` 暫停某 renderer 讀取時的 round-robin 調度細節。
 - **第 3 階段**：`AckResults` 批次門檻（`1 MiB`／`64` 則）與 4 支新 `tests/boundary/` 情境的記憶體門檻設定。
 
 ## 之後的可能

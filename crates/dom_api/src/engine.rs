@@ -2247,6 +2247,10 @@ pub trait ScriptEngine: ParserHost {
     /// which this engine's DOM opened (`dom`'s `storage_area_changed`):
     /// taken into the DOM's copy, `storage` events queued at its windows.
     /// An engine without `localStorage` drops it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards StorageAreaChanged fields including coalesced ack count"
+    )]
     fn storage_area_changed(
         &mut self,
         area: u64,
@@ -2255,15 +2259,30 @@ pub trait ScriptEngine: ParserHost {
         changed: bool,
         url: String,
         source: Option<u64>,
+        acked_pending: u32,
     ) {
-        let _ = (area, mutation, old_value, changed, url, source);
+        let _ = (
+            area,
+            mutation,
+            old_value,
+            changed,
+            url,
+            source,
+            acked_pending,
+        );
     }
 
     /// The browser refused a change this engine's DOM made to the
     /// `localStorage` area `area` (`dom`'s `storage_change_failed`): `key`
     /// is `value` again. An engine without `localStorage` drops it.
-    fn storage_change_failed(&mut self, area: u64, key: &str, value: Option<String>) {
-        let _ = (area, key, value);
+    fn storage_change_failed(
+        &mut self,
+        area: u64,
+        key: &str,
+        value: Option<String>,
+        acked_pending: u32,
+    ) {
+        let _ = (area, key, value, acked_pending);
     }
 
     /// Evicts loaded entries in the DOM's list of available images for `origin`

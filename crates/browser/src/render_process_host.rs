@@ -4673,7 +4673,7 @@ impl IoThreadHost {
         self.network.revoke_blob_urls_of(self.renderer_id);
         self.live_renderers
             .unregister_and_forget(self.renderer_id, &self.blobs);
-        self.dom_storage.forget(self.renderer_id);
+        self.dom_storage.renderer_gone(self.renderer_id);
         self.indexed_db.forget_renderer(self.renderer_id);
         self.forward_on(Routed {
             local_root: None,

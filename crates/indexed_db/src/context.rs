@@ -1,21 +1,23 @@
 //! Single-threaded background service hosting [`IndexedDbEngine`] (mirrors
 //! `StoragePartition`'s `dom_storage` thread lifecycle and `closed_by`
-//! deadline shutdown).
+//! deadline shutdown), driven by per-renderer bounded work queues and a
+//! high-priority control queue woken by a [`Condvar`].
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use protocol::blob::BlobError;
-use protocol::indexed_db::{IdbString, IdbTransactionMode};
+use protocol::indexed_db::{IdbKeyPath, IdbString, IdbTransactionMode, IdbWireIndexKey};
 use site::StorageKey;
 
 use crate::{
-    ClientId, ConnectionId, DEFAULT_MAX_IDLE_DBS, DbInstanceId, IdbError, IdbEvent,
-    IndexedDbEngine, Reply, RequestId, TransactionId, TxOp,
+    ClientId, ConnectionId, DbInstanceId, IdbError, IdbEvent, IndexBackfillEntry, IndexedDbEngine,
+    IndexedDbLimits, Reply, RequestId, TransactionId, TxOp,
 };
 
 /// Callback receiving outbound IndexedDB replies and lifecycle events from the
@@ -23,9 +25,47 @@ use crate::{
 /// request an event answers ([`crate::TargetedEvent::reply`]).
 pub type OnEvent<R = u64> = Arc<dyn Fn(ClientId, IdbEvent, Option<R>) + Send + Sync>;
 
+enum ControlCommand<R> {
+    RegisterClient {
+        client: ClientId,
+        renderer_id: u64,
+    },
+    AckVersionChange {
+        client: ClientId,
+        connection_id: ConnectionId,
+        request_id: RequestId,
+    },
+    CloseConnection {
+        client: ClientId,
+        connection_id: ConnectionId,
+    },
+    AbortTransaction {
+        client: ClientId,
+        transaction_id: TransactionId,
+        error: IdbError,
+        canceled_begin: Option<R>,
+        canceled_ops: Vec<R>,
+    },
+    ForgetClient {
+        client: ClientId,
+    },
+    ReadBlobChunk {
+        instance_id: DbInstanceId,
+        blob_number: i64,
+        expected_size: u64,
+        offset: u64,
+        max_len: usize,
+        reply: Sender<Result<Vec<u8>, BlobError>>,
+    },
+    ReleaseBlob {
+        instance_id: DbInstanceId,
+        blob_number: i64,
+    },
+}
+
 /// A request's [`Reply`] rides its command: a command the thread never runs
 /// (sent after `close`, or still queued when the thread ends) drops it.
-enum Command<R> {
+enum RendererCommand<R> {
     Databases {
         client: ClientId,
         request: R,
@@ -44,15 +84,6 @@ enum Command<R> {
         storage_key: StorageKey,
         name: IdbString,
     },
-    AckVersionChange {
-        client: ClientId,
-        connection_id: ConnectionId,
-        request_id: RequestId,
-    },
-    CloseConnection {
-        client: ClientId,
-        connection_id: ConnectionId,
-    },
     BeginTransaction {
         client: ClientId,
         connection_id: ConnectionId,
@@ -70,39 +101,376 @@ enum Command<R> {
         client: ClientId,
         transaction_id: TransactionId,
     },
-    AbortTransaction {
+    CloseConnection {
         client: ClientId,
-        transaction_id: TransactionId,
-        error: IdbError,
+        connection_id: ConnectionId,
     },
-    ForgetClient {
-        client: ClientId,
-    },
+}
+
+impl<R: Reply> RendererCommand<R> {
+    fn client(&self) -> ClientId {
+        match self {
+            Self::Databases { client, .. }
+            | Self::Open { client, .. }
+            | Self::DeleteDatabase { client, .. }
+            | Self::BeginTransaction { client, .. }
+            | Self::SubmitOp { client, .. }
+            | Self::CommitTransaction { client, .. }
+            | Self::CloseConnection { client, .. } => *client,
+        }
+    }
+
+    fn forget_reply(self) {
+        match self {
+            Self::Databases { request, .. }
+            | Self::Open { request, .. }
+            | Self::DeleteDatabase { request, .. }
+            | Self::SubmitOp { request, .. } => request.forget(),
+            Self::BeginTransaction { transaction, .. } => transaction.forget(),
+            Self::CommitTransaction { .. } | Self::CloseConnection { .. } => {}
+        }
+    }
+
+    fn into_overflow_event(self) -> Option<(ClientId, IdbEvent, Option<R>)> {
+        match self {
+            Self::Databases {
+                client, request, ..
+            } => {
+                let request_id = RequestId(request.id());
+                Some((
+                    client,
+                    IdbEvent::DatabasesResult {
+                        request_id,
+                        result: Err(IdbError::PayloadTooLarge),
+                    },
+                    Some(request),
+                ))
+            }
+            Self::Open {
+                client, request, ..
+            } => {
+                let request_id = RequestId(request.id());
+                Some((
+                    client,
+                    IdbEvent::OpenError {
+                        request_id,
+                        error: IdbError::PayloadTooLarge,
+                    },
+                    Some(request),
+                ))
+            }
+            Self::DeleteDatabase {
+                client, request, ..
+            } => {
+                let request_id = RequestId(request.id());
+                Some((
+                    client,
+                    IdbEvent::DeleteError {
+                        request_id,
+                        error: IdbError::PayloadTooLarge,
+                    },
+                    Some(request),
+                ))
+            }
+            Self::BeginTransaction {
+                client,
+                transaction,
+                ..
+            } => {
+                let transaction_id = TransactionId(transaction.id());
+                Some((
+                    client,
+                    IdbEvent::TransactionAbort {
+                        transaction_id,
+                        error: IdbError::PayloadTooLarge,
+                    },
+                    Some(transaction),
+                ))
+            }
+            Self::SubmitOp {
+                client,
+                transaction_id,
+                request,
+                ..
+            } => {
+                let request_id = RequestId(request.id());
+                Some((
+                    client,
+                    IdbEvent::OpResult {
+                        transaction_id,
+                        request_id,
+                        result: Err(IdbError::PayloadTooLarge),
+                    },
+                    Some(request),
+                ))
+            }
+            Self::CommitTransaction { .. } | Self::CloseConnection { .. } => None,
+        }
+    }
+}
+
+struct QueuedRendererCommand<R> {
+    seq: u64,
+    bytes: usize,
+    counts_toward_limit: bool,
+    cmd: RendererCommand<R>,
+}
+
+struct RendererQueue<R> {
+    items: VecDeque<QueuedRendererCommand<R>>,
+    queued_bytes: usize,
+    queued_ops: usize,
+}
+
+impl<R> Default for RendererQueue<R> {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+            queued_bytes: 0,
+            queued_ops: 0,
+        }
+    }
+}
+
+impl<R> RendererQueue<R> {
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn front_seq(&self) -> Option<u64> {
+        self.items.front().map(|item| item.seq)
+    }
+
+    fn can_accept(
+        queued_ops: usize,
+        queued_bytes: usize,
+        bytes: usize,
+        counts_toward_limit: bool,
+        limits: IndexedDbLimits,
+    ) -> bool {
+        if !counts_toward_limit {
+            return true;
+        }
+        let Some(next_ops) = queued_ops.checked_add(1) else {
+            return false;
+        };
+        if next_ops > limits.max_queue_ops_per_renderer {
+            return false;
+        }
+        let Some(next_bytes) = queued_bytes.checked_add(bytes) else {
+            return false;
+        };
+        next_bytes <= limits.max_queue_bytes_per_renderer
+    }
+
+    fn push(&mut self, item: QueuedRendererCommand<R>) {
+        if item.counts_toward_limit {
+            self.queued_ops = self.queued_ops.saturating_add(1);
+            self.queued_bytes = self.queued_bytes.saturating_add(item.bytes);
+        }
+        self.items.push_back(item);
+    }
+
+    fn pop_front(&mut self) -> Option<QueuedRendererCommand<R>> {
+        let item = self.items.pop_front()?;
+        if item.counts_toward_limit {
+            self.queued_ops = self.queued_ops.saturating_sub(1);
+            self.queued_bytes = self.queued_bytes.saturating_sub(item.bytes);
+        }
+        Some(item)
+    }
+
+    fn has_queued_begin_for(&self, client: ClientId, connection_id: ConnectionId) -> bool {
+        self.items.iter().any(|item| {
+            matches!(
+                item.cmd,
+                RendererCommand::BeginTransaction {
+                    client: c,
+                    connection_id: cid,
+                    ..
+                } if c == client && cid == connection_id
+            )
+        })
+    }
+}
+
+enum BarrierKind {
     DeleteForStorageKey {
         storage_key: StorageKey,
         done: Box<dyn FnOnce() + Send>,
-    },
-    ReadBlobChunk {
-        instance_id: DbInstanceId,
-        blob_number: i64,
-        expected_size: u64,
-        offset: u64,
-        max_len: usize,
-        reply: Sender<Result<Vec<u8>, BlobError>>,
-    },
-    ReleaseBlob {
-        instance_id: DbInstanceId,
-        blob_number: i64,
     },
     Flush(Sender<()>),
     Close,
 }
 
+struct BarrierCommand {
+    seq: u64,
+    kind: BarrierKind,
+}
+
+enum NextWork<R> {
+    Control(ControlCommand<R>),
+    Renderer(RendererCommand<R>),
+    Barrier(BarrierKind),
+}
+
+struct WorkState<R> {
+    limits: IndexedDbLimits,
+    next_seq: u64,
+    control: VecDeque<ControlCommand<R>>,
+    barriers: VecDeque<BarrierCommand>,
+    renderers: HashMap<u64, RendererQueue<R>>,
+    active_renderers: VecDeque<u64>,
+    paused_renderers: HashSet<u64>,
+    client_renderers: HashMap<ClientId, u64>,
+    closed: bool,
+    handles_dropped: bool,
+}
+
+impl<R> WorkState<R> {
+    fn new(limits: IndexedDbLimits) -> Self {
+        Self {
+            limits,
+            next_seq: 1,
+            control: VecDeque::new(),
+            barriers: VecDeque::new(),
+            renderers: HashMap::new(),
+            active_renderers: VecDeque::new(),
+            paused_renderers: HashSet::new(),
+            client_renderers: HashMap::new(),
+            closed: false,
+            handles_dropped: false,
+        }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        seq
+    }
+
+    fn renderer_for(&self, client: ClientId) -> u64 {
+        self.client_renderers.get(&client).copied().unwrap_or(0)
+    }
+
+    fn pop_renderer_work(&mut self, before_seq: Option<u64>) -> Option<RendererCommand<R>> {
+        let len = self.active_renderers.len();
+        for _ in 0..len {
+            let Some(rid) = self.active_renderers.pop_front() else {
+                break;
+            };
+            let is_empty = self.renderers.get(&rid).is_none_or(RendererQueue::is_empty);
+            if is_empty {
+                self.renderers.remove(&rid);
+                continue;
+            }
+            if self.paused_renderers.contains(&rid) {
+                self.active_renderers.push_back(rid);
+                continue;
+            }
+            let matches = self
+                .renderers
+                .get(&rid)
+                .and_then(RendererQueue::front_seq)
+                .is_some_and(|seq| before_seq.is_none_or(|limit| seq < limit));
+            if !matches {
+                self.active_renderers.push_back(rid);
+                continue;
+            }
+            let mut remove_queue = false;
+            let popped = if let Some(queue) = self.renderers.get_mut(&rid) {
+                let item = queue.pop_front();
+                remove_queue = queue.is_empty();
+                item
+            } else {
+                None
+            };
+            if remove_queue {
+                self.renderers.remove(&rid);
+            } else {
+                self.active_renderers.push_back(rid);
+            }
+            if let Some(item) = popped {
+                return Some(item.cmd);
+            }
+        }
+        None
+    }
+
+    fn pop_next(&mut self) -> Option<NextWork<R>> {
+        if let Some(ctrl) = self.control.pop_front() {
+            return Some(NextWork::Control(ctrl));
+        }
+        if let Some(barrier_seq) = self.barriers.front().map(|b| b.seq) {
+            if let Some(cmd) = self.pop_renderer_work(Some(barrier_seq)) {
+                return Some(NextWork::Renderer(cmd));
+            }
+            if let Some(barrier) = self.barriers.pop_front() {
+                return Some(NextWork::Barrier(barrier.kind));
+            }
+        }
+        self.pop_renderer_work(None).map(NextWork::Renderer)
+    }
+
+    fn drain_remaining_delete_barriers(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
+        let mut callbacks = Vec::new();
+        while let Some(barrier) = self.barriers.pop_front() {
+            if let BarrierKind::DeleteForStorageKey { done, .. } = barrier.kind {
+                callbacks.push(done);
+            }
+        }
+        callbacks
+    }
+}
+
+struct WorkQueue<R> {
+    state: Mutex<WorkState<R>>,
+    cvar: Condvar,
+}
+
+impl<R> WorkQueue<R> {
+    fn new(limits: IndexedDbLimits) -> Self {
+        Self {
+            state: Mutex::new(WorkState::new(limits)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn recv_next(&self) -> Option<NextWork<R>> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(work) = guard.pop_next() {
+                return Some(work);
+            }
+            if guard.handles_dropped {
+                return None;
+            }
+            guard = self
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
 struct Shared<R> {
-    to_thread: Sender<Command<R>>,
+    queue: Arc<WorkQueue<R>>,
+    on_event: OnEvent<R>,
     closed: AtomicBool,
     // Disconnected when the worker thread returns after draining queued work.
     ended: Receiver<()>,
+}
+
+impl<R> Drop for Shared<R> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.handles_dropped = true;
+        self.queue.cvar.notify_all();
+    }
 }
 
 /// Cloneable handle to one profile's background IndexedDB thread (Chromium's
@@ -124,7 +492,7 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
     /// dedicated per-database in-memory SQLite instances when `dir` is `None`).
     #[must_use]
     pub fn new(dir: Option<PathBuf>, on_event: OnEvent<R>) -> Self {
-        Self::with_max_idle_dbs(dir, DEFAULT_MAX_IDLE_DBS, on_event)
+        Self::with_limits(dir, IndexedDbLimits::default(), on_event)
     }
 
     /// Like [`Self::new`], overriding the LRU cap on idle file-backed SQLite
@@ -135,32 +503,101 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
         max_idle_dbs: usize,
         on_event: OnEvent<R>,
     ) -> Self {
-        let (to_thread, rx) = crossbeam_channel::unbounded();
+        Self::with_limits(
+            dir,
+            IndexedDbLimits {
+                max_idle_dbs,
+                ..IndexedDbLimits::default()
+            },
+            on_event,
+        )
+    }
+
+    /// Like [`Self::new`], overriding all [`IndexedDbLimits`].
+    #[must_use]
+    pub fn with_limits(
+        dir: Option<PathBuf>,
+        limits: IndexedDbLimits,
+        on_event: OnEvent<R>,
+    ) -> Self {
+        let queue = Arc::new(WorkQueue::new(limits));
+        let worker_queue = Arc::clone(&queue);
+        let worker_on_event = Arc::clone(&on_event);
         let (end_tx, ended) = crossbeam_channel::bounded::<()>(0);
         let spawn = thread::Builder::new()
             .name("indexed-db".to_owned())
             .spawn(move || {
                 let _end_guard = end_tx;
-                run_loop(IndexedDbEngine::new(dir, max_idle_dbs), rx, on_event);
+                run_loop(
+                    IndexedDbEngine::with_limits(dir, limits),
+                    &worker_queue,
+                    worker_on_event,
+                );
             });
         if let Err(err) = spawn {
             tracing::error!(%err, "failed to spawn indexed-db thread");
         }
         Self {
             shared: Arc::new(Shared {
-                to_thread,
+                queue,
+                on_event,
                 closed: AtomicBool::new(false),
                 ended,
             }),
         }
     }
 
-    pub fn databases(&self, client: ClientId, request: R, storage_key: StorageKey) {
-        self.send(Command::Databases {
+    /// Associates `client` with `renderer_id` for per-renderer queue isolation,
+    /// round-robin scheduling, pause hooks, and active connection limits.
+    /// Unregistered clients default to renderer `0`.
+    pub fn register_client(&self, client: ClientId, renderer_id: u64) {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut guard = self
+            .shared
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.closed {
+            return;
+        }
+        guard.client_renderers.insert(client, renderer_id);
+        guard.control.push_back(ControlCommand::RegisterClient {
             client,
-            request,
-            storage_key,
+            renderer_id,
         });
+        self.shared.queue.cvar.notify_one();
+    }
+
+    /// Pauses or resumes dequeuing of `renderer_id`'s per-renderer work queue
+    /// without affecting high-priority control commands or other renderers.
+    pub fn set_renderer_paused(&self, renderer_id: u64, paused: bool) {
+        let mut guard = self
+            .shared
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if paused {
+            guard.paused_renderers.insert(renderer_id);
+        } else if guard.paused_renderers.remove(&renderer_id) {
+            self.shared.queue.cvar.notify_one();
+        }
+    }
+
+    pub fn databases(&self, client: ClientId, request: R, storage_key: StorageKey) {
+        self.enqueue_renderer_command(
+            client,
+            0,
+            true,
+            RendererCommand::Databases {
+                client,
+                request,
+                storage_key,
+            },
+        );
     }
 
     pub fn open_database(
@@ -171,13 +608,19 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
         name: IdbString,
         version: Option<u64>,
     ) {
-        self.send(Command::Open {
+        let bytes = name.0.len().saturating_mul(2);
+        self.enqueue_renderer_command(
             client,
-            request,
-            storage_key,
-            name,
-            version,
-        });
+            bytes,
+            true,
+            RendererCommand::Open {
+                client,
+                request,
+                storage_key,
+                name,
+                version,
+            },
+        );
     }
 
     pub fn delete_database(
@@ -187,12 +630,18 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
         storage_key: StorageKey,
         name: IdbString,
     ) {
-        self.send(Command::DeleteDatabase {
+        let bytes = name.0.len().saturating_mul(2);
+        self.enqueue_renderer_command(
             client,
-            request,
-            storage_key,
-            name,
-        });
+            bytes,
+            true,
+            RendererCommand::DeleteDatabase {
+                client,
+                request,
+                storage_key,
+                name,
+            },
+        );
     }
 
     pub fn ack_version_change(
@@ -201,7 +650,7 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
         connection_id: ConnectionId,
         request_id: RequestId,
     ) {
-        self.send(Command::AckVersionChange {
+        self.push_control(ControlCommand::AckVersionChange {
             client,
             connection_id,
             request_id,
@@ -209,10 +658,52 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
     }
 
     pub fn close_connection(&self, client: ClientId, connection_id: ConnectionId) {
-        self.send(Command::CloseConnection {
-            client,
-            connection_id,
-        });
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut guard = self
+            .shared
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.closed {
+            return;
+        }
+        let renderer_id = guard.renderer_for(client);
+        let has_queued_begin = guard
+            .renderers
+            .get(&renderer_id)
+            .is_some_and(|q| q.has_queued_begin_for(client, connection_id));
+        if has_queued_begin {
+            let seq = guard.alloc_seq();
+            let was_empty = guard
+                .renderers
+                .get(&renderer_id)
+                .is_none_or(RendererQueue::is_empty);
+            guard
+                .renderers
+                .entry(renderer_id)
+                .or_default()
+                .push(QueuedRendererCommand {
+                    seq,
+                    bytes: 0,
+                    counts_toward_limit: false,
+                    cmd: RendererCommand::CloseConnection {
+                        client,
+                        connection_id,
+                    },
+                });
+            if was_empty {
+                guard.active_renderers.push_back(renderer_id);
+            }
+        } else {
+            guard.control.push_back(ControlCommand::CloseConnection {
+                client,
+                connection_id,
+            });
+        }
+        self.shared.queue.cvar.notify_one();
     }
 
     pub fn begin_transaction(
@@ -223,29 +714,55 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
         mode: IdbTransactionMode,
         scope: Vec<i64>,
     ) {
-        self.send(Command::BeginTransaction {
+        let bytes = scope.len().saturating_mul(std::mem::size_of::<i64>());
+        self.enqueue_renderer_command(
             client,
-            connection_id,
-            transaction,
-            mode,
-            scope,
-        });
+            bytes,
+            true,
+            RendererCommand::BeginTransaction {
+                client,
+                connection_id,
+                transaction,
+                mode,
+                scope,
+            },
+        );
     }
 
     pub fn submit_op(&self, client: ClientId, transaction_id: TransactionId, request: R, op: TxOp) {
-        self.send(Command::SubmitOp {
+        let bytes = tx_op_queue_bytes(&op);
+        let is_backfill = request.id() == 0;
+        let overflowed = self.try_enqueue_renderer_command(
             client,
-            transaction_id,
-            request,
-            op,
-        });
+            bytes,
+            true,
+            RendererCommand::SubmitOp {
+                client,
+                transaction_id,
+                request,
+                op,
+            },
+        );
+        if let Some(cmd) = overflowed {
+            if is_backfill {
+                cmd.forget_reply();
+                self.abort_transaction(client, transaction_id, IdbError::PayloadTooLarge);
+            } else if let Some((c, event, reply)) = cmd.into_overflow_event() {
+                (self.shared.on_event)(c, event, reply);
+            }
+        }
     }
 
     pub fn commit_transaction(&self, client: ClientId, transaction_id: TransactionId) {
-        self.send(Command::CommitTransaction {
+        self.enqueue_renderer_command(
             client,
-            transaction_id,
-        });
+            0,
+            false,
+            RendererCommand::CommitTransaction {
+                client,
+                transaction_id,
+            },
+        );
     }
 
     pub fn abort_transaction(
@@ -254,15 +771,119 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
         transaction_id: TransactionId,
         error: IdbError,
     ) {
-        self.send(Command::AbortTransaction {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut guard = self
+            .shared
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.closed {
+            return;
+        }
+        let renderer_id = guard.renderer_for(client);
+        let mut canceled_begin: Option<R> = None;
+        let mut canceled_ops: Vec<R> = Vec::new();
+        let mut remove_queue = false;
+        if let Some(queue) = guard.renderers.get_mut(&renderer_id) {
+            let mut kept = VecDeque::with_capacity(queue.items.len());
+            while let Some(item) = queue.items.pop_front() {
+                match item.cmd {
+                    RendererCommand::BeginTransaction {
+                        client: c,
+                        transaction,
+                        ..
+                    } if c == client && TransactionId(transaction.id()) == transaction_id => {
+                        if item.counts_toward_limit {
+                            queue.queued_ops = queue.queued_ops.saturating_sub(1);
+                            queue.queued_bytes = queue.queued_bytes.saturating_sub(item.bytes);
+                        }
+                        canceled_begin = Some(transaction);
+                    }
+                    RendererCommand::SubmitOp {
+                        client: c,
+                        transaction_id: tid,
+                        request,
+                        ..
+                    } if c == client && tid == transaction_id => {
+                        if item.counts_toward_limit {
+                            queue.queued_ops = queue.queued_ops.saturating_sub(1);
+                            queue.queued_bytes = queue.queued_bytes.saturating_sub(item.bytes);
+                        }
+                        canceled_ops.push(request);
+                    }
+                    RendererCommand::CommitTransaction {
+                        client: c,
+                        transaction_id: tid,
+                    } if c == client && tid == transaction_id => {}
+                    other => {
+                        kept.push_back(QueuedRendererCommand {
+                            seq: item.seq,
+                            bytes: item.bytes,
+                            counts_toward_limit: item.counts_toward_limit,
+                            cmd: other,
+                        });
+                    }
+                }
+            }
+            queue.items = kept;
+            remove_queue = queue.is_empty();
+        }
+        if remove_queue {
+            guard.renderers.remove(&renderer_id);
+        }
+        guard.control.push_back(ControlCommand::AbortTransaction {
             client,
             transaction_id,
             error,
+            canceled_begin,
+            canceled_ops,
         });
+        self.shared.queue.cvar.notify_one();
     }
 
     pub fn forget_client(&self, client: ClientId) {
-        self.send(Command::ForgetClient { client });
+        let mut forgotten = Vec::new();
+        {
+            let mut guard = self
+                .shared
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let renderer_id = guard.client_renderers.remove(&client).unwrap_or(0);
+            let mut remove_queue = false;
+            if let Some(queue) = guard.renderers.get_mut(&renderer_id) {
+                let mut kept = VecDeque::with_capacity(queue.items.len());
+                while let Some(item) = queue.items.pop_front() {
+                    if item.cmd.client() == client {
+                        if item.counts_toward_limit {
+                            queue.queued_ops = queue.queued_ops.saturating_sub(1);
+                            queue.queued_bytes = queue.queued_bytes.saturating_sub(item.bytes);
+                        }
+                        forgotten.push(item.cmd);
+                    } else {
+                        kept.push_back(item);
+                    }
+                }
+                queue.items = kept;
+                remove_queue = queue.is_empty();
+            }
+            if remove_queue {
+                guard.renderers.remove(&renderer_id);
+            }
+            if !guard.closed {
+                guard
+                    .control
+                    .push_back(ControlCommand::ForgetClient { client });
+                self.shared.queue.cvar.notify_one();
+            }
+        }
+        for cmd in forgotten {
+            cmd.forget_reply();
+        }
     }
 
     /// Force-deletes every IndexedDB database, live/retired blob store, and
@@ -274,11 +895,26 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
             done();
             return;
         }
-        if let Err(crossbeam_channel::SendError(Command::DeleteForStorageKey { done, .. })) = self
-            .shared
-            .to_thread
-            .send(Command::DeleteForStorageKey { storage_key, done })
+        let mut immediate_done = None;
         {
+            let mut guard = self
+                .shared
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.closed {
+                immediate_done = Some(done);
+            } else {
+                let seq = guard.alloc_seq();
+                guard.barriers.push_back(BarrierCommand {
+                    seq,
+                    kind: BarrierKind::DeleteForStorageKey { storage_key, done },
+                });
+                self.shared.queue.cvar.notify_one();
+            }
+        }
+        if let Some(done) = immediate_done {
             done();
         }
     }
@@ -297,20 +933,25 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
             return Err(BlobError::ShuttingDown);
         }
         let (reply, rx) = crossbeam_channel::bounded(1);
-        if self
-            .shared
-            .to_thread
-            .send(Command::ReadBlobChunk {
+        {
+            let mut guard = self
+                .shared
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.closed {
+                return Err(BlobError::ShuttingDown);
+            }
+            guard.control.push_back(ControlCommand::ReadBlobChunk {
                 instance_id,
                 blob_number,
                 expected_size,
                 offset,
                 max_len,
                 reply,
-            })
-            .is_err()
-        {
-            return Err(BlobError::ShuttingDown);
+            });
+            self.shared.queue.cvar.notify_one();
         }
         rx.recv().unwrap_or(Err(BlobError::ShuttingDown))
     }
@@ -318,18 +959,32 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
     /// Releases one active reference for `(instance_id, blob_number)` on the
     /// background thread.
     pub fn release_blob(&self, instance_id: DbInstanceId, blob_number: i64) {
-        self.send(Command::ReleaseBlob {
+        self.push_control(ControlCommand::ReleaseBlob {
             instance_id,
             blob_number,
         });
     }
 
-    /// Blocks until every previously queued command has finished running or the
-    /// background thread exits.
+    /// Blocks until every previously queued unpaused command has finished
+    /// running or the background thread exits.
     pub fn flush(&self) -> bool {
         let (tx, rx) = crossbeam_channel::bounded(0);
-        if self.shared.to_thread.send(Command::Flush(tx)).is_err() {
-            return false;
+        {
+            let mut guard = self
+                .shared
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.closed {
+                return false;
+            }
+            let seq = guard.alloc_seq();
+            guard.barriers.push_back(BarrierCommand {
+                seq,
+                kind: BarrierKind::Flush(tx),
+            });
+            self.shared.queue.cvar.notify_one();
         }
         matches!(rx.recv(), Err(crossbeam_channel::RecvError))
     }
@@ -337,7 +992,21 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
     /// Signals the background thread to stop once queued commands complete.
     pub fn close(&self) {
         self.shared.closed.store(true, Ordering::Relaxed);
-        let _ = self.shared.to_thread.send(Command::Close);
+        let mut guard = self
+            .shared
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !guard.closed {
+            guard.closed = true;
+            let seq = guard.alloc_seq();
+            guard.barriers.push_back(BarrierCommand {
+                seq,
+                kind: BarrierKind::Close,
+            });
+            self.shared.queue.cvar.notify_all();
+        }
     }
 
     /// Returns `true` if the background thread has exited by `deadline`.
@@ -349,118 +1018,363 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
         )
     }
 
-    fn send(&self, command: Command<R>) {
+    fn push_control(&self, cmd: ControlCommand<R>) {
         if self.shared.closed.load(Ordering::Relaxed) {
             return;
         }
-        if self.shared.to_thread.send(command).is_err() {
-            tracing::debug!("dropping IndexedDB command after background thread exit");
+        let mut guard = self
+            .shared
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.closed {
+            return;
+        }
+        guard.control.push_back(cmd);
+        self.shared.queue.cvar.notify_one();
+    }
+
+    fn try_enqueue_renderer_command(
+        &self,
+        client: ClientId,
+        bytes: usize,
+        counts_toward_limit: bool,
+        cmd: RendererCommand<R>,
+    ) -> Option<RendererCommand<R>> {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut guard = self
+            .shared
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.closed {
+            return None;
+        }
+        let renderer_id = guard.renderer_for(client);
+        let limits = guard.limits;
+        let (queued_ops, queued_bytes) = guard
+            .renderers
+            .get(&renderer_id)
+            .map_or((0, 0), |q| (q.queued_ops, q.queued_bytes));
+        if !RendererQueue::<R>::can_accept(
+            queued_ops,
+            queued_bytes,
+            bytes,
+            counts_toward_limit,
+            limits,
+        ) {
+            return Some(cmd);
+        }
+        let seq = guard.alloc_seq();
+        let was_empty = guard
+            .renderers
+            .get(&renderer_id)
+            .is_none_or(RendererQueue::is_empty);
+        guard
+            .renderers
+            .entry(renderer_id)
+            .or_default()
+            .push(QueuedRendererCommand {
+                seq,
+                bytes,
+                counts_toward_limit,
+                cmd,
+            });
+        if was_empty {
+            guard.active_renderers.push_back(renderer_id);
+        }
+        self.shared.queue.cvar.notify_one();
+        None
+    }
+
+    fn enqueue_renderer_command(
+        &self,
+        client: ClientId,
+        bytes: usize,
+        counts_toward_limit: bool,
+        cmd: RendererCommand<R>,
+    ) {
+        if let Some(overflowed) =
+            self.try_enqueue_renderer_command(client, bytes, counts_toward_limit, cmd)
+            && let Some((c, event, reply)) = overflowed.into_overflow_event()
+        {
+            (self.shared.on_event)(c, event, reply);
         }
     }
 }
 
-fn run_loop<R: Reply>(
-    mut engine: IndexedDbEngine<R>,
-    rx: Receiver<Command<R>>,
-    on_event: OnEvent<R>,
-) {
+fn key_path_queue_bytes(kp: &IdbKeyPath) -> usize {
+    match kp {
+        IdbKeyPath::Single(s) => s.0.len().saturating_mul(2),
+        IdbKeyPath::Sequence(items) => items
+            .iter()
+            .map(|s| s.0.len().saturating_mul(2))
+            .fold(0_usize, usize::saturating_add),
+    }
+}
+
+fn backfill_queue_bytes(entries: &[IndexBackfillEntry]) -> usize {
+    entries
+        .iter()
+        .map(|entry| {
+            let keys_bytes = entry
+                .keys
+                .iter()
+                .map(|k| k.as_bytes().len())
+                .fold(0_usize, usize::saturating_add);
+            entry
+                .primary_key
+                .as_bytes()
+                .len()
+                .saturating_add(keys_bytes)
+        })
+        .fold(0_usize, usize::saturating_add)
+}
+
+fn tx_op_queue_bytes(op: &TxOp) -> usize {
+    match op {
+        TxOp::CreateObjectStore { name, key_path, .. } => name
+            .0
+            .len()
+            .saturating_mul(2)
+            .saturating_add(key_path.as_ref().map_or(0, key_path_queue_bytes)),
+        TxOp::RenameObjectStore { new_name, .. } | TxOp::RenameIndex { new_name, .. } => {
+            new_name.0.len().saturating_mul(2)
+        }
+        TxOp::CreateIndex {
+            name,
+            key_path,
+            backfill,
+            ..
+        } => name
+            .0
+            .len()
+            .saturating_mul(2)
+            .saturating_add(key_path_queue_bytes(key_path))
+            .saturating_add(backfill_queue_bytes(backfill)),
+        TxOp::PopulateIndex { entries, .. } => backfill_queue_bytes(entries),
+        TxOp::Put { record, .. } => {
+            let key_len = record.key.as_ref().map_or(0, |k| k.as_bytes().len());
+            let blob_len = record
+                .blobs
+                .iter()
+                .map(|b| b.data.len())
+                .fold(0_usize, usize::saturating_add);
+            let idx_len = record
+                .index_keys
+                .iter()
+                .flat_map(|e| e.keys.iter())
+                .map(wire_index_key_bytes)
+                .fold(0_usize, usize::saturating_add);
+            key_len
+                .saturating_add(record.value.len())
+                .saturating_add(blob_len)
+                .saturating_add(idx_len)
+        }
+        TxOp::CursorUpdate {
+            value,
+            blobs,
+            index_keys,
+            ..
+        } => {
+            let blob_len = blobs
+                .iter()
+                .map(|b| b.data.len())
+                .fold(0_usize, usize::saturating_add);
+            let idx_len = index_keys
+                .iter()
+                .flat_map(|e| e.keys.iter())
+                .map(|k| k.as_bytes().len())
+                .fold(0_usize, usize::saturating_add);
+            value.len().saturating_add(blob_len).saturating_add(idx_len)
+        }
+        TxOp::Delete { range, .. }
+        | TxOp::Get { range, .. }
+        | TxOp::GetKey { range, .. }
+        | TxOp::GetAll { range, .. }
+        | TxOp::GetAllKeys { range, .. }
+        | TxOp::Count { range, .. }
+        | TxOp::OpenCursor { range, .. } => range.encoded_len().unwrap_or(usize::MAX),
+        TxOp::CursorContinue {
+            key, primary_key, ..
+        } => key
+            .as_ref()
+            .map_or(0, |k| k.as_bytes().len())
+            .saturating_add(primary_key.as_ref().map_or(0, |k| k.as_bytes().len())),
+        TxOp::DeleteObjectStore { .. }
+        | TxOp::DeleteIndex { .. }
+        | TxOp::Clear { .. }
+        | TxOp::ScanStoreRecords { .. }
+        | TxOp::CursorAdvance { .. }
+        | TxOp::CursorDelete { .. } => 0,
+    }
+}
+
+fn wire_index_key_bytes(key: &IdbWireIndexKey) -> usize {
+    match key {
+        IdbWireIndexKey::Exact(encoded) => encoded.as_bytes().len(),
+        IdbWireIndexKey::GeneratedPrimaryKey => 8,
+        IdbWireIndexKey::Array(items) => items
+            .iter()
+            .map(wire_index_key_bytes)
+            .fold(0_usize, usize::saturating_add),
+    }
+}
+
+fn run_loop<R: Reply>(mut engine: IndexedDbEngine<R>, queue: &WorkQueue<R>, on_event: OnEvent<R>) {
     let mut events = Vec::new();
-    while let Ok(command) = rx.recv() {
+    while let Some(work) = queue.recv_next() {
         events.clear();
-        match command {
-            Command::Databases {
-                client,
-                request,
-                storage_key,
-            } => engine.databases(client, request, &storage_key, &mut events),
-            Command::Open {
-                client,
-                request,
-                storage_key,
-                name,
-                version,
-            } => engine.open_database(client, request, &storage_key, name, version, &mut events),
-            Command::DeleteDatabase {
-                client,
-                request,
-                storage_key,
-                name,
-            } => engine.delete_database(client, request, &storage_key, name, &mut events),
-            Command::AckVersionChange {
-                client,
-                connection_id,
-                request_id,
-            } => engine.ack_version_change(client, connection_id, request_id, &mut events),
-            Command::CloseConnection {
-                client,
-                connection_id,
-            } => engine.close_connection(client, connection_id, &mut events),
-            Command::BeginTransaction {
-                client,
-                connection_id,
-                transaction,
-                mode,
-                scope,
-            } => engine.begin_transaction(
-                client,
-                connection_id,
-                transaction,
-                mode,
-                scope,
-                &mut events,
-            ),
-            Command::SubmitOp {
-                client,
-                transaction_id,
-                request,
-                op,
-            } => engine.submit_op(client, transaction_id, request, op, &mut events),
-            Command::CommitTransaction {
-                client,
-                transaction_id,
-            } => engine.commit_transaction(client, transaction_id, &mut events),
-            Command::AbortTransaction {
-                client,
-                transaction_id,
-                error,
-            } => engine.abort_transaction(client, transaction_id, error, &mut events),
-            Command::ForgetClient { client } => engine.forget_client(client, &mut events),
-            Command::DeleteForStorageKey { storage_key, done } => {
-                engine.delete_for_storage_key(&storage_key, &mut events);
-                for targeted in events.drain(..) {
-                    on_event(targeted.client, targeted.event, targeted.reply);
+        match work {
+            NextWork::Control(ctrl) => match ctrl {
+                ControlCommand::RegisterClient {
+                    client,
+                    renderer_id,
+                } => engine.set_client_renderer(client, renderer_id),
+                ControlCommand::AckVersionChange {
+                    client,
+                    connection_id,
+                    request_id,
+                } => engine.ack_version_change(client, connection_id, request_id, &mut events),
+                ControlCommand::CloseConnection {
+                    client,
+                    connection_id,
+                } => engine.close_connection(client, connection_id, &mut events),
+                ControlCommand::AbortTransaction {
+                    client,
+                    transaction_id,
+                    error,
+                    canceled_begin,
+                    canceled_ops,
+                } => {
+                    for reply in canceled_ops {
+                        let req_id = RequestId(reply.id());
+                        if req_id.0 != 0 {
+                            on_event(
+                                client,
+                                IdbEvent::OpResult {
+                                    transaction_id,
+                                    request_id: req_id,
+                                    result: Err(IdbError::Abort),
+                                },
+                                Some(reply),
+                            );
+                        } else {
+                            reply.forget();
+                        }
+                    }
+                    if let Some(tx_reply) = canceled_begin {
+                        on_event(
+                            client,
+                            IdbEvent::TransactionAbort {
+                                transaction_id,
+                                error,
+                            },
+                            Some(tx_reply),
+                        );
+                    } else {
+                        engine.abort_transaction(client, transaction_id, error, &mut events);
+                    }
                 }
-                done();
-            }
-            Command::ReadBlobChunk {
-                instance_id,
-                blob_number,
-                expected_size,
-                offset,
-                max_len,
-                reply,
-            } => {
-                let _ = reply.send(engine.read_blob_chunk(
+                ControlCommand::ForgetClient { client } => {
+                    engine.forget_client(client, &mut events);
+                }
+                ControlCommand::ReadBlobChunk {
                     instance_id,
                     blob_number,
                     expected_size,
                     offset,
                     max_len,
-                ));
-            }
-            Command::ReleaseBlob {
-                instance_id,
-                blob_number,
-            } => engine.release_blob(instance_id, blob_number),
-            Command::Flush(done) => drop(done),
-            Command::Close => {
-                while let Ok(cmd) = rx.try_recv() {
-                    if let Command::DeleteForStorageKey { done, .. } = cmd {
+                    reply,
+                } => {
+                    let _ = reply.send(engine.read_blob_chunk(
+                        instance_id,
+                        blob_number,
+                        expected_size,
+                        offset,
+                        max_len,
+                    ));
+                }
+                ControlCommand::ReleaseBlob {
+                    instance_id,
+                    blob_number,
+                } => engine.release_blob(instance_id, blob_number),
+            },
+            NextWork::Renderer(cmd) => match cmd {
+                RendererCommand::Databases {
+                    client,
+                    request,
+                    storage_key,
+                } => engine.databases(client, request, &storage_key, &mut events),
+                RendererCommand::Open {
+                    client,
+                    request,
+                    storage_key,
+                    name,
+                    version,
+                } => {
+                    engine.open_database(client, request, &storage_key, name, version, &mut events)
+                }
+                RendererCommand::DeleteDatabase {
+                    client,
+                    request,
+                    storage_key,
+                    name,
+                } => engine.delete_database(client, request, &storage_key, name, &mut events),
+                RendererCommand::BeginTransaction {
+                    client,
+                    connection_id,
+                    transaction,
+                    mode,
+                    scope,
+                } => engine.begin_transaction(
+                    client,
+                    connection_id,
+                    transaction,
+                    mode,
+                    scope,
+                    &mut events,
+                ),
+                RendererCommand::SubmitOp {
+                    client,
+                    transaction_id,
+                    request,
+                    op,
+                } => engine.submit_op(client, transaction_id, request, op, &mut events),
+                RendererCommand::CommitTransaction {
+                    client,
+                    transaction_id,
+                } => engine.commit_transaction(client, transaction_id, &mut events),
+                RendererCommand::CloseConnection {
+                    client,
+                    connection_id,
+                } => engine.close_connection(client, connection_id, &mut events),
+            },
+            NextWork::Barrier(barrier) => match barrier {
+                BarrierKind::DeleteForStorageKey { storage_key, done } => {
+                    engine.delete_for_storage_key(&storage_key, &mut events);
+                    for targeted in events.drain(..) {
+                        on_event(targeted.client, targeted.event, targeted.reply);
+                    }
+                    done();
+                }
+                BarrierKind::Flush(done) => drop(done),
+                BarrierKind::Close => {
+                    let callbacks = queue
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .drain_remaining_delete_barriers();
+                    for done in callbacks {
                         done();
                     }
+                    break;
                 }
-                break;
-            }
+            },
         }
         for targeted in events.drain(..) {
             on_event(targeted.client, targeted.event, targeted.reply);

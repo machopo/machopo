@@ -615,6 +615,9 @@ struct ThreadState {
     blob_transport: Arc<crate::blob::RendererBlobTransport>,
     /// Per-thread manager draining remote `Blob` `ipc::data_pipe` streams.
     blob_readers: Rc<RefCell<crate::blob::BlobReaderManager>>,
+    /// Per-thread outbound IndexedDB `SubmitOp` throttle capping unacknowledged
+    /// in-flight payload bytes and op count sent to the browser.
+    idb_throttle: Rc<RefCell<crate::blob::IdbSubmitThrottle>>,
     /// Per-thread manager multiplexing window-realm WebSocket IPC streams.
     websockets: Rc<RefCell<crate::websocket::WebSocketManager>>,
     event_sources: Rc<RefCell<crate::eventsource::EventSourceManager>>,
@@ -1010,6 +1013,15 @@ impl RenderThread {
                 documents::finish_fetch_stream(&fetch_finish_urls, &fetch_finish_agents, record);
             },
         );
+        let idb_not_sent_scheduler = Arc::downgrade(&scheduler);
+        let idb_throttle = Rc::new(RefCell::new(crate::blob::IdbSubmitThrottle::new(
+            to_browser.clone(),
+            Box::new(move |id, error| {
+                if let Some(scheduler) = idb_not_sent_scheduler.upgrade() {
+                    scheduler.post_not_sent(None, id, error);
+                }
+            }),
+        )));
         let font_decoder = Arc::new(crate::font_decoder::FontDecoder::new(scheduler.clone()));
         let web_fonts = crate::web_fonts::WebFonts::default();
         let workers = Rc::new(crate::worker_thread::Workers::new(
@@ -1059,6 +1071,7 @@ impl RenderThread {
                 crypto_worker,
                 blob_transport,
                 blob_readers,
+                idb_throttle,
                 websockets,
                 event_sources,
                 fetch_streams,
@@ -3127,6 +3140,10 @@ impl RenderThread {
                 scope_id,
                 event,
             } => {
+                self.thread
+                    .idb_throttle
+                    .borrow_mut()
+                    .on_client_event(scope_id, &event);
                 let adopted =
                     crate::blob::adopt_idb_client_event(Some(&self.thread.blob_transport), event);
                 if let Some(engine) = self.engine.as_mut() {
@@ -3392,6 +3409,7 @@ impl RenderThread {
             RendererMsg::RequestFailed {
                 id, worker: None, ..
             } => {
+                self.thread.idb_throttle.borrow_mut().on_request_failed(id);
                 if let Some(failure) = self.request_failure(local_root, id) {
                     return self.handle_message(local_root, failure);
                 }
@@ -3408,12 +3426,18 @@ impl RenderThread {
             | RendererMsg::FontUniqueName { .. }
             | RendererMsg::NewWindowCreated { .. }
             | RendererMsg::SyncResourceResponse { .. } => {}
-            RendererMsg::StorageAreaChangeFailed { area, key, value } => {
+            RendererMsg::StorageAreaChangeFailed {
+                area,
+                key,
+                value,
+                acked_pending,
+            } => {
                 if let Some(engine) = self.engine.as_mut() {
                     engine.storage_change_failed(
                         area,
                         &key,
                         value.map(protocol::BoundedStorageString::into_inner),
+                        acked_pending,
                     );
                 }
             }
@@ -3424,6 +3448,7 @@ impl RenderThread {
                 changed,
                 url,
                 source,
+                acked_pending,
             } => {
                 if let Some(engine) = self.engine.as_mut() {
                     let mutation = match change {
@@ -3447,6 +3472,7 @@ impl RenderThread {
                         changed,
                         String::from(url),
                         source,
+                        acked_pending,
                     );
                 }
             }
@@ -5536,9 +5562,12 @@ mod tests {
         let (thread, _from_renderer, _viz_rx) = make_test_thread();
         let (to_browser, from_renderer) = crossbeam_channel::unbounded();
         drop(from_renderer);
+        let sched = thread.thread.scheduler.clone();
         let sink = documents::RendererIndexedDbSink {
-            to_browser: BrowserSender::from(to_browser),
-            scheduler: thread.thread.scheduler.clone(),
+            throttle: Rc::new(RefCell::new(crate::blob::IdbSubmitThrottle::new(
+                BrowserSender::from(to_browser),
+                Box::new(move |id, error| sched.post_not_sent(None, id, error)),
+            ))),
         };
         let source = IdbSource::Document {
             loader: 7,

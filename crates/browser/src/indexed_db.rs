@@ -750,23 +750,27 @@ impl IndexedDbHost {
         to_renderer: RendererSender,
         request_ids: Arc<RequestIds>,
     ) -> Option<ClientId> {
-        let mut guard = self.router.write().unwrap_or_else(|e| e.into_inner());
-        let raw = guard.next_client_id;
-        guard.next_client_id = raw.checked_add(1)?;
-        let client = ClientId(raw);
-        guard.clients.insert(
-            client,
-            ClientRoute {
-                renderer_id,
-                worker,
-                scope_id,
-                to_renderer,
-                request_ids,
-            },
-        );
-        if let Some(WorkerToken::Shared(token)) = worker {
-            guard.shared_workers.insert((renderer_id, token), client);
-        }
+        let client = {
+            let mut guard = self.router.write().unwrap_or_else(|e| e.into_inner());
+            let raw = guard.next_client_id;
+            guard.next_client_id = raw.checked_add(1)?;
+            let client = ClientId(raw);
+            guard.clients.insert(
+                client,
+                ClientRoute {
+                    renderer_id,
+                    worker,
+                    scope_id,
+                    to_renderer,
+                    request_ids,
+                },
+            );
+            if let Some(WorkerToken::Shared(token)) = worker {
+                guard.shared_workers.insert((renderer_id, token), client);
+            }
+            client
+        };
+        self.context.register_client(client, renderer_id);
         Some(client)
     }
 

@@ -7244,41 +7244,15 @@ impl dom_api::StorageHost for RendererStorageHost {
 /// (`SetCookieFromString`). The engine gives the document's loader.
 /// Process-level outbound IndexedDB request sink installed once per engine.
 pub(super) struct RendererIndexedDbSink {
-    pub(super) to_browser: BrowserSender,
-    pub(super) scheduler: std::sync::Arc<crate::task_queue::MainThreadScheduler>,
+    pub(super) throttle: Rc<std::cell::RefCell<crate::blob::IdbSubmitThrottle>>,
 }
 
 impl dom_api::IndexedDbSink for RendererIndexedDbSink {
-    /// A request that isn't sent fails, after the tasks posted before, as
-    /// one the browser said failed would; a transaction's step that isn't
-    /// sent fails the transaction, and the browser, which waits on the
-    /// step, is told to let it go.
+    /// Sends `request` through the renderer's in-flight `SubmitOp` throttle.
+    /// Any request that fails to encode or send fails asynchronously in a task
+    /// of its own (and aborts the transaction for request-less steps).
     fn send(&self, request: dom_api::OutboundIdbRequest) {
-        let (packed, guards) = crate::blob::pack_idb_host_request(request);
-        let (error, failed) = match packed {
-            Ok(wire_request) => {
-                let failed = crate::blob::idb_not_sent(&wire_request);
-                let sent = self
-                    .to_browser
-                    .send(RendererHostMsg::IndexedDb(wire_request));
-                drop(guards);
-                match (sent, failed) {
-                    (Err(error), Some(failed)) => (error, failed),
-                    _ => return,
-                }
-            }
-            Err(failed) => {
-                drop(guards);
-                (protocol::control_channel::SendError::Refused, failed)
-            }
-        };
-        if let Some(abort) = failed.abort_request()
-            && let Err(error) = self.to_browser.send(RendererHostMsg::IndexedDb(abort))
-        {
-            // Gone, there is nothing to let go; an abort is short.
-            tracing::debug!(?error, "an IndexedDB abort was not sent");
-        }
-        self.scheduler.post_not_sent(None, failed.id, error);
+        self.throttle.borrow_mut().send(request);
     }
 }
 

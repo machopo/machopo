@@ -12,7 +12,7 @@
 //! the tab's documents all being here.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 
 use elise::{Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member, Persistent, WeakMember};
 
@@ -102,17 +102,61 @@ pub struct StorageEventValues {
 }
 
 /// An area's items, ordered by key (Chromium's `StorageAreaMap`), and,
-/// for a `localStorage` area, the keys of the changes made here the
-/// browser hasn't told back yet, in order (none for a clear; Blink's
-/// pending mutations): another renderer's change of such a key, which the
-/// browser made before this one's, is not taken.
+/// for a `localStorage` area, per-key counts of unacknowledged local changes
+/// plus a count of unacknowledged local `Clear`s (Blink's
+/// `CachedStorageArea::pending_mutations_by_key_`): another renderer's change
+/// of such a key, which the browser made before this one's, is not taken.
 #[derive(Default)]
 struct Area {
     items: Items,
     kind: Option<StorageKind>,
-    pending: VecDeque<Option<String>>,
+    pending_keys: HashMap<String, usize>,
+    pending_clears: usize,
     /// How many bytes its items may take (`Items::fits`), the host's.
     quota: usize,
+}
+
+impl Area {
+    fn record_pending(&mut self, mutation: &StorageMutation) {
+        match mutation.key() {
+            Some(key) => {
+                let count = self.pending_keys.entry(key.to_owned()).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+            None => {
+                self.pending_clears = self.pending_clears.saturating_add(1);
+            }
+        }
+    }
+
+    fn ack_pending_key(&mut self, key: &str, count: u32) {
+        let acked = usize::try_from(count).unwrap_or(usize::MAX);
+        if let Some(pending) = self.pending_keys.get_mut(key) {
+            *pending = pending.saturating_sub(acked);
+            if *pending == 0 {
+                self.pending_keys.remove(key);
+            }
+        }
+    }
+
+    fn ack_pending_mutation(&mut self, mutation: &StorageMutation, count: u32) {
+        match mutation.key() {
+            Some(key) => self.ack_pending_key(key, count),
+            None => {
+                let acked = usize::try_from(count).unwrap_or(usize::MAX);
+                self.pending_clears = self.pending_clears.saturating_sub(acked);
+            }
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending_keys.clear();
+        self.pending_clears = 0;
+    }
+
+    fn has_pending_for(&self, key: &str) -> bool {
+        self.pending_clears > 0 || self.pending_keys.contains_key(key)
+    }
 }
 
 /// An area's items, and the bytes they take as Chromium counts them for
@@ -238,7 +282,7 @@ impl<'gc> Cx<'_, 'gc> {
             entry.quota = quota;
             if let Some(items) = items {
                 entry.items = Items::new(items);
-                entry.pending.clear();
+                entry.clear_pending();
             }
         }
         let sources = &self.changes.storage.sources;
@@ -390,7 +434,7 @@ impl<'gc> Cx<'_, 'gc> {
             .unwrap_or_default();
         let kind = self.with_area(area, |entry| {
             if entry.kind == Some(StorageKind::Local) {
-                entry.pending.push_back(mutation.key().map(str::to_owned));
+                entry.record_pending(&mutation);
             }
             entry.kind
         });
@@ -429,6 +473,10 @@ impl<'gc> Cx<'_, 'gc> {
     /// here and not told back yet comes after it for the key (Blink's
     /// `MaybeApplyNonLocalMutationForKey`). A `storage` event is queued at
     /// each window of the area but the source's.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors StorageAreaChanged IPC fields including coalesced ack count"
+    )]
     pub fn storage_area_changed(
         &self,
         area: u64,
@@ -437,6 +485,7 @@ impl<'gc> Cx<'_, 'gc> {
         changed: bool,
         url: String,
         source: Option<u64>,
+        acked_pending: u32,
     ) {
         let known = self.with_area(area, |entry| {
             let clear_session = entry.kind == Some(StorageKind::Session)
@@ -447,23 +496,17 @@ impl<'gc> Cx<'_, 'gc> {
                 return false;
             }
             if source.is_some() {
-                entry.pending.pop_front();
+                entry.ack_pending_mutation(&mutation, acked_pending);
                 return true;
             }
-            let pending = |key: &str| {
-                entry
-                    .pending
-                    .iter()
-                    .any(|pending| pending.as_deref().is_none_or(|pending| pending == key))
-            };
             match &mutation {
                 StorageMutation::Set { key, value } => {
-                    if !pending(key) {
+                    if !entry.has_pending_for(key) {
                         entry.items.insert(key.clone(), value.clone());
                     }
                 }
                 StorageMutation::Remove { key } => {
-                    if !pending(key) {
+                    if !entry.has_pending_for(key) {
                         entry.items.remove(key);
                     }
                 }
@@ -472,7 +515,7 @@ impl<'gc> Cx<'_, 'gc> {
                         .items
                         .map
                         .keys()
-                        .filter(|key| pending(key))
+                        .filter(|key| entry.has_pending_for(key))
                         .cloned()
                         .collect();
                     entry
@@ -498,24 +541,24 @@ impl<'gc> Cx<'_, 'gc> {
         self.queue_storage_events(area, source, &event);
     }
 
-    /// The browser refused a change made here to the area `area`, the
-    /// first not told back (the item would have grown past the browser's
-    /// quota, which allows a little more than this DOM's: another renderer
-    /// filled the `localStorage` area meanwhile): `key` is the browser's
-    /// `value` again, unless a later change made here is of it (Blink's
-    /// `KeyChangeFailed`).
-    pub fn storage_change_failed(&self, area: u64, key: &str, value: Option<String>) {
+    /// The browser refused a change made here to the area `area` (`acked_pending`
+    /// counts how many coalesced mutations for `key` this failure settles): `key`
+    /// is the browser's `value` again, unless a later change made here is still
+    /// pending for it (Blink's `KeyChangeFailed`).
+    pub fn storage_change_failed(
+        &self,
+        area: u64,
+        key: &str,
+        value: Option<String>,
+        acked_pending: u32,
+    ) {
         self.with_area(area, |entry| {
             // A `sessionStorage` area's changes are this DOM's alone: none
             // after it.
             if entry.kind == Some(StorageKind::Local) {
-                entry.pending.pop_front();
+                entry.ack_pending_key(key, acked_pending);
             }
-            if entry
-                .pending
-                .iter()
-                .any(|pending| pending.as_deref().is_none_or(|pending| pending == key))
-            {
+            if entry.has_pending_for(key) {
                 return;
             }
             match value {

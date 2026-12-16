@@ -2,7 +2,7 @@
 //! grants and per-thread incremental `ipc::data_pipe` stream draining.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -342,6 +342,470 @@ pub(crate) fn idb_not_sent(request: &protocol::indexed_db::IdbHostRequest) -> Op
         | IdbHostRequest::ForgetScope { .. } => return None,
     };
     Some(IdbNotSent { id, abort })
+}
+
+/// Default renderer-side cap on unacknowledged in-flight IndexedDB `SubmitOp`
+/// payload bytes before holding additional ops in the renderer sandbox queue
+/// (32 MiB — half of the browser's 64 MiB per-renderer queue limit).
+pub(crate) const IDB_SUBMIT_THROTTLE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Default renderer-side cap on unacknowledged in-flight IndexedDB `SubmitOp`
+/// count before holding additional ops in the renderer sandbox queue.
+pub(crate) const IDB_SUBMIT_THROTTLE_MAX_OPS: usize = 1_024;
+
+struct QueuedIdbRequest {
+    scope_id: u64,
+    transaction_id: u64,
+    request_id: u64,
+    estimated_bytes: usize,
+    request: dom_api::OutboundIdbRequest,
+}
+
+/// Per-thread outbound IndexedDB `SubmitOp` throttle that caps in-flight
+/// unacknowledged `SubmitOp` payload bytes and count sent to the browser,
+/// holding excess ops (and dependent `CommitTransaction` calls) in FIFO order
+/// inside renderer sandbox memory until existing `OpResult` / transaction-end
+/// events free window space.
+pub(crate) struct IdbSubmitThrottle {
+    to_browser: BrowserSender,
+    on_not_sent: NotSent,
+    max_bytes: usize,
+    max_ops: usize,
+    in_flight: HashMap<(u64, u64, u64), usize>,
+    in_flight_bytes: usize,
+    queued: VecDeque<QueuedIdbRequest>,
+    queued_per_tx: HashMap<(u64, u64), usize>,
+}
+
+impl IdbSubmitThrottle {
+    pub(crate) fn new(to_browser: BrowserSender, on_not_sent: NotSent) -> Self {
+        Self::with_limits(
+            to_browser,
+            on_not_sent,
+            IDB_SUBMIT_THROTTLE_MAX_BYTES,
+            IDB_SUBMIT_THROTTLE_MAX_OPS,
+        )
+    }
+
+    pub(crate) fn with_limits(
+        to_browser: BrowserSender,
+        on_not_sent: NotSent,
+        max_bytes: usize,
+        max_ops: usize,
+    ) -> Self {
+        Self {
+            to_browser,
+            on_not_sent,
+            max_bytes,
+            max_ops,
+            in_flight: HashMap::new(),
+            in_flight_bytes: 0,
+            queued: VecDeque::new(),
+            queued_per_tx: HashMap::new(),
+        }
+    }
+
+    /// Sends `request` immediately when within the in-flight window, or holds
+    /// it in FIFO order until earlier `SubmitOp`s receive `OpResult`.
+    pub(crate) fn send(&mut self, request: dom_api::OutboundIdbRequest) {
+        use protocol::indexed_db::IdbHostRequest;
+
+        match &request {
+            dom_api::OutboundIdbRequest::Ready(IdbHostRequest::AbortTransaction {
+                source,
+                transaction_id,
+                ..
+            }) => {
+                let scope_id = idb_source_scope_id(*source);
+                let tx_id = *transaction_id;
+                self.drop_queued_tx(scope_id, tx_id);
+                self.send_untracked(request);
+                self.flush();
+            }
+            dom_api::OutboundIdbRequest::Ready(IdbHostRequest::ForgetScope { scope_id }) => {
+                let scope = *scope_id;
+                self.drop_scope(scope);
+                self.send_untracked(request);
+                self.flush();
+            }
+            dom_api::OutboundIdbRequest::Ready(IdbHostRequest::CommitTransaction {
+                source,
+                transaction_id,
+            }) => {
+                let scope_id = idb_source_scope_id(*source);
+                let tx_id = *transaction_id;
+                if self.queued_per_tx.contains_key(&(scope_id, tx_id)) {
+                    self.enqueue(QueuedIdbRequest {
+                        scope_id,
+                        transaction_id: tx_id,
+                        request_id: 0,
+                        estimated_bytes: 0,
+                        request,
+                    });
+                } else {
+                    self.send_untracked(request);
+                }
+            }
+            dom_api::OutboundIdbRequest::SubmitOp {
+                source,
+                transaction_id,
+                request_id,
+                op,
+                blobs,
+            } => {
+                let scope_id = idb_source_scope_id(*source);
+                let tx_id = *transaction_id;
+                let req_id = *request_id;
+                let estimated_bytes = outbound_submit_op_bytes(op, blobs);
+                let tx_has_queued = self.queued_per_tx.contains_key(&(scope_id, tx_id));
+                let must_queue = tx_has_queued
+                    || (req_id != 0
+                        && (!self.queued.is_empty() || !self.can_send_op(estimated_bytes)));
+                if must_queue {
+                    self.enqueue(QueuedIdbRequest {
+                        scope_id,
+                        transaction_id: tx_id,
+                        request_id: req_id,
+                        estimated_bytes,
+                        request,
+                    });
+                } else {
+                    self.send_submit_op_now(scope_id, tx_id, req_id, estimated_bytes, request);
+                }
+            }
+            dom_api::OutboundIdbRequest::Ready(_) => {
+                self.send_untracked(request);
+            }
+        }
+    }
+
+    /// Settles in-flight accounting on inbound browser IndexedDB events and
+    /// flushes queued requests whenever window space opens up.
+    pub(crate) fn on_client_event(
+        &mut self,
+        scope_id: u64,
+        event: &protocol::indexed_db::IdbClientEvent,
+    ) {
+        use protocol::indexed_db::IdbClientEvent;
+
+        match event {
+            IdbClientEvent::OpResult {
+                transaction_id,
+                request_id,
+                ..
+            } => {
+                if let Some(bytes) =
+                    self.in_flight
+                        .remove(&(scope_id, *transaction_id, *request_id))
+                {
+                    self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes);
+                    self.flush();
+                }
+            }
+            IdbClientEvent::TransactionComplete { transaction_id } => {
+                if self.release_in_flight_tx(scope_id, *transaction_id) {
+                    self.flush();
+                }
+            }
+            IdbClientEvent::TransactionAbort { transaction_id, .. } => {
+                let freed = self.release_in_flight_tx(scope_id, *transaction_id);
+                let dropped = self.drop_queued_tx(scope_id, *transaction_id);
+                if freed || dropped {
+                    self.flush();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Settles any in-flight `SubmitOp` whose `request_id` or `transaction_id`
+    /// matches a `RendererMsg::RequestFailed` notification.
+    pub(crate) fn on_request_failed(&mut self, id: u64) {
+        let mut freed = 0_usize;
+        let before = self.in_flight.len();
+        self.in_flight.retain(|&(_, tx_id, req_id), &mut bytes| {
+            if req_id == id || tx_id == id {
+                freed = freed.saturating_add(bytes);
+                false
+            } else {
+                true
+            }
+        });
+        if self.in_flight.len() != before {
+            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(freed);
+            self.flush();
+        }
+    }
+
+    fn can_send_op(&self, estimated_bytes: usize) -> bool {
+        if self.in_flight.is_empty() {
+            return true;
+        }
+        if self.in_flight.len() >= self.max_ops {
+            return false;
+        }
+        self.in_flight_bytes
+            .checked_add(estimated_bytes)
+            .is_some_and(|total| total <= self.max_bytes)
+    }
+
+    fn enqueue(&mut self, item: QueuedIdbRequest) {
+        let count = self
+            .queued_per_tx
+            .entry((item.scope_id, item.transaction_id))
+            .or_insert(0);
+        *count = count.saturating_add(1);
+        self.queued.push_back(item);
+    }
+
+    fn decrement_queued_tx(&mut self, scope_id: u64, transaction_id: u64) {
+        let empty = if let Some(count) = self.queued_per_tx.get_mut(&(scope_id, transaction_id)) {
+            *count = count.saturating_sub(1);
+            *count == 0
+        } else {
+            false
+        };
+        if empty {
+            self.queued_per_tx.remove(&(scope_id, transaction_id));
+        }
+    }
+
+    fn drop_queued_tx(&mut self, scope_id: u64, transaction_id: u64) -> bool {
+        if self
+            .queued_per_tx
+            .remove(&(scope_id, transaction_id))
+            .is_none()
+        {
+            return false;
+        }
+        self.queued
+            .retain(|item| !(item.scope_id == scope_id && item.transaction_id == transaction_id));
+        true
+    }
+
+    fn drop_scope(&mut self, scope_id: u64) {
+        self.queued.retain(|item| item.scope_id != scope_id);
+        self.queued_per_tx.retain(|&(s, _), _| s != scope_id);
+        let mut freed = 0_usize;
+        self.in_flight.retain(|&(s, _, _), &mut bytes| {
+            if s == scope_id {
+                freed = freed.saturating_add(bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(freed);
+    }
+
+    fn release_in_flight_tx(&mut self, scope_id: u64, transaction_id: u64) -> bool {
+        let before = self.in_flight.len();
+        let mut freed = 0_usize;
+        self.in_flight.retain(|&(s, tx, _), &mut bytes| {
+            if s == scope_id && tx == transaction_id {
+                freed = freed.saturating_add(bytes);
+                false
+            } else {
+                true
+            }
+        });
+        if self.in_flight.len() != before {
+            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(freed);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn flush(&mut self) {
+        while let Some(front) = self.queued.front() {
+            let needs_window =
+                matches!(front.request, dom_api::OutboundIdbRequest::SubmitOp { .. })
+                    && front.request_id != 0;
+            if needs_window && !self.can_send_op(front.estimated_bytes) {
+                break;
+            }
+            let Some(item) = self.queued.pop_front() else {
+                break;
+            };
+            self.decrement_queued_tx(item.scope_id, item.transaction_id);
+            if matches!(item.request, dom_api::OutboundIdbRequest::SubmitOp { .. }) {
+                self.send_submit_op_now(
+                    item.scope_id,
+                    item.transaction_id,
+                    item.request_id,
+                    item.estimated_bytes,
+                    item.request,
+                );
+            } else {
+                self.send_untracked(item.request);
+            }
+        }
+    }
+
+    fn send_submit_op_now(
+        &mut self,
+        scope_id: u64,
+        transaction_id: u64,
+        request_id: u64,
+        estimated_bytes: usize,
+        request: dom_api::OutboundIdbRequest,
+    ) {
+        if self.send_untracked(request) && request_id != 0 {
+            if let Some(prev) = self
+                .in_flight
+                .insert((scope_id, transaction_id, request_id), estimated_bytes)
+            {
+                self.in_flight_bytes = self.in_flight_bytes.saturating_sub(prev);
+            }
+            self.in_flight_bytes = self.in_flight_bytes.saturating_add(estimated_bytes);
+        }
+    }
+
+    fn send_untracked(&mut self, request: dom_api::OutboundIdbRequest) -> bool {
+        let (packed, guards) = pack_idb_host_request(request);
+        let (error, failed) = match packed {
+            Ok(wire_request) => {
+                let failed = idb_not_sent(&wire_request);
+                let sent = self
+                    .to_browser
+                    .send(RendererHostMsg::IndexedDb(wire_request));
+                drop(guards);
+                match (sent, failed) {
+                    (Ok(()), _) => return true,
+                    (Err(error), Some(failed)) => (error, failed),
+                    (Err(_), None) => return false,
+                }
+            }
+            Err(failed) => {
+                drop(guards);
+                (SendError::Refused, failed)
+            }
+        };
+        if let Some(abort) = failed.abort_request()
+            && let Err(abort_err) = self.to_browser.send(RendererHostMsg::IndexedDb(abort))
+        {
+            tracing::debug!(?abort_err, "an IndexedDB abort was not sent");
+        }
+        (self.on_not_sent)(failed.id, error);
+        false
+    }
+}
+
+fn idb_source_scope_id(source: protocol::indexed_db::IdbSource) -> u64 {
+    match source {
+        protocol::indexed_db::IdbSource::Document { scope_id, .. } => scope_id,
+        protocol::indexed_db::IdbSource::Worker { .. } => 0,
+    }
+}
+
+fn outbound_submit_op_bytes(op: &protocol::indexed_db::IdbWireOp, blobs: &[BlobData]) -> usize {
+    use protocol::indexed_db::{IdbKeyPath, IdbWireIndexKey, IdbWireOp};
+
+    fn key_path_bytes(kp: &IdbKeyPath) -> usize {
+        match kp {
+            IdbKeyPath::Single(s) => s.0.len().saturating_mul(2),
+            IdbKeyPath::Sequence(items) => items
+                .iter()
+                .map(|s| s.0.len().saturating_mul(2))
+                .fold(0_usize, usize::saturating_add),
+        }
+    }
+
+    fn wire_idx_bytes(key: &IdbWireIndexKey) -> usize {
+        match key {
+            IdbWireIndexKey::Exact(k) => k.as_bytes().len(),
+            IdbWireIndexKey::GeneratedPrimaryKey => 8,
+            IdbWireIndexKey::Array(items) => items
+                .iter()
+                .map(wire_idx_bytes)
+                .fold(0_usize, usize::saturating_add),
+        }
+    }
+
+    let inline_blobs = blobs
+        .iter()
+        .map(|b| match b.backing() {
+            BlobBacking::InMemory { .. } => usize::try_from(b.size()).unwrap_or(usize::MAX),
+            BlobBacking::Remote { .. } | BlobBacking::Broken => 0,
+        })
+        .fold(0_usize, usize::saturating_add);
+
+    match op {
+        IdbWireOp::CreateObjectStore { name, key_path, .. } => name
+            .0
+            .len()
+            .saturating_mul(2)
+            .saturating_add(key_path.as_ref().map_or(0, key_path_bytes)),
+        IdbWireOp::RenameObjectStore { new_name, .. } | IdbWireOp::RenameIndex { new_name, .. } => {
+            new_name.0.len().saturating_mul(2)
+        }
+        IdbWireOp::CreateIndex { name, key_path, .. } => name
+            .0
+            .len()
+            .saturating_mul(2)
+            .saturating_add(key_path_bytes(key_path)),
+        IdbWireOp::PopulateIndex { entries, .. } => entries
+            .iter()
+            .map(|e| {
+                e.primary_key.as_bytes().len().saturating_add(
+                    e.keys
+                        .iter()
+                        .map(|k| k.as_bytes().len())
+                        .fold(0_usize, usize::saturating_add),
+                )
+            })
+            .fold(0_usize, usize::saturating_add),
+        IdbWireOp::Put {
+            key,
+            value,
+            index_keys,
+            ..
+        } => {
+            let k_len = key.as_ref().map_or(0, |k| k.as_bytes().len());
+            let idx_len = index_keys
+                .iter()
+                .flat_map(|e| e.keys.iter())
+                .map(wire_idx_bytes)
+                .fold(0_usize, usize::saturating_add);
+            k_len
+                .saturating_add(value.len())
+                .saturating_add(inline_blobs)
+                .saturating_add(idx_len)
+        }
+        IdbWireOp::CursorUpdate {
+            value, index_keys, ..
+        } => {
+            let idx_len = index_keys
+                .iter()
+                .flat_map(|e| e.keys.iter())
+                .map(|k| k.as_bytes().len())
+                .fold(0_usize, usize::saturating_add);
+            value
+                .len()
+                .saturating_add(inline_blobs)
+                .saturating_add(idx_len)
+        }
+        IdbWireOp::Delete { range, .. }
+        | IdbWireOp::Get { range, .. }
+        | IdbWireOp::GetKey { range, .. }
+        | IdbWireOp::GetAll { range, .. }
+        | IdbWireOp::GetAllKeys { range, .. }
+        | IdbWireOp::Count { range, .. }
+        | IdbWireOp::OpenCursor { range, .. } => range.encoded_len().unwrap_or(usize::MAX),
+        IdbWireOp::CursorContinue {
+            key, primary_key, ..
+        } => key
+            .as_ref()
+            .map_or(0, |k| k.as_bytes().len())
+            .saturating_add(primary_key.as_ref().map_or(0, |k| k.as_bytes().len())),
+        IdbWireOp::DeleteObjectStore { .. }
+        | IdbWireOp::DeleteIndex { .. }
+        | IdbWireOp::Clear { .. }
+        | IdbWireOp::ScanStoreRecords { .. }
+        | IdbWireOp::CursorAdvance { .. }
+        | IdbWireOp::CursorDelete { .. } => 0,
+    }
 }
 
 /// What answers the browser's `VersionChange` (its request of the renderer
@@ -2378,5 +2842,124 @@ mod tests {
                 .is_none(),
             "failed channel send must not mint a bogus Client blob id"
         );
+    }
+
+    #[test]
+    fn idb_submit_throttle_caps_in_flight_bytes_and_preserves_tx_order() {
+        use protocol::indexed_db::{
+            BoundedIdbOpResult, IdbClientEvent, IdbHostRequest, IdbSource, IdbWireOp,
+            IdbWireOpResult,
+        };
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut throttle = IdbSubmitThrottle::with_limits(
+            BrowserSender::from(tx),
+            Box::new(|_, _| {}),
+            4 * 1024, // 4 KiB window
+            16,
+        );
+        let source = IdbSource::Document {
+            loader: 1,
+            scope_id: 9,
+        };
+        let put = |req_id: u64, size: usize| dom_api::OutboundIdbRequest::SubmitOp {
+            source,
+            transaction_id: 42,
+            request_id: req_id,
+            op: IdbWireOp::Put {
+                store_id: 1,
+                key: None,
+                value: BigBuffer::from(vec![b'x'; size]),
+                blobs: Vec::new(),
+                index_keys: Vec::new(),
+                no_overwrite: false,
+            },
+            blobs: Vec::new(),
+        };
+
+        // 10 × 1 KiB puts + CommitTransaction: only first 4 KiB (4 ops) go out immediately.
+        for req_id in 1..=10_u64 {
+            throttle.send(put(req_id, 1024));
+        }
+        throttle.send(dom_api::OutboundIdbRequest::Ready(
+            IdbHostRequest::CommitTransaction {
+                source,
+                transaction_id: 42,
+            },
+        ));
+        let mut sent_ids = Vec::new();
+        while let Ok(routed) = rx.try_recv() {
+            match routed.msg {
+                RendererHostMsg::IndexedDb(IdbHostRequest::SubmitOp { request_id, .. }) => {
+                    sent_ids.push(request_id);
+                }
+                other => panic!("unexpected msg: {other:?}"),
+            }
+        }
+        assert_eq!(sent_ids, vec![1, 2, 3, 4]);
+        assert!(
+            rx.try_recv().is_err(),
+            "CommitTransaction must wait behind queued ops"
+        );
+
+        // Settle ops 1..=10 one by one; remaining ops and CommitTransaction drain in order.
+        let mut saw_commit = false;
+        let ok_unit = BoundedIdbOpResult::try_encode(&IdbWireOpResult::Unit).unwrap();
+        for req_id in 1..=10_u64 {
+            throttle.on_client_event(
+                9,
+                &IdbClientEvent::OpResult {
+                    transaction_id: 42,
+                    request_id: req_id,
+                    result: Ok(ok_unit.clone()),
+                },
+            );
+            while let Ok(routed) = rx.try_recv() {
+                match routed.msg {
+                    RendererHostMsg::IndexedDb(IdbHostRequest::SubmitOp { request_id, .. }) => {
+                        sent_ids.push(request_id);
+                    }
+                    RendererHostMsg::IndexedDb(IdbHostRequest::CommitTransaction {
+                        transaction_id: 42,
+                        ..
+                    }) => {
+                        saw_commit = true;
+                    }
+                    other => panic!("unexpected msg: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(sent_ids, (1..=10).collect::<Vec<_>>());
+        assert!(saw_commit);
+
+        // Single op larger than window (`8 KiB > 4 KiB`) sends immediately when in-flight is empty.
+        throttle.send(put(99, 8 * 1024));
+        assert!(matches!(
+            rx.try_recv().map(|r| r.msg),
+            Ok(RendererHostMsg::IndexedDb(IdbHostRequest::SubmitOp {
+                request_id: 99,
+                ..
+            }))
+        ));
+        // A second op queues behind it until 99 settles; AbortTransaction drops the queued op.
+        throttle.send(put(100, 1024));
+        assert!(rx.try_recv().is_err());
+        throttle.send(dom_api::OutboundIdbRequest::Ready(
+            IdbHostRequest::AbortTransaction {
+                source,
+                transaction_id: 42,
+                error: protocol::indexed_db::IdbWireError::Abort,
+            },
+        ));
+        assert!(matches!(
+            rx.try_recv().map(|r| r.msg),
+            Ok(RendererHostMsg::IndexedDb(
+                IdbHostRequest::AbortTransaction {
+                    transaction_id: 42,
+                    ..
+                }
+            ))
+        ));
+        assert!(rx.try_recv().is_err());
     }
 }

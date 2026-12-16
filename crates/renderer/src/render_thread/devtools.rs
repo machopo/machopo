@@ -683,8 +683,7 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
         scheduler: thread.scheduler.clone(),
     }));
     engine.set_indexed_db_sink(Box::new(super::documents::RendererIndexedDbSink {
-        to_browser: thread.process_to_browser.clone(),
-        scheduler: thread.scheduler.clone(),
+        throttle: Rc::clone(&thread.idb_throttle),
     }));
     engine.set_indexed_db_ids(thread.blob_transport.indexed_db_ids());
     engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&thread.blob_readers));

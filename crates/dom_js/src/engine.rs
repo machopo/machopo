@@ -2641,16 +2641,31 @@ impl ScriptEngine for V8Engine {
         changed: bool,
         url: String,
         source: Option<u64>,
+        acked_pending: u32,
     ) {
         self.state().dom.mutate(|cx| {
-            cx.storage_area_changed(area, mutation, old_value, changed, url, source);
+            cx.storage_area_changed(
+                area,
+                mutation,
+                old_value,
+                changed,
+                url,
+                source,
+                acked_pending,
+            );
         });
     }
 
-    fn storage_change_failed(&mut self, area: u64, key: &str, value: Option<String>) {
+    fn storage_change_failed(
+        &mut self,
+        area: u64,
+        key: &str,
+        value: Option<String>,
+        acked_pending: u32,
+    ) {
         self.state()
             .dom
-            .mutate(|cx| cx.storage_change_failed(area, key, value));
+            .mutate(|cx| cx.storage_change_failed(area, key, value, acked_pending));
     }
 
     fn clear_loaded_images_for_origin(&mut self, origin: &url::Origin) {

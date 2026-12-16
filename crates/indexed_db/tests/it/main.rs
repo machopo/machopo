@@ -19,13 +19,14 @@ use std::time::{Duration, Instant};
 use indexed_db::{
     BlobInput, ClientId, ConnectionId, CursorEntry, CursorId, DEFAULT_MAX_IDLE_DBS, DbInstanceId,
     IdbError, IdbEvent, IndexBackfillEntry, IndexKeys, IndexedDbContext, IndexedDbEngine,
-    MAX_CURSORS_PER_TRANSACTION, QuerySource, RecordEntry, RecordInput, RequestId, StoredBlobRef,
-    StoredValue, TargetedEvent, TransactionId, TxOp, TxOpResult,
+    IndexedDbLimits, MAX_CURSORS_PER_TRANSACTION, QuerySource, RecordEntry, RecordInput, RequestId,
+    StoredBlobRef, StoredValue, TargetedEvent, TransactionId, TxOp, TxOpResult,
 };
 use protocol::indexed_db::{
     EncodedIdbKey, IdbCursorDirection, IdbDatabaseInfo, IdbDatabaseMetadata, IdbKey, IdbKeyPath,
     IdbKeyRange, IdbString, IdbTransactionMode, IdbWireIndexKey, IdbWireIndexKeys, MAX_DB_VERSION,
-    MAX_IPC_PAYLOAD_BYTES, MAX_KEY_GENERATOR_VALUE,
+    MAX_IDB_KEY_PATH_ITEMS, MAX_IDB_NAME_UTF16_UNITS, MAX_IPC_PAYLOAD_BYTES,
+    MAX_KEY_GENERATOR_VALUE,
 };
 use site::StorageKey;
 use url::Url;
@@ -4944,4 +4945,910 @@ fn delete_for_storage_key_aborts_work_revokes_blobs_and_unlinks_disk_without_tou
     done2_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("done fires immediately after close");
+}
+
+#[test]
+fn schema_name_and_metadata_wire_limits_preserve_valid_database() {
+    let sk = origin_key("https://limits.example");
+    let client = ClientId(1);
+    let mut engine = IndexedDbEngine::with_limits(
+        None,
+        IndexedDbLimits {
+            max_object_stores: 3,
+            max_indexes_per_store: 2,
+            ..IndexedDbLimits::default()
+        },
+    );
+    let mut events = Vec::new();
+
+    // Oversized DB name rejected on both open and deleteDatabase.
+    let huge_name = IdbString(vec![b'a' as u16; MAX_IDB_NAME_UTF16_UNITS + 1]);
+    engine.open_database(client, 1, &sk, huge_name.clone(), Some(1), &mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpenError {
+                error: IdbError::PayloadTooLarge,
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+    engine.delete_database(client, 2, &sk, huge_name.clone(), &mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::DeleteError {
+                error: IdbError::PayloadTooLarge,
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+
+    // Open DB and test store/index count + name/keyPath caps.
+    let (conn, tx) = open_and_start_upgrade(&mut engine, client, 10, &sk, s("schema_db"), Some(1));
+
+    // Oversized store name and keyPath rejected cleanly.
+    engine.submit_op(
+        client,
+        tx,
+        11,
+        TxOp::CreateObjectStore {
+            store_id: 1,
+            name: huge_name.clone(),
+            key_path: None,
+            auto_increment: false,
+        },
+        &mut events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpResult {
+                result: Err(IdbError::PayloadTooLarge),
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+
+    let huge_seq = IdbKeyPath::Sequence(vec![s("a"); MAX_IDB_KEY_PATH_ITEMS + 1]);
+    engine.submit_op(
+        client,
+        tx,
+        12,
+        TxOp::CreateObjectStore {
+            store_id: 1,
+            name: s("s1"),
+            key_path: Some(huge_seq.clone()),
+            auto_increment: false,
+        },
+        &mut events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpResult {
+                result: Err(IdbError::PayloadTooLarge),
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+
+    // 3 stores succeed; 4th hits max_object_stores = 3.
+    for i in 1..=3_i64 {
+        engine.submit_op(
+            client,
+            tx,
+            100 + i as u64,
+            TxOp::CreateObjectStore {
+                store_id: i,
+                name: s(&format!("s{i}")),
+                key_path: None,
+                auto_increment: false,
+            },
+            &mut events,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [TargetedEvent {
+                event: IdbEvent::OpResult { result: Ok(_), .. },
+                ..
+            }]
+        ));
+        events.clear();
+    }
+    engine.submit_op(
+        client,
+        tx,
+        104,
+        TxOp::CreateObjectStore {
+            store_id: 4,
+            name: s("s4"),
+            key_path: None,
+            auto_increment: false,
+        },
+        &mut events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpResult {
+                result: Err(IdbError::PayloadTooLarge),
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+
+    // 2 indexes succeed; 3rd hits max_indexes_per_store = 2.
+    for i in 1..=2_i64 {
+        engine.submit_op(
+            client,
+            tx,
+            200 + i as u64,
+            TxOp::CreateIndex {
+                store_id: 1,
+                index_id: i,
+                name: s(&format!("idx{i}")),
+                key_path: IdbKeyPath::Single(s("a")),
+                unique: false,
+                multi_entry: false,
+                backfill: Vec::new(),
+            },
+            &mut events,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [TargetedEvent {
+                event: IdbEvent::OpResult { result: Ok(_), .. },
+                ..
+            }]
+        ));
+        events.clear();
+    }
+    engine.submit_op(
+        client,
+        tx,
+        203,
+        TxOp::CreateIndex {
+            store_id: 1,
+            index_id: 3,
+            name: s("idx3"),
+            key_path: IdbKeyPath::Single(s("b")),
+            unique: false,
+            multi_entry: false,
+            backfill: Vec::new(),
+        },
+        &mut events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpResult {
+                result: Err(IdbError::PayloadTooLarge),
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+
+    // Oversized rename on store and index rejected.
+    engine.submit_op(
+        client,
+        tx,
+        204,
+        TxOp::RenameObjectStore {
+            store_id: 1,
+            new_name: huge_name.clone(),
+        },
+        &mut events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpResult {
+                result: Err(IdbError::PayloadTooLarge),
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+
+    engine.submit_op(
+        client,
+        tx,
+        205,
+        TxOp::RenameIndex {
+            store_id: 1,
+            index_id: 1,
+            new_name: huge_name,
+        },
+        &mut events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpResult {
+                result: Err(IdbError::PayloadTooLarge),
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+
+    engine.commit_transaction(client, tx, &mut events);
+    assert!(events.iter().any(|ev| matches!(
+        &ev.event,
+        IdbEvent::OpenSuccess { metadata, .. }
+            if metadata.object_stores.len() == 3
+                && metadata.object_stores[0].indexes.len() == 2
+    )));
+    engine.close_connection(client, conn, &mut events);
+    events.clear();
+
+    // Tight metadata wire cap rejects store/rename/index mutations that would
+    // push `IdbDatabaseMetadata` over budget while keeping DB openable.
+    let mut wire_engine = IndexedDbEngine::with_limits(
+        None,
+        IndexedDbLimits {
+            max_metadata_wire_bytes: 200,
+            ..IndexedDbLimits::default()
+        },
+    );
+    let (wconn, wtx) = open_and_start_upgrade(&mut wire_engine, client, 1, &sk, s("w"), Some(1));
+    wire_engine.submit_op(
+        client,
+        wtx,
+        2,
+        TxOp::CreateObjectStore {
+            store_id: 1,
+            name: s("s1"),
+            key_path: None,
+            auto_increment: false,
+        },
+        &mut events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpResult { result: Ok(_), .. },
+            ..
+        }]
+    ));
+    events.clear();
+
+    // Creating a second store with a long name blows past the 200-byte wire cap.
+    wire_engine.submit_op(
+        client,
+        wtx,
+        3,
+        TxOp::CreateObjectStore {
+            store_id: 2,
+            name: s(&"x".repeat(220)),
+            key_path: None,
+            auto_increment: false,
+        },
+        &mut events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpResult {
+                result: Err(IdbError::PayloadTooLarge),
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+
+    // Renaming store 1 to a long name also hits the 200-byte wire cap.
+    wire_engine.submit_op(
+        client,
+        wtx,
+        4,
+        TxOp::RenameObjectStore {
+            store_id: 1,
+            new_name: s(&"y".repeat(220)),
+        },
+        &mut events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpResult {
+                result: Err(IdbError::PayloadTooLarge),
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+
+    // Creating an index with a long name hits the 200-byte wire cap.
+    wire_engine.submit_op(
+        client,
+        wtx,
+        5,
+        TxOp::CreateIndex {
+            store_id: 1,
+            index_id: 1,
+            name: s(&"z".repeat(220)),
+            key_path: IdbKeyPath::Single(s("k")),
+            unique: false,
+            multi_entry: false,
+            backfill: Vec::new(),
+        },
+        &mut events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpResult {
+                result: Err(IdbError::PayloadTooLarge),
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+
+    // Short index succeeds, then renaming it to a long name hits the wire cap.
+    wire_engine.submit_op(
+        client,
+        wtx,
+        6,
+        TxOp::CreateIndex {
+            store_id: 1,
+            index_id: 1,
+            name: s("i"),
+            key_path: IdbKeyPath::Single(s("k")),
+            unique: false,
+            multi_entry: false,
+            backfill: Vec::new(),
+        },
+        &mut events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpResult { result: Ok(_), .. },
+            ..
+        }]
+    ));
+    events.clear();
+
+    wire_engine.submit_op(
+        client,
+        wtx,
+        7,
+        TxOp::RenameIndex {
+            store_id: 1,
+            index_id: 1,
+            new_name: s(&"q".repeat(220)),
+        },
+        &mut events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpResult {
+                result: Err(IdbError::PayloadTooLarge),
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+
+    wire_engine.commit_transaction(client, wtx, &mut events);
+    assert!(events.iter().any(|ev| matches!(
+        &ev.event,
+        IdbEvent::OpenSuccess { metadata, .. }
+            if metadata.object_stores.len() == 1
+                && metadata.object_stores[0].name == s("s1")
+                && metadata.object_stores[0].indexes.len() == 1
+                && metadata.object_stores[0].indexes[0].name == s("i")
+    )));
+    wire_engine.close_connection(client, wconn, &mut events);
+}
+
+#[test]
+fn database_count_and_databases_wire_limits_enforced_per_storage_key() {
+    let temp = TempDir::new("db_count_limits");
+    let sk_a = origin_key("https://a.example");
+    let sk_b = origin_key("https://b.example");
+    let client = ClientId(1);
+    let mut engine = IndexedDbEngine::with_limits(
+        Some(temp.path()),
+        IndexedDbLimits {
+            max_databases_per_storage_key: 2,
+            ..IndexedDbLimits::default()
+        },
+    );
+    let mut events = Vec::new();
+
+    for (idx, name) in ["d1", "d2"].into_iter().enumerate() {
+        let (conn, tx) =
+            open_and_start_upgrade(&mut engine, client, idx as u64 + 1, &sk_a, s(name), Some(1));
+        engine.commit_transaction(client, tx, &mut events);
+        events.clear();
+        engine.close_connection(client, conn, &mut events);
+        events.clear();
+    }
+    assert_eq!(db_file_names(&temp.path()).len(), 2);
+
+    // 3rd new database under `sk_a` fails without creating a SQLite file.
+    engine.open_database(client, 10, &sk_a, s("d3"), Some(1), &mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpenError {
+                error: IdbError::PayloadTooLarge,
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+    assert_eq!(db_file_names(&temp.path()).len(), 2);
+
+    // Reopening existing `d1` under `sk_a` still succeeds while at cap.
+    engine.open_database(client, 11, &sk_a, s("d1"), None, &mut events);
+    let conn_d1 = match events.as_slice() {
+        [
+            TargetedEvent {
+                event: IdbEvent::OpenSuccess { connection_id, .. },
+                ..
+            },
+        ] => *connection_id,
+        other => panic!("expected OpenSuccess for existing db, got {other:?}"),
+    };
+    events.clear();
+    engine.close_connection(client, conn_d1, &mut events);
+    events.clear();
+
+    // Another storage key `sk_b` has its own independent cap.
+    let (conn_b, tx_b) = open_and_start_upgrade(&mut engine, client, 12, &sk_b, s("d1"), Some(1));
+    engine.commit_transaction(client, tx_b, &mut events);
+    events.clear();
+    engine.close_connection(client, conn_b, &mut events);
+    events.clear();
+
+    // Deleting `d2` under `sk_a` frees a slot so `d3` can now be created.
+    engine.delete_database(client, 13, &sk_a, s("d2"), &mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::DeleteSuccess { .. },
+            ..
+        }]
+    ));
+    events.clear();
+    let (conn_d3, tx_d3) = open_and_start_upgrade(&mut engine, client, 14, &sk_a, s("d3"), Some(1));
+    engine.commit_transaction(client, tx_d3, &mut events);
+    events.clear();
+    engine.close_connection(client, conn_d3, &mut events);
+    events.clear();
+
+    // Tight `databases()` wire cap prevents creating a DB that would make
+    // `indexedDB.databases()` exceed the wire budget.
+    let mut wire_engine = IndexedDbEngine::with_limits(
+        None,
+        IndexedDbLimits {
+            max_databases_wire_bytes: 80,
+            ..IndexedDbLimits::default()
+        },
+    );
+    let (c_ok, tx_ok) =
+        open_and_start_upgrade(&mut wire_engine, client, 20, &sk_a, s("ok"), Some(1));
+    wire_engine.commit_transaction(client, tx_ok, &mut events);
+    events.clear();
+    wire_engine.open_database(client, 21, &sk_a, s(&"n".repeat(90)), Some(1), &mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpenError {
+                error: IdbError::PayloadTooLarge,
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+    wire_engine.databases(client, 22, &sk_a, &mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::DatabasesResult {
+                result: Ok(list),
+                ..
+            },
+            ..
+        }] if list.len() == 1 && list[0].name == s("ok")
+    ));
+    wire_engine.close_connection(client, c_ok, &mut events);
+}
+
+#[test]
+fn active_open_disk_dbs_evicts_idle_first_and_rejects_when_all_active() {
+    let temp = TempDir::new("active_disk_db_limit");
+    let sk = origin_key("https://diskcap.example");
+    let client = ClientId(1);
+    let mut engine = IndexedDbEngine::with_limits(
+        Some(temp.path()),
+        IndexedDbLimits {
+            // Keep `max_idle_dbs` higher than `max_open_disk_dbs` to prove
+            // active-disk eviction runs even when idle count is under `max_idle_dbs`.
+            max_idle_dbs: 4,
+            max_open_disk_dbs: 3,
+            max_connections_per_renderer: 10,
+            ..IndexedDbLimits::default()
+        },
+    );
+    let mut events = Vec::new();
+
+    let (c1, tx1) = open_and_start_upgrade(&mut engine, client, 1, &sk, s("db1"), Some(1));
+    engine.commit_transaction(client, tx1, &mut events);
+    events.clear();
+    let (c2, tx2) = open_and_start_upgrade(&mut engine, client, 2, &sk, s("db2"), Some(1));
+    engine.commit_transaction(client, tx2, &mut events);
+    events.clear();
+    let (c3, tx3) = open_and_start_upgrade(&mut engine, client, 3, &sk, s("db3"), Some(1));
+    engine.commit_transaction(client, tx3, &mut events);
+    events.clear();
+    // Close `db3` so 2 are active and 1 is idle (`open_store_count == 3`).
+    engine.close_connection(client, c3, &mut events);
+    events.clear();
+    assert_eq!(engine.open_store_count(), 3);
+
+    // Opening `db4` evicts idle `db3` first and succeeds.
+    let (c4, tx4) = open_and_start_upgrade(&mut engine, client, 4, &sk, s("db4"), Some(1));
+    engine.commit_transaction(client, tx4, &mut events);
+    events.clear();
+    assert_eq!(engine.open_store_count(), 3);
+
+    // Now `db1`, `db2`, `db4` are all active (0 idle): opening `db5` fails
+    // with `PayloadTooLarge` and leaves no stray file on disk.
+    let files_before = db_file_names(&temp.path()).len();
+    engine.open_database(client, 5, &sk, s("db5"), Some(1), &mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpenError {
+                error: IdbError::PayloadTooLarge,
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+    assert_eq!(engine.open_store_count(), 3);
+    assert_eq!(db_file_names(&temp.path()).len(), files_before);
+
+    // Closing `db1` makes it idle, so opening `db5` evicts `db1` and succeeds.
+    engine.close_connection(client, c1, &mut events);
+    events.clear();
+    let (c5, tx5) = open_and_start_upgrade(&mut engine, client, 6, &sk, s("db5"), Some(1));
+    engine.commit_transaction(client, tx5, &mut events);
+    events.clear();
+    assert_eq!(engine.open_store_count(), 3);
+
+    engine.close_connection(client, c2, &mut events);
+    engine.close_connection(client, c4, &mut events);
+    engine.close_connection(client, c5, &mut events);
+}
+
+#[test]
+fn per_renderer_connection_limit_enforced_across_clients_and_isolated() {
+    let sk = origin_key("https://conncap.example");
+    let c1 = ClientId(1);
+    let c2 = ClientId(2);
+    let c3 = ClientId(3);
+    let mut engine = IndexedDbEngine::with_limits(
+        None,
+        IndexedDbLimits {
+            max_connections_per_renderer: 2,
+            ..IndexedDbLimits::default()
+        },
+    );
+    engine.set_client_renderer(c1, 100);
+    engine.set_client_renderer(c2, 100);
+    engine.set_client_renderer(c3, 200);
+    let mut events = Vec::new();
+
+    // Renderer 100 opens 2 connections across two separate clients (`c1`, `c2`).
+    let (conn1, tx1) = open_and_start_upgrade(&mut engine, c1, 1, &sk, s("shared"), Some(1));
+    engine.commit_transaction(c1, tx1, &mut events);
+    events.clear();
+    engine.open_database(c2, 2, &sk, s("shared"), None, &mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpenSuccess { .. },
+            ..
+        }]
+    ));
+    events.clear();
+    assert_eq!(engine.active_connection_count_for_renderer(100), 2);
+
+    // 3rd connection from renderer 100 rejected on both existing and brand-new DBs.
+    engine.open_database(c1, 3, &sk, s("shared"), None, &mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpenError {
+                error: IdbError::PayloadTooLarge,
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+    engine.open_database(c1, 4, &sk, s("other"), Some(1), &mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpenError {
+                error: IdbError::PayloadTooLarge,
+                ..
+            },
+            ..
+        }]
+    ));
+    events.clear();
+
+    // Renderer 200 is unaffected and can open its own connections.
+    engine.open_database(c3, 5, &sk, s("shared"), None, &mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [TargetedEvent {
+            event: IdbEvent::OpenSuccess { .. },
+            ..
+        }]
+    ));
+    events.clear();
+    assert_eq!(engine.active_connection_count_for_renderer(200), 1);
+
+    // Forgetting `c2` frees its connection for renderer 100 so `c1` can open `other`.
+    engine.forget_client(c2, &mut events);
+    events.clear();
+    assert_eq!(engine.active_connection_count_for_renderer(100), 1);
+    let (conn_other, tx_other) =
+        open_and_start_upgrade(&mut engine, c1, 6, &sk, s("other"), Some(1));
+    engine.commit_transaction(c1, tx_other, &mut events);
+    events.clear();
+    assert_eq!(engine.active_connection_count_for_renderer(100), 2);
+
+    engine.close_connection(c1, conn1, &mut events);
+    engine.close_connection(c1, conn_other, &mut events);
+    assert_eq!(engine.active_connection_count_for_renderer(100), 0);
+}
+
+fn open_and_start_upgrade(
+    engine: &mut IndexedDbEngine,
+    client: ClientId,
+    req_id: u64,
+    sk: &StorageKey,
+    name: IdbString,
+    version: Option<u64>,
+) -> (ConnectionId, TransactionId) {
+    let mut events = Vec::new();
+    engine.open_database(client, req_id, sk, name, version, &mut events);
+    assert_eq!(events.len(), 1, "expected UpgradeNeeded, got {events:?}");
+    match &events[0].event {
+        IdbEvent::UpgradeNeeded {
+            connection_id,
+            transaction_id,
+            ..
+        } => (*connection_id, *transaction_id),
+        other => panic!("expected UpgradeNeeded, got {other:?}"),
+    }
+}
+
+#[test]
+fn context_per_renderer_bounded_queue_pause_hook_and_overflow_isolation() {
+    let sk = origin_key("https://ctx-queue.example");
+    let c1 = ClientId(1);
+    let c2 = ClientId(2);
+    let log: Arc<Mutex<Vec<(ClientId, IdbEvent)>>> = Arc::default();
+    let capture = Arc::clone(&log);
+    let limits = IndexedDbLimits {
+        max_queue_bytes_per_renderer: 512,
+        max_queue_ops_per_renderer: 2,
+        ..IndexedDbLimits::default()
+    };
+    let ctx = IndexedDbContext::with_limits(
+        None,
+        limits,
+        Arc::new(move |client, event, _| {
+            capture.lock().unwrap().push((client, event));
+        }),
+    );
+    ctx.register_client(c1, 10);
+    ctx.register_client(c2, 20);
+    assert!(ctx.flush());
+
+    // Pause renderer 10 so its per-renderer queue fills deterministically while
+    // renderer 20 keeps executing normally.
+    ctx.set_renderer_paused(10, true);
+    ctx.databases(c1, 1, sk.clone());
+    ctx.databases(c1, 2, sk.clone());
+    // 3rd op exceeds `max_queue_ops_per_renderer = 2` and fails immediately with
+    // `PayloadTooLarge` without blocking.
+    ctx.databases(c1, 3, sk.clone());
+    assert!(log.lock().unwrap().iter().any(|(c, ev)| {
+        *c == c1
+            && matches!(
+                ev,
+                IdbEvent::DatabasesResult {
+                    request_id: RequestId(3),
+                    result: Err(IdbError::PayloadTooLarge),
+                }
+            )
+    }));
+
+    // Renderer 20 is neither paused nor affected by renderer 10's full queue.
+    ctx.databases(c2, 100, sk.clone());
+    assert!(ctx.flush());
+    assert!(log.lock().unwrap().iter().any(|(c, ev)| {
+        *c == c2
+            && matches!(
+                ev,
+                IdbEvent::DatabasesResult {
+                    request_id: RequestId(100),
+                    result: Ok(list),
+                } if list.is_empty()
+            )
+    }));
+    // Renderer 10's queued requests 1 and 2 have NOT run yet while paused.
+    assert!(!log.lock().unwrap().iter().any(|(c, ev)| {
+        *c == c1
+            && matches!(
+                ev,
+                IdbEvent::DatabasesResult {
+                    request_id: RequestId(1) | RequestId(2),
+                    ..
+                }
+            )
+    }));
+
+    // Resuming renderer 10 drains its queued requests 1 and 2 cleanly.
+    ctx.set_renderer_paused(10, false);
+    assert!(ctx.flush());
+    for expected_id in [1_u64, 2_u64] {
+        assert!(log.lock().unwrap().iter().any(|(c, ev)| {
+            *c == c1
+                && matches!(
+                    ev,
+                    IdbEvent::DatabasesResult {
+                        request_id,
+                        result: Ok(_),
+                    } if *request_id == RequestId(expected_id)
+                )
+        }));
+    }
+
+    // Byte cap rejects both a single oversized op and cumulative ops that exceed
+    // `max_queue_bytes_per_renderer` even while within `max_queue_ops_per_renderer`.
+    log.lock().unwrap().clear();
+    ctx.set_renderer_paused(10, true);
+    ctx.open_database(c1, 10, sk.clone(), s(&"a".repeat(300)), Some(1));
+    assert!(log.lock().unwrap().iter().any(|(c, ev)| {
+        *c == c1
+            && matches!(
+                ev,
+                IdbEvent::OpenError {
+                    request_id: RequestId(10),
+                    error: IdbError::PayloadTooLarge,
+                }
+            )
+    }));
+    log.lock().unwrap().clear();
+    // 150 UTF-16 code units = 300 bytes: first fits (300 <= 512), second (600 > 512) overflows.
+    ctx.open_database(c1, 11, sk.clone(), s(&"b".repeat(150)), Some(1));
+    ctx.open_database(c1, 12, sk.clone(), s(&"c".repeat(150)), Some(1));
+    assert!(log.lock().unwrap().iter().any(|(c, ev)| {
+        *c == c1
+            && matches!(
+                ev,
+                IdbEvent::OpenError {
+                    request_id: RequestId(12),
+                    error: IdbError::PayloadTooLarge,
+                }
+            )
+    }));
+    ctx.set_renderer_paused(10, false);
+    assert!(ctx.flush());
+    if let Some(conn_11) = log.lock().unwrap().iter().find_map(|(_, ev)| match ev {
+        IdbEvent::UpgradeNeeded {
+            request_id: RequestId(11),
+            connection_id,
+            ..
+        }
+        | IdbEvent::OpenSuccess {
+            request_id: RequestId(11),
+            connection_id,
+            ..
+        } => Some(*connection_id),
+        _ => None,
+    }) {
+        ctx.close_connection(c1, conn_11);
+        assert!(ctx.flush());
+    }
+
+    // Causal order: `BeginTransaction` + `SubmitOp` + `CommitTransaction`
+    // immediately followed by `CloseConnection` succeeds without racing ahead.
+    log.lock().unwrap().clear();
+    ctx.open_database(c2, 200, sk.clone(), s("order_db"), Some(1));
+    assert!(ctx.flush());
+    let (conn_id, upg_tx) = log
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|(_, ev)| match ev {
+            IdbEvent::UpgradeNeeded {
+                connection_id,
+                transaction_id,
+                ..
+            } => Some((*connection_id, *transaction_id)),
+            _ => None,
+        })
+        .expect("upgrade started");
+    ctx.submit_op(
+        c2,
+        upg_tx,
+        201,
+        TxOp::CreateObjectStore {
+            store_id: 1,
+            name: s("s"),
+            key_path: None,
+            auto_increment: false,
+        },
+    );
+    ctx.commit_transaction(c2, upg_tx);
+    assert!(ctx.flush());
+    log.lock().unwrap().clear();
+
+    ctx.set_renderer_paused(20, true);
+    ctx.begin_transaction(c2, conn_id, 300, IdbTransactionMode::ReadWrite, vec![1]);
+    ctx.submit_op(
+        c2,
+        TransactionId(300),
+        301,
+        TxOp::Put {
+            store_id: 1,
+            record: RecordInput {
+                key: Some(k_str("k")),
+                value: b"ok".to_vec(),
+                blobs: Vec::new(),
+                index_keys: Vec::new(),
+                no_overwrite: false,
+            },
+        },
+    );
+    ctx.commit_transaction(c2, TransactionId(300));
+    ctx.close_connection(c2, conn_id);
+    ctx.set_renderer_paused(20, false);
+    assert!(ctx.flush());
+    assert!(log.lock().unwrap().iter().any(|(_, ev)| matches!(
+        ev,
+        IdbEvent::TransactionComplete {
+            transaction_id: TransactionId(300)
+        }
+    )));
+
+    ctx.close();
+    assert!(ctx.closed_by(Instant::now() + Duration::from_secs(2)));
 }

@@ -9,14 +9,14 @@
 //! `localStorage` area is told what changes in it, for its `storage`
 //! events.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base::SequenceNumber;
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::Sender;
 use protocol::control_channel::SendError;
 use protocol::renderer::{
     BoundedStorageAreaItems, MAX_STORAGE_AREA_WIRE_BYTES, OpenedStorageArea,
@@ -32,6 +32,40 @@ use crate::Profile;
 
 /// The database's name in the profile's folder.
 const DATABASE: &str = "LocalStorage";
+
+/// Default maximum pending write payload bytes buffered per renderer in
+/// [`DomStorageContext`] before rejecting further distinct-key writes with
+/// `StorageAreaChangeFailed` (32 MiB).
+pub const DEFAULT_MAX_DOM_STORAGE_QUEUE_BYTES_PER_RENDERER: usize = 32 * 1024 * 1024;
+
+/// Default maximum pending coalesced write operations buffered per renderer in
+/// [`DomStorageContext`] before rejecting further distinct-key writes.
+pub const DEFAULT_MAX_DOM_STORAGE_QUEUE_OPS_PER_RENDERER: usize = 4_096;
+
+/// Maximum writes processed before preempting for a waiting `OpenStorageArea`
+/// so cross-tab opens are never starved by sustained write churn while small
+/// causal write-then-open sequences still observe prior writes.
+const MAX_WRITES_BEFORE_OPEN: usize = 64;
+
+/// Maximum permanently-closed renderer IDs remembered to ignore racing late
+/// UI-thread `OpenStorageArea` requests after IO-thread channel close.
+const MAX_GONE_RENDERERS: usize = 65_536;
+
+/// Per-renderer write queue bounds enforced by [`DomStorageContext`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DomStorageLimits {
+    pub max_queue_bytes_per_renderer: usize,
+    pub max_queue_ops_per_renderer: usize,
+}
+
+impl Default for DomStorageLimits {
+    fn default() -> Self {
+        Self {
+            max_queue_bytes_per_renderer: DEFAULT_MAX_DOM_STORAGE_QUEUE_BYTES_PER_RENDERER,
+            max_queue_ops_per_renderer: DEFAULT_MAX_DOM_STORAGE_QUEUE_OPS_PER_RENDERER,
+        }
+    }
+}
 
 /// The database's schema, by version.
 const MIGRATIONS: &[&str] = &["CREATE TABLE items (
@@ -63,7 +97,7 @@ pub struct DomStorageContext {
 }
 
 struct Shared {
-    to_thread: Option<Sender<Task>>,
+    queue: Arc<WorkQueue>,
     thread: Option<JoinHandle<()>>,
     /// Disconnected as the thread ends: what `closed_by` waits for, with a
     /// deadline a join doesn't have.
@@ -77,7 +111,7 @@ impl Drop for Shared {
     fn drop(&mut self) {
         // The thread ends once its queue is empty, its database closed:
         // the next machopo of the profile opens it.
-        drop(self.to_thread.take());
+        self.queue.mark_handles_dropped();
         // But one closed as machopo ends that hasn't ended by now was given
         // up on: machopo ends without it, else the end would wait for a
         // disk that hangs after all.
@@ -103,20 +137,15 @@ struct AreaKey {
     key: StorageKey,
 }
 
-enum Task {
-    Open {
-        renderer: u64,
-        to_renderer: ToRenderer,
-        area: AreaKey,
-        answer: OpenAnswer,
-    },
-    Change {
-        renderer: u64,
-        area: u64,
-        change: StorageChange,
-        source: u64,
-        url: BoundedUrl,
-    },
+struct OpenTask {
+    seq: u64,
+    renderer: u64,
+    to_renderer: ToRenderer,
+    area: AreaKey,
+    answer: OpenAnswer,
+}
+
+enum BarrierKind {
     Forget {
         renderer: u64,
     },
@@ -133,6 +162,641 @@ enum Task {
     },
     /// machopo is ending: what is left is written, and the thread ends.
     Close,
+}
+
+struct BarrierTask {
+    seq: u64,
+    kind: BarrierKind,
+}
+
+struct QueuedChange {
+    seq: u64,
+    area: u64,
+    change: StorageChange,
+    source: u64,
+    url: BoundedUrl,
+    acked_pending: u32,
+    bytes: usize,
+}
+
+/// Per-renderer bounded write queue.
+///
+/// Under normal load every write is preserved in FIFO order so other tabs
+/// observe every `storage` event. Once a renderer reaches its ops or byte cap,
+/// repeated `Set`/`Remove` mutations to the same `(area, key)` (and
+/// consecutive `Clear`s on the same `area`) from the same `source` coalesce
+/// in-place—and redundant earlier copies are compacted if needed—never
+/// coalescing across barriers or over-quota writes.
+#[derive(Default)]
+struct RendererWriteQueue {
+    head_seq: u64,
+    entries: VecDeque<QueuedChange>,
+    by_key: HashMap<(u64, String), u64>,
+    clear_by_area: HashMap<u64, u64>,
+    queued_bytes: usize,
+    has_redundant_entries: bool,
+}
+
+impl RendererWriteQueue {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn front_seq(&self) -> Option<u64> {
+        self.entries.front().map(|entry| entry.seq)
+    }
+
+    fn fits_as_new(&self, new_bytes: usize, limits: DomStorageLimits) -> Option<usize> {
+        if self.entries.len() >= limits.max_queue_ops_per_renderer {
+            return None;
+        }
+        let next_total = self.queued_bytes.checked_add(new_bytes)?;
+        (next_total <= limits.max_queue_bytes_per_renderer).then_some(next_total)
+    }
+
+    fn push_new(&mut self, entry: QueuedChange, next_total: usize) {
+        let offset = u64::try_from(self.entries.len()).unwrap_or(u64::MAX);
+        let slot_seq = self.head_seq.wrapping_add(offset);
+        match &entry.change {
+            StorageChange::Set { key, .. } | StorageChange::Remove { key } => {
+                if self
+                    .by_key
+                    .insert((entry.area, key.as_str().to_owned()), slot_seq)
+                    .is_some()
+                {
+                    self.has_redundant_entries = true;
+                }
+                self.clear_by_area.remove(&entry.area);
+            }
+            StorageChange::Clear => {
+                self.by_key.retain(|(a, _), _| *a != entry.area);
+                if self.clear_by_area.insert(entry.area, slot_seq).is_some() {
+                    self.has_redundant_entries = true;
+                }
+            }
+        }
+        self.entries.push_back(entry);
+        self.queued_bytes = next_total;
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coalesces an incoming change in-place against the latest matching queued slot"
+    )]
+    fn try_coalesce_in_place(
+        &mut self,
+        last_barrier_seq: u64,
+        limits: DomStorageLimits,
+        area: u64,
+        change: StorageChange,
+        source: u64,
+        url: BoundedUrl,
+        new_bytes: usize,
+    ) -> Result<(), (StorageChange, BoundedUrl)> {
+        match &change {
+            StorageChange::Set { key, value } => {
+                let within_normal_quota =
+                    storage_quota_for(key.as_str(), value.as_str()) <= PER_STORAGE_AREA_QUOTA;
+                if within_normal_quota
+                    && let Some(&slot_seq) = self.by_key.get(&(area, key.as_str().to_owned()))
+                    && let Some(idx) = self.slot_index(slot_seq)
+                    && let Some(existing) = self.entries.get_mut(idx)
+                    && existing.seq > last_barrier_seq
+                    && existing.source == source
+                    && existing_change_coalescable(&existing.change)
+                    && let Some(next_acked) = existing.acked_pending.checked_add(1)
+                    && let Some(total) = self
+                        .queued_bytes
+                        .saturating_sub(existing.bytes)
+                        .checked_add(new_bytes)
+                    && total <= limits.max_queue_bytes_per_renderer
+                {
+                    existing.change = change;
+                    existing.url = url;
+                    existing.acked_pending = next_acked;
+                    existing.bytes = new_bytes;
+                    self.queued_bytes = total;
+                    return Ok(());
+                }
+            }
+            StorageChange::Remove { key } => {
+                if let Some(&slot_seq) = self.by_key.get(&(area, key.as_str().to_owned()))
+                    && let Some(idx) = self.slot_index(slot_seq)
+                    && let Some(existing) = self.entries.get_mut(idx)
+                    && existing.seq > last_barrier_seq
+                    && existing.source == source
+                    && existing_change_coalescable(&existing.change)
+                    && let Some(next_acked) = existing.acked_pending.checked_add(1)
+                    && let Some(total) = self
+                        .queued_bytes
+                        .saturating_sub(existing.bytes)
+                        .checked_add(new_bytes)
+                    && total <= limits.max_queue_bytes_per_renderer
+                {
+                    existing.change = change;
+                    existing.url = url;
+                    existing.acked_pending = next_acked;
+                    existing.bytes = new_bytes;
+                    self.queued_bytes = total;
+                    return Ok(());
+                }
+            }
+            StorageChange::Clear => {
+                if let Some(&slot_seq) = self.clear_by_area.get(&area)
+                    && let Some(idx) = self.slot_index(slot_seq)
+                    && let Some(existing) = self.entries.get_mut(idx)
+                    && existing.seq > last_barrier_seq
+                    && existing.source == source
+                    && let Some(next_acked) = existing.acked_pending.checked_add(1)
+                    && let Some(total) = self
+                        .queued_bytes
+                        .saturating_sub(existing.bytes)
+                        .checked_add(new_bytes)
+                    && total <= limits.max_queue_bytes_per_renderer
+                {
+                    existing.url = url;
+                    existing.acked_pending = next_acked;
+                    existing.bytes = new_bytes;
+                    self.queued_bytes = total;
+                    return Ok(());
+                }
+            }
+        }
+        Err((change, url))
+    }
+
+    /// Collapses redundant earlier same-`(area, key, source)` entries (and
+    /// consecutive `Clear`s) strictly after `last_barrier_seq` so a renderer
+    /// churning the same key with growing payloads reclaims its own queued
+    /// bytes without rejecting valid writes.
+    fn compact_redundant_after(&mut self, last_barrier_seq: u64) {
+        let mut out: VecDeque<QueuedChange> = VecDeque::with_capacity(self.entries.len());
+        let mut seen_key: HashMap<(u64, String), usize> = HashMap::new();
+        let mut seen_clear: HashMap<u64, usize> = HashMap::new();
+        let mut total_bytes = 0_usize;
+
+        while let Some(entry) = self.entries.pop_front() {
+            if entry.seq <= last_barrier_seq {
+                total_bytes = total_bytes.saturating_add(entry.bytes);
+                out.push_back(entry);
+                continue;
+            }
+            match &entry.change {
+                StorageChange::Set { key, .. } | StorageChange::Remove { key } => {
+                    let coalescable = existing_change_coalescable(&entry.change);
+                    let lookup_key = (entry.area, key.as_str().to_owned());
+                    if coalescable
+                        && let Some(&idx) = seen_key.get(&lookup_key)
+                        && let Some(existing) = out.get_mut(idx)
+                        && existing.source == entry.source
+                        && existing_change_coalescable(&existing.change)
+                        && let Some(sum_acked) =
+                            existing.acked_pending.checked_add(entry.acked_pending)
+                    {
+                        total_bytes = total_bytes
+                            .saturating_sub(existing.bytes)
+                            .saturating_add(entry.bytes);
+                        existing.change = entry.change;
+                        existing.url = entry.url;
+                        existing.acked_pending = sum_acked;
+                        existing.bytes = entry.bytes;
+                        continue;
+                    }
+                    seen_clear.remove(&entry.area);
+                    let idx = out.len();
+                    total_bytes = total_bytes.saturating_add(entry.bytes);
+                    out.push_back(entry);
+                    if coalescable {
+                        seen_key.insert(lookup_key, idx);
+                    } else {
+                        seen_key.remove(&lookup_key);
+                    }
+                }
+                StorageChange::Clear => {
+                    if let Some(&idx) = seen_clear.get(&entry.area)
+                        && let Some(existing) = out.get_mut(idx)
+                        && existing.source == entry.source
+                        && let Some(sum_acked) =
+                            existing.acked_pending.checked_add(entry.acked_pending)
+                    {
+                        total_bytes = total_bytes
+                            .saturating_sub(existing.bytes)
+                            .saturating_add(entry.bytes);
+                        existing.url = entry.url;
+                        existing.acked_pending = sum_acked;
+                        existing.bytes = entry.bytes;
+                        continue;
+                    }
+                    let area = entry.area;
+                    seen_key.retain(|(a, _), _| *a != area);
+                    let idx = out.len();
+                    total_bytes = total_bytes.saturating_add(entry.bytes);
+                    out.push_back(entry);
+                    seen_clear.insert(area, idx);
+                }
+            }
+        }
+
+        self.head_seq = 0;
+        self.queued_bytes = total_bytes;
+        self.by_key.clear();
+        self.clear_by_area.clear();
+        for (idx, entry) in out.iter().enumerate() {
+            let slot_seq = u64::try_from(idx).unwrap_or(u64::MAX);
+            match &entry.change {
+                StorageChange::Set { key, .. } | StorageChange::Remove { key } => {
+                    self.by_key
+                        .insert((entry.area, key.as_str().to_owned()), slot_seq);
+                    self.clear_by_area.remove(&entry.area);
+                }
+                StorageChange::Clear => {
+                    self.by_key.retain(|(a, _), _| *a != entry.area);
+                    self.clear_by_area.insert(entry.area, slot_seq);
+                }
+            }
+        }
+        self.entries = out;
+        self.has_redundant_entries = false;
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "takes the incoming change fields, sequence barrier, and queue limits directly"
+    )]
+    fn push_or_coalesce(
+        &mut self,
+        seq: u64,
+        last_barrier_seq: u64,
+        limits: DomStorageLimits,
+        area: u64,
+        change: StorageChange,
+        source: u64,
+        url: BoundedUrl,
+    ) -> Result<(), (StorageChange, BoundedUrl)> {
+        let new_bytes = change_queue_bytes(&change, &url);
+        if let Some(next_total) = self.fits_as_new(new_bytes, limits) {
+            self.push_new(
+                QueuedChange {
+                    seq,
+                    area,
+                    change,
+                    source,
+                    url,
+                    acked_pending: 1,
+                    bytes: new_bytes,
+                },
+                next_total,
+            );
+            return Ok(());
+        }
+
+        let (change, url) = match self.try_coalesce_in_place(
+            last_barrier_seq,
+            limits,
+            area,
+            change,
+            source,
+            url,
+            new_bytes,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(rejected) => rejected,
+        };
+
+        if self.has_redundant_entries {
+            self.compact_redundant_after(last_barrier_seq);
+            if let Some(next_total) = self.fits_as_new(new_bytes, limits) {
+                self.push_new(
+                    QueuedChange {
+                        seq,
+                        area,
+                        change,
+                        source,
+                        url,
+                        acked_pending: 1,
+                        bytes: new_bytes,
+                    },
+                    next_total,
+                );
+                return Ok(());
+            }
+            return self.try_coalesce_in_place(
+                last_barrier_seq,
+                limits,
+                area,
+                change,
+                source,
+                url,
+                new_bytes,
+            );
+        }
+
+        Err((change, url))
+    }
+
+    fn pop_front(&mut self) -> Option<QueuedChange> {
+        let entry = self.entries.pop_front()?;
+        let popped_seq = self.head_seq;
+        self.head_seq = self.head_seq.wrapping_add(1);
+        self.queued_bytes = self.queued_bytes.saturating_sub(entry.bytes);
+        match &entry.change {
+            StorageChange::Set { key, .. } | StorageChange::Remove { key } => {
+                let k = (entry.area, key.as_str().to_owned());
+                if self.by_key.get(&k) == Some(&popped_seq) {
+                    self.by_key.remove(&k);
+                }
+            }
+            StorageChange::Clear => {
+                if self.clear_by_area.get(&entry.area) == Some(&popped_seq) {
+                    self.clear_by_area.remove(&entry.area);
+                }
+            }
+        }
+        if self.entries.is_empty() {
+            self.has_redundant_entries = false;
+        }
+        Some(entry)
+    }
+
+    fn slot_index(&self, slot_seq: u64) -> Option<usize> {
+        let offset = slot_seq.wrapping_sub(self.head_seq);
+        let idx = usize::try_from(offset).ok()?;
+        (idx < self.entries.len()).then_some(idx)
+    }
+}
+
+fn existing_change_coalescable(change: &StorageChange) -> bool {
+    match change {
+        StorageChange::Set { key, value } => {
+            storage_quota_for(key.as_str(), value.as_str()) <= PER_STORAGE_AREA_QUOTA
+        }
+        StorageChange::Remove { .. } => true,
+        StorageChange::Clear => false,
+    }
+}
+
+fn change_queue_bytes(change: &StorageChange, url: &BoundedUrl) -> usize {
+    let payload = match change {
+        StorageChange::Set { key, value } => key.len().saturating_add(value.len()),
+        StorageChange::Remove { key } => key.len(),
+        StorageChange::Clear => 0,
+    };
+    payload.saturating_add(url.len())
+}
+
+enum NextTask {
+    Open(OpenTask),
+    Barrier(BarrierTask),
+    Write { renderer: u64, entry: QueuedChange },
+}
+
+enum RecvOutcome {
+    Task(NextTask),
+    Timeout,
+    Disconnected,
+}
+
+struct WorkState {
+    limits: DomStorageLimits,
+    next_seq: u64,
+    last_barrier_seq: u64,
+    opens: VecDeque<OpenTask>,
+    barriers: VecDeque<BarrierTask>,
+    writes: HashMap<u64, RendererWriteQueue>,
+    active_writers: VecDeque<u64>,
+    renderer_sinks: HashMap<u64, ToRenderer>,
+    gone_renderers: HashSet<u64>,
+    gone_order: VecDeque<u64>,
+    closed: bool,
+    handles_dropped: bool,
+}
+
+impl WorkState {
+    fn new(limits: DomStorageLimits) -> Self {
+        Self {
+            limits,
+            next_seq: 1,
+            last_barrier_seq: 0,
+            opens: VecDeque::new(),
+            barriers: VecDeque::new(),
+            writes: HashMap::new(),
+            active_writers: VecDeque::new(),
+            renderer_sinks: HashMap::new(),
+            gone_renderers: HashSet::new(),
+            gone_order: VecDeque::new(),
+            closed: false,
+            handles_dropped: false,
+        }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        seq
+    }
+
+    fn record_gone(&mut self, renderer: u64) {
+        if self.gone_renderers.insert(renderer) {
+            self.gone_order.push_back(renderer);
+            while self.gone_order.len() > MAX_GONE_RENDERERS {
+                if let Some(evicted) = self.gone_order.pop_front() {
+                    self.gone_renderers.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn has_write_before(&self, limit_seq: u64) -> bool {
+        self.active_writers.iter().any(|rid| {
+            self.writes
+                .get(rid)
+                .and_then(RendererWriteQueue::front_seq)
+                .is_some_and(|seq| seq < limit_seq)
+        })
+    }
+
+    fn pop_write(&mut self, before_seq: Option<u64>) -> Option<(u64, QueuedChange)> {
+        let len = self.active_writers.len();
+        for _ in 0..len {
+            let Some(rid) = self.active_writers.pop_front() else {
+                break;
+            };
+            let matches = self
+                .writes
+                .get(&rid)
+                .and_then(RendererWriteQueue::front_seq)
+                .is_some_and(|seq| before_seq.is_none_or(|limit| seq < limit));
+            if matches {
+                let mut remove_queue = false;
+                let popped = if let Some(queue) = self.writes.get_mut(&rid) {
+                    let entry = queue.pop_front();
+                    remove_queue = queue.is_empty();
+                    entry
+                } else {
+                    None
+                };
+                if remove_queue {
+                    self.writes.remove(&rid);
+                } else {
+                    self.active_writers.push_back(rid);
+                }
+                if let Some(entry) = popped {
+                    return Some((rid, entry));
+                }
+            } else if self.writes.get(&rid).is_some_and(|q| !q.is_empty()) {
+                self.active_writers.push_back(rid);
+            }
+        }
+        None
+    }
+
+    fn pop_write_for(&mut self, renderer: u64, before_seq: u64) -> Option<(u64, QueuedChange)> {
+        let matches = self
+            .writes
+            .get(&renderer)
+            .and_then(RendererWriteQueue::front_seq)
+            .is_some_and(|seq| seq < before_seq);
+        if !matches {
+            return None;
+        }
+        let mut remove_queue = false;
+        let popped = if let Some(queue) = self.writes.get_mut(&renderer) {
+            let entry = queue.pop_front();
+            remove_queue = queue.is_empty();
+            entry
+        } else {
+            None
+        };
+        if remove_queue {
+            self.writes.remove(&renderer);
+            self.active_writers.retain(|&rid| rid != renderer);
+        }
+        popped.map(|entry| (renderer, entry))
+    }
+
+    fn pop_next(&mut self, writes_since_open: &mut usize) -> Option<NextTask> {
+        if let Some(barrier) = self.barriers.front() {
+            let barrier_seq = barrier.seq;
+            let forget_renderer = match barrier.kind {
+                BarrierKind::Forget { renderer } => Some(renderer),
+                BarrierKind::ForgetNamespace { .. }
+                | BarrierKind::CloneNamespace { .. }
+                | BarrierKind::ClearForStorageKey { .. }
+                | BarrierKind::Close => None,
+            };
+            if let Some(open_seq) = self.opens.front().map(|o| o.seq)
+                && open_seq < barrier_seq
+            {
+                if *writes_since_open >= MAX_WRITES_BEFORE_OPEN || !self.has_write_before(open_seq)
+                {
+                    if let Some(open) = self.opens.pop_front() {
+                        *writes_since_open = 0;
+                        return Some(NextTask::Open(open));
+                    }
+                } else if let Some((renderer, entry)) = self.pop_write(Some(open_seq)) {
+                    *writes_since_open = writes_since_open.saturating_add(1);
+                    return Some(NextTask::Write { renderer, entry });
+                }
+            }
+            if let Some(renderer) = forget_renderer {
+                if let Some((renderer, entry)) = self.pop_write_for(renderer, barrier_seq) {
+                    return Some(NextTask::Write { renderer, entry });
+                }
+            } else if let Some((renderer, entry)) = self.pop_write(Some(barrier_seq)) {
+                *writes_since_open = writes_since_open.saturating_add(1);
+                return Some(NextTask::Write { renderer, entry });
+            }
+            if let Some(barrier) = self.barriers.pop_front() {
+                *writes_since_open = 0;
+                return Some(NextTask::Barrier(barrier));
+            }
+        }
+        if let Some(open_seq) = self.opens.front().map(|o| o.seq) {
+            if *writes_since_open >= MAX_WRITES_BEFORE_OPEN || !self.has_write_before(open_seq) {
+                if let Some(open) = self.opens.pop_front() {
+                    *writes_since_open = 0;
+                    return Some(NextTask::Open(open));
+                }
+            } else if let Some((renderer, entry)) = self.pop_write(Some(open_seq)) {
+                *writes_since_open = writes_since_open.saturating_add(1);
+                return Some(NextTask::Write { renderer, entry });
+            }
+        }
+        *writes_since_open = 0;
+        self.pop_write(None)
+            .map(|(renderer, entry)| NextTask::Write { renderer, entry })
+    }
+
+    fn drain_remaining_clear_barriers(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
+        let mut callbacks = Vec::new();
+        while let Some(barrier) = self.barriers.pop_front() {
+            if let BarrierKind::ClearForStorageKey { done, .. } = barrier.kind {
+                callbacks.push(done);
+            }
+        }
+        callbacks
+    }
+}
+
+struct WorkQueue {
+    state: Mutex<WorkState>,
+    cvar: Condvar,
+}
+
+impl WorkQueue {
+    fn new(limits: DomStorageLimits) -> Self {
+        Self {
+            state: Mutex::new(WorkState::new(limits)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn mark_handles_dropped(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.handles_dropped = true;
+        self.cvar.notify_all();
+    }
+
+    fn recv_next(&self, deadline: Option<Instant>, writes_since_open: &mut usize) -> RecvOutcome {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(task) = guard.pop_next(writes_since_open) {
+                return RecvOutcome::Task(task);
+            }
+            if guard.handles_dropped {
+                return RecvOutcome::Disconnected;
+            }
+            match deadline {
+                None => {
+                    guard = self
+                        .cvar
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                Some(due) => {
+                    let now = Instant::now();
+                    if now >= due {
+                        return RecvOutcome::Timeout;
+                    }
+                    let wait = due.saturating_duration_since(now);
+                    let (next_guard, result) = self
+                        .cvar
+                        .wait_timeout(guard, wait)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard = next_guard;
+                    if result.timed_out() {
+                        if let Some(task) = guard.pop_next(writes_since_open) {
+                            return RecvOutcome::Task(task);
+                        }
+                        if guard.handles_dropped {
+                            return RecvOutcome::Disconnected;
+                        }
+                        return RecvOutcome::Timeout;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// When `localStorage`'s changes are written to disk (Chromium's
@@ -163,29 +827,47 @@ impl DomStorageContext {
     /// `profile`'s: `localStorage` on disk in its folder, if it has one
     /// (the database opened as it is first needed), else in memory.
     pub fn new(profile: &Profile) -> std::io::Result<Self> {
-        Self::with_commit_options(profile, CommitOptions::default())
+        Self::with_options_and_limits(
+            profile,
+            CommitOptions::default(),
+            DomStorageLimits::default(),
+        )
     }
 
     /// [`new`](Self::new), its changes written to disk as `options` say.
     pub fn with_commit_options(profile: &Profile, options: CommitOptions) -> std::io::Result<Self> {
-        let (to_thread, tasks) = crossbeam_channel::unbounded();
+        Self::with_options_and_limits(profile, options, DomStorageLimits::default())
+    }
+
+    /// [`with_commit_options`](Self::with_commit_options), overriding the
+    /// per-renderer pending write queue limits (used by tests to exercise
+    /// coalescing and overflow deterministically).
+    pub fn with_options_and_limits(
+        profile: &Profile,
+        options: CommitOptions,
+        limits: DomStorageLimits,
+    ) -> std::io::Result<Self> {
+        let queue = Arc::new(WorkQueue::new(limits));
+        let worker_queue = Arc::clone(&queue);
         let profile = profile.clone();
         let (end, ended) = crossbeam_channel::bounded(0);
         let thread = std::thread::Builder::new()
             .name("LocalStorage".into())
             .spawn(move || {
                 let _end: Sender<()> = end;
-                LocalStorage::new(profile, options).run(&tasks);
-                while let Ok(task) = tasks.try_recv() {
-                    if let Task::ClearForStorageKey { done, .. } = task {
-                        done();
-                    }
+                LocalStorage::new(profile, options).run(&worker_queue);
+                let callbacks = worker_queue
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .drain_remaining_clear_barriers();
+                for done in callbacks {
+                    done();
                 }
-                drop(tasks);
             })?;
         Ok(Self {
             shared: Arc::new(Shared {
-                to_thread: Some(to_thread),
+                queue,
                 thread: Some(thread),
                 ended,
                 closed: AtomicBool::new(false),
@@ -213,12 +895,32 @@ impl DomStorageContext {
             StorageKind::Local => None,
             StorageKind::Session => Some(tab),
         };
-        self.send(Task::Open {
-            renderer,
-            to_renderer,
-            area: AreaKey { namespace, key },
-            answer,
-        });
+        let mut dropped_answer = None;
+        {
+            let mut guard = self
+                .shared
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.closed || guard.gone_renderers.contains(&renderer) {
+                dropped_answer = Some(answer);
+            } else {
+                guard
+                    .renderer_sinks
+                    .insert(renderer, Arc::clone(&to_renderer));
+                let seq = guard.alloc_seq();
+                guard.opens.push_back(OpenTask {
+                    seq,
+                    renderer,
+                    to_renderer,
+                    area: AreaKey { namespace, key },
+                    answer,
+                });
+                self.shared.queue.cvar.notify_one();
+            }
+        }
+        drop(dropped_answer);
     }
 
     /// Renderer `renderer` changed its area `area`, its `Storage` numbered
@@ -232,24 +934,140 @@ impl DomStorageContext {
         source: u64,
         url: BoundedUrl,
     ) {
-        self.send(Task::Change {
-            renderer,
-            area,
-            change,
-            source,
-            url,
-        });
+        let rejected = {
+            let mut guard = self
+                .shared
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.closed || guard.gone_renderers.contains(&renderer) {
+                return;
+            }
+            let limits = guard.limits;
+            let last_barrier_seq = guard.last_barrier_seq;
+            let seq = guard.alloc_seq();
+            let was_empty = guard
+                .writes
+                .get(&renderer)
+                .is_none_or(RendererWriteQueue::is_empty);
+            let push_res = guard.writes.entry(renderer).or_default().push_or_coalesce(
+                seq,
+                last_barrier_seq,
+                limits,
+                area,
+                change,
+                source,
+                url,
+            );
+            match push_res {
+                Ok(()) => {
+                    if was_empty {
+                        guard.active_writers.push_back(renderer);
+                    }
+                    self.shared.queue.cvar.notify_one();
+                    None
+                }
+                Err((rejected_change, rejected_url)) => {
+                    if was_empty {
+                        guard.writes.remove(&renderer);
+                    }
+                    guard
+                        .renderer_sinks
+                        .get(&renderer)
+                        .cloned()
+                        .map(|sink| (sink, rejected_change, rejected_url))
+                }
+            }
+        };
+        if let Some((to_renderer, rejected_change, rejected_url)) = rejected {
+            match rejected_change {
+                StorageChange::Set { key, .. } | StorageChange::Remove { key } => {
+                    (to_renderer)(RendererMsg::StorageAreaChangeFailed {
+                        area,
+                        key,
+                        value: None,
+                        acked_pending: 1,
+                    });
+                }
+                StorageChange::Clear => {
+                    (to_renderer)(RendererMsg::StorageAreaChanged {
+                        area,
+                        change: StorageChange::Clear,
+                        old_value: None,
+                        changed: false,
+                        url: rejected_url,
+                        source: Some(source),
+                        acked_pending: 1,
+                    });
+                }
+            }
+        }
     }
 
-    /// Renderer `renderer` has none of its areas any more (it has gone, or
-    /// its DOM did): it opens them again.
+    /// Renderer `renderer` has none of its areas any more (its DOM was reset,
+    /// while the renderer itself remains alive and may open areas again).
     pub fn forget(&self, renderer: u64) {
-        self.send(Task::Forget { renderer });
+        self.forget_inner(renderer, false);
+    }
+
+    /// Renderer `renderer` has permanently exited (channel closed): drops its
+    /// areas and queued writes and remembers its id so a racing late UI-thread
+    /// [`open`](Self::open) never re-creates a dead renderer entry.
+    pub fn renderer_gone(&self, renderer: u64) {
+        self.forget_inner(renderer, true);
+    }
+
+    fn forget_inner(&self, renderer: u64, permanent: bool) {
+        let mut dropped_opens = Vec::new();
+        {
+            let mut guard = self
+                .shared
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if permanent {
+                guard.record_gone(renderer);
+                guard.renderer_sinks.remove(&renderer);
+                let (gone, kept): (VecDeque<_>, VecDeque<_>) = guard
+                    .opens
+                    .drain(..)
+                    .partition(|open| open.renderer == renderer);
+                guard.opens = kept;
+                dropped_opens.extend(gone);
+            }
+            if !guard.closed {
+                let seq = guard.alloc_seq();
+                guard.last_barrier_seq = seq;
+                guard.barriers.push_back(BarrierTask {
+                    seq,
+                    kind: BarrierKind::Forget { renderer },
+                });
+                self.shared.queue.cvar.notify_one();
+            }
+        }
+        drop(dropped_opens);
     }
 
     /// Tab `tab` has closed: its `sessionStorage` goes.
     pub fn forget_namespace(&self, tab: TabId) {
-        self.send(Task::ForgetNamespace { namespace: tab });
+        let mut guard = self
+            .shared
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.closed {
+            return;
+        }
+        let seq = guard.alloc_seq();
+        guard.last_barrier_seq = seq;
+        guard.barriers.push_back(BarrierTask {
+            seq,
+            kind: BarrierKind::ForgetNamespace { namespace: tab },
+        });
+        self.shared.queue.cvar.notify_one();
     }
 
     /// Tab `to` was opened by a page of tab `from` (`window.open`, not
@@ -258,7 +1076,22 @@ impl DomStorageContext {
     /// window is made; the changes `from`'s renderer sent before it asked
     /// for the window were sent here before this).
     pub fn clone_namespace(&self, from: TabId, to: TabId) {
-        self.send(Task::CloneNamespace { from, to });
+        let mut guard = self
+            .shared
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.closed {
+            return;
+        }
+        let seq = guard.alloc_seq();
+        guard.last_barrier_seq = seq;
+        guard.barriers.push_back(BarrierTask {
+            seq,
+            kind: BarrierKind::CloneNamespace { from, to },
+        });
+        self.shared.queue.cvar.notify_one();
     }
 
     /// Clears `localStorage` (memory, pending batch, and SQLite rows) and every
@@ -270,13 +1103,27 @@ impl DomStorageContext {
             done();
             return;
         }
-        let Some(to_thread) = &self.shared.to_thread else {
-            done();
-            return;
-        };
-        if let Err(crossbeam_channel::SendError(Task::ClearForStorageKey { done, .. })) =
-            to_thread.send(Task::ClearForStorageKey { key, done })
+        let mut immediate_done = None;
         {
+            let mut guard = self
+                .shared
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.closed {
+                immediate_done = Some(done);
+            } else {
+                let seq = guard.alloc_seq();
+                guard.last_barrier_seq = seq;
+                guard.barriers.push_back(BarrierTask {
+                    seq,
+                    kind: BarrierKind::ClearForStorageKey { key, done },
+                });
+                self.shared.queue.cvar.notify_one();
+            }
+        }
+        if let Some(done) = immediate_done {
             done();
         }
     }
@@ -287,7 +1134,22 @@ impl DomStorageContext {
     /// [`closed_by`](Self::closed_by) waits.
     pub fn close(&self) {
         self.shared.closed.store(true, Ordering::Relaxed);
-        self.send(Task::Close);
+        let mut guard = self
+            .shared
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !guard.closed {
+            guard.closed = true;
+            let seq = guard.alloc_seq();
+            guard.last_barrier_seq = seq;
+            guard.barriers.push_back(BarrierTask {
+                seq,
+                kind: BarrierKind::Close,
+            });
+            self.shared.queue.cvar.notify_all();
+        }
     }
 
     /// Whether the thread [`close`](Self::close) ends has by `deadline`.
@@ -296,16 +1158,6 @@ impl DomStorageContext {
             self.shared.ended.recv_deadline(deadline),
             Err(crossbeam_channel::RecvTimeoutError::Disconnected)
         )
-    }
-
-    fn send(&self, task: Task) {
-        if let Some(to_thread) = &self.shared.to_thread {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = to_thread.send(task);
-        }
     }
 }
 
@@ -474,33 +1326,31 @@ impl LocalStorage {
         }
     }
 
-    fn run(mut self, tasks: &Receiver<Task>) {
+    fn run(mut self, queue: &WorkQueue) {
+        let mut writes_since_open = 0_usize;
         loop {
             let next_due = self.batches.values().map(|batch| batch.due).min();
-            let task = match next_due {
-                None => tasks.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                Some(due) => tasks.recv_timeout(due.saturating_duration_since(Instant::now())),
-            };
-            let task = match task {
-                Ok(task) => task,
-                Err(RecvTimeoutError::Timeout) => {
+            let task = match queue.recv_next(next_due, &mut writes_since_open) {
+                RecvOutcome::Task(task) => task,
+                RecvOutcome::Timeout => {
                     self.commit_due(Instant::now());
                     continue;
                 }
                 // Every handle gone (machopo closing): what is left is
                 // written now (`ScheduleImmediateCommit`).
-                Err(RecvTimeoutError::Disconnected) => {
+                RecvOutcome::Disconnected => {
                     self.commit_all();
                     return;
                 }
             };
             match task {
-                Task::Open {
+                NextTask::Open(OpenTask {
                     renderer,
                     to_renderer,
                     area,
                     answer,
-                } => {
+                    ..
+                }) => {
                     let opened = self.open(renderer, to_renderer, area.clone());
                     // The area the renderer is given its items of now.
                     let made = opened
@@ -512,27 +1362,34 @@ impl LocalStorage {
                         self.not_opened(renderer, &area, made);
                     }
                 }
-                Task::Change {
-                    renderer,
-                    area,
-                    change,
-                    source,
-                    url,
-                } => self.change(renderer, area, change, source, url),
-                Task::Forget { renderer } => {
-                    self.renderers.remove(&renderer);
+                NextTask::Write { renderer, entry } => {
+                    self.change(
+                        renderer,
+                        entry.area,
+                        entry.change,
+                        entry.source,
+                        entry.url,
+                        entry.acked_pending,
+                    );
                 }
-                Task::ForgetNamespace { namespace } => self.forget_namespace(namespace),
-                Task::CloneNamespace { from, to } => self.clone_namespace(from, to),
-                Task::ClearForStorageKey { key, done } => {
-                    self.clear_for_storage_key(&key);
-                    done();
-                }
-                // Closed as machopo ends, the handles still about: the same.
-                Task::Close => {
-                    self.commit_all();
-                    return;
-                }
+                NextTask::Barrier(BarrierTask { kind, .. }) => match kind {
+                    BarrierKind::Forget { renderer } => {
+                        self.renderers.remove(&renderer);
+                    }
+                    BarrierKind::ForgetNamespace { namespace } => {
+                        self.forget_namespace(namespace);
+                    }
+                    BarrierKind::CloneNamespace { from, to } => self.clone_namespace(from, to),
+                    BarrierKind::ClearForStorageKey { key, done } => {
+                        self.clear_for_storage_key(&key);
+                        done();
+                    }
+                    // Closed as machopo ends, the handles still about: the same.
+                    BarrierKind::Close => {
+                        self.commit_all();
+                        return;
+                    }
+                },
             }
             self.commit_due(Instant::now());
         }
@@ -605,9 +1462,15 @@ impl LocalStorage {
     /// was opened as: it doesn't, and opens it anew next time, given its
     /// items (none would leave it an empty copy).
     fn not_opened(&mut self, renderer: u64, place: &AreaKey, area: u64) {
-        if let Some(areas) = self.renderers.get_mut(&renderer) {
+        let empty = if let Some(areas) = self.renderers.get_mut(&renderer) {
             areas.by_key.remove(place);
             areas.keys.remove(&area);
+            areas.by_key.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.renderers.remove(&renderer);
         }
     }
 
@@ -618,6 +1481,7 @@ impl LocalStorage {
         change: StorageChange,
         source: u64,
         url: BoundedUrl,
+        acked_pending: u32,
     ) {
         let Some(place) = self
             .renderers
@@ -640,6 +1504,7 @@ impl LocalStorage {
                             area,
                             key: key.clone(),
                             value,
+                            acked_pending,
                         });
                     }
                     return;
@@ -682,6 +1547,7 @@ impl LocalStorage {
                 changed,
                 url: url.clone(),
                 source: (other == renderer).then_some(source),
+                acked_pending: if other == renderer { acked_pending } else { 1 },
             });
         }
     }
@@ -760,6 +1626,7 @@ impl LocalStorage {
                         changed: false,
                         url: empty_url.clone(),
                         source: None,
+                        acked_pending: 1,
                     });
                 }
             }
@@ -979,7 +1846,7 @@ mod tests {
     #[test]
     fn a_closed_thread_given_up_on_is_let_go() {
         let (release, held) = crossbeam_channel::bounded::<()>(0);
-        let (to_thread, _tasks) = crossbeam_channel::unbounded();
+        let queue = Arc::new(WorkQueue::new(DomStorageLimits::default()));
         let (end, ended) = crossbeam_channel::bounded::<()>(0);
         let thread = std::thread::spawn(move || {
             let _end = end;
@@ -987,7 +1854,7 @@ mod tests {
         });
         let context = DomStorageContext {
             shared: Arc::new(Shared {
-                to_thread: Some(to_thread),
+                queue,
                 thread: Some(thread),
                 ended,
                 closed: AtomicBool::new(false),
@@ -1071,13 +1938,13 @@ mod tests {
         };
 
         // 1. Unchanged operations on an empty area queue no batch at all.
-        storage.change(1, area, remove("missing"), 1, url.clone());
-        storage.change(1, area, StorageChange::Clear, 1, url.clone());
+        storage.change(1, area, remove("missing"), 1, url.clone(), 1);
+        storage.change(1, area, StorageChange::Clear, 1, url.clone(), 1);
         assert!(storage.batches.is_empty());
 
         // 2. 100 overwrites of the same key coalesce to 1 entry and 1× rate.bytes.
         for i in 0..100u32 {
-            storage.change(1, area, set("k", &format!("val-{i:03}")), 1, url.clone());
+            storage.change(1, area, set("k", &format!("val-{i:03}")), 1, url.clone(), 1);
         }
         {
             let batch = storage.batches.get(&serialized).expect("batch queued");
@@ -1101,14 +1968,14 @@ mod tests {
         );
 
         // 3. Repeating the identical value (`changed == false`) queues no batch.
-        storage.change(1, area, set("k", "val-099"), 1, url.clone());
+        storage.change(1, area, set("k", "val-099"), 1, url.clone(), 1);
         assert!(storage.batches.is_empty());
 
         // 4. `Set` then `Remove` on a key without `Clear` keeps a `None` tombstone
         //    so `commit` deletes the previously committed row from SQLite.
-        storage.change(1, area, set("k", "temp"), 1, url.clone());
-        storage.change(1, area, remove("k"), 1, url.clone());
-        storage.change(1, area, set("stay", "yes"), 1, url.clone());
+        storage.change(1, area, set("k", "temp"), 1, url.clone(), 1);
+        storage.change(1, area, remove("k"), 1, url.clone(), 1);
+        storage.change(1, area, set("stay", "yes"), 1, url.clone(), 1);
         {
             let batch = storage.batches.get(&serialized).expect("batch queued");
             assert!(!batch.clear_all_first);
@@ -1131,11 +1998,11 @@ mod tests {
         // 5. `Clear` sets `clear_all_first`, drops earlier pending values, and lets
         //    subsequent `Remove` remove keys from `changed_values` instead of
         //    queuing redundant per-key `DELETE`s.
-        storage.change(1, area, set("before", "gone"), 1, url.clone());
-        storage.change(1, area, StorageChange::Clear, 1, url.clone());
-        storage.change(1, area, set("ephemeral", "1"), 1, url.clone());
-        storage.change(1, area, remove("ephemeral"), 1, url.clone());
-        storage.change(1, area, set("after", "kept"), 1, url);
+        storage.change(1, area, set("before", "gone"), 1, url.clone(), 1);
+        storage.change(1, area, StorageChange::Clear, 1, url.clone(), 1);
+        storage.change(1, area, set("ephemeral", "1"), 1, url.clone(), 1);
+        storage.change(1, area, remove("ephemeral"), 1, url.clone(), 1);
+        storage.change(1, area, set("after", "kept"), 1, url, 1);
         {
             let batch = storage.batches.get(&serialized).expect("batch queued");
             assert!(batch.clear_all_first);
@@ -1234,15 +2101,15 @@ mod tests {
                 value: protocol::BoundedStorageString::try_new(v).unwrap(),
             };
 
-            storage.change(1, a_local, set("k1", "v1"), 1, url.clone());
-            storage.change(1, b_local, set("kb", "vb"), 1, url.clone());
+            storage.change(1, a_local, set("k1", "v1"), 1, url.clone(), 1);
+            storage.change(1, b_local, set("kb", "vb"), 1, url.clone(), 1);
             storage.commit(&sk_a.serialize().unwrap());
             storage.commit(&sk_b.serialize().unwrap());
             // Queue an uncommitted batch on `sk_a` as well.
-            storage.change(1, a_local, set("k2", "pending"), 1, url.clone());
-            storage.change(1, a_s1, set("s1", "tab1"), 1, url.clone());
-            storage.change(1, a_s2, set("s2", "tab2"), 1, url.clone());
-            storage.change(1, b_s1, set("sb", "keep"), 1, url);
+            storage.change(1, a_local, set("k2", "pending"), 1, url.clone(), 1);
+            storage.change(1, a_s1, set("s1", "tab1"), 1, url.clone(), 1);
+            storage.change(1, a_s2, set("s2", "tab2"), 1, url.clone(), 1);
+            storage.change(1, b_s1, set("sb", "keep"), 1, url, 1);
             msgs.lock().unwrap().clear();
 
             // Sanity-check in-memory items before clear.
@@ -1422,5 +2289,242 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renderer_write_queue_coalesces_same_key_respects_clear_and_enforces_caps() {
+        let url = BoundedUrl::try_new("https://a.example/").unwrap();
+        let set = |k: &str, v: &str| StorageChange::Set {
+            key: protocol::BoundedStorageString::try_new(k).unwrap(),
+            value: protocol::BoundedStorageString::try_new(v).unwrap(),
+        };
+        let remove = |k: &str| StorageChange::Remove {
+            key: protocol::BoundedStorageString::try_new(k).unwrap(),
+        };
+        let limits = DomStorageLimits {
+            max_queue_bytes_per_renderer: 512,
+            max_queue_ops_per_renderer: 3,
+        };
+        let mut q = RendererWriteQueue::default();
+
+        // Under capacity (`<= 3` ops), distinct writes stay uncoalesced so other tabs
+        // receive every `storage` event. Once pressure hits, 5,000 repeated writes to
+        // `(area=1, key="a")` stay bounded with total `acked_pending == 5000`.
+        for i in 0..5_000_u32 {
+            assert!(
+                q.push_or_coalesce(
+                    u64::from(i) + 1,
+                    0,
+                    limits,
+                    1,
+                    set("a", &format!("v{i}")),
+                    7,
+                    url.clone(),
+                )
+                .is_ok()
+            );
+        }
+        assert!(q.entries.len() <= limits.max_queue_ops_per_renderer);
+        let total_a_acks: u32 = q.entries.iter().map(|e| e.acked_pending).sum();
+        assert_eq!(total_a_acks, 5_000);
+
+        // Interleaved key `b` compacts redundant earlier `a` slots into 1 entry so `b`
+        // occupies slot 2, and a following `remove("a")` fits in slot 3 (or coalesces
+        // under pressure) while keeping total `a` acks at 5,001.
+        assert!(
+            q.push_or_coalesce(5_001, 0, limits, 1, set("b", "1"), 7, url.clone())
+                .is_ok()
+        );
+        assert_eq!(q.entries.len(), 2);
+        assert_eq!(q.entries[0].acked_pending, 5_000);
+        assert!(
+            q.push_or_coalesce(5_002, 0, limits, 1, remove("a"), 7, url.clone())
+                .is_ok()
+        );
+        // `Clear` compacts the two `a` entries (slot 0 + slot 2) into 1 entry so `Clear`
+        // fits in slot 3 and prevents subsequent writes from coalescing across it.
+        assert!(
+            q.push_or_coalesce(5_003, 0, limits, 1, StorageChange::Clear, 7, url.clone())
+                .is_ok()
+        );
+        // Consecutive `Clear` at ops cap coalesces into slot 3.
+        assert!(
+            q.push_or_coalesce(5_004, 0, limits, 1, StorageChange::Clear, 7, url.clone())
+                .is_ok()
+        );
+        assert_eq!(q.entries.len(), 3);
+        assert_eq!(q.entries[0].acked_pending, 5_001);
+        assert!(matches!(q.entries[0].change, StorageChange::Remove { .. }));
+        assert_eq!(q.entries[2].acked_pending, 2);
+
+        // Queue is now at `max_queue_ops_per_renderer = 3` with no redundant entries:
+        // a post-Clear write to `b` cannot coalesce backward across `Clear` and is rejected cleanly.
+        assert!(
+            q.push_or_coalesce(5_005, 0, limits, 1, set("b", "after-clear"), 7, url.clone())
+                .is_err()
+        );
+
+        // Pop all 3 and verify exact FIFO order and ack counts.
+        let e0 = q.pop_front().unwrap();
+        let e1 = q.pop_front().unwrap();
+        let e2 = q.pop_front().unwrap();
+        assert_eq!(e0.acked_pending, 5_001);
+        assert_eq!(e1.acked_pending, 1);
+        assert_eq!(e2.acked_pending, 2);
+        assert!(q.is_empty());
+        assert_eq!(q.queued_bytes, 0);
+
+        // Byte cap rejection leaves queue intact and accounts accurately, while growing
+        // writes to the same key compact earlier copies to reclaim bytes.
+        let med = "x".repeat(200);
+        assert!(
+            q.push_or_coalesce(10, 0, limits, 1, set("k1", &med), 7, url.clone())
+                .is_ok()
+        );
+        assert!(
+            q.push_or_coalesce(11, 0, limits, 1, set("k1", &med), 7, url.clone())
+                .is_ok()
+        );
+        // Growing value for the same key compacts the 2 prior copies (400B -> 350B) and succeeds.
+        let bigger = "y".repeat(350);
+        assert!(
+            q.push_or_coalesce(12, 0, limits, 1, set("k1", &bigger), 7, url.clone())
+                .is_ok()
+        );
+        assert_eq!(q.entries.len(), 1);
+        assert_eq!(q.entries[0].acked_pending, 3);
+        // Distinct key exceeding remaining bytes is rejected cleanly.
+        assert!(
+            q.push_or_coalesce(13, 0, limits, 1, set("k2", &med), 7, url.clone())
+                .is_err()
+        );
+        assert_eq!(q.entries.len(), 1);
+
+        // Coalescing under pressure does not cross a barrier sequence (`last_barrier_seq`).
+        let tight = DomStorageLimits {
+            max_queue_bytes_per_renderer: 512,
+            max_queue_ops_per_renderer: 1,
+        };
+        let mut q2 = RendererWriteQueue::default();
+        assert!(
+            q2.push_or_coalesce(1, 0, tight, 1, set("k", "before"), 7, url.clone())
+                .is_ok()
+        );
+        assert!(
+            q2.push_or_coalesce(3, 2, tight, 1, set("k", "after"), 7, url)
+                .is_err()
+        );
+        assert_eq!(q2.entries.len(), 1);
+        assert_eq!(q2.entries[0].acked_pending, 1);
+    }
+
+    #[test]
+    fn work_state_preempts_heavy_write_churn_for_open_and_blocks_gone_renderer_open() {
+        let url = BoundedUrl::try_new("https://a.example/").unwrap();
+        let key = StorageKey::first_party(&url::Url::parse("https://a.example/").unwrap().origin());
+        let set = |k: &str, v: &str| StorageChange::Set {
+            key: protocol::BoundedStorageString::try_new(k).unwrap(),
+            value: protocol::BoundedStorageString::try_new(v).unwrap(),
+        };
+        let mut state = WorkState::new(DomStorageLimits::default());
+
+        // Queue 200 distinct-key writes from renderer 1 before renderer 2 sends Open.
+        for i in 0..200_u32 {
+            let seq = state.alloc_seq();
+            state
+                .writes
+                .entry(1)
+                .or_default()
+                .push_or_coalesce(
+                    seq,
+                    state.last_barrier_seq,
+                    state.limits,
+                    1,
+                    set(&format!("k{i}"), "v"),
+                    1,
+                    url.clone(),
+                )
+                .unwrap();
+        }
+        state.active_writers.push_back(1);
+
+        let open_seq = state.alloc_seq();
+        state.opens.push_back(OpenTask {
+            seq: open_seq,
+            renderer: 2,
+            to_renderer: Arc::new(|_| {}),
+            area: AreaKey {
+                namespace: None,
+                key: key.clone(),
+            },
+            answer: Box::new(|_| Ok(())),
+        });
+
+        let mut writes_since_open = 0;
+        let mut writes_before_open = 0;
+        let mut saw_open = false;
+        while let Some(task) = state.pop_next(&mut writes_since_open) {
+            match task {
+                NextTask::Write { .. } => {
+                    if !saw_open {
+                        writes_before_open += 1;
+                    }
+                }
+                NextTask::Open(open) => {
+                    assert_eq!(open.renderer, 2);
+                    saw_open = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_open);
+        assert_eq!(writes_before_open, MAX_WRITES_BEFORE_OPEN);
+
+        // Finding 11: after `renderer_gone(42)`, a late `open(42)` is rejected immediately
+        // and never leaves a dead entry in `LocalStorage::renderers`.
+        let ctx = DomStorageContext::new(&Profile::in_memory()).unwrap();
+        ctx.renderer_gone(42);
+        let (tx, rx) = crossbeam_channel::bounded::<Option<OpenedStorageArea>>(1);
+        let sink_msgs: Arc<Mutex<Vec<RendererMsg>>> = Arc::default();
+        let sink_capture = Arc::clone(&sink_msgs);
+        ctx.open(
+            42,
+            Arc::new(move |msg| sink_capture.lock().unwrap().push(msg)),
+            StorageKind::Local,
+            TabId(0),
+            key.clone(),
+            Box::new(move |opened| {
+                let _ = tx.send(opened);
+                Ok(())
+            }),
+        );
+        // Dropped unanswered (sender disconnected) instead of opening the area.
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ));
+
+        // Another live renderer writes to the same origin; gone renderer 42 receives nothing.
+        let (tx2, rx2) = crossbeam_channel::bounded::<Option<OpenedStorageArea>>(1);
+        ctx.open(
+            43,
+            Arc::new(|_| {}),
+            StorageKind::Local,
+            TabId(0),
+            key,
+            Box::new(move |opened| {
+                let _ = tx2.send(opened);
+                Ok(())
+            }),
+        );
+        let opened = rx2
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .expect("live renderer opens");
+        ctx.change(43, opened.area, set("live", "yes"), 1, url);
+        ctx.close();
+        assert!(ctx.closed_by(Instant::now() + Duration::from_secs(2)));
+        assert!(sink_msgs.lock().unwrap().is_empty());
     }
 }

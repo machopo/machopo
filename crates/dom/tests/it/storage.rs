@@ -75,6 +75,7 @@ fn windows_of_an_area_share_its_items() {
             true,
             "https://a.example/page".to_owned(),
             Some(changes[0].source),
+            1,
         );
         assert_eq!(
             events(cx, &windows),
@@ -148,15 +149,15 @@ fn a_refused_change_takes_the_browsers_value() {
         assert!(cx.storage_set(storage, "k", "big"));
         assert!(cx.storage_set(storage, "j", "1"));
         assert!(cx.storage_set(storage, "j", "2"));
-        cx.storage_change_failed(8, "k", Some("old".to_owned()));
+        cx.storage_change_failed(8, "k", Some("old".to_owned()), 1);
         assert_eq!(cx.storage_get(storage, "k").as_deref(), Some("old"));
         // The next refused is `j`'s first: its second is still to come.
-        cx.storage_change_failed(8, "j", None);
+        cx.storage_change_failed(8, "j", None, 1);
         assert_eq!(cx.storage_get(storage, "j").as_deref(), Some("2"));
-        cx.storage_change_failed(8, "j", None);
+        cx.storage_change_failed(8, "j", None, 1);
         assert_eq!(cx.storage_get(storage, "j"), None);
         // Another key's news is taken: nothing of it is pending.
-        cx.storage_area_changed(8, set("k", "theirs"), None, true, String::new(), None);
+        cx.storage_area_changed(8, set("k", "theirs"), None, true, String::new(), None, 1);
         assert_eq!(cx.storage_get(storage, "k").as_deref(), Some("theirs"));
     });
 }
@@ -175,7 +176,7 @@ fn a_change_made_here_wins_over_one_the_browser_made_before() {
         let storage = cx.set_window_storage(window, StorageKind::Local, 3, Some(Vec::new()), QUOTA);
         assert!(cx.storage_set(storage, "mine", "here"));
         let theirs = |mutation, changed| {
-            cx.storage_area_changed(3, mutation, None, changed, String::new(), None);
+            cx.storage_area_changed(3, mutation, None, changed, String::new(), None, 1);
         };
         theirs(set("mine", "theirs"), true);
         theirs(set("other", "theirs"), true);
@@ -193,6 +194,7 @@ fn a_change_made_here_wins_over_one_the_browser_made_before() {
             true,
             String::new(),
             Some(source),
+            1,
         );
         theirs(set("mine", "later"), true);
         assert_eq!(cx.storage_get(storage, "mine").as_deref(), Some("later"));
@@ -239,7 +241,7 @@ fn a_session_storage_change_fires_at_once() {
             ]
         );
         // The browser's news is of `localStorage` areas alone.
-        cx.storage_area_changed(5, set("x", "y"), None, true, String::new(), None);
+        cx.storage_area_changed(5, set("x", "y"), None, true, String::new(), None, 1);
         assert_eq!(cx.storage_get(first, "x"), None);
         assert_eq!(events(cx, &windows), [vec![], vec![], vec![]]);
     });
@@ -290,7 +292,7 @@ fn a_clear_made_here_holds_back_anothers_changes() {
             QUOTA,
         );
         cx.storage_clear(storage);
-        cx.storage_area_changed(4, set("b", "theirs"), None, true, String::new(), None);
+        cx.storage_area_changed(4, set("b", "theirs"), None, true, String::new(), None, 1);
         assert_eq!(cx.storage_length(storage), 0);
     });
 }
@@ -323,7 +325,15 @@ fn browser_silent_clear_clears_session_and_local_without_storage_event() {
         );
 
         // Non-silent or sourced clears still do not apply to `sessionStorage`.
-        cx.storage_area_changed(7, StorageMutation::Clear, None, true, String::new(), None);
+        cx.storage_area_changed(
+            7,
+            StorageMutation::Clear,
+            None,
+            true,
+            String::new(),
+            None,
+            1,
+        );
         cx.storage_area_changed(
             7,
             StorageMutation::Clear,
@@ -331,16 +341,95 @@ fn browser_silent_clear_clears_session_and_local_without_storage_event() {
             false,
             String::new(),
             Some(1),
+            1,
         );
         assert_eq!(cx.storage_get(sess0, "s").as_deref(), Some("1"));
         assert_eq!(events(cx, &windows), [vec![], vec![]]);
 
         // Browser silent clear empties both areas with zero `storage` events.
-        cx.storage_area_changed(7, StorageMutation::Clear, None, false, String::new(), None);
-        cx.storage_area_changed(8, StorageMutation::Clear, None, false, String::new(), None);
+        cx.storage_area_changed(
+            7,
+            StorageMutation::Clear,
+            None,
+            false,
+            String::new(),
+            None,
+            1,
+        );
+        cx.storage_area_changed(
+            8,
+            StorageMutation::Clear,
+            None,
+            false,
+            String::new(),
+            None,
+            1,
+        );
         assert_eq!(cx.storage_length(sess0), 0);
         assert_eq!(cx.storage_length(sess1), 0);
         assert_eq!(cx.storage_length(local0), 0);
         assert_eq!(events(cx, &windows), [vec![], vec![]]);
+    });
+}
+
+/// Coalesced acknowledgements (`acked_pending > 1`) settle interleaved per-key
+/// pending counts accurately without drifting or letting stale remote writes
+/// overwrite newer local keys.
+#[test]
+fn coalesced_interleaved_writes_ack_pending_counts_without_drift() {
+    let mut dom = crate::run::dom();
+    dom.mutate(|cx| {
+        let window = cx.create_window(cx.create_document(true));
+        let storage =
+            cx.set_window_storage(window, StorageKind::Local, 11, Some(Vec::new()), QUOTA);
+        assert!(cx.storage_set(storage, "a", "1"));
+        assert!(cx.storage_set(storage, "b", "10"));
+        assert!(cx.storage_set(storage, "a", "2"));
+        assert!(cx.storage_set(storage, "a", "3"));
+        let source = cx.take_storage_changes()[0].source;
+
+        // Browser coalesces all 3 writes to `a` into one ack with `acked_pending = 3`,
+        // while `b` is still pending.
+        cx.storage_area_changed(
+            11,
+            set("a", "3"),
+            None,
+            true,
+            String::new(),
+            Some(source),
+            3,
+        );
+        // Remote updates to `a` are now accepted, while `b` is still shielded.
+        cx.storage_area_changed(11, set("a", "remote-a"), None, true, String::new(), None, 1);
+        cx.storage_area_changed(11, set("b", "remote-b"), None, true, String::new(), None, 1);
+        assert_eq!(cx.storage_get(storage, "a").as_deref(), Some("remote-a"));
+        assert_eq!(cx.storage_get(storage, "b").as_deref(), Some("10"));
+
+        // Settling `b` allows subsequent remote updates to `b`.
+        cx.storage_area_changed(
+            11,
+            set("b", "10"),
+            None,
+            true,
+            String::new(),
+            Some(source),
+            1,
+        );
+        cx.storage_area_changed(
+            11,
+            set("b", "remote-b2"),
+            None,
+            true,
+            String::new(),
+            None,
+            1,
+        );
+        assert_eq!(cx.storage_get(storage, "b").as_deref(), Some("remote-b2"));
+
+        // Coalesced failure settles all coalesced writes to a key in one message.
+        assert!(cx.storage_set(storage, "c", "1"));
+        assert!(cx.storage_set(storage, "c", "2"));
+        cx.storage_change_failed(11, "c", Some("server".to_owned()), 2);
+        assert_eq!(cx.storage_get(storage, "c").as_deref(), Some("server"));
     });
 }

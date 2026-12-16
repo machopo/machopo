@@ -1424,7 +1424,9 @@ pub enum RendererMsg {
     /// anything, and the URL of the document that made it. `source`: the
     /// renderer's own number for the `Storage` that made it, if this
     /// renderer did (`ChangeStorage`'s, which it has made in its copy
-    /// already).
+    /// already). `acked_pending`: how many queued mutations from the writing
+    /// renderer were coalesced into this event (`1` when uncoalesced or sent
+    /// to another renderer).
     /// @boundary size=bounded(48MiB); auth=browser->renderer
     StorageAreaChanged {
         area: u64,
@@ -1433,17 +1435,21 @@ pub enum RendererMsg {
         changed: bool,
         url: crate::BoundedUrl,
         source: Option<u64>,
+        acked_pending: u32,
     },
     /// The browser refused this renderer's change to the `localStorage`
-    /// area `area` (`ChangeStorage`'s, the first it hasn't told back): the
-    /// item would have grown past the area's quota and allowance (another
-    /// renderer filled it meanwhile). `key` is `value` in the browser's
-    /// area (`StorageAreaObserver::KeyChangeFailed`).
+    /// area `area` (`ChangeStorage`'s): the item would have grown past the
+    /// area's quota and allowance (another renderer filled it meanwhile), or
+    /// the renderer's pending write queue was full. `key` is `value` in the
+    /// browser's area (`StorageAreaObserver::KeyChangeFailed`);
+    /// `acked_pending` counts how many coalesced mutations this failure
+    /// settles.
     /// @boundary size=bounded(32MiB); auth=browser->renderer
     StorageAreaChangeFailed {
         area: u64,
         key: crate::BoundedStorageString,
         value: Option<crate::BoundedStorageString>,
+        acked_pending: u32,
     },
     /// Clears loaded in-memory resource caches (`ImageCache`, `FontResourceCache`)
     /// for `origin` in response to `Clear-Site-Data: "cache"` / `"*"`.
