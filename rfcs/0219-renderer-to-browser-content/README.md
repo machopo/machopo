@@ -1,7 +1,7 @@
 # RFC 0219：renderer 送給 Browser 的大內容（B2）
 
 - 開始日期：2026-12-16
-- 狀態：🚧 已排程：2026-12-16（進度在 [`progress.md`](progress.md)）
+- 狀態：✅ 已完成：2026-12-16（驗收和做過的檢查在 [`progress.md`](progress.md)）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 B2（`roadmap.md` 的「軌道 B：大的資料怎麼走」）。依賴 A1（[RFC 0211](../0211-request-results-and-budgets/README.md)），用 [RFC 0217](../0217-data-pipe-ring/README.md) 的 ring。
 - 細節：[`details.md`](details.md)（今天的程式、三家的做法、讀了哪些原始碼）
 
@@ -19,11 +19,11 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
 - 一則訊息重複引用同一塊 region；
 - 沒有回報 `Mapped` 的 lane 佔著 Browser 的 fd。
 
-開始前要定的六條已經確認，在「已決定的事項」。
+結果（Linux，`progress.md` 的「驗收」）：四個情境通過，200 MiB 的上傳和同時三個 100 MiB 的上傳 Browser 都只多 2–3 MiB，200 MiB 的 blob 網址讀得到（Browser 多 203 MiB，算在 renderer 的預算上）。和起點比，`upload-body` 的吞吐量約兩倍、`object-url-fetch` 多約三成，`small-uploads` 和 `bench.py ipc` 其他的 case 區間重疊（第 13 條）。
 
 ## 動機
 
-今天的情況（`details.md` 的「今天的程式」，實測在 RFC 0203 的 `details.md`）：
+做之前的情況（`details.md` 的「今天的程式」，實測在 RFC 0203 的 `details.md`；這一節和「詳細設計」說的今天，都是做之前）：
 
 - **128 MiB 以上送不出去**：
   - `fetch()` 和 XHR 的上傳是網路錯誤，Chrome 成功；
@@ -85,16 +85,7 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
 - **B1**（[RFC 0215](../0215-subresource-response-bodies/README.md)）和 RFC 0217 已經做完。這份用它們的 ring、`BlobSource` 和 `UploadBody`。
 - **B5** 用這份定下來的「renderer 送給 Browser 的大內容怎麼走」。
 - **A3** 等這份把 `blob:` 定型。
-- **A4**（[RFC 0218](../0218-bad-message-guards-and-interleaving/README.md)）和這份同時在做（2026-12-16 確認的做法）：
-  - **第 0 段和第 1 段不衝突**：它們只動 `ipc`、`crates/ipc/tla` 和 `bench.py ipc`，A4 不碰這些。唯一相鄰的是 `docs/limitations.md` 的「隔離」：這份拿掉第 1 條的兩項，A4 改第 3 條。
-  - **第 2a 段和 A4 的第 1 階段（referrer）只有文字衝突**：
-    - 都改 `ResourceRequest`（A4 改 `referrer`，這份改 `body` 和 `body_parts`）；
-    - 都改 renderer 的 `fetch_resource_request`；
-    - 都改 `sanity.py` 裡 `network.rs` 的 `legacy_unbounded` 計數。
-  - **第 2a、2b 段和 A4 的第 4 階段（`InvalidBlobRequest`）是邏輯上的重疊**：
-    - A4 要在 `to_request_body_parts` 加 inline 的檢查、讓 `register_composite` 不丟送的結果，並讓 `resolve_request_body_parts` 和 `RegisterBlobUrl` 的處理放行 `Broken` 的空殼。
-    - 這份把超過 64 KiB 的 inline 段改成把手，把 `RegisterBlobUrl` 的處理改寫成登記時拉進 blob storage。
-  - 所以先做第 0 段和第 1 段，第 2a 段開始前看 A4 的進度。預計那時 A4 已經 merge，這份 rebase 上去，接著改它的檢查和測試。
+- **A4**（[RFC 0218](../0218-bad-message-guards-and-interleaving/README.md)）和這份同時在做（2026-12-16 確認的做法）：第 0 段和第 1 段只動 `ipc`、`crates/ipc/tla` 和 `bench.py ipc`，A4 不碰；第 2 段和 A4 都改 `ResourceRequest`、renderer 的 `fetch_resource_request`、`RegisterBlobUrl` 的處理和 `sanity.py` 的計數，所以等 A4 merge（`a2e25ba3`）之後，這份 rebase 到它上面才做第 2 段。
 
 ## 設計概要
 
@@ -135,7 +126,7 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
 
 ### 把手（`ipc::getter`）
 
-實作時放在自己的模組，不放進 `ipc::data_pipe`：它不是一條管道，而是「每次要時開一條」的東西，自己有序列化的名字、thread-local 和 `Pull` 的介面。
+放在自己的模組，不放進 `ipc::data_pipe`：它不是一條管道，而是「每次要時開一條」的東西，自己有序列化的名字、thread-local 和 `Pull` 的介面。
 
 - **送的一方**：
   - 用 `Bytes` 做（renderer 已經有的 `Arc<[u8]>` 包成 `Bytes`，不複製）。
@@ -164,7 +155,7 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
   - 另外一個池子：ring 不能換方向，而且一邊用完不擠掉另一邊。
   - 每個 renderer 合計最多 64 MiB（第 4 條）。
 - **handle 怎麼給**（第 8 條）：新建的 ring 先用一則控制訊息 `RingGranted { number, len }` 送 handle，同一把鎖底下再送 `GetterRead`；重用的不再送。renderer 把它放進自己寫的 ring 的表，不放進放訊息的池子。
-  - 實作時寫成自己的一則，不是 `Granted` 多一種：`Granted` 的 `writable` 是一個位元組的真假，分「放進表」和「放進池子」兩條路；再多一種要把它改成三種值，`Granted` 的格式和兩端處理它的程式都要跟著改。另一則訊息不動 `Granted`。
+  - 寫成自己的一則，不是 `Granted` 多一種：`Granted` 的 `writable` 是一個位元組的真假，分「放進表」和「放進池子」兩條路；再多一種要把它改成三種值，`Granted` 的格式和兩端處理它的程式都要跟著改。另一則訊息不動 `Granted`。
   - 和 `Granted` 一樣不另外檢查是哪一端收到：能附 handle 的一端收不到對方的 handle，沒有 handle 就是壞訊息。
 - **ring 什麼時候回到池子**：ring 是讀的一方（Browser）的，寫的是 renderer。所以 Browser 讀完或關掉 pipe 之後，要等 renderer 的回答才能把 ring 給下一條：
   - Browser 讀到結尾（收過 `PipeEnded` 而且讀完）：renderer 已經不會再寫，ring 馬上回池子。
@@ -172,7 +163,8 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
 - **不守規矩的 renderer**：
   - 回答之後還寫：ring 只屬於這個 renderer 的通道，寫壞的只是它自己下一次被拉的內容。Browser 照 RFC 0217 的規則只複製出來、只信數量。
   - 寫的數量超過額度：`PipeOverrun`，壞訊息（今天的檢查）。
-- **`unsafe`**：Browser 讀 renderer 寫的共用記憶體，今天的訊息 region 已經這樣做（`Table::read`）。照同一個 `soundness.md` 的不變式；要改的地方實作時寫進 `crates/ipc/soundness.md`。
+- **IO thread 找管道的額度**（第 4 條）：每一輪對每條在餵的管道找一次它的額度，原本是在開著的管道裡線性搜尋，1,000 條閒著的管道時一來一回從約 6 µs 變成 129 µs。開著的管道本來就照編號遞增加進去，關掉時保持其餘的順序（`Vec::remove`），就能二分搜尋，不多一個要維護的索引：1,000 條時是 20 µs，每條閒著的管道每一輪約 15 ns（`progress.md` 的第 1c 段）。
+- **`unsafe`**：Browser 讀 renderer 寫的共用記憶體，今天的訊息 region 已經這樣做（`Table::read`）。照同一個 `soundness.md` 的不變式，論證寫在 `crates/ipc/soundness.md`。
 
 ### 上傳（`protocol`、`renderer`、`browser`、`net`）
 
@@ -201,7 +193,7 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
   - 之後和今天一樣從 blob storage 讀，不靠 renderer。
 - **撤銷和 renderer 結束**：
   - 項目照今天拿掉。已經在等的載入照樣等到拉完（第 12 條）；沒有載入在等時，還在拉的那條 pipe 關掉，扣的退回。
-  - renderer 結束時拉不完（位元組在 renderer 裡），在等的載入是網路錯誤。今天讀得完；只差在拉的那段時間，記進 `docs/limitations.md`。
+  - renderer 結束時拉不完（位元組在 renderer 裡），在等的載入是網路錯誤。做之前讀得完；只差在拉的那段時間，記在 `docs/limitations.md`（Chromium 的 blob 搬到一半來源沒了，讀的人也是錯誤：`ERR_BLOB_SOURCE_DIED_IN_TRANSIT`）。
   - 已經在讀的載入拿著自己的那一份 `BlobSource`，讀得完。這和今天 Browser 那邊的 blob 的網址一樣。
 - **送的結果**：拉的把手讓訊息很小，但送不出去（通道沒了）的時候還是不能丟掉結果。這一處從 `LET_UNDERSCORE_EXPECT_ALLOWED` 劃掉，送不出去時 renderer 不把網址記成在（規則 2）。
 
@@ -249,11 +241,11 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
     - `endpoint`：fuzzer 是送把手、被拉的 child，任意的 `PipeData`、`PipeEnded`、ring 裡的位元組；host 照輸入拉任何一段、放掉把手、讀；
     - `region`：ring 照對方給的編號拿（`take_number`）、被對方收回（`remove`）。
   - `pipe` fuzzer 實作時不加（2026-12-16）：它的讀的一端是 RFC 0217 第 2a 段之前的樣子（收到 `PipeData` 就從 ring 複製出來），端點用的 `data_pipe::ring` 只在 crate 裡面建得了，fuzz target 叫不到。加在這裡測到的是 fuzzer 自己的模型；真的讀的一端對著不可信的寫的一方，由 `endpoint` fuzzer 走。
-- **跨 process**：`crates/ipc/tests/it/` 的 process 測試：
-  - renderer 拉得到、轉址再拉一次；
-  - renderer 不能自己開 pipe；
-  - 重複 region 是壞訊息。
-- **Browser 收 renderer 訊息的 fuzzer**（`test.py browser fuzz`）跑一次。
+- **跨 process**：
+  - 真的 child process 的把手拉兩次、拉一段，ring 是平台的「對方寫」的共用記憶體（`crates/ipc/tests/it/` 的 `getter::process`）；
+  - renderer 是 process 時上傳拉得到、307 轉址再拉一次（`shell` 的整合測試）；
+  - renderer 寫沒拉過的管道、一則訊息重複引用 region 是壞訊息：假的 child 送真的訊息給真的 host（`ipc` 的整合測試），因為守規矩的 child 不會這樣送。
+- **Browser 收 renderer 訊息的 fuzzer**（`test.py browser fuzz`）在第 2a、2b 段各跑一次。
 - **熱路徑**：`docs/hot-paths.md` 加兩列，各有計數測試（`crates/shell/tests/it/hot_paths.rs`）：
   - 「`fetch()` 上傳 1 MiB」：訊息數和複製次數；
   - 「登記並讀 1 MiB 的 blob 網址」。
@@ -265,12 +257,12 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
     - 超過 ring 的上限的上傳是網路錯誤：用真的上限，同時 140 個停住的 8 MiB 上傳（同一個 blob，renderer 只有一份），幾秒跑完，不需要測試用的設定（第 2a 段改的，原本是測試裡把上限調小）；
     - `sendBeacon()` 和 keepalive 走訊息：做成編譯期檢查（keepalive 的額度放得進訊息）和單元測試，frame 拿掉之後的 beacon 已經有 `shell` 的測試，不另加情境（第 2a 段改的）；
     - 同步 XHR 上傳 200 MiB；
-    - 網址合計超過 renderer 的預算時，超過的讀不到、renderer 照常。
-- **量測**：`bench.py ipc` 加三個 case，第 0 段先量今天的 machopo 和 Chrome：
+    - 網址合計超過 renderer 的預算時，超過的讀不到、renderer 照常：不另加情境，`object-urls-at-once`（十個 100 MiB）就是這個情況，它的頁面加兩項檢查，第一個網址讀得到、第十個讀不到（第 2c 段改的，2026-12-16 確認：browser 的單元測試的把手是 Browser 自己的，這兩項是真的跨 process 拉）。Chrome 也讀不到第十個，但留約 540 MiB，超過這個情境的記憶體上限（320 MiB，machopo 一個 renderer 的預算加 ring），情境的註解寫明。
+- **量測**：`bench.py ipc` 加三個 case，第 0 段先量做之前的 machopo 和 Chrome，第 2c 段和起點一起 build、輪流量（`--against`，第 6、13 條）：
   - `upload-body`：一個 64 MiB 的 `fetch()` 上傳，MiB/s；
   - `small-uploads`：一個接一個的 256 KiB 上傳，µs 一個；
   - `object-url-fetch`：`createObjectURL()` 一個 64 MiB 的記憶體裡的 blob、立刻 `fetch()` 它，MiB/s（拉進 Browser 和讀出來）。
-- **WPT**：在本機跑 `fetch/`、`xhr/`、`FileAPI/`（含 `createObjectURL` 的 `FileAPI/url/`）、`beacon/`。
+- **WPT**：在本機跑 `fetch/`、`xhr/`、`FileAPI/`（含 `createObjectURL` 的 `FileAPI/url/`）、`beacon/`，第 2b 段加上 `workers/`。
 - **mutation test**：每一段的新行為。
 
 ### 分階段
@@ -288,11 +280,11 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
 ## 缺點
 
 - **`ipc` 多一個原語和一種 region 的用法**：Browser 做、renderer 寫、Browser 讀的 ring，加上跨通道的把手。比今天多一組訊息（`RingGranted`、`GetterRead`、`GetterReleased`）和一個模型。
-- **每一次嘗試多一個來回**：64 KiB 以上的上傳，送出 header 之後等 renderer 的 IO thread 寫第一段。和網路相比很小，第 0 段和第 2c 段量 `small-uploads`。
+- **每一次嘗試多一個來回**：64 KiB 以上的上傳，送出 header 之後等 renderer 的 IO thread 寫第一段。和網路相比很小：`small-uploads`（256 KiB 的上傳一個接一個）和起點比是 358 對 340 µs，區間重疊。
 - **重送靠 renderer 還在**：
   - 請求的主人不在時，請求本來就取消（規則 5），所以沒有新的失敗。
-  - 但被攻破的 renderer 可以讓自己的上傳停住，佔著一條連線，今天它做不到。Chromium 的串流 body、Firefox 子程序寫的 `DataPipe` 也是這樣。連線數是 C2。做完時記進 `docs/limitations.md`。
-  - 同樣地，它可以讓自己登記的網址一直停在「還在拉」，讀那個網址的載入一直等。網址綁著來源，所以等的只有同一個網站的載入。也記進 `docs/limitations.md`。
+  - 但被攻破的 renderer 可以讓自己的上傳停住，佔著一條連線，做之前它做不到。Chromium 的串流 body、Firefox 子程序寫的 `DataPipe` 也是這樣。連線數是 C2。記在 `docs/limitations.md` 的「隔離」。
+  - 同樣地，它可以讓自己登記的網址一直停在「還在拉」，讀那個網址的載入一直等。網址綁著來源，所以等的只有同一個網站的載入。也記在那裡。
 - **blob 網址的內容在 Browser 還是留一份**：
   - 記在 renderer 的預算上，最多 256 MiB。renderer 自己也留著 JS 的 `Blob`，兩邊各一份，今天也是。
   - 超過預算的網址讀不到。Chrome 也有上限，但它是整個 profile 的 2 GiB 加磁碟。
@@ -431,7 +423,7 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
      - 路線圖建議 16 到 32。
      - 對照（讀）：三家都沒有累積持有的 handle 的上限。
    - **IO thread 每一輪掃 pipe 的成本**：
-     - 第 1c 段先量（開著 1,000 條、一條在下載），量到有差才改成照編號找。
+     - 第 1c 段先量（開著 1,000 條、一條在下載），量到有差才改成照編號找。量到有差，改了（「renderer 寫的 ring」）。
      - 不選直接改：多一個要維護的索引，而成本沒量過（RFC 0203 路線圖這一層的選擇第 6 條）。
      - 這是 machopo 自己的實作，沒有三家的對照。
 5. **驗證用 TLA+ 加 Verus**（2026-12-16）：
@@ -508,12 +500,19 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
     - 清單裡的 WPT `FileAPI/url/url-with-fetch.any.js` 的「Revoke blob URL after calling fetch, fetch should succeed」在 `createObjectURL()` 之後立刻 `fetch()` 再撤銷，那時候一定還在拉，會失敗。
 
     對照（讀，`blob_url_store_impl.cc`、`blob_url_registry.cc`、`blob_reader.cc`）：Chromium 的 `Revoke` 只拿掉網址的對應，載入拿著 blob；blob 還在建時讀的人等（`BlobReader::CalculateSize` 遇到 `IsBeingBuilt()` 就 `RunOnConstructionComplete`）。
+13. **`frame-round-trip` 照第 0 段比，算通過**（2026-12-16，第 2c 段驗收時）：
+    - 第 6 條的「其他 case 和 `7c689b9d` 比」只有它的區間不重疊（30.5 對 31.6 µs）。和第 0 段（`546e6954`）比區間重疊（31.0 對 31.7 µs），這份的改動沒有量得出來的差；這份在 frame 的訊息上只多一個不配置的空 `Vec` 和一次名字的比較。
+    - 第 6 條定的時候 `7c689b9d` 就是這份的起點；之後 A4 的四個 commit 先 merge、這份 rebase 到它上面，起點變成第 0 段。數字在 `progress.md` 的第 2c 段。
+
+    不選的：
+    - **先 profile 現在的 `frame-round-trip`**，確認這份加的程式不在熱的路上再算：讀程式已經看得出 frame 的訊息不經過把手、ring 和 pipe，多半小時只是再確認一次。
+    - **直接量 `7c689b9d` 到第 0 段（A4）**：要另一個 build 的位置、約一小時，量的是 A4 的事，不改變這份的結論。
 
 ## 待決定
 
 各段開始前：
 
-- 沒有。第 2c 段開始前再列。
+- 沒有。
 
 ## 之後的可能
 

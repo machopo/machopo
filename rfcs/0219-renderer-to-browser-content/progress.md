@@ -1,6 +1,7 @@
 # RFC 0219 的進度：renderer 送給 Browser 的大內容
 
 - 開始日期：2026-12-16
+- 完成日期：2026-12-16
 - 驗證平台：Linux（Fedora 45，Ryzen AI 9 HX 370，24 核、62 GiB），Rust 1.99.0；macOS 和 Windows 沒有跑
 
 ## 步驟
@@ -13,7 +14,7 @@
 | 1c 量 IO thread 每一輪掃 pipe 的成本；有差才改 | ✅ | 2026-12-16 |
 | 2a 上傳走把手 | ✅ | 2026-12-16 |
 | 2b `createObjectURL()` 走把手 | ✅ | 2026-12-16 |
-| 2c 量和驗收、收尾 | | |
+| 2c 量和驗收、收尾 | ✅ | 2026-12-16 |
 
 ## 驗收
 
@@ -25,8 +26,6 @@
 | 寫的對端還沒說 map 好的 lane 的 region，加上要了、還沒做的，每條通道最多 16 塊：一次讀進來 20 個 `LaneWanted` 只做 16 塊，下一輪再要也不做；每回一個 `Mapped`（讀的對端拿到那一塊）多做一塊；通道不斷 | `cargo test -p ipc --test it -- lanes::a_writer_has_no_more_than_sixteen_regions_it_hasnt_said_it_mapped`（假的寫的對端，20 則 `LaneWanted` 在同一個 packet 裡，照 socket 一次讀到的樣子） |
 
 ### 把手和 renderer 寫的 ring
-
-上層還沒用：這一段只有 `ipc` 的測試和證明。
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
@@ -62,10 +61,47 @@
 | Browser 照長度先扣 renderer 和 partition 的預算，扣不到的不拉；收齊之後扣的跟著 blob，少了、多了、拉到一半放手、關掉之後都退回 | `cargo test -p blob_storage --test it -- room_for_a_blob_still_to_come_is_charged_before_it_comes` |
 | 拉進 blob storage、讀得到，記在 renderer 的 blob 預算上，網址沒了才退回；超過預算的網址是壞掉的（網路錯誤）、不扣；空的不拉 | `cargo test -p browser --lib -- a_blob_urls_blob_is_pulled_charged_to_its_renderer` |
 | 還在拉的四種交錯：拉到一半有載入（等拉完）、拉到一半撤銷（撤銷之前的載入照樣讀完、之後的讀不到）、拉到一半 renderer 結束或網址被忘掉（沒有載入在等時停止拉）、拉失敗（在等的和之後的都是網路錯誤） | `cargo test -p net --test it -- blob_loads` |
-| Browser 的記憶體：200 MiB 的 blob 網址讀得到；十個 100 MiB 的網址，兩個放得進 renderer 的預算、其餘壞掉，renderer 照常；Browser 都多 203 MiB | `python3 scripts/test.py boundary object-urls-at-once blob-fetch-over-a-message` |
+| Browser 的記憶體：200 MiB 的 blob 網址讀得到；十個 100 MiB 的網址，兩個放得進 renderer 的預算、其餘壞掉（頁面檢查第一個讀得到、第十個讀不到），renderer 照常；Browser 都多 203 MiB | `python3 scripts/test.py boundary object-urls-at-once blob-fetch-over-a-message` |
 | 熱路徑：登記並讀 1 MiB 的 blob 網址的訊息數、複製次數、ring | `cargo test -p shell --test it -- hot_paths::a_blob_url_registered_and_read` |
 
-## 做過的檢查（2026-12-16 起，Fedora 45）
+### 吞吐量（第 6 條）
+
+`python3 scripts/bench.py ipc --against <commit> --runs 5`：兩個版本輪流各 5 次，每個 case 在新開的 machopo 裡先跑 2 次不計時、再計時 10 次；數字是一個版本所有的值的中位數（95% 區間）。
+
+- **三個新的 case 和第 0 段（`546e6954`）比**：都沒有變差。`small-uploads` 的區間重疊，門檻維持 64 KiB（第 2 條）。
+
+  | Case | 單位 | 第 0 段 | 現在 | 現在的時間 ÷ 第 0 段的 |
+  | --- | --- | --- | --- | --- |
+  | `upload-body` | MiB/s | 1725.1（1636.8–1743.9） | 3248.7（3122.0–3516.5） | 0.53 |
+  | `small-uploads` | µs | 358.0（346.0–380.0） | 340.0（334.0–366.0） | 0.95 |
+  | `object-url-fetch` | MiB/s | 1695.4（1666.7–1706.7） | 2233.9（2169.5–2285.7） | 0.76 |
+
+  - `upload-body` 快了將近一倍：body 不再整個複製進 `BigBuffer`、經過通道、在 Browser 收齊，而是從 renderer 的 `Bytes` 寫進 ring、Browser 從 ring 讀一次給 reqwest。
+  - `object-url-fetch` 快了約三成：登記時拉進一次配置好的一塊（`fill_from`），讀的時候從 blob storage 寫進下載的 ring。
+  - 和 Chrome 的數字（只記錄）是第 0 段量的，在「0：三個新的 case」：做之前的 machopo 三個都已經比 Chrome 快。
+- **其他 case 和 `7c689b9d` 比**：除了 `frame-round-trip`，區間都重疊。
+
+  | Case | 單位 | `7c689b9d` | 現在 | 現在的時間 ÷ `7c689b9d` 的 |
+  | --- | --- | --- | --- | --- |
+  | `fetch-body` | MiB/s | 3555.6（3265.3–3678.2） | 3516.5（3404.3–3678.2） | 1.01 |
+  | `script` | MiB/s | 1126.8（1111.1–1159.4） | 1126.8（1095.9–1159.4） | 1.00 |
+  | `small-scripts` | µs | 178.8（177.0–182.5） | 179.0（175.0–182.5） | 1.00 |
+  | `medium-scripts` | MiB/s | 971.7（937.5–1000.0） | 995.9（967.7–1016.9） | 0.98 |
+  | `frame-round-trip` | µs | 30.5（30.0–30.8） | 31.6（31.2–32.0） | 1.04 |
+  | `cookie-round-trip` | µs | 12.2（12.1–12.4） | 12.4（12.2–12.6） | 1.01 |
+  | `cookie-round-trip-while-loading` | µs | 13.5（13.2–14.3） | 14.2（13.5–14.8） | 1.05 |
+  | `post-message` | MiB/s | 1600.0（1584.2–1608.0） | 1580.3（1561.0–1592.0） | 1.01 |
+
+- **`frame-round-trip` 和第 0 段比**：`7c689b9d` 和第 0 段之間有 A4 的四個 commit（其中一個改 Browser 轉 frame 訊息經過的 `frame_tree.rs`、`web_contents.rs`），所以再和第 0 段比一次。區間重疊，照第 13 條算通過。
+
+  | Case | 單位 | 第 0 段 | 現在 | 現在的時間 ÷ 第 0 段的 |
+  | --- | --- | --- | --- | --- |
+  | `frame-round-trip` | µs | 31.0（30.4–31.4） | 31.7（30.8–32.2） | 1.02 |
+
+  - 和 `7c689b9d` 差的那約 1 µs 裡，`7c689b9d` 到第 0 段（A4）的那一段沒有直接量（兩個 commit 沒有一起 build、輪流跑過）；兩次量的第 0 段和 `7c689b9d` 分別是 31.0 和 30.5。
+  - 讀程式：這份在每則訊息上多的只有解碼時一個空的 `Vec`（不配置）和 newtype 的名字多比一次；frame 的訊息不帶 region、把手和 pipe，第 1c 段的找法和 ring 的池子不經過。
+
+## 做過的檢查（2026-12-16，Fedora 45）
 
 ### 0：三個新的 case
 
@@ -105,8 +141,6 @@
   - `cargo fmt --check`；
   - `cargo clippy -p ipc --all-targets -- -D warnings`；
   - `sanity.py` 的 `unsafe`、`numerics`、`tests`、`boundary`、`spans`、`deps`、`tla`、`docs`。
-
-  `cargo test --workspace` 和整個 workspace 的 clippy 在第 1 階段做完時跑。
 
 ### 1b：把手和 renderer 寫的 ring
 
@@ -158,7 +192,6 @@
     - 讀的一端放掉：叫醒 IO thread、不取消、還 ring 的時機；
     - 通道結束時的拉取；
     - child 那一側：寫進哪個池子、`PipeClosed` 之後說寫完、還 ring、收回、範圍、ring 的檢查、寫、放掉。
-- **留給 2a**：收的一端沒有解出那則訊息的值時（handler 不認得它、提早回錯誤），把手的位元組留在 renderer，直到通道結束（`crates/ipc/README.md` 的「getter」）。接上傳時確認 Browser 收到的每一條路都解出把手，做不到的記進 `docs/limitations.md`。
 - **其他檢查**：
   - `cargo fmt`；
   - `cargo clippy -p ipc -p protocol --all-targets -- -D warnings`；
@@ -194,18 +227,6 @@
   - 沒空間時把管道從在餵的拿掉、關掉的管道繼續餵：端點的測試。
 - `cargo test -p ipc`：lib 111 個、整合測試 146 個，都通過。
 - **fuzz**：`pipe`、`endpoint` 各 5 分鐘（開 ASan），都沒有失敗，`pipe` 373,991 次、`endpoint` 408,754 次。這一段沒有 `unsafe` 的改動，沒有跑 Miri。
-- **第 1 階段做完的檢查**：
-  - `cargo test --workspace`：70 個測試 binary，7,776 個通過，2 個照設計跳過；
-  - `cargo fmt --check`；
-  - `cargo clippy --workspace --all-targets -- -D warnings`；
-  - `sanity.py` 的 `unsafe`、`numerics`、`tests`、`boundary`、`spans`、`deps`、`tla`、`docs`。
-- **rebase 到 A4 做完的 `main`（`a2e25ba3`）之後**：
-  - 衝突只有 `rfcs/README.md` 的索引表。`crates/ipc/tla/check.py` 兩邊改的是不同段，自動合併；A4 在 `ipc` 只改了這個檔案。
-  - 整個 workspace 的 clippy、sanity 的八項通過。
-  - `cargo test --workspace` 第一次在 `shell` 的整合測試失敗 3 個，之後整個 `shell` 的 binary 連跑 6 次都通過，`--no-fail-fast` 再跑一次整個 workspace 也通過（70 個 binary，7,821 個通過，2 個照設計跳過）。三個都是機器忙時才出現、和 `ipc` 無關：
-    - `lazy_images::which_lazy_images_load`：renderer 的 debug 檢查說有一個 DOM 的 task 過期、scheduler 裡沒有東西會跑它。已經記在 `docs/test-gaps.md`，`main` 上也會失敗。
-    - `devtools::what_a_task_leaves_for_the_browser_goes_as_it_ends`：`("blob", 3)` 和 `("/doc", 3)` 同樣的計數，排序對調。RFC 0190 記過同一個失敗。
-    - `site_per_process::oopif_popup_disowns_its_opener_multi_process`：`before` 是 `false`。測試的頁面靠時間差：`/landed` 送出 `postMessage` 之後 100 ms 就把 `opener` 設成 `null`，top 要在這 100 ms 內處理那則 `message` 才看得到 `true`。輸出裡沒有壞訊息，也沒有 renderer 被結束。修法是讓 `/landed` 等 top 回覆之後才放掉 `opener`，不在這份做。
 
 ### 2a：上傳走把手
 
@@ -214,7 +235,7 @@
   - Browser 把它做成 `net::UploadBody`，`net` 只有一條路；單一段位元組交給 reqwest 不複製。
   - 表單的 `POST` 導覽也走 `UploadBody`，表單的 `PostData` 照舊。
 - **`protocol` 的 API 用 `BigBuffer`**：`sanity.py boundary` 不讓 `protocol` 裡出現 `Bytes`，`BigBuffer` 包著 `Bytes`，互換不複製。所以 `Upload`、`BodyPart` 的位元組叫 `Data`，和 `RequestBodyPart::Data` 一樣。
-- **1b 留下的「Browser 收到的每一條路都解出把手」**：照 `protocol` 列出來，帶把手的只有 `RequestBody`，在三種 renderer 送給 Browser 的訊息裡（`FetchResource`、`FetchResourceSync`、`DedicatedWorkerCreated`），Browser 送給 renderer 的訊息沒有。
+- **Browser 收到的每一條路都解出把手**（收的一端沒有解出那則訊息的值時，把手的位元組留在 renderer 直到通道結束，`crates/ipc/README.md` 的「getter」）：照 `protocol` 列出來，帶把手的只有 `RequestBody`，在三種 renderer 送給 Browser 的訊息裡（`FetchResource`、`FetchResourceSync`、`DedicatedWorkerCreated`），Browser 送給 renderer 的訊息沒有。
   - 三種都在 IO thread 解出整個值，被擋下的連值一起放掉。
   - `FetchResource`、`FetchResourceSync` 的 body 交給載入。
   - `DedicatedWorkerCreated` 的 body 原本沒人讀、跟著載入留到結束，現在收到就放掉（Chromium 的 worker 主腳本是 Browser 自己發的 `GET`），加了一個測試。
@@ -257,7 +278,7 @@
   - `blob-fetch-over-a-message` 之前登記送不出去、讀不到，現在通過，Browser 多 203 MiB；
   - `object-urls-at-once` 之前 Browser 多到超過 768 MiB，現在通過，Browser 多 203 MiB：兩個 100 MiB 放得進 renderer 的 256 MiB，其餘壞掉；
   - 兩個的記憶體上限都設成 320 MiB（renderer 的 blob 預算 256 MiB 加拉取的 ring 64 MiB），預期改成通過；
-  - 頁面沒有改：超過預算的網址讀不到由 browser 的單元測試檢查，Chrome 留多少看機器的記憶體，頁面檢查不了。
+  - 超過預算的網址讀不到由 browser 的單元測試檢查；頁面的兩項檢查在第 2c 段加。
 - **mutation test**（`mutants-2b.toml`，每個 mutant 用會抓到它的那幾個測試）：16 個，16 個抓到。
   - 沒列 mutant 的：拉的時候不等 pipe 有資料（`notified.await` 拿掉）只是空轉，結果一樣；空的網址不經過預留，經過的話扣 0，結果一樣。
   - Browser 把拉失敗（`fill_from` 回錯）登記成 `Broken` 的那一個 `map_or` 沒有單元測試：測試裡的 getter 是 Browser 自己的，拉不會失敗。拉失敗之後網址怎麼樣由 `net` 的 `a_blob_whose_pull_failed_is_broken` 測，這一個對應靠審查。
@@ -269,3 +290,33 @@
   - 改到的 crate 的 clippy（`-D warnings`）、`cargo fmt --check`；
   - `sanity.py` 的八項；
   - `python3 scripts/protocol_overview.py --check`。
+
+### 2c：量和驗收、收尾
+
+- **`object-urls-at-once` 的頁面加兩項檢查**（不另加情境，2026-12-16 確認）：第一個網址讀得到、是 100 MiB；第十個讀不到（網路錯誤）。
+  - machopo：預期的通過，Browser 多 203 MiB，blob 用了 256 MiB 裡的 200 MiB；
+  - Chrome（`--browser chrome`）：頁面的兩項都通過（它的第十個也讀不到），Browser 多 539 MiB，超過 320 MiB 的上限，所以 Chrome 在這個情境是失敗。它的上限是整個 profile 一份（64 位元桌面版固定 2 GiB，`blob_memory_controller.cc` 的 `CalculateBlobStorageLimitsImpl`），不是每個 renderer；上限不改。
+- **吞吐量**：照第 6 條和第 0 段、和 `7c689b9d` 比，`frame-round-trip` 再和第 0 段比一次（第 13 條）；結果在上面的「吞吐量（第 6 條）」。三次都是 `python3 scripts/bench.py ipc --against <commit> --cases <case> --runs 5`，兩個版本輪流各 5 次。
+- **只靠審查的一處**記進 `docs/test-gaps.md`：Browser 把拉失敗的網址登記成壞掉的那一支（第 2b 段的 mutation test 那一條）。
+
+### 每個階段結束的檢查
+
+- **第 1 階段**：
+  - `cargo test --workspace`：70 個測試 binary，7,776 個通過，2 個照設計跳過；
+  - `cargo fmt --check`；
+  - `cargo clippy --workspace --all-targets -- -D warnings`；
+  - `sanity.py` 的 `unsafe`、`numerics`、`tests`、`boundary`、`spans`、`deps`、`tla`、`docs`。
+- **rebase 到 A4 做完的 `main`（`a2e25ba3`）之後**：
+  - 衝突只有 `rfcs/README.md` 的索引表。`crates/ipc/tla/check.py` 兩邊改的是不同段，自動合併；A4 在 `ipc` 只改了這個檔案。
+  - 整個 workspace 的 clippy、sanity 的八項通過。
+  - `cargo test --workspace` 第一次在 `shell` 的整合測試失敗 3 個，之後整個 `shell` 的 binary 連跑 6 次都通過，`--no-fail-fast` 再跑一次整個 workspace 也通過（70 個 binary，7,821 個通過，2 個照設計跳過）。三個都是機器忙時才出現、和 `ipc` 無關：
+    - `lazy_images::which_lazy_images_load`：renderer 的 debug 檢查說有一個 DOM 的 task 過期、scheduler 裡沒有東西會跑它。已經記在 `docs/test-gaps.md`，`main` 上也會失敗。
+    - `devtools::what_a_task_leaves_for_the_browser_goes_as_it_ends`：`("blob", 3)` 和 `("/doc", 3)` 同樣的計數，排序對調。RFC 0190 記過同一個失敗。
+    - `site_per_process::oopif_popup_disowns_its_opener_multi_process`：`before` 是 `false`。測試的頁面靠時間差：`/landed` 送出 `postMessage` 之後 100 ms 就把 `opener` 設成 `null`，top 要在這 100 ms 內處理那則 `message` 才看得到 `true`。輸出裡沒有壞訊息，也沒有 renderer 被結束。修法是讓 `/landed` 等 top 回覆之後才放掉 `opener`，不在這份做。
+- **第 2 階段**：
+  - `cargo test --workspace --no-fail-fast`：70 個測試 binary，7,839 個通過，2 個照設計跳過，1 個失敗：`browser` 的 `dom_storage::a_pages_local_storage_lasts_in_the_profiles_folder`，重開同一個 profile 的資料夾時 `InUse`，占用的是測試自己的 process。`docs/test-gaps.md` 已經記著同樣的失敗（關閉不等 partition 的背景 thread 放掉資料夾的鎖）；這個測試不碰上傳和 blob，沒有重跑；
+  - `cargo fmt --check`；
+  - `cargo clippy --workspace --all-targets -- -D warnings`。
+  - `python3 scripts/test.py boundary`：71 個情境，沒有意外的結果；這份的四個都是預期的通過（`upload-over-a-message`、`uploads-at-once` Browser 多 3 MiB，`blob-fetch-over-a-message`、`object-urls-at-once` 多 203 MiB、blob 用了 256 MiB 裡的 200 MiB）；
+  - `python3 scripts/test.py boundary --explore 20`：20 個 seed 都通過。
+- **merge 前的 rebase**：rebase 到 `main` 的 `32c48876`（多了 `dom_js` 的 streams 測試和一個情境的修正、RFC 0220 和 0221 的草稿）。衝突只有 `rfcs/README.md` 的索引（第 0 段和第 2c 段各一次，新的兩列都留）。上游沒有改這份動到的程式，所以沒有重跑整個 workspace 的測試；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p dom_js --test it -- streams`（39 個）和 `sanity.py` 的八項都通過。路線圖的 B2 連到這份。

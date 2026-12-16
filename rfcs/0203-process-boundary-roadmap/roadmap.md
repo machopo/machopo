@@ -60,7 +60,7 @@
 | 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 規則 |
 | --- | --- | --- | --- | --- | --- |
 | **[B1（RFC 0215）](../0215-subresource-response-bodies/README.md)** 子資源的回應 | 不走串流的載入（`<script>`、module、stylesheet、`<img>`、CSS 的圖、字型、wasm、同步 XHR、worker 的主 script、`importScripts`、shared worker 的主 script、`fetch(blob:)`、`blob:` 的導覽）不再由 Browser 無上限地收齊、塞進一則訊息；renderer 這一側收齊時的上限；三個同步的等待怎麼收；驗收除單分頁基準外，加測分頁 A 高速 data pipe 下載時分頁 B 的小訊息與輸入延遲 | L | A1、K2 | `net`、`browser`、`renderer`、`protocol`，可能有 `ipc` | 1、3 |
-| **B2** renderer 送給 Browser 的大內容 | `fetch()`、XHR 上傳的 body；`createObjectURL()` 的內容；對端開的 data pipe 在 `ipc` 裡加上限（容量、條數），連同 IO thread 對全部的 pipe 每輪掃一次的成本；`ipc::codec` 禁止單則訊息重複引用同塊 region（防放大複製）；`ipc::endpoint` 限制每條通道未回報 `Mapped` 的 pending lane 數（防吃 fd）；落實 `BlobStorageContext` per-renderer 份額上限（若 A1 未改） | M–L | A1 | `ipc`、`protocol`、`renderer`、`net`、`browser`、`blob_storage` | 1、3、4、7 |
+| **[B2（RFC 0219）](../0219-renderer-to-browser-content/README.md)** renderer 送給 Browser 的大內容 | `fetch()`、XHR 上傳的 body；`createObjectURL()` 的內容；對端開的 data pipe 在 `ipc` 裡加上限（容量、條數），連同 IO thread 對全部的 pipe 每輪掃一次的成本；`ipc::codec` 禁止單則訊息重複引用同塊 region（防放大複製）；`ipc::endpoint` 限制每條通道未回報 `Mapped` 的 pending lane 數（防吃 fd）；落實 `BlobStorageContext` per-renderer 份額上限（若 A1 未改） | M–L | A1 | `ipc`、`protocol`、`renderer`、`net`、`browser`、`blob_storage` | 1、3、4、7 |
 | **[B3（RFC 0220）](../0220-websocket-receive-flow-control/README.md)** WebSocket 收訊息 | Browser 替每條連線留的大小有界：逐 frame 轉送、由 renderer 組訊息，或留在 Browser 組但每條連線和合計都有預算；每個 renderer 合計的額度（與 B4／B5／B6 非背壓推播併發加總低於 256 MiB 通道佇列上限） | M | K2 | `net`、`browser`、`renderer`、`dom_api` | 3、6 |
 | **B4** renderer 之間的訊息 | `BroadcastChannel` 的扇出；跨 process 的 `window.postMessage` 和 `MessagePort` 超過一則的內容；連續好幾則大的 `window.postMessage`；port 在 transfer 途中排著的訊息；`window.name` 和 frame 的狀態複製給每個 proxy；`storage` 事件的扇出（各接收端流控與 B3／B5／B6 併發加總低於 256 MiB 通道佇列上限） | M | A1 | `browser`、`renderer`、`protocol` | 1、6 |
 | **B5** 給 Viz 的像素 | canvas 的快照和 tile 的像素超過一則訊息或排滿佇列的情況（很大的 canvas、很多 canvas 同時重畫、沒有 GPU 的 shared image 時帶在 frame 裡的像素）；canvas 算進 tile 的預算；shared image 的上限照 process 算、一個 client 用不完大家共用的合計；超過時頁面看得到的結果（流控與 B3／B4／B6 併發加總低於 256 MiB 通道佇列上限） | M | A1、K2 | `compositor`、`viz`、`protocol`、`browser` | 1、3、6 |
@@ -277,7 +277,7 @@ Wave 4   C2 (M)          E1 (M)
 - renderer 這一側誰讀 pipe（看法：IO thread 收齊才交給 main thread）；收齊時的上限，和超過時是 `error` 還是結束 renderer。
 - data pipe 要不要換成共用記憶體的 ring：等 K2 的數字；驗收並加測「分頁 A 高速 data pipe 下載、分頁 B 測小訊息／輸入延遲」（`README.md` 第 21 條）。
 
-**B2**
+**B2**（已於 2026-12-16 在 [RFC 0219](../0219-renderer-to-browser-content/README.md) 完成，決定在它的「已決定的事項」：位元組留在 renderer、訊息帶把手，Browser 要時自己做一塊 renderer 寫的 ring 拉，renderer 照舊不能開 pipe；上傳的 body 超過 64 KiB 的部分每一次嘗試拉一次，Browser 不收齊、不加預算；`createObjectURL()` 的內容登記時照長度先扣 renderer 的 blob 預算、拉一次進 blob storage，拉完之前讀的載入等著；一則訊息裡的 region 只能提一次，每條通道最多 16 塊還沒 `Mapped` 的 lane region；IO thread 找 pipe 的額度量過之後改成照編號找。驗收時大的上傳吞吐量約兩倍、讀 blob 網址多約三成，小的上傳和其他 case 和起點區間重疊）
 
 - 上傳的 body 多大開始走 data pipe（Chromium 沒有門檻、位元組一律 `BigBuffer`；Firefox 是 1 MiB）。
 - renderer 能開的 data pipe 的容量和條數上限；連同 `ipc::codec` 禁止單則訊息重複引用同塊 region、與 `ipc::endpoint` 限制每條通道未回報 `Mapped` 的 pending lane 數（`README.md` 第 17 條）。

@@ -1,9 +1,12 @@
 # Ten blobs of 100 MiB, each given a URL: each URL's message carries none
 # of its blob, which the browser pulls into its blob storage, charged to
-# the renderer's share of it first: two fit, the rest are broken (their
-# URLs load nothing), and the renderer goes on.
+# the renderer's share of it first: two fit, the rest are broken (the
+# page checks that the first URL loads and the last doesn't), and the
+# renderer goes on.
 page = "object-urls-at-once.html"
-# The blobs the browser keeps for a renderer are 256 MiB at most (Chrome
-# keeps about 500 MiB of these, and refuses the rest), and the rings
-# they are pulled through 64 MiB.
+# The blobs the browser keeps for a renderer are 256 MiB at most, and
+# the rings they are pulled through 64 MiB. Chrome keeps about 540 MiB
+# of these (its limit is the whole profile's, not a renderer's), and its
+# last URL doesn't load either: it fails this limit, which stays, as it
+# is what machopo keeps a renderer to.
 memory_limit_mib = 320

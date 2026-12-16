@@ -141,6 +141,7 @@
 | IndexedDB 的資料庫在執行中發現損壞時（`indexed_db` 的 `handle_runtime_corruption`、讀到損壞的操作）：每個等著的請求照它那一種回答失敗，讀到損壞的那個操作 forget（由 transaction 的中止一起回答），唯讀的 transaction 同一輪已經結束的照樣從 `tx_index` 拿掉 | `indexed_db` 的 store 沒有注入錯誤的地方，測試做不出 SQLite 在執行中回報損壞；拿掉這幾處時沒有測試失敗 | 審查；回答、forget 和放掉各自的路有 `indexed_db` 的 `replies` 的測試 | store 加一個測試用的注入錯誤的 hook 時補 |
 | Browser 的 IndexedDB 的回答被通道拒絕時（`browser` 的 `indexed_db.rs` 的 `deliver_event`）：`OpenSuccess` 被拒時關掉那個連線（renderer 收到的是失敗，沒有人會關它），`UpgradeNeeded` 被拒時中止升級（頁面的 `open` 是 `AbortError`） | 要資料庫的 metadata（object store 和 index 的名字）合計超過一則訊息（128 MiB）；拿掉這兩支時沒有測試失敗 | 審查；被拒的回答送 `RequestFailed` 有 `protocol` 的 `Responder` 的測試 | `test.py boundary` 加一個 metadata 超過 128 MiB 的資料庫 |
 | main frame 的導覽被 Browser 丟掉時 renderer 拿掉它（`navigation_dropped` 對 main frame 也做） | 頁面看不到：main frame 等著的導覽只決定它 commit 時拿不拿得到 `origin_source`，拿掉的只是那一筆（和它抓著的 GC 物件）；拿掉時沒有測試失敗。子 frame 的有整合測試（parent 的 `load` 不再等它） | 審查 | renderer 這一側讀得到等著的導覽時（DevTools 的 frame 的 `navigating` 現在只讀子 frame 的）補 |
+| Browser 把從 renderer 拉失敗的 `blob:` 網址登記成壞掉的（`render_process_host.rs` 的 `register_pulled_blob_url` 裡 `fill_from` 回錯時的 `map_or`） | `browser` 的測試的 renderer 通道在同一個 process 裡，訊息不序列化，把手是 Browser 自己的，拉不會失敗（拉到一半 renderer 結束、寫得比長度少要真的跨 process 的通道）；拿掉這一支（拉失敗時登記成空的）時沒有測試失敗 | 審查；拉失敗之後網址怎麼樣（在等的和之後的載入都是網路錯誤）有 `net` 的 `a_blob_whose_pull_failed_is_broken`，少了、多了、放手時 `fill_from` 回錯有 `blob_storage` 的測試，拉的一端在通道結束時讀到短的結尾有 `ipc` 的 `a_pull_the_channel_ends_under_reads_short` | `browser` 的測試能接上跨 process 的通道（假的 renderer 送真的把手）時補 |
 
 ## 只做過手動確認
 
