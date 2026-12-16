@@ -61,7 +61,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **[B1（RFC 0215）](../0215-subresource-response-bodies/README.md)** 子資源的回應 | 不走串流的載入（`<script>`、module、stylesheet、`<img>`、CSS 的圖、字型、wasm、同步 XHR、worker 的主 script、`importScripts`、shared worker 的主 script、`fetch(blob:)`、`blob:` 的導覽）不再由 Browser 無上限地收齊、塞進一則訊息；renderer 這一側收齊時的上限；三個同步的等待怎麼收；驗收除單分頁基準外，加測分頁 A 高速 data pipe 下載時分頁 B 的小訊息與輸入延遲 | L | A1、K2 | `net`、`browser`、`renderer`、`protocol`，可能有 `ipc` | 1、3 |
 | **B2** renderer 送給 Browser 的大內容 | `fetch()`、XHR 上傳的 body；`createObjectURL()` 的內容；對端開的 data pipe 在 `ipc` 裡加上限（容量、條數），連同 IO thread 對全部的 pipe 每輪掃一次的成本；`ipc::codec` 禁止單則訊息重複引用同塊 region（防放大複製）；`ipc::endpoint` 限制每條通道未回報 `Mapped` 的 pending lane 數（防吃 fd）；落實 `BlobStorageContext` per-renderer 份額上限（若 A1 未改） | M–L | A1 | `ipc`、`protocol`、`renderer`、`net`、`browser`、`blob_storage` | 1、3、4、7 |
-| **B3** WebSocket 收訊息 | Browser 替每條連線留的大小有界：逐 frame 轉送、由 renderer 組訊息，或留在 Browser 組但每條連線和合計都有預算；每個 renderer 合計的額度（與 B4／B5／B6 非背壓推播併發加總低於 256 MiB 通道佇列上限） | M | K2 | `net`、`browser`、`renderer`、`dom_api` | 3、6 |
+| **[B3（RFC 0220）](../0220-websocket-receive-flow-control/README.md)** WebSocket 收訊息 | Browser 替每條連線留的大小有界：逐 frame 轉送、由 renderer 組訊息，或留在 Browser 組但每條連線和合計都有預算；每個 renderer 合計的額度（與 B4／B5／B6 非背壓推播併發加總低於 256 MiB 通道佇列上限） | M | K2 | `net`、`browser`、`renderer`、`dom_api` | 3、6 |
 | **B4** renderer 之間的訊息 | `BroadcastChannel` 的扇出；跨 process 的 `window.postMessage` 和 `MessagePort` 超過一則的內容；連續好幾則大的 `window.postMessage`；port 在 transfer 途中排著的訊息；`window.name` 和 frame 的狀態複製給每個 proxy；`storage` 事件的扇出（各接收端流控與 B3／B5／B6 併發加總低於 256 MiB 通道佇列上限） | M | A1 | `browser`、`renderer`、`protocol` | 1、6 |
 | **B5** 給 Viz 的像素 | canvas 的快照和 tile 的像素超過一則訊息或排滿佇列的情況（很大的 canvas、很多 canvas 同時重畫、沒有 GPU 的 shared image 時帶在 frame 裡的像素）；canvas 算進 tile 的預算；shared image 的上限照 process 算、一個 client 用不完大家共用的合計；超過時頁面看得到的結果（流控與 B3／B4／B6 併發加總低於 256 MiB 通道佇列上限） | M | A1、K2 | `compositor`、`viz`、`protocol`、`browser` | 1、3、6 |
 | **B6** IndexedDB 和 storage 的大值 | IndexedDB 的結果有額度（不是做好就送，與 B3／B4／B5 併發加總低於 256 MiB 通道佇列上限）；名字的合計和 `databases()` 的清單有界；開著的資料庫和連線有上限；DOM storage 的工作佇列有界 | S–M | A1 | `indexed_db`、`browser`、`dom_api` | 1、6、7 |
@@ -283,7 +283,7 @@ Wave 4   C2 (M)          E1 (M)
 - renderer 能開的 data pipe 的容量和條數上限；連同 `ipc::codec` 禁止單則訊息重複引用同塊 region、與 `ipc::endpoint` 限制每條通道未回報 `Mapped` 的 pending lane 數（`README.md` 第 17 條）。
 - `createObjectURL()`：改成只登記、內容留在 renderer，還是照樣送內容但算進 blob 的預算；若 A1 未改，一併為 `BlobStorageContext` 加上 per-renderer 份額上限。B1 做完時（2026-12-15）量到：頁面在記憶體裡做的 128 MiB 以上的 blob，登記的那一則訊息送不出去，網址不存在（K2 的 `blob-fetch-over-a-message` 照這個預期失敗）。
 
-**B3**
+**B3**（已於 2026-12-16 在 [RFC 0220](../0220-websocket-receive-flow-control/README.md) 確認六條決定 `1A`–`6A`，在它的「已決定的事項」：`net` 改用純 safe Rust 串流 RFC 6455 codec［固定 64 KiB 讀緩衝、最小 HTTP/1.1 `101` 握手保留 `tail`、增量 UTF-8 失敗即停］；下行改走每連線 `128 KiB` 的 `ipc::data_pipe` ring 搭帶內 4-byte 標頭並移除 `MessageChunk`／`AddReceiveQuota`；renderer 下行單訊息上限放寬至 `1 GiB`［超限僅單線 `1006`］，採單一合併任務＋每輪 `256 KiB`／`64` 則＋`pending_events` `2 MiB`／`64` 則雙水位線與同執行緒零 IPC `MessageDelivered`；一次清光 `protocol/src/websocket.rs` 剩餘 8 處 `legacy_unbounded`［8→0］並於第 0 階段補齊 `bench.py ipc` 與 `hot_paths` 覆蓋；確立共用控制通道 `256 MiB` 邏輯配額預算表：`B3 ≤ 2 MiB`、`B4 ≤ 96 MiB`、`B5 ≤ 4 MiB`、`B6 ≤ 64 MiB`，合計 `166 MiB < 256 MiB`、保留 `≥ 90 MiB` 系統空間，閒置 0 bytes）
 
 - 逐 frame 轉送（Chromium）還是留在 Browser 組（Firefox、WebKit）。看法：逐 frame 轉送；留在 Browser 組的話，64 MiB 這個網頁看得到的上限拿不掉。
 - `tungstenite` 的 frame 層夠不夠用；與 B4／B5／B6 併發非背壓推播加總須低於 256 MiB 通道佇列上限（`README.md` 第 19 條）。
