@@ -15,7 +15,7 @@ use protocol::message_name::Named;
 use protocol::renderer::{CompositorMsg, Routed};
 
 use crate::begin_frame_observers::{BeginFrameRegistrar, ObserverOp};
-use crate::layer_tree_host_impl::CommitState;
+use crate::layer_tree_host_impl::{CommitState, TileMemory};
 use crate::proxy_impl::{ProxyImpl, ToMainThread};
 use crate::{LayerTreeFrameSink, LayerTreeHost, LayerTreeSettings, RasterPool, SwapPromise};
 
@@ -221,6 +221,19 @@ pub struct CompositorRunner {
     rx: Receiver<CompositorTask>,
 }
 
+/// Tells each local root what the others hold of their process's tile
+/// memory (the visible tiles first, across them all: what one prepaints
+/// can't take what another shows). Once a task: the local roots are few.
+fn share_tile_memory(proxies: &mut HashMap<LocalFrameToken, ProxyImpl>) {
+    let all = proxies.values().fold(TileMemory::default(), |all, proxy| {
+        all.plus(proxy.tile_memory())
+    });
+    for proxy in proxies.values_mut() {
+        let others = all.minus(proxy.tile_memory());
+        proxy.set_others_tile_memory(others);
+    }
+}
+
 impl CompositorRunner {
     /// The compositor thread's loop: runs tasks in FIFO order until
     /// [`CompositorTask::Exit`] (or all senders drop). Viz may still hold a
@@ -238,6 +251,9 @@ impl CompositorRunner {
         let mut retired: HashSet<LocalFrameToken> = HashSet::new();
 
         loop {
+            // What the last task left each local root's tiles holding: the
+            // tile memory limit is the process's.
+            share_tile_memory(&mut proxies);
             // Fire any commit deadline that already elapsed (e.g. while
             // draining a burst of tasks for another local root in this process).
             if proxies.values().any(|p| p.commit_deadline().is_some()) {
@@ -1363,6 +1379,169 @@ mod tests {
         }
         assert_eq!(gpu.made(), 8);
 
+        drop(host);
+        assert!(handle.shutdown());
+    }
+
+    /// A 250x640 layer of dots: four 64px tiles across, every one of more
+    /// than one color (16 KiB each); a 249x124 viewport shows rows 0 and 1
+    /// of them, and the interest rect reaches rows 0 to 5.
+    fn dotted_layer() -> PictureLayer {
+        let mut list = DisplayItemList::new();
+        for y in (0..20).map(|i| i as f32 * 32.0 + 1.0) {
+            for x in (0..8).map(|i| i as f32 * 32.0 + 1.0) {
+                list.push_op(PaintOp::DrawRect {
+                    rect: RectF::new(x, y, 1.0, 1.0),
+                    flags: PaintFlags::fill(Color::BLACK),
+                });
+            }
+        }
+        list.finalize();
+        PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(250.0, 640.0),
+            display_list: Arc::new(list),
+            contents_opaque: true,
+            background_color: Color::WHITE,
+            invalidation: None,
+            properties: Default::default(),
+        }
+    }
+
+    /// Two local roots of a process share its tile memory, the visible
+    /// tiles first: the second's visible tiles all come though the first
+    /// prepainted, while idle, up to the limit; and the first lets go of
+    /// what it prepainted past what that leaves it, idle too.
+    #[test]
+    fn two_local_roots_share_the_tile_memory_visible_tiles_first() {
+        const TILE: u64 = 64 * 64 * 4;
+        let (viz_sender, compositor) = channel();
+        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+        // A local root drawn once: its host, its shared images, and how
+        // many there were when its frame went.
+        let open = |byte| {
+            let gpu = Arc::new(FakeGpu::default());
+            let (frame_tx, frame_rx) = unbounded::<usize>();
+            let on_submit = Arc::clone(&gpu);
+            let (main_tx, main_rx) = unbounded();
+            let root = token(byte);
+            let mut host = LayerTreeHost::new_threaded(
+                root,
+                LayerTreeSettings {
+                    default_tile_size: 64,
+                    shared_images: Arc::clone(&gpu.images),
+                    wait_for_all_pipeline_stages_before_draw: false,
+                    begin_impl_frame_deadline: Some(Duration::from_millis(50)),
+                    tile_memory_limit: 16 * TILE,
+                    ..LayerTreeSettings::default()
+                },
+                Box::new(move |_: LocalSurfaceId, _: CompositorFrame| {
+                    let _ = frame_tx.send(on_submit.made());
+                }),
+                &handle,
+                move |task| main_tx.send(task).unwrap(),
+                unbounded().0.into(),
+            );
+            host.set_viewport_rect_and_scale(Size::new(249, 124), 1.0, LocalSurfaceId::default());
+            host.set_root_layer(dotted_layer());
+            host.set_needs_begin_main_frame(true);
+            viz_sender
+                .send(
+                    Some(root),
+                    CompositorMsg::BeginFrame(BeginFrameArgs {
+                        sequence: 1,
+                        frame_time: 0.0,
+                        interval_ms: 200.0,
+                    }),
+                )
+                .unwrap();
+            assert!(matches!(
+                main_rx.recv_timeout(TIMEOUT),
+                Ok(ToMainThread::BeginMainFrame { .. })
+            ));
+            host.commit(Vec::new());
+            let made_at_draw = frame_rx.recv_timeout(TIMEOUT).unwrap();
+            (host, gpu, made_at_draw)
+        };
+        let until_alive = |gpu: &FakeGpu, alive: usize, what: &str| {
+            let start = Instant::now();
+            while gpu.alive() != alive {
+                assert!(start.elapsed() < TIMEOUT, "{what}: {} alive", gpu.alive());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let (first, first_gpu, made) = open(1);
+        assert_eq!(made, 8, "the first draws its visible tiles");
+        until_alive(&first_gpu, 16, "the first prepaints up to the limit");
+        let (second, _second_gpu, made) = open(2);
+        assert_eq!(made, 8, "the second's visible tiles all come");
+        until_alive(&first_gpu, 8, "the first lets its prepaint go");
+        drop((first, second));
+        assert!(handle.shutdown());
+    }
+
+    /// Hidden, a local root lets go of its tiles at once, its process's for
+    /// the others; shown, it rasters them again before it draws.
+    #[test]
+    fn a_hidden_local_root_lets_its_tiles_go_till_shown() {
+        let gpu = Arc::new(FakeGpu::default());
+        let (frame_tx, frame_rx) = unbounded::<usize>();
+        let on_submit = Arc::clone(&gpu);
+        let (main_tx, main_rx) = unbounded();
+        let (viz_sender, compositor) = channel();
+        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+        let root = token(1);
+        let mut host = LayerTreeHost::new_threaded(
+            root,
+            LayerTreeSettings {
+                default_tile_size: 64,
+                shared_images: Arc::clone(&gpu.images),
+                wait_for_all_pipeline_stages_before_draw: false,
+                begin_impl_frame_deadline: Some(Duration::from_millis(50)),
+                ..LayerTreeSettings::default()
+            },
+            Box::new(move |_: LocalSurfaceId, _: CompositorFrame| {
+                let _ = frame_tx.send(on_submit.alive());
+            }),
+            &handle,
+            move |task| main_tx.send(task).unwrap(),
+            unbounded().0.into(),
+        );
+        host.set_viewport_rect_and_scale(Size::new(249, 124), 1.0, LocalSurfaceId::default());
+        host.set_root_layer(dotted_layer());
+        host.set_needs_begin_main_frame(true);
+        let begin_frame = |sequence| {
+            viz_sender
+                .send(
+                    Some(root),
+                    CompositorMsg::BeginFrame(BeginFrameArgs {
+                        sequence,
+                        frame_time: sequence as f64 * 16.0,
+                        interval_ms: 16.0,
+                    }),
+                )
+                .unwrap();
+        };
+        begin_frame(1);
+        assert!(matches!(
+            main_rx.recv_timeout(TIMEOUT),
+            Ok(ToMainThread::BeginMainFrame { .. })
+        ));
+        host.commit(Vec::new());
+        assert_eq!(frame_rx.recv_timeout(TIMEOUT).unwrap(), 8);
+        host.set_visible(false);
+        let start = Instant::now();
+        while gpu.alive() != 0 {
+            assert!(start.elapsed() < TIMEOUT, "hidden: {} alive", gpu.alive());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        host.set_visible(true);
+        begin_frame(2);
+        assert_eq!(
+            frame_rx.recv_timeout(TIMEOUT).unwrap(),
+            8,
+            "shown: its visible tiles are rastered before it draws"
+        );
         drop(host);
         assert!(handle.shutdown());
     }

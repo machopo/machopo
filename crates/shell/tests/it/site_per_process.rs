@@ -92,6 +92,7 @@ impl TabFactory for OopifTabs {
         .map_err(|e| format!("failed to start renderer: {e}"))?;
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
+            contents.frame_sink_process(),
             contents.begin_frame_observer(),
         ));
         Ok(contents)
@@ -120,6 +121,7 @@ impl TabFactory for OopifTabs {
         .ok_or_else(|| "opener renderer is gone".to_owned())?;
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
+            contents.frame_sink_process(),
             contents.begin_frame_observer(),
         ));
         Ok((contents, initial_loader))
@@ -197,7 +199,7 @@ impl Harness {
     fn drain_viz(&mut self) {
         while let Ok(msg) = self.viz.try_recv() {
             match msg {
-                VizMsg::RegisterFrameSinkId(sink, observer) => {
+                VizMsg::RegisterFrameSinkId(sink, _, observer) => {
                     let begin_frame = observer.clone();
                     self.begin_frames
                         .add_client(sink, Box::new(move |args| begin_frame.on_begin_frame(args)));
@@ -1214,9 +1216,9 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
                 begin_frames.did_receive(sink, sink_msg);
             }
             match msg {
-                VizMsg::RegisterFrameSinkId(sink, observer) => {
+                VizMsg::RegisterFrameSinkId(sink, process, observer) => {
                     let bf = observer.clone();
-                    display.add_frame_sink(sink);
+                    display.add_frame_sink(sink, process);
                     begin_frames.add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
                     clients.insert(sink, observer);
                 }
@@ -2222,8 +2224,8 @@ fn oopif_browser_view_cursor_manager_a_b_a_and_a1_b_a2_multi_process() {
                 begin_frames.did_receive(sink, fmsg);
             }
             match msg {
-                VizMsg::RegisterFrameSinkId(sink, observer) => {
-                    display.add_frame_sink(sink);
+                VizMsg::RegisterFrameSinkId(sink, process, observer) => {
+                    display.add_frame_sink(sink, process);
                     let bf = observer.clone();
                     begin_frames.add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
                     clients.insert(sink, observer);
@@ -3330,9 +3332,9 @@ impl OopifDisplayHarness {
                 self.begin_frames.did_receive(sink, sink_msg);
             }
             match msg {
-                VizMsg::RegisterFrameSinkId(sink, observer) => {
+                VizMsg::RegisterFrameSinkId(sink, process, observer) => {
                     let bf = observer.clone();
-                    self.display.add_frame_sink(sink);
+                    self.display.add_frame_sink(sink, process);
                     self.begin_frames
                         .add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
                     self.clients.insert(sink, observer);
@@ -7314,9 +7316,9 @@ fn run_oopif_resize_sync_grow_shrink_rapid_and_gutter_timeout(launcher: Renderer
                 begin_frames.did_receive(sink, sink_msg);
             }
             match msg {
-                VizMsg::RegisterFrameSinkId(sink, observer) => {
+                VizMsg::RegisterFrameSinkId(sink, process, observer) => {
                     let bf = observer.clone();
-                    display.add_frame_sink(sink);
+                    display.add_frame_sink(sink, process);
                     begin_frames.add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
                     clients.insert(sink, observer);
                 }
@@ -8069,9 +8071,9 @@ fn run_oopif_nested_aba_resize_and_crash_early_unblock(launcher: RendererLaunche
                     begin_frames.did_receive(sink, sink_msg);
                 }
                 match msg {
-                    VizMsg::RegisterFrameSinkId(sink, observer) => {
+                    VizMsg::RegisterFrameSinkId(sink, process, observer) => {
                         let bf = observer.clone();
-                        display.add_frame_sink(sink);
+                        display.add_frame_sink(sink, process);
                         begin_frames
                             .add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
                         clients.insert(sink, observer);

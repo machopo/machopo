@@ -567,7 +567,7 @@ where
                                 pixels,
                             },
                         ) => {
-                            if let Some(bytes) =
+                            if let Some(charge) =
                                 core.validate_shared_image(sink, mailbox, size, pixels.len())
                             {
                                 let id = SharedImageId(next_shared_image_id.get_next());
@@ -575,7 +575,7 @@ where
                                     id,
                                     release_tx: to_gpu.clone(),
                                 });
-                                core.insert_shared_image(sink, mailbox, lease, bytes);
+                                core.insert_shared_image(sink, mailbox, lease, charge);
                                 if to_gpu
                                     .send(VizToGpu::CreateSharedImage {
                                         sink,
@@ -625,8 +625,8 @@ where
                             core.request_copy_of_output(request);
                         }
                         VizMsg::Display(DisplayMsg::Shutdown) => break 'run,
-                        VizMsg::RegisterFrameSinkId(sink, observer) => {
-                            core.add_frame_sink(sink);
+                        VizMsg::RegisterFrameSinkId(sink, process, observer) => {
+                            core.add_frame_sink(sink, process);
                             clients.insert(sink, observer.clone());
                             begin_frames.add_client(
                                 sink,
@@ -787,9 +787,9 @@ mod tests {
     use crossbeam_channel::unbounded;
     use gfx::{Color, RectF, Size};
     use protocol::viz::{
-        BeginFrameObserver, CompositorFrame, CompositorFrameMetadata, CompositorRenderPass,
-        CopyOutputRequest, CopyOutputResult, LocalSurfaceId, Mailbox, RenderPassId,
-        SharedQuadState,
+        BeginFrameObserver, ChildProcessId, CompositorFrame, CompositorFrameMetadata,
+        CompositorRenderPass, CopyOutputRequest, CopyOutputResult, LocalSurfaceId, Mailbox,
+        RenderPassId, SharedQuadState,
     };
     use viz_platform::advance_interval;
 
@@ -955,6 +955,12 @@ mod tests {
                 Ok(renderer)
             })
             .unwrap();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            root,
+            ChildProcessId::BROWSER,
+            BeginFrameObserver::new(|_| {}),
+        ))
+        .unwrap();
         for mailbox in [1, 2] {
             tx.send(VizMsg::FrameSink(
                 root,
@@ -1055,7 +1061,12 @@ mod tests {
                 CompositorFrameSinkMsg::DidNotProduceFrame,
             ));
         });
-        tx.send(VizMsg::RegisterFrameSinkId(tab, observer)).unwrap();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            tab,
+            ChildProcessId(1),
+            observer,
+        ))
+        .unwrap();
         tx.send(VizMsg::FrameSink(
             tab,
             CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
@@ -1112,7 +1123,12 @@ mod tests {
         let observer = BeginFrameObserver::new(|_| {}).with_pixels_returned(move |mailbox| {
             let _ = returned_tx.send((mailbox, held.strong_count()));
         });
-        tx.send(VizMsg::RegisterFrameSinkId(tab, observer)).unwrap();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            tab,
+            ChildProcessId(1),
+            observer,
+        ))
+        .unwrap();
         for mailbox in [Mailbox(1), Mailbox(2)] {
             tx.send(VizMsg::FrameSink(
                 tab,
@@ -1215,7 +1231,12 @@ mod tests {
                 .with_frame_token(move |token, _| {
                     let _ = token_tx.send(token);
                 });
-            tx.send(VizMsg::RegisterFrameSinkId(tab, observer)).unwrap();
+            tx.send(VizMsg::RegisterFrameSinkId(
+                tab,
+                ChildProcessId(1),
+                observer,
+            ))
+            .unwrap();
         };
         register();
         submit(1);
@@ -1306,6 +1327,7 @@ mod tests {
 
         tx.send(VizMsg::RegisterFrameSinkId(
             parent,
+            ChildProcessId(1),
             BeginFrameObserver::new(|_| {})
                 .with_first_frame(move || {
                     let _ = parent_first_tx.send(());
@@ -1317,6 +1339,7 @@ mod tests {
         .unwrap();
         tx.send(VizMsg::RegisterFrameSinkId(
             child,
+            ChildProcessId(1),
             BeginFrameObserver::new(|_| {}).with_frame_token(move |t, lsid| {
                 let _ = child_tok_tx.send((t, lsid));
             }),
@@ -1324,6 +1347,7 @@ mod tests {
         .unwrap();
         tx.send(VizMsg::RegisterFrameSinkId(
             probe,
+            ChildProcessId(1),
             BeginFrameObserver::new(|_| {}).with_frame_token(move |t, lsid| {
                 let _ = probe_tok_tx.send((t, lsid));
             }),
@@ -1502,6 +1526,7 @@ mod tests {
         let (tok_tx, tok_rx) = unbounded::<u64>();
         tx.send(VizMsg::RegisterFrameSinkId(
             root,
+            ChildProcessId(1),
             BeginFrameObserver::new(|_| {}).with_frame_token(move |t, _| {
                 let _ = tok_tx.send(t);
             }),
@@ -1639,6 +1664,12 @@ mod tests {
             Default::default(),
             move || Ok(renderer),
         )
+        .unwrap();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            root,
+            ChildProcessId::BROWSER,
+            BeginFrameObserver::new(|_| {}),
+        ))
         .unwrap();
 
         let frame_with_mailbox = |token: u64, mailbox: u64| {
@@ -1881,7 +1912,12 @@ mod tests {
         let observer = BeginFrameObserver::new(move |args| {
             let _ = bf_tx.send(args);
         });
-        tx.send(VizMsg::RegisterFrameSinkId(tab, observer)).unwrap();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            tab,
+            ChildProcessId(1),
+            observer,
+        ))
+        .unwrap();
         tx.send(VizMsg::FrameSink(
             tab,
             CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
@@ -1993,6 +2029,7 @@ mod tests {
         let tok_ev_tx = ev_tx;
         tx.send(VizMsg::RegisterFrameSinkId(
             root,
+            ChildProcessId(1),
             BeginFrameObserver::new(|_| {}).with_frame_token(move |t, _| {
                 let _ = tok_ev_tx.send(Event::FrameToken(t));
             }),
@@ -2175,6 +2212,7 @@ mod tests {
         let (tok_tx, tok_rx) = unbounded::<u64>();
         tx.send(VizMsg::RegisterFrameSinkId(
             root,
+            ChildProcessId(1),
             BeginFrameObserver::new(move |args| {
                 let _ = bf_tx.send(args);
             })
@@ -2186,6 +2224,7 @@ mod tests {
         let (probe_tx, probe_rx) = unbounded::<u64>();
         tx.send(VizMsg::RegisterFrameSinkId(
             probe,
+            ChildProcessId(1),
             BeginFrameObserver::new(|_| {}).with_frame_token(move |t, _| {
                 let _ = probe_tx.send(t);
             }),

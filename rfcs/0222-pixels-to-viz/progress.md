@@ -13,7 +13,7 @@
 | 1a canvas 一律畫進 tile：拿掉 `canvas_layer`、`TextureLayer`、`create_from`；canvas 相關的 reftest 和 WPT | ✅ | 2026-12-16 |
 | 1b tile 拿不到 region 時等；`CreateSharedImage` 的像素跨 process 只能是 region、最多一塊 tile；送的結果不丟 | ✅ | 2026-12-16 |
 | 1c headless 的 process renderer 給 shared image；拿掉帶在 frame 裡的像素 | ✅ | 2026-12-16 |
-| 2a 預算一個 process 一份（renderer 和 Viz） | | |
+| 2a 預算一個 process 一份（renderer 和 Viz） | ✅ | 2026-12-17 |
 | 2b Viz 拒絕：超過 process 的上限是壞訊息；合計滿了、GPU 配不出來時 context lost | | |
 | 2c `CompositorFrame` 的手寫 `impl MaxWireLen`，`viz.rs` 的 `legacy_unbounded` 到 0 | | |
 | 2d 量和驗收、收尾 | | |
@@ -32,6 +32,9 @@
 | Viz 跟不上時 Browser 這一側在路上的像素不超過 region 的池子 | `python3 scripts/test.py boundary canvases-past-the-regions-every-frame` |
 | frame 不帶像素：resource 都是 client 建的 shared image，最多一張 texture 的大小 | `cargo test -p protocol --lib a_resource_is_at_most_a_textures_size`；`cargo test -p viz --lib a_shared_image_of_a_lost_device_isnt_drawn_till_made_again` |
 | Browser 的 UI 的 tile 也是 shared image，緩衝區 Viz 用完就回到池子 | `cargo test -p shell --test it browser_view::the_toolbar_draws_its_tiles_in_the_buffers_viz_gives_back` |
+| 一個 process 的 local root 共用 tile 的預算，看得到的跨 local root 先拿；藏起來的放掉 tile | `cargo test -p compositor --lib -- a_local_roots_visible_tiles_take_what_the_others_prepaint two_local_roots_share_the_tile_memory_visible_tiles_first a_hidden_local_root` |
+| Viz 照 process 記 shared image，Browser 登記 sink 時說是哪個 process 的 | `cargo test -p viz --lib a_client_processs_sinks_share_its_limits`；`cargo test -p browser --test it -- two_same_site_iframes_share_process a_renderer_launched_again_has_a_frame_sink` |
+| 一個 renderer 有很多 local root、各有每個畫面重畫的 canvas | `python3 scripts/test.py boundary canvases-in-frames-of-one-site-every-frame` |
 
 ## 做過的檢查
 
@@ -290,3 +293,54 @@
   - `cargo test --workspace`：70 個 binary、7,867 個通過，2 個 ignored。
   - `cargo fmt --check`：這一段改到的 9 個檔案要排版，用 `rustfmt` 排了。
   - `cargo clippy --workspace --all-targets -- -D warnings`：通過。
+
+### 2a：預算一個 process 一份（2026-12-17，Linux）
+
+- **改的**：
+  - `compositor`：
+    - `LayerTreeHostImpl` 記自己的 tile 用了多少（`TileMemory`：看得到的、預先畫的）和同一個 process 別的 local root 用了多少。`assign_tile_memory` 拿兩個上限：看得到的 tile 對「預算 − 別的看得到的」，預先畫的連同自己看得到的對「預算 − 別的全部的」。排序本來就是看得到的在前，「一放不下，後面的都不放」照舊。
+    - `CompositorRunner::run` 每一輪開頭把每個 local root 用的加起來，告訴每一個別的用了多少（`share_tile_memory`）。上限變得比自己用的少時設 `needs_prepaint`，idle 時排一次 chunk 讓出來；只在數字變了時設，不會讓 idle 空轉（chunk 只排放得下的，放不下的不算還有 prepaint）。
+    - `LayerTreeHostImpl::set_visible`（`ProxyImpl::set_visible` 叫它）：藏起來時放掉 tile（和 `did_lose_layer_tree_frame_sink` 共用 `release_tile_resources`），上限是 0；切回來時 `tiles_prepared_for` 清掉，畫之前先排。
+    - 別的 local root 讓出來的空間，要到這個 local root 下一次排 tile（捲動、commit）才用到，不另外叫它排：捲到的 tile 在畫之前照樣同步 raster。
+  - `protocol`：`ChildProcessId`（Browser 自己的 UI 是 `BROWSER`，renderer 用 `RendererId` 的號碼）；`VizMsg::RegisterFrameSinkId` 帶上它。`SharedImageLimits`、`DEFAULT_TILE_MEMORY_LIMIT`、`SHARED_IMAGES_PER_CLIENT` 的說明改成照 process。
+  - `viz`：`SharedImageUsage` 照 `ChildProcessId` 記，每張 shared image 記著它算在誰的帳上（`SharedImageCharge`），sink 走時一張張還；一個 process 沒有 image 時拿掉那一筆。shared image 只給登記過的 sink（root 也要登記：視窗的 root 是 Browser 的 UI，本來就登記；frame 照舊允許沒登記的 root 送）。
+  - `browser`：登記主 frame、子 frame 的 sink 時帶上 renderer 的 process（`WebContents::frame_sink_process`、`RendererId::child_process_id`）。
+  - `shell`：Browser 的 UI 登記成 `BROWSER`；headless 一開始就登記主 frame 的 sink（原本只當 root），之後換 renderer 時的主 frame sink 也登記。
+- **測試**：
+  - 新的：
+    - `compositor`：`a_local_roots_visible_tiles_take_what_the_others_prepaint`（第二個的看得到的放進第一個預先畫的位置、第三個的看得到的一塊也拿不到、第一個被告知後讓出來）、`a_hidden_local_root_holds_no_tiles`（藏起來時 shared image 都還掉、commit 也不 raster、切回來先排）、`two_local_roots_share_the_tile_memory_visible_tiles_first` 和 `a_hidden_local_root_lets_its_tiles_go_till_shown`（真的 compositor thread）。
+    - `viz`：`a_client_processs_sinks_share_its_limits`。
+  - 加了檢查的：`browser` 的 `two_same_site_iframes_share_process`（Viz 聽到的 process：主 frame 是 A 的，兩個 iframe 都是 B 的）、`a_renderer_launched_again_has_a_frame_sink_of_its_own`（重開的 renderer 的 sink 是新的 process 的）；`shell` 的 `script::the_output_follows_the_tab_to_another_sites_renderer` 的頁面加一個點，tile 不是單色，要有 shared image。
+  - 改寫的：建 shared image 的 `viz` 測試先登記 root（原本靠沒登記的 root 也拿得到，16 個失敗）；各測試登記 sink 的地方和收 `RegisterFrameSinkId` 的假 Viz 跟著改。
+  - 壓力測試加 `canvases-in-frames-of-one-site-every-frame`：24 個別的網站的 iframe（同一個 renderer、24 個 local root），都在畫面上，各有一個每個畫面重畫的 512² 的 canvas。
+    - iframe 的 interest rect 限在它自己的 viewport 裡，這一頁用的 tile 遠少於預算；要一個 process 的 tile 超過預算得疊上百個合成的 layer，帳的對錯由上面的單元測試守。
+    - 第一版是 2048² 的 canvas、iframe 160×120 一行接一行排。machopo 通過，Chrome 沒有：一半的 iframe 在畫面外，Chrome 不跑畫面外的別的網站的 frame 的 animation frame，30 秒內等不到；它的 canvas 在 GPU process，24 張 2048² 是 384 MiB，Browser 加 GPU process 長了 406 MiB。改成 6×4 的格子（720×360）、512² 的 canvas：iframe 只有一塊 tile，canvas 多大和這個情境要測的無關。
+- **mutation test**（`mutate-2a.toml`，20 個）：
+  - 第一次跑抓到 18 個。
+  - 沒抓到的 2 個，用 `--only` 重跑都抓到：
+    - 「Viz 把 sink 的 image 算成它分頁的」：spec 的篩選字（`shared_image`）沒選到新的測試，改了 spec。
+    - 「headless 不登記換上來的 renderer 的主 frame sink」：換網站的 headless 測試的頁面整片一個顏色，tile 不用 shared image。頁面加一個點。
+  - 拿掉的 1 個：「沒登記的 root 也給 shared image」。正式的路上 root 都登記了，結果一樣。
+- **文件**：
+  - `docs/architecture.md`：GPU 的記憶體那一條改成一個 process 一份、看得到的跨 local root 先拿、藏起來的放掉、Viz 照 process 擋；「和 Chromium 刻意不同的地方」加一列 tile 的記憶體。
+  - `docs/limitations.md`：shared image 的上限是每個 client process 的。
+- **其他測試**：
+  - `cargo test -p protocol -p compositor -p viz -p browser -p shell`：都通過（`browser` 263 + 398、`compositor` 215、`viz` 177、`shell` 1,071 + 125 + 14）。
+  - `sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs 都通過。
+  - `cargo fmt --check`：改到的檔案用 `rustfmt` 排過。
+  - 壓力測試（`test.py boundary`，`ci` profile）都通過：
+
+    | 情境 | Browser 長了 | renderer |
+    | --- | --- | --- |
+    | `canvas-of-8192-every-frame` | 10 MiB | 1,394 MiB |
+    | `canvases-every-frame` | 4 MiB | 1,674 MiB |
+    | `canvases-in-frames-of-one-site-every-frame`（新的） | 6 MiB | 317 MiB |
+    | `canvases-past-the-regions-every-frame` | 28 MiB | 339 MiB |
+    | `compositor-heavy` | 36 MiB | 3,379 MiB |
+    | `frame-churn` | 13 MiB | 235 MiB |
+    | `frame-churn-quiet` | 3 MiB | 232 MiB |
+
+    新的情境在 Chrome（`--browser chrome`，152.0.7977.82）也通過：Browser 加 GPU process 長了 95 MiB、renderer 282 MiB。
+  - `cargo clippy -p protocol -p compositor -p viz -p browser -p shell --all-targets -- -D warnings`：通過。
+  - 沒有跑的：`test.py browser fuzz`（Browser 檢查 renderer 訊息的地方沒有改：`RegisterFrameSinkId` 是 Browser 送給 Viz 的）、量測工具的測試（renderer 的啟動沒有改）。
+  - 切回藏起來的分頁時重新 raster 要多久（「已決定的事項」第 8 條）：留到 2d 量。

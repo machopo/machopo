@@ -22,6 +22,20 @@ use serde::{Deserialize, Serialize};
 /// before Viz has a device, and a lost device is replaced by another.
 pub const MAX_TEXTURE_SIZE: u32 = 8192;
 
+/// `content::ChildProcessId`: the process a frame sink's client is in, as
+/// the browser numbers them: a renderer's from 1, and the browser's own
+/// UI [`ChildProcessId::BROWSER`]. Viz counts a process's shared images
+/// together, whichever of its sinks made them (Chromium's GPU process
+/// counts by `GpuChannel`, one a client process); a sink's `client_id` is
+/// its tab's, and a renderer process draws for several tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub struct ChildProcessId(pub u64);
+
+impl ChildProcessId {
+    /// The browser's own: its UI's compositor.
+    pub const BROWSER: Self = Self(0);
+}
+
 /// `viz::FrameSinkId`: identifies one frame producer (one cc instance).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct FrameSinkId {
@@ -629,14 +643,15 @@ impl CompositorFrame {
 /// at most, and draws no more than this (it leaves the rest out).
 pub const MAX_QUADS: usize = 1 << 18;
 
-/// The tile memory a renderer's compositor keeps when it isn't told
-/// another (Blink's `kDefaultMemoryMB`, desktops' least): the browser
-/// tells its renderers one for their screen and the machine.
+/// The tile memory a renderer process's compositor keeps, all its local
+/// roots together, when it isn't told another (Blink's `kDefaultMemoryMB`,
+/// desktops' least): the browser tells its renderers one for their screen
+/// and the machine.
 pub const DEFAULT_TILE_MEMORY_LIMIT: u64 = 512 << 20;
 
-/// The most shared images a client keeps in Viz: a texture and what draws
-/// it each, whatever their size. A page's compositor keeps a tile one, a
-/// few thousand.
+/// The most shared images a client process keeps in Viz: a texture and
+/// what draws it each, whatever their size. A page's compositor keeps a
+/// tile one, a few thousand.
 pub const SHARED_IMAGES_PER_CLIENT: usize = 65_536;
 
 /// How much of the GPU's memory Viz lets clients' shared images take
@@ -646,9 +661,9 @@ pub const SHARED_IMAGES_PER_CLIENT: usize = 65_536;
 /// isn't made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SharedImageLimits {
-    /// The bytes of a client's images.
+    /// The bytes of a client process's images, all its frame sinks'.
     pub bytes_per_client: u64,
-    /// How many a client has.
+    /// How many a client process has.
     pub images_per_client: usize,
     /// The bytes of every client's together.
     pub bytes: u64,
@@ -1169,8 +1184,9 @@ pub enum VizMsg {
     Display(DisplayMsg),
     /// `HostFrameSinkManager::RegisterFrameSinkId`, from the browser: a new
     /// client (a tab's renderer) may submit frames for this sink and ask
-    /// for `BeginFrame`s, which go to the observer.
-    RegisterFrameSinkId(FrameSinkId, BeginFrameObserver),
+    /// for `BeginFrame`s, which go to the observer. Its shared images are
+    /// counted with the rest of its process's.
+    RegisterFrameSinkId(FrameSinkId, ChildProcessId, BeginFrameObserver),
     /// `HostFrameSinkManager::InvalidateFrameSinkId`: the client has gone
     /// (its tab was closed). No more `BeginFrame`s, and its surface goes.
     InvalidateFrameSinkId(FrameSinkId),

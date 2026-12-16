@@ -268,6 +268,7 @@ impl ProxyImpl {
             return;
         }
         self.visible = visible;
+        self.host_impl.set_visible(visible);
         if visible {
             self.needs_redraw = true;
         } else if self.commit_deadline.take().is_some() {
@@ -282,6 +283,19 @@ impl ProxyImpl {
         if !self.visible {
             self.host_impl.break_input_acks();
         }
+    }
+
+    /// What its tiles hold of its process's tile memory.
+    pub(crate) fn tile_memory(&self) -> crate::layer_tree_host_impl::TileMemory {
+        self.host_impl.tile_memory()
+    }
+
+    /// What the other local roots of its process hold.
+    pub(crate) fn set_others_tile_memory(
+        &mut self,
+        others: crate::layer_tree_host_impl::TileMemory,
+    ) {
+        self.host_impl.set_others_tile_memory(others);
     }
 
     /// From the main thread: whether it wants main frames.

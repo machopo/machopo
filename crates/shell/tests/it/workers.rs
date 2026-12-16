@@ -1173,6 +1173,7 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
             .map_err(|e| format!("failed to start renderer: {e}"))?;
             let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
                 contents.frame_sink_id(),
+                contents.frame_sink_process(),
                 contents.begin_frame_observer(),
             ));
             Ok(contents)
@@ -1201,6 +1202,7 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
             .ok_or_else(|| "opener gone".to_owned())?;
             let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
                 contents.frame_sink_id(),
+                contents.frame_sink_process(),
                 contents.begin_frame_observer(),
             ));
             Ok((contents, initial_loader))
@@ -1402,7 +1404,7 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
         while !cond(view) {
             while let Ok(msg) = viz_rx.try_recv() {
                 match msg {
-                    VizMsg::RegisterFrameSinkId(sink, obs) => {
+                    VizMsg::RegisterFrameSinkId(sink, _, obs) => {
                         let o = obs.clone();
                         begin_frames.add_client(sink, Box::new(move |a| o.on_begin_frame(a)));
                         clients.insert(sink, obs);
@@ -2009,6 +2011,7 @@ fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
             .map_err(|e| format!("failed to start renderer: {e}"))?;
             let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
                 contents.frame_sink_id(),
+                contents.frame_sink_process(),
                 contents.begin_frame_observer(),
             ));
             Ok(contents)
@@ -2123,7 +2126,7 @@ fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
          wait: Duration| {
             while let Ok(msg) = viz_rx.try_recv() {
                 match msg {
-                    VizMsg::RegisterFrameSinkId(sink, obs) => {
+                    VizMsg::RegisterFrameSinkId(sink, _, obs) => {
                         let o = obs.clone();
                         begin_frames.add_client(sink, Box::new(move |a| o.on_begin_frame(a)));
                         clients.insert(sink, obs);

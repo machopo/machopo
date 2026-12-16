@@ -98,7 +98,7 @@ impl OacTab {
                             client.on_frame_token(frame.metadata.frame_token, local_surface_id);
                         }
                     }
-                    Ok(VizMsg::RegisterFrameSinkId(sink, observer)) => {
+                    Ok(VizMsg::RegisterFrameSinkId(sink, _, observer)) => {
                         let bf = observer.clone();
                         begin_frames
                             .add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
@@ -130,6 +130,7 @@ impl OacTab {
         .expect("tab starts");
         let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
+            contents.frame_sink_process(),
             contents.begin_frame_observer(),
         ));
         contents.resize(Size::new(640, 480), 1.0);

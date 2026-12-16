@@ -1133,6 +1133,7 @@ fn dedicated_worker_placeholder_flush_is_vsync_gated_coalesced_and_flushed_on_cl
             .map_err(|e| format!("failed to start renderer: {e}"))?;
             let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
                 contents.frame_sink_id(),
+                contents.frame_sink_process(),
                 contents.begin_frame_observer(),
             ));
             Ok(contents)
@@ -1331,7 +1332,7 @@ w.postMessage({ kind: 'init', canvas: off }, [off]);
          issue_frames: bool| {
             while let Ok(msg) = viz_rx.try_recv() {
                 match msg {
-                    VizMsg::RegisterFrameSinkId(sink, obs) => {
+                    VizMsg::RegisterFrameSinkId(sink, _, obs) => {
                         let o = obs.clone();
                         begin_frames.add_client(sink, Box::new(move |a| o.on_begin_frame(a)));
                         clients.insert(sink, obs);

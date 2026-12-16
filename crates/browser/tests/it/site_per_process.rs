@@ -19,8 +19,8 @@ use protocol::renderer::{
 };
 use protocol::sandbox::SandboxFlags;
 use protocol::viz::{
-    CompositorFrame, CompositorFrameSinkMsg, EmbedToken, FrameSinkId, LocalSurfaceId, Material,
-    SurfaceId, VizMsg,
+    ChildProcessId, CompositorFrame, CompositorFrameSinkMsg, EmbedToken, FrameSinkId,
+    LocalSurfaceId, Material, SurfaceId, VizMsg,
 };
 use protocol::webdriver::{ErrorKind, Locator, WebDriverCommand, WebDriverError, WebDriverValue};
 use protocol::{FrameToken, LocalFrameToken, TabId};
@@ -57,6 +57,8 @@ struct VizLog {
     latest_frames: HashMap<FrameSinkId, (LocalSurfaceId, CompositorFrame)>,
     frame_counts: HashMap<FrameSinkId, usize>,
     needs_begin_frame: HashMap<FrameSinkId, bool>,
+    /// The process each sink was registered as in.
+    processes: HashMap<FrameSinkId, ChildProcessId>,
 }
 
 /// Multi-sink Viz pump + single-tab harness for frames in renderers of their own,
@@ -117,7 +119,8 @@ impl OopifTab {
                             _ => {}
                         }
                     }
-                    Ok(VizMsg::RegisterFrameSinkId(sink, observer)) => {
+                    Ok(VizMsg::RegisterFrameSinkId(sink, process, observer)) => {
+                        pump_log.lock().unwrap().processes.insert(sink, process);
                         let begin_frame = observer.clone();
                         begin_frames.add_client(
                             sink,
@@ -176,6 +179,7 @@ impl OopifTab {
         .expect("tab starts");
         let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
+            contents.frame_sink_process(),
             contents.begin_frame_observer(),
         ));
         contents.resize(Size::new(640, 480), 1.0);
@@ -686,6 +690,15 @@ fn run_two_same_site_iframes_share_process(launcher: RendererLauncher, multi_pro
     );
     assert_eq!(tab.hosts.len(), 2);
     assert_eq!(tab.contents.all_frame_sink_ids().len(), 3);
+    // Viz counts each sink's shared images as its renderer's: the two
+    // iframes' together.
+    let told = |frame| {
+        let sink = tab.contents.frame_tree().frame_sink_id(frame).unwrap();
+        tab.viz_log.lock().unwrap().processes.get(&sink).copied()
+    };
+    assert_eq!(told(root), Some(r_a.child_process_id()));
+    assert_eq!(told(children[0]), Some(r_b1.child_process_id()));
+    assert_eq!(told(children[1]), Some(r_b1.child_process_id()));
     if multi_process {
         let pid_a = tab.contents.frame_pid(&tab.hosts, root).unwrap();
         let pid_b1 = tab.contents.frame_pid(&tab.hosts, children[0]).unwrap();
@@ -2066,6 +2079,7 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
     .expect("tab starts");
     let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
         contents.frame_sink_id(),
+        contents.frame_sink_process(),
         contents.begin_frame_observer(),
     ));
     contents.resize(Size::new(400, 300), 1.0);
@@ -2090,7 +2104,7 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
                 frame_time: &mut f64| {
         while let Ok(msg) = viz_rx.try_recv() {
             match msg {
-                VizMsg::RegisterFrameSinkId(sink, observer) => {
+                VizMsg::RegisterFrameSinkId(sink, _, observer) => {
                     let bf = observer.clone();
                     begin_frames.add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
                     clients.insert(sink, observer);
@@ -2617,7 +2631,7 @@ fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
                 frame_time += 1000.0 / 60.0;
             }
             match viz_rx.recv() {
-                Ok(VizMsg::RegisterFrameSinkId(sink, observer)) => {
+                Ok(VizMsg::RegisterFrameSinkId(sink, _, observer)) => {
                     registered.insert(sink);
                     events_pump.lock().unwrap().push((true, sink));
                     let bf = observer.clone();
@@ -2685,6 +2699,7 @@ fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
     .expect("tab starts");
     let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
         contents.frame_sink_id(),
+        contents.frame_sink_process(),
         contents.begin_frame_observer(),
     ));
     contents.resize(Size::new(640, 480), 1.0);

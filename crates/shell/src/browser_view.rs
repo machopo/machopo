@@ -34,8 +34,9 @@ use protocol::input::{InputEvent, Modifiers, MouseButton, ScrollDelta};
 use protocol::message_name::Named;
 use protocol::renderer::{CursorType, PopupMenuResult, RendererHostMsg, WindowOpenDisposition};
 use protocol::viz::{
-    AggregatedHitTestRegion, CompositorFrameSinkSender, DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
-    FrameSinkId, ParentLocalSurfaceIdAllocator, SurfaceRange, VizMsg,
+    AggregatedHitTestRegion, ChildProcessId, CompositorFrameSinkSender,
+    DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, FrameSinkId, ParentLocalSurfaceIdAllocator,
+    SurfaceRange, VizMsg,
 };
 use protocol::{LocalFrameToken, TabId};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
@@ -439,7 +440,11 @@ impl BrowserView {
                 images.pixels_returned(mailbox);
             }
         });
-        let _ = viz.send(VizMsg::RegisterFrameSinkId(BROWSER_FRAME_SINK, client));
+        let _ = viz.send(VizMsg::RegisterFrameSinkId(
+            BROWSER_FRAME_SINK,
+            ChildProcessId::BROWSER,
+            client,
+        ));
         let frame_sink = ChannelLayerTreeFrameSink::new(CompositorFrameSinkSender::new(
             BROWSER_FRAME_SINK,
             viz.clone(),

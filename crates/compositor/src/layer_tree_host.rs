@@ -52,9 +52,10 @@ pub struct LayerTreeSettings {
     pub raster_pool: Option<Arc<crate::RasterPool>>,
     /// The bytes of tiles' pixels kept (cc's
     /// `ManagedMemoryPolicy::bytes_limit_when_visible`, which the browser
-    /// gives each renderer for its screen and machine): past it the tiles
-    /// furthest from the viewport go, and visible ones that don't fit are
-    /// drawn in their layer's background color.
+    /// gives each renderer for its screen and machine), by all of the
+    /// process's local roots together, the visible tiles of all of them
+    /// first: past it the tiles furthest from the viewport go, and visible
+    /// ones that don't fit are drawn in their layer's background color.
     pub tile_memory_limit: u64,
 }
 

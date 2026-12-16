@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<title>Canvases in frames of one site, drawn every frame</title>
+<script src="/harness.js"></script>
+<!-- All in view: Chrome doesn't run the animation frames of a frame of
+     another site out of view. -->
+<body style="margin: 0; display: grid; grid-template-columns: repeat(6, 120px)">
+<script>
+(async () => {
+  const drawn = answers(window, 24);
+  for (let i = 0; i < 24; i++) {
+    const frame = document.createElement('iframe');
+    frame.src = OTHER + '/pages/canvas-every-frame-frame.html';
+    frame.style.cssText = 'width: 120px; height: 90px; border: 0';
+    document.body.append(frame);
+  }
+  await expect('24 frames of another site, each drawing a canvas for 60 frames', drawn, '24', 30);
+  done();
+})();
+</script>

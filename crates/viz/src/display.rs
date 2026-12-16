@@ -5,8 +5,8 @@ use std::sync::Arc;
 use gfx::Size;
 use protocol::SharedBuffer;
 use protocol::viz::{
-    AggregatedHitTestRegion, CompositorFrame, CopyOutputRequest, CopyOutputResult, FrameSinkId,
-    LocalSurfaceId, Mailbox, SharedImageLimits, pixels_fit,
+    AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CopyOutputRequest, CopyOutputResult,
+    FrameSinkId, LocalSurfaceId, Mailbox, SharedImageLimits, pixels_fit,
 };
 
 /// A shared image as its renderer keeps it (its texture): what Viz's table
@@ -63,29 +63,37 @@ pub trait DirectRenderer {
     fn shutdown(&mut self) {}
 }
 
-/// The bytes and number of each client's shared images, and the bytes of
-/// all of them. What a frame still draws after its image is destroyed
-/// isn't counted: it goes with the frame.
+/// The bytes and number of each client process's shared images (all its
+/// frame sinks'), and the bytes of all of them. What a frame still draws
+/// after its image is destroyed isn't counted: it goes with the frame.
 #[derive(Default)]
 struct SharedImageUsage {
-    by_sink: HashMap<FrameSinkId, (u64, usize)>,
+    by_process: HashMap<ChildProcessId, (u64, usize)>,
     bytes: u64,
-    /// The most each client's have taken, for the log.
-    most: HashMap<FrameSinkId, u64>,
+    /// The most each process's have taken, for the log.
+    most: HashMap<ChildProcessId, u64>,
+}
+
+/// What a shared image is counted as: whose, and its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SharedImageCharge {
+    process: ChildProcessId,
+    bytes: u64,
 }
 
 impl SharedImageUsage {
-    /// Which limit one more image of `bytes` for `sink` is past, if any.
+    /// Which limit one more image of `bytes` for `process` is past, if
+    /// any.
     fn past(
         &self,
-        sink: FrameSinkId,
+        process: ChildProcessId,
         bytes: u64,
         limits: &SharedImageLimits,
     ) -> Option<&'static str> {
-        let (sink_bytes, images) = self.by_sink.get(&sink).copied().unwrap_or_default();
+        let (process_bytes, images) = self.by_process.get(&process).copied().unwrap_or_default();
         if images >= limits.images_per_client {
             Some("the client's images")
-        } else if sink_bytes.saturating_add(bytes) > limits.bytes_per_client {
+        } else if process_bytes.saturating_add(bytes) > limits.bytes_per_client {
             Some("the client's bytes")
         } else if self.bytes.saturating_add(bytes) > limits.bytes {
             Some("every client's bytes")
@@ -94,33 +102,31 @@ impl SharedImageUsage {
         }
     }
 
-    /// The client's bytes and images now, if its bytes are more than
+    /// The process's bytes and images now, if its bytes are more than
     /// they have been.
-    fn add(&mut self, sink: FrameSinkId, bytes: u64) -> Option<(u64, usize)> {
-        let (sink_bytes, images) = self.by_sink.entry(sink).or_default();
-        *sink_bytes = sink_bytes.saturating_add(bytes);
+    fn add(&mut self, charge: SharedImageCharge) -> Option<(u64, usize)> {
+        let (process_bytes, images) = self.by_process.entry(charge.process).or_default();
+        *process_bytes = process_bytes.saturating_add(charge.bytes);
         *images = images.saturating_add(1);
-        self.bytes = self.bytes.saturating_add(bytes);
-        let now = (*sink_bytes, *images);
-        let most = self.most.entry(sink).or_default();
+        self.bytes = self.bytes.saturating_add(charge.bytes);
+        let now = (*process_bytes, *images);
+        let most = self.most.entry(charge.process).or_default();
         (now.0 > *most).then(|| {
             *most = now.0;
             now
         })
     }
 
-    fn remove(&mut self, sink: FrameSinkId, bytes: u64) {
-        if let Some((sink_bytes, images)) = self.by_sink.get_mut(&sink) {
-            *sink_bytes = sink_bytes.saturating_sub(bytes);
+    /// A process with none left is forgotten (one that ended has none).
+    fn remove(&mut self, charge: SharedImageCharge) {
+        if let Some((process_bytes, images)) = self.by_process.get_mut(&charge.process) {
+            *process_bytes = process_bytes.saturating_sub(charge.bytes);
             *images = images.saturating_sub(1);
+            if *images == 0 {
+                self.by_process.remove(&charge.process);
+            }
         }
-        self.bytes = self.bytes.saturating_sub(bytes);
-    }
-
-    fn remove_sink(&mut self, sink: FrameSinkId) {
-        if let Some((bytes, _)) = self.by_sink.remove(&sink) {
-            self.bytes = self.bytes.saturating_sub(bytes);
-        }
+        self.bytes = self.bytes.saturating_sub(charge.bytes);
     }
 }
 
@@ -141,9 +147,10 @@ pub enum CopyFailure {
 pub(crate) struct DisplayCore {
     root_frame_sink: FrameSinkId,
     /// The other clients that may submit (`FrameSinkManagerImpl`'s
-    /// registered sinks): a frame from any other sink is dropped, as one
-    /// from a renderer that has been replaced.
-    frame_sinks: HashSet<FrameSinkId>,
+    /// registered sinks), with the process each is in: a frame from any
+    /// other sink is dropped, as one from a renderer that has been
+    /// replaced.
+    frame_sinks: HashMap<FrameSinkId, ChildProcessId>,
     pub(crate) surfaces: SurfaceManager,
     aggregator: SurfaceAggregator,
     /// The sinks the last frame drawn embedded: a new frame from one of
@@ -154,9 +161,9 @@ pub(crate) struct DisplayCore {
     /// (Chromium's `SharedImageManager`, by mailbox): a client names its
     /// own alone. A frame holds those it draws too, so one destroyed is
     /// still drawn until its client's next frame.
-    /// With the bytes of each.
-    shared_images: HashMap<(FrameSinkId, Mailbox), (SharedImageHandle, u64)>,
-    /// What those take, a client's and all of them (Chromium's
+    /// With what each is counted as.
+    shared_images: HashMap<(FrameSinkId, Mailbox), (SharedImageHandle, SharedImageCharge)>,
+    /// What those take, a client process's and all of them (Chromium's
     /// `MemoryTracker`s, and the GPU process's `GpuPeakMemoryMonitor`),
     /// within `limits`.
     usage: SharedImageUsage,
@@ -176,7 +183,7 @@ impl DisplayCore {
     pub(crate) fn new(root_frame_sink: FrameSinkId) -> Self {
         Self {
             root_frame_sink,
-            frame_sinks: HashSet::new(),
+            frame_sinks: HashMap::new(),
             surfaces: SurfaceManager::default(),
             aggregator: SurfaceAggregator::default(),
             embedded: HashSet::new(),
@@ -203,8 +210,8 @@ impl DisplayCore {
         self.limits = limits;
     }
 
-    pub(crate) fn add_frame_sink(&mut self, sink: FrameSinkId) {
-        self.frame_sinks.insert(sink);
+    pub(crate) fn add_frame_sink(&mut self, sink: FrameSinkId, process: ChildProcessId) {
+        self.frame_sinks.insert(sink, process);
     }
 
     pub(crate) fn register_frame_sink_hierarchy(
@@ -258,7 +265,7 @@ impl DisplayCore {
         local_surface_id: LocalSurfaceId,
         frame: CompositorFrame,
     ) -> Vec<ActivatedSurface> {
-        if sink != self.root_frame_sink && !self.frame_sinks.contains(&sink) {
+        if sink != self.root_frame_sink && !self.frame_sinks.contains_key(&sink) {
             tracing::debug!(?sink, "viz: dropping a frame of a sink it doesn't know");
             return Vec::new();
         }
@@ -293,18 +300,19 @@ impl DisplayCore {
     }
 
     /// Validates `CreateSharedImage` authority, pixel size, mailbox uniqueness,
-    /// and GPU memory quota, returning the byte size if accepted.
+    /// and GPU memory quota, returning what it is counted as if accepted.
     pub(crate) fn validate_shared_image(
         &self,
         sink: FrameSinkId,
         mailbox: Mailbox,
         size: Size,
         pixel_bytes: usize,
-    ) -> Option<u64> {
-        if sink != self.root_frame_sink && !self.frame_sinks.contains(&sink) {
+    ) -> Option<SharedImageCharge> {
+        // The root's too: its images are counted with its process's.
+        let Some(&process) = self.frame_sinks.get(&sink) else {
             tracing::debug!(?sink, "viz: no shared image for a sink it doesn't know");
             return None;
-        }
+        };
         if size.is_empty() || !pixels_fit(size, pixel_bytes) {
             tracing::error!(
                 ?sink,
@@ -319,16 +327,17 @@ impl DisplayCore {
             return None;
         }
         let bytes = u64::try_from(pixel_bytes).unwrap_or(u64::MAX);
-        if let Some(past) = self.usage.past(sink, bytes, &self.limits) {
+        if let Some(past) = self.usage.past(process, bytes, &self.limits) {
             tracing::error!(
                 ?sink,
+                ?process,
                 ?size,
                 past,
                 "viz: a shared image past the GPU memory's limit isn't made"
             );
             return None;
         }
-        Some(bytes)
+        Some(SharedImageCharge { process, bytes })
     }
 
     pub(crate) fn insert_shared_image(
@@ -336,17 +345,16 @@ impl DisplayCore {
         sink: FrameSinkId,
         mailbox: Mailbox,
         image: SharedImageHandle,
-        bytes: u64,
+        charge: SharedImageCharge,
     ) {
-        self.shared_images.insert((sink, mailbox), (image, bytes));
-        if let Some((bytes, images)) = self.usage.add(sink, bytes) {
+        self.shared_images.insert((sink, mailbox), (image, charge));
+        if let Some((bytes, images)) = self.usage.add(charge) {
             tracing::debug!(
-                client_id = sink.client_id,
-                sink_id = sink.sink_id,
+                process = charge.process.0,
                 bytes,
                 images,
                 all = self.usage.bytes,
-                "viz: a client's shared images at their most yet"
+                "viz: a client process's shared images at their most yet"
             );
         }
     }
@@ -370,8 +378,8 @@ impl DisplayCore {
     }
 
     pub(crate) fn destroy_shared_image(&mut self, sink: FrameSinkId, mailbox: Mailbox) {
-        if let Some((_, bytes)) = self.shared_images.remove(&(sink, mailbox)) {
-            self.usage.remove(sink, bytes);
+        if let Some((_, charge)) = self.shared_images.remove(&(sink, mailbox)) {
+            self.usage.remove(charge);
         }
     }
 
@@ -411,8 +419,14 @@ impl DisplayCore {
         self.frame_sinks.remove(&sink);
         let activated = self.surfaces.remove(sink);
         // Its shared images go with it (its channel to the GPU closed).
-        self.shared_images.retain(|(owner, _), _| *owner != sink);
-        self.usage.remove_sink(sink);
+        let usage = &mut self.usage;
+        self.shared_images.retain(|(owner, _), (_, charge)| {
+            let keep = *owner != sink;
+            if !keep {
+                usage.remove(*charge);
+            }
+            keep
+        });
         self.embedded.remove(&sink);
         self.needs_draw = true;
         activated
@@ -530,9 +544,10 @@ impl<R: DirectRenderer> Display<R> {
         self.core.set_shared_image_limits(limits);
     }
 
-    /// `sink` may submit frames (`RegisterFrameSinkId`).
-    pub fn add_frame_sink(&mut self, sink: FrameSinkId) {
-        self.core.add_frame_sink(sink);
+    /// `sink` may submit frames (`RegisterFrameSinkId`); its shared images
+    /// are counted with the rest of `process`'s.
+    pub fn add_frame_sink(&mut self, sink: FrameSinkId, process: ChildProcessId) {
+        self.core.add_frame_sink(sink, process);
     }
 
     /// Authorizes `parent` to embed `child` (`RegisterFrameSinkHierarchy`).
@@ -606,14 +621,14 @@ impl<R: DirectRenderer> Display<R> {
         pixels: impl Into<Pixels<'a>>,
     ) {
         let pixels = pixels.into();
-        let Some(bytes) = self
+        let Some(charge) = self
             .core
             .validate_shared_image(sink, mailbox, size, pixels.len())
         else {
             return;
         };
         if let Some(image) = self.renderer.create_shared_image(size, pixels) {
-            self.core.insert_shared_image(sink, mailbox, image, bytes);
+            self.core.insert_shared_image(sink, mailbox, image, charge);
             self.shared_images_made = true;
         }
     }
@@ -890,7 +905,7 @@ mod tests {
             sink_id: 1,
         };
         let mut display = Display::new(Renderer::default(), ROOT);
-        display.add_frame_sink(tab);
+        display.add_frame_sink(tab, ChildProcessId(1));
         display.submit_compositor_frame(tab, LocalSurfaceId::default(), frame(Color::WHITE));
         assert!(display.core.surfaces.latest(tab).is_some());
         display.remove_frame_sink(tab);
@@ -913,7 +928,7 @@ mod tests {
             display.core.surfaces.latest(tab).is_none(),
             "not registered yet"
         );
-        display.add_frame_sink(tab);
+        display.add_frame_sink(tab, ChildProcessId(1));
         display.submit_compositor_frame(tab, LocalSurfaceId::default(), frame(Color::WHITE));
         assert!(display.core.surfaces.latest(tab).is_some());
         display.remove_frame_sink(tab);
@@ -1042,7 +1057,7 @@ mod tests {
                 default_background_color: Color::WHITE,
             },
         });
-        display.add_frame_sink(tab);
+        display.add_frame_sink(tab, ChildProcessId(1));
         display.register_frame_sink_hierarchy(ROOT, tab);
         display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), root);
         assert!(display.draw_and_swap());
@@ -1074,7 +1089,7 @@ mod tests {
                 default_background_color: Color::WHITE,
             },
         });
-        display.add_frame_sink(tab);
+        display.add_frame_sink(tab, ChildProcessId(1));
         display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), root);
         assert!(display.draw_and_swap());
         assert!(!display.needs_draw());
@@ -1190,7 +1205,8 @@ mod tests {
     #[test]
     fn a_frame_draws_its_own_clients_shared_images() {
         let mut display = Display::new(Images::default(), ROOT);
-        display.add_frame_sink(TAB);
+        display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
+        display.add_frame_sink(TAB, ChildProcessId(1));
         display.create_shared_image(TAB, Mailbox(5), PIXEL, &[0; 4]);
         display.create_shared_image(ROOT, Mailbox(7), PIXEL, &[0; 4]);
         assert_eq!(
@@ -1212,6 +1228,7 @@ mod tests {
     #[test]
     fn a_destroyed_shared_image_lasts_as_long_as_the_frame_that_draws_it() {
         let mut display = Display::new(Images::default(), ROOT);
+        display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
         display.create_shared_image(ROOT, Mailbox(1), PIXEL, &[0; 4]);
         display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), frame_of(&[1]));
         display.destroy_shared_image(ROOT, Mailbox(1));
@@ -1225,7 +1242,7 @@ mod tests {
         assert_eq!(display.renderer().drawn, [vec![1], vec![]]);
         assert!(display.renderer().made[0].upgrade().is_none());
 
-        display.add_frame_sink(TAB);
+        display.add_frame_sink(TAB, ChildProcessId(1));
         display.create_shared_image(TAB, Mailbox(1), PIXEL, &[0; 4]);
         display.remove_frame_sink(TAB);
         assert_eq!(display.shared_image_count(TAB), 0);
@@ -1239,6 +1256,7 @@ mod tests {
     #[test]
     fn the_shared_images_that_arent_made() {
         let mut display = Display::new(Images::default(), ROOT);
+        display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
         display.create_shared_image(TAB, Mailbox(1), PIXEL, &[0; 4]);
         display.create_shared_image(ROOT, Mailbox(1), PIXEL, &[0; 3]);
         display.create_shared_image(ROOT, Mailbox(1), Size::new(0, 1), &[]);
@@ -1262,6 +1280,7 @@ mod tests {
             },
             ROOT,
         );
+        display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
         display.create_shared_image(ROOT, Mailbox(1), PIXEL, &[0; 4]);
         assert_eq!(display.shared_image_count(ROOT), 0);
         display.flush_shared_images();
@@ -1276,7 +1295,8 @@ mod tests {
     fn shared_images_past_the_gpu_memorys_limits_arent_made() {
         let quad = Size::new(2, 2);
         let mut display = Display::new(Images::default(), ROOT);
-        display.add_frame_sink(TAB);
+        display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
+        display.add_frame_sink(TAB, ChildProcessId(1));
         display.set_shared_image_limits(SharedImageLimits {
             bytes_per_client: 40,
             images_per_client: 3,
@@ -1306,6 +1326,60 @@ mod tests {
         display.create_shared_image(ROOT, Mailbox(3), PIXEL, &[0; 4]);
         assert_eq!(display.shared_image_count(ROOT), 3);
         assert_eq!(display.renderer().made.len(), 7);
+    }
+
+    /// A client process's limits are for all its frame sinks together: two
+    /// of one process (a tab and its out-of-process subframe, or two tabs
+    /// of one site) take from the same bytes, and one of another process
+    /// from its own. One sink gone gives back its images alone; the room
+    /// is its process's other sinks'.
+    #[test]
+    fn a_client_processs_sinks_share_its_limits() {
+        const SUBFRAME: FrameSinkId = FrameSinkId {
+            client_id: 2,
+            sink_id: 3,
+        };
+        const OTHER: FrameSinkId = FrameSinkId {
+            client_id: 3,
+            sink_id: 1,
+        };
+        let quad = Size::new(2, 2);
+        let mut display = Display::new(Images::default(), ROOT);
+        display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
+        display.add_frame_sink(TAB, ChildProcessId(1));
+        display.add_frame_sink(SUBFRAME, ChildProcessId(1));
+        display.add_frame_sink(OTHER, ChildProcessId(2));
+        display.set_shared_image_limits(SharedImageLimits {
+            bytes_per_client: 40,
+            images_per_client: 3,
+            bytes: 1000,
+        });
+        // The tab's 32 and the subframe's 16 would be its process's 48.
+        display.create_shared_image(TAB, Mailbox(1), quad, &[0; 16]);
+        display.create_shared_image(TAB, Mailbox(2), quad, &[0; 16]);
+        display.create_shared_image(SUBFRAME, Mailbox(1), quad, &[0; 16]);
+        assert_eq!(
+            display.shared_image_count(SUBFRAME),
+            0,
+            "the process's bytes"
+        );
+        // Its process's images: two and two more would be four.
+        display.create_shared_image(SUBFRAME, Mailbox(1), PIXEL, &[0; 4]);
+        display.create_shared_image(SUBFRAME, Mailbox(2), PIXEL, &[0; 4]);
+        assert_eq!(
+            display.shared_image_count(SUBFRAME),
+            1,
+            "the process's images"
+        );
+        // Another process's own.
+        display.create_shared_image(OTHER, Mailbox(1), quad, &[0; 16]);
+        display.create_shared_image(OTHER, Mailbox(2), quad, &[0; 16]);
+        assert_eq!(display.shared_image_count(OTHER), 2);
+        // The tab gone, its two are the subframe's room.
+        display.remove_frame_sink(TAB);
+        display.create_shared_image(SUBFRAME, Mailbox(2), quad, &[0; 16]);
+        display.create_shared_image(SUBFRAME, Mailbox(3), quad, &[0; 16]);
+        assert_eq!(display.shared_image_count(SUBFRAME), 3);
     }
 
     #[test]
@@ -1344,11 +1418,12 @@ mod tests {
             Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&snapshots);
         let mut display = Display::new(Images::default(), ROOT);
+        display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
         display.set_hit_test_observer(Arc::new(move |regions| {
             seen.lock().unwrap().push(regions);
         }));
-        display.add_frame_sink(child);
-        display.add_frame_sink(grandchild);
+        display.add_frame_sink(child, ChildProcessId(1));
+        display.add_frame_sink(grandchild, ChildProcessId(1));
         display.register_frame_sink_hierarchy(ROOT, child);
         display.register_frame_sink_hierarchy(child, grandchild);
 
@@ -1440,7 +1515,7 @@ mod tests {
         };
 
         let mut display = Display::new(Copying, ROOT);
-        display.add_frame_sink(tab);
+        display.add_frame_sink(tab, ChildProcessId(1));
         display.register_frame_sink_hierarchy(ROOT, tab);
 
         // Initial 2x1 draw establishes active root size 2x1.

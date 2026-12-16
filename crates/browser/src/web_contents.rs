@@ -22,8 +22,8 @@ use protocol::renderer::{
 };
 use protocol::request::{RequestFailure, RequestOwner, RequestRoute, Responder};
 use protocol::viz::{
-    AggregatedHitTestRegion, BeginFrameArgs, BeginFrameObserver, ContextProvider, DisplayMsg,
-    EmbedToken, FrameSinkId, LocalSurfaceId, ParentLocalSurfaceIdAllocator, SurfaceId,
+    AggregatedHitTestRegion, BeginFrameArgs, BeginFrameObserver, ChildProcessId, ContextProvider,
+    DisplayMsg, EmbedToken, FrameSinkId, LocalSurfaceId, ParentLocalSurfaceIdAllocator, SurfaceId,
     SurfaceRange, VizMsg,
 };
 use protocol::{
@@ -1651,6 +1651,12 @@ impl WebContents {
     /// renderer is launched again.
     pub fn frame_sink_id(&self) -> FrameSinkId {
         self.main_frame_sink_id()
+    }
+
+    /// The process its renderer is in, which Viz counts the main frame
+    /// sink's shared images under.
+    pub fn frame_sink_process(&self) -> ChildProcessId {
+        self.main_handle().id().child_process_id()
     }
 
     /// Every active `FrameSinkId` owned by local roots in this tab (main frame
@@ -3690,6 +3696,7 @@ impl WebContents {
         )]
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             frame_sink_id,
+            self.frame_sink_process(),
             self.begin_frame_observer(),
         ));
         if let Some(host) = hosts.host(&new_instance) {
@@ -5314,6 +5321,7 @@ impl WebContents {
         )]
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             frame_sink_id,
+            handle.id().child_process_id(),
             self.begin_frame_observer_for(&handle, frame_sink_id),
         ));
         let handle = hosts
@@ -11553,6 +11561,7 @@ mod tests {
         let initial_sink = contents.frame_sink_id();
         let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
             initial_sink,
+            contents.frame_sink_process(),
             contents.begin_frame_observer(),
         ));
         contents.resize(Size::new(640, 480), 1.0);
@@ -11569,7 +11578,7 @@ mod tests {
             let mut ev = events_cb.lock().unwrap();
             for msg in viz_rx.try_iter() {
                 match msg {
-                    VizMsg::RegisterFrameSinkId(id, _) => {
+                    VizMsg::RegisterFrameSinkId(id, _, _) => {
                         reg.insert(id);
                         ev.push((true, id));
                     }

@@ -102,6 +102,7 @@ impl TabFactory for FullscreenTabs {
         .map_err(|e| format!("failed to start renderer: {e}"))?;
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
+            contents.frame_sink_process(),
             contents.begin_frame_observer(),
         ));
         Ok(contents)
@@ -130,6 +131,7 @@ impl TabFactory for FullscreenTabs {
         .ok_or_else(|| "opener renderer is gone".to_owned())?;
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
+            contents.frame_sink_process(),
             contents.begin_frame_observer(),
         ));
         Ok((contents, initial_loader))
@@ -221,9 +223,9 @@ impl FullscreenHarness {
                 self.begin_frames.did_receive(sink, sink_msg);
             }
             match msg {
-                VizMsg::RegisterFrameSinkId(sink, observer) => {
+                VizMsg::RegisterFrameSinkId(sink, process, observer) => {
                     let bf = observer.clone();
-                    self.display.add_frame_sink(sink);
+                    self.display.add_frame_sink(sink, process);
                     self.begin_frames
                         .add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
                     self.clients.insert(sink, observer);

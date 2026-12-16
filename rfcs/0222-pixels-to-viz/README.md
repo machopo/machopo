@@ -334,11 +334,21 @@ renderer 交給 Viz 的像素有兩種：tile 和 canvas 的快照。今天：
       - 不選的：**任何失敗都當成 context lost**：`Gone` 時沒用，`Refused` 是固定的 bug 時每個畫面重來一次。**把結果傳回那塊 tile，下個畫面再 raster**：要從 `SharedImages::create` 一路接回 tile manager，只為了照理不會發生的情況。
       - 對照：三家都不逐則處理送的結果，處理整條連線斷掉：Chromium 送給斷掉的 Mojo remote 的訊息直接丟掉，`AsyncLayerTreeFrameSink::OnMojoConnectionError` 叫 `DidLoseLayerTreeFrameSink`；Firefox 的 `WebRenderBridgeChild` 不看 `SendUpdateResources` 的回傳，actor 斷了由 `ActorDestroy` 處理；WebKit 的 `RemoteRenderingBackendProxy::send` 失敗時記一行 log、把整條 GPU process 的連線標成沒有回應（`didBecomeUnresponsive`，之後怎麼處理沒有讀到）。
 
+8. **第 2a 段的兩題**（2026-12-17，2a 開始前，分開列出，使用者先問了第 1 題 Chromium 怎麼做，再回「都照建議」）：
+   1. **預算在 local root 之間：看得到的先拿，跨 local root 排**：
+      - 每個 local root 排 tile 的時候，看得到的最多用到「預算 − 同一個 process 別的 local root 看得到的」，預先畫的最多用到「預算 − 別的 local root 全部的」。看得到的變多、擠到別人預先畫的時，那些 local root 下一次排的時候讓出來。
+      - 帳在 compositor thread 上（`CompositorRunner`），交給一個 local root 做事之前告訴它上限、做完讀回它用了多少：不用 `Rc`、`RefCell`，也不用鎖。
+      - 理由：哪個 local root 先排，結果都一樣；一個 local root 預先畫的擠不掉另一個看得到的。讓出要等對方下一次排，中間最多到預算的 2 倍（看得到的合計、預先畫的合計各不超過一份），第 5 條 Viz 的 2 倍接得住。
+      - 不選的：**先到先拿**：最簡單，但先排的 local root 預先畫的可以把後排的看得到的擠成背景色，結果看 `BeginFrame` 的先後。**平均分**：大的主 frame 和小的 iframe 拿一樣多，用不完的別人拿不到。
+      - 對照（讀原始碼）：Chromium 不分，每個 compositor 一整份：`GetGpuMemoryPolicy`（`third_party/blink/renderer/platform/widget/compositing/layer_tree_settings.cc`）不看 `is_for_embedded_frame`。一個 compositor 裡，看得到的（`TilePriority::NOW`）對硬上限、其他的對軟上限（桌面預設兩個一樣），超過時從優先順序最低的放（`cc/tiles/tile_manager.cc` 的 `AssignGpuMemoryToTiles`）。A 是把這條規則的範圍放大到整個 process。Firefox 的 content process 不 raster tile（送 display list，WebRender 在 GPU process 畫）；WebKit 沒有預算，照 layer 的範圍畫。
+   2. **藏起來的 local root 放掉它的 tile**：上限是 0。切回來時先 raster 看得到的才畫，頓一下、不是空白，這一段量多久。不和別人共用 process 的分頁藏起來時，一樣放掉 GPU 記憶體。
+      - 不選的：**留著，排在所有人後面**：切回來不用重新 raster；但藏起來的 local root 沒有 `BeginFrame`、自己不會排，要多一條從外面叫它放掉的路和它的測試。
+      - 對照（讀原始碼）：Chromium 看不到時上限是 0、不留任何 tile（`cc/trees/layer_tree_host_impl.cc` 的 `UpdateTileManagerMemoryPolicy`）。WebKit 把一段時間沒顯示的 buffer 標成 volatile，系統可以收回（`RemoteLayerBackingStoreCollection.mm`）。
+
 ## 待決定
 
 各段開始前：
 
-- 2a：預算在 local root 之間怎麼分（例如看得到的 tile 先拿）。
 - 2b：超過 process 的上限在哪裡查（Browser 收 renderer 訊息的 IO thread，或 Viz）；一個畫面裡被拒絕好幾次時，context lost 怎麼合併。
 - 2c：`CompositorFrame` 各個個數的上限。
 

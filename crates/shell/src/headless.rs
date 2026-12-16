@@ -522,6 +522,11 @@ fn drive_with_partition(
     web_contents.navigate(&mut hosts, url);
 
     let mut display = Display::new(renderer, web_contents.frame_sink_id());
+    // Its shared images are counted with its process's other sinks'.
+    display.add_frame_sink(
+        web_contents.frame_sink_id(),
+        web_contents.frame_sink_process(),
+    );
     // `BeginFrame`s go out back to back: the next as soon as the renderer
     // has answered the last. Their times are virtual, 60 frames a second,
     // so animations come out the same on every run.
@@ -774,11 +779,12 @@ fn drive_with_partition(
             // renderer that takes its place (a navigation to another site)
             // has a sink of its own, which the output shows from then on,
             // while out-of-process subframes register as embedded sinks.
-            Ok(Event::Viz(VizMsg::RegisterFrameSinkId(sink, observer))) => {
+            Ok(Event::Viz(VizMsg::RegisterFrameSinkId(sink, process, observer))) => {
+                // The root too, for its process: its shared images are
+                // counted with its subframes' of the same process.
+                display.add_frame_sink(sink, process);
                 if sink == web_contents.frame_sink_id() {
                     display.set_root_frame_sink(sink);
-                } else {
-                    display.add_frame_sink(sink);
                 }
                 let begin_frame = observer.clone();
                 begin_frames
@@ -1152,9 +1158,9 @@ mod tests {
     use super::*;
     use gfx::{Color, RectF};
     use protocol::viz::{
-        BeginFrameObserver, CompositorFrame, CompositorFrameMetadata, CompositorRenderPass,
-        CopyOutputResult, DrawQuad, EmbedToken, FrameSinkId, LocalSurfaceId, Material,
-        RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
+        BeginFrameObserver, ChildProcessId, CompositorFrame, CompositorFrameMetadata,
+        CompositorRenderPass, CopyOutputResult, DrawQuad, EmbedToken, FrameSinkId, LocalSurfaceId,
+        Material, RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
     };
 
     struct CopyingRenderer {
@@ -1237,7 +1243,7 @@ mod tests {
             };
 
         let mut display = Display::new(CopyingRenderer { draws: 0 }, root);
-        display.add_frame_sink(child);
+        display.add_frame_sink(child, ChildProcessId(2));
         display.register_frame_sink_hierarchy(root, child);
 
         let root_tokens = Arc::new(Mutex::new(Vec::new()));

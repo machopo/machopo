@@ -1,0 +1,171 @@
+# Step 2a: a renderer process's local roots share its tile memory, the
+# visible tiles of all of them first; a hidden one holds none; Viz counts
+# a client process's shared images together, as the browser says which
+# process each sink is in.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "compositor", "--lib"]
+timeout = 900
+
+[[mutant]]
+name = "visible tiles take no notice of the others' visible ones"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            visible: limit.saturating_sub(self.others_tile_memory.visible),'''
+to = '''            visible: limit,'''
+
+[[mutant]]
+name = "visible tiles yield to the others' prepaint"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            visible: limit.saturating_sub(self.others_tile_memory.visible),'''
+to = '''            visible: limit.saturating_sub(self.others_tile_memory.total()),'''
+
+[[mutant]]
+name = "prepaint takes no notice of the others' visible tiles"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            total: limit.saturating_sub(self.others_tile_memory.total()),'''
+to = '''            total: limit.saturating_sub(self.others_tile_memory.prepaint),'''
+
+[[mutant]]
+name = "prepaint fits in what the prepaint takes, not all"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            (held.total(), limits.total)'''
+to = '''            (held.prepaint, limits.total)'''
+
+[[mutant]]
+name = "prepaint is counted as visible"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            let part = if hidden {
+                &mut held.prepaint'''
+to = '''            let part = if hidden {
+                &mut held.visible'''
+
+[[mutant]]
+name = "told of less room, a local root keeps what is over"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''        if self.tile_memory.total() > self.tile_memory_limits().total {
+            self.needs_prepaint = true;
+        }'''
+to = '''        if self.tile_memory.total() > self.tile_memory_limits().total {
+        }'''
+
+[[mutant]]
+name = "the runner tells no local root of the others"
+file = "crates/compositor/src/proxy_main.rs"
+from = '''            share_tile_memory(&mut proxies);'''
+to = '''            let _ = share_tile_memory;'''
+
+[[mutant]]
+name = "the runner counts a local root's own as the others'"
+file = "crates/compositor/src/proxy_main.rs"
+from = '''        let others = all.minus(proxy.tile_memory());'''
+to = '''        let others = all;'''
+
+[[mutant]]
+name = "a hidden local root keeps its tiles (proxy)"
+file = "crates/compositor/src/proxy_impl.rs"
+from = '''        self.visible = visible;
+        self.host_impl.set_visible(visible);'''
+to = '''        self.visible = visible;'''
+
+[[mutant]]
+name = "a hidden local root keeps its tiles"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''        } else {
+            self.release_tile_resources();
+        }'''
+to = '''        } else {
+        }'''
+
+[[mutant]]
+name = "tiles let go are still counted"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''        self.drawn_at = None;
+        self.tile_memory = TileMemory::default();'''
+to = '''        self.drawn_at = None;'''
+
+[[mutant]]
+name = "a hidden local root rasters for a commit"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''        if !self.visible {
+            return TileMemoryLimits {
+                visible: 0,
+                total: 0,
+            };
+        }'''
+to = ''''''
+
+[[mutant]]
+name = "shown, a local root draws what it prepared hidden"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''        if visible {
+            self.tiles_prepared_for = None;
+        } else {'''
+to = '''        if visible {
+        } else {'''
+
+[[mutant]]
+name = "Viz counts a sink's images as its tab's"
+file = "crates/viz/src/display.rs"
+from = '''        self.frame_sinks.insert(sink, process);'''
+to = '''        self.frame_sinks.insert(sink, ChildProcessId(u64::from(sink.client_id)));'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "viz", "--lib", "--", "shared_image", "client_processs_sinks"]
+
+[[mutant]]
+name = "a sink gone gives back none of its images"
+file = "crates/viz/src/display.rs"
+from = '''            if !keep {
+                usage.remove(*charge);
+            }'''
+to = '''            if !keep {
+                let _ = &usage;
+            }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "viz", "--lib", "--", "shared_image", "client_processs_sinks"]
+
+[[mutant]]
+name = "a subframe's sink is told as the browser's"
+file = "crates/browser/src/web_contents.rs"
+from = '''            handle.id().child_process_id(),
+            self.begin_frame_observer_for(&handle, frame_sink_id),'''
+to = '''            ChildProcessId::BROWSER,
+            self.begin_frame_observer_for(&handle, frame_sink_id),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "two_same_site_iframes_share_process", "a_renderer_launched_again_has_a_frame_sink"]
+
+[[mutant]]
+name = "a main frame launched again is told as the browser's"
+file = "crates/browser/src/web_contents.rs"
+from = '''            frame_sink_id,
+            self.frame_sink_process(),
+            self.begin_frame_observer(),'''
+to = '''            frame_sink_id,
+            ChildProcessId::BROWSER,
+            self.begin_frame_observer(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "two_same_site_iframes_share_process", "a_renderer_launched_again_has_a_frame_sink"]
+
+[[mutant]]
+name = "a tab's main frame sink is the browser's"
+file = "crates/browser/src/web_contents.rs"
+from = '''        self.main_handle().id().child_process_id()'''
+to = '''        ChildProcessId::BROWSER'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "two_same_site_iframes_share_process", "a_renderer_launched_again_has_a_frame_sink"]
+
+[[mutant]]
+name = "headless doesn't register its first main frame sink"
+file = "crates/shell/src/headless.rs"
+from = '''    display.add_frame_sink(
+        web_contents.frame_sink_id(),
+        web_contents.frame_sink_process(),
+    );'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "canvas::"]
+
+[[mutant]]
+name = "headless doesn't register a main frame sink of another renderer"
+file = "crates/shell/src/headless.rs"
+from = '''                display.add_frame_sink(sink, process);
+                if sink == web_contents.frame_sink_id() {
+                    display.set_root_frame_sink(sink);
+                }'''
+to = '''                if sink == web_contents.frame_sink_id() {
+                    display.set_root_frame_sink(sink);
+                } else {
+                    display.add_frame_sink(sink, process);
+                }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "script::the_output_follows_the_tab_to_another_sites_renderer"]

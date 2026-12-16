@@ -308,10 +308,10 @@ impl Window {
                 self.clients.remove(sink);
                 self.first_frames.remove(sink);
             }
-            VizMsg::RegisterFrameSinkId(sink, observer) => {
+            VizMsg::RegisterFrameSinkId(sink, process, observer) => {
                 let observer = observer.clone();
                 self.clients.insert(*sink, observer.clone());
-                self.display.add_frame_sink(*sink);
+                self.display.add_frame_sink(*sink, *process);
                 self.begin_frames
                     .add_client(*sink, Box::new(move |args| observer.on_begin_frame(args)));
             }
@@ -611,6 +611,7 @@ impl TabFactory for TestTabs {
         .ok_or_else(|| "opener renderer is gone".to_owned())?;
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
+            contents.frame_sink_process(),
             contents.begin_frame_observer(),
         ));
         Ok((contents, initial_loader))
@@ -673,6 +674,7 @@ fn start_contents(
     .expect("renderer starts");
     let _ = viz.send(VizMsg::RegisterFrameSinkId(
         contents.frame_sink_id(),
+        contents.frame_sink_process(),
         contents.begin_frame_observer(),
     ));
     contents

@@ -1,0 +1,4 @@
+# Twenty-four frames of another site, all in view, each with a canvas
+# drawn every frame: one renderer with twenty-four local roots, which
+# share its tile memory and Viz's limits on its shared images.
+page = "canvases-in-frames-of-one-site-every-frame.html"

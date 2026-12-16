@@ -53,14 +53,17 @@ fn a_javascript_link_runs_in_its_document() {
 
 /// A page that takes the tab to another site (a local file to a web
 /// page) is drawn there: the output follows the tab to the frame sink of
-/// the renderer that takes its place.
+/// the renderer that takes its place, whose shared images Viz makes (a
+/// dot keeps the tile from being of one color, which needs none).
 #[test]
 fn the_output_follows_the_tab_to_another_sites_renderer() {
     let server = net::test_server::TestServer::start(std::collections::HashMap::from([(
         "/".to_owned(),
         net::test_server::Route::ok(
             "text/html",
-            "<!DOCTYPE html><style>html { background-color: green }</style>",
+            "<!DOCTYPE html><style>html { background-color: green }</style>\
+             <div style=\"position: absolute; left: 150px; top: 150px; \
+             width: 1px; height: 1px; background-color: black\"></div>",
         ),
     )]))
     .expect("test server starts");

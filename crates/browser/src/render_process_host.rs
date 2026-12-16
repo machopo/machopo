@@ -1468,6 +1468,11 @@ impl RendererId {
     pub fn number(self) -> u64 {
         self.0
     }
+
+    /// What Viz knows its process by: the same number.
+    pub fn child_process_id(self) -> protocol::viz::ChildProcessId {
+        protocol::viz::ChildProcessId(self.0)
+    }
 }
 
 /// The next renderer's number (Chromium's `ChildProcessHost` id), which

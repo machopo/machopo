@@ -122,6 +122,7 @@ impl ClipboardHarness {
         .expect("renderer starts");
         let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
+            contents.frame_sink_process(),
             contents.begin_frame_observer(),
         ));
         let clipboard = TrackedClipboard::default();
@@ -144,7 +145,7 @@ impl ClipboardHarness {
     fn pump_once(&mut self) -> Vec<(TabId, RendererHostMsg)> {
         while let Ok(msg) = self.viz.try_recv() {
             match msg {
-                VizMsg::RegisterFrameSinkId(sink, observer) => {
+                VizMsg::RegisterFrameSinkId(sink, _, observer) => {
                     let obs = observer.clone();
                     self.clients.insert(sink, observer);
                     self.begin_frames

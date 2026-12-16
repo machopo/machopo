@@ -1,7 +1,7 @@
-//! How much of the GPU's memory a renderer's tiles may take, and Viz's
-//! limits on every client's shared images: the browser's to say, as it
-//! knows the screen and the machine and the renderer (in its sandbox)
-//! doesn't.
+//! How much of the GPU's memory a renderer process's tiles may take, and
+//! Viz's limits on every client process's shared images: the browser's to
+//! say, as it knows the screen and the machine and the renderer (in its
+//! sandbox) doesn't.
 
 use gfx::Size;
 use protocol::viz::{DEFAULT_TILE_MEMORY_LIMIT, SHARED_IMAGES_PER_CLIENT, SharedImageLimits};
@@ -12,8 +12,9 @@ const LARGE_RESOLUTION: u64 = 2056 * 1329 * 2 * 2;
 const LARGE_RESOLUTION_MB: u64 = 1152;
 const MIB: u64 = 1 << 20;
 
-/// The tile memory a renderer's compositor may keep (Blink's
-/// `GetGpuMemoryPolicy` on desktops): 1152 MB for a 2056 x 1329 screen at
+/// The tile memory a renderer process's compositor may keep, all its local
+/// roots together (Blink's `GetGpuMemoryPolicy` on desktops, which gives
+/// each local root as much): 1152 MB for a 2056 x 1329 screen at
 /// a scale of 2, as many more or fewer as the `screen`'s physical pixels
 /// are, but no more than a quarter of the machine's `physical_memory`
 /// (when it is known), and else no less than 512 MB.
@@ -34,10 +35,11 @@ pub fn tile_memory_limit(screen: Size, physical_memory: Option<u64>) -> u64 {
 }
 
 /// Viz's limits on clients' shared images, for renderers told
-/// `tile_memory_limit`: twice it a client (the browser's own UI and a
-/// renderer's tiles that go as others come), [`SHARED_IMAGES_PER_CLIENT`]
-/// images a client, and half the machine's `physical_memory` together
-/// (none when it isn't known).
+/// `tile_memory_limit`: twice it a client process (the browser's own UI,
+/// and a renderer's tiles that go as others come: one local root's
+/// visible tiles come before another lets its prepainted ones go),
+/// [`SHARED_IMAGES_PER_CLIENT`] images a client process, and half the
+/// machine's `physical_memory` together (none when it isn't known).
 pub fn shared_image_limits(
     tile_memory_limit: u64,
     physical_memory: Option<u64>,

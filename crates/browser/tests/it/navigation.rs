@@ -599,7 +599,7 @@ pub(crate) fn tab_launched(
                     begin_frames.remove_client(sink);
                     clients.remove(&sink);
                 }
-                Ok(VizMsg::RegisterFrameSinkId(sink, observer)) => {
+                Ok(VizMsg::RegisterFrameSinkId(sink, _, observer)) => {
                     let begin_frame = observer.clone();
                     begin_frames
                         .add_client(sink, Box::new(move |args| begin_frame.on_begin_frame(args)));
@@ -745,7 +745,7 @@ impl DrivenViz {
                                 _ => {}
                             }
                         }
-                        Ok(VizMsg::RegisterFrameSinkId(sink, observer)) => {
+                        Ok(VizMsg::RegisterFrameSinkId(sink, _, observer)) => {
                             self.begin_frames.add_client(
                                 sink,
                                 Box::new(move |args| observer.on_begin_frame(args)),
@@ -969,6 +969,7 @@ fn a_renderer_launched_again_has_a_frame_sink_of_its_own() {
     let (mut web_contents, _host_rx, viz_rx, _begin_frames) = tab_with_viz();
     web_contents.resize(gfx::Size::new(200, 200), 1.0);
     let old = web_contents.frame_sink_id();
+    let old_process = web_contents.frame_sink_process();
     // Gone as far as the tab knows, though its threads still run.
     web_contents.on_renderer_message(&RendererHostMsg::RendererGone);
     web_contents.navigate("about:blank");
@@ -987,8 +988,11 @@ fn a_renderer_launched_again_has_a_frame_sink_of_its_own() {
                 assert!(!registered, "the old sink goes first");
                 invalidated = true;
             }
-            VizMsg::RegisterFrameSinkId(sink, _) => {
+            VizMsg::RegisterFrameSinkId(sink, process, _) => {
                 assert_eq!(sink, new);
+                // Its images are counted as the new renderer's.
+                assert_eq!(process, web_contents.frame_sink_process());
+                assert_ne!(process, old_process);
                 assert!(invalidated);
                 registered = true;
             }

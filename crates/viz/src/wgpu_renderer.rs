@@ -3678,7 +3678,9 @@ mod drawing_tests {
 
     fn display(size: Size) -> Display<WgpuRenderer> {
         let renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).expect("an adapter");
-        Display::new(renderer, SINK)
+        let mut display = Display::new(renderer, SINK);
+        display.add_frame_sink(SINK, protocol::viz::ChildProcessId::BROWSER);
+        display
     }
 
     /// Draws what `display` has and reads it back.
@@ -3723,6 +3725,7 @@ mod drawing_tests {
                 counted.fetch_add(1, Ordering::Relaxed);
             });
         let mut display = Display::new(renderer, SINK);
+        display.add_frame_sink(SINK, protocol::viz::ChildProcessId::BROWSER);
         // A frame with a texture, its shared image made before the renderer
         // failed: drawn, the image would be the renderer's resource.
         display.create_shared_image(
@@ -3942,7 +3945,7 @@ mod drawing_tests {
         };
         let full = RectF::new(0.0, 0.0, 4.0, 4.0);
         let mut display = display(size);
-        display.add_frame_sink(tab);
+        display.add_frame_sink(tab, protocol::viz::ChildProcessId(1));
         display.register_frame_sink_hierarchy(SINK, tab);
         display.register_frame_sink_hierarchy(tab, SINK);
         let embeds = |sink| DrawQuad {
@@ -4333,7 +4336,7 @@ mod drawing_tests {
                 },
             ],
         );
-        display.add_frame_sink(tab);
+        display.add_frame_sink(tab, protocol::viz::ChildProcessId(1));
         display.register_frame_sink_hierarchy(SINK, tab);
         display.submit_compositor_frame(SINK, LocalSurfaceId::default(), root);
         display.submit_compositor_frame(
@@ -4388,7 +4391,7 @@ mod drawing_tests {
                 },
             }],
         );
-        display.add_frame_sink(tab);
+        display.add_frame_sink(tab, protocol::viz::ChildProcessId(1));
         display.register_frame_sink_hierarchy(SINK, tab);
         display.submit_compositor_frame(SINK, LocalSurfaceId::default(), root);
         display.submit_compositor_frame(
@@ -4517,9 +4520,11 @@ mod drawing_tests {
         for (images, observer) in images.iter().zip(&observers) {
             images.add_context_lost_observer(Arc::downgrade(observer));
         }
-        let mut displays = images
-            .clone()
-            .map(|images| Display::new(WgpuRenderer::offscreen(size, images).unwrap(), SINK));
+        let mut displays = images.clone().map(|images| {
+            let mut display = Display::new(WgpuRenderer::offscreen(size, images).unwrap(), SINK);
+            display.add_frame_sink(SINK, protocol::viz::ChildProcessId::BROWSER);
+            display
+        });
         let before = displays[0].renderer().context.generation;
         displays[0].lose_context();
         for display in &mut displays {
@@ -4580,6 +4585,7 @@ mod drawing_tests {
         let pool = renderer.context.pool.clone();
         let pooled = || pool.sizes().iter().filter(|&&s| s == size).count();
         let mut display = Display::new(renderer, SINK);
+        display.add_frame_sink(SINK, protocol::viz::ChildProcessId::BROWSER);
         let filled = |color: [u8; 4]| {
             let pixels: Vec<u8> = std::iter::repeat_n(color, 15).flatten().collect();
             let image = images.create_shared_image(size, &pixels).unwrap();
@@ -4666,6 +4672,7 @@ mod drawing_tests {
             let pooled = || pool.sizes().iter().filter(|&&s| s == size).count();
             let context = renderer.context.clone();
             let mut display = Display::new(renderer, SINK);
+            display.add_frame_sink(SINK, protocol::viz::ChildProcessId::BROWSER);
             // A texture of the size let go: the first image is written
             // over it, and the second (the first's is still drawn) on one
             // made for it.
@@ -4729,6 +4736,7 @@ mod drawing_tests {
         let images = GpuSharedImages::new();
         let renderer = WgpuRenderer::offscreen(size, images.clone()).unwrap();
         let mut display = Display::new(renderer, SINK);
+        display.add_frame_sink(SINK, protocol::viz::ChildProcessId::BROWSER);
         let pixels = pixels_of(size, 50);
         let shared = ipc::local::shared_buffer(&pixels).unwrap();
         display.create_shared_image(SINK, Mailbox(1), size, &shared);
@@ -4900,7 +4908,7 @@ mod drawing_tests {
             protocol::viz::MAX_QUADS - 1,
         ));
         let mut display = display(size);
-        display.add_frame_sink(tab);
+        display.add_frame_sink(tab, protocol::viz::ChildProcessId(1));
         display.register_frame_sink_hierarchy(SINK, tab);
         display.submit_compositor_frame(
             tab,
@@ -5127,6 +5135,7 @@ mod drawing_tests {
         let images = GpuSharedImages::new();
         let renderer = WgpuRenderer::offscreen(size, images.clone()).unwrap();
         let mut display = Display::new(renderer, SINK);
+        display.add_frame_sink(SINK, protocol::viz::ChildProcessId::BROWSER);
         let zeros = ipc::local::shared_buffer(&[0; 16]).unwrap();
         // Staged, and let go: its texture to the pool, its copy waiting.
         drop(images.create_shared_image(size, &zeros).expect("made"));

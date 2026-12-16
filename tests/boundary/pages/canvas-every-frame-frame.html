@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<title>A canvas drawn every frame</title>
+<script src="/harness.js"></script>
+<body style="margin: 0">
+<script>
+const canvas = document.createElement('canvas');
+canvas.width = canvas.height = 512;
+canvas.style.width = '120px';
+canvas.style.height = '90px';
+document.body.append(canvas);
+const context = canvas.getContext('2d');
+let drawing = true;
+const draw = () => {
+  context.fillStyle = 'hsl(' + Math.random() * 360 + ', 50%, 50%)';
+  context.fillRect(0, 0, 512, 512);
+  if (drawing) requestAnimationFrame(draw);
+};
+draw();
+frames(60).then(() => {
+  drawing = false;
+  parent.postMessage('drawn', '*');
+});
+</script>

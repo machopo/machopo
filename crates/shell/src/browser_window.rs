@@ -441,6 +441,7 @@ impl TabFactory for WindowTabs {
         }
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
+            contents.frame_sink_process(),
             contents.begin_frame_observer(),
         ));
         Ok(contents)
@@ -473,6 +474,7 @@ impl TabFactory for WindowTabs {
         }
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
+            contents.frame_sink_process(),
             contents.begin_frame_observer(),
         ));
         Ok((contents, initial_loader))
@@ -530,7 +532,7 @@ mod tests {
         assert!(
             viz_rx
                 .try_iter()
-                .any(|msg| matches!(msg, VizMsg::RegisterFrameSinkId(id, _) if id == sink))
+                .any(|msg| matches!(msg, VizMsg::RegisterFrameSinkId(id, _, _) if id == sink))
         );
         tabs.destroy(&mut hosts, contents);
         assert!(

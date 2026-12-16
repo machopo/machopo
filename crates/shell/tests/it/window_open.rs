@@ -106,6 +106,7 @@ impl TabFactory for WindowOpenTabs {
         .map_err(|e| format!("failed to start renderer: {e}"))?;
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
+            contents.frame_sink_process(),
             contents.begin_frame_observer(),
         ));
         Ok(contents)
@@ -134,6 +135,7 @@ impl TabFactory for WindowOpenTabs {
         .ok_or_else(|| "opener renderer is gone".to_owned())?;
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
+            contents.frame_sink_process(),
             contents.begin_frame_observer(),
         ));
         Ok((contents, initial_loader))
@@ -197,7 +199,7 @@ impl Harness {
     fn drain_viz(&mut self) {
         while let Ok(msg) = self.viz.try_recv() {
             match msg {
-                VizMsg::RegisterFrameSinkId(sink, observer) => {
+                VizMsg::RegisterFrameSinkId(sink, _, observer) => {
                     let begin_frame = observer.clone();
                     self.begin_frames
                         .add_client(sink, Box::new(move |args| begin_frame.on_begin_frame(args)));

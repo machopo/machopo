@@ -145,7 +145,7 @@ impl MultiSinkViz {
                         begin_frames.did_receive(sink, &msg);
                     }
                     Ok(VizMsg::InvalidateFrameSinkId(sink)) => begin_frames.remove_client(sink),
-                    Ok(VizMsg::RegisterFrameSinkId(sink, observer)) => {
+                    Ok(VizMsg::RegisterFrameSinkId(sink, _, observer)) => {
                         begin_frames
                             .add_client(sink, Box::new(move |args| observer.on_begin_frame(args)));
                     }
@@ -225,6 +225,7 @@ impl SharedBrowser {
         .expect("tab starts");
         let _ = self.viz.tx.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
+            contents.frame_sink_process(),
             contents.begin_frame_observer(),
         ));
         contents.resize(size, 1.0);
@@ -855,7 +856,11 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
     // Register both FrameSinkIds with Viz so both receive BeginFrames.
     let register = |sink: FrameSinkId, handle: &browser::RendererHandle| {
         let observer = protocol::viz::BeginFrameObserver::new(handle.begin_frame_sender());
-        let _ = viz.tx.send(VizMsg::RegisterFrameSinkId(sink, observer));
+        let _ = viz.tx.send(VizMsg::RegisterFrameSinkId(
+            sink,
+            handle.id().child_process_id(),
+            observer,
+        ));
     };
     register(sink_a, &handle_a);
     register(sink_b, &handle_b);

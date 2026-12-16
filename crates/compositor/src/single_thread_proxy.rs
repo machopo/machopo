@@ -57,6 +57,11 @@ impl LayerTreeHost<SingleThreadProxy> {
     }
 
     #[cfg(test)]
+    pub(crate) fn host_impl_mut(&mut self) -> &mut LayerTreeHostImpl {
+        &mut self.proxy.host_impl
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_tile_memory_limit(&mut self, bytes: u64) {
         self.proxy.host_impl.set_tile_memory_limit(bytes);
     }
