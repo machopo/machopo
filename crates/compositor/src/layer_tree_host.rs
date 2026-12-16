@@ -34,10 +34,10 @@ pub struct LayerTreeSettings {
     pub begin_impl_frame_deadline: Option<Duration>,
     /// The compositor's shared images, made by messages to Viz (cc's
     /// `RasterContextProvider` and its `SharedImageInterface`): a tile is
-    /// drawn into a buffer of their pool and goes to Viz as it is, keeping
-    /// no pixels here. Without them (no GPU), tiles keep their pixels,
-    /// which go with the frame.
-    pub shared_images: Option<Arc<crate::SharedImages>>,
+    /// drawn into a buffer of their pool, or a region of the channel to
+    /// Viz, and goes to Viz as it is, keeping no pixels here. The default's
+    /// messages go nowhere: a compositor with no Viz.
+    pub shared_images: Arc<crate::SharedImages>,
     /// Threads that raster tiles at once (cc's `--num-raster-threads`): a
     /// pool of its own, made when there are two tiles to raster; 1 (the
     /// default) rasters them on the compositor thread, without one. More
@@ -67,7 +67,6 @@ impl std::fmt::Debug for LayerTreeSettings {
                 &self.wait_for_all_pipeline_stages_before_draw,
             )
             .field("begin_impl_frame_deadline", &self.begin_impl_frame_deadline)
-            .field("shared_images", &self.shared_images.is_some())
             .field("num_raster_threads", &self.num_raster_threads)
             .field("raster_pool", &self.raster_pool.is_some())
             .field("tile_memory_limit", &self.tile_memory_limit)
@@ -81,7 +80,7 @@ impl Default for LayerTreeSettings {
             default_tile_size: 256,
             wait_for_all_pipeline_stages_before_draw: true,
             begin_impl_frame_deadline: None,
-            shared_images: None,
+            shared_images: crate::SharedImages::new(|_| Ok(())),
             num_raster_threads: 1,
             raster_pool: None,
             tile_memory_limit: protocol::viz::DEFAULT_TILE_MEMORY_LIMIT,

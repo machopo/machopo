@@ -198,14 +198,7 @@ impl FullscreenHarness {
             partition,
         };
         let first = factory.create(&mut hosts, TabId(0)).expect("tab starts");
-        let mut view = BrowserView::new(
-            first,
-            hosts,
-            viz_tx,
-            Some(images),
-            true,
-            Box::new(NoClipboard),
-        );
+        let mut view = BrowserView::new(first, hosts, viz_tx, true, Box::new(NoClipboard));
         view.set_tab_factory(Box::new(factory));
         view.resize(size, 1.0);
         Self {

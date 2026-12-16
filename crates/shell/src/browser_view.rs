@@ -34,9 +34,8 @@ use protocol::input::{InputEvent, Modifiers, MouseButton, ScrollDelta};
 use protocol::message_name::Named;
 use protocol::renderer::{CursorType, PopupMenuResult, RendererHostMsg, WindowOpenDisposition};
 use protocol::viz::{
-    AggregatedHitTestRegion, CompositorFrameSinkSender, ContextProvider,
-    DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, FrameSinkId, ParentLocalSurfaceIdAllocator,
-    SurfaceRange, VizMsg,
+    AggregatedHitTestRegion, CompositorFrameSinkSender, DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
+    FrameSinkId, ParentLocalSurfaceIdAllocator, SurfaceRange, VizMsg,
 };
 use protocol::{LocalFrameToken, TabId};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
@@ -286,6 +285,8 @@ pub struct BrowserView {
     sidebar_floating: bool,
     /// `ui::Compositor`.
     compositor: LayerTreeHost<SingleThreadProxy>,
+    /// Its shared images, which it owns: for tests to see their pool.
+    shared_images: std::sync::Weak<compositor::SharedImages>,
     /// The tab strip and the toolbar (Chromium's `TopContainerView`), one
     /// layer, painted where it changed.
     chrome: Chrome,
@@ -391,15 +392,13 @@ pub struct BrowserView {
 }
 
 impl BrowserView {
-    /// `viz` takes the browser's frames, for `BROWSER_FRAME_SINK`.
+    /// `viz` takes the browser's frames, for `BROWSER_FRAME_SINK`, and
+    /// the toolbar's tiles as shared images.
     /// `test_fonts` as for the renderer: the toolbar's text too.
-    /// With `gpu` (Viz has one), the toolbar's tiles go to it as shared
-    /// images; with `None` they go to Viz as pixels, which it uploads.
     pub fn new(
         web_contents: WebContents,
         hosts: RenderProcessHosts,
         viz: Sender<VizMsg>,
-        gpu: Option<Arc<dyn ContextProvider>>,
         test_fonts: bool,
         clipboard: Box<dyn Clipboard>,
     ) -> Self {
@@ -407,7 +406,6 @@ impl BrowserView {
             web_contents,
             hosts,
             viz,
-            gpu,
             test_fonts,
             clipboard,
             Box::new(|| {}),
@@ -421,34 +419,26 @@ impl BrowserView {
         web_contents: WebContents,
         hosts: RenderProcessHosts,
         viz: Sender<VizMsg>,
-        gpu: Option<Arc<dyn ContextProvider>>,
         test_fonts: bool,
         clipboard: Box<dyn Clipboard>,
         on_begin_frame: Box<dyn Fn() + Send + Sync>,
     ) -> Self {
-        // Register `BROWSER_FRAME_SINK` with Viz unconditionally so interactive
-        // resize coalescing can subscribe to Viz's 60 Hz `BeginFrame` cadence
-        // both with and without GPU shared images. With `gpu`, also listen for
-        // shared-image pixel return notifications.
-        let (shared_images, client) = if gpu.is_some() {
-            let sink = CompositorFrameSinkSender::new(BROWSER_FRAME_SINK, viz.clone());
-            let images = compositor::SharedImages::new(move |msg| sink.send(msg));
-            let returned = Arc::downgrade(&images);
-            let client = protocol::viz::BeginFrameObserver::new(move |_| {
-                on_begin_frame();
-            })
-            .with_pixels_returned(move |mailbox| {
-                if let Some(images) = returned.upgrade() {
-                    images.pixels_returned(mailbox);
-                }
-            });
-            (Some(images), client)
-        } else {
-            let client = protocol::viz::BeginFrameObserver::new(move |_| {
-                on_begin_frame();
-            });
-            (None, client)
-        };
+        // `BROWSER_FRAME_SINK` with Viz, so interactive resize coalescing
+        // can follow Viz's 60 Hz `BeginFrame`s, and the buffers of the
+        // toolbar's shared images come back to their pool when Viz is done
+        // with their pixels.
+        let sink = CompositorFrameSinkSender::new(BROWSER_FRAME_SINK, viz.clone());
+        let shared_images = compositor::SharedImages::new(move |msg| sink.send(msg));
+        let returned = Arc::downgrade(&shared_images);
+        let pool = returned.clone();
+        let client = protocol::viz::BeginFrameObserver::new(move |_| {
+            on_begin_frame();
+        })
+        .with_pixels_returned(move |mailbox| {
+            if let Some(images) = returned.upgrade() {
+                images.pixels_returned(mailbox);
+            }
+        });
         let _ = viz.send(VizMsg::RegisterFrameSinkId(BROWSER_FRAME_SINK, client));
         let frame_sink = ChannelLayerTreeFrameSink::new(CompositorFrameSinkSender::new(
             BROWSER_FRAME_SINK,
@@ -478,6 +468,7 @@ impl BrowserView {
                 },
                 Box::new(frame_sink),
             ),
+            shared_images: pool,
             chrome: Chrome::new(test_fonts, clipboard),
             chrome_layers: Vec::new(),
             chrome_layer_ids: HashMap::new(),
@@ -1331,6 +1322,14 @@ impl BrowserView {
     /// it): only that is rastered again.
     pub fn chrome_invalidation_for_testing(&self) -> Option<&[RectF]> {
         self.chrome_invalidation.as_deref()
+    }
+
+    /// How many buffers the UI's tiles have been drawn in, all told: few,
+    /// as each comes back once Viz has its pixels.
+    pub fn ui_buffers_made_for_testing(&self) -> usize {
+        self.shared_images
+            .upgrade()
+            .map_or(0, |images| images.buffers_made())
     }
 
     /// The tab strip, in the horizontal layout.

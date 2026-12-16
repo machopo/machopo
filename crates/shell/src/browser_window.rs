@@ -60,8 +60,8 @@ pub struct BrowserWindow {
 impl BrowserWindow {
     /// Starts the first tab's renderer and the Viz thread, drawing with
     /// what `make_renderer` makes there, into an output `size` physical px
-    /// at `scale`. `gpu` is where tiles go on the GPU Viz draws with
-    /// (with `None`, to Viz as pixels it uploads). Every tab's renderer's
+    /// at `scale`. `gpu` is the GPU Viz draws with, whose loss each tab's
+    /// renderer is told of (with `None`, none is). Every tab's renderer's
     /// messages go to `on_message`, on the IO thread; Viz's `BeginFrame`
     /// notifications for `BROWSER_FRAME_SINK` go to `on_ui_begin_frame`, on
     /// Viz's thread; the embedder hands both to the view on the UI thread.
@@ -177,7 +177,6 @@ impl BrowserWindow {
             web_contents,
             hosts,
             viz_tx.clone(),
-            gpu,
             options.test_fonts,
             clipboard,
             on_ui_begin_frame,

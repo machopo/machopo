@@ -442,10 +442,7 @@ fn drive_with_partition(
         ..network
     };
     let launcher = launcher.unwrap_or(browser::RendererLauncher::InProcess(script_engine));
-    let gpu = match &launcher {
-        browser::RendererLauncher::InProcess(_) => Some(shared_images as Arc<dyn ContextProvider>),
-        browser::RendererLauncher::Process { .. } | browser::RendererLauncher::Detached => None,
-    };
+    let gpu = Some(shared_images as Arc<dyn ContextProvider>);
     let partition = StoragePartition::new(profile, network)
         .map_err(|e| format!("failed to start the storage and the network service: {e}"))?;
     setup_partition(&partition);

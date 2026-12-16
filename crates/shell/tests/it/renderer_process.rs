@@ -168,7 +168,6 @@ impl RunningRenderer {
                 parser_budget: Default::default(),
                 new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
             },
-            gpu: false,
             fonts: None,
             worker_only: false,
         };

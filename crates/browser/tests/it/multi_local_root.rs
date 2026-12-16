@@ -38,7 +38,7 @@ use protocol::renderer::{
 };
 use protocol::sandbox::SandboxFlags;
 use protocol::viz::{
-    CompositorFrame, CompositorFrameSinkMsg, FrameSinkId, LocalSurfaceId, Material, VizMsg,
+    CompositorFrame, CompositorFrameSinkMsg, FrameSinkId, LocalSurfaceId, Mailbox, Material, VizMsg,
 };
 use protocol::{DevToolsFrameToken, LocalFrameToken, PageToken, TabId};
 use serde_json::{Value, json};
@@ -68,22 +68,26 @@ fn default_flags() -> RendererFlags {
     }
 }
 
+/// A shared image's center pixel, if it has one.
+fn center_rgba(pixels: protocol::RegionBuffer) -> Option<[u8; 4]> {
+    let pixels = protocol::SharedBuffer::from(pixels);
+    let mid = ((pixels.len() / 4) / 2) * 4;
+    let mut rgba = [0; 4];
+    pixels.copy_to(mid, &mut rgba).then_some(rgba)
+}
+
 /// Samples a representative solid RGBA pixel from a submitted compositor frame
-/// (either a rastered tile's center pixel or a `SolidColor` quad).
-fn sample_frame_rgba(frame: &CompositorFrame) -> Option<[u8; 4]> {
+/// (either the center pixel of a rastered tile's shared image, among
+/// `images`, its sink's by mailbox, or a `SolidColor` quad).
+fn sample_frame_rgba(
+    frame: &CompositorFrame,
+    images: &HashMap<Mailbox, [u8; 4]>,
+) -> Option<[u8; 4]> {
     for resource in &frame.resource_list {
-        let pixels: &[u8] = &resource.pixels;
-        if pixels.len() >= 4 {
-            let mid = ((pixels.len() / 4) / 2) * 4;
-            let rgba = [
-                pixels[mid],
-                pixels[mid + 1],
-                pixels[mid + 2],
-                pixels[mid + 3],
-            ];
-            if rgba[3] > 0 {
-                return Some(rgba);
-            }
+        if let Some(&rgba) = images.get(&resource.shared_image.mailbox)
+            && rgba[3] > 0
+        {
+            return Some(rgba);
         }
     }
     for pass in &frame.render_pass_list {
@@ -112,6 +116,7 @@ impl MultiSinkViz {
         let counts_bg = frame_counts.clone();
         std::thread::spawn(move || {
             let mut begin_frames = BeginFrameSource::new();
+            let mut images: HashMap<FrameSinkId, HashMap<Mailbox, [u8; 4]>> = HashMap::new();
             let mut frame_time = 0.0;
             loop {
                 if begin_frames.wants_begin_frame() {
@@ -119,9 +124,20 @@ impl MultiSinkViz {
                     frame_time += 1000.0 / 60.0;
                 }
                 match rx.recv() {
+                    Ok(VizMsg::FrameSink(
+                        sink,
+                        CompositorFrameSinkMsg::CreateSharedImage {
+                            mailbox, pixels, ..
+                        },
+                    )) => {
+                        if let Some(rgba) = center_rgba(pixels) {
+                            images.entry(sink).or_default().insert(mailbox, rgba);
+                        }
+                    }
                     Ok(VizMsg::FrameSink(sink, msg)) => {
                         if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = &msg {
-                            if let Some(rgba) = sample_frame_rgba(frame) {
+                            let made = images.entry(sink).or_default();
+                            if let Some(rgba) = sample_frame_rgba(frame, made) {
                                 colors_bg.lock().unwrap().insert(sink, rgba);
                             }
                             *counts_bg.lock().unwrap().entry(sink).or_insert(0) += 1;

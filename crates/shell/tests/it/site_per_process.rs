@@ -180,7 +180,7 @@ impl Harness {
             partition,
         };
         let first = factory.create(&mut hosts, TabId(0)).expect("tab starts");
-        let mut view = BrowserView::new(first, hosts, viz_tx, None, true, Box::new(NoClipboard));
+        let mut view = BrowserView::new(first, hosts, viz_tx, true, Box::new(NoClipboard));
         view.set_tab_factory(Box::new(factory));
         view.resize(Size::new(640, 480), 1.0);
         Self {
@@ -1194,14 +1194,7 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
         partition,
     };
     let first = factory.create(&mut hosts, TabId(0)).expect("tab starts");
-    let mut view = BrowserView::new(
-        first,
-        hosts,
-        viz_tx,
-        Some(images),
-        true,
-        Box::new(NoClipboard),
-    );
+    let mut view = BrowserView::new(first, hosts, viz_tx, true, Box::new(NoClipboard));
     view.set_tab_factory(Box::new(factory));
     view.resize(size, 1.0);
     view.contents_mut(TabId(0)).unwrap().devtools_attach("s1");
@@ -2209,14 +2202,7 @@ fn oopif_browser_view_cursor_manager_a_b_a_and_a1_b_a2_multi_process() {
         WgpuRenderer::offscreen(win_size, images.clone()).expect("GPU adapter"),
         BROWSER_FRAME_SINK,
     );
-    let mut view = BrowserView::new(
-        web_contents,
-        hosts,
-        viz_tx,
-        Some(images),
-        true,
-        Box::new(NoClipboard),
-    );
+    let mut view = BrowserView::new(web_contents, hosts, viz_tx, true, Box::new(NoClipboard));
     view.set_tab_factory(Box::new(tabs));
     view.resize(win_size, 1.0);
     let top = view.web_view_bounds(TabId(0)).expect("web view bounds").y;
@@ -3317,14 +3303,7 @@ impl OopifDisplayHarness {
             partition,
         };
         let first = factory.create(&mut hosts, TabId(0)).expect("tab starts");
-        let mut view = BrowserView::new(
-            first,
-            hosts,
-            viz_tx,
-            Some(images),
-            true,
-            Box::new(NoClipboard),
-        );
+        let mut view = BrowserView::new(first, hosts, viz_tx, true, Box::new(NoClipboard));
         view.set_tab_factory(Box::new(factory));
         view.resize(size, 1.0);
         view.contents_mut(TabId(0)).unwrap().devtools_attach("s1");
@@ -7292,14 +7271,7 @@ fn run_oopif_resize_sync_grow_shrink_rapid_and_gutter_timeout(launcher: Renderer
         partition,
     };
     let first = factory.create(&mut hosts, TabId(0)).expect("tab starts");
-    let mut view = BrowserView::new(
-        first,
-        hosts,
-        viz_tx,
-        Some(images),
-        true,
-        Box::new(NoClipboard),
-    );
+    let mut view = BrowserView::new(first, hosts, viz_tx, true, Box::new(NoClipboard));
     view.set_tab_factory(Box::new(factory));
     view.resize(size, 1.0);
     view.contents_mut(TabId(0)).unwrap().devtools_attach("s1");
@@ -8059,14 +8031,7 @@ fn run_oopif_nested_aba_resize_and_crash_early_unblock(launcher: RendererLaunche
         partition,
     };
     let first = factory.create(&mut hosts, TabId(0)).expect("tab starts");
-    let mut view = BrowserView::new(
-        first,
-        hosts,
-        viz_tx,
-        Some(images),
-        true,
-        Box::new(NoClipboard),
-    );
+    let mut view = BrowserView::new(first, hosts, viz_tx, true, Box::new(NoClipboard));
     view.set_tab_factory(Box::new(factory));
     view.resize(size, 1.0);
     view.contents_mut(TabId(0)).unwrap().devtools_attach("s1");

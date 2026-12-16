@@ -64,11 +64,6 @@ pub struct RendererEndpoints {
     /// binds its `FrameSinkId` when `CreateLocalRoot` arrives. cc submits
     /// frames directly to Viz, not through the browser, as in Chromium.
     pub viz: CompositorFrameSinkSender,
-    /// Whether Viz has a GPU for the renderer's shared images (Chromium's
-    /// GPU channel, which the browser establishes for the renderer): the
-    /// compositor makes them by messages on `viz`. Without one, tiles'
-    /// pixels go with the frames.
-    pub gpu: bool,
 }
 
 /// Builds a `TextContext` from `system_fonts`, preferring built-in test fonts
@@ -317,7 +312,6 @@ pub fn spawn_renderer_main_thread(
         from_browser,
         to_browser,
         viz,
-        gpu,
     } = endpoints;
     let RendererReceiver {
         scheduler,
@@ -349,7 +343,6 @@ pub fn spawn_renderer_main_thread(
             let mut thread = RenderThread::new(
                 to_browser,
                 viz,
-                gpu,
                 scheduler.clone(),
                 compositor,
                 flags,
@@ -651,7 +644,6 @@ struct ThreadState {
     process_to_browser: BrowserSender,
     /// Unbound Viz frame sink factory/channel; bound per local root.
     viz: CompositorFrameSinkSender,
-    gpu: bool,
     compositor_flags: CompositorFlags,
     /// Compositor queue receiver, taken when the first `CreateLocalRoot`
     /// spawns the compositor thread.
@@ -873,7 +865,6 @@ impl RenderThread {
     fn new(
         to_browser: BrowserSender,
         viz: CompositorFrameSinkSender,
-        gpu: bool,
         scheduler: Arc<MainThreadScheduler>,
         compositor: CompositorReceiver,
         flags: RendererFlags,
@@ -1085,7 +1076,6 @@ impl RenderThread {
                 style_pool,
                 process_to_browser: to_browser,
                 viz,
-                gpu,
                 compositor_flags,
                 compositor: Some(compositor),
                 id_prefix,
@@ -2030,14 +2020,17 @@ impl RenderThread {
             .as_ref()
             .map(|compositor_handle| {
                 let viz = self.thread.viz.for_sink(frame_sink_id);
-                let shared_images = self.thread.gpu.then(|| {
+                // Its tiles' pixels go to Viz in shared images (Chromium's
+                // GPU channel), in regions of the channel from a process
+                // of its own.
+                let shared_images = {
                     let viz_send = viz.clone();
                     let regions = viz.clone();
                     compositor::SharedImages::with_regions(
                         move |msg| viz_send.send(msg),
                         move |len| regions.wait_region(len),
                     )
-                });
+                };
                 let frame_sink = ChannelLayerTreeFrameSink::new(viz);
                 let defaults = LayerTreeSettings::default();
                 let to_main = self.thread.scheduler.clone();
@@ -5251,7 +5244,6 @@ mod tests {
         let thread = RenderThread::new(
             BrowserSender::from(to_browser_tx),
             CompositorFrameSinkSender::local_factory(viz_tx),
-            false,
             receiver.scheduler,
             receiver.compositor,
             test_flags(),

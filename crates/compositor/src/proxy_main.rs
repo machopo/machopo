@@ -803,7 +803,7 @@ mod tests {
         let mut host = LayerTreeHost::new_threaded(
             root,
             LayerTreeSettings {
-                shared_images: Some(gpu.images.clone()),
+                shared_images: gpu.images.clone(),
                 ..LayerTreeSettings::default()
             },
             Box::new(ChannelSink(viz_tx)),
@@ -1309,7 +1309,7 @@ mod tests {
             root,
             LayerTreeSettings {
                 default_tile_size: 64,
-                shared_images: Some(Arc::clone(&gpu.images)),
+                shared_images: Arc::clone(&gpu.images),
                 wait_for_all_pipeline_stages_before_draw: false,
                 begin_impl_frame_deadline: Some(Duration::from_millis(50)),
                 ..LayerTreeSettings::default()

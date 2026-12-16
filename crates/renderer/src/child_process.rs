@@ -31,9 +31,6 @@ use crate::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChildInit {
     pub flags: RendererFlags,
-    /// Whether Viz has a GPU for the renderer's shared images
-    /// ([`RendererEndpoints::gpu`]).
-    pub gpu: bool,
     /// What the browser says of the system's fonts, if the renderer's text
     /// is to ask it for them ([`SystemFontSource::Browser`]).
     pub fonts: Option<protocol::font::FontNames>,
@@ -222,7 +219,6 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
     let exit = match first.recv() {
         Ok(ChildInit {
             flags,
-            gpu,
             fonts,
             worker_only,
         }) => {
@@ -230,7 +226,6 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
                 from_browser,
                 to_browser: BrowserSender::over(link.clone()),
                 viz: CompositorFrameSinkSender::over(link.clone()),
-                gpu,
             };
             // A process of its own is killed if it doesn't end: nothing
             // stops its script from another thread.

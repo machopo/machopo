@@ -5,11 +5,9 @@
 //! that frames are read back from (`SkiaOutputDeviceOffscreen`).
 //!
 //! It draws with the process's one device ([`GpuContext`]). A resource is
-//! either a shared image a client made on that device
-//! ([`GpuSharedImages`]), drawn as it is, or CPU pixels (a client with no
-//! shared image interface, such as one made before the device was),
-//! uploaded once per `ResourceId`. Resources a frame no longer references
-//! are let go; a shared image lives on while its client holds it.
+//! a shared image a client made on that device ([`GpuSharedImages`]),
+//! drawn as it is. Resources a frame no longer references are let go; a
+//! shared image lives on while its client holds it.
 //!
 //! When the device is lost (a driver reset, or `about:gpucrash`) the
 //! renderer moves to the next one, as Chromium restarts its GPU process,
@@ -25,7 +23,6 @@ use gfx::{PointF, RRectF, RectF, Size, Transform};
 use protocol::viz::{
     BlendMode, CompositorRenderPass, ContextLostObserver, ContextProvider, CopyOutputResult,
     FilterOperation, MAX_TEXTURE_SIZE, Material, RenderPassId, ResourceId, SharedQuadState,
-    TransferableResource,
 };
 pub use viz_platform::MakeSurface;
 #[cfg(test)]
@@ -821,9 +818,9 @@ const RECREATE_WAITS: [Duration; 3] = [
 /// The GPU side of [`SharedImageInterface`] (Chromium's `SharedImageStub`
 /// over the `SharedImageManager`): clients put their tiles on the
 /// renderer's device from their own thread, as Chromium rasters into GPU
-/// memory, and keep no pixels. While the renderer has no device (not yet,
-/// or a lost one not made again yet), it makes none, and clients keep
-/// theirs.
+/// memory, and keep no pixels. While the renderer has no device (a lost
+/// one not made again yet), it makes none: the clients make theirs again
+/// once told the device was lost.
 #[derive(Default)]
 pub struct GpuSharedImages {
     gpu: RwLock<Option<Arc<GpuContext>>>,
@@ -1918,30 +1915,21 @@ impl WgpuRenderer {
     fn sync_resources(&mut self, frame: &AggregatedFrame<'_>) {
         self.resources
             .retain(|id, _| frame.resources.contains_key(id));
-        for (id, res) in &frame.resources {
+        for id in frame.resources.keys() {
             if self.resources.contains_key(id) {
                 continue;
             }
-            // A shared image: what the frame holds of Viz's table, if its
-            // client made it. One made on a lost device isn't drawn: its
+            // What the frame holds of Viz's table, if its client made the
+            // shared image. One made on a lost device isn't drawn: its
             // client is making it again on this one.
-            if res.shared_image.is_some() {
-                if let Some(backing) = frame
-                    .images
-                    .get(id)
-                    .and_then(|image| image.downcast_ref::<SharedImageBacking>())
-                    && backing.generation == self.context.generation
-                {
-                    self.resources.insert(*id, backing.uploaded.clone());
-                }
-                continue;
+            if let Some(backing) = frame
+                .images
+                .get(id)
+                .and_then(|image| image.downcast_ref::<SharedImageBacking>())
+                && backing.generation == self.context.generation
+            {
+                self.resources.insert(*id, backing.uploaded.clone());
             }
-            let TransferableResource { size, pixels, .. } = res;
-            if size.is_empty() {
-                continue;
-            }
-            let uploaded = self.context.upload(*size, &pixels[..]);
-            self.resources.insert(*id, uploaded);
         }
     }
 
@@ -3729,16 +3717,24 @@ mod drawing_tests {
         let size = Size::new(4, 4);
         let told = Arc::new(AtomicU64::new(0));
         let counted = told.clone();
-        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new())
+        let renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new())
             .expect("an adapter")
             .on_failure(move |_| {
                 counted.fetch_add(1, Ordering::Relaxed);
             });
-        renderer.fail("the test's".into());
-        renderer.fail("again".into());
-        assert_eq!(told.load(Ordering::Relaxed), 1);
         let mut display = Display::new(renderer, SINK);
-        // A frame with a texture: drawn, its pixels would be uploaded.
+        // A frame with a texture, its shared image made before the renderer
+        // failed: drawn, the image would be the renderer's resource.
+        display.create_shared_image(
+            SINK,
+            Mailbox(7),
+            Size::new(2, 2),
+            &[0, 0, 255, 255].repeat(4),
+        );
+        display.flush_shared_images();
+        display.renderer_mut().fail("the test's".into());
+        display.renderer_mut().fail("again".into());
+        assert_eq!(told.load(Ordering::Relaxed), 1);
         let mut f = frame(
             size,
             SharedQuadState::default(),
@@ -3756,8 +3752,7 @@ mod drawing_tests {
             id: ResourceId(7),
             size: Size::new(2, 2),
             format: ResourceFormat::Rgba8Premul,
-            pixels: protocol::BigBuffer::from([0, 0, 255, 255].repeat(4)),
-            shared_image: None,
+            shared_image: SharedImage::from_mailbox(Mailbox(7)),
         });
         display.submit_compositor_frame(SINK, LocalSurfaceId::default(), f.clone());
         display.draw_and_swap();
@@ -3802,10 +3797,16 @@ mod drawing_tests {
             id: ResourceId(7),
             size: Size::new(2, 2),
             format: ResourceFormat::Rgba8Premul,
-            pixels: protocol::BigBuffer::from([0, 0, 255, 255].repeat(4)),
-            shared_image: None,
+            shared_image: SharedImage::from_mailbox(Mailbox(7)),
         });
         let mut display = display(size);
+        display.create_shared_image(
+            SINK,
+            Mailbox(7),
+            Size::new(2, 2),
+            &[0, 0, 255, 255].repeat(4),
+        );
+        display.flush_shared_images();
         display.submit_compositor_frame(SINK, LocalSurfaceId::default(), f);
         let copy = draw(&mut display);
         assert_eq!(copy.size, size);
@@ -3838,8 +3839,7 @@ mod drawing_tests {
             id: ResourceId(7),
             size,
             format: ResourceFormat::Rgba8Premul,
-            pixels: protocol::BigBuffer::from([]),
-            shared_image: Some(SharedImage::from_mailbox(Mailbox(3))),
+            shared_image: SharedImage::from_mailbox(Mailbox(3)),
         });
         let mut display = display(size);
         display.create_shared_image(SINK, Mailbox(3), size, &[0, 0, 255, 255].repeat(4));
@@ -3850,11 +3850,51 @@ mod drawing_tests {
         assert_eq!(px(&copy, 1, 1), [0, 0, 255, 255]);
     }
 
+    /// A shared image made on a device since lost isn't drawn (its
+    /// texture is the old device's) till its client makes it again on the
+    /// new one, which it is told to.
+    #[test]
+    fn a_shared_image_of_a_lost_device_isnt_drawn_till_made_again() {
+        let _gpu = gpu();
+        let size = Size::new(2, 2);
+        let mut f = frame(
+            size,
+            SharedQuadState::default(),
+            vec![DrawQuad {
+                rect: RectF::new(0.0, 0.0, 2.0, 2.0),
+                shared_quad_state: 0,
+                material: Material::Texture {
+                    resource_id: ResourceId(7),
+                    tex_coord_rect: RectF::new(0.0, 0.0, 2.0, 2.0),
+                    nearest_neighbor: true,
+                },
+            }],
+        );
+        f.resource_list.push(TransferableResource {
+            id: ResourceId(7),
+            size,
+            format: ResourceFormat::Rgba8Premul,
+            shared_image: SharedImage::from_mailbox(Mailbox(3)),
+        });
+        let blue = [0, 0, 255, 255].repeat(4);
+        let mut display = display(size);
+        display.create_shared_image(SINK, Mailbox(3), size, &blue);
+        display.flush_shared_images();
+        display.submit_compositor_frame(SINK, LocalSurfaceId::default(), f.clone());
+        assert_eq!(px(&draw(&mut display), 1, 1), [0, 0, 255, 255]);
+        display.lose_context();
+        display.submit_compositor_frame(SINK, LocalSurfaceId::default(), f.clone());
+        assert_eq!(px(&draw(&mut display), 1, 1), [255, 255, 255, 255]);
+        // Made again, as its client does once told.
+        display.destroy_shared_image(SINK, Mailbox(3));
+        display.create_shared_image(SINK, Mailbox(3), size, &blue);
+        display.flush_shared_images();
+        display.submit_compositor_frame(SINK, LocalSurfaceId::default(), f);
+        assert_eq!(px(&draw(&mut display), 1, 1), [0, 0, 255, 255]);
+    }
+
     /// A resource naming a shared image its client never made draws
-    /// nothing (a lost device's, or a renderer's that is wrong), whatever
-    /// pixels it carries besides (which a renderer process's can't: the IO
-    /// thread's `CompositorFrame::check`): a client can't get its own bytes
-    /// drawn in place of an image it doesn't have.
+    /// nothing (a lost device's, or a renderer's that is wrong).
     #[test]
     fn a_shared_image_nobody_made_isnt_drawn() {
         let _gpu = gpu();
@@ -3876,8 +3916,7 @@ mod drawing_tests {
             id: ResourceId(7),
             size,
             format: ResourceFormat::Rgba8Premul,
-            pixels: protocol::BigBuffer::from([255, 0, 0, 255].repeat(4)),
-            shared_image: Some(SharedImage::from_mailbox(Mailbox(4))),
+            shared_image: SharedImage::from_mailbox(Mailbox(4)),
         });
         let mut display = display(size);
         display.submit_compositor_frame(SINK, LocalSurfaceId::default(), f);
@@ -3978,10 +4017,16 @@ mod drawing_tests {
                 id: ResourceId(7),
                 size: Size::new(2, 1),
                 format: ResourceFormat::Rgba8Premul,
-                pixels: protocol::BigBuffer::from([255, 0, 0, 255, 0, 0, 255, 255]),
-                shared_image: None,
+                shared_image: SharedImage::from_mailbox(Mailbox(7)),
             });
             let mut display = display(size);
+            display.create_shared_image(
+                SINK,
+                Mailbox(7),
+                Size::new(2, 1),
+                &[255, 0, 0, 255, 0, 0, 255, 255],
+            );
+            display.flush_shared_images();
             display.submit_compositor_frame(SINK, LocalSurfaceId::default(), f);
             let copy = draw(&mut display);
             [0, 1, 2, 3].map(|x| px(&copy, x, 0))
@@ -4056,10 +4101,16 @@ mod drawing_tests {
             id: ResourceId(7),
             size: Size::new(2, 1),
             format: ResourceFormat::Rgba8Premul,
-            pixels: protocol::BigBuffer::from([0, 0, 255, 255, 0, 255, 0, 255]),
-            shared_image: None,
+            shared_image: SharedImage::from_mailbox(Mailbox(7)),
         });
         let mut display = display(size);
+        display.create_shared_image(
+            SINK,
+            Mailbox(7),
+            Size::new(2, 1),
+            &[0, 0, 255, 255, 0, 255, 0, 255],
+        );
+        display.flush_shared_images();
         display.submit_compositor_frame(SINK, LocalSurfaceId::default(), f);
         let copy = draw(&mut display);
         let (red, white) = ([255, 0, 0, 255], [255, 255, 255, 255]);
@@ -4568,8 +4619,7 @@ mod drawing_tests {
             id: ResourceId(7),
             size,
             format: ResourceFormat::Rgba8Premul,
-            pixels: protocol::BigBuffer::from([]),
-            shared_image: Some(SharedImage::from_mailbox(Mailbox(9))),
+            shared_image: SharedImage::from_mailbox(Mailbox(9)),
         });
         display.submit_compositor_frame(SINK, LocalSurfaceId::default(), f);
         let copy = draw(&mut display);
@@ -4656,8 +4706,7 @@ mod drawing_tests {
                     id: ResourceId(7 + u64::from(round)),
                     size,
                     format: ResourceFormat::Rgba8Premul,
-                    pixels: protocol::BigBuffer::from([]),
-                    shared_image: Some(SharedImage::from_mailbox(mailbox)),
+                    shared_image: SharedImage::from_mailbox(mailbox),
                 });
                 display.submit_compositor_frame(SINK, LocalSurfaceId::default(), f);
                 let copy = draw(&mut display);
@@ -4995,10 +5044,10 @@ mod drawing_tests {
         assert!(!context.is_lost());
     }
 
-    /// A frame wgpu reports an error of (here a resource wider than any
-    /// texture the device makes, which the IO thread's checks would have
-    /// stopped: the frame goes to the renderer around them) isn't
-    /// presented, nor copied, and the frame after is drawn as usual.
+    /// A frame wgpu reports an error of (here a shared image whose texture
+    /// was destroyed, which nothing of Viz's does to one a frame holds: the
+    /// frame goes to the renderer around that) isn't presented, nor
+    /// copied, and the frame after is drawn as usual.
     #[test]
     fn a_frame_wgpu_reports_an_error_of_isnt_copied_and_the_next_is_drawn() {
         let _gpu = gpu();
@@ -5006,27 +5055,30 @@ mod drawing_tests {
         let size = Size::new(2, 2);
         let mut renderer =
             WgpuRenderer::offscreen(size, GpuSharedImages::new()).expect("an adapter");
-        let wide_size = Size::new(
-            renderer.context.device.limits().max_texture_dimension_2d + 1,
-            1,
-        );
-        let short = TransferableResource {
+        let resource = TransferableResource {
             id: ResourceId(1),
-            size: wide_size,
+            size,
             format: ResourceFormat::Rgba8Premul,
-            pixels: protocol::BigBuffer::from(vec![255; wide_size.checked_byte_size().unwrap()]),
-            shared_image: None,
+            shared_image: SharedImage::from_mailbox(Mailbox(1)),
         };
+        let destroyed = SharedImageBacking {
+            generation: renderer.context.generation,
+            uploaded: renderer.context.upload(size, &[255; 16][..]),
+            pool: Weak::new(),
+        };
+        destroyed.uploaded.texture.destroy();
+        let destroyed: SharedImageHandle = Arc::new(destroyed);
         fn aggregated<'a>(
             size: Size,
             quads: Vec<DrawQuad>,
             resources: HashMap<ResourceId, &'a TransferableResource>,
+            images: HashMap<ResourceId, &'a SharedImageHandle>,
         ) -> AggregatedFrame<'a> {
             let f = frame(size, SharedQuadState::default(), quads);
             AggregatedFrame {
                 render_pass_list: f.render_pass_list,
                 resources,
-                images: HashMap::new(),
+                images,
                 background_color: Color::WHITE,
                 size_in_pixels: size,
                 embedded: Default::default(),
@@ -5043,7 +5095,8 @@ mod drawing_tests {
                     nearest_neighbor: true,
                 },
             }],
-            HashMap::from([(ResourceId(1), &short)]),
+            HashMap::from([(ResourceId(1), &resource)]),
+            HashMap::from([(ResourceId(1), &destroyed)]),
         );
         assert_eq!(
             renderer.draw_frame_and_copy(&bad).err(),
@@ -5053,6 +5106,7 @@ mod drawing_tests {
         let good = aggregated(
             size,
             vec![solid(Color::rgb(0, 0, 255), RectF::new(0.0, 0.0, 2.0, 2.0))],
+            HashMap::new(),
             HashMap::new(),
         );
         let copy = renderer.draw_frame_and_copy(&good).expect("drawn");
@@ -5096,8 +5150,7 @@ mod drawing_tests {
             id: ResourceId(7),
             size,
             format: ResourceFormat::Rgba8Premul,
-            pixels: protocol::BigBuffer::from([]),
-            shared_image: Some(SharedImage::from_mailbox(Mailbox(3))),
+            shared_image: SharedImage::from_mailbox(Mailbox(3)),
         });
         display.submit_compositor_frame(SINK, LocalSurfaceId::default(), f);
         let copy = draw(&mut display);
@@ -6758,8 +6811,7 @@ mod drawing_tests {
             id: ResourceId(1),
             size: tex_size,
             format: ResourceFormat::Rgba8Premul,
-            pixels: protocol::BigBuffer::from([]),
-            shared_image: Some(SharedImage::from_mailbox(Mailbox(91))),
+            shared_image: SharedImage::from_mailbox(Mailbox(91)),
         });
         let mut disp = display(size);
         disp.create_shared_image(SINK, Mailbox(91), tex_size, &pixels);
@@ -7106,8 +7158,7 @@ mod drawing_tests {
             id: ResourceId(1),
             size: tex_size,
             format: ResourceFormat::Rgba8Premul,
-            pixels: protocol::BigBuffer::from([]),
-            shared_image: Some(SharedImage::from_mailbox(Mailbox(92))),
+            shared_image: SharedImage::from_mailbox(Mailbox(92)),
         });
         disp.create_shared_image(SINK, Mailbox(92), tex_size, &pixels);
         disp.flush_shared_images();

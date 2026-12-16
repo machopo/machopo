@@ -12,7 +12,7 @@
 | 0 `bench.py ipc` 加 canvas 的 case，量今天的 machopo 和 Chrome | ✅ | 2026-12-16 |
 | 1a canvas 一律畫進 tile：拿掉 `canvas_layer`、`TextureLayer`、`create_from`；canvas 相關的 reftest 和 WPT | ✅ | 2026-12-16 |
 | 1b tile 拿不到 region 時等；`CreateSharedImage` 的像素跨 process 只能是 region、最多一塊 tile；送的結果不丟 | ✅ | 2026-12-16 |
-| 1c headless 的 process renderer 給 shared image；拿掉帶在 frame 裡的像素 | | |
+| 1c headless 的 process renderer 給 shared image；拿掉帶在 frame 裡的像素 | ✅ | 2026-12-16 |
 | 2a 預算一個 process 一份（renderer 和 Viz） | | |
 | 2b Viz 拒絕：超過 process 的上限是壞訊息；合計滿了、GPU 配不出來時 context lost | | |
 | 2c `CompositorFrame` 的手寫 `impl MaxWireLen`，`viz.rs` 的 `legacy_unbounded` 到 0 | | |
@@ -30,6 +30,8 @@
 | tile 拿不到 region 時等，等到 region 空出來、給了一塊或通道結束 | `cargo test -p ipc --test it shared_buffer::a_writer_waits_for_a_region` |
 | `CreateSharedImage` 的像素跨 process 只能是 region、最多一塊 tile | `cargo test -p ipc --test it shared_buffer::a_buffer_that_crosses_in_a_region_crosses_in_nothing_else`；`cargo test -p browser --test it -- renderer_process::what_viz_is_sent_that_cant_be_right_ends_its_renderer renderer_process::a_process_that_sends_what_no_renderer_does_is_killed` |
 | Viz 跟不上時 Browser 這一側在路上的像素不超過 region 的池子 | `python3 scripts/test.py boundary canvases-past-the-regions-every-frame` |
+| frame 不帶像素：resource 都是 client 建的 shared image，最多一張 texture 的大小 | `cargo test -p protocol --lib a_resource_is_at_most_a_textures_size`；`cargo test -p viz --lib a_shared_image_of_a_lost_device_isnt_drawn_till_made_again` |
+| Browser 的 UI 的 tile 也是 shared image，緩衝區 Viz 用完就回到池子 | `cargo test -p shell --test it browser_view::the_toolbar_draws_its_tiles_in_the_buffers_viz_gives_back` |
 
 ## 做過的檢查
 
@@ -227,3 +229,64 @@
   - `cargo test -p shell`：1,070 + 125 + 14 個都通過；`hot_paths::` 的 18 個都沒有改預期，所以計數不變。
   - `sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs 都通過。
   - `cargo fmt --check`；`cargo clippy -p ipc -p protocol -p compositor -p viz -p renderer -p browser -p shell --all-targets -- -D warnings`。
+
+### 1c：frame 不帶像素（2026-12-16，Linux）
+
+- **先試的**：`shell::headless` 對 process 的 renderer 給 `gpu = None` 有沒有別的原因（「已決定的事項」第 3 條留下的問題）。只把它改成和 thread 的 renderer 一樣給 GPU，`cargo test -p shell --test it` 的 1,070 個都通過，沒有找到別的原因。
+- **改的**：
+  - `protocol`：
+    - `TransferableResource` 拿掉 `pixels`，`shared_image` 改成一定有（不再是 `Option`），和 Chromium 的一樣只帶 mailbox。手寫的 `Debug` 跟著拿掉。
+    - `CompositorFrame::check` 只查 resource 的大小不超過 `MAX_TEXTURE_SIZE`：`InvalidFrameSinkMsg::ResourcePixels` 改名 `ResourceSize`。
+    - `viz.rs` 的 `legacy_unbounded` 13 → 12。`MESSAGES.md` 不變，因為 `SubmitCompositorFrame` 還有別的沒有上限的欄位。
+  - `compositor`：
+    - raster 一律畫進 `SharedImages` 給的緩衝區，做成 shared image。拿掉把像素複製進 frame 的那條路，和它用的 thread-local `TILE_PIXELS`（`sanity.py` 的允許清單跟著拿掉）。
+    - `LayerTreeSettings.shared_images` 不再是 `Option`。預設是 process 內的 `SharedImages`，訊息不送到任何地方。
+  - `viz`：`WgpuRenderer::sync_resources` 只拿 client 建的 shared image，拿掉從 frame 上傳像素的那段。
+  - `renderer`：拿掉 `RendererEndpoints::gpu`、`ChildInit::gpu`。每個 compositor 都做 shared image，從自己的 process 來的等 region。
+  - `browser`：每個 renderer process 一開始都給 16 塊 region（原本只給有 GPU 的）。`WebContents::new` 的 `gpu` 現在只用來告訴 renderer device 遺失了。
+  - `shell`：
+    - `headless.rs` 對每一種 launcher 都給 Viz 的 `GpuSharedImages`。
+    - `BrowserView::new` 拿掉 `gpu` 參數：UI 一律做 shared image，一律登記 Viz 還緩衝區的通知（測試的 15 處呼叫跟著改）。
+    - `BrowserView::ui_buffers_made_for_testing`：看 UI 的緩衝區建過幾塊（拿的是 `Weak`，不多一份擁有）。
+- **測試**：
+  - 改寫的：
+    - `protocol`：`a_resources_pixels_are_those_of_its_size` 換成 `a_resource_is_at_most_a_textures_size`（寬、高各多 1 的不過，剛好 `MAX_TEXTURE_SIZE` 的過）。
+    - `compositor`：讀 frame 像素的單元測試改從 `FakeGpu::pixels` 讀。
+    - `viz`：
+      - 帶像素的 resource 的測試改成先 `create_shared_image`。
+      - `a_frame_wgpu_reports_an_error_of_isnt_copied_and_the_next_is_drawn` 原本用一張比 texture 寬的 frame 像素讓 wgpu 報錯，改成一張被 `destroy` 的 texture。
+    - `browser`：`multi_local_root` 從 `CreateSharedImage` 的像素取色。
+  - 新的：
+    - `viz` 的 `a_shared_image_of_a_lost_device_isnt_drawn_till_made_again`。
+    - `shell` 的 `browser_view::the_toolbar_draws_its_tiles_in_the_buffers_viz_gives_back`：重畫 8 次，緩衝區沒有多建。
+- **mutation test**（`mutate-1c.toml`，6 個）：
+  - 第一次跑抓到 4 個：resource 的寬、高不查，等於上限的不過，Viz 不畫 client 的 shared image。
+  - 沒抓到的 2 個，補了測試之後用 `--only` 重跑，都抓到：
+    - 「Viz 畫舊 device 的 shared image」：原本的 device 遺失測試只畫純色。補了上面的 `viz` 測試，wgpu 的驗證錯誤讓它 panic。
+    - 「UI 的緩衝區不還回池子」：測試原本看緩衝區的位址。沒還的那塊在舊 tile 放掉時被釋放，allocator 把同一個位址給下一塊，看起來像重用。改成看池子建過幾塊：還回去時 0 塊，不還時 8 塊。
+  - 沒有放進 mutation 的：headless 對 process 的 launcher 不給 GPU。headless 不處理 `about:gpucrash` 的 `LoseContext`，測試讓不了它的 device 遺失。記進 `docs/test-gaps.md` 的「只靠審查」。
+- **文件**：
+  - `docs/limitations.md`：拿掉「Viz 自己上傳的資源不重用」。
+  - `docs/architecture.md`：Viz 的檢查改成只查 resource 的大小，frame 不帶像素。
+- **其他測試**：
+  - `cargo test -p protocol -p compositor -p viz -p renderer -p browser -p shell`：都通過（`browser` 263 + 398、`compositor` 211、`viz` 175、`shell` 1,070 + 125 + 14）。`hot_paths::` 沒有改預期，所以計數不變：process 的 renderer 本來就走 region。
+  - `sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs 都通過。
+  - 壓力測試（`test.py boundary`，`ci` profile）都通過，和 1b 的差不多：
+
+    | 情境 | Browser 長了 | renderer |
+    | --- | --- | --- |
+    | `canvas-of-8192-every-frame` | 9 MiB | 1,393 MiB |
+    | `canvases-every-frame` | 2 MiB | 1,673 MiB |
+    | `compositor-heavy` | 37 MiB | 3,332 MiB |
+    | `canvases-past-the-regions-every-frame` | 34 MiB | 340 MiB |
+
+  - `python3 scripts/test.py browser fuzz`（Browser 收的 frame 的檢查改了）：2 個各 5 分鐘，沒有找到東西：`renderer_message` 25 萬次、`compromised_renderer` 7.0 萬次。
+  - 量測工具的測試（renderer 的啟動參數改了）：
+    - `blink_perf_test.py`、`census_test.py` 通過。
+    - `raster_test.py` 的兩個、`speedometer_test.py` 的一個失敗，和 RFC 0205、0211 在 `main` 上記的同樣三個，和這份無關。
+    - `raster_test` 的兩個都是到 `VizCompositorTh` 找 Browser 這一側的 span，但 Viz 和 GPU 的 thread 分開之後，那些工作在 `CrGpuMain` 上。in-process 的那一個這次停在 `Display::DrawAndSwap`，不是 0211 記的 `raster_threads`：compositor thread 這次沒有自己 raster tile，所以前面那一項過了。
+    - `speedometer_test` 的探測頁還是預期 machopo 沒有 CSS nesting。
+- **第一階段（1a、1b、1c）做完的檢查**：
+  - `cargo test --workspace`：70 個 binary、7,867 個通過，2 個 ignored。
+  - `cargo fmt --check`：這一段改到的 9 個檔案要排版，用 `rustfmt` 排了。
+  - `cargo clippy --workspace --all-targets -- -D warnings`：通過。

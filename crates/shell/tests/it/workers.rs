@@ -1382,7 +1382,7 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
         partition: partition.clone(),
     };
     let first = factory.create(&mut hosts, TabId(0)).expect("tab 0");
-    let mut view = BrowserView::new(first, hosts, viz_tx, None, true, Box::new(NoClip));
+    let mut view = BrowserView::new(first, hosts, viz_tx, true, Box::new(NoClip));
     view.set_tab_factory(Box::new(factory));
     view.resize(Size::new(640, 480), 1.0);
     let mut begin_frames = BeginFrameSource::new();
@@ -2105,7 +2105,7 @@ fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
     };
     let first = factory.create(&mut hosts, TabId(0)).expect("tab 0");
     let tab0_sink = first.frame_sink_id();
-    let mut view = BrowserView::new(first, hosts, viz_tx, None, true, Box::new(NoClip));
+    let mut view = BrowserView::new(first, hosts, viz_tx, true, Box::new(NoClip));
     view.set_tab_factory(Box::new(factory));
     view.resize(Size::new(320, 240), 1.0);
 

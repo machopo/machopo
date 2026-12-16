@@ -41,6 +41,15 @@ impl FakeGpu {
             .collect()
     }
 
+    /// The pixels of the shared image `mailbox`, as it was made.
+    pub(crate) fn pixels(&self, mailbox: Mailbox) -> bytes::Bytes {
+        self.created()
+            .into_iter()
+            .find(|(made, _)| *made == mailbox)
+            .map(|(_, pixels)| pixels)
+            .expect("a shared image made")
+    }
+
     /// How many were made.
     pub(crate) fn made(&self) -> usize {
         self.created().len()

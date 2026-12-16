@@ -179,7 +179,7 @@ impl Harness {
             partition,
         };
         let first = factory.create(&mut hosts, TabId(0)).expect("tab starts");
-        let mut view = BrowserView::new(first, hosts, viz_tx, None, true, Box::new(NoClipboard));
+        let mut view = BrowserView::new(first, hosts, viz_tx, true, Box::new(NoClipboard));
         view.set_tab_factory(Box::new(factory));
         view.resize(Size::new(640, 480), 1.0);
         Self {

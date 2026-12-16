@@ -125,14 +125,7 @@ impl ClipboardHarness {
             contents.begin_frame_observer(),
         ));
         let clipboard = TrackedClipboard::default();
-        let mut view = BrowserView::new(
-            contents,
-            hosts,
-            viz_tx,
-            None,
-            true,
-            Box::new(clipboard.clone()),
-        );
+        let mut view = BrowserView::new(contents, hosts, viz_tx, true, Box::new(clipboard.clone()));
         view.set_mac(mac);
         view.resize(Size::new(600, 400), 1.0);
         Self {

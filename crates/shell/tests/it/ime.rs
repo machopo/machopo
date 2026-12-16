@@ -97,7 +97,6 @@ impl ImeHarness {
             contents,
             hosts,
             viz_tx,
-            None,
             true,
             Box::new(TestClipboard::default()),
         );

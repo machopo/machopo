@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base::AtomicSequenceNumber;
@@ -18,8 +18,7 @@ use protocol::TabId;
 use protocol::input::{MouseButton, ScrollDelta};
 use protocol::renderer::{CursorType, RendererHostMsg};
 use protocol::viz::{
-    CompositorFrameSinkMsg, ContextLostObserver, ContextProvider, CopyOutputRequest,
-    CopyOutputResult, FrameSinkId, VizMsg,
+    CompositorFrameSinkMsg, CopyOutputRequest, CopyOutputResult, FrameSinkId, VizMsg,
 };
 use shell::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory};
 use shell::browser_view_layout::{tab_strip_height, toolbar_height};
@@ -60,15 +59,6 @@ impl Clipboard for SharedClipboard {
     }
 }
 
-/// A GPU there is, which tells no one it was lost: the toolbar makes
-/// shared images, which the window counts.
-#[derive(Default)]
-struct QuietGpu;
-
-impl ContextProvider for QuietGpu {
-    fn add_context_lost_observer(&self, _: Weak<dyn ContextLostObserver>) {}
-}
-
 struct Window {
     view: BrowserView,
     host: Receiver<(Option<TabId>, ContentsEvent)>,
@@ -97,31 +87,10 @@ struct Window {
 }
 
 impl Window {
-    /// `size` in physical px, at `scale`. The toolbar's tiles go onto the
-    /// GPU device Viz draws with (shared images); the tabs' are pixels Viz
-    /// uploads, as from a client with no shared image interface.
+    /// `size` in physical px, at `scale`. The toolbar's tiles and the
+    /// tabs' go onto the GPU device Viz draws with (shared images).
     fn open(size: Size, scale: f32) -> Self {
         let images = GpuSharedImages::new();
-        Self::open_with_gpu(size, scale, Some(images.clone()), images)
-    }
-
-    /// [`open`](Self::open), the toolbar's tiles going through `gpu`, and
-    /// Viz's device shared through `images`.
-    fn open_with_gpu(
-        size: Size,
-        scale: f32,
-        gpu: Option<Arc<dyn ContextProvider>>,
-        images: Arc<GpuSharedImages>,
-    ) -> Self {
-        Self::open_with(size, scale, gpu, images)
-    }
-
-    fn open_with(
-        size: Size,
-        scale: f32,
-        gpu: Option<Arc<dyn ContextProvider>>,
-        images: Arc<GpuSharedImages>,
-    ) -> Self {
         let (viz_tx, viz) = unbounded::<VizMsg>();
         let (host_tx, host) = unbounded();
         let mut hosts = RenderProcessHosts::new();
@@ -133,7 +102,6 @@ impl Window {
             web_contents,
             hosts,
             viz_tx.clone(),
-            gpu,
             true,
             Box::new(clipboard.clone()),
             Box::new(move || {
@@ -977,13 +945,7 @@ fn a_new_frame_from_the_tab_alone_is_drawn() {
 #[test]
 fn the_toolbar_is_drawn_again_when_the_gpu_is_lost() {
     let server = server(&[("/", GREEN_PAGE)]);
-    let gpu = Arc::new(QuietGpu);
-    let mut window = Window::open_with_gpu(
-        Size::new(400, 300),
-        1.0,
-        Some(gpu.clone()),
-        GpuSharedImages::new(),
-    );
+    let mut window = Window::open(Size::new(400, 300), 1.0);
     window.load(&server.url("/"));
     assert_eq!(window.pixel(1, TOOLBAR_Y as u32 + 1), TOOLBAR);
     let rastered = window.toolbar_images;
@@ -1179,6 +1141,31 @@ fn hovering_a_toolbar_button_rasters_only_the_button_again() {
     let damage = window.view.chrome_invalidation_for_testing().unwrap();
     assert!(!damage.is_empty());
     assert!(damage.iter().all(|rect| *rect == reload), "{damage:?}");
+    window.close();
+}
+
+/// The toolbar draws its tiles in buffers Viz gives back once it has
+/// their pixels: drawn again and again, the same few.
+#[test]
+fn the_toolbar_draws_its_tiles_in_the_buffers_viz_gives_back() {
+    let server = server(&[("/", GREEN_PAGE)]);
+    let mut window = Window::open(Size::new(400, 300), 1.0);
+    window.load(&server.url("/"));
+    // On the reload button and off it: the button drawn again each time.
+    let reload = PointF::new(84.0, TOOLBAR_Y + 20.0);
+    let off = PointF::new(200.0, TOOLBAR_Y + 20.0);
+    let images = window.toolbar_images;
+    let made = window.view.ui_buffers_made_for_testing();
+    for _ in 0..4 {
+        for point in [reload, off] {
+            window.view.pointer_moved(point);
+            window.until_frame_from(BROWSER_FRAME_SINK);
+        }
+    }
+    let drawn = window.toolbar_images - images;
+    let made = window.view.ui_buffers_made_for_testing() - made;
+    assert!(drawn >= 8, "drawn each time: {drawn}");
+    assert!(made <= 1, "{made} buffers made for {drawn} tiles");
     window.close();
 }
 

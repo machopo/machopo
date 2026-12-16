@@ -1638,7 +1638,6 @@ impl RenderProcessHost {
                             to_browser: to_browser.into(),
                             // Bound per local root when `CreateLocalRoot` arrives.
                             viz: CompositorFrameSinkSender::local_factory(viz),
-                            gpu: gpu.is_some(),
                         },
                         flags,
                         *script_engine,
@@ -1689,7 +1688,6 @@ impl RenderProcessHost {
                     // sent it: its own first message.
                     let init = ChildInit {
                         flags,
-                        gpu: gpu.is_some(),
                         fonts: fonts.map(|fonts| fonts.names().clone()),
                         worker_only,
                     };
@@ -1702,10 +1700,8 @@ impl RenderProcessHost {
                     // cross without being copied: enough for a frame's worth
                     // of new tiles; with none free, it asks for more, and
                     // past its limit waits for Viz to let go of one.
-                    if gpu.is_some() {
-                        for _ in 0..TILE_REGIONS {
-                            link.grant_to_peer(TILE_REGION_LEN);
-                        }
+                    for _ in 0..TILE_REGIONS {
+                        link.grant_to_peer(TILE_REGION_LEN);
                     }
                     let to_renderer = RendererSender::over(link.clone());
                     let sinks: ViewSinks = Arc::new(Mutex::new(SinkAuth::default()));
@@ -2538,8 +2534,8 @@ const CHILD_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a renderer process told to crash is given to have done it.
 const CRASH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The shared memory a renderer process that draws for a GPU starts
-/// with: how many regions, each as long as a tile's pixels can be.
+/// The shared memory a renderer process starts with for the tiles it
+/// draws: how many regions, each as long as a tile's pixels can be.
 const TILE_REGIONS: usize = 16;
 const TILE_REGION_LEN: usize = protocol::viz::MAX_SHARED_IMAGE_BYTES;
 

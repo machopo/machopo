@@ -1293,7 +1293,7 @@ w.postMessage({ kind: 'init', canvas: off }, [off]);
         partition: partition.clone(),
     };
     let first = factory.create(&mut hosts, TabId(0)).expect("tab 0");
-    let mut view = BrowserView::new(first, hosts, viz_tx, None, true, Box::new(NoClip));
+    let mut view = BrowserView::new(first, hosts, viz_tx, true, Box::new(NoClip));
     view.set_tab_factory(Box::new(factory));
     view.resize(Size::new(320, 240), 1.0);
     let eval = |view: &mut BrowserView, id: u64, body: &str| {

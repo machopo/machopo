@@ -329,9 +329,8 @@ pub fn playback_ops(
 }
 
 /// [`playback_ops`] into `pixels`, made the size's (RGBA8 premultiplied,
-/// `stride == width * 4`): a buffer a raster thread draws tile after tile
-/// into, keeping its memory. Returns the size, and what a GPU would not
-/// have drawn.
+/// `stride == width * 4`): a buffer drawn into again keeps its memory.
+/// Returns the size, and what a GPU would not have drawn.
 ///
 /// A playback that panics, where panics are caught, leaves every pixel
 /// the clear color: the tile is blank until its content is rastered again.

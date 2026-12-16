@@ -7,7 +7,6 @@
 
 use std::sync::{Arc, Weak};
 
-use crate::BigBuffer;
 use crate::MaxWireLen;
 use crate::control_channel::{ChannelLink, SendError, send_over, to_browser};
 use crate::message_name::Named;
@@ -262,35 +261,16 @@ pub trait ContextLostObserver: Send + Sync {
     fn on_context_lost(&self);
 }
 
-/// `viz::TransferableResource`.
-///
-/// In Chromium this names a GPU `SharedImage` (mailbox + sync token). With
-/// a [`SharedImage`] the pixels are on the GPU and `pixels` is empty;
-/// without one (no GPU, or software drawing) they live in CPU memory, the
-/// `Arc` standing in for the shared-memory region so handing a frame to
-/// Viz never copies them.
-#[derive(Clone, Serialize, Deserialize, MaxWireLen)]
+/// `viz::TransferableResource`: a shared image its client made, as a
+/// frame draws it (Chromium's names a GPU `SharedImage` by its mailbox and
+/// sync token). Its pixels went to Viz once, when it was made; a frame
+/// carries none.
+#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
 pub struct TransferableResource {
     pub id: ResourceId,
     pub size: Size,
     pub format: ResourceFormat,
-    /// Tightly packed rows (`stride == size.width * bytes_per_pixel`);
-    /// empty with a shared image.
-    #[wire_len(legacy_unbounded)]
-    pub pixels: BigBuffer,
-    pub shared_image: Option<SharedImage>,
-}
-
-impl std::fmt::Debug for TransferableResource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TransferableResource")
-            .field("id", &self.id)
-            .field("size", &self.size)
-            .field("format", &self.format)
-            .field("bytes", &self.pixels.len())
-            .field("shared_image", &self.shared_image)
-            .finish()
-    }
+    pub shared_image: SharedImage,
 }
 
 /// `viz::CompositorRenderPassId`.
@@ -714,9 +694,8 @@ pub enum InvalidFrameSinkMsg {
     UnknownResource,
     /// Two resources of one id.
     DuplicateResource,
-    /// A resource's pixels that aren't those of a texture of its size Viz
-    /// can make, or pixels besides its shared image.
-    ResourcePixels,
+    /// A resource bigger than a texture Viz can make.
+    ResourceSize,
     /// A surface embedded by a client that may embed none (a renderer's
     /// compositor embeds no other's).
     EmbedsSurface,
@@ -820,17 +799,9 @@ impl CompositorFrame {
             if !resources.insert(resource.id) {
                 return Err(InvalidFrameSinkMsg::DuplicateResource);
             }
-            let fits = match resource.shared_image {
-                // Its size is what the quads sample in.
-                Some(_) => {
-                    resource.pixels.is_empty()
-                        && resource.size.width <= MAX_TEXTURE_SIZE
-                        && resource.size.height <= MAX_TEXTURE_SIZE
-                }
-                None => pixels_fit(resource.size, resource.pixels.len()),
-            };
-            if !fits {
-                return Err(InvalidFrameSinkMsg::ResourcePixels);
+            // Its size is what the quads sample in.
+            if resource.size.width > MAX_TEXTURE_SIZE || resource.size.height > MAX_TEXTURE_SIZE {
+                return Err(InvalidFrameSinkMsg::ResourceSize);
             }
         }
         // The passes before the one being looked at: what its quads may
@@ -1382,18 +1353,12 @@ mod tests {
         }
     }
 
-    fn resource(
-        id: u64,
-        size: Size,
-        bytes: usize,
-        shared_image: Option<u64>,
-    ) -> TransferableResource {
+    fn resource(id: u64, size: Size, mailbox: u64) -> TransferableResource {
         TransferableResource {
             id: ResourceId(id),
             size,
             format: ResourceFormat::Rgba8Premul,
-            pixels: BigBuffer::from(vec![0; bytes]),
-            shared_image: shared_image.map(|m| SharedImage::from_mailbox(Mailbox(m))),
+            shared_image: SharedImage::from_mailbox(Mailbox(mailbox)),
         }
     }
 
@@ -1415,9 +1380,9 @@ mod tests {
         }
     }
 
-    /// What a page's compositor sends: tiles of shared images and of
-    /// pixels, a solid one, and a clipped layer with no tile drawn (its
-    /// state is there all the same).
+    /// What a page's compositor sends: tiles of shared images, a solid
+    /// one, and a clipped layer with no tile drawn (its state is there all
+    /// the same).
     fn page() -> CompositorFrame {
         CompositorFrame {
             metadata: CompositorFrameMetadata {
@@ -1427,10 +1392,10 @@ mod tests {
                 ..Default::default()
             },
             resource_list: vec![
-                resource(1, Size::new(2, 2), 0, Some(9)),
-                resource(2, Size::new(2, 2), 16, None),
-                // An empty layer's snapshot.
-                resource(3, Size::new(0, 3), 0, None),
+                resource(1, Size::new(2, 2), 9),
+                resource(2, Size::new(2, 2), 10),
+                // An empty one draws nothing.
+                resource(3, Size::new(0, 3), 11),
             ],
             render_pass_list: vec![pass(
                 3,
@@ -1690,24 +1655,15 @@ mod tests {
         refused(&frame, InvalidFrameSinkMsg::UnknownResource);
 
         let mut frame = page();
-        frame
-            .resource_list
-            .push(resource(2, Size::new(1, 1), 4, None));
+        frame.resource_list.push(resource(2, Size::new(1, 1), 12));
         refused(&frame, InvalidFrameSinkMsg::DuplicateResource);
     }
 
     #[test]
-    fn a_resources_pixels_are_those_of_its_size() {
-        let wide = (MAX_TEXTURE_SIZE as usize + 1) * 4;
+    fn a_resource_is_at_most_a_textures_size() {
         for bad in [
-            resource(2, Size::new(2, 2), 15, None),
-            resource(2, Size::new(2, 2), 17, None),
-            resource(2, Size::new(MAX_TEXTURE_SIZE + 1, 1), wide, None),
-            resource(2, Size::new(1, MAX_TEXTURE_SIZE + 1), wide, None),
-            // A shared image's are on the GPU: none come with it.
-            resource(1, Size::new(2, 2), 16, Some(9)),
-            resource(1, Size::new(MAX_TEXTURE_SIZE + 1, 1), 0, Some(9)),
-            resource(1, Size::new(1, MAX_TEXTURE_SIZE + 1), 0, Some(9)),
+            resource(1, Size::new(MAX_TEXTURE_SIZE + 1, 1), 9),
+            resource(1, Size::new(1, MAX_TEXTURE_SIZE + 1), 9),
         ] {
             let mut frame = page();
             let at = frame
@@ -1716,17 +1672,10 @@ mod tests {
                 .position(|r| r.id == bad.id)
                 .unwrap();
             frame.resource_list[at] = bad;
-            refused(&frame, InvalidFrameSinkMsg::ResourcePixels);
+            refused(&frame, InvalidFrameSinkMsg::ResourceSize);
         }
         let mut frame = page();
-        frame.resource_list[1] = resource(
-            2,
-            Size::new(MAX_TEXTURE_SIZE, 1),
-            MAX_TEXTURE_SIZE as usize * 4,
-            None,
-        );
-        frame.resource_list[0] =
-            resource(1, Size::new(MAX_TEXTURE_SIZE, MAX_TEXTURE_SIZE), 0, Some(9));
+        frame.resource_list[0] = resource(1, Size::new(MAX_TEXTURE_SIZE, MAX_TEXTURE_SIZE), 9);
         assert_eq!(frame.check(false), Ok(()));
     }
 

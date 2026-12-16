@@ -452,8 +452,6 @@ STATICS_ALLOWED = {
     ("crates/dom_js/src/templates.rs", "OVERLOADS"): "derived from the static declaration table",
     ("crates/dom_wasm/src/lib.rs", "STATE"):
         "thread-local: the DOM of each renderer's main thread's wasm engine, which installs it (a store's data must be `Send`)",
-    ("crates/compositor/src/layer_tree_host_impl.rs", "TILE_PIXELS"):
-        "thread-local: the buffer each thread that rasters tiles draws into",
     ("crates/bindings/src/gc_platform.rs", "DEFERRED"):
         "thread-local: background GC jobs held during CppHeap::InitializeMarking on an isolate's thread until "
         "CppHeap::StartMarking flushes them",
@@ -539,7 +537,7 @@ PROTOCOL_LEGACY_UNBOUNDED = {
     "crates/protocol/src/input.rs": 4,
     "crates/protocol/src/network.rs": 29,
     "crates/protocol/src/renderer.rs": 86,
-    "crates/protocol/src/viz.rs": 13,
+    "crates/protocol/src/viz.rs": 12,
     "crates/protocol/src/webdriver.rs": 26,
 }
 

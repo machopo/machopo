@@ -1205,8 +1205,9 @@ pub struct BlockedPopup {
 pub const MAX_TITLE_CHARS: usize = protocol::MAX_TITLE_UTF16_UNITS;
 
 impl WebContents {
-    /// `gpu` is where the renderer puts its tiles on the GPU Viz draws
-    /// with; with `None` they go to Viz as pixels, which it uploads.
+    /// `gpu` is the GPU Viz draws with, the renderer's tiles' shared
+    /// images on it: the renderer is told when it is lost (with `None`,
+    /// never).
     ///
     /// Creates a tab in a new, independent [`BrowsingInstanceId`].
     #[expect(

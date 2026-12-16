@@ -280,7 +280,7 @@ impl DisplayCore {
             .resource_list
             .iter()
             .filter_map(|resource| {
-                let mailbox = resource.shared_image.as_ref()?.mailbox;
+                let mailbox = resource.shared_image.mailbox;
                 let (image, _) = self.shared_images.get(&(sink, mailbox))?;
                 Some((resource.id, image.clone()))
             })
@@ -1169,8 +1169,7 @@ mod tests {
                 id,
                 size: PIXEL,
                 format: ResourceFormat::Rgba8Premul,
-                pixels: protocol::BigBuffer::from([]),
-                shared_image: Some(SharedImage::from_mailbox(Mailbox(mailbox))),
+                shared_image: SharedImage::from_mailbox(Mailbox(mailbox)),
             });
             frame.render_pass_list[0].quad_list.push(DrawQuad {
                 rect: RectF::new(0.0, 0.0, 1.0, 1.0),

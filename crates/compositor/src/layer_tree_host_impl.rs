@@ -154,15 +154,15 @@ impl TilesPrepared {
 /// or nothing at all, keeps no pixels, here or in Viz.
 #[derive(Clone)]
 enum TileDrawInfo {
-    /// With the shared image it names, if the compositor made one by a
-    /// message: held while the tile is, and destroyed with its last holder.
+    /// With the shared image it names: held while the tile is, and
+    /// destroyed with its last holder.
     Resource(
         TransferableResource,
         #[expect(
             dead_code,
             reason = "held for its drop, which destroys the shared image"
         )]
-        Option<crate::ClientSharedImage>,
+        crate::ClientSharedImage,
     ),
     /// Drawn as a `SolidColor` quad; not at all if transparent.
     SolidColor(Color),
@@ -585,23 +585,13 @@ struct RasterJob {
     expect: Option<Color>,
 }
 
-thread_local! {
-    /// What each thread that rasters tiles draws them into, tile after tile:
-    /// a tile's pixels go to the GPU from here, or are copied out to be
-    /// kept, so drawing a tile allocates nothing more (cc's raster buffers
-    /// are reused too, by its `ResourcePool`).
-    static TILE_PIXELS: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::default();
-}
-
-/// What a tile came out as: of one color, or its pixels, put on the GPU
-/// (then not kept) if there is one, by the thread that rastered it.
+/// What a tile came out as: of one color, or its pixels, made a shared
+/// image (and not kept) by the thread that rastered it.
 enum Rastered {
     Solid(Color, raster::CpuOnly),
     Pixels {
         size: Size,
-        pixels: protocol::BigBuffer,
-        shared_image: Option<protocol::viz::SharedImage>,
-        image: Option<crate::ClientSharedImage>,
+        image: crate::ClientSharedImage,
         cpu_only: raster::CpuOnly,
     },
     /// Not rastered: the channel to Viz is over (the renderer is ending),
@@ -881,9 +871,7 @@ impl LayerTreeHostImpl {
     /// Viz holds the buffer that went with the shared image `mailbox` no
     /// more.
     pub(crate) fn shared_image_pixels_returned(&self, mailbox: protocol::viz::Mailbox) {
-        if let Some(images) = &self.settings.shared_images {
-            images.pixels_returned(mailbox);
-        }
+        self.settings.shared_images.pixels_returned(mailbox);
     }
 
     pub(crate) fn did_lose_layer_tree_frame_sink(&mut self) {
@@ -1581,68 +1569,44 @@ impl LayerTreeHostImpl {
         // Done with each tile where it was rastered: its pixels go to the
         // GPU, or into what is kept, right away, not all of a frame's at
         // once on this thread.
-        let images = self.settings.shared_images.as_ref();
+        let images = &self.settings.shared_images;
         let raster = |job: &RasterJob| {
             // Into a buffer of the pool, which goes to Viz as it is: the
             // pixels aren't copied here.
-            if let Some(images) = images {
-                let size = raster::playback_size(&job.params);
-                let len = size
-                    .checked_byte_size()
-                    .expect("a tile's pixels fit a usize");
-                debug_assert!(
-                    len <= protocol::viz::MAX_SHARED_IMAGE_BYTES,
-                    "a tile Viz takes from a renderer process"
-                );
-                // From a process apart from Viz's, waits for a region
-                // while none is free.
-                let Some(mut buffer) = images.take_buffer(len) else {
-                    return Rastered::Gone;
-                };
-                let raster::Played { cpu_only, .. } = raster::playback_into_slice(
-                    &job.list,
-                    &job.ops,
-                    &job.params,
-                    cache,
-                    buffer.pixels_mut(),
-                );
-                let scan = trace_event::trace_event!("TileManager::ScanTile");
-                let solid = TileDrawInfo::solid_color(buffer.pixels());
-                drop(scan);
-                if let Some(color) = solid {
-                    images.recycle(buffer);
-                    return Rastered::Solid(color, cpu_only);
-                }
-                let _upload = trace_event::trace_event!("TileManager::UploadTile");
-                let image = images.create(size, buffer);
-                return Rastered::Pixels {
-                    size,
-                    pixels: protocol::BigBuffer::new(),
-                    shared_image: Some(protocol::viz::SharedImage::from_mailbox(image.mailbox())),
-                    image: Some(image),
-                    cpu_only,
-                };
+            let size = raster::playback_size(&job.params);
+            let len = size
+                .checked_byte_size()
+                .expect("a tile's pixels fit a usize");
+            debug_assert!(
+                len <= protocol::viz::MAX_SHARED_IMAGE_BYTES,
+                "a tile Viz takes from a renderer process"
+            );
+            // From a process apart from Viz's, waits for a region while
+            // none is free.
+            let Some(mut buffer) = images.take_buffer(len) else {
+                return Rastered::Gone;
+            };
+            let raster::Played { cpu_only, .. } = raster::playback_into_slice(
+                &job.list,
+                &job.ops,
+                &job.params,
+                cache,
+                buffer.pixels_mut(),
+            );
+            let scan = trace_event::trace_event!("TileManager::ScanTile");
+            let solid = TileDrawInfo::solid_color(buffer.pixels());
+            drop(scan);
+            if let Some(color) = solid {
+                images.recycle(buffer);
+                return Rastered::Solid(color, cpu_only);
             }
-            TILE_PIXELS.with_borrow_mut(|buffer| {
-                let raster::Played { size, cpu_only } =
-                    raster::playback_into(&job.list, &job.ops, &job.params, cache, buffer);
-                let drawn = &buffer[..];
-                let scan = trace_event::trace_event!("TileManager::ScanTile");
-                let solid = TileDrawInfo::solid_color(drawn);
-                drop(scan);
-                if let Some(color) = solid {
-                    return Rastered::Solid(color, cpu_only);
-                }
-                // With no shared images (no GPU), the pixels are kept,
-                // copied out of the buffer, and go with the frame.
-                Rastered::Pixels {
-                    size,
-                    pixels: protocol::BigBuffer::copy_from_slice(drawn),
-                    shared_image: None,
-                    image: None,
-                    cpu_only,
-                }
-            })
+            let _upload = trace_event::trace_event!("TileManager::UploadTile");
+            let image = images.create(size, buffer);
+            Rastered::Pixels {
+                size,
+                image,
+                cpu_only,
+            }
         };
         let rastered: Vec<Rastered> = match (jobs.len() > 1)
             .then(|| self.raster_pool.get_or_init())
@@ -1690,7 +1654,7 @@ impl LayerTreeHostImpl {
                 .get_mut(&job.tile)
                 .expect("a tile rastered is there");
             prepared.rastered = prepared.rastered.saturating_add(1);
-            let (size, pixels, shared_image, image) = match result {
+            let (size, image) = match result {
                 Rastered::Solid(color, cpu_only) => {
                     prepared.solid = prepared.solid.saturating_add(1);
                     prepared.count(cpu_only);
@@ -1699,13 +1663,11 @@ impl LayerTreeHostImpl {
                 }
                 Rastered::Pixels {
                     size,
-                    pixels,
-                    shared_image,
                     image,
                     cpu_only,
                 } => {
                     prepared.count(cpu_only);
-                    (size, pixels, shared_image, image)
+                    (size, image)
                 }
                 Rastered::Gone => continue,
             };
@@ -1716,8 +1678,7 @@ impl LayerTreeHostImpl {
                     id,
                     size,
                     format: ResourceFormat::Rgba8Premul,
-                    pixels,
-                    shared_image,
+                    shared_image: protocol::viz::SharedImage::from_mailbox(image.mailbox()),
                 },
                 image,
             ));
@@ -3610,7 +3571,7 @@ mod tests {
     #[test]
     fn a_commit_lets_the_tiles_it_doesnt_keep_go_before_it_rasters() {
         let gpu = FakeGpu::default();
-        let (mut host, _frames) = host_with(Some(gpu.images.clone()));
+        let (mut host, _frames) = host_with(gpu.images.clone());
         let layer = |invalidation: Option<Vec<RectF>>| {
             let mut list = DisplayItemList::new();
             dots(&mut list, 250.0, 640.0);
@@ -3745,7 +3706,7 @@ mod tests {
         LayerTreeHost<SingleThreadProxy>,
         Arc<Mutex<Vec<CompositorFrame>>>,
     ) {
-        host_with(None)
+        host_with(LayerTreeSettings::default().shared_images)
     }
 
     /// Where `quad` of `pass` is drawn, in the target's pixels: its rect
@@ -3760,7 +3721,7 @@ mod tests {
     }
 
     fn host_with(
-        gpu: Option<Arc<crate::SharedImages>>,
+        gpu: Arc<crate::SharedImages>,
     ) -> (
         LayerTreeHost<SingleThreadProxy>,
         Arc<Mutex<Vec<CompositorFrame>>>,
@@ -3769,7 +3730,7 @@ mod tests {
     }
 
     fn host_with_threads(
-        gpu: Option<Arc<crate::SharedImages>>,
+        gpu: Arc<crate::SharedImages>,
         num_raster_threads: usize,
     ) -> (
         LayerTreeHost<SingleThreadProxy>,
@@ -3791,7 +3752,8 @@ mod tests {
 
     #[test]
     fn tiles_cover_visible_layer() {
-        let (mut host, frames) = host();
+        let gpu = FakeGpu::default();
+        let (mut host, frames) = host_with(gpu.images.clone());
         let mut list = DisplayItemList::new();
         list.push_op(PaintOp::DrawRect {
             rect: RectF::new(0.0, 0.0, 50.0, 50.0),
@@ -3836,7 +3798,10 @@ mod tests {
             .find(|r| r.id == resource_id)
             .unwrap();
         // Top-left tile: red rect (0..100 physical) covers it entirely.
-        assert_eq!(&res.pixels[0..4], &[255, 0, 0, 255]);
+        assert_eq!(
+            &gpu.pixels(res.shared_image.mailbox)[0..4],
+            &[255, 0, 0, 255]
+        );
     }
 
     #[test]
@@ -4056,7 +4021,8 @@ mod tests {
         // What was prepared, and what each quad drew: its color, or its
         // tile's pixels.
         let run = |layer: PictureLayer| {
-            let (mut host, frames) = host();
+            let gpu = FakeGpu::default();
+            let (mut host, frames) = host_with(gpu.images.clone());
             host.set_viewport_rect_and_scale(Size::new(186, 186), 1.5, LocalSurfaceId::default());
             draw(&mut host, layer);
             let prepared = host.host_impl().tiles_prepared();
@@ -4070,13 +4036,14 @@ mod tests {
                 .map(|quad| {
                     let what = match quad.material {
                         Material::SolidColor { color } => Ok(color),
-                        Material::Texture { resource_id, .. } => Err(frame
-                            .resource_list
-                            .iter()
-                            .find(|r| r.id == resource_id)
-                            .unwrap()
-                            .pixels
-                            .to_vec()),
+                        Material::Texture { resource_id, .. } => {
+                            let resource = frame
+                                .resource_list
+                                .iter()
+                                .find(|r| r.id == resource_id)
+                                .unwrap();
+                            Err(gpu.pixels(resource.shared_image.mailbox).to_vec())
+                        }
                         other => panic!("{other:?}"),
                     };
                     (quad.rect.x, quad.rect.y, what)
@@ -4169,7 +4136,8 @@ mod tests {
         list.finalize();
         let list = Arc::new(list);
         let run = |threads| {
-            let (mut host, frames) = host_with_threads(None, threads);
+            let gpu = FakeGpu::default();
+            let (mut host, frames) = host_with_threads(gpu.images.clone(), threads);
             host.set_viewport_rect_and_scale(Size::new(312, 312), 1.0, LocalSurfaceId::default());
             draw(
                 &mut host,
@@ -4215,7 +4183,7 @@ mod tests {
             let resources: Vec<(protocol::viz::ResourceId, Vec<u8>)> = frame
                 .resource_list
                 .iter()
-                .map(|r| (r.id, r.pixels.to_vec()))
+                .map(|r| (r.id, gpu.pixels(r.shared_image.mailbox).to_vec()))
                 .collect();
             (prepared, pooled, quads, resources)
         };
@@ -4725,11 +4693,11 @@ mod tests {
         LayerTreeHost<SingleThreadProxy>,
         Arc<Mutex<Vec<CompositorFrame>>>,
     ) {
-        tall_layer_with(None)
+        tall_layer_with(LayerTreeSettings::default().shared_images)
     }
 
     fn tall_layer_with(
-        gpu: Option<Arc<crate::SharedImages>>,
+        gpu: Arc<crate::SharedImages>,
     ) -> (
         LayerTreeHost<SingleThreadProxy>,
         Arc<Mutex<Vec<CompositorFrame>>>,
@@ -5082,7 +5050,7 @@ mod tests {
         let mut host = LayerTreeHost::new_single_threaded(
             LayerTreeSettings {
                 default_tile_size: 64,
-                shared_images: Some(images.clone()),
+                shared_images: images.clone(),
                 ..Default::default()
             },
             Box::new(move |_id: LocalSurfaceId, f: CompositorFrame| sink.lock().unwrap().push(f)),
@@ -5120,7 +5088,7 @@ mod tests {
             },
             |_| Err(protocol::viz::NoRegion::Gone),
         );
-        let (mut host, frames) = tall_layer_with(Some(images.clone()));
+        let (mut host, frames) = tall_layer_with(images.clone());
         host.composite();
         assert!(sent.lock().unwrap().is_empty());
         assert_eq!(images.buffers_made(), 0);
@@ -5148,10 +5116,9 @@ mod tests {
     }
 
     /// A tile's pixels are copied nowhere on their way to Viz: it is drawn
-    /// straight into a buffer of the shared images' pool, not into the
-    /// thread's own buffer and then copied, and that buffer is what the
-    /// message carries. The frame names the tile's mailbox and has no
-    /// pixels. Buffers Viz has handed back are drawn into again.
+    /// straight into a buffer of the shared images' pool, and that buffer
+    /// is what the message carries. The frame names the tile's mailbox.
+    /// Buffers Viz has handed back are drawn into again.
     #[test]
     fn a_tiles_pixels_go_to_viz_uncopied() {
         let (mut host, frames, images, sent) = tall_layer_sending();
@@ -5161,7 +5128,6 @@ mod tests {
         assert!(first.len() > 1);
         // One buffer made for each, and nothing drawn anywhere else.
         assert_eq!(images.buffers_made(), first.len());
-        super::TILE_PIXELS.with_borrow(|buffer| assert_eq!(buffer.capacity(), 0));
         for (_, pixels) in &first {
             // The top left pixel of every tile is the blue fill.
             assert_eq!(pixels[..4], [0, 0, 255, 255]);
@@ -5171,12 +5137,7 @@ mod tests {
             let resources = &frames[0].resource_list;
             assert_eq!(resources.len(), 4);
             for resource in resources {
-                assert!(resource.pixels.is_empty(), "{resource:?}");
-                let mailbox = resource
-                    .shared_image
-                    .as_ref()
-                    .expect("a shared image")
-                    .mailbox;
+                let mailbox = resource.shared_image.mailbox;
                 let (_, pixels) = first
                     .iter()
                     .find(|(made, _)| *made == mailbox)
@@ -5208,7 +5169,6 @@ mod tests {
             "a buffer handed back is used again"
         );
         assert!(images.buffers_made() - made < second.len());
-        super::TILE_PIXELS.with_borrow(|buffer| assert_eq!(buffer.capacity(), 0));
     }
 
     /// A tile that comes out one color goes to Viz as no shared image, and
@@ -5224,7 +5184,7 @@ mod tests {
         let mut host = LayerTreeHost::new_single_threaded(
             LayerTreeSettings {
                 default_tile_size: 64,
-                shared_images: Some(images.clone()),
+                shared_images: images.clone(),
                 ..Default::default()
             },
             Box::new(|_: LocalSurfaceId, _: CompositorFrame| {}),
@@ -5296,7 +5256,7 @@ mod tests {
     #[test]
     fn losing_the_gpu_rasters_again_the_tiles_that_were_on_it() {
         let gpu = FakeGpu::default();
-        let (mut host, frames) = host_with(Some(gpu.images.clone()));
+        let (mut host, frames) = host_with(gpu.images.clone());
         // Two by two tiles of 64, 62 apart: all red, the one at 63,0
         // dotted.
         let mut list = DisplayItemList::new();
