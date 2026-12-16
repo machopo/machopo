@@ -1,7 +1,7 @@
 # RFC 0220：WebSocket 收訊息串流與背壓（B3）
 
 - 開始日期：2026-12-16
-- 狀態：👍 已接受：2026-12-16
+- 狀態：🚧 已排程：2026-12-16
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 B3（`roadmap.md` 的「軌道 B：大的資料怎麼走」）。依賴 K2（[RFC 0205](../0205-boundary-stress-suite/README.md)），沿用 [RFC 0217](../0217-data-pipe-ring/README.md) 的共用記憶體 ring `ipc::data_pipe`，並相容 A4（[RFC 0218](../0218-bad-message-guards-and-interleaving/README.md)）的每執行緒 `RetiredSet`／`AckEpoch` 退役屏障。
 - 細節：[`details.md`](details.md)（現況盤點、`tungstenite 0.30.0` 限制、RFC 6455 串流狀態機、帶內 framing 與會合時序、256 MiB 配額推導、選項比較與三家瀏覽器對照）
 
@@ -23,7 +23,7 @@
 今天的情況（詳見 `details.md` 與 [RFC 0203 `details.md`](../0203-process-boundary-roadmap/details.md)）：
 
 - **Browser 記憶體隨網路輸入無界膨脹（違反 RFC 0203 規則 3 與規則 6）**：
-  - `crates/net/src/websocket.rs` 呼叫 `tokio-tungstenite` 的 `WebSocketStream::next()`，底層 `tungstenite 0.30.0` 的 `FrameCodec::read_frame()` 收到 frame 標頭後立即 `reserve(frame_len)`（最高 64 MiB）並收齊整張 frame，再由 `WebSocketContext` 緩衝整則 `IncompleteMessage`；既有 2 MiB 配額只能節流「組完之後的 `MessageChunk` 發送」，完全擋不住組裝過程本身。
+  - 原本 `crates/net/src/websocket.rs` 呼叫 `tokio-tungstenite` 的 `WebSocketStream::next()`，底層 `tungstenite 0.30.0` 的 `FrameCodec::read_frame()` 收到 frame 標頭後立即 `reserve(frame_len)`（最高 64 MiB）並收齊整張 frame，再由 `WebSocketContext` 緩衝整則 `IncompleteMessage`；既有 2 MiB 配額只能節流「組完之後的 `MessageChunk` 發送」，完全擋不住組裝過程本身。
   - 實測 20 條連線各送 60 MiB 訊息時：
     - 少送最後 1 byte 停住（`websocket-messages-stalled`）：machopo Browser RSS 由 `143 → 1,398 MiB`（`+1,255 MiB`），Chromium Browser／Network Service 為 `+0 MiB`。
     - 完整送出但頁面主執行緒忙碌（`websocket-messages-unread`）：machopo Browser RSS 由 `138 → 1,399 MiB`（`+1,261 MiB`），Chromium Browser／Network Service 為 `+0 MiB`（伺服器送出 44 MiB 即被 TCP 背壓擋住）。
@@ -74,7 +74,7 @@
 ### 和其他 RFC 的先後與並行隔離
 
 - **與 B2（[RFC 0219](../0219-renderer-to-browser-content/README.md)）並行零邏輯衝突**：
-  - B2 動的是 `crates/ipc`、上行 `ResourceRequest`／`BlobUrlData`、`renderer/src/{loader,blob}.rs`、`net` 的 `UploadBody`／`BlobUrlRegistry` 與 `blob_storage`；本份只動 WebSocket 垂直切面（`net/src/websocket.rs`、`browser/src/websocket.rs`、`protocol/src/websocket.rs`、`renderer/src/websocket.rs`、`dom_api/src/websocket.rs`、`dom/src/websocket.rs`、`tests/boundary/websocket-*`）。
+  - B2 動的是 `crates/ipc`、上行 `ResourceRequest`／`BlobUrlData`、`renderer/src/{loader,blob}.rs`、`net` 的 `UploadBody`／`BlobUrlRegistry` 與 `blob_storage`；本份只動 WebSocket 垂直切面（`net/src/websocket/`、`browser/src/websocket.rs`、`protocol/src/websocket.rs`、`renderer/src/websocket.rs`、`dom_api/src/websocket.rs`、`dom/src/websocket.rs`、`tests/boundary/websocket-*`）。
   - 唯一共用機械合併檔為 `scripts/sanity.py`（不同 key）、`crates/protocol/MESSAGES.md`（工具重跑）、`scripts/bench/ipc/ipc.py`（不同案例）、`docs/limitations.md` 與 `crates/browser/src/render_process_host.rs`（不同 `match` 分支）。
 - **接續 A4（[RFC 0218](../0218-bad-message-guards-and-interleaving/README.md)）**：A4 已於 2026-12-16 合併回 `main`，本份直接保留並沿用其每執行緒 `RetiredSet`、`AckEpoch`、`WorkerDone` 與 `BoundedUrl` 防護。
 - **與 B4／B5／B6 的介面約定**：透過決定 5 確立的 `256 MiB` 控制通道邏輯預算表，後續三份各自在配額內實作即可，無須互相回頭調整。
@@ -98,15 +98,15 @@
 
 ### 1. `net` 端純 safe Rust 串流 RFC 6455 codec 與最小 HTTP/1.1 `101` 握手
 
-- **模組切分**：於 `crates/net/src/websocket.rs`（必要時拆為子模組 `codec.rs`）實作：
-  1. **最小 async HTTP/1.1 `101` 握手**：直接於既有 `MaybeTlsStream<TcpStream>` 上寫出 `GET <path> HTTP/1.1` Upgrade 請求（沿用既有的 `Sec-Fetch-*`、`Cookie`、`Origin`、`Sec-WebSocket-Protocol`、per-`(host, port)` `host_handshake_lock`、Fetch §2.9 bad port 與 Mixed Content 檢查，並重用 `tungstenite::handshake::client::generate_key` 與 `tungstenite::handshake::derive_accept_key` 驗證 `Sec-WebSocket-Accept`）。回應標頭以 `httparse` 讀取（總標頭上限 64 KiB），保留既有 `validate_handshake_response`、非 `101` `Set-Cookie` 寫回與拒跟 `3xx` 邏輯，並**完整保留 `101` `\r\n\r\n` 之後已預讀的 `tail` 位元組**直接餵入串流解碼器，杜絕 `WebSocketStream::into_inner()` 遺失 `tail` 的問題。
+- **模組切分**：保留 `crates/net/src/websocket.rs`（連線生命週期、TLS、Cookie、握手鎖與主迴圈）並抽出子模組 `crates/net/src/websocket/codec.rs`（握手讀寫、串流 frame 讀寫與增量 UTF-8 驗證）：
+  1. **最小 async HTTP/1.1 `101` 握手**：直接於既有 `MaybeTlsStream<TcpStream>` 上寫出 `GET <path> HTTP/1.1` Upgrade 請求（沿用既有的 `Sec-Fetch-*`、`Cookie`、`Origin`、`Sec-WebSocket-Protocol`、per-`(host, port)` `host_handshake_lock`、Fetch §2.9 bad port 與 Mixed Content 檢查，並重用 `tungstenite::handshake::client::generate_key` 與 `tungstenite::handshake::derive_accept_key` 驗證 `Sec-WebSocket-Accept`）。回應標頭以純 safe Rust 解析（總上限 64 KiB、最多 256 個標頭，填入既有 `http::HeaderMap`，不新增 `Cargo.toml` 依賴），保留既有 `validate_handshake_response`、非 `101` `Set-Cookie` 寫回與拒跟 `3xx` 邏輯，並**完整保留 `101` `\r\n\r\n` 之後已預讀的 `tail` 位元組**直接交給串流解碼器，杜絕 `WebSocketStream::into_inner()` 遺失 `tail` 的問題。
   2. **串流 frame 讀取器（固定 64 KiB 緩衝）**：
      - 單一固定大小 64 KiB 讀緩衝區，絕不依 wire 上的 `payload_len` 呼叫 `Vec::reserve`。
      - 驗證 RFC 6455 §5 協定規則：拒絕伺服器端 masked frame（`1002`）、拒絕非零 `RSV1..3`（無擴充時 `1002`）、拒絕未知 opcode（`1002`）、拒絕控制 frame 分片或長度 > 125（`1002`）、拒絕未在分片中的 `Continuation` 或分片中穿插新 `Text`/`Binary`（`1002`）、拒絕非最小長度編碼與 `payload_len` 最高位元為 1（`1002`）。
      - **控制 frame 交錯處理**：分片資料訊息中途收到的 `Ping`（立即於寫端排隊回送 `Pong`，最多保留最近一筆未送出 `Ping` payload 以免惡意 `Ping` 洪峰堆疊緩衝）、`Pong`（忽略）、`Close`（依 RFC 6455 §5.5.1 驗證 0 或 `>= 2` bytes、合法 close code 與完整 UTF-8 reason，回送對等 `Close` 並通知 `Closing` → 關閉 pipe `Producer` → 通知 `Closed`）。
      - **增量 UTF-8 驗證（RFC 6455 §8.1 失敗即停）**：針對 `Text` 訊息維護最多 3 bytes 的 `utf8_tail`，每吐出一段切片立即以 `std::str::from_utf8` 檢驗；遇非法位元組（含 surrogate、overlong 或結束時殘留不完整序列）立刻送出 `Close(1007)` 並以失敗結束，無須等到整則訊息收完。
      - **大 frame 串流切片與背壓**：任何資料 frame 均依 64 KiB 讀緩衝邊界逐片寫入 `ipc::data_pipe::Producer::write_all().await`；pipe 滿時自動暫停呼叫 `socket.read()`，由作業系統 TCP 視窗自然對伺服器施壓。
-  3. **上行 frame 寫入器**：維持既有 `SendChunk` 串流分片寫入邏輯，自動加上 4-byte 隨機遮罩（`getrandom`），並保留 `SendAck` 2 MiB 視窗與 `Close` 優雅關閉順序。
+  3. **上行 frame 寫入器**：維持既有 `SendChunk` 串流分片寫入邏輯，以 `net` 既有 `rustls::crypto::aws_lc_rs` CSPRNG 產生 4-byte 隨機遮罩，並保留 `SendAck` 2 MiB 視窗與 `Close` 優雅關閉順序。
 - **既有 `tokio-tungstenite` 處置**：保留於 `Cargo.lock` 與 dev-dependencies（供既有的整合測試伺服器使用），正式生產路徑不再經過 `tokio-tungstenite` 的資料 frame 層。
 
 ### 2. 下行 `ipc::data_pipe` 帶內 4-byte 記錄格式與生命週期會合
@@ -206,7 +206,7 @@
 - **第 0 階段：效能基線（量過再改）**
   - 於 `scripts/bench/ipc/ipc.py` 新增 `websocket-receive`（1 MiB × 100）與 `websocket-small-messages`（1,000 × 64 B），在改動程式碼前實測 machopo 與 Chrome 並記錄基線於 `progress.md`。
 - **第 1 階段：`net` 端純 safe Rust 串流 RFC 6455 codec 與最小 HTTP/1.1 `101` 握手**
-  - 替換 `crates/net/src/websocket.rs` 握手後資料層為串流解碼／編碼器（固定 64 KiB 讀緩衝、交錯控制 frame、增量 UTF-8 驗證、最小 `101` 握手保留 `tail`），對外事件介面先維持轉接或直接準備串流出口，補齊 codec 單元測試與 mutation test。
+  - 將 `net` 的 WebSocket 模組拆出子模組 `crates/net/src/websocket/codec.rs`（主模組留於 `crates/net/src/websocket.rs`），替換握手後資料層為串流解碼／編碼器（固定 64 KiB 讀緩衝、交錯控制 frame、增量 UTF-8 驗證、最小 `101` 握手保留 `tail`），對外事件出口先沿用既有 `MessageChunk` 維持跨 crate 相容，補齊 codec 單元測試與 mutation test。
 - **第 2 階段：`protocol` 清光 `legacy_unbounded`（8 → 0）與端對端 `ipc::data_pipe` 串流接線**
   - 更新 `crates/protocol/src/websocket.rs`（移除 `MessageChunk`／`AddReceiveQuota`、`Opened` 攜帶 `Consumer`、其餘 7 處改有界型別），清掉 `sanity.py` 白名單並更新 `MESSAGES.md`。
   - 接通 `net` → `browser`（含 `RING_LIMIT` 拒絕保護）→ `renderer`（帶內 4-byte 解碼、EOF／`Closed` 會合、1 GiB 上限、單一合併任務、每輪 `256 KiB`／`64` 則與雙水位線）→ `dom_api`（零 IPC `MessageDelivered`）。
@@ -277,12 +277,27 @@
    - 不選什麼：留下 7 處 `legacy_unbounded` 之後再回頭改，或略過基準與熱路徑驗證直接動工。
    - 為什麼：遵循 RFC 0203「量過再改」原則，且一次收斂同一模組所有技術債成本最低。
 
+第 1 階段細部決定（均於 **2026-12-16** 確認）：
+
+7. **（1-1A，2026-12-16）拆出子模組 `crates/net/src/websocket/codec.rs`（主模組維持 `crates/net/src/websocket.rs`），第 1 階段暫保留 `MessageChunk` 出口**：
+   - 選了什麼：將連線生命週期留於 `crates/net/src/websocket.rs`、純 safe Rust 握手與串流 frame 編解碼抽至 `crates/net/src/websocket/codec.rs`（採 Rust 2024 無 `mod.rs` 佈局，保持既有路徑不變）；第 1 階段先將 `run_connection` 換接新 `codec.rs` 並以既有 `MessageChunk`（≤ 64 KiB 切片）輸出，待第 2 階段改接 `ipc::data_pipe`。
+   - 不選什麼：寫成單一超過 2,200 行的大檔，或將第 1、2 階段合併一次大改。
+   - 為什麼：第 1 階段變更完全隔離於 `crates/net`，能立即跑既有全套 WebSocket 整合測試與針對 `codec.rs` 的 mutation test，且 `net` 端已先消除整包 60 MiB 緩衝。
+8. **（1-2A，2026-12-16）`101` 回應採純 safe Rust 解析、4-byte 遮罩亂數複用 `aws-lc-rs` CSPRNG（零改動 `Cargo.toml`／`Cargo.lock`）**：
+   - 選了什麼：於 `codec.rs` 以純 safe Rust 讀至 `\r\n\r\n`（上限 64 KiB、最多 256 標頭、保留 `tail`）填入既有 `http::HeaderMap` 並複用 `validate_handshake_response()`；上行 client masking key 直接呼叫 `rustls::crypto::aws_lc_rs::default_provider().secure_random.fill(&mut mask)`（靜態快取 provider）。
+   - 不選什麼：於根 `Cargo.toml` 與 `crates/net/Cargo.toml` 新增 `httparse` 與 `getrandom` 直接依賴。
+   - 為什麼：零新增依賴邊、與 Chromium BoringSSL `RAND_bytes` 等價，且解析器小巧透明易做 100% 突變覆蓋。
+9. **（1-3A，2026-12-16）連續空中間分片上限 `1,024` 次 ＋ 單槽 `pending_pong`（≤ 125 B）**：
+   - 選了什麼：對連續 0-byte 且 `fin = false` 的未結束資料分片設上限 `1,024` 次（收到非空 payload 或 `fin = true` 歸零，超限送 `Close(1002)` 失敗關閉）；收到 `Ping` 僅覆寫單一槽位 `pending_pong: Option<Vec<u8>>`（≤ 125 B，符合 RFC 6455 §5.5.2）立即排程回覆，不建無界 `Pong` 佇列。
+   - 不選什麼：不限連續空續片或為每筆 `Ping` 排隊回覆。
+   - 為什麼：防範低頻寬空續片空轉與 `Ping` 洪峰撐爆 Browser 記憶體，且不影響任何正常頁面或 WPT。
+
 ## 待決定
 
 以下微調數值將於實作階段依實測決定（不影響架構與已確認決定）：
 
 - **`data_pipe` ring 容量是否由 `128 KiB` 調為 `256 KiB`**，以及 **renderer 單輪排空上限是否由 `256 KiB` 調為 `512 KiB`**：於第 3 階段以 `bench.py ipc` 對照第 0 階段基線，若 `websocket-receive` 或 `websocket-small-messages` 在 95% 信賴區間顯著退化即微調。
-- **各實作階段的細部型別與模組切分**（例如 `net/src/websocket.rs` 是否拆成 `websocket/mod.rs` ＋ `websocket/codec.rs`、`Open.protocols` 封裝細部 helper）：於進入各階段前逐段確認。
+- **第 2、3 階段的細部型別與測試情境細節**（例如 `Open.protocols` 封裝 helper、新增壓力情境參數）：於進入各階段前逐段確認。
 
 ## 之後的可能
 

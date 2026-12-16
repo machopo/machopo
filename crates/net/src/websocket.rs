@@ -1,6 +1,6 @@
 //! Client-side RFC 6455 WebSocket transport (Chromium's `//net/websockets/`),
-//! built on `tokio-tungstenite`, `tokio-rustls`, and `rustls-platform-verifier`
-//! using `aws-lc-rs`.
+//! built on a pure safe Rust streaming RFC 6455 codec ([`codec`]),
+//! `tokio-rustls`, and `rustls-platform-verifier` using `aws-lc-rs`.
 //!
 //! Each connection executes on the owning `NetworkContext`'s Tokio runtime:
 //! - enforces Fetch §2.9 bad-port blocking and Mixed Content Level 2 checks,
@@ -12,9 +12,12 @@
 //! - emits `Origin`, `User-Agent`, `Cache-Control`, `Pragma`, and `Sec-Fetch-*`,
 //! - rejects HTTP redirects and validates `Sec-WebSocket-Protocol` and
 //!   unsolicited `Sec-WebSocket-Extensions` strictly on `101`,
-//! - streams outbound chunks as RFC 6455 fragments and enforces inbound
-//!   credit-based flow control of [`WEBSOCKET_FLOW_WINDOW_BYTES`] bytes by
-//!   pausing reads whenever the budget reaches zero.
+//! - streams inbound frames through a fixed 64 KiB read buffer with incremental
+//!   RFC 6455 §8.1 UTF-8 validation and enforces credit-based flow control of
+//!   [`WEBSOCKET_FLOW_WINDOW_BYTES`] bytes by pausing reads whenever the budget
+//!   reaches zero.
+
+mod codec;
 
 use std::collections::HashMap;
 use std::io;
@@ -26,28 +29,23 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::{SinkExt as _, StreamExt as _};
 use protocol::BigBuffer;
 use protocol::network::TrustedParams;
 use protocol::websocket::{
-    MAX_WEBSOCKET_CLOSE_REASON_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, WEBSOCKET_CHUNK_BYTES,
-    WEBSOCKET_FLOW_WINDOW_BYTES, WebSocketClientEvent, WebSocketMessageKind,
-    is_valid_subprotocol_list, is_valid_wire_close_code,
+    WEBSOCKET_CHUNK_BYTES, WEBSOCKET_FLOW_WINDOW_BYTES, WebSocketClientEvent, WebSocketMessageKind,
+    is_valid_subprotocol_list,
 };
 use rustls::pki_types::{CertificateDer, ServerName};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::time::Sleep;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
-use tokio_tungstenite::tungstenite::http::{self, HeaderMap, Request};
-use tokio_tungstenite::tungstenite::protocol::frame::Frame;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
-use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::tungstenite::http::{self, HeaderMap};
 use url::{Origin, Url};
 
+use self::codec::{FrameWriter, HandshakeError, IncomingEvent, ReadError};
 use crate::NetworkContextParams;
 use crate::cookies::CookieJar;
 use crate::host_mapping::{HostMapping, HostMappingRules};
@@ -380,12 +378,6 @@ impl AsyncWrite for MaybeTlsStream {
     }
 }
 
-struct PendingInbound {
-    kind: WebSocketMessageKind,
-    bytes: Bytes,
-    offset: usize,
-}
-
 pub(crate) fn emit_closed(
     flow: &SharedFlowState,
     on_event: &mut dyn WebSocketEvents,
@@ -418,9 +410,9 @@ fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Validates RFC 6455 §4.1 response header invariants on top of
-/// `tokio-tungstenite`'s `101` / `Sec-WebSocket-Accept` verification and
-/// returns the negotiated subprotocol (empty when none was requested).
+/// Validates RFC 6455 §4.1 response header invariants on top of `101` and
+/// `Sec-WebSocket-Accept` verification and returns the negotiated subprotocol
+/// (empty when none was requested).
 pub(crate) fn validate_handshake_response(
     headers: &HeaderMap,
     requested_protocols: &[String],
@@ -541,68 +533,6 @@ async fn wait_for_handshake_cancel(commands: &mut mpsc::UnboundedReceiver<NetWsC
     }
 }
 
-fn flush_pending_inbound(
-    socket_id: u64,
-    pending: &mut Option<PendingInbound>,
-    receive_quota: &mut u32,
-    flow: &SharedFlowState,
-    on_event: &mut dyn WebSocketEvents,
-) {
-    let Some(mut item) = pending.take() else {
-        return;
-    };
-    // Empty text/binary frames consume zero quota bytes so they are never
-    // stalled even when the byte window is momentarily full.
-    if item.bytes.is_empty() {
-        on_event.event(WebSocketClientEvent::MessageChunk {
-            socket_id,
-            kind: item.kind,
-            fin: true,
-            data: BigBuffer::default(),
-        });
-        return;
-    }
-    while item.offset < item.bytes.len() && *receive_quota > 0 {
-        let remaining = item.bytes.len().saturating_sub(item.offset);
-        let budget = usize::try_from(*receive_quota).unwrap_or(usize::MAX);
-        let take = remaining.min(WEBSOCKET_CHUNK_BYTES).min(budget);
-        let Ok(take_u32) = u32::try_from(take) else {
-            break;
-        };
-        let end = item.offset.saturating_add(take);
-        let chunk = item.bytes.slice(item.offset..end);
-        item.offset = end;
-        let fin = item.offset == item.bytes.len();
-        *receive_quota = receive_quota.saturating_sub(take_u32);
-        let _ = flow
-            .receive_inflight
-            .try_update(Ordering::Release, Ordering::Relaxed, |current| {
-                Some(current.saturating_add(take_u32))
-            });
-        on_event.event(WebSocketClientEvent::MessageChunk {
-            socket_id,
-            kind: item.kind,
-            fin,
-            data: BigBuffer::from(chunk),
-        });
-    }
-    if item.offset < item.bytes.len() {
-        *pending = Some(item);
-    }
-}
-
-fn decode_peer_close(frame: Option<CloseFrame>) -> Result<(u16, String), ()> {
-    let Some(cf) = frame else {
-        return Ok((1005, String::new()));
-    };
-    let code: u16 = cf.code.into();
-    let reason = cf.reason.as_str();
-    if !is_valid_wire_close_code(code) || reason.len() > MAX_WEBSOCKET_CLOSE_REASON_BYTES {
-        return Err(());
-    }
-    Ok((code, reason.to_owned()))
-}
-
 pub(crate) async fn run_connection(
     ctx: WebSocketContext,
     cookies: CookieJar,
@@ -637,39 +567,26 @@ pub(crate) async fn run_connection(
         cookies.wait_for_load().await;
         cookies.cookie_header(&http_url, Some(&job.open.trusted), "GET")
     };
-    let mut builder = Request::builder()
-        .method("GET")
-        .uri(ws_wire.as_str())
-        .header(http::header::HOST, host_header)
-        .header(http::header::CONNECTION, "Upgrade")
-        .header(http::header::UPGRADE, "websocket")
-        .header("Sec-WebSocket-Version", "13")
-        .header("Sec-WebSocket-Key", generate_key())
-        .header(http::header::ORIGIN, job.open.origin.ascii_serialization())
-        .header(http::header::CACHE_CONTROL, "no-cache")
-        .header(http::header::PRAGMA, "no-cache");
-    if !ctx.inner.user_agent.is_empty() {
-        builder = builder.header(http::header::USER_AGENT, ctx.inner.user_agent.as_str());
-    }
-    if !job.open.protocols.is_empty() {
-        builder = builder.header("Sec-WebSocket-Protocol", job.open.protocols.join(", "));
-    }
+    let request_target = match ws_wire.query() {
+        Some(query) => format!("{}?{query}", ws_wire.path()),
+        None => ws_wire.path().to_owned(),
+    };
+    let key = generate_key();
     let mut fetch_metadata = Vec::new();
     sec_fetch::add_websocket_headers(&job.open.origin, &http_url, &mut fetch_metadata);
-    for (name, value) in fetch_metadata {
-        builder = builder.header(name, value);
-    }
-    if let Some(cookie) = cookie_header {
-        builder = builder.header(http::header::COOKIE, cookie);
-    }
-    let Ok(request) = builder.body(()) else {
+    let Ok(request_bytes) = codec::encode_handshake_request(
+        &request_target,
+        &host_header,
+        &key,
+        &job.open.origin.ascii_serialization(),
+        &ctx.inner.user_agent,
+        &job.open.protocols,
+        &fetch_metadata,
+        cookie_header.as_deref(),
+    ) else {
         emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
         return;
     };
-
-    let mut config = WebSocketConfig::default();
-    config.max_message_size = Some(MAX_WEBSOCKET_MESSAGE_BYTES);
-    config.max_frame_size = Some(MAX_WEBSOCKET_MESSAGE_BYTES);
 
     let host_lock = ctx.host_handshake_lock(&unbracketed_host, port);
     let handshake = async move {
@@ -677,27 +594,24 @@ pub(crate) async fn run_connection(
         tokio::time::timeout(CONNECT_TIMEOUT, async {
             let tcp = connect_tcp(&ctx.inner.rules, &unbracketed_host, port)
                 .await
-                .map_err(|_| None::<HeaderMap>)?;
-            let stream = if is_tls {
+                .map_err(|_| HandshakeError::Transport)?;
+            let mut stream = if is_tls {
                 let tls_cfg = ctx.tls_config().map_err(|err| {
                     tracing::error!(error = %err, "WebSocket TLS configuration failed");
-                    None::<HeaderMap>
+                    HandshakeError::Transport
                 })?;
                 let server_name = ServerName::try_from(unbracketed_host.clone())
-                    .map_err(|_| None::<HeaderMap>)?;
+                    .map_err(|_| HandshakeError::Transport)?;
                 let tls = TlsConnector::from(tls_cfg)
                     .connect(server_name, tcp)
                     .await
-                    .map_err(|_| None::<HeaderMap>)?;
+                    .map_err(|_| HandshakeError::Transport)?;
                 MaybeTlsStream::Tls(Box::new(tls))
             } else {
                 MaybeTlsStream::Plain(tcp)
             };
-            match tokio_tungstenite::client_async_with_config(request, stream, Some(config)).await {
-                Ok((ws, response)) => Ok((ws, response)),
-                Err(WsError::Http(response)) => Err(Some(response.into_parts().0.headers)),
-                Err(_) => Err(None),
-            }
+            let success = codec::perform_handshake(&mut stream, &request_bytes, &key).await?;
+            Ok::<_, HandshakeError>((stream, success))
         })
         .await
     };
@@ -719,23 +633,24 @@ pub(crate) async fn run_connection(
         return;
     };
 
-    let (ws_stream, response) = match ws_outcome {
+    let (mut stream, success) = match ws_outcome {
         Ok(Ok(pair)) => pair,
-        Ok(Err(Some(headers))) => {
+        Ok(Err(HandshakeError::Http(headers))) => {
             let pairs = header_pairs(&headers);
             cookies.set_from_response(&http_url, Some(&job.open.trusted), &pairs);
             emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
             return;
         }
-        Ok(Err(None)) | Err(_) => {
+        Ok(Err(HandshakeError::Protocol | HandshakeError::Transport)) | Err(_) => {
             emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
             return;
         }
     };
 
-    let pairs = header_pairs(response.headers());
+    let pairs = header_pairs(&success.headers);
     cookies.set_from_response(&http_url, Some(&job.open.trusted), &pairs);
-    let Ok(protocol) = validate_handshake_response(response.headers(), &job.open.protocols) else {
+    let Ok(protocol) = validate_handshake_response(&success.headers, &job.open.protocols) else {
+        let _ = stream.shutdown().await;
         emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
         return;
     };
@@ -747,25 +662,41 @@ pub(crate) async fn run_connection(
         extensions: String::new(),
     });
 
-    let (mut sink, mut stream) = ws_stream.split();
+    let mut reader = success.reader;
+    let mut writer = FrameWriter::new();
     let mut receive_quota = WEBSOCKET_FLOW_WINDOW_BYTES;
-    let mut pending_inbound: Option<PendingInbound> = None;
+    let mut pending_pong: Option<Vec<u8>> = None;
     let mut client_close_sent = false;
     let mut close_deadline: Option<Pin<Box<Sleep>>> = None;
 
     enum LoopStep {
         Command(Option<NetWsCommand>),
-        Incoming(Option<Result<Message, WsError>>),
+        Incoming(Result<Option<IncomingEvent>, ReadError>),
         CloseTimeout,
     }
 
     loop {
-        let can_read = pending_inbound.is_none() && receive_quota > 0;
+        // RFC 6455 §5.5.2: answer the most recent pending Ping promptly before
+        // blocking on further socket reads.
+        if !client_close_sent
+            && let Some(pong_payload) = pending_pong.take()
+            && writer.write_pong(&mut stream, &pong_payload).await.is_err()
+        {
+            emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
+            return;
+        }
+
+        let can_read = receive_quota > 0;
+        let max_data_bytes = usize::try_from(receive_quota)
+            .unwrap_or(usize::MAX)
+            .min(WEBSOCKET_CHUNK_BYTES);
         let step = std::future::poll_fn(|cx| {
             if let Poll::Ready(cmd) = job.commands.poll_recv(cx) {
                 return Poll::Ready(LoopStep::Command(cmd));
             }
-            if can_read && let Poll::Ready(incoming) = stream.poll_next_unpin(cx) {
+            if can_read
+                && let Poll::Ready(incoming) = reader.poll_next(&mut stream, max_data_bytes, cx)
+            {
                 return Poll::Ready(LoopStep::Incoming(incoming));
             }
             if let Some(deadline) = close_deadline.as_mut()
@@ -776,10 +707,11 @@ pub(crate) async fn run_connection(
             Poll::Pending
         })
         .await;
+
         match step {
             LoopStep::Command(cmd) => {
                 let Some(cmd) = cmd else {
-                    let _ = sink.close().await;
+                    let _ = stream.shutdown().await;
                     on_event.aborted();
                     return;
                 };
@@ -794,16 +726,11 @@ pub(crate) async fn run_connection(
                             continue;
                         }
                         let len = u32::try_from(data.len()).unwrap_or(0);
-                        let opcode = if !first {
-                            OpCode::Data(Data::Continue)
-                        } else {
-                            match kind {
-                                WebSocketMessageKind::Text => OpCode::Data(Data::Text),
-                                WebSocketMessageKind::Binary => OpCode::Data(Data::Binary),
-                            }
-                        };
-                        let frame = Frame::message(data, opcode, fin);
-                        if sink.send(Message::Frame(frame)).await.is_err() {
+                        if writer
+                            .write_data(&mut stream, kind, first, fin, &data)
+                            .await
+                            .is_err()
+                        {
                             emit_closed(
                                 &flow,
                                 on_event,
@@ -832,11 +759,12 @@ pub(crate) async fn run_connection(
                             continue;
                         }
                         client_close_sent = true;
-                        let frame = code.map(|value| CloseFrame {
-                            code: value.into(),
-                            reason: reason.into(),
-                        });
-                        if sink.send(Message::Close(frame)).await.is_err() {
+                        pending_pong = None;
+                        if writer
+                            .write_close(&mut stream, code, &reason)
+                            .await
+                            .is_err()
+                        {
                             emit_closed(
                                 &flow,
                                 on_event,
@@ -855,99 +783,86 @@ pub(crate) async fn run_connection(
                         receive_quota = receive_quota
                             .saturating_add(bytes)
                             .min(WEBSOCKET_FLOW_WINDOW_BYTES);
-                        flush_pending_inbound(
-                            socket_id,
-                            &mut pending_inbound,
-                            &mut receive_quota,
-                            &flow,
-                            on_event,
-                        );
                     }
                     NetWsCommand::Abort => {
-                        let _ = sink.close().await;
+                        let _ = stream.shutdown().await;
                         on_event.aborted();
                         return;
                     }
                 }
             }
-            LoopStep::Incoming(incoming) => {
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        pending_inbound = Some(PendingInbound {
-                            kind: WebSocketMessageKind::Text,
-                            bytes: Bytes::from(text),
-                            offset: 0,
-                        });
-                        flush_pending_inbound(
-                            socket_id,
-                            &mut pending_inbound,
-                            &mut receive_quota,
-                            &flow,
-                            on_event,
+            LoopStep::Incoming(incoming) => match incoming {
+                Ok(Some(IncomingEvent::Data { kind, fin, bytes })) => {
+                    let take_u32 = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                    if take_u32 > 0 {
+                        receive_quota = receive_quota.saturating_sub(take_u32);
+                        let _ = flow.receive_inflight.try_update(
+                            Ordering::Release,
+                            Ordering::Relaxed,
+                            |current| Some(current.saturating_add(take_u32)),
                         );
                     }
-                    Some(Ok(Message::Binary(bytes))) => {
-                        pending_inbound = Some(PendingInbound {
-                            kind: WebSocketMessageKind::Binary,
-                            bytes,
-                            offset: 0,
-                        });
-                        flush_pending_inbound(
-                            socket_id,
-                            &mut pending_inbound,
-                            &mut receive_quota,
-                            &flow,
-                            on_event,
-                        );
-                    }
-                    Some(Ok(Message::Ping(_))) => {
-                        // `tungstenite` queues the matching Pong frame automatically;
-                        // flushing ensures prompt delivery on otherwise idle sockets.
-                        let _ = sink.flush().await;
-                    }
-                    Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
-                    Some(Ok(Message::Close(frame))) => {
-                        let Ok((code, reason)) = decode_peer_close(frame) else {
-                            let _ = sink.close().await;
-                            emit_closed(
-                                &flow,
-                                on_event,
-                                socket_id,
-                                true,
-                                false,
-                                1006,
-                                String::new(),
-                            );
-                            return;
-                        };
-                        if !client_close_sent {
-                            on_event.event(WebSocketClientEvent::Closing {
-                                socket_id,
-                                code,
-                                reason: reason.clone(),
-                            });
-                            // Flush the automatic close reply queued by `tungstenite`.
-                            let _ = sink.flush().await;
-                        }
-                        emit_closed(&flow, on_event, socket_id, false, true, code, reason);
-                        return;
-                    }
-                    Some(Err(_)) | None => {
-                        emit_closed(
-                            &flow,
-                            on_event,
-                            socket_id,
-                            !client_close_sent,
-                            false,
-                            1006,
-                            String::new(),
-                        );
-                        return;
+                    on_event.event(WebSocketClientEvent::MessageChunk {
+                        socket_id,
+                        kind,
+                        fin,
+                        data: BigBuffer::from(bytes),
+                    });
+                }
+                Ok(Some(IncomingEvent::Ping(payload))) => {
+                    if !client_close_sent {
+                        pending_pong = Some(payload);
                     }
                 }
-            }
+                Ok(Some(IncomingEvent::Pong(_))) => {}
+                Ok(Some(IncomingEvent::Close { code, reason })) => {
+                    if !client_close_sent {
+                        on_event.event(WebSocketClientEvent::Closing {
+                            socket_id,
+                            code,
+                            reason: reason.clone(),
+                        });
+                        let reply_code = (code != 1005).then_some(code);
+                        let _ = writer.write_close(&mut stream, reply_code, &reason).await;
+                        let _ = stream.shutdown().await;
+                    }
+                    emit_closed(&flow, on_event, socket_id, false, true, code, reason);
+                    return;
+                }
+                Err(ReadError::Codec(err)) => {
+                    if !client_close_sent {
+                        let _ = writer
+                            .write_close(&mut stream, Some(err.close_code()), "")
+                            .await;
+                        let _ = stream.shutdown().await;
+                    }
+                    let failed = !client_close_sent || err.is_invalid_close();
+                    emit_closed(
+                        &flow,
+                        on_event,
+                        socket_id,
+                        failed,
+                        false,
+                        1006,
+                        String::new(),
+                    );
+                    return;
+                }
+                Ok(None) | Err(ReadError::Io) => {
+                    emit_closed(
+                        &flow,
+                        on_event,
+                        socket_id,
+                        !client_close_sent,
+                        false,
+                        1006,
+                        String::new(),
+                    );
+                    return;
+                }
+            },
             LoopStep::CloseTimeout => {
-                let _ = sink.close().await;
+                let _ = stream.shutdown().await;
                 emit_closed(
                     &flow,
                     on_event,
@@ -967,10 +882,13 @@ pub(crate) async fn run_connection(
 mod tests {
     use std::sync::mpsc as std_mpsc;
 
+    use futures_util::{SinkExt as _, StreamExt as _};
     use rustls::pki_types::PrivateKeyDer;
     use rustls::pki_types::pem::PemObject as _;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncReadExt as _;
     use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
     use tokio_tungstenite::tungstenite::handshake::server::{
         Callback, ErrorResponse, Request as ServerRequest, Response as ServerResponse,
     };
@@ -1178,8 +1096,6 @@ mod tests {
                 match msg {
                     Message::Text(text) => ws.send(Message::Text(text)).await.unwrap(),
                     Message::Close(_) => {
-                        // `tungstenite` already queued the matching close reply and marked
-                        // the server socket `ClosedByPeer`; flushing transmits it cleanly.
                         let _ = ws.flush().await;
                         break;
                     }
@@ -1490,6 +1406,180 @@ mod tests {
         handle.abort();
     }
 
+    async fn read_ws_key_and_reply_101(tcp: &mut TcpStream) -> String {
+        let mut req = Vec::new();
+        let mut tmp = [0_u8; 1024];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tcp.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            req.extend_from_slice(&tmp[..n]);
+        }
+        let text = String::from_utf8(req).unwrap();
+        let key = text
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_owned())
+            })
+            .unwrap();
+        let accept = derive_accept_key(key.as_bytes());
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        tcp.write_all(resp.as_bytes()).await.unwrap();
+        key
+    }
+
+    async fn read_masked_client_frame(tcp: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut head = [0_u8; 2];
+        tcp.read_exact(&mut head).await.unwrap();
+        let opcode = head[0] & 0x0F;
+        assert_ne!(head[1] & 0x80, 0, "client frame must be masked");
+        let len = (head[1] & 0x7F) as usize;
+        assert!(len < 126);
+        let mut mask = [0_u8; 4];
+        tcp.read_exact(&mut mask).await.unwrap();
+        let mut payload = vec![0_u8; len];
+        tcp.read_exact(&mut payload).await.unwrap();
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        (opcode, payload)
+    }
+
+    #[test]
+    fn ws_streams_large_single_frame_before_completion_without_buffering() {
+        let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
+        let (addr_tx, addr_rx) = std_mpsc::channel();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        network.runtime_handle().spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _ = addr_tx.send(listener.local_addr().unwrap());
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let _ = read_ws_key_and_reply_101(&mut tcp).await;
+            // Declare a single 10 MiB binary frame, send only 256 KiB, and stall.
+            let declared_len: u64 = 10 * 1024 * 1024;
+            let mut frame_head = [0_u8; 10];
+            frame_head[0] = 0x82;
+            frame_head[1] = 127;
+            frame_head[2..10].copy_from_slice(&declared_len.to_be_bytes());
+            tcp.write_all(&frame_head).await.unwrap();
+            let first_part = vec![0x5A_u8; 256 * 1024];
+            tcp.write_all(&first_part).await.unwrap();
+            tcp.flush().await.unwrap();
+            let _ = hold_rx.await;
+        });
+        let addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let origin = Url::parse(&format!("http://{addr}/")).unwrap().origin();
+        let (ev_tx, ev_rx) = std_mpsc::channel();
+        let handle = network.connect_websocket(
+            WebSocketOpenParams {
+                socket_id: 21,
+                url: Url::parse(&format!("ws://{addr}/stalled")).unwrap(),
+                protocols: Vec::new(),
+                origin: origin.clone(),
+                top_frame_origin: Some(origin),
+                trusted: TrustedParams::default(),
+            },
+            Box::new(move |ev| {
+                let _ = ev_tx.send(ev);
+            }),
+        );
+        assert!(matches!(
+            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WebSocketClientEvent::Opened { .. }
+        ));
+        let mut got: usize = 0;
+        while got < 256 * 1024 {
+            match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                WebSocketClientEvent::MessageChunk {
+                    kind: WebSocketMessageKind::Binary,
+                    fin,
+                    data,
+                    ..
+                } => {
+                    assert!(!fin, "incomplete 10 MiB frame must not set fin");
+                    let bytes = data.into_bytes();
+                    assert!(bytes.iter().all(|&b| b == 0x5A));
+                    got += bytes.len();
+                }
+                other => panic!("expected streaming chunk, got {other:?}"),
+            }
+        }
+        assert_eq!(got, 256 * 1024);
+        let _ = hold_tx.send(());
+        handle.abort();
+    }
+
+    #[test]
+    fn ws_replies_to_interleaved_ping_and_fails_fast_with_1007_on_bad_utf8() {
+        let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
+        let (addr_tx, addr_rx) = std_mpsc::channel();
+        let (server_obs_tx, server_obs_rx) = std_mpsc::channel();
+        network.runtime_handle().spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _ = addr_tx.send(listener.local_addr().unwrap());
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let _ = read_ws_key_and_reply_101(&mut tcp).await;
+            // Send first fragment of text message ("ok"), then interleaved Ping("hi").
+            tcp.write_all(&[0x01, 0x02, b'o', b'k', 0x89, 0x02, b'h', b'i'])
+                .await
+                .unwrap();
+            tcp.flush().await.unwrap();
+            let pong = read_masked_client_frame(&mut tcp).await;
+            // Now send an invalid UTF-8 byte in a non-final continuation frame;
+            // client must fail fast with Close(1007) without waiting for fin.
+            tcp.write_all(&[0x00, 0x01, 0xFF]).await.unwrap();
+            tcp.flush().await.unwrap();
+            let close = read_masked_client_frame(&mut tcp).await;
+            let _ = server_obs_tx.send((pong, close));
+        });
+        let addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let origin = Url::parse(&format!("http://{addr}/")).unwrap().origin();
+        let (ev_tx, ev_rx) = std_mpsc::channel();
+        let _handle = network.connect_websocket(
+            WebSocketOpenParams {
+                socket_id: 22,
+                url: Url::parse(&format!("ws://{addr}/utf8")).unwrap(),
+                protocols: Vec::new(),
+                origin: origin.clone(),
+                top_frame_origin: Some(origin),
+                trusted: TrustedParams::default(),
+            },
+            Box::new(move |ev| {
+                let _ = ev_tx.send(ev);
+            }),
+        );
+        assert!(matches!(
+            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WebSocketClientEvent::Opened { .. }
+        ));
+        assert!(matches!(
+            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WebSocketClientEvent::MessageChunk {
+                kind: WebSocketMessageKind::Text,
+                fin: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WebSocketClientEvent::Closed {
+                failed: true,
+                was_clean: false,
+                code: 1006,
+                ..
+            }
+        ));
+        let ((pong_op, pong_body), (close_op, close_body)) =
+            server_obs_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(pong_op, 0xA);
+        assert_eq!(pong_body, b"hi");
+        assert_eq!(close_op, 0x8);
+        assert_eq!(close_body, 1007_u16.to_be_bytes());
+    }
+
     #[test]
     fn wss_handshake_uses_additional_trust_anchor_host_mapping_and_sec_fetch_headers() {
         struct SecFetchCallback {
@@ -1703,7 +1793,6 @@ mod tests {
         network.runtime_handle().spawn(async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let _ = addr_tx.send(listener.local_addr().unwrap());
-            // Two that open, then one whose handshake is never answered.
             for _ in 0..2 {
                 let (tcp, _) = listener.accept().await.unwrap();
                 tokio::spawn(async move {

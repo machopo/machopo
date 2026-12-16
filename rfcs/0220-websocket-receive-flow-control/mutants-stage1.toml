@@ -1,0 +1,129 @@
+test = ["cargo", "test", "-p", "net", "--lib", "websocket::"]
+timeout = 120
+
+[[mutant]]
+name = "allow-http-1-0"
+file = "crates/net/src/websocket/codec.rs"
+from = "if major < 1 || (major == 1 && minor < 1) {"
+to = "if major < 1 {"
+
+[[mutant]]
+name = "allow-too-many-handshake-headers"
+file = "crates/net/src/websocket/codec.rs"
+from = "if header_lines.len() > MAX_HANDSHAKE_HEADERS {"
+to = "if header_lines.len() == usize::MAX {"
+
+[[mutant]]
+name = "skip-accept-key-check"
+file = "crates/net/src/websocket/codec.rs"
+from = """    if accept_iter.next().is_some()
+        || trim_ows(accept_val.as_bytes()) != expected_accept.as_bytes()"""
+to = """    if accept_iter.next().is_some()"""
+
+[[mutant]]
+name = "drop-post-101-tail"
+file = "crates/net/src/websocket/codec.rs"
+from = "let reader = FrameReader::with_initial_buffer(buf, header_end, filled);"
+to = "let reader = FrameReader::with_initial_buffer(buf, filled, filled);"
+
+[[mutant]]
+name = "allow-masked-server-frame"
+file = "crates/net/src/websocket/codec.rs"
+from = "if rsv != 0 || masked {"
+to = "if rsv != 0 {"
+
+[[mutant]]
+name = "allow-nonzero-rsv"
+file = "crates/net/src/websocket/codec.rs"
+from = "if rsv != 0 || masked {"
+to = "if masked {"
+
+[[mutant]]
+name = "allow-non-minimal-len16"
+file = "crates/net/src/websocket/codec.rs"
+from = "if len16 < 126 {"
+to = "if len16 == 0 {"
+
+[[mutant]]
+name = "allow-non-minimal-len64"
+file = "crates/net/src/websocket/codec.rs"
+from = "if !(65_536..=MAX_FRAME_LEN_U64).contains(&len64) {"
+to = "if len64 > MAX_FRAME_LEN_U64 {"
+
+[[mutant]]
+name = "allow-fragmented-control"
+file = "crates/net/src/websocket/codec.rs"
+from = "if !fin || payload_len > MAX_CONTROL_PAYLOAD_BYTES as u64 {"
+to = "if payload_len > MAX_CONTROL_PAYLOAD_BYTES as u64 {"
+
+[[mutant]]
+name = "allow-new-text-mid-fragment"
+file = "crates/net/src/websocket/codec.rs"
+from = """                                OPCODE_TEXT => {
+                                    if self.fragment_kind.is_some() {
+                                        return PollBuffered::Error(CodecError::Protocol);
+                                    }
+                                    WebSocketMessageKind::Text
+                                }"""
+to = """                                OPCODE_TEXT => {
+                                    WebSocketMessageKind::Text
+                                }"""
+
+[[mutant]]
+name = "disable-empty-fragment-cap"
+file = "crates/net/src/websocket/codec.rs"
+from = "if next_empty > MAX_CONSECUTIVE_EMPTY_FRAGMENTS {"
+to = "if next_empty == u32::MAX {"
+
+[[mutant]]
+name = "skip-utf8-push-check"
+file = "crates/net/src/websocket/codec.rs"
+from = """                    if kind_val == WebSocketMessageKind::Text {
+                        if self.utf8.push(slice).is_err() {
+                            return PollBuffered::Error(CodecError::InvalidUtf8);
+                        }"""
+to = """                    if kind_val == WebSocketMessageKind::Text {
+                        if false {
+                            return PollBuffered::Error(CodecError::InvalidUtf8);
+                        }"""
+
+[[mutant]]
+name = "skip-utf8-finish-on-empty-fin"
+file = "crates/net/src/websocket/codec.rs"
+from = """                                    if kind == WebSocketMessageKind::Text
+                                        && self.utf8.finish().is_err()"""
+to = """                                    if false"""
+
+[[mutant]]
+name = "skip-utf8-finish-on-data-fin"
+file = "crates/net/src/websocket/codec.rs"
+from = "if chunk_fin && self.utf8.finish().is_err() {"
+to = "if false {"
+
+[[mutant]]
+name = "wrong-close-code-on-utf8-error"
+file = "crates/net/src/websocket/codec.rs"
+from = "Self::InvalidUtf8 => 1007,"
+to = "Self::InvalidUtf8 => 1002,"
+
+[[mutant]]
+name = "skip-client-frame-xor-mask"
+file = "crates/net/src/websocket/codec.rs"
+from = "self.scratch.push(byte ^ mask_byte);"
+to = "self.scratch.push(byte);"
+
+[[mutant]]
+name = "skip-pending-pong-reply"
+file = "crates/net/src/websocket.rs"
+from = """        if !client_close_sent
+            && let Some(pong_payload) = pending_pong.take()
+            && writer.write_pong(&mut stream, &pong_payload).await.is_err()"""
+to = """        if false
+            && let Some(pong_payload) = pending_pong.take()
+            && writer.write_pong(&mut stream, &pong_payload).await.is_err()"""
+
+[[mutant]]
+name = "ignore-receive-quota-pause"
+file = "crates/net/src/websocket.rs"
+from = "let can_read = receive_quota > 0;"
+to = "let can_read = true;"

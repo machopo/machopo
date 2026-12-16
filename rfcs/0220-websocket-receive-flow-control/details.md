@@ -9,7 +9,7 @@
 | 模組 | 檔案 | 目前職責與問題 |
 | --- | --- | --- |
 | `protocol` | `crates/protocol/src/websocket.rs` | 定義 `WebSocketHostRequest`、`WebSocketClientEvent` 與常數：`MAX_WEBSOCKETS_PER_RENDERER = 255`、`WEBSOCKET_CHUNK_BYTES = 256 KiB`、`MAX_WEBSOCKET_MESSAGE_BYTES = 64 MiB`、`WEBSOCKET_FLOW_WINDOW_BYTES = 2 MiB`、`MAX_WEBSOCKET_CLOSE_REASON_BYTES = 123`、`MAX_WEBSOCKET_PROTOCOLS_BYTES = 64 KiB`。尚餘 8 處 `#[wire_len(legacy_unbounded)]`。 |
-| `net` | `crates/net/src/websocket.rs` | 透過 `tokio-tungstenite 0.30.0` 建立連線並於讀取迴圈呼叫 `ws_read.next().await` 取得整則 `Message::Text`/`Binary`，再切為 256 KiB 透過 `WebSocketEvent::MessageChunk` 送往 Browser。含 `host_handshake_lock`、`CookieJar` 讀寫（含非 `101` `Set-Cookie`）、`Sec-Fetch-*`、bad port 與 Mixed Content 檢查。 |
+| `net` | `crates/net/src/websocket.rs` | 原本透過 `tokio-tungstenite 0.30.0` 建立連線並於讀取迴圈呼叫 `ws_read.next().await` 取得整則 `Message::Text`/`Binary`，再切為 256 KiB 透過 `WebSocketEvent::MessageChunk` 送往 Browser。含 `host_handshake_lock`、`CookieJar` 讀寫（含非 `101` `Set-Cookie`）、`Sec-Fetch-*`、bad port 與 Mixed Content 檢查。 |
 | `browser` | `crates/browser/src/websocket.rs` | IO thread 管理每 renderer 最多 255 條連線、`RetiredSet`（A4 退役屏障）、上行 2 MiB 視窗驗證與零配置跨 chunk UTF-8 檢查，並將 `net` 吐出的 `MessageChunk` 轉發為 `WebSocketClientEvent::MessageChunk` 寫進 `control_channel`。 |
 | `renderer` | `crates/renderer/src/websocket.rs` | `WebSocketManager` 維護上行 FIFO（含遠端 `Blob` 串流上傳）與下行 chunk 重組、2 MiB 配額守恆（`remaining_net_quota + held_for_queued_tasks + inbound.held_quota == 2 MiB`）並回送 `AddReceiveQuota`。 |
 | `dom_api` / `dom` | `crates/dom_api/src/websocket.rs`、`crates/dom/src/websocket.rs` | `WebSocket` DOM 介面、同步累加 `bufferedAmount`、`ElementTaskKind::WebSocket`（`WEBSOCKET = 24`）、依 `binaryType` 於派送當下物化 `ArrayBuffer`／`Blob`、`error` 先於 `close` 狀態機。 |
@@ -44,7 +44,7 @@
 
 - 建立 TCP / TLS（`tokio-rustls` + `rustls-platform-verifier` + ALPN 強制 `http/1.1`）與既有程式相同，全程套用既有 `host_handshake_lock`（per-`(host, port)` 可中斷序列化）。
 - 手動組裝 HTTP/1.1 Upgrade 請求標頭（`Host`、`Upgrade: websocket`、`Connection: Upgrade`、`Sec-WebSocket-Key`、`Sec-WebSocket-Version: 13`、`Origin`、`Sec-Fetch-*`、`Cookie`、選填 `Sec-WebSocket-Protocol`），不帶 `Sec-WebSocket-Extensions`（不啟用 `permessage-deflate`）。
-- 逐塊讀入回應至 64 KiB 固定上限，以 `httparse::Response::parse` 找出 `\r\n\r\n` 邊界：
+- 逐塊讀入回應至 64 KiB 固定上限，以純 safe Rust 解析器找出 `\r\n\r\n` 邊界並將標頭填入既有 `http::HeaderMap`：
   - 標頭超過 64 KiB 或連線提前 EOF → 握手失敗。
   - 無論狀態碼是否為 `101`，皆沿用既有邏輯將回應中的 `Set-Cookie` 寫回 `CookieJar`（符合 WPT `websockets/cookies/` 要求）。
   - 狀態碼非 `101`（含 `3xx`）一律失敗不重導。
@@ -107,7 +107,7 @@ enum ReadState {
 
 ### 2.3 上行 frame 寫入器
 
-- 複用既有上行 `SendChunk`（≤ 256 KiB）與 `SendAck` 2 MiB 視窗，逐片組裝 RFC 6455 masked client frame（`getrandom` 產生 4-byte masking key，於局部緩衝區 XOR 遮罩後 `write_all` 送出）。
+- 複用既有上行 `SendChunk`（≤ 256 KiB）與 `SendAck` 2 MiB 視窗，逐片組裝 RFC 6455 masked client frame（以 `rustls::crypto::aws_lc_rs` CSPRNG 產生 4-byte masking key，於局部固定 64 KiB 緩衝區 XOR 遮罩後 `write_all` 送出）。
 - `Close` 請求等待先前已排隊的上行資料 frame 寫畢後再送出 `Close` frame；`Abort` 立即中斷連線與讀寫任務。
 
 ## 3. `ipc::data_pipe` 帶內記錄格式與會合時序

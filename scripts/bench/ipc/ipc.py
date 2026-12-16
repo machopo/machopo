@@ -2,7 +2,7 @@
 """`bench.py ipc`: how fast what crosses machopo's process boundary crosses
 it, against Chrome for Testing.
 
-Eleven cases (`CASES`), each a page of its own:
+Thirteen cases (`CASES`), each a page of its own:
 
 - `fetch-body`: a large `fetch()` body (`FETCH_BYTES`) from the network to
   the page, `arrayBuffer()` read whole: MiB/s.
@@ -40,6 +40,12 @@ Eleven cases (`CASES`), each a page of its own:
 - `object-url-fetch`: a blob of `OBJECT_URL_BYTES` made in the page, given
   a URL (`URL.createObjectURL()`) and fetched whole at once, then revoked:
   MiB/s (its bytes to the browser and back).
+- `websocket-receive`: `WS_RECEIVE_COUNT` large binary WebSocket messages
+  (`WS_RECEIVE_BYTES` each) received as `ArrayBuffer`s from a local server:
+  MiB/s.
+- `websocket-small-messages`: `WS_SMALL_COUNT` small binary WebSocket
+  messages (`WS_SMALL_BYTES` each) received as `ArrayBuffer`s in a burst:
+  µs a message.
 
 The frame of another site is the same server's at `localhost`, the page's
 at `127.0.0.1`: in machopo each site's renderer is a process of its own,
@@ -67,8 +73,12 @@ Standard library only (with `common.py`'s pipe, server and statistics).
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
+import socket
 import sys
+import threading
 from datetime import date
 from pathlib import Path
 
@@ -99,6 +109,10 @@ SMALL_UPLOAD_BYTES = 256 * 1024
 OBJECT_URL_BYTES = 64 * MIB
 ROUND_TRIPS = 500
 WAITS = 1000
+WS_RECEIVE_COUNT = 100
+WS_RECEIVE_BYTES = 1 * MIB
+WS_SMALL_COUNT = 1000
+WS_SMALL_BYTES = 64
 WARMUP = 2
 ITERATIONS = 10
 
@@ -118,6 +132,8 @@ CASES = {
     "upload-body": "MiB/s",
     "small-uploads": "µs",
     "object-url-fetch": "MiB/s",
+    "websocket-receive": "MiB/s",
+    "websocket-small-messages": "µs",
 }
 
 # Where the pages upload to: the server reads what comes, keeps none of
@@ -255,6 +271,50 @@ async function iteration(i) {
 const value = ms => ms * 1000 / WAITS;
 """
 
+# What the WebSocket receive cases share: one persistent binary WebSocket
+# opened in `setup()`, triggered with `"go"` on each iteration to receive
+# `COUNT` `ArrayBuffer` messages of `N` bytes each, closed cleanly in
+# `finish()`.
+WITH_WS = """
+let ws, onMessage;
+function setup() {
+  return new Promise((resolve, reject) => {
+    ws = new WebSocket(`%(ws)s/ws/${COUNT}/${N}`);
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => resolve();
+    ws.onerror = () => reject(new Error("the WebSocket didn't open"));
+    ws.onmessage = e => { if (onMessage) onMessage(e); };
+  });
+}
+function iteration() {
+  return new Promise((resolve, reject) => {
+    let got = 0;
+    ws.onerror = () => reject(new Error("the WebSocket failed"));
+    ws.onclose = () => reject(new Error(`the WebSocket closed after ${got} of ${COUNT} messages`));
+    onMessage = e => {
+      if (!(e.data instanceof ArrayBuffer) || e.data.byteLength !== N) {
+        onMessage = null;
+        reject(new Error(`message ${got + 1}: ${e.data instanceof ArrayBuffer ? e.data.byteLength : typeof e.data} bytes, not ${N}`));
+        return;
+      }
+      if (++got === COUNT) {
+        onMessage = null;
+        resolve();
+      }
+    };
+    ws.send("go");
+  });
+}
+function finish() {
+  return new Promise(resolve => {
+    if (!ws || ws.readyState === WebSocket.CLOSED) return resolve();
+    ws.onerror = null;
+    ws.onclose = () => resolve();
+    ws.close();
+  });
+}
+"""
+
 SCRIPTS = {
     "fetch-body": """
 const N = %(fetch_bytes)d;
@@ -379,22 +439,90 @@ async function iteration() {
 }
 const value = ms => N / MIB / (ms / 1000);
 """,
+    "websocket-receive": """
+const COUNT = %(ws_receive_count)d;
+const N = %(ws_receive_bytes)d;
+""" + WITH_WS + """
+const value = ms => COUNT * N / MIB / (ms / 1000);
+""",
+    "websocket-small-messages": """
+const COUNT = %(ws_small_count)d;
+const N = %(ws_small_bytes)d;
+""" + WITH_WS + """
+const value = ms => ms * 1000 / COUNT;
+""",
 }
 
 
-def page(case: str, other: str) -> str:
-    """Case `case`'s page, its frame of another site at `other` (an origin)."""
+def page(case: str, other: str, ws: str) -> str:
+    """Case `case`'s page, its frame of another site at `other` (an origin)
+    and its WebSocket endpoint at `ws`."""
     sizes = {
         "fetch_bytes": FETCH_BYTES, "script_bytes": SCRIPT_BYTES, "message_bytes": MESSAGE_BYTES,
         "small_scripts": SMALL_SCRIPTS, "small_script_bytes": SMALL_SCRIPT_BYTES,
         "medium_scripts": MEDIUM_SCRIPTS, "medium_script_bytes": MEDIUM_SCRIPT_BYTES,
-        "round_trips": ROUND_TRIPS, "waits": WAITS, "other": other,
+        "round_trips": ROUND_TRIPS, "waits": WAITS, "other": other, "ws": ws,
         "upload_bytes": UPLOAD_BYTES, "small_uploads": SMALL_UPLOADS, "small_upload_bytes": SMALL_UPLOAD_BYTES,
         "object_url_bytes": OBJECT_URL_BYTES, "sink": SINK_PATH,
+        "ws_receive_count": WS_RECEIVE_COUNT, "ws_receive_bytes": WS_RECEIVE_BYTES,
+        "ws_small_count": WS_SMALL_COUNT, "ws_small_bytes": WS_SMALL_BYTES,
     }
     harness = HARNESS % {"warmup": WARMUP, "iterations": ITERATIONS, "results": RESULTS_PATH}
     return ('<!DOCTYPE html><meta charset="utf-8"><title>' + case + "</title><body><script>"
             + SCRIPTS[case] % sizes + harness + "</script>\n")
+
+
+WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def websocket_header(size: int) -> bytes:
+    """Unmasked server binary frame header for `size` bytes (RFC 6455)."""
+    if size < 126:
+        return bytes([0x82, size])
+    if size < 1 << 16:
+        return bytes([0x82, 126]) + size.to_bytes(2, "big")
+    return bytes([0x82, 127]) + size.to_bytes(8, "big")
+
+
+def _read_exact(conn: socket.socket, buf: bytearray, n: int) -> bytes | None:
+    """Reads exactly `n` bytes from `buf` and `conn`, or `None` on EOF."""
+    while len(buf) < n:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    out = bytes(buf[:n])
+    del buf[:n]
+    return out
+
+
+def _read_ws_frame(conn: socket.socket, buf: bytearray) -> tuple[int, bytes] | None:
+    """Reads one RFC 6455 frame from the client, returning `(opcode, payload)`."""
+    head = _read_exact(conn, buf, 2)
+    if head is None:
+        return None
+    opcode = head[0] & 0x0F
+    masked = (head[1] & 0x80) != 0
+    length = head[1] & 0x7F
+    if length == 126:
+        ext = _read_exact(conn, buf, 2)
+        if ext is None:
+            return None
+        length = int.from_bytes(ext, "big")
+    elif length == 127:
+        ext = _read_exact(conn, buf, 8)
+        if ext is None:
+            return None
+        length = int.from_bytes(ext, "big")
+    mask = _read_exact(conn, buf, 4) if masked else None
+    if masked and mask is None:
+        return None
+    payload = _read_exact(conn, buf, length)
+    if payload is None:
+        return None
+    if mask is not None and payload:
+        payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return opcode, payload
 
 
 def script_body(size: int) -> bytes:
@@ -410,12 +538,22 @@ def script_body(size: int) -> bytes:
 class Server(common.Server):
     """The cases' pages (`/case/<name>`), the frames (`/frame`,
     `/loader`), the bodies they load: `/bytes/<n>` (`n` bytes) and
-    `/script/<n>` (`script_body`), each made once; and where they upload
-    to (`SINK_PATH`)."""
+    `/script/<n>` (`script_body`), where they upload to (`SINK_PATH`),
+    and a loopback WebSocket server (`/ws/<count>/<size>`), each payload
+    made once."""
 
     def __init__(self) -> None:
         super().__init__(RESULTS)
         self.bodies: dict[str, bytes] = {}
+        self.ws_frames: dict[int, bytes] = {}
+        self.ws_lock = threading.Lock()
+        self.ws_listener = socket.create_server(("127.0.0.1", 0), backlog=64)
+        self.ws_port = self.ws_listener.getsockname()[1]
+        threading.Thread(target=self._serve_ws, daemon=True).start()
+
+    def close(self) -> None:
+        self.ws_listener.close()
+        super().close()
 
     def sinks(self, path: str) -> bool:
         return path == SINK_PATH
@@ -424,10 +562,90 @@ class Server(common.Server):
         """The frame's origin: the server's, another site's."""
         return f"http://localhost:{self.port}"
 
+    def ws_origin(self) -> str:
+        """The WebSocket server's origin."""
+        return f"ws://127.0.0.1:{self.ws_port}"
+
+    def ws_frame(self, size: int) -> bytes:
+        """One unmasked server binary frame of `size` bytes, cached once."""
+        with self.ws_lock:
+            frame = self.ws_frames.get(size)
+            if frame is None:
+                frame = websocket_header(size) + b"a" * size
+                self.ws_frames[size] = frame
+            return frame
+
+    def _serve_ws(self) -> None:
+        while True:
+            try:
+                conn, _ = self.ws_listener.accept()
+            except OSError:
+                break
+            threading.Thread(target=self._handle_ws, args=(conn,), daemon=True).start()
+
+    def _handle_ws(self, conn: socket.socket) -> None:
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf and len(buf) < 64 * 1024:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                buf.extend(chunk)
+            end = buf.find(b"\r\n\r\n")
+            if end < 0:
+                return
+            head = bytes(buf[:end]).decode("latin-1")
+            del buf[:end + 4]
+            lines = head.split("\r\n")
+            request = lines[0].split(" ")
+            if len(request) < 2:
+                return
+            path = request[1].split("?", 1)[0]
+            parts = path.strip("/").split("/")
+            headers = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            key = headers.get("sec-websocket-key")
+            if not key or len(parts) != 3 or parts[0] != "ws" or not (parts[1].isdigit() and parts[2].isdigit()):
+                conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                return
+            count, size = int(parts[1]), int(parts[2])
+            accept = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest()).decode()
+            conn.sendall(
+                f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n".encode("ascii")
+            )
+            frame = self.ws_frame(size)
+            burst = frame * count if count * len(frame) <= MIB else None
+            while True:
+                got = _read_ws_frame(conn, buf)
+                if got is None:
+                    break
+                opcode, payload = got
+                if opcode == 0x8:
+                    conn.sendall(b"\x88\x02\x03\xe8")
+                    break
+                if opcode == 0x9:
+                    conn.sendall(bytes([0x8A, len(payload)]) + payload)
+                    continue
+                if opcode in (0x1, 0x2):
+                    if burst is not None:
+                        conn.sendall(burst)
+                    else:
+                        for _ in range(count):
+                            conn.sendall(frame)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
     def get(self, path: str) -> tuple[bytes | None, str]:
         parts = path.strip("/").split("/")
         if len(parts) == 2 and parts[0] == "case" and parts[1] in CASES:
-            return page(parts[1], self.other()).encode(), "text/html; charset=utf-8"
+            return page(parts[1], self.other(), self.ws_origin()).encode(), "text/html; charset=utf-8"
         if parts == ["frame"]:
             return FRAME.encode(), "text/html; charset=utf-8"
         if parts == ["loader"]:

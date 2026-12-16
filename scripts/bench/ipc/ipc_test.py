@@ -72,11 +72,18 @@ class PageTests(unittest.TestCase):
         self.assertIn("i < 3 + 7", text)
         self.assertIn("if (i >= 3)", text)
         with mock.patch.object(ipc, "SMALL_SCRIPTS", 12), mock.patch.object(ipc, "SMALL_SCRIPT_BYTES", 345), \
-                mock.patch.object(ipc, "MEDIUM_SCRIPTS", 6), mock.patch.object(ipc, "MEDIUM_SCRIPT_BYTES", 789):
+                mock.patch.object(ipc, "MEDIUM_SCRIPTS", 6), mock.patch.object(ipc, "MEDIUM_SCRIPT_BYTES", 789), \
+                mock.patch.object(ipc, "WS_RECEIVE_COUNT", 9), mock.patch.object(ipc, "WS_RECEIVE_BYTES", 2048), \
+                mock.patch.object(ipc, "WS_SMALL_COUNT", 33), mock.patch.object(ipc, "WS_SMALL_BYTES", 16):
             small = self.get("/case/small-scripts")[1].decode()
             medium = self.get("/case/medium-scripts")[1].decode()
+            ws_receive = self.get("/case/websocket-receive")[1].decode()
+            ws_small = self.get("/case/websocket-small-messages")[1].decode()
         self.assertIn("const COUNT = 12;\nconst N = 345;", small)
         self.assertIn("const COUNT = 6;\nconst N = 789;", medium)
+        self.assertIn("const COUNT = 9;\nconst N = 2048;", ws_receive)
+        self.assertIn(f"ws://127.0.0.1:{self.server.ws_port}/ws/", ws_receive)
+        self.assertIn("const COUNT = 33;\nconst N = 16;", ws_small)
         with mock.patch.object(ipc, "UPLOAD_BYTES", 2345), mock.patch.object(ipc, "SMALL_UPLOADS", 7), \
                 mock.patch.object(ipc, "SMALL_UPLOAD_BYTES", 678), mock.patch.object(ipc, "OBJECT_URL_BYTES", 9012):
             upload = self.get("/case/upload-body")[1].decode()
@@ -221,8 +228,9 @@ class RunTests(unittest.TestCase):
     # Each iteration a millisecond or more: one of 0.1 ms (the timer's
     # resolution) can be timed 0, which isn't a value.
     SIZES = {"FETCH_BYTES": 1024 * 1024, "SCRIPT_BYTES": 1024 * 1024, "MESSAGE_BYTES": 4 * 1024 * 1024,
-             "SMALL_SCRIPTS": 20, "MEDIUM_SCRIPTS": 4, "ROUND_TRIPS": 50, "WAITS": 100, "WARMUP": 1,
-             "ITERATIONS": 2, "LOADING_SCRIPT_BYTES": 1024 * 1024, "UPLOAD_BYTES": 1024 * 1024,
+             "SMALL_SCRIPTS": 20, "MEDIUM_SCRIPTS": 4, "ROUND_TRIPS": 50, "WAITS": 100,
+             "WS_RECEIVE_COUNT": 4, "WS_RECEIVE_BYTES": 256 * 1024, "WS_SMALL_COUNT": 500, "WS_SMALL_BYTES": 64,
+             "WARMUP": 1, "ITERATIONS": 2, "LOADING_SCRIPT_BYTES": 1024 * 1024, "UPLOAD_BYTES": 1024 * 1024,
              "SMALL_UPLOADS": 10, "SMALL_UPLOAD_BYTES": 64 * 1024, "OBJECT_URL_BYTES": 1024 * 1024}
 
     @classmethod
@@ -276,17 +284,29 @@ class RunTests(unittest.TestCase):
                 body = body.replace(b"+ 1;", b"+ 0;", 1)
             return body, kind
 
-        cases = ["fetch-body", "script", "small-scripts", "medium-scripts", "frame-round-trip", "post-message"]
+        cases = ["fetch-body", "script", "small-scripts", "medium-scripts", "frame-round-trip", "post-message",
+                 "websocket-receive", "websocket-small-messages"]
+        ws_frame = ipc.Server.ws_frame
+
+        def wrong_ws(server, size):
+            return ws_frame(server, max(size - 1, 0))
+
         with mock.patch.object(ipc, "FRAME", frame), mock.patch.object(ipc.Server, "get", wrong), \
+                mock.patch.object(ipc.Server, "ws_frame", wrong_ws), \
                 contextlib.redirect_stdout(io.StringIO()):
             by_case = ipc.run_cases(cases, {"machopo": self.binary}, 1, 60)
         n = self.SIZES["FETCH_BYTES"]
+        ws_n = self.SIZES["WS_RECEIVE_BYTES"]
+        ws_small_n = self.SIZES["WS_SMALL_BYTES"]
         for case, error in (("fetch-body", f"Error: {n - 1} bytes, not {n}"),
                             ("script", "Error: the script ran 0 times, not 1"),
                             ("small-scripts", f"Error: 0 of the {self.SIZES['SMALL_SCRIPTS']} scripts ran"),
                             ("medium-scripts", f"Error: 0 of the {self.SIZES['MEDIUM_SCRIPTS']} scripts ran"),
                             ("frame-round-trip", "Error: answered -1, not 0"),
-                            ("post-message", f"Error: the frame got -1 bytes, not {self.SIZES['MESSAGE_BYTES']}")):
+                            ("post-message", f"Error: the frame got -1 bytes, not {self.SIZES['MESSAGE_BYTES']}"),
+                            ("websocket-receive", f"Error: message 1: {ws_n - 1} bytes, not {ws_n}"),
+                            ("websocket-small-messages",
+                             f"Error: message 1: {ws_small_n - 1} bytes, not {ws_small_n}")):
             got = by_case[case]["machopo"][0]
             self.assertTrue(got.get("error", "").startswith(error), (case, got))
 
