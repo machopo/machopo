@@ -149,6 +149,10 @@ pub enum BadMessageReason {
     /// A message to Viz naming a `FrameSinkId` that the browser did not grant
     /// to this renderer.
     UnknownFrameSink,
+    /// More shared images than Viz takes from one renderer process, or of
+    /// more bytes (Chromium's GPU process stops the client's channel at a
+    /// shared image it can't make): Viz, which counts them, tells.
+    SharedImagesPastLimit,
     /// A message from a renderer bound to a local root not hosted by that
     /// renderer (or unbound for a local-root-level message).
     UnknownLocalRoot,
@@ -387,6 +391,10 @@ impl BadMessageReason {
                 check: "compositor culls off-screen groups and flattens overflow passes to stay within MAX_RENDER_PASSES; SinkAuth retains revoked embed grants in RetiredSet until CompositorFrameMetadata.embed_epoch acknowledges revocation",
                 test: "crates/compositor/src/layer_tree_host_impl.rs; crates/browser/src/render_process_host.rs; crates/protocol/tla/Retirement.tla",
             },
+            Self::SharedImagesPastLimit => BadMessageGuard::SenderChecked {
+                check: "the process's compositor gives its local roots' tiles images and bytes up to TILE_IMAGES_PER_PROCESS and its tile memory, half of Viz's limits; the visible tiles of one take the room of another's prepainted ones till it lets them go, and the active tree's tiles go before the pending tree's are rastered",
+                test: "crates/compositor/src/layer_tree_host_impl.rs; crates/compositor/src/proxy_main.rs",
+            },
             Self::UnknownFrameSink => BadMessageGuard::CompromisedOnly {
                 note: "SinkAuth::owned grants each FrameSinkId before CreateLocalRoot/NewWindowCreated and retains it for the host lifetime; only a compromised renderer can name an ungranted FrameSinkId",
             },
@@ -485,6 +493,7 @@ impl BadMessageReason {
             Self::FontRequest => "FontRequest",
             Self::FrameSink(_) => "FrameSink",
             Self::UnknownFrameSink => "UnknownFrameSink",
+            Self::SharedImagesPastLimit => "SharedImagesPastLimit",
             Self::UnknownLocalRoot => "UnknownLocalRoot",
             Self::ProcessLockMismatch => "ProcessLockMismatch",
             Self::PostMessageInvalidSourceOrigin => "PostMessageInvalidSourceOrigin",
@@ -550,6 +559,7 @@ mod tests {
         BadMessageReason::FontRequest,
         BadMessageReason::FrameSink(protocol::viz::InvalidFrameSinkMsg::NoRenderPass),
         BadMessageReason::UnknownFrameSink,
+        BadMessageReason::SharedImagesPastLimit,
         BadMessageReason::UnknownLocalRoot,
         BadMessageReason::ProcessLockMismatch,
         BadMessageReason::PostMessageInvalidSourceOrigin,

@@ -30,13 +30,13 @@ use viz_platform::swap_chain_format;
 use viz_platform::{FrameTarget, PlatformPresenter, SurfacePresenter};
 
 use crate::bsp_tree::BspTree;
-use crate::display::{CopyFailure, DirectRenderer, Pixels, SharedImageHandle};
+use crate::display::{CopyFailure, DirectRenderer, Pixels, SharedImageFailure, SharedImageHandle};
 use crate::draw_polygon::{DrawPolygon, NEAR_W_EPS};
 use crate::filters::{
     BackdropUniform, BackdropVertex, EdgeMode, FilterPipelines, FilterTextures, QuadMatrices,
     filter_outset, quad_matrices_at,
 };
-use crate::gpu_context::{GpuContext, RENDER_PASS_FORMAT};
+use crate::gpu_context::{GpuContext, GpuError, RENDER_PASS_FORMAT};
 use crate::surface_aggregator::AggregatedFrame;
 
 /// The quads' shader; `rounded_corner::ROUNDED_CLIP_WGSL` is added to it.
@@ -848,14 +848,34 @@ impl GpuSharedImages {
     }
 }
 
+/// What a shared image not made for `error` is to its client: one the
+/// GPU had no memory for is its process's to be told of; one of a device
+/// taken as lost is every client's (they hear of the new one), and one
+/// Viz should have checked first is machopo's bug.
+fn failure_of(error: GpuError) -> SharedImageFailure {
+    match error {
+        GpuError::OutOfMemory => SharedImageFailure::OutOfMemory,
+        GpuError::Validation | GpuError::Internal => SharedImageFailure::NoGpu,
+    }
+}
+
 impl GpuSharedImages {
     /// `pixels` on the device as a shared image's texture, if there is a
     /// device and they are a texture's of `size` it can make.
-    fn upload(&self, size: Size, pixels: Pixels<'_>) -> Option<SharedImageBacking> {
-        let gpu = self.gpu.read().unwrap_or_else(|e| e.into_inner()).clone()?;
+    fn upload(
+        &self,
+        size: Size,
+        pixels: Pixels<'_>,
+    ) -> Result<SharedImageBacking, SharedImageFailure> {
+        let gpu = self
+            .gpu
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(SharedImageFailure::NoGpu)?;
         // Not one Viz can make (the GPU process checks a client's too).
         if size.is_empty() || !protocol::viz::pixels_fit(size, pixels.len()) {
-            return None;
+            return Err(SharedImageFailure::NoGpu);
         }
         let _submitting = gpu.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let write = trace_event::trace_event!("SharedImage::Write");
@@ -869,10 +889,10 @@ impl GpuSharedImages {
             });
         drop(write);
         // As one never made: a frame that draws it draws nothing of it.
-        if error.is_some() {
-            return None;
+        if let Some(error) = error {
+            return Err(failure_of(error));
         }
-        Some(SharedImageBacking {
+        Ok(SharedImageBacking {
             generation: gpu.generation,
             uploaded,
             pool: Arc::downgrade(&gpu.pool),
@@ -887,9 +907,9 @@ impl GpuSharedImages {
         &self,
         size: Size,
         pixels: impl Into<Pixels<'a>>,
-    ) -> Option<SharedImageHandle> {
+    ) -> Result<SharedImageHandle, SharedImageFailure> {
         let backing: SharedImageHandle = Arc::new(self.upload(size, pixels.into())?);
-        Some(backing)
+        Ok(backing)
     }
 
     /// Sends the GPU what the shared images made since the last call were
@@ -1985,7 +2005,11 @@ impl DirectRenderer for WgpuRenderer {
         }
     }
 
-    fn create_shared_image(&mut self, size: Size, pixels: Pixels<'_>) -> Option<SharedImageHandle> {
+    fn create_shared_image(
+        &mut self,
+        size: Size,
+        pixels: Pixels<'_>,
+    ) -> Result<SharedImageHandle, SharedImageFailure> {
         self.shared_images.create_shared_image(size, pixels)
     }
 
@@ -3469,9 +3493,8 @@ mod tests {
     fn with_no_device_no_shared_image_is_made() {
         let images = GpuSharedImages::new();
         assert!(
-            images
-                .create_shared_image(Size::new(1, 1), &[0; 4])
-                .is_none()
+            images.create_shared_image(Size::new(1, 1), &[0; 4]).err()
+                == Some(SharedImageFailure::NoGpu)
         );
     }
 
@@ -4480,9 +4503,8 @@ mod drawing_tests {
         let device = Arc::downgrade(&a.context);
         a.shutdown();
         assert!(
-            images
-                .create_shared_image(Size::new(1, 1), &[0; 4])
-                .is_none()
+            images.create_shared_image(Size::new(1, 1), &[0; 4]).err()
+                == Some(SharedImageFailure::NoGpu)
         );
         let c = WgpuRenderer::offscreen(Size::new(1, 1), GpuSharedImages::new()).unwrap();
         assert!(!Arc::ptr_eq(&b.context, &c.context), "a new device");
@@ -4548,7 +4570,7 @@ mod drawing_tests {
         assert!(
             images[0]
                 .create_shared_image(Size::new(1, 1), &[0; 4])
-                .is_some()
+                .is_ok()
         );
     }
     /// What draws a texture bilinearly is made the first time it is drawn
@@ -4756,16 +4778,11 @@ mod drawing_tests {
         let _renderer = WgpuRenderer::offscreen(Size::new(2, 2), images.clone()).unwrap();
         let short = ipc::local::shared_buffer(&[0; 15]).unwrap();
         assert!(
-            images
-                .create_shared_image(Size::new(2, 2), &short)
-                .is_none()
+            images.create_shared_image(Size::new(2, 2), &short).err()
+                == Some(SharedImageFailure::NoGpu)
         );
         let whole = ipc::local::shared_buffer(&[0; 16]).unwrap();
-        assert!(
-            images
-                .create_shared_image(Size::new(2, 2), &whole)
-                .is_some()
-        );
+        assert!(images.create_shared_image(Size::new(2, 2), &whole).is_ok());
     }
 
     /// The pool keeps the textures put last, up to so many and so many
@@ -4833,30 +4850,29 @@ mod drawing_tests {
         let _renderer = WgpuRenderer::offscreen(Size::new(1, 1), images.clone()).unwrap();
         let wide = Size::new(MAX_TEXTURE_SIZE + 1, 1);
         assert!(
-            images
-                .create_shared_image(Size::new(2, 2), &[0; 15])
-                .is_none()
+            images.create_shared_image(Size::new(2, 2), &[0; 15]).err()
+                == Some(SharedImageFailure::NoGpu)
         );
         assert!(
-            images
-                .create_shared_image(Size::new(2, 2), &[0; 17])
-                .is_none()
+            images.create_shared_image(Size::new(2, 2), &[0; 17]).err()
+                == Some(SharedImageFailure::NoGpu)
         );
         assert!(
             images
                 .create_shared_image(wide, &vec![0; (MAX_TEXTURE_SIZE as usize + 1) * 4])
-                .is_none()
+                .err()
+                == Some(SharedImageFailure::NoGpu)
         );
         assert!(
             images
                 .create_shared_image(Size::new(2, 2), &[0; 16])
-                .is_some()
+                .is_ok()
         );
         let widest = Size::new(MAX_TEXTURE_SIZE, 1);
         assert!(
             images
                 .create_shared_image(widest, &vec![0; MAX_TEXTURE_SIZE as usize * 4])
-                .is_some()
+                .is_ok()
         );
     }
 
@@ -4985,6 +5001,19 @@ mod drawing_tests {
         // Worst last: a scope's caller is told the worst.
         assert!(GpuError::Validation < GpuError::OutOfMemory);
         assert!(GpuError::OutOfMemory < GpuError::Internal);
+        // A shared image's client is told of the memory alone.
+        assert_eq!(
+            super::failure_of(GpuError::OutOfMemory),
+            SharedImageFailure::OutOfMemory
+        );
+        assert_eq!(
+            super::failure_of(GpuError::Internal),
+            SharedImageFailure::NoGpu
+        );
+        assert_eq!(
+            super::failure_of(GpuError::Validation),
+            SharedImageFailure::NoGpu
+        );
     }
 
     /// A debug build panics on a validation error: a check before it is

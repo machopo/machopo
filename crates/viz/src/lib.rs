@@ -55,7 +55,9 @@ mod thread;
 mod wgpu_renderer;
 
 pub use begin_frame_source::{BeginFrameClient, BeginFrameSource};
-pub use display::{CopyFailure, DirectRenderer, Display, HitTestObserver, Pixels};
+pub use display::{
+    CopyFailure, DirectRenderer, Display, HitTestObserver, Pixels, SharedImageFailure, TellClient,
+};
 pub use display_scheduler::{DEFAULT_MAX_PENDING_SWAPS, DisplayScheduler};
 pub use hit_test::{HitTestAggregator, HitTestQuery, HitTestTarget};
 pub use surface_aggregator::{

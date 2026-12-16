@@ -142,8 +142,8 @@ renderer 交給 Viz 的像素有兩種：tile 和 canvas 的快照。今天：
 
 ### Viz 拒絕（`viz`、`compositor`）
 
-- **超過那個 process 的上限**：壞訊息，照其他壞訊息結束那個 renderer。守規矩的 renderer 先查自己的預算，碰不到：同一個 process 給 Viz 的訊息走同一條通道、照順序處理，兩邊算的一樣，Viz 的上限又是預算的 2 倍。
-- **合計滿了、GPU 配不出來**：Viz 送 `CompositorMsg::ContextLost` 給那個 process 的 sink。renderer 照今天的 context lost（`did_lose_layer_tree_frame_sink`）丟掉自己的 tile，它在 Viz 的 shared image 跟著還掉，下個畫面重畫。raster 是同步的，重畫完才畫畫面，所以看到的是頓一下，不是空白。
+- **超過那個 process 的上限**：壞訊息，照其他壞訊息結束那個 renderer。守規矩的 renderer 先查自己的預算，碰不到：同一個 process 給 Viz 的訊息走同一條通道、照順序處理，兩邊算的一樣，Viz 的上限又是預算的 2 倍。預算也算張數（一張有像素的 tile 一張 image，Viz 的一半，「已決定的事項」第 9 條）。每個 local root 排 tile 之前都要知道別的拿了多少：deadline 同時到的幾個也一個一個說（2b 做時找到的：原本只在每一輪開頭說一次，同時到的都照同一份數字 raster）。
+- **合計滿了、GPU 配不出來**：Viz 送 `CompositorMsg::ContextLost` 給那個 process 的 sink。renderer 照今天的 context lost（`did_lose_layer_tree_frame_sink`）丟掉自己的 tile，它在 Viz 的 shared image 跟著還掉，下個畫面重畫。等著 main frame 的 local root 不在 context lost 的 task 裡畫，deadline 提前到現在（cc 的 `IMMEDIATE`），整個 process 的都放掉 tile 之後才一個一個畫（2b 做時找到的：原本馬上畫，後面的還算著前面的舊 tile）。raster 是同步的，重畫完才畫畫面，所以看到的是頓一下，不是空白。
 
 ### `CompositorFrame` 的上限（`protocol`）
 
@@ -345,11 +345,25 @@ renderer 交給 Viz 的像素有兩種：tile 和 canvas 的快照。今天：
       - 不選的：**留著，排在所有人後面**：切回來不用重新 raster；但藏起來的 local root 沒有 `BeginFrame`、自己不會排，要多一條從外面叫它放掉的路和它的測試。
       - 對照（讀原始碼）：Chromium 看不到時上限是 0、不留任何 tile（`cc/trees/layer_tree_host_impl.cc` 的 `UpdateTileManagerMemoryPolicy`）。WebKit 把一段時間沒顯示的 buffer 標成 volatile，系統可以收回（`RemoteLayerBackingStoreCollection.mm`）。
 
+9. **第 2b 段的三題**（2026-12-17，2b 開始前，一起列出，使用者回「都照建議」；第 3 題是開始前讀程式時找到的）：
+   1. **超過 process 的上限在 Viz 查**：用 2a 照 process 記的帳。超過時 Viz 經過 Browser 給每個 sink 的 callback 回報，Browser 照 IO thread 查到壞訊息的那條路結束 renderer。
+      - 理由：帳只有一本，在記憶體配置的地方；Viz 本來就要記合計。
+      - 不選的：**在 IO thread 查**：壞訊息都在一個地方查，但 IO thread 要另記一本帳（建立加、刪掉減，sink 被收回時減掉它的），兩本要一直一致，Viz 照 process 記的帳只剩 log 用。
+      - 對照（讀原始碼）：三家都在 GPU process 查，再請能結束 renderer 的一方動手。Chromium 建 shared image 失敗（參數不對也一樣）時停掉那個 client 的整條 channel（`gpu/ipc/service/shared_image_stub.cc` 的 `OnError` → `GpuChannel::Stop`）；WebKit 的 `MESSAGE_CHECK` 不過時，GPU process 請 UI process 結束那個 web process（`GPUProcess::terminateWebProcess`）；Firefox 的 `WebRenderBridgeParent::RecvUpdateResources` 收到壞的 resource 資料時 `IPC_FAIL`。
+   2. **context lost 一個 process 送一次，等它在 Viz 的 image 歸零才能再送**：renderer 處理 context lost 時刪掉全部的 image，Viz 那邊歸零。中間的拒絕不再送。
+      - 理由：renderer 收到之前，同一個畫面剩下的 tile 還在路上，每一張都會被拒絕；不合併的話，renderer 丟掉、重畫好幾次。不用改協定。被攻破、不刪 image 的 renderer 不會再收到，但照樣被拒絕。
+      - 不選的：**每批訊息送一次**：renderer 處理第一次之前可能收到好幾次，白畫好幾輪。**context lost 和 `CreateSharedImage` 帶代號，Viz 不收舊的**：最精確，但要改協定。
+      - 對照（讀原始碼）：Chromium 第一次失敗就停掉整條 channel，之後的訊息都不處理，等 renderer 建新的連線；「歸零才再送」近似它。Firefox、WebKit 沒有對應的合併。
+      - 代價（記進 `docs/limitations.md`）：合計一直是滿的時（實際上多半是獨立顯示卡的記憶體不夠），renderer 每重畫一次就被拒絕一次。Chromium 因為記憶體不夠失去 5 次就重開 GPU process；machopo 的 Viz 在 Browser 裡，沒有對應的做法。
+   3. **renderer 也算 image 的張數**：2a 的共用帳加上張數，`assign_tile_memory` 和算位元組一樣，到上限就不再放（一塊 tile 一張，單色的不算）。renderer 的上限是 Viz 的一半（32,768），和位元組一樣留兩倍的餘地，第 5 條的「守規矩的 renderer 碰不到」才成立，超過仍是壞訊息。
+      - 理由：compositor 只限制一個畫面的 quad 數（`MAX_QUADS`，262,144），不限 layer 和 tile 的數目：很多小的、不是單色的合成 layer，位元組遠低於預算，張數也會超過 65,536。
+      - 不選的：**張數超過時不當壞訊息（context lost 或只拒絕那一張）**：簡單，但這種頁面一直重畫或少了 tile。
+      - 對照（讀原始碼）：Chromium 的 cc 照位元組和張數一起算（`cc/tiles/tile_manager.cc` 的 `MemoryUsage::Exceeds` 兩個都查，張數的上限預設是 `kDefaultNumResourcesLimit`，10,000,000）；WebKit 每個 web process 的 canvas 張數有上限（加速的 5,000、全部 50,000，`RemoteSharedResourceCache.cpp`），超過時建不出來或改用不加速的，不結束 process。
+
 ## 待決定
 
 各段開始前：
 
-- 2b：超過 process 的上限在哪裡查（Browser 收 renderer 訊息的 IO thread，或 Viz）；一個畫面裡被拒絕好幾次時，context lost 怎麼合併。
 - 2c：`CompositorFrame` 各個個數的上限。
 
 ## 之後的可能

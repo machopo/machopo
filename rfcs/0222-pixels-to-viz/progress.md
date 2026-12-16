@@ -14,7 +14,7 @@
 | 1b tile 拿不到 region 時等；`CreateSharedImage` 的像素跨 process 只能是 region、最多一塊 tile；送的結果不丟 | ✅ | 2026-12-16 |
 | 1c headless 的 process renderer 給 shared image；拿掉帶在 frame 裡的像素 | ✅ | 2026-12-16 |
 | 2a 預算一個 process 一份（renderer 和 Viz） | ✅ | 2026-12-17 |
-| 2b Viz 拒絕：超過 process 的上限是壞訊息；合計滿了、GPU 配不出來時 context lost | | |
+| 2b Viz 拒絕：超過 process 的上限是壞訊息；合計滿了、GPU 配不出來時 context lost | ✅ | 2026-12-17 |
 | 2c `CompositorFrame` 的手寫 `impl MaxWireLen`，`viz.rs` 的 `legacy_unbounded` 到 0 | | |
 | 2d 量和驗收、收尾 | | |
 
@@ -35,6 +35,9 @@
 | 一個 process 的 local root 共用 tile 的預算，看得到的跨 local root 先拿；藏起來的放掉 tile | `cargo test -p compositor --lib -- a_local_roots_visible_tiles_take_what_the_others_prepaint two_local_roots_share_the_tile_memory_visible_tiles_first a_hidden_local_root` |
 | Viz 照 process 記 shared image，Browser 登記 sink 時說是哪個 process 的 | `cargo test -p viz --lib a_client_processs_sinks_share_its_limits`；`cargo test -p browser --test it -- two_same_site_iframes_share_process a_renderer_launched_again_has_a_frame_sink` |
 | 一個 renderer 有很多 local root、各有每個畫面重畫的 canvas | `python3 scripts/test.py boundary canvases-in-frames-of-one-site-every-frame` |
+| Viz 拒絕的 shared image：超過 process 的上限是壞訊息、只說一次；合計滿了或 GPU 配不出記憶體是 context lost，一個 process 一次，到它的 image 都刪掉 | `cargo test -p viz --lib -- a_client_process_past_its_limits_is_told_a_bad_message_once with_no_memory_a_client_process_loses_its_context the_thread_tells_a_client_of_an_image_not_made a_failure_for_an_image_made_again_is_the_old_ones`；`cargo test -p shell --lib headless_tells_a_client_of_a_shared_image_not_made` |
+| renderer 聽到 Viz 說的：context lost 時整個 process 的 tile 重建，壞訊息時它被結束 | `cargo test -p browser --test it viz_tells_the_renderer_process_of_images_not_made` |
+| renderer 的 tile 張數不超過 Viz 的一半；同時到 deadline 的 local root（context lost 時等著 main frame 的）一個接一個分預算 | `cargo test -p compositor --lib -- tiles_with_pixels_are_no_more_than_the_image_limit local_roots_drawn_at_one_deadline_share_the_tile_memory commit_deadline_preempted_by_scroll_hide_and_context_lost` |
 
 ## 做過的檢查
 
@@ -344,3 +347,73 @@
   - `cargo clippy -p protocol -p compositor -p viz -p browser -p shell --all-targets -- -D warnings`：通過。
   - 沒有跑的：`test.py browser fuzz`（Browser 檢查 renderer 訊息的地方沒有改：`RegisterFrameSinkId` 是 Browser 送給 Viz 的）、量測工具的測試（renderer 的啟動沒有改）。
   - 切回藏起來的分頁時重新 raster 要多久（「已決定的事項」第 8 條）：留到 2d 量。
+
+### 2b：Viz 拒絕（2026-12-17，Linux）
+
+- **改的**：
+  - `viz`：
+    - `validate_shared_image` 分出拒絕的原因（`NotMade`）。說不通的（沒登記的 sink、大小和像素不合、同一個編號建兩次）照舊只丟掉；超過 process 的張數或位元組是壞訊息（`error!`）；合計滿了是 context lost（`warn!`）。
+    - GPU 配不出記憶體（wgpu 的 `OutOfMemory`，`wgpu_renderer::failure_of`）也是 context lost。沒有 GPU、驗證和內部錯誤不是：device 遺失本來就告訴每個 renderer。`DirectRenderer::create_shared_image` 回 `Result<_, SharedImageFailure>`。
+    - `SharedImageUsage` 記每個 process 被告訴過什麼（`Told`）：
+      - 壞訊息只說一次，留到它的 sink 都走了。
+      - context lost 說一次，到它 `DestroySharedImage` 之後在 Viz 一張都沒有了才清掉。刪的不一定是 Viz 知道的：一張都沒有時被拒絕的 process，它的 compositor 照樣刪被拒絕的 tile 的 mailbox。
+      - Viz 自己因為 GPU 失敗拿掉的 image 不算回答。
+    - `Display::create_shared_image` 和 `shared_image_failed` 回 `TellClient`，Viz thread 經過那個 sink 的 `BeginFrameObserver` 告訴 client。
+  - `protocol`：`BeginFrameObserver` 加 `with_context_lost`、`with_bad_message`。`TILE_IMAGES_PER_PROCESS` 是 `SHARED_IMAGES_PER_CLIENT` 的一半，編譯期檢查。
+  - `browser`：
+    - `BadMessageReason::SharedImagesPastLimit`（`SenderChecked`）。
+    - `WebContents` 給 sink 的 observer 接上兩條：context lost 送給那個 renderer process 的 compositor（`CompositorMsg::ContextLost`，整個 process）；壞訊息和 IO thread 查到的走同一條路（`ContentsEvent::BadMessage`）。
+  - `compositor`：
+    - tile 的帳加上張數（`Held`：位元組和張數），有像素的 tile 算一張。`LayerTreeSettings::tile_image_limit` 預設是 `TILE_IMAGES_PER_PROCESS`。
+    - 找到的 bug（一）：`CompositorRunner` 一輪裡幾個 local root 的 deadline 同時到時，只在一輪開頭說過一次別的用了多少，每一個都照同一份數字 raster。兩處 deadline 的迴圈改成 `fire_commit_deadlines`，每個 local root 畫之前先 `share_tile_memory`。
+    - 找到的 bug（二）：mutation test 找到的（下面）。整個 process 的 context lost 在一個 task 裡交給每個 local root，在等 main frame 的那幾個在 `did_lose_layer_tree_frame_sink` 裡馬上畫、raster，中間沒有人告訴它們別的拿了多少，用的還是 context lost 之前的數字。改成把 deadline 提前到現在（cc 的 `Scheduler::DidLoseLayerTreeFrameSink` 也是：frame sink 沒了，`ShouldAbortCurrentFrame`，deadline 變成 `IMMEDIATE`，另一個 task），下一輪由 `fire_commit_deadlines` 一個一個畫，每個 local root 都已經放掉 tile。`ProxyImpl` 的 `commit_deadline_preempted_by_scroll_hide_and_context_lost` 本來寫的是「deadline 的期間 context lost 要馬上畫」，改成「deadline 提前、到 deadline 才畫」。
+  - `shell`：headless 收 `CreateSharedImage` 的那段拉成 `create_shared_image`，一樣告訴 client。
+  - Browser 自己的 UI 不接：`BrowserView::new` 的 14 個呼叫的地方都要改，被拒絕的那幾張 tile 不畫。記進 `docs/limitations.md`。
+- **測試**：
+  - `viz`：
+    - `a_client_process_past_its_limits_is_told_a_bad_message_once`
+    - `with_no_memory_a_client_process_loses_its_context_till_its_images_go`
+    - `the_thread_tells_a_client_of_an_image_not_made`：假的 renderer 的第一張回 OutOfMemory。
+    - `a_failure_for_an_image_made_again_is_the_old_ones`：GPU 沒建出來的是舊的那一張時，新的留著、不說。
+    - `wgpus_errors_are_handled_by_their_kind` 加上錯誤對到哪一種失敗。
+  - `compositor`：
+    - `tiles_with_pixels_are_no_more_than_the_image_limit`
+    - `local_roots_drawn_at_one_deadline_share_the_tile_memory`：三個 local root 都在等 main frame 時 context lost，deadline 一起到，各要 8 張的空間，預算 16 張，畫的是 `[0, 8, 8]`（每個畫之前不說的話是 `[8, 8, 8]`）。
+  - `browser`：`viz_tells_the_renderer_process_of_images_not_made`（同一個 process、自己的 process 兩種）。兩個分頁共用一個 renderer；從第一個分頁的 sink 說 context lost，兩個的 shared image 都換新的；從第二個的 sink 說壞訊息，兩個分頁都 crashed。
+  - `shell`：`headless_tells_a_client_of_a_shared_image_not_made`。
+- **mutation test**（`mutate-2b.toml`，30 個）：
+  - 第一次跑抓到 27 個。沒抓到的 3 個：
+    - 「deadline 一起到時只在開頭說一次別的用了多少」：新的 `compositor` 測試先 context lost 再送 `BeginFrame`，context lost 之後 `needs_redraw`，`BeginFrame` 一到就畫，每個在自己的 task 裡，根本沒走到 deadline。查這件事時找到上面的 bug（二）。測試改成三個都在等 main frame 時 context lost，加一個 mutant「context lost 時在等 deadline 的馬上畫」（`ProxyImpl` 改過的測試抓到）。
+    - 「GPU 沒建出來的 image，client 刪掉又用同一個編號建了，還是把新的拿掉」：這個檢查 2b 之前就有（`remove_shared_image_if`），一直沒有測試。加 `viz` 的 `a_failure_for_an_image_made_again_is_the_old_ones`。
+    - 「上傳的錯誤不管哪一種都當成沒有 GPU」：只有 wgpu 真的回報記憶體不夠時看得出差別，測試造不出來（驗證錯誤兩邊都是沒有 GPU）。從 spec 拿掉，記在 `docs/test-gaps.md` 的那一列。
+  - 用 `--only` 重跑那兩個和新的一個：3 個都抓到。
+- **文件**：
+  - `docs/architecture.md`：
+    - 「Process 的邊界」第 6 條：超過 process 的上限的例外。
+    - 第 8 條：張數、同時到的 deadline、壞訊息和 context lost。
+    - 「和 Chromium 刻意不同的地方」的 tile 的記憶體一列，和 `viz` 的那一列。
+  - `docs/limitations.md`：
+    - 合計一直是滿的時，每次重畫都再被拒絕。
+    - Browser 的 UI 不被告訴。
+    - GPU 配不出記憶體時告訴 renderer。
+  - `docs/test-gaps.md`：wgpu 真的回報記憶體不夠時的那一列，加上現在怎麼守。
+- **其他測試**：
+  - `cargo test -p protocol -p compositor -p viz -p browser -p shell -p renderer`：都通過（`browser` 263 + 400、`compositor` 217、`protocol` 88 + 20、`renderer` 299、`viz` 181 + 6、`shell` 1,071 + 126 + 14）。
+  - `sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs 都通過。boundary 第一次沒過兩處：
+    - `BeginFrameObserver` 新的兩個 callback 加進 `PROTOCOL_ALLOWED`（Browser 和 Viz 之間）。
+    - `context_lost_sender` 的送出結果改用 `log_unsent`，不加 `let_underscore_must_use` 的舊債。
+  - `cargo fmt --check`、`cargo clippy -p protocol -p compositor -p viz -p browser -p shell -p renderer --all-targets -- -D warnings`：通過。
+  - `test.py browser fuzz`（各 5 分鐘）：`renderer_message` 251,394 次、`compromised_renderer` 73,916 次，沒有失敗。
+  - 壓力測試（`test.py boundary`，整套 74 個，`ci` profile）：0 個不如預期，沒有 renderer 因為 `SharedImagesPastLimit` 被結束、也沒有 context lost。和這一步有關的：
+
+    | 情境 | Browser 長了 | renderer |
+    | --- | --- | --- |
+    | `canvas-of-8192-every-frame` | 8 MiB | 1,393 MiB |
+    | `canvases-every-frame` | 3 MiB | 1,674 MiB |
+    | `canvases-in-frames-of-one-site-every-frame` | 9 MiB | 315 MiB |
+    | `canvases-past-the-regions-every-frame` | 32 MiB | 336 MiB |
+    | `compositor-heavy` | 33 MiB | 3,351 MiB |
+    | `frame-churn` | 18 MiB | 236 MiB |
+    | `frame-churn-quiet` | 4 MiB | 231 MiB |
+
+  - 沒有跑的：量測工具的測試（renderer 的啟動沒有改）。

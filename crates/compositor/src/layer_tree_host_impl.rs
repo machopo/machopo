@@ -96,35 +96,72 @@ struct Tile {
     draw_info: Option<TileDrawInfo>,
 }
 
-/// The bytes of tiles' pixels a local root holds, as its last tile
-/// preparation left them (`cc::TileManager`'s memory usage, split as its
-/// two limits are): those touching the visible rect, and those prepainted
-/// around it.
+/// What tiles hold (`cc::TileManager::MemoryUsage`): the bytes of their
+/// pixels, and the shared images those are, a tile one. Viz counts both of
+/// a process's, and takes no more than twice what its compositor keeps.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub(crate) bytes: u64,
+    pub(crate) images: usize,
+}
+
+impl Held {
+    /// Both together: saturating, as what tiles keep never gets near the
+    /// types' most.
+    pub(crate) fn plus(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes.saturating_add(other.bytes),
+            images: self.images.saturating_add(other.images),
+        }
+    }
+
+    /// What is left of `self` without `other`: none, past it.
+    pub(crate) fn minus(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes.saturating_sub(other.bytes),
+            images: self.images.saturating_sub(other.images),
+        }
+    }
+
+    /// Whether `self` and `more` together are within `limit`, both of it.
+    fn fits(self, more: Self, limit: Self) -> bool {
+        self.bytes
+            .checked_add(more.bytes)
+            .is_some_and(|bytes| bytes <= limit.bytes)
+            && self
+                .images
+                .checked_add(more.images)
+                .is_some_and(|images| images <= limit.images)
+    }
+}
+
+/// What a local root's tiles hold, as its last tile preparation left them
+/// (`cc::TileManager`'s memory usage, split as its two limits are): those
+/// touching the visible rect, and those prepainted around it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TileMemory {
-    pub(crate) visible: u64,
-    pub(crate) prepaint: u64,
+    pub(crate) visible: Held,
+    pub(crate) prepaint: Held,
 }
 
 impl TileMemory {
-    pub(crate) fn total(self) -> u64 {
-        self.visible.saturating_add(self.prepaint)
+    pub(crate) fn total(self) -> Held {
+        self.visible.plus(self.prepaint)
     }
 
-    /// Both together: saturating, as the bytes of tiles kept never get
-    /// near `u64::MAX`.
+    /// Both together.
     pub(crate) fn plus(self, other: Self) -> Self {
         Self {
-            visible: self.visible.saturating_add(other.visible),
-            prepaint: self.prepaint.saturating_add(other.prepaint),
+            visible: self.visible.plus(other.visible),
+            prepaint: self.prepaint.plus(other.prepaint),
         }
     }
 
     /// What is left of `self` without `other`, which is part of it.
     pub(crate) fn minus(self, other: Self) -> Self {
         Self {
-            visible: self.visible.saturating_sub(other.visible),
-            prepaint: self.prepaint.saturating_sub(other.prepaint),
+            visible: self.visible.minus(other.visible),
+            prepaint: self.prepaint.minus(other.prepaint),
         }
     }
 }
@@ -134,8 +171,8 @@ impl TileMemory {
 /// and all of its tiles up to `total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TileMemoryLimits {
-    visible: u64,
-    total: u64,
+    visible: Held,
+    total: Held,
 }
 
 /// What one `prepare_tiles` did: counts of tiles, each in memory, so
@@ -986,7 +1023,7 @@ impl LayerTreeHostImpl {
             return;
         }
         self.others_tile_memory = others;
-        if self.tile_memory.total() > self.tile_memory_limits().total {
+        if !Held::default().fits(self.tile_memory.total(), self.tile_memory_limits().total) {
             self.needs_prepaint = true;
         }
     }
@@ -997,14 +1034,17 @@ impl LayerTreeHostImpl {
     fn tile_memory_limits(&self) -> TileMemoryLimits {
         if !self.visible {
             return TileMemoryLimits {
-                visible: 0,
-                total: 0,
+                visible: Held::default(),
+                total: Held::default(),
             };
         }
-        let limit = self.settings.tile_memory_limit;
+        let limit = Held {
+            bytes: self.settings.tile_memory_limit,
+            images: self.settings.tile_image_limit,
+        };
         TileMemoryLimits {
-            visible: limit.saturating_sub(self.others_tile_memory.visible),
-            total: limit.saturating_sub(self.others_tile_memory.total()),
+            visible: limit.minus(self.others_tile_memory.visible),
+            total: limit.minus(self.others_tile_memory.total()),
         }
     }
 
@@ -1017,6 +1057,11 @@ impl LayerTreeHostImpl {
     #[cfg(test)]
     pub(crate) fn set_tile_memory_limit(&mut self, bytes: u64) {
         self.settings.tile_memory_limit = bytes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_tile_image_limit(&mut self, images: usize) {
+        self.settings.tile_image_limit = images;
     }
 
     /// How many of the active tree's tiles have been rastered and kept.
@@ -3321,12 +3366,13 @@ enum PrepareTilesMode {
 /// `TileManager::AssignGpuMemoryToTiles`: gives tile memory to the
 /// picture layers' tiles nearest the visible rect (each layer's, in its
 /// content space: `visible`, `None` for a layer not drawn), the visible
-/// ones first, up to `limits` (the visible ones' bytes to its `visible`,
-/// with the prepaint after them to its `total`), until a tile doesn't fit;
+/// ones first, up to `limits` (the visible ones' bytes and images to its
+/// `visible`, with the prepaint after them to its `total`), until a tile
+/// doesn't fit;
 /// each one after it is over (cc's eviction of the lowest priorities),
 /// smaller or not: let go, and drawn in its layer's background color if
 /// visible (`OOM_MODE`). One that fits again is rastered again. A tile takes its
-/// texels' bytes, its borders' with them; one of one color takes none:
+/// texels' bytes, its borders' with them, and an image; one of one color takes none:
 /// one not rastered yet is looked at first (its ops), so one its ops tell
 /// is of one color takes none either, rather than a tile's worth. The
 /// tiles to raster, by layer and tile, with what was looked at, and what
@@ -3418,7 +3464,11 @@ fn assign_tile_memory(
         } else {
             (held.visible, limits.visible)
         };
-        full = full || used.checked_add(bytes).is_none_or(|after| after > limit);
+        let tile_held = Held {
+            bytes,
+            images: usize::from(bytes > 0),
+        };
+        full = full || !used.fits(tile_held, limit);
         // One that fits is rastered as planned (one out of memory too:
         // its raster takes the place of its color).
         if !full || bytes == 0 {
@@ -3427,7 +3477,7 @@ fn assign_tile_memory(
             } else {
                 &mut held.visible
             };
-            *part = part.saturating_add(bytes);
+            *part = part.plus(tile_held);
             if planned.contains_key(&(index, key)) {
                 order.push((index, key));
             }
@@ -3649,8 +3699,12 @@ mod tests {
     /// lets it go at its next preparation.
     #[test]
     fn a_local_roots_visible_tiles_take_what_the_others_prepaint() {
-        use super::TileMemory;
+        use super::{Held, TileMemory};
         const TILE: u64 = 64 * 64 * 4;
+        let tiles = |n: usize| Held {
+            bytes: u64::try_from(n).unwrap() * TILE,
+            images: n,
+        };
         let open = || {
             let (mut host, _frames) = host();
             host.set_root_layer(dotted());
@@ -3664,8 +3718,8 @@ mod tests {
         assert_eq!(
             first.host_impl().tile_memory(),
             TileMemory {
-                visible: 8 * TILE,
-                prepaint: 8 * TILE,
+                visible: tiles(8),
+                prepaint: tiles(8),
             }
         );
         // Another's visible tiles all fit, in what the first prepainted;
@@ -3679,8 +3733,8 @@ mod tests {
         assert_eq!(
             second.host_impl().tile_memory(),
             TileMemory {
-                visible: 8 * TILE,
-                prepaint: 0,
+                visible: tiles(8),
+                prepaint: tiles(0),
             }
         );
         // A third's visible tiles get what the others' visible ones leave:
@@ -3703,13 +3757,68 @@ mod tests {
         assert_eq!(
             first.host_impl().tile_memory(),
             TileMemory {
-                visible: 8 * TILE,
-                prepaint: 0,
+                visible: tiles(8),
+                prepaint: tiles(0),
             }
         );
         // Told the same again, it has nothing to do.
         first.host_impl_mut().set_others_tile_memory(others);
         assert!(!first.host_impl().needs_prepaint());
+    }
+
+    /// Tiles with pixels are no more than the image limit, as their bytes
+    /// are no more than the tile memory, the process's too: a visible one
+    /// past it is drawn in its layer's background color, and another local
+    /// root's visible tiles get what the others' visible ones leave. One
+    /// told it is over lets its prepaint go.
+    #[test]
+    fn tiles_with_pixels_are_no_more_than_the_image_limit() {
+        use super::{Held, TileMemory};
+        const TILE: u64 = 64 * 64 * 4;
+        let tiles = |n: usize| Held {
+            bytes: u64::try_from(n).unwrap() * TILE,
+            images: n,
+        };
+        let open = || {
+            let gpu = FakeGpu::default();
+            let (mut host, _frames) = host_with(gpu.images.clone());
+            host.set_root_layer(dotted());
+            host.host_impl_mut().set_tile_image_limit(12);
+            host.set_viewport_rect_and_scale(Size::new(249, 124), 1.0, LocalSurfaceId::default());
+            (host, gpu)
+        };
+        // Its eight visible tiles, and four of the sixteen around them.
+        let (mut first, first_gpu) = open();
+        assert!(first.composite().is_some());
+        assert_eq!(first_gpu.alive(), 12);
+        assert_eq!(first.host_impl().tiles_prepared().over_budget, 12);
+        assert_eq!(
+            first.host_impl().tile_memory(),
+            TileMemory {
+                visible: tiles(8),
+                prepaint: tiles(4),
+            }
+        );
+        // Another's: what the first's visible tiles leave, four.
+        let (mut second, second_gpu) = open();
+        second
+            .host_impl_mut()
+            .set_others_tile_memory(first.host_impl().tile_memory());
+        assert!(second.composite().is_some());
+        assert_eq!(second_gpu.alive(), 4);
+        assert_eq!(
+            second.host_impl().tile_memory(),
+            TileMemory {
+                visible: tiles(4),
+                prepaint: tiles(0),
+            }
+        );
+        // The first, told, lets its prepaint go.
+        let others = second.host_impl().tile_memory();
+        first.host_impl_mut().set_others_tile_memory(others);
+        assert!(first.host_impl().needs_prepaint());
+        first.host_impl_mut().prepare_prepaint_chunk(4);
+        assert_eq!(first_gpu.alive(), 8);
     }
 
     /// Hidden, a local root lets go of its tiles (their shared images

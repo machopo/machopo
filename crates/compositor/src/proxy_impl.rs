@@ -222,14 +222,18 @@ impl ProxyImpl {
         }
     }
 
-    /// `DidLoseLayerTreeFrameSink`: the GPU was lost and Viz has a new one.
-    /// The tiles on the old one are rastered again and drawn at the next
-    /// `BeginFrame`.
+    /// `DidLoseLayerTreeFrameSink`: the GPU was lost and Viz has a new one,
+    /// or Viz has no room for this process's images. The tiles on the old
+    /// one are rastered again and drawn at the next `BeginFrame`, or, if a
+    /// `BeginFrame` waits for a main frame, at once: its deadline comes due
+    /// now (cc's `IMMEDIATE` deadline, a task of its own), not here, so that
+    /// every local root a context lost goes to has let its tiles go, and
+    /// each is told what those drawn before it took, before it rasters.
     pub(crate) fn did_lose_layer_tree_frame_sink(&mut self) {
         self.host_impl.did_lose_layer_tree_frame_sink();
         self.needs_redraw = true;
-        if self.commit_deadline.take().is_some() {
-            self.finish_begin_frame();
+        if self.commit_deadline.is_some() {
+            self.commit_deadline = Some(Instant::now());
         }
         self.update_needs_begin_frame();
     }
@@ -2808,17 +2812,30 @@ mod tests {
         s.proxy.begin_main_frame_aborted();
         s.viz.take();
 
-        // 3. Context-lost preemption: did_lose_layer_tree_frame_sink() draws
-        //    re-rastered frame immediately instead of stalling on main.
+        // 3. Context-lost preemption: did_lose_layer_tree_frame_sink() brings
+        //    the deadline in to now instead of stalling on main, and the
+        //    re-rastered frame is drawn as it fires, not before.
         let t4 = t0 + Duration::from_millis(64);
         s.proxy.begin_frame_at(args(5), t4);
         assert_eq!(s.proxy.commit_deadline(), Some(t4 + deadline));
         s.proxy.did_lose_layer_tree_frame_sink();
+        assert!(
+            s.proxy
+                .commit_deadline()
+                .is_some_and(|due| due <= Instant::now()),
+            "context loss during deadline wait must bring the deadline in"
+        );
+        let lost_viz = s.viz.take();
+        assert!(
+            !lost_viz.iter().any(|m| matches!(m, ToViz::Frame { .. })),
+            "the frame waits for the deadline: {lost_viz:?}"
+        );
+        s.proxy.on_begin_frame_deadline();
         assert_eq!(s.proxy.commit_deadline(), None);
         let lost_viz = s.viz.take();
         assert!(
             lost_viz.iter().any(|m| matches!(m, ToViz::Frame { .. })),
-            "context loss during deadline wait must redraw immediately: {lost_viz:?}"
+            "context loss during deadline wait must redraw at the deadline: {lost_viz:?}"
         );
         s.proxy.begin_main_frame_aborted();
     }

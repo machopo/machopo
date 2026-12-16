@@ -234,6 +234,23 @@ fn share_tile_memory(proxies: &mut HashMap<LocalFrameToken, ProxyImpl>) {
     }
 }
 
+/// Fires the commit deadlines due by `now`, each local root told what the
+/// others hold first: one drawing at its deadline may raster tiles, and
+/// several may come due at once.
+fn fire_commit_deadlines(proxies: &mut HashMap<LocalFrameToken, ProxyImpl>, now: Instant) {
+    let due: Vec<LocalFrameToken> = proxies
+        .iter()
+        .filter(|(_, proxy)| proxy.commit_deadline().is_some_and(|d| d <= now))
+        .map(|(token, _)| *token)
+        .collect();
+    for token in due {
+        share_tile_memory(proxies);
+        if let Some(proxy) = proxies.get_mut(&token) {
+            proxy.on_begin_frame_deadline();
+        }
+    }
+}
+
 impl CompositorRunner {
     /// The compositor thread's loop: runs tasks in FIFO order until
     /// [`CompositorTask::Exit`] (or all senders drop). Viz may still hold a
@@ -257,12 +274,7 @@ impl CompositorRunner {
             // Fire any commit deadline that already elapsed (e.g. while
             // draining a burst of tasks for another local root in this process).
             if proxies.values().any(|p| p.commit_deadline().is_some()) {
-                let now = Instant::now();
-                for proxy in proxies.values_mut() {
-                    if proxy.commit_deadline().is_some_and(|d| d <= now) {
-                        proxy.on_begin_frame_deadline();
-                    }
-                }
+                fire_commit_deadlines(&mut proxies, Instant::now());
             }
             // Always prioritize queued tasks (BeginFrame, Commit, Input, etc.)
             // over idle background prepaint.
@@ -298,12 +310,7 @@ impl CompositorRunner {
                         Some(deadline) => match self.rx.recv_deadline(deadline) {
                             Ok(task) => task,
                             Err(RecvTimeoutError::Timeout) => {
-                                let now = Instant::now().max(deadline);
-                                for proxy in proxies.values_mut() {
-                                    if proxy.commit_deadline().is_some_and(|d| d <= now) {
-                                        proxy.on_begin_frame_deadline();
-                                    }
-                                }
+                                fire_commit_deadlines(&mut proxies, Instant::now().max(deadline));
                                 continue;
                             }
                             Err(RecvTimeoutError::Disconnected) => break,
@@ -1477,6 +1484,95 @@ mod tests {
         assert_eq!(made, 8, "the second's visible tiles all come");
         until_alive(&first_gpu, 8, "the first lets its prepaint go");
         drop((first, second));
+        assert!(handle.shutdown());
+    }
+
+    /// Local roots that lose their context while each waits for a main
+    /// frame till its deadline draw at once, their deadlines due together,
+    /// and raster their visible tiles again: each takes what those before
+    /// it left of the process's tile memory, not all of it. Two of three
+    /// fit.
+    #[test]
+    fn local_roots_drawn_at_one_deadline_share_the_tile_memory() {
+        const TILE: u64 = 64 * 64 * 4;
+        let (viz_sender, compositor) = channel();
+        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+        // How many of its shared images each had when its frame went.
+        let (alive_tx, alive_rx) = unbounded::<usize>();
+        let mut roots: Vec<_> = (1..=3)
+            .map(|byte| {
+                let gpu = Arc::new(FakeGpu::default());
+                let on_submit = Arc::clone(&gpu);
+                let alive_tx = alive_tx.clone();
+                let (main_tx, main_rx) = unbounded();
+                let root = token(byte);
+                let mut host = LayerTreeHost::new_threaded(
+                    root,
+                    LayerTreeSettings {
+                        default_tile_size: 64,
+                        shared_images: Arc::clone(&gpu.images),
+                        wait_for_all_pipeline_stages_before_draw: false,
+                        // Not to come before the context lost does.
+                        begin_impl_frame_deadline: Some(TIMEOUT),
+                        tile_memory_limit: 16 * TILE,
+                        ..LayerTreeSettings::default()
+                    },
+                    Box::new(move |_: LocalSurfaceId, _: CompositorFrame| {
+                        let _ = alive_tx.send(on_submit.alive());
+                    }),
+                    &handle,
+                    move |task| main_tx.send(task).unwrap(),
+                    unbounded().0.into(),
+                );
+                host.set_viewport_rect_and_scale(
+                    Size::new(249, 124),
+                    1.0,
+                    LocalSurfaceId::default(),
+                );
+                host.set_root_layer(dotted_layer());
+                (root, host, main_rx)
+            })
+            .collect();
+        let begin_frame = |root, sequence| {
+            viz_sender
+                .send(
+                    Some(root),
+                    CompositorMsg::BeginFrame(BeginFrameArgs {
+                        sequence,
+                        frame_time: 0.0,
+                        interval_ms: 1000.0 * TIMEOUT.as_secs_f64(),
+                    }),
+                )
+                .unwrap();
+        };
+        let main_frame_asked = |main_rx: &crossbeam_channel::Receiver<ToMainThread>| {
+            assert!(matches!(
+                main_rx.recv_timeout(TIMEOUT),
+                Ok(ToMainThread::BeginMainFrame { .. })
+            ));
+        };
+        // Each drawn once.
+        for (root, host, main_rx) in &mut roots {
+            host.set_needs_begin_main_frame(true);
+            begin_frame(*root, 1);
+            main_frame_asked(main_rx);
+            host.commit(Vec::new());
+            alive_rx.recv_timeout(TIMEOUT).unwrap();
+        }
+        // Each waits for a main frame till its deadline, and loses its
+        // tiles.
+        for (root, host, main_rx) in &mut roots {
+            host.set_needs_begin_main_frame(true);
+            begin_frame(*root, 2);
+            main_frame_asked(main_rx);
+        }
+        viz_sender.send(None, CompositorMsg::ContextLost).unwrap();
+        let mut alive: Vec<usize> = (0..3)
+            .map(|_| alive_rx.recv_timeout(TIMEOUT).unwrap())
+            .collect();
+        alive.sort_unstable();
+        assert_eq!(alive, [0, 8, 8]);
+        drop(roots);
         assert!(handle.shutdown());
     }
 

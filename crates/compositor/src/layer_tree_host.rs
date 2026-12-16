@@ -57,6 +57,10 @@ pub struct LayerTreeSettings {
     /// first: past it the tiles furthest from the viewport go, and visible
     /// ones that don't fit are drawn in their layer's background color.
     pub tile_memory_limit: u64,
+    /// How many tiles with pixels (each a shared image) are kept, by all of
+    /// the process's local roots together, as their bytes are (cc's
+    /// `ManagedMemoryPolicy::num_resources_limit`).
+    pub tile_image_limit: usize,
 }
 
 impl std::fmt::Debug for LayerTreeSettings {
@@ -71,6 +75,7 @@ impl std::fmt::Debug for LayerTreeSettings {
             .field("num_raster_threads", &self.num_raster_threads)
             .field("raster_pool", &self.raster_pool.is_some())
             .field("tile_memory_limit", &self.tile_memory_limit)
+            .field("tile_image_limit", &self.tile_image_limit)
             .finish()
     }
 }
@@ -85,6 +90,7 @@ impl Default for LayerTreeSettings {
             num_raster_threads: 1,
             raster_pool: None,
             tile_memory_limit: protocol::viz::DEFAULT_TILE_MEMORY_LIMIT,
+            tile_image_limit: protocol::viz::TILE_IMAGES_PER_PROCESS,
         }
     }
 }

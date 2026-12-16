@@ -314,6 +314,12 @@ PROTOCOL_ALLOWED = {
             "browser and Viz",
         "frame_token: Option<Arc<dyn Fn(u64, LocalSurfaceId) + Send + Sync>>,": "browser and Viz",
         "on_token: impl Fn(u64, LocalSurfaceId) + Send + Sync + 'static,": "browser and Viz",
+        "context_lost: Option<Arc<dyn Fn() + Send + Sync>>,": "browser and Viz",
+        "pub fn with_context_lost(mut self, lost: impl Fn() + Send + Sync + 'static) -> Self {":
+            "browser and Viz",
+        "bad_message: Option<Arc<dyn Fn() + Send + Sync>>,": "browser and Viz",
+        "pub fn with_bad_message(mut self, bad: impl Fn() + Send + Sync + 'static) -> Self {":
+            "browser and Viz",
     },
     "crates/protocol/src/prescan.rs": {
         "mut found: impl FnMut(&[(Vec<u8>, Vec<u8>)]) -> Option<T>,":

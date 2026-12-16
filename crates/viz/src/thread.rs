@@ -31,7 +31,7 @@ use protocol::viz::{
 };
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
-use crate::display::{DisplayCore, SharedImageHandle};
+use crate::display::{DisplayCore, SharedImageFailure, SharedImageHandle};
 use crate::{
     AggregatedFrame, BeginFrameSource, CopyFailure, DirectRenderer, DisplayScheduler,
     HitTestObserver, OwnedAggregatedFrame,
@@ -98,12 +98,14 @@ enum GpuToViz {
     SwapAck {
         retry_copy_requests: Vec<CopyOutputRequest>,
     },
-    /// `DirectRenderer::create_shared_image` returned `None` (e.g. lost GPU),
-    /// so `VizCompositorThread` can reclaim the quota slot if still current.
+    /// `DirectRenderer::create_shared_image` made none, so
+    /// `VizCompositorThread` can reclaim the quota slot if still current,
+    /// and tell the client why.
     SharedImageFailed {
         sink: FrameSinkId,
         mailbox: Mailbox,
         id: SharedImageId,
+        failure: SharedImageFailure,
     },
 }
 
@@ -195,15 +197,23 @@ fn run_gpu_main<R: DirectRenderer>(mut renderer: R, rx: Receiver<VizToGpu>, tx: 
                 // `Arc` buffers reach strong_count == 1 and IPC shared-memory
                 // regions return cleanly.
                 drop(pixels);
-                if let Some(handle) = created {
-                    gpu_images.insert(id, handle);
-                    images_created_since_flush = true;
-                } else {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "legacy unhandled send result"
-                    )]
-                    let _ = tx.send(GpuToViz::SharedImageFailed { sink, mailbox, id });
+                match created {
+                    Ok(handle) => {
+                        gpu_images.insert(id, handle);
+                        images_created_since_flush = true;
+                    }
+                    Err(failure) => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy unhandled send result"
+                        )]
+                        let _ = tx.send(GpuToViz::SharedImageFailed {
+                            sink,
+                            mailbox,
+                            id,
+                            failure,
+                        });
+                    }
                 }
                 if let Some(observer) = observer {
                     observer.on_pixels_returned(mailbox);
@@ -449,7 +459,8 @@ where
 
             let handle_gpu_msg = |msg: GpuToViz,
                                   scheduler: &mut DisplayScheduler,
-                                  core: &mut DisplayCore| match msg {
+                                  core: &mut DisplayCore,
+                                  clients: &HashMap<FrameSinkId, BeginFrameObserver>| match msg {
                 GpuToViz::Ready => {}
                 GpuToViz::SwapAck {
                     retry_copy_requests,
@@ -457,12 +468,25 @@ where
                     scheduler.on_swap_ack();
                     core.requeue_copy_requests(retry_copy_requests);
                 }
-                GpuToViz::SharedImageFailed { sink, mailbox, id } => {
-                    core.remove_shared_image_if(sink, mailbox, |handle| {
-                        handle
-                            .downcast_ref::<SharedImageLease>()
-                            .is_some_and(|lease| lease.id == id)
-                    });
+                GpuToViz::SharedImageFailed {
+                    sink,
+                    mailbox,
+                    id,
+                    failure,
+                } => {
+                    let tell = core.shared_image_failed(
+                        sink,
+                        mailbox,
+                        |handle| {
+                            handle
+                                .downcast_ref::<SharedImageLease>()
+                                .is_some_and(|lease| lease.id == id)
+                        },
+                        failure,
+                    );
+                    if let Some(client) = clients.get(&sink) {
+                        tell.tell(client);
+                    }
                 }
             };
 
@@ -500,7 +524,7 @@ where
 
                 match wait_for_event(&rx, &from_gpu, vsync.external_receiver(), wait) {
                     WakeEvent::Viz(msg) => first_viz = Some(msg),
-                    WakeEvent::Gpu(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core),
+                    WakeEvent::Gpu(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core, &clients),
                     WakeEvent::VSync(tick) => external_tick = Some(tick),
                     WakeEvent::VSyncDisconnected => {
                         tracing::warn!(
@@ -516,7 +540,7 @@ where
                 // before we decide whether to draw this batch.
                 loop {
                     match from_gpu.try_recv() {
-                        Ok(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core),
+                        Ok(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core, &clients),
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => break 'run,
                     }
@@ -567,9 +591,8 @@ where
                                 pixels,
                             },
                         ) => {
-                            if let Some(charge) =
-                                core.validate_shared_image(sink, mailbox, size, pixels.len())
-                            {
+                            match core.validate_shared_image(sink, mailbox, size, pixels.len()) {
+                                Ok(charge) => {
                                 let id = SharedImageId(next_shared_image_id.get_next());
                                 let lease: SharedImageHandle = Arc::new(SharedImageLease {
                                     id,
@@ -590,10 +613,14 @@ where
                                     break 'run;
                                 }
                                 shared_images_queued = true;
-                            } else {
-                                drop(pixels);
-                                if let Some(client) = clients.get(&sink) {
-                                    client.on_pixels_returned(mailbox);
+                                }
+                                Err(not_made) => {
+                                    drop(pixels);
+                                    let tell = core.refuse(not_made);
+                                    if let Some(client) = clients.get(&sink) {
+                                        client.on_pixels_returned(mailbox);
+                                        tell.tell(client);
+                                    }
                                 }
                             }
                         }
@@ -675,7 +702,7 @@ where
                 // Drain any GPU acks that arrived while processing VizMsgs.
                 loop {
                     match from_gpu.try_recv() {
-                        Ok(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core),
+                        Ok(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core, &clients),
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => break 'run,
                     }
@@ -854,13 +881,13 @@ mod tests {
             &mut self,
             _: Size,
             _: crate::display::Pixels<'_>,
-        ) -> Option<crate::display::SharedImageHandle> {
+        ) -> Result<crate::display::SharedImageHandle, SharedImageFailure> {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "a test's count: far from wrapping"
             )]
             self.0.fetch_add(1, Ordering::Relaxed);
-            Some(Arc::new(()))
+            Ok(Arc::new(()))
         }
     }
 
@@ -975,6 +1002,123 @@ mod tests {
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();
         assert_eq!(made.load(Ordering::Relaxed), 1);
+    }
+
+    /// Makes shared images as [`Making`] does, but the GPU has no memory
+    /// for the first.
+    struct FirstOutOfMemory {
+        made: Arc<AtomicU32>,
+        failed: bool,
+    }
+
+    impl DirectRenderer for FirstOutOfMemory {
+        fn resize(&mut self, _: Size) {}
+        fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {}
+        fn create_shared_image(
+            &mut self,
+            _: Size,
+            _: crate::display::Pixels<'_>,
+        ) -> Result<crate::display::SharedImageHandle, SharedImageFailure> {
+            if !std::mem::replace(&mut self.failed, true) {
+                return Err(SharedImageFailure::OutOfMemory);
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a test's count: far from wrapping"
+            )]
+            self.made.fetch_add(1, Ordering::Relaxed);
+            Ok(Arc::new(()))
+        }
+    }
+
+    /// What a client is told, in order.
+    fn telling(told: &crossbeam_channel::Sender<&'static str>) -> BeginFrameObserver {
+        let (lost, bad) = (told.clone(), told.clone());
+        BeginFrameObserver::new(|_| {})
+            .with_context_lost(move || lost.send("context lost").unwrap())
+            .with_bad_message(move || bad.send("bad message").unwrap())
+    }
+
+    fn create(tx: &Sender<VizMsg>, sink: FrameSinkId, mailbox: u64) {
+        tx.send(VizMsg::FrameSink(
+            sink,
+            CompositorFrameSinkMsg::CreateSharedImage {
+                mailbox: Mailbox(mailbox),
+                size: Size::new(1, 1),
+                pixels: protocol::RegionBuffer::from(bytes::Bytes::from_static(&[0; 4])),
+            },
+        ))
+        .unwrap();
+    }
+
+    /// A client whose process asks past its limit is told it sent a bad
+    /// message, and one with every client's at theirs that its context is
+    /// lost; so is one the GPU has no memory for, whose room is given back.
+    #[test]
+    fn the_thread_tells_a_client_of_an_image_not_made() {
+        const TAB: FrameSinkId = FrameSinkId {
+            client_id: 1,
+            sink_id: 1,
+        };
+        const OTHER: FrameSinkId = FrameSinkId {
+            client_id: 2,
+            sink_id: 1,
+        };
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let made = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = unbounded();
+        let renderer = FirstOutOfMemory {
+            made: made.clone(),
+            failed: false,
+        };
+        let limits = protocol::viz::SharedImageLimits {
+            bytes_per_client: 100,
+            images_per_client: 1,
+            bytes: 4,
+        };
+        let thread =
+            spawn_viz_compositor_thread(rx, root, BeginFrameSource::new(), limits, move || {
+                Ok(renderer)
+            })
+            .unwrap();
+        let (to_tab, tab_told) = unbounded();
+        let (to_other, other_told) = unbounded();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            root,
+            ChildProcessId::BROWSER,
+            BeginFrameObserver::new(|_| {}),
+        ))
+        .unwrap();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            TAB,
+            ChildProcessId(1),
+            telling(&to_tab),
+        ))
+        .unwrap();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            OTHER,
+            ChildProcessId(2),
+            telling(&to_other),
+        ))
+        .unwrap();
+        // None on the GPU: its room is the next's.
+        create(&tx, TAB, 1);
+        assert_eq!(
+            tab_told.recv_timeout(Duration::from_secs(60)).unwrap(),
+            "context lost"
+        );
+        create(&tx, TAB, 2);
+        // Past the process's one, and every client's 4 bytes.
+        create(&tx, TAB, 3);
+        create(&tx, OTHER, 1);
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+        assert_eq!(made.load(Ordering::Relaxed), 1);
+        assert_eq!(tab_told.try_iter().collect::<Vec<_>>(), ["bad message"]);
+        assert_eq!(other_told.try_iter().collect::<Vec<_>>(), ["context lost"]);
     }
 
     /// The renderer is shut down as the thread ends, told to or with no
@@ -1613,11 +1757,11 @@ mod tests {
                 &mut self,
                 _: Size,
                 _: crate::Pixels<'_>,
-            ) -> Option<SharedImageHandle> {
+            ) -> Result<SharedImageHandle, SharedImageFailure> {
                 self.next_id += 1;
                 let handle = Arc::new(self.next_id);
                 self.made.lock().unwrap().push(Arc::downgrade(&handle));
-                Some(handle)
+                Ok(handle)
             }
             fn flush_shared_images(&mut self) {
                 self.flushed.store(true, Ordering::Relaxed);

@@ -516,6 +516,19 @@ impl RendererHandle {
         }
     }
 
+    /// Tells the renderer's compositor, all its local roots, that Viz had
+    /// no memory for a shared image of the process's: their tiles' images
+    /// are the process's (Chromium's GPU channel, lost, is the process's).
+    pub(crate) fn context_lost_sender(&self) -> impl Fn() + Send + Sync + 'static {
+        let to_compositor = self.to_compositor.clone();
+        move || {
+            log_unsent(
+                to_compositor.send(None, CompositorMsg::ContextLost),
+                "context lost",
+            );
+        }
+    }
+
     /// Tells this local root's compositor that Viz has done with the pixels
     /// of its shared image `mailbox`.
     pub(crate) fn pixels_returned_sender(

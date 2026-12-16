@@ -1688,9 +1688,24 @@ impl WebContents {
     ) -> BeginFrameObserver {
         let on_first = self.launch.on_event.clone();
         let on_token = self.launch.on_event.clone();
+        let on_bad = self.launch.on_event.clone();
         let tab = self.tab;
+        let renderer = handle.id();
         BeginFrameObserver::new(handle.begin_frame_sender())
             .with_pixels_returned(handle.pixels_returned_sender())
+            .with_context_lost(handle.context_lost_sender())
+            // As the IO thread tells of the messages it checks: Viz counts
+            // the process's shared images.
+            .with_bad_message(move || {
+                let on_event = on_bad.lock().unwrap_or_else(|e| e.into_inner());
+                on_event(
+                    Some(tab),
+                    ContentsEvent::BadMessage {
+                        renderer,
+                        reason: BadMessageReason::SharedImagesPastLimit,
+                    },
+                );
+            })
             .with_first_frame(move || {
                 let on_event = on_first.lock().unwrap_or_else(|e| e.into_inner());
                 on_event(Some(tab), ContentsEvent::FirstFrame(sink));

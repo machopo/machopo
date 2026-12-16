@@ -763,13 +763,7 @@ fn drive_with_partition(
                     pixels,
                 },
             ))) => {
-                display.create_shared_image(sink, mailbox, size, &pixels);
-                display.flush_shared_images();
-                // The buffer is the renderer's again.
-                drop(pixels);
-                if let Some(client) = clients.get(&sink) {
-                    client.on_pixels_returned(mailbox);
-                }
+                create_shared_image(&mut display, &clients, sink, mailbox, size, pixels);
             }
             Ok(Event::Viz(VizMsg::FrameSink(
                 sink,
@@ -1057,6 +1051,27 @@ fn drive_with_partition(
     Ok((frame, results))
 }
 
+/// A renderer's `CreateSharedImage`, as Viz takes it: made on the GPU or
+/// not, its pixels' buffer handed back, and its client told what comes
+/// of one not made.
+fn create_shared_image<R: viz::DirectRenderer>(
+    display: &mut Display<R>,
+    clients: &HashMap<protocol::viz::FrameSinkId, protocol::viz::BeginFrameObserver>,
+    sink: protocol::viz::FrameSinkId,
+    mailbox: protocol::viz::Mailbox,
+    size: Size,
+    pixels: protocol::RegionBuffer,
+) {
+    let tell = display.create_shared_image(sink, mailbox, size, &pixels);
+    display.flush_shared_images();
+    // The buffer is the renderer's again.
+    drop(pixels);
+    if let Some(client) = clients.get(&sink) {
+        client.on_pixels_returned(mailbox);
+        tell.tell(client);
+    }
+}
+
 /// Delivers surface-activation callbacks, draws when `display.needs_draw()`,
 /// and advances `drawn_token` strictly when the main root sink activated.
 #[expect(
@@ -1160,7 +1175,7 @@ mod tests {
     use protocol::viz::{
         BeginFrameObserver, ChildProcessId, CompositorFrame, CompositorFrameMetadata,
         CompositorRenderPass, CopyOutputResult, DrawQuad, EmbedToken, FrameSinkId, LocalSurfaceId,
-        Material, RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
+        Mailbox, Material, RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
     };
 
     struct CopyingRenderer {
@@ -1182,6 +1197,61 @@ mod tests {
                 pixels: frame.background_color.premultiplied().to_vec(),
             })
         }
+        fn create_shared_image(
+            &mut self,
+            _: Size,
+            _: viz::Pixels<'_>,
+        ) -> Result<std::sync::Arc<dyn std::any::Any + Send + Sync>, viz::SharedImageFailure>
+        {
+            Ok(Arc::new(()))
+        }
+    }
+
+    /// A shared image Viz doesn't make is told of to its client, as Viz
+    /// would: one past its process's limit as a bad message, one past
+    /// every client's as a context lost; the pixels come back either way.
+    #[test]
+    fn headless_tells_a_client_of_a_shared_image_not_made() {
+        let root = FrameSinkId {
+            client_id: 1,
+            sink_id: 1,
+        };
+        let child = FrameSinkId {
+            client_id: 2,
+            sink_id: 1,
+        };
+        let mut display = Display::new(CopyingRenderer { draws: 0 }, root);
+        display.add_frame_sink(root, ChildProcessId(1));
+        display.add_frame_sink(child, ChildProcessId(2));
+        display.set_shared_image_limits(protocol::viz::SharedImageLimits {
+            bytes_per_client: 100,
+            images_per_client: 1,
+            bytes: 4,
+        });
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let observer = |sink: &'static str| {
+            let (returned, lost, bad) = (told.clone(), told.clone(), told.clone());
+            BeginFrameObserver::new(|_| {})
+                .with_pixels_returned(move |_| returned.lock().unwrap().push((sink, "returned")))
+                .with_context_lost(move || lost.lock().unwrap().push((sink, "context lost")))
+                .with_bad_message(move || bad.lock().unwrap().push((sink, "bad message")))
+        };
+        let clients = HashMap::from([(root, observer("root")), (child, observer("child"))]);
+        let pixel = || protocol::RegionBuffer::from(ipc::local::writer(4).unwrap());
+        let one = Size::new(1, 1);
+        create_shared_image(&mut display, &clients, root, Mailbox(1), one, pixel());
+        create_shared_image(&mut display, &clients, root, Mailbox(2), one, pixel());
+        create_shared_image(&mut display, &clients, child, Mailbox(1), one, pixel());
+        assert_eq!(
+            *told.lock().unwrap(),
+            [
+                ("root", "returned"),
+                ("root", "returned"),
+                ("root", "bad message"),
+                ("child", "returned"),
+                ("child", "context lost"),
+            ]
+        );
     }
 
     #[test]

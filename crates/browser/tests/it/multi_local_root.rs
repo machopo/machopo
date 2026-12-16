@@ -20,7 +20,7 @@
 //!    independent commits and painting to distinct `FrameSinkId`s, and
 //!    destroying one leaves the other unaffected.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,8 @@ use protocol::renderer::{
 };
 use protocol::sandbox::SandboxFlags;
 use protocol::viz::{
-    CompositorFrame, CompositorFrameSinkMsg, FrameSinkId, LocalSurfaceId, Mailbox, Material, VizMsg,
+    BeginFrameObserver, CompositorFrame, CompositorFrameSinkMsg, FrameSinkId, LocalSurfaceId,
+    Mailbox, Material, VizMsg,
 };
 use protocol::{DevToolsFrameToken, LocalFrameToken, PageToken, TabId};
 use serde_json::{Value, json};
@@ -105,6 +106,10 @@ struct MultiSinkViz {
     tx: Sender<VizMsg>,
     colors: Arc<Mutex<HashMap<FrameSinkId, [u8; 4]>>>,
     frame_counts: Arc<Mutex<HashMap<FrameSinkId, usize>>>,
+    /// Each sink's way to its client, to tell it what Viz would.
+    observers: Arc<Mutex<HashMap<FrameSinkId, BeginFrameObserver>>>,
+    /// The shared images each sink's client has made and not destroyed.
+    live: Arc<Mutex<HashMap<FrameSinkId, HashSet<Mailbox>>>>,
 }
 
 impl MultiSinkViz {
@@ -112,8 +117,12 @@ impl MultiSinkViz {
         let (tx, rx) = unbounded::<VizMsg>();
         let colors: Arc<Mutex<HashMap<FrameSinkId, [u8; 4]>>> = Arc::default();
         let frame_counts: Arc<Mutex<HashMap<FrameSinkId, usize>>> = Arc::default();
+        let observers: Arc<Mutex<HashMap<FrameSinkId, BeginFrameObserver>>> = Arc::default();
+        let live: Arc<Mutex<HashMap<FrameSinkId, HashSet<Mailbox>>>> = Arc::default();
         let colors_bg = colors.clone();
         let counts_bg = frame_counts.clone();
+        let observers_bg = observers.clone();
+        let live_bg = live.clone();
         std::thread::spawn(move || {
             let mut begin_frames = BeginFrameSource::new();
             let mut images: HashMap<FrameSinkId, HashMap<Mailbox, [u8; 4]>> = HashMap::new();
@@ -130,11 +139,22 @@ impl MultiSinkViz {
                             mailbox, pixels, ..
                         },
                     )) => {
+                        live_bg
+                            .lock()
+                            .unwrap()
+                            .entry(sink)
+                            .or_default()
+                            .insert(mailbox);
                         if let Some(rgba) = center_rgba(pixels) {
                             images.entry(sink).or_default().insert(mailbox, rgba);
                         }
                     }
                     Ok(VizMsg::FrameSink(sink, msg)) => {
+                        if let CompositorFrameSinkMsg::DestroySharedImage { mailbox } = &msg
+                            && let Some(live) = live_bg.lock().unwrap().get_mut(&sink)
+                        {
+                            live.remove(mailbox);
+                        }
                         if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = &msg {
                             let made = images.entry(sink).or_default();
                             if let Some(rgba) = sample_frame_rgba(frame, made) {
@@ -146,6 +166,7 @@ impl MultiSinkViz {
                     }
                     Ok(VizMsg::InvalidateFrameSinkId(sink)) => begin_frames.remove_client(sink),
                     Ok(VizMsg::RegisterFrameSinkId(sink, _, observer)) => {
+                        observers_bg.lock().unwrap().insert(sink, observer.clone());
                         begin_frames
                             .add_client(sink, Box::new(move |args| observer.on_begin_frame(args)));
                     }
@@ -158,7 +179,22 @@ impl MultiSinkViz {
             tx,
             colors,
             frame_counts,
+            observers,
+            live,
         }
+    }
+
+    fn observer(&self, sink: FrameSinkId) -> BeginFrameObserver {
+        self.observers.lock().unwrap()[&sink].clone()
+    }
+
+    fn live(&self, sink: FrameSinkId) -> HashSet<Mailbox> {
+        self.live
+            .lock()
+            .unwrap()
+            .get(&sink)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn color(&self, sink: FrameSinkId) -> Option<[u8; 4]> {
@@ -520,6 +556,57 @@ fn two_tabs_share_one_process_and_paint_independently_in_process() {
 #[test]
 fn two_tabs_share_one_process_and_paint_independently_multi_process() {
     run_two_tabs_share_process_and_paint(as_a_process(), true);
+}
+
+/// What Viz tells of shared images it didn't make reaches the renderer
+/// process, through any of its sinks: a context lost has every local root
+/// of it let its images go and make them again, and a bad message ends it,
+/// in each tab it is in.
+fn run_viz_tells_the_renderer_process_of_images_not_made(launcher: RendererLauncher) {
+    // A dot: its tile has pixels, a shared image.
+    let page = r#"<!DOCTYPE html><style>html,body{margin:0;background:#fff}</style>
+        <div style="position:absolute;left:10px;top:10px;width:4px;height:4px;background:#000"></div>"#;
+    let srv = server(&[("/dot", Route::ok("text/html", page))]);
+    let mut browser = SharedBrowser::new(launcher);
+    let bi = BrowsingInstanceId::new();
+    let tab_a = browser.open_tab(bi, Size::new(100, 80));
+    let tab_b = browser.open_tab(bi, Size::new(100, 80));
+    browser.load_and_wait_finish(tab_a, &srv.url("/dot"));
+    browser.load_and_wait_finish(tab_b, &srv.url("/dot"));
+    assert_eq!(
+        browser.tab(tab_a).renderer_id(),
+        browser.tab(tab_b).renderer_id()
+    );
+    let sinks = [
+        browser.tab(tab_a).frame_sink_id(),
+        browser.tab(tab_b).frame_sink_id(),
+    ];
+    browser.wait_for(|b, _| sinks.iter().all(|&sink| !b.viz.live(sink).is_empty()));
+    let before = sinks.map(|sink| browser.viz.live(sink));
+
+    browser.viz.observer(sinks[0]).on_context_lost();
+    browser.wait_for(|b, _| {
+        sinks.iter().zip(&before).all(|(&sink, old)| {
+            let now = b.viz.live(sink);
+            !now.is_empty() && now.is_disjoint(old)
+        })
+    });
+    assert!(!browser.tab(tab_a).is_crashed());
+
+    browser.viz.observer(sinks[1]).on_bad_message();
+    browser.wait_for(|b, _| b.tab(tab_a).is_crashed() && b.tab(tab_b).is_crashed());
+    assert!(browser.close_tab(tab_a));
+    assert!(browser.close_tab(tab_b));
+}
+
+#[test]
+fn viz_tells_the_renderer_process_of_images_not_made_in_process() {
+    run_viz_tells_the_renderer_process_of_images_not_made(in_process_launcher());
+}
+
+#[test]
+fn viz_tells_the_renderer_process_of_images_not_made_multi_process() {
+    run_viz_tells_the_renderer_process_of_images_not_made(as_a_process());
 }
 
 fn run_devtools_isolation_and_breakpoint_destroy(launcher: RendererLauncher) {

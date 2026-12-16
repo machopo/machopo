@@ -5,14 +5,51 @@ use std::sync::Arc;
 use gfx::Size;
 use protocol::SharedBuffer;
 use protocol::viz::{
-    AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CopyOutputRequest, CopyOutputResult,
-    FrameSinkId, LocalSurfaceId, Mailbox, SharedImageLimits, pixels_fit,
+    AggregatedHitTestRegion, BeginFrameObserver, ChildProcessId, CompositorFrame,
+    CopyOutputRequest, CopyOutputResult, FrameSinkId, LocalSurfaceId, Mailbox, SharedImageLimits,
+    pixels_fit,
 };
 
 /// A shared image as its renderer keeps it (its texture): what Viz's table
 /// and the frames that draw it hold. The renderer that made it knows what
 /// is behind it; it never leaves Viz.
 pub type SharedImageHandle = Arc<dyn Any + Send + Sync>;
+
+/// Why a renderer made no shared image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedImageFailure {
+    /// No GPU to put it on (none yet, or a lost one not made again yet),
+    /// or a renderer that keeps no shared images: every client hears of a
+    /// new GPU as one (`ContextLostObserver`), and makes its images again.
+    NoGpu,
+    /// The GPU had no memory for it: its client's process is told
+    /// ([`TellClient::ContextLost`]).
+    OutOfMemory,
+}
+
+/// What a client is told of a shared image Viz didn't make for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TellClient {
+    /// Nothing: it was made, it wasn't one to make (a frame that draws it
+    /// draws nothing of it), or what its process was told still stands.
+    Nothing,
+    /// Its process asked for more than it may have: the browser ends it.
+    BadMessage,
+    /// There was no memory for it: its process's compositor lets its
+    /// tiles go and rasters them again.
+    ContextLost,
+}
+
+impl TellClient {
+    /// Tells `client`, as its process's way to the browser.
+    pub fn tell(self, client: &BeginFrameObserver) {
+        match self {
+            Self::Nothing => {}
+            Self::BadMessage => client.on_bad_message(),
+            Self::ContextLost => client.on_context_lost(),
+        }
+    }
+}
 
 /// Callback invoked on the Viz thread whenever [`Display::draw_and_swap`]
 /// produces a changed [`AggregatedHitTestRegion`] snapshot.
@@ -42,15 +79,14 @@ pub trait DirectRenderer {
         Err(CopyFailure::Unsupported)
     }
     /// Puts `pixels` (tightly packed RGBA, premultiplied, of `size`, which
-    /// the caller has checked) on the GPU as a shared image. `None` if
-    /// there is no GPU to put them on (none yet, or a lost one not made
-    /// again yet), or the renderer keeps no shared images.
+    /// the caller has checked) on the GPU as a shared image, or says why
+    /// it didn't.
     fn create_shared_image(
         &mut self,
         _size: Size,
         _pixels: Pixels<'_>,
-    ) -> Option<SharedImageHandle> {
-        None
+    ) -> Result<SharedImageHandle, SharedImageFailure> {
+        Err(SharedImageFailure::NoGpu)
     }
     /// Sends the GPU what the shared images made since the last call were
     /// made from: after a batch of them, not each.
@@ -72,6 +108,46 @@ struct SharedImageUsage {
     bytes: u64,
     /// The most each process's have taken, for the log.
     most: HashMap<ChildProcessId, u64>,
+    /// What a process was told of images not made, as long as it stands:
+    /// what comes of it is on its way, and it isn't told again till then
+    /// (Chromium's GPU process stops the client's channel at the first,
+    /// and takes nothing more from it).
+    told: HashMap<ChildProcessId, Told>,
+}
+
+/// What a process was told of an image not made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Told {
+    /// Till it has no images left: its compositor, told, destroys them
+    /// all before it makes any again.
+    ContextLost,
+    /// Till its sinks go: the browser is ending it.
+    BadMessage,
+}
+
+/// Which of Viz's limits one more image is past.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Past {
+    /// Its process's: its images, or their bytes.
+    Process(&'static str),
+    /// The bytes of every client's together.
+    All,
+}
+
+/// Why Viz didn't make a client's shared image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotMade {
+    /// Not one to make: of a sink Viz doesn't know (as one of a renderer
+    /// being replaced), pixels not a texture's of its size, or a mailbox
+    /// the client has an image of.
+    Invalid,
+    /// Past what its process may have, which a process whose compositor
+    /// keeps its tiles to their memory never gets to: the
+    /// compositor's limits are half of these.
+    PastProcessLimit(ChildProcessId),
+    /// No memory for it: every client's together are at Viz's limit, or
+    /// the GPU had none.
+    NoMemory(ChildProcessId),
 }
 
 /// What a shared image is counted as: whose, and its bytes.
@@ -89,16 +165,39 @@ impl SharedImageUsage {
         process: ChildProcessId,
         bytes: u64,
         limits: &SharedImageLimits,
-    ) -> Option<&'static str> {
+    ) -> Option<Past> {
         let (process_bytes, images) = self.by_process.get(&process).copied().unwrap_or_default();
         if images >= limits.images_per_client {
-            Some("the client's images")
+            Some(Past::Process("the client's images"))
         } else if process_bytes.saturating_add(bytes) > limits.bytes_per_client {
-            Some("the client's bytes")
+            Some(Past::Process("the client's bytes"))
         } else if self.bytes.saturating_add(bytes) > limits.bytes {
-            Some("every client's bytes")
+            Some(Past::All)
         } else {
             None
+        }
+    }
+
+    /// Whether `process` is to be told `told` now: not if what it was
+    /// told before stands (a bad message, whatever comes after).
+    fn tell(&mut self, process: ChildProcessId, told: Told) -> bool {
+        match self.told.get(&process) {
+            Some(Told::BadMessage) => false,
+            Some(Told::ContextLost) if told == Told::ContextLost => false,
+            Some(Told::ContextLost) | None => {
+                self.told.insert(process, told);
+                true
+            }
+        }
+    }
+
+    /// `process` destroyed an image: with none left, the context lost it
+    /// was told of has been answered.
+    fn destroyed(&mut self, process: ChildProcessId) {
+        if !self.by_process.contains_key(&process)
+            && self.told.get(&process) == Some(&Told::ContextLost)
+        {
+            self.told.remove(&process);
         }
     }
 
@@ -307,11 +406,11 @@ impl DisplayCore {
         mailbox: Mailbox,
         size: Size,
         pixel_bytes: usize,
-    ) -> Option<SharedImageCharge> {
+    ) -> Result<SharedImageCharge, NotMade> {
         // The root's too: its images are counted with its process's.
         let Some(&process) = self.frame_sinks.get(&sink) else {
             tracing::debug!(?sink, "viz: no shared image for a sink it doesn't know");
-            return None;
+            return Err(NotMade::Invalid);
         };
         if size.is_empty() || !pixels_fit(size, pixel_bytes) {
             tracing::error!(
@@ -320,24 +419,58 @@ impl DisplayCore {
                 bytes = pixel_bytes,
                 "viz: not a shared image's pixels"
             );
-            return None;
+            return Err(NotMade::Invalid);
         }
         if self.shared_images.contains_key(&(sink, mailbox)) {
             tracing::error!(?sink, ?mailbox, "viz: a shared image made twice");
-            return None;
+            return Err(NotMade::Invalid);
         }
         let bytes = u64::try_from(pixel_bytes).unwrap_or(u64::MAX);
-        if let Some(past) = self.usage.past(process, bytes, &self.limits) {
-            tracing::error!(
-                ?sink,
-                ?process,
-                ?size,
-                past,
-                "viz: a shared image past the GPU memory's limit isn't made"
-            );
-            return None;
+        match self.usage.past(process, bytes, &self.limits) {
+            None => Ok(SharedImageCharge { process, bytes }),
+            Some(Past::Process(past)) => {
+                tracing::error!(
+                    ?sink,
+                    ?process,
+                    ?size,
+                    past,
+                    "viz: a shared image past its client process's limit: a bad message"
+                );
+                Err(NotMade::PastProcessLimit(process))
+            }
+            Some(Past::All) => {
+                tracing::warn!(
+                    ?sink,
+                    ?process,
+                    ?size,
+                    all = self.usage.bytes,
+                    "viz: every client's shared images at the limit: this one isn't made"
+                );
+                Err(NotMade::NoMemory(process))
+            }
         }
-        Some(SharedImageCharge { process, bytes })
+    }
+
+    /// What the client is told of an image not made for it: once a
+    /// process, till what it was told is answered.
+    pub(crate) fn refuse(&mut self, not_made: NotMade) -> TellClient {
+        match not_made {
+            NotMade::Invalid => TellClient::Nothing,
+            NotMade::PastProcessLimit(process) => {
+                if self.usage.tell(process, Told::BadMessage) {
+                    TellClient::BadMessage
+                } else {
+                    TellClient::Nothing
+                }
+            }
+            NotMade::NoMemory(process) => {
+                if self.usage.tell(process, Told::ContextLost) {
+                    TellClient::ContextLost
+                } else {
+                    TellClient::Nothing
+                }
+            }
+        }
     }
 
     pub(crate) fn insert_shared_image(
@@ -360,26 +493,58 @@ impl DisplayCore {
     }
 
     /// Reclaims a shared-image slot whose asynchronous GPU creation on
-    /// `CrGpuMain` returned `None` (e.g. lost device), provided the mailbox
-    /// still holds the same handle.
-    pub(crate) fn remove_shared_image_if(
+    /// `CrGpuMain` failed, provided the mailbox still holds the same
+    /// handle; what its client is told of it.
+    pub(crate) fn shared_image_failed(
         &mut self,
         sink: FrameSinkId,
         mailbox: Mailbox,
         matches: impl FnOnce(&SharedImageHandle) -> bool,
-    ) {
-        let should_remove = self
+        failure: SharedImageFailure,
+    ) -> TellClient {
+        // Not if the client destroyed it, and made another of that number.
+        let matched = self
             .shared_images
             .get(&(sink, mailbox))
             .is_some_and(|(handle, _)| matches(handle));
-        if should_remove {
-            self.destroy_shared_image(sink, mailbox);
+        if !matched {
+            return TellClient::Nothing;
+        }
+        match self.shared_images.remove(&(sink, mailbox)) {
+            Some((_, charge)) => self.failed(charge, failure),
+            None => TellClient::Nothing,
         }
     }
 
+    /// Gives back the room of an image the GPU didn't make; what its
+    /// client is told of it.
+    fn failed(&mut self, charge: SharedImageCharge, failure: SharedImageFailure) -> TellClient {
+        self.usage.remove(charge);
+        self.not_created(charge, failure)
+    }
+
+    /// What the client is told of an image counted as `charge` that the GPU
+    /// didn't make, its room not taken.
+    pub(crate) fn not_created(
+        &mut self,
+        charge: SharedImageCharge,
+        failure: SharedImageFailure,
+    ) -> TellClient {
+        match failure {
+            SharedImageFailure::NoGpu => TellClient::Nothing,
+            SharedImageFailure::OutOfMemory => self.refuse(NotMade::NoMemory(charge.process)),
+        }
+    }
+
+    /// The client's `DestroySharedImage`. It is the client's answer to a
+    /// context lost too, once it has destroyed all of them (those not
+    /// made with them).
     pub(crate) fn destroy_shared_image(&mut self, sink: FrameSinkId, mailbox: Mailbox) {
         if let Some((_, charge)) = self.shared_images.remove(&(sink, mailbox)) {
             self.usage.remove(charge);
+        }
+        if let Some(&process) = self.frame_sinks.get(&sink) {
+            self.usage.destroyed(process);
         }
     }
 
@@ -416,7 +581,13 @@ impl DisplayCore {
     }
 
     pub(crate) fn remove_frame_sink(&mut self, sink: FrameSinkId) -> Vec<ActivatedSurface> {
-        self.frame_sinks.remove(&sink);
+        // A process with no sinks left has ended, or is ending: what it was
+        // told goes with it.
+        if let Some(process) = self.frame_sinks.remove(&sink)
+            && !self.frame_sinks.values().any(|other| *other == process)
+        {
+            self.usage.told.remove(&process);
+        }
         let activated = self.surfaces.remove(sink);
         // Its shared images go with it (its channel to the GPU closed).
         let usage = &mut self.usage;
@@ -611,25 +782,30 @@ impl<R: DirectRenderer> Display<R> {
     /// `sink`'s `CreateSharedImage`: `pixels` on the GPU as its `mailbox`.
     /// Not made, and the pixels dropped, if the sink isn't one that may
     /// submit, the pixels aren't those of a texture of `size` Viz can make,
-    /// the client has an image of that number already, or there is no GPU
-    /// (its client hears of a new one, and makes its images again).
+    /// the client has an image of that number already, it is past a limit,
+    /// or the GPU doesn't make it. What the client is to be told of it.
     pub fn create_shared_image<'a>(
         &mut self,
         sink: FrameSinkId,
         mailbox: Mailbox,
         size: Size,
         pixels: impl Into<Pixels<'a>>,
-    ) {
+    ) -> TellClient {
         let pixels = pixels.into();
-        let Some(charge) = self
+        let charge = match self
             .core
             .validate_shared_image(sink, mailbox, size, pixels.len())
-        else {
-            return;
+        {
+            Ok(charge) => charge,
+            Err(not_made) => return self.core.refuse(not_made),
         };
-        if let Some(image) = self.renderer.create_shared_image(size, pixels) {
-            self.core.insert_shared_image(sink, mailbox, image, charge);
-            self.shared_images_made = true;
+        match self.renderer.create_shared_image(size, pixels) {
+            Ok(image) => {
+                self.core.insert_shared_image(sink, mailbox, image, charge);
+                self.shared_images_made = true;
+                TellClient::Nothing
+            }
+            Err(failure) => self.core.not_created(charge, failure),
         }
     }
 
@@ -1137,7 +1313,8 @@ mod tests {
     /// made, and notes which each frame it draws holds.
     #[derive(Default)]
     struct Images {
-        no_gpu: bool,
+        /// Why it makes none, if it doesn't.
+        fails: Option<SharedImageFailure>,
         made: Vec<std::sync::Weak<u32>>,
         flushed: u32,
         drawn: Vec<Vec<u32>>,
@@ -1154,13 +1331,17 @@ mod tests {
             held.sort_unstable();
             self.drawn.push(held);
         }
-        fn create_shared_image(&mut self, _: Size, _: Pixels<'_>) -> Option<SharedImageHandle> {
-            if self.no_gpu {
-                return None;
+        fn create_shared_image(
+            &mut self,
+            _: Size,
+            _: Pixels<'_>,
+        ) -> Result<SharedImageHandle, SharedImageFailure> {
+            if let Some(failure) = self.fails {
+                return Err(failure);
             }
             let image = Arc::new(u32::try_from(self.made.len()).unwrap() + 1);
             self.made.push(Arc::downgrade(&image));
-            Some(image)
+            Ok(image)
         }
         fn flush_shared_images(&mut self) {
             self.flushed += 1;
@@ -1275,7 +1456,7 @@ mod tests {
 
         let mut display = Display::new(
             Images {
-                no_gpu: true,
+                fails: Some(SharedImageFailure::NoGpu),
                 ..Images::default()
             },
             ROOT,
@@ -1335,14 +1516,6 @@ mod tests {
     /// is its process's other sinks'.
     #[test]
     fn a_client_processs_sinks_share_its_limits() {
-        const SUBFRAME: FrameSinkId = FrameSinkId {
-            client_id: 2,
-            sink_id: 3,
-        };
-        const OTHER: FrameSinkId = FrameSinkId {
-            client_id: 3,
-            sink_id: 1,
-        };
         let quad = Size::new(2, 2);
         let mut display = Display::new(Images::default(), ROOT);
         display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
@@ -1380,6 +1553,207 @@ mod tests {
         display.create_shared_image(SUBFRAME, Mailbox(2), quad, &[0; 16]);
         display.create_shared_image(SUBFRAME, Mailbox(3), quad, &[0; 16]);
         assert_eq!(display.shared_image_count(SUBFRAME), 3);
+    }
+
+    const SUBFRAME: FrameSinkId = FrameSinkId {
+        client_id: 2,
+        sink_id: 3,
+    };
+    const OTHER: FrameSinkId = FrameSinkId {
+        client_id: 3,
+        sink_id: 1,
+    };
+
+    /// A client process past its own limits, its images or their bytes,
+    /// sent a bad message: it is said once, whichever of its sinks asks
+    /// after, and to each process of its own. One not to make (a mailbox
+    /// it has) is none.
+    #[test]
+    fn a_client_process_past_its_limits_is_told_a_bad_message_once() {
+        let quad = Size::new(2, 2);
+        let mut display = Display::new(Images::default(), ROOT);
+        display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
+        display.add_frame_sink(TAB, ChildProcessId(1));
+        display.add_frame_sink(SUBFRAME, ChildProcessId(1));
+        display.add_frame_sink(OTHER, ChildProcessId(2));
+        display.set_shared_image_limits(SharedImageLimits {
+            bytes_per_client: 40,
+            images_per_client: 2,
+            bytes: 1000,
+        });
+        let made = |display: &mut Display<Images>, sink, n, size: Size, len| {
+            display.create_shared_image(sink, Mailbox(n), size, &vec![0; len][..])
+        };
+        assert_eq!(made(&mut display, TAB, 1, PIXEL, 4), TellClient::Nothing);
+        assert_eq!(
+            made(&mut display, TAB, 1, PIXEL, 4),
+            TellClient::Nothing,
+            "made twice"
+        );
+        assert_eq!(
+            made(&mut display, SUBFRAME, 1, PIXEL, 4),
+            TellClient::Nothing
+        );
+        assert_eq!(
+            made(&mut display, TAB, 2, PIXEL, 4),
+            TellClient::BadMessage,
+            "images"
+        );
+        assert_eq!(
+            made(&mut display, SUBFRAME, 2, PIXEL, 4),
+            TellClient::Nothing,
+            "once"
+        );
+        // None left, room again, and past it again: it was told.
+        display.destroy_shared_image(TAB, Mailbox(1));
+        display.destroy_shared_image(SUBFRAME, Mailbox(1));
+        assert_eq!(made(&mut display, TAB, 3, PIXEL, 4), TellClient::Nothing);
+        assert_eq!(made(&mut display, TAB, 4, PIXEL, 4), TellClient::Nothing);
+        assert_eq!(display.shared_image_count(TAB), 2);
+        assert_eq!(
+            made(&mut display, TAB, 5, PIXEL, 4),
+            TellClient::Nothing,
+            "it stands"
+        );
+        // Another process's bytes: its 16 and 64 more would be 80.
+        assert_eq!(made(&mut display, OTHER, 1, quad, 16), TellClient::Nothing);
+        let big = Size::new(4, 4);
+        assert_eq!(
+            made(&mut display, OTHER, 2, big, 64),
+            TellClient::BadMessage,
+            "bytes"
+        );
+    }
+
+    /// The GPU's failure to make an image its client has since destroyed and
+    /// made again under the same mailbox is the old one's: the new one
+    /// stays, and nothing is told; the new one's own failure is.
+    #[test]
+    fn a_failure_for_an_image_made_again_is_the_old_ones() {
+        let quad = Size::new(2, 2);
+        let mut display = Display::new(Images::default(), ROOT);
+        display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
+        display.add_frame_sink(TAB, ChildProcessId(1));
+        display.create_shared_image(TAB, Mailbox(1), quad, &[0; 16]);
+        display.destroy_shared_image(TAB, Mailbox(1));
+        display.create_shared_image(TAB, Mailbox(1), quad, &[0; 16]);
+        let made =
+            |n: u32| move |handle: &SharedImageHandle| *handle.downcast_ref::<u32>().unwrap() == n;
+        assert_eq!(
+            display.core.shared_image_failed(
+                TAB,
+                Mailbox(1),
+                made(1),
+                SharedImageFailure::OutOfMemory
+            ),
+            TellClient::Nothing
+        );
+        assert_eq!(display.shared_image_count(TAB), 1);
+        assert_eq!(
+            display.core.shared_image_failed(
+                TAB,
+                Mailbox(1),
+                made(2),
+                SharedImageFailure::OutOfMemory
+            ),
+            TellClient::ContextLost
+        );
+        assert_eq!(display.shared_image_count(TAB), 0);
+    }
+
+    /// With every client's bytes at the limit, or none on the GPU, a client
+    /// process is told its context is lost, once: not again till it has
+    /// destroyed its images (its compositor's answer, all of them, before
+    /// it makes any again), or, with none made, one of those not made.
+    /// Each process is told of its own; one gone and come again is told
+    /// anew. No GPU at all is no client's to be told of.
+    #[test]
+    fn with_no_memory_a_client_process_loses_its_context_till_its_images_go() {
+        let quad = Size::new(2, 2);
+        let mut display = Display::new(Images::default(), ROOT);
+        display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
+        display.add_frame_sink(TAB, ChildProcessId(1));
+        display.add_frame_sink(SUBFRAME, ChildProcessId(1));
+        display.add_frame_sink(OTHER, ChildProcessId(2));
+        display.set_shared_image_limits(SharedImageLimits {
+            bytes_per_client: 1000,
+            images_per_client: 100,
+            bytes: 48,
+        });
+        let made = |display: &mut Display<Images>, sink, n| {
+            display.create_shared_image(sink, Mailbox(n), quad, &[0; 16])
+        };
+        // The root's 32 and the tab's 16 are all of it.
+        made(&mut display, ROOT, 1);
+        made(&mut display, ROOT, 2);
+        assert_eq!(made(&mut display, TAB, 1), TellClient::Nothing);
+        assert_eq!(made(&mut display, TAB, 2), TellClient::ContextLost);
+        assert_eq!(made(&mut display, TAB, 3), TellClient::Nothing, "once");
+        assert_eq!(
+            made(&mut display, SUBFRAME, 1),
+            TellClient::Nothing,
+            "its process's"
+        );
+        // One of those not made destroyed: it has one still.
+        display.destroy_shared_image(TAB, Mailbox(2));
+        assert_eq!(
+            made(&mut display, TAB, 4),
+            TellClient::Nothing,
+            "not answered"
+        );
+        // Its last: told again. Its 16 are free for one, not two.
+        display.destroy_shared_image(TAB, Mailbox(1));
+        assert_eq!(made(&mut display, TAB, 5), TellClient::Nothing);
+        assert_eq!(
+            made(&mut display, TAB, 6),
+            TellClient::ContextLost,
+            "answered"
+        );
+        // One of its sinks gone, the other's is what it was told.
+        display.remove_frame_sink(SUBFRAME);
+        assert_eq!(
+            made(&mut display, TAB, 7),
+            TellClient::Nothing,
+            "its other sink"
+        );
+        // A process with none made: answered by one of those not made.
+        assert_eq!(made(&mut display, OTHER, 1), TellClient::ContextLost);
+        assert_eq!(made(&mut display, OTHER, 2), TellClient::Nothing);
+        display.destroy_shared_image(OTHER, Mailbox(1));
+        assert_eq!(made(&mut display, OTHER, 3), TellClient::ContextLost);
+        // Gone, and a sink of it again.
+        display.remove_frame_sink(OTHER);
+        display.add_frame_sink(OTHER, ChildProcessId(2));
+        assert_eq!(
+            made(&mut display, OTHER, 4),
+            TellClient::ContextLost,
+            "anew"
+        );
+
+        // The GPU out of memory: its room given back, told once.
+        let mut display = Display::new(
+            Images {
+                fails: Some(SharedImageFailure::OutOfMemory),
+                ..Images::default()
+            },
+            ROOT,
+        );
+        display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
+        display.add_frame_sink(TAB, ChildProcessId(1));
+        display.set_shared_image_limits(SharedImageLimits {
+            bytes_per_client: 16,
+            images_per_client: 1,
+            bytes: 32,
+        });
+        assert_eq!(made(&mut display, TAB, 1), TellClient::ContextLost);
+        assert_eq!(made(&mut display, TAB, 2), TellClient::Nothing, "once");
+        display.renderer_mut().fails = None;
+        display.destroy_shared_image(TAB, Mailbox(1));
+        assert_eq!(made(&mut display, TAB, 3), TellClient::Nothing, "its room");
+        assert_eq!(display.shared_image_count(TAB), 1);
+        // No GPU.
+        display.renderer_mut().fails = Some(SharedImageFailure::NoGpu);
+        assert_eq!(made(&mut display, ROOT, 1), TellClient::Nothing);
     }
 
     #[test]

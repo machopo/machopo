@@ -654,6 +654,16 @@ pub const DEFAULT_TILE_MEMORY_LIMIT: u64 = 512 << 20;
 /// tile one, a few thousand.
 pub const SHARED_IMAGES_PER_CLIENT: usize = 65_536;
 
+/// The most tiles with pixels a renderer process's compositor keeps, all
+/// its local roots together (cc's `num_resources_limit`): half of what Viz
+/// takes, as its tile memory is, so that while one local root waits for
+/// another to let its prepainted tiles go it never gets to Viz's.
+pub const TILE_IMAGES_PER_PROCESS: usize = SHARED_IMAGES_PER_CLIENT / 2;
+
+// Viz ends a process past its limit, which its compositor never gets to
+// only while it keeps to half of it.
+const _: () = assert!(TILE_IMAGES_PER_PROCESS.saturating_mul(2) <= SHARED_IMAGES_PER_CLIENT);
+
 /// How much of the GPU's memory Viz lets clients' shared images take
 /// (cc's limits, a renderer's own, held once more where the GPU is: in
 /// Chromium a GPU process out of memory ends, and the browser starts
@@ -1085,6 +1095,10 @@ pub struct BeginFrameObserver {
     first_frame: Option<Arc<dyn Fn() + Send + Sync>>,
     #[serde(skip)]
     frame_token: Option<Arc<dyn Fn(u64, LocalSurfaceId) + Send + Sync>>,
+    #[serde(skip)]
+    context_lost: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[serde(skip)]
+    bad_message: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl BeginFrameObserver {
@@ -1094,6 +1108,43 @@ impl BeginFrameObserver {
             pixels_returned: None,
             first_frame: None,
             frame_token: None,
+            context_lost: None,
+            bad_message: None,
+        }
+    }
+
+    /// Also told when Viz couldn't make a shared image of the client's
+    /// process for want of memory (every client's together at Viz's limit,
+    /// or the GPU's out): the process's compositor lets all its tiles go
+    /// and rasters them again (Chromium's GPU process loses the client's
+    /// context, its channel stopped).
+    #[must_use]
+    pub fn with_context_lost(mut self, lost: impl Fn() + Send + Sync + 'static) -> Self {
+        self.context_lost = Some(Arc::new(lost));
+        self
+    }
+
+    /// Viz made the client's process no shared image for want of memory.
+    pub fn on_context_lost(&self) {
+        if let Some(lost) = &self.context_lost {
+            lost();
+        }
+    }
+
+    /// Also told when the client's process asked Viz for more shared
+    /// images than it may have, which its compositor, keeping to its own
+    /// tile memory, never does (Chromium's `mojo::ReportBadMessage`): the
+    /// browser ends the process.
+    #[must_use]
+    pub fn with_bad_message(mut self, bad: impl Fn() + Send + Sync + 'static) -> Self {
+        self.bad_message = Some(Arc::new(bad));
+        self
+    }
+
+    /// The client's process asked for more shared images than it may have.
+    pub fn on_bad_message(&self) {
+        if let Some(bad) = &self.bad_message {
+            bad();
         }
     }
 
