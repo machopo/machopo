@@ -1,8 +1,5 @@
-# A `fetch()` upload of 200 MiB, from the page and from a worker: the whole
-# body is in the one message that asks for the request, which is refused:
-# the fetch fails with a `TypeError` (Chrome's goes through).
+# A `fetch()` upload of 200 MiB, from the page and from a worker: its
+# request's message carries 64 KiB of a body at most, and the browser
+# pulls the rest from the renderer as it sends it, so it holds a ring of
+# it, not the body.
 page = "upload-over-a-message.html"
-
-[expected]
-result = ["page:an upload of 200 MiB", "page:an upload of 200 MiB from a worker"]
-limitation = "網路"

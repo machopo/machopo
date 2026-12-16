@@ -30,6 +30,23 @@ pub trait BlobSource: Send + Sync {
     fn open_range(&self, offset: u64, len: u64) -> Result<Consumer, BlobError>;
 }
 
+/// Bytes a renderer keeps for its upload, which each attempt pulls again
+/// (Chromium's `DataPipeGetter`, there the browser's): a read opens a pipe
+/// the renderer writes. A pull the renderer has no room for now, or whose
+/// channel is over, is a read that fails, as is one it ends short.
+impl BlobSource for ipc::getter::Getter {
+    fn len(&self) -> u64 {
+        ipc::getter::Getter::len(self)
+    }
+
+    fn open_range(&self, offset: u64, len: u64) -> Result<Consumer, BlobError> {
+        self.read(offset, len).map_err(|error| match error {
+            ipc::getter::ReadError::OutOfRange => BlobError::OutOfRange,
+            ipc::getter::ReadError::Refused => BlobError::NotReadable,
+        })
+    }
+}
+
 /// One resolved segment of a streaming HTTP upload body.
 #[derive(Clone)]
 pub enum UploadBodyPart {
@@ -101,6 +118,14 @@ impl UploadBody {
     /// Returns `true` when the upload carries zero bytes.
     pub const fn is_empty(&self) -> bool {
         self.total_len == 0
+    }
+
+    /// Its bytes, when it is one run of bytes at hand that isn't empty.
+    pub(crate) fn single_bytes(&self) -> Option<&Bytes> {
+        match &*self.parts {
+            [UploadBodyPart::Bytes(bytes)] if !bytes.is_empty() => Some(bytes),
+            _ => None,
+        }
     }
 
     /// Creates a fresh streaming `hyper::body::Body` over this upload.

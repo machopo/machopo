@@ -191,6 +191,8 @@ fn a_getters_bytes_are_pulled_through_a_ring_the_host_makes() {
     let body = pattern(1300 * KIB, 5);
     let getter = upload(&mut host, &mut child, body.clone());
     assert_eq!(getter.len(), body.len() as u64);
+    // Its bytes are the child's, to be pulled.
+    assert_eq!(getter.own_bytes(), None);
     assert_eq!(child.link.getters(), 1);
     // Nothing was pulled yet: no ring.
     assert_eq!(host.link.pulled_rings(), (0, 0));

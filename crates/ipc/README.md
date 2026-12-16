@@ -391,7 +391,8 @@ let mut consumer = body.read(0, body.len())?;   // 或任何一段：body.read(o
 ```
 
 - **同一個 `Getter` 可以拉很多次、拉任何一段**：每一次是一條新的管道，各自從頭讀那一段。拉的範圍不在 getter 裡面是 `ReadError::OutOfRange`，拉取用的 ring 到了上限是 `ReadError::Refused`。
-- **自己做的 `Getter`**（`Getter::new`）拉的是自己的位元組：不經過通道，回來的是已經寫好、結束的管道。renderer 那一側測試和同一個 process 的路用它。
+- **自己做的 `Getter`**（`Getter::new`）拉的是自己的位元組：不經過通道，回來的是已經寫好、結束的管道。renderer 那一側測試和同一個 process 的路用它。它的位元組也拿得到（`Getter::own_bytes`，對方的是 `None`），給要在送的一端看內容的人（DevTools 的 `postData`）。
+- **相等是同一個 getter**：一個和它的 clone 相等，同樣位元組的兩個 getter 不相等（各自放掉）。訊息的型別因此可以照樣 derive `PartialEq`。
 - **對方的 `Getter` 不能再送出去**：序列化會被拒絕（它的位元組在對方那裡，這一端沒有）。
 - **只有 `codec` 序列化得了**：別的格式序列化或讀出它會被拒絕。做法同 `data_pipe::Consumer`：保留的名字（`$ipc::getter::Getter`）加上一個 thread-local。
 - 過通道的那一段在 `endpoint` 的「getter」。
@@ -661,9 +662,9 @@ python3 scripts/test.py ipc verus    # core/fit.rs、credit.rs、ring.rs、gette
 
 `src/core/getter.rs` 的單元測試：拉取的範圍整段在 getter 裡面才給（剛好到結尾的可以、多一個、位置在外面、相加溢位都不行），長度 0 的到結尾也可以。
 
-`src/getter.rs` 的單元測試：自己做的 getter 拉任何一段都是那一段、拉很多次一樣、超出去的是 `OutOfRange`；只有 codec 序列化得了。
+`src/getter.rs` 的單元測試：自己做的 getter 拉任何一段都是那一段、拉很多次一樣、超出去的是 `OutOfRange`；只有 codec 序列化得了；和自己的 clone 相等、和同樣位元組的另一個不相等，自己的位元組拿得到。
 
-`tests/it/getter.rs`（兩個端點接在 `local` 上，加上一個亂送的 child）：child 的 getter 由 host 建的 ring 拉過來、內容一樣；同一個 getter 再拉一次用同一塊 ring、拉一段和尾巴；host 放掉 getter 之後 child 那裡也放掉；讀的一端走了拉取就停，ring 給下一次拉取；同時拉的各有一塊 ring、到上限的拉不了、空著的留到 spare 那麼多；沒送出去的訊息的 getter 被放掉；解碼的值冒用 getter 的名字、沒拿走它時當場放掉，不留給下一個值；只有 child 送 getter、對方的 getter 不能再送出去；通道在拉取途中結束時（child 回了一部分、或還沒回）讀到短的結尾；child 送 host 不會送的（`RingGranted`、`GetterRead`、`GetterReleased`、重複的編號）、寫超過拉取的空間、寫一條沒拉過的管道都關掉通道；child 這一側也一樣，host 送它不會送的（getter、提到沒有的 getter 或 ring、範圍在外面、正被用著的 ring、重開的管道）是壞訊息。跨 process 的一個（`getter::process`）：真的 child process 的 getter 經過平台的「對方寫」的共用記憶體拉兩次、拉一段，每次讀完 ring 都回到池子，host 放掉之後 child 不再留著。
+`tests/it/getter.rs`（兩個端點接在 `local` 上，加上一個亂送的 child）：child 的 getter 由 host 建的 ring 拉過來、內容一樣，host 手上沒有它的位元組；同一個 getter 再拉一次用同一塊 ring、拉一段和尾巴；host 放掉 getter 之後 child 那裡也放掉；讀的一端走了拉取就停，ring 給下一次拉取；同時拉的各有一塊 ring、到上限的拉不了、空著的留到 spare 那麼多；沒送出去的訊息的 getter 被放掉；解碼的值冒用 getter 的名字、沒拿走它時當場放掉，不留給下一個值；只有 child 送 getter、對方的 getter 不能再送出去；通道在拉取途中結束時（child 回了一部分、或還沒回）讀到短的結尾；child 送 host 不會送的（`RingGranted`、`GetterRead`、`GetterReleased`、重複的編號）、寫超過拉取的空間、寫一條沒拉過的管道都關掉通道；child 這一側也一樣，host 送它不會送的（getter、提到沒有的 getter 或 ring、範圍在外面、正被用著的 ring、重開的管道）是壞訊息。跨 process 的一個（`getter::process`）：真的 child process 的 getter 經過平台的「對方寫」的共用記憶體拉兩次、拉一段，每次讀完 ring 都回到池子，host 放掉之後 child 不再留著。
 
 `tests/it/shared_buffer.rs`（兩端經過同一個 process 裡的平台，手動推）：拿一塊 region 直接寫、送出去，對方讀到的就是寫的，訊息裡沒有那些位元組、也沒有為它新建 region；對方拿到的不是自己的記憶體（`as_bytes` 是 `None`），任何一段都複製得出來、以值一段一段拿也一樣，超過訊息說的長度的不行（region 比它長也不行）；對方（和它的 clone）還拿著時送的一端不能再寫那一塊，放掉之後才能；拿了沒送的、變成 `SharedBuffer` 沒送的都回到池子；一塊 region 只過去一次、只經過自己的通道（純 postcard、別的通道、送第二次、clone 都被拒絕，前兩種之後還送得出去），對方寫的可以再送出去、是複製一份到這條通道自己的 region；訊息沒送成時 region 當場還、之後 `SharedBuffer` 被丟掉不會再還一次（那時已經是別人拿著）；通道結束之後 region 都放掉、訊息被拒絕；自己的位元組夠長時複製進 region、對方拿到的是 region，短的留在訊息裡，Browser 那一端送的也一樣，對方放掉才再用；`Writer` 和 `SharedBuffer` 活得比通道久；child 沒有空的 region 時大的位元組放在訊息裡、同時要一塊，要到的照長度的種類算、加上 host 自己給的不超過上限，有空的或太短的不要，不是我們的 host 送 `Wanted` 是壞訊息；不是我們的 host 在 child 還拿著一塊 region 寫的時候說「讀完了」是壞訊息，訊息提過之後才可以、說兩次也是壞訊息；不是我們的 child 的訊息提到的 region 超過長度、不是給它的，都是壞訊息；沒有通道的 `local::shared_buffer`、`local::writer`。
 

@@ -19,7 +19,7 @@ use bytes::Bytes;
 use ipc::TimeTicks;
 use protocol::control_channel::BrowserSender;
 use protocol::devtools_network::{priority, request_json, resource_type, response_json, wall_time};
-use protocol::network::{LoadResult, NetError, RedirectInfo, ResourceRequest};
+use protocol::network::{LoadResult, NetError, RedirectInfo, RequestBody, ResourceRequest};
 use protocol::renderer::{NavigationLoad, RendererHostMsg};
 use serde_json::{Value, json};
 
@@ -258,7 +258,7 @@ impl NetworkAgent {
                 let Some(state) = on.get_mut(session) else {
                     continue;
                 };
-                if let Some(body) = &request.body {
+                if let Some(body) = request.body.as_ref().and_then(RequestBody::bytes) {
                     state.post_data.insert(id.clone(), body.to_vec());
                 }
                 state.max_post_data_size
@@ -759,7 +759,7 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use protocol::network::{NetErrorCode, RequestDestination, ResponseTainting};
+    use protocol::network::{BodyPart, NetErrorCode, RequestDestination, ResponseTainting, Upload};
 
     use super::*;
 
@@ -969,7 +969,7 @@ mod tests {
         let mut post =
             ResourceRequest::try_new("https://a.test/post", RequestDestination::Empty).unwrap();
         post.method = "POST".into();
-        post.body = Some(b"x=12345".into());
+        post.body = RequestBody::of([Upload::Data(protocol::BigBuffer::from_static(b"x=12345"))]);
         agent.will_send(1, &post, NetworkResourceKind::Default, frame(), None);
         let told = sent(&from);
         let of = |session: &str| {
@@ -988,6 +988,27 @@ mod tests {
             ),
         );
         assert_eq!(sent(&from)[0].1["result"]["postData"], "x=12345");
+        // A body the message doesn't carry, kept here for the browser to
+        // pull, is told as well.
+        let mut large = post.clone();
+        let text = "y".repeat(70 << 10);
+        large.body = RequestBody::of([Upload::Data(text.clone().into())]);
+        assert!(matches!(
+            large.body.as_ref().unwrap().parts().next(),
+            Some(BodyPart::Getter(_))
+        ));
+        agent.will_send(3, &large, NetworkResourceKind::Default, frame(), None);
+        let told = sent(&from);
+        let to_t = told.iter().find(|(to, _)| to == "t").unwrap();
+        assert_eq!(to_t.1["params"]["request"]["hasPostData"], true);
+        agent.handle(
+            "t",
+            &command(
+                "Network.getRequestPostData",
+                json!({ "requestId": "00000000000000ab.3" }),
+            ),
+        );
+        assert_eq!(sent(&from)[0].1["result"]["postData"], text.as_str());
 
         agent.handle("t", &command("Network.disable", json!({})));
         sent(&from);

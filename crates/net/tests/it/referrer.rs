@@ -9,9 +9,10 @@ use std::time::Duration;
 use crossbeam_channel::unbounded;
 use net::test_server::{Request, Route, TestServer};
 use net::{HostMappingRules, NetworkContext, NetworkContextParams};
+use protocol::BigBuffer;
 use protocol::network::{
-    BoundedReferrerUrl, CredentialsMode, LoadResult, RedirectMode, ReferrerPolicy,
-    RequestDestination, RequestMode, ResourceRequest, TrustedParams,
+    BoundedReferrerUrl, CredentialsMode, LoadResult, RedirectMode, ReferrerPolicy, RequestBody,
+    RequestDestination, RequestMode, ResourceRequest, TrustedParams, Upload,
 };
 
 fn ref_url(raw: &str) -> BoundedReferrerUrl {
@@ -564,7 +565,7 @@ fn navigate_post_origin_header_and_redirects() {
                 "content-type".to_owned(),
                 "application/x-www-form-urlencoded".to_owned(),
             ));
-            req.body = Some(protocol::BigBuffer::copy_from_slice(b"k=v"));
+            req.body = RequestBody::of([Upload::Data(BigBuffer::from_static(b"k=v"))]);
         }
         req.trusted = Some(TrustedParams {
             initiator: initiator.map(str::to_owned),
@@ -670,7 +671,7 @@ fn navigate_post_origin_header_and_redirects() {
         "content-type".to_owned(),
         "application/x-www-form-urlencoded".to_owned(),
     ));
-    untainted.body = Some(protocol::BigBuffer::copy_from_slice(b"k=1"));
+    untainted.body = RequestBody::of([Upload::Data(BigBuffer::from_static(b"k=1"))]);
     untainted.trusted = Some(TrustedParams {
         initiator: Some(hop_origin_a.clone()),
         ..TrustedParams::default()
@@ -693,7 +694,7 @@ fn navigate_post_origin_header_and_redirects() {
         "content-type".to_owned(),
         "application/x-www-form-urlencoded".to_owned(),
     ));
-    tainted.body = Some(protocol::BigBuffer::copy_from_slice(b"k=2"));
+    tainted.body = RequestBody::of([Upload::Data(BigBuffer::from_static(b"k=2"))]);
     tainted.trusted = Some(TrustedParams {
         initiator: Some(hop_origin_a),
         ..TrustedParams::default()

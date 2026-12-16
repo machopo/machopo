@@ -1,0 +1,173 @@
+# Step 2a: uploads through getters.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "protocol", "--lib", "--", "request_body_tests", "network"]
+timeout = 600
+
+[[mutant]]
+name = "the message carries one byte short of 64 KiB"
+file = "crates/protocol/src/network.rs"
+from = '''                        .filter(|&len| len <= MAX_INLINE_UPLOAD_BYTES)'''
+to = '''                        .filter(|&len| len < MAX_INLINE_UPLOAD_BYTES)'''
+
+[[mutant]]
+name = "the message carries all of a body"
+file = "crates/protocol/src/network.rs"
+from = '''                        .filter(|&len| len <= MAX_INLINE_UPLOAD_BYTES)'''
+to = '''                        .filter(|&len| len <= usize::MAX)'''
+
+[[mutant]]
+name = "an empty part goes as one"
+file = "crates/protocol/src/network.rs"
+from = '''                Upload::Data(bytes) if bytes.is_empty() => continue,'''
+to = '''                Upload::Data(bytes) if bytes.is_empty() && false => continue,'''
+
+[[mutant]]
+name = "a body whose parts take less than its bytes decodes"
+file = "crates/protocol/src/network.rs"
+from = '''        if taken != wire.inline.len() {'''
+to = '''        if taken > wire.inline.len() {'''
+
+[[mutant]]
+name = "a body whose parts take more than its bytes decodes"
+file = "crates/protocol/src/network.rs"
+from = '''        if taken != wire.inline.len() {'''
+to = '''        if taken < wire.inline.len() {'''
+
+[[mutant]]
+name = "each part in the message is the run from its start"
+file = "crates/protocol/src/network.rs"
+from = '''                        let bytes = run.slice(at..end);
+                        at = end;'''
+to = '''                        let bytes = run.slice(at..end);'''
+
+[[mutant]]
+name = "a part past the run is cut short, not broken"
+file = "crates/protocol/src/network.rs"
+from = '''                    .filter(|&end| end <= run.len());'''
+to = '''                    .map(|end| end.min(run.len()));'''
+
+[[mutant]]
+name = "a body with a getter of ours has no bytes"
+file = "crates/protocol/src/network.rs"
+from = '''                BodyPart::Getter(getter) => getter.own_bytes()?.clone().into(),'''
+to = '''                BodyPart::Getter(_) => return None,'''
+
+[[mutant]]
+name = "a body with a blob has bytes"
+file = "crates/protocol/src/network.rs"
+from = '''                BodyPart::Blob { .. } | BodyPart::Broken => return None,
+            });'''
+to = '''                BodyPart::Blob { .. } | BodyPart::Broken => continue,
+            });'''
+
+[[mutant]]
+name = "a peer's getter has bytes at hand"
+file = "crates/ipc/src/getter.rs"
+from = '''            Source::Peer { .. } => None,'''
+to = '''            Source::Peer { .. } => Some(Box::leak(Box::new(Bytes::new()))),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "ipc", "--lib", "--test", "it", "--", "getter"]
+
+[[mutant]]
+name = "a getter of ours has no bytes at hand"
+file = "crates/ipc/src/getter.rs"
+from = '''            Source::Own(bytes) => Some(bytes),'''
+to = '''            Source::Own(_) => None,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "ipc", "--lib", "--test", "it", "--", "getter"]
+
+[[mutant]]
+name = "every getter is every other"
+file = "crates/ipc/src/getter.rs"
+from = '''        Arc::ptr_eq(&self.0, &other.0)'''
+to = '''        true'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "ipc", "--lib", "--test", "it", "--", "getter"]
+
+[[mutant]]
+name = "a blob's slice in a body starts at its end"
+file = "crates/renderer/src/blob.rs"
+from = '''            BodyPart::Remote { handle, range } => Upload::Blob {
+                id: to_wire_id(handle.id()),
+                offset: range.start,'''
+to = '''            BodyPart::Remote { handle, range } => Upload::Blob {
+                id: to_wire_id(handle.id()),
+                offset: range.end,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "blob::tests", "network_agent"]
+
+[[mutant]]
+name = "the renderer sends no body"
+file = "crates/renderer/src/loader.rs"
+from = '''        resource.body = Some(crate::blob::to_request_body(body)?);'''
+to = '''        let _ = crate::blob::to_request_body(body)?;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--",
+        "fetch::an_upload_larger", "fetch::send_beacon_all_body_types"]
+
+[[mutant]]
+name = "the browser pulls a getter from its second byte"
+file = "crates/browser/src/storage_partition.rs"
+from = '''                source: Arc::new(getter.clone()),
+                offset: 0,'''
+to = '''                source: Arc::new(getter.clone()),
+                offset: 1,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "fetch::an_upload_larger"]
+
+[[mutant]]
+name = "the browser leaves a getter out"
+file = "crates/browser/src/storage_partition.rs"
+from = '''            BodyPart::Getter(getter) => resolved.push(UploadBodyPart::Blob {'''
+to = '''            BodyPart::Getter(getter) => drop(UploadBodyPart::Blob {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "a_request_body_is_uploaded_as_its_parts_are"]
+
+[[mutant]]
+name = "a broken part in a body is left out"
+file = "crates/browser/src/storage_partition.rs"
+from = '''            BodyPart::Broken => broken = true,
+        }
+    }
+    if broken {
+        return Ok(Err(()));
+    }
+    let upload = UploadBody::from_parts(resolved).ok_or(CapabilityError::OutOfRange)?;'''
+to = '''            BodyPart::Broken => {}
+        }
+    }
+    if broken {
+        return Ok(Err(()));
+    }
+    let upload = UploadBody::from_parts(resolved).ok_or(CapabilityError::OutOfRange)?;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "a_request_body_is_uploaded_as_its_parts_are"]
+
+[[mutant]]
+name = "a worker's script request keeps its body"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                        request.body = None;
+                        let known = Worker::for_child('''
+to = '''                        let known = Worker::for_child('''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "a_worker_scripts_request_goes_with_no_body"]
+
+[[mutant]]
+name = "a form's POST navigation goes with no body"
+file = "crates/browser/src/web_contents.rs"
+from = '''                upload_body = net::UploadBody::from_parts(vec![net::UploadBodyPart::Bytes(
+                    post.body.as_bytes().clone(),
+                )]);'''
+to = '''                let _ = &post.body;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "post_data_replay_and_redirect_clear"]
+
+# Equivalent: the bytes go as a stream of one piece instead, with the same
+# length and content.
+[[mutant]]
+name = "bytes at hand go as a stream"
+file = "crates/net/src/blob_source.rs"
+from = '''            [UploadBodyPart::Bytes(bytes)] if !bytes.is_empty() => Some(bytes),'''
+to = '''            [UploadBodyPart::Bytes(bytes)] if !bytes.is_empty() && false => Some(bytes),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--lib", "--test", "it"]

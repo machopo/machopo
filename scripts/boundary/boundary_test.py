@@ -9,6 +9,7 @@ import mmap
 import os
 import socket
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -430,6 +431,21 @@ class ServerTests(unittest.TestCase):
         self.server.reset()
         self.assertEqual(self.get("/sink", data=bytes(3 * MIB)), b"3 MiB")
         self.assertEqual(self.server.snapshot().received, 3 * MIB)
+
+    def test_a_stalled_upload_is_read_once_its_switch_is_on(self):
+        self.server.reset()
+        answer = []
+        upload = threading.Thread(
+            target=lambda: answer.append(self.get("/sink?stall=go", data=bytes(2 * MIB))))
+        upload.start()
+        # Nothing is read while the switch is off.
+        time.sleep(0.3)
+        self.assertEqual(self.server.snapshot().received, 0)
+        self.assertEqual(answer, [])
+        self.get("/flip?name=go")
+        upload.join(10)
+        self.assertEqual(answer, [b"2 MiB"])
+        self.assertEqual(self.server.snapshot().received, 2 * MIB)
 
     def test_the_page_reports_its_checks_and_that_it_is_done(self):
         self.server.reset()

@@ -3695,6 +3695,11 @@ impl IoThreadHost {
                         };
                         request.trusted = Some(created.trusted);
                         request.referrer = created.referrer;
+                        // A worker's script is fetched with no body
+                        // (Chromium's browser makes that request itself):
+                        // one a renderer sent isn't kept for the load, nor
+                        // the bytes it holds in the renderer.
+                        request.body = None;
                         let known = Worker::for_child(
                             loader,
                             &created.owner_params,
@@ -4161,11 +4166,6 @@ impl IoThreadHost {
         let reply_error = |err: NetError| {
             answer_at_once(load.responder(&self.to_renderer), load, streaming, err);
         };
-        if request.body.is_some() && request.body_parts.is_some() {
-            reply_error(NetError::new(NetErrorCode::AccessDenied, request.url));
-            (self.forward)(Err(BadMessageReason::InvalidBlobRequest));
-            return;
-        }
         let checked = check_request(
             self.renderer_id,
             &self.loaders.lock().unwrap_or_else(PoisonError::into_inner),
@@ -4187,12 +4187,11 @@ impl IoThreadHost {
             reply_error(NetError::new(NetErrorCode::AccessDenied, request.url));
             return;
         };
-        let upload_body = if let Some(parts) = request.body_parts.take() {
-            match crate::storage_partition::resolve_request_body_parts(
+        let upload_body = if let Some(body) = request.body.take() {
+            match crate::storage_partition::resolve_request_body(
                 &self.blobs,
                 ::blob_storage::RendererId(self.renderer_id),
-                &parts,
-                protocol::blob::MAX_INLINE_BLOB_UPLOAD_BYTES,
+                &body,
             ) {
                 Ok(Ok(upload)) => Some(upload),
                 Ok(Err(())) => {
@@ -7970,6 +7969,73 @@ pub(crate) mod tests {
             }))
         ));
         assert!(forwarded.try_recv().is_err());
+    }
+
+    /// A worker's script goes with no body: one its renderer sent is let go
+    /// as the message is, not held for the load.
+    #[test]
+    fn a_worker_scripts_request_goes_with_no_body() {
+        use net::test_server::{Route, TestServer};
+
+        let server = TestServer::start(HashMap::from([(
+            "/w.js".into(),
+            Route::ok("text/javascript", "").with_delay(std::time::Duration::from_secs(30)),
+        )]))
+        .expect("test server starts");
+        let origin = url::Url::parse(&server.url("/")).unwrap().origin();
+        let origin_str = origin.ascii_serialization();
+        let (mut host, forwarded, _renderer) = io_thread_host();
+        host.loaders.lock().unwrap().params.insert(
+            10,
+            LoaderParams {
+                isolation: None,
+                permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
+                    None,
+                    &[],
+                    Vec::new(),
+                    origin.clone(),
+                )),
+                top_level_origin: Some(origin.clone()),
+                storage_key: site::StorageKey::first_party(&origin),
+                origin: origin.clone(),
+                trusted: TrustedParams {
+                    site_for_cookies: Some(origin_str.clone()),
+                    top_frame_site: Some(origin_str.clone()),
+                    frame_site: Some(origin_str.clone()),
+                    initiator: Some(origin_str.clone()),
+                    ..TrustedParams::default()
+                },
+                policy_container: net::policy_container::PolicyContainer::default(),
+            },
+        );
+        let bytes: Arc<[u8]> = Arc::from(vec![7u8; 70 << 10]);
+        let mut request =
+            ResourceRequest::try_new(server.url("/w.js"), RequestDestination::Worker).unwrap();
+        request.initiator = Some(origin_str);
+        request.body = protocol::network::RequestBody::of([protocol::network::Upload::Data(
+            Arc::clone(&bytes).into(),
+        )]);
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            request_id: 70,
+            worker: dedicated(11),
+            parent_worker: None,
+            loader: 10,
+            request,
+        }));
+        assert!(forwarded.try_recv().is_err());
+        // The script is asked for, and its answer is a while off: the load
+        // holds its request.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while server.requests().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the script wasn't asked for"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let asked = server.requests();
+        assert_eq!((asked[0].method.as_str(), asked[0].body.len()), ("GET", 0));
+        assert_eq!(Arc::strong_count(&bytes), 1);
     }
 
     /// A nested dedicated worker inherits its parent worker's effective COEP

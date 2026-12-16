@@ -20,7 +20,7 @@ use protocol::blob::{
     SerializedBlob, WireBlobId, WireFileInfo,
 };
 use protocol::control_channel::{BrowserSender, SendError};
-use protocol::network::{PostData, RequestBodyPart};
+use protocol::network::{PostData, RequestBody, RequestBodyPart, Upload};
 use protocol::renderer::RendererHostMsg;
 use protocol::request::{RequestIds, RequestOwner, Responder};
 use protocol::{BigBuffer, WorkerToken};
@@ -418,8 +418,34 @@ pub(crate) fn to_blob_url_data(data: &BlobData) -> BlobUrlData {
     }
 }
 
-/// Converts a structured [`BodyData`] into IPC upload body parts for requests
-/// carrying browser-managed or broken blobs. Returns `None` when the body
+// A keepalive request (a beacon is one) is sent even once its renderer is
+// gone, when nothing is left here to pull from: its body is all in the
+// message, as the keepalive bodies a context has in flight are 64 KiB at
+// most, which the message carries.
+const _: () = assert!(dom::MAX_KEEPALIVE_BYTES <= protocol::network::MAX_INLINE_UPLOAD_BYTES);
+
+/// A request's body as it goes to the browser: of its bytes, the message
+/// carries 64 KiB, and the rest stay here, not copied, for the browser to
+/// pull. `None` past [`MAX_BLOB_ITEMS`] parts, so the caller fails the
+/// request locally without sending an invalid message.
+pub(crate) fn to_request_body(body: &BodyData) -> Option<RequestBody> {
+    let bytes = |bytes: &Arc<[u8]>| Upload::Data(Arc::clone(bytes).into());
+    match body {
+        BodyData::Bytes(whole) => RequestBody::of([bytes(whole)]),
+        BodyData::Parts { parts, .. } => RequestBody::of(parts.iter().map(|part| match part {
+            BodyPart::Bytes(part) => bytes(part),
+            BodyPart::Remote { handle, range } => Upload::Blob {
+                id: to_wire_id(handle.id()),
+                offset: range.start,
+                len: range.end.saturating_sub(range.start),
+            },
+        })),
+        BodyData::Broken => RequestBody::of([Upload::Broken]),
+    }
+}
+
+/// Converts a structured [`BodyData`] into IPC upload body parts for a
+/// form's `POST` carrying browser-managed or broken blobs. Returns `None` when the body
 /// exceeds [`MAX_BLOB_ITEMS`] or [`MAX_INLINE_BLOB_UPLOAD_BYTES`] so the
 /// caller fails the request locally without sending an invalid message.
 pub(crate) fn to_request_body_parts(body: &BodyData) -> Option<Vec<RequestBodyPart>> {
@@ -2131,6 +2157,63 @@ mod tests {
                 WireBlobId::Host(24),
                 WireBlobId::Host(25),
             ]
+        );
+    }
+
+    #[test]
+    fn a_body_s_bytes_go_in_the_message_up_to_a_keepalive_s_and_past_that_are_pulled() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let transport: Arc<dyn RemoteBlobTransport> =
+            Arc::new(RendererBlobTransport::new(tx.into(), Arc::default()));
+        let handle = RemoteBlob::new(RemoteBlobId::Host(7), transport);
+        let kinds = |body: &RequestBody| {
+            body.parts()
+                .map(|part| match part {
+                    protocol::network::BodyPart::Data(bytes) => format!("bytes {}", bytes.len()),
+                    protocol::network::BodyPart::Getter(getter) => {
+                        format!("getter {}", getter.len())
+                    }
+                    protocol::network::BodyPart::Blob { id, offset, len } => {
+                        format!("blob {id:?} {offset} {len}")
+                    }
+                    protocol::network::BodyPart::Broken => "broken".to_owned(),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // A keepalive's whole budget is in the message.
+        let keepalive = BodyData::Bytes(Arc::from(vec![1u8; dom::MAX_KEEPALIVE_BYTES]));
+        let body = to_request_body(&keepalive).unwrap();
+        assert_eq!(
+            kinds(&body),
+            [format!("bytes {}", dom::MAX_KEEPALIVE_BYTES)]
+        );
+        // A byte more is pulled.
+        let past = BodyData::Bytes(Arc::from(vec![1u8; dom::MAX_KEEPALIVE_BYTES + 1]));
+        let body = to_request_body(&past).unwrap();
+        assert_eq!(
+            kinds(&body),
+            [format!("getter {}", dom::MAX_KEEPALIVE_BYTES + 1)]
+        );
+
+        // Bytes and a blob the browser has, in order; a broken blob says so.
+        let parts = BodyData::Parts {
+            parts: vec![
+                BodyPart::Bytes(Arc::from(&b"head"[..])),
+                BodyPart::Remote {
+                    handle,
+                    range: 2..6,
+                },
+            ],
+            total_len: 8,
+        };
+        assert_eq!(
+            kinds(&to_request_body(&parts).unwrap()),
+            ["bytes 4".to_owned(), "blob Host(7) 2 4".to_owned()]
+        );
+        assert_eq!(
+            kinds(&to_request_body(&BodyData::Broken).unwrap()),
+            ["broken"]
         );
     }
 

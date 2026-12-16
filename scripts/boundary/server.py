@@ -24,7 +24,10 @@ What a page can ask for (the pages' helpers are in `tests/boundary/harness.js`):
 - `/ws?mib=N[&count=C][&stall]`: a WebSocket that sends C messages (1 if
   not given) of N MiB, binary, then nothing; with `stall`, all but the
   last byte of the first.
-- `/sink`: a `POST`, whose body is counted and answered with its size.
+- `/sink[?stall=NAME]`: a `POST`, whose body is counted and answered with
+  its size; with `stall`, none of it is read until the switch NAME is on
+  (`/flip?name=NAME`), so that the browser can't send it all (a minute
+  at most, then the connection is closed).
 - `/tiny`: two bytes.
 - `/report?check=NAME&state=pending|pass|fail[&detail=TEXT]`,
   `/report?done`: what the page found (`harness.js`'s `expect` and
@@ -154,6 +157,8 @@ class Server:
                 path, _, query = target.partition("?")
                 params = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
                 if method == "POST":
+                    if "stall" in params and not self._until_flipped(params["stall"]):
+                        return
                     buffered = self._receive(conn, buffered, int(headers.get("content-length", "0")))
                     if buffered is None:
                         return
@@ -228,6 +233,17 @@ class Server:
         else:
             conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
         return True
+
+    def _until_flipped(self, name: str, seconds: float = 60) -> bool:
+        """Waits for the switch `name` to be on: whether it came on in
+        `seconds`. A thread a connection's: what it waits holds only that."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            with self.lock:
+                if name in self.reports.switches:
+                    return True
+            time.sleep(0.02)
+        return False
 
     def _flipped(self, params: dict[str, str]) -> bool:
         with self.lock:

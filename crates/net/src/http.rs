@@ -27,11 +27,7 @@ use crate::http_cache;
 pub(crate) const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Request body passed into [`HttpTransport::send`].
-#[derive(Clone, Copy)]
-pub(crate) enum OutgoingBody<'a> {
-    Bytes(&'a [u8]),
-    Stream(&'a crate::blob_source::UploadBody),
-}
+pub(crate) type OutgoingBody<'a> = &'a crate::blob_source::UploadBody;
 
 /// A response as the wire gave it, before `URLLoader` looks at it: its
 /// head, and its body to come.
@@ -131,10 +127,12 @@ impl HttpTransport {
         let empty_body = matches!(method, reqwest::Method::POST | reqwest::Method::PUT);
         let mut request = client.request(method, url.as_str());
         match body {
-            Some(OutgoingBody::Bytes(body)) if !body.is_empty() => {
-                request = request.body(body.to_vec());
+            // Bytes at hand go as they are, not copied, and in one piece
+            // with the head, as a stream's first piece may not.
+            Some(upload) if let Some(bytes) = upload.single_bytes() => {
+                request = request.body(bytes.clone());
             }
-            Some(OutgoingBody::Stream(upload)) if !upload.is_empty() => {
+            Some(upload) if !upload.is_empty() => {
                 request = request
                     .header(reqwest::header::CONTENT_LENGTH, upload.len().to_string())
                     .body(reqwest::Body::wrap(upload.stream()));

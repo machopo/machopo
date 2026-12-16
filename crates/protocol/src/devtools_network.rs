@@ -6,7 +6,9 @@
 use ipc::TimeTicks;
 use serde_json::{Value, json};
 
-use crate::network::{LoadTiming, RequestDestination, ResourceRequest, ResponseHead, TimeSpan};
+use crate::network::{
+    LoadTiming, RequestBody, RequestDestination, ResourceRequest, ResponseHead, TimeSpan,
+};
 
 /// `Network.ResourceType` of a request for `destination`.
 pub fn resource_type(destination: RequestDestination) -> &'static str {
@@ -86,10 +88,10 @@ pub fn request_json(request: &ResourceRequest, max_post_data_size: usize) -> Val
         if let Some(fragment) = fragment {
             map.insert("urlFragment".into(), fragment.into());
         }
-        if let Some(body) = &request.body {
+        if let Some(body) = request.body.as_ref().and_then(RequestBody::bytes) {
             map.insert("hasPostData".into(), true.into());
             if body.len() <= max_post_data_size {
-                map.insert("postData".into(), String::from_utf8_lossy(body).into());
+                map.insert("postData".into(), String::from_utf8_lossy(&body).into());
             }
         }
     }

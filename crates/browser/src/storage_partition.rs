@@ -16,9 +16,9 @@ use net::{BlobSource, NetworkContext, NetworkContextParams, UploadBody, UploadBo
 use protocol::BigBuffer;
 use protocol::blob::{
     BlobDataWire, BlobError, MAX_BLOB_BYTE_LENGTH, MAX_BLOB_ITEMS, MAX_INLINE_BLOB_UPLOAD_BYTES,
-    SerializedBlob, WireFileInfo, serialized_blobs_valid,
+    SerializedBlob, WireBlobId, WireFileInfo, serialized_blobs_valid,
 };
-use protocol::network::{RequestBodyPart, request_body_inline_bytes_total};
+use protocol::network::{BodyPart, RequestBody, RequestBodyPart, request_body_inline_bytes_total};
 
 /// Maximum inline byte size kept directly inside a [`ResolvedBlob`] for
 /// `postMessage`, `MessagePort`, and `history.state` (single IPC hop without
@@ -499,24 +499,75 @@ pub(crate) fn resolve_request_body_parts(
                 }
             }
             RequestBodyPart::Blob { id, offset, len } => {
-                let lease = blobs.acquire_from_renderer(renderer, *id)?;
-                if lease.broken_error().is_some() {
-                    broken = true;
-                    continue;
+                match resolve_blob_part(blobs, renderer, *id, *offset, *len)? {
+                    Some(part) => resolved.push(part),
+                    None => broken = true,
                 }
-                let Some(end) = offset.checked_add(*len) else {
-                    return Err(CapabilityError::OutOfRange);
-                };
-                if end > lease.len() {
-                    return Err(CapabilityError::OutOfRange);
-                }
-                resolved.push(UploadBodyPart::Blob {
-                    source: blob_source_from_lease(blobs, lease),
-                    offset: *offset,
-                    len: *len,
-                });
             }
             RequestBodyPart::Broken => broken = true,
+        }
+    }
+    if broken {
+        return Ok(Err(()));
+    }
+    let upload = UploadBody::from_parts(resolved).ok_or(CapabilityError::OutOfRange)?;
+    Ok(Ok(upload))
+}
+
+/// The slice `offset..offset + len` of the blob `id` the renderer was
+/// granted, to upload; `None` for a blob that broke.
+fn resolve_blob_part(
+    blobs: &BlobStorageContext,
+    renderer: RendererId,
+    id: WireBlobId,
+    offset: u64,
+    len: u64,
+) -> Result<Option<UploadBodyPart>, CapabilityError> {
+    let lease = blobs.acquire_from_renderer(renderer, id)?;
+    if lease.broken_error().is_some() {
+        return Ok(None);
+    }
+    let Some(end) = offset.checked_add(len) else {
+        return Err(CapabilityError::OutOfRange);
+    };
+    if end > lease.len() {
+        return Err(CapabilityError::OutOfRange);
+    }
+    Ok(Some(UploadBodyPart::Blob {
+        source: blob_source_from_lease(blobs, lease),
+        offset,
+        len,
+    }))
+}
+
+/// The upload of a renderer's request body (Chromium's network service
+/// turning a `ResourceRequestBody` into its upload stream): its bytes in
+/// the message as they are, not copied; its getters, pulled from the
+/// renderer each attempt; its blobs' slices, from blob storage. As
+/// [`resolve_request_body_parts`] answers. How many parts and how many
+/// bytes in the message the body has is bounded by its type.
+pub(crate) fn resolve_request_body(
+    blobs: &BlobStorageContext,
+    renderer: RendererId,
+    body: &RequestBody,
+) -> Result<ResolvedPostBody, CapabilityError> {
+    let mut resolved = Vec::new();
+    let mut broken = false;
+    for part in body.parts() {
+        match part {
+            BodyPart::Data(bytes) => resolved.push(UploadBodyPart::Bytes(bytes.into_bytes())),
+            BodyPart::Getter(getter) => resolved.push(UploadBodyPart::Blob {
+                source: Arc::new(getter.clone()),
+                offset: 0,
+                len: getter.len(),
+            }),
+            BodyPart::Blob { id, offset, len } => {
+                match resolve_blob_part(blobs, renderer, id, offset, len)? {
+                    Some(part) => resolved.push(part),
+                    None => broken = true,
+                }
+            }
+            BodyPart::Broken => broken = true,
         }
     }
     if broken {
@@ -966,6 +1017,57 @@ mod tests {
         assert!(!called);
         drop(resolved_after);
         assert_eq!(blobs.entry_count(), 0);
+    }
+
+    /// A renderer's request body as the browser uploads it: its bytes in
+    /// the message, its getters whole, its blobs' slices; a part that broke
+    /// in the renderer fails the load, and a blob it wasn't granted is a
+    /// bad message.
+    #[test]
+    fn a_request_body_is_uploaded_as_its_parts_are() {
+        use protocol::network::{RequestBody, Upload};
+
+        let network = test_network();
+        let blobs = BlobStorageContext::new(network.runtime_handle());
+        let rid = blob_storage::RendererId(42);
+        blobs
+            .register_from_renderer(
+                rid,
+                &budget(),
+                1,
+                vec![BlobPartWire::Data(BigBuffer::from(vec![1; 10]))],
+            )
+            .unwrap();
+        let blob = |id| Upload::Blob {
+            id: WireBlobId::Client(id),
+            offset: 2,
+            len: 4,
+        };
+        let resolve = |parts: Vec<Upload>| {
+            resolve_request_body(&blobs, rid, &RequestBody::of(parts).unwrap())
+        };
+
+        let whole = resolve(vec![
+            Upload::Data(BigBuffer::from_static(b"head")),
+            Upload::Data(BigBuffer::from(vec![2; 70 << 10])),
+            blob(1),
+        ]);
+        let Ok(Ok(upload)) = whole else {
+            panic!(
+                "{:?}",
+                whole.map(|resolved| resolved.map(|upload| upload.len()))
+            );
+        };
+        assert_eq!(upload.len(), 4 + (70 << 10) + 4);
+
+        assert!(matches!(
+            resolve(vec![
+                Upload::Data(BigBuffer::from_static(b"a")),
+                Upload::Broken
+            ]),
+            Ok(Err(()))
+        ));
+        assert!(resolve(vec![blob(2)]).is_err());
     }
 
     #[test]

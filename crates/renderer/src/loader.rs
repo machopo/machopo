@@ -402,14 +402,8 @@ pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> Option<Reso
         Some(&request.initiator),
     );
     resource.referrer_policy = request.referrer_policy;
-    match request.body.as_ref() {
-        None => {}
-        Some(dom::BodyData::Bytes(bytes)) => {
-            resource.body = Some(protocol::BigBuffer::copy_from_slice(bytes));
-        }
-        Some(other @ (dom::BodyData::Parts { .. } | dom::BodyData::Broken)) => {
-            resource.body_parts = Some(crate::blob::to_request_body_parts(other)?);
-        }
+    if let Some(body) = &request.body {
+        resource.body = Some(crate::blob::to_request_body(body)?);
     }
     resource.redirect = match request.redirect {
         dom::RequestRedirect::Follow => RedirectMode::Follow,

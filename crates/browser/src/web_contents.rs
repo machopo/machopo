@@ -4042,7 +4042,9 @@ impl WebContents {
                     Some(Err(())) | None => broken_upload = true,
                 }
             } else {
-                request.body = Some(post.body.clone());
+                upload_body = net::UploadBody::from_parts(vec![net::UploadBodyPart::Bytes(
+                    post.body.as_bytes().clone(),
+                )]);
             }
             if trusted.initiator.is_none()
                 && let Some(init) = nav_post_initiator.as_ref()

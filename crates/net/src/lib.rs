@@ -526,8 +526,8 @@ impl NetworkContext {
         self.load_with_body(request, None, at_redirects, client)
     }
 
-    /// Like [`load`](Self::load), attaching a browser-resolved streaming
-    /// [`UploadBody`] instead of an inline `request.body`.
+    /// Like [`load`](Self::load), with a body: the browser's, or the one it
+    /// made of what a renderer sent (`request.body`, which isn't read).
     pub fn load_with_body(
         &self,
         request: ResourceRequest,

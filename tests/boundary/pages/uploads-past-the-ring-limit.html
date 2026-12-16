@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<title>Uploads past the rings' limit</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // In the renderer's memory once: each upload's body is the same bytes.
+  const blob = new Blob([new Uint8Array(8 * MIB)]);
+  let failed = 0;
+  const uploads = [];
+  for (let i = 0; i < 140; i++) {
+    uploads.push(fetch('/sink?stall=uploads&n=' + i, { method: 'POST', body: blob })
+      .then(response => response.text(), () => { failed++; return 'failed'; }));
+  }
+  // Those past the limit fail as their body is first read; the rest wait.
+  // Once some have, until no more do for half a second.
+  const past = async () => {
+    while (failed === 0) await sleep(50);
+    for (let last = -1; failed !== last; await sleep(500)) last = failed;
+    return String(failed >= 8 && failed <= 20);
+  };
+  await expect('the uploads past the rings’ limit fail', past(), 'true', 20);
+  await fetch('/flip?name=uploads');
+  const sent = (await Promise.all(uploads)).filter(answer => answer === '8 MiB').length;
+  await expect('the rest go once the server reads them', String(sent + failed), '140', 30);
+  await expect('the next goes too', upload(8), '8 MiB', 30);
+  done();
+})();
+</script>

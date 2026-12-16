@@ -2,10 +2,12 @@
 //! asks for and what comes back. The browser uses them for navigations,
 //! and the renderer's subresource requests carry them over IPC.
 
+use std::fmt;
 use std::net::SocketAddr;
 
-use crate::{BigBuffer, MaxWireLen};
+use crate::{BigBuffer, BoundedBigBuffer, BoundedVec, MaxWireLen};
 use ipc::TimeTicks;
+use ipc::getter::Getter;
 use serde::{Deserialize, Serialize};
 
 /// What a request is for (`network::mojom::RequestDestination`).
@@ -143,14 +145,10 @@ pub struct ResourceRequest {
     pub referrer_policy: ReferrerPolicy,
     pub mode: RequestMode,
     pub credentials: CredentialsMode,
-    /// Its body, whole inline bytes; `None` for a null body or when
-    /// [`Self::body_parts`] carries a structured remote upload.
-    #[wire_len(legacy_unbounded)]
-    pub body: Option<BigBuffer>,
-    /// Structured upload segments mixing inline buffers and browser-managed
-    /// blob slices. Mutually exclusive with [`Self::body`].
-    #[wire_len(legacy_unbounded)]
-    pub body_parts: Option<Vec<RequestBodyPart>>,
+    /// Its body as a renderer sends it; `None` for a null body. The
+    /// browser makes it the load's `net::UploadBody`, which is what `net`
+    /// sends: `net` doesn't read this.
+    pub body: Option<RequestBody>,
     pub redirect: RedirectMode,
     /// How it uses the HTTP cache (Chromium's `load_flags`, its cache
     /// bits): a renderer's say what `fetch()`'s `cache` and its document's
@@ -268,6 +266,211 @@ pub enum RequestBodyPart {
     /// Placeholder produced when a locally broken blob was serialized into the
     /// body; fails the load cleanly as a network error instead of a bad message.
     Broken,
+}
+
+/// The most of an upload's bytes its request carries (64 KiB): past that,
+/// the renderer keeps them, and the browser pulls them each attempt, so
+/// that it holds no more of a request in flight than this.
+pub const MAX_INLINE_UPLOAD_BYTES: usize = 64 << 10;
+
+/// One part of a body a renderer is about to send ([`RequestBody::of`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Upload {
+    Data(BigBuffer),
+    /// A slice of a browser-managed blob granted to the renderer.
+    Blob {
+        id: crate::blob::WireBlobId,
+        offset: u64,
+        len: u64,
+    },
+    /// A blob that broke in the renderer: the load fails as a network
+    /// error, not as a bad message.
+    Broken,
+}
+
+/// A request's body as a renderer sends it (Chromium's
+/// `network::ResourceRequestBody`): its parts, in order. Of its bytes,
+/// the message carries at most [`MAX_INLINE_UPLOAD_BYTES`] in all, in one
+/// run its parts take from in turn, so that its bound as a type is that
+/// and not that times its parts; the rest are getters the browser pulls.
+/// A body whose parts don't take all of the run, or more, doesn't decode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[serde(try_from = "WireRequestBody")]
+pub struct RequestBody {
+    /// The bytes of its `Inline` parts, one after another.
+    inline: BoundedBigBuffer<MAX_INLINE_UPLOAD_BYTES>,
+    parts: BoundedVec<UploadPart, { crate::blob::MAX_BLOB_ITEMS }>,
+}
+
+/// A part of a [`RequestBody`] as it crosses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum UploadPart {
+    /// The next this many bytes of the body's run in the message.
+    Inline(u32),
+    /// Bytes the renderer keeps, which the browser pulls.
+    Getter(Getter),
+    /// A slice of a browser-managed blob granted to the renderer.
+    Blob {
+        id: crate::blob::WireBlobId,
+        offset: u64,
+        len: u64,
+    },
+    /// A blob that broke in the renderer.
+    Broken,
+}
+
+/// A [`RequestBody`] as it decodes, before its parts are checked against
+/// its run of bytes: the same fields, so the same bound.
+#[derive(Deserialize)]
+struct WireRequestBody {
+    inline: BoundedBigBuffer<MAX_INLINE_UPLOAD_BYTES>,
+    parts: BoundedVec<UploadPart, { crate::blob::MAX_BLOB_ITEMS }>,
+}
+
+/// A body whose parts don't take exactly its run of bytes.
+#[derive(Debug)]
+pub struct InlineMismatch;
+
+impl fmt::Display for InlineMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the parts of a request body don't take its bytes")
+    }
+}
+
+impl TryFrom<WireRequestBody> for RequestBody {
+    type Error = InlineMismatch;
+
+    fn try_from(wire: WireRequestBody) -> Result<Self, InlineMismatch> {
+        let mut taken: usize = 0;
+        for part in wire.parts.as_slice() {
+            if let UploadPart::Inline(len) = part {
+                // No more than the run, which is 64 KiB: a sum past it is
+                // the mismatch it is.
+                let len = usize::try_from(*len).map_err(|_| InlineMismatch)?;
+                taken = taken.checked_add(len).ok_or(InlineMismatch)?;
+            }
+        }
+        if taken != wire.inline.len() {
+            return Err(InlineMismatch);
+        }
+        Ok(Self {
+            inline: wire.inline,
+            parts: wire.parts,
+        })
+    }
+}
+
+/// A part of a [`RequestBody`], its bytes in the message a slice of their
+/// own ([`RequestBody::parts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyPart<'a> {
+    Data(BigBuffer),
+    Getter(&'a Getter),
+    Blob {
+        id: crate::blob::WireBlobId,
+        offset: u64,
+        len: u64,
+    },
+    Broken,
+}
+
+impl RequestBody {
+    /// A body of `parts`, in order. A part of bytes goes in the message
+    /// while the message carries no more than [`MAX_INLINE_UPLOAD_BYTES`]
+    /// of them in all; past that, it is a getter, which keeps them here,
+    /// not copied. Empty ones are left out. `None` past
+    /// [`crate::blob::MAX_BLOB_ITEMS`] parts.
+    pub fn of(parts: impl IntoIterator<Item = Upload>) -> Option<Self> {
+        let mut run: Vec<BigBuffer> = Vec::new();
+        let mut run_len: usize = 0;
+        let mut wire = Vec::new();
+        for part in parts {
+            wire.push(match part {
+                Upload::Data(bytes) if bytes.is_empty() => continue,
+                Upload::Data(bytes) => {
+                    match run_len
+                        .checked_add(bytes.len())
+                        .filter(|&len| len <= MAX_INLINE_UPLOAD_BYTES)
+                        .zip(u32::try_from(bytes.len()).ok())
+                    {
+                        Some((len, part_len)) => {
+                            run_len = len;
+                            run.push(bytes);
+                            UploadPart::Inline(part_len)
+                        }
+                        None => UploadPart::Getter(Getter::new(bytes.into_bytes())),
+                    }
+                }
+                Upload::Blob { id, offset, len } => UploadPart::Blob { id, offset, len },
+                Upload::Broken => UploadPart::Broken,
+            });
+        }
+        // One run of one part is that part's bytes, not copied.
+        let inline = joined(run);
+        Some(Self {
+            inline: BoundedBigBuffer::try_new(inline).ok()?,
+            parts: BoundedVec::try_new(wire).ok()?,
+        })
+    }
+
+    /// Its parts, in order.
+    pub fn parts(&self) -> impl Iterator<Item = BodyPart<'_>> {
+        let run = self.inline.as_bytes();
+        let mut at: usize = 0;
+        self.parts.as_slice().iter().map(move |part| match part {
+            UploadPart::Inline(len) => {
+                // Decoding and `of` both make the parts take exactly the
+                // run; were it not so, the load fails rather than this.
+                let end = usize::try_from(*len)
+                    .ok()
+                    .and_then(|len| at.checked_add(len))
+                    .filter(|&end| end <= run.len());
+                match end {
+                    Some(end) => {
+                        let bytes = run.slice(at..end);
+                        at = end;
+                        BodyPart::Data(bytes.into())
+                    }
+                    None => BodyPart::Broken,
+                }
+            }
+            UploadPart::Getter(getter) => BodyPart::Getter(getter),
+            UploadPart::Blob { id, offset, len } => BodyPart::Blob {
+                id: *id,
+                offset: *offset,
+                len: *len,
+            },
+            UploadPart::Broken => BodyPart::Broken,
+        })
+    }
+
+    /// All its bytes, when they are bytes this end has (DevTools'
+    /// `postData`): not when a part is a blob, or the peer's to pull.
+    pub fn bytes(&self) -> Option<BigBuffer> {
+        let mut pieces = Vec::new();
+        for part in self.parts() {
+            pieces.push(match part {
+                BodyPart::Data(bytes) => bytes,
+                BodyPart::Getter(getter) => getter.own_bytes()?.clone().into(),
+                BodyPart::Blob { .. } | BodyPart::Broken => return None,
+            });
+        }
+        Some(joined(pieces))
+    }
+}
+
+/// `pieces` one after another: the one piece there is not copied.
+fn joined(pieces: Vec<BigBuffer>) -> BigBuffer {
+    match <[BigBuffer; 1]>::try_from(pieces) {
+        Ok([one]) => one,
+        Err(pieces) => {
+            let mut joined = Vec::new();
+            for piece in &pieces {
+                joined.extend_from_slice(piece);
+            }
+            joined.into()
+        }
+    }
 }
 
 /// Sums the inline byte lengths across `parts`, returning `None` if the sum
@@ -421,7 +624,6 @@ impl ResourceRequest {
             mode: RequestMode::NoCors,
             credentials: CredentialsMode::Include,
             body: None,
-            body_parts: None,
             redirect: RedirectMode::Follow,
             load_flags: LoadFlags::default(),
             keepalive: false,
@@ -456,7 +658,6 @@ impl ResourceRequest {
             });
         self.method == "GET"
             && self.body.is_none()
-            && self.body_parts.is_none()
             && self.stream_response
             && self.mode == RequestMode::Cors
             && self.destination == RequestDestination::Empty
@@ -1058,6 +1259,173 @@ impl NetError {
 pub type LoadResult = Result<ResourceResponse, NetError>;
 
 #[cfg(test)]
+mod request_body_tests {
+    use super::*;
+    use crate::blob::WireBlobId;
+
+    fn bytes(len: usize, salt: u8) -> BigBuffer {
+        (0..len)
+            .map(|i| (i % 251) as u8 ^ salt)
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn blob() -> Upload {
+        Upload::Blob {
+            id: WireBlobId::Host(7),
+            offset: 3,
+            len: 5,
+        }
+    }
+
+    #[test]
+    fn bytes_go_in_the_message_up_to_64_kib_in_all_and_past_that_stay_as_getters() {
+        let small = bytes(40 << 10, 1);
+        let large = bytes(30 << 10, 2);
+        let last = bytes(24 << 10, 3);
+        let body = RequestBody::of([
+            Upload::Data(small.clone()),
+            Upload::Data(BigBuffer::new()),
+            blob(),
+            // Past 64 KiB with the first: a getter.
+            Upload::Data(large.clone()),
+            // 64 KiB with the first, just: in the message.
+            Upload::Data(last.clone()),
+            Upload::Broken,
+        ])
+        .unwrap();
+        let parts: Vec<BodyPart<'_>> = body.parts().collect();
+        let [
+            BodyPart::Data(first),
+            BodyPart::Blob { id, offset, len },
+            BodyPart::Getter(getter),
+            BodyPart::Data(third),
+            BodyPart::Broken,
+        ] = parts.as_slice()
+        else {
+            panic!("{parts:?}");
+        };
+        assert_eq!((first, third), (&small, &last));
+        assert_eq!((*id, *offset, *len), (WireBlobId::Host(7), 3, 5));
+        assert_eq!(getter.own_bytes(), Some(large.as_bytes()));
+        assert_eq!(body.inline.len(), MAX_INLINE_UPLOAD_BYTES);
+
+        // One part is its bytes, not copied.
+        let whole = bytes(MAX_INLINE_UPLOAD_BYTES, 4);
+        let body = RequestBody::of([Upload::Data(whole.clone())]).unwrap();
+        assert_eq!(body.inline.as_bytes().as_ptr(), whole.as_ptr());
+        // A byte more is a getter, nothing in the message.
+        let over = bytes(MAX_INLINE_UPLOAD_BYTES + 1, 5);
+        let body = RequestBody::of([Upload::Data(over.clone())]).unwrap();
+        assert!(body.inline.is_empty());
+        assert!(
+            matches!(body.parts().next(), Some(BodyPart::Getter(getter)) if getter.own_bytes() == Some(over.as_bytes()))
+        );
+    }
+
+    #[test]
+    fn a_body_has_at_most_as_many_parts_as_a_blob() {
+        let parts = |n| (0..n).map(|_| blob());
+        assert!(RequestBody::of(parts(crate::blob::MAX_BLOB_ITEMS)).is_some());
+        assert!(RequestBody::of(parts(crate::blob::MAX_BLOB_ITEMS + 1)).is_none());
+        assert_eq!(RequestBody::of([]).unwrap().parts().count(), 0);
+    }
+
+    #[test]
+    fn a_bodys_bytes_are_there_when_this_end_has_them_all() {
+        let (a, b) = (bytes(10, 1), bytes(70 << 10, 2));
+        let body = RequestBody::of([Upload::Data(a.clone()), Upload::Data(b.clone())]).unwrap();
+        assert_eq!(body.bytes(), Some([&a[..], &b[..]].concat().into()));
+        let one = RequestBody::of([Upload::Data(b.clone())]).unwrap();
+        assert_eq!(one.bytes().map(|bytes| bytes.as_ptr()), Some(b.as_ptr()));
+        assert_eq!(RequestBody::of([]).unwrap().bytes(), Some(BigBuffer::new()));
+        for other in [blob(), Upload::Broken] {
+            let body = RequestBody::of([Upload::Data(a.clone()), other]).unwrap();
+            assert_eq!(body.bytes(), None);
+        }
+    }
+
+    fn decode(body: &WireRequestBodyForTest) -> Result<RequestBody, ipc::core::frame::BadMessage> {
+        let mut wire = Vec::new();
+        ipc::codec::encode(body, &mut ipc::codec::NoRegions, &mut wire).unwrap();
+        ipc::codec::decode(&wire, &mut ipc::codec::NoRegions)
+    }
+
+    /// What a renderer could write in place of a body.
+    #[derive(Serialize)]
+    struct WireRequestBodyForTest {
+        inline: BigBuffer,
+        parts: Vec<UploadPart>,
+    }
+
+    /// A body that couldn't be decoded nor made, its parts taking more than
+    /// its bytes: the part past them is broken, not cut short, and reading
+    /// it doesn't panic.
+    #[test]
+    fn a_part_past_a_bodys_bytes_is_broken() {
+        let body = RequestBody {
+            inline: BoundedBigBuffer::try_new(BigBuffer::from_static(b"abc")).unwrap(),
+            parts: BoundedVec::try_new(vec![UploadPart::Inline(2), UploadPart::Inline(2)]).unwrap(),
+        };
+        assert_eq!(
+            body.parts().collect::<Vec<_>>(),
+            [
+                BodyPart::Data(BigBuffer::from_static(b"ab")),
+                BodyPart::Broken
+            ]
+        );
+        assert_eq!(body.bytes(), None);
+    }
+
+    #[test]
+    fn a_body_whose_parts_dont_take_its_bytes_exactly_doesnt_decode() {
+        let body = |inline: &'static [u8], lens: &[u32]| WireRequestBodyForTest {
+            inline: BigBuffer::from_static(inline),
+            parts: lens.iter().map(|&len| UploadPart::Inline(len)).collect(),
+        };
+        let decoded = decode(&body(b"abcde", &[2, 3])).unwrap();
+        let parts: Vec<_> = decoded.parts().collect();
+        assert_eq!(
+            parts,
+            [
+                BodyPart::Data(BigBuffer::from_static(b"ab")),
+                BodyPart::Data(BigBuffer::from_static(b"cde"))
+            ]
+        );
+        assert!(decode(&body(b"", &[])).is_ok());
+        for (inline, lens) in [
+            (&b"abcde"[..], &[2, 2][..]),
+            (b"abcde", &[2, 4]),
+            (b"abcde", &[]),
+            (b"", &[1]),
+            (b"a", &[u32::MAX, 2]),
+        ] {
+            let inline: &'static [u8] = Box::leak(inline.to_vec().into_boxed_slice());
+            assert!(decode(&body(inline, lens)).is_err(), "{inline:?} {lens:?}");
+        }
+        // More than 64 KiB in the message doesn't decode either.
+        let over = WireRequestBodyForTest {
+            inline: BigBuffer::from(vec![0; MAX_INLINE_UPLOAD_BYTES + 1]),
+            parts: vec![UploadPart::Inline((MAX_INLINE_UPLOAD_BYTES + 1) as u32)],
+        };
+        assert!(decode(&over).is_err());
+    }
+
+    #[test]
+    fn a_body_is_bounded_by_its_bytes_in_the_message_and_its_parts() {
+        const { assert!(RequestBody::IS_FULLY_BOUNDED) };
+        // 64 KiB and 4,096 parts of at most a blob's slice each: some
+        // hundreds of KiB, where a part of bytes each was 4,096 runs.
+        let part = <UploadPart as MaxWireLen>::MAX_WIRE_LEN;
+        assert!(part <= 32, "{part}");
+        assert!(
+            RequestBody::MAX_WIRE_LEN
+                <= MAX_INLINE_UPLOAD_BYTES + 16 + part * crate::blob::MAX_BLOB_ITEMS
+        );
+    }
+}
+
+#[cfg(test)]
 mod post_data_tests {
     use super::*;
 
@@ -1131,7 +1499,7 @@ mod post_data_tests {
         assert!(!bad_method.is_valid_event_source_request());
 
         let mut with_body = valid();
-        with_body.body = Some(BigBuffer::copy_from_slice(b"x"));
+        with_body.body = RequestBody::of([Upload::Data(BigBuffer::from_static(b"x"))]);
         assert!(!with_body.is_valid_event_source_request());
 
         let mut extra_header = valid();

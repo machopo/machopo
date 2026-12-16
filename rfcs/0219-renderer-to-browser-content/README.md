@@ -10,7 +10,8 @@
 `fetch()`、XHR 上傳的 body 和 `URL.createObjectURL()` 的 blob，今天整個放在一則訊息裡交給 Browser，Browser 留著它。這份改成：
 
 - **拉的把手**：位元組留在 renderer，訊息裡只帶一個把手和長度（Chromium 的 `DataPipeGetter` 的形狀）。Browser 要讀的時候自己做一塊 renderer 可寫的 ring、開一條 pipe，renderer 的 IO thread 照額度把位元組寫進去。
-- **上傳**：超過 64 KiB 的 body 帶把手。Browser 每一次送出請求都拉一次，轉址、401 和 keep-alive 重試時再拉。Browser 只留 ring，不收齊 body，不需要新的預算。
+- **上傳**：超過 64 KiB 的 body 帶把手。Browser 每一次送出請求都拉一次，轉址、401 和 keep-alive 重試時再拉。Browser 只留 ring 和連線還沒寫出去的那一段，不收齊 body，不需要新的預算。
+  - 連線還沒寫出去的：hyper 收到 408 KiB 才停止要下一塊，每個上傳最多約 470 KiB。第 2a 段的情境量到的（伺服器不讀時，128 個上傳約 60 MiB），今天的串流上傳也是這樣，reqwest 沒有開放這個上限。
 - **`createObjectURL()`**：Browser 在登記時用把手拉一次，放進 blob storage，記在那個 renderer 的 blob 預算上（Chromium 的形狀）。讀網址和今天一樣不靠 renderer；還在拉的時候，讀的人等著。
 
 renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容量和條數都由 Browser 決定。另外，`ipc` 擋兩個放大：
@@ -53,9 +54,10 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
 5. 協定進 TLA+，額度的算術進 Verus（`roadmap.md` 的「哪幾份需要模型或證明」）。
 6. 小的上傳不比今天慢，大的上傳和讀 blob 網址的吞吐量不比今天差（RFC 0203 路線圖這一層的選擇第 6 條：先量基準）。
 7. 碰到的訊息從 `sanity.py` 的 `legacy_unbounded` 清單劃掉：
-   - `ResourceRequest` 的 `body` 和 `body_parts`；
-   - `RequestBodyPart::Data`；
+   - `ResourceRequest` 的 `body` 和 `body_parts`（合成一個 `body`，第 9 條）；
    - `BlobUrlData::Data`。
+
+   `RequestBodyPart::Data` 原本也在這裡；第 9 條之後它只有表單的 `PostData` 用，表單不在範圍內，留著。
 
 ### 不在範圍內
 
@@ -174,18 +176,16 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
 
 ### 上傳（`protocol`、`renderer`、`browser`、`net`）
 
-- **`protocol`**：`ResourceRequest` 的 body 改成有界的型別：
-  - 放在訊息裡的最多 64 KiB（`BoundedBigBuffer` 的那一種）；
-  - 其餘的是把手；
-  - `body_parts` 裡記憶體的那幾段也一樣。
+- **`protocol`**：`ResourceRequest` 的 `body` 和 `body_parts` 合成一個有界的 `body`（第 9 條）：
+  - 一塊放在訊息裡的位元組，合計最多 64 KiB（`BoundedBigBuffer`）；
+  - 最多 4,096 段，每段是「訊息裡接下來 n 個位元組」「把手」「Browser 的 blob 的一段」「`Broken`」之一。
 
-  `legacy_unbounded` 的標註拿掉。
+  `legacy_unbounded` 的標註拿掉，「兩個都有」的壞訊息跟著沒有。
 - **renderer**：
-  - `fetch_resource_request` 照長度選：64 KiB 以下（含）複製進訊息，超過的做把手。
+  - `fetch_resource_request` 照長度選：放在訊息裡的合計 64 KiB 以下（含）複製進訊息；一段放進去會超過的，那一段做把手。
   - window、worker、同步 XHR、`sendBeacon()` 和 keepalive 走同一個函式。keepalive 每個 context 合計最多 64 KiB，所以一定放在訊息裡；renderer 走了它還要送得出去，這是第 2 條選 64 KiB 的理由之一。
-- **Browser**：`handle_fetch_resource` 把把手包成實作 `net::BlobSource` 的型別，放進 `UploadBody`。
-- **`net`**：不變，`UploadBody` 已經每一次嘗試 `open_range`。
-- **`body` 和 `body_parts` 合併**：放在訊息裡的那種今天走 `body`，`net` 每次建請求 `to_vec()`；`body_parts` 走 `UploadBody`。合不合併、`to_vec()` 拿不拿掉，第 2a 段看程式再定（「待決定」）。
+- **Browser**：`handle_fetch_resource` 把每一種 body 變成 `UploadBody`：訊息裡的位元組是不複製的 `Bytes`，把手包成實作 `net::BlobSource` 的型別。導覽的表單 POST 也給 `UploadBody`。
+- **`net`**：只剩 `UploadBody` 一條路，它已經每一次嘗試 `open_range`。整個 body 只有一段位元組時，把那塊 `Bytes` 直接給 reqwest，不經過 stream、不複製（第 10 條）。
 - **頁面看到的**：拉不到時，請求是網路錯誤。拉不到的情況有：ring 用完、renderer 寫得比長度少、通道沒了。
 
 ### `createObjectURL()`
@@ -261,8 +261,8 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
     - 上傳的兩個，Browser 長的不超過 ring 的上限加上雜項；
     - 網址的兩個，不超過 renderer 的 blob 預算加上 ring。
   - 加的情境：
-    - 測試裡把 ring 的上限調小，超過的上傳是網路錯誤；
-    - `sendBeacon()` 和 keepalive 走訊息；
+    - 超過 ring 的上限的上傳是網路錯誤：用真的上限，同時 140 個停住的 8 MiB 上傳（同一個 blob，renderer 只有一份），幾秒跑完，不需要測試用的設定（第 2a 段改的，原本是測試裡把上限調小）；
+    - `sendBeacon()` 和 keepalive 走訊息：做成編譯期檢查（keepalive 的額度放得進訊息）和單元測試，frame 拿掉之後的 beacon 已經有 `shell` 的測試，不另加情境（第 2a 段改的）；
     - 同步 XHR 上傳 200 MiB；
     - 網址合計超過 renderer 的預算時，超過的讀不到、renderer 照常。
 - **量測**：`bench.py ipc` 加三個 case，第 0 段先量今天的 machopo 和 Chrome：
@@ -472,12 +472,28 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
    - Chromium 是跟著送：`DataPipeGetter::Read(handle<data_pipe_producer>)` 每次新建一條 pipe，寫的那一端跟著 `Read` 送，pipe 不重用。
    - machopo 的 ring 重用，所以 handle 只在新建時送一次，先給比較單純。
    - Firefox、WebKit 的上傳不拉，沒有對應的做法。
+9. **`ResourceRequest` 的 `body` 和 `body_parts` 合併成一個 `body`**（2026-12-16，第 2a 段開始前）：
+   - 形狀：一塊放在訊息裡的位元組（合計最多 64 KiB），加最多 4,096 段；每段是「訊息裡接下來 n 個位元組」「把手」「Browser 的 blob 的一段」「`Broken`」之一。
+   - 型別的上限就是真的上限（64 KiB 加 4,096 段），`MaxWireLen` 算得出來，不靠 Browser 解的時候加總。
+   - 拿掉 `body_parts` 和「`body`、`body_parts` 兩個都有」的壞訊息。
+   - 表單的 `PostData` 不動，`RequestBodyPart` 之後只有表單用，把手進不去；目標第 7 條的 `RequestBodyPart::Data` 因此留著（表單不在範圍內）。
+   - Browser 把每一種 body 變成 `net::UploadBody`，`net` 只剩一條路；整個 body 只有一段位元組時直接把那塊 `Bytes` 給 reqwest，小的上傳和今天一樣一次送出。導覽的表單 POST 也改成給 `UploadBody`。
+
+   不選留兩個欄位（`body` 最多 64 KiB，其餘的走 `body_parts` 加一種把手）：
+   - `RequestBodyPart` 表單也用，表單要多一條「收到把手是壞訊息」的規則，不然就要為上傳另外分一個型別；
+   - 型別的上限只算得出 4,096 段乘每段的上限（表單的一段可以到 64 MiB），真的上限照今天在 Browser 加總檢查；
+   - 「兩個都有」的壞訊息留著。換來的是 `net`、導覽、DevTools 不動。
+
+   對照（讀，`resource_request.h`、`resource_request_body.h`、`FormData.h`、`HttpBaseChannel.h`）：三家都是一個欄位。Chromium 的 `request_body` 是一串 `DataElement`（位元組、檔案、pipe），WebKit 的 `FormData` 是一串 `FormDataElement`，Firefox 是一條 `nsIInputStream`（`mUploadStream`）。
+10. **`net` 送位元組的 body 時不複製**（2026-12-16，第 2a 段開始前）：
+    - 第 9 條之後只有一段位元組的 body 直接把那塊 `Bytes` 給 reqwest（`Bytes` 的 clone 只加計數），`http.rs` 的 `to_vec()` 沒有了。每一次嘗試少複製一次，最多 64 KiB（導覽的表單 POST 最多 64 MiB）。
+    - 不選留著：沒有新的機制可省，留著只是多一次複製。
 
 ## 待決定
 
 各段開始前：
 
-- 2a：`body` 和 `body_parts` 合不合併；`net` 的 `to_vec()` 拿不拿掉。
+- 沒有。第 2b、2c 段開始前再列。
 
 ## 之後的可能
 

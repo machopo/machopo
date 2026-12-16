@@ -37,6 +37,7 @@
 
 1. **`BoundedWire<T, MAX_WIRE>`（預編碼封裝）**：於建構時以 `postcard` 編碼並確認位元組數不超過 `MAX_WIRE`，反序列化時同樣檢查上限與巢狀深度。適合遞迴結構或中小型複合資料。
 2. **經審計的手寫 `impl MaxWireLen`**：僅保留給必須維持零複製或進入共享記憶體 region 的熱路徑複合結構；須登記於 `scripts/sanity.py` 的 `PROTOCOL_MANUAL_MAX_WIRE_LEN` 審計清單，並撰寫以真實 `ipc::codec::encode(..., NoRegions)` 驗證最壞線材長度的單元測試。
+3. **多段位元組接成一塊、各段只帶長度**：多段位元組的合計有上限時（`network::RequestBody`：上傳的 body 放在訊息裡的合計最多 64 KiB），把它們接成一塊 `BoundedBigBuffer`，各段只帶自己的長度，解碼時（`#[serde(try_from)]`）檢查各段的長度加起來正好是那一塊，不然解不出來。derive 出來的上限就是那一塊加上段數乘一段的上限，不是段數乘一塊。
 
 ## 精簡邊界標註與 `MESSAGES.md`
 
@@ -71,7 +72,7 @@
 
 ## 新增或修改跨行程訊息的步驟
 
-1. **定義型別**：加上 `#[derive(MaxWireLen)]`（頂層訊息 enum 須帶 `#[wire_len(check_message_limit)]`），所有變長欄位改用有界容器或 `BoundedWire<T, MAX>`，不引入裸 `String`、`Vec<T>`、`Vec<u8>` 或新增 `#[wire_len(legacy_unbounded)]`。大小由頁面或伺服器決定的大內容改走 `ipc::data_pipe::Consumer` 或專用通道，不塞進單一訊息。
+1. **定義型別**：加上 `#[derive(MaxWireLen)]`（頂層訊息 enum 須帶 `#[wire_len(check_message_limit)]`），所有變長欄位改用有界容器或 `BoundedWire<T, MAX>`，不引入裸 `String`、`Vec<T>`、`Vec<u8>` 或新增 `#[wire_len(legacy_unbounded)]`。大小由頁面或伺服器決定的大內容改走 `ipc::data_pipe::Consumer` 或專用通道，不塞進單一訊息；renderer 送給 Browser、Browser 要的時候才讀的（上傳的 body）走 `ipc::getter::Getter`，位元組留在 renderer。
 2. **補上標註與總覽**：若 variant 為非預設訊息，補上 `/// @boundary` 標註並執行 `python3 scripts/protocol_overview.py` 更新 `crates/protocol/MESSAGES.md`。
 3. **兩端檢查與送訊處理**：收端檢查的上限須在送端先檢查；若新增 `BadMessageReason`，於 `crates/browser/src/bad_message.rs` 的 `BadMessageReason::sender_guard()` 補齊對應分支（漏填即編不過）。五個邊界 crate（`browser`、`renderer`、`compositor`、`viz`、`protocol`）不得以 `let _ =` 丟棄送訊結果。
 4. **執行檢查**：

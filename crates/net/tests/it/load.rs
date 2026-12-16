@@ -8,8 +8,8 @@ use crossbeam_channel::unbounded;
 use net::test_server::{Route, TestServer, refused_port};
 use net::{NetworkContext, NetworkContextParams};
 use protocol::network::{
-    CredentialsMode, LoadResult, NetErrorCode, RedirectMode, RequestDestination, RequestMode,
-    ResourceRequest, ResponseTainting,
+    CredentialsMode, LoadResult, NetErrorCode, RedirectMode, RequestBody, RequestDestination,
+    RequestMode, ResourceRequest, ResponseTainting, Upload,
 };
 
 /// The user agent the network service is started with here.
@@ -1084,7 +1084,7 @@ fn send(url: String, method: &str, body: Option<&str>) -> ResourceRequest {
     let mut request = ResourceRequest::try_new(url, RequestDestination::Empty).unwrap();
     request.method = method.into();
     if let Some(body) = body {
-        request.body = Some(body.as_bytes().to_vec().into());
+        request.body = RequestBody::of([Upload::Data(body.as_bytes().to_vec().into())]);
         request.headers = vec![("Content-Type".into(), "text/plain".into())];
     }
     request

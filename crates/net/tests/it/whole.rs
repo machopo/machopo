@@ -8,9 +8,12 @@ use std::time::Duration;
 
 use crossbeam_channel::unbounded;
 use ipc::data_pipe::{Consumer, Read};
-use net::{AtRedirects, BlobPartition, LoadHandle, LoadOptions, NetworkContext, UrlLoaderClient};
+use net::{
+    AtRedirects, BlobPartition, LoadHandle, LoadOptions, NetworkContext, UploadBody,
+    UploadBodyPart, UrlLoaderClient,
+};
 use protocol::network::{
-    CompletionStatus, LoadResult, NetError, NetErrorCode, RedirectInfo, ResourceRequest,
+    BodyPart, CompletionStatus, LoadResult, NetError, NetErrorCode, RedirectInfo, ResourceRequest,
     ResourceResponse, ResponseHead,
 };
 
@@ -28,13 +31,30 @@ pub(crate) fn fetch(
     fetch_with_options(network, request, LoadOptions::default(), done)
 }
 
+/// The upload of the bytes `request`'s body has, as the browser makes it
+/// of a renderer's: `net` sends that, and doesn't read `request.body`.
+fn upload_of(request: &mut ResourceRequest) -> Option<UploadBody> {
+    let body = request.body.take()?;
+    let parts = body
+        .parts()
+        .map(|part| match part {
+            BodyPart::Data(bytes) => UploadBodyPart::Bytes(bytes.into_bytes()),
+            other => panic!("these tests send bytes, not {other:?}"),
+        })
+        .collect();
+    UploadBody::from_parts(parts)
+}
+
 /// Like [`fetch`], with `options`.
 pub(crate) fn fetch_with_options(
     network: &NetworkContext,
-    request: ResourceRequest,
-    options: LoadOptions,
+    mut request: ResourceRequest,
+    mut options: LoadOptions,
     done: impl FnOnce(LoadResult) + Send + 'static,
 ) -> LoadHandle {
+    if options.upload_body.is_none() {
+        options.upload_body = upload_of(&mut request);
+    }
     network.load_with_options(
         request,
         options,
@@ -47,12 +67,14 @@ pub(crate) fn fetch_with_options(
 /// `on_redirect` hears of, until its handle follows it.
 pub(crate) fn fetch_with_redirects(
     network: &NetworkContext,
-    request: ResourceRequest,
+    mut request: ResourceRequest,
     on_redirect: impl FnMut(RedirectInfo) + Send + 'static,
     done: impl FnOnce(LoadResult) + Send + 'static,
 ) -> LoadHandle {
-    network.load(
+    let upload = upload_of(&mut request);
+    network.load_with_body(
         request,
+        upload,
         AtRedirects::Wait,
         Whole::new(Some(Box::new(on_redirect)), Box::new(done)),
     )

@@ -284,7 +284,6 @@ pub(crate) async fn load(
     // What a redirect may change of the request.
     let mut method = request.method.clone();
     let mut headers = request.headers.clone();
-    let mut body = request.body.clone();
     // Prior hops, for Fetch Metadata's `Sec-Fetch-Site` across redirects.
     let mut url_chain: Vec<Url> = Vec::new();
     // The client's, as the browser gave its loader: none for the browser's
@@ -413,10 +412,7 @@ pub(crate) async fn load(
             let encoded: String = id.as_bytes().iter().map(|&b| char::from(b)).collect();
             sent.push(("last-event-id".to_owned(), encoded));
         }
-        let hop_body = upload_body
-            .as_ref()
-            .map(crate::http::OutgoingBody::Stream)
-            .or_else(|| body.as_deref().map(crate::http::OutgoingBody::Bytes));
+        let hop_body = upload_body.as_ref();
         let mut raw = crate::http_cache::transaction::send(
             cache,
             transport,
@@ -530,7 +526,6 @@ pub(crate) async fn load(
                     || (raw.status == 303 && !matches!(method.as_str(), "GET" | "HEAD"))
                 {
                     method = "GET".to_owned();
-                    body = None;
                     upload_body = None;
                     headers.retain(|(name, _)| !is_request_body_header_name(name));
                 }

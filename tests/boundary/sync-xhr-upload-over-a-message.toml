@@ -1,0 +1,6 @@
+# A synchronous XHR upload of 200 MiB on the page's main thread, which
+# waits: its request's message carries 64 KiB of the body at most, and the
+# browser pulls the rest from the renderer's IO thread (not the main
+# thread, which is waiting), holding a ring of it, not the body.
+page = "sync-xhr-upload-over-a-message.html"
+timeout = 20

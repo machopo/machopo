@@ -7,7 +7,10 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, unbounded};
 use net::test_server::{Route, TestServer};
 use net::{LoadHandle, NetworkContext, NetworkContextParams};
-use protocol::network::{LoadResult, RedirectInfo, RequestDestination, ResourceRequest};
+use protocol::BigBuffer;
+use protocol::network::{
+    LoadResult, RedirectInfo, RequestBody, RequestDestination, ResourceRequest, Upload,
+};
 
 /// How long to watch for something that mustn't happen.
 const QUIET: Duration = Duration::from_millis(200);
@@ -146,7 +149,7 @@ fn a_redirect_says_what_the_next_request_is() {
     let network = network();
     let mut request = get(&server.url("/form"));
     request.method = "POST".into();
-    request.body = Some(b"x=1".into());
+    request.body = RequestBody::of([Upload::Data(BigBuffer::from_static(b"x=1"))]);
     let load = start(&network, request);
     let redirect = load.next_redirect();
     assert_eq!(redirect.new_method, "GET", "a 303 goes on as a GET");

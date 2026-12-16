@@ -11,7 +11,7 @@
 | 1a `ipc` 的兩個放大：一則訊息提到同一塊 region 兩次是壞訊息；還沒 `Mapped` 的 lane 的 region 每條通道最多 16 塊 | ✅ | 2026-12-16 |
 | 1b 把手、renderer 寫的 ring 的池子（Verus）、訊息、IO thread 寫、放掉；TLA+、Miri、fuzz、`soundness.md` | ✅ | 2026-12-16 |
 | 1c 量 IO thread 每一輪掃 pipe 的成本；有差才改 | ✅ | 2026-12-16 |
-| 2a 上傳走把手 | | |
+| 2a 上傳走把手 | ✅ | 2026-12-16 |
 | 2b `createObjectURL()` 走把手 | | |
 | 2c 量和驗收、收尾 | | |
 
@@ -40,6 +40,19 @@
 | 不照規則的 child（重複或倒退的編號、`RingGranted`、`GetterRead`、`GetterReleased`、寫超過額度、寫沒拉過的管道）和不照規則的 host（送把手、沒有的把手或 ring、範圍在外面、被用著的 ring、重開的管道、放掉兩次、收回被用著的 ring、長度不對或超過上限的 ring）都是壞訊息 | `getter::whatever_a_child_sends_of_getters_that_ours_wouldnt_closes_the_channel`、`getter::a_child_that_writes_past_a_pulls_room_or_a_pull_never_made_closes_the_channel`、`getter::a_child_keeps_to_what_its_host_may_send_of_pulls` |
 | 拉的範圍在把手裡面 | Verus：`core/getter.rs` 的 `part` |
 | 協定：寫的一方不可信、ring 是讀的一方的；把手的生命週期 | TLA+：`Pipe.tla`（`Owner`、`Hostile`）、`Getter.tla` |
+
+### 上傳走把手
+
+| 項目 | 怎麼驗證 |
+| --- | --- |
+| 64 KiB 以上的 body 留在 renderer，Browser 每一次送出時拉：1 MiB 的上傳、307 轉址之後再拉一次、worker 的、同步 XHR 的、`FormData` 帶 `File` 和 Browser 的 blob 的；伺服器收到的都一樣 | `cargo test -p shell --test it -- fetch::an_upload_larger_than_its_message_is_pulled_from_the_renderer_each_attempt`（renderer 是 process） |
+| 訊息裡的位元組合計最多 64 KiB：剛好 64 KiB 的在訊息裡，再多一個位元組的那一段是把手；空的段不送；各段只帶長度，長度加起來和那一塊不一樣的解不出來；型別的上限是 64 KiB 加 4,096 段，不是 4,096 塊 | `cargo test -p protocol --lib -- request_body_tests` |
+| keepalive 和 `sendBeacon()` 的 body 一定整個在訊息裡，renderer 走了還送得出去：keepalive 的額度放得進訊息（編譯期檢查），剛好額度的在訊息裡；frame 拿掉之後的 beacon 307 轉址再送一次 | `cargo test -p renderer --lib -- blob::tests::a_body_s_bytes_go_in_the_message_up_to_a_keepalive_s_and_past_that_are_pulled`、`cargo test -p shell --test it -- fetch::send_beacon_all_body_types_and_iframe_removal_with_redirect` |
+| DevTools 的 `postData`：renderer 那一側的把手是自己的，位元組拿得到；70 KiB 的也照樣給 | `cargo test -p renderer --lib -- network_agent`、`cargo test -p ipc --lib -- getter::` |
+| worker 的腳本的請求不帶 body：renderer 送的，Browser 收到就放掉，不跟著載入留著 | `cargo test -p browser --lib -- a_worker_scripts_request_goes_with_no_body` |
+| 表單的 `POST` 導覽照舊（Browser 留著 body，重新載入、上一頁時再送） | `cargo test -p browser --test it -- post_data_replay_and_redirect_clear` |
+| Browser 的記憶體：200 MiB 的上傳（頁面、worker、同步 XHR）、同時三個 100 MiB 的，Browser 多 2–3 MiB；同時 140 個停住的 8 MiB 上傳，ring 用完之後的是網路錯誤，伺服器讀了之後其餘的送完、下一個照常 | `python3 scripts/test.py boundary upload-over-a-message uploads-at-once sync-xhr-upload-over-a-message uploads-past-the-ring-limit` |
+| 熱路徑：`fetch()` 上傳 1 MiB 的訊息數、複製次數、ring | `cargo test -p shell --test it -- hot_paths::an_upload` |
 
 ## 做過的檢查（2026-12-16 起，Fedora 45）
 
@@ -175,3 +188,46 @@
   - `cargo fmt --check`；
   - `cargo clippy --workspace --all-targets -- -D warnings`；
   - `sanity.py` 的 `unsafe`、`numerics`、`tests`、`boundary`、`spans`、`deps`、`tla`、`docs`。
+- **rebase 到 A4 做完的 `main`（`a2e25ba3`）之後**：
+  - 衝突只有 `rfcs/README.md` 的索引表。`crates/ipc/tla/check.py` 兩邊改的是不同段，自動合併；A4 在 `ipc` 只改了這個檔案。
+  - 整個 workspace 的 clippy、sanity 的八項通過。
+  - `cargo test --workspace` 第一次在 `shell` 的整合測試失敗 3 個，之後整個 `shell` 的 binary 連跑 6 次都通過，`--no-fail-fast` 再跑一次整個 workspace 也通過（70 個 binary，7,821 個通過，2 個照設計跳過）。三個都是機器忙時才出現、和 `ipc` 無關：
+    - `lazy_images::which_lazy_images_load`：renderer 的 debug 檢查說有一個 DOM 的 task 過期、scheduler 裡沒有東西會跑它。已經記在 `docs/test-gaps.md`，`main` 上也會失敗。
+    - `devtools::what_a_task_leaves_for_the_browser_goes_as_it_ends`：`("blob", 3)` 和 `("/doc", 3)` 同樣的計數，排序對調。RFC 0190 記過同一個失敗。
+    - `site_per_process::oopif_popup_disowns_its_opener_multi_process`：`before` 是 `false`。測試的頁面靠時間差：`/landed` 送出 `postMessage` 之後 100 ms 就把 `opener` 設成 `null`，top 要在這 100 ms 內處理那則 `message` 才看得到 `true`。輸出裡沒有壞訊息，也沒有 renderer 被結束。修法是讓 `/landed` 等 top 回覆之後才放掉 `opener`，不在這份做。
+
+### 2a：上傳走把手
+
+- **做的**：照「已決定的事項」第 9、10 條。
+  - `ResourceRequest` 的 body 只剩一種：`RequestBody`，訊息裡的位元組合計最多 64 KiB，其餘的是把手。
+  - Browser 把它做成 `net::UploadBody`，`net` 只有一條路；單一段位元組交給 reqwest 不複製。
+  - 表單的 `POST` 導覽也走 `UploadBody`，表單的 `PostData` 照舊。
+- **`protocol` 的 API 用 `BigBuffer`**：`sanity.py boundary` 不讓 `protocol` 裡出現 `Bytes`，`BigBuffer` 包著 `Bytes`，互換不複製。所以 `Upload`、`BodyPart` 的位元組叫 `Data`，和 `RequestBodyPart::Data` 一樣。
+- **1b 留下的「Browser 收到的每一條路都解出把手」**：照 `protocol` 列出來，帶把手的只有 `RequestBody`，在三種 renderer 送給 Browser 的訊息裡（`FetchResource`、`FetchResourceSync`、`DedicatedWorkerCreated`），Browser 送給 renderer 的訊息沒有。
+  - 三種都在 IO thread 解出整個值，被擋下的連值一起放掉。
+  - `FetchResource`、`FetchResourceSync` 的 body 交給載入。
+  - `DedicatedWorkerCreated` 的 body 原本沒人讀、跟著載入留到結束，現在收到就放掉（Chromium 的 worker 主腳本是 Browser 自己發的 `GET`），加了一個測試。
+- **Browser 的記憶體**：除了 ring，hyper 每條連線還握著還沒寫出去的 body，收到 408 KiB 才停止要下一塊（hyper 1.11.1 的 `DEFAULT_MAX_BUFFER_SIZE`）。`net` 一塊 64 KiB，所以一條約 470 KiB。
+  - 140 個停住的上傳的情境量到 124 MiB：ring 64 MiB，其餘的是這個。
+  - reqwest 0.13.5 沒有開放這個上限。今天的串流上傳也是這樣，不在這份改。
+  - 那個情境的記憶體上限設成 192 MiB，記進 `docs/limitations.md`。
+- **壓力測試**（`python3 scripts/test.py boundary`）：
+  - 改成預期通過的兩個：`upload-over-a-message` 之前是 `TypeError`，現在通過、Browser 多 2 MiB；`uploads-at-once` 之前 Browser 多約 700 MiB，現在多 2 MiB。
+  - 新的兩個都通過：`sync-xhr-upload-over-a-message`（Browser 多 3 MiB）、`uploads-past-the-ring-limit`（124 MiB，上面那一條）。
+  - 計畫裡的另外兩個改了做法，理由寫在正文的「測試」：ring 的上限用真的；keepalive 用編譯期檢查和單元測試。
+  - 伺服器的 `/sink` 加了 `stall`，`python3 scripts/boundary/boundary_test.py` 40 個通過。
+- **mutation test**（`mutants-2a.toml`，每個 mutant 用會抓到它的那幾個測試）：20 個，19 個抓到、1 個等價。
+  - 第一次跑沒抓到兩個，補了測試：
+    - `parts()` 裡超出那一塊的段是 `Broken`：從公開的 API 走不到，是不讓 Browser panic 的防禦（`Bytes::slice` 超出範圍會 panic），新的 `a_part_past_a_bodys_bytes_is_broken`；
+    - Browser 略過壞掉的段：fetch 上傳帶壞掉的 blob 沒有測試，新的 `a_request_body_is_uploaded_as_its_parts_are`。
+  - 一個 mutant 寫錯了編不過，改寫之後抓到。
+  - 等價的：單一段位元組改走串流，送出去的長度和內容一樣。
+  - getter 拉不到的兩種錯誤（`OutOfRange`、`Refused`）對到 `net` 的哪一種不列 mutant：上傳都失敗，頁面只看到網路錯誤，看不出差別。
+- **測試**：
+  - `cargo test -p ipc -p protocol -p net -p browser -p renderer` 都通過；
+  - `cargo test -p shell --test it -- fetch:: hot_paths:: xhr:: blob_registry::` 55 個通過；
+  - **fuzz**（`python3 scripts/test.py browser fuzz`，各 5 分鐘）：都沒有失敗，`renderer_message` 240,743 次、`compromised_renderer` 67,364 次；
+  - **WPT**（`python3 scripts/test.py wpt fetch/ xhr/ FileAPI/ beacon/`）：1,179 個測試、11,012 個 subtest，沒有意外的結果。間歇的兩個原本就標在預期結果裡：`fetch/api/cors/cors-keepalive.any.html`（unload 時的 keepalive）、`xhr/send-content-type-string.htm`；
+  - `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`；
+  - `sanity.py` 的八項；
+  - `python3 scripts/protocol_overview.py --check`。

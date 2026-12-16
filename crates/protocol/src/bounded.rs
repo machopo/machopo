@@ -242,6 +242,8 @@ impl_fixed_wire_len! {
     ipc::TimeTicks => 15,
     ipc::data_pipe::Consumer => 5,
     ipc::file::ReadOnlyFile => 5,
+    // Its number (a `u32`) and its length (a `u64`), varints.
+    ipc::getter::Getter => 5 + 10,
 }
 
 impl<T: MaxWireLen> MaxWireLen for Option<T> {
@@ -1178,6 +1180,9 @@ mod tests {
             fn file(&mut self, _file: std::fs::File) -> Option<u32> {
                 Some(u32::MAX)
             }
+            fn getter(&mut self, _bytes: bytes::Bytes) -> Option<u32> {
+                Some(u32::MAX)
+            }
         }
         let (_producer, consumer) = ipc::data_pipe::create(16);
         let mut pipe_wire = Vec::new();
@@ -1188,6 +1193,14 @@ mod tests {
         let mut file_wire = Vec::new();
         ipc::codec::encode(&ro, &mut MaxIdPlace, &mut file_wire).unwrap();
         assert_eq!(file_wire.len(), ipc::file::ReadOnlyFile::MAX_WIRE_LEN);
+
+        // A getter is its number and its length: the most a length of
+        // its bytes here says is less than a `u64`'s 10 bytes.
+        let getter = ipc::getter::Getter::new(bytes::Bytes::from(vec![0; 1 << 21]));
+        let mut getter_wire = Vec::new();
+        ipc::codec::encode(&getter, &mut MaxIdPlace, &mut getter_wire).unwrap();
+        assert_eq!(getter_wire.len(), 5 + 4);
+        assert!(getter_wire.len() <= ipc::getter::Getter::MAX_WIRE_LEN);
     }
 
     #[test]

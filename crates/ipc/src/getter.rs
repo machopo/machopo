@@ -107,6 +107,15 @@ impl Getter {
         self.len() == 0
     }
 
+    /// The bytes, if they are this end's own: `None` for a getter of the
+    /// peer's, whose bytes are only to be read.
+    pub fn own_bytes(&self) -> Option<&Bytes> {
+        match &*self.0 {
+            Source::Own(bytes) => Some(bytes),
+            Source::Peer { .. } => None,
+        }
+    }
+
     /// `len` of the bytes, from `offset`: a pipe that has them, read as
     /// they come, which says it will have `len`
     /// ([`Consumer::expected_len`]). From the peer, it is a pipe of its:
@@ -131,6 +140,16 @@ impl Getter {
         }
     }
 }
+
+/// The same getter: one clone of another. Two getters of the same bytes
+/// are two, each let go on its own.
+impl PartialEq for Getter {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Getter {}
 
 impl fmt::Debug for Getter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -256,6 +275,15 @@ mod tests {
             assert_eq!(getter.read(offset, len).err(), Some(ReadError::OutOfRange));
         }
         assert!(Getter::new(Bytes::new()).is_empty());
+    }
+
+    #[test]
+    fn a_getter_is_its_clones_and_no_other_and_has_its_own_bytes_at_hand() {
+        let bytes = Bytes::from_static(b"body");
+        let getter = Getter::new(bytes.clone());
+        assert_eq!(getter, getter.clone());
+        assert_ne!(getter, Getter::new(bytes.clone()));
+        assert_eq!(getter.own_bytes(), Some(&bytes));
     }
 
     #[test]

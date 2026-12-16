@@ -11,7 +11,10 @@ use std::time::Duration;
 use crossbeam_channel::unbounded;
 use net::test_server::{Route, TestServer, Unanswered};
 use net::{NetworkContext, NetworkContextParams};
-use protocol::network::{NetError, RequestDestination, ResourceRequest, ResourceResponse};
+use protocol::BigBuffer;
+use protocol::network::{
+    NetError, RequestBody, RequestDestination, ResourceRequest, ResourceResponse, Upload,
+};
 
 fn keep_alive_server(routes: &[(&str, Route)]) -> TestServer {
     TestServer::start_keep_alive(
@@ -109,7 +112,7 @@ fn a_post_sent_again_sends_its_body_again() {
     get(&network, &server.url("/a")).expect("the first load succeeds");
     let mut post = ResourceRequest::try_new(server.url("/b"), RequestDestination::Empty).unwrap();
     post.method = "POST".into();
-    post.body = Some(b"x=1".into());
+    post.body = RequestBody::of([Upload::Data(BigBuffer::from_static(b"x=1"))]);
     load(&network, post).expect("the POST succeeds");
 
     let requests = server.requests();

@@ -1112,3 +1112,77 @@ fn send_beacon_all_body_types_and_iframe_removal_with_redirect() {
     );
     assert_eq!(r_redir.body, b"survived");
 }
+
+/// Uploads of 1 MiB from a renderer process, which its request's message
+/// can't carry (64 KiB of a body is the most it does): the browser pulls
+/// the rest from the renderer, again for each attempt. From the page, the
+/// page's worker and a sync XHR, again after a 307, and as a form whose
+/// file is in memory beside a blob the browser has.
+#[test]
+fn an_upload_larger_than_its_message_is_pulled_from_the_renderer_each_attempt() {
+    const MIB: usize = 1 << 20;
+    let page = page(
+        r#"
+        const big = new Uint8Array(1 << 20).map((_, i) => i % 251);
+        const post = async path => (await fetch(path, { method: 'POST', body: big })).status;
+        log.push(await post('/up'), await post('/up-307'));
+        const worker = new Worker('/worker.js');
+        worker.postMessage(big);
+        log.push(await new Promise(resolve => worker.onmessage = event => resolve(event.data)));
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/up-sync', false);
+        xhr.send(big);
+        log.push(xhr.status);
+        const form = new FormData();
+        form.append('file', new File([big], 'big.bin'));
+        form.append('remote', await testRunner.createTestRemoteBlob('bytes'), 'remote.txt');
+        log.push((await fetch('/up-form', { method: 'POST', body: form })).status);
+        "#,
+    );
+    let worker = "onmessage = async event => postMessage(\
+        (await fetch('/up-worker', { method: 'POST', body: event.data })).status);";
+    let mut routes: Vec<(&str, Route)> = vec![
+        ("/", Route::ok("text/html", page)),
+        ("/worker.js", Route::ok("text/javascript", worker)),
+        ("/up-307", Route::redirect(307, "/up-after")),
+    ];
+    for path in ["/up", "/up-after", "/up-worker", "/up-sync", "/up-form"] {
+        routes.push((path, Route::ok("text/plain", "ok")));
+    }
+    let server = server(&routes);
+    let result = headless::run_testharness_with_partition(
+        &server.url("/"),
+        Duration::from_secs(30),
+        Default::default(),
+        Some(crate::blob_registry::multi_process()),
+        |partition| {
+            partition
+                .register_test_blob_bytes("bytes", b"remote bytes".as_slice(), "text/plain")
+                .expect("register the remote blob");
+        },
+    )
+    .expect("the page reports");
+    assert_eq!(result, "200 / 200 / 200 / 200 / 200");
+
+    let big: Vec<u8> = (0..MIB).map(|i| (i % 251) as u8).collect();
+    let requests = server.requests();
+    let body = |target: &str| {
+        let request = requests
+            .iter()
+            .find(|request| request.target == target)
+            .unwrap_or_else(|| panic!("no request for {target}"));
+        assert_eq!(request.method, "POST", "{target}");
+        request.body.clone()
+    };
+    for target in ["/up", "/up-307", "/up-after", "/up-worker", "/up-sync"] {
+        assert!(body(target) == big, "the body of {target}");
+    }
+    let form = body("/up-form");
+    let at = form
+        .windows(big.len())
+        .position(|window| window == big.as_slice())
+        .expect("the file is in the form's body");
+    let rest = String::from_utf8_lossy(&form[at + big.len()..]);
+    assert!(rest.contains("filename=\"remote.txt\""), "{rest}");
+    assert!(rest.contains("remote bytes"), "{rest}");
+}

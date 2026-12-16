@@ -1,7 +1,4 @@
-# Three `fetch()` uploads of 100 MiB at once: each fits a message, and the
-# renderer's queue to the browser takes them; the browser holds the bodies.
+# Three `fetch()` uploads of 100 MiB at once: the bodies stay in the
+# renderer, and the browser pulls each as it sends it, holding a ring of
+# each, not the bodies.
 page = "uploads-at-once.html"
-
-[expected]
-result = ["browser-memory"]
-limitation = "網路"

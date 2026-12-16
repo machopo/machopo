@@ -449,6 +449,56 @@ fn a_streamed_body() {
     );
 }
 
+/// A `fetch()` upload of 1 MiB, whose body its request's message doesn't
+/// carry (64 KiB is the most it does): the browser pulls it from the
+/// renderer, through a ring of its own that the renderer's IO thread
+/// writes, and asks for that by the channel's own control messages, not
+/// messages of the browser's. The body is copied twice: into the ring,
+/// and out of it into the request the network service sends. Within one
+/// process the bytes are at hand, and nothing is copied.
+#[test]
+fn an_upload() {
+    let routes = [
+        ("/", Route::ok("text/html", "<!DOCTYPE html>")),
+        ("/up", Route::ok("text/plain", "ok")),
+    ];
+    let body = between_marks_after(
+        "const big = new Uint8Array(1 << 20)",
+        "await (await fetch('/up', { method: 'POST', body: big })).text()",
+    );
+    let counted = count("upload", PROCESS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, MIB),
+        [
+            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+            "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOThread]",
+            "1 Receive RendererMsg::ResourceComplete [CrRendererMain]",
+            "1 Receive RendererMsg::ResourceResponseHead [Chrome_ChildIOThread]",
+            "1 Receive RendererMsg::ResourceResponseHead [CrRendererMain]",
+            "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
+            "1 MiB ipc::CopyFromRing [NetworkService]",
+            "1 MiB ipc::CopyToRing [Chrome_ChildIOThread]",
+            // The upload's, and the response's.
+            "1 ipc::NewRing of 512 KiB [NetworkService]",
+            "1 ipc::NewRing of 64 KiB [NetworkService]",
+        ]
+    );
+    let counted = count("upload", THREADS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, MIB),
+        [
+            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+            "1 Receive RendererMsg::ResourceComplete [CrRendererMain]",
+            "1 Receive RendererMsg::ResourceResponseHead [CrRendererMain]",
+            "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
+        ]
+    );
+}
+
 /// `document.cookie` read: the main thread waits for the browser's
 /// answer, which the network service's thread gives, every time (nothing
 /// is kept in the renderer). The browser's IO thread takes the question;
