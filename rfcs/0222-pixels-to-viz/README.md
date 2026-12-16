@@ -320,11 +320,24 @@ renderer 交給 Viz 的像素有兩種：tile 和 canvas 的快照。今天：
    - **第 1 條實測的五頁全加**：`small24` 和 `small8` 同一類、只是更慢；`full2048`、`quad` 和 `viewport` 同一類。
    - **只量時間**：1:1 的頁面兩邊都是 60 fps（每個畫面 16.7 ms），量不出差別；目標 7 的「1:1 多的 CPU」要另外看 trace。
 
+7. **第 1b 段的三題**（2026-12-16，1b 開始前，一起列出，使用者回「都照建議」）：
+   1. **等 region 的是 `ipc` 的一個方法**：`Link::wait_region(len) -> Option<Writer>`。沒有空的就送一次 `Wanted`，在池子那把鎖的 condvar 上等；region 還回來（`Released`，或沒送出去的 `Writer` 被丟掉）、Browser 給了新的（`Granted`）、通道結束三件事叫醒它，通道結束時回 `None`。不能在 IO thread 上叫（放出 region 的就是它）：debug build 檢查，文件寫明。
+      - 理由：等和池子是同一把鎖，不會漏掉叫醒；`ipc` 的 data pipe 也是在 `ipc` 裡等空間（`Producer::write`）；「被三種事叫醒」直接在 `ipc` 的測試裡測。協定不變。
+      - 不選的：**`ipc` 只通知、compositor 自己等**：兩把鎖，要用計數防漏叫醒，callback 在 IO thread 上跑，之後別的要等 region 的再寫一次。**輪詢**（拿不到就睡 1 ms）：每次等最多多 1 ms、白醒。
+      - 對照：Chromium 等在擁有 buffer 的池子裡（`cc/raster/staging_buffer_pool.cc` 的 `AcquireStagingBuffer` 拿著池子的鎖，每 1 ms 查一次 GPU 的 query，256 次之後一直等），不在 Mojo；用輪詢是因為 GPU 的 query 沒有通知。Firefox、WebKit 不在 buffer 這一層等（第 2 條），沒有對應。
+   2. **region 池子照舊**：一開始 16 塊 256 KiB（`render_process_host.rs` 的 `TILE_REGIONS`），等的時候送 `Wanted`，到每條通道 64 MiB 之前 Browser 都給（`peer_region_limit`），和 renderer 送給 Browser 的大訊息共用。一開始那 16 塊一直在（池子不縮，挑最短的夠長的那塊），所以整塊的 tile 不會永遠等不到。
+      - 理由：等的代價是一次到 Browser IO thread 的來回；寫 RFC 時的實測（第 2 條）`full2048` 約 9,600 塊裡 22 塊拿不到，16 塊在頭 0.72 秒池子還在長的時候。「Viz 跟不上」的情境量 tile 等了多久，不夠再加。
+      - 不選的：**一開始就給夠一個畫面**（例如 64 塊）：開頁時少等幾次，每個有 GPU 的 renderer 多佔 12 MiB（寫過就一直在）。**tile 和大訊息分開兩個池子**：tile 不排在大訊息後面，但 `ipc` 多一種池子和上限。兩者都是多一個機制，沒有量到需要。
+      - 對照：Chromium 的 staging 每個 compositor 最多 32 MiB（`cc/trees/layer_tree_settings.h` 的 `max_staging_buffer_usage_in_bytes`），和大訊息分開：Mojo 的 `BigBuffer` 超過 64 KiB 時每則訊息自己建一塊共用記憶體（`mojo/public/cpp/base/big_buffer.h`），沒有池子。Firefox 的 shmem 不夠就再配；WebKit 每個 layer 的 swap chain 最多 4 塊。
+   3. **送給 Viz 失敗時**：`Gone`（通道結束，renderer 正在結束；等 region 時回 `None` 也一樣）不做事，那塊 tile 不送；`Refused`（這一端自己的錯，1b 之後 `CreateSharedImage` 只帶 region 的編號，照理不會發生）是 bug：debug build 和 `ci` profile panic，release 記一行 error，那塊 tile 空著（Viz 不畫它沒有的 shared image），到它因為別的原因重畫。
+      - 理由：和 `submit_compositor_frame` 今天對 `Refused` 的處理一樣（那個 frame 不畫）；整條連線斷掉時 renderer 本來就結束。
+      - 不選的：**任何失敗都當成 context lost**：`Gone` 時沒用，`Refused` 是固定的 bug 時每個畫面重來一次。**把結果傳回那塊 tile，下個畫面再 raster**：要從 `SharedImages::create` 一路接回 tile manager，只為了照理不會發生的情況。
+      - 對照：三家都不逐則處理送的結果，處理整條連線斷掉：Chromium 送給斷掉的 Mojo remote 的訊息直接丟掉，`AsyncLayerTreeFrameSink::OnMojoConnectionError` 叫 `DidLoseLayerTreeFrameSink`；Firefox 的 `WebRenderBridgeChild` 不看 `SendUpdateResources` 的回傳，actor 斷了由 `ActorDestroy` 處理；WebKit 的 `RemoteRenderingBackendProxy::send` 失敗時記一行 log、把整條 GPU process 的連線標成沒有回應（`didBecomeUnresponsive`，之後怎麼處理沒有讀到）。
+
 ## 待決定
 
 各段開始前：
 
-- 1b：等 region 的機制放在 `ipc` 的哪一層（`Link` 的方法，或 compositor 等 `ipc` 的通知）；region 池子的大小（一開始幾塊、上限是不是還和訊息共用每條通道 64 MiB）；送給 Viz 失敗時怎麼辦。
 - 2a：預算在 local root 之間怎麼分（例如看得到的 tile 先拿）。
 - 2b：超過 process 的上限在哪裡查（Browser 收 renderer 訊息的 IO thread，或 Viz）；一個畫面裡被拒絕好幾次時，context lost 怎麼合併。
 - 2c：`CompositorFrame` 各個個數的上限。

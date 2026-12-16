@@ -11,7 +11,7 @@
 | `RendererMsg` | Browser -> Renderer | 78 | 46 | 23 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 93 | 56 | 22 |
-| `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
+| `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 1 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
 | `BlobHostRequest` | Renderer -> Browser (Blob) | 4 | 3 | 2 |
@@ -227,7 +227,7 @@
 | `SubmitCompositorFrame` | `legacy-unbounded` | — | viz-surface | view-sinks |
 | `SetNeedsBeginFrame` | `fixed` | — | — | — |
 | `DidNotProduceFrame` | `fixed` | — | — | — |
-| `CreateSharedImage` | `shared-buffer` | — | viz-surface | view-sinks |
+| `CreateSharedImage` | `region(256KiB)` | — | viz-surface | view-sinks |
 | `DestroySharedImage` | `fixed` | — | — | — |
 
 ## `IdbHostRequest`（Renderer -> Browser (IndexedDB)）

@@ -782,6 +782,13 @@ impl<'a> From<&'a SharedBuffer> for Pixels<'a> {
     }
 }
 
+/// A `CreateSharedImage`'s pixels, as they came.
+impl<'a> From<&'a protocol::RegionBuffer> for Pixels<'a> {
+    fn from(pixels: &'a protocol::RegionBuffer) -> Self {
+        pixels.as_buffer().into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

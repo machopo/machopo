@@ -539,7 +539,7 @@ PROTOCOL_LEGACY_UNBOUNDED = {
     "crates/protocol/src/input.rs": 4,
     "crates/protocol/src/network.rs": 29,
     "crates/protocol/src/renderer.rs": 86,
-    "crates/protocol/src/viz.rs": 14,
+    "crates/protocol/src/viz.rs": 13,
     "crates/protocol/src/webdriver.rs": 26,
 }
 
@@ -847,7 +847,7 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/renderer/src/eventsource.rs": 2,
     "crates/renderer/src/loader.rs": 2,
     "crates/renderer/src/port_bridge.rs": 1,
-    "crates/renderer/src/render_thread.rs": 10,
+    "crates/renderer/src/render_thread.rs": 9,
     "crates/renderer/src/render_thread/css_agent.rs": 1,
     "crates/renderer/src/render_thread/devtools.rs": 4,
     "crates/renderer/src/render_thread/documents.rs": 42,

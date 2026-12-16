@@ -1,0 +1,77 @@
+# Step 1b, the rest: a tile from a renderer process waits for a region
+# and is drawn in it; a shared image's pixels are a tile's at most; what
+# sending to Viz gives is minded.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "compositor", "--lib", "shared_image::"]
+timeout = 900
+
+[[mutant]]
+name = "a shared image past a tile is right"
+file = "crates/protocol/src/viz.rs"
+from = '''    if size.is_empty() || !pixels_fit(size, bytes) || bytes > MAX_SHARED_IMAGE_BYTES {'''
+to = '''    if size.is_empty() || !pixels_fit(size, bytes) {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "--lib", "a_shared_images_pixels_are_those_of_its_size"]
+
+[[mutant]]
+name = "a shared image a row past a tile is right"
+file = "crates/protocol/src/viz.rs"
+from = '''pub const MAX_SHARED_IMAGE_BYTES: usize = 256 * 256 * 4;'''
+to = '''pub const MAX_SHARED_IMAGE_BYTES: usize = 257 * 256 * 4;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "--lib", "a_shared_images_pixels_are_those_of_its_size"]
+
+[[mutant]]
+name = "a shared image past a tile is right (from a renderer process)"
+file = "crates/protocol/src/viz.rs"
+from = '''    if size.is_empty() || !pixels_fit(size, bytes) || bytes > MAX_SHARED_IMAGE_BYTES {'''
+to = '''    if size.is_empty() || !pixels_fit(size, bytes) {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "renderer_process::what_viz_is_sent_that_cant_be_right_ends_its_renderer"]
+
+[[mutant]]
+name = "a refused message to Viz isn't a mistake"
+file = "crates/compositor/src/shared_image.rs"
+from = '''                if cfg!(debug_assertions) {
+                    panic!("a message to Viz about a shared image was refused");
+                }'''
+to = '''                if false {
+                    panic!("a message to Viz about a shared image was refused");
+                }'''
+
+[[mutant]]
+name = "a tile is drawn without a channel to Viz"
+file = "crates/compositor/src/shared_image.rs"
+from = '''            Some(Err(NoRegion::Gone)) => return None,
+            Some(Err(NoRegion::WithinAProcess)) | None => {}'''
+to = '''            Some(Err(NoRegion::Gone | NoRegion::WithinAProcess)) | None => {}'''
+
+[[mutant]]
+name = "a tile is drawn without a channel to Viz (a layer's)"
+file = "crates/compositor/src/shared_image.rs"
+from = '''            Some(Err(NoRegion::Gone)) => return None,
+            Some(Err(NoRegion::WithinAProcess)) | None => {}'''
+to = '''            Some(Err(NoRegion::Gone | NoRegion::WithinAProcess)) | None => {}'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "compositor", "--lib", "with_the_channel_to_viz_over_no_tile_is_drawn"]
+
+[[mutant]]
+name = "a tile isn't drawn in the region waited for"
+file = "crates/compositor/src/shared_image.rs"
+from = '''            Some(Ok(region)) => return Some(PixelBuffer(Buffer::Region(region))),'''
+to = '''            Some(Ok(_region)) => {}'''
+
+[[mutant]]
+name = "a renderer process's sink doesn't wait for regions"
+file = "crates/protocol/src/viz.rs"
+from = '''            Way::Channel(link, _) => link.wait_region(len).ok_or(NoRegion::Gone),'''
+to = '''            Way::Channel(_, _) => Err(NoRegion::WithinAProcess),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "renderer_process::a_renderer_processs_tiles_go_to_the_gpu_in_shared_memory"]
+
+[[mutant]]
+name = "a renderer's compositor draws tiles in its own buffers"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                    compositor::SharedImages::with_regions(
+                        move |msg| viz_send.send(msg),
+                        move |len| regions.wait_region(len),
+                    )'''
+to = '''                    compositor::SharedImages::new(move |msg| {
+                        let _ = &regions;
+                        viz_send.send(msg)
+                    })'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "renderer_process::a_renderer_processs_tiles_go_to_the_gpu_in_shared_memory"]

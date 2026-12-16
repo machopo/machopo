@@ -1700,8 +1700,8 @@ impl RenderProcessHost {
                     let _ = send_over(&link, to_renderer::MAIN, &init);
                     // Shared memory for the tiles it draws, so their pixels
                     // cross without being copied: enough for a frame's worth
-                    // of new tiles, and it asks for more when it has none
-                    // free.
+                    // of new tiles; with none free, it asks for more, and
+                    // past its limit waits for Viz to let go of one.
                     if gpu.is_some() {
                         for _ in 0..TILE_REGIONS {
                             link.grant_to_peer(TILE_REGION_LEN);
@@ -2539,10 +2539,9 @@ const CHILD_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const CRASH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The shared memory a renderer process that draws for a GPU starts
-/// with: how many regions, each as long as a tile's pixels (256 by 256,
-/// four bytes each).
+/// with: how many regions, each as long as a tile's pixels can be.
 const TILE_REGIONS: usize = 16;
-const TILE_REGION_LEN: usize = 256 << 10;
+const TILE_REGION_LEN: usize = protocol::viz::MAX_SHARED_IMAGE_BYTES;
 
 /// How long a renderer process whose channel is over is given to have
 /// exited by itself (the channel of one that crashed is over a moment
@@ -9163,7 +9162,7 @@ pub(crate) mod tests {
                 msg: CompositorFrameSinkMsg::CreateSharedImage {
                     mailbox: protocol::viz::Mailbox(1),
                     size: gfx::Size::new(2, 2),
-                    pixels: protocol::SharedBuffer::from(bytes::Bytes::from(vec![0; 15])),
+                    pixels: protocol::RegionBuffer::from(bytes::Bytes::from(vec![0; 15])),
                 },
             },
         );

@@ -2034,14 +2034,8 @@ impl RenderThread {
                     let viz_send = viz.clone();
                     let regions = viz.clone();
                     compositor::SharedImages::with_regions(
-                        move |msg| {
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "legacy unhandled send result"
-                            )]
-                            let _ = viz_send.send(msg);
-                        },
-                        move |len| regions.take_region(len),
+                        move |msg| viz_send.send(msg),
+                        move |len| regions.wait_region(len),
                     )
                 });
                 let frame_sink = ChannelLayerTreeFrameSink::new(viz);

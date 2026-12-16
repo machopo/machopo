@@ -432,9 +432,7 @@ impl BrowserView {
         // shared-image pixel return notifications.
         let (shared_images, client) = if gpu.is_some() {
             let sink = CompositorFrameSinkSender::new(BROWSER_FRAME_SINK, viz.clone());
-            let images = compositor::SharedImages::new(move |msg| {
-                let _ = sink.send(msg);
-            });
+            let images = compositor::SharedImages::new(move |msg| sink.send(msg));
             let returned = Arc::downgrade(&images);
             let client = protocol::viz::BeginFrameObserver::new(move |_| {
                 on_begin_frame();

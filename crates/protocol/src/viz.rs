@@ -962,13 +962,16 @@ pub enum CompositorFrameSinkMsg {
     /// into it. The pixels are shared with whoever drew them, not copied
     /// into the message: the client's own buffer within a process, and a
     /// region of the channel's it drew in from a process of its own
-    /// (which is its to draw in again when Viz lets the pixels go).
-    /// @boundary size=shared-buffer; retain=viz-surface; auth=view-sinks
+    /// (which is its to draw in again when Viz lets the pixels go). From a
+    /// process of its own they are never in the message, and are a tile's
+    /// at most ([`MAX_SHARED_IMAGE_BYTES`]): a client waits for a region
+    /// rather than send them any other way, so what Viz has yet to take of
+    /// a renderer's pixels is never more than the regions it was given.
+    /// @boundary size=region(256KiB); retain=viz-surface; auth=view-sinks
     CreateSharedImage {
         mailbox: Mailbox,
         size: Size,
-        #[wire_len(legacy_unbounded)]
-        pixels: crate::SharedBuffer,
+        pixels: crate::RegionBuffer,
     },
     /// The client is done with the shared image `mailbox`
     /// (`DestroySharedImage`). Viz lets its texture go once no frame it
@@ -976,10 +979,17 @@ pub enum CompositorFrameSinkMsg {
     DestroySharedImage { mailbox: Mailbox },
 }
 
-/// Whether a `CreateSharedImage` of `size` and `bytes` of pixels can be
-/// right: some size, and the pixels of it ([`pixels_fit`]).
+/// The most bytes of pixels a `CreateSharedImage` from a renderer process
+/// has: a tile's (256 by 256, four bytes each), which is all a renderer
+/// makes shared images of. The regions a renderer is given to draw them
+/// in are as long.
+pub const MAX_SHARED_IMAGE_BYTES: usize = 256 * 256 * 4;
+
+/// Whether a `CreateSharedImage` of `size` and `bytes` of pixels from a
+/// renderer process can be right: some size, the pixels of it
+/// ([`pixels_fit`]), and no more than a tile's.
 pub fn check_shared_image(size: Size, bytes: usize) -> Result<(), InvalidFrameSinkMsg> {
-    if size.is_empty() || !pixels_fit(size, bytes) {
+    if size.is_empty() || !pixels_fit(size, bytes) || bytes > MAX_SHARED_IMAGE_BYTES {
         Err(InvalidFrameSinkMsg::SharedImagePixels)
     } else {
         Ok(())
@@ -1230,6 +1240,17 @@ enum Way {
     Channel(ChannelLink, Option<FrameSinkId>),
 }
 
+/// Why [`CompositorFrameSinkSender::wait_region`] gave no region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoRegion {
+    /// A client in the browser's process: its own buffer is shared as it
+    /// is.
+    WithinAProcess,
+    /// The channel is over (the renderer is ending): nothing would take
+    /// the pixels to Viz.
+    Gone,
+}
+
 /// A renderer's message to one of its local roots' sinks as it crosses its
 /// channel (`to_browser::FRAME_SINK`): the sink the browser bound that
 /// local root to, checked against the renderer's `ViewSinks` allowlist on
@@ -1280,14 +1301,15 @@ impl CompositorFrameSinkSender {
 
     /// A region of the channel's to draw `len` bytes of pixels in, for a
     /// `CreateSharedImage` sent by this sender: the pixels cross without
-    /// being copied. `None` within a process (the client's own buffer is
-    /// shared as it is), and when the channel has no region free: the
-    /// pixels are then drawn in a buffer of the client's own, and sending
-    /// them asks the browser for one more region, for the next time.
-    pub fn take_region(&self, len: usize) -> Option<crate::SharedBufferWriter> {
+    /// being copied. With none free it waits for one: the browser is
+    /// asked for one more, up to what it gives a renderer, and past that
+    /// it is Viz letting go of one. So a Viz that is behind slows whoever
+    /// draws, and the pixels on their way to it are never more than the
+    /// regions. Not on the channel's IO thread, which frees them.
+    pub fn wait_region(&self, len: usize) -> Result<crate::SharedBufferWriter, NoRegion> {
         match &self.0 {
-            Way::Local { .. } => None,
-            Way::Channel(link, _) => link.take_region(len),
+            Way::Local { .. } => Err(NoRegion::WithinAProcess),
+            Way::Channel(link, _) => link.wait_region(len).ok_or(NoRegion::Gone),
         }
     }
 
@@ -1762,6 +1784,9 @@ mod tests {
             (Size::new(2, 2), 17),
             (Size::new(MAX_TEXTURE_SIZE + 1, 1), wide),
             (Size::new(1, MAX_TEXTURE_SIZE + 1), wide),
+            // Pixels of their size, past a tile's.
+            (Size::new(257, 256), 257 * 256 * 4),
+            (Size::new(4096, 17), 4096 * 17 * 4),
         ] {
             assert_eq!(
                 check_shared_image(size, bytes),
@@ -1770,10 +1795,14 @@ mod tests {
             );
         }
         assert_eq!(check_shared_image(Size::new(2, 2), 16), Ok(()));
-        let widest = MAX_TEXTURE_SIZE as usize * 4;
         assert_eq!(
-            check_shared_image(Size::new(MAX_TEXTURE_SIZE, 1), widest),
+            check_shared_image(Size::new(256, 256), MAX_SHARED_IMAGE_BYTES),
             Ok(())
+        );
+        assert_eq!(
+            check_shared_image(Size::new(1024, 64), MAX_SHARED_IMAGE_BYTES),
+            Ok(()),
+            "a tile's bytes, whatever its shape"
         );
     }
 

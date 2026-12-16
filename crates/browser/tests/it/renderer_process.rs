@@ -56,11 +56,52 @@ fn child() {
             };
             let _ = link.send(to_browser::HOST, &cookie);
         }),
+        // Not a renderer of ours either: a shared image whose pixels are
+        // in the message, where a compositor waits for a region.
+        Some("a shared image in its message") => rogue(|link| {
+            let _ = link.send(
+                to_browser::FRAME_SINK,
+                &InlineToSink {
+                    frame_sink_id: FrameSinkId {
+                        client_id: 1,
+                        sink_id: 1,
+                    },
+                    msg: InlineMsg::CreateSharedImage {
+                        mailbox: protocol::viz::Mailbox(1),
+                        size: gfx::Size::new(2, 2),
+                        pixels: bytes::Bytes::from(vec![0; 16]).into(),
+                    },
+                },
+            );
+        }),
+        // A shared image's pixels in a region, as a compositor's are:
+        // not those of its size, and more than a tile's.
+        Some(role @ ("a shared image that can't be right" | "a shared image past a tile")) => {
+            let (size, len) = match role {
+                "a shared image that can't be right" => (gfx::Size::new(2, 2), 15),
+                _ => (gfx::Size::new(257, 256), 257 * 256 * 4),
+            };
+            rogue_on_local_root(move |link, _, frame_sink_id| {
+                // Not on the IO thread, which this is: it is what grants
+                // the region waited for.
+                let link = link.clone();
+                std::thread::spawn(move || {
+                    let Some(region) = link.wait_region(len) else {
+                        return;
+                    };
+                    let msg = CompositorFrameSinkMsg::CreateSharedImage {
+                        mailbox: protocol::viz::Mailbox(1),
+                        size,
+                        pixels: region.into(),
+                    };
+                    let _ = link.send(to_browser::FRAME_SINK, &ToSink { frame_sink_id, msg });
+                });
+            })
+        }
         // What Viz would be handed, as its compositor sends it: one that
         // can't be right, and one that can.
         Some(
             role @ ("a frame that can't be right"
-            | "a shared image that can't be right"
             | "a frame that embeds another's"
             | "a frame that can be right"),
         ) => {
@@ -180,11 +221,34 @@ fn rogue_on_local_root(
     }
 }
 
+/// A [`ToSink`] as it crosses the channel, with a `CreateSharedImage`
+/// whose pixels may be in the message: what a renderer of ours never
+/// sends.
+#[derive(serde::Serialize)]
+struct InlineToSink {
+    frame_sink_id: FrameSinkId,
+    msg: InlineMsg,
+}
+
+/// [`CompositorFrameSinkMsg`], as far as its `CreateSharedImage`: the
+/// same variant, the same fields, any buffer.
+#[derive(serde::Serialize)]
+enum InlineMsg {
+    _SubmitCompositorFrame,
+    _SetNeedsBeginFrame,
+    _DidNotProduceFrame,
+    CreateSharedImage {
+        mailbox: protocol::viz::Mailbox,
+        size: gfx::Size,
+        pixels: protocol::SharedBuffer,
+    },
+}
+
 /// What a renderer of `role` sends Viz ([`child`]).
 fn frame_sink_msg(role: &str) -> CompositorFrameSinkMsg {
     use protocol::viz::{
         CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad, LocalSurfaceId,
-        Mailbox, Material, RenderPassId, ResourceId, SharedQuadState,
+        Material, RenderPassId, ResourceId, SharedQuadState,
     };
     let area = gfx::RectF::new(0.0, 0.0, 200.0, 200.0);
     let material = match role {
@@ -204,13 +268,6 @@ fn frame_sink_msg(role: &str) -> CompositorFrameSinkMsg {
             }),
             default_background_color: gfx::Color::WHITE,
         },
-        "a shared image that can't be right" => {
-            return CompositorFrameSinkMsg::CreateSharedImage {
-                mailbox: Mailbox(1),
-                size: gfx::Size::new(2, 2),
-                pixels: protocol::SharedBuffer::from(bytes::Bytes::from(vec![0; 15])),
-            };
-        }
         _ => Material::SolidColor {
             color: gfx::Color::WHITE,
         },
@@ -452,12 +509,12 @@ fn many_tiles() -> String {
 }
 
 #[test]
-fn a_renderer_process_out_of_shared_memory_copies_its_tiles_and_is_given_more() {
+fn a_renderer_process_out_of_shared_memory_waits_and_is_given_more() {
     // A Viz that never lets go of a tile's pixels: the renderer has no
     // shared memory to draw the next in once what it started with is all
-    // out. It doesn't wait: those tiles' pixels go in their messages.
-    // And it asked for more, which the browser gave: later tiles are in
-    // shared memory again, past what it started with.
+    // out. It waits, asking for more, which the browser gives: later
+    // tiles are in shared memory too, past what it started with, and
+    // none of them in its message.
     let (mut web_contents, host_rx, mut viz, _gpu) = tab_with_a_gpu();
     viz.keep_pixels = true;
     web_contents.resize(gfx::Size::new(1600, 1600), 1.0);
@@ -467,8 +524,9 @@ fn a_renderer_process_out_of_shared_memory_copies_its_tiles_and_is_given_more() 
         &mut web_contents,
         &host_rx,
         "more tiles in shared memory than the renderer started with",
-        |viz, _| viz.pixels_shared > 16 && viz.pixels_own > 0,
+        |viz, _| viz.pixels_shared > 16,
     );
+    assert_eq!(viz.pixels_own, 0, "a tile's pixels copied into its message");
     // Every one of them whole, wherever it came.
     for pixels in &viz.kept_pixels {
         let mut read = vec![0; pixels.len()];
@@ -839,6 +897,10 @@ fn a_process_that_sends_what_no_renderer_does_is_killed() {
             "another's cookies",
             browser::BadMessageReason::UnknownLoader,
         ),
+        (
+            "a shared image in its message",
+            browser::BadMessageReason::Channel,
+        ),
     ] {
         let (mut web_contents, host_rx) = tab_launched(
             launching(role),
@@ -951,6 +1013,10 @@ fn what_viz_is_sent_that_cant_be_right_ends_its_renderer() {
         ),
         (
             "a shared image that can't be right",
+            InvalidFrameSinkMsg::SharedImagePixels,
+        ),
+        (
+            "a shared image past a tile",
             InvalidFrameSinkMsg::SharedImagePixels,
         ),
         (

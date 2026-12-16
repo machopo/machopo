@@ -1,0 +1,163 @@
+# Step 1b, ipc: a writer waits for a region, woken by whatever frees one
+# or ends the channel; a buffer that crosses in a region crosses in nothing
+# else. A wake-up taken away hangs its test: caught, past the timeout.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "ipc", "--test", "it", "shared_buffer::"]
+timeout = 120
+
+[[mutant]]
+name = "a writer given back wakes no one"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        self.out().give_back(number);
+        self.freed();'''
+to = '''        self.out().give_back(number);'''
+
+[[mutant]]
+name = "a region read wakes no one"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            drop(out);
+            inner.freed();
+            drop(read);'''
+to = '''            drop(out);
+            drop(read);'''
+
+[[mutant]]
+name = "a region granted wakes no one"
+file = "crates/ipc/src/endpoint.rs"
+from = '''                let added = inner.out().pool.add(number, memory).is_ok();
+                inner.freed();'''
+to = '''                let added = inner.out().pool.add(number, memory).is_ok();'''
+
+[[mutant]]
+name = "a message that can't be written wakes no one"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            // What was placed for it is free again.
+            self.0.freed();'''
+to = '''            // What was placed for it is free again.'''
+
+[[mutant]]
+name = "a message that isn't sent wakes no one"
+file = "crates/ipc/src/endpoint.rs"
+from = '''                placing.ungetter(number);
+            }
+            self.0.freed();'''
+to = '''                placing.ungetter(number);
+            }'''
+
+[[mutant]]
+name = "a channel over wakes no one"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        out.over = true;
+        self.inner.freed();'''
+to = '''        out.over = true;'''
+
+[[mutant]]
+name = "a channel over isn't said to be"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        out.over = true;
+        self.inner.freed();'''
+to = '''        self.inner.freed();'''
+
+[[mutant]]
+name = "an endpoint gone wakes no one"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        self.inner.out().over = true;
+        self.inner.freed();'''
+to = '''        self.inner.out().over = true;'''
+
+[[mutant]]
+name = "an endpoint gone isn't said to be over"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        self.inner.out().over = true;
+        self.inner.freed();'''
+to = '''        self.inner.freed();'''
+
+[[mutant]]
+name = "a writer waits on a channel that is over"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            if out.over {
+                return None;
+            }
+            if let Some(number) = out.pool.take(len) {'''
+to = '''            if let Some(number) = out.pool.take(len) {'''
+
+[[mutant]]
+name = "a writer doesn't ask for a region"
+file = "crates/ipc/src/endpoint.rs"
+from = '''                self.0.control(&Control::Wanted { len }, Vec::new()).ok()?;'''
+to = '''                let _ = len;'''
+
+[[mutant]]
+name = "a writer asks again each time it wakes"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            if !asked {
+                asked = true;'''
+to = '''            if !asked {'''
+
+[[mutant]]
+name = "a wait for a region past the limit begins"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        if class_len(len).is_none_or(|class| class > self.0.config.region_limit) {
+            return None;
+        }
+        let mut out = self.0.out();
+        let mut asked = false;'''
+to = '''        let mut out = self.0.out();
+        let mut asked = false;'''
+
+[[mutant]]
+name = "a wait for a region as long as the limit doesn't begin"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        if class_len(len).is_none_or(|class| class > self.0.config.region_limit) {'''
+to = '''        if class_len(len).is_none_or(|class| class >= self.0.config.region_limit) {'''
+
+[[mutant]]
+name = "the end that makes regions waits for the other"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        if self.0.config.may_attach {
+            return self.take_region(len);
+        }
+        if class_len(len)'''
+to = '''        if class_len(len)'''
+
+[[mutant]]
+name = "a wait on the IO thread isn't a mistake"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            !IN_TURN.get(),'''
+to = '''            true,'''
+
+[[mutant]]
+name = "a turn isn't known to be one"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        let _turn = InTurn::enter();'''
+to = '''        let _turn = ();'''
+
+[[mutant]]
+name = "a buffer of the process's own crosses as a region would"
+file = "crates/ipc/src/shared_buffer.rs"
+from = '''            Repr::Lent(_) => self.0.serialize(serializer),
+            Repr::Own(_) | Repr::Held(_) => Err(ser::Error::custom('''
+to = '''            Repr::Lent(_) | Repr::Own(_) => self.0.serialize(serializer),
+            Repr::Held(_) => Err(ser::Error::custom('''
+
+[[mutant]]
+name = "a region the peer wrote is sent on in one"
+file = "crates/ipc/src/shared_buffer.rs"
+from = '''            Repr::Lent(_) => self.0.serialize(serializer),
+            Repr::Own(_) | Repr::Held(_) => Err(ser::Error::custom('''
+to = '''            Repr::Lent(_) | Repr::Held(_) => self.0.serialize(serializer),
+            Repr::Own(_) => Err(ser::Error::custom('''
+
+[[mutant]]
+name = "bytes in the message are taken for a region"
+file = "crates/ipc/src/shared_buffer.rs"
+from = '''        deserializer.deserialize_newtype_struct(BUFFER_NAME, Arrived)
+    }
+}
+
+/// The bytes a message holds, or the region it names, which only this'''
+to = '''        let _ = Arrived;
+        SharedBuffer::deserialize(deserializer).map(RegionBuffer)
+    }
+}
+
+/// The bytes a message holds, or the region it names, which only this'''

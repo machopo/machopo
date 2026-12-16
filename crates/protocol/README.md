@@ -28,6 +28,7 @@
 | `BoundedBigBuffer<MAX_BYTES>` | 經共用記憶體／inline 傳送的有上限位元組 | 位元組數 |
 | `BoundedRelayBuffer<MAX_BYTES>` | Browser 轉手、不檢視內容的有上限位元組 | 位元組數 |
 
+- 只走共用記憶體的位元組用 `RegionBuffer`（`ipc::shared_buffer`）：線上只有 region 的編號和長度（最多 11 位元組），位元組不進訊息（送的一端拒絕放進去，收的一端解到放在訊息裡的是壞訊息），所以沒有上限參數；內容的長度由訊息自己檢查（`CreateSharedImage` 最多一塊 tile）。
 - 建構一律使用 `try_new(...) -> Result<Self, TooLong>`：超過上限就建不出來，不提供靜默截短，強迫呼叫端依規範報錯、丟例外或明確截短。
 - 反序列化時先驗證長度不超過上限，並將預配置容量夾到 `min(hint, MAX_LEN, 1024)`，避免惡意對端宣告極大長度造成記憶體耗盡。
 

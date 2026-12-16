@@ -244,6 +244,9 @@ impl_fixed_wire_len! {
     ipc::file::ReadOnlyFile => 5,
     // Its number (a `u32`) and its length (a `u64`), varints.
     ipc::getter::Getter => 5 + 10,
+    // In a region, always: which of the two ways a buffer goes (one
+    // byte), the region's number and the bytes' length (`u32`s, varints).
+    ipc::shared_buffer::RegionBuffer => 1 + 5 + 5,
 }
 
 impl<T: MaxWireLen> MaxWireLen for Option<T> {
@@ -1201,6 +1204,27 @@ mod tests {
         ipc::codec::encode(&getter, &mut MaxIdPlace, &mut getter_wire).unwrap();
         assert_eq!(getter_wire.len(), 5 + 4);
         assert!(getter_wire.len() <= ipc::getter::Getter::MAX_WIRE_LEN);
+
+        // A buffer that crosses in a region is the region's number and the
+        // length; nothing else of it is sent.
+        struct Lends;
+        impl ipc::codec::Place for Lends {
+            fn place(&mut self, _: &[u8]) -> Option<u32> {
+                None
+            }
+            fn unplace(&mut self, _: u32) {}
+            fn lend(&mut self, _owner: usize, _number: u32) -> bool {
+                true
+            }
+        }
+        let tile = ipc::shared_buffer::RegionBuffer::from(ipc::local::writer(256 << 10).unwrap());
+        let mut region_wire = Vec::new();
+        ipc::codec::encode(&tile, &mut Lends, &mut region_wire).unwrap();
+        // Region 0, of 256 KiB (a 3-byte varint).
+        assert_eq!(region_wire, [1, 0, 0x80, 0x80, 0x10]);
+        assert!(region_wire.len() <= ipc::shared_buffer::RegionBuffer::MAX_WIRE_LEN);
+        let own = ipc::shared_buffer::RegionBuffer::from(bytes::Bytes::from_static(&[0; 4]));
+        assert!(ipc::codec::encode(&own, &mut Lends, &mut Vec::new()).is_err());
     }
 
     #[test]

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<title>Canvases past the renderer's shared memory, drawn every frame</title>
+<script src="/harness.js"></script>
+<body style="margin: 0">
+<script>
+(async () => {
+  // Each in a scroller over the whole window, a layer of its own: every
+  // frame has a tile of each layer for every tile of the window to send,
+  // more than all the shared memory the renderer may draw tiles in.
+  const width = innerWidth + 100, height = innerHeight + 100;
+  const contexts = [];
+  for (let i = 0; i < 24; i++) {
+    const scroller = document.createElement('div');
+    scroller.style.cssText = 'position: fixed; inset: 0; overflow: scroll';
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    canvas.style.display = 'block';
+    scroller.append(canvas);
+    document.body.append(scroller);
+    contexts.push(canvas.getContext('2d'));
+  }
+  let drawing = true;
+  // A gradient, not one color: a tile of one color goes to Viz as its
+  // color, not its pixels.
+  const draw = () => {
+    for (const context of contexts) {
+      const gradient = context.createLinearGradient(0, 0, width, height);
+      gradient.addColorStop(0, 'hsl(' + Math.random() * 360 + ', 50%, 50%)');
+      gradient.addColorStop(1, 'hsl(' + Math.random() * 360 + ', 50%, 30%)');
+      context.fillStyle = gradient;
+      context.fillRect(0, 0, width, height);
+    }
+    if (drawing) requestAnimationFrame(draw);
+  };
+  draw();
+  await expect('24 canvases over the window drawn for 60 frames', frames(60).then(() => 'drawn'), 'drawn', 60);
+  drawing = false;
+  done();
+})();
+</script>

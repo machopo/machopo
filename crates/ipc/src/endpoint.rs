@@ -22,7 +22,7 @@
 
 use std::fs::File;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 use base::AtomicSequenceNumber;
 use bytes::Bytes;
@@ -264,6 +264,9 @@ struct Out<P: Platform> {
     relays: Vec<Relay>,
     /// Lanes to open and to close, for the IO thread.
     lane_ops: Vec<LaneOp<P>>,
+    /// The channel is over, or its IO thread's end is gone: no region
+    /// is freed or granted from now on.
+    over: bool,
 }
 
 /// The regions of one lane, at the end that writes them.
@@ -298,6 +301,12 @@ enum LaneOp<P: Platform> {
 struct Inner<P: Platform> {
     sender: Sender<P>,
     out: Mutex<Out<P>>,
+    /// What [`Link::wait_region`] waits on, paired with `out`'s lock:
+    /// told once a region of `pool` is free again, one more was granted,
+    /// or the channel is over. Each is changed under that lock, which the
+    /// waiter holds from looking to waiting, so a wait can't begin after
+    /// what would end it.
+    freed: Condvar,
     config: Config,
     /// Which end this is, of all the process made.
     id: u64,
@@ -310,6 +319,31 @@ struct Inner<P: Platform> {
 /// How many times a message named a lane's region to its reader instead
 /// of copying it, in this process.
 static RELAYED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(debug_assertions)]
+thread_local! {
+    /// This thread is in an endpoint's turn: it is an IO thread, which
+    /// must not wait for a region.
+    static IN_TURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`IN_TURN`] for as long as it is held.
+#[cfg(debug_assertions)]
+struct InTurn(bool);
+
+#[cfg(debug_assertions)]
+impl InTurn {
+    fn enter() -> Self {
+        Self(IN_TURN.replace(true))
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for InTurn {
+    fn drop(&mut self) {
+        IN_TURN.set(self.0);
+    }
+}
 
 /// How many times a message of this process's named a lane's region to
 /// its reader, where it would have copied bytes of no lane: for whoever
@@ -330,6 +364,12 @@ impl<P: Platform> Inner<P> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Wakes whoever waits for a region ([`Link::wait_region`]): the pool
+    /// changed, or the channel is over.
+    fn freed(&self) {
+        self.freed.notify_all();
+    }
+
     fn platform(&self) -> &P {
         self.sender.transport()
     }
@@ -344,6 +384,7 @@ impl<P: Platform> Inner<P> {
 impl<P: Platform> Owner for Inner<P> {
     fn give_back(&self, number: u32) {
         self.out().give_back(number);
+        self.freed();
     }
 
     fn read(&self, number: u32) {
@@ -851,8 +892,13 @@ impl<P: Platform> Link<P> {
         };
         // A pipe that couldn't be opened fails the encoding as anything
         // else does; the channel being over is told as it is.
-        codec::encode(message, &mut placing, scratch)
-            .map_err(|_| placing.gone.map_or(SendError::Refused, SendError::Gone))?;
+        let encoded = codec::encode(message, &mut placing, scratch)
+            .map_err(|_| placing.gone.map_or(SendError::Refused, SendError::Gone));
+        if let Err(error) = encoded {
+            // What was placed for it is free again.
+            self.0.freed();
+            return Err(error);
+        }
         let handles = std::mem::take(&mut placing.handles);
         let sent = self.0.sender.send(destination, scratch, handles);
         if sent.is_err() {
@@ -871,6 +917,7 @@ impl<P: Platform> Link<P> {
             for number in std::mem::take(&mut placing.getters_kept) {
                 placing.ungetter(number);
             }
+            self.0.freed();
         }
         Ok(sent?)
     }
@@ -936,6 +983,66 @@ impl<P: Platform> Link<P> {
         drop(out);
         let memory: Mapped = memory;
         Some(Writer::new(memory, number, len, self.0.clone()))
+    }
+
+    /// [`take_region`](Self::take_region), waiting for one when none is
+    /// free, for a writer that would rather wait than have its bytes go
+    /// in the message (a tile's pixels): a peer that reads slower than
+    /// this end writes slows the writer, and what waits for the peer is
+    /// never more than the regions. The end that makes regions is asked
+    /// for one more as the wait begins (once: past its limit it makes
+    /// none, and the wait is for one to be read), and the wait ends when
+    /// one is free, one is granted, or the channel is over. `None` when
+    /// the channel is over, or no region could be `len` bytes long (none
+    /// is made that long, or it would be past [`Config::region_limit`]).
+    ///
+    /// Not on the IO thread, which frees and grants them: there the wait
+    /// would never end. At the end that makes regions it is `take_region`:
+    /// nobody there grants it one.
+    pub fn wait_region(&self, len: usize) -> Option<Writer> {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            !IN_TURN.get(),
+            "a region is waited for on the IO thread, which frees them"
+        );
+        if self.0.config.may_attach {
+            return self.take_region(len);
+        }
+        if class_len(len).is_none_or(|class| class > self.0.config.region_limit) {
+            return None;
+        }
+        let mut out = self.0.out();
+        let mut asked = false;
+        let mut _waiting = None;
+        loop {
+            if out.over {
+                return None;
+            }
+            if let Some(number) = out.pool.take(len) {
+                let Some(memory) = out.pool.memory(number).cloned() else {
+                    out.pool.give_back(number);
+                    return None;
+                };
+                drop(out);
+                let memory: Mapped = memory;
+                return Some(Writer::new(memory, number, len, self.0.clone()));
+            }
+            if !asked {
+                asked = true;
+                // In the trace for as long as it waits: how long a
+                // writer waited for the peer to read.
+                _waiting = crate::trace::copy_span!("ipc::WaitRegion", len);
+                let len = u32::try_from(len).ok()?;
+                // A channel that is over sends nothing: there is nothing
+                // to wait for.
+                self.0.control(&Control::Wanted { len }, Vec::new()).ok()?;
+            }
+            out = self
+                .0
+                .freed
+                .wait(out)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     /// Closes the channel: the IO thread's loop ends.
@@ -1214,6 +1321,16 @@ pub struct Endpoint<P: Platform> {
     next_getter: u32,
 }
 
+/// An endpoint gone with its channel open (its IO thread's loop gone):
+/// nothing frees or grants a region from now on, so whoever waits for one
+/// stops.
+impl<P: Platform> Drop for Endpoint<P> {
+    fn drop(&mut self) {
+        self.inner.out().over = true;
+        self.inner.freed();
+    }
+}
+
 /// The pipes the peer writes: the IO thread's.
 struct Reading {
     /// Where their bytes go.
@@ -1351,7 +1468,9 @@ pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<
             lanes: Vec::new(),
             relays: Vec::new(),
             lane_ops: Vec::new(),
+            over: false,
         }),
+        freed: Condvar::new(),
         config,
         id: NEXT_ID.get_next(),
         relayed: AtomicU64::new(0),
@@ -1400,6 +1519,8 @@ impl<P: Platform> Endpoint<P> {
         handles: &mut Vec<P::Handle>,
         handler: &mut (impl Handler<P> + ?Sized),
     ) -> Option<Gone> {
+        #[cfg(debug_assertions)]
+        let _turn = InTurn::enter();
         let gone = match event {
             Event::Read => self.read(bytes, handles, handler),
             Event::Writable => None,
@@ -1444,6 +1565,8 @@ impl<P: Platform> Endpoint<P> {
         };
         out.lanes.clear();
         out.lane_ops.clear();
+        out.over = true;
+        self.inner.freed();
         // What the peer was to read of other peers' regions it reads no
         // more: their writers are told they may write them again (not
         // with this end's lock held).
@@ -1961,6 +2084,7 @@ fn control<P: Platform>(
                 Ok(())
             });
             drop(out);
+            inner.freed();
             drop(read);
             released
         }
@@ -2137,7 +2261,9 @@ fn control<P: Platform>(
                 .ok_or(BadMessage::Rejected)?;
             let memory = Arc::new(memory);
             let kept = if writable {
-                inner.out().pool.add(number, memory).is_ok()
+                let added = inner.out().pool.add(number, memory).is_ok();
+                inner.freed();
+                added
             } else {
                 table.insert(number, memory)
             };

@@ -11,7 +11,7 @@
 | --- | --- | --- |
 | 0 `bench.py ipc` 加 canvas 的 case，量今天的 machopo 和 Chrome | ✅ | 2026-12-16 |
 | 1a canvas 一律畫進 tile：拿掉 `canvas_layer`、`TextureLayer`、`create_from`；canvas 相關的 reftest 和 WPT | ✅ | 2026-12-16 |
-| 1b tile 拿不到 region 時等；`CreateSharedImage` 的像素跨 process 只能是 region、最多一塊 tile；送的結果不丟 | | |
+| 1b tile 拿不到 region 時等；`CreateSharedImage` 的像素跨 process 只能是 region、最多一塊 tile；送的結果不丟 | ✅ | 2026-12-16 |
 | 1c headless 的 process renderer 給 shared image；拿掉帶在 frame 裡的像素 | | |
 | 2a 預算一個 process 一份（renderer 和 Viz） | | |
 | 2b Viz 拒絕：超過 process 的上限是壞訊息；合計滿了、GPU 配不出來時 context lost | | |
@@ -27,6 +27,9 @@
 | 很多 canvas 每個畫面重畫，renderer 不被結束 | `python3 scripts/test.py boundary canvases-every-frame` |
 | 8,192² 的 canvas 每個畫面重畫，畫得出來 | `python3 scripts/test.py boundary canvas-of-8192-every-frame` |
 | 一個畫面重畫一個 canvas：和重畫一塊 tile 一樣的訊息和複製 | `cargo test -p shell --test it hot_paths::a_canvas_drawn_ten_frames` |
+| tile 拿不到 region 時等，等到 region 空出來、給了一塊或通道結束 | `cargo test -p ipc --test it shared_buffer::a_writer_waits_for_a_region` |
+| `CreateSharedImage` 的像素跨 process 只能是 region、最多一塊 tile | `cargo test -p ipc --test it shared_buffer::a_buffer_that_crosses_in_a_region_crosses_in_nothing_else`；`cargo test -p browser --test it -- renderer_process::what_viz_is_sent_that_cant_be_right_ends_its_renderer renderer_process::a_process_that_sends_what_no_renderer_does_is_killed` |
+| Viz 跟不上時 Browser 這一側在路上的像素不超過 region 的池子 | `python3 scripts/test.py boundary canvases-past-the-regions-every-frame` |
 
 ## 做過的檢查
 
@@ -145,3 +148,82 @@
   - `cargo test -p paint -p compositor -p renderer -p viz -p protocol`：都通過（paint 12 + 400、compositor 208、renderer 299、viz 175 等）。
   - `cargo test -p shell --test it -- canvas:: hot_paths:: limits::`：32 個都通過。
   - `cargo fmt --check`；`cargo clippy -p paint -p compositor -p renderer -p viz -p protocol -p shell --all-targets -- -D warnings`（`PaintArtifactCompositor` 少了一個欄位之後，`Default` 改成 derive）。
+
+### 1b：tile 等 region，`CreateSharedImage` 的像素只走 region（2026-12-16，Linux）
+
+- **改的**：
+  - `ipc`：
+    - `Link::wait_region`：沒有空的 region 時向建 region 的一端要一塊（一次），等到有一塊空出來、給了一塊或通道結束。
+    - 等的是 `Inner::freed`（`Condvar`，和池子同一把鎖）。叫醒它的有：`Writer` 還回來、`Released`、`Granted`、寫不出來或送不出去的訊息裡的 `Writer` 還回來、通道結束（`Out::over`）、IO thread 的端點 drop。
+    - debug build 在端點的 `turn` 裡等會 panic。
+    - 新的 `RegionBuffer`：送的一端只送自己寫的 region，收的一端只收 region。
+  - `protocol`：
+    - `CreateSharedImage.pixels` 換成 `RegionBuffer`：`viz.rs` 的 `legacy_unbounded` 14 → 13，`MESSAGES.md` 的大小改成 `region(256KiB)`。
+    - `check_shared_image` 加上最多一塊 tile（`MAX_SHARED_IMAGE_BYTES`）的檢查。
+    - `CompositorFrameSinkSender::take_region` 換成 `wait_region`，拿不到時回 `NoRegion`（同一個 process，或通道結束）。
+  - `compositor`：
+    - `SharedImages::take_buffer` 等 region；通道結束時回 `None`，那塊 tile 不畫（`Rastered::Gone`）。
+    - 送的結果不丟：`Gone` 什麼都不做；`Refused` 在 debug 和 `ci` panic，release 記一行 error。
+  - `renderer`：`render_thread` 接上 `wait_region`，少了一個 `let _ =`（`sanity.py` 的清單 10 → 9）。
+  - `browser`：一開始給的 region 的長度改用 `MAX_SHARED_IMAGE_BYTES`。
+- **測試**：
+  - `ipc`（`shared_buffer::`）：
+    - 新的四個 `a_writer_waits_for_a_region_till_…`：
+      - `one_is_read`；
+      - `one_is_granted`，包括剛好是上限長度的；
+      - `one_is_given_back`，包括寫不出來和送不出去的訊息；
+      - `the_channel_is_over`，包括 IO thread 的端點 drop。
+    - 新的 `a_wait_for_a_region_that_cant_be_doesnt_begin`。
+    - 新的 `a_region_isnt_waited_for_on_the_io_thread`（只在 debug）。
+    - 新的 `a_buffer_that_crosses_in_a_region_crosses_in_nothing_else`：這幾種都送不出去：自己的位元組（0、4 和 100 KiB）、不是通道的 serializer、轉送別人寫的 region。收到放在訊息裡的位元組是壞訊息。
+    - 等的 helper（`waiting`）改成：等的一方還沒要 region 就結束時，測試失敗。原因：第一次跑 mutation 時，「寫不出來的訊息不叫醒」沒抓到。測試把前一次等到的 `Writer` 當場 drop 了，下一個等的人沒有等就拿到。
+  - `protocol`：
+    - `a_shared_images_pixels_are_those_of_its_size` 加了超過一塊 tile 的（257×256、4,096×17）和剛好一塊的（256×256、1,024×64）。
+    - `primitive_and_external_wire_bounds_match_ipc_codec` 加了 `RegionBuffer` 在訊息裡的長度。
+  - `compositor`：
+    - `shared_image` 的測試換成 `a_tile_is_drawn_in_a_region_of_the_channels_waited_for`、`a_message_to_a_viz_that_is_gone_is_let_go` 和 `a_refused_message_is_a_mistake`（只在 debug）。
+    - `layer_tree_host_impl` 新的 `with_the_channel_to_viz_over_no_tile_is_drawn`。
+  - `browser`（`renderer_process::`）：
+    - 亂送的 renderer 多三種：shared image 的像素放在訊息裡的（通道當成壞訊息結束它）；長度和大小不合的、超過一塊 tile 的（兩種都是 `SharedImagePixels`）。
+    - `a_renderer_process_out_of_shared_memory_waits_and_is_given_more`：原本是「複製進訊息、再要更多」，現在看等到的 tile 全部在共用記憶體裡。
+- **壓力測試**（`test.py boundary`，`ci` profile）：
+  - 新的 `canvases-past-the-regions-every-frame`：
+    - 頁面：24 個 canvas 各在一個疊在一起、佔滿視窗的捲動容器裡（各是一個 layer），每個畫面都重畫，60 個畫面。
+    - 每個畫面約 290 塊 tile（約 72 MiB），超過一個 renderer 能拿的共用記憶體（64 MiB）。
+    - 通過：Browser 長了 32–33 MiB（三次），renderer 335–338 MiB。
+    - Chrome（`--browser chrome`）：Browser 加 GPU process 長了 128 MiB，renderer 349 MiB。
+    - 第一版頁面用 `will-change: transform` 讓 canvas 成為 layer，但 machopo 沒有這個 property，24 個 canvas 畫進了同一個 layer，每個畫面只有 12 塊 tile，trace 裡沒有等過。改成捲動容器之後才等到。
+    - 記憶體上限用預設的 128 MiB：在路上的像素沒有被管住的話會超過。
+  - 開 `MACHOPO_TRACE` 跑一次，tile 等了多久（renderer 的 `ipc::WaitRegion`，都在 compositor 的 thread 上）：
+    - 4 秒裡送了 17,568 塊 tile，等了 3,357 次，合計 0.42 秒；
+    - 中位數 14–150 µs（依 tile 的長度），最長 5.9 ms。
+    - 這次 Browser 長了 185 MiB，多的是 trace 的緩衝區（不開 trace 時是 32 MiB）。
+  - 原本的 `canvases-every-frame`、`canvas-of-8192-every-frame` 和 `compositor-heavy` 照樣通過：Browser 長了 4、10、12 MiB，renderer 1,673、1,392、3,345 MiB，和 1a 的一樣。
+- **mutation test**：
+  - `mutate-1b-ipc.toml`（20 個）：
+    - 第一次跑停在「寫不出來的訊息不叫醒」沒抓到（原因見上面的測試）。
+    - 補了之後全部跑：18 個抓到。其中 15 個讓測試卡住，到 120 秒被結束；3 個讓測試失敗。
+    - 沒抓到的 2 個：
+      - 「剛好是上限長度的等不開始」：補了 `one_is_granted` 裡剛好上限的那一段，重跑抓到。
+      - 「每次醒來都再要一次」：要讓等的一方醒來時沒有放得下的 region、而且在下一塊來之前看完，測試排不出這個先後。記進 `docs/test-gaps.md` 的「只靠審查」。
+  - `mutate-1b.toml`（9 個，全部抓到）：
+    - `check_shared_image` 拿掉上限、上限多一行：被 `protocol` 的單元測試和 Browser 的 rogue 測試抓到。
+    - `Refused` 不 panic。
+    - 通道結束時還畫 tile：被 `shared_image` 和 layer 的測試抓到。
+    - 等到的 region 不用。
+    - renderer 的 sink 不等 region、compositor 用自己的緩衝區：被 `a_renderer_processs_tiles_go_to_the_gpu_in_shared_memory` 抓到。
+  - 沒有放進 mutation 的：raster 時 tile 的長度不超過上限的 `debug_assert!`。tile 的大小固定，Browser 也照樣檢查，有 rogue 測試守著。
+- **改了之後發現的**：`send_in` 的兩個 `freed()`（寫不出來、送不出去）看起來多餘，因為送訊息從頭到尾拿著池子的鎖，放進去的又在同一段裡還回去。但是訊息裡借出去的 `Writer`（`lend`）在送之前不是空的，失敗時才由 `unplace` 還回池子。所以兩個都要留著，README 照這樣寫。
+- **`ipc` 和 Browser 的本機檢查**（改了 `ipc` 的等待和 Browser 收的訊息）：
+  - `python3 scripts/test.py ipc miri`：
+    - 核心和 data pipe 的 75 個通過，1 個略過；
+    - 端點的 56 個通過，包括 `shared_buffer::` 新的等 region 的測試；
+    - 實際花了約 1 小時。Miri 報的 8,837 秒是它自己模擬的時間。
+  - `python3 scripts/test.py ipc fuzz`：4 個各 5 分鐘，沒有找到東西：`endpoint` 216 萬次、`frame` 1,057 萬次、`pipe` 69 萬次、`region` 83 萬次。
+  - `python3 scripts/test.py browser fuzz`：2 個各 5 分鐘，沒有找到東西：`renderer_message` 21 萬次、`compromised_renderer` 6.8 萬次。
+- **其他測試**：
+  - `cargo test -p ipc -p protocol -p compositor -p viz -p renderer`：都通過。
+  - `cargo test -p browser`：263 + 398 個都通過。
+  - `cargo test -p shell`：1,070 + 125 + 14 個都通過；`hot_paths::` 的 18 個都沒有改預期，所以計數不變。
+  - `sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs 都通過。
+  - `cargo fmt --check`；`cargo clippy -p ipc -p protocol -p compositor -p viz -p renderer -p browser -p shell --all-targets -- -D warnings`。

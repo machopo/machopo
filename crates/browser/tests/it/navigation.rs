@@ -721,6 +721,7 @@ impl DrivenViz {
                             match msg {
                                 // Taken, and its pixels' buffer handed back.
                                 CompositorFrameSinkMsg::CreateSharedImage { mailbox, size, pixels } => {
+                                    let pixels = protocol::SharedBuffer::from(pixels);
                                     self.shared_images.insert(mailbox.0);
                                     match pixels.as_bytes() {
                                         Some(_) => self.pixels_own += 1,

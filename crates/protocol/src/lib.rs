@@ -87,7 +87,7 @@ pub use bounded::{
     bounded_frame_name, bounded_same_document_url, truncate_utf8_bytes, truncate_utf16_units,
     utf16_len_within,
 };
-pub use ipc::shared_buffer::{SharedBuffer, Writer as SharedBufferWriter};
+pub use ipc::shared_buffer::{RegionBuffer, SharedBuffer, Writer as SharedBufferWriter};
 pub use network::BoundedReferrerUrl;
 pub use protocol_macros::MaxWireLen;
 pub use relay_buffer::RelayBuffer;

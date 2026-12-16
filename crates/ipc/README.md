@@ -262,6 +262,7 @@ link.send(destination, &message)?;              // 大的位元組走 region
 let pipe = link.open_pipe(consumer)?;           // 之後送的訊息裡帶這個編號（只有建 region 的那一端）
 link.grant_to_peer(len);                        // 給對方一塊它寫的 region（只有建 region 的那一端）
 let writer = link.take_region(len);             // 拿一塊空的 region 直接寫（見 `shared_buffer`）
+let writer = link.wait_region(len);             // 同上，沒有空的就等（不在 IO thread 上）
 link.close();
 
 // 一個 process 一條 IO thread，它的迴圈管這個 process 所有的通道。
@@ -293,6 +294,7 @@ impl Handler<P> for MyHandler {
 - **型別在 IO thread 上解**：`handler` 看目的地決定型別，`decode` 時從對方的 region 複製出來。`decode` 的錯誤傳回去，通道就關掉。
 - **先告知、再提到**：一則訊息的大位元組放進 region、新建的 region 的 `Granted`、訊息本身，在同一把鎖底下依序送出，別的 thread 的訊息插不進中間。`open_pipe` 先送 `PipeOpened` 才回傳編號。
 - **只有能附 handle 的一端建 region**（`Config::may_attach`，Browser）：兩個方向的 region 都是它編號。它自己送大資料時，沒有空塊就當場建一塊（不超過 `region_limit`）；對方要寫的那幾塊由它用 `grant_to_peer` 給，或對方要（`Wanted`），兩種加起來不超過 `peer_region_limit`，超過的不建、也不算對方的錯。另一端沒有空塊時大資料就放在訊息裡，同時送一則 `Wanted`（那個長度的），不等回答：下一筆那麼長的就有地方放。建 region 的那一端收到 `Wanted` 是壞訊息（它不向誰要）。
+- **等 region**（`wait_region`）：給寧可等也不要放進訊息的資料（tile 的像素），對方讀得比這一端寫得慢時，寫的一方跟著慢下來，在路上的不超過 region。沒有空塊就送一則 `Wanted`（開始等時一次：對方到上限就不再建，之後等的是讀完的），等到有一塊空出來（`Released`、沒送出去的 `Writer` drop、送不出去的訊息裡的 `Writer` 還回來）、對方給了一塊（`Granted`）、或通道結束（回 `None`）。等和池子用同一把鎖（`Mutex` 加 `Condvar`），改池子的一方在改完之後叫醒，所以「查過沒有、開始等之前剛好空出來」的叫醒不會掉。IO thread 的端點不在了（迴圈的 thread 結束，`Endpoint` 被 drop）也算結束。不可能的長度（沒有那麼大的 region、或超過 `region_limit`）當場回 `None`、什麼都不要。**不能在 IO thread 上叫**：放出 region 的就是它，等不到；debug build 在端點的 `turn` 裡叫會 panic。建 region 的那一端沒有人給它，所以就是 `take_region`。等的期間 trace 裡有一個 `ipc::WaitRegion`（長度是要的位元組）。
 - **送不出去的訊息**（通道已經結束、太長）放進 region 的那幾塊當場還回池子。
 - **管道**：來源的 `Consumer` 放在訊息的值裡，`send` 就替它開管道（`PipeOpened` 走在那則訊息前面，同一把鎖底下）；收的一側 `decode` 出來的值裡就是那條管道的 `Consumer`。訊息送不出去時（通道結束了、佇列滿了），為它開的管道結束、來源放掉、告訴對方（對方把替它留的那一端丟掉）；開管道時才發現通道已經結束的，送的一方拿到的是 `SendError::Gone`（和沒帶管道的訊息一樣），不是 `Refused`。`open_pipe` 和 `take_pipe` 是同一件事分開做的版本（訊息裡自己帶編號）。來源有資料時叫醒 IO thread；收的一側收到 `PipeOpened` 時建一條和 ring 一樣長的 `data_pipe`、掛上回報的掛勾，讀的一端等訊息提到它時由 `take_pipe` 拿走；收到 `PipeData` 時從 ring 複製那幾個位元組寫進去。讀的一端 drop（不要了，或讀到結尾之後）就送 `PipeClosed`。只有建 region 的那一端開管道：ring 是它的 region；對方不被信任時也不讓它開（`peer_may_open_pipes`）。
 - **管道的 ring**：開管道時拿一塊空的、夠長的 ring，沒有就建一塊（`Granted`，給對方只讀），同一把鎖底下、在 `PipeOpened` 前面。ring 的長度是來源的容量；來源知道 body 有多長（`Consumer::set_expected_len`）而且比較短時，是放得下它的那個大小（最小 64 KiB）。收到 `PipeClosed` 時 ring 空出來，空著的合計超過 `ring_spare` 時從最長的放掉（送 `Withdrawn`，對方拿掉 mapping）；全部的 ring 合計不超過 `ring_limit`，超過時管道開不了、帶著它的訊息送不出去（`SendError::Refused`）。收的一側同一塊 ring 同時只給一條還開著的管道：已經開著的管道的 ring 又被 `PipeOpened` 提到是壞訊息（`RingTaken`），那條的讀的一端已經放掉（`PipeClosed` 還在路上）的不算。
@@ -306,6 +308,7 @@ impl Handler<P> for MyHandler {
 ```rust
 // 送的一端：拿一塊空的 region，直接畫在裡面。
 let mut writer = link.take_region(len)?;        // 沒有空的是 None：改用自己的位元組送，那一次會替下一次要一塊
+                                                // （或 `wait_region`：等一塊空出來）
 draw(writer.bytes_mut());                       // &mut [u8]，只有這個 Writer 碰得到
 let pixels = SharedBuffer::from(writer);        // 之後沒有東西能寫它
 link.send(destination, &Tile { pixels, .. })?;  // 訊息裡只有編號和長度
@@ -319,6 +322,7 @@ drop(tile);                                     // 這時才告訴對方「可�
 ```
 
 - **`SharedBuffer` 是訊息裡的欄位型別**，有三種內容：這個 process 自己的位元組（`From<Bytes>`，和一般的位元組一樣序列化，夠長就複製進 region）、這一端寫好的 region（`From<Writer>`）、對方寫的 region（解碼出來的）。同一個 process 裡不經過 codec 時，它就是那些 `Bytes`。
+- **`RegionBuffer` 只走 region**：一樣是 `SharedBuffer`，但過通道時只能是這一端寫好的 region。送的時候其他兩種（自己的位元組、對方寫的 region）序列化失敗（`SendError::Refused`）；收的時候訊息裡放的是位元組就解不出來（`BadMessage::Rejected`），所以收的一端拿著對方的這種資料，永遠不超過它給對方的 region。給寧可等 region 的資料用（tile 的像素：Chromium 的 `CreateSharedImageWithDataParams` 也只帶像素在共用記憶體裡的位置）。同一個 process 裡不序列化，可以是自己的位元組。線上的長度固定（region 的編號和長度）。
 - **收的一端拿到的一律是 region 本身**（訊息說在 region 裡時）：不管送的一端是直接畫在裡面，還是把自己的位元組複製進去的。前者整條路不複製，後者送的一端複製一次。
 - **一塊 region 只過去一次、只經過它自己的通道**：同一個 `SharedBuffer`（或它的 clone）送第二次、交給別的通道、交給不是 codec 的序列化器都被拒絕；後兩種 region 還是它的。對方寫的 region 可以放進**別條通道**的訊息再送出去（Browser 轉送 renderer 的訊息）：那條通道的對端如果就是這塊 region 的通道的讀者，訊息只帶編號，不複製；不是的話從這塊複製到那條通道自己的 region（一次，沒有空的就放在訊息裡）。
 - **還回去的時機**：`Writer` 或沒送出去的 `SharedBuffer` 被 drop 時，region 回到池子；送出去之後由對方決定（它那一份 `SharedBuffer` 的最後一個 clone 被 drop 時送 `Released`）。訊息沒送成（通道結束、佇列滿）時當場還。

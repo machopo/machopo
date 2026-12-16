@@ -18,7 +18,10 @@ impl Default for FakeGpu {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let to = sent.clone();
         Self {
-            images: SharedImages::new(move |msg| to.lock().unwrap().push(msg)),
+            images: SharedImages::new(move |msg| {
+                to.lock().unwrap().push(msg);
+                Ok(())
+            }),
             sent,
         }
     }

@@ -604,6 +604,9 @@ enum Rastered {
         image: Option<crate::ClientSharedImage>,
         cpu_only: raster::CpuOnly,
     },
+    /// Not rastered: the channel to Viz is over (the renderer is ending),
+    /// and there is nowhere to draw the pixels or to send them.
+    Gone,
 }
 
 impl LayerTreeHostImpl {
@@ -1587,7 +1590,15 @@ impl LayerTreeHostImpl {
                 let len = size
                     .checked_byte_size()
                     .expect("a tile's pixels fit a usize");
-                let mut buffer = images.take_buffer(len);
+                debug_assert!(
+                    len <= protocol::viz::MAX_SHARED_IMAGE_BYTES,
+                    "a tile Viz takes from a renderer process"
+                );
+                // From a process apart from Viz's, waits for a region
+                // while none is free.
+                let Some(mut buffer) = images.take_buffer(len) else {
+                    return Rastered::Gone;
+                };
                 let raster::Played { cpu_only, .. } = raster::playback_into_slice(
                     &job.list,
                     &job.ops,
@@ -1654,10 +1665,13 @@ impl LayerTreeHostImpl {
             return;
         };
         for (job, result) in jobs.into_iter().zip(rastered) {
+            if matches!(result, Rastered::Gone) {
+                continue;
+            }
             if let Some(color) = job.expect {
                 let came = match &result {
                     Rastered::Solid(color, _) => Some(*color),
-                    Rastered::Pixels { .. } => None,
+                    Rastered::Pixels { .. } | Rastered::Gone => None,
                 };
                 debug_assert_eq!(
                     came,
@@ -1693,6 +1707,7 @@ impl LayerTreeHostImpl {
                     prepared.count(cpu_only);
                     (size, pixels, shared_image, image)
                 }
+                Rastered::Gone => continue,
             };
             // Numbered here, in the order tiles are drawn.
             let id = ResourceId(self.resource_ids.get_next());
@@ -5058,7 +5073,10 @@ mod tests {
     ) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let to = sent.clone();
-        let images = crate::SharedImages::new(move |msg| to.lock().unwrap().push(msg));
+        let images = crate::SharedImages::new(move |msg| {
+            to.lock().unwrap().push(msg);
+            Ok(())
+        });
         let frames = Arc::new(Mutex::new(Vec::new()));
         let sink = frames.clone();
         let mut host = LayerTreeHost::new_single_threaded(
@@ -5087,6 +5105,28 @@ mod tests {
         });
         host.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
         (host, frames, images, sent)
+    }
+
+    /// With the channel to Viz over (the renderer is ending), no tile is
+    /// drawn or sent, and the frame has none: nothing goes wrong for it.
+    #[test]
+    fn with_the_channel_to_viz_over_no_tile_is_drawn() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let to = sent.clone();
+        let images = crate::SharedImages::with_regions(
+            move |msg| {
+                to.lock().unwrap().push(msg);
+                Ok(())
+            },
+            |_| Err(protocol::viz::NoRegion::Gone),
+        );
+        let (mut host, frames) = tall_layer_with(Some(images.clone()));
+        host.composite();
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(images.buffers_made(), 0);
+        assert_eq!(host.host_impl().resident_tiles(), 0);
+        let frames = frames.lock().unwrap();
+        assert!(frames[0].resource_list.is_empty());
     }
 
     /// The `CreateSharedImage`s among `sent`: each one's mailbox and pixels.
@@ -5177,7 +5217,10 @@ mod tests {
     fn a_one_color_tiles_buffer_is_the_pools_again() {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let to = sent.clone();
-        let images = crate::SharedImages::new(move |msg| to.lock().unwrap().push(msg));
+        let images = crate::SharedImages::new(move |msg| {
+            to.lock().unwrap().push(msg);
+            Ok(())
+        });
         let mut host = LayerTreeHost::new_single_threaded(
             LayerTreeSettings {
                 default_tile_size: 64,

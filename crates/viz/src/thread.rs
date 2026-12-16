@@ -582,7 +582,7 @@ where
                                         mailbox,
                                         id,
                                         size,
-                                        pixels,
+                                        pixels: pixels.into(),
                                         observer: clients.get(&sink).cloned(),
                                     })
                                     .is_err()
@@ -961,7 +961,7 @@ mod tests {
                 CompositorFrameSinkMsg::CreateSharedImage {
                     mailbox: Mailbox(mailbox),
                     size: Size::new(1, 1),
-                    pixels: protocol::SharedBuffer::from(bytes::Bytes::from_static(&[0; 4])),
+                    pixels: protocol::RegionBuffer::from(bytes::Bytes::from_static(&[0; 4])),
                 },
             ))
             .unwrap();
@@ -1670,7 +1670,7 @@ mod tests {
             CompositorFrameSinkMsg::CreateSharedImage {
                 mailbox: Mailbox(1),
                 size: Size::new(1, 1),
-                pixels: protocol::SharedBuffer::from(bytes::Bytes::from_static(&[0; 4])),
+                pixels: protocol::RegionBuffer::from(bytes::Bytes::from_static(&[0; 4])),
             },
         ))
         .unwrap();

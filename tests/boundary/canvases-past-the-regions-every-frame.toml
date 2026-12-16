@@ -1,0 +1,8 @@
+# Twenty-four canvases over the whole window, each in a scroller of its
+# own (a layer), drawn every frame: each frame's tiles are more than all
+# the shared memory a renderer may draw tiles in (64 MiB), so the
+# renderer waits for Viz to let go of some. What Viz has yet to take of
+# them is in that shared memory, never more: the browser grows by the
+# default limit's quarter (Chrome's browser and GPU process by 128 MiB).
+page = "canvases-past-the-regions-every-frame.html"
+timeout = 90

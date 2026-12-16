@@ -446,6 +446,102 @@ impl Serialize for SharedBuffer {
     }
 }
 
+/// A [`SharedBuffer`] that crosses a channel only in a region of the
+/// channel's, for bytes that would rather wait for a region than be
+/// copied into a message (a tile's pixels): what the end that reads them
+/// holds of them is then never more than the regions it made (Chromium's
+/// `CreateSharedImageWithDataParams`, whose pixels are always in the
+/// client's shared memory, by their offset there). Sent, any other
+/// buffer (the process's own bytes, a region a peer wrote) is a value
+/// that doesn't serialize, refused; read out of a message, bytes in the
+/// message are a value that doesn't deserialize, a bad message. Within a
+/// process, where nothing is serialized, it is the process's own bytes
+/// as well.
+#[derive(Clone, Default)]
+pub struct RegionBuffer(SharedBuffer);
+
+impl RegionBuffer {
+    /// The buffer, as any other.
+    pub const fn as_buffer(&self) -> &SharedBuffer {
+        &self.0
+    }
+
+    /// The bytes, when they are the process's own
+    /// ([`SharedBuffer::as_bytes`]).
+    pub const fn as_bytes(&self) -> Option<&Bytes> {
+        self.0.as_bytes()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// The process's own bytes, for a message within the process.
+impl From<Bytes> for RegionBuffer {
+    fn from(bytes: Bytes) -> Self {
+        Self(bytes.into())
+    }
+}
+
+impl From<Writer> for RegionBuffer {
+    fn from(writer: Writer) -> Self {
+        Self(writer.into())
+    }
+}
+
+impl From<RegionBuffer> for SharedBuffer {
+    fn from(buffer: RegionBuffer) -> Self {
+        buffer.0
+    }
+}
+
+impl fmt::Debug for RegionBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// As a [`SharedBuffer`] in a region this end wrote is; any other is
+/// refused.
+impl Serialize for RegionBuffer {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.0.0 {
+            Repr::Lent(_) => self.0.serialize(serializer),
+            Repr::Own(_) | Repr::Held(_) => Err(ser::Error::custom(
+                "a buffer that crosses in a region is a region this end wrote",
+            )),
+        }
+    }
+}
+
+/// The region a message names: bytes in the message aren't one.
+impl<'de> Deserialize<'de> for RegionBuffer {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Arrived;
+
+        impl<'de> de::Visitor<'de> for Arrived {
+            type Value = RegionBuffer;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a region an ipc message names")
+            }
+
+            fn visit_u32<E: de::Error>(self, _number: u32) -> Result<RegionBuffer, E> {
+                take_arriving()
+                    .map(RegionBuffer)
+                    .ok_or_else(|| E::custom("a region is read only out of an ipc message"))
+            }
+        }
+
+        deserializer.deserialize_newtype_struct(BUFFER_NAME, Arrived)
+    }
+}
+
 /// The bytes a message holds, or the region it names, which only this
 /// crate's codec has to give.
 impl<'de> Deserialize<'de> for SharedBuffer {

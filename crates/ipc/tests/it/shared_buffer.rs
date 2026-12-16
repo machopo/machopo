@@ -1,11 +1,13 @@
 //! `ipc::shared_buffer` over the platform within one process: a region
 //! taken, written in place and sent is what the other end reads out of,
 //! with no copy of it in the message or on the way; it is written again
-//! only once whoever read it let go; and a peer that isn't ours gets
-//! nothing by saying otherwise.
+//! only once whoever read it let go; a writer that would rather wait for
+//! one waits; and a peer that isn't ours gets nothing by saying
+//! otherwise.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 
 use bytes::Bytes;
 use ipc::core::channel::{self, Gone, MAX_QUEUED_BYTES};
@@ -14,7 +16,7 @@ use ipc::core::frame::BadMessage;
 use ipc::core::region::HeapMemory;
 use ipc::endpoint::{self, Config, Endpoint, Event, Handler, Link, Received, SendError};
 use ipc::local::{self, Local};
-use ipc::shared_buffer::SharedBuffer;
+use ipc::shared_buffer::{RegionBuffer, SharedBuffer, Writer};
 use serde::{Deserialize, Serialize};
 
 const KIB: usize = 1 << 10;
@@ -27,17 +29,28 @@ struct Tile {
     pixels: SharedBuffer,
 }
 
-#[derive(Default)]
-struct Tiles(Vec<Tile>);
+/// A tile whose pixels cross only in a region: as a message has a
+/// [`Tile`], whose pixels may be in the message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RegionTile {
+    name: u32,
+    pixels: RegionBuffer,
+}
 
-/// A tile at destination 0, two at 1.
+/// The tiles read, and those read in a region alone.
+#[derive(Default)]
+struct Tiles(Vec<Tile>, Vec<RegionTile>);
+
+/// A tile at destination 0, two at 1, a tile in a region at 2.
 impl Handler<Local> for Tiles {
     fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
-        if message.destination() == 0 {
-            self.0.push(message.decode()?);
-        } else {
-            let (first, second) = message.decode::<(Tile, Tile)>()?;
-            self.0.extend([first, second]);
+        match message.destination() {
+            0 => self.0.push(message.decode()?),
+            1 => {
+                let (first, second) = message.decode::<(Tile, Tile)>()?;
+                self.0.extend([first, second]);
+            }
+            _ => self.1.push(message.decode()?),
         }
         Ok(())
     }
@@ -45,7 +58,7 @@ impl Handler<Local> for Tiles {
 
 fn config(host: bool) -> Config {
     Config {
-        destinations: 2,
+        destinations: 3,
         may_attach: host,
         peer_may_attach: !host,
         peer_may_open_pipes: !host,
@@ -493,6 +506,226 @@ fn a_child_with_no_region_free_asks_and_gets_no_more_than_it_may_have() {
     control(&host, &Control::Wanted { len: TILE as u32 }, vec![]);
     while child.turn() {}
     assert_eq!(child.gone, Some(Gone::BadMessage(BadMessage::Rejected)));
+}
+
+/// `child` waiting, on a thread of its own, for a region of `len` bytes,
+/// once it has asked the host for one: the wait has begun by then (it
+/// asks with the pool's lock held, and lets go of it only to wait), so
+/// whatever frees or grants one after this is what ends it. One that
+/// ends before it asks found a region free, and waited for nothing.
+fn waiting(child: &End, len: usize) -> JoinHandle<Option<Writer>> {
+    let before = child.link.platform().written();
+    let link = child.link.clone();
+    let waiter = std::thread::spawn(move || link.wait_region(len));
+    while child.link.platform().written() == before {
+        assert!(!waiter.is_finished(), "a region was free: nothing waited");
+        std::thread::yield_now();
+    }
+    waiter
+}
+
+/// A tile in each of `child`'s regions, which the host holds.
+fn all_held(host: &mut End, child: &mut End) {
+    while let Some(writer) = child.link.take_region(TILE) {
+        let pixels = writer.into();
+        child.link.send(0, &Tile { name: 0, pixels }).unwrap();
+    }
+    settle(host, child);
+}
+
+#[test]
+fn a_writer_waits_for_a_region_till_one_is_read() {
+    // As many as the host makes for the child: asked, it makes none.
+    let (mut host, mut child) = ends(4);
+    all_held(&mut host, &mut child);
+    assert_eq!(child.regions(), (4 * TILE, 0));
+    let waiter = waiting(&child, TILE);
+    settle(&mut host, &mut child);
+    assert_eq!(child.regions(), (4 * TILE, 0));
+    assert!(!waiter.is_finished(), "nothing is free");
+    // Read, it is the waiter's.
+    drop(host.tiles.0.pop());
+    settle(&mut host, &mut child);
+    let mut writer = waiter.join().unwrap().expect("the region read");
+    assert_eq!(writer.bytes_mut().len(), TILE);
+    assert_eq!(child.regions(), (4 * TILE, 0));
+    assert_eq!((host.gone, child.gone), (None, None));
+}
+
+#[test]
+fn a_writer_waits_for_a_region_till_one_is_granted() {
+    let (mut host, mut child) = ends(1);
+    let held = child.link.take_region(TILE).unwrap();
+    let waiter = waiting(&child, TILE);
+    // The host hears it asked, and makes one more.
+    settle(&mut host, &mut child);
+    let writer = waiter.join().unwrap().expect("the region granted");
+    assert_eq!(child.regions(), (2 * TILE, 0));
+    drop((held, writer));
+    assert_eq!(child.regions(), (2 * TILE, 2 * TILE));
+    assert_eq!((host.gone, child.gone), (None, None));
+
+    // As long as all the regions the child may write: one is made.
+    let (mut host, mut child) = ends(0);
+    let waiter = waiting(&child, 4 * TILE);
+    settle(&mut host, &mut child);
+    let writer = waiter.join().unwrap().expect("the region granted");
+    assert_eq!(writer.bytes().len(), 4 * TILE);
+}
+
+#[test]
+fn a_writer_waits_for_a_region_till_one_is_given_back() {
+    // Taken and not sent: dropped, it is free with nothing heard from
+    // the host.
+    let (mut host, mut child) = ends(4);
+    let mut held: Vec<_> = (0..4)
+        .map(|_| child.link.take_region(TILE).unwrap())
+        .collect();
+    let waiter = waiting(&child, TILE);
+    settle(&mut host, &mut child);
+    assert!(!waiter.is_finished(), "nothing is free");
+    held.pop();
+    held.push(waiter.join().unwrap().unwrap());
+    // A message that can't be written gives the region it named back,
+    // and so does one that isn't sent.
+    let waiter = waiting(&child, TILE);
+    let named = Tile {
+        name: 0,
+        pixels: held.pop().unwrap().into(),
+    };
+    let refused = RegionTile {
+        name: 1,
+        pixels: Bytes::from_static(b"own").into(),
+    };
+    assert_eq!(
+        child.link.send(2, &(named, refused)),
+        Err(SendError::Refused)
+    );
+    held.push(waiter.join().unwrap().unwrap());
+    let waiter = waiting(&child, TILE);
+    let pixels = held.pop().unwrap().into();
+    child.link.close();
+    assert!(child.link.send(0, &Tile { name: 0, pixels }).is_err());
+    assert!(waiter.join().unwrap().is_some());
+}
+
+#[test]
+fn a_writer_waits_for_a_region_till_the_channel_is_over() {
+    let (mut host, mut child) = ends(4);
+    all_held(&mut host, &mut child);
+    let waiter = waiting(&child, TILE);
+    host.link.close();
+    settle(&mut host, &mut child);
+    assert!(child.gone.is_some());
+    assert!(waiter.join().unwrap().is_none());
+    // Over, it doesn't wait.
+    assert!(child.link.wait_region(TILE).is_none());
+
+    // Nor once the end the IO thread turns is gone.
+    let (mut host, mut child) = ends(4);
+    all_held(&mut host, &mut child);
+    let waiter = waiting(&child, TILE);
+    let End { link, endpoint, .. } = child;
+    drop(endpoint);
+    assert!(waiter.join().unwrap().is_none());
+    assert!(link.wait_region(TILE).is_none());
+}
+
+#[test]
+fn a_wait_for_a_region_that_cant_be_doesnt_begin() {
+    // Longer than all the regions the child may write (a region for
+    // more than 4 tiles' bytes is 8 tiles long), or than any region is
+    // made: nothing asked.
+    let (_host, child) = ends(1);
+    let before = child.link.platform().written();
+    assert!(child.link.wait_region(4 * TILE + 1).is_none());
+    assert!(child.link.wait_region(usize::MAX).is_none());
+    assert_eq!(child.link.platform().written(), before);
+    // The end that makes regions has nobody to ask: as `take_region`.
+    let (host, _child) = ends(0);
+    assert!(host.link.wait_region(TILE).is_none());
+}
+
+/// A handler that waits for a region on the IO thread.
+#[cfg(debug_assertions)]
+struct WaitsOnTheIoThread(Link<Local>);
+
+#[cfg(debug_assertions)]
+impl Handler<Local> for WaitsOnTheIoThread {
+    fn message(&mut self, _: Received<'_, Local>) -> Result<(), BadMessage> {
+        drop(self.0.wait_region(TILE));
+        Ok(())
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "on the IO thread")]
+fn a_region_isnt_waited_for_on_the_io_thread() {
+    let (host, mut child) = ends(0);
+    host.link.send(0, &()).unwrap();
+    let mut bytes = Vec::new();
+    let mut handles = Vec::new();
+    let event = child
+        .link
+        .platform()
+        .poll(&mut bytes, &mut handles)
+        .unwrap();
+    let mut waits = WaitsOnTheIoThread(child.link.clone());
+    let _gone = child.endpoint.turn(event, &bytes, &mut handles, &mut waits);
+}
+
+#[test]
+fn a_buffer_that_crosses_in_a_region_crosses_in_nothing_else() {
+    let (mut host, mut child) = ends(1);
+    // In a region the child wrote: read where it is.
+    let mut writer = child.link.take_region(TILE).unwrap();
+    writer.bytes_mut().copy_from_slice(&pattern(TILE, 2));
+    let pixels = RegionBuffer::from(writer);
+    assert_eq!(pixels.len(), TILE);
+    assert!(pixels.as_buffer().as_bytes().is_none());
+    child.link.send(2, &RegionTile { name: 1, pixels }).unwrap();
+    settle(&mut host, &mut child);
+    let tile = host.tiles.1.pop().unwrap();
+    assert!(tile.pixels.as_buffer().as_bytes().is_none());
+    assert_eq!(read(tile.pixels.as_buffer()), pattern(TILE, 2));
+
+    // Bytes of the process's own aren't sent, whether they would go in a
+    // region or in the message, nor by a serializer that isn't a
+    // channel's; nor is a region the peer wrote sent on in one.
+    for len in [0, 4, 100 * KIB] {
+        let own = RegionTile {
+            name: 2,
+            pixels: Bytes::from(pattern(len, 3)).into(),
+        };
+        assert_eq!(own.pixels.as_buffer().as_bytes().map(Bytes::len), Some(len));
+        assert_eq!(own.pixels.is_empty(), len == 0);
+        assert_eq!(child.link.send(2, &own), Err(SendError::Refused));
+        assert!(postcard::to_allocvec(&own).is_err());
+    }
+    assert!(RegionBuffer::default().is_empty());
+    assert_eq!(host.link.send(2, &tile), Err(SendError::Refused));
+    // As any buffer, it is sent on.
+    let on = Tile {
+        name: 4,
+        pixels: tile.pixels.clone().into(),
+    };
+    host.link.send(0, &on).unwrap();
+    settle(&mut host, &mut child);
+    assert_eq!(read(&child.tiles.0[0].pixels), pattern(TILE, 2));
+    assert_eq!(child.regions(), (TILE, 0), "the host still reads it");
+    assert_eq!((host.gone, child.gone), (None, None));
+
+    // Bytes in the message where a region is read are a bad message.
+    let (mut host, mut child) = ends(0);
+    let inline = Tile {
+        name: 5,
+        pixels: Bytes::from_static(b"four").into(),
+    };
+    child.link.send(2, &inline).unwrap();
+    settle(&mut host, &mut child);
+    assert_eq!(host.gone, Some(Gone::BadMessage(BadMessage::Rejected)));
+    assert!(host.tiles.1.is_empty());
 }
 
 #[test]
