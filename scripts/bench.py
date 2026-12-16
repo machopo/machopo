@@ -204,10 +204,11 @@ def main() -> int:
         "ipc",
         help="how fast what crosses machopo's process boundary crosses it, in machopo and Chrome for Testing: "
         "a large fetch() body, a script (not streamed), a small message's round trip to a frame of another site, "
-        "a cookie written and read back, a large postMessage (target/bench/ipc/ipc.md)",
+        "a cookie written and read back, a large postMessage, uploads, a blob's URL fetched (target/bench/ipc/ipc.md)",
     )
-    ipc.add_argument("--cases", help="only these (comma-separated): fetch-body, script, frame-round-trip, "
-                     "cookie-round-trip, post-message")
+    ipc.add_argument("--cases", help="only these (comma-separated): fetch-body, script, small-scripts, medium-scripts, "
+                     "frame-round-trip, cookie-round-trip, cookie-round-trip-while-loading, post-message, "
+                     "upload-body, small-uploads, object-url-fetch")
     ipc.add_argument("--runs", type=int, default=3, help="how many times each browser runs each case, taking turns "
                      "(default 3)")
     ipc.add_argument("--timeout", type=float, default=120, help="how long a case may take, s (default 120)")

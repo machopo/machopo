@@ -1,7 +1,7 @@
 # RFC 0219：renderer 送給 Browser 的大內容（B2）
 
 - 開始日期：2026-12-16
-- 狀態：📝 草稿
+- 狀態：🚧 已排程：2026-12-16（進度在 [`progress.md`](progress.md)）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 B2（`roadmap.md` 的「軌道 B：大的資料怎麼走」）。依賴 A1（[RFC 0211](../0211-request-results-and-budgets/README.md)），用 [RFC 0217](../0217-data-pipe-ring/README.md) 的 ring。
 - 細節：[`details.md`](details.md)（今天的程式、三家的做法、讀了哪些原始碼）
 

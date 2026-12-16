@@ -34,9 +34,9 @@ class PageTests(unittest.TestCase):
         self.server = ipc.Server()
         self.addCleanup(self.server.close)
 
-    def get(self, path: str) -> tuple[int, bytes, str]:
+    def get(self, path: str, data: bytes | None = None) -> tuple[int, bytes, str]:
         try:
-            with urllib.request.urlopen(self.server.url(path)) as response:
+            with urllib.request.urlopen(self.server.url(path), data) as response:
                 return response.status, response.read(), response.headers["Content-Type"]
         except urllib.error.HTTPError as e:
             with e:
@@ -77,6 +77,17 @@ class PageTests(unittest.TestCase):
             medium = self.get("/case/medium-scripts")[1].decode()
         self.assertIn("const COUNT = 12;\nconst N = 345;", small)
         self.assertIn("const COUNT = 6;\nconst N = 789;", medium)
+        with mock.patch.object(ipc, "UPLOAD_BYTES", 2345), mock.patch.object(ipc, "SMALL_UPLOADS", 7), \
+                mock.patch.object(ipc, "SMALL_UPLOAD_BYTES", 678), mock.patch.object(ipc, "OBJECT_URL_BYTES", 9012):
+            upload = self.get("/case/upload-body")[1].decode()
+            uploads = self.get("/case/small-uploads")[1].decode()
+            object_url = self.get("/case/object-url-fetch")[1].decode()
+        self.assertIn("const N = 2345;", upload)
+        self.assertIn("const COUNT = 7;\nconst N = 678;", uploads)
+        self.assertIn("const N = 9012;", object_url)
+        # The uploads go to the server's sink.
+        for text in (upload, uploads):
+            self.assertIn(f"fetch(`{ipc.SINK_PATH}?", text)
 
     def test_the_bodies_are_as_long_as_their_paths_say(self):
         status, body, kind = self.get("/bytes/1000")
@@ -88,8 +99,17 @@ class PageTests(unittest.TestCase):
         self.assertEqual(body.count(b"*/"), 1)
 
     def test_what_isnt_there(self):
-        for path in ("/case/nothing", "/bytes/many", "/script/", "/other", "/case/fetch-body/more"):
+        for path in ("/case/nothing", "/bytes/many", "/script/", "/other", "/case/fetch-body/more", ipc.SINK_PATH):
             self.assertEqual(self.get(path)[0], 404, path)
+
+    def test_an_upload_is_answered_with_its_length_not_taken_as_a_report(self):
+        body = b"a" * (3 * 1024 * 1024 + 5)
+        self.assertEqual(self.get(f"{ipc.SINK_PATH}?7-1", body), (200, str(len(body)).encode(), "text/plain"))
+        self.assertEqual(self.get(ipc.SINK_PATH, b""), (200, b"0", "text/plain"))
+        self.assertTrue(self.server.posted.empty())
+        # What a page posts anywhere else is its report.
+        self.assertEqual(self.get(ipc.RESULTS_PATH, b'{"values": []}')[0], 204)
+        self.assertEqual(self.server.posted.get_nowait(), b'{"values": []}')
 
     def test_a_script_too_short_for_its_count(self):
         with self.assertRaises(ValueError):
@@ -202,7 +222,8 @@ class RunTests(unittest.TestCase):
     # resolution) can be timed 0, which isn't a value.
     SIZES = {"FETCH_BYTES": 1024 * 1024, "SCRIPT_BYTES": 1024 * 1024, "MESSAGE_BYTES": 4 * 1024 * 1024,
              "SMALL_SCRIPTS": 20, "MEDIUM_SCRIPTS": 4, "ROUND_TRIPS": 50, "WAITS": 100, "WARMUP": 1,
-             "ITERATIONS": 2, "LOADING_SCRIPT_BYTES": 1024 * 1024}
+             "ITERATIONS": 2, "LOADING_SCRIPT_BYTES": 1024 * 1024, "UPLOAD_BYTES": 1024 * 1024,
+             "SMALL_UPLOADS": 10, "SMALL_UPLOAD_BYTES": 64 * 1024, "OBJECT_URL_BYTES": 1024 * 1024}
 
     @classmethod
     def setUpClass(cls):
@@ -266,6 +287,26 @@ class RunTests(unittest.TestCase):
                             ("medium-scripts", f"Error: 0 of the {self.SIZES['MEDIUM_SCRIPTS']} scripts ran"),
                             ("frame-round-trip", "Error: answered -1, not 0"),
                             ("post-message", f"Error: the frame got -1 bytes, not {self.SIZES['MESSAGE_BYTES']}")):
+            got = by_case[case]["machopo"][0]
+            self.assertTrue(got.get("error", "").startswith(error), (case, got))
+
+    def test_an_upload_or_blob_a_byte_short_is_an_error(self):
+        # Each page sends or makes one byte less than it checks for.
+        scripts = {
+            "upload-body": ipc.SCRIPTS["upload-body"].replace("new Uint8Array(N)", "new Uint8Array(N - 1)"),
+            "small-uploads": ipc.SCRIPTS["small-uploads"].replace("new Uint8Array(N)", "new Uint8Array(N - 1)"),
+            "object-url-fetch": ipc.SCRIPTS["object-url-fetch"].replace("new Blob([bytes])",
+                                                                        "new Blob([bytes.subarray(1)])"),
+        }
+        for case, script in scripts.items():
+            self.assertNotEqual(script, ipc.SCRIPTS[case], case)
+        with mock.patch.dict(ipc.SCRIPTS, scripts), contextlib.redirect_stdout(io.StringIO()):
+            by_case = ipc.run_cases(list(scripts), {"machopo": self.binary}, 1, 60)
+        upload, small, blob = (self.SIZES[name] for name in ("UPLOAD_BYTES", "SMALL_UPLOAD_BYTES",
+                                                             "OBJECT_URL_BYTES"))
+        for case, error in (("upload-body", f"Error: the server got {upload - 1} bytes, not {upload}"),
+                            ("small-uploads", f"Error: the server got {small - 1} bytes, not {small}"),
+                            ("object-url-fetch", f"Error: {blob - 1} bytes, not {blob}")):
             got = by_case[case]["machopo"][0]
             self.assertTrue(got.get("error", "").startswith(error), (case, got))
 

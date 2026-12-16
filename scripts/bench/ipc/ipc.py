@@ -2,7 +2,7 @@
 """`bench.py ipc`: how fast what crosses machopo's process boundary crosses
 it, against Chrome for Testing.
 
-Eight cases (`CASES`), each a page of its own:
+Eleven cases (`CASES`), each a page of its own:
 
 - `fetch-body`: a large `fetch()` body (`FETCH_BYTES`) from the network to
   the page, `arrayBuffer()` read whole: MiB/s.
@@ -31,6 +31,15 @@ Eight cases (`CASES`), each a page of its own:
 - `post-message`: a large `postMessage` (an `ArrayBuffer` of
   `MESSAGE_BYTES`, copied, not transferred) to a frame of another site,
   and its small answer: MiB/s.
+- `upload-body`: a large `fetch()` upload (a `Uint8Array` of
+  `UPLOAD_BYTES`) to the server, which answers how many bytes it got:
+  MiB/s.
+- `small-uploads`: `SMALL_UPLOADS` uploads of `SMALL_UPLOAD_BYTES`, one
+  after another: µs an upload (what each upload's crossing costs past
+  its bytes').
+- `object-url-fetch`: a blob of `OBJECT_URL_BYTES` made in the page, given
+  a URL (`URL.createObjectURL()`) and fetched whole at once, then revoked:
+  MiB/s (its bytes to the browser and back).
 
 The frame of another site is the same server's at `localhost`, the page's
 at `127.0.0.1`: in machopo each site's renderer is a process of its own,
@@ -84,6 +93,10 @@ MEDIUM_SCRIPTS = 48
 MEDIUM_SCRIPT_BYTES = 256 * 1024
 MESSAGE_BYTES = 32 * MIB
 LOADING_SCRIPT_BYTES = 32 * MIB
+UPLOAD_BYTES = 64 * MIB
+SMALL_UPLOADS = 50
+SMALL_UPLOAD_BYTES = 256 * 1024
+OBJECT_URL_BYTES = 64 * MIB
 ROUND_TRIPS = 500
 WAITS = 1000
 WARMUP = 2
@@ -102,7 +115,14 @@ CASES = {
     "cookie-round-trip": "µs",
     "cookie-round-trip-while-loading": "µs",
     "post-message": "MiB/s",
+    "upload-body": "MiB/s",
+    "small-uploads": "µs",
+    "object-url-fetch": "MiB/s",
 }
+
+# Where the pages upload to: the server reads what comes, keeps none of
+# it, and answers how many bytes it got.
+SINK_PATH = "/sink"
 
 # Where the page posts what it measured (the server takes a post to any
 # path).
@@ -321,6 +341,44 @@ async function iteration() {
 }
 const value = ms => N / MIB / (ms / 1000);
 """,
+    "upload-body": """
+const N = %(upload_bytes)d;
+const body = new Uint8Array(N).fill(97);
+async function setup() {}
+async function iteration(i) {
+  const got = await (await fetch(`%(sink)s?${i}`, { method: "POST", body })).text();
+  if (Number(got) !== N) throw new Error(`the server got ${got} bytes, not ${N}`);
+}
+const value = ms => N / MIB / (ms / 1000);
+""",
+    "small-uploads": """
+const COUNT = %(small_uploads)d;
+const N = %(small_upload_bytes)d;
+const body = new Uint8Array(N).fill(97);
+async function setup() {}
+async function iteration(i) {
+  for (let k = 0; k < COUNT; k++) {
+    const got = await (await fetch(`%(sink)s?${i}-${k}`, { method: "POST", body })).text();
+    if (Number(got) !== N) throw new Error(`the server got ${got} bytes, not ${N}`);
+  }
+}
+const value = ms => ms * 1000 / COUNT;
+""",
+    "object-url-fetch": """
+const N = %(object_url_bytes)d;
+const bytes = new Uint8Array(N).fill(97);
+async function setup() {}
+async function iteration() {
+  const url = URL.createObjectURL(new Blob([bytes]));
+  try {
+    const buffer = await (await fetch(url)).arrayBuffer();
+    if (buffer.byteLength !== N) throw new Error(`${buffer.byteLength} bytes, not ${N}`);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+const value = ms => N / MIB / (ms / 1000);
+""",
 }
 
 
@@ -331,6 +389,8 @@ def page(case: str, other: str) -> str:
         "small_scripts": SMALL_SCRIPTS, "small_script_bytes": SMALL_SCRIPT_BYTES,
         "medium_scripts": MEDIUM_SCRIPTS, "medium_script_bytes": MEDIUM_SCRIPT_BYTES,
         "round_trips": ROUND_TRIPS, "waits": WAITS, "other": other,
+        "upload_bytes": UPLOAD_BYTES, "small_uploads": SMALL_UPLOADS, "small_upload_bytes": SMALL_UPLOAD_BYTES,
+        "object_url_bytes": OBJECT_URL_BYTES, "sink": SINK_PATH,
     }
     harness = HARNESS % {"warmup": WARMUP, "iterations": ITERATIONS, "results": RESULTS_PATH}
     return ('<!DOCTYPE html><meta charset="utf-8"><title>' + case + "</title><body><script>"
@@ -349,12 +409,16 @@ def script_body(size: int) -> bytes:
 
 class Server(common.Server):
     """The cases' pages (`/case/<name>`), the frames (`/frame`,
-    `/loader`), and the bodies they load: `/bytes/<n>` (`n` bytes) and
-    `/script/<n>` (`script_body`), each made once."""
+    `/loader`), the bodies they load: `/bytes/<n>` (`n` bytes) and
+    `/script/<n>` (`script_body`), each made once; and where they upload
+    to (`SINK_PATH`)."""
 
     def __init__(self) -> None:
         super().__init__(RESULTS)
         self.bodies: dict[str, bytes] = {}
+
+    def sinks(self, path: str) -> bool:
+        return path == SINK_PATH
 
     def other(self) -> str:
         """The frame's origin: the server's, another site's."""

@@ -885,6 +885,24 @@ class Server:
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", 0))
+                if server.sinks(self.path.split("?", 1)[0]):
+                    # A body a page uploads as part of what it times: read
+                    # and dropped a piece at a time (not kept, however
+                    # long), answered with how long it was.
+                    got = 0
+                    while got < length:
+                        piece = self.rfile.read(min(length - got, 1 << 20))
+                        if not piece:
+                            break
+                        got += len(piece)
+                    answer = str(got).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(answer)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(answer)
+                    return
                 server.posted.put(self.rfile.read(length))
                 self.send_response(204)
                 self.end_headers()
@@ -912,6 +930,14 @@ class Server:
 
     def close(self) -> None:
         self.httpd.shutdown()
+        # Its listening socket too, not left to the collector.
+        self.httpd.server_close()
+
+    def sinks(self, path: str) -> bool:
+        """Whether a post to `path` is a body a page uploads (read, dropped
+        and answered with its length) rather than what it reports: none
+        is, here."""
+        return False
 
     def get(self, path: str) -> tuple[bytes | None, str]:
         """The body and type of `path` (`None` if there is none): the file
