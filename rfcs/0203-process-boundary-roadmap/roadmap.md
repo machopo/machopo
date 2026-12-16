@@ -64,7 +64,7 @@
 | **[B3（RFC 0220）](../0220-websocket-receive-flow-control/README.md)** WebSocket 收訊息 | Browser 替每條連線留的大小有界：逐 frame 轉送、由 renderer 組訊息，或留在 Browser 組但每條連線和合計都有預算；每個 renderer 合計的額度（與 B4／B5／B6 非背壓推播併發加總低於 256 MiB 通道佇列上限） | M | K2 | `net`、`browser`、`renderer`、`dom_api` | 3、6 |
 | **B4** renderer 之間的訊息 | `BroadcastChannel` 的扇出；跨 process 的 `window.postMessage` 和 `MessagePort` 超過一則的內容；連續好幾則大的 `window.postMessage`；port 在 transfer 途中排著的訊息；`window.name` 和 frame 的狀態複製給每個 proxy；`storage` 事件的扇出（各接收端流控與 B3／B5／B6 併發加總低於 256 MiB 通道佇列上限） | M | A1 | `browser`、`renderer`、`protocol` | 1、6 |
 | **B5** 給 Viz 的像素 | canvas 的快照和 tile 的像素超過一則訊息或排滿佇列的情況（很大的 canvas、很多 canvas 同時重畫、沒有 GPU 的 shared image 時帶在 frame 裡的像素）；canvas 算進 tile 的預算；shared image 的上限照 process 算、一個 client 用不完大家共用的合計；超過時頁面看得到的結果（流控與 B3／B4／B6 併發加總低於 256 MiB 通道佇列上限） | M | A1、K2 | `compositor`、`viz`、`protocol`、`browser` | 1、3、6 |
-| **B6** IndexedDB 和 storage 的大值 | IndexedDB 的結果有額度（不是做好就送，與 B3／B4／B5 併發加總低於 256 MiB 通道佇列上限）；名字的合計和 `databases()` 的清單有界；開著的資料庫和連線有上限；DOM storage 的工作佇列有界 | S–M | A1 | `indexed_db`、`browser`、`dom_api` | 1、6、7 |
+| **[B6（RFC 0223）](../0223-indexeddb-and-storage-limits/README.md)** IndexedDB 和 storage 的大值 | IndexedDB 的結果有額度（不是做好就送，與 B3／B4／B5 併發加總低於 256 MiB 通道佇列上限）；名字的合計和 `databases()` 的清單有界；開著的資料庫和連線有上限；DOM storage 的工作佇列有界 | S–M | A1 | `indexed_db`、`browser`、`dom_api` | 1、6、7 |
 
 ### 軌道 C：個數
 
@@ -299,7 +299,7 @@ Wave 4   C2 (M)          E1 (M)
 - canvas 的像素怎麼交給 Viz 才不會超過一則訊息：照 tile 切、專用的 region、還是限制 canvas 的大小（Chromium 的 canvas 上限）。
 - shared image 的上限從「每個 frame sink」改成「每個 process」之後，一個分頁有很多子 frame 時夠不夠用；流控與 B3／B4／B6 併發加總須低於 256 MiB 通道佇列上限（`README.md` 第 19 條）。
 
-**B6**
+**B6**（已於 2026-12-16 在 [RFC 0223](../0223-indexeddb-and-storage-limits/README.md) 確認四條決定 `1A`–`4A`：IndexedDB 結果採每 renderer `48 MiB` 位元組視窗＋`AckResults` 按 renderer 暫停排程［加 `StorageAreaOpened ≤ 16 MiB` 守住 `B6 ≤ 64 MiB`］；名稱／`keyPath` 限 `65_536` UTF-16、Schema 與 `databases()` 限 `1_024` 項／`4 MiB`、活躍磁碟 DB 與每 renderer 連線各限 `256` 並補送端合併 64 MiB 與 `BlobStaging` 預檢；`dom_storage` 與 `indexed_db` 背景佇列皆改 per-renderer 有界排隊＋`Condvar` 清光兩處 `unbounded()`；以 Track 1＋`BoundedWire` 清光 `protocol/src/indexed_db.rs` 73 處與 `renderer.rs` 4 處，零動 `crates/ipc`／`blob.rs`／`blob_storage`）
 
 - IndexedDB 的結果用什麼當額度：位元組的視窗，還是大的值改走 data pipe；與 B3／B4／B5 併發加總須低於 256 MiB 通道佇列上限（`README.md` 第 19 條）。
 
