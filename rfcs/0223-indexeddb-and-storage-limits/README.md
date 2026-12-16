@@ -1,7 +1,7 @@
 # RFC 0223：IndexedDB 和 storage 的大值與上限（B6）
 
 - 開始日期：2026-12-16
-- 狀態：📝 草稿
+- 狀態：🚧 實作中
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 B6（`roadmap.md` 的「軌道 B：大的資料怎麼走」）。依賴 A1（[RFC 0211](../0211-request-results-and-budgets/README.md)），承接 A2（[RFC 0216](../0216-page-state-limits/README.md)）與 B3（[RFC 0220](../0220-websocket-receive-flow-control/README.md)）的 `256 MiB` 控制通道預算表。
 - 細節：[`details.md`](details.md)（改前盤點、`indexed_db.rs` 73 處 `legacy_unbounded` 分類、各選項分析與三家瀏覽器對照）
 
@@ -189,11 +189,15 @@
 3. **（`3A`）背景工作佇列有界化**：`crates/browser/src/dom_storage.rs`（per-renderer `32 MiB`／`4_096` 筆＋佇列內 `(area, key)` 合併＋優先控制佇列＋Finding 11＋磁碟讀入配額重驗）與 `crates/indexed_db/src/context.rs`（per-renderer `64 MiB`／`4_096` 筆＋優先控制佇列＋renderer 端 `32 MiB`／`1_024` 筆 `SubmitOp` 節流）皆改以 `Mutex` + `Condvar` 取代 `crossbeam_channel::unbounded()`。不選全域 `bounded(1024)`（`3B`）。
 4. **（`4A`）`protocol` 雙軌有界化**：簡單欄位走 Track 1，複合與遞迴載荷（`IdbWireOp`、`IdbWireOpResult`、`IdbDatabaseMetadata`、`Vec<IdbDatabaseInfo>`、`OpenedStorageArea::items`）走 Track 2a `BoundedWire<T, MAX>`，清光 `crates/protocol/src/indexed_db.rs`（73 → 0）與 `crates/protocol/src/renderer.rs` B6 4 處（90 → 86），不動 `crates/protocol/src/blob.rs` 與 `crates/blob_storage`。不選重構 `SerializedBlob` 與手動打平遞迴鍵（`4B`）。
 
+2026-12-16 確認（第 1 階段細部決定）：
+
+5. **（`1-1A`）`scripts/sanity.py` 對 `BoundedWire` 內部型別的檢核方式**：新增獨立的 `PROTOCOL_BOUNDED_WIRE_INNER_TYPES` 清單（與僅限 in-process 的 `PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED` 分開），列出 17 個僅透過 `BoundedWire<T, MAX>` 跨行程傳遞的 `crates/protocol/src/indexed_db.rs` 內部 payload 型別；同時檢查條目不可過期且不可與 `PROTOCOL_ROOT_MESSAGE_LIMIT` 重疊，並於 `scripts/sanity_boundary_test.py` 補上單元測試。
+6. **（`1-2A`）`BoundedWire` 在假 renderer 測試中的覆蓋方式**：`crates/browser/tests/it/message_generator.rs` 維持不改（既有的 `BoundedBigBuffer<MAX>` 反序列化路徑已直接餵入 `BoundedWire::decode()` 測試惡意位元組）；另於 `crates/protocol/tests/it/boundary.rs` 與 `crates/browser/src/indexed_db.rs` 補上損毀／超長 `BoundedWire` 負面測試，驗證 Browser IO 執行緒立即回報 `BadMessageReason::InvalidIndexedDbRequest`。
+
 ## 待決定
 
 各階段開工前逐段確認的細部實作事項：
 
-- **第 1 階段**：`scripts/sanity.py` 對 `BoundedWire` 內部無 `MaxWireLen` payload 型別的精確檢查寫法（白名單登記＋確認不覆蓋頂層訊息）；`BoundedWire` 在 `crates/browser/tests/it/message_generator.rs` 假 renderer 產生器中的產生方式。
 - **第 2 階段**：`dom_storage` 佇列合併寫入時如何對齊 `dom/src/storage.rs` 的 `entry.pending` 逐筆確認（如 `StorageAreaChanged` 附帶 `acked_pending: u32` 或僅於滿額時合併）；`IndexedDbContext` 在 `IndexedDbEngine` 暫停某 renderer 讀取時的 round-robin 調度細節。
 - **第 3 階段**：`AckResults` 批次門檻（`1 MiB`／`64` 則）與 4 支新 `tests/boundary/` 情境的記憶體門檻設定。
 

@@ -331,14 +331,24 @@ impl DevToolsSessionState {
     }
 }
 
+/// Maximum pre-encoded wire byte length for the initial `(key, value)` list in
+/// [`OpenedStorageArea`] (20 MiB: accommodates `PER_STORAGE_AREA_QUOTA` +
+/// `PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE` with worst-case UTF-8 expansion and
+/// postcard framing overhead).
+pub const MAX_STORAGE_AREA_WIRE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Pre-encoded initial items of a storage area capped at
+/// [`MAX_STORAGE_AREA_WIRE_BYTES`].
+pub type BoundedStorageAreaItems =
+    crate::BoundedWire<Vec<(String, String)>, MAX_STORAGE_AREA_WIRE_BYTES>;
+
 /// A storage area as the browser opens it for a renderer: its number
 /// (each renderer's own, one for each storage key it has opened), and its
 /// items, if the renderer didn't have the area already.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct OpenedStorageArea {
     pub area: u64,
-    #[wire_len(legacy_unbounded)]
-    pub items: Option<Vec<(String, String)>>,
+    pub items: Option<BoundedStorageAreaItems>,
 }
 
 /// How many bytes an area's items may take (`kPerStorageAreaQuota`),
@@ -1235,11 +1245,10 @@ pub enum RendererMsg {
     /// Asynchronous IndexedDB reply or lifecycle event routed directly to the
     /// worker thread when `worker` is `Some`, or to the main thread indexed by
     /// `scope_id` otherwise.
-    /// @boundary size=legacy-unbounded; auth=sub-protocol
+    /// @boundary size=bounded(68MiB); auth=sub-protocol
     IndexedDb {
         worker: Option<crate::WorkerToken>,
         scope_id: u64,
-        #[wire_len(legacy_unbounded)]
         event: crate::indexed_db::IdbClientEvent,
     },
     /// Asynchronous Blob registry stream reply routed directly to the worker
@@ -1336,10 +1345,9 @@ pub enum RendererMsg {
     /// document may have none (an opaque origin's) or the frame has gone.
     /// Not a task of the main thread's: it waits for it alone, every other
     /// task left queued in order (a `[Sync]` call's reply).
-    /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::OpenStorageArea (sync); auth=browser->renderer
+    /// @boundary size=bounded(20MiB); reply=for RendererHostMsg::OpenStorageArea (sync); auth=browser->renderer
     StorageAreaOpened {
         request_id: u64,
-        #[wire_len(legacy_unbounded)]
         area: Option<OpenedStorageArea>,
     },
     /// The answer to `RendererHostMsg::CreateNewWindow` (`[Sync]`
@@ -2647,8 +2655,8 @@ pub enum RendererHostMsg {
     /// Renderer-to-browser IndexedDB command authorized against trusted loader
     /// state on the IO thread and forwarded to the profile's background
     /// `indexed_db` thread without hopping through the UI thread.
-    /// @boundary size=legacy-unbounded; auth=sub-protocol
-    IndexedDb(#[wire_len(legacy_unbounded)] crate::indexed_db::IdbHostRequest),
+    /// @boundary size=bounded(68MiB); auth=sub-protocol
+    IndexedDb(crate::indexed_db::IdbHostRequest),
     /// Renderer-to-browser Blob registry command (`Register`, `Read`, `Drop`)
     /// validated against this renderer's capability table on the IO thread
     /// without hopping through the UI thread.

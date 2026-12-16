@@ -488,6 +488,34 @@ PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED = {
     },
 }
 
+# `Serialize` structs/enums in cross-process protocol modules that are carried
+# strictly inside `BoundedWire<T, MAX>` (never embedded directly in a
+# `#[derive(MaxWireLen)]` message, which Rust enforces statically because these
+# types do not implement `MaxWireLen`). Entries must not overlap with
+# `PROTOCOL_ROOT_MESSAGE_LIMIT` or `PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED`; stale
+# entries fail.
+PROTOCOL_BOUNDED_WIRE_INNER_TYPES = {
+    "crates/protocol/src/indexed_db.rs": {
+        "IdbString": "carried inside BoundedIdbOp/BoundedIdbMetadata/BoundedIdbDatabases",
+        "EncodedIdbKey": "carried inside BoundedIdbOp/BoundedIdbOpResult",
+        "IdbKeyRange": "carried inside BoundedIdbOp",
+        "IdbKeyPath": "carried inside BoundedIdbOp/BoundedIdbMetadata",
+        "IdbIndexMetadata": "carried inside BoundedIdbMetadata",
+        "IdbObjectStoreMetadata": "carried inside BoundedIdbMetadata",
+        "IdbDatabaseMetadata": "carried inside BoundedIdbMetadata",
+        "IdbDatabaseInfo": "carried inside BoundedIdbDatabases",
+        "IdbWireValue": "carried inside BoundedIdbOpResult",
+        "IdbWireRecord": "carried inside BoundedIdbOpResult",
+        "IdbWireIndexKey": "carried inside BoundedIdbOp",
+        "IdbWireIndexKeys": "carried inside BoundedIdbOp",
+        "IdbWireResolvedIndexKeys": "carried inside BoundedIdbOp",
+        "IdbWireIndexBackfillEntry": "carried inside BoundedIdbOp",
+        "IdbWireCursorEntry": "carried inside BoundedIdbOpResult",
+        "IdbWireOp": "carried inside BoundedIdbOp",
+        "IdbWireOpResult": "carried inside BoundedIdbOpResult",
+    },
+}
+
 # Root cross-process message enums that must carry `#[wire_len(check_message_limit)]`
 # so every non-legacy variant is statically asserted to fit inside
 # `ipc::core::frame::MAX_PAYLOAD_LEN` (minus the `Routed` / `ToSink` envelope).
@@ -508,10 +536,9 @@ PROTOCOL_LEGACY_UNBOUNDED = {
     "crates/protocol/src/blob.rs": 9,
     "crates/protocol/src/broadcast_channel.rs": 8,
     "crates/protocol/src/font.rs": 4,
-    "crates/protocol/src/indexed_db.rs": 73,
     "crates/protocol/src/input.rs": 4,
     "crates/protocol/src/network.rs": 29,
-    "crates/protocol/src/renderer.rs": 90,
+    "crates/protocol/src/renderer.rs": 86,
     "crates/protocol/src/viz.rs": 14,
     "crates/protocol/src/webdriver.rs": 26,
 }
@@ -648,13 +675,15 @@ def protocol_wire_len_problems(
     legacy_counts: dict[str, int] = PROTOCOL_LEGACY_UNBOUNDED,
     manual_impls: dict[tuple[str, str], str] = PROTOCOL_MANUAL_MAX_WIRE_LEN,
     no_mwl_allowed: dict[str, dict[str, str]] = PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED,
+    bounded_wire_inner: dict[str, dict[str, str]] = PROTOCOL_BOUNDED_WIRE_INNER_TYPES,
     root_limits: dict[str, tuple[str, ...]] = PROTOCOL_ROOT_MESSAGE_LIMIT,
     skip_files: tuple[str, ...] = PROTOCOL_WIRE_LEN_SKIP_FILES,
 ) -> list[str]:
     """Enforces compile-time `MaxWireLen` rules on `crates/protocol/src/`:
     - No new `#[wire_len(legacy_unbounded)]` attributes (shrink-only per-file count).
     - Every `Serialize` struct/enum in cross-process protocol modules derives
-      `MaxWireLen` (or is in the audited Track 2b manual list or in-process list).
+      `MaxWireLen` (or is in the audited Track 2b manual list, the strictly
+      in-process list, or the `BoundedWire` inner-payload list).
     - Every manual `impl MaxWireLen` outside `bounded.rs` is registered in the
       audited list.
     - Every root cross-process message enum carries `#[wire_len(check_message_limit)]`.
@@ -667,6 +696,7 @@ def protocol_wire_len_problems(
     seen_files: set[str] = set()
     seen_manual: set[tuple[str, str]] = set()
     seen_no_mwl: set[tuple[str, str]] = set()
+    seen_bounded_inner: set[tuple[str, str]] = set()
     seen_roots: set[tuple[str, str]] = set()
 
     for path in sorted(proto_dir.rglob("*.rs")):
@@ -711,7 +741,16 @@ def protocol_wire_len_problems(
         # 3. Every `Serialize` struct/enum must have `MaxWireLen`, and root enums
         #    must carry `#[wire_len(check_message_limit)]`.
         allowed_types = no_mwl_allowed.get(rel, {})
+        inner_types = bounded_wire_inner.get(rel, {})
         expected_roots = set(root_limits.get(rel, ()))
+        for name in sorted(set(inner_types) & expected_roots):
+            problems.append(
+                f"{rel}: root message `{name}` must not be listed in PROTOCOL_BOUNDED_WIRE_INNER_TYPES"
+            )
+        for name in sorted(set(inner_types) & set(allowed_types)):
+            problems.append(
+                f"{rel}: `{name}` is listed in both PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED and PROTOCOL_BOUNDED_WIRE_INNER_TYPES"
+            )
         for line_no, _kind, name, attrs in _protocol_items_with_attrs(text):
             derive_text = " ".join(a for a in attrs if re.match(r"\s*derive\s*\(", a))
             has_serialize = bool(re.search(r"\bSerialize\b", derive_text))
@@ -719,10 +758,12 @@ def protocol_wire_len_problems(
             if has_serialize and not has_max_wire_len:
                 if name in allowed_types:
                     seen_no_mwl.add((rel, name))
+                elif name in inner_types and name not in expected_roots:
+                    seen_bounded_inner.add((rel, name))
                 else:
                     problems.append(
                         f"{rel}:{line_no}: `{name}` derives `Serialize` without `MaxWireLen`: "
-                        "add `#[derive(MaxWireLen)]` (or list in PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED if strictly in-process)"
+                        "add `#[derive(MaxWireLen)]` (or list in PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED / PROTOCOL_BOUNDED_WIRE_INNER_TYPES)"
                     )
             if name in expected_roots:
                 seen_roots.add((rel, name))
@@ -739,7 +780,11 @@ def protocol_wire_len_problems(
             code = line.split("//", 1)[0]
             if m := MANUAL_SERIALIZE.search(code):
                 name = m.group(1)
-                if (rel, name) not in manual_impls and name not in allowed_types:
+                if (
+                    (rel, name) not in manual_impls
+                    and name not in allowed_types
+                    and name not in inner_types
+                ):
                     problems.append(
                         f"{rel}:{number}: manual `impl Serialize for {name}` without audited `MaxWireLen` entry"
                     )
@@ -758,6 +803,12 @@ def protocol_wire_len_problems(
             if (rel, name) not in seen_no_mwl:
                 problems.append(
                     f"{rel}: `{name}` in PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED isn't there any more: remove it"
+                )
+    for rel, types in sorted(bounded_wire_inner.items()):
+        for name in sorted(types):
+            if (rel, name) not in seen_bounded_inner and name not in set(root_limits.get(rel, ())):
+                problems.append(
+                    f"{rel}: `{name}` in PROTOCOL_BOUNDED_WIRE_INNER_TYPES isn't there any more (or now derives `MaxWireLen`): remove it"
                 )
     for rel, names in sorted(root_limits.items()):
         for name in names:

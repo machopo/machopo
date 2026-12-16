@@ -2318,12 +2318,8 @@ pub trait OpFront: FrontTypes {
     }
 
     /// Sends an outbound IndexedDB request on a window execution context.
-    fn send_indexed_db(
-        &mut self,
-        request: protocol::indexed_db::IdbHostRequest,
-        blobs: Vec<dom::BlobData>,
-    ) {
-        let _ = (request, blobs);
+    fn send_indexed_db(&mut self, request: crate::OutboundIdbRequest) {
+        let _ = request;
     }
 
     /// Starts an asynchronous remote blob stream read registered against the
@@ -3305,7 +3301,7 @@ pub trait ScriptHost {
     }
 
     /// Forwards an IndexedDB request to the browser IO thread.
-    fn send_indexed_db(&mut self, request: protocol::indexed_db::IdbHostRequest) {
+    fn send_indexed_db(&mut self, request: crate::OutboundIdbRequest) {
         let _ = request;
     }
 

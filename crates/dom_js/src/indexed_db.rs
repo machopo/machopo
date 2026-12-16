@@ -12,15 +12,14 @@ use dom::{
 };
 use dom_api::{
     IdbBackfillInput, IdbCursorField, IdbKeyPathOwner, IdbPreparedCursorUpdate, IdbPreparedPut,
-    IdbPutFailure, IdbSourceObject,
+    IdbPutFailure, IdbSourceObject, OutboundIdbRequest,
 };
 use elise::{Gc, Persistent};
 use protocol::BigBuffer;
 use protocol::indexed_db::{
-    EncodedIdbKey, IdbDatabaseInfo, IdbHostRequest, IdbKey, IdbKeyPath,
-    IdbKeyRange as WireKeyRange, IdbString, IdbWireError, IdbWireIndexBackfillEntry,
-    IdbWireIndexKey, IdbWireIndexKeys, IdbWireResolvedIndexKeys, MAX_DB_VERSION,
-    MAX_IPC_PAYLOAD_BYTES, MAX_KEY_DEPTH, decode_key,
+    EncodedIdbKey, IdbDatabaseInfo, IdbKey, IdbKeyPath, IdbKeyRange as WireKeyRange, IdbString,
+    IdbWireError, IdbWireIndexBackfillEntry, IdbWireIndexKey, IdbWireIndexKeys,
+    IdbWireResolvedIndexKeys, MAX_DB_VERSION, MAX_IPC_PAYLOAD_BYTES, MAX_KEY_DEPTH, decode_key,
 };
 
 use crate::state::{Scope, State};
@@ -74,9 +73,9 @@ impl IdbState {
         id
     }
 
-    pub(crate) fn send(&self, request: IdbHostRequest, blobs: Vec<dom::BlobData>) {
+    pub(crate) fn send(&self, request: OutboundIdbRequest) {
         if let Some(sink) = &self.sink {
-            sink.send(request, blobs);
+            sink.send(request);
         }
     }
 }
@@ -106,10 +105,11 @@ pub(crate) fn deactivate_all(state: &mut State) {
         }
     });
     for request in outbound {
+        let outbound = OutboundIdbRequest::Ready(request);
         if let Some(worker_host) = state.caches.worker_global_host.as_deref() {
-            worker_host.send_indexed_db(request, Vec::new());
+            worker_host.send_indexed_db(outbound);
         } else {
-            state.caches.indexed_db.send(request, Vec::new());
+            state.caches.indexed_db.send(outbound);
         }
     }
 }
@@ -784,6 +784,23 @@ pub(crate) fn prepare_put_input<'s>(
     if total_bytes > MAX_IPC_PAYLOAD_BYTES {
         return Some(Err(IdbPutFailure::PayloadTooLarge));
     }
+    if stored.blobs.len() > protocol::blob::MAX_BLOB_ITEMS {
+        return Some(Err(IdbPutFailure::PayloadTooLarge));
+    }
+    for blob in &stored.blobs {
+        if matches!(blob.backing(), dom::BlobBacking::InMemory { .. }) {
+            let Ok(blob_len) = usize::try_from(blob.size()) else {
+                return Some(Err(IdbPutFailure::PayloadTooLarge));
+            };
+            let Some(next) = total_bytes.checked_add(blob_len) else {
+                return Some(Err(IdbPutFailure::PayloadTooLarge));
+            };
+            if next > MAX_IPC_PAYLOAD_BYTES {
+                return Some(Err(IdbPutFailure::PayloadTooLarge));
+            }
+            total_bytes = next;
+        }
+    }
     // Read live indexes after serialization in case a getter during
     // `StructuredSerializeForStorage` mutated upgrade schema.
     let indexes = {
@@ -844,6 +861,13 @@ pub(crate) fn prepare_put_input<'s>(
                 return Some(Err(IdbPutFailure::PayloadTooLarge));
             };
             if !keys.is_empty() {
+                let Some(next) = total_bytes.checked_add(1) else {
+                    return Some(Err(IdbPutFailure::PayloadTooLarge));
+                };
+                if next > MAX_IPC_PAYLOAD_BYTES {
+                    return Some(Err(IdbPutFailure::PayloadTooLarge));
+                }
+                total_bytes = next;
                 for key in &keys {
                     if let Err(IdbWireError::PayloadTooLarge) =
                         key.validate_within_budget(&mut total_bytes, MAX_IPC_PAYLOAD_BYTES)
@@ -855,11 +879,16 @@ pub(crate) fn prepare_put_input<'s>(
             }
         }
     }
-    if let Some(ref k) = effective_key
-        && k.as_bytes().len() > MAX_IPC_PAYLOAD_BYTES
-    {
-        return Some(Err(IdbPutFailure::PayloadTooLarge));
+    if let Some(ref k) = effective_key {
+        let Some(next) = total_bytes.checked_add(k.as_bytes().len()) else {
+            return Some(Err(IdbPutFailure::PayloadTooLarge));
+        };
+        if next > MAX_IPC_PAYLOAD_BYTES {
+            return Some(Err(IdbPutFailure::PayloadTooLarge));
+        }
+        total_bytes = next;
     }
+    let _ = total_bytes;
     Some(Ok(IdbPreparedPut {
         key: effective_key,
         value: BigBuffer::from(stored.bytes),
@@ -954,6 +983,23 @@ pub(crate) fn prepare_cursor_update_input<'s>(
     if total_bytes > MAX_IPC_PAYLOAD_BYTES {
         return Some(Err(IdbPutFailure::PayloadTooLarge));
     }
+    if stored.blobs.len() > protocol::blob::MAX_BLOB_ITEMS {
+        return Some(Err(IdbPutFailure::PayloadTooLarge));
+    }
+    for blob in &stored.blobs {
+        if matches!(blob.backing(), dom::BlobBacking::InMemory { .. }) {
+            let Ok(blob_len) = usize::try_from(blob.size()) else {
+                return Some(Err(IdbPutFailure::PayloadTooLarge));
+            };
+            let Some(next) = total_bytes.checked_add(blob_len) else {
+                return Some(Err(IdbPutFailure::PayloadTooLarge));
+            };
+            if next > MAX_IPC_PAYLOAD_BYTES {
+                return Some(Err(IdbPutFailure::PayloadTooLarge));
+            }
+            total_bytes = next;
+        }
+    }
     let indexes = {
         let (state, mut no_gc) = scope.state();
         state
@@ -1011,6 +1057,13 @@ pub(crate) fn prepare_cursor_update_input<'s>(
                 }
             }
             if !resolved.is_empty() {
+                let Some(next) = total_bytes.checked_add(1) else {
+                    return Some(Err(IdbPutFailure::PayloadTooLarge));
+                };
+                if next > MAX_IPC_PAYLOAD_BYTES {
+                    return Some(Err(IdbPutFailure::PayloadTooLarge));
+                }
+                total_bytes = next;
                 index_keys.push(IdbWireResolvedIndexKeys {
                     index_id,
                     keys: resolved,

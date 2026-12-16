@@ -3052,12 +3052,8 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
         self.caches.indexed_db.next_id()
     }
 
-    fn send_indexed_db(
-        &mut self,
-        request: protocol::indexed_db::IdbHostRequest,
-        blobs: Vec<dom::BlobData>,
-    ) {
-        self.caches.indexed_db.send(request, blobs);
+    fn send_indexed_db(&mut self, request: dom_api::OutboundIdbRequest) {
+        self.caches.indexed_db.send(request);
     }
 
     fn start_remote_blob_read(

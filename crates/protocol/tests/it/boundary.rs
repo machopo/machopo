@@ -10,14 +10,20 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use protocol::blob::{BlobClientEvent, BlobHostRequest};
-use protocol::bounded::{MAX_MESSAGE_WIRE_LEN, ROUTED_ENVELOPE_MAX_LEN};
+use protocol::bounded::{MAX_MESSAGE_WIRE_LEN, ROUTED_ENVELOPE_MAX_LEN, WireBudgetError};
 use protocol::broadcast_channel::{BroadcastChannelEvent, BroadcastChannelHostRequest};
-use protocol::indexed_db::{IdbClientEvent, IdbHostRequest};
+use protocol::indexed_db::{
+    BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbName, BoundedIdbOp, BoundedIdbOpResult,
+    BoundedIdbScope, IdbClientEvent, IdbHostRequest, IdbKeyPath, IdbKeyRange, IdbString,
+    IdbWireError, IdbWireOp, MAX_IDB_ERROR_MESSAGE_BYTES, MAX_IDB_KEY_PATH_ITEMS,
+    MAX_IDB_NAME_UTF16_UNITS, MAX_IDB_SCOPE_STORES,
+};
 use protocol::input::{ClipboardToken, MAX_IME_TEXT_BYTES, bounded_ime_text};
 use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{
-    ClipboardPayload, CompositorMsg, FrameReplicationState, MAX_CLIPBOARD_INLINE_BYTES,
-    MAX_CLIPBOARD_TOTAL_BYTES, RendererHostMsg, RendererMsg, Routed, TextInputState,
+    BoundedStorageAreaItems, ClipboardPayload, CompositorMsg, FrameReplicationState,
+    MAX_CLIPBOARD_INLINE_BYTES, MAX_CLIPBOARD_TOTAL_BYTES, OpenedStorageArea, RendererHostMsg,
+    RendererMsg, Routed, TextInputState,
 };
 use protocol::viz::{BeginFrameArgs, CompositorFrameSinkMsg, FrameSinkId, ToSink, VizMsg};
 use protocol::webdriver::WebDriverCommand;
@@ -103,6 +109,12 @@ fn routed_and_to_sink_envelopes_fit_within_reserved_budget() {
         assert!(WebSocketClientEvent::IS_FULLY_BOUNDED);
         assert!(WebSocketHostRequest::MAX_WIRE_LEN <= MAX_MESSAGE_WIRE_LEN);
         assert!(WebSocketClientEvent::MAX_WIRE_LEN <= MAX_MESSAGE_WIRE_LEN);
+        assert!(IdbHostRequest::IS_FULLY_BOUNDED);
+        assert!(IdbClientEvent::IS_FULLY_BOUNDED);
+        assert!(IdbHostRequest::MAX_WIRE_LEN <= MAX_MESSAGE_WIRE_LEN);
+        assert!(IdbClientEvent::MAX_WIRE_LEN <= MAX_MESSAGE_WIRE_LEN);
+        assert!(OpenedStorageArea::IS_FULLY_BOUNDED);
+        assert!(OpenedStorageArea::MAX_WIRE_LEN <= MAX_MESSAGE_WIRE_LEN);
         assert!(!Routed::<RendererMsg>::IS_FULLY_BOUNDED);
         assert!(!Routed::<RendererHostMsg>::IS_FULLY_BOUNDED);
     }
@@ -152,4 +164,90 @@ fn clipboard_payload_splits_inline_and_large_and_caps_utf8() {
     .sanitized();
     assert!(nan_rect.editable && nan_rect.ime_enabled);
     assert_eq!(nan_rect.caret_rect, None);
+}
+
+#[test]
+fn indexed_db_and_storage_wire_bounds_reject_oversized_and_corrupt_payloads() {
+    // Track 1: BoundedIdbName / BoundedIdbScope / IdbWireError::Unknown caps.
+    assert!(BoundedIdbName::try_new(vec![b'a' as u16; MAX_IDB_NAME_UTF16_UNITS]).is_ok());
+    assert!(BoundedIdbName::try_new(vec![b'a' as u16; MAX_IDB_NAME_UTF16_UNITS + 1]).is_err());
+
+    assert!(BoundedIdbScope::try_new(vec![1; MAX_IDB_SCOPE_STORES]).is_ok());
+    assert!(BoundedIdbScope::try_new(vec![1; MAX_IDB_SCOPE_STORES + 1]).is_err());
+
+    let over_msg = format!("{}中", "x".repeat(MAX_IDB_ERROR_MESSAGE_BYTES - 1));
+    let IdbWireError::Unknown(capped_msg) = IdbWireError::unknown(&over_msg) else {
+        panic!("expected Unknown");
+    };
+    assert_eq!(capped_msg.len(), MAX_IDB_ERROR_MESSAGE_BYTES - 1);
+
+    // Key path bounds enforce both total UTF-16 units and sequence item count.
+    assert!(
+        IdbKeyPath::Single(IdbString(vec![b'a' as u16; MAX_IDB_NAME_UTF16_UNITS]))
+            .is_within_bounds()
+    );
+    assert!(
+        !IdbKeyPath::Single(IdbString(vec![b'a' as u16; MAX_IDB_NAME_UTF16_UNITS + 1]))
+            .is_within_bounds()
+    );
+    let max_items: Vec<IdbString> = (0..MAX_IDB_KEY_PATH_ITEMS)
+        .map(|_| IdbString::from_utf8("a"))
+        .collect();
+    assert!(IdbKeyPath::Sequence(max_items.clone()).is_within_bounds());
+    let mut too_many_items = max_items;
+    too_many_items.push(IdbString::from_utf8("a"));
+    assert!(!IdbKeyPath::Sequence(too_many_items).is_within_bounds());
+
+    // Untrusted wire deserialization rejects oversized BoundedIdbName and corrupt BoundedIdbOp.
+    let oversized_name = vec![b'z' as u16; MAX_IDB_NAME_UTF16_UNITS + 1];
+    let mut raw_name = Vec::new();
+    ipc::codec::encode(&oversized_name, &mut ipc::codec::NoRegions, &mut raw_name).unwrap();
+    assert!(ipc::codec::decode::<BoundedIdbName>(&raw_name, &mut ipc::codec::NoRegions).is_err());
+
+    let corrupt_buf = protocol::BigBuffer::from(vec![0xFF_u8; 32]);
+    let mut raw_wire = Vec::new();
+    ipc::codec::encode(&corrupt_buf, &mut ipc::codec::NoRegions, &mut raw_wire).unwrap();
+    let decoded_op: BoundedIdbOp =
+        ipc::codec::decode(&raw_wire, &mut ipc::codec::NoRegions).unwrap();
+    assert!(decoded_op.decode().is_err());
+
+    // Oversized BoundedWire payloads fail cleanly with WireBudgetError::TooLong.
+    let huge_op = IdbWireOp::Clear { store_id: 1 };
+    let encoded_op = BoundedIdbOp::try_encode(&huge_op).unwrap();
+    assert_eq!(encoded_op.decode().unwrap(), huge_op);
+
+    let huge_items = vec![("k".to_owned(), "v".repeat(21 * 1024 * 1024))];
+    assert!(matches!(
+        BoundedStorageAreaItems::try_encode(&huge_items),
+        Err(WireBudgetError::TooLong(_))
+    ));
+
+    // Verify all Track 2a aliases round-trip valid values cleanly.
+    let items = vec![("a".to_owned(), "1".to_owned())];
+    let wire_items = BoundedStorageAreaItems::try_encode(&items).unwrap();
+    assert_eq!(wire_items.decode().unwrap(), items);
+
+    let wire_dbs = BoundedIdbDatabases::try_encode(&Vec::new()).unwrap();
+    assert!(wire_dbs.decode().unwrap().is_empty());
+
+    let meta = protocol::indexed_db::IdbDatabaseMetadata {
+        name: IdbString::from_utf8("db"),
+        version: 1,
+        next_store_id: 1,
+        next_index_id: 1,
+        object_stores: Vec::new(),
+    };
+    let wire_meta = BoundedIdbMetadata::try_encode(&meta).unwrap();
+    assert_eq!(wire_meta.decode().unwrap(), meta);
+
+    let wire_res =
+        BoundedIdbOpResult::try_encode(&protocol::indexed_db::IdbWireOpResult::Count(7)).unwrap();
+    assert_eq!(
+        wire_res.decode().unwrap(),
+        protocol::indexed_db::IdbWireOpResult::Count(7)
+    );
+
+    // Key range combined IPC budget helper.
+    let range = IdbKeyRange::unbounded();
+    assert!(range.is_within_ipc_limit());
 }

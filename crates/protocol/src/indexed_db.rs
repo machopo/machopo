@@ -12,7 +12,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BigBuffer, MaxWireLen, WorkerToken};
+use crate::bounded::truncate_utf8_bytes;
+use crate::{BigBuffer, BoundedString, BoundedVec, BoundedWire, MaxWireLen, WorkerToken};
 
 /// Maximum nesting depth for array keys (matches Blink's
 /// `IDBKey::kMaximumDepth`). A scalar key has depth 0; `[1]` has depth 1.
@@ -21,6 +22,77 @@ pub const MAX_KEY_DEPTH: usize = 2000;
 /// Maximum serialized byte size allowed for a single IndexedDB IPC payload
 /// (64 MiB).
 pub const MAX_IPC_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum UTF-16 code-unit length for a single database, object-store, or
+/// index name, and for the combined code units of a single `keyPath` (65,536
+/// UTF-16 code units).
+pub const MAX_IDB_NAME_UTF16_UNITS: usize = 65_536;
+
+/// Maximum number of segments allowed in an `IdbKeyPath::Sequence`.
+pub const MAX_IDB_KEY_PATH_ITEMS: usize = 1_024;
+
+/// Maximum number of object stores in one database.
+pub const MAX_IDB_OBJECT_STORES: usize = 1_024;
+
+/// Maximum number of indexes in one object store.
+pub const MAX_IDB_INDEXES_PER_STORE: usize = 256;
+
+/// Maximum number of IndexedDB databases per `StorageKey`.
+pub const MAX_IDB_DATABASES_PER_STORAGE_KEY: usize = 1_024;
+
+/// Maximum number of simultaneously open disk-backed IndexedDB databases per
+/// `StoragePartition` (idle databases are evicted first before rejecting opens).
+pub const MAX_IDB_OPEN_DISK_DBS: usize = 256;
+
+/// Maximum number of simultaneously active IndexedDB connections per renderer.
+pub const MAX_IDB_CONNECTIONS_PER_RENDERER: usize = 256;
+
+/// Maximum number of store IDs in a `BeginTransaction` scope.
+pub const MAX_IDB_SCOPE_STORES: usize = 100_000;
+
+/// Maximum UTF-8 byte length of an `IdbWireError::Unknown` diagnostic message.
+pub const MAX_IDB_ERROR_MESSAGE_BYTES: usize = 512;
+
+/// Maximum pre-encoded wire byte length for [`IdbDatabaseMetadata`] carried in
+/// `UpgradeNeeded` or `OpenSuccess` (4 MiB).
+pub const MAX_IDB_METADATA_WIRE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum pre-encoded wire byte length for `Vec<IdbDatabaseInfo>` carried in
+/// `DatabasesResult` (4 MiB).
+pub const MAX_IDB_DATABASES_WIRE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum pre-encoded wire byte length for [`IdbWireOp`] carried in
+/// `SubmitOp` (68 MiB: 64 MiB logical payload plus 4 MiB wire/struct overhead).
+pub const MAX_IDB_OP_WIRE_BYTES: usize = 68 * 1024 * 1024;
+
+/// Maximum pre-encoded wire byte length for [`IdbWireOpResult`] carried in
+/// `OpResult` (68 MiB: 64 MiB logical payload plus 4 MiB wire/struct overhead).
+pub const MAX_IDB_RESULT_WIRE_BYTES: usize = 68 * 1024 * 1024;
+
+/// Cross-process IndexedDB database name (raw UTF-16 code units, capped at
+/// [`MAX_IDB_NAME_UTF16_UNITS`]).
+pub type BoundedIdbName = BoundedVec<u16, MAX_IDB_NAME_UTF16_UNITS>;
+
+/// Cross-process `BeginTransaction` store-ID scope list capped at
+/// [`MAX_IDB_SCOPE_STORES`].
+pub type BoundedIdbScope = BoundedVec<i64, MAX_IDB_SCOPE_STORES>;
+
+/// Cross-process `IdbWireError::Unknown` diagnostic string capped at
+/// [`MAX_IDB_ERROR_MESSAGE_BYTES`] UTF-8 bytes.
+pub type BoundedIdbErrorMessage = BoundedString<MAX_IDB_ERROR_MESSAGE_BYTES>;
+
+/// Pre-encoded [`IdbWireOp`] capped at [`MAX_IDB_OP_WIRE_BYTES`].
+pub type BoundedIdbOp = BoundedWire<IdbWireOp, MAX_IDB_OP_WIRE_BYTES>;
+
+/// Pre-encoded [`IdbWireOpResult`] capped at [`MAX_IDB_RESULT_WIRE_BYTES`].
+pub type BoundedIdbOpResult = BoundedWire<IdbWireOpResult, MAX_IDB_RESULT_WIRE_BYTES>;
+
+/// Pre-encoded [`IdbDatabaseMetadata`] capped at [`MAX_IDB_METADATA_WIRE_BYTES`].
+pub type BoundedIdbMetadata = BoundedWire<IdbDatabaseMetadata, MAX_IDB_METADATA_WIRE_BYTES>;
+
+/// Pre-encoded `IDBFactory.databases()` snapshot capped at
+/// [`MAX_IDB_DATABASES_WIRE_BYTES`].
+pub type BoundedIdbDatabases = BoundedWire<Vec<IdbDatabaseInfo>, MAX_IDB_DATABASES_WIRE_BYTES>;
 
 /// Maximum safe IndexedDB database version (`2^53 - 1`, matching WebIDL
 /// `[EnforceRange] unsigned long long` for JS numbers).
@@ -54,10 +126,8 @@ const KEY_PATH_TAG_SEQUENCE: u8 = 0x01;
 
 /// Raw UTF-16 code-unit string for IndexedDB keys and schema names
 /// (`DOMString`, preserving lone surrogates and embedded NUL code units).
-#[derive(
-    Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, MaxWireLen,
-)]
-pub struct IdbString(#[wire_len(legacy_unbounded)] pub Vec<u16>);
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IdbString(pub Vec<u16>);
 
 impl IdbString {
     /// Converts a Rust UTF-8 string slice into UTF-16 code units.
@@ -394,8 +464,8 @@ impl Drop for IdbKey {
 /// Canonical, self-delimiting, order-preserving binary encoding of an
 /// [`IdbKey`]. Backed by [`BigBuffer`] so large binary keys can move to shared
 /// memory across IPC; unsigned bytewise order matches IndexedDB key order.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
-pub struct EncodedIdbKey(#[wire_len(legacy_unbounded)] BigBuffer);
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EncodedIdbKey(BigBuffer);
 
 impl PartialOrd for EncodedIdbKey {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -599,11 +669,9 @@ pub fn advance_key_generator(current: i64, explicit_number: f64) -> i64 {
 }
 
 /// Key range over encoded IndexedDB keys (Chromium's `blink::IDBKeyRange`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdbKeyRange {
-    #[wire_len(legacy_unbounded)]
     pub lower: Option<EncodedIdbKey>,
-    #[wire_len(legacy_unbounded)]
     pub upper: Option<EncodedIdbKey>,
     pub lower_open: bool,
     pub upper_open: bool,
@@ -671,6 +739,23 @@ impl IdbKeyRange {
         }
     }
 
+    /// Returns the combined encoded byte length of `lower` and `upper`, or
+    /// `None` on overflow.
+    #[must_use]
+    pub fn encoded_len(&self) -> Option<usize> {
+        let lower = self.lower.as_ref().map_or(0, |k| k.as_bytes().len());
+        let upper = self.upper.as_ref().map_or(0, |k| k.as_bytes().len());
+        lower.checked_add(upper)
+    }
+
+    /// Returns `true` when the combined encoded endpoint length fits within
+    /// [`MAX_IPC_PAYLOAD_BYTES`].
+    #[must_use]
+    pub fn is_within_ipc_limit(&self) -> bool {
+        self.encoded_len()
+            .is_some_and(|len| len <= MAX_IPC_PAYLOAD_BYTES)
+    }
+
     /// Validates encoded endpoints and bound ordering for untrusted ranges.
     pub fn validate(&self) -> Result<(), KeyRangeError> {
         if self.lower.is_none() && self.lower_open {
@@ -719,13 +804,39 @@ impl IdbKeyRange {
 }
 
 /// Object-store or index key path (Chromium's `blink::IDBKeyPath`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IdbKeyPath {
-    Single(#[wire_len(legacy_unbounded)] IdbString),
-    Sequence(#[wire_len(legacy_unbounded)] Vec<IdbString>),
+    Single(IdbString),
+    Sequence(Vec<IdbString>),
 }
 
 impl IdbKeyPath {
+    /// Returns `true` when this key path satisfies [`MAX_IDB_NAME_UTF16_UNITS`]
+    /// (total UTF-16 code units across all segments) and
+    /// [`MAX_IDB_KEY_PATH_ITEMS`] (segment count for sequences).
+    #[must_use]
+    pub fn is_within_bounds(&self) -> bool {
+        match self {
+            Self::Single(path) => path.len() <= MAX_IDB_NAME_UTF16_UNITS,
+            Self::Sequence(paths) => {
+                if paths.len() > MAX_IDB_KEY_PATH_ITEMS {
+                    return false;
+                }
+                let mut total: usize = 0;
+                for path in paths {
+                    let Some(next) = total.checked_add(path.len()) else {
+                        return false;
+                    };
+                    if next > MAX_IDB_NAME_UTF16_UNITS {
+                        return false;
+                    }
+                    total = next;
+                }
+                true
+            }
+        }
+    }
+
     /// Returns `true` when this satisfies W3C IndexedDB 3.0's "valid key path"
     /// grammar (an empty string, a dot-separated sequence of identifier names,
     /// or a non-empty list of valid single key paths).
@@ -884,12 +995,10 @@ impl IdbCursorDirection {
 }
 
 /// Schema snapshot for one index (Chromium's `blink::IndexedDBIndexMetadata`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdbIndexMetadata {
     pub id: i64,
-    #[wire_len(legacy_unbounded)]
     pub name: IdbString,
-    #[wire_len(legacy_unbounded)]
     pub key_path: IdbKeyPath,
     pub unique: bool,
     pub multi_entry: bool,
@@ -897,35 +1006,29 @@ pub struct IdbIndexMetadata {
 
 /// Schema snapshot for one object store (Chromium's
 /// `blink::IndexedDBObjectStoreMetadata`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdbObjectStoreMetadata {
     pub id: i64,
-    #[wire_len(legacy_unbounded)]
     pub name: IdbString,
-    #[wire_len(legacy_unbounded)]
     pub key_path: Option<IdbKeyPath>,
     pub auto_increment: bool,
-    #[wire_len(legacy_unbounded)]
     pub indexes: Vec<IdbIndexMetadata>,
 }
 
 /// Schema snapshot for one open database (Chromium's
 /// `blink::IndexedDBDatabaseMetadata`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdbDatabaseMetadata {
-    #[wire_len(legacy_unbounded)]
     pub name: IdbString,
     pub version: u64,
     pub next_store_id: i64,
     pub next_index_id: i64,
-    #[wire_len(legacy_unbounded)]
     pub object_stores: Vec<IdbObjectStoreMetadata>,
 }
 
 /// Entry returned by `IDBFactory.databases()` (WebIDL `IDBDatabaseInfo`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdbDatabaseInfo {
-    #[wire_len(legacy_unbounded)]
     pub name: IdbString,
     pub version: u64,
 }
@@ -980,10 +1083,25 @@ pub enum IdbWireError {
     Syntax,
     TransactionInactive,
     PayloadTooLarge,
-    Unknown(#[wire_len(legacy_unbounded)] String),
+    Unknown(BoundedIdbErrorMessage),
 }
 
 impl IdbWireError {
+    /// Builds an [`Self::Unknown`] error, capping `message` at
+    /// [`MAX_IDB_ERROR_MESSAGE_BYTES`] UTF-8 bytes without splitting a scalar
+    /// value.
+    #[must_use]
+    pub fn unknown(message: impl AsRef<str>) -> Self {
+        let capped = truncate_utf8_bytes(message.as_ref(), MAX_IDB_ERROR_MESSAGE_BYTES);
+        Self::Unknown(BoundedIdbErrorMessage::try_new(capped).unwrap_or_default())
+    }
+
+    /// Builds an [`Self::Unknown`] error with an empty diagnostic string.
+    #[must_use]
+    pub const fn unknown_empty() -> Self {
+        Self::Unknown(BoundedString::new())
+    }
+
     /// Returns the WebIDL `DOMException` name for this error.
     #[must_use]
     pub const fn dom_name(&self) -> &'static str {
@@ -1028,23 +1146,18 @@ impl IdbWireError {
 
 /// Opaque serialized IndexedDB value paired with its out-of-band `Blob`/`File`
 /// wire side table (`blobs[i]` matches `BLOB_INDEX_TAG` index `i`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdbWireValue {
-    #[wire_len(legacy_unbounded)]
     pub value: BigBuffer,
-    #[wire_len(legacy_unbounded)]
     pub blobs: Vec<crate::blob::SerializedBlob>,
 }
 
 /// Encoded primary key paired with an opaque serialized record value for
 /// read-time key injection on `autoIncrement` stores with an inline `keyPath`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdbWireRecord {
-    #[wire_len(legacy_unbounded)]
     pub key: EncodedIdbKey,
-    #[wire_len(legacy_unbounded)]
     pub value: BigBuffer,
-    #[wire_len(legacy_unbounded)]
     pub blobs: Vec<crate::blob::SerializedBlob>,
 }
 
@@ -1056,11 +1169,11 @@ pub struct IdbWireRecord {
 /// keys) so the browser resolves and encodes them atomically once SQLite
 /// generates the numeric primary key. Validation, resolution, and `Drop` all
 /// run iteratively.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IdbWireIndexKey {
-    Exact(#[wire_len(legacy_unbounded)] EncodedIdbKey),
+    Exact(EncodedIdbKey),
     GeneratedPrimaryKey,
-    Array(#[wire_len(legacy_unbounded)] Vec<IdbWireIndexKey>),
+    Array(Vec<IdbWireIndexKey>),
 }
 
 impl IdbWireIndexKey {
@@ -1208,27 +1321,23 @@ impl Drop for IdbWireIndexKey {
 }
 
 /// Extracted index keys targeting one index during `put` / `add`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdbWireIndexKeys {
     pub index_id: i64,
-    #[wire_len(legacy_unbounded)]
     pub keys: Vec<IdbWireIndexKey>,
 }
 
 /// Already-resolved index keys targeting one index during `IDBCursor.update`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdbWireResolvedIndexKeys {
     pub index_id: i64,
-    #[wire_len(legacy_unbounded)]
     pub keys: Vec<EncodedIdbKey>,
 }
 
 /// Extracted index keys for one existing record during async index backfill.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdbWireIndexBackfillEntry {
-    #[wire_len(legacy_unbounded)]
     pub primary_key: EncodedIdbKey,
-    #[wire_len(legacy_unbounded)]
     pub keys: Vec<EncodedIdbKey>,
 }
 
@@ -1240,27 +1349,21 @@ pub enum IdbWireQuerySource {
 }
 
 /// Cursor record returned by `OpenCursor`, `CursorAdvance`, or `CursorContinue`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdbWireCursorEntry {
-    #[wire_len(legacy_unbounded)]
     pub key: EncodedIdbKey,
-    #[wire_len(legacy_unbounded)]
     pub primary_key: EncodedIdbKey,
-    #[wire_len(legacy_unbounded)]
     pub value: Option<BigBuffer>,
-    #[wire_len(legacy_unbounded)]
     pub blobs: Vec<crate::blob::SerializedBlob>,
 }
 
 /// Single object-store, index, or cursor operation sent over
 /// [`IdbHostRequest::SubmitOp`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IdbWireOp {
     CreateObjectStore {
         store_id: i64,
-        #[wire_len(legacy_unbounded)]
         name: IdbString,
-        #[wire_len(legacy_unbounded)]
         key_path: Option<IdbKeyPath>,
         auto_increment: bool,
     },
@@ -1269,15 +1372,12 @@ pub enum IdbWireOp {
     },
     RenameObjectStore {
         store_id: i64,
-        #[wire_len(legacy_unbounded)]
         new_name: IdbString,
     },
     CreateIndex {
         store_id: i64,
         index_id: i64,
-        #[wire_len(legacy_unbounded)]
         name: IdbString,
-        #[wire_len(legacy_unbounded)]
         key_path: IdbKeyPath,
         unique: bool,
         multi_entry: bool,
@@ -1285,7 +1385,6 @@ pub enum IdbWireOp {
     PopulateIndex {
         store_id: i64,
         index_id: i64,
-        #[wire_len(legacy_unbounded)]
         entries: Vec<IdbWireIndexBackfillEntry>,
     },
     DeleteIndex {
@@ -1295,24 +1394,18 @@ pub enum IdbWireOp {
     RenameIndex {
         store_id: i64,
         index_id: i64,
-        #[wire_len(legacy_unbounded)]
         new_name: IdbString,
     },
     Put {
         store_id: i64,
-        #[wire_len(legacy_unbounded)]
         key: Option<EncodedIdbKey>,
-        #[wire_len(legacy_unbounded)]
         value: BigBuffer,
-        #[wire_len(legacy_unbounded)]
         blobs: Vec<crate::blob::SerializedBlob>,
-        #[wire_len(legacy_unbounded)]
         index_keys: Vec<IdbWireIndexKeys>,
         no_overwrite: bool,
     },
     Delete {
         store_id: i64,
-        #[wire_len(legacy_unbounded)]
         range: IdbKeyRange,
     },
     Clear {
@@ -1320,29 +1413,24 @@ pub enum IdbWireOp {
     },
     Get {
         source: IdbWireQuerySource,
-        #[wire_len(legacy_unbounded)]
         range: IdbKeyRange,
     },
     GetKey {
         source: IdbWireQuerySource,
-        #[wire_len(legacy_unbounded)]
         range: IdbKeyRange,
     },
     GetAll {
         source: IdbWireQuerySource,
-        #[wire_len(legacy_unbounded)]
         range: IdbKeyRange,
         count: Option<u32>,
     },
     GetAllKeys {
         source: IdbWireQuerySource,
-        #[wire_len(legacy_unbounded)]
         range: IdbKeyRange,
         count: Option<u32>,
     },
     Count {
         source: IdbWireQuerySource,
-        #[wire_len(legacy_unbounded)]
         range: IdbKeyRange,
     },
     ScanStoreRecords {
@@ -1351,7 +1439,6 @@ pub enum IdbWireOp {
     OpenCursor {
         cursor_id: u64,
         source: IdbWireQuerySource,
-        #[wire_len(legacy_unbounded)]
         range: IdbKeyRange,
         direction: IdbCursorDirection,
         key_only: bool,
@@ -1362,18 +1449,13 @@ pub enum IdbWireOp {
     },
     CursorContinue {
         cursor_id: u64,
-        #[wire_len(legacy_unbounded)]
         key: Option<EncodedIdbKey>,
-        #[wire_len(legacy_unbounded)]
         primary_key: Option<EncodedIdbKey>,
     },
     CursorUpdate {
         cursor_id: u64,
-        #[wire_len(legacy_unbounded)]
         value: BigBuffer,
-        #[wire_len(legacy_unbounded)]
         blobs: Vec<crate::blob::SerializedBlob>,
-        #[wire_len(legacy_unbounded)]
         index_keys: Vec<IdbWireResolvedIndexKeys>,
     },
     CursorDelete {
@@ -1382,18 +1464,18 @@ pub enum IdbWireOp {
 }
 
 /// Successful payload returned inside [`IdbClientEvent::OpResult`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IdbWireOpResult {
     Unit,
-    Key(#[wire_len(legacy_unbounded)] EncodedIdbKey),
-    OptionalValue(#[wire_len(legacy_unbounded)] Option<IdbWireValue>),
-    OptionalRecord(#[wire_len(legacy_unbounded)] Option<IdbWireRecord>),
-    OptionalKey(#[wire_len(legacy_unbounded)] Option<EncodedIdbKey>),
-    Values(#[wire_len(legacy_unbounded)] Vec<IdbWireValue>),
-    Records(#[wire_len(legacy_unbounded)] Vec<IdbWireRecord>),
-    Keys(#[wire_len(legacy_unbounded)] Vec<EncodedIdbKey>),
+    Key(EncodedIdbKey),
+    OptionalValue(Option<IdbWireValue>),
+    OptionalRecord(Option<IdbWireRecord>),
+    OptionalKey(Option<EncodedIdbKey>),
+    Values(Vec<IdbWireValue>),
+    Records(Vec<IdbWireRecord>),
+    Keys(Vec<EncodedIdbKey>),
     Count(u64),
-    Cursor(#[wire_len(legacy_unbounded)] Option<IdbWireCursorEntry>),
+    Cursor(Option<IdbWireCursorEntry>),
 }
 
 /// Renderer-to-browser IndexedDB request forwarded by `IoThreadHost` directly
@@ -1408,21 +1490,19 @@ pub enum IdbHostRequest {
     Databases { source: IdbSource, request_id: u64 },
     /// `Blocked`, `UpgradeNeeded` and its `versionchange` transaction's end
     /// are parts of the answer.
-    /// @boundary size=legacy-unbounded; reply=IdbClientEvent::OpenSuccess/OpenError; retain=idb-conn; auth=loader-origin
+    /// @boundary size=bounded(192KiB); reply=IdbClientEvent::OpenSuccess/OpenError; retain=idb-conn; auth=loader-origin
     Open {
         source: IdbSource,
         request_id: u64,
-        #[wire_len(legacy_unbounded)]
-        name: IdbString,
+        name: BoundedIdbName,
         version: Option<u64>,
     },
     /// `Blocked` is a part of the answer.
-    /// @boundary size=legacy-unbounded; reply=IdbClientEvent::DeleteSuccess/DeleteError; auth=loader-origin
+    /// @boundary size=bounded(192KiB); reply=IdbClientEvent::DeleteSuccess/DeleteError; auth=loader-origin
     DeleteDatabase {
         source: IdbSource,
         request_id: u64,
-        #[wire_len(legacy_unbounded)]
-        name: IdbString,
+        name: BoundedIdbName,
     },
     /// @boundary size=fixed; reply=for IdbClientEvent::VersionChange; auth=loader-origin
     AckVersionChange {
@@ -1435,35 +1515,32 @@ pub enum IdbHostRequest {
         connection_id: u64,
     },
     /// Its end answers it.
-    /// @boundary size=legacy-unbounded; reply=IdbClientEvent::TransactionComplete/TransactionAbort; retain=idb-tx; auth=loader-origin
+    /// @boundary size=bounded(1MiB); reply=IdbClientEvent::TransactionComplete/TransactionAbort; retain=idb-tx; auth=loader-origin
     BeginTransaction {
         source: IdbSource,
         connection_id: u64,
         transaction_id: u64,
         mode: IdbTransactionMode,
-        #[wire_len(legacy_unbounded)]
-        scope: Vec<i64>,
+        scope: BoundedIdbScope,
     },
     /// Answered by its transaction's abort if that comes first. A
     /// `PopulateIndex` numbered 0 is the renderer's own step, which it
     /// doesn't wait on.
-    /// @boundary size=legacy-unbounded; reply=IdbClientEvent::OpResult; retain=idb-tx; auth=loader-origin
+    /// @boundary size=bounded(68MiB); reply=IdbClientEvent::OpResult; retain=idb-tx; auth=loader-origin
     SubmitOp {
         source: IdbSource,
         transaction_id: u64,
         request_id: u64,
-        #[wire_len(legacy_unbounded)]
-        op: IdbWireOp,
+        op: BoundedIdbOp,
     },
     CommitTransaction {
         source: IdbSource,
         transaction_id: u64,
     },
-    /// @boundary size=legacy-unbounded; auth=loader-origin
+    /// @boundary size=bounded(512B); auth=loader-origin
     AbortTransaction {
         source: IdbSource,
         transaction_id: u64,
-        #[wire_len(legacy_unbounded)]
         error: IdbWireError,
     },
     /// Unregisters one unloaded document scope and aborts its active handles.
@@ -1474,11 +1551,10 @@ pub enum IdbHostRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 #[wire_len(check_message_limit)]
 pub enum IdbClientEvent {
-    /// @boundary size=legacy-unbounded; reply=for IdbHostRequest::Databases; auth=browser->renderer
+    /// @boundary size=bounded(4MiB); reply=for IdbHostRequest::Databases; auth=browser->renderer
     DatabasesResult {
         request_id: u64,
-        #[wire_len(legacy_unbounded)]
-        result: Result<Vec<IdbDatabaseInfo>, IdbWireError>,
+        result: Result<BoundedIdbDatabases, IdbWireError>,
     },
     /// @boundary size=fixed; reply=IdbHostRequest::AckVersionChange; auth=browser->renderer
     VersionChange {
@@ -1498,27 +1574,24 @@ pub enum IdbClientEvent {
         old_version: u64,
         new_version: Option<u64>,
     },
-    /// @boundary size=legacy-unbounded; reply=for IdbHostRequest::Open; auth=browser->renderer
+    /// @boundary size=bounded(4MiB); reply=for IdbHostRequest::Open; auth=browser->renderer
     UpgradeNeeded {
         request_id: u64,
         connection_id: u64,
         transaction_id: u64,
         old_version: u64,
         new_version: u64,
-        #[wire_len(legacy_unbounded)]
-        metadata: IdbDatabaseMetadata,
+        metadata: BoundedIdbMetadata,
     },
-    /// @boundary size=legacy-unbounded; reply=for IdbHostRequest::Open; auth=browser->renderer
+    /// @boundary size=bounded(4MiB); reply=for IdbHostRequest::Open; auth=browser->renderer
     OpenSuccess {
         request_id: u64,
         connection_id: u64,
-        #[wire_len(legacy_unbounded)]
-        metadata: IdbDatabaseMetadata,
+        metadata: BoundedIdbMetadata,
     },
-    /// @boundary size=legacy-unbounded; reply=for IdbHostRequest::Open; auth=browser->renderer
+    /// @boundary size=bounded(512B); reply=for IdbHostRequest::Open; auth=browser->renderer
     OpenError {
         request_id: u64,
-        #[wire_len(legacy_unbounded)]
         error: IdbWireError,
     },
     /// @boundary size=fixed; reply=for IdbHostRequest::DeleteDatabase; auth=browser->renderer
@@ -1526,27 +1599,24 @@ pub enum IdbClientEvent {
         request_id: u64,
         old_version: u64,
     },
-    /// @boundary size=legacy-unbounded; reply=for IdbHostRequest::DeleteDatabase; auth=browser->renderer
+    /// @boundary size=bounded(512B); reply=for IdbHostRequest::DeleteDatabase; auth=browser->renderer
     DeleteError {
         request_id: u64,
-        #[wire_len(legacy_unbounded)]
         error: IdbWireError,
     },
-    /// @boundary size=legacy-unbounded; reply=for IdbHostRequest::SubmitOp; auth=browser->renderer
+    /// @boundary size=bounded(68MiB); reply=for IdbHostRequest::SubmitOp; auth=browser->renderer
     OpResult {
         transaction_id: u64,
         request_id: u64,
-        #[wire_len(legacy_unbounded)]
-        result: Result<IdbWireOpResult, IdbWireError>,
+        result: Result<BoundedIdbOpResult, IdbWireError>,
     },
     /// @boundary size=fixed; reply=for IdbHostRequest::BeginTransaction; auth=browser->renderer
     TransactionComplete {
         transaction_id: u64,
     },
-    /// @boundary size=legacy-unbounded; reply=for IdbHostRequest::BeginTransaction; auth=browser->renderer
+    /// @boundary size=bounded(512B); reply=for IdbHostRequest::BeginTransaction; auth=browser->renderer
     TransactionAbort {
         transaction_id: u64,
-        #[wire_len(legacy_unbounded)]
         error: IdbWireError,
     },
     ConnectionClosed {

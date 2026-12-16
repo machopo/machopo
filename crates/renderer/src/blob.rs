@@ -205,48 +205,94 @@ pub(crate) fn adopt_history_state(
         })
 }
 
-/// Encodes `blobs` onto an outbound IndexedDB `Put` or `CursorUpdate` request,
-/// returning keep-alive [`RemoteBlob`] guards that the caller must drop only
-/// after enqueueing the message on the ordered browser channel.
+/// Attaches `blobs` onto an outbound IndexedDB `Put` or `CursorUpdate` op and
+/// encodes [`protocol::indexed_db::BoundedIdbOp`] once right before sending
+/// over IPC, returning keep-alive [`RemoteBlob`] guards that the caller must
+/// drop only after enqueueing the message on the ordered browser channel.
 ///
-/// When limits are exceeded (`to_serialized_blobs` returns `None`), attaches a
-/// single [`BlobDataWire::Broken`] entry so `IndexedDbHost` fails the operation
-/// cleanly with `UnknownError` instead of dropping the message and stalling the
-/// transaction.
-pub(crate) fn encode_idb_request_blobs(
-    request: &mut protocol::indexed_db::IdbHostRequest,
-    blobs: &[BlobData],
-) -> Vec<RemoteBlob> {
-    if blobs.is_empty() {
-        return Vec::new();
-    }
-    let wire_slot = match request {
-        protocol::indexed_db::IdbHostRequest::SubmitOp {
-            op:
-                protocol::indexed_db::IdbWireOp::Put { blobs, .. }
-                | protocol::indexed_db::IdbWireOp::CursorUpdate { blobs, .. },
-            ..
-        } => blobs,
-        _ => return Vec::new(),
-    };
-    match to_serialized_blobs(blobs) {
-        Some((encoded, guards)) => {
-            *wire_slot = encoded;
-            guards
-        }
-        None => {
-            *wire_slot = vec![SerializedBlob {
-                size: 0,
-                content_type: String::new(),
-                file: None,
-                data: BlobDataWire::Broken,
-            }];
-            Vec::new()
+/// When blob limits are exceeded (`to_serialized_blobs` returns `None`),
+/// attaches a single [`BlobDataWire::Broken`] entry so `IndexedDbHost` fails
+/// the operation cleanly with `UnknownError` instead of dropping the message
+/// and stalling the transaction. If the encoded `IdbWireOp` itself exceeds
+/// `MAX_IDB_OP_WIRE_BYTES`, drops the guards and returns `Err(IdbNotSent)` so
+/// the caller fails the request locally (and aborts the transaction for
+/// request-less internal steps) without hitting a channel limit.
+pub(crate) fn pack_idb_host_request(
+    request: dom_api::OutboundIdbRequest,
+) -> (
+    Result<protocol::indexed_db::IdbHostRequest, IdbNotSent>,
+    Vec<RemoteBlob>,
+) {
+    use protocol::indexed_db::{BoundedIdbOp, IdbHostRequest, IdbWireOp};
+
+    match request {
+        dom_api::OutboundIdbRequest::Ready(wire) => (Ok(wire), Vec::new()),
+        dom_api::OutboundIdbRequest::SubmitOp {
+            source,
+            transaction_id,
+            request_id,
+            mut op,
+            blobs,
+        } => {
+            let guards = if blobs.is_empty() {
+                Vec::new()
+            } else if let IdbWireOp::Put {
+                blobs: wire_slot, ..
+            }
+            | IdbWireOp::CursorUpdate {
+                blobs: wire_slot, ..
+            } = &mut op
+            {
+                match to_serialized_blobs(&blobs) {
+                    Some((encoded, guards)) => {
+                        *wire_slot = encoded;
+                        guards
+                    }
+                    None => {
+                        *wire_slot = vec![SerializedBlob {
+                            size: 0,
+                            content_type: String::new(),
+                            file: None,
+                            data: BlobDataWire::Broken,
+                        }];
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            match BoundedIdbOp::try_encode(&op) {
+                Ok(bounded_op) => (
+                    Ok(IdbHostRequest::SubmitOp {
+                        source,
+                        transaction_id,
+                        request_id,
+                        op: bounded_op,
+                    }),
+                    guards,
+                ),
+                Err(_) => {
+                    drop(guards);
+                    let failed = if request_id == 0 {
+                        IdbNotSent {
+                            id: transaction_id,
+                            abort: Some((source, transaction_id)),
+                        }
+                    } else {
+                        IdbNotSent {
+                            id: request_id,
+                            abort: None,
+                        }
+                    };
+                    (Err(failed), Vec::new())
+                }
+            }
         }
     }
 }
 
 /// What fails if an IndexedDB request isn't sent ([`idb_not_sent`]).
+#[derive(Debug)]
 pub(crate) struct IdbNotSent {
     /// The request numbered so: the request, or the transaction a step of
     /// its own (a backfill, its commit or abort) is of.
@@ -263,7 +309,7 @@ impl IdbNotSent {
         Some(protocol::indexed_db::IdbHostRequest::AbortTransaction {
             source,
             transaction_id,
-            error: protocol::indexed_db::IdbWireError::Unknown(String::new()),
+            error: protocol::indexed_db::IdbWireError::unknown_empty(),
         })
     }
 }
@@ -319,79 +365,99 @@ impl dom_api::IdbEventAnswer for VersionChangeAnswer {
 /// it goes.
 pub(crate) fn adopt_idb_client_event(
     transport: Option<&Arc<RendererBlobTransport>>,
-    mut event: protocol::indexed_db::IdbClientEvent,
+    event: protocol::indexed_db::IdbClientEvent,
 ) -> dom_api::AdoptedIdbEvent {
-    let answer = match (&event, transport) {
-        (
-            protocol::indexed_db::IdbClientEvent::VersionChange {
-                browser_request_id, ..
-            },
-            Some(transport),
-        ) => Some(Box::new(VersionChangeAnswer(Responder::new(
-            transport.to_browser.clone(),
-            *browser_request_id,
-            RequestOwner::IndexedDb,
-        ))) as Box<dyn dom_api::IdbEventAnswer>),
-        _ => None,
-    };
-    let mut record_blobs = Vec::new();
-    if let protocol::indexed_db::IdbClientEvent::OpResult {
-        result: Ok(op_result),
-        ..
-    } = &mut event
-    {
-        use protocol::indexed_db::IdbWireOpResult;
-        match op_result {
-            IdbWireOpResult::OptionalValue(Some(entry)) => {
-                record_blobs.push(from_serialized_blobs(
-                    transport,
-                    std::mem::take(&mut entry.blobs),
-                ));
-            }
-            IdbWireOpResult::OptionalRecord(Some(record)) => {
-                record_blobs.push(from_serialized_blobs(
-                    transport,
-                    std::mem::take(&mut record.blobs),
-                ));
-            }
-            IdbWireOpResult::Values(entries) => {
-                record_blobs.reserve(entries.len());
-                for entry in entries {
-                    record_blobs.push(from_serialized_blobs(
-                        transport,
-                        std::mem::take(&mut entry.blobs),
-                    ));
+    use protocol::indexed_db::{IdbClientEvent, IdbWireError, IdbWireOpResult};
+
+    match event {
+        IdbClientEvent::OpResult {
+            transaction_id,
+            request_id,
+            result,
+        } => {
+            let mut record_blobs = Vec::new();
+            let mut decoded = result.and_then(|wire| {
+                wire.decode()
+                    .map_err(|_| IdbWireError::unknown("corrupt IndexedDB result"))
+            });
+            if let Ok(op_result) = &mut decoded {
+                match op_result {
+                    IdbWireOpResult::OptionalValue(Some(entry)) => {
+                        record_blobs.push(from_serialized_blobs(
+                            transport,
+                            std::mem::take(&mut entry.blobs),
+                        ));
+                    }
+                    IdbWireOpResult::OptionalRecord(Some(record)) => {
+                        record_blobs.push(from_serialized_blobs(
+                            transport,
+                            std::mem::take(&mut record.blobs),
+                        ));
+                    }
+                    IdbWireOpResult::Values(entries) => {
+                        record_blobs.reserve(entries.len());
+                        for entry in entries {
+                            record_blobs.push(from_serialized_blobs(
+                                transport,
+                                std::mem::take(&mut entry.blobs),
+                            ));
+                        }
+                    }
+                    IdbWireOpResult::Records(records) => {
+                        record_blobs.reserve(records.len());
+                        for record in records {
+                            record_blobs.push(from_serialized_blobs(
+                                transport,
+                                std::mem::take(&mut record.blobs),
+                            ));
+                        }
+                    }
+                    IdbWireOpResult::Cursor(Some(cursor)) => {
+                        record_blobs.push(from_serialized_blobs(
+                            transport,
+                            std::mem::take(&mut cursor.blobs),
+                        ));
+                    }
+                    IdbWireOpResult::Unit
+                    | IdbWireOpResult::Key(_)
+                    | IdbWireOpResult::OptionalValue(None)
+                    | IdbWireOpResult::OptionalRecord(None)
+                    | IdbWireOpResult::OptionalKey(_)
+                    | IdbWireOpResult::Keys(_)
+                    | IdbWireOpResult::Count(_)
+                    | IdbWireOpResult::Cursor(None) => {}
                 }
             }
-            IdbWireOpResult::Records(records) => {
-                record_blobs.reserve(records.len());
-                for record in records {
-                    record_blobs.push(from_serialized_blobs(
-                        transport,
-                        std::mem::take(&mut record.blobs),
-                    ));
-                }
+            dom_api::AdoptedIdbEvent {
+                event: dom_api::AdoptedIdbEventKind::OpResult {
+                    transaction_id,
+                    request_id,
+                    result: decoded,
+                },
+                record_blobs,
+                answer: None,
             }
-            IdbWireOpResult::Cursor(Some(cursor)) => {
-                record_blobs.push(from_serialized_blobs(
-                    transport,
-                    std::mem::take(&mut cursor.blobs),
-                ));
-            }
-            IdbWireOpResult::Unit
-            | IdbWireOpResult::Key(_)
-            | IdbWireOpResult::OptionalValue(None)
-            | IdbWireOpResult::OptionalRecord(None)
-            | IdbWireOpResult::OptionalKey(_)
-            | IdbWireOpResult::Keys(_)
-            | IdbWireOpResult::Count(_)
-            | IdbWireOpResult::Cursor(None) => {}
         }
-    }
-    dom_api::AdoptedIdbEvent {
-        event,
-        record_blobs,
-        answer,
+        other => {
+            let answer = match (&other, transport) {
+                (
+                    IdbClientEvent::VersionChange {
+                        browser_request_id, ..
+                    },
+                    Some(transport),
+                ) => Some(Box::new(VersionChangeAnswer(Responder::new(
+                    transport.to_browser.clone(),
+                    *browser_request_id,
+                    RequestOwner::IndexedDb,
+                ))) as Box<dyn dom_api::IdbEventAnswer>),
+                _ => None,
+            };
+            dom_api::AdoptedIdbEvent {
+                event: dom_api::AdoptedIdbEventKind::Wire(other),
+                record_blobs: Vec::new(),
+                answer,
+            }
+        }
     }
 }
 
@@ -1470,12 +1536,13 @@ mod tests {
             source,
             transaction_id: 9,
             request_id,
-            op: IdbWireOp::Clear { store_id: 1 },
+            op: protocol::indexed_db::BoundedIdbOp::try_encode(&IdbWireOp::Clear { store_id: 1 })
+                .unwrap(),
         };
         let aborts_9 = Some(IdbHostRequest::AbortTransaction {
             source,
             transaction_id: 9,
-            error: IdbWireError::Unknown(String::new()),
+            error: IdbWireError::unknown_empty(),
         });
         let cases = [
             (
@@ -1489,7 +1556,10 @@ mod tests {
                 IdbHostRequest::Open {
                     source,
                     request_id: 2,
-                    name: protocol::indexed_db::IdbString::from_utf8("db"),
+                    name: protocol::indexed_db::BoundedIdbName::try_new(
+                        protocol::indexed_db::IdbString::from_utf8("db").0,
+                    )
+                    .unwrap(),
                     version: None,
                 },
                 Some((2, None)),
@@ -1498,7 +1568,10 @@ mod tests {
                 IdbHostRequest::DeleteDatabase {
                     source,
                     request_id: 3,
-                    name: protocol::indexed_db::IdbString::from_utf8("db"),
+                    name: protocol::indexed_db::BoundedIdbName::try_new(
+                        protocol::indexed_db::IdbString::from_utf8("db").0,
+                    )
+                    .unwrap(),
                 },
                 Some((3, None)),
             ),
@@ -1519,7 +1592,7 @@ mod tests {
                     connection_id: 1,
                     transaction_id: 9,
                     mode: protocol::indexed_db::IdbTransactionMode::ReadOnly,
-                    scope: vec![1],
+                    scope: protocol::indexed_db::BoundedIdbScope::try_new(vec![1]).unwrap(),
                 },
                 Some((9, None)),
             ),
@@ -2006,8 +2079,8 @@ mod tests {
     #[test]
     fn encode_and_adopt_idb_request_and_event_blobs() {
         use protocol::indexed_db::{
-            IdbClientEvent, IdbHostRequest, IdbKey, IdbSource, IdbWireCursorEntry, IdbWireOp,
-            IdbWireOpResult, IdbWireRecord, IdbWireValue,
+            BoundedIdbOpResult, IdbClientEvent, IdbHostRequest, IdbKey, IdbSource,
+            IdbWireCursorEntry, IdbWireOp, IdbWireOpResult, IdbWireRecord, IdbWireValue,
         };
 
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -2018,7 +2091,7 @@ mod tests {
         let remote_blob =
             BlobData::from_remote_range(remote.clone(), 1..4, "application/bin".to_owned());
 
-        let mut req = IdbHostRequest::SubmitOp {
+        let make_put = |blobs: Vec<BlobData>| dom_api::OutboundIdbRequest::SubmitOp {
             source: IdbSource::Document {
                 loader: 1,
                 scope_id: 1,
@@ -2033,16 +2106,16 @@ mod tests {
                 index_keys: Vec::new(),
                 no_overwrite: false,
             },
+            blobs,
         };
-        let guards = encode_idb_request_blobs(&mut req, &[inline_blob, remote_blob]);
+        let (packed, guards) = pack_idb_host_request(make_put(vec![inline_blob, remote_blob]));
+        let req = packed.unwrap();
         assert_eq!(guards.len(), 1);
         drop(remote);
         // Guard still pins Host(11) until the caller drops it after send.
         assert!(rx.try_recv().is_err());
-        if let IdbHostRequest::SubmitOp {
-            op: IdbWireOp::Put { blobs, .. },
-            ..
-        } = &req
+        if let IdbHostRequest::SubmitOp { op, .. } = &req
+            && let IdbWireOp::Put { blobs, .. } = op.decode().unwrap()
         {
             assert_eq!(blobs.len(), 2);
             assert!(matches!(&blobs[0].data, BlobDataWire::Data(b) if b.as_ref() == b"abc"));
@@ -2070,12 +2143,11 @@ mod tests {
         let too_many: Vec<BlobData> = (0..=MAX_BLOB_ITEMS)
             .map(|_| BlobData::new(Vec::new(), String::new()))
             .collect();
-        let overflow_guards = encode_idb_request_blobs(&mut req, &too_many);
+        let (overflow_packed, overflow_guards) = pack_idb_host_request(make_put(too_many));
+        let overflow_req = overflow_packed.unwrap();
         assert!(overflow_guards.is_empty());
-        if let IdbHostRequest::SubmitOp {
-            op: IdbWireOp::Put { blobs, .. },
-            ..
-        } = &req
+        if let IdbHostRequest::SubmitOp { op, .. } = &overflow_req
+            && let IdbWireOp::Put { blobs, .. } = op.decode().unwrap()
         {
             assert_eq!(blobs.len(), 1);
             assert_eq!(blobs[0].data, BlobDataWire::Broken);
@@ -2096,46 +2168,69 @@ mod tests {
             IdbClientEvent::OpResult {
                 transaction_id: 1,
                 request_id: 1,
-                result: Ok(IdbWireOpResult::OptionalValue(Some(IdbWireValue {
-                    value: BigBuffer::default(),
-                    blobs: vec![host_entry(21)],
-                }))),
+                result: Ok(
+                    BoundedIdbOpResult::try_encode(&IdbWireOpResult::OptionalValue(Some(
+                        IdbWireValue {
+                            value: BigBuffer::default(),
+                            blobs: vec![host_entry(21)],
+                        },
+                    )))
+                    .unwrap(),
+                ),
             },
             IdbClientEvent::OpResult {
                 transaction_id: 1,
                 request_id: 2,
-                result: Ok(IdbWireOpResult::OptionalRecord(Some(IdbWireRecord {
-                    key: key.clone(),
-                    value: BigBuffer::default(),
-                    blobs: vec![host_entry(22)],
-                }))),
+                result: Ok(
+                    BoundedIdbOpResult::try_encode(&IdbWireOpResult::OptionalRecord(Some(
+                        IdbWireRecord {
+                            key: key.clone(),
+                            value: BigBuffer::default(),
+                            blobs: vec![host_entry(22)],
+                        },
+                    )))
+                    .unwrap(),
+                ),
             },
             IdbClientEvent::OpResult {
                 transaction_id: 1,
                 request_id: 3,
-                result: Ok(IdbWireOpResult::Values(vec![IdbWireValue {
-                    value: BigBuffer::default(),
-                    blobs: vec![host_entry(23)],
-                }])),
+                result: Ok(
+                    BoundedIdbOpResult::try_encode(&IdbWireOpResult::Values(vec![IdbWireValue {
+                        value: BigBuffer::default(),
+                        blobs: vec![host_entry(23)],
+                    }]))
+                    .unwrap(),
+                ),
             },
             IdbClientEvent::OpResult {
                 transaction_id: 1,
                 request_id: 4,
-                result: Ok(IdbWireOpResult::Records(vec![IdbWireRecord {
-                    key: key.clone(),
-                    value: BigBuffer::default(),
-                    blobs: vec![host_entry(24)],
-                }])),
+                result: Ok(
+                    BoundedIdbOpResult::try_encode(&IdbWireOpResult::Records(vec![
+                        IdbWireRecord {
+                            key: key.clone(),
+                            value: BigBuffer::default(),
+                            blobs: vec![host_entry(24)],
+                        },
+                    ]))
+                    .unwrap(),
+                ),
             },
             IdbClientEvent::OpResult {
                 transaction_id: 1,
                 request_id: 5,
-                result: Ok(IdbWireOpResult::Cursor(Some(IdbWireCursorEntry {
-                    key: key.clone(),
-                    primary_key: key,
-                    value: Some(BigBuffer::default()),
-                    blobs: vec![host_entry(25)],
-                }))),
+                result: Ok(
+                    BoundedIdbOpResult::try_encode(&IdbWireOpResult::Cursor(Some(
+                        IdbWireCursorEntry {
+                            key: key.clone(),
+                            primary_key: key,
+                            value: Some(BigBuffer::default()),
+                            blobs: vec![host_entry(25)],
+                        },
+                    )))
+                    .unwrap(),
+                ),
             },
         ];
         for event in events {

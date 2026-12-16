@@ -62,6 +62,7 @@ class ProtocolWireLen(unittest.TestCase):
         legacy_counts=None,
         manual_impls=None,
         no_mwl_allowed=None,
+        bounded_wire_inner=None,
         root_limits=None,
     ) -> list[str]:
         return sanity.protocol_wire_len_problems(
@@ -69,6 +70,7 @@ class ProtocolWireLen(unittest.TestCase):
             legacy_counts={"crates/protocol/src/msg.rs": 1} if legacy_counts is None else legacy_counts,
             manual_impls={} if manual_impls is None else manual_impls,
             no_mwl_allowed={} if no_mwl_allowed is None else no_mwl_allowed,
+            bounded_wire_inner={} if bounded_wire_inner is None else bounded_wire_inner,
             root_limits={"crates/protocol/src/msg.rs": ("RootMsg",)} if root_limits is None else root_limits,
         )
 
@@ -184,6 +186,50 @@ class ProtocolWireLen(unittest.TestCase):
             """,
         )
         self.assertEqual(self.problems(), [])
+
+    def test_bounded_wire_inner_types_registry_accepts_inner_and_rejects_stale_or_root(self) -> None:
+        self.write(
+            "crates/protocol/src/extra.rs",
+            """\
+            #[derive(Debug, Serialize, Deserialize)]
+            pub struct InnerPayload {
+                pub items: Vec<u8>,
+            }
+            """,
+        )
+        self.assertEqual(
+            self.problems(
+                bounded_wire_inner={
+                    "crates/protocol/src/extra.rs": {
+                        "InnerPayload": "carried inside BoundedWire",
+                    }
+                }
+            ),
+            [],
+        )
+        # Stale entry in registry fails.
+        stale = self.problems(
+            bounded_wire_inner={
+                "crates/protocol/src/extra.rs": {
+                    "InnerPayload": "carried inside BoundedWire",
+                    "MissingPayload": "removed",
+                }
+            }
+        )
+        self.assertEqual(len(stale), 1, stale)
+        self.assertIn("MissingPayload", stale[0])
+        # Root message enum cannot be exempted as a BoundedWire inner type.
+        overlap = self.problems(
+            bounded_wire_inner={
+                "crates/protocol/src/msg.rs": {
+                    "RootMsg": "illegal root exemption",
+                },
+                "crates/protocol/src/extra.rs": {
+                    "InnerPayload": "carried inside BoundedWire",
+                },
+            }
+        )
+        self.assertTrue(any("must not be listed in PROTOCOL_BOUNDED_WIRE_INNER_TYPES" in p for p in overlap), overlap)
 
 
 class LetUnderscoreMustUse(unittest.TestCase):

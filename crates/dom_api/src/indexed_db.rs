@@ -15,10 +15,11 @@ use dom::{
 use elise::{Gc, Persistent};
 use protocol::BigBuffer;
 use protocol::indexed_db::{
-    EncodedIdbKey, IdbClientEvent, IdbCursorDirection, IdbDatabaseMetadata, IdbHostRequest,
-    IdbIndexMetadata, IdbKeyPath, IdbKeyRange as WireKeyRange, IdbObjectStoreMetadata, IdbSource,
-    IdbString, IdbTransactionMode, IdbWireError, IdbWireIndexKeys, IdbWireOp, IdbWireOpResult,
-    IdbWireQuerySource, IdbWireResolvedIndexKeys,
+    BoundedIdbName, BoundedIdbOp, BoundedIdbScope, EncodedIdbKey, IdbClientEvent,
+    IdbCursorDirection, IdbDatabaseMetadata, IdbHostRequest, IdbIndexMetadata, IdbKeyPath,
+    IdbKeyRange as WireKeyRange, IdbObjectStoreMetadata, IdbSource, IdbString, IdbTransactionMode,
+    IdbWireError, IdbWireIndexBackfillEntry, IdbWireIndexKeys, IdbWireOp, IdbWireOpResult,
+    IdbWireQuerySource, IdbWireResolvedIndexKeys, MAX_IDB_NAME_UTF16_UNITS, MAX_IPC_PAYLOAD_BYTES,
 };
 
 use crate::event_target;
@@ -29,10 +30,49 @@ use crate::interfaces::{
 use crate::typed::{DomStr, OpFront, ScriptHost};
 use crate::{ApiCx, ApiError};
 
+/// Outbound IndexedDB request handed from `dom_api` to the renderer transport.
+///
+/// `SubmitOp` keeps [`IdbWireOp`] decoded alongside its [`dom::BlobData`] side
+/// table so the renderer attaches `SerializedBlob` handles and encodes
+/// [`BoundedIdbOp`] once right before transmitting over IPC.
+#[derive(Debug)]
+pub enum OutboundIdbRequest {
+    Ready(IdbHostRequest),
+    SubmitOp {
+        source: IdbSource,
+        transaction_id: u64,
+        request_id: u64,
+        op: IdbWireOp,
+        blobs: Vec<dom::BlobData>,
+    },
+}
+
+impl OutboundIdbRequest {
+    /// Converts directly into an [`IdbHostRequest`] without attaching renderer
+    /// blob handles (for unit tests without a blob transport).
+    pub fn into_wire(self) -> Result<IdbHostRequest, protocol::bounded::WireBudgetError> {
+        match self {
+            Self::Ready(request) => Ok(request),
+            Self::SubmitOp {
+                source,
+                transaction_id,
+                request_id,
+                op,
+                blobs: _,
+            } => Ok(IdbHostRequest::SubmitOp {
+                source,
+                transaction_id,
+                request_id,
+                op: BoundedIdbOp::try_encode(&op)?,
+            }),
+        }
+    }
+}
+
 /// Process-level outbound IndexedDB sender registered on a main-thread
 /// [`crate::ScriptEngine`].
 pub trait IndexedDbSink {
-    fn send(&self, request: IdbHostRequest, blobs: Vec<dom::BlobData>);
+    fn send(&self, request: OutboundIdbRequest);
 }
 
 /// Where a thread's IndexedDB requests and transactions take their numbers:
@@ -52,7 +92,7 @@ pub fn request_failure<'gc>(
     context: Gc<'gc, ExecutionContext>,
     id: u64,
 ) -> Option<IdbClientEvent> {
-    let error = || IdbWireError::Unknown(String::new());
+    let error = IdbWireError::unknown_empty;
     if cx.idb_has_databases_promise(context, id) {
         return Some(IdbClientEvent::DatabasesResult {
             request_id: id,
@@ -95,13 +135,28 @@ pub fn request_failure<'gc>(
     })
 }
 
-/// Inbound [`IdbClientEvent`] paired with immediately adopted RAII
+/// Decoded event payload carried by [`AdoptedIdbEvent`].
+///
+/// `OpResult` is decoded once during blob adoption in the renderer so its
+/// `BoundedIdbOpResult` buffer is dropped immediately instead of retaining both
+/// wire and decoded copies in the task queue.
+#[derive(Debug)]
+pub enum AdoptedIdbEventKind {
+    Wire(IdbClientEvent),
+    OpResult {
+        transaction_id: u64,
+        request_id: u64,
+        result: Result<IdbWireOpResult, IdbWireError>,
+    },
+}
+
+/// Inbound IndexedDB event paired with immediately adopted RAII
 /// `dom::BlobData` side tables (one entry per returned record carrying a
 /// value), so dropping the event on any early return releases host grants;
 /// and, for an event the browser waits on, what answers it.
 #[derive(Debug)]
 pub struct AdoptedIdbEvent {
-    pub event: IdbClientEvent,
+    pub event: AdoptedIdbEventKind,
     pub record_blobs: Vec<Vec<dom::BlobData>>,
     pub answer: Option<Box<dyn IdbEventAnswer>>,
 }
@@ -111,7 +166,7 @@ impl AdoptedIdbEvent {
     #[must_use]
     pub fn plain(event: IdbClientEvent) -> Self {
         Self {
-            event,
+            event: AdoptedIdbEventKind::Wire(event),
             record_blobs: Vec::new(),
             answer: None,
         }
@@ -210,6 +265,36 @@ fn dom_error(name: ExceptionName, message: impl Into<String>) -> ApiError {
     })
 }
 
+fn quota_exceeded_error() -> ApiError {
+    dom_error(
+        ExceptionName::QuotaExceeded,
+        "The serialized IndexedDB payload exceeds the size limit.",
+    )
+}
+
+fn validate_backfill_entries(entries: &[IdbWireIndexBackfillEntry]) -> bool {
+    let mut total_bytes = 0_usize;
+    for entry in entries {
+        let Some(next) = total_bytes.checked_add(entry.primary_key.as_bytes().len().max(1)) else {
+            return false;
+        };
+        if next > MAX_IPC_PAYLOAD_BYTES {
+            return false;
+        }
+        total_bytes = next;
+        for key in &entry.keys {
+            let Some(next) = total_bytes.checked_add(key.as_bytes().len().max(1)) else {
+                return false;
+            };
+            if next > MAX_IPC_PAYLOAD_BYTES {
+                return false;
+            }
+            total_bytes = next;
+        }
+    }
+    true
+}
+
 fn to_webidl_u64(value: f64) -> u64 {
     if !value.is_finite() || value == 0.0 {
         return 0;
@@ -294,18 +379,34 @@ fn source_from_op_ids<O: OpFront>(op: &mut O, scope_id: u64, loader: u64) -> Opt
 }
 
 fn send_from_op<O: OpFront>(op: &mut O, request: IdbHostRequest) {
-    send_from_op_with_blobs(op, request, Vec::new());
+    send_outbound_from_op(op, OutboundIdbRequest::Ready(request));
 }
 
-fn send_from_op_with_blobs<O: OpFront>(
+fn send_submit_op_from_op<O: OpFront>(
     op: &mut O,
-    request: IdbHostRequest,
+    source: IdbSource,
+    transaction_id: u64,
+    request_id: u64,
+    wire_op: IdbWireOp,
     blobs: Vec<dom::BlobData>,
 ) {
+    send_outbound_from_op(
+        op,
+        OutboundIdbRequest::SubmitOp {
+            source,
+            transaction_id,
+            request_id,
+            op: wire_op,
+            blobs,
+        },
+    );
+}
+
+fn send_outbound_from_op<O: OpFront>(op: &mut O, request: OutboundIdbRequest) {
     if let Some(worker_host) = op.worker_global_host() {
-        worker_host.send_indexed_db(request, blobs);
+        worker_host.send_indexed_db(request);
     } else {
-        op.send_indexed_db(request, blobs);
+        op.send_indexed_db(request);
     }
 }
 
@@ -602,6 +703,8 @@ pub(crate) fn factory_open<'gc, O: OpFront>(
             "The document is not fully active.",
         ));
     };
+    let bounded_name =
+        BoundedIdbName::try_new(name.to_vec()).map_err(|_| quota_exceeded_error())?;
     let request_id = op.next_idb_id();
     let request = cx.create_idb_target(
         IdbTargetKind::OpenDbRequest,
@@ -620,7 +723,7 @@ pub(crate) fn factory_open<'gc, O: OpFront>(
         IdbHostRequest::Open {
             source,
             request_id,
-            name: IdbString(name.to_vec()),
+            name: bounded_name,
             version,
         },
     );
@@ -651,6 +754,8 @@ pub(crate) fn factory_delete_database<'gc, O: OpFront>(
             "The document is not fully active.",
         ));
     };
+    let bounded_name =
+        BoundedIdbName::try_new(name.to_vec()).map_err(|_| quota_exceeded_error())?;
     let request_id = op.next_idb_id();
     let request = cx.create_idb_target(
         IdbTargetKind::OpenDbRequest,
@@ -669,7 +774,7 @@ pub(crate) fn factory_delete_database<'gc, O: OpFront>(
         IdbHostRequest::DeleteDatabase {
             source,
             request_id,
-            name: IdbString(name.to_vec()),
+            name: bounded_name,
         },
     );
     Ok(request)
@@ -946,6 +1051,8 @@ pub(crate) fn database_transaction<'gc, O: OpFront>(
             "The database connection is no longer attached to an active scope.",
         ));
     };
+    let bounded_scope =
+        BoundedIdbScope::try_new(store_ids.clone()).map_err(|_| quota_exceeded_error())?;
     let transaction_id = op.next_idb_id();
     let tx = cx.create_idb_target(
         IdbTargetKind::Transaction,
@@ -958,7 +1065,7 @@ pub(crate) fn database_transaction<'gc, O: OpFront>(
             durability,
             lifecycle: IdbTxLifecycle::Active,
             store_names: sorted_names,
-            store_ids: store_ids.clone(),
+            store_ids,
             pending_requests: 0,
             pending_backfills: Vec::new(),
             dispatch_depth: 0,
@@ -978,7 +1085,7 @@ pub(crate) fn database_transaction<'gc, O: OpFront>(
             connection_id,
             transaction_id,
             mode: wire_mode,
-            scope: store_ids,
+            scope: bounded_scope,
         },
     );
     Ok(tx)
@@ -1062,6 +1169,11 @@ pub(crate) fn database_create_object_store<'gc, O: OpFront>(
             "Failed to execute 'createObjectStore' on 'IDBDatabase': The keyPath option is not a valid key path.",
         ));
     }
+    if name.len() > MAX_IDB_NAME_UTF16_UNITS
+        || key_path.as_ref().is_some_and(|kp| !kp.is_within_bounds())
+    {
+        return Err(quota_exceeded_error());
+    }
     let key_path_blob = key_path
         .as_ref()
         .map(IdbKeyPath::encode_blob)
@@ -1133,19 +1245,18 @@ pub(crate) fn database_create_object_store<'gc, O: OpFront>(
         }
     });
     if let Some(source) = source_from_op_ids(op, scope_id, loader) {
-        send_from_op(
+        send_submit_op_from_op(
             op,
-            IdbHostRequest::SubmitOp {
-                source,
-                transaction_id,
-                request_id: 0,
-                op: IdbWireOp::CreateObjectStore {
-                    store_id,
-                    name: IdbString(name_vec.clone()),
-                    key_path,
-                    auto_increment,
-                },
+            source,
+            transaction_id,
+            0,
+            IdbWireOp::CreateObjectStore {
+                store_id,
+                name: IdbString(name_vec.clone()),
+                key_path,
+                auto_increment,
             },
+            Vec::new(),
         );
     }
     let handle = cx.create_idb_object_store(
@@ -1217,14 +1328,13 @@ pub(crate) fn database_delete_object_store<'gc, O: OpFront>(
         });
     }
     if let Some(source) = source_from_op_ids(op, scope_id, loader) {
-        send_from_op(
+        send_submit_op_from_op(
             op,
-            IdbHostRequest::SubmitOp {
-                source,
-                transaction_id,
-                request_id: 0,
-                op: IdbWireOp::DeleteObjectStore { store_id },
-            },
+            source,
+            transaction_id,
+            0,
+            IdbWireOp::DeleteObjectStore { store_id },
+            Vec::new(),
         );
     }
     Ok(())
@@ -1403,6 +1513,9 @@ pub(crate) fn object_store_set_name<'gc, O: OpFront>(
     if current_name.as_slice() == new_name {
         return Ok(());
     }
+    if new_name.len() > MAX_IDB_NAME_UTF16_UNITS {
+        return Err(quota_exceeded_error());
+    }
     let Some(db) = cx.idb_target_db(tx) else {
         return Err(dom_error(ExceptionName::InvalidState, "Invalid database."));
     };
@@ -1438,17 +1551,16 @@ pub(crate) fn object_store_set_name<'gc, O: OpFront>(
         }
     });
     if let Some(source) = source_from_op_ids(op, scope_id, loader) {
-        send_from_op(
+        send_submit_op_from_op(
             op,
-            IdbHostRequest::SubmitOp {
-                source,
-                transaction_id,
-                request_id: 0,
-                op: IdbWireOp::RenameObjectStore {
-                    store_id,
-                    new_name: IdbString(new_vec),
-                },
+            source,
+            transaction_id,
+            0,
+            IdbWireOp::RenameObjectStore {
+                store_id,
+                new_name: IdbString(new_vec),
             },
+            Vec::new(),
         );
     }
     Ok(())
@@ -1637,16 +1749,7 @@ fn enqueue_request_with_blobs<'gc, O: OpFront>(
             *pending_requests = pending_requests.saturating_add(1);
         }
     });
-    send_from_op_with_blobs(
-        op,
-        IdbHostRequest::SubmitOp {
-            source,
-            transaction_id: info.transaction_id,
-            request_id,
-            op: wire_op,
-        },
-        blobs,
-    );
+    send_submit_op_from_op(op, source, info.transaction_id, request_id, wire_op, blobs);
     Ok(request)
 }
 
@@ -1737,12 +1840,16 @@ fn require_query_on(
     interface: &str,
     method: &str,
 ) -> Result<WireKeyRange, ApiError> {
-    query.cloned().map_err(|()| {
+    let range = query.cloned().map_err(|()| {
         dom_error(
             ExceptionName::Data,
             format!("Failed to execute '{method}' on '{interface}': The parameter is not a valid key or key range."),
         )
-    })
+    })?;
+    if !range.is_within_ipc_limit() {
+        return Err(quota_exceeded_error());
+    }
+    Ok(range)
 }
 
 fn parse_cursor_direction(
@@ -2089,6 +2196,9 @@ pub(crate) fn object_store_create_index<'gc, O: OpFront>(
             "Failed to execute 'createIndex' on 'IDBObjectStore': The keyPath argument contains an invalid key path.",
         ));
     }
+    if name.len() > MAX_IDB_NAME_UTF16_UNITS || !key_path.is_within_bounds() {
+        return Err(quota_exceeded_error());
+    }
     let key_path_blob = key_path.encode_blob().map_err(|_| {
         dom_error(
             ExceptionName::Syntax,
@@ -2153,21 +2263,20 @@ pub(crate) fn object_store_create_index<'gc, O: OpFront>(
         st.index_names = sorted_index_names;
     });
     if let Some(source) = source_from_op_ids(op, scope_id, loader) {
-        send_from_op(
+        send_submit_op_from_op(
             op,
-            IdbHostRequest::SubmitOp {
-                source,
-                transaction_id,
-                request_id: 0,
-                op: IdbWireOp::CreateIndex {
-                    store_id,
-                    index_id,
-                    name: IdbString(name_vec.clone()),
-                    key_path: key_path.clone(),
-                    unique,
-                    multi_entry,
-                },
+            source,
+            transaction_id,
+            0,
+            IdbWireOp::CreateIndex {
+                store_id,
+                index_id,
+                name: IdbString(name_vec.clone()),
+                key_path: key_path.clone(),
+                unique,
+                multi_entry,
             },
+            Vec::new(),
         );
         if needs_backfill {
             let scan_request_id = op.next_idb_id();
@@ -2190,14 +2299,13 @@ pub(crate) fn object_store_create_index<'gc, O: OpFront>(
                     });
                 }
             });
-            send_from_op(
+            send_submit_op_from_op(
                 op,
-                IdbHostRequest::SubmitOp {
-                    source,
-                    transaction_id,
-                    request_id: scan_request_id,
-                    op: IdbWireOp::ScanStoreRecords { store_id },
-                },
+                source,
+                transaction_id,
+                scan_request_id,
+                IdbWireOp::ScanStoreRecords { store_id },
+                Vec::new(),
             );
         }
     }
@@ -2290,14 +2398,13 @@ pub(crate) fn object_store_delete_index<'gc, O: OpFront>(
         });
     }
     if let Some(source) = source_from_op_ids(op, scope_id, loader) {
-        send_from_op(
+        send_submit_op_from_op(
             op,
-            IdbHostRequest::SubmitOp {
-                source,
-                transaction_id,
-                request_id: 0,
-                op: IdbWireOp::DeleteIndex { store_id, index_id },
-            },
+            source,
+            transaction_id,
+            0,
+            IdbWireOp::DeleteIndex { store_id, index_id },
+            Vec::new(),
         );
     }
     Ok(())
@@ -2439,6 +2546,9 @@ pub(crate) fn index_set_name<'gc, O: OpFront>(
     if current_name.as_slice() == new_name {
         return Ok(());
     }
+    if new_name.len() > MAX_IDB_NAME_UTF16_UNITS {
+        return Err(quota_exceeded_error());
+    }
     let Some(db) = cx.idb_target_db(tx) else {
         return Err(dom_error(ExceptionName::InvalidState, "Invalid database."));
     };
@@ -2486,18 +2596,17 @@ pub(crate) fn index_set_name<'gc, O: OpFront>(
         st.index_names = updated_names;
     });
     if let Some(source) = source_from_op_ids(op, scope_id, loader) {
-        send_from_op(
+        send_submit_op_from_op(
             op,
-            IdbHostRequest::SubmitOp {
-                source,
-                transaction_id,
-                request_id: 0,
-                op: IdbWireOp::RenameIndex {
-                    store_id,
-                    index_id,
-                    new_name: IdbString(new_vec),
-                },
+            source,
+            transaction_id,
+            0,
+            IdbWireOp::RenameIndex {
+                store_id,
+                index_id,
+                new_name: IdbString(new_vec),
             },
+            Vec::new(),
         );
     }
     Ok(())
@@ -2983,14 +3092,12 @@ fn dispatch_cursor_step<'gc, O: OpFront>(
             *pending_requests = pending_requests.saturating_add(1);
         }
     });
-    send_from_op_with_blobs(
+    send_submit_op_from_op(
         op,
-        IdbHostRequest::SubmitOp {
-            source,
-            transaction_id: info.transaction_id,
-            request_id,
-            op: wire_op,
-        },
+        source,
+        info.transaction_id,
+        request_id,
+        wire_op,
         Vec::new(),
     );
     Ok(())
@@ -3045,6 +3152,9 @@ pub(crate) fn cursor_continue<'gc, O: OpFront>(
     let target_key = match key {
         None => None,
         Some(Ok(encoded)) => {
+            if encoded.as_bytes().len() > MAX_IPC_PAYLOAD_BYTES {
+                return Err(quota_exceeded_error());
+            }
             let ascending = matches!(
                 info.direction,
                 IdbCursorDir::Next | IdbCursorDir::NextUnique
@@ -3121,6 +3231,14 @@ pub(crate) fn cursor_continue_primary_key<'gc, O: OpFront>(
             "Failed to execute 'continuePrimaryKey' on 'IDBCursor': The primaryKey parameter is not a valid key.",
         )
     })?;
+    if key
+        .as_bytes()
+        .len()
+        .checked_add(primary_key.as_bytes().len())
+        .is_none_or(|len| len > MAX_IPC_PAYLOAD_BYTES)
+    {
+        return Err(quota_exceeded_error());
+    }
     let ascending = info.direction == IdbCursorDir::Next;
     let target_pair = (key.as_bytes(), primary_key.as_bytes());
     let current_pair = (info.key_bytes.as_slice(), info.primary_key_bytes.as_slice());
@@ -3500,12 +3618,34 @@ pub fn handle_event<H: ScriptHost>(
         record_blobs,
         answer,
     } = adopted;
+    let event = match event {
+        AdoptedIdbEventKind::OpResult {
+            transaction_id,
+            request_id,
+            result,
+        } => {
+            handle_op_result(
+                host,
+                context,
+                transaction_id,
+                request_id,
+                result,
+                record_blobs,
+            );
+            return;
+        }
+        AdoptedIdbEventKind::Wire(event) => event,
+    };
     match event {
         IdbClientEvent::DatabasesResult { request_id, result } => {
+            let decoded = result.and_then(|wire| {
+                wire.decode()
+                    .map_err(|_| IdbWireError::unknown("corrupt IndexedDB databases list"))
+            });
             let promise_id =
                 host.mutate(|cx| cx.idb_take_databases_promise(context.get(cx.gc), request_id));
             if let Some(promise_id) = promise_id {
-                host.resolve_idb_databases_promise(promise_id, result);
+                host.resolve_idb_databases_promise(promise_id, decoded);
             }
         }
         IdbClientEvent::VersionChange {
@@ -3555,11 +3695,13 @@ pub fn handle_event<H: ScriptHost>(
                     source_for_context(worker_token, cx, context.get(cx.gc), scope_id, loader)
                 });
                 if let Some(source) = source {
-                    host.send_indexed_db(IdbHostRequest::AckVersionChange {
-                        source,
-                        connection_id,
-                        request_id,
-                    });
+                    host.send_indexed_db(OutboundIdbRequest::Ready(
+                        IdbHostRequest::AckVersionChange {
+                            source,
+                            connection_id,
+                            request_id,
+                        },
+                    ));
                     if let Some(answer) = answer {
                         answer.answered();
                     }
@@ -3602,6 +3744,18 @@ pub fn handle_event<H: ScriptHost>(
             new_version,
             metadata,
         } => {
+            let Ok(metadata) = metadata.decode() else {
+                tracing::warn!("corrupt IndexedDB UpgradeNeeded metadata payload");
+                handle_event(
+                    host,
+                    context,
+                    AdoptedIdbEvent::plain(IdbClientEvent::OpenError {
+                        request_id,
+                        error: IdbWireError::unknown("corrupt IndexedDB metadata"),
+                    }),
+                );
+                return;
+            };
             let found = host.mutate(|cx| {
                 let ctx = context.get(cx.gc);
                 let req = cx.idb_find_request(ctx, request_id)?;
@@ -3702,6 +3856,18 @@ pub fn handle_event<H: ScriptHost>(
             connection_id,
             metadata,
         } => {
+            let Ok(metadata) = metadata.decode() else {
+                tracing::warn!("corrupt IndexedDB OpenSuccess metadata payload");
+                handle_event(
+                    host,
+                    context,
+                    AdoptedIdbEvent::plain(IdbClientEvent::OpenError {
+                        request_id,
+                        error: IdbWireError::unknown("corrupt IndexedDB metadata"),
+                    }),
+                );
+                return;
+            };
             let found = host.mutate(|cx| {
                 let ctx = context.get(cx.gc);
                 let req = cx.idb_find_request(ctx, request_id)?;
@@ -3855,12 +4021,16 @@ pub fn handle_event<H: ScriptHost>(
             request_id,
             result,
         } => {
+            let decoded = result.and_then(|wire| {
+                wire.decode()
+                    .map_err(|_| IdbWireError::unknown("corrupt IndexedDB result"))
+            });
             handle_op_result(
                 host,
                 context,
                 transaction_id,
                 request_id,
-                result,
+                decoded,
                 record_blobs,
             );
         }
@@ -4016,10 +4186,12 @@ pub fn deactivate_pending_transactions<H: ScriptHost>(
         let source = host
             .read(|cx| source_for_context(worker_token, cx, context.get(cx.gc), scope_id, loader));
         if let Some(source) = source {
-            host.send_indexed_db(IdbHostRequest::CommitTransaction {
-                source,
-                transaction_id,
-            });
+            host.send_indexed_db(OutboundIdbRequest::Ready(
+                IdbHostRequest::CommitTransaction {
+                    source,
+                    transaction_id,
+                },
+            ));
         }
     }
 }
@@ -4034,7 +4206,9 @@ pub(crate) fn unload_document<H: ScriptHost>(host: &mut H, document: &NodeRoot) 
     });
     if let Some(scope_id) = scope_id {
         host.forget_idb_scope(scope_id);
-        host.send_indexed_db(IdbHostRequest::ForgetScope { scope_id });
+        host.send_indexed_db(OutboundIdbRequest::Ready(IdbHostRequest::ForgetScope {
+            scope_id,
+        }));
     }
 }
 
@@ -4085,11 +4259,13 @@ fn abort_tx_from_internal_error<H: ScriptHost>(
         if let Some(source) = host
             .read(|cx| source_for_context(worker_token, cx, context.get(cx.gc), scope_id, loader))
         {
-            host.send_indexed_db(IdbHostRequest::AbortTransaction {
-                source,
-                transaction_id,
-                error: err,
-            });
+            host.send_indexed_db(OutboundIdbRequest::Ready(
+                IdbHostRequest::AbortTransaction {
+                    source,
+                    transaction_id,
+                    error: err,
+                },
+            ));
         }
     }
 }
@@ -4164,12 +4340,21 @@ fn handle_op_result<H: ScriptHost>(
                         store_key_path_blob: entry.store_key_path_blob,
                     },
                 );
+                if !validate_backfill_entries(&entries) {
+                    abort_tx_from_internal_error(
+                        host,
+                        context,
+                        transaction_id,
+                        IdbWireError::PayloadTooLarge,
+                    );
+                    return;
+                }
                 let worker_token = host.idb_worker_token();
                 let source = host.read(|cx| {
                     source_for_context(worker_token, cx, context.get(cx.gc), scope_id, loader)
                 });
                 if let Some(source) = source {
-                    host.send_indexed_db(IdbHostRequest::SubmitOp {
+                    host.send_indexed_db(OutboundIdbRequest::SubmitOp {
                         source,
                         transaction_id,
                         request_id: 0,
@@ -4178,6 +4363,7 @@ fn handle_op_result<H: ScriptHost>(
                             index_id: entry.index_id,
                             entries,
                         },
+                        blobs: Vec::new(),
                     });
                     let should_commit = host.mutate(|cx| {
                         let ctx = context.get(cx.gc);
@@ -4210,17 +4396,19 @@ fn handle_op_result<H: ScriptHost>(
                         })
                     });
                     if should_commit == Some(true) {
-                        host.send_indexed_db(IdbHostRequest::CommitTransaction {
-                            source,
-                            transaction_id,
-                        });
+                        host.send_indexed_db(OutboundIdbRequest::Ready(
+                            IdbHostRequest::CommitTransaction {
+                                source,
+                                transaction_id,
+                            },
+                        ));
                     }
                 }
             }
             other => {
                 let err = match other {
                     Err(err) => err,
-                    Ok(_) => IdbWireError::Unknown("unexpected index backfill reply".to_owned()),
+                    Ok(_) => IdbWireError::unknown("unexpected index backfill reply"),
                 };
                 abort_tx_from_internal_error(host, context, transaction_id, err);
             }
@@ -4548,10 +4736,12 @@ fn finish_tx_event_dispatch<H: ScriptHost>(
             if let Some(source) = host.read(|cx| {
                 source_for_context(worker_token, cx, context.get(cx.gc), scope_id, loader)
             }) {
-                host.send_indexed_db(IdbHostRequest::CommitTransaction {
-                    source,
-                    transaction_id,
-                });
+                host.send_indexed_db(OutboundIdbRequest::Ready(
+                    IdbHostRequest::CommitTransaction {
+                        source,
+                        transaction_id,
+                    },
+                ));
             }
         }
         Action::Abort {
@@ -4564,11 +4754,13 @@ fn finish_tx_event_dispatch<H: ScriptHost>(
             if let Some(source) = host.read(|cx| {
                 source_for_context(worker_token, cx, context.get(cx.gc), scope_id, loader)
             }) {
-                host.send_indexed_db(IdbHostRequest::AbortTransaction {
-                    source,
-                    transaction_id,
-                    error,
-                });
+                host.send_indexed_db(OutboundIdbRequest::Ready(
+                    IdbHostRequest::AbortTransaction {
+                        source,
+                        transaction_id,
+                        error,
+                    },
+                ));
             }
         }
     }

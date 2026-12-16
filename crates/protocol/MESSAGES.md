@@ -8,12 +8,12 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 78 | 46 | 25 |
+| `RendererMsg` | Browser -> Renderer | 78 | 46 | 23 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 93 | 56 | 23 |
+| `RendererHostMsg` | Renderer -> Browser | 93 | 56 | 22 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
-| `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
-| `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 7 |
+| `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 0 |
+| `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
 | `BlobHostRequest` | Renderer -> Browser (Blob) | 4 | 3 | 2 |
 | `BlobClientEvent` | Browser -> Renderer (Blob) | 2 | 2 | 1 |
 | `WebSocketHostRequest` | Renderer -> Browser (WebSocket) | 6 | 3 | 0 |
@@ -58,7 +58,7 @@
 | `ResourceResponse` | `legacy-unbounded` | for RendererHostMsg::FetchResource | — | browser->renderer |
 | `ResourceResponseHead` | `legacy-unbounded+pipe` | for RendererHostMsg::FetchResource | — | browser->renderer |
 | `ResourceComplete` | `legacy-unbounded` | for RendererHostMsg::FetchResource/FetchResourceSync/DedicatedWorkerCreated and RendererMsg::CreateSharedWorker | — | browser->renderer |
-| `IndexedDb` | `legacy-unbounded` | — | — | sub-protocol |
+| `IndexedDb` | `bounded(68MiB)` | — | — | sub-protocol |
 | `Blob` | `legacy-unbounded` | — | — | sub-protocol |
 | `WebSocket` | `bounded(128KiB+pipe)` | — | — | sub-protocol |
 | `BroadcastChannel` | `legacy-unbounded` | — | — | sub-protocol |
@@ -69,7 +69,7 @@
 | `TerminateSharedWorker` | `fixed` | — | — | — |
 | `SharedWorkerError` | `fixed` | — | — | — |
 | `SharedWorkerConnected` | `fixed` | — | — | — |
-| `StorageAreaOpened` | `legacy-unbounded` | for RendererHostMsg::OpenStorageArea (sync) | — | browser->renderer |
+| `StorageAreaOpened` | `bounded(20MiB)` | for RendererHostMsg::OpenStorageArea (sync) | — | browser->renderer |
 | `NewWindowCreated` | `fixed` | for RendererHostMsg::CreateNewWindow (sync) | — | browser->renderer |
 | `Cookies` | `legacy-unbounded` | for RendererHostMsg::GetCookies (sync) | — | browser->renderer |
 | `CookiesEnabled` | `fixed` | for RendererHostMsg::CookiesEnabled (sync) | — | browser->renderer |
@@ -196,7 +196,7 @@
 | `GetFontUniqueName` | `legacy-unbounded` | RendererMsg::FontUniqueName (sync) | — | renderer-scope |
 | `ChangeStorage` | `bounded(34MiB)` | — | dom-storage | renderer-scope |
 | `ForgetStorageAreas` | `fixed` | — | — | — |
-| `IndexedDb` | `legacy-unbounded` | — | — | sub-protocol |
+| `IndexedDb` | `bounded(68MiB)` | — | — | sub-protocol |
 | `Blob` | `legacy-unbounded` | — | — | sub-protocol |
 | `WebSocket` | `bounded(2MiB+128KiB)` | — | — | sub-protocol |
 | `BroadcastChannel` | `legacy-unbounded` | — | — | sub-protocol |
@@ -237,14 +237,14 @@
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
 | `Databases` | `fixed` | IdbClientEvent::DatabasesResult | — | loader-origin |
-| `Open` | `legacy-unbounded` | IdbClientEvent::OpenSuccess/OpenError | idb-conn | loader-origin |
-| `DeleteDatabase` | `legacy-unbounded` | IdbClientEvent::DeleteSuccess/DeleteError | — | loader-origin |
+| `Open` | `bounded(192KiB)` | IdbClientEvent::OpenSuccess/OpenError | idb-conn | loader-origin |
+| `DeleteDatabase` | `bounded(192KiB)` | IdbClientEvent::DeleteSuccess/DeleteError | — | loader-origin |
 | `AckVersionChange` | `fixed` | for IdbClientEvent::VersionChange | — | loader-origin |
 | `CloseConnection` | `fixed` | — | — | — |
-| `BeginTransaction` | `legacy-unbounded` | IdbClientEvent::TransactionComplete/TransactionAbort | idb-tx | loader-origin |
-| `SubmitOp` | `legacy-unbounded` | IdbClientEvent::OpResult | idb-tx | loader-origin |
+| `BeginTransaction` | `bounded(1MiB)` | IdbClientEvent::TransactionComplete/TransactionAbort | idb-tx | loader-origin |
+| `SubmitOp` | `bounded(68MiB)` | IdbClientEvent::OpResult | idb-tx | loader-origin |
 | `CommitTransaction` | `fixed` | — | — | — |
-| `AbortTransaction` | `legacy-unbounded` | — | — | loader-origin |
+| `AbortTransaction` | `bounded(512B)` | — | — | loader-origin |
 | `ForgetScope` | `fixed` | — | — | — |
 
 ## `IdbClientEvent`（Browser -> Renderer (IndexedDB)）
@@ -253,17 +253,17 @@
 
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
-| `DatabasesResult` | `legacy-unbounded` | for IdbHostRequest::Databases | — | browser->renderer |
+| `DatabasesResult` | `bounded(4MiB)` | for IdbHostRequest::Databases | — | browser->renderer |
 | `VersionChange` | `fixed` | IdbHostRequest::AckVersionChange | — | browser->renderer |
 | `Blocked` | `fixed` | for IdbHostRequest::Open/DeleteDatabase | — | browser->renderer |
-| `UpgradeNeeded` | `legacy-unbounded` | for IdbHostRequest::Open | — | browser->renderer |
-| `OpenSuccess` | `legacy-unbounded` | for IdbHostRequest::Open | — | browser->renderer |
-| `OpenError` | `legacy-unbounded` | for IdbHostRequest::Open | — | browser->renderer |
+| `UpgradeNeeded` | `bounded(4MiB)` | for IdbHostRequest::Open | — | browser->renderer |
+| `OpenSuccess` | `bounded(4MiB)` | for IdbHostRequest::Open | — | browser->renderer |
+| `OpenError` | `bounded(512B)` | for IdbHostRequest::Open | — | browser->renderer |
 | `DeleteSuccess` | `fixed` | for IdbHostRequest::DeleteDatabase | — | browser->renderer |
-| `DeleteError` | `legacy-unbounded` | for IdbHostRequest::DeleteDatabase | — | browser->renderer |
-| `OpResult` | `legacy-unbounded` | for IdbHostRequest::SubmitOp | — | browser->renderer |
+| `DeleteError` | `bounded(512B)` | for IdbHostRequest::DeleteDatabase | — | browser->renderer |
+| `OpResult` | `bounded(68MiB)` | for IdbHostRequest::SubmitOp | — | browser->renderer |
 | `TransactionComplete` | `fixed` | for IdbHostRequest::BeginTransaction | — | browser->renderer |
-| `TransactionAbort` | `legacy-unbounded` | for IdbHostRequest::BeginTransaction | — | browser->renderer |
+| `TransactionAbort` | `bounded(512B)` | for IdbHostRequest::BeginTransaction | — | browser->renderer |
 | `ConnectionClosed` | `fixed` | — | — | — |
 
 ## `BlobHostRequest`（Renderer -> Browser (Blob)）

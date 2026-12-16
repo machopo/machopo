@@ -1507,24 +1507,32 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
 
     /// A request that isn't sent fails as on the main thread
     /// (`RendererIndexedDbSink`).
-    fn send_indexed_db(
-        &self,
-        mut request: protocol::indexed_db::IdbHostRequest,
-        blobs: Vec<dom::BlobData>,
-    ) {
-        let guards = crate::blob::encode_idb_request_blobs(&mut request, &blobs);
-        let failed = crate::blob::idb_not_sent(&request);
-        let sent = self.to_browser.send(RendererHostMsg::IndexedDb(request));
-        drop(guards);
-        if let (Err(_), Some(failed)) = (&sent, failed) {
-            if let Some(abort) = failed.abort_request()
-                && let Err(error) = self.to_browser.send(RendererHostMsg::IndexedDb(abort))
-            {
-                // Gone, there is nothing to let go; an abort is short.
-                tracing::debug!(?error, "an IndexedDB abort was not sent");
+    fn send_indexed_db(&self, request: dom_api::OutboundIdbRequest) {
+        let (packed, guards) = crate::blob::pack_idb_host_request(request);
+        let (sent, failed) = match packed {
+            Ok(wire_request) => {
+                let failed = crate::blob::idb_not_sent(&wire_request);
+                let sent = self
+                    .to_browser
+                    .send(RendererHostMsg::IndexedDb(wire_request));
+                drop(guards);
+                match (sent, failed) {
+                    (Err(error), Some(failed)) => (Err(error), failed),
+                    _ => return,
+                }
             }
-            self.not_sent(failed.id, sent);
+            Err(failed) => {
+                drop(guards);
+                (Err(protocol::control_channel::SendError::Refused), failed)
+            }
+        };
+        if let Some(abort) = failed.abort_request()
+            && let Err(error) = self.to_browser.send(RendererHostMsg::IndexedDb(abort))
+        {
+            // Gone, there is nothing to let go; an abort is short.
+            tracing::debug!(?error, "an IndexedDB abort was not sent");
         }
+        self.not_sent(failed.id, sent);
     }
 }
 

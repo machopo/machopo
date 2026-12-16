@@ -19,8 +19,9 @@ use base::SequenceNumber;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use protocol::control_channel::SendError;
 use protocol::renderer::{
-    OpenedStorageArea, PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE, PER_STORAGE_AREA_QUOTA, RendererMsg,
-    StorageChange, StorageKind, storage_quota_for,
+    BoundedStorageAreaItems, MAX_STORAGE_AREA_WIRE_BYTES, OpenedStorageArea,
+    PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE, PER_STORAGE_AREA_QUOTA, RendererMsg, StorageChange,
+    StorageKind, storage_quota_for,
 };
 use protocol::{BoundedUrl, TabId};
 use site::StorageKey;
@@ -593,9 +594,10 @@ impl LocalStorage {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect()
         });
+        let encoded = encode_storage_area_items(&items);
         Some(OpenedStorageArea {
             area,
-            items: Some(items),
+            items: Some(encoded),
         })
     }
 
@@ -765,7 +767,9 @@ impl LocalStorage {
     }
 
     /// `place`'s items on disk; none for one that isn't kept there (a
-    /// `sessionStorage`'s, an opaque top-level site's).
+    /// `sessionStorage`'s, an opaque top-level site's). Re-validates rows
+    /// against the area quota and wire budget so a tampered or corrupted
+    /// SQLite database cannot exceed `OpenedStorageArea`'s wire bound.
     fn read(&mut self, place: &AreaKey) -> BTreeMap<String, String> {
         if place.namespace.is_some() {
             return BTreeMap::new();
@@ -774,12 +778,45 @@ impl LocalStorage {
             return BTreeMap::new();
         };
         let connection = self.database().connection();
-        let read = connection
-            .prepare_cached("SELECT key, value FROM items WHERE storage_key = ?1")
+        let max_quota =
+            PER_STORAGE_AREA_QUOTA.saturating_add(PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE);
+        let max_wire_entries_bytes = MAX_STORAGE_AREA_WIRE_BYTES.saturating_sub(5);
+        let read: sql::rusqlite::Result<BTreeMap<String, String>> = connection
+            .prepare_cached(
+                "SELECT key, value FROM items WHERE storage_key = ?1 ORDER BY key",
+            )
             .and_then(|mut statement| {
-                statement
-                    .query_map([&serialized], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect()
+                let mut rows = statement.query([&serialized])?;
+                let mut out = BTreeMap::new();
+                let mut used_quota: usize = 0;
+                let mut used_wire: usize = 0;
+                while let Some(row) = rows.next()? {
+                    let key: String = row.get(0)?;
+                    let value: String = row.get(1)?;
+                    let row_quota = storage_quota_for(&key, &value);
+                    let row_wire = storage_entry_wire_len(&key, &value);
+                    let next_quota = used_quota.checked_add(row_quota);
+                    let next_wire = used_wire.checked_add(row_wire);
+                    let fits_quota = next_quota.is_some_and(|total| total <= max_quota);
+                    let fits_wire = next_wire.is_some_and(|total| total <= max_wire_entries_bytes);
+                    if !fits_quota || !fits_wire {
+                        tracing::warn!(
+                            storage_key = %serialized,
+                            used_quota,
+                            row_quota,
+                            used_wire,
+                            row_wire,
+                            "localStorage on disk exceeds quota or wire budget; truncating loaded items"
+                        );
+                        break;
+                    }
+                    if let (Some(q), Some(w)) = (next_quota, next_wire) {
+                        used_quota = q;
+                        used_wire = w;
+                    }
+                    out.insert(key, value);
+                }
+                Ok(out)
             });
         read.unwrap_or_else(|error| {
             tracing::warn!(%error, "couldn't read localStorage");
@@ -886,6 +923,51 @@ impl LocalStorage {
             })
         })
     }
+}
+
+/// Exact postcard wire byte length of one `(key, value)` entry inside
+/// `Vec<(String, String)>`: each string is encoded as `varint(len) + utf8 bytes`.
+fn storage_entry_wire_len(key: &str, value: &str) -> usize {
+    protocol::bounded::varint_max_len(key.len())
+        .saturating_add(key.len())
+        .saturating_add(protocol::bounded::varint_max_len(value.len()))
+        .saturating_add(value.len())
+}
+
+/// Pre-encodes initial storage area items into [`BoundedStorageAreaItems`].
+/// If an area ever exceeds [`MAX_STORAGE_AREA_WIRE_BYTES`], keeps the longest
+/// wire-fitting prefix so `StorageAreaOpened` always transmits cleanly.
+fn encode_storage_area_items(items: &[(String, String)]) -> BoundedStorageAreaItems {
+    let slice_vec: Vec<(String, String)> = items.to_vec();
+    if let Ok(encoded) = BoundedStorageAreaItems::try_encode(&slice_vec) {
+        return encoded;
+    }
+    tracing::warn!(
+        count = items.len(),
+        "localStorage area exceeded wire budget; truncating OpenedStorageArea snapshot"
+    );
+    let max_entries_bytes = MAX_STORAGE_AREA_WIRE_BYTES.saturating_sub(5);
+    let mut prefix = Vec::new();
+    let mut used: usize = 0;
+    for (key, value) in items {
+        let cost = storage_entry_wire_len(key, value);
+        let Some(next) = used.checked_add(cost) else {
+            break;
+        };
+        if next > max_entries_bytes {
+            break;
+        }
+        used = next;
+        prefix.push((key.clone(), value.clone()));
+    }
+    if let Ok(encoded) = BoundedStorageAreaItems::try_encode(&prefix) {
+        return encoded;
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "an empty Vec<(String, String)> encodes to 1 byte, always within MAX_STORAGE_AREA_WIRE_BYTES"
+    )]
+    BoundedStorageAreaItems::try_encode(&Vec::new()).expect("empty storage area fits in wire bound")
 }
 
 #[cfg(test)]
@@ -1258,6 +1340,86 @@ mod tests {
             }),
         );
         rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tampered or oversized `LocalStorage` SQLite rows on disk are re-validated
+    /// against `PER_STORAGE_AREA_QUOTA + PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE`
+    /// and `MAX_STORAGE_AREA_WIRE_BYTES` during `LocalStorage::read`, so
+    /// `LocalStorage::open` always produces a valid `BoundedStorageAreaItems`.
+    #[test]
+    fn read_and_open_enforce_quota_and_wire_budget_on_tampered_disk_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "machopo-dom-storage-tampered-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = StorageKey::first_party(
+            &url::Url::parse("https://tampered.example/")
+                .unwrap()
+                .origin(),
+        );
+        let serialized = key.serialize().unwrap();
+        let place = AreaKey {
+            namespace: None,
+            key: key.clone(),
+        };
+
+        // Write a valid small row followed by an oversized row exceeding quota.
+        {
+            let mut writer = LocalStorage::new(
+                Profile::open(dir.clone()).unwrap(),
+                CommitOptions::default(),
+            );
+            let conn = writer.database().connection();
+            conn.execute(
+                "INSERT INTO items (storage_key, key, value) VALUES (?1, ?2, ?3)",
+                params![serialized, "a_ok", "small"],
+            )
+            .unwrap();
+            let oversized = "z".repeat(
+                (PER_STORAGE_AREA_QUOTA + PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE) / 2 + 1024,
+            );
+            conn.execute(
+                "INSERT INTO items (storage_key, key, value) VALUES (?1, ?2, ?3)",
+                params![serialized, "b_huge", oversized],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO items (storage_key, key, value) VALUES (?1, ?2, ?3)",
+                params![serialized, "c_after", "dropped"],
+            )
+            .unwrap();
+        }
+
+        // Reopen from disk: only the prefix within quota is loaded and open() succeeds.
+        {
+            let mut reader = LocalStorage::new(
+                Profile::open(dir.clone()).unwrap(),
+                CommitOptions::default(),
+            );
+            let loaded = reader.read(&place);
+            assert_eq!(
+                loaded,
+                BTreeMap::from([("a_ok".to_owned(), "small".to_owned())])
+            );
+            let to_renderer: ToRenderer = Arc::new(|_| {});
+            let opened = reader.open(1, to_renderer, place).unwrap();
+            let decoded = opened.items.unwrap().decode().unwrap();
+            assert_eq!(decoded, vec![("a_ok".to_owned(), "small".to_owned())]);
+        }
+
+        // Defensive encoder truncates cleanly if passed an oversized slice directly.
+        let huge = vec![
+            ("k1".to_owned(), "v1".to_owned()),
+            ("k2".to_owned(), "x".repeat(MAX_STORAGE_AREA_WIRE_BYTES)),
+        ];
+        let encoded = encode_storage_area_items(&huge);
+        assert_eq!(
+            encoded.decode().unwrap(),
+            vec![("k1".to_owned(), "v1".to_owned())]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

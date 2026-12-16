@@ -23,13 +23,15 @@ use ipc::data_pipe::{Consumer, Read};
 use protocol::BigBuffer;
 use protocol::blob::{
     BLOB_READ_CHUNK_BYTES, BlobDataWire, BlobError, MAX_BLOB_BYTE_LENGTH, MAX_BLOB_ITEMS,
-    MAX_INLINE_BLOB_UPLOAD_BYTES, SerializedBlob, WireFileInfo, serialized_blobs_valid,
+    MAX_INLINE_BLOB_UPLOAD_BYTES, SerializedBlob, WireBlobId, WireFileInfo, serialized_blobs_valid,
 };
 use protocol::control_channel::SendError;
 use protocol::indexed_db::{
-    EncodedIdbKey, IdbClientEvent, IdbHostRequest, IdbKeyPath, IdbWireCursorEntry, IdbWireError,
+    BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbOpResult, EncodedIdbKey, IdbClientEvent,
+    IdbHostRequest, IdbKeyPath, IdbKeyRange, IdbString, IdbWireCursorEntry, IdbWireError,
     IdbWireIndexBackfillEntry, IdbWireIndexKeys, IdbWireOp, IdbWireOpResult, IdbWireQuerySource,
-    IdbWireRecord, IdbWireResolvedIndexKeys, IdbWireValue, MAX_IPC_PAYLOAD_BYTES,
+    IdbWireRecord, IdbWireResolvedIndexKeys, IdbWireValue, MAX_IDB_NAME_UTF16_UNITS,
+    MAX_IDB_SCOPE_STORES, MAX_IPC_PAYLOAD_BYTES,
 };
 use protocol::renderer::RendererMsg;
 use protocol::request::{RequestIds, RequestRoute, Responder};
@@ -41,8 +43,14 @@ use crate::Profile;
 use crate::storage_partition::{LiveRendererGate, ResolvedBlob, ResolvedBlobData, ResolvedBlobs};
 
 const DIRNAME: &str = "IndexedDB";
-const MAX_SCOPE_STORES: usize = 100_000;
-const MAX_ERROR_MESSAGE_BYTES: usize = 512;
+
+/// Maximum combined staged payload bytes buffered per renderer in
+/// [`StagingState`] while awaiting remote blob prefetches (64 MiB).
+const MAX_STAGING_BYTES_PER_RENDERER: usize = 64 * 1024 * 1024;
+
+/// Maximum number of queued transaction operations buffered per renderer in
+/// [`StagingState`] while awaiting remote blob prefetches.
+const MAX_STAGING_OPS_PER_RENDERER: usize = 4_096;
 
 type TxKey = (ClientId, TransactionId);
 
@@ -262,10 +270,14 @@ impl WriteOpTemplate {
 }
 
 enum StagedOpPlan {
-    Immediate(Result<TxOp, IdbWireError>),
+    Immediate {
+        result: Result<TxOp, IdbWireError>,
+        staged_bytes: usize,
+    },
     NeedsPrefetch {
         template: WriteOpTemplate,
         blobs: Vec<StagedBlobInput>,
+        staged_bytes: usize,
     },
 }
 
@@ -279,18 +291,44 @@ enum StagedTxItem {
     Ready {
         answer: IdbAnswer,
         outcome: ReadyOutcome,
+        staged_bytes: usize,
     },
     PendingRemote {
         seq: u64,
         answer: IdbAnswer,
         ready: Option<ReadyOutcome>,
         abort: Option<TaskAbort>,
+        staged_bytes: usize,
     },
     Commit,
 }
 
+#[derive(Clone, Copy)]
+struct StagingLimits {
+    max_bytes: usize,
+    max_ops: usize,
+}
+
+impl Default for StagingLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: MAX_STAGING_BYTES_PER_RENDERER,
+            max_ops: MAX_STAGING_OPS_PER_RENDERER,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RendererStagingUsage {
+    bytes: usize,
+    ops: usize,
+}
+
 struct TxStagingQueue {
+    renderer_id: u64,
     generation: u64,
+    queued_bytes: usize,
+    queued_ops: usize,
     items: VecDeque<StagedTxItem>,
 }
 
@@ -312,7 +350,9 @@ impl TxStagingQueue {
 struct StagingState {
     next_gen: u64,
     next_seq: u64,
+    limits: StagingLimits,
     queues: HashMap<TxKey, TxStagingQueue>,
+    renderer_usage: HashMap<u64, RendererStagingUsage>,
 }
 
 impl Default for StagingState {
@@ -320,8 +360,71 @@ impl Default for StagingState {
         Self {
             next_gen: 1,
             next_seq: 1,
+            limits: StagingLimits::default(),
             queues: HashMap::new(),
+            renderer_usage: HashMap::new(),
         }
+    }
+}
+
+impl StagingState {
+    fn can_enqueue(&self, renderer_id: u64, staged_bytes: usize) -> bool {
+        let usage = self
+            .renderer_usage
+            .get(&renderer_id)
+            .copied()
+            .unwrap_or_default();
+        let Some(next_ops) = usage.ops.checked_add(1) else {
+            return false;
+        };
+        if next_ops > self.limits.max_ops {
+            return false;
+        }
+        let Some(next_bytes) = usage.bytes.checked_add(staged_bytes) else {
+            return false;
+        };
+        next_bytes <= self.limits.max_bytes
+    }
+
+    fn charge(&mut self, renderer_id: u64, staged_bytes: usize) {
+        let usage = self.renderer_usage.entry(renderer_id).or_default();
+        usage.ops = usage.ops.saturating_add(1);
+        usage.bytes = usage.bytes.saturating_add(staged_bytes);
+    }
+
+    fn release(&mut self, renderer_id: u64, staged_bytes: usize, ops: usize) {
+        let empty = if let Some(usage) = self.renderer_usage.get_mut(&renderer_id) {
+            usage.bytes = usage.bytes.saturating_sub(staged_bytes);
+            usage.ops = usage.ops.saturating_sub(ops);
+            usage.bytes == 0 && usage.ops == 0
+        } else {
+            false
+        };
+        if empty {
+            self.renderer_usage.remove(&renderer_id);
+        }
+    }
+
+    fn remove_queue(&mut self, key: &TxKey) -> Option<TxStagingQueue> {
+        let queue = self.queues.remove(key)?;
+        self.release(queue.renderer_id, queue.queued_bytes, queue.queued_ops);
+        Some(queue)
+    }
+
+    fn clear_all(&mut self) -> Vec<TxStagingQueue> {
+        self.renderer_usage.clear();
+        self.queues.drain().map(|(_, queue)| queue).collect()
+    }
+}
+
+/// Decodes `IdbHostRequest::SubmitOp.op` once on `IoThreadHost`. Returns
+/// `Err(BadMessage)` when the wire bytes inside `BoundedIdbOp` are malformed.
+pub(crate) fn decode_submit_op(
+    request: &IdbHostRequest,
+) -> Result<Option<IdbWireOp>, ipc::core::frame::BadMessage> {
+    match request {
+        IdbHostRequest::SubmitOp { op, .. } => op.decode().map(Some),
+        _ => Ok(None),
     }
 }
 
@@ -335,13 +438,12 @@ impl Default for StagingState {
 pub(crate) fn resolve_write_blobs(
     blobs: &BlobStorageContext,
     renderer: BlobRendererId,
-    request: &mut IdbHostRequest,
+    decoded_op: Option<&mut IdbWireOp>,
 ) -> Result<Vec<StagedBlobInput>, CapabilityError> {
-    let wire = match request {
-        IdbHostRequest::SubmitOp {
-            op: IdbWireOp::Put { blobs, .. } | IdbWireOp::CursorUpdate { blobs, .. },
-            ..
-        } => std::mem::take(blobs),
+    let wire = match decoded_op {
+        Some(IdbWireOp::Put { blobs, .. } | IdbWireOp::CursorUpdate { blobs, .. }) => {
+            std::mem::take(blobs)
+        }
         _ => return Ok(Vec::new()),
     };
     if wire.is_empty() {
@@ -477,23 +579,29 @@ impl IndexedDbHost {
                     .as_ref()
                     .and_then(Weak::upgrade);
                 let mut collector = BlobCollector::new(ctx.clone());
-                let Some(mut wire_event) = to_wire_event(event, &mut collector) else {
+                let Some(prepared) = to_wire_event(event, &mut collector, client, ctx.as_deref())
+                else {
                     // Dropped unanswered, the answer tells the client the
-                    // request failed.
+                    // request failed (or an oversized upgrade was aborted).
+                    if let Some(answer) = answer {
+                        answer.forget();
+                    }
                     return;
                 };
-                match &wire_event {
-                    IdbClientEvent::TransactionAbort { transaction_id, .. } => {
+                match &prepared {
+                    PreparedEvent::Ready(IdbClientEvent::TransactionAbort {
+                        transaction_id,
+                        ..
+                    }) => {
                         let removed = event_staging
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .queues
-                            .remove(&(client, TransactionId(*transaction_id)));
+                            .remove_queue(&(client, TransactionId(*transaction_id)));
                         if let Some(queue) = removed {
                             queue.forget();
                         }
                     }
-                    IdbClientEvent::ConnectionClosed { connection_id } => {
+                    PreparedEvent::Ready(IdbClientEvent::ConnectionClosed { connection_id }) => {
                         event_router
                             .write()
                             .unwrap_or_else(|e| e.into_inner())
@@ -519,44 +627,102 @@ impl IndexedDbHost {
                     return;
                 };
                 let mut answer = answer;
-                // A `versionchange` is the browser's request of the
-                // renderer: numbered from its count, and waited on, before
-                // it is sent (its failure may come before this thread is
-                // back).
-                if let IdbClientEvent::VersionChange {
-                    connection_id,
-                    request_id,
-                    browser_request_id,
-                    ..
-                } = &mut wire_event
-                {
-                    *browser_request_id = route.request_ids.next();
-                    event_router
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .version_changes
-                        .insert(
-                            (route.renderer_id, *browser_request_id),
-                            VersionChangeWait {
+                match prepared {
+                    PreparedEvent::Ready(mut wire_event) => {
+                        // A `versionchange` is the browser's request of the
+                        // renderer: numbered from its count, and waited on, before
+                        // it is sent (its failure may come before this thread is
+                        // back).
+                        if let IdbClientEvent::VersionChange {
+                            connection_id,
+                            request_id,
+                            browser_request_id,
+                            ..
+                        } = &mut wire_event
+                        {
+                            *browser_request_id = route.request_ids.next();
+                            event_router
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .version_changes
+                                .insert(
+                                    (route.renderer_id, *browser_request_id),
+                                    VersionChangeWait {
+                                        client,
+                                        connection: ConnectionId(*connection_id),
+                                        request: RequestId(*request_id),
+                                    },
+                                );
+                        }
+                        deliver_event(client, &route, answer.take(), ctx.as_deref(), wire_event);
+                    }
+                    PreparedEvent::OpResult {
+                        transaction_id,
+                        request_id,
+                        mut op_result,
+                    } => {
+                        if resolved.is_none() {
+                            let wire_result = BoundedIdbOpResult::try_encode(&op_result)
+                                .map_err(|_| IdbWireError::PayloadTooLarge);
+                            deliver_event(
                                 client,
-                                connection: ConnectionId(*connection_id),
-                                request: RequestId(*request_id),
+                                &route,
+                                answer.take(),
+                                ctx.as_deref(),
+                                IdbClientEvent::OpResult {
+                                    transaction_id,
+                                    request_id,
+                                    result: wire_result,
+                                },
+                            );
+                            return;
+                        }
+                        let export_blobs_ref = event_blobs.clone();
+                        event_live_renderers.export_blobs_and_send(
+                            route.renderer_id,
+                            &event_blobs,
+                            resolved.as_ref(),
+                            |wire_blobs| {
+                                let exported_ids: Vec<WireBlobId> = wire_blobs
+                                    .iter()
+                                    .filter_map(|blob| match blob.data {
+                                        BlobDataWire::Blob { id, .. } => Some(id),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                fill_op_result_blobs(&mut op_result, wire_blobs, &counts);
+                                let wire_result = match BoundedIdbOpResult::try_encode(&op_result) {
+                                    Ok(encoded) => Ok(encoded),
+                                    Err(_) => {
+                                        for id in exported_ids {
+                                            if let Err(err) = export_blobs_ref.drop_renderer_blob(
+                                                BlobRendererId(route.renderer_id),
+                                                id,
+                                            ) {
+                                                tracing::debug!(
+                                                    ?err,
+                                                    "failed to release exported blob grant after oversized OpResult"
+                                                );
+                                            }
+                                        }
+                                        Err(IdbWireError::PayloadTooLarge)
+                                    }
+                                };
+                                deliver_event(
+                                    client,
+                                    &route,
+                                    answer.take(),
+                                    ctx.as_deref(),
+                                    IdbClientEvent::OpResult {
+                                        transaction_id,
+                                        request_id,
+                                        result: wire_result,
+                                    },
+                                );
                             },
                         );
+                    }
                 }
-                if resolved.is_none() {
-                    deliver_event(client, &route, answer.take(), ctx.as_deref(), wire_event);
-                    return;
-                }
-                event_live_renderers.export_blobs_and_send(
-                    route.renderer_id,
-                    &event_blobs,
-                    resolved.as_ref(),
-                    |wire_blobs| {
-                        fill_event_blobs(&mut wire_event, wire_blobs, &counts);
-                        deliver_event(client, &route, answer.take(), ctx.as_deref(), wire_event);
-                    },
-                );
                 // Still here, the renderer has gone, and nothing waits on it.
                 if let Some(answer) = answer {
                     answer.forget();
@@ -605,18 +771,25 @@ impl IndexedDbHost {
     }
 
     /// Forwards an already-authorized request for `client` using the trusted
-    /// `storage_key` resolved on `IoThreadHost` and any pre-resolved write
-    /// blobs extracted via [`resolve_write_blobs`], with what answers it
+    /// `storage_key` resolved on `IoThreadHost`, the pre-decoded `SubmitOp`
+    /// payload (from [`decode_submit_op`]), and any pre-resolved write blobs
+    /// extracted via [`resolve_write_blobs`], with what answers it
     /// ([`IdbAnswer::of`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards IO-thread-decoded request, blobs, and reply handle cleanly without double-decoding"
+    )]
     pub(crate) fn dispatch(
         &self,
         client: ClientId,
+        renderer_id: u64,
         storage_key: StorageKey,
         request: IdbHostRequest,
+        decoded_op: Option<IdbWireOp>,
         staged_blobs: Vec<StagedBlobInput>,
         answer: Option<IdbAnswer>,
     ) {
-        let max_name_units = MAX_IPC_PAYLOAD_BYTES / 2;
+        let max_name_units = MAX_IDB_NAME_UTF16_UNITS;
         match (request, answer) {
             (IdbHostRequest::Databases { .. }, Some(answer)) => {
                 self.context.databases(client, answer, storage_key);
@@ -630,8 +803,13 @@ impl IndexedDbHost {
                     });
                     return;
                 }
-                self.context
-                    .open_database(client, answer, storage_key, name, version);
+                self.context.open_database(
+                    client,
+                    answer,
+                    storage_key,
+                    IdbString(name.into_inner()),
+                    version,
+                );
             }
             (IdbHostRequest::DeleteDatabase { name, .. }, Some(answer)) => {
                 if name.len() > max_name_units {
@@ -642,8 +820,12 @@ impl IndexedDbHost {
                     });
                     return;
                 }
-                self.context
-                    .delete_database(client, answer, storage_key, name);
+                self.context.delete_database(
+                    client,
+                    answer,
+                    storage_key,
+                    IdbString(name.into_inner()),
+                );
             }
             (
                 IdbHostRequest::AckVersionChange {
@@ -685,7 +867,7 @@ impl IndexedDbHost {
                 },
                 Some(answer),
             ) => {
-                if scope.len() > MAX_SCOPE_STORES {
+                if scope.len() > MAX_IDB_SCOPE_STORES {
                     answer.respond(IdbClientEvent::TransactionAbort {
                         transaction_id,
                         error: IdbWireError::PayloadTooLarge,
@@ -697,19 +879,26 @@ impl IndexedDbHost {
                     ConnectionId(connection_id),
                     answer,
                     mode,
-                    scope,
+                    scope.into_inner(),
                 );
             }
-            (
-                IdbHostRequest::SubmitOp {
-                    transaction_id, op, ..
-                },
-                Some(answer),
-            ) => {
+            (IdbHostRequest::SubmitOp { transaction_id, .. }, Some(answer)) => {
                 let tx_id = TransactionId(transaction_id);
+                let Some(op) = decoded_op else {
+                    let request_id = answer.id();
+                    answer.respond(IdbClientEvent::OpResult {
+                        transaction_id,
+                        request_id,
+                        result: Err(IdbWireError::InvalidState),
+                    });
+                    return;
+                };
                 let is_populate = matches!(op, IdbWireOp::PopulateIndex { .. });
                 match validate_and_stage_op(op, staged_blobs, max_name_units) {
-                    StagedOpPlan::Immediate(result) => {
+                    StagedOpPlan::Immediate {
+                        result,
+                        staged_bytes,
+                    } => {
                         let outcome = match result {
                             Ok(tx_op) => ReadyOutcome::Submit(tx_op),
                             Err(error) if is_populate => {
@@ -719,17 +908,64 @@ impl IndexedDbHost {
                             }
                             Err(error) => ReadyOutcome::OpError(error),
                         };
-                        let mut guard = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(queue) = guard.queues.get_mut(&(client, tx_id)) {
-                            queue
-                                .items
-                                .push_back(StagedTxItem::Ready { answer, outcome });
-                        } else {
-                            dispatch_ready_outcome(&self.context, client, tx_id, answer, outcome);
+                        let overflowed = {
+                            let mut guard =
+                                self.staging.lock().unwrap_or_else(PoisonError::into_inner);
+                            if guard.queues.contains_key(&(client, tx_id)) {
+                                if guard.can_enqueue(renderer_id, staged_bytes) {
+                                    guard.charge(renderer_id, staged_bytes);
+                                    if let Some(queue) = guard.queues.get_mut(&(client, tx_id)) {
+                                        queue.queued_bytes =
+                                            queue.queued_bytes.saturating_add(staged_bytes);
+                                        queue.queued_ops = queue.queued_ops.saturating_add(1);
+                                        queue.items.push_back(StagedTxItem::Ready {
+                                            answer,
+                                            outcome,
+                                            staged_bytes,
+                                        });
+                                    }
+                                    None
+                                } else {
+                                    let removed = guard.remove_queue(&(client, tx_id));
+                                    self.context.abort_transaction(
+                                        client,
+                                        tx_id,
+                                        IdbError::PayloadTooLarge,
+                                    );
+                                    Some((answer, removed))
+                                }
+                            } else {
+                                dispatch_ready_outcome(
+                                    &self.context,
+                                    client,
+                                    tx_id,
+                                    answer,
+                                    outcome,
+                                );
+                                None
+                            }
+                        };
+                        if let Some((answer, removed)) = overflowed {
+                            answer.forget();
+                            if let Some(queue) = removed {
+                                queue.forget();
+                            }
                         }
                     }
-                    StagedOpPlan::NeedsPrefetch { template, blobs } => {
-                        self.enqueue_remote_write(client, tx_id, answer, template, blobs);
+                    StagedOpPlan::NeedsPrefetch {
+                        template,
+                        blobs,
+                        staged_bytes,
+                    } => {
+                        self.enqueue_remote_write(
+                            client,
+                            renderer_id,
+                            tx_id,
+                            answer,
+                            template,
+                            blobs,
+                            staged_bytes,
+                        );
                     }
                 }
             }
@@ -753,7 +989,7 @@ impl IndexedDbHost {
                 let tx_id = TransactionId(transaction_id);
                 let removed = {
                     let mut guard = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
-                    let removed = guard.queues.remove(&(client, tx_id));
+                    let removed = guard.remove_queue(&(client, tx_id));
                     self.context
                         .abort_transaction(client, tx_id, from_wire_error(error));
                     removed
@@ -823,24 +1059,47 @@ impl IndexedDbHost {
         answer.respond(event);
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "remote write prefetch binds client, renderer accounting, transaction, reply, template, blobs, and byte charge"
+    )]
     fn enqueue_remote_write(
         &self,
         client: ClientId,
+        renderer_id: u64,
         tx_id: TransactionId,
         answer: IdbAnswer,
         template: WriteOpTemplate,
         staged_blobs: Vec<StagedBlobInput>,
+        staged_bytes: usize,
     ) {
         let tx_key = (client, tx_id);
         let ids = {
             let mut guard = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
+            if !guard.can_enqueue(renderer_id, staged_bytes) {
+                let removed = guard.remove_queue(&tx_key);
+                self.context
+                    .abort_transaction(client, tx_id, IdbError::PayloadTooLarge);
+                drop(guard);
+                answer.forget();
+                if let Some(queue) = removed {
+                    queue.forget();
+                }
+                return;
+            }
             let next_seq = guard.next_seq;
             let Some(updated_seq) = next_seq.checked_add(1) else {
                 let outcome = ReadyOutcome::OpError(unknown_blob_error());
-                if let Some(queue) = guard.queues.get_mut(&tx_key) {
-                    queue
-                        .items
-                        .push_back(StagedTxItem::Ready { answer, outcome });
+                if guard.queues.contains_key(&tx_key) {
+                    guard.charge(renderer_id, 0);
+                    if let Some(queue) = guard.queues.get_mut(&tx_key) {
+                        queue.queued_ops = queue.queued_ops.saturating_add(1);
+                        queue.items.push_back(StagedTxItem::Ready {
+                            answer,
+                            outcome,
+                            staged_bytes: 0,
+                        });
+                    }
                 } else {
                     dispatch_ready_outcome(&self.context, client, tx_id, answer, outcome);
                 }
@@ -865,19 +1124,26 @@ impl IndexedDbHost {
                 guard.queues.insert(
                     tx_key,
                     TxStagingQueue {
+                        renderer_id,
                         generation: next_gen,
+                        queued_bytes: 0,
+                        queued_ops: 0,
                         items: VecDeque::new(),
                     },
                 );
                 next_gen
             };
             guard.next_seq = updated_seq;
+            guard.charge(renderer_id, staged_bytes);
             if let Some(queue) = guard.queues.get_mut(&tx_key) {
+                queue.queued_bytes = queue.queued_bytes.saturating_add(staged_bytes);
+                queue.queued_ops = queue.queued_ops.saturating_add(1);
                 queue.items.push_back(StagedTxItem::PendingRemote {
                     seq: next_seq,
                     answer,
                     ready: None,
                     abort: None,
+                    staged_bytes,
                 });
             }
             (generation, next_seq)
@@ -896,6 +1162,7 @@ impl IndexedDbHost {
             let mut aborts_to_drop = Vec::new();
             {
                 let mut guard = staging.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut released = None;
                 let mut should_remove = false;
                 if let Some(queue) = guard.queues.get_mut(&tx_key)
                     && queue.generation == generation
@@ -916,11 +1183,16 @@ impl IndexedDbHost {
                             break;
                         }
                     }
-                    drain_ready_front(&context, client, tx_id, queue);
+                    let (freed_bytes, freed_ops) =
+                        drain_ready_front(&context, client, tx_id, queue);
+                    released = Some((queue.renderer_id, freed_bytes, freed_ops));
                     should_remove = queue.items.is_empty();
                 }
+                if let Some((rid, freed_bytes, freed_ops)) = released {
+                    guard.release(rid, freed_bytes, freed_ops);
+                }
                 if should_remove {
-                    guard.queues.remove(&tx_key);
+                    let _ = guard.remove_queue(&tx_key);
                 }
             }
             drop(aborts_to_drop);
@@ -962,7 +1234,7 @@ impl IndexedDbHost {
                 .filter(|(cid, _)| *cid == client)
                 .collect();
             for key in keys {
-                if let Some(queue) = guard.queues.remove(&key) {
+                if let Some(queue) = guard.remove_queue(&key) {
                     removed.push(queue);
                 }
             }
@@ -975,13 +1247,11 @@ impl IndexedDbHost {
     /// [`BlobLease`]s, and their operations, failed. Called during partition
     /// teardown before `BlobStorageContext::close`.
     pub(crate) fn clear_staging(&self) {
-        let drained: Vec<(TxKey, TxStagingQueue)> = self
+        let drained = self
             .staging
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .queues
-            .drain()
-            .collect();
+            .clear_all();
         drop(drained);
     }
 
@@ -1094,7 +1364,7 @@ impl IndexedDbHost {
 }
 
 fn unknown_blob_error() -> IdbWireError {
-    IdbWireError::Unknown("failed to read blob payload".to_owned())
+    IdbWireError::unknown("failed to read blob payload")
 }
 
 fn dispatch_ready_outcome(
@@ -1130,7 +1400,9 @@ fn drain_ready_front(
     client: ClientId,
     tx_id: TransactionId,
     queue: &mut TxStagingQueue,
-) {
+) -> (usize, usize) {
+    let mut freed_bytes: usize = 0;
+    let mut freed_ops: usize = 0;
     loop {
         let front_ready = match queue.items.front() {
             Some(StagedTxItem::Ready { .. } | StagedTxItem::Commit) => true,
@@ -1144,12 +1416,21 @@ fn drain_ready_front(
             break;
         };
         match item {
-            StagedTxItem::Ready { answer, outcome }
+            StagedTxItem::Ready {
+                answer,
+                outcome,
+                staged_bytes,
+            }
             | StagedTxItem::PendingRemote {
                 answer,
                 ready: Some(outcome),
+                staged_bytes,
                 ..
             } => {
+                queue.queued_bytes = queue.queued_bytes.saturating_sub(staged_bytes);
+                queue.queued_ops = queue.queued_ops.saturating_sub(1);
+                freed_bytes = freed_bytes.saturating_add(staged_bytes);
+                freed_ops = freed_ops.saturating_add(1);
                 dispatch_ready_outcome(context, client, tx_id, answer, outcome);
             }
             // `front_ready` stops at it; dropped, its answer would fail it.
@@ -1159,6 +1440,7 @@ fn drain_ready_front(
             }
         }
     }
+    (freed_bytes, freed_ops)
 }
 
 async fn read_consumer_exact(
@@ -1317,14 +1599,20 @@ impl BlobCollector {
     }
 }
 
-fn fill_event_blobs(event: &mut IdbClientEvent, wire_blobs: Vec<SerializedBlob>, counts: &[usize]) {
-    let IdbClientEvent::OpResult {
-        result: Ok(op_result),
-        ..
-    } = event
-    else {
-        return;
-    };
+enum PreparedEvent {
+    Ready(IdbClientEvent),
+    OpResult {
+        transaction_id: u64,
+        request_id: u64,
+        op_result: IdbWireOpResult,
+    },
+}
+
+fn fill_op_result_blobs(
+    op_result: &mut IdbWireOpResult,
+    wire_blobs: Vec<SerializedBlob>,
+    counts: &[usize],
+) {
     let mut blobs = wire_blobs.into_iter();
     let mut count_iter = counts.iter().copied();
     let mut take_into = |slot: &mut Vec<SerializedBlob>| {
@@ -1424,7 +1712,7 @@ fn to_wire_error(err: IdbError) -> IdbWireError {
         IdbError::Syntax => IdbWireError::Syntax,
         IdbError::TransactionInactive => IdbWireError::TransactionInactive,
         IdbError::PayloadTooLarge => IdbWireError::PayloadTooLarge,
-        IdbError::Unknown(msg) => IdbWireError::Unknown(msg),
+        IdbError::Unknown(msg) => IdbWireError::unknown(msg),
     }
 }
 
@@ -1442,47 +1730,50 @@ fn from_wire_error(err: IdbWireError) -> IdbError {
         IdbWireError::Syntax => IdbError::Syntax,
         IdbWireError::TransactionInactive => IdbError::TransactionInactive,
         IdbWireError::PayloadTooLarge => IdbError::PayloadTooLarge,
-        IdbWireError::Unknown(mut msg) => {
-            if msg.len() > MAX_ERROR_MESSAGE_BYTES {
-                let mut end = MAX_ERROR_MESSAGE_BYTES;
-                while end > 0 && !msg.is_char_boundary(end) {
-                    end = end.saturating_sub(1);
-                }
-                msg.truncate(end);
-            }
-            IdbError::Unknown(msg)
-        }
+        IdbWireError::Unknown(msg) => IdbError::Unknown(msg.into_inner()),
     }
 }
 
-fn to_wire_event(event: IdbEvent, collector: &mut BlobCollector) -> Option<IdbClientEvent> {
+fn to_wire_event(
+    event: IdbEvent,
+    collector: &mut BlobCollector,
+    client: ClientId,
+    context: Option<&IndexedDbContext>,
+) -> Option<PreparedEvent> {
     Some(match event {
-        IdbEvent::DatabasesResult { request_id, result } => IdbClientEvent::DatabasesResult {
-            request_id: request_id.0,
-            result: result.map_err(to_wire_error),
-        },
+        IdbEvent::DatabasesResult { request_id, result } => {
+            let wire_result = match result {
+                Ok(list) => BoundedIdbDatabases::try_encode(&list)
+                    .map_err(|_| IdbWireError::PayloadTooLarge),
+                Err(err) => Err(to_wire_error(err)),
+            };
+            PreparedEvent::Ready(IdbClientEvent::DatabasesResult {
+                request_id: request_id.0,
+                result: wire_result,
+            })
+        }
         IdbEvent::VersionChange {
             connection_id,
             request_id,
             old_version,
             new_version,
-        } => IdbClientEvent::VersionChange {
+        } => PreparedEvent::Ready(IdbClientEvent::VersionChange {
             connection_id: connection_id.0,
             request_id: request_id.0,
             old_version,
             new_version,
             // Numbered from its client's renderer's count as it is sent.
             browser_request_id: 0,
-        },
+        }),
         IdbEvent::Blocked {
             request_id,
             old_version,
             new_version,
-        } => IdbClientEvent::Blocked {
+        } => PreparedEvent::Ready(IdbClientEvent::Blocked {
             request_id: request_id.0,
             old_version,
             new_version,
-        },
+        }),
         IdbEvent::UpgradeNeeded {
             request_id,
             connection_id,
@@ -1490,92 +1781,109 @@ fn to_wire_event(event: IdbEvent, collector: &mut BlobCollector) -> Option<IdbCl
             old_version,
             new_version,
             metadata,
-        } => IdbClientEvent::UpgradeNeeded {
-            request_id: request_id.0,
-            connection_id: connection_id.0,
-            transaction_id: transaction_id.0,
-            old_version,
-            new_version,
-            metadata,
+        } => match BoundedIdbMetadata::try_encode(&metadata) {
+            Ok(encoded) => PreparedEvent::Ready(IdbClientEvent::UpgradeNeeded {
+                request_id: request_id.0,
+                connection_id: connection_id.0,
+                transaction_id: transaction_id.0,
+                old_version,
+                new_version,
+                metadata: encoded,
+            }),
+            Err(_) => {
+                if let Some(ctx) = context {
+                    ctx.abort_transaction(client, transaction_id, IdbError::PayloadTooLarge);
+                }
+                return None;
+            }
         },
         IdbEvent::OpenSuccess {
             request_id,
             connection_id,
             metadata,
-        } => IdbClientEvent::OpenSuccess {
-            request_id: request_id.0,
-            connection_id: connection_id.0,
-            metadata,
+        } => match BoundedIdbMetadata::try_encode(&metadata) {
+            Ok(encoded) => PreparedEvent::Ready(IdbClientEvent::OpenSuccess {
+                request_id: request_id.0,
+                connection_id: connection_id.0,
+                metadata: encoded,
+            }),
+            Err(_) => {
+                if let Some(ctx) = context {
+                    ctx.close_connection(client, connection_id);
+                }
+                PreparedEvent::Ready(IdbClientEvent::OpenError {
+                    request_id: request_id.0,
+                    error: IdbWireError::PayloadTooLarge,
+                })
+            }
         },
-        IdbEvent::OpenError { request_id, error } => IdbClientEvent::OpenError {
-            request_id: request_id.0,
-            error: to_wire_error(error),
-        },
+        IdbEvent::OpenError { request_id, error } => {
+            PreparedEvent::Ready(IdbClientEvent::OpenError {
+                request_id: request_id.0,
+                error: to_wire_error(error),
+            })
+        }
         IdbEvent::DeleteSuccess {
             request_id,
             old_version,
-        } => IdbClientEvent::DeleteSuccess {
+        } => PreparedEvent::Ready(IdbClientEvent::DeleteSuccess {
             request_id: request_id.0,
             old_version,
-        },
-        IdbEvent::DeleteError { request_id, error } => IdbClientEvent::DeleteError {
-            request_id: request_id.0,
-            error: to_wire_error(error),
-        },
+        }),
+        IdbEvent::DeleteError { request_id, error } => {
+            PreparedEvent::Ready(IdbClientEvent::DeleteError {
+                request_id: request_id.0,
+                error: to_wire_error(error),
+            })
+        }
         IdbEvent::OpResult {
             transaction_id,
             request_id,
             result,
-        } => {
-            let wire_result = match result {
-                Ok(op_result) => Ok(to_wire_op_result(op_result, collector)?),
-                Err(err) => Err(to_wire_error(err)),
-            };
-            IdbClientEvent::OpResult {
+        } => match result {
+            Ok(op_result) => PreparedEvent::OpResult {
                 transaction_id: transaction_id.0,
                 request_id: request_id.0,
-                result: wire_result,
-            }
-        }
-        IdbEvent::TransactionComplete { transaction_id } => IdbClientEvent::TransactionComplete {
-            transaction_id: transaction_id.0,
+                op_result: to_wire_op_result(op_result, collector)?,
+            },
+            Err(err) => PreparedEvent::Ready(IdbClientEvent::OpResult {
+                transaction_id: transaction_id.0,
+                request_id: request_id.0,
+                result: Err(to_wire_error(err)),
+            }),
         },
+        IdbEvent::TransactionComplete { transaction_id } => {
+            PreparedEvent::Ready(IdbClientEvent::TransactionComplete {
+                transaction_id: transaction_id.0,
+            })
+        }
         IdbEvent::TransactionAbort {
             transaction_id,
             error,
-        } => IdbClientEvent::TransactionAbort {
+        } => PreparedEvent::Ready(IdbClientEvent::TransactionAbort {
             transaction_id: transaction_id.0,
             error: to_wire_error(error),
-        },
-        IdbEvent::ConnectionClosed { connection_id } => IdbClientEvent::ConnectionClosed {
-            connection_id: connection_id.0,
-        },
+        }),
+        IdbEvent::ConnectionClosed { connection_id } => {
+            PreparedEvent::Ready(IdbClientEvent::ConnectionClosed {
+                connection_id: connection_id.0,
+            })
+        }
     })
 }
 
-fn validate_key_path_bounds(key_path: &IdbKeyPath, max_units: usize) -> Result<(), IdbWireError> {
-    match key_path {
-        IdbKeyPath::Single(path) => {
-            if path.len() > max_units {
-                return Err(IdbWireError::PayloadTooLarge);
-            }
-        }
-        IdbKeyPath::Sequence(paths) => {
-            if paths.len() > MAX_SCOPE_STORES {
-                return Err(IdbWireError::PayloadTooLarge);
-            }
-            let mut total: usize = 0;
-            for path in paths {
-                total = total
-                    .checked_add(path.len())
-                    .ok_or(IdbWireError::PayloadTooLarge)?;
-                if total > max_units {
-                    return Err(IdbWireError::PayloadTooLarge);
-                }
-            }
-        }
+fn validate_key_path_bounds(key_path: &IdbKeyPath) -> Result<(), IdbWireError> {
+    if !key_path.is_within_bounds() {
+        return Err(IdbWireError::PayloadTooLarge);
     }
     Ok(())
+}
+
+fn validate_range(range: &IdbKeyRange) -> Result<(), IdbWireError> {
+    if !range.is_within_ipc_limit() {
+        return Err(IdbWireError::PayloadTooLarge);
+    }
+    range.validate().map_err(|_| IdbWireError::Data)
 }
 
 fn convert_query_source(source: IdbWireQuerySource) -> QuerySource {
@@ -1591,7 +1899,7 @@ fn validate_wire_index_keys(
     groups: &[IdbWireIndexKeys],
     total_bytes: &mut usize,
 ) -> Result<(), IdbWireError> {
-    if groups.len() > MAX_SCOPE_STORES {
+    if groups.len() > MAX_IDB_SCOPE_STORES {
         return Err(IdbWireError::PayloadTooLarge);
     }
     for group in groups {
@@ -1612,7 +1920,7 @@ fn validate_resolved_index_keys(
     groups: Vec<IdbWireResolvedIndexKeys>,
     total_bytes: &mut usize,
 ) -> Result<Vec<IndexKeys>, IdbWireError> {
-    if groups.len() > MAX_SCOPE_STORES {
+    if groups.len() > MAX_IDB_SCOPE_STORES {
         return Err(IdbWireError::PayloadTooLarge);
     }
     let mut out = Vec::with_capacity(groups.len());
@@ -1676,10 +1984,15 @@ fn validate_backfill(
     Ok(out)
 }
 
+enum ClassifiedBlobs {
+    Inline(Vec<BlobInput>),
+    NeedsPrefetch(Vec<StagedBlobInput>),
+}
+
 fn classify_staged_blobs(
-    value_len: usize,
+    base_bytes: usize,
     staged_blobs: Vec<StagedBlobInput>,
-) -> Result<Result<Vec<BlobInput>, Vec<StagedBlobInput>>, IdbWireError> {
+) -> Result<(ClassifiedBlobs, usize), IdbWireError> {
     if staged_blobs.len() > MAX_BLOB_ITEMS {
         return Err(IdbWireError::PayloadTooLarge);
     }
@@ -1687,7 +2000,7 @@ fn classify_staged_blobs(
         .iter()
         .any(|blob| !matches!(blob.data, StagedBlobData::Inline(_)));
     let limit = u64::try_from(MAX_IPC_PAYLOAD_BYTES).unwrap_or(u64::MAX);
-    let mut total = u64::try_from(value_len).unwrap_or(u64::MAX);
+    let mut total = u64::try_from(base_bytes).unwrap_or(u64::MAX);
     for blob in &staged_blobs {
         if matches!(blob.data, StagedBlobData::Broken) {
             return Err(unknown_blob_error());
@@ -1695,14 +2008,15 @@ fn classify_staged_blobs(
         total = total.saturating_add(blob.size);
         if total > limit {
             return Err(if has_non_inline {
-                IdbWireError::Unknown("blob payload exceeds maximum size".to_owned())
+                IdbWireError::unknown("blob payload exceeds maximum size")
             } else {
                 IdbWireError::PayloadTooLarge
             });
         }
     }
+    let staged_bytes = usize::try_from(total).unwrap_or(MAX_IPC_PAYLOAD_BYTES);
     if has_non_inline {
-        return Ok(Err(staged_blobs));
+        return Ok((ClassifiedBlobs::NeedsPrefetch(staged_blobs), staged_bytes));
     }
     let mut inline = Vec::with_capacity(staged_blobs.len());
     for blob in staged_blobs {
@@ -1714,18 +2028,28 @@ fn classify_staged_blobs(
             });
         }
     }
-    Ok(Ok(inline))
+    Ok((ClassifiedBlobs::Inline(inline), staged_bytes))
 }
 
 fn finish_write_plan(
     template: WriteOpTemplate,
-    value_len: usize,
+    total_bytes: usize,
     staged_blobs: Vec<StagedBlobInput>,
 ) -> StagedOpPlan {
-    match classify_staged_blobs(value_len, staged_blobs) {
-        Ok(Ok(inline)) => StagedOpPlan::Immediate(Ok(template.into_tx_op(inline))),
-        Ok(Err(blobs)) => StagedOpPlan::NeedsPrefetch { template, blobs },
-        Err(error) => StagedOpPlan::Immediate(Err(error)),
+    match classify_staged_blobs(total_bytes, staged_blobs) {
+        Ok((ClassifiedBlobs::Inline(inline), staged_bytes)) => StagedOpPlan::Immediate {
+            result: Ok(template.into_tx_op(inline)),
+            staged_bytes,
+        },
+        Ok((ClassifiedBlobs::NeedsPrefetch(blobs), staged_bytes)) => StagedOpPlan::NeedsPrefetch {
+            template,
+            blobs,
+            staged_bytes,
+        },
+        Err(error) => StagedOpPlan::Immediate {
+            result: Err(error),
+            staged_bytes: 0,
+        },
     }
 }
 
@@ -1743,25 +2067,39 @@ fn validate_and_stage_op(
             index_keys,
             no_overwrite,
         } => {
-            let value_len = value.len();
-            let mut total_bytes = value_len;
+            let mut total_bytes = value.len();
             if total_bytes > MAX_IPC_PAYLOAD_BYTES {
-                return StagedOpPlan::Immediate(Err(IdbWireError::PayloadTooLarge));
+                return StagedOpPlan::Immediate {
+                    result: Err(IdbWireError::PayloadTooLarge),
+                    staged_bytes: 0,
+                };
             }
             if let Some(ref encoded) = key {
                 let Some(next) = total_bytes.checked_add(encoded.as_bytes().len()) else {
-                    return StagedOpPlan::Immediate(Err(IdbWireError::PayloadTooLarge));
+                    return StagedOpPlan::Immediate {
+                        result: Err(IdbWireError::PayloadTooLarge),
+                        staged_bytes: 0,
+                    };
                 };
                 total_bytes = next;
                 if total_bytes > MAX_IPC_PAYLOAD_BYTES {
-                    return StagedOpPlan::Immediate(Err(IdbWireError::PayloadTooLarge));
+                    return StagedOpPlan::Immediate {
+                        result: Err(IdbWireError::PayloadTooLarge),
+                        staged_bytes: 0,
+                    };
                 }
                 if encoded.validate().is_err() {
-                    return StagedOpPlan::Immediate(Err(IdbWireError::Data));
+                    return StagedOpPlan::Immediate {
+                        result: Err(IdbWireError::Data),
+                        staged_bytes: 0,
+                    };
                 }
             }
             if let Err(error) = validate_wire_index_keys(&index_keys, &mut total_bytes) {
-                return StagedOpPlan::Immediate(Err(error));
+                return StagedOpPlan::Immediate {
+                    result: Err(error),
+                    staged_bytes: 0,
+                };
             }
             let template = WriteOpTemplate::Put {
                 store_id,
@@ -1770,7 +2108,7 @@ fn validate_and_stage_op(
                 index_keys,
                 no_overwrite,
             };
-            finish_write_plan(template, value_len, staged_blobs)
+            finish_write_plan(template, total_bytes, staged_blobs)
         }
         IdbWireOp::CursorUpdate {
             cursor_id,
@@ -1778,30 +2116,46 @@ fn validate_and_stage_op(
             blobs: _,
             index_keys,
         } => {
-            let value_len = value.len();
-            let mut total_bytes = value_len;
+            let mut total_bytes = value.len();
             if total_bytes > MAX_IPC_PAYLOAD_BYTES {
-                return StagedOpPlan::Immediate(Err(IdbWireError::PayloadTooLarge));
+                return StagedOpPlan::Immediate {
+                    result: Err(IdbWireError::PayloadTooLarge),
+                    staged_bytes: 0,
+                };
             }
             let converted = match validate_resolved_index_keys(index_keys, &mut total_bytes) {
                 Ok(converted) => converted,
-                Err(error) => return StagedOpPlan::Immediate(Err(error)),
+                Err(error) => {
+                    return StagedOpPlan::Immediate {
+                        result: Err(error),
+                        staged_bytes: 0,
+                    };
+                }
             };
             let template = WriteOpTemplate::CursorUpdate {
                 cursor_id: CursorId(cursor_id),
                 value: Vec::from(value),
                 index_keys: converted,
             };
-            finish_write_plan(template, value_len, staged_blobs)
+            finish_write_plan(template, total_bytes, staged_blobs)
         }
-        other => StagedOpPlan::Immediate(validate_and_convert_non_write_op(other, max_name_units)),
+        other => match validate_and_convert_non_write_op(other, max_name_units) {
+            Ok((tx_op, staged_bytes)) => StagedOpPlan::Immediate {
+                result: Ok(tx_op),
+                staged_bytes,
+            },
+            Err(error) => StagedOpPlan::Immediate {
+                result: Err(error),
+                staged_bytes: 0,
+            },
+        },
     }
 }
 
 fn validate_and_convert_non_write_op(
     op: IdbWireOp,
     max_name_units: usize,
-) -> Result<TxOp, IdbWireError> {
+) -> Result<(TxOp, usize), IdbWireError> {
     Ok(match op {
         IdbWireOp::CreateObjectStore {
             store_id,
@@ -1813,21 +2167,26 @@ fn validate_and_convert_non_write_op(
                 return Err(IdbWireError::PayloadTooLarge);
             }
             if let Some(ref kp) = key_path {
-                validate_key_path_bounds(kp, max_name_units)?;
+                validate_key_path_bounds(kp)?;
             }
-            TxOp::CreateObjectStore {
-                store_id,
-                name,
-                key_path,
-                auto_increment,
-            }
+            let bytes = name.len().saturating_mul(2);
+            (
+                TxOp::CreateObjectStore {
+                    store_id,
+                    name,
+                    key_path,
+                    auto_increment,
+                },
+                bytes,
+            )
         }
-        IdbWireOp::DeleteObjectStore { store_id } => TxOp::DeleteObjectStore { store_id },
+        IdbWireOp::DeleteObjectStore { store_id } => (TxOp::DeleteObjectStore { store_id }, 0),
         IdbWireOp::RenameObjectStore { store_id, new_name } => {
             if new_name.len() > max_name_units {
                 return Err(IdbWireError::PayloadTooLarge);
             }
-            TxOp::RenameObjectStore { store_id, new_name }
+            let bytes = new_name.len().saturating_mul(2);
+            (TxOp::RenameObjectStore { store_id, new_name }, bytes)
         }
         IdbWireOp::CreateIndex {
             store_id,
@@ -1840,27 +2199,50 @@ fn validate_and_convert_non_write_op(
             if name.len() > max_name_units {
                 return Err(IdbWireError::PayloadTooLarge);
             }
-            validate_key_path_bounds(&key_path, max_name_units)?;
-            TxOp::CreateIndex {
-                store_id,
-                index_id,
-                name,
-                key_path,
-                unique,
-                multi_entry,
-                backfill: Vec::new(),
-            }
+            validate_key_path_bounds(&key_path)?;
+            let bytes = name.len().saturating_mul(2);
+            (
+                TxOp::CreateIndex {
+                    store_id,
+                    index_id,
+                    name,
+                    key_path,
+                    unique,
+                    multi_entry,
+                    backfill: Vec::new(),
+                },
+                bytes,
+            )
         }
         IdbWireOp::PopulateIndex {
             store_id,
             index_id,
             entries,
-        } => TxOp::PopulateIndex {
-            store_id,
-            index_id,
-            entries: validate_backfill(entries)?,
-        },
-        IdbWireOp::DeleteIndex { store_id, index_id } => TxOp::DeleteIndex { store_id, index_id },
+        } => {
+            let entries = validate_backfill(entries)?;
+            let bytes: usize = entries
+                .iter()
+                .map(|e| {
+                    e.primary_key.as_bytes().len().saturating_add(
+                        e.keys
+                            .iter()
+                            .map(|k| k.as_bytes().len())
+                            .fold(0_usize, usize::saturating_add),
+                    )
+                })
+                .fold(0_usize, usize::saturating_add);
+            (
+                TxOp::PopulateIndex {
+                    store_id,
+                    index_id,
+                    entries,
+                },
+                bytes,
+            )
+        }
+        IdbWireOp::DeleteIndex { store_id, index_id } => {
+            (TxOp::DeleteIndex { store_id, index_id }, 0)
+        }
         IdbWireOp::RenameIndex {
             store_id,
             index_id,
@@ -1869,66 +2251,91 @@ fn validate_and_convert_non_write_op(
             if new_name.len() > max_name_units {
                 return Err(IdbWireError::PayloadTooLarge);
             }
-            TxOp::RenameIndex {
-                store_id,
-                index_id,
-                new_name,
-            }
+            let bytes = new_name.len().saturating_mul(2);
+            (
+                TxOp::RenameIndex {
+                    store_id,
+                    index_id,
+                    new_name,
+                },
+                bytes,
+            )
         }
         IdbWireOp::Put { .. } | IdbWireOp::CursorUpdate { .. } => {
             return Err(IdbWireError::InvalidState);
         }
         IdbWireOp::Delete { store_id, range } => {
-            range.validate().map_err(|_| IdbWireError::Data)?;
-            TxOp::Delete { store_id, range }
+            validate_range(&range)?;
+            let bytes = range.encoded_len().unwrap_or(0);
+            (TxOp::Delete { store_id, range }, bytes)
         }
-        IdbWireOp::Clear { store_id } => TxOp::Clear { store_id },
+        IdbWireOp::Clear { store_id } => (TxOp::Clear { store_id }, 0),
         IdbWireOp::Get { source, range } => {
-            range.validate().map_err(|_| IdbWireError::Data)?;
-            TxOp::Get {
-                source: convert_query_source(source),
-                range,
-            }
+            validate_range(&range)?;
+            let bytes = range.encoded_len().unwrap_or(0);
+            (
+                TxOp::Get {
+                    source: convert_query_source(source),
+                    range,
+                },
+                bytes,
+            )
         }
         IdbWireOp::GetKey { source, range } => {
-            range.validate().map_err(|_| IdbWireError::Data)?;
-            TxOp::GetKey {
-                source: convert_query_source(source),
-                range,
-            }
+            validate_range(&range)?;
+            let bytes = range.encoded_len().unwrap_or(0);
+            (
+                TxOp::GetKey {
+                    source: convert_query_source(source),
+                    range,
+                },
+                bytes,
+            )
         }
         IdbWireOp::GetAll {
             source,
             range,
             count,
         } => {
-            range.validate().map_err(|_| IdbWireError::Data)?;
-            TxOp::GetAll {
-                source: convert_query_source(source),
-                range,
-                count,
-            }
+            validate_range(&range)?;
+            let bytes = range.encoded_len().unwrap_or(0);
+            (
+                TxOp::GetAll {
+                    source: convert_query_source(source),
+                    range,
+                    count,
+                },
+                bytes,
+            )
         }
         IdbWireOp::GetAllKeys {
             source,
             range,
             count,
         } => {
-            range.validate().map_err(|_| IdbWireError::Data)?;
-            TxOp::GetAllKeys {
-                source: convert_query_source(source),
-                range,
-                count,
-            }
+            validate_range(&range)?;
+            let bytes = range.encoded_len().unwrap_or(0);
+            (
+                TxOp::GetAllKeys {
+                    source: convert_query_source(source),
+                    range,
+                    count,
+                },
+                bytes,
+            )
         }
         IdbWireOp::Count { source, range } => {
-            range.validate().map_err(|_| IdbWireError::Data)?;
-            TxOp::Count {
-                source: convert_query_source(source),
-                range,
-            }
+            validate_range(&range)?;
+            let bytes = range.encoded_len().unwrap_or(0);
+            (
+                TxOp::Count {
+                    source: convert_query_source(source),
+                    range,
+                },
+                bytes,
+            )
         }
-        IdbWireOp::ScanStoreRecords { store_id } => TxOp::ScanStoreRecords { store_id },
+        IdbWireOp::ScanStoreRecords { store_id } => (TxOp::ScanStoreRecords { store_id }, 0),
         IdbWireOp::OpenCursor {
             cursor_id,
             source,
@@ -1936,45 +2343,65 @@ fn validate_and_convert_non_write_op(
             direction,
             key_only,
         } => {
-            range.validate().map_err(|_| IdbWireError::Data)?;
-            TxOp::OpenCursor {
-                cursor_id: CursorId(cursor_id),
-                source: convert_query_source(source),
-                range,
-                direction,
-                key_only,
-            }
+            validate_range(&range)?;
+            let bytes = range.encoded_len().unwrap_or(0);
+            (
+                TxOp::OpenCursor {
+                    cursor_id: CursorId(cursor_id),
+                    source: convert_query_source(source),
+                    range,
+                    direction,
+                    key_only,
+                },
+                bytes,
+            )
         }
-        IdbWireOp::CursorAdvance { cursor_id, count } => TxOp::CursorAdvance {
-            cursor_id: CursorId(cursor_id),
-            count,
-        },
+        IdbWireOp::CursorAdvance { cursor_id, count } => (
+            TxOp::CursorAdvance {
+                cursor_id: CursorId(cursor_id),
+                count,
+            },
+            0,
+        ),
         IdbWireOp::CursorContinue {
             cursor_id,
             key,
             primary_key,
         } => {
+            let mut total_bytes = 0_usize;
             if let Some(ref k) = key {
-                if k.as_bytes().len() > MAX_IPC_PAYLOAD_BYTES {
+                total_bytes = total_bytes
+                    .checked_add(k.as_bytes().len())
+                    .ok_or(IdbWireError::PayloadTooLarge)?;
+                if total_bytes > MAX_IPC_PAYLOAD_BYTES {
                     return Err(IdbWireError::PayloadTooLarge);
                 }
                 k.validate().map_err(|_| IdbWireError::Data)?;
             }
             if let Some(ref pk) = primary_key {
-                if pk.as_bytes().len() > MAX_IPC_PAYLOAD_BYTES {
+                total_bytes = total_bytes
+                    .checked_add(pk.as_bytes().len())
+                    .ok_or(IdbWireError::PayloadTooLarge)?;
+                if total_bytes > MAX_IPC_PAYLOAD_BYTES {
                     return Err(IdbWireError::PayloadTooLarge);
                 }
                 pk.validate().map_err(|_| IdbWireError::Data)?;
             }
-            TxOp::CursorContinue {
-                cursor_id: CursorId(cursor_id),
-                key,
-                primary_key,
-            }
+            (
+                TxOp::CursorContinue {
+                    cursor_id: CursorId(cursor_id),
+                    key,
+                    primary_key,
+                },
+                total_bytes,
+            )
         }
-        IdbWireOp::CursorDelete { cursor_id } => TxOp::CursorDelete {
-            cursor_id: CursorId(cursor_id),
-        },
+        IdbWireOp::CursorDelete { cursor_id } => (
+            TxOp::CursorDelete {
+                cursor_id: CursorId(cursor_id),
+            },
+            0,
+        ),
     })
 }
 
@@ -2049,8 +2476,19 @@ mod tests {
     use ::blob_storage::BlobStorageConfig;
     use net::{NetworkContext, NetworkContextParams};
     use protocol::blob::{BlobPartWire, WireBlobId};
-    use protocol::indexed_db::{IdbKey, IdbKeyRange, IdbSource, IdbString, IdbTransactionMode};
+    use protocol::indexed_db::{
+        BoundedIdbName, BoundedIdbOp, BoundedIdbScope, IdbKey, IdbKeyRange, IdbSource, IdbString,
+        IdbTransactionMode,
+    };
     use protocol::request::RequestFailure;
+
+    fn bounded_name(s: &str) -> BoundedIdbName {
+        BoundedIdbName::try_new(IdbString::from_utf8(s).0).unwrap()
+    }
+
+    fn bounded_op(op: IdbWireOp) -> BoundedIdbOp {
+        BoundedIdbOp::try_encode(&op).unwrap()
+    }
 
     use super::*;
 
@@ -2242,9 +2680,17 @@ mod tests {
             request: IdbHostRequest,
             staged: Vec<StagedBlobInput>,
         ) {
+            let decoded_op = decode_submit_op(&request).unwrap();
             let answer = IdbAnswer::of(&request, None, 1, &self.to_renderer);
-            self.host
-                .dispatch(client, self.storage_key.clone(), request, staged, answer);
+            self.host.dispatch(
+                client,
+                self.renderer_id,
+                self.storage_key.clone(),
+                request,
+                decoded_op,
+                staged,
+                answer,
+            );
         }
 
         fn next_event(&mut self) -> IdbClientEvent {
@@ -2275,7 +2721,7 @@ mod tests {
                 IdbHostRequest::Open {
                     source: Self::source(),
                     request_id: req_id,
-                    name: IdbString::from_utf8(name),
+                    name: bounded_name(name),
                     version: Some(1),
                 },
                 Vec::new(),
@@ -2294,12 +2740,12 @@ mod tests {
                     source: Self::source(),
                     transaction_id: upgrade_tx,
                     request_id: req_id + 1,
-                    op: IdbWireOp::CreateObjectStore {
+                    op: bounded_op(IdbWireOp::CreateObjectStore {
                         store_id: 1,
                         name: IdbString::from_utf8("s"),
                         key_path: None,
                         auto_increment: false,
-                    },
+                    }),
                 },
                 Vec::new(),
             );
@@ -2332,7 +2778,7 @@ mod tests {
                     connection_id: conn_id,
                     transaction_id: tx_id,
                     mode: IdbTransactionMode::ReadWrite,
-                    scope: vec![1],
+                    scope: BoundedIdbScope::try_new(vec![1]).unwrap(),
                 },
                 Vec::new(),
             );
@@ -2369,6 +2815,17 @@ mod tests {
         }
     }
 
+    fn put_op(key: f64, value: &[u8], blobs: Vec<SerializedBlob>) -> IdbWireOp {
+        IdbWireOp::Put {
+            store_id: 1,
+            key: Some(IdbKey::Number(key).encode().unwrap()),
+            value: BigBuffer::copy_from_slice(value),
+            blobs,
+            index_keys: Vec::new(),
+            no_overwrite: false,
+        }
+    }
+
     fn put_request(
         tx_id: u64,
         req_id: u64,
@@ -2380,14 +2837,7 @@ mod tests {
             source: Harness::source(),
             transaction_id: tx_id,
             request_id: req_id,
-            op: IdbWireOp::Put {
-                store_id: 1,
-                key: Some(IdbKey::Number(key).encode().unwrap()),
-                value: BigBuffer::copy_from_slice(value),
-                blobs,
-                index_keys: Vec::new(),
-                no_overwrite: false,
-            },
+            op: bounded_op(put_op(key, value, blobs)),
         }
     }
 
@@ -2414,9 +2864,7 @@ mod tests {
             )
             .unwrap();
 
-        let mut req = put_request(
-            1,
-            1,
+        let mut req = put_op(
             1.0,
             b"v",
             vec![
@@ -2458,7 +2906,7 @@ mod tests {
                 },
             ],
         );
-        let staged = resolve_write_blobs(&blobs, rid, &mut req).unwrap();
+        let staged = resolve_write_blobs(&blobs, rid, Some(&mut req)).unwrap();
         assert_eq!(staged.len(), 4);
         assert!(matches!(&staged[0].data, StagedBlobData::Inline(b) if b == b"xyz"));
         assert!(matches!(
@@ -2472,9 +2920,7 @@ mod tests {
         assert!(matches!(&staged[2].data, StagedBlobData::Inline(b) if b.is_empty()));
         assert!(matches!(&staged[3].data, StagedBlobData::Broken));
 
-        let mut unknown = put_request(
-            1,
-            2,
+        let mut unknown = put_op(
             1.0,
             b"v",
             vec![SerializedBlob {
@@ -2489,13 +2935,11 @@ mod tests {
             }],
         );
         assert_eq!(
-            resolve_write_blobs(&blobs, rid, &mut unknown).err(),
+            resolve_write_blobs(&blobs, rid, Some(&mut unknown)).err(),
             Some(CapabilityError::UnknownBlob)
         );
 
-        let mut oob = put_request(
-            1,
-            3,
+        let mut oob = put_op(
             1.0,
             b"v",
             vec![SerializedBlob {
@@ -2510,13 +2954,11 @@ mod tests {
             }],
         );
         assert_eq!(
-            resolve_write_blobs(&blobs, rid, &mut oob).err(),
+            resolve_write_blobs(&blobs, rid, Some(&mut oob)).err(),
             Some(CapabilityError::OutOfRange)
         );
 
-        let mut size_mismatch = put_request(
-            1,
-            4,
+        let mut size_mismatch = put_op(
             1.0,
             b"v",
             vec![SerializedBlob {
@@ -2527,7 +2969,7 @@ mod tests {
             }],
         );
         assert_eq!(
-            resolve_write_blobs(&blobs, rid, &mut size_mismatch).err(),
+            resolve_write_blobs(&blobs, rid, Some(&mut size_mismatch)).err(),
             Some(CapabilityError::InlinePayloadTooLarge)
         );
 
@@ -2621,18 +3063,21 @@ mod tests {
                 source: Harness::source(),
                 transaction_id: 11,
                 request_id: 202,
-                op: IdbWireOp::Get {
+                op: bounded_op(IdbWireOp::Get {
                     source: IdbWireQuerySource::ObjectStore { store_id: 1 },
                     range: IdbKeyRange::only(IdbKey::Number(1.0).encode().unwrap()),
-                },
+                }),
             },
             Vec::new(),
         );
         match h.next_event() {
             IdbClientEvent::OpResult {
-                result: Ok(IdbWireOpResult::OptionalValue(Some(val))),
+                result: Ok(wire_res),
                 ..
             } => {
+                let IdbWireOpResult::OptionalValue(Some(val)) = wire_res.decode().unwrap() else {
+                    panic!("expected OptionalValue");
+                };
                 assert_eq!(val.value.as_ref(), b"second");
                 assert_eq!(val.blobs.len(), 1);
                 let BlobDataWire::Blob { id, offset, len } = val.blobs[0].data else {
@@ -2671,24 +3116,38 @@ mod tests {
                 source: Harness::source(),
                 transaction_id: 10,
                 request_id: 11,
-                op: IdbWireOp::Get {
+                op: bounded_op(IdbWireOp::Get {
                     source: IdbWireQuerySource::ObjectStore { store_id: 1 },
                     range: IdbKeyRange::only(IdbKey::Number(1.0).encode().unwrap()),
-                },
+                }),
             },
             Vec::new(),
         );
         let exported = match h.next_event() {
             IdbClientEvent::OpResult {
-                result: Ok(IdbWireOpResult::OptionalValue(Some(val))),
+                result: Ok(wire_res),
                 ..
-            } => val.blobs,
+            } => {
+                let IdbWireOpResult::OptionalValue(Some(val)) = wire_res.decode().unwrap() else {
+                    panic!("expected OptionalValue");
+                };
+                val.blobs
+            }
             other => panic!("unexpected get: {other:?}"),
         };
-        let mut copy_req = put_request(10, 12, 2.0, b"k2", exported);
+        let mut copy_op = put_op(2.0, b"k2", exported);
         let staged =
-            resolve_write_blobs(&h.blobs, BlobRendererId(h.renderer_id), &mut copy_req).unwrap();
-        h.dispatch(copy_req, staged);
+            resolve_write_blobs(&h.blobs, BlobRendererId(h.renderer_id), Some(&mut copy_op))
+                .unwrap();
+        h.dispatch(
+            IdbHostRequest::SubmitOp {
+                source: Harness::source(),
+                transaction_id: 10,
+                request_id: 12,
+                op: bounded_op(copy_op),
+            },
+            staged,
+        );
         h.dispatch(
             IdbHostRequest::CommitTransaction {
                 source: Harness::source(),
@@ -2716,10 +3175,10 @@ mod tests {
                 source: Harness::source(),
                 transaction_id: 11,
                 request_id: 13,
-                op: IdbWireOp::Delete {
+                op: bounded_op(IdbWireOp::Delete {
                     store_id: 1,
                     range: IdbKeyRange::only(IdbKey::Number(1.0).encode().unwrap()),
-                },
+                }),
             },
             Vec::new(),
         );
@@ -2728,10 +3187,10 @@ mod tests {
                 source: Harness::source(),
                 transaction_id: 11,
                 request_id: 14,
-                op: IdbWireOp::Get {
+                op: bounded_op(IdbWireOp::Get {
                     source: IdbWireQuerySource::ObjectStore { store_id: 1 },
                     range: IdbKeyRange::only(IdbKey::Number(2.0).encode().unwrap()),
-                },
+                }),
             },
             Vec::new(),
         );
@@ -2746,9 +3205,12 @@ mod tests {
         match h.next_event() {
             IdbClientEvent::OpResult {
                 request_id: 14,
-                result: Ok(IdbWireOpResult::OptionalValue(Some(val))),
+                result: Ok(wire_res),
                 ..
             } => {
+                let IdbWireOpResult::OptionalValue(Some(val)) = wire_res.decode().unwrap() else {
+                    panic!("expected OptionalValue");
+                };
                 let BlobDataWire::Blob { id, offset, len } = val.blobs[0].data else {
                     panic!("expected exported host blob");
                 };
@@ -2774,7 +3236,7 @@ mod tests {
                 source: Harness::source(),
                 transaction_id: 11,
                 request_id: 0,
-                op: IdbWireOp::Clear { store_id: 1 },
+                op: bounded_op(IdbWireOp::Clear { store_id: 1 }),
             },
             Vec::new(),
         );
@@ -2782,7 +3244,7 @@ mod tests {
         let open = |request_id, version| IdbHostRequest::Open {
             source: Harness::source(),
             request_id,
-            name: IdbString::from_utf8("held"),
+            name: bounded_name("held"),
             version: Some(version),
         };
         h.dispatch(open(13, 2), Vec::new());
@@ -2840,7 +3302,7 @@ mod tests {
         let open = |request_id, version| IdbHostRequest::Open {
             source: Harness::source(),
             request_id,
-            name: IdbString::from_utf8("held"),
+            name: bounded_name("held"),
             version: Some(version),
         };
         h.dispatch(open(13, 2), Vec::new());
@@ -3114,21 +3576,21 @@ mod tests {
                 source: Harness::source(),
                 transaction_id: 30,
                 request_id: 4,
-                op: IdbWireOp::Count {
+                op: bounded_op(IdbWireOp::Count {
                     source: IdbWireQuerySource::ObjectStore { store_id: 1 },
                     range: IdbKeyRange::unbounded(),
-                },
+                }),
             },
             Vec::new(),
         );
-        assert!(matches!(
-            h.next_event(),
+        match h.next_event() {
             IdbClientEvent::OpResult {
                 request_id: 4,
-                result: Ok(IdbWireOpResult::Count(0)),
+                result: Ok(wire_res),
                 ..
-            }
-        ));
+            } => assert_eq!(wire_res.decode().unwrap(), IdbWireOpResult::Count(0)),
+            other => panic!("unexpected count event: {other:?}"),
+        }
         h.shutdown();
     }
 
@@ -3173,10 +3635,10 @@ mod tests {
                 source: Harness::source(),
                 transaction_id: 41,
                 request_id: 2,
-                op: IdbWireOp::Get {
+                op: bounded_op(IdbWireOp::Get {
                     source: IdbWireQuerySource::ObjectStore { store_id: 1 },
                     range: IdbKeyRange::only(IdbKey::Number(1.0).encode().unwrap()),
-                },
+                }),
             },
             Vec::new(),
         );
@@ -3198,7 +3660,7 @@ mod tests {
             IdbHostRequest::DeleteDatabase {
                 source: Harness::source(),
                 request_id: 3,
-                name: IdbString::from_utf8("retire"),
+                name: bounded_name("retire"),
             },
             Vec::new(),
         );
@@ -3237,6 +3699,191 @@ mod tests {
             remaining_db_files.is_empty(),
             "database or retired file remained pinned by unreleased IdbBlobLease: {remaining_db_files:?}"
         );
+        h.shutdown();
+    }
+
+    #[test]
+    fn browser_validation_enforces_combined_write_range_continue_and_name_caps() {
+        // 1. Put: key (30 MiB) + value (20 MiB) + inline blob (20 MiB) > 64 MiB -> PayloadTooLarge.
+        let big_key = IdbKey::Binary(vec![b'k'; 30 * 1024 * 1024])
+            .encode()
+            .unwrap();
+        let put = IdbWireOp::Put {
+            store_id: 1,
+            key: Some(big_key),
+            value: BigBuffer::from(vec![b'v'; 20 * 1024 * 1024]),
+            blobs: Vec::new(),
+            index_keys: Vec::new(),
+            no_overwrite: false,
+        };
+        let blob = StagedBlobInput {
+            size: 20 * 1024 * 1024,
+            content_type: String::new(),
+            file: None,
+            data: StagedBlobData::Inline(vec![b'b'; 20 * 1024 * 1024]),
+        };
+        assert!(matches!(
+            validate_and_stage_op(put, vec![blob], MAX_IDB_NAME_UTF16_UNITS),
+            StagedOpPlan::Immediate {
+                result: Err(IdbWireError::PayloadTooLarge),
+                ..
+            }
+        ));
+
+        // 2. Key range: lower (33 MiB) + upper (33 MiB) > 64 MiB -> PayloadTooLarge.
+        let k1 = IdbKey::Binary(vec![0x01; 33 * 1024 * 1024])
+            .encode()
+            .unwrap();
+        let k2 = IdbKey::Binary(vec![0x02; 33 * 1024 * 1024])
+            .encode()
+            .unwrap();
+        let huge_range = IdbKeyRange::bound(k1.clone(), k2.clone(), false, false).unwrap();
+        assert_eq!(
+            validate_and_convert_non_write_op(
+                IdbWireOp::Get {
+                    source: IdbWireQuerySource::ObjectStore { store_id: 1 },
+                    range: huge_range,
+                },
+                MAX_IDB_NAME_UTF16_UNITS,
+            )
+            .err(),
+            Some(IdbWireError::PayloadTooLarge)
+        );
+
+        // 3. CursorContinue: combined key + primary_key > 64 MiB -> PayloadTooLarge.
+        assert_eq!(
+            validate_and_convert_non_write_op(
+                IdbWireOp::CursorContinue {
+                    cursor_id: 1,
+                    key: Some(k1),
+                    primary_key: Some(k2),
+                },
+                MAX_IDB_NAME_UTF16_UNITS,
+            )
+            .err(),
+            Some(IdbWireError::PayloadTooLarge)
+        );
+
+        // 4. Oversized objectStore name (> 65_536 UTF-16) and keyPath (> 1_024 items).
+        assert_eq!(
+            validate_and_convert_non_write_op(
+                IdbWireOp::CreateObjectStore {
+                    store_id: 1,
+                    name: IdbString(vec![b'a' as u16; MAX_IDB_NAME_UTF16_UNITS + 1]),
+                    key_path: None,
+                    auto_increment: false,
+                },
+                MAX_IDB_NAME_UTF16_UNITS,
+            )
+            .err(),
+            Some(IdbWireError::PayloadTooLarge)
+        );
+        let too_many_kp: Vec<IdbString> = (0..=protocol::indexed_db::MAX_IDB_KEY_PATH_ITEMS)
+            .map(|_| IdbString::from_utf8("a"))
+            .collect();
+        assert_eq!(
+            validate_and_convert_non_write_op(
+                IdbWireOp::CreateIndex {
+                    store_id: 1,
+                    index_id: 1,
+                    name: IdbString::from_utf8("i"),
+                    key_path: IdbKeyPath::Sequence(too_many_kp),
+                    unique: false,
+                    multi_entry: false,
+                },
+                MAX_IDB_NAME_UTF16_UNITS,
+            )
+            .err(),
+            Some(IdbWireError::PayloadTooLarge)
+        );
+    }
+
+    #[test]
+    fn staging_per_renderer_byte_and_op_caps_abort_tx_and_release_accounting() {
+        let mut h = Harness::new(None);
+        {
+            let mut guard = h.host.staging.lock().unwrap();
+            guard.limits = StagingLimits {
+                max_bytes: 100,
+                max_ops: 2,
+            };
+        }
+        let conn = h.open_with_store(1, "stage-cap");
+
+        // Case 1: byte cap exceeded while a remote prefetch is in flight -> abort tx & zero usage.
+        h.begin_rw(conn, 50);
+        let (reader1, gate1) = GatedChunkReader::new(vec![b'x'; 60]);
+        let lease1 = h
+            .blobs
+            .register_reader(Arc::new(reader1), 0, 60, None)
+            .unwrap();
+        h.dispatch(
+            put_request(50, 1, 1.0, b"12345", Vec::new()),
+            vec![StagedBlobInput {
+                size: 60,
+                content_type: String::new(),
+                file: None,
+                data: StagedBlobData::Remote {
+                    lease: lease1,
+                    offset: 0,
+                    len: 60,
+                },
+            }],
+        );
+        GatedChunkReader::wait_started(&gate1);
+        // Second op needs 50 more bytes (65 + 50 > 100) -> aborts tx 50 with PayloadTooLarge.
+        h.dispatch(put_request(50, 2, 2.0, &[b'y'; 50], Vec::new()), Vec::new());
+        assert!(matches!(
+            h.next_event(),
+            IdbClientEvent::TransactionAbort {
+                transaction_id: 50,
+                error: IdbWireError::PayloadTooLarge,
+            }
+        ));
+        GatedChunkReader::release(&gate1);
+        {
+            let guard = h.host.staging.lock().unwrap();
+            assert!(guard.queues.is_empty());
+            assert!(guard.renderer_usage.is_empty());
+        }
+
+        // Case 2: op count cap (max_ops = 2) exceeded -> third staged op aborts tx & frees usage.
+        h.begin_rw(conn, 51);
+        let (reader2, gate2) = GatedChunkReader::new(b"a".to_vec());
+        let lease2 = h
+            .blobs
+            .register_reader(Arc::new(reader2), 0, 1, None)
+            .unwrap();
+        h.dispatch(
+            put_request(51, 3, 1.0, b"a", Vec::new()),
+            vec![StagedBlobInput {
+                size: 1,
+                content_type: String::new(),
+                file: None,
+                data: StagedBlobData::Remote {
+                    lease: lease2,
+                    offset: 0,
+                    len: 1,
+                },
+            }],
+        );
+        GatedChunkReader::wait_started(&gate2);
+        h.dispatch(put_request(51, 4, 2.0, b"b", Vec::new()), Vec::new());
+        h.dispatch(put_request(51, 5, 3.0, b"c", Vec::new()), Vec::new());
+        assert!(matches!(
+            h.next_event(),
+            IdbClientEvent::TransactionAbort {
+                transaction_id: 51,
+                error: IdbWireError::PayloadTooLarge,
+            }
+        ));
+        GatedChunkReader::release(&gate2);
+        {
+            let guard = h.host.staging.lock().unwrap();
+            assert!(guard.queues.is_empty());
+            assert!(guard.renderer_usage.is_empty());
+        }
+
         h.shutdown();
     }
 }

@@ -4315,7 +4315,7 @@ impl IoThreadHost {
         }
     }
 
-    fn handle_indexed_db(&mut self, mut request: protocol::indexed_db::IdbHostRequest) {
+    fn handle_indexed_db(&mut self, request: protocol::indexed_db::IdbHostRequest) {
         use protocol::indexed_db::{IdbHostRequest, IdbSource};
 
         let source = match &request {
@@ -4388,10 +4388,18 @@ impl IoThreadHost {
             fresh
         };
 
+        let mut decoded_op = match crate::indexed_db::decode_submit_op(&request) {
+            Ok(op) => op,
+            Err(_) => {
+                (self.forward)(Err(BadMessageReason::InvalidIndexedDbRequest));
+                return;
+            }
+        };
+
         let staged_blobs = match crate::indexed_db::resolve_write_blobs(
             &self.blobs,
             ::blob_storage::RendererId(self.renderer_id),
-            &mut request,
+            decoded_op.as_mut(),
         ) {
             Ok(staged) => staged,
             Err(_) => {
@@ -4400,8 +4408,15 @@ impl IoThreadHost {
             }
         };
 
-        self.indexed_db
-            .dispatch(client, storage_key, request, staged_blobs, answer);
+        self.indexed_db.dispatch(
+            client,
+            self.renderer_id,
+            storage_key,
+            request,
+            decoded_op,
+            staged_blobs,
+            answer,
+        );
     }
 
     fn handle_websocket(&self, request: protocol::websocket::WebSocketHostRequest) {
@@ -5600,7 +5615,8 @@ pub(crate) mod tests {
             routed(RendererHostMsg::IndexedDb(IdbHostRequest::Open {
                 source,
                 request_id,
-                name: IdbString::from_utf8("held"),
+                name: protocol::indexed_db::BoundedIdbName::try_new(IdbString::from_utf8("held").0)
+                    .unwrap(),
                 version: Some(version),
             }))
         };
@@ -5684,7 +5700,9 @@ pub(crate) mod tests {
             wait_event(9, 1),
             IdbClientEvent::DatabasesResult {
                 request_id: 1,
-                result: Ok(Vec::new()),
+                result: Ok(
+                    protocol::indexed_db::BoundedIdbDatabases::try_encode(&Vec::new()).unwrap()
+                ),
             }
         );
         assert!(forwarded.try_recv().is_err());
@@ -5739,6 +5757,32 @@ pub(crate) mod tests {
                 request_id: 4,
                 result: Err(IdbWireError::Security),
             }
+        );
+
+        // Corrupt BoundedIdbOp bytes inside SubmitOp trigger InvalidIndexedDbRequest.
+        let mut raw = Vec::new();
+        ipc::codec::encode(
+            &protocol::BigBuffer::from(vec![0xFF_u8; 16]),
+            &mut ipc::codec::NoRegions,
+            &mut raw,
+        )
+        .unwrap();
+        let corrupt_op: protocol::indexed_db::BoundedIdbOp =
+            ipc::codec::decode(&raw, &mut ipc::codec::NoRegions).unwrap();
+        host.on_message(routed(RendererHostMsg::IndexedDb(
+            IdbHostRequest::SubmitOp {
+                source: IdbSource::Document {
+                    loader: 1,
+                    scope_id: 9,
+                },
+                transaction_id: 1,
+                request_id: 5,
+                op: corrupt_op,
+            },
+        )));
+        assert_eq!(
+            forwarded.try_recv().ok().and_then(Result::err),
+            Some(BadMessageReason::InvalidIndexedDbRequest)
         );
 
         // Forgetting scope 9 clears the loader binding cleanly.

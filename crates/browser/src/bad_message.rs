@@ -81,6 +81,9 @@ pub enum BadMessageReason {
     /// An IndexedDB document scope reused with a different loader than the one
     /// it was initially authorized against.
     IndexedDbLoaderMismatch,
+    /// An IndexedDB `SubmitOp` carrying a `BoundedIdbOp` whose inner wire bytes
+    /// failed to decode as an `IdbWireOp`.
+    InvalidIndexedDbRequest,
     /// A Blob registry request carrying an invalid, unauthorized, duplicate,
     /// out-of-range, or oversized inline payload.
     InvalidBlobRequest,
@@ -322,6 +325,9 @@ impl BadMessageReason {
             Self::IndexedDbLoaderMismatch => BadMessageGuard::CompromisedOnly {
                 note: "each document IndexedDB scope binds one immutable loader id at creation",
             },
+            Self::InvalidIndexedDbRequest => BadMessageGuard::CompromisedOnly {
+                note: "renderer always encodes IdbHostRequest::SubmitOp.op with BoundedIdbOp::try_encode(&IdbWireOp); only a compromised renderer can send malformed bytes inside BoundedWire",
+            },
             Self::InvalidBlobRequest => BadMessageGuard::SenderChecked {
                 check: "dom::BlobData::compose and renderer::blob enforce MAX_BLOB_ITEMS and MAX_INLINE_BLOB_UPLOAD_BYTES, convert failed register_composite sends to Broken, and browser short-circuits broken leases",
                 test: "crates/browser/tests/it/bad_messages.rs; crates/dom/src/blob.rs; crates/renderer/src/blob.rs; crates/browser/src/storage_partition.rs",
@@ -461,6 +467,7 @@ impl BadMessageReason {
             Self::UnknownLoader => "UnknownLoader",
             Self::WorkerLoaderMismatch => "WorkerLoaderMismatch",
             Self::IndexedDbLoaderMismatch => "IndexedDbLoaderMismatch",
+            Self::InvalidIndexedDbRequest => "InvalidIndexedDbRequest",
             Self::InvalidBlobRequest => "InvalidBlobRequest",
             Self::InvalidWebSocketRequest => "InvalidWebSocketRequest",
             Self::InvalidEventSourceRequest => "InvalidEventSourceRequest",
@@ -525,6 +532,7 @@ mod tests {
         BadMessageReason::UnknownLoader,
         BadMessageReason::WorkerLoaderMismatch,
         BadMessageReason::IndexedDbLoaderMismatch,
+        BadMessageReason::InvalidIndexedDbRequest,
         BadMessageReason::InvalidBlobRequest,
         BadMessageReason::InvalidWebSocketRequest,
         BadMessageReason::InvalidEventSourceRequest,

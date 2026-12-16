@@ -5164,7 +5164,7 @@ mod tests {
                     STUB_IDB_SCOPE,
                     protocol::indexed_db::IdbClientEvent::TransactionAbort {
                         transaction_id: id,
-                        error: protocol::indexed_db::IdbWireError::Unknown(String::new()),
+                        error: protocol::indexed_db::IdbWireError::unknown_empty(),
                     },
                 )
             })
@@ -5530,7 +5530,7 @@ mod tests {
     /// message nothing waits on, nothing.
     #[test]
     fn an_indexed_db_request_not_sent_fails_after_what_is_queued() {
-        use dom_api::IndexedDbSink;
+        use dom_api::{IndexedDbSink, OutboundIdbRequest};
         use protocol::indexed_db::{IdbHostRequest, IdbSource, IdbWireOp};
 
         let (thread, _from_renderer, _viz_rx) = make_test_thread();
@@ -5544,21 +5544,19 @@ mod tests {
             loader: 7,
             scope_id: 1,
         };
-        let op = |request_id| IdbHostRequest::SubmitOp {
+        let op = |request_id| OutboundIdbRequest::SubmitOp {
             source,
             transaction_id: 9,
             request_id,
             op: IdbWireOp::Clear { store_id: 1 },
+            blobs: Vec::new(),
         };
-        sink.send(op(5), Vec::new());
-        sink.send(op(0), Vec::new());
-        sink.send(
-            IdbHostRequest::CloseConnection {
-                source,
-                connection_id: 1,
-            },
-            Vec::new(),
-        );
+        sink.send(op(5));
+        sink.send(op(0));
+        sink.send(OutboundIdbRequest::Ready(IdbHostRequest::CloseConnection {
+            source,
+            connection_id: 1,
+        }));
         let failed: Vec<u64> =
             std::iter::from_fn(|| thread.thread.scheduler.try_next(TaskQueues::ALL))
                 .filter_map(|task| match task {

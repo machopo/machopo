@@ -810,12 +810,12 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
             .and_then(dom_api::WorkerGlobalHost::worker_token)
     }
 
-    fn send_indexed_db(&mut self, request: protocol::indexed_db::IdbHostRequest) {
+    fn send_indexed_db(&mut self, request: dom_api::OutboundIdbRequest) {
         let state = self.scope.state().0;
         if let Some(worker_host) = state.caches.worker_global_host.as_deref() {
-            worker_host.send_indexed_db(request, Vec::new());
+            worker_host.send_indexed_db(request);
         } else {
-            state.caches.indexed_db.send(request, Vec::new());
+            state.caches.indexed_db.send(request);
         }
     }
 

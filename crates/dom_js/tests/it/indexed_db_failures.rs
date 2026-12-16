@@ -6,9 +6,13 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
-use dom_api::{AdoptedIdbEvent, ClassicScript, EngineSettings, ScriptEngine};
+use dom_api::{
+    AdoptedIdbEvent, AdoptedIdbEventKind, ClassicScript, EngineSettings, OutboundIdbRequest,
+    ScriptEngine,
+};
 use protocol::indexed_db::{
-    IdbClientEvent, IdbDatabaseMetadata, IdbHostRequest, IdbObjectStoreMetadata, IdbString,
+    BoundedIdbMetadata, IdbClientEvent, IdbDatabaseMetadata, IdbHostRequest,
+    IdbObjectStoreMetadata, IdbString,
 };
 
 /// The first number the page's requests take: the renderer's count, from
@@ -18,8 +22,10 @@ const FIRST_ID: u64 = 100;
 struct Recorder(Rc<RefCell<Vec<IdbHostRequest>>>);
 
 impl dom_api::IndexedDbSink for Recorder {
-    fn send(&self, request: IdbHostRequest, _: Vec<dom::BlobData>) {
-        self.0.borrow_mut().push(request);
+    fn send(&self, request: OutboundIdbRequest) {
+        self.0
+            .borrow_mut()
+            .push(request.into_wire().expect("bounded wire request"));
     }
 }
 
@@ -155,7 +161,7 @@ fn a_failed_operation_fires_error_and_a_failed_transaction_aborts() {
         AdoptedIdbEvent::plain(IdbClientEvent::OpenSuccess {
             request_id: *request_id,
             connection_id: 1,
-            metadata: IdbDatabaseMetadata {
+            metadata: BoundedIdbMetadata::try_encode(&IdbDatabaseMetadata {
                 name: IdbString::from_utf8("db"),
                 version: 1,
                 next_store_id: 2,
@@ -167,7 +173,8 @@ fn a_failed_operation_fires_error_and_a_failed_transaction_aborts() {
                     auto_increment: false,
                     indexes: Vec::new(),
                 }],
-            },
+            })
+            .unwrap(),
         }),
     );
     assert_eq!(page.log(), "opened");
@@ -264,13 +271,14 @@ fn a_versionchange_is_answered_with_its_ack() {
         AdoptedIdbEvent::plain(IdbClientEvent::OpenSuccess {
             request_id: *request_id,
             connection_id: 1,
-            metadata: IdbDatabaseMetadata {
+            metadata: BoundedIdbMetadata::try_encode(&IdbDatabaseMetadata {
                 name: IdbString::from_utf8("db"),
                 version: 1,
                 next_store_id: 1,
                 next_index_id: 1,
                 object_stores: Vec::new(),
-            },
+            })
+            .unwrap(),
         }),
     );
     let ended = Rc::new(RefCell::new(Vec::new()));
@@ -278,13 +286,13 @@ fn a_versionchange_is_answered_with_its_ack() {
         page.engine.indexed_db_event(
             1,
             AdoptedIdbEvent {
-                event: IdbClientEvent::VersionChange {
+                event: AdoptedIdbEventKind::Wire(IdbClientEvent::VersionChange {
                     connection_id,
                     request_id: 50,
                     old_version: 1,
                     new_version: Some(2),
                     browser_request_id: 9,
-                },
+                }),
                 record_blobs: Vec::new(),
                 answer: Some(Box::new(Answer {
                     ended: Rc::clone(&ended),
@@ -317,4 +325,145 @@ fn a_versionchange_is_answered_with_its_ack() {
     assert_eq!(page.log(), "");
     assert!(page.take_sent().is_empty());
     assert_eq!(*ended.borrow(), ["answered", "dropped", "dropped"]);
+}
+
+/// Oversized names, key paths, key ranges, and combined `key + value + inline_blobs`
+/// payloads are rejected synchronously on the sender with `QuotaExceededError`
+/// without transmitting any IPC message to the browser.
+#[test]
+fn sender_prechecks_reject_oversized_idb_inputs_locally() {
+    let mut page = Page::new();
+    page.eval(
+        r#"
+        var tooLongName = 'a'.repeat(65537);
+        try {
+            indexedDB.open(tooLongName, 1);
+            log.push('open-ok');
+        } catch (e) {
+            log.push('open:' + e.name);
+        }
+        try {
+            indexedDB.deleteDatabase(tooLongName);
+            log.push('del-ok');
+        } catch (e) {
+            log.push('del:' + e.name);
+        }
+        "#,
+    );
+    assert_eq!(
+        page.log(),
+        "open:QuotaExceededError | del:QuotaExceededError"
+    );
+    assert!(page.take_sent().is_empty());
+
+    // Open an upgrade transaction and verify createObjectStore / createIndex / rename
+    // reject oversized names and key paths locally without mutating or sending.
+    page.eval(
+        r#"
+        var upDb, upTx, upStore;
+        var open = indexedDB.open('bounds', 1);
+        open.onupgradeneeded = () => {
+            upDb = open.result;
+            upTx = open.transaction;
+            var longName = 'x'.repeat(65537);
+            try {
+                upDb.createObjectStore(longName);
+                log.push('store-name-ok');
+            } catch (e) {
+                log.push('store-name:' + e.name);
+            }
+            var tooManyPaths = [];
+            for (var i = 0; i < 1025; i++) tooManyPaths.push('p');
+            try {
+                upDb.createObjectStore('bad_kp', { keyPath: tooManyPaths });
+                log.push('store-kp-ok');
+            } catch (e) {
+                log.push('store-kp:' + e.name);
+            }
+            upStore = upDb.createObjectStore('s');
+            try {
+                upStore.name = longName;
+                log.push('rename-store-ok');
+            } catch (e) {
+                log.push('rename-store:' + e.name);
+            }
+            try {
+                upStore.createIndex(longName, 'a');
+                log.push('idx-name-ok');
+            } catch (e) {
+                log.push('idx-name:' + e.name);
+            }
+            try {
+                upStore.createIndex('bad_idx', tooManyPaths);
+                log.push('idx-kp-ok');
+            } catch (e) {
+                log.push('idx-kp:' + e.name);
+            }
+            var idx = upStore.createIndex('i', 'a');
+            try {
+                idx.name = longName;
+                log.push('rename-idx-ok');
+            } catch (e) {
+                log.push('rename-idx:' + e.name);
+            }
+            // Combined value (40 MiB) + key (30 MiB) exceeds 64 MiB -> sync QuotaExceededError.
+            var bigVal = new Uint8Array(40 * 1024 * 1024);
+            var bigKey = new Uint8Array(30 * 1024 * 1024);
+            try {
+                upStore.put(bigVal, bigKey);
+                log.push('put-key-val-ok');
+            } catch (e) {
+                log.push('put-key-val:' + e.name);
+            }
+            // Combined value (40 MiB) + inline Blob (30 MiB) exceeds 64 MiB -> sync QuotaExceededError.
+            var bigBlob = new Blob([new Uint8Array(30 * 1024 * 1024)]);
+            try {
+                upStore.put({ buf: bigVal, blob: bigBlob }, 1);
+                log.push('put-blob-val-ok');
+            } catch (e) {
+                log.push('put-blob-val:' + e.name);
+            }
+            // Oversized IDBKeyRange (lower 40 MiB + upper 30 MiB > 64 MiB) rejected on query.
+            var k1 = new Uint8Array(35 * 1024 * 1024);
+            var k2 = new Uint8Array(35 * 1024 * 1024);
+            k2[0] = 1;
+            var hugeRange = IDBKeyRange.bound(k1, k2);
+            try {
+                upStore.get(hugeRange);
+                log.push('get-range-ok');
+            } catch (e) {
+                log.push('get-range:' + e.name);
+            }
+        };
+        "#,
+    );
+    let sent = page.take_sent();
+    let [IdbHostRequest::Open { request_id, .. }] = sent.as_slice() else {
+        panic!("expected Open, got {sent:?}");
+    };
+    page.engine.indexed_db_event(
+        1,
+        AdoptedIdbEvent::plain(IdbClientEvent::UpgradeNeeded {
+            request_id: *request_id,
+            connection_id: 1,
+            transaction_id: 200,
+            old_version: 0,
+            new_version: 1,
+            metadata: BoundedIdbMetadata::try_encode(&IdbDatabaseMetadata {
+                name: IdbString::from_utf8("bounds"),
+                version: 1,
+                next_store_id: 1,
+                next_index_id: 1,
+                object_stores: Vec::new(),
+            })
+            .unwrap(),
+        }),
+    );
+    assert_eq!(
+        page.log(),
+        "store-name:QuotaExceededError | store-kp:QuotaExceededError | rename-store:QuotaExceededError | idx-name:QuotaExceededError | idx-kp:QuotaExceededError | rename-idx:QuotaExceededError | put-key-val:QuotaExceededError | put-blob-val:QuotaExceededError | get-range:QuotaExceededError"
+    );
+    // Only the valid CreateObjectStore('s'), CreateIndex('i'), and CommitTransaction were sent.
+    let upgrade_sent = page.take_sent();
+    assert_eq!(upgrade_sent.len(), 3, "{upgrade_sent:?}");
 }

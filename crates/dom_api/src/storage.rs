@@ -87,12 +87,13 @@ fn storage<H: ScriptHost>(
     let Some(opened) = host.open_storage_area(&document, kind) else {
         return Err(denied());
     };
+    let items = opened.items.map(|wire| wire.decode().unwrap_or_default());
     Ok(Some(host.mutate(|cx| {
         let storage = cx.set_window_storage(
             window.get(cx.gc),
             kind,
             opened.area,
-            opened.items,
+            items,
             protocol::renderer::PER_STORAGE_AREA_QUOTA,
         );
         Persistent::new(cx.gc, storage)

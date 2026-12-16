@@ -14,7 +14,8 @@ use net::test_server::Route;
 use protocol::TabId;
 use protocol::control_channel::SendError;
 use protocol::renderer::{
-    OpenedStorageArea, RendererHostMsg, RendererMsg, StorageChange, StorageKind,
+    BoundedStorageAreaItems, OpenedStorageArea, RendererHostMsg, RendererMsg, StorageChange,
+    StorageKind,
 };
 use site::StorageKey;
 use url::{Origin, Url};
@@ -160,13 +161,12 @@ fn remove(key: &str) -> StorageChange {
     }
 }
 
-fn items(pairs: &[(&str, &str)]) -> Option<Vec<(String, String)>> {
-    Some(
-        pairs
-            .iter()
-            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-            .collect(),
-    )
+fn items(pairs: &[(&str, &str)]) -> Option<BoundedStorageAreaItems> {
+    let vec: Vec<(String, String)> = pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect();
+    Some(BoundedStorageAreaItems::try_encode(&vec).unwrap())
 }
 
 /// A renderer gets an area once, with its items, and the same number
@@ -334,7 +334,12 @@ fn the_profiles_folder_keeps_the_items() {
     assert!(dir.join("LocalStorage").is_file());
     let profile = Profile::open(&dir).unwrap();
     let context = DomStorageContext::new(&profile).unwrap();
-    let kept = open(&context, 1, &key).unwrap().items.unwrap();
+    let kept = open(&context, 1, &key)
+        .unwrap()
+        .items
+        .unwrap()
+        .decode()
+        .unwrap();
     assert_eq!(kept.len(), 501);
     assert_eq!(kept.first(), Some(&("kept".to_owned(), "yes".to_owned())));
     assert_eq!(kept.last(), Some(&("many 499".to_owned(), "v".to_owned())));
@@ -874,7 +879,13 @@ fn the_browser_refuses_an_item_past_the_quota_and_allowance() {
     change(&context, 1, area, set("b", "1"));
     change(&context, 1, area, set("a", &"y".repeat(limit + 1)));
     let refused = Renderer::new(3);
-    let opened = refused.open(&context, &key).unwrap().items.unwrap();
+    let opened = refused
+        .open(&context, &key)
+        .unwrap()
+        .items
+        .unwrap()
+        .decode()
+        .unwrap();
     assert_eq!(opened.len(), 1);
     assert_eq!(opened[0].1.len(), limit);
     let told: Vec<RendererMsg> = one

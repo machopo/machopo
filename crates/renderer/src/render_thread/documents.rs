@@ -7253,20 +7253,32 @@ impl dom_api::IndexedDbSink for RendererIndexedDbSink {
     /// one the browser said failed would; a transaction's step that isn't
     /// sent fails the transaction, and the browser, which waits on the
     /// step, is told to let it go.
-    fn send(&self, mut request: protocol::indexed_db::IdbHostRequest, blobs: Vec<dom::BlobData>) {
-        let guards = crate::blob::encode_idb_request_blobs(&mut request, &blobs);
-        let failed = crate::blob::idb_not_sent(&request);
-        let sent = self.to_browser.send(RendererHostMsg::IndexedDb(request));
-        drop(guards);
-        if let (Err(error), Some(failed)) = (sent, failed) {
-            if let Some(abort) = failed.abort_request()
-                && let Err(error) = self.to_browser.send(RendererHostMsg::IndexedDb(abort))
-            {
-                // Gone, there is nothing to let go; an abort is short.
-                tracing::debug!(?error, "an IndexedDB abort was not sent");
+    fn send(&self, request: dom_api::OutboundIdbRequest) {
+        let (packed, guards) = crate::blob::pack_idb_host_request(request);
+        let (error, failed) = match packed {
+            Ok(wire_request) => {
+                let failed = crate::blob::idb_not_sent(&wire_request);
+                let sent = self
+                    .to_browser
+                    .send(RendererHostMsg::IndexedDb(wire_request));
+                drop(guards);
+                match (sent, failed) {
+                    (Err(error), Some(failed)) => (error, failed),
+                    _ => return,
+                }
             }
-            self.scheduler.post_not_sent(None, failed.id, error);
+            Err(failed) => {
+                drop(guards);
+                (protocol::control_channel::SendError::Refused, failed)
+            }
+        };
+        if let Some(abort) = failed.abort_request()
+            && let Err(error) = self.to_browser.send(RendererHostMsg::IndexedDb(abort))
+        {
+            // Gone, there is nothing to let go; an abort is short.
+            tracing::debug!(?error, "an IndexedDB abort was not sent");
         }
+        self.scheduler.post_not_sent(None, failed.id, error);
     }
 }
 
