@@ -725,9 +725,10 @@ pub(crate) fn submit_form<H: ScriptHost>(
                         )
                     }
                 };
-                if body
-                    .inline_bytes_len()
-                    .is_none_or(|len| len > protocol::network::MAX_FORM_POST_BODY_BYTES)
+                if body.part_count() > protocol::blob::MAX_BLOB_ITEMS
+                    || body
+                        .inline_bytes_len()
+                        .is_none_or(|len| len > protocol::network::MAX_FORM_POST_BODY_BYTES)
                 {
                     return;
                 }

@@ -109,6 +109,10 @@ pub(crate) enum MainThreadTask {
     /// non-zero `retire_epoch`; dropping the handle signals that the main
     /// thread has finished any in-flight task that could name retired ports.
     PortEpochBarrier(Arc<crate::port_bridge::PortEpochBarrier>),
+    /// Compositor-thread fence completion for a `DestroyLocalRoot` retirement
+    /// epoch: the destroyed local root's `ProxyImpl` and swap promises have
+    /// been dropped, so `AckFrameLifecycleEpoch` may advance past this epoch.
+    FrameLifecycleBarrier(u64),
     /// From a dedicated worker thread: one or more placeholder `<canvas>`
     /// elements received a newer committed `OffscreenCanvas` frame
     /// (`Cx::apply_placeholder_frames`).
@@ -1048,6 +1052,15 @@ impl MainThreadScheduler {
             );
         }
         self.post_best_effort(TaskQueue::Browser, MainThreadTask::PortEpochBarrier(token));
+    }
+
+    /// Notifies the main thread that the compositor thread has finished
+    /// shutting down a destroyed local root for `epoch`.
+    pub(crate) fn post_frame_lifecycle_barrier(&self, epoch: u64) {
+        self.post_best_effort(
+            TaskQueue::Browser,
+            MainThreadTask::FrameLifecycleBarrier(epoch),
+        );
     }
 
     pub(crate) fn port_bridge(&self) -> Option<&Arc<crate::port_bridge::PortBridge>> {
@@ -2054,6 +2067,9 @@ mod tests {
             MainThreadTask::SharedWorkerConnect { .. } => "shared worker connect".to_owned(),
             MainThreadTask::PortMessages => "ports".to_owned(),
             MainThreadTask::PortEpochBarrier(_) => "port epoch barrier".to_owned(),
+            MainThreadTask::FrameLifecycleBarrier(epoch) => {
+                format!("frame lifecycle barrier {epoch}")
+            }
             MainThreadTask::PlaceholderFrames => "placeholder frames".to_owned(),
             MainThreadTask::DomTask { number } => format!("dom {number}"),
             MainThreadTask::Internal(task) => format!("internal {task:?}"),

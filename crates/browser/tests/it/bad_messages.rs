@@ -349,6 +349,177 @@ const CASES: &[Case] = &[
         comes: Comes::Refused(BadMessageReason::InvalidPortMessage),
         then: nothing_else,
     },
+    Case {
+        name: "a DidOpenDocumentInputStream naming another origin",
+        from: At::Committed,
+        sends: |cx| RendererHostMsg::DidOpenDocumentInputStream {
+            frame: cx.page().frame,
+            url: Some(protocol::BoundedUrl::try_new("https://elsewhere.test/").unwrap()),
+        },
+        comes: Comes::Refused(BadMessageReason::DocumentOpenedAtAnotherOrigin),
+        then: nothing_else,
+    },
+    Case {
+        name: "a same-document navigation to another origin",
+        from: At::Committed,
+        sends: |cx| RendererHostMsg::DidCommitSameDocumentNavigation {
+            frame: cx.page().frame,
+            url: protocol::BoundedUrl::try_new("https://elsewhere.test/").unwrap(),
+            replace: false,
+            state: None,
+            blobs: protocol::BoundedHistoryBlobs::new(),
+            resolved_blobs_token: None,
+            navigation_id: None,
+        },
+        comes: Comes::Refused(BadMessageReason::SameDocumentToAnotherUrl),
+        then: nothing_else,
+    },
+    Case {
+        name: "a fetch request carrying a mismatched initiator origin",
+        from: At::Committed,
+        sends: |cx| {
+            let mut request =
+                ResourceRequest::try_new(&cx.page().url, RequestDestination::Empty).unwrap();
+            request.mode = RequestMode::Cors;
+            request.initiator = Some("https://elsewhere.test".to_owned());
+            RendererHostMsg::FetchResource {
+                request_id: 1,
+                worker: None,
+                loader: cx.page().loader,
+                request,
+            }
+        },
+        comes: Comes::Refused(BadMessageReason::InitiatorMismatch),
+        then: nothing_else,
+    },
+    Case {
+        name: "cookies set for a URL of another origin than the loader",
+        from: At::Committed,
+        sends: |cx| RendererHostMsg::SetCookie {
+            loader: cx.page().loader,
+            url: protocol::BoundedUrl::try_new("https://elsewhere.test/").unwrap(),
+            line: "a=b".into(),
+        },
+        comes: Comes::Refused(BadMessageReason::CookieUrlMismatch),
+        then: nothing_else,
+    },
+    Case {
+        name: "a blob drop naming an unknown host blob id",
+        from: At::Committed,
+        sends: |_| {
+            RendererHostMsg::Blob(protocol::blob::BlobHostRequest::Drop {
+                id: protocol::blob::WireBlobId::Host(999_999),
+            })
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidBlobRequest),
+        then: nothing_else,
+    },
+    Case {
+        name: "an EventSource fetch with an invalid newline Last-Event-ID",
+        from: At::Committed,
+        sends: |cx| {
+            let origin = url::Url::parse(&cx.page().url)
+                .expect("page URL")
+                .origin()
+                .ascii_serialization();
+            let mut request =
+                ResourceRequest::try_new(&cx.page().url, RequestDestination::Empty).unwrap();
+            request.mode = RequestMode::Cors;
+            request.initiator = Some(origin);
+            request.stream_response = true;
+            request.event_source = Some(protocol::network::EventSourceRequest {
+                last_event_id: Some("bad\nid".to_owned()),
+            });
+            RendererHostMsg::FetchResource {
+                request_id: 1,
+                worker: None,
+                loader: cx.page().loader,
+                request,
+            }
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidEventSourceRequest),
+        then: nothing_else,
+    },
+    Case {
+        name: "a BroadcastChannel register with invalid channel_id 0",
+        from: At::Committed,
+        sends: |cx| {
+            RendererHostMsg::BroadcastChannel(
+                protocol::broadcast_channel::BroadcastChannelHostRequest::Register {
+                    channel_id: 0,
+                    loader: cx.page().loader,
+                    worker: None,
+                    opaque_scope: None,
+                    name: "ch".to_owned(),
+                },
+            )
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidBroadcastChannelRequest),
+        then: nothing_else,
+    },
+    Case {
+        name: "a font fallback request with a non-alphabetic ISO-15924 script tag",
+        from: At::Committed,
+        sends: |_| RendererHostMsg::GetFontFallback {
+            script: *b"1234",
+            request_id: 1,
+        },
+        comes: Comes::Refused(BadMessageReason::FontRequest),
+        then: nothing_else,
+    },
+    Case {
+        name: "a DevToolsSessionState exceeding DevToolsSessionState::MAX_BYTES",
+        from: At::Committed,
+        sends: |_| RendererHostMsg::DevToolsSessionState {
+            session: "s1".to_owned(),
+            state: protocol::renderer::DevToolsSessionState {
+                agents: vec![(
+                    "Overlay".to_owned(),
+                    "x".repeat(protocol::renderer::DevToolsSessionState::MAX_BYTES + 1),
+                )],
+                engine: None,
+            },
+        },
+        comes: Comes::Refused(BadMessageReason::DevToolsSessionStateTooLarge),
+        then: nothing_else,
+    },
+    Case {
+        name: "a BeginNavigation carrying PostData to a non-HTTP(S) URL",
+        from: At::Committed,
+        sends: |cx| RendererHostMsg::BeginNavigation {
+            frame: protocol::FrameToken::Local(cx.page().frame),
+            initiator: cx.page().frame,
+            id: 1,
+            kind: protocol::renderer::BeginNavigationKind::To {
+                url: protocol::BoundedUrl::try_new("data:text/html,hi").unwrap(),
+                replace: false,
+                post_data: Some(protocol::network::PostData::inline(
+                    "text/plain".to_owned(),
+                    protocol::BigBuffer::copy_from_slice(b"body"),
+                )),
+            },
+            devtools_initiator: None,
+            history_in_new_child_frame: false,
+            load_flags: protocol::network::LoadFlags::default(),
+            has_user_activation: false,
+            referrer_policy: protocol::network::ReferrerPolicy::Default,
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidPostData),
+        then: nothing_else,
+    },
+    Case {
+        name: "a RouteMessageEvent carrying a spoofed cross-origin source_origin",
+        from: At::Committed,
+        sends: |cx| RendererHostMsg::RouteMessageEvent {
+            source: Some(cx.page().frame),
+            source_origin: "https://elsewhere.test".to_owned(),
+            target: protocol::RemoteFrameToken([0xCC; 16]),
+            target_origin: None,
+            message: protocol::renderer::TransferableMessage::default(),
+        },
+        comes: Comes::Refused(BadMessageReason::PostMessageInvalidSourceOrigin),
+        then: nothing_else,
+    },
 ];
 
 #[test]

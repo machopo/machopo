@@ -226,6 +226,9 @@ impl BlobUrls {
     /// `owner`'s realm made, through its document's `loader`: the browser
     /// hears now, before any load of it.
     pub(crate) fn register(&self, url: &str, owner: FrameId, loader: u64, data: &dom::BlobData) {
+        if loader == 0 {
+            return;
+        }
         let Ok(bounded_url) = BoundedUrl::try_new(url) else {
             return;
         };
@@ -405,7 +408,7 @@ pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> Option<Reso
             resource.body = Some(protocol::BigBuffer::copy_from_slice(bytes));
         }
         Some(other @ (dom::BodyData::Parts { .. } | dom::BodyData::Broken)) => {
-            resource.body_parts = Some(crate::blob::to_request_body_parts(other));
+            resource.body_parts = Some(crate::blob::to_request_body_parts(other)?);
         }
     }
     resource.redirect = match request.redirect {

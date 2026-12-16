@@ -36,6 +36,9 @@ impl text::FontDataService for BrowserFontDataService {
     }
 
     fn fallback(&mut self, script: [u8; 4]) -> Vec<u32> {
+        if !script.iter().all(u8::is_ascii_alphabetic) {
+            return Vec::new();
+        }
         let reply = self.scheduler.sync_call(|request_id| {
             self.to_browser
                 .send(RendererHostMsg::GetFontFallback { script, request_id })
@@ -47,25 +50,31 @@ impl text::FontDataService for BrowserFontDataService {
     }
 
     fn files(&mut self, files: &[u32]) -> Vec<Option<text::FontFileBytes>> {
-        let reply = self.scheduler.sync_call(|request_id| {
-            self.to_browser.send(RendererHostMsg::GetFontFiles {
-                files: files.to_vec(),
-                request_id,
-            })
-        });
-        match reply {
-            Ok(RendererMsg::FontFiles { files, .. }) => files
-                .into_iter()
-                .map(|file| {
-                    // Mapped for as long as the collection has it: the
-                    // font's glyphs are read from it as text is shaped and
-                    // drawn.
-                    let bytes: text::FontFileBytes = Arc::new(file?.map()?);
-                    Some(bytes)
-                })
-                .collect(),
-            _ => Vec::new(),
+        if files.is_empty() {
+            return Vec::new();
         }
+        let mut out = Vec::with_capacity(files.len());
+        for chunk in files.chunks(text::FONT_FILES_PER_CALL) {
+            let reply = self.scheduler.sync_call(|request_id| {
+                self.to_browser.send(RendererHostMsg::GetFontFiles {
+                    files: chunk.to_vec(),
+                    request_id,
+                })
+            });
+            match reply {
+                Ok(RendererMsg::FontFiles { files, .. }) => {
+                    out.extend(files.into_iter().map(|file| {
+                        // Mapped for as long as the collection has it: the
+                        // font's glyphs are read from it as text is shaped and
+                        // drawn.
+                        let bytes: text::FontFileBytes = Arc::new(file?.map()?);
+                        Some(bytes)
+                    }));
+                }
+                _ => out.extend(std::iter::repeat_with(|| None).take(chunk.len())),
+            }
+        }
+        out
     }
 
     fn unique_name(&mut self, name: &str) -> Option<(u32, u32)> {
@@ -117,5 +126,89 @@ fn family_faces(faces: protocol::font::FontFamilyFaces) -> text::FontFamilyFaces
                 width: face.width,
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use text::FontDataService as _;
+
+    use super::*;
+
+    #[test]
+    fn font_data_service_guards_invalid_script_empty_files_and_chunks_over_limit() {
+        let (tx, rx) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        let (to_main, _to_comp, from_browser) = crate::channel();
+        let responder = std::thread::spawn(move || {
+            let mut chunk_sizes = Vec::new();
+            let mut unexpected = 0usize;
+            while let Ok(routed) = rx.recv() {
+                match routed.msg {
+                    RendererHostMsg::GetFontFiles { files, request_id } => {
+                        let len = files.len();
+                        chunk_sizes.push(len);
+                        let _ = to_main.send(
+                            None,
+                            RendererMsg::FontFiles {
+                                request_id,
+                                files: std::iter::repeat_with(|| None).take(len).collect(),
+                            },
+                        );
+                    }
+                    RendererHostMsg::GetFontFallback { request_id, .. } => {
+                        unexpected += 1;
+                        let _ = to_main.send(
+                            None,
+                            RendererMsg::FontFallback {
+                                request_id,
+                                families: vec![99],
+                            },
+                        );
+                    }
+                    RendererHostMsg::GetFontUniqueName { request_id, .. } => {
+                        unexpected += 1;
+                        let _ = to_main.send(
+                            None,
+                            RendererMsg::FontUniqueName {
+                                request_id,
+                                face: Some((1, 0)),
+                            },
+                        );
+                    }
+                    other => panic!("unexpected font host message: {other:?}"),
+                }
+            }
+            (chunk_sizes, unexpected)
+        });
+
+        let mut service = BrowserFontDataService {
+            to_browser: tx.into(),
+            scheduler: Arc::clone(&from_browser.scheduler),
+        };
+
+        // Non-ASCII-alphabetic script tags are rejected locally without IPC.
+        assert!(service.fallback(*b"1234").is_empty());
+        assert!(service.fallback(*b"Lat!").is_empty());
+
+        // Empty file requests and invalid unique names are rejected locally.
+        assert!(service.files(&[]).is_empty());
+        assert!(service.unique_name("").is_none());
+        assert!(
+            service
+                .unique_name(&"a".repeat(text::FONT_UNIQUE_NAME_MAX_BYTES + 1))
+                .is_none()
+        );
+
+        // Requesting more than FONT_FILES_PER_CALL files splits into compliant chunks.
+        let total = text::FONT_FILES_PER_CALL + 3;
+        let ids: Vec<u32> = (0..total as u32).collect();
+        let got = service.files(&ids);
+        assert_eq!(got.len(), total);
+
+        drop(service);
+        let (chunk_sizes, unexpected) = responder.join().unwrap();
+        assert_eq!(unexpected, 0);
+        assert_eq!(chunk_sizes, vec![text::FONT_FILES_PER_CALL, 3]);
     }
 }

@@ -908,9 +908,33 @@ pub(crate) fn load_origin(
 ) -> (FetchOrigin, Option<String>) {
     let (loader, document_url, request_origin, parser_line, cache_mode) = dom.read(|cx| {
         let node = cx.node_by_id(document);
+        let node_origin = node.and_then(|node| crate::origin(cx, node));
         let loader = node
             .and_then(|node| cx.document_loader(node))
-            .or_else(|| cx.document_loader(frame_document?.get(cx.gc)));
+            .filter(|entry| entry.loader != 0)
+            .or_else(|| {
+                let origin_doc = cx.origin_document(node?);
+                cx.document_loader(origin_doc)
+                    .filter(|entry| entry.loader != 0)
+            })
+            .or_else(|| {
+                let fallback = frame_document?.get(cx.gc);
+                let fallback_origin = crate::origin(cx, fallback);
+                // Opaque initiators ("null") may borrow a tuple loader (the
+                // browser downgrades them to an opaque context), whereas a
+                // tuple-origin document must never borrow a different-origin
+                // loader (same-site cross-origin detached documents share a
+                // process with the root frame).
+                let compatible = match (&node_origin, &fallback_origin) {
+                    (None | Some(url::Origin::Opaque(_)), _) => true,
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                };
+                compatible
+                    .then(|| cx.document_loader(fallback))
+                    .flatten()
+                    .filter(|entry| entry.loader != 0)
+            });
         let parser_line = match initiator {
             dom::LoadInitiator::Element(element) => cx
                 .node_by_id(*element)
@@ -921,7 +945,7 @@ pub(crate) fn load_origin(
             loader,
             node.and_then(|node| cx.document_url(node))
                 .map(|url| url.to_str().to_string()),
-            node.map(|node| match crate::origin(cx, node) {
+            node.map(|_| match &node_origin {
                 Some(origin @ url::Origin::Tuple(..)) => origin.ascii_serialization(),
                 _ => "null".to_owned(),
             }),
@@ -2963,4 +2987,67 @@ pub trait DevToolsObjects {
         pierce: bool,
         include_whitespace: bool,
     ) -> Result<String, String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_origin_never_borrows_cross_origin_fallback_loader() {
+        let mut dom = dom::Dom::new();
+        let (root_doc, root_id, cross_origin_id, same_origin_id, opaque_id) = dom.mutate(|cx| {
+            let root = cx.create_document(true);
+            cx.set_document_url(root, "https://a.example/");
+            cx.set_document_loader(
+                root,
+                dom::DocumentLoader {
+                    loader: 11,
+                    navigation: Some(1),
+                },
+            );
+
+            let cross = cx.create_document(true);
+            cx.set_document_url(cross, "https://sub.a.example/detached");
+
+            let same = cx.create_document(true);
+            cx.set_document_url(same, "https://a.example/detached");
+
+            let opaque = cx.create_document(true);
+            cx.set_document_url(opaque, "about:blank");
+
+            (
+                cx.root(root),
+                cx.node_id(root),
+                cx.node_id(cross),
+                cx.node_id(same),
+                cx.node_id(opaque),
+            )
+        });
+
+        let initiator = dom::LoadInitiator::Other;
+        // Root document uses its own loader.
+        let (root_origin, root_req_origin) =
+            load_origin(&dom, root_id, None, Some(&root_doc), &initiator);
+        assert_eq!(root_origin.loader.map(|l| l.loader), Some(11));
+        assert_eq!(root_req_origin.as_deref(), Some("https://a.example"));
+
+        // Same-site cross-origin detached document must NOT borrow root's loader.
+        let (cross_origin, cross_req_origin) =
+            load_origin(&dom, cross_origin_id, None, Some(&root_doc), &initiator);
+        assert_eq!(cross_origin.loader, None);
+        assert_eq!(cross_req_origin.as_deref(), Some("https://sub.a.example"));
+
+        // Same-origin detached document may borrow root's loader.
+        let (same_origin, same_req_origin) =
+            load_origin(&dom, same_origin_id, None, Some(&root_doc), &initiator);
+        assert_eq!(same_origin.loader.map(|l| l.loader), Some(11));
+        assert_eq!(same_req_origin.as_deref(), Some("https://a.example"));
+
+        // Opaque detached document ("null") may borrow a tuple loader (browser downgrades it).
+        let (opaque_origin, opaque_req_origin) =
+            load_origin(&dom, opaque_id, None, Some(&root_doc), &initiator);
+        assert_eq!(opaque_origin.loader.map(|l| l.loader), Some(11));
+        assert_eq!(opaque_req_origin.as_deref(), Some("null"));
+    }
 }

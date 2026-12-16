@@ -25,6 +25,19 @@ const PNG_2X3: &[u8] = &[
     96, 130,
 ];
 
+/// Reads through the end of an HTTP/1.x request head (`\r\n\r\n`) so closing
+/// the barrier socket on Windows does not emit TCP RST over unread bytes.
+fn drain_http_head(stream: &mut std::net::TcpStream) {
+    let mut received = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    while !received.windows(4).any(|w| w == b"\r\n\r\n") && received.len() < 16 * 1024 {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => received.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+
 struct TempFile {
     path: PathBuf,
 }
@@ -369,12 +382,13 @@ fn truncated_file_blob_fails_cleanly_across_all_consumers() {
     let barrier_addr = listener.local_addr().expect("barrier addr");
     let barrier_thread = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0_u8; 512];
-            let _ = stream.read(&mut buf);
+            drain_http_head(&mut stream);
             std::fs::write(&truncate_path, b"tiny").expect("truncate fixture file");
             let _ = stream.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\nok",
             );
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
         }
     });
 
@@ -1027,12 +1041,13 @@ fn blob_stream_and_text_stream_multi_process() {
     let barrier_addr = listener.local_addr().expect("barrier addr");
     let barrier_thread = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0_u8; 512];
-            let _ = stream.read(&mut buf);
+            drain_http_head(&mut stream);
             std::fs::write(&mutating_path_for_thread, b"short").expect("truncate file");
             let _ = stream.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\nok",
             );
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
         }
     });
 

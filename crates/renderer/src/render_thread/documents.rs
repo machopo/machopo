@@ -1626,8 +1626,10 @@ impl ActiveRoot<'_> {
         // renderer's synchronous commit, which the browser hears of
         // after): its URL is the frame's.
         if let Some(token) = self.child_token(frame) {
-            let url =
-                protocol::BoundedUrl::try_new(reported).unwrap_or_else(|_| protocol::blocked_url());
+            // Preserve the `javascript:` scheme when `reported` exceeds
+            // `MAX_URL_BYTES` so the browser's `RENDERER_COMMIT` javascript
+            // scheme check succeeds instead of falling back to `about:blank#blocked`.
+            let url = bounded_javascript_commit_url(reported);
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "legacy unhandled send result"
@@ -1897,17 +1899,19 @@ impl ActiveRoot<'_> {
                 cx.node_id(owner.get(cx.gc)),
             )
         });
-        dom.mutate(|cx| {
-            cx.set_document_loader(
-                document.get(cx.gc),
-                dom::DocumentLoader {
-                    loader,
-                    navigation: navigation
-                        .as_ref()
-                        .map(|navigation| navigation.navigation_id),
-                },
-            );
-        });
+        if loader != 0 {
+            dom.mutate(|cx| {
+                cx.set_document_loader(
+                    document.get(cx.gc),
+                    dom::DocumentLoader {
+                        loader,
+                        navigation: navigation
+                            .as_ref()
+                            .map(|navigation| navigation.navigation_id),
+                    },
+                );
+            });
+        }
         let mut view = FrameView::new(
             document.clone(),
             node,
@@ -4648,16 +4652,28 @@ impl ActiveRoot<'_> {
                     combined_update.merge(update);
                     continue;
                 };
-                if loader.is_none() {
+                if loader.as_ref().is_none_or(|entry| entry.loader == 0) {
                     let fallback = self.loader_of(frame);
-                    if fallback != 0 {
-                        loader = Some(dom::DocumentLoader {
-                            loader: fallback,
-                            navigation: None,
-                        });
-                    }
+                    let frame_origin = self.document_origin(frame);
+                    let compatible = request_origin == "null"
+                        || frame_origin.as_deref() == Some(request_origin.as_str());
+                    loader = (fallback != 0 && compatible).then_some(dom::DocumentLoader {
+                        loader: fallback,
+                        navigation: None,
+                    });
                 }
-                let loader_id = loader.map_or(0, |entry| entry.loader);
+                let Some(loader_entry) = loader else {
+                    let update = self.thread.shared.with_text(|text| {
+                        self.thread.web_fonts.borrow_mut().fail_queued_fetch(
+                            &item.key,
+                            std::time::Instant::now(),
+                            |name| text.lookup_local_font(name),
+                        )
+                    });
+                    combined_update.merge(update);
+                    continue;
+                };
+                let loader_id = loader_entry.loader;
                 let parsed = Url::parse(&item.key.url).ok();
                 let revoked_blob = parsed.as_ref().is_none_or(|url| {
                     url.scheme() == "blob" && self.thread.blob_urls.is_revoked(loader_id, url)
@@ -5497,7 +5513,11 @@ impl ActiveRoot<'_> {
         frame: FrameId,
         mut request: ResourceRequest,
         initiator: impl FnOnce(&mut Self) -> Option<Initiator>,
-    ) -> u64 {
+    ) -> Option<u64> {
+        let loader = self.loader_of(frame);
+        if loader == 0 {
+            return None;
+        }
         let mode = self.subresource_cache_mode(frame);
         request.load_flags = crate::loader::subresource_load_flags(&request, mode);
         if self.root.network_agent.cache_disabled() {
@@ -5516,9 +5536,8 @@ impl ActiveRoot<'_> {
                 );
             }
         }
-        let loader = self.loader_of(frame);
         self.send_request(request_id, loader, request);
-        request_id
+        Some(request_id)
     }
 
     /// Sends `request` through `loader` (its document's).
@@ -5636,7 +5655,11 @@ impl ActiveRoot<'_> {
                 self.root.css_agent.refetched(key, None, None);
                 continue;
             };
-            request.initiator = self.document_origin(frame);
+            let Some(initiator) = self.document_origin(frame) else {
+                self.root.css_agent.refetched(key, None, None);
+                continue;
+            };
+            request.initiator = Some(initiator);
             if let Some(include) = cors {
                 request.mode = RequestMode::Cors;
                 request.credentials = if include {
@@ -5645,7 +5668,11 @@ impl ActiveRoot<'_> {
                     CredentialsMode::SameOrigin
                 };
             }
-            let request_id = self.send_request_with_initiator(frame, request, |_| None);
+            let Some(request_id) = self.send_request_with_initiator(frame, request, |_| None)
+            else {
+                self.root.css_agent.refetched(key, None, None);
+                continue;
+            };
             self.root.css_refetches.insert(request_id, (key, frame));
         }
     }
@@ -5862,6 +5889,9 @@ impl dom_api::FrameClient for RendererFrameClient {
         let Ok(url) = protocol::BoundedUrl::try_new(url) else {
             return;
         };
+        let Some(post_data) = crate::blob::to_post_data(content_type.to_owned(), body) else {
+            return;
+        };
         let id = self.scheduler.next_request_id();
         #[expect(
             clippy::let_underscore_must_use,
@@ -5874,7 +5904,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             kind: protocol::renderer::BeginNavigationKind::To {
                 url,
                 replace,
-                post_data: Some(crate::blob::to_post_data(content_type.to_owned(), body)),
+                post_data: Some(post_data),
             },
             devtools_initiator: None,
             history_in_new_child_frame: false,
@@ -6105,10 +6135,11 @@ impl dom_api::FrameClient for RendererFrameClient {
                 let Ok(url) = protocol::BoundedUrl::try_new(url.clone()) else {
                     return None;
                 };
+                let post_data = crate::blob::to_post_data(content_type.clone(), body)?;
                 BeginNavigationKind::To {
                     url,
                     replace: *replace,
-                    post_data: Some(crate::blob::to_post_data(content_type.clone(), body)),
+                    post_data: Some(post_data),
                 }
             }
             FrameNavigation::Reload => BeginNavigationKind::Reload,
@@ -6167,6 +6198,11 @@ impl dom_api::FrameClient for RendererFrameClient {
             }
             FrameNavigation::DocumentOpened { url } => {
                 if let Some(frame) = asked.frame {
+                    // If the opener's URL exceeded `MAX_URL_BYTES` (e.g. a >2 MiB
+                    // `pushState` path), downgrade HTTP(S) tuple origins to
+                    // `origin + "/"` so the browser updates `node.url` to the
+                    // same tuple origin and later `pushState` stays rewritable.
+                    let bounded_url = url.as_deref().and_then(bounded_opened_document_url);
                     #[expect(
                         clippy::let_underscore_must_use,
                         reason = "legacy unhandled send result"
@@ -6175,9 +6211,7 @@ impl dom_api::FrameClient for RendererFrameClient {
                         .to_browser
                         .send(RendererHostMsg::DidOpenDocumentInputStream {
                             frame,
-                            url: url
-                                .as_deref()
-                                .and_then(|u| protocol::BoundedUrl::try_new(u).ok()),
+                            url: bounded_url,
                         });
                 }
                 return None;
@@ -6356,6 +6390,13 @@ impl dom_api::FrameClient for RendererFrameClient {
         let Ok(url) = protocol::BoundedUrl::try_new(asked.url) else {
             return dom_api::NewWindow::Blocked;
         };
+        let post_data = match asked.post_data {
+            Some((ct, body)) => match crate::blob::to_post_data(ct.to_owned(), body) {
+                Some(post_data) => Some(post_data),
+                None => return dom_api::NewWindow::Blocked,
+            },
+            None => None,
+        };
         let reply = self
             .scheduler
             .sync_call_of(Some(self.local_root), |request_id| {
@@ -6368,9 +6409,7 @@ impl dom_api::FrameClient for RendererFrameClient {
                     noopener: asked.noopener,
                     noreferrer: asked.noreferrer,
                     referrer_policy: asked.referrer_policy,
-                    post_data: asked
-                        .post_data
-                        .map(|(ct, body)| crate::blob::to_post_data(ct.to_owned(), body)),
+                    post_data,
                 })
             });
         // A call that failed opened nothing, as one the popup blocker
@@ -6647,7 +6686,17 @@ impl RendererLoadSink {
                 initiator.as_ref(),
             );
         }
-        let loader = origin.loader.map_or(0, |loader| loader.loader);
+        let Some(loader) = origin
+            .loader
+            .map(|loader| loader.loader)
+            .filter(|&loader| loader != 0)
+        else {
+            self.request_urls
+                .sent_by_sink(request_id, self.local_root, false);
+            self.scheduler
+                .post_request_failed(request_id, request.url.as_str());
+            return;
+        };
         self.request_urls
             .sent_by_sink(request_id, self.local_root, false);
         let sent = self.to_browser.send(RendererHostMsg::FetchResource {
@@ -6769,7 +6818,15 @@ impl dom_api::LoadSink for RendererLoadSink {
         origin: &dom_api::FetchOrigin,
     ) -> Option<u64> {
         let document = request.document?;
-        let loader = origin.loader.map_or(0, |loader| loader.loader);
+        let Some(loader) = origin
+            .loader
+            .map(|loader| loader.loader)
+            .filter(|&loader| loader != 0)
+        else {
+            self.scheduler
+                .post_fetch_failed(self.local_root, request.id);
+            return None;
+        };
         if fetch_of_revoked_blob(&self.blob_urls, loader, request) {
             self.scheduler
                 .post_fetch_failed(self.local_root, request.id);
@@ -6816,9 +6873,6 @@ impl dom_api::LoadSink for RendererLoadSink {
                 initiator.as_ref(),
             );
         }
-        // Through its document's loader: 0, which the browser knows as
-        // none, for a document it gave none.
-        let loader = origin.loader.map_or(0, |loader| loader.loader);
         self.request_urls
             .sent_by_sink(request_id, self.local_root, true);
         if self
@@ -6864,7 +6918,13 @@ impl dom_api::LoadSink for RendererLoadSink {
         let Some(document) = request.document else {
             return dom_api::SyncXhrOutcome::NetworkError;
         };
-        let loader = origin.loader.map_or(0, |loader| loader.loader);
+        let Some(loader) = origin
+            .loader
+            .map(|loader| loader.loader)
+            .filter(|&loader| loader != 0)
+        else {
+            return dom_api::SyncXhrOutcome::NetworkError;
+        };
         if fetch_of_revoked_blob(&self.blob_urls, loader, request) {
             return dom_api::SyncXhrOutcome::NetworkError;
         }
@@ -7227,6 +7287,9 @@ impl RendererCookieHost {
 
 impl dom_api::CookieHost for RendererCookieHost {
     fn cookies(&self, loader: u64, url: &str) -> String {
+        if loader == 0 {
+            return String::new();
+        }
         let Some(url) = Self::bounded_cookie_url(url) else {
             return String::new();
         };
@@ -7245,6 +7308,9 @@ impl dom_api::CookieHost for RendererCookieHost {
     }
 
     fn set_cookie(&self, loader: u64, url: &str, line: &str) {
+        if loader == 0 {
+            return;
+        }
         let Some(url) = Self::bounded_cookie_url(url) else {
             return;
         };
@@ -7260,6 +7326,9 @@ impl dom_api::CookieHost for RendererCookieHost {
     }
 
     fn cookies_enabled(&self, loader: u64, url: &str) -> bool {
+        if loader == 0 {
+            return false;
+        }
         let Some(url) = Self::bounded_cookie_url(url) else {
             return false;
         };
@@ -7565,6 +7634,33 @@ fn compute_intersections(
     })
 }
 
+/// Bounds a renderer-committed `javascript:` URL to `protocol::MAX_URL_BYTES`
+/// while preserving the `javascript:` scheme required by the browser's
+/// `RENDERER_COMMIT` check.
+fn bounded_javascript_commit_url(reported: String) -> protocol::BoundedUrl {
+    protocol::BoundedUrl::try_new(reported).unwrap_or_else(|_| {
+        protocol::BoundedUrl::try_new("javascript:")
+            .expect("literal javascript: URL fits BoundedUrl")
+    })
+}
+
+/// Bounds a `DidOpenDocumentInputStream` opener URL to `protocol::MAX_URL_BYTES`,
+/// downgrading oversized HTTP(S) tuple origins to `origin + "/"` so the browser
+/// keeps the document on the same tuple origin.
+fn bounded_opened_document_url(raw: &str) -> Option<protocol::BoundedUrl> {
+    protocol::BoundedUrl::try_new(raw).ok().or_else(|| {
+        let parsed = Url::parse(raw).ok()?;
+        match parsed.origin() {
+            ref origin @ url::Origin::Tuple(ref scheme, _, _)
+                if matches!(scheme.as_str(), "http" | "https") =>
+            {
+                protocol::BoundedUrl::try_new(format!("{}/", origin.ascii_serialization())).ok()
+            }
+            _ => None,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use dom_api::{CookieHost, StorageHost};
@@ -7718,7 +7814,14 @@ mod tests {
             is_xhr: true,
             is_beacon: false,
         };
-        let outcome = sink.fetch_sync(FrameId(0), &request, &dom_api::FetchOrigin::default());
+        let origin = dom_api::FetchOrigin {
+            loader: Some(dom::DocumentLoader {
+                loader: 1,
+                navigation: None,
+            }),
+            ..dom_api::FetchOrigin::default()
+        };
+        let outcome = sink.fetch_sync(FrameId(0), &request, &origin);
         assert!(matches!(outcome, dom_api::SyncXhrOutcome::NetworkError));
         assert!(
             cancels
@@ -7775,5 +7878,41 @@ mod tests {
             "a".repeat(protocol::MAX_URL_BYTES - prefix.len() + 1)
         );
         assert!(RendererCookieHost::bounded_cookie_url(&over_path).is_none());
+    }
+
+    #[test]
+    fn bounded_javascript_commit_url_preserves_scheme_when_oversized() {
+        let short = "javascript:'ok'".to_string();
+        assert_eq!(
+            bounded_javascript_commit_url(short).as_str(),
+            "javascript:'ok'"
+        );
+
+        let oversized = format!("javascript:'{}'", "a".repeat(protocol::MAX_URL_BYTES));
+        assert_eq!(
+            bounded_javascript_commit_url(oversized).as_str(),
+            "javascript:"
+        );
+    }
+
+    #[test]
+    fn bounded_opened_document_url_downgrades_oversized_http_to_origin_slash() {
+        let short = "https://a.example/path?q=1";
+        assert_eq!(
+            bounded_opened_document_url(short).as_deref(),
+            Some("https://a.example/path?q=1")
+        );
+
+        let oversized_https = format!(
+            "https://a.example:8443/{}",
+            "x".repeat(protocol::MAX_URL_BYTES)
+        );
+        assert_eq!(
+            bounded_opened_document_url(&oversized_https).as_deref(),
+            Some("https://a.example:8443/")
+        );
+
+        let oversized_data = format!("data:text/html,{}", "x".repeat(protocol::MAX_URL_BYTES));
+        assert!(bounded_opened_document_url(&oversized_data).is_none());
     }
 }

@@ -9,7 +9,8 @@ use std::sync::Arc;
 use base::AtomicSequenceNumber;
 use dom::{
     BlobBacking, BlobData, BodyData, BodyPart, FileInfo, MAX_REMOTE_BLOB_BYTE_LENGTH,
-    MAX_REMOTE_INLINE_UPLOAD_BYTES, RemoteBlob, RemoteBlobId, RemoteBlobPart, RemoteBlobTransport,
+    MAX_REMOTE_BLOB_ITEMS, MAX_REMOTE_INLINE_UPLOAD_BYTES, RemoteBlob, RemoteBlobId,
+    RemoteBlobPart, RemoteBlobTransport,
 };
 use dom_api::{BlobPullResult, BlobReadEvent, BlobReadSink};
 use ipc::data_pipe::{Consumer, Read};
@@ -25,6 +26,7 @@ use protocol::request::{RequestIds, RequestOwner, Responder};
 use protocol::{BigBuffer, WorkerToken};
 
 const _: () = assert!(MAX_REMOTE_BLOB_BYTE_LENGTH == MAX_BLOB_BYTE_LENGTH);
+const _: () = assert!(MAX_REMOTE_BLOB_ITEMS == MAX_BLOB_ITEMS);
 const _: () = assert!(MAX_REMOTE_INLINE_UPLOAD_BYTES == MAX_INLINE_BLOB_UPLOAD_BYTES);
 
 /// Maximum number of `64 KiB` chunks drained per event-loop turn before
@@ -417,9 +419,18 @@ pub(crate) fn to_blob_url_data(data: &BlobData) -> BlobUrlData {
 }
 
 /// Converts a structured [`BodyData`] into IPC upload body parts for requests
-/// carrying browser-managed or broken blobs.
-pub(crate) fn to_request_body_parts(body: &BodyData) -> Vec<RequestBodyPart> {
-    match body {
+/// carrying browser-managed or broken blobs. Returns `None` when the body
+/// exceeds [`MAX_BLOB_ITEMS`] or [`MAX_INLINE_BLOB_UPLOAD_BYTES`] so the
+/// caller fails the request locally without sending an invalid message.
+pub(crate) fn to_request_body_parts(body: &BodyData) -> Option<Vec<RequestBodyPart>> {
+    if body.part_count() > MAX_BLOB_ITEMS
+        || body
+            .inline_bytes_len()
+            .is_none_or(|len| len > MAX_INLINE_BLOB_UPLOAD_BYTES)
+    {
+        return None;
+    }
+    Some(match body {
         BodyData::Bytes(bytes) => vec![RequestBodyPart::Data(BigBuffer::copy_from_slice(bytes))],
         BodyData::Parts { parts, .. } => parts
             .iter()
@@ -433,20 +444,29 @@ pub(crate) fn to_request_body_parts(body: &BodyData) -> Vec<RequestBodyPart> {
             })
             .collect(),
         BodyData::Broken => vec![RequestBodyPart::Broken],
-    }
+    })
 }
 
-/// Encodes an HTML `<form method="post">` body into [`PostData`].
-pub(crate) fn to_post_data(content_type: String, body: &BodyData) -> PostData {
-    match body {
+/// Encodes an HTML `<form method="post">` body into [`PostData`], returning
+/// `None` if the body exceeds [`MAX_BLOB_ITEMS`] or
+/// [`protocol::network::MAX_FORM_POST_BODY_BYTES`].
+pub(crate) fn to_post_data(content_type: String, body: &BodyData) -> Option<PostData> {
+    if body.part_count() > MAX_BLOB_ITEMS
+        || body
+            .inline_bytes_len()
+            .is_none_or(|len| len > protocol::network::MAX_FORM_POST_BODY_BYTES)
+    {
+        return None;
+    }
+    Some(match body {
         BodyData::Bytes(bytes) => PostData::inline(content_type, BigBuffer::copy_from_slice(bytes)),
         BodyData::Parts { .. } | BodyData::Broken => PostData {
             content_type,
             body: BigBuffer::default(),
-            parts: to_request_body_parts(body),
+            parts: to_request_body_parts(body)?,
             resolved_token: None,
         },
-    }
+    })
 }
 
 /// Shared outbound Blob registry transport backed by one renderer instance's
@@ -567,7 +587,10 @@ impl RendererBlobTransport {
 }
 
 impl RemoteBlobTransport for RendererBlobTransport {
-    fn register_composite(&self, parts: Vec<RemoteBlobPart>) -> RemoteBlobId {
+    fn register_composite(&self, parts: Vec<RemoteBlobPart>) -> Option<RemoteBlobId> {
+        if parts.len() > MAX_BLOB_ITEMS {
+            return None;
+        }
         let client_id = self.next_client_id.get_next();
         let wire_parts = parts
             .into_iter()
@@ -580,17 +603,13 @@ impl RemoteBlobTransport for RendererBlobTransport {
                 },
             })
             .collect();
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self
-            .to_browser
+        self.to_browser
             .send(RendererHostMsg::Blob(BlobHostRequest::Register {
                 client_id,
                 parts: wire_parts,
-            }));
-        RemoteBlobId::Client(client_id)
+            }))
+            .ok()?;
+        Some(RemoteBlobId::Client(client_id))
     }
 
     fn drop_blob(&self, id: RemoteBlobId) {
@@ -2112,6 +2131,71 @@ mod tests {
                 WireBlobId::Host(24),
                 WireBlobId::Host(25),
             ]
+        );
+    }
+
+    #[test]
+    fn to_request_body_parts_and_to_post_data_enforce_limits_and_failed_register_returns_none() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let transport = Arc::new(RendererBlobTransport::new(tx.into(), Arc::default()));
+        let dyn_transport: Arc<dyn RemoteBlobTransport> = transport.clone();
+        let handle = RemoteBlob::new(RemoteBlobId::Host(99), dyn_transport);
+
+        let valid_body = BodyData::Parts {
+            parts: vec![
+                BodyPart::Bytes(Arc::from(&b"head"[..])),
+                BodyPart::Remote {
+                    handle: handle.clone(),
+                    range: 0..4,
+                },
+            ],
+            total_len: 8,
+        };
+        assert_eq!(
+            to_request_body_parts(&valid_body).map(|parts| parts.len()),
+            Some(2)
+        );
+        assert!(to_post_data("multipart/form-data".into(), &valid_body).is_some());
+
+        // Exceeding MAX_BLOB_ITEMS is rejected before copying into IPC buffers.
+        let over_items = BodyData::Parts {
+            parts: (0..=MAX_BLOB_ITEMS)
+                .map(|_| BodyPart::Remote {
+                    handle: handle.clone(),
+                    range: 0..1,
+                })
+                .collect(),
+            total_len: (MAX_BLOB_ITEMS as u64) + 1,
+        };
+        assert!(to_request_body_parts(&over_items).is_none());
+        assert!(to_post_data("multipart/form-data".into(), &over_items).is_none());
+
+        // Exceeding MAX_INLINE_BLOB_UPLOAD_BYTES is rejected on the sender side.
+        let over_inline = BodyData::Parts {
+            parts: vec![
+                BodyPart::Bytes(Arc::from(vec![0u8; MAX_INLINE_BLOB_UPLOAD_BYTES])),
+                BodyPart::Bytes(Arc::from(&b"x"[..])),
+            ],
+            total_len: (MAX_INLINE_BLOB_UPLOAD_BYTES as u64) + 1,
+        };
+        assert!(to_request_body_parts(&over_inline).is_none());
+        assert!(to_post_data("multipart/form-data".into(), &over_inline).is_none());
+
+        // `register_composite` refuses >MAX_BLOB_ITEMS and closed channels.
+        let too_many_wire: Vec<_> = (0..=MAX_BLOB_ITEMS)
+            .map(|_| RemoteBlobPart::Blob {
+                id: RemoteBlobId::Host(99),
+                offset: 0,
+                len: 1,
+            })
+            .collect();
+        assert!(transport.register_composite(too_many_wire).is_none());
+        drop(rx);
+        assert!(
+            transport
+                .register_composite(vec![RemoteBlobPart::Data(b"x".to_vec())])
+                .is_none(),
+            "failed channel send must not mint a bogus Client blob id"
         );
     }
 }

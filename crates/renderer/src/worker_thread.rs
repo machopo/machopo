@@ -702,6 +702,11 @@ impl Workers {
                 .post(&self.scheduler, id, WorkerEvent::ScriptFailed);
             return id;
         };
+        let Some(loader) = self.loaders.of(&start) else {
+            self.home
+                .post(&self.scheduler, id, WorkerEvent::ScriptFailed);
+            return id;
+        };
         let token = MainThreadScheduler::new_dedicated_worker_token();
         let script_load = self.scheduler.next_request_id();
         let parent_worker = match self.home {
@@ -710,7 +715,6 @@ impl Workers {
         };
         let tasks = Arc::new(WorkerScheduler::default());
         let shared = Arc::new(Shared::default());
-        let loader = self.loaders.of(&start);
         let begin_frame = self.begin_frame.borrow().as_ref().and_then(|registrar| {
             let local_root = self
                 .inherited_local_root
@@ -813,7 +817,7 @@ impl Workers {
         if self.home != Owner::Main {
             return None;
         }
-        let loader = start.owner_loader?;
+        let loader = start.owner_loader.filter(|&loader| loader != 0)?;
         let local_root = self.loader_roots.borrow().get(&loader).copied()?;
         if start.url.scheme() == "blob"
             && let Some(blob_urls) = self.blob_urls.borrow().as_ref()
@@ -1050,12 +1054,13 @@ pub(crate) enum WorkerLoaders {
 
 impl WorkerLoaders {
     /// The loader of a worker `start` makes: its owner document's, or the
-    /// worker's that made it. None for a document the browser gave none:
-    /// the browser refuses such a worker's loads.
-    fn of(&self, start: &WorkerStart) -> u64 {
+    /// worker's that made it. `None` for a document the browser gave no
+    /// loader to so the renderer fails the worker locally without sending
+    /// `loader: 0`.
+    fn of(&self, start: &WorkerStart) -> Option<u64> {
         match self {
-            Self::Documents => start.owner_loader.unwrap_or(0),
-            Self::Worker(loader) => *loader,
+            Self::Documents => start.owner_loader.filter(|&loader| loader != 0),
+            Self::Worker(loader) => Some(*loader),
         }
     }
 }
@@ -3596,5 +3601,28 @@ mod tests {
         drop(tasks);
         // Its thread gone: nothing.
         not_sent(5, protocol::control_channel::SendError::Gone);
+    }
+
+    #[test]
+    fn worker_loaders_rejects_missing_or_zero_document_loader() {
+        let make_start = |owner_loader| WorkerStart {
+            url: url::Url::parse("https://example.test/worker.js").unwrap(),
+            name: String::new(),
+            owner_origin: None,
+            owner_document: None,
+            owner_loader,
+            module: None,
+            owner_cross_origin_isolated: false,
+            owner_is_secure_context: true,
+            owner_agent_cluster: Box::new(dom::AgentCluster::unique()),
+            owner_referrer: None,
+            owner_referrer_policy: dom::ReferrerPolicy::Default,
+        };
+        assert_eq!(WorkerLoaders::Documents.of(&make_start(None)), None);
+        assert_eq!(WorkerLoaders::Documents.of(&make_start(Some(0))), None);
+        assert_eq!(WorkerLoaders::Documents.of(&make_start(Some(7))), Some(7));
+        // Nested worker inside a SharedWorker legitimately carries `loader: 0`
+        // paired with `parent_worker: Some(WorkerToken::Shared(_))`.
+        assert_eq!(WorkerLoaders::Worker(0).of(&make_start(None)), Some(0));
     }
 }

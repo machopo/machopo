@@ -3832,6 +3832,9 @@ impl IoThreadHost {
                                 self.blobs.acquire_from_renderer(rid, id).map_or(
                                     Err(BadMessageReason::InvalidBlobRequest),
                                     |lease| {
+                                        if lease.broken_error().is_some() {
+                                            return Ok(net::BlobContent::Broken);
+                                        }
                                         if offset
                                             .checked_add(len)
                                             .is_some_and(|end| end <= lease.len())

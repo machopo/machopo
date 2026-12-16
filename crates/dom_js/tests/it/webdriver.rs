@@ -445,3 +445,48 @@ fn a_child_frames_script_runs_in_its_realm() {
             .is_err()
     );
 }
+
+#[test]
+fn deeply_nested_values_and_infinite_to_json_fail_cleanly() {
+    let (mut engine, _, _) = page();
+
+    let max = protocol::webdriver::MAX_WEBDRIVER_VALUE_DEPTH;
+    let ok_script = format!("let x = 1; for (let i = 0; i < {max}; i++) x = {{ a: x }}; return x;");
+    assert!(
+        execute(&mut engine, &ok_script, &[]).is_ok(),
+        "MAX_WEBDRIVER_VALUE_DEPTH nested object must succeed"
+    );
+
+    let too_deep_script = format!(
+        "let x = 1; for (let i = 0; i < {}; i++) x = {{ a: x }}; return x;",
+        max + 1
+    );
+    let err = execute(&mut engine, &too_deep_script, &[])
+        .expect_err("MAX_WEBDRIVER_VALUE_DEPTH + 1 nested object must fail");
+    assert!(
+        err.0.contains("nested too deeply"),
+        "unexpected error: {err:?}"
+    );
+
+    let self_to_json = execute(
+        &mut engine,
+        "const o = {}; o.toJSON = () => o; return o;",
+        &[],
+    )
+    .expect_err("self-returning toJSON must fail as cyclic");
+    assert!(
+        self_to_json.0.contains("cyclic"),
+        "unexpected error: {self_to_json:?}"
+    );
+
+    let infinite_to_json = execute(
+        &mut engine,
+        "function make() { return { toJSON() { return make(); } }; } return make();",
+        &[],
+    )
+    .expect_err("infinite fresh toJSON chain must stop at depth limit");
+    assert!(
+        infinite_to_json.0.contains("nested too deeply"),
+        "unexpected error: {infinite_to_json:?}"
+    );
+}

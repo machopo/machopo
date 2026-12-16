@@ -265,11 +265,13 @@ impl BadMessageReason {
                 check: "renderer only reports DidOpenDocumentInputStream for live local frames; browser absorbs Retired and Speculative tokens until AckFrameLifecycleEpoch",
                 test: "crates/browser/src/web_contents.rs; crates/browser/src/frame_tree.rs",
             },
-            Self::DocumentOpenedAtAnotherOrigin => BadMessageGuard::LegacyPending {
-                note: "sender-side check audit and conforming-page regression test pending",
+            Self::DocumentOpenedAtAnotherOrigin => BadMessageGuard::SenderChecked {
+                check: "dom_api::dynamic_markup checks same-origin entry document before opening and downgrades oversized HTTP(S) opener URLs to origin + / in DidOpenDocumentInputStream",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/browser/src/frame_tree.rs",
             },
-            Self::SameDocumentToAnotherUrl => BadMessageGuard::LegacyPending {
-                note: "sender-side URL-rewrite check audit and regression test pending",
+            Self::SameDocumentToAnotherUrl => BadMessageGuard::SenderChecked {
+                check: "dom_api::history verifies HTML can_have_url_rewritten before same-document navigation and DidOpenDocumentInputStream keeps browser node.url on the same tuple origin even past MAX_URL_BYTES",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/browser/src/frame_tree.rs",
             },
             Self::SrcdocOfUnknownFrame => BadMessageGuard::SenderChecked {
                 check: "renderer only sends DidChangeSrcDoc for live iframe child tokens; resolve_owner_child_token resolves Current, same-parent Speculative, and retired Local/Remote tokens until AckFrameLifecycleEpoch",
@@ -283,8 +285,9 @@ impl BadMessageReason {
                 check: "renderer builds WireContainerPolicy via WireContainerPolicy::from_site on site::permissions_policy::parse_allow_attribute output",
                 test: "crates/browser/tests/it/bad_messages.rs; crates/browser/tests/it/navigation.rs",
             },
-            Self::NewTabOfSandboxedFrame => BadMessageGuard::LegacyPending {
-                note: "sender-side sandbox allow-popups check and regression test pending",
+            Self::NewTabOfSandboxedFrame => BadMessageGuard::SenderChecked {
+                check: "dom_api::frame::may_open_window enforces SandboxFlags::POPUPS before CreateNewWindow and hyperlink NewTab never requests new_window",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/browser/tests/it/navigation.rs",
             },
             Self::StateOfUnknownFrame => BadMessageGuard::SenderChecked {
                 check: "renderer only sends DidChangeName/UpdateState for live local frames; DidChangeName accepts Current/Speculative and absorbs Retired, and UpdateState absorbs Retired/Speculative until AckFrameLifecycleEpoch",
@@ -302,14 +305,16 @@ impl BadMessageReason {
                 check: "renderer only sends DidCommitNavigation for browser-issued CommitNavigation IDs or javascript: RENDERER_COMMIT on committed child frames (skipping uncommitted SwapRemoteToLocal locals), while retired hosts absorb stale commits",
                 test: "crates/browser/src/frame_tree.rs; crates/renderer/src/render_thread/documents.rs",
             },
-            Self::CommitOfAnotherUrl => BadMessageGuard::LegacyPending {
-                note: "sender-side commit URL agreement audit and regression test pending",
+            Self::CommitOfAnotherUrl => BadMessageGuard::SenderChecked {
+                check: "renderer echoes browser-supplied CommitNavigation BoundedUrl verbatim in DidCommitNavigation",
+                test: "crates/browser/src/frame_tree.rs; crates/browser/tests/it/navigation.rs",
             },
             Self::DocumentRequest => BadMessageGuard::CompromisedOnly {
                 note: "subresource/worker loader never constructs Document/Iframe destination or Navigate mode",
             },
-            Self::UnknownLoader => BadMessageGuard::LegacyPending {
-                note: "interleaving when loader is retired while subresource messages are in flight",
+            Self::UnknownLoader => BadMessageGuard::SenderChecked {
+                check: "renderer checks non-zero document loader on every subresource, worker, cookie, blob URL, EventSource, WebSocket, BroadcastChannel, and DevTools refetch path (failing locally when absent); browser Loaders::params never removes document loaders while the process lives",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/renderer/src/worker_thread.rs; crates/renderer/src/render_thread/documents.rs",
             },
             Self::WorkerLoaderMismatch => BadMessageGuard::CompromisedOnly {
                 note: "each worker thread holds only its own browser-assigned loader id",
@@ -317,18 +322,21 @@ impl BadMessageReason {
             Self::IndexedDbLoaderMismatch => BadMessageGuard::CompromisedOnly {
                 note: "each document IndexedDB scope binds one immutable loader id at creation",
             },
-            Self::InvalidBlobRequest => BadMessageGuard::LegacyPending {
-                note: "sender-side multipart/inline blob part-count and size caps pending",
+            Self::InvalidBlobRequest => BadMessageGuard::SenderChecked {
+                check: "dom::BlobData::compose and renderer::blob enforce MAX_BLOB_ITEMS and MAX_INLINE_BLOB_UPLOAD_BYTES, convert failed register_composite sends to Broken, and browser short-circuits broken leases",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/dom/src/blob.rs; crates/renderer/src/blob.rs; crates/browser/src/storage_partition.rs",
             },
             Self::InvalidWebSocketRequest => BadMessageGuard::SenderChecked {
                 check: "renderer WebSocketManager enforces BoundedUrl, 256 KiB chunks, 64 MiB messages, 2 MiB flow windows, and RFC 6455 close rules; WebSocketHost retains retired socket IDs per thread in RetiredSet until AckEpoch or WorkerDone",
                 test: "crates/browser/src/websocket.rs; crates/browser/src/render_process_host.rs; crates/renderer/src/websocket.rs",
             },
-            Self::InvalidEventSourceRequest => BadMessageGuard::LegacyPending {
-                note: "sender-side Last-Event-ID limit check and regression test pending",
+            Self::InvalidEventSourceRequest => BadMessageGuard::SenderChecked {
+                check: "dom::EventSourceParser and renderer::eventsource enforce strict GET CORS invariants and filter Last-Event-ID against MAX_LAST_EVENT_ID_BYTES/NUL/CR/LF",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/renderer/src/eventsource.rs",
             },
-            Self::InvalidBroadcastChannelRequest => BadMessageGuard::LegacyPending {
-                note: "sender-side channel count, name length, and payload caps pending",
+            Self::InvalidBroadcastChannelRequest => BadMessageGuard::SenderChecked {
+                check: "dom_api::broadcast_channel and renderer::broadcast_channel enforce non-zero IDs, 64 KiB channel name, 64 MiB payload/bitmap caps, and valid remote blob handles",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/browser/src/broadcast_channel.rs",
             },
             Self::WorkerTokenInUse => BadMessageGuard::CompromisedOnly {
                 note: "renderer mints fresh 128-bit CSPRNG DedicatedWorkerToken per worker",
@@ -336,8 +344,9 @@ impl BadMessageReason {
             Self::NoInitiator => BadMessageGuard::CompromisedOnly {
                 note: "renderer always sets ResourceRequest.initiator on every subresource/worker load",
             },
-            Self::InitiatorMismatch => BadMessageGuard::LegacyPending {
-                note: "sender-side initiator origin lock audit and regression test pending",
+            Self::InitiatorMismatch => BadMessageGuard::SenderChecked {
+                check: "dom_api::engine::load_origin and renderer @font-face only borrow fallback loaders when the document origin is opaque or matches the fallback document origin",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/dom_api/src/engine.rs",
             },
             Self::TrustedParamsFromRenderer => BadMessageGuard::CompromisedOnly {
                 note: "renderer never populates browser-only ResourceRequest.trusted_params",
@@ -349,36 +358,43 @@ impl BadMessageReason {
                 check: "renderer sanitizes every ResourceRequest.referrer via loader::sanitize_referrer_for_request (BoundedReferrerUrl 4096-byte cap + Empty origin-lock check)",
                 test: "crates/browser/tests/it/bad_messages.rs; crates/browser/tests/it/referrer.rs",
             },
-            Self::CookiesOfOpaqueOrigin => BadMessageGuard::LegacyPending {
-                note: "sender-side opaque-origin cookie guard audit and regression test pending",
+            Self::CookiesOfOpaqueOrigin => BadMessageGuard::SenderChecked {
+                check: "dom_api::cookie requires a fully active tuple-origin HTTP(S) document before issuing GetCookies, SetCookie, or CookiesEnabled",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/browser/src/render_process_host.rs",
             },
-            Self::CookieUrlMismatch => BadMessageGuard::LegacyPending {
-                note: "sender-side cookie URL origin guard audit and regression test pending",
+            Self::CookieUrlMismatch => BadMessageGuard::SenderChecked {
+                check: "dom_api::cookie derives the URL from the document's own origin_document and RendererCookieHost strips fragments before BoundedUrl validation",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/browser/src/render_process_host.rs",
             },
-            Self::BlobUrlOriginMismatch => BadMessageGuard::LegacyPending {
-                note: "sender-side blob URL origin guard audit and regression test pending",
+            Self::BlobUrlOriginMismatch => BadMessageGuard::SenderChecked {
+                check: "dom_api::url mints blob:{origin}/{uuid} strictly from the realm's context_origin (allowing opaque origins on any loader)",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/browser/src/render_process_host.rs",
             },
             Self::BlobUrlTaken => BadMessageGuard::CompromisedOnly {
                 note: "renderer generates a random UUIDv4 per created blob URL",
             },
-            Self::FontRequest => BadMessageGuard::LegacyPending {
-                note: "conforming-page regression test for font lookup limits pending",
+            Self::FontRequest => BadMessageGuard::SenderChecked {
+                check: "renderer::font_data validates ASCII-alphabetic ISO-15924 scripts, skips empty file requests, chunks requests to FONT_FILES_PER_CALL, and bounds unique names to FONT_UNIQUE_NAME_MAX_BYTES",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/renderer/src/font_data.rs",
             },
             Self::FrameSink(_) => BadMessageGuard::SenderChecked {
                 check: "compositor culls off-screen groups and flattens overflow passes to stay within MAX_RENDER_PASSES; SinkAuth retains revoked embed grants in RetiredSet until CompositorFrameMetadata.embed_epoch acknowledges revocation",
                 test: "crates/compositor/src/layer_tree_host_impl.rs; crates/browser/src/render_process_host.rs; crates/protocol/tla/Retirement.tla",
             },
-            Self::UnknownFrameSink => BadMessageGuard::LegacyPending {
-                note: "interleaving when frame sink is invalidated while frames are in flight",
+            Self::UnknownFrameSink => BadMessageGuard::CompromisedOnly {
+                note: "SinkAuth::owned grants each FrameSinkId before CreateLocalRoot/NewWindowCreated and retains it for the host lifetime; only a compromised renderer can name an ungranted FrameSinkId",
             },
-            Self::UnknownLocalRoot => BadMessageGuard::LegacyPending {
-                note: "interleaving when local root is destroyed while messages are in flight",
+            Self::UnknownLocalRoot => BadMessageGuard::SenderChecked {
+                check: "DestroyLocalRoot holds AckFrameLifecycleEpoch behind a compositor FIFO barrier after CompositorTask::Shutdown so compositor InputEventAck/VisualStateReady/IdleFrameReady always precede retired_roots reclamation",
+                test: "crates/renderer/src/render_thread.rs; crates/compositor/src/proxy_main.rs; crates/browser/src/site_instance.rs",
             },
-            Self::ProcessLockMismatch => BadMessageGuard::LegacyPending {
-                note: "origin-lock agreement audit and regression test pending",
+            Self::ProcessLockMismatch => BadMessageGuard::SenderChecked {
+                check: "renderer only requests storage for its own live local frames and WebContents::open_storage_area absorbs Speculative and Retired local tokens while rejecting cross-renderer live tokens",
+                test: "crates/browser/src/web_contents.rs; crates/browser/tests/it/site_per_process.rs",
             },
-            Self::PostMessageInvalidSourceOrigin => BadMessageGuard::LegacyPending {
-                note: "sender-side source-origin lock audit and regression test pending",
+            Self::PostMessageInvalidSourceOrigin => BadMessageGuard::SenderChecked {
+                check: "dom_api::message serializes source_origin strictly from the calling realm's origin via ascii_serialization() or \"null\"",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/browser/tests/it/site_per_process.rs",
             },
             Self::InvalidPortMessage => BadMessageGuard::SenderChecked {
                 check: "PortBridge::export enforces PORT_QUEUE_LIMIT early stop, PortBridge acknowledges PortClosed epochs after a main-thread and active-worker barrier, and PortRouter retires closed/overflowed ports and accepts valid nested release-done transfers until UI-ordered AckPortEpoch",
@@ -387,11 +403,13 @@ impl BadMessageReason {
             Self::RemoteMainFrameRequestOfSubframe => BadMessageGuard::CompromisedOnly {
                 note: "renderer only sends RouteCloseEvent/FocusPage for remote main-frame proxies",
             },
-            Self::DevToolsSessionStateTooLarge => BadMessageGuard::LegacyPending {
-                note: "sender-side DevToolsSessionState::MAX_BYTES check pending",
+            Self::DevToolsSessionStateTooLarge => BadMessageGuard::SenderChecked {
+                check: "renderer SessionStates::tell checks state.bytes() <= DevToolsSessionState::MAX_BYTES before sending and keeps the last valid snapshot when exceeded",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/renderer/src/render_thread/devtools.rs",
             },
-            Self::InvalidPostData => BadMessageGuard::LegacyPending {
-                note: "sender-side multipart file count and PostData size check pending",
+            Self::InvalidPostData => BadMessageGuard::SenderChecked {
+                check: "dom_api::forms and renderer::blob::to_post_data enforce MAX_BLOB_ITEMS (4096) and MAX_FORM_POST_BODY_BYTES (64 MiB) before sending form POST navigations",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/renderer/src/blob.rs",
             },
             Self::InvalidClipboardRequest => BadMessageGuard::SenderChecked {
                 check: "renderer only echoes browser-minted non-zero ClipboardToken and constructs WriteClipboard via ClipboardPayload::from_utf8_capped",
@@ -409,8 +427,9 @@ impl BadMessageReason {
                 check: "RendererFrameClient::navigate_child constructs BoundedSrcdoc from valid UTF-8 &str bytes (or empty BoundedSrcdoc::new())",
                 test: "crates/browser/tests/it/bad_messages.rs; crates/browser/tests/it/navigation.rs",
             },
-            Self::Channel => BadMessageGuard::LegacyPending {
-                note: "sender-side message wire-size and nesting-depth bounds pending across legacy messages",
+            Self::Channel => BadMessageGuard::SenderChecked {
+                check: "ipc::ControlChannel refuses messages over MAX_MESSAGE_BYTES on the sender, and protocol/dom_js/renderer enforce MAX_WEBDRIVER_VALUE_DEPTH (32) on the sole recursive wire type WebDriverValue to stay below ipc::codec::MAX_DEPTH (128)",
+                test: "crates/protocol/src/webdriver.rs; crates/dom_js/src/webdriver.rs; crates/ipc/src/codec.rs",
             },
         }
     }
@@ -538,30 +557,9 @@ mod tests {
     ];
 
     /// Shrink-only set of legacy reasons awaiting sender-side guards or
-    /// interleaving tolerance. New `BadMessageReason` variants must never be
-    /// added here; remove entries as each reason is fixed and tested.
-    const LEGACY_PENDING_ALLOWED: &[&str] = &[
-        "BlobUrlOriginMismatch",
-        "Channel",
-        "CommitOfAnotherUrl",
-        "CookieUrlMismatch",
-        "CookiesOfOpaqueOrigin",
-        "DevToolsSessionStateTooLarge",
-        "DocumentOpenedAtAnotherOrigin",
-        "FontRequest",
-        "InitiatorMismatch",
-        "InvalidBlobRequest",
-        "InvalidBroadcastChannelRequest",
-        "InvalidEventSourceRequest",
-        "InvalidPostData",
-        "NewTabOfSandboxedFrame",
-        "PostMessageInvalidSourceOrigin",
-        "ProcessLockMismatch",
-        "SameDocumentToAnotherUrl",
-        "UnknownFrameSink",
-        "UnknownLoader",
-        "UnknownLocalRoot",
-    ];
+    /// interleaving tolerance. Every `BadMessageReason` is now audited and
+    /// classified as `SenderChecked` or `CompromisedOnly`.
+    const LEGACY_PENDING_ALLOWED: &[&str] = &[];
 
     #[test]
     fn sender_guard_entries_are_populated_and_legacy_set_is_locked() {

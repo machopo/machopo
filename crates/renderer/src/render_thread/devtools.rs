@@ -1168,6 +1168,15 @@ impl SessionStates {
             agents,
             engine: engine.map(Into::into),
         };
+        if state.bytes() > DevToolsSessionState::MAX_BYTES {
+            tracing::warn!(
+                session,
+                bytes = state.bytes(),
+                limit = DevToolsSessionState::MAX_BYTES,
+                "DevTools session state exceeds MAX_BYTES; keeping last valid snapshot"
+            );
+            return;
+        }
         let mut told = self.told.borrow_mut();
         if told.get(session) == Some(&state) {
             return;
@@ -1304,5 +1313,49 @@ mod tests {
             "InsecureScheme"
         );
         assert_eq!(secure_context("blob:null/id", true, None), "Secure");
+    }
+
+    #[test]
+    fn session_states_skips_oversized_state_and_keeps_last_valid_snapshot() {
+        use super::{DevToolsSessionState, RendererHostMsg, SessionStates};
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let states = SessionStates::new(tx.into());
+
+        // Valid state under MAX_BYTES is sent and cached.
+        states.tell("s1", None, vec![("Page".to_owned(), "{}".to_owned())]);
+        let first: Vec<_> = rx.try_iter().map(|r| r.msg).collect();
+        assert_eq!(first.len(), 1);
+        assert!(matches!(
+            &first[0],
+            RendererHostMsg::DevToolsSessionState { session, state }
+                if session == "s1" && state.agents.len() == 1
+        ));
+
+        // Oversized state (> 1 MiB) is skipped without sending or clobbering `told`.
+        let huge = "x".repeat(DevToolsSessionState::MAX_BYTES + 1);
+        states.tell("s1", None, vec![("Overlay".to_owned(), huge)]);
+        assert!(
+            rx.try_iter().next().is_none(),
+            "oversized DevToolsSessionState must not be sent to browser"
+        );
+
+        // Sending the previous valid snapshot again is deduplicated because `told` kept it.
+        states.tell("s1", None, vec![("Page".to_owned(), "{}".to_owned())]);
+        assert!(rx.try_iter().next().is_none());
+
+        // Once the state shrinks back within MAX_BYTES, syncing resumes.
+        states.tell(
+            "s1",
+            Some(vec![1, 2, 3]),
+            vec![("Page".to_owned(), "{}".to_owned())],
+        );
+        let resumed: Vec<_> = rx.try_iter().map(|r| r.msg).collect();
+        assert_eq!(resumed.len(), 1);
+        assert!(matches!(
+            &resumed[0],
+            RendererHostMsg::DevToolsSessionState { session, state }
+                if session == "s1" && state.engine.as_deref() == Some(&[1, 2, 3][..])
+        ));
     }
 }

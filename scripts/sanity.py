@@ -792,7 +792,7 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/compositor/src/mojo_embedder.rs": 2,
     "crates/compositor/src/proxy_impl.rs": 2,
     "crates/compositor/src/proxy_main.rs": 1,
-    "crates/renderer/src/blob.rs": 2,
+    "crates/renderer/src/blob.rs": 1,
     "crates/renderer/src/broadcast_channel.rs": 3,
     "crates/renderer/src/child_process.rs": 4,
     "crates/renderer/src/eventsource.rs": 2,
@@ -943,7 +943,7 @@ CROSS_PROCESS_CHANNEL_CALL = re.compile(
 
 # Shrink-only count of `BadMessageGuard::LegacyPending` entries in
 # `crates/browser/src/bad_message.rs` (excluding its `#[cfg(test)]` module).
-BAD_MESSAGE_LEGACY_PENDING_ALLOWED = 20
+BAD_MESSAGE_LEGACY_PENDING_ALLOWED = 0
 
 
 def browser_unbounded_channel_problems(

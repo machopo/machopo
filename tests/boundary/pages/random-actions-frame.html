@@ -9,6 +9,12 @@ worker.onmessage = () => {};
 addEventListener('message', event => {
   if (event.data === 'ping') parent.postMessage('pong ' + location.search.slice(1), '*');
   const port = event.ports && event.ports[0];
-  if (port) port.onmessage = message => port.postMessage(message.data);
+  if (port) {
+    port.onmessage = message => {
+      const nested = message.ports && message.ports[0];
+      if (nested) nested.postMessage('nested');
+      port.postMessage(message.data);
+    };
+  }
 });
 </script>

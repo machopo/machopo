@@ -4,16 +4,18 @@
 <body>
 <script>
 // What a page that keeps to the rules may do, at random: frames of this
-// site and the other made, navigated, removed and sent messages (and
-// ports); workers started, sent messages and ports, ended; ports made,
-// sent, closed; WebSockets opened, sent to, closed; databases opened,
-// written, closed, deleted. The list of actions is the seed's alone
+// site and the other made, navigated, given nested srcdoc, removed and sent
+// messages (and ports, including nested transfers); workers started, churned
+// with WebSockets, sent messages and ports, ended; ports made, sent, closed;
+// WebSockets opened, sent to, closed; long-referrer fetches; databases
+// opened, written, closed, deleted. The list of actions is the seed's alone
 // (`?seed=`): each step's action, what it is done to (by its place among
 // those of its kind, which only the steps before change) and whether it
 // waits after (not at all, for the next task, or some milliseconds). Only
 // how they interleave with the browser varies from run to run.
 
 const seed = Number(new URLSearchParams(location.search).get('seed'));
+const BASE_URL = location.pathname + location.search;
 const STEPS = 3000;
 
 // mulberry32: a number below `n`, the next of the seed's.
@@ -54,8 +56,18 @@ const ACTIONS = {
   navigateFrame(which, how, step) {
     const frame = at(iframes, which);
     if (!frame) return;
+    frame.element.removeAttribute('srcdoc');
     frame.element.src = frameUrl(how, step);
     frame.answer = answer(how, step);
+  },
+  srcdocFrame(which, how, step) {
+    const removeAfter = how % 3 === 0;
+    const frame = removeAfter ? take(iframes, which) : at(iframes, which);
+    if (!frame) return;
+    const inner = how % 2 ? OTHER + '/tiny?' + step : 'about:blank';
+    frame.element.srcdoc = '<p>' + step + '<iframe src="' + inner + '"></iframe>';
+    frame.answer = null;
+    if (removeAfter) frame.element.remove();
   },
   removeFrame(which) {
     take(iframes, which)?.element.remove();
@@ -141,6 +153,51 @@ const ACTIONS = {
     const request = indexedDB.deleteDatabase('random' + (how % 3));
     request.onerror = event => event.preventDefault();
     request.onblocked = () => {};
+  },
+  longReferrerFetch(which, how) {
+    const longQuery = '?seed=' + seed + '&q=' + 'a'.repeat(5000 + (how % 8000));
+    const suffix = how % 2 ? '#' + 'h'.repeat(5000 + (which % 8000)) : '';
+    history.replaceState(null, '', longQuery + suffix);
+    fetch('/tiny').then(response => response.text()).catch(() => {});
+    history.replaceState(null, '', BASE_URL);
+  },
+  nestedPortTransfer(which, how, step) {
+    const outer = new MessageChannel();
+    const inner = new MessageChannel();
+    inner.port2.onmessage = () => {};
+    outer.port1.postMessage({ nested: step }, [inner.port1]);
+    inner.port2.postMessage(step);
+    const targetKind = how % 3;
+    if (targetKind === 0) {
+      const frame = at(iframes, which);
+      if (frame?.element.contentWindow) {
+        frame.element.contentWindow.postMessage({ outer: step }, '*', [outer.port2]);
+      } else {
+        outer.port2.close();
+      }
+    } else if (targetKind === 1) {
+      const worker = at(workers, which);
+      if (worker) worker.postMessage({ outer: step }, [outer.port2]);
+      else outer.port2.close();
+    } else {
+      const port = at(ports, which);
+      if (port) port.postMessage({ outer: step }, [outer.port2]);
+      else outer.port2.close();
+    }
+    outer.port1.close();
+    if (how % 2 === 0) inner.port2.close();
+    else if (ports.length < MOST.ports) ports.push(inner.port2);
+    else inner.port2.close();
+  },
+  workerSocket(which, how) {
+    if (how % 4 === 0) {
+      const worker = new Worker('random-actions-worker.js');
+      worker.onmessage = () => {};
+      worker.postMessage({ ws: how % 3 });
+      setTimeout(() => worker.terminate(), how % 12);
+      return;
+    }
+    at(workers, which)?.postMessage({ ws: how % 3 });
   },
 };
 

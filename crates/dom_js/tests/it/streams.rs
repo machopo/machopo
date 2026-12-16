@@ -1463,8 +1463,8 @@ fn blob_stream_remote_lazy_async_sync_byob_cancel_error_and_gc() {
 
     struct DummyTransport;
     impl RemoteBlobTransport for DummyTransport {
-        fn register_composite(&self, _parts: Vec<RemoteBlobPart>) -> RemoteBlobId {
-            RemoteBlobId::Client(1)
+        fn register_composite(&self, _parts: Vec<RemoteBlobPart>) -> Option<RemoteBlobId> {
+            Some(RemoteBlobId::Client(1))
         }
         fn drop_blob(&self, _id: RemoteBlobId) {}
     }

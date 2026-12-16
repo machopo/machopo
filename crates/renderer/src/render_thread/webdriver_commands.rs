@@ -514,24 +514,59 @@ impl ActiveRoot<'_> {
         cx: Option<Context>,
         value: dom_api::WebDriverValue,
     ) -> Result<WebDriverValue, WebDriverError> {
+        self.value_out_at(cx, value, 0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn value_out_for_test(
+        &mut self,
+        value: dom_api::WebDriverValue,
+    ) -> Result<WebDriverValue, WebDriverError> {
+        self.value_out(None, value)
+    }
+
+    fn value_out_at(
+        &mut self,
+        cx: Option<Context>,
+        value: dom_api::WebDriverValue,
+        depth: usize,
+    ) -> Result<WebDriverValue, WebDriverError> {
         use dom_api::WebDriverValue as Engine;
         Ok(match value {
             Engine::Null => WebDriverValue::Null,
             Engine::Bool(b) => WebDriverValue::Bool(b),
             Engine::Number(n) => WebDriverValue::Number(n),
             Engine::String(s) => WebDriverValue::String(s),
-            Engine::Array(items) => WebDriverValue::Array(
-                items
-                    .into_iter()
-                    .map(|item| self.value_out(cx, item))
-                    .collect::<Result<_, _>>()?,
-            ),
-            Engine::Object(properties) => WebDriverValue::Object(
-                properties
-                    .into_iter()
-                    .map(|(name, value)| Ok((name, self.value_out(cx, value)?)))
-                    .collect::<Result<_, WebDriverError>>()?,
-            ),
+            Engine::Array(items) => {
+                if depth >= protocol::webdriver::MAX_WEBDRIVER_VALUE_DEPTH {
+                    return Err(error(
+                        ErrorKind::JavascriptError,
+                        "the value is nested too deeply",
+                    ));
+                }
+                let next_depth = depth.saturating_add(1);
+                WebDriverValue::Array(
+                    items
+                        .into_iter()
+                        .map(|item| self.value_out_at(cx, item, next_depth))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            Engine::Object(properties) => {
+                if depth >= protocol::webdriver::MAX_WEBDRIVER_VALUE_DEPTH {
+                    return Err(error(
+                        ErrorKind::JavascriptError,
+                        "the value is nested too deeply",
+                    ));
+                }
+                let next_depth = depth.saturating_add(1);
+                WebDriverValue::Object(
+                    properties
+                        .into_iter()
+                        .map(|(name, value)| Ok((name, self.value_out_at(cx, value, next_depth)?)))
+                        .collect::<Result<_, WebDriverError>>()?,
+                )
+            }
             Engine::Element(element) => {
                 let cx = cx.ok_or_else(|| {
                     error(

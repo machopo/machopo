@@ -169,7 +169,9 @@ impl WebSocketManager {
             } => {
                 let Some((resolved_loader, worker)) = (match self.worker {
                     Some((token, worker_loader)) => Some((worker_loader, Some(token))),
-                    None => loader.map(|doc_loader| (doc_loader, None)),
+                    None => loader
+                        .filter(|&doc_loader| doc_loader != 0)
+                        .map(|doc_loader| (doc_loader, None)),
                 }) else {
                     self.push_local_closed(socket_id);
                     return;

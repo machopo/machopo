@@ -25,6 +25,10 @@ pub const MAX_REMOTE_BLOB_BYTE_LENGTH: u64 = (1_u64 << 53) - 1;
 /// by a compile-time assertion in `renderer`.
 pub const MAX_REMOTE_INLINE_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
+/// Mirror of `protocol::blob::MAX_BLOB_ITEMS` (4,096), checked by a
+/// compile-time assertion in `renderer`.
+pub const MAX_REMOTE_BLOB_ITEMS: usize = 4_096;
+
 /// What a blob read resolves its promise with (`Cx::queue_blob_read`):
 /// `text()`'s string, or `arrayBuffer()`'s bytes (`bytes()`'s, a
 /// `Uint8Array` of them if `view`).
@@ -104,8 +108,9 @@ pub enum RemoteBlobPart {
 pub trait RemoteBlobTransport: Send + Sync {
     /// Mints a fresh non-zero client alias, enqueues the asynchronous register
     /// message before returning so FIFO ordering precedes any later read or
-    /// drop from any thread, and returns the bound [`RemoteBlobId::Client`].
-    fn register_composite(&self, parts: Vec<RemoteBlobPart>) -> RemoteBlobId;
+    /// drop from any thread, and returns the bound [`RemoteBlobId::Client`],
+    /// or `None` if registration could not be sent (over limit or channel gone).
+    fn register_composite(&self, parts: Vec<RemoteBlobPart>) -> Option<RemoteBlobId>;
 
     /// Releases the single browser capability reference owned by `id`.
     fn drop_blob(&self, id: RemoteBlobId);
@@ -288,6 +293,14 @@ impl BodyData {
         match self {
             Self::Bytes(bytes) => Some(bytes),
             Self::Parts { .. } | Self::Broken => None,
+        }
+    }
+
+    /// Number of IPC wire segments this body expands to.
+    pub fn part_count(&self) -> usize {
+        match self {
+            Self::Bytes(_) | Self::Broken => 1,
+            Self::Parts { parts, .. } => parts.len(),
         }
     }
 
@@ -615,7 +628,12 @@ impl BlobData {
         if !pending_inline.is_empty() {
             wire_parts.push(RemoteBlobPart::Data(pending_inline));
         }
-        let id = transport.register_composite(wire_parts);
+        if wire_parts.len() > MAX_REMOTE_BLOB_ITEMS {
+            return Self::broken(total_size, type_);
+        }
+        let Some(id) = transport.register_composite(wire_parts) else {
+            return Self::broken(total_size, type_);
+        };
         Self::from_remote(
             RemoteBlob::new(id, Arc::clone(transport)),
             total_size,
@@ -759,7 +777,7 @@ mod tests {
     }
 
     impl RemoteBlobTransport for MockTransport {
-        fn register_composite(&self, parts: Vec<RemoteBlobPart>) -> RemoteBlobId {
+        fn register_composite(&self, parts: Vec<RemoteBlobPart>) -> Option<RemoteBlobId> {
             let mut next = self.next_id.lock().unwrap();
             *next += 1;
             let id = RemoteBlobId::Client(*next);
@@ -767,7 +785,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("register:{id:?}:{parts:?}"));
-            id
+            Some(id)
         }
 
         fn drop_blob(&self, id: RemoteBlobId) {
@@ -927,5 +945,56 @@ mod tests {
         );
         assert!(matches!(mixed.backing(), BlobBacking::Broken));
         assert_eq!(transport.events.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn compose_enforces_max_items_and_handles_failed_register_composite() {
+        struct FailingTransport;
+        impl RemoteBlobTransport for FailingTransport {
+            fn register_composite(&self, _parts: Vec<RemoteBlobPart>) -> Option<RemoteBlobId> {
+                None
+            }
+            fn drop_blob(&self, _id: RemoteBlobId) {}
+        }
+
+        let transport = Arc::new(MockTransport::default());
+        let remote = BlobData::from_remote(
+            RemoteBlob::new(RemoteBlobId::Host(1), transport.clone()),
+            1,
+            String::new(),
+        );
+        let too_many: Vec<_> = (0..=MAX_REMOTE_BLOB_ITEMS)
+            .map(|_| BlobComposePart::Blob(&remote))
+            .collect();
+        let over_items = BlobData::compose(
+            &too_many,
+            "application/octet-stream".into(),
+            MAX_REMOTE_INLINE_UPLOAD_BYTES,
+            MAX_REMOTE_BLOB_BYTE_LENGTH,
+        );
+        assert!(matches!(over_items.backing(), BlobBacking::Broken));
+        assert_eq!(over_items.size(), (MAX_REMOTE_BLOB_ITEMS as u64) + 1);
+        assert!(
+            transport.events.lock().unwrap().is_empty(),
+            "over-item compose must not invoke register_composite"
+        );
+
+        let failing: Arc<dyn RemoteBlobTransport> = Arc::new(FailingTransport);
+        let failing_remote = BlobData::from_remote(
+            RemoteBlob::new(RemoteBlobId::Host(2), failing),
+            4,
+            String::new(),
+        );
+        let failed = BlobData::compose(
+            &[
+                BlobComposePart::Bytes(b"hi"),
+                BlobComposePart::Blob(&failing_remote),
+            ],
+            "text/plain".into(),
+            MAX_REMOTE_INLINE_UPLOAD_BYTES,
+            MAX_REMOTE_BLOB_BYTE_LENGTH,
+        );
+        assert!(matches!(failed.backing(), BlobBacking::Broken));
+        assert_eq!(failed.size(), 6);
     }
 }

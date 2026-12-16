@@ -113,7 +113,9 @@ impl EventSourceManager {
             } => {
                 let Some((resolved_loader, worker)) = (match self.worker {
                     Some((token, worker_loader)) => Some((worker_loader, Some(token))),
-                    None => loader.map(|doc_loader| (doc_loader, None)),
+                    None => loader
+                        .filter(|&doc_loader| doc_loader != 0)
+                        .map(|doc_loader| (doc_loader, None)),
                 }) else {
                     self.push_local_failure(
                         connection_id,
@@ -153,7 +155,9 @@ impl EventSourceManager {
                 };
                 request.stream_response = true;
                 request.event_source = Some(EventSourceRequest {
-                    last_event_id: (!last_event_id.is_empty()).then_some(last_event_id),
+                    last_event_id: (!last_event_id.is_empty()
+                        && EventSourceRequest::is_valid_last_event_id(&last_event_id))
+                    .then_some(last_event_id),
                 });
                 self.by_connection.insert(
                     connection_id,

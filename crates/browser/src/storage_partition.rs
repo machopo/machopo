@@ -500,6 +500,10 @@ pub(crate) fn resolve_request_body_parts(
             }
             RequestBodyPart::Blob { id, offset, len } => {
                 let lease = blobs.acquire_from_renderer(renderer, *id)?;
+                if lease.broken_error().is_some() {
+                    broken = true;
+                    continue;
+                }
                 let Some(end) = offset.checked_add(*len) else {
                     return Err(CapabilityError::OutOfRange);
                 };
@@ -962,5 +966,36 @@ mod tests {
         assert!(!called);
         drop(resolved_after);
         assert_eq!(blobs.entry_count(), 0);
+    }
+
+    #[test]
+    fn resolve_request_body_parts_short_circuits_broken_lease() {
+        let network = test_network();
+        let blobs = BlobStorageContext::new(network.runtime_handle());
+        let rid = blob_storage::RendererId(42);
+        let small_budget = Arc::new(base::budget::Budget::new(64 * 1024));
+        blobs
+            .register_from_renderer(
+                rid,
+                &small_budget,
+                1,
+                vec![BlobPartWire::Data(BigBuffer::from(vec![9; 90 * 1024]))],
+            )
+            .expect("register budget-exceeded broken composite");
+        let resolved = resolve_request_body_parts(
+            &blobs,
+            rid,
+            &[RequestBodyPart::Blob {
+                id: WireBlobId::Client(1),
+                offset: 0,
+                len: 90 * 1024,
+            }],
+            MAX_INLINE_BLOB_UPLOAD_BYTES,
+        )
+        .expect("broken lease must short-circuit cleanly instead of InvalidBlobRequest");
+        assert!(
+            resolved.is_err(),
+            "broken lease must produce ResolvedPostBody Err(())"
+        );
     }
 }

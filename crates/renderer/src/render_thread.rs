@@ -694,9 +694,16 @@ struct ThreadState {
     /// (`SwapLocalToRemote`, `SwapRemoteToLocal`, `DeleteRemoteFrame`,
     /// `DestroyLocalRoot`, `RetireFrameEpoch`).
     pending_frame_lifecycle_epoch: u64,
+    /// Highest frame lifecycle retirement epoch safe to acknowledge via
+    /// `RendererHostMsg::AckFrameLifecycleEpoch` (held back behind any
+    /// in-flight compositor `Shutdown` barrier from `DestroyLocalRoot`).
+    unblocked_frame_lifecycle_epoch: u64,
     /// Highest frame lifecycle retirement epoch already acknowledged via
     /// `RendererHostMsg::AckFrameLifecycleEpoch`.
     acked_frame_lifecycle_epoch: u64,
+    /// FIFO of `DestroyLocalRoot` retirement epochs awaiting compositor
+    /// `Shutdown` completion before `AckFrameLifecycleEpoch` may advance.
+    compositor_barriers: std::collections::VecDeque<u64>,
     /// Compositor thread handle once spawned by the first `CreateLocalRoot`.
     /// Kept last so every `FrameWidget` drops (posting `Shutdown(token)`)
     /// before `CompositorHandle` posts `Exit` and joins.
@@ -1090,7 +1097,9 @@ impl RenderThread {
                 deferred_popups: Vec::new(),
                 deferred_webdriver_results: Vec::new(),
                 pending_frame_lifecycle_epoch: 0,
+                unblocked_frame_lifecycle_epoch: 0,
                 acked_frame_lifecycle_epoch: 0,
+                compositor_barriers: std::collections::VecDeque::new(),
                 compositor_handle: None,
             },
         }
@@ -1100,22 +1109,70 @@ impl RenderThread {
         const COALESCE_WATERMARK: u64 = 64;
         if epoch > self.thread.pending_frame_lifecycle_epoch {
             self.thread.pending_frame_lifecycle_epoch = epoch;
-            if self
-                .thread
-                .pending_frame_lifecycle_epoch
-                .saturating_sub(self.thread.acked_frame_lifecycle_epoch)
-                >= COALESCE_WATERMARK
-            {
-                self.flush_frame_lifecycle_epoch();
+            if self.thread.compositor_barriers.is_empty() {
+                self.thread.unblocked_frame_lifecycle_epoch = epoch;
+                if self
+                    .thread
+                    .unblocked_frame_lifecycle_epoch
+                    .saturating_sub(self.thread.acked_frame_lifecycle_epoch)
+                    >= COALESCE_WATERMARK
+                {
+                    self.flush_frame_lifecycle_epoch();
+                }
             }
         }
     }
 
-    fn flush_frame_lifecycle_epoch(&mut self) {
-        if self.thread.pending_frame_lifecycle_epoch <= self.thread.acked_frame_lifecycle_epoch {
+    /// Records `epoch` from `DestroyLocalRoot` behind a compositor FIFO
+    /// barrier posted strictly after `ProxyMain::drop` queued
+    /// `CompositorTask::Shutdown(local_root)`, ensuring `AckFrameLifecycleEpoch`
+    /// cannot reclaim `retired_roots` while the compositor thread may still
+    /// emit `InputEventAck`/`VisualStateReady`/`IdleFrameReady` for that root.
+    fn record_destroy_local_root_epoch(&mut self, epoch: u64) {
+        if epoch == 0 {
             return;
         }
-        let epoch = self.thread.pending_frame_lifecycle_epoch;
+        let posted = self.thread.compositor_handle.as_ref().is_some_and(|comp| {
+            let scheduler = Arc::clone(&self.thread.scheduler);
+            comp.post_barrier(move || scheduler.post_frame_lifecycle_barrier(epoch))
+        });
+        if posted {
+            if epoch > self.thread.pending_frame_lifecycle_epoch {
+                self.thread.pending_frame_lifecycle_epoch = epoch;
+            }
+            self.thread.compositor_barriers.push_back(epoch);
+        } else {
+            self.record_frame_lifecycle_epoch(epoch);
+        }
+    }
+
+    fn on_frame_lifecycle_barrier(&mut self, epoch: u64) {
+        if self.thread.compositor_barriers.front().copied() == Some(epoch) {
+            self.thread.compositor_barriers.pop_front();
+        } else if let Some(pos) = self
+            .thread
+            .compositor_barriers
+            .iter()
+            .position(|&queued| queued == epoch)
+        {
+            self.thread.compositor_barriers.remove(pos);
+        }
+        let next_unblocked = if self.thread.compositor_barriers.is_empty() {
+            self.thread.pending_frame_lifecycle_epoch
+        } else {
+            epoch
+        };
+        if next_unblocked > self.thread.unblocked_frame_lifecycle_epoch {
+            self.thread.unblocked_frame_lifecycle_epoch = next_unblocked;
+        }
+        self.flush_frame_lifecycle_epoch();
+    }
+
+    fn flush_frame_lifecycle_epoch(&mut self) {
+        if self.thread.unblocked_frame_lifecycle_epoch <= self.thread.acked_frame_lifecycle_epoch {
+            return;
+        }
+        let epoch = self.thread.unblocked_frame_lifecycle_epoch;
         self.thread.acked_frame_lifecycle_epoch = epoch;
         match self
             .thread
@@ -1649,6 +1706,10 @@ impl RenderThread {
             }
             MainThreadTask::PortEpochBarrier(barrier) => {
                 drop(barrier);
+                true
+            }
+            MainThreadTask::FrameLifecycleBarrier(epoch) => {
+                self.on_frame_lifecycle_barrier(epoch);
                 true
             }
             MainThreadTask::PlaceholderFrames => {
@@ -2576,7 +2637,7 @@ impl RenderThread {
             } => {
                 self.thread.workers.forget_local_root_loaders(local_root);
                 self.handle_destroy_local_root(local_root, swap.map(|swap| *swap));
-                self.record_frame_lifecycle_epoch(retire_epoch);
+                self.record_destroy_local_root_epoch(retire_epoch);
             }
             RendererMsg::CreateRemoteFrame {
                 page,
@@ -5979,6 +6040,26 @@ mod tests {
             },
         ));
         thread.flush_frame_lifecycle_epoch();
+        let before_barrier: Vec<_> = from_renderer.try_iter().collect();
+        assert!(
+            before_barrier.iter().any(|r| r.local_root.is_none()
+                && matches!(r.msg, RendererHostMsg::AckFrameLifecycleEpoch(3))),
+            "expected AckFrameLifecycleEpoch(3) before DestroyLocalRoot barrier: {before_barrier:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let Some(task) = thread.thread.scheduler.next(
+                TaskQueues::ALL,
+                Some(deadline.saturating_duration_since(Instant::now())),
+            ) else {
+                break;
+            };
+            let is_barrier = matches!(task, MainThreadTask::FrameLifecycleBarrier(4));
+            assert!(thread.run_task(task));
+            if is_barrier {
+                break;
+            }
+        }
         let acked: Vec<_> = from_renderer.try_iter().collect();
         assert!(
             acked.iter().any(|r| r.local_root.is_none()
@@ -6738,5 +6819,159 @@ mod tests {
             begin_impl_frame_deadline_for(false),
             Some(compositor::DEFAULT_BEGIN_IMPL_FRAME_DEADLINE)
         );
+    }
+
+    #[test]
+    fn destroy_local_root_holds_frame_lifecycle_ack_until_compositor_barrier() {
+        let (mut thread, from_renderer, _viz_rx) = make_test_thread();
+        let page = PageToken(11);
+        let root_a1 = LocalFrameToken([0xD1; 16]);
+        let root_a2 = LocalFrameToken([0xD2; 16]);
+        let create = |local_root, is_main_frame, sink_id| RendererMsg::CreateLocalRoot {
+            local_root,
+            devtools_frame_token: DevToolsFrameToken(local_root.0),
+            page,
+            is_main_frame,
+            parent: (!is_main_frame).then_some(RemoteFrameToken([0xD9; 16])),
+            replication: FrameReplicationState::default(),
+            frame_sink_id: FrameSinkId {
+                client_id: 1,
+                sink_id,
+            },
+            visual_properties: VisualProperties::default(),
+            hidden: false,
+            focused: true,
+            is_focused_frame: is_main_frame,
+            replaces: None,
+            opener: None,
+            opened_by_script: false,
+        };
+        assert!(thread.handle_message(None, create(root_a1, true, 1)));
+        assert!(thread.handle_message(None, create(root_a2, false, 2)));
+        let _ = from_renderer.try_iter().count();
+
+        // Non-destroy retirement epoch flushes immediately.
+        assert!(thread.handle_message(None, RendererMsg::RetireFrameEpoch { retire_epoch: 1 }));
+        thread.flush_frame_lifecycle_epoch();
+        let acks: Vec<u64> = from_renderer
+            .try_iter()
+            .filter_map(|r| match r.msg {
+                RendererHostMsg::AckFrameLifecycleEpoch(epoch) => Some(epoch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(acks, [1]);
+
+        // DestroyLocalRoot(2) followed by RetireFrameEpoch(3) must hold both
+        // epochs behind the compositor barrier until FrameLifecycleBarrier(2) runs.
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::DestroyLocalRoot {
+                local_root: root_a2,
+                swap: None,
+                retire_epoch: 2,
+            },
+        ));
+        assert!(thread.handle_message(None, RendererMsg::RetireFrameEpoch { retire_epoch: 3 }));
+        thread.flush_frame_lifecycle_epoch();
+        let premature_acks: Vec<u64> = from_renderer
+            .try_iter()
+            .filter_map(|r| match r.msg {
+                RendererHostMsg::AckFrameLifecycleEpoch(epoch) => Some(epoch),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            premature_acks.is_empty(),
+            "AckFrameLifecycleEpoch must wait for compositor Shutdown barrier: {premature_acks:?}"
+        );
+
+        // Drain main-thread tasks until the compositor barrier completes.
+        let mut saw_barrier = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !saw_barrier && Instant::now() < deadline {
+            let Some(task) = thread.thread.scheduler.next(
+                TaskQueues::ALL,
+                Some(deadline.saturating_duration_since(Instant::now())),
+            ) else {
+                break;
+            };
+            if matches!(task, MainThreadTask::FrameLifecycleBarrier(2)) {
+                saw_barrier = true;
+            }
+            assert!(thread.run_task(task));
+        }
+        assert!(saw_barrier, "compositor must post FrameLifecycleBarrier(2)");
+        let final_acks: Vec<u64> = from_renderer
+            .try_iter()
+            .filter_map(|r| match r.msg {
+                RendererHostMsg::AckFrameLifecycleEpoch(epoch) => Some(epoch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(final_acks, [3]);
+
+        shutdown_test_thread(thread);
+    }
+
+    #[test]
+    fn webdriver_value_out_enforces_max_depth() {
+        let (mut thread, _from_renderer, _viz_rx) = make_test_thread();
+        let root_a1 = LocalFrameToken([0xDA; 16]);
+        let page = PageToken(11);
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::CreateLocalRoot {
+                local_root: root_a1,
+                devtools_frame_token: DevToolsFrameToken(root_a1.0),
+                page,
+                is_main_frame: true,
+                parent: None,
+                replication: FrameReplicationState::default(),
+                frame_sink_id: FrameSinkId {
+                    client_id: 1,
+                    sink_id: 1,
+                },
+                visual_properties: VisualProperties::default(),
+                hidden: false,
+                focused: true,
+                is_focused_frame: true,
+                replaces: None,
+                opener: None,
+                opened_by_script: false,
+            },
+        ));
+        let mut active = thread.active_root(root_a1).expect("local root exists");
+
+        let make_nested_array = |levels: usize| {
+            let mut v = dom_api::WebDriverValue::Null;
+            for _ in 0..levels {
+                v = dom_api::WebDriverValue::Array(vec![v]);
+            }
+            v
+        };
+        let make_nested_object = |levels: usize| {
+            let mut v = dom_api::WebDriverValue::Null;
+            for _ in 0..levels {
+                v = dom_api::WebDriverValue::Object(vec![("k".into(), v)]);
+            }
+            v
+        };
+
+        let max = protocol::webdriver::MAX_WEBDRIVER_VALUE_DEPTH;
+        assert!(active.value_out_for_test(make_nested_array(max)).is_ok());
+        assert!(
+            active
+                .value_out_for_test(make_nested_array(max + 1))
+                .is_err()
+        );
+        assert!(active.value_out_for_test(make_nested_object(max)).is_ok());
+        assert!(
+            active
+                .value_out_for_test(make_nested_object(max + 1))
+                .is_err()
+        );
+
+        shutdown_test_thread(thread);
     }
 }

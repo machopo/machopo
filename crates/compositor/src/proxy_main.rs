@@ -46,6 +46,9 @@ pub(crate) enum CompositorTask {
     /// only that `ProxyImpl`; the compositor thread stays alive for other
     /// local roots until [`CompositorTask::Exit`].
     Shutdown(LocalFrameToken),
+    /// FIFO fence executed after all preceding compositor tasks (such as
+    /// [`CompositorTask::Shutdown`]) have run and dropped their `ProxyImpl`s.
+    Barrier(Box<dyn FnOnce() + Send>),
     /// The renderer process is shutting down: exit the compositor thread.
     Exit,
 }
@@ -175,6 +178,16 @@ impl CompositorHandle {
     /// root's `BeginFrame`s.
     pub fn begin_frame_registrar(&self) -> BeginFrameRegistrar {
         BeginFrameRegistrar::new(self.tx.clone(), Arc::clone(&self.next_observer_id))
+    }
+
+    /// Posts a FIFO barrier callback that runs on the compositor thread
+    /// strictly after every previously posted task (such as
+    /// [`CompositorTask::Shutdown`]) has finished. Returns `false` if the
+    /// compositor thread is already gone.
+    pub fn post_barrier(&self, on_done: impl FnOnce() + Send + 'static) -> bool {
+        self.tx
+            .send(CompositorTask::Barrier(Box::new(on_done)))
+            .is_ok()
     }
 
     /// Posts [`CompositorTask::Exit`] and joins the compositor thread if one
@@ -317,6 +330,7 @@ impl CompositorRunner {
                     early_observers.remove(&token);
                     retired.insert(token);
                 }
+                CompositorTask::Barrier(on_done) => on_done(),
                 CompositorTask::Exit => break,
                 CompositorTask::External(Routed {
                     local_root: None,
@@ -654,6 +668,7 @@ mod tests {
                     "Observer::Unregister"
                 }
                 CompositorTask::Shutdown(_) => "Shutdown",
+                CompositorTask::Barrier(_) => "Barrier",
                 CompositorTask::Exit => "Exit",
             })
             .collect()
@@ -1457,6 +1472,65 @@ mod tests {
         sub.finish_frame(true);
         sub.set_needs(false);
         drop(sub);
+        assert!(handle.shutdown());
+    }
+
+    #[test]
+    fn barrier_runs_strictly_after_preceding_shutdown() {
+        struct NoopSink;
+        impl LayerTreeFrameSink for NoopSink {
+            fn submit_compositor_frame(&mut self, _: LocalSurfaceId, _: CompositorFrame) -> bool {
+                true
+            }
+            fn did_not_produce_frame(&mut self) {}
+            fn set_needs_begin_frame(&mut self, _: bool) {}
+        }
+
+        let (viz_sender, receiver) = channel();
+        let handle = CompositorHandle::spawn(receiver, 1).expect("spawn compositor");
+        let (to_browser_tx, to_browser_rx) = unbounded();
+        let (main_tx, _main_rx) = unbounded();
+        let root = token(88);
+
+        let host = LayerTreeHost::new_threaded(
+            root,
+            LayerTreeSettings {
+                wait_for_all_pipeline_stages_before_draw: false,
+                ..LayerTreeSettings::default()
+            },
+            Box::new(NoopSink),
+            &handle,
+            move |task| {
+                let _ = main_tx.send(task);
+            },
+            to_browser_tx.into(),
+        );
+        // Drop host -> posts `Shutdown(root)` before `post_barrier`.
+        drop(host);
+        let (done_tx, done_rx) = unbounded();
+        assert!(handle.post_barrier(move || {
+            let _ = done_tx.send(());
+        }));
+        assert_eq!(done_rx.recv_timeout(TIMEOUT), Ok(()));
+        // Any late input event for `root` after Shutdown + Barrier is dropped
+        // and never produces an `InputEventAck` on `to_browser`.
+        viz_sender
+            .send(
+                Some(root),
+                CompositorMsg::HandleInputEvent(protocol::input::InputEvent::mouse_down(
+                    1.0,
+                    1.0,
+                    protocol::input::MouseButton::Left,
+                    protocol::input::Modifiers::NONE,
+                )),
+            )
+            .unwrap();
+        let (done2_tx, done2_rx) = unbounded();
+        assert!(handle.post_barrier(move || {
+            let _ = done2_tx.send(());
+        }));
+        assert_eq!(done2_rx.recv_timeout(TIMEOUT), Ok(()));
+        assert!(to_browser_rx.try_iter().next().is_none());
         assert!(handle.shutdown());
     }
 }

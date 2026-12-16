@@ -90,7 +90,7 @@ fn property(
     let v8_scope = scope.scope();
     let key = templates::string(v8_scope, name);
     let value = wrapper.get(v8_scope, key.into()).ok_or(Failed::Threw)?;
-    clone(scope, value, &mut Vec::new())
+    clone(scope, value, &mut Vec::new(), 0)
 }
 
 /// The wrapper of the node `id` names, made if it has none.
@@ -306,6 +306,7 @@ fn clone<'s>(
     scope: &mut Scope<'_, 's, '_>,
     value: v8::Local<'s, v8::Value>,
     seen: &mut Vec<v8::Local<'s, v8::Object>>,
+    depth: usize,
 ) -> Result<WebDriverValue, Failed> {
     if value.is_null_or_undefined() {
         return Ok(WebDriverValue::Null);
@@ -334,34 +335,50 @@ fn clone<'s>(
         Kind::RemoteWindow(token) => return Ok(WebDriverValue::RemoteWindow(token)),
         Kind::Collection | Kind::Other => {}
     }
-    // An own `toJSON` that can be called: what it returns.
-    let v8_scope = scope.scope();
-    let to_json = templates::string(v8_scope, "toJSON");
-    if object
-        .has_own_property(v8_scope, to_json.into())
-        .ok_or(Failed::Threw)?
-    {
-        let method = object.get(v8_scope, to_json.into()).ok_or(Failed::Threw)?;
-        if let Ok(method) = v8::Local::<v8::Function>::try_from(method) {
-            let result = method
-                .call(v8_scope, object.into(), &[])
-                .ok_or(Failed::Threw)?;
-            return clone(scope, result, seen);
-        }
-    }
     if seen
         .iter()
         .any(|within| within.strict_equals(object.into()))
     {
         return Err(Failed::Because("the value is cyclic".into()));
     }
+    if depth >= protocol::webdriver::MAX_WEBDRIVER_VALUE_DEPTH {
+        return Err(Failed::Because("the value is nested too deeply".into()));
+    }
     seen.push(object);
-    let collection =
-        value.is_array() || value.is_arguments_object() || matches!(kind, Kind::Collection);
-    let cloned = if collection {
-        clone_items(scope, object, seen).map(WebDriverValue::Array)
-    } else {
-        clone_properties(scope, object, seen).map(WebDriverValue::Object)
+    let next_depth = depth.saturating_add(1);
+    // An own `toJSON` that can be called: what it returns. Pushing `object`
+    // and incrementing `depth` first prevents self-returning or infinite fresh
+    // `toJSON` chains from overflowing the stack or IPC codec depth limit.
+    let to_json_result = {
+        let v8_scope = scope.scope();
+        let to_json = templates::string(v8_scope, "toJSON");
+        match object.has_own_property(v8_scope, to_json.into()) {
+            None => Err(Failed::Threw),
+            Some(false) => Ok(None),
+            Some(true) => match object.get(v8_scope, to_json.into()) {
+                None => Err(Failed::Threw),
+                Some(method) => match v8::Local::<v8::Function>::try_from(method) {
+                    Ok(method) => method
+                        .call(v8_scope, object.into(), &[])
+                        .ok_or(Failed::Threw)
+                        .map(Some),
+                    Err(_) => Ok(None),
+                },
+            },
+        }
+    };
+    let cloned = match to_json_result {
+        Err(err) => Err(err),
+        Ok(Some(result)) => clone(scope, result, seen, next_depth),
+        Ok(None) => {
+            let collection =
+                value.is_array() || value.is_arguments_object() || matches!(kind, Kind::Collection);
+            if collection {
+                clone_items(scope, object, seen, next_depth).map(WebDriverValue::Array)
+            } else {
+                clone_properties(scope, object, seen, next_depth).map(WebDriverValue::Object)
+            }
+        }
     };
     seen.pop();
     cloned
@@ -372,6 +389,7 @@ fn clone_items<'s>(
     scope: &mut Scope<'_, 's, '_>,
     object: v8::Local<'s, v8::Object>,
     seen: &mut Vec<v8::Local<'s, v8::Object>>,
+    depth: usize,
 ) -> Result<Vec<WebDriverValue>, Failed> {
     let v8_scope = scope.scope();
     let length = templates::string(v8_scope, "length");
@@ -382,7 +400,7 @@ fn clone_items<'s>(
         let item = object
             .get_index(scope.scope(), index)
             .ok_or(Failed::Threw)?;
-        items.push(clone(scope, item, seen)?);
+        items.push(clone(scope, item, seen, depth)?);
     }
     Ok(items)
 }
@@ -392,6 +410,7 @@ fn clone_properties<'s>(
     scope: &mut Scope<'_, 's, '_>,
     object: v8::Local<'s, v8::Object>,
     seen: &mut Vec<v8::Local<'s, v8::Object>>,
+    depth: usize,
 ) -> Result<Vec<(String, WebDriverValue)>, Failed> {
     let v8_scope = scope.scope();
     let keys = object
@@ -412,7 +431,7 @@ fn clone_properties<'s>(
         let key = keys.get_index(v8_scope, index).ok_or(Failed::Threw)?;
         let name = key.to_rust_string_lossy(v8_scope);
         let value = object.get(v8_scope, key).ok_or(Failed::Threw)?;
-        properties.push((name, clone(scope, value, seen)?));
+        properties.push((name, clone(scope, value, seen, depth)?));
     }
     Ok(properties)
 }
@@ -448,7 +467,7 @@ fn script_fulfilled(
     v8::tc_scope!(let tc, scope);
     let value = v8::Local::new(tc, args.get(0));
     let cloned = match state::scope(tc) {
-        Some(mut scope) => clone(&mut scope, value, &mut Vec::new()),
+        Some(mut scope) => clone(&mut scope, value, &mut Vec::new(), 0),
         None => return,
     };
     let result = cloned.map_err(|failed| failure(tc, failed));

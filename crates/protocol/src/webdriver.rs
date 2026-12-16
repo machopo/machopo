@@ -40,6 +40,15 @@ pub const WINDOW_KEY: &str = "window-fcc6-11e5-b4f8-330a88ab9d7f";
 /// The key of a web frame reference.
 pub const FRAME_KEY: &str = "frame-075b-4da1-b6ba-e579c2d3230a";
 
+/// Maximum container nesting depth of a [`WebDriverValue`].
+///
+/// Each nested [`WebDriverValue::Object`] consumes 3 levels in `ipc::codec`
+/// (`enum` + `Vec` + 2-tuple `(String, WebDriverValue)`), plus 4–5 levels for
+/// the outer IPC message envelope (`Routed` + message + reply/args), so 32
+/// nested containers stay at `<= 101` codec depth (leaving 27 levels of margin
+/// below `ipc::codec::MAX_DEPTH = 128`).
+pub const MAX_WEBDRIVER_VALUE_DEPTH: usize = 32;
+
 /// A value in JSON's shape, with references apart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub enum WebDriverValue {
@@ -375,17 +384,34 @@ impl WebDriverValue {
     /// reference whose id isn't a string, "invalid argument". Machopo has no
     /// shadow roots.
     pub fn from_json(json: &Value, window: &str) -> Result<WebDriverValue, WebDriverError> {
+        Self::from_json_at(json, window, 0)
+    }
+
+    fn from_json_at(
+        json: &Value,
+        window: &str,
+        depth: usize,
+    ) -> Result<WebDriverValue, WebDriverError> {
         Ok(match json {
             Value::Null => WebDriverValue::Null,
             Value::Bool(b) => WebDriverValue::Bool(*b),
             Value::Number(n) => WebDriverValue::Number(n.as_f64().unwrap_or(f64::NAN)),
             Value::String(s) => WebDriverValue::String(s.clone()),
-            Value::Array(items) => WebDriverValue::Array(
-                items
-                    .iter()
-                    .map(|item| Self::from_json(item, window))
-                    .collect::<Result<_, _>>()?,
-            ),
+            Value::Array(items) => {
+                if depth >= MAX_WEBDRIVER_VALUE_DEPTH {
+                    return Err(WebDriverError::new(
+                        ErrorKind::InvalidArgument,
+                        "the value is nested too deeply",
+                    ));
+                }
+                let next_depth = depth.saturating_add(1);
+                WebDriverValue::Array(
+                    items
+                        .iter()
+                        .map(|item| Self::from_json_at(item, window, next_depth))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
             Value::Object(object) => match reference(object) {
                 Some((key, id)) => {
                     let Value::String(id) = id else {
@@ -412,13 +438,100 @@ impl WebDriverValue {
                         }
                     }
                 }
-                None => WebDriverValue::Object(
-                    object
-                        .iter()
-                        .map(|(name, value)| Ok((name.clone(), Self::from_json(value, window)?)))
-                        .collect::<Result<_, WebDriverError>>()?,
-                ),
+                None => {
+                    if depth >= MAX_WEBDRIVER_VALUE_DEPTH {
+                        return Err(WebDriverError::new(
+                            ErrorKind::InvalidArgument,
+                            "the value is nested too deeply",
+                        ));
+                    }
+                    let next_depth = depth.saturating_add(1);
+                    WebDriverValue::Object(
+                        object
+                            .iter()
+                            .map(|(name, value)| {
+                                Ok((name.clone(), Self::from_json_at(value, window, next_depth)?))
+                            })
+                            .collect::<Result<_, WebDriverError>>()?,
+                    )
+                }
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nested_json_object(depth: usize) -> Value {
+        let mut current = Value::Null;
+        for _ in 0..depth {
+            let mut map = Map::new();
+            map.insert("a".to_owned(), current);
+            current = Value::Object(map);
+        }
+        current
+    }
+
+    fn nested_json_array(depth: usize) -> Value {
+        let mut current = Value::Bool(true);
+        for _ in 0..depth {
+            current = Value::Array(vec![current]);
+        }
+        current
+    }
+
+    #[test]
+    fn from_json_enforces_max_depth_and_fits_ipc_codec() {
+        let ok_obj = WebDriverValue::from_json(&nested_json_object(MAX_WEBDRIVER_VALUE_DEPTH), "w")
+            .expect("MAX_WEBDRIVER_VALUE_DEPTH nested objects fit");
+        let ok_arr = WebDriverValue::from_json(&nested_json_array(MAX_WEBDRIVER_VALUE_DEPTH), "w")
+            .expect("MAX_WEBDRIVER_VALUE_DEPTH nested arrays fit");
+
+        // Verify the maximum-depth Object (3x codec depth per level) fits
+        // well below `ipc::codec::MAX_DEPTH` inside both directions' envelopes.
+        let reply = crate::renderer::Routed {
+            local_root: None,
+            msg: crate::renderer::RendererHostMsg::WebDriverReply {
+                request_id: 1,
+                result: Ok(ok_obj.clone()),
+            },
+        };
+        let mut encoded_reply = Vec::new();
+        ipc::codec::encode(&reply, &mut ipc::codec::NoRegions, &mut encoded_reply)
+            .expect("encode reply at max depth");
+        let _decoded_reply: crate::renderer::Routed<crate::renderer::RendererHostMsg> =
+            ipc::codec::decode(&encoded_reply, &mut ipc::codec::NoRegions)
+                .expect("decode reply at max depth");
+
+        let cmd = crate::renderer::Routed {
+            local_root: None,
+            msg: crate::renderer::RendererMsg::WebDriver {
+                request_id: 1,
+                frame: None,
+                command: WebDriverCommand::ExecuteScript {
+                    body: "return arguments[0]".to_owned(),
+                    args: vec![ok_obj, ok_arr],
+                    is_async: false,
+                },
+            },
+        };
+        let mut encoded_cmd = Vec::new();
+        ipc::codec::encode(&cmd, &mut ipc::codec::NoRegions, &mut encoded_cmd)
+            .expect("encode cmd at max depth");
+        let _decoded_cmd: crate::renderer::Routed<crate::renderer::RendererMsg> =
+            ipc::codec::decode(&encoded_cmd, &mut ipc::codec::NoRegions)
+                .expect("decode cmd at max depth");
+
+        let too_deep_obj =
+            WebDriverValue::from_json(&nested_json_object(MAX_WEBDRIVER_VALUE_DEPTH + 1), "w")
+                .expect_err("depth + 1 objects must fail");
+        assert_eq!(too_deep_obj.kind, ErrorKind::InvalidArgument);
+
+        let too_deep_arr =
+            WebDriverValue::from_json(&nested_json_array(MAX_WEBDRIVER_VALUE_DEPTH + 1), "w")
+                .expect_err("depth + 1 arrays must fail");
+        assert_eq!(too_deep_arr.kind, ErrorKind::InvalidArgument);
     }
 }

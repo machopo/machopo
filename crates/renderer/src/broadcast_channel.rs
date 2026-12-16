@@ -229,8 +229,8 @@ pub(crate) fn submitter(
             let (worker, resolved_loader, resolved_opaque_scope) = match worker_binding {
                 Some((token, creator_loader)) => (Some(token), creator_loader, None),
                 None => match loader {
-                    Some(l) => (None, l, opaque_scope),
-                    None => return,
+                    Some(l) if l != 0 => (None, l, opaque_scope),
+                    _ => return,
                 },
             };
             #[expect(
